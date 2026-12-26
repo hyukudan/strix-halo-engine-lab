@@ -8,9 +8,10 @@ namespace {
 
 struct Seen {
     int calls = 0;
+    int hints = 0;
     void* stream = nullptr;
     void* slots = nullptr;
-    std::size_t slot_bytes = 0, bytes = 0;
+    std::size_t slot_bytes = 0, bytes = 0, last_hint = 0;
 };
 
 void fake(void* ctx, void* stream, void* slots, std::size_t slot_bytes, std::size_t bytes) {
@@ -20,6 +21,12 @@ void fake(void* ctx, void* stream, void* slots, std::size_t slot_bytes, std::siz
     s->slots = slots;
     s->slot_bytes = slot_bytes;
     s->bytes = bytes;
+}
+
+void fake_hint(void* ctx, std::size_t next_bytes) {
+    auto* s = static_cast<Seen*>(ctx);
+    ++s->hints;
+    s->last_hint = next_bytes;
 }
 
 int failures = 0;
@@ -36,10 +43,15 @@ int main() {
     Seen seen;
     int stream_tag = 0, slot_tag = 0;
     const strix::pair::GatherFn g{&seen, &fake};
+    g.hint_next(128U);
+    expect(seen.hints == 0, "null hint_fn is a safe no-op");
     g(&stream_tag, &slot_tag, 64U, 48U);
     expect(seen.calls == 1, "one call");
     expect(seen.stream == &stream_tag && seen.slots == &slot_tag, "stream and slots forwarded");
     expect(seen.slot_bytes == 64U && seen.bytes == 48U, "sizes forwarded in order");
+    const strix::pair::GatherFn gh{&seen, &fake, &fake_hint};
+    gh.hint_next(256U);
+    expect(seen.hints == 1 && seen.last_hint == 256U, "hint forwarded");
 
     unsigned short buf[40] = {};
     strix::pair::WireRing<unsigned short> ring;

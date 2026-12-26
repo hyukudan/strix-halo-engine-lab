@@ -45,9 +45,14 @@
 #include "strix/serve/prompt_piece.hpp"
 #include "strix/serve/solo_prefill.hpp"
 #include "strix/serve/row_budget.hpp"
+#include "strix/spec/cost/miss_budget_controller.hpp"
+#include "strix/spec/lookup/suffix_tail.hpp"
+#include "strix/spec/verify/chained_verify.hpp"
 
+#include "strix/model_data/glm_5_3_flash.hpp"
 #include "glm_serve_control.hpp"
 #include "glm/prefill/glm_pf_wmma.hpp"
+#include "glm/spec/glm_spec_host.hpp"
 
 #include <algorithm>
 #include <array>
@@ -68,6 +73,8 @@ using ::strix::serve::SlotRows;
 // Prompts below this many rows may share one grouped prompt pass: up to ~256 rows a lone short prompt reads most routed
 // experts once anyway (union of 8-of-288 routes), so grouping such prompts reads them once for all members.
 inline constexpr std::uint32_t kGroupShortRows = 257U;
+inline constexpr std::uint32_t kMaxLookupDrafts =
+    static_cast<std::uint32_t>(model_data::glm_5_3_flash::drafter::policy::hip::max_lookup_drafts);
 
 // Verify rows of one spec_stage call: per row the merged greedy id and the non-finite flag (0 = finite).
 struct SpecStageOut {
@@ -91,19 +98,52 @@ struct CohortDecoderConfig {
     ::strix::serve::PairLaneSpec lane_spec = ::strix::serve::PairLaneSpec::legacy;
     std::uint32_t step_rows = kMaxRows;  // physical target capacity agreed by the pair
     std::uint32_t mtp_rows = kMaxRows;   // native packed drafter workspace
-    bool price_seeded_drafts = false;  // G2 catch-up already produced the first draft
+    bool price_seeded_drafts = true;   // G2 catch-up already produced the first draft
     bool lane_spec_regime = false;  // speculate by the shared regime default (serve::apply_lane_spec_regime)
     bool sampled_windows = false;
     // Per-request prompt lookup in the shared cohort (CohortConfig::context_draft): each lane's own context index
     // (reset at admission, never another request's tokens) continues or replaces the MTP chain's proposal; the window is
-    // verified by the target as any draft (greedy keep / coupled sampling). Opt-in: STRIX_GLM_COHORT_LOOKUP=1 with
-    // STRIX_SPEC_ARBITER on, declined for rejection-sampled windows (lookup drafts carry no proposal distribution).
+    // verified by the target as any draft (greedy keep / coupled sampling). Defaults ON when STRIX_SPEC_ARBITER and
+    // adaptive are on (STRIX_GLM_COHORT_LOOKUP=0 disables); declined for rejection-sampled windows (no proposal dist).
     bool context_lookup = false;
+    // WP-5 suffix-tail extension (STRIX_SPEC_SUFFIX_TAIL=1, default off) and
+    // miss-budget width gating (STRIX_SPEC_MISS_BUDGET=1, default off).
+    bool suffix_tail = false;
+    bool miss_budget = false;
     ::strix::serve::DraftContextPolicy draft_context{};
     bool draft_lookahead = ::strix::serve::speculative_graph_lookahead_enabled();
     bool wide_scores = ::strix::serve::wide_cohort_rows_enabled();
     bool media = false;  // image chunks use the pair embed-frame seam, one prompt at a time
 };
+
+// Effective draft cap when per-request prompt context lookup is enabled: lookup copy drafts can fill up to
+// kMaxLookupDrafts (within step_rows - 1) on C1 without inflating MTP drafting beyond kmax.
+[[nodiscard]] inline std::uint32_t cohort_lookup_draft_cap(const CohortDecoderConfig& c) noexcept {
+    if (!c.context_lookup || c.kmax == 0U || c.step_rows <= 1U) return c.kmax;
+    return std::min(std::max(c.kmax, kMaxLookupDrafts), c.step_rows - 1U);
+}
+
+// Keep STRIX_GLM_SERVE_LANE_SPEC unset on the legacy route for modes that --cohort rejects.
+// Explicit values (1, plain, 0) are preserved so the caller can still reject explicit incompatible requests.
+[[nodiscard]] inline ::strix::serve::PairLaneSpec resolve_glm_lane_spec(
+    const char* value, bool mtp_on, bool serve_g2, bool legacy_only_mode) {
+    return ::strix::serve::pair_lane_spec_default(
+        "STRIX_GLM_SERVE_LANE_SPEC", value, mtp_on && serve_g2 && !legacy_only_mode);
+}
+
+struct GlmCohortLookupSelection {
+    bool asked = false;
+    bool explicit_env = false;
+    bool enabled = false;
+};
+
+[[nodiscard]] inline GlmCohortLookupSelection resolve_glm_cohort_lookup(
+    const char* env_value, bool spec_arbiter, bool adaptive, std::uint32_t kmax, bool rejection_windows) {
+    const bool lookup_default = spec_arbiter && adaptive;
+    const bool explicit_env = env_value != nullptr && *env_value != '\0';
+    const bool asked = ::strix::envcfg::parse_flag(env_value, lookup_default, ::strix::EnvFlagMatch::exact);
+    return {asked, explicit_env, asked && spec_arbiter && adaptive && kmax != 0U && !rejection_windows};
+}
 
 // Draft depth for `live` lanes = the lane's fair share of the step's spare rows, ceil((kMaxRows - live) / live), 0 once
 // all anchors fill the forward, or the policy requires one draft per lane and that would exceed the budget.
@@ -111,6 +151,43 @@ struct CohortDecoderConfig {
                                                std::uint32_t rows = kMaxRows) {
     const auto spare = ::strix::serve::cohort_draft_rows(live, rows, !sparse);
     return spare == 0U ? 0U : std::min(kmax, (spare + live - 1U) / live);
+}
+
+[[nodiscard]] inline bool suffix_tail_enabled() noexcept {
+    return ::strix::envcfg::flag("STRIX_SPEC_SUFFIX_TAIL", false);
+}
+
+[[nodiscard]] inline bool miss_budget_enabled() noexcept {
+    return ::strix::envcfg::flag("STRIX_SPEC_MISS_BUDGET", false);
+}
+
+// Default-safe WP-5 suffix-tail adapter for GLM neural draft chains.
+// Returns 0 when disabled, when the chain is empty, on non-matching text, or
+// when `max_total_rows` leaves no room beyond the anchor + existing chain.
+[[nodiscard]] inline unsigned extend_glm_suffix_tail(
+    const ::strix::spec::DualSam& sam, std::vector<std::uint32_t>& chain, unsigned max_total_rows,
+    std::span<const double> costs = {}, double survival = 1.0, double expected = 1.0, double prior = 1.0,
+    unsigned min_match = 4U, unsigned wide_match = 8U, unsigned max_tail = ::strix::spec::kSamMaxDraft) {
+    const unsigned cap = std::min(max_total_rows, ::strix::spec::kSpecMaxVerifyRows);
+    if (chain.empty() || cap <= chain.size() + 1U || max_tail == 0U) return 0U;
+    std::vector<double> fallback_costs;
+    std::span<const double> cost_span = costs;
+    if (cost_span.size() <= cap) {
+        fallback_costs.resize(std::size_t{cap} + 1U, 0.0);
+        const double denom = static_cast<double>(std::max(1U, cap - 1U));
+        for (std::size_t r = 1U; r < fallback_costs.size(); ++r)
+            fallback_costs[r] = 1.0 + static_cast<double>(r - 1U) / denom;
+        cost_span = fallback_costs;
+    }
+    ::strix::spec::SuffixTailPolicy policy{cost_span};
+    policy.survival = survival;
+    policy.expected = expected;
+    policy.prior = prior;
+    policy.max_total_rows = cap;
+    policy.min_match = min_match;
+    policy.wide_match = wide_match;
+    policy.max_tail = max_tail;
+    return ::strix::spec::append_suffix_tail(sam, chain, policy);
 }
 
 template <class Ops>
@@ -143,6 +220,7 @@ public:
             if (cfg_.draft_context.rows_per_slot != 0U)
                 draft_context_ = std::make_unique<::strix::serve::DraftContextTape>(cfg_.slots, cfg_.draft_context);
         }
+        if (cfg_.miss_budget) miss_budget_.resize(cfg_.slots);
     }
 
     void allocate_slots(std::uint32_t lanes) {
@@ -308,12 +386,28 @@ public:
                 c.members = cfg_.slots;
                 c.rows = ops_.prefill_group_rows();
                 c.member_rows = group_member_rows();
+                if (c.members >= 2U && c.rows >= 2U) {
+                    c.max_members_per_pass = std::min<std::uint64_t>(c.members, 64U);
+                    c.max_rows_per_pass = c.rows;
+                }
                 c.reason = "glm-grouped-mtp-bootstrap";
                 return c.with_opt_in_burst(c.rows);
             }
+            c.members = 1U;
+            if (cfg_.media) {
+                c.reason = "glm-group-media";
+            } else if (!cfg_.mtp) {
+                c.reason = "glm-group-no-mtp";
+            } else if constexpr (requires { ops_.prefill_pipeline(); }) {
+                if (ops_.prefill_pipeline() == 2U) c.reason = "glm-group-pipeline-2";
+                else c.reason = "glm-group-engine-unsupported";
+            } else {
+                c.reason = "glm-group-engine-unsupported";
+            }
+            return c;
         }
         c.members = 1U;
-        c.reason = "glm-no-exact-chunked-mtp-bootstrap";
+        c.reason = "glm-group-engine-unsupported";
         return c;
     }
     // Group membership is known only at dispatch. The engine keeps each
@@ -441,7 +535,9 @@ public:
     }
 
     // ---- verify windows (the mixed pass)
-    [[nodiscard]] std::uint32_t max_slot_window() const { return drafts_on() ? cfg_.kmax + 1U : 1U; }
+    [[nodiscard]] std::uint32_t max_slot_window() const {
+        return drafts_on() ? cohort_lookup_draft_cap(cfg_) + 1U : 1U;
+    }
     [[nodiscard]] std::uint32_t max_mixed_rows() const { return cfg_.step_rows; }
     [[nodiscard]] std::uint32_t max_mixed_round_rows() const {
         return ::strix::serve::pair_round_rows(cfg_.lane_spec, cfg_.slots, cfg_.step_rows);
@@ -675,7 +771,12 @@ public:
         probability.clear();
         if (!drafts_on() || room == 0U) return;
         reseed_context(slot);
-        const std::uint32_t want = std::min(room, cfg_.kmax);
+        std::uint32_t want = std::min(room, cfg_.kmax);
+        if (cfg_.miss_budget) {
+            const unsigned capped = miss_budget_[slot].limit(want + 1U);
+            want = capped > 1U ? capped - 1U : 0U;
+            if (want == 0U) return;
+        }
         if (!usable(slot)) return;
         while (ops_.spec_state(slot).drafts.size() < want) {
             (void)ops_.spec_draft(slot);
@@ -685,6 +786,18 @@ public:
         const std::size_t n = std::min<std::size_t>(want, st.drafts.size());
         tokens.assign(st.drafts.begin(), st.drafts.begin() + static_cast<std::ptrdiff_t>(n));
         for (std::size_t j = 0; j < n; ++j) probability.push_back(j < st.conf.size() ? double(st.conf[j]) : 0.0);
+    }
+
+    // Optional miss-budget telemetry feed for a completed pass (no-op when disabled).
+    void observe_miss_budget(std::uint32_t slot, ::strix::spec::MissSample sample,
+                             unsigned rows, unsigned accepted, double plain_ms) noexcept {
+        if (!cfg_.miss_budget || slot >= miss_budget_.size()) return;
+        miss_budget_[slot].observe(sample, rows, accepted, plain_ms);
+    }
+
+    [[nodiscard]] unsigned miss_budget_limit(std::uint32_t slot, unsigned room) const noexcept {
+        if (!cfg_.miss_budget || slot >= miss_budget_.size()) return room;
+        return miss_budget_[slot].limit(room);
     }
 
     [[nodiscard]] bool supports_kv_recompute() const { return true; }
@@ -850,6 +963,7 @@ private:
     ::strix::serve::ScoredRound scored_round_;
     ::strix::serve::CohortVerifyWork work_{};
     std::vector<SpecKeep> kept_;  // committed windows the next engine call settles (commit order)
+    std::vector<::strix::spec::MissBudgetController> miss_budget_;  // allocated only when cfg_.miss_budget is true
 };
 
 // The shared decoder's scheduling data for the GLM pair: drafts are the MTP chain (plus the opt-in per-request lookup,
@@ -876,10 +990,18 @@ private:
     config.prompt_group.short_rows = kGroupShortRows;
     if (c.lane_spec != ::strix::serve::PairLaneSpec::legacy) {
         config.burst_admission = true;
+        // Opt-in one-pass burst admission (STRIX_SERVE_BURST_ONE_PASS=1): preserves default C1/C8 and EXACT timing.
+        config.burst_one_pass = false;
         if (c.lane_spec == ::strix::serve::PairLaneSpec::speculate) {
             ::strix::serve::configure_pair_lane_spec(config, c.slots, c.step_rows, c.mtp_rows, 0.0,
-                                                      config.prior.row_ms, c.price_seeded_drafts && c.batch_mtp);
+                                                      static_cast<double>(spec::kSeededMtpStepMs),
+                                                      c.price_seeded_drafts && c.batch_mtp);
             if (c.lane_spec_regime) ::strix::serve::apply_lane_spec_regime(config);
+            if (c.context_lookup && !config.max_draft_by_live.empty()) {
+                const auto lookup_cap = cohort_lookup_draft_cap(c);
+                config.max_draft = std::max(config.max_draft, lookup_cap);
+                config.max_draft_by_live[0] = std::max(config.max_draft_by_live[0], lookup_cap);
+            }
         }
         return config;
     }
@@ -890,6 +1012,11 @@ private:
     config.max_draft_by_live.resize(c.slots);
     for (std::uint32_t live = 1; live <= c.slots; ++live)
         config.max_draft_by_live[live - 1U] = draft_depth(c.kmax, live, c.sparse_drafts, c.step_rows);
+    if (c.context_lookup && !config.max_draft_by_live.empty()) {
+        const auto lookup_cap = cohort_lookup_draft_cap(c);
+        config.max_draft = std::max(config.max_draft, lookup_cap);
+        config.max_draft_by_live[0] = std::max(config.max_draft_by_live[0], lookup_cap);
+    }
     return config;
 }
 

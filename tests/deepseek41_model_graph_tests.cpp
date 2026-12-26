@@ -29,7 +29,7 @@ ds::TargetModel fixture() {
     model.layers = ds::layer_attributes(model.config);
     for (const auto& t : ds::expected_target_tensors(model.config)) {
         strix::ManifestTensor tensor;
-        tensor.name = t.name; tensor.dimensions = t.dimensions; tensor.ggml_type = t.ggml_type;
+        tensor.name = t.name; tensor.dimensions = t.dimensions; tensor.ggml_type = ds::canonical_type(t.type_mask);
         tensor.role = t.role; tensor.residency = t.residency;
         model.manifest.tensors.push_back(std::move(tensor));
     }

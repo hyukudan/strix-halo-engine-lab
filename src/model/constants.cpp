@@ -289,6 +289,7 @@ void validate_a4_policy(const Value& value) {
 
 void validate_and_project(model_description::ModelDescription& description, std::string_view model,
                           std::span<const std::string_view> lever_names) {
+    (void)model_description::default_context(description);
     (void)pair::partition::declared_spec(description);
     if (const auto* drafter = description.find("drafter"))
         validate_drafter(expect<Value::Table>(*drafter, "drafter", "a table"));

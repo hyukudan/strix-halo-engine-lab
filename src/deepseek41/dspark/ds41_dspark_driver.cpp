@@ -1,10 +1,13 @@
 #include "strix/model_input.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
+#include "strix/spec/hybrid_proposer.hpp"
+#include "strix/spec/selector/drafting.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "strix/spec/verify/prefix_acceptance.hpp"
 #include "strix/spec/window_rate.hpp"
 #include "strix/levers.hpp"
 
+#include <optional>
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -31,8 +34,12 @@ void HostDrafter::append(std::span<const float> main_hidden, std::uint32_t rows)
     }
 }
 Draft HostDrafter::draft(std::uint32_t token) {
-    if (!capture_tail_) return dspark::draft(weights_, state_, token, false, vocabulary_);
-    return draft_block(weights_, state_, token, state_.rings[0].next, nullptr, &tail_, false, vocabulary_);
+    return draft_prefix(token, block_size);
+}
+
+Draft HostDrafter::draft_prefix(std::uint32_t token, std::uint32_t rows) {
+    return draft_block(weights_, state_, token, state_.rings[0].next, nullptr,
+                       capture_tail_ ? &tail_ : nullptr, false, vocabulary_, rows);
 }
 bool HostDrafter::enable_chain(ChainContext context) {
     capture_tail_ = context == ChainContext::tail;
@@ -88,15 +95,45 @@ spec::ExpertWindow expert_window(std::string_view mode) {
     return {384U, 6U, 3.0 * 5120 * 2304 * 40 * (3.02 / 8.0) / 2.0, gbps * 1e9};
 }
 
+std::size_t WindowController::context_bin(std::uint64_t positions) {
+    static_assert(WindowController::context_bins == spec::context_bins);
+    return spec::context_bin(positions);
+}
+
 double WindowController::verify_cost(std::uint32_t rows) const {
-    const double fitted = fitted_verify_cost(rows);
+    return verify_cost(rows, context_);
+}
+
+double WindowController::verify_cost(std::uint32_t rows, std::uint64_t context) const {
+    const double fitted = fitted_verify_cost(rows, context);
     if (rows <= 1U || !expert_.bytes_per_second) return fitted;
-    return std::max(fitted, fitted_verify_cost(1U) + expert_.seconds(1U, rows, 0.0));
+    return std::max(fitted, fitted_verify_cost(1U, context) + expert_.seconds(1U, rows, 0.0));
+}
+
+std::uint32_t WindowController::verify_samples(std::uint32_t rows, std::uint64_t context) const {
+    if (rows > max_rows) return 0U;
+    const auto bin = context_bin(context);
+    return bin == 0U ? costs_.samples[rows] : context_bins_[bin - 1U].samples[rows];
 }
 
 double WindowController::fitted_verify_cost(std::uint32_t rows) const {
+    return fitted_verify_cost(rows, context_);
+}
+
+double WindowController::fitted_verify_cost(std::uint32_t rows, std::uint64_t context) const {
+    const auto bin = context_bin(context);
+    const std::array<float, max_rows + 1U>* src = &costs_.verify;
+    if (bin != 0U) {
+        const auto& bv = context_bins_[bin - 1U].verify;
+        for (std::uint32_t r = 1; r <= max_rows; ++r) {
+            if (bv[r] > 0.0F) {
+                src = &bv;
+                break;
+            }
+        }
+    }
     std::array<double, max_rows + 1U> v{};
-    for (std::uint32_t r = 0; r <= max_rows; ++r) v[r] = static_cast<double>(costs_.verify[r]);
+    for (std::uint32_t r = 0; r <= max_rows; ++r) v[r] = static_cast<double>((*src)[r]);
     const auto x = static_cast<double>(rows);
     if (rows >= 1U && rows <= max_rows && v[rows] > 0.0) return v[rows];
     std::uint32_t lo = 0, hi = 0;
@@ -123,6 +160,42 @@ double WindowController::probability(std::uint32_t depth, float confidence) cons
     return (static_cast<double>(hits_[depth][b]) + 4.0 * q) / (static_cast<double>(seen_[depth][b]) + 4.0);
 }
 
+std::uint32_t WindowController::hybrid_depth(const Draft& draft, std::uint32_t limit) const {
+    limit = std::min(limit, block_size);
+    const auto bin = context_bin(context_);
+    const bool has_r1 = (bin != 0U && context_bins_[bin - 1U].verify[1] > 0.0F) || costs_.verify[1] > 0.0F;
+    if (!(costs_.draft > 0) || !has_r1) return limit;
+    std::array<double, block_size> survival{};
+    double best = 1. / verify_cost(1);
+    std::uint32_t depth = 0;
+    for (unsigned j = 0; j < limit; ++j) {
+        survival[j] = probability(j, draft.confidence[j]);
+        const auto rate = window_rate(j + 1U, survival);
+        if (rate > best) {
+            depth = j + 1U;
+            best = rate;
+        }
+    }
+    return depth;
+}
+
+// Price before packing. Only a prefix is exported, so all later state and
+// acceptance accounting use the same row count, including the anchor.
+std::uint32_t WindowController::safe_drafts(const Draft& draft, std::uint32_t drafts,
+                                             double verify_seconds, double wait_per_row) const {
+    if (drafts < 3 || drafts > block_size || !(wait_per_row > 0)) return drafts;
+    std::array<double, max_rows> survival{1.0}, stall{};
+    double expected = 1;
+    for (unsigned j = 1; j <= drafts; ++j) {
+        survival[j] = survival[j - 1] * probability(j - 1, draft.confidence[j - 1]);
+        expected += survival[j];
+        stall[j] = wait_per_row;
+    }
+    const auto cut = spec::causal_suffix_truncate_row(std::span(survival).first(drafts + 1),
+        verify_seconds / expected, std::span(stall).first(drafts + 1));
+    return static_cast<std::uint32_t>(cut - 1);
+}
+
 double WindowController::pooled(std::uint32_t depth) const {
     std::uint64_t s = 0, h = 0;
     for (std::uint32_t b = 0; b < bins; ++b) s += seen_[depth][b], h += hits_[depth][b];
@@ -133,6 +206,51 @@ double WindowController::window_rate(std::uint32_t drafts, const std::array<doub
     spec::WindowExpectation<double> expected;
     for (std::uint32_t j = 0; j < drafts; ++j) expected.extend(p[j]);
     return expected.tokens / (costs_.draft + verify_cost(drafts + 1U) + costs_.extra);
+}
+
+void WindowController::observe_verify(unsigned rows, double seconds, bool captured, std::uint64_t context) {
+    if (captured) return;
+    if (!rows || rows > max_rows || !(seconds > 0)) return;
+    const auto bin = context_bin(context == ~std::uint64_t{0} ? context_ : context);
+    auto& value = bin == 0U ? costs_.verify[rows] : context_bins_[bin - 1U].verify[rows];
+    auto& samples = bin == 0U ? costs_.samples[rows] : context_bins_[bin - 1U].samples[rows];
+    value = static_cast<float>(samples ? .8 * value + .2 * seconds : seconds);
+    ++samples;
+}
+
+spec::HybridArbiter::Prices WindowController::hybrid_prices(const Draft& draft, unsigned depth) const {
+    spec::HybridArbiter::Prices prices;
+    for (unsigned k = 0; k < prices.seconds.size(); ++k)
+        prices.seconds[k] = verify_cost(k + 1) + costs_.extra;
+    prices.neural_draft_seconds = costs_.draft;
+    spec::WindowExpectation<double> expected;
+    for (unsigned j = 0; j < std::min(depth, block_size); ++j)
+        expected.extend(probability(j, draft.confidence[j]));
+    prices.neural_tokens = expected.tokens;
+    return prices;
+}
+
+static constexpr double native_expert_bytes = 3.0 * 5120 * 2304 / 32 * 17;
+
+void WindowController::observe_native_io(std::span<const double> hits, std::uint64_t bytes,
+                                         std::uint64_t promoted, std::uint64_t wait_ns) {
+    const double served = static_cast<double>(bytes) + static_cast<double>(promoted) * native_expert_bytes;
+    set_native_io(hits, wait_ns ? served / static_cast<double>(wait_ns) : 0.);
+}
+
+void WindowController::set_native_io(std::span<const double> hit_rates, double nvme_gbps) {
+    expert_ = spec::ExpertWindow::streamed(384, 6, native_expert_bytes, hit_rates, nvme_gbps);
+    if (expert_.bytes_per_second && expert_.bytes_per_expert) {
+        // Do not force a full cold verification sweep before pricing the first step.
+        sweep_ = block_size;
+        explore_ = false;
+    }
+}
+
+unsigned WindowController::incremental_limit(const spec::IncrementalStop& stop, unsigned limit) const {
+    return stop.limit(std::min(limit, block_size), costs_.draft + costs_.extra,
+                      [&](unsigned depth) { return pooled(depth); },
+                      [&](unsigned rows) { return fitted_verify_cost(rows); });
 }
 
 bool WindowController::draft_next() {
@@ -152,18 +270,20 @@ bool WindowController::draft_next() {
     return draft;
 }
 
-std::uint32_t WindowController::choose(const Draft& d) {
-    if (sweep_ < block_size) return block_size - sweep_++;
+std::uint32_t WindowController::choose(const Draft& d, unsigned limit) {
+    limit = std::min(limit, block_size);
+    if (!limit) return 0;
+    if (sweep_ < block_size) return std::min(limit, block_size - sweep_++);
     if (explore_) {
         std::uint32_t k = 1;
-        for (std::uint32_t c = 2; c <= block_size; ++c)
-            if (costs_.samples[c + 1U] < costs_.samples[k + 1U]) k = c;
+        for (std::uint32_t c = 2; c <= limit; ++c)
+            if (verify_samples(c + 1U, context_) < verify_samples(k + 1U, context_)) k = c;
         return k;
     }
     std::array<double, block_size + 1U> cost{};
     for (std::uint32_t k = 0; k <= block_size; ++k)
         cost[k] = costs_.draft + verify_cost(k + 1U) + costs_.extra;
-    return spec::best_window_rate(std::span<const double>(cost), 1U, block_size, 0U, 1.0 / cost[0],
+    return spec::best_window_rate(std::span<const double>(cost), 1U, limit, 0U, 1.0 / cost[0],
         [&](std::uint32_t depth) { return probability(depth, d.confidence[depth]); });
 }
 
@@ -382,7 +502,23 @@ std::vector<std::uint32_t> BatchWindowController::choose_rows(std::span<const st
             expected[i].push_back(e);
         }
     }
-    return search(expected, lim, budget, static_cast<int>(drafting));
+    auto rows = search(expected, lim, budget, static_cast<int>(drafting));
+    // Both ranks must receive the same packed prefix. Estimate the exposed
+    // wait before packing, never shorten a rank's already exported union.
+    if (expert_.cold_wait_per_row > 0 && drafting) {
+        double tokens = 0;
+        for (std::size_t i = 0; i < n; ++i) tokens += expected[i][rows[i] - 1U];
+        const double price = step_cost(rows, 0) / tokens;  // exclude draft and commit
+        for (std::size_t i = 0; i < n; ++i) {
+            if (rows[i] <= expert_.min_verify_rows) continue;
+            std::vector<double> survival(rows[i], 1.0), stall(rows[i], expert_.cold_wait_per_row);
+            for (std::size_t j = 1; j < rows[i]; ++j)
+                survival[j] = expected[i][j] - expected[i][j - 1];
+            rows[i] = static_cast<std::uint32_t>(spec::causal_suffix_truncate_row(
+                survival, price, stall, expert_.min_verify_rows));
+        }
+    }
+    return rows;
 }
 
 void BatchWindowController::observe(std::uint32_t slot, const Draft& d, std::uint32_t verified, std::uint32_t accepted) {
@@ -612,23 +748,39 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
     std::vector<std::uint32_t> out{t};
     const bool chaining = chain != nullptr && chain->on();
     if (chaining && !drafter.enable_chain(chain->context)) throw std::invalid_argument("STRIX_DS41_DSPARK_CHAIN2: this drafter has no chained block");
+    std::optional<spec::HybridArbiter> hybrid;
+    if (policy.hybrid_proposer && !chaining) {
+        hybrid.emplace().commit(prompt);
+        hybrid->commit(first);
+    }
     while (out.size() < count) {
         t0 = clock::now();
-        const auto d = drafter.draft(t);
+        auto cap = policy.controller ? policy.controller->incremental_limit(policy.incremental_stop, block_size) : block_size;
+        if (hybrid) hybrid->prepare(count - static_cast<unsigned>(out.size()));
+        if (hybrid && hybrid->skip_neural_draft()) cap = 0;
+        const auto d = cap ? drafter.draft_prefix(t, cap) : Draft{};
         st.draft_seconds += since(t0);
-        std::uint32_t k = policy.choose(d);
+        std::uint32_t k = 0;
+        if (cap) k = policy.controller ? policy.controller->choose(d, cap) : policy.choose(d);
         // Chained window: block 2 from d_5 at p + 5 (never appended); k over both blocks. Off: the incumbent window.
         ChainDraft proposal = chain_draft(d, nullptr);
+        if (hybrid) {
+            const auto prices = policy.controller ? policy.controller->hybrid_prices(d, k)
+                                                  : WindowController{}.hybrid_prices(d, k);
+            const auto copy = hybrid->select(std::span(d.tokens).subspan(1, k), prices);
+            std::copy(copy.begin(), copy.end(), proposal.tokens.begin() + 1);
+            k = static_cast<unsigned>(copy.size());
+        }
         bool chained = false;
-        if (chaining && spec::chain::draft_second_block(chain->policy, block_survival(d.confidence), k, block_size)) {
+        if (cap == block_size && chaining && spec::chain::draft_second_block(chain->policy, block_survival(d.confidence), k, block_size)) {
             t0 = clock::now();
             const auto second = drafter.draft_next_block(d.tokens[block_size], chain->context);
             st.draft_seconds += since(t0);
             proposal = chain_draft(d, &second);
             chained = true;
-            const std::uint32_t cap = std::min(chain->max_drafts, chain_drafts);
-            k = chain->policy.mode == spec::chain::Mode::forced ? cap
-                                                                : choose_chain_drafts(proposal, chain->cost, std::min(k, cap), cap);
+            const std::uint32_t chain_cap = std::min(chain->max_drafts, chain_drafts);
+            k = chain->policy.mode == spec::chain::Mode::forced ? chain_cap
+                                                                : choose_chain_drafts(proposal, chain->cost, std::min(k, chain_cap), chain_cap);
         }
         ++st.windows;
         st.verified += k;
@@ -656,7 +808,13 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
         const auto prefix = spec::prefix_acceptance(k, accepted, out.size() >= count);
         for (std::size_t j = 0; j < prefix.tested && j < block_size; ++j) ++st.reached_at_depth[j];
         // the window policy learns block 1 only (its depths 1..5); a chained window's block-1 part is a full window
-        policy.observe(d, std::min(static_cast<std::uint32_t>(prefix.tested), block_size), std::min(accepted, block_size));
+        const auto depth = hybrid ? hybrid->neural_count() : block_size;
+        if (depth && cap) policy.observe(d, std::min(static_cast<std::uint32_t>(prefix.tested), depth), std::min(accepted, depth));
+        if (hybrid) {
+            auto verified = std::span(proposal.tokens).subspan(1);
+            if (out.size() < count) verified[accepted] = g;
+            hybrid->observe(accepted, verified.first(accepted + (out.size() < count ? 1U : 0U)));
+        }
         if (chained) {
             ++st.chain_windows;
             st.chain_accepted += accepted;
@@ -669,6 +827,7 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
         out.push_back(g);
         t0 = clock::now();
         drafter.append(rows, static_cast<std::uint32_t>(rows.size() / main_width));
+        if (hybrid) hybrid->commit(std::span(out).last(accepted + 1U));
         drafter.add_context(std::span<const std::uint32_t>(out).last(accepted + 1U));
         st.draft_seconds += since(t0);
         t = g;

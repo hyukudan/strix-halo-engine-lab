@@ -43,6 +43,10 @@ void test_config() {
     EXPECT(!batch::Config{}.one_pass);  // the incumbent (one draft per context) is the default
     EXPECT(batch::parse_config("", "", "") == batch::Config{});
     EXPECT(batch::parse_config("1", nullptr, nullptr).one_pass);
+    EXPECT(batch::parse_config(nullptr, nullptr, nullptr, true).one_pass);
+    EXPECT(batch::parse_config("", nullptr, nullptr, true).one_pass);
+    EXPECT(!batch::parse_config("0", nullptr, nullptr, true).one_pass);
+    EXPECT(batch::parse_config("1", nullptr, nullptr, true).one_pass);
     EXPECT(!batch::parse_config("0", "32", "16").one_pass);
     EXPECT(batch::parse_config("1", "48", "32") == (batch::Config{true, 48U, 32U}));
     EXPECT(batch::parse_config("1", "1", "0") == (batch::Config{true, 1U, 0U}));

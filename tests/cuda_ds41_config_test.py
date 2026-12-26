@@ -104,13 +104,45 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
         assert call(["--prompt-rows", str(rows)], base=pack)["wide_prefill_rows"] == rows
     call(["--prompt-rows", "4097"], base=pack, ok=False)
     call(["--prompt-rows", "129"], ok=False)
+    if not baseline_exe:
+        native = ["--native-experts", "DIR/desc.json", "--max-rows", "1"]
+        cfg = call(native + ["--prompt-rows", "4096", "--engram-cache-mb", "32768"])
+        assert not cfg["ooo_subset"]
+        assert cfg["controller_learn"] and cfg["controller_costs"] == "38,62,88,114,140,166,1.6"
+        assert not call(native + ["--no-controller-learn"])["controller_learn"]
+        assert call(native + ["--no-file-tier"])["controller_learn"]
+        assert call(native + ["--controller-costs", "none"])["controller_costs"] == "none"
+        split = call(native + ["--ooo-subset"])
+        assert split["ooo_subset"] and not split["decode_graphs"] and not split["disk_prefetch"]
+        assert not call(native + ["--ooo-subset", "--no-ooo-subset"])["ooo_subset"]
+        call(["--ooo-subset"], ok=False)
+        assert cfg["disk_prefetch"] and cfg["predict"] == 8 and cfg["disk_staging"] == 32
+        assert not cfg["dspark_incremental_stop"]
+        assert call(native + ["--dspark-incremental-stop"])["dspark_incremental_stop"]
+        assert call(native + ["--ram-inclusive-gib", "auto"])["ram_inclusive_gib"] == "auto"
+        assert cfg["ram_inclusive_gib"] == "0" and not cfg["tier_clean_evict"]
+        assert cfg["engram_overlap"] and cfg["engram_device_gate"]
+        off = call(native + ["--no-disk-prefetch", "--disk-staging", "8", "--ram-inclusive-gib", "0",
+                             "--no-engram-overlap", "--predict", "0"])
+        assert not off["disk_prefetch"] and off["disk_staging"] == 8 and off["predict"] == 0
+        assert off["ram_inclusive_gib"] == "0" and not off["engram_device_gate"]
+        assert not call(native + ["--no-engram-device-gate"])["engram_device_gate"]
+        assert not call(native + ["--no-decode-graphs"])["engram_device_gate"]
+        assert call(native, extra={"STRIX_DS41_TIER_CLEAN_EVICT": "1"})["tier_clean_evict"]
+        assert cfg["wide_prefill_rows"] == 4096 and cfg["engram_cache_mb"] == 32768
+        assert cfg["routed_format"] == "cuda-ds41-mxfp4-e8m0-v1" and cfg["tier_hits_first"]
+        assert not call(native, extra={"STRIX_DS41_TIER_HITS_FIRST": "0"})["tier_hits_first"]
+        call(native + ["--engram-cache-mb", "32769"], ok=False)
+        call(native + ["--native-mxfp4-fast"], ok=False)
+        call(native + ["--k2-experts", "K2"], ok=False)
     assert default["trusted"] is False
     call(["--trust-local-slim"], base=pack, ok=False)
     call(["--trust-local-slim", "--receipt", "R", "--weight-verify", "always"], base=pack, ok=False)
     # Make portable equivalent inputs. Private receipt inputs can replace them at test time.
     stats = root / 'keep.jsonl'
     counts = []
-    for ids in default['draft_keep_ids']:
+    keep64 = call(['--draft-keep', '64'])
+    for ids in keep64['draft_keep_ids']:
         row = [0] * 128
         for rank, expert in enumerate(ids):
             row[expert] = 128 - rank
@@ -126,10 +158,11 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     keep_arg = os.environ.get('STRIX_DS41_CONFIG_KEEP', str(stats))
     production = call(['--arena-gib', 'auto', '--spares', '96', '--host-spares', '48', '--predict', '8',
                        '--pressure-spares', '8', '--max-rows', '6', '--window', 'controller', '--controller-scope', 'chat',
-                       '--draft-vocab', 'auto:' + str(vocab), '--draft-keep', '64', '--draft-keep-from', keep_arg,
+                       '--draft-vocab', 'auto:' + str(vocab), '--draft-keep', '0',
                        '--controller-prior', prior_arg, '--controller-costs', '14.8,18.7,26.6,28.9,33.2,37.3,1.6',
                        '--controller-explore', '0', '--wb-defer'])
     assert default == production, {k: (default[k], production[k]) for k in diff(default, production)}
+    assert keep64 == call(['--draft-keep', '64', '--draft-keep-from', keep_arg])
     assert default['census'] is False and default['evict'] in ('auto', 'lru')
     assert default['ce_pacing'] is True
     assert diff(default, call(['--no-ce-pacing'])) == {'ce_pacing'}
@@ -151,7 +184,11 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     assert diff(call(['--no-ce-pacing']), call(['--no-ce-pacing', '--no-wb-stream'])) == {'wb_stream'}
     # Three-tier placement: the file tier (instead of the refusal) is on by default, the RAM tier auto, no clean copies.
     assert default['file_tier'] is True and default['ram_expert_gib'] == 'auto' and default['ram_inclusive_gib'] == '0'
-    assert default['disk_prefetch'] is False and default['disk_staging'] == 8
+    assert default['disk_landings'] == 32
+    assert call(['--disk-landings', '0'])['disk_landings'] == 0
+    assert call(['--winpf'])['winpf'] is True
+    assert call(['--winpf', '--no-winpf'])['winpf'] is False
+    assert default['disk_prefetch'] is False and default['disk_staging'] in (8, 24)
     assert diff(default, call(['--no-file-tier'])) == {'file_tier'}
     assert call(extra={'STRIX_DS41_FILE_TIER': '0'})['file_tier'] is False
     assert call(['--file-tier'], extra={'STRIX_DS41_FILE_TIER': '0'})['file_tier'] is True
@@ -170,12 +207,16 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     # hits_first: default on at max_rows >= 2 (exact), off via env=0 or --baseline
     assert default['tier_hits_first'] == 1 and call(extra={'STRIX_DS41_TIER_HITS_FIRST': '0'})['tier_hits_first'] == 0
     assert not call(['--baseline'], extra={'STRIX_DS41_TIER_HITS_FIRST': '1'})['tier_hits_first']
-    for knob in ('disk_queue_adapt', 'bank_keep', 'clean_evict', 'revert_unused'):
+    for knob in ('disk_queue_adapt', 'clean_evict', 'revert_unused'):
         key = 'tier_' + knob
         override = {'STRIX_DS41_' + key.upper(): '1'}
         assert not default[key] and call(extra=override)[key] == 1
         assert not call(['--baseline'], extra=override)[key]
+    assert default['tier_bank_keep'] == 2
+    assert call(extra={'STRIX_DS41_TIER_BANK_KEEP': '0'})['tier_bank_keep'] == 0
+    assert call(extra={'STRIX_DS41_TIER_BANK_KEEP': '1'})['tier_bank_keep'] == 1
     assert call(extra={'STRIX_DS41_TIER_BANK_KEEP': '2'})['tier_bank_keep'] == 2
+    assert call(['--baseline'], extra={'STRIX_DS41_TIER_BANK_KEEP': '2'})['tier_bank_keep'] == 0
     call(extra={'STRIX_DS41_TIER_BANK_KEEP': '3'}, ok=False)
     assert default['disk_queue'] == 'auto'
     assert call(extra={'STRIX_DS41_DISK_QUEUE': 'auto'})['disk_queue'] == 'auto'
@@ -225,10 +266,10 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     old = call(['--baseline'])
     expected = dict(dsrtxk=False, fuse=False, records_inline=True, router_form=0, qakv_s1=False,
                     q8_r1=False, q8_r1_pad=False, draft_keep=0, draft_keep_ids=[], controller_prior='none',
-                    controller_costs='none', wb_defer=False, controller_scope='run', host_spares=96,
+                    controller_costs='none', controller_learn=False, wb_defer=False, controller_scope='run', host_spares=96,
                     arena_gib=71.5, draft_vocab='full', warmup_graphs='none', residency_seed='none',
                     residency_save='none', engram_cache_mb=0, load_serial=True, attn_warps=0, max_rows=1, pressure_spares=4, lean_state=False, arena_auto=False, evict='lru', ce_pacing=False, wb_stream=False,
-                    file_tier=False, disk_queue=1, drafter='on',
+                    file_tier=False, disk_queue=1, disk_staging=8, tier_bank_keep=0, drafter='on',
                     drafter_select=dict(default['drafter_select'], mode='on', reason='--drafter on; not loaded: no speculative phase'))
     for key, value in expected.items():
         assert old[key] == value, (key, old[key], value)
@@ -242,7 +283,7 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
                         (['--fuse-off'], {'fuse', 'decode_fuse_hc', 'decode_fuse_shared'}), (['--records-inline'], {'records_inline'}),
                         (['--router-pf0'], {'router_form'}), (['--qakv-auto'], {'qakv_s1'}),
                         (['--q8-r1-off'], {'q8_r1'}), (['--q8-r1-pad'], {'q8_r1_pad'}),
-                        (['--draft-keep', '0'], {'draft_keep', 'draft_keep_ids', 'arena_gib'}),
+                        (['--draft-keep', '64'], {'draft_keep', 'draft_keep_ids', 'arena_gib'}),
                         (['--controller-prior', 'none'], {'controller_prior'}),
                         (['--controller-costs', 'none'], {'controller_costs'}),
                         (['--no-wb-defer'], {'wb_defer'}), (['--engram-cache-mb', '0'], {'engram_cache_mb'}),
@@ -250,12 +291,18 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
                         (['--residency-seed', 'none'], {'residency_seed'}),
                         (['--controller-scope', 'run'], {'controller_scope'}),
                         (['--host-spares', '96'], {'host_spares'}),
-                        (['--no-lean-state'], {'lean_state'}), (['--arena-gib', 'fixed'], {'arena_auto'})]:
+                        (['--no-lean-state'], {'lean_state'}), (['--arena-gib', 'fixed'], {'arena_auto'}),
+                        (['--hc-pdl'], {'hc_pdl'}), (['--engram-overlap'], {'engram_overlap'})]:
         assert diff(default, call(flags)) == keys, flags
+    assert default['hc_pdl'] is False and default['engram_overlap'] is False  # opt-in pending their device A/B
+    assert call(['--hc-pdl', '--engram-overlap', '--baseline']) == old
     assert diff(default, call(extra={'DG_LOAD_SERIAL': '1'})) == {'load_serial'}
     assert call(['--baseline'], extra={'DG_LOAD_SERIAL': '0'})['load_serial'] is False
     # Ordering: baseline resets earlier options; later flags override their own items.
     assert call(['--host-spares', '7', '--baseline']) == old
+    assert call(['--no-controller-learn', '--baseline']) == old
+    assert call(['--controller-learn', '--baseline']) == old
+    assert call(['--baseline', '--controller-learn'])['controller_learn'] is True
     assert call(['--baseline', '--host-spares', '7'])['host_spares'] == 7
     assert call(['--arena-gib', 'auto', '--baseline'])['arena_auto'] is False
     assert call(['--baseline', '--lean-state'])['lean_state'] is True
@@ -357,7 +404,10 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
         assert v['effective'] in ('on', 'on (serve only)'), (k, v)
     assert 'prompt_layer_major pending, not used' in call(raw=True).stderr
     fast = call(['--profile', 'fast'], profile=True)
-    assert dict(fast, profile=None) == dict(call(), profile=None)  # every qualified fast lever is today's default
+    # FAST also selects hybrid drafting on a non-native target.
+    ordinary = call()
+    assert not ordinary["hybrid_proposer"] and fast["hybrid_proposer"]
+    assert dict(fast, profile=None) == dict(ordinary, profile=None, hybrid_proposer=True)
     fr = fast['profile']
     assert fr['profile'] == 'fast' and fr['pending'] == ['prompt_layer_major'] and fr['qualification'] == 'qualified'
     lm = fr['levers']['prompt_layer_major']
@@ -385,8 +435,22 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     assert call(['--profile', 'fast', '--baseline']) == old  # --baseline still restores the reference forms
     assert lv(['--evict', 'lru'])['evict_auto'] == dict(lv()['evict_auto'], value='lru', status='explicit-cli', effective='lru')
     assert lv(['--controller-prior', 'none'])['controller']['effective'] == 'custom'
-    for bad in (['--profile', 'turbo'], ['--profile']):
-        assert 'profile' in call(bad, ok=False).stderr
+    turbo = ['--profile', 'turbo']
+    tr = call(turbo, profile=True)
+    assert tr['profile']['profile'] == 'turbo' and tr['profile']['levers'] == fr['levers']
+    assert tr['session_dir'].endswith('ds41-rtx-turbo-v1')
+    assert not tr['fast_attention'] and not tr['fast_index']
+    opts = ['--fast-attention', '--fast-index', '--fast-dense', '--prompt-tile-kernels', '--hc-pdl']
+    exp = call(turbo + opts, profile=True)
+    assert set(exp['profile']['unqualified']) == {'fast_attention', 'fast_index', 'fast_dense'}
+    for flag in opts:
+        key = flag[2:].replace('-', '_')
+        assert exp[key] and exp['profile']['levers'][key]['effective'] == 'on'
+    assert not call(turbo + opts + ['--baseline'])['fast_attention']
+    call(turbo + ['--fast-index'], ok=False)
+    call(['--profile', 'exact', '--fast-attention'], ok=False)
+    call(['--profile', 'exact', '--fast-dense'], ok=False)
+    assert 'profile' in call(['--profile'], ok=False).stderr
     call(extra={'STRIX_DS41_PROFILE': 'Fast'}, ok=False)
     assert call([*worker, '--profile', 'fast'], profile=True)['profile']['levers']['warmup_graphs']['effective'] == 'on'
     # --drafter auto|on|off: default auto, env, CLI over env, --baseline = on (in order), bad values refused
@@ -433,7 +497,7 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     assert sel['room_bytes'] == round(0.002 * 2**30) - 1024 + round(0.001 * 2**30) and sel['read_locations'] == 1, sel
     assert '1 read location' in sel['reason'] and off['arena_gib'] == 80, (sel, off['arena_gib'])  # no drafter: its arena default
     on = call(['--drafter', 'on'], base=tiny)
-    assert on['drafter_select']['loaded'] is True and on['drafter_select']['file_tier_expected'] is True and on['arena_gib'] == 74.8
+    assert on['drafter_select']['loaded'] is True and on['drafter_select']['file_tier_expected'] is True and on['arena_gib'] == 71.5
     assert call(['--no-file-tier'], base=tiny)['drafter_select']['loaded'] is True
     assert call(['--ram-total-gib', '1'], base=tiny)['drafter_select']['loaded'] is True  # every expert fits
     stripes = root / 'stripes'

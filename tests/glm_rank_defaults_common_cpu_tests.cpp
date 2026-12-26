@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -313,7 +314,7 @@ void test_glm_turbo_pair_and_scope() {
         link[i].link_gbps = 40.0;
     }
     CHECK(rd::measured_prefill_pair(device, link, false));
-    CHECK(!rd::measured_prefill_pair(device, link, true));
+    CHECK(!rd::measured_prefill_pair(device, link, true));  // 2x2x40+direct has no timing receipt
     link[3].link_gbps = 20.0;
     CHECK(!rd::measured_prefill_pair(device, link, false));
     link[3].link_gbps = 40.0;
@@ -328,22 +329,40 @@ void test_glm_turbo_pair_and_scope() {
     CHECK(rd::prefill_settings(rd::kMeasuredPrefillLayouts[0], true) == rd::kTurboPrefillSettings);
     CHECK(rd::prefill_settings(rd::kMeasuredPrefillLayouts[0], false) == rd::kFullScratchPrefillSettings);
     CHECK(rd::prefill_link(link, false) == "usb4-host-2x2x40");
-    // USB4 layout 2bq: one host stream per cable (data1 is gpu_direct). The host route is a measured layout with its own
-    // execution key (no literal row timed on layout 1 matches it); the GPU-direct route is not measured.
+    // USB4 layout 2bq: one host stream per cable (data1 is gpu_direct). Both host and +direct (--transport usb4gpu)
+    // layouts are measured with distinct execution keys (no literal row timed on layout 1 matches them).
     std::array<Stream, 2> link2bq{{{"0", 40.0}, {"1", 40.0}}};
     CHECK(rd::measured_prefill_pair(device, link2bq, false));
-    CHECK(!rd::measured_prefill_pair(device, link2bq, true));
+    CHECK(rd::measured_prefill_pair(device, link2bq, true));
     CHECK(rd::prefill_link(link2bq, false) == "usb4-host-2x1x40");
+    CHECK(rd::prefill_link(link2bq, true) == "usb4-host-2x1x40+direct");
     CHECK(rd::prefill_settings(rd::prefill_link(link2bq, false), true) != rd::kTurboPrefillSettings);
+    CHECK(rd::prefill_settings(rd::prefill_link(link2bq, true), true) !=
+          rd::prefill_settings(rd::prefill_link(link2bq, false), true));
     CHECK(rd::single_lane_prefill(true, 8192, 8448, 8192, 64, true, rd::prefill_link(link2bq, false)).link == "usb4-host-2x1x40");
+    CHECK(rd::single_lane_prefill(true, 8192, 8448, 8192, 64, true, rd::prefill_link(link2bq, true)).link == "usb4-host-2x1x40+direct");
     // The same host route with both cables negotiated at 20 Gb/s: a measured layout with its own key; +direct is not.
     std::array<Stream, 2> link2bq20{{{"0", 20.0}, {"1", 20.0}}};
     CHECK(rd::measured_prefill_pair(device, link2bq20, false));
-    CHECK(!rd::measured_prefill_pair(device, link2bq20, true));
+    CHECK(!rd::measured_prefill_pair(device, link2bq20, true));  // 2x1x20+direct has no timing receipt
     CHECK(rd::prefill_link(link2bq20, false) == "usb4-host-2x1x20");
     CHECK(rd::prefill_settings(rd::prefill_link(link2bq20, false), true) != rd::prefill_settings("usb4-host-2x1x40", true));
+    // Single-cable, uneven, mixed-rate, and unknown layouts decline for both host and +direct.
     std::array<Stream, 1> one_cable{{{"0", 40.0}}};
     CHECK(!rd::measured_prefill_pair(device, one_cable, false));
+    CHECK(!rd::measured_prefill_pair(device, one_cable, true));
+    std::array<Stream, 3> uneven{{{"0", 40.0}, {"0", 40.0}, {"1", 40.0}}};
+    CHECK(!rd::measured_prefill_pair(device, uneven, false));
+    CHECK(!rd::measured_prefill_pair(device, uneven, true));
+    std::array<Stream, 2> mixed_rate{{{"0", 40.0}, {"1", 20.0}}};
+    CHECK(!rd::measured_prefill_pair(device, mixed_rate, false));
+    CHECK(!rd::measured_prefill_pair(device, mixed_rate, true));
+    std::array<Stream, 2> unknown_xdomain{{{"", 40.0}, {"1", 40.0}}};
+    CHECK(!rd::measured_prefill_pair(device, unknown_xdomain, false));
+    CHECK(!rd::measured_prefill_pair(device, unknown_xdomain, true));
+    std::array<Stream, 0> empty_streams{};
+    CHECK(!rd::measured_prefill_pair(device, empty_streams, false));
+    CHECK(!rd::measured_prefill_pair(device, empty_streams, true));
     // RoCE v2 25 Gb/s RDMA with GPU-direct is a measured layout with its own execution key; host-only and other
     // unmeasured RDMA rates decline.
     const auto rdma25_direct = strix::dist::classify_rdma_link(25U, true);
@@ -792,6 +811,73 @@ void test_prefill_wire_seqpar_route() {
     CHECK(rd::prefill_seqpar_decline(2, "comm", false, "gemv", 8192, "auto") == nullptr);
     CHECK(std::string_view(rd::prefill_seqpar_decline(2, "comm", false, "gemv", 8192, "0")).starts_with("disabled"));
     CHECK(std::string_view(rd::prefill_seqpar_decline(1, "comm", false, "gemv", 8192, "auto")) == "requires TP2");
+    CHECK(std::string_view(rd::prefill_seqpar_decline(2, "comm", false, "gemv", 8192, "auto", true)) == "direct DeviceExchange");
+    CHECK(rd::prefill_seqpar_decline(2, "comm", false, "gemv", 8192, "1", true) == nullptr);
+    // Direct DeviceExchange x {fast, turbo}: profile-selected pf_wire_bf16 and turbo decode wire decline cleanly to
+    // FP32, while explicit STRIX_GLM_PF_WIRE_BF16=1 is refused unless STRIX_GLM_PF_SEQPAR=1 forces seqpar, and
+    // explicit --decode-xch xfer keeps Xfer decode routing.
+    for (const char* tier : {"fast", "turbo"}) {
+        auto req = rd::scan({"--profile", tier, "--prefill", "gemv"});
+        req.direct_available = true;
+        const auto declined = rd::resolve(req, lookup(Env{}));
+        CHECK(!declined.wire_bf16_on && !declined.wire_bf16_profile && declined.wire_bf16_source == "route-declined");
+        CHECK(declined.product && declined.product->find("pf_wire_bf16")->value == "0");
+        CHECK(declined.decode_xch.value == "comm" && declined.decode_xch.source == "direct");
+        CHECK(!declined.decode_wire.packed());
+        bool recorded = false;
+        for (const auto& row : declined.product->declines())
+            recorded |= row.lever == "pf_wire_bf16" && row.reason.find("direct DeviceExchange") != std::string::npos;
+        CHECK(recorded);
+        const auto text = rd::print(declined);
+        CHECK(text.find("effective prefill-wire=fp32 (route-declined)") != std::string::npos);
+        CHECK(text.find("effective pf-seqpar=declined (requested auto; direct DeviceExchange)") != std::string::npos);
+        // Explicit STRIX_GLM_PF_WIRE_BF16=1 is still refused under direct unless seqpar is forced.
+        bool refused = false;
+        try { (void)rd::resolve(req, lookup(Env{{"STRIX_GLM_PF_WIRE_BF16", "1"}})); }
+        catch (const std::invalid_argument& e) {
+            refused = std::string(e.what()).find("direct DeviceExchange") != std::string::npos;
+        }
+        CHECK(refused);
+        // Explicit STRIX_GLM_PF_SEQPAR=1 restores pf_wire_bf16 under direct.
+        const auto forced_seqpar = rd::resolve(req, lookup(Env{{"STRIX_GLM_PF_SEQPAR", "1"}}));
+        CHECK(forced_seqpar.wire_bf16_on && forced_seqpar.wire_bf16_profile);
+        // Explicit --decode-xch xfer is honored under direct (and keeps turbo i8b64 decode wire).
+        auto xfer_req = rd::scan({"--profile", tier, "--prefill", "gemv", "--decode-xch", "xfer"});
+        xfer_req.direct_available = true;
+        const auto xfer_eff = rd::resolve(xfer_req, lookup(Env{}));
+        CHECK(xfer_eff.decode_xch.value == "xfer" && xfer_eff.decode_xch.source == "explicit");
+        CHECK(xfer_eff.decode_wire.packed() == (std::string_view(tier) == "turbo"));
+
+        // Post-transport reconciliation (apply_direct_route): declines profile-selected wires after open_pair(),
+        // exporting STRIX_GLM_PF_WIRE_BF16=0, while leaving explicit switches armed.
+        auto live = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv"}), lookup(Env{}));
+        CHECK(live.wire_bf16_on && live.wire_bf16_profile);
+        std::map<std::string, std::string> overwritten;
+        rd::apply_direct_route(live, true, [&](const char* k, const char* v) { overwritten[k] = v; }, lookup(Env{}));
+        CHECK(!live.wire_bf16_on && !live.wire_bf16_profile && live.wire_bf16_source == "route-declined");
+        CHECK(overwritten["STRIX_GLM_PF_WIRE_BF16"] == "0");
+        CHECK(live.decode_xch.value == "comm" && !live.decode_wire.packed());
+        auto live_explicit = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv"}),
+                                         lookup(Env{{"STRIX_GLM_PF_WIRE_BF16", "1"},
+                                                    {"STRIX_GLM_XPORT_FMT", "bf16"},
+                                                    {"STRIX_GLM_PAIR_RUN_AHEAD", "1"}}));
+        CHECK(live_explicit.pair_run_ahead.on);
+        overwritten.clear();
+        rd::apply_direct_route(live_explicit, true, [&](const char* k, const char* v) { overwritten[k] = v; },
+                               lookup(Env{{"STRIX_GLM_PF_WIRE_BF16", "1"},
+                                          {"STRIX_GLM_XPORT_FMT", "bf16"},
+                                          {"STRIX_GLM_PAIR_RUN_AHEAD", "1"}}));
+        CHECK(live_explicit.wire_bf16_on && !overwritten.contains("STRIX_GLM_PF_WIRE_BF16"));
+        CHECK(live_explicit.decode_wire.packed());
+        CHECK(!live_explicit.pair_run_ahead.on &&
+              live_explicit.pair_run_ahead.reason.rfind("declined: ", 0) == 0);
+        // Explicit --decode-xch xfer keeps both decode_xch and pair_run_ahead armed on direct routes.
+        auto live_xfer = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv", "--decode-xch", "xfer"}),
+                                     lookup(Env{{"STRIX_GLM_PAIR_RUN_AHEAD", "1"}}));
+        rd::apply_direct_route(live_xfer, true, [&](const char* k, const char* v) { overwritten[k] = v; },
+                               lookup(Env{{"STRIX_GLM_PAIR_RUN_AHEAD", "1"}}));
+        CHECK(live_xfer.decode_xch.value == "xfer" && live_xfer.pair_run_ahead.on);
+    }
     const auto on = rd::resolve(rd::scan({"--profile", "fast", "--prefill", "gemv"}), lookup(Env{}));
     CHECK(on.wire_bf16_on && on.wire_bf16_qualification == "fast-gate-v2-pass");
     const auto exact = rd::resolve(rd::scan({"--profile", "exact", "--prefill", "gemv"}), lookup(Env{}));
@@ -819,10 +905,10 @@ void test_prefill_wire_admission() {
     using strix::profile::Status;
     for (const char* tier : {"fast", "turbo"}) {
         const auto on = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv"}), lookup(Env{}));
-        CHECK(on.wire_bf16_on && on.wire_bf16_profile && on.product);
-        CHECK(on.product->find("pf_wire_bf16")->value == "1" && on.product->find("pf_wire_bf16")->status == Status::set);
+        CHECK(on.wire_bf16_on && on.wire_bf16_profile && !on.wire_int8_on && on.product);
         CHECK(rd::print(on).find("effective prefill-wire=glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32; qualification fast-gate-v2-pass) (profile)") !=
               std::string::npos);
+        CHECK(on.product->find("pf_wire_bf16")->value == "1" && on.product->find("pf_wire_bf16")->status == Status::set);
         // The tier's switch is what apply_env exports for the exchange.
         std::map<std::string, std::string> exported;
         rd::apply_env(on, [&](const char* key, const char* value) { exported[key] = value; });
@@ -875,7 +961,8 @@ void test_prefill_wire_admission() {
         CHECK(rd::resolve(bound, lookup(Env{})).wire_bf16_profile);
         bound.startup_device = "gfx1150";
         const auto other = rd::resolve(bound, lookup(Env{}));
-        CHECK(!other.wire_bf16_on && !other.wire_bf16_profile && other.product->find("pf_wire_bf16")->value == "0");
+        CHECK(!other.wire_bf16_on && !other.wire_bf16_profile && !other.wire_int8_on &&
+              other.product->find("pf_wire_bf16")->value == "0");
         CHECK(other.product->find("pf_wire_bf16")->status == Status::pending);
         CHECK(rd::print(other).find("effective prefill-wire=fp32 (default)") != std::string::npos);
         exported.clear();
@@ -902,6 +989,76 @@ void test_prefill_wire_admission() {
     CHECK(!plain.wire_bf16_on && !plain.product);
 }
 
+void test_pf_wmma_route_receipt() {
+    namespace rr = strix::route;
+    const auto find_lever = [](std::string_view name) -> std::optional<rr::Lever> {
+        for (const auto& l : rr::levers())
+            if (l.name == name) return l;
+        return std::nullopt;
+    };
+    const auto count_lever = [](std::string_view name) {
+        std::size_t n = 0;
+        for (const auto& l : rr::levers())
+            if (l.name == name) ++n;
+        return n;
+    };
+    rd::ModelFacts facts;
+    facts.mtp_complete = true;
+    const auto req = rd::scan({"--profile", "fast", "--world", "2", "--xch", "comm", "--decode", "16",
+                               "--prefill", "gemv", "--decode-xch", "xfer", "--identity", "r1b", "--mtp-spec", "1"});
+    const auto eff = rd::resolve(req, lookup(Env{}), facts);
+    const auto admitted_work = rd::single_lane_prefill(true, 8192, 16384, 8192, 64, true);
+
+    // 1. Startup record with STRIX_GLM_PF_WMMA unset records exact/disabled (apps/glm_route_levers.hpp).
+    rr::reset();
+    rr::lever("glm.pf_wmma", "default", "exact", rr::Reason::disabled);
+    const auto startup_fp = rr::fingerprint();
+    const auto initial = find_lever("glm.pf_wmma");
+    CHECK(initial.has_value());
+    CHECK(initial && initial->requested == "default" && initial->effective == "exact" &&
+          initial->reason == rr::Reason::disabled);
+
+    // 2. Pair vote selects glm-pf-wmma-x: glm.pf_wmma_prompt records f16_wmma/selected (numeric=false);
+    //    startup glm.pf_wmma and numerical fingerprint stay unchanged.
+    const bool selected = rd::select_prefill_wmma(req, eff, lookup(Env{}), admitted_work);
+    CHECK(selected);
+    rd::report_prefill_wmma(0, req, eff, lookup(Env{}), admitted_work, selected);
+    CHECK(rr::fingerprint() == startup_fp);
+    CHECK(count_lever("glm.pf_wmma_prompt") == 1U);
+    const auto after_select = find_lever("glm.pf_wmma_prompt");
+    CHECK(after_select.has_value());
+    CHECK(after_select && !after_select->numeric && after_select->requested == "default" &&
+          after_select->effective == "f16_wmma" && after_select->reason == rr::Reason::selected &&
+          after_select->detail.find("matched 8060S TP2 ladder row") != std::string::npos);
+    const auto startup_after_select = find_lever("glm.pf_wmma");
+    CHECK(startup_after_select && startup_after_select->effective == "exact" &&
+          startup_after_select->reason == rr::Reason::disabled);
+
+    // 3. Pair vote declines (pair_ready=false): glm.pf_wmma_prompt records exact/wrong_route; fingerprint unchanged.
+    const auto declined_work = rd::single_lane_prefill(false, 8192, 16384, 8192, 128);
+    const bool declined = rd::select_prefill_wmma(req, eff, lookup(Env{}), declined_work);
+    CHECK(!declined);
+    rd::report_prefill_wmma(0, req, eff, lookup(Env{}), declined_work, declined);
+    CHECK(rr::fingerprint() == startup_fp);
+    CHECK(count_lever("glm.pf_wmma_prompt") == 1U);
+    const auto after_decline = find_lever("glm.pf_wmma_prompt");
+    CHECK(after_decline.has_value());
+    CHECK(after_decline && !after_decline->numeric && after_decline->requested == "default" &&
+          after_decline->effective == "exact" && after_decline->reason == rr::Reason::wrong_route);
+
+    // 4. Explicit STRIX_GLM_PF_WMMA=0: reason and detail agree, fingerprint unchanged.
+    Env env_off;
+    env_off["STRIX_GLM_PF_WMMA"] = "0";
+    rd::report_prefill_wmma(0, req, eff, lookup(env_off), admitted_work, false);
+    CHECK(rr::fingerprint() == startup_fp);
+    CHECK(count_lever("glm.pf_wmma_prompt") == 1U);
+    const auto after_off = find_lever("glm.pf_wmma_prompt");
+    CHECK(after_off.has_value());
+    CHECK(after_off && !after_off->numeric && after_off->requested == "0" &&
+          after_off->effective == "exact" && after_off->reason == rr::Reason::disabled &&
+          after_off->detail.find("disabled (STRIX_GLM_PF_WMMA=0)") != std::string::npos);
+}
+
 int main() {
     test_prefill_wire_admission();
     test_weight_only_requests();
@@ -919,6 +1076,7 @@ int main() {
     test_glm_turbo_pair_and_scope();
     test_glm_exact_index_score_routes();
     test_partial_receipt();
+    test_pf_wmma_route_receipt();
     std::printf("glm defaults common cpu tests: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

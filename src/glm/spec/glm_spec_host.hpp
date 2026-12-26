@@ -91,6 +91,7 @@ bool window_gate_open(const CostTable& t, float conf1);
 // Extend when S_next * (C_k / E_k) exceeds 1.03 times the incremental verify + extension cost.
 struct WindowEstimate { unsigned k = 0; float survival = 1, expected = 1, cycle_ms = 0; };
 bool window_extend(const CostTable&, const WindowEstimate&, float p_next, unsigned kmax);
+inline constexpr float kSeededMtpStepMs = 2.4F;  // TP2 Xfer MTP extension step prior (ms)
 bool valid_cost_table(const CostTable&);
 CostTable seeded_cost_table();
 void store_cost_table(const CostTable&, std::span<float, 11>);
@@ -105,6 +106,13 @@ private:
     static unsigned bin(float confidence);
     std::uint32_t trials_[8][8] = {}, successes_[8][8] = {};
 };
+
+// Layer 45 catch-up already paid for seed.draft; a gate-open seed must not be discarded by "plain" probes.
+inline bool has_paid_mtp_seed(bool has_seed, bool adaptive, const CostTable& table,
+                              const Calibration& calibration, float seed_confidence) {
+    if (!has_seed) return false;
+    return !adaptive || window_gate_open(table, calibration.probability(1, seed_confidence));
+}
 
 // ---- KDA rows of one slot with deferred replay (design notes section 3.2).
 // The committed state lags the committed text by the `pending` rows of the last verify (rows 0 .. m). The next verify

@@ -17,7 +17,8 @@
 namespace strix::moe_core {
 
 inline bool hip_moe_round_trace_enabled() {
-    return envcfg::flag("STRIX_HIP_MOE_ROUND_TRACE", false, EnvFlagMatch::exact);
+    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_ROUND_TRACE", false, EnvFlagMatch::exact);
+    return enabled;
 }
 
 // Observe the actual MoE dispatch once per target phase, width and path.

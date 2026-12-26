@@ -22,7 +22,7 @@ namespace strix::device {
 
 struct Capabilities;
 
-enum class ArchMask : std::uint8_t {
+enum class ArchMask : std::uint32_t {
     none = 0,
     sm120 = 1U << 0U,
     gfx1151 = 1U << 1U,
@@ -31,14 +31,21 @@ enum class ArchMask : std::uint8_t {
     gfx1150 = 1U << 4U,
     gfx1152 = 1U << 5U,
     gfx1153 = 1U << 6U,
+    gfx1200 = 1U << 7U,
+    gfx1201 = 1U << 8U,
+    gfx942 = 1U << 9U,
+    gfx950 = 1U << 10U,
+    sm100 = 1U << 11U,
+    sm103 = 1U << 12U,
+    sm130 = 1U << 13U,
 };
 
 constexpr ArchMask operator|(ArchMask lhs, ArchMask rhs) noexcept {
-    return static_cast<ArchMask>(static_cast<unsigned>(lhs) | static_cast<unsigned>(rhs));
+    return static_cast<ArchMask>(static_cast<std::uint32_t>(lhs) | static_cast<std::uint32_t>(rhs));
 }
 
 constexpr ArchMask operator&(ArchMask lhs, ArchMask rhs) noexcept {
-    return static_cast<ArchMask>(static_cast<unsigned>(lhs) & static_cast<unsigned>(rhs));
+    return static_cast<ArchMask>(static_cast<std::uint32_t>(lhs) & static_cast<std::uint32_t>(rhs));
 }
 
 [[nodiscard]] ArchMask arch_mask(std::string_view arch) noexcept;
@@ -96,6 +103,18 @@ struct LaunchSite {
     std::uint32_t rows = 1;
     const void* backend_args = nullptr;
     std::uint64_t bytes_written = 0;
+};
+
+// Calibration inputs for roofline kernel cost estimation:
+//   cost_us = launch_overhead_us * launches +
+//             max((weight_bytes + state_bytes + bytes_written) / (BW * bandwidth_efficiency),
+//                 2 * macs / (operand_peak_tops * compute_efficiency)).
+struct CostCalibration {
+    double launch_overhead_us = 0.0;     // Per-launch host/command-processor overhead in microseconds.
+    double bandwidth_efficiency = 1.0;   // Effective fraction of profile.memory_gbytes_ps in (0, 1].
+    double compute_efficiency = 1.0;     // Effective fraction of operand peak TOPS in (0, 1].
+    bool price_unpriced_fallback = true; // Price unpriced (+inf) entries via roofline fallback.
+    bool price_dp4a_from_fp32 = true;    // Estimate scalar i8_dp4a at 4x fp32 peak when fp32 is present.
 };
 
 struct LauncherRef {
@@ -167,9 +186,39 @@ private:
     std::map<KernelKey, std::list<const KernelEntry*>, Less> entries_;
 };
 
-// Bind one step of the compiled serial schedule to a typed HIP launcher. The
-// native launcher data is retained by the existing model/runtime owner.
+// Bind one step of the compiled serial schedule to a typed HIP launcher for the
+// qualified gfx1151 default target (preserved for SerialLauncherBinder callers).
+// The native launcher data is retained by the existing model/runtime owner.
 [[nodiscard]] const ExecutionLauncher* bind_hip_serial_stage(
     const ExecutionKernelBinding& step, std::uint32_t rows, const ExecutionLauncher* launcher);
+
+// Bind one step of the compiled serial schedule for an explicit observed HIP
+// architecture mask or runtime capabilities. Explicitly refuses (returns nullptr)
+// any target whose serial stage is not registered/qualified for the observed arch.
+[[nodiscard]] const ExecutionLauncher* bind_hip_serial_stage_for_arch(
+    const ExecutionKernelBinding& step, std::uint32_t rows, const ExecutionLauncher* launcher,
+    device::ArchMask arch);
+[[nodiscard]] const ExecutionLauncher* bind_hip_serial_stage_for_arch(
+    const ExecutionKernelBinding& step, std::uint32_t rows, const ExecutionLauncher* launcher,
+    const device::Capabilities& caps);
+
+// Dense peak TFLOPS / TOPS for an operand class from a device profile.
+// a4_imma uses peaks.fp4 when stated, else 2x peaks.int8 (e.g. RDNA 3.5 IU4 WMMA).
+// When dp4a_from_fp32 is true, i8_dp4a is priced at 4x peaks.fp32 (4 INT8 MACs per FP32 SIMT cycle).
+[[nodiscard]] double operand_peak_tops(OperandClass act, const device::Peaks& peaks,
+                                       bool dp4a_from_fp32 = false) noexcept;
+
+// Calibrated roofline estimate for a catalog entry. Preserves custom finite entry costs,
+// applies launch overhead and BW/compute efficiency to roofline estimates, accounts for
+// bytes_written, and optionally prices unpriced (+inf) entries using the operand roofline.
+[[nodiscard]] EntryCost calibrated_cost(const KernelEntry& entry, const LaunchSite& site,
+                                        const device::Profile& profile,
+                                        const CostCalibration& calibration = {}) noexcept;
+
+// Default architecture planning profile when no explicit device::Profile is supplied.
+// Measured/qualified targets populate their calibrated rates; unmeasured targets label
+// public-spec constants with unmeasured=true; unknown/ambiguous targets return a
+// conservative unqualified profile (zero rates, unmeasured=true).
+[[nodiscard]] device::Profile default_arch_profile(device::ArchMask arch) noexcept;
 
 } // namespace strix::exec

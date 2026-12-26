@@ -103,6 +103,9 @@ public:
     static constexpr std::uint64_t external_warm_cycles=2;
     void set_external_adaptive(bool enabled) noexcept {external_adaptive_=enabled;}
     [[nodiscard]] bool external_adaptive() const noexcept {return external_adaptive_;}
+    // Depth-1 (k = 0 -> R2 verify) confidence threshold; defaults to min_probability.
+    void set_depth1_min_probability(float p);
+    [[nodiscard]] float depth1_min_probability() const noexcept {return depth1_min_probability_;}
     // Wall time from the previous verified cycle to the end of this one (owner or `serial`, emitted > 0).
     // An owner's first window pays one-time admission and first touch: it is not a sample.
     void observe(std::size_t owner,std::size_t emitted,double ms,
@@ -161,6 +164,7 @@ private:
     std::uint64_t prior_age_=0; // observed cycles since the priors were seeded
     MtpWindowCostEstimate::Model model_;
     float min_probability_;
+    float depth1_min_probability_;
     bool timing_independent_=false,price_draft_=false,seed_short_prompt_costs_=false;
     bool external_adaptive_=mtp_external_width_adapt_default(),external_pass_=false;
     std::uint64_t external_cycles_=0; // external block cycles this session has chosen for

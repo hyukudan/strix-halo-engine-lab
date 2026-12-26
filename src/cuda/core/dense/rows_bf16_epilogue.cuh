@@ -8,7 +8,7 @@
 
 namespace strix::cuda_core {
 
-enum class Bf16Fp32Store { round, softcap };
+enum class Bf16Fp32Store { round, softcap, identity };
 
 template <Bf16Fp32Store Kind>
 struct Bf16Store {
@@ -16,7 +16,7 @@ struct Bf16Store {
     __device__ float operator()(float value) const {
         if constexpr (Kind == Bf16Fp32Store::softcap)
             core::row_transforms::Bf16Softcap{&value, cap}(0);
-        else
+        else if constexpr (Kind == Bf16Fp32Store::round)
             core::row_transforms::Bf16Round{&value}(0);
         return value;
     }

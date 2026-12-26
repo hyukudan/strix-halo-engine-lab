@@ -17,6 +17,9 @@
 #include "strix/serve/engine.hpp"
 #include "strix/serve/prefill_interleave.hpp"
 #include "strix/serve/row_budget.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/spec/cost/miss_budget_controller.hpp"
+#include "strix/spec/lookup/suffix_tail.hpp"
 #include "strix/spec/selector/arm_selector.hpp"
 #include "strix/spec/selector/drafting.hpp"
 #include "strix/session/prefill_session.hpp"
@@ -164,6 +167,10 @@ struct LeadConfig {
     bool g2 = false;
     bool g2_sparse = false;   // allow drafts for a subset of the active slots when rows are tight
     bool spec_lookup = false;  // shared lookup and arm selection per greedy batch lane
+    // WP-5 suffix-tail extension (STRIX_SPEC_SUFFIX_TAIL=1, default off) and
+    // miss-budget width gating (STRIX_SPEC_MISS_BUDGET=1, default off).
+    bool suffix_tail = strix::envcfg::flag("STRIX_SPEC_SUFFIX_TAIL", false);
+    bool miss_budget = strix::envcfg::flag("STRIX_SPEC_MISS_BUDGET", false);
     unsigned kmax = 3;
     unsigned g2_retry = 16;
     // RTX prefill route (off when unset): a prompt of >= import_min_tokens is announced to both ranks (import_expect)
@@ -358,12 +365,15 @@ public:
 
 private:
     struct LaneDrafts {
-        explicit LaneDrafts(std::span<const std::uint32_t> prompt) {
+        explicit LaneDrafts(std::span<const std::uint32_t> prompt, bool with_suffix = false) {
             context.commit(prompt);
+            if (with_suffix) suffix.emplace(prompt);
             selector.add("mtp");
             copy_arm = selector.add("lookup", 0.0, [this](std::uint64_t, std::uint32_t) { return !copy.tokens.empty(); });
         }
         strix::spec::ContextProposer context;
+        std::optional<strix::spec::DualSam> suffix;
+        strix::spec::MissBudgetController miss_budget;
         strix::spec::ArmSelector selector;
         strix::spec::Proposal copy;
         spec::Calibration confidence;
@@ -396,7 +406,8 @@ private:
         std::size_t done = 0;
         unsigned chunk = 0;  // fixed at admission
         bool prefill_route_resolved = false;
-        std::uint64_t root = 0;  // root row still to store (LeadConfig::prefix_root); 0: none
+        std::vector<std::uint64_t> roots;  // ascending root/ephemeral marks still to store (LeadConfig::prefix_root)
+        std::size_t root_idx = 0;
         Active a;
         // RTX route: the import this prompt waits for (0: none, or fallen back to the chunked prefill)
         std::uint32_t import_id = 0;
@@ -573,8 +584,14 @@ private:
         // Preserve the optional FAST import route's identity selection; native snapshots never replace an eligible import.
         const bool import_route = !image && !p.a.sampler && cfg_.rtx_prefill && route_on_.load() && !imp_ &&
                                   n >= 2 && n >= cfg_.import_min_tokens;
-        // A restore that reaches the root leaves nothing to store (prefill_chunk compares it with `done`).
-        p.root = cfg_.prefix_cache_bytes && cfg_.prefix_root && !import_route ? prefix_root_row(request(p.a).stable_prefix, n) : 0;
+        // A restore that reaches a mark leaves nothing to store for it (prefill_chunk skips marks <= `done`).
+        if (cfg_.prefix_cache_bytes && cfg_.prefix_root && !import_route) {
+            const auto s = prefix_root_row(request(p.a).stable_prefix, n);
+            const auto e = prefix_root_row(request(p.a).ephemeral_prefix, n);
+            if (s != 0) p.roots.push_back(s);
+            if (e != 0 && e != s) p.roots.push_back(e);
+            std::sort(p.roots.begin(), p.roots.end());
+        }
         if (cfg_.prefix_cache_bytes) {
             if (image) p.a.image_key = strix::vision::image_cache_key(request(p.a).prompt, request(p.a).embeds);
             const auto* e = import_route ? nullptr : prefix_cache_->lookup(p.a.cache_key(), p.a.mtp_ok, cfg_.prefix_identity);
@@ -678,7 +695,9 @@ private:
         // the same pacer; grouping is capped at one base-equivalent: a layer unit has no per-call pass to amortize.
         // A prompt that fits one base chunk keeps the token call (one call either way).
         // A root still to store keeps the token calls up to it (a units session runs to the end of the prompt).
-        if (p.units || (!p.a.wmma_prefill && p.root <= p.done && cfg_.prefill_units_rows != 0 && p.a.mtp_ok && p.chunk != 0 && lanes != 0 && n - p.done > p.chunk &&
+        while (p.root_idx < p.roots.size() && p.roots[p.root_idx] <= p.done) ++p.root_idx;
+        const std::uint64_t next_root = p.root_idx < p.roots.size() ? p.roots[p.root_idx] : 0;
+        if (p.units || (!p.a.wmma_prefill && next_root == 0 && cfg_.prefill_units_rows != 0 && p.a.mtp_ok && p.chunk != 0 && lanes != 0 && n - p.done > p.chunk &&
                         cfg_.prefill_units_admit && cfg_.prefill_units_admit(n - p.done) &&
                         (!cfg_.pin_admits || cfg_.pin_admits(n, p.done, n)))) {  // the session's max_rows pieces must be admitted calls
             const bool start = !p.units;
@@ -703,8 +722,8 @@ private:
         } else {
             auto plan = cfg_.interleave.plan(p.chunk, n - p.done, lanes, cfg_.prefill_chunk_cap, p.ms_per_token);
             if (cfg_.pin_chunk) plan.tokens = cfg_.pin_chunk(n, p.done, plan.tokens);
-            if (p.root > p.done) {
-                const auto to_root = static_cast<std::size_t>(p.root - p.done);
+            if (next_root > p.done) {
+                const auto to_root = static_cast<std::size_t>(next_root - p.done);
                 // The root store needs a cut at the root: taken only when that cut keeps every row's core.
                 if (plan.tokens >= to_root && (!cfg_.pin_root || cfg_.pin_root(n, p.done, p.done + to_root))) plan.tokens = to_root;
             }
@@ -721,7 +740,7 @@ private:
         if constexpr (requires { eng_.select_turbo_prefill(n, request(p.a).max_tokens, false, kPromptPrefillLanes, 0U); }) {
             if (!p.prefill_route_resolved) {
                 p.prefill_route_resolved = true;
-                const bool fresh = p.done == 0 && p.root == 0 && p.a.mtp_ok &&
+                const bool fresh = p.done == 0 && p.roots.empty() && (p.a.mtp_ok || !cfg_.mtp) &&
                     !p.a.sampler && !request(p.a).embeds && p.import_id == 0;
                 const auto rows = p.units ? cfg_.prefill_units_rows : last ? 0U : static_cast<unsigned>(m);
                 p.a.wmma_prefill = eng_.select_turbo_prefill(n, request(p.a).max_tokens, fresh, kPromptPrefillLanes, rows);
@@ -794,7 +813,10 @@ private:
             }
         }
         if (!last) {
-            if (p.root != 0 && p.done == p.root) store_root(p);
+            if (next_root != 0 && p.done == next_root) {
+                store_root(p, next_root);
+                ++p.root_idx;
+            }
             runtime().publish_progress(p.a.state, {strix::serve::GenerationPhase::prefill, p.done, 0, n});
             return;
         }
@@ -914,11 +936,10 @@ private:
     // Root store (LeadConfig::prefix_root): the prefill call just ended at the root row, so the slot holds exactly the
     // prompt rows [0, root) (the chunk boundary every chunked prefill has; with MTP the drafter row root - 1 is the
     // chunk-boundary case of store_prefix). Key = those ids. Refusal is counted, never an error.
-    void store_root(Prefilling& p) {
+    void store_root(Prefilling& p, std::uint64_t row) {
         const auto& prompt = p.a.cache_key();
-        std::vector<std::uint32_t> key(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(p.root));
-        const bool ok = store_snapshot(p.slot, p.a.mtp_ok, p.root, false, key);
-        p.root = 0;
+        std::vector<std::uint32_t> key(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(row));
+        const bool ok = store_snapshot(p.slot, p.a.mtp_ok, row, false, key);
         std::lock_guard<std::mutex> l(m_);
         ++(ok ? stats_.prefix_root_stores : stats_.prefix_root_refused);
     }
@@ -1017,9 +1038,10 @@ private:
             a.first_token_ms = std::chrono::duration<double, std::milli>(Clock::now() - runtime().inspect(a.state).submitted).count();
         trace(ticket_key(a), TraceEvent::token);
         const std::uint32_t one[1] = {t};
-        if (cfg_.g2 && cfg_.spec_lookup && cfg_.kmax != 0 && a.mtp_ok && !a.sampler) {
-            if (!a.batch_drafts) a.batch_drafts = std::make_unique<LaneDrafts>(request(a).prompt);
-            a.batch_drafts->context.commit(one);
+        if (cfg_.g2 && (cfg_.spec_lookup || cfg_.suffix_tail || cfg_.miss_budget) && cfg_.kmax != 0 && a.mtp_ok && !a.sampler) {
+            if (!a.batch_drafts) a.batch_drafts = std::make_unique<LaneDrafts>(request(a).prompt, cfg_.suffix_tail);
+            if (cfg_.spec_lookup) a.batch_drafts->context.commit(one);
+            if (a.batch_drafts->suffix) a.batch_drafts->suffix->commit(one);
         }
         const bool open = runtime().publish(a.state, std::span<const std::uint32_t>(one, 1), true, true);
         const Next n = decide(t, a.generated, request(a).max_tokens, a.pos, cfg_.capacity, a.stops);
@@ -1367,6 +1389,7 @@ private:
             float surv = 1;
             std::uint32_t remaining = 0;
             std::vector<float> conf;
+            std::vector<std::uint32_t> suffix_chain;
             LaneDrafts* lane = nullptr;
             std::size_t arm = strix::spec::ArmSelector::kNone;
             bool copy() const { return lane && arm == lane->copy_arm; }
@@ -1380,10 +1403,14 @@ private:
             x.remaining = static_cast<std::uint32_t>(std::min<std::uint64_t>(request(a).max_tokens - a.generated, cfg_.capacity - a.pos));
             const SlotSpec& st = eng_.spec_state(s);
             const bool usable = st.seeded && !st.disabled && st.p == a.pos && !st.drafts.empty();
-            const unsigned room = std::min(spec::draft_limit(cfg_.kmax, x.remaining, a.pos, cfg_.capacity), kMaxRows - 1U);
-            x.kcap = usable ? room : 0U;
+            unsigned room = std::min(spec::draft_limit(cfg_.kmax, x.remaining, a.pos, cfg_.capacity), kMaxRows - 1U);
             x.lane = a.batch_drafts.get();
-            if (x.lane && room > 0) {
+            if (cfg_.miss_budget && x.lane && room > 0U) {
+                const unsigned capped = x.lane->miss_budget.limit(room + 1U);
+                room = capped > 1U ? capped - 1U : 0U;
+            }
+            x.kcap = usable ? room : 0U;
+            if (cfg_.spec_lookup && x.lane && room > 0U) {
                 x.lane->context.propose(x.lane->copy, {}, room);
                 x.arm = x.lane->selector.begin_pass(a.pos, room + 1U);
                 if (x.copy()) x.kcap = static_cast<unsigned>(x.lane->copy.tokens.size());
@@ -1455,12 +1482,40 @@ private:
             std::lock_guard<std::mutex> l(m_);
             ++stats_.g2_reseeds;
         }
+        if (cfg_.suffix_tail && !reseed) {
+            // Optional WP-5 suffix-tail extension within the remaining verify rows of this pass.
+            std::vector<double> costs(kMaxRows + 1U, 0.0);
+            for (unsigned r = 1U; r <= kMaxRows; ++r) costs[r] = cost_ms(n, r);
+            for (auto& x : w) {
+                if (rows >= kMaxRows || x.copy() || x.k == 0U || !x.lane || !x.lane->suffix) continue;
+                const unsigned max_add = std::min({kMaxRows - rows,
+                    x.remaining > x.k + 1U ? x.remaining - x.k - 1U : 0U,
+                    static_cast<unsigned>(strix::spec::kSamMaxDraft)});
+                if (max_add == 0U) continue;
+                const auto& drafts = eng_.spec_state(x.s).drafts;
+                x.suffix_chain.assign(drafts.begin(), drafts.begin() + static_cast<std::ptrdiff_t>(x.k));
+                strix::spec::SuffixTailPolicy policy{costs};
+                policy.max_total_rows = x.k + 1U + max_add;
+                policy.survival = x.surv;
+                policy.expected = 1.0 + gain;
+                policy.max_tail = max_add;
+                const unsigned added = strix::spec::append_suffix_tail(*x.lane->suffix, x.suffix_chain, policy);
+                if (added > 0U) {
+                    x.conf.insert(x.conf.end(), added, static_cast<float>(policy.prior));
+                    x.k += added;
+                    rows += added;
+                } else {
+                    x.suffix_chain.clear();
+                }
+            }
+        }
         Control c;
         c.cmd = static_cast<std::uint32_t>(Cmd::spec_verify);
         for (std::size_t i = 0; i < w.size(); ++i) {
             const Active& a = *active_[w[i].s];
             c.row[c.nrows++] = {w[i].s, a.last, a.pos};
-            const auto& drafts = w[i].copy() ? w[i].lane->copy.tokens : eng_.spec_state(w[i].s).drafts;
+            const auto& drafts = !w[i].suffix_chain.empty() ? w[i].suffix_chain
+                               : w[i].copy() ? w[i].lane->copy.tokens : eng_.spec_state(w[i].s).drafts;
             for (unsigned j = 0; j < w[i].k; ++j) c.row[c.nrows++] = {w[i].s, drafts[j], a.pos + 1 + j};
             c.sbudget[i] = w[i].remaining;
         }

@@ -2,6 +2,7 @@
 #include "strix/dist/staged_ready_hip.hpp"
 #include "strix/hip_ds41_layer.hpp"
 #include "core/tp_join_sum.hpp"
+#include "strix/env_flags.hpp"
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -9,12 +10,12 @@
 namespace strix::deepseek41::ready_detail {
 namespace {
 inline bool enabled(const char* name) {
-    const char* e = std::getenv(name);
+    const char* e = ::strix::envcfg::lookup_unrecorded(name);
     return e && e[0] == '1' && e[1] == '\0';
 }
 // Production defaults: on unless =0
 inline bool enabled_default(const char* name, bool fallback = true) {
-    const char* e = std::getenv(name);
+    const char* e = ::strix::envcfg::lookup_unrecorded(name);
     if (!e || !*e) return fallback;
     return !(e[0] == '0' && e[1] == '\0');
 }

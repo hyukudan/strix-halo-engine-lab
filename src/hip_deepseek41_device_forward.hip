@@ -1,4 +1,3 @@
-#include "strix/env_flags.hpp"
 #include "strix/pinned_host.hpp"
 #include "strix/file_snapshot.hpp"
 #include "strix/hip_check.hpp"
@@ -14,10 +13,12 @@
 #include "xport/ds41_adapter.hpp"
 #include "strix/hip_ds41_attention.hpp"
 #include "strix/ds41_engram.hpp"
+#include "exec/hip_run_ahead.hpp"
 #include "strix/ds41_expert_tp.hpp"
 #include "strix/ds41_moe.hpp"
 #include "strix/ds41_native_fp8.hpp"
 #include "strix/ds41_packed.hpp"
+#include "strix/ds41_dense_u6.hpp"
 #include "strix/ds41_shexp_tp.hpp"
 #include "strix/ds41_a8_readers.hpp"
 #include "strix/ds41_trellis.hpp"
@@ -40,6 +41,7 @@
 #include "core/hip_range_weight_loader.hpp"
 #include "core/tp_join_sum.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 
 #include <algorithm>
@@ -213,7 +215,7 @@ std::uint32_t ob_split(std::uint32_t hidden) {
 bool late_hc_layer(std::uint32_t layer) {
     static const std::vector<bool> on = [] {
         constexpr const char* key = "STRIX_DS41_LATE_HC_LAYERS";
-        return strix::ds41::exact_layer_switch(key, std::getenv(key));
+        return strix::ds41::exact_layer_switch(key, ::strix::envcfg::lookup_unrecorded(key));
     }();
     return layer < on.size() && on[layer];
 }
@@ -258,6 +260,7 @@ struct DeviceForward::Impl {
     std::unique_ptr<ds41::WeightOverlay> overlay;
     std::map<std::string, std::array<std::uint32_t, 4>> cb4;  // weights packed to CB4 and their tables
     std::map<std::string, std::uint32_t> uniform;              // weights packed to U5 / U6 (bits)
+    std::string dense_u6_suffix;  // STRIX_DS41_DENSE_U6 (ds41_dense_u6.hpp): weight identity suffix, empty when off
     std::set<std::string> router_bf16;                         // routers held as their exact BF16 copy
     std::set<std::string> f8;                                  // F16 tensors held as their exact F8 rows
     std::set<std::string> planar;                              // packed site weights in the planar layout
@@ -274,6 +277,10 @@ struct DeviceForward::Impl {
     // trellis shared expert split over the ranks (options.trellis_shexp_tp, ds41-trellis-k5-v1:shexp-tp): per layer the
     // rank slices this process runs (world 2: its own; one process: both, rank order); tr_p1 = rank 1's partial (one process)
     bool shexp_tp = false;
+    // STRIX_DS41_HALF_SUM_ADD=1 (default off until a same-build pair identity receipt): where the shared expert's
+    // partial joins this rank's MoE half sum (shexp-tp, shared split), one fused launch (enqueue_half_sum_add) in place
+    // of the half sum and an in-place add over the coherent TX rows. Same fp32 sum + partial (EXACT).
+    bool half_sum_add = false;
     std::vector<std::vector<ds41::ShexpTpSlices>> trellis_shexp_tp;
     Dev<float> tr_p1;
     // trellis attention projections (ds41-trellis-k5-v1, q_b / o_a / o_b): per layer, the linears this process runs in
@@ -394,10 +401,26 @@ struct DeviceForward::Impl {
     bool expert_tp = false;
     ds41::VocabSlice head_slice{};                   // head rows resident on this rank
     std::unique_ptr<ds41::EngramRowReader> engram_reader;
+    std::filesystem::path engram_reader_file;
+    std::vector<ds41::EngramTable> engram_reader_tables;
+    unsigned engram_reader_threads = 64U;
+    bool engram_reader_pending = false;
+    [[nodiscard]] bool has_engram_reader() const noexcept {
+        return engram_reader != nullptr || engram_reader_pending;
+    }
+    ds41::EngramRowReader* ensure_engram_reader() {
+        if (!engram_reader && engram_reader_pending) {
+            engram_reader = std::make_unique<ds41::EngramRowReader>(
+                engram_reader_file, std::move(engram_reader_tables), engram_reader_threads, true);
+            engram_reader_pending = false;
+        }
+        return engram_reader.get();
+    }
     std::vector<std::uint8_t> engram_bytes;  // Engram rows of the current token, [engram layer][column] x 264 B
     // STRIX_DS41_ENGRAM_ASYNC=1: the NVMe reads run on a host thread, one batch per Engram layer straight into its
     // pinned staging, while the plan is enqueued; each layer's upload waits only for its own rows (same bytes).
     bool engram_async = false;
+    std::optional<exec::HipHostReady> engram_ready;
     // STRIX_DS41_COMPRESS_RING=1: commit_window restores every ratio-2 carry in one kernel and does not synchronise (the
     // carries are only read by the stream's later work; host reads of them download, which synchronises).
     bool compress_ring = false;
@@ -496,7 +519,7 @@ DeviceForwardOptions with_env_overlay(DeviceForwardOptions o) {
             if (const char* c = ::strix::levers::raw("STRIX_DS41_CB4"); c != nullptr && *c == '1') o.cb4_overlay = true;
         }
     const auto flag = [](const char* name, bool& value) {
-        if (const char* v = std::getenv(name); v != nullptr && (*v == '0' || *v == '1')) value = *v == '1';
+        if (const char* v = ::strix::envcfg::lookup_unrecorded(name); v != nullptr && (*v == '0' || *v == '1')) value = *v == '1';
     };
     flag("STRIX_DS41_ROUTER_BF16", o.router_bf16);
     flag("STRIX_DS41_OP_TIMING", o.op_timing);
@@ -611,6 +634,11 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
         checkpoint = std::make_unique<ds41::SafetensorsCheckpoint>(options.native_fp8);
         fp8_classes = ds41::parse_fp8_site_classes(options.native_fp8_sites);
     }
+    // Opt-in onfly U6 dense weights (default off: no tensor below takes the branch, every load unchanged)
+    const auto dense_u6 = ds41::dense_u6::mode_from_env();
+    ds41::RequantU6Stats u6_stats;
+    std::size_t u6_tensors = 0;
+    std::uint64_t u6_q8_bytes = 0, u6_bytes = 0;
     for (const auto& n : names) {
         if (ds41::hybrid_rot_lut::routed_plan_skips_gguf_bank(routed_plan, n)) continue;  // plan-time skip: replaced by rot-lut routed bank
         const auto* t = m.tensors.at(n);
@@ -717,11 +745,25 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
                 continue;
             }
         }
+        if (over == nullptr && t->ggml_type == 8U && ds41::dense_u6::site(n, dense_u6)) {
+            // onfly U6 (STRIX_DS41_DENSE_U6): this rank's Q8_0 range requantized and packed, read as packed = 6 rows
+            const auto packed = ds41::dense_u6::convert(m.host_tensor(n).subspan(offset - t->absolute_offset, bytes), t->dimensions[0], u6_stats);
+            Dev<std::uint8_t> d(packed.size());
+            check(hipMemcpy(d.p, packed.data(), packed.size(), hipMemcpyHostToDevice), "onfly U6 weight upload");
+            m.uniform.emplace(n, static_cast<std::uint32_t>(ds41::PackedKind::u6));
+            ++u6_tensors;
+            u6_q8_bytes += bytes;
+            u6_bytes += packed.size();
+            m.weights.emplace(n, std::move(d));
+            continue;
+        }
         Dev<std::uint8_t> d(bytes);
         (over != nullptr ? *overlay_loader : loader).load(offset, bytes, d.p);
         m.weights.emplace(n, std::move(d));
     }
     loaded();  // end-of-load publication: the one wait for every tensor queued above
+    ds41::dense_u6::report("deepseek41 device forward", dense_u6, u6_tensors, u6_q8_bytes, u6_bytes, u6_stats);
+    if (u6_tensors != 0U) m.dense_u6_suffix = ds41::dense_u6::identity_suffix(dense_u6);
     prepared.report();
     ds41::prepared::device_hashes(m.weights, options.rank, m.stream);
     // The declared identities of the steps on native FP8 weights (the shared expert only with all three tensors).
@@ -857,6 +899,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
                 }
     }
     m.shexp_tp = !m.trellis_shexp_tp.empty();
+    m.half_sum_add = ::strix::envcfg::flag("STRIX_DS41_HALF_SUM_ADD", false, EnvFlagMatch::exact);
     ds41::trellis_shared_grouped_admit(m.shexp_tp, !m.trellis_shared_halves.empty());
     {  // STRIX_DS41_SHARED_DOWN_FUSED: inventory of every shared down site + startup probe, before any capture
         std::vector<const ds41::TrellisSite*> downs;
@@ -881,7 +924,12 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
             const auto* t = m.tensors.at("blk." + std::to_string(l) + ".engram_embd.weight");
             tables.push_back({t->absolute_offset, t->byte_size / 264U});
         }
-        m.engram_reader = std::make_unique<ds41::EngramRowReader>(gguf, std::move(tables), ds41::engram_reader_threads(64U), true);  // 64 on the pair since P15
+        // Defer EngramRowReader (and its dynamic free-RAM payload cache) until first step, after KV caches,
+        // routed expert banks, and decode scratch are allocated.
+        m.engram_reader_file = gguf;
+        m.engram_reader_tables = std::move(tables);
+        m.engram_reader_threads = ds41::engram_reader_threads(64U);  // 64 on the pair since P15
+        m.engram_reader_pending = true;
     }
 
     const auto& c = m.model.config;
@@ -1104,6 +1152,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     }());
     // P13 defaults (after P12): HC_SITE, QA_KV, ENGRAM_ASYNC and COMPRESS_RING on, =0 turns each off.
     m.engram_async = strix::envcfg::flag("STRIX_DS41_ENGRAM_ASYNC", true);
+    if (m.engram_async && m.has_engram_reader()) m.engram_ready.emplace();
     m.compress_ring = strix::envcfg::flag("STRIX_DS41_COMPRESS_RING", true);
     if (m.split_shared && (I % 64U != 0U || H % 2U != 0U)) throw std::invalid_argument("deepseek41 device forward: shared split geometry");
     if (m.split_shared)
@@ -1203,7 +1252,7 @@ std::string DeviceForward::hybrid_head_identity() const {
     return impl_->hybrid.effective_head_identity(
                impl_->options.head && strix::weight::hybrid_rot_lut::process_request().on(),
                impl_->hybrid_head.empty() ? strix::hip_rot_lut::HybridDevice::HeadWindow{} : impl_->hybrid_head.front().second) +
-           impl_->routed_rot_lut.identity_suffix();
+           impl_->routed_rot_lut.identity_suffix() + impl_->dense_u6_suffix;
 }
 
 std::string DeviceForward::storage_description() const {
@@ -1696,20 +1745,15 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
     // STRIX_DS41_ENGRAM_ASYNC: layer li's batch is its rows in [row][column] order, read straight into its pinned
     // staging (the layout of the synchronous path); Op::engram of the layer waits for it, then uploads it. The previous
     // step ended synchronised, so no upload still reads the staging. engram_io is declared last: on unwinding it joins
-    // the reads before the requests and promises they use go away.
+    // the reads before the requests they use go away.
+    if (engram_count != 0U) (void)m.ensure_engram_reader();
     const bool engram_async = m.engram_async && m.engram_reader && engram_count != 0U;
     std::vector<std::vector<ds41::EngramRowRequest>> layer_requests(engram_async ? engram_in_range : 0U);
-    std::vector<std::promise<void>> engram_ready(layer_requests.size());
-    std::vector<std::future<void>> engram_wait;
     double engram_read_seconds = 0.0;
     std::future<void> engram_io;
     if (engram_async) {
-        for (std::uint32_t li = 0; li < engram_in_range; ++li) {
-            engram_wait.push_back(engram_ready[li].get_future());
-            if (li < engram_first) {  // a TAIL never runs the layers before its range
-                engram_ready[li].set_value();
-                continue;
-            }
+        m.engram_ready->publish(0U);
+        for (std::uint32_t li = engram_first; li < engram_in_range; ++li) {
             for (std::uint32_t r = 0; r < R; ++r)
                 for (std::uint32_t k = 0; k < cols; ++k)
                     layer_requests[li].push_back({li, engram_rows[(std::size_t{r} * engram_layers + li) * cols + k]});
@@ -1721,10 +1765,21 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 for (; li < engram_in_range; ++li) {
                     std::uint8_t* out = m.erows_pinned + std::size_t{li} * R * cols * 264U;
                     m.engram_reader->read(layer_requests[li], {out, layer_requests[li].size() * 264U});
-                    engram_ready[li].set_value();
+                    m.engram_ready->publish(std::uint64_t{li} + 1U);
                 }
             } catch (...) {
-                for (; li < engram_in_range; ++li) engram_ready[li].set_exception(std::current_exception());
+                // Release already submitted waits even on failure. The join below
+                // propagates the read error before advancing the sequence.
+                if (m.distributed()) {
+                    try {
+                        m.options.communicator->transport().abort_pair(
+                            {m.options.rank, pair::FailureReason::worker}, "deepseek41: Engram read failed");
+                    } catch (...) {}
+                }
+                const auto stride = std::size_t{R} * cols * 264U;
+                std::fill_n(m.erows_pinned + li * stride, (engram_in_range - li) * stride, std::uint8_t{0});
+                m.engram_ready->publish(engram_in_range);
+                throw;
             }
             engram_read_seconds = seconds_since(t0);
         });
@@ -2181,9 +2236,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             flush_post();  // the injection updates the expanded stream
             const std::size_t li = static_cast<std::size_t>(std::find(e.layer_ids.begin(), e.layer_ids.end(), layer) - e.layer_ids.begin());
             if (engram_async) {  // this layer's rows only: the later Engram layers' reads overlap the layers before them
-                const auto t_wait = tr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                engram_wait.at(li).get();
-                if (tr) tr->sync("engram_wait", t_wait, static_cast<int>(layer));
+                m.engram_ready->wait_on_stream(st, li + 1U);
                 const std::size_t at = li * R * cols * 264U;
                 check(hipMemcpyAsync(m.erows.p + at, m.erows_pinned + at, std::size_t{R} * cols * 264U, hipMemcpyHostToDevice, st),
                       "engram rows");
@@ -3004,6 +3057,13 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             break;
         }
         case Op::combine: {
+            // The half sum, plus the shared expert's partial when one joins it (addend rows as out's): one fused
+            // launch under STRIX_DS41_HALF_SUM_ADD=1, else the half sum then the in-place add (same fp32 bits).
+            const auto half_sum_plus = [&](const ds41::HalfSumView& hv, const float* addend) {
+                if (addend && m.half_sum_add) return ds41::enqueue_half_sum_add(hv, addend, st);
+                ds41::enqueue_half_sum(hv, st);
+                if (addend) ds41::enqueue_add_inplace_f32(hv.out, addend, std::size_t{hv.rows} * hv.hidden, st);
+            };
             if (m.split_shared) {
                 // the peer's activation half, the full activation, this rank's down rows [H/2 r, H/2 r + H/2) after its
                 // half sum in the same exchange, then (shared + low) + high on both ranks
@@ -3094,9 +3154,8 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                         break;
                     }
                 v.out = m.half_own.p;
-                ds41::enqueue_half_sum(v, st);
                 if (m.shexp_tp) {  // shexp-tp: S_r + P_r travels, y = (S0 + P0) + (S1 + P1)
-                    ds41::enqueue_add_inplace_f32(m.half_own.p, m.shared.p, std::size_t{R} * H, st);
+                    half_sum_plus(v, m.shared.p);
                     xport::ds41_exchange_half_sum(*m.options.communicator, st, m.half_own.p, m.half_other.p, std::size_t{R} * H * 4U,
                                                  dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, position}, [] {});
                     const float* low = m.options.rank == 0U ? m.half_own.p : m.half_other.p;
@@ -3104,6 +3163,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                     ds41::enqueue_add_f32(low, high, std::size_t{R} * H, m.y.p, st);
                     break;
                 }
+                enqueue_half_sum(v, st);
                 xport::ds41_exchange_half_sum(*m.options.communicator, st, m.half_own.p, m.half_other.p, std::size_t{R} * H * 4U,
                     dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, position},
                     [&] {
@@ -3129,11 +3189,15 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 v.hidden = H;
                 v.half = half;
                 v.out = half == 0U ? m.low.p : m.high.p;
-                ds41::enqueue_half_sum(v, st);
+                // shexp-tp, both ranks here: each half takes its rank's partial (S0 + P0, S1 + P1)
+                if (m.shexp_tp && m.half_sum_add) ds41::enqueue_half_sum_add(v, half == 0U ? m.shared.p : m.tr_p1.p, st);
+                else ds41::enqueue_half_sum(v, st);
             }
             if (m.shexp_tp) {  // shexp-tp, both ranks here: y = (S0 + P0) + (S1 + P1)
-                ds41::enqueue_add_inplace_f32(m.low.p, m.shared.p, std::size_t{R} * H, st);
-                ds41::enqueue_add_inplace_f32(m.high.p, m.tr_p1.p, std::size_t{R} * H, st);
+                if (!m.half_sum_add) {
+                    ds41::enqueue_add_inplace_f32(m.low.p, m.shared.p, std::size_t{R} * H, st);
+                    ds41::enqueue_add_inplace_f32(m.high.p, m.tr_p1.p, std::size_t{R} * H, st);
+                }
                 ds41::enqueue_add_f32(m.low.p, m.high.p, std::size_t{R} * H, m.y.p, st);
                 break;
             }
@@ -3264,6 +3328,8 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
         }
     }
     flush_post();  // a FRONT stage (no head): the last layer's expansion is still pending with the fused hc sites
+    if (tr) tr->last_event(st);
+    check(hipStreamSynchronize(st), "step");
     if (engram_async) {
         engram_io.get();
         engram_seconds_ = engram_read_seconds;
@@ -3271,8 +3337,6 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             tr->sync("engram_async_read", std::chrono::steady_clock::now() -
                                               std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(engram_read_seconds)), -1);
     }
-    if (tr) tr->last_event(st);
-    check(hipStreamSynchronize(st), "step");
     if (tr) tr->mark("final_sync");
     if (m.options.op_timing) collect_op_timing(op_exchange);
     if (tr) tr->mark("collect_op_timing");

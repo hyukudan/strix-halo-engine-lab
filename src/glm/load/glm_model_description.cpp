@@ -5,6 +5,7 @@
 #include "glm_rank_plan_graph.hpp"
 #include "strix/model/a4_policy_value.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/weight/admission.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -378,20 +379,10 @@ std::string print_model_graph(const std::string& directory) {
     // MTP tensors ship in mtp.safetensors, outside the trunk index: add its tensor names from the file header.
     const auto mtp = root / "mtp.safetensors";
     if (std::filesystem::exists(mtp)) {
-        std::ifstream in(mtp, std::ios::binary);
-        unsigned char size_bytes[8] = {};
-        if (!in.read(reinterpret_cast<char*>(size_bytes), 8)) throw std::runtime_error("GLM model graph: cannot read mtp.safetensors header size");
-        std::uint64_t header_size = 0;
-        for (int i = 7; i >= 0; --i) header_size = (header_size << 8U) | size_bytes[i];
-        if (header_size == 0 || header_size > (std::uint64_t{64} << 20U)) throw std::runtime_error("GLM model graph: implausible mtp.safetensors header size");
-        std::string header(static_cast<std::size_t>(header_size), '\0');
-        if (!in.read(header.data(), static_cast<std::streamsize>(header_size))) throw std::runtime_error("GLM model graph: truncated mtp.safetensors header");
-        const auto tensors = serve::parse_json_unique(header);
-        if (!tensors.is_object()) throw std::runtime_error("GLM model graph: mtp.safetensors header is not an object");
-        for (const auto& [key, value] : tensors.as_object()) {
-            (void)value;
-            if (key != "__metadata__") names.push_back(key);
-        }
+        weight::TensorIndex mtp_index;
+        const auto status = weight::load_safetensors(mtp, mtp_index);
+        if (!status) throw std::runtime_error("GLM model graph: mtp.safetensors: " + status.detail);
+        for (const auto& tensor : mtp_index.tensors) names.push_back(tensor.name);
     }
     load::check_rank_plan_graph(graph, names);
     return mg::dump(graph);

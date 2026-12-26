@@ -10,10 +10,21 @@ HEADER_SUFFIXES = {".h", ".hpp", ".cuh", ".hh", ".hxx", ".inl"}
 NATIVE_PREFIXES = ("include/strix/cuda/", "include/strix/hip_", "src/core/lowprec_hip/")  # HIP low-precision bodies
 # Native bindings and kernel bodies sharing directories with neutral contracts.
 NATIVE_HEADERS = {
+    "src/attn_core/index_scan_tiled.hpp",  # HIP kernel and launcher. Neutral policy lives in attn/index_scan_plan.hpp.
+    "src/core/mxfp8_quant.hpp",  # HIP-only unpack_rows_f16 kernel under __HIPCC__ alongside host scalar helpers.
+    "src/moe_core/half_sum.hpp",  # Device body using HIP thread and block indices.
+    "src/xport/bf16_exchange.hpp",  # Native BF16 wire conversion on a HIP stream.
     "include/strix/attn/rounded_stage_image.hpp",  # __HIPCC__-guarded HIP runtime include for __forceinline__.
     "include/strix/device/hip_completion_wait.hpp",  # HIP event and stream completion wait.
     "include/strix/device/hip_dispatch_keepalive.hpp",  # HIP tick (empty dispatch) of the dispatch keepalive.
     "include/strix/spec/mtp/hip_mtp_target_window.hpp",  # HIP event of the native MTP target window.
+    "src/moe_core/hip_held_routes.hpp",  # Native HIP snapshot kernel and launcher for held expert maps.
+    "include/strix/exec/hip_graph_cache.hpp",  # Native HIP graph capture and replay cache keyed by launch arguments.
+    "include/strix/moe/hip_b17_short.hpp",  # Native HIP device admission and graph key of the b17 short-row projections.
+    "include/strix/exec/gpu_rows.cuh",  # CUDA and HIP bodies and stream binding of the streamed GPU row operations.
+    "include/strix/exec/gpu_rows_screen.cuh",  # CUDA binding of the screened head for streamed rows.
+    "include/strix/exec/tierstream_rows.cuh",  # CUDA and HIP stream binding of the TierStream expert rows.
+    "include/strix/moe/b17_decode.cuh",  # HIP device body of the B17 integer unpack.
     "src/moe_core/hip_h32.hpp",  # HIP body of the H32 IQ4_NL expert operand.
     "src/moe_core/hip_router_f16_wmma.hpp",  # HIP body of router-f16-wmma-v1 (contract: router_f16_wmma.hpp).
     "src/attn_core/sparse_block_indexer_wmma.hpp",  # HIP WMMA body of the sparse-block indexer score (QSA prefill).
@@ -103,6 +114,8 @@ NATIVE_HEADERS = {
     "src/attn_core/dense_decode.hpp",
     "src/attn_core/shadow_kv_read.hpp",
     "src/attn_core/split_decode.hpp",
+    "src/attn_core/split_decode_e4m3.cuh",
+    "src/attn_core/split_gate.hpp",
     "src/attn_core/tagged_block_attention.hpp",
     "src/attn_core/dense_decode_flash.hpp",
     "src/attn_core/dense_flash_prefill.hpp",
@@ -136,6 +149,7 @@ NATIVE_HEADERS = {
     "src/attn_core/select_radix3.hpp",
     "src/attn_core/select_threshold.hpp",
     "src/attn_core/selected_exact_mla.hpp",
+    "src/attn_core/absorbed_mla_flash_prefill.hpp",  # HIP multi-query absorbed FlashMLA prefill kernel and launcher.
     "src/attn_core/sparse_flash_keys.hpp",
     "src/attn_core/sparse_flash_keysplit.hpp",
     "src/attn_core/sparse_flash_rowgroup.hpp",
@@ -216,6 +230,7 @@ NATIVE_HEADERS = {
     "src/moe_core/grouped_integer_projection.hpp",  # HIP/CUDA launch of the grouped integer expert projections.
     "src/moe_core/grouped_iu4a4.hpp",  # Native launch binding; grouped_iu4a4_contract.hpp and plan remain checked.
     "src/moe_core/grouped_microscaled.hpp",
+    "src/moe_core/grouped_mxfp4_dispatch.hpp",
     "src/moe_core/grouped_row_iu4.hpp",  # HIP launch of the grouped rotated IU4 expert rows.
     "src/moe_core/grouped_rot_lut_f16.hpp",  # HIP fetch / convert body of the rot-lut decoder of the grouped FP16 tile.
     "src/moe_core/grouped_rows.hpp",
@@ -229,7 +244,9 @@ NATIVE_HEADERS = {
     "src/moe_core/route_wave_kernel.hpp",
     "src/moe_core/route_wave_split.hpp",
     "src/moe_core/split_trellis_kernels.hpp",  # HIP split-K expert bodies shared from the DeepSeek K2 adapter.
+    "include/strix/dist/int8_g256_wire_hip.hpp",
     "src/xport/bf16_wire_hip.hpp",
+    "src/xport/int8_g256_wire_hip.hpp",
     "src/xport/channel_device.hpp",
     "src/xport/channel_hip.hpp",
     "src/xport/device_crc32c.hpp",

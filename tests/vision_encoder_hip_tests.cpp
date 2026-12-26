@@ -480,6 +480,52 @@ void projector_gate() {
     }
 }
 
+// Query-row slicing bit-exactness gate: verifies that splitting dense vision attention along contiguous
+// 128-row-aligned query slices matches an unsliced single dispatch (attn_query_slice_rows = 0) byte for byte
+// across BidirPolicy (rotated window) and StoragePolicy (key_range), 1-term (64-row blocks) and 2-term wide
+// (128-row blocks), multi-tile non-zero row0, non-multiple tail rows, and the default 4,096-row threshold.
+bool query_slice_gate() {
+    using C = EncoderConfig;
+    const auto eq_bytes = [](const std::vector<float>& a, const std::vector<float>& b) {
+        return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * 4U) == 0);
+    };
+    const auto check_case = [&](const char* name, const EncoderConfig& cfg, unsigned gh, unsigned gw, unsigned tiles,
+                                unsigned terms, bool key_range, unsigned slice_rows, std::uint64_t seed) {
+        Tower t = make_tower(cfg, seed);
+        const PatchGrid g = make_grid(cfg, gh, gw, seed + 1U, tiles);
+        const PositionInputs p = default_positions(cfg, t.w, g);
+        EncoderOptions base_opt;
+        base_opt.attention_terms = terms;
+        base_opt.forms = EncoderForms{};
+        base_opt.forms.key_range = key_range;
+        base_opt.attn_query_slice_rows = 0U;
+        EncoderOptions sliced_opt = base_opt;
+        sliced_opt.attn_query_slice_rows = slice_rows;
+        Encoder base_enc(cfg, base_opt), sliced_enc(cfg, sliced_opt);
+        base_enc.load(t.w);
+        sliced_enc.load(t.w);
+        const EncoderOutput want = base_enc.encode(g, p);
+        const EncoderOutput got = sliced_enc.encode(g, p);
+        const bool pass = eq_bytes(got.hidden, want.hidden) && std::strcmp(sliced_enc.arithmetic(), base_enc.arithmetic()) == 0;
+        std::printf("QSLICE %-24s rows %4u tiles %u terms %u keys %d slice %4u bits %s fnv %016llx\n",
+                    name, g.rows, tiles, terms, key_range ? 1 : 0, slice_rows, pass ? "EQUAL" : "DIFFER", hash_of(got));
+        return pass;
+    };
+    bool ok = true;
+    const C c64 = tower(128, 2, 352, C::Norm::rmsnorm, C::Mlp::swiglu, C::Pos::rope2d, 14);
+    const C c72 = tower(144, 2, 538, C::Norm::layernorm, C::Mlp::gelu_tanh, C::Pos::rope2d_plus_learned, 16);
+    for (const bool key_range : {false, true}) {
+        ok = check_case("d64-tail-289", c64, 17, 17, 1, 1U, key_range, 128U, 901) && ok;
+        ok = check_case("d72-wide2-tail-289", c72, 17, 17, 1, 2U, key_range, 128U, 907) && ok;
+        ok = check_case("d72-wide2-tiles-320", c72, 20, 16, 2, 2U, key_range, 128U, 913) && ok;
+    }
+    C c4k = tower(128, 2, 256, C::Norm::rmsnorm, C::Mlp::swiglu, C::Pos::rope2d, 14);
+    c4k.layers = 1;
+    for (const bool key_range : {false, true})
+        ok = check_case("d64-default-4225", c4k, 65, 65, 1, 1U, key_range, EncoderOptions{}.attn_query_slice_rows, 923) && ok;
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -529,6 +575,13 @@ int main(int argc, char** argv) {
     clamp.cfg.swiglu_gate_first = false;
     clamp.cfg.rope_pairing = C::RopePairing::adjacent;
     cases.push_back(clamp);
+    Case mixed{"d96-ln-gelu-mixed-fullattn", tower(192, 2, 512, C::Norm::layernorm, C::Mlp::gelu, C::Pos::rope2d_plus_learned, 14), 10, 12, 3, false};
+    mixed.cfg.embed_norm = true;
+    mixed.cfg.final_norm = true;
+    mixed.cfg.patch_bias = false;
+    mixed.cfg.rope_pairing = C::RopePairing::half;
+    mixed.cfg.full_attention_layers = {false, true, false};
+    cases.push_back(mixed);
     if (forms) {
         try {
             // The split operand on every shape of the store (remainder tiles, tiled attention, clamp, gate order).
@@ -546,9 +599,9 @@ int main(int argc, char** argv) {
             // 1 MiB permits 384 rows of the padded [1152] half image. Force a short second
             // chunk, with reused zero pads, and an aligned attention output (no compaction).
             all.push_back({"d64-mlp-tail", tower(128, 2, 1025, C::Norm::layernorm, C::Mlp::gelu_tanh, C::Pos::rope2d, 14), 20, 21, 3, false});
-            const bool a = forms_gate(all), b = qk_norm_gate(), c = packed_gate();
-            std::puts(a && b && c ? "vision-forms-gate: PASS" : "vision-forms-gate: FAIL");
-            return a && b && c ? 0 : 1;
+            const bool a = forms_gate(all), b = qk_norm_gate(), c = packed_gate(), d = query_slice_gate();
+            std::puts(a && b && c && d ? "vision-forms-gate: PASS" : "vision-forms-gate: FAIL");
+            return a && b && c && d ? 0 : 1;
         } catch (const std::exception& e) {
             std::fprintf(stderr, "vision-forms-gate: FAIL %s\n", e.what());
             return 1;
@@ -573,6 +626,7 @@ int main(int argc, char** argv) {
             seed += 7U;
             for (const unsigned terms : {1U, 2U}) ok = run(k, seed, terms) && ok;
         }
+        ok = query_slice_gate() && ok;
         if (with_bench || save_bench) bench(with_bench ? &reference : nullptr, save_bench ? &save : nullptr);
         if (with_bench) dense_fixture::finish_reference(reference);
         if (save_bench) {

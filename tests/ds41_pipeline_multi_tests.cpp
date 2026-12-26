@@ -1,5 +1,6 @@
 #include "strix/ds41_pipeline_multi.hpp"
 #include "strix/ds41_pipeline_wire.hpp"
+#include "strix/weight/formats/scalar_float.hpp"
 
 #include "deepseek41_real_config.inc"
 
@@ -257,6 +258,99 @@ int main() try {
         expect(checked == 2U * 2U * (steps + 1U), "every boundary checked");
         std::printf("loopback multi session: %llu boundaries of 4 slots, 2 groups in flight, %.1f KB, all byte-identical\n",
                     static_cast<unsigned long long>(checked), static_cast<double>(bytes) / 1e3);
+    }
+
+    // ---- loopback session with kFlagStreamBf16 negotiated & backward-compat fallback ----
+    {
+        auto run_negotiation = [&](bool front_wants_bf16, bool tail_allows_bf16, bool expect_bf16) {
+            pipe::Listener listener("127.0.0.1", 0);
+            const auto port = listener.port();
+            std::thread front([&] {
+                try {
+                    auto c = pipe::connect("127.0.0.1:" + std::to_string(port), std::chrono::seconds(10), std::chrono::seconds(10));
+                    pipe::MultiHello mh;
+                    mh.hello.cut = K;
+                    mh.hello.layers = 40;
+                    mh.slots = 2;
+                    mh.max_rows = 8;
+                    const std::uint32_t hello_flags = front_wants_bf16 ? pipe::kFlagStreamBf16 : 0U;
+                    c->send(pipe::MsgType::multi_hello, 1, pipe::encode(mh), hello_flags);
+                    const auto ack = c->receive();
+                    expect(ack.header.type == pipe::MsgType::hello_ack, "BF16 neg FRONT: HELLO_ACK");
+                    const bool use_bf16 = front_wants_bf16 && (ack.header.flags & pipe::kFlagStreamBf16) != 0U;
+                    expect(use_bf16 == expect_bf16, "BF16 neg FRONT: negotiated mode matches");
+                    for (;;) {
+                        const auto m = c->receive();
+                        if (m.header.type == pipe::MsgType::close) {
+                            c->send(pipe::MsgType::ack, m.header.request, {});
+                            return;
+                        }
+                        const auto q = pipe::decode_seq_step(m.payload, 8);
+                        pipe::StepMsg sm;
+                        sm.flags = use_bf16 ? pipe::kStepStreamBf16 : 0U;
+                        sm.boundary = boundary_of(plan, g, q.slot, q.position, q.tokens);
+                        // Also verify gathered send format matches pipe::encode(sm) byte-for-byte when BF16 is active.
+                        const auto encoded = pipe::encode(sm);
+                        if (use_bf16) {
+                            pipe::StepMsg no_stream = sm;
+                            no_stream.boundary.stream.clear();
+                            auto rest = pipe::encode(no_stream);
+                            const std::uint64_t floats = sm.boundary.stream.size();
+                            std::memcpy(rest.data() + 16, &floats, 8);
+                            const std::size_t split = 24U + 4U * sm.boundary.rows;
+                            std::vector<std::uint8_t> packed(floats * 2U);
+                            pipe::pack_stream_bf16(sm.boundary.stream, packed);
+                            std::vector<std::uint8_t> gathered;
+                            gathered.insert(gathered.end(), rest.begin(), rest.begin() + static_cast<std::ptrdiff_t>(split));
+                            gathered.insert(gathered.end(), packed.begin(), packed.end());
+                            gathered.insert(gathered.end(), rest.begin() + static_cast<std::ptrdiff_t>(split), rest.end());
+                            expect(gathered == encoded, "BF16 gathered payload byte-identical to pipe::encode");
+                        }
+                        c->send(pipe::MsgType::seq_boundary, m.header.request, encoded, q.slot);
+                    }
+                } catch (const std::exception& e) {
+                    expect(false, std::string("BF16 neg FRONT thread: ") + e.what());
+                }
+            });
+            auto conn = listener.accept(std::chrono::seconds(10), std::chrono::seconds(10));
+            const auto first = conn->receive();
+            (void)pipe::decode_multi_hello(first.payload);
+            const bool use_bf16 = tail_allows_bf16 && (first.header.flags & pipe::kFlagStreamBf16) != 0U;
+            expect(use_bf16 == expect_bf16, "BF16 neg TAIL: negotiated mode matches");
+            pipe::HelloAck ack;
+            conn->send(pipe::MsgType::hello_ack, first.header.request, pipe::encode(ack), use_bf16 ? pipe::kFlagStreamBf16 : 0U);
+            pipe::SeqStep q{1, 128, 0, {10, 20, 30, 40, 50, 60, 70, 80}};
+            conn->send(pipe::MsgType::seq_step, 2, pipe::encode(q));
+            const auto reply = conn->receive();
+            expect(reply.header.type == pipe::MsgType::seq_boundary && reply.header.flags == 1U, "BF16 neg TAIL: slot in header flags");
+            const auto sm = pipe::decode_step(reply.payload, g, 8, true);
+            expect(((sm.flags & pipe::kStepStreamBf16) != 0U) == expect_bf16, "BF16 neg TAIL: step flag matches negotiated mode");
+            pipe::validate_boundary(sm.boundary, plan, g);
+            const auto ref = boundary_of(plan, g, q.slot, q.position, q.tokens);
+            pipe::StepMsg fp32_ref;
+            fp32_ref.boundary = ref;
+            const auto fp32_size = pipe::encode(fp32_ref).size();
+            const std::size_t expected_size = expect_bf16 ? fp32_size - ref.stream.size() * 2U : fp32_size;
+            expect(reply.payload.size() == expected_size, "BF16 neg TAIL: wire payload size matches mode");
+            const float* got = sm.boundary.stream_data();
+            bool match = true;
+            for (std::size_t i = 0; i < ref.stream.size(); ++i) {
+                const float want_v = expect_bf16 ? strix::weight::scalar_float::bf16_round(ref.stream[i]) : ref.stream[i];
+                if (std::memcmp(&got[i], &want_v, 4) != 0) {
+                    match = false;
+                    break;
+                }
+            }
+            expect(match, "BF16 neg TAIL: decoded stream values match");
+            conn->send(pipe::MsgType::close, 3, {});
+            expect(conn->receive().header.type == pipe::MsgType::ack, "BF16 neg TAIL: CLOSE ack");
+            front.join();
+        };
+        run_negotiation(true, true, true);    // both advertise kFlagStreamBf16 -> 2x BF16 seam
+        run_negotiation(true, false, false);  // new FRONT vs old/disabled TAIL -> FP32 fallback
+        run_negotiation(false, true, false);  // old/disabled FRONT vs new TAIL -> FP32 fallback
+        run_negotiation(false, false, false); // default -> FP32
+        std::printf("loopback multi BF16 negotiation: 4/4 peer combinations pass\n");
     }
     if (failures) {
         std::fprintf(stderr, "%d FAILED\n", failures);

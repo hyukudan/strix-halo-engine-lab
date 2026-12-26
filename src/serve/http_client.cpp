@@ -441,16 +441,26 @@ HttpClientResult http_fetch(const HttpClientRequest& request, std::string& body,
 
 HttpUrl parse_http_url(const std::string& u) {
     if (u.rfind("http://", 0) != 0) throw std::invalid_argument("URL must start with http://");
+    for (const char c : u) {
+        const auto uc = static_cast<unsigned char>(c);
+        if (uc < 0x20U || uc == 0x7fU || c == ' ')
+            throw std::invalid_argument("URL contains control or whitespace characters");
+    }
     HttpUrl r;
     const std::string rest = u.substr(7);
     const auto slash = rest.find('/');
     const std::string hostport = rest.substr(0, slash);
     if (slash != std::string::npos) r.path = rest.substr(slash);
+    if (hostport.find_first_of("@?#\\") != std::string::npos)
+        throw std::invalid_argument("bad URL authority");
     if (!hostport.empty() && hostport[0] == '[') {
         const auto close = hostport.find(']');
         if (close == std::string::npos) throw std::invalid_argument("bad URL host");
         r.host = hostport.substr(1, close - 1);
-        if (close + 1 < hostport.size() && hostport[close + 1] == ':') r.port = hostport.substr(close + 2);
+        if (close + 1 < hostport.size()) {
+            if (hostport[close + 1] != ':') throw std::invalid_argument("bad URL host");
+            r.port = hostport.substr(close + 2);
+        }
     } else if (const auto colon = hostport.rfind(':'); colon != std::string::npos) {
         r.host = hostport.substr(0, colon);
         r.port = hostport.substr(colon + 1);
@@ -458,6 +468,12 @@ HttpUrl parse_http_url(const std::string& u) {
         r.host = hostport;
     }
     if (r.host.empty()) throw std::invalid_argument("URL without a host");
+    if (r.port.empty() || r.port.find_first_not_of("0123456789") != std::string::npos)
+        throw std::invalid_argument("bad URL port");
+    std::uint64_t port_num = 0;
+    const auto parsed_port = std::from_chars(r.port.data(), r.port.data() + r.port.size(), port_num);
+    if (parsed_port.ec != std::errc{} || parsed_port.ptr != r.port.data() + r.port.size() || port_num == 0U || port_num > 65535U)
+        throw std::invalid_argument("bad URL port");
     return r;
 }
 
@@ -485,6 +501,7 @@ Socket keepalive_connect(const HttpUrl& u, int timeout_s) {
     enable_keepalive(s);
     const int big = 8 << 20;  // bulk hand-offs stream hundreds of MB
     (void)::setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&big), sizeof(big));
+    (void)::setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&big), sizeof(big));
     wire_set_timeouts(s, timeout_s);
     return s;
 }
@@ -502,6 +519,19 @@ void HttpKeepAliveClient::drop() {
 
 std::pair<int, std::string> HttpKeepAliveClient::request(const std::string& method, const std::string& path,
     const Headers& headers, std::string_view body, std::size_t max_reply) {
+    const auto has_ctl = [](std::string_view v) {
+        for (const char c : v) {
+            const auto uc = static_cast<unsigned char>(c);
+            if (uc < 0x20U || uc == 0x7fU) return true;
+        }
+        return false;
+    };
+    if (method.empty() || path.empty() || has_ctl(method) || has_ctl(path) || path.find(' ') != std::string::npos)
+        throw std::invalid_argument("invalid HTTP request method or path");
+    for (const auto& [k, v] : headers) {
+        if (k.empty() || has_ctl(k) || has_ctl(v))
+            throw std::invalid_argument("invalid HTTP header");
+    }
     for (int attempt = 0; attempt < 2; ++attempt) {
         const bool reused = open_;
         if (!reused) {
@@ -510,22 +540,38 @@ std::pair<int, std::string> HttpKeepAliveClient::request(const std::string& meth
             carry_.clear();
         }
         const auto s = static_cast<Socket>(socket_);
-        std::string head = method + " " + path + " HTTP/1.1\r\nHost: " + origin_.host + ":" + origin_.port +
+        const std::string host_header = origin_.host.find(':') == std::string::npos
+            ? origin_.host : "[" + origin_.host + "]";
+        std::string head = method + " " + path + " HTTP/1.1\r\nHost: " + host_header + ":" + origin_.port +
                            "\r\nConnection: keep-alive\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
         for (const auto& [k, v] : headers) head += k + ": " + v + "\r\n";
         head += "\r\n";
+        constexpr std::size_t kCoalesceMaxBytes = std::size_t{64} << 10U;
+        const bool coalesce = !body.empty() && body.size() <= kCoalesceMaxBytes;
+        if (coalesce) head.append(body.data(), body.size());
         const bool sent = wire_send_all(s, head.data(), head.size()) &&
-                          (body.empty() || wire_send_all(s, body.data(), body.size()));
+                          (body.empty() || coalesce || wire_send_all(s, body.data(), body.size()));
         if (!sent) {
+#ifdef _WIN32
+            const int send_err = WSAGetLastError();
+            const bool send_timed_out = (send_err == WSAETIMEDOUT || send_err == WSAEWOULDBLOCK);
+#else
+            const int send_err = errno;
+            const bool send_timed_out = (send_err == EAGAIN || send_err == EWOULDBLOCK);
+#endif
             drop();
-            if (reused) continue;
-            throw std::runtime_error("send failed to " + origin_.host + ":" + origin_.port);
+            if (reused && !send_timed_out) continue;
+            throw std::runtime_error(send_timed_out
+                ? "send timed out to " + origin_.host + ":" + origin_.port
+                : "send failed to " + origin_.host + ":" + origin_.port);
         }
         HttpWireMessage m;
         const std::string err = wire_read_message(s, m, max_reply, true, carry_);
         if (!err.empty()) {
             drop();
-            if (reused && err == "connection closed") continue;
+            // Retry a reused keep-alive connection ONLY on clean EOF or peer reset before any reply byte,
+            // NEVER on a receive timeout (which would duplicate a non-idempotent POST).
+            if (reused && (err == kHttpWireConnectionClosed || err == kHttpWireConnectionReset)) continue;
             throw std::runtime_error("reply from " + origin_.host + ": " + err);
         }
         if (lower(m.header("connection")) == "close" || m.header("content-length").empty()) drop();

@@ -5,7 +5,10 @@
 #include "ds41_cuda_common.cuh"
 
 #include "strix/cuda/ds41_core.hpp"
+#include "strix/cuda/ds41_dense_nvfp4.hpp"
 
+#include "strix/cuda/core/lossless_rows.cuh"
+#include <algorithm>
 #include <cmath>
 
 namespace strix::ds41::cuda {
@@ -20,16 +23,23 @@ constexpr std::uint32_t kRouterWarps = 8;
 template <int RR>
 __global__ void __launch_bounds__(kRouterWarps * 32)
 router_scores_kernel(const float* __restrict__ x, std::uint32_t x_stride, const float* __restrict__ w, std::uint32_t experts,
-                     std::uint32_t hidden, float* __restrict__ scores) {
+                     std::uint32_t hidden, float* __restrict__ scores, const std::uint8_t* band, std::size_t pitch) {
     const std::uint32_t e = blockIdx.x * kRouterWarps + threadIdx.x / 32U, lane = threadIdx.x & 31U;
     if (e >= experts) return;
-    const float* wr = w + std::size_t{e} * hidden;
+    // A y slice owns one independent row tile. Keep the same per-lane
+    // reduction order for the packed router used by long prompts.
+    if constexpr (RR == 8) {
+        x += std::size_t{blockIdx.y} * RR * x_stride;
+        scores += std::size_t{blockIdx.y} * RR * experts;
+    }
+    const float* wr = band ? nullptr : w + std::size_t{e} * hidden;
     float acc[RR];
 #pragma unroll
     for (int r = 0; r < RR; ++r) acc[r] = 0.0F;
 #pragma unroll 8
     for (std::uint32_t i = lane; i < hidden; i += 32U) {
-        const float wv = __ldg(wr + i);
+        const float wv = band ? ::strix::cuda::core::BandRows{band, pitch}.at(e, i)
+                              : __ldg(wr + i);
 #pragma unroll
         for (int r = 0; r < RR; ++r) acc[r] = acc[r] + wv * x[std::size_t(r) * x_stride + i];
     }
@@ -41,10 +51,10 @@ router_scores_kernel(const float* __restrict__ x, std::uint32_t x_stride, const 
 }
 
 template <int RR>
-void launch_router_scores(const RouterView& v, std::uint32_t x_stride, std::uint32_t r0, cudaStream_t stream) {
+void launch_router_scores(const RouterView& v, std::uint32_t x_stride, std::uint32_t r0, cudaStream_t stream, unsigned tiles = 1) {
     const std::uint32_t experts = v.weight.rows;
-    router_scores_kernel<RR><<<(experts + kRouterWarps - 1U) / kRouterWarps, kRouterWarps * 32U, 0, stream>>>(
-        v.x + std::size_t{r0} * x_stride, x_stride, v.weight.data, experts, v.weight.width, v.scores + std::size_t{r0} * experts);
+    router_scores_kernel<RR><<<dim3((experts + kRouterWarps - 1U) / kRouterWarps, tiles), kRouterWarps * 32U, 0, stream>>>(
+        v.x + std::size_t{r0} * x_stride, x_stride, v.weight.data, experts, v.weight.width, v.scores + std::size_t{r0} * experts, v.band, v.pitch);
 }
 
 constexpr std::uint32_t kSwigluThreads = 256, kMaxInter = 8192;
@@ -116,8 +126,15 @@ void enqueue_router(const RouterView& v, cudaStream_t stream) {
                 v.top_k <= experts && v.scores && v.ids && v.weights && v.bias && (!v.image_rows || v.bias_image),
             "router geometry");
     const std::uint32_t x_stride = v.x_stride ? v.x_stride : hidden;
-    for (std::uint32_t r0 = 0; r0 < v.rows; r0 += 8U) {
-        switch (v.rows - r0 < 8U ? v.rows - r0 : 8U) {
+    std::uint32_t r0 = 0;
+    while (v.rows - r0 >= 8U) {
+        const auto tiles = std::min(65535U, (v.rows - r0) / 8U);
+        launch_router_scores<8>(v, x_stride, r0, stream, tiles);
+        STRIX_CUDA_CHECK(cudaGetLastError());
+        r0 += tiles * 8U;
+    }
+    if (r0 < v.rows) {
+        switch (v.rows - r0) {
         case 1: launch_router_scores<1>(v, x_stride, r0, stream); break;
         case 2: launch_router_scores<2>(v, x_stride, r0, stream); break;
         case 3: launch_router_scores<3>(v, x_stride, r0, stream); break;
@@ -125,7 +142,6 @@ void enqueue_router(const RouterView& v, cudaStream_t stream) {
         case 5: launch_router_scores<5>(v, x_stride, r0, stream); break;
         case 6: launch_router_scores<6>(v, x_stride, r0, stream); break;
         case 7: launch_router_scores<7>(v, x_stride, r0, stream); break;
-        default: launch_router_scores<8>(v, x_stride, r0, stream); break;
         }
         STRIX_CUDA_CHECK(cudaGetLastError());
     }
@@ -194,6 +210,29 @@ void enqueue_shared_expert(const SharedExpertView& v, cudaStream_t stream) {
     d.out_stride = v.out_stride ? v.out_stride : hidden;
     d.pdl = v.pdl && tiled;
     enqueue_q8_0_a8(d, stream);
+}
+
+void enqueue_shared_expert_nvfp4(const SharedExpertView& v, const Nvfp4Dense& gate_up, const Nvfp4Dense& down, cudaStream_t stream) {
+    const std::uint32_t rows = v.x.rows, inter = gate_up.rows / 2U, hidden = gate_up.width;
+    require(rows > 0 && v.workspace && v.out && v.x.width == hidden && gate_up.rows == 2U * inter && inter % 32U == 0U &&
+                down.rows == hidden && down.width == inter,
+            "nvfp4 shared expert geometry");
+    const auto s = shared_scratch(v.workspace, rows, inter);
+    const A8Rows act{s.codes, s.deltas, s.sums, rows, inter, inter};
+    Nvfp4A8View g;
+    g.weight = gate_up;
+    g.count = 2U * inter;
+    g.x = v.x;
+    g.out = s.gate;
+    enqueue_nvfp4_a8(g, stream);
+    enqueue_swiglu_a8({s.gate, s.gate + inter, rows, inter, 2U * inter, v.limit, nullptr, act}, stream);
+    Nvfp4A8View d;
+    d.weight = down;
+    d.count = hidden;
+    d.x = act;
+    d.out = v.out;
+    d.out_stride = v.out_stride ? v.out_stride : hidden;
+    enqueue_nvfp4_a8(d, stream);
 }
 
 void enqueue_shared_expert_fused(const SharedExpertView& v, cudaStream_t stream) {

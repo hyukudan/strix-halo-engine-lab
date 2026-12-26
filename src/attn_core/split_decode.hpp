@@ -33,11 +33,13 @@
 #include <hip/hip_runtime.h>
 
 #include "attn_core/shadow_kv_read.hpp"
+#include "attn_core/split_decode_e4m3.cuh"
 #include "core/wave_uniform.hpp"
 #include "strix/attn/cache_shadow.hpp"
 #include "strix/attn/decode_kv.hpp"
 #include "strix/attn/kv_bf16_window.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -56,6 +58,45 @@ constexpr cs::Form shadow_form(Read r) {
            : r == Read::k8v4 ? cs::Form::k8v4 : cs::Form::none;
 }
 inline constexpr unsigned threads = 256U, waves = threads / 32U;
+
+// Register DPP / permlanex16 lane exchange on gfx1151 wave32 (strix/hip_wave32_dpp.hpp); HIP shuffle on wave64
+// (e.g. gfx950) and every other ISA, preserving identical bits and butterfly order either way. DppExchange is named
+// explicitly because targets linking strix_hip_policy build with STRIX_DPP_REDUCE=0 by default.
+template <unsigned D>
+__device__ __forceinline__ float lane_xor(float x) {
+    return strix::hip_wave32_dpp::xor32<D, strix::hip_wave32_dpp::DppExchange>(x);
+}
+__device__ __forceinline__ float wave_max32(float x) {
+    x = fmaxf(x, lane_xor<16U>(x));
+    x = fmaxf(x, lane_xor<8U>(x));
+    x = fmaxf(x, lane_xor<4U>(x));
+    x = fmaxf(x, lane_xor<2U>(x));
+    return fmaxf(x, lane_xor<1U>(x));
+}
+__device__ __forceinline__ float wave_sum32(float x) {
+#pragma clang fp contract(off)
+    x += lane_xor<16U>(x);
+    x += lane_xor<8U>(x);
+    x += lane_xor<4U>(x);
+    x += lane_xor<2U>(x);
+    return x + lane_xor<1U>(x);
+}
+template <unsigned D, unsigned Group>
+__device__ __forceinline__ void xor_add_group(float (&s)[Group]) {
+#pragma clang fp contract(off)
+#pragma unroll
+    for (unsigned h = 0; h < Group; ++h)
+        s[h] += lane_xor<D>(s[h]);
+}
+template <unsigned D, unsigned Group, unsigned Count>
+__device__ __forceinline__ void xor_add_acc(float (&acc)[Group][Count]) {
+#pragma clang fp contract(off)
+#pragma unroll
+    for (unsigned h = 0; h < Group; ++h)
+#pragma unroll
+        for (unsigned e = 0; e < Count; ++e)
+            acc[h][e] += lane_xor<D>(acc[h][e]);
+}
 
 // K / V of one attention layer. `width` = kv_heads * Dim (row stride of the cache and of the shadow) for both forms.
 struct Kv {
@@ -133,10 +174,10 @@ __device__ inline void decode(const Raw<Count, R>& raw, float (&out)[Count]) {
     }
 }
 
-template <unsigned Group, unsigned Tile, unsigned Count, Read R, bool Custom, unsigned Batch>
+template <unsigned Group, unsigned Tile, unsigned Count, Read R, bool Custom, unsigned Batch, unsigned Stride = 8U>
 __device__ inline void accumulate_values(const Kv& kv, std::uint64_t begin, unsigned count, unsigned first, unsigned at,
                                          const float (&prob)[Group][Tile], float (&acc)[Group][Count]) {
-    dk::ordered_batches<Batch>(first, 8U, count,
+    dk::ordered_batches<Batch>(first, Stride, count,
         [&](unsigned j) { return fetch<Count, R, true, Custom>(kv, begin + j, at); },
         [&](unsigned j, const Raw<Count, R>& raw) {
             float v[Count];
@@ -167,7 +208,7 @@ __device__ inline void split_body(const Args& a, const float* q, const Kv& kv, f
     const unsigned lane = threadIdx.x % 32U, wave = core::wave_index(threadIdx.x);
     float* out = partials + (std::size_t(row) * a.kv_heads + kvh) * gridDim.y * std::size_t(stride) + std::size_t(tile) * stride;
     {
-        constexpr unsigned batch = 4U;  // keys of one wave in flight
+        constexpr unsigned batch = (Group * per_lane > 64U) ? 2U : 4U;  // keys of one wave in flight
         float query[Group][per_lane];
         const float* qrow = q + (std::size_t(row) * a.heads + kvh * Group) * Dim + per_lane * lane;
 #pragma unroll
@@ -197,11 +238,11 @@ __device__ inline void split_body(const Args& a, const float* q, const Kv& kv, f
                     for (unsigned i = 0; i < per_lane; ++i)
                         s[h] = __builtin_fmaf(query[h][i], key[i], s[h]);
                 }
-#pragma unroll
-                for (unsigned o = 16U; o > 0U; o >>= 1U)
-#pragma unroll
-                    for (unsigned h = 0; h < Group; ++h)
-                        s[h] += __shfl_xor(s[h], int(o), 32);
+                xor_add_group<16U>(s);
+                xor_add_group<8U>(s);
+                xor_add_group<4U>(s);
+                xor_add_group<2U>(s);
+                xor_add_group<1U>(s);
                 if (lane == 0U)
 #pragma unroll
                     for (unsigned h = 0; h < Group; ++h)
@@ -215,18 +256,14 @@ __device__ inline void split_body(const Args& a, const float* q, const Kv& kv, f
         float m = -INFINITY;
         for (unsigned j = lane; j < count; j += 32U)
             m = fmaxf(m, prob[h][j]);
-#pragma unroll
-        for (unsigned o = 16U; o > 0U; o >>= 1U)
-            m = fmaxf(m, __shfl_xor(m, int(o), 32));
+        m = wave_max32(m);
         float l = 0.0F;
         for (unsigned j = lane; j < count; j += 32U) {
             const float e = expf(prob[h][j] - m);
             prob[h][j] = e;
             l += e;
         }
-#pragma unroll
-        for (unsigned o = 16U; o > 0U; o >>= 1U)
-            l += __shfl_xor(l, int(o), 32);
+        l = wave_sum32(l);
         if (lane == 0U) {
             out[h] = m;
             out[Group + h] = l;
@@ -235,28 +272,29 @@ __device__ inline void split_body(const Args& a, const float* q, const Kv& kv, f
     __syncthreads();
     {
         constexpr unsigned per_wave = Dim / waves;
-        const unsigned sub = lane % 4U, first = lane / 4U;
-        const unsigned at = kvh * Dim + wave * per_wave + sub * per_lane;
-        float acc[Group][per_lane];
+        constexpr bool split_v = (Group * per_lane > 64U && per_lane == 16U);
+        constexpr unsigned v_count = split_v ? 8U : per_lane;
+        constexpr unsigned v_subs = per_wave / v_count;
+        constexpr unsigned v_stride = 32U / v_subs;
+        const unsigned sub = lane % v_subs, first = lane / v_subs;
+        const unsigned at = kvh * Dim + wave * per_wave + sub * v_count;
+        float acc[Group][v_count];
 #pragma unroll
         for (unsigned h = 0; h < Group; ++h)
 #pragma unroll
-            for (unsigned e = 0; e < per_lane; ++e)
+            for (unsigned e = 0; e < v_count; ++e)
                 acc[h][e] = 0.0F;
-        accumulate_values<Group, Tile, per_lane, R, Custom, ValueBatch>(kv, begin, count, first, at, prob, acc);
-#pragma unroll
-        for (unsigned o = 4U; o <= 16U; o <<= 1U)
-#pragma unroll
-            for (unsigned h = 0; h < Group; ++h)
-#pragma unroll
-                for (unsigned e = 0; e < per_lane; ++e)
-                    acc[h][e] += __shfl_xor(acc[h][e], int(o), 32);
-        if (lane < 4U)
+        accumulate_values<Group, Tile, v_count, R, Custom, ValueBatch, v_stride>(kv, begin, count, first, at, prob, acc);
+        if constexpr (!split_v)
+            xor_add_acc<4U>(acc);
+        xor_add_acc<8U>(acc);
+        xor_add_acc<16U>(acc);
+        if (lane < v_subs)
 #pragma unroll
             for (unsigned h = 0; h < Group; ++h)
 #pragma unroll
-                for (unsigned e = 0; e < per_lane; ++e)
-                    out[2U * Group + h * Dim + wave * per_wave + sub * per_lane + e] = acc[h][e];
+                for (unsigned e = 0; e < v_count; ++e)
+                    out[2U * Group + h * Dim + wave * per_wave + sub * v_count + e] = acc[h][e];
     }
 }
 
@@ -299,9 +337,7 @@ __global__ void __launch_bounds__(threads) merge_kernel(Args a, unsigned tiles_s
     float m = -INFINITY;
     for (unsigned t = threadIdx.x; t < count; t += threads)
         m = fmaxf(m, base[std::size_t(t) * stride + h]);
-#pragma unroll
-    for (unsigned o = 16U; o > 0U; o >>= 1U)
-        m = fmaxf(m, __shfl_xor(m, int(o), 32));
+    m = wave_max32(m);
     if (lane == 0U)
         red[wave] = m;
     __syncthreads();
@@ -315,9 +351,7 @@ __global__ void __launch_bounds__(threads) merge_kernel(Args a, unsigned tiles_s
         const float* pt = base + std::size_t(t) * stride;
         l += expf(pt[h] - M) * pt[Group + h];
     }
-#pragma unroll
-    for (unsigned o = 16U; o > 0U; o >>= 1U)
-        l += __shfl_xor(l, int(o), 32);
+    l = wave_sum32(l);
     if (lane == 0U)
         red[wave] = l;
     const unsigned d = slice * 32U + lane;
@@ -373,6 +407,230 @@ inline void attend(const Args& a, const float* q, const Kv& kv, Read read, float
     else
         enqueue_splits<Dim, Group, Tile, false>(a, q, kv, read, partials, split_grid, stream);
     merge_kernel<Dim, Group, Tile><<<merge_grid, threads, 0, stream>>>(a, t, partials, ctx);
+}
+
+
+// One wave merges 32 contiguous partitions. Empty tails have
+// zero mass. Broadcast the rescaled masses in fixed sequence order.
+inline constexpr unsigned gate_parts=32;
+inline constexpr unsigned gate_workspace=gate_parts*132;
+template<unsigned Dim>
+__global__ void combine_gate(float* q, const float* gate, const float* partial) {
+    static_assert(Dim == 128);
+    unsigned lane=threadIdx.x, head=blockIdx.x;
+    partial+=head*gate_workspace;
+    float peak=partial[lane*132+Dim], top=peak;
+    for (unsigned d=16; d; d/=2) top=fmaxf(top,__shfl_xor(top,d,32));
+    float scale=expf(peak-top);
+    float mass=partial[lane*132+Dim+1]*scale;
+    for (unsigned d=16; d; d/=2) mass+=__shfl_xor(mass,d,32);
+    float sum[4]{};
+    for (unsigned p=0; p<gate_parts; ++p) {
+        float factor=__shfl(scale,p,32);
+#pragma unroll
+        for (unsigned d=0; d<4; ++d)
+            sum[d]+=partial[p*132+lane+32*d]*factor;
+    }
+#pragma unroll
+    for (unsigned d=0; d<4; ++d) {
+        unsigned col=head*Dim+lane+32*d;
+        q[col]=weight::scalar_float::bf16_round(sum[d]/mass/(gate ? 1.F+expf(-gate[col]) : 1.F));
+    }
+}
+
+// Online BF16 policy for a single graph-replayed row. Split only the independent
+// scores: merging tile-local softmax states would reassociate the FP32 recurrence.
+// Scratch is [query head][capacity], with no padding required for the final tile.
+__device__ __forceinline__ float online_bf16(std::uint16_t bits) {
+    return __uint_as_float(static_cast<unsigned>(bits) << 16U);
+}
+
+__device__ __forceinline__ float online_score128(float4 q4, uint2 k2, float scale) {
+    float dot = 0.0f;
+    dot = fmaf(q4.x, online_bf16(static_cast<std::uint16_t>(k2.x & 0xFFFFU)), dot);
+    dot = fmaf(q4.y, online_bf16(static_cast<std::uint16_t>(k2.x >> 16U)), dot);
+    dot = fmaf(q4.z, online_bf16(static_cast<std::uint16_t>(k2.y & 0xFFFFU)), dot);
+    dot = fmaf(q4.w, online_bf16(static_cast<std::uint16_t>(k2.y >> 16U)), dot);
+    dot = wave_sum32(dot) * scale;
+    return dot;
+}
+
+template <unsigned Tile>
+__global__ __launch_bounds__(threads) void online_scores128(
+    const float* q, const std::uint16_t* keys, const unsigned* position,
+    unsigned heads, unsigned kv_heads, unsigned capacity, float* scores) {
+    static_assert(Tile > 0 && Tile % waves == 0);
+    const unsigned h = blockIdx.x, begin = blockIdx.y * Tile;
+    const unsigned last = *position;
+    if (begin > last) return;
+    const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
+    const unsigned kvh = h / (heads / kv_heads);
+    const float4 q4 = *reinterpret_cast<const float4*>(q + h * 128U + lane * 4U);
+    const float scale = 1.0f / sqrtf(128.0f);
+    for (unsigned j = wave; j < Tile && j <= last - begin; j += waves) {
+        const unsigned pos = begin + j;
+        const auto base = (std::size_t(pos) * kv_heads + kvh) * 128U + lane * 4U;
+        const uint2 k2 = *reinterpret_cast<const uint2*>(keys + base);
+        const float score = online_score128(q4, k2, scale);
+        if (lane == 0U) scores[std::size_t(h) * capacity + pos] = score;
+    }
+}
+
+template <bool Tiled>
+__global__ __launch_bounds__(threads) void online_decode_kernel(const float* __restrict__ q_f32,
+                                                              const std::uint16_t* __restrict__ k_cache,
+                                                              const std::uint16_t* __restrict__ v_cache,
+                                                              const std::uint32_t* __restrict__ d_pos,
+                                                              std::uint32_t local_q_heads,
+                                                              std::uint32_t local_kv_heads,
+                                                              std::uint32_t head_dim,
+                                                              float* __restrict__ out_f32,
+                                                              const float* scores, unsigned capacity) {
+    const std::uint32_t q_h = static_cast<std::uint32_t>(blockIdx.x);
+    if (q_h >= local_q_heads) return;
+
+    const std::uint32_t group = local_q_heads / local_kv_heads;
+    const std::uint32_t kv_h = q_h / group;
+    const std::uint32_t seq_len = d_pos[0] + 1U;
+    const float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
+
+    constexpr std::uint32_t kWaves = waves;
+    constexpr std::uint32_t kMaxHeadDim = 256U;
+    const std::uint32_t tid = static_cast<std::uint32_t>(threadIdx.x);
+    const std::uint32_t wave = tid >> 5U;
+    const std::uint32_t lane = tid & 31U;
+
+    __shared__ float s_m[kWaves];
+    __shared__ float s_l[kWaves];
+    __shared__ float s_o[kWaves * kMaxHeadDim];
+
+    const float* q_ptr = q_f32 + static_cast<std::size_t>(q_h) * head_dim;
+    const std::size_t kv_stride_pos = static_cast<std::size_t>(local_kv_heads) * head_dim;
+    const std::size_t kv_head_off = static_cast<std::size_t>(kv_h) * head_dim;
+
+    float m_val = -__builtin_huge_valf();
+    float l_val = 0.0f;
+
+    if (head_dim == 128U) {
+        const std::uint32_t d0 = lane * 4U;
+        float4 q4{};
+        if constexpr (!Tiled) q4 = *reinterpret_cast<const float4*>(q_ptr + d0);
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+        for (std::uint32_t pos = wave; pos < seq_len; pos += kWaves) {
+            const std::size_t base = pos * kv_stride_pos + kv_head_off + d0;
+            const uint2 v2 = *reinterpret_cast<const uint2*>(v_cache + base);
+
+            float dot;
+            if constexpr (Tiled) {
+                dot = scores[std::size_t(q_h) * capacity + pos];
+            } else {
+                dot = online_score128(q4, *reinterpret_cast<const uint2*>(k_cache + base), scale);
+            }
+
+            const float m_new = fmaxf(m_val, dot);
+            const float alpha = isfinite(m_val) ? expf(m_val - m_new) : 0.0f;
+            const float p = expf(dot - m_new);
+            l_val = l_val * alpha + p;
+            m_val = m_new;
+
+            o0 = fmaf(p, online_bf16(static_cast<std::uint16_t>(v2.x & 0xFFFFU)), o0 * alpha);
+            o1 = fmaf(p, online_bf16(static_cast<std::uint16_t>(v2.x >> 16U)), o1 * alpha);
+            o2 = fmaf(p, online_bf16(static_cast<std::uint16_t>(v2.y & 0xFFFFU)), o2 * alpha);
+            o3 = fmaf(p, online_bf16(static_cast<std::uint16_t>(v2.y >> 16U)), o3 * alpha);
+        }
+
+        if (lane == 0U) {
+            s_m[wave] = m_val;
+            s_l[wave] = l_val;
+        }
+        s_o[wave * 128U + d0 + 0U] = o0;
+        s_o[wave * 128U + d0 + 1U] = o1;
+        s_o[wave * 128U + d0 + 2U] = o2;
+        s_o[wave * 128U + d0 + 3U] = o3;
+    } else {
+        float q_reg[8];
+        float o_reg[8];
+        const std::uint32_t n_iters = (head_dim + 31U) >> 5U;
+        for (std::uint32_t it = 0U; it < n_iters; ++it) {
+            const std::uint32_t d = lane + it * 32U;
+            q_reg[it] = (d < head_dim) ? q_ptr[d] : 0.0f;
+            o_reg[it] = 0.0f;
+        }
+
+        for (std::uint32_t pos = wave; pos < seq_len; pos += kWaves) {
+            const std::uint16_t* k_ptr = k_cache + pos * kv_stride_pos + kv_head_off;
+            const std::uint16_t* v_ptr = v_cache + pos * kv_stride_pos + kv_head_off;
+
+            float dot = 0.0f;
+            for (std::uint32_t it = 0U; it < n_iters; ++it) {
+                const std::uint32_t d = lane + it * 32U;
+                if (d < head_dim) dot = fmaf(q_reg[it], online_bf16(k_ptr[d]), dot);
+            }
+            dot = wave_sum32(dot) * scale;
+
+            const float m_new = fmaxf(m_val, dot);
+            const float alpha = isfinite(m_val) ? expf(m_val - m_new) : 0.0f;
+            const float p = expf(dot - m_new);
+            l_val = l_val * alpha + p;
+            m_val = m_new;
+
+            for (std::uint32_t it = 0U; it < n_iters; ++it) {
+                const std::uint32_t d = lane + it * 32U;
+                if (d < head_dim) o_reg[it] = fmaf(p, online_bf16(v_ptr[d]), o_reg[it] * alpha);
+            }
+        }
+
+        if (lane == 0U) {
+            s_m[wave] = m_val;
+            s_l[wave] = l_val;
+        }
+        for (std::uint32_t it = 0U; it < n_iters; ++it) {
+            const std::uint32_t d = lane + it * 32U;
+            if (d < head_dim) s_o[wave * head_dim + d] = o_reg[it];
+        }
+    }
+    __syncthreads();
+
+    if (tid < head_dim) {
+        const std::uint32_t d = tid;
+        float global_m = -__builtin_huge_valf();
+        for (std::uint32_t w = 0U; w < kWaves; ++w) {
+            if (s_l[w] > 0.0f) global_m = fmaxf(global_m, s_m[w]);
+        }
+        float total_l = 0.0f;
+        float total_o = 0.0f;
+        for (std::uint32_t w = 0U; w < kWaves; ++w) {
+            if (s_l[w] > 0.0f) {
+                const float scale_w = expf(s_m[w] - global_m);
+                total_l += s_l[w] * scale_w;
+                total_o += s_o[w * head_dim + d] * scale_w;
+            }
+        }
+        out_f32[static_cast<std::size_t>(q_h) * head_dim + d] = total_o / total_l;
+    }
+}
+
+inline hipError_t launch_online_bf16(const float* q, const std::uint16_t* k, const std::uint16_t* v,
+                                     const unsigned* position, unsigned heads, unsigned kv_heads,
+                                     unsigned dim, float* out, unsigned capacity, float* scores,
+                                     hipStream_t stream) {
+    if (!heads || !kv_heads || heads % kv_heads || !dim || dim > 256U || !capacity)
+        return hipErrorInvalidValue;
+    if (scores) {
+        if (dim != 128U) return hipErrorInvalidValue;
+        constexpr unsigned tile = 256U;
+        const dim3 grid(heads, (capacity - 1U) / tile + 1U);
+        online_scores128<tile><<<grid, threads, 0, stream>>>(q, k, position, heads, kv_heads, capacity, scores);
+        const auto status = hipGetLastError();
+        if (status != hipSuccess) return status;
+        online_decode_kernel<true><<<heads, threads, 0, stream>>>(
+            q, k, v, position, heads, kv_heads, dim, out, scores, capacity);
+    } else {
+        online_decode_kernel<false><<<heads, threads, 0, stream>>>(
+            q, k, v, position, heads, kv_heads, dim, out, nullptr, capacity);
+    }
+    return hipGetLastError();
 }
 
 }  // namespace strix::attn_core::split_decode

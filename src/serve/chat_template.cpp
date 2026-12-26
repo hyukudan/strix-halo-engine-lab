@@ -1,3 +1,4 @@
+#include "strix/serve/tool_parameter.hpp"
 #include "strix/serve/chat_template.hpp"
 
 #include <cstdint>
@@ -189,10 +190,13 @@ std::string render_chat_template(const ChatTemplateInput& input) {
             raise("Unexpected message role.");
         }
     }
+    std::size_t boundary = out.size();
     if (input.add_generation_prompt) {
         out += "<|im_start|>assistant\n";
+        boundary = out.size();
         out += input.enable_thinking && !*input.enable_thinking ? "<think>\n\n</think>" + std::string(thinking_answer_separator) : "<think>\n";
     }
+    if (input.generation_boundary) *input.generation_boundary = boundary;
     return out;
 }
 
@@ -220,6 +224,11 @@ Json typed_value(const std::string& text, const Json* schema) {
     try { return parse_json(text); } catch (const JsonError&) { return Json(text); }
 }
 }  // namespace
+
+Json tool_parameter(const Json& tools, const std::string& function,
+                    const std::string& key, const std::string& value) {
+    return typed_value(value, parameter_schema(tools, function, key));
+}
 
 AssistantOutput parse_assistant_output(const std::string& text, bool thinking, const Json& tools) {
     AssistantOutput out;
@@ -255,7 +264,7 @@ AssistantOutput parse_assistant_output(const std::string& text, bool thinking, c
             const auto next = value_end == std::string::npos ? block.size() : value_end;
             auto value = block.substr(value_begin, next - value_begin);
             if (!value.empty() && value.back() == '\n') value.pop_back();
-            arguments.set(key, typed_value(value, parameter_schema(tools, name, key)));
+            arguments.set(key, tool_parameter(tools, name, key, value));
             p = value_end == std::string::npos ? block.size() : value_end + 12U;
         }
         Json call = Json::object();

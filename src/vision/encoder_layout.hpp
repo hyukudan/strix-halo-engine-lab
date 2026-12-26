@@ -4,6 +4,7 @@
 #include "strix/vision/encoder.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -45,7 +46,7 @@ STRIX_VISION_LAYOUT_HD constexpr std::size_t operand_index(unsigned row, unsigne
 constexpr unsigned round_up(unsigned v, unsigned m) { return (v + m - 1U) / m * m; }
 constexpr std::size_t aligned(std::size_t bytes) { return (bytes + kAlign - 1U) / kAlign * kAlign; }
 // Head dim the dense attention core runs (0 = unsupported): 72 pads to 80 with zero components.
-constexpr unsigned head_pad(unsigned d) { return d == 64U ? 64U : d == 72U || d == 80U ? 80U : 0U; }
+constexpr unsigned head_pad(unsigned d) { return d == 64U ? 64U : d == 72U || d == 80U ? 80U : d == 96U ? 96U : 0U; }
 // Logical key positions backed for one tile of n rows (mask::bidir_capacity).
 constexpr unsigned key_slots(unsigned n) { return (2U * n + 15U) & ~15U; }
 // Key slots of one tile: the rotated window backs 2 n logical positions, keys in storage order (EncoderForms::key_range)
@@ -148,5 +149,16 @@ inline std::size_t weight_bytes(const EncoderConfig& c) {
 // fn(i0, i1) over [0, n) on up to hardware_concurrency threads (one thread under 2^18 units of work); for
 // elementwise passes, whose values cannot depend on the split. Defined in reference.cpp.
 void parallel_ranges(std::size_t n, std::size_t work_per_item, const std::function<void(std::size_t, std::size_t)>& fn);
+
+// Cos/sin of rotary angles in FP64, rounded once to FP32 (elementwise: bit-identical to the serial loop).
+inline void compute_rope_trig(const float* angles, std::size_t count, float* cs, float* sn) {
+    parallel_ranges(count, 16U, [=](std::size_t i0, std::size_t i1) {
+        for (std::size_t i = i0; i < i1; ++i) {
+            const double a = static_cast<double>(angles[i]);
+            cs[i] = static_cast<float>(std::cos(a));
+            sn[i] = static_cast<float>(std::sin(a));
+        }
+    });
+}
 
 }  // namespace strix::vision::layout

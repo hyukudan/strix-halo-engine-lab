@@ -45,6 +45,25 @@ struct PackedChoice {
 [[nodiscard]] std::vector<std::uint8_t> pack_rows(std::span<const std::uint8_t> q8, std::size_t width, const PackedChoice& choice,
                                                   PackedLayout layout);
 
+// Lossy requantization of Q8_0 blocks into the U6-embeddable form (identity ds41-dense-u6-rtn-v1, bit-changing):
+// a block whose codes already lie in [-32, 31] is copied bit for bit; any other block gets a new f16 scale d' and codes
+// q' = clamp(rint(d * q / d'), -32, 31), with d' = f16(d * amax / s) for s in {31, 31.5, 32, 30.5, 30} (amax = max |q|),
+// keeping the s of least squared error against d * q (the first on ties). Deterministic, per block, multi-threaded.
+// The result packs with pack_rows({PackedKind::u6}) and runs on the U6 site kernels; its numerics are those of the
+// returned Q8_0 bytes (a Q8_0 kernel reading them gives the same bits).
+struct RequantU6Stats {
+    std::size_t blocks = 0;       // 32-weight blocks read
+    std::size_t requantized = 0;  // blocks that were out of range and got a new scale
+    double err2 = 0.0;            // sum over weights of (d' q' - d q)^2
+    double ref2 = 0.0;            // sum over weights of (d q)^2
+    RequantU6Stats& operator+=(const RequantU6Stats& o) noexcept {
+        blocks += o.blocks, requantized += o.requantized, err2 += o.err2, ref2 += o.ref2;
+        return *this;
+    }
+};
+inline constexpr const char* dense_u6_identity = "ds41-dense-u6-rtn-v1";
+[[nodiscard]] std::vector<std::uint8_t> requant_q8_to_u6(std::span<const std::uint8_t> q8, RequantU6Stats* stats = nullptr);
+
 // Group g of one packed row back to its 34-byte Q8_0 block: the reference of every packed decode kernel.
 void unpack_group(const std::uint8_t* row, std::size_t width, std::size_t g, const PackedChoice& choice, PackedLayout layout,
                   std::uint8_t* q8_block);

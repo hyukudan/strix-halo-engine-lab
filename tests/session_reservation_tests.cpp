@@ -154,6 +154,27 @@ int main() {
     }
     CHECK(cuda_qwen_serve::initial_positions({34816, 256, false}) == 34816);
     CHECK(cuda_qwen_serve::request_positions({34816, 256, false}, 1024, 128) == 34816);
+    // ---- CUDA Qwen --dflash ContextDraft, overlapped prefill, auto_mtp & B8 width-cut policy (QWEN-1 & QWEN-3)
+    // ContextDraft must stay alive under --dflash (mtp_ == false) whenever greedy speculation & context mode are active.
+    CHECK(cuda_qwen_serve::should_build_context_draft(/*sampled=*/false, /*speculation_enabled=*/true, /*context_mode_active=*/true));
+    CHECK(!cuda_qwen_serve::should_build_context_draft(/*sampled=*/true, /*speculation_enabled=*/true, /*context_mode_active=*/true));
+    CHECK(!cuda_qwen_serve::should_build_context_draft(/*sampled=*/false, /*speculation_enabled=*/false, /*context_mode_active=*/true));
+    CHECK(!cuda_qwen_serve::should_build_context_draft(/*sampled=*/false, /*speculation_enabled=*/true, /*context_mode_active=*/false));
+    // auto_mtp stays active for C >= 2 cohort fallback unless --no-mtp or --mtp-depth 0 was requested.
+    CHECK(cuda_qwen_serve::should_enable_auto_mtp(/*explicit_no_mtp=*/false, /*mtp_depth=*/7U));
+    CHECK(!cuda_qwen_serve::should_enable_auto_mtp(/*explicit_no_mtp=*/true, /*mtp_depth=*/7U));
+    CHECK(!cuda_qwen_serve::should_enable_auto_mtp(/*explicit_no_mtp=*/false, /*mtp_depth=*/0U));
+    // step_dflash runs while another slot's prefill chunk is in flight, but not if the owner itself is prefilling or C >= 2.
+    CHECK(cuda_qwen_serve::can_step_dflash_lone(true, 1U, true, false, false));
+    CHECK(!cuda_qwen_serve::can_step_dflash_lone(true, 1U, true, false, true));
+    CHECK(!cuda_qwen_serve::can_step_dflash_lone(true, 2U, true, false, false));
+    CHECK(!cuda_qwen_serve::can_step_dflash_lone(true, 1U, false, false, false));
+    CHECK(!cuda_qwen_serve::can_step_dflash_lone(true, 1U, true, true, false));
+    CHECK(!cuda_qwen_serve::can_step_dflash_lone(false, 1U, true, false, false));
+    // Width-cut enabled lifts CUDA default DFlash block to B8; width-cut disabled falls back to static CUDA default (6).
+    CHECK(cuda_qwen_serve::default_dflash_block_rows(8U, 8U, 6U, /*width_cut=*/true) == 8U);
+    CHECK(cuda_qwen_serve::default_dflash_block_rows(8U, 8U, 6U, /*width_cut=*/false) == 6U);
+    CHECK(cuda_qwen_serve::default_dflash_block_rows(8U, 8U, 6U, /*width_cut=*/true, /*explicit=*/4U) == 4U);
     if (failures) return 1;
     std::printf("session reservation tests: OK\n");
     return 0;

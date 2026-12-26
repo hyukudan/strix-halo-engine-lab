@@ -116,6 +116,16 @@ shared planner's window at R rows. The target decides every committed token.
   verify window use `cohort_wide`. Native shutdown reports target counts separately
   from drafts. Verify complete IDs, logits and state against eager on both ranks before
   using timing results. Device identity and performance qualification remain open.
+  With the batch graphs on, `STRIX_DS41_BATCH_GRAPH_SPANS` (default on; `=0` keeps the two fixed segments per layer
+  described above) captures every maximal run of at least two device-only steps as one graph. A run ends at an Engram
+  read, the per-segment attention kernels (window write, compressor, indexer and attention), a tensor-parallel o_b or
+  MoE half-sum exchange, and the head. The hyper-connection sites, projections, o_a, router, shared and routed experts
+  and their stores fall inside. One rank has no exchanges, so each layer is two graphs. Trellis and K2 sites keep their
+  per-stream workspaces. A replay applies the host state recorded with the graph and replays only from the recorded
+  entry state; any other entry state runs that span eagerly and prints one notice. The kernels and their order match
+  eager execution, so the result is EXACT by construction. Device identity against eager remains to be checked.
+  Startup prints `deepseek41 batch forward: target graphs=spans|segments`, and `STRIX_DECODE_GRAPH_STATS=1` reports
+  new span captures under route `batch-spans`.
 - **HIP draft graphs (experimental, off by default).** Set `STRIX_DS41_DSPARK_GRAPHS=1` on each
   drafting rank. Set it to `0` or pass `--no-graphs` to the pair server to keep eager execution.
   Device MoE routing is required. Each drafter caches up to 128 executables across stage shapes,
@@ -126,6 +136,10 @@ shared planner's window at R rows. The target decides every committed token.
   (packed passes). Native batch reports draft totals at shutdown. The device test
   `strix-hip-ds41-dspark-tests` needs both model files for the eager/replay comparison.
   Pair identity and complete-workload timing remain open.
+- On single-node HIP with `--serve-route native`, `STRIX_DS41_DSPARK_BATCH_1PASS=1` also
+  batches rounds with at least two selected model drafts. Each selected slot flushes its
+  context before submission. Replies follow selection order. Singleton drafts and the
+  default setting retain serial execution. Native batch parity and timing await device checks.
 - **Batched draft (opt-in, `STRIX_DS41_DSPARK_BATCH_1PASS=1`):** `DeviceDrafter::draft_batch` with two or more
   contexts runs one forward per pass of up to `STRIX_DS41_DSPARK_BATCH_LANES` contexts (default 16, at most 48)
   instead of one draft per context. The stateless operations (hyper-connection sites, norms, A8 quantization, the
@@ -181,8 +195,21 @@ shared planner's window at R rows. The target decides every committed token.
   `set_vocabulary` of a drafter with one or more contexts on a single rank takes the shared shortlist domain
   (`include/strix/spec/dspark/shortlist_domain.hpp` over the hot-rare table, miss window and fallback rule of
   `include/strix/spec/dflash/shortlist_head.hpp`). Each context owns its own shortlist domain and packed extra-row
-  buffer. Two-rank split heads use the full vocabulary for dynamic domains because
+  buffer. Two-rank split heads use the full vocabulary for dynamic domains by default because
   prompt history can differ between owners. Explicit restricted vocabularies remain unchanged.
+  **Two-rank opt-in (EP2 cohort):** with `STRIX_DS41_DSPARK_SHORTLIST=1` set explicitly on both ranks, a drafter whose
+  caller replicates histories (`DeviceDrafterOptions::replicated_history`; set only by the EP2 cohort pair, where both
+  ranks own every slot and make the same collective calls) keeps the shortlist domain on the split head (reason
+  `shortlist-split`). Each rank scores half of the domain by position, as for the full head: rank 0 the first
+  21,120 static rows, rank 1 the other 11,648 static rows and every packed extra row. Prediction from bytes alone
+  (Q8_0 rows of 5,440 bytes): about 115 MB per rank per shortlist draft instead of about 352 MB. When the drafter
+  enters two-rank mode (`set_rank`), the ranks exchange their admission words once, before any draft: whether the
+  rank opted in and its static rows and dynamic slots. If only one rank set the switch, or the geometries differ,
+  both ranks throw at startup. Before each draft call the ranks exchange an 8-byte digest of every lane's context,
+  anchor, draft depth, decision and domain. A mismatch throws on both ranks, so neither rank starts an exchange the
+  other would skip. The default (switch unset) and the
+  native-route cooperative draft (owner-local histories) keep the full split head unchanged. No two-rank device receipt
+  exists yet, so this mode stays opt-in.
   Under `STRIX_DS41_DSPARK_BATCH_1PASS=1`, lanes sharing the same `core` prefix (including shortlist lanes with
   per-context extra rows) coalesce into one shared core head pass while each lane scores its own extra rows into its
   own context buffer. The head reads ids `[0, static_rows)` in place from the resident

@@ -12,6 +12,7 @@
 #include "strix/runtime_launchers.hpp"
 #include "strix/dispatch_resources.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/env_flags.hpp"
 #include <array>
 #include <algorithm>
 #include <atomic>
@@ -48,6 +49,10 @@ std::uint64_t reserve_generation() {
 __global__ void validate_graph_logits(const float* values, std::uint32_t count, std::uint32_t* status) {
     const auto index = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index < count && !isfinite(values[index])) atomicOr(status, 32U);
+}
+bool verify_graph_invariants() {
+    static const bool on = strix::envcfg::flag("STRIX_VERIFY_GRAPH_INVARIANTS", false);
+    return on;
 }
 class CaptureDispatcher final : public EagerExecutionDispatcher {
 public:
@@ -90,9 +95,11 @@ public:
             const auto output = resolve_dispatch_write(context, 0);
             if (output.bytes < static_cast<std::uint64_t>(vocabulary_) * 4)
                 throw std::invalid_argument("graph logits output is undersized");
-            hipLaunchKernelGGL(validate_graph_logits, dim3((vocabulary_ - 1U) / 256U + 1U), dim3(256),
-                0, hip_execution_stream(), reinterpret_cast<const float*>(output.address), vocabulary_, hip_graph_status());
-            hip_check(hipGetLastError(), "graph logits finite validation");
+            if (verify_graph_invariants()) {
+                hipLaunchKernelGGL(validate_graph_logits, dim3((vocabulary_ - 1U) / 256U + 1U), dim3(256),
+                    0, hip_execution_stream(), reinterpret_cast<const float*>(output.address), vocabulary_, hip_graph_status());
+                hip_check(hipGetLastError(), "graph logits finite validation");
+            }
         }
     }
     void dispatch_runtime_step(const ExecutionDispatchContext& context) override {
@@ -169,6 +176,7 @@ struct HipSerialGraph::Impl {
     HipGreedyRowsReply winner{};
     hipGraphExec_t executable = nullptr;
     void* auxiliary = nullptr;
+    void* auxiliary_host = nullptr;
     int device = -1;
     bool failed = false, pending = false, capturing = false;
     std::array<std::byte, 16> input{};
@@ -221,7 +229,7 @@ struct HipSerialGraph::Impl {
         return resources;
     }
     bool drain() noexcept {
-        if (!stream && !auxiliary && !graph && !executable && !abandoned_graph) return true;
+        if (!stream && !auxiliary && !auxiliary_host && !graph && !executable && !abandoned_graph) return true;
         try { int active = -1; if (hipGetDevice(&active) != hipSuccess || active != device) return false;
             if (stream && hipStreamQuery(stream) != hipSuccess) return false;
             pending = false; return true;
@@ -231,7 +239,14 @@ struct HipSerialGraph::Impl {
         if (abandoned_graph) { if (hipGraphDestroy(abandoned_graph) != hipSuccess) return false; abandoned_graph = nullptr; }
         if (executable) { if (hipGraphExecDestroy(executable) != hipSuccess) return false; executable = nullptr; }
         if (graph) { if (hipGraphDestroy(graph) != hipSuccess) return false; graph = nullptr; }
-        if (auxiliary) { if (hipFree(auxiliary) != hipSuccess) return false; auxiliary = nullptr; }
+        if (auxiliary_host) {
+            if (hipHostFree(auxiliary_host) != hipSuccess) return false;
+            auxiliary_host = nullptr;
+            auxiliary = nullptr;
+        } else if (auxiliary) {
+            if (hipFree(auxiliary) != hipSuccess) return false;
+            auxiliary = nullptr;
+        }
         if (stream) {
             // This stream's graphs are destroyed: the catalog's device PLE owner may serve another stream.
             if (auto* const ple = catalog ? catalog->ple_device_gather() : nullptr) ple->release_stream(stream);
@@ -293,10 +308,17 @@ struct HipSerialGraph::Impl {
             std::memcmp(previous.data(), next.data(), history_count * 4ULL) == 0;
         history_mirrored = false;
         pending = true;
-        hip_check(hipMemcpyAsync(reinterpret_cast<void*>(scope.arguments.memory.arena_base), input.data(), input.size(),
-            hipMemcpyHostToDevice, stream), "graph input upload");
-        if (history_count && !history_resident) hip_check(hipMemcpyAsync(reinterpret_cast<void*>(scope.ngram_input.arena_base), previous.data(),
-            history_count * 4ULL, hipMemcpyHostToDevice, stream), "graph history upload");
+        if (auxiliary_host) {
+            auto* const aux = static_cast<std::byte*>(auxiliary_host);
+            std::memcpy(aux, input.data(), input.size());
+            if (history_count && !history_resident) std::memcpy(aux + 32U, previous.data(), history_count * 4ULL);
+            std::atomic_thread_fence(std::memory_order_release);
+        } else {
+            hip_check(hipMemcpyAsync(reinterpret_cast<void*>(scope.arguments.memory.arena_base), input.data(), input.size(),
+                hipMemcpyHostToDevice, stream), "graph input upload");
+            if (history_count && !history_resident) hip_check(hipMemcpyAsync(reinterpret_cast<void*>(scope.ngram_input.arena_base), previous.data(),
+                history_count * 4ULL, hipMemcpyHostToDevice, stream), "graph history upload");
+        }
         if (pair_messages) {
             auto* pair = dist::lockstep::ExecutionScope::checked(stream);
             if (!pair || !pair->replay || host_prefix()) throw std::logic_error("missing serial lockstep graph");
@@ -315,15 +337,25 @@ struct HipSerialGraph::Impl {
                 const auto result = execute_compiled_serial_eager(compiled, resources, request, dispatcher);
                 if (order != result.completion_order) throw std::logic_error("split serial graph order changed");
             });
-            hip_check(hipMemcpyAsync(&winner, reply, sizeof(winner), hipMemcpyDeviceToHost, stream),
-                "split graph winner");
+            if (!auxiliary_host)
+                hip_check(hipMemcpyAsync(&winner, reply, sizeof(winner), hipMemcpyDeviceToHost, stream),
+                    "split graph winner");
         } else hip_check(hipGraphLaunch(executable, stream), "whole serial graph replay");
-        hip_check(hipMemcpyAsync(&status, reinterpret_cast<void*>(scope.status.arena_base), 4, hipMemcpyDeviceToHost, stream),
-            "graph completion status");
-        if (history_count) hip_check(hipMemcpyAsync(next.data(), reinterpret_cast<void*>(scope.ngram_output.arena_base),
-            history_count * 4ULL, hipMemcpyDeviceToHost, stream), "graph next history");
+        if (!auxiliary_host) {
+            hip_check(hipMemcpyAsync(&status, reinterpret_cast<void*>(scope.status.arena_base), 4, hipMemcpyDeviceToHost, stream),
+                "graph completion status");
+            if (history_count) hip_check(hipMemcpyAsync(next.data(), reinterpret_cast<void*>(scope.ngram_output.arena_base),
+                history_count * 4ULL, hipMemcpyDeviceToHost, stream), "graph next history");
+        }
         hip_check(hipStreamSynchronize(stream), "graph replay completion");
         pending = false;
+        if (auxiliary_host) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const auto* const aux = static_cast<const std::byte*>(auxiliary_host);
+            if (pair_messages) std::memcpy(&winner, aux + 96U, sizeof(winner));
+            std::memcpy(&status, aux + 16U, 4);
+            if (history_count) std::memcpy(next.data(), aux + (device_ple() ? 32U : 64U), history_count * 4ULL);
+        }
         if (status != 0) throw std::runtime_error("whole graph device validation failed");
         if (pair_messages && (winner.status || winner.token >= scope.vocabulary_size))
             throw std::runtime_error("split serial graph rejected the winner");
@@ -416,13 +448,31 @@ HipSerialGraph::HipSerialGraph(CompiledSerialExecution compiled, std::shared_ptr
             if (overlaps(read_only, range)) throw std::invalid_argument("graph weights alias writable resources");
     }
     hipDeviceProp_t device_properties{}; hip_check(hipGetDeviceProperties(&device_properties, p.device), "graph device properties");
-    const auto* override_arch = std::getenv("HSA_OVERRIDE_GFX_VERSION");
+    const auto* override_arch = envcfg::lookup_unrecorded("HSA_OVERRIDE_GFX_VERSION");
     if (std::string(device_properties.gcnArchName).substr(0, 7) != "gfx1151" || (override_arch && *override_arch))
         throw std::invalid_argument("whole graph requires actual gfx1151 without architecture override");
+    const bool uma_zero_copy = device_properties.integrated != 0 &&
+        envcfg::flag("STRIX_SERIAL_GRAPH_UMA_ZERO_COPY", true, EnvFlagMatch::exact);
     hip_check(hipStreamCreateWithFlags(&p.stream, hipStreamNonBlocking), "graph stream create");
-    hip_check(hipMalloc(&p.auxiliary, 128), "graph auxiliary allocation");
-    hipDeviceptr_t actual_base{}; std::size_t actual_bytes = 0;
-    hip_check(hipMemGetAddressRange(&actual_base, &actual_bytes, reinterpret_cast<hipDeviceptr_t>(p.auxiliary)), "graph auxiliary extent");
+    std::size_t actual_bytes = 0;
+    if (uma_zero_copy) {
+        hip_check(hipHostMalloc(&p.auxiliary_host, 128, hipHostMallocMapped | hipHostMallocCoherent),
+            "graph UMA auxiliary allocation");
+        std::memset(p.auxiliary_host, 0, 128);
+        hip_check(hipHostGetDevicePointer(&p.auxiliary, p.auxiliary_host, 0), "graph UMA auxiliary device view");
+        hipDeviceptr_t actual_base{};
+        if (hipMemGetAddressRange(&actual_base, &actual_bytes, reinterpret_cast<hipDeviceptr_t>(p.auxiliary)) != hipSuccess ||
+            actual_bytes < 128) {
+            (void)hipGetLastError();
+            actual_bytes = 128U;
+        }
+    } else {
+        hip_check(hipMalloc(&p.auxiliary, 128), "graph auxiliary allocation");
+        hipDeviceptr_t actual_base{};
+        hip_check(hipMemGetAddressRange(&actual_base, &actual_bytes, reinterpret_cast<hipDeviceptr_t>(p.auxiliary)), "graph auxiliary extent");
+        if (reinterpret_cast<void*>(actual_base) != p.auxiliary || actual_bytes < 128)
+            throw std::invalid_argument("graph retained scratch/auxiliary capacity exceeds admission");
+    }
     hipDeviceptr_t scratch_base{}; std::size_t scratch_bytes = 0;
     hip_check(hipMemGetAddressRange(&scratch_base, &scratch_bytes,
         reinterpret_cast<hipDeviceptr_t>(resources.scratch->arena_base)), "graph retained scratch extent");
@@ -430,7 +480,7 @@ HipSerialGraph::HipSerialGraph(CompiledSerialExecution compiled, std::shared_ptr
     if (resources.scratch->arena_base < scratch_start || resources.scratch->arena_base - scratch_start > scratch_bytes ||
         resources.scratch->arena_bytes > scratch_bytes - (resources.scratch->arena_base - scratch_start))
         throw std::invalid_argument("graph scratch view does not fit native allocation");
-    if (reinterpret_cast<void*>(actual_base) != p.auxiliary || actual_bytes < 128 ||
+    if (actual_bytes < 128 ||
         memory.workspace_bytes_per_instance < scratch_bytes ||
         actual_bytes - 16 > memory.workspace_bytes_per_instance - scratch_bytes)
         throw std::invalid_argument("graph retained scratch/auxiliary capacity exceeds admission");

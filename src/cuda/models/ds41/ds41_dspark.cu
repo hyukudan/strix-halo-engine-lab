@@ -1,3 +1,4 @@
+#include "strix/weight/formats/bf16_exponent_band.hpp"
 // deepseek41 DSpark drafter on CUDA: the kernels of hip_ds41_dspark.hip (wave32 = one CUDA warp, same reduction
 // trees) and the resident drafter, on the CUDA layer core for the operations it shares with the target.
 #include "strix/device/graph_inspection.hpp"
@@ -140,7 +141,7 @@ __global__ __launch_bounds__(256) void decode_keys_kernel(const std::uint8_t* ri
 // ---- MXFP4 routed experts (product_mxfp4: per 32-weight group float(dot of doubled E2M1 codes with the A8 codes)
 // times (scale * delta), lane class l = groups l, l + 32, ... from 0 in ascending order, then the butterfly) ----
 constexpr unsigned mx_block = 17;
-constexpr unsigned max_entries = 8;  // entries of one expert per pass (window rows <= 8)
+constexpr unsigned max_entries = 8;  // entries of one expert per accumulator tile
 // Four doubled E2M1 codes from the low nibbles of the four bytes of w (byte k -> int8 k): the magnitudes
 // {0, 1, 2, 3, 4, 6, 8, 12} by one byte permute, then the bytes with the sign bit negated (fp4_e2m1_times_two).
 __device__ __forceinline__ int e2m1x4_lo(std::uint32_t w) {
@@ -320,7 +321,8 @@ __device__ __forceinline__ void unpack8(const uint4 q, float (&out)[8]) {
         out[2U * k + 1U] = f16_device(static_cast<std::uint16_t>(w[k] >> 16U));
     }
 }
-__global__ __launch_bounds__(256) void markov_pass_kernel(HeadView v, unsigned step) {
+template<bool export_scores = false>
+__global__ __launch_bounds__(256) void markov_pass_kernel(HeadView v, unsigned step, float* scores = nullptr) {
     __shared__ float values[8];
     __shared__ unsigned ids[8];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
@@ -342,6 +344,9 @@ __global__ __launch_bounds__(256) void markov_pass_kernel(HeadView v, unsigned s
         for (unsigned k = 0; k < 8U; ++k) acc = acc + h[k] * e[k];
         acc = butterfly(acc);
         const float value = head_logit(v, step, j) + acc;
+        if constexpr (export_scores) {
+            if (lane == 0U) scores[j] = value;
+        }
         if (better(value, id, best, best_id)) { best = value; best_id = id; }
     }
     if (lane == 0U) { values[wave] = best; ids[wave] = best_id; }
@@ -404,32 +409,48 @@ std::size_t owned_bytes(const DeviceBuffer<T>&... buffers) noexcept {
     return ((buffers.size() * sizeof(T)) + ...);
 }
 
-struct DeviceQ8 {
-    DeviceBuffer<std::uint8_t> bytes;
-    std::uint32_t width = 0, outputs = 0;
-    DeviceQ8() = default;
-    DeviceQ8(const Q8WeightGrid& m, ::strix::cuda::core::PinnedUploadRing& ring)
-        : bytes(upload_span(m.bytes, ring)), width(m.width), outputs(m.outputs) {}
-    [[nodiscard]] Q8Weights view() const noexcept { return {bytes.get(), outputs, width}; }
-};
+// Upload consecutive Q8_0 row ranges into one temporary packed image. The
+// shared repacker consumes it on the drafter stream before the scratch is freed.
+Q8TiledBuffer tile_q8(const Q8WeightGrid& grid, ::strix::cuda::core::PinnedUploadRing& ring,
+                      cudaStream_t st, std::span<const std::uint8_t> second = {}) {
+    if (grid.bytes.size() != grid.outputs * grid.row_bytes() ||
+        (!second.empty() && second.size() != grid.bytes.size()))
+        throw std::invalid_argument("ds41 cuda dspark: Q8 row geometry");
+    DeviceBuffer<std::uint8_t> packed(grid.bytes.size() + second.size());
+    ring.upload_from_host(packed.get(), grid.bytes.data(), grid.bytes.size());
+    if (!second.empty()) ring.upload_from_host(packed.get() + grid.bytes.size(), second.data(), second.size());
+    ring.order_after(st);
+    Q8TiledBuffer tiled;
+    tiled.repack(packed.get(), grid.outputs * (second.empty() ? 1U : 2U), grid.width, st);
+    STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
+    return tiled;
+}
+
+std::size_t tiled_bytes(const Q8TiledBuffer& w) noexcept {
+    return owned_bytes(w.codes, w.scales);
+}
+
 struct DeviceStage {
     DeviceBuffer<std::uint16_t> hc_attn_fn, hc_ffn_fn;
     DeviceBuffer<float> hc_attn_scale, hc_attn_base, hc_ffn_scale, hc_ffn_base, attn_norm, ffn_norm, sinks, q_norm, kv_norm;
-    DeviceQ8 q_a, q_b, kv, out_a, out_b;
+    Q8TiledBuffer q_a, q_b, kv, out_a, out_b;
     DeviceBuffer<float> router, bias, bias_image;
+    DeviceBuffer<std::uint8_t> router_band;
+    std::size_t router_pitch = 0;
     DeviceBuffer<std::uint8_t> routed_gate, routed_up, routed_down;
     std::uint64_t routed_gate_row = 0, routed_down_row = 0, routed_gate_expert = 0, routed_down_expert = 0;
     DeviceBuffer<std::uint32_t> remap;  // pruned stage: expert id -> compact index (empty: identity)
     std::uint32_t experts = max_experts;  // router rows of the stage (stage_experts: 128, or a pruned sidecar's count)
-    DeviceBuffer<std::uint8_t> shared_gate, shared_up, shared_down;
+    Q8TiledBuffer shared_gate_up, shared_down;
     float limit = swiglu_limit;
     DeviceBuffer<std::uint8_t> ring;
 
     [[nodiscard]] std::size_t device_bytes() const noexcept {
         return owned_bytes(hc_attn_fn, hc_ffn_fn, hc_attn_scale, hc_attn_base, hc_ffn_scale, hc_ffn_base,
-                           attn_norm, ffn_norm, sinks, q_norm, kv_norm, q_a.bytes, q_b.bytes, kv.bytes,
-                           out_a.bytes, out_b.bytes, router, bias, bias_image, routed_gate, routed_up, routed_down,
-                           remap, shared_gate, shared_up, shared_down, ring);
+                           attn_norm, ffn_norm, sinks, q_norm, kv_norm, router, router_band, bias, bias_image, routed_gate, routed_up, routed_down,
+                           remap, ring) +
+               tiled_bytes(q_a) + tiled_bytes(q_b) + tiled_bytes(kv) + tiled_bytes(out_a) + tiled_bytes(out_b) +
+               tiled_bytes(shared_gate_up) + tiled_bytes(shared_down);
     }
 };
 
@@ -439,7 +460,8 @@ struct CudaDrafter::Impl {
     std::uint32_t max_rows = 128;
     Stream stream;
     cudaStream_t st = nullptr;
-    DeviceQ8 main_proj, output_own;
+    Q8TiledBuffer main_proj;
+    DeviceBuffer<std::uint8_t> output_own;
     const std::uint8_t* output = nullptr;       // raw Q8_0 rows (null with a tiled head)
     std::uint64_t output_row_bytes = 0;
     Q8Tiled output_tiled{};                     // the head in the tiled layout (the target's, or the own copy tiled)
@@ -448,12 +470,15 @@ struct CudaDrafter::Impl {
     DeviceBuffer<std::uint16_t> transition_token_embedding, markov_head, token_embd_own;
     const std::uint16_t* token_embd = nullptr;
     DeviceStage stage[stages];
+    DeviceBuffer<std::uint8_t> saved_rings;
+    struct Frontier { std::uint64_t start, next; };
+    std::vector<Frontier> frontiers;
     std::uint64_t next = 0, start = 0;  // ring positions [max(start, next - 128), next) hold appended rows
     // A8 scratch (the largest: max_rows x main_width).
     A8Buffer a8;
     // Append scratch.
     DeviceBuffer<float> x_main, proj, main_x, kv, kv_normed, rope_table;
-    // Draft step buffers (5 rows).
+    // Draft scratch starts at one block and grows on first use of a wider pass.
     DeviceBuffer<std::uint32_t> tokens{block_size + 1U};
     DeviceBuffer<float> streams{static_cast<std::size_t>(block_size) * stream_width}, streams2{static_cast<std::size_t>(block_size) * stream_width};
     DeviceBuffer<float> attn_mix{block_size * mix_count}, ffn_mix{block_size * mix_count}, pre_mix{block_size * mix_count},
@@ -481,6 +506,9 @@ struct CudaDrafter::Impl {
     std::vector<std::uint8_t> member = std::vector<std::uint8_t>(vocab, 0U);
     DeviceBuffer<std::uint32_t> extra_ids{8192};
     DeviceBuffer<std::uint8_t> extra_rows;
+    // Allocating or freeing during sampled decode can fence a tier stream
+    // waiting for this host thread. One score row serves every Markov step.
+    DeviceBuffer<float> sampled_scores{vocab};
     DeviceBuffer<float> logits{static_cast<std::size_t>(block_size) * vocab}, logits_extra{static_cast<std::size_t>(block_size) * 8192};
     DeviceBuffer<float> markov{static_cast<std::size_t>(block_size) * markov_rank};
     DeviceBuffer<float> best_values{markov_blocks};
@@ -494,7 +522,9 @@ struct CudaDrafter::Impl {
     std::uint32_t ids_stage_capacity = 0;
     cudaEvent_t ids_copied{};
     cudaEvent_t staged{}, ev_start{}, ev_end{}, producer_done{}, consumed{};
-    DeviceBuffer<DraftParams> params_dev{1};
+    static constexpr unsigned lanes = 8;
+    unsigned capacity = 1;
+    DeviceBuffer<DraftParams> params_dev{lanes};
     DraftParams* params_host = nullptr;
     // The draft step as one CUDA graph (STRIX_DS41_CUDA_DSPARK_GRAPH=0: eager launches), captured again when the
     // vocabulary geometry changes (core rows, extra capacity, extras present).
@@ -506,7 +536,12 @@ struct CudaDrafter::Impl {
     SourceGraph graph_source{nullptr, cudaGraphDestroy};
     cudaGraphNode_t extra_node = nullptr;
     Q8A8View graph_extra{};
-    std::uint32_t graph_core = 0, graph_capacity = 0;
+    std::uint32_t graph_core = 0, graph_capacity = 0, graph_rows = 0;
+    // Zero entries denote absent lanes. Slot and depth determine every captured offset;
+    // anchors, ring frontiers and rotary inputs are read from pinned staging on each replay.
+    using Layout = std::array<std::uint64_t, lanes>;
+    Layout graph_layout{};
+    const std::uint8_t* graph_rings = nullptr;  // reserve_slots may relocate saved_rings
     bool graph_extras = false, graph_stats = false;
     bool route_stats = false;
     DeviceBuffer<std::uint32_t> route_counts;  // [stage][expert] when route_stats
@@ -514,29 +549,30 @@ struct CudaDrafter::Impl {
     // Count the live owners, including member initializers and vocabulary growth.
     // Borrowed target tensors and buffers owned by other drafters never contribute.
     [[nodiscard]] std::size_t device_bytes() const noexcept {
-        auto bytes = owned_bytes(main_proj.bytes, output_own.bytes, output_tiled_own.codes, output_tiled_own.scales,
+        auto bytes = tiled_bytes(main_proj) + owned_bytes(output_own, output_tiled_own.codes, output_tiled_own.scales,
                                  main_norm, final_norm, confidence, transition_token_embedding, markov_head, token_embd_own,
                                  a8.codes, a8.deltas, a8.sums, x_main, proj, main_x, kv, kv_normed, rope_table,
                                  tokens, streams, streams2, attn_mix, ffn_mix, pre_mix, identity, mix_scratch,
                                  x, xn, qa, qan, q, o, low, y, block_entries, key_scratch, scores, route_weights,
                                  ids, r_experts, r_begins, r_rows, r_slots, r_order, r_low, r_counts, gate_out, up_out,
                                  act.codes, act.deltas, act.sums, raw, shared_out, shared_ws, extra_ids, extra_rows,
-                                 logits, logits_extra, markov, best_values, best_ids, confidence_out, params_dev, route_counts);
+                                 sampled_scores, logits, logits_extra, markov, best_values, best_ids, confidence_out, params_dev, route_counts);
         for (const auto& layer : stage) bytes += layer.device_bytes();
+        bytes += saved_rings.size();
         return bytes;
     }
 
     Impl(const Weights& w, const CudaDrafterOptions& opt) : max_rows(opt.max_append_rows), st(stream.get()) {
         ::strix::cuda::core::PinnedUploadRing ring(2U, ::strix::cuda::core::PinnedUploadRing::kDefaultSlotBytes);
-        main_proj = DeviceQ8(w.main_proj, ring);
+        main_proj = tile_q8(w.main_proj, ring, st);
         if (opt.output_tiled.codes) {
             if (opt.output_tiled.rows != vocab || opt.output_tiled.width != hidden) throw std::invalid_argument("ds41 cuda dspark: tiled head geometry");
             output_tiled = opt.output_tiled;
         } else if (opt.output) {
             output = opt.output;
         } else {
-            output_own = DeviceQ8(w.output, ring);
-            output = output_own.bytes.get();
+            output_own = upload_span(w.output.bytes, ring);
+            output = output_own.get();
             if (opt.tile_head) {
                 ring.order_after(st);
                 output_tiled_own.repack(output, vocab, hidden, st);
@@ -570,9 +606,18 @@ struct CudaDrafter::Impl {
             d.hc_ffn_scale = upload_span(h.hc_ffn_scale, ring); d.hc_ffn_base = upload_span(h.hc_ffn_base, ring);
             d.attn_norm = upload_span(h.attn_norm, ring); d.ffn_norm = upload_span(h.ffn_norm, ring); d.sinks = upload_span(h.sinks, ring);
             d.q_norm = upload_span(h.q_norm, ring); d.kv_norm = upload_span(h.kv_norm, ring);
-            d.q_a = DeviceQ8(h.q_a, ring); d.q_b = DeviceQ8(h.q_b, ring); d.kv = DeviceQ8(h.kv, ring); d.out_a = DeviceQ8(h.out_a, ring); d.out_b = DeviceQ8(h.out_b, ring);
-            d.router = upload_span(h.router, ring);
+            d.q_a = tile_q8(h.q_a, ring, st);
+            d.q_b = tile_q8(h.q_b, ring, st);
+            d.kv = tile_q8(h.kv, ring, st);
+            d.out_a = tile_q8(h.out_a, ring, st);
+            d.out_b = tile_q8(h.out_b, ring, st);
             d.experts = stage_experts(h);
+            const auto band = ::strix::weight::bf16_band::pack_expanded(h.router, d.experts, hidden);
+            if (band.bytes.empty()) d.router = upload_span(h.router, ring);
+            else {
+                d.router_band = upload_span(std::span<const std::uint8_t>(band.bytes), ring);
+                d.router_pitch = band.plan.pitch;
+            }
             const std::uint32_t experts = d.experts;
             d.routed_gate_row = h.routed.gate_row_bytes(); d.routed_down_row = h.routed.down_row_bytes();
             d.routed_gate_expert = d.routed_gate_row * inter; d.routed_down_expert = d.routed_down_row * hidden;
@@ -607,7 +652,9 @@ struct CudaDrafter::Impl {
                 d.bias = masked(h.bias); d.bias_image = masked(h.bias_image);
                 d.remap = upload_span(std::span<const std::uint32_t>(remap), ring);
             }
-            d.shared_gate = upload_span(h.shared.gate, ring); d.shared_up = upload_span(h.shared.up, ring); d.shared_down = upload_span(h.shared.down, ring);
+            if (h.shared.up.empty()) throw std::invalid_argument("ds41 cuda dspark: missing shared up");
+            d.shared_gate_up = tile_q8({h.shared.gate, hidden, inter}, ring, st, h.shared.up);
+            d.shared_down = tile_q8({h.shared.down, inter, hidden}, ring, st);
             d.limit = h.routed.limit;
             d.ring = DeviceBuffer<std::uint8_t>(static_cast<std::size_t>(window) * entry_bytes);
             STRIX_CUDA_CHECK(cudaMemsetAsync(d.ring.get(), 0, d.ring.size(), st));
@@ -616,9 +663,9 @@ struct CudaDrafter::Impl {
         x_main.resize(static_cast<std::size_t>(max_rows) * main_width);
         proj.resize(static_cast<std::size_t>(max_rows) * hidden);
         main_x.resize(static_cast<std::size_t>(max_rows) * hidden);
-        kv.resize(static_cast<std::size_t>(max_rows) * head_dim);
-        kv_normed.resize(static_cast<std::size_t>(max_rows) * head_dim);
-        rope_table.resize(static_cast<std::size_t>(max_rows) * rope_dim);
+        kv.resize(static_cast<std::size_t>(std::max(max_rows, block_size)) * head_dim);
+        kv_normed.resize(static_cast<std::size_t>(std::max(max_rows, block_size)) * head_dim);
+        rope_table.resize(static_cast<std::size_t>(std::max(max_rows, block_size)) * rope_dim);
         act.resize(block_size * top_k, inter);
         shared_ws.resize(shared_expert_workspace_bytes(block_size, inter));
         extra_rows.resize(static_cast<std::size_t>(extra_capacity) * output_row_bytes);
@@ -626,10 +673,10 @@ struct CudaDrafter::Impl {
         for (std::uint32_t r = 0; r < block_size; ++r) ident[r * mix_count] = 1.0F;
         ring.upload_from_host(identity.get(), ident.data(), ident.size() * sizeof(float));
         ring.order_after(st);
-        STRIX_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&rope_host), static_cast<std::size_t>(max_rows) * rope_dim * sizeof(float)));
-        STRIX_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&tokens_host), (block_size + 1U) * sizeof(std::uint32_t)));
-        STRIX_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&conf_host), block_size * sizeof(float)));
-        STRIX_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&params_host), sizeof(DraftParams)));
+        STRIX_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&rope_host), static_cast<std::size_t>(std::max(max_rows, lanes * block_size)) * rope_dim * sizeof(float)));
+        STRIX_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&tokens_host), lanes * (block_size + 1U) * sizeof(std::uint32_t)));
+        STRIX_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&conf_host), lanes * block_size * sizeof(float)));
+        STRIX_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&params_host), lanes * sizeof(DraftParams)));
         *params_host = DraftParams{};
         if (const char* g = ::strix::levers::raw("STRIX_DS41_CUDA_DSPARK_GRAPH"); g && g[0] == '0') use_graph = false;
         STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&staged, cudaEventDisableTiming));
@@ -658,6 +705,69 @@ struct CudaDrafter::Impl {
     }
 
     // The pinned staging buffers are rewritten only after the copies of the previous use completed.
+    void prepare(unsigned lane, Frontier f, unsigned token) {
+        const auto oldest = std::max<std::uint64_t>(f.next > window ? f.next - window : 0U, f.start);
+        const auto keys = static_cast<unsigned>(f.next - oldest);
+        params_host[lane] = {oldest, keys, keys + block_size, static_cast<unsigned>(extra_host.size()), {}};
+        auto* ids_host = tokens_host + lane * (block_size + 1U);
+        ids_host[0] = token;
+        for (unsigned r = 0; r < block_size; ++r) {
+            const auto row = rope_row(f.next + r);
+            auto* dst = rope_host + (lane * block_size + r) * rope_dim;
+            std::copy(row.c.begin(), row.c.end(), dst);
+            std::copy(row.s.begin(), row.s.end(), dst + rope_dim / 2U);
+            ids_host[r + 1] = r + 1 < block_size ? noise_token : 0U;
+        }
+    }
+
+    // A graph retains device pointers. Retire it before growing shared serial/batch scratch.
+    void grow(unsigned count) {
+        if (count <= capacity) return;
+        STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
+        if (graph) STRIX_CUDA_CHECK(cudaGraphExecDestroy(graph));
+        graph = nullptr;
+        graph_source.reset();
+        extra_node = nullptr;
+        const auto n = count * block_size;
+        streams.resize(n * stream_width);
+        streams2.resize(n * stream_width);
+        for (auto* mix : {&attn_mix, &ffn_mix, &pre_mix, &identity}) mix->resize(n * mix_count);
+        mix_scratch.resize(n * (mix_count + 1U));
+        for (auto* buf : {&x, &xn, &y}) buf->resize(n * hidden);
+        qa.resize(n * q_rank);
+        qan.resize(n * q_rank);
+        q.resize(n * q_width);
+        o.resize(n * q_width);
+        low.resize(n * o_width);
+        block_entries.resize(n * entry_bytes);
+        if (n > max_rows) {
+            kv.resize(n * head_dim);
+            kv_normed.resize(n * head_dim);
+            rope_table.resize(n * rope_dim);
+            a8.resize(n, std::max(main_width, q_width));
+        }
+        const unsigned entries = n * top_k;
+        scores.resize(n * max_experts);
+        route_weights.resize(entries);
+        for (auto* buf : {&ids, &r_experts, &r_rows, &r_slots, &r_order}) buf->resize(entries);
+        r_begins.resize(entries + 1U);
+        r_low.resize(n);
+        gate_out.resize(entries * inter);
+        up_out.resize(entries * inter);
+        act.resize(entries, inter);
+        raw.resize(entries * hidden);
+        shared_out.resize(n * hidden);
+        shared_ws.resize(shared_expert_workspace_bytes(n, inter));
+        tokens.resize(count * (block_size + 1U));
+        confidence_out.resize(n);
+        logits.resize(n * vocab);
+        logits_extra.resize(n * extra_capacity);
+        std::vector<float> ident(n * mix_count);
+        for (unsigned r = 0; r < n; ++r) ident[r * mix_count] = 1;
+        identity.upload(ident.data(), ident.size());
+        capacity = count;
+    }
+
     void wait_staging() { STRIX_CUDA_CHECK(cudaEventSynchronize(staged)); }
     void staged_mark() { STRIX_CUDA_CHECK(cudaEventRecord(staged, st)); }
 
@@ -672,9 +782,9 @@ struct CudaDrafter::Impl {
         return out;
     }
     // y[rows][outputs] = Q8_0 linear of x (A8 per row).
-    void q8_linear(const Q8Weights& w, const float* xin, std::uint32_t rows, float* out, cudaEvent_t release = nullptr) {
+    void q8_linear(const Q8Tiled& w, const float* xin, std::uint32_t rows, float* out, cudaEvent_t release = nullptr) {
         Q8A8View v;
-        v.weight = w;
+        v.tiled = w;
         v.count = w.rows;
         v.x = quantize(xin, rows, w.width);
         if (release) STRIX_CUDA_CHECK(cudaEventRecord(release, st));  // only quantize reads xin
@@ -745,10 +855,11 @@ struct CudaDrafter::Impl {
             STRIX_CUDA_CHECK(cudaEventSynchronize(consumed));
         }
     }
-    void moe(DeviceStage& s, const float* xin, float* out) {
-        constexpr std::uint32_t rows = block_size;
+    void moe(DeviceStage& s, const float* xin, float* out, unsigned rows) {
         RouterView rv;
         rv.x = xin; rv.rows = rows; rv.weight = {s.router.get(), s.experts, hidden}; rv.bias = s.bias.get(); rv.bias_image = s.bias_image.get();
+        rv.band = s.router_band.get();
+        rv.pitch = s.router_pitch;
         rv.top_k = top_k; rv.route_scale = route_scale; rv.scores = scores.get(); rv.ids = ids.get(); rv.weights = route_weights.get();
         enqueue_router(rv, st);
         if (route_stats) {
@@ -758,7 +869,8 @@ struct CudaDrafter::Impl {
         const A8Rows xa = quantize(xin, rows, hidden);
         // Shared expert (Q8_0).
         SharedExpertView sv;
-        sv.gate = {s.shared_gate.get(), inter, hidden}; sv.up = {s.shared_up.get(), inter, hidden}; sv.down = {s.shared_down.get(), hidden, inter};
+        sv.gate_up_tiled = s.shared_gate_up.view();
+        sv.down_tiled = s.shared_down.view();
         sv.limit = s.limit; sv.x = xa; sv.out = shared_out.get(); sv.workspace = shared_ws.get();
         enqueue_shared_expert(sv, st);
         // Routes of the window (union in ascending id, entries in ascending row; split = the stage's experts / 2).
@@ -783,10 +895,9 @@ struct CudaDrafter::Impl {
         enqueue_moe_combine(c, st);
     }
     // Grouped output: per row and group g, A8 of o[g * 4096 ..] times rows g * 1024 .. of out_a, then out_b.
-    void output_projection(DeviceStage& s, float* out) {
-        constexpr std::uint32_t rows = block_size;
+    void output_projection(DeviceStage& s, float* out, unsigned rows) {
         Q8A8View v;
-        v.weight = s.out_a.view();
+        v.tiled = s.out_a.view();
         v.count = o_width;
         v.per_group = o_rank;
         v.width = o_group_width;
@@ -812,7 +923,7 @@ struct CudaDrafter::Impl {
         STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
         extra_ids = std::move(ids_new);
         extra_rows = std::move(rows_new);
-        logits_extra = DeviceBuffer<float>(static_cast<std::size_t>(block_size) * cap);
+        logits_extra = DeviceBuffer<float>(static_cast<std::size_t>(capacity) * block_size * cap);
         extra_capacity = cap;
     }
     void push_extra(const std::vector<std::uint32_t>& fresh) {
@@ -841,8 +952,8 @@ struct CudaDrafter::Impl {
         launch_check("dspark gather rows");
     }
     // Head logits of the vocabulary rows, then the Markov chain and the confidence.
-    void head(std::uint32_t rows, bool capturing) {
-        const A8Rows xa = quantize(xn.get(), rows, hidden);
+    void head(const float* input, std::uint32_t rows, bool capturing) {
+        const A8Rows xa = quantize(input, rows, hidden);
         const auto [cc, ec] = local_rows();
         if (cc != 0U) {
             Q8A8View v;
@@ -869,14 +980,17 @@ struct CudaDrafter::Impl {
                 graph_extra = v;
             }
         }
-        HeadView h{logits.get(), cc, 0U, logits_extra.get(), extra_capacity, params_dev.get(), 0U, extra_ids.get(), transition_token_embedding.get(),
-                   markov_head.get(), tokens.get(), markov.get(), best_values.get(), best_ids.get()};
+    }
+    void pick(unsigned lane, unsigned first, unsigned rows) {
+        HeadView h{logits.get() + first * core, core, 0U, logits_extra.get() + first * extra_capacity,
+                   extra_capacity, params_dev.get() + lane, 0U, extra_ids.get(), transition_token_embedding.get(),
+                   markov_head.get(), tokens.get() + lane * (block_size + 1U), markov.get(), best_values.get(), best_ids.get()};
         for (std::uint32_t i = 0; i < rows; ++i) {
-            markov_pass_kernel<<<markov_blocks, 256, 0, st>>>(h, i);
+            markov_pass_kernel<false><<<markov_blocks, 256, 0, st>>>(h, i);
             markov_pick_kernel<<<1, markov_blocks, 0, st>>>(h, i);
         }
         launch_check("dspark markov");
-        confidence_kernel<<<rows, 32, 0, st>>>(confidence.get(), x.get(), markov.get(), confidence_out.get());
+        confidence_kernel<<<rows, 32, 0, st>>>(confidence.get(), x.get() + lane * block_size * hidden, markov.get(), confidence_out.get() + lane * block_size);
         launch_check("dspark confidence");
     }
 };
@@ -935,6 +1049,32 @@ void CudaDrafter::reset(std::uint64_t position) {
     STRIX_CUDA_CHECK(cudaStreamSynchronize(impl_->st));
     impl_->next = position;
     impl_->start = position;
+}
+
+void CudaDrafter::reserve_slots(unsigned count) {
+    auto& m = *impl_;
+    m.frontiers.resize(count);
+    m.saved_rings.resize(count * stages * m.stage[0].ring.size());
+}
+
+void CudaDrafter::save_slot(unsigned slot) {
+    auto& m = *impl_;
+    m.frontiers.at(slot) = {m.start, m.next};
+    const auto bytes = m.stage[0].ring.size();
+    for (unsigned i = 0; i < stages; ++i)
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(m.saved_rings.get() + (slot * stages + i) * bytes,
+            m.stage[i].ring.get(), bytes, cudaMemcpyDeviceToDevice, m.st));
+}
+
+void CudaDrafter::load_slot(unsigned slot) {
+    auto& m = *impl_;
+    const auto f = m.frontiers.at(slot);
+    m.start = f.start;
+    m.next = f.next;
+    const auto bytes = m.stage[0].ring.size();
+    for (unsigned i = 0; i < stages; ++i)
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(m.stage[i].ring.get(),
+            m.saved_rings.get() + (slot * stages + i) * bytes, bytes, cudaMemcpyDeviceToDevice, m.st));
 }
 
 CudaDrafterState CudaDrafter::export_state() const {
@@ -1003,31 +1143,47 @@ void CudaDrafter::enqueue_hidden_device(const float* main_hidden, std::uint32_t 
     impl_->append_from_device(main_hidden, rows, producer, true);
 }
 
-Draft CudaDrafter::draft(std::uint32_t token, bool keep_logits, CudaDraftTimes* times) {
+Draft CudaDrafter::draft(std::uint32_t token, bool keep_logits, CudaDraftTimes* times, std::uint32_t head_rows) {
+    if (!head_rows || head_rows > block_size || (keep_logits && head_rows != block_size))
+        throw std::invalid_argument("dspark output head rows");
     using clock = std::chrono::steady_clock;
     auto& m = *impl_;
     constexpr std::uint32_t rows = block_size;
     if (token >= vocab) throw std::invalid_argument("ds41 cuda dspark draft token");
     const auto start = clock::now();
-    const std::uint64_t first = m.next, oldest = std::max<std::uint64_t>(first > window ? first - window : 0U, m.start);
-    const auto ring_keys = static_cast<std::uint32_t>(first - oldest);
-    // host parameters of the step (pinned; read by the step's own copies)
     m.wait_staging();
-    for (std::uint32_t r = 0; r < rows; ++r) {
-        const auto row = rope_row(first + r);
-        std::copy(row.c.begin(), row.c.end(), m.rope_host + static_cast<std::size_t>(r) * rope_dim);
-        std::copy(row.s.begin(), row.s.end(), m.rope_host + static_cast<std::size_t>(r) * rope_dim + rope_dim / 2U);
-    }
-    m.tokens_host[0] = token;
-    for (std::uint32_t r = 1; r < rows; ++r) m.tokens_host[r] = noise_token;
-    m.tokens_host[rows] = 0U;
-    m.params_host->oldest = oldest;
-    m.params_host->ring_keys = ring_keys;
-    m.params_host->keys = ring_keys + rows;
-    m.params_host->extra = static_cast<unsigned>(m.extra_host.size());
+    m.prepare(0, {m.start, m.next}, token);
     Draft out;
-    const bool graphed = m.use_graph && !keep_logits;
     if (times) STRIX_CUDA_CHECK(cudaEventRecord(m.ev_start, m.st));
+    launch_step(m, keep_logits, out, head_rows);
+    if (times) STRIX_CUDA_CHECK(cudaEventRecord(m.ev_end, m.st));
+    m.staged_mark();
+    m.wait_staging();  // the CPU needs tokens and confidence before verification
+    std::copy(m.tokens_host, m.tokens_host + head_rows + 1U, out.tokens.begin());
+    std::copy(m.conf_host, m.conf_host + head_rows, out.confidence.begin());
+    const auto local = m.local_rows();
+    std::fill_n(out.candidates.begin(), head_rows, local.core_count + local.extra_count);
+    if (keep_logits) {
+        const auto cc = local.core_count, ec = local.extra_count, size = cc + ec;
+        out.logits.resize(static_cast<std::size_t>(rows) * size);
+        const auto pitch = size * sizeof(float);
+        if (cc) STRIX_CUDA_CHECK(cudaMemcpy2D(out.logits.data(), pitch, m.logits.get(), cc * sizeof(float),
+                                             cc * sizeof(float), rows, cudaMemcpyDeviceToHost));
+        if (ec) STRIX_CUDA_CHECK(cudaMemcpy2D(out.logits.data() + cc, pitch, m.logits_extra.get(), m.extra_capacity * sizeof(float),
+                                             ec * sizeof(float), rows, cudaMemcpyDeviceToHost));
+        out.head_in = m.x.download(static_cast<std::size_t>(rows) * hidden);
+        out.markov = m.markov.download();
+    }
+    if (times) {
+        STRIX_CUDA_CHECK(cudaEventElapsedTime(&times->device_ms, m.ev_start, m.ev_end));
+        times->head_weight_bytes = (std::uint64_t(local.core_count) + local.extra_count) * m.output_row_bytes;
+        times->wall_ms = std::chrono::duration<double, std::milli>(clock::now() - start).count();
+    }
+    return out;
+}
+
+void CudaDrafter::launch_step(Impl& m, bool keep_logits, Draft& out, std::uint32_t head_rows, const batch::Pass* pass) {
+    const bool graphed = m.use_graph && !keep_logits;
     if (graphed) {
         const auto capture = [&](auto enqueue) {
             cudaGraph_t g = nullptr;
@@ -1042,9 +1198,16 @@ Draft CudaDrafter::draft(std::uint32_t token, bool keep_logits, CudaDraftTimes* 
             STRIX_CUDA_CHECK(cudaStreamEndCapture(m.st, &g));
             return Impl::SourceGraph(g, cudaGraphDestroy);
         };
+        Impl::Layout layout{};
+        if (pass) {
+            for (const auto& lane : pass->lanes)
+                layout[lane.row0 / block_size] = (std::uint64_t{lane.sequence} << 32) | lane.depth;
+        }
         const auto ec = m.params_host->extra;
         const bool extras = ec != 0U;
-        bool rebuild = !m.graph || m.graph_core != m.core || m.graph_capacity != m.extra_capacity ||
+        const auto* rings = pass ? m.saved_rings.get() : nullptr;
+        bool rebuild = !m.graph || m.graph_layout != layout || m.graph_rings != rings || m.graph_rows != head_rows ||
+                       m.graph_core != m.core || m.graph_capacity != m.extra_capacity ||
                        m.graph_extras != extras || m.graph_stats != m.route_stats;
         if (!rebuild && extras && m.graph_extra.count != ec) {
             // Ask the shared launcher for the new grid and arguments, without
@@ -1069,9 +1232,12 @@ Draft CudaDrafter::draft(std::uint32_t token, bool keep_logits, CudaDraftTimes* 
             m.graph = nullptr;
             m.graph_source.reset();
             m.extra_node = nullptr;
-            auto g = capture([&] { enqueue_draft_step(m, false, out); });
+            auto g = capture([&] { enqueue_draft_step(m, false, out, head_rows, pass); });
             STRIX_CUDA_CHECK(::strix::device::native::instantiate_segment_graph(&m.graph, g.get(), 0));
             if (m.extra_node) m.graph_source = std::move(g);
+            m.graph_layout = layout;
+            m.graph_rings = rings;
+            m.graph_rows = head_rows;
             m.graph_core = m.core;
             m.graph_capacity = m.extra_capacity;
             m.graph_extras = extras;
@@ -1079,42 +1245,91 @@ Draft CudaDrafter::draft(std::uint32_t token, bool keep_logits, CudaDraftTimes* 
         }
         STRIX_CUDA_CHECK(cudaGraphLaunch(m.graph, m.st));
     } else {
-        enqueue_draft_step(m, keep_logits, out);
+        enqueue_draft_step(m, keep_logits, out, head_rows, pass);
     }
-    if (times) STRIX_CUDA_CHECK(cudaEventRecord(m.ev_end, m.st));
-    m.staged_mark();
-    m.wait_staging();  // the CPU needs tokens and confidence before verification
-    std::copy(m.tokens_host, m.tokens_host + rows + 1U, out.tokens.begin());
-    std::copy(m.conf_host, m.conf_host + rows, out.confidence.begin());
-    const auto local = m.local_rows();
-    out.candidates.fill(local.core_count + local.extra_count);
-    if (keep_logits) {
-        const auto cc = local.core_count, ec = local.extra_count, size = cc + ec;
-        out.logits.resize(static_cast<std::size_t>(rows) * size);
-        const auto pitch = size * sizeof(float);
-        if (cc) STRIX_CUDA_CHECK(cudaMemcpy2D(out.logits.data(), pitch, m.logits.get(), cc * sizeof(float),
-                                             cc * sizeof(float), rows, cudaMemcpyDeviceToHost));
-        if (ec) STRIX_CUDA_CHECK(cudaMemcpy2D(out.logits.data() + cc, pitch, m.logits_extra.get(), m.extra_capacity * sizeof(float),
-                                             ec * sizeof(float), rows, cudaMemcpyDeviceToHost));
-        out.head_in = m.x.download(static_cast<std::size_t>(rows) * hidden);
-        out.markov = m.markov.download();
+}
+
+void CudaDrafter::sample_markov(unsigned anchor, unsigned depth, CudaDraftTimes* times, const SampleRow& select) {
+    auto& m = *impl_;
+    // Reuse the normal forward and its resident pre-bias logits. The sampled
+    // pass replaces every predecessor before scoring its successor.
+    (void)draft(anchor, false, times, depth);
+    const auto vocabulary_rows = vocabulary();
+    std::vector<unsigned> ids(vocabulary_rows.size());
+    for (unsigned j = 0; j < ids.size(); ++j) ids[j] = vocabulary_rows.id(j);
+    auto& scores = m.sampled_scores;
+    std::vector<float> host(ids.size());
+    HeadView h{m.logits.get(), m.core, 0U, m.logits_extra.get(), m.extra_capacity, m.params_dev.get(),
+               0U, m.extra_ids.get(), m.transition_token_embedding.get(), m.markov_head.get(),
+               m.tokens.get(), m.markov.get(), m.best_values.get(), m.best_ids.get()};
+    for (unsigned i = 0; i < depth; ++i) {
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(m.tokens.get()+i, &anchor, sizeof(anchor), cudaMemcpyHostToDevice, m.st));
+        markov_pass_kernel<true><<<markov_blocks, 256, 0, m.st>>>(h, i, scores.get());
+        launch_check("sampled Markov scores");
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(host.data(), scores.get(), host.size()*sizeof(float), cudaMemcpyDeviceToHost, m.st));
+        STRIX_CUDA_CHECK(cudaStreamSynchronize(m.st));
+        anchor = select(host, ids);
+        if (anchor == vocab) break;
+        if (anchor > vocab) throw std::invalid_argument("invalid sampled DSpark token");
     }
-    if (times) {
-        STRIX_CUDA_CHECK(cudaEventElapsedTime(&times->device_ms, m.ev_start, m.ev_end));
-        times->head_weight_bytes = (std::uint64_t(local.core_count) + local.extra_count) * m.output_row_bytes;
-        times->wall_ms = std::chrono::duration<double, std::milli>(clock::now() - start).count();
+}
+
+std::vector<Draft> CudaDrafter::draft_batch(std::span<const DraftRequest> requests) {
+    auto& m = *impl_;
+    std::vector<batch::LaneRequest> lanes;
+    for (const auto& r : requests) {
+        if (r.sequence >= m.frontiers.size() || r.token >= vocab) throw std::invalid_argument("dspark batch slot/token");
+        lanes.push_back({r.sequence, r.depth, m.core, static_cast<unsigned>(m.extra_host.size())});
     }
-    return out;
+    batch::Config config;
+    config.one_pass = true;
+    batch::Eligibility eligible;
+    eligible.capacity = Impl::lanes;
+    const auto schedule = batch::plan(lanes, config, eligible);
+    std::vector<Draft> result(requests.size());
+    const auto single = [&](unsigned index) {
+        const auto& r = requests[index];
+        load_slot(r.sequence);
+        result[index] = draft(r.token, false, nullptr, r.depth);
+    };
+    if (!schedule.batched) {
+        for (unsigned i = 0; i < requests.size(); ++i) single(i);
+        return result;
+    }
+    for (const auto& pass : schedule.passes) {
+        if (pass.single()) {
+            single(pass.lanes.front().request);
+            continue;
+        }
+        m.wait_staging();
+        m.grow(static_cast<unsigned>(pass.lanes.size()));
+        for (const auto& lane : pass.lanes)
+            m.prepare(lane.row0 / block_size, m.frontiers[lane.sequence], requests[lane.request].token);
+        Draft unused;
+        launch_step(m, false, unused, 0, &pass);
+        m.staged_mark();
+        m.wait_staging();
+        for (const auto& lane : pass.lanes) {
+            auto& out = result[lane.request];
+            std::copy_n(m.tokens_host + (lane.row0 / block_size) * (block_size + 1U), lane.depth + 1U, out.tokens.begin());
+            std::copy_n(m.conf_host + lane.row0, lane.depth, out.confidence.begin());
+            std::fill_n(out.candidates.begin(), lane.depth, m.core + lane.extras);
+        }
+    }
+    return result;
 }
 
 // Everything a draft step enqueues on the drafter's stream (capturable: no host synchronisation; the host parameters
 // come from the pinned buffers through the step's own copies). keep_logits (eager only) downloads every stage's streams.
-void CudaDrafter::enqueue_draft_step(Impl& m, bool keep_logits, Draft& out) {
-    constexpr std::uint32_t rows = block_size;
+void CudaDrafter::enqueue_draft_step(Impl& m, bool keep_logits, Draft& out, std::uint32_t head_rows, const batch::Pass* pass) {
+    const unsigned rows = pass ? pass->rows : block_size;
+    const unsigned count = rows / block_size;
     m.rope_table.upload_async(m.rope_host, static_cast<std::size_t>(rows) * rope_dim, m.st);
-    STRIX_CUDA_CHECK(cudaMemcpyAsync(m.params_dev.get(), m.params_host, sizeof(DraftParams), cudaMemcpyHostToDevice, m.st));
-    m.tokens.upload_async(m.tokens_host, rows + 1U, m.st);
-    embed_block_kernel<<<dim3((hidden + 255U) / 256U, rows), 256, 0, m.st>>>(m.token_embd, m.tokens.get(), m.streams.get());
+    STRIX_CUDA_CHECK(cudaMemcpyAsync(m.params_dev.get(), m.params_host, count * sizeof(DraftParams), cudaMemcpyHostToDevice, m.st));
+    m.tokens.upload_async(m.tokens_host, count * (block_size + 1U), m.st);
+    for (unsigned i = 0; i < count; ++i)
+        embed_block_kernel<<<dim3((hidden + 255U) / 256U, block_size), 256, 0, m.st>>>(
+            m.token_embd, m.tokens.get() + i * (block_size + 1U), m.streams.get() + i * block_size * stream_width);
     launch_check("dspark embed");
     const float* pre = m.identity.get();
     for (std::uint32_t si = 0; si < stages; ++si) {
@@ -1127,11 +1342,17 @@ void CudaDrafter::enqueue_draft_step(Impl& m, bool keep_logits, Draft& out) {
         m.q8_linear(s.q_b.view(), m.qan.get(), rows, m.q.get());
         m.rope(m.q.get(), rows, q_width, false);
         m.kv_entries(s, m.xn.get(), rows, 0U, m.block_entries.get());
-        decode_keys_kernel<<<max_keys, 256, 0, m.st>>>(s.ring.get(), m.params_dev.get(), m.block_entries.get(), m.key_scratch.get());
-        block_attention_kernel<<<dim3(heads, rows), 256, 0, m.st>>>(m.q.get(), m.key_scratch.get(), m.params_dev.get(), s.sinks.get(), m.o.get());
+        for (unsigned i = 0; i < count; ++i) {
+            const auto row = i * block_size;
+            const auto* ring = pass ? m.saved_rings.get() + (pass->lanes[i].sequence * stages + si) * s.ring.size() : s.ring.get();
+            decode_keys_kernel<<<max_keys, 256, 0, m.st>>>(ring, m.params_dev.get() + i,
+                m.block_entries.get() + row * entry_bytes, m.key_scratch.get());
+            block_attention_kernel<<<dim3(heads, block_size), 256, 0, m.st>>>(m.q.get() + row * q_width,
+                m.key_scratch.get(), m.params_dev.get() + i, s.sinks.get(), m.o.get() + row * q_width);
+        }
         launch_check("dspark block attention");
         m.rope(m.o.get(), rows, q_width, true);
-        m.output_projection(s, m.y.get());
+        m.output_projection(s, m.y.get(), rows);
         m.hc_post(m.y.get(), m.streams.get(), rows, m.attn_mix.get(), m.streams2.get());
         // Alternate the FFN coefficient buffers. The next attention (or
         // the head) reads the previous stage's result directly.
@@ -1139,20 +1360,32 @@ void CudaDrafter::enqueue_draft_step(Impl& m, bool keep_logits, Draft& out) {
         m.hc_mixes(m.streams2.get(), rows, s.hc_ffn_fn.get(), s.hc_ffn_scale.get(), s.hc_ffn_base.get(), ffn);
         m.hc_pre(m.streams2.get(), rows, m.attn_mix.get(), m.x.get());
         m.rms(m.x.get(), rows, hidden, s.ffn_norm.get(), m.xn.get());
-        m.moe(s, m.xn.get(), m.y.get());
+        // A single union across lanes. The MXFP4 kernels tile each expert's entries in groups of eight.
+        m.moe(s, m.xn.get(), m.y.get(), rows);
         m.hc_post(m.y.get(), m.streams2.get(), rows, ffn, m.streams.get());
         pre = ffn;
         if (keep_logits) {
             STRIX_CUDA_CHECK(cudaStreamSynchronize(m.st));
-            out.stage_out[si] = m.streams.download();
+            out.stage_out[si] = m.streams.download(block_size * stream_width);
         }
     }
     // Head: hc_pre with the last stage's FFN pre coefficients, final norm, target output head, Markov chain.
     m.hc_pre(m.streams.get(), rows, pre, m.x.get());
     m.rms(m.x.get(), rows, hidden, m.final_norm.get(), m.xn.get());
-    m.head(rows, m.use_graph && !keep_logits);
-    STRIX_CUDA_CHECK(cudaMemcpyAsync(m.tokens_host, m.tokens.get(), (rows + 1U) * sizeof(std::uint32_t), cudaMemcpyDeviceToHost, m.st));
-    STRIX_CUDA_CHECK(cudaMemcpyAsync(m.conf_host, m.confidence_out.get(), rows * sizeof(float), cudaMemcpyDeviceToHost, m.st));
+    if (pass) {
+        // All saved slots use the same head. Pack only requested prefixes, reusing dead projection scratch.
+        for (const auto& lane : pass->lanes)
+            STRIX_CUDA_CHECK(cudaMemcpyAsync(m.y.get() + lane.head_row0 * hidden, m.xn.get() + lane.row0 * hidden,
+                lane.depth * hidden * sizeof(float), cudaMemcpyDeviceToDevice, m.st));
+        m.head(m.y.get(), pass->head_rows, m.use_graph);
+        for (unsigned i = 0; i < count; ++i)
+            m.pick(i, pass->lanes[i].head_row0, pass->lanes[i].depth);
+    } else {
+        m.head(m.xn.get(), head_rows, m.use_graph && !keep_logits);
+        m.pick(0, 0, head_rows);
+    }
+    STRIX_CUDA_CHECK(cudaMemcpyAsync(m.tokens_host, m.tokens.get(), (pass ? count * (block_size + 1U) : head_rows + 1U) * sizeof(std::uint32_t), cudaMemcpyDeviceToHost, m.st));
+    STRIX_CUDA_CHECK(cudaMemcpyAsync(m.conf_host, m.confidence_out.get(), (pass ? rows : head_rows) * sizeof(float), cudaMemcpyDeviceToHost, m.st));
 }
 
 }  // namespace strix::ds41::cuda

@@ -157,6 +157,10 @@ struct CohortPrefillScope {
     // A later piece of this prompt is such a checkpoint (the boundary lies beyond this piece's end). A backend that
     // would open one whole-prompt task on this piece keeps the unbounded schedule's calls up to the checkpoint instead.
     bool checkpoint_ahead = false;
+    // The request's cancel signal (the lane's CohortRequest::cancelled, alive for the call; null or empty = none). A
+    // backend may poll it inside prefill_request (e.g. a TP2 window-ring prefill); if the request is cancelled during
+    // the pass, the decoder ends the lane as cancelled without publishing a first token.
+    const std::function<bool()>* cancelled = nullptr;
 };
 
 [[nodiscard]] bool unified_token_budget_enabled(bool enabled_by_default = true);
@@ -888,12 +892,44 @@ public:
     // THIS backend's share of a state capture_lane returned to `file` (serve/lane_state_file.hpp: the backend's layout
     // key and an integrity trailer); load_lane_state reads one back as a state restore_lane accepts. A pair backend
     // writes / reads each rank's share on its own rank (file + ".r<rank>"). false / throw = not offered.
+    struct LaneStateFileDigest {
+        std::string path;
+        std::uint64_t bytes = 0;
+        std::uint64_t fnv = 0;
+    };
     [[nodiscard]] virtual bool lane_state_files() const { return false; }
+    // True when save_lane_state / save_lane_state_digested / lane_state_local_files /
+    // prune_lane_state_generations / discard_lane_state_generation are thread-safe to run from a single
+    // background writer thread concurrently with decoder operations on other lanes (immutable host snapshot
+    // serialization + local filesystem I/O only). Multi-rank backends that serialize control messages over
+    // the owner-thread transport must return false.
+    [[nodiscard]] virtual bool lane_state_files_async_safe() const { return false; }
     virtual void save_lane_state(const session::RankState& state, const std::string& file);
     [[nodiscard]] virtual session::RankState load_lane_state(const std::string& file);
+    // Optional single-pass digest hooks: a backend that computes the whole-file byte count and FNV-64 during
+    // write / read returns them here so CohortLaneStore avoids re-reading the file on save and double-reading
+    // it on load. Default fallbacks preserve full compatibility with backends overriding save_lane_state / load_lane_state.
+    [[nodiscard]] virtual std::optional<std::vector<LaneStateFileDigest>> save_lane_state_digested(
+        const session::RankState& state, const std::string& file) {
+        save_lane_state(state, file);
+        return std::nullopt;
+    }
+    [[nodiscard]] virtual bool load_lane_state_verified(
+        const std::string& /*file*/, std::span<const LaneStateFileDigest> /*expected*/,
+        session::RankState& /*out*/) {
+        return false;
+    }
     // The files save_lane_state(state, file) has completed on this rank when it returns (a pair names its own rank's
     // share). The home digests them into the saved turn's manifest and checks them again before load_lane_state.
     [[nodiscard]] virtual std::vector<std::string> lane_state_local_files(const std::string& file) const { return {file}; }
+    // After the home publishes a generation in `directory` (retaining `keep_generation` and removing older sibling
+    // `gen-*` directories locally), notify a multi-rank backend so peer ranks remove their sibling `gen-*`
+    // directories on their own disks. Best-effort; default is a no-op.
+    virtual void prune_lane_state_generations(const std::string& /*directory*/, std::string_view /*keep_generation*/) {}
+    // Best-effort peer cleanup for an abandoned save (`generation` non-empty: remove only `directory/gen-<generation>`
+    // and `directory` if empty) or a removed corrupt root (`generation` empty: remove all `gen-*` directories inside
+    // `directory` and `directory` if empty). Default is a no-op.
+    virtual void discard_lane_state_generation(const std::string& /*directory*/, std::string_view /*generation*/) {}
     // Read-only score for a free physical lane. Report only rows restore() can safely reuse for these traits.
     // Zero opts out. The query must neither bind the lane nor trigger a backend operation.
     [[nodiscard]] virtual std::uint64_t resident_prefix_rows(std::uint32_t, std::span<const std::uint32_t>,
@@ -916,6 +952,21 @@ private:
     std::shared_ptr<CohortRoundCosts> round_costs_;
 };
 
+struct CohortCacheStats {
+    std::uint64_t entries = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t hits = 0;
+    std::uint64_t misses = 0;
+    std::uint64_t restored_rows = 0;
+    std::uint64_t capture_failed = 0;
+    std::uint64_t restore_declined = 0;
+    std::uint64_t restore_failed = 0;
+    std::uint64_t miss_no_match = 0;
+    std::uint64_t miss_ineligible = 0;
+    std::uint64_t miss_declined = 0;
+    std::uint64_t miss_failed = 0;
+};
+
 struct CohortRequest;
 struct CohortTurn;  // serve/cohort_lane_store.hpp
 // The shared KV home of a cohort (named sessions, retained prefixes, progress checkpoints, complete-turn snapshots).
@@ -930,9 +981,19 @@ public:
     virtual void forget_resident(std::uint32_t) noexcept {}
     // Tie-break equal prefix lengths on idle lanes. Zero preserves lane order.
     [[nodiscard]] virtual unsigned idle_lane_priority(std::uint32_t) const noexcept { return 0U; }
+    // True when the home can keep an interior root checkpoint (CohortRequest::stable_prefix) via prompt_read.
+    [[nodiscard]] virtual bool supports_root_checkpoint() const noexcept { return false; }
+    [[nodiscard]] virtual CohortCacheStats cache_stats() const noexcept { return {}; }
     // A prefill piece just committed these rows, before first-token publication.
     virtual void prefill_checkpoint(std::uint32_t, const CohortRequest&,
                                     std::span<const std::uint32_t>) noexcept {}
+    // Non-zero when a retainable prompt whose length is not a multiple of the backend's restore alignment must pause
+    // at that aligned boundary to capture its prefix state (e.g., hybrid recurrent+KV backends that cannot slice state
+    // backward after prefill).
+    [[nodiscard]] virtual std::uint64_t aligned_capture_boundary(const CohortRequest&,
+                                                                 std::uint64_t /*prompt_start*/) const noexcept {
+        return 0U;
+    }
     // Before the lane's first prompt row (after bind_lane): rows of `request.prompt` restored into `lane`, at most
     // prompt.size() - 1 (0 = none: the lane prefills from row 0). Throws = the request fails at admission.
     virtual std::uint64_t admit(std::uint32_t lane, const CohortRequest& request) = 0;
@@ -950,6 +1011,8 @@ public:
     // holds. A progress checkpoint may capture it. Never throws (a failed checkpoint is the home's own accounting).
     virtual void prompt_read(std::uint32_t lane, const CohortRequest& request,
                              std::span<const std::uint32_t> committed) noexcept = 0;
+    // True when prompt_read() retains shared prompt checkpoints across lanes (false for resident-only or no-op homes).
+    [[nodiscard]] virtual bool supports_prompt_checkpoints() const noexcept { return false; }
     // The request leaves the lane, before release(lane). `committed` = the lane's committed inputs (prompt ++ ids,
     // cut at the lane's position); `complete` = it ended by stop / length / context without error or cancellation.
     // Called for every admitted request, also failed / cancelled ones. Never throws.
@@ -1007,6 +1070,13 @@ struct CohortRequest {
     std::function<double()> visible_age_ms{};  // negative for non-streaming consumers
     // Unique per validated parallel job. Only siblings may fork this frontier.
     std::shared_ptr<const std::size_t> fork_frontier = {};
+    // Leading system/tools token boundary (GenerationJob::stable_prefix); 0 = unknown/none.
+    std::uint32_t stable_prefix = 0;
+    // Intra-request RAM-only shared prefix boundary (GenerationJob::ephemeral_prefix); never persisted as a disk root.
+    std::uint32_t ephemeral_prefix = 0;
+    // Optional ReplicaRouter block-chain hashes carried from GenerationJob for prefix eviction telemetry.
+    std::vector<std::uint64_t> prefix_route_chains = {};
+    bool prefix_route_chains_tracked = false;
 };
 
 struct CohortResult {
@@ -1152,6 +1222,7 @@ struct CohortConfig {
     // the actual chunk, an absorbed tail included); a piece whose predicted pass still exceeds the target (the floor,
     // or the smallest bit-safe piece when no cut fits) is recorded (CohortDecoder::gap_overshoots). The row cost is
     // learned only from calls of one backend pass of at least the floor.
+    // STRIX_SERVE_PROMPT_GAP_MS=<ms> overrides this value (default 0 = off, backward-compatible).
     double prompt_gap_ms = 0.0;
     double prompt_pass_fixed_ms = 0.0;  // the backend's fixed cost of one prefill pass (data: weights re-read per pass)
     double prompt_share = 1.0;          // ms of decode owed per ms of prompt while lanes decode
@@ -1195,14 +1266,19 @@ struct CohortConfig {
     // prompt still runs the separate pass it would run later (same call, same rows): only the step boundary moves.
     std::uint32_t prefill_drain_tokens = 0U;
     // Prefix sharing inside a burst (the engine's data; needs a shared KV home in prompt mode and the unbounded
-    // prompt schedule; STRIX_SERVE_BURST_PREFIX_ROWS=0 is the off switch): a waiting request whose prompt shares at
-    // least burst_prefix_rows rows (cut down to a multiple of burst_prefix_align, leaving each prompt its last token)
-    // with a live lane that has not read that far waits at admission. That lane's prompt piece ends at the shared
-    // boundary, the home keeps a checkpoint there (CohortLaneHome::prompt_read), and the waiting request is then
-    // admitted and restores it instead of reading the same rows again. Scheduling only: a restored lane's ids are
-    // those of its solo run when the backend continues a state bitwise at an aligned boundary (the alignment's job).
+    // prompt schedule; STRIX_SERVE_BURST_PREFIX=0 or STRIX_SERVE_BURST_PREFIX_ROWS=0 is the off switch): a waiting
+    // request whose prompt shares at least burst_prefix_rows rows (cut down to a multiple of burst_prefix_align,
+    // leaving each prompt its last token) with a live lane that has not read that far waits at admission. That lane's
+    // prompt piece ends at the shared boundary, the home keeps a checkpoint there (CohortLaneHome::prompt_read), and
+    // the waiting request is then admitted and restores it instead of reading the same rows again. When
+    // burst_prefix_rows == 0 and burst_prefix_auto is true, CohortDecoder enables a safe default (at least
+    // kDefaultBurstPrefixRows, aligned to backend.lane_restore_alignment()) whenever lane_home supports prompt
+    // checkpoints and backend.lane_state_supported() holds. Scheduling only: a restored lane's ids are those of its
+    // solo run when the backend continues a state bitwise at an aligned boundary (the alignment's job).
+    static constexpr std::uint32_t kDefaultBurstPrefixRows = 64;
     std::uint32_t burst_prefix_rows = 0;
     std::uint32_t burst_prefix_align = 0;
+    bool burst_prefix_auto = true;
     std::uint64_t short_first_rows = 2048;
     PromptOrder prompt_order = PromptOrder::short_class;
     // Unit of the eight-overtake starvation bound (short_first.hpp OvertakeUnit): one charge per overtaking request,
@@ -1213,6 +1289,7 @@ struct CohortConfig {
     // the ordinary policy uses one prompt slice. Rolling prefill can use the
     // certified one-pass arena when the prompt backlog exceeds that slice.
     PrefillGroupPolicy prompt_group{};
+    bool balance_verify_windows = false;
     bool prompt_group_one_pass = false;  // deliver first ids between physical prefill passes
     // Prompt rows inside the decode forward (default on; false = the off switch): while a lane decodes, prompts within
     // the backend's CohortBackend::forward_prompt_rows ride in the decode round's forward (oldest first, after every
@@ -1413,6 +1490,11 @@ struct CohortConfig {
     // rounds (>= min_lanes) admit drafts only for lanes whose EWMA first-draft acceptance beats the marginal
     // verify + draft cost of an extra row. Scheduling only: emitted IDs are unchanged (EXACT holds).
     SlotDraftGateConfig slot_draft_gate{};
+    // Optional cap on live lanes that may run the paid device drafter (e.g. DSpark/MTP) in non-model, non-wide
+    // cohort device-draft rounds (does not gate block_offers chains). Zero (default) leaves existing behavior
+    // unchanged; when non-zero, lanes above this width still keep their draft rooms for zero-cost lookup/copy
+    // drafts while device drafter proposals are withheld.
+    std::uint32_t device_draft_max_live = 0U;
 };
 
 // Resolve the shared startup override for the largest live cohort that may speculate lane by lane.
@@ -1426,6 +1508,11 @@ struct CohortConfig {
 inline constexpr std::uint32_t kLaneSpecRegimeMaxLive = 4;
 // The widest live cohort that drafts: STRIX_SERVE_LANE_SPEC_MAX_LIVE (the A/B switch, 1..4096) or the regime.
 [[nodiscard]] std::uint32_t lane_spec_regime_max_live();
+// Optional ceiling on live lanes that may run zero-cost lookup/copy drafting above the paid lane-spec regime
+// (STRIX_SERVE_LOOKUP_MAX_LIVE, 0..4096; 0 = disabled / conservative default). When > regime max_live and
+// context_draft is enabled, apply_lane_spec_regime keeps paid device drafting capped at the regime ceiling
+// (device_draft_max_live) while keeping free lookup drafting open up to lookup_draft_max_live (e.g. C=5..32).
+[[nodiscard]] std::uint32_t lookup_draft_max_live(std::uint32_t configured = 0U);
 // An engine's lane-speculation switch with the regime default: unset = drafts_available, otherwise the explicit flag.
 [[nodiscard]] bool lane_spec_switch(const char* setting, bool drafts_available);
 // True when the switch is unset (empty counts as unset): the engine runs the regime default, not an explicit arm.
@@ -1639,6 +1726,7 @@ public:
     [[nodiscard]] std::array<std::uint64_t, 2> lagged_commit_reads() const noexcept {
         return {lag_gate_.rounds(), lag_gate_.fence_waits()};
     }
+    [[nodiscard]] CohortCacheStats cache_stats() const noexcept;
 
 private:
     struct Lane;

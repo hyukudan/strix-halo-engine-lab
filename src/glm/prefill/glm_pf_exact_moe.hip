@@ -7,6 +7,7 @@
 #include "glm/moe/glm_trellis_device.hpp"
 #include "glm/common/glm_math.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/route_receipt.hpp"
 #include "glm/prefill/glm_pf_exact_x.hpp"
 #include "glm/prefill/glm_pf_input_rows.hpp"
 #include "glm/prefill/glm_pf_wmma_x.hpp"
@@ -656,10 +657,18 @@ struct PlanPolicy {
 // The grouped variants (v3 and the X cores): input transform, gate/up, activation, down, combine. grid_tiles is the
 // tile count (host plan) or its upper bound (device plan; surplus CTAs return on Args::ntiles).
 void launch_grouped(Args a, unsigned grid_tiles, unsigned selected, const moe::ExpertSlices& shared, hipStream_t stream,
-                    const iu4::Layer* q = nullptr, const iu4::Scratch* qs = nullptr) {
+                    const iu4::Layer* q = nullptr, const iu4::Scratch* qs = nullptr,
+                    ::strix::route::Reason bypass_reason = ::strix::route::Reason::wrong_route) {
+    bool iu4_eligible = false;
 #if STRIX_GLM_PF_IU4_LIB
-    if (q != nullptr && qs != nullptr && (q->replace || ((selected == 11 || selected == 14) && wmma_x::enabled()))) {  // IU4 layer
+    iu4_eligible = q != nullptr && qs != nullptr;
+    if (iu4_eligible && (q->replace || ((selected == 11 || selected == 14) && wmma_x::enabled()))) {  // IU4 layer
         wmma_x::moe_calls.fetch_add(1, std::memory_order_relaxed);
+        ::strix::route::launched(::strix::route::Product::moe, ::strix::route::Family::iu4, a.rows);
+        ::strix::route::launched(::strix::route::Product::moe_gate_up, ::strix::route::Family::iu4, a.rows);
+        ::strix::route::launched(::strix::route::Product::moe_down,
+                                 q->wq[2] != nullptr ? ::strix::route::Family::iu4 : ::strix::route::Family::f16_wmma,
+                                 a.rows);
         launch_iu4(a, grid_tiles, shared, *q, *qs, stream);
         return;
     }
@@ -671,9 +680,17 @@ void launch_grouped(Args a, unsigned grid_tiles, unsigned selected, const moe::E
     else STRIX_HIP_LAUNCH(Rdna3Layout, strix::core::moe_i4::reference_input_kernel<I4ReferenceSchedule><<<dim3(H / 1024, grid_tiles, 2), 256, 0, stream>>>(I4ReferenceSchedule{{a.x,a.out,a},nullptr,nullptr}));
     ok(hipGetLastError(), "v3 gate/up input transform");
     // FAST glm-pf-wmma-x (STRIX_GLM_PF_WMMA=1): the X3 calls (V11 / V14) on the WMMA linears.
-    if ((selected == 11 || selected == 14) && wmma_x::enabled()) {
+    const bool wmma_on = wmma_x::enabled();
+    if ((selected == 11 || selected == 14) && wmma_on) {
         selected = 20;
         wmma_x::moe_calls.fetch_add(1, std::memory_order_relaxed);
+        ::strix::route::launched(::strix::route::Product::moe, ::strix::route::Family::f16_wmma, a.rows);
+    } else {
+        ::strix::route::launched(::strix::route::Product::moe, ::strix::route::Family::exact, a.rows);
+        if (::strix::route::enabled() && wmma_on)
+            ::strix::route::bypass(::strix::route::Product::moe,
+                                   iu4_eligible ? ::strix::route::Family::iu4 : ::strix::route::Family::f16_wmma,
+                                   bypass_reason, a.rows);
     }
     const bool epilogue = selected == 11 || selected == 14 || selected == 20;
     a.aux_act = epilogue && aux::enabled("STRIX_GLM_PF_AUX_ACT");
@@ -812,34 +829,40 @@ bool v3_row_buckets() {
     if (std::string(p) == "0") return false;
     throw std::invalid_argument("STRIX_GLM_PF_EXACTMOE_V3_RCAP must be 0 or 1");
 }
-unsigned selected_variant(unsigned rows) {
+struct VariantSelection {
+    unsigned variant = 3;
+    ::strix::route::Reason bypass = ::strix::route::Reason::wrong_route;
+};
+static VariantSelection select_variant(unsigned rows) {
     const char* variant = ::strix::levers::raw("STRIX_GLM_PF_EXACTMOE_V");
     // v3 is the measured default (real pair, 1K/8K/32K TTFT logits bitwise == v1 on both ranks, -10..-11 % ms/token);
     // STRIX_GLM_PF_EXACTMOE_V=1 restores v1. auto: v14 (X3 core, row-bucketed tiles, remainders above 32 rows as one
     // padded 64-row tile) for calls >= x_auto_rows() rows, v3 below (both exact;
     // 32-row X tiles mostly pad the small expert groups of short calls).
-    if (!variant) return 3;
+    if (!variant) return {3, ::strix::route::Reason::wrong_route};
     const std::string s(variant);
-    if (s == "1") return 1;
-    if (s == "2") return 2;
-    if (s == "3") return 3;
-    if (s == "6") return 6;
-    if (s == "7") return 7;
-    if (s == "8") return 8;
-    if (s == "9") return 9;
-    if (s == "10") return 10;
-    if (s == "11") return 11;
-    if (s == "14") return 14;
-    if (s == "auto") return rows >= x_auto_rows() ? 14 : 3;
+    if (s == "1") return {1, ::strix::route::Reason::wrong_route};
+    if (s == "2") return {2, ::strix::route::Reason::wrong_route};
+    if (s == "3") return {3, ::strix::route::Reason::wrong_route};
+    if (s == "6") return {6, ::strix::route::Reason::wrong_route};
+    if (s == "7") return {7, ::strix::route::Reason::wrong_route};
+    if (s == "8") return {8, ::strix::route::Reason::wrong_route};
+    if (s == "9") return {9, ::strix::route::Reason::wrong_route};
+    if (s == "10") return {10, ::strix::route::Reason::wrong_route};
+    if (s == "11") return {11, ::strix::route::Reason::wrong_route};
+    if (s == "14") return {14, ::strix::route::Reason::wrong_route};
+    if (s == "auto") return {rows >= x_auto_rows() ? 14U : 3U, ::strix::route::Reason::short_call};
     throw std::invalid_argument("STRIX_GLM_PF_EXACTMOE_V must be 1, 2, 3, 6, 7, 8, 9, 10, 11, 14 or auto");
 }
+unsigned selected_variant(unsigned rows) { return select_variant(rows).variant; }
 void enqueue(const View& v, Plan& plan, void* ws, std::size_t bytes, hipStream_t stream, unsigned tm) {
     const Layout l(plan.capacity);
     if (!v.rows || v.rows > plan.capacity || !v.experts || !v.x || !v.ids || !v.weights || !v.out || !ws || bytes < l.bytes)
         throw std::invalid_argument("exact moe: invalid view/workspace");
     if (tm == 0) tm = tm_env();
     if (tm != 16 && tm != 32) throw std::invalid_argument("exact moe: TM must be 16 or 32");
-    const unsigned selected = selected_variant(v.rows);
+    const VariantSelection selection = select_variant(v.rows);
+    const unsigned selected = selection.variant;
     const bool v2 = selected == 2, v3 = selected == 3, v6 = selected == 6, v7 = selected == 7, v8 = selected == 8, v9 = selected == 9, v10 = selected == 10, v11 = selected == 11, v14 = selected == 14;
     for (unsigned e = 0; e <= E; ++e) {
         const auto& ex = e == E ? v.shared : v.experts[e];
@@ -891,7 +914,7 @@ void enqueue(const View& v, Plan& plan, void* ws, std::size_t bytes, hipStream_t
            reinterpret_cast<_Float16*>(base + l.input), v3_row_buckets() ? 1U : 0U, nullptr};
     const unsigned nt = static_cast<unsigned>(plan.tiles.size());
     if (v3 || v6 || v7 || v8 || v9 || v10 || v11 || v14) {
-        launch_grouped(a, nt, selected, v.shared, stream);
+        launch_grouped(a, nt, selected, v.shared, stream, nullptr, nullptr, selection.bypass);
     } else if (v2) {
         if (tm == 16) launch<16, true>(a, nt, stream);
         else launch<32, true>(a, nt, stream);
@@ -924,7 +947,8 @@ void enqueue_device(const DeviceView& v, Plan& plan, void* ws, std::size_t bytes
     const Layout l(plan.capacity);
     if (!v.rows || v.rows > plan.capacity || !v.table || !v.x || !v.ids || !v.weights || !v.out || !flag || !ws || bytes < l.bytes)
         throw std::invalid_argument("exact moe: invalid device view/workspace");
-    const unsigned selected = selected_variant(v.rows);
+    const VariantSelection selection = select_variant(v.rows);
+    const unsigned selected = selection.variant;
     if (!(selected == 3 || selected >= 6)) throw std::invalid_argument("exact moe: device plan needs a grouped variant");
     check_matrix(v.shared.gate, H, I, true);
     check_matrix(v.shared.up, H, I, true);
@@ -945,7 +969,7 @@ void enqueue_device(const DeviceView& v, Plan& plan, void* ws, std::size_t bytes
            reinterpret_cast<_Float16*>(base + l.input), v3_row_buckets() ? 1U : 0U, off + E + 1};
     a.ids = v.ids;
     const auto grid_tiles = static_cast<unsigned>(std::size_t{v.rows} * P / 16U + E + 1U);
-    launch_grouped(a, grid_tiles, selected, v.shared, stream, v.iu4, v.iu4_scratch);
+    launch_grouped(a, grid_tiles, selected, v.shared, stream, v.iu4, v.iu4_scratch, selection.bypass);
 }
 namespace iu4 {
 

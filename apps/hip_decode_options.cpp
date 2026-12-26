@@ -150,9 +150,9 @@ Options parse_options(
         speculation.baseline=baseline;
         speculation.explicit_speculation=explicit_mtp || !bundle.empty();
         // 16 calibration rows and the first generated row need 17 prompt tokens. The HTTP server's command line
-        // carries the calibration prompt as its leading ids (or --prompt-ids FILE); its other options do not own
-        // the route, because the server always runs the tiled MTP route and takes the same drafter as the CLI.
-        speculation.explicit_route=!yarn && (http_serve ? ((leading_tokens<17U && !prompt_ids_file) || generate<1U)
+        // may carry the calibration prompt as its leading ids or --prompt-ids FILE; when neither is supplied, HTTP
+        // MTP synthesizes a deterministic calibration sequence automatically (explicit <17 ids still own the route).
+        speculation.explicit_route=!yarn && (http_serve ? (leading_tokens>0U && leading_tokens<17U && !prompt_ids_file)
             : (!plain || prompt_tokens<17U || generate<2U));
         const bool bundle_explicit=!bundle.empty();
         const std::string discovered=std::string(argv[1])+".mtp-bundle.json";
@@ -292,7 +292,7 @@ Options parse_options(
             "[--profile exact|fast|turbo|quality] [--moe-topk off|N] [--moe-norm-scale none|eq4] (Qwen4 target expansion to 10/12/16 with or without MTP) [--allow-pending] [--optimization-profile auto|manual] [--prefill-moe-route-bf16 on|off] [--baseline] [--print-effective-config] [--prefill-exact-fp16] [--prefill-disable NAME[,NAME...]] [--config FILE] [--execution-inventory] [--host-dispatch-telemetry] [--execution-telemetry-trace] [--device-queue-trace] "
             "[--numerical-profile exact-v5|hc-splitk-f32-v1|q51-a8-down-v1|hc-splitk-f32+q51-a8-down-v1|q51-q80-a8-down-v1|hc-splitk-f32+q51-q80-a8-down-v1|hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup-v1|hc-deferred-norm-f32+q51-q80-a8-down-v1|hc-deferred-norm-f32+q51-q80-a8-down+q5k-a8-gateup-v1|hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1|hc-deferred-norm-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1] [--prefill-numerical-profile NAME] "
             "[--teacher-forced-score[=prompt] --generate 1 [--teacher-logits-file PATH [--teacher-logits-rows PATH]]] [--dense-q6p-pack PATH] [--dense-trellis-pack PATH] [--rot-lut-pack PACK [--rot-lut-source CHECKPOINT]] "
-            "[--gpu-greedy-token] [--logprob-token ID ...] [--offline-tuning-cache FILE [--offline-compile-provenance FILE]] [--gdn-recurrent-layout baseline|stride32|stride33|transposed] [--gdn-recurrent-storage key-value|value-key] [--kv native|bf16|int8 (= legacy --attention-kv-storage bf16|kv-int8-tok-v1)] [--known-prefix-window --known-prefix-rows 2|4|8 --known-prefix-expert-union] [--known-window-router-rows] [--known-prefix-prefill-rows 16..32768 --known-prefix-workspace-budget-bytes N --known-prefix-host-metadata-budget-bytes N --known-prefix-uma-budget-bytes N --known-prefix-host-headroom-bytes N] [--prompt-lookup [--prompt-lookup-depth 0|1|2 | --prompt-lookup-adaptive] [--prompt-lookup-snapshot occupied-kv-v1 --prompt-lookup-snapshot-bytes N]] [--serve-prefix-u32le FILE ... --serve-concurrency 1|2|4 [--serve-tensor-cohort-rows 2|4 | --serve-prefill-rows 2|4|8|16..2048 --serve-prefill-workspace-budget-bytes N --serve-prefill-host-metadata-budget-bytes N] --serve-memory-budget-bytes N --serve-request-budget-bytes N --serve-headroom-bytes N] [--gdn-islands] [--qsa-hierarchical-selection] [--qsa-gqa-heads-per-block 1|2|4] [--prepared-eager] [--moe-shared-overlap [--moe-token-cost-policy]] [--moe-overlap-arena-budget-bytes N] [--batched-moe-activation] [--validation-final-state DIR] [--validation-final-state-max-bytes N] [--reference FILE] [--max-logit-error X] "
+            "[--gpu-greedy-token] [--logprob-token ID ...] [--offline-tuning-cache FILE [--offline-compile-provenance FILE]] [--gdn-recurrent-layout baseline|stride32|stride33|transposed] [--gdn-recurrent-storage key-value|value-key] [--kv-ram-gib N] [--kv-disk-dir DIR] [--kv native|bf16|int8 (= legacy --attention-kv-storage bf16|kv-int8-tok-v1)] [--known-prefix-window --known-prefix-rows 2|4|8 --known-prefix-expert-union] [--known-window-router-rows] [--known-prefix-prefill-rows 16..32768 --known-prefix-workspace-budget-bytes N --known-prefix-host-metadata-budget-bytes N --known-prefix-uma-budget-bytes N --known-prefix-host-headroom-bytes N] [--prompt-lookup [--prompt-lookup-depth 0|1|2 | --prompt-lookup-adaptive] [--prompt-lookup-snapshot occupied-kv-v1 --prompt-lookup-snapshot-bytes N]] [--serve-prefix-u32le FILE ... --serve-concurrency 1|2|4 [--serve-tensor-cohort-rows 2|4 | --serve-prefill-rows 2|4|8|16..2048 --serve-prefill-workspace-budget-bytes N --serve-prefill-host-metadata-budget-bytes N] --serve-memory-budget-bytes N --serve-request-budget-bytes N --serve-headroom-bytes N] [--gdn-islands] [--qsa-hierarchical-selection] [--qsa-gqa-heads-per-block 1|2|4] [--prepared-eager] [--moe-shared-overlap [--moe-token-cost-policy]] [--moe-overlap-arena-budget-bytes N] [--batched-moe-activation] [--validation-final-state DIR] [--validation-final-state-max-bytes N] [--reference FILE] [--max-logit-error X] "
             "[--context N [--unqualified-context]] [--residency register|copy] [--coalesce-gap BYTES] [--model-copy-tier none|normalization|hot_nonexpert|experts --model-copy-payload-bytes N --model-retained-budget N --model-setup-peak-budget N] "
             "[--planned-ple-io] [--ple-cpu-helper-threads 1..8] [--ple-cache-rows N --ple-cache-budget-bytes N] [--ple-max-rows-per-io N] [--ple-max-inflight-ios N] "
             "[--generate N] [--eos-token TOKEN_ID] [--prefix-cache-roundtrip] "
@@ -303,6 +303,7 @@ Options parse_options(
     }
 
     Options options;
+    session::KvVirtualCli virtual_kv;
     bool graph_disabled = false;
     options.pair_form = pair_form;
     options.pair_mode = pair_mode;
@@ -330,6 +331,7 @@ Options parse_options(
             argv[index];
         if (argument.starts_with("--")) options.supplied_options.emplace(argument.substr(0, argument.find('=')));
         const auto equals = argument.find('=');
+        if (virtual_kv.consume(argc, argv, index)) continue;
         if (options.moe_request.take(argument, [&]() -> std::string_view {
             if (++index >= argc) throw std::invalid_argument(std::string(argument) + " requires a value");
             return argv[index];
@@ -889,8 +891,9 @@ Options parse_options(
                 else if(key=="--mtp-window-history-intervals")m.window_history_intervals=n;
                 else if(key=="--mtp-window-expert-union-bytes"){m.window_expert_union_bytes=n;m.window_expert_union_bytes_explicit=true;}
                 else if(key=="--mtp-draft-context-vocab"){
-                    if(!n || n>UINT32_MAX)throw std::invalid_argument("MTP draft context vocabulary cap must be 1..uint32");
+                    if(n>UINT32_MAX)throw std::invalid_argument("MTP draft context vocabulary cap must be 0..uint32");
                     m.draft_context_vocab=static_cast<std::uint32_t>(n);
+                    m.draft_context_vocab_explicit=true;
                 }
                 else if(key=="--mtp-candidate-depth" || key=="--mtp-target-window-rows") {
                     if(n>UINT32_MAX)throw std::invalid_argument("MTP depth/rows exceeds uint32");
@@ -1026,7 +1029,7 @@ Options parse_options(
             continue;
         }
         if (argument == "--rtx-state-import") {
-            if (options.rtx_state_import) throw std::invalid_argument("duplicate --rtx-state-import");
+            if (options.rtx_state_import && options.rtx_prefill_url.empty()) throw std::invalid_argument("duplicate --rtx-state-import");
             options.rtx_state_import = true;
             continue;
         }
@@ -1036,7 +1039,8 @@ Options parse_options(
             argument == "--http-default-temperature" || argument == "--http-default-top-k" ||
             argument == "--http-default-top-p" || argument == "--http-default-min-p" ||
             argument == "--http-max-queue" || argument == "--http-max-connections" || argument == "--http-batch" ||
-            argument == "--http-slot-build" || argument == "--serve-route" || argument == "--rtx-state-import-decode-threads") {
+            argument == "--http-slot-build" || argument == "--serve-route" || argument == "--rtx-state-import-decode-threads" ||
+            argument == "--rtx-prefill" || argument == "--rtx-prefill-handoff" || argument == "--rtx-prefill-min-tokens") {
             if (index + 1 >= argc || std::string_view(argv[index + 1]).starts_with("--"))
                 throw std::invalid_argument(std::string(argument) + " requires a value");
             const std::string_view value = argv[++index];
@@ -1096,7 +1100,16 @@ Options parse_options(
                 options.http_build_slots_at_admission = value == "admission";
             }
             else if (argument == "--rtx-state-import-decode-threads") options.rtx_state_import_decode_threads = u32("rtx import decode threads");
-            else options.http_max_connections = u32("HTTP connections");
+            else if (argument == "--rtx-prefill") {
+                if (!options.rtx_prefill_url.empty()) throw std::invalid_argument("duplicate --rtx-prefill");
+                options.rtx_prefill_url = value;
+                options.rtx_state_import = true;
+            } else if (argument == "--rtx-prefill-handoff") {
+                if (!options.rtx_prefill_handoff.empty()) throw std::invalid_argument("duplicate --rtx-prefill-handoff");
+                options.rtx_prefill_handoff = value;
+            } else if (argument == "--rtx-prefill-min-tokens") {
+                options.rtx_prefill_min_tokens = u32("rtx prefill min tokens");
+            } else options.http_max_connections = u32("HTTP connections");
             continue;
         }
         if (argument == "--serve-prefix-u32le") {
@@ -1857,6 +1870,7 @@ Options parse_options(
 
     // Baseline keeps the same semantic validators as historical argv resolution.
     validate_model_copy_cli(options);
+    apply_http_mtp_auto_calibration(options);
     if (!options.print_model_graph && !options.print_plan && options.tokens.empty() && options.serving_prefix_files.empty() &&
         !(options.http_serve && serial_pair_http(options)) && !serial_moe_http(options) &&
         options.reference_path.empty()) {
@@ -2133,7 +2147,13 @@ Options parse_options(
         m.sidecar_sha256=std::move(sha);
         if (assets == DecodeAssets::verify) strix::session::verify_qwen4_drafter(m.sidecar);
     }
-    options.mtp.sampler_options = validate_sampling_startup_environment(SampledAcceptance::coupled);
+    const auto draft_tier = options.product_profile_requested.value_or(strix::qwen::profile::kImplicit);
+    const bool implicit_block = !options.dflash_directory.empty() && !options.dflash_score_only &&
+        options.mtp.enabled && (draft_tier == profile::Name::fast || draft_tier == profile::Name::turbo);
+    const bool sampled_block = (options.dflash_speculate || implicit_block) &&
+        (mtp_sampling(options.mtp) || options.http_serve);
+    options.mtp.sampler_options = validate_sampling_startup_environment(
+        sampled_block ? SampledAcceptance::rejection : SampledAcceptance::coupled);
     resolve_http_route(options);
     validate_mtp_cli(options);
     apply_prefix_cache_environment(options, [](const char* name) -> std::optional<std::string_view> {
@@ -2283,6 +2303,7 @@ Options parse_options(
     }
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
     qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
+    options.virtual_kv = session::parse_virtual_kv_options({}, virtual_kv);
     return options;
 }
 

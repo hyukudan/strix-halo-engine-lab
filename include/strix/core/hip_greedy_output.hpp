@@ -23,6 +23,8 @@ struct HipGreedyOutputStats {
     std::uint64_t pool_allocations = 0;
 };
 
+struct HipGreedyRowsReply { std::uint32_t token, status; };
+
 // Serialized C1 output owner. Caller MUST complete the original producer before
 // select(), retain the actual logits allocation via logits_owner, and prevent any
 // writer/remap until select returns. It never rolls back an already consumed token.
@@ -58,6 +60,12 @@ public:
     void submit(const ExecutionBufferAddress& logits, std::uint32_t vocabulary_size,
         std::uint64_t position, std::uint64_t epoch);
     [[nodiscard]] std::uint32_t complete();
+    // Same all-vocabulary reduction as select()/complete(), returning the validated (token, status)
+    // reply without poisoning the owner on non-finite logits (status != 0), so host policy selection
+    // can inspect the full row and report a non-fatal refusal.
+    [[nodiscard]] HipGreedyRowsReply select_reply(const ExecutionBufferAddress& logits,
+        std::uint32_t vocabulary_size, std::uint64_t position, std::uint64_t epoch);
+    [[nodiscard]] HipGreedyRowsReply complete_reply();
     [[nodiscard]] HipGreedyOutputStats stats() const noexcept;
     [[nodiscard]] bool failed() const noexcept;
     // Total retained payload bytes: device partials + device reply + pinned host
@@ -78,7 +86,6 @@ private:
 // bit1: no finite logit (token 0). Callers keep logits/partials immutable until
 // the stream completes; partials is device scratch of hip_greedy_rows_scratch_bytes.
 inline constexpr std::uint32_t hip_greedy_rows_max = 8;
-struct HipGreedyRowsReply { std::uint32_t token, status; };
 [[nodiscard]] std::uint64_t hip_greedy_rows_scratch_bytes(std::uint32_t rows, std::uint32_t vocabulary);
 void enqueue_hip_greedy_rows(std::span<const ExecutionBufferAddress> logits, std::uint32_t vocabulary,
     ExecutionBufferAddress partials, HipGreedyRowsReply* replies, void* stream);

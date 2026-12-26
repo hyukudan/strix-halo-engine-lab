@@ -4,6 +4,12 @@ target_compile_features(strix_exec_catalog PUBLIC cxx_std_20)
 strix_target_warnings(strix_exec_catalog)
 
 if(BUILD_TESTING)
+    add_executable(strix-hip-arch-gfx950-tests tests/hip_arch_gfx950_tests.cpp)
+    target_link_libraries(strix-hip-arch-gfx950-tests PRIVATE strix_exec_catalog)
+    strix_target_warnings(strix-hip-arch-gfx950-tests)
+    add_test(NAME hip_arch_gfx950 COMMAND strix-hip-arch-gfx950-tests)
+    set_tests_properties(hip_arch_gfx950 PROPERTIES LABELS "host")
+
     add_executable(strix-exec-catalog-tests tests/exec_catalog_tests.cpp)
     target_link_libraries(strix-exec-catalog-tests PRIVATE strix_exec_catalog strix-weight)
     # Two C++ objects exercise the actual private CUDA definitions without a toolkit.

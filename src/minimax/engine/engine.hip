@@ -114,13 +114,13 @@ Engine::Impl::Impl(Options o, dist::Communicator& c, const pair::TpBinding* stag
     // STRIX_MM_BASELINE=1) is in the environment before any switch below is read. The apps call it at start-up.
     defaults::apply();
     pf_msa_q16 = strix::envcfg::flag("STRIX_MM_PF_MSA_Q16", true, strix::EnvFlagMatch::exact);
-    // Per-site linear schedule (v8/v9/v10) stays OFF until an engine-level ABA shows it never
-    // slower (measurement inconclusive): linear v4. Wide expert kernels at N2-4 only (form 2) ON: measured processes
-    // W0/W2 alternated with pinned cable weights, rows == alone, N2 -3.0..-3.5 %, N4 -4..-6 %, N1/N8 the same
-    // kernels. An explicit value wins (STRIX_MMX_MOE_WIDE=0 = 4-column CTAs at every N).
+    // Per-site linear schedule (v8/v9/v10) is opt-in via STRIX_MMX_LINEAR_SCHED=1 (when STRIX_MMX_LINEAR_V is not
+    // explicitly set) until an engine-level ABA confirms it is never slower than pinned v4.
     // Exported defaults are noted so later reads record them as default (receipt "set" = user values only).
+    const bool linear_v_explicit = strix::envcfg::lookup_unrecorded("STRIX_MMX_LINEAR_V") != nullptr;
     for (const auto& [sw, dv] : {std::pair{"STRIX_MMX_LINEAR_V", "4"}, std::pair{"STRIX_MMX_MOE_WIDE", "2"}})
         if (strix::envcfg::lookup_unrecorded(sw) == nullptr && ::setenv(sw, dv, 0) == 0) strix::envcfg::note_default_export(sw, dv);
+    lin_sched_safe = !linear_v_explicit && strix::envcfg::flag("STRIX_MMX_LINEAR_SCHED", false, strix::EnvFlagMatch::exact);
     if (opt.max_rows < kMaxStepRows) throw std::invalid_argument("max_rows < 8");
     if (opt.step_rows < kMaxStepRows || opt.step_rows > std::min(opt.max_rows, exec::kCohortTableMaxRows))
         throw std::invalid_argument("MiniMax step rows exceed the resident workspace");
@@ -254,6 +254,13 @@ Engine::Impl::Impl(Options o, dist::Communicator& c, const pair::TpBinding* stag
     const char* pid = ::strix::levers::raw("STRIX_MM_PREFILL_IDENTITY");
     bind_decode_join(defaults::decode_wire(strix::envcfg::text).format);
     fp32_prefill = route::fp32_profile(pid);
+    {
+        const auto tier = defaults::profile_resolution(strix::envcfg::text).profile;
+        const bool is_baseline = defaults::baseline(strix::envcfg::text) ||
+                                 strix::envcfg::parse_flag(strix::envcfg::text("STRIX_BASELINE"), false, strix::EnvFlagMatch::exact);
+        wide_batched_decode_allowed = !is_baseline &&
+                                      (tier == strix::profile::Name::fast || tier == strix::profile::Name::turbo);
+    }
     if (fp32_prefill && (!linears_loaded || !moe_opt)) throw std::invalid_argument("STRIX_MM_PREFILL_IDENTITY=fp32 needs STRIX_MM_LINEARS and STRIX_MM_MOE on");
     // FAST_I4 is opt-in and lossy: EXL3 stays resident, with per-layer conversion into two
     // reusable IU4 buffers during prefill. Decode, including MTP, always reads EXL3.
@@ -618,9 +625,13 @@ void Engine::Impl::route_levers() const {
     rr::lever("minimax.prefill_identity", fp32_prefill ? "fp32" : "default", fp32_prefill ? "fp32" : "default");
     {  // requested 0 | 1 (validated at startup by defaults::decode_wire); effective: the bound join format
         const int wire_asked = strix::envcfg::choice("STRIX_MM_DECODE_WIRE_BF16", {"0", "1"}, -1);
+        const std::string wire_id = decode_fmt == strix::xport::ExchangeFormat::f32
+                                        ? std::string("f32")
+                                        : decode_fmt == strix::xport::ExchangeFormat::i8b64
+                                              ? std::string(defaults::kDecodeWireInt8Identity)
+                                              : std::string(defaults::kDecodeWireIdentity);
         rr::numerical_variant("minimax.decode_wire_bf16", wire_asked < 0 ? "default" : wire_asked == 0 ? "0" : "1",
-                              decode_fmt != strix::xport::ExchangeFormat::f32 ? std::string(defaults::kDecodeWireIdentity) : std::string("f32"),
-                              "f32");
+                              wire_id, "f32");
     }
     {  // shared TP2 exchange format (one resolver: defaults::prefill_policy)
         const char* xfmt = defaults::prefill_wire_request(strix::envcfg::text);  // either switch, as resolved
@@ -1283,7 +1294,8 @@ void Engine::agree_pair(const ModelContentIdentity& model, bool serving, std::ui
             throw std::invalid_argument(std::string("STRIX_TP2_EXCHANGE_FMT=") + strix::xport::exchange_format_name(m.pf_fmt) +
                                         " requires active PFX prefill on both ranks");
         if (m.decode_fmt != strix::xport::ExchangeFormat::f32 && !m.xfer_on)
-            throw std::invalid_argument("STRIX_MM_DECODE_WIRE_BF16=1 requires active decode exchanger on both ranks");
+            throw std::invalid_argument(std::string("decode wire ") + strix::xport::exchange_format_name(m.decode_fmt) +
+                                        " requires active decode exchanger on both ranks");
         std::printf("rank %u: route fingerprint %016llx agreed with the peer\n", m.opt.rank, static_cast<unsigned long long>(hello.route));
     } catch (...) {
         m.comm.cancel_pending("MiniMax pair hello failed");

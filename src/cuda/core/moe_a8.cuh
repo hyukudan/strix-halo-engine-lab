@@ -301,17 +301,30 @@ __global__ __launch_bounds__(kDownThreads) void down_kernel(const std::uint8_t* 
             for (unsigned n = 0; n < 4U; ++n) {
                 const unsigned ob = 32U * wn + 8U * n;
                 unsigned b0,b1; Source::down_words(W+(ob+g)*L::WS,j,q,b0,b1);
-                int r[4];
-                mma_magic(a, b0, b1, r);
                 const unsigned oc = ob + 2U * q;
                 const float2 dd = *reinterpret_cast<const float2*>(Dv + j * 64U + oc);
                 const float2 mm = *reinterpret_cast<const float2*>(Mv + j * 64U + oc);
+                if constexpr (Source::down_halves) {
+                    int r0[4], r1[4];
+                    mma_magic(a, b0, 0U, r0);
+                    mma_magic(a, 0U, b1, r1);
 #pragma unroll
-                for (unsigned el = 0; el < 4U; ++el) {
-                    const unsigned hr = el >> 1, col = el & 1U;
-                    const float combined=Source::down_value(col?dd.y:dd.x,col?mm.y:mm.x,r[el],hr?s1:s0);
-                    const float contribution = __fmul_rn(hr ? e1 : e0, combined);
-                    acc[n][el][j] = __fadd_rn(acc[n][el][j], contribution);
+                    for (unsigned el = 0; el < 4U; ++el) {
+                        const unsigned hr = el >> 1, col = el & 1U;
+                        const float combined = Source::down_halves_value(col ? dd.y : dd.x, col ? mm.y : mm.x, r0[el], r1[el]);
+                        const float contribution = __fmul_rn(hr ? e1 : e0, combined);
+                        acc[n][el][j] = __fadd_rn(acc[n][el][j], contribution);
+                    }
+                } else {
+                    int r[4];
+                    mma_magic(a, b0, b1, r);
+#pragma unroll
+                    for (unsigned el = 0; el < 4U; ++el) {
+                        const unsigned hr = el >> 1, col = el & 1U;
+                        const float combined=Source::down_value(col?dd.y:dd.x,col?mm.y:mm.x,r[el],hr?s1:s0);
+                        const float contribution = __fmul_rn(hr ? e1 : e0, combined);
+                        acc[n][el][j] = __fadd_rn(acc[n][el][j], contribution);
+                    }
                 }
             }
         }
@@ -615,12 +628,24 @@ __global__ __launch_bounds__(FastDownLayout<Source, MT, NW>::THREADS) void down_
                 const float2 mm = *reinterpret_cast<const float2*>(Mv + j * OUTS + oc);
 #pragma unroll
                 for (unsigned mt = 0; mt < MT; ++mt) {
-                    int r[4];
-                    core::imma::mma_seeded(r, a[mt], bb);
+                    if constexpr (Source::down_halves) {
+                        int r0[4], r1[4];
+                        const std::uint32_t bb0[2] = {bb[0], 0U}, bb1[2] = {0U, bb[1]};
+                        core::imma::mma_seeded(r0, a[mt], bb0);
+                        core::imma::mma_seeded(r1, a[mt], bb1);
 #pragma unroll
-                    for (unsigned el = 0; el < 4U; ++el) {
-                        const unsigned hr = el >> 1, col = el & 1U;
-                        acc[mt][n][el]=Source::fast_down_acc(r[el],e[mt][hr],col?dd.y:dd.x,col?mm.y:mm.x,es[mt][hr],acc[mt][n][el]);
+                        for (unsigned el = 0; el < 4U; ++el) {
+                            const unsigned hr = el >> 1, col = el & 1U;
+                            acc[mt][n][el] = Source::fast_down_halves_acc(r0[el], r1[el], e[mt][hr], col ? dd.y : dd.x, col ? mm.y : mm.x, acc[mt][n][el]);
+                        }
+                    } else {
+                        int r[4];
+                        core::imma::mma_seeded(r, a[mt], bb);
+#pragma unroll
+                        for (unsigned el = 0; el < 4U; ++el) {
+                            const unsigned hr = el >> 1, col = el & 1U;
+                            acc[mt][n][el]=Source::fast_down_acc(r[el],e[mt][hr],col?dd.y:dd.x,col?mm.y:mm.x,es[mt][hr],acc[mt][n][el]);
+                        }
                     }
                 }
             }
@@ -789,9 +814,16 @@ __global__ __launch_bounds__(256) void down_rows_kernel(const std::uint8_t* weig
             int dot = __dp4a(static_cast<int>(word), static_cast<int>(A[a][8U * g + sub]), 0);
             dot += __shfl_xor_sync(0xffffffffU, dot, 1);
             dot += __shfl_xor_sync(0xffffffffU, dot, 2);
-            dot += __shfl_xor_sync(0xffffffffU, dot, 4);
-            const float combined=Source::row_down_value(fragment.scale,fragment.offset,dot,S[a][g]);
-            acc[a] = __fadd_rn(acc[a], __fmul_rn(E[a][g], combined));
+            if constexpr (Source::down_halves) {
+                const int dot0 = __shfl_sync(0xffffffffU, dot, static_cast<int>(lane & ~7U));
+                const int dot1 = __shfl_sync(0xffffffffU, dot, static_cast<int>((lane & ~7U) + 4U));
+                const float combined = Source::row_down_halves(fragment.scale, fragment.offset, dot0, dot1);
+                acc[a] = __fadd_rn(acc[a], __fmul_rn(E[a][g], combined));
+            } else {
+                dot += __shfl_xor_sync(0xffffffffU, dot, 4);
+                const float combined=Source::row_down_value(fragment.scale,fragment.offset,dot,S[a][g]);
+                acc[a] = __fadd_rn(acc[a], __fmul_rn(E[a][g], combined));
+            }
         }
     }
 #pragma unroll

@@ -179,6 +179,7 @@ The tables below list the curated flags. The full list of environment variables 
 | `--prefill-rows N`, `--prefill-exact` | qwen (27B HIP spec app) | 64-row EXACT windows (IU4 dense projections; 16 rows otherwise) | `--prefill-rows 16` = 16-row windows; N > 16 = the FAST wide class unless `--prefill-exact` is given. [Details](optimizations.md#qwen27-hip-decode-step). | - |
 | `--profile exact\|fast` | qwen (27B HIP decode and spec apps) | `exact` (= `default`) | Tier word; `exact` changes nothing. `fast` selects 64-row FAST wide prefill windows once its composite gate passes; until then it is pending (reported, not applied) unless `--allow-pending`. `--wide N` / `--prefill-rows N` win over the word. | Pair app: not bound (its `--wide 512` is already the FAST class). |
 | `--vision FILE` | deepseek serve (rank 0) | off | Image input: loads the vision GGUF and accepts `image_url` parts. Needs `--prefill-path device`. [Image input](engine/vision.md). | - |
+| `--vision PATH` | hy4 serve (one node) | off | Image input: loads a checkpoint dir, safetensors shard, or GGUF mmproj (`make_vision_stack_from_path`, `bind_api`, `[12, 10, 10]` M-RoPE; text-only bit-identical). Refused with `--pair-cut` or `--tp2`. [Hy4 serving routes](models/hy4-flash/README.md#serving-routes). | - |
 | `STRIX_VISION_RESIDENT` | deepseek serve | 1 | `1`: the image tower is uploaded at start; `0`: on the first image. | `0` to keep the memory free until an image arrives. |
 | `STRIX_VISION_CPU` | glm serve (rank 0), `strix-glm5-vision-hip` | 0 | `1`: the image tower runs on the shared FP32 host reference (`vision-ref-f32`) where the device tower (`--profile fast` / `turbo`, class FAST) would run. [Image input](engine/vision.md#glm-53-flash). | `1` to restore the reference rows. |
 | `STRIX_VISION_CACHE_MIB` | deepseek serve | 256 | Size of the image embed cache in MiB; `0` disables storing. | Larger when the same images repeat. |
@@ -302,6 +303,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_SERVE_LAZY_CONTEXT_DRAFT` | shared cohort | on | Build the context drafter's prompt index at its first round. A greedy request capped at one output skips its draft scratch. Set to `0` before startup to prepare both at admission. |
 | `STRIX_PREFIX_CACHE_DISK` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
 | `STRIX_PREFIX_CACHE_DURABLE` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
+| `STRIX_PREFIX_CACHE_FAIR_EVICT` | shared session | off (`0`, strict flag) | `1` selects fair retention (`PrefixCacheRetention::fair`) instead of LRU in `make_cache_owner()` (`src/session/prefix_cache.cpp`). |
 | `STRIX_PREFIX_CACHE_INFLIGHT` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
 | `STRIX_PREFIX_CACHE_RETENTION` | qwen | ON on the qualified single tiled-MTP ... | [prefix-retention-policy](engine/serving/prefix-state-cache.md#prefix-retention-policy) |
 | `STRIX_PREFIX_CACHE_STAGING_BYTES` | qwen | ON on the qualified single tiled-MTP ... | [certified-mtp-subset](engine/serving/prefix-state-cache.md#certified-mtp-subset) |
@@ -488,6 +490,10 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | Toggle | Engine | Default | Details |
 |---|---|---|---|
 | `STRIX_DIST_ASYNC_START` | glm | 2 / 1 | [prefill-pipeline-and-async-exchange-start](optimizations.md#prefill-pipeline-and-async-exchange-start) |
+| `STRIX_DIST_GPU_PREFLIGHT_MS` | pair transport | `0` (range `0..60000` ms) | `0` skips hot-path ConfigFS `gpu_direct` re-reads after setup (re-verifies on ioctl error or recovery); `> 0` opts into periodic ConfigFS re-checks every N ms (`src/dist_gpu_direct_setup.cpp`). |
+| `STRIX_DIST_ROUTE` | pair transport | `table` | Size-router mode for device exchanges: `table` (measured default), `gpu_table` (lockstep GPU-direct routes), `gpu`, `host`, `auto`, `auto_loaded`, or an explicit table string ([transport-routing.md](coord/transport-routing.md)). |
+| `STRIX_DIST_ROUTE_HOST_MAX_BYTES` | pair transport | `65536` (range `0..1048576`) | Upper bound of the small-message host band when `STRIX_DIST_ROUTE=table` and host streams exist; `0` routes decode messages `<= 64 KiB` straight to GPU-direct (`include/strix/dist/transport_spec.hpp`). |
+| `STRIX_DIST_ROUTE_LARGE` | pair transport | `host` (`host\|gpu\|mix`) | Large-message (`> 1 MiB`) path when `STRIX_DIST_ROUTE=table` and host streams exist: `host` (host up to `max_bytes`, mix beyond), `gpu` (all rings GPU-direct), or `mix` (35% host + all rings) (`include/strix/dist/transport_spec.hpp`). |
 | `STRIX_DIST_CRC_DEFER` | deepseek | auto | [ds-ready](optimizations.md#ds-ready) |
 | `STRIX_DIST_CRC_PARALLEL` | deepseek, glm, minimax | auto | [ds-ready](optimizations.md#ds-ready) |
 | `STRIX_DIST_HOST_CHUNK_BYTES` | deepseek, glm, minimax | auto | [ds-ready](optimizations.md#ds-ready) |
@@ -536,7 +542,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_QSA_DECODE_POOL_BF16` | qwen | 1 (plain append-only serial decode un... | [qwen-qsa-decode-pool](optimizations.md#qwen-qsa-decode-pool) |
 | `STRIX_QWEN_ROUTER_BF16` | qwen | ON under the exact defaults, except Flash Next (hidden 2560) and prompts >= 262,143 rows, where =1 opts in (opt-out: STRIX_QWEN_ROUTER_BF16=0) | [qwen-exact-bf16-router-weights](optimizations.md#qwen-exact-bf16-router-weights) |
 
-### Kernel paths (123)
+### Kernel paths (125)
 
 | Toggle | Engine | Default | Details |
 |---|---|---|---|
@@ -591,6 +597,31 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_DS41_TRELLIS_ROW_VIEWS` | deepseek | on | [ds-exact-decode-launches](optimizations.md#ds-exact-decode-launches) |
 | `STRIX_DS41_TRELLIS_SITES` | deepseek | auto | [ds-packs-trellis](optimizations.md#ds-packs-trellis) |
 | `STRIX_EAGER_CODE_LOAD` | qwen | ON | [eager-code-object-loading](optimizations.md#eager-code-object-loading) |
+| `STRIX_F422_COST_OVERLAP` | nemochonk (HIP) | on (`1`, exact flag) | Cost-aware TP/EP overlap partitioning for routed MoE experts across `attn_ar` and `sh_ar` on the host-binned path (`STRIX_F422_GPU_GROUPED_MOE=0`; shared `include/strix/moe/overlap_partition.hpp`, rollback `=0`; `src/models/nemochonk/flash_fast.cuh`). |
+| `STRIX_F422_GPU_GROUPED_MOE` | nemochonk (HIP) | off (`0`, exact flag) | Opt-in GPU-resident grouped MoE dispatch via `src/moe_core/grouped_mxfp4_dispatch.hpp` (replaces per-layer host binning and serial per-expert kernel launches with GPU CSR planning, `ItemQueue` grouped W1/W2 WMMA launches, and deterministic ascending-expert-ID combine with zero unordered atomics; rollback `=0`; `src/models/nemochonk/flash_fast.cuh`). |
+| `STRIX_F422_SMALLM_TILES` | nemochonk (HIP) | on (`1`, exact flag) | Small-M Wave32 `W4A16` tile specialization (`16/32/48/64/80/96`-row CTA wave counts + narrow-N `TC=4/8` column tiles and full LDS W2 scale caching for `TC<=8` via shared `src/core/f16_dense_tall_plan.hpp`, rollback `=0`; `src/models/nemochonk/flash_w4a16.cuh`). |
+| `STRIX_F422_TS_T1_OVERLAP` | nemochonk (CUDA) | on (`1`, strict flag) | TierStream T1 overlap when built with `STRIX_ROW_TIERSTREAM`; `0` disables overlap (`src/models/nemochonk/flash_fast_cuda.cuh`). |
+| `STRIX_FORWARD_GRAPH_UMA_ZERO_COPY` | shared serve (HIP UMA) | on (`1`, exact flag) | Enables UMA zero-copy graph input staging on integrated HIP devices (discrete GPUs and CUDA always keep separate pinned host + device staging); `0` disables (`include/strix/serve/forward_graphs.hpp`). |
+| `STRIX_HY4_FUSED_HC` | hy4 (HIP) | on (`1`, strict flag) | Fused HC mix + collapse + RMSNorm via `src/core/hc_collapse_rms.hpp` (−168 launches/pass, `−0.30..−0.50 ms` @ 6L `gfx1151`, bit-identical); `0` restores unfused (`src/hy4/hip/hy4_hip_forward.hip`). |
+| `STRIX_HY4_SCREENED_LM_HEAD` | hy4 (HIP) | off (`0`, strict flag) | Opt-in EXACT Cauchy-Schwarz screened greedy LM head (`src/hy4/hip/hy4_hip_forward.hip`). |
+| `STRIX_HY4_SEAM_BF16` | hy4 (HIP layer pair) | on (`1`) | Exact BF16 layer-pipeline seam (`49,152 → 24,576 B/row`, fail-closed); `0` restores FP32 (`src/hy4/hip/hy4_hip_forward.hip`, `src/hy4/hip/hy4_hip_plan.hpp`). |
+| `STRIX_HY4_TP_DEVICE_EXCHANGE` | hy4 (HIP TP2 serve) | off (`0`) | Opt-in `DeviceExchange` A/B with `--transport usb4gpu`; reports real `gather_route` (`src/hy4/serve/session_service.cpp`, `src/hy4/serve/hip_session.cpp`). |
+| `STRIX_HY4_TP_PREFILL_ROUTE` | hy4 (HIP TP2 serve) | `auto` (`auto` / `one` / `stages` / `ring`) | TP2 served prompt prefill route (same values as `--prefill-route`; `src/hy4/serve/session_service.cpp`). |
+| `STRIX_HY4_TP_VERIFY_SPLIT_HEAD` | hy4 (HIP TP2) | on (`1`) | Split TP2 greedy verify LM head with exact 8 B/row finite argmax join (`−3.1 ms` constant @ `R=1..8` TP2 loopback, `vocab=120,832`); both ranks must agree (`src/hy4/hip/hy4_hip_rows.hpp`). |
+| `STRIX_PAIR_SEAM_BF16` | shared pair (`pair::layers`) | off (`0`) | Shared exact BF16 layer-pipeline seam lever declaration (`include/strix/pair/layer_pipeline.hpp`). |
+| `STRIX_TIERSTREAM_*` | shared TierStream | TOML `[tierstream.policy]` | Runtime `TierPolicy` env overrides (`EVICT`, `SEED`, `LANDINGS_PER_LOOKAHEAD`, `LANDING_TTL`, `DISK_QUEUE`, `CLEAN_COPIES`, `BANK_KEEP`, `WB_DEFER`, `WB_STREAM`, `WINPF_ENABLE`, `WINPF_PRIOR`, `WINPF_PRIOR_LAYERS`, `WINPF_PRIOR_PMIN`); precedence `default < TOML < env < CLI` ([tierstream-residency.md](engine/memory/tierstream-residency.md#runtime-policy-tierstreampolicy)). |
+| `STRIX_QRTX_SCREENED_HEAD`, `STRIX_QRTX_SCREENED_HEAD_BITS` | qwen (CUDA) | `0` (off), `8` (`2` / `4` / `8`) | Opt-in CUDA Qwen screened LM head and screening bit width (`src/cuda/models/qwen/qwen_prefill_driver.cu`); 8-bit fixes the 2/4-bit `-10%` regression but is ~wash vs `=0` (`+548.5 MiB` VRAM). |
+| `STRIX_SERVE_BURST_PREFIX` | shared serve cohort | on (`1`, strict flag) | Auto-enables `burst_prefix_rows` on lane-state-capable cohort backends (`src/serve/cohort_decode.cpp`); `0` disables. |
+| `STRIX_SERVE_DISK_ROOT_CACHE` | shared serve cohort | off (`0`, strict flag) | Opt-in disk persistence for `stable_prefix` root checkpoints (`src/serve/cohort_lane_store.cpp`). |
+| `STRIX_SERVE_DISK_ROOT_MAX_MB` | shared serve cohort | `4096` (MiB, `>= 1`) | Byte quota for `STRIX_SERVE_DISK_ROOT_CACHE` directory; oldest `root-*` entries are evicted under nonblocking exclusive lock (`src/serve/cohort_lane_store.cpp`). |
+| `STRIX_CUDA_QWEN_CACHE_ROOT` | qwen (CUDA) | off (`0`, strict flag) | Opt-in root prefix checkpoint caching in CUDA Qwen serving (`include/strix/cuda/qwen_prefix_plan.hpp`). |
+| `STRIX_MUSE_KV4_PACK` | muse_glimmer | off (`0`, strict flag) | Opt-in 4-bit KV cache packing when `nvfp4` is not active (`src/models/muse_glimmer/reference.cu`). |
+| `STRIX_MUSE_MLP_IU4A4` | muse_glimmer | off (`0`, exact flag) | Opt-in native `gfx1151` IU4/W4A4 fused dense MLP gate/up prefill via `FractionalG256Segments` (requires `STRIX_FRACTIONAL_WMMA=1`, TP2-negotiated, rollback `=0`; `src/models/muse_glimmer/reference.cu`). |
+| `STRIX_MUSE_MLP_DOWN_IU4A4` | muse_glimmer | off (`0`, exact flag) | Opt-in native `gfx1151` IU4/W4A4 dense MLP `down_proj` prefill with fused SwiGLU quantisation and TP2 column-overlap support (requires `STRIX_FRACTIONAL_WMMA=1`, TP2-negotiated via handshake bit `64U`, rollback `=0` to `fractional_wmma`; `src/models/muse_glimmer/reference.cu`). |
+| `STRIX_MUSE_PREFILL_ALIGNED_BODY` | muse_glimmer | off (`0`, exact flag) | Opt-in 128-row aligned body/tail prompt pass splitting for Muse-Glimmer HIP prefill (`src/models/muse_glimmer/reference.cu`). |
+| `STRIX_TP2_DECODE_COMPACT_WIRE` | shared pair (`int8_g256_wire`), muse_glimmer | `fp32` (`fp32` / `bf16` / `int8`) | Opt-in compact TP2 decode wire (`bf16` packed or `int8` group-256) for `count <= block_` decode/verify projections, symmetrically negotiated in startup handshake so ranks never mismatch; rollback `fp32` (`include/strix/pair/int8_g256_wire.hpp`, `src/models/muse_glimmer/reference.cu`). |
+| `STRIX_TP2_LOCAL_PEAKS` | shared TP2 (`MappedReduction`, muse_glimmer) | off (`0`, exact flag) | Opt-in per-shard (local-peak) dynamic A8 quantization on TP2 row-parallel projections (`o_proj`, `down_proj`); eliminates the `104` tiny (`<= 64 B`) USB4 row-peak round-trips per target step (`221 -> 117` per fused `DF_B=16` cycle; TP2-negotiated, rollback `=0`; `include/strix/dist/mapped_reduction_hip.hpp`, `src/models/muse_glimmer/reference.cu`). |
+| `STRIX_SERIAL_GRAPH_UMA_ZERO_COPY` | qwen (HIP UMA) | on (`1`, exact flag) | Uses mapped coherent UMA zero-copy auxiliary allocation for whole-graph execution on integrated `gfx1151` devices; `0` forces separate device `hipMalloc` (`src/hip_serial_graph.hip`). |
 | `STRIX_EMBED_BUILD_INFO` | qwen | ON | [configured-build-evidence](operations/startup-preflight.md#configured-build-evidence) |
 | `STRIX_GLM_ATTN` | glm | fast | [glm-attn-fast](optimizations.md#glm-attn-fast) |
 | `STRIX_GLM_BASELINE` | glm | fast path | [glm-identity](optimizations.md#glm-identity) |

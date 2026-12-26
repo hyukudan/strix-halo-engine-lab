@@ -23,6 +23,7 @@
 #include "../../ops/norm/norm_device.hpp"
 #include "../../ops/norm/row_reduction.hpp"
 #include "strix/pair/handshake_hip.hpp"
+#include "strix/vision/image_prompt.hpp"
 #include "strix/pair/loop_adapter.hpp"
 #include "strix/qwen35/mtp/dense_weights.hpp"
 #include "strix/owned_layer_ordinals.hpp"
@@ -759,15 +760,17 @@ void HipEngine::Impl::load(const std::string& path) {
     }
     alloc0(&d_arg, opt.packed_rows * 4U);
     pick.init();
-    // Screened LM head: opt-in Q8_0 identity-transform binding for greedy decode (STRIX_QWEN_SCREENED_LM_HEAD=1 enables).
+    // Screened LM head: bit-exact (EXACT) Q8_0 identity-transform binding for greedy decode
+    // (default-on; STRIX_QWEN_SCREENED_LM_HEAD=0 or STRIX_SCREENED_HEAD=0 disables).
     if (own_end == cfg.layers && head.fmt == 8U && !tp.slots &&
-        env_flag_default_off("STRIX_QWEN_SCREENED_LM_HEAD") && core::screened_head_plan::enabled()) {
-        screen.emplace(head.data, head.row_bytes, V, H, 0.0F, stream, core::screened_head_plan::kQ8PlaneBits);
+        strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD", true) && core::screened_head_plan::enabled()) {
+        const unsigned lanes = std::min(std::max(kMaxRows, opt.packed_rows), core::screened_head_plan::kMaxLanes);
+        screen.emplace(head.data, head.row_bytes, V, H, 0.0F, stream, core::screened_head_plan::kQ8PlaneBits, lanes);
         if (screen->usable()) {
-            screen_reply.init();
+            screen_reply.init(lanes);
             if (!opt.quiet)
-                std::printf("screened-head: Q8_0 %u-bit plane, %u rows x %u, %.1f KiB plane+norms\n",
-                            screen->plane_bits(), V, H, double(screen->device_bytes()) / 1024.0);
+                std::printf("screened-head: Q8_0 %u-bit plane, %u rows x %u, %u lanes, %.1f KiB plane+norms\n",
+                            screen->plane_bits(), V, H, screen->max_lanes(), double(screen->device_bytes()) / 1024.0);
         } else {
             screen.reset();
         }
@@ -1030,7 +1033,9 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
     // contents and plain); =0 restores the FP32 gathers / the replicated drafter.
     static const bool f16_on = strix::envcfg::flag("STRIX_TP_F16_GATHER", true);
     static const bool split_draft_on = strix::envcfg::flag("STRIX_TP_SPLIT_DRAFT", true);
+    static const bool int8_wire_on = strix::pair::int8_g256_wire::int8_wire_enabled(false);
     tp.f16 = f16_on;
+    tp.int8_wire = (R == 2U) && int8_wire_on;
     tp.split_draft = split_draft_on && mtp.ok && !lp.on;  // the looped leader proposes, both ranks verify
     if (tp.split_draft && mtp.blk.q.fmt != kIu4Fmt && !mtp.blk.q.row_bytes) throw std::runtime_error("enable_tp: MTP weights not splittable");
     if (tp.head_split)  // the rank's local logits (trunk head share) live in its slot; a replicated head uses `logits`
@@ -1041,6 +1046,7 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
     alloc0(&tp.slots, std::size_t(R) * tp.slot_floats * 4U);
     alloc0(&tp.picks, std::size_t(R) * tp.pick_floats * 4U);
     if (tp.f16) alloc0(&tp.hslots, std::size_t(R) * tp.slot_floats * 2U);
+    if (tp.int8_wire) alloc0(&tp.wslots, std::size_t(R) * strix::pair::int8_g256_wire::wire_bytes(tp.slot_floats));
     if (tp.split_draft) alloc0(&tp.didx, kMaxRows * 4U);
     tp.rates = rates;
     if (n_gdn) tp.core = tp_make_join(core_s, GV);
@@ -1109,7 +1115,9 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
                   rank, R, tp.kb, tp.nk, tp.gh, tp.kv0, tp.nkv, tp.nq, tp.oc0, tp.ocn, tp.gu0, tp.gun,
                   tp.head_split ? "split" : "replicated", tp.hd0, tp.hdn, tp.full_logits ? " full logits" : "",
                   4U * (lp.on ? lp.plan.visits() : cfg.layers) + (tp.head_split ? 1U : 0U), tp.head_split ? 1U : 0U,
-                  tp.slot_floats, !tp.f16 ? "fp32" : lp.on ? "fp16 (fp32 for adapter inputs)" : "fp16",
+                  tp.slot_floats,
+                  tp.int8_wire ? (tp.f16 ? "int8_g256 (fp16 dst)" : "int8_g256")
+                               : !tp.f16 ? "fp32" : lp.on ? "fp16 (fp32 for adapter inputs)" : "fp16",
                   !mtp.ok ? "none" : lp.on ? "leader" : tp.split_draft ? "split (6 gathers/call)" : "replicated");
     tp.receipt = buf;
 }
@@ -1282,6 +1290,11 @@ void HipEngine::import_packed_slot(std::uint32_t lane, std::uint32_t rows, std::
 void HipEngine::configure_slots(std::uint32_t slots) { p_->configure_slots(slots); }
 void HipEngine::reset_slot(std::uint32_t slot) { p_->reset_slot(slot); }
 void HipEngine::release_slot(std::uint32_t slot) { p_->release_slot(slot); }
+void HipEngine::bind_slot_image(std::uint32_t slot, const vision::ImagePromptPlan& plan,
+                                const std::array<std::uint8_t, 32>& rotary_axis) {
+    p_->bind_slot_image(slot, plan, rotary_axis);
+}
+void HipEngine::clear_slot_image(std::uint32_t slot) { p_->clear_slot_image(slot); }
 void HipEngine::forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> tokens,
                               std::uint32_t eager, std::span<std::uint32_t> top) {
     p_->forward_slots(groups, tokens, eager, top);
@@ -1297,7 +1310,9 @@ const float* HipEngine::slot_logits_at(std::uint32_t row) const {
         if (it == ends.end()) throw std::invalid_argument("invalid grouped Qwen prompt score row");
         score = static_cast<std::size_t>(it - ends.begin());
     }
-    return p_->slot_out.logits + score * p_->V;
+    const float* ptr = p_->slot_out.logits + score * p_->V;
+    p_->materialize_logits(ptr);
+    return ptr;
 }
 void HipEngine::read_slot_logits(std::uint32_t row, std::span<float> logits) const {
     if (logits.size() != p_->V) throw std::invalid_argument("invalid packed Qwen vocabulary width");
@@ -1310,6 +1325,7 @@ bool HipEngine::sample_logits_rows(const HipRowsOut& out, TokenSampler& sampler,
     if (!device_token_sampling_enabled(sampler.policy())) return false;
     if (!out.logits || ids.empty() || ids.size() > HipEngine::max_rows())
         throw std::invalid_argument("invalid Qwen sample rows");
+    p_->materialize_logits(out.logits);
     std::array<DeviceSampleRow, HipEngine::max_rows()> rows{};
     for (std::size_t row = 0; row < ids.size(); ++row)
         rows[row] = {{{}, reinterpret_cast<std::uintptr_t>(out.logits + row * p_->V),
@@ -1426,6 +1442,7 @@ void HipEngine::read_top(const HipRowsOut& o, std::uint32_t rows, std::uint32_t*
     p_->pick.check("read_top");
 }
 void HipEngine::read_logits(const HipRowsOut& o, std::uint32_t rows, float* host) const {
+    p_->materialize_logits(o.logits);
     HK(hipMemcpyAsync(host, o.logits, std::size_t(rows) * p_->V * 4U, hipMemcpyDeviceToHost, p_->stream));
     HK(hipStreamSynchronize(p_->stream));
 }
@@ -1481,6 +1498,59 @@ void HipEngine::import_state(std::uint32_t first, std::uint32_t last, std::uint3
     p.kv8_valid = 0;  // and the Int8G16 shadow by the next window
     HK(hipStreamSynchronize(p.stream));
 }
+std::size_t HipEngine::state_row_bytes(std::uint32_t layer, std::uint32_t row_begin, std::uint32_t row_end) const {
+    const auto& p = *p_;
+    core::require_single_pass_state(p.lp.on, "state_row_bytes");
+    if (p.tp.on) throw std::logic_error("state_row_bytes: tensor-parallel decode is on (the caches hold this rank's heads only)");
+    if (layer < p.own_begin || layer >= p.own_end) throw std::invalid_argument("state_row_bytes: layer outside the owned range");
+    if (row_begin >= row_end || row_end > p.opt.max_positions)
+        throw std::invalid_argument("state_row_bytes: invalid row range");
+    return p.gdn_index[layer] != ~0U ? p.sb + p.cb : 2U * std::size_t(row_end - row_begin) * p.KW * 2U;
+}
+void HipEngine::export_state_rows(std::uint32_t layer, std::uint32_t row_begin, std::uint32_t row_end, void* host) const {
+    auto& p = *p_;
+    core::require_single_pass_state(p.lp.on, "export_state_rows");
+    if (p.tp.on) throw std::logic_error("export_state_rows: tensor-parallel decode is on (the caches hold this rank's heads only)");
+    if (p.pending) throw std::logic_error("export_state_rows: a deferred window is pending");
+    (void)state_row_bytes(layer, row_begin, row_end);
+    auto* out = static_cast<std::byte*>(host);
+    const auto copy = [&](const void* d, std::size_t bytes) {
+        HK(hipMemcpyAsync(out, d, bytes, hipMemcpyDeviceToHost, p.stream)); out += bytes; };
+    const auto& y = p.L[layer];
+    if (p.gdn_index[layer] != ~0U) {
+        copy(p.gdn_buf.committed_at(std::size_t(p.gdn_index[layer]) * p.sb / 4U), p.sb);
+        copy(y.conv_state, p.cb);
+    } else {
+        const auto kv = std::size_t(row_end - row_begin) * p.KW * 2U;
+        const auto off = std::size_t(row_begin) * p.KW;
+        copy(y.k_cache + off, kv);
+        copy(y.v_cache + off, kv);
+    }
+    HK(hipStreamSynchronize(p.stream));
+}
+void HipEngine::import_state_rows(std::uint32_t layer, std::uint32_t row_begin, std::uint32_t row_end, const void* host) {
+    auto& p = *p_;
+    core::require_single_pass_state(p.lp.on, "import_state_rows");
+    if (p.tp.on) throw std::logic_error("import_state_rows: tensor-parallel decode is on (the caches hold this rank's heads only)");
+    if (p.pending) throw std::logic_error("import_state_rows: a deferred window is pending");
+    (void)state_row_bytes(layer, row_begin, row_end);
+    const auto* in = static_cast<const std::byte*>(host);
+    const auto copy = [&](void* d, std::size_t bytes) {
+        HK(hipMemcpyAsync(d, in, bytes, hipMemcpyHostToDevice, p.stream)); in += bytes; };
+    auto& y = p.L[layer];
+    if (p.gdn_index[layer] != ~0U) {
+        copy(p.gdn_buf.committed_at(std::size_t(p.gdn_index[layer]) * p.sb / 4U), p.sb);
+        copy(y.conv_state, p.cb);
+    } else {
+        const auto kv = std::size_t(row_end - row_begin) * p.KW * 2U;
+        const auto off = std::size_t(row_begin) * p.KW;
+        copy(y.k_cache + off, kv);
+        copy(y.v_cache + off, kv);
+    }
+    p.vt_valid = 0;   // imported V rows: the V^T copy is rebuilt from the cache by the next wide window
+    p.kv8_valid = 0;  // and the Int8G16 shadow by the next window
+    HK(hipStreamSynchronize(p.stream));
+}
 void HipEngine::bench_seek(std::uint32_t pos) {
     if (pos > p_->opt.max_positions) throw std::invalid_argument("bench_seek beyond max_positions");
     p_->committed = pos;
@@ -1528,6 +1598,7 @@ void HipEngine::recover_tp_scores(Rows& window, std::uint32_t count) {
     // from the still-live trunk rows, without a collective the follower cannot expect.
     const auto* input = p.head_input(window, 0U, count);
     p.tp_cols(p.head, input, 0U, p.V, p.logits, p.V, count);
+    p.deferred_trunk_head = {};
     window.logits = p.logits;
 }
 void HipEngine::begin_tp_prompt() {

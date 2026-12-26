@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Host tests of tools/ci/check_layering.py on a synthetic tree (no repository files read)."""
+"""Host tests of tools/ci/check_layering.py (synthetic tree + registered family coverage)."""
 import pathlib
+import re
 import sys
 import tempfile
 import unittest
@@ -48,6 +49,12 @@ class Layering(unittest.TestCase):
             "src/hy4/hip/new.hip": "hy4",
             "src/inkling2/new.cu": "inkling2",
             "src/ernie/new.hip": "ernie",
+            "src/models/nemochonk/flash_fast.cuh": "nemochonk",
+            "src/nemochonk/reference.hpp": "nemochonk",
+            "src/nemotron_cascade3/cuda/engine.cu": "nemotron_cascade3",
+            "include/strix/nemotron_cascade3/config.hpp": "nemotron_cascade3",
+            "src/models/muse_glimmer/reference.cu": "muse_glimmer",
+            "include/strix/models/muse_glimmer/plan.hpp": "muse_glimmer",
             "src/hip_indexed_attention_launcher.hip": "qwen",
             "src/hip_gdn_launcher.hip": "qwen",
             "src/hip_hyper_mix_launcher.hip": "qwen",
@@ -147,6 +154,46 @@ class Layering(unittest.TestCase):
         self.assertTrue(report[0].startswith("glm: "))
         self.assertEqual(report[1], "  model-kernel src/glm/a.hip 2")
         self.assertTrue(report[2].startswith("minimax: "))
+
+    def test_registered_model_family_directories_are_covered(self):
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
+        # Every model directory under src/models, src/cuda/models, include/strix/models must map to a model.
+        for parent in ("src/models", "src/cuda/models", "include/strix/models"):
+            base = repo_root / parent
+            if not base.is_dir():
+                continue
+            for child in sorted(base.iterdir()):
+                if not child.is_dir():
+                    continue
+                probe = f"{parent}/{child.name}/probe.cpp"
+                with self.subTest(probe=probe):
+                    self.assertIsNotNone(
+                        cl.model_of(probe),
+                        f"{parent}/{child.name}/ is silently ignored by check_layering.py; add it to ALIASES",
+                    )
+
+        # Every family registered in models/registry.toml or cmake/families/*.cmake that has a
+        # family directory under src/, src/models/, include/strix/, or include/strix/models/ must be covered.
+        families = set()
+        registry = repo_root / "models/registry.toml"
+        if registry.is_file():
+            families.update(re.findall(r'^\s*family\s*=\s*"([^"]+)"', registry.read_text(encoding="utf-8"), re.M))
+        cmake_families = repo_root / "cmake/families"
+        if cmake_families.is_dir():
+            for cmake_file in sorted(cmake_families.glob("*.cmake")):
+                families.update(
+                    re.findall(r"strix_register_model_family\s*\(\s*KEY\s+([A-Za-z0-9_]+)", cmake_file.read_text(encoding="utf-8"))
+                )
+        self.assertTrue(families, "expected registered model families in models/registry.toml or cmake/families/")
+        for family in sorted(families):
+            for root in ("src", "src/models", "include/strix", "include/strix/models"):
+                if (repo_root / root / family).is_dir():
+                    probe = f"{root}/{family}/probe.cpp"
+                    with self.subTest(family=family, probe=probe):
+                        self.assertIsNotNone(
+                            cl.model_of(probe),
+                            f"registered family directory {root}/{family}/ is silently ignored by check_layering.py; add '{family}' to ALIASES",
+                        )
 
 
 if __name__ == "__main__":

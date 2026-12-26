@@ -46,6 +46,7 @@ inline constexpr Option kOptions[] = {
     {"--preset", true, true},
     {"--adaptive-cluster", true, true},
     {"--placement", true, true},
+    {"--allow-heterogeneous", false, true},
     // Placement policies (each has an on and an off switch).
     {"--work-aware", false, true},
     {"--work-aware=tokens", false, true},
@@ -55,6 +56,8 @@ inline constexpr Option kOptions[] = {
     {"--no-idle-peer-guard", false, true},
     {"--slot-cap", false, true},
     {"--no-slot-cap", false, true},
+    {"--session-escape-when-full", false, true},
+    {"--no-session-escape-when-full", false, true},
     // Policy and tuning values.
     {"--guard-min-prefix-tokens", true, true},
     {"--guard-cost-ratio", true, true},

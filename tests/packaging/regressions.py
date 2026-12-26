@@ -12,6 +12,7 @@ import shlex
 import subprocess
 import tarfile
 import tempfile
+import zipfile
 
 
 parser = argparse.ArgumentParser()
@@ -122,12 +123,16 @@ def test_1():
 def test_2():
     unit = source('packaging/linux/strix.service.in')
     command = next(line.split('=', 1)[1] for line in unit.splitlines() if line.startswith('ExecStart='))
-    argv = shlex.split(command.replace('${STRIX_MODEL}', 'model.gguf').replace('$STRIX_SERVE_ARGS', ''))
+    argv = shlex.split(command.replace('@STRIX_PKG_BINDIR@', '/usr/bin')
+                              .replace('@STRIX_PKG_SYSCONFDIR@', '/etc/strix')
+                              .replace('${STRIX_MODEL}', 'model.gguf')
+                              .replace('$STRIX_SERVE_ARGS', ''))
     # Contract check of the actual installed command, without loading a model.
-    assert '--serve-config' not in argv, 'service uses an unimplemented option'
-    assert '--http-serve' in argv, 'service does not enable HTTP'
-    assert any(token.isdecimal() for token in argv[2:]), 'missing bootstrap token'
-    assert argv[1] == 'model.gguf'
+    assert argv[0] == '/usr/bin/strix', f'service does not use unified strix entrypoint: {argv[0]}'
+    assert argv[1] == 'serve', f'service does not invoke serve subcommand: {argv}'
+    assert '--serve-config' in argv, 'service does not pass --serve-config'
+    cfg_idx = argv.index('--serve-config')
+    assert cfg_idx + 1 < len(argv) and argv[cfg_idx + 1] == '/etc/strix/serve.toml'
 
 
 def test_3():
@@ -142,6 +147,19 @@ set(STRIX_PACKAGE_BACKEND hip)
 set(STRIX_DPKG_DEB present)
 set(_strix_pkg_generators TGZ DEB)
 '''
+    extra_checks = ''
+    if args.version == 'fixed':
+        extra_checks = '''
+if(NOT CPACK_DEBIAN_HIP_PACKAGE_DEPENDS MATCHES "^strix-core, strix-tools, ")
+    message(FATAL_ERROR "HIP DEB missing strix-core, strix-tools dependency")
+endif()
+if(NOT CPACK_DEBIAN_CUDA_PACKAGE_DEPENDS STREQUAL "strix-core, strix-tools")
+    message(FATAL_ERROR "CUDA DEB missing strix-core, strix-tools dependency")
+endif()
+if(NOT CPACK_DEBIAN_HIP_PACKAGE_SUGGESTS STREQUAL "strix-docs")
+    message(FATAL_ERROR "HIP DEB suggests should only list strix-docs")
+endif()
+'''
     result = cmake(header + 'set(STRIX_DPKG_SHLIBDEPS present)\n' + block + '''
 if(NOT CPACK_DEBIAN_HIP_PACKAGE_SHLIBDEPS)
     message(FATAL_ERROR "HIP ABI scan disabled")
@@ -149,7 +167,7 @@ endif()
 if(CPACK_DEBIAN_HIP_PACKAGE_DEPENDS MATCHES "libc6|libstdc|libgcc-s1")
     message(FATAL_ERROR "unversioned runtimes replace the ABI scan")
 endif()
-''')
+''' + extra_checks)
     ok(result)
     missing = cmake(header + 'set(STRIX_PACKAGING ON)\nset(STRIX_DPKG_SHLIBDEPS FALSE)\n' + block)
     assert missing.returncode != 0 and 'HIP DEBs require' in missing.stdout
@@ -417,6 +435,7 @@ function(check system processor backend arch expected)
 endfunction()
 check(Linux x86_64 cuda 120 unqualified)
 check(Windows AMD64 cuda 120 qualified)
+check(Windows AMD64 cuda 120a-real qualified)
 check(Windows AMD64 cuda sm_120-real qualified)
 check(Windows ARM64 cuda 120 unqualified)
 check(Windows AMD64 cuda 89 unqualified)
@@ -477,6 +496,211 @@ include("{(root / 'packaging/StrixPackaging.cmake').as_posix()}")
     (packages / 'strix-core_0.1.0-1_amd64.deb').unlink()
     result = bash(release, shell_path(packages))
     assert result.returncode != 0 and 'strix-core' in result.stdout
+
+    # CUDA Linux + Windows release artifacts accepted, partial CUDA Linux and unexpected ZIP rejected.
+    cuda_packages = tmp / 'packages-cuda'
+    cuda_expected = {}
+    cuda_manifest_linux = write(tmp / 'cuda-linux-archs.txt', '120: unqualified\n')
+    cuda_manifest_win = write(tmp / 'cuda-win-archs.txt', '120: qualified\n')
+    for component in ('core', 'tools', 'docs', 'hip', 'cuda'):
+        for suffix in ('_0.1.0-1_amd64.deb', '-0.1.0-1.x86_64.rpm', '-0.1.0-1-linux-x86_64.tar.gz'):
+            name = f'strix-{component}{suffix}'
+            package = write(cuda_packages / name, name)
+            if component == 'hip' and suffix.endswith('.tar.gz'):
+                with tarfile.open(package, 'w:gz') as archive:
+                    archive.add(manifest, arcname='usr/share/strix/support/hip-archs.txt')
+            elif component == 'cuda' and suffix.endswith('.tar.gz'):
+                with tarfile.open(package, 'w:gz') as archive:
+                    archive.add(cuda_manifest_linux, arcname='usr/share/strix/support/cuda-archs.txt')
+            cuda_expected[name] = hashlib.sha256(package.read_bytes()).hexdigest()
+    win_zip_name = 'strix-cuda-0.1.0-windows-x86_64.zip'
+    win_zip = cuda_packages / win_zip_name
+    with zipfile.ZipFile(win_zip, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(cuda_manifest_win, 'strix-cuda-0.1.0-windows-x86_64/share/strix/support/cuda-archs.txt')
+    cuda_expected[win_zip_name] = hashlib.sha256(win_zip.read_bytes()).hexdigest()
+
+    ok(bash(release, shell_path(cuda_packages)))
+    cuda_checksums = (cuda_packages / 'SHA256SUMS').read_text(encoding='utf-8').splitlines()
+    assert cuda_checksums == [f'{digest} *{name}' for name, digest in cuda_expected.items()], cuda_checksums
+    cuda_notes = (cuda_packages / 'release-notes.md').read_text(encoding='utf-8').splitlines()
+    assert cuda_notes == (['## Packages'] + [f'- `{name}`' for name in cuda_expected] +
+                          ['', '## Qualified targets', '- HIP gfx1151: qualified', '- CUDA 120: qualified']), cuda_notes
+
+    extra_zip = write(cuda_packages / 'strix-extra-0.1.0-windows-x86_64.zip', 'unexpected')
+    result = bash(release, shell_path(cuda_packages))
+    assert result.returncode != 0 and 'Unexpected package' in result.stdout
+    extra_zip.unlink()
+
+    (cuda_packages / 'strix-cuda-0.1.0-1.x86_64.rpm').unlink()
+    result = bash(release, shell_path(cuda_packages))
+    assert result.returncode != 0 and 'strix-cuda' in result.stdout
+
+    # package-targets.sh supports cuda-full mode.
+    cuda_full_receipt = write(tmp / 'build-cuda-full.txt',
+                              'executables:\n  core:strix\n  cuda:strix-cuda-qwen35-decode\n  cuda:strix-cuda-nemotron-cascade3\n')
+    targets_res = bash(root / 'packaging' / 'package-targets.sh', shell_path(cuda_full_receipt), 'cuda-full')
+    ok(targets_res)
+    assert targets_res.stdout.splitlines() == ['strix-cuda-qwen35-decode', 'strix-cuda-nemotron-cascade3'], targets_res.stdout
+
+    # package.cmd keeps ARCHS=120 default.
+    pkg_cmd = (root / 'packaging' / 'windows' / 'package.cmd').read_text(encoding='utf-8')
+    assert 'if "%ARCHS%"=="" set "ARCHS=120"' in pkg_cmd
+
+
+def test_12():
+    """Windows CUDA unified bundle merge and side-by-side qwen + ds41 install/uninstall."""
+    def make_flavor(root_dir, flavor, exe_name, server_json, shared_core_bytes):
+        for name in ('install.ps1', 'uninstall.ps1', 'strix-start.ps1', 'smoke.ps1'):
+            write(root_dir / name, source('packaging/windows/' + name))
+        for name in ('serve.args', 'devices.example.toml'):
+            write(root_dir / 'etc/strix' / name, source('packaging/windows/' + name))
+        write(root_dir / 'etc/strix/serve.toml', source('packaging/serve.toml'))
+        write(root_dir / 'bin/strix.exe', shared_core_bytes)
+        write(root_dir / 'bin/msvcp140.dll', 'shared-msvc-runtime-bytes')
+        write(root_dir / 'bin' / exe_name, f'{flavor}-binary-bytes')
+        write(root_dir / 'share/strix/support/executables-core.txt', 'strix.exe\n')
+        write(root_dir / 'share/strix/support/executables-cuda.txt', f'{exe_name}\n')
+        write(root_dir / 'share/strix/support/without-help-cuda.txt', '')
+        write(root_dir / 'share/strix/support/cuda-archs.txt', '120: qualified\n')
+        write(root_dir / 'share/strix/support/server.json', server_json + '\n')
+        write(root_dir / 'share/strix/support/build-cuda.txt',
+              'format: strix-package-build/1\n'
+              'version: 0.1.0-0.gitdeadbeef0000\n'
+              'revision: deadbeef00001111222233334444555566667777\n'
+              f'build-mode: cuda-{flavor}\n'
+              'archs:\n'
+              '  120: qualified\n'
+              'qualified: tuning and numerics measured on that hardware; unqualified: compiled only\n'
+              'executables:\n'
+              '  core:strix\n'
+              f'  cuda:{exe_name[:-4]}\n')
+
+    qwen_dir = tmp / 'pkg-qwen'
+    ds41_dir = tmp / 'pkg-ds41'
+    qwen_meta = '{"binary":"strix-cuda-qwen-serve","inspect":"--print-effective-config","health":true}'
+    ds41_meta = '{"binary":"strix-cuda-ds41-replica","inspect":"--print-config","health":false}'
+    make_flavor(qwen_dir, 'qwen', 'strix-cuda-qwen-serve.exe', qwen_meta, 'strix-core-build-qwen')
+    make_flavor(ds41_dir, 'ds41', 'strix-cuda-ds41-replica.exe', ds41_meta, 'strix-core-build-ds41')
+
+    smoke_mocks = '''function Start-Process {
+param($FilePath, $ArgumentList, $RedirectStandardOutput, $RedirectStandardError,
+      [switch]$NoNewWindow, [switch]$PassThru)
+Set-Content -LiteralPath $RedirectStandardOutput -Value 'usage: fixture'
+Set-Content -LiteralPath $RedirectStandardError -Value ''
+$p = [pscustomobject]@{ ExitCode = 0 }
+$p | Add-Member ScriptMethod WaitForExit { param($ms) return $true }
+return $p
+}
+'''
+
+    # 1. Side-by-side install in both orders (qwen -> ds41 and ds41 -> qwen).
+    for label, first, second in [('qwen-then-ds41', qwen_dir, ds41_dir),
+                                 ('ds41-then-qwen', ds41_dir, qwen_dir)]:
+        prefix = tmp / f'installed-{label}'
+        config = tmp / f'config-{label}'
+        # Pre-existing unowned file with identical SHA-256 must be preserved without aborting or adoption.
+        write(prefix / 'bin/msvcp140.dll', 'shared-msvc-runtime-bytes')
+        ok(ps(f'& {ps_quote(first / "install.ps1")} -Prefix {ps_quote(prefix)} -ConfigDir {ps_quote(config)}\n'))
+        ok(ps(f'& {ps_quote(second / "install.ps1")} -Prefix {ps_quote(prefix)} -ConfigDir {ps_quote(config)}\n'))
+        assert (prefix / 'bin/strix-cuda-qwen-serve.exe').is_file()
+        assert (prefix / 'bin/strix-cuda-ds41-replica.exe').is_file()
+        exes = (prefix / 'share/strix/support/executables-cuda.txt').read_text(encoding='utf-8').splitlines()
+        assert set(exes) == {'strix-cuda-qwen-serve.exe', 'strix-cuda-ds41-replica.exe'}, exes
+        meta = json.loads((prefix / 'share/strix/support/server.json').read_text(encoding='utf-8'))
+        assert meta['binary'] == 'strix-cuda-qwen-serve' and meta['health'] is True, meta
+        receipt = (prefix / 'share/strix/support/build-cuda.txt').read_text(encoding='utf-8')
+        assert 'build-mode: cuda-all\n' in receipt
+        assert 'cuda:strix-cuda-qwen-serve' in receipt and 'cuda:strix-cuda-ds41-replica' in receipt
+        assert (prefix / 'share/strix/support/build-cuda-qwen.txt').is_file()
+        assert (prefix / 'share/strix/support/build-cuda-ds41.txt').is_file()
+        # Smoke test must check all merged executables.
+        ok(ps(smoke_mocks + f'& {ps_quote(prefix / "smoke.ps1")} -Prefix {ps_quote(prefix)}\n'))
+        # Uninstall must remove all owned files while keeping pre-existing unowned msvcp140.dll.
+        ok(ps('function Get-ScheduledTask {}\n' +
+              f'& {ps_quote(prefix / "uninstall.ps1")} -Prefix {ps_quote(prefix)}\n'))
+        assert not (prefix / 'bin/strix-cuda-qwen-serve.exe').exists()
+        assert not (prefix / 'bin/strix-cuda-ds41-replica.exe').exists()
+        assert not (prefix / 'share').exists()
+        assert (prefix / 'bin/msvcp140.dll').read_text(encoding='utf-8') == 'shared-msvc-runtime-bytes'
+
+    # 2. Unified bundle via packaging/windows/merge-bundle.ps1.
+    def zip_dir(src_dir, top_name, zip_path):
+        with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            for item in sorted(src_dir.rglob('*')):
+                if item.is_file():
+                    zf.write(item, f'{top_name}/{item.relative_to(src_dir).as_posix()}')
+
+    qwen_zip = tmp / 'strix-cuda-qwen-0.1.0-windows-x86_64.zip'
+    ds41_zip = tmp / 'strix-cuda-ds41-0.1.0-windows-x86_64.zip'
+    zip_dir(qwen_dir, 'strix-cuda-qwen-0.1.0-windows-x86_64', qwen_zip)
+    zip_dir(ds41_dir, 'strix-cuda-ds41-0.1.0-windows-x86_64', ds41_zip)
+    out_dir = tmp / 'merged-out'
+    merger = root / 'packaging/windows/merge-bundle.ps1'
+    ok(ps(f'& {ps_quote(merger)} -QwenZip {ps_quote(qwen_zip)} -Ds41Zip {ps_quote(ds41_zip)} -OutDir {ps_quote(out_dir)}\n'))
+    unified_zip = out_dir / 'strix-cuda-0.1.0-windows-x86_64.zip'
+    unified_sha = out_dir / 'strix-cuda-0.1.0-windows-x86_64.zip.sha256'
+    assert unified_zip.is_file() and unified_sha.is_file()
+    expected_sha = hashlib.sha256(unified_zip.read_bytes()).hexdigest()
+    assert unified_sha.read_text(encoding='utf-8').strip() == f'{expected_sha}  strix-cuda-0.1.0-windows-x86_64.zip'
+    extracted = tmp / 'extracted-unified'
+    with zipfile.ZipFile(unified_zip) as zf:
+        zf.extractall(extracted)
+    bundle_root = extracted / 'strix-cuda-0.1.0-windows-x86_64'
+    unified_prefix = tmp / 'installed-unified'
+    unified_config = tmp / 'config-unified'
+    ok(ps(f'& {ps_quote(bundle_root / "install.ps1")} -Prefix {ps_quote(unified_prefix)} -ConfigDir {ps_quote(unified_config)}\n'))
+    ok(ps(smoke_mocks + f'& {ps_quote(unified_prefix / "smoke.ps1")} -Prefix {ps_quote(unified_prefix)}\n'))
+    ok(ps('function Get-ScheduledTask {}\n' +
+          f'& {ps_quote(unified_prefix / "uninstall.ps1")} -Prefix {ps_quote(unified_prefix)}\n'))
+    assert not unified_prefix.exists()
+
+    # Conflicting non-bin file with different bytes must be rejected by merge-bundle.ps1.
+    write(ds41_dir / 'etc/strix/serve.toml', 'conflicting-serve-toml')
+    bad_ds41_zip = tmp / 'strix-cuda-ds41-bad.zip'
+    zip_dir(ds41_dir, 'strix-cuda-ds41-0.1.0-windows-x86_64', bad_ds41_zip)
+    conflict = ps(f'& {ps_quote(merger)} -QwenZip {ps_quote(qwen_zip)} -Ds41Zip {ps_quote(bad_ds41_zip)} -OutDir {ps_quote(out_dir)}\n')
+    assert conflict.returncode != 0 and 'conflicting file' in conflict.stdout
+
+    # 3. Generalized multi-family merge via -Archives (3 archives: qwen + ds41 + full).
+    full_dir = tmp / 'pkg-full'
+    full_meta = '{"binary":"strix-cuda-nemotron-cascade3","inspect":"--help","health":false}'
+    make_flavor(full_dir, 'full', 'strix-cuda-nemotron-cascade3.exe', full_meta, 'strix-core-build-full')
+    write(full_dir / 'bin/strix-h3-image-cuda.exe', 'h3-binary-bytes')
+    write(full_dir / 'share/strix/support/executables-cuda.txt',
+          'strix-cuda-nemotron-cascade3.exe\nstrix-h3-image-cuda.exe\n')
+    full_zip = tmp / 'strix-cuda-full-0.1.0-windows-x86_64.zip'
+    zip_dir(full_dir, 'strix-cuda-full-0.1.0-windows-x86_64', full_zip)
+    out_all_dir = tmp / 'merged-all-out'
+    ok(ps(f'& {ps_quote(merger)} -Archives @({ps_quote(qwen_zip)}, {ps_quote(ds41_zip)}, {ps_quote(full_zip)}) '
+          f'-OutDir {ps_quote(out_all_dir)}\n'))
+    all_zip = out_all_dir / 'strix-cuda-0.1.0-windows-x86_64.zip'
+    all_sha = out_all_dir / 'strix-cuda-0.1.0-windows-x86_64.zip.sha256'
+    assert all_zip.is_file() and all_sha.is_file()
+    extracted_all = tmp / 'extracted-all'
+    with zipfile.ZipFile(all_zip) as zf:
+        zf.extractall(extracted_all)
+    all_root = extracted_all / 'strix-cuda-0.1.0-windows-x86_64'
+    all_exes = (all_root / 'share/strix/support/executables-cuda.txt').read_text(encoding='utf-8').splitlines()
+    assert set(all_exes) == {
+        'strix-cuda-qwen-serve.exe',
+        'strix-cuda-ds41-replica.exe',
+        'strix-cuda-nemotron-cascade3.exe',
+        'strix-h3-image-cuda.exe',
+    }, all_exes
+    all_meta = json.loads((all_root / 'share/strix/support/server.json').read_text(encoding='utf-8'))
+    assert all_meta['binary'] == 'strix-cuda-qwen-serve' and all_meta['health'] is True, all_meta
+    all_receipt = (all_root / 'share/strix/support/build-cuda.txt').read_text(encoding='utf-8')
+    assert 'build-mode: cuda-all\n' in all_receipt
+    assert (all_root / 'share/strix/support/build-cuda-qwen.txt').is_file()
+    assert (all_root / 'share/strix/support/build-cuda-ds41.txt').is_file()
+    assert (all_root / 'share/strix/support/build-cuda-full.txt').is_file()
+    all_prefix = tmp / 'installed-all'
+    all_config = tmp / 'config-all'
+    ok(ps(f'& {ps_quote(all_root / "install.ps1")} -Prefix {ps_quote(all_prefix)} -ConfigDir {ps_quote(all_config)}\n'))
+    ok(ps(smoke_mocks + f'& {ps_quote(all_prefix / "smoke.ps1")} -Prefix {ps_quote(all_prefix)}\n'))
+    ok(ps('function Get-ScheduledTask {}\n' +
+          f'& {ps_quote(all_prefix / "uninstall.ps1")} -Prefix {ps_quote(all_prefix)}\n'))
+    assert not all_prefix.exists()
 
 
 with tempfile.TemporaryDirectory(prefix=f'package-685-{args.finding}-', dir=work) as directory:

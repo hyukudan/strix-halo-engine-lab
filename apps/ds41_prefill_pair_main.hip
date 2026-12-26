@@ -27,6 +27,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -35,6 +36,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -349,15 +351,31 @@ int main(int argc, char** argv) {
         }
         std::unique_ptr<strix::dist::Transport> t;
         // Opening a stream whose peer is gone can block in the driver: a watchdog ends the process.
-        std::atomic<bool> connected{false};
-        std::thread watchdog([&connected, seconds = o.connect_timeout] {
-            for (std::uint32_t i = 0; i < seconds * 10U && !connected.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            if (!connected.load()) {
-                std::cerr << "error: transport not connected after " << seconds << " s\n";
-                std::_Exit(3);
+        struct ConnectWatchdog {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool stopped{false};
+            std::thread thread;
+            explicit ConnectWatchdog(std::uint32_t seconds)
+                : thread([this, seconds] {
+                      std::unique_lock<std::mutex> lock(mu);
+                      if (!cv.wait_for(lock, std::chrono::seconds(seconds), [this] { return stopped; })) {
+                          std::cerr << "error: transport not connected after " << seconds << " s\n";
+                          std::_Exit(3);
+                      }
+                  }) {}
+            void stop() {
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    stopped = true;
+                }
+                cv.notify_one();
+                if (thread.joinable()) thread.join();
             }
-        });
-        watchdog.detach();
+            ~ConnectWatchdog() { stop(); }
+            ConnectWatchdog(const ConnectWatchdog&) = delete;
+            ConnectWatchdog& operator=(const ConnectWatchdog&) = delete;
+        } watchdog(o.connect_timeout);
         if (o.transport == "tcp") {
             t = o.rank == 0U ? strix::dist::tcp_listen(static_cast<std::uint16_t>(o.port), std::chrono::milliseconds(120000))
                              : strix::dist::tcp_connect(o.peer, static_cast<std::uint16_t>(o.port), std::chrono::milliseconds(120000));
@@ -368,7 +386,7 @@ int main(int argc, char** argv) {
             std::cerr << '\n';
             t = strix::dist::usb4_host(devices);
         } else throw std::invalid_argument("transport must be usb4, tcp or memory");
-        connected = true;
+        watchdog.stop();
         std::cout << run_rank(o, std::move(t)) << '\n';
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';

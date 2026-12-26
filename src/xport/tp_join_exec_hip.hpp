@@ -13,7 +13,10 @@
 namespace strix::xport::tp_join_exec {
 
 // The symmetric swap of the slots in `slots`, stream-ordered after its producers; counts the call.
-inline void swap(const strix::pair::GatherFn& g, hipStream_t s, void* slots, std::size_t slot_bytes, std::size_t bytes, std::uint64_t& calls) {
+// When `next_bytes` is non-zero, forwards an expect_next hint before the gather so device-direct routes can pre-post.
+inline void swap(const strix::pair::GatherFn& g, hipStream_t s, void* slots, std::size_t slot_bytes, std::size_t bytes, std::uint64_t& calls,
+                 std::size_t next_bytes = 0U) {
+    if (next_bytes != 0U) g.hint_next(next_bytes);
     g(static_cast<void*>(s), slots, slot_bytes, bytes);
     ++calls;
 }

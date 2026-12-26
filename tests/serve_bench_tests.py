@@ -357,7 +357,7 @@ class MeasuredStream(unittest.TestCase):
         wire = b"".join(b"data: " + json.dumps(c).encode() + b"\n\n" for c in chunks)
         wire += b"data: [DONE]\n\n"
         ticks = iter(i * 0.6 for i in range(len(chunks) + 2))
-        with mock.patch.object(sb.urllib.request, "urlopen", return_value=io.BytesIO(wire)):
+        with mock.patch.object(sb, "_open_url", return_value=io.BytesIO(wire)):
             return sb.stream_request("http://localhost/fixture", {}, 1, clock=lambda: next(ticks))
 
     @staticmethod
@@ -716,6 +716,278 @@ class LiveLoopback(unittest.TestCase):
                 code = sb.main(["--url", "http://127.0.0.1:9", "--prompt-file", prompt, "--concurrency", "2",
                                 "--max-tokens", "4", "--timeout", "5"])
             self.assertEqual(code, 1)
+
+
+class HttpSecurity(unittest.TestCase):
+    def test_redirects_disabled_and_token_never_leaks(self):
+        sink_hits = []
+
+        class SinkHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                sink_hits.append((self.command, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            do_POST = do_GET
+
+        sink = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SinkHandler)
+        sink_url = f"http://127.0.0.1:{sink.server_address[1]}/stolen"
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            code = 307
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(self.code)
+                self.send_header("Location", sink_url)
+                self.end_headers()
+
+            do_POST = do_GET
+
+        redirector = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        redir_base = f"http://127.0.0.1:{redirector.server_address[1]}"
+        t1 = threading.Thread(target=sink.serve_forever, daemon=True)
+        t2 = threading.Thread(target=redirector.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            for status_code in (302, 307):
+                RedirectHandler.code = status_code
+                ev = sb.stream_request(redir_base + "/v1/completions", {"prompt": "hi"}, 5, api_key="secret-tok")
+                self.assertIsNotNone(ev["error"])
+                self.assertIn("redirect refused", ev["error"])
+                self.assertIsNone(sb.get_status(redir_base, "/api/status", timeout=5, api_key="secret-tok"))
+            self.assertEqual(sink_hits, [])
+        finally:
+            redirector.shutdown()
+            redirector.server_close()
+            sink.shutdown()
+            sink.server_close()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+
+    def test_env_proxy_ignored_for_loopback(self):
+        proxy_hits = []
+        target_auth = []
+
+        class ProxyHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                proxy_hits.append((self.command, self.path, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"via":"proxy"}')
+
+            do_POST = do_GET
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                target_auth.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+        target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        proxy_url = f"http://127.0.0.1:{proxy.server_address[1]}"
+        target_base = f"http://127.0.0.1:{target.server_address[1]}"
+        t1 = threading.Thread(target=proxy.serve_forever, daemon=True)
+        t2 = threading.Thread(target=target.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            env = {
+                "HTTP_PROXY": proxy_url,
+                "http_proxy": proxy_url,
+                "STRIX_API_KEY": "loopback-secret",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("NO_PROXY", None)
+                os.environ.pop("no_proxy", None)
+                res = sb.get_status(target_base, "/health", timeout=5)
+            self.assertEqual(res, {"ok": True})
+            self.assertEqual(target_auth, ["Bearer loopback-secret"])
+            self.assertEqual(proxy_hits, [])
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+            target.shutdown()
+            target.server_close()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+
+    def test_resolve_api_key_warns_when_dropping_env_key_for_remote(self):
+        secret = "sk-do-not-print-this-secret"
+        with mock.patch.dict(os.environ, {"STRIX_API_KEY": secret}, clear=False):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertIsNone(sb._resolve_api_key(None, url="http://10.0.0.5:8080/v1/completions"))
+            warning = err.getvalue()
+            self.assertIn("WARNING", warning)
+            self.assertIn("10.0.0.5:8080", warning)
+            self.assertNotIn(secret, warning)
+
+            # Explicit empty string suppresses env lookup silently (used by bench-web).
+            err_silent = io.StringIO()
+            with contextlib.redirect_stderr(err_silent):
+                self.assertIsNone(sb._resolve_api_key("", url="http://10.0.0.5:8080/v1/completions"))
+            self.assertEqual(err_silent.getvalue(), "")
+
+            # Explicit api_key works for remote targets without warning.
+            err_explicit = io.StringIO()
+            with contextlib.redirect_stderr(err_explicit):
+                self.assertEqual(
+                    sb._resolve_api_key("explicit-remote-key", url="http://10.0.0.5:8080/v1/completions"),
+                    "explicit-remote-key",
+                )
+            self.assertEqual(err_explicit.getvalue(), "")
+
+
+class CohortRegimeCostsEmitter(unittest.TestCase):
+    @staticmethod
+    def _report(bursts):
+        return dict(schema=sb.SCHEMA, bursts=bursts)
+
+    @staticmethod
+    def _burst(width, window_ms, emitted, *, max_tokens=128, active_lanes=None, cycles=10,
+               ids=None, failed=0):
+        return dict(
+            concurrency=width,
+            max_tokens=max_tokens,
+            steady=dict(
+                active_lanes=width if active_lanes is None else active_lanes,
+                cycles=cycles,
+                emitted=emitted,
+                window_ms=window_ms,
+                aggregate_tok_s=(emitted * 1000.0 / window_ms) if window_ms else None,
+            ),
+            client=dict(
+                failed=failed,
+                ids_sha256=[f"hash_{width}"] * width if ids is None else ids,
+            ),
+        )
+
+    def test_abba_median_and_exact_identity_gate(self):
+        # ABBA replicates: C=8 candidate wins (median 800000 ns vs 1000000 ns), C=16 tie,
+        # C=32 identity mismatch (excluded fail-closed on exact tier), C=64 partial lanes (excluded).
+        inc1 = self._report([
+            self._burst(8, 100.0, 100),      # 1_000_000 ns/tok
+            self._burst(16, 90.0, 100),      # 900_000 ns/tok
+            self._burst(32, 100.0, 100),     # 1_000_000 ns/tok
+            self._burst(64, 100.0, 100, active_lanes=32),
+        ])
+        inc2 = self._report([
+            self._burst(8, 102.0, 100),      # 1_020_000 ns/tok -> median 1_010_000
+            self._burst(16, 90.0, 100),      # 900_000 ns/tok
+            self._burst(32, 100.0, 100),
+            self._burst(64, 100.0, 100, active_lanes=32),
+        ])
+        cand1 = self._report([
+            self._burst(8, 80.0, 100),       # 800_000 ns/tok
+            self._burst(16, 90.0, 100),      # 900_000 ns/tok (tie)
+            self._burst(32, 70.0, 100, ids=["mismatch"] * 32),
+            self._burst(64, 70.0, 100, active_lanes=32),
+        ])
+        cand2 = self._report([
+            self._burst(8, 84.0, 100),       # 840_000 ns/tok -> median 820_000
+            self._burst(16, 90.0, 100),
+            self._burst(32, 70.0, 100, ids=["mismatch"] * 32),
+            self._burst(64, 70.0, 100, active_lanes=32),
+        ])
+        out = sb.emit_cohort_regime_costs(
+            [inc1, inc2], [cand1, cand2],
+            tier="exact", model="qwen4-35b-a3b", gpu_arch="gfx1151", commit="8b98c933e1",
+        )
+        self.assertEqual(out["schema"], sb.COHORT_REGIME_COSTS_SCHEMA)
+        self.assertEqual(out["tier"], "exact")
+        self.assertEqual(out["commit"], "8b98c933e1")
+        self.assertEqual(out["incumbent_arms"], 2)
+        self.assertEqual(out["candidate_arms"], 2)
+        self.assertEqual(out["costs"], "exact/8:1010000:820000,exact/16:900000:900000")
+        self.assertIn("commit=8b98c933e1", out["cpp_seed_comment"])
+        self.assertIn("gpu_arch=gfx1151", out["cpp_seed_comment"])
+        by_w = {row["width"]: row for row in out["widths"]}
+        self.assertEqual(by_w[8]["winner"], "candidate")
+        self.assertTrue(by_w[8]["admitted"])
+        self.assertEqual(by_w[16]["winner"], "incumbent")
+        self.assertTrue(by_w[16]["admitted"])
+        self.assertFalse(by_w[32]["admitted"])
+        self.assertEqual(by_w[32]["reason"], "exact_identity_different")
+        self.assertFalse(by_w[64]["admitted"])
+        self.assertEqual(by_w[64]["reason"], "missing_valid_samples")
+        self.assertEqual(
+            by_w[64]["rejections"],
+            dict(
+                incumbent=["partial_active_lanes", "partial_active_lanes"],
+                candidate=["partial_active_lanes", "partial_active_lanes"],
+            ),
+        )
+        self.assertEqual(by_w[8]["rejections"], dict(incumbent=[], candidate=[]))
+
+        # Fast tier does not require exact token-ID identity, so C=32 is admitted.
+        fast = sb.emit_cohort_regime_costs(
+            [inc1], [cand1], tier="fast", model="qwen4-35b-a3b", gpu_arch="gfx1151", commit="8b98c933e1")
+        self.assertEqual(fast["costs"], "fast/8:1000000:800000,fast/16:900000:900000,fast/32:1000000:700000")
+
+    def test_mixed_max_tokens_rejected(self):
+        inc = self._report([self._burst(8, 100.0, 100, max_tokens=128)])
+        cand = self._report([self._burst(8, 80.0, 100, max_tokens=256)])
+        with self.assertRaises(ValueError):
+            sb.emit_cohort_regime_costs([inc], [cand], tier="exact")
+
+    def test_partial_burst_rejection_refuses_width(self):
+        # One failed burst out of two replicates must fail-closed the width even when the other replicate succeeded.
+        inc1 = self._report([self._burst(8, 100.0, 100), self._burst(16, 100.0, 100)])
+        inc2 = self._report([self._burst(8, 100.0, 100), self._burst(16, 100.0, 100, failed=1)])
+        cand1 = self._report([self._burst(8, 80.0, 100), self._burst(16, 80.0, 100)])
+        cand2 = self._report([self._burst(8, 80.0, 100, failed=1), self._burst(16, 80.0, 100)])
+        out = sb.emit_cohort_regime_costs([inc1, inc2], [cand1, cand2], tier="exact", commit="deadbeef01")
+        self.assertEqual(out["costs"], "")
+        by_w = {row["width"]: row for row in out["widths"]}
+        self.assertFalse(by_w[8]["admitted"])
+        self.assertEqual(by_w[8]["reason"], "rejected_bursts")
+        self.assertEqual(by_w[8]["rejections"], dict(incumbent=[], candidate=["failed_requests"]))
+        self.assertFalse(by_w[16]["admitted"])
+        self.assertEqual(by_w[16]["reason"], "rejected_bursts")
+        self.assertEqual(by_w[16]["rejections"], dict(incumbent=["failed_requests"], candidate=[]))
+
+    def test_cli_emit_cohort_regime_costs_writes_json(self):
+        inc = self._report([self._burst(8, 100.0, 100), self._burst(64, 120.0, 100)])
+        cand = self._report([self._burst(8, 80.0, 100), self._burst(64, 90.0, 100)])
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
+            inc_path = Path(temp) / "inc.json"
+            cand_path = Path(temp) / "cand.json"
+            out_path = Path(temp) / "costs.json"
+            inc_path.write_text(json.dumps(inc), encoding="utf-8")
+            cand_path.write_text(json.dumps(cand), encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = sb.main([
+                    "--emit-cohort-regime-costs",
+                    "--tier", "turbo",
+                    "--model", "qwen4-35b-a3b",
+                    "--gpu-arch", "gfx1151",
+                    "--commit", "deadbeef01",
+                    "--incumbent", str(inc_path),
+                    "--candidate", str(cand_path),
+                    "--out", str(out_path),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn("STRIX_SERVE_COHORT_REGIME_COSTS=turbo/8:1000000:800000,turbo/64:1200000:900000", buf.getvalue())
+            saved = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["schema"], sb.COHORT_REGIME_COSTS_SCHEMA)
+            self.assertEqual(saved["costs"], "turbo/8:1000000:800000,turbo/64:1200000:900000")
 
 
 if __name__ == "__main__":

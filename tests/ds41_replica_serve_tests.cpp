@@ -2,6 +2,7 @@
 #include "../apps/cuda_ds41_replica_serve.hpp"
 #include "../apps/cuda_ds41_replica_rows.hpp"
 
+#include "strix/serve/continuous_slots.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -38,6 +39,28 @@ static std::string get(const fs::path& p) {
 }
 
 int main() {
+    {
+        const std::vector<unsigned> lengths{1, 4, 2, 1};
+        std::vector<unsigned> starts, finished;
+        unsigned tick = 0;
+        strix::serve::continuous_slots<unsigned>(2,
+            [&](unsigned, unsigned) -> std::optional<unsigned> {
+                if (starts.size() == lengths.size()) return {};
+                starts.push_back(tick);
+                return lengths[starts.size() - 1];
+            },
+            [&](auto& slots, unsigned active) {
+                CHECK(active == 2);
+                for (auto& s : slots) if (s) --*s;
+                ++tick;
+            },
+            [&](unsigned, unsigned left) {
+                if (!left) finished.push_back(tick);
+                return !left;
+            });
+        CHECK(starts == std::vector<unsigned>({0, 0, 1, 3}));
+        CHECK(finished == std::vector<unsigned>({1, 3, 4, 4}));
+    }
     CHECK(rs::eviction_error("scored", false) != nullptr);
     CHECK(std::string(rs::eviction_error("scored", false)).find("no ts_dg_set_policy") != std::string::npos);
     CHECK(rs::eviction_error("lru", false) == nullptr);

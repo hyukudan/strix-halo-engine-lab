@@ -5,6 +5,8 @@
 // result is defined by the host reference in ds41_formats.hpp, operation by operation.
 
 #include "strix/ds41_formats.hpp"
+#include "strix/moe/hip_routed_views.hpp"
+#include "strix/tier/route_directory.hpp"
 
 namespace strix::dist { struct ProducerStage; struct ConsumerStage; }
 
@@ -12,6 +14,16 @@ namespace strix::dist { struct ProducerStage; struct ConsumerStage; }
 #include <cstdint>
 
 namespace strix::ds41 {
+
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+void enqueue_route_probe(ResidentRoutesView view, unsigned width, const unsigned* ids, unsigned routes,
+                         const unsigned* counts, unsigned* exported, int* slots,
+                         tier::BailoutMailbox* mailbox, bool refresh, void* stream);
+// With ids, also write the all-hit flag at ready[count] (one block, <=512 ids and experts).
+void enqueue_resident_snapshot(ResidentRoutesView view, std::uint32_t count, std::uint8_t* ready, void* stream,
+                               const unsigned* ids = nullptr, unsigned routes = 0);
+#endif
+
 
 inline constexpr std::uint32_t product_max_rows = 8;
 // The most rows one route entry (one expert of a step) holds, and the most rows of one router / route-builder view:
@@ -84,62 +96,11 @@ struct ProductView {
 };
 void enqueue_product(WeightFormat format, const ProductView& view, void* stream);
 
-// Window routes in device memory (WindowRoutes): expert slot j = blockIdx.y owns entries
-// begins[j] .. begins[j + 1]; entry i reads activation row inputs[i] and writes output row outputs[i].
-// max_rows bounds the entries of any expert (1..16), or with device routes the entries staged at a time.
-struct RoutesView {
-    const std::uint32_t* experts = nullptr;
-    const std::uint32_t* begins = nullptr;
-    const std::uint32_t* inputs = nullptr;
-    const std::uint32_t* outputs = nullptr;
-    std::uint32_t expert_count = 0;
-    std::uint32_t max_rows = 0;
-    // Routes built on the device: counts[0] is the expert count (expert_count is then an upper bound
-    // used for the launch, max_rows the entries staged at a time; experts with more are done in parts).
-    const std::uint32_t* counts = nullptr;
-};
-// out[outputs[i] * outputs_per_row + o] = row o of expert experts[j] times activation row inputs[i]
-// (the declared product), e.g. the down projection writing every (row, slot)'s unweighted vector.
-struct RoutesProductView {
-    const void* weights = nullptr;
-    std::uint64_t expert_stride_bytes = 0;
-    std::uint64_t row_bytes = 0;
-    std::uint32_t width = 0;
-    std::uint32_t outputs = 0;
-    RoutesView routes;
-    const std::int8_t* codes = nullptr;
-    const float* deltas = nullptr;
-    float* out = nullptr;
-    std::uint32_t table[4] = {0, 0, 0, 0};  // WeightFormat::cb4: the 16-entry int8 table
-};
-void enqueue_routes_product(WeightFormat format, const RoutesProductView& view, void* stream);
 // The routed Q2_K down over a part of the K dimension (expert tensor parallelism, ds41_expert_tp.hpp): the same kernel and
 // per-lane order as enqueue_routes_product, width any multiple of 32 (groups of the stored row in order) and row_bytes
 // the whole Q2_K blocks that hold them. half_tail: the row is width / 256 whole blocks then a packed half block of 44 bytes
 // (scales 8, codes 32, d, dmin) holding the last 4 groups (width % 256 == 128); the same group values and order.
 void enqueue_routes_product_groups(WeightFormat format, const RoutesProductView& view, void* stream, bool half_tail = false);
-// Fused gate/up (IQ2_XXS or MXFP4) with the clamped SwiGLU and A8 quantization of every (row, slot):
-// act_codes[slot * inter], act_deltas/act_sums[slot * inter / 32]; gate_out/up_out (optional, both
-// or neither) receive the FP32 gate and up products.
-struct GateUpView {
-    const void* gate = nullptr;
-    const void* up = nullptr;
-    std::uint64_t expert_stride_bytes = 0;
-    std::uint64_t row_bytes = 0;
-    std::uint32_t hidden = 0;
-    std::uint32_t inter = 0;
-    RoutesView routes;
-    const std::int8_t* codes = nullptr;
-    const float* deltas = nullptr;
-    float limit = 10.0F;
-    float* gate_out = nullptr;
-    float* up_out = nullptr;
-    std::int8_t* act_codes = nullptr;
-    float* act_deltas = nullptr;
-    std::int32_t* act_sums = nullptr;
-    std::uint32_t table[4] = {0, 0, 0, 0};  // WeightFormat::cb4: the 16-entry int8 table
-};
-void enqueue_gate_up(WeightFormat format, const GateUpView& view, void* stream);
 // y[row] = (shared + low) + high over the row's slots in `order` (ascending expert id), the first
 // low_counts[row] of them being the low half (ds41_moe.hpp).
 struct CombineView {
@@ -208,6 +169,9 @@ struct HalfSumView {
     float* out = nullptr;
 };
 void enqueue_half_sum(const HalfSumView& view, void* stream);
+// out[row] = the half sum + addend[row] (rows x hidden, same row indexing as out) in one launch: the bits of
+// enqueue_half_sum followed by an elementwise in-place add of addend (one fp32 rounding of sum + addend).
+void enqueue_half_sum_add(const HalfSumView& view, const float* addend, void* stream);
 // out = (shared + low) + high elementwise: the combine from the two half sums.
 void enqueue_canonical_sum(const float* shared, const float* low, const float* high, std::size_t count, float* out, void* stream);
 // Ready forms of the MoE half-sum exchange (STRIX_DS41_MOE_READY=1, staged_ready.hpp lean releases): the half sum

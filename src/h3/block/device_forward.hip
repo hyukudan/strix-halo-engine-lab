@@ -201,8 +201,20 @@ void GemmDeviceLinear::prepare(const std::shared_ptr<const BlockWeights>& b) {
     // Fused policy per block: the epilogue needs int8_convrot fc1 rows in swiglu order. Packed (W4A8) and dense BF16
     // fc1 keep checkpoint order and run fc1 + K5 here, so run() still returns SwiGLU(fc1) (same bits either way).
     if (fuse_fc1(b->fc1, fused_)) {
-        const gemm::SwiGLUWeights p = gemm::permute_fc1_for_swiglu(b->fc1.w.data(), b->fc1.ws.data(), b->fc1.n, b->fc1.k);
-        impl_->up(d.fc1, p.codes.data(), p.scales.data(), b->fc1.n, b->fc1.k);
+        if (b->fc1.operand == gemm::Operand::w4a8) {
+            const auto p = gemm::permute_w4a8_fc1_for_swiglu(b->fc1.w.data(), b->fc1.ws.data(), b->fc1.packed, b->fc1.n, b->fc1.k);
+            QLinear pq;
+            pq.n = b->fc1.n;
+            pq.k = b->fc1.k;
+            pq.operand = gemm::Operand::w4a8;
+            pq.w = p.codes;
+            pq.ws = p.scales;
+            pq.packed = p.packed;
+            impl_->up(d.fc1, pq);
+        } else {
+            const gemm::SwiGLUWeights p = gemm::permute_fc1_for_swiglu(b->fc1.w.data(), b->fc1.ws.data(), b->fc1.n, b->fc1.k);
+            impl_->up(d.fc1, p.codes.data(), p.scales.data(), b->fc1.n, b->fc1.k);
+        }
         d.fc1_fused = true;
     } else {
         impl_->up(d.fc1, b->fc1);
@@ -261,6 +273,13 @@ void FlashDeviceAttention::run(const std::uint16_t* d_q, const std::uint16_t* d_
     std::uint32_t rows, std::uint32_t keys, bool split, std::uint16_t* d_out, void* stream) {
     const std::vector<std::uint32_t> cuts = key_cuts(keys, split);
     const std::uint32_t nb = static_cast<std::uint32_t>(cuts.size() - 1);
+    if (nb == 1U) {
+        const attn::Queries q{d_q, kHeadDim, kInner, rows, kHeads, kHeadDim};
+        const attn::KeyBlock kb{d_k, d_vt, kHeadDim, kInner, kHeadDim * vt_pitch, vt_pitch, keys};
+        const attn::Output out{d_out, nullptr, kInner, bound_counter(stream)};
+        attn::launch_fused_single(q, kb, out, stream);
+        return;
+    }
     impl_->scratch.alloc(attn::attention_scratch_floats(rows, kHeads, kHeadDim, nb) * 4U);
     attn::AttentionCall c;
     c.q = d_q;
@@ -309,6 +328,7 @@ struct DeviceForward::Impl {
     double attn_score_limit = kAttnScoreLimit;
     // per-forward work buffers (grown on demand, reused across forwards)
     DevBuf w_x, w_h, w_o, w_qkv, w_q, w_k, w_vt, w_ao, w_sw, w_f1, w_ada, w_mod[6], w_vrows, w_arows, w_vdst, w_adst, w_temb, w_mrow;
+    DevBuf w_fada, w_f, w_rows, w_vbw, w_vbb, w_abw, w_abb;  // hoisted final-layer & PDD bank buffers (no per-step hipMalloc/hipFree)
     std::uint64_t vt_bytes_zeroed = 0;
     DevBuf w_nmax;  // [blocks][112] per-head max ||q||^2 / ||k||^2 (float bits), the attention contract check
     // rope table per layout (positions are fixed for a sampling run)
@@ -431,7 +451,7 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
     up_into(I.w_adst, adst.data(), adst.size() * 4);
     DevBuf &d_vrows = I.w_vrows, &d_arows = I.w_arows, &d_vdst = I.w_vdst, &d_adst = I.w_adst;
     const double host_embed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tprep).count();
-    hip_check(hipStreamSynchronize(s), "sync");
+    if (taps) hip_check(hipStreamSynchronize(s), "sync");
     const auto tproj = std::chrono::steady_clock::now();
     gpu::launch_patch_proj(d_vrows.as<float>(), static_cast<std::uint32_t>(vdst.size()), kVideoPatch, I.vproj_w.as<float>(),
         I.vproj_b.as<float>(), d_vdst.as<std::int32_t>(), d_x.as<std::uint16_t>(), sv);
@@ -444,7 +464,7 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
             hip_check(hipMemcpyAsync(d_x.as<std::uint16_t>() + static_cast<std::size_t>(seg.start) * kHidden, in.text.data(), n * 2,
                           hipMemcpyHostToDevice, s), "text");
         }
-    hip_check(hipStreamSynchronize(s), "sync");
+    if (taps) hip_check(hipStreamSynchronize(s), "sync");
     const double proj_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tproj).count();
     const auto ttab = std::chrono::steady_clock::now();
     if (taps && taps->h_in) *taps->h_in = download<std::uint16_t>(d_x.as<void>(), SH, s);
@@ -501,7 +521,7 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
     std::uint16_t* h = I.w_h.as<std::uint16_t>();
     std::uint16_t* o = I.w_o.as<std::uint16_t>();
     const std::uint32_t* mr = d_mrow.as<std::uint32_t>();
-    hip_check(hipStreamSynchronize(s), "sync");
+    if (taps) hip_check(hipStreamSynchronize(s), "sync");
     if (taps) {
         taps->embed_proj_ms = proj_ms;
         taps->host_prep_ms = host_embed_ms + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ttab).count();
@@ -546,7 +566,7 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
             d_rc.as<std::uint16_t>(), d_rs.as<std::uint16_t>(), kNormEps, d_q.as<std::uint16_t>(), d_k.as<std::uint16_t>(), sv,
             I.w_nmax.as<std::uint32_t>() + static_cast<std::size_t>(i) * 2U * kHeads);
         gpu::launch_transpose_v(d_qkv.as<std::uint16_t>(), S, d_vt.as<std::uint16_t>(), vtp, sv);
-        datt.run(d_q.as<std::uint16_t>(), d_k.as<std::uint16_t>(), d_vt.as<std::uint16_t>(), vtp, S, S, true, d_ao.as<std::uint16_t>(), sv);
+        datt.run(d_q.as<std::uint16_t>(), d_k.as<std::uint16_t>(), d_vt.as<std::uint16_t>(), vtp, S, S, sparse != nullptr, d_ao.as<std::uint16_t>(), sv);
         lin.run(i, LinearKind::out, d_ao.as<std::uint16_t>(), S, o, sv);
         if (turbo) turbo->device().apply(lv::Site::kOut, i, d_ao.as<std::uint16_t>(), kInner, S, o, kHidden, s);
         gpu::launch_gate_residual(x, o, mr, mod_ptr[2], S, kHidden, sv);
@@ -599,7 +619,6 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
     }
     if (I.acc.fbc && fbc_action == fbcv::Action::kFullCommit) I.fbc->commit(x, S, s);
     if (sparse && !(I.acc.fbc && fbc_action == fbcv::Action::kReuse)) sparse->end_forward(sv);  // throws on LUT contract violations
-    hip_check(hipStreamSynchronize(s), "sync");
     const std::uint64_t fl = lin.flush_count(sv);
     if (taps) taps->flushed_groups = fl;
     if (fl && I.strict_flush) throw std::runtime_error("device forward: " + std::to_string(fl) + " flushed rotation groups");
@@ -632,14 +651,14 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
     const auto tfin = std::chrono::steady_clock::now();
     F32Linear vbank, abank;
     const bool bank = select_heads(g, p, pdd, vbank, abank);
-    DevBuf d_vbw, d_vbb, d_abw, d_abb;
     if (bank) {
-        d_vbw = upload(vbank.w, s);
-        d_vbb = upload(vbank.b, s);
-        d_abw = upload(abank.w, s);
-        d_abb = upload(abank.b, s);
+        up_into(I.w_vbw, vbank.w.data(), vbank.w.size() * 4);
+        up_into(I.w_vbb, vbank.b.data(), vbank.b.size() * 4);
+        up_into(I.w_abw, abank.w.data(), abank.w.size() * 4);
+        up_into(I.w_abb, abank.b.data(), abank.b.size() * 4);
     }
-    DevBuf d_fada(static_cast<std::size_t>(nt) * 2U * kHidden * 4U);
+    I.w_fada.alloc(static_cast<std::size_t>(nt) * 2U * kHidden * 4U);
+    DevBuf& d_fada = I.w_fada;
     gpu::launch_linear_f64(d_temb.as<float>(), g.basis, nt, I.final_ada_w.as<float>(), I.final_ada_b.as<float>(), 2U * kHidden, g.basis,
         d_fada.as<float>(), sv);
     if (turbo && turbo->has_adaln()) launch_add_f32(d_fada.as<float>(), I.w_fdelta.as<float>(), static_cast<std::uint64_t>(nt) * 2U * kHidden, s);
@@ -647,14 +666,16 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
     auto head = [&](SegKind kind, std::uint32_t trow, const DevBuf& w, const DevBuf& bb, std::uint32_t nout, std::vector<float>& out) {
         const Segment& seg = L.find(kind);
         const std::uint32_t m = seg.stop - seg.start;
-        DevBuf d_f(static_cast<std::size_t>(m) * kHidden * 4U), d_rows(static_cast<std::size_t>(m) * nout * 4U);
+        I.w_f.alloc(static_cast<std::size_t>(m) * kHidden * 4U);
+        I.w_rows.alloc(static_cast<std::size_t>(m) * nout * 4U);
+        DevBuf &d_f = I.w_f, &d_rows = I.w_rows;
         const float* sh = d_fada.as<float>() + static_cast<std::size_t>(trow) * 2U * kHidden;
         gpu::launch_final_mod(x, seg.start, m, I.final_norm.as<std::uint16_t>(), sh, sh + kHidden, kNormEps, d_f.as<float>(), sv);
         gpu::launch_linear_f64(d_f.as<float>(), kHidden, m, w.as<float>(), bb.as<float>(), nout, kHidden, d_rows.as<float>(), sv);
         out = download<float>(d_rows.as<void>(), static_cast<std::size_t>(m) * nout, s);
     };
-    head(SegKind::video, p.video_t_row, bank ? d_vbw : I.vout_w, bank ? d_vbb : I.vout_b, kVideoPatch, fr.video);
-    if (g.audio_enabled) head(SegKind::audio, p.audio_t_row, bank ? d_abw : I.aout_w, bank ? d_abb : I.aout_b, kAudioDim, fr.audio);
+    head(SegKind::video, p.video_t_row, bank ? I.w_vbw : I.vout_w, bank ? I.w_vbb : I.vout_b, kVideoPatch, fr.video);
+    if (g.audio_enabled) head(SegKind::audio, p.audio_t_row, bank ? I.w_abw : I.aout_w, bank ? I.w_abb : I.aout_b, kAudioDim, fr.audio);
     StreamOutputs so;
     const std::vector<float> v = unpatchify_video(fr.video.data(), L.latent_t, L.latent_h, L.latent_w);
     const std::vector<float> a = unpack_audio(fr.audio.data(), L.audio_t);
@@ -697,20 +718,20 @@ std::vector<std::uint16_t> DeviceForward::refine_text(const std::uint16_t* text,
     };
     for (const RefinerDev& b : I.refiner) {
         gpu::launch_rmsnorm_mod(x, b.norm1.as<std::uint16_t>(), nullptr, nullptr, nullptr, L, kHidden, kNormEps, h, sv);
-        gpu::launch_bf16_linear(h, L, b.qkv.as<std::uint16_t>(), nullptr, 3U * kInner, kHidden, d_qkv.as<std::uint16_t>(), sv);
+        core::bf16_wmma_rows::dense_bf16(h, b.qkv.as<std::uint16_t>(), L, 3U * kInner, kHidden, d_qkv.as<std::uint16_t>(), sv);
         branch(lv::Site::kRefQkv, h, kHidden, d_qkv.as<std::uint16_t>(), 3U * kInner);
         gpu::launch_qk_norm_rope(d_qkv.as<std::uint16_t>(), L, b.q_norm.as<std::uint16_t>(), b.k_norm.as<std::uint16_t>(), nullptr, nullptr,
             kNormEps, d_q.as<std::uint16_t>(), d_k.as<std::uint16_t>(), sv, d_nmax.as<std::uint32_t>() + 2U * kHeads * rb++);
         gpu::launch_transpose_v(d_qkv.as<std::uint16_t>(), L, d_vt.as<std::uint16_t>(), vtp, sv);
         att.run(d_q.as<std::uint16_t>(), d_k.as<std::uint16_t>(), d_vt.as<std::uint16_t>(), vtp, L, L, false, d_ao.as<std::uint16_t>(), sv);
-        gpu::launch_bf16_linear(d_ao.as<std::uint16_t>(), L, b.out.as<std::uint16_t>(), nullptr, kHidden, kInner, o, sv);
+        core::bf16_wmma_rows::dense_bf16(d_ao.as<std::uint16_t>(), b.out.as<std::uint16_t>(), L, kHidden, kInner, o, sv);
         branch(lv::Site::kRefOut, d_ao.as<std::uint16_t>(), kInner, o, kHidden);
         gpu::launch_add_residual(x, o, LH, sv);
         gpu::launch_rmsnorm_mod(x, b.norm2.as<std::uint16_t>(), nullptr, nullptr, nullptr, L, kHidden, kNormEps, h, sv);
-        gpu::launch_bf16_linear(h, L, b.fc1.as<std::uint16_t>(), nullptr, 2U * kFfn, kHidden, d_f1.as<std::uint16_t>(), sv);
+        core::bf16_wmma_rows::dense_bf16(h, b.fc1.as<std::uint16_t>(), L, 2U * kFfn, kHidden, d_f1.as<std::uint16_t>(), sv);
         branch(lv::Site::kRefFc1, h, kHidden, d_f1.as<std::uint16_t>(), 2U * kFfn);
         gpu::launch_swiglu(d_f1.as<std::uint16_t>(), L, kFfn, I.silu.as<std::uint16_t>(), d_sw.as<std::uint16_t>(), sv);
-        gpu::launch_bf16_linear(d_sw.as<std::uint16_t>(), L, b.fc2.as<std::uint16_t>(), nullptr, kHidden, kFfn, o, sv);
+        core::bf16_wmma_rows::dense_bf16(d_sw.as<std::uint16_t>(), b.fc2.as<std::uint16_t>(), L, kHidden, kFfn, o, sv);
         branch(lv::Site::kRefFc2, d_sw.as<std::uint16_t>(), kFfn, o, kHidden);
         gpu::launch_add_residual(x, o, LH, sv);
         ++ri;

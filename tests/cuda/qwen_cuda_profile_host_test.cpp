@@ -83,6 +83,8 @@ std::set<std::string> diff(const qp::Config& a, const qp::Config& b) {
     ne("forms.ple_a8", a.forms.ple_a8 != b.forms.ple_a8);
     ne("expert_wide_tile", a.expert_wide_tile != b.expert_wide_tile);
     ne("expert_wide_min_rows", a.expert_wide_min_rows != b.expert_wide_min_rows);
+    ne("recurrent_state", a.recurrent_state != b.recurrent_state);
+    ne("recurrent_state_cadence", a.recurrent_state_cadence != b.recurrent_state_cadence);
     return d;
 }
 // serve vs cli: the same request. Fails on a Resolution, contract or Config difference that is not named.
@@ -93,19 +95,31 @@ void same_request(const std::string& label, const Args& a, const Env& env = {}) 
     check(serve.contract == cli.contract && serve.contract == service.contract, label + ": contract differs");
     check(serve.resolution.notices() == cli.resolution.notices(), label + ": notices differ");
     check(diff(service.config, cli.config).empty(), label + ": prefill-service vs cli engine values differ");
-    std::set<std::string> named;
+    std::set<std::string> named, export_named;
     for (const auto& d : serve.differences) {
         named.insert(d.name);
         check(!d.reason.empty() && !d.value.empty(), label + ": difference " + d.name + " has no reason/value");
     }
+    for (const auto& d : cli.differences) {
+        export_named.insert(d.name);
+        check(!d.reason.empty() && !d.value.empty(), label + ": cli difference " + d.name + " has no reason/value");
+    }
+    check(cli.differences.size() == service.differences.size(), label + ": cli and service record the same differences");
     for (const auto& name : diff(serve.config, cli.config))
-        check(named.count(name) == 1, label + ": unexplained serve/cli difference in " + name);
+        check(named.count(name) + export_named.count(name) == 1, label + ": unexplained serve/cli difference in " + name);
     check(named == std::set<std::string>({"decode", "export_state", "release_by_layer", "block_schedule"}),
           label + ": serve differences are the three role levers and the flat block schedule");
     check(serve.config.block_schedule == std::vector<std::uint32_t>({8192}) &&
           cli.config.block_schedule == std::vector<std::uint32_t>({1024, 2048, 4096, 8192}) && cli.config.block_schedule == service.config.block_schedule,
           label + ": serve runs flat blocks of the schedule maximum, the hand-off entries keep the ramp");
-    check(cli.differences.empty() && service.differences.empty(), label + ": cli/service name no differences when --model is given");
+    const bool rstate_declined = serve.config.recurrent_state != cli.config.recurrent_state;
+    if (rstate_declined) {
+        check(export_named.count("recurrent_state") == 1 && cli.config.recurrent_state == strix::RecurrentStateType::f32 &&
+                  service.config.recurrent_state == strix::RecurrentStateType::f32,
+              label + ": export entries decline automatic bf16 promotion and name recurrent_state");
+    } else {
+        check(cli.differences.empty() && service.differences.empty(), label + ": cli/service name no differences when --model is given");
+    }
     check(serve.config.decode && !serve.config.export_state && !serve.config.release_by_layer, label + ": serve role values");
     check(!cli.config.decode && cli.config.export_state && cli.config.release_by_layer, label + ": cli keeps the Config defaults");
 }
@@ -532,8 +546,9 @@ void turbo_binding() {
               serve.contract.find("gsq-iq-i8mma-turbo-cuda-v1") != std::string::npos,
           "turbo: TURBO expert arithmetic in both entries");
     check(qo::numerical_identity(serve.config).hash != qo::numerical_identity(plain.config).hash, "turbo: own numerical identity");
-    check(diff(serve.config, cli.config) == std::set<std::string>({"decode", "export_state", "release_by_layer"}),
-          "turbo: same values in both entries");
+    check(diff(serve.config, cli.config) == std::set<std::string>({"decode", "export_state", "release_by_layer",
+                                                                    "recurrent_state", "recurrent_state_cadence"}),
+          "turbo: serve and export-CLI differ only in role levers and declined bf16+window recurrent state");
     check(!plain.config.turbo_onfly_nvfp4 && plain.config.turbo_namespace.empty() &&
               qo::effective_config_json(plain).find("turbo_weights") == std::string::npos &&
               qo::effective_config_json(serve).find("\"turbo_weights\"") != std::string::npos,
@@ -584,9 +599,13 @@ void turbo_binding() {
               "turbo contract and effective config carry the per-regime expert rule: " + r.contract);
     }
     const auto tserve = qo::resolve(treq, qo::Entry::serve), tcli = qo::resolve(treq, qo::Entry::cli);
+    auto treq_resident = treq;
+    treq_resident.engine.export_state = false;
+    const auto tcli_resident = qo::resolve(treq_resident, qo::Entry::cli);
     check(tserve.contract == tcli.contract && tserve.choice == tcli.choice &&
-              qo::numerical_identity(tserve.config).hash == qo::numerical_identity(tcli.config).hash,
-          "turbo bundle: serve == CLI contract, choice and numerical identity");
+              qo::numerical_identity(tserve.config).hash == qo::numerical_identity(tcli_resident.config).hash &&
+              qo::numerical_identity(tserve.config).hash != qo::numerical_identity(tcli.config).hash,
+          "turbo bundle: serve == resident CLI numerical identity; export CLI declines bf16+window to f32+row");
     const auto outside = [&](const Args& extra, const std::string& why) {
         Args args{"--profile", "turbo"};
         args.insert(args.end(), extra.begin(), extra.end());
@@ -609,6 +628,42 @@ void turbo_binding() {
     check(qo::turbo_bundle(fast).id.empty() && qo::effective_config_json(fast).find("turbo_bundle") == std::string::npos &&
               qo::effective_config_json(plain).find("turbo_bundle") == std::string::npos,
           "FAST and exact never print the TURBO bundle");
+    // Turbo identity separation (P1 #5): turbo_namespace and turbo_onfly_nvfp4 enter contract, numerical_identity and
+    // handoff_numerical_id_config when turbo is on, so incumbent-expert turbo (e.g. Q4_K) never collides with fast,
+    // exact, or onfly NVFP4.
+    const auto t_native = qo::resolve(parse(with_paths({"--profile", "turbo"}), none), qo::Entry::serve);
+    const auto t_onfly = qo::resolve(parse(with_paths({"--profile", "turbo", "--turbo-weights", "onfly"}), none), qo::Entry::serve);
+    check(t_native.contract.find(";turbo=" + t_native.config.turbo_namespace + ";turbo_onfly_nvfp4=0") != std::string::npos &&
+              t_onfly.contract.find(";turbo=" + t_onfly.config.turbo_namespace + ";turbo_onfly_nvfp4=1") != std::string::npos &&
+              fast.contract.find(";turbo=") == std::string::npos && plain.contract.find(";turbo=") == std::string::npos,
+          "turbo identity fields appear in contract only under turbo");
+    check(qo::config_arithmetic_contract(t_native.config) == t_native.contract &&
+              qo::config_arithmetic_contract(t_onfly.config) == t_onfly.contract,
+          "config_arithmetic_contract matches turbo contract");
+    check(qo::numerical_identity(t_native.config).hash != qo::numerical_identity(t_onfly.config).hash &&
+              qo::handoff_numerical_id_config("base", t_native.config) != qo::handoff_numerical_id_config("base", t_onfly.config),
+          "turbo native and onfly have distinct numerical and handoff ids");
+    {
+        auto q4k_turbo_native = t_native.config;
+        q4k_turbo_native.expert_arithmetic = strix::qwen_packs::ExpertArithmetic::incumbent;
+        q4k_turbo_native.expert_narrow.reset();
+        auto q4k_turbo_onfly = t_onfly.config;
+        q4k_turbo_onfly.expert_arithmetic = strix::qwen_packs::ExpertArithmetic::incumbent;
+        q4k_turbo_onfly.expert_narrow.reset();
+        auto q4k_turbo_no_mma = q4k_turbo_native;
+        q4k_turbo_no_mma.forms.hc_mma = false;
+        q4k_turbo_no_mma.forms.qsa_mma = false;
+        const auto fast_inc = one({"--profile", "fast", "--expert-fast", "off"}, qo::Entry::serve);
+        check(qo::numerical_identity(q4k_turbo_native).hash != qo::numerical_identity(fast_inc.config).hash &&
+                  qo::handoff_numerical_id_config("base", q4k_turbo_native) != qo::handoff_numerical_id_config("base", fast_inc.config),
+              "Q4_K turbo native != fast --expert-fast off");
+        check(qo::numerical_identity(q4k_turbo_native).hash != qo::numerical_identity(q4k_turbo_onfly).hash &&
+                  qo::handoff_numerical_id_config("base", q4k_turbo_native) != qo::handoff_numerical_id_config("base", q4k_turbo_onfly),
+              "Q4_K turbo native != Q4_K turbo onfly");
+        check(qo::numerical_identity(q4k_turbo_no_mma).hash != qo::numerical_identity(plain.config).hash &&
+                  qo::handoff_numerical_id_config("base", q4k_turbo_no_mma) != qo::handoff_numerical_id_config("base", plain.config),
+              "Q4_K turbo --hc-mma off --qsa-mma off != exact");
+    }
 }
 
 // TURBO = FAST + int8 experts in their regime only: the expert arithmetic of every MoE call under TURBO is FAST's outside
@@ -842,6 +897,7 @@ void fp32_residual_binding() {
 }
 
 int main(int argc, char** argv) {
+    try {
     fp32_residual_binding();
     if (argc == 2) {
         qo::Request r;
@@ -873,7 +929,6 @@ int main(int argc, char** argv) {
     fp32_residual_binding();
     drafter_opt_out();
     qwen4_drafter_required();
-    try {
         const Args expert={"--expert-arithmetic","gsq-iq3s-a8-dot4-cuda-v1"};
         same_request("explicit GSQ arithmetic",expert);
         const auto native=one({},qo::Entry::cli);
@@ -956,6 +1011,135 @@ int main(int argc, char** argv) {
         effective_config();
         route_governors();
         snapshot_forms();
+        {   // P1-2: Tier-aware recurrent state policy wiring (EXACT stays f32+row; FAST -> bf16+row; TURBO -> bf16+window;
+            // explicit STRIX_RECURRENT_STATE=f32 rollback works; disallowed tiers/cadences fail closed).
+            const auto exact_r = one({"--profile", "exact"}, qo::Entry::serve);
+            const auto quality_r = one({"--profile", "quality"}, qo::Entry::serve);
+            const auto fast_r = one({"--profile", "fast"}, qo::Entry::serve);
+            const auto turbo_r = one({"--profile", "turbo"}, qo::Entry::serve);
+            check(exact_r.config.recurrent_state == strix::RecurrentStateType::f32 &&
+                      exact_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::row &&
+                      exact_r.config.recurrent_state_resolved,
+                  "EXACT stays f32 + row");
+            check(quality_r.config.recurrent_state == strix::RecurrentStateType::f32 &&
+                      quality_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+                  "quality stays f32 + row");
+            check(fast_r.config.recurrent_state == strix::RecurrentStateType::bf16 &&
+                      fast_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+                  "FAST promotes recurrent state to bf16 + row");
+            check(turbo_r.config.recurrent_state == strix::RecurrentStateType::bf16 &&
+                      turbo_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::window,
+                  "TURBO promotes recurrent state to bf16 + window");
+            const auto fast_f32 = one({"--profile", "fast"}, qo::Entry::serve, Env{{"STRIX_RECURRENT_STATE", "f32"}});
+            const auto turbo_f32 = one({"--profile", "turbo"}, qo::Entry::serve, Env{{"STRIX_RECURRENT_STATE", "f32"}});
+            const auto turbo_row = one({"--profile", "turbo"}, qo::Entry::serve, Env{{"STRIX_RECURRENT_STATE_ACCUM", "row"}});
+            const auto fast_base = one({"--profile", "fast"}, qo::Entry::serve, Env{{"STRIX_BASELINE", "1"}});
+            check(fast_f32.config.recurrent_state == strix::RecurrentStateType::f32 &&
+                      fast_f32.config.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+                  "FAST rollback via STRIX_RECURRENT_STATE=f32");
+            check(turbo_f32.config.recurrent_state == strix::RecurrentStateType::f32 &&
+                      turbo_f32.config.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+                  "TURBO rollback via STRIX_RECURRENT_STATE=f32");
+            check(turbo_row.config.recurrent_state == strix::RecurrentStateType::bf16 &&
+                      turbo_row.config.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+                  "TURBO explicit row cadence override");
+            check(fast_base.config.recurrent_state == strix::RecurrentStateType::f32 &&
+                      fast_base.config.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+                  "STRIX_BASELINE=1 keeps f32 + row in FAST");
+            check(refuses({"--profile", "exact"}, Env{{"STRIX_RECURRENT_STATE", "bf16"}}, qo::Entry::serve),
+                  "EXACT refuses STRIX_RECURRENT_STATE=bf16");
+            check(refuses({"--profile", "fast"}, Env{{"STRIX_RECURRENT_STATE_ACCUM", "window"}}, qo::Entry::serve),
+                  "FAST refuses STRIX_RECURRENT_STATE_ACCUM=window");
+            check(qo::numerical_identity(fast_r.config).hash != qo::numerical_identity(fast_f32.config).hash &&
+                      qo::numerical_identity(turbo_r.config).hash != qo::numerical_identity(turbo_row.config).hash &&
+                      qo::handoff_numerical_id_config("base", fast_r.config) != qo::handoff_numerical_id_config("base", fast_f32.config),
+                  "bf16/window recurrent state separates numerical and handoff identities from f32/row");
+            const auto fast_json = strix::serve::parse_json(qo::effective_config_json(fast_r));
+            const auto turbo_json = strix::serve::parse_json(qo::effective_config_json(turbo_r));
+            const auto exact_json = strix::serve::parse_json(qo::effective_config_json(exact_r));
+            check(exact_json.find("gdn_recurrent_state")->as_string() == "f32" &&
+                      fast_json.find("gdn_recurrent_state")->as_string() == "bf16" &&
+                      fast_json.find("gdn_recurrent_state_cadence")->as_string() == "row" &&
+                      turbo_json.find("gdn_recurrent_state")->as_string() == "bf16" &&
+                      turbo_json.find("gdn_recurrent_state_cadence")->as_string() == "window",
+                  "effective_config_json reports tier-resolved gdn_recurrent_state and cadence");
+            const auto dir = fs::temp_directory_path() / "strix_qwen_cuda_rstate_identity_test";
+            fs::create_directories(dir / "tables");
+            { std::ofstream(dir / "tables" / "a.bin") << "x"; std::ofstream(dir / "rope.bin") << "y"; std::ofstream(dir / "m.gguf") << "z"; }
+            qp::Config pc;
+            pc.model_gguf = (dir / "m.gguf").string();
+            pc.tables_dir = (dir / "tables").string();
+            pc.rope_table = (dir / "rope.bin").string();
+            const auto pf_f32 = px::canonical_identity(px::identity_fields(pc, 1024));
+            pc.recurrent_state = strix::RecurrentStateType::bf16;
+            pc.recurrent_state_cadence = strix::RecurrentStateCadence::row;
+            const auto pf_bf16_row = px::canonical_identity(px::identity_fields(pc, 1024));
+            pc.recurrent_state_cadence = strix::RecurrentStateCadence::window;
+            const auto pf_bf16_win = px::canonical_identity(px::identity_fields(pc, 1024));
+            check(pf_f32 != pf_bf16_row && pf_bf16_row != pf_bf16_win && pf_f32 != pf_bf16_win,
+                  "prefix cache identity distinguishes f32, bf16+row, and bf16+window");
+            fs::remove_all(dir);
+        }
+        {   // P1-6: CUDA serve execution_identity folds handoff_numerical_id_config + bit-changing levers and uses content-based weights ID.
+            namespace fs = std::filesystem;
+            const Env no_bf16_route{{"STRIX_QPF2K_MOE_ROUTE_BF16", "0"}};
+            const auto exact = one({"--profile", "exact"}, qo::Entry::serve, no_bf16_route);
+            const auto fast_a = one({"--profile", "fast", "--allow-pending", "--hc-mma", "on"}, qo::Entry::serve, no_bf16_route);
+            const auto fast_b = one({"--profile", "fast", "--allow-pending", "--hc-mma", "off"}, qo::Entry::serve, no_bf16_route);
+            const auto bf16_exp = one({"--profile", "exact", "--expert-arithmetic", "gsq-iq-bf16mma-cuda-v1"}, qo::Entry::serve, no_bf16_route);
+            auto kv_fp16 = exact.config;
+            kv_fp16.qsa_kv_fp16 = true;
+            auto res_f32 = exact.config;
+            res_f32.decode_f32_residual = true;
+            auto diag_mtp = exact.config;
+            diag_mtp.diagnostic_bf16_mtp = true;
+            const auto l_exact = qo::serve_execution_levers(exact.config, "pack-a", false, false);
+            const auto l_fa = qo::serve_execution_levers(fast_a.config, "pack-a", false, false);
+            const auto l_fb = qo::serve_execution_levers(fast_b.config, "pack-a", false, false);
+            const auto l_exp = qo::serve_execution_levers(bf16_exp.config, "pack-a", false, false);
+            const auto l_kv = qo::serve_execution_levers(kv_fp16, "pack-a", false, false);
+            const auto l_res = qo::serve_execution_levers(res_f32, "pack-a", false, false);
+            const auto l_diag = qo::serve_execution_levers(diag_mtp, "pack-a", false, false);
+            const auto l_mtp = qo::serve_execution_levers(exact.config, "pack-a", true, false);
+            check(l_exact.find("slots=") == std::string::npos, "serve_execution_levers omits capacity-only slots");
+            check(l_exact.find("num=") != std::string::npos && l_exact.find("nid=") != std::string::npos,
+                  "serve_execution_levers folds handoff_numerical_id_config and numerical_identity");
+            check(l_exact != l_fa && l_fa != l_fb && l_exact != l_exp && l_fa != l_exp,
+                  "bit-changing arithmetic/form options produce distinct serve_execution_levers (even within the same tier)");
+            check(l_exact != l_kv && l_exact != l_res && l_exact != l_diag && l_exact != l_mtp,
+                  "KV fp16, decode residual, diag bf16 mtp, and mtp toggle change serve_execution_levers");
+
+            const auto tmp = fs::temp_directory_path() / "strix-qwen-cuda-weights-id-test";
+            fs::remove_all(tmp);
+            fs::create_directories(tmp / "dir_a");
+            fs::create_directories(tmp / "dir_b");
+            const auto write_bytes = [](const fs::path& p, const std::string& s) {
+                std::ofstream f(p, std::ios::binary);
+                f.write(s.data(), static_cast<std::streamsize>(s.size()));
+            };
+            const auto file_a = tmp / "dir_a" / "model.gguf";
+            const auto file_b = tmp / "dir_b" / "model.gguf";
+            write_bytes(file_a, "weights-version-A");
+            write_bytes(file_b, "weights-version-B");
+            const auto id_a = qo::content_weights_id(file_a.string());
+            const auto id_b = qo::content_weights_id(file_b.string());
+            check(id_a.size() == 64U && id_b.size() == 64U && id_a != id_b,
+                  "different GGUF files with identical filename produce distinct 64-hex content weights IDs");
+            check(qo::content_weights_id("").empty() && qo::content_weights_id((tmp / "missing.gguf").string()).empty(),
+                  "missing or empty model path returns empty content_weights_id (no filename fallback)");
+
+            const auto split1 = tmp / "dir_a" / "split-00001-of-00002.gguf";
+            const auto split2 = tmp / "dir_a" / "split-00002-of-00002.gguf";
+            write_bytes(split1, "part1-v1");
+            check(qo::content_weights_id(split1.string()).empty(), "split GGUF with missing part 2 returns empty");
+            write_bytes(split2, "part2-v1");
+            const auto sid1 = qo::content_weights_id(split1.string());
+            write_bytes(split2, "part2-v2");
+            const auto sid2 = qo::content_weights_id(split1.string());
+            check(sid1.size() == 64U && sid2.size() == 64U && sid1 != sid2,
+                  "split GGUF content_weights_id hashes all parts");
+            fs::remove_all(tmp);
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "exception: %s\n", e.what());
         return 2;

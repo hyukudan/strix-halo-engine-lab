@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/env_flags.hpp"
 #include "strix/spec/mtp/hip_mtp_device_accept.hpp"
 #include <strix/weight/family.hpp>
 
@@ -18,6 +19,7 @@
 #include "strix/qwen_onfly_i4.hpp"
 #include "strix/decode_iu4_pack.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "strix/qwen/cohort_regime_seeds.hpp"
 #include "strix/spec/mtp/mtp_depth_policy.hpp"
 #include "strix/hip_onfly_q6p.hpp"
 #include "strix/qwen_allon.hpp"
@@ -54,6 +56,7 @@
 #endif
 #include "strix/session_state_layout.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/serve/kv_virtual_json.hpp"
 #include "strix/prefill_piece_plan.hpp"
 #include <fstream>
 #include <iterator>
@@ -69,6 +72,9 @@ struct RequestedOptions {
     bool permit_generation_defaults = true;
     bool paired_prefill = false;
     bool lockstep = false;
+    // Optional runtime HIP gcnArchName (e.g. "gfx1151:sramecc-:xnack-"). When empty (offline inspection /
+    // host tests), CohortRegimes resolution uses the compile-time target arch and marks it as assumed.
+    std::string runtime_gpu_arch{};
 };
 struct PrefillCapabilities {
     bool a8_runtime = false;
@@ -144,6 +150,7 @@ inline void validate_http_serving_memory(const Options& o,const PrefillMemory& m
 }
 struct EffectiveConfig {
     RecurrentStateType recurrent_state = RecurrentStateType::f32;
+    RecurrentStateCadence recurrent_state_cadence = RecurrentStateCadence::row;
     Options options;
     // Present only when an automatic eager prompt precedes a resident
     // lockstep decode graph. The original, validated graph ceilings live here.
@@ -177,6 +184,10 @@ struct EffectiveConfig {
     QwenRouterBf16Reservation router_bf16_reservation;
     RotaryIdentity rotary_identity;
     std::shared_ptr<const strix::weight::FamilyPlans> weight_plans{};
+    std::optional<session::KvVirtualPlan> virtual_kv{};
+    qwen::CohortRegimeResolution cohort_regimes{};
+    std::string cohort_regimes_gpu_arch{};
+    bool cohort_regimes_gpu_arch_assumed = true;
 };
 // Inspection knows resolved arithmetic, not an executed workload or its assets.
 // Native qualification callers may attach their actual compiled lineage.
@@ -232,7 +243,7 @@ inline Environment requested_prefill_environment(Get get, moe::Expansion expansi
             "STRIX_KNOWN_PREFIX_WINDOW", "STRIX_KNOWN_PREFIX_FULL_ROWS", "STRIX_KNOWN_PREFIX_EXPERT_UNION",
             "STRIX_KNOWN_WINDOW_ROUTER_ROWS", "STRIX_KNOWN_PREFIX_PREFILL_ROWS",
             "STRIX_RTX_EXPORT_STATE", "STRIX_QRTX_STEP_DUMP", "STRIX_PROMPT_BATCH_ROWS", "STRIX_PREFILL_LOGITS_DIGEST",
-            "STRIX_PREFILL_EXACT_FP16", "STRIX_QPF2K_T16K", "STRIX_QPF2K_T16K_SINGLE_PASS", "STRIX_QPF2K_CALL_COSTS", "STRIX_MODEL_COPY_ALL", "STRIX_PLE_RECLAIM_DECODE_BYTES", "STRIX_PLE_PRESTART_PROMPT", ple_paged_switch, kRecurrentStateEnv,
+            "STRIX_PREFILL_EXACT_FP16", "STRIX_QPF2K_T16K", "STRIX_QPF2K_T16K_SINGLE_PASS", "STRIX_QPF2K_CALL_COSTS", "STRIX_MODEL_COPY_ALL", "STRIX_PLE_RECLAIM_DECODE_BYTES", "STRIX_PLE_PRESTART_PROMPT", ple_paged_switch, kRecurrentStateEnv, kRecurrentStateAccumEnv,
             "STRIX_QSA_UNION_MERGE", "STRIX_QSA_SCORE_ROWS64", "STRIX_QSA_SCORE_SPLIT_LOADS", "STRIX_QSA_INDEX_BAND", "STRIX_QSA_POOL_PACKED", "STRIX_QSA_DECODE_POOL",
             "STRIX_QSA_DECODE_SELECT", "STRIX_QSA_DECODE_POOL_BF16", "STRIX_QSA_DECODE_POOL_CHECK", "STRIX_PREFILL_MOE_MERGE_VEC", "STRIX_QSA_CACHE_ONLY", "STRIX_PREFILL_FINAL_CONE", "STRIX_HOST_WAIT", "STRIX_QWEN_ROUTER_BF16", "STRIX_Q6P",
             "STRIX_QPF2K_GDN_CHUNK16", "STRIX_QPF2K_GDN_CHUNK16_MAX_ROWS", "STRIX_QPF2K_GDN_COOP_LAUNCH",
@@ -242,7 +253,7 @@ inline Environment requested_prefill_environment(Get get, moe::Expansion expansi
             "STRIX_MTP_CONTROLLER", "STRIX_MTP_DRAFT_HEAD_IU4", "STRIX_MTP_SERVE_WIDE",
             "STRIX_PREFIX_BATCH_CERT", "STRIX_BATCH_CACHE_SOLO", "STRIX_QWEN_YARN_MTP", "STRIX_QWEN_YARN_HOST_RESERVE", "STRIX_PLE_ROLLING_CAP_BYTES", "STRIX_PLE_ROLLING", "STRIX_PLE_ROLLING_POSITIONS", "STRIX_PREFIX_CACHE", "STRIX_PREFIX_CACHE_RETENTION",
             "STRIX_PREFIX_CACHE_INFLIGHT", "STRIX_PREFIX_CACHE_DISK", "STRIX_PREFIX_CACHE_DURABLE", "STRIX_PREFIX_FAIR_RECLAIM_IDLE",
-            "STRIX_SERVE_PREFILL", "STRIX_SERVE_ROUTE", "STRIX_SERVE_PREFILL_ORG", "STRIX_SERVE_T16K", "STRIX_SERVE_FP16_MTP", "STRIX_PLE_WARM", "STRIX_PLE_SERVE_RESERVE", "STRIX_PLE_REWARM", "STRIX_BATCH_PROMPT_SMALL", "STRIX_QPF2K_MOE_ROUTE_BF16",
+            "STRIX_SERVE_PREFILL", "STRIX_SERVE_ROUTE", "STRIX_SERVE_PREFILL_ORG", "STRIX_SERVE_T16K", "STRIX_SERVE_FP16_MTP", "STRIX_SERVE_COHORT_REGIMES", "STRIX_SERVE_COHORT_REGIME_COSTS", "STRIX_PLE_WARM", "STRIX_PLE_SERVE_RESERVE", "STRIX_PLE_REWARM", "STRIX_BATCH_PROMPT_SMALL", "STRIX_QPF2K_MOE_ROUTE_BF16",
             "STRIX_QPF2K_HC_RECOMPUTE_NORM", "STRIX_INTPREFILL_MOE_TUNE", "STRIX_QPF2K_MOE", "STRIX_QPF2K_MOE_SMALL", "STRIX_QPF2K_QSA_BUDGET", "STRIX_QPF2K_MOE_DIRECT_B",
             // Admission inputs of initialize_prefill_config (the shared pending admission and the union cap row).
             "STRIX_QWEN_PROFILE_ALLOW_PENDING", "STRIX_QPF2K_QSA_UNION_CAP"})
@@ -3077,8 +3088,20 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         entry.reason = h32_requested ? "H32 expert image requested" : tap_requested ? "FP32 activation calibration requested"
                                                                                     : "gate v2 pending (--allow-pending runs it)";
     }
-    require_recurrent_state_tier(model.recurrent_state,model.recurrent_state_cadence,proposed.options.product_profile.profile,
-        proposed.options.baseline || env_is(proposed.environment,"STRIX_BASELINE","1"));
+    const bool rstate_baseline = proposed.options.baseline || env_is(proposed.environment, "STRIX_BASELINE", "1");
+    const auto rstate_env_it = proposed.environment.find(kRecurrentStateEnv);
+    const auto rstate_accum_it = proposed.environment.find(kRecurrentStateAccumEnv);
+    const char* raw_rstate = rstate_env_it == proposed.environment.end()
+        ? (model.recurrent_state != RecurrentStateType::f32 ? recurrent_state_type_name(model.recurrent_state) : nullptr)
+        : rstate_env_it->second.c_str();
+    const char* raw_rstate_accum = rstate_accum_it == proposed.environment.end()
+        ? (model.recurrent_state_cadence != RecurrentStateCadence::row ? recurrent_state_cadence_name(model.recurrent_state_cadence) : nullptr)
+        : rstate_accum_it->second.c_str();
+    const auto rstate_policy = recurrent_state_policy_for_tier(
+        proposed.options.product_profile.profile, rstate_baseline, raw_rstate, raw_rstate_accum);
+    auto resolved_model = model;
+    resolved_model.recurrent_state = rstate_policy.type;
+    resolved_model.recurrent_state_cadence = rstate_policy.cadence;
     if (const auto* prune = proposed.options.product_profile.find("moe_route_prune");
         prune && prune->status == qwen::profile::Status::pending)
         proposed.environment.erase(std::string(prune->lever->env));
@@ -3133,11 +3156,12 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
             return r;
         };
     }
-    auto result=resolve_prefill_effective_config(proposed,model,info,manifest,content,capabilities,charged_memory);
-    result.recurrent_state=model.recurrent_state;
-    resolve_serve_prefill(result,model,content,capabilities,memory,proposed.environment,info,manifest);
-    resolve_session_defaults(result.options,model,request.environment,memory.available);
-    resolve_prefix_defaults(result.options,model,request.environment,memory.available);
+    auto result=resolve_prefill_effective_config(proposed,resolved_model,info,manifest,content,capabilities,charged_memory);
+    result.recurrent_state=resolved_model.recurrent_state;
+    result.recurrent_state_cadence=resolved_model.recurrent_state_cadence;
+    resolve_serve_prefill(result,resolved_model,content,capabilities,memory,proposed.environment,info,manifest);
+    resolve_session_defaults(result.options,resolved_model,request.environment,memory.available);
+    resolve_prefix_defaults(result.options,resolved_model,request.environment,memory.available);
     resolve_http_session_ram(result,memory);
     auto& o = result.options;
     for (auto& entry : o.product_profile.entries) {
@@ -3316,6 +3340,28 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
             env_is(result.environment, "STRIX_PREFIX_CACHE_ROW_CLASS", "0"), qwen_row_class_grid);
         result.sources["--prefix-cache-block-rows"] = OptionSource::automatic;
     }
+    {
+        const auto mode_it = result.environment.find("STRIX_SERVE_COHORT_REGIMES");
+        const auto costs_it = result.environment.find("STRIX_SERVE_COHORT_REGIME_COSTS");
+        const std::string_view mode_env = mode_it == result.environment.end()
+            ? std::string_view{} : std::string_view(mode_it->second);
+        const std::string_view costs_env = costs_it == result.environment.end()
+            ? std::string_view{} : std::string_view(costs_it->second);
+        // Offline effective-config inspection does not open a HIP device: when no runtime device name was queried,
+        // fall back to the compile-time target arch and record that it is assumed (serving passes runner.gpu_arch()).
+        const bool has_runtime_arch = !request.runtime_gpu_arch.empty();
+        const std::string_view resolved_arch = has_runtime_arch
+            ? qwen::normalize_gpu_arch(request.runtime_gpu_arch)
+            : std::string_view(hip::arch::Tuning::value.name);
+        result.virtual_kv = session::plan_sparse_decode_kv(
+            o.virtual_kv, resolved_arch == "gfx1151", o.context_tokens, model.full_attention_layers,
+            model.indexer_compress_ratio, model.indexer_budget, model.kv_heads * model.head_dim * 4U);
+        result.cohort_regimes_gpu_arch = std::string(resolved_arch);
+        result.cohort_regimes_gpu_arch_assumed = !has_runtime_arch;
+        result.cohort_regimes = qwen::resolve_cohort_regimes(
+            o.baseline || env_is(result.environment, "STRIX_BASELINE", "1"),
+            model.name, o.product_profile.profile, mode_env, costs_env, resolved_arch);
+    }
     return result;
 }
 // Only the initial cgroup namespace and a hierarchy-root mount expose all ancestors.
@@ -3434,12 +3480,14 @@ inline PrefillMemory observe_prefill_memory(PrefillCapabilities& capabilities, b
     }
     const auto page = ::sysconf(_SC_PAGESIZE);
     if (page > 0) result.ple_reclaim_page = static_cast<std::uint64_t>(page);
-    for (const char* name : {"HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"})
-        if (const char* value = std::getenv(name); value && *value) {
-            bind_prefill_observation(result, capabilities, {}, device::hip_bound());
-            return result;
-        }
-    bind_prefill_observation(result, capabilities, deploy::probe_device(), device::hip_bound());
+    const auto* bound = device::hip_bound();
+    if (!bound)
+        for (const char* name : {"HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"})
+            if (const char* value = strix::envcfg::lookup_unrecorded(name); value && *value) {
+                bind_prefill_observation(result, capabilities, {}, nullptr);
+                return result;
+            }
+    bind_prefill_observation(result, capabilities, deploy::probe_device(), bound);
 #endif
     return result;
 }
@@ -3619,6 +3667,8 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     out << "\"ple_paged_inflight_ios\":" << o.ple_paged_inflight_ios << ',';
     out << "\"q8_decode_layout\":\"" << q8_weight_projection_organization::decode_layout_name(qwen::profile::q8_layout(o.product_profile))
         << "\",\"q8_planes4_tensors\":" << o.q8_planes4_tensors << ',';
+    if (config.virtual_kv)
+        out << "\"virtual_kv\":" << serve::virtual_kv_json(*config.virtual_kv).dump() << ',';
     out << "\"kv\":" << o.kv.json() << ',';
     if (o.qwen_hc_q4_only)
         out << "\"hc_q4_pack_identity\":\"" << o.product_profile.decode_q4_pack_identity << "\",";
@@ -3756,7 +3806,7 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     // STRIX_QWEN_ALLON composition profile (include/strix/qwen_allon.hpp); absent unless the switch is set.
     if (const auto allon = qwen_allon::json([&](const char* name) -> const char* {
             const auto it = config.environment.find(name);
-            return it == config.environment.end() ? std::getenv(name) : it->second.c_str();
+            return it == config.environment.end() ? strix::envcfg::lookup_unrecorded(name) : it->second.c_str();
         }, o.tokens.size()); !allon.empty()) out << "\"allon\":" << allon << ",";
     out << prefill_identity_fields(config.prefill_option_mask, o.resolved_qsa_prefill_budget.value_or(0U)) << ",";
     out << "\"session_cache\":" << session.dump() << ",\"http_slots\":{";
@@ -3934,6 +3984,17 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         std::strtoul(config.environment.at("STRIX_QPF2K_HC_LOWBAND").c_str(), nullptr, 0) : 0U);
     out << ",\"hc_lowband_route\":\"exact-fp16-output-only\"";
     out << ",\"index_batch\":" << (index_batch ? "true" : "false");
+    if (config.environment.contains("STRIX_SERVE_COHORT_REGIMES") ||
+        config.environment.contains("STRIX_SERVE_COHORT_REGIME_COSTS") ||
+        config.cohort_regimes.regimes.enabled()) {
+        out << ",\"cohort_regimes\":{\"mode\":" << serve::Json(std::string(config.cohort_regimes.mode)).dump()
+            << ",\"costs_source\":" << serve::Json(std::string(config.cohort_regimes.costs_source)).dump()
+            << ",\"gpu_arch\":" << serve::Json(config.cohort_regimes_gpu_arch).dump()
+            << ",\"gpu_arch_source\":"
+            << serve::Json(std::string(config.cohort_regimes_gpu_arch_assumed ? "compile-time-assumed" : "runtime")).dump()
+            << ",\"selected\":" << (config.cohort_regimes.regimes.enabled() ? "true" : "false")
+            << ",\"map\":" << serve::Json(qwen::format_cohort_regime_summary(config.cohort_regimes.regimes)).dump() << '}';
+    }
     out << ",\"early_setup\":" << (o.early_setup ? "true" : "false")
         << ",\"eager_code_load\":" << (o.eager_code_load ? "true" : "false")
         << ",\"hip_enable_deferred_loading\":";

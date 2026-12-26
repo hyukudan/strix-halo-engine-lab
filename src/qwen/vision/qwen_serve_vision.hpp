@@ -50,18 +50,22 @@ using ServeVisionBackend = std::function<std::unique_ptr<vision::EncoderBackend>
 
 // encode(text) -> ids with special tokens parsed (the server's tokenizer). Throws on any refusal (the server then
 // does not start).
-// prepare_device: a device tower pays the first image's first-use costs at start (vision::prepare_backend: projector
-// panels, the workspace of the largest admitted image and, STRIX_VISION_WARMUP default 1, one grey image through
-// the whole encode path, outside the embed cache). The rows of a request are the same either way.
-[[nodiscard]] inline std::unique_ptr<ServeVisionStack> make_serve_vision_stack(
+// prepare_device: a device tower pays first-use costs at start (vision::prepare_backend: projector panels, tower
+// workspace up to vision::kPrepareEncoderRows — larger admitted images still grow the workspace on demand — and,
+// with STRIX_VISION_WARMUP default 1, one grey image through the encode path, outside the embed cache). The rows
+// of a request are the same either way.
+[[nodiscard]] inline std::unique_ptr<ServeVisionStack> make_serve_vision_stack_for(
     const std::filesystem::path& file, const std::function<std::vector<std::uint32_t>(const std::string&)>& encode,
-    std::uint32_t lm_hidden, const serve::media::Limits& limits, const ServeVisionBackend& make_backend = {},
-    bool prepare_device = false) {
-    const LanguageBinding lm = qwen4_35b_a3b_binding();
-    if (lm_hidden != lm.hidden) throw std::invalid_argument("--vision: the served model is not the bound Qwen4 width");
-    auto st = std::make_unique<ServeVisionStack>(vision::GgufWeights{file, vision_gguf_limits()});
+    std::uint32_t lm_hidden, const LanguageBinding& lm, const std::function<void(const VisionConfig&)>& require_tower,
+    const VisionConfig& expected_safetensors_tower, const serve::media::Limits& limits,
+    const ServeVisionBackend& make_backend = {}, bool prepare_device = false) {
+    if (lm_hidden != lm.hidden) throw std::invalid_argument("--vision: the served model width does not match the vision binding");
+    const bool is_safetensors = file.extension() == ".safetensors";
+    auto st = std::make_unique<ServeVisionStack>(
+        is_safetensors ? load_qwen_vision_safetensors(file, expected_safetensors_tower)
+                       : vision::GgufWeights{file, vision_gguf_limits()});
     st->model = validate_vision(st->source.info());
-    require_qwen4_35b_a3b_tower(st->model);
+    if (require_tower) require_tower(st->model);
     require_vision_matches_language(st->model, lm);
     if (encode(kImageText) != std::vector<std::uint32_t>{lm.image_token} ||
         encode(kVisionStartText) != std::vector<std::uint32_t>{lm.vision_start} ||
@@ -93,6 +97,26 @@ using ServeVisionBackend = std::function<std::unique_ptr<vision::EncoderBackend>
     o.limits.max_pixels = limits.max_pixels;
     st->bridge = std::make_shared<vision::ApiMediaBridge>(*st->adapter, *st->encoder, st->weights, st->cache.get(), st->interner, std::move(o));
     return st;
+}
+
+[[nodiscard]] inline std::unique_ptr<ServeVisionStack> make_serve_vision_stack(
+    const std::filesystem::path& file, const std::function<std::vector<std::uint32_t>(const std::string&)>& encode,
+    std::uint32_t lm_hidden, const serve::media::Limits& limits, const ServeVisionBackend& make_backend = {},
+    bool prepare_device = false) {
+    const LanguageBinding lm = qwen4_35b_a3b_binding();
+    if (lm_hidden != lm.hidden) throw std::invalid_argument("--vision: the served model is not the bound Qwen4 width");
+    if (file.extension() == ".safetensors")
+        throw std::invalid_argument("--vision: Qwen4 expects a GGUF projector file");
+    return make_serve_vision_stack_for(file, encode, lm_hidden, lm, require_qwen4_35b_a3b_tower, {}, limits, make_backend,
+                                       prepare_device);
+}
+
+[[nodiscard]] inline std::unique_ptr<ServeVisionStack> make_qwen38_serve_vision_stack(
+    const std::filesystem::path& file, const std::function<std::vector<std::uint32_t>(const std::string&)>& encode,
+    std::uint32_t lm_hidden, const serve::media::Limits& limits, const ServeVisionBackend& make_backend = {},
+    bool prepare_device = false) {
+    return make_serve_vision_stack_for(file, encode, lm_hidden, qwen3_8_27b_binding(), require_qwen3_8_27b_tower,
+                                       qwen3_8_27b_tower_config(), limits, make_backend, prepare_device);
 }
 
 }  // namespace strix::qwen_vision

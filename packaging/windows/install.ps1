@@ -54,6 +54,64 @@ if (Test-Path -LiteralPath $manifestPath) {
 $files = @(foreach ($dir in 'bin', 'share') {
     Get-ChildItem -LiteralPath (Join-Path $src $dir) -File -Recurse -ErrorAction SilentlyContinue
 }) + @(Get-ChildItem -Path (Join-Path $src '*.ps1') -File)
+$mergeLineFiles = @(
+    'share\strix\support\executables-cuda.txt',
+    'share\strix\support\without-help-cuda.txt',
+    'share\strix\support\cuda-archs.txt'
+)
+function Merge-UniqueLines([string]$existingPath, [string]$incomingPath) {
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $lines = [Collections.Generic.List[string]]::new()
+    foreach ($p in @($existingPath, $incomingPath)) {
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
+        foreach ($raw in (Get-Content -LiteralPath $p)) {
+            $line = $raw.Trim()
+            if ($line -and $seen.Add($line)) { $lines.Add($line) }
+        }
+    }
+    if ($lines.Count -eq 0) { return '' }
+    return ($lines -join "`n") + "`n"
+}
+function Get-BuildMode([string]$path) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    foreach ($line in (Get-Content -LiteralPath $path)) {
+        if ($line -match '^build-mode:\s*(.+)$') { return $Matches[1].Trim() }
+    }
+    return $null
+}
+function Merge-BuildReceipt([string]$existingPath, [string]$incomingPath) {
+    $header = [Collections.Generic.List[string]]::new()
+    $archs = [Collections.Generic.List[string]]::new()
+    $archSeen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $exes = [Collections.Generic.List[string]]::new()
+    $exeSeen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $qualLine = $null
+    $first = $true
+    foreach ($p in @($existingPath, $incomingPath)) {
+        $section = ''
+        foreach ($line in (Get-Content -LiteralPath $p)) {
+            if ($line -eq 'archs:') { $section = 'archs'; continue }
+            if ($line -eq 'executables:') { $section = 'executables'; continue }
+            if ($line.StartsWith('qualified:')) { $section = ''; $qualLine = $line; continue }
+            if ($section -eq 'archs' -and $line -match '^\s+(.+)$') {
+                if ($archSeen.Add($Matches[1])) { $archs.Add($line) }
+            } elseif ($section -eq 'executables' -and $line -match '^\s+(.+)$') {
+                if ($exeSeen.Add($Matches[1])) { $exes.Add($line) }
+            } elseif ($first) {
+                if ($line -match '^build-mode:') { $header.Add('build-mode: cuda-all') }
+                else { $header.Add($line) }
+            }
+        }
+        $first = $false
+    }
+    $out = [Collections.Generic.List[string]]::new()
+    foreach ($l in $header) { $out.Add($l) }
+    if ($archs.Count -gt 0) { $out.Add('archs:'); foreach ($l in $archs) { $out.Add($l) } }
+    if ($qualLine) { $out.Add($qualLine) }
+    if ($exes.Count -gt 0) { $out.Add('executables:'); foreach ($l in $exes) { $out.Add($l) } }
+    return ($out -join "`n") + "`n"
+}
+$skipUnownedIdentical = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 # Preflight all destinations; do not adopt or overwrite unrelated files.
 foreach ($file in $files) {
     $relative = $file.FullName.Substring($src.Length + 1)
@@ -67,10 +125,17 @@ foreach ($file in $files) {
             throw "installation path traverses a reparse point: $dir"
         }
     }
-    if ((Test-Path -LiteralPath $dst) -and
-        (-not $previous.ContainsKey($relative) -or
-         (Get-FileHash -LiteralPath $dst).Hash -ne $previous[$relative])) {
-        throw "refusing to overwrite unowned or modified file: $dst"
+    if (Test-Path -LiteralPath $dst) {
+        $dstHash = (Get-FileHash -LiteralPath $dst).Hash
+        if ($previous.ContainsKey($relative)) {
+            if ($dstHash -ne $previous[$relative]) {
+                throw "refusing to overwrite unowned or modified file: $dst"
+            }
+        } elseif ($dstHash -eq (Get-FileHash -LiteralPath $file.FullName).Hash) {
+            [void]$skipUnownedIdentical.Add($relative)
+        } else {
+            throw "refusing to overwrite unowned or modified file: $dst"
+        }
     }
 }
 if ((Test-Path -LiteralPath (Join-Path $Prefix 'install.txt')) -and -not $previous.ContainsKey('install.txt')) {
@@ -97,12 +162,58 @@ function Save-InstallFile([string]$path) {
 try {
 foreach ($file in $files) {
     $relative = $file.FullName.Substring($src.Length + 1)
+    if ($skipUnownedIdentical.Contains($relative)) { continue }
     $dst = Join-Path $Prefix $relative
     for ($dir = Split-Path $dst; $dir -and -not (Test-Path -LiteralPath $dir); $dir = Split-Path $dir) {
         if ($dir -eq $Prefix) { $ownedDirs += '.'; break }
         $ownedDirs += $dir.Substring($Prefix.Length + 1)
     }
     New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
+    $isOwnedExisting = (Test-Path -LiteralPath $dst -PathType Leaf) -and $previous.ContainsKey($relative)
+    if ($isOwnedExisting -and ($mergeLineFiles -contains $relative)) {
+        $merged = Merge-UniqueLines $dst $file.FullName
+        Save-InstallFile $dst
+        [IO.File]::WriteAllText($dst, $merged, [Text.UTF8Encoding]::new($false))
+        $previous[$relative] = (Get-FileHash -LiteralPath $dst).Hash
+        continue
+    }
+    if ($isOwnedExisting -and ($relative -ieq 'share\strix\support\server.json')) {
+        $existingMeta = Get-Content -LiteralPath $dst -Raw | ConvertFrom-Json
+        $incomingMeta = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+        $existingBin = Join-Path $Prefix ("bin\" + $existingMeta.binary + ".exe")
+        if ($existingMeta.health -and (-not $incomingMeta.health) -and (Test-Path -LiteralPath $existingBin -PathType Leaf)) {
+            continue
+        }
+    }
+    if ($isOwnedExisting -and ($relative -ieq 'share\strix\support\build-cuda.txt')) {
+        $oldMode = Get-BuildMode $dst
+        $newMode = Get-BuildMode $file.FullName
+        if ($oldMode -and $newMode -and ($oldMode -ine $newMode)) {
+            if ($oldMode -ine 'cuda-all') {
+                $oldFlavorRel = "share\strix\support\build-$oldMode.txt"
+                $oldFlavorDst = Join-Path $Prefix $oldFlavorRel
+                if (-not (Test-Path -LiteralPath $oldFlavorDst) -or $previous.ContainsKey($oldFlavorRel)) {
+                    Save-InstallFile $oldFlavorDst
+                    [IO.File]::Copy($dst, $oldFlavorDst, $true)
+                    $previous[$oldFlavorRel] = (Get-FileHash -LiteralPath $oldFlavorDst).Hash
+                }
+            }
+            if ($newMode -ine 'cuda-all') {
+                $newFlavorRel = "share\strix\support\build-$newMode.txt"
+                $newFlavorDst = Join-Path $Prefix $newFlavorRel
+                if (-not (Test-Path -LiteralPath $newFlavorDst) -or $previous.ContainsKey($newFlavorRel)) {
+                    Save-InstallFile $newFlavorDst
+                    [IO.File]::Copy($file.FullName, $newFlavorDst, $true)
+                    $previous[$newFlavorRel] = (Get-FileHash -LiteralPath $newFlavorDst).Hash
+                }
+            }
+            $mergedReceipt = Merge-BuildReceipt $dst $file.FullName
+            Save-InstallFile $dst
+            [IO.File]::WriteAllText($dst, $mergedReceipt, [Text.UTF8Encoding]::new($false))
+            $previous[$relative] = (Get-FileHash -LiteralPath $dst).Hash
+            continue
+        }
+    }
     Save-InstallFile $dst
     Copy-Item -LiteralPath $file.FullName -Destination $dst -Force
     $previous[$relative] = (Get-FileHash -LiteralPath $dst).Hash

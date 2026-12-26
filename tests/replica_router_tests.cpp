@@ -248,9 +248,9 @@ std::string conversation(std::size_t id, std::size_t blocks) {
     return out;
 }
 
-// The prefix table is direct-mapped and every request writes all its blocks, so under concurrent traffic some
-// blocks of a long conversation are always replaced by other prompts. The deepest recorded block proves the whole
-// prefix; a replaced block in front of it must not end the match.
+// Every request writes all its blocks into the fixed-size 4-way set-associative LRU prefix table, so under
+// oversubscribed concurrent traffic some blocks of a long conversation are evicted by newer prompts. The deepest
+// recorded block proves the whole prefix; an evicted block in front of it must not end the match.
 void chain_survives_overwritten_blocks() {
     {
         // One conversation, and unrelated traffic until its first block is gone while a deeper one is still there.
@@ -284,14 +284,15 @@ void chain_survives_overwritten_blocks() {
         router.finished(1, request(next));
         require(router.matching_blocks(next, 1) == 26 && router.matching_blocks(next, 0) == 0, "and the chain is whole again");
     }
-    // 64 interleaved conversations of 200 blocks each in the default 4096-slot table (12800 blocks for 4096 slots):
-    // every follow-up turn returns to the replica of its previous turn.
+    // 32 interleaved conversations of 200 blocks each in the default 4096-slot 4-way LRU table (6400 blocks for 4096
+    // slots): the table is oversubscribed so many first blocks are evicted, yet every follow-up turn returns to the
+    // replica of its previous turn via surviving deeper blocks.
     for (const WorkPolicy policy : {WorkPolicy::count, WorkPolicy::tokens, WorkPolicy::priced}) {
         ReplicaRouterOptions options;
         options.block_bytes = 64;
         options.work = policy;
         ReplicaRouter router(2, options);
-        constexpr std::size_t conversations = 64, blocks = 200;
+        constexpr std::size_t conversations = 32, blocks = 200;
         std::vector<std::string> text(conversations);
         const std::vector<ReplicaState> idle{replica(0), replica(0)};
         for (std::size_t c = 0; c < conversations; ++c) {
@@ -1427,6 +1428,348 @@ void option_validation() {
     require(refuses(bad) && refuses(smart(), 0) && refuses(smart(), 65) && !refuses(smart(), 64), "geometry limits");
 }
 
+void cohort_dilation_steers_from_heavy_decode() {
+    const std::vector<ReplicaState> states{worker(64), worker(64)};
+    const std::string prefill_bytes(2000, 'p');
+    const std::string decode_bytes(16, 'd');
+    const std::string short_bytes(400, 's');
+    const auto prefill_job = job(prefill_bytes, 256);   // 500 prompt tokens
+    const auto decode_job = job(decode_bytes, 256);      // 4 prompt tokens
+    const auto short_req = job(short_bytes, 256);        // 100 prompt tokens
+
+    // Before speed estimates diverge, cohort_dilation > 0 prevents piling a short prefill onto 30 active decoders.
+    auto dilated = smart();
+    dilated.cohort_dilation = 0.1;
+    ReplicaRouter router(2, dilated);
+    require(router.place(prefill_job, states, 2U) == 0, "replica 0 gets one 500-token prefill");
+    for (int i = 0; i < 30; ++i) {
+        require(router.place(decode_job, states, 1U) == 1, "replica 1 gets an active decoder");
+        router.first_token(1, decode_job, 0.0);
+    }
+    require(router.place(short_req, states) == 0,
+        "cohort_dilation steers a short prefill away from 30 active decoders");
+
+    // Control: with cohort_dilation = 0 and no measured speeds, the 30-decoder replica looks cheaper.
+    auto neutral = dilated;
+    neutral.cohort_dilation = 0.0;
+    ReplicaRouter zero_router(2, neutral);
+    require(zero_router.place(prefill_job, states, 2U) == 0, "replica 0 gets one 500-token prefill");
+    for (int i = 0; i < 30; ++i) {
+        require(zero_router.place(decode_job, states, 1U) == 1, "replica 1 gets an active decoder");
+        zero_router.first_token(1, decode_job, 0.0);
+    }
+    require(zero_router.place(short_req, states) == 1,
+        "cohort_dilation = 0 fails to penalize 30 active decoders before estimates diverge");
+}
+
+void session_escape_when_full() {
+    require(!ReplicaRouterOptions{}.session_escape_when_full, "session escape is opt-in");
+    auto options = smart();
+    options.session_escape_when_full = true;
+    std::vector<ReplicaState> states{worker(1), worker(1)};
+
+    // Full-prompt request escapes a full pinned holder to an idle peer and re-binds there.
+    {
+        ReplicaRouter router(2, options);
+        auto req = job("hello full prompt", 64, "conv-full");
+        req.full_prompt = true;
+        require(router.place(req, states) == 0, "session starts on replica 0 (now full)");
+        require(router.place(req, states) == 1 && router.last_reason() == RouteReason::load,
+            "full-prompt request escapes full pinned holder to idle peer");
+        require(router.session_replica("conv-full") == 1, "escaped session re-binds to the idle peer");
+    }
+
+    // State-only request (full_prompt = false) stays pinned even when holder is full and peer is idle.
+    {
+        ReplicaRouter router(2, options);
+        auto req = job("delta", 64, "conv-state");
+        require(!req.full_prompt, "default RouteRequest is state-only");
+        require(router.place(req, states) == 0, "session starts on replica 0 (now full)");
+        require(router.place(req, states) == kNoReplica && router.last_reason() == RouteReason::saturated,
+            "state-only pinned request stays pinned even when holder is full and peer is idle");
+        require(router.session_replica("conv-state") == 0, "state-only session remains bound to holder");
+    }
+
+    // Full-prompt request does NOT escape when the peer is busy (not idle).
+    {
+        ReplicaRouter router(2, options);
+        std::vector<ReplicaState> busy_peer{worker(1), worker(2)};
+        auto req = job("hello full prompt", 64, "conv-busy");
+        req.full_prompt = true;
+        auto filler = job("other", 64);
+        require(router.place(req, busy_peer) == 0, "session starts on replica 0 (now full)");
+        require(router.place(filler, busy_peer) == 1, "peer has an active request (no longer idle)");
+        require(router.place(req, busy_peer) == kNoReplica && router.last_reason() == RouteReason::saturated,
+            "session does not escape to a non-idle peer");
+    }
+
+    // route_request_from_http marks stateless generation routes full_prompt, and /v1/sessions/* state-only.
+    RouteKeyStorage storage;
+    const auto chat = route_request_from_http("/v1/chat/completions", "conv-1",
+        R"({"model":"m","messages":[{"role":"user","content":"hi"}]})", storage);
+    require(chat.full_prompt, "chat completions carries full prompt");
+    const auto sess = route_request_from_http("/v1/sessions/conv-1/generate", "",
+        R"({"prompt":"next turn"})", storage);
+    require(!sess.full_prompt, "session generate route is state-only");
+}
+
+void prefix_table_associative_and_forget() {
+    // 16 entries -> 4 sets x 4 ways (kPrefixWays == 4).
+    constexpr std::size_t kEntries = 16;
+    constexpr std::size_t kSets = kEntries / ReplicaRouter::kPrefixWays;
+    ReplicaRouter router(2, kEntries, 64);
+
+    // Find 5 distinct 1-block prompts that all map to the same set index (set 0).
+    std::vector<std::string> colliding;
+    for (std::size_t id = 0; colliding.size() < 5 && id < 10000; ++id) {
+        const std::string p = conversation(5000 + id, 1);
+        const std::uint64_t h = router.prefix_hash(p);
+        require(h != 0, "full block produces a non-zero prefix hash");
+        if (h % kSets == 0U) colliding.push_back(p);
+    }
+    require(colliding.size() == 5, "found five prompts colliding on the same set index");
+    require(router.prefix_hash("short") == 0, "prompt shorter than one block has no prefix hash");
+
+    // Insert 4 colliding prefixes into the same set, steering alternating replicas.
+    for (std::size_t i = 0; i < 4; ++i) {
+        const std::vector<ReplicaState> steer{replica(i % 2 ? 2 : 0), replica(i % 2 ? 0 : 2)};
+        require(router.place(request(colliding[i]), steer) == i % 2, "colliding prefix placed on steered replica");
+        router.finished(i % 2, request(colliding[i]));
+    }
+    // All 4 colliding prefixes stay resident (no direct-mapped thrashing) and keep sticky routing.
+    for (std::size_t i = 0; i < 4; ++i) {
+        require(router.matching_blocks(colliding[i], i % 2) == 1, "all 4 colliding prefixes stay resident in the set");
+        const std::vector<ReplicaState> slight_bias{replica(i % 2 ? 0 : 1), replica(i % 2 ? 1 : 0)};
+        require(router.place(request(colliding[i]), slight_bias) == i % 2 && router.last_reason() == RouteReason::prefix,
+            "resident colliding prefix routes by prefix affinity");
+        router.finished(i % 2, request(colliding[i]));
+    }
+
+    // Refresh colliding[0] so colliding[1] is now the least recently used entry in the full 4-way set.
+    const std::vector<ReplicaState> idle{replica(0), replica(0)};
+    require(router.place(request(colliding[0]), idle) == 0 && router.last_reason() == RouteReason::prefix,
+        "touching colliding[0] refreshes its LRU recency");
+    router.finished(0, request(colliding[0]));
+
+    // Insert a 5th colliding prefix into the full set: LRU (colliding[1]) must be evicted, others stay.
+    const std::vector<ReplicaState> steer0{replica(0), replica(2)};
+    require(router.place(request(colliding[4]), steer0) == 0, "5th colliding prefix placed");
+    router.finished(0, request(colliding[4]));
+    require(router.matching_blocks(colliding[1], 1) == 0, "LRU prefix in full 4-way set is evicted");
+    require(router.matching_blocks(colliding[0], 0) == 1, "recently touched prefix survives eviction");
+    require(router.matching_blocks(colliding[2], 0) == 1, "newer prefix 2 survives eviction");
+    require(router.matching_blocks(colliding[3], 1) == 1, "newer prefix 3 survives eviction");
+    require(router.matching_blocks(colliding[4], 0) == 1, "newly inserted prefix 4 is resident");
+
+    // forget_prefix(prefix_hash, replica) clears stale worker affinity so subsequent requests rebalance.
+    const std::vector<ReplicaState> favor1{replica(1), replica(0)};
+    require(router.place(request(colliding[0]), favor1) == 0 && router.last_reason() == RouteReason::prefix,
+        "before forget_prefix, sticky affinity holds replica 0 despite 1-slot imbalance");
+    router.finished(0, request(colliding[0]));
+
+    // Record colliding[2] on replica 1 as well so we can verify forget_prefix clears only the target replica.
+    const std::vector<ReplicaState> force1{replica(3), replica(0)};
+    require(router.place(request(colliding[2]), force1) == 1, "colliding[2] also cached on replica 1");
+    router.finished(1, request(colliding[2]));
+    require(router.matching_blocks(colliding[2], 0) == 1 && router.matching_blocks(colliding[2], 1) == 1,
+        "both replicas hold colliding[2]");
+    router.forget_prefix(router.prefix_hash(colliding[2]), 0);
+    require(router.matching_blocks(colliding[2], 0) == 0 && router.matching_blocks(colliding[2], 1) == 1,
+        "forget_prefix(hash, replica) drops only the evicted replica");
+
+    // Clear colliding[0] on replica 0 and confirm rebalancing to replica 1.
+    router.forget_prefix(router.prefix_hash(colliding[0]), 0);
+    require(router.matching_blocks(colliding[0], 0) == 0, "forget_prefix(hash, replica) clears affinity");
+    require(router.place(request(colliding[0]), favor1) == 1 && router.last_reason() == RouteReason::load,
+        "after forget_prefix, request rebalances by load to replica 1");
+    router.finished(1, request(colliding[0]));
+
+    // Out-of-range replica and zero hash are safely ignored.
+    router.forget_prefix(std::uint64_t{0}, 0);
+    router.forget_prefix(router.prefix_hash(colliding[3]), 99);
+    require(router.matching_blocks(colliding[3], 1) == 1, "invalid forget_prefix calls do not disturb valid entries");
+
+    // forget_prefix(prompt_bytes, replica) clears every block of a multi-block prompt.
+    const std::string multi = conversation(6000, 4);
+    require(router.place(request(multi), steer0) == 0, "multi-block prompt placed on replica 0");
+    router.finished(0, request(multi));
+    require(router.matching_blocks(multi, 0) == 4, "all 4 blocks recorded");
+    router.forget_prefix(multi, 0);
+    require(router.matching_blocks(multi, 0) == 0, "forget_prefix(prompt_bytes, replica) clears full chain");
+    require(router.place(request(multi), favor1) == 1 && router.last_reason() == RouteReason::load,
+        "multi-block prompt rebalances after forget_prefix");
+    router.finished(1, request(multi));
+}
+
+void n_node_prefix_stickiness_and_heterogeneous_cluster() {
+    // Prefix stickiness across a mask of 4 nodes: verify multi-holder bitmask tracking,
+    // cheapest-holder selection among 3+ nodes, and targeted forget_prefix.
+    ReplicaRouterOptions opts;
+    opts.affinity_entries = 256;
+    opts.block_bytes = 64;
+    opts.work = WorkPolicy::priced;
+    opts.slot_cap = true;
+    opts.idle_peer_guard = true;
+    ReplicaRouter router(4, opts);
+
+    std::vector<ReplicaState> idle4(4, replica(0));
+    const std::string shared = prompt('P', 6, 'a', 8);
+
+    // Seed the same prefix on nodes 0, 2, and 3 by excluding the others during warmup.
+    for (const std::size_t target : {std::size_t{0}, std::size_t{2}, std::size_t{3}}) {
+        const std::uint64_t excl = 0b1111ULL & ~(1ULL << target);
+        auto req = request(shared);
+        req.prompt_tokens = 2048;
+        req.estimated_tokens = 2100;
+        const auto placed = router.place(req, idle4, excl);
+        require(placed == target, "seeded prefix on expected node");
+        router.first_token(placed, req);
+        router.finished(placed, req, {true});
+        require(router.matching_blocks(shared, target) == 8, "8 blocks recorded for node");
+    }
+    require(router.matching_blocks(shared, 1) == 0, "node 1 does not hold prefix");
+
+    // Make nodes 0 and 2 busy while nodes 1 (cold) and 3 (warm) are idle:
+    // router must stick to idle prefix holder node 3 (not cold node 1, not busy 0/2).
+    std::vector<ReplicaState> mixed = idle4;
+    mixed[0].capacity.slots_busy = 3;
+    mixed[2].capacity.slots_busy = 2;
+    auto followup = request(prompt('P', 6, 'b', 8));
+    followup.prompt_tokens = 2048;
+    followup.estimated_tokens = 2100;
+    const auto chosen = router.place(followup, mixed);
+    require(chosen == 3 && router.last_reason() == RouteReason::prefix,
+        "prefix mask across 3+ holders picks idle holder node 3");
+    router.finished(chosen, followup);
+
+    // Forgetting followup prefix on node 3 leaves holders 0 and 2 intact on the shared 6-block prefix;
+    // with node 0 busy and node 2 idle, node 2 wins.
+    router.forget_prefix(followup.prompt_bytes, 3);
+    require(router.matching_blocks(followup.prompt_bytes, 3) == 0 &&
+        router.matching_blocks(followup.prompt_bytes, 0) == 6 &&
+        router.matching_blocks(followup.prompt_bytes, 2) == 6,
+        "forget_prefix clears only target bit in 4-node mask");
+    mixed[2].capacity.slots_busy = 0;
+    const auto chosen2 = router.place(followup, mixed);
+    require(chosen2 == 2 && router.last_reason() == RouteReason::prefix,
+        "remaining holder node 2 in mask wins after node 3 evicted");
+    router.finished(chosen2, followup);
+
+    // Heterogeneous 3-node adaptive cluster with differing execution_identity and per-worker curves.
+    ClusterPolicy policy;
+    policy.execution_identity = "hetero-3node";
+    policy.curve.local_ms = {10, 12, 14, 16};
+    policy.curve.worker_local_ms = {
+        {10, 12, 14, 16}, // 128G fast
+        {10, 12, 14, 16}, // 128G fast
+        {18, 22, 26, 30}, // 64G slower
+    };
+    policy.prefill_ms_per_ktok = 100;
+    policy.long_prefill_tokens = 4096;
+    policy.prefix_credit = 0.9;
+    policy.min_gain = 0.03;
+
+    ReplicaRouterOptions hopts = opts;
+    hopts.allow_heterogeneous = true;
+    hopts.cluster = policy;
+    ReplicaRouter hrouter(3, hopts);
+
+    std::vector<ReplicaState> hstates(3, replica(0));
+    hstates[0].worker_instance_id = "halo-a";
+    hstates[0].execution_identity = "hip-128g";
+    hstates[1].worker_instance_id = "halo-b";
+    hstates[1].execution_identity = "hip-128g";
+    hstates[2].worker_instance_id = "node-c";
+    hstates[2].execution_identity = "cuda-64g";
+    hstates[2].capacity.slots_total = 2;
+
+    auto req = request(shared);
+    req.prompt_tokens = 256;
+    req.estimated_tokens = 512;
+    const auto a = hrouter.place(req, hstates);
+    hrouter.first_token(a, req);
+    const auto b = hrouter.place(req, hstates);
+    hrouter.first_token(b, req);
+    require((a == 0 && b == 1) || (a == 1 && b == 0),
+        "heterogeneous 3-node cluster places first two requests on the two fast nodes");
+    require(hrouter.cluster_counters().last.mode == ClusterExecutionMode::replicated_dp,
+        "C=2 on 3 heterogeneous independent nodes enters replicated_dp");
+    hrouter.finished(a, req, {true});
+    hrouter.finished(b, req, {true});
+}
+
+void prefix_eviction_status_parsing_and_forget_all() {
+    // 1. Backwards-compatible status without prefix_cache leaves epoch 0 and empty eviction lists.
+    const auto legacy = replica_state_from_status(
+        R"({"state":"ready","worker_instance_id":"w0","capacity":{"slots_total":4,"slots_busy":0,"queue_depth":0}})");
+    require(legacy && legacy->healthy && legacy->prefix_eviction_epoch == 0U &&
+            legacy->evicted_prefix_chains.empty() && legacy->evicted_prefix_prompts.empty() &&
+            !legacy->prefix_full_invalidation, "legacy status without prefix_cache parses cleanly");
+
+    // 2. Exact 64-bit chain hashes (> 2^53) and hex digests parse without double-precision truncation.
+    const std::uint64_t hi_hash = 0xFEDCBA9876543211ULL;
+    const std::uint64_t hex_hash = 0x0123456789ABCDEFULL;
+    const std::string body =
+        "{\"state\":\"ready\",\"worker_instance_id\":\"w0\","
+        "\"capacity\":{\"slots_total\":4,\"slots_busy\":0,\"queue_depth\":0},"
+        "\"prefix_cache\":{\"eviction_epoch\":7,"
+        "\"evicted_chains\":[" + std::to_string(hi_hash) + ",0],"
+        "\"evicted_digests\":[\"0x0123456789abcdef\",\"fedcba9876543211\",\"raw-prompt-key\"],"
+        "\"full_invalidation\":false}}";
+    const auto parsed = replica_state_from_status(body);
+    require(parsed && parsed->healthy && parsed->prefix_eviction_epoch == 7U && !parsed->prefix_full_invalidation,
+            "prefix_cache epoch and flags parsed");
+    require(parsed->evicted_prefix_chains.size() == 3U &&
+            parsed->evicted_prefix_chains[0] == hi_hash &&
+            parsed->evicted_prefix_chains[1] == hex_hash &&
+            parsed->evicted_prefix_chains[2] == hi_hash,
+            "64-bit chain hashes and hex digests parsed bit-exact without double loss");
+    require(parsed->evicted_prefix_prompts.size() == 1U &&
+            parsed->evicted_prefix_prompts[0] == "raw-prompt-key",
+            "non-hex digest preserved as prompt key");
+
+    // 3. prefix_chain_hashes returns all full-block hashes; forget_all_prefixes clears prefixes
+    //    on the target replica while keeping named sessions and EWMA estimates intact.
+    ReplicaRouterOptions opts;
+    opts.affinity_entries = 128;
+    opts.block_bytes = 64;
+    opts.work = WorkPolicy::priced;
+    opts.estimator_warmup_samples = 0;
+    ReplicaRouter router(3, opts);
+
+    std::vector<ReplicaState> st(3, replica(0));
+    const std::string pA = prompt('A', 4, 'x', 4);
+    const std::string pB = prompt('B', 4, 'y', 4);
+    const auto chainsA = router.prefix_chain_hashes(pA);
+    require(chainsA.size() == 4U && chainsA.back() == router.prefix_hash(pA),
+            "prefix_chain_hashes matches block depth and deepest prefix_hash");
+
+    RouteRequest reqA = request(pA, "sess-0");
+    reqA.prompt_tokens = 256;
+    reqA.estimated_tokens = 320;
+    require(router.place(reqA, st, 0b110ULL) == 0, "seed pA and sess-0 on worker 0");
+    router.first_token(0, reqA, 50.0);
+    router.finished(0, reqA, {true, 100.0, 11});
+    const double ewma_before = router.ewma_ms_per_token(0);
+    require(ewma_before > 0.0, "worker 0 EWMA populated");
+
+    RouteRequest reqB = request(pB);
+    require(router.place(reqB, st, 0b110ULL) == 0, "seed pB on worker 0");
+    router.finished(0, reqB);
+    require(router.matching_blocks(pA, 0) == 4 && router.matching_blocks(pB, 0) == 4, "both prompts tracked on worker 0");
+
+    // Targeted forget via full chain hash list clears only pA.
+    for (const std::uint64_t h : chainsA) router.forget_prefix(h, 0);
+    require(router.matching_blocks(pA, 0) == 0 && router.matching_blocks(pB, 0) == 4,
+            "targeted forget_prefix drops only pA");
+
+    // forget_all_prefixes clears remaining pB on worker 0 without touching sess-0 or EWMA.
+    router.forget_all_prefixes(0);
+    require(router.matching_blocks(pB, 0) == 0, "forget_all_prefixes drops remaining prefix chains on worker 0");
+    require(router.session_replica("sess-0") == 0, "forget_all_prefixes preserves named session binding");
+    require(router.ewma_ms_per_token(0) == ewma_before, "forget_all_prefixes preserves decode EWMA");
+}
+
 } // namespace
 
 int main() {
@@ -1463,6 +1806,11 @@ int main() {
         queue_exception_safety();
         published_capacity();
         option_validation();
+        cohort_dilation_steers_from_heavy_decode();
+        session_escape_when_full();
+        prefix_table_associative_and_forget();
+        n_node_prefix_stickiness_and_heterogeneous_cluster();
+        prefix_eviction_status_parsing_and_forget_all();
     } catch (const std::exception& e) {
         std::cerr << "replica_router_tests: " << e.what() << "\n";
         return 1;

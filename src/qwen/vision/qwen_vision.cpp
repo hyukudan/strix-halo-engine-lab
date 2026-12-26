@@ -1,14 +1,18 @@
 #include "qwen_vision.hpp"
 
+#include "strix/model_data/qwen3_8_27b.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/vision/gguf_projector.hpp"
 #include "strix/vision/image.hpp"
+#include "strix/weight/tensor_access.hpp"
+#include "vision/encoder_layout.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <span>
@@ -149,6 +153,243 @@ void require_qwen4_35b_a3b_tower(const VisionConfig& v) {
             "the projector file is not the Qwen4 35B-A3B tower (models/qwen4-35b-a3b.toml [vision])");
 }
 
+LanguageBinding qwen3_8_27b_binding() {
+    namespace md = model_data::qwen3_8_27b;
+    LanguageBinding b;
+    b.hidden = static_cast<std::uint32_t>(md::dims::hidden);
+    b.vocab = static_cast<std::uint32_t>(md::dims::vocab);
+    b.image_token = 248056U;
+    b.vision_start = 248053U;
+    b.vision_end = 248054U;
+    b.mrope.sections = {11U, 11U, 10U};
+    b.mrope.interleaved = true;
+    static_assert(11U + 11U + 10U == md::attention::full::rope_dim / 2);
+    return b;
+}
+
+VisionConfig qwen3_8_27b_tower_config() {
+    VisionConfig c;
+    c.layers = 27U;
+    c.width = 1152U;
+    c.heads = 16U;
+    c.mlp_width = 4304U;
+    c.patch = 16U;
+    c.merge = 2U;
+    c.pos_grid = 48U;  // 48 * 48 = 2304
+    c.projection = static_cast<std::uint32_t>(model_data::qwen3_8_27b::dims::hidden);
+    c.eps = 1e-6F;
+    c.mean = {0.5F, 0.5F, 0.5F};
+    c.stddev = {0.5F, 0.5F, 0.5F};
+    return c;
+}
+
+void require_qwen3_8_27b_tower(const VisionConfig& v) {
+    const VisionConfig e = qwen3_8_27b_tower_config();
+    require(v.layers == e.layers && v.width == e.width && v.heads == e.heads && v.mlp_width == e.mlp_width &&
+                v.patch == e.patch && v.merge == e.merge && v.pos_grid == e.pos_grid && v.projection == e.projection,
+            "the projector file is not the Qwen3.8-27B tower (config.json vision_config)");
+}
+
+namespace {
+
+gguf::MetadataEntry meta_str(std::string key, std::string value) {
+    gguf::MetadataEntry e;
+    e.key = std::move(key);
+    e.type = gguf::ValueType::string;
+    e.string_value = std::move(value);
+    return e;
+}
+gguf::MetadataEntry meta_u32(std::string key, std::uint32_t value) {
+    gguf::MetadataEntry e;
+    e.key = std::move(key);
+    e.type = gguf::ValueType::uint32;
+    e.unsigned_value = value;
+    return e;
+}
+gguf::MetadataEntry meta_f32(std::string key, float value) {
+    gguf::MetadataEntry e;
+    e.key = std::move(key);
+    e.type = gguf::ValueType::float32;
+    e.floating_value = value;
+    return e;
+}
+gguf::MetadataEntry meta_bool(std::string key, bool value) {
+    gguf::MetadataEntry e;
+    e.key = std::move(key);
+    e.type = gguf::ValueType::boolean;
+    e.boolean_value = value;
+    return e;
+}
+gguf::MetadataEntry meta_rgb(std::string key, const std::array<float, 3>& rgb) {
+    gguf::MetadataEntry e;
+    e.key = std::move(key);
+    e.type = gguf::ValueType::array;
+    e.array_element_type = gguf::ValueType::float32;
+    e.array_length = 3U;
+    e.floating_array = {rgb[0], rgb[1], rgb[2]};
+    return e;
+}
+
+struct SafetensorsMapEntry {
+    std::string st_name;
+    std::string gguf_name;
+    std::vector<std::uint64_t> st_extents;    // PyTorch [out, in...] order
+    std::vector<std::uint64_t> gguf_dims;     // ggml fastest-first order
+};
+
+vision::GgufWeights load_qwen_vision_safetensors_impl(std::shared_ptr<const weight::Source> source,
+                                                      const VisionConfig& c) {
+    require(source != nullptr, "empty safetensors source");
+    require(c.layers > 0 && c.width > 0 && c.heads > 0 && c.mlp_width > 0 && c.patch > 0 && c.merge > 0 &&
+                c.pos_grid > 0 && c.projection > 0 && std::isfinite(c.eps) && c.eps > 0.0F,
+            "incomplete expected tower configuration");
+    const std::uint64_t W = c.width, M = c.mlp_width, P = c.projection, C = c.merged_width();
+    const std::uint64_t G2 = std::uint64_t{c.pos_grid} * c.pos_grid, PP = std::uint64_t{c.patch} * c.patch;
+
+    std::vector<weight::TensorSpec> specs;
+    std::vector<SafetensorsMapEntry> direct;
+    const auto add = [&](std::string st, std::string g, std::vector<std::uint64_t> st_ext, std::vector<std::uint64_t> g_dims) {
+        specs.push_back({st, "BF16", st_ext});
+        direct.push_back({std::move(st), std::move(g), std::move(st_ext), std::move(g_dims)});
+    };
+    const std::string kPatchWeight = "model.visual.patch_embed.proj.weight";
+    specs.push_back({kPatchWeight, "BF16", {W, 3U, 2U, c.patch, c.patch}});
+    add("model.visual.patch_embed.proj.bias", "v.patch_embd.bias", {W}, {W});
+    add("model.visual.pos_embed.weight", "v.position_embd.weight", {G2, W}, {W, G2});
+    add("model.visual.merger.norm.weight", "v.post_ln.weight", {W}, {W});
+    add("model.visual.merger.norm.bias", "v.post_ln.bias", {W}, {W});
+    for (std::uint32_t l = 0; l < c.layers; ++l) {
+        const std::string sp = "model.visual.blocks." + std::to_string(l) + ".";
+        const std::string gp = "v.blk." + std::to_string(l) + ".";
+        add(sp + "norm1.weight", gp + "ln1.weight", {W}, {W});
+        add(sp + "norm1.bias", gp + "ln1.bias", {W}, {W});
+        add(sp + "norm2.weight", gp + "ln2.weight", {W}, {W});
+        add(sp + "norm2.bias", gp + "ln2.bias", {W}, {W});
+        add(sp + "attn.qkv.weight", gp + "attn_qkv.weight", {3U * W, W}, {W, 3U * W});
+        add(sp + "attn.qkv.bias", gp + "attn_qkv.bias", {3U * W}, {3U * W});
+        add(sp + "attn.proj.weight", gp + "attn_out.weight", {W, W}, {W, W});
+        add(sp + "attn.proj.bias", gp + "attn_out.bias", {W}, {W});
+        add(sp + "mlp.linear_fc1.weight", gp + "ffn_up.weight", {M, W}, {W, M});
+        add(sp + "mlp.linear_fc1.bias", gp + "ffn_up.bias", {M}, {M});
+        add(sp + "mlp.linear_fc2.weight", gp + "ffn_down.weight", {W, M}, {M, W});
+        add(sp + "mlp.linear_fc2.bias", gp + "ffn_down.bias", {W}, {W});
+    }
+    add("model.visual.merger.linear_fc1.weight", "mm.0.weight", {C, C}, {C, C});
+    add("model.visual.merger.linear_fc1.bias", "mm.0.bias", {C}, {C});
+    add("model.visual.merger.linear_fc2.weight", "mm.2.weight", {P, C}, {C, P});
+    add("model.visual.merger.linear_fc2.bias", "mm.2.bias", {P}, {P});
+
+    weight::TensorLookup lookup;
+    const weight::TensorSchema schema{weight::Container::safetensors, "safetensors@1", specs, {}};
+    if (const auto status = lookup.open_safetensors(std::move(source), schema); !status)
+        bad("safetensors tower: " + status.detail);
+
+    // Budget guard before allocating the unpacked BF16 payload.
+    constexpr std::uint64_t kMaxPayloadBytes = std::uint64_t{4} << 30U;
+    std::uint64_t total = 0;
+    const auto align32 = [](std::uint64_t v) { return (v + 31ULL) & ~31ULL; };
+    const auto add_bytes = [&](std::uint64_t n) {
+        const std::uint64_t next = align32(n);
+        if (next > kMaxPayloadBytes - total) bad("safetensors tower exceeds host budget");
+        const std::uint64_t off = total;
+        total += next;
+        return off;
+    };
+
+    gguf::FileInfo info;
+    info.metadata = {
+        meta_str("general.architecture", "clip"),
+        meta_str("clip.projector_type", "qwen3vl_merger"),
+        meta_bool("clip.has_vision_encoder", true),
+        meta_bool("clip.use_gelu", true),
+        meta_bool("clip.use_silu", false),
+        meta_u32("clip.vision.block_count", c.layers),
+        meta_u32("clip.vision.embedding_length", c.width),
+        meta_u32("clip.vision.attention.head_count", c.heads),
+        meta_u32("clip.vision.feed_forward_length", c.mlp_width),
+        meta_u32("clip.vision.projection_dim", c.projection),
+        meta_u32("clip.vision.patch_size", c.patch),
+        meta_u32("clip.vision.spatial_merge_size", c.merge),
+        meta_f32("clip.vision.attention.layer_norm_epsilon", c.eps),
+        meta_rgb("clip.vision.image_mean", c.mean),
+        meta_rgb("clip.vision.image_std", c.stddev),
+    };
+
+    const std::uint64_t patch_half_bytes = W * 3U * PP * 2U;
+    const std::uint64_t off_k0 = add_bytes(patch_half_bytes);
+    const std::uint64_t off_k1 = add_bytes(patch_half_bytes);
+    auto push_tensor = [&](std::string name, std::vector<std::uint64_t> dims, std::uint64_t off, std::uint64_t bytes) {
+        gguf::TensorInfo t;
+        t.name = std::move(name);
+        t.dimensions = std::move(dims);
+        t.ggml_type = 30U;  // BF16
+        t.relative_offset = t.absolute_offset = off;
+        t.byte_size = bytes;
+        t.absolute_end = off + bytes;
+        info.tensors.push_back(std::move(t));
+    };
+    push_tensor("v.patch_embd.weight", {c.patch, c.patch, 3U, W}, off_k0, patch_half_bytes);
+    push_tensor("v.patch_embd.weight.1", {c.patch, c.patch, 3U, W}, off_k1, patch_half_bytes);
+
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> direct_spans;
+    direct_spans.reserve(direct.size());
+    for (const auto& entry : direct) {
+        const auto* raw = lookup.find(entry.st_name);
+        require(raw != nullptr, "missing tensor " + entry.st_name);
+        const std::uint64_t bytes = raw->payload.range.bytes;
+        const std::uint64_t off = add_bytes(bytes);
+        direct_spans.emplace_back(off, bytes);
+        push_tensor(entry.gguf_name, entry.gguf_dims, off, bytes);
+    }
+    info.data_offset = 0;
+    info.file_size = total;
+    (void)validate_vision(info);
+
+    std::vector<std::byte> payload(static_cast<std::size_t>(total));
+    // Split patch_embed [W, 3, 2, P, P] BF16 along temporal axis into k0 [W, 3, P, P] and k1 [W, 3, P, P].
+    {
+        const auto* raw = lookup.find(kPatchWeight);
+        require(raw != nullptr && raw->payload.range.bytes == 2ULL * patch_half_bytes,
+                "patch_embed.proj.weight byte size");
+        std::vector<std::byte> patch_raw(static_cast<std::size_t>(raw->payload.range.bytes));
+        if (const auto status = weight::read_slice(raw->payload, patch_raw); !status)
+            bad("patch_embed.proj.weight: " + status.detail);
+        const std::size_t frame_bytes = static_cast<std::size_t>(PP * 2U);
+        std::byte* k0 = payload.data() + off_k0;
+        std::byte* k1 = payload.data() + off_k1;
+        for (std::uint64_t o = 0; o < W; ++o) {
+            for (std::uint64_t ch = 0; ch < 3U; ++ch) {
+                const std::size_t src = static_cast<std::size_t>(((o * 3U + ch) * 2U) * frame_bytes);
+                const std::size_t dst = static_cast<std::size_t>((o * 3U + ch) * frame_bytes);
+                std::memcpy(k0 + dst, patch_raw.data() + src, frame_bytes);
+                std::memcpy(k1 + dst, patch_raw.data() + src + frame_bytes, frame_bytes);
+            }
+        }
+    }
+    for (std::size_t i = 0; i < direct.size(); ++i) {
+        const auto* raw = lookup.find(direct[i].st_name);
+        const auto [off, bytes] = direct_spans[i];
+        auto dst = std::span<std::byte>(payload).subspan(static_cast<std::size_t>(off), static_cast<std::size_t>(bytes));
+        if (const auto status = weight::read_slice(raw->payload, dst); !status)
+            bad(direct[i].st_name + ": " + status.detail);
+    }
+    return vision::GgufWeights(std::move(info), std::move(payload));
+}
+
+}  // namespace
+
+vision::GgufWeights load_qwen_vision_safetensors(const std::filesystem::path& path, const VisionConfig& expected) {
+    std::shared_ptr<const weight::Source> source;
+    if (const auto status = weight::open_source_path(path, source); !status)
+        bad("cannot open " + path.string() + ": " + status.detail);
+    return load_qwen_vision_safetensors_impl(std::move(source), expected);
+}
+
+vision::GgufWeights load_qwen_vision_safetensors(std::shared_ptr<const weight::Source> source,
+                                                 const VisionConfig& expected) {
+    return load_qwen_vision_safetensors_impl(std::move(source), expected);
+}
+
 std::string VisionRecipe::id() const {
     const auto bits = [](float v) { return std::bit_cast<std::uint32_t>(v); };
     const auto bits64 = [](double v) { return static_cast<unsigned long long>(std::bit_cast<std::uint64_t>(v)); };
@@ -279,22 +520,50 @@ vision::PositionInputs VisionAdapter::positions(const vision::EncoderConfig& c, 
     vision::PositionInputs p;
 
     // Learned table at linspace(0, G - 1, n) per axis.
-    p.addend.resize(std::size_t{g.rows} * W);
-    const float end = static_cast<float>(G - 1U);
-    for (unsigned r = 0; r < g.rows; ++r) {
+    if (!w.pos_embed.data) throw std::logic_error("vision: tensor has no host payload");
+    for (unsigned r = 0; r < g.rows; ++r)
         if (g.y[r] >= g.grid_h || g.x[r] >= g.grid_w) bad("patch coordinate outside the grid");
-        const float fy = linspace_at(g.y[r], g.grid_h, end), fx = linspace_at(g.x[r], g.grid_w, end);
-        const auto y0 = static_cast<unsigned>(std::floor(fy)), x0 = static_cast<unsigned>(std::floor(fx));
-        const unsigned y1 = std::min(static_cast<unsigned>(std::ceil(fy)), G - 1U), x1 = std::min(static_cast<unsigned>(std::ceil(fx)), G - 1U);
-        const float dy = fy - static_cast<float>(y0), dx = fx - static_cast<float>(x0);
-        const float wt[4] = {(1.0F - dy) * (1.0F - dx), (1.0F - dy) * dx, dy * (1.0F - dx), dy * dx};
-        const std::size_t idx[4] = {std::size_t{y0} * G + x0, std::size_t{y0} * G + x1, std::size_t{y1} * G + x0, std::size_t{y1} * G + x1};
-        for (unsigned k = 0; k < W; ++k) {
-            float acc = w.pos_embed.at(idx[0] * W + k) * wt[0];
-            for (unsigned j = 1; j < 4U; ++j) acc += w.pos_embed.at(idx[j] * W + k) * wt[j];
-            p.addend[std::size_t{r} * W + k] = acc;
-        }
+    p.addend.resize(std::size_t{g.rows} * W);
+    std::vector<float> pos_f32;
+    const float* pos_data = nullptr;
+    if (w.pos_embed.type == vision::Tensor::Type::f32) {
+        pos_data = static_cast<const float*>(w.pos_embed.data);
+    } else if (std::size_t{g.rows} * 4U > w.pos_embed.rows) {
+        pos_f32.resize(w.pos_embed.size());
+        for (std::size_t i = 0; i < pos_f32.size(); ++i) pos_f32[i] = w.pos_embed.at(i);
+        pos_data = pos_f32.data();
     }
+    const float end = static_cast<float>(G - 1U);
+    vision::layout::parallel_ranges(g.rows, std::size_t{W} * 4U, [&](std::size_t r0, std::size_t r1) {
+        for (std::size_t r = r0; r < r1; ++r) {
+            const float fy = linspace_at(g.y[r], g.grid_h, end), fx = linspace_at(g.x[r], g.grid_w, end);
+            const auto y0 = static_cast<unsigned>(std::floor(fy)), x0 = static_cast<unsigned>(std::floor(fx));
+            const unsigned y1 = std::min(static_cast<unsigned>(std::ceil(fy)), G - 1U), x1 = std::min(static_cast<unsigned>(std::ceil(fx)), G - 1U);
+            const float dy = fy - static_cast<float>(y0), dx = fx - static_cast<float>(x0);
+            const float wt[4] = {(1.0F - dy) * (1.0F - dx), (1.0F - dy) * dx, dy * (1.0F - dx), dy * dx};
+            const std::size_t idx[4] = {std::size_t{y0} * G + x0, std::size_t{y0} * G + x1, std::size_t{y1} * G + x0, std::size_t{y1} * G + x1};
+            float* const dst = p.addend.data() + r * W;
+            if (pos_data) {
+                const float* const p0 = pos_data + idx[0] * W;
+                const float* const p1 = pos_data + idx[1] * W;
+                const float* const p2 = pos_data + idx[2] * W;
+                const float* const p3 = pos_data + idx[3] * W;
+                for (unsigned k = 0; k < W; ++k) {
+                    float acc = p0[k] * wt[0];
+                    acc += p1[k] * wt[1];
+                    acc += p2[k] * wt[2];
+                    acc += p3[k] * wt[3];
+                    dst[k] = acc;
+                }
+            } else {
+                for (unsigned k = 0; k < W; ++k) {
+                    float acc = w.pos_embed.at(idx[0] * W + k) * wt[0];
+                    for (unsigned j = 1; j < 4U; ++j) acc += w.pos_embed.at(idx[j] * W + k) * wt[j];
+                    dst[k] = acc;
+                }
+            }
+        }
+    });
 
     // Rotary: dim = head_dim / 2 angles per row, head_dim / 4 frequencies per axis.
     const unsigned half = c.head_dim() / 2U, nf = half / 2U;

@@ -19,6 +19,7 @@
 //         Every load is a 4-byte aligned word (the row pitch, 196 and all field offsets are multiples of 4).
 #include "strix/weight/decoder_format.hpp"
 #include "strix/weight/formats/bf16_exponent_band.hpp"
+#include "strix/weight/formats/int4_g128.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 #include "strix/weight/host_lowbit.hpp"
 
@@ -31,11 +32,13 @@
 #if defined(__HIPCC__) || defined(__HIP__)
 #include <hip/hip_runtime.h>
 #define STRIX_WEIGHT_CHUNK_DEVICE __device__
+#define STRIX_WEIGHT_CHUNK_HD __host__ __device__
 #define STRIX_WEIGHT_CHUNK_INLINE __device__ __forceinline__
 #else
 #include <bit>
 #include <cstring>
 #define STRIX_WEIGHT_CHUNK_DEVICE
+#define STRIX_WEIGHT_CHUNK_HD
 #define STRIX_WEIGHT_CHUNK_INLINE inline
 #endif
 
@@ -94,14 +97,23 @@ STRIX_WEIGHT_CHUNK_INLINE float bf16_to_float(std::uint16_t h) {
 #endif
 }
 
-template <bool Streaming>
+template <bool Streaming, unsigned Align = 1U>
 STRIX_WEIGHT_CHUNK_INLINE uint4 load_chunk(const std::uint8_t* p) {
-#if defined(__HIPCC__) || defined(__HIP__)
+#if defined(__HIP_DEVICE_COMPILE__)
     if constexpr (Streaming) {
-        // Q8_0 payloads need not be vector-aligned.
-        typedef unsigned Words __attribute__((ext_vector_type(4), aligned(1), may_alias));
-        const auto words = __builtin_nontemporal_load(reinterpret_cast<const Words*>(p));
-        return make_uint4(words[0], words[1], words[2], words[3]);
+        // Q8_0 payloads need not be vector-aligned; aligned formats pass Align = 16U.
+        if constexpr (Align >= 16U) {
+            if (__builtin_expect((reinterpret_cast<std::uintptr_t>(p) & 15U) == 0U, 1)) {
+                typedef unsigned Words16 __attribute__((ext_vector_type(4), aligned(16), may_alias));
+                const auto words = __builtin_nontemporal_load(reinterpret_cast<const Words16*>(p));
+                return make_uint4(words[0], words[1], words[2], words[3]);
+            }
+            return load_chunk_bytes(p);
+        } else {
+            typedef unsigned Words1 __attribute__((ext_vector_type(4), aligned(1), may_alias));
+            const auto words = __builtin_nontemporal_load(reinterpret_cast<const Words1*>(p));
+            return make_uint4(words[0], words[1], words[2], words[3]);
+        }
     }
 #endif
     return load_chunk_bytes(p);
@@ -127,8 +139,20 @@ struct Chunk;
 template <bool Streaming, HalfScale Scale> struct Chunk<Format::bf16, Streaming, Scale> {
     uint4 a, b;
     STRIX_WEIGHT_CHUNK_DEVICE Chunk() = default;
-    STRIX_WEIGHT_CHUNK_DEVICE Chunk(const std::uint8_t* row, unsigned i)
-        : a(load_chunk<Streaming>(row + 2ULL * i)), b(load_chunk<Streaming>(row + 2ULL * i + 16)) {}
+    STRIX_WEIGHT_CHUNK_DEVICE Chunk(const std::uint8_t* row, unsigned i) {
+        const std::uint8_t* p = row + 2ULL * i;
+#if defined(__HIP_DEVICE_COMPILE__)
+        if constexpr (Streaming) {
+            if (__builtin_expect((reinterpret_cast<std::uintptr_t>(p) & 15U) == 0U, 1)) {
+                a = load_chunk<true, 16U>(p);
+                b = load_chunk<true, 16U>(p + 16);
+                return;
+            }
+        }
+#endif
+        a = load_chunk_bytes(p);
+        b = load_chunk_bytes(p + 16);
+    }
     STRIX_WEIGHT_CHUNK_DEVICE float at(unsigned e) const {
         const auto w = word_of(e < 8U ? a : b, (e % 8U) / 2U);
         return bf16_to_float(std::uint16_t(w >> ((e % 2U) * 16U)));
@@ -142,8 +166,19 @@ template <bool Streaming, HalfScale Scale> struct Chunk<Format::q8_0, Streaming,
     STRIX_WEIGHT_CHUNK_DEVICE Chunk(const std::uint8_t* row, unsigned i) {
         const std::uint8_t* p = row + std::size_t(i / 32U) * 34U;
         std::uint16_t h;
-#if defined(__HIPCC__) || defined(__HIP__)
+#if defined(__HIP_DEVICE_COMPILE__)
+        if constexpr (Streaming) {
+            using U16 = std::uint16_t __attribute__((aligned(2), may_alias));
+            h = __builtin_nontemporal_load(reinterpret_cast<const U16*>(p));
+        } else {
+            __builtin_memcpy(&h, p, 2);
+        }
+#elif defined(__HIPCC__) || defined(__HIP__)
         __builtin_memcpy(&h, p, 2);
+#else
+        std::memcpy(&h, p, sizeof(h));
+#endif
+#if defined(__HIPCC__) || defined(__HIP__)
         if constexpr (Scale == HalfScale::hardware)
             d = float(__builtin_bit_cast(_Float16, h));
         else
@@ -154,7 +189,6 @@ template <bool Streaming, HalfScale Scale> struct Chunk<Format::q8_0, Streaming,
             codes = load_chunk<Streaming>(p + 2 + i % 32U);
 #else
         // Host arithmetic fixture. Both modes widen every finite scale exactly.
-        std::memcpy(&h, p, sizeof(h));
         d = std::bit_cast<float>(software_half_bits(h));
         codes = load_chunk<Streaming>(p + 2 + i % 32U);
 #endif
@@ -171,7 +205,14 @@ template <bool Streaming, HalfScale Scale> struct Chunk<Format::e4m3_b128, Strea
     // A 16-chunk never crosses a 128-block; the 132-byte block stride keeps the payload 4-byte aligned only.
     STRIX_WEIGHT_CHUNK_DEVICE Chunk(const std::uint8_t* row, unsigned i) {
         const std::uint8_t* p = row + std::size_t(i / 128U) * 132U;
-#if defined(__HIPCC__) || defined(__HIP__)
+#if defined(__HIP_DEVICE_COMPILE__)
+        if constexpr (Streaming) {
+            using F32 = float __attribute__((aligned(4), may_alias));
+            s = __builtin_nontemporal_load(reinterpret_cast<const F32*>(p));
+        } else {
+            __builtin_memcpy(&s, p, sizeof(s));
+        }
+#elif defined(__HIPCC__) || defined(__HIP__)
         __builtin_memcpy(&s, p, sizeof(s));
 #else
         std::memcpy(&s, p, sizeof(s));
@@ -190,11 +231,24 @@ template <bool Streaming, HalfScale Scale> struct Chunk<Format::mxfp4_b32, Strea
     STRIX_WEIGHT_CHUNK_DEVICE Chunk(const std::uint8_t* row, unsigned i) {
         const std::uint8_t* p = row + std::size_t(i / 32U) * 17U;
         const std::uint8_t* q = p + 1 + (i % 32U) / 2U;
+#if defined(__HIP_DEVICE_COMPILE__)
+        if constexpr (Streaming) {
+            using U8 = std::uint8_t __attribute__((may_alias));
+            using U32 = unsigned __attribute__((aligned(1), may_alias));
+            s = weight::scalar_float::e8m0(__builtin_nontemporal_load(reinterpret_cast<const U8*>(p)));
+            lo = __builtin_nontemporal_load(reinterpret_cast<const U32*>(q));
+            hi = __builtin_nontemporal_load(reinterpret_cast<const U32*>(q + 4));
+        } else {
+            s = weight::scalar_float::e8m0(p[0]);
+            __builtin_memcpy(&lo, q, sizeof(lo));
+            __builtin_memcpy(&hi, q + 4, sizeof(hi));
+        }
+#elif defined(__HIPCC__) || defined(__HIP__)
         s = weight::scalar_float::e8m0(p[0]);
-#if defined(__HIPCC__) || defined(__HIP__)
         __builtin_memcpy(&lo, q, sizeof(lo));
         __builtin_memcpy(&hi, q + 4, sizeof(hi));
 #else
+        s = weight::scalar_float::e8m0(p[0]);
         std::memcpy(&lo, q, sizeof(lo));
         std::memcpy(&hi, q + 4, sizeof(hi));
 #endif
@@ -205,11 +259,53 @@ template <bool Streaming, HalfScale Scale> struct Chunk<Format::mxfp4_b32, Strea
         return weight::scalar_float::e2m1(code) * s;
     }
 };
+template <bool Streaming, HalfScale Scale> struct Chunk<Format::int4_g128, Streaming, Scale> {
+    unsigned lo, hi;  // 2 little-endian uint32 words = 16 offset-8 signed 4-bit nibbles
+    float s;
+    STRIX_WEIGHT_CHUNK_HD Chunk() = default;
+    // A 16-chunk never crosses a 128-group; the 68-byte block stride keeps scale and nibble words 4-byte aligned.
+    STRIX_WEIGHT_CHUNK_HD Chunk(const std::uint8_t* row, unsigned i) {
+        const std::uint8_t* p = row + std::size_t(i / weight::int4_g128::kGroupSize) * weight::int4_g128::kRowBlockBytes;
+        const std::uint8_t* q = p + 4U + (i % weight::int4_g128::kGroupSize) / 2U;
+#if defined(__HIP_DEVICE_COMPILE__)
+        if constexpr (Streaming) {
+            using F32 = float __attribute__((aligned(4), may_alias));
+            using U32 = unsigned __attribute__((aligned(4), may_alias));
+            s = __builtin_nontemporal_load(reinterpret_cast<const F32*>(p));
+            lo = __builtin_nontemporal_load(reinterpret_cast<const U32*>(q));
+            hi = __builtin_nontemporal_load(reinterpret_cast<const U32*>(q + 4U));
+        } else {
+            __builtin_memcpy(&s, p, sizeof(s));
+            __builtin_memcpy(&lo, q, sizeof(lo));
+            __builtin_memcpy(&hi, q + 4U, sizeof(hi));
+        }
+#elif defined(__HIPCC__) || defined(__HIP__)
+        __builtin_memcpy(&s, p, sizeof(s));
+        __builtin_memcpy(&lo, q, sizeof(lo));
+        __builtin_memcpy(&hi, q + 4U, sizeof(hi));
+#else
+        std::memcpy(&s, p, sizeof(s));
+        std::memcpy(&lo, q, sizeof(lo));
+        std::memcpy(&hi, q + 4U, sizeof(hi));
+#endif
+    }
+    STRIX_WEIGHT_CHUNK_HD float at(unsigned e) const {
+        const unsigned word = e < 8U ? lo : hi;
+        return static_cast<float>(weight::int4_g128::decode_nibble(word, e & 7U)) * s;
+    }
+};
 
 // The 4-byte word at a 4-byte aligned superblock offset (low-bit planes).
+template <bool Streaming = false>
 STRIX_WEIGHT_CHUNK_INLINE unsigned load_word(const std::uint8_t* p) {
-#if defined(__HIPCC__) || defined(__HIP__)
-    return *static_cast<const unsigned*>(__builtin_assume_aligned(p, 4));
+#if defined(__HIP_DEVICE_COMPILE__)
+    const auto* aligned = static_cast<const unsigned*>(__builtin_assume_aligned(p, 4));
+    if constexpr (Streaming) return __builtin_nontemporal_load(aligned);
+    return *aligned;
+#elif defined(__HIPCC__) || defined(__HIP__)
+    unsigned v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
 #else
     unsigned v;
     std::memcpy(&v, p, sizeof(v));
@@ -224,8 +320,8 @@ template <bool Streaming, HalfScale Scale> struct Chunk<Format::sp2_b32, Streami
     STRIX_WEIGHT_CHUNK_INLINE Chunk(const std::uint8_t* row, unsigned i) {
         const unsigned j = i % Sp2::elements;
         const auto* block = row + kSp2RowPrefix + std::size_t{i / Sp2::elements} * Sp2::bytes;
-        codes = load_word(block + j / 4U);
-        table = load_word(row);
+        codes = load_word<Streaming>(block + j / 4U);
+        table = load_word<Streaming>(row);
         const auto bits = weight::sp::scale_bits(Sp2::scale_byte(block, j / Sp2::group), int(table & 255U) - 127);
 #if defined(__HIPCC__) || defined(__HIP__)
         scale = __builtin_bit_cast(float, bits);
@@ -249,21 +345,21 @@ template <bool Streaming, HalfScale Scale> struct Chunk<Format::bf16_band128, St
         const auto* super = row + std::size_t{i / band::kSuperWeights} * band::kSuperBytes;
         const unsigned j = i % band::kSuperWeights, block = j / band::kBlockWeights;
         const auto* bytes = super + band::kSignMantissaOffset + j;
-        sm.x = load_word(bytes);
-        sm.y = load_word(bytes + 4);
-        sm.z = load_word(bytes + 8);
-        sm.w = load_word(bytes + 12);
-        const unsigned base = (load_word(super) >> (8U * block)) & 255U;
+        sm.x = load_word<Streaming>(bytes);
+        sm.y = load_word<Streaming>(bytes + 4);
+        sm.z = load_word<Streaming>(bytes + 8);
+        sm.w = load_word<Streaming>(bytes + 12);
+        const unsigned base = (load_word<Streaming>(super) >> (8U * block)) & 255U;
         const auto* offsets = super + band::kOffsetsOffset + block * band::kOffsetBytesPerBlock;
         if (base == band::kEscape) {
-            const auto* raw = row + load_word(offsets) + (j % band::kBlockWeights);
-            ex.x = load_word(raw);
-            ex.y = load_word(raw + 4);
-            ex.z = load_word(raw + 8);
-            ex.w = load_word(raw + 12);
+            const auto* raw = row + load_word<Streaming>(offsets) + (j % band::kBlockWeights);
+            ex.x = load_word<Streaming>(raw);
+            ex.y = load_word<Streaming>(raw + 4);
+            ex.z = load_word<Streaming>(raw + 8);
+            ex.w = load_word<Streaming>(raw + 12);
         } else {
             const unsigned half = (j % band::kBlockWeights) / 2U;  // 0 or 8: the chunk's two offset words
-            const unsigned lo = load_word(offsets + half), hi = load_word(offsets + half + 4U);
+            const unsigned lo = load_word<Streaming>(offsets + half), hi = load_word<Streaming>(offsets + half + 4U);
             const unsigned splat = base * 0x01010101U;
             ex.x = (lo & 0x0F0F0F0FU) + splat;
             ex.y = ((lo >> 4U) & 0x0F0F0F0FU) + splat;
@@ -316,7 +412,7 @@ struct Q4G64Fragment {
     }
 };
 
-template <class Storage, HalfScale Scale>
+template <class Storage, HalfScale Scale, bool Streaming = false>
 struct LowBitChunk {
     unsigned lo0, lo1, hi;
     float d;
@@ -324,9 +420,9 @@ struct LowBitChunk {
     STRIX_WEIGHT_CHUNK_DEVICE LowBitChunk(const std::uint8_t* row, unsigned i) {
         const std::uint8_t* block = row + std::size_t(i / Storage::elements) * Storage::bytes;
         const unsigned j = i % Storage::elements;
-        lo0 = load_word(block + j / 2U);
-        lo1 = load_word(block + j / 2U + 4U);
-        if constexpr (Storage::high_bytes != 0U) hi = load_word(block + Storage::low_bytes + j / 4U);
+        lo0 = load_word<Streaming>(block + j / 2U);
+        lo1 = load_word<Streaming>(block + j / 2U + 4U);
+        if constexpr (Storage::high_bytes != 0U) hi = load_word<Streaming>(block + Storage::low_bytes + j / 4U);
         else hi = 0U;
         d = half_scale(Storage::scale_bits(block, j / Storage::group), Scale);
     }
@@ -341,18 +437,19 @@ struct LowBitChunk {
     }
 };
 template <bool Streaming, HalfScale Scale>
-struct Chunk<Format::q4_g64, Streaming, Scale> : LowBitChunk<weight::Q4G64Storage, Scale> {
-    using LowBitChunk<weight::Q4G64Storage, Scale>::LowBitChunk;
+struct Chunk<Format::q4_g64, Streaming, Scale> : LowBitChunk<weight::Q4G64Storage, Scale, Streaming> {
+    using LowBitChunk<weight::Q4G64Storage, Scale, Streaming>::LowBitChunk;
 };
 template <bool Streaming, HalfScale Scale>
-struct Chunk<Format::q6_g64, Streaming, Scale> : LowBitChunk<weight::Q6G64Storage, Scale> {
-    using LowBitChunk<weight::Q6G64Storage, Scale>::LowBitChunk;
+struct Chunk<Format::q6_g64, Streaming, Scale> : LowBitChunk<weight::Q6G64Storage, Scale, Streaming> {
+    using LowBitChunk<weight::Q6G64Storage, Scale, Streaming>::LowBitChunk;
 };
 inline constexpr std::size_t row_bytes(Format f, std::size_t inputs) {
     return f == Format::bf16        ? inputs * 2U
            : f == Format::q8_0      ? (inputs / 32U) * 34U
            : f == Format::e4m3_b128 ? (inputs / 128U) * 132U
            : f == Format::mxfp4_b32 ? (inputs / 32U) * 17U
+           : f == Format::int4_g128 ? weight::int4_g128::row_block_bytes(inputs)
            : f == Format::sp2_b32 ? sp2_row_bytes(inputs)
            : f == Format::bf16_band128 ? weight::bf16_band::row_bytes(inputs)
            : f == Format::q4_g64    ? std::size_t(weight::Q4G64Storage::row_bytes(inputs))
@@ -365,4 +462,5 @@ inline constexpr unsigned block_elements(Format f) { return f == Format::bf16 ? 
 } // namespace strix::core::weight_decode
 
 #undef STRIX_WEIGHT_CHUNK_INLINE
+#undef STRIX_WEIGHT_CHUNK_HD
 #undef STRIX_WEIGHT_CHUNK_DEVICE

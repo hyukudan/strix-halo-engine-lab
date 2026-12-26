@@ -119,13 +119,26 @@ __device__ __forceinline__ packed::PackedMatrix stage_union_weights(const packed
         if (offset >= live) continue;
         const auto row = Operand{matrix}.tile16_address(col + offset + (i / Columns) * stride, 0U);
         auto* dst = codes + i * code_bytes;
-        if (reinterpret_cast<std::uintptr_t>(row.codes) % sizeof(unsigned) == 0U) {
+        if (reinterpret_cast<std::uintptr_t>(row.codes) % sizeof(uint4) == 0U &&
+            reinterpret_cast<std::uintptr_t>(dst) % sizeof(uint4) == 0U &&
+            code_bytes % sizeof(uint4) == 0U) {
+            copy_union_row(reinterpret_cast<uint4*>(dst), reinterpret_cast<const uint4*>(row.codes),
+                           code_bytes / sizeof(uint4), lane);
+        } else if (reinterpret_cast<std::uintptr_t>(row.codes) % sizeof(unsigned) == 0U) {
             copy_union_row(reinterpret_cast<unsigned*>(dst), reinterpret_cast<const unsigned*>(row.codes),
                            code_bytes / sizeof(unsigned), lane);
         } else {
             copy_union_row(dst, row.codes, code_bytes, lane);
         }
-        copy_union_row(scales + i * scale_bytes, row.scale_code, scale_bytes, lane);
+        auto* scale_dst = scales + i * scale_bytes;
+        if (reinterpret_cast<std::uintptr_t>(row.scale_code) % sizeof(unsigned) == 0U &&
+            reinterpret_cast<std::uintptr_t>(scale_dst) % sizeof(unsigned) == 0U &&
+            scale_bytes % sizeof(unsigned) == 0U) {
+            copy_union_row(reinterpret_cast<unsigned*>(scale_dst), reinterpret_cast<const unsigned*>(row.scale_code),
+                           scale_bytes / sizeof(unsigned), lane);
+        } else {
+            copy_union_row(scale_dst, row.scale_code, scale_bytes, lane);
+        }
     }
     __syncwarp();
     return {codes, scales, Outputs, width, matrix.outer_scale, packed::RowOrder::contiguous};
@@ -177,7 +190,7 @@ __device__ __forceinline__ void dot_masked_inputs(const packed::PackedMatrix& ma
         }
     };
     // Keep the next packed run in flight while this run decodes and accumulates. The rows and step dots keep their
-    // incumbent loop, so enable this schedule only for the expert union.
+    // low-register schedule (<= 48/64 regs/thread for full sm_120a occupancy, zero spills).
     unsigned codes[Outputs], scales[Outputs];
     if constexpr (Union) {
         if (full != 0U) load_run(0U, codes, scales);
@@ -218,8 +231,47 @@ __device__ __forceinline__ void dot_masked_inputs(const packed::PackedMatrix& ma
         }
     }
 
+    // Packed 64-column stripes for aligned single-input NVFP4 widths not divisible by 256 (e.g. I=1152 down_combine),
+    // eliminating the scalar decode_pair tail while keeping multi-input/union kernels at their baseline register budget.
+    unsigned tail_base = full;
+    if constexpr (Operand::kNvfp4 && !Union && Inputs == 1U) {
+        if (aligned) {
+            constexpr unsigned kStripeWords = Run::kLanes / Run::kPairsPerWord;
+            constexpr unsigned kStripeScales = Run::kStripeColumns / Operand::kBlockColumns;
+            for (; tail_base + Run::kStripeColumns <= width; tail_base += Run::kStripeColumns) {
+                unsigned tcodes[Outputs], tscales[Outputs];
+#pragma unroll
+                for (unsigned i = 0; i < Outputs; ++i) {
+                    if (lane < kStripeWords) {
+                        const auto* cp = reinterpret_cast<const unsigned*>(rows[i].codes + tail_base / values_per_byte) + lane;
+                        tcodes[i] = shared_weights ? *cp : (stream_weights ? core::streaming_weight_load(cp, true) : __ldg(cp));
+                    }
+                    if (lane < kStripeScales) {
+                        const auto* sp = rows[i].scale_code + tail_base / Operand::kBlockColumns + lane;
+                        tscales[i] = shared_weights ? *sp : __ldg(sp);
+                    }
+                }
+                float2 x[Inputs];
+#pragma unroll
+                for (unsigned n = 0; n < Inputs; ++n) {
+                    if ((mask >> n) & 1U) x[n] = aligned_input_pair(inputs[n] + tail_base + 2U * lane);
+                }
+#pragma unroll
+                for (unsigned i = 0; i < Outputs; ++i) {
+                    const unsigned word = __shfl_sync(warp_mask, tcodes[i], Run::code_lane(0U, lane));
+                    const auto scale = static_cast<std::uint8_t>(__shfl_sync(warp_mask, tscales[i], Run::scale_lane(0U, lane)));
+                    const unsigned pair = decode(weights, word >> Run::code_shift(lane), scale);
+#pragma unroll
+                    for (unsigned n = 0; n < Inputs; ++n) {
+                        if ((mask >> n) & 1U) accumulate(pair, x[n], out[n][i]);
+                    }
+                }
+            }
+        }
+    }
+
     // Short and unaligned rows use the same order and exact scalar operand decoder.
-    for (unsigned k = full + 2U * lane; k < width; k += Run::kStripeColumns) {
+    for (unsigned k = tail_base + 2U * lane; k < width; k += Run::kStripeColumns) {
         float2 x[Inputs];
 #pragma unroll
         for (unsigned n = 0; n < Inputs; ++n) {

@@ -32,7 +32,7 @@ inline constexpr std::uint32_t hip_batch = 16, tile_rows = 64;
 // Row status / summary bits (include/strix/hip_moe_q4k_a8_probe.hpp:6, known_rows.hip:75).
 inline constexpr std::uint32_t invalid_route = 1, nonfinite_activation = 2, invalid_delta = 4, projection_nonfinite = 8;
 // ggml type ids.
-inline constexpr std::uint32_t type_q5_1 = 7, type_q8_0 = 8, type_q4_k = 12, type_q5_k = 13;
+inline constexpr std::uint32_t type_q5_1 = 7, type_q8_0 = 8, type_q4_k = 12, type_q5_k = 13, type_q6_k = 14;
 
 // Row r of a view lives at base + r * stride (bytes). Every base and stride must be 16-byte aligned.
 template <class T> struct Strided { T* base = nullptr; std::uint64_t stride = 0; };
@@ -82,7 +82,7 @@ struct Weights {
     std::uint32_t gate_type = type_q4_k;       // 12 or 13 (gate and up share it)
     const std::uint8_t* gate = nullptr;        // [experts][ffn][hidden/256 blocks]
     const std::uint8_t* up = nullptr;
-    std::uint32_t down_type = type_q5_1;       // 7 or 8
+    std::uint32_t down_type = type_q5_1;       // 7, 8, or (when ffn % 256 == 0) 12, 13, 14
     const std::uint8_t* down = nullptr;        // [experts][hidden][ffn/32 blocks]
     ExpertArithmetic arithmetic=ExpertArithmetic::incumbent;
     bool decode_tile = true;   // gsq_bf16_mma / gsq_i8_turbo: steps of <= 16 rows bind the decode tile form (bitwise the tile form)
@@ -90,6 +90,9 @@ struct Weights {
     // native_mma::kWideMinAvgRows) bind the wide 128-row tile form, bitwise the tile form.
     bool wide_tile = false;
     std::uint32_t wide_min_avg = 0;
+    // FAST/TURBO opt-in: use native CUDA SFU transcendentals/reciprocals in project_activation_tile instead of
+    // gfx1151 lookup-table emulation. Strictly false in EXACT/reference calls.
+    bool native_math = false;
 };
 
 // The single steps (tests) and the whole routed MoE of one layer. Any rows >= 1 is accepted (the HIP entry requires
@@ -111,8 +114,11 @@ bool enqueue_routed(const Rows&, std::uint32_t rows, const Weights&, const amdma
 void enqueue_combine(const Rows&, std::uint32_t rows, std::uint32_t* record, cudaStream_t);
 [[nodiscard]] bool commit_injection_requested();
 // A caller supplying injection owns distinct full-block images and the BF16 HC swap.
+// Optional wait_before_commit: if non-null, stream waits on this event immediately before enqueue_commit
+// (allowing a side stream producing CommitInjection::shared to overlap prologue/routed/merge).
 bool enqueue(const Rows&, std::uint32_t rows, std::uint32_t clear_words, const Weights&, const amdmath::Tables&,
-             std::uint32_t* record, cudaStream_t, bool moe_mma = false, const moe_slot_merge::CommitInjection* injection = nullptr);
+             std::uint32_t* record, cudaStream_t, bool moe_mma = false, const moe_slot_merge::CommitInjection* injection = nullptr,
+             cudaEvent_t wait_before_commit = nullptr);
 // True when the expert types are not the A8 profile's (gate Q4_K/Q5_K with down Q5_1/Q8_0): enqueue() then runs the native
 // FAST path (any cuda_qwen_quant.cuh type; needs Rows::intermediates for the FP32 h values).
 [[nodiscard]] bool native_types(const Weights&);

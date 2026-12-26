@@ -2,16 +2,19 @@
 // split, and the hyper-connection expansion. Bitwise the host reference of ds41_layer.hpp.
 
 #include "../../arch/capability.hpp"
+#include "../../core/common.cuh"
+#include "../../core/hc_sinkhorn.cuh"
 #include "ds41_cuda_common.cuh"
 
+#include "ops/norm/norm_device.hpp"
 #include "strix/cuda/ds41_core.hpp"
 
 namespace strix::ds41::cuda {
 namespace {
 
 using detail::chunk;
-using detail::full_mask;
 using detail::require;
+using ::strix::cuda_core::pdl_wait;
 
 constexpr std::uint32_t kNormThreads = 256, kMaxNorm = 8192, kMaxChunks = kMaxNorm / chunk + 1;
 
@@ -83,10 +86,8 @@ __device__ __forceinline__ void norm_body(std::uint32_t r, std::uint32_t part_in
     }
     __syncthreads();
     if (tid == 0) {
-        float total = 0.0F;
-        for (std::uint32_t c = 0; c < chunks; ++c) total = total + part[c];
-        const float mean = total / static_cast<float>(n);
-        rr = declared_rsqrt(mean + eps);
+        rr = ops::norm::rmsnorm_chunk_factor(part, chunks, n, eps,
+            [](float value) { return declared_rsqrt(value); });
     }
     __syncthreads();
     const float rv = rr;
@@ -115,7 +116,9 @@ constexpr std::uint32_t kDots = hc_mix_count + 1U;  // 24 fn rows + the sum of s
 // grid (chunks, rows, kDots / W), W warps: dot m = z * W + warp; m < 24 the chunk dot of fn row m with the stream,
 // m = 24 the stream with itself (one warp per dot and chunk, whatever W). W = 25 is one block per chunk (32 blocks at
 // decode, most SMs idle); W = 5 gives 5 x the blocks.
-template <std::uint32_t W>
+// PDL (set_hc_pdl): the constant fn halves are loaded before the wait for the predecessor, the stream after it; the
+// PDL = false instantiation is the kernel as before (same machine code).
+template <std::uint32_t W, bool PDL = false>
 __global__ void __launch_bounds__(W * 32)
 hc_partial_kernel(const float* __restrict__ stream, const std::uint16_t* __restrict__ fn, std::uint32_t total_n,
                   float* __restrict__ partial) {
@@ -132,10 +135,18 @@ hc_partial_kernel(const float* __restrict__ stream, const std::uint16_t* __restr
         const std::uint16_t* w = fn + std::size_t{m < hc_mix_count ? m : 0U} * total_n + c0;
         // every load first (raw halves), then the conversions: a conversion next to its conditional load made each
         // load its own branch region on sm_120
+        if constexpr (PDL) {  // the constant fn halves first, the stream (the predecessor's output) after the wait
 #pragma unroll
-        for (std::uint32_t k = 0; k < kPer; ++k) {
-            bv[k] = s[lane + 32U * k];
-            wr[k] = m < hc_mix_count ? w[lane + 32U * k] : std::uint16_t{0};
+            for (std::uint32_t k = 0; k < kPer; ++k) wr[k] = m < hc_mix_count ? w[lane + 32U * k] : std::uint16_t{0};
+            (void)pdl_wait();
+#pragma unroll
+            for (std::uint32_t k = 0; k < kPer; ++k) bv[k] = s[lane + 32U * k];
+        } else {
+#pragma unroll
+            for (std::uint32_t k = 0; k < kPer; ++k) {
+                bv[k] = s[lane + 32U * k];
+                wr[k] = m < hc_mix_count ? w[lane + 32U * k] : std::uint16_t{0};
+            }
         }
 #pragma unroll
         for (std::uint32_t k = 0; k < kPer; ++k) av[k] = m < hc_mix_count ? f16_to_float(wr[k]) : bv[k];
@@ -144,80 +155,38 @@ hc_partial_kernel(const float* __restrict__ stream, const std::uint16_t* __restr
         for (std::uint32_t k = 0; k < kPer; ++k) acc = acc + av[k] * bv[k];
         v = detail::butterfly(acc);
     } else if (m < hc_mix_count) {
+        if constexpr (PDL) (void)pdl_wait();
         const std::uint16_t* w = fn + std::size_t{m} * total_n + c0;
         v = detail::lane_dot([&](std::uint32_t i) { return f16_to_float(w[i]); }, [&](std::uint32_t i) { return s[i]; }, len, lane);
     } else {
+        if constexpr (PDL) (void)pdl_wait();
         v = detail::lane_dot([&](std::uint32_t i) { return s[i]; }, [&](std::uint32_t i) { return s[i]; }, len, lane);
     }
     if (lane == 0) partial[(std::size_t{r} * kDots + m) * chunks + c] = v;
 }
 
-// One warp per row: lanes 0..24 sum their dot's chunks in ascending order; then the split (hc_split_sinkhorn), with
-// lane t = 4 j + k (t < 16) holding comb[j][k]; row and column sums are taken in ascending index by every lane.
-__device__ __forceinline__ void hc_split_body(std::uint32_t r, const float* __restrict__ partial, std::uint32_t chunks, std::uint32_t total_n,
-                                const float* __restrict__ base, const float* __restrict__ scale, std::uint32_t iters, float hc_eps,
-                                float norm_eps, float* __restrict__ mixes) {
-    const std::uint32_t lane = threadIdx.x & 31U;
-    float total = 0.0F;
-    if (lane < kDots) {
-        const float* p = partial + (std::size_t{r} * kDots + lane) * chunks;
-        std::uint32_t c = 0;
-        for (; c + 8U <= chunks; c += 8U) {  // 8 loads issued, then added in ascending order
-            float v[8];
-#pragma unroll
-            for (int k = 0; k < 8; ++k) v[k] = p[c + k];
-#pragma unroll
-            for (int k = 0; k < 8; ++k) total = total + v[k];
-        }
-        for (; c < chunks; ++c) total = total + p[c];
-    }
-    const float sq = __shfl_sync(full_mask, total, hc_mix_count);
-    const float rs = declared_rsqrt(sq / static_cast<float>(total_n) + norm_eps);
-    const float m = total * rs;  // lane m < 24: mixes[m]
-    float* out = mixes + std::size_t{r} * hc_mix_count;
-    if (lane < 4U) out[lane] = declared_sigmoid(m * scale[0] + base[lane]) + hc_eps;
-    else if (lane < 8U) out[lane] = 2.0F * declared_sigmoid(m * scale[1] + base[lane]);
-    // comb: lane t < 16 takes mixes[8 + t]
-    const std::uint32_t t = lane & 15U, j = t / 4U, k = t % 4U;
-    float cv = __shfl_sync(full_mask, m, 8U + t);
-    cv = cv * scale[2] + base[8U + t];
-    // row softmax: max over the row (first then ascending), exp(c - max), ascending sum, c / sum + eps
-    float row[4];
-    for (std::uint32_t q = 0; q < 4U; ++q) row[q] = __shfl_sync(full_mask, cv, 4U * j + q);
-    float mx = row[0];
-    for (std::uint32_t q = 1; q < 4U; ++q) mx = row[q] > mx ? row[q] : mx;
-    cv = declared_exp(cv - mx);
-    for (std::uint32_t q = 0; q < 4U; ++q) row[q] = __shfl_sync(full_mask, cv, 4U * j + q);
-    float sum = 0.0F;
-    for (std::uint32_t q = 0; q < 4U; ++q) sum = sum + row[q];
-    cv = cv / sum + hc_eps;
-    auto columns = [&] {
-        float s = 0.0F;
-        for (std::uint32_t q = 0; q < 4U; ++q) s = s + __shfl_sync(full_mask, cv, 4U * q + k);
-        cv = cv / (s + hc_eps);
-    };
-    auto rows = [&] {
-        float s = 0.0F;
-        for (std::uint32_t q = 0; q < 4U; ++q) s = s + __shfl_sync(full_mask, cv, 4U * j + q);
-        cv = cv / (s + hc_eps);
-    };
-    columns();
-    for (std::uint32_t it = 1; it < iters; ++it) { rows(); columns(); }
-    if (lane < 16U) out[8U + lane] = cv;
+// The overlapping norm consumes independent pre coefficients, not this split's output.
+__device__ __forceinline__ void hc_split_body(unsigned row, const HcMixView& m, unsigned chunks) {
+    ::strix::cuda::core::hc::finish_mix4<true, true, ::strix::hc::MixEpsilon::inside_sqrt, true>(
+        row, m.partial, chunks, 4U * m.hidden, m.base, m.scale, m.iters,
+        m.hc_eps, 0.0F, m.hc_eps, 2.0F, m.norm_eps, m.mixes, nullptr);
 }
 
 __global__ void hc_split_kernel(HcMixView m, std::uint32_t chunks) {
-    hc_split_body(blockIdx.x, m.partial, chunks, 4U * m.hidden, m.base, m.scale, m.iters, m.hc_eps, m.norm_eps, m.mixes);
+    hc_split_body(blockIdx.x, m, chunks);
 }
 
 // Split and norm use independent pre coefficients. Block 0 does the Sinkhorn split; the other blocks
 // do exactly the legacy norm parts. No block consumes another block's writes in this launch.
+template <bool PDL = false>
 __global__ void __launch_bounds__(kNormThreads) hc_split_norm_kernel(HcMixView m, NormView n, std::uint32_t chunks) {
     // no early PDL trigger: a dependent GEMV launched at this kernel's entry sat resident beside it and slowed this
-    // latency-bound kernel ~2x on the PRO; every CTA triggers implicitly when it exits
+    // latency-bound kernel ~2x on the PRO; every CTA triggers implicitly when it exits. PDL (set_hc_pdl): every thread
+    // waits for the predecessor (hc_partial) at entry, only the launch latency overlaps.
+    if constexpr (PDL) (void)pdl_wait();
     if (blockIdx.x == 0U) {
         if (threadIdx.x < 32U)
-            hc_split_body(blockIdx.y, m.partial, chunks, 4U * m.hidden, m.base, m.scale, m.iters, m.hc_eps, m.norm_eps, m.mixes);
+            hc_split_body(blockIdx.y, m, chunks);
     } else {
         norm_body(blockIdx.y, blockIdx.x - 1U, n.x, n.x_stride ? n.x_stride : n.n, n.hc_stream, n.pre, n.pre_stride,
                   n.weight, n.n, n.eps, n.out, n.out_stride ? n.out_stride : n.n, n.collapsed,
@@ -234,9 +203,12 @@ __global__ void __launch_bounds__(kNormThreads) hc_split_norm_kernel(HcMixView m
 // phase 2 (release / acquire) publishes the stores. The norm threads' CTA barrier is the non-aligned barrier.sync with a
 // count of 256: the split warp never reaches it.
 constexpr std::uint32_t kClusterParts = 8, kClusterPer = (chunk + kNormThreads - 1U) / kNormThreads;
+template <bool PDL = false>
 __global__ void __launch_bounds__(kNormThreads + 32U) hc_split_norm_cluster_kernel(HcMixView m, NormView n, std::uint32_t chunks) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    // no early PDL trigger (see norm_kernel): every CTA triggers implicitly when it exits
+    // no early PDL trigger (see norm_kernel): every CTA triggers implicitly when it exits. PDL (set_hc_pdl): every
+    // thread waits for the predecessor (hc_partial) at entry, before the cluster barrier
+    if constexpr (PDL) (void)pdl_wait();
     __shared__ float xs[chunk];
     __shared__ float sq[kClusterParts];
     const std::uint32_t tid = threadIdx.x, b = blockIdx.x, r = blockIdx.y, parts = gridDim.x;
@@ -244,7 +216,7 @@ __global__ void __launch_bounds__(kNormThreads + 32U) hc_split_norm_cluster_kern
     if (tid >= kNormThreads) {  // the split warp: no shared memory of the cluster is touched
         asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
         asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
-        if (b == 0U) hc_split_body(r, m.partial, chunks, 4U * m.hidden, m.base, m.scale, m.iters, m.hc_eps, m.norm_eps, m.mixes);
+        if (b == 0U) hc_split_body(r, m, chunks);
         asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
         return;
     }
@@ -283,10 +255,8 @@ __global__ void __launch_bounds__(kNormThreads + 32U) hc_split_norm_cluster_kern
     }
     asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
     asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
-    float total = 0.0F;
-    for (std::uint32_t c = 0; c < parts; ++c) total = total + sq[c];
-    const float mean = total / static_cast<float>(nn);
-    const float rv = declared_rsqrt(mean + n.eps);
+    const float rv = ops::norm::rmsnorm_chunk_factor(sq, parts, nn, n.eps,
+        [](float value) { return declared_rsqrt(value); });
     for (std::uint32_t i = lo + tid; i < hi; i += kNormThreads) {
         const float y = n.weight[i] * (xs[i - lo] * rv);
         xs[i - lo] = y;
@@ -306,10 +276,21 @@ __global__ void __launch_bounds__(kNormThreads + 32U) hc_split_norm_cluster_kern
 }
 
 bool g_hc_cluster = false;
+bool g_hc_pdl = false;
 std::uint32_t g_hc_dot_warps = kDots;
 
 void launch_hc_partial(const float* stream_in, const std::uint16_t* fn, std::uint32_t total_n, std::uint32_t chunks,
                        std::uint32_t rows, float* partial, cudaStream_t stream) {
+    if (g_hc_pdl) {  // the PDL instantiations with programmatic stream serialization
+        using ::strix::cuda_core::launch_pdl;
+        if (g_hc_dot_warps == 5U)
+            STRIX_CUDA_CHECK(launch_pdl(hc_partial_kernel<5, true>, dim3(chunks, rows, kDots / 5U), dim3(5U * 32U), stream, stream_in, fn,
+                                        total_n, partial));
+        else
+            STRIX_CUDA_CHECK(launch_pdl(hc_partial_kernel<kDots, true>, dim3(chunks, rows, 1U), dim3(kDots * 32U), stream, stream_in, fn,
+                                        total_n, partial));
+        return;
+    }
     if (g_hc_dot_warps == 5U) hc_partial_kernel<5><<<dim3(chunks, rows, kDots / 5U), 5U * 32U, 0, stream>>>(stream_in, fn, total_n, partial);
     else hc_partial_kernel<kDots><<<dim3(chunks, rows, 1U), kDots * 32U, 0, stream>>>(stream_in, fn, total_n, partial);
     STRIX_CUDA_CHECK(cudaGetLastError());
@@ -325,14 +306,12 @@ __global__ void hc_residual_expand_kernel(const float* __restrict__ sub, std::ui
     if (pre_carry && i == 0U)
         for (int c = 0; c < 4; ++c) pre_carry[std::size_t{r} * 4U + c] = mix[c];
     const float sv = sub[std::size_t{r} * sub_stride + i];
+    // In-place expansion needs all four results before the first residual store.
     float res[4];
     for (int j = 0; j < 4; ++j) res[j] = residual[(std::size_t{r} * 4U + j) * hidden + i];
     float y[4];
-    for (int k = 0; k < 4; ++k) {
-        float s = 0.0F;
-        for (int j = 0; j < 4; ++j) s = s + mix[8 + j * 4 + k] * res[j];
-        y[k] = mix[4 + k] * sv + s;
-    }
+    for (int k = 0; k < 4; ++k)
+        y[k] = ::strix::hc::expand_at(sv, res, 1U, 0U, k, mix[4 + k], mix + 8, 4U, ::strix::hc::Store::f32);
     for (int k = 0; k < 4; ++k) out[(std::size_t{r} * 4U + k) * hidden + i] = y[k];
 }
 
@@ -373,6 +352,11 @@ void enqueue_hc_mixes_norm(const HcMixView& m, const NormView& n, cudaStream_t s
     // set_hc_norm_cluster(true) on compute capability 9.0+ (cached per device ordinal; API errors fail closed)
     const bool use = g_hc_cluster && parts <= kClusterParts && ::strix::cuda::arch::has_clusters();
     if (use) {
+        if (g_hc_pdl) {  // the same cluster launch with programmatic stream serialization (launch_pdl_cluster)
+            STRIX_CUDA_CHECK(::strix::cuda_core::launch_pdl_cluster(hc_split_norm_cluster_kernel<true>, dim3(parts, n.rows),
+                                                                     dim3(kNormThreads + 32U), parts, 0, stream, m, n, chunks));
+            return;
+        }
         cudaLaunchConfig_t cfg{};
         cfg.gridDim = dim3(parts, n.rows);
         cfg.blockDim = dim3(kNormThreads + 32U);
@@ -384,7 +368,12 @@ void enqueue_hc_mixes_norm(const HcMixView& m, const NormView& n, cudaStream_t s
         attr.val.clusterDim.z = 1;
         cfg.attrs = &attr;
         cfg.numAttrs = 1;
-        STRIX_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hc_split_norm_cluster_kernel, m, n, chunks));
+        STRIX_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hc_split_norm_cluster_kernel<false>, m, n, chunks));
+        return;
+    }
+    if (g_hc_pdl) {
+        STRIX_CUDA_CHECK(::strix::cuda_core::launch_pdl_smem(hc_split_norm_kernel<true>, dim3(1U + parts, n.rows), dim3(kNormThreads),
+                                                             n.n * sizeof(float), stream, m, n, chunks));
         return;
     }
     hc_split_norm_kernel<<<dim3(1U + parts, n.rows), kNormThreads,
@@ -393,6 +382,7 @@ void enqueue_hc_mixes_norm(const HcMixView& m, const NormView& n, cudaStream_t s
 }
 
 void set_hc_norm_cluster(bool on) { g_hc_cluster = on; }
+void set_hc_pdl(bool on) { g_hc_pdl = on; }
 void set_hc_partial_warps(unsigned warps) { g_hc_dot_warps = warps == 5U ? 5U : kDots; }
 
 void enqueue_hc_expand(const HcExpandView& v, cudaStream_t stream) {

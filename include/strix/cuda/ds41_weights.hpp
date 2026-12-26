@@ -13,6 +13,8 @@
 
 #include "strix/deepseek41_model.hpp"
 
+#include "strix/weight/formats/bf16_exponent_band.hpp"
+
 #include <algorithm>
 #include <map>
 #include <stdexcept>
@@ -80,6 +82,34 @@ public:
         std::copy_n(b.data(), out.size() * sizeof(T), reinterpret_cast<std::uint8_t*>(out.data()));
         return out;
     }
+    // Admit only bitwise BF16 expansions, including signed zeros and NaN payloads.
+    bool try_band(const std::string& name, unsigned rows, unsigned width,
+                  DeviceBuffer<std::uint8_t>& device, std::size_t& pitch) {
+        const auto& t = tensor(name);
+        if (t.ggml_type != 0 || t.byte_size != std::size_t(rows) * width * 4) return false;
+        auto image = ::strix::weight::bf16_band::pack_expanded(host_as<float>(name), rows, width);
+        if (image.bytes.empty()) return false;
+        device.resize(image.bytes.size());
+        uploader_.upload_from_host(device.get(), image.bytes.data(), image.bytes.size());
+        pitch = image.plan.pitch;
+        return true;
+    }
+    // F16 projections may store exact expansions of BF16 weights. Admit only
+    // finite values whose FP32 bit pattern survives the BF16 representation.
+    const std::uint16_t* projection(const std::string& name, const std::uint8_t*& band) {
+        const auto& t = tensor(name);
+        band = nullptr;
+        if (t.ggml_type != 1 || t.dimensions.size() != 2) return device_f16_async(name);
+        const auto image = ::strix::weight::bf16_band::pack_half(host_as<std::uint16_t>(name), t.dimensions[1], t.dimensions[0]);
+        if (image.bytes.empty()) return device_f16_async(name);
+        auto& dst = bands_[name];
+        if (!dst.size()) {
+            dst.resize(image.bytes.size());
+            uploader_.upload_from_host(dst.get(), image.bytes.data(), image.bytes.size());
+        }
+        band = dst.get();
+        return nullptr;
+    }
     // Queues a pipelined pinned H2D upload without stalling the host; call order_uploads(stream) or drain_uploads()
     // before reading the returned pointer on another stream.
     const std::uint8_t* device_async(const std::string& name) {
@@ -128,7 +158,7 @@ public:
     void order_uploads(cudaStream_t consumer_stream) { uploader_.order_after(consumer_stream); }
     void drain_uploads() { uploader_.drain(); }
     void release_staging() noexcept { uploader_.release(); }
-    void release(const std::string& name) { device_.erase(name); }
+    void release(const std::string& name) { device_.erase(name); bands_.erase(name); }
 
 private:
     [[nodiscard]] std::pair<const ::strix::cuda::core::PositionedFile*, std::uint64_t> locate(
@@ -148,7 +178,7 @@ private:
     std::map<std::string, const gguf::TensorInfo*> overlay_index_;
     std::uint64_t overlay_bytes_ = 0;
     ::strix::cuda::core::PinnedUploadRing uploader_;
-    std::map<std::string, DeviceBuffer<std::uint8_t>> device_;
+    std::map<std::string, DeviceBuffer<std::uint8_t>> device_, bands_;
 };
 
 }  // namespace strix::ds41::cuda

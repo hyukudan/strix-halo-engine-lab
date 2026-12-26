@@ -22,7 +22,7 @@ REQUIRED = {"id", "backend", "arch", "op", "form", "weights", "act", "max_rows",
             "identity", "source", "launcher", "mode"}
 OPTIONAL = {"capturable", "cost", "workspace", "exact", "additional_arches", "cuda_feature"}
 OPS = {"linear", "norm", "combine", "elementwise", "mix", "select", "gather", "store", "attend", "argmax", "route", "head", "inject"}
-OPERANDS = {"f32_fma", "f16_mma", "bf16_mma", "fp8_mma", "i8_dp4a"}
+OPERANDS = {"f32_fma", "f16_mma", "bf16_mma", "fp8_mma", "fp4_mma", "i8_dp4a"}
 ARCH = {"cuda": "sm120", "hip": "gfx1151"}
 CUDA_TARGETS = {"portable": {"sm89", "sm120", "sm121"},
                 "pdl": {"sm120", "sm121"}, "native_nvfp4": {"sm120", "sm121"}}

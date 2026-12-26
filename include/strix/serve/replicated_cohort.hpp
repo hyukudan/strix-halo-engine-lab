@@ -176,6 +176,10 @@ public:
     std::span<const float> read_row_logits(std::uint32_t lane, std::uint32_t row) override;
     std::uint32_t sample_row(std::uint32_t lane, std::uint32_t row, TokenSampler& sampler,
                              std::uint64_t position) override;
+    // GPU/local lane fork: forwarded to `local_` and replicated to rank 1 via kRecLaneFork with
+    // refusal rollback (identical to restore_lane) so TP2 ranks never diverge.
+    [[nodiscard]] bool supports_lane_fork() const override;
+    [[nodiscard]] bool fork_lane_from(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) override;
     void commit(std::span<const std::uint32_t> accept) override;
     [[nodiscard]] bool selected_commit_pending() const override { return local_.selected_commit_pending(); }
     [[nodiscard]] bool aborts_verify_lanes() const override {
@@ -248,14 +252,24 @@ public:
     [[nodiscard]] std::uint64_t lane_reuse_limit(std::uint32_t lane) const override { return local_.lane_reuse_limit(lane); }
     [[nodiscard]] std::uint64_t lane_restore_alignment() const override { return local_.lane_restore_alignment(); }
     // Lane state files: rank 0 writes / reads its share at file + ".r0" now; the same record makes rank 1 write / read
-    // its share of the same handle at file + ".r1" (on its own disk). save_lane_state returns only after rank 1 wrote
-    // its share (two control messages), so the home never publishes a turn whose rank 1 share is missing; a load is
-    // applied before the next call. A rank 1 file that cannot be written or read stops the pair (rank 0 has already
-    // installed its share's handle on a load).
+    // its share of the same handle at file + ".r1" (on its own disk). Both save_lane_state and load_lane_state wait
+    // for rank 1's reply (two control messages) so the home never publishes a turn whose rank 1 share failed to write,
+    // and a failed rank 1 read or write throws on rank 0 without stopping the pair (rank 1 gives up the failed load
+    // handle and keeps running; named-session save_turn / load_turn propagate the error while best-effort disk root
+    // persistence degrades cleanly to a cold prefill).
     [[nodiscard]] bool lane_state_files() const override;
+    // Multi-rank save/prune/discard serialize control messages over the owner-thread transport link.
+    [[nodiscard]] bool lane_state_files_async_safe() const override { return false; }
     void save_lane_state(const session::RankState& state, const std::string& file) override;
+    [[nodiscard]] std::optional<std::vector<LaneStateFileDigest>> save_lane_state_digested(
+        const session::RankState& state, const std::string& file) override;
     [[nodiscard]] session::RankState load_lane_state(const std::string& file) override;
+    [[nodiscard]] bool load_lane_state_verified(
+        const std::string& file, std::span<const LaneStateFileDigest> expected,
+        session::RankState& out) override;
     [[nodiscard]] std::vector<std::string> lane_state_local_files(const std::string& file) const override;
+    void prune_lane_state_generations(const std::string& directory, std::string_view keep_generation) override;
+    void discard_lane_state_generation(const std::string& directory, std::string_view generation) override;
     [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override;
     [[nodiscard]] std::uint32_t prompt_route_class(std::uint64_t rows) const override;
     void prefill_group(std::span<const CohortPrompt> members) override;
@@ -287,6 +301,9 @@ public:
     void keepalive();
     // Owner thread only, at a completed decoder boundary. The control call
     // serializes the final deferred commit ahead of the checkpoint vote.
+    // Single-lane v1 bindings require live <= 1; bindings providing
+    // ClusterHandoffHooks::quiesce_lanes validate and split live >= 2 lanes
+    // immediately without draining (0 B KV wire).
     [[nodiscard]] bool handoff(ClusterOwnership target, std::uint32_t live);
     // Install once before constructing the session. Its queue must outlive
     // admission. Wake an idle owner immediately via its existing control path.
@@ -343,7 +360,9 @@ private:
     std::vector<Bind> binds_;
     ReplicaLaneStats lane_stats_{};
     std::uint64_t lane_feedback_round_ = 0;  // the round whose block answers the last capture / load sent
+    std::uint64_t loading_lane_handle_ = 0;  // handle of a load_lane_state in flight (failed load != budget eviction)
     bool lane_records_deferred_ = false, lane_feedback_due_ = false, peer_more_ = false, peer_refused_ = false;
+    bool peer_save_failed_ = false, peer_load_failed_ = false;
     bool closed_ = false;
     bool aborted_ = false;  // closed by a failure (abort_replica), not by close()
 };

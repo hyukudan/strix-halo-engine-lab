@@ -19,6 +19,7 @@ struct HostTraits {
     static float inv_sqrt(float x) { return 1.0F / std::sqrt(x); }
     static void launch(const float* x, const void* w, Format format, unsigned n, float eps,
                        float* y, unsigned rows, void* stream);
+    static void launch_residual(const strix::ops::norm::ResidualNormView<HostTraits>& view, void* stream);
     static float load(const void* w, Format format, std::size_t i) {
         if (format == Format::f32) return static_cast<const float*>(w)[i];
         const auto bits = static_cast<const std::uint16_t*>(w)[i];
@@ -49,6 +50,11 @@ void HostTraits::launch(const float* x, const void* w, Format format, unsigned n
                         float* y, unsigned rows, void* stream) {
     require(stream == &checks, "stream forwarding");
     strix::ops::norm::reference<HostTraits>(x, w, format, n, eps, y, rows);
+}
+
+void HostTraits::launch_residual(const strix::ops::norm::ResidualNormView<HostTraits>& view, void* stream) {
+    require(stream == &checks, "residual stream forwarding");
+    strix::ops::norm::reference_residual<HostTraits>(view);
 }
 
 // Independent recursive evaluation of GLM's halving tree (bit-reversed leaves).
@@ -126,6 +132,43 @@ void bf16_double_case(unsigned n, bool weighted) {
     }
 }
 
+template <class TraitsT, strix::ops::norm::ResidualForm Form>
+void residual_case(unsigned n, bool weighted, bool write_sum) {
+    constexpr unsigned rows = 3U;
+    const std::size_t count = static_cast<std::size_t>(rows) * n;
+    std::vector<float> a(count), b(count), w(n), ref_sum(count), ref_y(count), got_sum(count, -9.0F), got_y(count, -7.0F);
+    for (std::size_t i = 0; i < count; ++i) {
+        a[i] = std::sin(0.29F * static_cast<float>(i) + 0.3F) * 2.5F;
+        b[i] = std::cos(0.41F * static_cast<float>(i) - 0.2F) * 1.75F;
+    }
+    if (count > 0U) a[0] = -0.0F;
+    for (unsigned i = 0; i < n; ++i) w[i] = 0.75F + 0.05F * static_cast<float>(i % 11U);
+    for (std::size_t i = 0; i < count; ++i)
+        ref_sum[i] = strix::ops::norm::residual_combine<Form>(a[i], b[i]);
+    const void* wp = weighted ? static_cast<const void*>(w.data()) : nullptr;
+    strix::ops::norm::reference<TraitsT>(ref_sum.data(), wp, Format::f32, n, 1e-5F, ref_y.data(), rows);
+
+    const std::vector<float> a_orig = a, b_orig = b;
+    strix::ops::norm::ResidualNormView<TraitsT> view{
+        a.data(), b.data(), write_sum ? got_sum.data() : nullptr, wp, Format::f32, n, 1e-5F, got_y.data(), rows};
+    if constexpr (std::is_same_v<TraitsT, HostTraits> && Form == strix::ops::norm::ResidualForm::plain) {
+        Norm::run(view, &checks);
+    } else {
+        strix::ops::norm::reference_residual<TraitsT, Form>(view);
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        require(bits_equal(got_y[i], ref_y[i]), "residual norm output bits");
+        require(bits_equal(a[i], a_orig[i]) && bits_equal(b[i], b_orig[i]), "residual norm inputs unmodified");
+        if (write_sum) require(bits_equal(got_sum[i], ref_sum[i]), "residual norm sum_out bits");
+    }
+    // In-place aliasing (y == a, sum_out == nullptr)
+    std::vector<float> a_inplace = a_orig;
+    strix::ops::norm::ResidualNormView<TraitsT> ip_view{
+        a_inplace.data(), b.data(), nullptr, wp, Format::f32, n, 1e-5F, a_inplace.data(), rows};
+    strix::ops::norm::reference_residual<TraitsT, Form>(ip_view);
+    for (std::size_t i = 0; i < count; ++i) require(bits_equal(a_inplace[i], ref_y[i]), "residual norm in-place bits");
+}
+
 }  // namespace
 
 int main() {
@@ -143,6 +186,15 @@ int main() {
         static_assert(strix::ops::norm::output_form_of<HostTraits>() == strix::ops::norm::OutputForm::plain);
         for (unsigned n : {1U, 96U, 512U, 1536U, 3072U})
             for (bool weighted : {false, true}) bf16_double_case(n, weighted);
+        for (unsigned n : {1U, 96U, 512U, 1536U})
+            for (bool weighted : {false, true})
+                for (bool write_sum : {false, true}) {
+                    residual_case<HostTraits, strix::ops::norm::ResidualForm::plain>(n, weighted, write_sum);
+                    residual_case<HostTraits, strix::ops::norm::ResidualForm::bf16_sum>(n, weighted, write_sum);
+                    residual_case<HostTraits, strix::ops::norm::ResidualForm::bf16_steps>(n, weighted, write_sum);
+                    residual_case<Bf16DoubleTraits, strix::ops::norm::ResidualForm::plain>(n, weighted, write_sum);
+                    residual_case<Bf16DoubleTraits, strix::ops::norm::ResidualForm::bf16_steps>(n, weighted, write_sum);
+                }
         float zero[4] = {}, y[4] = {1, 1, 1, 1};
         strix::ops::norm::reference<HostTraits>(zero, nullptr, Format::f32, 4, Norm::epsilon, y, 1);
         for (float value : y) require(value == 0.0F, "zero row");

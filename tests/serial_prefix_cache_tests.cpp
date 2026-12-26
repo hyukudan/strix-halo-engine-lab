@@ -674,6 +674,84 @@ int main() {
 
     producer_recipe_cases(model,layout,state_memory,session,generations,transfer);
 
+    {
+        // Compact occupied_kv_v1 prefix snapshot: copies only [0, prefix.size()) per KV layer
+        // instead of the full context_tokens capacity, preserving exact semantics for occupied rows.
+        auto compact_allocator = std::make_shared<VectorAllocator>();
+        const std::vector<std::uint32_t> short_prefix{101U, 102U, 103U};
+        auto compact_session = session;
+        compact_session.next_position = short_prefix.size();
+        compact_session.committed_tokens = short_prefix.size();
+        compact_session.arithmetic_lineage = {};
+        for (std::uint64_t pos = 0; pos < short_prefix.size(); ++pos) {
+            compact_session.arithmetic_lineage = strix::prepare_serial_row_lineage(
+                compact_session.arithmetic_lineage, pos, compact_session.execution_identity, 0x1234U);
+        }
+
+        auto full_entry = strix::SerialPrefixCacheEntry::capture(
+            model, short_prefix, compact_session, layout, state_memory,
+            *compact_allocator, generations, transfer, 64U, std::nullopt,
+            strix::SessionSnapshotPolicy::full_components);
+        auto compact_entry = strix::SerialPrefixCacheEntry::capture(
+            model, short_prefix, compact_session, layout, state_memory,
+            *compact_allocator, generations, transfer, 64U, std::nullopt,
+            strix::SessionSnapshotPolicy::occupied_kv_v1);
+
+        const auto full_bytes = full_entry.memory().device_section_bytes + full_entry.memory().host_section_bytes;
+        const auto compact_bytes = compact_entry.memory().device_section_bytes + compact_entry.memory().host_section_bytes;
+        expect(compact_entry.valid() && compact_entry.prefix().snapshot.policy == strix::SessionSnapshotPolicy::occupied_kv_v1,
+               "occupied_kv_v1 prefix entry is valid");
+        expect(compact_bytes < full_bytes,
+               "occupied_kv_v1 prefix snapshot is strictly smaller than full_components for short prefixes");
+
+        strix::SerialPrefixCache compact_pool(2U, compact_bytes);
+        expect(compact_pool.insert(std::move(compact_entry), compact_allocator) == strix::SerialPrefixCacheAdmission::inserted,
+               "occupied_kv_v1 prefix entry fits in compact byte budget");
+        auto hit = compact_pool.find(
+            short_prefix, compact_session.execution_identity,
+            compact_session.runtime_compatibility_identity, compact_session.state_layout_identity);
+        expect(hit != nullptr, "occupied_kv_v1 prefix entry matches lookup");
+
+        std::vector<std::uint8_t> dst_device(static_cast<std::size_t>(layout.device_total_bytes), 0xEEU);
+        std::vector<std::uint8_t> dst_host(static_cast<std::size_t>(layout.host_total_bytes), 0xDDU);
+        strix::SessionStateMemoryBinding dst_memory = state_memory;
+        dst_memory.device_base = reinterpret_cast<std::uintptr_t>(dst_device.data());
+        dst_memory.host_base = reinterpret_cast<std::uintptr_t>(dst_host.data());
+
+        auto restored_session = compact_session;
+        restored_session.next_position = 0;
+        restored_session.committed_tokens = 0;
+        restored_session.arithmetic_lineage = {};
+        hit->restore(restored_session, model, layout, dst_memory, transfer, short_prefix);
+        expect(restored_session.next_position == short_prefix.size() &&
+               restored_session.committed_tokens == short_prefix.size(),
+               "occupied_kv_v1 restore updates session position and committed tokens");
+
+        const auto* kv_alloc = strix::find_session_state_allocation(layout, strix::SessionStateComponent::attention_kv);
+        expect(kv_alloc != nullptr, "attention_kv allocation exists");
+        const auto kv_row = kv_alloc->bytes / (model.full_attention_layers * layout.context_tokens);
+        const auto kv_stride = layout.context_tokens * kv_row;
+        const auto occupied_bytes = short_prefix.size() * kv_row;
+        const auto* src_dev = reinterpret_cast<const std::uint8_t*>(state_memory.device_base);
+        bool occupied_match = true;
+        bool tail_untouched = true;
+        for (std::uint64_t layer = 0; layer < model.full_attention_layers; ++layer) {
+            const auto layer_off = static_cast<std::size_t>(kv_alloc->offset + layer * kv_stride);
+            if (std::memcmp(dst_device.data() + layer_off, src_dev + layer_off,
+                            static_cast<std::size_t>(occupied_bytes)) != 0) {
+                occupied_match = false;
+            }
+            for (std::uint64_t b = occupied_bytes; b < kv_stride; ++b) {
+                if (dst_device[layer_off + static_cast<std::size_t>(b)] != 0xEEU) {
+                    tail_untouched = false;
+                    break;
+                }
+            }
+        }
+        expect(occupied_match, "occupied_kv_v1 restore copies occupied KV rows bit-exactly across all layers");
+        expect(tail_untouched, "occupied_kv_v1 restore does not touch inactive KV capacity");
+    }
+
     if (failures == 0) {
         std::cout
             << "serial prefix cache tests passed\n";

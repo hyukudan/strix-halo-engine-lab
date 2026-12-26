@@ -27,8 +27,13 @@ struct LayerVisit {
     unsigned logical_layer;
 };
 
-// KV rows of the looped range: one row set per pass (native loops), or the pass-0 rows shared by every later pass.
-enum class LoopKv : std::uint8_t { per_pass, shared_first };
+// KV rows of the looped range: one row set per pass (native loops), the pass-0 rows shared by every later pass, or
+// prefix_window (pass 1+ reads pass 0's KV rows union its own kv_window-token sliding window, retaining only the window;
+// state_slots() stays visits()).
+enum class LoopKv : std::uint8_t { per_pass, shared_first, prefix_window };
+// Core-pass boundary residual mixing rule: restore the saved core entry before each pass > 0 (native Inkling), or
+// carry the hidden state forward across passes and apply learned damping gates via on_pass_end (GLM-5.4).
+enum class LoopMix : std::uint8_t { restore_entry, damp_gate };
 // Recurrent (GDN / KDA) state of the looped range: one state per pass, pass 0 owns it and later passes read a
 // snapshot that is restored after the token, or only pass 0 carries recurrent state.
 enum class LoopState : std::uint8_t { per_pass, snapshot_restore, pass0_only };
@@ -36,7 +41,19 @@ enum class LoopState : std::uint8_t { per_pass, snapshot_restore, pass0_only };
 enum class LoopExit : std::uint8_t { fixed, extrapolate };
 
 [[nodiscard]] constexpr std::string_view loop_kv_name(LoopKv kv) {
-    return kv == LoopKv::per_pass ? "per_pass" : "shared_first";
+    switch (kv) {
+    case LoopKv::per_pass: return "per_pass";
+    case LoopKv::shared_first: return "shared_first";
+    case LoopKv::prefix_window: return "prefix_window";
+    }
+    return "per_pass";
+}
+[[nodiscard]] constexpr std::string_view loop_mix_name(LoopMix mix) {
+    switch (mix) {
+    case LoopMix::restore_entry: return "restore_entry";
+    case LoopMix::damp_gate: return "damp_gate";
+    }
+    return "restore_entry";
 }
 [[nodiscard]] constexpr std::string_view loop_state_name(LoopState state) {
     switch (state) {
@@ -64,6 +81,9 @@ struct LoopPlan {
     // coda from pass k (through the exit bridge of the adapter). 0: off, every row runs every pass (the stock plan).
     double exit_threshold = 0.0;
     unsigned exit_min_passes = 1;
+    // Appended at the end so all existing aggregate initializers ({layers, first, end, passes, ...}) stay valid.
+    unsigned kv_window = 0;                 // sliding-window length for LoopKv::prefix_window (e.g. 128 for GLM-5.4)
+    LoopMix mix = LoopMix::restore_entry;   // core-pass boundary residual mixing rule
 
     // An unlooped plan of `count` layers (one pass, empty range): the stock schedule.
     [[nodiscard]] static constexpr LoopPlan flat(unsigned count) { return {count, 0, 0, 1}; }
@@ -106,18 +126,32 @@ struct LoopPlan {
         return {layer, pass, ordinal};
     }
 
-    // Persistent state slots of the plan: one per visit with per-pass KV, one per physical layer when every later
-    // pass shares the pass-0 rows.
+    // Persistent state slots of the plan: one per visit with per_pass / prefix_window KV, one per physical layer when
+    // every later pass shares the pass-0 rows (shared_first).
     [[nodiscard]] constexpr unsigned state_slots() const {
-        return kv == LoopKv::per_pass ? visits() : layers;
+        return kv == LoopKv::shared_first ? layers : visits();
     }
-    // Slot of (layer, pass): visit order with per-pass KV, the physical layer with shared_first.
+    // Base slot for extra/MTP persistent state outside the trunk visit schedule.
+    // Extra/MTP layers must start at state_slots() (e.g. 106 for per_pass/prefix_window, 78 for shared_first on
+    // {78, 26, 54, 2}) so MTP layer 78 never collides with (layer 50, pass 1) in state_slot (78) or
+    // (layer 26, pass 1) in trunk_first_slot (78).
+    [[nodiscard]] constexpr unsigned mtp_state_slot() const { return state_slots(); }
+    // Slot of (layer, pass): visit order with per_pass / prefix_window KV, the physical layer with shared_first.
     [[nodiscard]] constexpr unsigned state_slot(unsigned layer, unsigned pass) const {
         if (layer >= layers || pass >= (is_core(layer) ? passes : 1U))
             throw std::out_of_range("invalid looped layer/pass");
         if (kv == LoopKv::shared_first) return layer;
         if (is_core(layer)) return layer + pass * core_width();
         return layer < first ? layer : layer + (passes - 1U) * core_width();
+    }
+    // Pass-0 state slot read as the prefix KV cache for a visit (used by LoopKv::prefix_window).
+    [[nodiscard]] constexpr unsigned prefix_slot(LayerVisit v) const {
+        if (!valid_visit(v)) throw std::out_of_range("invalid loop visit");
+        return state_slot(v.physical_layer, 0U);
+    }
+    // True when `v` retains only a sliding window (kv_window) over its own pass while reading pass 0 as prefix.
+    [[nodiscard]] constexpr bool windowed(LayerVisit v) const {
+        return kv == LoopKv::prefix_window && is_core(v.physical_layer) && v.pass > 0U;
     }
 
     // Per-pass storage that keeps an existing physical trunk in place. The coda retains its

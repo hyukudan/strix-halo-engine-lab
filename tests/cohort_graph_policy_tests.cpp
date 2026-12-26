@@ -101,4 +101,14 @@ int main(int argc, char** argv) {
           "single-lane DFlash graph policy changed");
     check(strix::serve::resolve_forward_graph_opt_in("STRIX_HY4_WIDTH_GRAPHS") == hy4,
           "Hy4 verify graph policy changed");
+
+    // UMA zero-copy graph input gate: admitted only on integrated HIP devices with opt-in enabled.
+    check(strix::serve::forward_graph_uma_zero_copy_admitted(true, true, true),
+          "UMA zero-copy should be admitted on integrated HIP when enabled");
+    check(!strix::serve::forward_graph_uma_zero_copy_admitted(true, false, true),
+          "UMA zero-copy must stay off on discrete HIP devices");
+    check(!strix::serve::forward_graph_uma_zero_copy_admitted(false, true, true),
+          "UMA zero-copy must stay off on non-HIP backends");
+    check(!strix::serve::forward_graph_uma_zero_copy_admitted(true, true, false),
+          "UMA zero-copy must respect explicit opt-out");
 }

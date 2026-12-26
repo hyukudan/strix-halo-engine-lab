@@ -64,9 +64,11 @@ struct Resolved {
 using Lookup = profile::Lookup;
 
 // The decode exchange can be absent, loaded for later use, or active at startup.
+// When a direct DeviceExchange (usb4gpu) is open, unset STRIX_MM_XFER defaults to off so decode routes through
+// Communicator::device_exchange(); explicit STRIX_MM_XFER=on|load|off overrides.
 enum class DecodeExchange { off, loaded, active };
-DecodeExchange decode_exchange(const Lookup& env);
-xport::ExchangeFormat decode_wire_format(const Lookup& env);  // decode_wire(env).format
+DecodeExchange decode_exchange(const Lookup& env, bool direct_available = false);
+xport::ExchangeFormat decode_wire_format(const Lookup& env, bool direct_available = false);  // decode_wire(env, direct_available).format
 std::string_view decode_exchange_name(DecodeExchange mode);
 
 bool baseline(const Lookup& env);                 // STRIX_MM_BASELINE set and not 0
@@ -99,43 +101,55 @@ struct PrefillPolicy {
     bool bundle_column = false;                    // the product profile's column applies the bundle members
     bool bundle_from_profile = false;              // ... and the switch is unset: the word selected the bundle
     // STRIX_TP2_EXCHANGE_FMT (shared trait, xport/exchange_format.hpp): an explicit f16 = named FAST policy
-    // tp2-xchg-f16-v0 (throws under STRIX_MM_BASELINE=1); default f32 in every profile (the FAST bundle does not select it).
+    // tp2-xchg-f16-v0 (throws under STRIX_MM_BASELINE=1); default f32 under EXACT/quality/standard/baseline, bf16 under
+    // --profile fast and i8b64 under --profile turbo when the packed prefill route is eligible (STRIX_MM_PFX=on,
+    // STRIX_MM_SERVE_PFX not 0; STRIX_TP2_WIRE_INT8=0 drops turbo back to bf16).
     strix::xport::ExchangeFormat exchange_fmt = strix::xport::ExchangeFormat::f32;
     std::string exchange_fmt_reason;
 };
 // STRIX_MINIMAX_XPORT_FMT (xport/pair_exchange_adapter.hpp, the per-engine switch of the shared pair adapter): the wire
 // format of the TP2 prefill joins (the attention and the MoE partial of every layer), f32 | bf16 | i8b64 | i4b64,
-// default f32. It selects the format the packed prefill route already runs, so a value has the policy, the cache
-// identity and the rank fingerprint of the same value of STRIX_TP2_EXCHANGE_FMT (same kernels, same bits). bf16 needs
-// --profile fast or turbo, the block formats turbo; a baseline refuses both.
+// default f32 under EXACT/quality/standard/baseline, bf16 under --profile fast and i8b64 under --profile turbo (when
+// PFX is eligible; STRIX_TP2_WIRE_INT8=0 drops turbo back to bf16). It selects the format the packed prefill route
+// already runs, so a value has the policy, the cache identity and the rank fingerprint of the same value of
+// STRIX_TP2_EXCHANGE_FMT (same kernels, same bits). bf16 needs --profile fast or turbo, the block formats turbo; a
+// baseline refuses both.
 inline constexpr strix::xport::PairWireBinding kPrefillWire{
     .engine = "minimax", .env = "STRIX_MINIMAX_XPORT_FMT", .formats = strix::xport::kPairJoinFormats};
-// STRIX_MM_DECODE_WIRE_BF16 = 0 | 1 (unset: 1 under --profile fast / turbo with the baseline off, else 0): the wire format of the TP2 decode joins (the attention and the MoE
-// half-sum of every layer through the decode exchanger), bound to the shared pair adapter (xport/pair_exchange_adapter
-// .hpp): 1 selects its bf16 row (FAST class, the same RNE operands as the prefill joins), admitted by resolve_pair_wire
-// (FAST / TURBO, baseline off). The identity prefix differs from kPrefillWire: the decode join is a separate numerical
-// choice with its own identity, "minimax-decode-xjoin-bf16-rne-v1".
+// STRIX_MM_DECODE_WIRE_BF16 = 0 | 1 (unset: bf16 under --profile fast, i8b64 under --profile turbo, else f32;
+// STRIX_TP2_WIRE_INT8=1 selects i8b64 under turbo and =0 drops turbo back to bf16): the wire format of the TP2 decode
+// joins (the attention and the MoE half-sum of every layer through the decode exchanger), bound to the shared pair
+// adapter (xport/pair_exchange_adapter.hpp).
 inline constexpr strix::xport::PairWireBinding kDecodeWire{
     .engine = "minimax-decode", .env = "STRIX_MM_DECODE_WIRE_BF16",
-    .formats = std::span<const strix::xport::PairWireCapability>(strix::xport::kPairJoinFormats, 1)};
+    .formats = std::span<const strix::xport::PairWireCapability>(strix::xport::kPairJoinFormats, 2)};
 inline constexpr std::string_view kDecodeWireIdentity = "minimax-decode-xjoin-bf16-rne-v1";
+inline constexpr std::string_view kDecodeWireInt8Identity = "minimax-decode-xjoin-i8b64-maxabs-v1";
 // The one resolution of the decode wire (startup check, engine binding, effective config). Throws
 // std::invalid_argument for a value other than 0 / 1 and for an explicit 1 outside FAST / TURBO or under a baseline.
-strix::xport::PairWire decode_wire(const Lookup& env);
+// When direct_available is true and the decode exchanger is off by default, profile-selected packed wires decline to f32
+// while explicitly requested ones stay armed so the engine refuses them.
+strix::xport::PairWire decode_wire(const Lookup& env, bool direct_available = false);
 // The one request for the prefill wire format: the engine switch when it is set, else STRIX_TP2_EXCHANGE_FMT (nullptr:
 // neither is set). Throws std::invalid_argument for a value the binding does not run, a tier or a baseline that does
 // not admit it, and when the two switches name different formats.
-const char* prefill_wire_request(const Lookup& env);
+// When direct_available is true and PFX is not explicitly enabled, profile-selected packed wires decline to nullptr (f32)
+// while explicitly requested ones stay armed so the engine refuses them.
+const char* prefill_wire_request(const Lookup& env, bool direct_available = false);
 // Static execution guards, also used by the engine receipt after runtime control changes.
 const char* msa_flash_decline_reason(bool rework, bool fused, unsigned layers);
-PrefillPolicy prefill_policy(const Lookup& env);
+PrefillPolicy prefill_policy(const Lookup& env, bool direct_available = false);
 // Reference estimate using the shared pair rule and 8K FAST costs, extrapolated to rows. Assumes +41.6 GB/node
 // for whole stage layers and 31 GB free; neither is a runtime measurement or pipeline qualification.
 // Execution stays TP2: slices are fixed at load (engine.hip:89-91,1120-1131), with no pipeline implementation.
 // The returned choice is diagnostic only and must never select the execution route.
 strix::pair::PipelineChoice pair_pipeline_choice(std::uint64_t rows);
 const profile::Engine& profile_engine();                 // tag "minimax-pair", table profile_table
-profile::Resolution profile_resolution(const Lookup& env, std::optional<unsigned> rank = {});
+profile::Resolution profile_resolution(const Lookup& env, std::optional<unsigned> rank = {}, bool direct_available = false);
+// Post-transport reconciliation when a direct DeviceExchange is open: decline profile-selected packed decode/prefill
+// wires to f32 (exporting their FP32 values and recording declines) when their exchange module is inactive. Explicitly
+// requested packed wires are left untouched so Engine::agree_pair() still refuses them.
+void decline_direct_profile_wires(bool direct_available, bool decode_xfer_active, bool prefill_pfx_active);
 ::strix::session::kv_precision::Resolution rank_kv_resolution(const ::strix::session::kv_precision::Request& request, const Lookup& env);
 // Product profile (default|fast|quality|turbo) and TURBO weight toggle of strix-minimax-rank and strix-minimax-serve:
 // print_or_apply() takes '--profile NAME' (a product name) and --turbo-weights / --turbo-weight-bits /

@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "strix/lever.hpp"
+#include "strix/pair/bf16_wire.hpp"
 #include "strix/pair/pipe.hpp"
 #include "strix/pair/stage_map.hpp"
 #include "strix/plan/rank_split.hpp"
@@ -39,7 +40,73 @@ inline constexpr std::uint64_t token_magic = 0x314e4b5459414c53ULL;  // decode t
 inline constexpr std::uint64_t stop_magic = 0x31504f5459414c53ULL;   // decode stop
 inline constexpr std::size_t decode_header_bytes = 4U * sizeof(std::uint64_t);
 inline constexpr std::uint64_t state_magic = 0x31544154535941ULL;    // end-of-prefill state relay to the decoder
-enum Word : std::size_t { w_magic = 0, w_start = 2, w_rows = 3, w_bytes = 4, w_identity = 5, w_tokens = 6, w_cut = 7 };
+enum Word : std::size_t { w_magic = 0, w_start = 2, w_rows = 3, w_bytes = 4, w_identity = 5, w_tokens = 6, w_cut = 7, w_format = 8 };
+
+// Wire format of residual rows on a layer-pipeline seam.
+// - fp32 (default): 4 bytes per value, raw FP32 words.
+// - bf16_exact: 2 bytes per value (strix/pair/bf16_wire.hpp), exact high halves of BF16-rounded FP32 words; fail-closed
+//   if any word has a non-zero low 16 bits. Cuts seam wire bytes in half with bitwise-identical FP32 rows on widen.
+enum class SeamFormat : std::uint64_t { fp32 = 0, bf16_exact = 1 };
+inline constexpr lever::Decl bf16_seam_lever{
+    .name = "pair-seam-bf16", .env = "STRIX_PAIR_SEAM_BF16", .exactness = lever::Exactness::bitwise,
+    .default_on = false, .source = "exact bfloat16 wire on the layer-pipeline seam (strix/pair/bf16_wire.hpp)"};
+
+[[nodiscard]] constexpr std::size_t seam_wire_bytes(std::size_t fp32_row_bytes, SeamFormat format) noexcept {
+    return format == SeamFormat::bf16_exact ? bf16_wire::wire_bytes(fp32_row_bytes / sizeof(float)) : fp32_row_bytes;
+}
+
+// Host exact BF16 seam packer: FP32 bytes -> exact BF16 wire bytes (half the size). Fail-closed on non-BF16 words.
+inline void pack_seam_bf16_exact(std::span<const std::byte> src_fp32, std::span<std::byte> dst_bf16) {
+    if (src_fp32.size() % sizeof(float) != 0U || dst_bf16.size() != bf16_wire::wire_bytes(src_fp32.size() / sizeof(float)))
+        throw std::invalid_argument("layer pipeline: exact BF16 seam pack size mismatch");
+    const std::size_t n = src_fp32.size() / sizeof(float);
+    bool all_exact = true;
+    for (std::size_t i = 0; i < n; ++i) {
+        float v = 0.0F;
+        std::memcpy(&v, src_fp32.data() + i * sizeof(float), sizeof(float));
+        bool exact = true;
+        const std::uint16_t h = bf16_wire::encode(v, exact);
+        all_exact = all_exact && exact;
+        std::memcpy(dst_bf16.data() + i * sizeof(std::uint16_t), &h, sizeof(std::uint16_t));
+    }
+    if (!all_exact)
+        throw std::runtime_error("layer pipeline: seam value is not a bfloat16 (exact BF16 wire refused)");
+}
+inline void unpack_seam_bf16_exact(std::span<const std::byte> src_bf16, std::span<std::byte> dst_fp32) {
+    if (src_bf16.size() % sizeof(std::uint16_t) != 0U || dst_fp32.size() != (src_bf16.size() / sizeof(std::uint16_t)) * sizeof(float))
+        throw std::invalid_argument("layer pipeline: exact BF16 seam unpack size mismatch");
+    const std::size_t n = src_bf16.size() / sizeof(std::uint16_t);
+    for (std::size_t i = 0; i < n; ++i) {
+        std::uint16_t h = 0;
+        std::memcpy(&h, src_bf16.data() + i * sizeof(std::uint16_t), sizeof(std::uint16_t));
+        const float v = bf16_wire::decode(h);
+        std::memcpy(dst_fp32.data() + i * sizeof(float), &v, sizeof(float));
+    }
+}
+inline void pack_seam_bf16_exact(std::span<const float> src, std::span<std::byte> dst_bf16) {
+    pack_seam_bf16_exact(std::as_bytes(src), dst_bf16);
+}
+inline void unpack_seam_bf16_exact(std::span<const std::byte> src_bf16, std::span<float> dst) {
+    unpack_seam_bf16_exact(src_bf16, std::as_writable_bytes(dst));
+}
+
+// Wrap a host FP32 residual buffer as a StageOps::seam callback for `format` (fp32: memcpy; bf16_exact: exact pack/unpack).
+// `buffer(fp32_bytes)` returns at least `fp32_bytes` of the engine's host FP32 residual rows for the window.
+inline std::function<void(PipeFrame&, bool, std::size_t)> host_seam_io(
+    std::function<std::span<std::byte>(std::size_t fp32_bytes)> buffer, SeamFormat format) {
+    return [buffer = std::move(buffer), format](PipeFrame& f, bool save, std::size_t wire_bytes) {
+        if (format == SeamFormat::fp32) {
+            auto buf = buffer(wire_bytes);
+            if (save) std::memcpy(f.payload.data(), buf.data(), wire_bytes);
+            else std::memcpy(buf.data(), f.payload.data(), wire_bytes);
+            return;
+        }
+        const std::size_t fp32_bytes = wire_bytes * 2U;
+        auto buf = buffer(fp32_bytes);
+        if (save) pack_seam_bf16_exact(buf.first(fp32_bytes), std::span<std::byte>(f.payload).first(wire_bytes));
+        else unpack_seam_bf16_exact(std::span<const std::byte>(f.payload).first(wire_bytes), buf.first(fp32_bytes));
+    };
+}
 
 inline std::uint64_t fnv(std::uint64_t hash, std::span<const std::uint32_t> values) {
     for (const auto v : values) { hash ^= v; hash *= 1099511628211ULL; }
@@ -114,9 +181,11 @@ struct WindowCost {
 
 // Consumer-side header check (PipeOptions::validate) of one link: returns the payload bytes.
 inline std::function<std::size_t(const PipeHeader&, std::uint64_t)> validator(
-    std::uint64_t identity, std::uint64_t count, std::uint32_t cut, std::uint32_t max_rows, std::size_t row_bytes) {
+    std::uint64_t identity, std::uint64_t count, std::uint32_t cut, std::uint32_t max_rows, std::size_t row_bytes,
+    SeamFormat format = SeamFormat::fp32) {
     return [=](const PipeHeader& h, std::uint64_t sequence) {
         if (h[w_magic] != seam_magic || h[1] != sequence || h[41] != count || h[w_cut] != cut || h[w_identity] != identity ||
+            h[w_format] != static_cast<std::uint64_t>(format) ||
             h[w_rows] == 0U || h[w_rows] > max_rows || h[w_bytes] != h[w_rows] * row_bytes)
             throw std::runtime_error("layer pipeline seam header mismatch (model, plan, prompt, cut or window)");
         return static_cast<std::size_t>(h[w_bytes]);
@@ -143,7 +212,8 @@ struct StageOps {
     // save: residual rows of the window -> frame (snapshot ordered after `forward`); load: frame -> residual rows.
     std::function<void(PipeFrame& frame, bool save, std::size_t bytes)> seam;
     std::function<void()> fence;
-    std::size_t row_bytes = 0;
+    std::size_t row_bytes = 0;  // wire bytes per seam row (for bf16_exact: seam_wire_bytes(fp32_row_bytes, SeamFormat::bf16_exact))
+    SeamFormat seam_format = SeamFormat::fp32;
     // Interleaved stages (prefill over a StageMap, below): run layers [first, last) for one window; first == 0 embeds
     // `tokens`, a later range finds its rows loaded by `seam`. Not used by the Placement form.
     std::function<void(std::span<const std::uint32_t> tokens, const Window& window, std::uint32_t first, std::uint32_t last,
@@ -209,7 +279,7 @@ inline PrefillStats prefill(const Placement& p, std::span<const std::uint32_t> p
             const auto l0 = Clock::now();
             const auto& h = frame.header;
             if (h[w_start] != win.start || h[w_rows] != win.rows || h[w_tokens] != fnv(14695981039346656037ULL, tokens) ||
-                h[w_cut] != p.first())
+                h[w_cut] != p.first() || h[w_format] != static_cast<std::uint64_t>(ops.seam_format))
                 throw std::runtime_error("layer pipeline seam window does not match this stage's window (position, rows, tokens)");
             ops.seam(frame, false, bytes);
             ops.fence();            // the slot is reused only after its rows are in the engine
@@ -227,6 +297,7 @@ inline PrefillStats prefill(const Placement& p, std::span<const std::uint32_t> p
             h[w_magic] = seam_magic; h[1] = w; h[41] = out->count();
             h[w_start] = win.start; h[w_rows] = win.rows; h[w_bytes] = bytes; h[w_identity] = identity;
             h[w_tokens] = fnv(14695981039346656037ULL, tokens); h[w_cut] = p.last();
+            h[w_format] = static_cast<std::uint64_t>(ops.seam_format);
             frame.resize(bytes);
             ops.seam(frame, true, bytes);
             if (frame.staging) frame.staging->seal(bytes);
@@ -255,9 +326,10 @@ struct DecodeOps {
     // head: the last stage computes the logits; top() returns their argmax (synchronizes).
     std::function<void(std::uint32_t token, bool head)> forward;
     std::function<std::uint32_t()> top;
-    std::function<void(std::span<std::byte>)> export_row;        // synchronizes
-    std::function<void(std::span<const std::byte>)> import_row;  // host bytes stay valid until the next forward returns
-    std::size_t row_bytes = 0;
+    std::function<void(std::span<std::byte>)> export_row;        // synchronizes; writes `row_bytes` (FP32) bytes
+    std::function<void(std::span<const std::byte>)> import_row;  // host bytes (`row_bytes` FP32) stay valid until the next forward returns
+    std::size_t row_bytes = 0;                                   // engine FP32 row bytes; wire size is seam_wire_bytes(row_bytes, seam_format)
+    SeamFormat seam_format = SeamFormat::fp32;
     // Interleaved stages (decode over a StageMap, below): one row through layers [first, last); first == 0 embeds `token`.
     std::function<void(std::uint32_t token, std::uint32_t first, std::uint32_t last, bool head)> range;
     // Pipelined speculation (optional, first stage of two or more; both set = on). The first stage is idle while the
@@ -281,6 +353,34 @@ struct DecodeStats {
     std::uint64_t guesses = 0, hits = 0;  // first stage with guess/rewind: guessed rows run / rows sent without a redo
 };
 
+namespace detail {
+struct DecodeWire {
+    const DecodeOps& ops;
+    std::vector<std::byte> fp32_row;
+
+    explicit DecodeWire(const DecodeOps& o)
+        : ops(o), fp32_row(o.seam_format == SeamFormat::bf16_exact ? o.row_bytes : 0U) {}
+
+    void export_row(std::span<std::byte> dst) {
+        if (ops.seam_format == SeamFormat::bf16_exact) {
+            ops.export_row(fp32_row);
+            pack_seam_bf16_exact(fp32_row, dst);
+        } else {
+            ops.export_row(dst);
+        }
+    }
+
+    void import_row(std::span<const std::byte> src) {
+        if (ops.seam_format == SeamFormat::bf16_exact) {
+            unpack_seam_bf16_exact(src, fp32_row);
+            ops.import_row(fp32_row);
+        } else {
+            ops.import_row(src);
+        }
+    }
+};
+}  // namespace detail
+
 // Greedy decode of `count` ids, the first one being `first_token` (known on the last stage only: the head of the
 // prefill). `up` / `down`: links to the previous / next stage (null at the ends). A pure greedy run returns the same
 // ids on every stage. A sampling visitor on the embedding stage owns the published IDs for that run.
@@ -292,7 +392,11 @@ inline DecodeStats decode(const Placement& p, std::uint32_t first_token, std::ui
     const bool guessing = !up && down && ops.guess && ops.rewind;
     if (guessing && (ops.visit_token || ops.allow_early_stop))
         throw std::invalid_argument("layer pipeline: token visits require serial decode");
-    std::vector<std::byte> message(decode_header_bytes + ops.row_bytes);
+    if (ops.seam_format == SeamFormat::bf16_exact && ops.row_bytes % sizeof(float) != 0U)
+        throw std::invalid_argument("layer pipeline: exact BF16 decode seam requires FP32-aligned row_bytes");
+    const std::size_t wire_bytes = seam_wire_bytes(ops.row_bytes, ops.seam_format);
+    std::vector<std::byte> message(decode_header_bytes + wire_bytes);
+    detail::DecodeWire wire{ops};
     const auto relay = [&](std::uint32_t token, std::uint64_t step) {   // last -> ... -> first
         std::uint64_t words[4] = {token_magic, step, token, 0};
         if (down) {
@@ -333,17 +437,17 @@ inline DecodeStats decode(const Placement& p, std::uint32_t first_token, std::ui
         for (std::uint64_t step = 1; step < count; ++step) {
             if (!ready) {
                 ops.forward(token, false);
-                ops.export_row(std::span(message).subspan(decode_header_bytes));
+                wire.export_row(std::span(message).subspan(decode_header_bytes));
             }
             SeamCrc crc; crc.update(std::span<const std::byte>(message).subspan(decode_header_bytes));
-            const std::uint64_t h[4] = {hidden_magic, step, ops.row_bytes, crc.value()};
+            const std::uint64_t h[4] = {hidden_magic, step, wire_bytes, crc.value()};
             std::memcpy(message.data(), h, sizeof h);
             down->send(message);
             std::uint32_t g = 0;
             const bool guessed = step + 1U < count && ops.guess(token, g);
             if (guessed) {
                 ops.forward(g, false);
-                ops.export_row(std::span(spare).subspan(decode_header_bytes));
+                wire.export_row(std::span(spare).subspan(decode_header_bytes));
                 ++out.guesses;
             }
             token = relay(0U, step);
@@ -365,15 +469,15 @@ inline DecodeStats decode(const Placement& p, std::uint32_t first_token, std::ui
                 break;
             }
             SeamCrc crc; crc.update(std::span(message).subspan(decode_header_bytes));
-            if (h[0] != hidden_magic || h[1] != step || h[2] != ops.row_bytes || h[3] != crc.value())
+            if (h[0] != hidden_magic || h[1] != step || h[2] != wire_bytes || h[3] != crc.value())
                 throw std::runtime_error("layer pipeline decode row mismatch (order, size or CRC)");
-            ops.import_row(std::span<const std::byte>(message).subspan(decode_header_bytes));
+            wire.import_row(std::span<const std::byte>(message).subspan(decode_header_bytes));
         }
         ops.forward(token, p.head());
         if (down) {
-            ops.export_row(std::span(message).subspan(decode_header_bytes));
+            wire.export_row(std::span(message).subspan(decode_header_bytes));
             SeamCrc crc; crc.update(std::span<const std::byte>(message).subspan(decode_header_bytes));
-            const std::uint64_t h[4] = {hidden_magic, step, ops.row_bytes, crc.value()};
+            const std::uint64_t h[4] = {hidden_magic, step, wire_bytes, crc.value()};
             std::memcpy(message.data(), h, sizeof h);
             down->send(message);
         }
@@ -446,9 +550,8 @@ void receive_value(Transport& link, T& value) { link.receive(std::as_writable_by
 // One two-stage prefill over a transport: builds the seam pair::Pipe (role = the stage, validator over the identity,
 // window count and cut), runs prefill() and joins the pipe before returning, so the transport serves the session
 // messages again. `staging` (optional) returns the engine's seam staging; `abort_reason` goes to link.abort when the
-// transport has one. `checksum` (optional): the piece CRC32C of the seam (empty = SeamCrc, the bytewise table: ~0.6 GB/s
-// on gfx1151 nodes, the seam's bottleneck for wide rows; Inkling 2 Mini 32K, 453 MB windows: 730 ms CRC vs 185 ms wire
-// per window on each side). A binder passes its hardware CRC32C (dist::crc32c), as for the relay.
+// transport has one. `checksum` (optional): the piece CRC32C of the seam (empty = SeamCrc, hardware-backed CRC32C
+// with portable fallback). A binder may still pass an explicit checksum such as dist::crc32c.
 template <class Transport>
 PrefillStats prefill_two_stage(const Placement& p, std::span<const std::uint32_t> prompt, std::uint32_t width,
                                std::uint64_t identity, Transport& link, const StageOps& ops, PipeOptions options,
@@ -458,17 +561,37 @@ PrefillStats prefill_two_stage(const Placement& p, std::span<const std::uint32_t
     p.check();
     if (p.stages() != 2U) throw std::invalid_argument("layer pipeline: prefill_two_stage needs two stages");
     const auto count = windows(prompt.size(), width, tail_rows).size();
-    options.validate = validator(identity, count, p.cuts.at(1), width + tail_rows, ops.row_bytes);
-    // A link that checks every delivered byte itself (usb4 integrity, in-process): no second host piece CRC.
-    if constexpr (requires { link.verifies_delivery(); })
+    options.validate = validator(identity, count, p.cuts.at(1), width + tail_rows, ops.row_bytes, ops.seam_format);
+    // A link that negotiated seam CRC elision (agree_link / use_agreement) governs delivery_verified, so a device
+    // route without agreed device CRC keeps its seam CRC even when the host transport verifies delivery. A host-only
+    // link without link agreement falls back to verifies_delivery() (usb4 integrity, in-process).
+    if constexpr (requires { link.crc_elided(); })
+        options.delivery_verified = options.delivery_verified || link.crc_elided();
+    else if constexpr (requires { link.verifies_delivery(); })
         options.delivery_verified = options.delivery_verified || link.verifies_delivery();
+    auto bound_staging = std::move(staging);
+    if constexpr (requires(Transport& l, PipeStaging& s) { l.bind_staging(s); }) {
+        if (bound_staging) {
+            bound_staging = [&link, make = std::move(bound_staging)] {
+                auto s = make();
+                if (s) link.bind_staging(*s);
+                return s;
+            };
+        }
+    }
+    Pipe::TransferPiece transfer_piece;
+    if constexpr (requires(Transport& l, PipeStaging& s, std::size_t o, std::size_t b) { l.piece(true, s, o, b); }) {
+        transfer_piece = [&link](bool sending, PipeStaging& s, std::size_t o, std::size_t b) {
+            return link.piece(sending, s, o, b);
+        };
+    }
     const auto pipe = std::make_unique<Pipe>(
         p.stage, count, [&link](std::span<const std::byte> d) { link.send(d); },
         [&link](std::span<std::byte> d) { link.receive(d); },
         [&link, abort_reason] {
             if constexpr (requires { link.abort(std::string{}); }) link.abort(abort_reason);
         },
-        std::move(options), std::move(staging), std::move(checksum));
+        std::move(options), std::move(bound_staging), std::move(checksum), std::move(transfer_piece));
     return prefill(p, prompt, width, identity, p.embeds() ? nullptr : pipe.get(), p.head() ? nullptr : pipe.get(), ops,
                    tail_rows);
 }
@@ -533,8 +656,8 @@ inline unsigned receive_verified(const Link& from, std::uint64_t (&words)[5], st
 struct RelayOps {
     std::function<std::vector<std::byte>(std::uint32_t layer)> save;          // one layer's state on this stage
     std::function<void(std::uint32_t layer, std::span<const std::byte>)> load; // decoder only
-    // Checksum of one message's bytes; empty = SeamCrc (bytewise table). A binder with a hardware CRC32C passes it:
-    // the relay moves the whole KV + recurrent state once, a few hundred MB at long contexts.
+    // Checksum of one message's bytes; empty = SeamCrc (hardware-backed CRC32C with portable fallback).
+    // A binder may still supply an explicit checksum such as dist::crc32c.
     std::function<std::uint32_t(std::span<const std::byte>)> checksum;
     std::size_t chunk_bytes = link_chunk_bytes;   // largest single transport call of a message's payload
     // Receiver-side length check of each incoming message, before its payload is allocated: the exact state bytes of one
@@ -786,11 +909,13 @@ inline void check_stage_map(const StageMap& map, unsigned rank, bool range_bound
 
 // Consumer-side header check of a StageMap seam (StagePipes checks [42]-[44] first): the cut word names the boundary's cut.
 inline std::function<std::size_t(const PipeHeader&, std::uint64_t)> stage_validator(
-    std::uint64_t identity, const StageMap& map, std::uint32_t max_rows, std::size_t row_bytes) {
+    std::uint64_t identity, const StageMap& map, std::uint32_t max_rows, std::size_t row_bytes,
+    SeamFormat format = SeamFormat::fp32) {
     return [=](const PipeHeader& h, std::uint64_t sequence) {
         const std::uint64_t boundary = map.wire_version() == 4U ? h[43] : 0U;
         if (h[w_magic] != seam_magic || h[1] != sequence || boundary >= map.stages() - 1U ||
             h[w_cut] != map.cuts[static_cast<std::size_t>(boundary) + 1U].wire() || h[w_identity] != identity ||
+            h[w_format] != static_cast<std::uint64_t>(format) ||
             h[w_rows] == 0U || h[w_rows] > max_rows || h[w_bytes] != h[w_rows] * row_bytes)
             throw std::runtime_error("layer pipeline stage seam header mismatch (model, plan, prompt, cut or window)");
         return static_cast<std::size_t>(h[w_bytes]);
@@ -944,7 +1069,8 @@ PrefillStats run_stage_steps(const StageMap& map, unsigned rank, std::span<const
         } else {
             if (step.stage > 0U) load([&](PipeFrame& frame) {
                 const auto& h = frame.header;
-                if (h[w_start] != win.start || h[w_rows] != win.rows || h[w_tokens] != fnv(14695981039346656037ULL, tokens))
+                if (h[w_start] != win.start || h[w_rows] != win.rows || h[w_tokens] != fnv(14695981039346656037ULL, tokens) ||
+                    h[w_format] != static_cast<std::uint64_t>(ops.seam_format))
                     throw std::runtime_error("layer pipeline stage seam window does not match this stage's window (position, rows, tokens)");
                 ops.seam(frame, false, bytes);
             });
@@ -953,6 +1079,7 @@ PrefillStats run_stage_steps(const StageMap& map, unsigned rank, std::span<const
                 auto& h = frame.header;
                 h[w_magic] = seam_magic; h[w_start] = win.start; h[w_rows] = win.rows; h[w_bytes] = bytes; h[w_identity] = identity;
                 h[w_tokens] = fnv(14695981039346656037ULL, tokens); h[w_cut] = map.cuts[step.stage + 1U].wire();
+                h[w_format] = static_cast<std::uint64_t>(ops.seam_format);
                 frame.resize(bytes);
                 ops.seam(frame, true, bytes);
                 if (frame.staging) frame.staging->seal(bytes);
@@ -1002,7 +1129,13 @@ inline DecodeStats decode(const StageMap& map, unsigned rank, std::uint32_t firs
     const bool wraps = map.virtual_stages() > 1U;
     if ((!up && (rank != 0U || wraps)) || (!down && (!head_rank || wraps)))
         throw std::invalid_argument("layer pipeline: missing interleaved decode link");
-    std::vector<std::byte> message(decode_header_bytes + ops.row_bytes);
+    if (ops.visit_token || ops.allow_early_stop)
+        throw std::invalid_argument("layer pipeline: StageMap decode does not support visit_token or allow_early_stop");
+    if (ops.seam_format == SeamFormat::bf16_exact && ops.row_bytes % sizeof(float) != 0U)
+        throw std::invalid_argument("layer pipeline: exact BF16 decode seam requires FP32-aligned row_bytes");
+    const std::size_t wire_bytes = seam_wire_bytes(ops.row_bytes, ops.seam_format);
+    std::vector<std::byte> message(decode_header_bytes + wire_bytes);
+    detail::DecodeWire wire{ops};
     const auto relay = [&](std::uint32_t token, std::uint64_t step) {
         std::uint64_t words[4] = {token_magic, step, token, 0};
         if (!head_rank) {
@@ -1020,7 +1153,7 @@ inline DecodeStats decode(const StageMap& map, unsigned rank, std::uint32_t firs
     std::uint32_t token = relay(head_rank ? first_token : 0U, 0U);
     out.ids.push_back(token);
     const bool can_guess = map.owner(0U) == rank && !head_rank && ops.guess && ops.rewind;
-    std::vector<std::byte> guessed_row(can_guess ? ops.row_bytes : 0U);
+    std::vector<std::byte> guessed_row(can_guess ? wire_bytes : 0U);
     bool ready = false;
     for (std::uint64_t step = 1; step < count; ++step) {
         for (std::uint32_t s = 0; s < stages; ++s) {
@@ -1030,18 +1163,18 @@ inline DecodeStats decode(const StageMap& map, unsigned rank, std::uint32_t firs
                 std::uint64_t h[4];
                 std::memcpy(h, message.data(), sizeof h);
                 SeamCrc crc; crc.update(std::span(message).subspan(decode_header_bytes));
-                if (h[0] != hidden_magic || h[1] != step * stages + s - 1U || h[2] != ops.row_bytes || h[3] != crc.value())
+                if (h[0] != hidden_magic || h[1] != step * stages + s - 1U || h[2] != wire_bytes || h[3] != crc.value())
                     throw std::runtime_error("layer pipeline decode row mismatch (order, size or CRC)");
-                ops.import_row(std::span<const std::byte>(message).subspan(decode_header_bytes));
+                wire.import_row(std::span<const std::byte>(message).subspan(decode_header_bytes));
             }
             if (s != 0U || !ready)
                 ops.range(token, map.cuts[s].layer, map.cuts[s + 1U].layer, s + 1U == stages);
             if (s + 1U < stages) {
                 auto row = std::span(message).subspan(decode_header_bytes);
                 if (s == 0U && ready) std::ranges::copy(guessed_row, row.begin());
-                else ops.export_row(row);
+                else wire.export_row(row);
                 SeamCrc crc; crc.update(std::span<const std::byte>(message).subspan(decode_header_bytes));
-                const std::uint64_t h[4] = {hidden_magic, step * stages + s, ops.row_bytes, crc.value()};
+                const std::uint64_t h[4] = {hidden_magic, step * stages + s, wire_bytes, crc.value()};
                 std::memcpy(message.data(), h, sizeof h);
                 down->send(message);
             }
@@ -1050,7 +1183,7 @@ inline DecodeStats decode(const StageMap& map, unsigned rank, std::uint32_t firs
         const bool guessed = can_guess && step + 1U < count && ops.guess(token, guess);
         if (guessed) {
             ops.range(guess, map.cuts[0].layer, map.cuts[1].layer, false);
-            ops.export_row(guessed_row);
+            wire.export_row(guessed_row);
             ++out.guesses;
         }
         token = relay(head_rank ? ops.top() : 0U, step);

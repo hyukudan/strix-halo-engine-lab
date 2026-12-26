@@ -13,9 +13,14 @@ namespace strix::pair {
 struct GatherFn {
     void* ctx = nullptr;
     void (*fn)(void* ctx, void* stream, void* slots, std::size_t slot_bytes, std::size_t bytes) = nullptr;
+    void (*hint_fn)(void* ctx, std::size_t next_bytes) = nullptr;
 
     // One gather of `bytes` over slots of `slot_bytes` each, stream-ordered after the work that produced this rank's slot.
     void operator()(void* stream, void* slots, std::size_t slot_bytes, std::size_t bytes) const { fn(ctx, stream, slots, slot_bytes, bytes); }
+    // Optional one-shot hint of the following gather's wire byte count (0 ends a pre-post chain).
+    void hint_next(std::size_t next_bytes) const noexcept {
+        if (hint_fn) hint_fn(ctx, next_bytes);
+    }
 };
 
 // Two [2][slot] wire buffers used alternately (the swap of one join may still read its buffer while the next join packs).

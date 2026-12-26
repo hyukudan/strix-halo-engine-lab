@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <array>
 #include <optional>
 #include <iterator>
 #include <limits>
@@ -48,6 +49,7 @@ struct HipMtpTargetWindowCapture::Impl {
     const HipGreedyRowsReply* device_greedy=nullptr;
     HipMtpTargetWindowCapture::RowSelection row_selection;
     HipMtpTargetWindowCapture::TransactionSelection transaction_selection;
+    bool transaction_wants_known=false;
     HipMtpTargetWindowCapture::DeviceAcceptance device_acceptance;
     std::vector<MtpDeviceView> snapshots;
     std::shared_ptr<HipMtpTargetWindowBatch::Lease> active;
@@ -220,8 +222,18 @@ void HipMtpTargetWindowCapture::completed_before_publish(){
         require(!i.row_selection,"MTP selection callbacks are mutually exclusive");
         // The window stream already completed: the device replies are final (unvalidated here; a nonzero
         // status sends that row to the full-row selector, which reports it exactly as serial selection does).
-        auto plan=i.transaction_selection(i.logit_views,i.device_greedy?std::span<const HipGreedyRowsReply>(i.device_greedy,i.rows):
-            std::span<const HipGreedyRowsReply>{});
+        std::array<HipGreedyRowsReply,hip_greedy_rows_max> fallback_replies{};
+        std::span<const HipGreedyRowsReply> replies;
+        if(i.device_greedy) {
+            replies={i.device_greedy,i.rows};
+        } else if(i.transaction_wants_known && i.rows<=fallback_replies.size()) {
+            for(std::uint32_t row=0;row<i.rows;++row)
+                i.selectors[row]->submit(i.logit_views[row],i.vocab,i.active->base.next_position+row,i.active->epoch);
+            for(std::uint32_t row=0;row<i.rows;++row)
+                fallback_replies[row]=i.selectors[row]->complete_reply();
+            replies={fallback_replies.data(),i.rows};
+        }
+        auto plan=i.transaction_selection(i.logit_views,replies);
         require((plan.decided_rows || plan.stop==MtpSelectionStop::selection_failure) && plan.decided_rows<=i.rows && plan.selected_ids.size()==plan.decided_rows,
             "MTP transaction returned an invalid decided prefix");
         std::fill(i.active->predictions.begin(),i.active->predictions.end(),UINT32_MAX);
@@ -267,7 +279,10 @@ void HipMtpTargetWindowCapture::completed_before_publish(){
     i.active->completed=true;
 }
 void HipMtpTargetWindowCapture::set_row_selection(RowSelection selection) {impl_->row_selection=std::move(selection);}
-void HipMtpTargetWindowCapture::set_transaction_selection(TransactionSelection selection) {impl_->transaction_selection=std::move(selection);}
+void HipMtpTargetWindowCapture::set_transaction_selection(TransactionSelection selection, bool wants_known_argmax) {
+    impl_->transaction_wants_known=selection && wants_known_argmax;
+    impl_->transaction_selection=std::move(selection);
+}
 const MtpSelectionPrefix* HipMtpTargetWindowBatch::selection_prefix()const{require(valid(),"MTP target batch is invalid");return lease_->selection?&*lease_->selection:nullptr;}
 HipMtpTargetWindowBatch HipMtpTargetWindowCapture::seal(const SerialSessionContext& session){
     auto& i=*impl_;require(i.active && i.active->completed && session.health==SerialSessionHealth::ready &&

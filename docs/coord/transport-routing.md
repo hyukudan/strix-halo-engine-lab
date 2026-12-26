@@ -61,7 +61,16 @@ GPU-direct, pass `--transport usb4gpu` to the server. Session reuse is declined
 when GPU-direct is negotiated.
 An idle paired heartbeat retires GPU receives before the DMA deadline, including
 when XFER is off. Unavailable GPU streams negotiate host-only and report the
-reason. Explicit `STRIX_DIST_ROUTE` continues to override communicator routing.
+reason. Explicit `STRIX_DIST_ROUTE` continues to override communicator routing
+(`table` default, `gpu_table` for lockstep GPU-direct routes, `gpu`, `host`,
+`auto`, `auto_loaded`, or a custom table). Under `STRIX_DIST_ROUTE=table` with
+host streams, `STRIX_DIST_ROUTE_HOST_MAX_BYTES` (default `65536`, range
+`0..1048576`; `0` routes decode `<= 64 KiB` straight to GPU-direct) and
+`STRIX_DIST_ROUTE_LARGE` (default `host`; `host|gpu|mix` for messages `> 1 MiB`)
+override the host bands without replacing the full table. After GPU-direct setup
+completes, hot-path ConfigFS `gpu_direct` re-reads are skipped unless
+`STRIX_DIST_GPU_PREFLIGHT_MS` (default `0`, range `0..60000` ms) is set `> 0` to
+opt into periodic re-checks.
 
 ## Shared setup contract
 

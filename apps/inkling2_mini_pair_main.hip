@@ -60,6 +60,8 @@
 #include "strix/pair/chain_topology.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/pair/first_token.hpp"
+#include "strix/pair/link_mux.hpp"
+#include "strix/pair/window_ring.hpp"
 #include "strix/serve/serial_generation_cli.hpp"
 #include "xport/hip_pipe_staging.hpp"
 
@@ -104,20 +106,21 @@ struct Args : strix::cli::PairArgs {
     Args() : PairArgs(29670U) {}
     std::string checkpoint;
     unsigned gen = 32, width = kMiniCliPrefillRows, tail = 0, positions = 0, cut = 0;
-    bool tail_set = false, pipe_profile = false;
+    bool tail_set = false, width_set = false, pipe_profile = false;
     bool coop_head = false, coop_slots = false;
     bool packed = false, lockstep = false, lockstep_head = false;
     std::string lockstep_wire;
-    bool attention_tp = false, split_kv = false;
+    bool attention_tp = false, attention_tp_set = false, split_kv = false;
     strix::dist::lockstep::ColumnPolicy attention{};
     unsigned pulse_us = 0;
-    bool rounded_slots = false, row_cuts = false, balance_tiles = false;
+    bool rounded_slots = false, no_rounded_slots = false, row_cuts = false, balance_tiles = false;
     strix::spec::DraftTrunk trunk = strix::spec::DraftTrunk::replicated;
-    bool pair_graph = false, parallel_draft = false, ordered_draft = false;
+    bool pair_graph = false, no_pair_graph = false, parallel_draft = false, no_parallel_draft = false, ordered_draft = false;
     strix::dist::lockstep::WireMode mode = strix::dist::lockstep::WireMode::exact_slots;
     std::string dflash;
     strix::dflash_rot_lut::PackRequest rot_lut;
     strix::dist::coop::WireMode wire = strix::dist::coop::WireMode::exact_slots;
+    bool coop_wire_set = false;
 };
 
 // The prefill windows of the one-node decoder (the same chunks as MiniResidentDecoder::prefill).
@@ -298,11 +301,109 @@ std::uint64_t state_digest(MiniResidentDecoder& d) {
     return digest;
 }
 
+// Context-parallel window_ring prefill on a lockstep pair: window k runs on rank k % 2 through every logical visit,
+// exchanging per-visit KV row spans + full convolution histories via strix/pair/window_ring.hpp. Both ranks finish with
+// full KV/convolution state and the same committed frontier, ready for lockstep decode with no relayout.
+// When DFlash2 is enabled on either rank, each rank also sends its own windows' draft_tap_plane slices to a drafting peer.
+unsigned ring_prefill(MiniResidentDecoder& d, strix::dist::Transport& t, unsigned rank,
+                      const std::vector<unsigned>& prompt, const std::vector<layers::Window>& ws,
+                      const std::string& pack, bool draft_here, bool peer_drafts) {
+    namespace ring = strix::pair::ring;
+    const std::size_t last = ws.size() - 1U;
+    const std::uint64_t identity = fnv_bytes(pack.data(), pack.size(),
+        fnv_bytes(prompt.data(), prompt.size() * sizeof(unsigned),
+                  fnv_bytes(&last, sizeof(last))));
+    struct RestoreVisits {
+        MiniResidentDecoder& decoder;
+        ~RestoreVisits() {
+            try { decoder.set_visit_range(0U, kLogicalVisits); } catch (...) {}
+        }
+    } restore{d};
+    unsigned token = 0;
+    ring::Ops ops;
+    ops.run = [&](std::size_t k, const layers::Window& w, std::uint32_t v) {
+        if (v == 0U && d.committed() < w.start)
+            d.advance_window(static_cast<unsigned>(w.start - d.committed()));
+        d.set_visit_range(v, v + 1U);
+        const bool pick = k == last && v + 1U == kLogicalVisits;
+        const std::span<const unsigned> ids(prompt.data() + w.start, w.rows);
+        const unsigned picked = d.prefill_window(ids, pick);
+        if (pick) token = picked;
+        if (v + 1U < kLogicalVisits) d.reopen_window(w.rows);
+    };
+    ops.bytes = [&](const layers::Window& w, std::uint32_t v) {
+        return static_cast<std::size_t>(d.visit_state_row_bytes(v, w.start, w.start + w.rows));
+    };
+    ops.save = [&](const layers::Window& w, std::uint32_t v, std::span<std::byte> out) {
+        d.export_visit_rows(v, w.start, w.start + w.rows, out);
+    };
+    ops.load = [&](const layers::Window& w, std::uint32_t v, std::span<const std::byte> in) {
+        d.import_visit_rows(v, w.start, w.start + w.rows, in);
+    };
+    ring::Stats rs;
+    {
+        strix::pair::LinkMux mux([&t](std::span<const std::byte> b) { t.send(b); },
+                                 [&t](std::span<std::byte> b) { t.receive(b); },
+                                 [&t](const std::string& why) { t.abort(why); }, 1U, std::size_t{16} << 20U);
+        const ring::Link lk{[&mux](std::span<const std::byte> b) { mux.send(0U, b); },
+                            [&mux](std::span<std::byte> b) { mux.receive(0U, b); },
+                            [&mux](const std::string& why) { mux.abort(why); }};
+        rs = ring::prefill(ws, kLogicalVisits, rank, identity, lk, ops);
+        mux.close();
+    }
+    if (d.committed() < prompt.size())
+        d.advance_window(static_cast<unsigned>(prompt.size() - d.committed()));
+    // Exchange missing DFlash2 tap windows when either rank drafts (rank 0 sends first to avoid crossing sends).
+    const auto tap_plane = d.draft_tap_plane();
+    if (!tap_plane.empty() && (draft_here || peer_drafts)) {
+        auto* const tap_base = const_cast<std::uint16_t*>(tap_plane.data());
+        const auto stream = d.stream();
+        std::vector<std::uint16_t> buf;
+        const auto send_own = [&] {
+            for (std::size_t k = rank; k < ws.size(); k += 2U) {
+                const auto off = MiniDSparkTapPlan::elements(ws[k].start);
+                const auto cnt = MiniDSparkTapPlan::elements(ws[k].rows);
+                buf.resize(cnt);
+                strix::hip_check(hipMemcpyAsync(buf.data(), tap_base + off, cnt * sizeof(std::uint16_t),
+                                                hipMemcpyDeviceToHost, stream), "ring tap save");
+                strix::hip_check(hipStreamSynchronize(stream), "ring tap save sync");
+                t.send(std::as_bytes(std::span(buf)));
+            }
+        };
+        const auto recv_peer = [&] {
+            for (std::size_t k = 1U - rank; k < ws.size(); k += 2U) {
+                const auto off = MiniDSparkTapPlan::elements(ws[k].start);
+                const auto cnt = MiniDSparkTapPlan::elements(ws[k].rows);
+                buf.resize(cnt);
+                t.receive(std::as_writable_bytes(std::span(buf)));
+                strix::hip_check(hipMemcpyAsync(tap_base + off, buf.data(), cnt * sizeof(std::uint16_t),
+                                                hipMemcpyHostToDevice, stream), "ring tap load");
+                strix::hip_check(hipStreamSynchronize(stream), "ring tap load sync");
+            }
+        };
+        if (rank == 0U) {
+            if (peer_drafts) send_own();
+            if (draft_here) recv_peer();
+        } else {
+            if (draft_here) recv_peer();
+            if (peer_drafts) send_own();
+        }
+    }
+    if (ring::owner(last) == rank) t.send(std::as_bytes(std::span(&token, 1U)));
+    else t.receive(std::as_writable_bytes(std::span(&token, 1U)));
+    std::fprintf(stderr, "inkling-window-ring rank=%u windows=%zu (here=%zu) run_ms=%.1f wait_ms=%.1f "
+                 "load_ms=%.1f save_ms=%.1f send_wait_ms=%.1f sent=%.1fMB recv=%.1fMB\n",
+                 rank, ws.size(), rs.windows_here, rs.run_ms, rs.wait_ms, rs.load_ms, rs.save_ms,
+                 rs.send_wait_ms, double(rs.sent) / 1e6, double(rs.received) / 1e6);
+    return token;
+}
+
 int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, const Args& a,
                  const std::vector<unsigned>& prompt) {
     namespace coop = strix::dist::coop;
     const unsigned rank = a.lockstep ? topo.local_rank : 0U;
     const bool speculative = !a.dflash.empty();
+    const bool window_ring_pf = a.lockstep && strix::envcfg::flag("STRIX_INKLING_PF_WINDOW_RING", false);
     std::unique_ptr<MiniResidentDFlash> draft;
     if (speculative && (!rank || a.parallel_draft)) {
         if (const auto why = mini_dflash_asset_problem(a.dflash); !why.empty())
@@ -339,7 +440,8 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
                       (unsigned(a.split_kv) << 6U) | (unsigned(a.trunk) << 7U) | (unsigned(a.rounded_slots) << 9U) |
                       (unsigned(a.row_cuts) << 10U) | (unsigned(a.attention.output) << 11U) |
                       (unsigned(a.attention.rounded) << 12U) | (unsigned(a.balance_tiles) << 13U) |
-                      (unsigned(a.attention.heads) << 14U) | (unsigned(a.attention.partial) << 15U);
+                      (unsigned(a.attention.heads) << 14U) | (unsigned(a.attention.partial) << 15U) |
+                      (unsigned(window_ring_pf) << 16U);
         hello.profile = static_cast<unsigned>(draft_tier);
         hello.slots = d.max_verify_rows();
         hello.rank = rank;
@@ -410,6 +512,19 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
     }
     const auto position = [&] { return std::uint64_t{d.committed()}; };
     const auto swap = rounds::compact_verify_exchange([&](auto out, auto in) { link->exchange_host(out, in); });
+    const auto ring_ws = window_ring_pf ? prompt_windows(d, prompt.size(), a.width) : std::vector<layers::Window>{};
+    const bool use_window_ring = window_ring_pf && link && ring_ws.size() >= 2U;
+    if (window_ring_pf && link && !use_window_ring)
+        std::fprintf(stderr, "inkling-window-ring: skipped (windows=%zu < 2)\n", ring_ws.size());
+    bool peer_drafts = false;
+    if (use_window_ring) {
+        const std::uint32_t my_draft = draft ? 1U : 0U;
+        std::uint32_t other_draft = 0U;
+        link->exchange_host(std::as_bytes(std::span(&my_draft, 1U)),
+                            std::as_writable_bytes(std::span(&other_draft, 1U)));
+        peer_drafts = other_draft != 0U;
+    }
+    const auto pack_id = use_window_ring ? checkpoint_identity(a.checkpoint) : std::string{};
     for (unsigned pass = 0; pass < a.repeat; ++pass) {
         d.rewind();
         if (draft) {
@@ -417,7 +532,10 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
             draft->observe_prompt_tokens(0U, prompt);
         }
         const auto begin = Clock::now();
-        const unsigned first = d.prefill(prompt);
+        if (use_window_ring) link->quiesce(d.stream());
+        const unsigned first = use_window_ring
+            ? ring_prefill(d, link->transport(), rank, prompt, ring_ws, pack_id, bool(draft), peer_drafts)
+            : d.prefill(prompt);
         d.synchronize();
         const auto prefill_ms = ms_since(begin);
         std::vector<unsigned> ids{first};
@@ -558,7 +676,7 @@ int cooperative_run(MiniResidentDecoder& d, const strix::device::Topology& topo,
             policy, a.wire, coop::SlotBalance{},
             [&](unsigned layer) { return d.step_program_backend().cooperative_pretile(layer); });
         std::fprintf(stderr, "cooperative EP2 prediction %s wire=%s admits_r1=%u\n", policy.link.describe().c_str(),
-                     a.wire == coop::WireMode::exact_slots ? "exact_slots" : "fast_bf16_reduce",
+                     coop::wire_mode_name(a.wire),
                      slots->admits_rows(1) ? 1U : 0U);
         if (rank == 1U) { slots->serve(stream); return 0; }
     }
@@ -611,31 +729,42 @@ int main(int argc, char** argv) try {
         if (a.read_pair(s, next, parse_u32)) continue;
         if (s == "--checkpoint") a.checkpoint = next();
         else if (s == "--generate") a.gen = std::max(1U, parse_u32(next()));
-        else if (s == "--prefill-chunk") a.width = parse_u32(next());
+        else if (s == "--prefill-chunk") { a.width = parse_u32(next()); a.width_set = true; }
         else if (s == "--tail") { a.tail = parse_u32(next()); a.tail_set = true; }
         else if (s == "--positions") a.positions = parse_u32(next());
         else if (s == "--cut") a.cut = parse_u32(next());
         else if (s == "--lockstep-ep2") a.lockstep = true;
         else if (s == "--lockstep-head") a.lockstep_head = true;
         else if (s == "--lockstep-rounded-slots") a.rounded_slots = true;
+        else if (s == "--no-lockstep-rounded-slots") a.no_rounded_slots = true;
         else if (s == "--lockstep-draft-tp") a.trunk = ls::draft_trunk(next());
         else if (s == "--lockstep-pulse-us") a.pulse_us = parse_u32(next());
         else if (s == "--lockstep-balance") a.balance_tiles = true;
         else if (s == "--lockstep-row-cuts") a.row_cuts = true;
         else if (s == "--pair-graph") a.pair_graph = true;
+        else if (s == "--no-pair-graph") a.no_pair_graph = true;
         else if (s == "--attention-output") a.attention.output = true;
         else if (s == "--attention-rounded") a.attention.rounded = true;
         else if (s == "--attention-tp") {
             const auto value = next();
-            if (value != "q" && value != "qkv" && value != "heads" && value != "sum")
-                throw std::invalid_argument("--attention-tp expects q, qkv, heads or sum");
-            a.attention_tp = true;
-            a.split_kv = value == "qkv";
-            a.attention.heads = value == "heads" || value == "sum";
-            a.attention.partial = value == "sum";
+            a.attention_tp_set = true;
+            if (value == "off") {
+                a.attention_tp = false;
+                a.split_kv = false;
+                a.attention.heads = false;
+                a.attention.partial = false;
+            } else {
+                if (value != "q" && value != "qkv" && value != "heads" && value != "sum")
+                    throw std::invalid_argument("--attention-tp expects off, q, qkv, heads or sum");
+                a.attention_tp = true;
+                a.split_kv = value == "qkv";
+                a.attention.heads = value == "heads" || value == "sum";
+                a.attention.partial = value == "sum";
+            }
         }
         else if (s == "--ordered-draft") a.ordered_draft = true;
         else if (s == "--parallel-draft") a.parallel_draft = true;
+        else if (s == "--no-parallel-draft") a.no_parallel_draft = true;
         else if (s == "--lockstep-wire") a.lockstep_wire = next();
         else if (s == "--coop-head") a.coop_head = true;
         else if (s == "--packed-decode") a.packed = true;
@@ -648,10 +777,8 @@ int main(int argc, char** argv) try {
             strix::dflash_rot_lut::take_pack_option(a.rot_lut, next());
         else if (s == "--coop-ep2-slots") a.coop_slots = true;
         else if (s == "--coop-wire") {
-            const auto value = next();
-            if (value == "exact_slots") a.wire = strix::dist::coop::WireMode::exact_slots;
-            else if (value == "fast_bf16_reduce") a.wire = strix::dist::coop::WireMode::fast_bf16_reduce;
-            else throw std::invalid_argument("--coop-wire expects exact_slots or fast_bf16_reduce");
+            a.wire = strix::dist::coop::resolve_wire_mode(next(), draft_tier == strix::profile::Name::turbo);
+            a.coop_wire_set = true;
         }
         else if (s == "--pipe-profile") a.pipe_profile = true;   // per-window seam transfer ms (stderr)
         else throw std::invalid_argument("unknown flag " + s);
@@ -659,9 +786,9 @@ int main(int argc, char** argv) try {
     if (a.checkpoint.empty() || a.ids.empty() || a.width == 0U)
         throw std::invalid_argument("usage: --checkpoint FILE --prompt-ids @FILE [--generate 32] [--prefill-chunk N] [--tail N] "
                                     "[--positions N] [--repeat 2] [--placement auto|pair|single] [--cut K] "
-                                    "[--packed-decode] [--pair-graph] [--lockstep-pulse-us N] [--dflash DIR [--ordered-draft]] [--lockstep-ep2 [--lockstep-head] [--lockstep-rounded-slots] [--lockstep-balance] [--lockstep-row-cuts] [--attention-tp q|qkv|heads|sum [--attention-output] [--attention-rounded]] [--parallel-draft] [--lockstep-draft-tp off|ffn|all] "
+                                    "[--packed-decode] [--pair-graph|--no-pair-graph] [--lockstep-pulse-us N] [--dflash DIR [--ordered-draft]] [--lockstep-ep2 [--lockstep-head] [--lockstep-rounded-slots|--no-lockstep-rounded-slots] [--lockstep-balance] [--lockstep-row-cuts] [--attention-tp off|q|qkv|heads|sum [--attention-output] [--attention-rounded]] [--parallel-draft|--no-parallel-draft] [--lockstep-draft-tp off|ffn|all] "
                                     "[--lockstep-wire exact_slots|fast_fp32_reduce|fast_bf16_reduce]] "
-                                    "[--topology FILE --node ID | --rank R] [--transport usb4auto|usb4gpu|tcp] [--peer HOST] [--coop-head|--coop-ep2-slots [--coop-wire exact_slots|fast_bf16_reduce]] | --self-cut K1[,K2..]");
+                                    "[--topology FILE --node ID | --rank R] [--transport usb4auto|usb4gpu|tcp] [--peer HOST] [--coop-head|--coop-ep2-slots [--coop-wire exact_slots|fast_bf16_reduce|int8_g256|auto]] | --self-cut K1[,K2..]");
     if (a.row_cuts && (!a.lockstep || a.lockstep_wire.empty() || a.lockstep_wire == "exact_slots"))
         throw std::invalid_argument("--lockstep-row-cuts requires a reduced lockstep wire");
     if (a.balance_tiles && (!a.lockstep || (!a.lockstep_wire.empty() && a.lockstep_wire != "exact_slots")))
@@ -694,6 +821,16 @@ int main(int argc, char** argv) try {
         a.packed = true;
         if (a.lockstep_wire.empty()) a.lockstep_wire = "exact_slots";
         a.mode = ls::wire_mode(a.lockstep_wire);
+        // Verified bit-exact 2x Strix Halo defaults (opt out with explicit --no-* / --attention-tp off flags).
+        if (!a.no_pair_graph && !a.pair_graph) a.pair_graph = true;
+        if (!a.attention_tp_set && a.pair_graph && a.mode == ls::WireMode::exact_slots) {
+            a.attention_tp = true;
+            a.split_kv = true;
+        }
+        if (!a.no_rounded_slots && a.mode == ls::WireMode::exact_slots && !a.balance_tiles)
+            a.rounded_slots = true;
+        if (!a.no_parallel_draft && !a.dflash.empty())
+            a.parallel_draft = true;
     }
     if (!a.dflash.empty()) {
         if (!a.self_cut.empty() || a.coop_head || a.coop_slots || a.cut || a.pipe_profile)
@@ -702,8 +839,10 @@ int main(int argc, char** argv) try {
     } else if (a.rot_lut.off || a.rot_lut.named()) throw std::invalid_argument("--dflash-rot-lut requires --dflash");
     if (a.packed && (a.coop_head || a.coop_slots || !a.self_cut.empty()))
         throw std::invalid_argument("--packed-decode requires a single target or --lockstep-ep2");
-    if (!a.coop_slots && a.wire != strix::dist::coop::WireMode::exact_slots)
+    if (!a.coop_slots && a.coop_wire_set && a.wire != strix::dist::coop::WireMode::exact_slots)
         throw std::invalid_argument("reduced wire needs --coop-ep2-slots");
+    if (a.coop_slots && !a.coop_wire_set)
+        a.wire = strix::dist::coop::default_wire_mode(draft_tier == strix::profile::Name::turbo);
     if ((a.coop_head || a.coop_slots) && (a.coop_head == a.coop_slots || !a.self_cut.empty() ||
         (a.transport != "usb4auto" && a.transport != "usb4gpu") || a.repeat != 1U || a.cut || a.pipe_profile || a.placement == "single"))
         throw std::invalid_argument("choose --coop-head or --coop-ep2-slots, usb4auto or usb4gpu, one fresh pair run");
@@ -756,6 +895,10 @@ int main(int argc, char** argv) try {
         throw std::invalid_argument("cooperative decode requires two ranks");
     if (a.lockstep && topo.size() != 2U) throw std::invalid_argument("--lockstep-ep2 needs two ranks");
     if (pair && a.packed && !a.lockstep) throw std::invalid_argument("packed pair requires --lockstep-ep2");
+    if (pair && !a.lockstep && !a.coop_head && !a.coop_slots && !a.width_set) {
+        // Two-stage flow-shop prefill needs smaller chunks to overlap stage 0 and stage 1.
+        a.width = prompt.size() <= 8192U ? 1024U : (prompt.size() <= 16384U ? 2048U : 4096U);
+    }
     size_prefill();
     auto d = load(a);
     if (a.lockstep || a.packed) return lockstep_run(*d, topo, a, prompt);

@@ -14,8 +14,18 @@ namespace strix::serve {
 // Adapts the native hooks of one layer stage to PackedSlotCohort. The same
 // packed row order is used at both ends of the seam. State images are local
 // to a rank and ReplicatedCohort mirrors their capture and restore.
+namespace detail {
+template <class Stage, bool Bounded = requires { Stage::kMaxSlotWindow; }>
+struct PackedLayerStageWindow {};
+
 template <class Stage>
-class PackedLayerStage {
+struct PackedLayerStageWindow<Stage, true> {
+    static constexpr std::uint32_t kMaxSlotWindow = Stage::kMaxSlotWindow;
+};
+} // namespace detail
+
+template <class Stage>
+class PackedLayerStage : public detail::PackedLayerStageWindow<Stage> {
 public:
     PackedLayerStage(Stage& stage, dist::Transport& transport, bool head)
         : stage_(stage), seam_(transport), head_(head) {}

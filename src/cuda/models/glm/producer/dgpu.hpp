@@ -5,6 +5,7 @@
 // that is checked here, through NVML (no CUDA context on any card), before the runtime creates its streams.
 // auto = the eligible card with the most memory (ties: the lower UUID); <uuid> must be an eligible card; off = refuse
 // (this service has no CPU/iGPU path). An explicit CUDA_VISIBLE_DEVICES must be the same full UUID or is refused.
+#include "strix/env_flags.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -115,7 +116,7 @@ inline Card apply(const std::string& value,const Inventory& inv,const char* visi
 // Applies --dgpu before any CUDA call: resolves the card and sets CUDA_VISIBLE_DEVICES to its UUID. Returns the card
 // for the startup line.
 inline Card apply(const std::string& value){
-    return apply(value,value=="off"?Inventory{}:enumerate(),std::getenv("CUDA_VISIBLE_DEVICES"),set_visible);}
+    return apply(value,value=="off"?Inventory{}:enumerate(),::strix::envcfg::lookup_unrecorded("CUDA_VISIBLE_DEVICES"),set_visible);}
 
 // Without --dgpu: the card CUDA_VISIBLE_DEVICES names must be an sm_120 RTX PRO when NVML can tell (refused here,
 // before the runtime creates any CUDA resource on it); when NVML cannot tell, the runtime's own check decides.

@@ -335,23 +335,10 @@ struct DualSam::Impl {
         return memo.prior;
     }
 
-    [[nodiscard]] SamProposal best(std::span<const Id> extra, bool include_prompt) noexcept {
-        const auto& frame = frames[cursor];
-        auto stat = frame.prompt;
-        auto gen = Cursor{frame.edit.repeated, graph.length(frame.edit.repeated)};
-        if (!extra.empty()) {
-            // A hypothetical suffix may use the last committed end. It must
-            // never traverse a transition from a discarded generation branch.
-            while (built > cursor) pop();
-            gen = {frame.edit.last, cursor};
-            for (const auto token : extra) {
-                gen = graph.advance(gen, token);
-                stat = prompt->graph.advance(stat, token);
-            }
-        }
+    [[nodiscard]] SamProposal evaluate(Cursor gen, Cursor stat, bool has_extra, bool include_prompt) noexcept {
         SamProposal out;
         if (gen.length && (!include_prompt || gen.length >= stat.length)) {
-            const auto prior = extra.empty() ? current_ends(gen.state) : earlier(gen.state, cursor + 1U);
+            const auto prior = !has_extra ? current_ends(gen.state) : earlier(gen.state, cursor + 1U);
             out.source = SamSource::gen;
             out.match_len = gen.length;
             out.hit_count = prior.hits;
@@ -364,6 +351,52 @@ struct DualSam::Impl {
             out.source_end = prompt->offset + prior.end;
         }
         return out;
+    }
+
+    [[nodiscard]] SamProposal best(std::span<const Id> extra, bool include_prompt,
+                                   DualSam::ProbeState* probe_out = nullptr) noexcept {
+        const auto& frame = frames[cursor];
+        auto stat = frame.prompt;
+        auto gen = Cursor{frame.edit.repeated, graph.length(frame.edit.repeated)};
+        const bool has_extra = !extra.empty();
+        if (has_extra) {
+            // A hypothetical suffix may use the last committed end. It must
+            // never traverse a transition from a discarded generation branch.
+            while (built > cursor) pop();
+            gen = {frame.edit.last, cursor};
+            for (const auto token : extra) {
+                gen = graph.advance(gen, token);
+                stat = prompt->graph.advance(stat, token);
+            }
+        }
+        if (probe_out != nullptr) {
+            probe_out->gen_state = has_extra ? gen.state : 0U;
+            probe_out->gen_length = has_extra ? gen.length : 0U;
+            probe_out->prompt_state = stat.state;
+            probe_out->prompt_length = stat.length;
+            probe_out->has_extra = has_extra;
+        }
+        return evaluate(gen, stat, has_extra, include_prompt);
+    }
+
+    [[nodiscard]] DualSam::ProbeMatch advance_probe(DualSam::ProbeState& state, Id token) noexcept {
+        Cursor gen{state.gen_state, state.gen_length};
+        Cursor stat{state.prompt_state, state.prompt_length};
+        if (!state.has_extra) {
+            while (built > cursor) pop();
+            const auto& frame = frames[cursor];
+            gen = {frame.edit.last, cursor};
+            stat = frame.prompt;
+            state.has_extra = true;
+        }
+        gen = graph.advance(gen, token);
+        stat = prompt->graph.advance(stat, token);
+        state.gen_state = gen.state;
+        state.gen_length = gen.length;
+        state.prompt_state = stat.state;
+        state.prompt_length = stat.length;
+        const auto found = evaluate(gen, stat, true, true);
+        return {found.source, found.match_len, found.hit_count, found.source_end};
     }
 };
 
@@ -426,8 +459,14 @@ lookup::Match DualSam::longest(std::span<const Id> extra, Id min_length, Id want
 }
 
 SamProposal DualSam::propose(Id gamma, std::span<const Id> extra) const noexcept {
+    ProbeState unused{};
+    return begin_probe(gamma, extra, unused);
+}
+
+SamProposal DualSam::begin_probe(Id gamma, std::span<const Id> extra, ProbeState& state) const noexcept {
+    state = {};
     if (!gamma) return {};
-    auto out = impl_->best(extra, true);
+    auto out = impl_->best(extra, true, &state);
     gamma = std::min(gamma, kSamMaxDraft);
     if (out.source == SamSource::gen) {
         const auto period = continuation(out.source_end, extra, std::span(out.tokens).first(gamma));
@@ -440,6 +479,10 @@ SamProposal DualSam::propose(Id gamma, std::span<const Id> extra) const noexcept
         std::ranges::copy(tail.first(out.count), out.tokens.begin());
     }
     return out;
+}
+
+DualSam::ProbeMatch DualSam::advance_probe(ProbeState& state, Id token) const noexcept {
+    return impl_->advance_probe(state, token);
 }
 
 }  // namespace strix::spec

@@ -2,6 +2,7 @@
 #include "strix/hip_integer_projection_runtime.hpp"
 #include "strix/hip_launch_context.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/env_flags.hpp"
 #include <atomic>
 #include <cstdlib>
 #include <limits>
@@ -19,7 +20,7 @@ std::uint64_t unique_generation(){
 }
 std::uint64_t add(std::uint64_t a,std::uint64_t b){if(b>UINT64_MAX-a)throw std::overflow_error("integer runtime extent overflow");return a+b;}
 void target(const DeviceIdentity& d,hipStream_t stream){
-    const auto* override_arch=std::getenv("HSA_OVERRIDE_GFX_VERSION");require(!override_arch||!*override_arch,"integer runtime rejects architecture override");
+    const auto* override_arch=::strix::envcfg::lookup_unrecorded("HSA_OVERRIDE_GFX_VERSION");require(!override_arch||!*override_arch,"integer runtime rejects architecture override");
     require(d.index>=0&&d.instance_generation&&d.architecture=="gfx1151","integer runtime requires explicit gfx1151 instance");
     int current=-1;hip_check(hipGetDevice(&current),"integer runtime current device");require(current==d.index,"integer runtime device changed");
     // HIP's legacy/default stream is a sentinel tied to the current device,

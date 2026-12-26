@@ -2,7 +2,7 @@
 # Entries still describe installed commands and inspection-only builds.
 strix_register_model_family(KEY inkling2 DESCRIPTIONS inkling2_mini INSPECTION_ONLY inkling2_small
     SERVICE strix_inkling2_mini_serve_engine ENGINE_KEY inkling2 ADAPTER strix::inkling2::serve_engine)
-strix_register_model_family(KEY hy4_flash DESCRIPTIONS hy4_flash
+strix_register_model_family(KEY hy4_flash DESCRIPTIONS hy4_flash hy4_1_flash hy4_1_flash_int4
     SERVICE strix_hy4_session_service ADAPTER strix::hy4::serve)
 strix_register_model_family(KEY ernie DESCRIPTIONS ernie_5_5_flash_preview
     SERVICE strix_ernie_session_service ADAPTER strix::ernie::serve_engine HIP_PRODUCTS strix-ernie-rank)
@@ -21,6 +21,10 @@ strix_register_model_family(KEY glm5 DESCRIPTIONS glm_5_3_flash
 strix_register_model_family(KEY qwen DESCRIPTIONS qwen3_8_flash_next qwen4_35b_a3b
     SERVICE strix_qwen_hip_decode ADAPTER strix::qwen
     CUDA_PRODUCTS strix-cuda-qwen-prefill-service strix-cuda-qwen-serve-qwen4-35b strix-cuda-qwen-prefill-service-qwen4-35b)
+# Description and isolated reference build only. No service or installed launcher.
+strix_register_model_family(KEY nemochonk INSPECTION_ONLY nemochonk_flash_422b nemochonk_nano_95b)
+strix_register_model_family(KEY muse_glimmer INSPECTION_ONLY muse_glimmer_15_30b)
+strix_register_model_family(KEY glm_loop INSPECTION_ONLY glm_5_4)
 # Dense serving remains a dedicated binary on each backend.
 strix_register_model_family(KEY qwen35 DESCRIPTIONS qwen3_8_27b
     HIP_PRODUCTS strix-hip-qwen35-serve CUDA_PRODUCTS strix-cuda-qwen35-serve)
@@ -40,7 +44,7 @@ strix_model_launch(minimax hip pair/multi-node apps/minimax_rank_main.cpp strix-
 strix_model_launch(minimax hip serve apps/minimax_serve_main.cpp strix-minimax-serve HOST --bind PORT --port PAIR ranked)
 strix_model_launch(glm5 hip pair/multi-node apps/glm_rank_main.cpp strix-glm5-rank PAIR world)
 strix_model_launch(glm5 hip serve apps/glm_serve_main.cpp strix-glm5-serve HOST --host PORT --port PAIR world)
-strix_model_launch(gemma4 hip cli-generate apps/gemma4_decode_main.cpp strix-gemma4-decode)
+strix_model_launch(gemma4 hip cli-generate apps/gemma4_decode_main.cpp strix-gemma4-decode TEXT_PROMPT)
 strix_model_launch(gemma4 hip serve apps/gemma4_serve_main.cpp strix-gemma4-serve HOST --bind PORT --port)
 strix_model_launch(qwen35 hip cli-generate apps/hip_qwen35_decode_main.hip strix-hip-qwen35-decode MODEL --model)
 strix_model_launch(qwen35 hip serve apps/hip_qwen35_serve_main.cpp strix-hip-qwen35-serve MODEL --model HOST --bind PORT --port)
@@ -48,8 +52,8 @@ strix_model_launch(qwen35 cuda cli-generate apps/cuda_qwen35_decode_main.cu stri
 strix_model_launch(qwen35 cuda serve apps/cuda_qwen35_serve_main.cpp strix-cuda-qwen35-serve MODEL --model HOST --bind PORT --port)
 strix_model_launch(hy4_flash hip cli-generate apps/hy4_rank_main.cpp strix-hy4-rank PAIR_PLACEMENT)
 strix_model_launch(hy4_flash hip serve apps/strix_serve_main.cpp strix-serve MODEL --asset HOST --bind PORT --port SHELL)
-strix_model_launch(inkling2 hip cli-generate apps/inkling2_mini_hip.hip strix-inkling2-mini-hip)
+strix_model_launch(inkling2 hip cli-generate apps/inkling2_mini_hip.hip strix-inkling2-mini-hip TEXT_PROMPT)
 strix_model_launch(inkling2 hip serve apps/strix_serve_main.cpp strix-serve MODEL --asset HOST --bind PORT --port SHELL)
-strix_model_launch(inkling2 cuda cli-generate apps/inkling2_mini_cuda.cu strix-inkling2-mini-cuda)
+strix_model_launch(inkling2 cuda cli-generate apps/inkling2_mini_cuda.cu strix-inkling2-mini-cuda TEXT_PROMPT)
 strix_model_launch(inkling2 cuda serve apps/strix_serve_main.cpp strix-serve MODEL --asset HOST --bind PORT --port SHELL)
 strix_model_launch(ernie hip serve apps/strix_serve_main.cpp strix-serve MODEL --asset HOST --bind PORT --port SHELL)

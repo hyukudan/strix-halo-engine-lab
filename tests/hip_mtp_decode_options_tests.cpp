@@ -721,6 +721,61 @@ void request_draft_head_contract(){
     full.draft_vocab="file";
     const auto file=mtp_request_draft_head(full,prompt,4096,listed,true);
     require(!file.full && file.base_tokens==listed,"a resolved draft vocabulary is kept as the head's base rows");
+
+    // QWEN-2: default draft_context_vocab = 4096 (with =0 rollback) and prompt-token priority ahead of core32k base_tokens.
+    {
+        constexpr std::uint32_t qwen_vocab = 248320U;
+        MtpCliOptions q4;
+        q4.decode_policy.proposal_vocabulary_rows = 32768U;
+        q4.decode_policy.proposal_q4_0 = true;
+        std::vector<std::uint32_t> core32k(32768U);
+        for (std::uint32_t i = 0; i < 32768U; ++i) core32k[i] = i;
+        const std::vector<std::uint32_t> rare_prompt{200001U, 210002U, 240003U, 42U, 200001U};
+        const auto head = mtp_request_draft_head(q4, rare_prompt, qwen_vocab, core32k, false);
+        require(!head.full && head.context_capacity == 4096U,
+            "proposal policy reserves draft_context_vocab = 4096 by default");
+        constexpr std::size_t expected_base = 32768U - 4096U;
+        require(head.base_tokens.size() == expected_base,
+            "base rows fill cap - 4096 dynamic context slots");
+        const std::size_t prefix_len = expected_base - 3U;
+        bool canonical_prefix = head.base_tokens.size() == expected_base;
+        for (std::size_t i = 0; canonical_prefix && i < prefix_len; ++i)
+            canonical_prefix = head.base_tokens[i] == static_cast<std::uint32_t>(i);
+        require(canonical_prefix &&
+                head.base_tokens[prefix_len] == 200001U &&
+                head.base_tokens[prefix_len + 1U] == 210002U &&
+                head.base_tokens[prefix_len + 2U] == 240003U,
+            "canonical leading core32k prefix is preserved first and prompt-only IDs are appended at tail");
+        // Concurrent C>=2 requests with distinct rare/tail prompt IDs still share the canonical ~28k prefix.
+        const std::vector<std::uint32_t> rare_prompt_b{205001U, 215002U, 30000U, 100U};
+        const auto head_b = mtp_request_draft_head(q4, rare_prompt_b, qwen_vocab, core32k, false);
+        std::size_t shared = 0U;
+        while (shared < head.base_tokens.size() && shared < head_b.base_tokens.size() &&
+               head.base_tokens[shared] == head_b.base_tokens[shared]) ++shared;
+        require(head_b.base_tokens.size() == expected_base && shared == prefix_len &&
+                head_b.base_tokens[prefix_len] == 205001U &&
+                head_b.base_tokens[prefix_len + 1U] == 215002U &&
+                head_b.base_tokens[prefix_len + 2U] == 30000U,
+            "concurrent C>=2 requests share canonical leading core32k prefix while admitting tail/rare prompt IDs");
+        // Explicit =0 rollback restores zero dynamic context slots while keeping canonical prefix + prompt tail.
+        q4.draft_context_vocab = 0U;
+        q4.draft_context_vocab_explicit = true;
+        const auto rollback = mtp_request_draft_head(q4, rare_prompt, qwen_vocab, core32k, false);
+        require(!rollback.full && rollback.context_capacity == 0U && rollback.base_tokens.size() == 32768U &&
+                rollback.base_tokens[0] == 0U && rollback.base_tokens[42] == 42U &&
+                rollback.base_tokens[32764] == 32764U &&
+                rollback.base_tokens[32765] == 200001U &&
+                rollback.base_tokens[32766] == 210002U &&
+                rollback.base_tokens[32767] == 240003U,
+            "explicit draft_context_vocab=0 rolls back dynamic reservation while keeping canonical prefix + prompt tail");
+        // Depth-1 confidence cut <= 0.35 preserves free R2 verify while keeping higher R4/R8 threshold.
+        q4.window_rows_set = {2U, 4U, 8U};
+        q4.decode_policy.confidence_cut = 0.75F;
+        q4.decode_policy.depth1_confidence_cut = 0.35F;
+        require(std::abs(mtp_draft_min_probability(q4) - 0.75F) < 1e-6F &&
+                std::abs(mtp_draft_depth1_min_probability(q4) - 0.35F) < 1e-6F,
+            "depth-1 min probability honors lower depth1_confidence_cut <= 0.35");
+    }
 }
 
 // The per-slot draft charge covers every head mtp_request_draft_head can build, for any prompt and either sampler.
@@ -857,6 +912,13 @@ int main(){try{
         "MTP draft vocabulary options require --mtp-draft-chain","draft vocabulary requires the chain");
     reject([]{auto a=request();a.insert(a.end(),{"--mtp-draft-chain","--mtp-draft-context-vocab","0"});return a;}(),
         "zero draft context cap rejected");
+    {
+        auto rb=request();
+        rb.insert(rb.end(),{"--mtp-draft-chain","--mtp-draft-vocab","base.u32","--mtp-draft-context-vocab=0"});
+        const auto parsed=parse(rb);
+        require(parsed.mtp.draft_context_vocab==0U && parsed.mtp.draft_context_vocab_explicit,
+            "explicit --mtp-draft-context-vocab=0 rollback accepted with a draft vocabulary subset");
+    }
     reject([]{auto a=request();a.insert(a.end(),{"--mtp-draft-chain","--mtp-draft-chain"});return a;}(),"duplicate draft chain rejected");
     reject([]{auto a=request();a.push_back("--mtp-draft-chain=1");return a;}(),"draft chain takes no value");
     reject({"decoder","target.gguf","1","--mtp-draft-chain"},"draft chain cannot select MTP");

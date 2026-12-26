@@ -80,6 +80,9 @@ PerfOpt on/off only on the same kernel.
   [multi-node and USB4 architecture](architecture/12-multi-node-and-usb4.md),
   [USB4 controller recovery](engine/transport/usb4-controller-recovery.md),
   [RoCE v2 RDMA host transport](engine/transport/communicator.md#roce-v2-rdma-host-transport) (`rdma-listen` / `rdma-connect`).
+- Layer-pipeline seam wire format: `include/strix/pair/layer_pipeline.hpp` provides an exact BF16 seam
+  (`SeamFormat::bf16_exact`, `STRIX_PAIR_SEAM_BF16`, fail-closed on non-BF16 FP32 words); Hy4 enables
+  it by default via `STRIX_HY4_SEAM_BF16=1` (`49,152 → 24,576 B/row`, `=0` restores FP32).
 - DeepSeek transport and prefill exchange defaults: [production defaults](models/deepseek-v4.1/production-defaults.md),
   [long contexts on two nodes](models/deepseek-v4.1/long-context.md).
 
@@ -102,6 +105,20 @@ are not yet driven by the declarations, and prefix transfer is unbound; no shipp
 DS41's declaration estimates tensor/token capacity; `ds41_serialized_bytes` uses the actual vectors and serializer
 layout for traffic, including framing and short or absent top-k data.
 
+### Heterogeneous and multi-device state contract
+
+Each `state::Piece` (`include/strix/pair/state_owners.hpp`) carries optional wire-compatibility metadata:
+
+- `dtype` (`state::Dtype`, default `unspecified`) — wire element type (`f32`, `bf16`, `f16`, `fp8_e4m3`, `fp8_block`, `fp4_block`, `i8`, `i4`, `u32`, `raw_bytes`)
+- `layout` (`state::Layout`, default `unspecified`) — wire memory layout (`row_major`, `head_major`, `paged`, `planar`, `interleaved`)
+- `numeric_identity` (`uint64_t`, default `0` = unspecified) — non-zero values bind producer and consumer numeric identity
+
+In `include/strix/pair/prefill_decode.hpp`, `Plan` and `check_family_compatibility()` support any `world >= 1`.
+`check_piece_compatibility()` and `check_family_compatibility()` negotiate sender and receiver declarations
+fail-closed: both sides leaving `dtype`, `layout`, or `numeric_identity` unspecified remains backward-compatible,
+while any mismatch in `world`, piece count, `bytes`, `dtype`, `layout`, or `numeric_identity` (including specified vs
+unspecified) fails closed with a diagnostic reason.
+
 ## More than two nodes
 
 The host planners take any number of ranks. `strix/pair/split_plan.hpp` prices a line of N layer stages
@@ -110,6 +127,11 @@ round of the link graph (`Costs::join_rounds`, `join_relay`), and a line of grou
 layers (`grouped`). `strix/pair/planner.hpp` accepts a unit list (`Request::units`) and
 `strix/pair/partition.hpp` turns one declared model (`partition::Spec`) and one declared cluster into the
 partition per phase: layer ranges per rank, the ranks that divide a layer, the head and drafter rank and the
-state owner, with one prediction line to compare with a receipt. Two ranks keep every estimate, hash and
+state owner, with one prediction line to compare with a receipt. The backend-neutral `strix/stage-v1` wire
+contract (`include/strix/pair/stage_wire.hpp`) defines stage hand-off framing, and `include/strix/pair/expert_dispatch.hpp`
+generalizes expert-parallel dispatch to N ranks (up to `kMaxEpRanks = 8`). Two ranks keep every estimate, hash and
 receipt line bit for bit. These are host predictions: the transports, the collectives and every engine binder
-still run two ranks, so no launcher selects a form over more than two nodes yet.
+still run two ranks, so no launcher selects a form over more than two nodes yet. For Hy4, `strix-hy4-rank`
+exposes `--stage-world W` (`world=3` local stage-map emulation via `prime_stages_local` in
+`src/hy4/hip/hy4_hip_prime.hpp`; TP3 remains disallowed), and TP2 serving supports opt-in
+`STRIX_HY4_TP_DEVICE_EXCHANGE=1` with `--transport usb4gpu` reporting the real `gather_route`.

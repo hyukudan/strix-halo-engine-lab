@@ -603,7 +603,13 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
             has(user, "--prefix-session-snapshots");
         const auto pool = last_value(user, "--pool-positions");
         const auto frames = last_value(user, "--import-frames");
-        const bool native_features = last_value(user, "--prefill-path") == "rows" ||
+        bool hybrid_proposer = false;
+        for (const auto& arg : user) {
+            if (arg == "--hybrid-proposer") hybrid_proposer = true;
+            if (arg == "--no-hybrid-proposer") hybrid_proposer = false;
+        }
+        const bool native_features = hybrid_proposer || has(user, "--native-experts") ||
+            last_value(user, "--prefill-path") == "rows" ||
             has(user, "--vision") || has(user, "--hetero-listen") ||
             has(user, "--prompt-rows") || has(user, "--import-parked") || has(user, "--import-timeout-ms") ||
             (!frames.empty() && frames != "0") || (!pool.empty() && pool != "0") ||
@@ -753,6 +759,13 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         r.packs = {"overlay source=off reason=STRIX_DS41_PACKS=0", "trellis source=off reason=STRIX_DS41_PACKS=0"};
     }
     if (app == App::prefill) put("STRIX_DS41_EXPERT_TP", "0");
+    // Turbo default: enable block-scaled INT8 (i8b64) half-sum wire compression unless either
+    // STRIX_DS41_WIRE_INT8 or STRIX_TP2_WIRE_INT8 is explicitly set (respecting =0 overrides).
+    // Outside turbo (exact, standard, fast, quality) exact FP32 / opt-in BF16 stays unchanged.
+    if (r.profile && r.profile->is_turbo() &&
+        !set(env("STRIX_DS41_WIRE_INT8")) && !set(env("STRIX_TP2_WIRE_INT8"))) {
+        put("STRIX_DS41_WIRE_INT8", "1");
+    }
 
     std::vector<std::string> def;
     const auto transport = last_value(user, "--transport");
@@ -799,11 +812,17 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         // --prefill-rows auto beside it), so use a conservative explicit piece by default.
         const bool vision_rows = has(user, "--vision") && !has(user, "--prefill-rows");
         const bool hetero_tail = has(user, "--hetero-listen");
-        def.insert(def.end(), {"--peer-timeout", "120", "--prefill-path", hetero_tail ? "rows" : "device", "--slots", "8",
-                               "--prefill-rows", vision_rows ? "512" : "auto"});
+        def.insert(def.end(), {"--peer-timeout", "120", "--prefill-path", hetero_tail ? "rows" : "device", "--slots", "8"});
+        // Native admission distinguishes an omitted size from an explicit
+        // request for late auto sizing. Keep that distinction through parsing.
+        if (vision_rows || !has(user, "--native-experts"))
+            def.insert(def.end(), {"--prefill-rows", vision_rows ? "512" : "auto"});
         if (vision_rows)
             notice("--vision: --prefill-rows 512 instead of auto (the vision peak footprint is outside the automatic "
                    "sizing; an explicit --prefill-rows N on both ranks chooses another piece)");
+        if (has(user, "--native-experts") && !hetero_tail && last_value(user, "--prefill-path") != "rows" &&
+            !has(user, "--layer-span-prefill") && !has(user, "--no-layer-span-prefill"))
+            def.emplace_back("--layer-span-prefill");
         if (automatic_cohort)
             def.insert(def.end(), {"--serve-route", std::string(serve::decode_route_name(serve::DecodeRoute::automatic))});
         if (has(user, "--no-dspark") || has(user, strix::session::speculation_opt_out_flag.data()) || has(user, "--dspark") ||
@@ -824,6 +843,9 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
             return cache.prefix_session && !cache.no_session && !cache.no_cache;
         }()) {
             notice("serve DSpark off (--prefix-session-snapshots is not exact with --dspark)");
+        } else if (has(user, "--native-experts") && last_value(user, "--slots") == "1" &&
+                   !has(user, "--hybrid-proposer") && !has(user, "--dspark-window")) {
+            notice("serve DSpark off (--native-experts with --slots 1: drafter memory evicts disk-tiered experts; pass --dspark to force)");
         } else {
             const auto draft = find_draft();
             if (draft.empty()) {
@@ -929,7 +951,7 @@ Effective::Effective(App app, int& argc, char**& argv, const Build& build) {
     };
     probe.gguf_source_revision = [](const std::string& p) { return read_gguf_source_revision(p); };
     probe.trellis_source_revision = [](const std::string& d) { return read_trellis_dir_source_revision(d); };
-    auto r = resolve(app, in, [](const char* n) { return static_cast<const char*>(std::getenv(n)); }, probe, build, kv_request,
+    auto r = resolve(app, in, [](const char* n) { return ::strix::envcfg::lookup_unrecorded(n); }, probe, build, kv_request,
                      app == App::serve ? std::optional<strix::profile::Name>(kImplicitServeProfile) : std::nullopt);
     kvp::emit_receipt(r.kv);
     if (!r.print_only && r.profile) r.profile->weights.require_honoured();

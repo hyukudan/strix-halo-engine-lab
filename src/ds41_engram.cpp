@@ -30,6 +30,7 @@ engram::ReaderOptions reader_options(unsigned threads, bool direct_io, std::uint
     o.threads = threads;
     o.direct_io = direct_io;
     o.payload_cache_bytes = payload_cache_bytes;
+    o.disk_row_scale = engram::RowScale::e8m0_per32;
     // Resolved before the shared reader opens the descriptor: invalid governed settings must not leak it.
     o.ring_io = envcfg::flag("STRIX_DS41_ENGRAM_URING", true, EnvFlagMatch::exact);
     o.ring_depth = envcfg::number<unsigned>("STRIX_DS41_ENGRAM_URING_DEPTH", 256U, 0U, 4096U);
@@ -40,28 +41,25 @@ engram::ReaderOptions reader_options(unsigned threads, bool direct_io, std::uint
 
 std::uint64_t engram_payload_cache_budget() {
     if (!engram_payload_cache_default()) return 0;
-    std::ifstream info("/proc/meminfo");
-    std::string key, unit;
-    std::uint64_t kib = 0, available = 0;
-    while (info >> key >> kib >> unit) if (key == "MemAvailable:") { available = kib * 1024U; break; }
-    std::uint64_t budget = std::min<std::uint64_t>(available / 64U, 256ULL << 20U);
+    const std::uint64_t available = engram::available_host_memory_bytes();
     if (const char* v = ::strix::levers::raw("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB")) {
         char* end = nullptr;
         errno = 0;
         const auto mib = std::strtoull(v, &end, 10);
         const bool bad_parse = (errno != 0 || end == v || *end != 0 || *v == '-');
-        if (bad_parse || mib > 256U) {
+        if (bad_parse || mib > 8192U) {
             const std::string reason = bad_parse
-                ? "invalid value (expected integer 0..256 MiB); payload cache disabled"
-                : "value exceeds maximum 256 MiB (expected 0..256 MiB); payload cache disabled";
+                ? "invalid value (expected integer 0..8192 MiB); payload cache disabled"
+                : "value exceeds maximum 8192 MiB (expected 0..8192 MiB); payload cache disabled";
             profile::record_decline({"STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB", v, "0",
                                      profile::DeclineOrigin::load, "", reason},
                                     std::cerr);
             return 0;
         }
-        budget = std::min<std::uint64_t>(budget, mib << 20U);
+        const std::uint64_t requested = mib << 20U;
+        return available != 0U ? std::min<std::uint64_t>(requested, available) : requested;
     }
-    return budget;
+    return engram::default_payload_cache_budget(256U);
 }
 
 

@@ -1,0 +1,34 @@
+name: Docker lint
+
+concurrency:
+  group: docker-lint-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packaging/docker/**'
+      - 'tests/packaging/test_dockerfiles.py'
+      - '.github/workflows/docker-lint.yml'
+  pull_request:
+    paths:
+      - 'packaging/docker/**'
+      - 'tests/packaging/test_dockerfiles.py'
+      - '.github/workflows/docker-lint.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dockerfile-hygiene:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate Dockerfile hygiene
+        shell: bash
+        run: python3 -B tests/packaging/test_dockerfiles.py -v

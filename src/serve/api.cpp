@@ -1,6 +1,8 @@
 #include "thinking_loop_guard.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/dashboard_html.hpp"
+#include "strix/serve/dashboard_bench_js.hpp"
+#include "strix/serve/remote_planner.hpp"
 #include "strix/serve/skeleton_orchestrator.hpp"
 #include <thread>
 #include "strix/dist/transport.hpp"
@@ -14,6 +16,7 @@
 #include "strix/serve/tool_call_stream.hpp"
 #include "strix/serve/message_starts.hpp"
 #include "strix/serve/prefix_mark_options.hpp"
+#include "strix/serve/prefix_route_hash.hpp"
 #include "strix/serve/constraint_selection.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/power/sampler.hpp"
@@ -26,6 +29,7 @@
 #include "strix/serve/repetition_guard.hpp"
 #include "strix/serve/session_api.hpp"
 #include "strix/serve/token_memo.hpp"
+#include "strix/serve/abliteration.hpp"
 #include "strix/token_sampling.hpp"
 
 #include <algorithm>
@@ -73,17 +77,18 @@ void set_declined_levers(Json& output, const std::vector<profile::Decline>& decl
 
 class ApiError : public std::runtime_error {
 public:
-    ApiError(int status, std::string type, const std::string& message, std::string param = {}, std::string code = {}, std::string keyword = {})
-        : std::runtime_error(message), status_(status), type_(std::move(type)), param_(std::move(param)), code_(std::move(code)), keyword_(std::move(keyword)) {}
+    ApiError(int status, std::string type, const std::string& message, std::string param = {}, std::string code = {}, std::string keyword = {}, std::string retry_after = {})
+        : std::runtime_error(message), status_(status), type_(std::move(type)), param_(std::move(param)), code_(std::move(code)), keyword_(std::move(keyword)), retry_after_(std::move(retry_after)) {}
     Json strix;
     const std::string& code() const { return code_; }
     const std::string& keyword() const { return keyword_; }
+    const std::string& retry_after() const { return retry_after_; }
     int status() const { return status_; }
     const std::string& type() const { return type_; }
     const std::string& param() const { return param_; }
 private:
     int status_;
-    std::string type_, param_, code_, keyword_;
+    std::string type_, param_, code_, keyword_, retry_after_;
 };
 
 std::string random_id(std::string_view prefix) {
@@ -373,6 +378,35 @@ bool bool_or(const Json& body, std::string_view key, bool fallback) {
     return value->as_bool();
 }
 
+SteeringRequest parse_steering_request(const Json& body, bool sidecar_loaded) {
+    SteeringRequest req;
+    bool has_scale = false;
+    if (const auto* ablit = body.find("abliterate"); ablit && !ablit->is_null()) {
+        if (!ablit->is_bool())
+            throw ApiError(400, "invalid_request_error", "abliterate must be a boolean", "abliterate");
+        req.enabled = ablit->as_bool();
+    }
+    if (const auto* scale = body.find("steering_scale"); scale && !scale->is_null()) {
+        if (!scale->is_number())
+            throw ApiError(400, "invalid_request_error", "steering_scale must be a finite number in [0.0, 1.0]", "steering_scale");
+        const double v = scale->as_double();
+        if (!std::isfinite(v) || v < 0.0 || v > 1.0)
+            throw ApiError(400, "invalid_request_error", "steering_scale must be a finite number in [0.0, 1.0]", "steering_scale");
+        req.scale = static_cast<float>(v);
+        has_scale = true;
+    }
+    try {
+        req.validate(sidecar_loaded);
+    } catch (const std::invalid_argument& e) {
+        const std::string param = (req.enabled && !sidecar_loaded) ? "abliterate" : "steering_scale";
+        throw ApiError(400, "invalid_request_error", e.what(), param);
+    }
+    if (has_scale && !sidecar_loaded && req.scale > 0.0f) {
+        throw ApiError(400, "invalid_request_error", "steering_scale requested but no steering sidecar is loaded", "steering_scale");
+    }
+    return req;
+}
+
 }  // namespace
 
 namespace {
@@ -412,7 +446,9 @@ struct ApiRequestScope {
     std::shared_ptr<ApiConnection> connection;
     std::shared_ptr<GenerationTicket> ticket; // one external generation per request
     std::shared_ptr<SamplingHistory> thinking_guard;
+    std::shared_ptr<GenerationContext> skeleton_context;
     std::jthread skeleton_worker;
+    std::string skeleton_requested, skeleton_decline;
     ClusterLease cluster_lease;
     ApiRequestScope* previous;
     ApiRequestObservation observation;
@@ -595,8 +631,13 @@ struct ApiService::Impl {
             Json parts = Json::array(); bool changed = false;
             for (const auto& part : content->as_array()) {
                 if (auto text = media_text(part)) {
-                    Json t = Json::object(); t.set("type", Json("text")); t.set("text", Json(std::move(*text)));
-                    parts.push(std::move(t)); changed = true;
+                    if (config.vision.chat_keep_media_part) {
+                        parts.push(part);
+                    } else {
+                        Json t = Json::object(); t.set("type", Json("text")); t.set("text", Json(std::move(*text)));
+                        parts.push(std::move(t));
+                    }
+                    changed = true;
                 } else parts.push(part);
             }
             if (!changed) { converted.push(message); continue; }
@@ -715,13 +756,65 @@ struct ApiService::Impl {
         }
         for (auto& entry : listed) req.listing.push(std::move(entry)); // /tokenize: prompt order whatever the kind
     }
-    // strix receipts gain the media members of this request; a text request returns its receipt untouched.
-    static Json with_media(Json receipt) {
-        if (!api_media || !api_media->receipts.is_object() || !receipt.is_object()) return receipt;
+    static bool skeleton_requested() {
+        return api_request_scope && !api_request_scope->skeleton_requested.empty();
+    }
+    static Json with_extensions(Json receipt, const GenerationStats* stats) {
+        const bool media = api_media && api_media->receipts.is_object();
+        if (!receipt.is_object() || (!media && !skeleton_requested())) return receipt;
         Json out = Json::object(); // receipts can be shared objects: never edit in place
         for (const auto& [key, value] : receipt.as_object()) out.set(key, value);
-        for (const auto& [key, value] : api_media->receipts.as_object()) out.set(key, value);
+        if (media) for (const auto& [key, value] : api_media->receipts.as_object()) out.set(key, value);
+        if (skeleton_requested()) {
+            const auto find_extra = [&](std::string_view key) -> std::string {
+                if (!stats) return {};
+                const auto it = std::find_if(stats->engine_extra.begin(), stats->engine_extra.end(),
+                    [key](const auto& field) { return field.first == key; });
+                return it == stats->engine_extra.end() ? std::string{} : it->second;
+            };
+            const bool parallel = !find_extra("skeleton_branches").empty();
+            auto reason = api_request_scope->skeleton_decline;
+            if (reason.empty()) {
+                if (parallel) reason = "parallel";
+                else if (stats) {
+                    const auto fallback = find_extra("skeleton_fallback_reason");
+                    reason = fallback.empty() ? "fallback" : fallback;
+                } else reason = "pending";
+            }
+            Json decision = Json::object();
+            decision.set("requested", Json(api_request_scope->skeleton_requested));
+            decision.set("effective", Json(parallel ? "on" : "off"));
+            decision.set("reason", Json(reason));
+            const auto planner_ms = find_extra("skeleton_planner_ms");
+            if (!planner_ms.empty()) decision.set("planner_ms", Json(std::stod(planner_ms)));
+            const auto plan_class = find_extra("skeleton_plan_class");
+            if (!plan_class.empty()) decision.set("plan_class", Json(plan_class));
+            out.set("skeleton", std::move(decision));
+        }
         return out;
+    }
+
+    static std::string last_user_text(const Json& body) {
+        const auto* messages = body.find("messages");
+        if (!messages || !messages->is_array()) {
+            const auto* prompt = body.find("prompt");
+            return prompt && prompt->is_string() ? prompt->as_string() : std::string{};
+        }
+        const auto& turns = messages->as_array();
+        for (auto it = turns.rbegin(); it != turns.rend(); ++it) {
+            const auto* role = it->find("role");
+            if (!role || !role->is_string() || role->as_string() != "user") continue;
+            const auto* content = it->find("content");
+            if (!content) return {};
+            if (content->is_string()) return content->as_string();
+            std::string text;
+            if (content->is_array()) for (const auto& part : content->as_array()) {
+                const auto* value = part.find("text");
+                if (value && value->is_string()) text += value->as_string();
+            }
+            return text;
+        }
+        return {};
     }
 
     bool sampled_constraints() const { return engine_samples && config.engine_constraints && config.engine_sampled_constraints; }
@@ -783,7 +876,7 @@ struct ApiService::Impl {
         const bool guard = config.thinking_loop_guard &&
             thinking_closure_usable(*tokenizer, config.stop_tokens, config.reasoning_end_marker) &&
             tokenizer->find(config.reasoning_end_marker) != tokenizer->eos_token();
-        Json guard_policy = Json::Object{{"policy", "think-loop-guard-v2"}, {"changes_tokens", true},
+        Json guard_policy = Json::Object{{"policy", guard && thinking_guard_policy().span_dry ? "think-loop-guard-v3" : "think-loop-guard-v2"}, {"changes_tokens", true},
                                    {"default", guard}, {"greedy", guard}, {"sampled", guard && engine_samples},
                                    {"off", "strix.think_loop_guard"}};
         if (config.numeric_reasoning_effort || guard) {
@@ -939,6 +1032,47 @@ struct ApiService::Impl {
           engine_samples(samples && config.engine_sampling_filters.temperature && config.engine_sampling_filters.seed),
           expiry_seconds(expiry_from(config.observe_expiry_seconds)) {
         if (config.reasoning_end_marker.empty()) throw std::invalid_argument("empty reasoning end marker");
+        if (!config.allow_remote_planner) {
+            config.allow_remote_planner = envcfg::strict_flag("STRIX_ALLOW_REMOTE_PLANNER", false);
+        }
+        if (config.planner_url.empty()) {
+            if (const char* env_planner = envcfg::text("STRIX_PLANNER_URL"); env_planner && *env_planner) {
+                config.planner_url = env_planner;
+            }
+        }
+        if (!config.planner_url.empty()) {
+            if (const auto err = validate_api_planner_url(
+                    config.planner_url, /*allow_remote=*/true, config.planner_url);
+                !err.empty()) {
+                throw std::invalid_argument("invalid planner_url (STRIX_PLANNER_URL): " + err);
+            }
+        }
+        if (config.skeleton_max_sections == 0U) {
+            config.skeleton_max_sections = envcfg::number<std::uint32_t>(
+                "STRIX_SOT_MAX_SECTIONS", 0U, 0U, SkeletonOrchestrator::kMaxAutoSections);
+            if (config.skeleton_max_sections == 1U) {
+                throw std::invalid_argument("STRIX_SOT_MAX_SECTIONS must be 0 (auto) or in [2, " +
+                                            std::to_string(SkeletonOrchestrator::kMaxAutoSections) + "]");
+            }
+        } else if (config.skeleton_max_sections < 2U ||
+                   config.skeleton_max_sections > SkeletonOrchestrator::kMaxAutoSections) {
+            throw std::invalid_argument("skeleton_max_sections must be 0 (auto) or in [2, " +
+                                        std::to_string(SkeletonOrchestrator::kMaxAutoSections) + "]");
+        }
+        if (config.skeleton_max_shell_bytes == 0U) {
+            config.skeleton_max_shell_bytes = envcfg::number<std::size_t>(
+                "STRIX_SOT_MAX_SHELL_BYTES", 0U, 0U, kMaxShellBytesCap);
+            if (config.skeleton_max_shell_bytes > 0U && config.skeleton_max_shell_bytes < kMinMaxShellBytes) {
+                throw std::invalid_argument("STRIX_SOT_MAX_SHELL_BYTES must be 0 (auto) or in [" +
+                                            std::to_string(kMinMaxShellBytes) + ", " +
+                                            std::to_string(kMaxShellBytesCap) + "]");
+            }
+        } else if (config.skeleton_max_shell_bytes < kMinMaxShellBytes ||
+                   config.skeleton_max_shell_bytes > kMaxShellBytesCap) {
+            throw std::invalid_argument("skeleton_max_shell_bytes must be 0 (auto) or in [" +
+                                        std::to_string(kMinMaxShellBytes) + ", " +
+                                        std::to_string(kMaxShellBytesCap) + "]");
+        }
         if (!config.prefix_intermediate_limit) config.prefix_intermediate_limit = prefix_intermediate_limit();
         if (config.prefix_mark_block && config.prefix_intermediate_limit.value_or(0)) (void)prefix_replay_tail();
         build_media();
@@ -1021,6 +1155,7 @@ struct ApiService::Impl {
     }
     ResolvedSampling sampling(const Json& body, std::string& note, bool allow_constraints = false) const {
         refuse_unexecuted(body, allow_constraints);
+        (void)parse_steering_request(body, config.steering_loaded);
         auto s = resolve_filters(body);
         if (config.default_seed) { s.seed = *config.default_seed; s.seeded = true; s.seed_source = "server"; }
         if (const auto* seed = body.find("seed"); seed && !seed->is_null()) {
@@ -1235,11 +1370,14 @@ struct ApiService::Impl {
         }
         std::string text;
         std::vector<std::size_t> breaks;
+        std::size_t generation_boundary = std::string::npos;
         input.literal_breaks = &breaks;
+        input.generation_boundary = &generation_boundary;
         try { text = config.chat_renderer ? config.chat_renderer(input) : render_chat_template(input); }
         catch (const ChatTemplateError& error) { throw ApiError(400, "invalid_request_error", error.what(), "messages"); }
         ChatPrompt out;
         input.literal_breaks = nullptr;
+        input.generation_boundary = nullptr;
         if (breaks.empty()) out.tokens = encode_prompt(text);
         else {
             breaks.push_back(text.size());
@@ -1278,9 +1416,12 @@ struct ApiService::Impl {
                 const MessageStartIdentity identity{"session-anchor", {}};
                 try {
                     const auto history = config.chat_renderer ? config.chat_renderer(head) : render_chat_template(head);
-                    if (const auto cut = message_start(text, out.tokens, history, identity, identity,
-                            [&](std::string_view part) { return tokenizer->encode(part, true); }))
-                        out.session_anchor = *cut;
+                    auto cut = message_start(text, out.tokens, history, identity, identity,
+                        [&](std::string_view part) { return tokenizer->encode(part, true); });
+                    if (!cut && generation_boundary < text.size())
+                        cut = message_start(text, out.tokens, std::string_view(text).substr(0, generation_boundary),
+                            identity, identity, [&](std::string_view part) { return tokenizer->encode(part, true); });
+                    if (cut) out.session_anchor = *cut;
                 } catch (const ChatTemplateError&) {}
             }
         // the stable prefix: the leading system messages and the tools rendered alone, when their tokens begin the prompt
@@ -1821,6 +1962,34 @@ struct ApiService::Impl {
         job.trace_emissions = trace_emissions;
         job.family_context = std::move(context);
         job.constraint = std::move(spec);
+        if (api_request_scope) {
+            std::size_t block_bytes = kDefaultPrefixRouteBlockBytes;
+            const auto block_hdr = api_request_scope->request.header(kPrefixBlockBytesHeader);
+            if (!block_hdr.empty()) {
+                std::size_t parsed_block = 0;
+                const auto* begin = block_hdr.data();
+                const auto* end = begin + block_hdr.size();
+                const auto res = std::from_chars(begin, end, parsed_block, 10);
+                if (res.ec == std::errc{} && res.ptr == end &&
+                    parsed_block >= kMinPrefixRouteBlockBytes && parsed_block <= kMaxPrefixRouteBlockBytes) {
+                    block_bytes = parsed_block;
+                }
+            }
+            const std::string_view raw_body = api_request_scope->request.body;
+            Json raw_parsed;
+            const Json* route_json = &body;
+            if (!raw_body.empty()) {
+                try {
+                    raw_parsed = parse_json(raw_body);
+                } catch (const std::exception&) {
+                    raw_parsed = Json{};
+                }
+                route_json = &raw_parsed;
+            }
+            job.prefix_route_chains = prefix_route_chains_from_json(
+                *route_json, raw_body, block_bytes, kMaxPrefixRouteChainsPerRequest);
+            job.prefix_route_chains_tracked = true;
+        }
         if (const auto* policy = body.find("state_cache")) {
             const auto* retain = policy->is_object() ? policy->find("retain") : nullptr;
             if (!retain || !retain->is_bool())
@@ -1860,7 +2029,7 @@ struct ApiService::Impl {
                         throw ApiError(400, "invalid_request_error", "expected 0 (off) or 2..100", "strix.recheck_threshold");
                     threshold = static_cast<unsigned>(*n);
                 }
-                auto guard = make_thinking_guard(tokenizer, end, budget, loop_metrics, job.stop_tokens, threshold);
+                auto guard = make_thinking_guard(tokenizer, end, budget, loop_metrics, job.stop_tokens, threshold, thinking_guard_policy());
                 if (api_request_scope) api_request_scope->thinking_guard = guard;
                 job.sampling.history = std::move(guard);
             }
@@ -1933,6 +2102,11 @@ struct ApiService::Impl {
         if (api_request_scope) api_request_scope->attempted = true;
         std::shared_ptr<GenerationTicket> ticket;
         SkeletonMode mode = SkeletonMode::off;
+        bool plan_v2 = false;
+        PlanClassHint plan_class = PlanClassHint::auto_select;
+        std::string planner_url;
+        std::string planner_model;
+        std::size_t max_units = 0;
         if (api_request_scope) {
             auto value = api_request_scope->request.header("x-strix-skeleton");
             const auto* options = body.find("strix");
@@ -1946,18 +2120,120 @@ struct ApiService::Impl {
             if (value == "on") mode = SkeletonMode::on;
             else if (value == "auto") mode = SkeletonMode::automatic;
             else if (!value.empty() && value != "off") throw ApiError(400, "invalid_request_error", "expected auto, on or off", "strix.skeleton");
+
+            auto plan_value = api_request_scope->request.header("x-strix-skeleton-plan");
+            const auto* plan_field = options ? options->find("plan") : nullptr;
+            if (plan_field) {
+                if (!plan_field->is_string() || plan_field->as_string().empty() ||
+                    (!plan_value.empty() && plan_value != plan_field->as_string()))
+                    throw ApiError(400, "invalid_request_error", "expected one consistent skeleton plan version", "strix.plan");
+                plan_value = plan_field->as_string();
+            }
+            if (plan_value == "v2") plan_v2 = true;
+            else if (!plan_value.empty() && plan_value != "v1")
+                throw ApiError(400, "invalid_request_error", "expected v1 or v2", "strix.plan");
+
+            const auto* plan_class_field = options ? options->find("plan_class") : nullptr;
+            if (plan_class_field && !plan_class_field->is_null()) {
+                if (!plan_class_field->is_string())
+                    throw ApiError(400, "invalid_request_error", "expected auto, list or code", "strix.plan_class");
+                const auto& pc = plan_class_field->as_string();
+                if (pc == "auto") plan_class = PlanClassHint::auto_select;
+                else if (pc == "list") plan_class = PlanClassHint::list;
+                else if (pc == "code") plan_class = PlanClassHint::code;
+                else throw ApiError(400, "invalid_request_error", "expected auto, list or code", "strix.plan_class");
+            }
+
+            const auto* planner_url_field = options ? options->find("planner_url") : nullptr;
+            if (planner_url_field && !planner_url_field->is_null()) {
+                if (!planner_url_field->is_string() || planner_url_field->as_string().empty())
+                    throw ApiError(400, "invalid_request_error", "expected non-empty string", "strix.planner_url");
+                planner_url = planner_url_field->as_string();
+                if (const auto err = validate_api_planner_url(planner_url, config.allow_remote_planner, config.planner_url);
+                    !err.empty()) {
+                    throw ApiError(400, "invalid_request_error", err, "strix.planner_url");
+                }
+            } else if (mode != SkeletonMode::off && !config.planner_url.empty()) {
+                planner_url = config.planner_url;
+                if (const auto err = validate_api_planner_url(planner_url, /*allow_remote=*/true, config.planner_url);
+                    !err.empty()) {
+                    throw ApiError(500, "server_error", "misconfigured server planner_url: " + err);
+                }
+            }
+
+            const auto* planner_model_field = options ? options->find("planner_model") : nullptr;
+            if (planner_model_field && !planner_model_field->is_null()) {
+                if (!planner_model_field->is_string() || planner_model_field->as_string().empty())
+                    throw ApiError(400, "invalid_request_error", "expected non-empty string", "strix.planner_model");
+                planner_model = planner_model_field->as_string();
+            }
+
+            const auto* max_units_field = options ? options->find("max_units") : nullptr;
+            if (max_units_field && !max_units_field->is_null()) {
+                const auto parsed = unsigned_integer(
+                    *max_units_field, "strix.max_units", SkeletonOrchestrator::kMaxRequestUnits);
+                if (parsed < 2U) {
+                    throw ApiError(400, "invalid_request_error",
+                        "expected integer in [2, " + std::to_string(SkeletonOrchestrator::kMaxRequestUnits) + "]",
+                        "strix.max_units");
+                }
+                max_units = static_cast<std::size_t>(parsed);
+            }
         }
         // A stateful session, structured decoder or family parser owns a
         // single continuation. Preserve its original admission and output.
-        if (mode != SkeletonMode::off && config.http_slots >= 2 && !job.constraint && !job.output &&
-            !job.family_context && !job.embeds && !job.trace_emissions && !job.prompt_tail &&
-            job.session_id.empty() && job.cache_conversation.empty() && job.session.empty() &&
-            !body.find("tools") && !body.find("response_format") && !body.find("session") &&
-            SkeletonOrchestrator::should_parallelize(mode, tokenizer->decode(job.prompt, true), max_tokens)) {
+        std::uint32_t effective_skeleton_slots = config.http_slots;
+        if (mode != SkeletonMode::off && config.skeleton_branch_dispatch) {
+            const std::uint32_t cluster_slots = config.skeleton_cluster_slots_provider
+                ? config.skeleton_cluster_slots_provider()
+                : config.skeleton_cluster_slots;
+            if (cluster_slots > effective_skeleton_slots) effective_skeleton_slots = cluster_slots;
+        }
+        if (mode != SkeletonMode::off) {
+            api_request_scope->skeleton_requested = mode == SkeletonMode::on ? "on" : "auto";
+            auto& reason = api_request_scope->skeleton_decline;
+            if (effective_skeleton_slots < 2) reason = "slots";
+            else if (body.find("tools")) reason = "tools";
+            else if (!job.session_id.empty() || !job.cache_conversation.empty() || !job.session.empty() ||
+                     body.find("session")) reason = "session";
+            else if (job.constraint || body.find("response_format")) reason = "constraint";
+            else if (job.output && !job.output->skeleton_safe) reason = "output";
+            else if (job.family_context && !job.family_context->skeleton_safe()) reason = "family_context";
+            else if (job.embeds) reason = "embeds";
+            else if (job.trace_emissions) reason = "trace";
+            else if (job.prompt_tail) reason = "prompt_tail";
+            else if (max_tokens < 2U * SkeletonOrchestrator::kMinSectionTokens + 1U) reason = "budget";
+            else if (mode == SkeletonMode::automatic &&
+                     !SkeletonOrchestrator::should_parallelize(mode, last_user_text(body), max_tokens)) reason = "classifier";
+        }
+        if (mode != SkeletonMode::off && api_request_scope->skeleton_decline.empty()) {
             ticket = std::make_shared<GenerationTicket>();
+            if (job.output) ticket->attach_output(job.output);
             const auto ceiling = request_context_ceiling ? std::min(context_tokens, request_context_ceiling) : context_tokens;
-            SkeletonOrchestrator runner{queue, *tokenizer, ceiling, config.http_slots,
-                                        thinking ? config.reasoning_end_marker : std::string{}, &api_request_scope->thinking_guard};
+            const std::size_t effective_max_sections = max_units != 0U
+                ? max_units
+                : (config.skeleton_max_sections != 0U
+                    ? std::min<std::size_t>(effective_skeleton_slots, config.skeleton_max_sections)
+                    : 0U);
+            SkeletonOrchestrator runner{queue, *tokenizer, ceiling, effective_skeleton_slots,
+                                        thinking ? config.reasoning_end_marker : std::string{}, &api_request_scope->thinking_guard,
+                                        config.planner_max_tokens, mode, effective_max_sections, plan_v2, engine_samples, plan_class,
+                                        std::move(planner_url), std::move(planner_model), {}, config.skeleton_max_shell_bytes,
+                                        config.skeleton_branch_dispatch};
+            if (!runner.remote_planner && !runner.planner_url.empty()) {
+                runner.remote_planner = [](std::string_view url, std::string_view model,
+                                           std::string_view user_prompt, std::string_view planner_prompt,
+                                           std::uint32_t sot_max_tokens) -> RemotePlanReply {
+                    RemotePlannerConfig cfg;
+                    cfg.url = std::string(url);
+                    cfg.model = std::string(model);
+                    cfg.max_tokens = sot_max_tokens;
+                    auto res = strix::serve::call_remote_planner(cfg, user_prompt, planner_prompt);
+                    return RemotePlanReply{res.ok, std::move(res.content), std::move(res.error),
+                                           res.completion_tokens, res.elapsed_ms};
+                };
+            }
+            api_request_scope->skeleton_context = job.family_context;
             api_request_scope->skeleton_worker = std::jthread(
                 [runner, ticket, job = std::move(job), id = current_request_id] {
                     runner.run(job, *ticket, id);
@@ -1971,9 +2247,9 @@ struct ApiService::Impl {
                 api_request_scope->observation.observed = observe_armed();
                 api_request_scope->observation.error = "queue full";
             }
-            if (config.timed_completion_envelope) throw ApiError(503, "server_error", "queue full");
-            if (queue.draining()) throw ApiError(503, "server_error", "the server is draining");
-            throw ApiError(429, "rate_limit_error", "the request queue is full");
+            if (config.timed_completion_envelope) throw ApiError(503, "server_error", "queue full", {}, {}, {}, "1");
+            if (queue.draining()) throw ApiError(503, "server_error", "the server is draining", {}, {}, {}, "1");
+            throw ApiError(429, "rate_limit_error", "the request queue is full", {}, {}, {}, "1");
         }
         if (api_request_scope) api_request_scope->ticket = ticket;
         return ticket;
@@ -1994,6 +2270,11 @@ struct ApiService::Impl {
         details.set("cached_tokens", Json(o.stats.cached_tokens + o.stats.imported_tokens));  // not prefilled for this request
         if (config.timed_completion_envelope) details.set("cached_tokens", Json(o.stats.cached_tokens));
         if (!config.compact_chat_envelope || config.timed_completion_envelope) usage.set("prompt_tokens_details", std::move(details));
+        if (!config.compact_chat_envelope && !config.timed_completion_envelope && o.stats.constraint && o.stats.constraint->reasoning_tokens > 0U) {
+            Json cdetails = Json::object();
+            cdetails.set("reasoning_tokens", Json(static_cast<std::uint64_t>(o.stats.constraint->reasoning_tokens)));
+            usage.set("completion_tokens_details", std::move(cdetails));
+        }
         return usage;
     }
     // Shared power receipt of a finished request, over the span the queue stamped on its stats (execution begin and
@@ -2030,13 +2311,17 @@ struct ApiService::Impl {
             Json extension = Json::object(); extension.set("token_ids", std::move(ids)); out.set("strix", std::move(extension));
         }
         if (o.repetition) add_guard_receipt(out, *o.repetition);
+        if (skeleton_requested()) {
+            const auto* extension = out.find("strix");
+            out.set("strix", with_extensions(extension ? *extension : Json::object(), &o.stats));
+        }
     }
     std::string completion_id(std::string_view prefix) {
         if (config.timed_completion_envelope && api_request_scope) return api_request_scope->observation.completion_id;
         return config.compact_chat_envelope ? std::string(prefix)+std::to_string(++chat_sequence) : random_id(prefix);
     }
     std::string public_finish(const Outcome& o) const {
-        return o.finish == "cancelled" && (config.timed_completion_envelope || !config.compact_chat_envelope) ? "stop" : o.finish;
+        return o.finish == "cancelled" ? "stop" : o.finish;
     }
     void execution_error(const Outcome& o, const Json& body) const {
         if (config.session_error_envelope && named_session(body)) throw session_failure(o.error);
@@ -2061,7 +2346,7 @@ struct ApiService::Impl {
         return t;
     }
     static void request_declines_json(Json& out, const GenerationStats& stats) { set_declined_levers(out, stats.declined); }
-    Json engine_json(const Outcome& o, const std::string& note, const Json& body) const { return with_media(engine_json_text(o, note, body)); }
+    Json engine_json(const Outcome& o, const std::string& note, const Json& body) const { return with_extensions(engine_json_text(o, note, body), &o.stats); }
     Json engine_json_text(const Outcome& o, const std::string& note, const Json& body) const {
         Json e = Json::object();
         if (o.stats.emission_trace) {
@@ -2100,7 +2385,10 @@ struct ApiService::Impl {
                 d.push(Json(v));
             e.set("draft_sources", std::move(d)); // [shadow, scored, right rows, frame cycles, frame shadows]
         }
-        for (const auto& [name, value] : o.stats.engine_extra) e.set(name, parse_json(value));
+        for (const auto& [name, value] : o.stats.engine_extra) {
+            if (name == "skeleton_fallback_reason" || name == "skeleton_plan_class") e.set(name, Json(value));
+            else e.set(name, parse_json(value));
+        }
         if (config.thinking_loop_guard || config.numeric_reasoning_effort || (o.constraint && o.constraint->thinking))
             e.set("closure_reason", Json(o.closure_reason));
         if (o.repetition) e.set("loop_guard", o.repetition->json());
@@ -2110,7 +2398,7 @@ struct ApiService::Impl {
     }
     // The applied policy: alone at the start of a stream (o == nullptr), after the engine members at its end.
     Json receipt(const Outcome* o, const std::string& note, const Json& body, std::uint32_t limit, const ResolvedSampling& resolved, std::shared_ptr<const ConstraintSpec> spec = {}) const {
-        return with_media(receipt_text(o, note, body, limit, resolved, std::move(spec)));
+        return with_extensions(receipt_text(o, note, body, limit, resolved, std::move(spec)), o ? &o->stats : nullptr);
     }
     Json receipt_text(const Outcome* o, const std::string& note, const Json& body, std::uint32_t limit, const ResolvedSampling& resolved, std::shared_ptr<const ConstraintSpec> spec = {}) const {
         if (spec && !config.stream_receipts) {
@@ -2282,7 +2570,9 @@ struct ApiService::Impl {
             auto outcome = drive(ticket, stops, {}, [&] { return !response.client_gone(); }, {}, spec);
             if (!outcome.error.empty()) {
                 if (config.timed_completion_envelope) execution_error(outcome, body);
-                ApiError error(outcome.stats.error_status ? outcome.stats.error_status : 500, "server_error", outcome.error, "", outcome.stats.error_code);
+                ApiError error(outcome.stats.error_status ? outcome.stats.error_status : 500,
+                    outcome.stats.error_status == 429 ? "rate_limit_error" : "server_error",
+                    outcome.error, "", outcome.stats.error_code);
                 if (spec && outcome.stats.constraint) {
                     error.strix = Json::object();
                     selection_json(error.strix, *spec, *outcome.stats.constraint, sampling_params.temperature > 0.0);
@@ -2346,7 +2636,7 @@ struct ApiService::Impl {
             if ((config.stream_receipts || spec) && ((!config.compact_chat_envelope && first_chunk) || !finish.is_null()))
                 out.set("strix", first_chunk && !config.compact_chat_envelope ? initial_receipt : final_receipt);
             if (!finish.is_null() && !config.stream_receipts && !spec && !config.timed_completion_envelope &&
-                final_receipt.is_object() && (final_receipt.find("loop_guard") || final_receipt.find("closure_reason")))
+                final_receipt.is_object() && (final_receipt.find("skeleton") || final_receipt.find("loop_guard") || final_receipt.find("closure_reason")))
                 out.set("strix", final_receipt);
             first_chunk = false;
             return writer.write("data: " + out.dump() + "\n\n");
@@ -2444,6 +2734,7 @@ struct ApiService::Impl {
             }
         }
         if (config.stream_receipts || spec) final_receipt = receipt(&outcome, note, body, limit, sampling_params, spec);
+        else if (skeleton_requested()) final_receipt = engine_json(outcome, note, body);
         else if (outcome.repetition) final_receipt = Json::Object{{"loop_guard", outcome.repetition->json()}};
         if (config.thinking_loop_guard && !spec && !config.stream_receipts) {
             if (!final_receipt.is_object()) final_receipt = Json::object();
@@ -2653,6 +2944,7 @@ struct ApiService::Impl {
         const auto spec = constraint(body, prompt, params, stops, limit, true);
         auto ticket = submit(prompt.tokens, limit, params, chat, prompt.stable_prefix, spec, prompt.context,
                              std::move(prompt.message_starts), prompt.session_anchor, prompt.thinking);
+        queue_headers(response, *ticket);
         const auto id = config.timed_completion_envelope ? completion_id("resp_") : random_id("resp_");
         const auto created = unix_now();
         RecentRequest entry{id, "responses", "ok", created};
@@ -2673,6 +2965,8 @@ struct ApiService::Impl {
             const Outcome& o = run ? *run : none;
             Json out = Json::object(); out.set("id", Json(id)); out.set("object", Json("response")); out.set("created_at", Json(created));
             out.set("status", Json(status)); out.set("model", Json(config.model_id)); out.set("output", std::move(output));
+            for (const char* echoed : {"instructions", "max_output_tokens", "temperature", "top_p"})
+                if (const auto* v = body.find(echoed); v && !v->is_null()) out.set(echoed, *v);
             if (status == "incomplete") {  // the budget ran out, or a tool call was cut (stop string, end of sequence)
                 Json d = Json::object(); d.set("reason", Json(o.stats.constraint ? o.stats.constraint->reason : o.finish == "length" ? "max_output_tokens" : "unfinished_tool_call"));
                 out.set("incomplete_details", std::move(d));
@@ -2681,7 +2975,10 @@ struct ApiService::Impl {
             Json usage = Json::object(); usage.set("input_tokens", Json(o.stats.prompt_tokens));
             Json details = Json::object(); details.set("cached_tokens", Json(o.stats.cached_tokens + o.stats.imported_tokens));
             usage.set("input_tokens_details", std::move(details)); usage.set("output_tokens", Json(o.output_tokens));
-            usage.set("output_tokens_details", Json::object()); usage.set("total_tokens", Json(o.stats.prompt_tokens + o.output_tokens));
+            Json out_details = Json::object();
+            if (o.stats.constraint)
+                out_details.set("reasoning_tokens", Json(static_cast<std::uint64_t>(o.stats.constraint->reasoning_tokens)));
+            usage.set("output_tokens_details", std::move(out_details)); usage.set("total_tokens", Json(o.stats.prompt_tokens + o.output_tokens));
             out.set("usage", std::move(usage)); out.set("strix", config.stream_receipts || spec ? receipt(run, note, chat, limit, params, spec) : engine_json(o, note, chat));
             if (run && config.timed_completion_envelope) out.set("timings", timing_data(note, &o));
             return out;
@@ -2841,7 +3138,7 @@ struct ApiService::Impl {
         const auto stops = stop_strings(body.find("stop"));
         const bool stream = bool_or(body, "stream", false);
         bool include_usage = false;
-        if (const auto* options = body.find("stream_options"); config.timed_completion_envelope && options && options->is_object()) include_usage = bool_or(*options,"include_usage",false);
+        if (const auto* options = body.find("stream_options"); options && options->is_object()) include_usage = bool_or(*options, "include_usage", false);
         const auto interval = keepalive_seconds(body);
         const auto progress_interval = progress_seconds(body);
         const auto limit = max_tokens(body, prompt.size());
@@ -2864,7 +3161,7 @@ struct ApiService::Impl {
             out.set("model", Json(config.model_id));
             Json choices = Json::array(); choices.push(std::move(choice));
             out.set("choices", std::move(choices));
-            if (final_usage && outcome) { if (!stream || !config.timed_completion_envelope) out.set("usage", usage_json(*outcome)); if (config.timed_completion_envelope) completion_data(out,*outcome,body,note); else out.set("strix", (config.stream_receipts ? receipt(outcome, note, body, limit, sampling_params) : engine_json(*outcome, note, body))); }
+            if (final_usage && outcome) { if (!stream || (!config.timed_completion_envelope && !include_usage)) out.set("usage", usage_json(*outcome)); if (config.timed_completion_envelope) completion_data(out,*outcome,body,note); else out.set("strix", (config.stream_receipts ? receipt(outcome, note, body, limit, sampling_params) : engine_json(*outcome, note, body))); }
             if (final_usage && outcome && config.request_timings && !config.timed_completion_envelope) out.set("timings", request_timings_json(*outcome));
             if (stream && (config.stream_receipts || spec) && first_chunk && !outcome) out.set("strix", initial_receipt);
             first_chunk = false;
@@ -2873,7 +3170,7 @@ struct ApiService::Impl {
         if (!stream) {
             auto outcome = drive(ticket, stops, {}, [&] { return !response.client_gone(); }, {}, spec);
             if (!outcome.error.empty()) execution_error(outcome, body);
-            const auto reply = chunk(outcome.text, Json(outcome.finish == "cancelled" ? "stop" : outcome.finish), true, &outcome).dump();
+            const auto reply = chunk(outcome.text, Json(public_finish(outcome)), true, &outcome).dump();
             finish_entry(entry, outcome);
             response.send(200, "application/json", reply);
             return;
@@ -2904,11 +3201,12 @@ struct ApiService::Impl {
             finish_entry(entry, outcome);
             return;
         }
-        writer.write("data: " + chunk("", Json(outcome.finish == "cancelled" ? "stop" : outcome.finish), true, &outcome).dump() + "\n\n");
-        if (config.timed_completion_envelope && include_usage) {
+        writer.write("data: " + chunk("", Json(public_finish(outcome)), true, &outcome).dump() + "\n\n");
+        if (include_usage) {
             Json out=Json::object(); out.set("id",Json(id)); out.set("object",Json("text_completion")); out.set("created",Json(created));
             out.set("model",Json(config.model_id)); out.set("choices",Json::array()); out.set("usage",usage_json(outcome));
-            completion_data(out,outcome,body,note,false); writer.write("data: "+out.dump()+"\n\n");
+            if (config.timed_completion_envelope) completion_data(out,outcome,body,note,false);
+            writer.write("data: "+out.dump()+"\n\n");
         }
         writer.write("data: [DONE]\n\n");
         response.end_stream();
@@ -2948,7 +3246,9 @@ struct ApiService::Impl {
                     Json function = Json::object();
                     function.set("name", block.find("name") ? *block.find("name") : Json(""));
                     function.set("arguments", block.find("input") ? *block.find("input") : Json::object());
-                    Json call = Json::object(); call.set("type", Json("function")); call.set("function", std::move(function));
+                    Json call = Json::object();
+                    if (const auto* id = block.find("id"); id && id->is_string()) call.set("id", *id);
+                    call.set("type", Json("function")); call.set("function", std::move(function));
                     calls.push(std::move(call));
                 } else if (kind == "tool_result") {
                     std::string result;
@@ -2959,8 +3259,12 @@ struct ApiService::Impl {
                             else if (const auto* t = part.find("text"); t && t->is_string()) result += t->as_string();
                         }
                     }
+                    const auto* is_error = block.find("is_error");
+                    if (is_error && is_error->is_bool() && is_error->as_bool()) result = "Error: " + result;
                     if (!text.empty()) { Json m = Json::object(); m.set("role", *role); m.set("content", Json(text)); messages.push(std::move(m)); text.clear(); }
                     Json m = Json::object(); m.set("role", Json("tool")); m.set("content", Json(result));
+                    if (const auto* id = block.find("tool_use_id"); id && id->is_string()) m.set("tool_call_id", *id);
+                    if (is_error && is_error->is_bool()) m.set("is_error", *is_error);
                     messages.push(std::move(m));
                 } else if (kind == "redacted_thinking") {
                 } else throw ApiError(400, "invalid_request_error", "unsupported content block type " + kind, "messages");
@@ -3000,12 +3304,28 @@ struct ApiService::Impl {
         thinking = config.default_thinking || chat.find("reasoning_effort");
         if (const auto* t = body.find("thinking"); t && t->is_object())
             if (const auto* type = t->find("type"); type && type->is_string()) {
-                if (type->as_string() != "enabled" && type->as_string() != "disabled")
-                    throw ApiError(400, "invalid_request_error", "thinking.type must be enabled or disabled", "thinking.type");
-                thinking = type->as_string() == "enabled";
+                const auto& kind = type->as_string();
+                if (kind != "enabled" && kind != "disabled" && kind != "adaptive")
+                    throw ApiError(400, "invalid_request_error", "thinking.type must be enabled, disabled, or adaptive", "thinking.type");
+                thinking = kind != "disabled";
             }
         if (!config.explicit_thinking_only || body.find("thinking")) chat.set("enable_thinking", Json(thinking));
         return chat;
+    }
+
+    void messages_count_tokens(HttpResponseWriter& response, const Json& request_body) {
+        ApiMediaGuard media_guard;
+        const Json& body = media_in(request_body, media::Api::messages);
+        bool thinking = false;
+        auto chat = anthropic_to_chat(body, thinking);
+        if (config.prepare_chat) {
+            if (const auto* max = body.find("max_tokens")) chat.set("max_tokens", *max);
+            for (const auto& key : config.chat_extension_fields) if (const auto* value = body.find(key)) chat.set(key, *value);
+        }
+        const auto prompt = chat_prompt(chat);
+        Json out = Json::object();
+        out.set("input_tokens", Json(static_cast<std::uint64_t>(prompt.tokens.size())));
+        response.send(200, "application/json", out.dump());
     }
 
     void messages(const HttpRequest&, HttpResponseWriter& response, const Json& request_body) {
@@ -3110,7 +3430,11 @@ struct ApiService::Impl {
             message.set("id", Json(id)); message.set("type", Json("message")); message.set("role", Json("assistant"));
             message.set("model", Json(config.model_id)); message.set("content", Json::array());
             message.set("stop_reason", Json()); message.set("stop_sequence", Json());
-            Json u = Json::object(); u.set("input_tokens", Json(prompt.tokens.size())); u.set("output_tokens", Json(0));
+            Json u = Json::object();
+            u.set("input_tokens", Json(static_cast<std::uint64_t>(prompt.tokens.size())));
+            u.set("cache_read_input_tokens", Json(0));
+            u.set("cache_creation_input_tokens", Json(0));
+            u.set("output_tokens", Json(0));
             message.set("usage", std::move(u));
             if (config.stream_receipts || spec) message.set("strix", initial_receipt);
             Json start = Json::object(); start.set("type", Json("message_start")); start.set("message", std::move(message));
@@ -3232,68 +3556,74 @@ struct ApiService::Impl {
         if (!config.reference_class.empty()) out.set("reference_class", Json(config.reference_class));
         out.set("context_tokens", Json(context_tokens));
         out.set("uptime_seconds", Json(std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()));
-        std::lock_guard lock(mutex);
-        out.set("state", Json(q.running ? std::string("generating") : q.queued ? std::string("queued") : state));
-        Json queue_json = Json::object();
-        queue_json.set("queued", Json(q.queued)); queue_json.set("running", Json(q.running));
-        queue_json.set("completed", Json(q.completed)); queue_json.set("failed", Json(q.failed)); queue_json.set("cancelled", Json(q.cancelled));
-        out.set("queue", std::move(queue_json));
-        Json totals = Json::object();
-        totals.set("requests", Json(requests_total)); totals.set("prompt_tokens", Json(q.prompt_tokens));
-        totals.set("cached_tokens", Json(q.cached_tokens)); totals.set("generated_tokens", Json(q.generated_tokens));
-        totals.set("busy_seconds", Json(q.busy_seconds));
-        out.set("totals", std::move(totals));
-        Json list = Json::array();
-        for (const auto& r : recent) {
-            Json e = Json::object();
-            e.set("id", Json(r.id)); e.set("route", Json(r.route)); e.set("time", Json(r.time)); e.set("status", Json(r.status));
-            e.set("stop_reason", Json(r.stop_reason));
-            e.set("prompt_tokens", Json(r.prompt)); e.set("reused_tokens", Json(r.cached)); e.set("output_tokens", Json(r.output));
-            e.set("queue_ms", Json(r.queue_ms)); e.set("prefill_ms", Json(r.prefill_ms)); e.set("decode_ms", Json(r.decode_ms));
-            e.set("duration_ms", Json(r.queue_ms + r.prefill_ms + r.decode_ms));
-            // the rate of the rows this engine computed: prompt - cached - imported (imported rows were not prefilled here)
-            e.set("prefill_tok_s", Json(r.prefill_ms > 0 ? 1000.0 * static_cast<double>(r.prompt - std::min(r.prompt, r.cached + r.imported)) / r.prefill_ms : 0.0));
-            e.set("decode_tok_s", Json(r.decode_ms > 0 ? 1000.0 * static_cast<double>(r.output) / r.decode_ms : 0.0));
-            e.set("mtp_cycles", Json(r.cycles)); e.set("mtp_accepted", Json(r.accepted)); e.set("mtp_proposed", Json(r.proposed));
-            if (r.armed) {  // C8 and C1 fields of observed requests (others: absent, never zero)
-                const auto restored = r.cached + r.imported;
-                e.set("cached_tokens", Json(r.cached)); e.set("imported_tokens", Json(r.imported));
-                e.set("computed_tokens", Json(r.output != 0U && r.prompt > restored ? r.prompt - restored : std::uint64_t{0}));
-                e.set("first_token_ms", r.first_token_ms ? Json(*r.first_token_ms) : Json());
-                if (!r.response_id.empty()) e.set("response_id", Json(r.response_id));
-            } else {
-                if (r.first_token_ms) e.set("first_token_ms", Json(*r.first_token_ms));
-                if (r.ttft_ms) e.set("ttft_ms", Json(*r.ttft_ms));
+        std::uint64_t sc = 0, sp = 0, sa = 0;
+        {
+            std::lock_guard lock(mutex);
+            out.set("state", Json(q.running ? std::string("generating") : q.queued ? std::string("queued") : state));
+            Json queue_json = Json::object();
+            queue_json.set("queued", Json(q.queued)); queue_json.set("running", Json(q.running));
+            queue_json.set("completed", Json(q.completed)); queue_json.set("failed", Json(q.failed)); queue_json.set("cancelled", Json(q.cancelled));
+            out.set("queue", std::move(queue_json));
+            Json totals = Json::object();
+            totals.set("requests", Json(requests_total)); totals.set("prompt_tokens", Json(q.prompt_tokens));
+            totals.set("cached_tokens", Json(q.cached_tokens)); totals.set("generated_tokens", Json(q.generated_tokens));
+            totals.set("busy_seconds", Json(q.busy_seconds));
+            out.set("totals", std::move(totals));
+            Json list = Json::array();
+            for (const auto& r : recent) {
+                Json e = Json::object();
+                e.set("id", Json(r.id)); e.set("route", Json(r.route)); e.set("time", Json(r.time)); e.set("status", Json(r.status));
+                e.set("stop_reason", Json(r.stop_reason));
+                e.set("prompt_tokens", Json(r.prompt)); e.set("reused_tokens", Json(r.cached)); e.set("output_tokens", Json(r.output));
+                e.set("queue_ms", Json(r.queue_ms)); e.set("prefill_ms", Json(r.prefill_ms)); e.set("decode_ms", Json(r.decode_ms));
+                e.set("duration_ms", Json(r.queue_ms + r.prefill_ms + r.decode_ms));
+                // the rate of the rows this engine computed: prompt - cached - imported (imported rows were not prefilled here)
+                e.set("prefill_tok_s", Json(r.prefill_ms > 0 ? 1000.0 * static_cast<double>(r.prompt - std::min(r.prompt, r.cached + r.imported)) / r.prefill_ms : 0.0));
+                e.set("decode_tok_s", Json(r.decode_ms > 0 ? 1000.0 * static_cast<double>(r.output) / r.decode_ms : 0.0));
+                e.set("mtp_cycles", Json(r.cycles)); e.set("mtp_accepted", Json(r.accepted)); e.set("mtp_proposed", Json(r.proposed));
+                if (r.armed) {  // C8 and C1 fields of observed requests (others: absent, never zero)
+                    const auto restored = r.cached + r.imported;
+                    e.set("cached_tokens", Json(r.cached)); e.set("imported_tokens", Json(r.imported));
+                    e.set("computed_tokens", Json(r.output != 0U && r.prompt > restored ? r.prompt - restored : std::uint64_t{0}));
+                    e.set("first_token_ms", r.first_token_ms ? Json(*r.first_token_ms) : Json());
+                    if (!r.response_id.empty()) e.set("response_id", Json(r.response_id));
+                } else {
+                    if (r.first_token_ms) e.set("first_token_ms", Json(*r.first_token_ms));
+                    if (r.ttft_ms) e.set("ttft_ms", Json(*r.ttft_ms));
+                }
+                if (with_power && !r.power.empty()) e.set("power", parse_json(r.power));
+                list.push(std::move(e));
             }
-            if (with_power && !r.power.empty()) e.set("power", parse_json(r.power));
-            list.push(std::move(e));
+            out.set("requests", std::move(list));
+            {  // always present (no arming): tells an engine restart from a counter reset; fixed at startup, no token path
+                Json instance_json = Json::object();
+                instance_json.set("id", Json(instance)); instance_json.set("start_time", Json(start_unix));
+                out.set("instance", std::move(instance_json));
+            }
+            {  // lightweight always-on latency histograms (populated from process start without observe_arm)
+                Json l = Json::object();
+                l.set("requests", Json(lat.requests));
+                l.set("ttft_seconds", histogram_json(lat.ttft_seconds, ttft_seconds_bounds));
+                l.set("decode_tokens_per_second", histogram_json(lat.decode_tokens_per_second, decode_tok_s_bounds));
+                out.set("latency", std::move(l));
+            }
+            if (armed) {
+                out.set("armed", Json(true));
+                out.set("armed_since", armed_unix != 0 ? Json(armed_unix) : Json());
+                Json o = Json::object();
+                o.set("since", Json("armed"));
+                o.set("requests", Json(ob.requests)); o.set("prompt_tokens", Json(ob.prompt_tokens));
+                o.set("cached_tokens", Json(ob.cached_tokens)); o.set("imported_tokens", Json(ob.imported_tokens));
+                o.set("computed_tokens", Json(ob.computed_tokens));
+                o.set("ttft_seconds", histogram_json(ob.ttft_seconds, ttft_seconds_bounds));
+                o.set("decode_tokens_per_second", histogram_json(ob.decode_tokens_per_second, decode_tok_s_bounds));
+                out.set("observed", std::move(o));
+            }
+            sc = spec_cycles_total;
+            sp = spec_proposed_total;
+            sa = spec_accepted_total;
         }
-        out.set("requests", std::move(list));
-        {  // always present (no arming): tells an engine restart from a counter reset; fixed at startup, no token path
-            Json instance_json = Json::object();
-            instance_json.set("id", Json(instance)); instance_json.set("start_time", Json(start_unix));
-            out.set("instance", std::move(instance_json));
-        }
-        {  // lightweight always-on latency histograms (populated from process start without observe_arm)
-            Json l = Json::object();
-            l.set("requests", Json(lat.requests));
-            l.set("ttft_seconds", histogram_json(lat.ttft_seconds, ttft_seconds_bounds));
-            l.set("decode_tokens_per_second", histogram_json(lat.decode_tokens_per_second, decode_tok_s_bounds));
-            out.set("latency", std::move(l));
-        }
-        if (armed) {
-            out.set("armed", Json(true));
-            out.set("armed_since", armed_unix != 0 ? Json(armed_unix) : Json());
-            Json o = Json::object();
-            o.set("since", Json("armed"));
-            o.set("requests", Json(ob.requests)); o.set("prompt_tokens", Json(ob.prompt_tokens));
-            o.set("cached_tokens", Json(ob.cached_tokens)); o.set("imported_tokens", Json(ob.imported_tokens));
-            o.set("computed_tokens", Json(ob.computed_tokens));
-            o.set("ttft_seconds", histogram_json(ob.ttft_seconds, ttft_seconds_bounds));
-            o.set("decode_tokens_per_second", histogram_json(ob.decode_tokens_per_second, decode_tok_s_bounds));
-            out.set("observed", std::move(o));
-        }
-        const auto sc = spec_cycles_total, sp = spec_proposed_total, sa = spec_accepted_total;
+        // Release service lock before invoking potentially slow status providers.
         if (config.status_extra) config.status_extra(out);
         if (!out.find("memory") && config.device_memory_provider) {
             if (const auto mem = config.device_memory_provider()) {
@@ -3359,7 +3689,27 @@ struct ApiService::Impl {
         }
         // Same slot source as the status_data route below: status_slots is capacity metadata without slot headers.
         deployment_status(out, config.deployment, queue, config.status_slots.value_or(config.http_slots));
+        append_prefix_cache_status(out);
         return out;
+    }
+    void append_prefix_cache_status(Json& out) const {
+        if (!out.is_object() || out.find("prefix_cache") || !config.prefix_cache_provider) return;
+        const auto pc = config.prefix_cache_provider();
+        if (!pc) return;
+        Json p = Json::object();
+        p.set("eviction_epoch", Json(pc->eviction_epoch));
+        Json chains = Json::array();
+        for (const std::uint64_t h : pc->evicted_chains) {
+            if (h != 0U) chains.push(Json(h));
+        }
+        p.set("evicted_chains", std::move(chains));
+        Json digests = Json::array();
+        for (const auto& d : pc->evicted_digests) {
+            if (!d.empty()) digests.push(Json(d));
+        }
+        p.set("evicted_digests", std::move(digests));
+        if (pc->full_invalidation) p.set("full_invalidation", Json(true));
+        out.set("prefix_cache", std::move(p));
     }
     std::string metrics() {
         const auto q = queue.snapshot();
@@ -3379,6 +3729,13 @@ struct ApiService::Impl {
         counter("strix_engine_busy_seconds_total", "Seconds the engine spent on generations.", q.busy_seconds);
         counter("strix_queue_waiting", "Generations waiting in the queue.", q.queued, "gauge");
         counter("strix_queue_running", "Generations running.", q.running, "gauge");
+        {
+            const auto lat = queue.latency();
+            histogram_text(m, "strix_latency_ttft_seconds", "Always-on engine-observed time from submit to the first published token.",
+                lat.ttft_seconds, ttft_seconds_bounds);
+            histogram_text(m, "strix_latency_decode_tokens_per_second", "Always-on per-request decode rate: generated tokens / decode time.",
+                lat.decode_tokens_per_second, decode_tok_s_bounds);
+        }
         if (observe_armed()) {
             const auto ob = queue.observed();
             counter("strix_instrumentation_armed", "1 while the instrumentation is armed (a scrape arms it; it expires after the last one).", 1, "gauge");
@@ -3438,7 +3795,7 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
     // the accepted id is echoed in the response head; the body and stream writes go to the connection directly
     if (!current_request_id.empty()) raw_response.add_response_header("X-Request-Id", current_request_id);
     ApiResponse response(raw_response, request_scope);
-    const bool anthropic = request.path == "/v1/messages";
+    const bool anthropic = request.path == "/v1/messages" || request.path == "/v1/messages/count_tokens";
     // Ollama-compatible routes (/api/* except the strix status document); their errors are {"error": message}
     const bool ollama_route = impl.config.ollama_api && ollama::enabled_by_default() && request.path.starts_with("/api/") && request.path != "/api/status";
     const auto error_body = [&](const ApiError& e) {
@@ -3459,11 +3816,16 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
         return out.dump();
     };
     try {
-        if (request.method == "GET" && (request.path == "/" || request.path == "/dashboard")) {
+        const bool is_get = request.method == "GET" || request.method == "HEAD";
+        if (is_get && (request.path == "/" || request.path == "/dashboard")) {
             response.send(200, "text/html; charset=utf-8", dashboard_html(), {{"Cache-Control", "no-store"}});
             return;
         }
-        if (request.method == "GET" && (request.path == "/health" || request.path == "/v1/health")) {
+        if (is_get && request.path == "/dashboard/bench.js") {
+            response.send(200, "application/javascript; charset=utf-8", dashboard_bench_js(), {{"Cache-Control", "no-store"}});
+            return;
+        }
+        if (is_get && (request.path == "/health" || request.path == "/v1/health")) {
             std::string state;
             { const std::lock_guard lock(impl.mutex); state = impl.state; }
             if (impl.queue.draining() && state != "failed") state = "draining";
@@ -3515,8 +3877,8 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
             send_health(failed || draining ? 503 : 200, out);
             return;
         }
-        if (request.method == "GET" && request.path == "/metrics") { impl.arm(); response.send(200, "text/plain; version=0.0.4", (impl.config.metrics_data ? impl.config.metrics_data(impl.queue.snapshot()) : impl.metrics())); return; }
-        if (request.method == "GET" && (request.path == "/api/status" || request.path == "/status")) {
+        if (is_get && request.path == "/metrics") { impl.arm(); response.send(200, "text/plain; version=0.0.4", (impl.config.metrics_data ? impl.config.metrics_data(impl.queue.snapshot()) : impl.metrics())); return; }
+        if (is_get && (request.path == "/api/status" || request.path == "/status")) {
             const bool detail = detail_requested(request.query, bool(impl.config.status_data));
             if (detail) impl.arm();
             // Host power telemetry (the process view below and the receipt of each recent request) is not part of the
@@ -3524,7 +3886,10 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
             bool keyed = true;
             try { impl.authorize(request); } catch (const ApiError&) { keyed = false; }
             auto data = impl.config.status_data ? impl.config.status_data(impl.queue.snapshot(), impl.queue.stopping(), detail) : impl.status(keyed);
-            if (impl.config.status_data) deployment_status(data, impl.config.deployment, impl.queue, impl.config.status_slots.value_or(impl.config.http_slots));
+            if (impl.config.status_data) {
+                deployment_status(data, impl.config.deployment, impl.queue, impl.config.status_slots.value_or(impl.config.http_slots));
+                impl.append_prefix_cache_status(data);
+            }
             // STRIX_SERVE_RECEIPT=1: the engine's cycle ledger (tools/serve_bench.py finds it by its schema value).
             if (cycle_receipt_enabled() && data.is_object() && cycle_ledger().totals().cycles) data.set("cycle_ledger", parse_json(cycle_ledger().json()));
             // Shared power view (sources, latest stored reading, totals since start); absent with STRIX_POWER_SAMPLER=0.
@@ -3543,7 +3908,7 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
         if (refuse_unavailable_ownership(request, response, impl.config.deployment, request_scope.cluster_lease)) return;
         if (ollama_route) { impl.ollama_api(request, response); return; }
         if (handle_deployment_route(request, response, impl.queue, impl.config.deployment, impl.config.on_drain)) return;
-        if (request.method == "GET" && request.path == "/v1/cache/stats" && impl.config.state_cache_stats) {
+        if (is_get && request.path == "/v1/cache/stats" && impl.config.state_cache_stats) {
             response.send(200,"application/json",impl.config.state_cache_stats()); return;
         }
         if (impl.config.route_data) {
@@ -3551,13 +3916,41 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
             if (data) { response.send(200,"application/json",data->dump()); return; }
         }
         if (impl.config.engine_routes && family_call([&] { return impl.config.engine_routes(request, response); }, true)) return;
-        if (request.method == "GET" && request.path == "/v1/capabilities" && impl.config.capabilities) {
+        if (is_get && request.path == "/v1/capabilities" && impl.config.capabilities) {
             response.send(200, "application/json", impl.capabilities_document.dump());
             return;
         }
-        if (request.method == "GET" && request.path == "/v1/models") {
+        if (is_get && request.path == "/v1/effective-config") {
+            Json env_obj = Json::object();
+            Json levers_obj = Json::object();
+            Json effective_obj = Json::object();
+            const auto published_levers = ::strix::levers::published();
+            for (const auto& entry : published_levers.entries) {
+                Json row = Json::object();
+                row.set("value", Json(entry.value));
+                row.set("source", Json(::strix::levers::source_name(entry.source)));
+                levers_obj.set(entry.name, std::move(row));
+                effective_obj.set(entry.name, Json(entry.value));
+            }
+            for (const auto& entry : ::strix::envcfg::registered()) {
+                Json row = Json::object();
+                row.set("value", Json(entry.value));
+                row.set("set", Json(entry.set));
+                env_obj.set(entry.name, std::move(row));
+                effective_obj.set(entry.name, Json(entry.value));
+            }
+            Json out = Json::object();
+            out.set("object", Json("strix.effective_config"));
+            out.set("version", Json(1));
+            out.set("env", std::move(env_obj));
+            out.set("levers", std::move(levers_obj));
+            out.set("effective", std::move(effective_obj));
+            response.send(200, "application/json", out.dump());
+            return;
+        }
+        const auto model_object = [&] {
             Json model = Json::object();
-            model.set("id", Json(impl.config.model_id)); model.set("object", Json("model")); if (!impl.config.minimal_metadata) model.set("created", Json(unix_now()));
+            model.set("id", Json(impl.config.model_id)); model.set("object", Json("model")); if (!impl.config.minimal_metadata) model.set("created", Json(impl.start_unix));
             if (impl.config.capabilities && !impl.config.minimal_metadata) model.set("capabilities_id", Json(impl.capabilities_id));
             if (!impl.config.minimal_metadata) model.set("owned_by", Json("strix"));
             model.set("context_length", Json(impl.context_tokens));
@@ -3566,13 +3959,50 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
                 for (const auto& entry : impl.media_kinds) adapters.set(entry.kind, Json(entry.adapter->identity()));
                 model.set("media_adapters", std::move(adapters));
             }
-            Json data = Json::array(); data.push(std::move(model));
+            return model;
+        };
+        if (is_get && request.path == "/v1/models") {
+            Json data = Json::array(); data.push(model_object());
             Json out = Json::object(); out.set("object", Json("list")); out.set("data", std::move(data));
             response.send(200, "application/json", out.dump());
             return;
         }
-        if (request.method != "POST") throw ApiError(404, impl.config.timed_completion_envelope ? "server_error" : "not_found_error",
-            std::string(impl.config.timed_completion_envelope ? "no route " : "unknown route ") + request.method + " " + request.path);
+        if (is_get && request.path.starts_with("/v1/models/") && request.path.size() > std::string_view("/v1/models/").size()) {
+            const auto id = std::string_view(request.path).substr(std::string_view("/v1/models/").size());
+            if (id != impl.config.model_id)
+                throw ApiError(404, "not_found_error", "model not found: " + std::string(id));
+            response.send(200, "application/json", model_object().dump());
+            return;
+        }
+        const auto known_get_route = [&](std::string_view p) {
+            return p == "/" || p == "/dashboard" || p == "/dashboard/bench.js" || p == "/health" || p == "/v1/health" ||
+                p == "/metrics" || p == "/api/status" || p == "/status" || p == "/v1/models" ||
+                p == "/v1/effective-config" ||
+                (p.starts_with("/v1/models/") && p.size() > std::string_view("/v1/models/").size()) ||
+                (p == "/v1/capabilities" && impl.config.capabilities) ||
+                (p == "/v1/cache/stats" && impl.config.state_cache_stats);
+        };
+        const auto known_post_route = [&](std::string_view p) {
+            return p == "/v1/chat/completions" || p == "/v1/completions" || p == "/v1/messages" ||
+                p == "/v1/messages/count_tokens" ||
+                (p == "/v1/responses" && impl.config.responses) || p == "/tokenize" || p == "/detokenize";
+        };
+        if (request.method != "POST") {
+            if (known_get_route(request.path)) {
+                raw_response.add_response_header("Allow", "GET, HEAD");
+                throw ApiError(405, "invalid_request_error", "method not allowed: " + request.method + " " + request.path);
+            }
+            if (known_post_route(request.path)) {
+                raw_response.add_response_header("Allow", "POST");
+                throw ApiError(405, "invalid_request_error", "method not allowed: " + request.method + " " + request.path);
+            }
+            throw ApiError(404, impl.config.timed_completion_envelope ? "server_error" : "not_found_error",
+                std::string(impl.config.timed_completion_envelope ? "no route " : "unknown route ") + request.method + " " + request.path);
+        }
+        if (known_get_route(request.path)) {
+            raw_response.add_response_header("Allow", "GET, HEAD");
+            throw ApiError(405, "invalid_request_error", "method not allowed: " + request.method + " " + request.path);
+        }
         if (request.path == "/v1/responses" && !impl.config.responses)
             throw ApiError(404, "not_found_error", "unknown route " + request.path);
         Json body;
@@ -3587,7 +4017,8 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
             throw ApiError(400, "invalid_request_error", "the request body must be a JSON object");
         }
         const bool token_route = request.path=="/v1/chat/completions" || request.path=="/v1/completions" ||
-            request.path=="/v1/messages" || request.path=="/v1/responses" || request.path=="/tokenize" || request.path=="/detokenize";
+            request.path=="/v1/messages" || request.path=="/v1/messages/count_tokens" || request.path=="/v1/responses" ||
+            request.path=="/tokenize" || request.path=="/detokenize";
         if (token_route && request.path.starts_with("/v1/")) {
             try { refuse_moe_overrides(body); }
             catch (const RequestFieldError& e) { throw ApiError(400, "invalid_request_error", e.what(), e.param); }
@@ -3598,6 +4029,7 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
         else if (request.path == "/v1/completions") impl.completions(request, response, body);
         else if (request.path == "/v1/responses" && impl.config.responses) impl.responses(request, response, body);
         else if (request.path == "/v1/messages") impl.messages(request, response, body);
+        else if (request.path == "/v1/messages/count_tokens") impl.messages_count_tokens(response, body);
         else if (request.path == "/tokenize") {
             std::vector<std::uint32_t> ids;
             ApiMediaGuard media_guard;
@@ -3647,6 +4079,7 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
             std::fprintf(stderr, "strix-http-error/v1 status=%d path=%s error=%s\n", e.status(), request.path.c_str(),
                          e.what());
         }
+        if (!e.retry_after().empty()) response.add_response_header("Retry-After", e.retry_after());
         response.send(e.status(), "application/json", error_body(e));
     } catch (const std::exception& e) {
         if (response.stream_started()) throw;

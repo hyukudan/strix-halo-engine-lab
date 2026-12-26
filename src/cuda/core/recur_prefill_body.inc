@@ -382,13 +382,15 @@ __global__ __launch_bounds__(256) void decode_front_kernel(const std::uint16_t* 
 
 // Recurrence with the decay folded in; blocks >= kValueHeads * 4 (only when launched with them: the commit replay) are the
 // conv rollback (conv_rollback_kernel over 32 * G channels per block) of the same commit.
-template <unsigned G>
+// ST = stored state element (f32 = incumbent; f16/bf16 = FP32 register carry with 16-bit load/store).
+// RR = round register state through ST after each row (true = row cadence; false = window cadence, single narrow on store).
+template <unsigned G, RecurrentStateType ST = RecurrentStateType::f32, bool RR = false>
 __global__ __launch_bounds__(RecShape<G>::Threads) void recurrence_dec_kernel(Rows rows, std::uint32_t count, DevRef<float> in_ref,
     DevRef<float> out_ref, am::Tables t, const float* __restrict__ raw_qkv, const std::uint16_t* __restrict__ before,
     std::uint16_t* __restrict__ conv_state) {
     constexpr unsigned kRecBlocks = kValueHeads * (kHeadDim / 32U);
     if (blockIdx.x < kRecBlocks) {
-        recurrence_body<G, RecurrentStateType::f32, false, true>(rows, count, in_ref.get(), out_ref.get(), nullptr, &t);
+        recurrence_body<G, ST, RR, true>(rows, count, in_ref.get(), out_ref.get(), nullptr, &t);
         return;
     }
     const unsigned ch = (blockIdx.x - kRecBlocks) * RecShape<G>::Threads + threadIdx.x;

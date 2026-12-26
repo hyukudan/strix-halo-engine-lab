@@ -387,16 +387,24 @@ void minimax_bundle() {
     require(status(fast_res, "msa_flash") == "profile:1" && status(fast_res, "router_wmma") == "profile:1",
             "minimax: the word's members keep the profile status (got " + status(fast_res, "msa_flash") + ", " +
                 status(fast_res, "router_wmma") + ")");
-    {   // the same run and prefill identity as the switch
+    {   // the same run and prefill identity as the switch when prefill wire is f32 (fast adds bf16 wire default)
         std::map<std::string, std::string> sw{{md::kFastBundle.env, "1"}};
+        auto env_f32 = env;
+        env_f32["STRIX_TP2_EXCHANGE_FMT"] = "f32";
         const auto sw_lookup = [&sw](const char* k) -> const char* {
             const auto it = sw.find(k);
             return it == sw.end() ? nullptr : it->second.c_str();
         };
+        const auto f32_lookup = [&env_f32](const char* k) -> const char* {
+            const auto it = env_f32.find(k);
+            return it == env_f32.end() ? nullptr : it->second.c_str();
+        };
         auto spf = md::prefill_policy(sw_lookup);
+        auto fpf = md::prefill_policy(f32_lookup);
         spf.canonical.erase(md::kFastBundle.env);  // the switch itself is the only difference (requested provenance)
-        require(md::prefill_identity(sw_lookup) == fast_id && spf.policies == pf.policies && spf.canonical == pf.canonical,
-                "minimax: --profile fast = STRIX_MM_FAST_PREFILL=1 (identity " + fast_id + ")");
+        require(md::prefill_identity(sw_lookup) == md::prefill_identity(f32_lookup) && spf.policies == fpf.policies &&
+                    spf.canonical == fpf.canonical && pf.exchange_fmt == strix::xport::ExchangeFormat::bf16,
+                "minimax: --profile fast = STRIX_MM_FAST_PREFILL=1 + bf16 wire (identity " + fast_id + ")");
     }
     // An explicit switch 0 wins: nothing runs and the resolution says so (no applied member).
     env[md::kFastBundle.env] = "0";

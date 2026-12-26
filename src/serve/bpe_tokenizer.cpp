@@ -49,10 +49,11 @@ struct CodePoints {
     std::vector<std::uint32_t> cp;
     std::vector<std::size_t> offset; // size cp.size() + 1
 };
-CodePoints decode_utf8(std::string_view text, bool opaque_invalid = false) {
-    CodePoints out;
-    out.cp.reserve(text.size());
-    out.offset.reserve(text.size() + 1U);
+void decode_utf8_into(std::string_view text, CodePoints& out, bool opaque_invalid = false) {
+    out.cp.clear();
+    out.offset.clear();
+    if (out.cp.capacity() < text.size()) out.cp.reserve(text.size());
+    if (out.offset.capacity() < text.size() + 1U) out.offset.reserve(text.size() + 1U);
     std::size_t i = 0;
     while (i < text.size()) {
         out.offset.push_back(i);
@@ -78,6 +79,10 @@ CodePoints decode_utf8(std::string_view text, bool opaque_invalid = false) {
         i += length;
     }
     out.offset.push_back(text.size());
+}
+CodePoints decode_utf8(std::string_view text, bool opaque_invalid = false) {
+    CodePoints out;
+    decode_utf8_into(text, out, opaque_invalid);
     return out;
 }
 
@@ -334,14 +339,25 @@ bool field_is_unset(const Json& object, std::string_view name) {
     return !field || field->is_null();
 }
 
-bool plain_hf_byte_bpe_layout(const Json& root, const Json& model, const Json& pre, const Json& split, const Json& bytelevel) {
+bool normalizer_is_unset_or_empty(const Json& root) {
+    const auto* norm = root.find("normalizer");
+    if (!norm || norm->is_null()) return true;
+    if (field_is_string(*norm, "type", "Sequence")) {
+        const auto* seq = norm->find("normalizers");
+        return seq && seq->is_array() && seq->as_array().empty();
+    }
+    return false;
+}
+
+bool plain_hf_byte_bpe_layout(const Json& root, const Json& model, const Json& pre, const Json& split, const Json& bytelevel,
+                               bool validated_prefix) {
     const auto* decoder = root.find("decoder");
     const auto* processor = root.find("post_processor");
     return field_is_string(pre, "type", "Sequence") && field_is_string(split, "type", "Split") &&
            field_is_string(split, "behavior", "Isolated") && field_is_bool(split, "invert", false) &&
            field_is_bool(bytelevel, "add_prefix_space", false) && field_is_bool(bytelevel, "use_regex", false) &&
            decoder && field_is_string(*decoder, "type", "ByteLevel") &&
-           (!processor || processor->is_null() || field_is_string(*processor, "type", "ByteLevel")) &&
+           (validated_prefix || !processor || processor->is_null() || field_is_string(*processor, "type", "ByteLevel")) &&
            field_is_unset(root, "truncation") && field_is_unset(root, "padding") &&
            field_is_unset(model, "dropout") && field_is_unset(model, "unk_token") &&
            field_is_unset(model, "continuing_subword_prefix") && field_is_unset(model, "end_of_word_suffix") &&
@@ -354,6 +370,22 @@ bool isolated_regex(const Json& split, std::string_view expression) {
     const auto* pattern = split.find("pattern");
     return field_is_string(split, "type", "Split") && field_is_string(split, "behavior", "Isolated") &&
            field_is_bool(split, "invert", false) && pattern && field_is_string(*pattern, "Regex", expression);
+}
+
+bool isolating_splits_layout(const Json::Array& stages) {
+    constexpr auto cjk = u8"[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+";
+    const std::string_view cjk_pattern(reinterpret_cast<const char*>(cjk));
+    constexpr std::string_view classes =
+        "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+"
+        "|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+"
+        "| ?[\\p{P}\\p{S}]+[\r\n]*"
+        "|\\s*[\r\n]+|\\s+(?!\\S)|\\s+";
+    return stages.size() == 4U &&
+           isolated_regex(stages[0], R"(\p{N}{1,3})") &&
+           isolated_regex(stages[1], cjk_pattern) &&
+           isolated_regex(stages[2], classes) &&
+           field_is_string(stages[3], "type", "ByteLevel") &&
+           field_is_bool(stages[3], "add_prefix_space", false) && field_is_bool(stages[3], "use_regex", false);
 }
 
 bool decimal_triplet_layout(const Json::Array& stages) {
@@ -379,7 +411,7 @@ bool decimal_triplet_layout(const Json::Array& stages) {
 
 // encode() is the raw BPE API. A supported single-prefix template is validated
 // at load time, but protocol renderers own insertion of framing IDs.
-bool raw_prefix_template(const Json& root, const Json& vocab) {
+bool raw_prefix_template(const Json& root, const Json& vocab, bool allow_added = false) {
     const auto* processor = root.find("post_processor");
     if (!processor || processor->is_null()) return true;
     if (!field_is_string(*processor, "type", "TemplateProcessing")) return false;
@@ -392,6 +424,16 @@ bool raw_prefix_template(const Json& root, const Json& vocab) {
     const auto* ids = entry.find("ids");
     const auto* tokens = entry.find("tokens");
     const auto* vocab_id = vocab.find(prefix);
+    // A template can refer to a control token outside the base merge vocabulary.
+    const auto* added = root.find("added_tokens");
+    if (allow_added && !vocab_id && added && added->is_array()) {
+        for (const auto& token : added->as_array()) {
+            if (field_is_string(token, "content", prefix) && field_is_bool(token, "special", true)) {
+                if (vocab_id) return false;
+                vocab_id = token.find("id");
+            }
+        }
+    }
     if (!field_is_string(entry, "id", prefix) || !vocab_id || !ids || !ids->is_array() || ids->size() != 1U ||
         ids->as_array().front().as_int() != vocab_id->as_int() ||
         !tokens || !tokens->is_array() || tokens->size() != 1U || tokens->as_array().front().as_string() != prefix)
@@ -539,6 +581,11 @@ struct BpeTokenizer::Impl {
     std::array<std::vector<std::uint32_t>, 256> specials_by_byte;
     std::array<std::string, 256> byte_unicode = tokenizer_utf8::byte_bpe_alphabet();
     std::unordered_map<std::uint32_t, unsigned char> unicode_byte;
+    // Flat precomputed raw byte table for O(1), zero-allocation token_bytes_view() lookups.
+    // `decoded_invalid` stays empty when every normal token maps cleanly into `unicode_byte`.
+    std::vector<char> decoded_bytes;
+    std::vector<std::uint32_t> decoded_offsets;
+    std::vector<std::uint8_t> decoded_invalid;
     std::string pre;
     const PreSplitRule* rule = &kPreSplitRules[0];
     // tokenizer.json `ignore_merges`: a pre-token piece that is itself a vocabulary entry is emitted as that ID
@@ -691,6 +738,35 @@ std::shared_ptr<const BpeTokenizer> BpeTokenizer::from_parts(std::vector<std::st
         const auto points = decode_utf8(impl.byte_unicode[b]);
         impl.unicode_byte.emplace(points.cp.at(0), static_cast<unsigned char>(b));
     }
+    const std::size_t vocab = impl.tokens.size();
+    impl.decoded_offsets.resize(vocab + 1U);
+    std::size_t total_token_bytes = 0;
+    for (const auto& tok : impl.tokens) total_token_bytes += tok.size();
+    impl.decoded_bytes.reserve(total_token_bytes);
+    CodePoints cp_scratch;
+    for (std::size_t i = 0; i < vocab; ++i) {
+        impl.decoded_offsets[i] = static_cast<std::uint32_t>(impl.decoded_bytes.size());
+        const auto t = static_cast<TokenType>(impl.types[i]);
+        const auto& text = impl.tokens[i];
+        if (t == TokenType::control || t == TokenType::user_defined || t == TokenType::unused) {
+            impl.decoded_bytes.insert(impl.decoded_bytes.end(), text.begin(), text.end());
+            continue;
+        }
+        decode_utf8_into(text, cp_scratch);
+        const std::size_t mark = impl.decoded_bytes.size();
+        bool valid = true;
+        for (const auto cp : cp_scratch.cp) {
+            const auto b = impl.unicode_byte.find(cp);
+            if (b == impl.unicode_byte.end()) { valid = false; break; }
+            impl.decoded_bytes.push_back(static_cast<char>(b->second));
+        }
+        if (!valid) {
+            impl.decoded_bytes.resize(mark);
+            if (impl.decoded_invalid.empty()) impl.decoded_invalid.assign(vocab, 0U);
+            impl.decoded_invalid[i] = 1U;
+        }
+    }
+    impl.decoded_offsets[vocab] = static_cast<std::uint32_t>(impl.decoded_bytes.size());
     return out;
 }
 
@@ -726,16 +802,21 @@ std::shared_ptr<const BpeTokenizer> BpeTokenizer::load_hf(const std::string& pat
     const auto* ignore = model->find("ignore_merges");
     const bool is_decimal = strict && seq && seq->is_array() && field_is_string(*pre, "type", "Sequence") &&
                             decimal_triplet_layout(seq->as_array());
-    if (!seq || !seq->is_array() || (seq->size() != 2U && !is_decimal) ||
+    const bool is_isolating = strict && seq && seq->is_array() && field_is_string(*pre, "type", "Sequence") &&
+                              isolating_splits_layout(seq->as_array());
+    const bool normalizer_ok = is_isolating ? normalizer_is_unset_or_empty(root) : field_is_unset(root, "normalizer");
+    if (!seq || !seq->is_array() || (seq->size() != 2U && !is_decimal && !is_isolating) ||
         (strict ? (ignore && !ignore->is_bool()) : !field_is_bool(*model, "ignore_merges", true)) ||
-        !field_is_unset(root, "normalizer")) {
+        !normalizer_ok) {
         throw std::invalid_argument("tokenizer: " + path + " has an unsupported byte-level BPE layout");
     }
     const auto& split = seq->as_array()[0];
     const auto& bytelevel = seq->as_array().back();
     const auto* pattern = split.find("pattern");
     const bool is_glm = pattern && field_is_string(*pattern, "Regex", glm_pattern);
-    const bool plain_layout = plain_hf_byte_bpe_layout(root, *model, *pre, split, bytelevel);
+    const bool checked_prefix = strict && pattern && field_is_string(*pattern, "Regex", o200k::kPattern) &&
+                                raw_prefix_template(root, *vocab, true);
+    const bool plain_layout = plain_hf_byte_bpe_layout(root, *model, *pre, split, bytelevel, checked_prefix);
     const bool is_o200k = pattern && field_is_string(*pattern, "Regex", o200k::kPattern) && plain_layout;
     const bool is_qwen = strict && pattern && field_is_string(*pattern, "Regex", qwen_pattern);
     const auto* decoder = root.find("decoder");
@@ -748,7 +829,8 @@ std::shared_ptr<const BpeTokenizer> BpeTokenizer::load_hf(const std::string& pat
         (!model->find("byte_fallback") || model->find("byte_fallback")->is_bool()) &&
         (!unk || unk->is_null() || (unk->is_string() && vocab->find(unk->as_string()))) &&
         raw_prefix_template(root, *vocab);
-    if ((!is_glm && !is_o200k && !is_qwen && !decimal_layout) ||
+    const bool isolating_layout = is_isolating && plain_layout;
+    if ((!is_glm && !is_o200k && !is_qwen && !decimal_layout && !isolating_layout) ||
         (strict && !plain_layout && !decimal_layout) || !field_is_string(bytelevel, "type", "ByteLevel")) {
         throw std::invalid_argument("tokenizer: " + path + " has an unsupported byte-level pre-tokenizer");
     }
@@ -793,7 +875,7 @@ std::shared_ptr<const BpeTokenizer> BpeTokenizer::load_hf(const std::string& pat
         }
     }
     auto out = from_parts(std::move(tokens), std::move(types), merges,
-                          is_decimal ? "decimal-triplets" : is_o200k ? "o200k" : is_qwen ? "qwen35" : "glm4");
+                          is_decimal ? "decimal-triplets" : is_isolating ? "hy_v4" : is_o200k ? "o200k" : is_qwen ? "qwen35" : "glm4");
     auto& impl = *const_cast<BpeTokenizer&>(*out).impl_;
     if (strict) {
         if (is_decimal) {
@@ -928,27 +1010,26 @@ bool BpeTokenizer::encode_some(std::string_view text, bool parse_special, Encode
     }
 }
 
-std::string BpeTokenizer::token_bytes(std::uint32_t id) const {
+std::string_view BpeTokenizer::token_bytes_view(std::uint32_t id) const {
     if (id >= impl_->tokens.size()) throw std::out_of_range("tokenizer: token ID outside the vocabulary");
-    const auto t = static_cast<TokenType>(impl_->types[id]);
-    const auto& text = impl_->tokens[id];
-    if (t == TokenType::control || t == TokenType::user_defined || t == TokenType::unused) return text;
-    std::string out;
-    const auto points = decode_utf8(text);
-    for (const auto cp : points.cp) {
-        const auto b = impl_->unicode_byte.find(cp);
-        if (b == impl_->unicode_byte.end()) throw std::runtime_error("tokenizer: token text outside the byte alphabet");
-        out.push_back(static_cast<char>(b->second));
-    }
-    return out;
+    if (!impl_->decoded_invalid.empty() && impl_->decoded_invalid[id])
+        throw std::runtime_error("tokenizer: token text outside the byte alphabet");
+    const std::size_t begin = impl_->decoded_offsets[id];
+    const std::size_t end = impl_->decoded_offsets[id + 1U];
+    return begin == end ? std::string_view{} : std::string_view(impl_->decoded_bytes.data() + begin, end - begin);
+}
+
+std::string BpeTokenizer::token_bytes(std::uint32_t id) const {
+    return std::string(token_bytes_view(id));
 }
 
 std::string BpeTokenizer::decode(std::span<const std::uint32_t> ids, bool skip_control) const {
     std::string out;
+    out.reserve(ids.size() * 4U);
     for (const auto id : ids) {
         if (impl_->rule->opaque_invalid_bytes && id >= impl_->tokens.size()) continue;
         if (skip_control && id < impl_->types.size() && static_cast<TokenType>(impl_->types[id]) == TokenType::control) continue;
-        out += token_bytes(id);
+        out.append(token_bytes_view(id));
     }
     if (impl_->rule->opaque_invalid_bytes) {
         std::string valid;

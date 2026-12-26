@@ -573,6 +573,57 @@ void test_widen_round_taps() {
     }
 }
 
+void test_viterbi() {
+    const unsigned ids[]{10, 11, 12, 13, 14, 15};
+    float edges[]{2, 1, 0, 0, 0, 0, 0, 4, 100, 0, 0, 0};
+    unsigned picks[3]{};
+    float claims[3]{};
+    const GreedyPath path{edges, ids, 2, 2, picks, claims};
+    ViterbiPath{path}(0);
+    expect(picks[0] == 11 && picks[1] == 13 && claims[0] < .5F && claims[1] > .5F, "MAP beats greedy");
+    for (float gamma : {0.F, .125F, .25F}) {
+        ViterbiPath{path, gamma}(0);
+        expect(picks[0] == 10 && picks[1] == 12, "discount and first-column tie");
+    }
+    const LaneInput lane{0, 0, 2};
+    run(32, BatchPaths<false, true>{edges, ids, &lane, 3, 2, 16, picks, claims, nullptr});
+    expect(picks[0] == 11 && picks[1] == 13 && !picks[2], "padding cannot change MAP");
+    const LaneInput oversized{0, 0, 3};
+    picks[2] = 99;
+    run(32, BatchPaths<false, true>{edges, ids, &oversized, 2, 2, 16, picks, claims, nullptr});
+    expect(picks[0] == 11 && picks[1] == 13 && picks[2] == 99, "MAP stays within lane depth");
+    const LaneInput sampled{0, 0, 3, 0.8};
+    unsigned failure = 0;
+    run(1, BatchPaths<true>{edges, ids, &sampled, 2, 2, 16, picks, claims, &failure});
+    expect(!failure && picks[2] == 99, "sampling stays within lane depth");
+
+    std::vector<float> wide(15 * 32 * 32);
+    std::array<unsigned, 15 * 32> columns{};
+    std::iota(columns.begin(), columns.end(), 0U);
+    for (unsigned j = 0; j < 15; ++j)
+        wide[(j * 32 + (j ? 31 : 0)) * 32 + 31] = 1.F;
+    std::array<unsigned, 15> result{};
+    ViterbiPath{{wide.data(), columns.data(), 15, 32, result.data()}}(0);
+    for (unsigned j = 0; j < 15; ++j)
+        expect(result[j] == j * 32 + 31, "maximum width and depth");
+
+    std::mt19937 rng(42);
+    for (unsigned trial = 0; trial < 100; ++trial) {
+        for (auto& edge : edges) edge = static_cast<float>(rng() % 9) - 4.F;
+        const float gamma = trial % 2 ? .5F : 1.F;
+        float best = negative_infinity();
+        unsigned winner = 0;
+        for (unsigned code = 0; code < 8; ++code) {
+            const unsigned a = code >> 2, b = (code >> 1) & 1, c = code & 1;
+            const float score = edges[a] + gamma * edges[4 + 2*a + b] + gamma*gamma * edges[8 + 2*b + c];
+            if (score > best) { best = score; winner = code; }
+        }
+        ViterbiPath{{edges, ids, 3, 2, picks}, gamma}(0);
+        for (unsigned j = 0; j < 3; ++j)
+            expect(picks[j] == ids[2*j + ((winner >> (2-j)) & 1)], "exhaustive MAP");
+    }
+}
+
 void test_selector() {
     const unsigned steps = 7U, K = 16U, rank = 32U, vocab = 300U;
     const std::uint32_t anchor = 123U;
@@ -1470,6 +1521,7 @@ int main() {
     test_conv();
     test_batched_conv();
     test_widen_round_taps();
+    test_viterbi();
     test_selector();
     test_batched_proposals();
     test_selectorless_batch_scores();

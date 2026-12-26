@@ -55,7 +55,7 @@ double cpu_seconds() {
     return static_cast<double>(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + static_cast<double>(u.ru_utime.tv_usec + u.ru_stime.tv_usec) * 1e-6;
 }
 std::string env(const char* name, const char* fallback) {
-    const char* v = std::getenv(name);
+    const char* v = strix::envcfg::lookup_unrecorded(name);
     return v && *v ? v : fallback;
 }
 std::uint32_t value_of(unsigned i, unsigned rank) { return 0x9E3779B1U * (i + 1U) ^ (rank ? 0xA5A5A5A5U : 0x5A5A5A5AU); }
@@ -282,7 +282,8 @@ int main(int argc, char** argv) try {
                               << ",\"tx_tail_us\":" << (after.tx_tail - before.tx_tail) * 1e6 / n;
                 if (timed > 0)
                     std::cout << ",\"scatter_gpu_us\":" << (after.scatter_gpu - before.scatter_gpu) * 1e6 / timed << ",\"wait_gpu_us\":"
-                              << (after.wait_gpu - before.wait_gpu) * 1e6 / timed << ",\"gather_gpu_us\":"
+                              << (after.wait_gpu - before.wait_gpu) * 1e6 / timed << ",\"exposed_wait_gpu_us\":"
+                              << (after.exposed_wait_gpu - before.exposed_wait_gpu) * 1e6 / timed << ",\"gather_gpu_us\":"
                               << (after.gather_gpu - before.gather_gpu) * 1e6 / timed;
             }
             std::cout << "}\n" << std::flush;

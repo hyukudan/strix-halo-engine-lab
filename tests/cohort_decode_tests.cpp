@@ -1,6 +1,7 @@
 #include "strix/profile/decline.hpp"
 // Host-only tests for the shared multi-request decoder (strix/serve/cohort_decode.hpp) over a fake engine.
 // Invariant: every request's ids equal its solo greedy run, whatever joins, leaves, drafts or row plans happen.
+#include "strix/device_allocation_error.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/group_member_outcomes.hpp"
 #include "strix/serve/async_decode.hpp"
@@ -3124,6 +3125,593 @@ void test_sibling_fork() {
     check(results.size() == 4 && backend.forks == 3, "one prefill and three sibling forks");
     for (const auto& result : results)
         check(result.ids == reference.at(result.id - 1), "fork preserves solo ids");
+
+    // Aligned native fork (e.g. paged KV block_rows=4): fork_frontier=5 rounds down to 4 and forks cleanly.
+    struct AlignedForkBackend final : FakeBackend {
+        using FakeBackend::FakeBackend;
+        unsigned forks = 0;
+        std::uint64_t prefill_rows = 0;
+        std::uint32_t paged_kv_block_rows() const override { return 4U; }
+        bool supports_lane_fork() const override { return true; }
+        void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> prompt, bool reset,
+                             const CohortPrefillScope& scope) override {
+            prefill_rows += prompt.size();
+            FakeBackend::prefill_request(lane, prompt, reset, scope);
+        }
+        bool fork_lane_from(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) override {
+            check(rows == 4U && ctx_[src].size() == 4U, "aligned native fork uses block-aligned frontier");
+            ctx_[dst] = ctx_[src];
+            ++forks;
+            return true;
+        }
+    };
+    AlignedForkBackend aligned_backend(4, 8, 23);
+    CohortDecoder aligned_decoder(aligned_backend, cfg);
+    auto unaligned_boundary = std::make_shared<const std::size_t>(5);
+    std::vector<std::vector<std::uint32_t>> aligned_ref;
+    for (unsigned i = 0; i < 4; ++i) {
+        CohortRequest request;
+        request.id = i + 1;
+        request.prompt = {1, 2, 3, 4, 5, i, 9};
+        request.max_tokens = 8;
+        FakeBackend single(1, 8, 23);
+        CohortDecoder solo(single, cfg);
+        solo.submit(request);
+        solo.run();
+        aligned_ref.push_back(solo.take_finished().at(0).ids);
+        request.fork_frontier = unaligned_boundary;
+        aligned_decoder.submit(request);
+    }
+    aligned_decoder.run();
+    const auto aligned_results = aligned_decoder.take_finished();
+    check(aligned_results.size() == 4 && aligned_backend.forks == 3,
+          "aligned native fork: one prefill and three sibling forks");
+    check(aligned_backend.prefill_rows == 6U + 3U * 2U,
+          "aligned native fork: shared 4-row prefix prefilled once");
+    for (const auto& result : aligned_results)
+        check(result.ids == aligned_ref.at(result.id - 1), "aligned native fork preserves solo ids");
+
+    // Optional sibling fork OOM (host std::bad_alloc or device DeviceAllocationError) must fall back to
+    // cold prefill rather than failing the follower request.
+    for (const bool device_oom : {false, true}) {
+        struct OomForkBackend final : FakeBackend {
+            using FakeBackend::FakeBackend;
+            bool throw_device = false;
+            unsigned fork_attempts = 0;
+            bool supports_lane_fork() const override { return true; }
+            bool fork_lane_from(std::uint32_t, std::uint32_t, std::uint64_t) override {
+                ++fork_attempts;
+                if (throw_device) throw strix::DeviceAllocationError("device malloc: out of memory", 2);
+                throw std::bad_alloc();
+            }
+        };
+        OomForkBackend oom_backend(4, 8, 23);
+        oom_backend.throw_device = device_oom;
+        CohortDecoder oom_decoder(oom_backend, cfg);
+        for (unsigned i = 0; i < 4; ++i) {
+            CohortRequest request;
+            request.id = i + 1;
+            request.prompt = {1, 2, 3, 4, i, 9};
+            request.max_tokens = 8;
+            request.fork_frontier = boundary;
+            oom_decoder.submit(request);
+        }
+        oom_decoder.run();
+        const auto oom_results = oom_decoder.take_finished();
+        check(oom_results.size() == 4 && oom_backend.fork_attempts >= 1,
+              device_oom ? "device OOM fork attempted and completed" : "host OOM fork attempted and completed");
+        for (const auto& result : oom_results) {
+            check(result.error.empty() && result.ids == reference.at(result.id - 1),
+                  device_oom ? "device OOM fork falls back to cold prefill"
+                             : "host OOM fork falls back to cold prefill");
+        }
+    }
+}
+
+void test_sibling_frontier_checkpoint_home() {
+    struct CountingBackend final : FakeBackend {
+        using FakeBackend::FakeBackend;
+        std::uint64_t prefill_rows = 0;
+        std::function<void(std::uint32_t, std::uint64_t)> on_prefill;
+        void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> prompt, bool reset,
+                             const CohortPrefillScope& scope) override {
+            prefill_rows += prompt.size();
+            FakeBackend::prefill_request(lane, prompt, reset, scope);
+            if (on_prefill) on_prefill(lane, ctx_.at(lane).size());
+        }
+        std::vector<std::uint32_t> snapshot_ctx(std::uint32_t lane) const { return ctx_.at(lane); }
+        void restore_ctx(std::uint32_t lane, const std::vector<std::uint32_t>& rows) { ctx_[lane] = rows; }
+    };
+    struct CheckpointHome final : CohortLaneHome {
+        CountingBackend& backend;
+        std::vector<std::uint32_t> checkpoint_prompt;
+        std::vector<std::uint32_t> checkpoint_ctx;
+        std::vector<std::uint64_t> checkpoint_lengths;
+        std::uint64_t restores = 0;
+        explicit CheckpointHome(CountingBackend& b) : backend(b) {}
+        std::uint64_t admit(std::uint32_t lane, const CohortRequest& request) override {
+            if (checkpoint_prompt.empty() || !request.reuse || request.prompt.size() <= checkpoint_prompt.size())
+                return 0;
+            if (!std::equal(checkpoint_prompt.begin(), checkpoint_prompt.end(), request.prompt.begin())) return 0;
+            backend.restore_ctx(lane, checkpoint_ctx);
+            ++restores;
+            return checkpoint_prompt.size();
+        }
+        void prompt_read(std::uint32_t lane, const CohortRequest&,
+                         std::span<const std::uint32_t> committed) noexcept override {
+            if (committed.empty()) return;
+            checkpoint_prompt.assign(committed.begin(), committed.end());
+            checkpoint_ctx = backend.snapshot_ctx(lane);
+            checkpoint_lengths.push_back(committed.size());
+        }
+        void retire(std::uint32_t, const CohortRequest&, std::span<const std::uint32_t>, bool) noexcept override {}
+    };
+
+    // (a)+(b): Siblings wait for the leader to publish at the aligned frontier and restore it without fork_slot.
+    {
+        CountingBackend backend(4, 8, 23);
+        check(!backend.supports_lane_fork(), "checkpoint-home frontier test runs without native fork_slot");
+        CheckpointHome home(backend);
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.prompt_slice = 64;
+        cfg.lane_home = &home;
+        cfg.burst_prefix_rows = 1;
+        cfg.burst_prefix_align = 4;  // frontier 5 rounds down to 4
+        CohortDecoder decoder(backend, cfg);
+        auto boundary = std::make_shared<const std::size_t>(5);
+        std::vector<std::vector<std::uint32_t>> reference;
+        for (unsigned i = 0; i < 4; ++i) {
+            CohortRequest request;
+            request.id = i + 1;
+            request.prompt = {1, 2, 3, 4, 5, i, 9};
+            request.max_tokens = 8;
+            FakeBackend single(1, 8, 23);
+            CohortConfig solo_cfg;
+            solo_cfg.context_draft = false;
+            solo_cfg.prompt_slice = 64;
+            CohortDecoder solo(single, solo_cfg);
+            solo.submit(request);
+            solo.run();
+            reference.push_back(solo.take_finished().at(0).ids);
+            request.fork_frontier = boundary;
+            decoder.submit(request);
+        }
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 4, "checkpoint-home frontier: all 4 siblings finish");
+        check(decoder.burst_prefix_waits() >= 1U, "checkpoint-home frontier: siblings wait for leader");
+        check(decoder.burst_prefix_checkpoints() == 1U, "checkpoint-home frontier: leader publishes one checkpoint");
+        check(!home.checkpoint_lengths.empty() && home.checkpoint_lengths.front() == 4U,
+              "checkpoint-home frontier: frontier 5 rounded down to alignment 4");
+        check(home.restores == 3U, "checkpoint-home frontier: three siblings restore from checkpoint");
+        check(backend.prefill_rows == 6U + 3U * 2U,
+              "checkpoint-home frontier: shared prefix prefilled once (" + std::to_string(backend.prefill_rows) + ")");
+        std::uint64_t cold = 0;
+        for (const auto& result : results) {
+            check(result.error.empty() && result.ids == reference.at(result.id - 1),
+                  "checkpoint-home frontier: preserves solo ids");
+            if (result.restored == 0U) ++cold;
+            else check(result.restored == 4U, "checkpoint-home frontier: restored rows equal aligned frontier");
+        }
+        check(cold == 1U, "checkpoint-home frontier: exactly one cold leader");
+    }
+
+    // (c): Leader cancels mid-prefill before publishing -> waiting sibling falls back to cold prefill without deadlock.
+    {
+        CountingBackend backend(2, 8, 23);
+        CheckpointHome home(backend);
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.prompt_slice = 2;  // smaller than frontier 4 so leader cancels after its first piece
+        cfg.lane_home = &home;
+        cfg.burst_prefix_rows = 1;
+        bool cancel_leader = false;
+        backend.on_prefill = [&](std::uint32_t lane, std::uint64_t rows) {
+            if (lane == 0 && rows < 4U) cancel_leader = true;
+        };
+        CohortDecoder decoder(backend, cfg);
+        auto boundary = std::make_shared<const std::size_t>(4);
+        CohortRequest leader;
+        leader.id = 1;
+        leader.prompt = {1, 2, 3, 4, 0, 9};
+        leader.max_tokens = 8;
+        leader.fork_frontier = boundary;
+        leader.cancelled = [&] { return cancel_leader; };
+
+        CohortRequest sibling;
+        sibling.id = 2;
+        sibling.prompt = {1, 2, 3, 4, 1, 9};
+        sibling.max_tokens = 8;
+        FakeBackend single(1, 8, 23);
+        CohortConfig solo_cfg;
+        solo_cfg.context_draft = false;
+        solo_cfg.prompt_slice = 2;
+        CohortDecoder solo(single, solo_cfg);
+        solo.submit(sibling);
+        solo.run();
+        const auto expected = solo.take_finished().at(0).ids;
+        sibling.fork_frontier = boundary;
+
+        decoder.submit(leader);
+        decoder.submit(sibling);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 2, "checkpoint-home cancel fallback: both requests finish");
+        check(decoder.burst_prefix_waits() >= 1U,
+              "checkpoint-home cancel fallback: sibling waited on leader before cancellation");
+        check(cancel_leader, "checkpoint-home cancel fallback: leader cancelled after first prefill piece");
+        for (const auto& result : results) {
+            if (result.id == 1) {
+                check(result.cancelled && result.restored == 0U,
+                      "checkpoint-home cancel fallback: leader cancelled without publishing");
+            } else {
+                check(result.error.empty() && result.restored == 0U && result.ids == expected,
+                      "checkpoint-home cancel fallback: sibling runs cold prefill and matches solo ids");
+            }
+        }
+        check(decoder.burst_prefix_checkpoints() == 0U,
+              "checkpoint-home cancel fallback: no checkpoint published by cancelled leader");
+    }
+}
+
+void test_burst_prefix_auto_non_ds41() {
+    struct ScopedBurstPrefixEnv {
+        std::optional<std::string> previous_;
+        explicit ScopedBurstPrefixEnv(const char* value) {
+            if (const char* prior = ::strix::levers::raw("STRIX_SERVE_BURST_PREFIX")) previous_ = prior;
+            set(value);
+        }
+        ~ScopedBurstPrefixEnv() { set(previous_ ? previous_->c_str() : nullptr); }
+        static void set(const char* value) {
+#ifdef _WIN32
+            _putenv_s("STRIX_SERVE_BURST_PREFIX", value ? value : "");
+#else
+            if (value) setenv("STRIX_SERVE_BURST_PREFIX", value, 1);
+            else unsetenv("STRIX_SERVE_BURST_PREFIX");
+#endif
+        }
+    };
+
+    struct LaneStateMockBackend final : FakeBackend {
+        bool supports_state = true;
+        std::uint64_t restore_align = 16U;
+        bool cuttable_pieces = false;
+        std::uint64_t prefill_rows = 0U;
+        LaneStateMockBackend(std::uint32_t lanes, std::uint32_t rows, std::uint32_t vocab,
+                             bool state_ok, std::uint64_t align)
+            : FakeBackend(lanes, rows, vocab), supports_state(state_ok), restore_align(align) {}
+        bool lane_state_supported() const override { return supports_state; }
+        std::uint64_t lane_restore_alignment() const override { return restore_align; }
+        PromptPieceRule prompt_piece_rule() const override {
+            return cuttable_pieces ? PromptPieceRule{4U, 4U} : PromptPieceRule{};
+        }
+        std::uint64_t prompt_call_chunk(std::uint64_t rows) const override {
+            return cuttable_pieces ? std::min<std::uint64_t>(rows, 32U) : FakeBackend::prompt_call_chunk(rows);
+        }
+        void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> prompt, bool reset,
+                             const CohortPrefillScope& scope) override {
+            prefill_rows += prompt.size();
+            FakeBackend::prefill_request(lane, prompt, reset, scope);
+        }
+        std::vector<std::uint32_t> snapshot_ctx(std::uint32_t lane) const { return ctx_.at(lane); }
+        void restore_ctx(std::uint32_t lane, const std::vector<std::uint32_t>& rows) { ctx_[lane] = rows; }
+    };
+
+    struct MockCheckpointHome final : CohortLaneHome {
+        LaneStateMockBackend& backend;
+        bool checkpoints_on = true;
+        std::vector<std::uint32_t> checkpoint_prompt;
+        std::vector<std::uint32_t> checkpoint_ctx;
+        std::uint64_t restores = 0U;
+        MockCheckpointHome(LaneStateMockBackend& b, bool on) : backend(b), checkpoints_on(on) {}
+        bool supports_prompt_checkpoints() const noexcept override { return checkpoints_on; }
+        std::uint64_t admit(std::uint32_t lane, const CohortRequest& request) override {
+            if (!checkpoints_on || checkpoint_prompt.empty() || !request.reuse ||
+                request.prompt.size() <= checkpoint_prompt.size())
+                return 0U;
+            if (!std::equal(checkpoint_prompt.begin(), checkpoint_prompt.end(), request.prompt.begin())) return 0U;
+            backend.restore_ctx(lane, checkpoint_ctx);
+            ++restores;
+            return checkpoint_prompt.size();
+        }
+        void prompt_read(std::uint32_t lane, const CohortRequest&,
+                         std::span<const std::uint32_t> committed) noexcept override {
+            if (!checkpoints_on || committed.empty()) return;
+            checkpoint_prompt.assign(committed.begin(), committed.end());
+            checkpoint_ctx = backend.snapshot_ctx(lane);
+        }
+        void retire(std::uint32_t, const CohortRequest&, std::span<const std::uint32_t>, bool) noexcept override {}
+    };
+
+    const std::uint32_t vocab = 23U;
+    // Shared prefix of 90 tokens + unique 10-token suffix = 100 tokens total.
+    // With alignment 16: aligned boundary = (90 / 16) * 16 = 80 (>= kDefaultBurstPrefixRows == 64).
+    const std::uint64_t shared_len = 90U;
+    const std::uint64_t suffix_len = 10U;
+    const std::uint64_t align = 16U;
+    const std::uint64_t expected_boundary = (shared_len / align) * align;  // 80
+
+    const auto make_burst = [&](std::uint32_t count) {
+        std::vector<CohortRequest> reqs;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            CohortRequest r;
+            r.id = i + 1U;
+            r.max_tokens = 6U;
+            for (std::uint64_t k = 0; k < shared_len; ++k) r.prompt.push_back(static_cast<std::uint32_t>((k * 7U + 3U) % vocab));
+            for (std::uint64_t k = 0; k < suffix_len; ++k)
+                r.prompt.push_back(static_cast<std::uint32_t>(((i + 1U) * 11U + k * 5U + 2U) % vocab));
+            reqs.push_back(std::move(r));
+        }
+        return reqs;
+    };
+
+    const auto solo_ids = [&](const CohortRequest& req) {
+        FakeBackend single(1, 8, vocab);
+        CohortConfig scfg;
+        scfg.context_draft = false;
+        scfg.prompt_slice = 256;
+        CohortDecoder solo(single, scfg);
+        solo.submit(req);
+        solo.run();
+        return solo.take_finished().at(0).ids;
+    };
+
+    // 1. C = 2..8: non-DS41 backend with lane_state_supported() == true auto-enables burst prefix sharing.
+    for (std::uint32_t c = 2U; c <= 8U; ++c) {
+        const auto reqs = make_burst(c);
+        std::vector<std::vector<std::uint32_t>> expected;
+        for (const auto& r : reqs) expected.push_back(solo_ids(r));
+
+        LaneStateMockBackend backend(c, std::max<std::uint32_t>(c, 8U), vocab, /*state_ok=*/true, align);
+        MockCheckpointHome home(backend, /*on=*/true);
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.prompt_slice = 256;
+        cfg.lane_home = &home;
+        // Intentionally leave cfg.burst_prefix_rows == 0 and cfg.burst_prefix_align == 0 (auto-enabled).
+        CohortDecoder decoder(backend, cfg);
+        for (const auto& r : reqs) decoder.submit(r);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        const std::string tag = "burst prefix auto C=" + std::to_string(c);
+        check(results.size() == c, tag + ": all requests finish");
+        check(decoder.burst_prefix_waits() >= 1U, tag + ": siblings waited for leader");
+        check(decoder.burst_prefix_checkpoints() == 1U, tag + ": leader published one checkpoint");
+        check(home.restores == c - 1U, tag + ": C-1 siblings restored from checkpoint (" + std::to_string(home.restores) + ")");
+        // FakeBackend does not emit first token in prefill, so prefill reads prompt.size() - 1 rows for cold leader
+        // and (prompt.size() - 1 - expected_boundary) rows for each restored sibling.
+        const std::uint64_t cold_rows = shared_len + suffix_len - 1U;
+        const std::uint64_t expected_prefill = cold_rows + (c - 1U) * (cold_rows - expected_boundary);
+        check(backend.prefill_rows == expected_prefill,
+              tag + ": shared prefix prefilled once (" + std::to_string(backend.prefill_rows) + " vs " +
+                  std::to_string(expected_prefill) + ")");
+        std::uint32_t cold_lanes = 0U;
+        for (const auto& res : results) {
+            check(res.error.empty() && res.ids == expected.at(static_cast<std::size_t>(res.id - 1U)),
+                  tag + ": preserves solo ids for req " + std::to_string(res.id));
+            if (res.restored == 0U) ++cold_lanes;
+            else check(res.restored == expected_boundary, tag + ": restored aligned boundary");
+        }
+        check(cold_lanes == 1U, tag + ": exactly one cold leader");
+    }
+
+    // 2. Negative guard: backend without lane_state_supported() MUST NOT auto-enable burst prefix sharing.
+    {
+        const auto reqs = make_burst(4U);
+        LaneStateMockBackend backend(4U, 8U, vocab, /*state_ok=*/false, align);
+        MockCheckpointHome home(backend, /*on=*/true);
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.prompt_slice = 256;
+        cfg.lane_home = &home;
+        CohortDecoder decoder(backend, cfg);
+        for (const auto& r : reqs) decoder.submit(r);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 4U, "burst prefix guard (!lane_state_supported): all finish");
+        check(decoder.burst_prefix_waits() == 0U && decoder.burst_prefix_checkpoints() == 0U && home.restores == 0U,
+              "burst prefix guard (!lane_state_supported): never enabled without capture/restore");
+        for (const auto& res : results)
+            check(res.error.empty() && res.restored == 0U && res.ids == solo_ids(reqs.at(static_cast<std::size_t>(res.id - 1U))),
+                  "burst prefix guard (!lane_state_supported): solo ids match");
+    }
+
+    // 3. Negative guard: home without supports_prompt_checkpoints() MUST NOT auto-enable burst prefix sharing.
+    {
+        const auto reqs = make_burst(4U);
+        LaneStateMockBackend backend(4U, 8U, vocab, /*state_ok=*/true, align);
+        MockCheckpointHome home(backend, /*on=*/false);
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.prompt_slice = 256;
+        cfg.lane_home = &home;
+        CohortDecoder decoder(backend, cfg);
+        for (const auto& r : reqs) decoder.submit(r);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 4U && decoder.burst_prefix_waits() == 0U && decoder.burst_prefix_checkpoints() == 0U,
+              "burst prefix guard (!supports_prompt_checkpoints): never stalls without checkpoint home");
+    }
+
+    // 4. Env kill-switch STRIX_SERVE_BURST_PREFIX=0 disables auto burst prefix sharing.
+    {
+        ScopedBurstPrefixEnv off("0");
+        const auto reqs = make_burst(4U);
+        LaneStateMockBackend backend(4U, 8U, vocab, /*state_ok=*/true, align);
+        MockCheckpointHome home(backend, /*on=*/true);
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.prompt_slice = 256;
+        cfg.lane_home = &home;
+        CohortDecoder decoder(backend, cfg);
+        for (const auto& r : reqs) decoder.submit(r);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 4U && decoder.burst_prefix_waits() == 0U && decoder.burst_prefix_checkpoints() == 0U &&
+                  home.restores == 0U,
+              "burst prefix guard (STRIX_SERVE_BURST_PREFIX=0): kill-switch disables sharing");
+    }
+
+    // 5. Cold system-prompt root (stable_prefix) + burst sharing together:
+    //    alignments 1 and 16, C = 2..8, unbounded and bounded slices, plus 4-mark queue depth
+    //    (stable_prefix + ephemeral_prefix + burst boundary + aligned_capture_boundary).
+    {
+        struct MockRootCheckpointHome final : CohortLaneHome {
+            LaneStateMockBackend& backend;
+            bool emit_aligned_boundary = true;
+            std::vector<std::pair<std::vector<std::uint32_t>, std::vector<std::uint32_t>>> entries;
+            std::vector<std::uint64_t> captured_lengths;
+            std::uint64_t restores = 0U;
+            MockRootCheckpointHome(LaneStateMockBackend& b, bool aligned_on)
+                : backend(b), emit_aligned_boundary(aligned_on) {}
+            bool supports_prompt_checkpoints() const noexcept override { return true; }
+            bool supports_root_checkpoint() const noexcept override { return true; }
+            std::uint64_t aligned_capture_boundary(const CohortRequest& request,
+                                                   std::uint64_t prompt_start) const noexcept override {
+                if (!emit_aligned_boundary || !request.retain || request.turn || request.prompt_scores) return 0U;
+                const std::uint64_t suffix = backend.prefill_emits_first() ? 0U : 1U;
+                if (request.prompt.size() <= suffix) return 0U;
+                const std::uint64_t prompt_rows = request.prompt.size() - suffix;
+                const std::uint64_t a = std::max<std::uint64_t>(backend.lane_restore_alignment(), 1U);
+                if (a <= 1U || prompt_rows % a == 0U) return 0U;
+                const std::uint64_t rows = (prompt_rows / a) * a;
+                return rows > prompt_start ? rows : 0U;
+            }
+            std::uint64_t admit(std::uint32_t lane, const CohortRequest& request) override {
+                if (!request.reuse) return 0U;
+                std::size_t best_idx = entries.size();
+                std::size_t best_len = 0U;
+                for (std::size_t i = 0U; i < entries.size(); ++i) {
+                    const auto& key = entries[i].first;
+                    if (key.size() <= best_len || key.size() >= request.prompt.size()) continue;
+                    if (std::equal(key.begin(), key.end(), request.prompt.begin())) {
+                        best_len = key.size();
+                        best_idx = i;
+                    }
+                }
+                if (best_idx == entries.size()) return 0U;
+                backend.restore_ctx(lane, entries[best_idx].second);
+                ++restores;
+                return best_len;
+            }
+            void prompt_read(std::uint32_t lane, const CohortRequest&,
+                             std::span<const std::uint32_t> committed) noexcept override {
+                if (committed.empty()) return;
+                captured_lengths.push_back(committed.size());
+                std::vector<std::uint32_t> key(committed.begin(), committed.end());
+                auto snap = backend.snapshot_ctx(lane);
+                for (auto& entry : entries) {
+                    if (entry.first == key) {
+                        entry.second = std::move(snap);
+                        return;
+                    }
+                }
+                entries.emplace_back(std::move(key), std::move(snap));
+            }
+            void retire(std::uint32_t, const CohortRequest&, std::span<const std::uint32_t>, bool) noexcept override {}
+        };
+
+        const auto has_mark = [](const std::vector<std::uint64_t>& marks, std::uint64_t target) {
+            return std::ranges::find(marks, target) != marks.end();
+        };
+
+        const std::uint64_t root_len = 32U;
+        const std::uint64_t cold_rows = shared_len + suffix_len - 1U;
+        for (const std::uint64_t test_align : {std::uint64_t{1U}, std::uint64_t{16U}}) {
+            const std::uint64_t want_boundary = (shared_len / test_align) * test_align;
+            for (const bool bounded : {false, true}) {
+                for (std::uint32_t c = 2U; c <= 8U; ++c) {
+                    auto reqs = make_burst(c);
+                    for (auto& r : reqs) r.stable_prefix = static_cast<std::uint32_t>(root_len);
+                    std::vector<std::vector<std::uint32_t>> expected;
+                    for (const auto& r : reqs) expected.push_back(solo_ids(r));
+
+                    LaneStateMockBackend backend(c, std::max<std::uint32_t>(c, 8U), vocab, /*state_ok=*/true,
+                                                 test_align);
+                    backend.cuttable_pieces = bounded;
+                    MockRootCheckpointHome home(backend, /*aligned_on=*/true);
+                    CohortConfig cfg;
+                    cfg.context_draft = false;
+                    cfg.prompt_slice = bounded ? 32U : 256U;
+                    cfg.prompt_slice_decoding = bounded ? 16U : 0U;
+                    cfg.lane_home = &home;
+                    CohortDecoder decoder(backend, cfg);
+                    for (const auto& r : reqs) decoder.submit(r);
+                    decoder.run();
+                    const auto results = decoder.take_finished();
+                    const std::string tag = "burst+root align=" + std::to_string(test_align) +
+                                            (bounded ? " bounded" : " unbounded") + " C=" + std::to_string(c);
+                    check(results.size() == c, tag + ": all requests finish");
+                    check(decoder.burst_prefix_waits() >= 1U, tag + ": followers waited for leader");
+                    check(home.restores == c - 1U,
+                          tag + ": C-1 followers restored (" + std::to_string(home.restores) + ")");
+                    check(has_mark(home.captured_lengths, root_len), tag + ": captured stable_prefix root mark");
+                    check(has_mark(home.captured_lengths, want_boundary), tag + ": captured deeper burst boundary");
+                    const std::uint64_t expected_prefill = cold_rows + (c - 1U) * (cold_rows - want_boundary);
+                    check(backend.prefill_rows == expected_prefill,
+                          tag + ": prefill rows saved at burst boundary (" + std::to_string(backend.prefill_rows) +
+                              " vs " + std::to_string(expected_prefill) + ")");
+                    std::uint32_t cold_lanes = 0U;
+                    for (const auto& res : results) {
+                        check(res.error.empty() && res.ids == expected.at(static_cast<std::size_t>(res.id - 1U)),
+                              tag + ": preserves solo ids for req " + std::to_string(res.id));
+                        if (res.restored == 0U) ++cold_lanes;
+                        else check(res.restored == want_boundary,
+                                   tag + ": follower restored burst boundary (" + std::to_string(res.restored) +
+                                       " vs " + std::to_string(want_boundary) + ")");
+                    }
+                    check(cold_lanes == 1U, tag + ": exactly one cold leader");
+                }
+            }
+        }
+
+        // 4-mark queue depth check: stable_prefix (32) + ephemeral_prefix (48) + burst boundary (80) +
+        // aligned_capture_boundary (96) must all survive in share_at + share_next[3].
+        for (const bool bounded : {false, true}) {
+            const std::uint32_t c = 4U;
+            const std::uint64_t eph_len = 48U;
+            const std::uint64_t want_boundary = (shared_len / align) * align;  // 80
+            const std::uint64_t aligned_end = (cold_rows / align) * align;     // 96
+            auto reqs = make_burst(c);
+            for (auto& r : reqs) {
+                r.stable_prefix = static_cast<std::uint32_t>(root_len);
+                r.ephemeral_prefix = static_cast<std::uint32_t>(eph_len);
+            }
+            std::vector<std::vector<std::uint32_t>> expected;
+            for (const auto& r : reqs) expected.push_back(solo_ids(r));
+
+            LaneStateMockBackend backend(c, 8U, vocab, /*state_ok=*/true, align);
+            backend.cuttable_pieces = bounded;
+            MockRootCheckpointHome home(backend, /*aligned_on=*/true);
+            CohortConfig cfg;
+            cfg.context_draft = false;
+            cfg.prompt_slice = bounded ? 32U : 256U;
+            cfg.prompt_slice_decoding = bounded ? 16U : 0U;
+            cfg.lane_home = &home;
+            CohortDecoder decoder(backend, cfg);
+            for (const auto& r : reqs) decoder.submit(r);
+            decoder.run();
+            const auto results = decoder.take_finished();
+            const std::string tag = std::string("burst+root+ephemeral+aligned ") + (bounded ? "bounded" : "unbounded");
+            check(results.size() == c, tag + ": all requests finish");
+            check(has_mark(home.captured_lengths, root_len), tag + ": captured stable_prefix (32)");
+            check(has_mark(home.captured_lengths, eph_len), tag + ": captured ephemeral_prefix (48)");
+            check(has_mark(home.captured_lengths, want_boundary), tag + ": captured burst boundary (80)");
+            check(has_mark(home.captured_lengths, aligned_end), tag + ": captured aligned boundary (96)");
+            const std::uint64_t expected_prefill = cold_rows + (c - 1U) * (cold_rows - want_boundary);
+            check(backend.prefill_rows == expected_prefill,
+                  tag + ": prefill rows saved (" + std::to_string(backend.prefill_rows) + " vs " +
+                      std::to_string(expected_prefill) + ")");
+            for (const auto& res : results) {
+                check(res.error.empty() && res.ids == expected.at(static_cast<std::size_t>(res.id - 1U)),
+                      tag + ": preserves solo ids for req " + std::to_string(res.id));
+                if (res.restored != 0U)
+                    check(res.restored == want_boundary,
+                          tag + ": follower restored burst boundary (" + std::to_string(res.restored) + ")");
+            }
+        }
+    }
 }
 
 void test_burst_admission() {
@@ -3236,6 +3824,112 @@ void test_grouped_burst_before_decode() {
             }
         }
     }
+}
+
+void test_whole_burst_admission_long_prompts() {
+    class LongBurstBackend final : public GroupCountBackend {
+    public:
+        using GroupCountBackend::GroupCountBackend;
+        bool requires_admission = true;
+        bool prefill_emits_first() const override { return true; }
+        std::uint32_t prefill_top(std::uint32_t lane) override { return next_id(ctx_[lane], vocab_); }
+        PrefillGroupCapacity prompt_group_capacity() const override {
+            return {.members = lanes_, .rows = 1024U, .member_rows = 1024U, .passes = 1U,
+                    .burst_rows = 1024U, .burst_requires_admission = requires_admission};
+        }
+        PromptPieceRule prompt_piece_rule() const override { return {1U, 0U}; }
+        void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
+            prefill_calls.push_back({lane, tokens.size(), widths.size()});
+            FakeBackend::prefill(lane, tokens, first);
+        }
+        struct Call {
+            std::uint32_t lane;
+            std::size_t rows;
+            std::size_t decode_rounds_before;
+        };
+        std::vector<Call> prefill_calls;
+    };
+
+    constexpr std::uint32_t kVocab = 37U;
+    for (const std::uint32_t width : {2U, 8U}) {
+        for (const bool requires_admission : {false, true}) {
+            for (const std::uint32_t slice : {4096U, 1024U}) {
+                LongBurstBackend backend(width, width, kVocab, 4096U);
+                backend.requires_admission = requires_admission;
+                CohortConfig cfg;
+                cfg.context_draft = false;
+                cfg.burst_admission = true;
+                cfg.prompt_share = 0.0;
+                cfg.prompt_slice = slice;
+                cfg.prompt_slice_decoding = 512U;
+                cfg.prompt_group.max_rows = 1024U;
+                cfg.prompt_group.short_rows = 1024U;
+                CohortDecoder decoder(backend, cfg);
+                std::vector<CohortRequest> requests;
+                for (std::uint32_t i = 0; i < width; ++i) {
+                    std::vector<std::uint32_t> prompt(2048U + i * 7U);
+                    for (std::size_t k = 0; k < prompt.size(); ++k)
+                        prompt[k] = static_cast<std::uint32_t>((i * 17U + k * 5U + 1U) % kVocab);
+                    requests.push_back({i + 1U, std::move(prompt), 6U, {}});
+                    decoder.submit(requests.back());
+                }
+                decoder.run();
+                const auto results = decoder.take_finished();
+                check(results.size() == width && !backend.widths.empty(),
+                      "whole burst (>1024): every long prompt finishes and decodes");
+                for (const auto& result : results)
+                    check(result.error.empty() && result.ids == solo(requests.at(result.id - 1U), kVocab),
+                          "whole burst (>1024): IDs are bit-exact with solo");
+                check(std::ranges::all_of(backend.widths, [width](auto w) { return w == width; }),
+                      "whole burst (>1024): every decode round holds all lanes (no mid-decode stalls)");
+                check(std::ranges::all_of(backend.prefill_calls,
+                                          [](const auto& call) { return call.decode_rounds_before == 0U; }),
+                      "whole burst (>1024): all co-arrived prompts finish prefill before the first decode round");
+                if (slice == 4096U) {
+                    check(backend.prefill_calls.size() == width,
+                          "whole burst (>1024): each co-arrived prompt runs in one full_slice pass, not prompt_slice_decoding");
+                }
+            }
+        }
+    }
+
+    // Late mid-decode arrival still steps in bounded prompt_slice_decoding pieces once decode has started.
+    LongBurstBackend backend(3U, 3U, kVocab, 4096U);
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.burst_admission = true;
+    cfg.prompt_share = 0.0;
+    cfg.prompt_slice = 4096U;
+    cfg.prompt_slice_decoding = 512U;
+    cfg.prompt_group.max_rows = 1024U;
+    cfg.prompt_group.short_rows = 1024U;
+    CohortDecoder decoder(backend, cfg);
+    std::vector<CohortRequest> initial;
+    for (std::uint32_t i = 0; i < 2U; ++i) {
+        std::vector<std::uint32_t> prompt(2048U, (i + 1U) % kVocab);
+        initial.push_back({i + 1U, std::move(prompt), 12U, {}});
+        decoder.submit(initial.back());
+    }
+    while (backend.widths.empty()) decoder.step();
+    check(backend.widths.front() == 2U, "whole burst late-joiner: initial pair starts decode together");
+    CohortRequest late{3U, std::vector<std::uint32_t>(2048U, 5U), 4U, {}};
+    decoder.submit(late);
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == 3U, "whole burst late-joiner: all 3 requests finish");
+    for (const auto& result : results) {
+        const auto& req = result.id == 3U ? late : initial.at(result.id - 1U);
+        check(result.error.empty() && result.ids == solo(req, kVocab),
+              "whole burst late-joiner: IDs are bit-exact with solo");
+    }
+    std::size_t late_calls = 0U;
+    for (const auto& call : backend.prefill_calls) {
+        if (call.decode_rounds_before > 0U) {
+            ++late_calls;
+            check(call.rows <= 512U, "whole burst late-joiner: mid-decode arrival is bounded by prompt_slice_decoding");
+        }
+    }
+    check(late_calls == 4U, "whole burst late-joiner: 2048-row late arrival steps in 4 x 512-row pieces");
 }
 
 
@@ -4176,6 +4870,53 @@ void test_lane_spec_regime() {
     check(config.lane_speculation.max_live == 4U, "regime: lone-lane speculator stops above the regime");
     check(strix::serve::max_draft_for_live(config, 4U) == 3U && strix::serve::max_draft_for_live(config, 5U) == 0U &&
           strix::serve::max_draft_for_live(config, 64U) == 0U, "regime: no drafts above the regime");
+    check(strix::serve::lookup_draft_max_live() == 0U, "regime: lookup_draft_max_live defaults to 0 (conservative)");
+    check(config.device_draft_max_live == 0U, "regime: default apply_lane_spec_regime leaves device_draft_max_live 0");
+
+    // Opt-in hybrid lookup (STRIX_SERVE_LOOKUP_MAX_LIVE): paid device drafts stay capped at <= regime while
+    // free lookup drafts stay open up to lookup_draft_max_live (e.g. C=5..32 for SoT v2).
+    {
+        struct ScopedLookupEnv {
+            const char* name;
+            explicit ScopedLookupEnv(const char* n, const char* v) : name(n) { set(v); }
+            ~ScopedLookupEnv() { set(nullptr); }
+            void set(const char* v) const {
+#ifdef _WIN32
+                _putenv_s(name, v ? v : "");
+#else
+                if (v) setenv(name, v, 1);
+                else unsetenv(name);
+#endif
+            }
+        };
+        const ScopedLookupEnv env("STRIX_SERVE_LOOKUP_MAX_LIVE", "16");
+        check(strix::serve::lookup_draft_max_live() == 16U, "regime: STRIX_SERVE_LOOKUP_MAX_LIVE=16 parsed");
+
+        strix::serve::CohortConfig hybrid;
+        hybrid.context_draft = true;
+        hybrid.max_draft = 7U;
+        hybrid.max_draft_by_live = {7U, 3U};
+        hybrid.lane_speculation.max_live = 32U;
+        strix::serve::apply_lane_spec_regime(hybrid);
+        check(hybrid.lane_speculation.max_live == 4U,
+              "hybrid lookup: lone-lane speculator remains capped at regime (4)");
+        check(hybrid.device_draft_max_live == 4U,
+              "hybrid lookup: paid device drafter capped at regime (4)");
+        check(strix::serve::max_draft_for_live(hybrid, 4U) == 3U &&
+              strix::serve::max_draft_for_live(hybrid, 5U) == 3U &&
+              strix::serve::max_draft_for_live(hybrid, 16U) == 3U &&
+              strix::serve::max_draft_for_live(hybrid, 17U) == 0U,
+              "hybrid lookup: free lookup stays open for C=5..16 and stops at C=17");
+
+        strix::serve::CohortConfig no_ctx;
+        no_ctx.context_draft = false;
+        no_ctx.max_draft = 7U;
+        no_ctx.lane_speculation.max_live = 32U;
+        strix::serve::apply_lane_spec_regime(no_ctx);
+        check(no_ctx.device_draft_max_live == 0U &&
+              strix::serve::max_draft_for_live(no_ctx, 5U) == 0U,
+              "hybrid lookup: ignored when context_draft is disabled");
+    }
 }
 
 namespace {
@@ -5116,8 +5857,11 @@ int main(int argc, char** argv) {
     test_stepped_units_keep_bits();
     test_step_trace_changes_nothing();
     test_sibling_fork();
+    test_sibling_frontier_checkpoint_home();
+    test_burst_prefix_auto_non_ds41();
     test_burst_admission();
     test_grouped_burst_before_decode();
+    test_whole_burst_admission_long_prompts();
     test_rolling_prefill();
     test_rolling_prefill_deadline();
     test_rolling_prefill_defaults_and_tail();

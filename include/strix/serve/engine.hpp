@@ -143,7 +143,13 @@ struct GenerationProgress {
 
 // Internal typed family data, never populated from a public session identifier.
 // Admission must validate the concrete type before acquiring model state.
-struct GenerationContext { virtual ~GenerationContext() = default; };
+struct GenerationContext {
+    virtual ~GenerationContext() = default;
+    // True only when this context is safe to share read-only across independent
+    // SkeletonOrchestrator child jobs (planner + parallel branches) with modified prompts
+    // and cleared job.output.
+    [[nodiscard]] virtual bool skeleton_safe() const noexcept { return false; }
+};
 
 // Optional family presentation. Producers run on the SAME execution owner;
 // the shared HTTP drain consumes deltas. No family callback writes HTTP bytes.
@@ -165,6 +171,9 @@ public:
     std::function<void()> finish_tokens = {};
     // Tool delimiters are decided by the parser, even when identical bytes occur in content.
     bool tool_frames_parsed = false;
+    // True only when this presentation is driven solely by consume_tokens / finish_tokens
+    // on the final emitted token stream (safe for SkeletonOrchestrator parent tickets).
+    bool skeleton_safe = false;
     // Written by the producer before ticket completion or by finish_tokens.
     AssistantOutput parsed;
     Json receipt;
@@ -285,6 +294,13 @@ struct GenerationJob {
     ClusterLease cluster_lease{};
     // Unique per validated parallel job. Only siblings may fork this frontier.
     std::shared_ptr<const std::size_t> fork_frontier = {};
+    // Intra-request RAM-only shared prefix boundary (e.g. Skeleton-of-Thought planner/branch prompt);
+    // unlike stable_prefix, this is never persisted to cross-request disk root caches.
+    std::uint32_t ephemeral_prefix = 0;
+    // Optional ReplicaRouter block-chain hashes for this request's HTTP prompt (populated by ApiService).
+    // Carried onto cached prefix snapshots so eviction telemetry reports the exact chains to forget.
+    std::vector<std::uint64_t> prefix_route_chains = {};
+    bool prefix_route_chains_tracked = false;
 };
 
 struct TokenEmission {
@@ -382,6 +398,7 @@ public:
     bool wait_admission(std::chrono::milliseconds timeout);
     void admit();
     [[nodiscard]] std::shared_ptr<GenerationOutput> output() const { return output_; }
+    void attach_output(std::shared_ptr<GenerationOutput> output) { output_ = std::move(output); }
     [[nodiscard]] GenerationProgress progress() const;
     [[nodiscard]] GenerationStats stats() const;
     [[nodiscard]] std::string error() const;

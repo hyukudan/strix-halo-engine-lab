@@ -1,4 +1,5 @@
 #pragma once
+#include <stdexcept>
 
 // Device side of the deepseek41 prefill experts (gfx1151, wave32, v_wmma_i32_16x16x16_iu8).
 //
@@ -25,6 +26,8 @@
 
 #include <cstdint>
 #include <functional>
+#include <future>
+#include <span>
 
 namespace strix::ds41 {
 
@@ -103,6 +106,7 @@ struct PrefillGateUpView {
     std::int8_t* act_codes = nullptr;
     float* act_deltas = nullptr;
     std::int32_t* act_sums = nullptr;
+    ResidentRoutesView resident{};
 };
 void enqueue_prefill_gate_up(WeightFormat format, const PrefillGateUpView& view, void* stream);
 // FAST lever ds41-moe-relaxed-v1 (NOT bit-exact; STRIX_DS41_FAST_MOE=1, default off): IQ2_XXS gate/up and Q2_K down of the
@@ -153,6 +157,7 @@ struct PrefillDownView {
     const std::int8_t* codes = nullptr;
     const float* deltas = nullptr;
     float* out = nullptr;
+    ResidentRoutesView resident{};
 };
 void enqueue_prefill_down(WeightFormat format, const PrefillDownView& view, void* stream);
 
@@ -180,6 +185,7 @@ struct PrefillMoeWeights {
     [[nodiscard]] bool valid_source() const noexcept {
         return external_slots ? !gate && !up && !down : gate && up && down;
     }
+    ResidentRoutesView resident{};
 };
 // Per-call inputs over all T rows; chunk c covers rows [c * chunk_rows, min(T, (c + 1) * chunk_rows)).
 struct PrefillMoeInputs {
@@ -190,12 +196,15 @@ struct PrefillMoeInputs {
     const float* deltas = nullptr;          // [rows * hidden / group], group 64 for staged rot-lut, else 32
     const float* shared = nullptr;          // [rows * hidden] shared-expert output (combine only)
     const float* source_rows = nullptr;     // normalized FP32 rows for external slot producers
+    // Optional host histogram for this exact masked partition. Never used
+    // for arithmetic, only to cap grids before the device count is ready.
+    std::span<const unsigned> partition_counts{};
 };
 class PrefillMoe {
 public:
     PrefillMoe(const PrefillMoeWeights& weights, std::uint32_t top_k, std::uint32_t experts, std::uint32_t split,
                std::uint32_t chunk_rows, std::uint32_t first = 0, std::uint32_t end = 0, std::uint64_t slot_workspace = 0U,
-               bool external_only = false);
+               bool external_only = false, void* scratch = nullptr, std::uint64_t capacity = 0);
     ~PrefillMoe();
     PrefillMoe(const PrefillMoe&) = delete;
     PrefillMoe& operator=(const PrefillMoe&) = delete;
@@ -204,6 +213,23 @@ public:
     // Routes, gate/up and down of chunk c (the owned experts), then y = (shared + low) + high of its
     // rows (requires every expert) ...
     void enqueue_combine(const PrefillMoeInputs& in, std::uint32_t chunk, float* y, void* stream);
+    // A masked route list writes only its original top-k slots. Keep those
+    // products across expert partitions and reduce once with the unmasked ids.
+    void enqueue_partition(const PrefillMoeInputs& routes, const PrefillMoeInputs& original,
+                           float* slots, float* output, unsigned half, bool combine, void* stream) {
+        if (!slots || !routes.rows || routes.rows > chunk_rows_ || routes.rows != original.rows)
+            throw std::invalid_argument("ds41 prefill: invalid expert partition");
+        struct Restore {
+            float*& target;
+            float* saved;
+            ~Restore() { target = saved; }
+        } restore{raw_, raw_};
+        raw_ = slots;
+        experts_rows(routes, 0U, routes.rows, stream);
+        if (!output) return;
+        if (combine) enqueue_combine_slots(original, output, stream);
+        else half_from_slots(original, half, output, stream);
+    }
     // The slot rows of a routed pass that is not this class's own (the shared W4A4 body, STRIX_MOE_EXPERT_GEMM=w4a4): they are
     // written to raw_slots() (row * top_k + slot, `hidden` floats each, at most chunk_rows rows, unweighted); this builds the
     // routes' combine order for `in` (rows <= chunk_rows, a view of one chunk) and runs the same combine on them. Every expert.
@@ -251,6 +277,7 @@ public:
     void set_select_hist(bool hist) noexcept { select_hist_ = hist; }
     // Weights of another layer (same geometry), so one PrefillMoe and its scratch serve every layer.
     void set_weights(const PrefillMoeWeights& weights);
+    void wait_before_down(std::shared_future<void> ready) { down_ready_ = std::move(ready); }
     // Device scratch held (bytes).
     [[nodiscard]] std::uint64_t scratch_bytes() const noexcept { return scratch_bytes_; }
 
@@ -268,11 +295,13 @@ private:
     [[nodiscard]] const std::int8_t* down_codes() const noexcept { return pad_codes_ ? pad_codes_ : act_codes_; }
     [[nodiscard]] const float* down_deltas() const noexcept { return pad_deltas_ ? pad_deltas_ : act_deltas_; }
     PrefillMoeWeights w_;
+    std::shared_future<void> down_ready_;
     std::uint32_t top_k_, experts_, split_, chunk_rows_, first_, end_;
     std::uint64_t scratch_bytes_ = 0, slot_workspace_bytes_ = 0;
     double window_mean_ = 5.0;
     bool select_hist_ = true;
     bool external_only_ = false;
+    bool borrowed_ = false;
     void* memory_ = nullptr;
     PrefillExpertAssignmentsBuffers routes_{};
     std::int8_t* act_codes_ = nullptr;

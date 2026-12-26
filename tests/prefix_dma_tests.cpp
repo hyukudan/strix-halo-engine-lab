@@ -105,6 +105,7 @@ void batch_contract_class_grid_tests();
 void cohort_two_phase_tests();
 void cohort_l1_grouped_tests();
 void split_snapshot_tests();
+void rtx_import_prefix_cache_tests();
 
 void prefix_dma_tests() {
     using namespace strix;
@@ -750,6 +751,7 @@ void prefix_dma_tests() {
     named_capture_refusal_tests();
     publication_allocation_tests();
     sync_publication_allocation_tests();
+    rtx_import_prefix_cache_tests();
     terminal_completion_allocation_tests();
     split_snapshot_tests();
     batch_snapshot_tests();
@@ -2711,5 +2713,222 @@ void sync_publication_allocation_tests() {
         require(published ? refusal.empty() : refusal=="prefix-capture-allocation-failed",
             "sync publication: the checkpoint is published or refused by name (prefix-capture-allocation-failed)");
     }
+    queued=false;
+}
+
+void rtx_import_prefix_cache_tests() {
+    using namespace strix;
+    using namespace strix::decode_cli;
+    queued=freed_pending=allocation_failure=false;calls=0;drain_error=copy_error=hipSuccess;copies_before_failure=UINT_MAX;
+    snapshot_shim=true;
+    const auto alloc=[](std::uint64_t bytes) {
+        return PrefixCacheBuffer{std::shared_ptr<std::byte>(new std::byte[bytes?bytes:1]{},[](std::byte* p){delete[] p;}),bytes};
+    };
+    const auto id=sha256_bytes(std::as_bytes(std::span("rtx-import-cache",16)));
+    SerialSessionStateLayout layout;layout.layout_identity=77;layout.context_tokens=16;
+    SessionStateMemoryBinding memory;memory.layout_identity=77;
+    std::array<std::byte,16*8> row_dev{};
+    std::array<std::byte,32> fixed_dev{};
+    const auto make_facts=[] {
+        RtxStateImportFacts f;
+        f.valid_union=PersistentState::none;
+        return f;
+    };
+    const auto make_fresh=[] {
+        SerialSessionContext s;
+        s.state_layout_identity=77;s.execution_identity=11;s.runtime_compatibility_identity=22;
+        return s;
+    };
+    const auto stage_import=[&](RtxStateImportRegistry& reg,const std::vector<std::uint32_t>& prefix,
+                                std::uint8_t row_fill,std::uint8_t fixed_fill,
+                                RtxStateProducer producer={101,202,303}) {
+        const auto layout_ptr=reg.layout();
+        RtxStateBeginRequest req;
+        req.tokens=prefix;req.position=prefix.size();
+        req.producer=producer;
+        req.layout_identity=layout_ptr->layout_identity;
+        const auto iid=reg.begin(req);
+        const auto staging=reg.find(iid);
+        std::vector<std::byte> rows_data(prefix.size()*8U,std::byte{row_fill});
+        std::vector<std::byte> fixed_data(32U,std::byte{fixed_fill});
+        RtxStateSegment segs[2]{staging->rows_segment(0,0,rows_data),staging->fixed_segment(0,0,fixed_data)};
+        std::vector<std::byte> wire(rows_data);wire.insert(wire.end(),fixed_data.begin(),fixed_data.end());
+        RtxStateChunkRecord rec;rec.seq=0;rec.digest=rtx_chunk_digest(wire);rec.wire_bytes=wire.size();
+        staging->write_chunk(segs,rec);
+        std::array<ModelContentIdentity,1> digests{rec.digest};
+        reg.commit(iid,{1U,rows_data.size()+fixed_data.size(),rtx_manifest_digest(digests),false});
+    };
+
+    // 1) Turn 1 restores an eligible block-aligned RTX import AND inserts it into PrefixStateCache;
+    //    Turn 2 hits PrefixStateCache directly without re-importing, and a pure-HIP session never sees it.
+    {
+        auto store=std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{64U<<10U,{},0},alloc);
+        auto registry=std::make_shared<RtxStateImportRegistry>(alloc,2,0);
+        HipPrefixStateCacheSession cache(store,id,4,4,ModelContract{},layout,memory);
+        cache.add_rows(reinterpret_cast<std::uintptr_t>(row_dev.data()),8,0,"kv.L0");
+        cache.add_fixed_device(reinterpret_cast<std::uintptr_t>(fixed_dev.data()),32,"recurrent_matrix");
+        cache.set_rtx_facts(make_facts());
+        const auto fresh=make_fresh();
+        cache.enable_rtx_import(registry,fresh,true);
+        std::uint64_t hooked_pos=0;
+        cache.set_restore_hook([&](std::uint64_t p){hooked_pos=p;});
+
+        const std::vector<std::uint32_t> turn1{10,11,12,13,14,15,16,17,99};
+        const std::vector<std::uint32_t> prefix(turn1.begin(),turn1.begin()+8); // aligned to block_rows=4
+        stage_import(*registry,prefix,0x5a,0xa5);
+        require(registry->parked_prefix_length(turn1)==8U,"parked_prefix_length peeks without consuming");
+
+        SerialSessionContext s1=fresh;
+        row_dev.fill(std::byte{0});fixed_dev.fill(std::byte{0});
+        const auto p1=cache.begin_request(s1,turn1);
+        require(p1==8U && hooked_pos==8U,"turn 1 restored imported position 8");
+        require(cache.request().rtx_import && cache.request().rtx_cached && !cache.request().rtx_cache_hit,
+            "turn 1 committed imported state into HipPrefixStateCache");
+        require(cache.request().captured_checkpoints==1U && store->counters().inserted==1U,
+            "turn 1 recorded cached checkpoint in store");
+        require(row_dev[0]==std::byte{0x5a} && row_dev[63]==std::byte{0x5a} && fixed_dev[0]==std::byte{0xa5},
+            "turn 1 copied imported bytes to device");
+        require(cache.rtx_cached_prefix_tokens(turn1)==8U,"thread-safe probe sees cached RTX prefix");
+        require(registry->parked_prefix_length(turn1)==0U,"one-shot import was consumed");
+
+        // Turn 2: extended prompt with no new RTX import parked -> hits PrefixStateCache!
+        const std::vector<std::uint32_t> turn2{10,11,12,13,14,15,16,17,99,100,101};
+        SerialSessionContext s2=fresh;
+        row_dev.fill(std::byte{0});fixed_dev.fill(std::byte{0});hooked_pos=0;
+        const auto p2=cache.begin_request(s2,turn2);
+        require(p2==8U && hooked_pos==8U,"turn 2 restored position 8 from HipPrefixStateCache");
+        require(cache.request().rtx_import && cache.request().rtx_cache_hit,
+            "turn 2 reported rtx_cache_hit without re-importing");
+        require(row_dev[0]==std::byte{0x5a} && row_dev[63]==std::byte{0x5a} && fixed_dev[0]==std::byte{0xa5},
+            "turn 2 restored identical bytes from PrefixStateCache");
+
+        // Isolation: a pure-HIP session without rtx_registry_ on the SAME store must NOT see the foreign entry.
+        HipPrefixStateCacheSession pure_hip(store,id,4,4,ModelContract{},layout,memory);
+        pure_hip.add_rows(reinterpret_cast<std::uintptr_t>(row_dev.data()),8,0,"kv.L0");
+        pure_hip.add_fixed_device(reinterpret_cast<std::uintptr_t>(fixed_dev.data()),32,"recurrent_matrix");
+        SerialSessionContext s3=fresh;
+        require(pure_hip.begin_request(s3,turn2)==0U,"pure HIP session never matches foreign RTX cache identity");
+    }
+
+    // 2) Eligibility guards: non-block-aligned position, retain=false (no_store), and tiny budget never fail Turn 1.
+    {
+        auto store=std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{64U<<10U,{},0},alloc);
+        auto registry=std::make_shared<RtxStateImportRegistry>(alloc,2,0);
+        HipPrefixStateCacheSession cache(store,id,4,4,ModelContract{},layout,memory);
+        cache.add_rows(reinterpret_cast<std::uintptr_t>(row_dev.data()),8,0,"kv.L0");
+        cache.add_fixed_device(reinterpret_cast<std::uintptr_t>(fixed_dev.data()),32,"recurrent_matrix");
+        cache.set_rtx_facts(make_facts());
+        const auto fresh=make_fresh();
+        cache.enable_rtx_import(registry,fresh,true);
+
+        // Unaligned position 5 (% 4 != 0): restores cleanly, not inserted into cache.
+        const std::vector<std::uint32_t> unaligned{1,2,3,4,5,6};
+        stage_import(*registry,{1,2,3,4,5},0x11,0x22);
+        SerialSessionContext s_un=fresh;
+        require(cache.begin_request(s_un,unaligned)==5U && !cache.request().rtx_cached && store->counters().inserted==0U,
+            "unaligned import restores without caching");
+
+        // no_store (retain=false): restores cleanly, not inserted into cache.
+        const std::vector<std::uint32_t> aligned{1,2,3,4,5};
+        stage_import(*registry,{1,2,3,4},0x33,0x44);
+        cache.set_retention(false);
+        SerialSessionContext s_ns=fresh;
+        require(cache.begin_request(s_ns,aligned)==4U && !cache.request().rtx_cached && store->counters().inserted==0U,
+            "no_store import restores without caching");
+    }
+    {
+        // Tiny budget (16 bytes): reserve fails cleanly, Turn 1 still restores without throwing.
+        auto tiny=std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{16U,{},0},alloc);
+        auto registry=std::make_shared<RtxStateImportRegistry>(alloc,2,0);
+        HipPrefixStateCacheSession cache(tiny,id,4,4,ModelContract{},layout,memory);
+        cache.add_rows(reinterpret_cast<std::uintptr_t>(row_dev.data()),8,0,"kv.L0");
+        cache.add_fixed_device(reinterpret_cast<std::uintptr_t>(fixed_dev.data()),32,"recurrent_matrix");
+        cache.set_rtx_facts(make_facts());
+        const auto fresh=make_fresh();
+        cache.enable_rtx_import(registry,fresh,true);
+        const std::vector<std::uint32_t> tiny_prompt{1,2,3,4,5};
+        stage_import(*registry,{1,2,3,4},0x77,0x88);
+        SerialSessionContext s_tiny=fresh;
+        require(cache.begin_request(s_tiny,tiny_prompt)==4U && cache.request().rtx_import && !cache.request().rtx_cached,
+            "budget-full import restores cleanly without throwing");
+    }
+
+    // 3) Producer isolation (P1-4): [0,2T) from Producer A then [0,4T) from Producer B must NEVER
+    //    mix A's [0,2T) segments with B's [2T,4T) segments/fixed state. Same producer DOES reuse segments.
+    {
+        auto store=std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{256U<<10U,{},0},alloc);
+        auto registry=std::make_shared<RtxStateImportRegistry>(alloc,2,0,4);
+        std::array<std::byte,128> row16{}; // 16 rows * 8 bytes
+        std::array<std::byte,32> fixed16{};
+        SerialSessionStateLayout layout16;layout16.layout_identity=77;layout16.context_tokens=32;
+        SessionStateMemoryBinding mem16;mem16.layout_identity=77;
+        HipPrefixStateCacheSession cache(store,id,4,4,ModelContract{},layout16,mem16);
+        cache.add_rows(reinterpret_cast<std::uintptr_t>(row16.data()),8,0,"kv.L0");
+        cache.add_fixed_device(reinterpret_cast<std::uintptr_t>(fixed16.data()),32,"recurrent_matrix");
+        cache.set_rtx_facts(make_facts());
+        const auto fresh=make_fresh();
+        cache.enable_rtx_import(registry,fresh,true);
+
+        const std::vector<std::uint32_t> prompt_long{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,99};
+        const std::vector<std::uint32_t> prefix_2t(prompt_long.begin(),prompt_long.begin()+8);
+        const std::vector<std::uint32_t> prefix_4t(prompt_long.begin(),prompt_long.begin()+16);
+        const RtxStateProducer prod_a{101,202,303};
+        const RtxStateProducer prod_b{999,202,303}; // differs in numerical identity
+
+        // Import [0,2T) from Producer A (0x11 / 0x22).
+        stage_import(*registry,prefix_2t,0x11,0x22,prod_a);
+        SerialSessionContext sa=fresh;
+        row16.fill(std::byte{0});fixed16.fill(std::byte{0});
+        require(cache.begin_request(sa,prompt_long)==8U && cache.request().rtx_cached,
+            "producer A [0,2T) imported and cached");
+
+        // Import [0,4T) from Producer B (0x77 / 0x88): must NOT reuse Producer A's [0,2T) segments!
+        stage_import(*registry,prefix_4t,0x77,0x88,prod_b);
+        SerialSessionContext sb=fresh;
+        row16.fill(std::byte{0});fixed16.fill(std::byte{0});
+        require(cache.begin_request(sb,prompt_long)==16U && cache.request().rtx_cached,
+            "producer B [0,4T) imported and cached");
+        require(cache.request().captured_segment_bytes==16U*8U,
+            "producer B captured all 4 segments without reusing producer A's segments");
+
+        // Turn 2: restore from cache -> must get pure Producer B state (all 16 rows == 0x77, fixed == 0x88)!
+        SerialSessionContext s_hit=fresh;
+        row16.fill(std::byte{0});fixed16.fill(std::byte{0});
+        require(cache.begin_request(s_hit,prompt_long)==16U && cache.request().rtx_cache_hit,
+            "turn 2 hits producer B [0,4T) checkpoint");
+        require(row16[0]==std::byte{0x77} && row16[63]==std::byte{0x77} && row16[64]==std::byte{0x77} &&
+                row16[127]==std::byte{0x77} && fixed16[0]==std::byte{0x88},
+            "cached state has pure producer B rows (no hybrid from producer A)");
+        require(s_hit.arithmetic_lineage.intervals.size()==1U &&
+                s_hit.arithmetic_lineage.intervals[0].numerical_plan_identity==999U,
+            "cached lineage matches producer B");
+
+        // Same producer A importing [0,4T) DOES reuse its own [0,2T) segments (only 2 new blocks captured).
+        stage_import(*registry,prefix_4t,0x11,0x22,prod_a);
+        SerialSessionContext sa2=fresh;
+        require(cache.begin_request(sa2,prompt_long)==16U && cache.request().rtx_cached,
+            "producer A [0,4T) imported and cached");
+        require(cache.request().captured_segment_bytes==8U*8U,
+            "same producer reuses its own [0,2T) segments and captures only [2T,4T)");
+
+        // 4) Thread-safe rtx_cached_prefix_tokens (P2 data race): concurrent set_request_prefill on engine thread
+        //    must not race with rtx_cached_prefix_tokens on HTTP threads.
+        std::atomic<bool> done{false};
+        RequestPrefillPolicy policy;
+        policy.option_mask=1U;
+        std::thread writer([&] {
+            for (int i=0; i<2000; ++i) {
+                cache.set_request_prefill((i & 1) ? &policy : nullptr);
+            }
+            cache.set_request_prefill(nullptr);
+            done.store(true,std::memory_order_release);
+        });
+        while (!done.load(std::memory_order_acquire)) {
+            require(cache.rtx_cached_prefix_tokens(prompt_long)==16U,
+                "concurrent rtx_cached_prefix_tokens stays race-free and exact");
+        }
+        writer.join();
+    }
+    snapshot_shim=false;
     queued=false;
 }

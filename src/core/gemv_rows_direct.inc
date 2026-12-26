@@ -9,6 +9,8 @@
 //              GEMV_ROWS_INPUT_ROW(row)                 optional mapping for unused activation rows
 //              GEMV_ROWS_CHUNK                           the type that decodes 16 weights, with at(e)
 //              GEMV_ROWS_LOAD_CHUNK(row, start)          a GEMV_ROWS_CHUNK of that row at column `start`
+//                                                        (callers may bind Streaming=true on read-once weight sweeps
+//                                                        via __builtin_nontemporal_load to protect the 32 MiB MALL)
 //              GEMV_ROWS_LANE_SUM(partial)               the family's lane sum
 //              GEMV_ROWS_STORE(row, output, sum0, sum1)  the family's epilogue (every lane; it stores once
 //                                                        and only when output < outputs)

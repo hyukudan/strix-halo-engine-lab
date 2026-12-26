@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/device/eager_code_load.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/prefill_identity.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include <fstream>
@@ -52,7 +53,7 @@ inline std::string http_exact_prefill_fields(Get get, bool baseline, bool gsq) {
     return out.str();
 }
 inline std::string http_exact_prefill_fields() {
-    return http_exact_prefill_fields([](const char* name) { return std::getenv(name); }, qpf2k::baseline, qpf2k::gsq_model);
+    return http_exact_prefill_fields([](const char* name) { return strix::envcfg::lookup_unrecorded(name); }, qpf2k::baseline, qpf2k::gsq_model);
 }
 
 inline std::string_view prefill_trim(std::string_view value) {

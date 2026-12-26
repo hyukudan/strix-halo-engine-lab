@@ -1,6 +1,7 @@
 #include "strix/spec/block/block_drafter.hpp"
 
 #include "strix/env_flags.hpp"
+#include "strix/spec/lookup/suffix_tail.hpp"
 #include "strix/spec/selector/arm_selector.hpp"
 #include "strix/spec/draft/draft_depth.hpp"
 #include "strix/spec/draft/fixed_depth.hpp"
@@ -55,6 +56,23 @@ BlockDrafter::BlockDrafter(BlockConfig config, ChainDrafter* chain)
 
 double BlockDrafter::now_ms() const { return config_.clock_ms(); }
 
+void BlockDrafter::commit(std::span<const std::uint32_t> tokens, const SamPromptPtr& shared_prompt) {
+    if (proposer_) proposer_->commit(tokens, shared_prompt);
+    if (!config_.suffix_tail.enabled || tokens.empty()) return;
+    if (!suffix_sam_) {
+        const SamLimits limits{};
+        SamPromptPtr prefix = shared_prompt;
+        auto reused = sam_prefix_size(prefix, tokens, limits.prompt_states);
+        if (!reused) {
+            prefix = make_sam_prompt(tokens, limits.prompt_states);
+            reused = tokens.size();
+        }
+        suffix_sam_.emplace(std::move(prefix), limits.generation_states);
+        tokens = tokens.subspan(reused);
+    }
+    if (!tokens.empty()) suffix_sam_->commit(tokens);
+}
+
 void BlockDrafter::set_row_rule(const RowRule& rule) {
     if (sampled_ != rule.sampled()) {
         arbiter_.reset_observations();  // keeps the verify seed table: the observations are what the rule owns
@@ -91,15 +109,20 @@ void BlockDrafter::set_row_rule(const RowRule& rule) {
 double BlockDrafter::chain_ms(std::uint32_t steps) const {
     steps = std::clamp<std::uint32_t>(steps, 1, chain_steps_cap);
     if (steps <= config_.fixed_chain_ms.size()) return config_.fixed_chain_ms[steps - 1U];
-    if (config_.fixed_costs && !chain_seeded_)
+    const bool frozen_chain =
+        config_.fixed_costs && (!config_.learn_chain_costs || config_.frozen_prices || !config_.fixed_chain_ms.empty());
+    if (frozen_chain && !chain_seeded_)
         return config_.chain_seed_flush_ms + config_.chain_seed_step_ms * double(steps - 1);
     if (chain_w_[steps] > 0.0) return chain_ms_[steps];
+    // Parallel block drafters have flush >> step (flat block cost + tiny per-slot chain cost); extrapolate additively
+    // from the first measured depth rather than scaling proportionally like a serial MTP chain.
+    const bool additive = step_learned_ || config_.chain_seed_flush_ms > config_.chain_seed_step_ms;
     for (std::uint32_t j = steps - 1; j >= 1; --j)
-        if (chain_w_[j] > 0.0)  // no measured slope yet: proportional to the nearest measured depth
-            return step_learned_ ? chain_ms_[j] + step_ms_ * double(steps - j) : chain_ms_[j] * double(steps) / double(j);
+        if (chain_w_[j] > 0.0)
+            return additive ? chain_ms_[j] + step_ms_ * double(steps - j) : chain_ms_[j] * double(steps) / double(j);
     for (std::uint32_t j = steps + 1; j <= chain_steps_cap; ++j)
         if (chain_w_[j] > 0.0)
-            return step_learned_ ? std::max(step_ms_, chain_ms_[j] - step_ms_ * double(j - steps)) : chain_ms_[j] * double(steps) / double(j);
+            return additive ? std::max(step_ms_, chain_ms_[j] - step_ms_ * double(j - steps)) : chain_ms_[j] * double(steps) / double(j);
     return config_.chain_seed_flush_ms + step_ms_ * double(steps - 1);
 }
 
@@ -108,7 +131,11 @@ void BlockDrafter::learn_chain_ms(std::uint32_t steps, double ms) {
     if (!(ms > 0.0) || !std::isfinite(ms)) return;
     const bool warm = wall_n_[steps]++ > 0U;
     if (warm) warm_sum_[steps] += ms;
-    if (!config_.fixed_costs && (warm || !arbiter_.config().regime_acceptance)) fold_chain_ms(steps, ms);
+    const bool learn_chain = !config_.fixed_costs ||
+        (config_.learn_chain_costs && !config_.frozen_prices && config_.fixed_chain_ms.empty());
+    const bool skip_cold = arbiter_.config().regime_acceptance ||
+                           ((config_.fixed_costs || config_.parallel_chain) && config_.learn_chain_costs);
+    if (learn_chain && (warm || !skip_cold)) fold_chain_ms(steps, ms);
 }
 
 void BlockDrafter::seed_chain_ms(std::uint32_t steps, double ms) {
@@ -133,7 +160,7 @@ void BlockDrafter::fold_chain_ms(std::uint32_t steps, double ms) {
         else if (hi <= chain_steps_cap && chain_w_[hi] > 0.0) o = hi;
         if (o) {
             const double s = (ms - chain_ms_[o]) / (double(steps) - double(o));
-            if (s > 0.01 || arbiter_.config().regime_acceptance) {
+            if (s > 0.01 || arbiter_.config().regime_acceptance || config_.learn_chain_costs) {
                 const double slope = std::max(s, 0.0);
                 step_ms_ = step_learned_ ? 0.5 * step_ms_ + 0.5 * slope : slope;
                 step_learned_ = true;
@@ -212,14 +239,16 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft
             return plan;
         }
         b.drafts.assign(proposal_.tokens.begin(), proposal_.tokens.begin() + std::ptrdiff_t(d.k));
-        // Hybrid: the copy proposal ended below the window; extend it with the chain when that pays.
+        // Hybrid: the copy proposal ended (or was truncated by the Arbiter) below the window;
+        // extend it with the chain when that pays.
         const std::uint32_t n = d.k;
         const auto limit = draft_depth_for_lanes(config_.arbiter.max_draft_by_live, params.live_lanes,
                                                  params.remaining - 1U);
         const std::uint32_t by_block = config_.max_block - 1 > n ? config_.max_block - 1 - n : 0U;
-        const std::uint32_t room = std::min({config_.chain_max_k, by_block, limit > n ? limit - n : 0U,
+        const std::uint32_t ext_cap = use_chain ? chain_->max_extension(n, config_.chain_max_k) : 0U;
+        const std::uint32_t room = std::min({ext_cap, by_block, limit > n ? limit - n : 0U,
                                              max_rows - 1 > n ? max_rows - 1 - n : 0U});
-        if (config_.hybrid && use_chain && n == proposal_.tokens.size() && room > 0) {
+        if (config_.hybrid && use_chain && room > 0) {
             double full = 1.0;
             for (std::uint32_t j = 1; j <= n; ++j) full *= arbiter_.survival(Source::lookup, b.bucket, j);
             const double base = d.expected_tokens / std::max(d.expected_ms, 1e-9);
@@ -231,7 +260,8 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft
                 const double s = arbiter_.survival(Source::model, 0, m);
                 surv *= (e[0] + 2.0 * s) / (e[0] + e[1] + 2.0);
                 gain += full * surv;
-                const double ms = d.expected_ms + (arbiter_.verify_ms(n + m + 1, params.context) - v0) + chain_ms(n + m);
+                const double ms = d.expected_ms + (arbiter_.verify_ms(n + m + 1, params.context) - v0) +
+                                  chain_ms(config_.parallel_chain ? m : n + m);
                 const double score = (d.expected_tokens + gain) / std::max(ms, 1e-9);
                 if (score > best) {
                     best = score;
@@ -242,12 +272,64 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft
         }
     } else {
         plan.chain_depth = d.k;
+        // Causal hybrid (copy prefix + model continuation): even when a short copy match cannot
+        // beat a full-depth model block alone, placing the proven copy prefix in block[1..n] and
+        // drafting m novel tokens after it can beat the pure-model block.
+        const auto& lk = arbiter_.last_arms()[std::size_t(Source::lookup)];
+        if (config_.hybrid && use_chain && !sam && fixed == 0U && !proposal_.tokens.empty() &&
+            arbiter_.last_arm_scores()[std::size_t(Source::lookup)] > 0.0 && lk.k > 0U &&
+            lk.k <= proposal_.tokens.size()) {
+            const std::uint32_t n = lk.k;
+            const auto limit = draft_depth_for_lanes(config_.arbiter.max_draft_by_live, params.live_lanes,
+                                                     params.remaining - 1U);
+            const std::uint32_t by_block = config_.max_block - 1U > n ? config_.max_block - 1U - n : 0U;
+            const std::uint32_t ext_cap = chain_->max_extension(n, config_.chain_max_k);
+            const std::uint32_t room = std::min({ext_cap, by_block, limit > n ? limit - n : 0U,
+                                                 max_rows - 1U > n ? max_rows - 1U - n : 0U});
+            if (room > 0U) {
+                const std::uint32_t bucket = std::min(proposal_.bucket(), lookup_buckets - 1U);
+                double copy_e = 1.0, full = 1.0;
+                for (std::uint32_t j = 1U; j <= n; ++j) {
+                    full *= arbiter_.survival(Source::lookup, bucket, j);
+                    copy_e += full;
+                }
+                const double base = d.expected_tokens / std::max(d.expected_ms, 1e-9);
+                double best = base * config_.hybrid_switch_in, surv = 1.0, gain = 0.0;
+                std::uint32_t pick = 0U;
+                for (std::uint32_t m = 1U; m <= room; ++m) {
+                    const auto& e = ext_[m - 1U];
+                    const double s = arbiter_.survival(Source::model, 0U, m);
+                    surv *= (e[0] + 2.0 * s) / (e[0] + e[1] + 2.0);
+                    gain += full * surv;
+                    const double ms = arbiter_.verify_ms(n + m + 1U, params.context) +
+                                      arbiter_.lookup_ms(n) + chain_ms(config_.parallel_chain ? m : n + m);
+                    const double score = (copy_e + gain) / std::max(ms, 1e-9);
+                    if (score > best) {
+                        best = score;
+                        pick = m;
+                    }
+                }
+                if (pick > 0U) {
+                    b.source = Source::lookup;
+                    b.copy = n;
+                    b.bucket = bucket;
+                    b.drafts.assign(proposal_.tokens.begin(), proposal_.tokens.begin() + std::ptrdiff_t(n));
+                    plan.chain_depth = pick;
+                }
+            }
+        }
     }
     return plan;
 }
 
 ChainDrafter& BlockDrafter::prepare_chain(const Plan& plan, const StepParams& params) {
-    if (!config_.fixed_model_depth) chain_->price_verify(arbiter_, params.context, chain_ms(plan.chain_depth));
+    if (!config_.fixed_model_depth) {
+        const double serial = 1.0 / std::max(arbiter_.verify_ms(1U, params.context), 1e-9);
+        ChainPrice price{chain_ms(plan.chain_depth), std::max(serial, run_ms_ > 0.0 ? run_tok_ / run_ms_ : 0.0)};
+        for (std::uint32_t j = 1; j <= plan.block.copy; ++j)
+            price.prefix_survival *= arbiter_.survival(Source::lookup, plan.block.bucket, j);
+        chain_->price_verify(arbiter_, params.context, price);
+    }
     return *chain_;
 }
 
@@ -262,11 +344,46 @@ Block BlockDrafter::complete(Plan&& plan, const StepParams& params, bool trim_st
     auto& b = plan.block;
     if (plan.chain_depth != 0U) {
         b.draft_ms = plan.chain_wall_ms;
-        learn_chain_ms(b.copy + plan.chain_depth, b.draft_ms);
+        learn_chain_ms(config_.parallel_chain ? plan.chain_depth : b.copy + plan.chain_depth, b.draft_ms);
         b.ext = static_cast<std::uint32_t>(std::min<std::size_t>(plan.chain_depth, plan.chain_ids.size()));
         b.drafts.insert(b.drafts.end(), plan.chain_ids.begin(), plan.chain_ids.begin() + b.ext);
+        b.model_trimmed = config_.parallel_chain && b.ext < plan.chain_depth;
         if (b.drafts.empty()) b.source = Source::serial;
         else take_runner_ups(b, b.copy, b.ext);
+    }
+    // Post-chain O(1) incremental DualSam suffix-tail extension (skipped when pre-launched: trim_stop == false).
+    // RowRule uses coupled target draws for all sampled rows, including deterministic copies.
+    if (config_.suffix_tail.enabled && suffix_sam_ && trim_stop && b.ext != 0U && !b.drafts.empty()) {
+        const auto lane_cap = 1U + draft_depth_for_lanes(
+            config_.arbiter.max_draft_by_live, params.live_lanes,
+            params.remaining > 0U ? params.remaining - 1U : 0U);
+        const auto max_rows = std::min({params.max_rows, params.remaining, config_.max_block,
+                                        config_.arbiter.windows.back(), kSamMaxDraft, lane_cap});
+        if (b.drafts.size() + 1U < max_rows) {
+            std::array<double, kSamMaxDraft + 1U> costs{};
+            for (std::uint32_t r = 1U; r <= max_rows; ++r)
+                costs[r] = b.draft_ms + arbiter_.verify_ms(r, params.context);
+            double surv = 1.0, exp_tok = 1.0;
+            for (std::uint32_t d = 1U; d <= b.drafts.size(); ++d) {
+                surv *= std::clamp(survival(b, d), 0.0, 1.0);
+                exp_tok += surv;
+            }
+            if (surv > 0.0) {
+                SuffixTailPolicy policy{std::span<const double>(costs.data(), std::size_t{max_rows} + 1U)};
+                policy.survival = surv;
+                policy.expected = std::max(1.0, exp_tok);
+                policy.prior = config_.suffix_tail.prior;
+                policy.max_total_rows = max_rows;
+                policy.min_match = config_.suffix_tail.min_match;
+                policy.wide_match = config_.suffix_tail.wide_match;
+                const auto added = append_suffix_tail(*suffix_sam_, b.drafts, policy);
+                if (added != 0U) {
+                    b.suffix_tail = added;
+                    if (!b.alts.empty()) b.alts.resize(b.drafts.size(), kNoToken);
+                    if (!b.alt_gap.empty()) b.alt_gap.resize(b.drafts.size(), -1.0f);
+                }
+            }
+        }
     }
     // If this linear proposal reaches a stop token, the target either
     // diverges earlier or stops at that token. It needs the row that selects
@@ -279,7 +396,8 @@ Block BlockDrafter::complete(Plan&& plan, const StepParams& params, bool trim_st
         if (stop != b.drafts.end()) {
             b.drafts.resize(kept);
             b.copy = std::min(b.copy, kept);
-            b.ext = kept - b.copy;
+            b.ext = std::min(b.ext, kept - b.copy);
+            b.suffix_tail = kept - b.copy - b.ext;
         }
     }
     if (b.source != Source::serial) place_siblings(b, params);
@@ -487,13 +605,14 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
     Outcome o;
     o.source = b.source;
     o.bucket = b.bucket;
-    o.proposed = b.source == Source::lookup ? b.copy : std::uint32_t(b.drafts.size());
+    o.proposed = b.source == Source::lookup ? b.copy : static_cast<std::uint32_t>(b.drafts.size()) - b.suffix_tail;
     o.accepted = std::min(accepted, o.proposed);
     // The verifier can emit a matching stop token without committing its row.
     // It is not a rejected proposal for acceptance calibration.
     const bool censored = accepted < b.drafts.size() && accepted < emitted.size() &&
                           b.drafts[accepted] == emitted[accepted];
-    o.prefix_censored = censored && accepted < o.proposed;
+    o.prefix_censored = (censored && accepted < o.proposed) ||
+                        (b.model_trimmed && accepted >= b.copy + b.ext);
     if (config_.proposer.dual_sam.enabled())
         proposer_->observe_sam(censored ? o.accepted : b.copy, std::min(o.accepted, b.copy));
     o.rows = b.rows();
@@ -562,6 +681,10 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
     if (config_.adaptive_draft.enabled())
         adaptive_acceptance_.observe(static_cast<std::uint32_t>(b.drafts.size()), accepted);
     arbiter_.observe(oa, emitted);
+    // Keep tree surcharges and identifiable long-context KV costs out of the base curve.
+    if (fit_verify_ && !b.siblings && verify_ms > 0.0 && std::isfinite(verify_ms) &&
+        !arbiter_.kv_identified(context))
+        fit_verify_(arbiter_, b.rows(), verify_ms);
     stats_.cost_fit = arbiter_.cost_fit();  // printed in strix-spec-stats (context cost mode and coefficients)
     stats_.has_cost_fit = true;
     commit(emitted);
@@ -696,7 +819,8 @@ StepRecord BlockSpeculator::settle(const Offer& offer, Block&& block, std::span<
     if (greedy.size() < block.rows()) {
         block.drafts.resize(greedy.size() - 1U);
         block.copy = std::min(block.copy, static_cast<std::uint32_t>(block.drafts.size()));
-        block.ext = static_cast<std::uint32_t>(block.drafts.size()) - block.copy;
+        block.ext = std::min(block.ext, static_cast<std::uint32_t>(block.drafts.size()) - block.copy);
+        block.suffix_tail = static_cast<std::uint32_t>(block.drafts.size()) - block.copy - block.ext;
         if (block.drafts.empty()) block.source = Source::serial;
     }
     const auto emitted = greedy.first(keep);

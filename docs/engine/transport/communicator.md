@@ -1,8 +1,8 @@
 # Two-rank communicator
 
-Status: first layer of the distributed runtime. `include/strix/dist/communicator.hpp`, `src/dist_communicator.cpp`
-(library `strix_dist`), the probe `strix-dist-tcp-probe` and the two-rank fixtures in
-`tests/hip_ds41_formats_tests.hip`.
+Status: first layer of the distributed runtime. `include/strix/dist/communicator.hpp`, portable host
+transport in `src/dist_host_transport.cpp` (library `strix_dist_host`, linked by `strix_dist`),
+the probe `strix-dist-tcp-probe` and the two-rank fixtures in `tests/hip_ds41_formats_tests.hip`.
 
 ## Pieces
 
@@ -317,13 +317,15 @@ need separate two-rank device qualification before making a latency or model-ide
 | `STRIX_DIST_GPU_SPREAD_CABLES` | 0 | `1` spreads the ring order across controllers and cables before applying the stream limit. |
 | `STRIX_DIST_GPU_CABLE_SHARES` | 0 | `1` divides each cable's weight among its active rings. Enables weighting unless explicitly disabled. |
 | `STRIX_DIST_GPU_SCATTER_FENCE` | `release` | Wave-level release fences in the scatter kernel. `seq_cst`: the block-level fence. |
-| `STRIX_DIST_GPU_FUSED_PAIR` | 0 | Direct replay (graph) only. `1` records a pair with no work between its scatter and gather, disjoint source and destination, and a grid of at most the device's compute-unit count as one launch instead of two (`gpu_direct_pair_plan.hpp`). Same words, checksums, headers and failure codes: an EXACT schedule change. Local to the rank; the wire is unchanged. |
+| `STRIX_DIST_GPU_FUSED_PAIR` | 1 | Direct replay (graph) only. Records a pair with no work between its scatter and gather, disjoint source and destination, and a grid of at most the device's co-resident workgroup capacity as one launch instead of two (`gpu_direct_pair_plan.hpp`). Same words, checksums, headers and failure codes: an EXACT schedule change. Local to the rank; the wire is unchanged. `0`: two launches. |
+| `STRIX_DIST_GPU_BATCH_STEP` | 1 | Coalesces sequential per-link `RETIRE`, `PREPARE_SLOT`, and `SUBMIT` operations into one `SGU_IOC_STEP` syscall when the kernel driver advertises `SGU_CAP_BATCH_STEP`; transparently falls back to individual ioctls otherwise. Local to the rank; wire bytes, sequences and headers are unchanged. `0`: force individual ioctls. |
+| `STRIX_DIST_COLLECTIVE_TOPOLOGY` | `auto` | Collective routing for `world >= 3` (`BasicPeerSet` / `all_gather_auto`): `auto` uses full mesh when all direct links exist or bidirectional 1D ring when only ring-neighbor links `(rank +/- 1) mod world` exist; `ring` forces 1D ring routing; `mesh` forces full-mesh routing (rollback). Exact bitwise gather and rank-ordered reduction. |
 | `STRIX_DIST_GPU_EVENT_WITNESS` | 1 | Required for cached TX under both scatter forms. Explicit `0` is refused. |
 | `STRIX_DIST_LOCKSTEP_CHANNEL_BYTES` | 0 | Lockstep only. Positive values route payloads up to and including the byte limit through Channel. Both peers must have host streams and Direct rings. |
 | `STRIX_DIST_GPU_GAP_PREPOST` | 0 | With preposting enabled, `1` prepares the next RX while the current producer runs. Both ranks agree before use. |
 | `STRIX_DIST_GPU_SPIN_US` | 300 | Idle spin budget in microseconds for the Direct progress worker. |
 | `STRIX_DIST_GPU_RX_LEAD_US` | 0 | Diagnostic delay between posting RX and waiting for the producer. |
-| `STRIX_DIST_GPU_TIMING` | 0 | Record scatter and gather times using system-release events. |
+| `STRIX_DIST_GPU_TIMING` | 0 | Record scatter, exposed wait, and gather times using system-release events. |
 | `STRIX_DIST_GPU_AWAKE_CPUS` | unset | Optional comma-separated CPUs to keep awake during active exchanges. |
 | `STRIX_DIST_USB4_READ_CPUS`, `STRIX_DIST_USB4_WRITE_CPUS` | unset | Optional CPU lists with one entry per host stream. Invalid lists and failed affinity requests stop setup. |
 | `STRIX_XPORT_SMALL_SPIN` | unset | `auto` enables small-message spinning for a nonzero eager size. Explicit `0` and `1` select the policy directly. |

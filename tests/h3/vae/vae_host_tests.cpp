@@ -201,6 +201,23 @@ void test_metrics() {
           "metrics: NaN or length mismatch can never pass a threshold");
 }
 
+void test_json_io() {
+    const Json j = Json::parse(R"({"null_v":null,"flag":true,"count":42.5,"text":"a\nb\t\"c\"\u0041","arr":[1,false,{"k":"v"}]})");
+    check(j.kind == Json::Obj && j["null_v"].kind == Json::Null && j["flag"].kind == Json::Bool && j["flag"].b &&
+              j["count"].kind == Json::Num && j["count"].num == 42.5 && j["text"].kind == Json::Str &&
+              j["text"].str == "a\nb\t\"c\"A" && j["arr"].kind == Json::Arr && j["arr"].arr.size() == 3 &&
+              j["arr"].arr[2]["k"].str == "v" && j.find("absent") == nullptr,
+          "vae_io Json::parse preserves scalars, escapes, and nested containers");
+    bool missing_threw = false;
+    try { (void)j["absent"]; } catch (const std::runtime_error&) { missing_threw = true; }
+    check(missing_threw, "vae_io Json::operator[] throws on missing key");
+    int bad_rejected = 0;
+    for (const char* bad : {"", "{", R"({"a":1,})", R"({"a":1} trailing)", R"({"a":"\x"})", R"({"a":)"}) {
+        try { (void)Json::parse(bad); } catch (const std::runtime_error&) { ++bad_rejected; }
+    }
+    check(bad_rejected == 6, "vae_io Json::parse rejects malformed inputs");
+}
+
 void test_plan() {
     const DecodePlan p = make_plan(37, 48, 84);
     check(p.num_chunks == 7 && p.pad_tokens == 0 && p.out_frames == 124, "plan 37x48x84: 7 chunks, 124 frames");
@@ -537,6 +554,7 @@ int main(int argc, char** argv) {
     }
     const std::string root = env_or("H3_VAE_FIXTURES", "");
     const std::string weights = env_or("H3_VAE_WEIGHTS", "");
+    test_json_io();
     test_plan();
     test_blend(root, "t7");
     test_blend(root, "tiles");

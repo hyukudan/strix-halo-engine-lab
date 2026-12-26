@@ -264,9 +264,10 @@ struct MoeStorage {
         return allocation_charge(prefill_joint_layout(n, top_k, hidden).bytes);
     }
     [[nodiscard]] std::uint64_t pending(unsigned n, std::uint64_t prefix, unsigned owned, unsigned top_k,
-                                        unsigned hidden, unsigned inter, bool need_joint) const {
+                                        unsigned hidden, unsigned inter, bool need_joint,
+                                        unsigned down_width = 0U) const {
         const bool reuse = covers(n, prefix);
-        const auto scratch = reuse ? 0U : prefill_moe_layout(n, top_k, owned, hidden, inter, 0U, prefix).bytes;
+        const auto scratch = reuse ? 0U : prefill_moe_layout(n, top_k, owned, hidden, inter, down_width, prefix).bytes;
         const auto packed = need_joint && !(reuse && joint) ? joint_charge(reuse ? rows : n, top_k, hidden) : 0U;
         return allocation_charge(scratch) + packed;
     }

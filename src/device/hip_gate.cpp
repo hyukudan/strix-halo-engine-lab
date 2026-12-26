@@ -85,7 +85,7 @@ void apply_runtime_policy(char** argv, std::FILE* receipt, CodeLoad code_load, H
     {  // effective config: the lever with the mode this image really runs in (the same line for every entry point)
         const char* policy = strix::envcfg::text("STRIX_HOST_DRIVER_PAGES");  // recorded again below with the effective mode
         strix::envcfg::record("STRIX_HOST_DRIVER_PAGES", policy != nullptr && *policy != '\0' ? policy : nullptr,
-                              runtime_host_memory_is_driver_pages(std::getenv(kRuntimePagedMemory)) ? "1" : "0");
+                              runtime_host_memory_is_driver_pages(strix::envcfg::lookup_unrecorded(kRuntimePagedMemory)) ? "1" : "0");
     }
     if (receipt && code_load == CodeLoad::shared) std::fprintf(receipt, "%s\n", code_load_receipt(code_load).c_str());
     if (receipt) {

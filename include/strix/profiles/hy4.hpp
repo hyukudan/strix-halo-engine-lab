@@ -11,7 +11,8 @@
 // --prompt-rows, stamped "unqualified"). The layer split (pair cut, windows crossing as FP32 rows) changes no bit and is
 // not a profile lever; on the pair, when no width is given, the width and the interleaved stage map per prompt length
 // come from the shared planner over the measured pair cost (src/hy4/hip/hy4_hip_plan.hpp pair_stage_plan; the resolver
-// stamps the width). TURBO inherits FAST while no higher cell has evidence. Host-only.
+// stamps the width). TURBO nests FAST and adds the qualified lossy 6-bit Q6P32 decode projection copies (decode_q6) on
+// gfx1151 one node, layer pair, and TP2; decode_iu4 stays opt-in until an offline calibrated pack exists. Host-only.
 #include "strix/decode_iu4_pack.hpp"
 #include "strix/engine_profile.hpp"
 #include "strix/lowprec/iu4_route.hpp"
@@ -28,6 +29,10 @@
 
 namespace strix::hy4::profile {
 namespace sp = ::strix::profile;
+
+inline constexpr std::string_view kTurboDecodeQ6Set =
+    "attn_gate+attn_output+attn_q_a+attn_q_b+attn_kv_a_mqa+indexer.attn_k+indexer.attn_q_b+ffn_gate_shexp+"
+    "ffn_up_shexp+ffn_down_shexp+ffn_routed_up+ffn_routed_down";
 
 inline constexpr sp::Lever table[] = {
     {.name = "prompt_rows", .env = "", .option = "--prompt-rows", .value = {"", "4096", "", ""}, .builtin = "0",
@@ -54,31 +59,32 @@ inline constexpr sp::Lever table[] = {
                "see `qualified`",
      .provisional = {false, false, false, false}, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
     // TURBO decode weights: the calibrated IU4 g64 copies of these Q8_0 projection classes (one pack beside each GGUF
-    // part that holds one, decode_iu4_pack), read by the shared q8_rows IU4 rows (decode step and verify rows; prompt
-    // windows keep Q8_0). The pack names the tensors (the rest keep Q8_0): attn_gate of the 28 layers with the lowest
-    // held-out output error; attn_q_b at 4 bits breaks the prose windows of the TURBO bar on its own, and
-    // indexer.attn_q_b only scores past 512 visible groups (8,192 tokens), out of reach of a short calibration capture.
-    // One node or layer split (the tensor-parallel row shares take no copy: refused). Until the TURBO bar receipt and a
-    // timing row admit the cell, it runs only when named explicitly (STRIX_HY4_DECODE_IU4=CLASSES).
+    // part or normalized HF checkpoint dir, decode_iu4_pack), read by the shared q8_rows IU4 rows (decode step and
+    // verify rows; prompt windows keep Q8_0). Requires an offline calibrated strix.q4_g64 pack (strix-lowbit-calib-pack),
+    // which does not exist yet for hy4.1-flash-int4 (and LowbitPack currently verifies single-file GGUF digests).
+    // One node or layer split (the tensor-parallel row shares take no copy: refused). Stays pending/opt-in until a
+    // calibrated pack, TURBO gate receipt, and timing row admit the cell (STRIX_HY4_DECODE_IU4=CLASSES).
     {.name = "decode_iu4", .env = "STRIX_HY4_DECODE_IU4", .option = "", .value = {"", "", "", "attn_gate"},
      .builtin = "off", .kind = sp::Kind::pack,
      .target = "calibrated IU4 attn_gate copies (strix-lowbit-calib-pack strix.q4_g64)", .off = "off",
-     .source = "shared q8_rows IU4 rows over the pack beside each part (decode_iu4_pack); TURBO bar pending",
+     .source = "shared q8_rows IU4 rows over offline calibrated pack (decode_iu4_pack); no calibrated pack for hy4.1-flash-int4 yet",
      .omit_builtin_fingerprint = true, .identity = {{{"off", "v1"}, {"attn_gate", "hy4-iu4-attn-gate-v1"}}}},
-    // FAST decode weights: lossy 6-bit copies (shared q6p::requantize_q8_0_q6p32, Q6P32 26 B per 32 weights vs Q8_0 34 B)
-    // of these Q8_0 classes, made at load, read by the shared q8_rows Q6P32 rows (decode step, drafter and verify rows,
-    // <= 8 rows; prompt windows keep Q8_0). Sets: attention gate + output (-0.91 GB per pass), all attention (-1.25 GB),
-    // + shared expert and latent (-1.49 GB). One node or layer split (tensor-parallel row shares: refused). Until the FAST
-    // gate v2 receipt and a timing row admit a cell, it runs only when named explicitly (STRIX_HY4_DECODE_Q6=CLASSES).
-    {.name = "decode_q6", .env = "STRIX_HY4_DECODE_Q6", .option = "", .value = {"", "", "", ""}, .builtin = "off",
-     .kind = sp::Kind::pack, .target = "lossy 6-bit Q6P32 copies of the attention Q8_0 projections", .off = "off",
-     .source = "shared q6p::requantize_q8_0_q6p32 at load + shared q8_rows Q6P32 rows; FAST gate v2 pending",
+    // TURBO decode weights: lossy 6-bit copies (shared q6p::requantize_q8_0_q6p32, Q6P32 26 B per 32 weights vs Q8_0 34 B)
+    // of these Q8_0 classes, made at load (also works on PackTensorSource transcoded Q8_0 linears), read by the shared
+    // q8_rows Q6P32 rows (decode step, drafter and verify rows, <= 8 rows; prompt windows keep Q8_0). Sets on
+    // Hy4.1-flash-INT4 42L: attn_gate+attn_output (-0.844 GiB/tok), attn (-1.039 GiB/tok), attn+shexp+latent (-1.265 GiB/tok,
+    // keeps the attention input group fused and wins decode throughput +11.9%), hy4-q6-d-v1 (-1.227 GiB/tok). Supported on
+    // one node, layer split, and TP2 (row shares bind via q6p::find_q6p32_slice). FAST/EXACT stay off.
+    {.name = "decode_q6", .env = "STRIX_HY4_DECODE_Q6", .option = "", .value = {"", "", "", kTurboDecodeQ6Set},
+     .builtin = "off", .kind = sp::Kind::pack, .ready = {false, false, false, false},
+     .runnable = {false, false, false, true},
+     .target = "lossy 6-bit Q6P32 copies of attention + shared expert + latent Q8_0 projections (hy4-q6-attn-shexp-latent-v1)",
+     .off = "off",
+     .source = "shared q6p::requantize_q8_0_q6p32 at load + shared q8_rows Q6P32 rows; TURBO qualified on gfx1151 (see qualified & measured)",
      .omit_builtin_fingerprint = true,
      .identity = {{{"off", "v1"}, {"attn_gate+attn_output", "hy4-q6-attn-go-v1"},
                    {"attn_gate+attn_output+attn_q_a+attn_q_b+attn_kv_a_mqa+indexer.attn_k+indexer.attn_q_b", "hy4-q6-attn-v1"},
-                   {"attn_gate+attn_output+attn_q_a+attn_q_b+attn_kv_a_mqa+indexer.attn_k+indexer.attn_q_b+ffn_gate_shexp+"
-                    "ffn_up_shexp+ffn_down_shexp+ffn_routed_up+ffn_routed_down",
-                    "hy4-q6-attn-shexp-latent-v1"},
+                   {kTurboDecodeQ6Set, "hy4-q6-attn-shexp-latent-v1"},
                    // hy4_strata: set C without attn_q_a (8.5x the output error per tensor of its siblings, 33 MB of
                    // the 1.49 GB) and without the indexer classes (the context-1024 gate windows never select, so
                    // they are ungated); ":gptq" = the calibrated coder (decode_q6_set below).
@@ -97,7 +103,10 @@ inline constexpr sp::Lever table[] = {
     {.name = "moe_route_bf16", .env = "STRIX_HY4_MOE_ROUTE_BF16", .option = "", .value = {"", "1", "", ""},
      .builtin = "0", .kind = sp::Kind::bit_changing, .ready = {true, false, true, false},
      .runnable = {false, true, false, true}, .target = "compact MoE slot image", .off = "0",
-     .source = "K-quant down BF16 store and ordered combine; quality and timing pending",
+     .source = "K-quant down BF16 store and ordered combine (GGUF quality/timing pending); on native int4_g128 "
+               "(hy4.1-flash-int4, form 71) bit-exact (fnv64 identical, max_d=0, KL=0) and +3.1%..+3.5% faster on "
+               "gfx1151 ROCm 10.2 (1K: 551.3->570.4 base / 574.0->592.4 MHA; 2K: 631.4->650.8 tok/s MHA, 2x less "
+               "rawdots UMA) -> default ON for int4_g128 in hy4_hip_forward with STRIX_HY4_MOE_ROUTE_BF16=0 rollback",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "moe-route-bf16-rne-v1"}}},
      .omit_builtin_ladder = true},
     {.name = "pf_store_epilogue", .env = "STRIX_HY4_PF_STORE_EPILOGUE", .option = "", .value = {}, .builtin = "1",
@@ -105,21 +114,51 @@ inline constexpr sp::Lever table[] = {
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}, .env_flag_match = EnvFlagMatch::first_character},
     {.name = "prompt_q8_f16", .env = "STRIX_HY4_PROMPT_Q8_F16", .option = "", .value = {}, .builtin = "0",
      .kind = sp::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
-     .source = "Explicit tiled Q8_0 FP16-operand projections in prompt windows (one node, layer pair stages); quality and timing pending",
+     .source = "Explicit tiled Q8_0 FP16-operand projections in prompt windows (one node, layer pair stages); "
+               "hy4.1-flash-int4 gfx1151 R=1024 measured slower (-3.8% clean, 551.3->530.9 tok/s, cos=0.99844) vs "
+               "q8a8_rows + pf_a8_producer -> kept opt-in OFF",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "q8-prompt-f16-v1"}}}, .omit_builtin_ladder = true},
-    // FAST router-f16-wmma-v1: the prompt windows' MoE router logits (FP32 ffn_gate_inp, 512 x 3072) on the shared dense
-    // FP16 WMMA core (moe_core/router_f16_wmma.hpp) instead of the exact FP32 dense rows chains; overflow rows recompute
-    // on the exact chain form. Selection, bias and weights unchanged. Explicit opt-in until its gate and timing receipt.
+    // FAST router-f16-wmma-v1: the prompt windows' MoE router logits (FP32 or BF16 ffn_gate_inp, 512 x 3072) on the
+    // shared dense FP16 WMMA core (moe_core/router_f16_wmma.hpp) instead of the exact dense rows chains; overflow rows
+    // recompute on the exact chain form. Selection, bias and weights unchanged. Explicit opt-in for FAST/TURBO until
+    // full multi-window gate v2 receipt (hy4.1-flash-int4 gfx1151 41/41 BF16 layers: +1.53% at R=1024 592.4->601.4
+    // tok/s, +0.58% at R=2048 650.8->654.5 tok/s over MHA+BF16, cos=0.9976..0.9984, KL<=1.1e-5, top-1 match, 123 MiB).
     {.name = "pf_router_wmma", .env = "STRIX_HY4_PF_ROUTER_WMMA", .option = "", .value = {}, .builtin = "0",
      .kind = sp::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
-     .source = "Explicit MoE router logits of prompt windows on the shared FP16 WMMA core; quality and timing pending",
+     .source = "Explicit MoE router logits (FP32/BF16) of prompt windows on the shared FP16 WMMA core; "
+               "hy4.1-flash-int4 gfx1151 FAST/TURBO opt-in (+0.58%..+1.53% over MHA+BF16, cos=0.9976..0.9984, top-1 "
+               "match; full gate v2 pending)",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "router-f16-wmma-v1"}}}, .omit_builtin_ladder = true},
+    // FAST moe-int4-g128-w4a4-iu4-s64-v1: native int4_g128 -> fwht128 iu4 (W4A4) MoE prefill weight banks
+    // (moe_core/hip_moe_int4_g128_w4a4.hpp; quantization rule STRIX_HY4_PF_W4A4_RULE=amax|mse_clip|mse_s16).
+    // Explicit opt-in for FAST/TURBO; refused in EXACT (full gate v2 pending).
+    {.name = "pf_w4a4_int4", .env = "STRIX_HY4_PF_W4A4_INT4", .option = "", .value = {}, .builtin = "0",
+     .kind = sp::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
+     .source = "Explicit W4A4 iu4 (fwht128) MoE prefill for native int4_g128 checkpoints "
+               "(STRIX_HY4_PF_W4A4_RULE=amax|mse_clip|mse_s16); FAST/TURBO opt-in, refused in EXACT (full gate v2 pending)",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "moe-int4-g128-w4a4-iu4-s64-v1"}}},
+     .omit_builtin_ladder = true},
+    // FAST router-bf16-hilo-wmma-v1: 2-term BF16 ColsHiLo WMMA prompt-window MoE router logits over exact resident
+    // BF16 weights with hi+lo FP32 activations (moe_core/hip_router_bf16_hilo_wmma.hpp). Explicit opt-in for
+    // FAST/TURBO; refused in EXACT (full gate v2 pending).
+    {.name = "pf_router_bf16_hilo", .env = "STRIX_HY4_PF_ROUTER_BF16_HILO", .option = "", .value = {}, .builtin = "0",
+     .kind = sp::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
+     .source = "Explicit 2-term BF16 ColsHiLo WMMA MoE router logits of prompt windows (exact resident BF16 weights, "
+               "hi+lo FP32 activations); FAST/TURBO opt-in, refused in EXACT (full gate v2 pending)",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "router-bf16-hilo-wmma-v1"}}},
+     .omit_builtin_ladder = true},
 };
 
-// decode_iu4 data: the pack of a GGUF part is the part's path + this suffix; a tensor's class is the name between
-// "blk.N." and ".weight". set_admits: '+'-separated classes ("" admits none).
+// decode_iu4 data: the pack of a GGUF part (or normalized HF checkpoint dir) is the part's path + this suffix; a
+// tensor's class is the name between "blk.N." and ".weight". set_admits: '+'-separated classes ("" admits none).
 inline constexpr std::string_view decode_iu4_pack_suffix = ::strix::lowbit::kDecodeIu4PackSuffix;
-[[nodiscard]] inline std::string decode_iu4_pack(std::string_view part) { return ::strix::lowbit::decode_iu4_pack_path(part); }
+[[nodiscard]] inline std::string_view sidecar_base_path(std::string_view part) noexcept {
+    while (part.size() > 1U && (part.back() == '/' || part.back() == '\\')) part.remove_suffix(1U);
+    return part;
+}
+[[nodiscard]] inline std::string decode_iu4_pack(std::string_view part) {
+    return ::strix::lowbit::decode_iu4_pack_path(sidecar_base_path(part));
+}
 [[nodiscard]] inline std::string_view decode_iu4_class(std::string_view name) {
     if (!name.starts_with("blk.") || !name.ends_with(".weight")) return {};
     const auto dot = name.find('.', 4U);
@@ -157,12 +196,21 @@ struct DecodeQ6Set {
     return {value.substr(0, colon), true};
 }
 [[nodiscard]] inline std::string decode_q6_moments(std::string_view part, unsigned layer) {
-    return std::string(part) + std::string(decode_q6_calib_suffix) + "/fit.L" + std::to_string(layer) + ".moments";
+    return std::string(sidecar_base_path(part)) + std::string(decode_q6_calib_suffix) + "/fit.L" + std::to_string(layer) + ".moments";
 }
 
 // Regime of a run, known before the forward loads. An unknown device resolves every FAST cell to pending.
-enum class Device : std::uint8_t { unknown, gfx1151 };
+enum class Device : std::uint8_t { unknown, gfx1151, sm_120, cuda };
 enum class Topology : std::uint8_t { one_node, pair };
+[[nodiscard]] constexpr bool is_cuda(Device d) noexcept {
+    return d == Device::sm_120 || d == Device::cuda;
+}
+[[nodiscard]] constexpr std::string_view backend_name(Device d) noexcept {
+    return is_cuda(d) ? std::string_view("cuda") : std::string_view("hip");
+}
+[[nodiscard]] constexpr bool device_matches(Device row_device, Device regime_device) noexcept {
+    return row_device == regime_device || (row_device == Device::cuda && is_cuda(regime_device));
+}
 struct Regime {
     Device device = Device::unknown;
     Topology topology = Topology::one_node;
@@ -179,8 +227,50 @@ struct Regime {
 // Legacy rank callers can describe the shape, but cannot match a timed row without a complete execution key.
 inline constexpr std::string_view single_greedy_8k = "hip/rank/single/full/greedy/8384/64";
 
+[[nodiscard]] inline Device device_of(std::string_view arch) {  // gcnArchName / CUDA SM target; features after ':' ignored
+    const auto colon = arch.find(':');
+    std::string_view base = arch.substr(0, colon);
+    bool cuda_prefixed = false;
+    if (base == "cuda") {
+        if (colon == std::string_view::npos) return Device::cuda;
+        const auto rest = arch.substr(colon + 1U);
+        base = rest.substr(0, rest.find(':'));
+        cuda_prefixed = true;
+    }
+    if (!cuda_prefixed && base == "gfx1151") return Device::gfx1151;
+    if (base == "sm_120" || base == "sm_120a" || base == "sm_120f" ||
+        base == "sm_121" || base == "sm_121a" || base == "sm_121f" ||
+        base == "compute_120" || base == "compute_120a" || base == "compute_120f" ||
+        base == "compute_121" || base == "compute_121a" || base == "compute_121f")
+        return Device::sm_120;
+    const auto is_cuda_arch = [](std::string_view s, std::string_view prefix) {
+        if (!s.starts_with(prefix)) return false;
+        auto tail = s.substr(prefix.size());
+        if (tail.empty()) return false;
+        if (tail.back() == 'a' || tail.back() == 'f') tail.remove_suffix(1U);
+        if (tail.empty()) return false;
+        for (const char ch : tail) {
+            if (ch < '0' || ch > '9') return false;
+        }
+        return true;
+    };
+    if (is_cuda_arch(base, "sm_") || is_cuda_arch(base, "compute_"))
+        return Device::cuda;
+    return Device::unknown;
+}
+[[nodiscard]] inline const char* device_name(Device d) {
+    switch (d) {
+        case Device::gfx1151: return "gfx1151";
+        case Device::sm_120:  return "sm_120";
+        case Device::cuda:    return "cuda";
+        case Device::unknown: break;
+    }
+    return "unknown device";
+}
+[[nodiscard]] inline const char* topology_name(Topology t) { return t == Topology::pair ? "pair (layer split)" : "one node"; }
+
 struct RankExecution {
-    std::string_view device;  // strix::device::hip_cost_device_identity()
+    std::string_view device;  // strix::device::{hip,cuda}_cost_device_identity()
     std::string_view pack;    // identity of the loaded weight pack
     std::uint32_t prompt_tokens = 0, context_capacity = 0, generated_tokens = 0, repeat = 1;
     // The decode the generated tokens run ("mtp": exact speculative decode by the pack's next-token block; "plain": one
@@ -217,8 +307,9 @@ inline constexpr std::string_view kRankRoute = "rank/single/full/device-greedy";
     if (rank.pack.empty()) return {};
     const auto timing = rank_timing_settings(rank, inputs);
     if (!timing) return {};
+    const Device dev = device_of(rank.device.substr(0, rank.device.find('|')));
     const std::string settings = "route=" + std::string(kRankRoute) + ",pack=" + std::string(rank.pack) + "," + *timing;
-    return sp::ladder_execution({"hip", rank.device, rank_workload(rank), settings});
+    return sp::ladder_execution({backend_name(dev), rank.device, rank_workload(rank), settings});
 }
 
 // The promotion key of the same run (Regime::promotion_execution): the same backend, device product, workload and timing
@@ -230,7 +321,8 @@ inline constexpr std::string_view kRankRoute = "rank/single/full/device-greedy";
     if (!scope.known() || rank.pack.empty()) return {};
     const auto timing = rank_timing_settings(rank, inputs);
     if (!timing) return {};
-    return sp::ladder_promotion_execution({"hip", rank.device, rank_workload(rank), *timing,
+    const Device dev = device_of(rank.device.substr(0, rank.device.find('|')));
+    return sp::ladder_promotion_execution({backend_name(dev), rank.device, rank_workload(rank), *timing,
                                            {scope.pack_sha256, kRankRoute, scope.ranks}});
 }
 
@@ -238,11 +330,6 @@ inline constexpr std::string_view kRankRoute = "rank/single/full/device-greedy";
 // through a timing row of `measured` (the shared ladder: execution key with the device product and the effective runtime
 // settings, matched cold and warm arms, a gain beyond the noise). The 11-25 8K pair of receipts does not decide: 2048 was
 // +1.2 % on wall in one warm A/B and -1.6 % in the matched repeat (14.755 vs 14.520 s, same ids and anchor), so no row.
-[[nodiscard]] inline Device device_of(std::string_view arch) {  // hipDeviceProp_t::gcnArchName; features after ':' ignored
-    return arch.substr(0, arch.find(':')) == "gfx1151" ? Device::gfx1151 : Device::unknown;
-}
-[[nodiscard]] inline const char* device_name(Device d) { return d == Device::gfx1151 ? "gfx1151" : "unknown device"; }
-[[nodiscard]] inline const char* topology_name(Topology t) { return t == Topology::pair ? "pair (layer split)" : "one node"; }
 
 // Where a FAST cell is qualified: per (device, topology), one shared regime ledger row (sp::RegimeGate: lever, value,
 // prompts of 0..max tokens, receipt).
@@ -287,6 +374,16 @@ inline constexpr Qualified qualified[] = {
      "prefill 8K 669.7 -> 693.1 tok/s (rows 2048)"}},
     {Device::gfx1151, Topology::pair, {"pf_mha", "1", 0, 32568,
      "same layer-local sliding attention numerics as one node (the layer split changes no bit)"}},
+    // TURBO decode_q6 (hy4-q6-attn-shexp-latent-v1): Q6P32 copies of the 12 attention + shared expert + latent Q8_0
+    // classes (439 tensors on Hy4.1-flash-INT4 42L, 5.375 -> 4.110 GiB, -1.265 GiB/tok read bandwidth). Decode-only
+    // (prompt windows keep Q8_0, so no prompt bound); layer-local, so the layer split computes the same bits as one node.
+    {Device::gfx1151, Topology::one_node, {"decode_q6", kTurboDecodeQ6Set, 0, kNoPromptBound,
+     "Hy4.1-flash-INT4 42L gfx1151 ROCm 10.2 route-replayed parity (128 decode rows: 64 prose + 64 code vs FAST, "
+     "1-ULP free null KL 0.319): pooled KL 0.01898 (prose 0.01214, code 0.02582; TURBO limit <= 0.12), cos 0.9976, "
+     "top-1 0.9766 (prose 64/64, code 61/64; TURBO limit >= 0.85), dNLL +0.0239 (TURBO limit <= 0.06); "
+     "ABBA E2E decode 53.25 -> 48.00 ms/tok (18.78 -> 20.83 tok/s, x1.109, -1.265 GiB/tok read)"}},
+    {Device::gfx1151, Topology::pair, {"decode_q6", kTurboDecodeQ6Set, 0, kNoPromptBound,
+     "same layer-local Q6P32 decode projection numerics as one node (the layer split changes no bit)"}},
 };
 
 // Incumbent grants: the FAST cells main selected from a quality row before the ladder rule, frozen as data at the prompt
@@ -318,7 +415,8 @@ inline constexpr IncumbentGrant incumbent_grants[] = {
                                                     std::span<const Qualified> rows) {
     const Qualified* best = nullptr;
     for (const auto& q : rows)
-        if (q.device == regime.device && q.topology == regime.topology && sp::regime_covers(q.gate, lever, value, regime.prompt_tokens) &&
+        if (device_matches(q.device, regime.device) && q.topology == regime.topology &&
+            sp::regime_covers(q.gate, lever, value, regime.prompt_tokens) &&
             (best == nullptr || q.gate.max_prompt_tokens > best->gate.max_prompt_tokens))
             best = &q;
     return best;
@@ -334,9 +432,23 @@ struct Measured {
     Topology topology;
     sp::LadderRow timing;
 };
-// The warm A/B did not resolve the observed variation and lacks a complete device key and logits/state proof.
-// Keep the 4096 FAST schedule until a receipt qualifies the alternate width.
-inline constexpr std::span<const Measured> measured{};
+// Startup-scoped measured TURBO timing rows (resident Q6P32 decode copies on gfx1151 HIP).
+// The 2048 vs 4096 prefill width warm A/B remains unregistered (unresolved variation).
+inline constexpr Measured measured_rows[] = {
+    {Topology::one_node, {.lever = "decode_q6", .value = kTurboDecodeQ6Set, .tier = sp::Name::turbo,
+                          .phase = sp::Phase::decode, .device = "gfx1151",
+                          .speedup = 1.109, .noise = 0.03,
+                          .receipt = "Hy4.1-flash-INT4 42L gfx1151 ROCm 10.2 plain greedy decode (63 steady steps, prompt 256, "
+                                     "alternated E2E T1/F1/T2 + A1): FAST 53.25 ms/tok (18.78 tok/s) -> TURBO decode_q6 "
+                                     "attn+shexp+latent 48.00 ms/tok (20.83 tok/s, x1.109, -1.265 GiB/tok read)",
+                          .identity = "hy4-q6-attn-shexp-latent-v1", .startup_backends = "hip"}},
+    {Topology::pair, {.lever = "decode_q6", .value = kTurboDecodeQ6Set, .tier = sp::Name::turbo,
+                      .phase = sp::Phase::decode, .device = "gfx1151",
+                      .speedup = 1.109, .noise = 0.03,
+                      .receipt = "same per-layer Q6P32 decode read reduction (-1.265 GiB/tok) across layer-split stages",
+                      .identity = "hy4-q6-attn-shexp-latent-v1", .startup_backends = "hip"}},
+};
+inline constexpr std::span<const Measured> measured{measured_rows};
 
 // Whether a run spells the promotion key: a sealed promotion row of the registered timing rows (`measured`), or
 // `request` (STRIX_PROMOTION_KEY) = "1". Only then the run reads its promotion scope (the pack content identity).
@@ -380,14 +492,22 @@ struct Resolved {
                                                        std::span<const Measured> timings = measured) {
     auto out = std::make_unique<Resolved>();
     out->regime = regime;
+    const auto backend = backend_name(regime.device);
     for (const auto& row : timings)
-        if (row.topology == regime.topology && !row.timing.incumbent)
+        if (row.topology == regime.topology && !row.timing.incumbent &&
+            (row.timing.startup_backends.empty() || sp::bit_class_member(row.timing.startup_backends, backend)))
             out->ladder.push_back(row.timing);
     constexpr auto fast = static_cast<unsigned>(sp::Name::fast);
+    constexpr auto turbo = static_cast<unsigned>(sp::Name::turbo);
     for (const auto& lever : table) {
         sp::Lever row = lever;
         const auto nominal = lever.value[fast];
         row.ready[fast] = qualification(lever.name, nominal, regime, rows) != nullptr;
+        const auto nominal_turbo = lever.value[turbo];
+        if (!nominal_turbo.empty()) {
+            const bool tp_blocked = regime.tensor_split && (lever.name == "decode_iu4");
+            row.ready[turbo] = !tp_blocked && qualification(lever.name, nominal_turbo, regime, rows) != nullptr;
+        }
         if (lever.kind != sp::Kind::exact)
             for (const auto& grant : grants)
                 if (!grant.identity.empty() &&
@@ -410,12 +530,15 @@ struct Resolved {
     out->rows.push_back(schedule);
 
     out->engine = engine();
+    if (is_cuda(regime.device)) out->engine.tag = "hy4-cuda";
     out->engine.table = std::span<const sp::Lever>(out->rows);
     out->engine.ladder = std::span<const sp::LadderRow>(out->ladder);
     auto scoped = inputs;
     scoped.regime = {sp::Phase::prefill, regime.prompt_tokens, 1,
                      regime.device == Device::unknown ? std::string_view{} : device_name(regime.device), regime.execution};
     scoped.regime.promotion_execution = regime.promotion_execution;
+    scoped.regime.backend = backend_name(regime.device);
+    scoped.regime.startup_device = regime.device == Device::unknown ? std::string_view{} : device_name(regime.device);
     out->resolution = sp::resolve(out->engine, scoped);
     const auto tier = out->resolution.profile;
     const auto& prompt_f16 = out->resolution.find("prompt_q8_f16")->value;
@@ -436,6 +559,17 @@ struct Resolved {
         if (out->resolution.find("prompt_rows")->value == "0")
             throw std::invalid_argument("STRIX_HY4_PROMPT_Q8_F16 requires a nonzero prompt window");
     }
+    for (auto& entry : out->resolution.entries) {
+        if (entry.lever == nullptr ||
+            (entry.lever->name != "pf_w4a4_int4" && entry.lever->name != "pf_router_bf16_hilo"))
+            continue;
+        const bool on = ::strix::envcfg::parse_strict_flag(
+            std::string(entry.lever->env).c_str(), entry.value.c_str(), false);
+        if (on && tier != sp::Name::fast && tier != sp::Name::turbo)
+            throw std::invalid_argument(std::string(entry.lever->env) + " requires FAST or TURBO (refused in EXACT)");
+        entry.value = on ? "1" : "0";
+        if (!on && entry.status == sp::Status::explicit_env) entry.status = sp::Status::off;
+    }
     if ((tier == sp::Name::fast || tier == sp::Name::turbo) && regime.device == Device::gfx1151) {
         const char* a8 = sp::environment(inputs.env, "STRIX_HY4_PF_EXPERT_A8");
         out->prefill_expert_a8 = a8 != nullptr && std::string_view(a8) == "1";
@@ -454,6 +588,10 @@ struct Resolved {
     out->resolution.entries.pop_back();
     for (auto& entry : out->resolution.entries) {
         if (entry.status != sp::Status::pending && entry.status != sp::Status::unqualified) continue;
+        if (regime.tensor_split && entry.lever->name == "decode_iu4") {
+            entry.reason = "tensor-parallel rows unbound (one node / layer split only)";
+            continue;
+        }
         std::string where;
         for (const auto& q : rows)
             if (q.gate.lever == entry.lever->name)
@@ -475,7 +613,7 @@ struct Resolved {
                                                          std::span<const Qualified> rows = qualified) noexcept {
     std::uint64_t band = 0;
     for (const auto& q : rows)
-        if (q.device == device && q.topology == topology && q.gate.lever == std::string_view("prompt_rows") &&
+        if (device_matches(q.device, device) && q.topology == topology && q.gate.lever == std::string_view("prompt_rows") &&
             q.gate.max_prompt_tokens != kNoPromptBound && q.gate.max_prompt_tokens > band)
             band = q.gate.max_prompt_tokens;
     return band;
@@ -513,6 +651,31 @@ struct Resolved {
 [[nodiscard]] inline std::uint32_t pair_prompt_rows(sp::Name tier, std::uint32_t rows, bool /*prompt_q8_f16*/, bool /*explicit_rows*/) {
     if (tier != sp::Name::fast && tier != sp::Name::turbo) return 0U;
     return rows;
+}
+
+// TP2 hello.contract[8] bits for prefill W4A4 int4_g128, W4A4 weight rule, and BF16 HiLo router agreement
+// (used by src/hy4/serve/hip_session.cpp exchange_hello so mismatched ranks are cleanly refused).
+inline constexpr std::uint64_t kTpHelloPfW4A4Bit = 1ULL << 13U;
+inline constexpr unsigned kTpHelloPfW4A4RuleShift = 14U;  // 2 bits: 0=amax, 1=mse_clip, 2=mse_s16
+inline constexpr std::uint64_t kTpHelloPfRouterHiLoBit = 1ULL << 16U;
+
+[[nodiscard]] inline std::uint64_t parse_pf_w4a4_rule_code(const char* raw) {
+    if (raw == nullptr || raw[0] == '\0' || std::string_view(raw) == "amax") return 0ULL;
+    if (std::string_view(raw) == "mse_clip") return 1ULL;
+    if (std::string_view(raw) == "mse_s16") return 2ULL;
+    throw std::invalid_argument(std::string("STRIX_HY4_PF_W4A4_RULE=") + raw +
+                                ": expected amax, mse_clip, or mse_s16");
+}
+
+[[nodiscard]] inline std::uint64_t tp_prefill_hello_bits(bool pf_w4a4_int4, const char* pf_w4a4_rule_raw,
+                                                         bool pf_router_bf16_hilo) {
+    std::uint64_t bits = 0ULL;
+    if (pf_w4a4_int4) {
+        bits |= kTpHelloPfW4A4Bit;
+        bits |= (parse_pf_w4a4_rule_code(pf_w4a4_rule_raw) & 3ULL) << kTpHelloPfW4A4RuleShift;
+    }
+    if (pf_router_bf16_hilo) bits |= kTpHelloPfRouterHiLoBit;
+    return bits;
 }
 
 // The IU4 contract of decode_iu4 (strix/lowprec/iu4_route.hpp): resident copies of Q8_0 attn_gate rows, 0.50x bytes.

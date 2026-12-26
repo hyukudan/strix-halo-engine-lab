@@ -9,6 +9,14 @@ void BatchForward::commit(std::uint32_t slot, std::uint32_t kept) {
     if (it == m.last_segments.end()) throw std::invalid_argument("deepseek41 batch forward: the slot had no rows in the last step");
     const auto g = *it;
     if (kept == 0U || kept > g.count) throw std::invalid_argument("deepseek41 batch forward: commit keeps 1..R rows of the slot");
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (m.native && m.last_segments.size() == 1U)
+        m.native->commit_deferred_admit(kept);
+#endif
+    if (m.last_segments.size() == 1U && m.engram_spec_rows != 0U) {
+        m.engram_spec_rows = 0U;
+        if (m.engram_reader) m.engram_reader->commit_speculative(kept);
+    }
     if (kept == g.count) return;
     auto& S = m.slots[slot];
     const std::uint32_t last = g.position + kept - 1U;
@@ -73,15 +81,24 @@ void BatchForward::Impl::gather_sampled_logits(prefill_xport::Communicator& wire
         wire.exchange(stream, row + head_slice.first, row + other.first, std::size_t{pitch} * sizeof(float), tag);
         return;
     }
-    if (head_slice.count != pitch)
-        check(hipMemsetAsync(sample_tx.p, 0, indices.size() * pitch * sizeof(float), stream), "sample slice padding");
-    for (std::size_t i = 0; i < indices.size(); ++i)
-        check(hipMemcpyAsync(sample_tx.p + i * pitch, logits.p + std::size_t{indices[i]} * vocab + head_slice.first,
-                             std::size_t{head_slice.count} * sizeof(float), hipMemcpyDeviceToDevice, stream), "pack sampled logits");
-    wire.exchange(stream, sample_tx.p, sample_rx.p, indices.size() * pitch * sizeof(float), tag);
-    for (std::size_t i = 0; i < indices.size(); ++i)
-        check(hipMemcpyAsync(logits.p + std::size_t{indices[i]} * vocab + other.first, sample_rx.p + i * pitch,
-                             std::size_t{other.count} * sizeof(float), hipMemcpyDeviceToDevice, stream), "unpack sampled logits");
+    const std::size_t row_bytes = std::size_t{pitch} * sizeof(float);
+    const std::size_t comm_cap = options.communicator ? options.communicator->max_bytes() : 0U;
+    const std::size_t chunk_rows = (comm_cap == 0U || row_bytes == 0U)
+                                       ? indices.size()
+                                       : std::max<std::size_t>(1U, std::min(indices.size(), comm_cap / row_bytes));
+    for (std::size_t offset = 0; offset < indices.size(); offset += chunk_rows) {
+        const auto chunk = indices.subspan(offset, std::min(chunk_rows, indices.size() - offset));
+        const std::size_t bytes = chunk.size() * row_bytes;
+        if (head_slice.count != pitch)
+            check(hipMemsetAsync(sample_tx.p, 0, bytes, stream), "sample slice padding");
+        for (std::size_t i = 0; i < chunk.size(); ++i)
+            check(hipMemcpyAsync(sample_tx.p + i * pitch, logits.p + std::size_t{chunk[i]} * vocab + head_slice.first,
+                                 std::size_t{head_slice.count} * sizeof(float), hipMemcpyDeviceToDevice, stream), "pack sampled logits");
+        wire.exchange(stream, sample_tx.p, sample_rx.p, bytes, tag);
+        for (std::size_t i = 0; i < chunk.size(); ++i)
+            check(hipMemcpyAsync(logits.p + std::size_t{chunk[i]} * vocab + other.first, sample_rx.p + i * pitch,
+                                 std::size_t{other.count} * sizeof(float), hipMemcpyDeviceToDevice, stream), "unpack sampled logits");
+    }
 }
 
 void BatchForward::Impl::decide_sampled_logits(TokenSampler& sampler, std::span<const DeviceSampleRow> rows,
@@ -125,6 +142,8 @@ ExecutionBufferAddress BatchForward::gather_target_row(std::uint32_t index, std:
     const auto sl = m.head_slice;
     if (!m.options.sampling || (prompt.empty() ? index >= stats_.rows : index != 0U || prompt.size() != vocab))
         throw std::invalid_argument("deepseek41 batch forward: invalid target score row");
+    if (prompt.empty() && m.last_step_screened)
+        throw std::logic_error("deepseek41 batch forward: resident logits are unavailable after a screened head step");
     auto* row = m.logits.p + std::size_t{index} * vocab;
     if (!prompt.empty()) {
         check(hipMemcpyAsync(row + sl.first, prompt.data() + sl.first, std::size_t{sl.count} * sizeof(float),
@@ -183,6 +202,8 @@ void BatchForward::sample_decode_rows(std::span<const batch_rows::SampledRow> ro
     if (!m.options.sampling || rows.empty() || rows.size() != tokens.size() ||
         rows.size() > m.row_capacity || rows.size() > batch_rows::sampled_rows_per_step)
         throw std::invalid_argument("deepseek41 batch forward: invalid sampled row batch");
+    if (m.last_step_screened)
+        throw std::logic_error("deepseek41 batch forward: resident logits are unavailable after a screened head step");
     std::array<std::uint32_t, extended_max_rows> indices{};
     std::uint64_t seen = 0;
     for (std::size_t i = 0; i < rows.size(); ++i) {

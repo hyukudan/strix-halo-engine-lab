@@ -94,18 +94,22 @@ public:
     }
     // This rank's device-CRC request (STRIX_PAIR_LINK_DEVICE_CRC); meaningful only with a device route.
     [[nodiscard]] bool requested_device_crc() const noexcept { return comm_ && device_crc_; }
-    // The agreed link facts, before any worker starts: transfer mode and where a routed piece's CRC is computed.
+    // The agreed link facts, before any worker starts: transfer mode, where a routed piece's CRC is computed, and
+    // whether the seam may elide its second host CRC.
     void use_agreement(const LinkAgreement& agreed) {
         if ((agreed.transfer == TransferMode::host_only) != !comm_) throw std::logic_error("pair link: agreed transfer mode does not match the route");
         if (comm_) one_way_ = agreed.transfer == TransferMode::one_way;
         device_crc_ = comm_ && agreed.device_crc;
+        agreed_crc_elided_ = agreed.crc_elided;
     }
+    // Agreed seam CRC elision (set by agree_link() / use_agreement(); false until agreed).
+    [[nodiscard]] bool crc_elided() const noexcept { return agreed_crc_elided_; }
     // Every byte of send() / receive() is checked below this link (dist::Transport::verifies_delivery, the usb4
     // integrity links): a pipe on it skips its own host piece CRC (PipeOptions::delivery_verified).
     [[nodiscard]] bool verifies_delivery() { return transport().verifies_delivery(); }
-    // A pair session without a WireMode descriptor agrees the same two link facts once, at the same program point on
-    // both ranks, before any pipe (wire_mode.hpp agree_link): the link takes the agreed transfer mode, the caller the
-    // agreed CRC elision. Never the local STRIX_PAIR_LINK_ONE_WAY alone.
+    // A pair session without a WireMode descriptor agrees the same link facts once, at the same program point on both
+    // ranks, before any pipe (wire_mode.hpp agree_link): the link stores the agreed transfer mode, device CRC and seam
+    // CRC elision (crc_elided()). Never the local STRIX_PAIR_LINK_ONE_WAY / verifies_delivery() alone.
     LinkAgreement agree_link() {
         const auto agreed = pair::agree_link(LinkOffer{requested_transfer(), verifies_delivery(), requested_device_crc()},
             [this](std::span<const std::byte> out, std::span<std::byte> in) { exchange_control(out, in); });
@@ -180,6 +184,7 @@ private:
     hipStream_t stream_ = nullptr; // one-way transfers: the scatter (sender) or gather (receiver) of each piece
     bool one_way_ = envcfg::flag("STRIX_PAIR_LINK_ONE_WAY", true);
     bool device_crc_ = envcfg::flag("STRIX_PAIR_LINK_DEVICE_CRC", true);
+    bool agreed_crc_elided_ = false;
     std::unique_ptr<dist::Transport> host_;
     std::unique_ptr<dist::Communicator> comm_;
     SeamTags tags_{0U};

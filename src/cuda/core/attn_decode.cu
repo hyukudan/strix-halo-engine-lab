@@ -8,7 +8,9 @@
 #include "resident_tail.cuh"
 #include "ptx.cuh"
 #include "strix/cuda_core/attention_score_reduce.hpp"
+#include "strix/env_flags.hpp"
 
+#include <algorithm>
 #include <type_traits>
 #include <iterator>
 #include <utility>
@@ -301,13 +303,608 @@ cudaError_t launch_scores(Work job, dim3 grid, cudaStream_t stream) {
 }
 
 template <unsigned Dim, class Work>
-cudaError_t launch_global(Work job, unsigned splits, cudaStream_t stream) {
+cudaError_t launch_global_legacy(Work job, unsigned splits, cudaStream_t stream) {
     const auto& spec = job.plan.spec;
     const dim3 grid(splits, spec.kv_heads, spec.rows);
     if (const auto status = launch_scores<Dim == kLaneVectorDim>(job, grid, stream); status != cudaSuccess) return status;
     if (const auto status = ::strix::cuda_core::resident_tail::launch_step(value_splits<Dim, Work>, grid, kSplitKeys, 0, stream, job);
         status != cudaSuccess) return status;
     return ::strix::cuda_core::resident_tail::launch_step(merge_splits<Work>, dim3(spec.heads, spec.rows), kSplitKeys, 0, stream, job);
+}
+
+constexpr unsigned kMaxFusedSplits = 128U;
+constexpr unsigned kFusedTileKeys = 128U;
+
+bool fused_flash_decode_enabled() {
+    static const bool enabled = ::strix::envcfg::strict_flag("STRIX_CUDA_ATTN_FUSED_FLASH_DECODE", false);
+    return enabled;
+}
+
+__device__ __forceinline__ float fast_exp2f(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+template <unsigned VecElems>
+__device__ __forceinline__ void load_bf16_vec(const __nv_bfloat16* ptr, float (&vals)[VecElems]) {
+    if constexpr (VecElems == 2U) {
+        const std::uint32_t w = __ldg(reinterpret_cast<const std::uint32_t*>(ptr));
+        vals[0] = legacy::bf16_lo(w);
+        vals[1] = legacy::bf16_hi(w);
+    } else if constexpr (VecElems == 4U) {
+        const uint2 w = __ldg(reinterpret_cast<const uint2*>(ptr));
+        vals[0] = legacy::bf16_lo(w.x);
+        vals[1] = legacy::bf16_hi(w.x);
+        vals[2] = legacy::bf16_lo(w.y);
+        vals[3] = legacy::bf16_hi(w.y);
+    } else if constexpr (VecElems == 8U) {
+        const uint4 w = __ldg(reinterpret_cast<const uint4*>(ptr));
+        vals[0] = legacy::bf16_lo(w.x);
+        vals[1] = legacy::bf16_hi(w.x);
+        vals[2] = legacy::bf16_lo(w.y);
+        vals[3] = legacy::bf16_hi(w.y);
+        vals[4] = legacy::bf16_lo(w.z);
+        vals[5] = legacy::bf16_hi(w.z);
+        vals[6] = legacy::bf16_lo(w.w);
+        vals[7] = legacy::bf16_hi(w.w);
+    } else {
+        static_assert(VecElems == 16U);
+        const uint4 w0 = __ldg(reinterpret_cast<const uint4*>(ptr));
+        const uint4 w1 = __ldg(reinterpret_cast<const uint4*>(ptr + 8U));
+        vals[0] = legacy::bf16_lo(w0.x);
+        vals[1] = legacy::bf16_hi(w0.x);
+        vals[2] = legacy::bf16_lo(w0.y);
+        vals[3] = legacy::bf16_hi(w0.y);
+        vals[4] = legacy::bf16_lo(w0.z);
+        vals[5] = legacy::bf16_hi(w0.z);
+        vals[6] = legacy::bf16_lo(w0.w);
+        vals[7] = legacy::bf16_hi(w0.w);
+        vals[8] = legacy::bf16_lo(w1.x);
+        vals[9] = legacy::bf16_hi(w1.x);
+        vals[10] = legacy::bf16_lo(w1.y);
+        vals[11] = legacy::bf16_hi(w1.y);
+        vals[12] = legacy::bf16_lo(w1.z);
+        vals[13] = legacy::bf16_hi(w1.z);
+        vals[14] = legacy::bf16_lo(w1.w);
+        vals[15] = legacy::bf16_hi(w1.w);
+    }
+}
+
+// Block-tiled fused online-softmax FlashDecoding kernel:
+//   - Zero global-memory Q*K^T score roundtrip (128-key tile kept in SMEM)
+//   - Bank-conflict-free lane-transposed Q in SMEM (sq[GT][kKVec][kKLanes])
+//   - Vectorized pipelined K loads (uint4/uint2) and 4-way pipelined V loads (uint2/u32)
+//   - GQA Gx K/V reuse across all query heads sharing a KV head
+//   - Only 1 online softmax rescale per 128 keys using hardware SFU ex2.approx.ftz
+//   - Grid (rows, kv_heads, splits) co-schedules sibling rows on the same KV split in L2
+template <unsigned GT, unsigned Dim, bool SingleSplit, class Work>
+__global__ void __launch_bounds__(256, 2) fused_flash_decode_vec(Work job, unsigned num_splits, bool overlap) {
+    ::strix::cuda_core::resident_tail::enter_if(overlap);
+    using namespace legacy::score_reduce;
+    constexpr int kScoreGT = static_cast<int>(GT);
+    constexpr int kScoreP = score_positions(kScoreGT);
+    using Map = ScoreMap<kScoreGT, kScoreP>;
+
+    constexpr unsigned kKVec = (Dim == 64U) ? 2U : (Dim == 96U || Dim == 128U) ? 4U
+                             : (Dim == 192U || Dim == 256U) ? 8U : 16U;
+    constexpr unsigned kKLanes = Dim / kKVec;
+    // Keep acc[GT][kVVec] <= 16 regs for D<=256 & GT>4 (3+ CTAs/SM) while maintaining
+    // full 128B/256B warp-coalesced BF16 V loads.
+    constexpr unsigned kVVec = (Dim == 64U || (Dim == 256U && GT > 4U)) ? 2U : 4U;
+    constexpr unsigned kVDimActive = Dim / kVVec;
+    constexpr unsigned kVDimStride = (kVDimActive <= 32U) ? 32U : (kVDimActive <= 64U) ? 64U : 128U;
+    constexpr unsigned kVKeyGroups = kSplitKeys / kVDimStride;
+    static_assert(kVDimActive <= kVDimStride && (kFusedTileKeys % kVKeyGroups) == 0U);
+
+    constexpr float kLog2E = 1.4426950408889634F;
+    constexpr float kExcluded = attn_core::mask::excluded_score;
+
+    __shared__ float sm_m[GT];
+    __shared__ float sm_l[GT];
+    __shared__ float sm_alpha[GT];
+    __shared__ union {
+        struct {
+            // Transposed [g][elem][lane] -> 0 bank conflicts across all 32 warp lanes!
+            float sq[GT][kKVec][kKLanes];
+            // +1 stride eliminates SMEM bank conflicts during Phase 2 warp softmax scan.
+            float sp[kFusedTileKeys][GT + 1U];
+        } tile;
+        float red[kVKeyGroups > 1U ? kVKeyGroups : 1U][Dim];
+    } smem;
+
+    const auto& spec = job.plan.spec;
+    const unsigned row = blockIdx.x, kv_head = blockIdx.y, split = blockIdx.z;
+    const unsigned first = job.row_start(row);
+    if (!job.valid_start(first)) return;
+    const unsigned pos = job.position(first, row);
+    const unsigned lo = job.first_key(pos);
+    const unsigned end = pos + 1U;
+    const unsigned group = job.plan.group;
+    const unsigned head0 = kv_head * group;
+    const auto rh0 = job.row_head(row, head0);
+
+    unsigned split_begin = lo;
+    unsigned split_end = end;
+    if constexpr (!SingleSplit) {
+        const unsigned total_keys = end - lo;
+        const unsigned chunk = (total_keys + num_splits - 1U) / num_splits;
+        split_begin = lo + split * chunk;
+        split_end = min(end, split_begin + chunk);
+        if (split_begin >= split_end) {
+            if (threadIdx.x < group) {
+                job.maxima(rh0 + threadIdx.x)[split] = kExcluded;
+                job.denoms(rh0 + threadIdx.x)[split] = 0.0F;
+            }
+            return;
+        }
+    }
+
+    const unsigned tid = threadIdx.x, lane = tid & 31U, warp = tid >> 5;
+    const bool k_live = lane < kKLanes;
+    const unsigned k_dim0 = lane * kKVec;
+    const unsigned v_dim_tid = tid & (kVDimStride - 1U);
+    const unsigned v_kgrp = tid / kVDimStride;
+    const bool v_live = v_dim_tid < kVDimActive;
+    const unsigned v_dim0 = v_dim_tid * kVVec;
+    const float scale_l2 = spec.scale * kLog2E;
+
+    for (unsigned i = tid; i < GT * Dim; i += kSplitKeys) {
+        const unsigned g = i / Dim, d = i % Dim;
+        smem.tile.sq[g][d % kKVec][d / kKVec] = (g < group) ? job.query(row, head0 + g)[d] : 0.0F;
+    }
+    if (tid < GT) {
+        sm_m[tid] = kExcluded;
+        sm_l[tid] = 0.0F;
+        sm_alpha[tid] = 0.0F;
+    }
+    __syncthreads();
+
+    float acc[GT][kVVec];
+#pragma unroll
+    for (unsigned g = 0; g < GT; ++g)
+#pragma unroll
+        for (unsigned d = 0; d < kVVec; ++d) acc[g][d] = 0.0F;
+
+    for (unsigned tile_base = split_begin; tile_base < split_end; tile_base += kFusedTileKeys) {
+        const unsigned tile_n = min(kFusedTileKeys, split_end - tile_base);
+
+        // Phase 1: Vectorized Q*K^T over up to 128 keys using transposed-butterfly reduction.
+        // Issue all kScoreP K loads back-to-back before FMA to saturate GDDR7 Little's Law;
+        // zero-padded sq[g>=group] eliminates all runtime branches in the inner loop.
+        auto shuffle = [](float x, unsigned off) { return __shfl_xor_sync(0xffffffffU, x, static_cast<int>(off)); };
+        auto add = [](float a, float b) { return a + b; };
+        for (unsigned k0_local = warp; k0_local < tile_n; k0_local += static_cast<unsigned>(kScoreP) * kWarps) {
+            float kv[kScoreP][kKVec];
+            if (k_live) {
+#pragma unroll
+                for (int j = 0; j < kScoreP; ++j) {
+                    const unsigned kl = k0_local + static_cast<unsigned>(j) * kWarps;
+                    if (kl < tile_n) {
+                        load_bf16_vec<kKVec>(job.in.k + job.key_offset(row, pos, kv_head, tile_base + kl, k_dim0), kv[j]);
+                    } else {
+#pragma unroll
+                        for (unsigned d = 0; d < kKVec; ++d) kv[j][d] = 0.0F;
+                    }
+                }
+            }
+            float dots[Map::N]{};
+            if (k_live) {
+#pragma unroll
+                for (unsigned d = 0; d < kKVec; ++d) {
+#pragma unroll
+                    for (unsigned g = 0; g < GT; ++g) {
+                        const float qv = smem.tile.sq[g][d][lane];
+#pragma unroll
+                        for (int j = 0; j < kScoreP; ++j)
+                            dots[j * kScoreGT + static_cast<int>(g)] =
+                                fmaf(qv, kv[j][d], dots[j * kScoreGT + static_cast<int>(g)]);
+                    }
+                }
+            }
+            reduce<Map::N>(dots, lane, shuffle, add);
+            const unsigned kl = k0_local + Map::position(lane) * kWarps;
+            if (kl < tile_n && (lane & replica_mask(Map::N)) == 0U) {
+#pragma unroll
+                for (int i = 0; i < Map::C; ++i) {
+                    const unsigned g = Map::head(lane, i);
+                    smem.tile.sp[kl][g] = dots[i] * scale_l2;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Phase 2: Online softmax over the 128-key SMEM tile (1 warp per query head, 4 keys/lane).
+        if (warp < GT) {
+            const unsigned g = warp;
+            const bool g_live = g < group;
+            float s[4];
+            float tmax = kExcluded;
+#pragma unroll
+            for (unsigned u = 0; u < 4U; ++u) {
+                const unsigned idx = lane + u * 32U;
+                s[u] = (g_live && idx < tile_n) ? smem.tile.sp[idx][g] : kExcluded;
+                tmax = fmaxf(tmax, s[u]);
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffU, tmax, off));
+            const float m_old = sm_m[g];
+            const float m_new = fmaxf(m_old, tmax);
+            const float alpha = (m_old == kExcluded || !g_live) ? 0.0F : fast_exp2f(m_old - m_new);
+            float l_tile = 0.0F;
+#pragma unroll
+            for (unsigned u = 0; u < 4U; ++u) {
+                const unsigned idx = lane + u * 32U;
+                const float p = (g_live && idx < tile_n) ? fast_exp2f(s[u] - m_new) : 0.0F;
+                if (idx < tile_n) smem.tile.sp[idx][g] = p;
+                l_tile += p;
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                l_tile += __shfl_xor_sync(0xffffffffU, l_tile, off);
+            if (lane == 0U && g_live) {
+                sm_m[g] = m_new;
+                sm_l[g] = fmaf(sm_l[g], alpha, l_tile);
+                sm_alpha[g] = alpha;
+            }
+        }
+        __syncthreads();
+
+        // Phase 3: Rescale acc ONCE per 128 keys, then 4-way pipelined vectorized V accumulation
+        // with zero inner-loop branches.
+        if (v_live) {
+#pragma unroll
+            for (unsigned g = 0; g < GT; ++g) {
+                const float alpha = sm_alpha[g];
+#pragma unroll
+                for (unsigned d = 0; d < kVVec; ++d) acc[g][d] *= alpha;
+            }
+            unsigned k_local = v_kgrp;
+            for (; k_local + 3U * kVKeyGroups < tile_n; k_local += 4U * kVKeyGroups) {
+                float vv0[kVVec], vv1[kVVec], vv2[kVVec], vv3[kVVec];
+                const unsigned k0 = k_local;
+                const unsigned k1 = k_local + kVKeyGroups;
+                const unsigned k2 = k_local + 2U * kVKeyGroups;
+                const unsigned k3 = k_local + 3U * kVKeyGroups;
+                load_bf16_vec<kVVec>(job.in.v + job.key_offset(row, pos, kv_head, tile_base + k0, v_dim0), vv0);
+                load_bf16_vec<kVVec>(job.in.v + job.key_offset(row, pos, kv_head, tile_base + k1, v_dim0), vv1);
+                load_bf16_vec<kVVec>(job.in.v + job.key_offset(row, pos, kv_head, tile_base + k2, v_dim0), vv2);
+                load_bf16_vec<kVVec>(job.in.v + job.key_offset(row, pos, kv_head, tile_base + k3, v_dim0), vv3);
+#pragma unroll
+                for (unsigned g = 0; g < GT; ++g) {
+                    const float p0 = smem.tile.sp[k0][g];
+                    const float p1 = smem.tile.sp[k1][g];
+                    const float p2 = smem.tile.sp[k2][g];
+                    const float p3 = smem.tile.sp[k3][g];
+#pragma unroll
+                    for (unsigned d = 0; d < kVVec; ++d) {
+                        float a = acc[g][d];
+                        a = fmaf(p0, vv0[d], a);
+                        a = fmaf(p1, vv1[d], a);
+                        a = fmaf(p2, vv2[d], a);
+                        a = fmaf(p3, vv3[d], a);
+                        acc[g][d] = a;
+                    }
+                }
+            }
+            for (; k_local < tile_n; k_local += kVKeyGroups) {
+                float vv[kVVec];
+                load_bf16_vec<kVVec>(job.in.v + job.key_offset(row, pos, kv_head, tile_base + k_local, v_dim0), vv);
+#pragma unroll
+                for (unsigned g = 0; g < GT; ++g) {
+                    const float p = smem.tile.sp[k_local][g];
+#pragma unroll
+                    for (unsigned d = 0; d < kVVec; ++d) acc[g][d] = fmaf(p, vv[d], acc[g][d]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Finalize: reduce partial acc across kVKeyGroups in SMEM (reusing tile union) and write output/split.
+    // Keep the loop bound compile-time (GT) with #pragma unroll so acc[GT][kVVec] stays 100% in registers (STACK:0).
+#pragma unroll
+    for (unsigned g = 0; g < GT; ++g) {
+        if (g >= group) break;
+        if constexpr (kVKeyGroups > 1U) {
+            if (v_live) {
+#pragma unroll
+                for (unsigned d = 0; d < kVVec; ++d) smem.red[v_kgrp][v_dim0 + d] = acc[g][d];
+            }
+            __syncthreads();
+        }
+        if (v_kgrp == 0U) {
+            const float cta_m = sm_m[g];
+            const float cta_l = sm_l[g];
+            if constexpr (!SingleSplit) {
+                if (v_dim_tid == 0U) {
+                    job.maxima(rh0 + g)[split] = cta_m;
+                    job.denoms(rh0 + g)[split] = cta_l;
+                }
+            }
+            if (v_live) {
+                const float inv_l = SingleSplit ? (1.0F / cta_l) : 1.0F;
+#pragma unroll
+                for (unsigned d = 0; d < kVVec; ++d) {
+                    float total = (kVKeyGroups > 1U) ? smem.red[0][v_dim0 + d] : acc[g][d];
+                    if constexpr (kVKeyGroups > 1U) {
+#pragma unroll
+                        for (unsigned kg = 1U; kg < kVKeyGroups; ++kg) total += smem.red[kg][v_dim0 + d];
+                    }
+                    if constexpr (SingleSplit) job.store(row, head0 + g, v_dim0 + d, total * inv_l);
+                    else job.partial(rh0 + g, split)[v_dim0 + d] = total;
+                }
+            }
+        }
+        if constexpr (kVKeyGroups > 1U) __syncthreads();
+    }
+}
+
+// Generic runtime-head_dim / unaligned fused online-softmax FlashDecoding kernel.
+template <bool SingleSplit, class Work>
+__global__ void __launch_bounds__(256, 1) fused_flash_decode_generic(Work job, unsigned num_splits, bool overlap) {
+    ::strix::cuda_core::resident_tail::enter_if(overlap);
+    constexpr float kLog2E = 1.4426950408889634F;
+    constexpr float kExcluded = attn_core::mask::excluded_score;
+    constexpr unsigned kMaxLaneSteps = kMaxHeadDim / 32U;
+
+    __shared__ float warp_m[kWarps][kMaxGroup];
+    __shared__ float warp_l[kWarps][kMaxGroup];
+    __shared__ union {
+        float sq[kMaxGroup][kMaxHeadDim];
+        float red[kWarps][kMaxHeadDim];
+    } smem;
+
+    const auto& spec = job.plan.spec;
+    const unsigned dim = spec.head_dim;
+    const unsigned row = blockIdx.x, kv_head = blockIdx.y, split = blockIdx.z;
+    const unsigned first = job.row_start(row);
+    if (!job.valid_start(first)) return;
+    const unsigned pos = job.position(first, row);
+    const unsigned lo = job.first_key(pos);
+    const unsigned end = pos + 1U;
+    const unsigned group = job.plan.group;
+    const unsigned head0 = kv_head * group;
+    const auto rh0 = job.row_head(row, head0);
+
+    unsigned split_begin = lo;
+    unsigned split_end = end;
+    if constexpr (!SingleSplit) {
+        const unsigned total_keys = end - lo;
+        const unsigned chunk = (total_keys + num_splits - 1U) / num_splits;
+        split_begin = lo + split * chunk;
+        split_end = min(end, split_begin + chunk);
+        if (split_begin >= split_end) {
+            if (threadIdx.x < group) {
+                job.maxima(rh0 + threadIdx.x)[split] = kExcluded;
+                job.denoms(rh0 + threadIdx.x)[split] = 0.0F;
+            }
+            return;
+        }
+    }
+
+    const unsigned tid = threadIdx.x, lane = tid & 31U, warp = tid >> 5;
+    const float scale_l2 = spec.scale * kLog2E;
+
+    for (unsigned i = tid; i < group * dim; i += kSplitKeys) {
+        const unsigned g = i / dim, d = i % dim;
+        smem.sq[g][d] = job.query(row, head0 + g)[d];
+    }
+    __syncthreads();
+
+    float m[kMaxGroup], l[kMaxGroup];
+    float acc[kMaxGroup][kMaxLaneSteps];
+#pragma unroll
+    for (unsigned g = 0; g < kMaxGroup; ++g) {
+        m[g] = kExcluded;
+        l[g] = 0.0F;
+#pragma unroll
+        for (unsigned s = 0; s < kMaxLaneSteps; ++s) acc[g][s] = 0.0F;
+    }
+
+    for (unsigned p = split_begin + warp; p < split_end; p += kWarps) {
+        const auto* k_ptr = job.in.k + job.key_offset(row, pos, kv_head, p);
+        float dot[kMaxGroup]{};
+        for (unsigned d = lane; d < dim; d += 32U) {
+            const float kv = __bfloat162float(__ldg(k_ptr + d));
+            for (unsigned g = 0; g < group; ++g) dot[g] = fmaf(smem.sq[g][d], kv, dot[g]);
+        }
+        for (unsigned g = 0; g < group; ++g) {
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) dot[g] += __shfl_xor_sync(0xffffffffU, dot[g], off);
+        }
+        const auto* v_ptr = job.in.v + job.key_offset(row, pos, kv_head, p);
+        float alpha_g[kMaxGroup], w_g[kMaxGroup];
+        for (unsigned g = 0; g < group; ++g) {
+            const float sc = dot[g] * scale_l2;
+            const float m_new = fmaxf(m[g], sc);
+            const float alpha = (m[g] == kExcluded) ? 0.0F : fast_exp2f(m[g] - m_new);
+            const float w = fast_exp2f(sc - m_new);
+            l[g] = fmaf(l[g], alpha, w);
+            m[g] = m_new;
+            alpha_g[g] = alpha;
+            w_g[g] = w;
+        }
+        for (unsigned s = 0, d = lane; d < dim; ++s, d += 32U) {
+            const float vv = __bfloat162float(__ldg(v_ptr + d));
+            for (unsigned g = 0; g < group; ++g)
+                acc[g][s] = fmaf(w_g[g], vv, acc[g][s] * alpha_g[g]);
+        }
+    }
+
+    if (lane == 0U) {
+        for (unsigned g = 0; g < group; ++g) {
+            warp_m[warp][g] = m[g];
+            warp_l[warp][g] = l[g];
+        }
+    }
+    __syncthreads();
+
+    for (unsigned g = 0; g < group; ++g) {
+        float cta_m = warp_m[0][g];
+#pragma unroll
+        for (unsigned w = 1U; w < kWarps; ++w) cta_m = fmaxf(cta_m, warp_m[w][g]);
+        const float w_scale = (m[g] == kExcluded) ? 0.0F : fast_exp2f(m[g] - cta_m);
+        for (unsigned s = 0, d = lane; d < dim; ++s, d += 32U)
+            smem.red[warp][d] = acc[g][s] * w_scale;
+        __syncthreads();
+        if (warp == 0U) {
+            float cta_l = 0.0F;
+#pragma unroll
+            for (unsigned w = 0; w < kWarps; ++w) {
+                const float wm = warp_m[w][g];
+                if (wm != kExcluded) cta_l = fmaf(warp_l[w][g], fast_exp2f(wm - cta_m), cta_l);
+            }
+            if constexpr (!SingleSplit) {
+                if (lane == 0U) {
+                    job.maxima(rh0 + g)[split] = cta_m;
+                    job.denoms(rh0 + g)[split] = cta_l;
+                }
+            }
+            const float inv_l = SingleSplit ? (1.0F / cta_l) : 1.0F;
+            for (unsigned d = lane; d < dim; d += 32U) {
+                float total = smem.red[0][d];
+#pragma unroll
+                for (unsigned w = 1U; w < kWarps; ++w) total += smem.red[w][d];
+                if constexpr (SingleSplit) job.store(row, head0 + g, d, total * inv_l);
+                else job.partial(rh0 + g, split)[d] = total;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <class Work>
+__global__ void __launch_bounds__(256) merge_online_splits(Work job, unsigned num_splits, bool overlap) {
+    ::strix::cuda_core::resident_tail::enter_if(overlap);
+    constexpr float kExcluded = attn_core::mask::excluded_score;
+    __shared__ float sw[kMaxFusedSplits];
+    const auto& spec = job.plan.spec;
+    const unsigned first = [&] {
+        if constexpr (std::is_same_v<Work, Job>) return job.first();
+        else return job.row_start(blockIdx.y);
+    }();
+    if (!job.valid_start(first)) return;
+    const unsigned head = blockIdx.x, row = blockIdx.y;
+    const auto rh = job.row_head(row, head);
+
+    if (threadIdx.x < 32U) {
+        const unsigned lane = threadIdx.x;
+        float m_all = kExcluded;
+        for (unsigned c = lane; c < num_splits; c += 32U)
+            m_all = fmaxf(m_all, job.maxima(rh)[c]);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            m_all = fmaxf(m_all, __shfl_xor_sync(0xffffffffU, m_all, off));
+        float l_all = 0.0F;
+        for (unsigned c = lane; c < num_splits; c += 32U) {
+            const float ms = job.maxima(rh)[c];
+            const float ls = job.denoms(rh)[c];
+            const float sc = (ms == kExcluded || ls == 0.0F) ? 0.0F : fast_exp2f(ms - m_all);
+            sw[c] = sc;
+            l_all = fmaf(ls, sc, l_all);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            l_all += __shfl_xor_sync(0xffffffffU, l_all, off);
+        const float inv_l = l_all > 0.0F ? (1.0F / l_all) : 0.0F;
+        for (unsigned c = lane; c < num_splits; c += 32U) sw[c] *= inv_l;
+    }
+    __syncthreads();
+
+    for (unsigned d = threadIdx.x; d < spec.head_dim; d += kSplitKeys) {
+        float acc = 0.0F;
+        for (unsigned c = 0; c < num_splits; ++c) {
+            const float w = sw[c];
+            if (w != 0.0F) acc = fmaf(w, job.partial(rh, c)[d], acc);
+        }
+        job.store(row, head, d, acc);
+    }
+}
+
+template <unsigned Dim, bool SingleSplit, class Work>
+cudaError_t launch_fused_vec_group(Work job, unsigned num_splits, dim3 grid, cudaStream_t stream) {
+    const auto kernel = job.plan.group <= 2U ? fused_flash_decode_vec<2U, Dim, SingleSplit, Work>
+        : (job.plan.group <= 4U ? fused_flash_decode_vec<4U, Dim, SingleSplit, Work>
+        : (job.plan.group <= 6U ? fused_flash_decode_vec<6U, Dim, SingleSplit, Work>
+        : fused_flash_decode_vec<8U, Dim, SingleSplit, Work>));
+    return ::strix::cuda_core::resident_tail::launch_step(kernel, grid, kSplitKeys, 0, stream, job, num_splits);
+}
+
+template <unsigned Dim, class Work>
+bool kv_vec_aligned(const Work& job) {
+    if constexpr (Dim == 0U) {
+        return false;
+    } else {
+        constexpr unsigned kVecElems = (Dim == 64U) ? 2U : (Dim == 96U || Dim == 128U) ? 4U
+                                     : (Dim == 192U || Dim == 256U) ? 8U : 16U;
+        constexpr std::uintptr_t kAlignBytes = kVecElems >= 8U ? 16U : std::uintptr_t{kVecElems} * sizeof(__nv_bfloat16);
+        if ((reinterpret_cast<std::uintptr_t>(job.in.k) % kAlignBytes) != 0U ||
+            (reinterpret_cast<std::uintptr_t>(job.in.v) % kAlignBytes) != 0U)
+            return false;
+        if constexpr (std::is_same_v<Work, PositionJob>) {
+            if (job.map.slot != nullptr && ((job.map.slot_stride * sizeof(__nv_bfloat16)) % kAlignBytes) != 0U)
+                return false;
+        }
+        return true;
+    }
+}
+
+template <unsigned Dim, class Work>
+cudaError_t launch_global_fused(Work job, unsigned splits, cudaStream_t stream) {
+    const auto& spec = job.plan.spec;
+    const unsigned base_ctas = spec.rows * spec.kv_heads;
+    const unsigned max_splits = std::min(splits, kMaxFusedSplits);
+    unsigned num_splits = 1U;
+    if (max_splits > 1U) {
+        // Fit cleanly within full 2-CTA/SM occupancy waves on RTX PRO 6000 (188 SMs x 2 = 376 CTAs/wave)
+        // using floor division so we never spill a tiny tail wave of 8 CTAs onto 184 idle SMs!
+        const unsigned full_wave_splits = 376U / base_ctas;
+        const unsigned two_wave_splits = 752U / base_ctas;
+        if (splits > 2U || job.in.device_position != nullptr) {
+            if (max_splits >= full_wave_splits && full_wave_splits >= 1U) {
+                // For very long contexts with small base_ctas (or multi-row L2 reuse),
+                // prefer 1 full wave (<= 376 CTAs) unless 2 full waves still have >= 512 keys/CTA.
+                const unsigned keys_at_two = (two_wave_splits > 0U) ? (splits * kSplitKeys) / two_wave_splits : 0U;
+                if (two_wave_splits <= max_splits && keys_at_two >= 512U && base_ctas >= 8U)
+                    num_splits = two_wave_splits;
+                else
+                    num_splits = full_wave_splits;
+            } else {
+                num_splits = max_splits;
+            }
+            if (num_splits == 0U) num_splits = 1U;
+        }
+    }
+    // Grid (rows, kv_heads, splits) co-schedules sibling rows on the same KV split for L2 reuse.
+    const dim3 grid(spec.rows, spec.kv_heads, num_splits);
+    const bool use_vec = kv_vec_aligned<Dim>(job);
+    if (num_splits == 1U) {
+        if constexpr (Dim != 0U) {
+            if (use_vec) return launch_fused_vec_group<Dim, true>(job, 1U, grid, stream);
+        }
+        return ::strix::cuda_core::resident_tail::launch_step(
+            fused_flash_decode_generic<true, Work>, grid, kSplitKeys, 0, stream, job, 1U);
+    }
+    cudaError_t status = cudaSuccess;
+    if constexpr (Dim != 0U) {
+        if (use_vec) status = launch_fused_vec_group<Dim, false>(job, num_splits, grid, stream);
+        else status = ::strix::cuda_core::resident_tail::launch_step(
+            fused_flash_decode_generic<false, Work>, grid, kSplitKeys, 0, stream, job, num_splits);
+    } else {
+        status = ::strix::cuda_core::resident_tail::launch_step(
+            fused_flash_decode_generic<false, Work>, grid, kSplitKeys, 0, stream, job, num_splits);
+    }
+    if (status != cudaSuccess) return status;
+    return ::strix::cuda_core::resident_tail::launch_step(
+        merge_online_splits<Work>, dim3(spec.heads, spec.rows), kSplitKeys, 0, stream, job, num_splits);
+}
+
+template <unsigned Dim, class Work>
+cudaError_t launch_global(Work job, unsigned splits, cudaStream_t stream) {
+    if (fused_flash_decode_enabled()) return launch_global_fused<Dim>(job, splits, stream);
+    return launch_global_legacy<Dim>(job, splits, stream);
 }
 
 // Prepared BF16 fallback for dimensions and views outside the native flash ABI.
@@ -597,6 +1194,15 @@ cudaError_t decode_position_split(const DecodePlan& plan, const DecodeInput& in,
                                  in.first_position, in.device_position}, out, scratch}, geometry, map};
     const unsigned splits = map.pos || in.device_position ? geometry.split_count() :
         attn_core::position_split(in.first_position + spec.rows - 1U) + 1U;
+    if (fused_flash_decode_enabled()) {
+        namespace hs = ::strix::attn::head_shapes;
+        cudaError_t status = cudaSuccess;
+        const bool member = [&]<std::size_t... I>(std::index_sequence<I...>) {
+            return ((plan.dim_class == hs::kDecodeDimClasses[I] &&
+                     (status = launch_global_fused<hs::kDecodeDimClasses[I]>(job, splits, stream), true)) || ...);
+        }(std::make_index_sequence<std::size(hs::kDecodeDimClasses)>{});
+        return member ? status : launch_global_fused<0>(job, splits, stream);
+    }
     if (spec.head_dim == kLaneVectorDim) return launch_global<kLaneVectorDim>(job, splits, stream);
     return launch_global<0>(job, splits, stream);
 }

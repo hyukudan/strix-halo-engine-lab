@@ -60,6 +60,8 @@ struct DeviceExchangeStats {
     double tx_tail = 0.0;  // flag written -> every TX complete
     std::uint64_t timed = 0;
     double scatter_gpu = 0.0, wait_gpu = 0.0, gather_gpu = 0.0; // scatter kernel; scatter end -> gather start; gather kernel
+    double exposed_wait_gpu = 0.0; // before hipStreamWaitValue64 -> gather start (includes marker/release overhead; eager bidirectional timed exchanges)
+    std::uint64_t batched_steps = 0; // SGU_IOC_STEP single-ioctl batched submissions executed
 };
 
 // Identity of one collective, carried in-band and checked by the receiver (as the host path's trailer).
@@ -208,6 +210,11 @@ public:
     // Everything both ranks must have identical for the parts of a message to be cut the same way and land in the
     // same slots: wire format version, link count, depth, slot bytes, min_part, split rule.
     [[nodiscard]] virtual std::string parameters() const = 0;
+    // Setup only (collective on both ranks, before the first exchange): runs one minimal device-direct round trip
+    // across all active rings to eagerly load the HIP scatter/gather code object, initialize hipStreamWaitValue64
+    // signal waits, touch DMA-BUF arenas from compute, and wake the progress worker without altering sequence
+    // numbers, stats, or steady-state behavior.
+    virtual void warmup() {}
 };
 
 // Imports and arms every link, then returns the exchange engine. Both ranks pass their links in the same
@@ -258,8 +265,9 @@ struct GpuDirectRing {
     [[nodiscard]] std::string key_token() const { auto k = name.substr(0, name.find(' ')); return k.empty() ? "-" : k; }
 };
 struct GpuDirectBootstrapOptions {
-    bool spread_cables = false; // spread rank 0's latency order across controllers and cables
+    bool spread_cables = false; // spread lower rank's latency order across controllers and cables
     std::span<const std::uint32_t> rates_mbps{}; // local ring order, empty to keep the exchange's existing weights
+    std::uint32_t peer_rank = ~std::uint32_t{0}; // global peer rank (~0U keeps legacy 2-rank 1U - rank)
 };
 [[nodiscard]] std::string gpu_direct_bootstrap(GpuDirectLinks& exchange, std::uint32_t rank, Transport& control,
                                                const std::vector<GpuDirectRing>& rings, std::uint64_t nonce,

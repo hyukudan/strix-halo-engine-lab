@@ -1,8 +1,21 @@
 #include "dist_gpu_queue_fixture.hpp"
 
+#include <cstddef>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <cstdio>
+
+static_assert(SGU_CAP_BATCH_STEP == 512U && SGU_STEP_MAX_OPS == 8U);
+static_assert(sizeof(sgu_step_op) == 72 && alignof(sgu_step_op) == 8);
+static_assert(offsetof(sgu_step_op, handle) == 16);
+static_assert(offsetof(sgu_step_op, payload_bytes) == 40);
+static_assert(offsetof(sgu_step_op, result) == 56);
+static_assert(offsetof(sgu_step_op, reserved) == 64);
+static_assert(sizeof(sgu_step) == 696 && alignof(sgu_step) == 8);
+static_assert(offsetof(sgu_step, count) == 104);
+static_assert(offsetof(sgu_step, ops) == 120);
+static_assert(_IOC_TYPE(SGU_IOC_STEP) == 0xb7 && _IOC_NR(SGU_IOC_STEP) == 0x52 &&
+              _IOC_SIZE(SGU_IOC_STEP) == 696 && _IOC_DIR(SGU_IOC_STEP) == (_IOC_READ | _IOC_WRITE));
 
 namespace {
 using namespace strix::test::gpu_queue;
@@ -113,6 +126,67 @@ void check_terminal(bool lean, Error fault) {
     if (fault == Error::tx) require(events.size() == 1, "scanned a TX failure for RX diagnostics");
     require(q.release(), "failed EVENT cleanup");
 }
+
+enum class StepFault { none, eagain_non_submit, bad_fence, bad_completed, bad_frames, dirty_tail };
+void check_batch_step_safety(StepFault fault) {
+    Endpoint fake;
+    fake.side.support_batch_step = true;
+    unsigned step_calls = 0;
+    const auto base_ioctl = fake.io.ioctl_call;
+    fake.io.ioctl_call = [&](unsigned long cmd, void* arg) -> GpuQueueSyscall {
+        auto rc = base_ioctl(cmd, arg);
+        if (cmd != SGU_IOC_STEP) return rc;
+        ++step_calls;
+        auto& s = *static_cast<sgu_step*>(arg);
+        switch (fault) {
+        case StepFault::none: break;
+        case StepFault::eagain_non_submit:
+            s.completed = 0;
+            return {-1, EAGAIN};
+        case StepFault::bad_fence:
+            ++s.fence.import_generation;
+            break;
+        case StepFault::bad_completed:
+            --s.completed;
+            break;
+        case StepFault::bad_frames:
+            ++s.ops[s.count - 1U].queued_frames;
+            break;
+        case StepFault::dirty_tail:
+            s.ops[s.count].reserved = 1;
+            break;
+        }
+        return rc;
+    };
+    fake.io.ioctl_owned = fake.io.ioctl_call;
+    LinuxGpuQueue q(fake.io, fake.expected);
+    require(q.batch_step_supported(), "SGU_CAP_BATCH_STEP not detected");
+    q.import_pool(fake.pool(), 1, 5);
+    q.arm();
+    // Prepare, submit, complete, consume RX slot 0, then coalesce RETIRE(slot 0) + PREPARE/SUBMIT(slot 0) in 1 step.
+    const auto first = q.prepare(SGU_DIRECTION_RX, 0, 1, 4096, SGU_TERMINAL_HEADER_BYTES);
+    require(q.submit(first), "initial submit");
+    fake.side.complete(fake.side.ops.at(first.handle), false);
+    const auto done = q.poll();
+    require(done && done->operation == first, "initial completion");
+    q.gpu_consumed(first);
+
+    GpuQueueStepBatch batch;
+    batch.push_retire(first);
+    batch.push_prepare_submit(SGU_DIRECTION_RX, 0, 2, 4096, SGU_TERMINAL_HEADER_BYTES);
+    if (fault == StepFault::none) {
+        const auto res = q.execute_step(batch, {});
+        require(res.used_batch_ioctl && step_calls == 1U && res.prepared_count == 1U && res.operations[0].sequence == 2U,
+                "same-slot RETIRE + PREPARE_SLOT + SUBMIT failed to coalesce into 1 SGU_IOC_STEP");
+        require(!q.failed() && q.release(), "clean batch step release");
+    } else {
+        bool caught = false;
+        try { (void)q.execute_step(batch, {}); }
+        catch (const std::runtime_error&) { caught = true; }
+        require(caught && q.failed(), "malformed SGU_IOC_STEP reply did not poison queue");
+        require(q.release(), "poisoned SGU_IOC_STEP cleanup");
+    }
+}
 } // namespace
 
 int main() try {
@@ -124,6 +198,9 @@ int main() try {
                            Error::foreign, Error::cursor, Error::incomplete, Error::changed_status,
                            Error::wrong_handle, Error::empty})
             check_terminal(lean, fault);
+    for (auto fault : {StepFault::none, StepFault::eagain_non_submit, StepFault::bad_fence,
+                       StepFault::bad_completed, StepFault::bad_frames, StepFault::dirty_tail})
+        check_batch_step_safety(fault);
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());

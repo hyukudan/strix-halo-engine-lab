@@ -5,6 +5,7 @@
 #include "te_fixture_io.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <cstring>
@@ -207,6 +208,117 @@ int main(int argc, char** argv) {
         check(rejects([&] { fio::check_dims(10, 9, 2, 5); }), "compare: short reference rejected");
         check(rejects([&] { fio::check_dims(9, 10, 2, 5); }), "compare: short output rejected");
         check(rejects([&] { fio::check_dims(11, 10, 2, 5); }), "compare: long output rejected");
+    }
+    // ComfyUI single-file NVFP4 adapter unit tests
+    {
+        // unswizzle_bscale_128x4 roundtrip on [256, 8]
+        constexpr std::int64_t R = 256, C = 8;
+        std::vector<std::uint8_t> row_major(static_cast<std::size_t>(R * C));
+        std::vector<std::uint8_t> swizzled(static_cast<std::size_t>(R * C));
+        std::vector<std::uint8_t> roundtrip(static_cast<std::size_t>(R * C));
+        const std::int64_t cb = C / 4;
+        for (std::int64_t r = 0; r < R; ++r) {
+            for (std::int64_t c = 0; c < C; ++c) {
+                const auto val = static_cast<std::uint8_t>((r * 31 + c * 7) & 0xFF);
+                row_major[static_cast<std::size_t>(r * C + c)] = val;
+                const std::int64_t rb_i = r / 128, r4_i = (r / 32) % 4, r32_i = r % 32;
+                const std::int64_t cb_i = c / 4, c4_i = c % 4;
+                const std::int64_t si = (((rb_i * cb + cb_i) * 32 + r32_i) * 4 + r4_i) * 4 + c4_i;
+                swizzled[static_cast<std::size_t>(si)] = val;
+            }
+        }
+        unswizzle_bscale_128x4(swizzled.data(), roundtrip.data(), R, C);
+        check(roundtrip == row_major, "comfy: unswizzle_bscale_128x4 roundtrip");
+        check(rejects([&] { unswizzle_bscale_128x4(swizzled.data(), roundtrip.data(), 100, 8); }),
+              "comfy: unswizzle rejects non-multiple-of-128 rows");
+        check(rejects([&] { unswizzle_bscale_128x4(swizzled.data(), roundtrip.data(), 128, 6); }),
+              "comfy: unswizzle rejects non-multiple-of-4 cols");
+        check(comfy_linear_base(0, "q") == "model.layers.0.self_attn.q_proj", "comfy: linear base q");
+        check(comfy_linear_base(49, "down") == "model.layers.49.mlp.down_proj", "comfy: linear base down");
+        check(rejects([&] { (void)comfy_linear_base(0, "bogus"); }), "comfy: rejects unknown linear");
+        check(comfy_vision_name("v.blocks.0.norm1.weight") == "visual.blocks.0.norm1.weight", "comfy: vision name map");
+        check(rejects([&] { (void)comfy_vision_name("blocks.0.norm1.weight"); }), "comfy: rejects bad vision prefix");
+        check(!is_comfy_single_file(g_dir), "comfy: directory is not single-file");
+        check(is_comfy_single_file(g_dir + "/ok.safetensors"), "comfy: .safetensors file detected");
+        check(!is_comfy_single_file(g_dir + "/te-pack.json"), "comfy: .json is not single-file");
+    }
+    // Optional real read-only integration test on ComfyUI Qwen3-VL-32B NVFP4 AWQ checkpoint
+    {
+        std::string real_path;
+        for (const char* cand : {
+                 "/mnt/d/comfyui/ComfyUI/models/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+                 "D:/comfyui/ComfyUI/models/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"}) {
+            std::error_code ec;
+            if (std::filesystem::exists(cand, ec) && !ec) {
+                real_path = cand;
+                break;
+            }
+        }
+        if (!real_path.empty()) {
+            bool ok = false;
+            try {
+                check(is_comfy_single_file(real_path), "comfy real: detected as single-file");
+                SafetensorsFile f(real_path);
+                const auto m = read_comfy_manifest(f);
+                check(m.format == "h3-te-comfy-nvfp4-1", "comfy real: format");
+                check(m.n_layers == 50 && m.hidden == 5120 && m.ffn == 25600 && m.n_heads == 64 && m.n_kv_heads == 8 &&
+                          m.head_dim == 128 && m.vocab == 151936 && m.rms_eps == 1e-6 && m.rope_theta == 5000000.0 &&
+                          !m.final_norm && m.mrope_interleaved &&
+                          m.mrope_sections == std::vector<std::int64_t>{24, 20, 20},
+                      "comfy real: derived Qwen3-VL-32B geometry");
+                check(m.json_sha256.size() == 64, "comfy real: header digest");
+                // Spot-check embed_tokens row 0
+                const auto& emb = f.expect("model.embed_tokens.weight", "I8", {151936, 5120});
+                const auto& emb_sc = f.expect("model.embed_tokens.weight_scale", "F32", {151936, 1});
+                check(emb.bytes() == 151936ULL * 5120ULL && emb_sc.bytes() == 151936ULL * 4ULL,
+                      "comfy real: embed_tokens shapes");
+                // Decode layer 0 o_proj NVFP4 tensors & verify 128x4 unswizzle correlation with pre_quant_scale
+                const std::string obase = comfy_linear_base(0, "o");
+                const auto& ow = f.expect(obase + ".weight", "U8", {5120, 4096});
+                const float ts = f.read_f32_scalar(obase + ".weight_scale_2");
+                check(ow.bytes() == 5120ULL * 4096ULL && std::isfinite(ts) && ts > 0.0F, "comfy real: layer 0 o_proj");
+                const auto ps_raw = f.read_vector<std::uint16_t>(obase + ".pre_quant_scale", "BF16", {8192});
+                std::vector<std::uint8_t> bscale(5120ULL * 512ULL);
+                read_bscale_unswizzled(f, obase + ".weight_scale", 5120, 512, bscale.data(), bscale.size());
+                auto e4m3_to_f32 = [](std::uint8_t b) -> float {
+                    const int s = (b >> 7) & 1, e = (b >> 3) & 0xF, mt = b & 7;
+                    float v = e == 0 ? std::ldexp(float(mt), -9) : std::ldexp(1.0F + float(mt) / 8.0F, e - 7);
+                    return s ? -v : v;
+                };
+                std::vector<double> lb(512, 0.0), ls(512, 0.0);
+                for (std::size_t c = 0; c < 512; ++c) {
+                    double acc_b = 0.0;
+                    for (std::size_t r = 0; r < 5120; ++r)
+                        acc_b += std::log2(std::max(1e-30, double(std::fabs(e4m3_to_f32(bscale[r * 512 + c])))));
+                    lb[c] = acc_b / 5120.0;
+                    double acc_s = 0.0;
+                    for (std::size_t j = 0; j < 16; ++j)
+                        acc_s += std::log2(std::max(1e-30, double(std::fabs(bf16_to_float(ps_raw[c * 16 + j])))));
+                    ls[c] = acc_s / 16.0;
+                }
+                double mb = 0.0, ms = 0.0;
+                for (std::size_t c = 0; c < 512; ++c) { mb += lb[c]; ms += ls[c]; }
+                mb /= 512.0; ms /= 512.0;
+                double num = 0.0, db = 0.0, ds = 0.0;
+                for (std::size_t c = 0; c < 512; ++c) {
+                    const double xb = lb[c] - mb, xs = ls[c] - ms;
+                    num += xb * xs; db += xb * xb; ds += xs * xs;
+                }
+                const double corr = num / std::sqrt(db * ds);
+                std::printf("comfy real: layer 0 o_proj unswizzled bscale/prescale corr=%.4f tscale=%.6g\n", corr, double(ts));
+                check(corr < -0.5, "comfy real: layer 0 o_proj bscale unswizzle corr < -0.5");
+                // Vision tower present
+                check(f.has(comfy_vision_name("v.patch_embed.proj.weight")) &&
+                          f.has(comfy_vision_name("v.blocks.26.mlp.linear_fc2.weight")),
+                      "comfy real: vision tower tensors present");
+                ok = true;
+            } catch (const std::exception& e) {
+                std::printf("  comfy real threw: %s\n", e.what());
+            }
+            check(ok, "comfy real: read-only open and decode");
+        } else {
+            std::printf("comfy real: SKIP (file not found)\n");
+        }
     }
     std::printf("pack reader: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;

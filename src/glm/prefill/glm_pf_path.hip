@@ -470,7 +470,7 @@ public:
                 v.out = sh_;
             }
             const auto& image = w.i4.on() ? w.i4 : w.prefill_i4;
-            if (image.on() && (w.i4.on() || (wmma_x::enabled() && R > 8U))) {
+            if (image.on() && (w.i4.on() || (!c.decode && wmma_x::enabled() && R > 8U))) {
                 if (!wmma_x::enabled())
                     throw std::invalid_argument("STRIX_GLM_MODEL_FORMAT=fast_i4: the exact prefill identity is refused (STRIX_GLM_PF_WMMA=1)");
                 if (iu4_scratch_.max_rows == 0) throw std::logic_error("stored INT4 scratch was not planned at startup");

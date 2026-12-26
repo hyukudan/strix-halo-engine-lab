@@ -1,5 +1,5 @@
 #pragma once
-// deepseek41 serve, armed instrumentation: per-request draft accounting of one batch step, from host data the step
+// deepseek41 serve: per-request draft accounting of one batch step, from host data the step
 // already holds (no device work). A decoding sequence that steps n rows (a window: its last token and n - 1 drafts)
 // verifies n - 1 drafts and keeps accepted + 1 rows, so its generated tokens grow by accepted + 1 (exactly what
 // BatchSpeculator::finish adds to drafts_verified / drafts_accepted). Prompt rows carry no drafts; a plain row or a

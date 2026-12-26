@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "strix/env_flags.hpp"
+#include "strix/pair/int8_g256_wire.hpp"
 #include "strix/core/loop_adapter.hpp"
 #include "strix/core/loop_lora_group.hpp"
 #include "strix/numeric/bf16_bits.hpp"
@@ -56,6 +57,7 @@
 
 namespace strix::core { struct NullSite; }
 namespace strix::attn_core::split_decode { enum class Read : std::uint32_t; }
+namespace strix::attn_core::dense_decode { struct Params; }
 
 namespace strix::qwen35 {
 
@@ -178,17 +180,38 @@ struct HipEngine::Impl {
     std::optional<core::hip_screened_head::ResidentScreen> screen;
     struct ScreenReply {
         HipGreedyRowsReply *host = nullptr, *dev = nullptr;
-        void init() {
-            HK(hipHostMalloc(reinterpret_cast<void**>(&host), sizeof(HipGreedyRowsReply),
+        unsigned capacity = 0;
+        void init(unsigned lanes) {
+            if (host) {
+                (void)hipHostFree(host);
+                host = dev = nullptr;
+                capacity = 0;
+            }
+            HK(hipHostMalloc(reinterpret_cast<void**>(&host), std::size_t(lanes) * sizeof(HipGreedyRowsReply),
                              hipHostMallocMapped | hipHostMallocCoherent));
-            *host = {};
+            std::memset(host, 0, std::size_t(lanes) * sizeof(HipGreedyRowsReply));
             HK(hipHostGetDevicePointer(reinterpret_cast<void**>(&dev), host, 0));
+            capacity = lanes;
         }
         ScreenReply() = default;
         ScreenReply(const ScreenReply&) = delete;
         ScreenReply& operator=(const ScreenReply&) = delete;
         ~ScreenReply() { if (host) (void)hipHostFree(host); }
     } screen_reply;
+    struct DeferredHead {
+        const float* input = nullptr;  // device [rows][H] normalized hidden rows
+        float* output = nullptr;       // device [rows][V] logits buffer
+        unsigned rows = 0;
+        bool contains(const float* ptr, unsigned vocab) const noexcept {
+            if (!rows || !output || !ptr) return false;
+            const auto base = reinterpret_cast<std::uintptr_t>(output);
+            const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+            const auto span = std::size_t(rows) * vocab * sizeof(float);
+            return addr >= base && addr - base < span;
+        }
+    };
+    DeferredHead deferred_trunk_head;
+    DeferredHead deferred_mtp_head;
     unsigned committed = 0, pending = 0;
     bool decode_failed = false;
     struct SlotAllocation {
@@ -196,6 +219,26 @@ struct HipEngine::Impl {
     };
     static constexpr unsigned kKvBlockRows = 64;
     using SlotStorage = std::unique_ptr<std::byte, SlotAllocation>;
+    struct SlotImage {
+        struct Span {
+            std::uint64_t first = 0;
+            std::uint32_t count = 0;
+            std::uint64_t row = 0;
+        };
+        std::uint64_t override_until = 0;
+        std::uint32_t token = 0, pos_extent = 0;
+        std::array<std::uint8_t, 32> axis{};
+        std::vector<Span> spans;
+        std::uint16_t* rows = nullptr;      // device BF16 [image_rows][H]
+        std::int64_t* positions = nullptr;  // device [pos_extent][3] KV-aligned
+        SlotImage() = default;
+        SlotImage(const SlotImage&) = delete;
+        SlotImage& operator=(const SlotImage&) = delete;
+        ~SlotImage() {
+            if (rows) (void)hipFree(rows);
+            if (positions) (void)hipFree(positions);
+        }
+    };
     struct Slot {
         SlotStorage storage;
         std::vector<std::size_t> blocks;
@@ -207,7 +250,11 @@ struct HipEngine::Impl {
         std::uint16_t** kv_table = nullptr;
         std::uint16_t* linear_kv = nullptr;
         SlotStorage mtp_kv;  // MTP K then V, max_positions each (with load_mtp; allocated at the slot's first reset)
+        std::shared_ptr<SlotImage> image;  // opt-in image prompt override; null on text-only slots
     };
+    const SlotImage* active_image = nullptr;  // non-null only during a solo image prefix forward
+    float* mrope_buf = nullptr;               // lazily allocated [rows * rot_dim] M-RoPE (cos, sin) table
+    std::size_t mrope_floats = 0;
     // Lengths, batch layout (row offset, first position), the staged window and its per-group commit: the shared book.
     using SlotGroup = session::SlotBook::Group;
     // Attention run of an MTP pass: rows [row0, row0 + rows) at positions pos .. pos + rows - 1 of one MTP cache.
@@ -411,6 +458,7 @@ struct HipEngine::Impl {
                               &y.a, &y.snorm, &y.out, &y.q, &y.k, &y.v, &y.o, &y.qnorm, &y.knorm}) fn(*t);
         for (auto& y : L) { fr(y.k_cache); fr(y.v_cache); fr(y.v_t); fr(y.k8); fr(y.v8); fr(y.k8_scale); fr(y.v8_scale); }
         fr(fws); fr(ffail); fr(split_ws); fr(kv8_fail); fr(core_ws); fr(core_fail); fr(core_zero);
+        fr(mrope_buf);
         fr(checkpoints); fr(conv_samples);
         for (auto* p : {core_r, x, xn, qkv, z, beta, gate, core, proj, q_in, kk, vv,
                         qn, ctx, gu, logits, wide_logits}) fr(p);
@@ -421,7 +469,7 @@ struct HipEngine::Impl {
         fr(iu4.xh); fr(iu4.g); fr(iu4.u);
         for (auto& y : L) { fr(y.tqkv.data); fr(y.tz.data); fr(y.tconv); fr(y.tdt); fr(y.ta); }
         for (auto* j : {&tp.core, &tp.ctx, &tp.hid, &tp.mlp, &tp.head}) { fr(j->base); fr(j->stride); }
-        fr(tp.sel_vh); fr(tp.slots); fr(tp.picks); fr(tp.bfull); fr(tp.afull); fr(tp.hslots); fr(tp.didx);
+        fr(tp.sel_vh); fr(tp.slots); fr(tp.picks); fr(tp.bfull); fr(tp.afull); fr(tp.hslots); fr(tp.wslots); fr(tp.didx);
         if (stream) (void)hipStreamDestroy(stream);
     }
 
@@ -523,6 +571,9 @@ struct HipEngine::Impl {
         // FP16 conversion; each rank converts its share, the join writes the GEMV's activation rows (bitwise the same).
         bool f16 = false;
         _Float16* hslots = nullptr;  // ranks x slot_floats halves
+        // INT8_G256 wire gathers (STRIX_TP2_WIRE_INT8=1, TP2 only; default off to keep exact FP32/FP16 parity).
+        bool int8_wire = false;
+        std::uint32_t* wslots = nullptr;  // ranks x wire_words(slot_floats) words
         // Split MTP drafter (STRIX_TP_SPLIT_DRAFT): the MTP layer and the draft head by the trunk's shares + split argmax.
         bool split_draft = false;
         int* didx = nullptr;  // kMaxRows: joined subset argmax (compact column) before the id map
@@ -538,9 +589,10 @@ struct HipEngine::Impl {
     }
     float* tp_slot() const { return tp.slots + std::size_t(tp.rank) * tp.slot_floats; }
     void tp_gather(float* rank_slots, unsigned slot_floats, std::size_t bytes);
-    void tp_join(const TpJoin& j, unsigned rows, float* out);
+    void tp_join(const TpJoin& j, unsigned rows, float* out, std::size_t next_bytes = 0U, bool allow_int8 = true);
     void tp_cols(const Tensor& w, const float* xin, unsigned first, unsigned count, float* out, unsigned out_stride, unsigned rows);
-    bool tp_join_x(const TpJoin& j, unsigned rows, float* out, bool need_float = false);
+    bool tp_join_x(const TpJoin& j, unsigned rows, float* out, bool need_float = false, std::size_t next_bytes = 0U);
+    [[nodiscard]] std::size_t tp_join_bytes(const TpJoin& j, unsigned rows, bool f16_path = false) const noexcept;
     void tp_cols_x(const Tensor& w, const float* xin, bool xh_ready, unsigned first, unsigned count, float* out, unsigned out_stride,
                    unsigned rows);
     void tp_gate_up(const Tensor& g, const Tensor& u, const float* xin, float* out, unsigned rows, bool xh_ready = false,
@@ -550,6 +602,9 @@ struct HipEngine::Impl {
     HipRowsOut tp_head(unsigned n, LogitRows want);
     HipRowsOut trunk_hidden(unsigned n);
     const float* head_input(const HipRowsOut& out, unsigned first, unsigned rows);
+    bool try_screen_head(const float* normalized, unsigned rows, int* out, unsigned* status) const;
+    void materialize_head(DeferredHead& d);
+    void materialize_logits(const float* ptr);
     // Columns [first, first + count) of a row-major weight (q8_0 / bf16: output column n = bytes [n, n + 1) x row_bytes):
     // the same kernel on a sub-tensor computes each column with the full tensor's arithmetic (grid over outputs).
     static Tensor tp_sub(const Tensor& w, unsigned first, unsigned count) {
@@ -620,6 +675,9 @@ struct HipEngine::Impl {
     void extend_slot(Slot& slot, unsigned length);
 
     void release_slot(unsigned index);
+    void bind_slot_image(unsigned index, const vision::ImagePromptPlan& plan, const std::array<std::uint8_t, 32>& axis);
+    void clear_slot_image(unsigned index);
+    const float* prepare_mrope(const attn_core::dense_decode::Params& p, const SlotImage& img);
 
     void restore_staged(const SlotGroup& work);
 
@@ -701,19 +759,19 @@ struct HipEngine::Impl {
 
     void gdn_slots(const Layer& y, std::size_t gi, GdnProjections operands, std::span<const SlotGroup> packed, unsigned eager);
 
-    // One-launch slot walking (STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH, default off = one attention launch pair per group): the
-    // groups' K/V sit behind one position space of the shared slot caches, group g at positions [g << shift, ...). Rows
-    // keep the operations of their lone group launch. Not applicable (per-group launches run) past 16 rows / groups, for a
-    // repeated slot, or when 16 << shift would not fit a 32-bit position.
+    // One-launch slot walking (STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH, default on; =0 restores one attention launch pair per
+    // group): the groups' K/V sit behind one position space of the shared slot caches, group g at positions [g << shift, ...).
+    // Rows keep the operations of their lone group launch. Not applicable (per-group launches run) past kRowMapRows rows /
+    // groups, for a repeated slot, or when groups << shift would not fit a 32-bit position.
     static bool attn_one_launch() {
-        static const bool on = strix::envcfg::flag("STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH", false);
+        static const bool on = strix::envcfg::flag("STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH", true);
         return on;
     }
-    // Position-space shift of the group ranges: 1 << shift >= capacity; false when 16 groups of it do not fit 32 bits.
-    bool slot_shift(unsigned& shift) const {
+    // Position-space shift of the group ranges: 1 << shift >= capacity; false when `groups` ranges do not fit 32 bits.
+    bool slot_shift(unsigned groups, unsigned& shift) const {
         shift = 0;
         while ((std::uint64_t(1) << shift) < opt.max_positions) ++shift;
-        return shift <= 28U;
+        return groups != 0U && shift < 32U && (std::uint64_t(groups) << shift) <= (std::uint64_t(1) << 32U);
     }
     bool attention_slots_one(const Layer& y, unsigned layer, std::span<const SlotGroup> packed);
 

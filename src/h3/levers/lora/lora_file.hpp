@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "h3/gemm/ref.hpp"
+#include "strix/weight/admission.hpp"
 
 namespace strix::h3::levers::lora {
 
@@ -53,130 +54,6 @@ inline const LoraIdentity& lora_identity(const std::string& id) {
 }
 
 namespace detail {
-// Minimal strict JSON reader for safetensors headers (objects, arrays, strings, numbers, true / false / null).
-struct Json {
-    enum Kind { kNull, kBool, kNum, kStr, kArr, kObj } kind = kNull;
-    double num = 0;
-    std::string str;
-    std::vector<Json> arr;
-    std::vector<std::pair<std::string, Json>> obj;
-    const Json* get(const std::string& k) const {
-        for (const auto& kv : obj)
-            if (kv.first == k) return &kv.second;
-        return nullptr;
-    }
-};
-class JsonParser {
-public:
-    explicit JsonParser(const std::string& s) : s_(s) {}
-    Json parse() {
-        Json j = value();
-        ws();
-        if (i_ != s_.size()) fail("trailing data");
-        return j;
-    }
-
-private:
-    [[noreturn]] void fail(const char* w) const { throw std::runtime_error(std::string("h3 lora: safetensors header JSON: ") + w + " at " + std::to_string(i_)); }
-    void ws() {
-        while (i_ < s_.size() && (s_[i_] == ' ' || s_[i_] == '\n' || s_[i_] == '\r' || s_[i_] == '\t')) ++i_;
-    }
-    char peek() {
-        ws();
-        if (i_ >= s_.size()) fail("unexpected end");
-        return s_[i_];
-    }
-    void expect(char c) {
-        if (peek() != c) fail("unexpected character");
-        ++i_;
-    }
-    std::string string() {
-        expect('"');
-        std::string o;
-        while (true) {
-            if (i_ >= s_.size()) fail("unterminated string");
-            const char c = s_[i_++];
-            if (c == '"') break;
-            if (c == '\\') {
-                if (i_ >= s_.size()) fail("bad escape");
-                const char e = s_[i_++];
-                switch (e) {
-                    case '"': o += '"'; break;
-                    case '\\': o += '\\'; break;
-                    case '/': o += '/'; break;
-                    case 'b': o += '\b'; break;
-                    case 'f': o += '\f'; break;
-                    case 'n': o += '\n'; break;
-                    case 'r': o += '\r'; break;
-                    case 't': o += '\t'; break;
-                    case 'u':
-                        if (i_ + 4 > s_.size()) fail("bad \\u escape");
-                        i_ += 4;
-                        o += '?';  // metadata text only; tensor names are ASCII
-                        break;
-                    default: fail("bad escape");
-                }
-            } else {
-                o += c;
-            }
-        }
-        return o;
-    }
-    Json value() {
-        Json j;
-        const char c = peek();
-        if ((c == '{' || c == '[') && ++depth_ > 128) fail("nesting too deep");
-        if (c == '{') {
-            j.kind = Json::kObj;
-            ++i_;
-            if (peek() == '}') { ++i_; --depth_; return j; }
-            while (true) {
-                std::string k = string();
-                expect(':');
-                j.obj.emplace_back(std::move(k), value());
-                if (peek() == ',') { ++i_; continue; }
-                expect('}');
-                --depth_;
-                return j;
-            }
-        }
-        if (c == '[') {
-            j.kind = Json::kArr;
-            ++i_;
-            if (peek() == ']') { ++i_; --depth_; return j; }
-            while (true) {
-                j.arr.push_back(value());
-                if (peek() == ',') { ++i_; continue; }
-                expect(']');
-                --depth_;
-                return j;
-            }
-        }
-        if (c == '"') {
-            j.kind = Json::kStr;
-            j.str = string();
-            return j;
-        }
-        if (s_.compare(i_, 4, "true") == 0) { i_ += 4; j.kind = Json::kBool; j.num = 1; return j; }
-        if (s_.compare(i_, 5, "false") == 0) { i_ += 5; j.kind = Json::kBool; return j; }
-        if (s_.compare(i_, 4, "null") == 0) { i_ += 4; return j; }
-        std::size_t used = 0;
-        j.num = std::stod(s_.substr(i_, 32), &used);
-        if (!used) fail("bad number");
-        i_ += used;
-        j.kind = Json::kNum;
-        return j;
-    }
-    const std::string& s_;
-    std::size_t i_ = 0;
-    int depth_ = 0;  // nesting bound as serve::parse_json_unique: deep input is an error, not a stack overflow
-};
-// A safetensors extent (shape dimension or data offset): a non-negative integer that fits the 53-bit double mantissa.
-inline std::uint64_t lora_extent(const Json& j, const std::string& what) {
-    if (j.kind != Json::kNum || !(j.num >= 0.0) || j.num > 9007199254740992.0 || j.num != static_cast<double>(static_cast<std::uint64_t>(j.num)))
-        throw std::runtime_error("h3 lora: bad extent in " + what);
-    return static_cast<std::uint64_t>(j.num);
-}
 inline float f16_to_f32(std::uint16_t h) {
     const std::uint32_t s = (h >> 15U) & 1U, e = (h >> 10U) & 0x1fU, m = h & 0x3ffU;
     float v;
@@ -202,48 +79,19 @@ struct LoraTensorInfo {
 class LoraFile {
 public:
     explicit LoraFile(const std::string& path) : path_(path) {
-        std::ifstream f(path, std::ios::binary);
-        if (!f) throw std::runtime_error("h3 lora: cannot open " + path);
-        std::uint64_t n = 0;
-        f.read(reinterpret_cast<char*>(&n), 8);
-        if (!f || n == 0 || n > (1ULL << 30U)) throw std::runtime_error("h3 lora: bad safetensors header length in " + path);
-        std::string h(n, '\0');
-        f.read(h.data(), static_cast<std::streamsize>(n));
-        if (!f) throw std::runtime_error("h3 lora: truncated header in " + path);
-        data0_ = 8U + n;
-        f.seekg(0, std::ios::end);
-        const std::streamoff file_size = f.tellg();
-        if (!f || file_size < 0 || static_cast<std::uint64_t>(file_size) < data0_)
-            throw std::runtime_error("h3 lora: cannot size " + path);
-        const std::uint64_t data_bytes = static_cast<std::uint64_t>(file_size) - data0_;
-        const detail::Json j = detail::JsonParser(h).parse();
-        if (j.kind != detail::Json::kObj) throw std::runtime_error("h3 lora: header is not an object");
+        weight::TensorIndex index;
+        const auto status = weight::load_safetensors(std::filesystem::path(path), index);
+        if (!status) throw std::runtime_error("h3 lora: " + status.detail + " in " + path);
+        for (const auto& [k, v] : index.metadata) meta_[k] = v;
         bool any_prefixed = false, any_plain = false;
-        for (const auto& kv : j.obj) {
-            if (kv.first == "__metadata__") {
-                for (const auto& m : kv.second.obj) meta_[m.first] = m.second.str;
-                continue;
-            }
+        for (const auto& raw : index.tensors) {
             LoraTensorInfo t;
-            const detail::Json* dt = kv.second.get("dtype");
-            const detail::Json* sh = kv.second.get("shape");
-            const detail::Json* of = kv.second.get("data_offsets");
-            if (!dt || !sh || !of || of->arr.size() != 2) throw std::runtime_error("h3 lora: bad tensor entry " + kv.first);
-            t.dtype = dt->str;
-            std::uint64_t elements = 1;
-            for (const auto& d : sh->arr) {
-                t.shape.push_back(detail::lora_extent(d, kv.first));
-                const std::uint64_t e = t.shape.back();
-                if (e != 0 && elements > UINT64_MAX / e) throw std::runtime_error("h3 lora: shape of " + kv.first + " overflows");
-                elements *= e;
-            }
-            t.begin = detail::lora_extent(of->arr[0], kv.first);
-            t.end = detail::lora_extent(of->arr[1], kv.first);
-            if (t.end < t.begin) throw std::runtime_error("h3 lora: reversed data_offsets of " + kv.first);
-            // read() allocates end - begin bytes: the extent must lie inside the file before anything is allocated
-            if (t.end > data_bytes) throw std::runtime_error("h3 lora: data_offsets of " + kv.first + " past the end of " + path);
-            (kv.first.rfind(kPrefix, 0) == 0 ? any_prefixed : any_plain) = true;
-            tensors_[kv.first] = t;
+            t.dtype = raw.wire_dtype;
+            t.shape = raw.extents;
+            t.begin = raw.payload.range.offset;
+            t.end = raw.payload.range.offset + raw.payload.range.bytes;
+            (raw.name.rfind(kPrefix, 0) == 0 ? any_prefixed : any_plain) = true;
+            tensors_[raw.name] = std::move(t);
         }
         if (any_prefixed && any_plain) throw std::runtime_error("h3 lora: mixed key prefixes in " + path);
         prefix_ = any_prefixed ? kPrefix : "";
@@ -316,7 +164,7 @@ private:
         if (!es) throw std::runtime_error("h3 lora: unsupported dtype " + t.dtype + " of " + name);
         if (t.end - t.begin != count * es) throw std::runtime_error("h3 lora: size mismatch of " + name);
         std::ifstream f(path_, std::ios::binary);
-        f.seekg(static_cast<std::streamoff>(data0_ + t.begin));
+        f.seekg(static_cast<std::streamoff>(t.begin));
         std::vector<char> raw(t.end - t.begin);
         f.read(raw.data(), static_cast<std::streamsize>(raw.size()));
         if (!f) throw std::runtime_error("h3 lora: cannot read " + name);
@@ -343,7 +191,6 @@ private:
         return d;
     }
     std::string path_, prefix_;
-    std::uint64_t data0_ = 0;
     std::map<std::string, LoraTensorInfo> tensors_;
     std::map<std::string, unsigned> modules_;  // bit 0 A, 1 B, 2 alpha
     std::vector<std::string> diffs_;

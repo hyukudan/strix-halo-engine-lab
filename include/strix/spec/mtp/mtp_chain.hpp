@@ -36,6 +36,14 @@
 
 namespace strix::spec {
 
+// Optional synchronous read of one logical MTP output row. Leave ids empty for
+// full vocabulary logits, or supply the token id of each compact candidate.
+template <class E>
+concept MtpLogitsEngine = requires(E& e, const typename E::MtpOut& out, std::uint32_t row,
+                                   std::vector<float>& logits, std::vector<std::uint32_t>& ids) {
+    e.read_mtp_logits(out, row, logits, ids);
+};
+
 template <class E>
 concept MtpFeedEngine = requires(E& e, const std::uint32_t* t, std::uint32_t* h, const float* x, std::uint32_t u) {
     { E::kMtpFeedSlots } -> std::convertible_to<std::uint32_t>;
@@ -173,6 +181,34 @@ public:
         ru_.clear();
         gap_.clear();
         last_rows_ = 0;
+    }
+    // Restore a lane whose engine MTP KV already holds positions [0, position).
+    void restore_position(std::uint32_t position) {
+        reset();
+        mtp_pos_ = position;
+    }
+    // Flush queued rows strictly before `target_pos` into the engine's MTP KV
+    // without disturbing later queued rows or changing draft semantics on a live lane.
+    void flush_kv_through(std::uint32_t target_pos) {
+        settle_prompt();
+        if (target_pos <= mtp_pos_ || next_.empty()) return;
+        const auto n = std::min<std::uint32_t>(target_pos - mtp_pos_, static_cast<std::uint32_t>(next_.size()));
+        if (n == 0U) return;
+        flush(false, false, 0U, n);
+        if (n == next_.size()) {
+            next_.clear();
+            return;
+        }
+        const auto remaining = static_cast<std::uint32_t>(next_.size()) - n;
+        if (remaining <= n) {
+            // [0, remaining) and [n, n + remaining) are disjoint in ring_.
+            Dev::copy(e_, ring_, ring_ + std::size_t(n) * hid_, std::size_t(remaining) * hid_);
+            next_.erase(next_.begin(), next_.begin() + n);
+        } else {
+            // Flush the tail with outputs=true so d1_ / carry_ remain valid on the live lane.
+            flush(false, true, n, static_cast<std::uint32_t>(next_.size()));
+            next_.clear();
+        }
     }
     // The last verify pass (rows of [anchor, drafts...]); accept() needs its hidden rows.
     void observe_verify(const Rows& o, std::uint32_t rows) {
@@ -391,22 +427,21 @@ public:
     [[nodiscard]] std::uint64_t kv_calls() const { return kv_calls_; }  // K/V-only catch-up calls (not in calls())
 
 private:
-    // Optional synchronized host read of one logical output row. ids is empty for the full vocabulary, or maps
-    // each compact logit to its token. Id-only engines keep deterministic drafts under sampling. Device-side
-    // coupled drafting belongs to the sampler owner's kernel (phase 2).
-    static constexpr bool has_draft_logits = requires(Engine& e, const MtpOut& out, std::uint32_t row,
-                                                     std::vector<float>& logits, std::vector<std::uint32_t>& ids) {
-        e.read_mtp_logits(out, row, logits, ids);
-    };
-    [[nodiscard]] bool coupled_host_draft() const { return has_draft_logits && rule_.sampled(); }
+    // Id-only engines retain the argmax feed even for sampled targets.
+    [[nodiscard]] bool coupled_host_draft() const {
+        if (!MtpLogitsEngine<Engine> || !rule_.sampled()) return false;
+        if constexpr (requires { e_.mtp_logits_available(); }) return e_.mtp_logits_available();
+        return true;
+    }
 
     std::uint32_t read_draft(const MtpOut& out, std::uint32_t rows, std::uint64_t position) {
         ++reads_;
-        if constexpr (has_draft_logits) {
-            if (rule_.sampled()) {
+        if constexpr (MtpLogitsEngine<Engine>) {
+            if (coupled_host_draft()) {
                 draft_logits_.clear();
                 draft_ids_.clear();
                 e_.read_mtp_logits(out, rows - 1, draft_logits_, draft_ids_);
+                // Share the target draw at context + 1 + j (the anchor occupies context).
                 return rule_.draft_token(draft_logits_, draft_ids_, position);
             }
         }

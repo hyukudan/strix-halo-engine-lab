@@ -1,5 +1,6 @@
 #pragma once
 #include "strix/core/profile_name.hpp"
+#include "strix/env_flags.hpp"
 #include <algorithm>
 #include <optional>
 #include <string_view>
@@ -8,6 +9,17 @@ namespace strix::serve {
 inline bool thinking_guard_enabled(profile::Name tier, const char* baseline) noexcept {
     return (tier == profile::Name::fast || tier == profile::Name::turbo) &&
            (!baseline || !*baseline || *baseline == '0');
+}
+
+struct ThinkGuardPolicy {
+    bool span_dry = false;
+    bool answer_tail = false;
+    bool paragraph_loop = false;
+};
+
+inline ThinkGuardPolicy thinking_guard_policy() {
+    static const bool v3 = envcfg::flag("STRIX_THINK_LOOP_GUARD_V3", false, EnvFlagMatch::exact);
+    return {v3, v3, v3};
 }
 
 struct ReasoningEffort { std::string_view word; unsigned level; };

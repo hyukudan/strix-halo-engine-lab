@@ -32,7 +32,7 @@ struct FastAttentionView {
     std::uint32_t rows = 0, topk = kTopK;
     const float* q = nullptr;               // R x heads x 512, attn_q_b before RoPE
     const float* sink = nullptr;            // heads
-    const RopeRow* rope = nullptr;          // table of the layer's kind, by position
+    const RopeFreqs32* rope = nullptr;          // frequencies for this layer
     const std::uint64_t* pos = nullptr;     // R
     const std::uint16_t* win16 = nullptr;   // FP16 window entries by position - win_first (every row's last 128)
     std::uint32_t win_first = 0;
@@ -65,7 +65,7 @@ struct FastIndexView {
     std::uint32_t rows = 0, ratio = 0, max_count = 0;  // max_count >= every row's (pos + 1) / ratio (the scores' stride)
     const float* q = nullptr;            // R x 32 x 128, indexer attn_q_b(qr)
     const float* w = nullptr;            // R x 32, indexer proj(x)
-    const RopeRow* rope = nullptr;       // table of the layer's kind, by position
+    const RopeFreqs32* rope = nullptr;       // frequencies for this layer
     const std::uint64_t* pos = nullptr;  // R
     const std::uint8_t* k8 = nullptr;    // enqueue_fast_index_keys of the KV source (>= max_count entries)
     const float* kscale = nullptr;

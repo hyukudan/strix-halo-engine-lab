@@ -1,7 +1,7 @@
 #pragma once
 
 // Bit-exact tiled integer WMMA prefill/verify walk (v_wmma_i32_16x16x16_iu8, RDNA 3 / 3.5 Wave32) for
-// rot-lut325-h64-pair-a8g64-v1 and rot-lut275-h64-pair-a8g64-v1.
+// rot-lut325-h64-pair-a8g64-v1, rot-lut275-h64-pair-a8g64-v1 and rot-lut225-h64-pair-a8g64-v1.
 //
 // Mathematical identity (core/rot_lut_pair_body.hpp::gemv_a8):
 //   Within each 64-weight group g, the dot product of signed int8 weight levels (|w| <= 127) and staged
@@ -15,6 +15,7 @@
 #include "core/lowprec_hip/iu8_wmma.hpp"
 #include "core/rot_lut325_a8_device.hpp"
 
+#include "strix/core/rot_lut225.hpp"
 #include "strix/core/rot_lut275.hpp"
 #include "strix/hip_rot_lut_policy.hpp"
 
@@ -44,24 +45,58 @@ __device__ __forceinline__ iu8::Fragment decode_b_fragment(const typename Format
             __builtin_bit_cast(int, kw.w[2]), __builtin_bit_cast(int, kw.w[3])};
 }
 
+// Consume one K32 pair before opening the next. Select packed inputs before
+// the level lookups so lanes n and n+16 decode complementary K16 fragments.
+template <class Format, class Ops, bool SharedB, class Step>
+__device__ __forceinline__ void visit_b(const typename Format::Words& w, const iu8::Fragment* panel, Step step) {
+    const auto pair = [&]<unsigned K>() {
+#if defined(__gfx1151__)
+        if constexpr (!SharedB) {
+            const bool upper = (threadIdx.x & 16U) != 0U;
+            const auto own = Format::template fragment<Ops, K>(w, upper);
+            iu8::Fragment first, second;
+            #pragma unroll
+            for (unsigned i = 0; i < 4U; ++i) {
+                unsigned old;
+                asm volatile("" : "=v"(old));
+                first[i] = __builtin_bit_cast(int, own.w[i]);
+                second[i] = __builtin_bit_cast(int, STRIX_HIP_EXCHANGE16(old, own.w[i], false, false));
+            }
+            // WMMA requires the same K order in both halves.
+            if (upper) {
+                #pragma unroll
+                for (unsigned i = 0; i < 4U; ++i) {
+                    int x = first[i], y = second[i];
+                    STRIX_HIP_RDNA3_ASM(asm volatile("v_swap_b32 %0, %1" : "+v"(x), "+v"(y)));
+                    first[i] = x;
+                    second[i] = y;
+                }
+            }
+            step(K, first);
+            step(K + 1U, second);
+            return;
+        }
+#endif
+        step(K, SharedB ? panel[K * kTileN] : decode_b_fragment<Format, Ops, K>(w));
+        step(K + 1U, SharedB ? panel[(K + 1U) * kTileN] : decode_b_fragment<Format, Ops, K + 1U>(w));
+    };
+    pair.template operator()<0U>();
+    pair.template operator()<2U>();
+}
+
 template <class Format, class Ops, bool SharedB = false, unsigned Rows>
 __device__ __forceinline__ void accumulate_one_m16(const typename Format::Words& w, const uint4 (&codes)[4][Rows],
                                                    const float* steps_base, unsigned m_base, unsigned lane_n,
                                                    float sc, float (&acc)[8], const iu8::Fragment* panel = nullptr) {
     iu8::Accumulator dot{};
-    const auto k16_step = [&](auto k16_tag) {
-        constexpr unsigned k16 = decltype(k16_tag)::value;
-        const iu8::Fragment b = SharedB ? panel[k16 * kTileN] : decode_b_fragment<Format, Ops, k16>(w);
+    const auto k16_step = [&](unsigned k16, iu8::Fragment b) {
         const uint4 av = codes[k16][m_base + lane_n];
         const iu8::Fragment a{__builtin_bit_cast(int, av.x), __builtin_bit_cast(int, av.y),
                               __builtin_bit_cast(int, av.z), __builtin_bit_cast(int, av.w)};
         dot = iu8::signed_k16(a, b, dot);
         STRIX_WMMA_SCHED_BARRIER();
     };
-    k16_step(std::integral_constant<unsigned, 0U>{});
-    k16_step(std::integral_constant<unsigned, 1U>{});
-    k16_step(std::integral_constant<unsigned, 2U>{});
-    k16_step(std::integral_constant<unsigned, 3U>{});
+    visit_b<Format, Ops, SharedB>(w, panel, k16_step);
     #pragma unroll
     for (unsigned e = 0U; e < 8U; ++e)
         acc[e] = fmaf(static_cast<float>(dot[e]), sc * steps_base[2U * e], acc[e]);
@@ -73,9 +108,7 @@ __device__ __forceinline__ void accumulate_two_m16(const typename Format::Words&
                                                    const float* steps_base, unsigned lane_n,
                                                    float sc, float (&acc0)[8], float (&acc1)[8]) {
     iu8::Accumulator dot0{}, dot1{};
-    const auto k16_step = [&](auto k16_tag) {
-        constexpr unsigned k16 = decltype(k16_tag)::value;
-        const iu8::Fragment b = decode_b_fragment<Format, Ops, k16>(w);
+    const auto k16_step = [&](unsigned k16, iu8::Fragment b) {
         const uint4 av0 = codes[k16][lane_n];
         const iu8::Fragment a0{__builtin_bit_cast(int, av0.x), __builtin_bit_cast(int, av0.y),
                                __builtin_bit_cast(int, av0.z), __builtin_bit_cast(int, av0.w)};
@@ -88,10 +121,7 @@ __device__ __forceinline__ void accumulate_two_m16(const typename Format::Words&
         asm volatile("" : "+v"(dot0), "+v"(dot1));
         STRIX_WMMA_SCHED_BARRIER();
     };
-    k16_step(std::integral_constant<unsigned, 0U>{});
-    k16_step(std::integral_constant<unsigned, 1U>{});
-    k16_step(std::integral_constant<unsigned, 2U>{});
-    k16_step(std::integral_constant<unsigned, 3U>{});
+    visit_b<Format, Ops, false>(w, nullptr, k16_step);
     #pragma unroll
     for (unsigned e = 0U; e < 8U; ++e)
         acc0[e] = fmaf(static_cast<float>(dot0[e]), sc * steps_base[2U * e], acc0[e]);
@@ -707,7 +737,8 @@ typename Runtime::Error launch_wmma_walk_a8(const rl::BasicWalkA8Launch<typename
     static const bool pipeline = envcfg::flag("STRIX_ROT_LUT_WMMA_PIPELINE", false, EnvFlagMatch::exact);
     using Shape = typename Ops::Format::Shape;
     const unsigned expected = a.pairs.expected_pairs(s.experts);
-    if constexpr (std::is_same_v<Shape, rl::Shape> || std::is_same_v<Shape, core::rot_lut275::Shape>) {
+    if constexpr (std::is_same_v<Shape, rl::Shape> || std::is_same_v<Shape, core::rot_lut275::Shape> ||
+                  std::is_same_v<Shape, core::rot_lut225::Shape>) {
         constexpr unsigned span = 256U / Epilogue::kMatrices;
         const bool cooperative = Epilogue::kMatrices == 1 ? bm64_mode(mode) : mode == kBm64GateUpMode;
         if (cooperative && a.pairs.count) {

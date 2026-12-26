@@ -71,29 +71,40 @@ struct Row {
 // turbo_on. The adapter passes its profile's tier; the table owns the policy.
 enum class Tier : std::uint8_t { exact, fast, turbo };
 
-// The capability table. Prefill W4A4 is already the bound FAST class (set_moe_w4a4) wherever the class is selected;
-// Small-M and mid stay opt-in at FAST. The TURBO table uses the fused form in small-M and the split body in mid.
-// The split body also serves as the fallback when the fused form declines. MXFP8 prefill keeps its incumbent (no row).
+// The capability table. On sm_120, NVFP4 (m16n8k64 kind::mxf4nvf4, grouped-nvfp4-w4a4-f32-v1) and MXFP8
+// (m16n8k32 kind::mxf8f6f4, grouped-mxfp8-small-m-f32-v1) small-M (R<=16) and mid (R<=64) split bodies are enabled
+// by default in FAST (behind existing Tier::exact, device capability, arena, and shape admission guards;
+// STRIX_MOE_EXPERT_GEMM=incumbent stays the escape hatch). Prefill W4A4 is also the bound FAST class. The TURBO
+// table uses the fused form in small-M and the split body in mid; the split body also serves as the fallback when
+// the fused form declines. MXFP8 prefill keeps its incumbent (no row).
 inline constexpr Row kTable[] = {
-    {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::small_m, Body::grouped_w4a4, false, true},
-    {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::mid, Body::grouped_w4a4, false, true},
+    {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::small_m, Body::grouped_w4a4, true, true},
+    {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::mid, Body::grouped_w4a4, true, true},
     {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::prefill, Body::grouped_w4a4, true, true},
-    {ExpertWeights::mxfp8, lowprec::Device::sm_120, Regime::small_m, Body::grouped_mxfp8, false, true},
-    {ExpertWeights::mxfp8, lowprec::Device::sm_120, Regime::mid, Body::grouped_mxfp8, false, true},
-    // NVFP4 / MXFP8 banks on RDNA integer WMMA (Inkling2): prefill only, explicit; the same class as the model's own
-    // STRIX_INK_MOE_W4A4=iu4 switch, under the model's a4_policy recipe (weight rule, a8_layers).
+    {ExpertWeights::mxfp8, lowprec::Device::sm_120, Regime::small_m, Body::grouped_mxfp8, true, true},
+    {ExpertWeights::mxfp8, lowprec::Device::sm_120, Regime::mid, Body::grouped_mxfp8, true, true},
+    // NVFP4 / MXFP8 banks on RDNA integer WMMA (Inkling2): explicit (STRIX_MOE_EXPERT_GEMM=w4a4) until gate v2 passes.
+    // rdna35 admits small_m (R<=16) and mid (R<=64) on the M<=16 / grouped IU4 WMMA path alongside prefill.
     {ExpertWeights::nvfp4, lowprec::Device::rdna3, Regime::prefill, Body::grouped_iu4a4, false, false},
+    {ExpertWeights::nvfp4, lowprec::Device::rdna35, Regime::small_m, Body::grouped_iu4a4, false, false},
+    {ExpertWeights::nvfp4, lowprec::Device::rdna35, Regime::mid, Body::grouped_iu4a4, false, false},
     {ExpertWeights::nvfp4, lowprec::Device::rdna35, Regime::prefill, Body::grouped_iu4a4, false, false},
     {ExpertWeights::nvfp4, lowprec::Device::rdna4, Regime::prefill, Body::grouped_iu4a4, false, false},
     {ExpertWeights::mxfp8, lowprec::Device::rdna3, Regime::prefill, Body::grouped_iu4a4, false, false},
+    {ExpertWeights::mxfp8, lowprec::Device::rdna35, Regime::small_m, Body::grouped_iu4a4, false, false},
+    {ExpertWeights::mxfp8, lowprec::Device::rdna35, Regime::mid, Body::grouped_iu4a4, false, false},
     {ExpertWeights::mxfp8, lowprec::Device::rdna35, Regime::prefill, Body::grouped_iu4a4, false, false},
     {ExpertWeights::mxfp8, lowprec::Device::rdna4, Regime::prefill, Body::grouped_iu4a4, false, false},
-    // GGUF banks on RDNA integer WMMA: prefill only, explicit (STRIX_MOE_EXPERT_GEMM=w4a4) until gate v2 and the device
+    // GGUF banks on RDNA integer WMMA: explicit (STRIX_MOE_EXPERT_GEMM=w4a4) until gate v2 and the device
     // A/B pass for a form (two-step landing); the weights are a load-time image of the stored tensor.
     {ExpertWeights::gguf_kquant, lowprec::Device::rdna3, Regime::prefill, Body::grouped_iu4a4, false, false},
+    {ExpertWeights::gguf_kquant, lowprec::Device::rdna35, Regime::small_m, Body::grouped_iu4a4, false, false},
+    {ExpertWeights::gguf_kquant, lowprec::Device::rdna35, Regime::mid, Body::grouped_iu4a4, false, false},
     {ExpertWeights::gguf_kquant, lowprec::Device::rdna35, Regime::prefill, Body::grouped_iu4a4, false, false},
     {ExpertWeights::gguf_kquant, lowprec::Device::rdna4, Regime::prefill, Body::grouped_iu4a4, false, false},
     {ExpertWeights::gguf_iq, lowprec::Device::rdna3, Regime::prefill, Body::grouped_iu4a4, false, false},
+    {ExpertWeights::gguf_iq, lowprec::Device::rdna35, Regime::small_m, Body::grouped_iu4a4, false, false},
+    {ExpertWeights::gguf_iq, lowprec::Device::rdna35, Regime::mid, Body::grouped_iu4a4, false, false},
     {ExpertWeights::gguf_iq, lowprec::Device::rdna35, Regime::prefill, Body::grouped_iu4a4, false, false},
     {ExpertWeights::gguf_iq, lowprec::Device::rdna4, Regime::prefill, Body::grouped_iu4a4, false, false},
 };
@@ -126,9 +137,10 @@ inline constexpr Row kTable[] = {
     const Regime regime = regime_for(rows);
     const Row* row = find(weights, caps, regime);
     if (row == nullptr) return Body::incumbent;
-    // One small-M tile covers the launch's expert M bound. Wider launches keep the split projection.
-    // rows is the actual GEMM launch extent, including rows executed inside a captured graph.
+    // One small-M tile covers the launch's expert M bound (block-scaled SM120 bodies only). Wider launches keep the
+    // split projection. rows is the actual GEMM launch extent, including rows executed inside a captured graph.
     if (tier == Tier::turbo && regime != Regime::prefill &&
+        (row->body == Body::grouped_w4a4 || row->body == Body::grouped_mxfp8) &&
         (over == Override::fused || (over == Override::table && regime == Regime::small_m)))
         return Body::grouped_fused;
     if (over == Override::w4a4 || row->default_on || (tier == Tier::turbo && row->turbo_on)) return row->body;

@@ -7,7 +7,7 @@ execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/ext
     "${STRIX_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}" COMMAND_ERROR_IS_FATAL ANY)
 find_package(Threads REQUIRED)
 add_executable(audit555-host regression.cpp "${STRIX_ROOT}/src/ds41_engram.cpp" "${STRIX_ROOT}/src/engram/spec.cpp"
-    "${STRIX_ROOT}/src/engram/hasher.cpp" "${STRIX_ROOT}/src/engram/row_reader.cpp")
+    "${STRIX_ROOT}/src/engram/hasher.cpp" "${STRIX_ROOT}/src/engram/row_reader.cpp" "${STRIX_ROOT}/src/engram/hot_snapshot.cpp")
 target_compile_features(audit555-host PRIVATE cxx_std_20)
 target_include_directories(audit555-host PRIVATE "${STRIX_ROOT}/include" "${STRIX_ROOT}/src" "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(audit555-host PRIVATE Threads::Threads)

@@ -129,4 +129,30 @@ void mrope_gather_rows(std::span<const float> native, std::span<const std::array
         }
 }
 
+// Split-table form of mrope_gather_rows for backends that hold separate native cos[position][Pairs] and
+// sin[position][Pairs] tables (e.g. strix::ops::rope::build_native_table):
+//   cos_out[p][j] = native_cos[positions[p][axis[j]]][j], sin_out[p][j] = native_sin[positions[p][axis[j]]][j].
+// A row whose three axes are equal is the native row bit for bit.
+template <unsigned Pairs>
+void mrope_gather_split_rows(std::span<const float> native_cos, std::span<const float> native_sin,
+                             std::span<const std::array<std::int64_t, 3>> positions,
+                             const std::array<std::uint8_t, Pairs>& axis, std::span<float> cos_out,
+                             std::span<float> sin_out) {
+    const std::size_t stride = std::size_t{Pairs};
+    if (native_cos.size() != native_sin.size() || native_cos.size() % stride != 0 ||
+        cos_out.size() != positions.size() * stride || sin_out.size() != positions.size() * stride)
+        throw std::invalid_argument("mrope: split table extents");
+    const std::size_t extent = native_cos.size() / stride;
+    for (std::size_t p = 0; p < positions.size(); ++p)
+        for (unsigned j = 0; j < Pairs; ++j) {
+            const unsigned a = axis[j];
+            if (a >= 3U) throw std::invalid_argument("mrope: axis out of range");
+            const std::int64_t q = positions[p][a];
+            if (q < 0 || static_cast<std::uint64_t>(q) >= extent)
+                throw std::out_of_range("mrope: position outside the native table");
+            cos_out[p * stride + j] = native_cos[static_cast<std::size_t>(q) * stride + j];
+            sin_out[p * stride + j] = native_sin[static_cast<std::size_t>(q) * stride + j];
+        }
+}
+
 }  // namespace strix::vision

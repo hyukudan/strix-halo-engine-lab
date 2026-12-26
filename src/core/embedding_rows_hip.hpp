@@ -30,4 +30,16 @@ namespace strix::core::embedding {
     }
 }
 
+// Splice BF16 image embedding rows into an FP32 hidden window.
+[[maybe_unused]] static __global__ void __launch_bounds__(256) image_embed_splice_kernel(const std::uint16_t* rows, unsigned hidden,
+                                                                                         unsigned win_row0, unsigned count,
+                                                                                         std::uint64_t src_row0, float* x) {
+    const unsigned local = blockIdx.x;
+    if (local >= count) return;
+    const std::uint16_t* src = rows + (src_row0 + local) * std::size_t(hidden);
+    float* dst = x + std::size_t(win_row0 + local) * hidden;
+    for (unsigned i = threadIdx.x; i < hidden; i += blockDim.x)
+        dst[i] = weight_decode::bf16_to_float(src[i]);
+}
+
 }  // namespace strix::core::embedding

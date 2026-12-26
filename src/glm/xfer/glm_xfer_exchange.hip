@@ -73,7 +73,11 @@ namespace {
 strix::xport::ChannelOptions<GlmSeqparTraits> seqpar_options(unsigned rank, unsigned rows, hipStream_t stream) {
     strix::xport::ChannelOptions<GlmSeqparTraits> o;
     o.rank = rank;
-    if (prefill_wire_bf16()) o.plan ^= 0x4246313600000000ULL;  // distinct BF16 wire ABI: an FP32 peer is refused
+    const auto fmt = prefill_wire_format();
+    if (fmt == strix::xport::ExchangeFormat::bf16)
+        o.plan ^= 0x4246313600000000ULL;  // distinct BF16 wire ABI: an FP32 or INT8 peer is refused
+    else if (fmt == strix::xport::ExchangeFormat::i8b64)
+        o.plan ^= 0x4938363400000000ULL;  // distinct i8b64 wire ABI: an FP32 or BF16 peer is refused
     // FP32 capacity in both settings: final hidden gathers and materialize_last stay FP32.
     o.capacity = std::max(GlmSchedule::row_bytes((rows + 1U) / 2U), std::size_t{4} * kRowF32);
     o.stream = stream;
@@ -87,9 +91,14 @@ SeqparExchange::SeqparExchange(dist::Transport& transport, unsigned rank, unsign
                              unsigned compute_streams, const std::string& qualification)
     : side_(max_rows, compute_streams), rank_(rank), max_rows_(max_rows), stream_(stream),
       channel_(transport, seqpar_options(rank, max_rows, side_.stream)) {
-    if (side_.bf16)
-        std::printf("rank %u: glm prefill wire=bf16 identity=glm-pf-wire-bf16-v1 (layer AG/RS; final hidden fp32) "
-                    "qualification=%s workspace=%zu\n", rank_, qualification.c_str(), workspace_bytes(max_rows_));
+    if (side_.packed) {
+        const bool i8 = side_.wire_fmt == strix::xport::ExchangeFormat::i8b64;
+        std::printf("rank %u: glm prefill wire=%s identity=%s (layer AG/RS; final hidden fp32) "
+                    "qualification=%s workspace=%zu\n",
+                    rank_, strix::xport::exchange_format_name(side_.wire_fmt),
+                    i8 ? "glm-pf-wire-i8b64-maxabs-v1" : "glm-pf-wire-bf16-v1",
+                    qualification.c_str(), workspace_bytes(max_rows_));
+    }
 }
 
 SeqparExchange::~SeqparExchange() {
@@ -120,10 +129,11 @@ SeqparExchange::Side::Side(unsigned max_rows, unsigned compute_streams) : stream
         ok(strix::host_pin::allocate(reinterpret_cast<void**>(&normalized_host), GlmSchedule::row_bytes(max_rows),
                          hipHostMallocMapped | hipHostMallocCoherent), "seqpar normalized buffer");
         ok(hipHostGetDevicePointer(reinterpret_cast<void**>(&normalized_dev), normalized_host, 0), "seqpar normalized alias");
-        if (bf16) {
+        if (packed) {
+            // Sized for BF16 (8192 B/row), which also holds i8b64 (4352 B/row) with room to spare.
             ok(strix::host_pin::allocate(reinterpret_cast<void**>(&wire_host), GlmSchedule::row_bytes(max_rows) / 2,
-                                        hipHostMallocMapped | hipHostMallocCoherent), "seqpar BF16 AG images");
-            ok(hipHostGetDevicePointer(reinterpret_cast<void**>(&wire_dev), wire_host, 0), "seqpar BF16 AG alias");
+                                        hipHostMallocMapped | hipHostMallocCoherent), "seqpar packed AG images");
+            ok(hipHostGetDevicePointer(reinterpret_cast<void**>(&wire_dev), wire_host, 0), "seqpar packed AG alias");
             ok(hipMalloc(reinterpret_cast<void**>(&peer_dev), GlmSchedule::row_bytes(max_rows)), "seqpar widened RS peer");
         }
     } catch (...) {
@@ -164,19 +174,20 @@ void SeqparExchange::column_end(unsigned lane) {
     column_recorded_ = true;
 }
 void SeqparExchange::begin_wire() {
-    if (!side_.bf16) return;
+    if (!side_.packed) return;
     // Normally idle here (the previous range ended with its exit sync); a range that threw may still have side work.
-    if (hipStreamQuery(side_.stream) != hipSuccess) ok(hipStreamSynchronize(side_.stream), "seqpar BF16 wire entry");
+    if (hipStreamQuery(side_.stream) != hipSuccess) ok(hipStreamSynchronize(side_.stream), "seqpar packed wire entry");
     *side_.invalid.host() = 0U;
 }
 void SeqparExchange::wire_verdict() {
-    if (!side_.bf16) return;
+    if (!side_.packed) return;
     // Every side-queue pack / round precedes a done event the engine stream joined, so after the caller's exit sync
     // the query succeeds and no extra synchronization is paid.
-    if (hipStreamQuery(side_.stream) != hipSuccess) ok(hipStreamSynchronize(side_.stream), "seqpar BF16 verdict");
+    if (hipStreamQuery(side_.stream) != hipSuccess) ok(hipStreamSynchronize(side_.stream), "seqpar packed verdict");
     const auto invalid = std::exchange(*side_.invalid.host(), 0U);
     if (invalid != 0U)
-        throw std::runtime_error("glm seqpar: BF16 wire carried a finite overflow (" + std::to_string(invalid) +
+        throw std::runtime_error(std::string("glm seqpar: ") + strix::xport::exchange_format_name(side_.wire_fmt) +
+                                 " wire carried an invalid value (" + std::to_string(invalid) +
                                  " lanes); this prefill is discarded");
 }
 void SeqparExchange::join() {
@@ -223,7 +234,7 @@ void SeqparExchange::release_reduce_scatter(unsigned lane, hipStream_t consumer)
 
 std::size_t SeqparExchange::workspace_bytes(unsigned max_rows) {
     const auto o = seqpar_options(0, max_rows, nullptr);
-    return seqpar_workspace_bytes(max_rows, o.depth, o.capacity, prefill_wire_bf16());
+    return seqpar_workspace_bytes(max_rows, o.depth, o.capacity, prefill_wire_format() != strix::xport::ExchangeFormat::f32);
 }
 
 void SeqparExchange::start_reduce_scatter(float* partial, SeqparRows tile, unsigned lane, hipStream_t producer) {
@@ -231,20 +242,30 @@ void SeqparExchange::start_reduce_scatter(float* partial, SeqparRows tile, unsig
     const auto peer_rows = seqpar_owner(tile, 1U - rank_);
     produce(lane, producer);
     const Tag tag{Kind::shard_partial, static_cast<std::uint32_t>(site_ % 90U), site_ / 90U};
-    if (side_.bf16) {
+    if (side_.packed) {
         using namespace strix::xport;
+        const auto fmt = side_.wire_fmt;
         const auto own = seqpar_owner(tile, rank_);
+        const std::size_t own_elems = std::size_t{own.count} * kHidden;
         // Peer rows: packed from the partial straight into the TX slot (the pack's last block publishes).
-        hip::send_packed(channel_, ExchangeFormat::bf16, partial + peer_rows.elements(),
+        hip::send_packed(channel_, fmt, partial + peer_rows.elements(),
                          std::size_t{peer_rows.count} * kHidden, tag, side_.invalid.device());
         // Own rows never travel. Each row is summed only by its owner; rounding the local term in place makes that
-        // sum independent of which rank owns the row (and of the tile layout): always rne(rank 0) + rne(rank 1).
+        // sum independent of which rank owns the row (and of the tile layout): always widen(pack(r0)) + widen(pack(r1)).
         // Peer rows of `partial` are never read again locally, so only the owner half is touched.
-        ok(hip::enqueue_round<ExchangeFormat::bf16>(side_.stream, partial + own.elements(), std::size_t{own.count} * kHidden,
-                                                    side_.invalid.device()), "seqpar RS local round");
+        if (exchange_block_bits(fmt) == 0) {
+            ok(hip::enqueue_round<ExchangeFormat::bf16>(side_.stream, partial + own.elements(), own_elems,
+                                                        side_.invalid.device()), "seqpar RS local round");
+        } else {
+            auto* own_wire = reinterpret_cast<std::byte*>(side_.wire_dev) + exchange_segment_bytes(fmt, own.elements());
+            ok(hip::enqueue_pack(fmt, side_.stream,
+                                 {own_wire, partial + own.elements(), own_elems, side_.invalid.device(), {}}),
+               "seqpar RS local pack");
+            ok(hip::enqueue_widen(fmt, side_.stream, own_wire, partial + own.elements(), own_elems),
+               "seqpar RS local widen");
+        }
         auto* out = side_.peer_dev + own.elements();
-        ok(hip::enqueue_widen<ExchangeFormat::bf16>(side_.stream, channel_.recv(), out, std::size_t{own.count} * kHidden),
-           "seqpar RS peer widen");
+        ok(hip::enqueue_widen(fmt, side_.stream, channel_.recv(), out, own_elems), "seqpar RS peer widen");
         peer_[lane] = out;
     } else {
         channel_.send_copy(partial + peer_rows.elements(), peer_rows.bytes(), tag);
@@ -259,22 +280,33 @@ void SeqparExchange::start_reduce_scatter(float* partial, SeqparRows tile, unsig
 
 void SeqparExchange::start_gather(float* normalized, SeqparRows tile, unsigned lane, hipStream_t producer,
                                   pair::NormImage image) {
+    start_gather(normalized, tile, lane, producer,
+                 image == pair::NormImage::bf16 ? strix::xport::ExchangeFormat::bf16 : strix::xport::ExchangeFormat::f32);
+}
+
+void SeqparExchange::start_gather(float* normalized, SeqparRows tile, unsigned lane, hipStream_t producer,
+                                  strix::xport::ExchangeFormat format) {
     if (tile.first > max_rows_ || tile.count > max_rows_ - tile.first) throw std::invalid_argument("glm seqpar: capacity");
     if (normalized != side_.normalized_dev) throw std::invalid_argument("glm seqpar: AG needs coherent consumer buffer");
-    if (image == pair::NormImage::bf16 && !side_.bf16) throw std::logic_error("glm seqpar: BF16 gather without the BF16 wire");
+    if (format != strix::xport::ExchangeFormat::f32 && format != side_.wire_fmt)
+        throw std::logic_error("glm seqpar: packed gather format does not match configured wire");
     const auto own = seqpar_owner(tile, rank_), peer_rows = seqpar_owner(tile, 1U - rank_);
     const Tag tag{Kind::gather, static_cast<std::uint32_t>(site_ % 90U), site_ / 90U};
     produce(lane, producer);
-    if (image == pair::NormImage::bf16) {
+    if (format != strix::xport::ExchangeFormat::f32) {
         using namespace strix::xport;
-        ok(hip::enqueue_pack(ExchangeFormat::bf16, side_.stream,
-                             {side_.wire_dev + own.elements(), normalized + own.elements(), std::size_t{own.count} * kHidden,
+        auto* own_dev = reinterpret_cast<std::byte*>(side_.wire_dev) + exchange_segment_bytes(format, own.elements());
+        auto* own_host = reinterpret_cast<std::byte*>(side_.wire_host) + exchange_segment_bytes(format, own.elements());
+        auto* peer_host = reinterpret_cast<std::byte*>(side_.wire_host) + exchange_segment_bytes(format, peer_rows.elements());
+        auto* tile_dev = reinterpret_cast<std::byte*>(side_.wire_dev) + exchange_segment_bytes(format, tile.elements());
+        ok(hip::enqueue_pack(format, side_.stream,
+                             {own_dev, normalized + own.elements(), std::size_t{own.count} * kHidden,
                               side_.invalid.device(), {}}), "seqpar AG pack");
-        channel_.exchange_host(side_.wire_host + own.elements(), side_.wire_host + peer_rows.elements(),
-                               own.bytes(kHidden * sizeof(std::uint16_t)), tag, SeqparChannel::HostOrdering::stream);
-        // Owner and peer rows both widen from their BF16 images: both ranks project the same full-row image.
-        ok(hip::enqueue_widen<ExchangeFormat::bf16>(side_.stream, side_.wire_dev + tile.elements(), normalized + tile.elements(),
-                                                    std::size_t{tile.count} * kHidden), "seqpar AG widen");
+        channel_.exchange_host(own_host, peer_host, exchange_payload_bytes(format, own.count, kHidden),
+                               tag, SeqparChannel::HostOrdering::stream);
+        // Owner and peer rows both widen from their wire images: both ranks project the same full-row image.
+        ok(hip::enqueue_widen(format, side_.stream, tile_dev, normalized + tile.elements(),
+                              std::size_t{tile.count} * kHidden), "seqpar AG widen");
     } else {
         channel_.exchange_host(side_.normalized_host + own.elements(), side_.normalized_host + peer_rows.elements(), own.bytes(),
                                tag, SeqparChannel::HostOrdering::stream);
@@ -487,13 +519,14 @@ void XferExchange::boundary(const float* part, const float* X, const float* mix,
 
 bool XferExchange::fused_boundary_rows(const float* part, const float* X, const float* mix, float* Xout, unsigned* flags,
                                        unsigned rows, unsigned flag_stride, hipStream_t s) {
-    if (join_.packed()) return false;  // the engine runs reduce (packed join) + hc_expand
     boundary_rows(part, X, mix, Xout, flags, rows, flag_stride, s);
     return true;
 }
 
 XferExchange::ProducerSlot XferExchange::producer_slot(unsigned rows, hipStream_t s) {
-    if (rows == 0 || rows > frame_rows_ || join_.packed()) return {};  // a packed wire: the producer keeps its FP32 partial
+    // Packed wires fall back to exchange_pack_kernel (PackedPairJoin::send) until the producer seam carries
+    // a void* wire slot + invalid counter (returning a float* slot would overflow a 16-bit/block TX buffer).
+    if (rows == 0 || rows > frame_rows_ || join_.packed()) return {};
     Exchanger& x = ensure(s);
     const auto t = x.producer_target();
     auto* data = static_cast<float*>(x.tx());
@@ -523,7 +556,6 @@ void XferExchange::split_head(unsigned rows, unsigned head_cols) {
 void XferExchange::boundary_rows(const float* part, const float* X, const float* mix, float* Xout, unsigned* flag,
                                   unsigned rows, unsigned flag_stride, hipStream_t s) {
     if (rows == 0 || rows > max_rows_) throw std::invalid_argument("glm xfer exchange: rows");
-    if (join_.packed()) throw std::logic_error("glm xfer exchange: fused boundary on a packed wire (use reduce + hc_expand)");
     const Tag tag{layer_ % 2 == 0 ? Kind::attn_sum : Kind::ffn_sum, static_cast<std::uint32_t>(layer_ / 2), step_};
     if (rows > frame_rows_ && produced_) throw std::logic_error("glm xfer exchange: chunked boundary needs a full local partial");
     chunks(rows).each([&](unsigned first, unsigned count) {
@@ -548,6 +580,35 @@ void XferExchange::boundary_chunk(const float* part, const float* X, const float
     const bool split = split_cols_ != 0;
     if (split && !produced) throw std::logic_error("glm xfer exchange: split slot taken but not used by the next boundary");
     split_cols_ = 0;
+    if (join_.packed()) {
+        if (produced || split) throw std::logic_error("glm xfer exchange: packed wire does not support producer slots");
+        const auto plan = join_.plan(x, rows, kHidden);
+        join_.send(x, plan, part, tag, fold_enabled());
+        if (use_bracket_) {
+            if (bracket_ == nullptr) ok(hipMalloc(reinterpret_cast<void**>(&bracket_), GlmSchedule::row_bytes(frame_rows_) * kHc), "bracket");
+            hc_bracket(X, mix, bracket_, rows, s);  // inside the wire window
+        }
+        const auto o = join_.receive(x, plan, kwait_);
+        const float* in = use_bracket_ ? bracket_ : X;
+        if (o.rank1 == nullptr) {  // folded FP32 slot (already rank 0 + rank 1)
+            RxView fv = kwait_ ? o.view : RxView{};
+            if (kwait_) fv.payload = o.rank0;
+            const float* peer = kwait_ ? nullptr : static_cast<const float*>(o.rank0);
+            if (use_bracket_) post_expand_bracket(in, mix, nullptr, peer, fv, rank_, Xout, flag, rows, s, flag_stride);
+            else post_expand(in, mix, nullptr, peer, fv, rank_, Xout, flag, rows, s, flag_stride);
+        } else if (o.format == strix::xport::ExchangeFormat::f32) {  // plan fell back to f32 for this chunk
+            const auto* local = static_cast<const float*>(rank_ == 0 ? o.rank0 : o.rank1);
+            const auto* peer = kwait_ ? nullptr : static_cast<const float*>(rank_ == 0 ? o.rank1 : o.rank0);
+            const RxView v = kwait_ ? o.view : RxView{};
+            if (use_bracket_) post_expand_bracket(in, mix, local, peer, v, rank_, Xout, flag, rows, s, flag_stride);
+            else post_expand(in, mix, local, peer, v, rank_, Xout, flag, rows, s, flag_stride);
+        } else {
+            const RxView v = kwait_ ? o.view : RxView{};
+            if (use_bracket_) post_expand_packed_bracket(o.format, in, mix, o.rank0, o.rank1, v, Xout, flag, rows, s, flag_stride);
+            else post_expand_packed(o.format, in, mix, o.rank0, o.rank1, v, Xout, flag, rows, s, flag_stride);
+        }
+        return;
+    }
     // STRIX_GLMX_FOLD=N (xport row fold): boundaries of at most N rows have their pair sum (R17, rank 0's partial
     // first) computed by the exchange progress thread; post_expand then reads one folded slot. Same bits.
     if (fold_enabled() && x.can_fold(bytes)) x.fold_next(strix::xport::RowFold::sum_f32);

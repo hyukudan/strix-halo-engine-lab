@@ -332,6 +332,16 @@ int main(int argc, char** argv) try {
             if (gid != ref.ids) { ++failures; std::printf("FAIL router ids\n"); }
             else std::printf("ok   router ids                   %u..: %u %u %u %u %u %u\n", R, gid[0], gid[1], gid[2], gid[3], gid[4], gid[5]);
             expect_bits("router weights", host(wts), ref.weights);
+            c::DeviceBuffer<std::uint8_t> band;
+            if (f.try_band(p + "ffn_gate_inp.weight", E, H, band, v.pitch)) {
+                f.order_uploads(s);
+                v.band = band.get();
+                v.weight.data = nullptr;
+                c::enqueue_router(v, s);
+                expect_bits("band router scores", host(sc), ref.scores);
+                expect_bits("band router weights", host(wts), ref.weights);
+                if (ids.download() != ref.ids) { ++failures; std::printf("FAIL band router ids\n"); }
+            }
         }
         std::vector<float> shared(std::size_t{R} * H);
         {  // shared expert

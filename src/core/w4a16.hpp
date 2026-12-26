@@ -86,12 +86,18 @@ __device__ __forceinline__ void wave_rows(const std::uint8_t* wq, const std::uin
     for (int r = 0; r < R; ++r) acc[r][0] = acc[r][1] = 0.0F;
     static_assert(MaxG >= 2U && MaxG % 2U == 0U, "scales preloaded in pairs of groups");
     const unsigned g0 = k0 / 4U, ng = (k1 - k0) / 4U;
-    std::uint32_t sc[2][MaxG / 2U];
+    // When MaxG is large (e.g. 34), a 2 x (MaxG/2) local array indexed by runtime gi
+    // stays in private scratch (144 B/lane). Load the two FP16 scales directly per K64
+    // group when MaxG > 12 (2 bytes from L1 once per K64 group); exact same FP16->FP32 bits.
+    constexpr bool kCacheScales = MaxG <= 12U;
+    [[maybe_unused]] std::uint32_t sc[2][kCacheScales ? (MaxG / 2U) : 1U];
+    if constexpr (kCacheScales) {
 #pragma unroll
-    for (unsigned c = 0; c < 2U; ++c) {
-        const auto* sp = reinterpret_cast<const std::uint32_t*>(ws + std::size_t{n0 + c} * groups + g0);
+        for (unsigned c = 0; c < 2U; ++c) {
+            const auto* sp = reinterpret_cast<const std::uint32_t*>(ws + std::size_t{n0 + c} * groups + g0);
 #pragma unroll
-        for (unsigned j = 0; j < MaxG / 2U; ++j) sc[c][j] = 2U * j < ng ? sp[j] : 0U;
+            for (unsigned j = 0; j < MaxG / 2U; ++j) sc[c][j] = 2U * j < ng ? sp[j] : 0U;
+        }
     }
     // Four K16 stages: each wave issues one contiguous 512-byte run per stage.
     // Refill a consumed stage before its ALU work, overlapping the next group.
@@ -101,14 +107,21 @@ __device__ __forceinline__ void wave_rows(const std::uint8_t* wq, const std::uin
         ring[t] = k0 + t < k1 ? w4[(std::size_t{k0 + t} * ntiles + tile) * 8U + pair] : U4{};
     for (unsigned gi = 0; gi < ng; ++gi) {
         const unsigned k = k0 + 4U * gi;
-        const unsigned sh = 16U * (gi & 1U);
-        const float s0 = static_cast<float>(__builtin_bit_cast(_Float16, static_cast<std::uint16_t>(sc[0][gi / 2U] >> sh)));
-        const float s1 = static_cast<float>(__builtin_bit_cast(_Float16, static_cast<std::uint16_t>(sc[1][gi / 2U] >> sh)));
+        float s0, s1;
+        if constexpr (kCacheScales) {
+            const unsigned sh = 16U * (gi & 1U);
+            s0 = static_cast<float>(__builtin_bit_cast(_Float16, static_cast<std::uint16_t>(sc[0][gi / 2U] >> sh)));
+            s1 = static_cast<float>(__builtin_bit_cast(_Float16, static_cast<std::uint16_t>(sc[1][gi / 2U] >> sh)));
+        } else {
+            s0 = static_cast<float>(__builtin_bit_cast(_Float16, ws[std::size_t{n0} * groups + g0 + gi]));
+            s1 = static_cast<float>(__builtin_bit_cast(_Float16, ws[std::size_t{n0 + 1U} * groups + g0 + gi]));
+        }
         // XRows: UniformX rows whose activation words are held in SGPRs at once (8 words per row; 8 rows = 64 SGPRs,
         // 16 would pass the 106-SGPR wave limit). Rows past XRows take another load + wait per k-tile; each row's
         // operands and dot2 order are unchanged, so every row is bitwise the same for any XRows. R <= 8: one chunk.
         constexpr int OperandRows = static_cast<int>(::strix::decode::kHipIu4ScalarX.operand_rows);
-        constexpr int XRows = UniformX && R > OperandRows ? OperandRows : R;
+        constexpr int MaxUniformRows = OperandRows < 4 ? OperandRows : 4;
+        constexpr int XRows = UniformX && R > MaxUniformRows ? MaxUniformRows : R;
         static_assert(R % XRows == 0, "activation chunks cover the rows bucket");
         constexpr int Chunk = ChunkedRows ? 4 : XRows;
         // UniformX indexes xw by the row inside its activation chunk: row chunks must nest inside it. (The vector form
@@ -116,10 +129,10 @@ __device__ __forceinline__ void wave_rows(const std::uint8_t* wq, const std::uin
         static_assert(!UniformX || XRows % Chunk == 0, "row chunks nest inside activation chunks");
         using Dot = std::conditional_t<A8, std::int32_t, float>;
         Dot dot[StoreDots ? Chunk : R][2] = {};
-#pragma unroll
-        for (unsigned t = 0; t < 4U; ++t) {
-            const U4 wv = ring[t];
-            if (k + t + 4U < k1) ring[t] = w4[(std::size_t{k + t + 4U} * ntiles + tile) * 8U + pair];
+        // For R >= 4 (UniformX) or R >= 8 (vector X), keep the 4-step k-tile loop rolled while rotating
+        // ring[0..3] by constant indices so LLVM cannot hoist all 4 * R * 8 activation loads at once.
+        constexpr bool kRollT = !A8 && (UniformX ? R >= 4 : R >= 8);
+        const auto run_k_step = [&](unsigned t, U4 wv) {
             if constexpr (A8) {
                 int wn[4][2];
 #pragma unroll
@@ -153,6 +166,7 @@ __device__ __forceinline__ void wave_rows(const std::uint8_t* wq, const std::uin
             // complete out of order, so each use waits lgkmcnt(0): one exposed latency per chunk and k-tile, not per row).
             [[maybe_unused]] std::uint32_t xw[UniformX ? XRows : 1][8];
             if constexpr (UniformX) {
+                __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
                 for (int i = 0; i < XRows; ++i) {
                     const int r = xb + i;
@@ -162,6 +176,7 @@ __device__ __forceinline__ void wave_rows(const std::uint8_t* wq, const std::uin
 #pragma unroll
                     for (unsigned j = 0; j < 8U; ++j) xw[i][j] = xr[j];
                 }
+                __builtin_amdgcn_sched_barrier(0);
             }
 #pragma unroll
             for (int h = xb; h < xb + XRows; h += Chunk) {
@@ -207,7 +222,7 @@ __device__ __forceinline__ void wave_rows(const std::uint8_t* wq, const std::uin
                     }
                 }
             }
-            if constexpr (ChunkedRows) {
+            if constexpr (ChunkedRows || UniformX) {
                 // Bound live activation chunks in both compiler and machine
                 // scheduling; neither fence emits a device barrier or wait.
                 asm volatile("" ::: "memory");
@@ -215,6 +230,25 @@ __device__ __forceinline__ void wave_rows(const std::uint8_t* wq, const std::uin
             }
             }
             }
+            }
+        };
+        if constexpr (kRollT) {
+#pragma unroll 1
+            for (unsigned t = 0; t < 4U; ++t) {
+                const U4 wv = ring[0];
+                ring[0] = ring[1];
+                ring[1] = ring[2];
+                ring[2] = ring[3];
+                ring[3] = k + t + 4U < k1 ? w4[(std::size_t{k + t + 4U} * ntiles + tile) * 8U + pair] : U4{};
+                run_k_step(t, wv);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        } else {
+#pragma unroll
+            for (unsigned t = 0; t < 4U; ++t) {
+                const U4 wv = ring[t];
+                if (k + t + 4U < k1) ring[t] = w4[(std::size_t{k + t + 4U} * ntiles + tile) * 8U + pair];
+                run_k_step(t, wv);
             }
         }
         if constexpr (!StoreDots) {

@@ -127,7 +127,7 @@ struct DirectoryLock::Impl {
     ~Impl() { if (fd >= 0) { (void)::flock(fd, LOCK_UN); ::close(fd); } }
 #endif
 };
-DirectoryLock::DirectoryLock(const std::filesystem::path& dir, LockMode mode, const std::string& basename, LockRange range) : impl_(std::make_unique<Impl>()) {
+DirectoryLock::DirectoryLock(const std::filesystem::path& dir, LockMode mode, const std::string& basename, LockRange range, LockAccess access) : impl_(std::make_unique<Impl>()) {
     ++observed_activity;
 #ifndef _WIN32
     (void)range; // flock always locks the inode, including legacy first-byte callers.
@@ -140,24 +140,30 @@ DirectoryLock::DirectoryLock(const std::filesystem::path& dir, LockMode mode, co
             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
                 c == '.' || c == '-' || c == '_';
         }), Operation::create, "checkpoint lock basename must be a private filename");
-    checkpoint_io::create_directories(dir, true);
+    const bool shared = access == LockAccess::shared;
+    if (!shared) checkpoint_io::create_directories(dir, true);
     const auto path = dir / basename; // Persistent inode: never remove or replace.
 #ifdef _WIN32
     if (range == LockRange::first_byte || basename != ".session.lock") { impl_->low = 1; impl_->high = 0; }
-    impl_->handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    impl_->handle = CreateFileW(path.c_str(), shared ? GENERIC_READ : (GENERIC_READ | GENERIC_WRITE),
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, shared ? OPEN_EXISTING : OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (shared && impl_->handle == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND) return;
     check(impl_->handle != INVALID_HANDLE_VALUE, Operation::create, "checkpoint directory lock open failed");
     OVERLAPPED o{};
-    if (!LockFileEx(impl_->handle, LOCKFILE_EXCLUSIVE_LOCK | (mode == LockMode::nonblocking ? LOCKFILE_FAIL_IMMEDIATELY : 0),
-        0, impl_->low, impl_->high, &o)) {
+    const DWORD flags = (shared ? 0UL : LOCKFILE_EXCLUSIVE_LOCK) |
+        (mode == LockMode::nonblocking ? LOCKFILE_FAIL_IMMEDIATELY : 0UL);
+    if (!LockFileEx(impl_->handle, flags, 0, impl_->low, impl_->high, &o)) {
         const auto error = GetLastError();
         throw Error(Operation::create, "checkpoint directory locked/unavailable",
             mode == LockMode::nonblocking && error == ERROR_LOCK_VIOLATION);
     }
 #else
-    impl_->fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    impl_->fd = shared ? ::open(path.c_str(), O_RDONLY | O_CLOEXEC)
+                       : ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (shared && impl_->fd < 0 && errno == ENOENT) return;
     check(impl_->fd >= 0, Operation::create, "checkpoint directory lock open failed");
-    int result; do { result = ::flock(impl_->fd, LOCK_EX | (mode == LockMode::nonblocking ? LOCK_NB : 0)); }
+    const int op = (shared ? LOCK_SH : LOCK_EX) | (mode == LockMode::nonblocking ? LOCK_NB : 0);
+    int result; do { result = ::flock(impl_->fd, op); }
         while (result < 0 && errno == EINTR);
     if (result != 0) throw Error(Operation::create, "checkpoint directory locked/unavailable",
         mode == LockMode::nonblocking && (errno == EWOULDBLOCK || errno == EAGAIN));

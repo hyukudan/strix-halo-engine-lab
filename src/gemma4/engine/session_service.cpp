@@ -64,6 +64,7 @@ struct CohortChat final : strix::serve::GenerationContext {
     DraftMode mode = DraftMode::automatic;
     std::vector<std::uint32_t> stops;
     bool starts_in_reasoning = false;
+    bool skeleton_safe() const noexcept override { return true; }
 };
 struct CohortParts {
     std::unique_ptr<Gemma4Cohort> backend;
@@ -127,6 +128,7 @@ class CohortService final : public strix::serve::SessionService {
         c.deployment=router_deployment(settings_.deployment,*assets_.backend,defaults,bool(assets_.drafts),
                                        strix::profile::name(settings_.options.profile.name));
         c.model_id=model_;c.default_thinking=false;
+        c.reasoning_end_marker="<channel|>";
         c.chat_extension_fields={"dflash","chat_template_kwargs","enable_thinking","preserve_thinking","conversational_mode"};
         c.default_max_tokens=std::uint32_t(defaults.max_tokens);
         configure_serial_sampling(c,defaults.sampling.policy(),defaults.sampling.explicit_temperature);
@@ -186,6 +188,7 @@ class CohortService final : public strix::serve::SessionService {
                 throw RequestFieldError("dflash","DFlash on requires a drafter. Set dflash to off or auto.");
             job.stop_tokens=t->stops;job.family_context=t;
             job.output=adapter_.incremental_output(t->starts_in_reasoning);
+            job.output->skeleton_safe=!body.find("tools") && !body.find("tool_choice");
         };
         return c;
     }

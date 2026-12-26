@@ -591,7 +591,7 @@ int main(int argc,char** argv) try {
     }
     if(argc==3&&std::string_view(argv[1])=="single-read-window") {
         const auto count=static_cast<unsigned>(std::stoul(argv[2]));
-        require(count==16U||count==32U,"single-read fixture rows must be 16 or 32");
+        require(count==8U||count==16U||count==32U,"single-read fixture rows must be 8, 16 or 32");
         const bool packed=envcfg::flag("STRIX_MOE_WINDOW_SINGLE_READ",false);  // the launcher default
         // The launcher's singleton form (single-read only): the receipt names whether the arm ran it.
         const bool singleton=packed&&envcfg::flag("STRIX_MOE_WINDOW_SINGLETON",false);

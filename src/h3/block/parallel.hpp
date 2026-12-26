@@ -1,6 +1,7 @@
 #pragma once
 // Host thread fan-out for the reference code (results never depend on the thread count: every work item is
 // computed by exactly one thread in a fixed order).
+#include "strix/env_flags.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -13,7 +14,7 @@
 namespace strix::h3::block {
 
 inline unsigned host_threads() {
-    if (const char* e = std::getenv("H3_HOST_THREADS")) {
+    if (const char* e = ::strix::envcfg::lookup_unrecorded("H3_HOST_THREADS")) {
         const int v = std::atoi(e);
         if (v > 0) return static_cast<unsigned>(v);
     }

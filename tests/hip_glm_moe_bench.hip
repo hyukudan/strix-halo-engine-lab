@@ -21,6 +21,7 @@
 #include "glm/common/glm_math.hpp"
 #include "glm/kernels/glm_tier_a.hpp"
 #include "glm/moe/glm_moe.hpp"
+#include "moe_core/decode_schedule.hpp"
 #include "strix/core/trellis_sdk.hpp"
 
 #include <algorithm>
@@ -830,7 +831,8 @@ struct Bench {
                         pair += ids[j] < e || (ids[j] == e && j / K < r) ? 1U : 0U;
                 }
                 append(d2h(dbg_gu + static_cast<std::size_t>(pair) * 2 * I, 2 * I));
-                append(d2h(moe::moe_pair_gate_partials(ws, pair), 2 * 32 * I));
+                if (!strix::moe_core::decode_splitk1_enabled())
+                    append(d2h(moe::moe_pair_gate_partials(ws, pair), 2 * 32 * I));
                 append(d2h(moe::moe_pair_down_input(ws, pair), I));
                 append(d2h(moe::moe_pair_output(ws, pair), H));
             }

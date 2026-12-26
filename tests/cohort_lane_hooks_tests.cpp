@@ -28,6 +28,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 // POSIX test controls, backed by the MSVC process environment on host builds.
 #ifdef _WIN32
@@ -1544,6 +1545,114 @@ void test_selection_in_pass_thinking_budget_stop() {
     }
 }
 
+void test_steady_lane_lookup_reachable() {
+    // P0-2 regression guard:
+    // 1. With an unconditional lookup arm alongside a model arm in steady calibrated mode, lookup stays available
+    //    during normal decode (even while the model arm is available) and executes when it beats model drafting.
+    // 2. If a backend supplies a conditionally gated lookup fallback (available returns false while model is
+    //    available), LaneSpeculator must NOT disable c.copy on the model arm (separate_lookup requires !arm.available).
+    // Seed the prompt with the target's own deterministic orbit repeated so lookup matches AND verifies as hits.
+    std::vector<std::uint32_t> orbit{1U, 5U};
+    for (std::size_t i = 0; i < 40U; ++i) orbit.push_back(next_id(orbit));
+    // Repeat the orbit prefix so the stream's tail matches an earlier occurrence that continues identically.
+    std::vector<std::uint32_t> prompt = orbit;
+    prompt.insert(prompt.end(), orbit.begin(), orbit.begin() + 6U);
+    // Align parity: orbit has even length (42), so next_id after prompt[0..47] continues orbit[6..]!
+    std::stringstream table("strix-lane-depth-cost/v1\n", std::ios::in | std::ios::out | std::ios::ate);
+    for (std::uint32_t r = 1U; r <= 8U; ++r) table << "verify " << r << ' ' << (50.0 + 4.0 * double(r - 1U)) << '\n';
+    for (std::uint32_t k = 1U; k <= 7U; ++k) table << "draft dfly " << k << " 25.0 0.10\n";
+    for (std::uint32_t k = 1U; k <= 7U; ++k) table << "draft lookup " << k << " 0.05 0.90\n";
+    const auto costs = read_lane_depth_costs(table);
+
+    const auto warm_lookup_tune = [](strix::spec::BlockConfig& c) {
+        c.arbiter.min_lookup_evidence = 1.0;
+        c.arbiter.lookup_prior = {9.0, 1.0};
+    };
+
+    const auto run_steps = [&](LaneSpeculator& lane, std::uint32_t target_tokens) {
+        std::vector<std::uint32_t> ids;
+        std::uint64_t lookup_steps = 0, lookup_copied = 0;
+        while (ids.size() < target_tokens) {
+            strix::spec::StepParams p;
+            p.context = prompt.size() - 1U + ids.size();
+            p.remaining = target_tokens - static_cast<std::uint32_t>(ids.size());
+            p.max_rows = std::min(p.remaining, 8U);
+            const auto rec = lane.step(ids, p);
+            if (rec.source == strix::spec::Source::lookup && rec.copy > 0U) {
+                ++lookup_steps;
+                lookup_copied += rec.copy;
+            }
+        }
+        return std::tuple{ids, lookup_steps, lookup_copied};
+    };
+
+    CohortRequest req;
+    req.prompt.assign(prompt.begin(), prompt.end());
+    req.max_tokens = 24U;
+    const auto expected_ids = solo(req);
+
+    // Case 1: Unconditional lookup arm (block_lookup_fallback shape) alongside available model arm
+    {
+        double clock = 0.0;
+        HookBackend backend(1U, 8U);
+        backend.verify_clock = &clock;
+        CalibratedChain dfly(prompt, &clock, 25.0, 0U);
+        strix::spec::ChainArm model_arm{&dfly, "dfly"};
+        model_arm.available = [](std::uint64_t, std::uint32_t width) { return width >= 2U; };
+        model_arm.tune = warm_lookup_tune;
+        strix::spec::ChainArm lookup_arm{nullptr, "lookup"};
+        lookup_arm.base = true;
+        lookup_arm.tune = warm_lookup_tune;
+        backend.chain_arms = {model_arm, lookup_arm};
+        backend.prefill(0U, std::span(prompt).first(prompt.size() - 1U), true);
+
+        CohortConfig::LaneSpeculation cfg;
+        cfg.depth_costs = costs;
+        cfg.arm_selector.steady_probe_tokens = 32U;
+        cfg.arm_selector.clock_ms = [&] { return clock; };
+        LaneSpeculator lane(backend, 0U, cfg, 8U);
+        lane.start(prompt.back(), prompt);
+        const auto* sel = lane.selector();
+        check(sel != nullptr && sel->size() == 2U, "steady lookup: selector binds dfly + lookup arms");
+        const auto [ids, lookup_steps, lookup_copied] = run_steps(lane, 24U);
+        check(ids == expected_ids, "steady lookup: exact greedy ID parity");
+        check(lookup_steps > 0U && lookup_copied > 0U,
+              "steady lookup: lookup executes during normal decode when it beats model drafting");
+        check(sel != nullptr && sel->stats(1U).passes > 0U, "steady lookup: lookup arm ran");
+        backend.release(0U);
+    }
+
+    // Case 2: Conditionally gated lookup fallback (!dfly_room) must NOT strip copy from the model arm
+    {
+        double clock = 0.0;
+        HookBackend backend(1U, 8U);
+        backend.verify_clock = &clock;
+        CalibratedChain dfly(prompt, &clock, 25.0, 0U);
+        strix::spec::ChainArm model_arm{&dfly, "dfly"};
+        model_arm.available = [](std::uint64_t, std::uint32_t width) { return width >= 2U; };
+        model_arm.tune = warm_lookup_tune;
+        strix::spec::ChainArm gated_lookup{nullptr, "lookup"};
+        gated_lookup.available = [avail = model_arm.available](std::uint64_t p, std::uint32_t w) { return !avail(p, w); };
+        gated_lookup.tune = warm_lookup_tune;
+        backend.chain_arms = {model_arm, gated_lookup};
+        backend.prefill(0U, std::span(prompt).first(prompt.size() - 1U), true);
+
+        CohortConfig::LaneSpeculation cfg;
+        cfg.depth_costs = costs;
+        cfg.arm_selector.steady_probe_tokens = 32U;
+        cfg.arm_selector.clock_ms = [&] { return clock; };
+        LaneSpeculator lane(backend, 0U, cfg, 8U);
+        lane.start(prompt.back(), prompt);
+        const auto* sel = lane.selector();
+        check(sel != nullptr && sel->size() == 2U, "gated lookup: selector binds dfly + gated lookup");
+        const auto [ids, lookup_steps, lookup_copied] = run_steps(lane, 24U);
+        check(ids == expected_ids, "gated lookup: exact greedy ID parity");
+        check(lookup_steps > 0U && lookup_copied > 0U,
+              "gated lookup: lookup remains reachable via model arm during normal decode");
+        backend.release(0U);
+    }
+}
+
 void test_selection_refusal() {
     HookBackend be(2, 16);
     CohortDecoder dec(be, CohortConfig{});
@@ -1568,6 +1677,7 @@ int main() {
     test_chain_plain_floor_recheck_serving();
     test_calibrated_lane_depth();
     test_work_priced_lane_arms();
+    test_steady_lane_lookup_reachable();
     test_decode_advance_admission();
     for (const auto width : {1U, 32U, 64U}) {
         test_decode_advance_live_weights(width, true);

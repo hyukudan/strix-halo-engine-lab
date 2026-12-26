@@ -302,6 +302,7 @@ std::string render_deepseek_v41_chat(const ChatTemplateInput& input) {
     // ---- render_message for every message ----
     const int last_user = last_user_index(ms);
     std::string prompt = kBos;
+    std::size_t boundary = std::string::npos;
     for (std::size_t index = 0; index < ms.size(); ++index) {
         const auto& m = ms[index];
         const std::string effort_prompt =
@@ -328,14 +329,19 @@ std::string render_deepseek_v41_chat(const ChatTemplateInput& input) {
             out += reasoning + m.content + calls + kEos;
         }
         const bool next_is_turn = index + 1U < ms.size() && ms[index + 1U].role != "assistant" && ms[index + 1U].role != "latest_reminder";
+        const bool trailing_gen = (index + 1U == ms.size()) ||
+                                  (index + 2U == ms.size() && ms.back().role == "latest_reminder");
         if (!next_is_turn && (m.role == "user" || (m.role == "system" && index > 0U))) {
             out += kAssistant;
+            if (trailing_gen) boundary = prompt.size() + out.size();
             if (!drop_thinking && thinking) out += kThinkStart;
             else if (drop_thinking && thinking && static_cast<int>(index) >= last_user) out += kThinkStart;
             else out += kThinkEnd;
         }
         prompt += out;
     }
+    if (input.generation_boundary)
+        *input.generation_boundary = boundary != std::string::npos ? boundary : prompt.size();
     return prompt;
 }
 

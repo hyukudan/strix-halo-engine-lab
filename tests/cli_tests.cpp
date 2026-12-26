@@ -12,6 +12,7 @@
 #include "../src/hy4/hy4_speculation.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -46,7 +47,8 @@ void refuses(F&& fn, std::string_view reason) {
 class Probes final : public DoctorProbes {
 public:
     Platform host = Platform::linux_host;
-    bool nodes_open = false, cuda_loaded = false;
+    bool nodes_open = false, hip_loaded = true, cuda_loaded = false;
+    bool kfd_skip = false, has_devices_file = false;
     std::vector<std::string> hip_archs{"gfx1151"};
 
 private:
@@ -55,7 +57,7 @@ private:
     Check cpu() const override { return {"cpu", Status::ok, "test \"CPU\""}; }
     Check ram() const override { return {"ram", Status::warn, "unavailable"}; }
     Check runtime(std::string_view name) const override {
-        return {std::string(name), name == "hip" || (name == "cuda" && cuda_loaded) ?
+        return {std::string(name), (name == "hip" && hip_loaded) || (name == "cuda" && cuda_loaded) ?
                 Status::ok : Status::warn, "load probe"};
     }
     std::vector<std::string> architectures(std::string_view backend) const override {
@@ -64,11 +66,13 @@ private:
         return {"x86_64"};
     }
     Check node(std::string_view name) const override {
+        if (name == "/dev/kfd" && kfd_skip) return {std::string(name), Status::skip, "absent"};
         return {std::string(name), nodes_open ? Status::ok : Status::fail, nodes_open ? "open" : "access denied"};
     }
     Check component(std::string_view name) const override {
         return {std::string(name), Status::skip, "no receipt\nfound"};
     }
+    bool devices_declared() const override { return has_devices_file; }
 };
 
 void model_catalog(const fs::path& data) {
@@ -215,8 +219,11 @@ void inspection(const fs::path& data, const Probes& probes, const ExecutableExis
     const auto& ceiling = planned.find("device_budgets")->as_array().front();
     require(ceiling.find("planned")->as_bool() && ceiling.find("arch")->as_string() == "gfx1151" &&
             ceiling.find("unified")->as_bool(), "profile-only CLI shape retains planning status and UMA facts");
-    require(invoke({"update"}, 2) == "not available in this release\n", "update stub");
-    require(invoke({"rollback"}, 2) == "not available in this release\n", "rollback stub");
+    refuses([&] { (void)parse({"update"}); }, "unknown command");
+    refuses([&] { (void)parse({"rollback"}); }, "unknown command");
+    require(invoke({"--help"}).find("update") == std::string::npos, "help omits update");
+    require(invoke({"--help"}).find("rollback") == std::string::npos, "help omits rollback");
+    require(parse({"run", "fixture-qwen", "--print-config"}).print_effective_config, "--print-config alias");
 
     const auto doctor_result = parse_json(invoke({"doctor", "--json"}));
     const auto& checks = doctor_result.find("checks")->as_array();
@@ -273,6 +280,32 @@ void support_policy(const fs::path& data, const ExecutableExists& exists) {
     probes.cuda_loaded = true;
     require(invoke({"doctor"}).find("cuda/120/windows/serve (fixture-gguf) [implemented]") != std::string::npos,
             "Windows backend matched by architecture");
+    {
+        Probes next_probes;
+        const auto run_doctor = [&]() {
+            out.str("");
+            require(dispatch(parse({"doctor"}), "test bin", data, next_probes, exists, out) == 0, "doctor next");
+            return out.str();
+        };
+        next_probes.nodes_open = false;
+        require(run_doctor().ends_with("next: check /dev/kfd and /dev/dri permissions (groups render, video), then re-run strix doctor\n"),
+                "doctor suggests /dev/kfd and /dev/dri permissions on Linux HIP failure");
+        next_probes.hip_loaded = false;
+        next_probes.cuda_loaded = true;
+        next_probes.kfd_skip = true;
+        const auto nv_only = run_doctor();
+        require(nv_only.find("/dev/kfd permissions") == std::string::npos &&
+                nv_only.ends_with("next: strix devices init\n"),
+                "doctor avoids /dev/kfd hint on Linux NVIDIA-only host and suggests init");
+        next_probes.has_devices_file = true;
+        require(run_doctor().ends_with("next: strix devices\n"),
+                "doctor suggests strix devices when declaration already exists");
+        next_probes.cuda_loaded = false;
+        next_probes.kfd_skip = false;
+        next_probes.nodes_open = true;
+        require(run_doctor().ends_with("next: strix support\n"),
+                "doctor suggests strix support when no backend loaded");
+    }
     refuses([&] { (void)invoke({"serve", "fixture-qwen"}); },
             "qwen/cuda/120/windows/serve (fixture-gguf) [implemented] is below connected; Fixture server is pending.");
     refuses([&] { (void)invoke({"run", "fixture-qwen", "--dry-run"}); },
@@ -560,8 +593,23 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
                 "CLI effective config is the shared resolver's");
         require(placed_command.preset->config.find("multi_device")->find("rule")->as_string() == "explicit",
                 "explicit placement is reported");
+        // Build a copy of qwen3.8-27b.toml with no [multi_device] section for negative placement assertions
+        // (the shipped models/qwen3.8-27b.toml now declares DP2 replica placement).
+        std::string raw_dense;
+        {
+            std::ifstream in(data / "models/qwen3.8-27b.toml");
+            std::stringstream buf;
+            buf << in.rdbuf();
+            raw_dense = buf.str();
+        }
+        const auto md_pos = raw_dense.find("\n[multi_device]");
+        const auto legacy_pos = raw_dense.find("\n[multi_device.legacy_env]", md_pos == std::string::npos ? 0 : md_pos + 1);
+        const std::string no_md_dense = (md_pos != std::string::npos && legacy_pos != std::string::npos)
+            ? raw_dense.substr(0, md_pos) + raw_dense.substr(legacy_pos)
+            : raw_dense;
+        const auto dense_no_md = strix::model_description::parse(no_md_dense);
         placed.placement = "replica";
-        refuses([&] { (void)resolve(placed, entries, matrix, probes, "bin", exists, &dense); }, "replica is not declared");
+        refuses([&] { (void)resolve(placed, entries, matrix, probes, "bin", exists, &dense_no_md); }, "replica is not declared");
         refuses([] { (void)parse({"run", "qwen3.8-27b", "--placement", "mirror"}); }, "--placement requires");
         refuses([] { (void)parse({"run", "qwen3.8-27b", "--device-count", "0"}); }, "--device-count");
         // --concurrency is the resolver's ready-request count (G21): parsed and bounded like --device-count.
@@ -571,10 +619,9 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
         refuses([] { (void)parse({"run", "qwen3.8-27b", "--concurrency", "0"}); }, "--concurrency");
         // Inspection vs execution: with a model whose two-device default is replica, --dry-run reports the command,
         // while a real launch is refused before anything executes (one engine process cannot run replicas).
-        std::stringstream text;
-        text << std::ifstream(data / "models/qwen3.8-27b.toml").rdbuf()
-             << "\n[multi_device]\nversion = 1\ndefault = \"replica\"\n[multi_device.forms.replica]\nranks = 2\n";
-        const auto replicated = strix::model_description::parse(text.str());
+        const std::string replicated_text = no_md_dense +
+            "\n[multi_device]\nversion = 1\ndefault = \"replica\"\n[multi_device.forms.replica]\nranks = 2\n";
+        const auto replicated = strix::model_description::parse(replicated_text);
         auto replica_run = parse({"run", "--model", "qwen3.8-27b", "--backend", "cuda", "--asset", "model.gguf",
                                   "--device-count", "2", "--dry-run"});
         std::ostringstream shown;
@@ -605,11 +652,20 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
             for (auto at = haystack.find(needle); at != std::string::npos; at = haystack.find(needle, at + 1)) ++n;
             return n;
         };
-        refuses([&] { (void)through_dispatch(data, with({"--device-count", "2", "--placement", "replica"},
-                                                        {"--profile", "fast", "--n-gen", "32"})); },
+        const auto no_md_root = fs::temp_directory_path() / "strix-cli-tests-no-replica-data";
+        fs::remove_all(no_md_root);
+        fs::create_directories(no_md_root / "models");
+        fs::create_directories(no_md_root / "support");
+        fs::copy_file(data / "support/matrix.toml", no_md_root / "support/matrix.toml");
+        for (const auto& item : fs::directory_iterator(data / "models"))
+            if (item.path().filename() != "qwen3.8-27b.toml") fs::copy_file(item.path(), no_md_root / "models" / item.path().filename());
+        std::ofstream(no_md_root / "models/qwen3.8-27b.toml") << no_md_dense;
+        refuses([&] { (void)through_dispatch(no_md_root, with({"--device-count", "2", "--placement", "replica"},
+                                                              {"--profile", "fast", "--n-gen", "32"})); },
                 "replica is not declared");
-        refuses([&] { (void)through_dispatch(data, with({"--device-count", "2", "--placement", "replica", "--dry-run"},
-                                                        {"--profile=fast"})); }, "replica is not declared");
+        refuses([&] { (void)through_dispatch(no_md_root, with({"--device-count", "2", "--placement", "replica", "--dry-run"},
+                                                              {"--profile=fast"})); }, "replica is not declared");
+        fs::remove_all(no_md_root);
         const auto passthrough = through_dispatch(data, with({"--dry-run"}, {"--profile", "fast", "--n-gen", "32"}));
         require(passthrough.first == 0 && count(passthrough.second, "--profile") == 1 &&
                 passthrough.second.find("# placement: single") != std::string::npos &&
@@ -622,7 +678,7 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
         fs::copy_file(data / "support/matrix.toml", root / "support/matrix.toml");
         for (const auto& item : fs::directory_iterator(data / "models"))
             if (item.path().filename() != "qwen3.8-27b.toml") fs::copy_file(item.path(), root / "models" / item.path().filename());
-        std::ofstream(root / "models/qwen3.8-27b.toml") << text.str();
+        std::ofstream(root / "models/qwen3.8-27b.toml") << replicated_text;
         refuses([&] { (void)through_dispatch(root, with({"--device-count", "2"}, {"--profile", "fast", "--n-gen", "32"})); },
                 "runs behind strix-router");
         const auto shown_replica = through_dispatch(root, with({"--device-count", "2", "--dry-run"},
@@ -696,6 +752,32 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
         "[presets]\ndefault = 'fast'\n[presets.fast]\nkv = 'fp8'\n");
     refuses([&] { (void)profile::resolve_model_preset(invalid, {}, "cuda"); }, "higher tier");
 
+    // Optional root default_context in models/*.toml: omitted keeps incumbent config unchanged,
+    // valid positive integer populates ModelPreset::default_context & config["default_context"],
+    // zero/negative/non-integer values are rejected.
+    {
+        const auto omitted = profile::resolve_model_preset(
+            strix::model_description::parse("[presets]\ndefault = 'fast'\n[presets.fast]\nlevers = 'fast'\n"),
+            {}, "hip");
+        require(!omitted.default_context.has_value() && omitted.config.find("default_context") == nullptr,
+                "omitted default_context keeps incumbent ModelPreset unchanged");
+        const auto with_dc = profile::resolve_model_preset(
+            strix::model_description::parse(
+                "default_context = 32768\n[presets]\ndefault = 'fast'\n[presets.fast]\nlevers = 'fast'\n"),
+            {}, "hip");
+        require(with_dc.default_context == 32768ULL && with_dc.config.find("default_context") != nullptr &&
+                with_dc.config.find("default_context")->as_int() == 32768,
+                "valid default_context populates ModelPreset and config");
+        for (const auto* bad : {"default_context = 0\n", "default_context = -1\n",
+                                "default_context = '32768'\n", "default_context = 32768.5\n",
+                                "default_context = true\n"}) {
+            const auto desc = strix::model_description::parse(
+                std::string(bad) + "[presets]\ndefault = 'fast'\n[presets.fast]\nlevers = 'fast'\n");
+            refuses([&] { (void)profile::resolve_model_preset(desc, {}, "hip"); },
+                    "default_context must be a positive integer");
+        }
+    }
+
     const auto base = fs::current_path() / "model-preset-test";
     fs::create_directories(base / "launch");
     {
@@ -707,6 +789,68 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
             local.args == std::vector<std::string>{"--n-gen", "32"}, "local asset and arguments");
     require(profile::load_model_launch(base, "qwen3.8-27b", "serve").asset.empty(),
             "CLI settings are separate from serve");
+    {
+        struct EnvGuard {
+            std::string name;
+            std::optional<std::string> previous;
+            EnvGuard(std::string key, const std::string& value) : name(std::move(key)) {
+                if (const char* old = std::getenv(name.c_str())) previous = old;
+#ifdef _WIN32
+                _putenv_s(name.c_str(), value.c_str());
+#else
+                setenv(name.c_str(), value.c_str(), 1);
+#endif
+            }
+            ~EnvGuard() {
+#ifdef _WIN32
+                _putenv_s(name.c_str(), previous ? previous->c_str() : "");
+#else
+                if (previous) setenv(name.c_str(), previous->c_str(), 1);
+                else unsetenv(name.c_str());
+#endif
+            }
+        };
+        const auto cfg_root = fs::current_path() / "launch-defaults-test";
+        const auto write_launch = [](const fs::path& dir, std::string_view asset) {
+            fs::create_directories(dir / "launch");
+            std::ofstream cfg(dir / "launch/qwen3.8-27b.toml");
+            cfg << "[serve]\nasset = '" << asset << "'\n";
+        };
+#ifdef _WIN32
+        const auto user_root = cfg_root / "appdata";
+        const auto sys_root = cfg_root / "programdata";
+        const auto user_cfg = user_root / "strix";
+        const auto sys_cfg = sys_root / "Strix";
+        write_launch(sys_cfg, "system.gguf");
+        {
+            EnvGuard g_appdata("APPDATA", user_root.string());
+            EnvGuard g_prog("ProgramData", sys_root.string());
+            // System devices.toml exists, user devices.toml does not: APPDATA launch config must still win over ProgramData.
+            std::ofstream dev(sys_cfg / "devices.toml");
+            dev << "schema = \"strix-devices-v1\"\n";
+            require(profile::load_model_launch_defaults("qwen3.8-27b", "serve").asset == "system.gguf",
+                    "system launch fallback used when user launch absent");
+            write_launch(user_cfg, "user.gguf");
+            require(profile::load_model_launch_defaults("qwen3.8-27b", "serve").asset == "user.gguf",
+                    "user APPDATA launch config takes precedence over system ProgramData");
+        }
+#else
+        const auto xdg_root = cfg_root / "xdg";
+        const auto home_root = cfg_root / "home";
+        write_launch(home_root / ".config/strix", "home.gguf");
+        {
+            EnvGuard g_home("HOME", home_root.string());
+            EnvGuard g_xdg("XDG_CONFIG_HOME", "");
+            require(profile::load_model_launch_defaults("qwen3.8-27b", "serve").asset == "home.gguf",
+                    "HOME/.config/strix launch fallback used when XDG_CONFIG_HOME unset");
+            write_launch(xdg_root / "strix", "xdg.gguf");
+            EnvGuard g_xdg_set("XDG_CONFIG_HOME", xdg_root.string());
+            require(profile::load_model_launch_defaults("qwen3.8-27b", "serve").asset == "xdg.gguf",
+                    "XDG_CONFIG_HOME/strix launch config takes precedence over HOME");
+        }
+#endif
+        fs::remove_all(cfg_root);
+    }
     fs::remove(base / "launch/qwen3.8-27b.toml");
     fs::remove(base / "launch");
     fs::remove(base);
@@ -1347,6 +1491,174 @@ void serve_routes_for_inkling_ernie_qwen35(const fs::path& data) {
     require(q35_cuda.executable.stem() == "strix-cuda-qwen35-serve", "qwen35 CUDA serve uses dedicated dense server");
 }
 
+void serve_config_and_run_prompt(const fs::path& data, const fs::path& build_data, const ExecutableExists& exists) {
+    const auto dir = fs::temp_directory_path() / "strix-cli-tests-serve-config-prompt";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto cfg_path = dir / "serve.toml";
+    {
+        std::ofstream out(cfg_path);
+        out << "model = \"fixture-qwen\"\n"
+            << "bind = \"0.0.0.0\"\n"
+            << "port = 9100\n"
+            << "profile = \"fast\"\n"
+            << "asset = \"weights/model.gguf\"\n"
+            << "kv = \"fp8\"\n"
+            << "device_count = 1\n"
+            << "concurrency = 4\n"
+            << "placement = \"single\"\n"
+            << "prefix_cache_intermediate_limit = 64\n"
+            << "all_on = true\n"
+            << "vision = \"weights/mmproj.gguf\"\n";
+    }
+    const auto expected_asset = (dir / "weights/model.gguf").lexically_normal().generic_string();
+    const auto expected_vision = (dir / "weights/mmproj.gguf").lexically_normal().generic_string();
+
+    // --serve-config FILE and --config FILE (space-separated and =FILE)
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"serve", "--serve-config", cfg_path.string()},
+             {"serve", "--serve-config=" + cfg_path.string()},
+             {"serve", "--config", cfg_path.string()},
+             {"serve", "--config=" + cfg_path.string()}}) {
+        const auto req = parse(args);
+        require(req.verb == Verb::serve && req.model == "fixture-qwen" && req.host == "0.0.0.0" &&
+                req.port == "9100" && req.profile == strix::profile::Name::fast &&
+                req.asset == expected_asset && req.vision == expected_vision &&
+                req.kv.given() && !req.kv.native && req.device_count == 1U && req.concurrency == 4U &&
+                req.placement == "single" && req.prefix_intermediate_limit == 64U &&
+                req.all_on,
+                "serve --serve-config/--config expands flat serve.toml");
+    }
+
+    // CLI options (positional MODEL, --model, --host, --bind, --port, -- passthrough) win over serve.toml
+    const auto override_pos = parse({"serve", "fixture-pair", "--config", cfg_path.string(),
+                                     "--host", "127.0.0.1", "--port", "9200", "--", "--http-batch", "0"});
+    require(override_pos.model == "fixture-pair" && override_pos.host == "127.0.0.1" &&
+            override_pos.port == "9200" &&
+            override_pos.args == std::vector<std::string>{"--http-batch", "0"},
+            "CLI positional MODEL, --host, --port, and -- override serve.toml");
+
+    const auto override_flag = parse({"serve", "--model", "fixture-pair", "--serve-config", cfg_path.string(),
+                                      "--bind", "::1"});
+    require(override_flag.model == "fixture-pair" && override_flag.host == "::1" && override_flag.port == "9100",
+            "CLI --model and --bind override serve.toml");
+
+    // --print-serve-config prints effective options and exits 0 via dispatch()
+    {
+        Probes probes;
+        probes.nodes_open = true;
+        std::ostringstream out;
+        const int rc = dispatch(parse({"serve", "--config", cfg_path.string(), "--port", "9300",
+                                       "--print-serve-config"}),
+                                "bin", data, probes, exists, out);
+        require(rc == 0 && out.str().find("port = \"9300\"  # command line") != std::string::npos &&
+                out.str().find("bind = \"0.0.0.0\"  # ") != std::string::npos,
+                "serve --print-serve-config prints effective options with origins");
+    }
+
+    // Dry-run dispatch with --config resolves the engine command cleanly
+    {
+        Probes probes;
+        probes.nodes_open = true;
+        std::ostringstream out;
+        const int rc = dispatch(parse({"serve", "--config", cfg_path.string(), "--dry-run"}),
+                                "bin", data, probes, exists, out);
+        require(rc == 0 && out.str().find("strix-hip-decode-token") != std::string::npos &&
+                out.str().find("--http-bind") != std::string::npos &&
+                out.str().find("0.0.0.0") != std::string::npos &&
+                out.str().find("--http-port") != std::string::npos &&
+                out.str().find("9100") != std::string::npos &&
+                out.str().find("--vision") != std::string::npos,
+                "serve --config --dry-run resolves engine command");
+    }
+
+    // Refusals for serve config
+    const auto no_model_cfg = dir / "no_model.toml";
+    { std::ofstream(no_model_cfg) << "bind = \"127.0.0.1\"\nport = 8080\n"; }
+    refuses([&] { (void)parse({"serve", "--config", no_model_cfg.string()}); }, "serve requires MODEL");
+    require(parse({"serve", "fixture-qwen", "--config", no_model_cfg.string()}).port == "8080",
+            "CLI model satisfies serve.toml without model key");
+
+    const auto nested_cfg = dir / "nested.toml";
+    { std::ofstream(nested_cfg) << "[http]\nport = 8080\n"; }
+    refuses([&] { (void)parse({"serve", "fixture-qwen", "--config", nested_cfg.string()}); }, "unknown serve-config key");
+
+    const auto secret_cfg = dir / "secret.toml";
+    { std::ofstream(secret_cfg) << "api_key = \"sk-secret\"\n"; }
+    refuses([&] { (void)parse({"serve", "fixture-qwen", "--config", secret_cfg.string()}); }, "inline credentials");
+
+    refuses([&] { (void)parse({"serve", "--config", cfg_path.string(), "--serve-config", cfg_path.string()}); },
+            "--serve-config given twice");
+    refuses([&] { (void)parse({"serve", "--config"}); }, "--serve-config requires a file");
+    refuses([&] { (void)parse({"serve", "--config="}); }, "--serve-config requires a file");
+    refuses([&] { (void)parse({"serve", "--config", (dir / "missing.toml").string()}); }, "cannot open serve config");
+    refuses([&] { (void)parse({"run", "fixture-qwen", "--config", cfg_path.string()}); }, "unexpected argument");
+
+    // strix run -p / --prompt convenience flag
+    const auto run_short = parse({"run", "fixture-qwen", "-p", "Hello world"});
+    require(run_short.verb == Verb::run && run_short.prompt == "Hello world" && run_short.args.empty(),
+            "run -p stores prompt without polluting passthrough args");
+    const auto run_long = parse({"run", "fixture-qwen", "--prompt", "Summarize this"});
+    require(run_long.prompt == "Summarize this" && run_long.args.empty(), "run --prompt stores prompt");
+    const auto run_eq = parse({"run", "fixture-qwen", "--prompt=Explain Strix"});
+    require(run_eq.prompt == "Explain Strix" && run_eq.args.empty(), "run --prompt= stores prompt");
+
+    // Refusals for -p / --prompt
+    refuses([] { (void)parse({"run", "fixture-qwen", "-p"}); }, "requires a value");
+    refuses([] { (void)parse({"run", "fixture-qwen", "--prompt"}); }, "requires a value");
+    refuses([] { (void)parse({"run", "fixture-qwen", "--prompt="}); }, "requires a value");
+    refuses([] { (void)parse({"run", "fixture-qwen", "-p", "a", "--prompt", "b"}); }, "duplicate --prompt");
+    refuses([] { (void)parse({"serve", "fixture-qwen", "-p", "hi"}); }, "unexpected argument");
+    refuses([] { (void)parse({"serve", "fixture-qwen", "--prompt", "hi"}); }, "unexpected argument");
+    refuses([] { (void)parse({"inspect", "fixture-qwen", "-p", "hi"}); }, "unexpected argument");
+
+    // Route-aware -p / --prompt: refused on routes without text-prompt support (e.g., qwen, glm5),
+    // forwarded as --prompt TEXT on routes declaring TEXT_PROMPT (e.g., inkling2, gemma4).
+    {
+        Probes probes;
+        probes.nodes_open = true;
+        const auto fixture_entries = strix::model_registry::load((data / "models/registry.toml").string());
+        const auto fixture_matrix = support::load(data / "support/matrix.toml");
+        refuses([&] {
+            (void)resolve(parse({"run", "fixture-qwen", "--asset", "model.gguf", "-p", "Hello world"}),
+                          fixture_entries, fixture_matrix, probes, "bin", exists);
+        }, "does not accept text -p/--prompt");
+
+        const auto entries = strix::model_registry::load((build_data / "models/registry.toml").string());
+        const auto matrix = support::load(build_data / "support/matrix.toml");
+
+        // glm5 uses --prompt as a token-ID file path, never text; must refuse -p/--prompt.
+        refuses([&] {
+            (void)resolve(parse({"run", "glm-5.3-flash", "--backend", "hip", "--asset", "model.gguf",
+                                 "-p", "Hello world", "--", "--world", "2", "--rank", "0", "--transport", "tcp"}),
+                          entries, matrix, probes, "bin", exists);
+        }, "does not accept text -p/--prompt");
+
+        // inkling2-mini (HIP) declares TEXT_PROMPT: forwards --prompt TEXT and refuses duplicates.
+        const auto cmd = resolve(parse({"run", "inkling2-mini", "--backend", "hip", "--asset", "MODEL_DIR",
+                                        "-p", "Hello world"}),
+                                 entries, matrix, probes, "bin", exists);
+        const auto it = std::ranges::find(cmd.args, "--prompt");
+        require(it != cmd.args.end() && it + 1 != cmd.args.end() && *(it + 1) == "Hello world",
+                "run -p forwards --prompt TEXT to TEXT_PROMPT route");
+        refuses([&] {
+            (void)resolve(parse({"run", "inkling2-mini", "--backend", "hip", "-p", "one",
+                                 "--", "MODEL_DIR", "--prompt", "two"}),
+                          entries, matrix, probes, "bin", exists);
+        }, "duplicate --prompt");
+
+        std::ostringstream out;
+        const int rc = dispatch(parse({"run", "inkling2-mini", "--backend", "hip", "--asset", "MODEL_DIR",
+                                       "--prompt", "Hi", "--dry-run"}),
+                                "bin", build_data, probes, exists, out);
+        require(rc == 0 && out.str().find("--prompt") != std::string::npos &&
+                out.str().find("Hi") != std::string::npos,
+                "run --prompt --dry-run prints forwarded --prompt on TEXT_PROMPT route");
+    }
+
+    fs::remove_all(dir);
+}
+
 void registry_root_fallback() {
     const auto base = fs::temp_directory_path() / "strix-cli-registry-root";
     fs::remove_all(base);
@@ -1377,6 +1689,7 @@ int main() {
         pair_mode_every_family(STRIX_CLI_BUILD_DATA);
         pair_router_options(STRIX_CLI_BUILD_DATA);
         serve_routes_for_inkling_ernie_qwen35(STRIX_CLI_BUILD_DATA);
+        serve_config_and_run_prompt(STRIX_CLI_FIXTURE, STRIX_CLI_BUILD_DATA, exists);
         registry_root_fallback();
         readme_commands_resolve(STRIX_CLI_README, STRIX_CLI_BUILD_DATA);
         return 0;

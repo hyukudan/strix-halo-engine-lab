@@ -32,6 +32,12 @@ enum class GatherRoute : std::uint8_t { staged = 0, device_direct = 1, channel =
                                            : "channel (device-waited, no host wait)";
 }
 
+[[nodiscard]] constexpr const char* gather_route_key(GatherRoute r) noexcept {
+    return r == GatherRoute::staged ? "staged"
+         : r == GatherRoute::device_direct ? "device_direct"
+                                           : "channel";
+}
+
 // Largest message a device-direct exchange still carries on its host path: the leading entries of its size table
 // (Routes: entries with up_to, direct, host_percent, ascending up_to, e.g. dist::Communicator::routes()) up to the first
 // pure device entry. 0 = the device exchange from the first byte.
@@ -103,6 +109,15 @@ public:
         else legacy_->exchange(stream, mine, peer, bytes, tag);
         link_ms_ += ms(t, Clock::now());
         ++calls_;
+    }
+    void hint_next(std::size_t next_bytes) noexcept {
+        if (route_ != GatherRoute::device_direct || legacy_ == nullptr) return;
+        if constexpr (requires(Legacy& l, std::size_t b) { l.set_next_direct_hint(b); }) {
+            legacy_->set_next_direct_hint(next_bytes);
+        }
+    }
+    static void hint(void* ctx, std::size_t next_bytes) noexcept {
+        static_cast<GatherLink*>(ctx)->hint_next(next_bytes);
     }
     // Engine binding (a plain function pointer + context, e.g. qwen35 HipEngine::TpGather).
     static void fn(void* ctx, void* stream, void* slots, std::size_t slot_bytes, std::size_t bytes) {

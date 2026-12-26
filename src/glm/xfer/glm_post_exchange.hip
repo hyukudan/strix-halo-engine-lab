@@ -2,10 +2,14 @@
 // -fno-gpu-flush-denormals-to-zero, as the Tier A kernels (src/glm/kernels/glm_tier_a.hip).
 #include "glm_post_exchange.hpp"
 #include "glm_xfer_device.hpp"
+#include "xport/exchange_format_hip.hpp"
 
 #include "glm/common/glm_hc.hpp"
+#include "core/hc_packed_exchange.hpp"
 #include "core/hc_packed_rows.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -42,6 +46,40 @@ struct ExchangeConsume {
     }
 };
 
+template <strix::xport::ExchangeFormat Format, bool Bracket>
+void launch_post_expand_packed(const float* input, const float* mix, const void* rank0, const void* rank1,
+                               const RxView& view, float* Xout, unsigned* flag, unsigned rows,
+                               hipStream_t s, unsigned flag_stride, const char* what) {
+    const dim3 grid(kHidden / 256, rows), block(256);
+    if (view.flag != nullptr) {
+        core::hc::expand_packed_kernel<ExchangeConsume<false>, Format, Bracket, true><<<grid, block, 0, s>>>(
+            input, mix, rank0, rank1, view, Xout, flag, flag_stride);
+    } else {
+        core::hc::expand_packed_kernel<ExchangeConsume<false>, Format, Bracket, false><<<grid, block, 0, s>>>(
+            input, mix, rank0, rank1, view, Xout, flag, flag_stride);
+    }
+    ok(hipGetLastError(), what);
+}
+
+template <bool Bracket>
+void dispatch_post_expand_packed(strix::xport::ExchangeFormat format, const float* input, const float* mix,
+                                 const void* rank0, const void* rank1, const RxView& view,
+                                 float* Xout, unsigned* flag, unsigned rows, hipStream_t s,
+                                 unsigned flag_stride, const char* what) {
+    if (rank0 == nullptr || rank1 == nullptr)
+        throw std::invalid_argument(std::string(what) + ": null wire payload");
+    using F = strix::xport::ExchangeFormat;
+    switch (format) {
+    case F::bf16: launch_post_expand_packed<F::bf16, Bracket>(input, mix, rank0, rank1, view, Xout, flag, rows, s, flag_stride, what); return;
+    case F::f16: launch_post_expand_packed<F::f16, Bracket>(input, mix, rank0, rank1, view, Xout, flag, rows, s, flag_stride, what); return;
+    case F::i8b64: launch_post_expand_packed<F::i8b64, Bracket>(input, mix, rank0, rank1, view, Xout, flag, rows, s, flag_stride, what); return;
+    case F::i6b64: launch_post_expand_packed<F::i6b64, Bracket>(input, mix, rank0, rank1, view, Xout, flag, rows, s, flag_stride, what); return;
+    case F::i4b64: launch_post_expand_packed<F::i4b64, Bracket>(input, mix, rank0, rank1, view, Xout, flag, rows, s, flag_stride, what); return;
+    case F::f32: break;
+    }
+    throw std::invalid_argument(std::string(what) + ": unsupported packed format");
+}
+
 }  // namespace
 
 void hc_pre_v2(const float* X, const float* fn, const float* base, const float* scale, float* F, float* mix, float* xc,
@@ -68,6 +106,18 @@ void post_expand_bracket(const float* B, const float* mix, const float* local, c
                          unsigned rank, float* Xout, unsigned* flag, unsigned rows, hipStream_t s, unsigned flag_stride) {
     core::hc::expand_kernel<ExchangeConsume<false>, true><<<dim3(kHidden / 256, rows), 256, 0, s>>>(B, mix, local, peer, view, rank, Xout, flag, flag_stride);
     ok(hipGetLastError(), "glm post_expand_bracket");
+}
+void post_expand_packed(strix::xport::ExchangeFormat format, const float* X, const float* mix,
+                        const void* rank0, const void* rank1, const RxView& view,
+                        float* Xout, unsigned* flag, unsigned rows, hipStream_t s, unsigned flag_stride) {
+    dispatch_post_expand_packed<false>(format, X, mix, rank0, rank1, view, Xout, flag, rows, s, flag_stride,
+                                       "glm post_expand_packed");
+}
+void post_expand_packed_bracket(strix::xport::ExchangeFormat format, const float* B, const float* mix,
+                                const void* rank0, const void* rank1, const RxView& view,
+                                float* Xout, unsigned* flag, unsigned rows, hipStream_t s, unsigned flag_stride) {
+    dispatch_post_expand_packed<true>(format, B, mix, rank0, rank1, view, Xout, flag, rows, s, flag_stride,
+                                      "glm post_expand_packed_bracket");
 }
 
 }  // namespace strix::glm::xfer

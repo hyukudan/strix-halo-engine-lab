@@ -21,13 +21,17 @@
 //          gate = 1/(1+expf(-z)).
 #include "strix/cuda/qwen_gdn.hpp"
 #include "strix/cuda/qwen_gdn_prepass.hpp"
+#include "strix/cuda_core/gdn_chunk.hpp"
 #include "strix/gdn_prefill_overlap.hpp"
 #include <cuda_fp16.h>
 #include "../../../attn_core/recurrent_state.hpp"
 #include "../../core/recur_lanes.cuh"
 
 #include "strix/env_flags.hpp"
+#include "qwen_turbo_mode.hpp"
 
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <type_traits>
 
@@ -58,6 +62,15 @@ void check_aligned(const Rows& rows) {
     if (rows.stride % 4U || reinterpret_cast<std::uintptr_t>(rows.qkv) % 16U)
         throw std::invalid_argument("qwen_gdn: qkv rows must be 16-byte aligned");
 }
+// 0 f32 | 1 f16 window/prefill | 2 f16 per-row | 3 bf16 window/prefill | 4 bf16 per-row (round_each_row is meaningless for f32: same code)
+unsigned state_mode(const Tuning& tuning) {
+    switch (tuning.state_type) {
+    case RecurrentStateType::f32: return 0;
+    case RecurrentStateType::f16: return tuning.round_each_row ? 2U : 1U;
+    case RecurrentStateType::bf16: return tuning.round_each_row ? 4U : 3U;
+    }
+    throw std::invalid_argument("qwen_gdn: unknown recurrent state type");
+}
 // recurrence_dec_kernel launch: the recurrence blocks plus (raw_qkv != nullptr) the conv rollback blocks
 void launch_recurrence_dec(const Rows& rows, std::uint32_t count, DevRef<float> state_in, DevRef<float> state_out,
     const float* raw_qkv, const std::uint16_t* before, std::uint16_t* conv_state, const amdmath::Tables& t, cudaStream_t stream,
@@ -66,12 +79,21 @@ void launch_recurrence_dec(const Rows& rows, std::uint32_t count, DevRef<float> 
         const unsigned rec = kValueHeads * (kHeadDim / 32U), extra = raw_qkv ? (kConvWidth + 32U * g - 1U) / (32U * g) : 0U;
         kernel<<<rec + extra, 32U * g, 0, stream>>>(rows, count, state_in, state_out, t, raw_qkv, before, conv_state);
     };
-    switch (tuning.lanes) {
-    case 2: go(recurrence_dec_kernel<2>, 2); break;
-    case 4: go(recurrence_dec_kernel<4>, 4); break;
-    case 8: go(recurrence_dec_kernel<8>, 8); break;
-    case 16: go(recurrence_dec_kernel<16>, 16); break;
-    default: throw std::invalid_argument("qwen_gdn: lanes must be 2, 4, 8 or 16");
+    const auto lanes = [&](auto select) {
+        switch (tuning.lanes) {
+        case 2: go(select(std::integral_constant<unsigned, 2>{}), 2); break;
+        case 4: go(select(std::integral_constant<unsigned, 4>{}), 4); break;
+        case 8: go(select(std::integral_constant<unsigned, 8>{}), 8); break;
+        case 16: go(select(std::integral_constant<unsigned, 16>{}), 16); break;
+        default: throw std::invalid_argument("qwen_gdn: lanes must be 2, 4, 8 or 16");
+        }
+    };
+    switch (state_mode(tuning)) {
+    case 0: lanes([](auto g) { return recurrence_dec_kernel<decltype(g)::value, RecurrentStateType::f32, false>; }); break;
+    case 1: lanes([](auto g) { return recurrence_dec_kernel<decltype(g)::value, RecurrentStateType::f16, false>; }); break;
+    case 2: lanes([](auto g) { return recurrence_dec_kernel<decltype(g)::value, RecurrentStateType::f16, true>; }); break;
+    case 3: lanes([](auto g) { return recurrence_dec_kernel<decltype(g)::value, RecurrentStateType::bf16, false>; }); break;
+    default: lanes([](auto g) { return recurrence_dec_kernel<decltype(g)::value, RecurrentStateType::bf16, true>; }); break;
     }
     check(cudaGetLastError(), "recurrence decode launch");
 }
@@ -165,15 +187,6 @@ void launch_recurrence_split(const Rows& rows, std::uint32_t count, const float*
 }
 
 namespace {
-// 0 f32 | 1 f16 prefill | 2 f16 per-row | 3 bf16 prefill | 4 bf16 per-row (round_each_row is meaningless for f32: same code)
-unsigned state_mode(const Tuning& tuning) {
-    switch (tuning.state_type) {
-    case RecurrentStateType::f32: return 0;
-    case RecurrentStateType::f16: return tuning.round_each_row ? 2U : 1U;
-    case RecurrentStateType::bf16: return tuning.round_each_row ? 4U : 3U;
-    }
-    throw std::invalid_argument("qwen_gdn: unknown recurrent state type");
-}
 void launch_recurrence_ref(const Rows& rows, std::uint32_t count, DevRef<float> state_in, DevRef<float> state_out, void* scratch,
     const amdmath::Tables& t, cudaStream_t stream, Tuning tuning) {
     check_rows(rows);
@@ -209,9 +222,7 @@ void launch_recurrence_ref(const Rows& rows, std::uint32_t count, DevRef<float> 
 void launch_commit_replay(const Rows& rows, std::uint32_t keep, const float* state_in, float* state_out, const float* raw_qkv,
     const std::uint16_t* conv_before, std::uint16_t* conv_state, void* scratch, const amdmath::Tables& t, cudaStream_t stream,
     Tuning tuning) {
-    // PROVISIONAL decline for 16-bit state: fused staging reads/writes f32 state directly
-    // through recurrence_dec_kernel (src/cuda/models/qwen/qwen_gdn.cu:554); use the typed split path.
-    if (decode_fused_enabled() && keep && tuning.state_type == RecurrentStateType::f32) {
+    if (decode_fused_enabled() && keep) {
         check_rows(rows);
         check_aligned(rows);
         launch_recurrence_dec(rows, keep, DevRef<float>{const_cast<float*>(state_in)}, DevRef<float>{state_out}, raw_qkv, conv_before,
@@ -285,10 +296,19 @@ OverlapLanes* overlap_lanes(cudaStream_t stream) {
 }
 }  // namespace
 
+namespace gdn_tc {
+bool fast_conv_enabled();
+int chunk_mode();
+bool chunk_enabled();
+}  // namespace gdn_tc
+
 void launch_core_overlap(const std::uint16_t* input, std::uint64_t input_stride, const Rows& rows, std::uint32_t count,
     std::uint16_t* conv_state, float* state, void* scratch, const Weights& w, const amdmath::Tables& t, cudaStream_t stream,
     const A8Out* a8, Tuning tuning, bool overlap) {
-    const auto plan = gdn_overlap::plan(count, overlap && tuning.state_type == RecurrentStateType::f32);
+    // Do not bypass fast conv or chunked TC scan when enabled.
+    const bool use_overlap = overlap && tuning.state_type == RecurrentStateType::f32 &&
+                             !(count >= 64U && (gdn_tc::chunk_enabled() || gdn_tc::fast_conv_enabled()));
+    const auto plan = gdn_overlap::plan(count, use_overlap);
     OverlapLanes* lanes = plan.n > 1U ? overlap_lanes(stream) : nullptr;
     if (!lanes) {
         launch_core_split(input, input_stride, rows, count, conv_state, state, state, nullptr, scratch, w, t, stream, a8, tuning);
@@ -334,10 +354,181 @@ void launch_core_overlap(const std::uint16_t* input, std::uint64_t input_stride,
     check(cudaStreamWaitEvent(stream, lanes->ev[kOverlapEvents - 1U], 0), "overlap join wait");
 }
 
+namespace gdn_tc {
+namespace gc = ::strix::gdn_chunk;
+namespace tcs = gc::tc;
+using L = gc::Layout;
+constexpr int C = static_cast<int>(gc::kChunk);
+constexpr int D = static_cast<int>(gc::kDim);
+constexpr int WTS = static_cast<int>(tcs::kWtStride), QS = static_cast<int>(tcs::kQStride),
+              KS = static_cast<int>(tcs::kKStride), US = static_cast<int>(tcs::kUStride),
+              PTS = static_cast<int>(tcs::kPtStride);
+constexpr int SWT = static_cast<int>(tcs::Stage::wt), SQ = static_cast<int>(tcs::Stage::q),
+              SK = static_cast<int>(tcs::Stage::k), SU = static_cast<int>(tcs::Stage::u),
+              SPT = static_cast<int>(tcs::Stage::pt), SG = static_cast<int>(tcs::Stage::g),
+              SFL = static_cast<int>(tcs::Stage::floats);
+
+__device__ __forceinline__ std::uint32_t to_tf32(float x) {
+    std::uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+    return r;
+}
+__device__ __forceinline__ void mma_tf32(float (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+struct Tf32Pair { std::uint32_t hi, lo; };
+__device__ __forceinline__ Tf32Pair split_tf32(float x) {
+    const std::uint32_t hi = to_tf32(x);
+    return {hi, to_tf32(x - __uint_as_float(hi))};
+}
+__device__ __forceinline__ void mma_tf32x3(float (&d)[4], const std::uint32_t (&ah)[4], const std::uint32_t (&al)[4],
+                                           Tf32Pair b0, Tf32Pair b1) {
+    mma_tf32(d, al, b0.hi, b1.hi);
+    mma_tf32(d, ah, b0.lo, b1.lo);
+    mma_tf32(d, ah, b0.hi, b1.hi);
+}
+__device__ __forceinline__ void mma_tf32x3_apart(float (&d)[4], float (&ds)[4], const std::uint32_t (&ah)[4],
+                                                 const std::uint32_t (&al)[4], Tf32Pair b0, Tf32Pair b1) {
+    mma_tf32(ds, al, b0.hi, b1.hi);
+    mma_tf32(ds, ah, b0.lo, b1.lo);
+    mma_tf32(d, ah, b0.hi, b1.hi);
+}
+__device__ __forceinline__ void cp16z(float* dst, const float* src, bool valid) {
+    const auto s = static_cast<std::uint32_t>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(s), "l"(src), "r"(valid ? 16 : 0) : "memory");
+}
+
+#include "../../core/recur_chunk_tf32_body.inc"
+
+// BF16 Tensor Core chunkwise GDN (mode 3): 2x smaller ws (BF16), 2x faster MMA (m16n8k16), 256 CTAs (>= 188 SMs!).
+namespace bf16c {
+constexpr int kWS = D + 8;   // 136 bf16 (272 B, conflict-free)
+constexpr int kPS = C + 8;   // 24 bf16 (48 B)
+constexpr int kUS32 = 32 + 8; // 40 bf16 (80 B) for kCtaCols=32
+constexpr std::size_t kBlkW = std::size_t{C} * D;   // 2048 bf16
+constexpr std::size_t kBlkU = std::size_t{C} * D;   // 2048 bf16
+constexpr std::size_t kBlkP = std::size_t{C} * C;   // 256 bf16
+constexpr std::size_t kBlkG = std::size_t{C} * 2;   // 16 fp32 = 32 bf16 slots
+constexpr std::size_t kBlkHalfs = kBlkW + kBlkU + kBlkP + kBlkG;  // 4,384 bf16 = 8,768 B/chunk/head
+constexpr std::size_t kQkHalfs = 2ULL * C * D;  // Q[16,128] + K[16,128] per (chunk, key_head)
+
+__device__ __forceinline__ unsigned pack_bf16(float lo, float hi) {
+    unsigned r;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+}
+__device__ __forceinline__ void mma_bf16(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void cp16z_u16(void* dst, const void* src, bool valid) {
+    const auto s = static_cast<std::uint32_t>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(s), "l"(src), "r"(valid ? 16 : 0) : "memory");
+}
+
+#include "../../core/recur_chunk_bf16_body.inc"
+
+std::uint16_t* ensure_ws_bf16(std::uint32_t count) {
+    const std::size_t need = static_cast<std::size_t>(gc::chunks(count)) * kValueHeads * kBlkHalfs;
+    thread_local std::uint16_t* ws = nullptr;
+    thread_local std::size_t cap = 0;
+    if (need > cap) {
+        if (ws) cudaFree(ws);
+        check(cudaMalloc(&ws, need * sizeof(std::uint16_t)), "gdn bf16 chunk ws");
+        cap = need;
+    }
+    return ws;
+}
+std::uint16_t* ensure_qk_bf16(std::uint32_t count) {
+    const std::size_t need = static_cast<std::size_t>(gc::chunks(count)) * kKeyHeads * kQkHalfs;
+    thread_local std::uint16_t* ws = nullptr;
+    thread_local std::size_t cap = 0;
+    if (need > cap) {
+        if (ws) cudaFree(ws);
+        check(cudaMalloc(&ws, need * sizeof(std::uint16_t)), "gdn bf16 qk ws");
+        cap = need;
+    }
+    return ws;
+}
+template <RecurrentStateType ST>
+void launch_scan_c32(const Rows& rows, const std::uint16_t* ws16, const std::uint16_t* qk16,
+    const float* state_in, float* state_out, std::uint32_t count, cudaStream_t stream) {
+    static std::uint64_t attr_mask = 0;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const std::uint64_t bit = (dev >= 0 && dev < 64) ? (std::uint64_t{1} << dev) : 0ULL;
+    if (!bit || (attr_mask & bit) == 0ULL) {
+        check(cudaFuncSetAttribute(chunk_scan_bf16_c32_kernel<ST>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   static_cast<int>(kSmemBytes32)), "gdn bf16 chunk smem");
+        attr_mask |= bit;
+    }
+    chunk_scan_bf16_c32_kernel<ST><<<dim3(kValueHeads, gc::kDim / 32U), 64, kSmemBytes32, stream>>>(
+        rows, ws16, qk16, state_in, state_out, count);
+    check(cudaGetLastError(), "gdn bf16 chunk scan");
+}
+}  // namespace bf16c
+
+int chunk_mode() {
+    static const int env = [] {
+        const char* e = strix::envcfg::text("STRIX_QRTX_GDN_CHUNK");
+        if (!e || !e[0]) return -1;
+        return std::atoi(e);
+    }();
+    return env >= 0 ? env : (qwen_turbo_mode::active() ? 3 : 0);
+}
+bool chunk_enabled() { return chunk_mode() > 0; }
+bool fast_conv_enabled() {
+    static int env = -2;
+    return qwen_turbo_mode::flag_or_turbo("STRIX_QRTX_GDN_FAST_CONV", env);
+}
+
+float* ensure_ws(std::uint32_t count) {
+    const std::size_t need = gc::workspace_floats(kValueHeads, count);
+    thread_local float* ws = nullptr;
+    thread_local std::size_t cap = 0;
+    if (need > cap) {
+        if (ws) cudaFree(ws);
+        check(cudaMalloc(&ws, need * sizeof(float)), "gdn chunk ws");
+        cap = need;
+    }
+    return ws;
+}
+
+void launch_chunk(const Rows& rows, std::uint32_t count, const float* state_in, float* state_out, cudaStream_t stream) {
+    float* ws = ensure_ws(count);
+    chunk_prep_qwen_kernel<<<dim3(gc::chunks(count), kValueHeads), 128, 0, stream>>>(rows, ws, count);
+    check(cudaGetLastError(), "gdn chunk prep");
+    if (chunk_mode() == 2) {
+        static bool attr2 = false;
+        if (!attr2) {
+            check(cudaFuncSetAttribute(chunk_scan_tf32_fast_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       static_cast<int>(tcs::kSmemBytes)), "gdn chunk2 smem");
+            attr2 = true;
+        }
+        chunk_scan_tf32_fast_kernel<<<dim3(kValueHeads, gc::kDim / 32U), 64, tcs::kSmemBytes, stream>>>(
+            rows, ws, state_in, state_out, count);
+        check(cudaGetLastError(), "gdn chunk scan tf32 fast");
+        return;
+    }
+    static bool attr_done = false;
+    if (!attr_done) {
+        check(cudaFuncSetAttribute(chunk_scan_tc_qwen_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   static_cast<int>(tcs::kSmemBytes)), "gdn chunk smem");
+        attr_done = true;
+    }
+    chunk_scan_tc_qwen_kernel<<<dim3(kValueHeads, gc::kDim / tcs::kCtaCols), 128, tcs::kSmemBytes, stream>>>(
+        rows, ws, state_in, state_out, count);
+    check(cudaGetLastError(), "gdn chunk scan tc");
+}
+}  // namespace gdn_tc
+
 void launch_core_split(const std::uint16_t* input, std::uint64_t input_stride, const Rows& rows, std::uint32_t count,
     std::uint16_t* conv_state, const float* state_in, float* state_out, float* raw_qkv, void* scratch, const Weights& w,
     const amdmath::Tables& t, cudaStream_t stream, const A8Out* a8, Tuning tuning) {
-    if (count >= 1 && count <= 8 && decode_fused_enabled() && tuning.state_type == RecurrentStateType::f32) {
+    if (count >= 1 && count <= 8 && decode_fused_enabled()) {
         check_rows(rows);
         check_aligned(rows);
         launch_decode_core(input, input_stride, rows, count, DevRef<std::uint16_t>{conv_state}, DevRef<float>{const_cast<float*>(state_in)},
@@ -345,14 +536,121 @@ void launch_core_split(const std::uint16_t* input, std::uint64_t input_stride, c
         launch_norm(rows, count, w, t, stream, a8);
         return;
     }
-    launch_gates(input, input_stride, rows, count, w, t, stream);
+    static const bool gprof = strix::envcfg::flag("STRIX_QRTX_GDN_PROF", false);
+    static double t_gt = 0, t_cv = 0, t_pr = 0, t_sc = 0, t_nm = 0;
+    static unsigned gc_cnt = 0;
+    const bool dop = gprof && count >= 256U;
+    cudaEvent_t ev[6];
+    if (dop) { for (int i = 0; i < 6; ++i) cudaEventCreate(&ev[i]); cudaEventRecord(ev[0], stream); }
+    const bool use_fast = count >= 64U && (gdn_tc::fast_conv_enabled() || gdn_tc::chunk_enabled());
+    if (use_fast) {
+        constexpr unsigned R = 8;
+        gdn_tc::gates_fast_all_kernel<R><<<(count + R - 1U) / R, 256, 0, stream>>>(
+            input, input_stride, rows, count, w.beta, w.alpha, w.dt, w.a);
+        check(cudaGetLastError(), "gates fast launch");
+    } else {
+        launch_gates(input, input_stride, rows, count, w, t, stream);
+    }
     if (raw_qkv)
         check(cudaMemcpy2DAsync(raw_qkv, std::size_t{kConvWidth} * 4U, rows.qkv, rows.stride * 4U, std::size_t{kConvWidth} * 4U, count,
             cudaMemcpyDeviceToDevice, stream), "raw qkv copy");
-    launch_conv(rows, count, conv_state, scratch, w, t, stream);
-    launch_recurrence_split(rows, count, state_in, state_out,
-        static_cast<unsigned char*>(scratch) + (conv_scratch_bytes(count) + 255U) / 256U * 256U, t, stream, tuning);
-    launch_norm(rows, count, w, t, stream, a8);
+    if (dop) cudaEventRecord(ev[1], stream);
+    if (count >= 64U && gdn_tc::fast_conv_enabled()) {
+        const unsigned chunks = (count + kConvChunk - 1U) / kConvChunk;
+        auto* boundary = static_cast<std::uint16_t*>(scratch);
+        conv_prepass_kernel<<<dim3((kConvWidth + 255U) / 256U, prepass::chunks(count)), 256, 0, stream>>>(
+            rows, count, DevRef<std::uint16_t>{conv_state}, boundary);
+        check(cudaGetLastError(), "conv prepass fast");
+        gdn_tc::conv_fast_vec_kernel<<<dim3(kKeyHeads * 2U + kValueHeads, chunks), 256, 0, stream>>>(
+            rows, count, boundary, w.conv, w.qk_l2_epsilon);
+        check(cudaGetLastError(), "conv fast vec");
+    } else {
+        launch_conv(rows, count, conv_state, scratch, w, t, stream);
+    }
+    if (dop) cudaEventRecord(ev[2], stream);
+    // Preserve Tensor Core BF16 chunked GDN scan (mode 3, default in CUDA TURBO) when typed state runs under
+    // window cadence (!tuning.round_each_row): chunk_scan_bf16_c32_kernel<ST> carries FP32 in registers across
+    // the prefill block and narrows once on store. Per-row rounding (round_each_row == true) and TF32 modes 1/2
+    // fall back to launch_recurrence_split for typed 16-bit states.
+    const bool tc_bf16_chunk_admitted = gdn_tc::chunk_mode() == 3 &&
+        (tuning.state_type == RecurrentStateType::f32 || !tuning.round_each_row);
+    if (count >= 64U && gdn_tc::chunk_enabled() &&
+        (tuning.state_type == RecurrentStateType::f32 || tc_bf16_chunk_admitted)) {
+        if (gdn_tc::chunk_mode() == 3) {
+            std::uint16_t* ws16 = gdn_tc::bf16c::ensure_ws_bf16(count);
+            std::uint16_t* qk16 = gdn_tc::bf16c::ensure_qk_bf16(count);
+            gdn_tc::bf16c::chunk_prep_bf16_kernel<<<dim3(gdn_tc::gc::chunks(count), kValueHeads), 128, 0, stream>>>(rows, ws16, qk16, count);
+            check(cudaGetLastError(), "gdn bf16 chunk prep");
+            if (dop) cudaEventRecord(ev[3], stream);
+            switch (tuning.state_type) {
+            case RecurrentStateType::f32:
+                gdn_tc::bf16c::launch_scan_c32<RecurrentStateType::f32>(rows, ws16, qk16, state_in, state_out, count, stream);
+                break;
+            case RecurrentStateType::bf16:
+                gdn_tc::bf16c::launch_scan_c32<RecurrentStateType::bf16>(rows, ws16, qk16, state_in, state_out, count, stream);
+                break;
+            case RecurrentStateType::f16:
+                gdn_tc::bf16c::launch_scan_c32<RecurrentStateType::f16>(rows, ws16, qk16, state_in, state_out, count, stream);
+                break;
+            }
+        } else {
+            float* ws = gdn_tc::ensure_ws(count);
+            gdn_tc::chunk_prep_qwen_kernel<<<dim3(gdn_tc::gc::chunks(count), kValueHeads), 128, 0, stream>>>(rows, ws, count);
+            check(cudaGetLastError(), "gdn chunk prep");
+            if (dop) cudaEventRecord(ev[3], stream);
+            if (gdn_tc::chunk_mode() == 2) {
+                static std::uint64_t attr2_mask = 0;
+                int dev = 0;
+                cudaGetDevice(&dev);
+                const std::uint64_t bit = (dev >= 0 && dev < 64) ? (std::uint64_t{1} << dev) : 0ULL;
+                if (!bit || (attr2_mask & bit) == 0ULL) {
+                    check(cudaFuncSetAttribute(gdn_tc::chunk_scan_tf32_fast_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                               static_cast<int>(gdn_tc::tcs::kSmemBytes)), "gdn chunk2 smem");
+                    attr2_mask |= bit;
+                }
+                gdn_tc::chunk_scan_tf32_fast_kernel<<<dim3(kValueHeads, gdn_tc::gc::kDim / 32U), 64, gdn_tc::tcs::kSmemBytes, stream>>>(
+                    rows, ws, state_in, state_out, count);
+                check(cudaGetLastError(), "gdn chunk scan tf32 fast");
+            } else {
+                static std::uint64_t attr_done_mask = 0;
+                int dev = 0;
+                cudaGetDevice(&dev);
+                const std::uint64_t bit = (dev >= 0 && dev < 64) ? (std::uint64_t{1} << dev) : 0ULL;
+                if (!bit || (attr_done_mask & bit) == 0ULL) {
+                    check(cudaFuncSetAttribute(gdn_tc::chunk_scan_tc_qwen_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                               static_cast<int>(gdn_tc::tcs::kSmemBytes)), "gdn chunk smem");
+                    attr_done_mask |= bit;
+                }
+                gdn_tc::chunk_scan_tc_qwen_kernel<<<dim3(kValueHeads, gdn_tc::gc::kDim / gdn_tc::tcs::kCtaCols), 128, gdn_tc::tcs::kSmemBytes, stream>>>(
+                    rows, ws, state_in, state_out, count);
+                check(cudaGetLastError(), "gdn chunk scan tc");
+            }
+        }
+    } else {
+        if (dop) cudaEventRecord(ev[3], stream);
+        launch_recurrence_split(rows, count, state_in, state_out,
+            static_cast<unsigned char*>(scratch) + (conv_scratch_bytes(count) + 255U) / 256U * 256U, t, stream, tuning);
+    }
+    if (dop) cudaEventRecord(ev[4], stream);
+    if (use_fast && !a8 && (rows.stride % 4U == 0U)) {
+        gdn_tc::norm_fast_kernel<<<(count * kValueHeads + 7U) / 8U, 256, 0, stream>>>(rows, count, w.norm, w.rms_epsilon);
+        check(cudaGetLastError(), "norm fast launch");
+    } else {
+        launch_norm(rows, count, w, t, stream, a8);
+    }
+    if (dop) {
+        cudaEventRecord(ev[5], stream);
+        cudaEventSynchronize(ev[5]);
+        float m[5];
+        for (int i = 0; i < 5; ++i) { cudaEventElapsedTime(&m[i], ev[i], ev[i + 1]); cudaEventDestroy(ev[i]); }
+        cudaEventDestroy(ev[5]);
+        t_gt += m[0]; t_cv += m[1]; t_pr += m[2]; t_sc += m[3]; t_nm += m[4];
+        if (++gc_cnt % 30 == 0) {
+            std::fprintf(stderr, "gdn prof (30L rows=%u): gates=%.2f conv=%.2f prep=%.2f scan/rec=%.2f norm=%.2f total=%.2f ms\n",
+                         count, t_gt, t_cv, t_pr, t_sc, t_nm, t_gt+t_cv+t_pr+t_sc+t_nm);
+            t_gt = t_cv = t_pr = t_sc = t_nm = 0;
+        }
+    }
 }
 
 std::size_t multi_scratch_bytes() {
@@ -415,7 +713,7 @@ void launch_core_multi(const std::uint16_t* input, std::uint64_t input_stride, c
 void launch_core_split_ref(const std::uint16_t* input, std::uint64_t input_stride, const Rows& rows, std::uint32_t count,
     DevRef<std::uint16_t> conv_state, DevRef<float> state_in, DevRef<float> state_out, float* raw_qkv, void* scratch,
     const Weights& w, const amdmath::Tables& t, cudaStream_t stream, const A8Out* a8, Tuning tuning) {
-    if (count >= 1 && count <= 8 && decode_fused_enabled() && tuning.state_type == RecurrentStateType::f32) {
+    if (count >= 1 && count <= 8 && decode_fused_enabled()) {
         check_rows(rows);
         check_aligned(rows);
         launch_decode_core(input, input_stride, rows, count, conv_state, state_in, state_out, raw_qkv, w, t, stream, tuning);

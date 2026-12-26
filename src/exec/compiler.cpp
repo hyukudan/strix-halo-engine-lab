@@ -2,6 +2,7 @@
 
 #include "native_launch_contract.hpp"
 #include "strix/fnv.hpp"
+#include "strix/session/step_replay.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -372,8 +373,8 @@ void bind_kernels(const graph::LaunchPlan& plan, const KernelResolver& resolve, 
 
 void validate_key(const ProgramKey& key) {
     if (key.rows == 0 || key.ctx_bucket > 8 ||
-        ((key.phase == Phase::decode || key.phase == Phase::verify) &&
-         (key.rows > 32 || (key.rows & (key.rows - 1U)) != 0)))
+        (key.phase == Phase::decode && !session::is_step_replay_width(key.rows)) ||
+        (key.phase == Phase::verify && !session::is_verify_replay_width(key.rows)))
         throw std::invalid_argument("invalid execution program key shape");
 }
 

@@ -413,7 +413,7 @@ bool can_launch_prepared_decode_split(const AttentionDims& d, const PreparedBf16
     if (d.head_dim != decode_split::kDim || d.heads == 0 || d.kv_heads == 0 || d.heads % d.kv_heads != 0 ||
         d.heads / d.kv_heads > decode_split::kMaxGroup || !std::isfinite(d.scale) || d.max_positions == 0 ||
         !aligned(q) || !aligned(k_cache) || !aligned(v_cache) || !aligned(out) || !aligned(workspace) ||
-        !device_position || q == out || k_cache == v_cache || prepared.bidirectional ||
+        !device_position || q == out || k_cache == v_cache || prepared.bidirectional || prepared.row_window ||
         (prepared.relative_extent != 0 && !prepared.relative_bias)) return false;
     if (prepared.wrapped && (prepared.window == 0 || d.max_positions < prepared.window)) return false;
     const std::size_t need = decode_split_workspace_bytes(d, prepared.window);
@@ -459,7 +459,7 @@ bool can_launch_prepared_decode_split_lanes(const AttentionDims& d, const Prepar
     if (lanes.empty() || d.head_dim != decode_split::kDim || d.heads == 0 || d.kv_heads == 0 ||
         d.heads % d.kv_heads != 0 || d.heads / d.kv_heads > decode_split::kMaxGroup || !std::isfinite(d.scale) ||
         d.max_positions == 0 || !aligned(q) || !aligned(out) || !aligned(workspace) || q == out ||
-        prepared.bidirectional || (prepared.relative_extent != 0 && !prepared.relative_bias)) return false;
+        prepared.bidirectional || prepared.row_window || (prepared.relative_extent != 0 && !prepared.relative_bias)) return false;
     const std::size_t need = decode_split_lanes_workspace_bytes(d, prepared.window);
     if (need == 0 || workspace_bytes < need) return false;
     const std::uint32_t capacity = attn_split::decode_split_capacity(d.max_positions, prepared.window);

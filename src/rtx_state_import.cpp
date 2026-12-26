@@ -167,7 +167,7 @@ RtxStateStaging::RtxStateStaging(std::shared_ptr<const RtxStateLayout> layout, R
     if (!layout_) throw std::invalid_argument("rtx state import has no layout");
     // A matching byte count/echoed consumer identity cannot identify the producer
     // codec. Until v1 negotiates it, typed receivers must reject before allocation.
-    require_f32_recurrent_state(recurrent_state_policy().type, "node import (no producer state contract)");
+    require_f32_recurrent_state(layout_->recurrent_state, "node import (no producer state contract)");
     const auto& l = *layout_;
     if (request_.layout_identity != l.layout_identity)
         throw std::invalid_argument("rtx state layout identity differs from this engine's (the recurrent state contract, STRIX_RECURRENT_STATE, is part of it: no f32/f16/bf16 conversion on import) (" + rtx_hex_u64(l.layout_identity) + ")");
@@ -514,6 +514,45 @@ std::shared_ptr<const RtxStateStaging> RtxStateImportRegistry::take(std::span<co
     auto out = *best;
     if (!out->request().keep) parked_.erase(best);
     return out;
+}
+
+std::uint64_t RtxStateImportRegistry::parked_prefix_length(std::span<const std::uint32_t> prompt) const {
+    const std::lock_guard lock(mutex_);
+    std::uint64_t best = 0;
+    for (const auto& image : parked_) {
+        const auto& tokens = image->request().tokens;
+        if (tokens.size() >= prompt.size() || image->position() <= best) continue;
+        if (std::equal(tokens.begin(), tokens.end(), prompt.begin())) best = image->position();
+    }
+    return best;
+}
+
+std::size_t RtxStateImportRegistry::parked_count() const {
+    const std::lock_guard lock(mutex_);
+    return parked_.size();
+}
+
+std::size_t RtxStateImportRegistry::in_flight_count() const {
+    const std::lock_guard lock(mutex_);
+    return in_flight_.size();
+}
+
+void RtxStateImportRegistry::record_cached_producer(RtxStateProducer producer, std::uint64_t local_rows) {
+    if (!producer.numerical || !producer.reduction || !producer.state_update) return;
+    const RtxCachedProducerKey key{producer, local_rows};
+    const std::lock_guard lock(mutex_);
+    if (const auto it = std::find(cached_producers_.begin(), cached_producers_.end(), key); it != cached_producers_.end()) {
+        std::rotate(cached_producers_.begin(), it, it + 1);
+        return;
+    }
+    constexpr std::size_t kMaxTrackedProducers = 64U;
+    if (cached_producers_.size() >= kMaxTrackedProducers) cached_producers_.pop_back();
+    cached_producers_.insert(cached_producers_.begin(), key);
+}
+
+std::vector<RtxCachedProducerKey> RtxStateImportRegistry::known_cached_producers() const {
+    const std::lock_guard lock(mutex_);
+    return cached_producers_;
 }
 
 std::vector<RtxStateStatusEntry> RtxStateImportRegistry::status() const {

@@ -77,25 +77,51 @@ inline constexpr std::string_view kTurboPrefillDevice = "gfx1151/Radeon-8060S";
 // of every literal row below (USB4 layout 1: data0 + data1 host streams on both 40 Gb/s cables). A layout outside the
 // list declines in the startup pair vote and runs the exact prefill cores. USB4 layout 2bq through the host route
 // (data0 host, data1 gpu_direct on both cables), lower band edge 2,049 ABAB: exact cores 3.821 / 3.824 s, bundle
-// 2.777 / 2.775 s (x1.377; layout 1 x1.37); the same bundle and exchange bits, one host stream per cable. The GPU-direct
-// route (+direct) is not a measured layout. The same host route with both cables negotiated at 20 Gb/s
-// (usb4-host-2x1x20) was timed at the FAST row edges 1,024 / 2,048 / 2,049 / 4,096 / 8,192 (pair CLI, ordinary FAST
-// execution, exact cores vs the bundle, ABBA): the ratios are in docs/optimizations.md#glm-pf-wmma-x. RoCE v2 25 Gb/s
-// RDMA with GPU-direct (rdma-host-25+direct) was timed on the same five edges (ABBA, pair CLI, ordinary FAST execution;
-// 1,024 x1.30, 2,048 x1.41, 2,049 x1.38, 4,096 x1.48, 8,192 x1.51; exact A1==A2 and B1==B2 hashes, 5/5 argmax match).
+// 2.777 / 2.775 s (x1.377; layout 1 x1.37); the same bundle and exchange bits, one host stream per cable. The same host
+// route with both cables negotiated at 20 Gb/s (usb4-host-2x1x20) was timed at the FAST row edges 1,024 / 2,048 /
+// 2,049 / 4,096 / 8,192 (pair CLI, ordinary FAST execution, exact cores vs the bundle, ABBA): the ratios are in
+// docs/optimizations.md#glm-pf-wmma-x. The GPU-direct USB4 2x1x40 route (usb4-host-2x1x40+direct, opened by
+// --transport usb4gpu) was timed on cluster1/2 (2x Strix Halo, 2 cables x 1 stream x 40 Gb/s + gpu-direct): exact
+// 500.7 tok/s (PF_2K, pt=3203) and 520.1 tok/s (7K prior) vs STRIX_GLM_PF_WMMA=1 546.7 tok/s (pt=1993, pf_ms=3645.7,
+// dec=26.39, +9.2%) and 632.7 tok/s (pt=6393, pf_ms=10104.7, dec=25.62, +21.6%), usb4 clean 31647/31647. Unmeasured
+// +direct USB4 layouts (2x2x40+direct, 2x1x20+direct) and single-cable, uneven, mixed-rate, and unknown layouts
+// continue to decline. RoCE v2 25 Gb/s RDMA with GPU-direct (rdma-host-25+direct) was timed on the same five edges
+// (ABBA, pair CLI, ordinary FAST execution; 1,024 x1.30, 2,048 x1.41, 2,049 x1.38, 4,096 x1.48, 8,192 x1.51; exact
+// A1==A2 and B1==B2 hashes, 5/5 argmax match).
 inline constexpr std::string_view kMeasuredPrefillLayouts[] = {
-    "usb4-host-2x2x40", "usb4-host-2x1x40", "usb4-host-2x1x20", "rdma-host-25+direct"};
+    "usb4-host-2x2x40", "usb4-host-2x1x40", "usb4-host-2x1x20",
+    "usb4-host-2x1x40+direct", "rdma-host-25+direct"};
+// Model identity for receipts in this table. Empty or "glm-5.3-flash" selects the legacy GLM-5.3 key format so
+// existing callers and receipts are unchanged; any other model_id (e.g. "glm-5.4") is namespaced and never matches
+// a GLM-5.3 receipt.
+inline constexpr std::string_view kLegacyProfileModelId = "glm-5.3-flash";
+[[nodiscard]] constexpr bool is_legacy_profile_model(std::string_view model_id) noexcept {
+    return model_id.empty() || model_id == kLegacyProfileModelId;
+}
+[[nodiscard]] constexpr bool profile_model_matches(std::string_view requested_model_id,
+                                                   std::string_view receipt_model_id = kLegacyProfileModelId) noexcept {
+    const std::string_view req = requested_model_id.empty() ? kLegacyProfileModelId : requested_model_id;
+    const std::string_view rec = receipt_model_id.empty() ? kLegacyProfileModelId : receipt_model_id;
+    return req == rec;
+}
 // The execution settings of a measured prefill: the link layout is part of the key, so a literal row decides only the
 // layout it was timed on. prefill_settings(kMeasuredPrefillLayouts[0], routed) spells the two constants below.
-inline std::string prefill_settings(std::string_view link, bool routed_scratch) {
-    return "tp2-" + std::string(link) + "-r1b-gemv-exl3-pipeline2-" + (routed_scratch ? "routed" : "full") +
-           "-qwin0-mtp-wmma-x3-mla-kda-attn16";
+inline std::string prefill_settings(std::string_view link, bool routed_scratch, bool mtp = true,
+                                    std::string_view model_id = {}) {
+    const std::string prefix = is_legacy_profile_model(model_id) ? std::string{} : (std::string(model_id) + "-");
+    return prefix + "tp2-" + std::string(link) + "-r1b-gemv-exl3-pipeline2-" + (routed_scratch ? "routed" : "full") +
+           (mtp ? "-qwin0-mtp-wmma-x3-mla-kda-attn16" : "-qwin0-plain-wmma-x3-mla-kda-attn16");
 }
 inline constexpr std::string_view kTurboPrefillSettings =
     "tp2-usb4-host-2x2x40-r1b-gemv-exl3-pipeline2-routed-qwin0-mtp-wmma-x3-mla-kda-attn16";
 // The same execution on the original full scratch arena (storage only; STRIX_GLM_PF_SCRATCH auto picks it when it fits).
 inline constexpr std::string_view kFullScratchPrefillSettings =
     "tp2-usb4-host-2x2x40-r1b-gemv-exl3-pipeline2-full-qwin0-mtp-wmma-x3-mla-kda-attn16";
+// Plain-only decode (mtp-spec=0, mtp=0, spec=0): separate key so the literal MTP 31K TURBO receipt never matches plain.
+inline constexpr std::string_view kTurboPlainPrefillSettings =
+    "tp2-usb4-host-2x2x40-r1b-gemv-exl3-pipeline2-routed-qwin0-plain-wmma-x3-mla-kda-attn16";
+inline constexpr std::string_view kFullScratchPlainPrefillSettings =
+    "tp2-usb4-host-2x2x40-r1b-gemv-exl3-pipeline2-full-qwin0-plain-wmma-x3-mla-kda-attn16";
 // The measured prefill chunk and the generation budget of the timed runs. The slot capacity is not a coordinate of
 // the band admission: storage reserved beyond the prompt changes no prefill arithmetic, and the admitted scratch
 // layout is spelled in the settings above.

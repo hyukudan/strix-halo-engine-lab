@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/cli/model_store.hpp"
 #include "strix/model_binding.hpp"
 #include "strix/profile/model_preset.hpp"
 #include "strix/session/kv_precision.hpp"
@@ -14,7 +15,8 @@
 
 namespace strix::cli {
 
-enum class Verb { help, version, doctor, support, devices, models, inspect, plan, run, serve, update, rollback };
+enum class Verb { help, version, doctor, support, devices, models, inspect, plan, pull, run, serve };
+enum class ModelsAction { list, verify, rm };
 
 struct Request {
     Verb verb = Verb::help;
@@ -48,7 +50,18 @@ struct Request {
     // run/serve --vision FILE: the model's image projector file. Forwarded to the selected engine as its own
     // `--vision FILE` option (to strix-serve as the shell option); an engine without image input refuses it by name.
     std::string vision = {};
+    // run -p / --prompt TEXT: convenience prompt flag forwarded to routes that accept text `--prompt TEXT`.
+    std::string prompt = {};
+    // serve --serve-config / --config FILE: effective config text when --print-serve-config is requested.
+    std::string serve_config_effective = {};
+    bool print_serve_config = false;
     profile::moe_expansion::Request moe_expansion{};
+    std::string pull_profile;
+    std::string store_profile;
+    std::string store_dir;
+    std::string catalog;
+    ModelsAction models_action = ModelsAction::list;
+    bool models_installed = false;
 };
 
 enum class Platform { linux_host, windows_host, macos_host, other };
@@ -66,6 +79,7 @@ public:
     [[nodiscard]] virtual std::vector<std::string> architectures(std::string_view backend) const = 0;
     [[nodiscard]] virtual Check node(std::string_view name) const = 0;
     [[nodiscard]] virtual Check component(std::string_view name) const = 0;
+    [[nodiscard]] virtual bool devices_declared() const { return false; }
 };
 
 struct Command {
@@ -97,6 +111,8 @@ int launch_native(const Request&, const model_registry::Entry&, const model_desc
 [[nodiscard]] std::string command_line(const Command&);
 int dispatch(const Request&, const std::filesystem::path& bin, const std::filesystem::path& data,
              const DoctorProbes&, const ExecutableExists&, std::ostream& out);
+int dispatch_pull(const Request&, const std::filesystem::path& data, std::ostream& out,
+                  const model_store::DownloadFn& downloader = {});
 int main(const std::vector<std::string>& args);
 
 } // namespace strix::cli

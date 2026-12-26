@@ -82,7 +82,10 @@ inline constexpr int kquant_bf16_code_form = 68;
 inline constexpr int kquant_bf16_activation_form = 69;
 // Packed BF16 SwiGLU rows with the DA16 FP16 product down (strix/moe_kquant_activation_plan.hpp).
 inline constexpr int kquant_bf16_activation_da16_form = 70;
+// Grouped-prefill A8 form for native 68B/group symmetric INT4 g128 experts.
+inline constexpr int int4_g128_a8_prefill_form = 71;
 inline constexpr std::string_view kquant_gate_a8_identity = "moe-q4k-a8g32-iu8-kquant-prefill-v1";
+inline constexpr std::string_view int4_g128_prefill_a8_identity = "moe-int4-g128-a8g32-iu8-prefill-v1";
 [[nodiscard]] constexpr bool kquant_down_uses_a8(unsigned down) noexcept { return down == 12U; }
 [[nodiscard]] constexpr bool kquant_gate_a8_supported(unsigned hidden, unsigned intermediate, unsigned experts,
                                                       unsigned top_k, unsigned rows, unsigned gate, unsigned up,
@@ -90,6 +93,13 @@ inline constexpr std::string_view kquant_gate_a8_identity = "moe-q4k-a8g32-iu8-k
     return gate == 12U && up == 12U && (down == 12U || down == 14U) &&
            hidden > 0U && hidden <= max_hidden && hidden % 256U == 0U &&
            intermediate > 0U && intermediate <= c1_max_rows && intermediate % 256U == 0U &&
+           experts > 0U && experts <= max_experts && top_k > 0U && top_k <= c1_max_top_k && top_k <= experts &&
+           rows >= 16U && rows <= known_prefill_max_rows && rows % 8U == 0U;
+}
+[[nodiscard]] constexpr bool int4_g128_prefill_supported(unsigned hidden, unsigned intermediate, unsigned experts,
+                                                         unsigned top_k, unsigned rows) noexcept {
+    return hidden > 0U && hidden <= max_hidden && hidden % 128U == 0U &&
+           intermediate > 0U && intermediate <= c1_max_rows && intermediate % 128U == 0U &&
            experts > 0U && experts <= max_experts && top_k > 0U && top_k <= c1_max_top_k && top_k <= experts &&
            rows >= 16U && rows <= known_prefill_max_rows && rows % 8U == 0U;
 }
@@ -162,7 +172,71 @@ inline constexpr std::string_view iq3s_numerical_identity =
 inline constexpr std::string_view iq4xs_numerical_identity =
     "strix-moe-iq4xs-a8g32-v1:f32-div-rne:g32-sym127-zero1-finite-noflush:dot-s8xs8-i32:"
     "delta*(s*I):s=d*(ls-32):lanes8-groups-mod8-ascending:tree-xor1-xor2-xor4:writer-c0:wave32";
+// Native 68B/group symmetric INT4 g128 (4B FP32 scale + 16 x uint32 offset-8 nibbles):
+// 8 lanes per row (half = c >> 2 owns 128-groups G = 2k + half; sub = c & 3 owns g32 sub-group 4G + sub).
+// Per 128-group: scale * ((t0 + t1) + (t2 + t3)) where t_s = delta_{4G+s} * float(dot(nibble, a) - 8 * sum_a);
+// halves accumulate ascending and combine with xor4 at writer lane c == 0.
+inline constexpr std::string_view int4_g128_numerical_identity =
+    "strix-moe-int4-g128-a8g32-probe-v1:f32-div-rne:g32-sym127-zero1-finite-noflush:"
+    "dot-s8xu4-i32:scale*sum4(delta*(I-8*S)):lanes8-g128-mod2-sub4-ascending:tree-xor4:writer-c0:wave32:"
+    "proj-nonfinite=propagate-unqualified";
+
+// Format-agnostic weight operand selector for the shared A8 expert kernels.
+// Native non-GGML formats such as int4_g128 have no GGML type number and are selected via this enum.
+enum class WeightOperand : std::uint8_t {
+    from_ggml_type = 0,  // resolve from legacy ggml type field (gate_type / up_type / weight_type)
+    q4_k,
+    q5_k,
+    q6_k,
+    q5_1,
+    q8_0,
+    q2_0,
+    iq2_s,
+    iq3_xxs,
+    iq3_s,
+    iq4_xs,
+    iq4_nl,
+    int4_g128,
+    unknown,
+};
+
+[[nodiscard]] constexpr WeightOperand operand_from_ggml_type(std::uint32_t ggml_type) noexcept {
+    switch (ggml_type) {
+    case 12U: return WeightOperand::q4_k;
+    case 13U: return WeightOperand::q5_k;
+    case 14U: return WeightOperand::q6_k;
+    case 7U: return WeightOperand::q5_1;
+    case 8U: return WeightOperand::q8_0;
+    case 42U: return WeightOperand::q2_0;
+    case 22U: return WeightOperand::iq2_s;
+    case 18U: return WeightOperand::iq3_xxs;
+    case 21U: return WeightOperand::iq3_s;
+    case 23U: return WeightOperand::iq4_xs;
+    case 20U: return WeightOperand::iq4_nl;
+    default: return WeightOperand::unknown;
+    }
+}
+
+[[nodiscard]] constexpr std::uint32_t ggml_type_of(WeightOperand op) noexcept {
+    switch (op) {
+    case WeightOperand::q4_k: return 12U;
+    case WeightOperand::q5_k: return 13U;
+    case WeightOperand::q6_k: return 14U;
+    case WeightOperand::q5_1: return 7U;
+    case WeightOperand::q8_0: return 8U;
+    case WeightOperand::q2_0: return 42U;
+    case WeightOperand::iq2_s: return 22U;
+    case WeightOperand::iq3_xxs: return 18U;
+    case WeightOperand::iq3_s: return 21U;
+    case WeightOperand::iq4_xs: return 23U;
+    case WeightOperand::iq4_nl: return 20U;
+    default: return 0U;
+    }
+}
+
+[[nodiscard]] std::string_view numerical_identity_for_gate(WeightOperand op);
 [[nodiscard]] std::string_view numerical_identity_for_gate_type(std::uint32_t gate_type);
+[[nodiscard]] std::uint64_t gate_row_bytes(WeightOperand op, std::uint32_t hidden);
 struct QuantizedRow {
     std::vector<std::int8_t> codes;
     std::vector<float> deltas;
@@ -188,6 +262,7 @@ void require_f32_environment();
     std::span<const std::int8_t> a, Factors factors);
 [[nodiscard]] float evaluate_q5k_row(std::span<const std::byte> q5k, const QuantizedRow& row);
 [[nodiscard]] float evaluate_q20_row(std::span<const std::byte> q20, const QuantizedRow& row);
+[[nodiscard]] float evaluate_int4_g128_row(std::span<const std::byte> weights, const QuantizedRow& row);
 // GSQ gate/up row oracle for type 42 (= evaluate_q20_row) or an IQ type: 8 lanes, groups mod 8, xor tree.
 [[nodiscard]] float evaluate_gsq_row(std::uint32_t type, std::span<const std::byte> weights, const QuantizedRow& row);
 // Signed int8 weights and scales of 32-weight group `group` of a GSQ IQ row (host; gsq_a8_groups.hpp).
@@ -207,7 +282,16 @@ struct Request {
     // K-quant prefill envelope (known_rows enqueue_prefill) and the C1 down trait (DownRequest) apply it; every other
     // form refuses it.
     float swiglu_limit = moe::kSwigluNoClamp;
+    // Preferred format-agnostic operand selectors. When left at from_ggml_type, legacy gate_type / up_type are resolved.
+    WeightOperand gate_operand = WeightOperand::from_ggml_type;
+    WeightOperand up_operand = WeightOperand::from_ggml_type;
 };
+[[nodiscard]] constexpr WeightOperand resolved_gate_operand(const Request& r) noexcept {
+    return r.gate_operand != WeightOperand::from_ggml_type ? r.gate_operand : operand_from_ggml_type(r.gate_type);
+}
+[[nodiscard]] constexpr WeightOperand resolved_up_operand(const Request& r) noexcept {
+    return r.up_operand != WeightOperand::from_ggml_type ? r.up_operand : operand_from_ggml_type(r.up_type);
+}
 struct DeviceBytes { std::uintptr_t address = 0; std::uint64_t bytes = 0; };
 struct Bindings {
     DeviceBytes input, gate, up, routes, codes, deltas, sums, status, output;
@@ -225,6 +309,19 @@ void validate(const Request& request, const Bindings& bindings);
 // which is faster.
 // The compact layout groups token and slot indices into bounded expert tiles.
 enum class UnionPlanLayout { row_mask, compact };
+
+// Optional global expert ID interval [first, end) owned by this rank for EP2/expert-sharded union execution.
+// When end == 0 (inactive), all experts [0, shape.experts) are owned and union execution is bitwise unchanged.
+// When active, shape.experts equals (end - first) (local resident expert count), routes carry global IDs in
+// [0, total_experts), peer-owned slots are skipped without reading missing weights, and local plan entries hold
+// rank-local expert indices [0, end - first).
+struct ExpertRange {
+    std::uint32_t first = 0U;
+    std::uint32_t end = 0U;
+    std::uint32_t total_experts = 0U;
+
+    [[nodiscard]] constexpr bool active() const noexcept { return end != 0U; }
+};
 
 [[nodiscard]] std::uint64_t compact_union_plan_bytes(unsigned rows, unsigned top_k, unsigned experts) noexcept;
 void validate_union(const Request& request, const Bindings& bindings, DeviceBytes plan,

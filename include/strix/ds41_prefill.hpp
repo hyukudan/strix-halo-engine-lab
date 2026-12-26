@@ -95,6 +95,33 @@ struct SuffixReplayPlan {
 // computes exactly the needed rows (nothing missing, nothing extra), else a description.
 [[nodiscard]] std::string verify_suffix_replay(const SuffixReplayGeometry& geometry, const SuffixReplayPlan& plan);
 
+// ---- Snapshot-less fork resume cone (Phase 1: exact boundary math, not wired to dispatch) ----
+//
+// In DeepSeek-V4.1, compressed KV and index keys are immutable once written for a cached prefix up to
+// `shared_kv_end`. When a fork point lacks a saved snapshot (`shared_kv_end > resume_snapshot_end`),
+// only the per-layer sliding-window rings are missing. This computes the exact backward dependency
+// cone over decoder and encoder layers needed to produce the suffix [shared_kv_end, prompt_len) and
+// the final decode state without recomputing unaffected rows in [resume_snapshot_end, shared_kv_end).
+struct ForkResumeCone {
+    std::uint64_t resume_snapshot_end = 0;
+    std::uint64_t shared_kv_end = 0;
+    std::uint64_t prompt_len = 0;
+    std::uint64_t fork_gap_rows = 0;           // shared_kv_end - resume_snapshot_end
+    std::uint64_t suffix_rows = 0;             // prompt_len - shared_kv_end
+    std::uint64_t decoder_input_begin = 0;     // earliest row needed by decoder cone (clamped to resume_snapshot_end)
+    std::uint64_t encoder_output_begin = 0;    // min(shared_kv_end, decoder_input_begin)
+    std::uint64_t encoder_input_begin = 0;     // earliest row any encoder layer must output (clamped to resume_snapshot_end)
+    bool decoder_crosses_shared = false;       // true when suffix is shorter than the decoder cone
+    std::vector<SuffixReplayLayer> layers;     // size == geometry.layers
+    std::uint64_t encoder_gap_row_layers = 0;  // encoder out row-layers strictly before shared_kv_end
+    std::uint64_t decoder_gap_row_layers = 0;  // decoder out row-layers strictly before shared_kv_end
+    std::uint64_t full_gap_row_layers = 0;     // fork_gap_rows * geometry.layers
+};
+[[nodiscard]] ForkResumeCone plan_fork_resume_cone(const SuffixReplayGeometry& geometry,
+                                                   std::uint64_t shared_kv_end,
+                                                   std::uint64_t resume_snapshot_end,
+                                                   std::uint64_t prompt_len);
+
 struct PrefillMoeLayout {
     std::uint64_t o_counts, o_begins, o_rows, o_slots, o_bexp, o_bbeg, o_bcnt, o_btot, o_order, o_low, o_sexp, o_sbeg, o_stot, o_codes, o_deltas, o_sums, o_raw, o_pcodes, o_pdeltas, bytes;
 };
@@ -115,9 +142,11 @@ struct PrefillMoeLayout {
 // codes and one FP32 step per 64 values even for a padded peer exchange.
 // Return the raw slot offset in floats, or zero for a separate allocation.
 [[nodiscard]] constexpr std::size_t prefill_slot_offset(std::size_t residual_floats, std::size_t exchange_rows,
-                                                        unsigned rows, unsigned top_k, unsigned hidden) noexcept {
+                                                        unsigned rows, unsigned top_k, unsigned hidden,
+                                                        bool fp32_input = false) noexcept {
     const auto staged = exchange_rows * hidden;
-    const auto first = ((staged / 4U + staged / 64U + 63U) / 64U) * 64U;
+    const auto live = fp32_input ? staged : staged / 4U + staged / 64U;
+    const auto first = ((live + 63U) / 64U) * 64U;
     const auto raw = std::size_t{rows} * top_k * hidden;
     return first <= residual_floats && raw <= residual_floats - first ? first : 0U;
 }
@@ -213,13 +242,24 @@ inline constexpr std::uint32_t kAutoJointRows = 1024U;
 inline constexpr std::uint32_t joint_bank_limit(std::uint32_t capacity) {
     return capacity >= 4096U ? 4096U : kAutoJointRows;
 }
-// Bit 0 admits the original split, bit 1 BF16, bit 2 flexible FAST splits, bit 3 full BF16 lead.
+// Bit 0 admits the original split, bit 1 BF16, bit 2 flexible FAST splits, bit 3 full compressed lead,
+// bit 4 i8b64 block-scaled INT8 half-sum wire.
 // Intersect the offers before choosing message lengths, including with older peers.
+inline constexpr unsigned kJointWireSplit = 1U;
+inline constexpr unsigned kJointWireBf16 = 2U;
+inline constexpr unsigned kJointWireFlex = 4U;
+inline constexpr unsigned kJointWireFullLead = 8U;
+inline constexpr unsigned kJointWireInt8 = 16U;
 inline constexpr unsigned joint_wire_offer(bool eligible, bool fast_moe, bool requested, bool usb4,
-                                           bool full_peer_lead = false) {
-    if (!eligible || !fast_moe) return eligible ? 1U : 0U;
-    if (!requested || !usb4) return 5U;
-    return full_peer_lead ? 15U : 7U;
+                                           bool full_peer_lead = false, bool int8_requested = false) {
+    if (!eligible || !fast_moe) return eligible ? kJointWireSplit : 0U;
+    unsigned bits = kJointWireSplit | kJointWireFlex;
+    if (usb4) {
+        if (requested) bits |= kJointWireBf16;
+        if (int8_requested) bits |= kJointWireInt8;
+        if ((requested || int8_requested) && full_peer_lead) bits |= kJointWireFullLead;
+    }
+    return bits;
 }
 // Both ranks use the smaller live count. Each 5120-element row already
 // satisfies BF16 wire alignment, even for an odd number of rows.

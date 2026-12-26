@@ -11,13 +11,14 @@
 #include <string_view>
 #include <vector>
 
-// DS RTX product profiles: one switch, --profile default|fast|quality (STRIX_DS41_PROFILE), selects every lever.
+// DS RTX product profiles: one switch, --profile default|fast|quality|turbo (STRIX_DS41_PROFILE), selects every lever.
 //   default  today's replica: every exact lever that is the replica's default (lean state, q8-r1, dsrtxk / fuse kernels,
 //            auto eviction, controller window + draft-keep + draft-vocab auto, wb-defer, CE pacing, wb-stream, the file
 //            tier, residency auto seed / save, warmup graphs in serve). No --profile = default = today, byte for byte.
 //            The layer-major exact prompt path (PRO-qualified) is wanted in every profile but is pending: not in this build.
 //   fast     default + every further exact lever and every bit-changing lever that has passed its quality qualification. Today none has:
 //            the fast-only rows are pending (listed in the receipt and --print-config, never silently used).
+//   turbo    replica only, inherits fast. Unqualified prompt arithmetic requires explicit switches.
 //   quality  = default for DS on the RTX (no higher-precision expert pack exists for the replica).
 // The prefill service rows (App::prefill_service; the service takes --profile / --allow-pending through the same resolve()
 // as the replica, one word for both apps): host_promote
@@ -54,10 +55,10 @@ struct Lever {
     std::string_view name;                  // receipt key
     std::string_view env{};                 // the lever's own environment switch (empty: none)
     std::array<Option, 6> options{};        // CLI options that set the lever explicitly (unused entries empty)
-    std::array<std::string_view, 3> value;  // per profile (default, fast, quality); empty: the profile leaves it alone
+    std::array<std::string_view, 4> value;  // per profile (default, fast, quality, turbo); empty turbo inherits fast
     std::string_view builtin;               // this build with no profile, option or variable
-    std::array<bool, 3> ready{};            // qualified and present; false: pending
-    std::array<bool, 3> runnable{};         // a pending column's implementation exists in this build
+    std::array<bool, 4> ready{};            // qualified and present; false: pending
+    std::array<bool, 4> runnable{};         // a pending column's implementation exists in this build
     Kind kind = Kind::exact;
     unsigned apps = 0;                      // mask of App values the lever concerns
     bool baseline = true;                   // --baseline / STRIX_DS41_RTX_BASELINE=1 turn it off
@@ -65,8 +66,7 @@ struct Lever {
     strix::profile::Identities identity{}; // declared identity per value (strix::profile::Lever::identity)
 };
 [[nodiscard]] std::span<const Lever> levers();
-// The same rows as strix::profile::Lever (first option as the CLI switch, a three-column value padded with an empty turbo
-// cell: turbo is refused by this adapter): lets the shared fast-set / table checks read this table. Built once.
+// The same rows as strix::profile::Lever (first option as the CLI switch, empty turbo cells inherit fast): lets the shared fast-set / table checks read this table. Built once.
 [[nodiscard]] std::span<const strix::profile::Lever> shared_rows();
 
 enum class Status { profile, explicit_cli, explicit_env, baseline_cli, baseline_env, pending, unqualified };

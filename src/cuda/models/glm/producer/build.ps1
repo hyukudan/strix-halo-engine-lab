@@ -3,7 +3,24 @@ param([Parameter(Mandatory=$true)][string]$BuildDir,[switch]$Fresh,[ValidateRang
 $ErrorActionPreference = 'Stop'
 $build = [IO.Path]::GetFullPath($BuildDir)
 New-Item -ItemType Directory -Force $build,(Join-Path $build 'tmp') | Out-Null
-$cuda = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0'
+function Test-Cuda13([string]$Path) {
+    if (-not $Path) { return $false }
+    $nvcc = Join-Path $Path 'bin\nvcc.exe'
+    if (-not (Test-Path -LiteralPath $nvcc)) { return $false }
+    $verOut = (& $nvcc --version 2>$null | Out-String)
+    return ($LASTEXITCODE -eq 0 -and $verOut -match 'release\s+13\.')
+}
+$cuda = $env:CUDA_PATH
+if (-not (Test-Cuda13 $cuda)) {
+    $cudaRoot = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA'
+    $cuda = if (Test-Path $cudaRoot) {
+        Get-ChildItem -LiteralPath $cudaRoot -Directory -Filter 'v13.*' |
+            Sort-Object { [version]($_.Name -replace '^v','') } -Descending |
+            Where-Object { Test-Cuda13 $_.FullName } |
+            Select-Object -First 1 -ExpandProperty FullName
+    }
+}
+if (-not $cuda) { throw 'CUDA Toolkit 13.x not found (set CUDA_PATH to a 13.x toolkit or install under C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.*)' }
 $vs = 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat'
 $freshOption = if ($Fresh) { '--fresh' } else { '' }
 # Optional source locations: the tierstream snapshot (else the CMake default) and an

@@ -149,6 +149,19 @@ inline hipError_t enqueue_widen(hipStream_t stream, const void* wire, float* out
     return hipGetLastError();
 }
 
+inline hipError_t enqueue_widen(ExchangeFormat f, hipStream_t stream, const void* wire, float* out, std::size_t elems) {
+    using F = ExchangeFormat;
+    switch (f) {
+    case F::f32: return enqueue_widen<F::f32>(stream, wire, out, elems);
+    case F::f16: return enqueue_widen<F::f16>(stream, wire, out, elems);
+    case F::bf16: return enqueue_widen<F::bf16>(stream, wire, out, elems);
+    case F::i8b64: return enqueue_widen<F::i8b64>(stream, wire, out, elems);
+    case F::i6b64: return enqueue_widen<F::i6b64>(stream, wire, out, elems);
+    case F::i4b64: return enqueue_widen<F::i4b64>(stream, wire, out, elems);
+    }
+    throw std::invalid_argument("xport exchange widen: unknown format");
+}
+
 // The local term of a packed join, rounded in place to the value the peer would widen: data[i] = widen(pack(data[i]))
 // through the same packet store and load as pack / join, held in a register instead of a wire image (host reference:
 // round_exchange). A binding whose own rows never travel still sums the same two images as a layout where they do.

@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -81,6 +82,9 @@ struct ProgressPolicy {
     bool prepost = envcfg::flag("STRIX_DIST_GPU_PREPOST", true);
     bool gap = envcfg::number<unsigned>("STRIX_DIST_GPU_GAP_PREPOST", 0, 0, 1) != 0;
     bool lazy_tx = envcfg::flag("STRIX_DIST_GPU_LAZY_TX", true);
+    // STRIX_DIST_GPU_BATCH_STEP (default on; 0 disables): coalesce per-link RETIRE / PREPARE_SLOT / SUBMIT
+    // transitions into one SGU_IOC_STEP syscall when the kernel driver advertises SGU_CAP_BATCH_STEP.
+    bool batch_step = envcfg::flag("STRIX_DIST_GPU_BATCH_STEP", true);
     GpuDirectScatterFence fence = scatter_fence();
 
     ProgressPolicy() {
@@ -123,28 +127,40 @@ public:
     explicit Progress(unsigned spin_us) : spin_(spin_us), thread_([this] { run(); }) {}
     ~Progress() { stop_and_join(); }
     void stop_and_join() {
-        { std::lock_guard lock(mutex_); stop_ = true; }
+        {
+            std::lock_guard lock(mutex_);
+            stop_.store(true, std::memory_order_release);
+        }
         wake_.notify_all();
         if (thread_.joinable()) thread_.join();
     }
-    [[nodiscard]] std::uint64_t posted() const noexcept { return posted_; }
+    [[nodiscard]] std::uint64_t posted() const noexcept { return posted_.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint64_t done() const noexcept { return finished_.load(std::memory_order_acquire); }
     void post(std::function<void()> job, bool replay = false) {
-        if (posted_ - done() >= (replay ? kReplayRunAhead : 1U))
+        if (posted_.load(std::memory_order_relaxed) - done() >= (replay ? kReplayRunAhead : 1U))
             throw std::logic_error("gpu-direct: previous job still running");
         {
             std::lock_guard lock(mutex_);
-            if (stop_) throw std::runtime_error("gpu-direct: progress stopped");
-            jobs_[posted_ % jobs_.size()] = std::move(job);
-            ++posted_;
+            if (stop_.load(std::memory_order_relaxed)) throw std::runtime_error("gpu-direct: progress stopped");
+            const auto next = posted_.load(std::memory_order_relaxed);
+            if (next - done() >= (replay ? kReplayRunAhead : 1U))
+                throw std::logic_error("gpu-direct: previous job still running");
+            jobs_[next % jobs_.size()] = std::move(job);
+            posted_.store(next + 1U, std::memory_order_release);
         }
         wake_.notify_one();
     }
     // On expiry the caller cancels the job. It must join before releasing the buffers.
     bool wait_until(std::chrono::steady_clock::time_point deadline) {
-        if (!dist::wait_until(deadline, [&] { return finished_.load(std::memory_order_acquire) == posted_; },
+        const auto target = posted_.load(std::memory_order_acquire);
+        if (!dist::wait_until(deadline, [&] { return finished_.load(std::memory_order_acquire) >= target; },
                               [] { return false; }, [] { relax(); })) return false;
-        if (error_) { auto e = error_; error_ = nullptr; std::rethrow_exception(e); }
+        std::exception_ptr e;
+        {
+            std::lock_guard lock(mutex_);
+            e = std::exchange(error_, nullptr);
+        }
+        if (e) std::rethrow_exception(e);
         return true;
     }
 
@@ -155,34 +171,54 @@ private:
             const auto spin_end = std::chrono::steady_clock::now() + spin_;
             std::function<void()> job;
             while (true) {
-                {
-                    std::unique_lock lock(mutex_, std::try_to_lock);
-                    if (lock.owns_lock()) {
-                        if (stop_ && posted_ == seen) return;
-                        if (posted_ != seen) { job = std::move(jobs_[seen % jobs_.size()]); break; }
-                    }
+                if (posted_.load(std::memory_order_acquire) != seen) {
+                    std::lock_guard lock(mutex_);
+                    job = std::move(jobs_[seen % jobs_.size()]);
+                    break;
+                }
+                if (stop_.load(std::memory_order_acquire)) {
+                    std::lock_guard lock(mutex_);
+                    if (posted_.load(std::memory_order_relaxed) == seen) return;
+                    job = std::move(jobs_[seen % jobs_.size()]);
+                    break;
                 }
                 if (std::chrono::steady_clock::now() > spin_end) {
                     std::unique_lock lock(mutex_);
-                    wake_.wait(lock, [&] { return stop_ || posted_ != seen; });
-                    if (stop_ && posted_ == seen) return;
+                    wake_.wait(lock, [&] {
+                        return stop_.load(std::memory_order_relaxed) ||
+                               posted_.load(std::memory_order_relaxed) != seen;
+                    });
+                    if (stop_.load(std::memory_order_relaxed) &&
+                        posted_.load(std::memory_order_relaxed) == seen) return;
                     job = std::move(jobs_[seen % jobs_.size()]);
                     break;
                 }
                 relax();
             }
             ++seen;
-            try { if (!error_) job(); } catch (...) { error_ = std::current_exception(); }
+            bool has_error = false;
+            {
+                std::lock_guard lock(mutex_);
+                has_error = static_cast<bool>(error_);
+            }
+            if (!has_error) {
+                try {
+                    job();
+                } catch (...) {
+                    std::lock_guard lock(mutex_);
+                    if (!error_) error_ = std::current_exception();
+                }
+            }
             finished_.store(seen, std::memory_order_release);
         }
     }
     std::mutex mutex_;
     std::condition_variable wake_;
     std::array<std::function<void()>, kReplayRunAhead> jobs_;
-    std::uint64_t posted_ = 0;
+    std::atomic<std::uint64_t> posted_{0};
     std::atomic<std::uint64_t> finished_{0};
     std::exception_ptr error_;
-    bool stop_ = false;
+    std::atomic<bool> stop_{false};
     const std::chrono::microseconds spin_;
     std::thread thread_;
 };
@@ -273,7 +309,7 @@ public:
         check(hipStreamSynchronize(nullptr), "checksum scratch initialization");
         if (envcfg::flag("STRIX_DIST_GPU_TIMING", false)) {
             timing_ = true;
-            for (auto* e : {&t_scatter0_, &t_scatter1_, &t_gather0_, &t_gather1_}) check(hipEventCreateWithFlags(e, hipEventReleaseToSystem), "timing event");
+            for (auto* e : {&t_scatter0_, &t_scatter1_, &t_wait0_, &t_gather0_, &t_gather1_}) check(hipEventCreateWithFlags(e, hipEventReleaseToSystem), "timing event");
         }
         // Signal memory (fine-grained, written by the CPU, polled by the stream's wait packet).
         check(hipExtMallocWithFlags(reinterpret_cast<void**>(&flag_), 8, hipMallocSignalMemory), "flag");
@@ -295,13 +331,15 @@ public:
         if (!cancelled_.load(std::memory_order_acquire)) try { drain_tx(std::nullopt, std::chrono::steady_clock::now() + options_.timeout); } catch (...) {}
         // Every stream that copied into or out of the arenas has finished when its events have.
         bool retired = !untracked_;
+        const auto complete = [deadline](hipEvent_t event) {
+            return xport::retired_by([&] { return hipEventQuery(event); }, deadline);
+        };
         for (std::uint32_t s = 0; s < depth_; ++s) {
-            const auto complete = [deadline](hipEvent_t event) {
-                return xport::retired_by([&] { return hipEventQuery(event); }, deadline);
-            };
             if (sent_[s]) retired &= complete(send_ready_[s]);
             if (received_[s]) retired &= complete(recv_done_[s]);
         }
+        if (dummy_pending_ && complete(dummy_ready_)) dummy_pending_ = false;
+        const bool dummy_retired = !dummy_untracked_ && !dummy_pending_;
         if (!retired) {
             for (auto& link : links_) {
                 (void)link.queue->stop();
@@ -312,10 +350,11 @@ public:
         }
         *gpu_retired_ = true;
         for (auto& link : links_) (void)link.queue->release();
-        free_records();
+        free_records(dummy_retired);
     }
-    void free_records() noexcept {
+    void free_records(bool free_dummy = true) noexcept {
         destroy_events(send_ready_, recv_done_);
+        if (dummy_ready_) (void)hipEventDestroy(dummy_ready_);
         if (boot_stream_) (void)hipStreamDestroy(boot_stream_);
         if (replay_view_.gate) (void)hipFree(replay_view_.gate);
         if (epoch_host_) (void)hipHostFree(epoch_host_);
@@ -323,9 +362,9 @@ public:
         if (scratch_) (void)hipFree(scratch_);
         if (error_) (void)hipHostFree(error_);
         if (produced_) (void)hipHostFree(produced_);
-        if (dummy_local_) (void)hipFree(dummy_local_);
+        if (free_dummy && dummy_local_) (void)hipFree(dummy_local_);
         if (dummy_remote_) (void)hipFree(dummy_remote_);
-        if (timing_) for (auto e : {t_scatter0_, t_scatter1_, t_gather0_, t_gather1_}) if (e) (void)hipEventDestroy(e);
+        if (timing_) for (auto e : {t_scatter0_, t_scatter1_, t_wait0_, t_gather0_, t_gather1_}) if (e) (void)hipEventDestroy(e);
     }
     [[nodiscard]] std::size_t capacity() const noexcept override { return capacity_ * links_.size() - gpu_direct_header_bytes; }
     [[nodiscard]] std::string name() const override {
@@ -397,16 +436,37 @@ public:
             throw;
         }
     }
+    void ensure_dummy(hipStream_t stream, bool track_event) {
+        if (dummy_local_) return;
+        const std::size_t cap = capacity();
+        if (!cap) return;
+        if (track_event && !dummy_ready_)
+            check(hipEventCreateWithFlags(&dummy_ready_, witness_flags), "gpu-direct scratch event");
+        check(hipMalloc(&dummy_local_, cap), "gpu-direct scratch");
+        try { check(hipMalloc(&dummy_remote_, cap), "gpu-direct scratch"); }
+        catch (...) { (void)hipFree(dummy_local_); dummy_local_ = nullptr; throw; }
+        bool memsetting = false;
+        try {
+            check(hipMemsetAsync(dummy_local_, 0, cap, stream), "gpu-direct scratch");
+            memsetting = true;
+            if (track_event) {
+                check(hipEventRecord(dummy_ready_, stream), "gpu-direct scratch event");
+                dummy_pending_ = true;
+            }
+        } catch (...) {
+            if (!memsetting) {
+                (void)hipFree(dummy_remote_); dummy_remote_ = nullptr;
+                (void)hipFree(dummy_local_); dummy_local_ = nullptr;
+            } else {
+                dummy_untracked_ = true;
+            }
+            throw;
+        }
+    }
     // An internal exchange with the early receive's geometry (scratch buffers, a reserved control identity); `next`:
     // the geometry whose receive it posts before its own TX (the real exchange after a wrong guess), or none.
     void dummy(hipStream_t stream, const Geometry* next) {
-        if (!dummy_local_) {
-            check(hipMalloc(&dummy_local_, capacity()), "gpu-direct scratch");
-            try { check(hipMalloc(&dummy_remote_, capacity()), "gpu-direct scratch"); }
-            catch (...) { (void)hipFree(dummy_local_); dummy_local_ = nullptr; throw; }
-            untracked_ = true;
-            check(hipMemsetAsync(dummy_local_, 0, capacity(), stream), "gpu-direct scratch");
-        }
+        ensure_dummy(stream, true);
         const Geometry guessed = prepost_.geometry;
         begin(stream, dummy_local_, guessed, ExchangeIdentity{0U, 0U, 4U, 0xFFFFFFFFU}, next, trace_ ? trace_wall_ns() : 0U);
         finish(stream, dummy_remote_);
@@ -488,8 +548,8 @@ public:
                     parts.offset[j] = current_.parts[j].first;
                     parts.bytes[j] = current_.parts[j].second;
                 }
-                untracked_ = true;
                 if (timing_) check(hipEventRecord(t_scatter0_, stream), "timing event");
+                untracked_ = true;
                 enqueue_scatter(parts, local, current_.identity, scratch_, produced_device_, stream, policy_.fence);
                 if (timing_) check(hipEventRecord(t_scatter1_, stream), "timing event");
                 check(hipEventRecord(send_ready_[slot], stream), "producer event");
@@ -532,7 +592,6 @@ public:
         try {
             if (!remote || reinterpret_cast<std::uintptr_t>(remote) % 4U)
                 throw std::invalid_argument("gpu-direct: finish() needs a word-aligned receive buffer");
-            untracked_ = true;
             gather(stream, remote);
             received_[x.slot] = recv_pending_[x.slot] = true;
             untracked_ = false;
@@ -544,6 +603,7 @@ public:
     void gather(hipStream_t stream, void* remote) {
         const auto& x = current_;
         trace("finish: wait + gather enqueued", x.sequence);
+        if (timing_) check(hipEventRecord(t_wait0_, stream), "timing event");
         // The stream waits until the progress thread has seen every RX part land (the flag is monotonic).
         check(hipStreamWaitValue64(stream, flag_device_, x.sequence, hipStreamWaitValueGte, ~std::uint64_t{0}),
               "wait for the received sequence");
@@ -555,6 +615,7 @@ public:
             parts.bytes[j] = x.parts[j].second;
         }
         if (timing_) check(hipEventRecord(t_gather0_, stream), "timing event");
+        untracked_ = true;
         enqueue_gather(parts, remote, x.identity, scratch_ + 1, flag_device_, error_device_, stream);
         if (timing_) { check(hipEventRecord(t_gather1_, stream), "timing event"); timed_pending_ = x.tx; }
         check(hipEventRecord(recv_done_[x.slot], stream), "consumer event");
@@ -565,6 +626,76 @@ public:
     [[nodiscard]] std::size_t link_count() const noexcept override { return links_.size(); }
     [[nodiscard]] unsigned rings() const noexcept override { return static_cast<unsigned>(links_.size()); }
     void use_rings(unsigned n) override { next_rings_ = n; }
+    void warmup() override {
+        check_failure();
+        if (next_ != 0U || started_ || pending_job_ || prepost_.valid)
+            throw std::logic_error("gpu-direct: warmup runs only before the first exchange");
+        const std::size_t bytes = std::min<std::size_t>(links_.size() * 8192U, capacity());
+        if (!bytes) return;
+        struct Buffers {
+            GpuDirectExchange& owner;
+            std::FILE* saved_trace = nullptr;
+            void *local = nullptr, *remote = nullptr;
+            bool active = false;
+            ~Buffers() {
+                owner.trace_ = saved_trace;
+                if (active && owner.boot_stream_ &&
+                    !xport::stream_retired(owner.boot_stream_, std::chrono::steady_clock::now() + owner.options_.timeout)) {
+                    owner.untracked_ = true;
+                    owner.dummy_untracked_ = true;
+                    owner.cancel("warmup stream did not retire");
+                    return;  // stream may still access temporary buffers, dummy scratch, or imported arenas
+                }
+                if (local) (void)hipFree(local);
+                if (remote) (void)hipFree(remote);
+                owner.end_boot_stream();
+            }
+        } buffers{*this, std::exchange(trace_, nullptr)};
+        hipStream_t stream = boot_stream();
+        void *src = nullptr, *dst = nullptr;
+        if (policy_.prepost) {
+            // Preallocate and zero-init the prepost-miss dummy() scratch buffers here so the
+            // first runtime prepost miss never incurs a lazy 2x hipMalloc + memset stall, while
+            // keeping setups with prepost disabled free of extra VRAM overhead.
+            buffers.active = true;
+            ensure_dummy(stream, false);
+            src = dummy_local_;
+            dst = dummy_remote_;
+        } else {
+            check(hipMalloc(&buffers.local, bytes), "warmup buffer");
+            check(hipMalloc(&buffers.remote, bytes), "warmup buffer");
+            buffers.active = true;
+            check(hipMemsetAsync(buffers.local, 0, bytes, stream), "warmup buffer");
+            src = buffers.local;
+            dst = buffers.remote;
+        }
+        const Geometry g = geometry(bytes, static_cast<unsigned>(links_.size()));
+        awake_.touch();
+        begin(stream, src, g, ExchangeIdentity{0U, 0U, 4U, 0xFFFFFFFFU}, nullptr, 0U);
+        finish(stream, dst);
+        collect();
+        const auto deadline = std::chrono::steady_clock::now() + options_.timeout;
+        try {
+            const std::lock_guard owner(queue_owner_);
+            retire_rx(0U, deadline);
+            drain_tx(std::nullopt, deadline);
+        } catch (const std::exception& e) {
+            cancel(e.what());
+            throw;
+        }
+        check(hipStreamSynchronize(stream), "warmup stream");
+        buffers.active = false;
+        check_failure();
+        next_ = 0U;
+        sent_[0] = received_[0] = recv_pending_[0] = false;
+        __atomic_store_n(produced_, std::uint64_t{0}, __ATOMIC_RELEASE);
+        __atomic_store_n(flag_, std::uint64_t{0}, __ATOMIC_RELEASE);
+        {
+            std::lock_guard lock(stats_mutex_);
+            stats_ = DeviceExchangeStats{};
+        }
+        *gpu_retired_ = true;
+    }
     std::string diagnose(std::size_t bytes) override {
         check_failure();
         if (started_ || untracked_) throw std::logic_error("gpu-direct diagnose: an exchange is in flight");
@@ -742,11 +873,12 @@ private:
             check(hipStreamSynchronize(boot_stream()), "bootstrap TX copy");
             untracked_ = false;
             const auto seq = link.take_sequence();
-            rx.push_back(link.queue->prepare(SGU_DIRECTION_RX, 0, seq, bytes, terminal_));
-            retry([&] { return link.queue->submit(rx.back()); }, link, "RX SUBMIT", deadline);
-            tx.push_back(link.queue->prepare(SGU_DIRECTION_TX, 0, seq, bytes, terminal_));
-            link.queue->gpu_produced(tx.back());
-            retry([&] { return link.queue->submit(tx.back()); }, link, "TX SUBMIT", deadline);
+            transport::GpuQueueStepBatch batch;
+            batch.push_prepare_submit(SGU_DIRECTION_RX, 0, seq, bytes, terminal_);
+            batch.push_prepare_submit(SGU_DIRECTION_TX, 0, seq, bytes, terminal_, true);
+            const auto step = run_step(link, batch, "BOOTSTRAP SUBMIT", deadline);
+            rx.push_back(step.operations[0]);
+            tx.push_back(step.operations[1]);
         }
         std::vector<bool> rx_done(which.size(), false), tx_done(which.size(), false);
         for (std::size_t left = 2U * which.size(); left;) {
@@ -896,13 +1028,15 @@ private:
             if (timed_pending_) {
                 timed_pending_ = false;
                 spin_event(t_gather1_, "timed gather", deadline);
-                float a = 0, b = 0, c = 0;
+                float a = 0, b = 0, c = 0, w = 0;
                 if (hipEventElapsedTime(&a, t_scatter0_, t_scatter1_) == hipSuccess &&
                     hipEventElapsedTime(&b, t_scatter1_, t_gather0_) == hipSuccess &&
-                    hipEventElapsedTime(&c, t_gather0_, t_gather1_) == hipSuccess) {
+                    hipEventElapsedTime(&c, t_gather0_, t_gather1_) == hipSuccess &&
+                    hipEventElapsedTime(&w, t_wait0_, t_gather0_) == hipSuccess) {
                     std::lock_guard lock(stats_mutex_);
                     stats_.scatter_gpu += a * 1e-3;
                     stats_.wait_gpu += b * 1e-3;
+                    stats_.exposed_wait_gpu += w * 1e-3;
                     stats_.gather_gpu += c * 1e-3;
                     ++stats_.timed;
                 }
@@ -945,6 +1079,27 @@ private:
     }
     using Deadline = std::chrono::steady_clock::time_point;
 
+    transport::GpuQueueStepResult run_step(Link& link, const transport::GpuQueueStepBatch& batch,
+                                           const char* what, Deadline deadline,
+                                           std::uint64_t* batched_counter = nullptr) {
+        check_cancelled();
+        const auto res = link.queue->execute_step(
+            batch,
+            [&] {
+                check_cancelled();
+                { std::lock_guard lock(stats_mutex_); ++stats_.eagain_retries; }
+                if (std::chrono::steady_clock::now() > deadline)
+                    throw std::runtime_error("gpu-direct: " + link.name + ": " + what + " kept returning EAGAIN");
+                relax();
+            },
+            policy_.batch_step);
+        if (res.used_batch_ioctl) {
+            if (batched_counter) ++(*batched_counter);
+            else { std::lock_guard lock(stats_mutex_); ++stats_.batched_steps; }
+        }
+        return res;
+    }
+
     // A replay has no per-slot consumer event and leaves recv_pending_ to the
     // posting thread. Its worker has witnessed scatter k-1 on the same ordered
     // stream, so gather k-2 (and k+1-depth for depth >= 3) has retired. Entry
@@ -965,9 +1120,11 @@ private:
         }
         if (!replay) recv_pending_[slot] = false;
     }
-    void prepost_next(const Exchange& x, Deadline deadline) {
+    void prepost_next(const Exchange& x, Deadline deadline, std::uint64_t* batched = nullptr) {
         const auto next_slot = static_cast<std::uint32_t>((x.index + 1U) % depth_);
-        retire_rx(next_slot, deadline, x.replay);
+        const bool need_retire = x.replay || recv_pending_[next_slot];
+        if (!x.replay && need_retire)
+            spin_event(recv_done_[next_slot], "the consumer copy of an RX slot", deadline);
         Prepost p;
         p.valid = true;
         p.index = x.index + 1U;
@@ -975,10 +1132,23 @@ private:
         for (std::size_t j = 0; j < x.next.used; ++j) {
             auto& link = links_[j];
             p.ring_sequence[j] = link.take_sequence();
-            const auto op = link.queue->prepare(SGU_DIRECTION_RX, next_slot, p.ring_sequence[j], x.next.wire[j].second, terminal_);
-            link.rx_ops[next_slot] = op;
-            retry([&] { return link.queue->submit(op); }, link, "RX SUBMIT (next)", deadline);
+            transport::GpuQueueStepBatch batch;
+            if (auto& old = link.rx_ops[next_slot]; old && need_retire) {
+                link.queue->gpu_consumed(*old);
+                batch.push_retire(*old);
+            }
+            batch.push_prepare_submit(SGU_DIRECTION_RX, next_slot, p.ring_sequence[j], x.next.wire[j].second, terminal_);
+            const auto step = run_step(link, batch, "RX SUBMIT (next)", deadline, batched);
+            link.rx_ops[next_slot] = step.operations[0];
         }
+        for (std::size_t j = x.next.used; j < links_.size(); ++j) {
+            if (auto& old = links_[j].rx_ops[next_slot]; old && need_retire) {
+                links_[j].queue->gpu_consumed(*old);
+                links_[j].queue->retire(*old);
+                old.reset();
+            }
+        }
+        if (!x.replay) recv_pending_[next_slot] = false;
         prepost_ = p;
     }
     static void retire_tx(Link& link, std::uint32_t slot) {
@@ -1002,22 +1172,24 @@ private:
     }
     void transfer(const Exchange& x) {
         const auto deadline = std::chrono::steady_clock::now() + options_.timeout;
+        std::uint64_t batched = 0;
         check_cancelled();
         trace("transfer: begin", x.sequence);
         // RX first (same sequence and size as the peer's TX), then TX once the producer copy is complete.
         if (x.rx && !x.preposted)
             for (std::size_t j = 0; j < x.used; ++j) {
                 auto& link = links_[j];
-                const auto op = link.queue->prepare(SGU_DIRECTION_RX, x.slot, x.ring_sequence[j], x.wire[j].second, terminal_);
-                link.rx_ops[x.slot] = op;
-                retry([&] { return link.queue->submit(op); }, link, "RX SUBMIT", deadline);
+                transport::GpuQueueStepBatch batch;
+                batch.push_prepare_submit(SGU_DIRECTION_RX, x.slot, x.ring_sequence[j], x.wire[j].second, terminal_);
+                const auto step = run_step(link, batch, "RX SUBMIT", deadline, &batched);
+                link.rx_ops[x.slot] = step.operations[0];
             }
         trace("transfer: RX submitted", x.sequence);
         // The gap policy moves only independent next-slot work. Always
         // witness the current cached scatter, even on a hit or the last TX.
         // A replay posts the next RX during compute, before waiting for
         // this producer, without a HIP call.
-        if (x.has_next && (policy_.gap || x.replay)) prepost_next(x, deadline);
+        if (x.has_next && (policy_.gap || x.replay)) prepost_next(x, deadline, &batched);
         if (const auto lead = policy_.lead_us; lead > 0) {
             const auto start = std::chrono::steady_clock::now();
             const auto elapsed = [&] {
@@ -1050,13 +1222,59 @@ private:
             trace("transfer: producer copy complete", x.sequence);
         }
         const auto t_witness = std::chrono::steady_clock::now();
-        if (x.has_next && !policy_.gap && !x.replay) prepost_next(x, deadline);
-        for (std::size_t j = 0; x.tx && j < x.used; ++j) {
-            auto& link = links_[j];
-            const auto op = link.queue->prepare(SGU_DIRECTION_TX, x.slot, x.ring_sequence[j], x.wire[j].second, terminal_);
-            link.tx_ops[x.slot] = op;
-            link.queue->gpu_produced(op);
-            retry([&] { return link.queue->submit(op); }, link, "TX SUBMIT", deadline);
+        const bool late_prepost = x.has_next && !policy_.gap && !x.replay;
+        const bool fuse_prepost_tx = late_prepost && x.tx && policy_.batch_step &&
+            std::any_of(links_.begin(), links_.end(), [](const Link& l) { return l.queue->batch_step_supported(); });
+        if (fuse_prepost_tx) {
+            const auto next_slot = static_cast<std::uint32_t>((x.index + 1U) % depth_);
+            const bool need_retire = recv_pending_[next_slot];
+            if (need_retire)
+                spin_event(recv_done_[next_slot], "the consumer copy of an RX slot", deadline);
+            Prepost p;
+            p.valid = true;
+            p.index = x.index + 1U;
+            p.geometry = x.next;
+            const std::size_t active = std::max(x.next.used, x.used);
+            for (std::size_t j = 0; j < active; ++j) {
+                auto& link = links_[j];
+                transport::GpuQueueStepBatch batch;
+                if (auto& old = link.rx_ops[next_slot]; old && need_retire) {
+                    link.queue->gpu_consumed(*old);
+                    batch.push_retire(*old);
+                }
+                const bool post_rx = j < x.next.used;
+                const bool post_tx = j < x.used;
+                if (post_rx) {
+                    p.ring_sequence[j] = link.take_sequence();
+                    batch.push_prepare_submit(SGU_DIRECTION_RX, next_slot, p.ring_sequence[j], x.next.wire[j].second, terminal_);
+                }
+                if (post_tx) {
+                    batch.push_prepare_submit(SGU_DIRECTION_TX, x.slot, x.ring_sequence[j], x.wire[j].second, terminal_, true);
+                }
+                const auto step = run_step(link, batch, "PREPOST+TX SUBMIT", deadline, &batched);
+                std::uint32_t out_idx = 0;
+                if (post_rx) link.rx_ops[next_slot] = step.operations[out_idx++];
+                else if (need_retire) link.rx_ops[next_slot].reset();
+                if (post_tx) link.tx_ops[x.slot] = step.operations[out_idx++];
+            }
+            for (std::size_t j = active; j < links_.size(); ++j) {
+                if (auto& old = links_[j].rx_ops[next_slot]; old && need_retire) {
+                    links_[j].queue->gpu_consumed(*old);
+                    links_[j].queue->retire(*old);
+                    old.reset();
+                }
+            }
+            recv_pending_[next_slot] = false;
+            prepost_ = p;
+        } else {
+            if (late_prepost) prepost_next(x, deadline, &batched);
+            for (std::size_t j = 0; x.tx && j < x.used; ++j) {
+                auto& link = links_[j];
+                transport::GpuQueueStepBatch batch;
+                batch.push_prepare_submit(SGU_DIRECTION_TX, x.slot, x.ring_sequence[j], x.wire[j].second, terminal_, true);
+                const auto step = run_step(link, batch, "TX SUBMIT", deadline, &batched);
+                link.tx_ops[x.slot] = step.operations[0];
+            }
         }
         trace("transfer: TX submitted", x.sequence);
         if (trace_) times_.submitted = trace_wall_ns();
@@ -1086,8 +1304,24 @@ private:
             trace("transfer: RX complete, flag written", x.sequence);
             for (std::size_t j = 0; j < x.used; ++j) {
                 landed[j] = false;
-                for (auto mask = deferred[j]; mask; mask &= mask - 1U)
-                    retire_tx(links_[j], static_cast<std::uint32_t>(std::countr_zero(mask)));
+                auto mask = deferred[j];
+                if (!mask) continue;
+                auto& link = links_[j];
+                if (std::popcount(mask) >= 2 && policy_.batch_step && link.queue->batch_step_supported()) {
+                    transport::GpuQueueStepBatch batch;
+                    for (auto m = mask; m; m &= m - 1U) {
+                        const auto s = static_cast<std::uint32_t>(std::countr_zero(m));
+                        auto& op = link.tx_ops[s];
+                        link.queue->tx_dma_complete(*op);
+                        batch.push_retire(*op);
+                    }
+                    (void)run_step(link, batch, "TX RETIRE", deadline, &batched);
+                    for (auto m = mask; m; m &= m - 1U)
+                        link.tx_ops[static_cast<std::uint32_t>(std::countr_zero(m))].reset();
+                } else {
+                    for (; mask; mask &= mask - 1U)
+                        retire_tx(link, static_cast<std::uint32_t>(std::countr_zero(mask)));
+                }
             }
         } else if (policy_.lazy_tx) {
             // A one-way send has no waiter to release. Take at most one
@@ -1113,6 +1347,7 @@ private:
         if (x.rx) stats_.rx_wait += std::chrono::duration<double>(t_flag - t_submitted).count();
         stats_.completion_wait += std::chrono::duration<double>(t_done - t_submitted).count();
         if ((x.replay || !policy_.lazy_tx) && x.tx && x.rx) stats_.tx_tail += std::chrono::duration<double>(t_done - t_flag).count();
+        stats_.batched_steps += batched;
     }
     // No speculative EVENT on an idle link. Poll once per pending link per
     // sweep, retaining unrelated RX completions for their own exchange.
@@ -1160,7 +1395,7 @@ private:
     std::uint64_t* produced_ = nullptr;        // host view: the last sequence whose scatter completed
     std::uint64_t* produced_device_ = nullptr; // the same, for the scatter kernel
     bool timing_ = false, timed_pending_ = false;
-    hipEvent_t t_scatter0_{}, t_scatter1_{}, t_gather0_{}, t_gather1_{};
+    hipEvent_t t_scatter0_{}, t_scatter1_{}, t_wait0_{}, t_gather0_{}, t_gather1_{};
     std::uint64_t* flag_device_ = nullptr;
     Exchange current_;
     hipStream_t boot_stream_ = nullptr;
@@ -1170,6 +1405,8 @@ private:
     unsigned hint_rings_ = 0;
     void* dummy_local_ = nullptr;  // internal exchange after a wrong guess (allocated at the first one)
     void* dummy_remote_ = nullptr;
+    hipEvent_t dummy_ready_ = nullptr;
+    bool dummy_pending_ = false, dummy_untracked_ = false;
     bool started_ = false, pending_job_ = false;
     mutable std::mutex stats_mutex_;
     std::mutex queue_owner_;

@@ -11,16 +11,16 @@
 // declares none. Two arms:
 //
 // - speculation (--dflash-speculate; the default with --dflash under --profile fast / turbo on the MTP route): the
-//   drafter is the external block proposal source of the MTP route's greedy cycles
+//   drafter is the external block proposal source of the MTP route's greedy and rejection-sampled cycles
 //   (HipMtpGreedyRuntime::set_block_proposer). Before each cycle it proposes up to block - 1 ids after the pending
 //   id; the route's verify window (HipMtpWindowVerifier: the same 2/4/8-row owners, deferred GDN rows, prefix
 //   acceptance and checkpoint restore as MTP drafts) evaluates [pending, proposal...] in one target pass and commits
-//   1 + accepted rows. Every emitted id is the target's own greedy selection, so the generated ids equal those of the
-//   same command without --dflash. The taps of the target rows the drafter can read reach the plane: serial rows of
+//   1 + accepted rows. Greedy ids are the target's own selections. Sampled proposals carry the exact conditional
+//   law to the target rejection sampler. The taps of the target rows the drafter can read reach the plane: serial rows of
 //   the target producer, every verify-window row and the rows of every tiled prompt block that a later anchor's
 //   context reaches (spec::dflash::prefill_tap_rows); the plane commits by the target's frontier at each cycle, so
 //   the next proposal reads the taps of the accepted tail. A cycle the drafter cannot serve (a plane whose held rows
-//   do not cover the anchor's context yet, a sampled or constrained request) runs the route's own drafts.
+//   do not cover the anchor's context yet, a coupled or constrained request) runs the route's own drafts.
 // - acceptance (--dflash-score-only; the default otherwise): the serial route (--no-mtp). The drafter proposes at
 //   every round anchor and the proposal is compared with the ids the target then commits by itself; no target row
 //   reads a draft. Prompt rows a tiled prefill or a known-row window computes are tapped like the speculation arm's.
@@ -149,8 +149,6 @@ inline void validate(const decode_cli::Options& o) {
                                     "--dflash-score-only for the acceptance arm)");
     if (o.mtp.window_rows == 0U)
         throw std::invalid_argument("--dflash-speculate: the MTP route has no verify window (--mtp-window-rows)");
-    if (decode_cli::mtp_sampling(o.mtp))
-        throw std::invalid_argument("--dflash-speculate: greedy decoding only (sampled cycles keep the MTP drafts)");
     if (!o.mtp.copy_wide_rows.empty())
         throw std::invalid_argument("--dflash-speculate: drop --mtp-copy-wide-rows (wide rows carry no drafter taps)");
     if (!o.mtp.cohort.empty())
@@ -480,7 +478,7 @@ private:
     PlaneTaps taps_;
 };
 
-// The speculation arm on the MTP route: the proposer of the request's greedy cycles and the taps of the target rows
+// The speculation arm on the MTP route: the proposer of the request's eligible cycles and the taps of the target rows
 // of the request's state (bind() hands them to the MTP bridge's parents).
 class Speculation {
 public:

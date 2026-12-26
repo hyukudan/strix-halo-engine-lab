@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/env_flags.hpp"
 #include "qwen_effective_config.hpp"
 #include "strix/memory_plan.hpp"
 #include "strix/q51_known_rows.hpp"
@@ -129,7 +130,7 @@ inline void append_yarn_owner_requirements(const Options& options, const ModelCo
         add(16U,mul(8U*3U*2U,key)));
     result.owners["gdn_core16"] = mul(t,6208U*2U);
     const auto prefill_mask = options.resolved_prefill_option_mask.value_or(resolve_prefill_options(
-        [](const char* name) { return std::getenv(name); }, options.prefill_exact_fp16, options.prefill_disabled));
+        [](const char* name) { return strix::envcfg::lookup_unrecorded(name); }, options.prefill_exact_fp16, options.prefill_disabled));
     if (prefill_mask & prefill_option_bit(PrefillOption::gdn_fp16_chunk)) {
         // Separate grow-only (device, stream, slot) owners, not gdn_core16 or
         // compiled arenas. src/hip_gdn_fp16_chunk.inc: scratch_bytes (slot 0),

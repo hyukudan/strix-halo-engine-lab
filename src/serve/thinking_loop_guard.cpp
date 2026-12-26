@@ -7,7 +7,7 @@ unsigned ThinkingLoopGuard::budget(unsigned limit, unsigned effort, unsigned req
 }
 
 std::unique_ptr<SamplingHistory> ThinkingLoopGuard::preview() const {
-    if (closed_) return {};
+    if (!live()) return {};
     auto copy = std::make_unique<ThinkingLoopGuard>(*this);
     copy->metrics_.reset();
     return copy;
@@ -43,7 +43,7 @@ void ThinkingLoopGuard::Rechecks::finish_word() noexcept {
     progress();
 }
 
-void ThinkingLoopGuard::Rechecks::push(std::string_view bytes) noexcept {
+void ThinkingLoopGuard::Rechecks::push(std::string_view bytes, bool fence_only) noexcept {
     for (char c : bytes) {
         sentence = false;
         if (c == '`' || c == '~') {
@@ -53,6 +53,7 @@ void ThinkingLoopGuard::Rechecks::push(std::string_view bytes) noexcept {
                 ticks = 0;
             }
         } else ticks = 0;
+        if (fence_only) continue;
         if (fenced) { line_start = false; word_size = 0; continue; }
 
         if (line_start && !(prefix_size == 0 && (c == ' ' || c == '\t'))) {
@@ -87,10 +88,31 @@ unsigned ThinkingLoopGuard::plateau() const noexcept {
     return checks_.streak - threshold_ + 1;
 }
 
+void ThinkingLoopGuard::feed_dry(unsigned token) noexcept {
+    const bool was_fenced = checks_.fenced;
+    if (bytes_ && (threshold_ || policy_.span_dry || policy_.answer_tail)) {
+        try { checks_.push(bytes_(token), closed_ || !threshold_); }
+        catch (...) { threshold_ = 0; checks_ = {}; }
+    }
+    const bool breaker = std::find(breakers_.begin(), breakers_.end(), token) != breakers_.end();
+    if (policy_.span_dry || policy_.answer_tail) {
+        if (was_fenced || checks_.fenced) dry_.push(token, true);
+        else if (breaker) dry_.push_soft(token);
+        else dry_.push(token);
+    } else dry_.push(token, checks_.fenced || breaker);
+}
+
 void ThinkingLoopGuard::commit(std::uint32_t token) noexcept {
     if (std::find(stops_.begin(), stops_.end(), token) != stops_.end()) return;
     if (closed_) {
         if (metrics_) ++metrics_->answer;
+        if (tail_) {
+            feed_dry(token);
+            --tail_;
+            LogitPatch predictions;
+            dry_.append(predictions, 2, true);
+            if (predictions.size) tail_ = 1024;
+        }
         return;
     }
     if (metrics_ && (cycle_ || plateau() || (limit_ && count_ > limit_ * 0.75))) ++metrics_->interventions;
@@ -98,15 +120,17 @@ void ThinkingLoopGuard::commit(std::uint32_t token) noexcept {
         reason_ = force_reason();
         if (!reason_) reason_ = "natural";
         closed_ = true;
+        checks_.fenced = false;
+        checks_.ticks = 0;
+        if (policy_.answer_tail) tail_ = 1024;
         return;
     }
-    if (bytes_ && threshold_) {
-        // Publication is noexcept. A decoder failure disables only the optional lexical detector.
-        try { checks_.push(bytes_(token)); }
-        catch (...) { threshold_ = 0; checks_ = {}; }
-    }
+    feed_dry(token);
     boundary_ = std::find(boundaries_.begin(), boundaries_.end(), token) != boundaries_.end();
-    dry_.push(token, checks_.fenced || std::find(breakers_.begin(), breakers_.end(), token) != breakers_.end());
+    if (policy_.paragraph_loop) {
+        echoes_ <<= 1;
+        echoes_[0] = dry_.echo() >= 4;
+    }
     bool repeating = false;
     for (unsigned p = 1; p <= std::min(128U, count_); ++p) {
         auto& run = matches_[p - 1];
@@ -132,7 +156,7 @@ void ThinkingLoopGuard::commit(std::uint32_t token) noexcept {
     }
     collapsed_ = count_ >= 128 && uniq4() < 0.42F ? collapsed_ + 1 : 0;
     repeating_ = repeating;
-    cycle_ = repeating || collapsed_ >= 96 ? cycle_ + 1 : 0;
+    cycle_ = repeating || collapsed_ >= 96 || (policy_.paragraph_loop && echoes_.count() >= 77) ? cycle_ + 1 : 0;
     if (metrics_) {
         ++metrics_->thinking;
         metrics_->uniq4.store(uniq4(), std::memory_order_relaxed);
@@ -142,18 +166,21 @@ void ThinkingLoopGuard::commit(std::uint32_t token) noexcept {
 const char* ThinkingLoopGuard::force_reason() const noexcept {
     if (limit_ && count_ >= limit_) return "budget";
     if (plateau() >= 3) return "recheck_plateau";
-    if (cycle_ > 16) return repeating_ ? "exact_loop" : "ngram_loop";
+    if (cycle_ > 16) return repeating_ ? "exact_loop" : collapsed_ >= 96 ? "ngram_loop" : "paragraph_loop";
     return nullptr;
 }
 
 LogitPatch ThinkingLoopGuard::patch() const noexcept {
     LogitPatch out;
-    if (closed_) return out;
+    if (closed_) {
+        if (tail_) dry_.append(out, 2, true);
+        return out;
+    }
     if (force_reason()) {
         out.force = close_;
         return out;
     }
-    if (!checks_.fenced) dry_.append(out);
+    if (!checks_.fenced) dry_.append(out, policy_.span_dry ? 1U : 0U);
     const float ramp = limit_ ? std::max(0.F, 4.F * static_cast<float>(count_) / static_cast<float>(limit_) - 3.F) : 0.F;
     const float cycle = static_cast<float>(cycle_) / 16.F;
     const float usual = std::max(10.F * ramp * ramp, 18.F * cycle * cycle) * (boundary_ ? 1.6F : 1.F);

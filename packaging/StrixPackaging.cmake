@@ -1,6 +1,6 @@
 include_guard(GLOBAL)
 
-# Install rules and CPack packages for every build mode (host, HIP, CUDA Qwen, CUDA DeepSeek).
+# Install rules and CPack packages for every build mode (host, HIP, CUDA Qwen, CUDA DeepSeek, CUDA Core/Full).
 # The root CMakeLists.txt includes this file deferred (cmake_language(DEFER)), so every target exists here, also in
 # the CUDA modes that return() early. The lists below name user-facing executables only: tests, probes, benches,
 # lab/, artifacts/, weights, mmproj files and captures are never installed. A listed target that this build mode
@@ -26,24 +26,57 @@ elseif(STRIX_CUDA_DS41_ONLY)
     set(STRIX_PACKAGE_BACKEND cuda)
     set(_strix_pkg_flavor cuda-ds41)
     set(_strix_pkg_required strix-cuda-ds41-replica)
+elseif(STRIX_CUDA_CORE_ONLY)
+    set(STRIX_PACKAGE_BACKEND cuda)
+    set(_strix_pkg_flavor cuda-core)
+    set(_strix_pkg_required strix-cuda-qwen35-decode)
 elseif(STRIX_ENABLE_HIP_RUNTIME)
     set(STRIX_PACKAGE_BACKEND hip)
     set(_strix_pkg_flavor hip)
     set(_strix_pkg_required strix-hip-decode-token)
+elseif(STRIX_CUDA_CORE OR STRIX_ENABLE_CUDA_RUNTIME OR STRIX_ENABLE_CUDA OR STRIX_ENABLE_CUDA_DS41)
+    set(STRIX_PACKAGE_BACKEND cuda)
+    set(_strix_pkg_flavor cuda-full)
+    set(_strix_pkg_required "")
 else()
     set(STRIX_PACKAGE_BACKEND host)
     set(_strix_pkg_flavor host)
     set(_strix_pkg_required strix-serve strix-skeleton-serve strix-inspect-gguf)
 endif()
 
-set(STRIX_PACKAGE_CORE_TARGETS strix-serve strix-router strix-skeleton-serve strix-memory-plan strix-model-describe
+set(STRIX_PACKAGE_CORE_TARGETS strix strix-serve strix-router strix-skeleton-serve strix-memory-plan strix-model-describe
     strix-qwen-chain-plan strix-deepseek41-expert-server)
-set(STRIX_PACKAGE_TOOLS_TARGETS strix strix-inspect-gguf strix-tokenize strix-model-manifest strix-deepseek41-inspect
+set(STRIX_PACKAGE_TOOLS_TARGETS strix-inspect-gguf strix-tokenize strix-model-manifest strix-deepseek41-inspect
     strix-deepseek41-model-describe strix-ds41-prepare-load strix-gemma4-tokenize strix-pack strix-lowbit-pack-plan strix-lowbit-calib-pack)
 # Launcher products and dedicated family entry points share one catalog.
 foreach(_backend HIP CUDA)
     strix_model_products(STRIX_PACKAGE_${_backend}_TARGETS ${_backend})
 endforeach()
+
+# Additional real CUDA family executables outside strix_model_products (dense cohort/spec,
+# vision tower, nemotron_cascade3, minimax H3 image, minimax RTX prefill, muse_glimmer,
+# nemochonk). Appended only when the target exists in the configured build so
+# STRIX_CUDA_QWEN_ONLY and STRIX_CUDA_DS41_ONLY stay unchanged.
+set(_strix_pkg_extra_cuda_candidates
+    strix-cuda-qwen35-cohort
+    strix-cuda-qwen35-spec
+    strix-qwen4-vision-cuda
+    strix-cuda-nemotron-cascade3
+    strix-h3-image-cuda
+    mm-rtx-prefill
+)
+if(NOT STRIX_ENABLE_HIP_RUNTIME)
+    list(APPEND _strix_pkg_extra_cuda_candidates strix-muse-glimmer-serve)
+    if(NOT STRIX_NEMOCHONK_HIP)
+        list(APPEND _strix_pkg_extra_cuda_candidates strix-nemochonk-run)
+    endif()
+endif()
+foreach(_t IN LISTS _strix_pkg_extra_cuda_candidates)
+    if(TARGET ${_t})
+        list(APPEND STRIX_PACKAGE_CUDA_TARGETS ${_t})
+    endif()
+endforeach()
+list(REMOVE_DUPLICATES STRIX_PACKAGE_CUDA_TARGETS)
 
 if(STRIX_PACKAGE_BACKEND STREQUAL "host")
     list(APPEND STRIX_PACKAGE_CORE_TARGETS strix-gemma4-decode strix-gemma4-serve)
@@ -139,6 +172,10 @@ else()
     install(PROGRAMS "${_strix_pkg_src}/tools/bitcalc_cmp.py" DESTINATION "${CMAKE_INSTALL_BINDIR}"
         RENAME strix-bitcalc-cmp COMPONENT tools)
 endif()
+install(DIRECTORY "${_strix_pkg_src}/tools/bench/web/"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/strix/tools/bench/web" COMPONENT tools
+    FILES_MATCHING PATTERN "*.py" PATTERN "*.json"
+    PATTERN "__pycache__" EXCLUDE)
 install(FILES "${_strix_pkg_src}/README.md" "${_strix_pkg_src}/README.es.md"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/strix-docs" COMPONENT docs)
 # User documentation only: the coordination log and decision records stay in the repository.
@@ -326,7 +363,7 @@ set(CPACK_COMPONENTS_ALL ${_strix_pkg_components})
 set(CPACK_THREADS 0)
 
 set(CPACK_COMPONENT_CORE_DISPLAY_NAME "Strix core")
-set(CPACK_COMPONENT_CORE_DESCRIPTION "Shared serve shell (strix-serve), skeleton health server, memory planner and model registry.")
+set(CPACK_COMPONENT_CORE_DESCRIPTION "Strix CLI (strix), shared serve shell (strix-serve), skeleton health server, memory planner and model registry.")
 set(CPACK_COMPONENT_TOOLS_DISPLAY_NAME "Strix tools")
 set(CPACK_COMPONENT_TOOLS_DESCRIPTION "GGUF inspection, tokenizer, model manifest and capture comparison tools.")
 set(CPACK_COMPONENT_DOCS_DISPLAY_NAME "Strix documentation")
@@ -416,9 +453,13 @@ else()
         message(STATUS "HIP DEB generator disabled: dpkg-shlibdeps or the Debian shlibs database is missing")
     endif()
     set(CPACK_DEBIAN_HIP_PACKAGE_SHLIBDEPS ON)
-    set(CPACK_DEBIAN_HIP_PACKAGE_DEPENDS "${STRIX_PACKAGE_DEB_HIP_DEPENDS}")
-    set(CPACK_DEBIAN_CUDA_PACKAGE_DEPENDS "${CPACK_DEBIAN_CORE_PACKAGE_DEPENDS}")
-    set(CPACK_DEBIAN_HIP_PACKAGE_SUGGESTS "strix-core, strix-tools, strix-docs")
+    set(CPACK_DEBIAN_HIP_PACKAGE_DEPENDS "strix-core, strix-tools, ${STRIX_PACKAGE_DEB_HIP_DEPENDS}")
+    if(CPACK_DEBIAN_CORE_PACKAGE_DEPENDS STREQUAL "")
+        set(CPACK_DEBIAN_CUDA_PACKAGE_DEPENDS "strix-core, strix-tools")
+    else()
+        set(CPACK_DEBIAN_CUDA_PACKAGE_DEPENDS "${CPACK_DEBIAN_CORE_PACKAGE_DEPENDS}, strix-core, strix-tools")
+    endif()
+    set(CPACK_DEBIAN_HIP_PACKAGE_SUGGESTS "strix-docs")
     set(CPACK_DEBIAN_DOCS_PACKAGE_ARCHITECTURE all)
     set(CPACK_DEBIAN_DOCS_PACKAGE_SHLIBDEPS OFF)
 
@@ -430,6 +471,8 @@ else()
     set(CPACK_RPM_PACKAGE_GROUP "Applications/Engineering")
     set(CPACK_RPM_PACKAGE_RELOCATABLE OFF)
     set(CPACK_RPM_TOOLS_PACKAGE_REQUIRES "strix-core, python3, python3-numpy")
+    set(CPACK_RPM_HIP_PACKAGE_REQUIRES "strix-core, strix-tools")
+    set(CPACK_RPM_CUDA_PACKAGE_REQUIRES "strix-core, strix-tools")
     set(CPACK_RPM_DOCS_PACKAGE_ARCHITECTURE noarch)
     set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION /usr/lib/systemd /usr/lib/systemd/system /usr/lib/sysusers.d
         /usr/share/doc)

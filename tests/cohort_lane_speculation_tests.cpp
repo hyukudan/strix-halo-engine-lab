@@ -3923,6 +3923,75 @@ void test_adaptive_draft_rounds() {
           }), "C8 calibration measures its requested K1 even when live adaptive depth is zero");
 }
 
+void test_chain_forwards_price_verify_and_defer_draft() {
+    struct SpyChain final : spec::ChainDrafter {
+        bool defer = false;
+        unsigned defer_calls = 0;
+        unsigned price_calls = 0;
+        unsigned draft_calls = 0;
+        std::uint64_t last_context = 0;
+        double last_draft_ms = 0.0;
+
+        bool defer_draft() noexcept override {
+            ++defer_calls;
+            return defer;
+        }
+        void price_verify(const spec::Arbiter&, std::uint64_t context, strix::spec::ChainPrice price) override {
+            ++price_calls;
+            last_context = context;
+            last_draft_ms = price.draft_ms;
+        }
+        void draft(std::span<const std::uint32_t>, std::uint32_t k, std::vector<std::uint32_t>& out) override {
+            ++draft_calls;
+            out.assign(k, 1U);
+        }
+        void accept(std::span<const std::uint32_t>) override {}
+    };
+
+    class SpyBackend final : public SpecBackend {
+    public:
+        SpyChain spy;
+        SpyBackend() : SpecBackend(1U, true, false) {}
+        spec::ChainDrafter* lane_chain_drafter(std::uint32_t, std::uint32_t, std::uint64_t) override { return &spy; }
+        std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t, std::uint32_t, std::uint64_t) override { return {}; }
+        void tune_lane_speculation(spec::BlockConfig& c) const override {
+            SpecBackend::tune_lane_speculation(c);
+            c.copy = false;
+            c.chain_max_k = 3U;
+            c.chain_seed_flush_ms = 1.25;
+        }
+    };
+
+    SpyBackend backend;
+    const std::vector<std::uint32_t> prompt{1U, 2U, 3U, 4U, 5U};
+    backend.prefill(0U, prompt, true);
+    const auto first = next_id(prompt);
+    std::vector<std::uint32_t> stream = prompt;
+    stream.push_back(first);
+
+    CohortConfig::LaneSpeculation cfg;
+    cfg.enabled = true;
+    cfg.max_rows = kRows;
+    LaneSpeculator spec(backend, 0U, cfg, kRows);
+    spec.start(first, stream);
+
+    // 1. When defer_draft() is false, LaneSpeculator::Chain forwards both defer_draft() and price_verify().
+    std::vector<std::uint32_t> emitted;
+    const auto active = spec.step(emitted, {.remaining = 16U, .max_rows = kRows, .context = prompt.size()});
+    check(backend.spy.defer_calls >= 1U && backend.spy.price_calls == 1U && backend.spy.draft_calls == 1U,
+          "LaneSpeculator::Chain forwards defer_draft() and price_verify() to inner ChainDrafter");
+    check(backend.spy.last_context == prompt.size() && backend.spy.last_draft_ms > 0.0 && active.proposed > 0U,
+          "LaneSpeculator::Chain preserves context and draft_ms in price_verify()");
+
+    // 2. When defer_draft() returns true, BlockDrafter skips drafting and emits a serial pass.
+    backend.spy.defer = true;
+    const auto prev_drafts = backend.spy.draft_calls;
+    const auto prev_prices = backend.spy.price_calls;
+    const auto deferred = spec.step(emitted, {.remaining = 16U, .max_rows = kRows, .context = prompt.size() + active.emitted});
+    check(deferred.proposed == 0U && backend.spy.draft_calls == prev_drafts && backend.spy.price_calls == prev_prices,
+          "LaneSpeculator::Chain forwards defer_draft()==true to skip drafting");
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--adaptive-draft") {
         test_adaptive_draft_rounds();
@@ -3933,6 +4002,7 @@ int main(int argc, char** argv) {
         test_adaptive_table_decoder();
         return failures != 0;
     }
+    test_chain_forwards_price_verify_and_defer_draft();
     test_dual_sam_lanes();
     test_speculation_floor_resolver();
     test_speculation_floor_keeps_probe();

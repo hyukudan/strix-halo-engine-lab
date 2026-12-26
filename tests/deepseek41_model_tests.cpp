@@ -128,9 +128,10 @@ struct Fixture {
             put_text(b, t.name);
             put<std::uint32_t>(b, static_cast<std::uint32_t>(t.dimensions.size()));
             for (const auto d : t.dimensions) put<std::uint64_t>(b, d);
-            put<std::uint32_t>(b, t.ggml_type);
+            const std::uint32_t ggml_type = strix::deepseek41::canonical_type(t.type_mask);
+            put<std::uint32_t>(b, ggml_type);
             put<std::uint64_t>(b, offset);
-            const auto g = strix::gguf::tensor_type_geometry(t.ggml_type).value();
+            const auto g = strix::gguf::tensor_type_geometry(ggml_type).value();
             std::uint64_t size = t.dimensions[0] / g.block_elements * g.block_bytes;
             for (std::size_t i = 1; i < t.dimensions.size(); ++i) size *= t.dimensions[i];
             offset += (size + 31U) / 32U * 32U;
@@ -287,8 +288,30 @@ void test_slim_target(const std::filesystem::path& path) {
     expect_invalid([&] { (void)validate_prefill_target(info, mask, &overlay); }, "partial prefill", "full routed bank coverage");
     mask.pop_back();
     expect_invalid([&] { (void)validate_prefill_target(info, mask, &overlay); }, "short prefill mask", "full routed bank coverage");
+    // A routed-expert pack outside the GGUF (the K2 trellis pack, ds41_k2_slim.hpp) binds the slim banks instead of the overlay.
+    std::uint32_t bound_layers = 0;
+    const SlimRoutedBinder k2 = [&](const Config& c) {
+        bound_layers = c.num_hidden_layers;
+        return std::string("k2:ds41-expert-k21-v1:single:files:0123456789abcdef");
+    };
+    const auto k2_model = validate_routed_batch_target(info, k2);
+    expect(k2_model.slim_banks == "k2:ds41-expert-k21-v1:single:files:0123456789abcdef" &&
+               bound_layers == k2_model.config.num_hidden_layers, "a K2 pack binds every slim layer and records its receipt");
+    expect(k2_model.manifest.layout_identity == model.manifest.layout_identity, "the K2 binder admits the same slim manifest");
+    expect(model.slim_banks.empty(), "the overlay binder records no pack receipt");
+    (void)build_decode_plan(k2_model, 0, k2_model.config.num_hidden_layers, true, true);
+    expect_invalid([&] { (void)validate_batch_target(info, overlay, k2); }, "overlay and K2 pack", "mutually exclusive");
+    const SlimRoutedBinder refusing = [](const Config&) -> std::string { throw std::invalid_argument("the pack does not bind layer 3"); };
+    expect_invalid([&] { (void)validate_routed_batch_target(info, refusing); }, "K2 pack without every layer", "does not bind layer 3");
+    const SlimRoutedBinder silent = [](const Config&) { return std::string(); };
+    expect_invalid([&] { (void)validate_routed_batch_target(info, silent); }, "K2 pack without a receipt", "no receipt");
+    const auto k2_prefill = validate_prefill_target(info, {}, nullptr, k2);
+    expect(k2_prefill.slim_banks == k2_model.slim_banks, "prefill admits the slim target with the K2 pack and no mask");
+    expect_invalid([&] { (void)validate_prefill_target(info, {}, &overlay, k2); }, "prefill overlay and K2 pack", "mutually exclusive");
+    expect(validate_routed_batch_target(small_target().info(), k2).slim_banks.empty(), "a full target ignores the K2 binder");
     fixture.set("deepseek41.slim.pack", std::string("wrong"));
     expect_invalid([&] { (void)validate_batch_target(fixture.info(), overlay); }, "wrong pack identity");
+    expect(!validate_routed_batch_target(fixture.info(), k2).slim_banks.empty(), "the K2 binder does not read the rot-lut pack identity");
 }
 
 void test_prepared_pack() {
@@ -474,13 +497,13 @@ int main(int argc, char** argv) try {
                    "missing tensor", "tensor count");
     expect_invalid([] {
         auto f = small_target();
-        f.tensors.push_back({"blk.0.attn_compressor_gate.weight", {256, 64}, 1, strix::TensorRole::unknown,
+        f.tensors.push_back({"blk.0.attn_compressor_gate.weight", {256, 64}, type_bit(1), strix::TensorRole::unknown,
                              strix::ResidencyPolicy::resident, 0});
         (void)validate_target(f.info());
     }, "extra tensor", "tensor count");
     expect_invalid([] { auto f = small_target(); f.tensor("blk.3.attn_kv.weight").name = "blk.3.attn_kv_extra.weight"; (void)validate_target(f.info()); },
                    "unknown tensor name", "unexpected tensor");
-    expect_invalid([] { auto f = small_target(); f.tensor("blk.2.ffn_down_exps.weight").ggml_type = 12; (void)validate_target(f.info()); },
+    expect_invalid([] { auto f = small_target(); f.tensor("blk.2.ffn_down_exps.weight").type_mask = type_bit(12); (void)validate_target(f.info()); },
                    "wrong storage type", "storage type");
     expect_invalid([] { auto f = small_target(); f.tensor("blk.2.attn_q_b.weight").dimensions = {64, 128}; (void)validate_target(f.info()); },
                    "wrong dimensions", "dimensions");
@@ -516,9 +539,78 @@ int main(int argc, char** argv) try {
     expect_invalid([] { (void)parse_config_json(small_config("kv_source_layer_ids", "[2,1,]")); }, "trailing comma in JSON");
     expect_invalid([] { (void)parse_config_json(R"({"text_config":{"a":1,"a":2}})"); }, "duplicate JSON key", "duplicate");
     expect_invalid([] { (void)parse_config_json(small_config("hidden_size", "256.5")); }, "non-integer size", "hidden_size");
+    expect_invalid([] { (void)parse_config_json(small_config("hidden_size", "256.0")); }, "float-formatted integer rejected", "hidden_size");
+    expect_invalid([] { (void)parse_config_json(small_config("hidden_size", "-256")); }, "negative integer rejected", "hidden_size");
+    expect_invalid([] { (void)parse_config_json(small_config() + " trailing"); }, "trailing bytes in JSON");
+    expect_invalid([] { (void)parse_config_json(R"({"text_config":{"a":"unterminated)"); }, "unterminated JSON string");
+    expect_invalid([] { (void)parse_config_json("[]"); }, "non-object JSON root", "object");
+    expect_invalid([] { (void)parse_config_json("{}"); }, "missing text_config key", "missing key text_config");
+    expect_invalid([] { (void)parse_config_json(small_config("scoring_func", "123")); }, "wrong type for string field", "scoring_func");
     expect_invalid([] { (void)parse_config_json(small_config("compress_ratios", "[0,2,1,1,2]")); }, "draft stage that compresses", "draft");
     expect_invalid([] { (void)layer_attributes(parse_config_json(small_config("compress_ratios", "[0,1,2,1,0]"))); },
                    "layer reads KV of another ratio", "ratio");
+
+    // Role-level storage-type bitmasks: canonical DS41 types preserved strictly, unsupported types rejected, multi-type masks work.
+    {
+        constexpr std::uint32_t kQ8_0 = 8, kQ2_K = 10, kQ4_K = 12, kQ6_K = 14, kIQ2_XXS = 16, kMXFP4 = 39;
+        expect(allows_type(type_bit(kQ8_0), kQ8_0) && !allows_type(type_bit(kQ8_0), kQ4_K), "single-type mask allows exact type only");
+        expect(!allows_type(0ULL, 0U) && !allows_type(~0ULL, 64U) && !allows_type(~0ULL, std::numeric_limits<std::uint32_t>::max()),
+               "empty mask and out-of-range type ids (>= 64) are rejected");
+        const std::uint64_t multi_mask = type_bit(kQ2_K) | type_bit(kQ4_K);
+        expect(allows_type(multi_mask, kQ2_K) && allows_type(multi_mask, kQ4_K) && !allows_type(multi_mask, kQ6_K),
+               "multi-type mask admits each enabled bit and rejects others");
+
+        // Canonical DS41 target and draft type masks stay strictly narrow (no unintended widening).
+        const auto c = parse_config_json(small_config());
+        const auto target_exp = expected_target_tensors(c);
+        const auto find_mask = [](const std::vector<ExpectedTensor>& list, std::string_view name) -> std::uint64_t {
+            for (const auto& t : list)
+                if (t.name == name) return t.type_mask;
+            return 0ULL;
+        };
+        expect(find_mask(target_exp, "blk.0.attn_q_a.weight") == type_bit(kQ8_0), "attn_q_a canonical Q8_0 mask");
+        expect(find_mask(target_exp, "blk.0.ffn_gate_shexp.weight") == type_bit(kQ8_0), "shared expert canonical Q8_0 mask");
+        expect(find_mask(target_exp, "blk.0.ffn_gate_exps.weight") == type_bit(kIQ2_XXS), "target routed gate canonical IQ2_XXS mask");
+        expect(find_mask(target_exp, "blk.0.ffn_up_exps.weight") == type_bit(kIQ2_XXS), "target routed up canonical IQ2_XXS mask");
+        expect(find_mask(target_exp, "blk.0.ffn_down_exps.weight") == type_bit(kQ2_K), "target routed down canonical Q2_K mask");
+        const auto draft_exp = expected_draft_tensors(c);
+        expect(find_mask(draft_exp, "mtp.0.ffn_gate_exps.weight") == type_bit(kMXFP4), "draft routed gate canonical MXFP4 mask");
+        expect(find_mask(draft_exp, "mtp.0.ffn_down_exps.weight") == type_bit(kMXFP4), "draft routed down canonical MXFP4 mask");
+
+        // End-to-end validation with an unsupported type on a canonical role preserves the exact error message.
+        expect_invalid([] {
+            auto f = small_target();
+            f.tensor("blk.0.attn_q_a.weight").type_mask = type_bit(12);
+            (void)validate_target(f.info());
+        }, "unsupported Q4_K on attn_q_a", "has unexpected storage type 12");
+
+        // End-to-end multi-type role mask via validate_manifest: admits both Q2_K and Q4_K, rejects Q6_K.
+        auto multi_exp = target_exp;
+        for (auto& t : multi_exp)
+            if (t.name == "blk.2.ffn_down_exps.weight") t.type_mask = type_bit(kQ2_K) | type_bit(kQ4_K);
+        {
+            auto f = small_target();  // blk.2.ffn_down_exps.weight is Q2_K (10)
+            const auto m = validate_manifest(f.info(), multi_exp, "deepseek41");
+            bool found = false;
+            for (const auto& t : m.tensors)
+                if (t.name == "blk.2.ffn_down_exps.weight") found = (t.ggml_type == kQ2_K);
+            expect(found, "multi-type role mask admits Q2_K");
+        }
+        {
+            auto f = small_target();
+            f.tensor("blk.2.ffn_down_exps.weight").type_mask = type_bit(kQ4_K);
+            const auto m = validate_manifest(f.info(), multi_exp, "deepseek41");
+            bool found = false;
+            for (const auto& t : m.tensors)
+                if (t.name == "blk.2.ffn_down_exps.weight") found = (t.ggml_type == kQ4_K);
+            expect(found, "multi-type role mask admits Q4_K and records actual ggml_type");
+        }
+        expect_invalid([&] {
+            auto f = small_target();
+            f.tensor("blk.2.ffn_down_exps.weight").type_mask = type_bit(kQ6_K);
+            (void)validate_manifest(f.info(), multi_exp, "deepseek41");
+        }, "multi-type role mask rejects Q6_K", "has unexpected storage type 14");
+    }
 
     // The admitted model's own configuration: the full inventory and attention organisation.
     {
@@ -537,7 +629,8 @@ int main(int argc, char** argv) try {
         bool engram_shape = false;
         for (const auto& t : target)
             if (t.name == "blk.14.engram_embd.weight")
-                engram_shape = t.dimensions == std::vector<std::uint64_t>{264, 384016682} && t.ggml_type == 24 &&
+                engram_shape = t.dimensions == std::vector<std::uint64_t>{264, 384016682} && t.type_mask == type_bit(24) &&
+                               allows_type(t.type_mask, 24) &&
                                t.residency == strix::ResidencyPolicy::file_backed_candidate;
         expect(engram_shape, "real config: Engram table shape");
     }

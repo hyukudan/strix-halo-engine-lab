@@ -11,6 +11,7 @@
 #include "glm/spec/glm_spec_host.hpp"
 #include "glm/spec/glm_spec_merge.hpp"
 #include "serve/pair_verify_device.hpp"
+#include "strix/spec/selector/arm_selector.hpp"
 #include "strix/spec/selector/drafting.hpp"
 
 #include <bit>
@@ -1024,6 +1025,63 @@ void test_verify_reply() {
           "device verify mismatch never publishes control");
 }
 
+void test_paid_mtp_seed_policy() {
+    namespace ss = strix::spec;
+    const CostTable table = seeded_cost_table();
+    Calibration cal;
+    check(has_paid_mtp_seed(true, true, table, cal, 0.90F),
+          "paid_mtp_seed: gate-open seed.draft is preserved under adaptive policy");
+    check(!has_paid_mtp_seed(false, true, table, cal, 0.90F),
+          "paid_mtp_seed: empty seed allows plain arm");
+    check(has_paid_mtp_seed(true, false, table, cal, 0.10F),
+          "paid_mtp_seed: non-adaptive mode keeps any available seed.draft");
+    // Drive calibration below window_gate_open break-even (~0.2675 for seeded_cost_table).
+    for (int i = 0; i < 20; ++i) cal.observe(1U, 0.10F, false);
+    check(!has_paid_mtp_seed(true, true, table, cal, 0.10F),
+          "paid_mtp_seed: gate-closed seed permits plain arm without wasting verify");
+
+    // Simulate GreedyDecoder's ArmSelector wiring across 100 passes with a paid gate-open seed:
+    // "plain" must NEVER be probed or discard the already-paid seed.draft, while "lookup" still competes.
+    bool plain_available = false;
+    bool lookup_available = false;
+    ss::ArmSelector sel;
+    const auto mtp_arm = sel.add("mtp");
+    const auto plain_arm = sel.add("plain", 0.0, [&](std::uint64_t, std::uint32_t) { return plain_available; });
+    const auto lookup_arm = sel.add("lookup", 0.0, [&](std::uint64_t, std::uint32_t) { return lookup_available; });
+    const std::array<std::uint32_t, 1> one{1U};
+    const std::array<std::uint32_t, 2> two{1U, 2U};
+    const std::array<std::uint32_t, 4> four{1U, 2U, 3U, 4U};
+    Calibration fresh_cal;
+    for (unsigned step = 0; step < 64; ++step) {
+        const bool paid = has_paid_mtp_seed(true, true, table, fresh_cal, 0.85F);
+        plain_available = !paid;
+        lookup_available = false;
+        const auto arm = sel.begin_pass(100U + step, 8U);
+        check(arm == mtp_arm, "paid_mtp_seed: ArmSelector never probes plain while a paid gate-open seed is ready");
+        sel.end_pass(arm, two, static_cast<double>(table.verify_ms[2] + table.catchup_ms));
+    }
+    check(sel.stats(plain_arm).passes == 0U && sel.stats(plain_arm).probes == 0U,
+          "paid_mtp_seed: zero plain passes/probes wasted over 64 paid-seed cycles");
+    // When lookup becomes available on a copy span, lookup still competes and wins.
+    for (unsigned step = 64; step < 96; ++step) {
+        plain_available = !has_paid_mtp_seed(true, true, table, fresh_cal, 0.85F);
+        lookup_available = true;
+        const auto arm = sel.begin_pass(100U + step, 8U);
+        if (arm == lookup_arm) sel.end_pass(arm, four, static_cast<double>(table.verify_ms[4] + table.catchup_ms));
+        else sel.end_pass(arm, two, static_cast<double>(table.verify_ms[2] + table.catchup_ms));
+    }
+    check(sel.stats(lookup_arm).passes > 0U && sel.active() == lookup_arm,
+          "paid_mtp_seed: lookup arm still competes and wins on copy spans");
+    // When seed closes (e.g. disabled or gate-closed), plain becomes available, then yields immediately when paid seed returns.
+    lookup_available = false;
+    plain_available = !has_paid_mtp_seed(false, true, table, fresh_cal, 0.0F);
+    check(plain_available, "paid_mtp_seed: plain becomes available when no paid seed exists");
+    sel.end_pass(sel.begin_pass(200U, 8U), one, static_cast<double>(table.verify_ms[1] + table.catchup_ms));
+    plain_available = !has_paid_mtp_seed(true, true, table, fresh_cal, 0.85F);
+    check(sel.begin_pass(201U, 8U) == mtp_arm,
+          "paid_mtp_seed: mtp immediately resumes once a paid gate-open seed returns");
+}
+
 int main(int argc, char** argv) {
     const unsigned total = argc > 1 ? static_cast<unsigned>(std::stoul(argv[1])) : 2300;
     const std::uint64_t seed = argc > 2 ? std::stoull(argv[2]) : 7;
@@ -1034,6 +1092,7 @@ int main(int argc, char** argv) {
         test_verify_reply();
         test_adaptive();
         test_arbiter_replica();
+        test_paid_mtp_seed_policy();
         test_accept();
         test_accept_held();
         test_equivalence(total, seed);

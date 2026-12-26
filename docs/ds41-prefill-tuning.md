@@ -46,3 +46,17 @@ timings on the target device. Slab scratch is proportional to the selected rows
 times the context bound and attention lane count; increasing the slab is not a
 free increase in batching. Export/import and continuation gates must retain the
 same live attention state.
+
+### Resumable USB4 half sums
+
+Set `STRIX_DS41_PREFILL_OVERLAP_USB4=1` on both ranks before starting
+resumable row-split prefill. Default off. Each distributed task run votes
+the switch with its peer before the first unit; a mismatch fails the run. This experimental schedule applies
+to two-pass FP32 copy exchanges on USB4 outside baseline, grouped and
+streamed-expert runs. Staged and joint paths keep their existing schedules.
+Each common local expert unit posts at most one chunk before launching
+compute. Finish precedes the next scheduler boundary. A park drains both
+streams and retains the receive rows and cursor in the task. The sum unit
+transfers any tail and joins before the existing rank-ordered combine.
+Transport completion can still block. Native two-rank identity, cancellation,
+decode interleaving and timing checks remain pending.

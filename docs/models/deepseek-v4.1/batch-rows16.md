@@ -91,13 +91,12 @@ mixes row classes inside a site (17 = 16 + 1, 24 = 16 + 8, 40 = 16 + 16 + 8).
 A limit above sixteen is admitted at load, before any allocation. The constructor
 refuses it, with the reason, when:
 
-- **Sampling is reserved above 32 rows.** HTTP serving reserves the sampled head.
-  The control frame has a 32-bit mask and each rank allocates packed logits for
-  its configured step capacity. Explicit limits of 24 and 32 admit sampled rows.
-  One request still contributes at most eight rows. With eight live lanes,
-  a draft ceiling of eight lanes and sufficient depth, the scheduler can fit
-  two or three proposals per lane respectively. Actual depth depends on the
-  controller. Wider limits require loading without sampling.
+- **Sampling is reserved above 64 rows.** HTTP serving reserves the sampled head.
+  The control frame carries sampled rows in a 64-bit mask with chunked exchanges,
+  and each rank allocates packed logits for its configured step capacity. Explicit
+  limits up to 64 admit sampled rows. One request still contributes at most eight
+  rows; actual depth depends on the controller. Wider limits require loading
+  without sampling.
 - **The compact split route builder is off** (`STRIX_DS41_ROUTES_FAST=0` or
   `STRIX_MOE_BATCH_DECODE=0`) or does not take the rank's expert interval.
 - **The rank's residency exceeds its budget.** No memory size is compiled in. The

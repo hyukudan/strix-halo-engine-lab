@@ -17,6 +17,7 @@
 #include <vector>
 
 namespace strix {
+namespace spec { class ExactDistribution; }
 struct HipMtpResidentDraft;
 struct HipMtpReplayRow {
     HipMtpTargetHiddenTicket hidden;
@@ -192,6 +193,8 @@ public:
     // every draft step completes, its token is drawn from the draft distribution and
     // feeds the next step. sampled_drafts() holds the last chain's drafts in order.
     void set_draft_sampler(std::shared_ptr<TokenSampler>);
+    [[nodiscard]] TokenDraft block_draft(std::uint64_t position, std::uint32_t token,
+                                         const spec::ExactDistribution& law) const;
     [[nodiscard]] std::span<const TokenDraft> sampled_drafts() const noexcept;
     // Runner-up probability per draft of the last chain (zeros unless the head reduces runner-ups).
     [[nodiscard]] std::span<const float> draft_runner_up_probabilities() const noexcept;

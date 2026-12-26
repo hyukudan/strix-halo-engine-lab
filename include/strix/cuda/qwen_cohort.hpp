@@ -400,12 +400,14 @@ inline std::vector<StreamStep> step(Engine& p, std::vector<Stream>& streams, con
         c->host_us += std::chrono::duration<double, std::micro>(Clock::now() - h0).count();
     }
     for (std::uint32_t i = 0; i < n; ++i) chains += requests[i].depth > 0;
-    // drafts: batched by step across sessions (<= 8 chains per call), or one chain per session
+    // drafts: compact active chains into kWindowRows-sized batches (<= 8 chains per call), or one chain per session
     std::vector<qp::Draft> drafts(n);
     const auto mtp_begin = round_cost ? Clock::now() : Clock::time_point{};
-    if (round_cost && batch && chains > 1U) {
+    if (batch && chains > 1U) {
         std::vector<qp::DraftRequest> active;
         std::vector<std::uint32_t> lane_ids;
+        active.reserve(std::min<std::uint32_t>(chains, kWindowRows));
+        lane_ids.reserve(std::min<std::uint32_t>(chains, kWindowRows));
         const auto flush = [&] {
             if (active.empty()) return;
             const auto part = p.draft_cohort(active);
@@ -420,12 +422,6 @@ inline std::vector<StreamStep> step(Engine& p, std::vector<Stream>& streams, con
             if (active.size() == kWindowRows) flush();
         }
         flush();
-    } else if (batch && chains > 1) {
-        for (std::uint32_t first = 0; first < n; first += kWindowRows) {
-            const auto last = std::min<std::uint32_t>(n, first + kWindowRows);
-            const auto part = p.draft_cohort(std::vector<qp::DraftRequest>(requests.begin() + first, requests.begin() + last));
-            for (std::uint32_t i = first; i < last; ++i) drafts[i] = part[i - first];
-        }
     } else {
         for (std::uint32_t i = 0; i < n; ++i)
             if (requests[i].depth > 0) drafts[i] = p.draft(requests[i].session, requests[i].pending, requests[i].depth, o.min_p);

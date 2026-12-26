@@ -77,37 +77,48 @@ void test_decode_wire_bf16() {
     using F = strix::xport::ExchangeFormat;
     for (const char* tier : {"exact", "fast", "turbo"}) {
         const bool lossy = std::string_view(tier) != "exact";
+        const bool is_turbo = std::string_view(tier) == "turbo";
         EnvMap unset{{"STRIX_MM_PRODUCT_PROFILE", tier}};
-        // Unset: FAST and TURBO select the BF16 decode wire by default; EXACT keeps the FP32 join.
-        check(md::decode_wire_format(lookup(unset)) == (lossy ? F::bf16 : F::f32), "decode wire tier default");
+        // Unset: FAST selects BF16, TURBO selects i8b64; EXACT keeps the FP32 join.
+        check(md::decode_wire_format(lookup(unset)) == (is_turbo ? F::i8b64 : lossy ? F::bf16 : F::f32),
+              "decode wire tier default");
         const auto fp_default = md::profile_resolution(lookup(unset)).fingerprint();
         EnvMap off = unset;
         off["STRIX_MM_DECODE_WIRE_BF16"] = "0";
         check(md::decode_wire_format(lookup(off)) == F::f32, "decode wire OFF restores FP32");
         check(md::decode_wire(lookup(off)).identity.empty(), "decode wire OFF has no adapter identity");
         const auto fp = md::profile_resolution(lookup(off)).fingerprint();
-        check((fp_default == fp) == !lossy, "decode wire default identity: EXACT unchanged, FAST/TURBO bf16");
+        check((fp_default == fp) == !lossy, "decode wire default identity: EXACT unchanged, FAST/TURBO packed");
+        if (is_turbo) {
+            EnvMap i8_off = unset;
+            i8_off["STRIX_TP2_WIRE_INT8"] = "0";
+            check(md::decode_wire_format(lookup(i8_off)) == F::bf16, "STRIX_TP2_WIRE_INT8=0 drops turbo decode to bf16");
+        }
         EnvMap on = off;
         on["STRIX_MM_DECODE_WIRE_BF16"] = "1";
         bool rejected = false;
         try {
             check(md::decode_wire_format(lookup(on)) == F::bf16, "decode wire BF16 admitted");
             const auto wire = md::decode_wire(lookup(on));  // the shared pair adapter's resolution
-            check(wire.packed() && wire.identity == md::kDecodeWireIdentity && md::kDecodeWire.formats.size() == 1,
-                  "decode wire binds the shared adapter's bf16 row and identity");
+            check(wire.packed() && wire.identity == md::kDecodeWireIdentity && md::kDecodeWire.formats.size() == 2,
+                  "decode wire binds the shared adapter's bf16/i8b64 rows and identity");
             const auto implicit = md::decode_wire(lookup(unset));
-            check(implicit.packed() && implicit.identity == md::kDecodeWireIdentity &&
+            check(implicit.packed() &&
+                      implicit.identity == (is_turbo ? md::kDecodeWireInt8Identity : md::kDecodeWireIdentity) &&
                       implicit.reason.find("default") != std::string::npos,
-                  "decode wire profile default binds the same identity");
+                  "decode wire profile default binds the expected identity");
             const auto pr = md::profile_resolution(lookup(on));
             check(pr.fingerprint() != fp, "decode wire numerical identity");
-            check(pr.fingerprint() == fp_default, "decode wire explicit 1 equals the profile default");
+            if (!is_turbo) check(pr.fingerprint() == fp_default, "decode wire explicit 1 equals the FAST default");
             for (const EnvMap* arm : {&on, &unset}) {
                 md::Cli cli; cli.app = "rank";
                 const auto config = md::effective_config(cli, lookup(*arm));
-                check(config.find("decode.wire_format=bf16") != std::string::npos &&
-                      config.find("decode.wire_identity=minimax-decode-xjoin-bf16-rne-v1") != std::string::npos &&
-                      config.find("decode.wire_qualification=gate-v2-fast-pass") != std::string::npos,
+                const bool expect_i8 = is_turbo && arm == &unset;
+                check(config.find(expect_i8 ? "decode.wire_format=i8b64" : "decode.wire_format=bf16") != std::string::npos &&
+                      config.find(expect_i8 ? "decode.wire_identity=minimax-decode-xjoin-i8b64-maxabs-v1"
+                                            : "decode.wire_identity=minimax-decode-xjoin-bf16-rne-v1") != std::string::npos &&
+                      config.find(expect_i8 ? "decode.wire_qualification=turbo-default-int8"
+                                            : "decode.wire_qualification=gate-v2-fast-pass") != std::string::npos,
                       "decode wire config stamps format, identity and qualification");
             }
             md::check_peer(pr, [](const void* o, void* i, std::size_t n) { std::memcpy(i, o, n); });
@@ -126,9 +137,9 @@ void test_decode_wire_bf16() {
         } catch (const std::invalid_argument&) { rejected = true; }
         check(rejected == !lossy, "decode BF16 rejects EXACT only");
     }
-    {  // session-cache compatibility: with the bundle off, prefill identities collide; the decode wire separates them
+    {  // session-cache compatibility: with the bundle and prefill wire off, prefill identities collide; the decode wire separates them
         EnvMap exact{{md::kProductProfileEnv, "exact"}, {"STRIX_MM_FAST_PREFILL", "0"}};
-        EnvMap fast{{md::kProductProfileEnv, "fast"}, {"STRIX_MM_FAST_PREFILL", "0"}};
+        EnvMap fast{{md::kProductProfileEnv, "fast"}, {"STRIX_MM_FAST_PREFILL", "0"}, {"STRIX_TP2_EXCHANGE_FMT", "f32"}};
         EnvMap fast_off = fast;
         fast_off["STRIX_MM_DECODE_WIRE_BF16"] = "0";
         check(md::prefill_identity(lookup(exact)) == md::prefill_identity(lookup(fast)), "bundle-off prefill identities agree");
@@ -696,13 +707,21 @@ void test_single_slot_prefill() {
         const auto cfg = lines(md::effective_config(one, lookup(env)));
         const auto before = md::prefill_identity(lookup(env));
         const auto policy = md::prefill_policy(lookup(env));
-        check(cfg.count("serve.pfx_default=0") && cfg.count("serve.dspark_long=0") &&
-                  policy.exchange_fmt == strix::xport::ExchangeFormat::f32 && !policy.idx_wmma &&
-                  cfg.count(std::string("prefill.fast_profile=") + (std::string_view(tier) == "exact" ? "off" : "mm-fast-pf-v2")),
-              "one-slot prefill keeps communicator overlap and the tier's arithmetic");
+        const auto expected_fmt = std::string_view(tier) == "turbo" ? strix::xport::ExchangeFormat::i8b64
+                                  : std::string_view(tier) == "fast" ? strix::xport::ExchangeFormat::bf16
+                                                                     : strix::xport::ExchangeFormat::f32;
+        const bool expect_pfx = std::string_view(tier) != "exact";
+        check(cfg.count(expect_pfx ? "serve.pfx_default=1" : "serve.pfx_default=0") && cfg.count("serve.dspark_long=1") &&
+                  policy.exchange_fmt == expected_fmt && !policy.idx_wmma &&
+                  cfg.count(std::string("prefill.fast_profile=") + (expect_pfx ? "mm-fast-pf-v2" : "off")),
+              "one-slot prefill selects PFX for packed fast/turbo wires, keeps communicator overlap on exact, and enables long DSpark contexts");
         env["STRIX_MM_SERVE_PFX"] = "1";
         const auto module = lines(md::effective_config(one, lookup(env)));
-        check(module.count("serve.pfx_default=1") && module.count("serve.dspark_long=0"), "PFX opt-in alone");
+        check(module.count("serve.pfx_default=1") && module.count("serve.dspark_long=1"), "PFX opt-in keeps long DSpark contexts");
+        env["STRIX_MM_SERVE_DSPARK_LONG"] = "0";
+        const auto opted_out = lines(md::effective_config(one, lookup(env)));
+        check(opted_out.count("serve.dspark_long=0") && md::prefill_identity(lookup(env)) == before,
+              "STRIX_MM_SERVE_DSPARK_LONG=0 opts out and leaves the numerical profile intact");
         env["STRIX_MM_SERVE_DSPARK_LONG"] = "1";
         const auto streamed = lines(md::effective_config(one, lookup(env)));
         check(streamed.count("serve.dspark_long=1") && md::prefill_identity(lookup(env)) == before,
@@ -1441,13 +1460,15 @@ void test_fast_product_profile_bundle() {
         check(!md::fast_profile_selects_bundle(lookup(EnvMap{{pp, name}, {"STRIX_MM_FAST_PREFILL", "1"}})),
               "product bundle: a set switch needs no export");
     }
-    const EnvMap exported{{pp, "fast"}, {"STRIX_MM_FAST_PREFILL", "1"}};  // what print_or_apply leaves for --profile fast
+    const EnvMap exported{{pp, "fast"}, {"STRIX_MM_FAST_PREFILL", "1"}, {"STRIX_TP2_EXCHANGE_FMT", "f32"}};
+    const EnvMap fast_word{{pp, "fast"}, {"STRIX_MM_FAST_PREFILL", "1"}};
     const EnvMap switched{{"STRIX_MM_FAST_PREFILL", "1"}};
-    const auto p = md::prefill_policy(lookup(exported));
-    check(p.msa_flash == 1 && p.policies == "msa-flash-bf16-l40-v1" && p.router_wmma && p.router_wmma_layers == "40-59",
-          "product bundle: fast runs both qualified members");
+    const auto p = md::prefill_policy(lookup(fast_word));
+    check(p.msa_flash == 1 && p.policies == "msa-flash-bf16-l40-v1+tp2-xchg-bf16-rne-v1" && p.router_wmma &&
+              p.router_wmma_layers == "40-59" && p.exchange_fmt == strix::xport::ExchangeFormat::bf16,
+          "product bundle: fast runs both qualified members and bf16 wire default");
     check(md::prefill_identity(lookup(exported)) == md::prefill_identity(lookup(switched)),
-          "product bundle: same cache identity as the switch");
+          "product bundle: same cache identity as the switch when wire is f32");
     {   // The fingerprint names the profile; the governed rows carry both members, as for the switch.
         const auto r = md::profile_resolution(lookup(exported));
         check(r.find("msa_flash") != nullptr && r.find("msa_flash")->value == "1" && r.find("router_wmma") != nullptr &&
@@ -1510,8 +1531,16 @@ void test_tp2_exchange_format() {
 
     constexpr const char* fmt_key = "STRIX_TP2_EXCHANGE_FMT";
     const EnvMap turbo{{md::kProductProfileEnv, "turbo"}};
-    check(md::prefill_policy(lookup(turbo)).exchange_fmt == strix::xport::ExchangeFormat::f32, "TURBO keeps incumbent format");
-    auto previous = fp(turbo);
+    check(md::prefill_policy(lookup(turbo)).exchange_fmt == strix::xport::ExchangeFormat::i8b64,
+          "TURBO defaults to i8b64 prefill wire");
+    const EnvMap turbo_i8_off{{md::kProductProfileEnv, "turbo"}, {"STRIX_TP2_WIRE_INT8", "0"}};
+    check(md::prefill_policy(lookup(turbo_i8_off)).exchange_fmt == strix::xport::ExchangeFormat::bf16,
+          "STRIX_TP2_WIRE_INT8=0 drops TURBO prefill wire to bf16");
+    const EnvMap fast_def{{md::kProductProfileEnv, "fast"}};
+    check(md::prefill_policy(lookup(fast_def)).exchange_fmt == strix::xport::ExchangeFormat::bf16,
+          "FAST defaults to bf16 prefill wire");
+    auto previous = fp(EnvMap{{md::kProductProfileEnv, "turbo"}, {fmt_key, "f32"}});
+    const auto fp_turbo_f32 = previous;
     for (const std::string value : {"i8b64", "i6b64", "i4b64"}) {
         auto on = turbo;
         on[fmt_key] = value;
@@ -1521,7 +1550,7 @@ void test_tp2_exchange_format() {
         check(md::prefill_identity(lookup(on)).find("tp2_exchange_fmt=" + value) != std::string::npos,
               "block format enters cache identity");
         const auto hash = fp(on);
-        check(hash != fp(turbo) && hash != previous, "block format enters peer agreement");
+        check(hash != fp_turbo_f32 && hash != previous, "block format enters peer agreement");
         previous = hash;
         for (const EnvMap& bad : {EnvMap{{fmt_key, value}}, EnvMap{{fmt_key, value}, {md::kProductProfileEnv, "exact"}},
                                   EnvMap{{fmt_key, value}, {md::kProductProfileEnv, "fast"}},
@@ -1563,9 +1592,14 @@ void test_xport_format() {
         auto f32 = base;
         f32[own] = "f32";
         const auto p = md::prefill_policy(lookup(f32));
-        check(p.exchange_fmt == ExchangeFormat::f32 && md::prefill_identity(lookup(f32)) == md::prefill_identity(lookup(base)) &&
-                  fp(f32) == fp(base) && p.policies == md::prefill_policy(lookup(base)).policies,
-              "xport fmt: explicit f32 keeps the identity, the fingerprint and the policies");
+        check(p.exchange_fmt == ExchangeFormat::f32, "xport fmt: explicit f32 restores f32");
+        if (*profile == 0) {
+            check(md::prefill_identity(lookup(f32)) == md::prefill_identity(lookup(base)) &&
+                      fp(f32) == fp(base) && p.policies == md::prefill_policy(lookup(base)).policies,
+                  "xport fmt: explicit f32 keeps the standard identity, fingerprint and policies");
+        } else {
+            check(fp(f32) != fp(base), "xport fmt: explicit f32 differs from FAST/TURBO packed default");
+        }
     }
     struct Row {
         const char* value;
@@ -1582,8 +1616,8 @@ void test_xport_format() {
               std::string("xport fmt: same format and policy as the shared switch: ") + row.value);
         check(md::prefill_identity(lookup(mine)) == md::prefill_identity(lookup(theirs)),
               std::string("xport fmt: same cache identity as the shared switch: ") + row.value);
-        check(fp(mine) == fp(theirs) && fp(mine) != fp(EnvMap{{md::kProductProfileEnv, row.profile}}),
-              std::string("xport fmt: same fingerprint as the shared switch, not the default's: ") + row.value);
+        check(fp(mine) == fp(theirs) && fp(mine) != fp(EnvMap{{md::kProductProfileEnv, row.profile}, {shared, "f32"}}),
+              std::string("xport fmt: same fingerprint as the shared switch, not f32's: ") + row.value);
         check(std::string_view(md::prefill_wire_request(lookup(mine))) == row.value, "xport fmt: the one request");
         const auto cfg = md::effective_config(md::Cli{}, lookup(mine));
         check(cfg.find(std::string("prefill.tp2_exchange_fmt=") + row.value + " (explicit " + row.value) != std::string::npos &&
@@ -1824,6 +1858,129 @@ static void test_export_cli_words() {
     }
 }
 
+void test_direct_device_exchange() {
+    // Host-only default (direct_available=false): unset STRIX_MM_XFER stays active.
+    check(md::decode_exchange(lookup({})) == md::DecodeExchange::active,
+          "host-only default decode_exchange stays active");
+    check(md::decode_exchange(lookup({{"STRIX_MM_XFER", "off"}}), false) == md::DecodeExchange::off,
+          "host-only explicit STRIX_MM_XFER=off");
+    check(md::decode_exchange(lookup({{"STRIX_MM_XFER", "load"}}), false) == md::DecodeExchange::loaded,
+          "host-only explicit STRIX_MM_XFER=load");
+    // Direct DeviceExchange (usb4gpu) open: unset STRIX_MM_XFER defaults off so decode routes through DeviceExchange;
+    // STRIX_TP_CHANNEL=1 does not silently override it; explicit STRIX_MM_XFER=on|load|off overrides.
+    check(md::decode_exchange(lookup({}), true) == md::DecodeExchange::off,
+          "direct DeviceExchange defaults decode_exchange off");
+    check(md::decode_exchange(lookup({{"STRIX_TP_CHANNEL", "1"}}), true) == md::DecodeExchange::off,
+          "STRIX_TP_CHANNEL=1 does not override direct DeviceExchange");
+    check(md::decode_exchange(lookup({{"STRIX_MM_XFER", "on"}}), true) == md::DecodeExchange::active,
+          "direct DeviceExchange honors explicit STRIX_MM_XFER=on");
+    check(md::decode_exchange(lookup({{"STRIX_MM_XFER", "load"}}), true) == md::DecodeExchange::loaded,
+          "direct DeviceExchange honors explicit STRIX_MM_XFER=load");
+    check(md::decode_exchange(lookup({{"STRIX_MM_XFER", "off"}}), true) == md::DecodeExchange::off,
+          "direct DeviceExchange honors explicit STRIX_MM_XFER=off");
+
+    // Direct DeviceExchange x {fast, turbo}: profile-selected packed decode and prefill wires decline cleanly to f32
+    // with recorded declines, while explicit packed wire requests stay armed so the engine refuses them, and explicit
+    // exchanger opt-ins keep the packed wires.
+    using strix::xport::ExchangeFormat;
+    for (const char* tier : {"fast", "turbo"}) {
+        const std::string tag = std::string("direct ") + tier + ": ";
+        const auto expected_packed = std::string_view(tier) == "turbo" ? ExchangeFormat::i8b64 : ExchangeFormat::bf16;
+        const EnvMap base_map{{md::kProductProfileEnv, tier}};
+        const auto base_env = lookup(base_map);
+
+        // Control: host-only (direct_available=false) selects packed wires.
+        check(md::decode_wire(base_env, false).format == expected_packed, tag + "host-only selects packed decode wire");
+        check(md::prefill_policy(base_env, false).exchange_fmt == expected_packed, tag + "host-only selects packed prefill wire");
+
+        // Direct open with no env overrides: both profile-selected packed wires decline to f32 and record declines.
+        const auto dw = md::decode_wire(base_env, true);
+        check(dw.format == ExchangeFormat::f32 && dw.reason.find("direct") != std::string::npos,
+              tag + "decode_wire declines profile packed wire to f32");
+        check(md::prefill_wire_request(base_env, true) == nullptr,
+              tag + "prefill_wire_request declines profile packed wire under direct");
+        const auto pf = md::prefill_policy(base_env, true);
+        check(pf.exchange_fmt == ExchangeFormat::f32 && pf.exchange_fmt_reason.find("direct") != std::string::npos,
+              tag + "prefill_policy declines profile packed wire to f32");
+        const auto pr = md::profile_resolution(base_env, 0U, true);
+        bool saw_pf_decline = false, saw_dw_decline = false;
+        for (const auto& d : pr.declines()) {
+            if (d.lever == "tp2_exchange_fmt" && d.effective == "f32" && d.reason.find("direct") != std::string::npos)
+                saw_pf_decline = true;
+            if (d.lever == "decode_wire_bf16" && d.effective == "f32" && d.reason.find("direct") != std::string::npos)
+                saw_dw_decline = true;
+        }
+        check(saw_pf_decline, tag + "records tp2_exchange_fmt decline");
+        check(saw_dw_decline, tag + "records decode_wire_bf16 decline");
+        check(pr.find("decode_wire_bf16") != nullptr && pr.find("decode_wire_bf16")->value == "0",
+              tag + "profile_resolution sets decode_wire_bf16=0");
+        check(pr.find("tp2_exchange_fmt") != nullptr && pr.find("tp2_exchange_fmt")->value == "f32",
+              tag + "profile_resolution sets tp2_exchange_fmt=f32");
+
+        // Explicit exchanger opt-ins restore packed wires under direct.
+        const EnvMap opt_in_map{{md::kProductProfileEnv, tier}, {"STRIX_MM_XFER", "on"}, {"STRIX_MM_PFX", "on"}};
+        const auto opt_in = lookup(opt_in_map);
+        check(md::decode_wire(opt_in, true).format == expected_packed, tag + "STRIX_MM_XFER=on keeps packed decode wire");
+        check(md::prefill_policy(opt_in, true).exchange_fmt == expected_packed, tag + "STRIX_MM_PFX=on keeps packed prefill wire");
+        const EnvMap serve_opt_in_map{{md::kProductProfileEnv, tier}, {"STRIX_MM_SERVE_PFX", "1"}};
+        const auto serve_opt_in = lookup(serve_opt_in_map);
+        check(md::prefill_policy(serve_opt_in, true).exchange_fmt == expected_packed,
+              tag + "STRIX_MM_SERVE_PFX=1 keeps packed prefill wire");
+
+        // Explicit packed wire requests are NOT silently declined under direct (stay packed so Engine::agree_pair refuses).
+        const EnvMap exp_dw_map{{md::kProductProfileEnv, tier}, {"STRIX_MM_DECODE_WIRE_BF16", "1"}};
+        check(md::decode_wire(lookup(exp_dw_map), true).format == ExchangeFormat::bf16,
+              tag + "explicit STRIX_MM_DECODE_WIRE_BF16=1 stays armed under direct");
+        const EnvMap exp_pf_map{{md::kProductProfileEnv, tier}, {"STRIX_TP2_EXCHANGE_FMT", "bf16"}};
+        check(md::prefill_policy(lookup(exp_pf_map), true).exchange_fmt == ExchangeFormat::bf16,
+              tag + "explicit STRIX_TP2_EXCHANGE_FMT=bf16 stays armed under direct");
+        const EnvMap exp_own_map{{md::kProductProfileEnv, tier}, {"STRIX_MINIMAX_XPORT_FMT", "bf16"}};
+        check(md::prefill_policy(lookup(exp_own_map), true).exchange_fmt == ExchangeFormat::bf16,
+              tag + "explicit STRIX_MINIMAX_XPORT_FMT=bf16 stays armed under direct");
+        if (std::string_view(tier) == "turbo") {
+            const EnvMap exp_i8_map{{md::kProductProfileEnv, tier}, {"STRIX_TP2_WIRE_INT8", "1"}};
+            const auto exp_i8 = lookup(exp_i8_map);
+            check(md::decode_wire(exp_i8, true).format == ExchangeFormat::i8b64,
+                  tag + "explicit STRIX_TP2_WIRE_INT8=1 decode wire stays armed under direct");
+            check(md::prefill_policy(exp_i8, true).exchange_fmt == ExchangeFormat::i8b64,
+                  tag + "explicit STRIX_TP2_WIRE_INT8=1 prefill wire stays armed under direct");
+        }
+    }
+
+    // Runtime helper decline_direct_profile_wires() exports f32 / 0 for profile-selected wires and leaves explicit ones alone.
+    const char* const keys[] = {md::kProductProfileEnv, "STRIX_MM_DECODE_WIRE_BF16", "STRIX_TP2_EXCHANGE_FMT",
+                                "STRIX_MINIMAX_XPORT_FMT", "STRIX_TP2_WIRE_INT8", "STRIX_MM_BASELINE", "STRIX_BASELINE"};
+    std::map<std::string, std::string> saved;
+    for (const char* key : keys) {
+        if (const char* v = strix::envcfg::lookup_unrecorded(key)) saved[key] = v;
+        (void)::unsetenv(key);
+    }
+    const auto process = [](const char* key) { return strix::envcfg::lookup_unrecorded(key); };
+    for (const char* tier : {"fast", "turbo"}) {
+        (void)::unsetenv("STRIX_MM_DECODE_WIRE_BF16");
+        (void)::unsetenv("STRIX_TP2_EXCHANGE_FMT");
+        (void)::unsetenv("STRIX_TP2_WIRE_INT8");
+        (void)::setenv(md::kProductProfileEnv, tier, 1);
+        md::decline_direct_profile_wires(true, false, false);
+        check(md::decode_wire(process).format == ExchangeFormat::f32,
+              std::string("decline_direct_profile_wires ") + tier + " exports decode f32");
+        check(md::prefill_policy(process).exchange_fmt == ExchangeFormat::f32,
+              std::string("decline_direct_profile_wires ") + tier + " exports prefill f32");
+        // Explicit packed requests remain armed.
+        (void)::setenv("STRIX_MM_DECODE_WIRE_BF16", "1", 1);
+        (void)::setenv("STRIX_TP2_EXCHANGE_FMT", "bf16", 1);
+        md::decline_direct_profile_wires(true, false, false);
+        check(md::decode_wire(process).format == ExchangeFormat::bf16,
+              std::string("decline_direct_profile_wires ") + tier + " keeps explicit decode bf16");
+        check(md::prefill_policy(process).exchange_fmt == ExchangeFormat::bf16,
+              std::string("decline_direct_profile_wires ") + tier + " keeps explicit prefill bf16");
+    }
+    for (const char* key : keys) {
+        (void)::unsetenv(key);
+        if (const auto it = saved.find(key); it != saved.end()) (void)::setenv(key, it->second.c_str(), 1);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "usage: " << argv[0] << " minimax_production_receipt.txt\n";
@@ -1863,6 +2020,7 @@ int main(int argc, char** argv) {
         test_unbound_levers();
         test_w4a4_explicit_flash_layers();
         test_export_cli_words();
+        test_direct_device_exchange();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
         return 1;

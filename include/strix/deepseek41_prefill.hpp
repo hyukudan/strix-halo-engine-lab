@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/exec/layer_span_prefill.hpp"
 
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/weight/borrowed_shard.hpp"
@@ -39,7 +40,7 @@ class Communicator;
 }
 
 namespace strix::weight::hybrid_rot_lut { class Overlay; }
-namespace strix::ds41 { class EngramRowReader; }
+namespace strix::ds41 { class EngramRowReader; class LazyEngramRowReader; }
 namespace strix::ds41::hip_routed_rot_lut { class State; }
 namespace strix::ds41::k2 { class Experts; }
 namespace strix::hip_rot_lut { struct MatrixView; }
@@ -47,6 +48,9 @@ namespace strix::hip_rot_lut { struct MatrixView; }
 namespace strix::deepseek41 {
 
 struct PrefillOptions {
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    class HipTierSite* native = nullptr;
+#endif
     bool fp16_dense = false;          // non-exact, optional hipBLASLt backend
     bool prompt_q8_f16 = false;       // explicit FP16 WMMA on full Q8_0 projection views
     bool bf16_attention = false;      // non-exact, prefill only, independent of dense
@@ -169,6 +173,7 @@ struct PrefillOptions {
     std::map<std::string, const std::uint16_t*> shared_router_bf16;
     std::map<std::string, const std::uint8_t*> shared_engram_f8;
     std::shared_ptr<ds41::EngramRowReader> shared_engram_reader;
+    std::shared_ptr<ds41::LazyEngramRowReader> shared_engram_reader_lazy;
     // Same lifetime as shared_weights. Sizing can supply the layer mask without a device owner.
     std::vector<bool> hybrid_layers;
     // Keep the admitted pack with the mask. Reopening it would hash the whole pack again.
@@ -186,6 +191,7 @@ struct PrefillOptions {
     // prefill group policy (serve::PrefillGroupPolicy max_members / short_rows); the CLI never groups (one prompt).
     std::uint32_t group_members = 0;
     std::uint32_t group_rows = 64;
+    ::strix::exec::SpanPolicy layer_span{};
 };
 
 // Rows of the explicit prompt tile (core::prompt_projection::kMinRows, checked where both are visible): a prompt of at
@@ -274,6 +280,7 @@ struct PrefillResult {
     std::uint64_t null_nudged = 0;             // null_ulp_layer: stream elements enqueued for the one-ulp null by this run on this rank
     std::uint32_t w4a4_layers = 0;             // layers of this run on the W4A4 routed-expert body (STRIX_MOE_EXPERT_GEMM=w4a4)
     std::uint64_t w4a4_mask = 0;               // effective layer set, bit l = layer l, including policy and row exclusions
+    std::uint64_t w4a4_down_mask = 0;          // subset of w4a4_mask whose down projection fell back to A8 (:down)
     bool embed_dead_hash_checked = false, embed_image_router_checked = false; // verify_embed_extras evidence
     // Local sampled evidence only: every observed image residual stays bitwise unchanged,
     // and a text residual in the same run changes in at least one Engram layer.

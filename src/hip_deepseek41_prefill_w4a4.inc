@@ -16,9 +16,10 @@
 // A layer with no rows on this rank builds and encodes nothing.
 // A decline for memory releases everything; any other decline keeps the step tables and their layout (release,
 // keep_steps), so a short prompt does not cost the next long one its tables.
-// Two ranks (expert parallel, not expert TP): each rank holds experts [first, end) of the bank (192 of 384); its step table,
-// codes and passes cover those experts only (routed_iu4a4::enqueue_owned), and its slot rows feed PrefillMoe::half_from_slots,
-// the half sum of that rank's half in the half-sum order, so y = (shared + low) + high keeps its canonical form.
+// Two ranks: in expert parallel each rank holds experts [first, end) of the bank (192 of 384); in expert TP each rank holds
+// all 384 experts at half intermediate width (1152 rows, dup 420 B Q2_K down rows, STRIX_DS41_EXPERT_TP_LAYOUT=dup). Either
+// way its step table, codes and passes cover its held bank (routed_iu4a4::enqueue_owned), and its slot rows feed
+// PrefillMoe::half_from_slots in the canonical half-sum order, so y = (shared + low) + high keeps its canonical form.
 // A full code image is encoded once and shared by all pieces of a layer. Under
 // pressure, a split run lends the inactive residual to the first range and
 // keeps the rest in a smaller allocation if possible. With no room for that
@@ -39,7 +40,7 @@ namespace csr = ::strix::moe_core::grouped_iu4a4_csr;
 namespace wc = ::strix::ds41::w4a4_cache;
 namespace routed = ::strix::moe_core::routed_iu4a4;
 
-inline constexpr unsigned kExperts = 384U, kTopK = 6U, kHidden = 5120U, kInter = 2304U;
+inline constexpr unsigned kExperts = 384U, kTopK = 6U, kHidden = 5120U, kInter = 2304U, kTpInter = 1152U;
 using ::strix::ds41::w4a4_cache::kPolicy;
 
 using ::strix::ds41::w4a4_cache::policy_layer;
@@ -54,19 +55,21 @@ using ::strix::ds41::w4a4_cache::policy_layer;
     return kPolicy.gate_up.weight == ::strix::lowprec::a4::WeightRule::mse_clip ? "mse_clip" : "amax";
 }
 static_assert(csr::supported(kHidden, kInter), "DS41 routed geometry is a W4A4 shape");
+static_assert(csr::supported(5120U, 1152U), "DS41 expert-TP routed geometry is a W4A4 shape");
 using Sizes = routed::Sizes<kExperts, kTopK>;
-[[nodiscard]] constexpr std::size_t pass_bytes(unsigned rows) {
-    return Sizes::plan(rows) + Sizes::workspace(rows, kHidden, kInter);
+[[nodiscard]] constexpr std::size_t pass_bytes(unsigned rows, unsigned inter = kInter) {
+    return Sizes::plan(rows) + Sizes::workspace(rows, kHidden, inter);
 }
 
 // FAST / TURBO class and the explicit opt-in. nullptr: selected; else the decline reason (printed once per reason). Two
-// expert-parallel ranks are admitted (each runs its held experts into the half-sum combine); expert TP is not (each rank
-// holds half of every expert's intermediate rows, not the W4A4 shape).
+// expert-parallel ranks are admitted (each runs its held experts into the half-sum combine); expert TP is admitted with the
+// dup layout (whole Q2_K blocks, 420 B per down row, 1152 intermediate rows per rank).
 [[nodiscard]] inline const char* decline_reason(bool fast_moe, bool fast_i4_on, bool expert_tp) {
     if (::strix::moe_core::expert_gemm::override_from_env() != ::strix::moe_core::expert_gemm::Override::w4a4) return "";
     if (!fast_moe) return "needs the FAST MoE profile (ds41-moe-relaxed-v1)";
     if (fast_i4_on) return "the DS41 iu4 routed lever is on";
-    if (expert_tp) return "expert tensor parallel runs a half expert set";
+    if (expert_tp && ::strix::ds41::expert_tp::packed_from_env())
+        return "expert tensor parallel W4A4 needs the dup layout (STRIX_DS41_EXPERT_TP_LAYOUT=dup)";
     return nullptr;
 }
 [[nodiscard]] inline std::optional<::strix::ds41::w4a4_cache::A8Override> extra_a8() {
@@ -77,7 +80,8 @@ inline constexpr const char* kBadA8 = "invalid STRIX_DS41_W4A4_A8_LAYERS (expect
 // Per layer: nullptr = this layer runs on the shared body; "" = the policy keeps it at A8 (not a decline); else the reason.
 [[nodiscard]] inline const char* layer_reason(std::uint32_t layer, std::uint32_t top_k, std::uint32_t experts, std::uint32_t hidden,
                                               std::uint32_t inter) {
-    if (top_k != kTopK || experts != kExperts || hidden != kHidden || inter != kInter) return "geometry is not the DS41 routed shape";
+    if (top_k != kTopK || experts != kExperts || hidden != kHidden || (inter != kInter && inter != kTpInter))
+        return "geometry is not the DS41 routed shape";
     if (const char* why = ::strix::ds41::w4a4_cache::policy_reason()) return why;
     return policy_layer(layer) ? nullptr : "";
 }
@@ -110,8 +114,13 @@ public:
     };
     // The experts this rank holds, [first, end) of the bank of kExperts (world 1: the whole bank), and the layer count
     // (one status word per layer). Nothing is allocated here (allocate).
-    Routed(std::uint32_t first, std::uint32_t end, std::uint32_t layers) : owned_{first, end} {
-        if (!::strix::moe_core::expert_rows::admits(owned_, kExperts) || layers == 0U)
+    Routed(std::uint32_t first, std::uint32_t end, std::uint32_t layers, unsigned inter = kInter)
+        : owned_{first, end},
+          inter_(inter),
+          down_row_bytes_(ds41::block_bytes(ds41::WeightFormat::q2_k) *
+                          ((std::size_t{inter} + ds41::super_block_elements - 1U) / ds41::super_block_elements)) {
+        if (!::strix::moe_core::expert_rows::admits(owned_, kExperts) || layers == 0U ||
+            (inter_ != kInter && inter_ != kTpInter))
             throw std::invalid_argument("deepseek41 prefill: W4A4 owned expert range");
         layers_.resize(layers);
         built_.assign(layers, std::uint8_t{0});
@@ -120,6 +129,8 @@ public:
         cache_key_.assign(layers, Prepared{});
         unsettled_.assign(layers, std::uint8_t{0});
     }
+    [[nodiscard]] unsigned inter() const noexcept { return inter_; }
+    [[nodiscard]] std::size_t down_row_bytes() const noexcept { return down_row_bytes_; }
     ~Routed() {
         for (auto& e : events_)
             for (auto* x : e) (void)hipEventDestroy(x);
@@ -141,7 +152,7 @@ public:
     // A pressure-only image in the inactive residual. A whole expert's codes
     // are 256-aligned for these dimensions. Keep the same trailing slack.
     [[nodiscard]] unsigned stripe_width(std::size_t spare) const {
-        const auto bytes = csr::stream_layout(1U, kHidden, kInter, mask_ != down_a8_).bytes;
+        const auto bytes = csr::stream_layout(1U, kHidden, inter_, mask_ != down_a8_).bytes;
         return spare > 256U ? static_cast<unsigned>(std::min<std::size_t>((spare - 256U) / bytes, owned_.count())) : 0U;
     }
     [[nodiscard]] std::size_t missing_bytes(unsigned stripe = 0, bool keep_tail = false) const {
@@ -324,7 +335,7 @@ public:
             const auto layer = static_cast<std::uint32_t>(l);
             const bool full = mask[l] == wc::kRouteFull;
             const csr::hip::StoredExperts w = stored(tensor(layer, "gate"), tensor(layer, "up"), tensor(layer, "down"));
-            check(csr::hip::enqueue_stream_gguf_steps(w, owned_.count(), kHidden, kInter, full, weight_rule(::strix::lowprec::a4::Projection::gate_up),
+            check(csr::hip::enqueue_stream_gguf_steps(w, owned_.count(), kHidden, inter_, full, weight_rule(::strix::lowprec::a4::Projection::gate_up),
                                                       weight_rule(::strix::lowprec::a4::Projection::down),
                                                       layers_[wc::step_index(mask_, down_a8_, layer)].p, st),
                   "w4a4 step table at load");
@@ -355,14 +366,14 @@ public:
              unsigned rows, const std::int8_t* codes, const float* deltas, float limit, ds41::PrefillMoe& moe, hipStream_t st, std::span<float> spare = {}, bool full = true) {
         if (rows == 0U) return;
         if (window_ == 0U || !holds(layer)) throw std::logic_error("deepseek41 prefill: W4A4 pass before allocate");
-        if (rows > moe.chunk_rows() || moe.slot_workspace_bytes() < pass_bytes(window_))
+        if (rows > moe.chunk_rows() || moe.slot_workspace_bytes() < pass_bytes(window_, inter_))
             throw std::logic_error("deepseek41 prefill: W4A4 pass exceeds shared MoE storage");
         mc_ = window_;
         if (full != ((down_a8_ & (std::uint64_t{1} << layer)) == 0U))
             throw std::logic_error("deepseek41 prefill: W4A4 projection differs from admitted layout");
         const Prepared key{layer, gate, up, down, full};
         const auto index = std::min(wc::step_index(mask_, down_a8_, layer), tables_ - 1U);
-        const std::size_t unit = full ? kHidden : kInter;  // A8 down consumes packed SwiGLU rows
+        const std::size_t unit = full ? kHidden : inter_;  // A8 down consumes packed SwiGLU rows
         const bool resident = cache_[layer].n != 0U;
         auto* const plan = reinterpret_cast<unsigned*>(moe.slot_workspace());
         auto* const workspace = moe.slot_workspace() + Sizes::plan(window_);
@@ -393,10 +404,10 @@ public:
             const bool tail = keep_tail_ && part == 1U;
             const auto count = tail ? owned_.count() - first : std::min(width, owned_.count() - first);
             const routed::Owned owned{owned_.first + first, owned_.first + first + count};
-            auto* steps = layers_[index].p + csr::step_table_floats(first, kHidden, kInter, full);
+            auto* steps = layers_[index].p + csr::step_table_floats(first, kHidden, inter_, full);
             auto* bytes = tail ? scratch_.p : image_codes;
             if (!hit || (!keep_tail_ && i != 0U)) encode(key, first, count, steps, bytes, search, st);
-            const auto image = csr::stream_image(bytes, steps, count, kHidden, kInter, full);
+            const auto image = csr::stream_image(bytes, steps, count, kHidden, inter_, full);
             // A retained A8 slot buffer can be wider than this admission.
             for (std::size_t row = 0; row < rows; row += window_) {
                 const auto n = std::min(window_, rows - static_cast<unsigned>(row));
@@ -482,10 +493,10 @@ private:
         bool operator==(const Prepared&) const = default;
     };
     [[nodiscard]] std::size_t table_floats(bool full) const {
-        return csr::step_table_floats(owned_.count(), kHidden, kInter, full);
+        return csr::step_table_floats(owned_.count(), kHidden, inter_, full);
     }
-    [[nodiscard]] static std::size_t image_count(unsigned experts, bool full) {
-        return csr::stream_layout(experts, kHidden, kInter, full).bytes + 256U;
+    [[nodiscard]] std::size_t image_count(unsigned experts, bool full) const {
+        return csr::stream_layout(experts, kHidden, inter_, full).bytes + 256U;
     }
     [[nodiscard]] std::size_t scratch_count(unsigned stripe, bool keep_tail) const {
         if (stripe && !keep_tail) return 0U;
@@ -493,12 +504,16 @@ private:
     }
     static_assert(::strix::ds41::w4a4_cache::step_table_bytes(1U, kHidden, kInter) == csr::step_table_floats(1U, kHidden, kInter, true) * 4U,
                   "the admission's step-table bytes are the table's");
-    static csr::hip::StoredExperts stored(const std::uint8_t* gate, const std::uint8_t* up, const std::uint8_t* down) {
+    static_assert(::strix::ds41::w4a4_cache::step_table_bytes(1U, kHidden, kTpInter) == csr::step_table_floats(1U, kHidden, kTpInter, true) * 4U,
+                  "the expert-TP admission's step-table bytes are the table's");
+    static_assert(ds41::block_bytes(ds41::WeightFormat::q2_k) * ((kTpInter + ds41::super_block_elements - 1U) / ds41::super_block_elements) == 420U,
+                  "expert-TP dup down row stride is 5 Q2_K blocks (420 B)");
+    csr::hip::StoredExperts stored(const std::uint8_t* gate, const std::uint8_t* up, const std::uint8_t* down) const {
         const std::size_t gate_row = ds41::block_bytes(ds41::WeightFormat::iq2_xxs) * (kHidden / ds41::super_block_elements);
-        const std::size_t down_row = ds41::block_bytes(ds41::WeightFormat::q2_k) * (kInter / ds41::super_block_elements);
+        const std::size_t down_row = down_row_bytes_;
         csr::hip::StoredExperts w{};
-        w.gate = {gate, std::size_t{kInter} * gate_row, gate_row};
-        w.up = {up, std::size_t{kInter} * gate_row, gate_row};
+        w.gate = {gate, std::size_t{inter_} * gate_row, gate_row};
+        w.up = {up, std::size_t{inter_} * gate_row, gate_row};
         w.down = {down, std::size_t{kHidden} * down_row, down_row};
         w.gate_up_type = ::strix::hip_ggml::type_iq2_xxs;
         w.down_type = ::strix::hip_ggml::type_q2_k;
@@ -520,11 +535,11 @@ private:
         const auto& ev = events_[timed_++];
         check(hipEventRecord(ev[0], st), "w4a4 timing");
         if (search)
-            check(csr::hip::enqueue_stream_gguf_steps(w, count, kHidden, kInter, key.full, weight_rule(::strix::lowprec::a4::Projection::gate_up),
+            check(csr::hip::enqueue_stream_gguf_steps(w, count, kHidden, inter_, key.full, weight_rule(::strix::lowprec::a4::Projection::gate_up),
                                                       weight_rule(::strix::lowprec::a4::Projection::down), steps, st),
                   "w4a4 step table");
         check(hipEventRecord(ev[1], st), "w4a4 timing");
-        check(csr::hip::enqueue_stream_gguf(w, count, kHidden, kInter, key.full, steps, codes, st,
+        check(csr::hip::enqueue_stream_gguf(w, count, kHidden, inter_, key.full, steps, codes, st,
                                             weight_rule(::strix::lowprec::a4::Projection::gate_up),
                                             weight_rule(::strix::lowprec::a4::Projection::down)),
               "w4a4 stream codes");
@@ -534,6 +549,8 @@ private:
     bool keep_tail_ = false;
     const std::uint8_t* last_image_ = nullptr;
     routed::Owned owned_;
+    unsigned inter_ = kInter;
+    std::size_t down_row_bytes_ = 0U;
     std::vector<Dev<float>> layers_;
     Dev<std::uint8_t> scratch_;
     Dev<unsigned> status_;

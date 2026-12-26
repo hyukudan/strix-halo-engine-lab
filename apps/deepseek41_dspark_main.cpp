@@ -4,6 +4,7 @@
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "strix/levers.hpp"
 
+#include <optional>
 #include <cstdlib>
 
 #include <chrono>
@@ -23,6 +24,8 @@
 int main(int argc, char** argv) try {
     using namespace strix;
     std::string model, draft_file, prompt;
+    std::optional<bool> hybrid;
+    bool fast = false;
     std::uint32_t layers = 5, generate = 16, vocab_core = ds41::dspark::vocab;
     bool compare = false;
     for (int i = 1; i < argc; ++i) {
@@ -33,6 +36,14 @@ int main(int argc, char** argv) try {
         };
         if (a == "--layers") layers = static_cast<std::uint32_t>(std::stoul(next()));
         else if (a == "--prompt-ids") prompt = next();
+        else if (a == "--hybrid-proposer") hybrid = true;
+        else if (a == "--no-hybrid-proposer") hybrid = false;
+        else if (a == "--profile") {
+            const auto profile = next();
+            if (profile != "fast" && profile != "exact" && profile != "turbo")
+                throw std::invalid_argument("expected exact, fast or turbo");
+            fast = profile != "exact";
+        }
         else if (a == "--generate") generate = static_cast<std::uint32_t>(std::stoul(next()));
         else if (a == "--compare") compare = true;
         else if (a == "--vocab-core") vocab_core = static_cast<std::uint32_t>(std::stoul(next()));
@@ -74,7 +85,8 @@ int main(int argc, char** argv) try {
     deepseek41::HostForward forward(model, options);
     deepseek41::HostForwardTarget target(forward);
     ds41::dspark::SpeculativeStats stats;
-    const auto policy = ds41::dspark::window_policy_from_env();
+    auto policy = ds41::dspark::window_policy_from_env();
+    policy.hybrid_proposer = hybrid.value_or(fast);
     const auto tokens = ds41::dspark::generate_speculative(target, drafter, ids, generate, policy, &stats);
     print("dspark", tokens);
     std::printf("dspark: %u windows, %u of %u drafts accepted, %u target steps, accepted by depth", stats.windows, stats.accepted,

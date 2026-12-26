@@ -1,4 +1,6 @@
 #include "strix/session/prefix_cache.hpp"
+#include "strix/session/page_locked_host_pool.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/model_content_hash.hpp"
 #include "../core/byte_budget.hpp"
 
@@ -78,22 +80,61 @@ bool PrefixCache::can_admit_prompt(const Identity& id, std::uint64_t tokens, std
 
 bool PrefixCache::turns_enabled() const noexcept {
   return policy_.enabled && policy_.completed_turns && policy_.max_entries &&
-      policy_.max_bytes && policy_.max_bytes != UINT64_MAX && policy_.eviction == EvictionPolicy::lru;
+      policy_.max_bytes && policy_.max_bytes != UINT64_MAX &&
+      (policy_.eviction == EvictionPolicy::lru || policy_.eviction == EvictionPolicy::fair);
 }
 
+PrefixCacheAllocator make_page_locked_allocator(std::shared_ptr<PageLockedHostPool> pool) {
+  return [pool = std::move(pool)](std::uint64_t n) -> PrefixCacheBuffer {
+    if (n > SIZE_MAX) throw PrefixCacheAllocationFailure();
+    if (!pool || n == 0U) {
+      return PrefixCacheBuffer{
+          std::shared_ptr<std::byte>(new std::byte[static_cast<std::size_t>(n ? n : 1)],
+              std::default_delete<std::byte[]>()),
+          n};
+    }
+    try {
+      auto buf = pool->allocate(n);
+      if (!buf.data || buf.bytes < n) throw PrefixCacheAllocationFailure();
+      return PrefixCacheBuffer{std::move(buf.data), buf.bytes};
+    } catch (const std::bad_alloc&) {
+      throw PrefixCacheAllocationFailure();
+    }
+  };
+}
+namespace {
+PrefixCacheRetention default_cache_owner_retention() {
+  return strix::envcfg::strict_flag("STRIX_PREFIX_CACHE_FAIR_EVICT", false)
+      ? PrefixCacheRetention::fair
+      : PrefixCacheRetention::lru;
+}
+}
 std::shared_ptr<PrefixStateCache> make_cache_owner(std::uint64_t budget) {
+  return make_cache_owner(budget, nullptr);
+}
+std::shared_ptr<PrefixStateCache> make_cache_owner(std::uint64_t budget,
+    std::shared_ptr<PageLockedHostPool> pin_pool) {
+  return make_cache_owner(budget, std::move(pin_pool), default_cache_owner_retention());
+}
+std::shared_ptr<PrefixStateCache> make_cache_owner(std::uint64_t budget,
+    std::shared_ptr<PageLockedHostPool> pin_pool,
+    PrefixCacheRetention retention) {
   PrefixStateCachePolicy p;
   p.host_byte_budget = std::max<std::uint64_t>(1, budget);
-  p.retention = PrefixCacheRetention::lru;
-  return std::make_shared<PrefixStateCache>(p, [](std::uint64_t n) {
-    if (n > SIZE_MAX) throw PrefixCacheAllocationFailure();
-    return PrefixCacheBuffer{std::shared_ptr<std::byte>(new std::byte[static_cast<std::size_t>(n ? n : 1)],
-        std::default_delete<std::byte[]>()), n};
-  });
+  p.retention = retention;
+  return std::make_shared<PrefixStateCache>(p, make_page_locked_allocator(std::move(pin_pool)));
 }
 PrefixCache::PrefixCache(Policy policy, std::shared_ptr<PrefixStateCache> owner)
-    : policy_(policy), owner_(owner ? std::move(owner) : make_cache_owner(policy.max_bytes)), scope_(owner_->new_scope()) {}
-PrefixCache::~PrefixCache() { owner_->remove(scope_, [](const auto&) { return true; }); }
+    : policy_(policy),
+      owner_(owner ? std::move(owner)
+                   : (policy.eviction == EvictionPolicy::fair
+                          ? make_cache_owner(policy.max_bytes, nullptr, PrefixCacheRetention::fair)
+                          : make_cache_owner(policy.max_bytes))),
+      scope_(owner_->new_scope()) {}
+PrefixCache::~PrefixCache() {
+  owner_->set_scope_eviction_observer(scope_, {});
+  owner_->remove(scope_, [](const auto&) { return true; }, false, false);
+}
 PrefixEntryPolicy PrefixCache::retention(bool strict) const {
   return {scope_, policy_.max_bytes, policy_.max_entries, policy_.eviction == EvictionPolicy::fifo,
       !strict && !policy_.completed_turns && policy_.retain_one_oversize, policy_.pin_leases};
@@ -263,11 +304,51 @@ std::size_t PrefixCache::purge_prefixes(std::span<const std::uint32_t> prompt, c
   });
   return removed;
 }
+std::size_t PrefixCache::clear(bool notify) noexcept {
+  return owner_->remove(scope_, [](const auto&) { return true; }, false, notify);
+}
+void PrefixCache::set_eviction_observer(PrefixStateCache::ScopeEvictionObserver observer) {
+  owner_->set_scope_eviction_observer(scope_, std::move(observer));
+}
 bool PrefixCache::unpin(const std::string& keep) { return owner_->unpin(scope_, keep); }
 
 std::shared_ptr<const PrefixSnapshot> PrefixCache::lookup(
     std::span<const std::uint32_t> prompt, const Identity& identity, const PromptLeafKey* key) const {
   return find(prompt, identity, nullptr, key);
+}
+
+PrefixHit PrefixCache::find_longest_prefix(
+    std::span<const std::uint32_t> prompt, const Identity& identity,
+    bool allow_positional_truncation, const PromptLeafKey* key) const {
+  if (!policy_.enabled || !identity.known() || prompt.empty()) return {};
+  const std::uint64_t cap = policy_.leave_one_token ? prompt.size() - 1U : prompt.size();
+  if (!cap) return {};
+  std::uint64_t best_matched = 0, ordinal = 0;
+  bool best_exact = false;
+  auto best = owner_->query(scope_, [&](const PrefixCacheCheckpoint& c) -> std::uint64_t {
+    if (!c.snapshot) return 0;
+    const auto& snapshot = *c.snapshot;
+    if (!safe_checkpoint(snapshot) || snapshot.identity != identity || bool(snapshot.turn)) return 0;
+    if (key && !snapshot.leaf) return 0;
+    if (snapshot.leaf && (!key || snapshot.leaf->key != *key || snapshot.state.tokens.size() >= prompt.size()))
+      return 0;
+    const auto n = snapshot.state.tokens.size();
+    const auto lcp = prefix_length(snapshot.state.tokens, prompt);
+    const auto usable = std::min<std::uint64_t>(lcp, cap);
+    if (!usable) return 0;
+    const bool exact_match = (lcp == n && n <= cap);
+    if (!exact_match && (!allow_positional_truncation || !snapshot.positional_kv_truncatable || snapshot.leaf))
+      return 0;
+    if (usable > best_matched || (usable == best_matched && exact_match && !best_exact)) {
+      best_matched = usable;
+      best_exact = exact_match;
+      if (ordinal == UINT64_MAX) throw std::overflow_error("prefix selection exhausted");
+      return ++ordinal;
+    }
+    return 0;
+  });
+  if (!best) return {};
+  return {std::shared_ptr<const PrefixSnapshot>(best, best->snapshot.get()), best_matched, !best_exact};
 }
 
 namespace {
@@ -361,7 +442,7 @@ std::shared_ptr<const PrefixSnapshot> PrefixCache::find(
 
 NamedStateCache::NamedStateCache(std::uint64_t bytes, std::uint64_t entries, std::shared_ptr<PrefixStateCache> owner)
     : owner_(owner ? std::move(owner) : make_cache_owner(bytes)), policy_{owner_->new_scope(), bytes, entries, false, false} {}
-NamedStateCache::~NamedStateCache() { owner_->remove(policy_.scope, [](const auto&) { return true; }); }
+NamedStateCache::~NamedStateCache() { owner_->remove(policy_.scope, [](const auto&) { return true; }, false, false); }
 std::uint64_t NamedStateCache::bytes() const noexcept { return owner_->retained_charge(policy_.scope); }
 std::uint64_t NamedStateCache::evictions() const noexcept { return owner_->scope_evictions(policy_.scope); }
 const std::map<std::string, NamedStateCache::Entry>& NamedStateCache::entries() const noexcept {

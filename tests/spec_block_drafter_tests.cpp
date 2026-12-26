@@ -429,6 +429,27 @@ void tree_unit_tests() {
     BD_CHECK(u.depth == (std::vector<std::uint32_t>{0, 1, 1, 2, 3, 3}) && b.rows() == 6, "layout depths / rows");
 }
 
+void suffix_price_tests() {
+    sp::BlockConfig config;
+    config.suffix_tail.enabled = true;
+    config.max_block = 5;
+    config.arbiter.fixed_verify_ms.assign(config.arbiter.windows.back(), 2.0);
+    std::fill_n(config.arbiter.fixed_verify_ms.begin(), 4, 1.0);
+    sp::BlockDrafter drafter(config);
+    drafter.set_row_rule(sp::RowRule(strix::TokenSamplingPolicy{.temperature = 0.5F, .seed = 7}, 37U));
+    drafter.commit(std::vector<std::uint32_t>{11, 12, 13, 14, 99});
+    drafter.seed_chain_survival(std::vector<double>{1., 1., 1.}, 1000.);
+    for (double ms : {0., 10.}) {
+        sp::BlockDrafter::Plan plan;
+        plan.block.source = sp::Source::model;
+        plan.chain_depth = 3;
+        plan.chain_ids = {11, 12, 13};
+        plan.chain_wall_ms = ms;
+        const auto block = drafter.complete(std::move(plan), {});
+        BD_CHECK(block.suffix_tail == (ms > 0. ? 1U : 0U), "coupled suffix prices include draft time");
+    }
+}
+
 void terminal_window_tests() {
     World world;
     world.response = {100, 11, 42, 33, 44};
@@ -455,6 +476,7 @@ void terminal_window_tests() {
 
 int tree_tests() {
     terminal_window_tests();
+    suffix_price_tests();
     tree_unit_tests();
     {  // --all-on record of a requested pre-launch that no step ran (report_prelaunch_all_on)
 #if defined(_WIN32)

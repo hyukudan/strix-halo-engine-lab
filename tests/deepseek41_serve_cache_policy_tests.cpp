@@ -86,6 +86,12 @@ ds::ServeCachePolicy policy(std::initializer_list<std::string_view> args = {}, b
 }
 
 int main() try {
+    const auto ring = policy({"--prefix-ring-dir", "snapshots"});
+    expect(ring.prefix_block == 128 && ring.prefix_cache_mb == 512 && ring.prefix_dir == "snapshots", "ring defaults");
+    const auto disabled = policy({"--prefix-ring-mb", "0", "--prefix-ring-dir", "unused"});
+    expect(!disabled.prefix_cache_mb && disabled.prefix_dir.empty(), "zero disables both ring tiers");
+    const auto ring_custom = policy({"--prefix-ring-mb", "17"});
+    expect(ring_custom.prefix_block == 128 && ring_custom.prefix_cache_mb == 17, "custom ring budget");
     test_request_write_veto();
     test_prefill_snapshot_admission();
     const auto a = policy(), b = policy({"--cache-profile", "agent"});

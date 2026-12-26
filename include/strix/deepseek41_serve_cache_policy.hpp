@@ -26,8 +26,9 @@ struct ServeCachePolicy {
     // Non-empty turns every prefix tier off like --no-prefix-cache, whatever the flags; the caller prints the reason.
     std::string continuation_decline;
 
+    bool ring = false;
     static bool takes_value(std::string_view s) {
-        return s == "--prefix-cache-mb" || s == "--prefix-cache-ceiling-mb" || s == "--prefix-reserve-mb" || s == "--prefix-cache-disk-mb" ||
+        return s == "--prefix-ring-mb" || s == "--prefix-ring-dir" || s == "--prefix-cache-mb" || s == "--prefix-cache-ceiling-mb" || s == "--prefix-reserve-mb" || s == "--prefix-cache-disk-mb" ||
                s == "--prefix-block" || s == "--prefix-inrun-reach" || s == "--prefix-cache-dir" || s == "--cache-profile";
     }
     bool parse(std::string_view s, std::string_view value = {}) {
@@ -41,7 +42,8 @@ struct ServeCachePolicy {
         };
         constexpr auto max_mb = std::numeric_limits<std::uint64_t>::max() >> 20U;
         constexpr auto max_u32 = std::numeric_limits<std::uint32_t>::max();
-        if (s == "--prefix-cache-mb") {
+        if (s == "--prefix-ring-mb" || s == "--prefix-ring-dir") ring = true;
+        if (s == "--prefix-cache-mb" || s == "--prefix-ring-mb") {
             prefix_cache_mb = number(max_mb); set_cache_mb = true;
             if (prefix_cache_mb == 0U) no_cache = true;
         } else if (s == "--prefix-cache-ceiling-mb") prefix_ceiling_mb = number(max_mb);
@@ -49,7 +51,7 @@ struct ServeCachePolicy {
         else if (s == "--prefix-cache-disk-mb") prefix_disk_mb = number(max_mb), set_disk_mb = true;
         else if (s == "--prefix-block") prefix_block = static_cast<std::uint32_t>(number(max_u32));
         else if (s == "--prefix-inrun-reach") prefix_inrun_reach = static_cast<std::uint32_t>(number(max_u32)), set_reach = true;
-        else if (s == "--prefix-cache-dir") prefix_dir = value, set_dir = true;
+        else if (s == "--prefix-cache-dir" || s == "--prefix-ring-dir") prefix_dir = value, set_dir = true;
         else if (s == "--cache-profile") {
             if (value != "agent" && value != "off") throw std::invalid_argument("--cache-profile is agent or off");
             cache_profile = value;
@@ -65,6 +67,11 @@ struct ServeCachePolicy {
         return true;
     }
     void resolve(bool device, bool hetero, bool dspark, std::string_view env_dir = {}, std::string_view home = {}) {
+        // Use the existing rank-coordinated chain, lease and persistent directory.
+        if (ring) {
+            prefix_block = 128;
+            if (!set_cache_mb) prefix_cache_mb = 512;
+        }
         if (cache_profile == "agent" && device && !hetero && !no_cache) {
             if (!set_cache_mb) prefix_cache_mb = 512;
             if (prefix_cache_mb != 0U) {

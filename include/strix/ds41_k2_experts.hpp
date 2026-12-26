@@ -39,6 +39,7 @@ namespace strix::ds41::k2 {
 // Preserve the reference pass as the last allocation attempt. The caller
 // bounds the request by both prompt capacity and the MoE window.
 constexpr std::uint32_t smaller_pass(std::uint32_t rows) noexcept {
+    if (rows > 1024U) return 1024U;
     return rows > 512U ? 512U : rows > 256U ? 256U : rows > 128U ? 128U : rows > 64U ? 64U : 0U;
 }
 
@@ -181,11 +182,27 @@ private:
 // Announced identity of a configuration: the identity of the pack's K mix plus the TP form, e.g.
 // "ds41-expert-k2-v1:tp2", "ds41-expert-k21-v1:single". uniform_bits 0 = mixed.
 [[nodiscard]] std::string step_identity(std::uint32_t ranks, std::uint32_t uniform_bits = 2);
+// Identity of an expert-parallel rank's routed step (whole experts per rank, the per-expert bits of one node), e.g.
+// "ds41-expert-k21-v1:ep2".
+[[nodiscard]] std::string ep_step_identity(std::uint32_t ranks, std::uint32_t uniform_bits = 2);
 
 // Device bytes of the routed layers [first_layer, end_layer) of a pack on one node (the images plus their descriptor
-// tables, as hip_ds41_k2_experts.hpp Experts allocates them), from the pack headers only.
+// tables, as hip_ds41_k2_experts.hpp Experts allocates them), from the pack headers only; with an expert range, the bytes
+// of an expert-parallel rank holding the whole experts [expert_first, expert_first + expert_count) (count 0: to the last).
 [[nodiscard]] std::uint64_t planned_device_bytes(const std::filesystem::path& root, const Geometry& g, std::uint32_t first_layer,
-                                                 std::uint32_t end_layer);
+                                                 std::uint32_t end_layer, std::uint32_t expert_first = 0,
+                                                 std::uint32_t expert_count = 0);
+
+// The pack's fingerprint: ds41_trellis.hpp trellis_dir_fingerprint over the root and every layer directory below it.
+[[nodiscard]] std::string pack_fingerprint(const std::filesystem::path& root);
+// When the pack root declares its checkpoint source revision (source_revision.txt or SOURCE_REVISION), it must match the
+// base model's (general.source.revision of `gguf`, else the revision its file name names; ds41_checkpoint_revision.hpp
+// pack_matches_base_revision); throws std::invalid_argument otherwise. A root without that file is not checked.
+void require_source_revision(const std::filesystem::path& root, const std::filesystem::path& gguf);
+// The routed banks of a slim target (deepseek41_model.hpp SlimRoutedBinder): plans every layer [0, layers) of the pack
+// from its headers (throws on the first layer it cannot bind) and returns the receipt
+// "k2:<step_identity(1, K)>:<pack_fingerprint>", K the one K of every matrix, else 0 (mixed).
+[[nodiscard]] std::string slim_banks_receipt(const std::filesystem::path& root, const Geometry& g, std::uint32_t layers);
 
 // STRIX_DS41_K2_EXPERTS (lever decode_k2_experts) with STRIX_DS41_K2_PACK: the pack root, or empty when the lever is off.
 // Throws when the lever is on without an existing pack directory. Backend neutral: the HIP engines and the CUDA decode

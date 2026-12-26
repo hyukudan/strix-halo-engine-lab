@@ -31,6 +31,19 @@ strix::SerialSessionContext target() {
 
 int main() {
     {
+        const std::vector<std::uint32_t> ids{1,2,3,4,5,6,1,2,3,4};
+        strix::PromptLookupDraftBackend backend(strix::PromptLookupDraftConfig::hybrid(), ids);
+        auto session = target();
+        auto state = backend.make_state(session);
+        strix::begin_draft_proposal(state, session);
+        const auto copy = backend.propose_candidates(session, state, 2);
+        expect(copy == std::vector<std::uint32_t>({5,6}), "indexed lookup");
+        strix::finish_draft_proposal(state);
+        const std::vector<std::uint32_t> emitted{5,9};
+        backend.reconcile_after_target(state, session, emitted);
+        expect(backend.history().back() == 9, "indexed history keeps correction");
+    }
+    {
         const std::vector<std::uint32_t> history{
             1, 2, 3, 9, 1, 2, 3};
         strix::PromptLookupDraftBackend backend(

@@ -1,4 +1,5 @@
 #include "strix/ds41_prefill.hpp"
+#include "strix/ds41_fast_profile.hpp"
 #include "strix/ds41_engram_overlap.hpp"
 #include "strix/core/rot_lut325_launch.hpp"
 #include "strix/cuda/ds41_replay.hpp"
@@ -298,6 +299,26 @@ void test_moe_schedule() {
     static_assert(joint_wire_offer(true, false, true, true, true) == 1U);
     static_assert(joint_wire_offer(true, true, false, true, true) == 5U);
     static_assert(joint_wire_offer(true, true, true, false, true) == 5U);
+    // Bit 4 (i8b64) negotiates independently of BF16 and intersects cleanly with older peers.
+    constexpr auto i8_only = joint_wire_offer(true, true, false, true, false, true);
+    static_assert(i8_only == (strix::ds41::kJointWireSplit | strix::ds41::kJointWireFlex | strix::ds41::kJointWireInt8));
+    static_assert((i8_only & bf) == 5U);
+    static_assert(joint_wire_offer(true, true, false, true, true, true) == (i8_only | strix::ds41::kJointWireFullLead));
+    static_assert(joint_wire_offer(true, true, true, true, true, true) == (full | strix::ds41::kJointWireInt8));
+    static_assert(joint_wire_offer(true, false, false, true, false, true) == 1U);
+    static_assert(joint_wire_offer(true, true, false, false, false, true) == 5U);
+    // Env precedence: STRIX_DS41_WIRE_INT8 > STRIX_TP2_WIRE_INT8 > turbo default.
+    {
+        using strix::ds41::fast_profile::resolve_wire_int8;
+        expect(!resolve_wire_int8(nullptr, nullptr, false), "default off outside turbo");
+        expect(resolve_wire_int8(nullptr, nullptr, true), "default on in turbo");
+        expect(!resolve_wire_int8("0", nullptr, true), "STRIX_DS41_WIRE_INT8=0 overrides turbo");
+        expect(!resolve_wire_int8(nullptr, "0", true), "STRIX_TP2_WIRE_INT8=0 overrides turbo");
+        expect(resolve_wire_int8("1", nullptr, false), "STRIX_DS41_WIRE_INT8=1 enables outside turbo");
+        expect(resolve_wire_int8(nullptr, "1", false), "STRIX_TP2_WIRE_INT8=1 enables outside turbo");
+        expect(!resolve_wire_int8("0", "1", true), "DS41 knob beats TP2 knob (off)");
+        expect(resolve_wire_int8("1", "0", false), "DS41 knob beats TP2 knob (on)");
+    }
     using strix::ds41::joint_lead_rows;
     static_assert(joint_lead_rows(true, 2048, 2048, true, true, true) == 2048U);
     static_assert(joint_lead_rows(true, 1691, 1690, true, true, true) == 1690U);
@@ -397,6 +418,67 @@ void test_bounded_plan() {
     expect(rejected == 4U, "bounded plan rejects a bound that is not a positive multiple of the window, and no new row");
 }
 
+void test_fork_resume_cone() {
+    using namespace strix::ds41;
+    const SuffixReplayGeometry g; // 40 layers, first_decoder 20, window 128, draft 128 x 3
+
+    // (a) shared == resume (no gap): decoder layers match plan_suffix_replay, zero gap row-layers.
+    {
+        const auto cone = plan_fork_resume_cone(g, 4096, 4096, 8192);
+        const auto ref = plan_suffix_replay(g, 4096, 8192);
+        expect(cone.fork_gap_rows == 0U && cone.suffix_rows == 4096U &&
+               cone.encoder_gap_row_layers == 0U && cone.decoder_gap_row_layers == 0U &&
+               cone.full_gap_row_layers == 0U && !cone.decoder_crosses_shared,
+               "fork resume cone (a): no gap reports zero gap work");
+        bool same_dec = cone.layers.size() == ref.layers.size();
+        for (std::uint32_t l = g.first_decoder; same_dec && l < g.layers; ++l)
+            same_dec = cone.layers[l].out_begin == ref.layers[l].out_begin &&
+                       cone.layers[l].kv_begin == ref.layers[l].kv_begin;
+        expect(same_dec, "fork resume cone (a): decoder layers match plan_suffix_replay");
+    }
+
+    // (b) shared > resume with suffix >= decoder cone: encoder-only cone in the gap.
+    {
+        const auto cone = plan_fork_resume_cone(g, 20000, 0, 24000);
+        // sum_{m=0}^{19} 127 * m = 127 * 190 = 24,130 encoder gap row-layers.
+        expect(cone.fork_gap_rows == 20000U && cone.suffix_rows == 4000U &&
+               !cone.decoder_crosses_shared && cone.decoder_gap_row_layers == 0U &&
+               cone.encoder_gap_row_layers == 24130U &&
+               cone.encoder_output_begin == 20000U &&
+               cone.encoder_input_begin == 20000U - 19U * 127U &&
+               cone.full_gap_row_layers == 20000U * 40U,
+               "fork resume cone (b): 20K gap with long suffix needs exactly 24,130 encoder gap row-layers");
+    }
+
+    // (c) shared > resume with short suffix: decoder cone and encoder cone both cross shared_kv_end.
+    {
+        const auto cone = plan_fork_resume_cone(g, 20000, 0, 20100);
+        expect(cone.fork_gap_rows == 20000U && cone.suffix_rows == 100U &&
+               cone.decoder_crosses_shared && cone.decoder_gap_row_layers > 0U &&
+               cone.encoder_gap_row_layers > 24130U &&
+               cone.encoder_output_begin == cone.decoder_input_begin &&
+               cone.encoder_input_begin < cone.encoder_output_begin,
+               "fork resume cone (c): short suffix extends both decoder and encoder cones into the gap");
+    }
+
+    // (d) out-of-bounds / empty prompt edge cases.
+    {
+        const auto empty_work = plan_fork_resume_cone(g, 1024, 1024, 1024);
+        expect(empty_work.fork_gap_rows == 0U && empty_work.suffix_rows == 0U &&
+               empty_work.encoder_gap_row_layers == 0U && empty_work.decoder_gap_row_layers == 0U,
+               "fork resume cone (d): resume == shared == prompt_len is zero-work");
+        unsigned rejected = 0;
+        const auto check_bad = [&](std::uint64_t shared, std::uint64_t resume, std::uint64_t total) {
+            try { (void)plan_fork_resume_cone(g, shared, resume, total); }
+            catch (const std::invalid_argument&) { ++rejected; }
+        };
+        check_bad(0, 0, 0);        // empty prompt
+        check_bad(100, 101, 200);  // resume > shared
+        check_bad(201, 100, 200);  // shared > prompt_len
+        expect(rejected == 3U, "fork resume cone (d): rejects empty prompt and out-of-bounds indices");
+    }
+}
+
 int main() {
     {
         using Plan = strix::ds41::EngramOverlap;
@@ -433,6 +515,9 @@ int main() {
     }
     constexpr auto spare = 2064U * 4U * 5120U;
     constexpr auto offset = strix::ds41::prefill_slot_offset(spare, 2080, 1024, 6, 5120);
+    constexpr auto fp32 = strix::ds41::prefill_slot_offset(spare, 2080, 1024, 6, 5120, true);
+    static_assert(fp32 == 2080U * 5120U && fp32 + 1024U * 6U * 5120U <= spare);
+    static_assert(strix::ds41::prefill_slot_offset(spare, 2080, 1030, 6, 5120, true) == 0U);
     static_assert(offset * 4U >= 2080U * 5120U * 17U / 16U && offset + 1024U * 6U * 5120U <= spare);
     static_assert(strix::ds41::prefill_slot_offset(spare, 2080, 2048, 6, 5120) == 0U);
     constexpr auto external = strix::ds41::prefill_external_layout(256U, 6U, 5120U);
@@ -486,6 +571,7 @@ int main() {
     invalid([&] { validate_bounded_replay(256, true, 0, 40, 64, 0, true, false); });
     expect(rejected == 7U, "bounded replay rejects unsupported and contradictory configurations");
     test_passes();
+    test_fork_resume_cone();
     test_memory_admission();
     test_state_transfer_framing();
     if (failures) {

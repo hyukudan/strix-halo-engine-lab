@@ -1,5 +1,7 @@
+#include "strix/spec/verify/block_proposer.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/spec/mtp/resident_causal.hpp"
+#include "strix/spec/verify/chained_verify.hpp"
 #include "strix/spec/mtp/selector_exchange.hpp"
 #include "strix/spec/mtp/mtp_draft_projections.hpp"
 #include "strix/hip_check.hpp"
@@ -7,6 +9,7 @@
 #include "strix/model_content_hash.hpp"
 #include "strix/spec/mtp/hip_mtp_runtime.hpp"
 #include "strix/spec/mtp/hip_mtp_target_window.hpp"
+#include "strix/spec/mtp/mtp_frontier_ring.hpp"
 #include "hip_mtp_window_graph.hpp"
 #include "strix/spec/mtp/hip_mtp_head_spec.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
@@ -108,6 +111,18 @@ DraftCacheProfile configured_draft_cache_profile() {
     if(std::strcmp(v,"fast")==0)return DraftCacheProfile::fast;
     if(std::strcmp(v,"teacher")==0)return DraftCacheProfile::teacher;
     throw std::invalid_argument("MTP draft cache must be mixed, fast or teacher");
+}
+__global__ void mtp_resolve_frontier_kernel(spec::MtpFrontierRing* ring) {
+    if (blockIdx.x != 0U || threadIdx.x != 0U) return;
+    const std::uint64_t seq = ring->device_cursor;
+    ring->device_cursor = seq + 1U;
+    const auto idx = spec::mtp_frontier_ring_slot_index(seq);
+    // System-scope acquire orders host writes to coherent mapped UMA ring slots before payload reads.
+    const auto depth = __hip_atomic_load(
+        &ring->slots[idx].depth, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    spec::MtpFrontierRingSlot slot = ring->slots[idx];
+    slot.depth = depth;
+    spec::resolve_mtp_frontier_slot(slot, ring->active);
 }
 }
 struct HipMtpRuntime::Impl {
@@ -258,6 +273,7 @@ struct HipMtpRuntime::Impl {
     void failure() noexcept {
         if(owner->qsa_pool()) owner->qsa_pool()->cancel();
         if(batch_stream) {(void)hipStreamSynchronize(batch_stream);batch_stream=nullptr;}
+        frontier_ring.reset(owner ? static_cast<hipStream_t>(owner->stream()) : nullptr);
         broken=true;active=false;cache_only_active=false;checkpoint.first_cache_reusable=false;primed_rows=0;owner->fail();validation.reset();
         device_seed={};
     }
@@ -472,8 +488,8 @@ struct HipMtpRuntime::Impl {
         const spec::MtpDraftSchedule& schedule={}) {
         require(draft && checkpoint.live() && !active && !validation && candidates.empty() &&
             depth<=owner->budget().maximum_candidate_depth,"MTP draft chain requires a fresh bounded proposal");
-        require(lookup_prefix.empty() || (lookup_prefix.size()<depth && (!sampler || !sampler->coupled())),
-            "MTP lookup prefix needs a remaining head step under greedy or rejection sampling");
+        require(lookup_prefix.empty() || lookup_prefix.size()<depth,
+            "MTP lookup prefix needs a remaining head step");
         require(!confidence_depth.enabled() || (!sampler && depth<=confidence_depth.limit(depth)),
             "MTP confidence depth requires a bounded greedy head chain");
         sampled.clear();
@@ -542,22 +558,40 @@ struct HipMtpRuntime::Impl {
         } catch(...) {failure();throw;}
     }
     // Enqueues step k; false when the chain has no step left.
-    bool chain_launch_step(bool recording=false) {
+    bool chain_launch_step(bool recording=false, bool use_frontier_ring=false, bool use_device_frontier=false) {
         if(cs.stop || cs.k>=cs.requested) return false;
         try {
             void* stream=owner->stream();
             const auto* hidden=cs.hidden;
             const bool device_draft=cs.device_draft;
             const auto k=cs.k;
+            const bool ring_frontier=recording && use_frontier_ring && frontier_ring.device!=nullptr;
+            const bool device_frontier=recording && !ring_frontier && use_device_frontier && fixed_frontier_device!=nullptr;
             {
                 auto c=context(next_source+k);c.halt=step_halt();
+                if(ring_frontier) {
+                    require(k<spec::kMtpFrontierMaxPositions,
+                        "MTP frontier ring position index out of range");
+                    if(k==0U) {
+                        hipLaunchKernelGGL(mtp_resolve_frontier_kernel,dim3(1),dim3(1),0,
+                            static_cast<hipStream_t>(stream),frontier_ring.device);
+                        hip_check_message(hipGetLastError(),"MTP frontier ring resolve kernel launch failed");
+                    }
+                    c.device_position=&frontier_ring.device->active.positions[k];
+                } else if(device_frontier) {
+                    require(k<FixedChainFrontier::kMaxPositions,
+                        "MTP fixed-chain frontier position index out of range");
+                    c.device_position=&fixed_frontier_device->positions[k];
+                }
                 if(k && k<=cs.lookup_prefix.size()) launch_hip_mtp_embedding(c,cs.lookup_prefix[k-1U],stream);
                 else if(k) launch_hip_mtp_embedding_device(c,draft->device_token(k-1U),stream);
+                else if(ring_frontier) launch_hip_mtp_embedding_device(c,&frontier_ring.device->active.token0,stream);
                 else if(device_seed.packet) {
                     c.continuation=device_seed.continuation();
                     const std::uint32_t* token=nullptr;
                     launch_hip_mtp_embedding_rows({&c,1U},{&token,1U},{&checkpoint.pending,1U},stream);
                 } else if(device_seed.input) launch_hip_mtp_embedding_device(c,device_seed.input.get(),stream);
+                else if(device_frontier) launch_hip_mtp_embedding_device(c,&fixed_frontier_device->token0,stream);
                 else launch_hip_mtp_embedding(c,checkpoint.pending,stream);
                 auto input=fusion();input.halt=c.halt;
                 if(!forms.fusion) launch_hip_mtp_input_fusion(input,stream);
@@ -658,38 +692,187 @@ struct HipMtpRuntime::Impl {
             });
         } catch(...) {failure();throw;}
     }
+    struct FrontierRingOwner {
+        std::unique_ptr<spec::MtpFrontierRing,void(*)(spec::MtpFrontierRing*)> host{
+            nullptr,[](spec::MtpFrontierRing* p){ if(p) (void)hipHostFree(p); }};
+        std::unique_ptr<spec::MtpFrontierRing,void(*)(spec::MtpFrontierRing*)> device_alloc{
+            nullptr,[](spec::MtpFrontierRing* p){ if(p) (void)hipFree(p); }};
+        spec::MtpFrontierRing* device=nullptr;
+        std::array<hipEvent_t,spec::kMtpFrontierRingDepth> slot_done{};
+        std::array<bool,spec::kMtpFrontierRingDepth> slot_used{};
+        std::uint64_t host_cursor=0U;
+        std::uint64_t generation=0U;
+        bool uma=false;
+
+        ~FrontierRingOwner() {
+            for(std::size_t i=0;i<slot_done.size();++i) {
+                if(slot_used[i] && slot_done[i]) (void)hipEventSynchronize(slot_done[i]);
+                if(slot_done[i]) (void)hipEventDestroy(slot_done[i]);
+            }
+        }
+        void ensure(hipStream_t stream) {
+            if(device) return;
+            for(auto& ev:slot_done) {
+                if(!ev) hip_check_message(hipEventCreateWithFlags(&ev,hipEventDisableTiming),
+                    "MTP frontier ring retirement event failed");
+            }
+            int dev_id=0,integrated=0;
+            if(hipGetDevice(&dev_id)==hipSuccess &&
+               hipDeviceGetAttribute(&integrated,hipDeviceAttributeIntegrated,dev_id)==hipSuccess) {
+                uma=(integrated!=0);
+            } else {
+                (void)hipGetLastError();
+                uma=false;
+            }
+            if(uma) {
+                void* raw_host=nullptr;
+                hip_check_message(hipHostMalloc(&raw_host,sizeof(spec::MtpFrontierRing),
+                    hipHostMallocMapped|hipHostMallocCoherent),"MTP frontier ring UMA allocation failed");
+                std::memset(raw_host,0,sizeof(spec::MtpFrontierRing));
+                host.reset(static_cast<spec::MtpFrontierRing*>(raw_host));
+                void* raw_dev=nullptr;
+                hip_check_message(hipHostGetDevicePointer(&raw_dev,raw_host,0),
+                    "MTP frontier ring UMA device view failed");
+                device=static_cast<spec::MtpFrontierRing*>(raw_dev);
+            } else {
+                void* raw_host=nullptr;
+                hip_check_message(hipHostMalloc(&raw_host,sizeof(spec::MtpFrontierRing),hipHostMallocDefault),
+                    "MTP frontier ring staging allocation failed");
+                std::memset(raw_host,0,sizeof(spec::MtpFrontierRing));
+                host.reset(static_cast<spec::MtpFrontierRing*>(raw_host));
+                void* raw_dev=nullptr;
+                hip_check_message(hipMalloc(&raw_dev,sizeof(spec::MtpFrontierRing)),
+                    "MTP frontier ring device allocation failed");
+                device_alloc.reset(static_cast<spec::MtpFrontierRing*>(raw_dev));
+                hip_check_message(hipMemsetAsync(raw_dev,0,sizeof(spec::MtpFrontierRing),stream),
+                    "MTP frontier ring device clear failed");
+                device=device_alloc.get();
+            }
+            static std::atomic<std::uint64_t> next_gen{1U};
+            generation=next_gen.fetch_add(1U,std::memory_order_relaxed);
+        }
+        std::uint32_t stage(const spec::MtpFrontierRingSlot& slot,hipStream_t stream) {
+            const auto idx=spec::mtp_frontier_ring_slot_index(host_cursor);
+            if(slot_used[idx]) {
+                hip_check_message(hipEventSynchronize(slot_done[idx]),
+                    "MTP frontier ring slot retirement wait failed");
+            }
+            auto& dst=host->slots[idx];
+            dst.expected_pos0=slot.expected_pos0;
+            dst.device_token0=slot.device_token0;
+            dst.fallback_token0=slot.fallback_token0;
+            dst.continuation=slot.continuation;
+            __atomic_store_n(&dst.depth,slot.depth,__ATOMIC_RELEASE);
+            if(!uma) {
+                hip_check_message(hipMemcpyAsync(&device->slots[idx],&host->slots[idx],
+                    sizeof(spec::MtpFrontierRingSlot),hipMemcpyHostToDevice,stream),
+                    "MTP frontier ring slot upload failed");
+            }
+            return idx;
+        }
+        void commit_launch(std::uint32_t idx,hipStream_t stream) {
+            hip_check_message(hipEventRecord(slot_done[idx],stream),
+                "MTP frontier ring slot event record failed");
+            slot_used[idx]=true;
+            ++host_cursor;
+        }
+        void reset(hipStream_t stream) noexcept {
+            if(!device) return;
+            if(stream) (void)hipStreamSynchronize(stream);
+            else for(std::size_t i=0;i<slot_done.size();++i)
+                if(slot_used[i] && slot_done[i]) (void)hipEventSynchronize(slot_done[i]);
+            slot_used.fill(false);
+            host_cursor=0U;
+            if(host) host->device_cursor=0U;
+            if(!uma) (void)hipMemset(device,0,sizeof(std::uint64_t));
+        }
+    } frontier_ring;
+    struct FixedChainFrontier {
+        static constexpr std::size_t kMaxPositions = 16U;
+        std::uint64_t positions[kMaxPositions];
+        std::uint32_t token0;
+        std::uint32_t reserved;
+    };
+    std::unique_ptr<FixedChainFrontier,void(*)(FixedChainFrontier*)> fixed_frontier_host{
+        nullptr,[](FixedChainFrontier* p){ if(p) (void)hipHostFree(p); }};
+    const FixedChainFrontier* fixed_frontier_device=nullptr;
+    std::uint64_t fixed_frontier_generation=0U;
     HipMtpWindowGraph fixed_graph;
+    void ensure_fixed_frontier() {
+        if(fixed_frontier_host) return;
+        void* host=nullptr;
+        hip_check_message(hipHostMalloc(&host,sizeof(FixedChainFrontier),hipHostMallocMapped|hipHostMallocCoherent),
+            "MTP fixed-chain frontier allocation failed");
+        fixed_frontier_host.reset(static_cast<FixedChainFrontier*>(host));
+        *fixed_frontier_host={};
+        void* dev=nullptr;
+        hip_check_message(hipHostGetDevicePointer(&dev,host,0),"MTP fixed-chain frontier device view failed");
+        fixed_frontier_device=static_cast<const FixedChainFrontier*>(dev);
+        static std::atomic<std::uint64_t> next_gen{1U};
+        fixed_frontier_generation=next_gen.fetch_add(1U,std::memory_order_relaxed);
+    }
     void enqueue_resident_fixed_chain() {
         require(active && cs.policy.fixed() && !batch_stream && cs.k==0U,
             "MTP fixed-chain graph requires an unlaunched resident draft");
-        const auto work=[&](bool recording) {
-            while(chain_launch_step(recording) && chain_after_step()) {}
+        const auto work=[&](bool recording, bool ring_frontier, bool device_frontier) {
+            while(chain_launch_step(recording, ring_frontier, device_frontier) && chain_after_step()) {}
         };
         // A paired selector owns a separate four-phase replay. Its exchange
         // is submitted from the host once per actual proposal, never nested.
         if(!spec::mtp_window_graph_enabled() || owner->qsa_pool() || draft->paired_selector()) {
-            work(false);
+            work(false, false, false);
             return;
         }
         const auto view=owner->view(HipMtpBuffer::wide_current);
-        // The chain launchers bake context(next_source + k) positions: host scalars.
+        const auto stream=static_cast<hipStream_t>(owner->stream());
+        const bool use_frontier_ring=spec::mtp_frontier_ring_enabled() && cs.lookup_prefix.empty() &&
+            cs.depth>0U && cs.depth<=spec::kMtpFrontierMaxPositions;
+        const bool use_device_frontier=!use_frontier_ring && !device_seed.packet && cs.lookup_prefix.empty() &&
+            cs.depth<=FixedChainFrontier::kMaxPositions;
+        if(use_frontier_ring) {
+            frontier_ring.ensure(stream);
+        } else if(use_device_frontier) {
+            ensure_fixed_frontier();
+            for(std::uint32_t k=0;k<cs.depth;++k) fixed_frontier_host->positions[k]=next_source+k;
+            fixed_frontier_host->token0=checkpoint.pending;
+            std::atomic_thread_fence(std::memory_order_release);
+        }
         const spec::MtpWindowGraphKey key{cs.depth,draft->stats().rows,owner->context_capacity(),
             owner->physical_identity(),owner->plan().plan_identity,view.allocation_generation,
             {view.address,reinterpret_cast<std::uintptr_t>(draft->device_token(0)),
+                use_frontier_ring?reinterpret_cast<std::uintptr_t>(&frontier_ring.device->active.token0):
                 device_seed.packet?reinterpret_cast<std::uintptr_t>(device_seed.packet.get()):
-                    reinterpret_cast<std::uintptr_t>(device_seed.input.get())},
-            spec::MtpWindowFrontierSource::host_scalars,0U,0U};
+                device_seed.input?reinterpret_cast<std::uintptr_t>(device_seed.input.get()):
+                use_device_frontier?reinterpret_cast<std::uintptr_t>(&fixed_frontier_device->token0):0U},
+            use_frontier_ring?spec::MtpWindowFrontierSource::continuation_packet:
+            use_device_frontier?spec::MtpWindowFrontierSource::device_frontier:
+                spec::MtpWindowFrontierSource::host_scalars,
+            use_frontier_ring?reinterpret_cast<std::uintptr_t>(frontier_ring.device):
+            use_device_frontier?reinterpret_cast<std::uintptr_t>(fixed_frontier_device):0U,
+            use_frontier_ring?frontier_ring.generation:
+            use_device_frontier?fixed_frontier_generation:0U};
         const spec::MtpWindowFrontier frontier{next_source,device_seed.input?0U:checkpoint.pending,
             device_seed.expected.epoch};
-        const auto stream=static_cast<hipStream_t>(owner->stream());
+        const auto launch_graph=[&] {
+            if(use_frontier_ring) {
+                const auto slot=spec::make_mtp_frontier_ring_slot(next_source,checkpoint.pending,cs.depth,
+                    device_seed.packet?device_seed.continuation():spec::MtpContinuationRead{},
+                    device_seed.packet?nullptr:device_seed.input.get());
+                const auto idx=frontier_ring.stage(slot,stream);
+                fixed_graph.launch(stream);
+                frontier_ring.commit_launch(idx,stream);
+            } else {
+                fixed_graph.launch(stream);
+            }
+        };
         switch(fixed_graph.action(key,frontier)) {
         case spec::MtpWindowGraphAction::replay:
-            fixed_graph.launch(stream);
+            launch_graph();
             cs.k=cs.depth;
             return;
         case spec::MtpWindowGraphAction::capture:
-            if(fixed_graph.record(key,frontier,stream,[&]{work(true);})) {
-                fixed_graph.launch(stream);
+            if(fixed_graph.record(key,frontier,stream,[&]{work(true, use_frontier_ring, use_device_frontier);})) {
+                launch_graph();
                 return;
             }
             cs.k=0U;
@@ -697,7 +880,7 @@ struct HipMtpRuntime::Impl {
         case spec::MtpWindowGraphAction::eager:
             break;
         }
-        work(false);
+        work(false, false, false);
     }
 
     std::shared_ptr<std::uint32_t> joined_status;
@@ -1641,6 +1824,18 @@ void HipMtpRuntime::set_draft_sampler(std::shared_ptr<TokenSampler> sampler) {
         "uniform generation cache profiles currently require greedy drafts");
     p.sampler=std::move(sampler);
 }
+TokenDraft HipMtpRuntime::block_draft(std::uint64_t position,std::uint32_t token,
+                                     const spec::ExactDistribution& law) const {
+    require(law.mass(token) && law.support().size()<=16U,"invalid bounded block draft");
+    std::vector<std::uint32_t> ids;
+    std::vector<double> probabilities;
+    for(const auto [id,mass]:law.support()) {
+        require(id<resources().model().vocab_size,"block support outside vocabulary");
+        ids.push_back(id);
+        probabilities.push_back(static_cast<double>(mass)/spec::ExactDistribution::denominator);
+    }
+    return {position,token,make_token_distribution_from_probabilities(ids,probabilities),{}};
+}
 std::span<const TokenDraft> HipMtpRuntime::sampled_drafts() const noexcept {return impl_->sampled;}
 std::span<const float> HipMtpRuntime::draft_runner_up_probabilities() const noexcept {return impl_->runner_ups;}
 void HipMtpRuntime::dispatch_mtp_step(const MtpForwardStepContext& call) {
@@ -1697,7 +1892,9 @@ void HipMtpRuntime::settle_deferred() {
 }
 std::array<std::uint64_t,3> HipMtpRuntime::deferred_completion_counts() const noexcept {return impl_->owner->deferred_counts();}
 void HipMtpRuntime::set_reconciliation_rows(std::span<const HipMtpReplayRow> rows,const HipMtpTargetHiddenTicket& final_target) {
-    auto& p=*impl_;require(p.checkpoint.live() && !p.active && rows.size()<=p.owner->budget().maximum_candidate_depth+1U,
+    auto& p=*impl_;
+    const auto max_reconcile=std::max<std::size_t>(p.owner->budget().maximum_candidate_depth+1U,spec::kSpecMaxVerifyRows);
+    require(p.checkpoint.live() && !p.active && rows.size()<=max_reconcile,
         "MTP reconciliation requires its bounded completed proposal");p.validate_ticket(final_target);
     require(final_target.same_producer(*p.checkpoint.anchor) &&
         final_target.source_position()+1U==final_target.committed_session().next_position &&
@@ -1720,9 +1917,10 @@ void HipMtpRuntime::reconcile_after_target(const QualifiedMtpDraftPlan& plan,con
     validate_mtp_draft_proposal_phase(binding,proposal,target,DraftProposalStatePhase::reconciliation_required);
     validate_mtp_draft_runtime_binding(p.owner->manifest(),p.owner->runtime_binding(),binding);
     validate_mtp_draft_state_memory_binding(plan_mtp_draft_state_memory(plan.base.proposal_identity,plan.base.state),state);
+    const auto max_reconcile=std::max<std::size_t>(p.owner->budget().maximum_candidate_depth+1U,spec::kSpecMaxVerifyRows);
     require(p.checkpoint.live() && !p.active && p.checkpoint.final_target && same_session(target,p.checkpoint.final_target->committed_session()) &&
         state.device_base==p.owner->state_memory().device_base && state.allocation_generation==p.owner->state_memory().allocation_generation &&
-        emitted.size()<=p.owner->budget().maximum_candidate_depth+1U,"MTP reconciliation requires actual committed target rows and owner state");
+        emitted.size()<=max_reconcile,"MTP reconciliation requires actual committed target rows and owner state");
     // Output tokens do not attest draft-cache correctness; real committed
     // tickets and complete teacher-pair coverage above are the authority.
     host_phase_mark("9a reconcile validation");

@@ -43,6 +43,9 @@ struct EncoderConfig {  // filled by the adapter from the checkpoint metadata
     std::vector<unsigned> deepstack_taps;  // 0-based block indices; the hidden state after each is exported
     bool embed_norm = false;  // a norm of the embedded rows (patch embedding + position addend) before block 0
     bool final_norm = false;
+    // Per-layer attention scope (empty = every layer uses PatchGrid::tile_end). When non-empty (size == layers),
+    // true attends across all rows regardless of tile_end; false attends within each tile in tile_end.
+    std::vector<bool> full_attention_layers;
 
     unsigned head_dim() const { return heads ? width / heads : 0U; }
     unsigned patch_dim() const { return channels * temporal * patch * patch; }
@@ -278,6 +281,11 @@ struct EncoderOptions {
     // reads it): no device projector chain runs for such a family, so effective_arithmetic() leaves both projector
     // suffixes out whatever the projector switches say.
     bool host_projector = false;
+    // Maximum query rows dispatched per HIP dense attention launch (0 = single dispatch). Rounded down to a
+    // 128-row work-group multiple (>= 128) when slicing, so every BidirPolicy/StoragePolicy block aligns
+    // identically to an unsliced launch (bit-exact; does not affect effective_arithmetic). Tiles with
+    // <= attn_query_slice_rows rows remain a single identical dispatch.
+    unsigned attn_query_slice_rows = 4096U;
 };
 // Device bytes of one tower, exact for the runner: what a family reports to its memory budget before admission.
 struct EncoderPlan {

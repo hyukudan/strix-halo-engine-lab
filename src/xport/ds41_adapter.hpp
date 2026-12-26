@@ -101,9 +101,34 @@ void ds41_exchange_half_sum(Communicator& half_communicator, StreamType half_str
         half_backend{half_communicator, half_runtime};
     const auto half_ticket = half_backend.post(
         half_tag, {own_payload, other_payload, AddressSpace::device}, half_bytes, {false, false});
-    overlap_work();
+    try {
+        overlap_work();
+    } catch (...) {
+        // Drain the posted exchange, but never let its failure replace the overlap's exception.
+        try {
+            finish_half_sum(half_backend, half_ticket, half_stream, [](const auto&) {});
+        } catch (...) {
+        }
+        throw;
+    }
     finish_half_sum(half_backend, half_ticket, half_stream, [](const auto&) {});
 }
+template<class Communicator>
+inline void ds41_set_next_direct_hint(Communicator& communicator, std::size_t next_hint_bytes) noexcept {
+    if constexpr (requires { communicator.set_next_direct_hint(next_hint_bytes); }) {
+        communicator.set_next_direct_hint(next_hint_bytes);
+    }
+}
+
+template<class Communicator, class StreamType, class TagType, class Overlap>
+void ds41_exchange_half_sum_hinted(Communicator& half_communicator, StreamType half_stream,
+                                   void* own_payload, void* other_payload, std::size_t half_bytes,
+                                   const TagType& half_tag, std::size_t next_hint_bytes, Overlap overlap_work) {
+    ds41_set_next_direct_hint(half_communicator, next_hint_bytes);
+    ds41_exchange_half_sum(half_communicator, half_stream, own_payload, other_payload,
+                           half_bytes, half_tag, overlap_work);
+}
+
 // Raw-slot exchanges retain the caller's route and opaque byte/slot ordering.
 // A separate lease supports split-shared producers/consumers in different ops.
 template<class Communicator, class StreamType, class TagType>

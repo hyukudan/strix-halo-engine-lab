@@ -7,7 +7,9 @@
 #include "../../core/row_copy_device.hpp"
 #include "../../core/pointwise.hpp"
 #include "strix/qwen35/iu4_draft_head.hpp"
+#include "strix/session/embed_rows.hpp"
 #include "strix/spec/draft/draft_rows.hpp"
+#include "strix/spec/mtp/mtp_logits.hpp"
 
 namespace strix::qwen35 {
 
@@ -35,7 +37,39 @@ void HipEngine::Impl::forward_slots(std::span<const session::SlotRows> groups, s
     const auto packed = std::span<const SlotGroup>(book.plan(groups, limit));
     const unsigned rows = book.planned_rows();
     if (rows != tokens.size()) throw std::invalid_argument("packed Qwen groups do not cover the tokens");
-    core::validate_token_ids(tokens.data(), rows, cfg.vocab);
+    const SlotImage* img = nullptr;
+    for (const auto& group : packed) {
+        const auto& candidate = slots[group.slot].image;
+        if (candidate && group.pos0 < candidate->override_until) {
+            if (packed.size() != 1U)
+                throw std::logic_error("packed Qwen: image prefix rows must execute alone");
+            img = candidate.get();
+        }
+    }
+    std::vector<std::uint32_t> resolved_tokens;
+    std::span<const std::uint32_t> run_tokens = tokens;
+    if (img != nullptr) {
+        resolved_tokens.assign(tokens.begin(), tokens.end());
+        const unsigned base = packed.front().pos0;
+        for (const auto& s : img->spans) {
+            const std::uint64_t lo = std::max<std::uint64_t>(s.first, base);
+            const std::uint64_t hi = std::min<std::uint64_t>(s.first + s.count, std::uint64_t(base) + rows);
+            for (std::uint64_t p = lo; p < hi; ++p) {
+                auto& id = resolved_tokens[static_cast<std::size_t>(p - base)];
+                if (session::is_embed_id(id)) id = img->token;
+                else if (id != img->token)
+                    throw std::invalid_argument("packed Qwen: image span token disagrees with image binding");
+            }
+        }
+        run_tokens = resolved_tokens;
+    }
+    core::validate_token_ids(run_tokens.data(), rows, cfg.vocab);
+    struct ActiveImageScope {
+        const SlotImage*& slot;
+        const SlotImage* prev;
+        ActiveImageScope(const SlotImage*& s, const SlotImage* next) : slot(s), prev(s) { slot = next; }
+        ~ActiveImageScope() { slot = prev; }
+    } img_scope(active_image, img);
     clear_staged();
     // STRIX_Q35_GDN_ROLLBACK=replay|tape: a packed window that stages slots keeps its prepared operands and coded
     // convolution samples in the round banks, so commit_slots publishes a partial prefix with one shared launch.
@@ -43,7 +77,7 @@ void HipEngine::Impl::forward_slots(std::span<const session::SlotRows> groups, s
     score_rows = 0;
     score_prompt_count = 0;
     if (lone) {
-        prefill_slot(packed.front(), tokens, top);
+        prefill_slot(packed.front(), run_tokens, top);
     } else {
         // The grouped prompt pass stages every lane's state and publishes it only after scoring succeeds.
         const unsigned in_place = grouped ? 0U : eager;
@@ -52,7 +86,7 @@ void HipEngine::Impl::forward_slots(std::span<const session::SlotRows> groups, s
         try {
             stage_slots(packed, in_place);
             backed = true;
-            slot_out = run_range(own_begin, own_end, tokens.data(), rows,
+            slot_out = run_range(own_begin, own_end, run_tokens.data(), rows,
                                  scores ? LogitRows::all : LogitRows::none, false, packed, eager);
             if (scores)
                 HK(hipMemcpyAsync(grouped ? group_top.data() : top.data(), slot_out.top,
@@ -201,7 +235,7 @@ void HipEngine::Impl::mtp_slot_rows(const HipEngine::MtpSlotRow* rows, unsigned 
     MtpOneLaunch one;
     bool one_launch = attn_one_launch() && n >= 2U;
     unsigned shift = 0;
-    one_launch = one_launch && slot_shift(shift);
+    one_launch = one_launch && slot_shift(n, shift);
     std::array<unsigned, kMaxRows> group_slot{};
     std::array<std::int64_t, kMaxRows> last_pos{};
     unsigned groups = 0;
@@ -289,6 +323,23 @@ void HipEngine::Impl::draft_rows_sync() {
     drows->mark_materialised();
 }
 
+bool HipEngine::mtp_logits_available() const {
+    // Split draft ranks exchange picks only.
+    return !(p_->tp.on && p_->tp.split_draft);
+}
+
+void HipEngine::read_mtp_logits(const MtpOut& out, std::uint32_t row, std::vector<float>& logits,
+                                std::vector<std::uint32_t>& ids) const {
+    const auto pitch = p_->drows ? p_->dcols : p_->V;
+    spec::read_mtp_row(out.logits, out.logits_rows, row, pitch, p_->drows, logits, ids,
+                       [&](const float* src, float* dst, std::size_t count) {
+        p_->materialize_logits(out.logits);
+        HK(hipMemcpyAsync(dst, src, count * sizeof(float), hipMemcpyDeviceToHost, p_->stream));
+        HK(hipStreamSynchronize(p_->stream));
+        p_->pick.check("read_mtp_logits");
+    });
+}
+
 HipMtpOut HipEngine::Impl::mtp_run(const std::uint32_t* next_tokens, const float* hidden_dev, unsigned n, unsigned pos0, bool want_top) {
     if (!mtp.ok) throw std::runtime_error("mtp_forward: no MTP tensors loaded");
     if (n < 1U || n > kMaxRows) throw std::invalid_argument("mtp_forward: rows must be 1..16");
@@ -302,6 +353,7 @@ HipMtpOut HipEngine::Impl::mtp_run(const std::uint32_t* next_tokens, const float
 // blocks only (attn_core::dense_decode::launch_kv). Same projection calls on the same operands as mtp_layer, so the cache
 // bytes are the full step's. Nothing is read back and no output is produced.
 void HipEngine::Impl::mtp_kv(const std::uint32_t* next_tokens, const float* hidden_dev, unsigned n, unsigned pos0) {
+    deferred_mtp_head = {};
     if (!mtp.ok) throw std::runtime_error("mtp_kv: no MTP tensors loaded");
     if (n < 1U || n > kMaxRows) throw std::invalid_argument("mtp_kv: rows must be 1..16");
     core::require_capacity(pos0, n, opt.max_positions);
@@ -362,6 +414,7 @@ void HipEngine::Impl::mtp_feed_read(unsigned n, std::uint32_t* host) {
 // empty = one run of all n rows at pos0 on the selected cache.
 HipMtpOut HipEngine::Impl::mtp_layer(const int* ids, const float* hidden_dev, unsigned n, unsigned pos0, bool want_top, int* top,
                     std::span<const AttnRun> runs, const MtpOneLaunch* one) {
+    deferred_mtp_head = {};
     if (tp.on && tp.split_draft) return mtp_run_tp(ids, hidden_dev, n, pos0, want_top, top);
     auto& y = mtp.blk;
     STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, ids, mtp.tA));
@@ -395,6 +448,7 @@ HipMtpOut HipEngine::Impl::mtp_layer(const int* ids, const float* hidden_dev, un
     STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{mtp.mx, proj, mtp.mx}));
     rmsnorm(mtp.mx, mtp.shnorm, H, cfg.rms_eps, mtp.mxn, n, stream);  // mx (pre-norm block output) stays intact for 'pre'
     HipMtpOut o;
+    o.logits_rows = want_top ? n : 0U;
     if (want_top && drows) {  // draft-only subset head: the same IU4 bytes per column, compact out, ids mapped on the device
         draft_rows_sync();
         Tensor w = head;
@@ -406,8 +460,12 @@ HipMtpOut HipEngine::Impl::mtp_layer(const int* ids, const float* hidden_dev, un
         o.logits = mtp.mlogits;
         o.top = reinterpret_cast<const std::uint32_t*>(top);
     } else if (want_top) {
-        linear(head, mtp.mxn, mtp.mlogits, n, stream, wide, iu4);
-        STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<n, 1024, 0, stream>>>(mtp.mlogits, V, top, pick.dev));
+        if (try_screen_head(mtp.mxn, n, top, pick.dev)) {
+            deferred_mtp_head = {mtp.mxn, mtp.mlogits, n};
+        } else {
+            linear(head, mtp.mxn, mtp.mlogits, n, stream, wide, iu4);
+            STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<n, 1024, 0, stream>>>(mtp.mlogits, V, top, pick.dev));
+        }
         o.logits = mtp.mlogits;
         o.top = reinterpret_cast<const std::uint32_t*>(top);
     }

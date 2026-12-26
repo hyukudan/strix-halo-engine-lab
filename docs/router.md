@@ -25,7 +25,7 @@ With `--description models/<name>.toml` the router first resolves the model's `[
 same resolver as `strix run|serve --device-count N`: it starts only if the model admits the `replica` form for that many
 endpoints, and prints `effective-multi-device {...}` (form, ranks, wire, rule, reason). A model without the section,
 or with one endpoint, is refused with the reason. `--profile exact|fast|turbo` sets the tier of that check.
-Models whose whole engine fits one node declare the form: `inkling2-mini`, `qwen3.8-flash-next` and
+Models whose whole engine fits one node declare the form: `inkling2-mini`, `qwen3.8-flash-next`, `qwen3.8-27b` and
 `nemotron-3.5-bolt-e4b` (single + replica), and `hy4-flash` beside its pair forms, where only `--placement replica`
 selects it.
 Policy admission resolves each endpoint, refuses overlapping addresses (including scope and port), and requires a
@@ -236,6 +236,8 @@ resolves them with the same resolver as the single-request CLI of its family.
 ## Check
 
 - `GET /health`: 200 while at least one replica is healthy.
+- `GET /metrics`: router-native Prometheus metrics (`strix_router_*` gauges, counters, and per-replica series). Scrape each
+  worker's `/metrics` directly for worker-level `strix_*` series.
 - `GET /router/status`: per replica health, capacity, requests in flight, both ledgers and both estimators, and how
   requests were placed (`by_session`, `by_prefix`, `by_load`, `by_fanout` for session deletes); the active policy
   (`policy_preset`, `work_policy`, `idle_peer_guard`,

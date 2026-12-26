@@ -18,6 +18,7 @@ class MappedFile {
 public:
     explicit MappedFile(const std::filesystem::path& path);
     ~MappedFile();
+    void record_load(const std::filesystem::path& path) const;
     MappedFile(const MappedFile&) = delete;
     MappedFile& operator=(const MappedFile&) = delete;
     [[nodiscard]] const std::uint8_t* data() const { return data_; }

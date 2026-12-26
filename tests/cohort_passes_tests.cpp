@@ -3,6 +3,7 @@
 #include "strix/known_window_cohort.hpp"
 #include "strix/serve/cohort_passes.hpp"
 #include "strix/serve/cohort_regimes.hpp"
+#include "strix/qwen/cohort_regime_seeds.hpp"
 #include "strix/serve/pair_forward_graph.hpp"
 
 #include <array>
@@ -291,6 +292,79 @@ void served_regimes() {
         catch (const std::invalid_argument&) { rejected = true; }
         check(rejected, "reject malformed, duplicate or unrepresentable cost", 0, 64);
     }
+
+    // Seeding hook and precedence (strix/qwen/cohort_regime_seeds.hpp):
+    static_assert(strix::qwen::normalize_gpu_arch("gfx1151:sramecc-:xnack-") == "gfx1151");
+    static_assert(strix::qwen::normalize_gpu_arch("gfx1151") == "gfx1151");
+    static_assert(strix::qwen::default_cohort_regime_costs(
+        strix::model_data::qwen4_35b_a3b::name, "gfx1151").empty());
+    static_assert(strix::qwen::default_cohort_regime_costs(
+        strix::model_data::qwen4_35b_a3b::name, "gfx1100").empty());
+    static_assert(strix::qwen::default_cohort_regime_costs("other-model", "gfx1151").empty());
+
+    const auto qwen4 = strix::model_data::qwen4_35b_a3b::name;
+    const auto unseeded = strix::qwen::resolve_cohort_regimes(
+        false, qwen4, Name::standard, {}, {}, "gfx1151:sramecc-:xnack-");
+    check(unseeded.mode == "auto" && unseeded.costs_source == "empty" && !unseeded.regimes.enabled() &&
+              unseeded.regimes.select(8U) == CohortRegime::incumbent &&
+              strix::qwen::format_cohort_regime_summary(unseeded.regimes) ==
+                  "C4=incumbent,C8=incumbent,C16=incumbent,C32=incumbent,C64=incumbent",
+          "unseeded default fails closed to incumbent", 8, 64);
+
+    const strix::qwen::CohortRegimeSeed synthetic_seed{
+        "exact/8:100:80,fast/16:95:75,turbo/64:90:70", "seeded:gfx1151"};
+    const auto seeded_exact = strix::qwen::resolve_cohort_regimes(
+        false, qwen4, Name::standard, {}, {}, "gfx1151", synthetic_seed);
+    check(seeded_exact.mode == "auto" && seeded_exact.costs_source == "seeded:gfx1151" &&
+              seeded_exact.regimes.enabled() &&
+              seeded_exact.regimes.select(8U) == CohortRegime::speculative &&
+              seeded_exact.regimes.select(16U) == CohortRegime::incumbent &&
+              strix::qwen::format_cohort_regime_summary(seeded_exact.regimes) ==
+                  "C4=incumbent,C8=speculative,C16=incumbent,C32=incumbent,C64=incumbent",
+          "seed hook selects tier-matched widths under implicit auto", 8, 64);
+
+    const auto seeded_fast = strix::qwen::resolve_cohort_regimes(
+        false, qwen4, Name::fast, {}, {}, "gfx1151", synthetic_seed);
+    check(seeded_fast.costs_source == "seeded:gfx1151" &&
+              seeded_fast.regimes.select(16U) == CohortRegime::batched &&
+              seeded_fast.regimes.select(8U) == CohortRegime::incumbent,
+          "seed hook isolates fast tier from exact tier", 16, 64);
+
+    const auto env_override = strix::qwen::resolve_cohort_regimes(
+        false, qwen4, Name::standard, {}, "exact/16:100:80", "gfx1151", synthetic_seed);
+    check(env_override.mode == "auto" && env_override.costs_source == "env" &&
+              env_override.regimes.select(16U) == CohortRegime::batched &&
+              env_override.regimes.select(8U) == CohortRegime::incumbent,
+          "explicit env costs override architecture seed", 16, 64);
+
+    const auto off_override = strix::qwen::resolve_cohort_regimes(
+        false, qwen4, Name::standard, "off", "exact/8:100:80", "gfx1151", synthetic_seed);
+    check(off_override.mode == "off" && off_override.costs_source == "off" && !off_override.regimes.enabled(),
+          "explicit off overrides both env and seed", 8, 64);
+
+    const auto baseline_off = strix::qwen::resolve_cohort_regimes(
+        true, qwen4, Name::standard, "on", "exact/8:100:80", "gfx1151", synthetic_seed);
+    check(baseline_off.mode == "off" && baseline_off.costs_source == "off" && !baseline_off.regimes.enabled(),
+          "baseline forces incumbent regardless of env or seed", 8, 64);
+
+    const auto quality_off = strix::qwen::resolve_cohort_regimes(
+        false, qwen4, Name::quality, "on", "exact/8:100:80", "gfx1151", synthetic_seed);
+    check(quality_off.mode == "off" && quality_off.costs_source == "off" && !quality_off.regimes.enabled(),
+          "quality tier forces incumbent", 8, 64);
+
+    const auto forced_on = strix::qwen::resolve_cohort_regimes(
+        false, qwen4, Name::turbo, "on", {}, "gfx1151", synthetic_seed);
+    check(forced_on.mode == "on" && forced_on.costs_source == "on" && forced_on.regimes.enabled() &&
+              forced_on.regimes.select(64U) == CohortRegime::wide,
+          "explicit on forces qualification mode", 64, 64);
+
+    bool invalid_mode_rejected = false;
+    try {
+        static_cast<void>(strix::qwen::resolve_cohort_regimes(false, qwen4, Name::standard, "bogus", {}, "gfx1151"));
+    } catch (const std::invalid_argument&) {
+        invalid_mode_rejected = true;
+    }
+    check(invalid_mode_rejected, "resolve_cohort_regimes rejects invalid mode", 0, 64);
 
     strix::serve::SmallCohortProposalPrice small;
     check(small.depth(7U) == 3U && small.depth(2U) == 2U, "small cohort prices only available depths", 6, 48);

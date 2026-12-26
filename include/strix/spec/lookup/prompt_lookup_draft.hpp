@@ -2,7 +2,10 @@
 
 #include "strix/spec/verify/speculation_executor.hpp"
 
+#include "strix/spec/hybrid_proposer.hpp"
+
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -11,6 +14,8 @@ namespace strix {
 struct PromptLookupDraftConfig {
     std::uint32_t ngram_size = 3;
     std::uint64_t history_capacity_tokens = 4096;
+    bool indexed = false;
+    static PromptLookupDraftConfig hybrid() { return {4, spec::HybridArbiter::capacity, true}; }
 };
 
 class PromptLookupDraftBackend final
@@ -26,7 +31,8 @@ public:
     }
 
     [[nodiscard]] const std::vector<std::uint32_t>&
-    history() const noexcept {
+    history() const {
+        if (index_) index_->copy_history(history_);
         return history_;
     }
 
@@ -53,7 +59,9 @@ private:
     void trim_history();
 
     PromptLookupDraftConfig config_;
-    std::vector<std::uint32_t> history_;
+    mutable std::vector<std::uint32_t> history_;
+    std::optional<spec::HybridArbiter> index_;
+    std::vector<std::uint32_t> proposed_;
     std::uint64_t proposal_identity_ = 0;
 };
 

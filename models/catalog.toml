@@ -1,0 +1,143 @@
+# Pinned model download catalog for the per-user Strix model store.
+# Extracted from scripts/bench/lib/fetch_models.py.
+# Kept separate from models/registry.toml so strict registry schema tests remain unchanged.
+# Empty sha256 entries are marked VerifyState::unverified until verified against the pinned
+# commit's SHA256SUMS manifest (never reported as already_complete).
+#
+# Globbed asset groups not yet expanded to pinned filenames/digests:
+#   - deepseek_v4_1_flash: aux/vocab/*.bin (U6), ours-K4/* and ours-K5/* (TRELLIS)
+#   - glm_5_3_flash:       *.safetensors, *.json, *.txt, *.jinja, *.model
+#   - minimax_m3_1_flash:  *.safetensors, *.json, *.txt, *.jinja, *.model, dspark/*
+schema = "strix-catalog/v1"
+
+[models.qwen3_8_flash_next]
+name = "qwen3.8-flash-next"
+aliases = ["qwen3.8-flash", "qwen"]
+repo = "hyukudan/Qwen3.8-Flash-Next-GGUF-mirror"
+upstream = "unsloth/Qwen3.8-Flash-Next-GGUF@38bb39ee"
+revision = "b056e49fcdf2f3251f956c8a89512397e2d2470d"
+default_profile = "default"
+description = "models/qwen3.8-flash-next.toml"
+
+# Default profile downloads 4 split shards and merges them with llama-gguf-split --merge
+# into Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf (verified by the merged sha256 below).
+[models.qwen3_8_flash_next.files.shard_1]
+path = "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"
+role = "shard"
+required = true
+profiles = ["default"]
+
+[models.qwen3_8_flash_next.files.shard_2]
+path = "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf"
+role = "shard"
+required = true
+profiles = ["default"]
+
+[models.qwen3_8_flash_next.files.shard_3]
+path = "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf"
+role = "shard"
+required = true
+profiles = ["default"]
+
+[models.qwen3_8_flash_next.files.shard_4]
+path = "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf"
+role = "shard"
+required = true
+profiles = ["default"]
+
+# Merged target produced locally by: llama-gguf-split --merge shard_1 Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf
+[models.qwen3_8_flash_next.files.model_default]
+path = "Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf"
+role = "model"
+sha256 = "8003d03db822cb089ab55caa5fff0f82f6f4199fe6ac58368bc9989365b6f8c2"
+required = true
+profiles = ["default"]
+
+[models.qwen3_8_flash_next.files.model_gsq]
+path = "hybrid-q2.gguf"
+role = "model"
+repo = "hyukudan/Qwen3.8-Flash-Next-GSQ-hybrid-Q2"
+revision = "39bd5d51828c759fc6296d5dc6652eb2aabe514e"
+remote_path = "hybrid-q2.gguf"
+required = true
+profiles = ["gsq"]
+
+[models.qwen3_8_flash_next.files.drafter]
+path = "mtp-Qwen3.8-Flash-Next-shared-distillG-Q8_0.gguf"
+role = "drafter"
+repo = "hyukudan/Qwen3.8-Flash-Next-MTP-distillG-Q8_0"
+revision = "1233b2ca95ed5d6f927a3573c3ce5838e52a33c7"
+remote_path = "mtp-Qwen3.8-Flash-Next-shared-distillG-Q8_0.gguf"
+sha256 = "5516d3ce407783a424315b6a2a0d8b06341665bb3541b98e5db0fe944add4c3c"
+required = false
+
+[models.deepseek_v4_1_flash]
+name = "deepseek-v4.1-flash"
+aliases = ["deepseek", "deepseek41", "ds41"]
+repo = "hyukudan/deepseek-v4.1-flash-gguf-mirror"
+upstream = "kyuz0/deepseek-v4.1-flash-gguf@20408f69"
+revision = "311b7b64963b8eaa38ef18800c62e8046fd44faf"
+default_profile = "default"
+description = "models/deepseek-v4.1-flash.toml"
+
+[models.deepseek_v4_1_flash.files.model]
+path = "DeepSeek-V4.1-Flash-1017-Q2.gguf"
+role = "model"
+required = true
+
+[models.deepseek_v4_1_flash.files.drafter]
+path = "DeepSeek-V4.1-Flash-1017-DSpark-MXFP4.gguf"
+role = "drafter"
+required = true
+
+[models.deepseek_v4_1_flash.files.overlay_gguf]
+path = "c-u6.gguf"
+role = "overlay"
+repo = "hyukudan/DeepSeek-V4.1-Flash-1017-strix-dense-U6"
+revision = "289359b3992d3f7838c5c7cbde9390efa09fd870"
+required = true
+profiles = ["default"]
+
+[models.deepseek_v4_1_flash.files.overlay_json]
+path = "c-u6.json"
+role = "sidecar"
+repo = "hyukudan/DeepSeek-V4.1-Flash-1017-strix-dense-U6"
+revision = "289359b3992d3f7838c5c7cbde9390efa09fd870"
+required = true
+profiles = ["default"]
+
+# Local path avoids "aux" (reserved DOS device name on Windows); remote_path keeps repo layout.
+[models.deepseek_v4_1_flash.files.draft_keep_stats]
+path = "metadata/draft-keep-stats.jsonl"
+remote_path = "aux/draft-keep-stats.jsonl"
+role = "sidecar"
+repo = "hyukudan/DeepSeek-V4.1-Flash-1017-strix-dense-U6"
+revision = "289359b3992d3f7838c5c7cbde9390efa09fd870"
+required = false
+profiles = ["default"]
+
+[models.deepseek_v4_1_flash.files.trellis_mix]
+path = "mixB.txt"
+role = "trellis"
+repo = "hyukudan/DeepSeek-V4.1-Flash-1017-strix-trellis-EXL3"
+revision = "1cb035dd585e0b6d8b9838f6ebeee1d90c611745"
+required = true
+profiles = ["default"]
+
+[models.glm_5_3_flash]
+name = "glm-5.3-flash"
+aliases = ["glm", "glm5"]
+repo = "hyukudan/GLM-5.3-Flash-exl3-mirror"
+upstream = "turboderp/GLM-5.3-Flash-exl3@2a30229e (4.05bpw)"
+revision = "f162df61e2bbab8d5c626840f0e5b99c16c5ddc8"
+default_profile = "default"
+description = "models/glm-5.3-flash.toml"
+
+[models.minimax_m3_1_flash]
+name = "minimax-m3.1-flash"
+aliases = ["minimax"]
+repo = "hyukudan/MiniMax-M3.1-Flash-EXL3-EAQ-v1-3.06-bpw-mirror"
+upstream = "Mia-AiLab/MiniMax-M3.1-Flash-EXL3-EAQ-v1-3.06-bpw@c33e7a66"
+revision = "3534d6330ea6285fed2d50ac7f81d0eb5a201ac3"
+default_profile = "default"
+description = "models/minimax-m3.1-flash.toml"

@@ -21,6 +21,8 @@
 #include "core/lds_barrier.hpp"
 #include "h3/gemm/ref.hpp"
 #include "h3/levers/lora/bypass_ref.hpp"
+#include "hip/core/lora_wmma_rows.cuh"
+#include "strix/env_flags.hpp"
 
 namespace strix::h3::levers::lora {
 
@@ -169,14 +171,34 @@ inline void check_bypass_args(const std::uint16_t* x, std::uint64_t x_ld, std::u
         rank > kMaxRank)
         throw std::invalid_argument("h3 lora: invalid bypass arguments");
 }
+// Opt-in BF16/FP32-acc WMMA rows kernel (FAST candidate: changes accumulation order and output bits vs the scalar
+// FP32 chain). Default 0 keeps the exact scalar FP32 kernel until gated on gfx1151.
+inline bool lora_wmma_enabled() {
+    static const bool on = [] {
+        const char* v = strix::envcfg::lookup_unrecorded("STRIX_H3_LORA_WMMA");
+        if (!v || !*v) return false;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        throw std::invalid_argument(std::string("STRIX_H3_LORA_WMMA=") + v + ": expected 0 or 1");
+    }();
+    return on;
+}
 // The two halves separately (benchmarks; a caller may run the down projection before the base linear overwrites x).
 inline void launch_down(const std::uint16_t* x, std::uint64_t x_ld, std::uint32_t rows, std::uint32_t k, const std::uint16_t* a, std::uint16_t* t,
     hipStream_t stream, std::uint32_t rank = kRank) {
+    if (lora_wmma_enabled()) {
+        strix::hip::core::lora_wmma::launch_down(x, x_ld, rows, k, a, t, stream, rank);
+        return;
+    }
     hipLaunchKernelGGL(HIP_KERNEL_NAME(dev::down_kernel<0>), dim3((rows + dev::kTile - 1U) / dev::kTile, (rank + dev::kTile - 1U) / dev::kTile), dim3(256), 0,
         stream, x, x_ld, rows, k, a, rank, t);
 }
 inline void launch_up_add(const std::uint16_t* t, std::uint32_t rows, const std::uint16_t* b, std::uint32_t n, float s, std::uint16_t* y, std::uint64_t y_ld,
     hipStream_t stream, std::uint32_t rank = kRank) {
+    if (lora_wmma_enabled()) {
+        strix::hip::core::lora_wmma::launch_up_add(t, rows, b, n, s, y, y_ld, stream, rank);
+        return;
+    }
     hipLaunchKernelGGL(HIP_KERNEL_NAME(dev::up_add_kernel<0>), dim3(n / dev::kTile, (rows + dev::kTile - 1U) / dev::kTile), dim3(256), 0, stream, t, rows, b,
         rank, s, y, y_ld);
 }

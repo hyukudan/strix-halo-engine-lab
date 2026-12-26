@@ -13,9 +13,13 @@
 // list (shared pool / score scan / G6 select / sparse flash List). Below 2048 the list is the causal prefix.
 #include "hy4/ref/hy4_host_ref.hpp"
 #include "strix/pair/gather_fn.hpp"
+#include "strix/pair/layer_pipeline.hpp"
 #include "strix/session/slot_book.hpp"
+#include "strix/spec/block/block_parallel.hpp"
+#include "strix/vision/image_prompt.hpp"
 #include "strix/weight/rot_lut_family.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -39,7 +43,7 @@ namespace strix::hy4::hipbind {
 enum class NextnHead : std::uint8_t { full, q8, q4 };
 
 struct ForwardOptions {
-    std::vector<std::filesystem::path> parts;  // the pack's GGUF parts (all of them; the Engram table is read by row)
+    std::vector<std::filesystem::path> parts;  // GGUF parts or a single HF checkpoint directory / index JSON
     std::uint32_t depth = 0;                   // 0: the pack's depth; else Config::truncated(depth)
     std::uint32_t first = 0, last = 0;         // trunk layers of this rank; last 0 = depth
     std::uint32_t context = 4096;              // positions this forward may hold
@@ -60,19 +64,23 @@ struct ForwardOptions {
     bool moe_route_bf16 = false;
     std::string decode_q6;                     // FAST decode_q6 classes ("" off): lossy 6-bit Q6P32 copies made at load (q6p requantizer)
     std::uint32_t verify_rows = 0;             // rows of a verify pass; rings sized for them; 0 = none
-    bool wide_cohort = false;                 // larger shared verify arena, used by whole-model serving only
+    bool wide_cohort = false;                 // larger shared verify arena for multi-slot cohorts (C9..C64)
     bool nextn = false;                        // also load the pack's next-token (MTP) block: nextn_rows() (whole-model rank)
+    bool prompt_hidden = false;                // allocate prompt-hidden workspace without nextn/dfly (TP2 ring follower)
     NextnHead nextn_head = NextnHead::q4;      // the drafts' head (want_top of nextn_rows)
     // DFly2 block drafter shard (safetensors, model.dfly_layers.*; whole-model rank, verify_rows >= 2): dfly_block()
     std::filesystem::path dfly;
     std::string dfly_format = "q8";            // its Linears at load: q8 (Q8_0, the shared ggml rule) | bf16 (the shard's bits)
+    // Optional rank (0 or 1) for load-time EP2 expert sharding when STRIX_HY4_TP_EP2=1 and prompt_rows == 0; -1 = load all experts.
+    std::int32_t tp_ep2_rank = -1;
 };
 
 struct LoadReport {
     double seconds = 0;
     std::uint64_t bytes = 0;
     std::uint32_t tensors = 0;
-    std::string queue_line;  // core::weight_load_line of each part
+    std::string queue_line;       // core::weight_load_line of each part (and source identity notes)
+    std::string source_identity;  // non-empty when the TensorSource applied a lossy load-time transcode
 };
 
 struct StepTimes {  // ms of the last step, by stage family (device-synchronised per stage only when timing is on)
@@ -114,8 +122,10 @@ public:
     // from seam_rows(); a stage without the head leaves its output rows there. head (head stage, last window): returns
     // the last row's logits, else an empty vector. Same work and order as prefill(): bitwise the one-node prefill.
     const std::vector<float>& prefill_window(std::span<const std::uint32_t> tokens, std::uint32_t start, bool head);
-    [[nodiscard]] void* seam_rows() const noexcept;        // device [prompt_rows][4][hidden] FP32 (BF16 values); null on a whole-model rank
-    [[nodiscard]] std::size_t seam_row_bytes() const noexcept;  // 4 x hidden x 4 B: one seam row = one decode state
+    [[nodiscard]] void* seam_rows() const noexcept;        // device [prompt_rows][4][hidden] BF16 (or FP32 if STRIX_HY4_SEAM_BF16=0); null on a whole-model rank
+    [[nodiscard]] std::size_t seam_row_bytes() const noexcept;       // wire bytes per seam row: 4 x hidden x 2 B (BF16 exact) or x 4 B (FP32)
+    [[nodiscard]] std::size_t seam_fp32_row_bytes() const noexcept;  // FP32 host state row bytes: 4 x hidden x 4 B
+    [[nodiscard]] strix::pair::layers::SeamFormat seam_format() const noexcept;
     // ---- pair prime on a whole-model rank: the stages of a StageMap as layer ranges of THIS forward, then the state
     // re-laid out for the TP decode (strix/pair/relayout.hpp), KV in place. Prompt from position 0 after reset():
     //   window_rows(P): rows the one-node prompt plan runs as windows (the stage pipeline runs exactly these windows;
@@ -139,6 +149,8 @@ public:
     // The prompt's window ids recorded at once (position 0 after reset(); `ids` = the window_rows(P) positions), so the
     // range windows of a context split may run out of prompt order (the Engram hash reads the earlier ids).
     void record_prompt(std::span<const std::uint32_t> ids);
+    // Queue Engram read-ahead early for window [start, start + rows) once record_prompt() has installed the ids.
+    void prefetch_engram_window(std::uint32_t start, std::uint32_t rows);
     [[nodiscard]] std::uint64_t cache_bytes(std::uint32_t layer, std::uint32_t positions) const;
     void export_cache(std::uint32_t layer, std::uint32_t positions, std::span<std::byte> out);
     void import_cache(std::uint32_t layer, std::uint32_t positions, std::span<const std::byte> in);
@@ -148,6 +160,16 @@ public:
     [[nodiscard]] std::uint64_t rows_bytes(std::uint32_t layer, std::uint32_t p0, std::uint32_t p1) const;
     void export_rows(std::uint32_t layer, std::uint32_t p0, std::uint32_t p1, std::span<std::byte> out);
     void import_rows(std::uint32_t layer, std::uint32_t p0, std::uint32_t p1, std::span<const std::byte> in);
+    // Async ring-mode KV row transfers: `export_rows_async` copies post-KV rows on a high-priority non-blocking IO
+    // stream while MoE FFN runs; `import_rows_async` enqueues pinned H2D directly on the compute stream with zero
+    // per-layer host sync. Both return completion callbacks waited before the caller sends/recycles the pinned slab.
+    [[nodiscard]] std::function<void()> export_rows_async(std::uint32_t layer, std::uint32_t p0, std::uint32_t p1,
+                                                          std::span<std::byte> out);
+    [[nodiscard]] std::function<void()> import_rows_async(std::uint32_t layer, std::uint32_t p0, std::uint32_t p1,
+                                                          std::span<const std::byte> in);
+    // Pooled pinned host slabs (hipHostMalloc) for zero-bounce ring KV transfers.
+    [[nodiscard]] std::byte* alloc_ring_pinned(std::size_t bytes);
+    void free_ring_pinned(std::byte* ptr) noexcept;
     void seat(std::uint32_t positions);
     void feed_prompt_hidden(const float* rows, std::uint32_t p0, std::uint32_t n);
     const std::vector<float>& prompt_tail(std::span<const std::uint32_t> tokens);
@@ -175,9 +197,11 @@ public:
 
     // ---- verify rows (hy4_hip_rows.hpp / .inc), whole-model rank, options.verify_rows > 0 ----
     // R = tokens.size() rows at positions position() .. + R - 1 in one pass, each row bitwise what step() gives at that
-    // position (class BASE). Greedy id per row in rows_greedy(); the logits rows [R][vocab] in rows_logits() when asked.
+    // position (class BASE). Greedy id per row in rows_greedy(); the logits rows [R][vocab] in rows_logits() when `logits`
+    // is true, or retained on device in rows_logits_device() when `device_logits` is true (e.g. sampled / score-reading
+    // requests under TP2; when both are false under TP2, the head splits the vocabulary and exchanges 8 B/row picks).
     // Synchronises; commit_rows(k) (0 <= k <= R) keeps the first k rows before the next pass or step.
-    void forward_rows(std::span<const std::uint32_t> tokens, bool logits);
+    void forward_rows(std::span<const std::uint32_t> tokens, bool logits, bool device_logits = false);
     [[nodiscard]] std::span<const std::uint32_t> rows_greedy() const noexcept;
     [[nodiscard]] const std::vector<float>& rows_logits() const noexcept;
     bool sample_verify_rows(std::uint32_t row, TokenSampler& sampler, std::uint64_t first,
@@ -215,6 +239,14 @@ public:
     [[nodiscard]] std::uint32_t slot_committed(std::uint32_t slot) const;
     void reset_slot(std::uint32_t slot);
     void bind_slot(std::uint32_t slot);
+    // Multimodal image prompt binding for a slot (0 for single-slot Forward, 0..slot_count()-1 for multi-slot):
+    // uploads the BF16 image rows and builds KV-aligned M-RoPE cos/sin prefixes for [0, plan.override_until(4))
+    // (attention Q/K and indexer Q/group-keys). An empty plan clears any prior binding. Text-only slots stay null
+    // and execute the bit-identical native embedding and 1D RoPE paths.
+    void bind_slot_image(std::uint32_t slot, const strix::vision::ImagePromptPlan& plan,
+                         const std::array<std::uint8_t, 32>& axis);
+    void clear_slot_image(std::uint32_t slot);
+    [[nodiscard]] bool has_slot_image(std::uint32_t slot) const noexcept;
     const float* forward_slots(const session::SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens,
                                std::uint32_t eager);
     // Layer split with prompt_rows > 0 (prompt_windows()): a lone prompt piece on its slot runs the batched prompt over
@@ -233,6 +265,7 @@ public:
     // representation as the single-rank path at the cut.
     void export_slot_hidden(float* host, std::uint32_t rows) const;
     void import_slot_hidden(const float* host, std::uint32_t rows) const;
+    [[nodiscard]] std::string slot_state_layout() const;
     [[nodiscard]] std::size_t slot_state_bytes(std::uint32_t rows) const;
     void export_slot_state(std::uint32_t lane, std::uint32_t rows, std::span<std::byte> state);
     void import_slot_state(std::uint32_t lane, std::uint32_t rows, std::span<const std::byte> state);
@@ -262,6 +295,7 @@ public:
     };
     static constexpr std::uint32_t kNextnRows = 32;  // widest nextn_rows call
     [[nodiscard]] bool has_nextn() const noexcept;
+    [[nodiscard]] bool has_int4_experts() const noexcept;
     // ---- DFly2 block drafter (ForwardOptions::dfly; hy4_hip_dfly.inc) ----
     // dfly_hidden: the target hidden (output_norm rows, rows_hidden() / the prompt hidden) of the anchor's predecessor, a
     // device row (async copy on the stream). dfly_block: one block of k + 1 rows at positions pos .. pos + k (row 0 =
@@ -269,9 +303,13 @@ public:
     // the hidden-correction chain over the 256 best uncorrected ids per slot; writes k proposals; synchronises. Writes the
     // target latent rows pos .. pos + k of the KV-share layers (the next verify pass rewrites them before any read).
     [[nodiscard]] bool has_dfly() const noexcept;
+    [[nodiscard]] bool dfly_supports_tp_shard() const noexcept;
+    void set_dfly_tp(bool on);
+    [[nodiscard]] const spec::BlockPolicy& dfly_policy() const noexcept;
     void dfly_hidden(const float* device_row, std::uint32_t position);
     [[nodiscard]] bool dfly_confidence() const noexcept;
-    void dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* proposals, float* confidence = nullptr);
+    void dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* proposals,
+                    float* confidence = nullptr, std::span<const std::uint32_t> prefix = {});
     // Whether a block of `rows` rows (anchor included) at positions pos .. pos + rows - 1 is inside dfly_block's room (the
     // context and the predecessor's selection, if needed). The shared selector uses this to admit the arm.
     [[nodiscard]] bool dfly_room(std::uint64_t pos, std::uint32_t rows) const noexcept;
@@ -323,6 +361,7 @@ public:
     void copy_f32_async(float* dst, const float* src, std::size_t floats);
     void read_ids(const std::uint32_t* device, std::uint32_t n, std::uint32_t* host);
     void read_f32(const float* device, std::size_t floats, float* host);  // synchronises (taps / checks)
+    void write_f32(float* device, const float* host, std::size_t floats); // synchronises (lane state restore)
 
     void set_timing(bool on) noexcept;  // per-stage device sync for StepTimes (a first-receipt aid, not a tuned path)
     [[nodiscard]] const StepTimes& times() const noexcept;
@@ -341,8 +380,21 @@ public:
     // and the next-token block (nextn_rows / nextn_logits, the drafter) run the one-node form on each rank that calls them
     // (no gather), unless set_nextn_tp(true) (nextn_rows then splits like a step on both ranks). Whole-model rank only.
     using TpGather = strix::pair::GatherFn;
-    void enable_tp(std::uint32_t rank, TpGather gather);
+    void enable_tp(std::uint32_t rank, TpGather gather, bool turbo = false, bool fast = false);
+    // Dual-role TP2 <-> DP2 (local one-node) world switching with 0 weight reload:
+    // enable_tp() runs once at startup; stage/publish flip ONLY tp.world (2 <-> 1) via TpOneNode
+    // and invalidate/re-key captured graphs on (world, epoch). Refuses when tp_ep2_active().
+    void stage_tp_world(bool local_one_node, std::uint64_t epoch);
+    void publish_tp_world(bool local_one_node, std::uint64_t epoch) noexcept;
+    [[nodiscard]] std::uint32_t tp_world() const noexcept;
+    [[nodiscard]] std::uint64_t tp_ownership_epoch() const noexcept;
+    [[nodiscard]] std::uint64_t dfly_bytes() const noexcept;
+    [[nodiscard]] std::uint64_t nextn_bytes() const noexcept;
     [[nodiscard]] std::uint32_t tp_gathers_per_step() const noexcept;  // 0 before enable_tp
+    [[nodiscard]] bool tp_allreduce85_active() const noexcept;         // true when AllReduce85Plan (85 collectives) is active
+    [[nodiscard]] bool tp_int8_wire_active() const noexcept;           // true when INT8_G256 TP wire is active
+    [[nodiscard]] bool tp_ep2_active() const noexcept;                 // true when IdEp2Plan (e<256 / e>=256) is active
+    [[nodiscard]] std::uint64_t tp_ep2_saved_bytes() const noexcept;   // expert weight bytes saved on this rank by IdEp2Plan
     [[nodiscard]] std::string tp_receipt() const;                      // one line: rank, shares, gathers and bytes per step
     [[nodiscard]] std::uint64_t tensor_bytes(const std::string& name) const noexcept;  // loaded tensor bytes (0: absent)
 

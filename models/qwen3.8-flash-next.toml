@@ -129,6 +129,7 @@ weights = "q8_0"
 [drafter.decode.solo]
 device = "gfx115?"
 confidence_cut = 0.8
+depth1_confidence_cut = 0.35
 proposal_vocabulary_rows = 32768
 group_by_depth = false
 require_width_identity = true

@@ -40,16 +40,17 @@ table{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:ta
 th,td{text-align:left;padding:6px;border-bottom:1px solid var(--bd);white-space:nowrap}th{color:var(--mt);font-size:11px;text-transform:uppercase}
 .tb{overflow-x:auto}.m{font-family:ui-monospace,Consolas,monospace}.ch{display:flex;flex-direction:column;gap:8px}
 .co{min-height:56px;max-height:200px;overflow:auto;background:var(--in);border:1px solid var(--bd);border-radius:8px;padding:8px;white-space:pre-wrap;font-size:13px}
-.cr textarea{flex:1;min-height:38px;resize:vertical}.h{display:none!important}.e{color:var(--er);font-size:12px;margin-bottom:8px}
+.cr textarea{flex:1;min-height:38px;resize:vertical}.rs{font-size:12px;color:var(--mt);margin-bottom:6px;white-space:pre-wrap}.h{display:none!important}.e{color:var(--er);font-size:12px;margin-bottom:8px}
 </style>
 </head>
 <body>
 <div class="w">
 <header>
 <div class="id"><span class="ti" id="ht">Strix</span><span class="bg ac" id="hm">CONNECTING</span><span class="bg" id="hp">-</span><span class="bg" id="hs">-</span><span class="s m" id="hx"></span><button id="bc" class="h">Copy ID</button></div>
-<div class="ct"><input id="ak" type="password" placeholder="API key" size="13" autocomplete="off"><button id="bp">Pause</button><button id="bt">Light</button></div>
+<div class="ct"><button id="tm-mon" class="bp">Monitor</button><button id="tm-ben">Benchmark</button><input id="ak" type="password" placeholder="API key" size="13" autocomplete="off"><button id="bp">Pause</button><button id="bt">Light</button></div>
 </header>
 <div id="err" class="e h"></div>
+<div id="vm">
 <section id="vw">
 <div class="g">
 <div class="c"><h3>Decode</h3><div class="k" id="kd">-</div><div class="s" id="kds">waiting</div></div>
@@ -73,7 +74,9 @@ th,td{text-align:left;padding:6px;border-bottom:1px solid var(--bd);white-space:
 </div>
 <div class="c" style="margin-bottom:10px"><h3>Replicas</h3><div class="tb"><table><thead><tr><th>#</th><th>Endpoint</th><th>Health</th><th>Slots</th><th>Queue</th><th>In-Flight</th><th>EWMA Dec</th><th>EWMA Pf</th><th>Fwd/Err</th><th>S/P/L/F</th></tr></thead><tbody id="rpt"></tbody></table></div></div>
 </section>
-<section class="c"><h3>Chat Playground (/v1/chat/completions)</h3><div class="ch"><div class="cr"><textarea id="ci" placeholder="Prompt..."></textarea><button id="cs" class="bp">Send</button></div><div id="co" class="co">Ready.</div><div id="cr" class="s m"></div></div></section>
+<section class="c"><h3>Chat Playground (/v1/chat/completions)</h3><div class="ch"><div class="cr"><textarea id="ci" placeholder="Prompt..."></textarea><button id="cs" class="bp">Send</button><button id="cx" disabled>Stop</button></div><div class="co"><details id="cd" class="rs h"><summary>Thinking</summary><div id="ct"></div></details><div id="co">Ready.</div></div><div id="cr" class="s m"></div></div></section>
+</div>
+<section id="vb" class="h"><div class="c"><h3>Benchmark</h3><div class="s">Loading benchmark UI...</div></div></section>
 </div>
 )STRIX_DASH";
 
@@ -84,14 +87,26 @@ const F=(n,d=1)=>Number.isFinite(n)?n.toFixed(d):'-',G=b=>Number.isFinite(b)&&b>
 const D=s=>{if(!Number.isFinite(s))return'-';s=Math.floor(s);const h=s/3600|0,m=s%3600/60|0;return h?h+'h '+m+'m':m?m+'m '+s%60+'s':s+'s';};
 const KV=(e,rs)=>{e.innerHTML=rs.map(([l,v])=>`<div><div class="l">${E(l)}</div><div class="v">${E(v)}</div></div>`).join('');};
 const B=(e,t,c)=>{e.textContent=t;e.className='bg '+(c||'');};
-let mode=null,paused=false,tm=null,eid='',mid='';
+let mode=null,paused=false,benchBusy=false,benchLd=false,tm=null,eid='',mid='',ac=null;
 const ak=$('ak');ak.value=sessionStorage.getItem('strix_key')||'';ak.onchange=()=>sessionStorage.setItem('strix_key',ak.value);
 const H=()=>ak.value.trim()?{Authorization:'Bearer '+ak.value.trim()}:{};
 const T=t=>{document.documentElement.dataset.theme=t;$('bt').textContent=t==='light'?'Dark':'Light';localStorage.setItem('strix_theme',t);};
 T(localStorage.getItem('strix_theme')||'dark');
 $('bt').onclick=()=>T(document.documentElement.dataset.theme==='light'?'dark':'light');
-$('bp').onclick=()=>{paused=!paused;$('bp').textContent=paused?'Resume':'Pause';if(!paused)tick();};
+$('bp').onclick=()=>{paused=!paused;$('bp').textContent=paused?'Resume':'Pause';if(!paused&&!benchBusy)tick();};
 $('bc').onclick=()=>{if(eid&&navigator.clipboard)navigator.clipboard.writeText(eid);};
+window.__strixDash={setBenchBusy(b){benchBusy=!!b;if(benchBusy)clearTimeout(tm);else if(!paused&&!document.hidden){clearTimeout(tm);tick();}},getModel:()=>mid,getMode:()=>mode,escape:E};
+function setTab(t){
+ const b=t==='bench';
+ $('vm').classList.toggle('h',b);$('vb').classList.toggle('h',!b);
+ $('tm-mon').classList.toggle('bp',!b);$('tm-ben').classList.toggle('bp',b);
+ if(b){
+  if(window.__strixBench){window.__strixBench.onShow();return;}
+  if(!benchLd){benchLd=true;const s=document.createElement('script');s.src='/dashboard/bench.js';s.onerror=()=>{benchLd=false;$('vb').innerHTML='<div class="c"><h3>Benchmark</h3><div class="e">Failed to load /dashboard/bench.js</div></div>';};document.head.appendChild(s);}
+ }
+}
+$('tm-mon').onclick=()=>setTab('mon');
+$('tm-ben').onclick=()=>setTab('bench');
 function hq(h,p){
  if(!h||!h.count)return null;const t=h.count*p;let pv=0,pb=0;
  const bs=Array.isArray(h.buckets)?h.buckets:(Array.isArray(h.counts)?h.counts.map((c,i)=>({count:c,le:i<(h.le||[]).length?h.le[i]:'+Inf'})):[]);
@@ -112,17 +127,19 @@ function rW(s,hl){
  $('hx').textContent=[s.engine,s.context_tokens?'ctx '+s.context_tokens:'','up '+D(s.uptime_seconds)].filter(Boolean).join(' · ');
  const rs=Array.isArray(s.requests)?s.requests:[],la=rs.find(r=>r.status==='done')||rs[0];
  const ob=s.observed||s.latency||{},ht=ob.ttft_seconds,hd=ob.decode_tokens_per_second||ob.decode_tok_s;
+ const cp=s.capacity||{},sl=s.slots||{},q=s.queue||{},to=s.totals||{};
+ const dtps=la&&la.decode_tok_s>0?la.decode_tok_s:null;
  $('kd').textContent=la?F(la.decode_tok_s)+' tok/s':'-';
- $('kds').textContent=hd&&hd.count?`n=${hd.count} · p50 ${F(hq(hd,.5))} · p95 ${F(hq(hd,.95))}`:(la?`${la.output_tokens||0} tok/${F(la.decode_ms,0)}ms`:'no samples');
+ const ds=[dtps?'last · TPOT '+F(1e3/dtps,1)+' ms':'',hd&&hd.count?`n=${hd.count} · p50 ${F(hq(hd,.5))} · p95 ${F(hq(hd,.95))}`:(la?`${la.output_tokens||0} tok/${F(la.decode_ms,0)}ms`:'no samples')].filter(Boolean);
+ $('kds').textContent=ds.join(' · ');
  $('kp').textContent=la?F(la.prefill_tok_s,0)+' tok/s':'-';
  $('kps').textContent=la?`${la.prompt_tokens||0} (${la.reused_tokens||la.cached_tokens||0} cache)`:'-';
  const lt=la&&(la.first_token_ms??la.ttft_ms)!=null?(la.first_token_ms??la.ttft_ms):null;
  $('kt').textContent=lt!=null?F(lt,1)+' ms':(ht&&ht.count?F(1e3*ht.sum/ht.count,1)+' ms':'-');
  $('kts').textContent=ht&&ht.count?`n=${ht.count} · p50 ${F(hq(ht,.5)*1e3,0)} · p95 ${F(hq(ht,.95)*1e3,0)} ms`:'no TTFT';
- const cp=s.capacity||{},sl=s.slots||{},q=s.queue||{};
  const bu=cp.slots_busy??sl.busy??q.running??0,ts=cp.slots_total??sl.total??0;
  $('ks').textContent=ts?`${bu}/${ts}`:`${q.running||0} run`;$('kss').textContent=`q ${cp.queue_depth??q.queued??0} · done ${q.completed||0} · err ${q.failed||0}`;
- const to=s.totals||{},pw=s.power&&s.power.latest;
+ const pw=s.power&&s.power.latest;
  if(pw&&Number.isFinite(pw.watts)){$('ko').textContent=F(pw.watts,1)+' W';$('kos').textContent=(pw.gpu_mhz?F(pw.gpu_mhz,0)+' MHz · ':'')+`${to.generated_tokens||0} tok`;}
  else{$('ko').textContent=(to.generated_tokens||0)+' tok';$('kos').textContent=`${to.requests||0} req · cache ${F(to.prompt_tokens?100*(to.cached_tokens||0)/to.prompt_tokens:0,0)}%`;}
  const mm=s.memory||{},ld=s.load||{},tb=mm.device_total_bytes||0,fb=mm.device_free_bytes;
@@ -140,7 +157,7 @@ function rW(s,hl){
  if(!pr&&rs.length)for(const r of rs){cy+=r.mtp_cycles||0;pr+=r.mtp_proposed||0;ac+=r.mtp_accepted||0;}
  const rt=sp.acceptance_rate!=null?100*sp.acceptance_rate:(pr?100*ac/pr:null);
  KV($('sk'),[['Spec',sp.kind||(sp.enabled===false?'off':(pr?'active':'idle'))],['Accept',rt!=null?F(rt,1)+'%':'-'],['Tok/Cyc',cy?F(1+ac/cy,2):'-'],['Acc/Prop',`${ac}/${pr}`]]);
- const tr=s.transport||s.group||s.cluster;
+ const tr=s.group||s.transport||s.cluster;
  if(tr){
   const xr=[['Topo',`r${tr.rank??0}/${tr.world??1}`],['Link',tr.link||tr.transport||tr.mode||'-']];
   if(tr.exchanges!=null)xr.push(['Xchg',String(tr.exchanges)]);
@@ -163,7 +180,7 @@ function rR(s){
  $('rpt').innerHTML=rp.map(r=>{const c=r.capacity||{},ms=r.ewma_ms_per_token;return`<tr><td>${r.index}</td><td class="m">${E(r.endpoint)}</td><td><span class="bg ${r.healthy?'ok':'er'}">${r.healthy?'up':'down'}</span></td><td>${c.slots_busy||0}/${c.slots_total||0}</td><td>${c.queue_depth||0}</td><td>${r.inflight||0} (${r.decode_slots_inflight||0}d)</td><td>${ms>0?F(1e3/ms,1)+' tok/s':'-'}</td><td>${r.ewma_prefill_ms_per_ktok>0?F(r.ewma_prefill_ms_per_ktok,0)+' ms/k':'-'}</td><td>${r.forwarded||0}/${r.failed||0}</td><td>${r.by_session||0}/${r.by_prefix||0}/${r.by_load||0}/${r.by_fanout||0}</td></tr>`;}).join('');
 }
 async function tick(){
- if(paused)return;
+ if(paused||benchBusy||document.hidden)return;
  try{
   if(mode===null){
    const pr=await fetch('/router/status',{headers:H()});
@@ -177,26 +194,40 @@ async function tick(){
   }
   $('err').classList.add('h');
  }catch(e){$('err').textContent='Poll: '+e.message;$('err').classList.remove('h');}
- finally{clearTimeout(tm);if(!paused)tm=setTimeout(tick,1500);}
+ finally{clearTimeout(tm);if(!paused&&!benchBusy&&!document.hidden)tm=setTimeout(tick,1500);}
 }
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!paused&&!benchBusy){clearTimeout(tm);tick();}});
+$('cx').onclick=()=>{if(ac)ac.abort();};
 $('cs').onclick=async()=>{
  const p=$('ci').value.trim();if(!p)return;
- const o=$('co'),rc=$('cr');o.textContent='';rc.textContent='Streaming...';$('cs').disabled=true;
+ const o=$('co'),rc=$('cr'),th=$('ct'),cd=$('cd');
+ o.textContent='';th.textContent='';cd.classList.add('h');cd.open=true;
+ rc.textContent='Streaming...';$('cs').disabled=true;$('cx').disabled=false;
+ ac=new AbortController();
  try{
-  const res=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json',...H()},body:JSON.stringify({model:mid||'strix',messages:[{role:'user',content:p}],stream:true,max_tokens:256})});
+  const res=await fetch('/v1/chat/completions',{method:'POST',signal:ac.signal,headers:{'Content-Type':'application/json',...H()},body:JSON.stringify({model:mid||'strix',messages:[{role:'user',content:p}],stream:true,max_tokens:1024})});
   if(!res.ok){o.textContent=await res.text();rc.textContent='HTTP '+res.status;return;}
-  const rd=res.body.getReader(),dc=new TextDecoder();let bf='',ls=null;
+  const rd=res.body.getReader(),dc=new TextDecoder();let bf='',ls=null,se=null,got=false;
   for(;;){
    const {done,value}=await rd.read();if(done)break;bf+=dc.decode(value,{stream:true});
    let i;while((i=bf.indexOf('\n'))>=0){
     const ln=bf.slice(0,i).trim();bf=bf.slice(i+1);if(!ln.startsWith('data:'))continue;
     const d=ln.slice(5).trim();if(!d||d==='[DONE]')continue;
-    try{const j=JSON.parse(d),dl=j.choices&&j.choices[0]&&j.choices[0].delta;if(dl&&dl.content)o.textContent+=dl.content;if(j.strix)ls=j.strix;}catch(_){}
+    try{
+     const j=JSON.parse(d);
+     if(j.error){se=typeof j.error==='string'?j.error:(j.error.message||JSON.stringify(j.error));continue;}
+     const dl=j.choices&&j.choices[0]&&j.choices[0].delta;
+     if(dl){const r=dl.reasoning_content||dl.reasoning;if(r){cd.classList.remove('h');th.textContent+=r;got=true;}if(dl.content){o.textContent+=dl.content;got=true;}}
+     if(j.strix)ls=j.strix;
+    }catch(_){}
    }
   }
-  rc.textContent=ls?`pf ${F(ls.prefill_ms,0)}ms · dec ${F(ls.decode_tokens_per_second??ls.decode_tok_s,1)} tok/s · cache ${ls.cached_tokens??0} · draft ${ls.mtp_accepted??0}/${ls.mtp_proposed??0}`:'Done.';
- }catch(e){rc.textContent='Err: '+e.message;}finally{$('cs').disabled=false;}
+  if(se){rc.textContent='Err: '+se;if(!o.textContent)o.textContent=se;}
+  else rc.textContent=ls?`pf ${F(ls.prefill_ms,0)}ms · dec ${F(ls.decode_tokens_per_second??ls.decode_tok_s,1)} tok/s · cache ${ls.cached_tokens??0} · draft ${ls.mtp_accepted??0}/${ls.mtp_proposed??0}`:(got?'Done.':'Empty reply.');
+ }catch(e){rc.textContent=e.name==='AbortError'?'Stopped.':'Err: '+e.message;}
+ finally{ac=null;$('cs').disabled=false;$('cx').disabled=true;}
 };
+if(location.hash.includes('bench'))setTab('bench');
 tick();
 })();
 </script>

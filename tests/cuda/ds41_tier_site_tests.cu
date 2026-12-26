@@ -5,7 +5,7 @@
 #include "strix/cuda/ds41_tier_site.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
 
-#include <strix_stream/ss.h>
+#include <tierstream/ts.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -532,11 +532,403 @@ void exercise_rot_lut(const dc::GgufExpertReader& reader, dc::RoutedFormat fmt, 
             "rot-lut ExpertSweep (VRAM+pinned+file) raw output must match CPU routed_reference bit for bit");
     std::printf("EXACT rot-lut (%s): TierSite (R=1, R=4 eager+graph) & ExpertSweep (VRAM+pinned+file) bitwise == CPU ref\n", label);
 }
+// A real direct-I/O descriptor with a smaller expert count. Six persistent
+// slots force the 16-expert prompt through both halves of the ring repeatedly.
+void exercise_native() {
+    constexpr unsigned rows = 704, H = 5120, I = 2304, plane = H*I/2;
+    dc::MoeShape shape{H, I, experts, k, 10.f, dc::RoutedFormat::native_mxfp4};
+    require(shape.expert_bytes() == 18800640, "native unit bytes");
+    Fixture file;
+    {
+        std::ofstream out(file.path, std::ios::binary);
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        std::vector<unsigned char> unit(shape.expert_bytes());
+        unit[0] = unit[plane] = unit[2*plane] = 2;  // +1 at (0,0)
+        std::fill(unit.begin()+3*plane, unit.end(), 127);
+        for (unsigned e = 0; e < 2*experts; ++e) {
+            unit[3*plane + H*I/32] = static_cast<unsigned char>(119+e%experts);
+            out.write(reinterpret_cast<const char*>(unit.data()), unit.size());
+        }
+    }
+    const auto json = std::string(R"({"schema":"strix-stream/desc-v1","engine":"ds41","unit_align":256,"sources":[{"path":")")
+        + file.path.generic_string() + R"(","align":4096}],"layers":[{"index":0,"kind":"moe","n_units":16,"top_k":6,)"
+        R"("parts":[{"name":"expert","source":0,"format":"x-ds41-mxfp4-e8m0","offset":0,"stride":18800640,"bytes":18800640}]},)"
+        R"({"index":1,"kind":"moe","n_units":16,"top_k":6,"parts":[{"name":"expert","source":0,)"
+        R"("format":"x-ds41-mxfp4-e8m0","offset":300810240,"stride":18800640,"bytes":18800640}]}]})";
+    ts_desc* parsed = nullptr;
+    if (ts_desc_from_json(json.data(), json.size(), &parsed) != TS_OK) throw std::runtime_error(ts_last_error());
+    std::unique_ptr<ts_desc, decltype(&ts_desc_free)> descriptor(parsed, ts_desc_free);
+    dc::TierSiteOptions opts;
+    opts.layers = 2;
+    opts.max_rows = max_rows;
+    opts.prompt_rows = rows;
+    opts.slots = 8;
+    opts.spare_slots = opts.spare_target = opts.host_spares = 2;
+    opts.pinned_units = 2;
+    opts.device_bytes = 3ULL << 30;
+    opts.host_bytes = 1ULL << 30;
+    opts.hits_first = true;
+    std::vector<std::vector<float>> samples;
+    std::vector<float> reference;
+    dc::Stream stream;
+    dc::DeviceBuffer<float> x, weights, shared, raw, y;
+    dc::DeviceBuffer<unsigned> ids;
+    dc::DeviceBuffer<std::uint8_t> workspace;
+    x.upload(std::vector<float>(rows*H, 1.f));
+    weights.upload(std::vector<float>(rows*k, 1.f));
+    shared.upload(std::vector<float>(rows*H, 0.f));
+    raw.resize(rows*k*H);
+    y.resize(rows*H);
+    workspace.resize(dc::moe_layer_workspace_bytes(rows, shape));
+    std::vector<unsigned> route(rows*k);
+    for (unsigned i = 0; i < route.size(); ++i) route[i] = (5*i)%experts;
+    ids.upload(route);
+    for (bool split : {false, true}) {
+        opts.ooo_subset = split;
+        unsigned sample = 0;
+        opts.marginal_shadow = !split;
+        opts.seed_heat.assign(layers * experts, 7);
+        dc::TierSite site(parsed, shape, opts);
+        for (unsigned n : {1U, rows, 4U, 6U}) {
+            const bool prompt = n == rows;
+            if (!prompt) site.begin_token(stream.get());
+            for (unsigned l = 0; l < opts.layers; ++l) {
+                site.enqueue(l, n, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
+                             raw.get(), y.get(), {}, {}, stream.get(), nullptr, nullptr, nullptr, nullptr, nullptr, x.get(), prompt);
+                stream.sync();
+                const auto result = raw.download(n*k*H);
+                if (prompt && !split) reference = result;
+                for (const auto& data : {result, y.download(n*H)}) {
+                    if (!split) samples.push_back(data);
+                    else {
+                        const auto& expected = samples.at(sample++);
+                        require(expected.size() == data.size() &&
+                                std::memcmp(data.data(), expected.data(), data.size()*sizeof(float)) == 0,
+                                "native subset raw or combine changed bits");
+                    }
+                }
+                for (unsigned i = 0; i < n*k; ++i) {
+                    float ref = std::ldexp(1.f/(1.f+std::exp(-1.f)), int(route[i])-8);
+                    require(std::abs(result[i*H]-ref) < ref*1.e-5f, "native routed contribution mismatch");
+                }
+            }
+            if (!prompt) site.finish_segments(stream.get());
+            stream.sync();
+            if (!prompt) site.end_token(n);
+            if (!prompt && !split && site.marginal_shadow() && n >= 4) {
+                const auto& shadow = *site.marginal_shadow();
+                require(shadow.rows == n && shadow.cold[3] == 0, "repeated IDs charged twice");
+            }
+        }
+        if (!split) {
+            auto counts = site.residency_heat();
+            std::vector<std::uint64_t> expected(layers * experts, 7);
+            for (unsigned l = 0; l < layers; ++l)
+                for (auto n : {1U, 4U, 6U})
+                    for (unsigned i = 0; i < n * k; ++i) ++expected[l * experts + route[i]];
+            require(counts == expected, "decode heat by physical ID");
+        }
+    }
+    opts.seed_heat.clear();
+    opts.marginal_shadow = false;
+    opts.ooo_subset = false;
+    opts.layer_span = strix::exec::SpanPolicy::native_file();
+    opts.slots = 14;
+    opts.spare_slots = opts.spare_target = 8;
+    opts.disk_prefetch = true;
+    opts.disk_queue = 4;
+    opts.disk_landings = 8;
+    dc::TierSite span(parsed, shape, opts);
+    opts.disk_prefetch = false;
+    opts.disk_queue = 0;
+    opts.disk_landings = 0;
+    const auto warm = span.residency();
+    for (unsigned l = 0; l < opts.layers; ++l)
+        span.enqueue(l, rows, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
+                     raw.get(), y.get(), {}, {}, stream.get(), nullptr, nullptr, nullptr, nullptr, nullptr, x.get(), true);
+    stream.sync();
+    const auto actual = raw.download(rows*k*H);
+    require(!std::memcmp(actual.data(), reference.data(), actual.size()*sizeof(float)), "native span differs from grouped prompt");
+    const auto after = span.residency();
+    for (auto e : warm) require(std::find(after.begin(), after.end(), e) != after.end(), "span evicted warm expert");
+    require(span.tier3_json().find("\"prompt_prefetches\":1") != std::string::npos, "missing span lookahead");
+    // With no decode predictions, prompt promotions must stay out of the first delta.
+    span.begin_token(stream.get());
+    for (unsigned l = 0; l < opts.layers; ++l)
+        span.enqueue(l, 1, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
+                     raw.get(), y.get(), {}, {}, stream.get(), nullptr, nullptr, nullptr, nullptr, nullptr, x.get());
+    span.finish_segments(stream.get());
+    stream.sync();
+    span.end_token();
+    (void)span.collect();
+    require(span.stats().landing_promoted == 0, "prompt landings billed to decode");
+    opts.slots = opts.spare_slots + experts;
+    for (unsigned e = 0; e < experts; ++e) opts.seed.push_back(experts + e);
+    dc::TierSite covered(parsed, shape, opts);
+    for (unsigned l = 0; l < opts.layers; ++l)
+        covered.enqueue(l, rows, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
+                        raw.get(), y.get(), {}, {}, stream.get(), nullptr, nullptr, nullptr, nullptr, nullptr, x.get(), true);
+    stream.sync();
+    const auto direct = raw.download(rows*k*H);
+    require(!std::memcmp(direct.data(), reference.data(), direct.size()*sizeof(float)), "resident span differs from grouped prompt");
+    cudaDeviceProp props{};
+    int device = 0;
+    STRIX_CUDA_CHECK(cudaGetDevice(&device));
+    STRIX_CUDA_CHECK(cudaGetDeviceProperties(&props, device));
+    if (props.major == 12 && props.minor == 0) {
+        constexpr unsigned packed_rows = 1153;
+        opts.prompt_rows = packed_rows;
+        x.resize(packed_rows*H);
+        x.upload(std::vector<float>(packed_rows*H, 1.f));
+        weights.resize(packed_rows*k);
+        weights.upload(std::vector<float>(packed_rows*k, 1.f));
+        shared.resize(packed_rows*H);
+        shared.zero();
+        raw.resize(packed_rows*k*H);
+        y.resize(packed_rows*H);
+        workspace.resize(dc::moe_layer_workspace_bytes(packed_rows, shape));
+        route.resize(packed_rows*k);
+        ids.resize(packed_rows*k);
+        // Force one group across the 1024-row scratch boundary, with an
+        // uneven tail and a different contribution order on every row.
+        for (unsigned i = 0; i < route.size(); ++i) route[i] = (i + i/k) % k;
+        ids.upload(route);
+        opts.seed.clear();
+        opts.spare_slots = opts.spare_target = 24;
+        opts.slots = 30;
+        const auto packed = [&](bool tiled) {
+            auto config = opts;
+            if (!tiled) config.layer_span = {};
+            dc::TierSite fast(parsed, shape, config);
+            raw.zero();
+            fast.enqueue(0, packed_rows, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
+                         raw.get(), y.get(), {}, {}, stream.get(), nullptr, nullptr, nullptr, nullptr, nullptr, x.get(), true);
+            stream.sync();
+            return raw.download();
+        };
+        for (bool fast_mode : {false, true}) {
+            opts.native_mxfp4_fast = fast_mode;
+            const auto full = packed(false);
+            const auto tiled = packed(true);
+            require(full.front() != 0.f && full.back() == 0.f && full[(packed_rows*k-1)*H] != 0.f &&
+                    !std::memcmp(full.data(), tiled.data(), full.size()*sizeof(float)), "route tile changed contributions");
+        }
+    }
+    // Verify zero-sync 2-tier (VRAM + mapped pinned DDR5) subset mode:
+    // eager + CUDA Graph capture/replay must match DG reference bit-for-bit,
+    // and collect() must report exact VRAM miss counts.
+    {
+        auto gopts = opts;
+        gopts.ooo_subset = true;
+        gopts.native_mxfp4_fast = false;
+        gopts.pinned_units = 0xFFFFFFFFU;  // all non-VRAM experts in mapped pinned DDR5
+        gopts.marginal_shadow = false;
+        gopts.seed_heat.clear();
+        gopts.layer_span = {};
+        gopts.disk_prefetch = false;
+        gopts.disk_queue = 0;
+        gopts.disk_landings = 0;
+        gopts.slots = 8;
+        gopts.spare_slots = gopts.spare_target = gopts.host_spares = 2;
+        gopts.prompt_rows = rows;
+        gopts.max_rows = max_rows;
+        std::vector<unsigned> restore_route(rows * k);
+        for (unsigned i = 0; i < restore_route.size(); ++i) restore_route[i] = (5 * i) % experts;
+        ids.upload(restore_route);
+        dc::TierSite gsite(parsed, shape, gopts);
+        const unsigned gr = 4U;
+        // Capture full multi-layer decode graph (impossible with blocking cudaEventSynchronize).
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        STRIX_CUDA_CHECK(cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal));
+        for (unsigned l = 0; l < gopts.layers; ++l)
+            gsite.enqueue(l, gr, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
+                          raw.get(), y.get(), {}, {}, stream.get(), nullptr, nullptr, nullptr, nullptr, nullptr, x.get(), false);
+        STRIX_CUDA_CHECK(cudaStreamEndCapture(stream.get(), &graph));
+        STRIX_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+        STRIX_CUDA_CHECK(cudaGraphDestroy(graph));
+
+        raw.zero();
+        y.zero();
+        gsite.begin_token(stream.get());
+        STRIX_CUDA_CHECK(cudaGraphLaunch(exec, stream.get()));
+        gsite.finish_segments(stream.get());
+        stream.sync();
+        gsite.end_token(gr);
+        const auto timeline = gsite.collect();
+        require(timeline.size() == gopts.layers && gsite.stats().lookups > 0U && gsite.stats().misses > 0U,
+                "zero-sync graph subset stats missing");
+        const auto got_raw = raw.download(gr * k * H);
+        const auto got_y = y.download(gr * H);
+        // Samples index: n=1 (2 layers * 2), n=rows (2 layers * 2), n=4 layer 1 is sample index 10/11.
+        const auto& exp_raw = samples.at(10);
+        const auto& exp_y = samples.at(11);
+        require(exp_raw.size() == got_raw.size() &&
+                std::memcmp(exp_raw.data(), got_raw.data(), exp_raw.size() * sizeof(float)) == 0,
+                "zero-sync CUDA Graph native subset raw mismatch");
+        require(exp_y.size() == got_y.size() &&
+                std::memcmp(exp_y.data(), got_y.data(), exp_y.size() * sizeof(float)) == 0,
+                "zero-sync CUDA Graph native subset combine mismatch");
+        STRIX_CUDA_CHECK(cudaGraphExecDestroy(exec));
+        if (dc::TierSite::can_reset_cache()) {
+            gsite.reset_cache();
+            gsite.begin_token(stream.get());
+            for (unsigned l = 0; l < gopts.layers; ++l)
+                gsite.enqueue(l, 1U, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
+                              raw.get(), y.get(), {}, {}, stream.get(), nullptr, nullptr, nullptr, nullptr, nullptr, x.get(), false);
+            gsite.finish_segments(stream.get());
+            stream.sync();
+            gsite.end_token(1U);
+            const auto r1_raw = raw.download(k * H);
+            require(std::memcmp(samples.at(2).data(), r1_raw.data(), r1_raw.size() * sizeof(float)) == 0,
+                    "zero-sync native subset reset_cache mismatch");
+        }
+    }
+    // Single-row cold-miss path with disk landings and hits_first=false (exercises
+    // early gate+up projection and device-side physical slot resolution when STRIX_EARLY_GATE_UP=1).
+    {
+        dc::TierSiteOptions eopts = opts;
+        eopts.ooo_subset = false;
+        eopts.hits_first = false;
+        eopts.native_mxfp4_fast = false;
+        eopts.marginal_shadow = false;
+        eopts.layer_span = {};
+        eopts.slots = 8;
+        eopts.spare_slots = eopts.spare_target = 2;
+        eopts.host_spares = 2;
+        eopts.pinned_units = 2;
+        eopts.host_bytes = 1ULL << 30;
+        eopts.disk_prefetch = true;
+        eopts.disk_queue = 4;
+        eopts.disk_landings = 8;
+        dc::TierSite esite(parsed, shape, eopts);
+        esite.begin_token(stream.get());
+        for (unsigned l = 0; l < eopts.layers; ++l) {
+            raw.zero();
+            y.zero();
+            esite.enqueue(l, 1U, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
+                          raw.get(), y.get(), {}, {}, stream.get(), nullptr, nullptr, nullptr, nullptr, nullptr, x.get(), false);
+            stream.sync();
+            const auto got_raw = raw.download(k * H);
+            const auto got_y = y.download(H);
+            const auto& exp_raw = samples.at(l * 2U);
+            const auto& exp_y = samples.at(l * 2U + 1U);
+            require(std::memcmp(exp_raw.data(), got_raw.data(), exp_raw.size() * sizeof(float)) == 0,
+                    "native early-eligible single-row raw mismatch");
+            require(std::memcmp(exp_y.data(), got_y.data(), exp_y.size() * sizeof(float)) == 0,
+                    "native early-eligible single-row combine mismatch");
+        }
+        esite.finish_segments(stream.get());
+        stream.sync();
+        esite.end_token(1U);
+    }
+    std::puts("native MXFP4 direct-I/O decode, grouped prompt, zero-sync graph and bitwise span passed");
+}
+
+void bench_native_subsets() {
+    constexpr unsigned bench_layers = 8, bench_experts = 16, H = 5120, I = 2304, plane = H * I / 2;
+    dc::MoeShape shape{H, I, bench_experts, k, 10.f, dc::RoutedFormat::native_mxfp4};
+    Fixture file;
+    {
+        std::ofstream out(file.path, std::ios::binary);
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        std::vector<unsigned char> unit(shape.expert_bytes());
+        unit[0] = unit[plane] = unit[2 * plane] = 2;
+        std::fill(unit.begin() + 3 * plane, unit.end(), 127);
+        for (unsigned e = 0; e < bench_experts; ++e) {
+            unit[3 * plane + H * I / 32] = static_cast<unsigned char>(119 + e % bench_experts);
+            out.write(reinterpret_cast<const char*>(unit.data()), unit.size());
+        }
+    }
+    std::string json = std::string(R"({"schema":"strix-stream/desc-v1","engine":"ds41","unit_align":256,"sources":[{"path":")")
+        + file.path.generic_string() + R"(","align":4096}],"layers":[)";
+    for (unsigned l = 0; l < bench_layers; ++l) {
+        if (l) json += ",";
+        json += R"({"index":)" + std::to_string(l)
+            + R"(,"kind":"moe","n_units":16,"top_k":6,"parts":[{"name":"expert","source":0,"format":"x-ds41-mxfp4-e8m0","offset":0,"stride":18800640,"bytes":18800640}]})";
+    }
+    json += "]}";
+    ts_desc* parsed = nullptr;
+    if (ts_desc_from_json(json.data(), json.size(), &parsed) != TS_OK) throw std::runtime_error(ts_last_error());
+    std::unique_ptr<ts_desc, decltype(&ts_desc_free)> descriptor(parsed, ts_desc_free);
+
+    dc::TierSiteOptions opts;
+    opts.layers = bench_layers;
+    opts.max_rows = 4;
+    opts.slots = bench_layers * bench_experts;  // 126 VRAM residents + 2 mapped pinned experts
+    opts.spare_slots = opts.spare_target = opts.host_spares = 2;
+    opts.pinned_units = 0xFFFFFFFFU;
+    opts.device_bytes = 4ULL << 30;
+    opts.host_bytes = 1ULL << 30;
+    opts.ooo_subset = true;
+    dc::TierSite site(parsed, shape, opts);
+
+    dc::Stream stream;
+    dc::DeviceBuffer<float> x(H), weights(k), shared(H), raw(k * H), y(H);
+    dc::DeviceBuffer<unsigned> ids(k);
+    dc::DeviceBuffer<std::uint8_t> workspace(dc::moe_layer_workspace_bytes(opts.max_rows, shape));
+    x.upload(std::vector<float>(H, 1.f));
+    weights.upload(std::vector<float>(k, 1.f));
+    shared.upload(std::vector<float>(H, 0.f));
+    ids.upload(std::vector<unsigned>{0, 1, 2, 3, 4, 5});
+
+    auto step_eager = [&] {
+        site.begin_token(stream.get());
+        for (unsigned l = 0; l < bench_layers; ++l)
+            site.enqueue(l, 1U, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
+                         raw.get(), y.get(), {}, {}, stream.get(), nullptr, nullptr, nullptr, nullptr, nullptr, x.get(), false);
+        site.finish_segments(stream.get());
+        stream.sync();
+        site.end_token(1U);
+    };
+    for (int i = 0; i < 3; ++i) step_eager();
+    constexpr int reps = 30;
+    const auto t0 = Clock::now();
+    for (int i = 0; i < reps; ++i) step_eager();
+    const double eager_us = std::chrono::duration<double, std::micro>(Clock::now() - t0).count() / reps;
+    double graph_us = -1.0;
+    try {
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        STRIX_CUDA_CHECK(cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal));
+        for (unsigned l = 0; l < bench_layers; ++l)
+            site.enqueue(l, 1U, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
+                         raw.get(), y.get(), {}, {}, stream.get(), nullptr, nullptr, nullptr, nullptr, nullptr, x.get(), false);
+        STRIX_CUDA_CHECK(cudaStreamEndCapture(stream.get(), &graph));
+        STRIX_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+        STRIX_CUDA_CHECK(cudaGraphDestroy(graph));
+        auto step_graph = [&] {
+            site.begin_token(stream.get());
+            STRIX_CUDA_CHECK(cudaGraphLaunch(exec, stream.get()));
+            site.finish_segments(stream.get());
+            stream.sync();
+            site.end_token(1U);
+        };
+        for (int i = 0; i < 3; ++i) step_graph();
+        const auto tg0 = Clock::now();
+        for (int i = 0; i < reps; ++i) step_graph();
+        graph_us = std::chrono::duration<double, std::micro>(Clock::now() - tg0).count() / reps;
+        STRIX_CUDA_CHECK(cudaGraphExecDestroy(exec));
+    } catch (...) {
+        graph_us = -1.0;
+    }
+    std::printf("native_subset_bench layers=%u eager_us=%.2f eager_40L_ms=%.3f graph_us=%.2f graph_40L_ms=%.3f\n",
+                bench_layers, eager_us, (eager_us / bench_layers) * 40.0 / 1000.0,
+                graph_us, graph_us > 0 ? (graph_us / bench_layers) * 40.0 / 1000.0 : -1.0);
+}
 }  // namespace
 
 int main(int argc, char** argv) try {
     const auto device = dc::select_device(0);
     std::printf("device %s sm_%d%d\n", device.name.c_str(), device.major, device.minor);
+    if (argc > 1 && std::string(argv[1]) == "--native") {
+        exercise_native();
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--native-bench") {
+        bench_native_subsets();
+        return 0;
+    }
     Fixture fixture;
     fixture.write();
     dc::GgufExpertReader reader(fixture.path.string());

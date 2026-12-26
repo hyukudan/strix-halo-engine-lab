@@ -28,11 +28,11 @@ struct Control {
     std::uint32_t op[63]{};  // 63: the block keeps 512 bytes with the scheduler fields
     // prefill: slot, prompt tokens (they follow in exchanges of kTokensPerMessage), the cache's resume boundary, shared
     // boundary and key as rank 0 found them, flags (bit 0: plan the capture boundaries)
-    std::uint32_t pslot = 0, plen = 0, presume = 0, pshared = 0, pflags = 0;  // step: plen tags speculative verification, pflags is the sampled row mask
+    std::uint32_t pslot = 0, plen = 0, presume = 0, pshared = 0, pflags = 0;  // step: plen tags speculative verification, pflags is the low 32 bits of the sampled row mask
     std::uint32_t commits = 0;  // DSpark windows: the count of commit[] below
     std::uint32_t pbudget = 0;  // STRIX_DS41_SERVE_SCHED=interleave: the prefill_unit budget
     std::uint64_t pkey = 0;
-    std::uint32_t reserved_prefill[3]{};
+    std::uint32_t reserved_prefill[3]{};  // step: [0] is the high 32 bits of the sampled row mask; prefill: [1] is ephemeral_prefix in cache blocks
     std::uint32_t pend = 0;  // STRIX_DS41_SERVE_SCHED=interleave: the prefill_unit end row; step: prompt-lookup window slots
     std::uint64_t prefix_bytes = 0;  // prefill_group: sampled members by index
     // Session snapshots (step/prefill/heartbeat: snaps = slots whose state at a
@@ -56,6 +56,14 @@ struct Control {
 using Frame = pair::ControlFrame<512>;
 inline constexpr std::size_t kControlFields = offsetof(Control, extra_rows);
 static_assert(kControlFields == 512U);
+
+inline void set_sampled_mask(Control& c, std::uint64_t mask) noexcept {
+    c.pflags = static_cast<std::uint32_t>(mask & 0xffffffffULL);
+    c.reserved_prefill[0] = static_cast<std::uint32_t>(mask >> 32U);
+}
+[[nodiscard]] inline std::uint64_t sampled_mask(const Control& c) noexcept {
+    return static_cast<std::uint64_t>(c.pflags) | (static_cast<std::uint64_t>(c.reserved_prefill[0]) << 32U);
+}
 
 // Rows of the extension exchange at an agreed step row limit: the rows past max_rows up to the limit, so a limit of
 // qualified_max_rows keeps its 8-row (64-byte) extension whatever extended_max_rows is.

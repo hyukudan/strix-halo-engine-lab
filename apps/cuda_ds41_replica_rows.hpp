@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <span>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -27,9 +28,14 @@ public:
         }
     }
 
+    template<class Transaction, class Result, class Gate>
+    auto accept(Transaction& transaction, std::initializer_list<std::uint32_t> rows, const Result& result, Gate&& gate) {
+        return accept(transaction, std::span(rows.begin(), rows.size()), result, gate);
+    }
+
     // The result owns the batch until the transaction and Engram gates accept.
     template<class Transaction, class Result, class Gate>
-    auto accept(Transaction& transaction, const std::vector<std::uint32_t>& rows, const Result& result, Gate&& gate) {
+    auto accept(Transaction& transaction, std::span<const std::uint32_t> rows, const Result& result, Gate&& gate) {
         transaction.end(static_cast<std::uint32_t>(rows.size()));
         const auto boundary = std::chrono::steady_clock::now();
         gate(result);
@@ -39,7 +45,7 @@ public:
 
 private:
     template<class Result>
-    void append(const std::vector<std::uint32_t>& rows, const Result& result) {
+    void append(std::span<const std::uint32_t> rows, const Result& result) {
         if (!files_[0].is_open()) return;
         if (result.logits.size() != rows.size() * 129280 || result.tokens.size() != rows.size())
             throw std::runtime_error("qualification dump needs full raw logits");

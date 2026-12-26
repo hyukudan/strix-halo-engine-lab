@@ -11,12 +11,16 @@
         check(hipGetDevice(&device), "replay device");
         check(hipDeviceGetAttribute(&khz, hipDeviceAttributeClockRate, device), "replay clock");
         if (khz <= 0) return nullptr;
-        // STRIX_DIST_GPU_FUSED_PAIR=1: a pair with nothing between its scatter and gather records one launch when
-        // its grid fits the compute-unit count (co-resident). Same words, checksums and headers; off = two launches.
-        if (strix::envcfg::flag("STRIX_DIST_GPU_FUSED_PAIR", false)) {
+        // STRIX_DIST_GPU_FUSED_PAIR (default on; 0 disables): a pair with nothing between its scatter and gather records
+        // one launch when its grid fits the device's co-resident workgroup capacity (multiprocessors * active blocks per
+        // multiprocessor). Same words, checksums and headers; off = two launches.
+        if (strix::envcfg::flag("STRIX_DIST_GPU_FUSED_PAIR", true)) {
             int units = 0;
             check(hipDeviceGetAttribute(&units, hipDeviceAttributeMultiprocessorCount, device), "replay compute units");
-            fused_limit_ = units > 0 ? static_cast<unsigned>(units) : 0U;
+            const unsigned per_mp = units > 0 ? direct_replay_fused_blocks_per_mp() : 0U;
+            const auto total = static_cast<std::uint64_t>(units > 0 ? units : 0) * per_mp;
+            fused_limit_ = total > std::numeric_limits<unsigned>::max()
+                ? std::numeric_limits<unsigned>::max() : static_cast<unsigned>(total);
         }
         replay_view_.budget = xport::wait_budget_ticks(options_.timeout, static_cast<std::uint64_t>(khz));
         if (!replay_view_.budget) return nullptr;
@@ -159,4 +163,4 @@
     const Round* prepared_ = nullptr;
     bool replaying_ = false;
     bool replay_coherent_ = true;
-    unsigned fused_limit_ = 0;  // STRIX_DIST_GPU_FUSED_PAIR: compute units when on, else 0 (two launches)
+    unsigned fused_limit_ = 0;  // STRIX_DIST_GPU_FUSED_PAIR: co-resident workgroups when on, else 0 (two launches)

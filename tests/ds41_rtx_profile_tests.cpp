@@ -163,7 +163,18 @@ int main() {
     CHECK(pf::select(in({}, {{"STRIX_DS41_PROFILE", "fast"}})).name == pf::Name::fast);
     CHECK(pf::select(in({"--profile", "quality"}, {{"STRIX_DS41_PROFILE", "fast"}})).name == pf::Name::quality);
     CHECK(pf::select(in({}, {{"STRIX_DS41_PROFILE", ""}})).name == pf::Name::standard);
-    CHECK(throws({"--profile", "turbo"}));
+    const auto turbo = run({"--profile", "turbo"});
+    CHECK(turbo.name == pf::Name::turbo);
+    CHECK(turbo.qualification() == fast.qualification() && turbo.pending() == fast.pending());
+    CHECK(run({"--profile", "turbo", "--fast-attention"}).qualification() == "unqualified: fast_attention");
+    try {
+        (void)run({"--profile", "turbo"}, {}, pf::App::prefill_service);
+        CHECK(false);
+    } catch (const std::invalid_argument&) {
+        // The prefill service has no turbo cache namespace.
+    }
+    for (const auto& entry : run({"--profile", "fast"}).entries)
+        CHECK(value(turbo, entry.lever->name.data()) == entry.value);
     CHECK(throws({"--profile"}));
     CHECK(throws({}, {{"STRIX_DS41_PROFILE", "Fast"}}));
     CHECK(!pf::select(in({})).allow_pending);
@@ -318,19 +329,19 @@ int main() {
             Case{{}, {}}, Case{{"--profile", "exact"}, {}}, Case{{"--profile", "default"}, {}}, Case{{}, {{"STRIX_DS41_PROFILE", "exact"}}}};
         for (const auto& [args, env] : words) {
             const auto rep = pf::resolve(pf::App::replica, in(args, env));
-            CHECK(rep.json().size() == 3490U && strix::host_fnv::text(rep.json()) == 0x889cc45a9b2ea687ULL);
+            CHECK(rep.json().size() == 3515U && strix::host_fnv::text(rep.json()) == 0x221792df3a017163ULL);
             CHECK(pf::resolve(pf::App::prefill_service, in(args, env)).json() == service_json);
             CHECK(rep.qualification() == "qualified" && rep.pending().empty() == false);  // prompt_layer_major pending, as today
         }
         // fast: the replica's receipt is today's; the service lists its fast rows as pending and applies nothing new
-        CHECK(strix::host_fnv::text(run({"--profile", "fast"}).json()) == 0x4dda1d30593a3d14ULL);
+        CHECK(strix::host_fnv::text(run({"--profile", "fast"}).json()) == 0xce0714fa27b40406ULL);
         const auto sf = run({"--profile", "fast"}, {}, pf::App::prefill_service);
         CHECK(sf.on("host_promote") && !sf.on("batch_long") && !sf.on("fp16_dense_prefill"));
         CHECK(status(sf, "batch_long") == "pending" && status(sf, "fp16_dense_prefill") == "pending");
         CHECK(sf.qualification() == "qualified");
     }
     // Replica and service resolve the same word through the same function: same name / allow-pending, the same
-    // --baseline and STRIX_DS41_RTX_BASELINE=1 reading, turbo refused by both.
+    // --baseline and STRIX_DS41_RTX_BASELINE=1 reading, turbo inherits fast.
     {
         const std::vector<Case> cases = {
             Case{{"--profile", "fast"}, {}}, Case{{"--profile", "exact", "--allow-pending"}, {}}, Case{{}, {{"STRIX_DS41_PROFILE", "fast"}}},
@@ -345,7 +356,7 @@ int main() {
         CHECK(!run({}, {{"STRIX_DS41_RTX_BASELINE", "1"}}, pf::App::prefill_service).on("host_promote"));
         CHECK(!run({}, {{"STRIX_DS41_RTX_BASELINE", "1"}}).on("lean_state"));
         CHECK(run({"--baseline", "--host-promote"}, {}, pf::App::prefill_service).on("host_promote"));
-        CHECK(throws({"--profile", "turbo"}) && throws({"--profile", "bogus"}) && throws({"--profile"}));
+        CHECK(!throws({"--profile", "turbo"}) && throws({"--profile", "bogus"}) && throws({"--profile"}));
         CHECK(pf::parse("exact") == pf::Name::standard && pf::parse("default") == pf::Name::standard);
         CHECK(pf::shared_rows().size() == pf::levers().size());
     }

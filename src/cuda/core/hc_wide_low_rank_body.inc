@@ -829,10 +829,10 @@ bool decode_rows_enabled() {
 // outputs, last block) of RG rows. OG = 1, RG = R (one output, all rows) was the only form; with STRIX_QRTX_HC_ROWS_SPLIT
 // (default) OG/RG follow R so the FP32 rows (R x 40 KB) are read by 320/OG blocks instead of 320 (L2 traffic / OG)
 // while the grid stays >= 160 blocks. Every (row, output) chain, butterfly and tile sum is unchanged: bit-identical.
-template <unsigned R, unsigned OG, unsigned RG>
+template <unsigned R, unsigned OG, unsigned RG, bool Compact = false>
 __global__ __launch_bounds__(512) void hc_projection_rows_kernel(const float* x_rows, const std::int8_t* __restrict__ down_codes,
     const float* __restrict__ down_scales, const float* __restrict__ inject, float* low_rows, float* __restrict__ injection,
-    am::Tables t) {
+    am::Tables t, const std::uint16_t* __restrict__ xin = nullptr, const float* __restrict__ xnorm = nullptr) {
     constexpr unsigned OT = OG > 4U ? OG : 4U;
     __shared__ float tiles[16][OT][RG];
     const unsigned warp = threadIdx.x / 32U, lane = threadIdx.x % 32U;
@@ -849,7 +849,7 @@ __global__ __launch_bounds__(512) void hc_projection_rows_kernel(const float* x_
         float x[RG][4];
 #pragma unroll
         for (unsigned r = 0; r < RG; ++r) {
-            const float4 v = r0 + r < R ? *reinterpret_cast<const float4*>(x_rows + static_cast<std::size_t>(r0 + r) * kNormalizedPitch + f)
+            const float4 v = r0 + r < R ? load_x4<Compact>(x_rows, xin, xnorm, r0 + r, f)
                                         : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
             x[r][0] = v.x; x[r][1] = v.y; x[r][2] = v.z; x[r][3] = v.w;
         }

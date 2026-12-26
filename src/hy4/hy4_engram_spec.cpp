@@ -31,8 +31,8 @@ engram::Spec engram_spec(const EngramPackMeta& m) {
     s.compress_valid = std::min(static_cast<std::uint32_t>(s.compress.size()), m.lookup_table_size);
     s.unmapped = engram::Unmapped::pad;
     s.pad_token = m.pad_token_id;
-    // GGUF F8_E4M3 table without a scale: the reference's per-row amax/448 scale cancels in the per-head RMSNorm.
-    s.row = {m.row_elements, engram::RowScale::none};
+    // GGUF F8_E4M3 table without a scale (RowScale::none), or HF BF16 tables (RowScale::bf16, 192 B/row).
+    s.row = {m.row_elements, m.row_scale};
     s.residency = engram::Residency::file_direct;  // placement may choose host_pinned / device per node
     engram::validate(s);
     // The reference hashes in int64 with a floor modulo; the shared hash is unsigned. Equal when no product wraps.

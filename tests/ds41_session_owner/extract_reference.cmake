@@ -11,6 +11,7 @@ s=pathlib.Path(sys.argv[1]).read_bytes(); o=pathlib.Path(sys.argv[2]);o.mkdir(pa
 control_binding=b'namespace ds_control = strix::deepseek41::serve_control;'
 control_start=control_binding if control_binding in s else b'enum class Command :'
 anchors={
+ 'logit_hash':(b'std::uint64_t fnv_floats(',b'// MemAvailable of this node'),
  'args':(b'struct Args :',b'// Fill only compatible'),
  'control':(control_start,b'// The drafter\'s device bytes'),
  'outcome':(b'struct PrefillOutcome {',b'// The row-split prefill'),

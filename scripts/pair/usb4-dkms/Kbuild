@@ -2,6 +2,6 @@
 obj-m := drivers/thunderbolt/ drivers/net/thunderbolt/
 
 subdir-ccflags-y := -DCONFIG_USB4_GPU_STREAM=1 -DCONFIG_USB4_STREAM_MODULE=1
-subdir-ccflags-y += -I$(src)/include/uapi
+subdir-ccflags-y += -I$(src) -I$(src)/include/uapi
 # The target kernel has its own copy of this header earlier in the search path.
 subdir-ccflags-y += -include $(src)/include/linux/thunderbolt.h

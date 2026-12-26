@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
         cudaDeviceProp prop{};
         STRIX_CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
         std::printf("device %d: %s sm_%d%d, %d SMs\n", device, prop.name, prop.major, prop.minor, prop.multiProcessorCount);
-        ca::RopeTables rope(T + 1);
+        ca::RopeFrequencies rope;
         const auto ring = dev(window_entries(cap));
         const auto kv = dev(kv_entries(T + 1));
         const auto idxc = dev(idx_entries(T + 1));

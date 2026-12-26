@@ -743,6 +743,17 @@ void launch_embedding(
             reinterpret_cast<void*>(output.address), scope->stream);
         return;
     }
+    if (const auto* frontier = current_hip_mtp_window_frontier(); frontier && frontier->token0 &&
+        context.position == frontier->begin) {
+        const auto* scope = current_hip_launch_context();
+        if (!scope || embed_rows_override)
+            throw std::invalid_argument("invalid resident window frontier embedding row");
+        const HipEmbeddingTable table{reinterpret_cast<const void*>(runtime_tensor.address),
+            manifest_tensor.ggml_type, config.hidden_size, static_cast<std::uint32_t>(manifest_tensor.dimensions[1])};
+        launch_hip_embedding_device_row(table, config.output, frontier->token0,
+            reinterpret_cast<void*>(output.address), scope->stream);
+        return;
+    }
     if (const auto* scope = current_hip_launch_context(); scope && scope->mtp_device_drafts &&
         context.position > scope->mtp_window_begin) {
         const auto row = context.position - scope->mtp_window_begin;
@@ -813,7 +824,7 @@ void launch_rows_by_weight(EmbeddingWeightKind kind, const RuntimeTensorBinding&
 // and their outputs sit at one pitch.
 bool launch_embedding_rows(std::span<const ExecutionDispatchContext> rows, void* user_data) {
     if (rows.size() < 2U) return false;
-    if (dist::lockstep::WindowFrontier::get()) return false;
+    if (dist::lockstep::WindowFrontier::get() || current_hip_mtp_window_frontier()) return false;
     if (const auto* scope = current_hip_launch_context(); scope && (scope->graph_capture || scope->mtp_device_drafts)) return false;
     const auto first = prepare_embedding(rows[0], user_data);
     const auto element = static_cast<std::uint64_t>(static_cast<std::uint32_t>(first.config.output));

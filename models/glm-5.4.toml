@@ -1,0 +1,176 @@
+# Host model specification for zai-org/GLM-5.4 (`model_type = "glm_loop"`,
+# `architectures = ["GlmLoopForConditionalGeneration"]`, `transformers_version = "5.28.0"`).
+# Pre-quant descriptive contract only: no executable runtime route or numerical qualification yet.
+#
+# Unresolved tensor-level parity items pending official checkpoint / quantized pack arrival:
+#   1. `loop_damp_gates.{0,1}` (.weight / .bias) exact tensor shapes, pre-norm (RMSNorm) placement,
+#      and scalar vs. vector damping parity against reference outputs.
+#   2. Cycle-1 `prefix_window` KV semantics: unified softmax over cycle-0 top-k (2048) U cycle-1
+#      SWA window [t-127, t] (128), duplicate-index handling, no sink tokens, and cycle-1 indexer
+#      skip / offset reuse parity.
+#   3. Exact MXFP8 (`e4m3` / `ue8m0`, block `[1, 32]`) tensor naming, scale layout, and the 893
+#      `modules_to_not_convert` entries (including MTP layer 78 `eh_proj` / `enorm` / `hnorm` /
+#      `shared_head.norm` and vision tower tensors).
+#   4. 3D MRoPE (`mrope_section = [8, 12, 12]`) + interleaved RoPE parity in MLA and indexer,
+#      and vision projector (`glm_loop_vision` 1024 -> 6144) tensor layout.
+#   5. Target-hardware quantized weight receipts (`rot-lut225` TP2 on 2x Strix Halo UMA,
+#      `TierStream` expert streaming on RTX PRO 6000 96 GiB).
+
+schema = "strix-model/v1"
+name = "glm-5.4"
+architecture = "GlmLoopForConditionalGeneration"
+model_type = "glm_loop"
+
+[graph]
+adapter = "glm-5.4-loop-v1"
+attention_pattern = "indexed_attention"
+ffn_pattern = "dense:0-2,moe:3-77"
+
+[dims]
+hidden = 6144
+layers = 78
+vocab = 154880
+intermediate = 12288
+max_position_embeddings = 1048576
+
+# Declared under [params.loop] until the runtime [loop] table schema supports
+# `prefix_window` KV, `loop_swa_window`, and `damp_gate` recurrence mixing.
+[params.loop]
+prelude_layers = 26
+loop_layers = 28
+coda_layers = 24
+loop_start = 26
+loop_end = 54
+loop_cycles = 2
+effective_visits = 106
+loop_swa_window = 128
+kv_policy = "prefix_window"
+mix = "damp_gate"
+damp_gate_modules = [
+    "model.language_model.loop_damp_gates.0",
+    "model.language_model.loop_damp_gates.1",
+]
+
+[attention]
+kind = "indexed_attention"
+bias = false
+dropout = 0.0
+
+[attention.mla]
+heads = 64
+kv_heads = 64
+q_lora_rank = 2048
+kv_lora_rank = 512
+qk_head_dim = 256
+qk_nope_head_dim = 192
+qk_rope_head_dim = 64
+v_head_dim = 256
+
+[attention.indexer]
+heads = 32
+head_dim = 128
+top_k = 2048
+rope_interleave = true
+share_for_mtp_iteration = true
+full_count = 21
+shared_count = 57
+full_layers = [0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62, 66, 70, 74]
+
+[attention.rope]
+rope_type = "default"
+rope_theta = 8000000.0
+partial_rotary_factor = 1.0
+rope_interleave = true
+mrope_section = [8, 12, 12]
+
+[moe]
+first_k_dense_replace = 3
+dense_layers = 3
+sparse_layers = 75
+experts = 256
+shared = 1
+top_k = 8
+intermediate = 2048
+n_group = 1
+topk_group = 1
+router_dtype = "float32"
+
+[moe.route]
+score = "sigmoid"
+topk_method = "noaux_tc"
+renormalize = true
+scale = 2.5
+
+[extras.mtp]
+layer = 78
+heads = 1
+index_share_for_mtp_iteration = true
+
+[vision]
+model_type = "glm_loop_vision"
+depth = 24
+hidden_size = 1024
+intermediate_size = 4096
+num_heads = 16
+image_size = 448
+in_channels = 3
+patch_size = 14
+temporal_patch_size = 2
+spatial_merge_size = 2
+out_hidden_size = 6144
+projection_intermediate_size = 10240
+hidden_act = "silu"
+rms_norm_eps = 1e-5
+attention_bias = true
+attention_dropout = 0.0
+initializer_range = 0.02
+
+[tokens]
+tie_word_embeddings = false
+eos_token_id = [154820, 154827, 154829]
+pad_token_id = 154820
+image_start_token_id = 154830
+image_end_token_id = 154831
+image_token_id = 154854
+video_start_token_id = 154832
+video_end_token_id = 154833
+video_token_id = 154855
+
+[arithmetic]
+rms_eps = 1e-5
+hidden_act = "silu"
+dtype = "bfloat16"
+route_scale = 2.5
+
+[quantization]
+quant_method = "mxfp8"
+fmt = "e4m3"
+scale_fmt = "ue8m0"
+activation_scheme = "dynamic"
+weight_block_size = [1, 32]
+modules_to_not_convert_count = 893
+
+[weights.role]
+embedding = "bf16"
+head = "bf16"
+attention = "mxfp8"
+dense = "mxfp8"
+experts = "mxfp8"
+router = "bf16"
+norm = "bf16"
+
+[drafter]
+kind = "model"
+
+# Shared resolver columns only; no lever is qualified for GLM-5.4 yet.
+[presets]
+default = "fast"
+
+[presets.exact]
+levers = "exact"
+
+[presets.fast]
+levers = "fast"
+
+[presets.turbo]
+levers = "turbo"

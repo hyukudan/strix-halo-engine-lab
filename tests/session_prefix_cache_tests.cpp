@@ -1,8 +1,11 @@
 #include "strix/session/prefix_cache.hpp"
+#include "strix/env_flags.hpp"
 
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 
 using namespace strix::session;
 namespace {
@@ -98,9 +101,174 @@ void test_complete_leaf() {
   lease = cache.lookup_leaf(ids, id, key);
   require(cache.admit(make({9})) && !cache.leaf_current(lease, ids, id, key), "pressure invalidates a held lease");
 }
+
+void test_fair_eviction_policy_selection() {
+  constexpr const char* key = "STRIX_PREFIX_CACHE_FAIR_EVICT";
+  const char* prev_raw = strix::envcfg::lookup_unrecorded(key);
+  const bool had_prev = prev_raw != nullptr;
+  const std::string prev_val = prev_raw ? prev_raw : "";
+  const auto set_env = [&](const char* value) {
+#ifdef _WIN32
+    require(_putenv_s(key, value ? value : "") == 0, "set env failed");
+#else
+    require((value ? ::setenv(key, value, 1) : ::unsetenv(key)) == 0, "set env failed");
+#endif
+  };
+  struct EnvGuard {
+    std::function<void()> restore;
+    ~EnvGuard() { restore(); }
+  } guard{[&] { set_env(had_prev ? prev_val.c_str() : nullptr); }};
+
+  set_env(nullptr);
+  require(make_cache_owner(1024)->policy().retention == strix::PrefixCacheRetention::lru,
+          "default owner retention is LRU");
+  require(PrefixCache(Policy{}).owner()->policy().retention == strix::PrefixCacheRetention::lru,
+          "default PrefixCache owner retention is LRU");
+
+  Policy fair_policy;
+  fair_policy.eviction = EvictionPolicy::fair;
+  require(PrefixCache(fair_policy).owner()->policy().retention == strix::PrefixCacheRetention::fair,
+          "Policy EvictionPolicy::fair selects fair retention");
+  require(make_cache_owner(1024, nullptr, strix::PrefixCacheRetention::fair)->policy().retention ==
+              strix::PrefixCacheRetention::fair,
+          "explicit make_cache_owner fair retention");
+
+  set_env("1");
+  require(make_cache_owner(1024)->policy().retention == strix::PrefixCacheRetention::fair,
+          "STRIX_PREFIX_CACHE_FAIR_EVICT=1 selects fair retention");
+  require(PrefixCache(Policy{}).owner()->policy().retention == strix::PrefixCacheRetention::fair,
+          "PrefixCache honors STRIX_PREFIX_CACHE_FAIR_EVICT=1");
+
+  set_env("false");
+  require(make_cache_owner(1024)->policy().retention == strix::PrefixCacheRetention::lru,
+          "STRIX_PREFIX_CACHE_FAIR_EVICT=false selects LRU");
+
+  set_env("maybe");
+  bool rejected = false;
+  try {
+    (void)make_cache_owner(1024);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  require(rejected, "invalid STRIX_PREFIX_CACHE_FAIR_EVICT rejected strictly");
+
+  // Scoped PrefixCache under EvictionPolicy::fair:
+  // 1) Frequently reused hot entry survives over cold one-shot scans (unlike pure LRU).
+  set_env(nullptr);
+  {
+    const Identity id{"model", "profile", "state-v1", 2};
+    Policy p{true, true, false, 3, 100000, EvictionPolicy::fair};
+    PrefixCache fair_cache(p);
+    require(fair_cache.admit(make({1, 2}, 100)), "admit hot root");
+    for (int i = 0; i < 6; ++i) {
+      std::uint32_t probe[]{1, 2, 99};
+      require(bool(fair_cache.lookup(probe, id)), "hot root lookup increments reuse");
+    }
+    // Admit two cold one-shot entries so the hot root becomes the oldest (LRU front).
+    require(fair_cache.admit(make({3, 4}, 100)) && fair_cache.admit(make({5, 6}, 100)), "fill cache with cold entries");
+    // Admit a fourth entry: LRU would evict hot root {1,2}, fair must evict cold {3,4} instead!
+    require(fair_cache.admit(make({7, 8}, 100)), "admit fourth entry under fair pressure");
+    std::uint32_t hot_probe[]{1, 2, 99};
+    std::uint32_t cold_probe[]{3, 4, 99};
+    require(bool(fair_cache.lookup(hot_probe, id)), "fair eviction preserves frequently-reused scoped entry");
+    require(!fair_cache.lookup(cold_probe, id), "fair eviction evicts cold one-shot scoped entry");
+  }
+
+  // 2) Scoped PrefixCache under EvictionPolicy::fair is NOT limited by the unscoped 256-entry cap.
+  {
+    Policy p{true, true, false, 300, 10ULL << 20, EvictionPolicy::fair};
+    PrefixCache large_fair(p);
+    for (std::uint32_t i = 0; i < 270U; ++i) {
+      require(large_fair.admit(make({1000U + i}, 16)), "admit >256 scoped entries under fair policy");
+    }
+    require(large_fair.size() == 270U, "scoped fair cache respects policy.max_entries beyond 256");
+  }
+
+  // 3) EvictionPolicy::fair supports completed_turns (turns_enabled() == true).
+  {
+    Policy tp;
+    tp.completed_turns = true;
+    tp.max_entries = 4;
+    tp.max_bytes = 65536;
+    tp.eviction = EvictionPolicy::fair;
+    PrefixCache fair_turns(tp);
+    require(fair_turns.turns_enabled(), "EvictionPolicy::fair enables completed turns");
+
+    Policy fifo_tp = tp;
+    fifo_tp.eviction = EvictionPolicy::fifo;
+    require(!PrefixCache(fifo_tp).turns_enabled(), "EvictionPolicy::fifo still disables completed turns");
+  }
+}
+
+void test_find_longest_prefix_positional_kv() {
+  const Identity id{"model", "profile", "state-v1", 2};
+  PrefixCache cache(Policy{true, true, false, 8, 4096, EvictionPolicy::lru});
+
+  auto pos = make({1, 2, 3, 4}, 10);
+  pos->positional_kv_truncatable = true;
+  require(cache.admit(pos), "admit positional-KV snapshot");
+
+  std::uint32_t diverging[]{1, 2, 3, 9};
+  require(!cache.lookup(diverging, id), "exact lookup rejects diverging tail");
+  auto no_trunc = cache.find_longest_prefix(diverging, id, false);
+  require(!no_trunc.snapshot && no_trunc.matched_tokens == 0 && !no_trunc.truncated,
+          "find_longest_prefix defaults to exact match only");
+
+  auto trunc_hit = cache.find_longest_prefix(diverging, id, true);
+  require(trunc_hit.snapshot && trunc_hit.matched_tokens == 3 && trunc_hit.truncated,
+          "positional-KV entry hits longest common prefix when last token diverges");
+
+  // Non-truncatable (hybrid/recurrent GDN/conv) entry must NEVER be truncated.
+  auto hybrid = make({10, 20, 30, 40}, 20);
+  require(!hybrid->positional_kv_truncatable, "snapshots default to non-truncatable");
+  require(cache.admit(hybrid), "admit non-truncatable hybrid snapshot");
+  // Mutating caller's snapshot after admission must not affect frozen cache state.
+  hybrid->positional_kv_truncatable = true;
+
+  std::uint32_t hybrid_diverge[]{10, 20, 30, 99};
+  auto hybrid_miss = cache.find_longest_prefix(hybrid_diverge, id, true);
+  require(!hybrid_miss.snapshot && hybrid_miss.matched_tokens == 0 && !hybrid_miss.truncated,
+          "non-truncatable hybrid entry rejected on partial match even when truncation allowed");
+
+  std::uint32_t hybrid_exact[]{10, 20, 30, 40, 50};
+  auto hybrid_hit = cache.find_longest_prefix(hybrid_exact, id, true);
+  require(hybrid_hit.snapshot && hybrid_hit.matched_tokens == 4 && !hybrid_hit.truncated,
+          "non-truncatable hybrid entry still matches exact full prefix");
+
+  // Mixed cache: shorter exact match + longer hybrid entry -> falls back to exact match.
+  PrefixCache mixed(Policy{true, true, false, 8, 4096, EvictionPolicy::lru});
+  require(mixed.admit(make({1, 2}, 30)) && mixed.admit(make({1, 2, 3, 4}, 31)), "mixed setup");
+  auto mixed_hit = mixed.find_longest_prefix(diverging, id, true);
+  require(mixed_hit.snapshot && mixed_hit.matched_tokens == 2 && !mixed_hit.truncated,
+          "mixed cache returns shorter exact entry rather than truncating hybrid entry");
+
+  // Tie-break: exact match of length 3 beats truncated positional match of length 3.
+  require(cache.admit(make({1, 2, 3}, 40)), "admit exact length-3 entry");
+  auto tie_hit = cache.find_longest_prefix(diverging, id, true);
+  require(tie_hit.snapshot && tie_hit.matched_tokens == 3 && !tie_hit.truncated &&
+              tie_hit.snapshot->state.tokens.size() == 3,
+          "exact match preferred over truncated match of equal length");
+
+  // leave_one_token boundary respects truncatability.
+  PrefixCache leave_one(Policy{true, true, true, 8, 4096, EvictionPolicy::lru});
+  auto pos_full = make({1, 2, 3, 4}, 50);
+  pos_full->positional_kv_truncatable = true;
+  require(leave_one.admit(pos_full) && leave_one.admit(make({5, 6, 7, 8}, 51)), "leave-one setup");
+  std::uint32_t full_pos_prompt[]{1, 2, 3, 4};
+  require(!leave_one.find_longest_prefix(full_pos_prompt, id, false).snapshot,
+          "leave-one without truncation rejects equal-length positional entry");
+  auto pos_cut = leave_one.find_longest_prefix(full_pos_prompt, id, true);
+  require(pos_cut.snapshot && pos_cut.matched_tokens == 3 && pos_cut.truncated,
+          "leave-one with truncation trims positional entry by one token");
+  std::uint32_t full_hybrid_prompt[]{5, 6, 7, 8};
+  require(!leave_one.find_longest_prefix(full_hybrid_prompt, id, true).snapshot,
+          "leave-one with truncation still rejects non-truncatable entry");
+}
 }
 int main() {
   test_complete_leaf();
+  test_fair_eviction_policy_selection();
+  test_find_longest_prefix_positional_kv();
   PrefixCache cache(Policy{true,true,false,4,1000,EvictionPolicy::lru});
   auto short_meta = make({1,2});
   auto long_meta = make({1,2,3,4});

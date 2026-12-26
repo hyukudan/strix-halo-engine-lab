@@ -3,6 +3,8 @@
 // every policy / accuracy / source mix, ONE forward per draft, anchor position tracked through every step kind), the flat
 // cost config, and the MoE verify pricing used in the HY4 break-even table.
 #include "strix/spec/block_parallel.hpp"
+#include "strix/spec/block/block_chain.hpp"
+#include "strix/numeric/declared.hpp"
 #include "../src/inkling2/inkling2_mini_verify_cost.hpp"
 #include "strix/spec/draft/pick_confidence.hpp"
 #include "strix/spec/draft/draft_reference.hpp"
@@ -66,6 +68,7 @@ struct Forward final : sp::BlockForward {
     const World& w;
     sp::BlockPolicy p;
     double acc;
+    bool overconfident = false;
     std::uint64_t anchor_pos;  // its own view, advanced by accept()
     std::uint64_t forwards = 0, proposals = 0;
     Forward(const World& world, const sp::BlockPolicy& policy, double a)
@@ -82,7 +85,7 @@ struct Forward final : sp::BlockForward {
             const std::uint64_t pos = a + 1 + req.prefix + j;
             const bool right = double(mix(pos * 0x9E3779B97F4A7C15ULL + 7) % 1000U) < acc * 1000.0;
             out.push_back(right ? w.response[pos] : 3U);
-            conf.push_back(right ? 1.0f : 0.0f);
+            conf.push_back((right || overconfident) ? 1.0f : 0.0f);
         }
         proposals += req.k;
         g_clock += 2.0;  // one pass, any k
@@ -95,9 +98,25 @@ struct Forward final : sp::BlockForward {
 };
 
 void layout_tests() {
-    for (const auto& p : {sp::hy4_dfly2(), sp::ds41_dspark(), sp::g4_dflash()}) sp::validate(p);
+    for (const auto& p : {sp::hy4_dfly2(), sp::hy4_dfly2_v41(), sp::ds41_dspark(), sp::g4_dflash()}) sp::validate(p);
     const auto h = sp::hy4_dfly2();
+    const auto h41 = sp::hy4_dfly2_v41();
     BP_CHECK(sp::max_drafts(h) == 5 && sp::proposal_row(h, 0) == 1 && sp::proposal_row(h, 4) == 5, "dfly2 rows");
+    BP_CHECK(sp::max_drafts(h41) == 7 && h41.block == 7 && h41.anchor_proposes &&
+             sp::proposal_row(h41, 0) == 0 && sp::proposal_row(h41, 6) == 6 &&
+             h41.mask == sp::BlockMask::causal && h41.fusion == sp::Fusion::fuse012 &&
+             !h41.correction && h41.logit_correction && h41.prefix_in_block, "dfly2 v4.1 policy");
+    {
+        std::vector<std::uint32_t> h41_ids;
+        const std::uint32_t pre41[2] = {55U, 66U};
+        sp::block_ids(h41, 77U, pre41, 5U, h41_ids);
+        BP_CHECK(h41_ids.size() == 7U && h41_ids[0] == 77U && h41_ids[1] == 55U && h41_ids[2] == 66U &&
+                 h41_ids[3] == 120009U && h41_ids[6] == 120009U, "dfly2 v4.1 causal hybrid block_ids");
+        BP_CHECK(sp::max_drafts(h41, 2U) == 5U && sp::rows_needed(h41, 2U, 5U) == 7U &&
+                 sp::rows_needed(h41, 2U, 1U) == 3U, "dfly2 v4.1 causal hybrid rows_needed");
+        const auto h41_cfg = sp::parallel_block_config(h41, 4.5);
+        BP_CHECK(h41_cfg.hybrid && h41_cfg.chain_max_k == 7U, "dfly2 v4.1 parallel_block_config hybrid enabled");
+    }
     BP_CHECK(sp::max_drafts(sp::ds41_dspark()) == 5 && sp::proposal_row(sp::ds41_dspark(), 0) == 0, "dspark rows");
     BP_CHECK(sp::max_drafts(sp::g4_dflash()) == 7, "dflash rows");
     BP_CHECK(h.mask == sp::BlockMask::causal && h.correction, "dfly2 publisher numerics: causal block, hidden_correction chain on");
@@ -131,6 +150,37 @@ void layout_tests() {
     BP_CHECK(threw, "own ring needs entries");
 }
 
+void boundary_window_tests() {
+    struct CodeForward final : sp::BlockForward {
+        void forward(const sp::BlockRequest& req, std::vector<std::uint32_t>& ids,
+                     std::vector<float>& conf) override {
+            ids.assign(req.k, 42U);
+            conf.assign(req.k, 1.0f);
+        }
+        void accept(std::span<const std::uint32_t>) override {}
+    } forward;
+    sp::BlockDrafter prices;
+    for (const unsigned rows : {5U, 6U, 7U}) {
+        sp::ParallelBlockDrafter chain(sp::hy4_dfly2_v41(), forward);
+        chain.start(1U, 68U);
+        const std::array curve{1.0, 1.1, 1.2, 1.3, 1.9, 2.5, 3.1, 3.7};
+        chain.bind_row_prior_curve(curve, {});
+        std::vector<std::uint32_t> out;
+        chain.price_verify(prices.arbiter(), 68, {0.0, 2.0, 1.0});
+        chain.draft({}, 7U, out);
+        BP_CHECK(out.size() == 3U, "initial price should select R4");
+        chain.accept(std::array{42U, 42U, 42U, 17U});
+        BP_CHECK(chain.row_prior(1.0f, 3U) < chain.row_prior(1.0f, 2U), "miss must still inform slot four");
+        // The fourth proposal missed. Earlier and later slots share its confidence bin.
+        for (unsigned round = 0; round < 3U; ++round) {
+            chain.draft({}, rows - 1U, out);
+            BP_CHECK(out.size() + 1U == rows, "boundary miss narrowed R%u to R%zu", rows, out.size() + 1U);
+            out.push_back(42U);
+            chain.accept(out);
+        }
+    }
+}
+
 void prefix_tests() {  // hybrid extension: copy tokens fill the leading rows, the block holds the rest (clamped)
     auto c = sp::hy4_dfly2();
     c.mask = sp::BlockMask::causal;
@@ -146,10 +196,245 @@ void prefix_tests() {  // hybrid extension: copy tokens fill the leading rows, t
     BP_CHECK(pbd.last_confidence().size() == 3, "confidence per proposal");
     pbd.draft({}, 0, out);
     BP_CHECK(out.empty() && pbd.passes() == 1, "k = 0 runs no pass");
+    {
+        Forward online(w, c, 1.0);
+        sp::ParallelBlockDrafter adaptive(c, online);
+        adaptive.enable_logit_offset();
+        adaptive.start(w.response[0], w.prompt.size());
+        const std::array flat{1.0, 1.0, 1.0, 1.0};
+        adaptive.bind_row_prior_curve(flat, {});
+        const double cold = adaptive.row_prior(0.3f);
+        for (unsigned i = 0; i < 4; ++i) {
+            adaptive.draft({}, 3, out);
+            adaptive.accept(std::span(w.response).subspan(1 + i * 3, 3));
+        }
+        BP_CHECK(adaptive.row_prior(0.3f) > cold, "prefix hits inform unseen bins");
+        adaptive.start(w.response[0], w.prompt.size());
+        BP_CHECK(adaptive.row_prior(0.3f) == cold, "new request resets offset");
+        online.anchor_pos = w.prompt.size();
+        online.acc = 0.0;
+        online.overconfident = true;
+        for (unsigned i = 0; i < 10; ++i) {
+            adaptive.draft({}, 3, out);
+            adaptive.accept(std::span(w.response).subspan(1 + i * 3, 3));
+            if (i == 6) BP_CHECK(adaptive.row_prior(0.3f) == cold, "ignore rows after first miss");
+        }
+        BP_CHECK(adaptive.row_prior(0.3f) < cold, "overconfidence lowers unseen priors");
+    }
+    sp::BlockDrafter prices;
+    const std::array curve{1.0, 3.0, 5.0, 5.5, 6.0, 6.5};
+    pbd.bind_row_prior_curve(curve, {.half_life = 1.0, .explore_every = 0U});
+    pbd.price_verify(prices.arbiter(), 0, {100.0, 1.0, 0.4});
+    pbd.draft(pre, 3, out);
+    BP_CHECK(out.size() == 3U, "paid hybrid extension must not discount prefix survival again");
+    pbd.price_verify(prices.arbiter(), 0, {100.0, 2.0, 1.0});
+    pbd.draft(pre, 3, out);
+    BP_CHECK(out.size() == 3U, "high run rate must not collapse a paid hybrid extension");
+    for (const unsigned keep : {0U, 1U}) {
+        Forward boundary_forward(w, c, 1.0);
+        sp::ParallelBlockDrafter boundary(c, boundary_forward);
+        boundary.start(w.response[0], w.prompt.size());
+        const std::array cliff{1.0, keep ? 1.75 : 3.0, 5.0, 7.0};
+        boundary.bind_row_prior_curve(cliff, {.explore_every = 0U});
+        // Slot zero can beat serial at a 0.75 ms increment, but cannot beat the running rate.
+        boundary.price_verify(prices.arbiter(), 0, {100.0, 2.0, 1.0});
+        boundary.draft({}, 3, out);
+        BP_CHECK(out.size() == keep, "paid pure block must retain slot zero exactly when it beats serial");
+        boundary.accept(std::span(w.response).subspan(1, keep + 1));
+        const double hits = keep + 1.0;
+        BP_CHECK(std::fabs(boundary.row_prior(1.0f, keep) - (hits + 2.0 * 0.984375) / (hits + 2.0)) < 1e-12,
+                 "score the first discarded proposal after a matching prefix");
+    }
+    pbd.price_verify(prices.arbiter(), 0, {100.0, 1.0, 1.0});
+    pbd.draft(pre, 3, out);
+    BP_CHECK(out.size() == 3U, "hybrid retains the planned rows");
+    pbd.accept(std::span(w.response).subspan(1, 5));
+    BP_CHECK(std::fabs(pbd.row_prior(1.0f) - (3.0 + 2.0 * 0.984375) / 5.0) < 1e-12,
+             "only model rows label the bin, all with equal weight");
     sp::ParallelBlockDrafter strict(sp::hy4_dfly2(), f);
     bool threw = false;
     try { strict.draft(pre, 3, out); } catch (const std::invalid_argument&) { threw = true; }
     BP_CHECK(threw, "a no-prefix policy rejects a prefix");
+    BP_CHECK(strict.max_extension(2U, 5U) == 0U && strict.max_extension(0U, 5U) == 5U,
+             "max_extension returns 0 for prefix on no-prefix policy without throwing");
+}
+
+// BlockDrafter::plan() with block = 5 < max_rows - 1 = 7 must cap hybrid extension room by
+// ParallelBlockDrafter::max_extension() so it never overrides a winning 5-token draft with
+// copy = 5, chain_depth = 2 clamped to k = 0, and never pollutes learn_chain_ms().
+void test_plan_caps_hybrid_room_by_block_capacity() {
+    sp::BlockPolicy policy = sp::hy4_dfly2_v41();
+    policy.block = 5U;          // max_drafts(policy, 0) == 5, max_drafts(policy, 5) == 0, max_drafts(policy, 3) == 2
+    policy.anchor_proposes = true;
+    policy.prefix_in_block = true;
+    BP_CHECK(sp::max_drafts(policy, 0U) == 5U && sp::max_drafts(policy, 5U) == 0U && sp::max_drafts(policy, 3U) == 2U,
+             "5-row block policy capacity");
+
+    struct CountingForward final : sp::BlockForward {
+        std::uint64_t calls = 0;
+        void forward(const sp::BlockRequest& req, std::vector<std::uint32_t>& proposals,
+                     std::vector<float>&) override {
+            ++calls;
+            proposals.assign(req.k, 77U);
+        }
+        void accept(std::span<const std::uint32_t>) override {}
+    };
+
+    const auto warm_lookup = [](sp::BlockDrafter& d, const std::vector<std::uint32_t>& match_prefix,
+                                const std::vector<std::uint32_t>& body, std::uint32_t passes,
+                                std::uint32_t accept_n, std::uint32_t& sep) {
+        // Seed one occurrence, then repeat match_prefix + plan + observe so Arbiter::track_lookup
+        // learns real per-depth evidence across depths 1..body.size().
+        d.commit(match_prefix);
+        d.commit(body);
+        d.commit(std::array<std::uint32_t, 1>{sep++});
+        sp::StepParams p;
+        p.remaining = 32U;
+        p.max_rows = 8U;
+        for (std::uint32_t i = 0; i < passes; ++i) {
+            d.commit(match_prefix);
+            p.context = 64U + i * 16U;
+            auto plan = d.plan(p);
+            std::vector<std::uint32_t> emitted;
+            for (std::uint32_t j = 0; j < accept_n && j < body.size(); ++j) emitted.push_back(body[j]);
+            emitted.push_back(sep++);
+            d.observe(plan.block, std::min<std::uint32_t>(accept_n, static_cast<std::uint32_t>(plan.block.drafts.size())),
+                      50.0 + 4.0 * double(plan.block.drafts.size()), emitted, p.context);
+        }
+    };
+    const auto warm_model = [](sp::BlockDrafter& d, std::uint32_t k, std::uint32_t passes, std::uint32_t accepted) {
+        sp::Block b;
+        b.source = sp::Source::model;
+        b.ext = k;
+        b.drafts.assign(k, 42U);
+        b.decision = sp::Decision{sp::Source::model, k, k + 1U, false, double(k + 1U), 51.0 + 4.0 * double(k), false};
+        std::vector<std::uint32_t> emitted(accepted + 1U, 42U);
+        if (accepted < k) emitted.back() = 99U;
+        for (std::uint32_t i = 0; i < passes; ++i) d.observe(b, accepted, 50.0 + 4.0 * double(k), emitted, 16U + i);
+    };
+
+    // Case A: Model wins with k = 5 while lookup also has a proven 5-token match (max_rows - 1 = 7 > block = 5).
+    // Without the max_extension cap, plan() priced room = 7 - 5 = 2 and overrode the winning 5-token
+    // model draft with copy = 5, chain_depth = 2 (which then clamped to k = 0 in ParallelBlockDrafter::draft).
+    {
+        CountingForward fwd;
+        sp::ParallelBlockDrafter pbd(policy, fwd);
+        pbd.start(10U, 100U);
+        double clk = 1.0;
+        sp::BlockConfig base;
+        base.max_block = 8U;
+        base.arbiter.windows = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+        base.copy = true;
+        base.hybrid = true;
+        base.fixed_costs = true;
+        base.arbiter.min_lookup_evidence = 0.0;
+        base.arbiter.min_model_passes = 0U;
+        base.arbiter.model_prior = {100.0, 1.0};
+        base.arbiter.lookup_prior = {1.0, 1.0};
+        base.clock_ms = [&] { clk += 0.5; return clk; };
+        auto cfg = sp::parallel_block_config(policy, 0.5, base, 0.0);
+        BP_CHECK(cfg.chain_max_k == 5U && cfg.hybrid, "parallel_block_config keeps hybrid and chain_max_k=5");
+        sp::BlockDrafter drafter(cfg, &pbd);
+        for (std::uint32_t r = 1U; r <= 8U; ++r) drafter.seed_verify_ms(r, 50.0 + 4.0 * double(r - 1U));
+        const std::vector<std::uint32_t> prefix{1U, 2U, 10U};
+        const std::vector<std::uint32_t> body{11U, 12U, 13U, 14U, 15U};
+        std::uint32_t sep = 500U;
+        warm_lookup(drafter, prefix, body, 6U, 5U, sep);
+        warm_lookup(drafter, prefix, body, 3U, 3U, sep);
+        warm_model(drafter, 5U, 12U, 5U);
+        // Trigger a fresh 5-token lookup proposal ([11..15]) after [1, 2, 10].
+        drafter.commit(prefix);
+        sp::StepParams params;
+        params.remaining = 32U;
+        params.max_rows = 8U;  // max_rows - 1 = 7 > block = 5
+        params.context = 256U;
+        const auto plan = drafter.plan(params);
+        const auto& lk = drafter.arbiter().last_arms()[std::size_t(sp::Source::lookup)];
+        BP_CHECK(lk.k == 5U && drafter.arbiter().last_arm_scores()[std::size_t(sp::Source::lookup)] > 0.0,
+                 "lookup arm priced at k=5 alongside winning model (got lk.k=%u)", lk.k);
+        BP_CHECK(plan.block.decision.source == sp::Source::model && plan.block.decision.k == 5U,
+                 "arbiter selects winning 5-token model draft (got source=%d k=%u)",
+                 int(plan.block.decision.source), plan.block.decision.k);
+        BP_CHECK(plan.block.source == sp::Source::model && plan.block.copy == 0U && plan.chain_depth == 5U,
+                 "plan must NOT override winning 5-token model draft with copy=5 chain_depth=2 (got source=%d copy=%u depth=%u)",
+                 int(plan.block.source), plan.block.copy, plan.chain_depth);
+    }
+
+    // Case B: Lookup wins with k = 5 (max_rows - 1 = 7 > block = 5).
+    // plan() must keep chain_depth == 0 so ParallelBlockDrafter::draft is never invoked for k = 0 and
+    // learn_chain_ms() is never polluted at steps = 7.
+    {
+        CountingForward fwd;
+        sp::ParallelBlockDrafter pbd(policy, fwd);
+        pbd.start(10U, 100U);
+        double clk = 1.0;
+        sp::BlockConfig base;
+        base.max_block = 8U;
+        base.arbiter.windows = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+        base.copy = true;
+        base.hybrid = true;
+        base.fixed_costs = false;
+        base.arbiter.min_lookup_evidence = 0.0;
+        base.arbiter.min_model_passes = 0U;
+        base.arbiter.lookup_prior = {1.0, 1.0};
+        base.arbiter.model_prior = {90.0, 10.0};
+        base.clock_ms = [&] { clk += 0.5; return clk; };
+        auto cfg = sp::parallel_block_config(policy, 1.0, base, 0.0);
+        sp::BlockDrafter drafter(cfg, &pbd);
+        for (std::uint32_t r = 1U; r <= 8U; ++r) drafter.seed_verify_ms(r, 50.0 + 4.0 * double(r - 1U));
+        const std::vector<std::uint32_t> prefix{1U, 2U, 10U};
+        const std::vector<std::uint32_t> body{11U, 12U, 13U, 14U, 15U};
+        std::uint32_t sep = 600U;
+        warm_lookup(drafter, prefix, body, 10U, 5U, sep);
+        warm_model(drafter, 5U, 6U, 4U);
+        drafter.commit(prefix);
+        sp::StepParams params;
+        params.remaining = 32U;
+        params.max_rows = 8U;
+        params.context = 256U;
+        auto plan = drafter.plan(params);
+        BP_CHECK(plan.block.source == sp::Source::lookup && plan.block.copy == 5U && plan.chain_depth == 0U,
+                 "lookup k=5 with block=5 must have chain_depth=0 (got source=%d copy=%u depth=%u)",
+                 int(plan.block.source), plan.block.copy, plan.chain_depth);
+        const auto block = drafter.run(std::move(plan), params, nullptr);
+        BP_CHECK(block.source == sp::Source::lookup && block.copy == 5U && block.ext == 0U && fwd.calls == 0U,
+                 "no phantom draft call when block capacity is exhausted");
+        BP_CHECK(drafter.measured_chain_ms(7U).samples == 0U, "learn_chain_ms not polluted at phantom depth 7");
+    }
+
+    // Case C: Lookup proposes n = 3 tokens with block = 5, max_rows = 8 -> room capped to 2 (not 7 - 3 = 4).
+    {
+        CountingForward fwd;
+        sp::ParallelBlockDrafter pbd(policy, fwd);
+        pbd.start(10U, 100U);
+        sp::BlockConfig base;
+        base.max_block = 8U;
+        base.arbiter.windows = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+        base.copy = true;
+        base.hybrid = true;
+        base.fixed_costs = true;
+        base.arbiter.min_lookup_evidence = 0.0;
+        base.arbiter.min_model_passes = 0U;
+        base.arbiter.lookup_prior = {1.0, 1.0};
+        base.arbiter.model_prior = {9.0, 1.0};
+        auto cfg = sp::parallel_block_config(policy, 1.0, base, 0.0);
+        sp::BlockDrafter drafter(cfg, &pbd);
+        for (std::uint32_t r = 1U; r <= 8U; ++r) drafter.seed_verify_ms(r, 50.0 + 4.0 * double(r - 1U));
+        const std::vector<std::uint32_t> prefix{1U, 2U, 10U};
+        const std::vector<std::uint32_t> body{11U, 12U, 13U};
+        std::uint32_t sep = 700U;
+        warm_lookup(drafter, prefix, body, 10U, 3U, sep);
+        warm_model(drafter, 5U, 10U, 2U);
+        drafter.commit(prefix);
+        sp::StepParams params;
+        params.remaining = 32U;
+        params.max_rows = 8U;
+        params.context = 256U;
+        const auto plan = drafter.plan(params);
+        BP_CHECK(plan.block.copy == 3U && plan.chain_depth == 2U,
+                 "n=3 with block=5 caps extension to 2 (got copy=%u depth=%u)", plan.block.copy, plan.chain_depth);
+    }
+    std::printf("plan hybrid room cap by ParallelBlockDrafter capacity PASS\n");
 }
 
 struct Stats { std::uint64_t steps = 0, model = 0, hybrid = 0, forwards = 0, proposals = 0; };
@@ -242,7 +527,7 @@ void pick_confidence_tests() {
     std::vector<std::uint32_t> out;
     const std::uint32_t k = std::min<std::uint32_t>(4U, sp::max_drafts(policy, 0));
     for (int round = 0; round < 40; ++round) {
-        ctl.price_verify(prices.arbiter(), w.prompt.size(), 2.0);
+        ctl.price_verify(prices.arbiter(), w.prompt.size(), {2.0});
         ctl.draft({}, k, out);
         const std::uint64_t a = fwd.anchor_pos - w.prompt.size();
         const std::vector<std::uint32_t> emitted{w.response[a + 1]};  // first row rejected: the correction only
@@ -372,6 +657,28 @@ void bundled_markov_verify() {
 void cost_tests() {
     const auto cfg = sp::parallel_block_config(sp::hy4_dfly2(), 2.5);
     BP_CHECK(cfg.chain_max_k == 5 && cfg.chain_seed_flush_ms == 2.5 && cfg.chain_seed_step_ms == 0.0 && !cfg.hybrid, "config");
+    auto online = cfg;
+    online.fixed_costs = false;
+    online.arbiter.regime_acceptance = false;
+    online.learn_chain_costs = true;
+    sp::BlockDrafter learning(online, nullptr);
+    const auto observe = [&](std::uint32_t depth, double ms) {
+        sp::BlockDrafter::Plan plan;
+        plan.chain_depth = depth;
+        plan.chain_ids.assign(depth, 1U);
+        plan.chain_wall_ms = ms;
+        (void)learning.complete(std::move(plan), {});
+    };
+    observe(1U, 100.0);
+    BP_CHECK(learning.chain_cost_ms(1U) == 2.5, "cold parallel pass preserves seed");
+    observe(1U, 3.0);
+    observe(2U, 200.0);
+    BP_CHECK(learning.chain_cost_ms(2U) == 3.0 && learning.chain_cost_ms(3U) == 3.0,
+             "first visit at another depth must not change cost or slope");
+    observe(2U, 4.0);
+    BP_CHECK(learning.chain_cost_ms(2U) == 4.0 && learning.chain_cost_ms(3U) == 5.0,
+             "warm parallel passes update cost and slope");
+
     auto fixed = cfg;
     fixed.fixed_costs = true;
     sp::BlockDrafter d(fixed, nullptr);
@@ -455,12 +762,15 @@ void test_plain_skip_ids() {
         chain.start(ids.front(), world.prompt.size());
         sp::BlockSpeculator speculator(drafter, target);
         speculator.start(ids.front());
+        const auto initial = drafter.arbiter().survival(sp::Source::model, 0U, 1U);
         while (ids.size() <= steps) {
             const auto step = speculator.step(ids, {.remaining = steps + 1U - static_cast<std::uint32_t>(ids.size()),
                 .max_rows = 6U, .context = world.prompt.size() + ids.size()});
             BP_CHECK(step.rows == 1U && step.emitted == 1U, "low-confidence offer verifies only the anchor");
         }
         BP_CHECK(std::ranges::equal(ids, std::span(world.response).first(steps + 1U)), "same complete greedy IDs");
+        BP_CHECK(drafter.arbiter().survival(sp::Source::model, 0U, 1U) == initial,
+                 "a zero-keep model pass must not charge an unverified miss");
         return chain.passes();
     };
     const auto deferred = run(true), every_step = run(false);
@@ -565,6 +875,37 @@ void fit_tests() {
     const sp::MoeVerifyBytes m = sp::hy4_verify_bytes();
     const sp::MoeVerifyCost seed = sp::moe_verify_cost(m, 57.7, 207.0);  // uniform-overlap seeds
     const double row_reads = 16.0 * 41.0;                                 // today's rows path: no expert dedup
+    {
+        sp::BlockConfig cfg;
+        cfg.fixed_costs = true;
+        cfg.copy = false;
+        cfg.arbiter.windows = {1, 2, 3, 4, 5, 6, 7, 8};
+        cfg.max_block = 8;
+        sp::BlockDrafter live(cfg);
+        for (auto r : cfg.arbiter.windows) live.seed_verify_ms(r, sp::seed_ms(seed, r));
+        live.bind_moe_fit(seed);
+        const std::array emitted{1U};
+        const double cold = live.arbiter().verify_ms(1, 100);
+        live.observe({}, 0, cold * 1.1, emitted, 100);
+        const double warm = live.arbiter().verify_ms(1, 100);
+        BP_CHECK(warm > cold, "measured verify pass reprices short context");
+        live.observe({}, 0, cold * 0.9, emitted, 16000);
+        BP_CHECK(live.arbiter().verify_ms(1, 100) == warm, "KV wall must not reprice base");
+    }
+    {
+        sp::ProposerConfig cfg;
+        cfg.dual_sam.mode = sp::SamMode::off;
+        sp::ContextProposer eager(cfg);
+        cfg.defer_index = true;
+        sp::ContextProposer lazy(cfg);
+        const std::array ids{1U, 2U, 3U, 1U, 2U};
+        eager.commit(ids);
+        lazy.commit(std::span(ids).first(3));
+        lazy.commit(std::span(ids).last(2));
+        BP_CHECK(lazy.bytes() < eager.bytes() && lazy.tokens() == ids.size(), "lookup deferred");
+        BP_CHECK(lazy.propose({}, 3).tokens == eager.propose({}, 3).tokens &&
+                 lazy.bytes() == eager.bytes(), "first lookup replays all commits");
+    }
     // (a) today's walls through the online fit: the price follows the measured curve at every R seen.
     sp::MoeVerifyFit fit(seed);
     const std::uint32_t order[8] = {2, 1, 4, 2, 8, 2, 4, 1};
@@ -819,9 +1160,12 @@ void replay_tests() {
         BP_CHECK(p0.row_prior(0.3f) < 0.0, "evidence-only bin without labels must not price");
         rc0.prior_weight = 2.0;
         p0.bind_row_prior_curve(curve, rc0);
-        BP_CHECK(std::fabs(p0.row_prior(0.3f) - 0.3125) < 1e-12 && std::fabs(p0.row_prior(1.0f) - 0.9375) < 1e-12 &&
+        BP_CHECK(std::fabs(p0.row_prior(0.3f) - 0.3125) < 1e-12 && std::fabs(p0.row_prior(1.0f) - 0.984375) < 1e-12 &&
                      std::fabs(p0.row_prior(0.0f) - 0.0625) < 1e-12,
                  "midpoint prior must price the bin midpoint before labels");
+        BP_CHECK(p0.row_prior(0.50f) == 0.5625 && p0.row_prior(0.624f) == 0.5625 &&
+                     p0.row_prior(0.625f) == 0.6875 && p0.row_prior(0.749f) == 0.6875,
+                 "default bins split the third quartile at 0.625");
         rc0.prior_weight = -1.0;
         bool threw = false;
         try {
@@ -851,13 +1195,128 @@ void replay_tests() {
     std::printf("controller replay: emitted == greedy on every run, prose R 2, determinism, confidence prior PASS\n");
 }
 
+void block_chain_tests() {
+    namespace bc = sp::block_chain;
+    // 1. Traits geometry queries for v4.0 (hidden_residual) and v4.1 (logit_low_rank)
+    bc::BlockChainTraits t40;
+    t40.fusion = sp::Fusion::slot0;
+    t40.correction = bc::ChainCorrection::hidden_residual;
+    t40.anchor_proposes = false;
+    t40.confidence_with_lc = false;
+    t40.hidden = 3072U;
+    t40.vocab = 120832U;
+    t40.candidates = 256U;
+    bc::validate(t40);
+    BP_CHECK(bc::proposal_row_offset(t40) == 1U && bc::min_block_rows(t40) == 2U, "v4.0 row offset/min");
+    BP_CHECK(bc::block_rows_for(t40, 5U) == 6U && bc::max_proposals_for_rows(t40, 8U) == 7U, "v4.0 rows/proposals");
+    BP_CHECK(bc::gather_width(t40) == 3072U && bc::confidence_width(t40) == 3072U && bc::fusion_slots(t40, 6U) == 1U, "v4.0 widths");
+
+    bc::BlockChainTraits t41;
+    t41.fusion = sp::Fusion::fuse012;
+    t41.correction = bc::ChainCorrection::logit_low_rank;
+    t41.anchor_proposes = true;
+    t41.confidence_with_lc = true;
+    t41.hidden = 3072U;
+    t41.vocab = 120832U;
+    t41.candidates = 256U;
+    t41.lc_ff = 3072U;
+    t41.lc_rank = 128U;
+    t41.lc_slots = 7U;
+    bc::validate(t41);
+    BP_CHECK(bc::proposal_row_offset(t41) == 0U && bc::min_block_rows(t41) == 1U, "v4.1 row offset/min");
+    BP_CHECK(bc::block_rows_for(t41, 7U) == 7U && bc::block_rows_for(t41, 1U) == 1U && bc::max_proposals_for_rows(t41, 7U) == 7U, "v4.1 rows/proposals");
+    BP_CHECK(bc::gather_width(t41) == 128U && bc::confidence_width(t41) == 3200U, "v4.1 24x smaller gather + 3200 conf");
+    BP_CHECK(bc::fusion_slots(t41, 1U) == 1U && bc::fusion_slots(t41, 2U) == 2U && bc::fusion_slots(t41, 7U) == 3U, "v4.1 fuse012 slots");
+
+    // Validation failures
+    {
+        auto bad = t41;
+        bad.lc_rank = 0U;
+        bool threw = false;
+        try { bc::validate(bad); } catch (const std::invalid_argument&) { threw = true; }
+        BP_CHECK(threw, "logit_low_rank with lc_rank=0 must throw");
+    }
+    {
+        auto bad = t40;
+        bad.confidence_with_lc = true;
+        bool threw = false;
+        try { bc::validate(bad); } catch (const std::invalid_argument&) { threw = true; }
+        BP_CHECK(threw, "confidence_with_lc without logit_low_rank must throw");
+    }
+
+    // 2. override_block_policy and arm_draft_rows
+    const auto p40_8 = bc::override_block_policy(sp::hy4_dfly2(), 8U, 8U);
+    BP_CHECK(p40_8.block == 8U && !p40_8.anchor_proposes, "v4.0 block override 6 -> 8 allowed");
+    const auto p41_default = bc::override_block_policy(sp::hy4_dfly2_v41(), 0U, 8U);
+    BP_CHECK(p41_default.block == 7U && p41_default.anchor_proposes, "v4.1 default block=7");
+    const auto p41_5 = bc::override_block_policy(sp::hy4_dfly2_v41(), 5U, 8U);
+    BP_CHECK(p41_5.block == 5U && p41_5.anchor_proposes, "v4.1 shrink block=5 allowed");
+    {
+        bool threw = false;
+        try { (void)bc::override_block_policy(sp::hy4_dfly2_v41(), 8U, 8U); } catch (const std::invalid_argument&) { threw = true; }
+        BP_CHECK(threw, "v4.1 block override > 7 (lc_slots) must throw");
+    }
+    BP_CHECK(bc::arm_draft_rows(sp::hy4_dfly2(), 1U) == 0U && bc::arm_draft_rows(sp::hy4_dfly2(), 2U) == 2U &&
+             bc::arm_draft_rows(sp::hy4_dfly2(), 8U) == 6U, "v4.0 arm_draft_rows");
+    BP_CHECK(bc::arm_draft_rows(sp::hy4_dfly2_v41(), 1U) == 0U && bc::arm_draft_rows(sp::hy4_dfly2_v41(), 2U) == 1U &&
+             bc::arm_draft_rows(sp::hy4_dfly2_v41(), 8U) == 7U, "v4.1 arm_draft_rows");
+
+    // 3. select_top_candidates, pick_best_candidate, pick_logit_corrected_candidate (ties + BF16 rounding + NaN rejection)
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<float> logits{1.0F, 3.0F, nan_v, 3.0F, 2.0F, -1.0F};
+    std::vector<std::uint32_t> top;
+    bc::select_top_candidates(logits, 3U, top);
+    BP_CHECK(top == (std::vector<std::uint32_t>{1U, 3U, 4U}), "top-3 ties prefer lower id and ignore NaN");
+    const std::vector<std::uint32_t> cands{3U, 1U, 4U};
+    const std::vector<float> scores{5.0F, 5.0F, 4.0F};
+    BP_CHECK(bc::pick_best_candidate(cands, scores) == 1U, "pick_best_candidate breaks ties by lower token id");
+    const std::vector<float> base{0.0F, 1.0F, 0.0F, 1.0F, 2.0F, 0.0F};
+    const std::vector<float> deltas{1.5F, 1.5001F, -0.25F};  // 1.5001 rounds to BF16 1.5 -> ties with id 3, picks lower id 1
+    BP_CHECK(bc::pick_logit_corrected_candidate(cands, base, deltas, 2.0F) == 1U,
+             "pick_logit_corrected_candidate rounds delta to BF16 and breaks ties by lower id");
+    {
+        bool threw = false;
+        const std::vector<float> bad_scores{1.0F, nan_v, 2.0F};
+        try { (void)bc::pick_best_candidate(cands, bad_scores); } catch (const std::runtime_error&) { threw = true; }
+        BP_CHECK(threw, "pick_best_candidate rejects NaN");
+    }
+
+    // 4. fuse_slots_bf16 + concat_scaled_bf16 + confidence_probability
+    std::vector<float> x{1.0F, 2.0F, 0.5F, -0.5F, 0.5F, -0.5F, 0.5F, -0.5F};  // 4 rows x hidden=2
+    const std::vector<float> eh0{0.25F, -0.75F};
+    const std::vector<float> g0{2.0F, 1.0F}, g1{0.5F, 2.0F}, g2{-1.0F, 0.5F};
+    bc::fuse_slots_bf16(x, eh0, g0, g1, g2, 2U, 3U);
+    const auto rbf = [](float v) { return strix::numeric::round_to_bf16(v); };
+    BP_CHECK(x[0] == rbf(1.0F + rbf(2.0F * 0.25F)) && x[1] == rbf(2.0F + rbf(1.0F * -0.75F)), "fuse slot 0");
+    BP_CHECK(x[2] == rbf(0.5F + rbf(0.5F * 0.25F)) && x[3] == rbf(-0.5F + rbf(2.0F * -0.75F)), "fuse slot 1");
+    BP_CHECK(x[4] == rbf(0.5F + rbf(-1.0F * 0.25F)) && x[5] == rbf(-0.5F + rbf(0.5F * -0.75F)), "fuse slot 2");
+    BP_CHECK(x[6] == 0.5F && x[7] == -0.5F, "fuse leaves slot 3 untouched");
+
+    const std::vector<float> y{1.25F, -2.5F};
+    const std::vector<float> lc{0.33333334F, -1.75F};
+    std::vector<float> conf_in(4U, 0.0F);
+    bc::concat_scaled_bf16(y, lc, 1.5F, conf_in);
+    BP_CHECK(conf_in[0] == 1.25F && conf_in[1] == -2.5F &&
+             conf_in[2] == rbf(1.5F * lc[0]) && conf_in[3] == rbf(1.5F * lc[1]), "concat_scaled_bf16");
+    BP_CHECK(bc::confidence_probability(0.0F, 0.0F) == 0.5F, "confidence_probability(0,0)=0.5");
+    {
+        bool threw = false;
+        try { (void)bc::confidence_probability(nan_v, 0.0F); } catch (const std::runtime_error&) { threw = true; }
+        BP_CHECK(threw, "confidence_probability rejects NaN");
+    }
+    std::printf("block_chain traits/fusion/scoring/confidence tests PASS\n");
+}
+
 int main() {
     layout_tests();
+    block_chain_tests();
     ernie_draft_layout();
     draft_reference_cases();
     bundled_markov_verify();
     cost_tests();
+    boundary_window_tests();
     prefix_tests();
+    test_plan_caps_hybrid_room_by_block_capacity();
     pricing_tests();
     inkling_price_tests();
     test_plain_skip_ids();

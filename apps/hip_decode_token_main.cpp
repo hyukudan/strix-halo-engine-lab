@@ -1288,7 +1288,7 @@ static int run_decode_entry(
             "  --pair-mode auto|replica|split|disaggregate (server config: pair_mode)\n"
             "  --pair-form auto|single|replica|layer-pair-serve|tp2-resident (server config: pair_form)\n"
             "  --profile exact|fast|turbo|quality (default EXACT for identified Qwen4-35B-A3B, FAST otherwise)\n"
-            "  --dflash DIR [--dflash-speculate | --dflash-score-only] (greedy MTP verification or serial scoring)\n"
+            "  --dflash DIR [--dflash-speculate | --dflash-score-only] (MTP window verification or serial scoring)\n"
             "  --allow-pending (benchmark runnable pending profile rows; unqualified)\n"
             "  --optimization-profile auto|manual (default auto, qualified checkpoint only)\n"
             "  --baseline / STRIX_BASELINE=1 (historical resolution, controlled defaults off)\n"
@@ -1495,18 +1495,18 @@ static int run_decode_entry(
     // In particular, do this before eager exec: inherited levers are no longer
     // recorded as profile-injected by static initialization in the new image.
     const bool allon_active = strix::qwen_allon::mode(
-        [](const char* name) { return std::getenv(name); }) != strix::qwen_allon::Mode::off;
+        [](const char* name) { return strix::envcfg::lookup_unrecorded(name); }) != strix::qwen_allon::Mode::off;
     std::string allon_gate_off;
     if (allon_active) {
         strix::qwen_allon::gate_long_prompt(options.tokens.size(),
-            [](const char* name) { return std::getenv(name); },
+            [](const char* name) { return strix::envcfg::lookup_unrecorded(name); },
             [&](const char* name, const char* value) {
                 if (::setenv(name, value, 1) != 0)
                     throw std::runtime_error("qwen allon long-prompt gate: setenv failed");
             });
         // Include inherited OFF values after eager exec; report the actual state.
         for (const auto& lever : strix::qwen_allon::levers) {
-            const char* value = std::getenv(lever.env);
+            const char* value = strix::envcfg::lookup_unrecorded(lever.env);
             if (strix::qwen_allon::long_prompt_declined(lever.env, options.tokens.size()) &&
                 value && std::string_view(value) == "0") {
                 if (!allon_gate_off.empty()) allon_gate_off += ", ";
@@ -1780,6 +1780,16 @@ static int run_decode_entry(
     // TODO(R3): automatic prefix budgets remain gated off. Qualifying them requires
     // a post-weight-residency observation after lane plans, shared prefix/capture
     // peak admission and reserved host headroom; this early observation is insufficient.
+    // Resolve tier-aware GDN recurrent state before memory estimation so admission, layout and runtime agree
+    // (EXACT/quality/baseline -> f32+row; FAST -> bf16+row; TURBO -> bf16+window; STRIX_RECURRENT_STATE=f32 opts out).
+    {
+        const bool rstate_baseline = options.baseline ||
+            strix::env_flag_default_off("STRIX_BASELINE", strix::EnvFlagMatch::first_character);
+        const auto rstate_policy = strix::recurrent_state_policy_for_tier(
+            options.product_profile.profile, rstate_baseline);
+        model.recurrent_state = rstate_policy.type;
+        model.recurrent_state_cadence = rstate_policy.cadence;
+    }
     auto prompt_memory = strix::decode_cli::observe_prefill_memory(prompt_capabilities);
     prompt_memory.estimate = [&](const strix::decode_cli::Options& candidate) {
         auto required = strix::decode_cli::compile_prompt_requirements(candidate, model, manifest, mapped.bytes());
@@ -1937,6 +1947,8 @@ static int run_decode_entry(
          lockstep.rank.has_value() && !target_input_export}, model, info, manifest,
         admitted_content, prompt_capabilities, prompt_memory);
     options = effective.options;
+    model.recurrent_state = effective.recurrent_state;
+    model.recurrent_state_cadence = effective.recurrent_state_cadence;
     const auto& decode_options = effective.graph_decode ? *effective.graph_decode : options;
     const bool resident_graph = decode_options.execution.mode == strix::DecodeExecutionMode::graph;
     if (lockstep.rank) {
@@ -2972,7 +2984,7 @@ static int run_decode_entry(
         for (const auto* name : {"GPU_MAX_HW_QUEUES", "HSA_ENABLE_SDMA", "HSA_OVERRIDE_GFX_VERSION", "AMD_SERIALIZE_KERNEL",
                 "AMD_SERIALIZE_COPY", "HIP_LAUNCH_BLOCKING", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"}) {
             live.resolved_configuration += ';'; live.resolved_configuration += name; live.resolved_configuration += '=';
-            if (const auto* value = std::getenv(name)) {
+            if (const auto* value = strix::envcfg::lookup_unrecorded(name)) {
                 std::size_t size = 0;
                 while (size <= 4096U && value[size]) ++size;
                 if (size > 4096U) throw std::invalid_argument("offline tuning runtime setting is oversized");
@@ -5203,9 +5215,22 @@ static int run_decode_entry(
             tiled.cache = prefix_state ? prefix_state.get() : rtx_state_session.get();
             tiled.cache_tails = prefix_state && prefix_cache_unit(options) < options.known_prefix_prefill_rows;
             tiled.ladder_tail_rows = options.known_prefix_ladder_tail_rows;
-            if (options.rtx_state_import)
+            if (options.rtx_state_import) {
+                unsigned default_parked = 1U;
+                unsigned max_parked_limit = 8U;
+                if (!options.rtx_prefill_url.empty()) {
+                    const std::uint64_t slots = options.http_batch ? options.http_batch : 1U;
+                    const std::uint64_t queue_bound = std::min<std::uint64_t>(
+                        options.http_max_queue, std::max<std::uint64_t>(slots, options.http_max_connections));
+                    const std::uint64_t want = std::clamp<std::uint64_t>(slots + queue_bound, 2U, 256U);
+                    default_parked = static_cast<unsigned>(want);
+                    max_parked_limit = std::max<unsigned>(256U, default_parked);
+                }
+                const unsigned parked_cap = strix::env_number<unsigned>(
+                    "STRIX_RTX_IMPORT_PARKED", default_parked, 1U, max_parked_limit);
                 tiled.rtx_import = std::make_shared<strix::RtxStateImportRegistry>(strix::decode_cli::hip_pinned_prefix_buffer, 2,
-                    options.rtx_state_import_decode_threads, strix::env_number<unsigned>("STRIX_RTX_IMPORT_PARKED", 1U, 1U, 8U));
+                    options.rtx_state_import_decode_threads, parked_cap);
+            }
             tiled.reset_state = [&] {
                 check_hip(hipDeviceSynchronize(), "tiled MTP prompt reset fence");
                 if(prefix_state) prefix_state->before_target_reset();
@@ -5349,6 +5374,7 @@ static int run_decode_entry(
                 policy.checkpoint_retained_byte_budget = options.mtp.window_checkpoint_bytes;
                 policy.total_retained_byte_budget = options.mtp.window_total_bytes - retained_total;
                 policy.min_probability = strix::decode_cli::mtp_draft_min_probability(options.mtp);
+                policy.depth1_min_probability = strix::decode_cli::mtp_draft_depth1_min_probability(options.mtp);
                 const char* controller = strix::levers::raw("STRIX_MTP_CONTROLLER");
                 const bool priced = strix::mtp_priced_minp(options.product_profile.is_turbo(),
                     options.baseline,controller?controller:"");
@@ -6011,7 +6037,10 @@ static int run_decode_entry(
             parents->serve_batch = options.http_serve
                 ? strix::decode_cli::make_http_batch_serve(options, "native MTP batched decode (" + std::to_string(batch_slots) +
                     " slots), profile " + std::string(optimization_profile.selected) + ", context " + std::to_string(options.context_tokens),
-                    startup_preflight, release_assets, {}, rewarm_before_listen, deployment.callbacks(http_request_contract(options)), scoped, parents->tiled.rtx_import)
+                    startup_preflight, release_assets, {}, rewarm_before_listen, deployment.callbacks(http_request_contract(options)), scoped, parents->tiled.rtx_import,
+                    [p = parents.get()](std::span<const std::uint32_t> prompt) -> std::uint64_t {
+                        return p->tiled.cache ? p->tiled.cache->rtx_cached_prefix_tokens(prompt) : 0U;
+                    })
                 : strix::decode_cli::make_cohort_tiled_run(options, model, std::cout);
         }
         if(strix::decode_cli::mtp_prompt_phase_separation(options)) {
@@ -6067,12 +6096,18 @@ static int run_decode_entry(
         if (options.http_serve && !batch_slots)
             parents->serve = strix::decode_cli::make_http_serve(options, "native MTP greedy decode, profile " +
                 std::string(optimization_profile.selected) + ", context " + std::to_string(options.context_tokens),
-                parents->tiled.rtx_import, startup_preflight, release_assets, rewarm_before_listen, deployment.callbacks(http_request_contract(options)), scoped);
+                parents->tiled.rtx_import, startup_preflight, release_assets, rewarm_before_listen, deployment.callbacks(http_request_contract(options)), scoped, {},
+                [p = parents.get()](std::span<const std::uint32_t> prompt) -> std::uint64_t {
+                    return p->tiled.cache ? p->tiled.cache->rtx_cached_prefix_tokens(prompt) : 0U;
+                });
         setup_phase.reset();
         // --mtp-sample-repeats N: N independent requests (seeds seed..seed+N-1), each from a fresh
         // session over the same loaded model; one receipt per request.
         const auto fresh_session = session;
         auto request_options = options;
+        if (options.http_auto_calibration)
+            std::cerr << "strix-mtp-calibration/v1 source=auto tokens=" << options.tokens.size()
+                      << " rows=" << strix::decode_cli::mtp_calibration_rows(options) << '\n';
         if (!options.mtp_bundle_path.empty()) {
             strix::decode_cli::with_mtp_bundle_golden_errors([&] {
                 const auto identity=strix::decode_cli::mtp_bundle_golden_identity(options,model);
@@ -6082,6 +6117,12 @@ static int run_decode_entry(
                         dump_options.mtp_bundle_path.clear();
                         dump_options.mtp.golden.clear();dump_options.mtp.golden_sha256.clear();
                         dump_options.mtp.golden_dump=temp.string();
+                        // Calibration replays the prompt without generating tokens. Keep the
+                        // request sampler on request_options only, including on a cold cache.
+                        dump_options.mtp.sample_options=false;
+                        dump_options.mtp.sample_temperature=0;
+                        dump_options.mtp.sample_repeats=1;
+                        dump_options.mtp.sample_timing_schedule=false;
                         strix::decode_cli::withdraw_mtp_copy_wide(dump_options, "calibration golden dump runs no wide copy cycle");
                         std::ostringstream ignored;
                         strix::decode_cli::run_mtp_decode_bridge(dump_options,model,compiled,parents,session,direct_dispatcher,
@@ -6299,7 +6340,7 @@ static int run_decode_entry(
     std::filesystem::path raw_executable;
     std::optional<strix::FinalGenerationStateMetadata> final_state_metadata;
     if (!options.raw_recording_path.empty() || !options.validation_final_state_path.empty()) {
-        if (const char* override_arch = std::getenv("HSA_OVERRIDE_GFX_VERSION"); override_arch && *override_arch) throw std::invalid_argument("RAW native target recording rejects architecture override");
+        if (const char* override_arch = strix::envcfg::lookup_unrecorded("HSA_OVERRIDE_GFX_VERSION"); override_arch && *override_arch) throw std::invalid_argument("RAW native target recording rejects architecture override");
 #if defined(__linux__)
         raw_executable = "/proc/self/exe";
 #else
@@ -6335,7 +6376,7 @@ static int run_decode_entry(
                 actual_owner.device_allocation_generation != expected_state_owner.device_allocation_generation || actual_owner.host_base != expected_state_owner.host_base ||
                 actual_owner.host_bytes != expected_state_owner.host_bytes || actual_owner.host_allocation_generation != expected_state_owner.host_allocation_generation)
                 throw std::runtime_error("RAW native device/runtime/state owner identity changed");
-            if (const char* override_arch = std::getenv("HSA_OVERRIDE_GFX_VERSION"); override_arch && *override_arch) throw std::runtime_error("RAW architecture override changed");
+            if (const char* override_arch = strix::envcfg::lookup_unrecorded("HSA_OVERRIDE_GFX_VERSION"); override_arch && *override_arch) throw std::runtime_error("RAW architecture override changed");
         };
         raw_drain_or_fail = [device, require_original_binding = raw_require_identity] {
             try {

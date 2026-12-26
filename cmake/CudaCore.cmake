@@ -93,6 +93,7 @@ add_library(strix_cuda_core_kernels STATIC
     ${_cc_root}/src/cuda/core/dense/controller_block_wide_cuda.cu
     ${_cc_root}/src/cuda/core/dense/q8_a8_packed.cu
     ${_cc_root}/src/cuda/core/dense/q8_a8_decode.cu
+    ${_cc_root}/src/cuda/core/dense/q8_a8_imma.cu
     ${_cc_root}/src/cuda/core/dense/dense_big.cu
     ${_cc_root}/src/cuda/core/norms/norms.cu
     ${_cc_root}/src/cuda/core/norms/rope.cu
@@ -105,12 +106,20 @@ add_library(strix_cuda_core_kernels STATIC
     ${_cc_root}/src/cuda/core/recur_chunk.cu  # FAST chunked GDN prefill (gdn-chunk16-f32-v1)
     ${_cc_root}/src/cuda/core/attn_decode.cu  # decode_position_split (attn_core/position_split.hpp) and the decode kernels
     ${_cc_root}/src/cuda/core/recur_decode.cu  # enqueue_decode_replay_step (GDN decode replay step)
+    ${_cc_root}/src/cuda/core/mamba2_decode.cu  # Cascade-3 Mamba-2 fused decode + transactional replay
+    ${_cc_root}/src/cuda/core/mamba2_chunk.cu  # Cascade-3 Mamba-2 chunked SSD prefill
+    ${_cc_root}/src/cuda/core/moe_grouped_csr.cu  # Sync-free device CSR + grouped BF16/FP8/NVFP4 MoE GEMM
     ${_cc_root}/src/cuda/core/amd_math_tables.cu  # gfx1151 math tables read by recur_decode.cu
     ${_cc_root}/src/cuda/core/step_inputs.cu  # X3 step-input scatter (plain / tree / fed rows / slots)
     ${_cc_root}/src/cuda/core/lookup_cuda.cu  # K10c token lookup family
     ${_cc_root}/src/cuda/core/spec_accept.cu  # STRIX_SPEC_DEVICE_ACCEPT greedy accept + token ring
     ${_cc_root}/src/cuda/core/embed_splice.cu  # provided embedding rows (session/embed_splice_device.hpp)
-    ${_cc_root}/src/cuda/core/spec_kv_rollback.cu)  # device commit by accepted length (session/kv_row_append.hpp)
+    ${_cc_root}/src/cuda/core/spec_kv_rollback.cu  # device commit by accepted length (session/kv_row_append.hpp)
+    ${_cc_root}/src/cuda/core/int4_g128.cu  # native 68 B/group symmetric INT4 g128 MoE decode/union/prefill + A8
+    ${_cc_root}/src/cuda/core/hc_collapse_rms.cu  # fused HC mix_partial + mix_final + collapse + RMSNorm + expand
+    ${_cc_root}/src/cuda/core/engram_row_prep.cu  # Engram row_prep (bf16, i8_bf16_per_row, e4m3) + normalized_bf16 inject
+    ${_cc_root}/src/cuda/core/block_chain.cu  # parallel block-drafter (DFly2) BF16 fusion & logit correction
+    ${_cc_root}/src/cuda/core/mla_ops.cu)  # absorbed MLA, compressed group indexer, Q8_0 GEMV, ascending sigmoid router
 option(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH "Prefetch dense MMA weights before the PDL wait" OFF)
 if(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH)
     target_compile_definitions(strix_cuda_core_kernels PRIVATE STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH=1)
@@ -385,6 +394,42 @@ if(TARGET strix_inkling2_mini_checkpoint)
     endforeach()
 endif()
 
+if(TARGET strix_spec_dflash)
+    # Resident block drafter over a post-mix tap target (strix/spec/dflash/post_mix_drafter.hpp): the one CUDA
+    # instantiation of the shared drafter for a target that lends its tables in their checkpoint layout (Q8_0, Q5_1,
+    # Q4_K, Q6_K, BF16, F16, F32 rows read in place). An entry point binds it through the host interface and compiles
+    # no drafter kernel itself.
+    add_library(strix_spec_dflash_post_mix_cuda STATIC ${_cc_root}/src/spec/dflash/post_mix_drafter.cu)
+    target_include_directories(strix_spec_dflash_post_mix_cuda PUBLIC ${_cc_root}/include PRIVATE ${_cc_root}/src)
+    target_link_libraries(strix_spec_dflash_post_mix_cuda PUBLIC strix_spec_dflash
+        PRIVATE strix_cuda_core_kernels strix_draft_runner)
+    target_compile_features(strix_spec_dflash_post_mix_cuda PUBLIC cxx_std_20 cuda_std_20)
+    target_compile_options(strix_spec_dflash_post_mix_cuda PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
+    target_compile_options(strix_spec_dflash_post_mix_cuda PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${_cc_mini_warnings}>")
+    if(MSVC)
+        target_compile_options(strix_spec_dflash_post_mix_cuda PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8,/bigobj>)
+    endif()
+    if(BUILD_TESTING)
+        add_executable(strix-cuda-dflash-post-mix-tests ${_cc_root}/tests/cuda/dflash_post_mix_tests.cu)
+        target_include_directories(strix-cuda-dflash-post-mix-tests PRIVATE ${_cc_root}/include ${_cc_root}/src)
+        target_link_libraries(strix-cuda-dflash-post-mix-tests PRIVATE
+            strix_spec_dflash_post_mix_cuda strix_cuda_core_kernels)
+        target_compile_features(strix-cuda-dflash-post-mix-tests PRIVATE cxx_std_20 cuda_std_20)
+        target_compile_options(strix-cuda-dflash-post-mix-tests PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
+        target_compile_options(strix-cuda-dflash-post-mix-tests PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${_cc_mini_warnings}>")
+        if(MSVC)
+            target_compile_options(strix-cuda-dflash-post-mix-tests PRIVATE
+                $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
+        endif()
+        add_test(NAME strix-cuda-dflash-post-mix-tests COMMAND strix-cuda-dflash-post-mix-tests)
+        set_tests_properties(strix-cuda-dflash-post-mix-tests PROPERTIES SKIP_RETURN_CODE 77
+            LABELS "gpu;cuda;spec;exactness")
+    endif()
+endif()
+
 if(BUILD_TESTING)
     # STRIX_SPEC_DEVICE_ACCEPT kernel entry: compile-only (the host test checks the shared accept body).
     add_executable(cuda_core_spec_accept_compile ${_cc_root}/tests/cuda_core/spec_accept_compile.cu)
@@ -482,6 +527,29 @@ if(BUILD_TESTING)
     target_include_directories(strix-cuda-kv-pack-variants-test PRIVATE ${_cc_root}/include ${_cc_root}/src)
     target_compile_options(strix-cuda-kv-pack-variants-test PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
+    # Native 68 B/group int4_g128 MoE + fused HC/RMSNorm + Engram row_prep + DFly2 block_chain parity & sm_120a bench.
+    add_executable(strix-cuda-hy4-kernels-tests ${_cc_root}/tests/cuda_core/hy4_kernels_tests.cu)
+    if(TARGET strix_hc)
+        target_link_libraries(strix-cuda-hy4-kernels-tests PRIVATE strix_hc)
+    else()
+        target_sources(strix-cuda-hy4-kernels-tests PRIVATE ${_cc_root}/src/hc/hc_ref.cpp)
+        if(MSVC)
+            set_source_files_properties(${_cc_root}/src/hc/hc_ref.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
+        else()
+            set_source_files_properties(${_cc_root}/src/hc/hc_ref.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+        endif()
+    endif()
+    target_link_libraries(strix-cuda-hy4-kernels-tests PRIVATE strix_cuda_core_kernels strix_lowprec_ref strix-weight)
+    target_include_directories(strix-cuda-hy4-kernels-tests PRIVATE ${_cc_root}/include ${_cc_root}/src)
+    target_compile_features(strix-cuda-hy4-kernels-tests PRIVATE cxx_std_20 cuda_std_20)
+    target_compile_options(strix-cuda-hy4-kernels-tests PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
+    if(MSVC)
+        target_compile_options(strix-cuda-hy4-kernels-tests PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8,/wd4702>)
+    endif()
+    add_test(NAME strix-cuda-hy4-kernels-tests COMMAND strix-cuda-hy4-kernels-tests --check-only)
+    set_tests_properties(strix-cuda-hy4-kernels-tests PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;cuda;exactness")
     foreach(_lp_case lowprec-gemm kv-q-read kv-q-resident row-weight row-weight-mma kv-nvfp4-decode w6-post-scale)
         if(_lp_case STREQUAL "lowprec-gemm")
             set(_lp_src ${_cc_root}/tests/cuda_lowprec_tests.cu)

@@ -16,16 +16,25 @@
 //   ends complete keeps its whole committed state, sealed with its turn metadata, and only a request naming the SAME
 //   conversation / template / topology restores it. An owner can opt into ordinary prompt prefixes under the same budget.
 // Requests with reuse = false never restore; retain = false never capture.
+#include "strix/serve/api.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/prefix_cache.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace strix::serve {
@@ -52,6 +61,13 @@ struct CohortRetention {
     // prefill prefixes. A named turn keeps the whole history, but only the
     // backend-certified leading prefill rows may be restored.
     std::uint64_t fixed_prefill_row_bytes = 0;
+    // Opt-in disk directory for persistent system/tools root checkpoints
+    // (gated by STRIX_SERVE_DISK_ROOT_CACHE=1; optional env fallback STRIX_SERVE_DISK_ROOT_DIR).
+    std::string disk_root_dir = {};
+    // Byte quota for disk_root_dir (0 = consult STRIX_SERVE_DISK_ROOT_MAX_MB, default 4096 MiB).
+    std::uint64_t disk_root_max_bytes = 0;
+    // Byte cap for snapshots queued for async disk-root persistence (0 = min(512 MiB, policy.max_bytes)).
+    std::uint64_t disk_root_max_pending_bytes = 0;
 };
 
 // A positional slot's last prefill. Decode/verify advance the live position
@@ -103,6 +119,7 @@ struct CohortLaneStoreStats {
     std::uint64_t capture_failed = 0, restore_declined = 0, restore_failed = 0;
     std::uint64_t resident_hits = 0, resident_reply_hits = 0, resident_reply_rows = 0;
     std::uint64_t leaf_hits = 0, leaves_kept = 0;
+    std::uint64_t disk_roots_saved = 0, disk_roots_loaded = 0, disk_roots_rejected = 0, disk_roots_evicted = 0;
 };
 
 class CohortLaneStore final : public CohortLaneHome {
@@ -121,9 +138,35 @@ public:
                      std::shared_ptr<const session::PromptLeaf>) noexcept override;
     [[nodiscard]] std::uint64_t resident_prefix_rows(std::uint32_t lane, const CohortRequest& request) const noexcept override;
     [[nodiscard]] std::uint64_t restored_reply_rows(std::uint32_t lane) const noexcept override;
+    [[nodiscard]] std::uint64_t aligned_capture_boundary(const CohortRequest& request,
+                                                         std::uint64_t prompt_start) const noexcept override;
     void forget_resident(std::uint32_t lane) noexcept override;
+    [[nodiscard]] bool supports_root_checkpoint() const noexcept override {
+        return prompt_mode() && retention_.policy.store;
+    }
+    [[nodiscard]] CohortCacheStats cache_stats() const noexcept override {
+        const auto s = stats();
+        const auto miss_declined = std::min(s.misses, s.restore_declined);
+        return {
+            .entries = s.entries,
+            .bytes = s.bytes,
+            .hits = s.hits,
+            .misses = s.misses,
+            .restored_rows = s.restored_rows,
+            .capture_failed = s.capture_failed,
+            .restore_declined = s.restore_declined,
+            .restore_failed = s.restore_failed,
+            .miss_no_match = s.misses - miss_declined,
+            .miss_ineligible = 0U,
+            .miss_declined = miss_declined,
+            .miss_failed = s.restore_failed,
+        };
+    }
     void prompt_read(std::uint32_t lane, const CohortRequest& request,
                      std::span<const std::uint32_t> committed) noexcept override;
+    [[nodiscard]] bool supports_prompt_checkpoints() const noexcept override {
+        return prompt_mode() && retention_.policy.store;
+    }
     void retire(std::uint32_t lane, const CohortRequest& request, std::span<const std::uint32_t> committed,
                 bool complete) noexcept override;
 
@@ -153,6 +196,19 @@ public:
                    std::vector<CohortTurnAttachment>* attachments = nullptr);
     // Removes the protection of a kept name (the entry stays until evicted). False = no such name.
     bool unpin(const std::string& keep);
+    // Manually purges cached prefixes matching `prompt` (advancing eviction telemetry when any are removed).
+    std::size_t purge_prefixes(std::span<const std::uint32_t> prompt) noexcept;
+    // Manually drops all cached prefixes and resident lane records, publishing full_invalidation when non-empty.
+    std::size_t invalidate_prefix_cache() noexcept;
+    // Thread-safe snapshot of prefix-cache eviction telemetry for /api/status (`ApiConfig::prefix_cache_provider`).
+    static constexpr std::size_t kMaxEvictedChains = 256U;
+    static constexpr std::size_t kMaxEvictedDigests = 64U;
+    [[nodiscard]] PrefixCacheEvictionStatus prefix_cache_eviction_status() const;
+    // Returns a thread-safe provider callback bound to this store for `ApiConfig::prefix_cache_provider`.
+    // This CohortLaneStore must outlive any ApiService invoking the returned callback.
+    [[nodiscard]] std::function<std::optional<PrefixCacheEvictionStatus>()> make_prefix_cache_provider() const;
+    // Waits until all queued background disk-root saves have completed (no-op when synchronous or idle).
+    void flush_disk_roots() noexcept;
     [[nodiscard]] CohortLaneStoreStats stats() const noexcept;
     [[nodiscard]] const session::Identity& identity() const noexcept { return retention_.identity; }
 
@@ -169,18 +225,77 @@ private:
                                                                    std::span<const std::uint32_t> committed);
     void release(std::uint32_t lane) noexcept;
     [[nodiscard]] session::Hooks hooks();
+    struct DiskRootSaveJob {
+        std::shared_ptr<const session::PrefixSnapshot> snap;
+        std::string contract;
+        std::string prefix_hash;
+        std::string entry_dir;
+        std::string layout;
+        std::uint64_t bytes = 0;
+    };
+    void save_disk_root(std::shared_ptr<const session::PrefixSnapshot> snap, std::string_view cache_template,
+                        const session::PromptLeafKey* leaf_key) noexcept;
+    void execute_disk_root_save(const DiskRootSaveJob& job) noexcept;
+    void gc_disk_roots(std::string_view keep_prefix_hash) noexcept;
+    void disk_writer_loop() noexcept;
+    void stop_disk_writer() noexcept;
+    void remember_leaf_root_ram(const std::string& prefix_hash,
+                                const std::shared_ptr<const session::PrefixSnapshot>& snap) noexcept;
+    [[nodiscard]] std::shared_ptr<const session::PrefixSnapshot> load_disk_root(
+        std::span<const std::uint32_t> prompt, std::uint32_t stable_prefix,
+        std::string_view cache_template, const session::PromptLeafKey* leaf_key,
+        std::string* out_prefix_hash = nullptr,
+        std::span<const std::uint64_t> route_chains = {},
+        bool route_chains_tracked = false) noexcept;
+    void on_cache_evictions(std::span<const std::shared_ptr<const PrefixCacheCheckpoint>> victims,
+                            bool explicit_remove) noexcept;
+    void record_resident_eviction(std::span<const std::uint64_t> route_chains,
+                                  bool route_chains_tracked,
+                                  std::uint64_t token_digest) noexcept;
 
     CohortBackend& backend_;
     CohortRetention retention_;
+    std::string disk_root_dir_;
+    bool disk_root_enabled_ = false;
+    bool disk_root_async_ = false;
+    std::uint64_t disk_root_max_bytes_ = 0;
+    std::uint64_t disk_root_max_pending_bytes_ = 0;
+    mutable std::mutex disk_root_mutex_;
+    std::set<std::string> disk_root_repair_;  // prefix hashes that failed/refused load and must not skip save
+    std::deque<DiskRootSaveJob> disk_writer_queue_;
+    std::uint64_t disk_writer_pending_bytes_ = 0;
+    std::string disk_writer_active_hash_;
+    bool disk_writer_stop_ = false;
+    bool disk_writer_active_ = false;
+    std::condition_variable disk_writer_cv_;
+    std::condition_variable disk_writer_idle_cv_;
+    std::thread disk_writer_thread_;
+    std::atomic<std::uint64_t> disk_roots_saved_{0};
+    std::atomic<std::uint64_t> disk_roots_evicted_{0};
+    std::vector<std::optional<session::PromptLeafKey>> lane_leaf_key_;  // active request's leaf key per lane
+    std::map<std::string, std::weak_ptr<const session::PrefixSnapshot>> leaf_root_ram_;  // scoped prefix_hash -> RAM lease
     std::vector<session::KvHandle> lane_handle_;  // per backend lane: its lease while a request holds the lane
     std::vector<std::uint32_t> slot_lane_;        // per store slot: the backend lane of its live lease
+    struct ResidentEvictionRecord {
+        std::uint64_t prompt_rows = 0;
+        std::uint64_t restored_rows = 0;
+        std::vector<std::uint64_t> route_chains = {};
+        bool route_chains_tracked = false;
+        std::uint64_t token_digest = 0;
+    };
     struct ResidentLane {
         std::uint64_t prompt_rows = 0; // zero means no recorded capture
         std::uint64_t restored_reply = 0;
+        std::vector<std::uint64_t> route_chains = {};
+        bool route_chains_tracked = false;
+        std::uint64_t token_digest = 0;
+        std::optional<ResidentEvictionRecord> active_prev = {};
     };
     std::vector<ResidentLane> resident_;
     std::vector<unsigned char> leaf_retained_;
     std::uint64_t capture_rows_ = 0, restore_rows_ = 0;  // rows of the hook call in progress
+    mutable std::mutex eviction_mutex_;
+    PrefixCacheEvictionStatus eviction_status_{};
     session::KvStore store_;
     session::PrefixCache cache_;
     CohortLaneStoreStats stats_{};

@@ -722,7 +722,7 @@ bool dspark_deskew() {
 // STRIX_MM_MARKOV=full, or the master STRIX_MM_BASELINE=1 (an explicit STRIX_MM_MARKOV wins), restores the full chain.
 // The four STRIX_MM_MARKOV* items live in the mm_defaults table: print_or_apply() exports their resolved values (explicit
 // env > STRIX_MM_BASELINE > default) before any reader runs, so the fallbacks below only matter without apply().
-bool mm_baseline() { return strix::minimax::defaults::baseline([](const char* n) { return std::getenv(n); }); }
+bool mm_baseline() { return strix::minimax::defaults::baseline([](const char* n) { return strix::envcfg::lookup_unrecorded(n); }); }
 bool markov_cand_session() {
     static int n = 0;
     const auto form = markov_config().form;
@@ -1268,7 +1268,7 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
     // 0 auto / 4 / 8), default A = 1 (key split), B = 3 (row groups, auto rows); restored after the A/B.
     struct FlashArm { unsigned mode, rows; };
     const auto flash_arm = [](const char* name, const char* dflt) {
-        const char* e = std::getenv(name);
+        const char* e = strix::envcfg::lookup_unrecorded(name);
         const std::string t = e != nullptr ? e : dflt;
         FlashArm x{0U, 0U};
         if (t.empty() || t[0] < '0' || t[0] > '3' || (t.size() != 1 && t != std::string(1, t[0]) + "r4" && t != std::string(1, t[0]) + "r8" &&
@@ -2272,9 +2272,12 @@ int main(int argc, char** argv) {
         group.world = opt.world;
         group.plan = 0x4d4d4531ULL;  // "MME1"
         const std::size_t max_bytes = std::max<std::size_t>(std::size_t{opt.max_rows} * kHidden, 256 * 782 * 128) * sizeof(float);
-        // STRIX_MM_XFER=load|on: exchange module for decode steps (shares the host transport)
+        // STRIX_MM_XFER=load|on: exchange module for decode steps (shares the host transport).
+        // When a direct DeviceExchange (usb4gpu) is open, default off so decode routes through Communicator::device_exchange()
+        // unless STRIX_MM_XFER explicitly opts in.
         namespace md = strix::minimax::defaults;
-        const auto xfer_mode = md::decode_exchange([](const char* key) { return std::getenv(key); });
+        const bool direct_open = opened.direct != nullptr;
+        const auto xfer_mode = md::decode_exchange([](const char* key) { return strix::envcfg::lookup_unrecorded(key); }, direct_open);
         const bool xfer_load = xfer_mode != md::DecodeExchange::off;
         std::unique_ptr<strix::minimax::xfer::Exchanger> exchanger;
         if (xfer_load) {
@@ -2287,9 +2290,13 @@ int main(int argc, char** argv) {
             std::printf("rank %u: exchange module %s\n", opt.rank, exchanger->name().c_str());
         }
         // Unset loads the module and enables it on USB4 outside baseline mode (the resolver's baseline rule, shared
-        // with the server: any STRIX_MM_BASELINE value but 0, or STRIX_BASELINE=1).
-        const bool pfx_default_on = strix::minimax::defaults::rank_pfx_default(argv[3]);
-        auto [pfx, pfx_on] = strix::minimax::pfx::open(*transport, opt.rank, opt.max_rows, true, pfx_default_on);
+        // with the server: any STRIX_MM_BASELINE value but 0, or STRIX_BASELINE=1). When a direct DeviceExchange is
+        // open, default PFX off so prefill routes through Communicator::device_exchange() unless STRIX_MM_PFX opts in.
+        const bool pfx_default_on = strix::minimax::defaults::rank_pfx_default(argv[3]) && !direct_open;
+        const char* raw_pfx = strix::envcfg::lookup_unrecorded("STRIX_MM_PFX");
+        const bool pfx_active = raw_pfx != nullptr ? std::string_view(raw_pfx) == "on" : pfx_default_on;
+        md::decline_direct_profile_wires(direct_open, xfer_mode == md::DecodeExchange::active, pfx_active);
+        auto [pfx, pfx_on] = strix::minimax::pfx::open(*transport, opt.rank, opt.max_rows, !direct_open, pfx_default_on);
         if (pfx) {
             g_pfx = pfx.get();
             std::printf("rank %u: prefill exchange module %s, %s, interleave %s\n", opt.rank, pfx->name().c_str(),
@@ -2328,7 +2335,7 @@ int main(int argc, char** argv) {
             strix::minimax::defaults::Cli cli; cli.slots=opt.slots; cli.capacity=opt.capacity; cli.max_rows=opt.max_rows;
             strix::minimax::defaults::SessionConfig config;
             try {
-                config = strix::minimax::defaults::session_config(cli, [](const char* key) { return std::getenv(key); }, UINT64_MAX, true,
+                config = strix::minimax::defaults::session_config(cli, [](const char* key) { return strix::envcfg::lookup_unrecorded(key); }, UINT64_MAX, true,
                     !session_options.save.empty() ? session_options.save : !session_options.load.empty() ? session_options.load : session_options.directory);
                 if ((!session_options.save.empty() || !session_options.load.empty()) && !config.disk) {
                     config.enabled = false; config.reason = config.disk_reason;

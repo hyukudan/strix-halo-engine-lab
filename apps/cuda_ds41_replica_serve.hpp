@@ -2,6 +2,7 @@
 
 #include "strix/deepseek41/dspark/ds41_rtx_drafter_select.hpp"
 #include "strix/token_sampling.hpp"
+#include "strix/serve/logit_transform_selection.hpp"
 // strix-cuda-ds41-replica --serve: the persistent worker's spool protocol (design notes) and the
 // runtime / load-time option split. Host-only; unit-tested by tests/ds41_replica_serve_test.cpp.
 //
@@ -10,7 +11,7 @@
 //   DIR/done/NAME.req    the request after it ran, next to DIR/done/NAME.json (rc, wall, error; written .tmp + rename)
 //   DIR/ready.json       written once after the load; DIR/lock exists while a worker owns the spool
 // Control requests: a single line "--quit" ends the worker, "--ping" only answers.
-// Generation requests can set --temperature, --top-k, --top-p, --min-p and --seed. A positive temperature uses plain chat.
+// Generation requests can set --temperature, --top-k, --top-p, --min-p and --seed. Positive temperature enables plain chat and token penalties.
 
 #include <algorithm>
 #include <charconv>
@@ -64,9 +65,25 @@ struct SamplingReject : RequestReject {
     using RequestReject::RequestReject;
 };
 
+struct RequestSampler {
+    TokenSampler target;
+    std::optional<TokenPenalties> penalties;
+    TokenPenaltyPlan plan;
+    TokenCounts reply;
+
+    explicit RequestSampler(TokenSamplingPolicy policy, std::optional<TokenPenalties> values = {})
+        : target(policy, TokenSamplerOptions{}), penalties(values) {}
+    const TokenSamplingPolicy& policy() const noexcept { return target.policy(); }
+    void begin_chat(std::span<const std::uint32_t> prompt) {
+        reply.clear();
+        if (penalties) plan = TokenPenaltyPlan(*penalties, prompt);
+    }
+};
+
 // Spool sampling options belong to the request alone and are removed before parsing the worker's runtime options.
-inline std::optional<TokenSampler> take_sampling_args(std::vector<std::string>& args) {
+inline std::optional<RequestSampler> take_sampling_args(std::vector<std::string>& args) {
     TokenSamplingPolicy policy;
+    std::optional<TokenPenalties> penalties;
     bool present = false;
     for (std::size_t i = 0; i < args.size();) {
         const std::string_view arg = args[i];
@@ -85,7 +102,12 @@ inline std::optional<TokenSampler> take_sampling_args(std::vector<std::string>& 
         else if (field == "--top-p" || field == "--top_p") read(policy.top_p);
         else if (field == "--min-p" || field == "--min_p") read(policy.min_p);
         else if (field == "--seed") read(policy.seed);
-        else { ++i; continue; }
+        else if (field == "--presence-penalty" || field == "--frequency-penalty" || field == "--repetition-penalty") {
+            if (!penalties) penalties.emplace();
+            if (field == "--presence-penalty") read(penalties->presence);
+            else if (field == "--frequency-penalty") read(penalties->frequency);
+            else read(penalties->repetition);
+        } else { ++i; continue; }
         present = true;
         const auto first = args.begin() + static_cast<std::ptrdiff_t>(i);
         args.erase(first, first + (eq == std::string_view::npos ? 2 : 1));
@@ -93,12 +115,16 @@ inline std::optional<TokenSampler> take_sampling_args(std::vector<std::string>& 
     if (!present) return std::nullopt;
     try {
         validate_token_sampling_policy(policy);
+        if (penalties) validate_token_penalties(*penalties);
     } catch (const std::invalid_argument& ex) {
         throw SamplingReject(ex.what());
     }
-    if (!token_sampling_enabled(policy)) return std::nullopt;
+    if (!token_sampling_enabled(policy)) {
+        if (penalties) throw SamplingReject("token penalties require --temperature above zero");
+        return std::nullopt;
+    }
     // An explicit seed is replayable across spool requests and worker restarts.
-    return std::optional<TokenSampler>(std::in_place, policy, TokenSamplerOptions{});
+    return RequestSampler(policy, penalties);
 }
 
 inline std::string sampled_chat_phase(const std::string& phase) {
@@ -108,24 +134,48 @@ inline std::string sampled_chat_phase(const std::string& phase) {
     throw SamplingReject("--phases: " + phase + " is unavailable with --temperature above zero");
 }
 
-inline std::uint32_t sample_final_row(TokenSampler& sampler, std::span<const float> logits,
-                                      std::uint32_t rows, std::uint64_t absolute_position, bool patched = false) {
+inline std::span<const float> final_logits_row(std::span<const float> logits, std::uint32_t rows) {
     if (rows == 0 || logits.empty() || logits.size() % rows != 0)
         throw std::logic_error("sampling: missing final logits row");
-    const auto row = logits.last(logits.size() / rows);
+    return logits.last(logits.size() / rows);
+}
+
+inline std::uint32_t sample_final_row(TokenSampler& sampler, std::span<const float> logits,
+                                      std::uint32_t rows, std::uint64_t absolute_position, bool patched = false) {
+    const auto row = final_logits_row(logits, rows);
     if (!patched) return sampler.decide(row, absolute_position, nullptr).token;
     const auto decision = sampler.decide_patched(row, absolute_position, nullptr);
     sampler.count(decision);
     return decision.token;
 }
 
-inline std::string sampling_receipt_fields(const TokenSamplingPolicy& policy) {
+inline std::uint32_t sample_final_row(RequestSampler& request, std::span<const float> logits,
+                                      std::uint32_t rows, std::uint64_t position, bool patched = false) {
+    if (!request.penalties || !request.penalties->active())
+        return sample_final_row(request.target, logits, rows, position, patched);
+    if (patched) throw std::logic_error("sampling: penalties must precede the guard patch");
+    const auto last = final_logits_row(logits, rows);
+    std::vector<float> row(last.begin(), last.end());
+    serve::apply_indexed_logit_transform(row, request.plan, {}, request.reply);
+    // decide applies the host history patch before decide_patched and commits the selection once.
+    const auto token = request.target.decide(row, position, nullptr).token;
+    ++request.reply[token];
+    return token;
+}
+
+inline std::string sampling_receipt_fields(const TokenSamplingPolicy& policy,
+                                           std::optional<TokenPenalties> penalties = {}) {
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::setprecision(std::numeric_limits<float>::max_digits10)
         << ",\"sampling\":\"sampling-v1\",\"sampling_policy\":{\"temperature\":" << policy.temperature
         << ",\"top_k\":" << policy.top_k << ",\"top_p\":" << policy.top_p << ",\"min_p\":" << policy.min_p
-        << ",\"seed\":" << policy.seed << '}';
+        << ",\"seed\":" << policy.seed;
+    if (penalties)
+        out << std::setprecision(std::numeric_limits<double>::max_digits10)
+            << ",\"presence_penalty\":" << penalties->presence << ",\"frequency_penalty\":" << penalties->frequency
+            << ",\"repetition_penalty\":" << penalties->repetition;
+    out << '}';
     return out.str();
 }
 

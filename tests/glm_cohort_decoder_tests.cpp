@@ -1338,6 +1338,96 @@ void seeded_draft_pricing() {
     check(plan.max_draft_by_live[7] == 1U, "G2 uses supplied width cost and admits any positive gain");
 }
 
+void cohort_mtp_lookup_and_legacy_modes() {
+    // Bug 1: GLM C1 served MTP depth reaches 3 (R=4) with the 2.4 ms MTP step prior and default catch-up seed pricing.
+    {
+        check(strix::glm::spec::kSeededMtpStepMs == 2.4F, "GLM MTP step prior constant matches 2.4 ms");
+        auto cc = config(3U, 512U);
+        cc.lane_spec = sv::PairLaneSpec::speculate;
+        cc.batch_mtp = true;
+        cc.lane_spec_regime = true;
+        check(cc.price_seeded_drafts, "CohortDecoderConfig defaults price_seeded_drafts ON");
+        const auto sched = gs::glm_cohort_scheduling(cc);
+        check(sched.max_draft == 3U && sched.max_draft_by_live[0] == 3U,
+              "GLM C1 served MTP depth is 3 (R=4), not capped at 2");
+        check(sched.max_draft_by_live == std::vector<std::uint32_t>{3U, 2U, 1U, 1U, 0U},
+              "GLM regime depth table matches 2.4 ms step + catch-up seed pricing");
+        cc.price_seeded_drafts = false;
+        const auto unseeded = gs::glm_cohort_scheduling(cc);
+        check(unseeded.max_draft_by_live[0] == 3U,
+              "GLM C1 reaches depth 3 with 2.4 ms MTP step prior even when catch-up seed pricing is off");
+    }
+
+    // Bug 2: context lookup defaults ON when spec_arbiter && adaptive, with explicit off switch and C1 cap up to 7
+    // without inflating MTP drafting beyond kmax.
+    {
+        const auto def_on = gs::resolve_glm_cohort_lookup(nullptr, true, true, 3U, false);
+        check(def_on.asked && !def_on.explicit_env && def_on.enabled, "lookup defaults ON with arbiter + adaptive");
+        const auto empty_on = gs::resolve_glm_cohort_lookup("", true, true, 3U, false);
+        check(empty_on.asked && !empty_on.explicit_env && empty_on.enabled, "lookup empty env uses default ON");
+        const auto exp_off = gs::resolve_glm_cohort_lookup("0", true, true, 3U, false);
+        check(!exp_off.asked && exp_off.explicit_env && !exp_off.enabled, "lookup=0 explicitly disables");
+        const auto no_arb = gs::resolve_glm_cohort_lookup(nullptr, false, true, 3U, false);
+        check(!no_arb.asked && !no_arb.enabled, "lookup defaults OFF when spec_arbiter is off");
+        const auto no_adp = gs::resolve_glm_cohort_lookup(nullptr, true, false, 3U, false);
+        check(!no_adp.asked && !no_adp.enabled, "lookup defaults OFF when adaptive is off");
+        const auto rej = gs::resolve_glm_cohort_lookup(nullptr, true, true, 3U, true);
+        check(rej.asked && !rej.explicit_env && !rej.enabled, "lookup declined for rejection-sampled windows");
+        const auto exp_rej = gs::resolve_glm_cohort_lookup("1", true, true, 3U, true);
+        check(exp_rej.asked && exp_rej.explicit_env && !exp_rej.enabled, "explicit lookup=1 reports decline on rejection");
+        const auto no_draft = gs::resolve_glm_cohort_lookup(nullptr, true, true, 0U, false);
+        check(!no_draft.enabled, "lookup disabled when kmax == 0");
+
+        auto cc = config(3U, 512U);
+        cc.lane_spec = sv::PairLaneSpec::speculate;
+        cc.batch_mtp = true;
+        cc.lane_spec_regime = true;
+        cc.context_lookup = true;
+        check(gs::kMaxLookupDrafts == 7U, "GLM HIP max_lookup_drafts == 7");
+        check(gs::cohort_lookup_draft_cap(cc) == 7U, "C1 lookup cap reaches 7 within 8-row verify_multi");
+        const auto lk_sched = gs::glm_cohort_scheduling(cc);
+        check(lk_sched.context_draft && lk_sched.max_draft == 7U && lk_sched.max_draft_by_live[0] == 7U,
+              "GLM cohort lookup opens C1 copy-draft window to 7");
+        check(lk_sched.max_draft_by_live == std::vector<std::uint32_t>{7U, 2U, 1U, 1U, 0U},
+              "lookup widens only C1 without changing C2..C8");
+
+        Engine eng(8U, 4U);
+        cc.prefill_chunk = 4U;
+        auto dec = gs::GlmCohortDecoder<Engine>(eng, cc);
+        check(dec.max_slot_window() == 8U, "decoder max_slot_window accepts 8 rows (1 + 7 lookup drafts)");
+        const std::vector<std::uint32_t> prompt{1U, 2U, 3U, 4U};
+        (void)dec.prefill_slot_first(0U, prompt, true);
+        std::vector<std::uint32_t> mtp_tokens;
+        std::vector<double> mtp_probs;
+        dec.propose_slot(0U, 7U, mtp_tokens, mtp_probs);
+        check(mtp_tokens.size() == 3U, "propose_slot still caps MTP speculation at kmax=3 even with room=7");
+
+        auto narrow = cc;
+        narrow.step_rows = 4U;
+        check(gs::cohort_lookup_draft_cap(narrow) == 3U, "lookup cap respects step_rows - 1");
+        auto off_drafts = cc;
+        off_drafts.kmax = 0U;
+        check(gs::cohort_lookup_draft_cap(off_drafts) == 0U, "lookup cap is 0 when kmax == 0");
+    }
+
+    // Bug 3: unset STRIX_GLM_SERVE_LANE_SPEC stays legacy for --selftest / --serial / --import-listen / --import-gate,
+    // while explicit 1 / plain stay explicit so the caller still rejects them.
+    {
+        check(gs::resolve_glm_lane_spec(nullptr, true, true, false) == sv::PairLaneSpec::speculate,
+              "default env serves lane_spec=speculate in normal mode");
+        check(gs::resolve_glm_lane_spec(nullptr, true, true, true) == sv::PairLaneSpec::legacy,
+              "default env stays legacy for selftest/serial/import-listen/import-gate");
+        check(gs::resolve_glm_lane_spec("", true, true, true) == sv::PairLaneSpec::legacy,
+              "empty env stays legacy for legacy-only modes");
+        check(gs::resolve_glm_lane_spec("1", true, true, true) == sv::PairLaneSpec::speculate,
+              "explicit STRIX_GLM_SERVE_LANE_SPEC=1 stays speculate for rejection");
+        check(gs::resolve_glm_lane_spec("plain", true, true, true) == sv::PairLaneSpec::plain,
+              "explicit STRIX_GLM_SERVE_LANE_SPEC=plain stays plain for rejection");
+        check(gs::resolve_glm_lane_spec("0", true, true, true) == sv::PairLaneSpec::legacy,
+              "explicit STRIX_GLM_SERVE_LANE_SPEC=0 stays legacy");
+    }
+}
+
 struct RetentionEngine : GroupEngine {
     using GroupEngine::GroupEngine;
     bool allow_store = true;
@@ -1485,6 +1575,150 @@ void prompt_retention_and_media_binding() {
         backend->prefill(3U, first.prompt, true);
         check(backend->capture_lane(3U, 8U, sv::CohortBackend::LaneStatePurpose::prompt).owner != nullptr,
               "the same aligned frontier captures under the exact arithmetic");
+    }
+}
+
+void prompt_retention_unaligned_capture() {
+    for (const bool solo_whole : {false, true}) {
+        for (const bool mtp : {false, true}) {
+            constexpr std::uint32_t chunk = 4U;
+            RetentionEngine engine(8U, chunk);
+            engine.allow_whole = solo_whole;
+            gs::CohortDecoderConfig cfg;
+            cfg.slots = 8U;
+            cfg.capacity = 128U;
+            cfg.prefill_chunk = chunk;
+            cfg.solo_whole_prompt = solo_whole;
+            cfg.mtp = mtp;
+            cfg.kmax = mtp ? 3U : 0U;
+            cfg.batch_mtp = mtp;
+            cfg.lane_spec = sv::PairLaneSpec::plain;
+            auto backend = gs::make_glm_cohort(engine, cfg);
+
+            sv::CohortRetention retention;
+            retention.identity = {"toy-glm", "exact", "glm-prompt-trunk-v1", 1U};
+            retention.policy.max_entries = 8U;
+            retention.policy.max_bytes = 4096U;
+            sv::CohortLaneStore home(*backend, retention);
+
+            auto sched = gs::glm_cohort_scheduling(cfg);
+            sched.lane_home = &home;
+            sv::CohortDecoder dec(*backend, sched);
+
+            // 11 tokens with chunk 4: not a multiple of chunk, so capture pauses at aligned boundary 8.
+            sv::CohortRequest first;
+            first.id = 101U;
+            first.prompt = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U};
+            first.max_tokens = 5U;
+            dec.submit(first);
+            dec.run();
+            auto res = dec.take_finished();
+            check(res.size() == 1U && res[0].error.empty() && res[0].restored == 0U && res[0].ids == solo(first),
+                  "unaligned prompt (11 tokens, chunk 4): cold run produces exact ids");
+            check(home.stats().checkpoints == 1U && home.stats().capture_failed == 0U &&
+                  dec.burst_prefix_checkpoints() == 0U && engine.chunk_ok,
+                  "unaligned prompt captures at aligned boundary 8 without capture_failed");
+
+            // Follow-up of 13 tokens sharing the first 11 tokens: restores 8 rows and captures at aligned boundary 12.
+            sv::CohortRequest second = first;
+            second.id = 102U;
+            second.prompt.insert(second.prompt.end(), {12U, 13U});
+            dec.submit(second);
+            dec.run();
+            res = dec.take_finished();
+            check(res.size() == 1U && res[0].error.empty() && res[0].restored == 8U && res[0].ids == solo(second),
+                  "follow-up hits aligned 8-token prefix and produces identical ids");
+            check(home.stats().hits == 1U && home.stats().restored_rows == 8U &&
+                  home.stats().checkpoints == 2U && home.stats().capture_failed == 0U && engine.chunk_ok,
+                  "follow-up restores 8 rows and captures new aligned boundary 12");
+
+            // Second follow-up of 15 tokens sharing the first 13 tokens: restores 12 rows.
+            sv::CohortRequest third = second;
+            third.id = 103U;
+            third.prompt.insert(third.prompt.end(), {14U, 15U});
+            dec.submit(third);
+            dec.run();
+            res = dec.take_finished();
+            check(res.size() == 1U && res[0].error.empty() && res[0].restored == 12U && res[0].ids == solo(third),
+                  "second follow-up hits aligned 12-token prefix and produces identical ids");
+            check(home.stats().hits == 2U && home.stats().restored_rows == 20U &&
+                  home.stats().capture_failed == 0U && engine.chunk_ok,
+                  "second follow-up restores 12 rows without capture_failed");
+
+            // 12 tokens with chunk 4 (GLM prefill_emits_first()==true, so prompt_rows==12 is chunk-aligned):
+            // captures all 12 rows naturally via home_boundary without double capture.
+            sv::CohortRequest req12;
+            req12.id = 105U;
+            req12.prompt = {31U, 32U, 33U, 34U, 35U, 36U, 37U, 38U, 39U, 40U, 41U, 42U};
+            req12.max_tokens = 4U;
+            const auto before_cp = home.stats().checkpoints;
+            dec.submit(req12);
+            dec.run();
+            res = dec.take_finished();
+            check(res.size() == 1U && res[0].error.empty() && res[0].restored == 0U && res[0].ids == solo(req12),
+                  "12-token prompt runs cleanly with exact ids");
+            check(home.stats().checkpoints == before_cp + 1U && home.stats().capture_failed == 0U && engine.chunk_ok,
+                  "12-token prompt captures aligned checkpoint once");
+
+            // Follow-up sharing req12 + 2 tokens restores all 12 rows.
+            sv::CohortRequest req14 = req12;
+            req14.id = 106U;
+            req14.prompt.insert(req14.prompt.end(), {43U, 44U});
+            dec.submit(req14);
+            dec.run();
+            res = dec.take_finished();
+            check(res.size() == 1U && res[0].error.empty() && res[0].restored == 12U &&
+                      res[0].ids == solo(req14),
+                  "follow-up to 12-token prompt restores expected 12-row aligned prefix");
+
+            // Chat with stable_prefix=4 and unaligned 11-token prompt captures BOTH 4 (root) and 8 (aligned boundary).
+            sv::CohortRequest req_root;
+            req_root.id = 107U;
+            req_root.prompt = {51U, 52U, 53U, 54U, 55U, 56U, 57U, 58U, 59U, 60U, 61U};
+            req_root.stable_prefix = 4U;
+            req_root.max_tokens = 4U;
+            const auto before_root_cp = home.stats().checkpoints;
+            dec.submit(req_root);
+            dec.run();
+            res = dec.take_finished();
+            check(res.size() == 1U && res[0].error.empty() && res[0].ids == solo(req_root) &&
+                      home.stats().checkpoints == before_root_cp + 2U && home.stats().capture_failed == 0U &&
+                      engine.chunk_ok,
+                  "stable_prefix=4 with 11-token prompt captures both root=4 and aligned boundary=8");
+
+            // Different chat sharing only system prompt hits 4; follow-up of same chat hits 8.
+            sv::CohortRequest req_sys;
+            req_sys.id = 108U;
+            req_sys.prompt = {51U, 52U, 53U, 54U, 81U, 82U, 83U};
+            req_sys.max_tokens = 4U;
+            dec.submit(req_sys);
+            dec.run();
+            res = dec.take_finished();
+            check(res.size() == 1U && res[0].error.empty() && res[0].restored == 4U && res[0].ids == solo(req_sys),
+                  "sibling chat hits 4-token system root");
+
+            sv::CohortRequest req_cont = req_root;
+            req_cont.id = 109U;
+            req_cont.prompt.insert(req_cont.prompt.end(), {62U, 63U});
+            dec.submit(req_cont);
+            dec.run();
+            res = dec.take_finished();
+            check(res.size() == 1U && res[0].error.empty() && res[0].restored == 8U && res[0].ids == solo(req_cont),
+                  "follow-up turn hits 8-token aligned boundary despite stable_prefix=4");
+
+            // Prompt shorter than one chunk (3 tokens): no aligned boundary, no capture_failed.
+            sv::CohortRequest short_req;
+            short_req.id = 104U;
+            short_req.prompt = {21U, 22U, 23U};
+            short_req.max_tokens = 4U;
+            dec.submit(short_req);
+            dec.run();
+            res = dec.take_finished();
+            check(res.size() == 1U && res[0].error.empty() && res[0].restored == 0U && res[0].ids == solo(short_req),
+                  "prompt shorter than one chunk runs cleanly with exact ids");
+            check(home.stats().capture_failed == 0U && engine.chunk_ok,
+                  "prompt shorter than one chunk incurs no capture_failed");
+        }
     }
 }
 
@@ -1712,7 +1946,9 @@ int main() {
         solo_prefill_schedule();
         prefill_arithmetic_by_slot();
         prompt_retention_and_media_binding();
+        prompt_retention_unaligned_capture();
         seeded_draft_pricing();
+        cohort_mtp_lookup_and_legacy_modes();
         (void)run_pair(4U, 3U, true, true, true, sv::PairLaneSpec::speculate, false, true);
         deferred_draft_context();
         group_short_boundary();
@@ -1749,6 +1985,26 @@ int main() {
         }
         for (const std::uint32_t n : {2U, 8U}) run_group_pair(n);
         for (const std::uint32_t n : {2U, 4U, 8U, 16U}) run_group_pair(n, true);
+        {   // Distinct grouped-prefill decline reasons.
+            struct ReasonEngine : GroupEngine {
+                using GroupEngine::GroupEngine;
+                unsigned pipeline = 2U;
+                [[nodiscard]] unsigned prefill_pipeline() const { return pipeline; }
+            };
+            ReasonEngine re(4U, 128U);
+            re.supported = false;
+            gs::CohortDecoderConfig media_cfg{4U, 128U, true};
+            media_cfg.media = true;
+            gs::GlmCohortDecoder<ReasonEngine> media_dec(re, media_cfg);
+            check(std::string_view(media_dec.prefill_group_capacity().reason) == "glm-group-media", "group decline reason: media");
+            gs::GlmCohortDecoder<ReasonEngine> no_mtp_dec(re, {4U, 128U, false});
+            check(std::string_view(no_mtp_dec.prefill_group_capacity().reason) == "glm-group-no-mtp", "group decline reason: no-mtp");
+            gs::GlmCohortDecoder<ReasonEngine> p2_dec(re, {4U, 128U, true});
+            check(std::string_view(p2_dec.prefill_group_capacity().reason) == "glm-group-pipeline-2", "group decline reason: pipeline-2");
+            re.pipeline = 1U;
+            gs::GlmCohortDecoder<ReasonEngine> unsup_dec(re, {4U, 128U, true});
+            check(std::string_view(unsup_dec.prefill_group_capacity().reason) == "glm-group-engine-unsupported", "group decline reason: engine-unsupported");
+        }
         for (const std::uint32_t n : {1U, 4U, 8U}) {
             const auto local = run_pair(n, 3U);
             const auto flush = run_pair(n, 3U, false);

@@ -18,6 +18,9 @@
 //   which follows the last row of the image (one table per matrix, entries 32 bytes, 4-byte aligned).
 // Image: rows * pitch bytes (pitch = row_bytes(K)), then escapes * 32 bytes.
 
+#include "strix/weight/formats/ieee_half.hpp"
+
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -37,7 +40,10 @@ inline constexpr unsigned kEscapeBytes = 32U;
 inline constexpr unsigned kMaxOffset = 15U;
 inline constexpr std::uint8_t kEscape = 0xFFU;
 
-[[nodiscard]] inline constexpr std::size_t row_bytes(std::size_t inputs) noexcept {
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+inline constexpr std::size_t row_bytes(std::size_t inputs) noexcept {
     return inputs / kSuperWeights * kSuperBytes;
 }
 
@@ -125,15 +131,19 @@ struct PlanResult {
     return escape == p.escapes;
 }
 
-// Host decode of one weight (column i of the row that starts at `row`): the original BF16 halfword.
-[[nodiscard]] inline std::uint16_t decode(const std::uint8_t* row, std::size_t i) noexcept {
+// Register decode of one weight (column i of the row that starts at `row`): the original BF16 halfword.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+inline std::uint16_t decode(const std::uint8_t* row, std::size_t i) noexcept {
     const std::uint8_t* super = row + i / kSuperWeights * kSuperBytes;
     const unsigned j = static_cast<unsigned>(i % kSuperWeights), b = j / kBlockWeights, e = j % kBlockWeights;
     const unsigned sm = super[kSignMantissaOffset + j];
     unsigned exponent;
     if (super[b] == kEscape) {
         std::uint32_t distance;
-        std::memcpy(&distance, super + kOffsetsOffset + b * kOffsetBytesPerBlock, sizeof(distance));
+        const auto* p = super + kOffsetsOffset + b * kOffsetBytesPerBlock;
+        distance = p[0] | (unsigned(p[1]) << 8) | (unsigned(p[2]) << 16) | (unsigned(p[3]) << 24);
         exponent = row[distance + e];
     } else {
         const unsigned word = e / 8U, lane = e % 8U;
@@ -156,6 +166,35 @@ struct Image {
     out.bytes.resize(out.plan.bytes());
     if (!pack(bf16, out.plan, out.bytes)) out = {};
     return out;
+}
+
+// Exact admission only. A single nonzero discarded bit rejects the whole
+// matrix, including NaN payloads, signed subnormals and outliers.
+inline Image pack_expanded(std::span<const float> data, std::size_t rows, std::size_t width) {
+    std::vector<std::uint16_t> bits(data.size());
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        const auto word = std::bit_cast<std::uint32_t>(data[i]);
+        if (word & 65535U) return {};
+        bits[i] = static_cast<std::uint16_t>(word >> 16);
+    }
+    auto image = pack_matrix(bits, rows, width);
+    if (image.bytes.size() >= data.size_bytes()) return {};
+    return image;
+}
+
+// Exact intersection of finite IEEE half and BF16. Preserve signed zero,
+// admit subnormals only when exactly representable and keep special values raw.
+inline Image pack_half(std::span<const std::uint16_t> half, std::size_t rows, std::size_t width) {
+    std::vector<std::uint16_t> bits(half.size());
+    for (std::size_t i = 0; i < half.size(); ++i) {
+        if ((half[i] & 0x7c00U) == 0x7c00U) return {};
+        const auto word = std::bit_cast<std::uint32_t>(ieee_half::decode(half[i]));
+        if (word & 65535U) return {};
+        bits[i] = static_cast<std::uint16_t>(word >> 16);
+    }
+    auto image = pack_matrix(bits, rows, width);
+    if (image.bytes.size() >= half.size_bytes()) return {};
+    return image;
 }
 
 }  // namespace strix::weight::bf16_band

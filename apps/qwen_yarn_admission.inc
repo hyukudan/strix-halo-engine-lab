@@ -321,6 +321,10 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_QPF2K_GDN_COOP_LAUNCH", YarnEnvironmentClass::off_switch, "0|1"},
     // OFF only; caching itself stays refused by the route guard.
     YarnEnvironmentRule{"STRIX_PREFIX_CACHE", YarnEnvironmentClass::off_switch, "0"},
+    // Recurrent state rollback controls: f32 and row restore the incumbent exact storage/cadence with no rotary site;
+    // 16-bit storage and window cadence remain refused until qualified for YaRN.
+    YarnEnvironmentRule{"STRIX_RECURRENT_STATE", YarnEnvironmentClass::off_switch, "f32"},
+    YarnEnvironmentRule{"STRIX_RECURRENT_STATE_ACCUM", YarnEnvironmentClass::off_switch, "row"},
     // Ranked-key pruning changes attention; only restoration is admitted pending fidelity gates.
     YarnEnvironmentRule{"STRIX_QPF2K_QSA_BUDGET", YarnEnvironmentClass::off_switch, "0"},
     // Host-only diagnostics: steady_clock spans, stderr lines and host counters; no device work or synchronization.

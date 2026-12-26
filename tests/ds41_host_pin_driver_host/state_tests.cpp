@@ -56,9 +56,9 @@ void select(Impl& m, std::uint32_t slot) {
 #include "same_floats.inc"
 bool check_spares(std::uint32_t spares, std::uint32_t pressure_spares, [[maybe_unused]] bool arena_auto) {
     constexpr unsigned slots = 64;
-    constexpr bool direct_pairs = false;  // the tiered route; only the direct resident pair pack reserves no spares
     struct { unsigned residents; } tin{};
     struct { unsigned spare_slots; } bi{}, to{};
+    constexpr bool resident_routes = false;
 #include "spares.inc"
     return tin.residents == slots - to.spare_slots && bi.spare_slots == to.spare_slots &&
            to.spare_slots == std::max(spares, pressure_spares);
@@ -95,7 +95,7 @@ bool test_history(std::uint32_t token) {
     m.seq0().last_T = 1;
     m.hasher->push(2, rows);
     m.dec->pf_position = 1;
-    m.dec->pf_token = 2;
+    m.dec->pf_tokens = {2};
     m.dec->pf_pending = true;
     select(m, 0);
     if (!m.dec->pf_pending || m.io.waits) return false;

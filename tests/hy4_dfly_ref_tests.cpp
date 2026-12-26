@@ -139,6 +139,21 @@ void run() {
         check(conf_moved, "chain: confidence reads the corrected row");
     }
 
+    // own lm_head on shard
+    {
+        auto g_own = g;
+        g_own.has_own_lm_head = true;
+        auto w_own = synthetic_weights(g_own, 19);
+        const auto own_run = draft(g_own, parse_variant("hc=off"), *w_own, t, 3, pos, h, g_own.block);
+        auto g_ext = g_own;
+        g_ext.has_own_lm_head = false;
+        TinyTarget t_same = t;
+        t_same.head = w_own->tensor("lm_head.weight");
+        const auto ext_run = draft(g_ext, parse_variant("hc=off"), *w_own, t_same, 3, pos, h, g_ext.block);
+        check(own_run.proposals == ext_run.proposals && same(own_run.final_rows, ext_run.final_rows, own_run.final_rows.size()),
+              "own lm_head matches Target::logits with the same head weights");
+    }
+
     // invalid input
     bool threw = false;
     try { (void)draft(g, causal, *w, t, 3, 0, h, g.block); } catch (const std::invalid_argument&) { threw = true; }

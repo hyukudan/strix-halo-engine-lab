@@ -33,10 +33,20 @@ template <class Env>
     return envcfg::parse_flag(setting, !baseline, EnvFlagMatch::exact);
 }
 
-// A streaming tap sink forces chunk-serial prefill. Keep one-slot requests on the
-// interleaved schedule beyond one chunk unless long contexts are explicitly requested.
+// Enable streaming tap sinks for multi-chunk prompts across all served slot counts
+// (including --slots 1) unless baseline mode or STRIX_MM_SERVE_DSPARK_LONG=0 opts out.
 [[nodiscard]] inline bool serve_long_prompt_contexts(const char* setting, bool baseline, std::uint32_t slots) {
-    return envcfg::parse_flag(setting, !baseline && slots > 1U, EnvFlagMatch::exact);
+    return envcfg::parse_flag(setting, !baseline && slots >= 1U, EnvFlagMatch::exact);
+}
+
+// Per-position DSpark survival confidence readback (rollback via STRIX_MM_SERVE_DSPARK_CONFIDENCE=0 or baseline).
+[[nodiscard]] inline bool serve_dspark_confidence(const char* setting, bool baseline) {
+    return envcfg::parse_flag(setting, !baseline, EnvFlagMatch::exact);
+}
+
+[[nodiscard]] inline bool dspark_confidence_enabled() {
+    return serve_dspark_confidence(envcfg::text("STRIX_MM_SERVE_DSPARK_CONFIDENCE"),
+                                   serve_baseline(envcfg::text));
 }
 
 [[nodiscard]] inline bool serve_append_sync(const char* setting, bool baseline) {

@@ -23,7 +23,7 @@
 // already use. wide_rows 16 / 32 moves the projections and the head to the wide-row kernel at that row count.
 // The device gate compares every draft's tokens and confidence bits against the serial loop.
 //
-// Host only: no device dependencies. The device binding is DeviceDrafter::draft_batch (hip_ds41_dspark.hip).
+// Host only: no device dependencies. Used by DeviceDrafter (HIP) and CudaDrafter (CUDA).
 
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
 
@@ -67,8 +67,10 @@ struct Config {
     [[nodiscard]] bool operator==(const Config&) const = default;
 };
 
-[[nodiscard]] inline Config parse_config(const char* one_pass, const char* lanes, const char* wide) {
+[[nodiscard]] inline Config parse_config(const char* one_pass, const char* lanes, const char* wide,
+                                       bool default_one_pass = false) {
     Config c;
+    c.one_pass = default_one_pass;
     const auto text = [](const char* v) { return v != nullptr && *v != '\0'; };
     if (text(one_pass)) {
         const std::string v = one_pass;
@@ -91,6 +93,11 @@ struct Config {
     }
     return c;
 }
+
+// Shared input to the device bindings. The sequence identifies a saved context.
+struct DraftRequest {
+    std::uint32_t sequence, token, depth;
+};
 
 // What the schedule needs to know of one request: its context's vocabulary domain. Lanes with the same non-empty
 // core prefix share core head launches (including shortlist contexts with per-context extra rows, whose extra rows

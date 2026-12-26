@@ -34,6 +34,19 @@ Json version(const Json* v) {
         return (c >= '0' && c <= '9') || c == '.';
     }) ? *v : Json();
 }
+Json cuda_isa(const Json* v) {
+    if (!v || !v->is_string()) return {};
+    const std::string_view s = v->as_string();
+    if (s.size() < 4 || s.size() > 32 || !s.starts_with("sm_")) return {};
+    std::size_t i = 3;
+    const std::size_t digits_start = i;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+    if (i == digits_start || i - digits_start > 4) return {};
+    if (i < s.size() && (s[i] == 'a' || s[i] == 'f')) ++i;
+    const std::string_view tail = s.substr(i);
+    if (!tail.empty() && tail != "-real" && tail != "-virtual") return {};
+    return *v;
+}
 Json build(const Json& input) {
     if (!input.is_object()) return {};
     auto out = object({{"format", "strix-build"}, {"revision", 1},
@@ -44,13 +57,15 @@ Json build(const Json& input) {
     out.set("dirty", dirty && dirty->is_bool() ? *dirty : Json());
     for (const char* key : {"compiler_id", "hip_compiler_id"})
         out.set(key, choice(input.find(key), {"GNU", "Clang", "AppleClang", "MSVC", "AMDClang"}));
-    for (const char* key : {"compiler_version", "hip_compiler_version", "cmake_version"})
+    out.set("cuda_compiler_id", choice(input.find("cuda_compiler_id"), {"NVIDIA", "Clang"}));
+    for (const char* key : {"compiler_version", "hip_compiler_version", "cuda_compiler_version", "cmake_version"})
         out.set(key, version(input.find(key)));
     Json targets;
     if (const auto* list = input.find("target_isa"); list && list->is_array()) {
         targets = Json::array();
         for (const auto& item : list->as_array()) {
-            const auto target = choice(&item, {"gfx1151", "gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1200", "gfx1201", "gfx942", "gfx90a"});
+            auto target = choice(&item, {"gfx1151", "gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1200", "gfx1201", "gfx942", "gfx950", "gfx90a"});
+            if (target.is_null()) target = cuda_isa(&item);
             if (!target.is_null()) targets.push(target);
         }
     }

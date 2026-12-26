@@ -13,11 +13,12 @@ SupplementaryGroups=render video
 EnvironmentFile=@STRIX_PKG_SYSCONFDIR@/strix.env
 StateDirectory=strix
 WorkingDirectory=/var/lib/strix
-# Token 1 satisfies the CLI bootstrap contract; HTTP requests supply their own prompts.
-# To serve other model families via the shared shell, override ExecStart in a drop-in
-# (e.g. `systemctl edit strix`) with:
-#   ExecStart=@STRIX_PKG_BINDIR@/strix-serve --serve-config @STRIX_PKG_SYSCONFDIR@/serve.toml
-ExecStart=@STRIX_PKG_BINDIR@/strix-hip-decode-token ${STRIX_MODEL} 1 --http-serve $STRIX_SERVE_ARGS
+# Default unit launches the unified `strix serve` entrypoint with flat-key serve.toml
+# and optional extra flags in STRIX_SERVE_ARGS from strix.env.
+# Configure `model` (and `asset` if weights live outside the store) in
+# @STRIX_PKG_SYSCONFDIR@/serve.toml, or override via STRIX_SERVE_ARGS in
+# @STRIX_PKG_SYSCONFDIR@/strix.env.
+ExecStart=@STRIX_PKG_BINDIR@/strix serve --serve-config @STRIX_PKG_SYSCONFDIR@/serve.toml $STRIX_SERVE_ARGS
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true

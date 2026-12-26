@@ -44,9 +44,22 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 SITE_TIERS = {
     # DS41 device-gated FILE placement and scheduling, opt-in at open.
     "STRIX_DS41_COHORT_DYNAMIC_DRAFT_GATE": "exact",
+    # DS41 decode wire format (fp32 default exact; bf16 = FAST/TURBO opt-in via shared xport codec).
+    "STRIX_DS41_DECODE_WIRE": "fast",
+    # docs/models/deepseek-v4.1/production-defaults.md: opt-in launch geometry of the HIP K1/K2 decode / verify chunk
+    # kernels; every split partial keeps the one-split chain (same bits).
+    "STRIX_DS41_K2_GATE_GROUP": "exact",
+    "STRIX_DS41_K2_TIGHT_CHUNKS": "exact",
     "STRIX_DS41_PREFILL_OVERLAP_ENGRAM": "exact",
+    # docs/models/deepseek-v4.1/production-defaults.md: the batch decode shared expert on its own stream (event fork /
+    # join around the router and the routed experts); same kernels and views. Default off.
+    "STRIX_DS41_SHARED_OVERLAP": "exact",
     "STRIX_DS41_PREFILL_OVERLAP_INPUT": "exact",
+    "STRIX_DS41_PREFILL_OVERLAP_USB4": "exact",
     "STRIX_DS41_PREFILL_SKIP_NORM_SUMS": "exact",
+    # docs/models/deepseek-v4.1/production-defaults.md: cache-aware tile of the DS41 scalar index scores; every score is
+    # the incumbent expression for the same (row, key) operands, stored under the same condition. Default off.
+    "STRIX_DS41_IDX_SCAN_TILE": "exact",
     "STRIX_DS41_TIER_DISK_QUEUE_ADAPT": "exact",
     "STRIX_DS41_TIER_HITS_FIRST": "exact",
     "STRIX_DS41_TIER_BANK_KEEP": "exact",
@@ -96,6 +109,12 @@ SITE_TIERS = {
     # docs/engine/prefill/known-input-windows.md: one launch for the whole 64-row groups of the all-Q8 GDN gates, same
     # kernel body and per-row chains (tests/q8_grouped_rows_tests.cpp). Default on, =0 keeps the per-group launches.
     "STRIX_GDN_Q8_GATES_GROUPED": "exact",
+    # docs/engine/scheduling/multi-request-cohort.md: grouped GDN slot step (hip_gdn_decode_step_slots) and one-launch
+    # slot-walking attention (attn_core::dense_decode::launch_slots) on Qwen3.8-27B HIP packed cohorts. Same per-row
+    # arithmetic and bit-exact token IDs as per-slot launches (0 scratch, 0 spills on gfx1151 ROCm 10.2). Default on;
+    # =0 restores per-slot launches.
+    "STRIX_QWEN_PACKED_GDN_GROUPED": "exact",
+    "STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH": "exact",
     # docs/engine/prefill/hc-normalized-recompute.md: the 128-row projection CTA keeps every accumulator's operands and
     # ascending K chain (tests/hc_projection_tile_tests.cpp). Default 128 on rank 256, =64 is the rollback.
     "STRIX_QPF2K_HC_PROJ_TILE": "exact",
@@ -138,6 +157,10 @@ SITE_TIERS = {
     "STRIX_DS41_DSPARK_CHAIN2_MIN_SURV": "exact",
     "STRIX_DS41_DSPARK_CHAIN2_CTX": "exact",
     "STRIX_DS41_DSPARK_CHAIN2_COSTS": "exact",
+    # docs/toggles.md: per-shard local-peak dynamic A8 quantization on TP2 row-parallel
+    # MappedReduction projections (eliminates 104 tiny peak USB4 round-trips per target step;
+    # finer-or-equal shard scale vs full-row A8, symmetric across TP2, default off).
+    "STRIX_TP2_LOCAL_PEAKS": "fast",
     # docs/engine/prefill/glm-wire-bf16.md: BF16 prefill AG/RS, FAST / TURBO default on the pair; EXACT refuses it.
     "STRIX_GLM_PF_WIRE_BF16": "fast",
     # Draft HIP prefill arms. Tier eligibility only, all default off.
@@ -250,6 +273,12 @@ SITE_TIERS = {
     "STRIX_DIST_GPU_CABLE_SHARES": "exact",
     # Replay launch structure only: one fused scatter+gather launch, same words, checksums and headers.
     "STRIX_DIST_GPU_FUSED_PAIR": "exact",
+    # Single-ioctl SGU_IOC_STEP batching and 1D ring collective routing: bit-exact transport scheduling.
+    "STRIX_DIST_GPU_BATCH_STEP": "exact",
+    "STRIX_DIST_COLLECTIVE_TOPOLOGY": "exact",
+    # CUDA screened head stage PDL and single-group streaming weight loads: bit-exact schedule/cache-policy flags.
+    "STRIX_CUDA_SCREENED_HEAD_PDL": "exact",
+    "STRIX_CUDA_SCREENED_HEAD_STREAM_WEIGHTS": "exact",
     "STRIX_DIST_LOCKSTEP_CHANNEL_BYTES": "exact",
     # docs/engine/scheduling/multi-request-cohort.md: opt-in cohort forms. The singleton batch and the one-pass head
     # keep every operand, expression and order; the A8 head and the WMMA HC step change bits.

@@ -427,7 +427,7 @@ __global__ __launch_bounds__(256) void norm_wave_kernel(const float* x, unsigned
 // EncoderConfig::qk_norm: every head's q and k vector of a row is normed over head_dim, in place, before the rotary
 // step (the tower's norm kind and eps; w, b of head_dim shared by the heads). One wave per vector: grid (rows,
 // ceil(2 heads / 8)), vector v = 8 blockIdx.y + wave: q of head v for v < heads, k of head v - heads after. A lane
-// holds elements lane, lane + 32, lane + 64 (d <= 80); the sums are wave reductions, the formula is norm_kernel's.
+// holds elements lane, lane + 32, lane + 64 (d <= 96); the sums are wave reductions, the formula is norm_kernel's.
 __global__ __launch_bounds__(256) void qk_norm_kernel(float* qkv, unsigned qstride, unsigned heads, unsigned d, unsigned w,
                                                       const float* qw, const float* qb, const float* kw, const float* kb, float eps,
                                                       unsigned layer) {
@@ -678,7 +678,7 @@ struct AttnArgs {
     const _Float16* klo;   // two-term: lo terms of k, vt (same layouts)
     const _Float16* vtlo;
     unsigned* failure;
-    unsigned n, row0, slot0, heads, vstride;
+    unsigned n, q_offset, q_rows, row0, slot0, heads, vstride;
 };
 // Terms: FP16 terms per attention operand (EncoderOptions::attention_terms): 2 = hi + lo, 1 = one term (default).
 template <unsigned D, unsigned DP, unsigned Terms>
@@ -690,23 +690,26 @@ struct BidirPolicy {
     // budget here: the generic eight-wave occupancy target spills the low terms.
     // The encoder never splits K. Each wave still owns the same 16 consecutive
     // queries with the same first and last active 16-key tiles in ascending order.
-    static constexpr bool wide_pair = Terms == 2 && DP == 80;
+    static constexpr bool wide_pair = Terms == 2 && DP >= 80;
     using Shape = attn_core::dense::Shape<DP, 1, 1, wide_pair ? 128U : 64U>;
     static_assert(!wide_pair || Shape::per_thread == 1);
     static constexpr unsigned kWavesPerEu = wide_pair ? 5U :
         attn_core::dense::occupancy_target(Shape::frags, Shape::per_thread, Terms, Shape::waves);
-    static constexpr float kInvSqrt = D == 64U ? 0.125F : D == 72U ? 0.11785113019775792F : 0.11180339887498948F;
+    static constexpr float kInvSqrt =
+        D == 64U ? 0.125F : D == 72U ? 0.11785113019775792F : D == 80U ? 0.11180339887498948F : 0.10206207261596577F;
     static constexpr float kScaleLog2 = kInvSqrt * 1.44269504088896341F;
     static constexpr attn_core::tile::Operand kOp = attn_core::tile::Operand::f16;
-    __device__ static bool valid(const Args& a) { return a.n != 0U && a.n <= 0x3FFFFFFFU; }
-    __host__ __device__ static unsigned rows(const Args& a) { return a.n; }
-    __device__ static unsigned position(const Args& a) { return mask::bidir_position(a.n); }
+    __device__ static bool valid(const Args& a) {
+        return a.n != 0U && a.n <= 0x3FFFFFFFU && a.q_rows != 0U && a.q_offset <= a.n && a.q_rows <= a.n - a.q_offset;
+    }
+    __host__ __device__ static unsigned rows(const Args& a) { return a.q_rows; }
+    __device__ static unsigned position(const Args& a) { return mask::bidir_position(a.n) + a.q_offset; }
     __device__ static unsigned window(const Args& a) { return mask::bidir_window(a.n); }
     __device__ static const float* query(const Args& a, unsigned row, unsigned h) {
-        return a.q + (static_cast<std::size_t>(a.row0 + row) * a.heads + h) * DP;
+        return a.q + ((static_cast<std::size_t>(a.row0) + a.q_offset + row) * a.heads + h) * DP;
     }
     __device__ static float* out(const Args& a, unsigned row, unsigned h) {
-        return a.out + (static_cast<std::size_t>(a.row0 + row) * a.heads + h) * DP;
+        return a.out + ((static_cast<std::size_t>(a.row0) + a.q_offset + row) * a.heads + h) * DP;
     }
     __device__ static const std::uint16_t* key(const Args& a, unsigned p, unsigned kvh) {
         return reinterpret_cast<const std::uint16_t*>(a.k + static_cast<std::size_t>(a.slot0 + p) * (a.heads * DP) + kvh * DP);
@@ -1100,11 +1103,34 @@ struct Encoder::Impl {
                            b.as<const float>(), cfg.eps, layer);
     }
     template <template <unsigned, unsigned, unsigned> class Policy, unsigned Terms> void attention_terms(const AttnArgs& a, unsigned d) const {
-        switch (d) {
-        case 64: attn_core::dense::launch<Policy<64, 64, Terms>>(a, a.heads, stream); break;
-        case 72: attn_core::dense::launch<Policy<72, 80, Terms>>(a, a.heads, stream); break;
-        case 80: attn_core::dense::launch<Policy<80, 80, Terms>>(a, a.heads, stream); break;
-        default: throw std::invalid_argument("vision encoder: head dimension");
+        static_assert(Policy<64, 64, Terms>::Shape::positions <= 128U && 128U % Policy<64, 64, Terms>::Shape::positions == 0U);
+        static_assert(Policy<72, 80, Terms>::Shape::positions <= 128U && 128U % Policy<72, 80, Terms>::Shape::positions == 0U);
+        static_assert(Policy<80, 80, Terms>::Shape::positions <= 128U && 128U % Policy<80, 80, Terms>::Shape::positions == 0U);
+        static_assert(Policy<96, 96, Terms>::Shape::positions <= 128U && 128U % Policy<96, 96, Terms>::Shape::positions == 0U);
+        const auto dispatch = [&](const AttnArgs& slice) {
+            switch (d) {
+            case 64: attn_core::dense::launch<Policy<64, 64, Terms>>(slice, slice.heads, stream); break;
+            case 72: attn_core::dense::launch<Policy<72, 80, Terms>>(slice, slice.heads, stream); break;
+            case 80: attn_core::dense::launch<Policy<80, 80, Terms>>(slice, slice.heads, stream); break;
+            case 96: attn_core::dense::launch<Policy<96, 96, Terms>>(slice, slice.heads, stream); break;
+            default: throw std::invalid_argument("vision encoder: head dimension");
+            }
+        };
+        const unsigned total = a.q_rows;
+        const unsigned cap = opt.attn_query_slice_rows;
+        if (cap == 0U || total <= cap) {
+            dispatch(a);
+            return;
+        }
+        // Slice along contiguous 128-row-aligned query blocks so large O(N^2) attention grids (e.g. 4K = 65,536
+        // patches) stay well under GPU watchdog timeouts while every work-group (64 or 128 rows) covers the exact
+        // same rows and key-tile loop as an unsliced launch (bit-exact for BidirPolicy and StoragePolicy).
+        const unsigned step = std::max(128U, (cap / 128U) * 128U);
+        for (unsigned q0 = 0; q0 < total; q0 += step) {
+            AttnArgs slice = a;
+            slice.q_offset = a.q_offset + q0;
+            slice.q_rows = std::min(step, total - q0);
+            dispatch(slice);
         }
     }
     void attention(const AttnArgs& a, unsigned d) const {
@@ -1269,9 +1295,14 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<unsigned> tiles = grid.tile_end;
     if (tiles.empty()) tiles.push_back(grid.rows);
+    const bool any_full = std::any_of(c.full_attention_layers.begin(), c.full_attention_layers.end(), [](bool v) { return v; });
+    const bool any_window = c.full_attention_layers.empty() ||
+                            std::any_of(c.full_attention_layers.begin(), c.full_attention_layers.end(), [](bool v) { return !v; });
     std::uint64_t slots64 = 0;
     const bool storage_keys = im.opt.forms.key_range;
-    for (std::size_t t = 0; t < tiles.size(); ++t) slots64 += layout::key_slots(tiles[t] - (t ? tiles[t - 1U] : 0U), storage_keys);
+    if (any_window)
+        for (std::size_t t = 0; t < tiles.size(); ++t) slots64 += layout::key_slots(tiles[t] - (t ? tiles[t - 1U] : 0U), storage_keys);
+    if (any_full) slots64 = std::max(slots64, std::uint64_t{layout::key_slots(grid.rows, storage_keys)});
     if (slots64 > 0x7FFFFFF0ULL) throw std::invalid_argument("vision encoder: too many rows");
     const unsigned N = grid.rows, slots = static_cast<unsigned>(slots64);
     const auto g = layout::geometry(c, N, slots, im.opt);
@@ -1342,12 +1373,7 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
         }
         if (!pos.addend.empty()) std::memcpy(at(dpos), pos.addend.data(), pos.addend.size() * 4U);
         if (g.rope) {
-            float* const cs = at(dcos);
-            float* const sn = at(dsin);
-            for (std::size_t i = 0; i < pos.angles.size(); ++i) {
-                cs[i] = static_cast<float>(std::cos(static_cast<double>(pos.angles[i])));
-                sn[i] = static_cast<float>(std::sin(static_cast<double>(pos.angles[i])));
-            }
+            layout::compute_rope_trig(pos.angles.data(), pos.angles.size(), at(dcos), at(dsin));
         }
         ck(hipMemcpyAsync(im.ws.p, base, prefix, hipMemcpyHostToDevice, stream), "input upload");
     }
@@ -1409,7 +1435,7 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
             } else {
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, pack_direct_kernel<false>, dim3(cap), dim3(256), 0, stream, pa);
             }
-            const AttnArgs aa{q, ao, k, vt, klo, vtlo, im.failure.as<unsigned>(), n, row0, slot0, g.heads, slots};
+            const AttnArgs aa{q, ao, k, vt, klo, vtlo, im.failure.as<unsigned>(), n, 0U, n, row0, slot0, g.heads, slots};
             im.attention(aa, g.d);
             slot0 += cap;
         }

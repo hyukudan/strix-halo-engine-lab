@@ -10,7 +10,7 @@
 add_library(strix_h3_gemm_ref INTERFACE)
 target_link_libraries(strix_h3_gemm_ref INTERFACE strix_h3_common)
 if(MSVC)
-    target_compile_options(strix_h3_gemm_ref INTERFACE /fp:strict)
+    target_compile_options(strix_h3_gemm_ref INTERFACE $<$<COMPILE_LANGUAGE:CXX>:/fp:strict>)
 endif()
 
 option(STRIX_H3_GPU_CTEST "Enable the H3 GPU tests in CTest (requires a GPU)" OFF)

@@ -384,6 +384,24 @@ void test_bounded_top_k() {
 int main() {
     {
         strix::DryPenalty dry;
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            for (unsigned i = 0; i < 20; ++i) {
+                if (i == 9) dry.push_soft('.');
+                else if (i == 18) dry.push_soft('\n');
+                else dry.push(100 + i);
+                if (!pass) continue;
+                strix::LogitPatch patch;
+                dry.append(patch, 1);
+                if ((i == 8 || i == 17) && patch.size) return 1;
+                if (i == 18 && (dry.echo() != 19 || patch.size != 1 ||
+                    patch.entries[0].token != 119 || patch.entries[0].delta != -40.F)) return 1;
+            }
+        }
+        dry.push(0, true);
+        if (dry.echo()) return 1;
+    }
+    {
+        strix::DryPenalty dry;
         for (auto id : {1U, 2U, 3U, 7U, 1U, 2U, 3U}) dry.push(id);
         strix::LogitPatch patch;
         dry.append(patch);

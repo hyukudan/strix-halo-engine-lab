@@ -3974,17 +3974,18 @@ void known_moe_rows_enqueue(std::span<const ExecutionDispatchContext> rows,
     }
     const auto& first = *p.rows[0].quantized;
     if (first.a8_down_request) { window.down_type = first.a8_down_request->weight_type; window.down_weights = p.a8_down[0].weights; }
-    // Opt-in (STRIX_MOE_WINDOW_SINGLE_READ=1) for admitted 16/32-row float windows until it is qualified on this
-    // tree (device identity, then timing); off keeps the G2 grid.
+    // Opt-in (STRIX_MOE_WINDOW_SINGLE_READ=1) for admitted 8/16/32-row float windows until it is qualified on this
+    // tree (device identity, then timing); off keeps the G2 grid. Lockstep pairs keep their own local-batch path.
+    auto* pair = dist::lockstep::ExecutionScope::checked(stream);
     static const bool single_read = envcfg::flag("STRIX_MOE_WINDOW_SINGLE_READ", false);
-    window.single_read = single_read && moe::routed_window_single_read_supported(
-        count, !first.a8_down_request, moe_q4k_a8::wmma_window_enabled());
+    window.single_read = !pair && single_read && first.request.gate_type == 12U && first.request.up_type == 12U &&
+        moe::routed_window_single_read_supported(count, !first.a8_down_request, moe_q4k_a8::wmma_window_enabled());
     // Opt-in (STRIX_MOE_WINDOW_SINGLETON=1) until the device identity and timing receipt: single-read batches of one
     // assignment read their row directly (no staged copy, no barrier), same bits.
     static const bool singleton = envcfg::flag("STRIX_MOE_WINDOW_SINGLETON", false);
     window.singleton_direct = window.single_read && singleton;
     std::optional<quantized_pair::Visit> visit;
-    if (auto* pair = dist::lockstep::ExecutionScope::checked(stream)) {
+    if (pair) {
         if (count > 8U || first.a8_down_request || first.request.gate_type != 12U || first.request.up_type != 12U)
             throw std::invalid_argument("lockstep A8 union requires Q4_K gate/up and float Q5_1 down");
         visit.emplace(pair->routed, config, p.narrow(count), active, stream);

@@ -487,9 +487,174 @@ void prepared_block_key_split() {
     check(cudaStreamDestroy(stream), "drop draft block stream");
 }
 
+void fused_flash_parity_and_bench(bool bench_only) {
+    struct Shape {
+        const char* name;
+        unsigned dim, heads, kv_heads, rows, context, window;
+        attn::KvLayout layout;
+        attn::OutputGate gate;
+    };
+    const Shape parity_shapes[] = {
+        {"d64-g8-slot-513", 64, 8, 1, 2, 513, 0, attn::KvLayout::slot_major, attn::OutputGate::none},
+        {"d96-g4-head-257", 96, 8, 2, 1, 257, 0, attn::KvLayout::head_major, attn::OutputGate::sigmoid_interleaved},
+        {"d128-g6-ring-1025", 128, 12, 2, 3, 1025, 256, attn::KvLayout::ring, attn::OutputGate::sigmoid_interleaved},
+        {"d192-g2-slot-300", 192, 4, 2, 2, 300, 0, attn::KvLayout::slot_major, attn::OutputGate::none},
+        {"d256-g6-head-4096", 256, 24, 4, 1, 4096, 0, attn::KvLayout::head_major, attn::OutputGate::sigmoid_interleaved},
+        {"d256-g8-slot-16384", 256, 32, 4, 4, 16384, 0, attn::KvLayout::slot_major, attn::OutputGate::none},
+        {"d512-g4-slot-1024", 512, 8, 2, 2, 1024, 0, attn::KvLayout::slot_major, attn::OutputGate::none},
+        {"d37-g5-ring-600", 37, 10, 2, 2, 600, 180, attn::KvLayout::ring, attn::OutputGate::none},
+    };
+    if (!bench_only) {
+        for (const auto& s : parity_shapes) {
+            const unsigned slots = s.layout == attn::KvLayout::ring ? (s.window + s.rows) : (s.context + 1U);
+            const unsigned first = s.context - s.rows;
+            attn::DecodeSpec spec{s.dim, s.heads, s.kv_heads, s.rows, s.context, slots, s.window, 0,
+                                  1.0F / std::sqrt(static_cast<float>(s.dim)),
+                                  attn::DecodeOrder::global_max, s.layout, s.gate, false};
+            const auto plan = plan_for(spec);
+            const bool interleaved = s.gate == attn::OutputGate::sigmoid_interleaved;
+            const std::size_t q_elems = std::size_t{s.rows} * s.heads * s.dim * (interleaved ? 2U : 1U);
+            const std::size_t out_elems = std::size_t{s.rows} * s.heads * s.dim;
+            const std::size_t kv_elems = std::size_t{slots} * s.kv_heads * s.dim;
+            Values rng(s.context + s.dim * 13U + s.heads);
+            const auto h_q = rng.make<float>(q_elems, 1.5F);
+            const auto h_g = rng.make<float>(out_elems, 2.0F);
+            const auto h_k = rng.make<__nv_bfloat16>(kv_elems, 1.25F);
+            const auto h_v = rng.make<__nv_bfloat16>(kv_elems, 0.75F);
+            Device<float> d_q(h_q), d_g(h_g), d_out(out_elems), d_scratch(plan.scratch_floats);
+            Device<__nv_bfloat16> d_k(h_k), d_v(h_v);
+            Device<std::uint32_t> d_pos(std::vector<std::uint32_t>{first});
+            d_out.poison();
+            attn::DecodeInput in{d_q.data(), d_k.data(), d_v.data()};
+            in.gate = s.gate == attn::OutputGate::sigmoid_bf16 ? d_g.data() : nullptr;
+            in.first_position = first;
+            in.device_position = d_pos.data();
+            check(attn::decode(plan, in, d_out.data(), d_scratch.data(), plan.scratch_floats, nullptr), s.name);
+            check(cudaDeviceSynchronize(), s.name);
+            const auto got = d_out.download();
+
+            // Verify against CPU FP64 ground truth.
+            const unsigned group = s.heads / s.kv_heads;
+            double max_abs = 0.0;
+            for (unsigned r = 0; r < s.rows; ++r) {
+                const unsigned pos = first + r;
+                const unsigned lo = (s.window != 0U && pos + 1U > s.window) ? (pos + 1U - s.window) : 0U;
+                for (unsigned h = 0; h < s.heads; ++h) {
+                    const unsigned kvh = h / group;
+                    const std::size_t q_off = (std::size_t{r} * s.heads + h) * s.dim * (interleaved ? 2U : 1U);
+                    std::vector<double> scores(pos + 1U - lo);
+                    double mx = -1e300;
+                    for (unsigned p = lo; p <= pos; ++p) {
+                        const unsigned slot = s.layout == attn::KvLayout::ring ? (p % slots) : p;
+                        const std::size_t k_off = s.layout == attn::KvLayout::head_major
+                            ? (std::size_t{kvh} * slots + slot) * s.dim
+                            : (std::size_t{slot} * s.kv_heads + kvh) * s.dim;
+                        double dot = 0.0;
+                        for (unsigned d = 0; d < s.dim; ++d)
+                            dot += static_cast<double>(h_q[q_off + d]) * static_cast<double>(__bfloat162float(h_k[k_off + d]));
+                        const double sc = dot * static_cast<double>(spec.scale);
+                        scores[p - lo] = sc;
+                        mx = std::max(mx, sc);
+                    }
+                    double denom = 0.0;
+                    for (double& sc : scores) { sc = std::exp(sc - mx); denom += sc; }
+                    for (unsigned d = 0; d < s.dim; ++d) {
+                        double acc = 0.0;
+                        for (unsigned p = lo; p <= pos; ++p) {
+                            const unsigned slot = s.layout == attn::KvLayout::ring ? (p % slots) : p;
+                            const std::size_t v_off = s.layout == attn::KvLayout::head_major
+                                ? (std::size_t{kvh} * slots + slot) * s.dim
+                                : (std::size_t{slot} * s.kv_heads + kvh) * s.dim;
+                            acc += scores[p - lo] * static_cast<double>(__bfloat162float(h_v[v_off + d]));
+                        }
+                        double ref = acc / denom;
+                        const std::size_t out_off = (std::size_t{r} * s.heads + h) * s.dim + d;
+                        if (s.gate == attn::OutputGate::sigmoid_interleaved) {
+                            const double gv = static_cast<double>(h_q[q_off + s.dim + d]);
+                            ref *= 1.0 / (1.0 + std::exp(-gv));
+                        } else if (s.gate == attn::OutputGate::sigmoid_bf16) {
+                            const double gv = static_cast<double>(__bfloat162float(__float2bfloat16_rn(h_g[out_off])));
+                            ref *= 1.0 / (1.0 + std::exp(-gv));
+                        }
+                        const float actual = got[out_off];
+                        if (!std::isfinite(actual)) {
+                            std::fprintf(stderr, "fused-parity %s FAIL non-finite at %zu\n", s.name, out_off);
+                            std::exit(EXIT_FAILURE);
+                        }
+                        max_abs = std::max(max_abs, std::abs(static_cast<double>(actual) - ref));
+                    }
+                }
+            }
+            if (max_abs > 5e-4) {
+                std::fprintf(stderr, "fused-parity %s FAIL max_abs=%.7g\n", s.name, max_abs);
+                std::exit(EXIT_FAILURE);
+            }
+            // Verify invalid device_position leaves output untouched.
+            Device<std::uint32_t> bad_pos(std::vector<std::uint32_t>{spec.max_context});
+            in.device_position = bad_pos.data();
+            check(attn::decode(plan, in, d_out.data(), d_scratch.data(), plan.scratch_floats, nullptr), "invalid replay");
+            compare(s.name, s.context, got, d_out.download());
+            std::printf("fused-parity %s max_abs=%.3e PASS\n", s.name, max_abs);
+        }
+        return;
+    }
+
+    const Shape bench_shapes[] = {
+        {"d128-h32-kv4-r1-c16384", 128, 32, 4, 1, 16384, 0, attn::KvLayout::slot_major, attn::OutputGate::none},
+        {"d128-h32-kv4-r4-c32768", 128, 32, 4, 4, 32768, 0, attn::KvLayout::slot_major, attn::OutputGate::none},
+        {"d256-h24-kv4-r1-c16384", 256, 24, 4, 1, 16384, 0, attn::KvLayout::slot_major, attn::OutputGate::none},
+        {"d256-h24-kv4-r1-c65536", 256, 24, 4, 1, 65536, 0, attn::KvLayout::slot_major, attn::OutputGate::none},
+        {"d256-h32-kv4-r8-c32768", 256, 32, 4, 8, 32768, 0, attn::KvLayout::slot_major, attn::OutputGate::none},
+        {"d512-h16-kv2-r1-c16384", 512, 16, 2, 1, 16384, 0, attn::KvLayout::slot_major, attn::OutputGate::none},
+    };
+    cudaEvent_t ev0{}, ev1{};
+    check(cudaEventCreate(&ev0), "ev0");
+    check(cudaEventCreate(&ev1), "ev1");
+    for (const auto& s : bench_shapes) {
+        const unsigned slots = s.context + 1U;
+        const unsigned first = s.context - s.rows;
+        attn::DecodeSpec spec{s.dim, s.heads, s.kv_heads, s.rows, s.context, slots, 0, 0,
+                              1.0F / std::sqrt(static_cast<float>(s.dim)),
+                              attn::DecodeOrder::global_max, s.layout, s.gate, false};
+        const auto plan = plan_for(spec);
+        const std::size_t out_elems = std::size_t{s.rows} * s.heads * s.dim;
+        const std::size_t kv_elems = std::size_t{slots} * s.kv_heads * s.dim;
+        Values rng(s.context + s.dim);
+        Device<float> d_q(rng.make<float>(out_elems, 1.5F)), d_out(out_elems), d_scratch(plan.scratch_floats);
+        Device<__nv_bfloat16> d_k(rng.make<__nv_bfloat16>(kv_elems, 1.25F)), d_v(rng.make<__nv_bfloat16>(kv_elems, 0.75F));
+        attn::DecodeInput in{d_q.data(), d_k.data(), d_v.data()};
+        in.first_position = first;
+        for (int i = 0; i < 5; ++i)
+            check(attn::decode(plan, in, d_out.data(), d_scratch.data(), plan.scratch_floats, nullptr), s.name);
+        check(cudaDeviceSynchronize(), "warmup");
+        constexpr int reps = 30;
+        check(cudaEventRecord(ev0), "record start");
+        for (int i = 0; i < reps; ++i)
+            check(attn::decode(plan, in, d_out.data(), d_scratch.data(), plan.scratch_floats, nullptr), s.name);
+        check(cudaEventRecord(ev1), "record end");
+        check(cudaEventSynchronize(ev1), "sync end");
+        float ms = 0.0F;
+        check(cudaEventElapsedTime(&ms, ev0, ev1), "elapsed");
+        const double us = static_cast<double>(ms) * 1000.0 / reps;
+        const double kv_bytes = 2.0 * static_cast<double>(s.context) * s.kv_heads * s.dim * 2.0 * s.rows;
+        const double gbps = (kv_bytes / 1e9) / (us / 1e6);
+        std::printf("attn_decode_bench %-24s time_us=%8.2f eff_kv_GBs=%7.1f\n", s.name, us, gbps);
+    }
+    check(cudaEventDestroy(ev0), "destroy ev0");
+    check(cudaEventDestroy(ev1), "destroy ev1");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--fused-flash-parity") {
+        fused_flash_parity_and_bench(false);
+        return EXIT_SUCCESS;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--fused-flash-bench") {
+        fused_flash_parity_and_bench(true);
+        return EXIT_SUCCESS;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--prepared-block-split") {
         prepared_block_key_split();
         return EXIT_SUCCESS;

@@ -11,6 +11,42 @@
 #include <span>
 #include <stdexcept>
 
+// Additive single-ioctl batched step extension (userspace-side definition kept outside
+// linux_direct_gpu_stream_uapi.h so the pinned kernel UAPI header stays byte-for-byte
+// identical until the driver tree adds SGU_CAP_BATCH_STEP / SGU_IOC_STEP).
+#ifndef SGU_CAP_BATCH_STEP
+#define SGU_CAP_BATCH_STEP 512U
+#define SGU_STEP_MAX_OPS 8U
+#define SGU_STEP_OP_RETIRE 1U
+#define SGU_STEP_OP_PREPARE_SLOT 2U
+#define SGU_STEP_OP_SUBMIT 3U
+
+struct sgu_step_op {
+    __u32 op;
+    __u32 direction;
+    __u32 slot;
+    __u32 terminal_bytes;
+    __aligned_u64 handle;
+    __aligned_u64 sequence;
+    __aligned_u64 pool_offset;
+    __aligned_u64 payload_bytes;
+    __aligned_u64 flags;
+    __u32 result;
+    __u32 queued_frames;
+    __aligned_u64 reserved;
+};
+
+struct sgu_step {
+    struct sgu_fence fence;
+    __u32 count;
+    __u32 completed;
+    __u32 flags;
+    __u32 reserved;
+    struct sgu_step_op ops[SGU_STEP_MAX_OPS];
+};
+#define SGU_IOC_STEP _IOWR(0xb7, 0x52, struct sgu_step)
+#endif
+
 namespace strix::transport {
 
 struct GpuQueueSyscall { int result = -1; int error = 0; };
@@ -93,6 +129,53 @@ struct GpuQueueResetResult {
     bool may_have_reset = false; // ioctl attempted: a lost reply is ambiguous
     int error = 0;
 };
+// Ordered batch of per-link slot transitions for single-ioctl SGU_IOC_STEP execution
+// (with automatic fallback to individual RETIRE / PREPARE_SLOT / SUBMIT ioctls when
+// the kernel driver does not advertise SGU_CAP_BATCH_STEP or batching is disabled).
+struct GpuQueueStepItem {
+    enum class Kind : std::uint8_t { retire = 0, prepare_and_submit = 1 };
+    Kind kind = Kind::retire;
+    GpuQueueOperation retire_op{};
+    std::uint32_t direction = 0, slot = 0, terminal_bytes = 0;
+    std::uint64_t sequence = 0, payload_bytes = 0;
+    bool gpu_produced = false;
+};
+struct GpuQueueStepBatch {
+    std::array<GpuQueueStepItem, SGU_STEP_MAX_OPS> items{};
+    std::uint32_t count = 0;
+    std::uint32_t ioctl_ops = 0;
+
+    void push_retire(const GpuQueueOperation& op) {
+        if (count >= SGU_STEP_MAX_OPS || ioctl_ops + 1U > SGU_STEP_MAX_OPS)
+            throw std::invalid_argument("GPU queue step batch exceeds SGU_STEP_MAX_OPS");
+        GpuQueueStepItem item{};
+        item.kind = GpuQueueStepItem::Kind::retire;
+        item.retire_op = op;
+        items[count++] = item;
+        ioctl_ops += 1U;
+    }
+    void push_prepare_submit(std::uint32_t direction, std::uint32_t slot, std::uint64_t sequence,
+                             std::uint64_t payload_bytes, std::uint32_t terminal_bytes,
+                             bool produced = false) {
+        if (count >= SGU_STEP_MAX_OPS || ioctl_ops + 2U > SGU_STEP_MAX_OPS)
+            throw std::invalid_argument("GPU queue step batch exceeds SGU_STEP_MAX_OPS");
+        GpuQueueStepItem item{};
+        item.kind = GpuQueueStepItem::Kind::prepare_and_submit;
+        item.direction = direction;
+        item.slot = slot;
+        item.sequence = sequence;
+        item.payload_bytes = payload_bytes;
+        item.terminal_bytes = terminal_bytes;
+        item.gpu_produced = produced;
+        items[count++] = item;
+        ioctl_ops += 2U;
+    }
+};
+struct GpuQueueStepResult {
+    std::array<GpuQueueOperation, SGU_STEP_MAX_OPS> operations{};
+    std::uint32_t prepared_count = 0;
+    bool used_batch_ioctl = false;
+};
 class LinuxGpuQueue final {
 public:
     LinuxGpuQueue(GpuQueueIo, GpuQueueExpected);
@@ -108,6 +191,8 @@ public:
     // terminal_bytes every PREPARE must use: SGU_TERMINAL_HEADER_BYTES in
     // kernel_header mode, 0 (caller-chosen 1..4096) in application mode.
     [[nodiscard]] std::uint32_t required_terminal_bytes() const noexcept;
+    // True when SGU_IOC_QUEUE advertised SGU_CAP_BATCH_STEP (1-ioctl SGU_IOC_STEP).
+    [[nodiscard]] bool batch_step_supported() const noexcept;
     void import_pool(GpuQueuePool, std::uint64_t epoch, std::uint64_t pool_identity);
     void arm();
     [[nodiscard]] GpuQueueOperation prepare(std::uint32_t direction, std::uint32_t slot,
@@ -116,6 +201,13 @@ public:
     // Only EAGAIN is retryable. EINTR on a mutating ioctl is ambiguous and fails.
     void gpu_produced(const GpuQueueOperation&);
     [[nodiscard]] bool submit(const GpuQueueOperation&);
+    // Executes an ordered batch of RETIRE and PREPARE_SLOT+SUBMIT items. Uses one
+    // SGU_IOC_STEP ioctl when allow_batch_ioctl && batch_step_supported() && ioctl_ops >= 2,
+    // otherwise executes the exact equivalent individual ioctl sequence. On EAGAIN
+    // during any SUBMIT, commits any completed prefix, invokes on_eagain(), and retries
+    // the remaining suffix.
+    [[nodiscard]] GpuQueueStepResult execute_step(const GpuQueueStepBatch& batch,
+        const std::function<void()>& on_eagain, bool allow_batch_ioctl = true);
     [[nodiscard]] std::optional<GpuQueueCompletion> poll();
     // Call after actual GPU producer/consumer work or authenticated peer credit.
     // Direction and exact epoch/import/handle/geometry are checked independently.

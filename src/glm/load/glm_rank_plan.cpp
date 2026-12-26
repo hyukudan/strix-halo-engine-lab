@@ -1,126 +1,26 @@
 // GLM-5.3-Flash TP2 rank-slice plan (see glm_rank_plan.hpp).
 #include "glm/load/glm_rank_plan.hpp"
+#include "strix/serve/json.hpp"
 #include "strix/weight/shard_name.hpp"
 
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include <dirent.h>
 
 #include <algorithm>
-#include <cerrno>
-#include <cstdlib>
-#include <cstring>
-#include <dirent.h>
+#include <cstddef>
 #include <fstream>
 #include <set>
-#include <sstream>
 #include <stdexcept>
-#include <variant>
+#include <string_view>
 
 namespace strix::glm::load {
 
 namespace {
 
-// ---------------------------------------------------------------- minimal JSON (MiniMax mm_pack.cpp's parser)
-struct Json;
-using JsonObj = std::map<std::string, Json>;
-using JsonArr = std::vector<Json>;
-struct Json {
-    std::variant<std::nullptr_t, double, std::string, JsonArr, JsonObj> v;
-    const JsonObj& obj() const { return std::get<JsonObj>(v); }
-    const JsonArr& arr() const { return std::get<JsonArr>(v); }
-    const std::string& str() const { return std::get<std::string>(v); }
-    double num() const { return std::get<double>(v); }
-};
-struct JsonParser {
-    const char* p;
-    const char* end;
-    void ws() {
-        while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) ++p;
-    }
-    Json parse() {
-        ws();
-        if (p >= end) throw std::runtime_error("json: eof");
-        if (*p == '{') {
-            ++p;
-            JsonObj o;
-            ws();
-            if (*p == '}') {
-                ++p;
-                return {o};
-            }
-            for (;;) {
-                ws();
-                std::string k = string();
-                ws();
-                if (*p++ != ':') throw std::runtime_error("json: ':'");
-                o.emplace(std::move(k), parse());
-                ws();
-                if (*p == ',') {
-                    ++p;
-                    continue;
-                }
-                if (*p++ != '}') throw std::runtime_error("json: '}'");
-                return {o};
-            }
-        }
-        if (*p == '[') {
-            ++p;
-            JsonArr a;
-            ws();
-            if (*p == ']') {
-                ++p;
-                return {a};
-            }
-            for (;;) {
-                a.push_back(parse());
-                ws();
-                if (*p == ',') {
-                    ++p;
-                    continue;
-                }
-                if (*p++ != ']') throw std::runtime_error("json: ']'");
-                return {a};
-            }
-        }
-        if (*p == '"') return {string()};
-        if (std::strncmp(p, "null", 4) == 0) {
-            p += 4;
-            return {nullptr};
-        }
-        if (std::strncmp(p, "true", 4) == 0) {
-            p += 4;
-            return {1.0};
-        }
-        if (std::strncmp(p, "false", 5) == 0) {
-            p += 5;
-            return {0.0};
-        }
-        char* e = nullptr;
-        const double d = std::strtod(p, &e);
-        if (e == p) throw std::runtime_error("json: value");
-        p = e;
-        return {d};
-    }
-    std::string string() {
-        if (*p++ != '"') throw std::runtime_error("json: string");
-        std::string s;
-        while (*p != '"') {
-            if (*p == '\\') {
-                ++p;
-                s += *p == 'n' ? '\n' : *p;
-                ++p;
-                continue;
-            }
-            s += *p++;
-        }
-        ++p;
-        return s;
-    }
-};
-Json parse_json(const std::string& s) {
-    JsonParser jp{s.data(), s.data() + s.size()};
-    return jp.parse();
+const serve::Json& require_field(const serve::Json& obj, std::string_view key) {
+    if (!obj.is_object()) throw std::runtime_error("json: expected object");
+    const serve::Json* value = obj.find(key);
+    if (value == nullptr) throw std::runtime_error("json: missing key '" + std::string(key) + "'");
+    return *value;
 }
 std::string read_text(const std::string& path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -140,9 +40,9 @@ Index::Index(const std::string& dir) {
     std::vector<std::string> names;
     std::ifstream probe(dir + "/model.safetensors.index.json");
     if (probe) {
-        const Json j = parse_json(read_text(dir + "/model.safetensors.index.json"));
+        const serve::Json j = serve::parse_json_unique(read_text(dir + "/model.safetensors.index.json"));
         std::set<std::string> s;
-        for (const auto& [k, v] : j.obj().at("weight_map").obj()) s.insert(v.str());
+        for (const auto& entry : require_field(j, "weight_map").as_object()) s.insert(entry.second.as_string());
         names.assign(s.begin(), s.end());
     } else {
         DIR* d = ::opendir(dir.c_str());
@@ -180,22 +80,23 @@ const TensorInfo* Index::find(const std::string& name) const {
 }
 
 Split::Split(const std::string& json_path) {
-    const Json j = parse_json(read_text(json_path));
-    for (const auto& [name, e] : j.obj().at("tensors").obj()) {
+    const serve::Json j = serve::parse_json_unique(read_text(json_path));
+    for (const auto& [name, e] : require_field(j, "tensors").as_object()) {
         SplitEntry s;
-        s.exl3 = e.obj().at("kind").str() == "exl3";
-        const std::string& m = e.obj().at("mode").str();
+        s.exl3 = require_field(e, "kind").as_string() == "exl3";
+        const std::string& m = require_field(e, "mode").as_string();
         s.mode = m == "out" ? Mode::out : m == "in" ? Mode::in : m == "rows" ? Mode::rows : Mode::replicate;
         if (m != "out" && m != "in" && m != "rows" && m != "replicate") throw std::runtime_error("split mode " + m);
-        const auto& rr = e.obj().at("ranges").arr();
+        const auto& rr = require_field(e, "ranges").as_array();
         for (unsigned r = 0; r < 2; ++r)
-            for (const Json& p : rr.at(r).arr())
-                s.ranges[r].emplace_back(static_cast<std::int64_t>(p.arr().at(0).num()), static_cast<std::int64_t>(p.arr().at(1).num()));
+            for (const serve::Json& p : rr.at(r).as_array())
+                s.ranges[r].emplace_back(static_cast<std::int64_t>(p.as_array().at(0).as_double()),
+                                         static_cast<std::int64_t>(p.as_array().at(1).as_double()));
         entries_.emplace(name, std::move(s));
     }
-    const auto& rb = j.obj().at("rank_bytes").arr();
-    rank_bytes_[0] = rb.at(0).num();
-    rank_bytes_[1] = rb.at(1).num();
+    const auto& rb = require_field(j, "rank_bytes").as_array();
+    rank_bytes_[0] = rb.at(0).as_double();
+    rank_bytes_[1] = rb.at(1).as_double();
 }
 
 std::vector<Slice> rank_plan(const Index& index, const Split& split, unsigned rank, std::size_t* missing) {

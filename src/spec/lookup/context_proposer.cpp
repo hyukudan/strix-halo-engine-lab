@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <stdexcept>
 
 namespace strix::spec {
@@ -34,12 +35,18 @@ ContextProposer::ContextProposer(const ProposerConfig& config) : config_(config)
         policy_.emplace(sam);
         return;
     }
-    index_ = strix::lookup::make_ngram_index(config.index);
+    if (!config.defer_index) materialize_index();
     if (config_.min_match == 0) throw std::invalid_argument("lookup min_match must be >= 1");
     constexpr std::uint32_t max_edit_scan = 4096;
     if (config_.edit_copy_scan > max_edit_scan) throw std::invalid_argument("lookup edit_copy_scan exceeds 4096");
     config_.edit_copy_scan = envcfg::number<std::uint32_t>("STRIX_SPEC_EDIT_COPY_SCAN", config_.edit_copy_scan,
                                                          0U, max_edit_scan);
+}
+
+void ContextProposer::materialize_index() {
+    index_ = strix::lookup::make_ngram_index(config_.index);
+    for (auto id : deferred_) index_->append(id);
+    std::vector<std::uint32_t>().swap(deferred_);
 }
 
 void ContextProposer::observe_sam(std::uint32_t proposed, std::uint32_t accepted) noexcept {
@@ -80,6 +87,13 @@ void ContextProposer::commit(std::span<const std::uint32_t> tokens, const SamPro
         }
         sam_->commit(tokens);
         return;
+    }
+    if (!index_) {
+        if (tokens.size() <= config_.index.capacity - deferred_.size()) {
+            deferred_.insert(deferred_.end(), tokens.begin(), tokens.end());
+            return;
+        }
+        materialize_index();
     }
     for (const auto token : tokens) {
         if (cursor_valid_) {
@@ -153,6 +167,131 @@ void ContextProposer::propose_edit(Proposal& out, std::size_t max_len) const {
     }
 }
 
+// Constant-step numeric/periodic counter continuation on an ordinary lookup miss:
+// detects either 3 full records of period P (1..16) with exactly one constant-step slot and P-1 matching literals,
+// or 2*P+1 trailing tokens where the counter sits at the end (e.g. `10, 11, 12` or `1, ',', 2, ',', 3`).
+// Bounded O(P^2) ring reads, zero heap allocations on miss, never modifies the literal copy cursor.
+void ContextProposer::propose_counter(Proposal& out, std::span<const std::uint32_t> extra,
+                                      std::span<std::uint32_t> scratch) const {
+    if (!config_.counter_continuation || scratch.empty()) return;
+    constexpr std::uint32_t kMaxPeriod = 16;
+    constexpr std::int64_t kMaxStep = 64;
+    const std::uint64_t committed = index_->tokens();
+    const std::uint64_t low = index_->oldest();
+    const std::uint64_t total = committed + extra.size();
+    if (total < low + 3U) return;
+    const std::uint64_t avail = total - low;
+    const auto tok = [&](std::uint64_t pos) -> std::uint32_t {
+        return pos < committed ? index_->at(pos) : extra[static_cast<std::size_t>(pos - committed)];
+    };
+    const auto valid_step = [](std::uint32_t a, std::uint32_t b, std::uint32_t c, std::int64_t& step_out) -> bool {
+        const std::int64_t v0 = static_cast<std::int64_t>(a);
+        const std::int64_t v1 = static_cast<std::int64_t>(b);
+        const std::int64_t v2 = static_cast<std::int64_t>(c);
+        const std::int64_t step = v1 - v0;
+        if (step == 0 || v2 - v1 != step || step < -kMaxStep || step > kMaxStep) return false;
+        step_out = step;
+        return true;
+    };
+
+    for (std::uint32_t period = 1U; period <= kMaxPeriod; ++period) {
+        // Case 1: 3 full aligned records of length `period` at the tail (any counter phase c in [0, period)).
+        if (avail >= 3ULL * period) {
+            const std::uint64_t base = total - 3ULL * period;
+            std::uint32_t counter_slot = period;
+            std::int64_t step = 0;
+            bool ok = true;
+            for (std::uint32_t j = 0; j < period; ++j) {
+                const auto a = tok(base + j);
+                const auto b = tok(base + period + j);
+                const auto c = tok(base + 2ULL * period + j);
+                if (a == b && b == c) continue;
+                std::int64_t s = 0;
+                if (counter_slot != period || !valid_step(a, b, c, s)) {
+                    ok = false;
+                    break;
+                }
+                counter_slot = j;
+                step = s;
+            }
+            if (ok && counter_slot < period) {
+                std::uint32_t matched = 3U * period;
+                if (period == 1U) {
+                    // Extend bare progression backward to report true run length.
+                    std::uint64_t back = base;
+                    while (matched < max_proposal && back > low) {
+                        const std::int64_t prev = static_cast<std::int64_t>(tok(back - 1U));
+                        const std::int64_t curr = static_cast<std::int64_t>(tok(back));
+                        if (curr - prev != step) break;
+                        --back;
+                        ++matched;
+                    }
+                }
+                if (matched >= config_.min_match) {
+                    const std::int64_t last_val = static_cast<std::int64_t>(tok(base + 2ULL * period + counter_slot));
+                    std::size_t n = 0;
+                    for (; n < scratch.size(); ++n) {
+                        const std::uint32_t slot = static_cast<std::uint32_t>(n % period);
+                        if (slot == counter_slot) {
+                            const std::int64_t rec = static_cast<std::int64_t>(1U + n / period);
+                            const std::int64_t next = last_val + rec * step;
+                            if (next < 0 || next > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max()))
+                                break;
+                            scratch[n] = static_cast<std::uint32_t>(next);
+                        } else {
+                            scratch[n] = tok(base + 2ULL * period + slot);
+                        }
+                    }
+                    if (n > 0U) {
+                        out.tokens.assign(scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(n));
+                        out.match_length = std::min(matched, max_proposal);
+                        out.distance = period;
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Case 2: 2*period + 1 trailing tokens where the counter sits at the end (no leading literals before record 0).
+        if (period >= 2U && avail >= 2ULL * period + 1U) {
+            const std::uint64_t end = total - 1U;
+            std::int64_t step = 0;
+            if (valid_step(tok(end - 2ULL * period), tok(end - period), tok(end), step)) {
+                bool ok = true;
+                for (std::uint32_t j = 1U; j < period; ++j) {
+                    if (tok(end - 2ULL * period + j) != tok(end - period + j)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                const std::uint32_t matched = 2U * period + 1U;
+                if (ok && matched >= config_.min_match) {
+                    const std::int64_t last_val = static_cast<std::int64_t>(tok(end));
+                    std::size_t n = 0;
+                    for (; n < scratch.size(); ++n) {
+                        const std::uint32_t offset = static_cast<std::uint32_t>((n + 1U) % period);
+                        if (offset == 0U) {
+                            const std::int64_t rec = static_cast<std::int64_t>(1U + n / period);
+                            const std::int64_t next = last_val + rec * step;
+                            if (next < 0 || next > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max()))
+                                break;
+                            scratch[n] = static_cast<std::uint32_t>(next);
+                        } else {
+                            scratch[n] = tok(end - period + offset);
+                        }
+                    }
+                    if (n > 0U) {
+                        out.tokens.assign(scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(n));
+                        out.match_length = std::min(matched, max_proposal);
+                        out.distance = period;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
 void ContextProposer::propose(Proposal& p, std::span<const std::uint32_t> extra, std::uint32_t max_len) {
     p.tokens.clear();
     p.match_length = 0; p.distance = 0; p.resumed = false; p.run = 0;
@@ -179,7 +318,8 @@ void ContextProposer::propose(Proposal& p, std::span<const std::uint32_t> extra,
         return;
     }
     max_len = std::min(max_len, max_proposal);
-    if (max_len == 0 || index_->tokens() < 2) return;
+    if (max_len == 0 || tokens() < 2) return;
+    if (!index_) materialize_index();
     std::array<std::uint32_t, max_proposal> buffer{};
     const std::span<std::uint32_t> out(buffer.data(), max_len);
     if (cursor_valid_) {
@@ -204,6 +344,7 @@ void ContextProposer::propose(Proposal& p, std::span<const std::uint32_t> extra,
     const auto m = index_->longest(extra, config_.min_match, strix::lookup::max_draft);
     if (m.length == 0) {
         if (extra.empty()) propose_edit(p, max_len);
+        if (p.tokens.empty()) propose_counter(p, extra, out);
         return;
     }
     const auto n = index_->continuation(m.source_end, extra, out);

@@ -330,11 +330,27 @@ void check_quick_start(const std::string& root) {
         CHECK(strix::decode_cli::admit_http_batch_slots(kquant, 16U, false) == 16U);
         CHECK(kquant.http_slot_reason != strix::spec::mtp_cohort_verify_decline);
     }
-    // The bare command (no calibration prompt) is refused: the requirement is inherent.
-    bool refused = false;
-    try { (void)legacy_options({"strix-hip-decode-token", "fixture-missing.gguf", "--mtp-bundle", bundle, "--http-serve"}); }
-    catch (const std::exception&) { refused = true; }
-    CHECK(refused);
+    // The bare command (no calibration prompt, no --generate) synthesizes a deterministic
+    // in-vocab calibration sequence automatically instead of requiring a manual calibration.ids.
+    const auto auto_a = legacy_options({"strix-hip-decode-token", "fixture-missing.gguf", "--mtp-bundle", bundle, "--http-serve"});
+    const auto auto_b = legacy_options({"strix-hip-decode-token", "fixture-missing.gguf", "--mtp-bundle", bundle, "--http-serve"});
+    CHECK(auto_a.http_serve && auto_a.mtp.enabled && auto_a.http_auto_calibration);
+    CHECK(auto_a.tokens.size() == strix::decode_cli::mtp_calibration_rows(auto_a) + 1U);
+    CHECK(auto_a.tokens == auto_b.tokens);
+    CHECK(auto_a.generate_tokens == 1U);
+    for (const auto id : auto_a.tokens) CHECK(id >= 1U && id <= 127U);
+    // Explicit --prompt-ids keeps its exact tokens and disables auto-calibration; too-short files still refuse.
+    const auto explicit_cal = legacy_options({"strix-hip-decode-token", "fixture-missing.gguf", "--prompt-ids", ids.string(),
+        "--generate", "64", "--mtp-bundle", bundle, "--http-serve"});
+    CHECK(!explicit_cal.http_auto_calibration && explicit_cal.tokens.size() == 17U && explicit_cal.tokens.front() == 1U &&
+          explicit_cal.tokens.back() == 17U && explicit_cal.generate_tokens == 64U);
+    const auto short_ids = dir / "short.ids";
+    { std::ofstream file(short_ids); file << "1 2 3 4 5\n"; }
+    bool short_refused = false;
+    try { (void)legacy_options({"strix-hip-decode-token", "fixture-missing.gguf", "--prompt-ids", short_ids.string(),
+        "--generate", "64", "--mtp-bundle", bundle, "--http-serve"}); }
+    catch (const std::exception&) { short_refused = true; }
+    CHECK(short_refused);
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 }

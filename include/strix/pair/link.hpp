@@ -3,6 +3,7 @@
 // --rank/--peer/--transport, or a node topology) is in pair/link_flags.hpp; open_link() opens the ordered byte
 // transport the pair pipe runs on from the exported <PREFIX>_RANK / _PEER / _TRANSPORT.
 #include "strix/dist/open_transport.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/pair/link_flags.hpp"
 #include <chrono>
 #include <cstdint>
@@ -25,12 +26,12 @@ inline dist::OpenedTransport open_device_link(unsigned rank, std::string_view pr
     if (rank > 1U || (topology && topology->size() > 2U))
         throw std::invalid_argument("pair prefill: single-link opener requires a two-rank route");
     const std::string base(prefix);
-    const char* transport_env = std::getenv((base + "_TRANSPORT").c_str());
+    const char* transport_env = ::strix::envcfg::lookup_unrecorded((base + "_TRANSPORT").c_str());
     std::string spec = transport_env ? transport_env : "usb4auto";
     dist::OpenTransportOptions options;
     options.usb.rank = rank;
     if (spec == "tcp") {
-        const char* peer = std::getenv((base + "_PEER").c_str());
+        const char* peer = ::strix::envcfg::lookup_unrecorded((base + "_PEER").c_str());
         if (rank == 1U && !peer)
             throw std::invalid_argument("pair prefill TCP rank 1 requires --peer HOST (port " + std::to_string(port) + ")");
         spec = rank == 0U ? "tcp-listen:" + std::to_string(port) : "tcp-connect:" + std::string(peer) + ":" + std::to_string(port);

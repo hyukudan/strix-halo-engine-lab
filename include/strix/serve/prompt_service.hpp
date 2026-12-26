@@ -75,4 +75,25 @@ struct AdmitFirst {
     }
 };
 
+// Persistent decode deadline, due-first (engine neutral, pure arithmetic).
+//
+// The deadline is the time since the decoding requests last advanced, held by the caller in a clock that survives every
+// prefill transition (unit, terminal unit, cancellation, admission): it restarts only when a decode step runs or when
+// no request decodes. A prefill completing never erases the obligation of a decoder already waiting. Once the gap
+// reaches due_ms, the next costly prompt work (starting another prefill, a direct short prefill, a prefill group, or an
+// admit-first hold) yields to one decode step first; the step restarts the clock, so the yielded work runs on the next
+// tick and cannot starve. A unit already running is not interrupted: the service target bounds it.
+//
+// It only orders work, so the tokens are those of the same requests in any order (the prefill path, pieces and units
+// do not change). due_ms 0 (default) leaves the scheduler as it is.
+struct DecodeDeadline {
+    double due_ms = 0.0;  // 0: off
+    [[nodiscard]] constexpr bool enabled() const noexcept { return due_ms > 0.0; }
+    //   decoding  requests a decode step would advance now
+    //   gap_ms    time since those requests last advanced
+    [[nodiscard]] constexpr bool due(std::size_t decoding, double gap_ms) const noexcept {
+        return enabled() && decoding != 0U && gap_ms == gap_ms && gap_ms >= due_ms;
+    }
+};
+
 }  // namespace strix::serve

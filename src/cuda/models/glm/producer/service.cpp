@@ -212,7 +212,7 @@ int main(int argc,char** argv){p::install_crash_report();try{
     // tierstream's own preload guard against): CUDA modules load eagerly, set here before any
     // CUDA call, unless CUDA_MODULE_LOADING is set explicitly (the tierstream decode service
     // then still refuses a lazy driver below).
-    std::string module_loading;{const char* v=std::getenv("CUDA_MODULE_LOADING");
+    std::string module_loading;{const char* v=::strix::envcfg::lookup_unrecorded("CUDA_MODULE_LOADING");
         if(v&&*v)module_loading=std::string(v)+" (environment)";else{_putenv_s("CUDA_MODULE_LOADING","EAGER");module_loading="EAGER (set by the service)";}}
     std::string dgpu_value;bool dgpu_given=false; // --dgpu auto|off|<uuid> (dgpu.hpp): the card, set before any CUDA call
     std::string command_file,command_out; // --decode-commands from a file (e.g. under a profiler that keeps stdin), results also to a file
@@ -221,7 +221,7 @@ int main(int argc,char** argv){p::install_crash_report();try{
     bool no_mtp = false;
     for(int i=1;i<argc;++i){std::string a=argv[i];if(strix::session::speculation_opt_out_argument(a))no_mtp=true;else if(a=="--require-file-tier")require_file_tier=true;else if(a=="--legacy-fp32-index")legacy_index=true;else if(a=="--serial-stage")serial_stage=true;else if(a=="--self-check-schedule")self_check=true;else if(a=="--allow-gpu")allow=true;else if(a=="--no-graphs")graphs=false;else if(a=="--enable-generate")enable_generate=true;else if(a=="--decode-commands")decode_commands=true;else if(a=="--reference-compare")dopts.reference_compare=true;else if(a=="--plan-budget")plan_budget=true;else if(a=="--allow-pending"){}else if(a=="--print-effective-config")print_effective=true;else if(a=="--check-decode-commands")check_commands=true;else if(a=="--decode-profile")decode_profile=true;else {w::require(i+1<argc,"missing option argument");std::string value=argv[++i];if(a=="--profile"){}else if(a=="--dgpu"){dgpu_value=value;dgpu_given=true;}else if(a=="--cache")cache=value;else if(a=="--model")model=value;else if(a=="--cache-manifest-sha256")manifest_hash=value;else if(a=="--key-file")key_file=value;else if(a=="--export-state")export_dir=value;else if(a=="--prompt"){prompt_file=value;check_prompts.push_back(value);}else if(a=="--identity")identity=value;else if(a=="--decode"){auto n=std::stoul(value);w::require(n>=1&&n<=131072,"decode token count");decode_tokens=unsigned(n);}else if(a=="--expert-tier")dopts.expert_tier=value;else if(a=="--unit-file")dopts.unit_file=value;else if(a=="--vram-total-gib")dopts.vram_total_gib=std::stod(value);else if(a=="--ram-total-gib")dopts.ram_total_gib=std::stod(value);else if(a=="--device-total-gib")device_total_gib=std::stod(value);else if(a=="--device-free-gib")device_free_gib=std::stod(value);else if(a=="--tier-vram-gib")dopts.tier_vram_gib=std::stod(value);else if(a=="--tier-ram-gib")dopts.tier_ram_gib=std::stod(value);
         else if(a=="--tier-spare-slots"){dopts.tier_spare_slots=unsigned(std::stoul(value));dopts.tier_spare_permille=0;}else if(a=="--tier-spare-percent"){const double v=std::stod(value);if(!(v>=0&&v<=50))throw std::runtime_error("--tier-spare-percent must be in [0, 50]");dopts.tier_spare_permille=unsigned(v*10+0.5);}else if(a=="--expert-residency")dopts.expert_residency=value;else if(a=="--expert-routes")dopts.expert_routes=value;else if(a=="--routes-out")dopts.routes_out=value;else if(a=="--routes-prefill"){w::require(value=="0"||value=="1","--routes-prefill 0|1");dopts.routes_prefill=value=="1";}
-        else if(a=="--tier-policy"){w::require(value=="lru"||value=="scored"||value=="auto","--tier-policy must be lru, scored or auto");dopts.tier_policy=value;}else if(a=="--tier-predict"){w::require(value=="0"||value=="1","--tier-predict 0|1");dopts.tier_predict=value=="1";}
+        else if(a=="--tier-policy"){w::require(value=="lru"||value=="scored"||value=="auto","--tier-policy must be lru, scored or auto");dopts.tier_policy=value;dopts.tier_policy_cli=true;}else if(a=="--tier-predict"){w::require(value=="0"||value=="1","--tier-predict 0|1");dopts.tier_predict=value=="1";}
         else if(a=="--skip-empty-expert-groups"){w::require(value=="0"||value=="1","--skip-empty-expert-groups 0|1");dopts.skip_empty_expert_groups=value=="1";}
         else if(a=="--persistent-dense-fp16"){w::require(value=="0"||value=="1","--persistent-dense-fp16 0|1");dopts.persistent_dense_fp16=value=="1";}
         else if(a=="--dsa-short-skip")p::set_dsa_short_skip_value(dopts,value);
@@ -240,11 +240,11 @@ int main(int argc,char** argv){p::install_crash_report();try{
         else if(a=="--prefill-tile-crossover"){w::require(value=="off"||(!value.empty()&&value.find_first_not_of("0123456789")==std::string::npos&&value.size()<=6&&std::stoul(value)<=131072),"--prefill-tile-crossover: rows 0..131072 or off");}
         else if(a=="--weight-dirs"){w::require(value.find('\0')==std::string::npos,"--weight-dirs: embedded NUL");p::check_weight_dirs(value);dopts.weight_dirs=value;}
         else if(a=="--drive-readers"){w::require(!value.empty()&&value.size()<=2&&value.find_first_not_of("0123456789")==std::string::npos&&std::stoul(value)>=1&&std::stoul(value)<=32,"--drive-readers 1..32");dopts.drive_readers=unsigned(std::stoul(value));}
-        else if(a=="--tier-disk-queue"){if(value=="auto")dopts.tier_disk_queue=0;else{w::require(!value.empty()&&value.size()<=2&&value.find_first_not_of("0123456789")==std::string::npos&&std::stoul(value)>=1&&std::stoul(value)<=64,"--tier-disk-queue auto|1..64");dopts.tier_disk_queue=unsigned(std::stoul(value));}}
+        else if(a=="--tier-disk-queue"){dopts.tier_disk_queue_cli=true;if(value=="auto")dopts.tier_disk_queue=0;else{w::require(!value.empty()&&value.size()<=2&&value.find_first_not_of("0123456789")==std::string::npos&&std::stoul(value)>=1&&std::stoul(value)<=64,"--tier-disk-queue auto|1..64");dopts.tier_disk_queue=unsigned(std::stoul(value));}}
         else if(a=="--tier-clean-evict"){w::require(value=="0"||value=="1","--tier-clean-evict 0|1");dopts.tier_clean_evict=value=="1";}
         else if(a=="--tier-landing-blocks"){w::require(!value.empty()&&value.size()<=4&&value.find_first_not_of("0123456789")==std::string::npos&&std::stoul(value)<=4096,"--tier-landing-blocks 0..4096");dopts.tier_landing_blocks=unsigned(std::stoul(value));}
         else if(a=="--tier-landing-max-queued"){w::require(!value.empty()&&value.size()<=2&&value.find_first_not_of("0123456789")==std::string::npos&&std::stoul(value)<=64,"--tier-landing-max-queued 0..64");dopts.tier_landing_max_queued=unsigned(std::stoul(value));}
-        else if(a=="--tier-landing-ttl"){w::require(!value.empty()&&value.size()<=4&&value.find_first_not_of("0123456789")==std::string::npos&&std::stoul(value)<=1024,"--tier-landing-ttl 0..1024");dopts.tier_landing_ttl=unsigned(std::stoul(value));}
+        else if(a=="--tier-landing-ttl"){w::require(!value.empty()&&value.size()<=4&&value.find_first_not_of("0123456789")==std::string::npos&&std::stoul(value)<=1024,"--tier-landing-ttl 0..1024");dopts.tier_landing_ttl=unsigned(std::stoul(value));dopts.tier_landing_ttl_cli=true;}
         else if(a=="--tier-landing-chunk"){w::require(value=="whole"||(value.find_first_not_of("0123456789")==std::string::npos&&!value.empty()&&value.size()<=10),"--tier-landing-chunk BYTES|whole");
             const auto n=value=="whole"?0xFFFFFFFFull:std::stoull(value);w::require(n<=0xFFFFFFFFull&&(n==0xFFFFFFFFull||n%4096==0),"--tier-landing-chunk BYTES (0 or a multiple of 4096)|whole");dopts.tier_landing_chunk=std::uint32_t(n);}
         else if(a=="--disk-prefetch")dopts.disk_prefetch=value=="1";else if(a=="--unit-manifest-sha256")dopts.unit_manifest_sha256=value;else if(a=="--bind")bind=value;else if(a=="--port")port=unsigned(std::stoul(value));else if(a=="--capacity")capacity=unsigned(std::stoul(value));else if(a=="--row-tile")tile=value=="auto"?0:unsigned(std::stoul(value));else if(a=="--max-device-layers")max_device_layers=p::layer_limit(value);else if(a=="--max-pinned-layers")max_pinned_layers=p::layer_limit(value);else if(a=="--host-floor-gib"){auto n=std::stoul(value);w::require(n<=1024,"host floor range");host_floor_gib=unsigned(n);}else throw std::runtime_error("unknown service option");}}
@@ -269,7 +269,7 @@ int main(int argc,char** argv){p::install_crash_report();try{
     const auto prof=rp::resolve(rp::App::decode_service,profile_inputs);
     auto use=[&](const char* lever)->const rp::Entry*{auto* e=prof.find(lever);return e&&(e->status==rp::Status::profile||e->status==rp::Status::unqualified)?e:nullptr;};
     if(auto* e=use("expert_tier"))dopts.expert_tier=e->value;
-    if(auto* e=use("eviction_policy"))dopts.tier_policy=e->value;
+    if(auto* e=use("eviction_policy")){dopts.tier_policy=e->value;dopts.tier_policy_profile=true;}
     if(auto* e=use("spare_share"))dopts.tier_spare_permille=unsigned(std::stoul(e->value)*10);
     if(auto* e=use("row_tile"))tile=e->value=="auto"?0u:unsigned(std::stoul(e->value));
     if(auto* e=use("cuda_graphs"))graphs=e->value!="off";
@@ -300,16 +300,20 @@ int main(int argc,char** argv){p::install_crash_report();try{
     if(auto* e=prof.find("predicted_prefetch");e&&(e->status==rp::Status::pending||e->status==rp::Status::profile||e->status==rp::Status::unqualified))dopts.tier_predict=e->value=="1";
     // After every profile-derived value: self-speculation exports two rows per layer through the tierstream cache.
     w::require(!dopts.spec_lookup||dopts.mtp_spec,"--spec-lookup drafts for the self-speculation verify (--mtp-self-spec 1)");
+    // Resolve [tierstream.policy] (models/glm-5.3-flash.toml < profile < STRIX_TIERSTREAM_* env < CLI) before validation & config reporting.
+    const auto resolved_tier_policy=p::resolve_glm_tier_policy(dopts);
+    const auto eff_dopts=p::with_resolved_disk_queue(dopts,resolved_tier_policy);
+    const std::string resolved_evict(strix::tier::to_string(resolved_tier_policy.evict));
     // Landing (tierstream dg_landing_*): the sub-options need the blocks, and the landing reads run on the read pool.
     w::require(dopts.tier_landing_blocks||(!dopts.tier_landing_max_queued&&!dopts.tier_landing_ttl&&!dopts.tier_landing_chunk),"--tier-landing-max-queued / -ttl / -chunk need --tier-landing-blocks N > 0");
-    w::require(!dopts.tier_landing_blocks||(dopts.expert_tier=="tierstream"&&dopts.tier_disk_queue!=p::disk_queue_regime&&(dopts.tier_disk_queue>1||disk_auto_readers(dopts)>1)),"--tier-landing-blocks needs the tierstream cache and explicit --tier-disk-queue > 1 (or auto with --tier-staging >= 2)");
+    w::require(!dopts.tier_landing_blocks||(dopts.expert_tier=="tierstream"&&eff_dopts.tier_disk_queue!=p::disk_queue_regime&&(eff_dopts.tier_disk_queue>1||p::disk_auto_readers(eff_dopts)>1)),"--tier-landing-blocks needs the tierstream cache and explicit --tier-disk-queue > 1 (or auto with --tier-staging >= 2)");
     w::require(!dopts.mtp_spec||(dopts.routes_out.empty()&&dopts.expert_tier=="tierstream"),
                "--mtp-self-spec: tierstream expert tier only, not with --routes-out (it records one row per layer)");
     if(auto* e=use("prefill_tile_large");e&&e->status==rp::Status::unqualified){auto* rt=prof.find("row_tile");if(!rt||rt->status!=rp::Status::explicit_cli)tile=std::min(8192u,capacity/32*32);}
     auto effective=[&](std::string_view lever)->std::string{
         if(lever=="expert_tier")return dopts.expert_tier;
         if(lever=="placement")return "residency "+(dopts.expert_residency.empty()?std::string("<unit-file>.residency"):dopts.expert_residency)+(dopts.expert_routes.empty()?std::string():", routes "+dopts.expert_routes)+", round-robin fallback";
-        if(lever=="eviction_policy")return dopts.tier_policy;
+        if(lever=="eviction_policy")return resolved_evict;
         if(lever=="spare_share")return dopts.tier_spare_permille?std::to_string(dopts.tier_spare_permille)+" permille (min "+std::to_string(dopts.tier_spare_slots)+" slots)":std::to_string(dopts.tier_spare_slots)+" slots (exact)";
         if(lever=="row_tile")return tile?std::to_string(tile):std::string("auto (planner rule)");
         if(lever=="cuda_graphs")return graphs?"on":"off";
@@ -340,8 +344,8 @@ int main(int argc,char** argv){p::install_crash_report();try{
             std::cout<<r.dump()<<"\n"<<std::flush;}
         return 0;}
     if(print_effective){auto pj=strix::serve::parse_json(profile_json);pj.set("cuda_module_loading",module_loading);
-        auto dq=Json::object();dq.set("requested",p::disk_queue_requested(dopts.tier_disk_queue));
-        dq.set("source",dopts.tier_disk_queue==p::disk_queue_regime?"default: regime":"explicit-cli");
+        auto dq=Json::object();dq.set("requested",p::disk_queue_requested(eff_dopts.tier_disk_queue));
+        dq.set("source",p::disk_queue_policy_source(dopts,eff_dopts));
         dq.set("resolution","pending plan-time resolution");pj.set("disk_queue_policy",dq);
         std::cout<<pj.dump()<<"\n"<<std::flush;return 0;}
     for(const auto& line:prof.notices())std::cerr<<line<<"\n";
@@ -362,7 +366,7 @@ int main(int argc,char** argv){p::install_crash_report();try{
     if(dgpu_given){const auto card=p::dgpu::apply(dgpu_value);allow=true;
         std::cerr<<"dgpu: "<<card.uuid<<(card.name.empty()?"":" ("+card.name+")")<<(card.memory?", "+std::to_string(card.memory>>20)+" MiB":"")<<"\n";}
     w::require(allow,"requires explicit --allow-gpu (or --dgpu) during an authorized PRO window");
-    const char* visible=std::getenv("CUDA_VISIBLE_DEVICES");p::require_pro_uuid(visible?visible:"");
+    const char* visible=::strix::envcfg::lookup_unrecorded("CUDA_VISIBLE_DEVICES");p::require_pro_uuid(visible?visible:"");
     if(!dgpu_given)p::dgpu::check_visible(visible,p::dgpu::enumerate()); // a non-PRO card is refused before any CUDA resource
     w::require((cache.empty()!=model.empty())&&(!cache.empty()? !manifest_hash.empty():manifest_hash.empty())&&(!key_file.empty()||!export_dir.empty()||self_check||decode_tokens||decode_commands)&&port>0&&port<=65535,"exactly one of --model or --cache (with pinned manifest SHA), key-file (HTTP) and valid port required");
     if(const char* off=::strix::levers::raw("STRIX_GLM_RTX_PREFILL"))w::require(std::string(off)!="0","native prefill disabled");

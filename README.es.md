@@ -19,8 +19,9 @@ Ofrece generación por CLI, HTTP compatible con OpenAI y rutas CUDA para algunos
 
 - **AMD Strix Halo** (`gfx1151`), Linux y ROCm/HIP. Las mediciones usan Ryzen AI Max+ 395
   con Radeon 8060S y 128 GiB por nodo. Un par USB4 puede repartir un modelo o ejecutar réplicas.
-- **NVIDIA RTX** con CUDA en rutas seleccionadas, incluida la RTX PRO 6000 (96 GB).
-  Consulta los requisitos de backend y archivos en la [guía de GPU discreta](docs/discrete-gpu.es.md).
+- **NVIDIA RTX** con CUDA en rutas seleccionadas, incluida la RTX PRO 6000 (96 GB). Una sola GPU discreta
+  funciona de forma implícita sin necesitar `devices.toml` ni un UUID de dispositivo; consulta los requisitos de
+  backend y archivos en la [guía de GPU discreta](docs/discrete-gpu.es.md).
 - **Metal** está en fase de referencia y admite solo compilación. Consulta la [matriz de soporte](docs/support-matrix.md)
   para ver la disponibilidad, la validación y el empaquetado de cada ruta.
 
@@ -31,7 +32,7 @@ Ofrece generación por CLI, HTTP compatible con OpenAI y rutas CUDA para algunos
 | [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | Nodo o par Strix | CLI, HTTP con MTP, réplicas HTTP y prefill en par |
 | [Qwen3.8-Flash-Next](docs/models/qwen3.8/README.es.md) | Nodo o par Strix, RTX | CLI y HTTP con archivos específicos de la ruta |
 | [Qwen3.8-27B](docs/models/qwen3.8-27b/README.md) | Nodo o par Strix, RTX | CLI y HTTP denso en cohorte |
-| [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1/README.es.md) | Par Strix, RTX independiente | CLI y HTTP en par, CLI y proceso persistente en RTX |
+| [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1/README.es.md) ([1214 `rot-lut` S2](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1214-strix-rotlut-S2) · [1214 `K2+K1` 74 GiB](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1214-strix-k2k1-74g)) | Nodo o par Strix, RTX independiente | CLI/HTTP en un nodo y en par, CLI y proceso persistente en RTX |
 | [MiniMax M3.1 Flash](docs/models/minimax-m3.1/README.es.md) | Par Strix | CLI y HTTP en cohorte |
 | [GLM-5.3 Flash](docs/models/glm-5.3/README.es.md) | Par Strix | CLI y HTTP en cohorte |
 | [ERNIE 5.5 Flash Preview](docs/models/ernie-5.5-flash-preview/device-pair.md) | Par Strix | CLI y HTTP |
@@ -39,7 +40,8 @@ Ofrece generación por CLI, HTTP compatible con OpenAI y rutas CUDA para algunos
 | [Inkling 2 Mini](docs/models/inkling2-mini/README.md) | Nodo Strix o RTX, réplicas | CLI y HTTP |
 | [Inkling 2 Small](docs/models/inkling2-small/README.md) | Host | Inspección del checkpoint |
 | [Nemotron 3.5 Bolt E4B](docs/models/nemotron-3.5-bolt-e4b/README.es.md) | Nodo Strix, prefill opcional en par | CLI y HTTP en un nodo |
-| [MiniMax H3](docs/models/minimax-h3/README.es.md) y [H3-Image](docs/models/minimax-h3/image-pair.md) | Nodo o par Strix | Generación de audio, vídeo e imágenes |
+| Nemotron-Labs-Cascade-3-30B-A3B (`31.6B/3B`) | Nodo o par Strix TP2, RTX | CLI (`bf16`/`fp16`/`q8_0`/`int4`/`FP8`/`NVFP4`), `--moe-iu4-turbo` / `--iu4-dense-turbo` |
+| [MiniMax H3](docs/models/minimax-h3/README.es.md) y [H3-Image](docs/models/minimax-h3/image-pair.md) | Nodo o par Strix, RTX (`sm_120a`) | Generación de audio, vídeo e imágenes (`strix-h3-image`, `strix-h3-image-cuda`) |
 
 Hy4 HTTP `--tp2` usa un proceso por rank y un slot de servicio. El PR #1473 fusionado habilita
 MTP exacto cuando el paquete lo admite. Usa `--no-mtp` o `STRIX_HY4_TP_SERVE_SPEC=0`
@@ -50,8 +52,11 @@ para servir en TP2 solo con el modelo objetivo. Consulta el [arranque y las rest
 ### 1. Instalar o compilar
 
 Para paquetes precompilados en Linux (`.deb` / `.rpm` / `.tar.gz`) y Windows CUDA, además del acceso a la GPU
-(`/dev/kfd`, `/dev/dri`), sigue la [guía de instalación](docs/install.es.md). Para compilar desde código en un nodo
-Strix Halo con Linux (ROCm/HIP, CMake 3.24+, compilador C++20, Ninja y cabeceras de OpenSSL):
+(`/dev/kfd`, `/dev/dri`), sigue la [guía de instalación](docs/install.es.md). En los paquetes Linux, la CLI `strix`
+se incluye en `strix-core` (sin requerir `python3-numpy`), `/etc/strix/serve.toml` usa claves planas en la raíz
+compatibles con `strix-serve --serve-config`, y la unidad `strix.service` por defecto lee `/etc/strix/strix.env`.
+Para compilar desde código en un nodo Strix Halo con Linux (ROCm/HIP, CMake 3.24+, compilador C++20, Ninja y
+cabeceras de OpenSSL):
 
 ```bash
 git clone https://github.com/hyukudan/strix-halo-engine-lab.git
@@ -117,12 +122,12 @@ Cada servidor HTTP de modelo y `strix-router` sirve un **Dashboard Web** autocon
 del borrador, transporte multi-nodo y un chat de prueba interactivo.
 
 Para Qwen4 en un nodo con MTP por bloques, proporciona un `calibration.txt` en texto plano con al menos 17 tokens al
-arrancar:
+arrancar (`--prompt-ids` acepta tanto tokens separados por comas `1,2,3` como por espacios `1 2 3`):
 
 **Terminal 1 · Servidor**
 
 ```bash
-./build/strix-tokenize qwen4-35b-a3b-q4_k.gguf plain calibration.txt | tr ',' ' ' > calibration.ids
+./build/strix-tokenize qwen4-35b-a3b-q4_k.gguf plain calibration.txt > calibration.ids
 ./build/strix-serve --model qwen4-35b-a3b --backend hip \
   --asset qwen4-35b-a3b-q4_k.gguf --bind 127.0.0.1 --port 8080 \
   -- --prompt-ids calibration.ids --generate 64
@@ -148,7 +153,7 @@ Guarda el prompt en `prompt.txt`. El comando sin borrador funciona sin sidecar; 
 para usar el borrador instalado.
 
 ```bash
-./build/strix-tokenize qwen4-35b-a3b-q4_k.gguf plain prompt.txt | tr ',' ' ' > prompt.ids
+./build/strix-tokenize qwen4-35b-a3b-q4_k.gguf plain prompt.txt > prompt.ids
 ./build/strix run qwen4-35b-a3b --backend hip --asset qwen4-35b-a3b-q4_k.gguf \
   -- --prompt-ids prompt.ids --generate 64 --no-mtp
 ```
@@ -161,6 +166,17 @@ para usar el borrador instalado.
 | `fast` | Opciones validadas que mejoran el rendimiento en el régimen admitido. |
 | `turbo` | FAST más las opciones que superan la prueba TURBO y mejoran FAST en su régimen. |
 | `quality` | Modo de calidad opcional definido por el modelo. El resolver compartido añade la profundidad declarada a una base EXACT o FAST. Algunas herramientas nativas ofrecen un paquete de calidad propio. |
+
+Tanto `fast` como `turbo` solo activan optimizaciones que alteran bits tras superar `gate v2` sobre texto reservado
+frente a la referencia `exact` del mismo motor (y un nulo de orden de evaluación). Consulta
+[docs/methodology.es.md](docs/methodology.es.md) para las reglas completas de clases y ventanas.
+
+| Umbral base de Gate v2 (frente a `exact`) | `fast` | `turbo` |
+| --- | ---: | ---: |
+| Divergencia KL (máx.) | `0.02` | `0.12` |
+| Coincidencia Top-1 (mín.) | `93%` | `85%` |
+| ΔNLL frente a `exact` (máx., nats/token) | `0.01` | `0.06` |
+| Ratio de cambio de ruta MoE frente al nulo (máx.) | `1.5×` | `3.0×` |
 
 El ajuste TOML se aplica cuando el lanzador resuelve el perfil. Una ruta con resolución nativa
 delega en el motor. Indica un perfil explícito para comparar ejecuciones con la misma política.
@@ -175,7 +191,7 @@ delega en el motor. Indica un perfil explícito para comparar ejecuciones con la
 
 ### Inspeccionar la configuración efectiva
 
-Añade `--print-effective-config` al comando de arranque. En `strix run` y `strix-serve`
+Añade `--print-effective-config` (o su alias `--print-config`) al comando de arranque. En `strix run` y `strix-serve`
 ponlo antes de `--` y conserva los archivos y argumentos de la familia. Comprueba el perfil resuelto,
 los pesos, la política de KV y el borrador. Tras el arranque, consulta el servicio en `/v1/capabilities`.
 Consulta la [referencia de CLI](docs/getting-started/strix-cli.md), los [controles](docs/toggles.es.md) y la
@@ -184,6 +200,9 @@ Consulta la [referencia de CLI](docs/getting-started/strix-cli.md), los [control
 <a id="results"></a>
 
 ## Resultados
+
+Para la tabla más reciente de resultados verificados (`2026-12-23`, `main` @ `cd80fd8fcd`), consulta
+[README.md](README.md#results) y el [registro de récords](docs/records/best_on_record.md).
 
 Selección de resultados medidos en Strix Halo (HIP, potencia de fábrica, pares por USB4) de la campaña del 2026-12-11
 y en NVIDIA RTX PRO 6000 (CUDA, límite de 522 W) de la campaña del 2026-11-30. El rendimiento depende de la carga.
@@ -286,7 +305,7 @@ asigna cada etapa a su componente compartido e incluye la evidencia de cualifica
 
 **[Índice de documentación](docs/README.md)**
 
-- [Primeros pasos](docs/getting-started/README.es.md) · [Referencia de CLI](docs/getting-started/strix-cli.md) · [Matriz de soporte](docs/support-matrix.md)
+- [Primeros pasos](docs/getting-started/README.es.md) · [Referencia de CLI](docs/getting-started/strix-cli.md) · [Matriz de soporte](docs/support-matrix.md) · [Paquetes precompilados](docs/releasing/prebuilt-packages.md)
 - [Servicio HTTP](docs/serving.es.md) · [Estado del servicio](docs/operations/service-health.md) · [Comprobaciones de arranque](docs/operations/startup-preflight.md)
 - [Especificaciones de modelo](docs/model-specification.es.md) · [Reproducir mediciones](docs/reproduce.md) · [Catálogo de optimizaciones](docs/optimizations.md)
 

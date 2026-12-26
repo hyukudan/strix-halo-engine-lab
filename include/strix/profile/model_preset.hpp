@@ -28,6 +28,8 @@ struct ModelPreset {
     // and the pack id the engine's admission must return for it (both or neither).
     std::string model_file{};
     std::string model_pack{};
+    // root default_context: optional default serving context length when --ctx is omitted (nullopt when absent).
+    std::optional<std::uint64_t> default_context{};
 
     void append_options(std::vector<std::string>& args, std::string_view kv_option = "--kv") const;
 };
@@ -58,6 +60,9 @@ struct ModelLaunch {
 };
 [[nodiscard]] ModelLaunch load_model_launch(const std::filesystem::path& directory,
                                             std::string_view model, std::string_view verb);
+// Searches cwd (`.`), then the per-user config directory (%APPDATA%\strix, $XDG_CONFIG_HOME/strix, or
+// $HOME/.config/strix), then the system config directory (%ProgramData%\Strix on Windows).
+[[nodiscard]] ModelLaunch load_model_launch_defaults(std::string_view model, std::string_view verb);
 
 // Legacy resolvers run both in the shell and in standalone processes.
 // Keep this scope alive through validation and startup, including exec.

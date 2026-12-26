@@ -3,6 +3,7 @@
 ## Active
 
 - [Reproduce engine measurements](../reproduce.md) for model assets, build targets and benchmark commands.
+- [Web benchmark sidecar (`strix-bench-web`)](bench-web.md) for loopback HTTP/SSE runs, `/dashboard` Benchmark tab and pure-stdlib ABBA statistics.
 - [Benchmark kit and exactness checks](../benchmarking.md), [methodology](../methodology.md) and [campaign kit](../benchmark-campaigns.md).
 - [Best-on-record ledger and update procedure](../records/README.md) for comparable published regimes.
 

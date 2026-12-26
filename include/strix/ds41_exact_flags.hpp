@@ -46,6 +46,10 @@ inline bool idx_cand_filter_default() {
 inline bool idx_direct_default() {
     return strix::env_flag_default_on("STRIX_DS41_IDX_DIRECT");
 }
+// Opt-in EXACT schedule (unmeasured on device): the cache-aware index-score tile, see hip_ds41_attention.hpp.
+inline bool idx_scan_tile_default() {
+    return strix::envcfg::flag("STRIX_DS41_IDX_SCAN_TILE", false);
+}
 inline bool attn_seg_hpw_default() {
     return strix::env_flag_default_on("STRIX_DS41_ATTN_SEG_HPW");
 }

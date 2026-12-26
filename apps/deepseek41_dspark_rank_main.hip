@@ -29,10 +29,12 @@
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
+#include "strix/spec/hybrid_proposer.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_files.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "strix/deepseek41/dspark/hip_ds41_dspark.hpp"
 
+#include <optional>
 #include <hip/hip_runtime.h>
 #include "strix/levers.hpp"
 
@@ -63,6 +65,8 @@ void check(hipError_t e, const char* what) {
 }
 
 struct Args {
+    std::optional<bool> hybrid;
+    bool fast = false;
     std::string model, draft, prompt, transport = "emulate", mode = "spec", placement = "split", vocab = "full", bench_rows = "1,2,4,6,8";
     std::string reference, oracle_rows = "2,4,8";  // oracle: the greedy tokens, and the window sizes cycled
     std::string prompt_file, dump;                 // dump: prompts (one comma list per line) and output prefix
@@ -465,6 +469,12 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
                 S.packet += since(t0);
             };
             std::uint32_t decisions = 0;
+            std::optional<strix::spec::HybridArbiter> hybrid;
+            const bool use_hybrid = spec && !chaining && forced.empty() && a.hybrid.value_or(a.fast);
+            if (drafting && use_hybrid) {
+                hybrid.emplace().commit(prompt);
+                hybrid->commit(std::span(&t, 1));
+            }
             if (ctl) control(decisions++);  // V1 from the prompt before the first decision
             while (out.size() < a.generate) {
                 if (gated && !use_spec) {  // a single step; its row is staged for the drafter
@@ -477,6 +487,7 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
                     S.verify_by_rows[1].second += vs;
                     ++S.plain_steps;
                     out.push_back(t);
+                    if (hybrid) hybrid->commit(std::span(&t, 1));
                     const auto t1 = clock_type::now();
                     if (drafting) {
                         const auto caps = fwd.captured_streams();
@@ -507,7 +518,7 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
                 std::uint32_t k = 0;
                 std::vector<std::uint32_t> drafts;
                 ds::ChainDraft cw{};  // the window's drafts (block 1, then block 2 when chained)
-                bool chained = false;
+                bool chained = false, launched = false;
                 if (oracle) {  // the reference continuation, wrong from row `bad` on (none when bad == 0)
                     const std::uint32_t R = oracle_rows[S.windows % oracle_rows.size()];
                     k = R - 1U;
@@ -519,9 +530,19 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
                         drafts.push_back(v);
                     }
                 } else if (drafter) {
-                    d = drafter->draft(t, false);
-                    k = policy.choose(d);
+                    const auto limit = std::min(fwd.window_rows() - 1U, a.generate - static_cast<unsigned>(out.size()) - 1U);
+                    if (!hybrid || hybrid->begin(limit)) {
+                        launched = true;
+                        d = drafter->draft(t, false);
+                        k = policy.choose(d);
+                    }
                     cw = ds::chain_draft(d, nullptr);
+                    if (hybrid) {
+                        if (ctl) k = ctl->hybrid_depth(d, k);
+                        const auto copy = hybrid->finish(std::span(d.tokens).subspan(1, k));
+                        std::copy(copy.begin(), copy.end(), cw.tokens.begin() + 1);
+                        k = static_cast<unsigned>(copy.size());
+                    }
                     // block 2 (both ranks with split: the same decision from the replicated confidences and costs)
                     if (chaining && strix::spec::chain::draft_second_block(chain.policy, ds::block_survival(d.confidence), k, ds::block_size)) {
                         const auto d2 = drafter->draft_next_block(d.tokens[ds::block_size], chain.context);
@@ -537,7 +558,8 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
                 S.draft += draft_s;
                 if (!split && !oracle && !chaining) {
                     t0 = clock_type::now();
-                    std::uint32_t packet[8] = {k, d.tokens[1], d.tokens[2], d.tokens[3], d.tokens[4], d.tokens[5], 0U, 0U};
+                    std::uint32_t packet[8] = {k};
+                    std::copy_n(cw.tokens.begin() + 1, 7, packet + 1);
                     check(hipMemcpyAsync(scratch.packet, packet, 32U, hipMemcpyHostToDevice, st), "packet");
                     comm.exchange(st, scratch.packet, scratch.packet + 8, 32U,
                                   strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 1001U, S.windows});
@@ -545,9 +567,9 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
                         check(hipMemcpyAsync(packet, scratch.packet + 8, 32U, hipMemcpyDeviceToHost, st), "packet");
                         check(hipStreamSynchronize(st), "packet");
                         k = packet[0];
-                        for (std::uint32_t j = 0; j < ds::block_size; ++j) d.tokens[j + 1U] = packet[j + 1U];
+                        std::copy_n(packet + 1, ds::block_size, d.tokens.begin() + 1);
+                        std::copy_n(packet + 1, 7, cw.tokens.begin() + 1);
                     }
-                    cw = ds::chain_draft(d, nullptr);
                     S.packet += since(t0);
                 } else if (!split && !oracle) {  // chained: k and up to ten drafts (64 bytes)
                     t0 = clock_type::now();
@@ -567,7 +589,8 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
                     }
                     S.packet += since(t0);
                 }
-                if (!oracle && k > (chained ? chain.max_drafts : ds::block_size)) throw std::logic_error("DSpark window larger than its drafts");
+                const unsigned packet_cap = use_hybrid ? std::min(7U, fwd.window_rows() - 1U) : ds::block_size;
+                if (!oracle && k > (chained ? chain.max_drafts : packet_cap)) throw std::logic_error("DSpark window larger than its drafts");
                 if (!oracle) drafts.assign(cw.tokens.begin() + 1, cw.tokens.begin() + 1 + k);
                 k = std::min<std::uint32_t>(k, a.generate - static_cast<std::uint32_t>(out.size()) - 1U);  // no rows past the end
                 drafts.resize(k);
@@ -601,12 +624,17 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
                     }
                 }
                 // the window policy learns block 1 (depths 1..5) only
-                if (!oracle) policy.observe(d, std::min(k, ds::block_size), std::min(accepted, ds::block_size));
+                const auto depth = hybrid ? hybrid->neural_count() : ds::block_size;
+                if (!oracle && depth && (!use_hybrid || launched)) policy.observe(d, std::min(k, depth), std::min(accepted, depth));
                 for (std::uint32_t j = 0; j <= accepted; ++j) out.push_back(g[j]);
                 t = g[accepted];
                 // commit the accepted prefix and append its rows to the drafter
                 t0 = clock_type::now();
                 fwd.commit_window(accepted + 1U);
+                if (hybrid) {
+                    hybrid->observe(accepted);
+                    hybrid->commit(std::span(out).last(accepted + 1U));
+                }
                 if (drafting) {
                     const auto caps = fwd.captured_streams();
                     ds::enqueue_main_hidden(caps[0], caps[1], caps[2], accepted + 1U, scratch.main_hidden, st);
@@ -636,17 +664,17 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
                     }
                     if (rank == 0U && tabled) {
                         cost_sum[k + 1U] += vs, ++cost_n[k + 1U];
-                        draft_sum += draft_s, extra_sum += since(t0), ++draft_n;  // append (+ the control below, next time)
+                        if (launched) draft_sum += draft_s, extra_sum += since(t0), ++draft_n;  // append (+ the control below, next time)
                     }
                 } else if (gated && rank == 0U) {
                     if (tabled) {
-                        ema(draft_ema, draft_s);
+                        if (launched) ema(draft_ema, draft_s);
                         ema(verify_ema[k + 1U], vs);
                     }
                     ema(rate_spec, static_cast<double>(accepted + 1U) / since(t_window));
                     if (++since_switch >= 16U || (rate_plain != 0.0 && rate_plain > rate_spec)) { use_spec = false; since_switch = 0; }
                 } else if (policy.survival && rank == 0U && tabled) {
-                    ema(draft_ema, draft_s);
+                    if (launched) ema(draft_ema, draft_s);
                     ema(verify_ema[k + 1U], vs);
                 }
                 if (!oracle) control(decisions++);
@@ -761,6 +789,11 @@ void run_single(const Args& a) {
         drafter->add_vocabulary(first);
     }
     std::vector<std::uint32_t> out{t};
+    std::optional<strix::spec::HybridArbiter> hybrid;
+    if (spec && a.hybrid.value_or(a.fast)) {
+        hybrid.emplace().commit(prompt);
+        hybrid->commit(out);
+    }
     Stats S;
     const auto t_gen = clock_type::now();
     while (out.size() < a.generate) {
@@ -771,9 +804,15 @@ void run_single(const Args& a) {
             continue;
         }
         auto t0 = clock_type::now();
-        const auto d = drafter->draft(t, false);
+        auto k = std::min<std::uint32_t>(ds::block_size, a.generate - static_cast<std::uint32_t>(out.size()) - 1U);
+        const bool launch = !hybrid || hybrid->begin(k);
+        auto d = launch ? drafter->draft(t, false) : ds::Draft{};
+        if (hybrid) {
+            const auto copy = hybrid->finish(std::span(d.tokens).subspan(1, launch ? k : 0U));
+            std::copy(copy.begin(), copy.end(), d.tokens.begin() + 1);
+            k = static_cast<unsigned>(copy.size());
+        }
         S.draft += since(t0);
-        const std::uint32_t k = std::min<std::uint32_t>(ds::block_size, a.generate - static_cast<std::uint32_t>(out.size()) - 1U);
         t0 = clock_type::now();
         (void)fwd.step(t);
         std::uint32_t g = fwd.next_token();
@@ -801,6 +840,10 @@ void run_single(const Args& a) {
             if (j < accepted) ++S.hit[j];
         }
         out.push_back(g);
+        if (hybrid) {
+            hybrid->observe(accepted);
+            hybrid->commit(std::span(out).last(accepted + 1U));
+        }
         t = g;
         t0 = clock_type::now();
         flush();
@@ -843,6 +886,14 @@ int main(int argc, char** argv) try {
         if (s == "--rank") a.rank = static_cast<std::uint32_t>(std::stoul(next()));
         else if (s == "--transport") a.transport = next();
         else if (s == "--layers") a.layers = static_cast<std::uint32_t>(std::stoul(next()));
+        else if (s == "--hybrid-proposer") a.hybrid = true;
+        else if (s == "--no-hybrid-proposer") a.hybrid = false;
+        else if (s == "--profile") {
+            const auto profile = next();
+            if (profile != "fast" && profile != "exact" && profile != "turbo")
+                throw std::invalid_argument("expected exact, fast or turbo");
+            a.fast = profile != "exact";
+        }
         else if (s == "--prompt-ids") a.prompt = next();
         else if (s == "--generate") a.generate = static_cast<std::uint32_t>(std::stoul(next()));
         else if (s == "--max-positions") a.max_positions = static_cast<std::uint32_t>(std::stoul(next()));

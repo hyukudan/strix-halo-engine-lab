@@ -9,6 +9,8 @@
 // Api: static bool create(Event&); static void destroy(Event&); static bool record(Event&, Stream);
 //      static bool query(Event&) (true = complete); static bool elapsed(float& ms, Event& a, Event& b).
 
+#include "strix/env_flags.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -21,14 +23,7 @@
 namespace strix::ple_gap {
 
 inline const char* environment(const char* name) noexcept {
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable : 4996)  // getenv: read-only diagnostics switch
-#endif
-    return std::getenv(name);
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
+    return ::strix::envcfg::lookup_unrecorded(name);
 }
 
 [[nodiscard]] inline bool enabled_from(const char* gap, const char* stats) noexcept {

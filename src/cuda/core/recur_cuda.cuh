@@ -1,5 +1,6 @@
 #pragma once
 
+#include "chain/key.hpp"
 #include "ops/recur/recur_decode_step.hpp"
 #include "recur_plan.hpp"
 #include "strix/numeric/math_gfx1151.hpp"
@@ -48,17 +49,21 @@ cudaError_t enqueue_replay(const Plan&, const Weights&, StateView matrix, StateV
                            std::uint32_t accepted, cudaStream_t);
 
 // Decode launches require a compiled striped specialization for the supplied
-// shape. One row uses the supplied gfx1151 tables. Row buffers are disjoint except
-// for the documented QKV alias. State image selection and publication belong
-// to the caller. A8 is enabled by supplying both buffers.
+// shape. Math::gfx1151_v1 (default) uses the supplied gfx1151 tables for exact
+// cross-vendor bit identity; Math::native uses native CUDA SFU transcendentals
+// for FAST/TURBO without reading the AMD lookup tables. Row buffers are disjoint
+// except for the documented QKV alias. State image selection and publication
+// belong to the caller. A8 is enabled by supplying both buffers.
 cudaError_t enqueue_decode(GdnDecodeShape, const DecodeWeights&, DecodeRow, DecodeState,
-                           const numeric::gfx1151::Tables&, DecodeA8, cudaStream_t);
+                           const numeric::gfx1151::Tables&, DecodeA8, cudaStream_t,
+                           core::chain::Math = core::chain::Math::gfx1151_v1);
 
 // X3 verify or cohort step. Each valid row writes its own state images and
 // optional pre-convolution FP32 capture. The slot directory remains read-only.
 // The only allowed row-buffer alias is prepared == qkv with equal strides.
 cudaError_t enqueue_decode_step(GdnDecodeShape, unsigned width, const DecodeWeights&, const DecodeStep&,
-                                const numeric::gfx1151::Tables&, cudaStream_t);
+                                const numeric::gfx1151::Tables&, cudaStream_t,
+                                core::chain::Math = core::chain::Math::gfx1151_v1);
 
 // X3 replay policy for one contiguous chain. The final row leaves its images
 // in the selected spare. Rerun a shorter prefix from the same published inputs
@@ -67,6 +72,7 @@ cudaError_t enqueue_decode_step(GdnDecodeShape, unsigned width, const DecodeWeig
 // Invalid device bindings/rows mask the whole step. Row-buffer rules match
 // enqueue_decode_step. Keep QKV (or restore it from raw_capture) for replay.
 cudaError_t enqueue_decode_replay_step(GdnDecodeShape, unsigned width, const DecodeWeights&, const DecodeReplayStep&,
-                                       const numeric::gfx1151::Tables&, cudaStream_t);
+                                       const numeric::gfx1151::Tables&, cudaStream_t,
+                                       core::chain::Math = core::chain::Math::gfx1151_v1);
 
 }  // namespace strix::cuda::recur

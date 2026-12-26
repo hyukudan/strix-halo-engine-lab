@@ -13,7 +13,9 @@
 #include "strix/weight_pack.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
+#include <cstring>
 #include <filesystem>
 #include <iterator>
 #include <limits>
@@ -33,7 +35,7 @@ Digest256 matrix_digest(PackMatrixSource::Encoding encoding, const Digest256& co
     constexpr std::string_view tag = "strix-pack-source/v1";
     core::Sha256 hash;
     hash.update(tag.data(), tag.size());
-    constexpr char kinds[] = "-mfnxeqgb";
+    constexpr char kinds[] = "-mfnxeqgb" "i";
     const char kind = kinds[static_cast<std::size_t>(encoding)];
     hash.update(&kind, 1);
     append(hash, codes);
@@ -127,6 +129,72 @@ Status decode_exl3(const PackMatrixSource& source, std::vector<float>& out, Dige
                                     digest_bytes(std::as_bytes(std::span(suh_bytes))), std::as_bytes(std::span(svh_bytes)));
     return ok;
 }
+int4_g128::ScaleDtype parse_float_scale_dtype(std::string_view dtype) noexcept {
+    if (dtype == "F32") return int4_g128::ScaleDtype::f32;
+    if (dtype == "BF16") return int4_g128::ScaleDtype::bf16;
+    if (dtype == "F16") return int4_g128::ScaleDtype::f16;
+    return int4_g128::ScaleDtype::none;
+}
+
+int4_g128::ScaleDtype effective_fp8_scale_dtype(int4_g128::ScaleDtype dtype) noexcept {
+    // Legacy struct literals leave scale_dtype == none for F32 fp8_block sources.
+    return dtype == int4_g128::ScaleDtype::none ? int4_g128::ScaleDtype::f32 : dtype;
+}
+
+Status bind_int4_g128_2d(const PackCheckpoint& checkpoint, const RawTensor& tensor, PackMatrixSource& out) {
+    constexpr std::string_view suffix = ".weight_packed";
+    const auto base = std::string_view(tensor.name).substr(0, tensor.name.size() - suffix.size());
+    if (tensor.wire_dtype != "I32")
+        return {Error::unknown_format, tensor.name + ": expected I32 weight_packed"};
+    if (tensor.shape.rank != 2U || tensor.shape.dims[0] == 0U || tensor.shape.dims[1] == 0U)
+        return {Error::unsupported_shape, tensor.name + ": expected nonempty rank-2 weight_packed [rows, cols/8]"};
+    constexpr auto limit = std::numeric_limits<std::size_t>::max() / sizeof(float);
+    const auto rows = tensor.shape.dims[0];
+    const auto packed_cols = tensor.shape.dims[1];
+    if (packed_cols > limit / int4_g128::kPackFactor)
+        return {Error::unsupported_shape, tensor.name + ": matrix width overflow"};
+    const auto columns = packed_cols * int4_g128::kPackFactor;
+    if (rows > limit / columns || columns % int4_g128::kGroupSize != 0U)
+        return {Error::unsupported_shape, tensor.name + ": INT4 g128 requires columns divisible by 128"};
+    if (tensor.payload.range.bytes != rows * packed_cols * 4U)
+        return {Error::malformed, tensor.name + ": weight_packed payload disagrees with its shape"};
+    if (checkpoint.find(std::string(base) + ".weight_zero_point") != nullptr)
+        return {Error::unsupported_arithmetic, tensor.name + ": symmetric INT4 g128 forbids weight_zero_point"};
+    if (checkpoint.find(std::string(base) + ".weight_g_idx") != nullptr)
+        return {Error::unsupported_arithmetic, tensor.name + ": weight_g_idx (actorder) is unsupported"};
+
+    const auto* direct_scale = checkpoint.find(std::string(base) + ".weight_scale");
+    const auto* inv_scale = checkpoint.find(std::string(base) + ".weight_scale_inv");
+    if (direct_scale && inv_scale)
+        return {Error::malformed, tensor.name + ": ambiguous INT4 scale (both weight_scale and weight_scale_inv present)"};
+    const auto* scale = direct_scale ? direct_scale : inv_scale;
+    const auto scale_dtype = scale ? parse_float_scale_dtype(scale->wire_dtype) : int4_g128::ScaleDtype::none;
+    const auto scale_elem = int4_g128::scale_dtype_bytes(scale_dtype);
+    const auto groups = columns / int4_g128::kGroupSize;
+    if (!scale || scale_elem == 0U || scale->shape.rank != 2U || scale->shape.dims[0] != rows ||
+        scale->shape.dims[1] != groups || scale->payload.range.bytes != rows * groups * scale_elem)
+        return {Error::malformed, tensor.name + ": missing or incompatible INT4 g128 weight_scale [rows, cols/128]"};
+    if (const auto* shape = checkpoint.find(std::string(base) + ".weight_shape"); shape != nullptr) {
+        if (shape->wire_dtype != "I64" || shape->shape.rank != 1U || shape->shape.dims[0] != 2U ||
+            shape->payload.range.bytes != 16U)
+            return {Error::malformed, tensor.name + ": malformed I64[2] weight_shape"};
+        if (shape->payload.source) {
+            std::array<Byte, 16> raw{};
+            if (const auto s = read_slice(shape->payload, raw); !s) return s;
+            std::int64_t dims[2]{};
+            std::memcpy(dims, raw.data(), sizeof(dims));
+            if (dims[0] < 0 || dims[1] < 0 || static_cast<std::uint64_t>(dims[0]) != rows ||
+                static_cast<std::uint64_t>(dims[1]) != columns)
+                return {Error::malformed, tensor.name + ": weight_shape disagrees with weight_packed shape"};
+        }
+    }
+    PackMatrixSource result{PackMatrixSource::Encoding::int4_g128, static_cast<std::size_t>(rows),
+                            static_cast<std::size_t>(columns), tensor.payload, scale->payload};
+    result.scale_dtype = scale_dtype;
+    out = std::move(result);
+    return ok;
+}
+
 }  // namespace
 
 Status PackCheckpoint::open(const std::string& path, PackCheckpoint& out) {
@@ -260,6 +328,8 @@ Status PackCheckpoint::digest(Digest256& out, unsigned threads) const {
 
 Status PackMatrixSource::bind(const PackCheckpoint& checkpoint, const RawTensor& tensor, PackMatrixSource& out) {
     if (tensor.name.ends_with(".trellis")) return bind_exl3(checkpoint, tensor, out);
+    if (tensor.name.ends_with(".weight_packed") && tensor.wire_dtype == "I32")
+        return bind_int4_g128_2d(checkpoint, tensor, out);
     auto logical_rows = tensor.shape.dims[0], logical_columns = tensor.shape.dims[1];
     const bool mxfp4 = tensor.wire_dtype == "I8";
     const bool fp8 = tensor.wire_dtype == "F8_E4M3" || tensor.wire_dtype == "F8_E4M3FN";
@@ -289,29 +359,40 @@ Status PackMatrixSource::bind(const PackCheckpoint& checkpoint, const RawTensor&
     if (mxfp4 || fp8) {
         using Block = BlockScaledE4M3<128, 128, float>;
         using Block32 = BlockScaledE4M3<32, 32, std::uint8_t>;
-        // The scale plane is "<name>_scale_inv", or the sibling "<module>.scale" of a "<module>.weight" (the released
-        // DeepSeek-V4.1-Flash layout: FP4 experts with one E8M0 per 32 columns of a row, FP8 linears with one E8M0
-        // per 32 x 32 block). Both multiply the codes.
+        // FP8 128x128 scale planes may be named "<name>_scale" (compressed-tensors: *.weight_scale, BF16/F16/F32) or
+        // "<name>_scale_inv" (finegrained FP8: *.weight_scale_inv, F32/BF16/F16). Reject simultaneous presence of both
+        // as ambiguous. DeepSeek-V4.1-Flash uses sibling "<module>.scale" (F8_E8M0, 32x32 FP8 or g32 MXFP4).
+        // All three naming conventions store a dequant multiplier: w = code * scale.
         constexpr std::string_view weight = ".weight";
-        const auto* scale = checkpoint.find(tensor.name + "_scale_inv");
+        const auto* scale_inv = checkpoint.find(tensor.name + "_scale_inv");
+        const auto* scale_direct = fp8 ? checkpoint.find(tensor.name + "_scale") : nullptr;
+        if (scale_inv && scale_direct)
+            return {Error::malformed, tensor.name + ": ambiguous FP8 scale (both _scale and _scale_inv present)"};
+        const auto* scale = scale_direct ? scale_direct : scale_inv;
         if (!scale && tensor.name.ends_with(weight))
             scale = checkpoint.find(tensor.name.substr(0, tensor.name.size() - weight.size()) + ".scale");
         const bool e8m0_blocks = fp8 && scale && scale->wire_dtype == "F8_E8M0";
         const auto scale_rows = mxfp4 ? logical_rows : e8m0_blocks ? Block32::scale_rows(result.rows) : Block::scale_rows(result.rows);
         const auto scale_columns = mxfp4 ? logical_columns / 32U
                                  : e8m0_blocks ? Block32::scale_columns(result.columns) : Block::scale_columns(result.columns);
-        if (!scale || scale->shape.rank != 2 || scale->wire_dtype != (mxfp4 || e8m0_blocks ? "F8_E8M0" : "F32") ||
+        const auto fp8_scale_dtype = (!mxfp4 && !e8m0_blocks && scale) ? parse_float_scale_dtype(scale->wire_dtype)
+                                                                       : int4_g128::ScaleDtype::none;
+        const std::uint64_t scale_elem_bytes =
+            (mxfp4 || e8m0_blocks) ? 1U : static_cast<std::uint64_t>(int4_g128::scale_dtype_bytes(fp8_scale_dtype));
+        const bool scale_dtype_ok = (mxfp4 || e8m0_blocks) ? (scale && scale->wire_dtype == "F8_E8M0")
+                                                           : (scale_elem_bytes != 0U);
+        if (!scale || scale->shape.rank != 2 || !scale_dtype_ok ||
             scale->shape.dims[0] != scale_rows || scale->shape.dims[1] != scale_columns ||
-            scale->payload.range.bytes != scale_rows * scale_columns * (mxfp4 || e8m0_blocks ? 1U : 4U) ||
+            scale->payload.range.bytes != scale_rows * scale_columns * scale_elem_bytes ||
             (mxfp4 && logical_columns % 32U != 0U))
-            return {Error::malformed, tensor.name + ": incompatible or missing scale tensor (_scale_inv or .scale)"};
+            return {Error::malformed, tensor.name + ": incompatible or missing scale tensor (_scale, _scale_inv, or .scale)"};
         if (tensor.payload.range.bytes != (mxfp4 ? logical_rows * (logical_columns / 2U) : logical_rows * logical_columns))
             return {Error::malformed, tensor.name + ": code payload disagrees with its shape"};
         result.encoding = mxfp4 ? Encoding::mxfp4 : e8m0_blocks ? Encoding::fp8_block32 : Encoding::fp8_block;
         result.scales = scale->payload;
-    } else if (tensor.wire_dtype != "BF16" && !(tensor.wire_dtype.empty() && tensor.wire_type == kGgmlBf16)) {
-        // GGUF BF16 (index_gguf leaves wire_dtype empty) is the same little-endian payload as a safetensors BF16 matrix.
-        return {Error::unknown_format, tensor.name + ": expected BF16, MXFP4, block E4M3 or GGUF Q8_0 / BF16"};
+        result.scale_dtype = (result.encoding == Encoding::fp8_block) ? fp8_scale_dtype : int4_g128::ScaleDtype::none;
+    } else if (tensor.wire_dtype != "BF16") {
+        return {Error::unknown_format, tensor.name + ": expected BF16, MXFP4, block E4M3, INT4 g128, or GGUF Q8_0 / BF16"};
     }
     out = std::move(result);
     return ok;
@@ -364,6 +445,74 @@ Status pack_expert(const microscaled::ExpertSlabView& bank, std::size_t expert, 
     return ok;
 }
 
+Status bind_int4_g128_bank(const PackCheckpoint& checkpoint, const RawTensor& tensor, Int4G128BankView& out) {
+    out = {};
+    constexpr std::string_view suffix = "_packed";
+    if (tensor.wire_dtype != "I32" || tensor.shape.rank != 3U || !tensor.name.ends_with(suffix))
+        return {Error::unknown_format, tensor.name + ": expected rank-3 I32 *_packed INT4 g128 expert bank"};
+    const auto base = std::string_view(tensor.name).substr(0, tensor.name.size() - suffix.size());
+    if (checkpoint.find(std::string(base) + "_zero_point") != nullptr)
+        return {Error::unsupported_arithmetic, tensor.name + ": symmetric INT4 g128 bank forbids _zero_point"};
+    if (checkpoint.find(std::string(base) + "_g_idx") != nullptr)
+        return {Error::unsupported_arithmetic, tensor.name + ": _g_idx (actorder) is unsupported"};
+    const auto [experts, rows, packed_cols, unused] = tensor.shape.dims;
+    (void)unused;
+    constexpr auto limit = std::numeric_limits<std::size_t>::max() / sizeof(float);
+    if (experts == 0U || rows == 0U || packed_cols == 0U || packed_cols > limit / int4_g128::kPackFactor)
+        return {Error::unsupported_shape, tensor.name + ": invalid INT4 g128 expert bank dimensions"};
+    const auto columns = packed_cols * int4_g128::kPackFactor;
+    if (rows > limit / columns || columns % int4_g128::kGroupSize != 0U)
+        return {Error::unsupported_shape, tensor.name + ": INT4 g128 bank columns must be a multiple of 128"};
+    const auto code_bytes_per_expert = rows * packed_cols * 4U;
+    if (experts > std::numeric_limits<std::uint64_t>::max() / code_bytes_per_expert ||
+        tensor.payload.range.bytes != experts * code_bytes_per_expert)
+        return {Error::malformed, tensor.name + ": INT4 g128 bank code payload disagrees with its shape"};
+
+    const auto* direct_scale = checkpoint.find(std::string(base) + "_scale");
+    const auto* inv_scale = checkpoint.find(std::string(base) + "_scale_inv");
+    if (direct_scale && inv_scale)
+        return {Error::malformed, tensor.name + ": ambiguous INT4 bank scale (both _scale and _scale_inv present)"};
+    const auto* scale = direct_scale ? direct_scale : inv_scale;
+    const auto scale_dtype = scale ? parse_float_scale_dtype(scale->wire_dtype) : int4_g128::ScaleDtype::none;
+    const auto scale_elem = int4_g128::scale_dtype_bytes(scale_dtype);
+    const auto groups = columns / int4_g128::kGroupSize;
+    if (!scale || scale_elem == 0U || scale->shape.rank != 3U ||
+        scale->shape.dims != std::array<std::uint64_t, 4>{experts, rows, groups, 0U} ||
+        scale->payload.range.bytes != experts * rows * groups * scale_elem)
+        return {Error::malformed, tensor.name + ": incompatible or missing INT4 g128 bank _scale plane"};
+    out = {static_cast<std::size_t>(experts), static_cast<std::size_t>(rows), static_cast<std::size_t>(columns),
+           tensor.payload, scale->payload, scale_dtype};
+    return ok;
+}
+
+Status pack_int4_g128_expert_rows(const Int4G128BankView& bank, std::size_t expert, std::size_t first_row,
+                                  std::size_t row_count, PackMatrixSource& out) {
+    const auto scale_elem = int4_g128::scale_dtype_bytes(bank.scale_dtype);
+    if (bank.experts == 0U || bank.rows == 0U || bank.columns == 0U ||
+        bank.columns % int4_g128::kGroupSize != 0U || scale_elem == 0U ||
+        expert >= bank.experts || row_count == 0U || first_row > bank.rows || row_count > bank.rows - first_row)
+        return {Error::unsupported_shape, "invalid INT4 g128 expert slice or row window"};
+    const std::uint64_t code_row_bytes = (bank.columns / int4_g128::kPackFactor) * 4U;
+    const std::uint64_t scale_row_bytes = (bank.columns / int4_g128::kGroupSize) * scale_elem;
+    const std::uint64_t code_expert_bytes = std::uint64_t{bank.rows} * code_row_bytes;
+    const std::uint64_t scale_expert_bytes = std::uint64_t{bank.rows} * scale_row_bytes;
+    Slice c_sub{}, s_sub{};
+    if (const auto s = subslice(bank.codes, {expert * code_expert_bytes + first_row * code_row_bytes,
+                                             row_count * code_row_bytes}, c_sub); !s)
+        return s;
+    if (const auto s = subslice(bank.scales, {expert * scale_expert_bytes + first_row * scale_row_bytes,
+                                              row_count * scale_row_bytes}, s_sub); !s)
+        return s;
+    PackMatrixSource result{PackMatrixSource::Encoding::int4_g128, row_count, bank.columns, c_sub, s_sub};
+    result.scale_dtype = bank.scale_dtype;
+    out = std::move(result);
+    return ok;
+}
+
+Status pack_int4_g128_expert(const Int4G128BankView& bank, std::size_t expert, PackMatrixSource& out) {
+    return pack_int4_g128_expert_rows(bank, expert, 0U, bank.rows, out);
+}
+
 std::string packed_expert_name(std::string_view bank, std::size_t expert) {
     return std::string(bank) + "#" + std::to_string(expert);
 }
@@ -396,7 +545,14 @@ Status resolve_pack_matrix(const PackCheckpoint& checkpoint, std::string_view na
         const auto first = name.data() + hash + 1U, last = name.data() + name.size();
         const auto [end, error] = std::from_chars(first, last, expert);
         if (error == std::errc{} && end == last && (*first != '0' || last - first == 1))
-            if (const auto* bank = checkpoint.find(name.substr(0, hash))) return pack_gguf_expert(*bank, expert, out);
+            if (const auto* bank = checkpoint.find(name.substr(0, hash))) {
+                if (bank->wire_dtype == "I32" && bank->shape.rank == 3U && bank->name.ends_with("_packed")) {
+                    Int4G128BankView view;
+                    if (const auto s = bind_int4_g128_bank(checkpoint, *bank, view); !s) return s;
+                    return pack_int4_g128_expert(view, expert, out);
+                }
+                return pack_gguf_expert(*bank, expert, out);
+            }
     }
     return {Error::unsupported_shape, "checkpoint lacks " + std::string(name)};
 }
@@ -429,7 +585,13 @@ Status PackMatrixSource::digest(Digest256& out) const {
         if (const auto s = read_slice(denominator, divisor); !s) return s;
         out = windowed_digest(*this, matrix_digest(encoding, raw, scale, max, divisor));
     } else if (encoding == Encoding::mxfp8) out = windowed_digest(*this, matrix_digest(encoding, raw, scale));
-    else out = matrix_digest(encoding, raw, scale);
+    else if (encoding == Encoding::fp8_block && effective_fp8_scale_dtype(scale_dtype) != int4_g128::ScaleDtype::f32) {
+        const std::array<Byte, 1> dtype_tag{static_cast<Byte>(scale_dtype)};
+        out = matrix_digest(encoding, raw, scale, dtype_tag);
+    } else if (encoding == Encoding::int4_g128) {
+        const std::array<Byte, 1> dtype_tag{static_cast<Byte>(scale_dtype)};
+        out = matrix_digest(encoding, raw, scale, dtype_tag);
+    } else out = matrix_digest(encoding, raw, scale);
     return ok;
 }
 
@@ -476,14 +638,20 @@ Status PackMatrixSource::decode(std::vector<float>& out, Digest256* digest_out) 
     }
     using Block = BlockScaledE4M3<128, 128, float>;
     using Block32 = BlockScaledE4M3<32, 32, std::uint8_t>;
+    const auto fp8_s_dtype = effective_fp8_scale_dtype(scale_dtype);
+    const std::size_t fp8_s_elem = int4_g128::scale_dtype_bytes(fp8_s_dtype);
+    const std::size_t int4_s_elem = int4_g128::scale_dtype_bytes(scale_dtype);
     if ((encoding == Encoding::bf16 && (codes.range.bytes != 2U * count || scales.range.bytes)) ||
         (encoding == Encoding::q8_0 && (columns % 32U || codes.range.bytes != count / 32U * 34U || scales.range.bytes)) ||
         (encoding == Encoding::mxfp4 && (columns % 32U || codes.range.bytes != count / 2U ||
                                          scales.range.bytes != count / 32U)) ||
-        (encoding == Encoding::fp8_block && (codes.range.bytes != count ||
-                 scales.range.bytes != 4U * Block::scale_rows(rows) * Block::scale_columns(columns))) ||
+        (encoding == Encoding::fp8_block && (codes.range.bytes != count || fp8_s_elem == 0U ||
+                 scales.range.bytes != fp8_s_elem * Block::scale_rows(rows) * Block::scale_columns(columns))) ||
         (encoding == Encoding::fp8_block32 && (codes.range.bytes != count ||
                  scales.range.bytes != Block32::scale_rows(rows) * Block32::scale_columns(columns))) ||
+        (encoding == Encoding::int4_g128 && (columns % int4_g128::kGroupSize != 0U || int4_s_elem == 0U ||
+                 codes.range.bytes != rows * (columns / int4_g128::kPackFactor) * 4U ||
+                 scales.range.bytes != rows * (columns / int4_g128::kGroupSize) * int4_s_elem)) ||
         (encoding == Encoding::nvfp4 && (columns % microscaled::kNvfp4BlockColumns || codes.range.bytes != stored / 2U ||
                                          scales.range.bytes != stored / microscaled::kNvfp4BlockColumns)) ||
         (encoding == Encoding::mxfp8 && (columns % microscaled::kMxfp8BlockColumns || codes.range.bytes != stored ||
@@ -549,13 +717,49 @@ Status PackMatrixSource::decode(std::vector<float>& out, Digest256* digest_out) 
         const Block32 fp8(raw, scale, rows, columns);
         for (std::size_t row = 0; row < rows; ++row)
             fp8.decode_row(row, std::span(matrix).subspan(row * columns, columns));
+    } else if (encoding == Encoding::int4_g128) {
+        const std::size_t code_row_bytes = (columns / int4_g128::kPackFactor) * 4U;
+        const std::size_t scale_row_bytes = (columns / int4_g128::kGroupSize) * int4_s_elem;
+        for (std::size_t row = 0; row < rows; ++row) {
+            if (!int4_g128::unpack_wire_row(
+                    std::span(raw).subspan(row * code_row_bytes, code_row_bytes),
+                    std::span(scale).subspan(row * scale_row_bytes, scale_row_bytes),
+                    scale_dtype, columns, std::span(matrix).subspan(row * columns, columns))) {
+                return {Error::malformed, "INT4 g128 scale must be finite"};
+            }
+        }
+        if (digest_out) {
+            const std::array<Byte, 1> dtype_tag{static_cast<Byte>(scale_dtype)};
+            *digest_out = matrix_digest(encoding, digest_bytes(std::as_bytes(std::span(raw))),
+                                        digest_bytes(std::as_bytes(std::span(scale))), dtype_tag);
+        }
+        out = std::move(matrix);
+        return ok;
     } else {
-        std::vector<float> scales_f32(scale.size() / 4U);
-        for (std::size_t i = 0; i < scales_f32.size(); ++i)
-            scales_f32[i] = decode_f32_le(reinterpret_cast<const Byte*>(scale.data()) + i * 4U);
+        for (const auto code : raw)
+            if (scalar_float::e4m3_is_nan(code)) return {Error::malformed, "FP8 block code must be finite E4M3"};
+        const std::size_t scale_count = scale.size() / fp8_s_elem;
+        std::vector<float> scales_f32(scale_count);
+        for (std::size_t i = 0; i < scale_count; ++i) {
+            const float sv = int4_g128::decode_scale(scale.data() + i * fp8_s_elem, fp8_s_dtype);
+            if (!int4_g128::is_finite_f32(sv)) return {Error::malformed, "FP8 block scale must be finite"};
+            scales_f32[i] = sv;
+        }
         const Block fp8(raw, scales_f32, rows, columns);
         for (std::size_t row = 0; row < rows; ++row)
             fp8.decode_row(row, std::span(matrix).subspan(row * columns, columns));
+        if (digest_out) {
+            if (fp8_s_dtype != int4_g128::ScaleDtype::f32) {
+                const std::array<Byte, 1> dtype_tag{static_cast<Byte>(fp8_s_dtype)};
+                *digest_out = matrix_digest(encoding, digest_bytes(std::as_bytes(std::span(raw))),
+                                            digest_bytes(std::as_bytes(std::span(scale))), dtype_tag);
+            } else {
+                *digest_out = matrix_digest(encoding, digest_bytes(std::as_bytes(std::span(raw))),
+                                            digest_bytes(std::as_bytes(std::span(scale))));
+            }
+        }
+        out = std::move(matrix);
+        return ok;
     }
     if (digest_out)
         *digest_out = matrix_digest(encoding, digest_bytes(std::as_bytes(std::span(raw))),

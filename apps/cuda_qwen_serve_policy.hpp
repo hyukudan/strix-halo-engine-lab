@@ -19,9 +19,9 @@ namespace cuda_qwen_serve {
 // reads the final logits row back (4 x vocab bytes) until the shared CUDA device sampler binds here.
 inline std::optional<strix::TokenSampler> make_job_sampler(const strix::serve::GenerationJob& job,
     const strix::TokenSamplerOptions& options = {}) {
-    const auto shared = strix::serve::make_job_sampler(job.sampling, options);
+    auto shared = strix::serve::make_job_sampler(job.sampling, options);
     if (!shared) return std::nullopt;
-    return std::optional<strix::TokenSampler>(std::in_place, shared->policy(), shared->options());
+    return std::optional<strix::TokenSampler>(std::move(*shared));
 }
 
 inline std::uint32_t decide_on_host(strix::TokenSampler& sampler, std::span<const float> final_logits,
@@ -65,6 +65,47 @@ inline std::string describe(const SessionPolicy& p) {
     return p.per_request ? "per request (prompt + max_tokens + " + std::to_string(kSessionSlack) + ", granule " + std::to_string(p.granule) +
                                ", cap " + std::to_string(p.max_positions) + ")"
                          : "fixed at max_positions " + std::to_string(p.max_positions);
+}
+
+// ContextDraft (prompt/N-gram lookup) stays alive for greedy speculation independent of whether an
+// MTP sidecar is attached (--dflash or --no-mtp still benefits from prompt/N-gram copy).
+[[nodiscard]] inline constexpr bool should_build_context_draft(
+    bool sampled, bool speculation_enabled, bool context_mode_active) noexcept {
+    return !sampled && speculation_enabled && context_mode_active;
+}
+
+// Keep auto_mtp enabled under --dflash when the user neither passed --no-mtp nor --mtp-depth 0,
+// so C >= 2 cohort steps retain MTP fallback alongside lookup.
+[[nodiscard]] inline constexpr bool should_enable_auto_mtp(
+    bool explicit_no_mtp, std::uint32_t mtp_depth) noexcept {
+    return !explicit_no_mtp && mtp_depth != 0U;
+}
+
+// Single-owner DFlash-2 decode can safely run while another slot's prefill chunk is in flight on
+// the overlap stream, as long as the inflight slot is not the DFlash owner itself.
+[[nodiscard]] inline constexpr bool can_step_dflash_lone(
+    bool has_dflash, std::size_t live_decode_count, bool lone_is_dflash_owner,
+    bool sampled, bool inflight_is_dflash_owner) noexcept {
+    return has_dflash && live_decode_count == 1U && lone_is_dflash_owner &&
+           !sampled && !inflight_is_dflash_owner;
+}
+
+// Effective DFlash block width on CUDA: explicit --dflash-block wins; with the logistic width
+// planner / cut active, run up to B8 (capped by native_block and window_capacity) so confident
+// bursts get full width while low-certainty prose trims dynamically; without width_cut, fall back
+// to the model's static CUDA default (e.g. 6).
+[[nodiscard]] inline constexpr std::uint32_t default_dflash_block_rows(
+    std::uint32_t native_block, std::uint32_t window_capacity, std::uint32_t model_default_cuda,
+    bool width_cut_enabled, std::uint32_t explicit_block = 0U) noexcept {
+    const std::uint32_t cap = native_block < window_capacity ? native_block : window_capacity;
+    if (explicit_block != 0U) return explicit_block < cap ? explicit_block : cap;
+    if (width_cut_enabled) {
+        const std::uint32_t b8 = cap < 8U ? cap : 8U;
+        return b8;
+    }
+    if (native_block >= 8U && model_default_cuda >= 2U)
+        return model_default_cuda < cap ? model_default_cuda : cap;
+    return cap;
 }
 
 }  // namespace cuda_qwen_serve

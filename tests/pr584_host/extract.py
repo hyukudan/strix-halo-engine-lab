@@ -14,9 +14,11 @@ source = read("src/hip_deepseek41_prefill.hip")
 
 
 
-def function(marker):
+def function(marker, body_marker="{"):
     start = source.index(marker)
-    brace = source.index("{", start)
+    brace = source.index(body_marker, start)
+    if body_marker != "{":
+        brace = source.index("{", brace)
     depth = 1
     end = brace + 1
     while depth:
@@ -145,7 +147,7 @@ source = read("src/hip_deepseek41_prefill_w4a4.inc")
 
 source = read("apps/deepseek41_serve_main.cpp")
 (out / "cohort_continue.inc").write_text(function("struct PrefillOutcome {") + ";\n" +
-                                         function("PrefillOutcome continue_slot("))
+                                         function("PrefillOutcome continue_slot(", ") {"))
 source = source[source.index("struct CohortEngineOps {"):]
 (out / "cohort_checkpoint.inc").write_text(function("struct Checkpoint {") + ";\n" +
                                            function("strix::session::RankState capture(") + "\n" +

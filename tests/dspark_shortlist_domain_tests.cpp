@@ -1,7 +1,9 @@
 // DSpark shortlist draft domain (strix/spec/dspark/shortlist_domain.hpp) and its DeepSeek V4.1 binding
 // (strix/deepseek41/dspark/ds41_dspark_shortlist.hpp; DeviceDrafter STRIX_DS41_DSPARK_SHORTLIST):
 //   - switch off (unset / 0): no shortlist, the incumbent domain; invalid values refused; defaults = the model data;
-//   - admission matrix (explicit vocabulary, several contexts, split head keep the incumbent domain);
+//   - admission matrix (explicit vocabulary, several contexts, split head keep the incumbent domain; the split head
+//     keeps the shortlist only with an explicit 1 and replicated histories; the set_rank admission words agree only
+//     when both ranks opted in alike with the same geometry, and a one-sided opt-in throws on both ranks);
 //   - the domain: static + control at install, prompt ids observed without misses, committed ids scored then observed,
 //     edits that a packed device image (append at the end / rewrite in place, as DeviceDrafter::apply_edits) follows
 //     exactly, bounded slots with second-chance rewrites, the full head after a miss and on a miss window;
@@ -43,9 +45,10 @@ bool throws(F&& f) {
 
 void test_settings() {
     const auto off = ds::settings(nullptr, nullptr, nullptr);
-    EXPECT(off.requested, "unset: on (the default)");
-    EXPECT(!ds::settings("0", nullptr, nullptr).requested && ds::settings("", nullptr, nullptr).requested, "0: off; empty: the default");
-    EXPECT(ds::settings("1", nullptr, nullptr).requested, "1: on");
+    EXPECT(!off.requested, "unset: off (the default)");
+    EXPECT(!ds::settings("0", nullptr, nullptr).requested && !ds::settings("", nullptr, nullptr).requested,
+           "0: off; empty: the default (off)");
+    EXPECT(ds::settings("1", nullptr, nullptr).requested, "1: opt-in on");
     const auto& g = off.config.geometry;
     EXPECT(g.vocab == 129280U && g.static_rows == ds::policy::static_rows && g.dynamic_rows == ds::policy::dynamic_rows &&
                g.control_ranges == 1U && g.control[0].begin == ds::policy::control_begin &&
@@ -53,8 +56,8 @@ void test_settings() {
            "defaults are the model data");
     EXPECT(off.config.pressure.window == ds::policy::miss_window &&
                off.config.pressure.window_miss_trigger == ds::policy::miss_trigger, "miss window");
-    EXPECT(ds::policy::default_on && off.requested == ds::policy::default_on,
-           "the model data is the single source of truth for the default");
+    EXPECT(!ds::policy::default_on && off.requested == ds::policy::default_on,
+           "the model data is the single source of truth for the default (off)");
     const auto custom = ds::settings("1", "16384", "4096");
     EXPECT(custom.config.geometry.static_rows == 16384U && custom.config.geometry.dynamic_rows == 4096U, "overrides");
     for (const char* bad : {"2", "yes", "on"}) EXPECT(throws([&] { (void)ds::settings(bad, nullptr, nullptr); }), "switch '%s'", bad);
@@ -82,6 +85,53 @@ void test_admission() {
         const auto a = ds::admit(c.requested, c.full, c.sequences, c.world);
         EXPECT(a.on == c.on && std::strcmp(a.reason, c.reason) == 0, "admit -> %d %s", a.on, a.reason);
     }
+    // Two ranks: only an explicit 1 with replicated histories keeps the domain on the split head; one rank ignores both.
+    const auto unset = ds::settings(nullptr, nullptr, nullptr), empty = ds::settings("", nullptr, nullptr);
+    const auto one = ds::settings("1", nullptr, nullptr), zero = ds::settings("0", nullptr, nullptr);
+    EXPECT(!unset.explicit_on && !empty.explicit_on && one.explicit_on && !zero.explicit_on, "explicit_on");
+    EXPECT(!ds::split_admitted(unset, true) && !ds::split_admitted(empty, true), "unset: the default 2-rank full head");
+    EXPECT(!ds::split_admitted(one, false), "explicit 1 without replicated histories: refused");
+    EXPECT(!ds::split_admitted(zero, true), "0: off");
+    EXPECT(ds::split_admitted(one, true), "explicit 1 + replicated histories: admitted");
+    struct Split {
+        const ds::Settings* s;
+        bool replicated, full;
+        std::uint32_t sequences, world;
+        bool on;
+        const char* reason;
+    };
+    const Split splits[] = {
+        {&unset, true, true, 1U, 2U, false, "off"},         {&unset, false, true, 4U, 2U, false, "off"},
+        {&one, false, true, 1U, 2U, false, "split-head"},   {&one, true, true, 1U, 2U, true, "shortlist-split"},
+        {&one, true, true, 8U, 2U, true, "shortlist-split"}, {&one, true, false, 1U, 2U, false, "explicit-vocabulary"},
+        {&zero, true, true, 1U, 2U, false, "off"},          {&one, true, true, 1U, 1U, true, "shortlist"},
+        {&unset, false, true, 1U, 1U, false, "off"},        {&one, true, true, 1U, 3U, false, "world"},
+    };
+    for (const auto& c : splits) {
+        const auto a = ds::admit(c.s->requested, c.full, c.sequences, c.world, ds::split_admitted(*c.s, c.replicated));
+        EXPECT(a.on == c.on && std::strcmp(a.reason, c.reason) == 0, "split admit -> %d %s (want %d %s)", a.on, a.reason, c.on,
+               c.reason);
+    }
+    // set_rank's admission words: both ranks hold both words, so each verdict (or refusal) is the same on both ranks.
+    const auto throws = [](const ds::SplitWord& a, const ds::SplitWord& b) {
+        try {
+            (void)ds::split_agreed(a, b);
+        } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    const auto w_one = ds::split_admission_word(one, true), w_unset = ds::split_admission_word(unset, true);
+    const auto w_zero = ds::split_admission_word(zero, true), w_norep = ds::split_admission_word(one, false);
+    const auto w_rows = ds::split_admission_word(ds::settings("1", "1000", nullptr), true);
+    const auto w_slots = ds::split_admission_word(ds::settings("1", nullptr, "64"), true);
+    EXPECT(w_one[0] == ds::kSplitWordTag && w_one[1] == 1U && w_unset[1] == 0U && w_norep[1] == 0U, "admission word flag");
+    EXPECT(w_unset == w_zero && w_unset == w_norep, "not admitted: one word whatever the geometry");
+    EXPECT(ds::split_agreed(w_one, w_one) && !ds::split_agreed(w_unset, w_unset) && !ds::split_agreed(w_zero, w_unset),
+           "equal words: both ranks keep (or both drop) the split shortlist");
+    EXPECT(throws(w_one, w_unset) && throws(w_unset, w_one), "one-sided opt-in throws on both ranks");
+    EXPECT(throws(w_one, w_zero) && throws(w_zero, w_one), "1 against 0 throws on both ranks");
+    EXPECT(throws(w_one, w_rows) && throws(w_rows, w_one), "different static rows throw on both ranks");
+    EXPECT(throws(w_one, w_slots) && throws(w_slots, w_one), "different dynamic slots throw on both ranks");
+    EXPECT(throws(w_one, ds::SplitWord{}) && throws(ds::SplitWord{}, w_one), "a peer without the word throws");
 }
 
 // The packed device image as DeviceDrafter::apply_edits keeps it.

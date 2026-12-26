@@ -24,6 +24,7 @@
 // with ReplicaOptions{local_ops = true (commit and release touch only rank-local state: positions and slot room)}.
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/prefill_group.hpp"
@@ -31,6 +32,8 @@
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/spec/block/block_parallel.hpp"
+#include "strix/spec/cost/acceptance_calibration.hpp"
+#include "strix/deepseek41/dspark/ds41_sampled.hpp"
 #include "strix/spec/lane/lane_speculation.hpp"
 #include "strix/spec/verify/pair_round.hpp"
 
@@ -93,6 +96,7 @@ struct CohortDecoderConfig {
     std::uint32_t native_fixed_rows = 0;
     bool native_calibration = true;
     spec::ExpertWindow expert_window{};
+    std::function<spec::ExpertWindow()> native_price{};
     // Batched device sampling (samples_in_round / sample_slot_window below). Both ranks set it alike: the pair makes
     // the same collective calls. Off = one call per sampled row.
     bool sample_batch = false;
@@ -413,31 +417,33 @@ public:
                     }
                 }
             };
-            if (lanes.size() > batch) throw std::logic_error("DeepSeek cohort decoder: too many draft slots");
-            std::array<spec::pair_round::SlotDraft, batch> inputs{};
-            std::array<Wire, batch> results{};
-            for (std::size_t i = 0; i < lanes.size(); ++i) {
-                const auto& lane = lanes[i];
-                check_slot(lane.lane);
-                require_usable(lane.lane);
-                if (lane.position != 0U && lane.position != pos_[lane.lane])
-                    throw std::logic_error("DeepSeek cohort decoder: DSpark frontier is out of step");
-                const auto anchor = lane.position == 0U ? pending_[lane.lane] : lane.pending;
-                inputs[i] = {lane.lane, anchor, pos_[lane.lane], std::min(lane.room, dspark::block_size)};
-            }
             const bool lead_only = cfg_.rank == 0U && cfg_.local_slot_proposal_rounds &&
                                    ::strix::serve::lead_owns_proposal_round(lanes);
-            if (cfg_.draft_ranks == 2U && !cfg_.coop_draft && !lead_only) {
-                spec::pair_round::draft_from_slot_owners<words_per_lane, batch>(
-                    cfg_.rank, std::span(inputs).first(lanes.size()), std::span<Wire>(results).first(lanes.size()), draft,
-                    [this](auto out, auto in) { ops_.exchange_drafts(out, in); });
-            } else {
-                draft(std::span(inputs).first(lanes.size()), std::span(results).first(lanes.size()));
-            }
-            for (std::size_t i = 0; i < lanes.size(); ++i) {
-                auto& proposal = proposals_[lanes[i].lane];
-                proposal.words = results[i];
-                proposal.count = inputs[i].room;
+            std::array<spec::pair_round::SlotDraft, batch> inputs{};
+            std::array<Wire, batch> results{};
+            for (std::size_t offset = 0U; offset < lanes.size(); offset += batch) {
+                const auto chunk = lanes.subspan(offset, std::min(batch, lanes.size() - offset));
+                for (std::size_t i = 0; i < chunk.size(); ++i) {
+                    const auto& lane = chunk[i];
+                    check_slot(lane.lane);
+                    require_usable(lane.lane);
+                    if (lane.position != 0U && lane.position != pos_[lane.lane])
+                        throw std::logic_error("DeepSeek cohort decoder: DSpark frontier is out of step");
+                    const auto anchor = lane.position == 0U ? pending_[lane.lane] : lane.pending;
+                    inputs[i] = {lane.lane, anchor, pos_[lane.lane], std::min(lane.room, dspark::block_size)};
+                }
+                if (cfg_.draft_ranks == 2U && !cfg_.coop_draft && !lead_only) {
+                    spec::pair_round::draft_from_slot_owners<words_per_lane, batch>(
+                        cfg_.rank, std::span(inputs).first(chunk.size()), std::span<Wire>(results).first(chunk.size()),
+                        draft, [this](auto out, auto in) { ops_.exchange_drafts(out, in); });
+                } else {
+                    draft(std::span(inputs).first(chunk.size()), std::span<Wire>(results).first(chunk.size()));
+                }
+                for (std::size_t i = 0; i < chunk.size(); ++i) {
+                    auto& proposal = proposals_[chunk[i].lane];
+                    proposal.words = results[i];
+                    proposal.count = inputs[i].room;
+                }
             }
         }
     }
@@ -491,6 +497,46 @@ public:
         return ok;  // refused: the slot is fresh (reserved, position 0), the request prefills cold
     }
 
+    // Direct slot fork (FixedKvCohort::fork_slot / fork_lane_from):
+    // Opt-in STRIX_DS41_GPU_FORK_SLOT=1 uses Ops::fork_slot (GPU D2D copy_slot) when Ops offers it, avoiding the
+    // D2H/H2D export_state+import_state round-trip; default (0) preserves exact capture_slot_state+restore_slot_state.
+    [[nodiscard]] bool supports_fork_slot() const { return slot_state_supported(); }
+    [[nodiscard]] bool fork_slot(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) {
+        if (src == dst || src >= cfg_.slots || dst >= cfg_.slots) return false;
+        if (staged_ || rows == 0U || rows >= cfg_.capacity - 1U) return false;
+        if (!usable_[src] || pos_[src] != rows) return false;
+        if (!(decode_rows_reusable() || prompt_only_[src])) return false;
+        if constexpr (kOpsForks) {
+            if (::strix::envcfg::strict_flag("STRIX_DS41_GPU_FORK_SLOT", false)) {
+                ops_.reserve(dst);
+                pos_[dst] = 0U;
+                usable_[dst] = true;
+                bool ok = false;
+                try {
+                    ok = ops_.fork_slot(src, dst, rows);
+                } catch (...) {
+                    usable_[dst] = false;
+                    throw;
+                }
+                if (ok) pos_[dst] = static_cast<std::uint32_t>(rows);
+                prompt_only_[dst] = true;
+                return ok;
+            }
+        }
+        session::RankState state;
+        try {
+            state = capture_slot_state(src, rows, ::strix::serve::CohortBackend::LaneStatePurpose::prompt);
+        } catch (const std::bad_alloc&) {
+            throw;
+        } catch (const ::strix::DeviceAllocationError&) {
+            throw;
+        } catch (const std::exception&) {
+            return false;
+        }
+        if (!state.owner) return false;
+        return restore_slot_state(dst, state, rows);
+    }
+
     [[nodiscard]] std::uint32_t position(std::uint32_t slot) const { return pos_.at(slot); }
 
 private:
@@ -509,6 +555,9 @@ private:
         return static_cast<std::uint32_t>(at);
     }
 
+    static constexpr bool kOpsForks = requires(Ops& ops) {
+        { ops.fork_slot(std::uint32_t{}, std::uint32_t{}, std::uint64_t{}) } -> std::convertible_to<bool>;
+    };
     static constexpr bool kModelDraft = requires(Ops& ops, std::span<const std::byte> out, std::span<std::byte> in) {
         { ops.draft(0U, 0U, std::uint64_t{0}, 1U) } -> std::same_as<dspark::Draft>;
         ops.keep_rows(0U, 0U, 1U, 0U);
@@ -558,7 +607,7 @@ public:
     [[nodiscard]] bool ready(std::uint32_t lane) const override { return lane < slots_.size(); }
     spec::ChainDrafter* chain_drafter(std::uint32_t lane, std::uint32_t anchor, std::uint64_t position) override {
         auto& slot = slots_.at(lane);
-        slot = std::make_unique<Slot>(target_, lane, prior_);
+        slot = std::make_unique<Slot>(target_, lane);
         slot->chain.start(anchor, position);
         return &slot->chain;
     }
@@ -584,12 +633,8 @@ private:
     }
 
     struct Slot final : spec::BlockForward {
-        Slot(::strix::serve::CohortBackend& backend, std::uint32_t slot, const ::strix::serve::CycleCost& prior)
-            : target(backend), lane(slot), chain(spec::ds41_dspark(), *this) {
-            chain.bind_row_prior([prior](std::uint32_t rows) {
-                return verify_prior(prior, rows);
-            }, {});
-        }
+        Slot(::strix::serve::CohortBackend& backend, std::uint32_t slot)
+            : target(backend), lane(slot), chain(spec::ds41_dspark(), *this) {}
 
         void forward(const spec::BlockRequest& req, std::vector<std::uint32_t>& tokens,
                      std::vector<float>& confidence) override {
@@ -616,7 +661,7 @@ private:
 class Ds41NativeDraftPolicy final : public ::strix::serve::NativeLaneDraftPolicy {
 public:
     explicit Ds41NativeDraftPolicy(const CohortDecoderConfig& config)
-        : controller_(config.slots), orders_(config.slots), fixed_rows_(config.native_fixed_rows) {
+        : controller_(config.slots), orders_(config.slots), calibration_(config.slots), fixed_rows_(config.native_fixed_rows), native_price_(config.native_price) {
         controller_.set_expert_window(config.expert_window);
         if (config.native_calibration) controller_.seed_serving_prior();
     }
@@ -626,9 +671,14 @@ public:
         if (order != request.id) {
             controller_.reset(request.lane);
             order = request.id;
+            calibration_[request.lane] = {};
         }
         const auto limit = std::min(request.room, dspark::BatchWindowController::max_window);
         if (fixed_rows_ != 0U) return limit > 1U;
+        if (native_price_) {
+            const auto price = native_price_();
+            if (price.bytes_per_second > 0.0) controller_.set_expert_window(price);
+        }
         return controller_.plan_drafts(std::span(&request.lane, 1U), std::span(&limit, 1U), limit).front();
     }
 
@@ -637,7 +687,13 @@ public:
         const auto limit = static_cast<std::uint32_t>(probability.size()) + 1U;
         if (fixed_rows_ != 0U) return std::min(limit, fixed_rows_);
         for (std::size_t row = 0; row < probability.size(); ++row) {
-            const double p = probability[row];
+            double p = probability[row];
+            if (request.sampler && request.sampler->policy().temperature > 0) {
+                // The native proposal wire carries confidence only. Use its
+                // pre-verify forecast and keep evidence local to this request.
+                features_.at(row) = {p, 0.};
+                p = calibration_[request.lane].predict(request.sampler->policy().temperature, row, features_[row]);
+            }
             draft_.confidence.at(row) = static_cast<float>(std::log(p) - std::log1p(-p));
         }
         return controller_.choose_rows(std::span(&request.lane, 1U), std::span(&limit, 1U), limit,
@@ -645,6 +701,9 @@ public:
     }
 
     void observe(const ::strix::serve::NativeLaneRequest& request, const spec::StepRecord& record) override {
+        if (fixed_rows_ == 0U && request.sampler && record.proposed && request.sampler->policy().temperature > 0)
+            calibration_[request.lane].observe(request.sampler->policy().temperature,
+                std::span(features_).first(record.proposed), record.accepted);
         if (fixed_rows_ == 0U && record.proposed != 0U)
             controller_.observe(request.lane, draft_, record.proposed, record.accepted);
     }
@@ -652,7 +711,10 @@ public:
 private:
     dspark::BatchWindowController controller_;
     std::vector<std::optional<std::uint64_t>> orders_;
+    std::vector<spec::AcceptanceCalibration> calibration_;
+    std::array<spec::DraftFeatures, dspark::block_size> features_{};
     std::uint32_t fixed_rows_;
+    std::function<spec::ExpertWindow()> native_price_;
     dspark::Draft draft_{};
 };
 
@@ -672,20 +734,27 @@ private:
         config.make_native_draft_policy = [c] { return std::make_unique<Ds41NativeDraftPolicy>(c); };
     config.context_draft = c.context_draft && c.max_draft != 0U;
     config.max_draft = c.max_draft;
-    config.sampled_drafts = c.max_draft != 0U;
+    config.sampled_drafts = c.max_draft != 0U && dspark::sampled_enabled();
     config.price_mixed_rows = c.price_mixed_rows;
     // Let the drafts arm measure an actual depth-one pass. The round selector
     // can then choose plain or lookup-only when DSpark costs more than it saves.
     config.verify_first_device_draft = c.price_mixed_rows;
     if (c.draft_ranks != 0U && c.max_draft != 0U) {
-        const auto live = c.draft_live == 0U ? c.row_limit - 1U : std::min(c.draft_live, c.row_limit - 1U);
+        const std::uint32_t max_live = c.row_limit < 2U ? 0U : c.row_limit - 1U;
+        const auto regime_max = ::strix::serve::lane_spec_regime_max_live();
+        const auto paid_live = c.draft_live == 0U ? max_live : std::min(c.draft_live, max_live);
+        const auto lookup_max = c.context_draft ? ::strix::serve::lookup_draft_max_live() : 0U;
+        const bool hybrid_lookup = !c.dynamic_draft_gate && lookup_max > paid_live;
+        const auto live = c.dynamic_draft_gate
+                              ? max_live
+                              : (hybrid_lookup ? std::min(lookup_max, max_live) : paid_live);
         for (std::uint32_t lanes = 1U; lanes <= live; ++lanes) {
             // Give each lane a depth that fits when all are ready; keep depth
             // one above half-width so the planner can spend the remaining rows.
             const auto depth = std::max(c.row_limit / lanes - 1U, 1U);
             config.max_draft_by_live.push_back(std::min(c.max_draft, depth));
         }
-        config.max_draft_by_live.push_back(0U);
+        if (!c.dynamic_draft_gate || config.max_draft_by_live.empty()) config.max_draft_by_live.push_back(0U);
         config.lane_speculation = {.enabled = true, .max_rows = 1U + std::min(c.max_draft, dspark::block_size), .log = true,
                                    .max_draft_by_live = {std::min(c.max_draft, dspark::block_size), 0U}};
         if (c.keep_draft_probes) {
@@ -697,10 +766,16 @@ private:
             arms.probe_drafts = true;
         }
         if (c.dynamic_draft_gate) {
+            // Keep paid DSpark capped at <= regime_max (default 4, configurable via STRIX_SERVE_LANE_SPEC_MAX_LIVE)
+            // while free lookup runs across wider steps.
+            config.device_draft_max_live = c.draft_live != 0U
+                                               ? std::min(c.draft_live, regime_max)
+                                               : regime_max;
             auto& gate = config.slot_draft_gate;
             gate.enabled = true;
-            gate.busy_lanes = 5U;
-            gate.busy_rows = 12U;
+            gate.source_aware = true;
+            gate.busy_lanes = config.device_draft_max_live + 1U;
+            gate.busy_rows = c.row_limit;
             gate.min_lanes = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::min_lanes;
             gate.warmup_samples = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::warmup_samples;
             gate.ewma_alpha = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::ewma_alpha;
@@ -714,17 +789,24 @@ private:
             gate.dense_expert_ratio = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::dense_expert_ratio;
             gate.draft_fixed_expert_ratio = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::draft_fixed_expert_ratio;
             gate.draft_slot_expert_ratio = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::draft_slot_expert_ratio;
+        } else if (hybrid_lookup) {
+            // Opt-in hybrid lookup (STRIX_SERVE_LOOKUP_MAX_LIVE): keep paid DSpark capped at paid_live
+            // (<= regime_max) while free lookup drafting stays open up to lookup_max (e.g. C=5..32 for SoT v2).
+            config.device_draft_max_live = paid_live != 0U ? std::min(paid_live, regime_max) : regime_max;
         }
     }
     config.prompt_slice = c.capacity;
     config.prompt_share = 0.0;
     config.burst_admission = true;
+    // Opt-in one-pass burst admission (STRIX_SERVE_BURST_ONE_PASS=1): preserves default C1/C8 and EXACT timing.
+    config.burst_one_pass = false;
     // Use the pair's agreed policy and let the capacity report any executor refusal.
     config.prompt_group = c.group_policy;
     // requests of a burst sharing a prompt prefix (the same document, edit C8): the first reads it, the others restore
     // its checkpoint at the last shared block boundary (the private lead served them from its prefix cache)
     config.burst_prefix_rows = c.prefix_block;
     config.burst_prefix_align = c.prefix_block;
+    config.burst_prefix_auto = false;
     // Beside decoding lanes a prompt is read in pieces of the device prefill's default piece, one decode round each
     // (share 0): the decoders' gap is one piece, not the whole prompt. STRIX_SERVE_PROMPT_PIECES=0 = whole prompts.
     if (c.prompt_piece_rows != 0U && c.prompt_piece_rows < c.capacity)

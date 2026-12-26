@@ -49,6 +49,7 @@
 #include "moe_core/kquant_block_reads.hpp"
 #include "moe_core/kquant_code_operand.hpp"
 #include "moe_core/kquant_header_scales.hpp"
+#include "moe_core/int4_g128_a8_trait.hpp"
 #include "moe_core/swiglu_h_tiles.hpp"
 #include "core/lowprec_hip/q8_wmma_operand.hpp"
 #include "strix/moe_route_bf16.hpp"
@@ -129,6 +130,8 @@ void launch_prefill_wmma_gate_up(bool q5k,dim3 grid,hipStream_t stream,const uns
     const PrefillRows& rows,unsigned hidden,unsigned outputs);
 // part 1
 void prefill_tail_int(const PrefillTail&);
+void enqueue_prefill_int4_g128(const Request& request,const PrefillRows& rows,unsigned count,unsigned clear_words,
+    const unsigned char* gate,const unsigned char* up,const unsigned char* down_weights,hipStream_t stream,int form);
 // part 2
 void enqueue_prefill_kquant(const Request& request,const PrefillRows& rows,unsigned count,unsigned clear_words,
     const unsigned char* gate,const unsigned char* up,unsigned down_type,const unsigned char* down_weights,hipStream_t stream,int form,
@@ -1399,6 +1402,134 @@ __global__ __launch_bounds__(256) void down_prefill(const unsigned char* weights
 }
 #include "core/lowprec_hip/bound_q4k_a8.hpp"
 
+// Grouped-prefill dot4 kernels for native 68B/group symmetric INT4 g128 (form 0):
+// Bit-identical to project_int4_g128 / down_rawdots_int4_g128 and to the iu8 WMMA form above.
+template<unsigned G>
+__global__ __launch_bounds__(256) void project_prefill_dot4_int4_g128(const unsigned char* gate,const unsigned char* up,
+    PrefillRows view,unsigned hidden,unsigned outputs,float swiglu_limit) {
+    namespace g128 = strix::moe_core::int4_g128_a8;
+    const auto& csr=view.csr;
+    if((csr.summary[0]&~projection_nonfinite)||blockIdx.x>=csr.summary[2])return;
+    const unsigned tile_index=blockIdx.y;
+    const auto begin=csr.begins[blockIdx.x],count=csr.begins[blockIdx.x+1U]-begin,expert=csr.experts[blockIdx.x];
+    __shared__ __align__(16) signed char local_codes[G][max_hidden];
+    __shared__ __align__(16) float local_deltas[G][max_hidden/32U];
+    __shared__ __align__(16) int local_sums[G][max_hidden/32U];
+    __shared__ float tile[2][G][32];
+    const unsigned lane=threadIdx.x&31U,c=lane&7U,half=c>>2U,sub=c&3U,wave=threadIdx.x/32U;
+    const unsigned out=tile_index*32U+wave*4U+lane/8U,groups128=hidden/g128::kGroupSize;
+    const auto offset=(static_cast<unsigned long long>(expert)*outputs+out)*groups128*g128::kBlockBytes;
+    for(unsigned group=0;group<count;group+=G) {
+        if(group)__syncthreads();
+#pragma unroll
+        for(unsigned a=0;a<G;++a)if(group+a<count) {
+            const auto r=csr.rows[begin+group+a];
+            const auto* codes=at(view.codes,r);const auto* deltas=at(view.deltas,r);const auto* sums=at(view.sums,r);
+            for(unsigned i=16U*threadIdx.x;i<hidden;i+=4096U)
+                *reinterpret_cast<int4*>(local_codes[a]+i)=*reinterpret_cast<const int4*>(codes+i);
+            for(unsigned i=threadIdx.x;i<hidden/32U;i+=256U){local_deltas[a][i]=deltas[i];local_sums[a][i]=sums[i];}
+        }
+        __syncthreads();
+        float acc[2][G]={};
+#pragma unroll
+        for(unsigned m=0;m<2U;++m) {
+            const unsigned char* w=(m==0U?gate:up)+offset;
+#pragma unroll 1
+            for(unsigned g128_idx=half;g128_idx<groups128;g128_idx+=2U) {
+                const auto sg=g128::load_subgroup(w+g128_idx*g128::kBlockBytes,sub);
+                const unsigned g32=g128_idx*4U+sub;
+#pragma unroll
+                for(unsigned a=0;a<G;++a)if(group+a<count) {
+                    const float term=g128::group_term_quad(sg,reinterpret_cast<const int*>(local_codes[a]+g32*32U),
+                        local_sums[a][g32],local_deltas[a][g32]);
+                    acc[m][a]=acc[m][a]+term;
+                }
+            }
+        }
+#pragma unroll
+        for(unsigned a=0;a<G;++a)if(group+a<count) {
+#pragma unroll
+            for(unsigned m=0;m<2U;++m) acc[m][a]=acc[m][a]+strix::hip_wave32_dpp::xor32(acc[m][a], 4);
+            if(c==0U){tile[0][a][out%32U]=acc[0][a];tile[1][a][out%32U]=acc[1][a];}
+        }
+        __syncthreads();
+        const bool write_output=view.output.base!=nullptr;
+        for(unsigned a=wave;a<G;a+=8U)if(group+a<count) {
+            const auto r=csr.rows[begin+group+a],slot=csr.slots[begin+group+a];
+            float* output=write_output?at(view.output,r):nullptr;
+            const unsigned feature=tile_index*32U+lane,at_slot=slot*2U*outputs+feature;
+            const float g=tile[0][a][lane],u=tile[1][a][lane];
+            const auto clamped=strix::moe::swiglu_clamp(g,u,swiglu_limit);
+            const float hv=(clamped.gate/(1.0F+expf(-clamped.gate)))*clamped.up;
+            if(write_output)output[at_slot+outputs]=u;
+            const unsigned bad=static_cast<unsigned>(__ballot(!isfinite(g)||!isfinite(u)||!isfinite(hv)));
+            if(bad!=0U){if(write_output)output[at_slot]=g;if(lane==0U){atomicOr(at(view.status,r),projection_nonfinite);atomicOr(csr.summary,projection_nonfinite);}continue;}
+            float x=fabsf(hv);
+            for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,strix::hip_wave32_dpp::xor32(x, stride));
+            const bool tiny=x>0.0F && x<0x1p-119F;
+            const float delta=x==0.0F || tiny?1.0F:divide_rne(x,127.0F);
+            const float rounded=tiny?0.0F:rintf(divide_rne(hv,delta));
+            const int code=static_cast<int>(fminf(127.0F,fmaxf(-127.0F,rounded)));
+            int sum=code;
+            for(int stride=16;stride!=0;stride/=2) sum+=strix::hip_wave32_dpp::xor32(sum, stride);
+            if(write_output)output[at_slot]=hv;
+            at(view.down_codes,r)[slot*outputs+feature]=static_cast<signed char>(code);
+            if(lane==0U){at(view.down_deltas,r)[slot*(outputs/32U)+tile_index]=delta;at(view.down_sums,r)[slot*(outputs/32U)+tile_index]=sum;}
+        }
+    }
+}
+template<unsigned Rows,bool Round=false,bool Compact=false>
+__global__ __launch_bounds__(256) void down_prefill_dot4_int4_g128(const unsigned char* weights,PrefillRows view,
+    unsigned hidden,unsigned width) {
+    namespace g128 = strix::moe_core::int4_g128_a8;
+    const auto& csr=view.csr;
+    if(csr.summary[0]||blockIdx.x>=csr.summary[2])return;
+    const auto begin=csr.begins[blockIdx.x],count=csr.begins[blockIdx.x+1U]-begin,expert=csr.experts[blockIdx.x];
+    __shared__ __align__(16) signed char codes[Rows][c1_max_rows];
+    __shared__ __align__(16) float deltas[Rows][c1_max_rows/32U];
+    __shared__ __align__(16) int sums[Rows][c1_max_rows/32U];
+    const unsigned groups=width/32U,groups128=width/g128::kGroupSize;
+    const unsigned lane=threadIdx.x&31U,c=lane&7U,half=c>>2U,sub=c&3U;
+    const unsigned row=blockIdx.y*32U+(threadIdx.x/32U)*4U+lane/8U;
+    const auto* row_weights=weights+(static_cast<unsigned long long>(expert)*hidden+row)*groups128*g128::kBlockBytes;
+    for(unsigned first=0;first<count;first+=Rows) {
+        if(first)__syncthreads();
+#pragma unroll
+        for(unsigned a=0;a<Rows;++a)if(first+a<count) {
+            const auto r=csr.rows[begin+first+a],slot=csr.slots[begin+first+a];
+            const auto* down_codes=at(view.down_codes,r)+slot*width;
+            const auto* down_deltas=at(view.down_deltas,r)+slot*groups;const auto* down_sums=at(view.down_sums,r)+slot*groups;
+            for(unsigned i=16U*threadIdx.x;i<width;i+=4096U)
+                *reinterpret_cast<int4*>(codes[a]+i)=*reinterpret_cast<const int4*>(down_codes+i);
+            for(unsigned i=threadIdx.x;i<groups;i+=256U){deltas[a][i]=down_deltas[i];sums[a][i]=down_sums[i];}
+        }
+        __syncthreads();
+        float acc[Rows]={};
+#pragma unroll 1
+        for(unsigned g128_idx=half;g128_idx<groups128;g128_idx+=2U) {
+            const auto sg=g128::load_subgroup(row_weights+g128_idx*g128::kBlockBytes,sub);
+            const unsigned g32=g128_idx*4U+sub;
+#pragma unroll
+            for(unsigned a=0;a<Rows;++a)if(first+a<count) {
+                const float term=g128::group_term_quad(sg,reinterpret_cast<const int*>(codes[a]+g32*32U),
+                    sums[a][g32],deltas[a][g32]);
+                acc[a]=acc[a]+term;
+            }
+        }
+#pragma unroll
+        for(unsigned a=0;a<Rows;++a)if(first+a<count) {
+            acc[a]=acc[a]+strix::hip_wave32_dpp::xor32(acc[a], 4);
+            if(c==0U) {
+                auto* const raw=at(view.rawdots,csr.rows[begin+first+a]);
+                const unsigned index=csr.slots[begin+first+a]*hidden+row;
+                if constexpr(Compact)
+                    ::strix::moe_route_bf16_store(reinterpret_cast<std::uint16_t*>(raw),index,acc[a]);
+                else raw[index]=Round?strix::ops::glu::epilogue<strix::ops::glu::Round::bf16>(acc[a],nullptr,row):acc[a];
+            }
+        }
+    }
+}
+
 // Fast prefill profile (fast-prefill-f16wmma-v1, form 3): not the A8 contract. Weights are
 // dequantized inside the kernels to FP16 (the FP32 value d*sc*q - dm*m, Q5_1 d*q + m, Q8_0 d*q,
 // rounded once to nearest), activations are FP16, and v_wmma_f32_16x16x16_f16 accumulates over
@@ -1891,6 +2022,9 @@ struct Prepared {
     }
 };
 Prepared prepare(const Request& request,std::span<const Bindings> rows,const q51_known_rows::Workspace& workspace,hipStream_t stream) {
+    if(resolved_gate_operand(request)!=operand_from_ggml_type(request.gate_type)||
+       resolved_up_operand(request)!=operand_from_ggml_type(request.up_type))
+        throw std::invalid_argument("A8 known-window forms take gate_type/up_type only");
     if(rows.size()!=2U&&!moe_core::decode_cohort_union_rows(rows.size(),max_cohort_union_rows))
         throw std::invalid_argument("A8 CSR gate/up requires R2/R4/R8 or a cohort union of 4..128 rows");
     // validate() admits the C1 envelope (I <= 1536, K <= 16); the multi-row forms keep the Qwen bounds: LDS [Rows][max_rows]
@@ -2227,6 +2361,7 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
                 else split_width.template operator()<4U>();
             }
         }
+        else if(!a8 && half_chunk)project.template operator()<false,false,5U>();
         else if(!a8)project.template operator()<false,false,full_chunk>();
         else if(!q5k && half_chunk)project.template operator()<false,true,5U>();
         else if(!q5k)project.template operator()<false,true,full_chunk>();
@@ -2282,6 +2417,11 @@ PrefillKernelForm prefill_kernel_form(const Request& request,unsigned down_type,
     const bool wmma_shape=request.shape.rows==max_rows&&request.shape.hidden%256U==0U;
     return (!q20||gsq_q20)&&wmma_shape&&(a8_form>=0?a8_form>=1:wmma_env>=0?wmma_env==1:true)?PrefillKernelForm::iu8_wmma:
         PrefillKernelForm::dot4;
+}
+PrefillKernelForm prefill_kernel_form(const Request& request,WeightOperand down_operand,int form) {
+    if(resolved_gate_operand(request)==WeightOperand::int4_g128||down_operand==WeightOperand::int4_g128)
+        return form==0?PrefillKernelForm::dot4:PrefillKernelForm::iu8_wmma;
+    return prefill_kernel_form(request,ggml_type_of(down_operand),form);
 }
 #endif
 inline unsigned& prefill_last_tune_value(){static thread_local unsigned v=0U;return v;}
@@ -3007,8 +3147,42 @@ void detail::enqueue_prefill_kquant(const Request& request,const PrefillRows& ro
 #endif
 #if STRIX_KR_PART(0)
 void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned count,unsigned clear_words,
+    const unsigned char* gate,const unsigned char* up,WeightOperand down_operand,const unsigned char* down_weights,hipStream_t stream,int form,DirectBOperands direct_assets,
+    const ::strix::moe_core::grouped_iu4_g64::LayerImage* w4a4) {
+    const WeightOperand gate_op=resolved_gate_operand(request),up_op=resolved_up_operand(request);
+    if(gate_op==WeightOperand::int4_g128||up_op==WeightOperand::int4_g128||down_operand==WeightOperand::int4_g128) {
+        if(gate_op!=WeightOperand::int4_g128||up_op!=WeightOperand::int4_g128||down_operand!=WeightOperand::int4_g128||w4a4)
+            throw std::invalid_argument("A8 prefill int4_g128 requires matching int4_g128 gate/up/down and no W4A4 image");
+        prefill_scale_reuse_state().ran=false;
+        direct_b_ran()=false;direct_b_reason()=direct_b_requested()?"format":"off";
+        prefill_certificate_flag()=false;prefill_tiers_flag()=0;prefill_down_lds_flag()=false;
+        prefill_fused_flag()=false;prefill_da16_flag()=false;prefill_tile64_flag()=false;prefill_small_flag()=false;prefill_clear_skipped_flag()=false;
+        detail::enqueue_prefill_int4_g128(request,rows,count,clear_words,gate,up,down_weights,stream,form);
+        return;
+    }
+    const unsigned down_type=ggml_type_of(down_operand);
+    if(down_type==0U)throw std::invalid_argument("A8 prefill: unsupported down WeightOperand");
+    Request resolved=request;
+    if(request.gate_operand!=WeightOperand::from_ggml_type) {
+        const unsigned gt=ggml_type_of(request.gate_operand);
+        if(gt==0U)throw std::invalid_argument("A8 prefill: unsupported gate WeightOperand");
+        resolved.gate_type=gt;
+    }
+    if(request.up_operand!=WeightOperand::from_ggml_type) {
+        const unsigned ut=ggml_type_of(request.up_operand);
+        if(ut==0U)throw std::invalid_argument("A8 prefill: unsupported up WeightOperand");
+        resolved.up_type=ut;
+    }
+    enqueue_prefill(resolved,rows,count,clear_words,gate,up,down_type,down_weights,stream,form,direct_assets,w4a4);
+}
+void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned count,unsigned clear_words,
     const unsigned char* gate,const unsigned char* up,unsigned down_type,const unsigned char* down_weights,hipStream_t stream,int form,DirectBOperands direct_assets,
     const ::strix::moe_core::grouped_iu4_g64::LayerImage* w4a4) {
+    if(resolved_gate_operand(request)==WeightOperand::int4_g128||resolved_up_operand(request)==WeightOperand::int4_g128)
+        throw std::invalid_argument("A8 prefill int4_g128 requires the WeightOperand overload");
+    if(resolved_gate_operand(request)!=operand_from_ggml_type(request.gate_type)||
+       resolved_up_operand(request)!=operand_from_ggml_type(request.up_type))
+        throw std::invalid_argument("A8 prefill legacy overload requires matching gate_type/up_type");
     const bool q5k=request.gate_type==13U,q20=gsq_a8::gate_type(request.gate_type);  // every GSQ gate type: dot4 form
     const bool h32=moe_core::h32::paired(request.gate_type,request.up_type,down_type);
     prefill_scale_reuse_state().ran=false;
@@ -3265,6 +3439,131 @@ void detail::prefill_tail_int(const PrefillTail& kr_tail) {
     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill<8U,false>),down_grid,dim3(256),0,stream,down_weights,rows,
         request.shape.hidden,request.shape.rows);
     hip_check(hipGetLastError(),"A8 prefill integer down");
+}
+void detail::enqueue_prefill_int4_g128(const Request& request,const PrefillRows& rows,unsigned count,unsigned clear_words,
+    const unsigned char* gate,const unsigned char* up,const unsigned char* down_weights,hipStream_t stream,int form) {
+    const auto& shape=request.shape;
+    const bool clamp=std::isfinite(request.swiglu_limit);
+    if(!gate||!up||!down_weights||
+       !int4_g128_prefill_supported(shape.hidden,shape.rows,shape.experts,shape.top_k,count)||
+       (request.input!=InputKind::bf16&&request.input!=InputKind::fp32)||
+       std::isnan(request.swiglu_limit)||(clamp&&!(request.swiglu_limit>0.0F))||clear_words>shape.hidden)
+        throw std::invalid_argument("A8 prefill int4_g128 geometry or arguments invalid");
+    if(form!=-1&&form!=0&&form!=1&&form!=int4_g128_a8_prefill_form)
+        throw std::invalid_argument("A8 prefill int4_g128 supports form -1, 0 (dot4), 1 or 71 (iu8 WMMA) only");
+    if(rows.route_i8||rows.code_activation_bf16||rows.route_bf16_plain||rows.unsafe||prefill_route_prune_state().active())
+        throw std::invalid_argument("A8 prefill int4_g128 rejects route_i8, code_activation_bf16, route_bf16_plain, unsafe and route_prune");
+    if(rows.route_bf16&&(!rows.rawdots.base||rows.rawdots.stride%alignof(float)!=0U||
+        rows.rawdots.stride<strix::moe_route_row_bytes(shape.hidden,shape.top_k,true)))
+        throw std::invalid_argument("A8 prefill int4_g128: invalid BF16 slot image");
+    (void)prefill_pool_owner().rows(count);
+    enqueue_prefill_prologue(request,rows,count,clear_words,stream,true);
+    const unsigned assignments=count*shape.top_k;
+    const unsigned blocks=PrefillCsrPlan::blocks_for(count,shape.top_k);
+    if(blocks==0U||blocks>csr_mw_blocks_max())
+        throw std::invalid_argument("A8 prefill int4_g128 CSR multi-CTA block count out of range");
+    const bool use_wmma=(form!=0);
+    // STRIX_PREFILL_INT4_G128_WMMA_BATCH: 64 (default ON, 0-ULP bit-exact 64-row K-tiled LDS stage / 64-row CSR batch),
+    // 32 (32-row LDS stage), or 16 (incumbent rollback).
+    static const unsigned int4_wmma_cap=[]{
+        const unsigned v=strix::envcfg::number<unsigned>("STRIX_PREFILL_INT4_G128_WMMA_BATCH",64U,16U,64U);
+        if(v!=16U&&v!=32U&&v!=64U)
+            throw std::invalid_argument("STRIX_PREFILL_INT4_G128_WMMA_BATCH must be 16, 32 or 64");
+        return v;
+    }();
+    // STRIX_PREFILL_INT4_G128_STAGE64: 1 (default ON: K-tiled 64-row stage64<24> with 1.0x weight reads),
+    // 0 (rollback to 32-row stage32<16> with 2x weight reads for batches > 32).
+    static const bool int4_wmma_stage64=strix::envcfg::flag("STRIX_PREFILL_INT4_G128_STAGE64",true,strix::EnvFlagMatch::exact);
+    const unsigned cap=use_wmma?int4_wmma_cap:8U;
+    detail::enqueue_prefill_csr(rows,count,shape.experts,shape.top_k,cap,stream,false,false,"A8 prefill CSR (int4_g128)");
+    prefill_stage_reached(1U,stream);
+    const unsigned batches=std::min(assignments,shape.experts+(assignments+cap-1U)/cap);
+    if(use_wmma) {
+        if(cap>2U*wmma_batch&&cap<=4U*wmma_batch&&int4_wmma_stage64&&shape.hidden%256U==0U) {
+            constexpr unsigned Waves=16U;
+            const dim3 project_grid(shape.rows/(8U*Waves),batches);
+            const dim3 down_grid(shape.hidden/(16U*Waves),batches);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma_int4_g128_stage64<Waves>),
+                project_grid,dim3(32U*Waves),0,stream,gate,up,rows,shape.hidden,shape.rows,request.swiglu_limit);
+            hip_check(hipGetLastError(),"A8 prefill WMMA int4_g128 stage64 gate/up");
+            prefill_stage_reached(2U,stream);
+            const auto launch_down=[&]<bool Round,bool Compact=false>() {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_wmma_int4_g128_stage64<Waves,Round,Compact>),
+                    down_grid,dim3(32U*Waves),0,stream,down_weights,rows,shape.hidden,shape.rows);
+            };
+            if(rows.route_bf16) launch_down.template operator()<false,true>();
+            else if(rows.rawdots_bf16) launch_down.template operator()<true>();
+            else launch_down.template operator()<false>();
+            hip_check(hipGetLastError(),"A8 prefill WMMA int4_g128 stage64 down");
+        } else if(cap>wmma_batch&&shape.hidden<=c1_max_rows&&shape.hidden%256U==0U) {
+            constexpr unsigned Waves=16U;
+            const dim3 project_grid(shape.rows/(8U*Waves),batches);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma_int4_g128_stage32<Waves>),
+                project_grid,dim3(32U*Waves),0,stream,gate,up,rows,shape.hidden,shape.rows,request.swiglu_limit);
+            hip_check(hipGetLastError(),"A8 prefill WMMA int4_g128 stage32 gate/up");
+            prefill_stage_reached(2U,stream);
+            const dim3 down_grid(shape.hidden/(16U*Waves),batches);
+            const auto launch_down=[&]<bool Round,bool Compact=false>() {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_wmma_int4_g128_stage32<Waves,Round,Compact>),
+                    down_grid,dim3(32U*Waves),0,stream,down_weights,rows,shape.hidden,shape.rows);
+            };
+            if(rows.route_bf16) launch_down.template operator()<false,true>();
+            else if(rows.rawdots_bf16) launch_down.template operator()<true>();
+            else launch_down.template operator()<false>();
+            hip_check(hipGetLastError(),"A8 prefill WMMA int4_g128 stage32 down");
+        } else if(cap>wmma_batch) {
+            constexpr unsigned Waves=8U;
+            const dim3 project_grid(batches,shape.rows/(8U*Waves));
+            if(shape.hidden<=c1_max_rows)
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma_int4_g128_loop16<Waves,c1_max_rows/32U>),
+                    project_grid,dim3(32U*Waves),0,stream,gate,up,rows,shape.hidden,shape.rows,request.swiglu_limit);
+            else
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma_int4_g128_loop16<Waves,max_hidden/32U>),
+                    project_grid,dim3(32U*Waves),0,stream,gate,up,rows,shape.hidden,shape.rows,request.swiglu_limit);
+            hip_check(hipGetLastError(),"A8 prefill WMMA int4_g128 loop16 gate/up");
+            prefill_stage_reached(2U,stream);
+            const dim3 down_grid(batches,shape.hidden/(16U*Waves));
+            const auto launch_down=[&]<bool Round,bool Compact=false>() {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_wmma_int4_g128_loop16<Waves,Round,Compact>),
+                    down_grid,dim3(32U*Waves),0,stream,down_weights,rows,shape.hidden,shape.rows);
+            };
+            if(rows.route_bf16) launch_down.template operator()<false,true>();
+            else if(rows.rawdots_bf16) launch_down.template operator()<true>();
+            else launch_down.template operator()<false>();
+            hip_check(hipGetLastError(),"A8 prefill WMMA int4_g128 loop16 down");
+        } else {
+            constexpr unsigned Waves=8U;
+            const dim3 project_grid(batches,shape.rows/(8U*Waves));
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma_int4_g128<Waves>),
+                project_grid,dim3(32U*Waves),0,stream,gate,up,rows,shape.hidden,shape.rows,request.swiglu_limit);
+            hip_check(hipGetLastError(),"A8 prefill WMMA int4_g128 gate/up");
+            prefill_stage_reached(2U,stream);
+            const dim3 down_grid(batches,shape.hidden/(16U*Waves));
+            const auto launch_down=[&]<bool Round,bool Compact=false>() {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_wmma_int4_g128<Waves,Round,Compact>),
+                    down_grid,dim3(32U*Waves),0,stream,down_weights,rows,shape.hidden,shape.rows);
+            };
+            if(rows.route_bf16) launch_down.template operator()<false,true>();
+            else if(rows.rawdots_bf16) launch_down.template operator()<true>();
+            else launch_down.template operator()<false>();
+            hip_check(hipGetLastError(),"A8 prefill WMMA int4_g128 down");
+        }
+    } else {
+        const dim3 project_grid(batches,shape.rows/32U);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_dot4_int4_g128<4U>),
+            project_grid,dim3(256),0,stream,gate,up,rows,shape.hidden,shape.rows,request.swiglu_limit);
+        hip_check(hipGetLastError(),"A8 prefill dot4 int4_g128 gate/up");
+        prefill_stage_reached(2U,stream);
+        const dim3 down_grid(batches,shape.hidden/32U);
+        const auto launch_down=[&]<bool Round,bool Compact=false>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_dot4_int4_g128<4U,Round,Compact>),
+                down_grid,dim3(256),0,stream,down_weights,rows,shape.hidden,shape.rows);
+        };
+        if(rows.route_bf16) launch_down.template operator()<false,true>();
+        else if(rows.rawdots_bf16) launch_down.template operator()<true>();
+        else launch_down.template operator()<false>();
+        hip_check(hipGetLastError(),"A8 prefill dot4 int4_g128 down");
+    }
 }
 #endif
 #if STRIX_KR_PART(3)

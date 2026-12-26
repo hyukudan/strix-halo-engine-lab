@@ -3,6 +3,7 @@
 #include "glm/load/glm_rank_defaults.hpp"
 #include "strix/device/hip_gate.hpp"
 #include "strix/dist/link_layout.hpp"
+#include "strix/route_receipt.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -67,27 +68,62 @@ inline bool routed_prefill_scratch() { return strix::glm::pf::capacity_layout().
 // (voted pair, ordinary workload), the second line is the shared strix-ladder/v1 route of that prompt's regime: it
 // names the deciding row (or why none applies).
 inline void report_prefill_wmma(unsigned rank, const Request& r, const Effective& e, const EnvGet& env,
-                                const PrefillWork& work, bool selected) {
+                                const PrefillWork& work, bool selected, std::string_view raw_link = {}) {
     const char* profile = r.product.profile ? strix::profile::name(*r.product.profile) : "default";
     const auto product = work.pair_ready && ordinary_lossy_prefill(r, e)
-        ? resolve_product(r, env, e.baseline, work) : std::nullopt;
+        ? resolve_product(r, env, e.baseline, key_prefill_work(e, work)) : std::nullopt;
     const auto* row = product ? product->find("pf_wmma") : nullptr;
     // The first unmet condition of select_prefill_wmma, in its order (the pair_ready vote folds device, link, layout
     // and the whole-prompt route of the entry point).
+    const bool unmeasured_link = !raw_link.empty() &&
+        std::none_of(std::begin(kMeasuredPrefillLayouts), std::end(kMeasuredPrefillLayouts),
+                     [&](std::string_view m) { return m == raw_link; });
+    const bool explicit_off = env_is(env, "STRIX_GLM_PF_WMMA", "0");
     const char* why = selected && row && row->status == strix::profile::Status::explicit_env
         ? "explicit opt-in; wider qualification not implied"
         : selected && row && row->status == strix::profile::Status::unqualified
         ? "unqualified benchmark opt-in (--allow-pending)"
         : selected ? "matched 8060S TP2 ladder row"
+        : explicit_off ? "disabled (STRIX_GLM_PF_WMMA=0)"
+        : !ordinary_lossy_prefill(r, e)
+            ? (e.mtp_spec.value == "0" && (e.mtp.value != "0" || e.spec.value != "0")
+                   ? "outside measured execution: mtp-spec=0 (mixed or non-plain MTP state)"
+                   : "outside measured execution: not the ordinary pair workload")
         : !work.pair_ready && work.prompt > kPrefillBandMaxPrompt ? "outside measured execution: prompt above the FAST band"
+        : !work.pair_ready && unmeasured_link ? "outside measured execution: unmeasured link layout"
         : !work.pair_ready ? "outside measured execution: pair device / link / layout / prompt route"
-        : !ordinary_lossy_prefill(r, e) ? "outside measured execution: not the ordinary pair workload"
         : !measured_prefill_switches(e, env) ? "outside measured execution: prefill composition"
         : work.rows != kTurboPrefillRows ? "outside measured execution: chunk"
         : work.lanes != 1 ? "outside measured execution: lanes" : "no ladder row applies";
     std::fprintf(stderr, "rank %u glm-pf-wmma-x profile=%s prompt=%llu chunk=%u lanes=%u scratch=%s effective=%s (%s)\n",
                  rank, profile, static_cast<unsigned long long>(work.prompt), work.rows, work.lanes,
                  work.routed_scratch ? "routed" : "full", selected ? "wmma" : "exact-cores", why);
+    const char* raw_req = env("STRIX_GLM_PF_WMMA");
+    const std::string_view requested = raw_req != nullptr && *raw_req != 0 ? raw_req : "default";
+    const strix::route::Reason receipt_reason = selected ? strix::route::Reason::selected
+        : explicit_off ? strix::route::Reason::disabled
+        : !work.pair_ready || !ordinary_lossy_prefill(r, e) || !measured_prefill_switches(e, env)
+            ? strix::route::Reason::wrong_route
+        : work.rows != kTurboPrefillRows || work.lanes != 1 ? strix::route::Reason::shape
+        : strix::route::Reason::no_match;
+    // Keep startup glm.pf_wmma (and the pair-hello numerical fingerprint) immutable; record the last evaluated
+    // prompt's full WMMA bundle decision as a separate non-numeric receipt lever.
+    strix::route::lever("glm.pf_wmma_prompt", requested, selected ? "f16_wmma" : "exact", receipt_reason, false,
+                        std::string("last evaluated prompt full WMMA bundle: ") + why);
+    const bool lossy_profile = r.product.profile == strix::profile::Name::fast ||
+                               r.product.profile == strix::profile::Name::turbo;
+    const bool unexpected_fallback = !selected && lossy_profile && !e.baseline &&
+        (!ordinary_lossy_prefill(r, e) || !work.pair_ready) && work.prompt <= kPrefillBandMaxPrompt &&
+        !env_is(env, "STRIX_GLM_PF_WMMA", "0");
+    if (unexpected_fallback) {
+        const std::string link_label = !raw_link.empty() ? std::string(raw_link) : std::string(work.link);
+        std::fprintf(stderr,
+                     "WARNING: rank %u %s prefill fell back to exact-cores (WMMA bundle inactive): %s "
+                     "[link=%s prompt=%llu chunk=%u lanes=%u wire=%s]\n",
+                     rank, profile, why, link_label.c_str(), static_cast<unsigned long long>(work.prompt),
+                     work.rows, work.lanes,
+                     e.wire_int8_on ? "int8" : e.wire_bf16_on ? "bf16" : "fp32");
+    }
     if (!work.pair_ready || !ordinary_lossy_prefill(r, e)) return;
     if (row != nullptr && !row->ladder.empty()) std::fprintf(stderr, "rank %u %s\n", rank, row->ladder.c_str());
     // The promotion key this prompt ran under (tools/strix-gate/promote.py drafts the manifest entry from it).
