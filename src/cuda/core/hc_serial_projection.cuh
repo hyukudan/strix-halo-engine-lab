@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/hc_core.hpp"
+#include "hc_sinkhorn.cuh"
 #include "norms/lds_tree.cuh"
 #include "trellis_math.cuh"
 
@@ -22,13 +23,13 @@ using row_math::lds_tree;
 
 __device__ inline float inv_sqrt(float x) { return 1.f / sqrtf(x); }
 
-// The mix (lane 0, R6 in the host hc_mix order) and the collapsed row, shared by both hc_pre kernels.
+// The mix (first warp, R6 in the host hc_mix order) and the collapsed row, shared by both hc_pre kernels.
 template <class Plan>
 __device__ void hc_mix_finish(const float* z, float* m, const float* base, const float* scale, const float* Xr, float* mix, float* xc,
                               unsigned r, unsigned l) {
-    if (l == 0) {
-        ::strix::core::hc::mix_final_packed<typename Plan::Form>(z, scale, base, Plan::mix_epsilon, m);
-        for (unsigned k = 0; k < kHcMix; ++k) mix[static_cast<std::size_t>(r) * kHcMix + k] = m[k];
+    if (l < 32U) {
+        hc::finish_projected4<typename Plan::Form>(l < kHcMix ? z[l] : 0.0F, base, scale, Plan::mix_epsilon,
+                                                  m, mix + static_cast<std::size_t>(r) * kHcMix);
     }
     __syncthreads();
     float* xr = xc + static_cast<std::size_t>(r) * Plan::hidden;

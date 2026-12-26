@@ -7,8 +7,13 @@
 
 namespace strix::cuda::core::hc {
 
+struct DeclaredExp {
+    __device__ static float exp(float x) { return ::strix::numeric::declared_exp(x); }
+};
+
 // One full warp. Lanes 8..23 supply the RMS-scaled combination logits.
 // Preserve ascending sums and the first column pass before alternating rows and columns.
+template <class Math = DeclaredExp>
 __device__ __forceinline__ void sinkhorn4(float m, const float* base, const float* scale,
                                           unsigned iters, float hc_eps, float* out) {
     constexpr unsigned full_mask = 0xFFFFFFFFU;
@@ -22,7 +27,7 @@ __device__ __forceinline__ void sinkhorn4(float m, const float* base, const floa
     for (std::uint32_t q = 0; q < 4U; ++q) row[q] = __shfl_sync(full_mask, cv, 4U * j + q);
     float mx = row[0];
     for (std::uint32_t q = 1; q < 4U; ++q) mx = row[q] > mx ? row[q] : mx;
-    cv = ::strix::numeric::declared_exp(cv - mx);
+    cv = Math::exp(cv - mx);
     for (std::uint32_t q = 0; q < 4U; ++q) row[q] = __shfl_sync(full_mask, cv, 4U * j + q);
     float sum = 0.0F;
     for (std::uint32_t q = 0; q < 4U; ++q) sum = sum + row[q];
@@ -40,6 +45,21 @@ __device__ __forceinline__ void sinkhorn4(float m, const float* base, const floa
     columns();
     for (std::uint32_t it = 1; it < iters; ++it) { rows(); columns(); }
     if (lane < 16U) out[8U + lane] = cv;
+}
+
+// One full warp, already projected logits in lanes 0..23. Publish the shared
+// row for collapse and the global row for expansion in the packed R6 order.
+template <class Form>
+__device__ __forceinline__ void finish_projected4(float z, const float* base, const float* scale,
+                                                  float eps, float* shared_mix, float* mix) {
+    using Math = typename Form::Arithmetic;
+    static_assert(Form::streams == 4 && Form::mixes == 24 && Form::iterations > 0);
+    const unsigned lane = threadIdx.x & 31U;
+    if (lane < 4U) shared_mix[lane] = Math::sigmoid(z * scale[0] + base[lane]) + eps;
+    else if (lane < 8U) shared_mix[lane] = 2.0F * Math::sigmoid(z * scale[1] + base[lane]);
+    sinkhorn4<Math>(z, base, scale, Form::iterations, eps, shared_mix);
+    __syncwarp();
+    if (lane < Form::mixes) mix[lane] = shared_mix[lane];
 }
 
 // One warp per row. Optionally publish pre coefficients for a same-block collapse.
