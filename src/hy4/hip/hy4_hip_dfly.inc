@@ -59,6 +59,9 @@ struct Dfly {
     std::vector<std::pair<const void*, std::shared_ptr<const void>>> iu4_copies;
     std::uint64_t bytes = 0, blocks = 0;
     double ms = 0.0;
+    int iu4_device = -1;  // disabled unless admitted at load
+    bool private_rank_head = false;
+    bool rank_iu4_pending = false;
 } df;
 
 void allocate_dfly_slot() {
@@ -79,6 +82,52 @@ void dfly_hidden(const float* device_row, std::uint32_t position) {
     check(hipMemcpyAsync(history.hidden, device_row, c.hidden * sizeof(float), hipMemcpyDeviceToDevice, s),
           "dfly retain predecessor");
     history.predecessor = position;
+}
+
+bool register_dfly_iu4(const std::string& name, const std::uint8_t* dev_src,
+                       std::uint32_t rows, std::uint32_t cols) {
+    if (df.iu4_device < 0 || cols % 64U != 0U ||
+        !strix::core::iu4_rows::supports_groups(cols / 64U))
+        return false;
+    // Keep the original LM head and rank bottlenecks out of the IU4 registry.
+    if (name == "dfly.lm_head" || name == "dfly.eh_proj" || name.starts_with("dfly.lc_") ||
+        name.ends_with(".attn_q_a.weight") || name.ends_with(".attn_kv_a_mqa.weight"))
+        return false;
+    const auto bytes = strix::core::onfly::copy_bytes(rows, cols);
+    void* d_iu4 = nullptr;
+    check(hipMalloc(&d_iu4, bytes), "dfly iu4 copy allocation");
+    auto lease = strix::lowbit_iu4::device_copy_backing(d_iu4, df.iu4_device);
+    auto* base = static_cast<std::uint8_t*>(d_iu4);
+    check(strix::core::convert_q8_0_iu4(
+              dev_src, static_cast<int>(cols), static_cast<int>(rows), base,
+              reinterpret_cast<std::uint16_t*>(base + strix::core::onfly::packed_bytes(
+                                                          strix::core::onfly::padded_outputs(rows), cols)),
+              s, strix::core::iu4_scale_rule_mse),
+          "dfly iu4 copy");
+    strix::q6p::iu4::register_tensor(dev_src, {base, rows, cols, lease});
+    df.iu4_copies.emplace_back(dev_src, std::move(lease));
+    iu4.sources.insert(dev_src);
+    return true;
+}
+
+void prepare_dfly_rank_head() {
+    if (!df.rank_iu4_pending || tp.world != 1U) return;
+    hipStreamCaptureStatus status{};
+    check(hipStreamIsCapturing(s, &status), "dfly rank head capture status");
+    if (status != hipStreamCaptureStatusNone)
+        throw std::logic_error("hy4 dfly: prepare local rank head before graph capture");
+    // Registration is address-wide. Keep a private Q8 fallback when ranking aliases a live head.
+    if (!df.private_rank_head) {
+        const auto bytes = row_bytes(8U, c.hidden) * c.vocab;
+        auto* copy = alloc<std::uint8_t>(bytes);
+        check(hipMemcpyAsync(copy, df.rank_head, bytes, hipMemcpyDeviceToDevice, s), "dfly private rank head");
+        df.rank_head = copy;
+        df.private_rank_head = true;
+        df.bytes += bytes;
+    }
+    register_dfly_iu4("df.rank_head", df.rank_head, c.vocab, c.hidden);
+    check(hipStreamSynchronize(s), "dfly rank head iu4 sync");
+    df.rank_iu4_pending = false;
 }
 
 // Load (after allocate_verify): the shard packed as blocks df.first + i (hy4/ref/hy4_dfly_pack.hpp), uploaded once.
@@ -179,33 +228,7 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
             throw std::runtime_error("hy4 hip forward: DFly2 KV-share layer is not an indexed 32-head layer of this pack");
     }
     const int dfly_iu4_mode = format == "q8" ? strix::envcfg::integer("STRIX_HY4_DFLY_IU4", 1) : 0;
-    int dfly_hip_dev = 0;
-    if (dfly_iu4_mode > 0) check(hipGetDevice(&dfly_hip_dev), "dfly iu4 device");
-    const auto register_dfly_iu4 = [&](const std::string& name, const std::uint8_t* dev_src,
-                                       std::uint32_t rows, std::uint32_t cols) -> bool {
-        if (dfly_iu4_mode <= 0 || cols % 64U != 0U ||
-            !strix::core::iu4_rows::supports_groups(cols / 64U))
-            return false;
-        // Keep the original LM head and rank bottlenecks out of the IU4 registry.
-        if (name == "dfly.lm_head" || name == "dfly.eh_proj" || name.starts_with("dfly.lc_") ||
-            name.ends_with(".attn_q_a.weight") || name.ends_with(".attn_kv_a_mqa.weight"))
-            return false;
-        const auto bytes = strix::core::onfly::copy_bytes(rows, cols);
-        void* d_iu4 = nullptr;
-        check(hipMalloc(&d_iu4, bytes), "dfly iu4 copy allocation");
-        auto lease = strix::lowbit_iu4::device_copy_backing(d_iu4, dfly_hip_dev);
-        auto* base = static_cast<std::uint8_t*>(d_iu4);
-        check(strix::core::convert_q8_0_iu4(
-                  dev_src, static_cast<int>(cols), static_cast<int>(rows), base,
-                  reinterpret_cast<std::uint16_t*>(base + strix::core::onfly::packed_bytes(
-                                                              strix::core::onfly::padded_outputs(rows), cols)),
-                  s, strix::core::iu4_scale_rule_mse),
-              "dfly iu4 copy");
-        strix::q6p::iu4::register_tensor(dev_src, {base, rows, cols, lease});
-        df.iu4_copies.emplace_back(dev_src, std::move(lease));
-        iu4.sources.insert(dev_src);
-        return true;
-    };
+    if (dfly_iu4_mode > 0) check(hipGetDevice(&df.iu4_device), "dfly iu4 device");
     {
         auto weights = dp::shard_weights(shard);
         const auto pack_fmt = dp::parse_pack_format(format);
@@ -345,7 +368,6 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
     // The uncorrected ranking only chooses the candidate shortlist (and supplies base logits for v4.1 logit correction):
     // Start from the FAST Q8_0 head when present, else use the shared ggml Q8_0 transcode.
     // Drafter numerics change acceptance only. EXACT keeps its BF16 decode head.
-    bool private_rank_head = false;
     if (!df.has_own_lm_head && head_q8 != nullptr) df.rank_head = head_q8;
     else {
         const auto& tw = df.has_own_lm_head ? t("dfly.lm_head") : t("output.weight");
@@ -359,7 +381,7 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
                   "dfly rank head q8 convert");
             check(hipStreamSynchronize(s), "dfly rank head q8 convert sync");
             df.rank_head = d;
-            private_rank_head = true;
+            df.private_rank_head = true;
             df.bytes += q8_bytes;
             // For v4.1 logit correction, ranking uses the Q8_0 copy and gather uses dfly.lc_out:
             // the BF16 upload of dfly.lm_head is unused after conversion, so free it.
@@ -371,19 +393,9 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
             }
         }
     }
-    if (tp.world == 1U && dfly_iu4_mode > 0 && c.hidden % 64U == 0U &&
-        strix::core::iu4_rows::supports_groups(c.hidden / 64U)) {
-        // Registration is address-wide. Keep a private Q8 fallback when ranking aliases a live head.
-        if (!private_rank_head) {
-            const auto bytes = row_bytes(8U, c.hidden) * c.vocab;
-            auto* copy = alloc<std::uint8_t>(bytes);
-            check(hipMemcpyAsync(copy, df.rank_head, bytes, hipMemcpyDeviceToDevice, s), "dfly private rank head");
-            df.rank_head = copy;
-            df.bytes += bytes;
-        }
-        register_dfly_iu4("df.rank_head", df.rank_head, c.vocab, c.hidden);
-        check(hipStreamSynchronize(s), "dfly rank head iu4 sync");
-    }
+    // enable_tp and the per-decode DFly shard selection happen after construction.
+    df.rank_iu4_pending = df.iu4_device >= 0 && c.hidden % 64U == 0U &&
+                          strix::core::iu4_rows::supports_groups(c.hidden / 64U);
     df.on = true;
     const char* lc_out_tag = "";
     if (use_lc) {
@@ -465,6 +477,8 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
         throw std::invalid_argument("hy4 hip forward: DFly2 proposals exceed logit_correction slots");
     if (!dfly_room(p, R) || df.history[bound].predecessor != p - 1U)
         throw std::invalid_argument("hy4 hip forward: DFly2 block position or predecessor");
+    // The block owner has selected the effective world. Finish setup before any stage capture.
+    prepare_dfly_rank_head();
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t nh = std::size_t{R} * h;
     vr.p0 = p;
