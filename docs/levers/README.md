@@ -625,7 +625,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_DECODER_REPLAY_ORACLE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_DECODE_LRU` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_DECODE_PREFETCH` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
-| `STRIX_DS41_DECODE_WIRE` | text | site | fast | **UNDOCUMENTED** |
+| `STRIX_DS41_DECODE_WIRE` | text | site | fast | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_DEFER_DECODER` | flag | on | unclassified | `docs/models/deepseek-v4.1/README.es.md` |
 | `STRIX_DS41_DENSE_FORM` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_DENSE_SELECT` | text | site | unclassified | `docs/engine/optimization-table.md` |
@@ -865,7 +865,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_W4A4_WEIGHT` | choice | site | fast | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_DS41_WB_STREAM` | text | site | profile | `docs/models/deepseek-v4.1/rtx-standalone.md` |
 | `STRIX_DS41_WEIGHT_HASHES` | text | site | unclassified | `docs/models/deepseek-v4.1/prepared-load.md` |
-| `STRIX_DS41_WIRE_INT8` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_WIRE_INT8` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DSRTX_STEP0_STATE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_EAGER_CODE_LOAD` | text | site | unclassified | `docs/engine/prefill/hc-output-wmma-qualification.md` |
 | `STRIX_EARLY_GATE_UP` | flag | off | unclassified | **UNDOCUMENTED** |

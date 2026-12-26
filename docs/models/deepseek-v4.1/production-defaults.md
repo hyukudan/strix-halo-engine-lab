@@ -608,6 +608,12 @@ See the [transport routing guide](../../coord/transport-routing.md).
   R6 window +2.9 %, prefill 8K +1.6 %, serve 8K TTFT -10 %, serve C2..C8
   +4..7 %, R1 -1 % (two host streams instead of four), batch tied.
   The same comparison found 2b at latency_qos_us 0 slower across these cells.
+- `STRIX_DS41_DECODE_WIRE=fp32` (also `f32`) is the default on every profile. Both ranks may opt into
+  `bf16` under FAST or TURBO, or `i8b64` under TURBO only. Both packed formats change bits and require
+  `STRIX_DS41_DECODE_XPORT=channel`, baseline off and `STRIX_DS41_OB_SPLIT=1`. They use one frame per join.
+  For 80 full-width joins of 5120 values, the predicted payload per row per direction is 1,638,400 bytes
+  in FP32, 819,200 in BF16 or 435,200 in i8b64 (64 codes and one FP32 scale per block), excluding framing.
+  INT8 decode awaits device quality and throughput checks. `STRIX_DS41_WIRE_INT8` controls prefill separately.
 - `STRIX_DS41_OB_SPLIT=K` (o_b exchange in K column chunks overlapping the products) is exact but slower on the host path (R6 +1.2 / +3 / +5 ms at K=2 / 4 / 8). It stays opt-in.
 - `STRIX_DS41_HALF_SUM_CHUNKS=K` (1 to 4, default 1) splits the batch decode MoE half sum on the decode Channel
   (`STRIX_DS41_DECODE_XPORT` channel route) into K row chunks. Each chunk is summed into its own TX slot and posted

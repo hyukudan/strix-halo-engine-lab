@@ -1590,7 +1590,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     v.deltas = m.site_deltas.p;
                     if (const std::uint32_t ob_k = ob_split(H); ob_k > 1U) {
                         if (m.decode_pair_join.packed())
-                            throw std::invalid_argument("STRIX_DS41_DECODE_WIRE=bf16 does not support STRIX_DS41_OB_SPLIT > 1");
+                            throw std::invalid_argument("packed STRIX_DS41_DECODE_WIRE does not support STRIX_DS41_OB_SPLIT > 1");
                         const std::uint32_t ob_c = H / ob_k;
                         const std::size_t ob_chunk = std::size_t{R} * ob_c;
                         const auto product = [&](std::uint32_t k) {

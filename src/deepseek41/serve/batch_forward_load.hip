@@ -1449,7 +1449,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                                          std::to_string(local_cap) + " vs " + std::to_string(peer_cap) + ")");
             m.decode_channel_capacity = static_cast<std::size_t>(local_cap);
         }
-        // STRIX_DS41_DECODE_WIRE=fp32|bf16 (default fp32, exact; bf16 = FAST/TURBO opt-in via shared xport codec).
+        // STRIX_DS41_DECODE_WIRE=fp32|bf16|i8b64 (default FP32, BF16 from FAST, INT8 only under TURBO).
         // Prefer the process's resolved profile (from --profile / Effective); fall back to STRIX_PROFILE only if
         // Effective has not run yet (direct callers / tests).
         const auto resolve_decode_wire_tier = []() -> profile::Name {
@@ -1462,21 +1462,19 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             const char* baseline_raw = ::strix::envcfg::lookup_unrecorded("STRIX_DS41_BASELINE");
             const bool baseline =
                 baseline_raw != nullptr && *baseline_raw != '\0' && std::string_view(baseline_raw) != "0";
-            const auto local_fmt =
-                batch_forward_detail::parse_ds41_decode_wire(::strix::envcfg::lookup_unrecorded("STRIX_DS41_DECODE_WIRE"), tier, baseline);
-            const auto local_word = static_cast<std::uint32_t>(local_fmt);
-            std::uint32_t peer_word = 0;
-            options.communicator->exchange_host(
-                {reinterpret_cast<const std::byte*>(&local_word), sizeof(local_word)},
-                {reinterpret_cast<std::byte*>(&peer_word), sizeof(peer_word)},
-                dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x64776972U, 0U});
-            if (local_word != peer_word)
-                throw std::runtime_error("deepseek41 batch forward: rank mismatch in STRIX_DS41_DECODE_WIRE (" +
-                                         std::string(xport::exchange_format_name(local_fmt)) + " vs " +
-                                         std::string(xport::exchange_format_name(static_cast<xport::ExchangeFormat>(peer_word))) + ")");
+            const auto local_fmt = batch_forward_detail::agree_decode_wire(
+                ::strix::envcfg::lookup_unrecorded("STRIX_DS41_DECODE_WIRE"), tier, baseline,
+                [&](std::uint32_t local_word) {
+                    std::uint32_t peer_word = 0;
+                    options.communicator->exchange_host(
+                        {reinterpret_cast<const std::byte*>(&local_word), sizeof(local_word)},
+                        {reinterpret_cast<std::byte*>(&peer_word), sizeof(peer_word)},
+                        dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x64776972U, 0U});
+                    return peer_word;
+                });
             if (local_fmt != xport::ExchangeFormat::f32) {
                 if (!m.decode_xport)
-                    throw std::invalid_argument("STRIX_DS41_DECODE_WIRE=bf16 requires STRIX_DS41_DECODE_XPORT=channel (both ranks)");
+                    throw std::invalid_argument("packed STRIX_DS41_DECODE_WIRE requires STRIX_DS41_DECODE_XPORT=channel (both ranks)");
                 const char* ob_raw = ::strix::envcfg::lookup_unrecorded("STRIX_DS41_OB_SPLIT");
                 const std::uint32_t ob_k = (ob_raw != nullptr && *ob_raw != '\0')
                                                ? static_cast<std::uint32_t>(std::strtoul(ob_raw, nullptr, 10))
@@ -1486,7 +1484,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                 options.communicator->exchange_host({&local_ob_split, 1U}, {&peer_ob_split, 1U},
                     dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x6f627370U, 0U});
                 if (local_ob_split != std::byte{0} || peer_ob_split != std::byte{0})
-                    throw std::invalid_argument("STRIX_DS41_DECODE_WIRE=bf16 does not support STRIX_DS41_OB_SPLIT > 1");
+                    throw std::invalid_argument("packed STRIX_DS41_DECODE_WIRE does not support STRIX_DS41_OB_SPLIT > 1");
             }
             m.decode_wire_fmt = local_fmt;
             if (m.decode_wire_fmt != xport::ExchangeFormat::f32)

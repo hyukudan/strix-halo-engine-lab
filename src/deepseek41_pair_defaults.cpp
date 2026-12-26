@@ -759,9 +759,8 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         r.packs = {"overlay source=off reason=STRIX_DS41_PACKS=0", "trellis source=off reason=STRIX_DS41_PACKS=0"};
     }
     if (app == App::prefill) put("STRIX_DS41_EXPERT_TP", "0");
-    // Turbo default: enable block-scaled INT8 (i8b64) half-sum wire compression unless either
-    // STRIX_DS41_WIRE_INT8 or STRIX_TP2_WIRE_INT8 is explicitly set (respecting =0 overrides).
-    // Outside turbo (exact, standard, fast, quality) exact FP32 / opt-in BF16 stays unchanged.
+    // Turbo prefill default only. Decode packing always requires explicit selection.
+    // Respect explicit STRIX_DS41_WIRE_INT8 and STRIX_TP2_WIRE_INT8 overrides.
     if (r.profile && r.profile->is_turbo() &&
         !set(env("STRIX_DS41_WIRE_INT8")) && !set(env("STRIX_TP2_WIRE_INT8"))) {
         put("STRIX_DS41_WIRE_INT8", "1");

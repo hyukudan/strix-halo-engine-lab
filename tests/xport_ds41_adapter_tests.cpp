@@ -1,3 +1,4 @@
+#include "deepseek41/serve/decode_wire.hpp"
 #include "xport/ds41_adapter.hpp"
 #include "strix/ds41_layer.hpp"
 #include <array>
@@ -51,7 +52,46 @@ Candidate combine(const Candidate& rank_zero, const Candidate& rank_one) {
     winner.finite = rank_zero.finite & rank_one.finite;
     return winner;
 }
+void decode_wire_test() {
+    using namespace strix::deepseek41::batch_forward_detail;
+    using F = strix::xport::ExchangeFormat;
+    using T = strix::profile::Name;
+    for (auto tier : {T::standard, T::quality, T::fast, T::turbo}) {
+        for (auto raw : {"", "fp32", "f32"}) require(parse_ds41_decode_wire(raw, tier, false) == F::f32);
+    }
+    require(parse_ds41_decode_wire("bf16", T::fast, false) == F::bf16);
+    const auto fmt = agree_decode_wire("i8b64", T::turbo, false, [](std::uint32_t word) { return word; });
+    require(fmt == F::i8b64);
+    for (auto rows : {1U, 8U, 16U}) {
+        const auto plan = strix::xport::plan_pair_join(fmt, rows, 5120, 1U << 20);
+        require(plan.format == fmt && plan.bytes == rows * 5440U);
+    }
+    auto rejected = [](const char* raw, T tier, bool baseline, std::uint32_t peer, std::uint32_t expected) {
+        unsigned calls = 0;
+        std::uint32_t sent = 0;
+        try {
+            agree_decode_wire(raw, tier, baseline, [&](std::uint32_t word) {
+                ++calls;
+                sent = word;
+                return peer;
+            });
+        } catch (const std::exception&) {
+            require(calls == 1 && sent == expected);
+            return;
+        }
+        require(false);
+    };
+    const auto i8 = static_cast<std::uint32_t>(fmt);
+    rejected("i8b64", T::turbo, false, 0, i8);
+    rejected("fp32", T::turbo, false, i8, 0);
+    rejected("i8b64", T::turbo, false, UINT32_MAX, i8);
+    rejected("i8b64", T::fast, false, i8, UINT32_MAX);
+    rejected("i8b64", T::standard, false, i8, UINT32_MAX);
+    rejected("i8b64", T::turbo, true, i8, UINT32_MAX);
+    rejected("i4b64", T::turbo, false, i8, UINT32_MAX);
+}
 void run() {
+    decode_wire_test();
     constexpr float infinity = std::numeric_limits<float>::infinity();
     const std::array<Candidate, 8> rank_zero{{
         {3, 9, 1}, {1, 2, 1}, {4, 9, 1}, {4, 2, 1},
