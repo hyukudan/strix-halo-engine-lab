@@ -784,6 +784,44 @@ void exercise_native() {
                     "zero-sync native subset reset_cache mismatch");
         }
     }
+    // Single-row cold-miss path with disk landings and hits_first=false (exercises
+    // early gate+up projection and device-side physical slot resolution when STRIX_EARLY_GATE_UP=1).
+    {
+        dc::TierSiteOptions eopts = opts;
+        eopts.ooo_subset = false;
+        eopts.hits_first = false;
+        eopts.native_mxfp4_fast = false;
+        eopts.marginal_shadow = false;
+        eopts.layer_span = {};
+        eopts.slots = 8;
+        eopts.spare_slots = eopts.spare_target = 2;
+        eopts.host_spares = 2;
+        eopts.pinned_units = 2;
+        eopts.host_bytes = 1ULL << 30;
+        eopts.disk_prefetch = true;
+        eopts.disk_queue = 4;
+        eopts.disk_landings = 8;
+        dc::TierSite esite(parsed, shape, eopts);
+        esite.begin_token(stream.get());
+        for (unsigned l = 0; l < eopts.layers; ++l) {
+            raw.zero();
+            y.zero();
+            esite.enqueue(l, 1U, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
+                          raw.get(), y.get(), {}, {}, stream.get(), nullptr, nullptr, nullptr, nullptr, nullptr, x.get(), false);
+            stream.sync();
+            const auto got_raw = raw.download(k * H);
+            const auto got_y = y.download(H);
+            const auto& exp_raw = samples.at(l * 2U);
+            const auto& exp_y = samples.at(l * 2U + 1U);
+            require(std::memcmp(exp_raw.data(), got_raw.data(), exp_raw.size() * sizeof(float)) == 0,
+                    "native early-eligible single-row raw mismatch");
+            require(std::memcmp(exp_y.data(), got_y.data(), exp_y.size() * sizeof(float)) == 0,
+                    "native early-eligible single-row combine mismatch");
+        }
+        esite.finish_segments(stream.get());
+        stream.sync();
+        esite.end_token(1U);
+    }
     std::puts("native MXFP4 direct-I/O decode, grouped prompt, zero-sync graph and bitwise span passed");
 }
 

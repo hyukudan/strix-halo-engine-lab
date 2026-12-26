@@ -53,8 +53,24 @@ static void run(unsigned n, bool fast) {
         check(strix::cuda::core::enqueue_mxfp4(v, nullptr, fast));
     }
     check(cudaDeviceSynchronize());
+    const std::vector<float> expected_act(act, act + 2*n*I), expected_raw(raw, raw + 2*n*H);
+    {
+        // Verify device-resolved single-group stage (direct=false) is bit-identical to enqueue_mxfp4.
+        check(cudaMemset(act, 0xff, 2*n*I*sizeof(float)));
+        check(cudaMemset(raw, 0xff, 2*n*H*sizeof(float)));
+        auto vs = v;
+        vs.groups = 1;
+        for (unsigned g = 0; g < 2; ++g) {
+            vs.first = g;
+            check(strix::cuda::core::enqueue_mxfp4_stage(vs, nullptr, fast, true, false));
+            check(strix::cuda::core::enqueue_mxfp4_stage(vs, nullptr, fast, false, false));
+        }
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(act, expected_act.data(), 2*n*I*sizeof(float)) ||
+            std::memcmp(raw, expected_raw.data(), 2*n*H*sizeof(float)))
+            throw std::runtime_error("device-resolved stage differs from enqueue_mxfp4");
+    }
     if (fast) {
-        const std::vector<float> expected_act(act, act + 2*n*I), expected_raw(raw, raw + 2*n*H);
         v.packed_x = managed<unsigned char>(strix::cuda::core::mxfp4_prompt_bytes(n,H,2*n,I));
         v.input_rows = n;
         v.entries = 2*n;

@@ -43,8 +43,9 @@ struct Mxfp4Subset : Mxfp4Routes {
     unsigned char index[capacity];
 };
 cudaError_t enqueue_mxfp4_subset(const Mxfp4Subset& view, cudaStream_t stream);
-// Single union group, arena points directly at its slot.
-cudaError_t enqueue_mxfp4_stage(Mxfp4Routes view, cudaStream_t stream, bool fast, bool gate);
+// Single union group. When direct is true, arena points directly at its slot;
+// when direct is false, the slot is resolved on device via experts[first] (and slot_of if set).
+cudaError_t enqueue_mxfp4_stage(Mxfp4Routes view, cudaStream_t stream, bool fast, bool gate, bool direct = true);
 // One preselected expert. Arena order is w1 codes/scales then w2 codes/scales.
 // Only arena, input, act, raw, hidden, inter and limit are used.
 cudaError_t enqueue_mxfp4_squared_row(Mxfp4Routes view, cudaStream_t stream);

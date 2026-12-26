@@ -1757,14 +1757,10 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
                         STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4(v, st, false));
                         return;
                     }
-                    unsigned physical_slot{};
-                    STRIX_CUDA_CHECK(cudaMemcpyAsync(&physical_slot, v.experts + j, sizeof(unsigned),
-                                                     cudaMemcpyDeviceToHost, st));
-                    STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
-                    v.arena += size_t(physical_slot)*s.expert_bytes();
                     STRIX_CUDA_CHECK(cudaMemcpyAsync(v.act + size_t(output)*s.inter, slot->payload(),
                                                      s.inter*sizeof(float), cudaMemcpyDeviceToDevice, st));
-                    STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4_stage(v, st, false, false));
+                    // Resolve the physical arena slot on device via v.experts[j] without draining `st`.
+                    STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4_stage(v, st, false, false, false));
                 } else if (slot) {
                     early.publish_a8(*slot, output, s.inter, gu.act.codes, gu.act.deltas, gu.act.sums);
                 } else {
