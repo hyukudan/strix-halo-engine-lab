@@ -126,6 +126,16 @@ constexpr std::uint64_t format_bits_per_element(Format f) noexcept {
     }
 }
 
+bool has_workload_counts(const LaunchSite& site) noexcept {
+    return site.macs > 0U || site.weight_bytes > 0U || site.state_bytes > 0U || site.bytes_written > 0U;
+}
+
+bool has_profile_rates(const device::Profile& profile) noexcept {
+    return profile.memory_gbytes_ps > 0.0 || profile.peaks.fp32 > 0.0 || profile.peaks.fp16 > 0.0 ||
+           profile.peaks.bf16 > 0.0 || profile.peaks.fp8 > 0.0 || profile.peaks.fp4 > 0.0 ||
+           profile.peaks.int8 > 0.0 || profile.peaks.int4 > 0.0;
+}
+
 LaunchSite default_launch_site(RowsClass rows, const graph::StageDecl* stage, Format format) noexcept {
     LaunchSite site{};
     site.rows = representative_rows(rows);
@@ -135,10 +145,31 @@ LaunchSite default_launch_site(RowsClass rows, const graph::StageDecl* stage, Fo
         site.macs = static_cast<std::uint64_t>(site.rows) * elements;
         const auto bits = format_bits_per_element(format);
         if (bits > 0U) site.weight_bytes = (elements * bits + 7U) / 8U;
-    } else {
-        site.macs = static_cast<std::uint64_t>(site.rows) * 4096ULL * 4096ULL;
     }
     return site;
+}
+
+EntryCost evaluate_missing_workload_cost(const KernelEntry& entry, const LaunchSite& site,
+                                         const device::Profile& profile,
+                                         const CostCalibration& calibration) noexcept {
+    EntryCost raw = entry.cost ? entry.cost(site, profile)
+                               : EntryCost{std::numeric_limits<double>::infinity(), site.weight_bytes,
+                                           site.state_bytes, site.macs, site.launches, site.bytes_written};
+    const std::uint32_t launches = raw.launches > 0U ? raw.launches : (site.launches > 0U ? site.launches : 1U);
+    raw.launches = launches;
+    raw.bytes_written = std::max(raw.bytes_written, site.bytes_written);
+    // Preserve explicit positive custom costs; treat zero-work roofline estimates (0.0 us)
+    // and +inf entries uniformly as unpriced so missing workload counts never fabricate a winner.
+    if (std::isfinite(raw.us) && raw.us > 0.0) {
+        const double overhead_us =
+            (std::isfinite(calibration.launch_overhead_us) && calibration.launch_overhead_us > 0.0)
+                ? calibration.launch_overhead_us * static_cast<double>(launches)
+                : 0.0;
+        raw.us += overhead_us;
+        return raw;
+    }
+    raw.us = std::numeric_limits<double>::infinity();
+    return raw;
 }
 
 double normalized_cost_us(double us) noexcept {
@@ -215,8 +246,8 @@ const KernelEntry* select_kernel(const Catalog& catalog, device::ArchMask arch, 
     const CostCalibration calibration = options.calibration ? *options.calibration : default_cost_calibration();
     LaunchSite eval_site = site;
     if (eval_site.rows == 0U) eval_site.rows = representative_rows(rows);
-    if (eval_site.macs == 0U && eval_site.weight_bytes == 0U && eval_site.state_bytes == 0U)
-        eval_site.macs = static_cast<std::uint64_t>(eval_site.rows) * 4096ULL * 4096ULL;
+    const bool has_counts = has_workload_counts(eval_site);
+    const bool has_rates = has_profile_rates(profile);
 
     const KernelEntry* best = nullptr;
     KernelKey best_key{op, form, weight, OperandClass::f32_fma, rows};
@@ -228,14 +259,29 @@ const KernelEntry* select_kernel(const Catalog& catalog, device::ArchMask arch, 
         const auto found = catalog.find(cand_key, arch);
         if (found.empty()) continue;
         const KernelEntry* cand = found.front();
-        const EntryCost cand_cost = calibrated_cost(*cand, eval_site, profile, calibration);
-        const double cand_peak = operand_peak_tops(act, profile.peaks, calibration.price_dp4a_from_fp32);
+        const EntryCost cand_cost = has_counts
+            ? calibrated_cost(*cand, eval_site, profile, calibration)
+            : evaluate_missing_workload_cost(*cand, eval_site, profile, calibration);
+        const bool use_peak_tiebreak =
+            has_counts || options.missing_cost_policy == MissingCostPolicy::prefer_qualified_incumbent;
+        const double cand_peak =
+            use_peak_tiebreak ? operand_peak_tops(act, profile.peaks, calibration.price_dp4a_from_fp32) : 0.0;
         if (better_candidate(cand, cand_cost, cand_peak, best, best_cost, best_peak, options.allow_bit_changing)) {
             best = cand;
             best_key = cand_key;
             best_cost = cand_cost;
             best_peak = cand_peak;
         }
+    }
+    if (options.fallback_reason) {
+        SelectionFallbackReason reason = SelectionFallbackReason::none;
+        if (best) {
+            if (!has_counts && !has_rates) reason = SelectionFallbackReason::missing_workload_and_profile;
+            else if (!has_counts) reason = SelectionFallbackReason::missing_workload_counts;
+            else if (!has_rates && !std::isfinite(best_cost.us)) reason = SelectionFallbackReason::unmeasured_arch_profile;
+            else if (!std::isfinite(best_cost.us)) reason = SelectionFallbackReason::cost_unpriced;
+        }
+        *options.fallback_reason = reason;
     }
     key = best_key;
     return best;
@@ -265,7 +311,9 @@ Lowering lower(const graph::ModelDecl& model, Backend backend, device::ArchMask 
                 } else if (s.kernels == 0U) {
                     row.kind = LowerKind::fused;
                 } else {
-                    row.entry = find(backend, arch, target(backend, s.op, row.form, row.format), rows, s, row.format, options, row.key);
+                    LowerOptions stage_opts = options;
+                    stage_opts.fallback_reason = &row.fallback_reason;
+                    row.entry = find(backend, arch, target(backend, s.op, row.form, row.format), rows, s, row.format, stage_opts, row.key);
                     if (!row.entry)
                         out.missing.push_back(g.id + "/" + row.stage + " " + std::string(op_name(s.op)) + ":" + row.form +
                                               "/" + std::string(format_name(row.format)));
