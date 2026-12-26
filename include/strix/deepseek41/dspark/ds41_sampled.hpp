@@ -110,18 +110,44 @@ struct SampledWindow {
         return true;
     }
 
-    template<class Drafter, class Times>
-    unsigned generate(Drafter& device, TokenSampler& sampler, unsigned anchor, std::uint64_t position,
+    template<class Drafter, class Request, class Times>
+    unsigned generate(Drafter& device, Request& request, unsigned anchor, std::uint64_t position,
                       unsigned room, unsigned fixed, Times* times) {
+        auto& sampler = request.target;
+        const bool penalize = sampler.policy().temperature > 0 && request.penalties && request.penalties->active();
+        std::vector<penalty_detail::Counts> staged;
+        std::vector<float> dense, compact;
+        if (penalize) {
+            staged.reserve(block_size);
+            dense.resize(vocab);
+        }
         chain.draft.tokens[0] = anchor;
         const auto limit = std::min({room, block_size, fixed ? fixed : block_size});
         device.sample_markov(anchor, limit, times, [&](auto scores, auto ids) {
             spec::DraftFeatures forecast;
-            auto law = SampledDraft::quantize(make_token_distribution(scores, ids, sampler.policy()), forecast);
+            std::span<const float> row = scores;
+            if (penalize) {
+                // DSpark columns are a subset in drafter order. Transform in target ID space.
+                if (scores.size() != ids.size()) throw std::logic_error("DSpark draft logits shape");
+                std::fill(dense.begin(), dense.end(), 0.F);
+                for (std::size_t i = 0; i < ids.size(); ++i) dense.at(ids[i]) = scores[i];
+                ::strix::serve::apply_indexed_logit_transform(dense, request.plan, {}, request.reply, staged);
+                compact.resize(ids.size());
+                for (std::size_t i = 0; i < ids.size(); ++i) compact[i] = dense[ids[i]];
+                row = compact;
+            }
+            auto law = SampledDraft::quantize(make_token_distribution(row, ids, sampler.policy()), forecast);
             if (!admit(sampler.policy().temperature, forecast, fixed != 0)) return vocab;
             chain.append(std::move(law), forecast, sampler.draft_uniform(position + chain.q.size() + 1));
             sampler.count_draft();
-            return chain.draft.tokens[chain.q.size()];
+            const auto token = chain.draft.tokens[chain.q.size()];
+            if (penalize) {
+                const auto it = std::find_if(staged.begin(), staged.end(),
+                                             [token](auto entry) { return entry.first == token; });
+                if (it == staged.end()) staged.emplace_back(token, 1U);
+                else ++it->second;
+            }
+            return token;
         });
         return static_cast<unsigned>(chain.q.size());
     }

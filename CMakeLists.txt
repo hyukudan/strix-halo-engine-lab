@@ -3415,6 +3415,11 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-spec-frozen-costs-test)
     add_test(NAME strix-spec-frozen-costs-test COMMAND strix-spec-frozen-costs-test)
 
+    add_executable(strix-ds41-sampled-tests tests/ds41_sampled_tests.cpp)
+    target_link_libraries(strix-ds41-sampled-tests PRIVATE strix_spec)
+    strix_target_warnings(strix-ds41-sampled-tests)
+    add_test(NAME strix-ds41-sampled-tests COMMAND strix-ds41-sampled-tests)
+
     add_executable(strix-spec-sampled-rows-tests tests/spec_sampled_rows_tests.cpp)
     target_link_libraries(strix-spec-sampled-rows-tests PRIVATE strix_core strix_spec)
     strix_target_warnings(strix-spec-sampled-rows-tests)

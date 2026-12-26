@@ -3386,7 +3386,7 @@ int main(int argc, char** argv) {
                 if (sampled && remaining > 1U) {
                     DeviceScope ds(ddev);
                     const auto td = std::chrono::steady_clock::now();
-                    k = sampled->generate(*drafter, request_sampler->target, next, pos,
+                    k = sampled->generate(*drafter, *request_sampler, next, pos,
                         std::min(max_rows, remaining) - 1U, fixed_drafts, &dtimes);
                     d = sampled->chain.draft;
                     draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count();
