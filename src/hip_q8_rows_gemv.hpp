@@ -624,30 +624,67 @@ __global__ __launch_bounds__(kThreads) void project_rows_stepped_kernel(Site sit
         [&](unsigned step, unsigned buffer) {
             if (!valid) return;
             const Input* window = reinterpret_cast<const Input*>(lds + buffer * (Rows * Vectors));
+            // For Pairs >= 12 (Rows = 6..8 with Outs = 2), unrolling Span and scheduling across rows
+            // inflates live ranges past 256 VGPRs (68..392 B/lane spills on stock FP32 sites) and
+            // past the 192-VGPR gfx1151 occupancy cliff. Rolling Span and fencing per-row FMA groups
+            // kills all spills and keeps every 6..8-row site <= 180 VGPRs while preserving Outs = 2
+            // LDS reuse and leaving Rows <= 5 untouched.
+            constexpr bool kFence = Pairs >= 12U;
+            if constexpr (kFence) {
+#pragma nounroll
+                for (unsigned s = 0; s < Span; ++s) {
+                    const std::uint32_t local = 256U * s + 8U * lane, base = step * Columns + local;
+                    if (base >= width) break;
+                    const auto current = next[0];
 #pragma unroll
-            for (unsigned s = 0; s < Span; ++s) {
-                const std::uint32_t local = 256U * s + 8U * lane, base = step * Columns + local;
-                if (base >= width) break;
-                const auto current = next[0];
+                    for (unsigned d = 1; d < Depth; ++d) next[d - 1U] = next[d];
+                    if (base + 256U * Depth < width) next[Depth - 1U].load(w, base + 256U * Depth);
+                    float coefficient[Outs][8];
 #pragma unroll
-                for (unsigned d = 1; d < Depth; ++d) next[d - 1U] = next[d];
-                if (base + 256U * Depth < width) next[Depth - 1U].load(w, base + 256U * Depth);
-                float coefficient[Outs][8];
+                    for (unsigned o = 0; o < Outs; ++o) {
+                        const std::uint64_t codes = Format::codes(current, o, base);
 #pragma unroll
-                for (unsigned o = 0; o < Outs; ++o) {
-                    const std::uint64_t codes = Format::codes(current, o, base);
+                        for (unsigned l = 0; l < 8U; ++l)
+                            coefficient[o][l] = Site::coefficient(Format::scale(current, o), static_cast<std::int8_t>(codes >> (8U * l)));
+                    }
+                    __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-                    for (unsigned l = 0; l < 8U; ++l)
-                        coefficient[o][l] = Site::coefficient(Format::scale(current, o), static_cast<std::int8_t>(codes >> (8U * l)));
+                    for (unsigned r = 0; r < Rows; ++r) {
+                        float x[8];
+                        load8(window + r * Columns + local, x);
+#pragma unroll
+                        for (unsigned o = 0; o < Outs; ++o)
+#pragma unroll
+                            for (unsigned l = 0; l < 8U; ++l) Site::fma(v[(o * Rows + r) * 8U + l], coefficient[o][l], x[l]);
+                        __builtin_amdgcn_sched_barrier(0);
+                    }
                 }
+            } else {
 #pragma unroll
-                for (unsigned r = 0; r < Rows; ++r) {
-                    float x[8];
-                    load8(window + r * Columns + local, x);
+                for (unsigned s = 0; s < Span; ++s) {
+                    const std::uint32_t local = 256U * s + 8U * lane, base = step * Columns + local;
+                    if (base >= width) break;
+                    const auto current = next[0];
 #pragma unroll
-                    for (unsigned o = 0; o < Outs; ++o)
+                    for (unsigned d = 1; d < Depth; ++d) next[d - 1U] = next[d];
+                    if (base + 256U * Depth < width) next[Depth - 1U].load(w, base + 256U * Depth);
+                    float coefficient[Outs][8];
 #pragma unroll
-                        for (unsigned l = 0; l < 8U; ++l) Site::fma(v[(o * Rows + r) * 8U + l], coefficient[o][l], x[l]);
+                    for (unsigned o = 0; o < Outs; ++o) {
+                        const std::uint64_t codes = Format::codes(current, o, base);
+#pragma unroll
+                        for (unsigned l = 0; l < 8U; ++l)
+                            coefficient[o][l] = Site::coefficient(Format::scale(current, o), static_cast<std::int8_t>(codes >> (8U * l)));
+                    }
+#pragma unroll
+                    for (unsigned r = 0; r < Rows; ++r) {
+                        float x[8];
+                        load8(window + r * Columns + local, x);
+#pragma unroll
+                        for (unsigned o = 0; o < Outs; ++o)
+#pragma unroll
+                            for (unsigned l = 0; l < 8U; ++l) Site::fma(v[(o * Rows + r) * 8U + l], coefficient[o][l], x[l]);
+                    }
                 }
             }
         });
