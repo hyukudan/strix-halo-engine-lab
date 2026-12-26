@@ -65,6 +65,16 @@ __device__ float block_sum(float v, float* sh) {
     return t;
 }
 
+__device__ float block_max(float v, float* sh) {
+    for (unsigned o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFU, v, o));
+    if ((threadIdx.x & 31U) == 0) sh[threadIdx.x >> 5U] = v;
+    __syncthreads();
+    float t = __int_as_float(0xff800000);
+    for (unsigned i = 0; i < blockDim.x / 32U; ++i) t = fmaxf(t, sh[i]);
+    __syncthreads();
+    return t;
+}
+
 // One block per row; two passes over the row (mean, then centred square sum); each thread rewrites only what it read.
 __global__ __launch_bounds__(256) void norm_kernel(const float* x, float* y, unsigned width, const float* w, const float* b, float eps, unsigned kind) {
     __shared__ float sh[8];
@@ -189,11 +199,13 @@ __global__ __launch_bounds__(256) void act_kernel(const float* mid, float* act, 
 unsigned blocks_of(std::size_t count) { return static_cast<unsigned>((count + 255U) / 256U); }
 
 template<class T>
-__global__ void pack(const float* x, T* hi, T* lo, std::size_t count) {
+__global__ void pack(const float* __restrict__ x, T* __restrict__ hi, T* __restrict__ lo, std::size_t count) {
     const std::size_t i = blockIdx.x * 256ULL + threadIdx.x;
     if (i >= count) return;
-    hi[i] = T(x[i]);
-    if (lo) lo[i] = T(x[i] - float(hi[i]));
+    const float v = x[i];
+    const T h = T(v);
+    hi[i] = h;
+    if (lo) lo[i] = T(v - float(h));
 }
 
 __global__ void finish(const float* product, const float* bias, float* y, unsigned n, std::size_t count, bool add) {
@@ -203,21 +215,169 @@ __global__ void finish(const float* product, const float* bias, float* y, unsign
     y[i] = add ? y[i] + v : v;
 }
 
-// One warp per query, scores contiguous along the key dimension.
-__global__ void probabilities(const float* scores, __nv_bfloat16* p, std::size_t plane, unsigned n) {
-    const auto offset = std::size_t{blockIdx.x} * n;
-    scores += offset;
-    p += offset;
+__device__ __forceinline__ void store_split_bf16(float value, __nv_bfloat16* __restrict__ hi_dst,
+                                                 __nv_bfloat16* __restrict__ lo_dst) {
+    const __nv_bfloat16 hi = __float2bfloat16(value);
+    *hi_dst = hi;
+    *lo_dst = __float2bfloat16(value - __bfloat162float(hi));
+}
+
+constexpr unsigned kProbWarps = 4;
+constexpr unsigned kProbSmemMaxN = 10240;
+
+// Softmax + compensated BF16 hi/lo split: single global read & single expf per score for n <= 256 (4 warps/block).
+__global__ __launch_bounds__(kProbWarps * 32)
+void probabilities_warp(const float* __restrict__ scores, __nv_bfloat16* __restrict__ p,
+                        std::size_t plane, unsigned total_rows, unsigned n) {
+    const unsigned warp = threadIdx.x >> 5U;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned row = blockIdx.x * kProbWarps + warp;
+    if (row >= total_rows) return;
+    const auto offset = std::size_t{row} * n;
+    const float* row_scores = scores + offset;
+    __nv_bfloat16* row_p = p + offset;
+    float reg[8];
     float top = __int_as_float(0xff800000);
-    for (unsigned j = threadIdx.x; j < n; j += 32) top = fmaxf(top, scores[j]);
-    for (int i = 16; i; i /= 2) top = fmaxf(top, __shfl_xor_sync(0xffffffff, top, i));
-    float sum = 0;
-    for (unsigned j = threadIdx.x; j < n; j += 32) sum += expf(scores[j] - top);
-    for (int i = 16; i; i /= 2) sum += __shfl_xor_sync(0xffffffff, sum, i);
-    for (unsigned j = threadIdx.x; j < n; j += 32) {
-        const float value = expf(scores[j] - top) / sum;
-        p[j] = __float2bfloat16(value);
-        p[plane + j] = __float2bfloat16(value - float(p[j]));
+#pragma unroll
+    for (unsigned k = 0; k < 8U; ++k) {
+        const unsigned j = lane + k * 32U;
+        if (j < n) {
+            const float s = row_scores[j];
+            reg[k] = s;
+            top = fmaxf(top, s);
+        }
+    }
+    for (unsigned o = 16; o; o >>= 1) top = fmaxf(top, __shfl_xor_sync(0xFFFFFFFFU, top, o));
+    float sum = 0.0F;
+#pragma unroll
+    for (unsigned k = 0; k < 8U; ++k) {
+        const unsigned j = lane + k * 32U;
+        if (j < n) {
+            const float e = expf(reg[k] - top);
+            reg[k] = e;
+            sum += e;
+        }
+    }
+    for (unsigned o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFU, sum, o);
+    const float inv_sum = 1.0F / sum;
+#pragma unroll
+    for (unsigned k = 0; k < 8U; ++k) {
+        const unsigned j = lane + k * 32U;
+        if (j < n) store_split_bf16(reg[k] * inv_sum, row_p + j, row_p + plane + j);
+    }
+}
+
+// Single global read & single expf per score cached in registers for 256 < n <= 4096 (one 256-thread block per query).
+template<unsigned kItems>
+__global__ __launch_bounds__(256)
+void probabilities_block_reg(const float* __restrict__ scores, __nv_bfloat16* __restrict__ p,
+                             std::size_t plane, unsigned n) {
+    __shared__ float sh[8];
+    const auto offset = std::size_t{blockIdx.x} * n;
+    const float* row_scores = scores + offset;
+    __nv_bfloat16* row_p = p + offset;
+    float reg[kItems];
+    float top = __int_as_float(0xff800000);
+#pragma unroll
+    for (unsigned k = 0; k < kItems; ++k) {
+        const unsigned j = threadIdx.x + k * 256U;
+        if (j < n) {
+            const float s = row_scores[j];
+            reg[k] = s;
+            top = fmaxf(top, s);
+        }
+    }
+    top = block_max(top, sh);
+    float sum = 0.0F;
+#pragma unroll
+    for (unsigned k = 0; k < kItems; ++k) {
+        const unsigned j = threadIdx.x + k * 256U;
+        if (j < n) {
+            const float e = expf(reg[k] - top);
+            reg[k] = e;
+            sum += e;
+        }
+    }
+    const float inv_sum = 1.0F / block_sum(sum, sh);
+#pragma unroll
+    for (unsigned k = 0; k < kItems; ++k) {
+        const unsigned j = threadIdx.x + k * 256U;
+        if (j < n) store_split_bf16(reg[k] * inv_sum, row_p + j, row_p + plane + j);
+    }
+}
+
+// Single global read & single expf per score staged in shared memory for 4096 < n <= kProbSmemMaxN.
+__global__ __launch_bounds__(256)
+void probabilities_block_smem(const float* __restrict__ scores, __nv_bfloat16* __restrict__ p,
+                              std::size_t plane, unsigned n) {
+    extern __shared__ float sm[];
+    float* sh = sm;
+    float* buf = sm + 8;
+    const auto offset = std::size_t{blockIdx.x} * n;
+    const float* row_scores = scores + offset;
+    __nv_bfloat16* row_p = p + offset;
+    float top = __int_as_float(0xff800000);
+    for (unsigned j = threadIdx.x; j < n; j += 256U) {
+        const float s = row_scores[j];
+        buf[j] = s;
+        top = fmaxf(top, s);
+    }
+    top = block_max(top, sh);
+    float sum = 0.0F;
+    for (unsigned j = threadIdx.x; j < n; j += 256U) {
+        const float e = expf(buf[j] - top);
+        buf[j] = e;
+        sum += e;
+    }
+    const float inv_sum = 1.0F / block_sum(sum, sh);
+    for (unsigned j = threadIdx.x; j < n; j += 256U) {
+        store_split_bf16(buf[j] * inv_sum, row_p + j, row_p + plane + j);
+    }
+}
+
+// Two-pass online softmax fallback for arbitrary n > kProbSmemMaxN (2 global reads instead of 3).
+__global__ __launch_bounds__(256)
+void probabilities_block_online(const float* __restrict__ scores, __nv_bfloat16* __restrict__ p,
+                                std::size_t plane, unsigned n) {
+    __shared__ float sh[8];
+    const auto offset = std::size_t{blockIdx.x} * n;
+    const float* row_scores = scores + offset;
+    __nv_bfloat16* row_p = p + offset;
+    float top = __int_as_float(0xff800000);
+    float sum = 0.0F;
+    for (unsigned j = threadIdx.x; j < n; j += 256U) {
+        const float s = row_scores[j];
+        if (s > top) {
+            sum = sum * expf(top - s) + 1.0F;
+            top = s;
+        } else {
+            sum += expf(s - top);
+        }
+    }
+    const float global_top = block_max(top, sh);
+    const float rescaled = sum > 0.0F ? sum * expf(top - global_top) : 0.0F;
+    const float inv_sum = 1.0F / block_sum(rescaled, sh);
+    for (unsigned j = threadIdx.x; j < n; j += 256U) {
+        store_split_bf16(expf(row_scores[j] - global_top) * inv_sum, row_p + j, row_p + plane + j);
+    }
+}
+
+void launch_probabilities(const float* scores, __nv_bfloat16* p, std::size_t plane, unsigned total_rows, unsigned n,
+                          cudaStream_t s) {
+    if (!total_rows || !n) return;
+    if (n <= 256U) {
+        probabilities_warp<<<(total_rows + kProbWarps - 1U) / kProbWarps, kProbWarps * 32U, 0, s>>>(
+            scores, p, plane, total_rows, n);
+    } else if (n <= 1024U) {
+        probabilities_block_reg<4U><<<total_rows, 256U, 0, s>>>(scores, p, plane, n);
+    } else if (n <= 2048U) {
+        probabilities_block_reg<8U><<<total_rows, 256U, 0, s>>>(scores, p, plane, n);
+    } else if (n <= 4096U) {
+        probabilities_block_reg<16U><<<total_rows, 256U, 0, s>>>(scores, p, plane, n);
+    } else if (n <= kProbSmemMaxN) {
+        probabilities_block_smem<<<total_rows, 256U, sizeof(float) * (8U + n), s>>>(scores, p, plane, n);
+    } else {
+        probabilities_block_online<<<total_rows, 256U, 0, s>>>(scores, p, plane, n);
     }
 }
 
@@ -300,7 +460,7 @@ void tensor_attention(cublasHandle_t handle, cudaStream_t s, const float* x, flo
                 key, CUDA_R_16BF, stride, d, query, CUDA_R_16BF, stride, d,
                 term ? &one : &zero, scores, CUDA_R_32F, n, batch, heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         }
-        probabilities<<<heads * rows, 32, 0, s>>>(scores, p, plane, n);
+        launch_probabilities(scores, p, plane, heads * rows, n, s);
         for (int term = 0; term < 3; ++term) {
             const auto* value = q + 2 * width + (term == 1 ? count : 0);
             const auto* prob = p + (term == 2 ? plane : 0);
