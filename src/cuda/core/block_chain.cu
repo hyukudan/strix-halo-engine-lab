@@ -78,26 +78,49 @@ __device__ __forceinline__ float dot8_nibble_f32(std::uint32_t packed, float4 x0
     return s;
 }
 
+__device__ __forceinline__ ::strix::head_argmax::Pick merge_shfl_xor(::strix::head_argmax::Pick p, unsigned d) {
+    ::strix::head_argmax::Pick o;
+    o.value = __shfl_xor_sync(0xffffffffU, p.value, d);
+    o.index = __shfl_xor_sync(0xffffffffU, p.index, d);
+    o.nonfinite = __shfl_xor_sync(0xffffffffU, p.nonfinite, d);
+    return ::strix::head_argmax::merge(p, o);
+}
+
+// Single-warp reduction over `kWarps` (power-of-two <= 32) warp winners stored in shared memory.
+// Valid in warp 0, lane 0.
+template <unsigned kWarps>
+__device__ __forceinline__ ::strix::head_argmax::Pick finish_warp_winners(
+    const ::strix::head_argmax::Pick* s_warp, unsigned warp_lane) {
+    static_assert(kWarps >= 1U && kWarps <= 32U && (kWarps & (kWarps - 1U)) == 0U);
+    ::strix::head_argmax::Pick p = (warp_lane < kWarps) ? s_warp[warp_lane] : ::strix::head_argmax::Pick{};
+#pragma unroll
+    for (unsigned d = kWarps / 2U; d > 0U; d >>= 1U) {
+        p = merge_shfl_xor(p, d);
+    }
+    return p;
+}
+
 template <LogitCorrWeightFormat Fmt>
 __global__ __launch_bounds__(256) void full_vocab_lc_argmax_partials_kernel(
     const float* __restrict__ base_logits_row, const std::uint8_t* __restrict__ lc_out,
     const float* __restrict__ lc_lat, float slot_scale, std::uint32_t vocab, std::uint32_t lc_rank,
     ::strix::head_argmax::Pick* __restrict__ partials) {
     constexpr unsigned kThreads = 256U;
+    constexpr unsigned kWarps = kThreads / 32U;
     constexpr unsigned kGroupLanes = 16U;
     constexpr unsigned kRowsPerBlock = kThreads / kGroupLanes;
     constexpr unsigned kMaxSharedLat = 512U;
 
     __shared__ __align__(16) float s_lat[kMaxSharedLat];
-    __shared__ ::strix::head_argmax::Pick s_part[kRowsPerBlock];
+    __shared__ ::strix::head_argmax::Pick s_warp[kWarps];
 
     const bool use_shared_lat = lc_rank <= kMaxSharedLat;
     if (use_shared_lat) {
         for (std::uint32_t c = threadIdx.x; c < lc_rank; c += kThreads) {
             s_lat[c] = lc_lat[c];
         }
+        __syncthreads();
     }
-    __syncthreads();
     const float* const lat = use_shared_lat ? s_lat : lc_lat;
 
     const unsigned group = static_cast<unsigned>(threadIdx.x) / kGroupLanes;
@@ -282,40 +305,45 @@ __global__ __launch_bounds__(256) void full_vocab_lc_argmax_partials_kernel(
         }
     }
 
-    if (lane == 0U) s_part[group] = best;
+    // Each 32-lane warp holds two 16-lane row-group winners at warp lanes 0 and 16 (other lanes hold identity Pick{}).
+    const unsigned warp = static_cast<unsigned>(threadIdx.x) >> 5U;
+    const unsigned warp_lane = static_cast<unsigned>(threadIdx.x) & 31U;
+    best = merge_shfl_xor(best, 16U);
+    if (warp_lane == 0U) s_warp[warp] = best;
     __syncthreads();
-    for (unsigned stride = kRowsPerBlock / 2U; stride > 0U; stride >>= 1U) {
-        if (threadIdx.x < stride) {
-            s_part[threadIdx.x] = ::strix::head_argmax::merge(s_part[threadIdx.x], s_part[threadIdx.x + stride]);
-        }
-        __syncthreads();
+    if (warp == 0U) {
+        const auto winner = finish_warp_winners<kWarps>(s_warp, warp_lane);
+        if (warp_lane == 0U) partials[blockIdx.x] = winner;
     }
-    if (threadIdx.x == 0U) partials[blockIdx.x] = s_part[0];
 }
 
 __global__ __launch_bounds__(256) void full_vocab_lc_argmax_finish_kernel(
     const ::strix::head_argmax::Pick* __restrict__ partials, std::uint32_t count,
     std::uint32_t* __restrict__ out_token, std::uint32_t* __restrict__ out_status) {
-    __shared__ ::strix::head_argmax::Pick s_part[256];
+    constexpr unsigned kThreads = 256U;
+    constexpr unsigned kWarps = kThreads / 32U;
+    __shared__ ::strix::head_argmax::Pick s_warp[kWarps];
     const unsigned tid = static_cast<unsigned>(threadIdx.x);
+    const unsigned warp = tid >> 5U;
+    const unsigned warp_lane = tid & 31U;
     ::strix::head_argmax::Pick p{};
-    for (std::uint32_t i = tid; i < count; i += 256U) {
+    for (std::uint32_t i = tid; i < count; i += kThreads) {
         p = ::strix::head_argmax::merge(p, partials[i]);
     }
-    s_part[tid] = p;
-    __syncthreads();
-    for (unsigned stride = 128U; stride > 0U; stride >>= 1U) {
-        if (tid < stride) {
-            s_part[tid] = ::strix::head_argmax::merge(s_part[tid], s_part[tid + stride]);
-        }
-        __syncthreads();
+#pragma unroll
+    for (unsigned d = 16U; d > 0U; d >>= 1U) {
+        p = merge_shfl_xor(p, d);
     }
-    if (tid == 0U) {
-        const auto best = s_part[0];
-        const bool bad = (best.nonfinite != 0U) || (best.index == ::strix::head_argmax::kNone);
-        *out_token = bad ? 0U : best.index;
-        if (out_status != nullptr) {
-            *out_status = bad ? 1U : 0U;
+    if (warp_lane == 0U) s_warp[warp] = p;
+    __syncthreads();
+    if (warp == 0U) {
+        const auto best = finish_warp_winners<kWarps>(s_warp, warp_lane);
+        if (warp_lane == 0U) {
+            const bool bad = (best.nonfinite != 0U) || (best.index == ::strix::head_argmax::kNone);
+            *out_token = bad ? 0U : best.index;
+            if (out_status != nullptr) {
+                *out_status = bad ? 1U : 0U;
+            }
         }
     }
 }
