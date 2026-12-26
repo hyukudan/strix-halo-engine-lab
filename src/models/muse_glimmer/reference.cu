@@ -1685,7 +1685,7 @@ public:
             if (int8_wire_) want |= 2U;
             if (want_mlp_iu4a4) want |= 4U;
             want |= pair::int8_g256_wire::encode_decode_compact_wire(decode_wire_) << 3U;
-            if (local_peaks_) want |= 16U;
+            if (local_peaks_) want |= 32U;
 #endif
             peer_->exchange(std::as_bytes(std::span(&want,1)),std::as_writable_bytes(std::span(&peer_want,1)));
             sharded_draft_ = (want & 1U) && (peer_want & 1U);
@@ -1696,7 +1696,7 @@ public:
             want_mlp_iu4a4 = (want & 4U) && (peer_want & 4U);
             decode_wire_ = pair::int8_g256_wire::negotiate_decode_compact_wire(
                 decode_wire_, pair::int8_g256_wire::decode_decode_compact_wire((peer_want >> 3U) & 3U));
-            local_peaks_ = (want & 16U) && (peer_want & 16U);
+            local_peaks_ = (want & 32U) && (peer_want & 32U);
             ar_chunks_ = static_cast<unsigned>(envcfg::number<int>("STRIX_TP2_AR_CHUNKS", int8_wire_ ? 3 : 4, 1, 5));
 #endif
         }
