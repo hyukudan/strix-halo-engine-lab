@@ -173,10 +173,10 @@ __device__ inline void decode(const Raw<Count, R>& raw, float (&out)[Count]) {
     }
 }
 
-template <unsigned Group, unsigned Tile, unsigned Count, Read R, bool Custom, unsigned Batch>
+template <unsigned Group, unsigned Tile, unsigned Count, Read R, bool Custom, unsigned Batch, unsigned Stride = 8U>
 __device__ inline void accumulate_values(const Kv& kv, std::uint64_t begin, unsigned count, unsigned first, unsigned at,
                                          const float (&prob)[Group][Tile], float (&acc)[Group][Count]) {
-    dk::ordered_batches<Batch>(first, 8U, count,
+    dk::ordered_batches<Batch>(first, Stride, count,
         [&](unsigned j) { return fetch<Count, R, true, Custom>(kv, begin + j, at); },
         [&](unsigned j, const Raw<Count, R>& raw) {
             float v[Count];
@@ -207,7 +207,7 @@ __device__ inline void split_body(const Args& a, const float* q, const Kv& kv, f
     const unsigned lane = threadIdx.x % 32U, wave = core::wave_index(threadIdx.x);
     float* out = partials + (std::size_t(row) * a.kv_heads + kvh) * gridDim.y * std::size_t(stride) + std::size_t(tile) * stride;
     {
-        constexpr unsigned batch = 4U;  // keys of one wave in flight
+        constexpr unsigned batch = (Group * per_lane > 64U) ? 2U : 4U;  // keys of one wave in flight
         float query[Group][per_lane];
         const float* qrow = q + (std::size_t(row) * a.heads + kvh * Group) * Dim + per_lane * lane;
 #pragma unroll
@@ -271,24 +271,29 @@ __device__ inline void split_body(const Args& a, const float* q, const Kv& kv, f
     __syncthreads();
     {
         constexpr unsigned per_wave = Dim / waves;
-        const unsigned sub = lane % 4U, first = lane / 4U;
-        const unsigned at = kvh * Dim + wave * per_wave + sub * per_lane;
-        float acc[Group][per_lane];
+        constexpr bool split_v = (Group * per_lane > 64U && per_lane == 16U);
+        constexpr unsigned v_count = split_v ? 8U : per_lane;
+        constexpr unsigned v_subs = per_wave / v_count;
+        constexpr unsigned v_stride = 32U / v_subs;
+        const unsigned sub = lane % v_subs, first = lane / v_subs;
+        const unsigned at = kvh * Dim + wave * per_wave + sub * v_count;
+        float acc[Group][v_count];
 #pragma unroll
         for (unsigned h = 0; h < Group; ++h)
 #pragma unroll
-            for (unsigned e = 0; e < per_lane; ++e)
+            for (unsigned e = 0; e < v_count; ++e)
                 acc[h][e] = 0.0F;
-        accumulate_values<Group, Tile, per_lane, R, Custom, ValueBatch>(kv, begin, count, first, at, prob, acc);
-        xor_add_acc<4U>(acc);
+        accumulate_values<Group, Tile, v_count, R, Custom, ValueBatch, v_stride>(kv, begin, count, first, at, prob, acc);
+        if constexpr (!split_v)
+            xor_add_acc<4U>(acc);
         xor_add_acc<8U>(acc);
         xor_add_acc<16U>(acc);
-        if (lane < 4U)
+        if (lane < v_subs)
 #pragma unroll
             for (unsigned h = 0; h < Group; ++h)
 #pragma unroll
-                for (unsigned e = 0; e < per_lane; ++e)
-                    out[2U * Group + h * Dim + wave * per_wave + sub * per_lane + e] = acc[h][e];
+                for (unsigned e = 0; e < v_count; ++e)
+                    out[2U * Group + h * Dim + wave * per_wave + sub * v_count + e] = acc[h][e];
     }
 }
 
