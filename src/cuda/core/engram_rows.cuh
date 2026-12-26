@@ -21,6 +21,9 @@ cudaError_t gather_e4m3_e8m0_256(const std::uint8_t* table, const std::uint64_t*
                                 std::uint8_t* out, cudaStream_t stream);
 cudaError_t decode_e4m3_e8m0_256_bf16(const std::uint8_t* rows, std::uint32_t count, std::size_t values, float* out,
                                      cudaStream_t stream, bool pdl = false);
+// Direct indexed decode from a resident table into BF16-rounded FP32, omitting packed staging.
+cudaError_t decode_indexed_e4m3_e8m0_256_bf16(const std::uint8_t* table, const std::uint64_t* ids, std::uint32_t count,
+                                             float* out, cudaStream_t stream, bool pdl = false);
 
 // Folded injection with four residual copies and an unmasked row. Each block owns one copy.
 bool folded_pdl_supported();
