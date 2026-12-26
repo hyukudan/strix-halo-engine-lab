@@ -19,6 +19,7 @@
 #include "ragged_bank.cuh"
 #include "strix/exec/gpu_rows.cuh"
 #include "strix/env_flags.hpp"
+#include "strix/moe/overlap_partition.hpp"
 #include "hip/core/nano_mapped_join.cuh"
 #include "strix/weight/reference_checkpoint.hpp"
 #ifdef STRIX_ROW_EP2
@@ -4624,15 +4625,57 @@ private:
                     if (do_ar_overlap) {
                         std::size_t total_assign = 0;
                         for (unsigned lid = 0; lid < expert_count_; ++lid) total_assign += exp_bins[lid].size();
-                        const std::size_t half_assign = total_assign / 2U;
+                        static const bool cost_overlap_en =
+                            strix::envcfg::flag("STRIX_F422_COST_OVERLAP", false, strix::EnvFlagMatch::exact);
                         unsigned lid_split = 0;
                         std::size_t acc_assign = 0;
-                        while (lid_split < expert_count_ && acc_assign < half_assign) {
-                            acc_assign += exp_bins[lid_split].size();
-                            ++lid_split;
+                        std::array<std::uint64_t, kExperts> expert_costs{};
+                        strix::moe::TwoWayCostSplit cost_split{};
+                        if (cost_overlap_en) {
+                            const strix::moe::ExpertCostModel cost_model{
+                                64U, 32768U, 8U, 16U, flash_w4a16::smallm_tiles_enabled()};
+                            const auto *cl = (slot < n_compact_) ? compact_slots_[slot].get() : nullptr;
+                            for (unsigned lid = 0; lid < expert_count_; ++lid) {
+                                const unsigned active_h = cl ? cl->alive_counts[lid] : kHidden;
+                                expert_costs[lid] = strix::moe::estimate_expert_cost(
+                                    unsigned(exp_bins[lid].size()), active_h, cost_model);
+                            }
+                            cost_split = strix::moe::partition_two_way_cost(
+                                std::span<const std::uint64_t>(expert_costs.data(), expert_count_));
+                            lid_split = cost_split.split_index;
+                            for (unsigned lid = 0; lid < lid_split; ++lid) acc_assign += exp_bins[lid].size();
+                        } else {
+                            const std::size_t half_assign = total_assign / 2U;
+                            while (lid_split < expert_count_ && acc_assign < half_assign) {
+                                acc_assign += exp_bins[lid_split].size();
+                                ++lid_split;
+                            }
                         }
+                        auto run_with_ar_cost = [&](TpArState &ar, unsigned begin, unsigned end, std::uint64_t range_cost) {
+#ifdef STRIX_ROW_EP2
+                            if (ar.split && ar.split->has_more()) {
+                                auto &split = *ar.split;
+                                std::uint64_t done = 0;
+                                unsigned lid = begin;
+                                while (split.has_more()) {
+                                    const std::uint64_t target = strix::moe::cost_chunk_target(
+                                        range_cost, split.current_chunk(), split.chunk_count());
+                                    const unsigned first = lid;
+                                    while (lid < end && done < target) done += expert_costs[lid++];
+                                    run_expert_range(first, lid);
+                                    split.advance();
+                                }
+                                begin = lid;
+                            }
+#else
+                            (void)ar;
+                            (void)range_cost;
+#endif
+                            run_expert_range(begin, end);
+                        };
                         // 1. Run first half of routed experts behind in-flight attention TP2 AR
-                        run_with_ar(attn_ar, 0U, lid_split, acc_assign);
+                        if (cost_overlap_en) run_with_ar_cost(attn_ar, 0U, lid_split, cost_split.left_cost);
+                        else run_with_ar(attn_ar, 0U, lid_split, acc_assign);
                         // 2. Finish attention TP2 AR + write post-attention residual into d_pf_lanes_
                         tp_allreduce_prefill_finish(attn_ar, exchange_batch);
                         wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
@@ -4647,7 +4690,8 @@ private:
                             d_pf_sh_out_, std::size_t(T) * kD, l, true, ep_wire_bytes, true,
                             std::span<const unsigned>(h_pf_moe_ids_, std::size_t(T) * kTopK));
                         // 5. Run second half of routed experts behind in-flight shared TP2 AR
-                        run_with_ar(sh_ar, lid_split, expert_count_, total_assign - acc_assign);
+                        if (cost_overlap_en) run_with_ar_cost(sh_ar, lid_split, expert_count_, cost_split.right_cost);
+                        else run_with_ar(sh_ar, lid_split, expert_count_, total_assign - acc_assign);
                         // 6. Finish shared-expert TP2 AR before MoE partial exchange
                         tp_allreduce_prefill_finish(sh_ar, exchange_batch);
                     } else {

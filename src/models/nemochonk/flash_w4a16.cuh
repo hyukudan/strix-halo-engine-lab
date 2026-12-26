@@ -714,8 +714,50 @@ __global__ __launch_bounds__(32 * Waves) void planar_w2_x16_kernel(
                    WeightedScatterAddStore{out, tok_idx, tok_wts, v.count, v.tile0, v.out_stride, routed_scale});
 }
 
-inline unsigned moe_waves_for(unsigned cnt) {
-    return (cnt <= 32U) ? 2U : ((cnt <= 64U) ? 4U : 8U);
+inline bool smallm_tiles_enabled() {
+    static const bool on = strix::envcfg::flag("STRIX_F422_SMALLM_TILES", false, strix::EnvFlagMatch::exact);
+    return on;
+}
+
+template <class LaunchFn>
+inline void dispatch_small_m_tc_waves(const f16t::SmallMTilePlan &pl, LaunchFn &&launch) {
+    auto run_waves = [&](auto w_tag) {
+        constexpr unsigned W = decltype(w_tag)::value;
+        auto run_tc = [&](unsigned tc, unsigned cols, unsigned tile0) {
+            if (cols == 0U || tc == 0U) return;
+            if constexpr (f16t::legal_cta_geometry(W, 16U)) {
+                if (tc == 16U) { launch(std::integral_constant<unsigned, 16U>{}, w_tag, cols, tile0); return; }
+            }
+            if constexpr (f16t::legal_cta_geometry(W, 8U)) {
+                if (tc == 8U) { launch(std::integral_constant<unsigned, 8U>{}, w_tag, cols, tile0); return; }
+            }
+            if constexpr (f16t::legal_cta_geometry(W, 4U)) {
+                if (tc == 4U) { launch(std::integral_constant<unsigned, 4U>{}, w_tag, cols, tile0); return; }
+            }
+            if constexpr (f16t::legal_cta_geometry(W, 2U)) {
+                if (tc == 2U) { launch(std::integral_constant<unsigned, 2U>{}, w_tag, cols, tile0); return; }
+            }
+            if constexpr (f16t::legal_cta_geometry(W, 1U)) {
+                if (tc == 1U) { launch(std::integral_constant<unsigned, 1U>{}, w_tag, cols, tile0); return; }
+            }
+        };
+        run_tc(pl.full_tc, pl.full_blocks, 0U);
+        run_tc(pl.tail_tc, pl.tail_blocks, pl.tail_tile0);
+    };
+    switch (pl.waves) {
+        case 1U:  run_waves(std::integral_constant<unsigned, 1U>{});  break;
+        case 2U:  run_waves(std::integral_constant<unsigned, 2U>{});  break;
+        case 3U:  run_waves(std::integral_constant<unsigned, 3U>{});  break;
+        case 4U:  run_waves(std::integral_constant<unsigned, 4U>{});  break;
+        case 5U:  run_waves(std::integral_constant<unsigned, 5U>{});  break;
+        case 6U:  run_waves(std::integral_constant<unsigned, 6U>{});  break;
+        case 16U: run_waves(std::integral_constant<unsigned, 16U>{}); break;
+        default:  run_waves(std::integral_constant<unsigned, 8U>{});  break;
+    }
+}
+
+inline unsigned moe_waves_for(unsigned cnt, bool small_m = smallm_tiles_enabled()) {
+    return small_m ? f16t::small_m_waves(cnt) : ((cnt <= 32U) ? 2U : ((cnt <= 64U) ? 4U : 8U));
 }
 
 inline void enqueue_planar_moe_w1_w2_x16(
@@ -724,7 +766,31 @@ inline void enqueue_planar_moe_w1_w2_x16(
     const _Float16 *z_x16, _Float16 *h_x16, float *moe_mixed,
     const unsigned *tok_idx, const float *tok_wts,
     unsigned cnt, unsigned latent, unsigned hidden,
-    float clamp, float routed_scale, hipStream_t stream) {
+    float clamp, float routed_scale, hipStream_t stream,
+    bool small_m = smallm_tiles_enabled()) {
+    if (small_m) {
+        {
+            const f16t::SmallMTilePlan pl = f16t::plan_small_m(hidden / 16U, cnt);
+            dispatch_small_m_tc_waves(pl, [&](auto tc_tag, auto w_tag, unsigned cols, unsigned tile0) {
+                constexpr unsigned TC = decltype(tc_tag)::value;
+                constexpr unsigned W = decltype(w_tag)::value;
+                PlanarMxfp4View v1{w1_w, w1_s, latent, hidden, hidden, cnt, hidden, tile0};
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (planar_w1_x16_kernel<TC, W>),
+                                     dim3(cols, pl.gx), dim3(32U * W), 0, stream, v1, z_x16, h_x16, clamp);
+            });
+        }
+        {
+            const f16t::SmallMTilePlan pl = f16t::plan_small_m(latent / 16U, cnt);
+            dispatch_small_m_tc_waves(pl, [&](auto tc_tag, auto w_tag, unsigned cols, unsigned tile0) {
+                constexpr unsigned TC = decltype(tc_tag)::value;
+                constexpr unsigned W = decltype(w_tag)::value;
+                PlanarMxfp4View v2{w2_w, w2_s, hidden, latent, latent, cnt, latent, tile0};
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (planar_w2_x16_kernel<TC, W>),
+                                     dim3(cols, pl.gx), dim3(32U * W), 0, stream, v2, h_x16, moe_mixed, tok_idx, tok_wts, routed_scale);
+            });
+        }
+        return;
+    }
     // Note: core<TC> requires 32 * W >= 16 * TC stager threads (so TC=16 needs W>=8; W=2,4 use TC=4).
     if (cnt <= 32U) {
         constexpr unsigned W = 2U;
@@ -1075,12 +1141,13 @@ __global__ __launch_bounds__(32 * Waves) void compact_w2_x16_kernel(
     rc::CompactLayerView view, unsigned expert_id, unsigned in_pad, unsigned latent, unsigned rows, unsigned tile0,
     const _Float16 *xt, float *out, const unsigned *tok_idx, const float *tok_wts, float routed_scale) {
     // RDNA3 LDS budget:
-    //   TC = 16: Storage<16> (36,864 B) + s_alive_grp (7,168 B) + s_w2_s (16*16*64 = 16,384 B) = 60,416 B < 64 KiB
-    //   TC =  4: Storage<4>  ( 9,216 B) + s_alive_grp (7,168 B) + s_w2_s (16*4*224 = 14,336 B) = 30,720 B < 32 KiB
-    //   TC =  2: Storage<2>  ( 4,608 B) + s_alive_grp (7,168 B) + s_w2_s (16*2*224 =  7,168 B) = 18,944 B < 32 KiB
-    //   TC =  1: Storage<1>  ( 2,304 B) + s_alive_grp (7,168 B) + s_w2_s (16*1*224 =  3,584 B) = 13,056 B < 32 KiB
+    //   TC = 16: Storage<16> (36,864 B) + s_alive_grp (7,168 B) + s_w2_s (16*16*64  = 16,384 B) = 60,416 B < 64 KiB
+    //   TC =  8: Storage<8>  (18,432 B) + s_alive_grp (7,168 B) + s_w2_s (16*8*224  = 28,672 B) = 54,272 B < 64 KiB
+    //   TC =  4: Storage<4>  ( 9,216 B) + s_alive_grp (7,168 B) + s_w2_s (16*4*224  = 14,336 B) = 30,720 B < 32 KiB
+    //   TC =  2: Storage<2>  ( 4,608 B) + s_alive_grp (7,168 B) + s_w2_s (16*2*224  =  7,168 B) = 18,944 B < 32 KiB
+    //   TC =  1: Storage<1>  ( 2,304 B) + s_alive_grp (7,168 B) + s_w2_s (16*1*224  =  3,584 B) = 13,056 B < 32 KiB
     constexpr unsigned kMaxAliveLds = 7168U;
-    constexpr unsigned kMaxW2ScaleCols = (TC <= 4U) ? 224U : 64U;
+    constexpr unsigned kMaxW2ScaleCols = (TC <= 8U) ? 224U : 64U;
     constexpr unsigned kMaxW2ScalesLds = 16U * TC * kMaxW2ScaleCols;
     static_assert(sizeof(f16t::Storage<TC>) + kMaxAliveLds + kMaxW2ScalesLds <= ((TC <= 4U) ? 32768U : 65536U),
                   "compact_w2_x16_kernel LDS budget exceeded");
@@ -1132,7 +1199,8 @@ inline void enqueue_compact_moe_w1_w2_x16(
     const _Float16 *z_x16, _Float16 *h_x16, float *moe_mixed,
     const unsigned *tok_idx, const float *tok_wts,
     unsigned cnt, unsigned latent,
-    float clamp, float routed_scale, hipStream_t stream) {
+    float clamp, float routed_scale, hipStream_t stream,
+    bool small_m = smallm_tiles_enabled()) {
     if (alive == 0U) return;
     const unsigned alive_pad128 = (alive + 127U) & ~127U;
     if (alive_pad128 > 7168U ||
@@ -1142,6 +1210,29 @@ inline void enqueue_compact_moe_w1_w2_x16(
         throw std::invalid_argument(
             "enqueue_compact_moe_w1_w2_x16: requires alive_pad128 <= 7168, "
             "hidden/group_size <= 256, and align_pad % 32 == 0");
+    }
+    if (small_m) {
+        {
+            const f16t::SmallMTilePlan pl = f16t::plan_small_m(alive_pad128 / 16U, cnt);
+            dispatch_small_m_tc_waves(pl, [&](auto tc_tag, auto w_tag, unsigned cols, unsigned tile0) {
+                constexpr unsigned TC = decltype(tc_tag)::value;
+                constexpr unsigned W = decltype(w_tag)::value;
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (compact_w1_x16_kernel<TC, W>),
+                                     dim3(cols, pl.gx), dim3(32U * W), 0, stream,
+                                     view, expert_id, latent, alive, alive_pad128, cnt, tile0, z_x16, h_x16, clamp);
+            });
+        }
+        {
+            const f16t::SmallMTilePlan pl = f16t::plan_small_m(latent / 16U, cnt);
+            dispatch_small_m_tc_waves(pl, [&](auto tc_tag, auto w_tag, unsigned cols, unsigned tile0) {
+                constexpr unsigned TC = decltype(tc_tag)::value;
+                constexpr unsigned W = decltype(w_tag)::value;
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (compact_w2_x16_kernel<TC, W>),
+                                     dim3(cols, pl.gx), dim3(32U * W), 0, stream,
+                                     view, expert_id, alive_pad128, latent, cnt, tile0, h_x16, moe_mixed, tok_idx, tok_wts, routed_scale);
+            });
+        }
+        return;
     }
     if (cnt <= 32U) {
         constexpr unsigned W = 2U;

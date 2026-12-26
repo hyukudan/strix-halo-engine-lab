@@ -542,7 +542,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_QSA_DECODE_POOL_BF16` | qwen | 1 (plain append-only serial decode un... | [qwen-qsa-decode-pool](optimizations.md#qwen-qsa-decode-pool) |
 | `STRIX_QWEN_ROUTER_BF16` | qwen | ON under the exact defaults, except Flash Next (hidden 2560) and prompts >= 262,143 rows, where =1 opts in (opt-out: STRIX_QWEN_ROUTER_BF16=0) | [qwen-exact-bf16-router-weights](optimizations.md#qwen-exact-bf16-router-weights) |
 
-### Kernel paths (123)
+### Kernel paths (125)
 
 | Toggle | Engine | Default | Details |
 |---|---|---|---|
@@ -597,6 +597,8 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_DS41_TRELLIS_ROW_VIEWS` | deepseek | on | [ds-exact-decode-launches](optimizations.md#ds-exact-decode-launches) |
 | `STRIX_DS41_TRELLIS_SITES` | deepseek | auto | [ds-packs-trellis](optimizations.md#ds-packs-trellis) |
 | `STRIX_EAGER_CODE_LOAD` | qwen | ON | [eager-code-object-loading](optimizations.md#eager-code-object-loading) |
+| `STRIX_F422_COST_OVERLAP` | nemochonk (HIP) | off (`0`, exact flag) | Opt-in cost-aware TP/EP overlap partitioning for routed MoE experts across `attn_ar` and `sh_ar` (shared `include/strix/moe/overlap_partition.hpp`, rollback `=0`; `src/models/nemochonk/flash_fast.cuh`). |
+| `STRIX_F422_SMALLM_TILES` | nemochonk (HIP) | off (`0`, exact flag) | Opt-in small-M Wave32 `W4A16` tile specialization (`16/32/48/64/80/96`-row CTA wave counts + narrow-N `TC=4/8` column tiles and full LDS W2 scale caching for `TC<=8` via shared `src/core/f16_dense_tall_plan.hpp`, rollback `=0`; `src/models/nemochonk/flash_w4a16.cuh`). |
 | `STRIX_F422_TS_T1_OVERLAP` | nemochonk (CUDA) | on (`1`, strict flag) | TierStream T1 overlap when built with `STRIX_ROW_TIERSTREAM`; `0` disables overlap (`src/models/nemochonk/flash_fast_cuda.cuh`). |
 | `STRIX_FORWARD_GRAPH_UMA_ZERO_COPY` | shared serve (HIP UMA) | on (`1`, exact flag) | Enables UMA zero-copy graph input staging on integrated HIP devices (discrete GPUs and CUDA always keep separate pinned host + device staging); `0` disables (`include/strix/serve/forward_graphs.hpp`). |
 | `STRIX_HY4_FUSED_HC` | hy4 (HIP) | on (`1`, strict flag) | Fused HC mix + collapse + RMSNorm via `src/core/hc_collapse_rms.hpp` (−168 launches/pass, `−0.30..−0.50 ms` @ 6L `gfx1151`, bit-identical); `0` restores unfused (`src/hy4/hip/hy4_hip_forward.hip`). |
