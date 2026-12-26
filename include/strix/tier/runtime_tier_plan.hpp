@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <string_view>
 #include <cstdint>
 #include <optional>
@@ -78,6 +79,7 @@ class TopicShift {
     bool armed_ = true;
 
 public:
+    void reserve(unsigned width) { previous_.reserve(width); }
     // One instance per stream. Divide heat half-life by the returned multiplier
     // for this window only. Empty traffic leaves history unchanged.
     double observe(View counts, double threshold);
@@ -90,6 +92,38 @@ struct Landing {
 // Times share a unit and origin (now). ready_in includes queueing.
 // Rank descending by expected time saved. Absence means skip this read.
 std::optional<double> landing_priority(Landing read, double min_precision, double margin);
+
+// One per prompt arena. Only spare promotion slots move, never pinned or
+// decode slots. Freeze each allocation for a sweep so donors retire first.
+class PromptFeedback {
+    std::optional<float> ratio_, threshold_, margin_;
+    unsigned budget_ = 0, half_life_ = 1;
+    std::vector<LayerBudget> layers_;
+    Keys slots_, counts_;
+    std::vector<TopicShift> topics_;
+    std::vector<std::vector<double>> heat_;
+    double previous_ns_ = 0, interval_ns_ = 0;
+    unsigned previous_layer_ = 0;
+    void histogram(View routes);
+
+public:
+    void configure(const TierPolicy&, unsigned layers, unsigned experts, unsigned spare);
+    bool balancing() const { return ratio_.has_value(); }
+    bool timing() const { return margin_.has_value(); }
+    View allocation() const { return slots_; }
+    double step(unsigned layer, View routes, double missed_bytes, double now_ns);
+    template<class Ranks> void rank(unsigned layer, Ranks& ranks) const {
+        if (heat_.empty()) return;
+        const auto& row = heat_.at(layer);
+        for (auto& r : ranks) r.score = row.at(r.expert);
+        std::sort(ranks.begin(), ranks.end(), [](const auto& a, const auto& b) {
+            return a.score == b.score ? a.expert < b.expert : a.score > b.score;
+        });
+    }
+    // Candidates are local expert IDs. Unknown timings preserve the input.
+    void land(std::vector<std::int32_t>& ids, View sample, unsigned top_k,
+              double read_ns, unsigned queued, unsigned distance);
+};
 
 struct WinpfOverrides {
     std::optional<bool> enable;

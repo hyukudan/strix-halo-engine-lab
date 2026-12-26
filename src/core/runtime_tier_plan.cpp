@@ -255,16 +255,17 @@ std::optional<unsigned> parse_disk_queue(std::string_view text) {
     return x;
 }
 
-Keys rebalance(std::span<const LayerBudget> layers, std::uint64_t budget,
-               double hysteresis_ratio, unsigned max_moves) {
+static void rebalance_into(Keys& slots, std::span<const LayerBudget> layers, std::uint64_t budget,
+                           double hysteresis_ratio, unsigned max_moves) {
     check(hysteresis_ratio >= 0 && hysteresis_ratio <= 1, "invalid hysteresis ratio");
-    Keys slots;
-    for (const auto& layer : layers) {
+    slots.resize(layers.size());
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        const auto& layer = layers[i];
         check(std::max(layer.pins, layer.minimum) <= layer.slots && layer.slots <= layer.maximum &&
               layer.slots <= budget, "invalid layer allocation");
         check(std::isfinite(layer.missed_bytes_per_pass) && layer.missed_bytes_per_pass >= 0,
               "invalid layer pressure");
-        slots.push_back(layer.slots);
+        slots[i] = layer.slots;
         budget -= layer.slots;
     }
     check(budget == 0, "layer allocation must exhaust budget");
@@ -292,7 +293,99 @@ Keys rebalance(std::span<const LayerBudget> layers, std::uint64_t budget,
         --slots[donor];
         ++slots[receiver];
     }
+}
+
+Keys rebalance(std::span<const LayerBudget> layers, std::uint64_t budget,
+               double hysteresis_ratio, unsigned max_moves) {
+    Keys slots;
+    rebalance_into(slots, layers, budget, hysteresis_ratio, max_moves);
     return slots;
+}
+
+void PromptFeedback::configure(const TierPolicy& policy, unsigned layers, unsigned experts, unsigned spare) {
+    check(layers && experts && spare <= experts, "invalid prompt feedback geometry");
+    *this = PromptFeedback{};
+    ratio_ = policy.hysteresis_ratio;
+    threshold_ = policy.topic_shift_threshold;
+    margin_ = policy.landing_deadline_margin;
+    if (ratio_) {
+        budget_ = spare;
+        slots_.reserve(layers);
+        layers_.reserve(layers);
+        for (unsigned l = 0; l < layers; ++l) {
+            const unsigned n = spare / layers + unsigned(l < spare % layers);
+            slots_.push_back(n);
+            layers_.push_back({n, 0, 0, experts, 0});
+        }
+    }
+    if (threshold_ || policy.heat_half_life_prefill) {
+        half_life_ = policy.heat_half_life_prefill.value_or(1);
+        check(half_life_ != 0, "invalid prompt half-life");
+        heat_.assign(layers, std::vector<double>(experts));
+        if (threshold_) {
+            topics_.resize(layers);
+            for (auto& topic : topics_) topic.reserve(experts);
+        }
+    }
+    if (margin_ || !heat_.empty()) counts_.resize(experts);
+}
+
+void PromptFeedback::histogram(View routes) {
+    std::fill(counts_.begin(), counts_.end(), 0U);
+    for (auto id : routes) {
+        auto& n = counts_.at(id);
+        if (n != UINT32_MAX) ++n;
+    }
+}
+
+double PromptFeedback::step(unsigned layer, View routes, double missed_bytes, double now_ns) {
+    if (ratio_) {
+        if (!layer) {
+            rebalance_into(slots_, layers_, budget_, *ratio_, 1);
+            for (std::size_t i = 0; i < layers_.size(); ++i) {
+                layers_[i].slots = slots_[i];
+                layers_[i].missed_bytes_per_pass = 0;
+            }
+        }
+        check(std::isfinite(missed_bytes) && missed_bytes >= 0, "invalid prompt pressure");
+        layers_.at(layer).missed_bytes_per_pass = missed_bytes;
+    }
+    if (margin_) {
+        interval_ns_ = layer && previous_layer_ == layer - 1 && previous_ns_ > 0 && now_ns > previous_ns_
+                           ? now_ns - previous_ns_ : 0;
+        previous_layer_ = layer;
+        previous_ns_ = now_ns;
+    }
+    if (heat_.empty() || routes.empty()) return 1;
+    histogram(routes);
+    const double multiplier = threshold_ ? topics_.at(layer).observe(counts_, *threshold_) : 1;
+    auto& row = heat_.at(layer);
+    const double decay = std::exp2(-multiplier / half_life_);
+    for (std::size_t i = 0; i < row.size(); ++i)
+        row[i] = decay * row[i] + (1 - decay) * counts_[i] / static_cast<double>(routes.size());
+    return multiplier;
+}
+
+void PromptFeedback::land(std::vector<std::int32_t>& ids, View sample, unsigned top_k,
+                          double read_ns, unsigned queued, unsigned distance) {
+    if (!margin_ || ids.empty() || sample.empty() || !top_k || !(read_ns > 0) ||
+        !std::isfinite(read_ns) || !(interval_ns_ > 0)) return;
+    histogram(sample);
+    const auto score = [&](std::int32_t id, std::size_t position) {
+        const double probability = std::min(1.0, double(counts_.at(static_cast<unsigned>(id))) *
+                                                   top_k / static_cast<double>(sample.size()));
+        return landing_priority({probability, read_ns * (queued + 1.0 + static_cast<double>(position)),
+                                 interval_ns_ * distance, read_ns}, 0, *margin_);
+    };
+    // Equal-size reads, conservative serial queue. Rank at equal queue depth,
+    // then charge each accepted read against the remaining deadline.
+    std::sort(ids.begin(), ids.end(), [&](auto a, auto b) {
+        const auto x = score(a, 0), y = score(b, 0);
+        return x == y ? a < b : x > y;
+    });
+    std::size_t n = 0;
+    while (n < ids.size() && score(ids[n], n)) ++n;
+    ids.resize(n);
 }
 
 double TopicShift::observe(View counts, double threshold) {
