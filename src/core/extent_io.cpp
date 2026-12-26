@@ -4,7 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <future>
-#include <new>
+#include <limits>
 #include <stdexcept>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -98,7 +98,6 @@ struct Slab {
         data = static_cast<std::byte *>(mem);
         if (VirtualLock(data, bytes)) {
             locked = true;
-            receipt.pinned = true;
         } else if (!receipt.pin_fallback) {
             receipt.pin_fallback = os_error();
         }
@@ -108,7 +107,6 @@ struct Slab {
         data = static_cast<std::byte *>(mem);
         if (mlock(data, bytes) == 0) {
             locked = true;
-            receipt.pinned = true;
         } else if (!receipt.pin_fallback) {
             receipt.pin_fallback = os_error();
         }
@@ -279,6 +277,7 @@ ExtentIo::ExtentIo(const std::filesystem::path &path, std::size_t slab_bytes, bo
     impl_->read_only = read_only;
     for (auto &slab : impl_->slabs)
         slab.allocate(slab_bytes, stats);
+    stats.pinned = !stats.pin_fallback;
     stats.direct_requested = direct;
     if (direct) {
         stats.direct = impl_->file.open(path, true, read_only);
