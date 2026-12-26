@@ -124,6 +124,7 @@ public:
     // eliminating the peer-sum kernel and intermediate FP32 partial round-trip. Producer slots still answer "not provided"
     // because producers emit FP32 partials for the pack kernel. complete() reads the invalid-value counter of the step's
     // pack kernels and throws when a value could not be carried.
+    void set_packed_split(bool enabled) noexcept { packed_split_ = enabled; }
     void bind_wire(const strix::xport::PairWire& wire);
     [[nodiscard]] strix::xport::ExchangeFormat wire_format() const noexcept { return join_.format(); }
     // Late retirement (STRIX_GLM_PAIR_RUN_AHEAD=1, an EXACT schedule): a recorded round is launched with
@@ -233,6 +234,7 @@ private:
     std::size_t attention_bytes_ = 0;
     std::unique_ptr<Exchanger> xf_;
     std::uint64_t step_ = 0, layer_ = 0;
+    bool packed_split_ = false;  // split the row-major pack, never the FP32 producer slot
     unsigned split_cols_ = 0;  // head columns of the split slot handed out by producer_slot_split() for the next boundary
     const float* produced_ = nullptr;  // the TX slot handed out by producer_slot() for the next boundary
     float* bracket_ = nullptr;  // [frame_rows][4][4096], allocated on first boundary()

@@ -583,7 +583,9 @@ void XferExchange::boundary_chunk(const float* part, const float* X, const float
     if (join_.packed()) {
         if (produced || split) throw std::logic_error("glm xfer exchange: packed wire does not support producer slots");
         const auto plan = join_.plan(x, rows, kHidden);
-        join_.send(x, plan, part, tag, fold_enabled());
+        // Keep post_expand_packed row-major. The pack publishes a whole-row prefix while
+        // packing the tail. The column-split FP32 producer above would reorder the payload.
+        join_.send(x, plan, part, tag, fold_enabled(), packed_split_ ? rows : 0);
         if (use_bracket_) {
             if (bracket_ == nullptr) ok(hipMalloc(reinterpret_cast<void**>(&bracket_), GlmSchedule::row_bytes(frame_rows_) * kHc), "bracket");
             hc_bracket(X, mix, bracket_, rows, s);  // inside the wire window

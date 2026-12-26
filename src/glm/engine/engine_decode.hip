@@ -306,6 +306,9 @@ void Engine::Impl::enqueue_layer_body(std::span<const Row> rows, unsigned n_laye
     // R >= 2: the 1-row MoE launch (launch_rows_sg MaxR 1) has no split down form.
     const bool wide_decode = !pfc && R > decode_rows;
     const bool split_on = !wide_decode && !pfc && boundary_fused && xb_publish_on() && decode_xch != nullptr && R >= 2 && split_policy().on(R);
+    if (opt.decode_wire_format != 0U && xch == decode_xch) {
+        if (auto* packed = dynamic_cast<xfer::XferExchange*>(xch.get())) packed->set_packed_split(split_on);
+    }
     SplitMid split_ctx{xch.get(), R, kSplitHead};
     const auto norm_site = [&](const HcSite& site, const std::uint16_t* norm) {
         if (mixnorm) {

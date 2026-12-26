@@ -100,7 +100,8 @@ public:
     // `fold`: the binding's row-fold switch admits this message; the progress thread then sums the two payloads into
     // the FP32 fold slot (the same rank-order sum) when the channel has fold slots for it.
     template<class ChannelType, class Tag>
-    void send(ChannelType& x, const PairJoinPlan& plan, const float* local, const Tag& tag, bool fold) {
+    void send(ChannelType& x, const PairJoinPlan& plan, const float* local, const Tag& tag, bool fold,
+              std::size_t split_rows = 0) {
         if (fold) {
             const RowFold op = pair_join_fold(plan);
             if (plan.packed()) {
@@ -109,7 +110,7 @@ public:
                 x.fold_next(op);
             }
         }
-        send_packed(x, plan.format, local, plan.elems, tag, counter_.device());
+        send_packed(x, plan.format, local, plan.elems, tag, counter_.device(), packed_row_head(plan, split_rows));
     }
 
     // Producer already packed into the channel's TX slot and published it (Publish::producer); skips enqueue_pack.

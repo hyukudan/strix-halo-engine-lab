@@ -134,6 +134,16 @@ struct PairJoinPlan {
     return plan;
 }
 
+// Split a row-major partial between complete rows. Each segment starts a fresh pack, so
+// the cut must preserve scale groups and the concatenation must match the ordinary frame.
+[[nodiscard]] inline std::size_t packed_row_head(const PairJoinPlan& plan, std::size_t rows) noexcept {
+    if (!plan.packed() || rows < 2 || plan.elems % rows != 0) return 0;
+    const auto head = (plan.elems / rows) * (rows / 2);
+    if (!exchange_split_aligned(plan.elems, head)) return 0;
+    const auto bytes = exchange_segment_bytes(plan.format, head) + exchange_segment_bytes(plan.format, plan.elems - head);
+    return bytes == plan.bytes ? head : 0;
+}
+
 // The fold request of a planned message for the progress thread (row_fold.hpp), when the binding folds it.
 [[nodiscard]] constexpr RowFold pair_join_fold(const PairJoinPlan& plan) noexcept { return row_fold_for(plan.format); }
 
