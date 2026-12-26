@@ -2555,4 +2555,181 @@ template <class Site> void launch_heads(const Site& site, hipStream_t stream) {
 #include "core/lowprec_hip/bound_q8_a8_g64.hpp"
 #include "hip_dense_f16_wmma.hpp"
 
+// Prequantized A8 rows. Each lane owns whole blocks l, l+32, ... and reduces
+// with descending XOR distances. The store lane is part of the arithmetic contract.
+namespace block_a8 {
+constexpr unsigned wave = 32, q8_waves = kWaves;
+constexpr unsigned q8_stage_groups = 128, q8_wave_outputs = 4, q8_staged_outputs = q8_waves * q8_wave_outputs;
+static_assert(q8_staged_outputs == 32U && q8_stage_groups % wave == 0);
+
+struct Q8Raw { unsigned short d; int q[8]; };
+__device__ __forceinline__ Q8Raw load_q8(const std::uint8_t* __restrict__ row, unsigned g) {
+    Q8Raw raw;
+    const std::uint8_t* block = row + g * 34U;
+    __builtin_memcpy(&raw.d, block, 2);
+    __builtin_memcpy(raw.q, block + 2, 32);
+    return raw;
+}
+__device__ __forceinline__ int dot32(const int* q, const int4& x0, const int4& x1) {
+    int d = 0;
+    d = STRIX_HIP_SUDOT4(true, q[0], true, x0.x, d, false);
+    d = STRIX_HIP_SUDOT4(true, q[1], true, x0.y, d, false);
+    d = STRIX_HIP_SUDOT4(true, q[2], true, x0.z, d, false);
+    d = STRIX_HIP_SUDOT4(true, q[3], true, x0.w, d, false);
+    d = STRIX_HIP_SUDOT4(true, q[4], true, x1.x, d, false);
+    d = STRIX_HIP_SUDOT4(true, q[5], true, x1.y, d, false);
+    d = STRIX_HIP_SUDOT4(true, q[6], true, x1.z, d, false);
+    d = STRIX_HIP_SUDOT4(true, q[7], true, x1.w, d, false);
+    return d;
+}
+
+template <unsigned MaxRows, unsigned W, class Site, class View>
+__device__ __forceinline__ void finish(const View& v, float* out, unsigned bx, float (&acc)[W][MaxRows]) {
+    static_assert(Site::lane_zero || W * MaxRows <= wave);
+    const unsigned l = threadIdx.x % wave, rows = v.rows;
+    const unsigned o0 = (bx * q8_waves + threadIdx.x / wave) * W;
+    constexpr unsigned block_outputs = q8_waves * W;
+    __shared__ float tile[MaxRows][block_outputs];  // the block's outputs, for their A8
+#pragma unroll
+    for (unsigned w = 0; w < W; ++w)
+#pragma unroll
+        for (unsigned r = 0; r < MaxRows; ++r) {
+            float total = acc[w][r];
+            for (int d = 16; d; d >>= 1) total = total + __shfl_xor(total, d, wave);
+            if (l == (Site::lane_zero ? 0U : w * MaxRows + r) && r < rows && o0 + w < v.count) {
+                float* y = out + static_cast<std::size_t>(r) * v.out_stride + o0 + w;
+                *y = v.accumulate ? *y + total : total;
+            }
+            if constexpr (block_outputs % 32U == 0U)
+                if (v.a8_codes && l == 0 && r < rows) tile[r][threadIdx.x / wave * W + w] = total;
+        }
+    if constexpr (block_outputs % 32U == 0U) {
+        if (!v.a8_codes) return;  // uniform over the launch; every wave of the block is valid (count % block_outputs == 0)
+        __syncthreads();
+        constexpr unsigned per_row = block_outputs / 32U;
+        for (unsigned j = threadIdx.x / wave; j < rows * per_row; j += q8_waves) {
+            const unsigned r = j / per_row, g = j % per_row, o = bx * block_outputs + 32U * g + l;
+            const std::size_t gi = static_cast<std::size_t>(r) * (v.count / 32U) + o / 32U;
+            Site::quantize(tile[r][32U * g + l], l, v.a8_codes + static_cast<std::size_t>(r) * v.count + o, v.a8_deltas + gi, v.a8_sums + gi);
+        }
+    }
+}
+
+template <unsigned MaxRows, unsigned W, class Site, class View>
+__device__ __forceinline__ void direct(const View& v, const std::uint8_t* __restrict__ weight,
+                                       const std::int8_t* __restrict__ codes, const float* __restrict__ deltas,
+                                       float* __restrict__ out, unsigned bx) {
+    const unsigned wave_index = bx * q8_waves + threadIdx.x / wave, l = threadIdx.x % wave;
+    const unsigned o0 = wave_index * W;
+    if (o0 >= v.count) return;
+    constexpr unsigned block_bytes = Site::block_bytes;
+    const unsigned* table = v.table;
+    const unsigned rows = v.rows, groups = v.width / 32U;
+    const auto row_bytes = Site::stride(v);
+    const unsigned grp = o0 / v.per_group;
+    const signed char* xg = reinterpret_cast<const signed char*>(codes) + static_cast<std::size_t>(grp) * v.width;
+    const float* dg = deltas + static_cast<std::size_t>(grp) * groups;
+    const std::uint8_t* wbase = weight + v.k_offset / 32U * block_bytes;
+    const std::uint8_t* wrow[W];
+#pragma unroll
+    for (unsigned w = 0; w < W; ++w) wrow[w] = wbase + static_cast<std::size_t>(v.first + min(o0 + w, v.count - 1U)) * row_bytes;
+    float acc[W][MaxRows];
+#pragma unroll
+    for (unsigned w = 0; w < W; ++w)
+#pragma unroll
+        for (unsigned r = 0; r < MaxRows; ++r) acc[w][r] = 0.0F;
+    Q8Raw current[W];
+    if (l < groups)
+#pragma unroll
+        for (unsigned w = 0; w < W; ++w) current[w] = Site::load(wrow[w], l, table);
+    for (unsigned g = l; g < groups; g += wave) {
+        const bool more = g + wave < groups;
+        Q8Raw next[W];
+        if (more)
+#pragma unroll
+            for (unsigned w = 0; w < W; ++w) next[w] = Site::load(wrow[w], g + wave, table);
+        int4 x0[MaxRows], x1[MaxRows];
+        float delta[MaxRows];
+#pragma unroll
+        for (unsigned r = 0; r < MaxRows; ++r)
+            if (r < rows) {
+                const auto* x = reinterpret_cast<const int4*>(xg + static_cast<std::size_t>(r) * v.x_stride + 32U * g);
+                x0[r] = x[0]; x1[r] = x[1];
+                delta[r] = dg[static_cast<std::size_t>(r) * (v.x_stride / 32U) + g];
+            }
+#pragma unroll
+        for (unsigned w = 0; w < W; ++w) {
+            const float scale = Site::scale(current[w].d);
+#pragma unroll
+            for (unsigned r = 0; r < MaxRows; ++r)
+                if (r < rows) acc[w][r] = acc[w][r] + static_cast<float>(dot32(current[w].q, x0[r], x1[r])) * (scale * delta[r]);
+        }
+        if (more)
+#pragma unroll
+            for (unsigned w = 0; w < W; ++w) current[w] = next[w];
+    }
+    finish<MaxRows, W, Site>(v, out, bx, acc);
+}
+
+// Stage activation blocks in multiples of a wave to preserve lane ownership.
+template <unsigned max_rows, class Site, class View>
+__device__ __forceinline__ void staged(const View& v, const std::uint8_t* __restrict__ weight,
+                                       const std::int8_t* __restrict__ codes, const float* __restrict__ deltas,
+                                       float* __restrict__ out) {
+    __shared__ int4 xs[max_rows * q8_stage_groups * 2];
+    __shared__ float ds[max_rows * q8_stage_groups];
+    const unsigned w = threadIdx.x / wave, l = threadIdx.x % wave, o0 = blockIdx.x * q8_staged_outputs;
+    constexpr unsigned block_bytes = Site::block_bytes;
+    const unsigned* table = v.table;
+    const unsigned rows = v.rows, groups = v.width / 32U;
+    const auto row_bytes = Site::stride(v);
+    const unsigned grp = o0 / v.per_group;
+    const signed char* xg = reinterpret_cast<const signed char*>(codes) + static_cast<std::size_t>(grp) * v.width;
+    const float* dg = deltas + static_cast<std::size_t>(grp) * groups;
+    const std::uint8_t* wbase = weight + v.k_offset / 32U * block_bytes;
+    float acc[q8_wave_outputs][max_rows];
+#pragma unroll
+    for (unsigned j = 0; j < q8_wave_outputs; ++j)
+#pragma unroll
+        for (unsigned r = 0; r < max_rows; ++r) acc[j][r] = 0.0F;
+    for (unsigned c0 = 0; c0 < groups; c0 += q8_stage_groups) {
+        const unsigned cg = groups - c0 < q8_stage_groups ? groups - c0 : q8_stage_groups;
+        __syncthreads();
+        for (unsigned i = threadIdx.x; i < rows * cg * 2U; i += blockDim.x) {
+            const unsigned r = i / (cg * 2U), q = i % (cg * 2U);
+            xs[r * q8_stage_groups * 2U + q] =
+                reinterpret_cast<const int4*>(xg + static_cast<std::size_t>(r) * v.x_stride + 32U * c0)[q];
+        }
+        for (unsigned i = threadIdx.x; i < rows * cg; i += blockDim.x) {
+            const unsigned r = i / cg, q = i % cg;
+            ds[r * q8_stage_groups + q] = dg[static_cast<std::size_t>(r) * (v.x_stride / 32U) + c0 + q];
+        }
+        __syncthreads();
+#pragma unroll
+        for (unsigned j = 0; j < q8_wave_outputs; ++j) {
+            const unsigned o = o0 + w * q8_wave_outputs + j;
+            const std::uint8_t* wrow = wbase + static_cast<std::size_t>(v.first + (o < v.count ? o : v.count - 1U)) * row_bytes;
+            unsigned g = c0 + l;
+            Q8Raw current;
+            if (g < c0 + cg) current = Site::load(wrow, g, table);
+            for (; g < c0 + cg; g += wave) {
+                const bool more = g + wave < c0 + cg;
+                Q8Raw next;
+                if (more) next = Site::load(wrow, g + wave, table);
+                const float scale = Site::scale(current.d);
+                const unsigned q = g - c0;
+#pragma unroll
+                for (unsigned r = 0; r < max_rows; ++r)
+                    if (r < rows) {
+                        const int4 x0 = xs[r * q8_stage_groups * 2U + 2U * q], x1 = xs[r * q8_stage_groups * 2U + 2U * q + 1U];
+                        acc[j][r] = acc[j][r] + static_cast<float>(dot32(current.q, x0, x1)) * (scale * ds[r * q8_stage_groups + q]);
+                    }
+                if (more) current = next;
+            }
+        }
+    }
+    finish<max_rows, q8_wave_outputs, Site>(v, out, blockIdx.x, acc);
+}
+} // namespace block_a8
+
 } // namespace strix::q8_rows

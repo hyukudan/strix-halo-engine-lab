@@ -61,7 +61,7 @@ model-kernel src/cuda/models/qwen/qwen_mtp_draft.cu 8
 model-kernel src/cuda/models/qwen/qwen_plemtp.cu 21
 model-kernel src/cuda/models/qwen/qwen_prefill_driver.cu 2
 model-kernel src/cuda/models/qwen/qwen_transcode.cu 2
-model-kernel src/deepseek41/dspark/hip_ds41_dspark.hip 13
+model-kernel src/deepseek41/dspark/hip_ds41_dspark.hip 12
 model-kernel src/gemma4/kernels/a8.hip 3
 model-kernel src/gemma4/kernels/attention.hip 14
 model-kernel src/gemma4/kernels/attention_fast_decode.hip 1

@@ -201,6 +201,54 @@ __device__ __forceinline__ float wave_butterfly_sum(float v) {
     return v;
 }
 
+// Register form for one wave per contiguous chunk, whole waves of values only.
+// Split blocks reread their output chunk and therefore require disjoint input/output.
+template <unsigned Regs, bool Gather, bool Split, class Load, class InvSqrt, class Emit>
+__device__ __forceinline__ void rmsnorm_row_regs(float* sums, unsigned n, float eps, const float* weight,
+                                                 Load load, InvSqrt inv_sqrt, Emit emit) {
+    constexpr unsigned span = Regs * kWaveLanes;
+    const unsigned c = threadIdx.x / kWaveLanes, lane = threadIdx.x % kWaveLanes;
+    const unsigned chunks = blockDim.x / kWaveLanes, first = c * span + lane;
+    const unsigned count = n - c * span < span ? (n - c * span) / kWaveLanes : Regs;
+    float x[Regs], w[Regs];
+    if constexpr (Gather) {
+#pragma unroll
+        for (unsigned k = 0; k < Regs; ++k)
+            if (k < count) x[k] = load(first + k * kWaveLanes);
+#pragma unroll
+        for (unsigned k = 0; k < Regs; ++k)
+            if (k < count) w[k] = weight[first + k * kWaveLanes];
+    }
+    float acc = 0.0F;
+#pragma unroll
+    for (unsigned k = 0; k < Regs; ++k) {
+        const unsigned i = first + k * kWaveLanes;
+        if (i < n) {
+            if constexpr (!Gather) x[k] = load(i);
+            acc = acc + x[k] * x[k];
+        }
+    }
+    acc = wave_butterfly_sum(acc);
+    if (lane == 0) sums[c] = acc;
+    __syncthreads();
+    float total = 0.0F;
+    for (unsigned j = 0; j < chunks; ++j) total = total + sums[j];
+    const float rr = inv_sqrt(total / static_cast<float>(n) + eps);
+    if constexpr (Split) {
+        const unsigned base = blockIdx.x * span;
+        for (unsigned k = c; k < Regs; k += chunks) {
+            const unsigned i = base + k * kWaveLanes + lane;
+            if (i < n) emit(i, load(i), rr, weight[i]);
+        }
+    } else {
+#pragma unroll
+        for (unsigned k = 0; k < Regs; ++k) {
+            const unsigned i = first + k * kWaveLanes;
+            if (i < n) emit(i, x[k], rr, Gather ? w[k] : weight[i]);
+        }
+    }
+}
+
 // One row in ReductionOrder::wave_chunk_serial (norm_numeric_traits.hpp): chunk c = [c * C, c * C + C) of C =
 // wave_chunk_of<Traits>() values (C = 0: the whole row), summed by wave c % (L / 32) with lane chains of
 // square_form_of<Traits>() and the xor butterfly; s[c] = that sum; the row sum is s[0] + s[1] + ... in chunk order.
