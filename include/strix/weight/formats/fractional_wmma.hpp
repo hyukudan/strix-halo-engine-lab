@@ -105,6 +105,7 @@ __global__ void fractional_row_peaks(const float* x, float* peaks, unsigned widt
 // Fused per-row INT8 activation quantization + coalesced 16x16 K-major FP16
 // fragment packing. Bitwise identical to op::quantize + fractional_fragments_tiled
 // without writing/reading the full [rows, width] FP32 intermediate buffer.
+template<bool Tail>
 __global__ void fractional_fragments_quantized_tiled(const float* x, float* packed,
                                                      const float* local_peaks,
                                                      const float* remote_peaks,
@@ -115,7 +116,10 @@ __global__ void fractional_fragments_quantized_tiled(const float* x, float* pack
     const unsigned k_in = tid % 16;
     const unsigned row_base = blockIdx.x * 16;
     const unsigned grp = blockIdx.y;
-    const unsigned row = row_base + r_in;
+    // Keep all threads through the transpose barrier. Invalid input rows
+    // borrow row zero, but never publish a sum or a transposed slice.
+    const unsigned source = row_base + r_in;
+    const unsigned row = Tail && source >= rows ? 0U : source;
     const float maximum = remote_peaks ? fmaxf(local_peaks[row], remote_peaks[row]) : local_peaks[row];
     const float scale = __half2float(__float2half(fmaxf(maximum / 127.0F, 0x1p-24F)));
     const unsigned base_in = (row * (width / 256) + grp) * 256 + k_in * 16;
@@ -138,12 +142,13 @@ __global__ void fractional_fragments_quantized_tiled(const float* x, float* pack
 #pragma unroll
     for (int d = 8; d; d >>= 1)
         local_sum += __shfl_xor(local_sum, d, 16);
-    if (k_in == 0)
+    if (k_in == 0 && (!Tail || source < rows))
         packed[rows * (width / 2) + grp * rows + row] = local_sum;
     __syncthreads();
     const unsigned k_out = tid / 16;
     const unsigned r_out = tid % 16;
     const unsigned k_slice = grp * 16 + k_out;
+    if constexpr (Tail) { if (row_base + r_out >= rows) return; }
     uint4* dst = reinterpret_cast<uint4*>(packed + (k_slice * rows + row_base + r_out) * 8);
     dst[0] = lds[k_out][r_out][0];
     dst[1] = lds[k_out][r_out][1];
@@ -159,7 +164,12 @@ inline void launch_quantized_fractional_fragments(const float* x, float* packed,
         fractional_row_peaks<<<rows, 256, 0, stream>>>(x, peaks_scratch, width);
         lpeaks = peaks_scratch;
     }
-    fractional_fragments_quantized_tiled<<<dim3(rows / 16, width / 256), 256, 0, stream>>>(
+    if (rows % 16 != 0) {
+        fractional_fragments_quantized_tiled<true><<<dim3((rows + 15) / 16, width / 256), 256, 0, stream>>>(
+            x, packed, lpeaks, remote_peaks, width, rows);
+        return;
+    }
+    fractional_fragments_quantized_tiled<false><<<dim3(rows / 16, width / 256), 256, 0, stream>>>(
         x, packed, lpeaks, remote_peaks, width, rows);
 }
 
@@ -375,9 +385,10 @@ inline void launch_fractional_wmma(const unsigned* codes, const __half* scales,
             fractional_wmma<8, 4, false, true, true><<<dim3((rows + 127) / 128, n / 64), 128, 0, stream>>>(
                 codes, scales, offsets, input, output, width, rows, 2, round, 1);
         }
-    } else if (rows >= 32) {
+    } else if (rows > 32) {
         launch.template operator()<4>();
     } else if (rows > 16) {
+        // Exactly 32 rows fill two panels without a masked second pair.
         launch.template operator()<2>();
     } else {
         launch.template operator()<1>();
