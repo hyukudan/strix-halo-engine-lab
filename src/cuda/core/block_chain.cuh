@@ -47,4 +47,32 @@ cudaError_t enqueue_full_vocab_lc_argmax(const float* base_logits_row, const std
                                          ::strix::head_argmax::Pick* partials, std::uint32_t* out_token,
                                          std::uint32_t* out_status = nullptr, cudaStream_t stream = nullptr);
 
+// Same corrected scores as argmax. Disjoint row partitions keep the two IDs distinct.
+struct LcTop2Partial : ::strix::head_argmax::Pick {
+    float second_value = 0.0F;
+    std::uint32_t second_index = ::strix::head_argmax::kNone;
+};
+
+// One slot, vocab >= 2. Supply kFullLogitCorrMaxBlocks partials. Lower IDs win ties.
+// On success gap = winning score minus runner-up score. On bad scores both IDs and gap
+// are zero and optional status is 1. Outputs and scratch must be disjoint.
+cudaError_t enqueue_full_vocab_lc_top2(const float* base_logits_row, const std::uint8_t* lc_out,
+                                         LogitCorrWeightFormat format, const float* lc_lat, float slot_scale,
+                                         std::uint32_t vocab, std::uint32_t lc_rank,
+                                         LcTop2Partial* partials, std::uint32_t* out_token,
+                                         std::uint32_t* out_second, float* out_gap,
+                                         std::uint32_t* out_status = nullptr, cudaStream_t stream = nullptr);
+
+// One autoregressive slot. ids[k], 1 <= k <= 64, weight[vocab,hidden] (BF16 bits),
+// y[hidden] (FP32), both 16-byte aligned, hidden divisible by 8. Supply 8 Pick partials.
+// DenseArith::fp32 base + slot_scale * FP32 LC dot (no BF16 delta rounding).
+// LC layouts as above (BF16 needs 2-byte alignment). Invalid IDs or nonfinite scores
+// return token zero and set optional status to 1. Only the supplied shortlist competes.
+cudaError_t enqueue_rescore_top64_lc(
+    const std::uint32_t* ids, const std::uint16_t* weight, const float* y,
+    const std::uint8_t* lc_out, LogitCorrWeightFormat format, const float* lc_lat,
+    float slot_scale, std::uint32_t vocab, std::uint32_t hidden, std::uint32_t lc_rank,
+    std::uint32_t k, ::strix::head_argmax::Pick* partials, std::uint32_t* out_token,
+    std::uint32_t* out_status = nullptr, cudaStream_t stream = nullptr);
+
 }  // namespace strix::cuda::core::block_chain
