@@ -264,6 +264,21 @@ void test_int4_g128_moe_parity(std::mt19937& rng) {
     d_gu.upload(bank.gate_up.blocks.data(), d_gu.bytes);
     d_dn.upload(bank.down.blocks.data(), d_dn.bytes);
 
+    // Split each native group into the uint4 payload plane and its FP32 scale.
+    struct SplitBank {
+        DevBuf codes, scales;
+        explicit SplitBank(const DevBuf& native)
+            : codes(native.bytes / g128::kRowBlockBytes * g128::kCodeBytesPerGroup),
+              scales(native.bytes / g128::kRowBlockBytes * sizeof(float)) {
+            const auto groups = native.bytes / g128::kRowBlockBytes;
+            ck(cudaMemcpy2D(codes.ptr, g128::kCodeBytesPerGroup, native.as<std::uint8_t>() + sizeof(float),
+                            g128::kRowBlockBytes, g128::kCodeBytesPerGroup, groups, cudaMemcpyDeviceToDevice),
+               "split codes");
+            ck(cudaMemcpy2D(scales.ptr, sizeof(float), native.ptr, g128::kRowBlockBytes, sizeof(float),
+                            groups, cudaMemcpyDeviceToDevice), "split scales");
+        }
+    };
+
     // Also test separate gate / up buffers once on R=1 to verify both layouts.
     const std::size_t gu_stride = g128::row_block_bytes(L);
     std::vector<std::uint8_t> sep_gate(std::size_t{E} * I * gu_stride);
@@ -275,6 +290,9 @@ void test_int4_g128_moe_parity(std::mt19937& rng) {
     DevBuf d_sep_g(sep_gate.size()), d_sep_u(sep_up.size());
     d_sep_g.upload(sep_gate.data(), d_sep_g.bytes);
     d_sep_u.upload(sep_up.data(), d_sep_u.bytes);
+
+    SplitBank gate(d_sep_g), up(d_sep_u), down(d_dn);
+    const cuda_g128::MoeSplitScales scales{gate.scales.as<float>(), up.scales.as<float>(), down.scales.as<float>()};
 
     std::normal_distribution<float> nd(0.0F, 1.2F);
     std::uniform_real_distribution<float> wd(0.02F, 0.25F);
@@ -338,6 +356,21 @@ void test_int4_g128_moe_parity(std::mt19937& rng) {
         b.swiglu_limit = 10.0F;
         b.combine_mode = cuda_g128::CombineMode::plain_f32;
 
+        const auto check_split = [&](const std::vector<float>& reference, eu::Plan* plan) {
+            auto split = b;
+            split.fused_gate_up = false;
+            split.gate = gate.codes.as<std::uint8_t>();
+            split.up = up.codes.as<std::uint8_t>();
+            split.down = down.codes.as<std::uint8_t>();
+            DevBuf output(reference.size() * sizeof(float));
+            split.combined = output.as<float>();
+            const cuda_g128::MoeShape shape{L, I, E, K, R};
+            ck(plan ? cuda_g128::enqueue_moe_union(shape, split, plan, scales)
+                    : cuda_g128::enqueue_moe_decode_r1(shape, split, scales), "split MoE");
+            const auto result = output.download<float>(reference.size());
+            expect(compare_f32(reference, result).bit_diffs == 0U, std::string(label) + ": split MoE 0 ULP");
+        };
+
         if (R == 1U) {
             ck(cuda_g128::enqueue_moe_decode_r1({L, I, E, K, 1U}, b), "decode R=1");
             ck(cudaDeviceSynchronize(), "decode R=1 sync");
@@ -354,6 +387,7 @@ void test_int4_g128_moe_parity(std::mt19937& rng) {
             ck(cuda_g128::enqueue_moe_decode_r1({L, I, E, K, 1U}, b), "decode R=1 sep");
             ck(cudaDeviceSynchronize(), "decode R=1 sep sync");
             const auto got_sep = d_comb_sep.download<float>(L);
+            check_split(got_sep, nullptr);
             const auto ps_sep = compare_f32(got_fused, got_sep);
             expect(ps_sep.bit_diffs == 0U, std::string(label) + ": separate vs fused gate_up 0 ULP");
             std::cout << "[PASS] " << label << ": cosine=" << std::setprecision(9) << ps.cosine
@@ -371,6 +405,7 @@ void test_int4_g128_moe_parity(std::mt19937& rng) {
                        std::memcmp(plan[0].entries, expected.data(), expected.size() * sizeof(eu::Entry)) == 0,
                    std::string(label) + ": sorted union preserves slot maps");
             const auto got_union = d_comb.download<float>(std::size_t{R} * L);
+            check_split(got_union, d_plan.as<eu::Plan>());
             const auto ps = compare_f32(ref_out, got_union);
             expect(ps.cosine > 0.999999, std::string(label) + ": union cosine > 0.999999");
 
@@ -1075,21 +1110,42 @@ void test_dfly2_block_chain_parity(std::mt19937& rng) {
         expect(d_stat.download<std::uint32_t>(1)[0] == 0U && d_tok.download<std::uint32_t>(1)[0] == 17U,
                "full_vocab_lc_argmax bf16 tie-break lowest index failed");
 
-        // A single exact BF16 correction breaks the tie. The shortlist excludes
+        // A single exact correction breaks the tie. The shortlist excludes
         // the full-vocab winner and must apply both the base dot and correction.
-        {
+        using Format = cuda_bc::LogitCorrWeightFormat;
+        for (const auto format : {Format::bf16, Format::q8_0, Format::int4_g128}) {
             constexpr std::uint32_t H = 8U;
             std::vector<float> unit(R, 0.0F);
             unit[0] = 1.0F;
-            std::vector<std::uint16_t> corr(std::size_t{V} * R, 0U), head(std::size_t{V} * H, 0U);
+            const auto stride = format == Format::bf16 ? R * sizeof(std::uint16_t)
+                              : format == Format::q8_0 ? R / 32U * 34U : i4_stride;
+            std::vector<std::uint8_t> corr(V * stride, 0U);
+            const auto set_first = [&](std::uint32_t row, std::uint8_t value) {
+                auto* dst = corr.data() + row * stride;
+                if (format == Format::bf16) {
+                    const auto bits = strix::weight::scalar_float::bf16_encode(static_cast<float>(value));
+                    std::memcpy(dst, &bits, sizeof(bits));
+                } else if (format == Format::q8_0) {
+                    std::uint16_t scale = 0;
+                    strix::weight::ieee_half::encode_finite(1.0F, scale);
+                    std::memcpy(dst, &scale, sizeof(scale));
+                    dst[2] = value;
+                } else {
+                    const float scale = 1.0F;
+                    std::memcpy(dst, &scale, sizeof(scale));
+                    std::memset(dst + sizeof(scale), 0x88, g128::kCodeBytesPerGroup);
+                    dst[sizeof(scale)] += value;
+                }
+            };
+            std::vector<std::uint16_t> head(std::size_t{V} * H, 0U);
             DevBuf partials(cuda_bc::kFullLogitCorrMaxBlocks * sizeof(cuda_bc::LcTop2Partial)),
                 second(4), gap(4), feature(R * sizeof(float)), weights(head.size() * sizeof(std::uint16_t)),
-                ids(64 * sizeof(std::uint32_t)), correction(corr.size() * sizeof(std::uint16_t));
+                ids(64 * sizeof(std::uint32_t)), correction(corr.size());
             feature.upload(unit.data(), feature.bytes);
             const auto check_pair = [&](std::uint32_t first, std::uint32_t next, float delta) {
                 correction.upload(corr.data(), correction.bytes);
                 ck(cuda_bc::enqueue_full_vocab_lc_top2(
-                       d_btie.as<float>(), correction.as<std::uint8_t>(), cuda_bc::LogitCorrWeightFormat::bf16,
+                       d_btie.as<float>(), correction.as<std::uint8_t>(), format,
                        feature.as<float>(), 0.5F, V, R, partials.as<cuda_bc::LcTop2Partial>(),
                        d_tok.as<std::uint32_t>(), second.as<std::uint32_t>(), gap.as<float>(), d_stat.as<std::uint32_t>()),
                    "full_vocab_lc_top2");
@@ -1098,8 +1154,8 @@ void test_dfly2_block_chain_parity(std::mt19937& rng) {
                        "full_vocab_lc_top2 IDs or gap");
             };
             check_pair(17U, 1029U, 0.0F);
-            corr[1029U * R] = strix::weight::scalar_float::bf16_encode(4.0F);
-            corr[63U * R] = strix::weight::scalar_float::bf16_encode(2.0F);
+            set_first(1029U, 4U);
+            set_first(63U, 2U);
             check_pair(1029U, 17U, 2.0F);
 
             head[17U * H] = strix::weight::scalar_float::bf16_encode(3.0F);
@@ -1112,7 +1168,7 @@ void test_dfly2_block_chain_parity(std::mt19937& rng) {
                 ids.upload(candidates.data(), ids.bytes);
                 ck(cuda_bc::enqueue_rescore_top64_lc(
                        ids.as<std::uint32_t>(), weights.as<std::uint16_t>(), feature.as<float>(),
-                       correction.as<std::uint8_t>(), cuda_bc::LogitCorrWeightFormat::bf16, feature.as<float>(),
+                       correction.as<std::uint8_t>(), format, feature.as<float>(),
                        0.5F, V, H, R, count, d_part.as<strix::head_argmax::Pick>(), d_tok.as<std::uint32_t>(),
                        d_stat.as<std::uint32_t>()), "rescore_top64_lc");
                 expect(d_stat.download<std::uint32_t>(1)[0] == status &&
