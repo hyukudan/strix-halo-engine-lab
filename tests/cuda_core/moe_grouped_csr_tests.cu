@@ -527,12 +527,18 @@ int main() try {
     const int sm = prop.major * 10 + prop.minor;
     std::printf("=== moe_grouped_csr CUDA unit/parity tests (%s, sm_%d) ===\n", prop.name, sm);
 
-    // 1. CSR single-CTA & multi-CTA exactness
+    // 1. CSR single-CTA & multi-CTA exactness (including multi-CTA block-prefix scan,
+    //    non-32-multiple experts, max experts=1024, register-cached scatter tiers, and RegCache=0 fallback)
     test_csr(13U, 2U, 8U, 32U, 1U);
     test_csr(128U, 6U, 128U, 32U, 2U);
     test_csr(512U, 6U, 128U, 32U, 3U);
     test_csr(1024U, 6U, 128U, 64U, 4U);
     test_csr(2048U, 6U, 128U, 64U, 5U);
+    test_csr(4096U, 6U, 333U, 32U, 6U);
+    test_csr(8192U, 8U, 1024U, 64U, 7U);
+    test_csr(24576U, 8U, 256U, 64U, 8U);
+    test_csr(40960U, 8U, 128U, 64U, 9U);
+    test_csr(70000U, 8U, 128U, 64U, 10U);
 
     // 2. BF16 grouped GEMM (micro, K-tail, and Cascade-3 non-128 intermediate=1856)
     if (sm >= 80) {

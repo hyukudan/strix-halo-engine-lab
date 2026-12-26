@@ -26,6 +26,11 @@ constexpr unsigned kCsrWarps = 8U;  // 256 threads / 32 lanes
 constexpr std::uint32_t kMaxCsrMultiBlocks = 64U;
 constexpr std::uint32_t kCsrMultiMinAssign = 4096U;
 constexpr std::uint32_t kCsrAssignPerBlock = 1024U;
+constexpr std::uint32_t kCsrScanBlocksPerWarpMax = kMaxCsrMultiBlocks / kCsrWarps;
+constexpr std::uint32_t kCsrMultiScanMinCells = 8192U;  // E * num_blocks threshold for multi-CTA block prefix
+static_assert(kMaxCsrMultiBlocks == kCsrWarps * kCsrScanBlocksPerWarpMax,
+              "kMaxCsrMultiBlocks must be divisible by kCsrWarps");
+static_assert(kMaxFastExperts <= 1024U, "packed scatter cache assumes expert index fits in 10 bits");
 
 constexpr std::uint32_t csr_multi_blocks_for(std::uint32_t rows, std::uint32_t top_k,
                                              std::uint32_t experts) noexcept {
@@ -80,33 +85,60 @@ __global__ __launch_bounds__(256) void build_csr_hist_kernel(
     for (std::uint32_t e = t; e < experts; e += 256U) dst[e] = s_counts[e];
 }
 
-__global__ __launch_bounds__(256) void build_csr_scan_kernel(
-    std::uint32_t experts, std::uint32_t num_blocks, CsrPlan csr) {
-    __shared__ std::uint32_t s_offsets[kMaxFastExperts + 1U];
-    __shared__ std::uint32_t s_tile_base[kMaxFastExperts + 1U];
-    __shared__ std::uint32_t s_wsum_off[kCsrWarps];
-    __shared__ std::uint32_t s_wsum_tile[kCsrWarps];
-    __shared__ std::uint32_t s_chunk_off;
-    __shared__ std::uint32_t s_chunk_tile;
-
-    const unsigned t = threadIdx.x;
-    const unsigned w = t >> 5U;
-    const unsigned lane = t & 31U;
-    const std::uint32_t tile_m = csr.tile_m;
-
-    for (std::uint32_t e = t; e < experts; e += 256U) {
-        std::uint32_t sum = 0U;
-        for (std::uint32_t b = 0U; b < num_blocks; ++b) {
-            const std::size_t idx = static_cast<std::size_t>(b) * experts + e;
-            const std::uint32_t c = csr.block_counts[idx];
-            csr.block_counts[idx] = sum;
-            sum += c;
+__device__ __forceinline__ std::uint32_t scan_block_counts_tile32(
+    std::uint32_t* __restrict__ block_counts, std::uint32_t experts,
+    std::uint32_t e_base, std::uint32_t b_begin, std::uint32_t b_end,
+    unsigned w, unsigned lane, std::uint32_t (&s_bpart)[kCsrWarps][32U]) {
+    const std::uint32_t e = e_base + lane;
+    std::uint32_t vals[kCsrScanBlocksPerWarpMax];
+    std::uint32_t local_sum = 0U;
+    if (e < experts) {
+#pragma unroll
+        for (std::uint32_t k = 0U; k < kCsrScanBlocksPerWarpMax; ++k) {
+            const std::uint32_t b = b_begin + k;
+            if (b < b_end) {
+                const std::uint32_t c = block_counts[static_cast<std::size_t>(b) * experts + e];
+                vals[k] = c;
+                local_sum += c;
+            }
         }
-        s_offsets[e] = sum;
-        s_tile_base[e] = (sum + tile_m - 1U) / tile_m;
     }
+    s_bpart[w][lane] = local_sum;
     __syncthreads();
 
+    std::uint32_t w_base = 0U;
+    std::uint32_t e_total = 0U;
+#pragma unroll
+    for (unsigned u = 0U; u < kCsrWarps; ++u) {
+        const std::uint32_t part = s_bpart[u][lane];
+        if (u == w) w_base = e_total;
+        e_total += part;
+    }
+
+    if (e < experts) {
+        std::uint32_t run = w_base;
+#pragma unroll
+        for (std::uint32_t k = 0U; k < kCsrScanBlocksPerWarpMax; ++k) {
+            const std::uint32_t b = b_begin + k;
+            if (b < b_end) {
+                block_counts[static_cast<std::size_t>(b) * experts + e] = run;
+                run += vals[k];
+            }
+        }
+    }
+    return e_total;
+}
+
+__device__ __forceinline__ void finish_expert_and_tile_scan(
+    std::uint32_t experts, const CsrPlan& csr, unsigned t, unsigned w, unsigned lane,
+    std::uint32_t (&s_offsets)[kMaxFastExperts + 1U],
+    std::uint32_t (&s_tile_base)[kMaxFastExperts + 1U],
+    std::uint32_t (&s_wsum_off)[kCsrWarps],
+    std::uint32_t (&s_wsum_tile)[kCsrWarps],
+    std::uint32_t& s_chunk_off,
+    std::uint32_t& s_chunk_tile,
+    bool write_counts) {
+    const std::uint32_t tile_m = csr.tile_m;
     std::uint32_t carry_off = 0U;
     std::uint32_t carry_tile = 0U;
     for (std::uint32_t chunk_base = 0U; chunk_base < experts; chunk_base += 256U) {
@@ -159,42 +191,143 @@ __global__ __launch_bounds__(256) void build_csr_scan_kernel(
         if (e < experts) {
             const std::uint32_t ex_off = carry_off + s_wsum_off[w] + (inc_off - v_off);
             const std::uint32_t ex_tile = carry_tile + s_wsum_tile[w] + (inc_tile - v_tile);
-            csr.counts[e] = v_off;
+            if (write_counts) csr.counts[e] = v_off;
             csr.offsets[e] = ex_off;
-            for (std::uint32_t k = 0U; k < v_tile; ++k) {
-                if (ex_tile + k < csr.max_tiles) {
-                    csr.tile_experts[ex_tile + k] = e;
-                    csr.tile_begins[ex_tile + k] = ex_off + k * tile_m;
-                }
-            }
-            for (std::uint32_t b = 0U; b < num_blocks; ++b) {
-                csr.block_counts[static_cast<std::size_t>(b) * experts + e] += ex_off;
-            }
+            s_offsets[e] = ex_off;
+            s_tile_base[e] = ex_tile;
         }
         carry_off += s_chunk_off;
         carry_tile += s_chunk_tile;
         __syncthreads();
     }
 
+    const std::uint32_t clamped_tiles = (carry_tile <= csr.max_tiles) ? carry_tile : csr.max_tiles;
     if (t == 0U) {
-        const std::uint32_t clamped_tiles = (carry_tile <= csr.max_tiles) ? carry_tile : csr.max_tiles;
+        s_offsets[experts] = carry_off;
+        s_tile_base[experts] = carry_tile;
         csr.offsets[experts] = carry_off;
         csr.tile_begins[clamped_tiles] = carry_off;
         *csr.tile_count = clamped_tiles;
     }
+    __syncthreads();
+
+    // Load-balanced, coalesced tile schedule emission across all 256 threads (robust under hot-expert skew).
+    for (std::uint32_t tid = t; tid < clamped_tiles; tid += 256U) {
+        std::uint32_t lo = 0U;
+        std::uint32_t hi = experts;
+        while (lo + 1U < hi) {
+            const std::uint32_t mid = (lo + hi) >> 1U;
+            if (s_tile_base[mid] <= tid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        csr.tile_experts[tid] = lo;
+        csr.tile_begins[tid] = s_offsets[lo] + (tid - s_tile_base[lo]) * tile_m;
+    }
 }
 
+__global__ __launch_bounds__(256) void build_csr_block_prefix_kernel(
+    std::uint32_t experts, std::uint32_t num_blocks,
+    std::uint32_t* __restrict__ block_counts, std::uint32_t* __restrict__ counts) {
+    __shared__ std::uint32_t s_bpart[kCsrWarps][32U];
+    const unsigned t = threadIdx.x;
+    const unsigned w = t >> 5U;
+    const unsigned lane = t & 31U;
+    const std::uint32_t e_base = blockIdx.x * 32U;
+    const std::uint32_t b_chunk = (num_blocks + kCsrWarps - 1U) / kCsrWarps;
+    const std::uint32_t b_begin = w * b_chunk;
+    const std::uint32_t b_end = (b_begin + b_chunk < num_blocks) ? (b_begin + b_chunk) : num_blocks;
+
+    const std::uint32_t e_total = scan_block_counts_tile32(
+        block_counts, experts, e_base, b_begin, b_end, w, lane, s_bpart);
+    const std::uint32_t e = e_base + lane;
+    if (w == 0U && e < experts) {
+        counts[e] = e_total;
+    }
+}
+
+__global__ __launch_bounds__(256) void build_csr_expert_scan_kernel(
+    std::uint32_t experts, CsrPlan csr) {
+    __shared__ std::uint32_t s_offsets[kMaxFastExperts + 1U];
+    __shared__ std::uint32_t s_tile_base[kMaxFastExperts + 1U];
+    __shared__ std::uint32_t s_wsum_off[kCsrWarps];
+    __shared__ std::uint32_t s_wsum_tile[kCsrWarps];
+    __shared__ std::uint32_t s_chunk_off;
+    __shared__ std::uint32_t s_chunk_tile;
+
+    const unsigned t = threadIdx.x;
+    const unsigned w = t >> 5U;
+    const unsigned lane = t & 31U;
+    const std::uint32_t tile_m = csr.tile_m;
+    const std::uint32_t* __restrict__ counts = csr.counts;
+
+    for (std::uint32_t e = t; e < experts; e += 256U) {
+        const std::uint32_t c = counts[e];
+        s_offsets[e] = c;
+        s_tile_base[e] = (c + tile_m - 1U) / tile_m;
+    }
+    __syncthreads();
+
+    finish_expert_and_tile_scan(
+        experts, csr, t, w, lane, s_offsets, s_tile_base,
+        s_wsum_off, s_wsum_tile, s_chunk_off, s_chunk_tile, false);
+}
+
+__global__ __launch_bounds__(256) void build_csr_scan_kernel(
+    std::uint32_t experts, std::uint32_t num_blocks, CsrPlan csr) {
+    __shared__ std::uint32_t s_offsets[kMaxFastExperts + 1U];
+    __shared__ std::uint32_t s_tile_base[kMaxFastExperts + 1U];
+    __shared__ std::uint32_t s_bpart[2U][kCsrWarps][32U];
+    __shared__ std::uint32_t s_wsum_off[kCsrWarps];
+    __shared__ std::uint32_t s_wsum_tile[kCsrWarps];
+    __shared__ std::uint32_t s_chunk_off;
+    __shared__ std::uint32_t s_chunk_tile;
+
+    const unsigned t = threadIdx.x;
+    const unsigned w = t >> 5U;
+    const unsigned lane = t & 31U;
+    const std::uint32_t tile_m = csr.tile_m;
+    std::uint32_t* __restrict__ block_counts = csr.block_counts;
+
+    // Single-pass warp-parallel exclusive prefix across histogram blocks for each 32-expert tile.
+    // Leaves block_counts[b * experts + e] as the intra-expert exclusive block prefix (starting at 0);
+    // build_csr_scatter_kernel adds csr.offsets[e] on read, eliminating the second full global pass.
+    const std::uint32_t b_chunk = (num_blocks + kCsrWarps - 1U) / kCsrWarps;
+    const std::uint32_t b_begin = w * b_chunk;
+    const std::uint32_t b_end = (b_begin + b_chunk < num_blocks) ? (b_begin + b_chunk) : num_blocks;
+
+    for (std::uint32_t e_base = 0U, tile_idx = 0U; e_base < experts; e_base += 32U, ++tile_idx) {
+        const std::uint32_t e_total = scan_block_counts_tile32(
+            block_counts, experts, e_base, b_begin, b_end, w, lane, s_bpart[tile_idx & 1U]);
+        const std::uint32_t e = e_base + lane;
+        if (w == 0U && e < experts) {
+            s_offsets[e] = e_total;
+            s_tile_base[e] = (e_total + tile_m - 1U) / tile_m;
+        }
+    }
+    __syncthreads();
+
+    finish_expert_and_tile_scan(
+        experts, csr, t, w, lane, s_offsets, s_tile_base,
+        s_wsum_off, s_wsum_tile, s_chunk_off, s_chunk_tile, true);
+}
+
+template <unsigned RegCache>
 __global__ __launch_bounds__(256) void build_csr_scatter_kernel(
     const std::uint32_t* __restrict__ routes, std::uint32_t total, std::uint32_t top_k,
     std::uint32_t experts, std::uint32_t num_blocks, CsrPlan csr) {
-    __shared__ std::uint32_t s_warp_counts[kCsrWarps][kMaxFastExperts];
+    extern __shared__ std::uint32_t s_warp_counts[];
+    constexpr std::uint32_t kInvalidPacked = 0xFFFFFFFFU;
     const unsigned t = threadIdx.x;
     const unsigned w = t >> 5U;
     const unsigned lane = t & 31U;
     const std::uint32_t b = blockIdx.x;
 
-    for (unsigned u = 0U; u < kCsrWarps; ++u) {
-        for (std::uint32_t e = t; e < experts; e += 256U) s_warp_counts[u][e] = 0U;
+    const std::uint32_t total_slots = kCsrWarps * experts;
+    for (std::uint32_t idx = t; idx < total_slots; idx += 256U) {
+        s_warp_counts[idx] = 0U;
     }
     __syncthreads();
 
@@ -211,58 +344,124 @@ __global__ __launch_bounds__(256) void build_csr_scatter_kernel(
     const std::uint32_t w_begin = (wb64 < b_end) ? static_cast<std::uint32_t>(wb64) : b_end;
     const std::uint32_t w_end = (we64 < b_end) ? static_cast<std::uint32_t>(we64) : b_end;
 
-    for (std::uint32_t base = w_begin; base < w_end; base += 32U) {
-        const std::uint32_t i = base + lane;
-        const bool in_range = (i < w_end);
-        const std::uint32_t e = in_range ? routes[i] : 0xFFFFFFFFU;
-        const bool valid = in_range && (e < experts);
-        const unsigned active = __ballot_sync(0xFFFFFFFFU, valid);
-        if (valid) {
-            const unsigned match = __match_any_sync(active, e);
-            const unsigned leader = static_cast<unsigned>(__ffs(static_cast<int>(match)) - 1);
-            if (lane == leader) {
-                s_warp_counts[w][e] += static_cast<std::uint32_t>(__popc(match));
-            }
-        }
-        __syncwarp(0xFFFFFFFFU);
-    }
-    __syncthreads();
+    std::uint32_t* const w_counts = s_warp_counts + static_cast<std::size_t>(w) * experts;
 
-    const std::uint32_t* block_base = csr.block_counts + static_cast<std::size_t>(b) * experts;
-    for (std::uint32_t e = t; e < experts; e += 256U) {
-        std::uint32_t cur = block_base[e];
+    if constexpr (RegCache > 0U) {
+        // Single route traversal: compute per-warp histogram AND cache (expert, intra-warp rank)
+        // in registers so scatter needs zero route reloads and zero repeat ballot/match ops.
+        std::uint32_t cached[RegCache];
 #pragma unroll
-        for (unsigned u = 0U; u < kCsrWarps; ++u) {
-            const std::uint32_t c = s_warp_counts[u][e];
-            s_warp_counts[u][e] = cur;
-            cur += c;
-        }
-    }
-    __syncthreads();
-
-    const bool pow2_topk = (top_k & (top_k - 1U)) == 0U;
-    const unsigned topk_shift = pow2_topk ? static_cast<unsigned>(__ffs(static_cast<int>(top_k)) - 1) : 0U;
-
-    for (std::uint32_t base = w_begin; base < w_end; base += 32U) {
-        const std::uint32_t i = base + lane;
-        const bool in_range = (i < w_end);
-        const std::uint32_t e = in_range ? routes[i] : 0xFFFFFFFFU;
-        const bool valid = in_range && (e < experts);
-        const unsigned active = __ballot_sync(0xFFFFFFFFU, valid);
-        if (valid) {
-            const unsigned match = __match_any_sync(active, e);
-            const unsigned rank = static_cast<unsigned>(__popc(match & ((1U << lane) - 1U)));
-            const unsigned leader = static_cast<unsigned>(__ffs(static_cast<int>(match)) - 1);
-            const std::uint32_t base_pos = s_warp_counts[w][e];
-            __syncwarp(active);
-            if (lane == leader) {
-                s_warp_counts[w][e] = base_pos + static_cast<std::uint32_t>(__popc(match));
+        for (unsigned iter = 0U; iter < RegCache; ++iter) {
+            const std::uint32_t base = w_begin + (iter << 5U);
+            std::uint32_t packed = kInvalidPacked;
+            if (base < w_end) {
+                const std::uint32_t i = base + lane;
+                const bool in_range = (i < w_end);
+                const std::uint32_t e = in_range ? routes[i] : 0xFFFFFFFFU;
+                const bool valid = in_range && (e < experts);
+                const unsigned active = __ballot_sync(0xFFFFFFFFU, valid);
+                if (valid) {
+                    const unsigned match = __match_any_sync(active, e);
+                    const unsigned rank = static_cast<unsigned>(__popc(match & ((1U << lane) - 1U)));
+                    const unsigned leader = static_cast<unsigned>(__ffs(static_cast<int>(match)) - 1);
+                    const std::uint32_t prev = w_counts[e];
+                    __syncwarp(active);
+                    if (lane == leader) {
+                        w_counts[e] = prev + static_cast<std::uint32_t>(__popc(match));
+                    }
+                    packed = ((prev + rank) << 11U) | e;
+                }
+                __syncwarp(0xFFFFFFFFU);
             }
-            const std::uint32_t pos = base_pos + rank;
-            csr.sorted_tok_idx[pos] = pow2_topk ? (i >> topk_shift) : (i / top_k);
-            csr.tok_to_sorted[i] = pos;
+            cached[iter] = packed;
         }
-        __syncwarp(0xFFFFFFFFU);
+        __syncthreads();
+
+        const std::uint32_t* __restrict__ block_base = csr.block_counts + static_cast<std::size_t>(b) * experts;
+        const std::uint32_t* __restrict__ expert_off = csr.offsets;
+        for (std::uint32_t e = t; e < experts; e += 256U) {
+            std::uint32_t cur = expert_off[e] + block_base[e];
+#pragma unroll
+            for (unsigned u = 0U; u < kCsrWarps; ++u) {
+                const std::size_t slot = static_cast<std::size_t>(u) * experts + e;
+                const std::uint32_t c = s_warp_counts[slot];
+                s_warp_counts[slot] = cur;
+                cur += c;
+            }
+        }
+        __syncthreads();
+
+        const bool pow2_topk = (top_k & (top_k - 1U)) == 0U;
+        const unsigned topk_shift = pow2_topk ? static_cast<unsigned>(__ffs(static_cast<int>(top_k)) - 1) : 0U;
+
+#pragma unroll
+        for (unsigned iter = 0U; iter < RegCache; ++iter) {
+            const std::uint32_t packed = cached[iter];
+            if (packed != kInvalidPacked) {
+                const std::uint32_t i = w_begin + (iter << 5U) + lane;
+                const std::uint32_t e = packed & 0x3FFU;
+                const std::uint32_t local_off = packed >> 11U;
+                const std::uint32_t pos = w_counts[e] + local_off;
+                csr.sorted_tok_idx[pos] = pow2_topk ? (i >> topk_shift) : (i / top_k);
+                csr.tok_to_sorted[i] = pos;
+            }
+        }
+    } else {
+        for (std::uint32_t base = w_begin; base < w_end; base += 32U) {
+            const std::uint32_t i = base + lane;
+            const bool in_range = (i < w_end);
+            const std::uint32_t e = in_range ? routes[i] : 0xFFFFFFFFU;
+            const bool valid = in_range && (e < experts);
+            const unsigned active = __ballot_sync(0xFFFFFFFFU, valid);
+            if (valid) {
+                const unsigned match = __match_any_sync(active, e);
+                const unsigned leader = static_cast<unsigned>(__ffs(static_cast<int>(match)) - 1);
+                if (lane == leader) {
+                    w_counts[e] += static_cast<std::uint32_t>(__popc(match));
+                }
+            }
+            __syncwarp(0xFFFFFFFFU);
+        }
+        __syncthreads();
+
+        const std::uint32_t* __restrict__ block_base = csr.block_counts + static_cast<std::size_t>(b) * experts;
+        const std::uint32_t* __restrict__ expert_off = csr.offsets;
+        for (std::uint32_t e = t; e < experts; e += 256U) {
+            std::uint32_t cur = expert_off[e] + block_base[e];
+#pragma unroll
+            for (unsigned u = 0U; u < kCsrWarps; ++u) {
+                const std::size_t slot = static_cast<std::size_t>(u) * experts + e;
+                const std::uint32_t c = s_warp_counts[slot];
+                s_warp_counts[slot] = cur;
+                cur += c;
+            }
+        }
+        __syncthreads();
+
+        const bool pow2_topk = (top_k & (top_k - 1U)) == 0U;
+        const unsigned topk_shift = pow2_topk ? static_cast<unsigned>(__ffs(static_cast<int>(top_k)) - 1) : 0U;
+
+        for (std::uint32_t base = w_begin; base < w_end; base += 32U) {
+            const std::uint32_t i = base + lane;
+            const bool in_range = (i < w_end);
+            const std::uint32_t e = in_range ? routes[i] : 0xFFFFFFFFU;
+            const bool valid = in_range && (e < experts);
+            const unsigned active = __ballot_sync(0xFFFFFFFFU, valid);
+            if (valid) {
+                const unsigned match = __match_any_sync(active, e);
+                const unsigned rank = static_cast<unsigned>(__popc(match & ((1U << lane) - 1U)));
+                const unsigned leader = static_cast<unsigned>(__ffs(static_cast<int>(match)) - 1);
+                const std::uint32_t base_pos = w_counts[e];
+                __syncwarp(active);
+                if (lane == leader) {
+                    w_counts[e] = base_pos + static_cast<std::uint32_t>(__popc(match));
+                }
+                const std::uint32_t pos = base_pos + rank;
+                csr.sorted_tok_idx[pos] = pow2_topk ? (i >> topk_shift) : (i / top_k);
+                csr.tok_to_sorted[i] = pos;
+            }
+            __syncwarp(0xFFFFFFFFU);
+        }
     }
 }
 
@@ -1183,10 +1382,38 @@ cudaError_t enqueue_build_csr(const std::uint32_t* routes, std::uint32_t rows, s
         build_csr_hist_kernel<<<num_blocks, 256U, 0, stream>>>(routes, total, experts, num_blocks, csr.block_counts);
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) return err;
-        build_csr_scan_kernel<<<1U, 256U, 0, stream>>>(experts, num_blocks, csr);
+        if (static_cast<std::uint64_t>(experts) * num_blocks >= kCsrMultiScanMinCells && experts > 32U) {
+            const std::uint32_t scan_blocks = (experts + 31U) >> 5U;
+            build_csr_block_prefix_kernel<<<scan_blocks, 256U, 0, stream>>>(
+                experts, num_blocks, csr.block_counts, csr.counts);
+            err = cudaGetLastError();
+            if (err != cudaSuccess) return err;
+            build_csr_expert_scan_kernel<<<1U, 256U, 0, stream>>>(experts, csr);
+        } else {
+            build_csr_scan_kernel<<<1U, 256U, 0, stream>>>(experts, num_blocks, csr);
+        }
         err = cudaGetLastError();
         if (err != cudaSuccess) return err;
-        build_csr_scatter_kernel<<<num_blocks, 256U, 0, stream>>>(routes, total, top_k, experts, num_blocks, csr);
+        const std::uint32_t per_block = (total + num_blocks - 1U) / num_blocks;
+        const std::uint32_t per_warp = (per_block + kCsrWarps - 1U) / kCsrWarps;
+        const std::uint32_t max_w_iters = (per_warp + 31U) >> 5U;
+        const std::size_t scatter_smem = static_cast<std::size_t>(kCsrWarps) * experts * sizeof(std::uint32_t);
+        if (max_w_iters <= 5U) {
+            build_csr_scatter_kernel<5U><<<num_blocks, 256U, scatter_smem, stream>>>(
+                routes, total, top_k, experts, num_blocks, csr);
+        } else if (max_w_iters <= 8U) {
+            build_csr_scatter_kernel<8U><<<num_blocks, 256U, scatter_smem, stream>>>(
+                routes, total, top_k, experts, num_blocks, csr);
+        } else if (max_w_iters <= 16U) {
+            build_csr_scatter_kernel<16U><<<num_blocks, 256U, scatter_smem, stream>>>(
+                routes, total, top_k, experts, num_blocks, csr);
+        } else if (max_w_iters <= 32U) {
+            build_csr_scatter_kernel<32U><<<num_blocks, 256U, scatter_smem, stream>>>(
+                routes, total, top_k, experts, num_blocks, csr);
+        } else {
+            build_csr_scatter_kernel<0U><<<num_blocks, 256U, scatter_smem, stream>>>(
+                routes, total, top_k, experts, num_blocks, csr);
+        }
         return cudaGetLastError();
     }
 
