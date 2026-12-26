@@ -3,9 +3,11 @@
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/dist/int8_g256_wire_hip.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/dist/replay_ring.hpp"
 #include "strix/pair/lockstep.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
+#include <array>
 #include <exception>
 #include <map>
 
@@ -47,6 +49,19 @@ class MappedReduction {
     DeviceExchange* direct_;
     DeviceReplay* replay_=nullptr;
     DeviceReplay::Round* recording_=nullptr;
+    struct StepHandshake {
+        std::uint64_t round = 0;
+        std::uint64_t ack_round = pair::kNoRound;
+        std::uint32_t rank = 0;
+        std::uint32_t reserved = 0;
+        std::uint64_t replay_capacity = 0;
+    };
+    hipStream_t negotiated_stream_{};
+    DeviceReplay* negotiated_replay_=nullptr;
+    std::size_t negotiated_local_cap_=0;
+    std::size_t agreed_replay_cap_=0;
+    bool negotiated_=false;
+    std::uint64_t step_round_=0;
     device::native::Buffer<float> local_, remote_;
     std::uint64_t sequence_=0;
     Storage tx_, rx_;
@@ -109,23 +124,35 @@ public:
         device::native::check(hipStreamWaitEvent(compute, ev_rx_, 0), "wait rx event");
     }
     struct Graph {
-        DeviceReplay::Round round;
-        hipGraphExec_t executable{};
-        ~Graph() { if (executable) (void)hipGraphExecDestroy(executable); }
+        struct Slot {
+            DeviceReplay::Round round;
+            hipGraphExec_t executable{};
+        };
+        std::array<Slot, kReplayRingEpochs> slots{};
+        ~Graph() {
+            for (auto& slot : slots)
+                if (slot.executable) (void)hipGraphExecDestroy(slot.executable);
+        }
         Graph()=default;
         Graph(const Graph&)=delete;
     };
     template<class Step>
     bool launch(Graph& graph, hipStream_t stream, unsigned messages, Step& step) {
         if (!replay_) return false;
-        auto& round=graph.round;
-        auto phase=replay_->replay_phase();
-        if (graph.executable && round.phase!=phase) {
-            device::native::check(hipGraphExecDestroy(graph.executable),"release USB4 graph");
-            graph.executable=nullptr;
+        const auto phase=replay_->replay_phase();
+        auto& slot=graph.slots[phase % kReplayRingEpochs];
+        auto& round=slot.round;
+        if (slot.executable && (round.phase!=phase || round.owner!=replay_ ||
+                                !round.shapes || round.shapes->size()!=messages)) {
+            device::native::check(hipGraphExecDestroy(slot.executable),"release USB4 graph");
+            slot.executable=nullptr;
         }
-        if (!graph.executable) {
+        if (!slot.executable) {
             bool capturing=false;
+            struct Reset {
+                DeviceReplay::Round*& active;
+                ~Reset() { active=nullptr; }
+            } reset{recording_};
             auto record=[&] {
                 replay_->begin_replay(round,messages);
                 recording_=&round;
@@ -134,13 +161,13 @@ public:
             auto g=device::native::record_step_graph(stream,capturing,record);
             recording_=nullptr;
             if (!g) throw std::runtime_error("USB4 graph capture failed");
-            auto status=device::native::instantiate_step_graph(&graph.executable,g);
+            auto status=device::native::instantiate_step_graph(&slot.executable,g);
             (void)hipGraphDestroy(g);
             device::native::check(status,"instantiate USB4 graph");
         }
         if (!replay_->prepare_replay(round,messages)) throw std::runtime_error("USB4 graph geometry mismatch");
         try {
-            device::native::check(hipGraphLaunch(graph.executable,stream),"launch USB4 graph");
+            device::native::check(hipGraphLaunch(slot.executable,stream),"launch USB4 graph");
             replay_->submit_replay(round);
         } catch (...) {
             replay_->fail_replay();
@@ -151,15 +178,30 @@ public:
     void begin_step(hipStream_t stream, unsigned max_message = 0) {
         check();
         if (!direct_) return;
-        auto replay=direct_->replay(stream);
+        auto* const replay=direct_->replay(stream);
+        const std::size_t local_cap=direct_->capacity();
+        if (!negotiated_ || stream!=negotiated_stream_ || replay!=negotiated_replay_ ||
+            local_cap!=negotiated_local_cap_) {
+            const auto head=order_.header();
+            StepHandshake out{head.round,head.ack_round,head.rank,0U,
+                              replay ? static_cast<std::uint64_t>(local_cap) : std::uint64_t{0}};
+            StepHandshake in{};
+            link_.exchange(std::as_bytes(std::span(&out,1)),std::as_writable_bytes(std::span(&in,1)));
+            const pair::LockstepHeader peer_head{in.round,in.ack_round,in.rank};
+            order_.check(peer_head);
+            if (in.reserved!=0U) throw pair::ProtocolError("control channel: unexpected handshake flags");
+            order_.accept(peer_head);
+            agreed_replay_cap_=(replay && in.replay_capacity)
+                ? std::min<std::size_t>(local_cap,static_cast<std::size_t>(in.replay_capacity))
+                : 0U;
+            negotiated_stream_=stream;
+            negotiated_replay_=replay;
+            negotiated_local_cap_=local_cap;
+            negotiated_=true;
+        }
+        ++step_round_;
         const std::size_t need=(max_message ? std::size_t{max_message} : std::size_t{capacity_})*sizeof(float);
-        unsigned available=replay && direct_->capacity()>=need, peer=0;
-        link_.exchange(std::as_bytes(std::span(&available,1)),std::as_writable_bytes(std::span(&peer,1)));
-        replay_=available && peer ? replay : nullptr;
-        auto out=order_.header();
-        pair::LockstepHeader in{};
-        link_.exchange(std::as_bytes(std::span(&out,1)),std::as_writable_bytes(std::span(&in,1)));
-        order_.accept(in);
+        replay_=agreed_replay_cap_ && agreed_replay_cap_>=need ? replay : nullptr;
     }
     MappedReduction(const MappedReduction&)=delete;
     using Stream = decltype(comm_stream_);
@@ -198,7 +240,7 @@ public:
                     auto next_bytes=std::min<std::size_t>(chunk,next_hint)*sizeof(float);
                     direct_->expect_next(next_bytes,0);
                 }
-                direct_->start(stream,local()+offset+base,bytes,{order_.header().round,sequence_++,count,0});
+                direct_->start(stream,local()+offset+base,bytes,{step_round_,sequence_++,count,0});
                 direct_->finish(stream,remote()+offset+base);
             }
             return;
@@ -212,6 +254,7 @@ public:
     }
     void check() const {
         if (error_) std::rethrow_exception(error_);
+        if (link_.failure_recorded()) throw pair::ProtocolError("control link failed");
         if (direct_) {
             auto failure=direct_->failure();
             if (!failure.empty()) throw std::runtime_error(failure);
@@ -706,6 +749,16 @@ __global__ void unpack_shortlist(const float* local, const float* remote,
         scores[base+k+c]=remote[i];
         ids[base+k+c]=reinterpret_cast<const unsigned*>(remote+total)[i];
     }
+}
+
+__global__ void pack_u32(const unsigned* src, float* dst, unsigned count, unsigned padded) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<padded) reinterpret_cast<unsigned*>(dst)[i]=i<count ? src[i] : 0U;
+}
+
+__global__ void unpack_u32(const float* src, unsigned* dst, unsigned count) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<count) dst[i]=reinterpret_cast<const unsigned*>(src)[i];
 }
 
 __global__ void row_peak(const float* x, unsigned width, float* peaks) {
