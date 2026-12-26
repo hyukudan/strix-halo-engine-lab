@@ -235,6 +235,26 @@ __device__ __forceinline__ void accumulate_kv(const float* a, const weight::Frac
     peak=next;
 }
 
+#if defined(__HIPCC__)
+// FP16 and fractional ring reads widen before masking. Preserve that order
+// for both batched and contiguous rows, including split partials.
+__device__ __forceinline__ void accumulate_widened(const float* a, const float* key, const float* value,
+                                                  float* acc, float& peak, float& denom) {
+    float dot=0;
+#pragma unroll
+    for (int d=0; d<4; ++d) dot+=a[d]*key[d];
+    for (unsigned d=16; d; d/=2) dot+=shuffle(dot,d);
+    float score=dot*0.08838834764831844F;
+    float next=fmaxf(peak,score);
+    float old=expf(peak-next), add=expf(score-next);
+    denom=denom*old+add;
+#pragma unroll
+    for (int d=0; d<4; ++d)
+        acc[d]=acc[d]*old+add*value[d];
+    peak=next;
+}
+#endif
+
 // Capacity includes the entire uncommitted block so advancing start by just
 // the accepted prefix is sufficient to roll back, even across ring wrap.
 // Keep each query's original online reduction order. A wave loads
@@ -300,18 +320,7 @@ __global__ void causal_gate(float* q, const float* gate, const __half* cache,
         for (unsigned r=0; r<Queries; ++r) {
             if constexpr (Queries*Waves>1)
                 if ((!noncausal && p>pos+r) || (window && p+window<=pos+r)) continue;
-            float dot=0;
-#pragma unroll
-            for (int d=0; d<4; ++d) dot+=a[r][d]*key[d];
-            for (unsigned d=16; d; d/=2) dot+=shuffle(dot,d);
-            float score=dot*0.08838834764831844F;
-            float next=fmaxf(peak[r],score);
-            float old=expf(peak[r]-next), add=expf(score-next);
-            denom[r]=denom[r]*old+add;
-#pragma unroll
-            for (int d=0; d<4; ++d)
-                acc[r][d]=acc[r][d]*old+add*value[d];
-            peak[r]=next;
+            accumulate_widened(a[r],key,value,acc[r],peak[r],denom[r]);
         }
 #else
         static_assert(Queries==1 && Waves==1);
@@ -395,18 +404,7 @@ __global__ void causal_gate(float* q, const float* gate, const weight::Fractiona
         for (unsigned r=0; r<Queries; ++r) {
             if constexpr (Queries*Waves>1)
                 if ((!noncausal && p>pos+r) || (window && p+window<=pos+r)) continue;
-            float dot=0;
-#pragma unroll
-            for (int d=0; d<4; ++d) dot+=a[r][d]*key[d];
-            for (unsigned d=16; d; d/=2) dot+=shuffle(dot,d);
-            float score=dot*0.08838834764831844F;
-            float next=fmaxf(peak[r],score);
-            float old=expf(peak[r]-next), add=expf(score-next);
-            denom[r]=denom[r]*old+add;
-#pragma unroll
-            for (int d=0; d<4; ++d)
-                acc[r][d]=acc[r][d]*old+add*value[d];
-            peak[r]=next;
+            accumulate_widened(a[r],key,value,acc[r],peak[r],denom[r]);
         }
 #else
         static_assert(Queries==1 && Waves==1);
@@ -463,18 +461,7 @@ __global__ void causal_gate_batched(float* q, const float* gate, const __half* c
             key[d]=__half2float(pair[32*d]);
             value[d]=__half2float(pair[128+32*d]);
         }
-        float dot=0;
-#pragma unroll
-        for (int d=0; d<4; ++d) dot+=a[d]*key[d];
-        for (unsigned d=16; d; d/=2) dot+=shuffle(dot,d);
-        float score=dot*0.08838834764831844F;
-        float next=fmaxf(peak,score);
-        float old=expf(peak-next), add=expf(score-next);
-        denom=denom*old+add;
-#pragma unroll
-        for (int d=0; d<4; ++d)
-            acc[d]=acc[d]*old+add*value[d];
-        peak=next;
+        accumulate_widened(a,key,value,acc,peak,denom);
 #else
         accumulate_kv(a,pair,acc,peak,denom);
 #endif
@@ -526,18 +513,7 @@ __global__ void causal_gate_batched(float* q, const float* gate, const weight::F
             key[d]=dequant_q4_lane(pair[d],t);
             value[d]=dequant_q4_lane(pair[4+d],t);
         }
-        float dot=0;
-#pragma unroll
-        for (int d=0; d<4; ++d) dot+=a[d]*key[d];
-        for (unsigned d=16; d; d/=2) dot+=shuffle(dot,d);
-        float score=dot*0.08838834764831844F;
-        float next=fmaxf(peak,score);
-        float old=expf(peak-next), add=expf(score-next);
-        denom=denom*old+add;
-#pragma unroll
-        for (int d=0; d<4; ++d)
-            acc[d]=acc[d]*old+add*value[d];
-        peak=next;
+        accumulate_widened(a,key,value,acc,peak,denom);
 #else
         accumulate_kv(a,pair,acc,peak,denom);
 #endif
@@ -731,64 +707,5 @@ __global__ void causal_gate_wmma(float* q, const float* gate, const __half* cach
 #endif
 }
 
-// One wave merges up to 32 contiguous partitions. Empty tails have
-// zero mass. Broadcast the rescaled masses in fixed sequence order.
-inline constexpr unsigned gate_parts=32;
-inline constexpr unsigned gate_workspace=gate_parts*132;
-__global__ void combine_gate(float* q, const float* gate, const float* partial) {
-    unsigned lane=threadIdx.x, head=blockIdx.x;
-    partial+=head*gate_workspace;
-    float peak=partial[lane*132+128], top=peak;
-    for (unsigned d=16; d; d/=2) top=fmaxf(top,shuffle(top,d));
-    float scale=expf(peak-top);
-    float mass=partial[lane*132+129]*scale;
-    for (unsigned d=16; d; d/=2) mass+=shuffle(mass,d);
-    float sum[4]{};
-    for (unsigned p=0; p<gate_parts; ++p) {
-        float factor=__shfl(scale,p,32);
-#pragma unroll
-        for (unsigned d=0; d<4; ++d)
-            sum[d]+=partial[p*132+lane+32*d]*factor;
-    }
-#pragma unroll
-    for (unsigned d=0; d<4; ++d) {
-        unsigned col=head*128+lane+32*d;
-        q[col]=weight::scalar_float::bf16_round(sum[d]/mass/(gate ? 1.F+expf(-gate[col]) : 1.F));
-    }
-}
-
-inline void split_gate(float* q, const float* gate, const __half* cache, const unsigned* start,
-                       unsigned capacity, unsigned window, unsigned heads, unsigned kv,
-                       unsigned rows, float* partial, hipStream_t stream, unsigned noncausal=0) {
-    causal_gate<1,1,true><<<dim3(heads,rows,gate_parts),32,0,stream>>>(
-        q,gate,cache,start,capacity,window,heads,kv,noncausal,partial);
-    combine_gate<<<heads*rows,32,0,stream>>>(q,gate,partial);
-}
-
-inline void split_gate_batched(float* q, const float* gate, const __half* cache,
-                               const RowPos* rows, std::size_t slot_stride,
-                               unsigned capacity, unsigned window, unsigned heads, unsigned kv,
-                               unsigned total_rows, float* partial, hipStream_t stream) {
-    causal_gate_batched<true><<<dim3(heads,total_rows,gate_parts),32,0,stream>>>(
-        q,gate,cache,rows,slot_stride,capacity,window,heads,kv,partial);
-    combine_gate<<<heads*total_rows,32,0,stream>>>(q,gate,partial);
-}
-
-inline void split_gate(float* q, const float* gate, const weight::FractionalKV* cache, const unsigned* start,
-                       unsigned capacity, unsigned window, unsigned heads, unsigned kv,
-                       unsigned rows, float* partial, hipStream_t stream, unsigned noncausal=0) {
-    causal_gate<1,1,true><<<dim3(heads,rows,gate_parts),32,0,stream>>>(
-        q,gate,cache,start,capacity,window,heads,kv,noncausal,partial);
-    combine_gate<<<heads*rows,32,0,stream>>>(q,gate,partial);
-}
-
-inline void split_gate_batched(float* q, const float* gate, const weight::FractionalKV* cache,
-                               const RowPos* rows, std::size_t slot_stride,
-                               unsigned capacity, unsigned window, unsigned heads, unsigned kv,
-                               unsigned total_rows, float* partial, hipStream_t stream) {
-    causal_gate_batched<true><<<dim3(heads,total_rows,gate_parts),32,0,stream>>>(
-        q,gate,cache,rows,slot_stride,capacity,window,heads,kv,partial);
-    combine_gate<<<heads*total_rows,32,0,stream>>>(q,gate,partial);
-}
 #endif
 } // namespace strix::exec::dense_step

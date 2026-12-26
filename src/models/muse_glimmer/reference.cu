@@ -16,6 +16,9 @@
 #include "spec/dflash/packed_step.hpp"
 #include "strix/exec/dense_step_device.hpp"
 #include "strix/exec/gqa_step_device.hpp"
+#if defined(__HIPCC__)
+#include "attn_core/split_gate.hpp"
+#endif
 #include "reference.hpp"
 #include "core/pointwise.hpp"
 #include "spec/dflash/dflash_rows.hpp"
@@ -367,7 +370,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             if (!wmma) return 0;
             std::size_t need = std::size_t{rows} * hidden * 5;
 #if defined(__HIPCC__)
-            need = std::max(need, std::size_t{32} * slots * block_rows * strix::exec::dense_step::gate_workspace);
+            need = std::max(need, std::size_t{32} * slots * block_rows * strix::attn_core::split_decode::gate_workspace);
 #else
             (void)slots; (void)block_rows;
 #endif
@@ -834,7 +837,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 if (context) continue;
 #if defined(__HIPCC__)
                 if (wmma_)
-                    op::split_gate(w.q.data(),nullptr,cache,w.command.data(),slots,2048,
+                    strix::attn_core::split_decode::split_gate(w.q.data(),nullptr,cache,w.command.data(),slots,2048,
                         d_heads,d_kv,block_,w.fragments.data(),stream,block_);
                 else
 #endif
@@ -1086,7 +1089,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                         cache_q4,w.command.data(),capacity,heads,kv,layer.theta);
 #if defined(__HIPCC__)
                     if (wmma_ && rows<=block_)
-                        op::split_gate(w.q.data(),w.gate.data(),cache_q4,w.command.data(),capacity,
+                        strix::attn_core::split_decode::split_gate(w.q.data(),w.gate.data(),cache_q4,w.command.data(),capacity,
                             layer.window,heads,kv,rows,w.fragments.data(),stream);
                     else if (wide_ && rows>=16 && rows%16==0)
                         op::causal_gate<4,4><<<dim3(heads,rows/16),128,0,stream>>>(w.q.data(),w.gate.data(),
@@ -1102,7 +1105,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #if defined(__HIPCC__)
                     // Fragment storage is idle between projection launches.
                     if (wmma_ && rows<=block_)
-                        op::split_gate(w.q.data(),w.gate.data(),cache,w.command.data(),capacity,
+                        strix::attn_core::split_decode::split_gate(w.q.data(),w.gate.data(),cache,w.command.data(),capacity,
                             layer.window,heads,kv,rows,w.fragments.data(),stream);
                     else if (wmma_ && wide_ && rows>=16)
                         op::causal_gate_wmma<<<dim3(heads,(rows+63)/64),128,0,stream>>>(w.q.data(),w.gate.data(),
@@ -2319,7 +2322,7 @@ public:
                         w.q.data(), w.gate.data(), cache_q4 + std::size_t{*solo_slot} * w.slot_kv_q4_stride,
                         w.command.data(), capacity, layer.window, heads, kv);
                 else if (wmma_ && total_rows <= w.num_slots * block_)
-                    op::split_gate_batched(w.q.data(), w.gate.data(), cache_q4, w.row_pos.data(), w.slot_kv_q4_stride,
+                    strix::attn_core::split_decode::split_gate_batched(w.q.data(), w.gate.data(), cache_q4, w.row_pos.data(), w.slot_kv_q4_stride,
                         capacity, layer.window, heads, kv, total_rows, w.fragments.data(), stream);
                 else
 #endif
@@ -2341,7 +2344,7 @@ public:
                         w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
                         w.command.data(), capacity, layer.window, heads, kv);
                 else if (wmma_ && total_rows <= w.num_slots * block_)
-                    op::split_gate_batched(w.q.data(), w.gate.data(), cache, w.row_pos.data(), w.slot_kv_stride,
+                    strix::attn_core::split_decode::split_gate_batched(w.q.data(), w.gate.data(), cache, w.row_pos.data(), w.slot_kv_stride,
                         capacity, layer.window, heads, kv, total_rows, w.fragments.data(), stream);
                 else
 #endif
@@ -2875,7 +2878,7 @@ public:
                     slots_cap, d_heads, d_kv, draft_config_.rope_theta, false);
 #if defined(__HIPCC__)
                 if (wmma_)
-                    op::split_gate_batched(w.q.data(), nullptr, cache, w.row_pos.data(), w.slot_draft_stride,
+                    strix::attn_core::split_decode::split_gate_batched(w.q.data(), nullptr, cache, w.row_pos.data(), w.slot_draft_stride,
                         slots_cap, 2048, d_heads, d_kv, total_rows, w.fragments.data(), stream);
                 else
 #endif

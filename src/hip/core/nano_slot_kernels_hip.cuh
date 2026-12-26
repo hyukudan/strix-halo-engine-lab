@@ -10,6 +10,7 @@
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <hip/hip_runtime.h>
+#include "attn_core/split_decode.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -302,55 +303,7 @@ __global__ void attn_decode_mqa_multislot_dev_kernel(const std::uint8_t *__restr
             }
             return;
         }
-        float qv[8], ov[8]{};
-#pragma unroll
-        for (int k = 0; k < 8; ++k) qv[k] = q[lane + k * 32U];
-        float m_max = -sf::u2f(0x7f800000U), l_sum = 0.f;
-        for (unsigned t = wid; t < n; t += 8U) {
-            const std::uint8_t *k_row = kv + size_t(t) * 512U;
-            const float *k_sc = kv_scales + size_t(t) * 2U * d_groups;
-            float dot = 0.f;
-#pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const unsigned col = lane + k * 32U;
-                dot = fmaf(qv[k], sf::e4m3(k_row[col]) * k_sc[col >> 7], dot);
-            }
-            const float score = warp_bcast32(warp_sum32(dot), 0) * inv_sqrt_d;
-            const float new_max = fmaxf(m_max, score);
-            const float alpha = expf(m_max - new_max);
-            const float beta = expf(score - new_max);
-            const std::uint8_t *v_row = kv + (size_t(t) * 2U + 1U) * 256U;
-            const float *v_sc = kv_scales + (size_t(t) * 2U + 1U) * d_groups;
-#pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const unsigned col = lane + k * 32U;
-                const float v_val = sf::e4m3(v_row[col]) * v_sc[col >> 7];
-                ov[k] = ov[k] * alpha + beta * v_val;
-            }
-            l_sum = l_sum * alpha + beta;
-            m_max = new_max;
-        }
-        if (lane == 0) { s_m[wid] = m_max; s_l[wid] = l_sum; }
-#pragma unroll
-        for (int k = 0; k < 8; ++k) s_o[wid][lane + k * 32U] = ov[k];
-        __syncthreads();
-        if (wid == 0) {
-            float gm = -sf::u2f(0x7f800000U);
-            for (int w = 0; w < 8; ++w) gm = fmaxf(gm, s_m[w]);
-            float gl = 0.f;
-            float go[8]{};
-            for (int w = 0; w < 8; ++w) {
-                if (s_l[w] > 0.f) {
-                    const float sc = expf(s_m[w] - gm);
-                    gl += s_l[w] * sc;
-#pragma unroll
-                    for (int k = 0; k < 8; ++k)
-                        go[k] = fmaf(s_o[w][lane + k * 32U], sc, go[k]);
-                }
-            }
-#pragma unroll
-            for (int k = 0; k < 8; ++k) out[lane + k * 32U] = go[k] / gl;
-        }
+        strix::attn_core::split_decode::online_e4m3_256<false>(kv, kv_scales, q, out, 0U, n, inv_sqrt_d);
         return;
     }
 

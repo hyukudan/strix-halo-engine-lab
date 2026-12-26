@@ -33,6 +33,7 @@
 #include <hip/hip_runtime.h>
 
 #include "attn_core/shadow_kv_read.hpp"
+#include "attn_core/split_decode_e4m3.cuh"
 #include "core/wave_uniform.hpp"
 #include "strix/attn/cache_shadow.hpp"
 #include "strix/attn/decode_kv.hpp"
@@ -408,6 +409,34 @@ inline void attend(const Args& a, const float* q, const Kv& kv, Read read, float
     merge_kernel<Dim, Group, Tile><<<merge_grid, threads, 0, stream>>>(a, t, partials, ctx);
 }
 
+
+// One wave merges 32 contiguous partitions. Empty tails have
+// zero mass. Broadcast the rescaled masses in fixed sequence order.
+inline constexpr unsigned gate_parts=32;
+inline constexpr unsigned gate_workspace=gate_parts*132;
+template<unsigned Dim>
+__global__ void combine_gate(float* q, const float* gate, const float* partial) {
+    static_assert(Dim == 128);
+    unsigned lane=threadIdx.x, head=blockIdx.x;
+    partial+=head*gate_workspace;
+    float peak=partial[lane*132+Dim], top=peak;
+    for (unsigned d=16; d; d/=2) top=fmaxf(top,__shfl_xor(top,d,32));
+    float scale=expf(peak-top);
+    float mass=partial[lane*132+Dim+1]*scale;
+    for (unsigned d=16; d; d/=2) mass+=__shfl_xor(mass,d,32);
+    float sum[4]{};
+    for (unsigned p=0; p<gate_parts; ++p) {
+        float factor=__shfl(scale,p,32);
+#pragma unroll
+        for (unsigned d=0; d<4; ++d)
+            sum[d]+=partial[p*132+lane+32*d]*factor;
+    }
+#pragma unroll
+    for (unsigned d=0; d<4; ++d) {
+        unsigned col=head*Dim+lane+32*d;
+        q[col]=weight::scalar_float::bf16_round(sum[d]/mass/(gate ? 1.F+expf(-gate[col]) : 1.F));
+    }
+}
 
 // Online BF16 policy for a single graph-replayed row. Split only the independent
 // scores: merging tile-local softmax states would reassociate the FP32 recurrence.

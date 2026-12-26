@@ -11,6 +11,7 @@
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <hip/hip_runtime.h>
+#include "attn_core/split_decode.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -22,16 +23,6 @@ inline constexpr unsigned kWarpsPerBlock = 8U;
 inline constexpr unsigned kThreadsPerBlock = 256U;
 inline constexpr unsigned kDefaultSplits = 16U;
 inline constexpr unsigned kMaxSplits = 32U;
-
-__device__ __forceinline__ float warp_sum32(float v) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_xor(v, offset, 32);
-    return v;
-}
-
-__device__ __forceinline__ float warp_bcast32(float v, int src = 0) {
-    return __shfl(v, src, 32);
-}
 
 // Stage 1: Compute per-split online softmax state (m, l, o[256]) for one (head, split, token).
 // Grid:  dim3(attn_heads, num_splits, T)
@@ -53,7 +44,6 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_d256_kernel(
     const unsigned s = blockIdx.y;
     const unsigned tok = blockIdx.z;
     const unsigned tid = threadIdx.x;
-    const unsigned wid = tid >> 5;
     const unsigned lane = tid & 31U;
 
     const unsigned n = *d_pos0 + tok + 1U;
@@ -74,78 +64,11 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_d256_kernel(
         return;
     }
 
-    constexpr unsigned kDGroups = (kHeadDim + 127U) >> 7;  // 2
-    constexpr float kInvSqrtD = 0.0625f;                    // 1 / sqrt(256)
+    static_assert(kThreadsPerBlock == 256 && kWarpsPerBlock == 8 && kHeadDim == 256);
     const float* q = q_b + size_t(tok) * attn_heads * kHeadDim + h * kHeadDim;
-
-    float qv[8], ov[8]{};
-#pragma unroll
-    for (int k = 0; k < 8; ++k) qv[k] = q[lane + k * 32U];
-
-    float m_max = -sf::u2f(0x7f800000U);
-    float l_sum = 0.0f;
-
-    for (unsigned t = t_begin + wid; t < t_end; t += kWarpsPerBlock) {
-        const std::uint8_t* k_row = kv + size_t(t) * 512U;
-        const float* k_sc = kv_scales + size_t(t) * 2U * kDGroups;
-        float dot = 0.0f;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const unsigned col = lane + k * 32U;
-            dot = fmaf(qv[k], sf::e4m3(k_row[col]) * k_sc[col >> 7], dot);
-        }
-        const float score = warp_bcast32(warp_sum32(dot), 0) * kInvSqrtD;
-        const float new_max = fmaxf(m_max, score);
-        const float alpha = expf(m_max - new_max);
-        const float beta = expf(score - new_max);
-        const std::uint8_t* v_row = kv + (size_t(t) * 2U + 1U) * kHeadDim;
-        const float* v_sc = kv_scales + (size_t(t) * 2U + 1U) * kDGroups;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const unsigned col = lane + k * 32U;
-            const float v_val = sf::e4m3(v_row[col]) * v_sc[col >> 7];
-            ov[k] = ov[k] * alpha + beta * v_val;
-        }
-        l_sum = l_sum * alpha + beta;
-        m_max = new_max;
-    }
-
-    __shared__ float s_m[kWarpsPerBlock];
-    __shared__ float s_l[kWarpsPerBlock];
-    __shared__ float s_o[kWarpsPerBlock][kHeadDim];
-    if (lane == 0U) {
-        s_m[wid] = m_max;
-        s_l[wid] = l_sum;
-    }
-#pragma unroll
-    for (int k = 0; k < 8; ++k) s_o[wid][lane + k * 32U] = ov[k];
-    __syncthreads();
-
-    // Deterministic ascending warp merge (w = 0..7)
-    if (wid == 0U) {
-        float gm = -sf::u2f(0x7f800000U);
-        for (unsigned w = 0U; w < kWarpsPerBlock; ++w) {
-            if (s_l[w] > 0.0f) gm = fmaxf(gm, s_m[w]);
-        }
-        float gl = 0.0f;
-        float go[8]{};
-        for (unsigned w = 0U; w < kWarpsPerBlock; ++w) {
-            if (s_l[w] > 0.0f) {
-                const float sc = expf(s_m[w] - gm);
-                gl += s_l[w] * sc;
-#pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    go[k] = fmaf(s_o[w][lane + k * 32U], sc, go[k]);
-                }
-            }
-        }
-        if (lane == 0U) {
-            partial_m[ml_idx] = gm;
-            partial_l[ml_idx] = gl;
-        }
-#pragma unroll
-        for (int k = 0; k < 8; ++k) partial_o[o_base + lane + k * 32U] = go[k];
-    }
+    strix::attn_core::split_decode::online_e4m3_256<true>(
+        kv, kv_scales, q, partial_o + o_base, t_begin, t_end, 0.0625f,
+        partial_m + ml_idx, partial_l + ml_idx);
 }
 
 // Stage 2: Deterministic ascending split merge (s = 0..num_splits-1) for online softmax.
