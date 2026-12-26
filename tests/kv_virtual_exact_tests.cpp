@@ -1,4 +1,5 @@
 #include "strix/attn/kv_resident_view.hpp"
+#include "strix/session/kv_virtual_config.hpp"
 
 #include <algorithm>
 #include <array>
@@ -42,6 +43,58 @@ std::FILE* temporary() {
 #else
     return std::tmpfile();
 #endif
+}
+
+void configuration() {
+    KvVirtualConfig pool{300000, 8192, 2, 2, 4, false, false, 0, {}, {}};
+    const auto off = parse_virtual_kv_options({}, {"0", "cache"});
+    check(!resolve_virtual_kv(off, pool), "zero budget must leave virtualization off");
+    const char* args[] = {"--kv-ram-gib", "1", "--kv-disk-dir", "cache", "--other"};
+    KvVirtualCli cli;
+    int index = 0;
+    check(cli.consume(5, args, index) && index == 1, "consume RAM option");
+    ++index;
+    check(cli.consume(5, args, index) && index == 3, "consume disk option");
+    ++index;
+    check(!cli.consume(5, args, index) && index == 4, "preserve unrelated flags");
+    auto options = parse_virtual_kv_options({}, cli);
+    check(options.enabled && options.kv_disk_dir == "cache", "CLI settings");
+    const auto discrete = resolve_virtual_kv(options, pool).value();
+    check(discrete.pool.enable_host_l2 && discrete.pool.host_slots == 131072 &&
+          discrete.accounting.host_l2_bytes == (1ULL << 30) &&
+          discrete.accounting.disk_bytes == 4096ULL + (300000 - 131072) * 8192ULL,
+          "fill discrete host capacity before disk");
+    options.uma = true;
+    const auto uma = resolve_virtual_kv(options, discrete.pool).value();
+    check(!uma.pool.enable_host_l2 && !uma.pool.host_slots && !uma.accounting.host_l2_bytes &&
+          uma.accounting.total_device_bytes == discrete.accounting.total_device_bytes &&
+          uma.accounting.dma_bytes == 16384 && uma.accounting.disk_bytes == 4096ULL + 300000 * 8192ULL,
+          "UMA must clear inherited L2 reservations");
+
+    auto invalid = [](auto action) {
+        try { action(); }
+        catch (const std::invalid_argument&) { return; }
+        throw std::logic_error("expected invalid virtual KV option");
+    };
+    for (auto value : {"", "-1", "1.5", "1GiB", "17179869184", "18446744073709551616"})
+        invalid([&] { parse_virtual_kv_options({}, {value, "cache"}); });
+    invalid([] { parse_virtual_kv_options({}, {"1", ""}); });
+    index = 0;
+    invalid([&] { cli.consume(1, args, index); });
+    options.uma = false;
+    options.kv_ram_gib = 0;
+    invalid([&] { resolve_virtual_kv(options, pool); });
+    options.kv_ram_gib = 1;
+    pool.block_bytes = 4608;
+    invalid([&] { resolve_virtual_kv(options, pool); });
+    options.super_extent_bytes = 36864;
+    const auto packed = resolve_virtual_kv(options, pool).value();
+    check(packed.pool.host_slots == (1ULL << 30) / 4608 &&
+          packed.accounting.host_l2_bytes == packed.pool.host_slots * 4608ULL,
+          "round down to whole logical records");
+    pool.blocks = 7;
+    const auto small = resolve_virtual_kv(options, pool).value();
+    check(small.pool.host_slots == 7 && !small.accounting.disk_bytes, "cap at pool size");
 }
 
 void pressure() {
@@ -193,6 +246,7 @@ void exercise(bool uma, Id width) {
 } // namespace
 
 int main() {
+    configuration();
     pressure();
     exercise(true, 8192);
     exercise(false, 4608);
