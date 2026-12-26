@@ -1,5 +1,6 @@
 #include "engine_internal.cuh"
 
+#include "cuda/core/dense/bf16_gemv.cuh"
 #include "cuda/core/moe_grouped_csr.cuh"
 #include "strix/serve/json.hpp"
 #include "strix/weight/admission.hpp"
@@ -166,89 +167,6 @@ __global__ void f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16*
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
     for (std::size_t i = idx; i < count; i += stride) {
         dst[i] = __float2bfloat16_rn(src[i]);
-    }
-}
-
-// Vectorized BF16 GEMV: 4 warps/block (128 threads), 1 output row per warp.
-// Uses 16B coalesced uint4 loads of W (8 BF16 elements/lane = 256 elements/warp step).
-template <GemvEpilogue Epilogue>
-__global__ void bf16_gemv_vec8_kernel(const __nv_bfloat16* __restrict__ weight,
-                                      const float* __restrict__ x,
-                                      float* __restrict__ y,
-                                      std::uint32_t out_dim, std::uint32_t in_dim) {
-    const std::uint32_t warp = threadIdx.x >> 5U;
-    const std::uint32_t lane = threadIdx.x & 31U;
-    const std::uint32_t row = blockIdx.x * 4U + warp;
-    if (row >= out_dim) return;
-
-    const __nv_bfloat16* w_row = weight + static_cast<std::size_t>(row) * in_dim;
-    const std::uint32_t chunks = in_dim >> 3U;  // in_dim / 8
-    const uint4* w_vec = reinterpret_cast<const uint4*>(w_row);
-    const float4* x_vec = reinterpret_cast<const float4*>(x);
-
-    float acc = 0.0f;
-    for (std::uint32_t c = lane; c < chunks; c += 32U) {
-        const uint4 wq = __ldg(w_vec + c);
-        const float4 x0 = x_vec[c * 2U + 0U];
-        const float4 x1 = x_vec[c * 2U + 1U];
-
-        const __nv_bfloat162 p0 = *reinterpret_cast<const __nv_bfloat162*>(&wq.x);
-        const __nv_bfloat162 p1 = *reinterpret_cast<const __nv_bfloat162*>(&wq.y);
-        const __nv_bfloat162 p2 = *reinterpret_cast<const __nv_bfloat162*>(&wq.z);
-        const __nv_bfloat162 p3 = *reinterpret_cast<const __nv_bfloat162*>(&wq.w);
-
-        const float2 f0 = __bfloat1622float2(p0);
-        const float2 f1 = __bfloat1622float2(p1);
-        const float2 f2 = __bfloat1622float2(p2);
-        const float2 f3 = __bfloat1622float2(p3);
-
-        acc = fmaf(f0.x, x0.x, acc);
-        acc = fmaf(f0.y, x0.y, acc);
-        acc = fmaf(f1.x, x0.z, acc);
-        acc = fmaf(f1.y, x0.w, acc);
-        acc = fmaf(f2.x, x1.x, acc);
-        acc = fmaf(f2.y, x1.y, acc);
-        acc = fmaf(f3.x, x1.z, acc);
-        acc = fmaf(f3.y, x1.w, acc);
-    }
-
-    acc = detail::c3_warp_sum(acc);
-    if (lane == 0U) {
-        if constexpr (Epilogue == GemvEpilogue::add_inplace) {
-            y[row] += acc;
-        } else if constexpr (Epilogue == GemvEpilogue::relu2) {
-            y[row] = detail::c3_relu2(acc);
-        } else {
-            y[row] = acc;
-        }
-    }
-}
-
-// Scalar fallback GEMV for unaligned or non-multiple-of-8 micro-shape fixtures.
-template <GemvEpilogue Epilogue>
-__global__ void bf16_gemv_scalar_kernel(const __nv_bfloat16* __restrict__ weight,
-                                        const float* __restrict__ x,
-                                        float* __restrict__ y,
-                                        std::uint32_t out_dim, std::uint32_t in_dim) {
-    const std::uint32_t warp = threadIdx.x >> 5U;
-    const std::uint32_t lane = threadIdx.x & 31U;
-    const std::uint32_t row = blockIdx.x * 4U + warp;
-    if (row >= out_dim) return;
-
-    const __nv_bfloat16* w_row = weight + static_cast<std::size_t>(row) * in_dim;
-    float acc = 0.0f;
-    for (std::uint32_t k = lane; k < in_dim; k += 32U) {
-        acc = fmaf(__bfloat162float(w_row[k]), x[k], acc);
-    }
-    acc = detail::c3_warp_sum(acc);
-    if (lane == 0U) {
-        if constexpr (Epilogue == GemvEpilogue::add_inplace) {
-            y[row] += acc;
-        } else if constexpr (Epilogue == GemvEpilogue::relu2) {
-            y[row] = detail::c3_relu2(acc);
-        } else {
-            y[row] = acc;
-        }
     }
 }
 
@@ -998,32 +916,18 @@ cudaError_t launch_bf16_gemv(const __nv_bfloat16* weight, const float* x, float*
     const bool vec_ok = ((in_dim & 7U) == 0U) &&
                         ((reinterpret_cast<std::uintptr_t>(weight) & 15U) == 0U) &&
                         ((reinterpret_cast<std::uintptr_t>(x) & 15U) == 0U);
-    if (vec_ok) {
-        switch (epilogue) {
-        case GemvEpilogue::none:
-            bf16_gemv_vec8_kernel<GemvEpilogue::none><<<blocks, 128U, 0, stream>>>(weight, x, y, out_dim, in_dim);
-            break;
-        case GemvEpilogue::add_inplace:
-            bf16_gemv_vec8_kernel<GemvEpilogue::add_inplace>
-                <<<blocks, 128U, 0, stream>>>(weight, x, y, out_dim, in_dim);
-            break;
-        case GemvEpilogue::relu2:
-            bf16_gemv_vec8_kernel<GemvEpilogue::relu2><<<blocks, 128U, 0, stream>>>(weight, x, y, out_dim, in_dim);
-            break;
-        }
-    } else {
-        switch (epilogue) {
-        case GemvEpilogue::none:
-            bf16_gemv_scalar_kernel<GemvEpilogue::none><<<blocks, 128U, 0, stream>>>(weight, x, y, out_dim, in_dim);
-            break;
-        case GemvEpilogue::add_inplace:
-            bf16_gemv_scalar_kernel<GemvEpilogue::add_inplace>
-                <<<blocks, 128U, 0, stream>>>(weight, x, y, out_dim, in_dim);
-            break;
-        case GemvEpilogue::relu2:
-            bf16_gemv_scalar_kernel<GemvEpilogue::relu2><<<blocks, 128U, 0, stream>>>(weight, x, y, out_dim, in_dim);
-            break;
-        }
+    using ::strix::cuda_core::GemvStore;
+    using ::strix::cuda_core::bf16_gemv_kernel;
+    const auto launch = [&](auto store) {
+        if (vec_ok)
+            bf16_gemv_kernel<true><<<blocks, 128U, 0, stream>>>(weight, x, y, out_dim, in_dim, store);
+        else
+            bf16_gemv_kernel<false><<<blocks, 128U, 0, stream>>>(weight, x, y, out_dim, in_dim, store);
+    };
+    switch (epilogue) {
+    case GemvEpilogue::none: launch(GemvStore::assign{}); break;
+    case GemvEpilogue::add_inplace: launch(GemvStore::add{}); break;
+    case GemvEpilogue::relu2: launch(GemvStore::relu2{}); break;
     }
     return cudaGetLastError();
 }

@@ -17,6 +17,7 @@
 //     MXFP4 kernels + 2-stage GPU LM-head argmax.
 #if !defined(__HIPCC__) && defined(STRIX_NANO_USE_CUBLAS)
 
+#include "cuda/core/dense/bf16_gemv.cuh"
 #include "nemochonk/reference.hpp"
 #include "ragged_bank.cuh"
 #include "strix/device/runtime.hpp"
@@ -448,37 +449,13 @@ __global__ void init_lanes_bf16_batch_kernel(const std::uint16_t *__restrict__ e
 }
 
 // ---------------------------------------------------------------------------
-// Fast coalesced BF16 GEMV (T == 1, RPB=4 warps/block, uint4 = 8 BF16/load)
-// ---------------------------------------------------------------------------
-template <int RPB = 4>
-__global__ void matvec_bf16_kernel(const std::uint16_t *__restrict__ W,
-                                   const float *__restrict__ X,
-                                   float *__restrict__ Y,
-                                   unsigned k, unsigned rows, float clamp) {
-    const unsigned wid = threadIdx.x >> 5;
-    const unsigned lane = threadIdx.x & 31U;
-    const unsigned r = blockIdx.x * RPB + wid;
-    if (r >= rows) return;
-    const unsigned n8 = k >> 3;
-    const uint4 *w4 = reinterpret_cast<const uint4 *>(W + std::size_t(r) * k);
-    float sum = 0.0f;
-    for (unsigned j = lane; j < n8; j += 32U) {
-        const uint4 wv = __ldg(w4 + j);
-        const float4 x0 = __ldg(reinterpret_cast<const float4 *>(X + (j << 3)));
-        const float4 x1 = __ldg(reinterpret_cast<const float4 *>(X + (j << 3) + 4U));
-        sum = fmaf(bf16_lo(wv.x), x0.x, sum);
-        sum = fmaf(bf16_hi(wv.x), x0.y, sum);
-        sum = fmaf(bf16_lo(wv.y), x0.z, sum);
-        sum = fmaf(bf16_hi(wv.y), x0.w, sum);
-        sum = fmaf(bf16_lo(wv.z), x1.x, sum);
-        sum = fmaf(bf16_hi(wv.z), x1.y, sum);
-        sum = fmaf(bf16_lo(wv.w), x1.z, sum);
-        sum = fmaf(bf16_hi(wv.w), x1.w, sum);
+// Preserve the same optional squared clamp as the quantized projection.
+struct Bf16ClampStore {
+    float clamp;
+    __device__ __forceinline__ void operator()(float& dst, float sum) const {
+        dst = apply_sq_clamp(sum, clamp);
     }
-    sum = warp_sum32(sum);
-    if (lane == 0)
-        Y[r] = apply_sq_clamp(sum, clamp);
-}
+};
 
 template <int RPB = 4>
 __global__ void matvec_iu4_g64_kernel(const std::uint8_t *__restrict__ Wq,
@@ -3011,7 +2988,8 @@ class FlashFastCudaRunner {
                 matvec_iu4_g64_kernel<4><<<blocks, 128, 0, stream_>>>(
                     W.iu4_q.ptr, W.iu4_dm.ptr, X, Y, W.cols, W.rows, clamp);
             } else {
-                matvec_bf16_kernel<4><<<blocks, 128, 0, stream_>>>(W.w.ptr, X, Y, W.cols, W.rows, clamp);
+                ::strix::cuda_core::bf16_gemv_kernel<true><<<blocks, 128, 0, stream_>>>(
+                    W.w.ptr, X, Y, W.rows, W.cols, Bf16ClampStore{clamp});
             }
             return;
         }
