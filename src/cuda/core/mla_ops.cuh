@@ -105,8 +105,14 @@ cudaError_t enqueue_pack_mla_query_bf16(const float* q_lat, const float* qv, std
 
 // Coalesced Q8_0 linear GEMV/multi-row (FP32 activation, zero quantization loss, fused optional bias & BF16 round).
 // Supports up to kMaxMultiQ8 sibling projections sharing `x` in one launch.
-struct Q8MultiDesc {
-    const std::uint8_t* w[kMaxMultiQ8]{};
+struct Q8SplitWeight {
+    const std::int8_t* codes;     // 16-byte aligned, 32 contiguous bytes per block
+    const std::uint16_t* scales;  // one FP16 bit pattern per block, same row-major order
+};
+
+template <typename Weight>
+struct Q8MultiDescT {
+    Weight w[kMaxMultiQ8]{};
     const float* bias[kMaxMultiQ8]{};
     float* y[kMaxMultiQ8]{};
     std::uint32_t out[kMaxMultiQ8]{};
@@ -114,8 +120,28 @@ struct Q8MultiDesc {
     bool round_bf16 = true;
 };
 
+using Q8MultiDesc = Q8MultiDescT<const std::uint8_t*>;
+using Q8SplitMultiDesc = Q8MultiDescT<Q8SplitWeight>;
+
 cudaError_t enqueue_q8_linear_f32_multi(const Q8MultiDesc& desc, const float* x, std::uint32_t in_cols,
                                         std::uint32_t rows, cudaStream_t stream = nullptr);
+
+cudaError_t enqueue_q8_linear_f32_multi(const Q8SplitMultiDesc& desc, const float* x, std::uint32_t in_cols,
+                                        std::uint32_t rows, cudaStream_t stream = nullptr);
+
+inline cudaError_t enqueue_q8_linear_f32(Q8SplitWeight w, const float* x, float* y,
+                                         std::uint32_t in_cols, std::uint32_t out_cols, std::uint32_t rows,
+                                         const float* bias = nullptr, bool round_bf16 = true,
+                                         cudaStream_t stream = nullptr) {
+    Q8SplitMultiDesc desc{};
+    desc.n = 1U;
+    desc.w[0] = w;
+    desc.bias[0] = bias;
+    desc.y[0] = y;
+    desc.out[0] = out_cols;
+    desc.round_bf16 = round_bf16;
+    return enqueue_q8_linear_f32_multi(desc, x, in_cols, rows, stream);
+}
 
 // Per-head Q8_0 linear for MLA absorption / expansion:
 //   W: [heads, head_out, row_bytes(Q8_0, head_in)]

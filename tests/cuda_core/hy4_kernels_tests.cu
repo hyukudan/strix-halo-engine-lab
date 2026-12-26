@@ -1575,6 +1575,36 @@ void test_mla_ops_parity(std::mt19937& rng) {
                 const auto p1 = compare_f32(ref1, got1);
                 expect(p1.cosine > 0.999999, std::string(label) + ": seg1 cosine failed");
             }
+            // Use the production cache packer and independent output buffers for bitwise comparison.
+            DevBuf codes(cuda_q8a8::q8_split_code_bytes(out0 + out1, in_cols)),
+                scales(cuda_q8a8::q8_split_scale_count(out0 + out1, in_cols) * sizeof(std::uint16_t)),
+                result((ref0.size() + ref1.size()) * sizeof(float));
+            cuda_mla::Q8SplitMultiDesc split{};
+            split.n = desc.n;
+            split.round_bf16 = round_bf16;
+            for (std::uint32_t i = 0; i < desc.n; ++i) {
+                const std::size_t offset = std::size_t{i} * out0;
+                auto* c = codes.as<std::int8_t>() + offset * in_cols;
+                auto* s = scales.as<std::uint16_t>() + offset * (in_cols / 32U);
+                ck(cuda_q8a8::launch_q8_0_split_pack(desc.w[i], stride, desc.out[i], in_cols, c, s, nullptr), label);
+                split.w[i] = {c, s};
+                split.bias[i] = desc.bias[i];
+                split.out[i] = desc.out[i];
+                split.y[i] = result.as<float>() + offset * R;
+            }
+            if (split.n == 1U) {
+                ck(cuda_mla::enqueue_q8_linear_f32(split.w[0], d_x.as<float>(), split.y[0], in_cols,
+                                                   out0, R, split.bias[0], round_bf16), label);
+            } else {
+                ck(cuda_mla::enqueue_q8_linear_f32_multi(split, d_x.as<float>(), in_cols, R), label);
+            }
+            const auto actual = result.download<float>(ref0.size() + ref1.size());
+            expect(std::memcmp(actual.data(), got0.data(), d_y0.bytes) == 0, std::string(label) + ": split seg0");
+            if (out1 > 0U) {
+                const auto got1 = d_y1.download<float>(ref1.size());
+                expect(std::memcmp(actual.data() + got0.size(), got1.data(), d_y1.bytes) == 0,
+                       std::string(label) + ": split seg1");
+            }
             std::cout << "[PASS] " << label << ": cosine=" << std::setprecision(9) << p0.cosine
                       << " r_vs_r1_diffs=" << r1_diffs << "\n" << std::fixed;
         };
@@ -1583,6 +1613,11 @@ void test_mla_ops_parity(std::mt19937& rng) {
         check_q8_multi(1536U, 512U, 256U, 4U, true, true, "q8_linear_multi aligned16 2-seg (1536->512+256, R=4)");
         check_q8_multi(3072U, 389U, 131U, 8U, true, false, "q8_linear_multi aligned16 partial-CTA (3072->389+131, R=8)");
         check_q8_multi(576U, 133U, 0U, 5U, false, false, "q8_linear_multi unaligned (576->133, R=5)");
+        for (std::uint32_t r = 1U; r <= 8U; ++r) {
+            const auto label = "q8 split pipeline refill + tail R=" + std::to_string(r);
+            check_q8_multi(3104U, 7U, 6U, r, true, false, label.c_str());
+            check_q8_multi(256U, 9U, 0U, r, false, true, label.c_str());
+        }
     }
 
     // 6B: head_q8_linear_f32 (k_b 192->512 strided, v_b 512->192, and multi-chunk unaligned 640->37)
