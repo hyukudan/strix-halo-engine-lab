@@ -430,6 +430,7 @@ __device__ __forceinline__ void wmma_tile_body(unsigned in, unsigned nr, unsigne
 // ============================================================================
 
 // Convert FP32 input activations [rows, width] -> FP16 [rows, width] once per layer.
+template <int = 0>
 __global__ __launch_bounds__(256) void f32_to_f16_rows_kernel(const float* __restrict__ src,
                                                               _Float16* __restrict__ dst,
                                                               std::size_t n_vec4) {
@@ -446,6 +447,7 @@ __global__ __launch_bounds__(256) void f32_to_f16_rows_kernel(const float* __res
 }
 
 // Invert CSR packed assignments -> inv_slot[row * top_k + slot] = packed index p (or kInvalidSlot).
+template <int = 0>
 __global__ __launch_bounds__(256) void invert_assignments_kernel(
     expert_rows::Tables tables,
     const std::uint32_t* __restrict__ routed_ids,
@@ -518,7 +520,7 @@ __global__ __launch_bounds__(64) void build_work_queue_kernel(
         if (compact_meta != nullptr) {
             const unsigned alive = compact_meta[lid].alive_count;
             if (alive == 0U) continue;
-            const unsigned alive_pad = (alive + 127U) & ~127U;
+            const unsigned alive_pad = (alive + 63U) & ~63U;
             const unsigned w1_gx = (alive_pad + kColsPerCta - 1U) / kColsPerCta;
             w1_items[n1++] = WorkItem{lid, b, m, local_off, local_off, alive, alive_pad, latent, cta1, w1_gx, 1U};
             w2_items[n2++] = WorkItem{lid, b, m, local_off, local_off, latent, latent, alive_pad, cta2, w2_gx, 1U};
@@ -894,7 +896,7 @@ inline hipError_t enqueue_f32_to_f16_rows(const float* src, _Float16* dst,
     if (rows == 0U || width == 0U || (width % 4U) != 0U) return hipErrorInvalidValue;
     const std::size_t n_vec4 = std::size_t(rows) * (width >> 2U);
     STRIX_HIP_LAUNCH_GGL(
-        Rdna3Layout, f32_to_f16_rows_kernel,
+        Rdna3Layout, f32_to_f16_rows_kernel<>,
         dim3(static_cast<unsigned>((n_vec4 + 255U) / 256U)), dim3(256U), 0, stream,
         src, dst, n_vec4);
     return hipGetLastError();
@@ -955,7 +957,7 @@ inline hipError_t enqueue_range_impl(
     const unsigned max_assigns = rows * TopK;
     const moe::ragged::ExpertMeta* meta_ptr = Compact ? compact_view->meta : nullptr;
     STRIX_HIP_LAUNCH_GGL(
-        Rdna3Layout, invert_assignments_kernel,
+        Rdna3Layout, invert_assignments_kernel<>,
         dim3((max_assigns + 255U) / 256U), dim3(256U), 0, stream,
         tables, d_routed_ids, meta_ptr, TopK, layer_first_expert, ws.d_inv_slot);
     if ((err = hipGetLastError()) != hipSuccess) return err;
