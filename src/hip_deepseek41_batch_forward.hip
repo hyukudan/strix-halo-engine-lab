@@ -2821,8 +2821,21 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         [&](std::uint64_t exchanges, std::uint64_t bytes, double producer_wait, double wire_seconds, double check_seconds) {
             m.options.communicator->account_borrowed_transport(exchanges, bytes, producer_wait, wire_seconds, check_seconds);
         });
-    if (channel_step && m.decode_pair_join.packed())
-        m.decode_pair_join.settle(m.decode_xport_steps);
+    if (channel_step && m.decode_pair_join.packed() &&
+        batch_forward_detail::decode_wire_needs_peer_settle(m.decode_pair_join.format())) {
+        batch_forward_detail::settle_decode_wire_pair(
+            m.decode_pair_join.format(), m.decode_xport_steps,
+            [&] { m.decode_pair_join.settle(m.decode_xport_steps); },
+            [&](std::uint32_t local_invalid) {
+                std::uint32_t peer_invalid = 0U;
+                m.options.communicator->exchange_host(
+                    {reinterpret_cast<const std::byte*>(&local_invalid), sizeof(local_invalid)},
+                    {reinterpret_cast<std::byte*>(&peer_invalid), sizeof(peer_invalid)},
+                    dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control),
+                              batch_forward_detail::kDecodeWireInvalidTagLayer, m.decode_xport_steps});
+                return peer_invalid;
+            });
+    }
     if (run_ahead_step) {
         if (m.options.gather_logits || m.options.slice_logits)
             std::copy_n(logit_reply, std::size_t{R} * (m.options.gather_logits ? V : m.head_slice.count), m.logits_host.data());
@@ -2902,6 +2915,9 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             tokens_[r] = m.best_pinned.p[r].index;
         }
     }
+    if (channel_step && m.decode_pair_join.packed() &&
+        !batch_forward_detail::decode_wire_needs_peer_settle(m.decode_pair_join.format()))
+        m.decode_pair_join.settle(m.decode_xport_steps);
     scored_.assign(score_slots_ != 0U ? R : 0U, 0U);
     scores_.resize(scored_.size());
     for (std::uint32_t r = 0; r < scored_.size(); ++r) {  // the scored slots' rows: FP64 merge of the two slices
