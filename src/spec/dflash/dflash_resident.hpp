@@ -909,7 +909,7 @@ struct BlockSplitQualification {
 // Optional tap contract: TargetTapContract tap_contract() declares where the committed taps are taken
 // (strix/spec/target_tap.hpp, e.g. TargetTapPoint::post_mix_stream0 at the model's tap layers); the drafter refuses a
 // contract that does not serve its config's tap layers and row width.
-// Optional shortlist head (HIP, STRIX_DFLASH_SHORTLIST_HEAD): shortlist::Geometry shortlist_geometry() (the static
+// Optional shortlist head (STRIX_DFLASH_SHORTLIST_HEAD): shortlist::Geometry shortlist_geometry() (the static
 // rows and the model's control ranges over vocab_out()), shortlist::PressureConfig shortlist_pressure() and one of
 //   plane form     bool shortlist_plane_bind(); void shortlist_plane_update(std::span<const shortlist::TailUpdate>);
 //                  void head_shortlist(const float* rows, unsigned count, float* logits): the adapter scores the
@@ -1012,7 +1012,7 @@ private:
         // entry point's lookup; an explicit 1 the tier, backend or sibling lever does not admit is refused there.
         split_half_ = resolve_split_half(tier, env);
         ragged_head_ = profile::drafter::ragged_head(tier, env);
-        if (profile::drafter::shortlist_head(tier, kHipDrafter, shortlist_lookup(tier, env))) bind_shortlist_head();
+        if (profile::drafter::shortlist_head(tier, true, shortlist_lookup(tier, env))) bind_shortlist_head();
         if constexpr (requires(const Target& bound) { { bound.shortlist_chain_feed() } -> std::convertible_to<bool>; })
             chain_feed_ = target_.shortlist_chain_feed();
 #if defined(__HIPCC__)
@@ -1037,7 +1037,7 @@ private:
     }
 
 public:
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
     // Same eight-chain dot and top-k, with proposal rows sharing each weight.
     // Bind before capture. The existing full head plane covers every indexed pass.
     void bind_ordered_draft_head() {
@@ -1047,6 +1047,8 @@ public:
         ordered_head_ = true;
     }
 
+#endif
+#if defined(__HIPCC__)
     // A binding belongs to a single, synchronous greedy lane. The image
     // and tap plane have to outlive every recorded draft program.
     void bind_parallel_drafter(ParallelDrafter& executor) {
@@ -1148,14 +1150,14 @@ public:
     // (shortlist::FallbackReason::unfed), so a serve layer that never calls these hooks never drafts from a table
     // that does not follow its stream.
     [[nodiscard]] bool shortlist_head_bound() const noexcept {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         return shortlist_.has_value();
 #else
         return false;
 #endif
     }
     void observe_prompt_tokens([[maybe_unused]] unsigned slot, [[maybe_unused]] std::span<const std::uint32_t> ids) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if (!shortlist_) return;
         shortlist_->head.observe_prompt(slot, ids);
         shortlist_->fed.at(slot) = 1U;
@@ -1168,14 +1170,14 @@ public:
     // ids: what the target committed for the slot since its last draft pass, in stream order.
     void observe_committed_tokens([[maybe_unused]] unsigned slot,
                                   [[maybe_unused]] std::span<const std::uint32_t> ids) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if (!shortlist_) return;
         shortlist_->head.commit(slot, ids);
         shortlist_->fed.at(slot) = 1U;
 #endif
     }
     [[nodiscard]] shortlist::Stats shortlist_stats() const {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if (shortlist_) return shortlist_->head.stats();
 #endif
         return {};
@@ -3026,11 +3028,14 @@ private:
         // A shortlist pass (submit_draft decided it) scores and ranks in one launch: no logit plane, no top-k pass.
         bool ranked = false;
         DraftSlice slice{0U, vocab_out_};
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if (shortlist_pass_) {
             // Plane form: the adapter's own head over the candidates, ranked below like a full pass.
             ranked = score_shortlist_rows(rows, k);
-        } else if (parallel_) {
+        } else
+#endif
+#if defined(__HIPCC__)
+        if (parallel_) {
             slice = draft_slice(vocab_out_, parallel_->rank());
             if constexpr (requires { target_.head_slice(rows, k, slice.first, slice.count, logits_.data()); })
                 target_.head_slice(rows, k, slice.first, slice.count, logits_.data());
@@ -3877,7 +3882,7 @@ private:
     // id reported since) followed commits this drafter was not told about, so the slot is unfed from there and its
     // passes hold the full head until the next prompt feeds it again.
     void note_chain_frontier([[maybe_unused]] std::uint32_t position) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if (!chain_feed_ || !shortlist_) return;
         if (chain_frontier_ && *chain_frontier_ != position) {
             chain_gap_ = true;
@@ -3888,7 +3893,7 @@ private:
     }
 
     void bind_shortlist_head() {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if constexpr (requires(Target& target, std::span<const shortlist::TailUpdate> updates, const float* rows,
                                float* logits) {
                           { target.shortlist_geometry() } -> std::convertible_to<shortlist::Geometry>;
@@ -3938,7 +3943,7 @@ private:
     // the shortlist head, with the device image brought up to the hot-rare table first. A slot whose prompt or
     // committed ids were not reported since its previous decided pass holds the full head (unfed).
     [[nodiscard]] bool shortlist_solo_pass([[maybe_unused]] std::uint32_t anchor) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if (!shortlist_) return false;
         const unsigned slot = solo_slot_;
         auto& fed = shortlist_->fed.at(slot);
@@ -3961,7 +3966,7 @@ private:
 #endif
     }
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
     void sync_shortlist_image() {
         auto& state = *shortlist_;
         state.pending.clear();
@@ -4262,8 +4267,8 @@ private:
     bool ragged_head_ = false;
     ParallelDrafter* parallel_ = nullptr;
     bool ordered_head_ = false;
-    bool shortlist_pass_ = false;  // the pass being enqueued runs the shortlist head (HIP)
-#if defined(__HIPCC__)
+    bool shortlist_pass_ = false;  // the pass being enqueued runs the shortlist head
+#if defined(__HIPCC__) || defined(__CUDACC__)
     struct ShortlistState {
         static constexpr unsigned segments = 8U;  // candidate segments per proposal row
         ShortlistState(const shortlist::Geometry& geometry, const shortlist::PressureConfig& pressure, unsigned lanes,

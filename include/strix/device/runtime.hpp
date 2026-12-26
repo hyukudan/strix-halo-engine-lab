@@ -74,6 +74,8 @@ struct Runtime {
 namespace strix::device::native {
 
 using Status = STRIX_DEVICE_RT(Error_t);
+inline constexpr Status success = STRIX_DEVICE_RT(Success);
+inline constexpr Status invalid_value = STRIX_DEVICE_RT(ErrorInvalidValue);
 using Stream = STRIX_DEVICE_RT(Stream_t);
 using CopyKind = STRIX_DEVICE_RT(MemcpyKind);
 inline constexpr auto host_to_device = STRIX_DEVICE_RT(MemcpyHostToDevice);
