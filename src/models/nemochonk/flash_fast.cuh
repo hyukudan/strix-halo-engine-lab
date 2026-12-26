@@ -27,6 +27,7 @@
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/dist/int8_g256_wire_hip.hpp"
 #include "strix/dist/transport.hpp"
+#include "strix/dist/split_allreduce_hip.hpp"
 #include "strix/pair/lockstep.hpp"
 #endif
 
@@ -48,6 +49,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -2803,6 +2805,8 @@ private:
     float *d_ver_beta_ = nullptr;             // [4, 120]
     float *d_ver_decay_ = nullptr;            // [4, 40]
     float *d_ver_gate_ = nullptr;             // [4, 2560]
+    float *d_ver_index_ = nullptr;  // [B, cap + 1024 + 1024 + 8]
+    unsigned *d_ver_ids_ = nullptr; // [B, 2048]
     float *d_ver_idx_k_ = nullptr;            // [4, 128]
     float *d_ver_z_ = nullptr;                // [4, kLatent]
     float *d_ver_z_gather_ = nullptr;         // [4, kLatent]
@@ -3056,6 +3060,59 @@ private:
                                  flash_wy_fa::dsa_sel_wmma_o_elems(kMaxSplits, dsa_q_heads_, 256U) * sizeof(float)));
             dsa_sel_wmma_ws_.max_splits = kMaxSplits;
         }
+    }
+
+    template <class Cache>
+    void launch_index_batch(const Cache &d, const float *qr, const float *weights,
+                            float *scores, unsigned *ids, const float *q, float *y,
+                            unsigned base_pos, unsigned b_sz, unsigned stride) {
+        const unsigned max_n = base_pos + b_sz;
+        const dim3 sc_grid((max_n + 15U) / 16U, (b_sz + 7U) / 8U);
+        dsa_index_scores_batch_kernel<<<sc_grid, 128, 0, stream_>>>(
+            d.idx_keys->p, d.idx_scales->p,
+            qr, weights, scores, base_pos, b_sz, max_n, stride);
+        dsa_topk_batch_kernel<2048U><<<b_sz, 256, 0, stream_>>>(
+            scores, ids, base_pos, stride);
+        constexpr unsigned kSel = 2048U;
+        if (dsa_q_heads_ == 16U) {
+            if (dsa_sel_wmma_en_ && kSel >= 64U) {
+                flash_wy_fa::enqueue_dsa_selected_wmma_batch<16>(
+                    d.kv->p, d.kv_scales->p, ids, q, y, b_sz, kSel, stream_);
+            } else {
+                selected_gathered_batch_kernel<16, 256, 16><<<b_sz, 256, 0, stream_>>>(
+                    d.kv->p, d.kv_scales->p, ids, q, y, kSel);
+            }
+        } else {
+            if (dsa_sel_wmma_en_ && kSel >= 64U && dsa_q_heads_ == 32U) {
+                flash_wy_fa::enqueue_dsa_selected_wmma_batch<32>(
+                    d.kv->p, d.kv_scales->p, ids, q, y, b_sz, kSel, stream_);
+            } else {
+                selected_gathered_batch_kernel<32, 256, 16><<<b_sz, 256, 0, stream_>>>(
+                    d.kv->p, d.kv_scales->p, ids, q, y, kSel);
+            }
+        }
+    }
+
+    bool can_batch_index(unsigned used, unsigned rows) const {
+        return batch_idx_en_ && rows > 1U && used >= 2048U &&
+               (dsa_q_heads_ == 16U || dsa_q_heads_ == 32U);
+    }
+
+    template <class Layer, class Cache>
+    void verify_index_batch(const Layer &layer, const Cache &cache, unsigned row, unsigned BM) {
+        const float *xn = d_ver_x_norm_ + size_t(row) * kD;
+        float *iq = d_ver_index_;
+        float *qr = iq + size_t(BM) * 1024U;
+        float *weights = qr + size_t(BM) * 1024U;
+        float *scores = weights + size_t(BM) * 8U;
+        rms_norm_out_batch_kernel<<<BM, 256, 0, stream_>>>(
+            xn, layer.idx_q_norm_w->p, layer.idx_q_norm_b->p, d_ver_tmp_, kD, 1e-6f);
+        bm_gemv(layer.idx_wq_b, d_ver_tmp_, iq, BM);
+        bm_gemv(layer.idx_weights, xn, weights, BM);
+        round_iq_e4m3_batch_kernel<<<dim3(8U, BM), 128, 0, stream_>>>(iq, qr, 128U, 8U);
+        launch_index_batch(cache, qr, weights, scores, d_ver_ids_,
+                           d_ver_q_ + size_t(row) * dsa_q_dim_, d_ver_y_ + size_t(row) * dsa_q_dim_,
+                           cache.used, BM, cap_);
     }
 
     void launch_dsa_selected_attn(const std::uint8_t *kv,
@@ -3434,7 +3491,7 @@ private:
         gpu::check(hipMalloc(&d_ver_x_norm_, B * kD * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_shortcut_, B * kD * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_y_, B * tp_dense_dim_ * sizeof(float)));
-        gpu::check(hipMalloc(&d_ver_tmp_, B * tp_dense_dim_ * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_tmp_, B * std::max(tp_dense_dim_, kD) * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_q_, B * std::max(dsa_q_dim_, gdp_heads_ * 128U) * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_k_, B * gdp_heads_ * 384U * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_v_, B * gdp_heads_ * 192U * sizeof(float)));
@@ -3442,6 +3499,8 @@ private:
         gpu::check(hipMalloc(&d_ver_beta_, B * (gdp_heads_ * 3U) * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_decay_, B * gdp_heads_ * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_gate_, B * gdp_g_dim_ * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_index_, B * (size_t(cap_) + 2056U) * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_ids_, B * 2048U * sizeof(unsigned)));
         gpu::check(hipMalloc(&d_ver_idx_k_, B * 128U * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_z_, B * kLatent * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_z_gather_, B * kLatent * sizeof(float)));
@@ -3586,7 +3645,8 @@ private:
             auto f = [](auto *&p) { if (p) { (void)hipFree(p); p = nullptr; } };
             f(d_ver_emb_bf16_); f(d_ver_lanes_); f(d_ver_x_norm_); f(d_ver_shortcut_);
             f(d_ver_y_); f(d_ver_tmp_); f(d_ver_q_); f(d_ver_k_); f(d_ver_v_); f(d_ver_qkv_);
-            f(d_ver_beta_); f(d_ver_decay_); f(d_ver_gate_); f(d_ver_idx_k_); f(d_ver_z_);
+            f(d_ver_beta_); f(d_ver_decay_); f(d_ver_gate_); f(d_ver_idx_k_);
+            f(d_ver_index_); f(d_ver_ids_); f(d_ver_z_);
             f(d_ver_z_gather_); f(d_ver_logits_); f(d_ver_ids_); f(d_ver_wts_);
             f(d_ver_moe_act_); f(d_ver_moe_act_slots_); f(d_ver_moe_y_slots_);
             f(d_ver_groups_); f(d_ver_grp_n_);
@@ -3877,15 +3937,14 @@ private:
         bool active = false;
         bool use_direct = false;
         bool use_int8 = false;
-        bool expect_more = false;
-        bool chunk0_finished = false;
+#ifdef STRIX_ROW_EP2
+        using Identity = std::function<dist::ExchangeIdentity()>;
+        std::optional<dist::SplitAllReduce<dist::DeviceExchange, hipStream_t, Identity>> split;
+#endif
         hipStream_t comm_stream = nullptr;
         float *d_buf = nullptr;
         std::size_t n_elems = 0;
         std::size_t payload_bytes = 0;
-        std::size_t max_chunk = 0;
-        std::size_t next_bytes = 0;
-        unsigned layer_id = 0;
         unsigned ep_groups = 0;
         std::uint64_t route_hash = 0;
         std::span<const unsigned> route_ids{};
@@ -3900,8 +3959,12 @@ private:
         st.active = true;
         st.d_buf = d_buf;
         st.n_elems = n_elems;
-        st.layer_id = layer_id;
-        st.expect_more = expect_more;
+#ifndef STRIX_ROW_EP2
+        (void)layer_id;
+        (void)expect_more;
+        (void)next_bytes_hint;
+        (void)use_comm_stream;
+#endif
         st.comm_stream = stream_;
         st.route_ids = route_ids;
 #ifdef STRIX_ROW_EP2
@@ -3936,22 +3999,20 @@ private:
         if (st.use_direct) {
             const auto *tx_bytes = reinterpret_cast<const std::byte *>(d_pf_ep_tx_bf16_);
             auto *rx_bytes = reinterpret_cast<std::byte *>(d_pf_ep_rx_bf16_);
-            st.max_chunk = (direct_cap >= 4096U) ? (direct_cap & ~std::size_t(4095U)) : direct_cap;
-            st.next_bytes = next_bytes_hint ? next_bytes_hint : st.payload_bytes;
-            const std::size_t len = std::min(st.max_chunk, st.payload_bytes);
-            if (st.max_chunk < st.payload_bytes) {
-                direct_->expect_next(std::min(st.max_chunk, st.payload_bytes - st.max_chunk), 0U);
-            } else if (expect_more) {
-                direct_->expect_next(std::min(st.max_chunk, st.next_bytes), 0U);
-            }
-            const dist::ExchangeIdentity eid{st.route_hash, direct_req_++, 0x46343254U, st.layer_id};
-            direct_->start(st.comm_stream, tx_bytes, len, eid);
+            const auto max_chunk = dist::ring_max_chunk_bytes(direct_cap);
+            const auto next = expect_more ? (next_bytes_hint ? next_bytes_hint : st.payload_bytes) : 0U;
+            // TP follows the same equal split. The smaller routed EP payload uses full chunks.
+            TpArState::Identity identity = [this, hash = st.route_hash, layer_id] {
+                return dist::ExchangeIdentity{hash, direct_req_++, 0x46343254U, layer_id};
+            };
+            st.split.emplace(dist::make_split_allreduce(
+                direct_, st.comm_stream, tx_bytes, rx_bytes, st.payload_bytes, max_chunk,
+                next, std::move(identity), next == st.payload_bytes));
+            st.split->start();
             if (st.comm_stream != stream_) {
-                // Non-blocking: enqueues hipStreamWaitValue64 + gather on stream_comm_ and clears
-                // DeviceExchange::started_, allowing remaining chunks to stream on stream_comm_
-                // while stream_ executes independent expert compute.
-                direct_->finish(st.comm_stream, rx_bytes);
-                st.chunk0_finished = true;
+                // The explicit two-stream route can queue the whole transfer immediately.
+                while (st.split->has_more()) st.split->advance();
+                st.split->finish();
             }
         }
 #else
@@ -3965,30 +4026,15 @@ private:
     }
 
     template <class ExchangeBatchFn>
-    void tp_allreduce_prefill_finish(const TpArState &st, ExchangeBatchFn &&exchange_batch) {
+    void tp_allreduce_prefill_finish(TpArState &st, ExchangeBatchFn &&exchange_batch) {
         if (!st.active) return;
         const hipStream_t ar_stream = st.comm_stream ? st.comm_stream : stream_;
         if (st.n_elems >= 1024U) {
             if (st.use_direct) {
 #ifdef STRIX_ROW_EP2
-                const auto *tx_bytes = reinterpret_cast<const std::byte *>(d_pf_ep_tx_bf16_);
-                auto *rx_bytes = reinterpret_cast<std::byte *>(d_pf_ep_rx_bf16_);
-                // Finish chunk 0 if not already finished asynchronously on stream_comm_.
-                if (!st.chunk0_finished) {
-                    direct_->finish(ar_stream, rx_bytes);
-                }
-                // Stream any remaining chunks on ar_stream (concurrently with stream_ when 2-stream).
-                for (std::size_t off = st.max_chunk; off < st.payload_bytes; off += st.max_chunk) {
-                    const std::size_t len = std::min(st.max_chunk, st.payload_bytes - off);
-                    const std::size_t next_off = off + st.max_chunk;
-                    if (next_off < st.payload_bytes) {
-                        direct_->expect_next(std::min(st.max_chunk, st.payload_bytes - next_off), 0U);
-                    } else if (st.expect_more) {
-                        direct_->expect_next(std::min(st.max_chunk, st.next_bytes), 0U);
-                    }
-                    const dist::ExchangeIdentity eid{st.route_hash, direct_req_++, 0x46343254U, st.layer_id};
-                    direct_->start(ar_stream, tx_bytes + off, len, eid);
-                    direct_->finish(ar_stream, rx_bytes + off);
+                if (!st.split->is_done()) {
+                    while (st.split->has_more()) st.split->advance();
+                    st.split->finish();
                 }
 #endif
             } else {
@@ -4031,8 +4077,8 @@ private:
                               ExchangeBatchFn &&exchange_batch, bool expect_more = false,
                               std::size_t next_bytes_hint = 0U,
                               std::span<const unsigned> route_ids = {}) {
-        const auto st = tp_allreduce_prefill_start(d_buf, n_elems, layer_id, expect_more, next_bytes_hint,
-                                                   false, route_ids);
+        auto st = tp_allreduce_prefill_start(d_buf, n_elems, layer_id, expect_more, next_bytes_hint,
+                                             false, route_ids);
         tp_allreduce_prefill_finish(st, exchange_batch);
     }
 
@@ -4263,41 +4309,11 @@ private:
                             for (unsigned off = 0U; off < t_sel; off += kIdxChunk) {
                                 const unsigned b_sz = std::min(kIdxChunk, t_sel - off);
                                 const unsigned base_pos = d.used + t_split + off;
-                                const unsigned max_n = base_pos + b_sz;
-                                const dim3 sc_grid((max_n + 15U) / 16U, (b_sz + 7U) / 8U);
-                                dsa_index_scores_batch_kernel<<<sc_grid, 128, 0, stream_>>>(
-                                    d.idx_keys->p, d.idx_scales->p,
-                                    d_pf_idx_qr_ + size_t(off) * 1024U,
-                                    d_pf_idx_w_ + size_t(off) * 8U,
-                                    d_pf_idx_scores_, base_pos, b_sz, max_n, pf_idx_score_cap_);
-                                dsa_topk_batch_kernel<2048U><<<b_sz, 256, 0, stream_>>>(
-                                    d_pf_idx_scores_, d_pf_idx_ids_, base_pos, pf_idx_score_cap_);
-                                constexpr unsigned kSel = 2048U;
-                                if (dsa_q_heads_ == 16U) {
-                                    if (dsa_sel_wmma_en_ && kSel >= 64U) {
-                                        flash_wy_fa::enqueue_dsa_selected_wmma_batch<16>(
-                                            d.kv->p, d.kv_scales->p, d_pf_idx_ids_,
-                                            d_pf_q_ + size_t(t_split + off) * dsa_q_dim_,
-                                            d_pf_y_ + size_t(t_split + off) * dsa_q_dim_, b_sz, kSel, stream_);
-                                    } else {
-                                        selected_gathered_batch_kernel<16, 256, 16><<<b_sz, 256, 0, stream_>>>(
-                                            d.kv->p, d.kv_scales->p, d_pf_idx_ids_,
-                                            d_pf_q_ + size_t(t_split + off) * dsa_q_dim_,
-                                            d_pf_y_ + size_t(t_split + off) * dsa_q_dim_, kSel);
-                                    }
-                                } else {
-                                    if (dsa_sel_wmma_en_ && kSel >= 64U && dsa_q_heads_ == 32U) {
-                                        flash_wy_fa::enqueue_dsa_selected_wmma_batch<32>(
-                                            d.kv->p, d.kv_scales->p, d_pf_idx_ids_,
-                                            d_pf_q_ + size_t(t_split + off) * dsa_q_dim_,
-                                            d_pf_y_ + size_t(t_split + off) * dsa_q_dim_, b_sz, kSel, stream_);
-                                    } else {
-                                        selected_gathered_batch_kernel<32, 256, 16><<<b_sz, 256, 0, stream_>>>(
-                                            d.kv->p, d.kv_scales->p, d_pf_idx_ids_,
-                                            d_pf_q_ + size_t(t_split + off) * dsa_q_dim_,
-                                            d_pf_y_ + size_t(t_split + off) * dsa_q_dim_, kSel);
-                                    }
-                                }
+                                launch_index_batch(d, d_pf_idx_qr_ + size_t(off) * 1024U,
+                                    d_pf_idx_w_ + size_t(off) * 8U, d_pf_idx_scores_, d_pf_idx_ids_,
+                                    d_pf_q_ + size_t(t_split + off) * dsa_q_dim_,
+                                    d_pf_y_ + size_t(t_split + off) * dsa_q_dim_,
+                                    base_pos, b_sz, pf_idx_score_cap_);
                             }
                         }
                     } else {
@@ -4309,8 +4325,8 @@ private:
                             gemv(d.idx_wq_b, d_tmp_, d_idx_q_);
                             gemv(d.idx_weights, xn, d_idx_w_);
                             round_iq_e4m3_kernel<<<8, 128, 0, stream_>>>(d_idx_q_, d_idx_qr_, 128U, 8U);
-                            gpu::index_scores<<<(n + 255U) / 256U, 256, 0, stream_>>>(
-                                d.idx_keys->p, d.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n, 128U, 8U);
+                            gpu::index_scores_8x128<128><<<(n + 127U) / 128U, 128, 0, stream_>>>(
+                                d.idx_keys->p, d.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n);
                             dsa_topk_batch_kernel<2048U><<<1, 256, 0, stream_>>>(d_scores_, d_idx_ids_, n - 1U, n);
                             launch_dsa_selected_attn(
                                 d.kv->p, d.kv_scales->p, d_idx_ids_,
@@ -4580,6 +4596,31 @@ private:
                     }
                     };
 
+                    // Rank-local bins determine only where we pause compute. The wire plan
+                    // alone determines the number, order and sizes of exchanges on both ranks.
+                    auto run_with_ar = [&](TpArState &ar, unsigned begin, unsigned end, std::size_t count) {
+#ifdef STRIX_ROW_EP2
+                        if (ar.split && ar.split->has_more()) {
+                            auto &split = *ar.split;
+                            std::size_t done = 0;
+                            unsigned lid = begin;
+                            while (split.has_more()) {
+                                const auto target = count * (split.current_chunk() + 1U) / split.chunk_count();
+                                const unsigned first = lid;
+                                while (lid < end && done < target)
+                                    done += exp_bins[lid++].size();
+                                run_expert_range(first, lid);
+                                split.advance();
+                            }
+                            begin = lid;
+                        }
+#else
+                        (void)ar;
+                        (void)count;
+#endif
+                        run_expert_range(begin, end);
+                    };
+
                     if (do_ar_overlap) {
                         std::size_t total_assign = 0;
                         for (unsigned lid = 0; lid < expert_count_; ++lid) total_assign += exp_bins[lid].size();
@@ -4591,7 +4632,7 @@ private:
                             ++lid_split;
                         }
                         // 1. Run first half of routed experts behind in-flight attention TP2 AR
-                        run_expert_range(0U, lid_split);
+                        run_with_ar(attn_ar, 0U, lid_split, acc_assign);
                         // 2. Finish attention TP2 AR + write post-attention residual into d_pf_lanes_
                         tp_allreduce_prefill_finish(attn_ar, exchange_batch);
                         wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
@@ -4602,11 +4643,11 @@ private:
                         gemm_dense(m.shared_w1, d_pf_x_norm_, d_pf_sh_act_, T, kClamp);
                         gemm_dense(m.shared_w2, d_pf_sh_act_, d_pf_sh_out_, T);
                         // 4. Start shared-expert TP2 AR (next exchange: MoE partial ep_wire_bytes)
-                        const auto sh_ar = tp_allreduce_prefill_start(
+                        auto sh_ar = tp_allreduce_prefill_start(
                             d_pf_sh_out_, std::size_t(T) * kD, l, true, ep_wire_bytes, true,
                             std::span<const unsigned>(h_pf_moe_ids_, std::size_t(T) * kTopK));
                         // 5. Run second half of routed experts behind in-flight shared TP2 AR
-                        run_expert_range(lid_split, expert_count_);
+                        run_with_ar(sh_ar, lid_split, expert_count_, total_assign - acc_assign);
                         // 6. Finish shared-expert TP2 AR before MoE partial exchange
                         tp_allreduce_prefill_finish(sh_ar, exchange_batch);
                     } else {
@@ -4671,7 +4712,8 @@ private:
                                         direct_->expect_next(std::min(max_chunk, payload_bytes - next_off), 0U);
                                     } else if (do_ar_overlap ? has_next_layer : true) {
                                         // Next exchange is shared.w2 TP2 AR (non-overlapped) or next layer's TP2 AR (overlapped).
-                                        direct_->expect_next(std::min(max_chunk, tp_wire_bytes), 0U);
+                                        direct_->expect_next(
+                                            dist::validate_next_ep_hint(tp_wire_bytes, max_chunk, true), 0U);
                                     }
                                     const dist::ExchangeIdentity eid{route_hash, direct_req_++, 0x46343232U, l};
                                     direct_->start(ep_stream, tx_bytes + off, len, eid);
@@ -4976,8 +5018,8 @@ private:
                     gemv(d.idx_wq_b, d_tmp_, d_idx_q_);
                     gemv(d.idx_weights, d_x_norm_, d_idx_w_);
                     round_iq_e4m3_kernel<<<8, 128, 0, stream_>>>(d_idx_q_, d_idx_qr_, 128U, 8U);
-                    gpu::index_scores<<<(n + 255U) / 256U, 256, 0, stream_>>>(
-                        d.idx_keys->p, d.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n, 128U, 8U);
+                    gpu::index_scores_8x128<128><<<(n + 127U) / 128U, 128, 0, stream_>>>(
+                        d.idx_keys->p, d.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n);
                     dsa_topk_batch_kernel<2048U><<<1, 256, 0, stream_>>>(
                         d_scores_, d_idx_ids_, d.used, n);
                     sel_ptr = d_idx_ids_;
@@ -5354,7 +5396,8 @@ private:
             gemv(d.idx_wq_b, d_tmp_, d_idx_q_);
             gemv(d.idx_weights, d_x_norm_, d_idx_w_);
             round_iq_e4m3_kernel<<<8, 128, 0, stream_>>>(d_idx_q_, d_idx_qr_, 128U, 8U);
-            gpu::index_scores<<<(n + 255U) / 256U, 256, 0, stream_>>>(d.idx_keys->p, d.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n, 128U, 8U);
+            gpu::index_scores_8x128<128><<<(n + 127U) / 128U, 128, 0, stream_>>>(
+                d.idx_keys->p, d.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n);
             dsa_topk_batch_kernel<2048U><<<1, 256, 0, stream_>>>(d_scores_, d_idx_ids_, n - 1U, n);
             sel_ptr = d_idx_ids_;
             k_sel = 2048U;
@@ -5691,7 +5734,13 @@ private:
                         d_ver_v_, d.kv->p + 256U, d.kv_scales->p + 2U, 256U, d.used, 2U);
                     const auto vds0 = mtp_prof_en_ ? (gpu::check(hipStreamSynchronize(stream_)), std::chrono::steady_clock::now())
                                                    : std::chrono::steady_clock::time_point{};
-                    for (unsigned t = 0; t < BM; ++t) {
+                    if (can_batch_index(d.used, BM)) {
+                        if (mtp_prof_en_) {
+                            mtp_prof_.dsa_sel_calls += BM;
+                            mtp_prof_.dsa_sel_gt2k += BM;
+                        }
+                        verify_index_batch(d, d, 0U, BM);
+                    } else for (unsigned t = 0; t < BM; ++t) {
                         const unsigned n = d.used + t + 1U;
                         const unsigned *sel_ptr = nullptr;
                         unsigned k_sel = n;
@@ -5706,8 +5755,8 @@ private:
                             gemv(d.idx_wq_b, d_tmp_, d_idx_q_);
                             gemv(d.idx_weights, xn, d_idx_w_);
                             round_iq_e4m3_kernel<<<8, 128, 0, stream_>>>(d_idx_q_, d_idx_qr_, 128U, 8U);
-                            gpu::index_scores<<<(n + 255U) / 256U, 256, 0, stream_>>>(
-                                d.idx_keys->p, d.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n, 128U, 8U);
+                            gpu::index_scores_8x128<128><<<(n + 127U) / 128U, 128, 0, stream_>>>(
+                                d.idx_keys->p, d.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n);
                             dsa_topk_batch_kernel<2048U><<<1, 256, 0, stream_>>>(d_scores_, d_idx_ids_, n - 1U, n);
                             sel_ptr = d_idx_ids_;
                             k_sel = 2048U;
@@ -5958,7 +6007,8 @@ private:
             auto f = [](auto *&p) { if (p) { (void)hipFree(p); p = nullptr; } };
             f(d_ver_emb_bf16_); f(d_ver_lanes_); f(d_ver_x_norm_); f(d_ver_shortcut_);
             f(d_ver_y_); f(d_ver_tmp_); f(d_ver_q_); f(d_ver_k_); f(d_ver_v_); f(d_ver_qkv_);
-            f(d_ver_beta_); f(d_ver_decay_); f(d_ver_gate_); f(d_ver_idx_k_); f(d_ver_z_);
+            f(d_ver_beta_); f(d_ver_decay_); f(d_ver_gate_); f(d_ver_idx_k_);
+            f(d_ver_index_); f(d_ver_ids_); f(d_ver_z_);
             f(d_ver_z_gather_); f(d_ver_logits_); f(d_ver_ids_); f(d_ver_wts_);
             f(d_ver_moe_act_); f(d_ver_moe_act_slots_); f(d_ver_moe_y_slots_);
             f(d_ver_groups_); f(d_ver_grp_n_);
@@ -5986,7 +6036,7 @@ private:
         gpu::check(hipMalloc(&d_ver_x_norm_, B * kD * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_shortcut_, B * kD * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_y_, B * tp_dense_dim_ * sizeof(float)));
-        gpu::check(hipMalloc(&d_ver_tmp_, B * tp_dense_dim_ * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_tmp_, B * std::max(tp_dense_dim_, kD) * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_q_, B * std::max(dsa_q_dim_, gdp_heads_ * 128U) * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_k_, B * gdp_heads_ * 384U * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_v_, B * gdp_heads_ * 192U * sizeof(float)));
@@ -5994,6 +6044,8 @@ private:
         gpu::check(hipMalloc(&d_ver_beta_, B * (gdp_heads_ * 3U) * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_decay_, B * gdp_heads_ * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_gate_, B * gdp_g_dim_ * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_index_, B * (size_t(cap_) + 2056U) * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_ids_, B * 2048U * sizeof(unsigned)));
         gpu::check(hipMalloc(&d_ver_idx_k_, B * 128U * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_z_, B * kLatent * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_z_gather_, B * kLatent * sizeof(float)));
@@ -6238,8 +6290,8 @@ private:
                 gemv(d.idx_wq_b, d_tmp_, d_idx_q_);
                 gemv(d.idx_weights, xn, d_idx_w_);
                 round_iq_e4m3_kernel<<<8, 128, 0, stream_>>>(d_idx_q_, d_idx_qr_, 128U, 8U);
-                gpu::index_scores<<<(n + 255U) / 256U, 256, 0, stream_>>>(
-                    skv.idx_keys->p, skv.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n, 128U, 8U);
+                gpu::index_scores_8x128<128><<<(n + 127U) / 128U, 128, 0, stream_>>>(
+                    skv.idx_keys->p, skv.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n);
                 dsa_topk_batch_kernel<2048U><<<1, 256, 0, stream_>>>(d_scores_, d_idx_ids_, n - 1U, n);
                 sel_ptr = d_idx_ids_;
                 k_sel = 2048U;
@@ -6457,7 +6509,9 @@ private:
                         append_e4m3_batch_kernel<<<dim3(2, per_slot_bm), 128, 0, stream_>>>(
                             d_ver_v_ + std::size_t(base_row) * 256U,
                             skv.kv->p + 256U, skv.kv_scales->p + 2U, 256U, skv.used, 2U);
-                        for (unsigned t = 0; t < per_slot_bm; ++t) {
+                        if (can_batch_index(skv.used, per_slot_bm)) {
+                            verify_index_batch(d, skv, base_row, per_slot_bm);
+                        } else for (unsigned t = 0; t < per_slot_bm; ++t) {
                             const unsigned n = skv.used + t + 1U;
                             const unsigned *sel_ptr = nullptr;
                             unsigned k_sel = n;
@@ -6469,8 +6523,8 @@ private:
                                 gemv(d.idx_wq_b, d_tmp_, d_idx_q_);
                                 gemv(d.idx_weights, xn, d_idx_w_);
                                 round_iq_e4m3_kernel<<<8, 128, 0, stream_>>>(d_idx_q_, d_idx_qr_, 128U, 8U);
-                                gpu::index_scores<<<(n + 255U) / 256U, 256, 0, stream_>>>(
-                                    skv.idx_keys->p, skv.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n, 128U, 8U);
+                                gpu::index_scores_8x128<128><<<(n + 127U) / 128U, 128, 0, stream_>>>(
+                                    skv.idx_keys->p, skv.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n);
                                 dsa_topk_batch_kernel<2048U><<<1, 256, 0, stream_>>>(
                                     d_scores_, d_idx_ids_, skv.used + t, n);
                                 sel_ptr = d_idx_ids_;
