@@ -211,6 +211,29 @@ int run(unsigned positions, unsigned rows, std::mt19937& rng, int& failures) {
     CHECK(hipMemcpy(d.v, hv.data(), hv.size() * 2U, hipMemcpyHostToDevice));
     CHECK(hipMemcpy(d.q, hq.data(), hq.size() * 4U, hipMemcpyHostToDevice));
     CHECK(hipMemcpy(d.gate, hg.data(), hg.size() * 4U, hipMemcpyHostToDevice));
+    // Reuse the random buffers before shadow creation. The failure word
+    // temporarily holds the device position, as it would during graph replay.
+    constexpr unsigned online_heads = 32U, online_dim = 128U;
+    static_assert(online_heads * online_dim <= Heads * Dim && 2U * online_dim <= Width);
+    float* scores = nullptr;
+    CHECK(hipMalloc(&scores, std::size_t(online_heads) * positions * sizeof(float)));
+    std::vector<float> direct(online_heads * online_dim), tiled(direct.size());
+    const auto online_bytes = direct.size() * sizeof(float);
+    for (unsigned last : {positions - 1U, pos0, 0U}) {
+        CHECK(hipMemcpy(d.failure, &last, sizeof(last), hipMemcpyHostToDevice));
+        CHECK(sd::launch_online_bf16(d.q, d.k, d.v, d.failure, online_heads, 2U, online_dim,
+                                     d.ctx, positions, nullptr, nullptr));
+        CHECK(hipMemcpy(direct.data(), d.ctx, online_bytes, hipMemcpyDeviceToHost));
+        CHECK(hipMemset(d.ctx, 0xff, online_bytes));
+        CHECK(sd::launch_online_bf16(d.q, d.k, d.v, d.failure, online_heads, 2U, online_dim,
+                                     d.ctx, positions, scores, nullptr));
+        CHECK(hipMemcpy(tiled.data(), d.ctx, online_bytes, hipMemcpyDeviceToHost));
+        if (std::memcmp(direct.data(), tiled.data(), online_bytes) != 0) {
+            std::printf("online BF16 mismatch at position %u, capacity %u\n", last, positions);
+            ++failures;
+        }
+    }
+    CHECK(hipFree(scores));
     CHECK(hipMemset(d.failure, 0, 4U));
     // 1. Writer: two calls ([0, pos0), then the window rows) as the engine mirrors prefill then decode.
     strix::attn_core::cache_shadow::mirror_i8g16_bf16(d.k, d.v, 0, pos0, Width, d.ck, d.cv, d.sk, d.sv, d.failure, nullptr);

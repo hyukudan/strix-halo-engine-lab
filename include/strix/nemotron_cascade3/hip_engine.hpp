@@ -125,6 +125,7 @@ struct HipEngineOptions {
     HipExchangeBytesFn exchange_bytes{};      // Optional symmetric byte exchange (enables vocab-sharded TP2 LM head)
     bool shard_lm_head_tp = false;            // Shard lm_head across TP2 vocab rows when exchange_bytes is provided
     bool quiet = false;                       // Suppress load progress messages
+    bool split_gqa_scores = false;           // Experimental tiled QK with ordered online BF16 decode
 };
 
 struct HipEngineStats {
