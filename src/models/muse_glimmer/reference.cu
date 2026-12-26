@@ -556,7 +556,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             const bool use_wmma=!nv && wmma_ && count>0 && n%64==0 && width%(256*parts)==0;
             const unsigned wire_floats=int8_wire ? dist::int8_g256_floats(count*n)
                                      : compact_wire ? (count*n/2U) : (count*n);
-            const bool fused_frag=use_wmma && !assistant_matrix && count>=16 && (count%16)==0;
+            const bool fused_frag=use_wmma && !assistant_matrix && count>=16 &&
+                ((count%16)==0 || (!split && precomputed_peaks));
             const bool use_col_overlap=distributed && !assistant_matrix && !nv && use_wmma && compact_wire &&
                 mapped_->has_direct() && !mapped_->is_recording() && col_chunks && col_chunks->count>=2U;
             if (distributed) {
@@ -1006,7 +1007,10 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             auto cache=w.kv.data();
             auto cache_q4=w.kv_q4.data();
 #if defined(__HIPCC__)
-            const bool fuse_norms = wmma_ && !nv && rows >= 16 && (rows % 16) == 0;
+            // An unaligned prefill keeps separate residual norms. Collect peaks
+            // in the ordinary pre-norm for the shared Q/K/V/gate and gate/up inputs.
+            float* const norm_peaks = wmma_ && !nv && rows >= 16 ? input_.data() : nullptr;
+            const bool fuse_norms = norm_peaks && (rows % 16) == 0;
             const bool fuse_int8_norm = fuse_norms && peer_ && rows > block_ && int8_wire_ && (rows * hidden) % 256 == 0;
             const bool fuse_bf16_norm = fuse_norms && peer_ && rows > block_ && !int8_wire_ && (rows * hidden) % 512 == 0;
             dist::ColChunks col_chunks{};
@@ -1057,24 +1061,21 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #else
             constexpr bool fuse_norms = false;
 #endif
+#if !defined(__HIPCC__)
+            float* const norm_peaks = nullptr;
+#endif
             for (unsigned l=0; l<52; ++l) {
                 const auto& layer=plan_.layers[l];
                 const auto prefix=std::string(root)+"layers."+std::to_string(l)+".";
                 const auto att=prefix+"self_attn.";
-                if (!fuse_norms) norm(prefix+"input_layernorm");
+                if (!fuse_norms) norm(prefix+"input_layernorm",false,true,norm_peaks);
                 const bool q_prepacked =
 #if defined(STRIX_PACKED_ROWS_SM120)
                     cuda_fuse_a8 || cuda_fuse_nv_pack;
 #else
                     false;
 #endif
-                linear(att+"q_proj",y,w.q.data(),hidden,heads*128,false,false,0,0,q_prepacked,
-#if defined(__HIPCC__)
-                       fuse_norms?input_.data():nullptr
-#else
-                       nullptr
-#endif
-                       );
+                linear(att+"q_proj",y,w.q.data(),hidden,heads*128,false,false,0,0,q_prepacked,norm_peaks);
                 // All four projections consume the same normalized rows.
                 // Tensor FP4 uses the same dynamic unit outside the MLP.
                 const bool reuse=(tensor_ && !peer_) || (wmma_ && !nv);
@@ -1197,16 +1198,10 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #endif
                 {
                     norm(prefix+"post_attention_layernorm",true);
-                    norm(prefix+"pre_feedforward_layernorm");
+                    norm(prefix+"pre_feedforward_layernorm",false,true,norm_peaks);
                 }
                 const bool reuse_mlp = reuse && (!nv || scales_.at(prefix+"mlp.gate_proj.input_scale") == scales_.at(prefix+"mlp.up_proj.input_scale"));
-                linear(prefix+"mlp.gate_proj",y,w.gate.data(),hidden,ff,false,false,0,0,q_prepacked,
-#if defined(__HIPCC__)
-                       fuse_norms?input_.data():nullptr
-#else
-                       nullptr
-#endif
-                       );
+                linear(prefix+"mlp.gate_proj",y,w.gate.data(),hidden,ff,false,false,0,0,q_prepacked,norm_peaks);
                 linear(prefix+"mlp.up_proj",y,w.up.data(),hidden,ff,false,false,0,0,reuse_mlp);
 #if defined(__HIPCC__)
                 if (fuse_norms) {
