@@ -1,7 +1,7 @@
 #pragma once
 #include <cstddef>
-#if defined(__HIPCC__)
 #include <cstdint>
+#if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #include "strix/env_flags.hpp"
 #endif

@@ -54,6 +54,7 @@ if /i "%MODE%"=="qwen" (
 ) else if /i "%MODE%"=="full" (
   set "OPTS=-DSTRIX_CUDA_CORE=ON -DSTRIX_ENABLE_CUDA=ON -DSTRIX_ENABLE_CUDA_RUNTIME=ON -DSTRIX_FAMILY_NEMOTRON_CASCADE3=ON -DSTRIX_FAMILY_H3=ON -DSTRIX_MINIMAX_CUDA=ON -DSTRIX_ENABLE_HIP_RUNTIME=OFF"
 ) else (echo %USAGE% & exit /b 2)
+for %%I in ("%BUILD%-configure.log") do if not exist "%%~dpI" (mkdir "%%~dpI" || exit /b 1)
 cmake -S "%SRC%" -B "%BUILD%" %COMMON% %OPTS% > "%BUILD%-configure.log" 2>&1 || (echo configure failed: %BUILD%-configure.log & exit /b 1)
 set "RECEIPT=%BUILD%\packaging\build-cuda-%MODE%.txt"
 if not exist "%RECEIPT%" (echo missing build receipt: %RECEIPT% & exit /b 1)
