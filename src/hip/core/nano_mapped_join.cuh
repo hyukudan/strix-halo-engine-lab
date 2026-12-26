@@ -14,6 +14,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
+#include <functional>
+#include <map>
+#include <span>
+#include <tuple>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -197,6 +202,66 @@ public:
     std::uint16_t* tx_gpu() noexcept { return tx_.gpu; }
     std::uint16_t* rx_cpu() noexcept { return rx_.cpu; }
     std::uint16_t* rx_gpu() noexcept { return rx_.gpu; }
+};
+
+// One stream owns the frame and route IDs. Pack -> callback -> sum orders reuse
+// without a producer-side wait. Request addresses remain stable across inserts.
+class StreamJoin : public MappedJoinFrame {
+    using Exchange = std::function<void(std::span<const unsigned>, const std::uint16_t*,
+                                        std::uint16_t*, std::size_t)>;
+    using Abort = std::function<void(const std::string&)>;
+    struct Request {
+        StreamJoin* owner;
+        unsigned tag;
+        std::size_t ids, words;
+    };
+    std::map<std::tuple<unsigned, std::size_t, std::size_t>, Request> requests_;
+    PinnedHostBuffer<unsigned> routes_;
+    Exchange exchange_;
+    Abort abort_;
+    std::exception_ptr error_;
+
+    static void run(void* data) noexcept {
+        const auto& r = *static_cast<Request*>(data);
+        auto& self = *r.owner;
+        if (self.error_) return;
+        try {
+            const std::span<const unsigned> ids = r.ids
+                ? std::span<const unsigned>(self.routes_.data(), r.ids)
+                : std::span<const unsigned>(&r.tag, 1);
+            self.exchange_(ids, self.tx_cpu(), self.rx_cpu(), r.words);
+        } catch (...) {
+            self.error_ = std::current_exception();
+            try { self.abort_("stream join exchange failed"); } catch (...) {}
+        }
+    }
+
+public:
+    void prepare(std::size_t words, std::size_t ids, Exchange exchange, Abort abort) {
+        ensure(words);
+        routes_.resize(ids);
+        exchange_ = std::move(exchange);
+        abort_ = std::move(abort);
+    }
+
+    hipError_t submit(hipStream_t stream, unsigned tag, const unsigned* ids,
+                      std::size_t count, std::size_t words) {
+        if (words > capacity() || count > routes_.size() || (count && !ids))
+            return hipErrorInvalidValue;
+        if (count) {
+            const auto status = hipMemcpyAsync(routes_.data(), ids, count * sizeof(unsigned),
+                                               hipMemcpyDeviceToHost, stream);
+            if (status != hipSuccess) return status;
+        }
+        auto& request = requests_.try_emplace(std::make_tuple(tag, count, words),
+                                               Request{this, tag, count, words}).first->second;
+        return hipLaunchHostFunc(stream, run, &request);
+    }
+
+    // Called after the owning stream has drained, before using the host link again.
+    void check() const {
+        if (error_) std::rethrow_exception(error_);
+    }
 };
 
 // Bit-exact RNE FP32 -> BF16 pack matching flash_fast.cuh:2348-2357 and weight::scalar_float::bf16_round.

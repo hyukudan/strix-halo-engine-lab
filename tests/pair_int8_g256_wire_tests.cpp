@@ -119,12 +119,15 @@ int main() {
     set_env("STRIX_TP2_WIRE_INT8", "1extra");
     check(!w::int8_wire_enabled(false), "exact match rejects non-exact value");
 
-    // [R, hidden] AllReduce sum verification across R=1..8:
+    static_assert(w::groups(768U) == 3U && w::wire_bytes(768U) == 776U);
+    static_assert(w::resolve_decode_wire(w::WireFormat::bf16, 768U, 768U) == w::WireFormat::bf16);
+    static_assert(w::resolve_decode_wire(w::WireFormat::int8_g256, 768U, 768U) == w::WireFormat::int8_g256);
+    // [R, hidden] AllReduce sum verification including latent-only and fused joins:
     // - exact byte budget (R=1: 257 KiB, R=8: 2.01 MiB, 6.9x smaller than BF16 E0)
     // - 16B slot alignment for both rank 0 and rank 1 slots in [2][aligned_slot_words]
     // - round-trip accuracy, rank-order bitwise determinism, and zero out-of-bounds write overflow
-    for (const std::size_t hidden : {std::size_t{3072U}, std::size_t{2688U}, std::size_t{333U}}) {
-        for (std::uint32_t R = 1U; R <= 8U; ++R) {
+    for (const std::size_t hidden : {768U, 3072U, 3840U, 2688U, 333U}) {
+        for (const std::uint32_t R : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 16U, 32U, 64U}) {
             const std::size_t n = w::rows_elems(R, hidden);
             const std::size_t w_bytes = w::wire_bytes(n);
             const std::size_t slot_words = w::aligned_slot_words(n);
@@ -207,7 +210,7 @@ int main() {
             }
             const double rel_rms = std::sqrt(sq_err / (sq_ref + 1e-12));
             check(all_finite, "sum_ref outputs are all finite");
-            check(rel_rms < 0.015, "sum_ref relative RMS error < 1.5% across R=1..8");
+            check(rel_rms < 0.015, "sum_ref relative RMS error < 1.5% across tested row counts");
         }
     }
 
