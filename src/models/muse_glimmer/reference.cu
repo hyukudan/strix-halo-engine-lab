@@ -159,15 +159,47 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
     static constexpr unsigned probe_flag=1U<<31, plain_flag=1U<<30, selector_flag=1U<<29;
     static constexpr unsigned cohort_flag=1U<<28, cohort_prepare_flag=1U<<27,
                               cohort_prefill_flag=1U<<26, cohort_step_flag=1U<<25,
-                              cohort_propose_flag=1U<<24;
+                              cohort_propose_flag=1U<<24, propose_flag=1U<<23;
     static constexpr unsigned all_flags = probe_flag | plain_flag | selector_flag |
                                           cohort_flag | cohort_prepare_flag |
                                           cohort_prefill_flag | cohort_step_flag |
-                                          cohort_propose_flag;
+                                          cohort_propose_flag | propose_flag;
     struct Command {
         unsigned start, rows, capacity;
         std::array<unsigned,scratch> tokens;
     };
+    void send_cohort_rows(unsigned start, unsigned flags_and_n, unsigned capacity,
+                          std::span<const unsigned> toks,
+                          std::span<const strix::exec::dense_step::RowPos> rpos) {
+        const unsigned n = static_cast<unsigned>(toks.size());
+        if (n > scratch) throw std::invalid_argument("Muse cohort: TP2 rows exceed command buffer");
+        Command command{start, flags_and_n, capacity, {}};
+        std::copy_n(toks.data(), n, command.tokens.data());
+        const bool inline_rpos = 4U * n <= scratch;
+        if (inline_rpos) {
+            for (unsigned i = 0; i < n; ++i) {
+                command.tokens[n + 3U * i + 0U] = rpos[i].slot;
+                command.tokens[n + 3U * i + 1U] = rpos[i].pos;
+                command.tokens[n + 3U * i + 2U] = rpos[i].end;
+            }
+        }
+        peer_->send(std::as_bytes(std::span(&command, 1)));
+        if (!inline_rpos) peer_->send(std::as_bytes(rpos));
+    }
+    void recv_cohort_rpos(const Command& cmd, unsigned n,
+                          std::vector<strix::exec::dense_step::RowPos>& rpos) {
+        rpos.resize(n);
+        if (4U * n <= scratch) {
+            for (unsigned i = 0; i < n; ++i) {
+                rpos[i] = strix::exec::dense_step::RowPos{
+                    cmd.tokens[n + 3U * i + 0U],
+                    cmd.tokens[n + 3U * i + 1U],
+                    cmd.tokens[n + 3U * i + 2U]};
+            }
+        } else {
+            peer_->receive(std::as_writable_bytes(std::span(rpos)));
+        }
+    }
     dist::Transport* peer_;
     unsigned rank_;
     std::unique_ptr<RowReduction> reduction_;
@@ -352,7 +384,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #if defined(__HIPCC__)
         gpu::BasicStepGraph<> prompt_body_graph;
         dist::MappedReduction::Graph direct_plain, direct_single, direct_four, direct_verify, direct_speculative, direct_spec_four;
-        dist::MappedReduction::Graph direct_selector, direct_propose;
+        dist::MappedReduction::Graph direct_selector;
         std::map<unsigned, dist::MappedReduction::Graph> direct_batch_step_graphs;
         std::map<std::pair<unsigned, unsigned>, dist::MappedReduction::Graph> direct_propose_batch_graphs;
 #endif
@@ -577,7 +609,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             if (ids[r]>=vocab) throw std::invalid_argument("Muse token");
             cmd[r+1]=ids[r];
         }
-        Tokens result(body ? 0U : (rows>block_ ? 1U : rows)+unsigned(proposals));
+        Tokens result(body || rank_ ? 0U : (rows>block_ ? 1U : rows)+unsigned(proposals));
         if (proposals) std::fill(cmd.begin()+2,cmd.end(),draft_config_.mask_token);
         gpu::StreamDrainOnError drain(stream,poisoned_);
         gpu::copy(w.command.data(),cmd.data(),sizeof(cmd),gpu::host_to_device,stream);
@@ -967,13 +999,15 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                     0.F,w.candidates.data(),w.unary.data(),nullptr,w.failure.data(),vocab_base);
                 const unsigned sl_count=(block_-1)*16;
                 const unsigned sl_blocks=(sl_count+255U)/256U;
+                const unsigned sync_words=(block_+15U)&~15U;
                 dist::pack_shortlist<<<sl_blocks,256,0,stream>>>(w.unary.data(),w.candidates.data(),mapped_->local(),sl_count);
-                mapped_->submit(stream,sl_count*2);
-                if (rank_) return;
-                dist::unpack_shortlist<<<sl_blocks,256,0,stream>>>(
-                    mapped_->local(),mapped_->remote(),w.chunk_scores.data(),w.chunk_ids.data(),block_-1,16);
-                df::packed::shortlist<true><<<block_-1,256,0,stream>>>(w.chunk_scores.data(),
-                    32,1,1,w.candidates.data(),w.unary.data(),w.chunk_ids.data(),w.failure.data());
+                mapped_->submit(stream,sl_count*2,(!selector && !selector_peer) ? sync_words : 0U);
+                if (!rank_) {
+                    dist::unpack_shortlist<<<sl_blocks,256,0,stream>>>(
+                        mapped_->local(),mapped_->remote(),w.chunk_scores.data(),w.chunk_ids.data(),block_-1,16);
+                    df::packed::shortlist<true><<<block_-1,256,0,stream>>>(w.chunk_scores.data(),
+                        32,1,1,w.candidates.data(),w.unary.data(),w.chunk_ids.data(),w.failure.data());
+                }
             } else
 #endif
             {
@@ -988,9 +1022,20 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 } else df::packed::shortlist<<<block_-1,256,0,stream>>>(output_.data(),vocab,1.F,
                     0.F,w.candidates.data(),w.unary.data(),nullptr,w.failure.data());
             }
-            if (!selector && !selector_peer) df::packed::select_path<<<1,512,0,stream>>>(w.candidates.data(),w.unary.data(),w.selector.data(),
-                bits("candidate_selector.predecessor_codebook"),bits("candidate_selector.successor_codebook"),
-                w.command.data()+1,block_-1U);
+            if (!selector && !selector_peer) {
+                if (!rank_) df::packed::select_path<<<1,512,0,stream>>>(w.candidates.data(),w.unary.data(),w.selector.data(),
+                    bits("candidate_selector.predecessor_codebook"),bits("candidate_selector.successor_codebook"),
+                    w.command.data()+1,block_-1U);
+#if defined(__HIPCC__)
+                if (shard) {
+                    const unsigned sync_words=(block_+15U)&~15U;
+                    const unsigned sync_blocks=(sync_words+63U)/64U;
+                    dist::pack_u32<<<sync_blocks,64,0,stream>>>(w.command.data()+1,mapped_->local(),block_,sync_words);
+                    mapped_->submit(stream,sync_words);
+                    if (rank_) dist::unpack_u32<<<sync_blocks,64,0,stream>>>(mapped_->remote(),w.command.data()+1,block_);
+                }
+#endif
+            }
         };
         if (selector || selector_peer) {
             // Export all predecessor-conditioned scores before drawing the first candidate.
@@ -1044,35 +1089,29 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             if (failure) throw std::runtime_error("invalid Muse selector edge");
             return {};
         }
-        if (peer_ && !rank_) {
-            if (proposals) {
-                auto propose=[&] { assistant_step(false); };
+        const bool inline_propose = proposals && (!peer_
 #if defined(__HIPCC__)
-                if (sharded_draft_) {
-                    Command command{start,block_ | selector_flag,w.capacity,{}};
-                    command.tokens[0]=ids.front();
-                    peer_->send(std::as_bytes(std::span(&command,1)));
-                    mapped_->begin_step(stream,block_*hidden);
-                    constexpr unsigned selector_messages=5*2+1;
-                    if (!direct_ || !mapped_->launch(w.direct_propose,stream,selector_messages,propose)) propose();
-                } else
+            || sharded_draft_
 #endif
+        );
+        if (peer_ && !rank_) {
+            if (proposals && !inline_propose) {
+                auto propose=[&] { assistant_step(false); };
                 if (!w.propose.try_launch_resident(stream,block_,propose,block_)) propose();
                 gpu::copy(cmd.data()+1,w.command.data()+1,rows*sizeof(unsigned),gpu::device_to_host,stream);
                 gpu::synchronize(stream);
-#if defined(__HIPCC__)
-                if (sharded_draft_) mapped_->check();
-#endif
             }
-            Command command{start,rows | (calibrating ? probe_flag : 0U) | (plain ? plain_flag : 0U),w.capacity,{}};
-            std::copy_n(cmd.data()+1,rows,command.tokens.data());
+            Command command{start,rows | (calibrating ? probe_flag : 0U) | (plain ? plain_flag : 0U)
+                | (inline_propose ? propose_flag : 0U),w.capacity,{}};
+            if (inline_propose) command.tokens[0]=ids.front();
+            else std::copy_n(cmd.data()+1,rows,command.tokens.data());
             peer_->send(std::as_bytes(std::span(&command,1)));
         }
 #if defined(__HIPCC__)
-        if (mapped_) mapped_->begin_step(stream,rows*hidden);
+        if (mapped_) mapped_->begin_step(stream,(inline_propose && sharded_draft_ ? std::max(rows,block_) : rows)*hidden);
 #endif
         auto step = [&] {
-            if (proposals && !peer_) assistant_step(false);
+            if (inline_propose) assistant_step(false);
             unsigned heads=peer_?16:32, kv=peer_?1:2, ff=peer_?9984:19968;
             embed_device(rows,true);
 
@@ -1390,7 +1429,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 // owner performs verification and prefix selection.
                 auto& graph=plain ? w.direct_plain : rows==4 ? (proposals?w.direct_spec_four:w.direct_four)
                                     : (proposals?w.direct_speculative:rows==1?w.direct_single:w.direct_verify);
-                const unsigned messages=52*4+(!plain && sharded_draft_ ? 1U : 0U);
+                const unsigned messages=52*4+(!plain && sharded_draft_ ? 1U : 0U)
+                    +(inline_propose && sharded_draft_ ? (5U*2U+2U) : 0U);
                 launched=mapped_->launch(graph,stream,messages,step);
             }
             else
@@ -1420,14 +1460,20 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
         if (launched && rows>block_) ++prompt_launches_;
         if (launched) ++graph_launches_;
         else step();
-        // A single rank queues body tiles on the terminal tile's stream.
-        // TP2 still needs the per-step transport fence and error check.
-        if (body && !peer_) return {};
+        // A single rank or GPU-direct TP2 owner queues body tiles on the terminal tile's stream.
+        // Host-UMA TP2 still fences each tile so host callbacks do not race the next Command on peer_.
+        if (body && (!peer_ || direct_)) {
+#if defined(__HIPCC__)
+            if (mapped_) mapped_->check();
+#endif
+            return {};
+        }
         if (!rank_ && !body) gpu::copy(result.data(),w.result.data(),result.size()*sizeof(unsigned),gpu::device_to_host,stream);
         gpu::synchronize(stream);
 #if defined(__HIPCC__)
         if (mapped_) mapped_->check();
 #endif
+        if (rank_) return {};
         if (proposals) {
             unsigned kept=result.back();
             if (!kept || kept>rows) throw std::runtime_error("invalid device commit");
@@ -1693,15 +1739,15 @@ public:
                     if (!work_ || !n || n>work_->max_rows || n>scratch)
                         throw std::runtime_error("invalid Muse TP2 cohort step");
                     std::vector<unsigned> toks(cmd.tokens.begin(), cmd.tokens.begin()+n);
-                    std::vector<strix::exec::dense_step::RowPos> rpos(n);
-                    peer_->receive(std::as_writable_bytes(std::span(rpos)));
+                    std::vector<strix::exec::dense_step::RowPos> rpos;
+                    recv_cohort_rpos(cmd, n, rpos);
                     batch_step_impl(n, toks, rpos, false, cmd.start != 0U);
                 } else if (is_propose) {
                     if (!work_ || !sharded_draft_ || !n || n>work_->max_rows || n>scratch)
                         throw std::runtime_error("invalid Muse TP2 cohort propose");
                     std::vector<unsigned> toks(cmd.tokens.begin(), cmd.tokens.begin()+n);
-                    std::vector<strix::exec::dense_step::RowPos> rpos(n);
-                    peer_->receive(std::as_writable_bytes(std::span(rpos)));
+                    std::vector<strix::exec::dense_step::RowPos> rpos;
+                    recv_cohort_rpos(cmd, n, rpos);
                     propose_batch_impl(cmd.start, cmd.capacity, n, toks, rpos);
                 } else {
                     throw std::runtime_error("unknown Muse TP2 cohort command");
@@ -1711,15 +1757,18 @@ public:
             const bool probe=(cmd.rows & probe_flag)!=0;
             const bool plain=(cmd.rows & plain_flag)!=0;
             const bool sel=(cmd.rows & selector_flag)!=0;
-            cmd.rows &= ~(probe_flag | plain_flag | selector_flag);
+            const bool propose=(cmd.rows & propose_flag)!=0;
+            cmd.rows &= ~(probe_flag | plain_flag | selector_flag | propose_flag);
             if (sel) {
-                if (!device_target_ || !sharded_draft_ || cmd.rows!=block_ || cmd.capacity>context_tokens())
+                if (propose || probe || plain || !device_target_ || !sharded_draft_ || cmd.rows!=block_ || cmd.capacity>context_tokens())
                     throw std::runtime_error("invalid Muse TP2 selector command");
                 if (!work_ || work_->capacity!=cmd.capacity)
                     work_=std::make_unique<Workspace>(cmd.capacity,true,wmma_,false,true,1U,block_,kv4_pack_);
                 resident_forward(std::span<const unsigned>(cmd.tokens).first(1),cmd.start,true,nullptr,false,false,true);
                 continue;
             }
+            if (propose && (!device_target_ || !sharded_draft_ || plain || probe || cmd.rows<2U || cmd.rows>block_))
+                throw std::runtime_error("invalid Muse TP2 propose command");
             if (probe && (!device_target_ || !rows || cmd.start!=start+rows || cmd.rows>block_))
                 throw std::runtime_error("invalid Muse TP2 calibration probe");
             if (!cmd.rows || cmd.rows>(device_target_ && wide_?scratch:block_) || cmd.start>context_tokens()-cmd.rows ||
@@ -1731,7 +1780,7 @@ public:
                     throw std::runtime_error("invalid peer cache capacity");
                 if (!work_ || work_->capacity!=cmd.capacity)
                     work_=std::make_unique<Workspace>(cmd.capacity,sharded_draft_,wmma_,false,sharded_draft_,1U,block_,kv4_pack_);
-                resident_forward(std::span<const unsigned>(cmd.tokens).first(cmd.rows),cmd.start,false,nullptr,plain);
+                resident_forward(std::span<const unsigned>(cmd.tokens).first(cmd.rows),cmd.start,propose,nullptr,plain);
             } else {
                 if (cmd.capacity) throw std::runtime_error("mismatched TP2 modes");
                 if (cmd.start && cmd.start<start+rows)
@@ -2898,11 +2947,7 @@ public:
         const unsigned total_rows = static_cast<unsigned>(toks.size());
         if (total_rows > w.max_rows) throw std::invalid_argument("Muse batch_step: rows exceed workspace");
         if (peer_ && !rank_) {
-            if (total_rows > scratch) throw std::invalid_argument("Muse batch_step: TP2 rows exceed command buffer");
-            Command command{reads_scores ? 1U : 0U, cohort_flag | cohort_step_flag | total_rows, 0U, {}};
-            std::copy_n(toks.data(), total_rows, command.tokens.data());
-            peer_->send(std::as_bytes(std::span(&command, 1)));
-            peer_->send(std::as_bytes(std::span(rpos)));
+            send_cohort_rows(reads_scores ? 1U : 0U, cohort_flag | cohort_step_flag | total_rows, 0U, toks, rpos);
         }
         const bool plain_batch = (total_rows == segments.size());
         return batch_step_impl(total_rows, toks, rpos, plain_batch, reads_scores);
@@ -3174,11 +3219,7 @@ public:
                 rpos[b * block_ + r] = op::RowPos{slots[b].slot, slots[b].pos + r, end_pos};
         }
         if (peer_ && !rank_ && sharded_draft_) {
-            if (total_rows > scratch) throw std::invalid_argument("Muse propose_batch: TP2 rows exceed command buffer");
-            Command command{batch, cohort_flag | cohort_propose_flag | total_rows, depth, {}};
-            std::copy_n(toks.data(), total_rows, command.tokens.data());
-            peer_->send(std::as_bytes(std::span(&command, 1)));
-            peer_->send(std::as_bytes(std::span(rpos)));
+            send_cohort_rows(batch, cohort_flag | cohort_propose_flag | total_rows, depth, toks, rpos);
         }
         return propose_batch_impl(batch, depth, total_rows, toks, rpos);
     }
