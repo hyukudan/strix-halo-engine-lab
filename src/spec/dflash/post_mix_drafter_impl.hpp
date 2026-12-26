@@ -160,7 +160,7 @@ const char* post_mix_table_name(std::uint32_t ggml_type) noexcept {
 struct SpeculationOps {
     PostMixDrafter::Impl* self = nullptr;
     double relative_row_cost = -1.0;
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
     bool sampling(double temperature, std::uint64_t key);
     bool sampled() const;
     BlockProposal draft_exact(unsigned count, std::uint64_t first);
@@ -244,7 +244,7 @@ struct PostMixDrafter::Impl {
     WidthStats width;
     std::string head_name;
     std::vector<std::uint32_t> none;
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
     std::optional<ExactBlockWindow> exact_window;
     double temperature = 0;
     std::uint64_t key = 0;
@@ -254,7 +254,7 @@ struct PostMixDrafter::Impl {
 
 void SpeculationOps::begin_sequence() noexcept {
     self->state->begin_sequence();
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
     self->exact_window.reset();
 #endif
     self->started = false;
@@ -287,7 +287,7 @@ void SpeculationOps::restart(std::uint32_t anchor, std::uint64_t position) {
         self->fed_end = position;
     }
 }
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 bool SpeculationOps::sampling(double temperature, std::uint64_t key) {
     if (self->temperature != temperature || self->key != key) self->exact_window.reset();
     self->temperature = temperature;
@@ -347,7 +347,7 @@ void SpeculationOps::committed_ids(std::uint64_t position, std::span<const std::
     self->fed_end = position + ids.size();
 }
 void SpeculationOps::round(const spec::BlockCycle& cycle, double cycle_ms) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
     if (sampled() && self->exact_window) {
         self->exact_window->observe(cycle.verified, cycle.accepted);
         return;

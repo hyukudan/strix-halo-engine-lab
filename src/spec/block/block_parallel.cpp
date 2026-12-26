@@ -174,8 +174,10 @@ void ParallelBlockDrafter::draft(std::span<const std::uint32_t> prefix, std::uin
         }
         pending_prefix_ = prefix.size();
         pending_.assign(prefix.begin(), prefix.end());
-        pending_.insert(pending_.end(), out.begin(), out.end());
-        pending_conf_.assign(confidence_.begin(), confidence_.begin() + std::ptrdiff_t(keep));
+        // The target also emits the next token when the kept prefix matches.
+        const auto labels = std::ptrdiff_t(keep < k ? keep + 1U : keep);
+        pending_.insert(pending_.end(), proposals_.begin(), proposals_.begin() + labels);
+        pending_conf_.assign(confidence_.begin(), confidence_.begin() + labels);
     }
 }
 

@@ -244,7 +244,7 @@ struct Block {
     std::vector<float> alt_gap;  // aligned with alts when the drafter reports margins (else empty)
     std::vector<std::uint8_t> sib;
     std::uint32_t siblings = 0;  // sibling rows placed
-    bool model_trimmed_empty = false;
+    bool model_trimmed = false;
     double sib_gain = 0.0;       // predicted extra tokens of the placed siblings (before calibration)
     std::vector<ExactDistribution> q{};  // linear drafts only, including any copy prefix
     [[nodiscard]] ProposalView proposal() const noexcept { return {drafts, q}; }

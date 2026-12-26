@@ -346,12 +346,13 @@ Block BlockDrafter::complete(Plan&& plan, const StepParams& params, bool trim_st
         learn_chain_ms(config_.parallel_chain ? plan.chain_depth : b.copy + plan.chain_depth, b.draft_ms);
         b.ext = static_cast<std::uint32_t>(std::min<std::size_t>(plan.chain_depth, plan.chain_ids.size()));
         b.drafts.insert(b.drafts.end(), plan.chain_ids.begin(), plan.chain_ids.begin() + b.ext);
-        b.model_trimmed_empty = config_.parallel_chain && b.ext == 0U;
+        b.model_trimmed = config_.parallel_chain && b.ext < plan.chain_depth;
         if (b.drafts.empty()) b.source = Source::serial;
         else take_runner_ups(b, b.copy, b.ext);
     }
     // Post-chain O(1) incremental DualSam suffix-tail extension (skipped when pre-launched: trim_stop == false).
-    if (config_.suffix_tail.enabled && suffix_sam_ && trim_stop && !sampled_ && b.ext != 0U && !b.drafts.empty()) {
+    // RowRule uses coupled target draws for all sampled rows, including deterministic copies.
+    if (config_.suffix_tail.enabled && suffix_sam_ && trim_stop && b.ext != 0U && !b.drafts.empty()) {
         const auto lane_cap = 1U + draft_depth_for_lanes(
             config_.arbiter.max_draft_by_live, params.live_lanes,
             params.remaining > 0U ? params.remaining - 1U : 0U);
@@ -360,7 +361,7 @@ Block BlockDrafter::complete(Plan&& plan, const StepParams& params, bool trim_st
         if (b.drafts.size() + 1U < max_rows) {
             std::array<double, kSamMaxDraft + 1U> costs{};
             for (std::uint32_t r = 1U; r <= max_rows; ++r)
-                costs[r] = arbiter_.verify_ms(r, params.context);
+                costs[r] = b.draft_ms + arbiter_.verify_ms(r, params.context);
             double surv = 1.0, exp_tok = 1.0;
             for (std::uint32_t d = 1U; d <= b.drafts.size(); ++d) {
                 surv *= std::clamp(survival(b, d), 0.0, 1.0);
@@ -609,7 +610,8 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
     // It is not a rejected proposal for acceptance calibration.
     const bool censored = accepted < b.drafts.size() && accepted < emitted.size() &&
                           b.drafts[accepted] == emitted[accepted];
-    o.prefix_censored = censored && accepted < o.proposed;
+    o.prefix_censored = (censored && accepted < o.proposed) ||
+                        (b.model_trimmed && accepted >= b.copy + b.ext);
     if (config_.proposer.dual_sam.enabled())
         proposer_->observe_sam(censored ? o.accepted : b.copy, std::min(o.accepted, b.copy));
     o.rows = b.rows();
@@ -677,12 +679,6 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
     stats_.record(o, std::uint32_t(emitted.size()));
     if (config_.adaptive_draft.enabled())
         adaptive_acceptance_.observe(static_cast<std::uint32_t>(b.drafts.size()), accepted);
-    // Keep actual verify rows in receipts. Charge the discarded model pass one first-row miss.
-    if (b.model_trimmed_empty && accepted >= b.copy) {
-        oa.source = Source::model;
-        oa.proposed = 1U;
-        oa.accepted = 0U;
-    }
     arbiter_.observe(oa, emitted);
     stats_.cost_fit = arbiter_.cost_fit();  // printed in strix-spec-stats (context cost mode and coefficients)
     stats_.has_cost_fit = true;

@@ -90,7 +90,7 @@ struct ExactSelectorRow {
     }
 };
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
 inline bool sample_selector_path(const float* edges, const unsigned* ids, unsigned rows, unsigned k,
@@ -129,7 +129,7 @@ inline bool sample_selector_path(const float* edges, const unsigned* ids, unsign
     return true;
 }
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
 inline bool sample_selector_path(const float* edges, const unsigned* ids, unsigned rows, unsigned k,

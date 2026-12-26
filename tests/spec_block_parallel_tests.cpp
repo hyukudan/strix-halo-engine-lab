@@ -173,6 +173,20 @@ void prefix_tests() {  // hybrid extension: copy tokens fill the leading rows, t
     pbd.price_verify(prices.arbiter(), 0, {100.0, 2.0, 1.0});
     pbd.draft(pre, 3, out);
     BP_CHECK(out.empty(), "high run rate trims even after an expensive draft");
+    for (const unsigned keep : {0U, 1U}) {
+        Forward boundary_forward(w, c, 1.0);
+        sp::ParallelBlockDrafter boundary(c, boundary_forward);
+        boundary.start(w.response[0], w.prompt.size());
+        const std::array cliff{1.0, 2.0, 3.0, keep ? 3.1 : 5.0, 7.0, 9.0};
+        boundary.bind_row_prior_curve(cliff, {.explore_every = 0U});
+        boundary.price_verify(prices.arbiter(), 0, {100.0, 1.0, 1.0});
+        boundary.draft(pre, 3, out);
+        BP_CHECK(out.size() == keep, "unexpected boundary trim");
+        boundary.accept(std::span(w.response).subspan(1, 2 + keep + 1));
+        const double hits = keep + 1.0;
+        BP_CHECK(std::fabs(boundary.row_prior(1.0f) - (hits + 2.0 * 0.96875) / (hits + 2.0)) < 1e-12,
+                 "score the first discarded proposal after a matching prefix");
+    }
     pbd.price_verify(prices.arbiter(), 0, {100.0, 1.0, 1.0});
     pbd.draft(pre, 3, out);
     BP_CHECK(out.size() == 3U, "hybrid charges only incremental verify rows");
@@ -675,8 +689,8 @@ void test_plain_skip_ids() {
             BP_CHECK(step.rows == 1U && step.emitted == 1U, "low-confidence offer verifies only the anchor");
         }
         BP_CHECK(std::ranges::equal(ids, std::span(world.response).first(steps + 1U)), "same complete greedy IDs");
-        BP_CHECK(drafter.arbiter().survival(sp::Source::model, 0U, 1U) < initial,
-                 "a zero-keep model pass lowers first-row survival");
+        BP_CHECK(drafter.arbiter().survival(sp::Source::model, 0U, 1U) == initial,
+                 "a zero-keep model pass must not charge an unverified miss");
         return chain.passes();
     };
     const auto deferred = run(true), every_step = run(false);
