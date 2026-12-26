@@ -2,7 +2,7 @@
 // Shared CUDA bodies first: <windows.h> (below) defines `small`, a name the shared numeric headers use.
 #include "cuda/core/router_logit_projection_serial.cuh"
 #include "cuda/core/hc_serial_projection.cuh"
-#include "cuda/core/norms/bf16_halving.cuh"
+#include "cuda/core/mla_ops.cuh"
 #include "ops/topk/key_rank.hpp"
 #include "strix/device/graph_inspection.hpp"
 #include "cuda/core/kda.cuh"
@@ -82,10 +82,6 @@ static_assert(::strix::model_data::glm_5_3_flash::moe::experts > 0 &&
               ::strix::model_data::glm_5_3_flash::moe::experts <= std::int64_t{expert_capacity} &&
               ::strix::model_data::glm_5_3_flash::moe::top_k == std::int64_t{mtp_moe_top_k},
               "GLM MoE dims are outside the shared trellis / MTP members");
-__global__ void norm(const float* x,const U16* w,float* y,unsigned rows){
-    __shared__ float squares[256];
-    ::strix::cuda::core::row_math::rms_bf16_halving_row<true>(x, w, y, 4096U, 1.e-5F, false, squares);
-}
 __global__ void embed(const U16* e,const U32* ids,float* x,unsigned rows,unsigned streams){
     auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j>=std::size_t(rows)*streams*4096)return;
     unsigned r=j/(streams*4096),d=j%4096;x[j]=bf16_to_float(e[std::size_t(ids[r])*4096+d]);
@@ -517,7 +513,7 @@ struct Runtime::Impl {
         else if(n==1&&dopt.row_hc&&!(dopt.row_r2&r2_hc))hc_pre_staged<HcPlan,false><<<1,256,0,compute.s>>>(x,hc.fn,hc.base,hc.scale,F.as<float>(),mix.as<float>(),collapsed.as<float>());
         else if(n<=4&&dopt.row_hc)hc_pre_staged<HcPlan,true><<<n,256,0,compute.s>>>(x,hc.fn,hc.base,hc.scale,F.as<float>(),mix.as<float>(),collapsed.as<float>());
         else hc_pre_kernel<HcPlan><<<n,256,0,compute.s>>>(x,hc.fn,hc.base,hc.scale,F.as<float>(),mix.as<float>(),collapsed.as<float>());
-        norm<<<n,256,0,compute.s>>>(collapsed.as<float>(),weight,normalized_out,n);
+        ::strix::cuda::core::mla_ops::launch_rms_bf16_gain_4096(collapsed.as<float>(),weight,normalized_out,n,1.e-5F,compute.s);
     }
     void post(const float* x,const float* y,float* out,unsigned n){hc_residual_expand_kernel<HcPlan><<<dim3(16,n),256,0,compute.s>>>(x,mix.as<float>(),y,out,flag.as<unsigned>(),0);}
     void export_state(unsigned l,unsigned P,const StateSink& sink,strix::state::RawRows index_rows){
@@ -606,7 +602,7 @@ struct Runtime::Impl {
             else if(is_kda_layer(l))check_finite<<<unsigned((kda_state_bytes/4+255)/256),256,0,compute.s>>>(kst(l),kda_state_bytes/4,flag.as<unsigned>());
             if(l>=3)ck(cudaEventRecord(ring[l%2].retired.e,compute.s));
         }
-        for(unsigned first=0;first<P;first+=tile){auto chunk=row_tile(first,P,tile);unsigned n=chunk.rows;auto off=std::size_t(first)*4096;hc_final_kernel<HcPlan><<<dim3(16,n),256,0,compute.s>>>(X.as<float>()+off*4,part.as<float>());norm<<<n,256,0,compute.s>>>(part.as<float>(),u16("model.language_model.norm.weight"),hidden.as<float>()+off,n);}
+        for(unsigned first=0;first<P;first+=tile){auto chunk=row_tile(first,P,tile);unsigned n=chunk.rows;auto off=std::size_t(first)*4096;hc_final_kernel<HcPlan><<<dim3(16,n),256,0,compute.s>>>(X.as<float>()+off*4,part.as<float>());::strix::cuda::core::mla_ops::launch_rms_bf16_gain_4096(part.as<float>(),u16("model.language_model.norm.weight"),hidden.as<float>()+off,n,1.e-5F,compute.s);}
         pm(-1,DecodePhase::head);
         zero_layer(45);auto stage_start=std::chrono::steady_clock::now();stage(45);staging_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-stage_start).count();auto& w=*layers[45];pm(45,DecodePhase::stage);
         // Each exact row tile pairs hidden[t] with input[t+1]. Absolute DSA
@@ -1365,7 +1361,7 @@ struct Runtime::Impl {
             else moe(l,w,normalized.as<float>(),part.as<float>(),rows);
             post(rx2.as<float>(),part.as<float>(),rx.as<float>(),rows);timeline.mark(int(l),DecodePhase::hc_post_ffn,compute.s);
         }
-        hc_final_kernel<HcPlan><<<dim3(16,rows),256,0,compute.s>>>(rx.as<float>(),part.as<float>());norm<<<rows,256,0,compute.s>>>(part.as<float>(),u16("model.language_model.norm.weight"),hrow.as<float>(),rows);
+        hc_final_kernel<HcPlan><<<dim3(16,rows),256,0,compute.s>>>(rx.as<float>(),part.as<float>());::strix::cuda::core::mla_ops::launch_rms_bf16_gain_4096(part.as<float>(),u16("model.language_model.norm.weight"),hrow.as<float>(),rows,1.e-5F,compute.s);
         ck(enqueue_head(head_shape,head(),hrow.as<float>(),logits.as<float>(),rows,head_ws.p,head_ws.bytes,compute.s));
         ck(enqueue_argmax(logits.as<float>(),vocab_size,rows,argres.as<U32>(),argres.as<U32>()+64,compute.s));
     }

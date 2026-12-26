@@ -3,6 +3,7 @@
 // with explicit __fmaf_rn inside bandwidth-bound inner dot loops where appropriate.
 
 #include "mla_ops.cuh"
+#include "norms/bf16_halving.cuh"
 
 #include <type_traits>
 
@@ -3115,7 +3116,25 @@ __global__ void selection_ring_kernel(
         dst_lists[std::size_t{dst} * stride + j] = lists[std::size_t{src} * stride + j];
 }
 
+template <unsigned FixedWidth = 0>
+__global__ void rms_bf16_gain_kernel(const float* x, const std::uint16_t* gain, float* y,
+                                     unsigned width, float epsilon, bool double_root) {
+    __shared__ float squares[256];
+    row_math::rms_bf16_halving_row<FixedWidth != 0>(
+        x, gain, y, FixedWidth ? FixedWidth : width, epsilon, FixedWidth ? false : double_root, squares);
+}
+
 }  // namespace
+
+void launch_rms_bf16_gain(const float* x, const std::uint16_t* gain, float* y, unsigned rows,
+                          unsigned width, float epsilon, cudaStream_t stream, bool double_root) {
+    rms_bf16_gain_kernel<><<<rows, 256, 0, stream>>>(x, gain, y, width, epsilon, double_root);
+}
+
+void launch_rms_bf16_gain_4096(const float* x, const std::uint16_t* gain, float* y, unsigned rows,
+                               float epsilon, cudaStream_t stream) {
+    rms_bf16_gain_kernel<4096><<<rows, 256, 0, stream>>>(x, gain, y, 4096, epsilon, false);
+}
 
 // ---- Host Launchers ------------------------------------------------------------------------------------------------
 
