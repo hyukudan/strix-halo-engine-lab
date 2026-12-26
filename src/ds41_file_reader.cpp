@@ -78,8 +78,11 @@ std::size_t read_at(HANDLE h, std::uint64_t offset, void* dst, std::size_t bytes
 
 #ifdef _WIN32
 struct FileReader::WinQueueState {
-    static constexpr std::size_t kTableSize = 4096;  // power of 2; load <= 50% for n <= 1024
+    static constexpr std::size_t kInitialTableSize = 4096;  // power of 2; load <= 50%
+    static constexpr std::size_t kMaxInFlight = 1024;       // power of 2; bounded live IRPs, events, and 8 MiB bounce
+    static constexpr std::size_t kSlotMask = kMaxInFlight - 1U;
     static constexpr std::uint32_t kNoRead = 0xffffffffU;
+    static constexpr std::uint32_t kNoRec = 0xffffffffU;
     struct PageSlot {
         std::uint64_t page = 0;
         std::uint32_t read = kNoRead;
@@ -95,9 +98,14 @@ struct FileReader::WinQueueState {
     std::size_t bounce_bytes = 0;
     std::vector<OVERLAPPED> ov;
     std::vector<PlannedRead> plan;
-    std::vector<std::uint32_t> rec_read;
+    std::vector<std::uint32_t> read_rec_head;
+    std::vector<std::uint32_t> read_rec_tail;
+    std::vector<std::uint32_t> rec_next;
     std::vector<std::size_t> stage_read_end;
-    std::vector<PageSlot> page_table = std::vector<PageSlot>(kTableSize);
+    std::vector<PageSlot> page_table = std::vector<PageSlot>(kInitialTableSize);
+    std::size_t table_mask = kInitialTableSize - 1U;
+    unsigned table_shift = 52U;  // 64 - log2(kInitialTableSize)
+    std::size_t page_entries = 0;
     std::uint32_t page_gen = 0;
 
     ~WinQueueState() {
@@ -105,32 +113,61 @@ struct FileReader::WinQueueState {
             if (e != nullptr) CloseHandle(e);
     }
     void reset_pages() noexcept {
+        page_entries = 0;
         if (++page_gen == 0U) {
             for (auto& s : page_table) s.gen = 0U;
             page_gen = 1U;
         }
     }
-    static std::size_t hash_page(std::uint64_t page) noexcept {
-        return static_cast<std::size_t>(((page >> 12U) * 0x9e3779b97f4a7c15ULL) >> 52U);
+    std::size_t hash_page(std::uint64_t page) const noexcept {
+        return static_cast<std::size_t>(((page >> 12U) * 0x9e3779b97f4a7c15ULL) >> table_shift) & table_mask;
+    }
+    void grow_pages() {
+        const std::size_t new_size = page_table.size() * 2U;
+        if (new_size <= page_table.size()) throw std::bad_alloc();
+        std::vector<PageSlot> next(new_size);
+        const std::size_t new_mask = new_size - 1U;
+        const unsigned new_shift = table_shift > 0U ? table_shift - 1U : 0U;
+        const std::uint32_t gen = page_gen;
+        for (const auto& s : page_table) {
+            if (s.gen != gen) continue;
+            std::size_t idx = static_cast<std::size_t>(((s.page >> 12U) * 0x9e3779b97f4a7c15ULL) >> new_shift) & new_mask;
+            while (next[idx].gen == gen) idx = (idx + 1U) & new_mask;
+            next[idx] = s;
+        }
+        page_table.swap(next);
+        table_mask = new_mask;
+        table_shift = new_shift;
     }
     std::uint32_t page_find(std::uint64_t page) const noexcept {
         std::size_t idx = hash_page(page);
         while (page_table[idx].gen == page_gen) {
             if (page_table[idx].page == page) return page_table[idx].read;
-            idx = (idx + 1U) & (kTableSize - 1U);
+            idx = (idx + 1U) & table_mask;
         }
         return kNoRead;
     }
-    void page_set(std::uint64_t page, std::uint32_t read) noexcept {
+    void page_set(std::uint64_t page, std::uint32_t read) {
+        if ((page_entries + 1U) * 2U > page_table.size()) grow_pages();
         std::size_t idx = hash_page(page);
         while (page_table[idx].gen == page_gen) {
             if (page_table[idx].page == page) {
                 page_table[idx].read = read;
                 return;
             }
-            idx = (idx + 1U) & (kTableSize - 1U);
+            idx = (idx + 1U) & table_mask;
         }
         page_table[idx] = {page, read, page_gen};
+        ++page_entries;
+    }
+    void append_rec(std::uint32_t u, std::uint32_t k) noexcept {
+        rec_next[k] = kNoRec;
+        if (read_rec_head[u] == kNoRec) {
+            read_rec_head[u] = read_rec_tail[u] = k;
+        } else {
+            rec_next[read_rec_tail[u]] = k;
+            read_rec_tail[u] = k;
+        }
     }
     std::uint8_t* ensure_bounce(std::size_t bytes) {
         if (bytes > bounce_bytes) {
@@ -144,6 +181,7 @@ struct FileReader::WinQueueState {
 struct FileReader::UringState {
     std::unique_ptr<core::DirectRowFetcher> fetcher;
     std::vector<core::RowFetch> rows;
+    std::vector<std::size_t> chunk_ends;
 };
 
 bool FileReader::ensure_uring() {
@@ -515,6 +553,8 @@ std::uint8_t* FileReader::bounce(std::size_t bytes) {
 
 struct FileReader::PageIndex {
     std::unordered_map<std::uint64_t, std::uint32_t> slot;  // page offset -> cache slot
+    AlignedPage scratch;
+    std::size_t scratch_bytes = 0;
 };
 
 namespace {
@@ -615,7 +655,6 @@ void FileReader::read_records(std::span<const std::uint64_t> offsets, std::size_
     // batches of records whose distinct pages fit kBatchPages: each page gets a place (a cache slot, or the batch's
     // scratch), the missing pages are read in parallel, then the records are copied out
     constexpr std::size_t kBatchPages = 16384;
-    AlignedPage scratch = aligned_alloc_bytes(kBatchPages * alignment);
     std::uint64_t pages_total = 0, hits_total = 0;
     ++stamp_;
     std::vector<std::uint64_t> pages;    // distinct page offsets of the batch, ascending
@@ -657,7 +696,14 @@ void FileReader::read_records(std::span<const std::uint64_t> offsets, std::size_
                     continue;
                 }
             }
-            where[k] = scratch.get() + (scratch_used++) * alignment;
+            if (scratch_used == 0U) {
+                const std::size_t need = (pages.size() - k) * alignment;
+                if (need > index_->scratch_bytes) {
+                    index_->scratch = aligned_alloc_bytes(need);
+                    index_->scratch_bytes = need;
+                }
+            }
+            where[k] = index_->scratch.get() + (scratch_used++) * alignment;
             to_read.push_back(static_cast<std::uint32_t>(k));
         }
         pages_total += pages.size();
@@ -745,7 +791,8 @@ void FileReader::read_records_queued_staged(std::span<const std::uint64_t> offse
     // the whole request is checked before any read is issued: every record fits one bounce slice of two pages, the
     // slices' total size is representable and every record lies inside the file (no wrap of off + record)
     if (record == 0 || record > alignment) throw std::invalid_argument("read_records_queued_staged: invalid record size");
-    if (offsets.size() > SIZE_MAX / (2U * alignment)) throw std::invalid_argument("read_records_queued_staged: queued records too large");
+    if (offsets.size() > SIZE_MAX / (2U * alignment) || offsets.size() >= UINT32_MAX)
+        throw std::invalid_argument("read_records_queued_staged: queued records too large");
     for (const auto off : offsets)
         if (off > size_ || record > size_ - off) throw std::out_of_range("read_records_queued_staged: record beyond the end of the file");
 #if defined(_WIN32)
@@ -767,48 +814,20 @@ void FileReader::read_records_queued_staged(std::span<const std::uint64_t> offse
         return;
     }
 #ifdef _WIN32
-    // Wide cold prompts can repeat the same immutable record thousands of times.
-    // Bound live OVERLAPPED handles and bounce pages, and release each layer
-    // before issuing the next. Small decode jobs retain cross-stage overlap.
-    constexpr std::size_t batch = 1024;
-    if (offsets.size() > batch) {
-        std::unordered_map<std::uint64_t, std::size_t> index;
-        std::vector<std::uint64_t> unique;
-        std::vector<std::size_t> slots;
-        std::vector<std::uint8_t> data;
-        std::size_t first = 0;
-        for (std::size_t stage = 0; stage < ends.size(); ++stage) {
-            index.clear();
-            unique.clear();
-            slots.clear();
-            for (auto off : offsets.subspan(first, ends[stage] - first)) {
-                const auto [it, inserted] = index.try_emplace(off, unique.size());
-                if (inserted) unique.push_back(off);
-                slots.push_back(it->second);
-            }
-            data.resize(unique.size() * record);
-            for (std::size_t i = 0; i < unique.size(); i += batch) {
-                const auto n = std::min(batch, unique.size() - i);
-                read_records_queued(std::span<const std::uint64_t>(unique).subspan(i, n), record, data.data() + i * record);
-            }
-            for (auto slot : slots) {
-                std::memcpy(out + first * record, data.data() + slot * record, record);
-                ++first;
-            }
-            if (stage_done) stage_done(stage);
-        }
-        return;
-    }
-    // Deduplicate 4 KiB / 8 KiB aligned page spans in stage order and issue all unique reads on one overlapped queue
-    // reusing pooled Win32 events and a persistent aligned bounce buffer. Each stage copies out and fires stage_done
-    // as soon as its last required read completes.
+    // Deduplicate 4 KiB / 8 KiB aligned page spans across all stages in stage order and drive a bounded rolling
+    // overlapped window (<= kMaxInFlight live IRPs, pooled Win32 events, and <= 8 MiB aligned bounce ring).
+    // Each completed read immediately scatters its bytes to every dependent record in `out` so its slot can be
+    // refilled without draining across batch or stage boundaries; stage_done(s) fires as soon as stage s's last
+    // required read completes while later stages remain in flight.
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t n = offsets.size();
     if (!win_queue_) win_queue_ = std::make_unique<WinQueueState>();
     auto& wq = *win_queue_;
     wq.reset_pages();
     wq.plan.clear();
-    wq.rec_read.resize(n);
+    wq.read_rec_head.clear();
+    wq.read_rec_tail.clear();
+    wq.rec_next.resize(n);
     wq.stage_read_end.resize(ends.size());
     std::size_t cur_stage = 0;
     while (cur_stage < ends.size() && ends[cur_stage] == 0U) wq.stage_read_end[cur_stage++] = 0U;
@@ -822,6 +841,8 @@ void FileReader::read_records_queued_staged(std::span<const std::uint64_t> offse
             if (u == WinQueueState::kNoRead) {
                 u = static_cast<std::uint32_t>(wq.plan.size());
                 wq.plan.push_back({p0, static_cast<std::uint32_t>(alignment), 0});
+                wq.read_rec_head.push_back(WinQueueState::kNoRec);
+                wq.read_rec_tail.push_back(WinQueueState::kNoRec);
                 wq.page_set(p0, u);
             }
         } else {
@@ -843,19 +864,22 @@ void FileReader::read_records_queued_staged(std::span<const std::uint64_t> offse
                 } else {
                     u = static_cast<std::uint32_t>(wq.plan.size());
                     wq.plan.push_back({p0, static_cast<std::uint32_t>(2U * alignment), 0});
+                    wq.read_rec_head.push_back(WinQueueState::kNoRec);
+                    wq.read_rec_tail.push_back(WinQueueState::kNoRec);
                     if (u0 == WinQueueState::kNoRead) wq.page_set(p0, u);
                     if (u1 == WinQueueState::kNoRead) wq.page_set(p1, u);
                 }
             }
         }
-        wq.rec_read[k] = u;
+        wq.append_rec(u, static_cast<std::uint32_t>(k));
         while (cur_stage < ends.size() && ends[cur_stage] == k + 1U) wq.stage_read_end[cur_stage++] = wq.plan.size();
     }
     const std::size_t num_reads = wq.plan.size();
-    std::uint8_t* pages = num_reads ? wq.ensure_bounce(num_reads * 2U * alignment) : nullptr;
-    if (wq.ov.size() < num_reads) wq.ov.resize(num_reads);
+    const std::size_t slot_count = std::min(num_reads, WinQueueState::kMaxInFlight);
+    std::uint8_t* pages = slot_count ? wq.ensure_bounce(slot_count * 2U * alignment) : nullptr;
+    if (wq.ov.size() < slot_count) wq.ov.resize(slot_count);
     // Owns the issued requests: every exit (also exceptional) cancels and waits for the reads still outstanding
-    // before returning, keeping pooled events and bounce pages intact for reuse.
+    // across the active ring slots [waited, issued) before returning, keeping pooled events and bounce pages intact.
     struct Requests {
         HANDLE file;
         std::vector<OVERLAPPED>& ov;
@@ -867,7 +891,7 @@ void FileReader::read_records_queued_staged(std::span<const std::uint64_t> offse
             if (waited < issued) CancelIoEx(file, nullptr);
             for (std::size_t i = waited; i < issued; ++i) {
                 DWORD got = 0;
-                (void)GetOverlappedResult(file, &ov[i], &got, TRUE);
+                (void)GetOverlappedResult(file, &ov[i & WinQueueState::kSlotMask], &got, TRUE);
             }
         }
     };
@@ -875,7 +899,7 @@ void FileReader::read_records_queued_staged(std::span<const std::uint64_t> offse
     // failures while reads are outstanding are recorded as codes; their messages are formatted after every read is in
     enum class Fail { none, event, issue, wait, short_read } fail = Fail::none;
     DWORD fail_code = 0;
-    while (wq.events.size() < num_reads) {
+    while (wq.events.size() < slot_count) {
         HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (ev == nullptr) {
             fail = Fail::event;
@@ -884,36 +908,37 @@ void FileReader::read_records_queued_staged(std::span<const std::uint64_t> offse
         }
         wq.events.push_back(ev);
     }
-    if (fail == Fail::none) {
-        for (std::size_t u = 0; u < num_reads; ++u) {
-            auto& pr = wq.plan[u];
-            pr.want = static_cast<DWORD>(std::min<std::uint64_t>(pr.span, size_ - pr.base));
-            wq.ov[u] = OVERLAPPED{};
-            wq.ov[u].Offset = static_cast<DWORD>(pr.base & 0xffffffffULL);
-            wq.ov[u].OffsetHigh = static_cast<DWORD>(pr.base >> 32U);
-            wq.ov[u].hEvent = wq.events[u];
-            if (!ReadFile(req.file, pages + u * 2U * alignment, direct_ ? static_cast<DWORD>(pr.span) : pr.want, nullptr, &wq.ov[u])) {
-                const DWORD e = GetLastError();
-                if (e != ERROR_IO_PENDING) {
-                    fail = Fail::issue;
-                    fail_code = e;
-                    break;  // this request was not queued: it is not waited for
-                }
+    const auto issue_one = [&](std::size_t u) -> bool {
+        const std::size_t slot = u & WinQueueState::kSlotMask;
+        auto& pr = wq.plan[u];
+        pr.want = static_cast<DWORD>(std::min<std::uint64_t>(pr.span, size_ - pr.base));
+        wq.ov[slot] = OVERLAPPED{};
+        wq.ov[slot].Offset = static_cast<DWORD>(pr.base & 0xffffffffULL);
+        wq.ov[slot].OffsetHigh = static_cast<DWORD>(pr.base >> 32U);
+        wq.ov[slot].hEvent = wq.events[slot];
+        if (!ReadFile(req.file, pages + slot * 2U * alignment, direct_ ? static_cast<DWORD>(pr.span) : pr.want, nullptr,
+                      &wq.ov[slot])) {
+            const DWORD e = GetLastError();
+            if (e != ERROR_IO_PENDING) {
+                fail = Fail::issue;
+                fail_code = e;
+                return false;  // this request was not queued: it is not waited for
             }
-            ++req.issued;
         }
+        ++req.issued;
+        return true;
+    };
+    const auto issue_t0 = std::chrono::steady_clock::now();
+    if (fail == Fail::none) {
+        for (std::size_t u = 0; u < slot_count; ++u)
+            if (!issue_one(u)) break;
     }
-    const double issue = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::size_t stage = 0, from = 0;
+    double issue = std::chrono::duration<double>(std::chrono::steady_clock::now() - issue_t0).count();
+    std::size_t stage = 0;
     std::exception_ptr callback_error;
     // stages whose required reads are all <= done_reads are complete (no error so far)
     const auto finish_stages = [&](std::size_t done_reads) {
         while (stage < ends.size() && wq.stage_read_end[stage] <= done_reads && fail == Fail::none && !callback_error) {
-            for (std::size_t k = from; k < ends[stage]; ++k) {
-                const std::uint32_t u = wq.rec_read[k];
-                std::memcpy(out + k * record, pages + std::size_t{u} * 2U * alignment + (offsets[k] - wq.plan[u].base), record);
-            }
-            from = ends[stage];
             try {
                 if (stage_done) stage_done(stage);
             } catch (...) {
@@ -922,19 +947,33 @@ void FileReader::read_records_queued_staged(std::span<const std::uint64_t> offse
             ++stage;
         }
     };
-    if (req.issued == num_reads) finish_stages(0);  // empty leading stages (or all-empty batch)
-    for (std::size_t u = 0; u < req.issued; ++u) {
+    if (fail == Fail::none) finish_stages(0);  // empty leading stages (or all-empty batch)
+    for (std::size_t u = 0; u < num_reads && fail == Fail::none && !callback_error; ++u) {
+        const std::size_t slot = u & WinQueueState::kSlotMask;
         DWORD got = 0;
-        const BOOL ok = GetOverlappedResult(req.file, &wq.ov[u], &got, TRUE);
+        const BOOL ok = GetOverlappedResult(req.file, &wq.ov[slot], &got, TRUE);
         const DWORD e = ok ? 0 : GetLastError();
         req.waited = u + 1U;
-        if (!ok && fail == Fail::none) {
+        if (!ok) {
             fail = Fail::wait;
             fail_code = e;
-        } else if (ok && got < wq.plan[u].want && fail == Fail::none) {
-            fail = Fail::short_read;
+            break;
         }
-        if (req.issued == num_reads) finish_stages(u + 1U);
+        if (got < wq.plan[u].want) {
+            fail = Fail::short_read;
+            break;
+        }
+        const std::uint8_t* src = pages + slot * 2U * alignment;
+        const std::uint64_t base = wq.plan[u].base;
+        for (std::uint32_t k = wq.read_rec_head[u]; k != WinQueueState::kNoRec; k = wq.rec_next[k])
+            std::memcpy(out + std::size_t{k} * record, src + (offsets[k] - base), record);
+        if (req.issued < num_reads) {
+            const auto refill_t0 = std::chrono::steady_clock::now();
+            const bool issued_ok = issue_one(req.issued);
+            issue += std::chrono::duration<double>(std::chrono::steady_clock::now() - refill_t0).count();
+            if (!issued_ok) break;
+        }
+        finish_stages(u + 1U);
     }
     switch (fail) {
     case Fail::none: break;
@@ -956,9 +995,10 @@ void FileReader::read_records_queued_staged(std::span<const std::uint64_t> offse
             if (stage_done) stage_done(s);
         return;
     }
-    const std::size_t cap = uring_->fetcher->capacity();
+    const std::size_t cap = std::max<std::size_t>(1U, uring_->fetcher->capacity());
+    auto& rows = uring_->rows;
+    auto& chunk_ends = uring_->chunk_ends;
     if (ends.size() == 1U || offsets.size() <= cap) {
-        auto& rows = uring_->rows;
         rows.resize(offsets.size());
         for (std::size_t i = 0; i < offsets.size(); ++i)
             rows[i] = {offsets[i], static_cast<std::uint32_t>(record), fd_};
@@ -973,14 +1013,21 @@ void FileReader::read_records_queued_staged(std::span<const std::uint64_t> offse
         stats_.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         return;
     }
-    // Wide multi-stage job (> ring depth): process stage by stage so earlier stages release promptly while still
-    // coalescing 4 KiB pages on the io_uring ring within each stage.
+    // Wide multi-stage job (> ring depth): pack consecutive stages up to the ring capacity into each staged fetch
+    // so stages overlap and coalesce 4 KiB pages on the io_uring ring while still releasing earlier stages promptly
+    // (a single stage wider than the ring runs as one rolling fetch on the ring).
     std::uint64_t total_reads = 0;
-    std::size_t first = 0;
-    for (std::size_t s = 0; s < ends.size(); ++s) {
-        const std::size_t count = ends[s] - first;
-        if (count != 0U) {
-            auto& rows = uring_->rows;
+    std::size_t s0 = 0;
+    while (s0 < ends.size()) {
+        const std::size_t first = s0 ? ends[s0 - 1U] : 0U;
+        std::size_t s1 = s0 + 1U;
+        while (s1 < ends.size() && (ends[s1] - first) <= cap) ++s1;
+        const std::size_t last = ends[s1 - 1U];
+        const std::size_t count = last - first;
+        if (count == 0U) {
+            for (std::size_t s = s0; s < s1; ++s)
+                if (stage_done) stage_done(s);
+        } else if (s1 - s0 == 1U) {
             rows.resize(count);
             for (std::size_t i = 0; i < count; ++i)
                 rows[i] = {offsets[first + i], static_cast<std::uint32_t>(record), fd_};
@@ -990,9 +1037,22 @@ void FileReader::read_records_queued_staged(std::span<const std::uint64_t> offse
                 [&](std::uint32_t i, const std::uint8_t* p) { std::memcpy(out + (first + i) * record, p, record); },
                 &fs);
             total_reads += fs.reads;
+            if (stage_done) stage_done(s0);
+        } else {
+            rows.resize(count);
+            for (std::size_t i = 0; i < count; ++i)
+                rows[i] = {offsets[first + i], static_cast<std::uint32_t>(record), fd_};
+            chunk_ends.resize(s1 - s0);
+            for (std::size_t j = 0; j < s1 - s0; ++j)
+                chunk_ends[j] = ends[s0 + j] - first;
+            core::RowFetchStats fs;
+            uring_->fetcher->fetch_staged(
+                rows, chunk_ends,
+                [&](std::uint32_t i, const std::uint8_t* p) { std::memcpy(out + (first + i) * record, p, record); },
+                [&](std::size_t j) { if (stage_done) stage_done(s0 + j); }, &fs);
+            total_reads += fs.reads;
         }
-        first = ends[s];
-        if (stage_done) stage_done(s);
+        s0 = s1;
     }
     std::lock_guard<std::mutex> lock(mutex_);
     stats_.bytes += offsets.size() * record;
