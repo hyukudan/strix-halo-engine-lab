@@ -3,6 +3,7 @@
 
 #include "../../arch/capability.hpp"
 #include "../../core/common.cuh"
+#include "../../core/hc_sinkhorn.cuh"
 #include "ds41_cuda_common.cuh"
 
 #include "strix/cuda/ds41_core.hpp"
@@ -11,7 +12,6 @@ namespace strix::ds41::cuda {
 namespace {
 
 using detail::chunk;
-using detail::full_mask;
 using detail::require;
 using ::strix::cuda_core::pdl_wait;
 
@@ -166,62 +166,15 @@ hc_partial_kernel(const float* __restrict__ stream, const std::uint16_t* __restr
     if (lane == 0) partial[(std::size_t{r} * kDots + m) * chunks + c] = v;
 }
 
-// One warp per row: lanes 0..24 sum their dot's chunks in ascending order; then the split (hc_split_sinkhorn), with
-// lane t = 4 j + k (t < 16) holding comb[j][k]; row and column sums are taken in ascending index by every lane.
-__device__ __forceinline__ void hc_split_body(std::uint32_t r, const float* __restrict__ partial, std::uint32_t chunks, std::uint32_t total_n,
-                                const float* __restrict__ base, const float* __restrict__ scale, std::uint32_t iters, float hc_eps,
-                                float norm_eps, float* __restrict__ mixes) {
-    const std::uint32_t lane = threadIdx.x & 31U;
-    float total = 0.0F;
-    if (lane < kDots) {
-        const float* p = partial + (std::size_t{r} * kDots + lane) * chunks;
-        std::uint32_t c = 0;
-        for (; c + 8U <= chunks; c += 8U) {  // 8 loads issued, then added in ascending order
-            float v[8];
-#pragma unroll
-            for (int k = 0; k < 8; ++k) v[k] = p[c + k];
-#pragma unroll
-            for (int k = 0; k < 8; ++k) total = total + v[k];
-        }
-        for (; c < chunks; ++c) total = total + p[c];
-    }
-    const float sq = __shfl_sync(full_mask, total, hc_mix_count);
-    const float rs = declared_rsqrt(sq / static_cast<float>(total_n) + norm_eps);
-    const float m = total * rs;  // lane m < 24: mixes[m]
-    float* out = mixes + std::size_t{r} * hc_mix_count;
-    if (lane < 4U) out[lane] = declared_sigmoid(m * scale[0] + base[lane]) + hc_eps;
-    else if (lane < 8U) out[lane] = 2.0F * declared_sigmoid(m * scale[1] + base[lane]);
-    // comb: lane t < 16 takes mixes[8 + t]
-    const std::uint32_t t = lane & 15U, j = t / 4U, k = t % 4U;
-    float cv = __shfl_sync(full_mask, m, 8U + t);
-    cv = cv * scale[2] + base[8U + t];
-    // row softmax: max over the row (first then ascending), exp(c - max), ascending sum, c / sum + eps
-    float row[4];
-    for (std::uint32_t q = 0; q < 4U; ++q) row[q] = __shfl_sync(full_mask, cv, 4U * j + q);
-    float mx = row[0];
-    for (std::uint32_t q = 1; q < 4U; ++q) mx = row[q] > mx ? row[q] : mx;
-    cv = declared_exp(cv - mx);
-    for (std::uint32_t q = 0; q < 4U; ++q) row[q] = __shfl_sync(full_mask, cv, 4U * j + q);
-    float sum = 0.0F;
-    for (std::uint32_t q = 0; q < 4U; ++q) sum = sum + row[q];
-    cv = cv / sum + hc_eps;
-    auto columns = [&] {
-        float s = 0.0F;
-        for (std::uint32_t q = 0; q < 4U; ++q) s = s + __shfl_sync(full_mask, cv, 4U * q + k);
-        cv = cv / (s + hc_eps);
-    };
-    auto rows = [&] {
-        float s = 0.0F;
-        for (std::uint32_t q = 0; q < 4U; ++q) s = s + __shfl_sync(full_mask, cv, 4U * j + q);
-        cv = cv / (s + hc_eps);
-    };
-    columns();
-    for (std::uint32_t it = 1; it < iters; ++it) { rows(); columns(); }
-    if (lane < 16U) out[8U + lane] = cv;
+// The overlapping norm consumes independent pre coefficients, not this split's output.
+__device__ __forceinline__ void hc_split_body(unsigned row, const HcMixView& m, unsigned chunks) {
+    ::strix::cuda::core::hc::finish_mix4<true, true, ::strix::hc::MixEpsilon::inside_sqrt, true>(
+        row, m.partial, chunks, 4U * m.hidden, m.base, m.scale, m.iters,
+        m.hc_eps, 0.0F, m.hc_eps, 2.0F, m.norm_eps, m.mixes, nullptr);
 }
 
 __global__ void hc_split_kernel(HcMixView m, std::uint32_t chunks) {
-    hc_split_body(blockIdx.x, m.partial, chunks, 4U * m.hidden, m.base, m.scale, m.iters, m.hc_eps, m.norm_eps, m.mixes);
+    hc_split_body(blockIdx.x, m, chunks);
 }
 
 // Split and norm use independent pre coefficients. Block 0 does the Sinkhorn split; the other blocks
@@ -234,7 +187,7 @@ __global__ void __launch_bounds__(kNormThreads) hc_split_norm_kernel(HcMixView m
     if constexpr (PDL) (void)pdl_wait();
     if (blockIdx.x == 0U) {
         if (threadIdx.x < 32U)
-            hc_split_body(blockIdx.y, m.partial, chunks, 4U * m.hidden, m.base, m.scale, m.iters, m.hc_eps, m.norm_eps, m.mixes);
+            hc_split_body(blockIdx.y, m, chunks);
     } else {
         norm_body(blockIdx.y, blockIdx.x - 1U, n.x, n.x_stride ? n.x_stride : n.n, n.hc_stream, n.pre, n.pre_stride,
                   n.weight, n.n, n.eps, n.out, n.out_stride ? n.out_stride : n.n, n.collapsed,
@@ -264,7 +217,7 @@ __global__ void __launch_bounds__(kNormThreads + 32U) hc_split_norm_cluster_kern
     if (tid >= kNormThreads) {  // the split warp: no shared memory of the cluster is touched
         asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
         asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
-        if (b == 0U) hc_split_body(r, m.partial, chunks, 4U * m.hidden, m.base, m.scale, m.iters, m.hc_eps, m.norm_eps, m.mixes);
+        if (b == 0U) hc_split_body(r, m, chunks);
         asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
         return;
     }
@@ -356,14 +309,12 @@ __global__ void hc_residual_expand_kernel(const float* __restrict__ sub, std::ui
     if (pre_carry && i == 0U)
         for (int c = 0; c < 4; ++c) pre_carry[std::size_t{r} * 4U + c] = mix[c];
     const float sv = sub[std::size_t{r} * sub_stride + i];
+    // In-place expansion needs all four results before the first residual store.
     float res[4];
     for (int j = 0; j < 4; ++j) res[j] = residual[(std::size_t{r} * 4U + j) * hidden + i];
     float y[4];
-    for (int k = 0; k < 4; ++k) {
-        float s = 0.0F;
-        for (int j = 0; j < 4; ++j) s = s + mix[8 + j * 4 + k] * res[j];
-        y[k] = mix[4 + k] * sv + s;
-    }
+    for (int k = 0; k < 4; ++k)
+        y[k] = ::strix::hc::expand_at(sv, res, 1U, 0U, k, mix[4 + k], mix + 8, 4U, ::strix::hc::Store::f32);
     for (int k = 0; k < 4; ++k) out[(std::size_t{r} * 4U + k) * hidden + i] = y[k];
 }
 

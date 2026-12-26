@@ -43,7 +43,7 @@ struct HeadMix {
 
 // Runtime view for fused HC mix_partial + (mix_final + collapse + RMSNorm).
 // Supports:
-//   - streams = 4 (Hy4 iHC / DS41 mHC), hidden up to 4096 (Hy4 hidden = 3072 fits in 12 KB smem)
+//   - streams = 4 (Hy4 iHC / DS41 mHC), hidden up to 8192 (one dynamic shared float per hidden element)
 //   - site = Site::sublayer or Site::head
 //   - comb = Comb::identity or Comb::sinkhorn
 //   - fn = FnType::f32 (pass fn_f32) or FnType::f16 (pass fn_f16)
