@@ -157,6 +157,10 @@ SITE_TIERS = {
     "STRIX_DS41_DSPARK_CHAIN2_MIN_SURV": "exact",
     "STRIX_DS41_DSPARK_CHAIN2_CTX": "exact",
     "STRIX_DS41_DSPARK_CHAIN2_COSTS": "exact",
+    # docs/toggles.md: per-shard local-peak dynamic A8 quantization on TP2 row-parallel
+    # MappedReduction projections (eliminates 104 tiny peak USB4 round-trips per target step;
+    # finer-or-equal shard scale vs full-row A8, symmetric across TP2, default off).
+    "STRIX_TP2_LOCAL_PEAKS": "fast",
     # docs/engine/prefill/glm-wire-bf16.md: BF16 prefill AG/RS, FAST / TURBO default on the pair; EXACT refuses it.
     "STRIX_GLM_PF_WIRE_BF16": "fast",
     # Draft HIP prefill arms. Tier eligibility only, all default off.

@@ -479,6 +479,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
     unsigned prefill_tile_ = 256U;
     bool aligned_body_ = false;
     bool int8_wire_ = false;
+    bool local_peaks_ = false;
     unsigned ar_chunks_ = 3U;
 #endif
     WindowPrices prices_{};
@@ -620,6 +621,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #endif
             const bool distributed=split && peer_;
             const float* remote=nullptr;
+            const float* peak_local=precomputed_peaks;
+            const float* peak_remote=nullptr;
             float* partial=dst;
 #if defined(__HIPCC__)
             const unsigned parts=split && !peer_ ? 2 : 1;
@@ -632,21 +635,25 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 ((count%16)==0 || reuse || (!split && precomputed_peaks));
             const bool use_col_overlap=distributed && !assistant_matrix && !nv && use_wmma && compact_wire &&
                 mapped_->has_direct() && !mapped_->is_recording() && col_chunks && col_chunks->count>=2U;
+            const unsigned first_wire = use_col_overlap
+                ? (int8_wire ? dist::int8_g256_floats(count*(col_chunks->vec_end[0]-col_chunks->vec_off[0])*4U)
+                             : (count*(col_chunks->vec_end[0]-col_chunks->vec_off[0])*2U))
+                : wire_floats;
+            const unsigned effective_next_hint = (local_peaks_ && !assistant_matrix && next_exchange_hint)
+                ? first_wire : next_exchange_hint;
             if (distributed) {
                 if (!assistant_matrix) {
-                    if (!precomputed_peaks)
-                        dist::row_peak<<<count,256,0,stream>>>(src,width,mapped_->local());
-                    const unsigned first_wire = use_col_overlap
-                        ? (int8_wire ? dist::int8_g256_floats(count*(col_chunks->vec_end[0]-col_chunks->vec_off[0])*4U)
-                                     : (count*(col_chunks->vec_end[0]-col_chunks->vec_off[0])*2U))
-                        : wire_floats;
-                    mapped_->submit(stream,count,first_wire);
+                    const auto peaks = mapped_->prepare_row_peaks(
+                        stream, src, width, count, precomputed_peaks, !local_peaks_, first_wire);
+                    peak_local = peaks.local;
+                    peak_remote = peaks.remote;
                 }
                 remote=mapped_->remote();
                 if (!compact_wire) partial=mapped_->local();
             }
 #else
             constexpr bool fused_frag=false;
+            (void)peak_local;
 #endif
 #ifdef STRIX_PACKED_ROWS_SM120
             if (tensor_ && !nv && !peer_ && count <= w.a8_max_rows &&
@@ -682,7 +689,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #endif
             if (!assistant_matrix && (!nv || global>0) && !fused_frag) {
                 unsigned group = nv ? 16 : width;
-                if (!reuse) op::quantize<<<count*width/group,nv?16:256,0,stream>>>(src,input_.data(),group,global,nullptr,nullptr,remote);
+                if (!reuse) op::quantize<<<count*width/group,nv?16:256,0,stream>>>(src,input_.data(),group,global,nullptr,nullptr,peak_remote);
                 src=input_.data();
             }
             const auto* codes_ptr = matrix.tensor(name+(nv?".weight":".weight_packed")).data();
@@ -729,7 +736,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                         if (fused_frag) {
                             weight::launch_quantized_fractional_fragments(
                                 src,w.fragments.data(),input_.data(),
-                                mapped_->local(),remote,width,count,stream);
+                                peak_local,peak_remote,width,count,stream);
                         } else {
                             weight::launch_fractional_fragments(src,w.fragments.data(),width,count,stream);
                         }
@@ -744,7 +751,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                         float* c_dst=dst+std::size_t{count}*c_col_off;
                         const unsigned c_wire_off=col_chunks->floats_off[c];
                         const unsigned c_wire=int8_wire ? dist::int8_g256_floats(count*c_n) : (count*c_n/2U);
-                        unsigned c_next=next_exchange_hint;
+                        unsigned c_next=effective_next_hint;
                         if (c+1U<n_chunks) {
                             const unsigned next_n=(col_chunks->vec_end[c+1U]-col_chunks->vec_off[c+1U])*4U;
                             c_next=int8_wire ? dist::int8_g256_floats(count*next_n) : (count*next_n/2U);
@@ -772,8 +779,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                         if (fused_frag) {
                             weight::launch_quantized_fractional_fragments(
                                 src,w.fragments.data(),input_.data(),
-                                distributed ? mapped_->local() : precomputed_peaks,
-                                remote,width,count,stream);
+                                peak_local,peak_remote,width,count,stream);
                         } else {
                             weight::launch_fractional_fragments(src,w.fragments.data(),width,count,stream);
                         }
@@ -794,16 +800,16 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 if (int8_wire) {
                     const unsigned groups=(count*n)/256U;
                     dist::pack_int8_g256<<<groups,64,0,stream>>>(dst,mapped_->local(),groups);
-                    mapped_->submit(stream,wire_floats,next_exchange_hint);
+                    mapped_->submit(stream,wire_floats,effective_next_hint);
                     if (!defer_sum)
                         dist::sum_mapped_int8_g256<<<groups,64,0,stream>>>(mapped_->local(),remote,dst,groups);
                 } else if (compact_wire) {
                     dist::pack_bf16<<<(count*n/2)/256,256,0,stream>>>(dst,mapped_->local());
-                    mapped_->submit(stream,count*n/2,next_exchange_hint);
+                    mapped_->submit(stream,count*n/2,effective_next_hint);
                     if (!defer_sum)
                         dist::sum_mapped_bf16<<<(count*n/2)/256,256,0,stream>>>(mapped_->local(),remote,dst);
                 } else {
-                    mapped_->submit(stream,count*n,next_exchange_hint);
+                    mapped_->submit(stream,count*n,effective_next_hint);
                     dist::sum_mapped<<<count*n/256,256,0,stream>>>(partial,remote,dst);
                 }
             }
@@ -1271,7 +1277,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 }
 #if defined(__HIPCC__)
                 if (fuse_norms) {
-                    float* peak_dst = peer_ ? mapped_->local() : input_.data();
+                    float* peak_dst = (peer_ && !local_peaks_) ? mapped_->local() : input_.data();
                     op::swiglu_peak<<<rows,256,0,stream>>>(w.gate.data(),w.up.data(),peak_dst,ff);
                     linear(prefix+"mlp.down_proj",w.gate.data(),y,ff,hidden,true,false,0,0,false,peak_dst,
                            fuse_int8_norm || fuse_bf16_norm, col_ptr, (l + 1U < 52U) ? rows : 0U);
@@ -1390,7 +1396,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 // owner performs verification and prefix selection.
                 auto& graph=plain ? w.direct_plain : rows==4 ? (proposals?w.direct_spec_four:w.direct_four)
                                     : (proposals?w.direct_speculative:rows==1?w.direct_single:w.direct_verify);
-                const unsigned messages=52*4+(!plain && sharded_draft_ ? 1U : 0U);
+                const unsigned messages=52U*2U*dist::MappedReduction::projection_exchanges(!local_peaks_)
+                    +(!plain && sharded_draft_ ? 1U : 0U);
                 launched=mapped_->launch(graph,stream,messages,step);
             }
             else
@@ -1536,6 +1543,7 @@ public:
         }
 #if defined(__HIPCC__)
         bool want_mlp_iu4a4 = false;
+        local_peaks_ = peer && device_target && !plan_.nvfp4 && dist::tp2_local_peaks_enabled();
 #endif
         if (wmma_) {
 #if defined(__HIPCC__)
@@ -1591,6 +1599,7 @@ public:
 #if defined(__HIPCC__)
             if (int8_wire_) want |= 2U;
             if (want_mlp_iu4a4) want |= 4U;
+            if (local_peaks_) want |= 16U;
 #endif
             peer_->exchange(std::as_bytes(std::span(&want,1)),std::as_writable_bytes(std::span(&peer_want,1)));
             sharded_draft_ = (want & 1U) && (peer_want & 1U);
@@ -1599,6 +1608,7 @@ public:
 #if defined(__HIPCC__)
             int8_wire_ = (want & 2U) && (peer_want & 2U);
             want_mlp_iu4a4 = (want & 4U) && (peer_want & 4U);
+            local_peaks_ = (want & 16U) && (peer_want & 16U);
             ar_chunks_ = static_cast<unsigned>(envcfg::number<int>("STRIX_TP2_AR_CHUNKS", int8_wire_ ? 3 : 4, 1, 5));
 #endif
         }
@@ -1647,6 +1657,7 @@ public:
         prefill_tile_=first.prefill_tile_;
         aligned_body_=first.aligned_body_;
         int8_wire_=first.int8_wire_;
+        local_peaks_=first.local_peaks_;
         ar_chunks_=first.ar_chunks_;
 #endif
         tensor_=first.tensor_;
@@ -2002,6 +2013,8 @@ public:
 #if defined(__HIPCC__)
         if (!mlp_images_.empty())
             stats.engine_extra.emplace_back("mlp_prefill_gate_up",std::string("\"")+a4::kIdentity+"\"");
+        if (local_peaks_)
+            stats.engine_extra.emplace_back("tp2_local_peaks","1");
 #endif
         if (wmma_) stats.engine_extra.emplace_back("fractional_wmma_v2","1");
 #if defined(__HIPCC__)
@@ -2112,6 +2125,8 @@ public:
 #endif
         const bool distributed = split && peer_;
         const float* remote = nullptr;
+        const float* peak_local = precomputed_peaks;
+        const float* peak_remote = nullptr;
         float* partial = dst;
 #if defined(__HIPCC__)
         const unsigned parts = split && !peer_ ? 2 : 1;
@@ -2123,26 +2138,29 @@ public:
         const bool fused_frag = use_wmma && !assistant_matrix && count >= 16 && (count % 16) == 0;
         const bool use_col_overlap = distributed && !assistant_matrix && !nv && use_wmma && compact_wire &&
             mapped_->has_direct() && !mapped_->is_recording() && col_chunks && col_chunks->count >= 2U;
+        const unsigned first_wire = use_col_overlap
+            ? (int8_wire ? dist::int8_g256_floats(count * (col_chunks->vec_end[0] - col_chunks->vec_off[0]) * 4U)
+                         : (count * (col_chunks->vec_end[0] - col_chunks->vec_off[0]) * 2U))
+            : wire_floats;
+        const unsigned effective_next_hint = (local_peaks_ && !assistant_matrix && next_exchange_hint)
+            ? first_wire : next_exchange_hint;
         if (distributed) {
             if (!assistant_matrix) {
-                if (!precomputed_peaks)
-                    dist::row_peak<<<count, 256, 0, stream>>>(src, width, mapped_->local());
-                const unsigned first_wire = use_col_overlap
-                    ? (int8_wire ? dist::int8_g256_floats(count * (col_chunks->vec_end[0] - col_chunks->vec_off[0]) * 4U)
-                                 : (count * (col_chunks->vec_end[0] - col_chunks->vec_off[0]) * 2U))
-                    : wire_floats;
-                mapped_->submit(stream, count, first_wire);
+                const auto peaks = mapped_->prepare_row_peaks(
+                    stream, src, width, count, precomputed_peaks, !local_peaks_, first_wire);
+                peak_local = peaks.local;
+                peak_remote = peaks.remote;
             }
             remote = mapped_->remote();
             if (!compact_wire) partial = mapped_->local();
         }
 #else
         constexpr bool fused_frag = false;
-        (void)precomputed_peaks; (void)defer_sum; (void)col_chunks; (void)next_exchange_hint; (void)allow_wire_compress;
+        (void)precomputed_peaks; (void)peak_local; (void)defer_sum; (void)col_chunks; (void)next_exchange_hint; (void)allow_wire_compress;
 #endif
         if (!assistant_matrix && (!nv || global > 0) && !fused_frag) {
             unsigned group = nv ? 16 : width;
-            if (!reuse) op::quantize<<<count*width/group, nv ? 16 : 256, 0, stream>>>(src, scratch_in, group, global, nullptr, nullptr, remote);
+            if (!reuse) op::quantize<<<count*width/group, nv ? 16 : 256, 0, stream>>>(src, scratch_in, group, global, nullptr, nullptr, peak_remote);
             src = scratch_in;
         }
         const auto* codes_ptr = matrix.tensor(name + (nv ? ".weight" : ".weight_packed")).data();
@@ -2188,7 +2206,7 @@ public:
                     if (fused_frag) {
                         weight::launch_quantized_fractional_fragments(
                             src, w.fragments.data(), scratch_in,
-                            mapped_->local(), remote, width, count, stream);
+                            peak_local, peak_remote, width, count, stream);
                     } else {
                         weight::launch_fractional_fragments(src, w.fragments.data(), width, count, stream);
                     }
@@ -2203,7 +2221,7 @@ public:
                     float* c_dst = dst + std::size_t{count} * c_col_off;
                     const unsigned c_wire_off = col_chunks->floats_off[c];
                     const unsigned c_wire = int8_wire ? dist::int8_g256_floats(count * c_n) : (count * c_n / 2U);
-                    unsigned c_next = next_exchange_hint;
+                    unsigned c_next = effective_next_hint;
                     if (c + 1U < n_chunks) {
                         const unsigned next_n = (col_chunks->vec_end[c + 1U] - col_chunks->vec_off[c + 1U]) * 4U;
                         c_next = int8_wire ? dist::int8_g256_floats(count * next_n) : (count * next_n / 2U);
@@ -2231,8 +2249,7 @@ public:
                     if (fused_frag) {
                         weight::launch_quantized_fractional_fragments(
                             src, w.fragments.data(), scratch_in,
-                            distributed ? mapped_->local() : precomputed_peaks,
-                            remote, width, count, stream);
+                            peak_local, peak_remote, width, count, stream);
                     } else {
                         weight::launch_fractional_fragments(src, w.fragments.data(), width, count, stream);
                     }
@@ -2253,16 +2270,16 @@ public:
             if (int8_wire) {
                 const unsigned groups = (count * n) / 256U;
                 dist::pack_int8_g256<<<groups, 64, 0, stream>>>(dst, mapped_->local(), groups);
-                mapped_->submit(stream, wire_floats, next_exchange_hint);
+                mapped_->submit(stream, wire_floats, effective_next_hint);
                 if (!defer_sum)
                     dist::sum_mapped_int8_g256<<<groups, 64, 0, stream>>>(mapped_->local(), remote, dst, groups);
             } else if (compact_wire) {
                 dist::pack_bf16<<<(count * n / 2U) / 256U, 256, 0, stream>>>(dst, mapped_->local());
-                mapped_->submit(stream, count * n / 2U, next_exchange_hint);
+                mapped_->submit(stream, count * n / 2U, effective_next_hint);
                 if (!defer_sum)
                     dist::sum_mapped_bf16<<<(count * n / 2U) / 256U, 256, 0, stream>>>(mapped_->local(), remote, dst);
             } else {
-                mapped_->submit(stream, count * n, next_exchange_hint);
+                mapped_->submit(stream, count * n, effective_next_hint);
                 dist::sum_mapped<<<count * n / 256U, 256, 0, stream>>>(partial, remote, dst);
             }
         }
@@ -2555,7 +2572,7 @@ public:
             }
 #if defined(__HIPCC__)
             if (fuse_norms) {
-                float* peak_dst = peer_ ? mapped_->local() : scratch_in;
+                float* peak_dst = (peer_ && !local_peaks_) ? mapped_->local() : scratch_in;
                 op::swiglu_peak<<<total_rows, 256, 0, stream>>>(w.gate.data(), w.up.data(), peak_dst, ff);
                 linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), ff, hidden, total_rows, true, false, false, 0,
                                peak_dst, fuse_int8_norm || fuse_bf16_norm, col_ptr, (l + 1U < 52U) ? total_rows : 0U, allow_wire);
@@ -2861,7 +2878,8 @@ public:
         constexpr std::size_t kMaxBatchGraphs = 64U;
 #if defined(__HIPCC__)
         if (direct_ && (!peer_ || shard_head) && (w.direct_batch_step_graphs.contains(total_rows) || w.direct_batch_step_graphs.size() < kMaxBatchGraphs)) {
-            const unsigned messages = 52U * 4U + (shard_head ? 1U : 0U) + (packed_draft_ && sharded_draft_ ? 1U : 0U);
+            const unsigned messages = 52U * 2U * dist::MappedReduction::projection_exchanges(!local_peaks_)
+                                    + (shard_head ? 1U : 0U) + (packed_draft_ && sharded_draft_ ? 1U : 0U);
             launched = mapped_->launch(w.direct_batch_step_graphs[total_rows], stream, messages, step_batch);
         } else
 #endif

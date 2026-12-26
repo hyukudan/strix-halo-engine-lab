@@ -2,6 +2,7 @@
 #include "strix/dist/transport.hpp"
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/dist/int8_g256_wire_hip.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/pair/lockstep.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
@@ -9,6 +10,15 @@
 #include <map>
 
 namespace strix::dist {
+// Opt-in per-shard (local-peak) dynamic A8 activation quantization for TP2
+// row-parallel projections. Eliminates the per-projection row-peak USB4
+// round-trip by quantizing each rank's input shard with its own exact local row
+// maximum (step <= global A8 step, zero clipping, identical symmetric partial
+// sums across ranks). Default off; callers negotiate rank agreement first.
+inline bool tp2_local_peaks_enabled() {
+    return envcfg::flag("STRIX_TP2_LOCAL_PEAKS", false, EnvFlagMatch::exact);
+}
+
 // The GPU writes its partial directly to the network frame and reads the
 // peer frame in the next kernel. A stream host node handles transport only.
 // One serial stream owns both frames. Host nodes never invoke HIP APIs.
@@ -152,6 +162,18 @@ public:
         order_.accept(in);
     }
     MappedReduction(const MappedReduction&)=delete;
+    using Stream = decltype(comm_stream_);
+    struct RowPeaks {
+        const float* local = nullptr;
+        const float* remote = nullptr;
+    };
+    // Exchanges per row-parallel dynamic-A8 projection (1 payload + optional 1 peak).
+    static constexpr unsigned projection_exchanges(bool exchange_peaks) noexcept {
+        return exchange_peaks ? 2U : 1U;
+    }
+    RowPeaks prepare_row_peaks(Stream stream, const float* src, unsigned width,
+                               unsigned count, const float* precomputed_peaks,
+                               bool exchange_peaks, unsigned next_wire_hint = 0);
     float* local() const { return direct_?local_.data():reinterpret_cast<float*>(tx_.gpu+1); }
     float* remote() const { return direct_?remote_.data():reinterpret_cast<float*>(rx_.gpu+1); }
     void submit_slice(hipStream_t stream, unsigned offset, unsigned count, unsigned next_hint = 0) {
@@ -700,5 +722,27 @@ __global__ void row_peak(const float* x, unsigned width, float* peaks) {
     if (!t) peaks[blockIdx.x]=vals[0];
     // Replay frames use whole cache lines. Clear unused words before DMA.
     if (!blockIdx.x && t>=gridDim.x && t<16) peaks[t]=0;
+}
+
+inline MappedReduction::RowPeaks MappedReduction::prepare_row_peaks(
+    Stream stream, const float* src, unsigned width, unsigned count,
+    const float* precomputed_peaks, bool exchange_peaks, unsigned next_wire_hint) {
+    if (!exchange_peaks) return {precomputed_peaks, nullptr};
+    if (!precomputed_peaks) {
+        row_peak<<<count, 256, 0, stream>>>(src, width, local());
+    } else if (precomputed_peaks != local()) {
+        device::native::check(
+            hipMemcpyAsync(local(), precomputed_peaks, std::size_t{count} * sizeof(float),
+                           hipMemcpyDeviceToDevice, stream),
+            "stage row peaks");
+        // Replay frames use whole cache lines. Clear unused words before DMA.
+        if (count < 16U && capacity_ >= 16U) {
+            device::native::check(
+                hipMemsetAsync(local() + count, 0, std::size_t{16U - count} * sizeof(float), stream),
+                "clear row peak tail");
+        }
+    }
+    submit(stream, count, next_wire_hint);
+    return {local(), remote()};
 }
 } // namespace strix::dist
