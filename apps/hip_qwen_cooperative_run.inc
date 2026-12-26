@@ -7,7 +7,7 @@
         if (model.hidden_size != width || model.vocab_size != vocab || model.hidden_layers != dims::layers ||
             !options.prefetch_q8_lm_head || !options.wave8_q8_lm_head || !output_dispatcher ||
             catalog_config.activation != strix::HipActivationStorage::bf16 || lm_io.reads.size() != 1U ||
-            graph || integer_bundle || dflash_binding || dflash_speculation || options.turbo.active())
+            graph || integer_bundle || dflash_binding || dflash_speculation)
             throw std::invalid_argument("cooperative Qwen4 needs the eager BF16 / wave8 Q8_0 target head");
         if (options.tokens.size() > options.context_tokens ||
             options.generate_tokens - 1U > options.context_tokens - options.tokens.size())
@@ -17,6 +17,7 @@
         if (tensor == manifest.tensors.end() || tensor->ggml_type != 8U || tensor->dimensions.size() < 2 ||
             tensor->dimensions[0] != width || tensor->dimensions[1] != vocab)
             throw std::invalid_argument("cooperative Qwen4 requires native Q8_0 head rows");
+        // Trunk conversions are independent. Check the effective head for registered copies below.
         const auto* binding = strix::find_runtime_tensor_binding(model_residency.binding(),
             static_cast<std::uint32_t>(tensor - manifest.tensors.begin()));
         if (!binding || !binding->address || !strix::runtime_tensor_gpu_visible(binding->storage) ||

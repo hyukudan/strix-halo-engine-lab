@@ -19,10 +19,12 @@ inline WireMode wire_mode(std::string_view text) {
     if (text == "exact_slots") return WireMode::exact_slots;
     if (text == "fast_fp32_reduce") return WireMode::fast_fp32_reduce;
     if (text == "fast_bf16_reduce") return WireMode::fast_bf16_reduce;
-    throw std::invalid_argument("expected exact_slots, fast_fp32_reduce or fast_bf16_reduce");
+    if (text == "int8_g256") return WireMode::int8_g256;
+    throw std::invalid_argument("expected exact_slots, fast_fp32_reduce, fast_bf16_reduce or int8_g256");
 }
 inline std::string_view wire_name(WireMode mode) {
     switch (mode) {
+    case WireMode::int8_g256: return "int8_g256";
     case WireMode::exact_slots: return "exact_slots";
     case WireMode::fast_fp32_reduce: return "fast_fp32_reduce";
     case WireMode::fast_bf16_reduce: return "fast_bf16_reduce";

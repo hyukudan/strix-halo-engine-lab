@@ -26,7 +26,7 @@ constexpr HeadPartition split_heads(unsigned heads, unsigned rank) {
 // reductions. The column schedule instead joins input heads in place
 // and exchanges complete, independently rounded BF16 output columns.
 struct OutputProjection {
-    static constexpr unsigned limit = 8U;
+    static constexpr unsigned limit = coop::max_rows;
     const void* weights;
     unsigned rows, groups, width, outputs;
     float* input[limit]{};
@@ -79,7 +79,7 @@ public:
 // [rows, 2 * local_columns] at its final address. Columns are storage
 // units (32-bit words, or two packed BF16 values). Order is rank 0, rank 1.
 struct ColumnGroup {
-    static constexpr unsigned limit = 8;
+    static constexpr unsigned limit = coop::max_rows;
     struct Segment {
         void* output;
         unsigned begin, columns;

@@ -4914,6 +4914,13 @@ template <bool Wide, template <class> class Addr>
 void exact_rows_plan(std::uint32_t list_rows, Addr<const std::uint32_t> routes, Addr<const float> weights, std::uint32_t K,
     std::uint32_t E, std::uint32_t summary_rows, std::uint32_t active, std::uintptr_t arena,
     const q51_known_rows::ExactUnionLayout& layout, hipStream_t stream, const char* clear_what, const char* summary_what) {
+    // Packed lockstep rows use direct addresses even beyond eight rows.
+    // The last histogram bucket must include all larger expert populations.
+    if constexpr (!Wide) {
+        if (list_rows > 8U)
+            return exact_rows_plan<true>(list_rows, routes, weights, K, E, summary_rows, active, arena,
+                                         layout, stream, clear_what, summary_what);
+    }
     const auto at = [&](std::uint64_t offset) { return reinterpret_cast<std::uint32_t*>(arena + offset); };
     auto* status = at(layout.status);
     auto* counts = at(layout.counts);
@@ -5345,7 +5352,7 @@ void stored_rot_lut_window_rows(std::span<const ExecutionDispatchContext> rows, 
 
 void dist::lockstep::enqueue_packed_experts(const PackedExpertRows& rows) {
     if (!rows.width || rows.width % 256U || !rows.intermediate || rows.intermediate % 32U ||
-        !rows.rows || rows.rows > 8U || !rows.gate || !rows.up || !rows.down || !rows.input ||
+        !rows.rows || rows.rows > dist::coop::max_rows || !rows.gate || !rows.up || !rows.down || !rows.input ||
         !rows.routes || !rows.weights || !rows.output || !rows.slots || !rows.accumulation || !rows.plan ||
         (!hip_deferred_moe_status() && (!hip_graph_status() || !ExecutionScope::current())) ||
         (rows.upstream && !ExecutionScope::current()))

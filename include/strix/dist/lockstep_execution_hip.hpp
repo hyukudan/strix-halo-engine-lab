@@ -2,6 +2,7 @@
 #include "strix/dist/lockstep_ep.hpp"
 #include "strix/dist/lockstep_head_tp.hpp"
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <functional>
 #include <span>
 #include <stdexcept>
@@ -18,7 +19,8 @@ struct RoutedWork {
     static constexpr std::size_t plan_bytes(unsigned experts) noexcept {
         // Exact touched list, or a narrow local CSR for quantized rows.
         const auto bytes = 256U + sizeof(unsigned) * experts;
-        return bytes < 1024U ? 1024U : bytes;
+        constexpr auto csr = (33U + 4U * (coop::max_rows * 10U / 2U)) * sizeof(unsigned);
+        return std::max(bytes, csr);
     }
     unsigned rank = 0, width = 0, top_k = 0, experts = 0, max_rows = 0;
     WireMode mode{};
@@ -27,7 +29,7 @@ struct RoutedWork {
     unsigned* owner = nullptr;
     float* slots = nullptr;
     void *tx = nullptr, *rx = nullptr;
-    std::function<void(std::size_t)> exchange;
+    std::function<void(std::size_t, unsigned)> exchange;
     bool balance_tiles = false;
 };
 

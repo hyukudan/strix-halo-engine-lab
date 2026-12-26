@@ -787,7 +787,7 @@ int main(int argc, char** argv) try {
         throw std::invalid_argument("usage: --checkpoint FILE --prompt-ids @FILE [--generate 32] [--prefill-chunk N] [--tail N] "
                                     "[--positions N] [--repeat 2] [--placement auto|pair|single] [--cut K] "
                                     "[--packed-decode] [--pair-graph|--no-pair-graph] [--lockstep-pulse-us N] [--dflash DIR [--ordered-draft]] [--lockstep-ep2 [--lockstep-head] [--lockstep-rounded-slots|--no-lockstep-rounded-slots] [--lockstep-balance] [--lockstep-row-cuts] [--attention-tp off|q|qkv|heads|sum [--attention-output] [--attention-rounded]] [--parallel-draft|--no-parallel-draft] [--lockstep-draft-tp off|ffn|all] "
-                                    "[--lockstep-wire exact_slots|fast_fp32_reduce|fast_bf16_reduce]] "
+                                    "[--lockstep-wire exact_slots|fast_fp32_reduce|fast_bf16_reduce|int8_g256]] "
                                     "[--topology FILE --node ID | --rank R] [--transport usb4auto|usb4gpu|tcp] [--peer HOST] [--coop-head|--coop-ep2-slots [--coop-wire exact_slots|fast_bf16_reduce|int8_g256|auto]] | --self-cut K1[,K2..]");
     if (a.row_cuts && (!a.lockstep || a.lockstep_wire.empty() || a.lockstep_wire == "exact_slots"))
         throw std::invalid_argument("--lockstep-row-cuts requires a reduced lockstep wire");
