@@ -159,6 +159,7 @@ struct HipMtpOut {
 
 class HipEngine {
 public:
+    static constexpr bool stream_ordered_commit = true;
     using Rows = HipRowsOut;   // shared MtpChain binding (strix/spec/mtp_chain.hpp)
     using MtpOut = HipMtpOut;
     using LogitRows = qwen35::LogitRows;

@@ -30,6 +30,19 @@ struct Rng {
 
 // Every reported match is real: the suffix of length `length` ends at source_end, continuation = the stream after it.
 void index_tests() {
+    // Every indexed length can hit with the suffix entirely in hypothetical tokens.
+    for (unsigned length : {1U, 2U, 3U, 4U, 6U, 8U, 12U, 16U}) {
+        auto index = lk::make_ngram_index({64, 64});
+        std::vector<std::uint32_t> suffix;
+        for (unsigned i = 0; i < length; ++i) {
+            suffix.push_back(i);
+            index->append(i);
+        }
+        index->append(99);
+        const auto match = index->longest(suffix, length, 1);
+        SP_CHECK(match.length == length && match.source_end == length - 1 && match.available == 1 &&
+                 match.next[0] == 99, "missing prefix length %u", length);
+    }
     Rng r{11};
     std::uint64_t hits = 0;
     for (const std::uint32_t vocab : {3U, 7U, 40U}) {

@@ -84,6 +84,9 @@ void test_invalidation() {
     require(binding.select(base, 0) == GraphAction::capture, "first use must capture");
     binding.remember(base, 0, true);
     require(binding.select(base, 0) == GraphAction::replay, "same program must replay");
+    base.key.rows = 2;
+    require(!binding.matches(base, 0), "same address must not hide a changed program key");
+    base.key.rows = 1;
     require(binding.select(base, 1) == GraphAction::replay, "stable bindings survive layout change");
     binding.remember(base, 1, true);
 

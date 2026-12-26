@@ -28,8 +28,13 @@ inline void validate_capture_grid(const Grid& observed, const BoundLaunch& launc
         throw std::runtime_error("captured CUDA geometry differs from bound grid: " + launch.identity);
 }
 
+inline bool supports_step_width(const ProgramKey& key) {
+    return key.phase == Phase::verify ? session::is_verify_replay_width(key.rows)
+                                      : session::is_step_replay_width(key.rows);
+}
+
 inline void validate_step_width(const ProgramKey& key) {
-    if ((key.phase == Phase::decode || key.phase == Phase::verify) && !session::is_step_replay_width(key.rows))
+    if ((key.phase == Phase::decode || key.phase == Phase::verify) && !supports_step_width(key))
         throw std::invalid_argument("unsupported CUDA step width R=" + std::to_string(key.rows));
 }
 
@@ -45,7 +50,7 @@ inline void validate_step_feed(std::uint32_t valid, std::uint32_t feed, std::uin
 // Validate the block that the executor uploads to its stable device address.
 // The width includes masked rows, even when only a subset of slots is active.
 inline void validate_x3_input(const Program& program, const StepBlock& input, std::uint32_t steps) {
-    if (input.h.rows != program.key.rows || !session::is_step_replay_width(input.h.rows))
+    if (input.h.rows != program.key.rows || !supports_step_width(program.key))
         throw std::invalid_argument("invalid CUDA X3 step header");
     validate_graph_rows(input);
     validate_step_feed(input.h.valid_mask, input.h.feed_mask, steps);
@@ -149,8 +154,8 @@ public:
     [[nodiscard]] GraphAction select(const Program& program, std::uint64_t epoch,
                                      const CudaProgramBinding& binding = empty_binding) const {
         if (!program.capturable || program.key.tap) return GraphAction::eager;
-        if (!source_ || program.key != key_) return GraphAction::capture;
         if (matches(program, epoch, binding)) return ready_ ? GraphAction::replay : GraphAction::eager;
+        if (!source_ || program.key != key_) return GraphAction::capture;
         if (binding != binding_ || !same_plan(program, epoch)) return GraphAction::capture;
         if (ready_) return program.args == args_ ? GraphAction::replay : GraphAction::rebind;
         return epoch != epoch_ || program.args != args_ ? GraphAction::capture : GraphAction::eager;
@@ -176,7 +181,10 @@ public:
 
     [[nodiscard]] bool matches(const Program& program, std::uint64_t epoch,
                                const CudaProgramBinding& binding = empty_binding) const noexcept {
-        return &program == source_ && &binding == binding_source_ && program.identity == identity_ && epoch == epoch_;
+        // The fast path assumes immutable launch and binding storage within an epoch.
+        // Equal recipes at other addresses still need the captured argument checks.
+        return &program == source_ && &binding == binding_source_ && program.identity == identity_ &&
+               epoch == epoch_ && program.key == key_;
     }
 
 private:

@@ -736,6 +736,12 @@ void check_block_lookup_fallback_availability() {
     for (std::uint32_t r = 1; r <= o.max_rows; ++r) o.verify_ms.push_back(50.0 + 10.0 * (r - 1U));
     const auto block = hb::rows::block_arm(chain, strix::spec::hy4_dfly2_v41(), hb::rows::block_options(o),
         [](std::uint64_t pos, std::uint32_t width) { return pos < 100U && width >= 1U; }, false);
+    CHECK(block.probe_min_tokens == 0.0);
+    for (bool pair : {false, true}) {
+        const auto probe = hb::rows::block_arm(chain, strix::spec::hy4_dfly2_v41(), hb::rows::block_options(o),
+                                               block.available, true, pair);
+        CHECK(probe.probe_min_tokens == 1.5);
+    }
     CHECK(block.available(10U, 2U));
     CHECK(!block.available(150U, 2U));
 
