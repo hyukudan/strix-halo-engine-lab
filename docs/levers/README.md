@@ -2780,6 +2780,7 @@ Removal candidates, not proven dead.
 | `STRIX_TOOL_DRAFT_SINGLE_PRIOR` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_TOPOLOGY` | text | site | unclassified | `docs/engine/topology.es.md` |
 | `STRIX_TP2_AR_CHUNKS` | number | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_TP2_DECODE_COMPACT_WIRE` | text | site | unclassified | `docs/toggles.md` |
 | `STRIX_TP2_WIRE_INT8` | flag | off | unclassified | `docs/models/minimax-m3.1/README.md` |
 | `STRIX_TP_CHANNEL` | flag | on | unclassified | `docs/optimizations.md` |
 | `STRIX_TP_F16_GATHER` | flag | on | unclassified | `docs/optimizations.json` |
