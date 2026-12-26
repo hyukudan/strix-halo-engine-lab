@@ -2,6 +2,7 @@
 // Compiled with --fmad=false --prec-div=true --prec-sqrt=true --ftz=false for 0 ULP host-oracle parity.
 
 #include "hc_collapse_rms.cuh"
+#include "hc_sinkhorn.cuh"
 
 #include "dense/a8_helpers.cuh"
 #include "ops/norm/row_reduction.hpp"
@@ -91,12 +92,7 @@ __global__ __launch_bounds__(kRmsLanes) void hc_mix_collapse_rms_kernel(
     float mix_norm_eps, const float* __restrict__ gain, float rms_eps,
     float* __restrict__ mixes, float* __restrict__ output, float* __restrict__ collapsed_out,
     std::int8_t* __restrict__ a8_codes, float* __restrict__ a8_deltas, std::int32_t* __restrict__ a8_sums) {
-    constexpr unsigned post_rows = HasPost ? Streams : 0U;
-    constexpr unsigned comb_rows = (HasPost && HasComb) ? (Streams * Streams) : 0U;
-    constexpr unsigned mix_rows = Streams + post_rows + comb_rows;
-    constexpr unsigned mix_waves = mix_rows + 1U;
-    static_assert(Streams == 4U && mix_waves <= kWave);
-
+    static_assert(Streams == 4U);
     extern __shared__ float collapsed[];
     __shared__ float sums[kRmsLanes];
     __shared__ float s_pre[Streams];
@@ -106,58 +102,9 @@ __global__ __launch_bounds__(kRmsLanes) void hc_mix_collapse_rms_kernel(
 
     // Stage 1: Warp 0 finalizes mix row (ascending chunk sums + sigmoid + optional Sinkhorn).
     if (threadIdx.x < kWave) {
-        const unsigned t = threadIdx.x;
-        float d = 0.0F;
-        if (t < mix_waves) {
-            const float* p = partial + (static_cast<std::size_t>(row) * mix_waves + t) * chunks;
-            for (unsigned c = 0; c < chunks; ++c) d = d + p[c];
-        }
-        const float mean_square =
-            __shfl_sync(0xFFFFFFFFU, d, static_cast<int>(mix_rows), static_cast<int>(kWave)) / static_cast<float>(flat);
-        const float rr = ::strix::hc::mix_rms_inverse(mean_square, mix_norm_eps, MixEps);
-        float* o = mixes + static_cast<std::size_t>(row) * mix_rows;
-        if (t < Streams) {
-            const float pv = ::strix::numeric::declared_sigmoid((d * rr) * scale[0] + base[t]) + pre_eps;
-            o[t] = pv;
-            s_pre[t] = pv;
-        } else if constexpr (HasPost) {
-            if (t < 2U * Streams) {
-                const float sig = ::strix::numeric::declared_sigmoid((d * rr) * scale[1] + base[t]);
-                const float pv = post_mag * sig;
-                o[t] = (post_eps != 0.0F) ? (pv + post_eps) : pv;
-            }
-        }
-        if constexpr (HasPost && HasComb) {
-            const unsigned e = t & 15U;
-            const unsigned j = e / Streams;
-            const unsigned k = e % Streams;
-            float v = (__shfl_sync(0xFFFFFFFFU, d, static_cast<int>(2U * Streams + e), static_cast<int>(kWave)) * rr) *
-                          scale[2] +
-                      base[2U * Streams + e];
-            auto at = [&](float x, unsigned jj, unsigned kk) {
-                return __shfl_sync(0xFFFFFFFFU, x, static_cast<int>(jj * Streams + kk), static_cast<int>(kWave));
-            };
-            float mx = at(v, j, 0U);
-            for (unsigned kk = 1U; kk < Streams; ++kk) {
-                const float y = at(v, j, kk);
-                mx = y > mx ? y : mx;
-            }
-            v = ::strix::numeric::declared_exp(v - mx);
-            float sum = 0.0F;
-            for (unsigned kk = 0U; kk < Streams; ++kk) sum = sum + at(v, j, kk);
-            v = v / sum + comb_eps;
-            for (unsigned it = 0U; it < sinkhorn_iters; ++it) {
-                if (it != 0U) {
-                    float rs = 0.0F;
-                    for (unsigned kk = 0U; kk < Streams; ++kk) rs = rs + at(v, j, kk);
-                    v = v / (rs + comb_eps);
-                }
-                float cs = 0.0F;
-                for (unsigned jj = 0U; jj < Streams; ++jj) cs = cs + at(v, jj, k);
-                v = v / (cs + comb_eps);
-            }
-            if (t < 16U) o[2U * Streams + t] = v;
-        }
+        finish_mix4<HasPost, HasComb, MixEps>(
+            row, partial, chunks, flat, base, scale, sinkhorn_iters,
+            pre_eps, post_eps, comb_eps, post_mag, mix_norm_eps, mixes, s_pre);
     }
     __syncthreads();
 
