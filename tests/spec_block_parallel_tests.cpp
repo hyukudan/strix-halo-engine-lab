@@ -226,29 +226,30 @@ void prefix_tests() {  // hybrid extension: copy tokens fill the leading rows, t
     pbd.bind_row_prior_curve(curve, {.half_life = 1.0, .explore_every = 0U});
     pbd.price_verify(prices.arbiter(), 0, {100.0, 1.0, 0.4});
     pbd.draft(pre, 3, out);
-    BP_CHECK(out.empty(), "prefix survival discounts reward, not verify cost");
+    BP_CHECK(out.size() == 3U, "paid hybrid extension must not discount prefix survival again");
     pbd.price_verify(prices.arbiter(), 0, {100.0, 2.0, 1.0});
     pbd.draft(pre, 3, out);
-    BP_CHECK(out.empty(), "high run rate trims even after an expensive draft");
+    BP_CHECK(out.size() == 3U, "high run rate must not collapse a paid hybrid extension");
     for (const unsigned keep : {0U, 1U}) {
         Forward boundary_forward(w, c, 1.0);
         sp::ParallelBlockDrafter boundary(c, boundary_forward);
         boundary.start(w.response[0], w.prompt.size());
-        const std::array cliff{1.0, 2.0, 3.0, keep ? 3.1 : 5.0, 7.0, 9.0};
+        const std::array cliff{1.0, keep ? 1.75 : 3.0, 5.0, 7.0};
         boundary.bind_row_prior_curve(cliff, {.explore_every = 0U});
-        boundary.price_verify(prices.arbiter(), 0, {100.0, 1.0, 1.0});
-        boundary.draft(pre, 3, out);
-        BP_CHECK(out.size() == keep, "unexpected boundary trim");
-        boundary.accept(std::span(w.response).subspan(1, 2 + keep + 1));
+        // Slot zero can beat serial at a 0.75 ms increment, but cannot beat the running rate.
+        boundary.price_verify(prices.arbiter(), 0, {100.0, 2.0, 1.0});
+        boundary.draft({}, 3, out);
+        BP_CHECK(out.size() == keep, "paid pure block must retain slot zero exactly when it beats serial");
+        boundary.accept(std::span(w.response).subspan(1, keep + 1));
         const double hits = keep + 1.0;
-        BP_CHECK(std::fabs(boundary.row_prior(1.0f, 2U + keep) - (hits + 2.0 * 0.96875) / (hits + 2.0)) < 1e-12,
+        BP_CHECK(std::fabs(boundary.row_prior(1.0f, keep) - (hits + 2.0 * 0.984375) / (hits + 2.0)) < 1e-12,
                  "score the first discarded proposal after a matching prefix");
     }
     pbd.price_verify(prices.arbiter(), 0, {100.0, 1.0, 1.0});
     pbd.draft(pre, 3, out);
-    BP_CHECK(out.size() == 3U, "hybrid charges only incremental verify rows");
+    BP_CHECK(out.size() == 3U, "hybrid retains the planned rows");
     pbd.accept(std::span(w.response).subspan(1, 5));
-    BP_CHECK(std::fabs(pbd.row_prior(1.0f) - (3.0 + 2.0 * 0.96875) / 5.0) < 1e-12,
+    BP_CHECK(std::fabs(pbd.row_prior(1.0f) - (3.0 + 2.0 * 0.984375) / 5.0) < 1e-12,
              "only model rows label the bin, all with equal weight");
     sp::ParallelBlockDrafter strict(sp::hy4_dfly2(), f);
     bool threw = false;
@@ -656,6 +657,28 @@ void bundled_markov_verify() {
 void cost_tests() {
     const auto cfg = sp::parallel_block_config(sp::hy4_dfly2(), 2.5);
     BP_CHECK(cfg.chain_max_k == 5 && cfg.chain_seed_flush_ms == 2.5 && cfg.chain_seed_step_ms == 0.0 && !cfg.hybrid, "config");
+    auto online = cfg;
+    online.fixed_costs = false;
+    online.arbiter.regime_acceptance = false;
+    online.learn_chain_costs = true;
+    sp::BlockDrafter learning(online, nullptr);
+    const auto observe = [&](std::uint32_t depth, double ms) {
+        sp::BlockDrafter::Plan plan;
+        plan.chain_depth = depth;
+        plan.chain_ids.assign(depth, 1U);
+        plan.chain_wall_ms = ms;
+        (void)learning.complete(std::move(plan), {});
+    };
+    observe(1U, 100.0);
+    BP_CHECK(learning.chain_cost_ms(1U) == 2.5, "cold parallel pass preserves seed");
+    observe(1U, 3.0);
+    observe(2U, 200.0);
+    BP_CHECK(learning.chain_cost_ms(2U) == 3.0 && learning.chain_cost_ms(3U) == 3.0,
+             "first visit at another depth must not change cost or slope");
+    observe(2U, 4.0);
+    BP_CHECK(learning.chain_cost_ms(2U) == 4.0 && learning.chain_cost_ms(3U) == 5.0,
+             "warm parallel passes update cost and slope");
+
     auto fixed = cfg;
     fixed.fixed_costs = true;
     sp::BlockDrafter d(fixed, nullptr);
@@ -1137,9 +1160,12 @@ void replay_tests() {
         BP_CHECK(p0.row_prior(0.3f) < 0.0, "evidence-only bin without labels must not price");
         rc0.prior_weight = 2.0;
         p0.bind_row_prior_curve(curve, rc0);
-        BP_CHECK(std::fabs(p0.row_prior(0.3f) - 0.375) < 1e-12 && std::fabs(p0.row_prior(1.0f) - 0.96875) < 1e-12 &&
-                     std::fabs(p0.row_prior(0.0f) - 0.125) < 1e-12,
+        BP_CHECK(std::fabs(p0.row_prior(0.3f) - 0.3125) < 1e-12 && std::fabs(p0.row_prior(1.0f) - 0.984375) < 1e-12 &&
+                     std::fabs(p0.row_prior(0.0f) - 0.0625) < 1e-12,
                  "midpoint prior must price the bin midpoint before labels");
+        BP_CHECK(p0.row_prior(0.50f) == 0.5625 && p0.row_prior(0.624f) == 0.5625 &&
+                     p0.row_prior(0.625f) == 0.6875 && p0.row_prior(0.749f) == 0.6875,
+                 "default bins split the third quartile at 0.625");
         rc0.prior_weight = -1.0;
         bool threw = false;
         try {

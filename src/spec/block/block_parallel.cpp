@@ -235,27 +235,30 @@ double ParallelBlockDrafter::row_prior(float confidence, std::size_t slot) const
     return (b[0] + 1.0) / (evidence + 2.0);
 }
 
-// Draft cost is sunk. Only surviving prefixes earn extra tokens, but every verify pays for all rows.
-// Compare with keeping the prefix alone. Ties keep the longer block.
+// plan() already priced prefix survival before paying for the hybrid extension.
 std::uint32_t ParallelBlockDrafter::trim(std::uint32_t n, std::uint32_t k) {
-    if (draft::forced_fixed_depth() != 0U) return k;  // forced fixed-K rounds verify every drafted row
+    if (n != 0U) return k;
+    if (k == 0U || draft::forced_fixed_depth() != 0U) return k;
     for (std::uint32_t j = 0; j < k; ++j)
-        if (row_prior(confidence_[j], n + j) < 0.0) return k;
-    const double base = row_verify_ms_(n + 1U);
-    const double rate = trim_price_.tokens_per_ms > 0.0 ? trim_price_.tokens_per_ms
-                                                        : 1.0 / std::max(row_verify_ms_(1U), 1e-9);
+        if (row_prior(confidence_[j], j) < 0.0) return k;
+    const double base = row_verify_ms_(1U);
+    const double serial_rate = 1.0 / std::max(base, 1e-9);
+    const double rate = trim_price_.tokens_per_ms > 0.0 ? trim_price_.tokens_per_ms : serial_rate;
     double best = 0.0;
     WindowExpectation<double> expected;
     std::uint32_t pick = 0;
     for (std::uint32_t kk = 1; kk <= k; ++kk) {
-        expected.extend(row_prior(confidence_[kk - 1U], n + kk - 1U));
+        expected.extend(row_prior(confidence_[kk - 1U], kk - 1U));
         const double score = trim_price_.prefix_survival * (expected.tokens - 1.0) -
-                             rate * (row_verify_ms_(n + kk + 1U) - base);
+                             rate * (row_verify_ms_(kk + 1U) - base);
         if (score >= best) {
             best = score;
             pick = kk;
         }
     }
+    // The draft is sunk. A high running rate alone should not force a serial step.
+    if (pick == 0U && row_prior(confidence_[0], 0U) >= serial_rate * (row_verify_ms_(2U) - base))
+        pick = 1U;
     if (pick == 0U) {
         ++zero_picks_;
         if (row_cfg_.explore_every > 0U && zero_picks_ % row_cfg_.explore_every == 0U) pick = 1U;

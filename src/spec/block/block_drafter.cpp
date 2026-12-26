@@ -133,7 +133,8 @@ void BlockDrafter::learn_chain_ms(std::uint32_t steps, double ms) {
     if (warm) warm_sum_[steps] += ms;
     const bool learn_chain = !config_.fixed_costs ||
         (config_.learn_chain_costs && !config_.frozen_prices && config_.fixed_chain_ms.empty());
-    const bool skip_cold = arbiter_.config().regime_acceptance || (config_.fixed_costs && config_.learn_chain_costs);
+    const bool skip_cold = arbiter_.config().regime_acceptance ||
+                           ((config_.fixed_costs || config_.parallel_chain) && config_.learn_chain_costs);
     if (learn_chain && (warm || !skip_cold)) fold_chain_ms(steps, ms);
 }
 
