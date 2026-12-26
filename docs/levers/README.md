@@ -2258,6 +2258,7 @@ Removal candidates, not proven dead.
 | `STRIX_QRTX_MTP_STASH` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_QRTX_MTP_STEP` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QRTX_MULTISEG` | text | site | unclassified | `docs/models/qwen3.8/rtx-serve.md` |
+| `STRIX_QRTX_NVFP4_DENSE` | flag | off | unclassified | `docs/models/qwen3.8/rtx-serve.md` |
 | `STRIX_QRTX_NVTX` | flag | off | unclassified | `docs/models/qwen3.8/rtx-serve.md` |
 | `STRIX_QRTX_PLE_A8` | text | site | profile | `docs/optimizations.json` |
 | `STRIX_QRTX_PLE_VRAM` | flag | site | unclassified | **UNDOCUMENTED** |

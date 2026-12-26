@@ -93,6 +93,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "strix/startup_markers.hpp"
@@ -1117,8 +1118,29 @@ void Prefill::Impl::upload_model() {
 #endif
 
 #ifdef STRIX_QWEN_CUDA_DENSE_CORE
+struct DenseTileBudget {
+    std::size_t bytes = 0, scratch_bytes = 0;
+    static constexpr std::size_t converter_bytes = 2 * sizeof(float);
+
+    bool add(const gguf::TensorInfo& t) {
+        if (t.dimensions.size() != 2 || (t.ggml_type != 8 && t.ggml_type != 30)) return false;
+        const auto k = t.dimensions[0], n = t.dimensions[1];
+        if (!k || !n || k > UINT32_MAX || n > UINT32_MAX ||
+            !cc::nvfp4_shape_ok(static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(k))) return false;
+        const std::size_t count = std::size_t{n} * k;
+        const bool q8 = t.ggml_type == 8;
+        if (count > UINT32_MAX || t.byte_size != (q8 ? count / 32 * 34 : count * 2))
+            throw std::runtime_error("Invalid NVFP4 dense source: " + t.name);
+        const auto size = cc::nvfp4_bytes(static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(k));
+        if (size > SIZE_MAX - bytes) throw std::overflow_error("NVFP4 dense arena overflow");
+        bytes += size;
+        scratch_bytes = std::max(scratch_bytes, count * 2);
+        return true;
+    }
+};
+
 // Loader experiment only. A8 segments and FP32-input dense tiles are not interchangeable.
-// Plan after incumbent allocations. Read BF16 directly from its part because the resident
+// Read BF16 directly from its part because the resident
 // copy has already been transcoded to Q8_0 for the incumbent path.
 void Prefill::Impl::pack_dense_tiles() {
     struct Source {
@@ -1132,36 +1154,26 @@ void Prefill::Impl::pack_dense_tiles() {
             if (lw[l].p[role]) roles.emplace("blk." + std::to_string(l) + kLayerTensorSuffix[role], lw[l].p[role]);
 
     std::vector<Source> sources;
-    std::size_t bytes = 0, scratch_bytes = 0;
+    DenseTileBudget budget;
     const auto parts = model_parts(cfg.model_gguf);
     for (const auto& part : parts) {
         const auto header = read_gguf_split(part, parts.front());
         for (const auto& t : header.tensors) {
             const auto it = roles.find(t.name);
-            if (it == roles.end() || t.dimensions.size() != 2 || (t.ggml_type != 8 && t.ggml_type != 30)) continue;
-            const auto k = t.dimensions[0], n = t.dimensions[1];
-            if (!k || !n || k > UINT32_MAX || n > UINT32_MAX ||
-                !cc::nvfp4_shape_ok(static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(k))) continue;
-            const std::size_t count = std::size_t{n} * k;
-            const bool q8 = t.ggml_type == 8;
-            if (count > UINT32_MAX || t.byte_size != (q8 ? count / 32 * 34 : count * 2))
-                throw std::runtime_error("Invalid NVFP4 dense source: " + t.name);
-            const auto size = cc::nvfp4_bytes(static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(k));
-            if (size > SIZE_MAX - bytes) throw std::overflow_error("NVFP4 dense arena overflow");
-            bytes += size;
-            scratch_bytes = std::max(scratch_bytes, count * 2);
-            sources.push_back({part, t, q8 ? it->second : nullptr});
+            if (it == roles.end() || !budget.add(t)) continue;
+            sources.push_back({part, t, t.ggml_type == 8 ? it->second : nullptr});
         }
     }
+    const auto [bytes, scratch_bytes] = budget;
     if (!bytes) throw std::runtime_error("Qwen NVFP4 dense: no eligible Q8_0 or BF16 projections");
     std::size_t available = 0, total = 0;
     ck(cudaMemGetInfo(&available, &total), "NVFP4 dense memory");
     // Include the shared converter's two device scalars even when sysmem spill is allowed.
-    for (const std::size_t need : {vram_headroom_bytes(), bytes, scratch_bytes, std::size_t{8}}) {
+    for (const std::size_t need : {vram_headroom_bytes(), bytes, scratch_bytes, DenseTileBudget::converter_bytes}) {
         if (need > available) throw std::runtime_error("Qwen NVFP4 dense: insufficient VRAM headroom");
         available -= need;
     }
-    tiered::require_budget(bytes + scratch_bytes + 8, "NVFP4 dense");
+    tiered::require_budget(bytes + scratch_bytes + DenseTileBudget::converter_bytes, "NVFP4 dense");
     std::unique_ptr<std::uint8_t, FreeOnfly> arena(dev_alloc<std::uint8_t>(bytes, "NVFP4 dense tiles"));
     std::unique_ptr<__nv_bfloat16, FreeOnfly> scratch(dev_alloc<__nv_bfloat16>(scratch_bytes / 2, "NVFP4 dense scratch"));
     std::size_t offset = 0;
@@ -1803,6 +1815,16 @@ static ResidencyPlan plan_residency(const Config& config, const DriverGeometry& 
     m.top_k = geometry.model.top_k;
     m.expert_bytes.assign(geometry.model.layers, 0);
     std::vector<unsigned> expert_kinds(geometry.model.layers, 0);
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+    const bool pack_dense = strix::envcfg::flag("STRIX_QRTX_NVFP4_DENSE", false);
+    DenseTileBudget dense;
+    std::unordered_set<std::string> dense_roles;
+    if (pack_dense) {
+        for (std::uint32_t l = 0; l < geometry.model.layers; ++l)
+            for (const auto role : kDenseRoles)
+                dense_roles.emplace("blk." + std::to_string(l) + kLayerTensorSuffix[role]);
+    }
+#endif
     for (const auto& part : model_parts(config.model_gguf)) {
         const auto info = read_gguf_split(part, model_parts(config.model_gguf).front());
         qx::validate_model_geometry(info, geometry.model);
@@ -1825,6 +1847,9 @@ static ResidencyPlan plan_residency(const Config& config, const DriverGeometry& 
                 }
                 continue;
             }
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+            if (pack_dense && dense_roles.contains(t.name)) dense.add(t);
+#endif
             const Target target = transcode_target(t);
             m.core += target == Target::native ? t.byte_size
                     : target == Target::q8_0 ? transcode::q8_0_bytes(elements_of(t)) : elements_of(t) * 4U;
@@ -1832,6 +1857,13 @@ static ResidencyPlan plan_residency(const Config& config, const DriverGeometry& 
     }
     if (std::any_of(expert_kinds.begin(), expert_kinds.end(), [](unsigned kinds) { return kinds != 7U; }))
         throw std::invalid_argument("residency: missing expert tensor");
+    std::size_t pack_scratch = 0;
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+    if (dense.bytes) {
+        m.core += dense.bytes;
+        pack_scratch = dense.scratch_bytes + DenseTileBudget::converter_bytes;
+    }
+#endif
     const bool mtp = !config.mtp_sidecar_gguf.empty();
     if (mtp) {
         for (const auto& t : gguf::read_file(config.mtp_sidecar_gguf).tensors) m.mtp_head += t.byte_size;
@@ -1857,7 +1889,7 @@ static ResidencyPlan plan_residency(const Config& config, const DriverGeometry& 
     s.positions = config.max_positions;
     const std::uint32_t full_rows = round_up(*std::max_element(config.block_schedule.begin(), config.block_schedule.end()), 16U);
     const auto residual_bytes = config.decode_f32_residual ? std::uint64_t{cohort_plan::window_workspace_rows()} * (2U * geometry.model.expanded() + geometry.model.hidden) * sizeof(float) : 0U;
-    s.scratch = scratch_estimate(full_rows) + residual_bytes;
+    s.scratch = scratch_estimate(full_rows) + residual_bytes + pack_scratch;
     r.block_rows = full_rows;
     s.position_scratch = [full_rows](std::uint32_t positions) {
         return qsa::workspace_bytes(std::min(full_rows, 1024U), positions) +
@@ -1879,7 +1911,7 @@ static ResidencyPlan plan_residency(const Config& config, const DriverGeometry& 
     r.decision = resolve(r.options);
     if (r.decision.mode == strix::residency::Mode::tiered) {
         // the tiered route runs blocks of the exchange's rows: its scratch is smaller, so the pool is re-sized with it
-        s.scratch = scratch_estimate(kTierRows) + residual_bytes;
+        s.scratch = scratch_estimate(kTierRows) + residual_bytes + pack_scratch;
         s.position_scratch = [](std::uint32_t positions) {
             return qsa::workspace_bytes(kTierRows, positions) +
                 std::uint64_t{positions} * qsa::kRotaryPairs * sizeof(qsa::RopeTable);
