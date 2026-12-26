@@ -2,6 +2,7 @@
 #if defined(__HIPCC__)
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "core/iu4a4_dense.hpp"
+#include "core/iu4a4_projections.hpp"
 #include "strix/weight/formats/fractional_wmma.hpp"
 #include "strix/dist/mapped_reduction_hip.hpp"
 #include "strix/pair/int8_g256_wire.hpp"
@@ -44,6 +45,7 @@ namespace {
 namespace gpu = device::native;
 #if defined(__HIPCC__)
 namespace a4 = strix::core::iu4a4_dense;
+namespace ip = strix::core::iu4a4_projections;
 #endif
 
 __global__ void splice_bf16_rows_kernel(float* dst, unsigned width,
@@ -462,33 +464,95 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
     struct MlpImage {
         gpu::Buffer<std::uint8_t> codes;
         gpu::Buffer<float> steps;
-        explicit MlpImage(unsigned ff)
-            : codes(a4::weight_code_bytes(hidden,ff)),
-              steps(a4::weight_step_bytes(hidden,ff)/sizeof(float)) {}
+        ip::Image image{};
+        MlpImage(const ip::Layout& layout, const ip::Seal& seal)
+            : codes(layout.weight_code_bytes()),
+              steps(layout.weight_step_bytes()/sizeof(float)),
+              image{codes.data(),steps.data(),layout,seal} {}
     };
-    // Immutable gate/up pairs in layer order. Engine copies share the load-time pack.
+    struct MlpDownChunk {
+        unsigned col_off = 0U;
+        unsigned cols = 0U;
+        gpu::Buffer<std::uint8_t> codes;
+        gpu::Buffer<float> steps;
+        MlpDownChunk(unsigned off, unsigned n, unsigned ff)
+            : col_off(off), cols(n),
+              codes(a4::weight_code_bytes(ff,n)),
+              steps(a4::weight_step_bytes(ff,n)/sizeof(float)) {}
+    };
+    struct MlpDownImage {
+        std::vector<std::unique_ptr<MlpDownChunk>> chunks;
+    };
+    // Immutable fused gate+up and down_proj images in layer order. Engine copies share the load-time packs.
     std::vector<std::shared_ptr<MlpImage>> mlp_images_;
+    std::vector<std::shared_ptr<MlpDownImage>> mlp_down_images_;
 
     void prepare_mlp_images() {
         const unsigned ff = peer_ ? 9984U : 19968U;
         static_assert(hidden % 256U == 0);
-        if (!a4::supported(hidden,ff)) throw std::invalid_argument("unsupported IU4A4 MLP shape");
+        const std::array<unsigned,2> outs{ff,ff};
+        const ip::Layout layout = ip::make_layout(hidden,outs);
+        if (!layout.admitted() || !a4::FractionalG256Source::shape_supported(hidden,layout.n))
+            throw std::invalid_argument("unsupported IU4A4 MLP shape");
+        const std::size_t expected_codes = a4::weight_code_bytes(hidden,ff);
         for (unsigned l=0; l<52; ++l) {
-            for (const auto* role : {"gate_proj","up_proj"}) {
-                const auto base = std::string(root)+"layers."+std::to_string(l)+".mlp."+role;
+            ip::FractionalG256Segments src{};
+            src.layout = layout;
+            const std::array<const char*,2> roles{"gate_proj","up_proj"};
+            for (unsigned s=0; s<2U; ++s) {
+                const auto base = std::string(root)+"layers."+std::to_string(l)+".mlp."+roles[s];
                 const auto codes = model_.tensor(base+".weight_packed");
                 const auto scales = model_.tensor(base+".weight_scale");
                 const auto offsets = model_.tensor(base+".weight_offset");
-                auto image = std::make_shared<MlpImage>(ff);
-                if (codes.size()!=image->codes.span().size() || scales.size()!=codes.size()/64U ||
+                if (codes.size()!=expected_codes || scales.size()!=codes.size()/64U ||
                     offsets.size()!=scales.size()) throw std::invalid_argument("invalid G256 layout for "+base);
-                const a4::FractionalG256Source source{codes.data(),
-                    reinterpret_cast<const std::uint16_t*>(scales.data()),
-                    reinterpret_cast<const std::uint16_t*>(offsets.data()),hidden};
-                a4::enqueue_requantise_source(source,hidden,ff,image->codes.data(),image->steps.data(),stream_.get());
-                gpu::check(hipGetLastError(),"MLP G256 requantisation");
-                mlp_images_.push_back(std::move(image));
+                src.codes[s] = codes.data();
+                src.scales[s] = reinterpret_cast<const std::uint16_t*>(scales.data());
+                src.offsets[s] = reinterpret_cast<const std::uint16_t*>(offsets.data());
             }
+            auto image = std::make_shared<MlpImage>(layout,ip::seal_of(src,ip::RoundPolicy::none));
+            gpu::check(ip::enqueue_build_image(src,image->codes.data(),image->steps.data(),stream_.get()),
+                       "MLP G256 requantisation");
+            mlp_images_.push_back(std::move(image));
+        }
+        gpu::synchronize(stream_.get());
+    }
+
+    void prepare_mlp_down_images() {
+        const unsigned ff = peer_ ? 9984U : 19968U;
+        const unsigned parts = peer_ ? 1U : 2U;
+        if (!a4::FractionalG256Source::shape_supported(ff,hidden,parts) || !a4::map2_supported(ff))
+            throw std::invalid_argument("unsupported IU4A4 MLP down shape");
+        std::vector<std::pair<unsigned,unsigned>> chunk_ranges;
+        if (peer_ && direct_ && ar_chunks_>=2U && hidden==6656U) {
+            const auto cc = build_col_chunks(128U,ar_chunks_,int8_wire_);
+            chunk_ranges.reserve(cc.count);
+            for (unsigned c=0; c<cc.count; ++c)
+                chunk_ranges.emplace_back(cc.vec_off[c]*4U,(cc.vec_end[c]-cc.vec_off[c])*4U);
+        } else {
+            chunk_ranges.emplace_back(0U,hidden);
+        }
+        const std::size_t expected_codes = a4::weight_code_bytes(ff,hidden);
+        for (unsigned l=0; l<52; ++l) {
+            const auto base = std::string(root)+"layers."+std::to_string(l)+".mlp.down_proj";
+            const auto codes = model_.tensor(base+".weight_packed");
+            const auto scales = model_.tensor(base+".weight_scale");
+            const auto offsets = model_.tensor(base+".weight_offset");
+            if (codes.size()!=expected_codes || scales.size()!=codes.size()/64U ||
+                offsets.size()!=scales.size()) throw std::invalid_argument("invalid G256 layout for "+base);
+            auto image = std::make_shared<MlpDownImage>();
+            image->chunks.reserve(chunk_ranges.size());
+            for (const auto& [col_off,cols] : chunk_ranges) {
+                const auto* c_codes = codes.data()+std::size_t{col_off}*(ff/2U);
+                const auto* c_scales = reinterpret_cast<const std::uint16_t*>(scales.data())+std::size_t{col_off}*(ff/256U);
+                const auto* c_offsets = reinterpret_cast<const std::uint16_t*>(offsets.data())+std::size_t{col_off}*(ff/256U);
+                const a4::FractionalG256Source source{c_codes,c_scales,c_offsets,ff,a4::rot::WeightRule::amax,parts};
+                auto chunk = std::make_unique<MlpDownChunk>(col_off,cols,ff);
+                gpu::check(a4::enqueue_requantise_fractional_g256(source,cols,chunk->codes.data(),chunk->steps.data(),stream_.get()),
+                           "MLP down G256 requantisation");
+                image->chunks.push_back(std::move(chunk));
+            }
+            mlp_down_images_.push_back(std::move(image));
         }
         gpu::synchronize(stream_.get());
     }
@@ -496,17 +560,136 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
     void project_mlp_pair(unsigned layer, unsigned rows, unsigned ff) {
         auto& w = *work_;
         // Gate/up replace the two fragment consumers. Down repacks after both reads.
+        const std::size_t code_bytes = ip::workspace_code_bytes(rows,hidden);
+        const std::size_t u_bytes = ip::workspace_u_bytes(rows,hidden);
+        const std::size_t base_bytes = ip::workspace_base_bytes(rows);
+        if (code_bytes+u_bytes+base_bytes > w.fragments.span().size()*sizeof(float))
+            throw std::runtime_error("IU4A4 MLP gate/up activation exceeds fragment workspace");
         auto* codes = reinterpret_cast<std::uint8_t*>(w.fragments.data());
-        auto* u = reinterpret_cast<std::uint32_t*>(codes + a4::act_code_bytes(rows,hidden));
-        auto* base = reinterpret_cast<float*>(u + a4::act_u_bytes(rows,hidden)/sizeof(*u));
-        const a4::Act act{codes,u,base,rows,hidden};
-        a4::enqueue_quantise(w.y.data(),hidden,act,stream_.get());
-        for (unsigned j=0; j<2; ++j) {
-            const auto& image = *mlp_images_[2U*layer+j];
-            const a4::Weights weights{image.codes.data(),image.steps.data(),hidden,ff};
-            a4::enqueue_gemm(weights,act,a4::OutCols{j ? w.up.data() : w.gate.data(),ff,ff/16U},stream_.get());
+        auto* u = reinterpret_cast<std::uint32_t*>(codes + code_bytes);
+        auto* base = reinterpret_cast<float*>(u + u_bytes/sizeof(*u));
+        const ip::Workspace ws{codes,u,base,rows,hidden};
+        const auto& img = mlp_images_[layer]->image;
+        if (ff != img.layout.outputs(0)) throw std::logic_error("IU4A4 MLP gate/up width mismatch");
+        float* const outs[2] = {w.gate.data(),w.up.data()};
+        gpu::check(ip::enqueue_call(w.y.data(),nullptr,hidden,rows,img,outs,false,ws,stream_.get()),
+                   "IU4A4 MLP gate/up");
+    }
+
+    unsigned down_first_wire_floats(unsigned count, pair::int8_g256_wire::WireFormat wire_fmt,
+                                    const dist::ColChunks* col_chunks) const noexcept {
+        const bool int8_wire = wire_fmt == pair::int8_g256_wire::WireFormat::int8_g256;
+        const bool compact_wire = wire_fmt != pair::int8_g256_wire::WireFormat::fp32;
+        if (compact_wire && mapped_ && mapped_->has_direct() && !mapped_->is_recording() &&
+            col_chunks && col_chunks->count >= 2U) {
+            const unsigned c0_n = (col_chunks->vec_end[0] - col_chunks->vec_off[0]) * 4U;
+            return int8_wire ? dist::int8_g256_floats(count * c0_n) : (count * c0_n / 2U);
         }
-        gpu::check(hipGetLastError(),"IU4A4 MLP gate/up");
+        return static_cast<unsigned>(pair::int8_g256_wire::wire_floats(wire_fmt, std::size_t{count} * hidden));
+    }
+
+    void project_mlp_down(unsigned layer, unsigned rows, unsigned ff,
+                          bool defer_sum, const dist::ColChunks* col_chunks,
+                          unsigned next_exchange_hint, bool allow_wire_compress = true) {
+        auto& w = *work_;
+        const auto stream = stream_.get();
+        const auto& down = *mlp_down_images_[layer];
+        const std::size_t code_bytes = a4::act_code_bytes(rows,ff);
+        const std::size_t u_bytes = a4::act_u_bytes(rows,ff);
+        const std::size_t base_bytes = a4::act_base_bytes(rows);
+        if (code_bytes+u_bytes+base_bytes > w.fragments.span().size()*sizeof(float))
+            throw std::runtime_error("IU4A4 MLP down activation exceeds fragment workspace");
+        auto* codes = reinterpret_cast<std::uint8_t*>(w.fragments.data());
+        auto* u = reinterpret_cast<std::uint32_t*>(codes + code_bytes);
+        auto* base = reinterpret_cast<float*>(u + u_bytes/sizeof(*u));
+        const a4::Act act{codes,u,base,rows,ff};
+        a4::enqueue_quantise_map2<ip::Bf16Swiglu>(w.gate.data(),w.up.data(),ff,act,stream);
+
+        float* const dst = w.y.data();
+        if (!peer_) {
+            const auto& seg = *down.chunks[0];
+            const a4::Weights weights{seg.codes.data(),seg.steps.data(),ff,hidden};
+            a4::enqueue_gemm(weights,act,a4::OutCols{dst,hidden,hidden/16U},stream,ip::RoundBf16Store{});
+            gpu::check(hipGetLastError(),"IU4A4 MLP down_proj");
+            return;
+        }
+
+        const auto wire_fmt = select_wire(rows,hidden,allow_wire_compress);
+        const bool int8_wire = wire_fmt == pair::int8_g256_wire::WireFormat::int8_g256;
+        const bool compact_wire = wire_fmt != pair::int8_g256_wire::WireFormat::fp32;
+        const unsigned wire_floats =
+            static_cast<unsigned>(pair::int8_g256_wire::wire_floats(wire_fmt,std::size_t{rows}*hidden));
+        const bool want_col_overlap = compact_wire && mapped_->has_direct() && !mapped_->is_recording() &&
+            col_chunks && col_chunks->count >= 2U;
+        const bool chunks_match = [&] {
+            if (!want_col_overlap || col_chunks->count != down.chunks.size()) return false;
+            for (unsigned c=0; c<col_chunks->count; ++c) {
+                const unsigned c_off = col_chunks->vec_off[c]*4U;
+                const unsigned c_n = (col_chunks->vec_end[c]-col_chunks->vec_off[c])*4U;
+                if (down.chunks[c]->col_off != c_off || down.chunks[c]->cols != c_n) return false;
+            }
+            return true;
+        }();
+        if (want_col_overlap && !chunks_match)
+            throw std::logic_error("IU4A4 MLP down chunk layout mismatch");
+        const unsigned first_wire = down_first_wire_floats(rows,wire_fmt,want_col_overlap ? col_chunks : nullptr);
+        const unsigned effective_next_hint = (local_peaks_ && next_exchange_hint) ? first_wire : next_exchange_hint;
+
+        if (want_col_overlap) {
+            const unsigned n_chunks = col_chunks->count;
+            for (unsigned c=0; c<n_chunks; ++c) {
+                const auto& seg = *down.chunks[c];
+                const unsigned c_n = seg.cols;
+                float* const c_dst = dst + std::size_t{rows}*seg.col_off;
+                const unsigned c_wire_off = col_chunks->floats_off[c];
+                const unsigned c_wire = int8_wire ? dist::int8_g256_floats(rows*c_n) : (rows*c_n/2U);
+                unsigned c_next = effective_next_hint;
+                if (c+1U < n_chunks) {
+                    const unsigned next_n = down.chunks[c+1U]->cols;
+                    c_next = int8_wire ? dist::int8_g256_floats(rows*next_n) : (rows*next_n/2U);
+                }
+                const a4::Weights weights{seg.codes.data(),seg.steps.data(),ff,c_n};
+                a4::enqueue_gemm(weights,act,a4::OutCols{c_dst,c_n,c_n/16U},stream,a4::StagedRawStore{});
+                if (int8_wire) {
+                    dist::pack_int8_g256<<<col_chunks->chunk_grps[c],64,0,stream>>>(
+                        c_dst,mapped_->local()+c_wire_off,col_chunks->chunk_grps[c]);
+                } else {
+                    dist::pack_bf16<<<(rows*c_n/2U)/256U,256,0,stream>>>(
+                        c_dst,mapped_->local()+c_wire_off);
+                }
+                mapped_->record_chunk_ready(stream,c);
+                mapped_->submit_chunk_async(c,c_wire_off,c_wire,c_next);
+            }
+            mapped_->wait_chunks(stream);
+            gpu::check(hipGetLastError(),"IU4A4 MLP down_proj col_overlap");
+            return;
+        }
+
+        float* const partial = compact_wire ? dst : mapped_->local();
+        for (const auto& seg_ptr : down.chunks) {
+            const auto& seg = *seg_ptr;
+            const a4::Weights weights{seg.codes.data(),seg.steps.data(),ff,seg.cols};
+            a4::enqueue_gemm(weights,act,a4::OutCols{partial+seg.col_off,hidden,seg.cols/16U},
+                             stream,a4::StagedRawStore{});
+        }
+        gpu::check(hipGetLastError(),"IU4A4 MLP down_proj");
+
+        const float* const remote = mapped_->remote();
+        if (int8_wire) {
+            const unsigned groups = (rows*hidden)/256U;
+            dist::pack_int8_g256<<<groups,64,0,stream>>>(dst,mapped_->local(),groups);
+            mapped_->submit(stream,wire_floats,effective_next_hint);
+            if (!defer_sum)
+                dist::sum_mapped_int8_g256<<<groups,64,0,stream>>>(mapped_->local(),remote,dst,groups);
+        } else if (compact_wire) {
+            dist::pack_bf16<<<(rows*hidden/2U)/256U,256,0,stream>>>(dst,mapped_->local());
+            mapped_->submit(stream,rows*hidden/2U,effective_next_hint);
+            if (!defer_sum)
+                dist::sum_mapped_bf16<<<(rows*hidden/2U)/256U,256,0,stream>>>(mapped_->local(),remote,dst);
+        } else {
+            mapped_->submit(stream,rows*hidden,effective_next_hint);
+            dist::sum_mapped<<<rows*hidden/256U,256,0,stream>>>(partial,remote,dst);
+        }
     }
 
     unsigned prefill_tile_ = 256U;
@@ -1273,13 +1456,16 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 }
 #if defined(__HIPCC__)
                 const bool use_iu4a4_mlp = !mlp_images_.empty() && !proposals && rows>block_;
+                const bool use_iu4a4_down = !mlp_down_images_.empty() && !proposals && rows>block_;
                 float* const ffn_peaks = use_iu4a4_mlp ? nullptr : input_.data();
 #else
                 constexpr bool use_iu4a4_mlp = false;
 #endif
 #if defined(__HIPCC__)
+                const unsigned o_next_hint = (peer_ && use_iu4a4_down)
+                    ? down_first_wire_floats(rows,step_wire,col_ptr) : rows;
                 linear(att+"o_proj",w.q.data(),y,heads*128,hidden,true,false,0,0,false,nullptr,
-                       fuse_int8_norm || fuse_bf16_norm, col_ptr, rows);
+                       fuse_int8_norm || fuse_bf16_norm, col_ptr, o_next_hint);
                 if (fuse_int8_norm) {
                     if (col_ptr) {
                         dist::sum_mapped_int8_cols_norm_residual_prenorm<<<rows,256,0,stream>>>(
@@ -1352,7 +1538,10 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                     linear(prefix+"mlp.up_proj",y,w.up.data(),hidden,ff,false,false,0,0,reuse_mlp);
                 }
 #if defined(__HIPCC__)
-                if (fuse_norms) {
+                if (use_iu4a4_down) {
+                    project_mlp_down(l,rows,ff,fuse_int8_norm || fuse_bf16_norm,col_ptr,
+                                     (l + 1U < 52U) ? rows : 0U, true);
+                } else if (fuse_norms) {
                     float* peak_dst = (peer_ && !local_peaks_) ? mapped_->local() : input_.data();
                     op::swiglu_peak<<<rows,256,0,stream>>>(w.gate.data(),w.up.data(),peak_dst,ff);
                     linear(prefix+"mlp.down_proj",w.gate.data(),y,ff,hidden,true,false,0,0,false,peak_dst,
@@ -1628,11 +1817,13 @@ public:
         }
 #if defined(__HIPCC__)
         bool want_mlp_iu4a4 = false;
+        bool want_mlp_down_iu4a4 = false;
         local_peaks_ = peer && device_target && !plan_.nvfp4 && dist::tp2_local_peaks_enabled();
 #endif
         if (wmma_) {
 #if defined(__HIPCC__)
             want_mlp_iu4a4 = wide_ && envcfg::flag("STRIX_MUSE_MLP_IU4A4",false,EnvFlagMatch::exact);
+            want_mlp_down_iu4a4 = wide_ && envcfg::flag("STRIX_MUSE_MLP_DOWN_IU4A4",false,EnvFlagMatch::exact);
 #endif
             prefill_tile_ = 512U;
             aligned_body_ = envcfg::flag("STRIX_MUSE_PREFILL_ALIGNED_BODY", false, EnvFlagMatch::exact);
@@ -1686,6 +1877,7 @@ public:
             if (want_mlp_iu4a4) want |= 4U;
             want |= pair::int8_g256_wire::encode_decode_compact_wire(decode_wire_) << 3U;
             if (local_peaks_) want |= 32U;
+            if (want_mlp_down_iu4a4) want |= 64U;
 #endif
             peer_->exchange(std::as_bytes(std::span(&want,1)),std::as_writable_bytes(std::span(&peer_want,1)));
             sharded_draft_ = (want & 1U) && (peer_want & 1U);
@@ -1697,11 +1889,13 @@ public:
             decode_wire_ = pair::int8_g256_wire::negotiate_decode_compact_wire(
                 decode_wire_, pair::int8_g256_wire::decode_decode_compact_wire((peer_want >> 3U) & 3U));
             local_peaks_ = (want & 32U) && (peer_want & 32U);
+            want_mlp_down_iu4a4 = (want & 64U) && (peer_want & 64U);
             ar_chunks_ = static_cast<unsigned>(envcfg::number<int>("STRIX_TP2_AR_CHUNKS", int8_wire_ ? 3 : 4, 1, 5));
 #endif
         }
 #if defined(__HIPCC__)
         if (want_mlp_iu4a4) prepare_mlp_images();
+        if (want_mlp_down_iu4a4) prepare_mlp_down_images();
 #endif
         if ((!rank_ && !draft.empty()) || sharded_draft_) {
             const auto config = assistant(draft,plan_.nvfp4);
@@ -1742,6 +1936,7 @@ public:
         wmma_=first.wmma_;
 #if defined(__HIPCC__)
         mlp_images_=first.mlp_images_;
+        mlp_down_images_=first.mlp_down_images_;
         prefill_tile_=first.prefill_tile_;
         aligned_body_=first.aligned_body_;
         int8_wire_=first.int8_wire_;
@@ -2105,6 +2300,8 @@ public:
 #if defined(__HIPCC__)
         if (!mlp_images_.empty())
             stats.engine_extra.emplace_back("mlp_prefill_gate_up",std::string("\"")+a4::kIdentity+"\"");
+        if (!mlp_down_images_.empty())
+            stats.engine_extra.emplace_back("mlp_prefill_down",std::string("\"")+a4::kIdentity+"\"");
         if (peer_ && decode_wire_ != pair::int8_g256_wire::WireFormat::fp32)
             stats.engine_extra.emplace_back("tp2_decode_wire",std::string("\"")+pair::int8_g256_wire::wire_format_name(decode_wire_)+"\"");
         if (local_peaks_)
@@ -2582,8 +2779,13 @@ public:
                 cache += std::size_t{capacity} * 512;
             }
 #if defined(__HIPCC__)
+            const bool use_iu4a4_mlp = !mlp_images_.empty() && solo_slot && total_rows > block_;
+            const bool use_iu4a4_down = !mlp_down_images_.empty() && solo_slot && total_rows > block_;
+            float* const ffn_peaks = use_iu4a4_mlp ? nullptr : scratch_in;
+            const unsigned o_next_hint = (peer_ && use_iu4a4_down)
+                ? down_first_wire_floats(total_rows, step_wire, col_ptr) : total_rows;
             linear_batched(att + "o_proj", w.q.data(), w.y.data(), heads*128, hidden, total_rows, true, false, false, 0,
-                           nullptr, fuse_int8_norm || fuse_bf16_norm, col_ptr, total_rows, allow_wire);
+                           nullptr, fuse_int8_norm || fuse_bf16_norm, col_ptr, o_next_hint, allow_wire);
             if (fuse_int8_norm) {
                 if (col_ptr) {
                     dist::sum_mapped_int8_cols_norm_residual_prenorm<<<total_rows, 256, 0, stream>>>(
@@ -2591,14 +2793,14 @@ public:
                         w.x.data(), w.y.data(),
                         reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
                         reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
-                        hidden, 1e-8F, 1e-5F, scratch_in);
+                        hidden, 1e-8F, 1e-5F, ffn_peaks);
                 } else {
                     dist::sum_mapped_int8_norm_residual_prenorm<<<total_rows, 256, 0, stream>>>(
                         mapped_->local(), mapped_->remote(), (total_rows*hidden)/256U,
                         w.x.data(), w.y.data(),
                         reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
                         reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
-                        hidden, 1e-8F, 1e-5F, scratch_in);
+                        hidden, 1e-8F, 1e-5F, ffn_peaks);
                 }
             } else if (fuse_bf16_norm) {
                 dist::sum_mapped_bf16_cols_norm_residual_prenorm<<<total_rows, 256, 0, stream>>>(
@@ -2606,7 +2808,7 @@ public:
                     w.x.data(), w.y.data(),
                     reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
                     reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
-                    hidden, 1e-8F, 1e-5F, scratch_in);
+                    hidden, 1e-8F, 1e-5F, ffn_peaks);
             } else
 #else
             linear_batched(att + "o_proj", w.q.data(), w.y.data(), heads*128, hidden, total_rows, true);
@@ -2638,7 +2840,7 @@ public:
                     w.y.data(), w.x.data(),
                     reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
                     reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
-                    hidden, 1e-8F, 1e-5F, scratch_in);
+                    hidden, 1e-8F, 1e-5F, ffn_peaks);
             } else
 #endif
             {
@@ -2646,7 +2848,7 @@ public:
                 norm(prefix + "pre_feedforward_layernorm");
             }
 #if defined(__HIPCC__)
-            if (!mlp_images_.empty() && solo_slot && total_rows>block_) {
+            if (use_iu4a4_mlp) {
                 project_mlp_pair(l,total_rows,ff);
             } else
 #endif
@@ -2662,7 +2864,10 @@ public:
                 linear_batched(prefix + "mlp.up_proj", w.y.data(), w.up.data(), hidden, ff, total_rows, false, false, reuse_mlp);
             }
 #if defined(__HIPCC__)
-            if (fuse_norms) {
+            if (use_iu4a4_down) {
+                project_mlp_down(l, total_rows, ff, fuse_int8_norm || fuse_bf16_norm, col_ptr,
+                                 (l + 1U < 52U) ? total_rows : 0U, allow_wire);
+            } else if (fuse_norms) {
                 float* peak_dst = (peer_ && !local_peaks_) ? mapped_->local() : scratch_in;
                 op::swiglu_peak<<<total_rows, 256, 0, stream>>>(w.gate.data(), w.up.data(), peak_dst, ff);
                 linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), ff, hidden, total_rows, true, false, false, 0,

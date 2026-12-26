@@ -67,15 +67,31 @@ struct Weights {
 // Row-major unsigned Q4, low nibble first, with one FP16 scale and fractional
 // offset per 256 inputs. Decode the checkpoint value before the lossy W4 rotation.
 // Both consecutive 128-input rotation blocks use the same metadata pair.
+// When parts == 2, the checkpoint stores two back-to-back K-halves
+// ([parts][n][in/parts]), each a multiple of 256 inputs (in % (256 * parts) == 0).
 struct FractionalG256Source {
     const std::uint8_t* codes;
     const std::uint16_t* scales;
     const std::uint16_t* offsets;
-    unsigned in;  // multiple of 256
+    unsigned in;  // multiple of 256 * parts
     rot::WeightRule rule = rot::WeightRule::amax;
+    unsigned parts = 1U;
+
+    [[nodiscard]] static constexpr bool shape_supported(unsigned in, unsigned n, unsigned parts = 1U) noexcept {
+        return (parts == 1U || parts == 2U) && rot::dense_shape(in, n) && (in % (256U * parts) == 0U);
+    }
+    [[nodiscard]] constexpr bool valid() const noexcept {
+        return codes != nullptr && scales != nullptr && offsets != nullptr &&
+               (parts == 1U || parts == 2U) && in > 0U && in <= rot::kMaxInputs && (in % (256U * parts) == 0U);
+    }
 
     __host__ __device__ float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t* dst) const {
-        const std::size_t first = std::size_t(col) * in + b * rot::kBlock;
+        if ((parts != 1U && parts != 2U) || in == 0U || (in % (256U * parts)) != 0U) return 0.0F;
+        const unsigned part_in = in / parts;
+        const unsigned k0 = b * rot::kBlock;
+        const unsigned part = k0 / part_in;
+        const unsigned local_k0 = k0 - part * part_in;
+        const std::size_t first = (std::size_t(part) * n + col) * part_in + local_k0;
         const float scale = onfly::f16_bits_to_f32(scales[first / 256U]);
         const float offset = onfly::f16_bits_to_f32(offsets[first / 256U]);
         return rot::requantise_values([&](unsigned i) {
@@ -1157,6 +1173,16 @@ inline void enqueue_requantise_source(const Src& src, unsigned in, unsigned n, s
     const std::size_t threads = std::size_t(n) * (in / rot::kBlock);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::requantise_kernel<Src>), dim3(static_cast<unsigned>((threads + 255U) / 256U)), dim3(256), 0, s, src, in, n,
                          dst, step);
+}
+// Checked host entry for FractionalG256Source (enforces in % (256 * parts) == 0 and 16-byte aligned outputs).
+inline hipError_t enqueue_requantise_fractional_g256(const FractionalG256Source& src, unsigned n,
+                                                     std::uint8_t* dst, float* step, hipStream_t s) {
+    if (!src.valid() || !FractionalG256Source::shape_supported(src.in, n, src.parts) || !dst || !step ||
+        (reinterpret_cast<std::uintptr_t>(dst) % 16U) != 0U ||
+        (reinterpret_cast<std::uintptr_t>(step) % 16U) != 0U)
+        return hipErrorInvalidValue;
+    enqueue_requantise_source(src, src.in, n, dst, step, s);
+    return hipGetLastError();
 }
 // Grouped launch (GroupCta) over a ROW-MAJOR activation image (enqueue_quantise_rows). Limits: supported(a.in, n), a
 // paired epilogue n % 32 == 0, 0 < tiles * grouped_slices(max_tile_rows) <= 65535 (grid y); every image row a map names

@@ -1944,6 +1944,7 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_WINDOW_COST` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MUSE_COHORT_TILE_ROWS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MUSE_KV4_PACK` | text | site | unclassified | `docs/toggles.md` |
+| `STRIX_MUSE_MLP_DOWN_IU4A4` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_MUSE_MLP_IU4A4` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_MUSE_PREFILL_ALIGNED_BODY` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_MUSE_PREFILL_TILE` | text | site | unclassified | **UNDOCUMENTED** |
