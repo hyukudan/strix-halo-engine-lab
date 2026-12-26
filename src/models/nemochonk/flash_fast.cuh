@@ -21,6 +21,7 @@
 #include "strix/exec/gpu_rows.cuh"
 #include "strix/env_flags.hpp"
 #include "strix/moe/overlap_partition.hpp"
+#include "strix/pair/int8_g256_wire.hpp"
 #include "hip/core/nano_mapped_join.cuh"
 #include "strix/weight/reference_checkpoint.hpp"
 #ifdef STRIX_ROW_EP2
@@ -2302,6 +2303,7 @@ class PartialLink {
     std::size_t width_;
     std::vector<std::byte> tx_, rx_;
     std::uint64_t bytes_ = 0;
+    pair::int8_g256_wire::WireFormat batch_wire_ = pair::int8_g256_wire::WireFormat::bf16;
 
     static std::uint32_t seal(const PartialHeader &h) {
         return dist::frame_checksum({reinterpret_cast<const std::uint8_t *>(&h), offsetof(PartialHeader, checksum)});
@@ -2314,6 +2316,8 @@ class PartialLink {
 
     [[nodiscard]] std::uint64_t rounds() const noexcept { return rounds_.round(); }
     [[nodiscard]] std::uint64_t bytes() const noexcept { return bytes_; }
+    void set_batch_wire(pair::int8_g256_wire::WireFormat fmt) noexcept { batch_wire_ = fmt; }
+    [[nodiscard]] pair::int8_g256_wire::WireFormat batch_wire() const noexcept { return batch_wire_; }
 
     void exchange_and_add(std::span<const unsigned> ids, float *local_inout) {
         const std::size_t frame_bytes = sizeof(PartialHeader) + width_ * sizeof(float);
@@ -2355,10 +2359,10 @@ class PartialLink {
     }
 
     void exchange_and_add_batch(std::span<const unsigned> ids, float *local_inout, std::size_t n_floats) {
-        // Use BF16 wire for TP2 hidden/prefill batches (>= 1024 floats) to cut USB4 wire bytes in half!
-        const bool use_bf16 = (n_floats >= 1024U);
-        const std::size_t elem_bytes = use_bf16 ? sizeof(std::uint16_t) : sizeof(float);
-        const std::size_t payload_bytes = n_floats * elem_bytes;
+        // Use negotiated decode wire (default BF16, opt-in INT8_G256, or FP32) for TP2/EP2 batches (>= 1024 floats).
+        namespace wire = pair::int8_g256_wire;
+        const auto fmt = wire::resolve_decode_wire(batch_wire_, n_floats, 1024U);
+        const std::size_t payload_bytes = wire::wire_payload_bytes(fmt, n_floats);
         const std::size_t frame_bytes = sizeof(PartialHeader) + payload_bytes;
         if (tx_.size() < frame_bytes) {
             tx_.resize(frame_bytes);
@@ -2373,7 +2377,9 @@ class PartialLink {
         mine.ack_round = ls.ack_round;
         mine.routes = dist::frame_checksum({reinterpret_cast<const std::uint8_t *>(ids.data()), ids.size_bytes()});
         auto *payload = tx_.data() + sizeof(PartialHeader);
-        if (use_bf16) {
+        if (fmt == wire::WireFormat::int8_g256) {
+            wire::pack_ref(local_inout, n_floats, reinterpret_cast<std::uint32_t *>(payload));
+        } else if (fmt == wire::WireFormat::bf16) {
             auto *dst = reinterpret_cast<std::uint16_t *>(payload);
             for (std::size_t i = 0; i < n_floats; ++i) {
                 std::uint32_t u = 0;
@@ -2410,7 +2416,11 @@ class PartialLink {
             throw pair::ProtocolError("partial sum batch: damaged payload");
         rounds_.accept(theirs);
 
-        if (use_bf16) {
+        if (fmt == wire::WireFormat::int8_g256) {
+            wire::sum_ref(reinterpret_cast<const std::uint32_t *>(tx_.data() + sizeof(PartialHeader)),
+                          reinterpret_cast<const std::uint32_t *>(rx_.data() + sizeof(PartialHeader)),
+                          n_floats, local_inout);
+        } else if (fmt == wire::WireFormat::bf16) {
             const auto *peer_bf = reinterpret_cast<const std::uint16_t *>(rx_.data() + sizeof(PartialHeader));
             for (std::size_t i = 0; i < n_floats; ++i) {
                 const std::uint32_t u = std::uint32_t(peer_bf[i]) << 16U;
@@ -2649,6 +2659,7 @@ class FlashFastRunner {
     bool logged_pf_no_direct_ = false;
     unsigned w4a16_waves_ = 0U;
     bool ep2_int8_wire_en_ = true;
+    pair::int8_g256_wire::WireFormat decode_wire_fmt_ = pair::int8_g256_wire::WireFormat::bf16;
     bool mapped_join_en_ = true;
     bool prof_en_ = false;
     bool pf_prof_en_ = false;
@@ -3195,6 +3206,8 @@ private:
               const char *e = strix::envcfg::text("STRIX_F422_EP2_WIRE");
               return e == nullptr || std::strcmp(e, "bf16") != 0;
           }()),
+          decode_wire_fmt_(
+              pair::int8_g256_wire::decode_compact_wire_mode(pair::int8_g256_wire::WireFormat::bf16)),
           mapped_join_en_([&]() {
               const char *raw = strix::envcfg::text("STRIX_F422_MAPPED_JOIN");
               if (raw == nullptr || raw[0] == '\0') return true;
@@ -3695,60 +3708,111 @@ private:
         std::function<void(std::span<const unsigned>, const std::uint16_t *, std::uint16_t *, std::size_t)> fn) {
         bf16_exchange_fn_ = std::move(fn);
     }
-    bool mapped_bf16_reduce_pair(std::span<const unsigned> r_ids,
-                                 float *d_buf1, std::size_t n1,
-                                 float *d_buf2, std::size_t n2) {
+    [[nodiscard]] pair::int8_g256_wire::WireFormat decode_wire_format() const noexcept {
+        return decode_wire_fmt_;
+    }
+    void set_decode_wire_format(pair::int8_g256_wire::WireFormat fmt) noexcept {
+        decode_wire_fmt_ = fmt;
+    }
+    [[nodiscard]] pair::int8_g256_wire::WireFormat resolve_decode_wire_pair(
+        const float *d_buf1, std::size_t n1, const float *d_buf2, std::size_t n2) const noexcept {
+        namespace wire = pair::int8_g256_wire;
+        const auto fmt = wire::resolve_decode_wire(decode_wire_fmt_, n1 + n2, 1024U);
+        if (fmt == wire::WireFormat::int8_g256 &&
+            !strix::hip::core::nano_mapped_join::can_use_int8_g256_pair(d_buf1, n1, d_buf2, n2)) {
+            return wire::WireFormat::bf16;
+        }
+        return fmt;
+    }
+    bool mapped_decode_reduce_pair(std::span<const unsigned> r_ids,
+                                   float *d_buf1, std::size_t n1,
+                                   float *d_buf2, std::size_t n2) {
+        namespace wire = pair::int8_g256_wire;
         const std::size_t total = n1 + n2;
         if (!mapped_join_en_ || !bf16_exchange_fn_ || total < 1024U) return false;
-        if (total > mapped_join_.capacity()) {
-            // Drain async launch_sum_bf16_pair consumers before ensure() frees old TX/RX frames.
+        const auto fmt = resolve_decode_wire_pair(d_buf1, n1, d_buf2, n2);
+        if (fmt == wire::WireFormat::fp32) return false;
+        const std::size_t wire_u16 = wire::wire_payload_bytes(fmt, total) / sizeof(std::uint16_t);
+        if (wire_u16 > mapped_join_.capacity()) {
+            // Drain async launch_sum_* consumers before ensure() frees old TX/RX frames.
             gpu::check(hipStreamSynchronize(stream_));
-            mapped_join_.ensure(total);
+            if (stream_comm_) gpu::check(hipStreamSynchronize(stream_comm_));
+            mapped_join_.ensure(wire_u16);
         }
-        strix::hip::core::nano_mapped_join::launch_pack_bf16_pair(
-            stream_, d_buf1, n1, d_buf2, n2, mapped_join_.tx_gpu());
+        if (fmt == wire::WireFormat::int8_g256) {
+            strix::hip::core::nano_mapped_join::launch_pack_int8_g256_pair(
+                stream_, d_buf1, n1, d_buf2, n2, mapped_join_.tx_gpu());
+        } else {
+            strix::hip::core::nano_mapped_join::launch_pack_bf16_pair(
+                stream_, d_buf1, n1, d_buf2, n2, mapped_join_.tx_gpu());
+        }
         gpu::check(hipStreamSynchronize(stream_));
-        bf16_exchange_fn_(r_ids, mapped_join_.tx_cpu(), mapped_join_.rx_cpu(), total);
+        bf16_exchange_fn_(r_ids, mapped_join_.tx_cpu(), mapped_join_.rx_cpu(), wire_u16);
         std::atomic_thread_fence(std::memory_order_release);
-        strix::hip::core::nano_mapped_join::launch_sum_bf16_pair(
-            stream_, mapped_join_.tx_gpu(), mapped_join_.rx_gpu(), d_buf1, n1, d_buf2, n2);
+        if (fmt == wire::WireFormat::int8_g256) {
+            strix::hip::core::nano_mapped_join::launch_sum_int8_g256_pair(
+                stream_, mapped_join_.tx_gpu(), mapped_join_.rx_gpu(), d_buf1, n1, d_buf2, n2);
+        } else {
+            strix::hip::core::nano_mapped_join::launch_sum_bf16_pair(
+                stream_, mapped_join_.tx_gpu(), mapped_join_.rx_gpu(), d_buf1, n1, d_buf2, n2);
+        }
         return true;
     }
     struct DecodeArState {
         bool active = false;
         bool use_mapped = false;
+        pair::int8_g256_wire::WireFormat wire_fmt = pair::int8_g256_wire::WireFormat::bf16;
         float *d_buf = nullptr;
         float *h_buf = nullptr;
         std::size_t n = 0U;
+        std::size_t wire_u16 = 0U;
     };
     DecodeArState decode_ar_start(float *d_buf, float *h_buf, std::size_t n) {
+        namespace wire = pair::int8_g256_wire;
         DecodeArState st{};
         if (world_ <= 1 || stream_comm_ == nullptr || n == 0U) return st;
         st.active = true;
         st.d_buf = d_buf;
         st.h_buf = h_buf;
         st.n = n;
-        st.use_mapped = mapped_join_en_ && bf16_exchange_fn_ && n >= 1024U;
-        if (st.use_mapped && n > mapped_join_.capacity()) {
-            gpu::check(hipStreamSynchronize(stream_));
-            mapped_join_.ensure(n);
+        st.wire_fmt = resolve_decode_wire_pair(d_buf, n, nullptr, 0U);
+        st.use_mapped = mapped_join_en_ && bf16_exchange_fn_ && n >= 1024U &&
+                        st.wire_fmt != wire::WireFormat::fp32;
+        if (st.use_mapped) {
+            st.wire_u16 = wire::wire_payload_bytes(st.wire_fmt, n) / sizeof(std::uint16_t);
+            if (st.wire_u16 > mapped_join_.capacity()) {
+                gpu::check(hipStreamSynchronize(stream_));
+                gpu::check(hipStreamSynchronize(stream_comm_));
+                mapped_join_.ensure(st.wire_u16);
+            }
         }
         gpu::check(hipEventRecord(ev_ar_comp_, stream_));
         gpu::check(hipStreamWaitEvent(stream_comm_, ev_ar_comp_, 0));
         if (st.use_mapped) {
-            strix::hip::core::nano_mapped_join::launch_pack_bf16_pair(
-                stream_comm_, d_buf, n, nullptr, 0U, mapped_join_.tx_gpu());
+            if (st.wire_fmt == wire::WireFormat::int8_g256) {
+                strix::hip::core::nano_mapped_join::launch_pack_int8_g256_pair(
+                    stream_comm_, d_buf, n, nullptr, 0U, mapped_join_.tx_gpu());
+            } else {
+                strix::hip::core::nano_mapped_join::launch_pack_bf16_pair(
+                    stream_comm_, d_buf, n, nullptr, 0U, mapped_join_.tx_gpu());
+            }
         }
         return st;
     }
     void decode_ar_finish(const DecodeArState &st) {
+        namespace wire = pair::int8_g256_wire;
         if (!st.active) return;
         gpu::check(hipStreamSynchronize(stream_comm_));
         if (st.use_mapped) {
-            bf16_exchange_fn_(std::span<const unsigned>{}, mapped_join_.tx_cpu(), mapped_join_.rx_cpu(), st.n);
+            bf16_exchange_fn_(std::span<const unsigned>{}, mapped_join_.tx_cpu(), mapped_join_.rx_cpu(), st.wire_u16);
             std::atomic_thread_fence(std::memory_order_release);
-            strix::hip::core::nano_mapped_join::launch_sum_bf16_pair(
-                stream_comm_, mapped_join_.tx_gpu(), mapped_join_.rx_gpu(), st.d_buf, st.n, nullptr, 0U);
+            if (st.wire_fmt == wire::WireFormat::int8_g256) {
+                strix::hip::core::nano_mapped_join::launch_sum_int8_g256_pair(
+                    stream_comm_, mapped_join_.tx_gpu(), mapped_join_.rx_gpu(), st.d_buf, st.n, nullptr, 0U);
+            } else {
+                strix::hip::core::nano_mapped_join::launch_sum_bf16_pair(
+                    stream_comm_, mapped_join_.tx_gpu(), mapped_join_.rx_gpu(), st.d_buf, st.n, nullptr, 0U);
+            }
         } else {
             if (tp_reduce_fn_) tp_reduce_fn_(st.h_buf, st.n);
             std::atomic_thread_fence(std::memory_order_release);
@@ -5194,7 +5258,7 @@ private:
                 emit_attn();
             }
             if (world_ > 1 && (fl.kind == 'M' || fl.kind == '*')) {
-                if (!mapped_bf16_reduce_pair(std::span<const unsigned>{}, d_tp_tmp_, kD, nullptr, 0U)) {
+                if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_tp_tmp_, kD, nullptr, 0U)) {
                     gpu::check(hipStreamSynchronize(stream_));
                     if (tp_reduce_fn_) tp_reduce_fn_(h_tp_tmp_, kD);
                     std::atomic_thread_fence(std::memory_order_release);
@@ -5261,7 +5325,7 @@ private:
                 if (world_ > 1) {
                     const auto px0 = prof_en_ ? pnow() : PClk::time_point{};
                     const auto route_span = std::span<const unsigned>(h_moe_ids_, kTopK);
-                    if (!mapped_bf16_reduce_pair(route_span, d_moe_mixed_, kLatent, d_sh_out_, kD)) {
+                    if (!mapped_decode_reduce_pair(route_span, d_moe_mixed_, kLatent, d_sh_out_, kD)) {
                         gpu::check(hipStreamSynchronize(stream_));
                         if (tp_moe_sh_reduce_fn_) {
                             tp_moe_sh_reduce_fn_(route_span, h_ep_moe_sh_, kLatent + kD);
@@ -5299,7 +5363,7 @@ private:
                     }
                 });
                 if (world_ > 1) {
-                    if (!mapped_bf16_reduce_pair(std::span<const unsigned>{}, d_tp_tmp_, kD, nullptr, 0U)) {
+                    if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_tp_tmp_, kD, nullptr, 0U)) {
                         gpu::check(hipStreamSynchronize(stream_));
                         if (tp_reduce_fn_) tp_reduce_fn_(h_tp_tmp_, kD);
                         std::atomic_thread_fence(std::memory_order_release);
@@ -5562,7 +5626,7 @@ private:
         d.used = n;
         if (world_ > 1) {
             gemv(d.wo, d_y_, d_tp_tmp_);
-            if (!mapped_bf16_reduce_pair(std::span<const unsigned>{}, d_tp_tmp_, kD, nullptr, 0U)) {
+            if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_tp_tmp_, kD, nullptr, 0U)) {
                 gpu::check(hipStreamSynchronize(stream_));
                 if (tp_reduce_fn_) tp_reduce_fn_(h_tp_tmp_, kD);
                 std::atomic_thread_fence(std::memory_order_release);
@@ -5594,7 +5658,7 @@ private:
         if (world_ > 1) {
             gpu::check(hipMemcpyAsync(h_moe_ids_, d_moe_ids_, kTopK * sizeof(unsigned), hipMemcpyDeviceToHost, stream_));
             const auto route_span = std::span<const unsigned>(h_moe_ids_, kTopK);
-            if (!mapped_bf16_reduce_pair(route_span, d_moe_mixed_, kLatent, d_sh_out_, kD)) {
+            if (!mapped_decode_reduce_pair(route_span, d_moe_mixed_, kLatent, d_sh_out_, kD)) {
                 gpu::check(hipStreamSynchronize(stream_));
                 if (tp_moe_sh_reduce_fn_) {
                     tp_moe_sh_reduce_fn_(route_span, h_ep_moe_sh_, kLatent + kD);
@@ -5803,7 +5867,7 @@ private:
                                 d_ver_lanes_, fl.attn_write, d_ver_tp_tmp_, kD, BM);
                             moe_routed_done = true;
                         } else {
-                            if (!mapped_bf16_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(BM) * kD, nullptr, 0U)) {
+                            if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(BM) * kD, nullptr, 0U)) {
                                 gpu::check(hipStreamSynchronize(stream_));
                                 if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
                                 std::atomic_thread_fence(std::memory_order_release);
@@ -5932,7 +5996,7 @@ private:
                                 d_ver_lanes_, fl.attn_write, d_ver_tp_tmp_, kD, BM);
                             moe_routed_done = true;
                         } else {
-                            if (!mapped_bf16_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(BM) * kD, nullptr, 0U)) {
+                            if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(BM) * kD, nullptr, 0U)) {
                                 gpu::check(hipStreamSynchronize(stream_));
                                 if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
                                 std::atomic_thread_fence(std::memory_order_release);
@@ -6026,7 +6090,7 @@ private:
                     if (world_ > 1) {
                         const auto route_span = std::span<const unsigned>(h_ver_ids_, std::size_t(BM) * kTopK);
                         float *d_ver_sh_out_fused = d_ver_moe_mixed_ + std::size_t(BM) * kLatent;
-                        if (!mapped_bf16_reduce_pair(route_span, d_ver_moe_mixed_, std::size_t(BM) * kLatent,
+                        if (!mapped_decode_reduce_pair(route_span, d_ver_moe_mixed_, std::size_t(BM) * kLatent,
                                                      d_ver_sh_out_fused, std::size_t(BM) * kD)) {
                             gpu::check(hipStreamSynchronize(stream_));
                             if (tp_moe_sh_reduce_fn_) {
@@ -6070,7 +6134,7 @@ private:
                     else
                         emit_ver_ffn();
                     if (world_ > 1) {
-                        if (!mapped_bf16_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(BM) * kD, nullptr, 0U)) {
+                        if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(BM) * kD, nullptr, 0U)) {
                             gpu::check(hipStreamSynchronize(stream_));
                             if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
                             std::atomic_thread_fence(std::memory_order_release);
@@ -6455,7 +6519,7 @@ private:
         }
         if (world_ > 1) {
             bm_gemv(d.wo, d_ver_y_, d_ver_tp_tmp_, C);
-            if (!mapped_bf16_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(C) * kD, nullptr, 0U)) {
+            if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(C) * kD, nullptr, 0U)) {
                 gpu::check(hipStreamSynchronize(stream_));
                 if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(C) * kD);
                 std::atomic_thread_fence(std::memory_order_release);
@@ -6493,7 +6557,7 @@ private:
             gpu::check(hipMemcpyAsync(h_ver_ids_, d_ver_ids_, std::size_t(C) * kTopK * sizeof(unsigned),
                                       hipMemcpyDeviceToHost, stream_));
             const auto route_span = std::span<const unsigned>(h_ver_ids_, std::size_t(C) * kTopK);
-            if (!mapped_bf16_reduce_pair(route_span, d_ver_moe_mixed_, std::size_t(C) * kLatent,
+            if (!mapped_decode_reduce_pair(route_span, d_ver_moe_mixed_, std::size_t(C) * kLatent,
                                          d_sh_fused, std::size_t(C) * kD)) {
                 gpu::check(hipStreamSynchronize(stream_));
                 if (tp_moe_sh_reduce_fn_) {
@@ -6694,7 +6758,7 @@ private:
                 }
                 if (world_ > 1) {
                     const auto tx0 = prof_en_ ? mclk() : std::chrono::steady_clock::time_point{};
-                    if (!mapped_bf16_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(BM) * kD, nullptr, 0U)) {
+                    if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(BM) * kD, nullptr, 0U)) {
                         gpu::check(hipStreamSynchronize(stream_));
                         if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
                         std::atomic_thread_fence(std::memory_order_release);
@@ -6778,7 +6842,7 @@ private:
                     if (world_ > 1) {
                         const auto route_span = std::span<const unsigned>(h_ver_ids_, std::size_t(BM) * kTopK);
                         float *d_ver_sh_out_fused = d_ver_moe_mixed_ + std::size_t(BM) * kLatent;
-                        if (!mapped_bf16_reduce_pair(route_span, d_ver_moe_mixed_, std::size_t(BM) * kLatent,
+                        if (!mapped_decode_reduce_pair(route_span, d_ver_moe_mixed_, std::size_t(BM) * kLatent,
                                                      d_ver_sh_out_fused, std::size_t(BM) * kD)) {
                             gpu::check(hipStreamSynchronize(stream_));
                             if (tp_moe_sh_reduce_fn_) {
@@ -6826,7 +6890,7 @@ private:
                     else
                         emit_ffn();
                     if (world_ > 1) {
-                        if (!mapped_bf16_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(BM) * kD, nullptr, 0U)) {
+                        if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(BM) * kD, nullptr, 0U)) {
                             gpu::check(hipStreamSynchronize(stream_));
                             if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
                             std::atomic_thread_fence(std::memory_order_release);

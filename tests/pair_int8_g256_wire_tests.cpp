@@ -296,6 +296,77 @@ int main() {
               "Muse DF_B=16 int8_g256 wire floats = 26832 (107328 B)");
         check(w::resolve_aligned_wire(w::WireFormat::bf16, 3328U) == w::WireFormat::fp32,
               "unaligned 3328 elems falls back from bf16 to fp32");
+
+        // Caller-specified BF16 baseline default (for runners whose existing decode wire is BF16)
+        // and host-framed decode wire resolution + byte budget verification.
+        set_env("STRIX_TP2_DECODE_COMPACT_WIRE", nullptr);
+        check(w::decode_compact_wire_mode(w::WireFormat::bf16) == w::WireFormat::bf16,
+              "unset decode compact wire with bf16 default => bf16");
+        set_env("STRIX_TP2_DECODE_COMPACT_WIRE", "");
+        check(w::decode_compact_wire_mode(w::WireFormat::bf16) == w::WireFormat::bf16,
+              "empty decode compact wire with bf16 default => bf16");
+        set_env("STRIX_TP2_DECODE_COMPACT_WIRE", "int8");
+        check(w::decode_compact_wire_mode(w::WireFormat::bf16) == w::WireFormat::int8_g256,
+              "int8 overrides bf16 default");
+        set_env("STRIX_TP2_DECODE_COMPACT_WIRE", "fp32");
+        check(w::decode_compact_wire_mode(w::WireFormat::bf16) == w::WireFormat::fp32,
+              "fp32 overrides bf16 default");
+        set_env("STRIX_TP2_DECODE_COMPACT_WIRE", nullptr);
+
+        // resolve_decode_wire + wire_payload_bytes across aligned, unaligned, and small payloads.
+        check(w::resolve_decode_wire(w::WireFormat::int8_g256, 512U) == w::WireFormat::fp32,
+              "resolve_decode_wire < 1024 stays fp32");
+        check(w::resolve_decode_wire(w::WireFormat::int8_g256, 1500U) == w::WireFormat::bf16,
+              "resolve_decode_wire unaligned >= 1024 downgrades int8 to bf16");
+        check(w::resolve_decode_wire(w::WireFormat::int8_g256, 5632U) == w::WireFormat::int8_g256,
+              "resolve_decode_wire 5632 aligns for int8_g256");
+        check(w::resolve_decode_wire(w::WireFormat::int8_g256, 7168U) == w::WireFormat::int8_g256,
+              "resolve_decode_wire 7168 aligns for int8_g256");
+        check(w::resolve_decode_wire(w::WireFormat::bf16, 5632U) == w::WireFormat::bf16,
+              "resolve_decode_wire 5632 bf16");
+        check(w::resolve_decode_wire(w::WireFormat::fp32, 5632U) == w::WireFormat::fp32,
+              "resolve_decode_wire 5632 fp32");
+
+        // Exact 92-layer hybrid TP2+EP2 decode wire budget (56x 5632 + 36x 7168):
+        // BF16: 1,146,880 B/tok/dir -> INT8_G256: 577,920 B/tok/dir (-49.61%).
+        constexpr std::size_t kAttnElems = 5632U;
+        constexpr std::size_t kFusedMoeElems = 1536U + 5632U;
+        const std::size_t bf16_tok = 56U * w::wire_payload_bytes(w::WireFormat::bf16, kAttnElems) +
+                                     36U * w::wire_payload_bytes(w::WireFormat::bf16, kFusedMoeElems);
+        const std::size_t int8_tok = 56U * w::wire_payload_bytes(w::WireFormat::int8_g256, kAttnElems) +
+                                     36U * w::wire_payload_bytes(w::WireFormat::int8_g256, kFusedMoeElems);
+        check(bf16_tok == 1146880U, "92L BF16 decode wire = 1,146,880 B/tok/dir");
+        check(int8_tok == 577920U, "92L INT8_G256 decode wire = 577,920 B/tok/dir");
+        check((w::wire_payload_bytes(w::WireFormat::int8_g256, kAttnElems) % sizeof(std::uint16_t)) == 0U &&
+                  (w::wire_payload_bytes(w::WireFormat::int8_g256, kFusedMoeElems) % sizeof(std::uint16_t)) == 0U,
+              "INT8_G256 decode wire payload bytes are exact uint16_t multiples");
+
+        // Bitwise rank-order commutativity and accuracy for 5632 and fused 7168 decode exchanges.
+        for (const std::size_t elems : {kAttnElems, kFusedMoeElems}) {
+            std::vector<float> r0(elems), r1(elems);
+            for (std::size_t i = 0; i < elems; ++i) {
+                const float scale = (i < 1536U) ? 0.75F : 1.5F;
+                r0[i] = std::sin(static_cast<float>(i) * 0.071F) * scale;
+                r1[i] = std::cos(static_cast<float>(i) * 0.113F) * scale;
+            }
+            std::vector<std::uint32_t> w0(w::wire_words(elems), 0U), w1(w::wire_words(elems), 0U);
+            w::pack_ref(r0.data(), elems, w0.data());
+            w::pack_ref(r1.data(), elems, w1.data());
+            std::vector<float> s01(elems, 0.0F), s10(elems, 0.0F);
+            w::sum_ref(w0.data(), w1.data(), elems, s01.data());
+            w::sum_ref(w1.data(), w0.data(), elems, s10.data());
+            check(std::memcmp(s01.data(), s10.data(), elems * sizeof(float)) == 0,
+                  "decode INT8_G256 sum_ref is bitwise identical across rank 0 and rank 1");
+            double sq_err = 0.0, sq_ref = 0.0;
+            for (std::size_t i = 0; i < elems; ++i) {
+                const double ref = static_cast<double>(r0[i]) + static_cast<double>(r1[i]);
+                const double diff = static_cast<double>(s01[i]) - ref;
+                sq_err += diff * diff;
+                sq_ref += ref * ref;
+            }
+            check(std::sqrt(sq_err / (sq_ref + 1e-12)) < 0.01,
+                  "decode INT8_G256 round-trip RMS error < 1% on 5632/7168");
+        }
     }
 
     if (failures != 0) return 1;
