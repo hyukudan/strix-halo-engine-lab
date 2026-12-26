@@ -296,7 +296,7 @@ bool verify_gfx950_argmax_merge() {
         std::vector<float> row(len);
         const bool coarse = (trial % 2 == 0);
         for (float& v : row) {
-            const unsigned r = rng() % 100U;
+            const unsigned r = static_cast<unsigned>(rng() % 100U);
             if (r < 4U) v = qnan;
             else if (r < 6U) v = nqnan;
             else if (r < 8U) v = ninf;
