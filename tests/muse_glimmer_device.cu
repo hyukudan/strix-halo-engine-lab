@@ -795,7 +795,10 @@ int main() try {
             auto* dots=buffer<float>(rows*cols*2);
             auto* packed=buffer<float>(rows*width);
             auto* rounded=buffer<float>(rows*cols+1);
+            auto* bf16_fused=buffer<unsigned>(rows*(cols/2)+1);
+            auto* bf16_ref=buffer<unsigned>(rows*(cols/2));
             rounded[rows*cols]=123.F;
+            bf16_fused[rows*(cols/2)]=0xDEADBEEFU;
             for (unsigned j=0; j<cols*width/8; ++j) codes[j]=j*1664525U+1013904223U;
             for (unsigned j=0; j<rows*width; ++j) x[j]=float(int(j%17)-8)*.125F;
             for (unsigned parts : {1U,2U}) {
@@ -806,8 +809,16 @@ int main() try {
                     codes,scales,offsets,packed,dots+rows*cols,width,rows,parts,false,cols,stream);
                 strix::weight::launch_fractional_wmma(
                     codes,scales,offsets,packed,rounded,width,rows,parts,true,cols,stream);
+                strix::weight::launch_fractional_wmma_packed_bf16(
+                    codes,scales,offsets,packed,reinterpret_cast<float*>(bf16_fused),width,rows,parts,cols,stream);
+                if ((rows*(cols/2))%256U==0U) {
+                    strix::dist::pack_bf16<<<(rows*(cols/2))/256U,256,0,stream>>>(
+                        dots+rows*cols,reinterpret_cast<float*>(bf16_ref));
+                }
                 check(hipStreamSynchronize(stream));
                 if (rounded[rows*cols]!=123.F) throw std::runtime_error("fractional WMMA row tail");
+                if (bf16_fused[rows*(cols/2)]!=0xDEADBEEFU)
+                    throw std::runtime_error("fractional WMMA packed BF16 row tail");
                 for (unsigned j=0; j<rows*cols; ++j) {
                     // A tiny FP32 difference can cross a BF16 midpoint. Bound
                     // the raw dot error and check the epilogue independently.
@@ -815,6 +826,14 @@ int main() try {
                     if (!(std::abs(dots[j]-raw)<=0x1p-14F) ||
                         rounded[j]!=strix::weight::scalar_float::bf16_round(raw))
                         throw std::runtime_error("fractional WMMA mismatch");
+                }
+                for (unsigned j=0; j<rows*(cols/2); ++j) {
+                    const unsigned a=static_cast<unsigned>(strix::weight::scalar_float::bf16_encode(dots[rows*cols+2*j]));
+                    const unsigned b=static_cast<unsigned>(strix::weight::scalar_float::bf16_encode(dots[rows*cols+2*j+1]));
+                    const unsigned expect=a | (b<<16U);
+                    if (bf16_fused[j]!=expect ||
+                        ((rows*(cols/2))%256U==0U && bf16_fused[j]!=bf16_ref[j]))
+                        throw std::runtime_error("fractional WMMA packed BF16 mismatch");
                 }
             }
             // Exercise the residual and compare a two-part projection
@@ -839,9 +858,54 @@ int main() try {
                     if (rounded[r*cols+c]!=parts[0]+parts[cols])
                         throw std::runtime_error("fractional WMMA shard sum mismatch");
                 }
+            check(hipFree(bf16_ref));
+            check(hipFree(bf16_fused));
             check(hipFree(rounded));
             check(hipFree(packed));
             check(hipFree(dots));
+        }
+        // Also cover wide n > 256 (Panels=8, Waves=4) packed-BF16 epilogue for full & tail tiles.
+        {
+            constexpr unsigned wcols=320, wwidth=256;
+            auto* wcodes=buffer<unsigned>(wcols*wwidth/8);
+            auto* wscales=buffer<__half>(wcols*(wwidth/256));
+            auto* woffsets=buffer<__half>(wcols*(wwidth/256));
+            for (unsigned j=0; j<wcols*wwidth/8; ++j) wcodes[j]=j*1664525U+1013904223U;
+            for (unsigned j=0; j<wcols*(wwidth/256); ++j) {
+                wscales[j]=__float2half(0.0625F+0.015625F*float(j%7));
+                woffsets[j]=__float2half(-8.F+0.5F*float(j%5));
+            }
+            for (unsigned rows : {128U, 135U}) {
+                auto* wx=buffer<float>(rows*wwidth);
+                auto* wpacked=buffer<float>(rows*wwidth);
+                auto* wfp32=buffer<float>(rows*wcols);
+                auto* wbf16=buffer<unsigned>(rows*(wcols/2)+1);
+                auto* wref=buffer<unsigned>(rows*(wcols/2));
+                wbf16[rows*(wcols/2)]=0xCAFEBABEU;
+                for (unsigned j=0; j<rows*wwidth; ++j) wx[j]=float(int(j%41)-20)*0.0625F;
+                strix::weight::launch_fractional_fragments(wx,wpacked,wwidth,rows,stream);
+                strix::weight::launch_fractional_wmma(
+                    wcodes,wscales,woffsets,wpacked,wfp32,wwidth,rows,1,false,wcols,stream);
+                strix::weight::launch_fractional_wmma_packed_bf16(
+                    wcodes,wscales,woffsets,wpacked,reinterpret_cast<float*>(wbf16),wwidth,rows,1,wcols,stream);
+                if ((rows*(wcols/2))%256U==0U) {
+                    strix::dist::pack_bf16<<<(rows*(wcols/2))/256U,256,0,stream>>>(
+                        wfp32,reinterpret_cast<float*>(wref));
+                }
+                check(hipStreamSynchronize(stream));
+                if (wbf16[rows*(wcols/2)]!=0xCAFEBABEU)
+                    throw std::runtime_error("wide fractional WMMA packed BF16 row tail");
+                for (unsigned j=0; j<rows*(wcols/2); ++j) {
+                    const unsigned a=static_cast<unsigned>(strix::weight::scalar_float::bf16_encode(wfp32[2*j]));
+                    const unsigned b=static_cast<unsigned>(strix::weight::scalar_float::bf16_encode(wfp32[2*j+1]));
+                    const unsigned expect=a | (b<<16U);
+                    if (wbf16[j]!=expect ||
+                        ((rows*(wcols/2))%256U==0U && wbf16[j]!=wref[j]))
+                        throw std::runtime_error("wide fractional WMMA packed BF16 mismatch");
+                }
+                for (void* p : std::initializer_list<void*>{wx,wpacked,wfp32,wbf16,wref}) check(hipFree(p));
+            }
+            for (void* p : std::initializer_list<void*>{wcodes,wscales,woffsets}) check(hipFree(p));
         }
         // Verify gfx1151 WMMA FP16 prefill attention vs scalar causal_gate across
         // full causal and sliding-window ring-wrapped geometries (including non-64 tail).

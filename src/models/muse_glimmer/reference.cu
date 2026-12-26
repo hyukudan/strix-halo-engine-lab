@@ -654,7 +654,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                           unsigned row_offset=0, bool reuse=false, const float* precomputed_peaks=nullptr,
                           bool defer_sum=false
 #if defined(__HIPCC__)
-                          , const dist::ColChunks* col_chunks=nullptr, unsigned next_exchange_hint=0
+                          , const dist::ColChunks* col_chunks=nullptr, unsigned next_exchange_hint=0,
+                          bool pack_bf16_out=false
 #endif
                           ) {
             if (!count) count=rows;
@@ -690,8 +691,10 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             const unsigned parts=split && !peer_ ? 2 : 1;
             const auto wire_fmt=distributed ? select_wire(count, n, true) : pair::int8_g256_wire::WireFormat::fp32;
             const bool int8_wire=wire_fmt==pair::int8_g256_wire::WireFormat::int8_g256;
+            const bool bf16_wire=wire_fmt==pair::int8_g256_wire::WireFormat::bf16;
             const bool compact_wire=wire_fmt!=pair::int8_g256_wire::WireFormat::fp32;
             const bool use_wmma=!nv && wmma_ && count>0 && n%64==0 && width%(256*parts)==0;
+            const bool fuse_bf16_wire=distributed && use_wmma && bf16_wire;
             const unsigned wire_floats=static_cast<unsigned>(pair::int8_g256_wire::wire_floats(wire_fmt, std::size_t{count}*n));
             const bool fused_frag=use_wmma && !assistant_matrix && count>=16 &&
                 ((count%16)==0 || reuse || (!split && precomputed_peaks));
@@ -810,7 +813,6 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                         const auto* c_codes=codes_ptr+std::size_t{c_col_off}*(width/2);
                         const auto* c_scale=scale_ptr+std::size_t{c_col_off}*(width/256)*sizeof(__half);
                         const auto* c_offset=offset_ptr+std::size_t{c_col_off}*(width/256)*sizeof(__half);
-                        float* c_dst=dst+std::size_t{count}*c_col_off;
                         const unsigned c_wire_off=col_chunks->floats_off[c];
                         const unsigned c_wire=int8_wire ? dist::int8_g256_floats(count*c_n) : (count*c_n/2U);
                         unsigned c_next=effective_next_hint;
@@ -818,17 +820,21 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                             const unsigned next_n=(col_chunks->vec_end[c+1U]-col_chunks->vec_off[c+1U])*4U;
                             c_next=int8_wire ? dist::int8_g256_floats(count*next_n) : (count*next_n/2U);
                         }
-                        weight::launch_fractional_wmma(
-                            reinterpret_cast<const unsigned*>(c_codes),
-                            reinterpret_cast<const __half*>(c_scale),
-                            reinterpret_cast<const __half*>(c_offset),
-                            w.fragments.data(),c_dst,width,count,1,false,c_n,stream);
                         if (int8_wire) {
+                            float* c_dst=dst+std::size_t{count}*c_col_off;
+                            weight::launch_fractional_wmma(
+                                reinterpret_cast<const unsigned*>(c_codes),
+                                reinterpret_cast<const __half*>(c_scale),
+                                reinterpret_cast<const __half*>(c_offset),
+                                w.fragments.data(),c_dst,width,count,1,false,c_n,stream);
                             dist::pack_int8_g256<<<col_chunks->chunk_grps[c],64,0,stream>>>(
                                 c_dst,mapped_->local()+c_wire_off,col_chunks->chunk_grps[c]);
                         } else {
-                            dist::pack_bf16<<<(count*c_n/2U)/256U,256,0,stream>>>(
-                                c_dst,mapped_->local()+c_wire_off);
+                            weight::launch_fractional_wmma_packed_bf16(
+                                reinterpret_cast<const unsigned*>(c_codes),
+                                reinterpret_cast<const __half*>(c_scale),
+                                reinterpret_cast<const __half*>(c_offset),
+                                w.fragments.data(),mapped_->local()+c_wire_off,width,count,1,c_n,stream);
                         }
                         mapped_->record_chunk_ready(stream,c);
                         mapped_->submit_chunk_async(c,c_wire_off,c_wire,c_next);
@@ -846,10 +852,22 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                             weight::launch_fractional_fragments(src,w.fragments.data(),width,count,stream);
                         }
                     }
-                    weight::launch_fractional_wmma(
-                        reinterpret_cast<const unsigned*>(codes),reinterpret_cast<const __half*>(scale),
-                        reinterpret_cast<const __half*>(offset_ptr),
-                        w.fragments.data(),partial,width,count,parts,!distributed,n,stream);
+                    if (fuse_bf16_wire) {
+                        weight::launch_fractional_wmma_packed_bf16(
+                            reinterpret_cast<const unsigned*>(codes),reinterpret_cast<const __half*>(scale),
+                            reinterpret_cast<const __half*>(offset_ptr),
+                            w.fragments.data(),mapped_->local(),width,count,parts,n,stream);
+                    } else if (pack_bf16_out) {
+                        weight::launch_fractional_wmma_packed_bf16(
+                            reinterpret_cast<const unsigned*>(codes),reinterpret_cast<const __half*>(scale),
+                            reinterpret_cast<const __half*>(offset_ptr),
+                            w.fragments.data(),partial,width,count,parts,n,stream);
+                    } else {
+                        weight::launch_fractional_wmma(
+                            reinterpret_cast<const unsigned*>(codes),reinterpret_cast<const __half*>(scale),
+                            reinterpret_cast<const __half*>(offset_ptr),
+                            w.fragments.data(),partial,width,count,parts,!distributed,n,stream);
+                    }
                 } else
 #endif
                 {
@@ -866,7 +884,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                     if (!defer_sum)
                         dist::sum_mapped_int8_g256<<<groups,64,0,stream>>>(mapped_->local(),remote,dst,groups);
                 } else if (compact_wire) {
-                    dist::pack_bf16<<<(count*n/2)/256,256,0,stream>>>(dst,mapped_->local());
+                    if (!fuse_bf16_wire)
+                        dist::pack_bf16<<<(count*n/2)/256,256,0,stream>>>(dst,mapped_->local());
                     mapped_->submit(stream,count*n/2,effective_next_hint);
                     if (!defer_sum)
                         dist::sum_mapped_bf16<<<(count*n/2)/256,256,0,stream>>>(mapped_->local(),remote,dst);
@@ -909,8 +928,16 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 return reinterpret_cast<const unsigned short*>(packed_draft_->tensor(key).data());
             };
             auto project_draft = [&](const std::string& name, float* src, float* dst, unsigned width,
-                                     unsigned n, bool split=false, bool reuse=false) {
-                linear(name,src,dst,width,n,split,true,count,0,reuse);
+                                     unsigned n, bool split=false, bool reuse=false
+#if defined(__HIPCC__)
+                                     , bool pack_bf16_out=false
+#endif
+                                     ) {
+                linear(name,src,dst,width,n,split,true,count,0,reuse,nullptr,false
+#if defined(__HIPCC__)
+                       ,nullptr,0,pack_bf16_out
+#endif
+                       );
             };
             auto dense = [&](const std::string& key, float* src, float* dst, unsigned n) {
                 if (wmma_ && count%8==0)
@@ -926,8 +953,12 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 if (shard) {
                     const bool fc_bf16 = fc_compact_bf16(count);
                     if (fc_bf16) {
-                        project_draft("fc",w.taps.data(),y,5*hidden,hidden/2);
-                        dist::pack_bf16<<<(count*(hidden/4))/256,256,0,stream>>>(y,mapped_->local());
+                        if (wmma_ && !nv) {
+                            project_draft("fc",w.taps.data(),mapped_->local(),5*hidden,hidden/2,false,false,true);
+                        } else {
+                            project_draft("fc",w.taps.data(),y,5*hidden,hidden/2);
+                            dist::pack_bf16<<<(count*(hidden/4))/256,256,0,stream>>>(y,mapped_->local());
+                        }
                         mapped_->submit(stream,count*(hidden/4));
                         dist::concat_halves_bf16<<<(count*(hidden/4))/256,256,0,stream>>>(
                             mapped_->local(),mapped_->remote(),x,hidden/2,rank_);
@@ -2164,7 +2195,8 @@ public:
                         const void* col_chunks=nullptr,
 #endif
                         unsigned next_exchange_hint=0,
-                        bool allow_wire_compress=true) {
+                        bool allow_wire_compress=true,
+                        bool pack_bf16_out=false) {
         namespace op = strix::exec::dense_step;
         auto& w = *work_;
         const auto stream = stream_.get();
@@ -2221,8 +2253,10 @@ public:
         const auto wire_fmt = distributed ? select_wire(count, n, allow_wire_compress)
                                           : pair::int8_g256_wire::WireFormat::fp32;
         const bool int8_wire = wire_fmt == pair::int8_g256_wire::WireFormat::int8_g256;
+        const bool bf16_wire = wire_fmt == pair::int8_g256_wire::WireFormat::bf16;
         const bool compact_wire = wire_fmt != pair::int8_g256_wire::WireFormat::fp32;
         const bool use_wmma = !nv && wmma_ && count > 0 && n % 64 == 0 && width % (256 * parts) == 0;
+        const bool fuse_bf16_wire = distributed && use_wmma && bf16_wire;
         const unsigned wire_floats = static_cast<unsigned>(pair::int8_g256_wire::wire_floats(wire_fmt, std::size_t{count} * n));
         const bool fused_frag = use_wmma && !assistant_matrix && count >= 16 && (count % 16) == 0;
         const bool use_col_overlap = distributed && !assistant_matrix && !nv && use_wmma && compact_wire &&
@@ -2245,7 +2279,7 @@ public:
         }
 #else
         constexpr bool fused_frag = false;
-        (void)precomputed_peaks; (void)peak_local; (void)defer_sum; (void)col_chunks; (void)next_exchange_hint; (void)allow_wire_compress;
+        (void)precomputed_peaks; (void)peak_local; (void)defer_sum; (void)col_chunks; (void)next_exchange_hint; (void)allow_wire_compress; (void)pack_bf16_out;
 #endif
         if (!assistant_matrix && (!nv || global > 0) && !fused_frag) {
             unsigned group = nv ? 16 : width;
@@ -2307,7 +2341,6 @@ public:
                     const auto* c_codes = codes_ptr + std::size_t{c_col_off} * (width / 2);
                     const auto* c_scale = scale_ptr + std::size_t{c_col_off} * (width / 256) * sizeof(__half);
                     const auto* c_offset = offset_ptr + std::size_t{c_col_off} * (width / 256) * sizeof(__half);
-                    float* c_dst = dst + std::size_t{count} * c_col_off;
                     const unsigned c_wire_off = col_chunks->floats_off[c];
                     const unsigned c_wire = int8_wire ? dist::int8_g256_floats(count * c_n) : (count * c_n / 2U);
                     unsigned c_next = effective_next_hint;
@@ -2315,17 +2348,21 @@ public:
                         const unsigned next_n = (col_chunks->vec_end[c + 1U] - col_chunks->vec_off[c + 1U]) * 4U;
                         c_next = int8_wire ? dist::int8_g256_floats(count * next_n) : (count * next_n / 2U);
                     }
-                    weight::launch_fractional_wmma(
-                        reinterpret_cast<const unsigned*>(c_codes),
-                        reinterpret_cast<const __half*>(c_scale),
-                        reinterpret_cast<const __half*>(c_offset),
-                        w.fragments.data(), c_dst, width, count, 1, false, c_n, stream);
                     if (int8_wire) {
+                        float* c_dst = dst + std::size_t{count} * c_col_off;
+                        weight::launch_fractional_wmma(
+                            reinterpret_cast<const unsigned*>(c_codes),
+                            reinterpret_cast<const __half*>(c_scale),
+                            reinterpret_cast<const __half*>(c_offset),
+                            w.fragments.data(), c_dst, width, count, 1, false, c_n, stream);
                         dist::pack_int8_g256<<<col_chunks->chunk_grps[c], 64, 0, stream>>>(
                             c_dst, mapped_->local() + c_wire_off, col_chunks->chunk_grps[c]);
                     } else {
-                        dist::pack_bf16<<<(count * c_n / 2U) / 256U, 256, 0, stream>>>(
-                            c_dst, mapped_->local() + c_wire_off);
+                        weight::launch_fractional_wmma_packed_bf16(
+                            reinterpret_cast<const unsigned*>(c_codes),
+                            reinterpret_cast<const __half*>(c_scale),
+                            reinterpret_cast<const __half*>(c_offset),
+                            w.fragments.data(), mapped_->local() + c_wire_off, width, count, 1, c_n, stream);
                     }
                     mapped_->record_chunk_ready(stream, c);
                     mapped_->submit_chunk_async(c, c_wire_off, c_wire, c_next);
@@ -2343,10 +2380,22 @@ public:
                         weight::launch_fractional_fragments(src, w.fragments.data(), width, count, stream);
                     }
                 }
-                weight::launch_fractional_wmma(
-                    reinterpret_cast<const unsigned*>(codes), reinterpret_cast<const __half*>(scale_ptr),
-                    reinterpret_cast<const __half*>(offset_ptr),
-                    w.fragments.data(), partial, width, count, parts, !distributed, n, stream);
+                if (fuse_bf16_wire) {
+                    weight::launch_fractional_wmma_packed_bf16(
+                        reinterpret_cast<const unsigned*>(codes), reinterpret_cast<const __half*>(scale_ptr),
+                        reinterpret_cast<const __half*>(offset_ptr),
+                        w.fragments.data(), mapped_->local(), width, count, parts, n, stream);
+                } else if (pack_bf16_out) {
+                    weight::launch_fractional_wmma_packed_bf16(
+                        reinterpret_cast<const unsigned*>(codes), reinterpret_cast<const __half*>(scale_ptr),
+                        reinterpret_cast<const __half*>(offset_ptr),
+                        w.fragments.data(), partial, width, count, parts, n, stream);
+                } else {
+                    weight::launch_fractional_wmma(
+                        reinterpret_cast<const unsigned*>(codes), reinterpret_cast<const __half*>(scale_ptr),
+                        reinterpret_cast<const __half*>(offset_ptr),
+                        w.fragments.data(), partial, width, count, parts, !distributed, n, stream);
+                }
             } else
 #endif
             {
@@ -2363,7 +2412,8 @@ public:
                 if (!defer_sum)
                     dist::sum_mapped_int8_g256<<<groups, 64, 0, stream>>>(mapped_->local(), remote, dst, groups);
             } else if (compact_wire) {
-                dist::pack_bf16<<<(count * n / 2U) / 256U, 256, 0, stream>>>(dst, mapped_->local());
+                if (!fuse_bf16_wire)
+                    dist::pack_bf16<<<(count * n / 2U) / 256U, 256, 0, stream>>>(dst, mapped_->local());
                 mapped_->submit(stream, count * n / 2U, effective_next_hint);
                 if (!defer_sum)
                     dist::sum_mapped_bf16<<<(count * n / 2U) / 256U, 256, 0, stream>>>(mapped_->local(), remote, dst);
@@ -2393,8 +2443,13 @@ public:
         if (shard) {
             const bool fc_bf16 = fc_compact_bf16(count);
             if (fc_bf16) {
-                linear_batched("fc", w.taps.data(), w.y.data(), 5*hidden, hidden/2, count, false, true);
-                dist::pack_bf16<<<(count*(hidden/4U))/256U, 256, 0, stream>>>(w.y.data(), mapped_->local());
+                if (wmma_ && !plan_.nvfp4) {
+                    linear_batched("fc", w.taps.data(), mapped_->local(), 5*hidden, hidden/2, count,
+                                   false, true, false, 0, nullptr, false, nullptr, 0, true, true);
+                } else {
+                    linear_batched("fc", w.taps.data(), w.y.data(), 5*hidden, hidden/2, count, false, true);
+                    dist::pack_bf16<<<(count*(hidden/4U))/256U, 256, 0, stream>>>(w.y.data(), mapped_->local());
+                }
                 mapped_->submit(stream, count*(hidden/4U));
                 dist::concat_halves_bf16<<<(count*(hidden/4U))/256U, 256, 0, stream>>>(
                     mapped_->local(), mapped_->remote(), w.x.data(), hidden/2, rank_);
