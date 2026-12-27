@@ -1089,6 +1089,16 @@ int main(int argc, char **argv) try {
         }
     }
     size_t max_prompt_len = ids.size();
+#ifdef STRIX_NEMOCHONK_VISION
+    if (!image_path.empty()) {
+        std::ifstream pf(root + "/params.json");
+        if (!pf) throw std::runtime_error("vision: cannot open params.json");
+        const VisionConfig vcfg = parse_vision_config(std::string(std::istreambuf_iterator<char>(pf), {}));
+        const size_t max_side_cells = std::size_t{vcfg.max_image_size / vcfg.cell()};
+        // Reserve room for every merged image token plus one break/end token per row.
+        max_prompt_len += vcfg.max_grid_tokens() + max_side_cells;
+    }
+#endif
     if (distinct_prompts && concurrency > 1U) {
         for (unsigned c = 1U; c < concurrency; ++c) {
             const std::string &dp = kDistinctPool[c % kDistinctPool.size()];
