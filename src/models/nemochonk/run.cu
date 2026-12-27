@@ -1709,6 +1709,13 @@ int main(int argc, char **argv) try {
                 std::filesystem::remove(temp_desc_path, ec);
             }
             fast_model.set_tierstream_bank(ts_bank.get());
+            if (!rot_lut_dir.empty()) {
+                const auto hdr_path = std::filesystem::path(rot_lut_dir) / "moe-00.rotlut";
+                std::ifstream hf(hdr_path, std::ios::binary);
+                if (!hf) throw std::runtime_error("nemochonk rot-lut: cannot open " + hdr_path.string());
+                const auto hdr = strix::nemochonk::rot_lut::read_layer_header(hf);
+                fast_model.set_rot_lut_ts_bits(hdr.bits);
+            }
         }
 
         std::unique_ptr<strix::tier::HintPriorRecorder> hint_recorder;

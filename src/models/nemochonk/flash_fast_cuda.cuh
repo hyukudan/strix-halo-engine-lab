@@ -20,11 +20,15 @@
 #include "cuda/core/common.cuh"
 #include "cuda/core/attn_mqa_h4.cuh"
 #include "cuda/core/dense/bf16_gemv.cuh"
+#include "cuda/core/rot_lut325_cuda.cuh"
+#include "core/rot_lut225_device.hpp"
+#include "core/rot_lut275_device.hpp"
 #include "nemochonk/reference.hpp"
 #include "ragged_bank.cuh"
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/exec/gpu_rows.cuh"
+#include "strix/nemochonk/rot_lut_experts.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 #include "strix/weight/reference_checkpoint.hpp"
 #ifdef STRIX_ROW_TIERSTREAM
@@ -2079,6 +2083,338 @@ __global__ void reduce_routed_slots_kernel(const float *__restrict__ y_slots,
     mixed[r] = sum;
 }
 
+// ---------------------------------------------------------------------------
+// Opt-in H64 rot-lut (225 / 275 / 325) TierStream kernels (zero NVMe stalls,
+// ts_dg_slot() thread-0 + __shared__ broadcast for AR + MTP CUDA Graphs!)
+// ---------------------------------------------------------------------------
+namespace rot_lut_ts {
+
+struct Tables225 {
+    using Format = ::strix::core::rot_lut225::device::Pair225;
+    static constexpr auto x = ::strix::cuda::core::rot_lut325::table8(::strix::core::rot_lut225::kX);
+    static constexpr auto y = ::strix::cuda::core::rot_lut325::table8(::strix::core::rot_lut225::kY);
+    static constexpr auto x_levels = ::strix::cuda::core::rot_lut325::signed_table8(::strix::core::rot_lut225::kX);
+    static constexpr auto y_levels = ::strix::cuda::core::rot_lut325::signed_table8(::strix::core::rot_lut225::kY);
+};
+struct Tables275 {
+    using Format = ::strix::core::rot_lut275::device::Pair275;
+    static constexpr auto x = ::strix::cuda::core::rot_lut325::table(::strix::core::rot_lut275::kX);
+    static constexpr auto y = ::strix::cuda::core::rot_lut325::table(::strix::core::rot_lut275::kY);
+    static constexpr auto x_levels = ::strix::cuda::core::rot_lut325::signed_table(::strix::core::rot_lut275::kX);
+    static constexpr auto y_levels = ::strix::cuda::core::rot_lut325::signed_table(::strix::core::rot_lut275::kY);
+};
+using Warp225 = ::strix::cuda::core::rot_lut325::Warp32Of<Tables225>;
+using Warp275 = ::strix::cuda::core::rot_lut325::Warp32Of<Tables275>;
+using Warp325 = ::strix::cuda::core::rot_lut325::Warp32;
+
+inline constexpr unsigned kGroup = ::strix::core::rot_lut_pair::kGroup;       // 64
+inline constexpr unsigned kW1Groups = kLatent / kGroup;                       // 24
+inline constexpr unsigned kW1Lanes = 8U;                                      // 24 & -24
+inline constexpr unsigned kW1PanelRows = 32U / kW1Lanes;                      // 4
+inline constexpr unsigned kW1Panels = kHidden / kW1PanelRows;                 // 1792
+inline constexpr unsigned kW1KSteps = kW1Groups / kW1Lanes;                   // 3
+
+inline constexpr unsigned kW2Groups = kHidden / kGroup;                       // 112
+inline constexpr unsigned kW2Lanes = 16U;                                     // 112 & -112
+inline constexpr unsigned kW2PanelRows = 32U / kW2Lanes;                      // 2
+inline constexpr unsigned kW2Panels = kLatent / kW2PanelRows;                 // 768
+inline constexpr unsigned kW2KSteps = kW2Groups / kW2Lanes;                   // 7
+
+template <class Ops>
+__global__ void stage_a8_kernel(const float *__restrict__ input,
+                                std::int8_t *__restrict__ codes,
+                                float *__restrict__ steps,
+                                unsigned groups) {
+    ::strix::core::rot_lut325::device::stage_a8_row<Ops>(
+        ::strix::core::rot_lut325::device::StageA8{input, codes, steps, groups, nullptr, nullptr},
+        blockIdx.y);
+}
+
+// Routed W1 with thread-0 ts_dg_slot() + __shared__ broadcast (Chunk=1 / Batched T<=4).
+// Grid: (ceil(kW1Panels / 4), T * kTopK), Block: 128 (4 warps).
+template <class Ops, bool Batched = false>
+__global__ __launch_bounds__(128) void w1_routed_ts_kernel(ts_dg_device_view view,
+                                                           int gated_layer,
+                                                           const unsigned *__restrict__ routed_ids,
+                                                           const std::int8_t *__restrict__ z_codes,
+                                                           const float *__restrict__ z_steps,
+                                                           float *__restrict__ act_slots,
+                                                           float clamp) {
+    using Format = typename Ops::Format;
+    constexpr unsigned kTileBytes = Format::kTileBytes;
+    constexpr unsigned kZVecs = kLatent / 16U; // 96 uint4s (1.5 KiB)
+    __shared__ int64_t s_ts_slot;
+    __shared__ uint4 s_z_codes[kZVecs];
+    __shared__ float s_z_steps[kW1Groups];
+
+    const unsigned slot_k = blockIdx.y;
+    const unsigned tok = Batched ? (slot_k / kTopK) : 0U;
+    if (threadIdx.x == 0U) {
+        const unsigned unit = routed_ids[slot_k];
+        s_ts_slot = ts_dg_slot(&view, gated_layer, int32_t(unit));
+    }
+    const uint4 *zc_in = reinterpret_cast<const uint4 *>(z_codes + std::size_t(tok) * kLatent);
+    const float *zs_in = z_steps + std::size_t(tok) * kW1Groups;
+    if (threadIdx.x < kZVecs) s_z_codes[threadIdx.x] = __ldg(zc_in + threadIdx.x);
+    if (threadIdx.x < kW1Groups) s_z_steps[threadIdx.x] = __ldg(zs_in + threadIdx.x);
+    __syncthreads();
+
+    const int64_t ts_slot = s_ts_slot;
+    if (ts_slot < 0) return;
+
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned panel = blockIdx.x * 4U + wid;
+    if (panel >= kW1Panels) return;
+
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned within = lane & (kW1Lanes - 1U);
+    const unsigned row = panel * kW1PanelRows + (lane >> 3U);
+
+    const auto part = view.parts[0];
+    const std::uint8_t *base = static_cast<const std::uint8_t *>(part.base) + std::size_t(ts_slot) * part.stride;
+    const std::size_t tile0 = std::size_t(panel) * (kW1KSteps * kTileBytes);
+    const std::size_t tile_end = tile0 + std::size_t(kW1KSteps) * kTileBytes;
+
+    typename Format::Words pref = Format::load_global(base + tile0, lane);
+    float sum = 0.0f;
+    #pragma unroll 1
+    for (unsigned step = 0U; step < kW1KSteps; ++step) {
+        const typename Format::Words cur = pref;
+        const std::size_t next_off = tile0 + std::size_t(step + 1U) * kTileBytes;
+        const std::size_t fetch_off = (next_off < tile_end) ? next_off : (tile_end - kTileBytes);
+        if (step + 1U < kW1KSteps) pref = Format::load_global(base + fetch_off, lane);
+
+        const unsigned g = step * kW1Lanes + within;
+        const uint4 *qp = s_z_codes + g * 4U;
+        const uint4 q[4]{qp[0], qp[1], qp[2], qp[3]};
+        const float x = s_z_steps[g];
+        const float sc = Ops::widen(::strix::core::rot_lut_pair::half_bits(cur.f)) * ::strix::core::rot_lut_pair::kUnit;
+        const int dot = Format::template dot_group<Ops>(cur, q);
+        sum = fmaf(static_cast<float>(dot), sc * x, sum);
+    }
+    sum += Ops::template peer<1>(sum);
+    sum += Ops::template peer<2>(sum);
+    sum += Ops::template peer<4>(sum);
+    if (within == 0U)
+        act_slots[std::size_t(slot_k) * kHidden + row] = apply_sq_clamp(sum, clamp);
+}
+
+// Routed W2 with thread-0 ts_dg_slot() + __shared__ broadcast (Chunk=1 / Batched T<=4).
+// Grid: (ceil(kW2Panels / 4), T * kTopK), Block: 128 (4 warps).
+template <class Ops>
+__global__ __launch_bounds__(128) void w2_routed_ts_kernel(ts_dg_device_view view,
+                                                           int gated_layer,
+                                                           std::size_t w2_offset,
+                                                           const unsigned *__restrict__ routed_ids,
+                                                           const std::int8_t *__restrict__ h_codes,
+                                                           const float *__restrict__ h_steps,
+                                                           float *__restrict__ y_slots) {
+    using Format = typename Ops::Format;
+    constexpr unsigned kTileBytes = Format::kTileBytes;
+    __shared__ int64_t s_ts_slot;
+
+    const unsigned slot_k = blockIdx.y;
+    if (threadIdx.x == 0U) {
+        const unsigned unit = routed_ids[slot_k];
+        s_ts_slot = ts_dg_slot(&view, gated_layer, int32_t(unit));
+    }
+    __syncthreads();
+
+    const int64_t ts_slot = s_ts_slot;
+    if (ts_slot < 0) return;
+
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned panel = blockIdx.x * 4U + wid;
+    if (panel >= kW2Panels) return;
+
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned within = lane & (kW2Lanes - 1U);
+    const unsigned row = panel * kW2PanelRows + (lane >> 4U);
+
+    const auto part = view.parts[0];
+    const std::uint8_t *base = static_cast<const std::uint8_t *>(part.base) + std::size_t(ts_slot) * part.stride + w2_offset;
+    const std::size_t tile0 = std::size_t(panel) * (kW2KSteps * kTileBytes);
+    const std::size_t tile_end = tile0 + std::size_t(kW2KSteps) * kTileBytes;
+    const uint4 *h_c = reinterpret_cast<const uint4 *>(h_codes + std::size_t(slot_k) * kHidden);
+    const float *h_s = h_steps + std::size_t(slot_k) * kW2Groups;
+
+    typename Format::Words pref = Format::load_global(base + tile0, lane);
+    float sum = 0.0f;
+    #pragma unroll 1
+    for (unsigned step = 0U; step < kW2KSteps; ++step) {
+        const typename Format::Words cur = pref;
+        const std::size_t next_off = tile0 + std::size_t(step + 1U) * kTileBytes;
+        const std::size_t fetch_off = (next_off < tile_end) ? next_off : (tile_end - kTileBytes);
+        if (step + 1U < kW2KSteps) pref = Format::load_global(base + fetch_off, lane);
+
+        const unsigned g = step * kW2Lanes + within;
+        const uint4 *qp = h_c + g * 4U;
+        const uint4 q[4]{__ldg(qp), __ldg(qp + 1), __ldg(qp + 2), __ldg(qp + 3)};
+        const float x = __ldg(h_s + g);
+        const float sc = Ops::widen(::strix::core::rot_lut_pair::half_bits(cur.f)) * ::strix::core::rot_lut_pair::kUnit;
+        const int dot = Format::template dot_group<Ops>(cur, q);
+        sum = fmaf(static_cast<float>(dot), sc * x, sum);
+    }
+    sum += Ops::template peer<1>(sum);
+    sum += Ops::template peer<2>(sum);
+    sum += Ops::template peer<4>(sum);
+    sum += Ops::template peer<8>(sum);
+    if (within == 0U)
+        y_slots[std::size_t(slot_k) * kLatent + row] = sum;
+}
+
+// Per-expert W1/W2 for prefill (T > 4) when TierStream holds a single expert `eid`.
+template <class Ops>
+__global__ __launch_bounds__(128) void w1_expert_ts_kernel(ts_dg_device_view view,
+                                                           int gated_layer,
+                                                           unsigned eid,
+                                                           const std::int8_t *__restrict__ z_codes,
+                                                           const float *__restrict__ z_steps,
+                                                           const unsigned *__restrict__ tok_idx,
+                                                           unsigned n_rows,
+                                                           float *__restrict__ act_out,
+                                                           float clamp) {
+    using Format = typename Ops::Format;
+    constexpr unsigned kTileBytes = Format::kTileBytes;
+    __shared__ int64_t s_ts_slot;
+    if (threadIdx.x == 0U) s_ts_slot = ts_dg_slot(&view, gated_layer, int32_t(eid));
+    __syncthreads();
+    const int64_t ts_slot = s_ts_slot;
+    if (ts_slot < 0) return;
+
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned panel = blockIdx.x * 4U + wid;
+    const unsigned ri = blockIdx.y;
+    if (panel >= kW1Panels || ri >= n_rows) return;
+    const unsigned tok = tok_idx[ri];
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned within = lane & (kW1Lanes - 1U);
+    const unsigned row = panel * kW1PanelRows + (lane >> 3U);
+
+    const auto part = view.parts[0];
+    const std::uint8_t *base = static_cast<const std::uint8_t *>(part.base) + std::size_t(ts_slot) * part.stride;
+    const std::size_t tile0 = std::size_t(panel) * (kW1KSteps * kTileBytes);
+    const uint4 *z_c = reinterpret_cast<const uint4 *>(z_codes + std::size_t(tok) * kLatent);
+    const float *z_s = z_steps + std::size_t(tok) * kW1Groups;
+    float sum = 0.0f;
+    #pragma unroll 1
+    for (unsigned step = 0U; step < kW1KSteps; ++step) {
+        const typename Format::Words cur = Format::load_global(base + tile0 + std::size_t(step) * kTileBytes, lane);
+        const unsigned g = step * kW1Lanes + within;
+        const uint4 *qp = z_c + g * 4U;
+        const uint4 q[4]{__ldg(qp), __ldg(qp + 1), __ldg(qp + 2), __ldg(qp + 3)};
+        const float sc = Ops::widen(::strix::core::rot_lut_pair::half_bits(cur.f)) * ::strix::core::rot_lut_pair::kUnit;
+        sum = fmaf(static_cast<float>(Format::template dot_group<Ops>(cur, q)), sc * __ldg(z_s + g), sum);
+    }
+    sum += Ops::template peer<1>(sum);
+    sum += Ops::template peer<2>(sum);
+    sum += Ops::template peer<4>(sum);
+    if (within == 0U)
+        act_out[std::size_t(ri) * kHidden + row] = apply_sq_clamp(sum, clamp);
+}
+
+template <class Ops>
+__global__ __launch_bounds__(128) void w2_expert_ts_kernel(ts_dg_device_view view,
+                                                           int gated_layer,
+                                                           std::size_t w2_offset,
+                                                           unsigned eid,
+                                                           const std::int8_t *__restrict__ h_codes,
+                                                           const float *__restrict__ h_steps,
+                                                           const unsigned *__restrict__ slot_idx,
+                                                           unsigned n_rows,
+                                                           float *__restrict__ y_slots) {
+    using Format = typename Ops::Format;
+    constexpr unsigned kTileBytes = Format::kTileBytes;
+    __shared__ int64_t s_ts_slot;
+    if (threadIdx.x == 0U) s_ts_slot = ts_dg_slot(&view, gated_layer, int32_t(eid));
+    __syncthreads();
+    const int64_t ts_slot = s_ts_slot;
+    if (ts_slot < 0) return;
+
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned panel = blockIdx.x * 4U + wid;
+    const unsigned ri = blockIdx.y;
+    if (panel >= kW2Panels || ri >= n_rows) return;
+    const unsigned dst_slot = slot_idx[ri];
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned within = lane & (kW2Lanes - 1U);
+    const unsigned row = panel * kW2PanelRows + (lane >> 4U);
+
+    const auto part = view.parts[0];
+    const std::uint8_t *base = static_cast<const std::uint8_t *>(part.base) + std::size_t(ts_slot) * part.stride + w2_offset;
+    const std::size_t tile0 = std::size_t(panel) * (kW2KSteps * kTileBytes);
+    const uint4 *h_c = reinterpret_cast<const uint4 *>(h_codes + std::size_t(ri) * kHidden);
+    const float *h_s = h_steps + std::size_t(ri) * kW2Groups;
+    float sum = 0.0f;
+    #pragma unroll 1
+    for (unsigned step = 0U; step < kW2KSteps; ++step) {
+        const typename Format::Words cur = Format::load_global(base + tile0 + std::size_t(step) * kTileBytes, lane);
+        const unsigned g = step * kW2Lanes + within;
+        const uint4 *qp = h_c + g * 4U;
+        const uint4 q[4]{__ldg(qp), __ldg(qp + 1), __ldg(qp + 2), __ldg(qp + 3)};
+        const float sc = Ops::widen(::strix::core::rot_lut_pair::half_bits(cur.f)) * ::strix::core::rot_lut_pair::kUnit;
+        sum = fmaf(static_cast<float>(Format::template dot_group<Ops>(cur, q)), sc * __ldg(h_s + g), sum);
+    }
+    sum += Ops::template peer<1>(sum);
+    sum += Ops::template peer<2>(sum);
+    sum += Ops::template peer<4>(sum);
+    sum += Ops::template peer<8>(sum);
+    if (within == 0U)
+        y_slots[std::size_t(dst_slot) * kLatent + row] = sum;
+}
+
+template <class Ops, bool Batched>
+inline void launch_routed_pair(ts_dg_device_view view,
+                               int gated_layer,
+                               std::size_t w2_offset,
+                               unsigned T,
+                               const unsigned *d_route_ids,
+                               const float *d_z,
+                               std::int8_t *d_z_codes,
+                               float *d_z_steps,
+                               float *d_act_slots,
+                               std::int8_t *d_h_codes,
+                               float *d_h_steps,
+                               float *d_y_slots,
+                               float clamp,
+                               cudaStream_t stream) {
+    const unsigned n_slots = Batched ? (T * kTopK) : kTopK;
+    stage_a8_kernel<Ops><<<dim3((kW1Groups + 3U) / 4U, Batched ? T : 1U), 128, 0, stream>>>(
+        d_z, d_z_codes, d_z_steps, kW1Groups);
+    w1_routed_ts_kernel<Ops, Batched><<<dim3((kW1Panels + 3U) / 4U, n_slots), 128, 0, stream>>>(
+        view, gated_layer, d_route_ids, d_z_codes, d_z_steps, d_act_slots, clamp);
+    stage_a8_kernel<Ops><<<dim3((kW2Groups + 3U) / 4U, n_slots), 128, 0, stream>>>(
+        d_act_slots, d_h_codes, d_h_steps, kW2Groups);
+    w2_routed_ts_kernel<Ops><<<dim3((kW2Panels + 3U) / 4U, n_slots), 128, 0, stream>>>(
+        view, gated_layer, w2_offset, d_route_ids, d_h_codes, d_h_steps, d_y_slots);
+}
+
+template <class Ops>
+inline void launch_expert_pair(ts_dg_device_view view,
+                               int gated_layer,
+                               std::size_t w2_offset,
+                               unsigned eid,
+                               unsigned n_rows,
+                               const unsigned *toks_p,
+                               const unsigned *slots_p,
+                               const std::int8_t *d_z_codes,
+                               const float *d_z_steps,
+                               float *d_act_slots,
+                               std::int8_t *d_h_codes,
+                               float *d_h_steps,
+                               float *d_y_slots,
+                               float clamp,
+                               cudaStream_t stream) {
+    w1_expert_ts_kernel<Ops><<<dim3((kW1Panels + 3U) / 4U, n_rows), 128, 0, stream>>>(
+        view, gated_layer, eid, d_z_codes, d_z_steps, toks_p, n_rows, d_act_slots, clamp);
+    stage_a8_kernel<Ops><<<dim3((kW2Groups + 3U) / 4U, n_rows), 128, 0, stream>>>(
+        d_act_slots, d_h_codes, d_h_steps, kW2Groups);
+    w2_expert_ts_kernel<Ops><<<dim3((kW2Panels + 3U) / 4U, n_rows), 128, 0, stream>>>(
+        view, gated_layer, w2_offset, eid, d_h_codes, d_h_steps, slots_p, n_rows, d_y_slots);
+}
+
+} // namespace rot_lut_ts
+
 // Coalesced MXFP4+E8M0 planar -> BF16 dequant directly from TierStream VRAM slot!
 // Reads each expert weight byte EXACTLY ONCE (eliminates n_rows x redundant weight reads).
 __global__ void dequant_mxfp4_planar_to_bf16_ts_kernel(ts_dg_device_view view,
@@ -2652,10 +2988,20 @@ class FlashFastCudaRunner {
 
     // Expert backends (non-owning, owned by caller/Runner)
 #ifdef STRIX_ROW_TIERSTREAM
+    struct TsExpertLayout {
+        unsigned rot_lut_bits = 0;         // 0 = default planar MXFP4+E8M0; 225/275/325 = rot-lut
+        std::size_t expert_bytes = kExpertBytes;
+        std::size_t w1_bytes = kW1WBytes + kW1SBytes;
+        std::size_t w2_offset = kW2WOff;
+    };
     gpu::GatedBank *ts_bank_ = nullptr;
     tier::HintPriorRecorder *hint_prior_recorder_ = nullptr;
     std::vector<unsigned> h_capture_routes_;
     ts_dg_device_view ts_view_{};
+    unsigned rot_lut_ts_bits_ = 0;
+    TsExpertLayout ts_layout_{};
+    DevBuf<std::int8_t> d_rlut_z_codes_, d_rlut_h_codes_;
+    DevBuf<float> d_rlut_z_steps_, d_rlut_h_steps_;
     bool ts_1pass_enabled_ = true; // default on; override with STRIX_F422_TS_1PASS=0
     bool ts_t1_overlap_enabled_ = true; // default on; override with STRIX_F422_TS_T1_OVERLAP=0
     bool ts_1pass_open_ = false;
@@ -3179,6 +3525,35 @@ class FlashFastCudaRunner {
         const unsigned *toks_p = d_row_idx_.ptr + off;
         const unsigned *slots_p = d_slot_idx_.ptr + off;
 
+        if (rot_lut_ts_bits_ != 0U) {
+            d_act_slots_.ensure(std::size_t(n_rows) * kHidden);
+            d_rlut_h_codes_.ensure(std::size_t(n_rows) * kHidden);
+            d_rlut_h_steps_.ensure(std::size_t(n_rows) * rot_lut_ts::kW2Groups);
+            switch (rot_lut_ts_bits_) {
+            case 225U:
+                rot_lut_ts::launch_expert_pair<rot_lut_ts::Warp225>(
+                    ts_view_, g, ts_layout_.w2_offset, eid, n_rows, toks_p, slots_p,
+                    d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
+                    d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
+                break;
+            case 275U:
+                rot_lut_ts::launch_expert_pair<rot_lut_ts::Warp275>(
+                    ts_view_, g, ts_layout_.w2_offset, eid, n_rows, toks_p, slots_p,
+                    d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
+                    d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
+                break;
+            case 325U:
+                rot_lut_ts::launch_expert_pair<rot_lut_ts::Warp325>(
+                    ts_view_, g, ts_layout_.w2_offset, eid, n_rows, toks_p, slots_p,
+                    d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
+                    d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
+                break;
+            default:
+                throw std::runtime_error("flash_fast_cuda: unsupported rot-lut bit width");
+            }
+            return;
+        }
+
         if (n_rows == 1U) {
             d_act_slots_.ensure(kHidden);
             const dim3 g1((kHidden + 3U) / 4U, 1);
@@ -3387,8 +3762,33 @@ class FlashFastCudaRunner {
     // landing reads, then hold & run only Host/File misses.
     void run_ts_hits_then_misses(unsigned ts_slot, int g, unsigned T) {
         d_exp_w_bf16_.ensure(std::size_t(kHidden) * kLatent);
-        const std::size_t w1_bytes = std::size_t(kHidden) * (kLatent >> 1);
-        const std::size_t w2_bytes = std::size_t(kLatent) * (kHidden >> 1);
+        const std::size_t w1_bytes = (rot_lut_ts_bits_ != 0U)
+            ? ts_layout_.w1_bytes
+            : (std::size_t(kHidden) * (kLatent >> 1));
+        const std::size_t w2_bytes = (rot_lut_ts_bits_ != 0U)
+            ? (ts_layout_.expert_bytes - ts_layout_.w2_offset)
+            : (std::size_t(kLatent) * (kHidden >> 1));
+        if (rot_lut_ts_bits_ != 0U) {
+            d_rlut_z_codes_.ensure(std::size_t(T) * kLatent);
+            d_rlut_z_steps_.ensure(std::size_t(T) * rot_lut_ts::kW1Groups);
+            const dim3 gs((rot_lut_ts::kW1Groups + 3U) / 4U, T);
+            switch (rot_lut_ts_bits_) {
+            case 225U:
+                rot_lut_ts::stage_a8_kernel<rot_lut_ts::Warp225><<<gs, 128, 0, stream_>>>(
+                    d_z_.ptr, d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, rot_lut_ts::kW1Groups);
+                break;
+            case 275U:
+                rot_lut_ts::stage_a8_kernel<rot_lut_ts::Warp275><<<gs, 128, 0, stream_>>>(
+                    d_z_.ptr, d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, rot_lut_ts::kW1Groups);
+                break;
+            case 325U:
+                rot_lut_ts::stage_a8_kernel<rot_lut_ts::Warp325><<<gs, 128, 0, stream_>>>(
+                    d_z_.ptr, d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, rot_lut_ts::kW1Groups);
+                break;
+            default:
+                throw std::runtime_error("flash_fast_cuda: unsupported rot-lut bit width");
+            }
+        }
 
         // Phase 1: already-resident VRAM hits (writes into deterministic d_slot_idx_ positions).
         bool hits_held = false;
@@ -3480,7 +3880,39 @@ class FlashFastCudaRunner {
             d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale, T);
     }
 
+    template <bool Batched>
+    void launch_rot_lut_ts_routed(int g, unsigned T) {
+        switch (rot_lut_ts_bits_) {
+        case 225U:
+            rot_lut_ts::launch_routed_pair<rot_lut_ts::Warp225, Batched>(
+                ts_view_, g, ts_layout_.w2_offset, T, d_route_ids_.ptr, d_z_.ptr,
+                d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
+                d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
+            return;
+        case 275U:
+            rot_lut_ts::launch_routed_pair<rot_lut_ts::Warp275, Batched>(
+                ts_view_, g, ts_layout_.w2_offset, T, d_route_ids_.ptr, d_z_.ptr,
+                d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
+                d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
+            return;
+        case 325U:
+            rot_lut_ts::launch_routed_pair<rot_lut_ts::Warp325, Batched>(
+                ts_view_, g, ts_layout_.w2_offset, T, d_route_ids_.ptr, d_z_.ptr,
+                d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
+                d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
+            return;
+        default:
+            throw std::runtime_error("flash_fast_cuda: unsupported rot-lut bit width");
+        }
+    }
+
     void launch_routed_ts_t1(int g) {
+        if (rot_lut_ts_bits_ != 0U) {
+            launch_rot_lut_ts_routed<false>(g, 1U);
+            reduce_routed_slots_kernel<<<(kLatent + 255U) / 256U, 256, 0, stream_>>>(
+                d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale);
+            return;
+        }
         const dim3 g1((kHidden + 7U) / 8U, kTopK);
         mxfp4_w1_routed_ts_kernel<false><<<g1, 256, 0, stream_>>>(
             ts_view_, g, d_route_ids_.ptr, d_z_.ptr, d_act_slots_.ptr, kClamp);
@@ -3494,6 +3926,13 @@ class FlashFastCudaRunner {
     void launch_routed_ts_batch(int g, unsigned T) {
         const unsigned n_slots = T * kTopK;
         d_act_slots_.ensure(std::size_t(n_slots) * kHidden);
+        if (rot_lut_ts_bits_ != 0U) {
+            launch_rot_lut_ts_routed<true>(g, T);
+            const std::size_t n_mix = std::size_t(T) * kLatent;
+            reduce_routed_slots_batch_kernel<<<(n_mix + 255U) / 256U, 256, 0, stream_>>>(
+                d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale, T);
+            return;
+        }
         const dim3 g1((kHidden + 7U) / 8U, n_slots);
         mxfp4_w1_routed_ts_kernel<true><<<g1, 256, 0, stream_>>>(
             ts_view_, g, d_route_ids_.ptr, d_z_.ptr, d_act_slots_.ptr, kClamp);
@@ -4149,12 +4588,50 @@ class FlashFastCudaRunner {
 
 #ifdef STRIX_ROW_TIERSTREAM
     bool ts_1pass_enabled() const noexcept { return ts_1pass_enabled_; }
+    unsigned rot_lut_ts_bits() const noexcept { return rot_lut_ts_bits_; }
+    void set_rot_lut_ts_bits(unsigned bits) {
+        destroy_decode_graph();
+        if (bits == 0U) {
+            rot_lut_ts_bits_ = 0U;
+            ts_layout_ = TsExpertLayout{};
+            return;
+        }
+        if (!rot_lut::valid_bits(bits))
+            throw std::invalid_argument("flash_fast_cuda: invalid rot-lut bits (expected 225, 275, or 325)");
+        const auto s = rot_lut::byte_summary(static_cast<rot_lut::Bits>(bits), 1U, kHidden, kLatent, 1U);
+        if (ts_bank_ && ts_view_.parts[0].stride != 0 && std::size_t(ts_view_.parts[0].stride) != s.layer_bytes)
+            throw std::invalid_argument("flash_fast_cuda: TierStream expert stride does not match rot-lut byte_summary");
+        rot_lut_ts_bits_ = bits;
+        ts_layout_.rot_lut_bits = bits;
+        ts_layout_.w1_bytes = std::size_t(s.w1_bytes);
+        ts_layout_.w2_offset = std::size_t(s.w1_bytes);
+        ts_layout_.expert_bytes = std::size_t(s.layer_bytes);
+        constexpr unsigned kMaxRotLutT = 4U;
+        constexpr unsigned kMaxRotLutSlots = kMaxRotLutT * kTopK;
+        d_rlut_z_codes_.ensure(std::size_t(kMaxRotLutT) * kLatent);
+        d_rlut_z_steps_.ensure(std::size_t(kMaxRotLutT) * rot_lut_ts::kW1Groups);
+        d_rlut_h_codes_.ensure(std::size_t(kMaxRotLutSlots) * kHidden);
+        d_rlut_h_steps_.ensure(std::size_t(kMaxRotLutSlots) * rot_lut_ts::kW2Groups);
+        d_act_slots_.ensure(std::size_t(kMaxRotLutSlots) * kHidden);
+        std::cerr << "flash_fast_cuda: enabled TierStream " << rot_lut::bits_name(static_cast<rot_lut::Bits>(bits))
+                  << " (expert=" << ts_layout_.expert_bytes << " B, w1=" << ts_layout_.w1_bytes
+                  << " B, w2_off=" << ts_layout_.w2_offset << " B)\n";
+    }
     void set_tierstream_bank(gpu::GatedBank *bank) {
         destroy_decode_graph();
         ts_bank_ = bank;
         if (bank) {
             (void)bank->set_single_pass_tokens(ts_1pass_enabled_);
             gpu::checked(ts_dg_get_device_view(bank->context(), &ts_view_));
+            if (rot_lut_ts_bits_ == 0U) {
+                const std::uint64_t stride = std::uint64_t(ts_view_.parts[0].stride);
+                for (const rot_lut::Bits b : {rot_lut::Bits::b225, rot_lut::Bits::b275, rot_lut::Bits::b325}) {
+                    if (stride == rot_lut::byte_summary(b, 1U, kHidden, kLatent, 1U).layer_bytes) {
+                        set_rot_lut_ts_bits(static_cast<unsigned>(b));
+                        break;
+                    }
+                }
+            }
         }
     }
     void set_hint_prior_recorder(tier::HintPriorRecorder *recorder) noexcept {
