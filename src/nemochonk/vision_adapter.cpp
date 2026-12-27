@@ -472,7 +472,7 @@ weight::Status open_vision_lookup(const std::string& checkpoint_dir, const Visio
     const auto specs = vision_tensor_specs(cfg);
     weight::TensorSchema schema;
     schema.container = weight::Container::safetensors;
-    schema.version = "nemochonk-flash-vision/v1";
+    schema.version = "safetensors@1";
     schema.tensors = specs;
     const std::string index_path = (std::filesystem::path(checkpoint_dir) / "consolidated.safetensors.index.json").string();
     return out.open_safetensors_index(index_path, schema, kVisionTensorPrefixes);

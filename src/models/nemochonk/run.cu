@@ -1306,11 +1306,21 @@ int main(int argc, char **argv) try {
                 std::string why;
                 if (!vision::hip_supported(ecfg, &why))
                     throw std::runtime_error("vision: HIP encoder does not support tower config: " + why);
+                const auto vis_t0 = FastClock::now();
                 vision::Encoder enc(ecfg);
                 enc.load(ew);
+                const auto vis_t1 = FastClock::now();
                 vision::EncoderOutput hidden = enc.encode(grid, pos);
+                const auto vis_t2 = FastClock::now();
                 vision::ProjectedRows proj;
                 adapter.project(hidden, grid, enc, proj);
+                const auto vis_t3 = FastClock::now();
+                const double vis_load_ms = std::chrono::duration<double, std::milli>(vis_t1 - vis_t0).count();
+                const double vis_enc_ms = std::chrono::duration<double, std::milli>(vis_t2 - vis_t1).count();
+                const double vis_proj_ms = std::chrono::duration<double, std::milli>(vis_t3 - vis_t2).count();
+                std::cerr << "vision: HIP load " << vis_load_ms << " ms, encode " << vis_enc_ms
+                          << " ms, project " << vis_proj_ms << " ms (total "
+                          << (vis_load_ms + vis_enc_ms + vis_proj_ms) << " ms)\n";
 #else
                 throw std::runtime_error("vision: HIP vision encoder required (build with -DSTRIX_NEMOCHONK_HIP=ON -DSTRIX_NEMOCHONK_VISION=ON)");
 #endif
