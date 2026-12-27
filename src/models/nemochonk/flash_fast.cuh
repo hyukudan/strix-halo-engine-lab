@@ -2711,6 +2711,14 @@ class FlashFastRunner {
     bool dev_reduce_bufs_ = false;
     bool prof_en_ = false;
     bool pf_prof_en_ = false;
+public:
+    // Optional embedding-row splice for multimodal prefill (empty on text-only runs).
+    struct EmbedOverride {
+        std::size_t prompt_pos = 0;  // 0-based prompt token index for row 0
+        std::uint32_t rows = 0;
+        const std::uint16_t* bf16 = nullptr;  // [rows][kD], must stay valid until prefill completes
+    };
+private:
     std::vector<EmbedOverride> embed_overrides_{};
     std::size_t embed_cursor_ = 0;
     bool mtp_prof_en_ = false;
@@ -4316,12 +4324,6 @@ private:
         tp_allreduce_prefill_finish(st, exchange_batch);
     }
 
-    // Optional embedding-row splice for multimodal prefill (empty on text-only runs).
-    struct EmbedOverride {
-        std::size_t prompt_pos = 0;  // 0-based prompt token index for row 0
-        std::uint32_t rows = 0;
-        const std::uint16_t* bf16 = nullptr;  // [rows][kD], must stay valid until prefill completes
-    };
     void set_embed_override(std::vector<EmbedOverride> overrides) {
         embed_overrides_ = std::move(overrides);
     }

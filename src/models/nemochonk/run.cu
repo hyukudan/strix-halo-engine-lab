@@ -1295,8 +1295,7 @@ int main(int argc, char **argv) try {
                 if (!st) throw std::runtime_error("vision: " + st.detail);
                 vision::LookupWeights wsrc(lookup);
 
-                const std::string digest = sha256_bytes_hex(std::span<const std::byte>(
-                    reinterpret_cast<const std::byte*>(bytes.data()), bytes.size()));
+                const std::string digest = core::sha256_hex(bytes.data(), bytes.size());
                 VisionAdapter adapter(vcfg, digest);
                 vision::EncoderWeights ew;
                 adapter.bind(wsrc, ew);

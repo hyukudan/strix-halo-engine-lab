@@ -112,6 +112,7 @@ if(STRIX_NEMOCHONK_GPU)
             src/vision/decode.cpp
             src/vision/resize.cpp
             src/vision/patchify.cpp)
+        target_include_directories(strix-nemochonk-run SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
         target_compile_definitions(strix-nemochonk-run PRIVATE STRIX_NEMOCHONK_VISION=1)
         target_link_libraries(strix-nemochonk-run PRIVATE strix_vision_encoder)
         if(STRIX_NEMOCHONK_HIP)
