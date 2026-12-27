@@ -100,15 +100,15 @@ struct SnapshotGeometry {
     std::uint32_t disk_row_bytes = 0U;
     std::uint32_t payload_row_bytes = 0U;
     RowScale row_scale = RowScale::none;
-    std::vector<SnapshotTableView> tables;
-    std::optional<std::array<std::uint8_t, 16>> model_digest;
+    std::vector<SnapshotTableView> tables{};
+    std::optional<std::array<std::uint8_t, 16>> model_digest = std::nullopt;
 };
 
 struct SnapshotOptions {
-    std::filesystem::path load_path;
-    std::filesystem::path save_path;
+    std::filesystem::path load_path{};
+    std::filesystem::path save_path{};
     std::uint64_t max_bytes = kSnapshotDefaultMaxMiB << 20U;
-    std::optional<std::array<std::uint8_t, 16>> model_digest;
+    std::optional<std::array<std::uint8_t, 16>> model_digest = std::nullopt;
 };
 
 struct SnapshotLayout {

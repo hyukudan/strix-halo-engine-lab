@@ -37,7 +37,8 @@
 // Refreshed context_proposer.hpp receipt after enabling default edit_copy_scan=256 (lookup-miss fallback, STRIX_SPEC_EDIT_COPY_SCAN=0 disables); no MiniMax selector changed.
 // Refreshed lane_speculation.{hpp,cpp} receipts after forwarding ChainDrafter::price_verify and defer_draft in LaneSpeculator::Chain; no MiniMax selector changed.
 // Refreshed CMakeLists.txt (added standalone strix-f16-dense-tall-smallm-plan-tests) and src/moe_core/decode_schedule.hpp (unconditional #include <cstdint>), and added src/moe_core/grouped_mxfp4_dispatch.hpp (nemochonk HIP MXFP4 dispatch, not selected by MiniMax); no MiniMax selector changed.
-{"CMakeLists.txt", 0xe44e97402f9b45f6ULL},
+// Refreshed 6 receipts after shared-expert-partition test target (CMakeLists.txt), packed decode join split-row overlap (engine_decode.hip, pair_exchange_adapter{,_hip}.hpp), and opt-in lockstep int8_g256/16-row support (hip_moe_lockstep{,_a8}.inc); no MiniMax route selection identity changed.
+{"CMakeLists.txt", 0xd80840b4a917126cULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x047a9d7bf502ce2cULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -250,7 +251,7 @@
 {"src/minimax/engine/draft_lin.hip", 0x529136895ae4f2fdULL},
 {"src/minimax/engine/draft_lin.hpp", 0xec4e3e229649748fULL},
 {"src/minimax/engine/engine.hip", 0xfa8fa45214379647ULL},
-{"src/minimax/engine/engine_decode.hip", 0x0b9fe8482744e47dULL},
+{"src/minimax/engine/engine_decode.hip", 0x17d7ba60cfc56a70ULL},
 {"src/minimax/engine/engine_impl.hpp", 0xc00f80b753985b6aULL},
 {"src/minimax/engine/engine_prefill.hip", 0x7904c31d01816375ULL},
 {"src/minimax/engine/engine_verify.hip", 0xb0a1a3f644260369ULL},
@@ -403,8 +404,8 @@
 {"src/moe_core/hip_moe_gsq_weights.inc", 0xd960fad228155111ULL},
 {"src/moe_core/hip_moe_gsq_wmma_prefill.inc", 0xb3cb4d7dffe36241ULL},
 {"src/moe_core/hip_moe_int4_g128_w4a4.hpp", 0x538d3dd0589b6bfcULL},
-{"src/moe_core/hip_moe_lockstep.inc", 0xab741b8174d5b1a6ULL},
-{"src/moe_core/hip_moe_lockstep_a8.inc", 0xdc65b12e49657940ULL},
+{"src/moe_core/hip_moe_lockstep.inc", 0xb5c13f638aaca12fULL},
+{"src/moe_core/hip_moe_lockstep_a8.inc", 0xd839c035d5d0d001ULL},
 {"src/moe_core/hip_moe_prefill_core2.inc", 0xf712a113feeaac96ULL},
 {"src/moe_core/hip_moe_prefill_da16.inc", 0x2e62819454dfcbacULL},
 {"src/moe_core/hip_moe_prefill_g3.inc", 0x07100bd6c0512a30ULL},
@@ -547,8 +548,8 @@
 {"src/xport/kvshard_oracle.hpp", 0x4d697e20834544d7ULL},
 {"src/xport/kvshard_traits.hpp", 0x839a6f64dd19d5d0ULL},
 {"src/xport/pair_device_link.hpp", 0x1bd95bfc144f3afaULL},
-{"src/xport/pair_exchange_adapter.hpp", 0x5ec2585c7df7ccb9ULL},
-{"src/xport/pair_exchange_adapter_hip.hpp", 0x3effe05f17ef4bcaULL},
+{"src/xport/pair_exchange_adapter.hpp", 0xf828c2189ecfb7fcULL},
+{"src/xport/pair_exchange_adapter_hip.hpp", 0xa578570b6b9b2676ULL},
 {"src/xport/row_fold.hpp", 0xd95d23f0a71d3d45ULL},
 {"src/xport/row_slabs.hpp", 0x08e45a62635209f3ULL},
 {"src/xport/run_ahead.cpp", 0x5b347f8347ee56e7ULL},

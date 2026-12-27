@@ -19,7 +19,16 @@ if [ "${1:-}" = "--check-packages" ]; then
             *.deb) dpkg-deb -c "$package" >>"$listing" || exit 1 ;;
             *.rpm) rpm -qlp "$package" >>"$listing" || exit 1 ;;
             *.tar.gz) tar -tzf "$package" >>"$listing" || exit 1 ;;
-            *.zip) unzip -Z1 "$package" >>"$listing" || exit 1 ;;
+            *.zip)
+                if command -v unzip >/dev/null 2>&1; then
+                    unzip -Z1 "$package" >>"$listing" || exit 1
+                elif command -v python3 >/dev/null 2>&1 && python3 -c '' >/dev/null 2>&1; then
+                    python3 -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$package" >>"$listing" || exit 1
+                elif command -v python >/dev/null 2>&1 && python -c '' >/dev/null 2>&1; then
+                    python -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$package" >>"$listing" || exit 1
+                else
+                    tar -tf "$package" >>"$listing" || exit 1
+                fi ;;
         esac
     done
     [ "$count" -gt 0 ] || { echo 'FAIL no packages to inspect'; exit 1; }
