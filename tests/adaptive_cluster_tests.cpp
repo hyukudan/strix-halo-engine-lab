@@ -1007,7 +1007,7 @@ void n_node_decisions_and_hybrid_pd() {
 
     // Greedy DP progression on 2x fast + 1x slow:
     // C=2 -> [1,1,0], C=3 -> [2,1,0] (fast marginal +66.7 > slow +55.6), C=5 -> [2,2,1].
-    for (const auto [c, e0, e1, e2] : std::array<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t>, 3>{
+    for (const auto& [c, e0, e1, e2] : std::array<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t>, 3>{
              {{2, 1, 1, 0}, {3, 2, 1, 0}, {5, 2, 2, 1}}}) {
         ClusterDemand d{c, false, false, false, true};
         d.local_limits = {4, 4, 4};
