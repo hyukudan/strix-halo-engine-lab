@@ -29,6 +29,7 @@
 #include "strix/moe_prompt_pass_plan.hpp"
 #include "strix/spec/window_rate.hpp"
 #include "strix/spec/lookup/suffix_tail.hpp"
+#include <charconv>
 #include "strix/spec/verify/predictable_depth.hpp"
 #include "strix/spec/verify/device_window_accept.hpp"
 #include <deque>
@@ -2168,7 +2169,8 @@ public:
 #endif
             return select_bonus(law,choose.key,position,enabled);
         };
-        unsigned pos = 0, pending = 0, suffix_rows=0;
+        unsigned pos = 0, pending = 0;
+        spec::DepthSurvival depth;
 #if defined(__HIPCC__)
         // Keep asynchronous upload sources stable through the final readback.
         std::deque<PromptCommand> body_commands;
@@ -2261,7 +2263,7 @@ public:
             }
             spec::BlockProposal chain;
             const unsigned limit=std::min(block_,remaining);
-            unsigned neural=0;
+            unsigned neural=0, tail=0;
             if (planned) history->commit(emit);
             // Avoid submitting the selector if even perfect acceptance cannot
             // beat the no-proposal round at the supplied prices.
@@ -2284,16 +2286,19 @@ public:
                             return calibration.predict(temperature,j,forecasts[j]);
                         });
                 }
-                if (neural) {
-                    chain=selector.propose(pos+1,neural,policy,choose);
-                    spec::WindowExpectation<double> expectation;
-                    for (unsigned j=0;j<neural;++j) expectation.extend(calibration.predict(temperature,j,forecasts[j]));
-                    const auto tail=spec::append_suffix_tail(*history,chain.tokens,
-                        {prices,expectation.survival,expectation.tokens,1.,limit});
-                    suffix_rows+=tail;
+                if (neural) chain=selector.propose(pos+1,neural,policy,choose);
+                spec::WindowExpectation<double> expectation;
+                for (unsigned j=0;j<neural;++j) expectation.extend(calibration.predict(temperature,j,forecasts[j]));
+                const spec::SuffixTailPolicy copy_policy{prices,expectation.survival,expectation.tokens,1.,limit};
+                if (sampled) {
+                    tail=spec::append_suffix_tail(*history,chain.tokens,copy_policy);
                     for (unsigned j=0;j<tail;++j) chain.q.emplace_back(chain.tokens[neural+j]);
-                    inputs.insert(inputs.end(),chain.tokens.begin(),chain.tokens.end());
+                } else {
+                    // Only adaptive greedy verification consumes IDs without proposal laws.
+                    tail=spec::greedy_suffix_window(*history,chain.tokens,copy_policy);
+                    neural=static_cast<unsigned>(chain.tokens.size())-tail;
                 }
+                inputs.insert(inputs.end(),chain.tokens.begin(),chain.tokens.end());
             }
             bool propose=packed_draft_ && !planned && remaining>1;
             if (propose) inputs.resize(std::min(block_,remaining));
@@ -2314,17 +2319,17 @@ public:
             }
             const auto kept = (propose || sampled) ? static_cast<unsigned>(predictions.size()) : static_cast<unsigned>(spec::greedy_verified_rows(
                 std::span<const unsigned>(inputs).subspan(1),predictions,remaining,job.stop_tokens));
+            if (explore && (neural || tail)) plain=budget.retire(prices,rows,kept,block_);
             if (neural) {
-                if (explore) {
-                    // Stop maintaining draft KV once speculation is retired.
-                    plain=budget.retire(prices,rows,kept,block_);
-                }
                 const auto reached=std::min(neural,kept-unsigned(stop(predictions[kept-1])));
                 calibration.observe(temperature,std::span(forecasts).first(reached),std::min(reached,kept-1));
             }
             ++stats.cycles;
             stats.proposed += rows-1;
             stats.accepted += kept-1;
+            stats.ngram_rows += tail;
+            stats.ngram_accepted += spec::accepted_suffix_rows(neural,tail,kept-1);
+            depth.observe(rows-1,kept-1);
             if (!device_target_ && kept<rows)
                 for (unsigned i=0; i<52; ++i) cache_[i].rollback(plan_.layers[i].window,pos,kept,rows);
             if (draft_) draft_->append_context(std::span<const float>(taps_).first(kept*5*hidden),kept);
@@ -2358,7 +2363,23 @@ public:
 #endif
         if (planned) stats.engine_extra.emplace_back("selector_graph_launches",std::to_string(selector_launches_));
         if (wide_) stats.engine_extra.emplace_back("prompt_graph_launches",std::to_string(prompt_launches_));
-        if (planned) stats.engine_extra.emplace_back("suffix_proposed",std::to_string(suffix_rows));
+        if (planned) stats.engine_extra.emplace_back("suffix_proposed",std::to_string(stats.ngram_rows));
+        if (packed_draft_) {
+            auto decimal=[](float value) {
+                char buffer[64];
+                const auto result=std::to_chars(buffer,buffer+sizeof(buffer),value);
+                return std::string(buffer,result.ptr);
+            };
+            stats.engine_extra.emplace_back("assistant_theta",decimal(draft_config_.rope_theta));
+            stats.engine_extra.emplace_back("assistant_epsilon",decimal(draft_config_.eps));
+            stats.engine_extra.emplace_back("checkpoint_block",std::to_string(draft_config_.block));
+            stats.engine_extra.emplace_back("runtime_block",std::to_string(block_));
+            for (std::size_t i=0;i<depth.depths.size();++i) {
+                const auto key=std::to_string(depth.depths[i]);
+                stats.engine_extra.emplace_back("proposed_at_"+key,std::to_string(depth.proposed[i]));
+                stats.engine_extra.emplace_back("survival_at_"+key,std::to_string(depth.survived[i]));
+            }
+        }
         stats.engine_extra.emplace_back(device_target_?"target_graph_launches":"projection_graph_launches",std::to_string(graph_launches_));
         return stats;
     }
