@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/attn/causal_split.hpp"
 #include "strix/weight/formats/fractional_q4_pack.hpp"
 #include "strix/weight/formats/packed_four_device.hpp"
 
@@ -259,16 +260,25 @@ __device__ __forceinline__ void accumulate_widened(const float* a, const float* 
 // the accepted prefix is sufficient to roll back, even across ring wrap.
 // Keep each query's original online reduction order. A wave loads
 // one K,V pair for all Queries, masking each sliding window separately.
-template<unsigned Queries=1, unsigned Waves=1, bool Split=false>
+template<unsigned Queries=1, unsigned Waves=1, bool Split=false, bool HeadPair=false, bool Adaptive=false>
 __global__ void causal_gate(float* q, const float* gate, const __half* cache,
                             const unsigned* start, unsigned capacity, unsigned window,
                             unsigned heads, unsigned kv, unsigned noncausal=0,
                             float* partial=nullptr) {
     constexpr unsigned tile=Waves==1 ? 1 : 16;
     __shared__ __half staged[tile][256];
-    const unsigned base=blockIdx.y*Queries*Waves;
+    const unsigned base=blockIdx.y*(HeadPair ? 1U : Queries)*Waves;
     const unsigned row=base+threadIdx.x/32*Queries;
-    unsigned h=blockIdx.x, t=threadIdx.x%32;
+    // Paired queries share a KV head and the same absolute row.
+    static_assert(!HeadPair || (Queries==2 && Split));
+    static_assert(!Adaptive || Split);
+    constexpr unsigned row_queries=HeadPair ? 1U : Queries;
+    const unsigned stride=HeadPair ? 1U : heads;
+    unsigned h=blockIdx.x*(HeadPair ? 2U : 1U), t=threadIdx.x%32;
+    const unsigned parts=Adaptive ? attn::causal_parts(*start+row,window) : gridDim.z;
+    if constexpr (Adaptive) {
+        if (blockIdx.z>=parts) return;
+    }
 #if defined(__HIPCC__)
     const unsigned pos=*start+row;
 #endif
@@ -280,14 +290,14 @@ __global__ void causal_gate(float* q, const float* gate, const __half* cache,
     for (unsigned r=0; r<Queries; ++r) {
         peak[r]=-1e30F;
 #pragma unroll
-        for (int d=0; d<4; ++d) a[r][d]=q[i+r*heads*128+32*d];
+        for (int d=0; d<4; ++d) a[r][d]=q[i+r*stride*128+32*d];
     }
-    unsigned last=noncausal ? *start+noncausal-1 : begin+Waves*Queries-1;
+    unsigned last=noncausal ? *start+noncausal-1 : begin+Waves*row_queries-1;
     if constexpr (Split) {
-        static_assert(Queries==1 && Waves==1);
-        unsigned span=(last-first+gridDim.z)/gridDim.z;
-        first+=blockIdx.z*span;
-        if (first+span-1<last) last=first+span-1;
+        static_assert(row_queries==1 && Waves==1);
+        const auto range=attn::causal_range(first,last,parts,blockIdx.z);
+        first=range.first;
+        last=range.last;
     }
     for (unsigned p=first; p<=last; ++p) {
         const unsigned slot=(p-first)%tile;
@@ -318,7 +328,7 @@ __global__ void causal_gate(float* q, const float* gate, const __half* cache,
         }
 #pragma unroll
         for (unsigned r=0; r<Queries; ++r) {
-            if constexpr (Queries*Waves>1)
+            if constexpr (row_queries*Waves>1)
                 if ((!noncausal && p>pos+r) || (window && p+window<=pos+r)) continue;
             accumulate_widened(a[r],key,value,acc[r],peak[r],denom[r]);
         }
@@ -331,9 +341,9 @@ __global__ void causal_gate(float* q, const float* gate, const __half* cache,
     for (unsigned r=0; r<Queries; ++r) {
 #pragma unroll
         for (int d=0; d<4; ++d) {
-            unsigned col=i+r*heads*128+32*d;
+            unsigned col=i+r*stride*128+32*d;
             if constexpr (Split) {
-                auto out=partial+((row*heads+h)*gridDim.z+blockIdx.z)*132;
+                auto out=partial+((row*heads+h+r*stride)*gridDim.z+blockIdx.z)*132;
                 out[t+32*d]=acc[r][d];
                 if (!t && !d) {
                     out[128]=peak[r];
@@ -346,7 +356,7 @@ __global__ void causal_gate(float* q, const float* gate, const __half* cache,
     }
 }
 
-template<unsigned Queries=1, unsigned Waves=1, bool Split=false>
+template<unsigned Queries=1, unsigned Waves=1, bool Split=false, bool HeadPair=false, bool Adaptive=false>
 __global__ void causal_gate(float* q, const float* gate, const weight::FractionalKV* cache,
                             const unsigned* start, unsigned capacity, unsigned window,
                             unsigned heads, unsigned kv, unsigned noncausal=0,
@@ -354,9 +364,18 @@ __global__ void causal_gate(float* q, const float* gate, const weight::Fractiona
     constexpr unsigned tile=Waves==1 ? 1 : 16;
     __shared__ alignas(weight::FractionalKV) unsigned char staged_raw[tile][8][sizeof(weight::FractionalKV)];
     auto* staged=reinterpret_cast<weight::FractionalKV (*)[8]>(staged_raw);
-    const unsigned base=blockIdx.y*Queries*Waves;
+    const unsigned base=blockIdx.y*(HeadPair ? 1U : Queries)*Waves;
     const unsigned row=base+threadIdx.x/32*Queries;
-    unsigned h=blockIdx.x, t=threadIdx.x%32;
+    // Paired queries share a KV head and the same absolute row.
+    static_assert(!HeadPair || (Queries==2 && Split));
+    static_assert(!Adaptive || Split);
+    constexpr unsigned row_queries=HeadPair ? 1U : Queries;
+    const unsigned stride=HeadPair ? 1U : heads;
+    unsigned h=blockIdx.x*(HeadPair ? 2U : 1U), t=threadIdx.x%32;
+    const unsigned parts=Adaptive ? attn::causal_parts(*start+row,window) : gridDim.z;
+    if constexpr (Adaptive) {
+        if (blockIdx.z>=parts) return;
+    }
 #if defined(__HIPCC__)
     const unsigned pos=*start+row;
 #endif
@@ -368,14 +387,14 @@ __global__ void causal_gate(float* q, const float* gate, const weight::Fractiona
     for (unsigned r=0; r<Queries; ++r) {
         peak[r]=-1e30F;
 #pragma unroll
-        for (int d=0; d<4; ++d) a[r][d]=q[i+r*heads*128+32*d];
+        for (int d=0; d<4; ++d) a[r][d]=q[i+r*stride*128+32*d];
     }
-    unsigned last=noncausal ? *start+noncausal-1 : begin+Waves*Queries-1;
+    unsigned last=noncausal ? *start+noncausal-1 : begin+Waves*row_queries-1;
     if constexpr (Split) {
-        static_assert(Queries==1 && Waves==1);
-        unsigned span=(last-first+gridDim.z)/gridDim.z;
-        first+=blockIdx.z*span;
-        if (first+span-1<last) last=first+span-1;
+        static_assert(row_queries==1 && Waves==1);
+        const auto range=attn::causal_range(first,last,parts,blockIdx.z);
+        first=range.first;
+        last=range.last;
     }
     for (unsigned p=first; p<=last; ++p) {
         const unsigned slot=(p-first)%tile;
@@ -403,7 +422,7 @@ __global__ void causal_gate(float* q, const float* gate, const weight::Fractiona
         }
 #pragma unroll
         for (unsigned r=0; r<Queries; ++r) {
-            if constexpr (Queries*Waves>1)
+            if constexpr (row_queries*Waves>1)
                 if ((!noncausal && p>pos+r) || (window && p+window<=pos+r)) continue;
             accumulate_widened(a[r],key,value,acc[r],peak[r],denom[r]);
         }
@@ -416,9 +435,9 @@ __global__ void causal_gate(float* q, const float* gate, const weight::Fractiona
     for (unsigned r=0; r<Queries; ++r) {
 #pragma unroll
         for (int d=0; d<4; ++d) {
-            unsigned col=i+r*heads*128+32*d;
+            unsigned col=i+r*stride*128+32*d;
             if constexpr (Split) {
-                auto out=partial+((row*heads+h)*gridDim.z+blockIdx.z)*132;
+                auto out=partial+((row*heads+h+r*stride)*gridDim.z+blockIdx.z)*132;
                 out[t+32*d]=acc[r][d];
                 if (!t && !d) {
                     out[128]=peak[r];

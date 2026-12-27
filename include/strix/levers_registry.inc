@@ -1634,6 +1634,8 @@
 {"STRIX_MTP_WIDE_COST", "text", "site", "unclassified", ""},
 {"STRIX_MTP_WIDE_PREFIX_COMMIT", "flag", "off", "unclassified", "docs/engine/speculative/mtp-native-cli.md"},
 {"STRIX_MTP_WINDOW_COST", "text", "site", "unclassified", "docs/decisions/decision-register.md"},
+{"STRIX_MUSE_CAUSAL_ADAPTIVE", "flag", "off", "unclassified", "docs/toggles.md"},
+{"STRIX_MUSE_CAUSAL_REUSE", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_MUSE_COHORT_TILE_ROWS", "text", "site", "unclassified", ""},
 {"STRIX_MUSE_KV4_PACK", "text", "site", "unclassified", "docs/toggles.md"},
 {"STRIX_MUSE_MLP_DOWN_IU4A4", "flag", "off", "unclassified", "docs/toggles.md"},
