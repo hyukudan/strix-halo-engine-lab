@@ -1247,8 +1247,8 @@ void test_hot_snapshot_comprehensive() {
             tables_a.push_back(Table{64U + s * 32U, kRowsPerShard, pa});
 
             // Copy to different filenames + shifted file offset (portable logical keys!).
-            std::vector<std::uint8_t> shifted(256U, 0x5AU);
-            shifted.insert(shifted.end(), blobs[s].begin(), blobs[s].end());
+            std::vector<std::uint8_t> shifted(256U + blobs[s].size(), 0x5AU);
+            std::memcpy(shifted.data() + 256U, blobs[s].data(), blobs[s].size());
             const auto pb = root / ("hy4_b_moved_" + std::to_string(s) + ".bin");
             write_blob(pb, shifted);
             tables_b.push_back(Table{256U + 64U + s * 32U, kRowsPerShard, pb});
