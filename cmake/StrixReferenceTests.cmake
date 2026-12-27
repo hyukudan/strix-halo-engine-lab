@@ -111,7 +111,8 @@ if(STRIX_NEMOCHONK_GPU)
             src/nemochonk/vision_adapter.cpp
             src/vision/decode.cpp
             src/vision/resize.cpp
-            src/vision/patchify.cpp)
+            src/vision/patchify.cpp
+            src/vision/gguf_weights.cpp)
         target_include_directories(strix-nemochonk-run SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
         target_compile_definitions(strix-nemochonk-run PRIVATE STRIX_NEMOCHONK_VISION=1)
         target_link_libraries(strix-nemochonk-run PRIVATE strix_vision_encoder)
@@ -130,6 +131,25 @@ if(STRIX_NEMOCHONK_GPU)
             endif()
             target_compile_definitions(strix-nemochonk-run PRIVATE STRIX_NEMOCHONK_VISION_HIP=1)
             target_link_libraries(strix-nemochonk-run PRIVATE strix_vision_encoder_hip)
+        else()
+            find_package(CUDAToolkit REQUIRED)
+            if(NOT TARGET strix_vision_encoder_cuda)
+                add_library(strix_vision_encoder_cuda STATIC
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/vision/encoder_cuda.cu"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/core/vision/vision_tower.cu")
+                target_include_directories(strix_vision_encoder_cuda PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+                target_compile_options(strix_vision_encoder_cuda PRIVATE
+                    $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
+                if(MSVC)
+                    target_compile_options(strix_vision_encoder_cuda PRIVATE
+                        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
+                endif()
+                set_target_properties(strix_vision_encoder_cuda PROPERTIES
+                    CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+                target_link_libraries(strix_vision_encoder_cuda PUBLIC strix_vision_encoder CUDA::cublas)
+            endif()
+            target_compile_definitions(strix-nemochonk-run PRIVATE STRIX_NEMOCHONK_VISION_CUDA=1)
+            target_link_libraries(strix-nemochonk-run PRIVATE strix_vision_encoder_cuda)
         endif()
     endif()
     if(NOT STRIX_NEMOCHONK_HIP)

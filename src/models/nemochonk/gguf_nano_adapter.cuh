@@ -81,6 +81,15 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #define STRIX_GN_API(x) cuda##x
 #endif
 #include "strix/spec/draft_shortlist.hpp"
+#ifdef STRIX_NEMOCHONK_VISION
+#include "nemochonk/vision_adapter.hpp"
+#include "strix/vision/encoder.hpp"
+#include "strix/vision/gguf_weights.hpp"
+#include "strix/vision/image.hpp"
+#ifdef STRIX_NEMOCHONK_VISION_CUDA
+#include "strix/vision/encoder_cuda.hpp"
+#endif
+#endif
 
 namespace strix::nemochonk::gguf_nano {
 namespace gpu = exec::gpu_rows;
@@ -6256,11 +6265,11 @@ __global__ void embed_replicate_device_kernel(const std::uint16_t *__restrict__ 
 __global__ void embed_replicate_batch_kernel(const std::uint16_t *__restrict__ emb,
                                              const unsigned *__restrict__ d_token_ids,
                                              float *__restrict__ lanes_b, unsigned T, unsigned H,
-                                             unsigned n_lanes) {
+                                             unsigned n_lanes, unsigned local_pos = 0U) {
     const unsigned t = blockIdx.x;
     if (t >= T) return;
-    const unsigned tid = d_token_ids[t];
-    float *lbase = lanes_b + size_t(t) * n_lanes * H;
+    const unsigned tid = d_token_ids ? d_token_ids[t] : t;
+    float *lbase = lanes_b + size_t(local_pos + t) * n_lanes * H;
     for (unsigned j = threadIdx.x; j < H; j += blockDim.x) {
         const float v = bf16_to_f32(emb[size_t(tid) * H + j]);
         for (unsigned i = 0; i < n_lanes; ++i) lbase[size_t(i) * H + j] = v;
@@ -10067,6 +10076,15 @@ struct NanoRunner {
             cur_graph = nullptr;
         }
     };
+    struct EmbedOverride {
+        unsigned prompt_pos = 0U;
+        unsigned count = 0U;
+        const std::uint16_t *d_bf16_rows = nullptr;  // device pointer to [count][hidden] BF16 rows
+    };
+    std::vector<EmbedOverride> embed_overrides;
+    bool override_active = false;
+    unsigned active_override_pos0 = 0U;
+
     EpFwdGraphSeq ep_fwd_graphs[kEpMaxGraphT + 1][2];
     EpFwdGraphSeq *ep_active_seq = nullptr;
     struct EpMtpGraphPair {
@@ -13548,6 +13566,23 @@ struct NanoRunner {
         embed_replicate_batch_kernel<<<T, 256, 0, stream>>>(
             reinterpret_cast<const std::uint16_t *>(emb.dev->p), pf.d_tok_ids->p, pf.lanes->p, T, cfg.hidden,
             cfg.hc_count);
+        if (override_active && !embed_overrides.empty()) {
+            const unsigned chunk_start = active_override_pos0;
+            const unsigned chunk_end = chunk_start + T;
+            for (const auto &ov : embed_overrides) {
+                const unsigned ov_start = ov.prompt_pos;
+                const unsigned ov_end = ov.prompt_pos + ov.count;
+                const unsigned lo = std::max(ov_start, chunk_start);
+                const unsigned hi = std::min(ov_end, chunk_end);
+                if (lo >= hi || !ov.d_bf16_rows) continue;
+                const unsigned local_pos = lo - chunk_start;
+                const unsigned src_row = lo - ov_start;
+                const unsigned n_rows = hi - lo;
+                embed_replicate_batch_kernel<<<n_rows, 256, 0, stream>>>(
+                    ov.d_bf16_rows + size_t(src_row) * cfg.hidden,
+                    nullptr, pf.lanes->p, n_rows, cfg.hidden, cfg.hc_count, local_pos);
+            }
+        }
         prof_dec_mark(&dec_prof.embed_ms);
     }
 
@@ -14776,6 +14811,8 @@ inline int run_main(int argc, char **argv) {
 #endif
     std::vector<std::string> shard_paths;
     std::string model_dir, mtp_path, prompt_ids_str = "1";
+    std::string vision_path;
+    std::vector<std::string> image_paths;
     bool prompt_ids_set = false;
     unsigned max_tokens = 128, ctx = 8192, prefill_chunk = 2048, mtp_draft = 0, prompt_fill = 0, screened_bits = 0;
     unsigned concurrency = 1U;
@@ -14821,6 +14858,8 @@ inline int run_main(int argc, char **argv) {
         else if (a == "--distinct-prompts") distinct_prompts = true;
         else if (a == "--prefill-chunk") { prefill_chunk = unsigned(std::stoul(next())); prefill_chunk_set = true; }
         else if (a == "--mtp") mtp_path = next();
+        else if (a == "--vision") vision_path = next();
+        else if (a == "--image") image_paths.push_back(next());
         else if (a == "--mtp-draft" || a == "--mtp-max-drafts") { mtp_draft = unsigned(std::stoul(next())); mtp_draft_set = true; }
         else if (a == "--mtp-h-first") mtp_h_first = true;
         else if (a == "--mtp-pre-norm") mtp_pre_norm = true;
@@ -14865,6 +14904,8 @@ inline int run_main(int argc, char **argv) {
                       << "  --distinct-prompts         Populate each concurrent slot with a distinct prompt (and print expert stats)\n"
                       << "  --prefill-chunk <N>        Prefill chunk size (default: HIP 4096 (2048 if <4 GiB free), HIP EP2 2048, CUDA 8192 (2048 if <12 GiB free); 1=ref)\n"
                       << "  --mtp <path>               MTP BF16 GGUF (blk.40.* only)\n"
+                      << "  --vision <mmproj.gguf>     Pixtral vision tower GGUF (BF16/F32)\n"
+                      << "  --image <path>             Input image (PNG/JPEG, repeatable for multi-image)\n"
                       << "  --mtp-draft <K>            MTP draft depth 0..3 (default: 0 or 1 in fast/turbo w/ --mtp)\n"
                       << "  --no-graph/--no-hip-graphs Disable CUDA/HIP Graphs\n"
                       << "  --profile-prefill          Print event-based prefill profile\n"
@@ -15091,6 +15132,128 @@ inline int run_main(int argc, char **argv) {
         prompt[0] = set.cfg.bos_id;
     }
     if (prompt.empty()) prompt.push_back(set.cfg.bos_id);
+    if (!image_paths.empty() && vision_path.empty())
+        throw std::invalid_argument("--image requires --vision MMPROJ.gguf");
+    std::unique_ptr<gpu::Buffer<std::uint16_t>> d_vision_rows;
+#ifdef STRIX_NEMOCHONK_VISION
+    if (!image_paths.empty()) {
+        if (concurrency > 1U)
+            throw std::invalid_argument("--image currently supports --concurrency 1");
+        if (distinct_prompts)
+            throw std::invalid_argument("--image is not compatible with --distinct-prompts");
+        const auto vt0 = Clock::now();
+        vision::GgufWeights vw(std::filesystem::path(vision_path), vision_gguf_limits());
+        VisionRecipe recipe;
+        const VisionConfig vcfg = parse_gguf_vision_config(vw.info(), &recipe);
+        if (vcfg.text_hidden_size != set.cfg.hidden) {
+            throw std::runtime_error("vision: projection_dim (" + std::to_string(vcfg.text_hidden_size) +
+                                     ") != language hidden (" + std::to_string(set.cfg.hidden) + ")");
+        }
+        VisionAdapter adapter(vcfg, std::string(64, '0'), recipe);
+        vision::EncoderWeights ew;
+        adapter.bind_gguf(vw, ew);
+        const vision::EncoderConfig ecfg = adapter.config();
+        std::unique_ptr<vision::EncoderBackend> enc;
+#ifdef STRIX_NEMOCHONK_VISION_CUDA
+        {
+            std::string why;
+            if (!vision::cuda_supported(ecfg, &why))
+                throw std::runtime_error("vision: CUDA encoder does not support tower config: " + why);
+            auto cuda_enc = std::make_unique<vision::CudaEncoder>(ecfg);
+            cuda_enc->load(ew);
+            enc = std::move(cuda_enc);
+        }
+#elif defined(STRIX_NEMOCHONK_VISION_HIP)
+        {
+            std::string why;
+            if (!vision::hip_supported(ecfg, &why))
+                throw std::runtime_error("vision: HIP encoder does not support tower config: " + why);
+            auto hip_enc = std::make_unique<vision::Encoder>(ecfg);
+            hip_enc->load(ew);
+            enc = std::move(hip_enc);
+        }
+#else
+        enc = std::make_unique<vision::ReferenceEncoder>(ecfg, ew);
+#endif
+        const double vload_ms = std::chrono::duration<double, std::milli>(Clock::now() - vt0).count();
+
+        // Insert image tokens sequentially after [INST] (token 3), else after <s>, else at 0.
+        size_t insert_at = (!prompt.empty() && prompt[0] == set.cfg.bos_id) ? 1U : 0U;
+        {
+            const auto it = std::find(prompt.begin(), prompt.end(), 3U /* [INST] */);
+            if (it != prompt.end()) insert_at = static_cast<size_t>(it - prompt.begin()) + 1U;
+        }
+        std::vector<std::uint16_t> all_bf16;
+        struct PendingSpan {
+            unsigned prompt_pos = 0U;
+            unsigned count = 0U;
+            size_t row_offset = 0U;
+        };
+        std::vector<PendingSpan> spans;
+        size_t total_img_tokens = 0U;
+        const auto vt1 = Clock::now();
+        for (size_t idx = 0; idx < image_paths.size(); ++idx) {
+            const std::string &img_path = image_paths[idx];
+            std::ifstream imf(img_path, std::ios::binary);
+            if (!imf) throw std::runtime_error("vision: cannot open --image " + img_path);
+            const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(imf)), {});
+            const vision::Image img = vision::decode(bytes);
+            const vision::PatchGrid grid = adapter.patches(img);
+            const vision::PositionInputs pos_in = adapter.positions(ecfg, ew, grid);
+            vision::EncoderOutput hidden = enc->encode(grid, pos_in);
+            vision::ProjectedRows proj;
+            adapter.project(hidden, grid, *enc, proj);
+            const vision::SpanLayout lay = adapter.layout(grid);
+            const auto img_tokens = build_image_prompt_tokens(lay.grid_h, lay.grid_w, vcfg);
+            const size_t base_row = all_bf16.size() / vcfg.text_hidden_size;
+            all_bf16.insert(all_bf16.end(), proj.bf16.begin(), proj.bf16.end());
+
+            prompt.insert(prompt.begin() + static_cast<std::ptrdiff_t>(insert_at),
+                          img_tokens.begin(), img_tokens.end());
+            size_t row_cursor = 0U;
+            for (size_t k = 0; k < img_tokens.size();) {
+                if (img_tokens[k] != vcfg.image_token_id) { ++k; continue; }
+                size_t run_end = k;
+                while (run_end < img_tokens.size() && img_tokens[run_end] == vcfg.image_token_id) ++run_end;
+                const unsigned n_run = static_cast<unsigned>(run_end - k);
+                spans.push_back({static_cast<unsigned>(insert_at + k), n_run, base_row + row_cursor});
+                row_cursor += n_run;
+                k = run_end;
+            }
+            if (row_cursor != proj.rows)
+                throw std::runtime_error("vision: image token count mismatch for " + img_path);
+            insert_at += img_tokens.size();
+            total_img_tokens += proj.rows;
+            std::cout << "Vision [" << idx << "] " << img_path << " (" << img.width << "x" << img.height
+                      << ") -> patches " << grid.grid_h << "x" << grid.grid_w
+                      << ", grid " << lay.grid_h << "x" << lay.grid_w
+                      << " (" << proj.rows << " rows, " << img_tokens.size() << " tokens, "
+                      << enc->arithmetic() << ")\n";
+        }
+        const double venc_ms = std::chrono::duration<double, std::milli>(Clock::now() - vt1).count();
+        std::cout << "Vision summary: " << image_paths.size() << " image(s), " << total_img_tokens
+                  << " merged rows, max_image_size=" << vcfg.max_image_size
+                  << ", load=" << std::fixed << std::setprecision(1) << vload_ms
+                  << " ms, encode=" << venc_ms << " ms\n";
+        d_vision_rows = std::make_unique<gpu::Buffer<std::uint16_t>>(all_bf16.size());
+        gpu::check(STRIX_GN_API(MemcpyAsync)(d_vision_rows->p, all_bf16.data(),
+                                             all_bf16.size() * sizeof(std::uint16_t),
+                                             STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+        runner.embed_overrides.clear();
+        runner.embed_overrides.reserve(spans.size());
+        for (const auto &sp : spans) {
+            runner.embed_overrides.push_back({
+                sp.prompt_pos, sp.count, d_vision_rows->p + sp.row_offset * vcfg.text_hidden_size
+            });
+        }
+        // Release vision tower VRAM before prefill/KV allocation if needed.
+        enc.reset();
+        gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+    }
+#else
+    if (!image_paths.empty() || !vision_path.empty())
+        throw std::invalid_argument("--vision/--image requires building with -DSTRIX_NEMOCHONK_VISION=ON");
+#endif
     std::vector<std::vector<unsigned>> distinct_slot_prompts;
     size_t max_prompt_len = prompt.size();
     if (distinct_prompts && concurrency > 1U) {
@@ -15389,7 +15552,10 @@ inline int run_main(int argc, char **argv) {
         gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos, sizeof(unsigned),
                                              STRIX_GN_API(MemcpyHostToDevice), runner.stream));
         const double chunk_t0 = profile_prefill ? std::chrono::duration<double>(Clock::now() - p0).count() : 0.0;
+        runner.override_active = !runner.embed_overrides.empty();
+        runner.active_override_pos0 = pos;
         runner.forward_batch_device(t, runner.d_pos.p, false);
+        runner.override_active = false;
         if (profile_prefill) {
             gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
             const double chunk_dt = std::chrono::duration<double>(Clock::now() - p0).count() - chunk_t0;

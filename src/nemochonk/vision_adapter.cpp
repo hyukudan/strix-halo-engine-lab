@@ -145,6 +145,112 @@ VisionConfig parse_vision_config(std::string_view params_json_text) {
     return c;
 }
 
+gguf::Limits vision_gguf_limits() {
+    gguf::Limits lim;
+    lim.max_retained_array_elements = 16;
+    return lim;
+}
+
+VisionConfig parse_gguf_vision_config(const gguf::FileInfo& info, VisionRecipe* recipe_out) {
+    auto req_meta = [&](const char* key) -> const gguf::MetadataEntry& {
+        const auto* e = info.find_metadata(key);
+        if (!e) bad(std::string("missing GGUF metadata key ") + key);
+        return *e;
+    };
+    auto req_u32_g = [&](const char* key) -> unsigned {
+        const auto& e = req_meta(key);
+        std::uint64_t v = 0;
+        if (e.unsigned_value) {
+            v = *e.unsigned_value;
+        } else if (e.signed_value && *e.signed_value >= 0) {
+            v = static_cast<std::uint64_t>(*e.signed_value);
+        } else {
+            bad(std::string("expected unsigned integer for ") + key);
+        }
+        if (v > std::numeric_limits<unsigned>::max()) bad(std::string("value out of range for ") + key);
+        return static_cast<unsigned>(v);
+    };
+    auto req_f32_g = [&](const char* key) -> float {
+        const auto& e = req_meta(key);
+        if (!e.floating_value) bad(std::string("expected float for ") + key);
+        const double d = *e.floating_value;
+        if (!std::isfinite(d)) bad(std::string("non-finite value for ") + key);
+        return static_cast<float>(d);
+    };
+    auto req_str_g = [&](const char* key) -> const std::string& {
+        const auto& e = req_meta(key);
+        if (!e.string_value) bad(std::string("expected string for ") + key);
+        return *e.string_value;
+    };
+    auto req_bool_g = [&](const char* key) -> bool {
+        const auto& e = req_meta(key);
+        if (!e.boolean_value) bad(std::string("expected boolean for ") + key);
+        return *e.boolean_value;
+    };
+
+    if (req_str_g("general.architecture") != "clip") bad("expected general.architecture=clip");
+    if (!req_bool_g("clip.has_vision_encoder")) bad("clip.has_vision_encoder is false");
+    if (req_str_g("clip.projector_type") != "pixtral") bad("expected clip.projector_type=pixtral");
+
+    VisionConfig c;
+    c.image_token_id = 10U;
+    c.image_break_token_id = 12U;
+    c.image_end_token_id = 13U;
+    c.num_hidden_layers = req_u32_g("clip.vision.block_count");
+    c.hidden_size = req_u32_g("clip.vision.embedding_length");
+    c.intermediate_size = req_u32_g("clip.vision.feed_forward_length");
+    c.num_attention_heads = req_u32_g("clip.vision.attention.head_count");
+    c.patch_size = req_u32_g("clip.vision.patch_size");
+    c.num_channels = 3U;
+    c.image_size = req_u32_g("clip.vision.image_size");
+    if (const auto* pre = info.find_metadata("clip.vision.preproc_image_size")) {
+        if (pre->unsigned_value && *pre->unsigned_value > 0)
+            c.max_image_size = static_cast<unsigned>(*pre->unsigned_value);
+        else if (pre->signed_value && *pre->signed_value > 0)
+            c.max_image_size = static_cast<unsigned>(*pre->signed_value);
+        else
+            c.max_image_size = c.image_size;
+    } else {
+        c.max_image_size = c.image_size;
+    }
+    c.rope_theta = req_f32_g("clip.rope.freq_base");
+    c.spatial_merge_size = req_u32_g("clip.vision.spatial_merge_size");
+    c.rms_norm_eps = req_f32_g("clip.vision.attention.layer_norm_epsilon");
+    c.text_hidden_size = req_u32_g("clip.vision.projection_dim");
+    c.add_pre_mm_projector_layer_norm = false;
+    c.adapter_bias = false;
+    c.projector_gelu_tanh_approximate = true;
+    for (const auto& t : info.tensors) {
+        if (t.name == "mm.input_norm.weight") c.add_pre_mm_projector_layer_norm = true;
+        if (t.name == "mm.1.bias" || t.name == "mm.2.bias") c.adapter_bias = true;
+    }
+    validate_vision_config(c);
+
+    if (recipe_out) {
+        VisionRecipe r;
+        if (const auto* m = info.find_metadata("clip.vision.image_mean")) {
+            if (m->floating_array.size() == 3U) {
+                for (size_t i = 0; i < 3U; ++i) r.mean[i] = static_cast<float>(m->floating_array[i]);
+            }
+        }
+        if (const auto* s = info.find_metadata("clip.vision.image_std")) {
+            if (s->floating_array.size() == 3U) {
+                for (size_t i = 0; i < 3U; ++i) r.stddev[i] = static_cast<float>(s->floating_array[i]);
+            }
+        }
+        if (const auto* alg = info.find_metadata("clip.vision.image_resize_algo"); alg && alg->string_value) {
+            if (*alg->string_value == "bilinear") r.resampler = {vision::Filter::bilinear, true};
+            else r.resampler = {vision::Filter::bicubic, true};
+        }
+        r.swiglu_gate_first = true;
+        r.rope_pairing = vision::EncoderConfig::RopePairing::adjacent;
+        r.merge_row_major = true;
+        r.pixels_bf16 = false;
+        *recipe_out = r;
+    }
+    return c;
+}
+
 std::vector<weight::TensorSpec> vision_tensor_specs(const VisionConfig& c) {
     validate_vision_config(c);
     constexpr std::string_view kDtype = "BF16";
@@ -363,6 +469,74 @@ void VisionAdapter::bind(vision::WeightSource& s, vision::EncoderWeights& w) {
         adapter_b_out_ = s.tensor("vision_language_adapter.w_out.bias");
         check_shape(adapter_b_in_, D, 1, "vision_language_adapter.w_in.bias");
         check_shape(adapter_b_out_, D, 1, "vision_language_adapter.w_out.bias");
+    } else {
+        adapter_b_in_ = {};
+        adapter_b_out_ = {};
+    }
+}
+
+void VisionAdapter::bind_gguf(vision::WeightSource& s, vision::EncoderWeights& w) {
+    w = {};
+    const std::size_t H = config_.hidden_size;
+    const std::size_t M = config_.intermediate_size;
+    const std::size_t P = std::size_t{config_.num_channels} * config_.patch_size * config_.patch_size;
+    const std::size_t D = config_.text_hidden_size;
+    const std::size_t merge_in = config_.merge_input_size();
+
+    w.patch_w = s.tensor("v.patch_embd.weight");
+    check_shape(w.patch_w, H, P, "v.patch_embd.weight");
+
+    w.embed_norm_w = s.tensor("v.pre_ln.weight");
+    check_shape(w.embed_norm_w, H, 1, "v.pre_ln.weight");
+
+    w.blocks.resize(config_.num_hidden_layers);
+    for (unsigned l = 0; l < config_.num_hidden_layers; ++l) {
+        const std::string p = "v.blk." + std::to_string(l) + ".";
+        vision::BlockWeights& b = w.blocks[l];
+        b.norm1_w = s.tensor(p + "ln1.weight");
+        check_shape(b.norm1_w, H, 1, "ln1.weight");
+
+        const vision::Tensor wq = s.tensor(p + "attn_q.weight");
+        const vision::Tensor wk = s.tensor(p + "attn_k.weight");
+        const vision::Tensor wv = s.tensor(p + "attn_v.weight");
+        check_shape(wq, H, H, "attn_q.weight");
+        check_shape(wk, H, H, "attn_k.weight");
+        check_shape(wv, H, H, "attn_v.weight");
+        b.qkv_w = concat_rows_owned(w, {wq, wk, wv}, H, "qkv_w");
+
+        b.out_w = s.tensor(p + "attn_out.weight");
+        check_shape(b.out_w, H, H, "attn_out.weight");
+
+        b.norm2_w = s.tensor(p + "ln2.weight");
+        check_shape(b.norm2_w, H, 1, "ln2.weight");
+
+        const vision::Tensor w1 = s.tensor(p + "ffn_gate.weight");
+        const vision::Tensor w3 = s.tensor(p + "ffn_up.weight");
+        check_shape(w1, M, H, "ffn_gate.weight");
+        check_shape(w3, M, H, "ffn_up.weight");
+        b.mlp1_w = concat_rows_owned(w, {w1, w3}, H, "mlp1_w");
+
+        b.mlp2_w = s.tensor(p + "ffn_down.weight");
+        check_shape(b.mlp2_w, H, M, "ffn_down.weight");
+    }
+
+    if (config_.add_pre_mm_projector_layer_norm) {
+        pre_norm_w_ = s.tensor("mm.input_norm.weight");
+        check_shape(pre_norm_w_, H, 1, "mm.input_norm.weight");
+    } else {
+        pre_norm_w_ = {};
+    }
+    merge_w_ = s.tensor("mm.patch_merger.weight");
+    check_shape(merge_w_, H, merge_in, "mm.patch_merger.weight");
+    adapter_w_in_ = s.tensor("mm.1.weight");
+    check_shape(adapter_w_in_, D, H, "mm.1.weight");
+    adapter_w_out_ = s.tensor("mm.2.weight");
+    check_shape(adapter_w_out_, D, D, "mm.2.weight");
+    if (config_.adapter_bias) {
+        adapter_b_in_ = s.tensor("mm.1.bias");
+        adapter_b_out_ = s.tensor("mm.2.bias");
+        check_shape(adapter_b_in_, D, 1, "mm.1.bias");
+        check_shape(adapter_b_out_, D, 1, "mm.2.bias");
     } else {
         adapter_b_in_ = {};
         adapter_b_out_ = {};
