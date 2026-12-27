@@ -14,6 +14,34 @@ void check(bool ok) {
     if (!ok) throw std::runtime_error("suffix tail invariant failed");
 }
 
+void hybrid() {
+    const Ids prompt{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17};
+    DualSam sam(prompt);
+    sam.commit(std::span(prompt).first(12));
+    const std::array costs{0.,1.4,2.4,3.4,1.4,5.};
+    SuffixTailPolicy policy{costs,1.,1.,1.,5};
+    Ids chain;
+    check(greedy_suffix_window(sam,chain,policy)==3 && chain==Ids{13,14,15});
+    chain={99,98,97};
+    policy.expected=1.2;
+    policy.survival=.01;
+    check(greedy_suffix_window(sam,chain,policy)==3 && chain==Ids{13,14,15});
+    policy.expected=4.;
+    check(greedy_suffix_window(sam,chain,policy)==0 && chain==Ids{13,14,15});
+    chain={13};
+    policy.expected=2.;
+    policy.survival=1.;
+    check(greedy_suffix_window(sam,chain,policy)==2 && chain==Ids{13,14,15});
+    DepthSurvival depth;
+    depth.observe(15,8);
+    depth.observe(4,3);
+    check(depth.proposed[0]==2 && depth.survived[0]==1 && depth.survived[1]==1 &&
+          depth.survived[2]==0 && depth.proposed[3]==1 && depth.survived[3]==0);
+    check(accepted_suffix_rows(1,2,0)==0 && accepted_suffix_rows(1,2,1)==0 &&
+          accepted_suffix_rows(1,2,2)==1 && accepted_suffix_rows(1,2,4)==2 &&
+          accepted_suffix_rows(0,3,3)==3);
+}
+
 void gates() {
     const Ids anchor{1,2,3,4,5,6,7,8};
     auto run = [&](Ids history, SuffixTailPolicy policy) {
@@ -132,6 +160,7 @@ void replay(std::string_view name, std::string_view before, std::string_view aft
 }
 
 int main() {
+    hybrid();
     gates();
     exactness();
     replay("edit","The cache holds 32 entries. Expire stale records after ten minutes.",

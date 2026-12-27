@@ -25,15 +25,17 @@ struct SuffixTailPolicy {
     unsigned wide_single_match = 12;
 };
 
+namespace detail {
 // The caller admits the neural chain first. A miss, a price cliff or an
 // exhausted budget can only suppress new rows, never censor a neural draw.
 // The index contains committed history through the anchor, excluding chain.
 template<class Draft>
-[[nodiscard]] unsigned append_suffix_tail(const DualSam& sam, std::vector<Draft>& chain,
-                                          const SuffixTailPolicy& policy) {
+[[nodiscard]] unsigned scan_suffix_tail(const DualSam& sam, std::vector<Draft>& chain,
+                                          const SuffixTailPolicy& policy,
+                                          double* best_rate) {
     static_assert(std::is_same_v<Draft, TokenDraft> || std::is_same_v<Draft, std::uint32_t>);
     auto cap = policy.max_total_rows;
-    if (!policy.top_k || chain.empty() || policy.cost.empty() ||
+    if (!policy.top_k || (chain.empty() && (!best_rate || std::is_same_v<Draft, TokenDraft>)) || policy.cost.empty() ||
         !(policy.survival > 0 && policy.survival <= 1 && policy.prior > 0 && policy.prior <= 1 &&
           policy.expected >= 1 && std::isfinite(policy.expected))) return 0;
     if (policy.route_budget) cap = std::min(cap, policy.route_budget / policy.top_k);
@@ -62,7 +64,7 @@ template<class Draft>
     double survival = policy.survival, expected = policy.expected;
     const bool wide = (copy.match_len >= policy.wide_match && copy.hit_count >= 2) ||
                       copy.match_len >= policy.wide_single_match;
-    unsigned added = 0;
+    unsigned added = 0, selected = 0;
     for (auto token : copy.ids()) {
         // In the winning index each occurrence of anchor + copied prefix
         // maps to one anchor occurrence. Losing even one vote (including
@@ -78,7 +80,7 @@ template<class Draft>
         const double gain = survival * policy.prior * confidence;
         const double current = policy.cost[rows], following = policy.cost[rows + 1];
         if (!(current > 0 && following > 0 && std::isfinite(current) && std::isfinite(following) &&
-              gain > expected * (following - current) / current)) break;
+              (best_rate || gain > expected * (following - current) / current))) break;
         if constexpr (std::is_same_v<Draft, TokenDraft>) {
             chain.push_back(TokenDraft{chain.back().position + 1, token,
                 make_token_distribution_from_probabilities(std::array{token}, std::array{1.}), {}});
@@ -89,9 +91,61 @@ template<class Draft>
         ++rows;
         expected += gain;
         survival = gain;
+        // Packed prices can dip after a costly intermediate row. In greedy
+        // search score each supported endpoint against the incumbent.
+        if (best_rate && expected / following > *best_rate) {
+            *best_rate = expected / following;
+            selected = added;
+        }
         if (!wide || votes != copy.hit_count) break;
     }
+    if (best_rate) {
+        chain.erase(chain.end() - (added - selected), chain.end());
+        return selected;
+    }
     return added;
+}
+
+} // namespace detail
+
+template<class Draft>
+[[nodiscard]] unsigned append_suffix_tail(const DualSam& sam, std::vector<Draft>& chain,
+                                          const SuffixTailPolicy& policy) {
+    return detail::scan_suffix_tail(sam, chain, policy, nullptr);
+}
+
+// Greedy only. Compare a continuation and an independent copy against
+// the admitted neural window. Ties preserve the earlier proposal.
+inline unsigned greedy_suffix_window(const DualSam& sam, std::vector<std::uint32_t>& chain,
+                                     SuffixTailPolicy policy) {
+    const auto rows = chain.size() + 1;
+    if (rows > policy.max_total_rows || rows >= policy.cost.size() ||
+        !(policy.cost[rows] > 0 && std::isfinite(policy.cost[rows]))) return 0;
+    double rate = policy.expected / policy.cost[rows];
+    const auto tail = detail::scan_suffix_tail(sam, chain, policy, &rate);
+    if (rows == 1) return tail;
+    std::vector<std::uint32_t> independent;
+    policy.expected = policy.survival = 1.;
+    const auto copied = detail::scan_suffix_tail(sam, independent, policy, &rate);
+    if (!copied) return tail;
+    chain.swap(independent);
+    return copied;
+}
+
+struct DepthSurvival {
+    static constexpr std::array depths{4U, 8U, 12U, 15U};
+    std::array<std::uint64_t, depths.size()> proposed{}, survived{};
+
+    void observe(unsigned drafts, unsigned accepted) {
+        for (std::size_t i = 0; i < depths.size(); ++i) {
+            proposed[i] += drafts >= depths[i];
+            survived[i] += accepted >= depths[i];
+        }
+    }
+};
+
+inline unsigned accepted_suffix_rows(unsigned neural, unsigned suffix, unsigned accepted) {
+    return accepted > neural ? std::min(suffix, accepted - neural) : 0U;
 }
 
 } // namespace strix::spec
