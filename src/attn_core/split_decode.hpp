@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/attn/causal_split.hpp"
 // Shared HIP split-K decode attention over a dense causal GQA cache (FAST family; backend-neutral plan
 // strix/attn/split_decode_plan.hpp, KV-form trait src/attn_core/shadow_kv_read.hpp, contract strix/attn/cache_shadow.hpp).
 //
@@ -414,18 +415,23 @@ inline void attend(const Args& a, const float* q, const Kv& kv, Read read, float
 // zero mass. Broadcast the rescaled masses in fixed sequence order.
 inline constexpr unsigned gate_parts=32;
 inline constexpr unsigned gate_workspace=gate_parts*132;
-template<unsigned Dim>
-__global__ void combine_gate(float* q, const float* gate, const float* partial) {
+template<unsigned Dim, bool Adaptive=false>
+__global__ void combine_gate(float* q, const float* gate, const float* partial,
+                             const unsigned* start=nullptr, unsigned heads=0, unsigned window=0) {
     static_assert(Dim == 128);
     unsigned lane=threadIdx.x, head=blockIdx.x;
     partial+=head*gate_workspace;
-    float peak=partial[lane*132+Dim], top=peak;
+    // Preserve the maximum stride. Inactive lanes contribute neutral states
+    // without touching stale scratch from previous graph replays.
+    const unsigned parts=Adaptive ? attn::causal_parts(*start+head/heads,window) : gate_parts;
+    const bool active=!Adaptive || lane<parts;
+    float peak=active ? partial[lane*132+Dim] : -1e30F, top=peak;
     for (unsigned d=16; d; d/=2) top=fmaxf(top,__shfl_xor(top,d,32));
     float scale=expf(peak-top);
-    float mass=partial[lane*132+Dim+1]*scale;
+    float mass=active ? partial[lane*132+Dim+1]*scale : 0.F;
     for (unsigned d=16; d; d/=2) mass+=__shfl_xor(mass,d,32);
     float sum[4]{};
-    for (unsigned p=0; p<gate_parts; ++p) {
+    for (unsigned p=0; p<parts; ++p) {
         float factor=__shfl(scale,p,32);
 #pragma unroll
         for (unsigned d=0; d<4; ++d)

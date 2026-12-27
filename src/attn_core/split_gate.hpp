@@ -8,9 +8,27 @@ namespace strix::attn_core::split_decode {
 template<class Cache>
 inline void split_gate(float* q, const float* gate, const Cache* cache, const unsigned* start,
                        unsigned capacity, unsigned window, unsigned heads, unsigned kv,
-                       unsigned rows, float* partial, hipStream_t stream, unsigned noncausal=0) {
-    exec::dense_step::causal_gate<1,1,true><<<dim3(heads,rows,gate_parts),32,0,stream>>>(
-        q,gate,cache,start,capacity,window,heads,kv,noncausal,partial);
+                       unsigned rows, float* partial, hipStream_t stream, unsigned noncausal=0,
+                       bool reuse=false, bool adaptive=false) {
+    // Pair only within complete groups. Noncausal blocks keep the original plan.
+    const bool pair=!noncausal && reuse && kv && heads%kv==0 && (heads/kv)%2==0;
+    const dim3 grid(pair ? heads/2 : heads,rows,gate_parts);
+    if (!noncausal && adaptive) {
+        if (pair)
+            exec::dense_step::causal_gate<2,1,true,true,true><<<grid,32,0,stream>>>(
+                q,gate,cache,start,capacity,window,heads,kv,0,partial);
+        else
+            exec::dense_step::causal_gate<1,1,true,false,true><<<grid,32,0,stream>>>(
+                q,gate,cache,start,capacity,window,heads,kv,0,partial);
+        combine_gate<128,true><<<heads*rows,32,0,stream>>>(q,gate,partial,start,heads,window);
+        return;
+    }
+    if (pair)
+        exec::dense_step::causal_gate<2,1,true,true><<<grid,32,0,stream>>>(
+            q,gate,cache,start,capacity,window,heads,kv,0,partial);
+    else
+        exec::dense_step::causal_gate<1,1,true><<<grid,32,0,stream>>>(
+            q,gate,cache,start,capacity,window,heads,kv,noncausal,partial);
     combine_gate<128><<<heads*rows,32,0,stream>>>(q,gate,partial);
 }
 
