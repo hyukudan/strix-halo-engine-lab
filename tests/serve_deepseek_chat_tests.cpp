@@ -101,7 +101,7 @@ int main(int argc, char** argv) try {
     // multi-turn generation boundary: zero character & token drift inside [0, boundary) across turns,
     // even when drop_thinking flips the trailing `<think>` on turn 1 into `</think>` in turn 2 history.
     {
-        const auto encode_ds = [](std::string_view text) {
+        const auto encode_ds = [](std::string_view input) {
             static constexpr std::pair<std::string_view, std::uint32_t> specials[] = {
                 {"<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>", 1000},
                 {"<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>", 1001},
@@ -112,19 +112,19 @@ int main(int argc, char** argv) try {
                 {"</think>", 1006},
             };
             std::vector<std::uint32_t> ids;
-            while (!text.empty()) {
+            while (!input.empty()) {
                 bool matched = false;
                 for (const auto& [tok, id] : specials) {
-                    if (text.starts_with(tok)) {
+                    if (input.starts_with(tok)) {
                         ids.push_back(id);
-                        text.remove_prefix(tok.size());
+                        input.remove_prefix(tok.size());
                         matched = true;
                         break;
                     }
                 }
                 if (!matched) {
-                    ids.push_back(static_cast<unsigned char>(text.front()));
-                    text.remove_prefix(1);
+                    ids.push_back(static_cast<unsigned char>(input.front()));
+                    input.remove_prefix(1);
                 }
             }
             return ids;

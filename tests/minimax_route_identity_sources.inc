@@ -197,7 +197,7 @@
 {"src/bp_codec.cpp", 0x6fec1b9e2b5f27deULL},
 {"src/cli/cli.cpp", 0x0c316f35dd4b6236ULL},
 {"src/core/cycle_pack.hip", 0x354effa92b344488ULL},
-{"src/core/dense_linear.hpp", 0xe6a1202591f96158ULL},
+{"src/core/dense_linear.hpp", 0x9f967908a7e61e4fULL},
 {"src/core/embed_splice.hip", 0x34b76decb7c7e51dULL},
 {"src/core/fma_rows_chunked.hpp", 0x7a92765c72dd3443ULL},
 {"src/core/fma_rows_chunked_view.hpp", 0xe1df83df5cb83b83ULL},

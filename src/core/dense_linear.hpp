@@ -75,7 +75,7 @@ namespace strix::core::dense_linear {
 // p's own launch (bitwise equal).
 inline constexpr unsigned kTightGroupMax = 6U;  // 6 = the 3-column-role attention prepare (q, relative, sink, gate, k, v) of one layer
 using TightBlocks = decode::GroupIndex<kTightGroupMax>;
-inline constexpr unsigned kWideTightGroupMax = 8U;
+inline constexpr unsigned kWideTightGroupMax = 16U;
 
 // Member p gets ceil(outputs[p] / block_outputs) blocks. outputs[p] > 0 for p < count, 1 <= count <= kTightGroupMax.
 // Returns false (plan untouched) on an empty member, a count outside 1..kTightGroupMax or a block total past 32 bits.
