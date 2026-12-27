@@ -630,7 +630,7 @@ class GatedBank {
     // Single-token multi-layer pass (DS41 pattern): open one TierStream token
     // on `stream` before the layer loop, export/wait each gated layer on the
     // same stream, and close once at the end of the forward pass.
-    void begin_pass(Queue stream, unsigned active_layers = 0) {
+    void begin_pass(Queue stream, unsigned active_layers = 0, unsigned row_count = 1) {
         Wait wait{*this};
         auto c = ctx.get();
         const unsigned n = static_cast<unsigned>(rows.size());
@@ -639,7 +639,7 @@ class GatedBank {
             std::fill(rows.begin(), rows.end(), 0U);
             const unsigned lim = (active_layers == 0 || active_layers >= n) ? n : active_layers;
             for (unsigned i = 0; i < lim; ++i)
-                rows[i] = 1;
+                rows[i] = row_count ? row_count : 1U;
             gate.join_rows();
             checked(ts_begin(c, rows.data(), int(rows.size())));
         }
@@ -679,7 +679,7 @@ class GatedBank {
         checked(s_enq);
         checked(s_end);
     }
-    void begin_pass_host(unsigned active_layers = 0) {
+    void begin_pass_host(unsigned active_layers = 0, unsigned row_count = 1) {
         Wait wait{*this};
         auto c = ctx.get();
         const unsigned n = static_cast<unsigned>(rows.size());
@@ -688,7 +688,7 @@ class GatedBank {
             std::fill(rows.begin(), rows.end(), 0U);
             const unsigned lim = (active_layers == 0 || active_layers >= n) ? n : active_layers;
             for (unsigned i = 0; i < lim; ++i)
-                rows[i] = 1;
+                rows[i] = row_count ? row_count : 1U;
             gate.join_rows();
             checked(ts_begin(c, rows.data(), int(rows.size())));
         }
