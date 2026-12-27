@@ -826,6 +826,7 @@ int main(int argc, char **argv) try {
     bool use_fast = false, force_reference = false;
     std::string dense_fmt_str = "q8_0";
     std::string head_fmt_str = "auto";
+    std::string rot_lut_dir;
     unsigned prefill_chunk = 512;
     bool prefill_chunk_set = false;
     unsigned prompt_tokens_repeat = 0;
@@ -953,6 +954,9 @@ int main(int argc, char **argv) try {
             use_fast = true;
         } else if (arg == "--head-fmt") {
             head_fmt_str = value;
+            use_fast = true;
+        } else if (arg == "--rot-lut-dir") {
+            rot_lut_dir = value;
             use_fast = true;
         } else if (arg == "--prefill-chunk") {
             prefill_chunk = number(value, 1, 4096);
@@ -1160,6 +1164,16 @@ int main(int argc, char **argv) try {
         const auto load_t0 = FastClock::now();
         flash_fast::FlashFastRunner fast_model(root, layer_paths, rl, dfmt, hfmt, fast_hip_graphs,
                                                unsigned(cap), rank, world, pat, mtp_k);
+        if (!rot_lut_dir.empty()) {
+            std::vector<std::string> rot_lut_paths;
+            rot_lut_paths.reserve(36U);
+            for (unsigned s = 0U; s < 36U; ++s) {
+                char name[32];
+                std::snprintf(name, sizeof(name), "moe-%02u.rotlut", s);
+                rot_lut_paths.push_back((std::filesystem::path(rot_lut_dir) / name).string());
+            }
+            fast_model.load_rot_lut_experts(rot_lut_paths);
+        }
 
 #ifdef STRIX_ROW_EP2
         dist::OpenedTransport opened;

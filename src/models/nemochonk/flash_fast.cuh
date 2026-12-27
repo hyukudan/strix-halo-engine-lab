@@ -15,6 +15,7 @@
 
 #include "gguf_nano_adapter.cuh"
 #include "flash_w4a16.cuh"
+#include "rot_lut_layer.cuh"
 #include "moe_core/grouped_mxfp4_dispatch.hpp"
 #include "nemochonk/reference.hpp"
 #include "ragged_bank.cuh"
@@ -2839,9 +2840,26 @@ private:
     std::vector<FastLayer> layers_;
 
     // Experts: [0, n_compact) compacted, [n_compact, 36) planar resident
+    // Optional opt-in rot-lut slots (active only when explicitly loaded via load_rot_lut_experts).
     std::vector<std::unique_ptr<ragged_bank::DeviceCompactLayer>> compact_slots_;
     std::vector<std::unique_ptr<PlanarResidentLayer>> planar_slots_;
+    std::vector<std::unique_ptr<rot_lut::device::RotLutResidentLayer>> rot_lut_slots_;
     unsigned n_compact_ = 0;
+
+    void load_rot_lut_experts(const std::vector<std::string> &layer_paths, unsigned max_top_k = kTopK) {
+        if (layer_paths.size() < 36U)
+            throw std::invalid_argument("flash_fast: load_rot_lut_experts requires 36 layer files");
+        rot_lut_slots_.resize(36U);
+        std::size_t total_bytes = 0;
+        for (unsigned s = 0; s < 36U; ++s) {
+            auto rl = std::make_unique<rot_lut::device::RotLutResidentLayer>();
+            rl->load_from_file(layer_paths[s], first_expert_, expert_count_, max_top_k);
+            total_bytes += rl->total_bytes();
+            rot_lut_slots_[s] = std::move(rl);
+        }
+        std::fprintf(stderr, "flash-fast rank %u/%u: loaded 36 opt-in rot-lut expert layers (%.3f GiB)\n",
+                     rank_, world_, double(total_bytes) / (1024.0 * 1024.0 * 1024.0));
+    }
 
     // Optional MTP drafter + BM<=8 verify/multi-slot buffers
     std::unique_ptr<FastMTP> mtp_;
@@ -5478,7 +5496,11 @@ private:
                     }
                     gguf_nano::route_fast_batch_kernel<<<1, 32, 0, stream_>>>(
                         d_moe_logits_, m.router_biases->p, kExperts, kTopK, d_moe_ids_, d_moe_wts_);
-                    if (slot < n_compact_) {
+                    if (slot < rot_lut_slots_.size() && rot_lut_slots_[slot]) {
+                        rot_lut_slots_[slot]->run_routed_slots(
+                            d_moe_ids_, kTopK, d_z_, d_moe_act_, d_moe_slots_,
+                            kClamp, kRoutedScale, d_moe_wts_, stream_);
+                    } else if (slot < n_compact_) {
                         compact_slots_[slot]->run_routed_slots(
                             d_moe_ids_, first_expert_, kTopK, d_z_, d_moe_act_, d_moe_slots_,
                             kClamp, kRoutedScale, d_moe_wts_, stream_);
