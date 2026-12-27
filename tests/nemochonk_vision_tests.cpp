@@ -263,7 +263,7 @@ bool test_projector_and_end_to_end() {
             for (unsigned dy = 0; dy < R; ++dy)
                 for (unsigned dx = 0; dx < R; ++dx)
                     for (std::size_t k = 0; k < H; ++k)
-                        merged[(dy * R + dx) * H + k] = normed[((my * R + dy) * g.grid_w + (mx * R + dx)) * H + k];
+                        merged[k * R * R + dy * R + dx] = normed[((my * R + dy) * g.grid_w + (mx * R + dx)) * H + k];
             std::vector<double> mp(H, 0.0);
             for (std::size_t o = 0; o < H; ++o)
                 for (std::size_t k = 0; k < min; ++k) mp[o] += merged[k] * mw[o * min + k];

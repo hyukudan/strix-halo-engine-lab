@@ -87,7 +87,7 @@ struct VisionRecipe {
     std::array<float, 3> stddev{0.26862954F, 0.26130258F, 0.27577711F};
     vision::Resampler resampler{vision::Filter::bicubic, true};
     bool swiglu_gate_first = true;  // w1 is SiLU gate, w3 is up projection
-    vision::EncoderConfig::RopePairing rope_pairing = vision::EncoderConfig::RopePairing::half;
+    vision::EncoderConfig::RopePairing rope_pairing = vision::EncoderConfig::RopePairing::adjacent;
     bool merge_row_major = true;  // slot = dy * merge + dx inside each merge x merge cell
     bool pixels_bf16 = false;     // keep FP32 normalized pixels entering patch_conv
     [[nodiscard]] std::string id() const;

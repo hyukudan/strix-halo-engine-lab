@@ -1356,7 +1356,13 @@ int main(int argc, char **argv) try {
             if (vis_hdr[1] != flash_fast::kD)
                 throw std::runtime_error("vision: projected row width mismatch");
             const auto img_tokens = build_image_prompt_tokens(vis_hdr[2], vis_hdr[3], vcfg);
-            const std::size_t insert_at = (!ids.empty() && ids[0] == tok.special("<s>")) ? 1U : 0U;
+            std::size_t insert_at = (!ids.empty() && ids[0] == tok.special("<s>")) ? 1U : 0U;
+            if (chat) {
+                const unsigned inst_tok = tok.special("[INST]");
+                const auto it = std::find(ids.begin(), ids.end(), inst_tok);
+                if (it != ids.end())
+                    insert_at = static_cast<std::size_t>(it - ids.begin()) + 1U;
+            }
             ids.insert(ids.begin() + static_cast<std::ptrdiff_t>(insert_at), img_tokens.begin(), img_tokens.end());
 
             // Build contiguous override spans for each grid row of image_token_id entries.

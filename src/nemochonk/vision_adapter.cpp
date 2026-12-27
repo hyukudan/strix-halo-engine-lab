@@ -394,7 +394,7 @@ void VisionAdapter::project(vision::EncoderOutput& hidden, const vision::PatchGr
         patch_rows = normed.data();
     }
 
-    // 2. Spatial R x R patch merge (slot-major: slot = dy * R + dx (or dx * R + dy), feature = slot * H + c).
+    // 2. Spatial R x R patch merge (channel-major F.unfold: slot = dy * R + dx, feature = c * R * R + slot).
     std::vector<float> merged(std::size_t{tokens} * merge_in);
     for (unsigned my = 0; my < mg.grid_h; ++my) {
         for (unsigned mx = 0; mx < mg.grid_w; ++mx) {
@@ -405,7 +405,8 @@ void VisionAdapter::project(vision::EncoderOutput& hidden, const vision::PatchGr
                     const unsigned py = my * R + dy;
                     const unsigned px = mx * R + dx;
                     const float* src = patch_rows + (std::size_t{py} * grid.grid_w + px) * H;
-                    std::copy_n(src, H, dst + std::size_t{slot} * H);
+                    for (unsigned c = 0; c < H; ++c)
+                        dst[std::size_t{c} * R * R + slot] = src[c];
                 }
             }
         }
