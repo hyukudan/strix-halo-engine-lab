@@ -458,6 +458,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
     df::Config draft_config_;
     std::map<std::string,float> draft_scales_;
     bool device_target_ = false, direct_ = false, adaptive_ = false, wide_ = false, tensor_ = false;
+    bool causal_reuse_ = false, causal_adaptive_ = false;
     bool wmma_ = false, sharded_draft_ = false, kv4_pack_ = false;
     unsigned block_ = 16U;
 #if defined(__HIPCC__)
@@ -1440,7 +1441,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #if defined(__HIPCC__)
                     if (wmma_ && rows<=block_)
                         strix::attn_core::split_decode::split_gate(w.q.data(),w.gate.data(),cache_q4,w.command.data(),capacity,
-                            layer.window,heads,kv,rows,w.fragments.data(),stream);
+                            layer.window,heads,kv,rows,w.fragments.data(),stream,0,causal_reuse_,causal_adaptive_);
                     else if (wide_ && rows>=16 && rows%16==0)
                         op::causal_gate<4,4><<<dim3(heads,rows/16),128,0,stream>>>(w.q.data(),w.gate.data(),
                             cache_q4,w.command.data(),capacity,layer.window,heads,kv);
@@ -1456,7 +1457,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                     // Fragment storage is idle between projection launches.
                     if (wmma_ && rows<=block_)
                         strix::attn_core::split_decode::split_gate(w.q.data(),w.gate.data(),cache,w.command.data(),capacity,
-                            layer.window,heads,kv,rows,w.fragments.data(),stream);
+                            layer.window,heads,kv,rows,w.fragments.data(),stream,0,causal_reuse_,causal_adaptive_);
                     else if (wmma_ && wide_ && rows>=16)
                         op::causal_gate_wmma<<<dim3(heads,(rows+63)/64),128,0,stream>>>(w.q.data(),w.gate.data(),
                             cache,w.command.data(),capacity,layer.window,heads,kv,rows);
@@ -1853,6 +1854,8 @@ public:
 #endif
         if (wmma_) {
 #if defined(__HIPCC__)
+            causal_reuse_ = envcfg::flag("STRIX_MUSE_CAUSAL_REUSE",false,EnvFlagMatch::exact);
+            causal_adaptive_ = envcfg::flag("STRIX_MUSE_CAUSAL_ADAPTIVE",false,EnvFlagMatch::exact);
             want_mlp_iu4a4 = wide_ && envcfg::flag("STRIX_MUSE_MLP_IU4A4",false,EnvFlagMatch::exact);
             want_mlp_down_iu4a4 = wide_ && envcfg::flag("STRIX_MUSE_MLP_DOWN_IU4A4",false,EnvFlagMatch::exact);
 #endif
@@ -1909,6 +1912,8 @@ public:
             want |= pair::int8_g256_wire::encode_decode_compact_wire(decode_wire_) << 3U;
             if (local_peaks_) want |= 32U;
             if (want_mlp_down_iu4a4) want |= 64U;
+            if (causal_reuse_) want |= 128U;
+            if (causal_adaptive_) want |= 1U << 16U;
 #endif
             peer_->exchange(std::as_bytes(std::span(&want,1)),std::as_writable_bytes(std::span(&peer_want,1)));
             sharded_draft_ = (want & 1U) && (peer_want & 1U);
@@ -1919,6 +1924,8 @@ public:
             want_mlp_iu4a4 = (want & 4U) && (peer_want & 4U);
             decode_wire_ = pair::int8_g256_wire::negotiate_decode_compact_wire(
                 decode_wire_, pair::int8_g256_wire::decode_decode_compact_wire((peer_want >> 3U) & 3U));
+            causal_reuse_ = causal_reuse_ && (peer_want & 128U);
+            causal_adaptive_ = causal_adaptive_ && (peer_want & (1U << 16U));
             local_peaks_ = (want & 32U) && (peer_want & 32U);
             want_mlp_down_iu4a4 = (want & 64U) && (peer_want & 64U);
             ar_chunks_ = static_cast<unsigned>(envcfg::number<int>("STRIX_TP2_AR_CHUNKS", int8_wire_ ? 3 : 4, 1, 5));
@@ -1965,6 +1972,8 @@ public:
         prices_=first.prices_;
         wide_=first.wide_;
         wmma_=first.wmma_;
+        causal_reuse_=first.causal_reuse_;
+        causal_adaptive_=first.causal_adaptive_;
 #if defined(__HIPCC__)
         mlp_images_=first.mlp_images_;
         mlp_down_images_=first.mlp_down_images_;
@@ -2339,6 +2348,8 @@ public:
             stats.engine_extra.emplace_back("tp2_local_peaks","1");
 #endif
         if (wmma_) stats.engine_extra.emplace_back("fractional_wmma_v2","1");
+        if (causal_reuse_) stats.engine_extra.emplace_back("causal_head_pair","1");
+        if (causal_adaptive_) stats.engine_extra.emplace_back("causal_adaptive","1");
 #if defined(__HIPCC__)
         if (wmma_ && wide_) {
             stats.engine_extra.emplace_back("prefill_tile",std::to_string(prefill_tile_));

@@ -262,6 +262,9 @@ SITE_TIERS = {
     "STRIX_MOE_H32_DECODE_STAGE": "turbo",
     # docs/optimizations.md: the CUDA GQA batch requires the TURBO W8A8 row-band image.
     "STRIX_CUDA_GQA_WIDE_PROJECTION_BATCH": "turbo",
+    # Experimental split attention pending device identity and quality gates.
+    "STRIX_MUSE_CAUSAL_REUSE": "unclassified",
+    "STRIX_MUSE_CAUSAL_ADAPTIVE": "unclassified",
     "STRIX_HC_LOADS_AHEAD": "exact",
     "STRIX_HC_C1_INJECT_NORM": "exact",
     "STRIX_MOE_WAVE_AHEAD": "exact",
