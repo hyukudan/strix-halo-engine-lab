@@ -652,6 +652,25 @@ class GatedBank {
             throw;
         }
     }
+    void begin_layer_pass(Queue stream, unsigned layer, unsigned row_count = 1) {
+        Wait wait{*this};
+        auto c = ctx.get();
+        {
+            ResetRows reset_rows{rows};
+            std::fill(rows.begin(), rows.end(), 0U);
+            rows[layer] = row_count ? row_count : 1U;
+            gate.join_rows();
+            checked(ts_begin(c, rows.data(), int(rows.size())));
+        }
+        open = true;
+        try {
+            checked(ts_dg_enqueue_begin(c, stream));
+        } catch (...) {
+            open = false;
+            (void)ts_end(c);
+            throw;
+        }
+    }
     void export_layer(unsigned layer, const int32_t *d_ids, int count, Queue stream) {
         Wait wait{*this};
         auto c = ctx.get();
