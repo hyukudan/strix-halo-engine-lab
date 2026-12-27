@@ -305,8 +305,8 @@ int main() {
             Toy local(m, std::vector<bool>(m.layers, true), 8U);
             layers::StageOps ops;
             ops.row_bytes = H * 4U;
-            ops.range = [&](std::span<const std::uint32_t> tok, const layers::Window& w, std::uint32_t a, std::uint32_t b, bool head) {
-                local.range(a, b, tok.data(), w.rows, head);
+            ops.range = [&](std::span<const std::uint32_t> tok, const layers::Window& w, std::uint32_t a, std::uint32_t b, bool run_head) {
+                local.range(a, b, tok.data(), w.rows, run_head);
             };
             ops.seam = [&](PipeFrame& f, bool save, std::size_t bytes) {
                 if (save) std::memcpy(f.payload.data(), local.x.data(), bytes);
