@@ -586,7 +586,7 @@
 {"tools/minimax/dspark/ref/quant_draft.py", 0xe097f32797c62fb8ULL},
 {"tools/minimax/dspark/ref/quant_head.py", 0xa5753eed7231664cULL},
 {"tools/minimax/dspark/ref/target_taps.py", 0x9fb1576aa32325f7ULL},
-{"include/strix/serve/skeleton_orchestrator.hpp", 0x1ce2795466b4177cULL},
+{"include/strix/serve/skeleton_orchestrator.hpp", 0xb69fcf232030f277ULL},
 {"src/minimax/serve/minimax_verified_rows.hpp", 0x54a18fd969820302ULL},
 {"src/serve/skeleton_orchestrator.cpp", 0x96ab4200b7b0c2bfULL},
 {"cmake/families/nemotron_cascade3.cmake", 0x27eb40ae4d7823efULL},

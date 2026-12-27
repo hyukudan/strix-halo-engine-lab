@@ -66,9 +66,9 @@ struct SkeletonOrchestrator {
     bool plan_v2 = false;
     bool engine_samples = true; // false on greedy-only backends that cannot read final logits / apply SamplingHistory
     PlanClassHint plan_class = PlanClassHint::auto_select;
-    std::string planner_url;
-    std::string planner_model;
-    RemotePlannerFn remote_planner;
+    std::string planner_url = {};
+    std::string planner_model = {};
+    RemotePlannerFn remote_planner = {};
     std::size_t max_shell_bytes = 0; // 0 = auto (STRIX_SOT_MAX_SHELL_BYTES or scaled from kDefaultMaxShellBytes)
     BranchDispatchFn branch_dispatch = {}; // unset = local GenerationQueue (exact incumbent behavior)
     static constexpr std::uint32_t kDefaultContractHeadroomPct = 200;
