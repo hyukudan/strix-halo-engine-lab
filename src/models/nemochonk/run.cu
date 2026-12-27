@@ -819,7 +819,7 @@ int main(int argc, char **argv) try {
     int pair_rank = -1;
     std::string pair_peer;
     [[maybe_unused]] unsigned pair_wait = 180;
-    std::string root, experts, prompt, probe;
+    std::string root, experts, prompt, probe, reasoning_effort = "high";
     bool mtp_probe = false, chat = false, probability = false;
     bool use_ragged = false, no_ragged = false;
     unsigned ragged_layers = 16;
@@ -863,6 +863,13 @@ int main(int argc, char **argv) try {
         }
         if (arg == "--chat") {
             chat = true;
+            continue;
+        }
+        if (arg == "--reasoning-effort") {
+            if (i + 1 >= argc) throw std::invalid_argument("missing value for --reasoning-effort");
+            reasoning_effort = argv[++i];
+            if (reasoning_effort != "low" && reasoning_effort != "high" && reasoning_effort != "max")
+                throw std::invalid_argument("--reasoning-effort must be low, high, or max");
             continue;
         }
         if (arg == "--target-only") {
@@ -1057,7 +1064,7 @@ int main(int argc, char **argv) try {
         "The Roman Empire fell in 476 AD primarily because",
         "Photosynthesis converts sunlight, water, and carbon dioxide into",
     };
-    auto ids = chat ? tok.chat(prompt) : tok.encode(prompt);
+    auto ids = chat ? tok.chat(prompt, reasoning_effort) : tok.encode(prompt);
     if (!chat)
         ids.insert(ids.begin(), tok.special("<s>"));
     if (prompt_tokens_repeat > 0) {
@@ -1075,7 +1082,7 @@ int main(int argc, char **argv) try {
     if (distinct_prompts && concurrency > 1U) {
         for (unsigned c = 1U; c < concurrency; ++c) {
             const std::string &dp = kDistinctPool[c % kDistinctPool.size()];
-            auto dids = chat ? tok.chat(dp) : tok.encode(dp);
+            auto dids = chat ? tok.chat(dp, reasoning_effort) : tok.encode(dp);
             if (!chat) dids.insert(dids.begin(), tok.special("<s>"));
             if (dids.size() > max_prompt_len) max_prompt_len = dids.size();
         }
@@ -1321,7 +1328,7 @@ int main(int argc, char **argv) try {
             for (unsigned c = 1U; c < concurrency; ++c) {
                 fast_model.reset_single_state();
                 const std::string &dp = kDistinctPool[c % kDistinctPool.size()];
-                auto dids = chat ? tok.chat(dp) : tok.encode(dp);
+                auto dids = chat ? tok.chat(dp, reasoning_effort) : tok.encode(dp);
                 if (!chat) dids.insert(dids.begin(), tok.special("<s>"));
                 if (dids.size() > 8) {
                     for (std::size_t off = 0; off < dids.size(); off += prefill_chunk) {
