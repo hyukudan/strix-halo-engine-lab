@@ -159,6 +159,11 @@ bool test_parse_and_validate() {
     const auto specs = nc::vision_tensor_specs(c);
     CHECK(specs.size() == 276U);
 
+    // Real Flash-422B vision tower (hidden=2048, heads=16, head_dim=128, intermediate=6144, layers=30) must run on HIP.
+    nc::VisionAdapter real_adapter(c, sha_a());
+    std::string why;
+    CHECK(vis::hip_supported(real_adapter.config(), &why));
+
     // Reject bad mm_projector_id
     CHECK_THROWS(nc::parse_vision_config(R"({"vision_encoder":{"mm_projector_id":"linear"}})"));
     // Reject bad head_dim / rope_theta

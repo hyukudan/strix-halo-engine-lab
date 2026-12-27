@@ -310,7 +310,7 @@ bool hip_supported(const EncoderConfig& c, std::string* why) {
     } catch (const std::invalid_argument& e) {
         return no(e.what());
     }
-    if (!layout::head_pad(c.head_dim())) return no("head dimension must be 64, 72, 80 or 96");
+    if (!layout::head_pad(c.head_dim())) return no("head dimension must be 64, 72, 80, 96 or 128");
     if (c.heads > 64U) return no("more than 64 heads");
     return true;  // per-head q/k norm and mixed window/full attention layers included (encoder.hip)
 }

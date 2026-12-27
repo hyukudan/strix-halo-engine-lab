@@ -14,8 +14,8 @@
 #include "strix/spec/draft_budget.hpp"
 #include "strix/tokenizer/tekken.hpp"
 #ifdef STRIX_NEMOCHONK_VISION
+#include "core/sha256.hpp"
 #include "nemochonk/vision_adapter.hpp"
-#include "strix/core/sha256.hpp"
 #include "strix/vision/encoder.hpp"
 #include "strix/vision/image.hpp"
 #include "strix/vision/lookup_weights.hpp"
@@ -1303,10 +1303,18 @@ int main(int argc, char **argv) try {
                 const vision::PatchGrid grid = adapter.patches(img);
                 const vision::EncoderConfig ecfg = adapter.config();
                 const vision::PositionInputs pos = adapter.positions(ecfg, ew, grid);
-                vision::ReferenceEncoder enc(ecfg, ew);
+#ifdef STRIX_NEMOCHONK_VISION_HIP
+                std::string why;
+                if (!vision::hip_supported(ecfg, &why))
+                    throw std::runtime_error("vision: HIP encoder does not support tower config: " + why);
+                vision::Encoder enc(ecfg);
+                enc.load(ew);
                 vision::EncoderOutput hidden = enc.encode(grid, pos);
                 vision::ProjectedRows proj;
                 adapter.project(hidden, grid, enc, proj);
+#else
+                throw std::runtime_error("vision: HIP vision encoder required (build with -DSTRIX_NEMOCHONK_HIP=ON -DSTRIX_NEMOCHONK_VISION=ON)");
+#endif
                 const vision::SpanLayout lay = adapter.layout(grid);
                 vision_rows_bf16 = std::move(proj.bf16);
                 vis_hdr = {proj.rows, proj.width, lay.grid_h, lay.grid_w};
