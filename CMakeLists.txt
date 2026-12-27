@@ -3967,7 +3967,7 @@ if(BUILD_TESTING)
     add_test(NAME strix-batch-service-handoff-tests COMMAND strix-batch-service-handoff-tests)
     # Host lane and byte budget: the one host pool (critical / background) and the background byte governor.
     add_executable(strix-host-lane-tests tests/host_lane_tests.cpp)
-    target_include_directories(strix-host-lane-tests PRIVATE src)
+    target_include_directories(strix-host-lane-tests PRIVATE src include)
     target_link_libraries(strix-host-lane-tests PRIVATE Threads::Threads)
     target_compile_features(strix-host-lane-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-host-lane-tests)
