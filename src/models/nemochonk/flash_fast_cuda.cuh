@@ -2231,8 +2231,9 @@ __global__ __launch_bounds__(128) void w2_routed_ts_kernel(ts_dg_device_view vie
     const unsigned within = lane & (kW2Lanes - 1U);
     const unsigned row = panel * kW2PanelRows + (lane >> 4U);
 
-    const auto part = view.parts[0];
-    const std::uint8_t *base = static_cast<const std::uint8_t *>(part.base) + std::size_t(ts_slot) * part.stride + w2_offset;
+    const auto part = (view.n_parts >= 2U) ? view.parts[1] : view.parts[0];
+    const std::size_t w2_off = (view.n_parts >= 2U) ? 0U : w2_offset;
+    const std::uint8_t *base = static_cast<const std::uint8_t *>(part.base) + std::size_t(ts_slot) * part.stride + w2_off;
     const std::size_t tile0 = std::size_t(panel) * (kW2KSteps * kTileBytes);
     const std::size_t tile_end = tile0 + std::size_t(kW2KSteps) * kTileBytes;
     const uint4 *h_c = reinterpret_cast<const uint4 *>(h_codes + std::size_t(slot_k) * kHidden);
@@ -2340,8 +2341,9 @@ __global__ __launch_bounds__(128) void w2_expert_ts_kernel(ts_dg_device_view vie
     const unsigned within = lane & (kW2Lanes - 1U);
     const unsigned row = panel * kW2PanelRows + (lane >> 4U);
 
-    const auto part = view.parts[0];
-    const std::uint8_t *base = static_cast<const std::uint8_t *>(part.base) + std::size_t(ts_slot) * part.stride + w2_offset;
+    const auto part = (view.n_parts >= 2U) ? view.parts[1] : view.parts[0];
+    const std::size_t w2_off = (view.n_parts >= 2U) ? 0U : w2_offset;
+    const std::uint8_t *base = static_cast<const std::uint8_t *>(part.base) + std::size_t(ts_slot) * part.stride + w2_off;
     const std::size_t tile0 = std::size_t(panel) * (kW2KSteps * kTileBytes);
     const uint4 *h_c = reinterpret_cast<const uint4 *>(h_codes + std::size_t(ri) * kHidden);
     const float *h_s = h_steps + std::size_t(ri) * kW2Groups;
@@ -4599,8 +4601,13 @@ class FlashFastCudaRunner {
         if (!rot_lut::valid_bits(bits))
             throw std::invalid_argument("flash_fast_cuda: invalid rot-lut bits (expected 225, 275, or 325)");
         const auto s = rot_lut::byte_summary(static_cast<rot_lut::Bits>(bits), 1U, kHidden, kLatent, 1U);
-        if (ts_bank_ && ts_view_.parts[0].stride != 0 && std::size_t(ts_view_.parts[0].stride) != s.layer_bytes)
-            throw std::invalid_argument("flash_fast_cuda: TierStream expert stride does not match rot-lut byte_summary");
+        if (ts_bank_) {
+            const std::uint64_t unit_b = (ts_view_.n_parts >= 2U)
+                ? (std::uint64_t(ts_view_.parts[0].bytes) + std::uint64_t(ts_view_.parts[1].bytes))
+                : std::uint64_t(ts_view_.parts[0].stride);
+            if (unit_b != 0 && unit_b != s.layer_bytes)
+                throw std::invalid_argument("flash_fast_cuda: TierStream expert unit size does not match rot-lut byte_summary");
+        }
         rot_lut_ts_bits_ = bits;
         ts_layout_.rot_lut_bits = bits;
         ts_layout_.w1_bytes = std::size_t(s.w1_bytes);
@@ -4624,9 +4631,11 @@ class FlashFastCudaRunner {
             (void)bank->set_single_pass_tokens(ts_1pass_enabled_);
             gpu::checked(ts_dg_get_device_view(bank->context(), &ts_view_));
             if (rot_lut_ts_bits_ == 0U) {
-                const std::uint64_t stride = std::uint64_t(ts_view_.parts[0].stride);
+                const std::uint64_t unit_b = (ts_view_.n_parts >= 2U)
+                    ? (std::uint64_t(ts_view_.parts[0].bytes) + std::uint64_t(ts_view_.parts[1].bytes))
+                    : std::uint64_t(ts_view_.parts[0].stride);
                 for (const rot_lut::Bits b : {rot_lut::Bits::b225, rot_lut::Bits::b275, rot_lut::Bits::b325}) {
-                    if (stride == rot_lut::byte_summary(b, 1U, kHidden, kLatent, 1U).layer_bytes) {
+                    if (unit_b == rot_lut::byte_summary(b, 1U, kHidden, kLatent, 1U).layer_bytes) {
                         set_rot_lut_ts_bits(static_cast<unsigned>(b));
                         break;
                     }

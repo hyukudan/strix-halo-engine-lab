@@ -253,6 +253,9 @@ struct TierOptions {
     // Empty defaults preserve exact legacy behavior for existing callers.
     std::optional<tier::TierPolicy> policy;
     std::vector<uint32_t> layer_weights;
+    // Optional explicit unit byte size override (e.g. rot-lut225/275/325).
+    // Zero preserves exact recipe::unit_bytes default for MXFP4.
+    uint64_t unit_bytes = 0;
 };
 
 // Gauges and counters of one bank, read between tokens.
@@ -519,7 +522,13 @@ class GatedBank {
         if (options.policy && options.policy->winpf.enable)
             (void)set_winpf(options.policy->winpf, options.winpf_top_k);
         checked(ts_dg_get_device_view(c, &view));
-        if (view.n_parts != 1 || view.parts[0].bytes != bytes || bytes % sizeof(uint4))
+        uint64_t sum_parts = 0;
+        for (uint32_t pi = 0; pi < view.n_parts; ++pi) {
+            if (view.parts[pi].bytes % sizeof(uint4))
+                throw std::runtime_error("invalid DG unit");
+            sum_parts += view.parts[pi].bytes;
+        }
+        if (view.n_parts == 0 || view.n_parts > 2 || sum_parts != bytes)
             throw std::runtime_error("invalid DG unit");
     }
     // The slot table, arena and unit range a staging launch reads.

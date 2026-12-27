@@ -1691,6 +1691,17 @@ int main(int argc, char **argv) try {
             options.landings = tier_policy.landings_per_lookahead * unsigned(ahead);
             options.explicit_ram = (ram != 0);
             options.single_pass_tokens = fast_model.ts_1pass_enabled();
+            unsigned rot_lut_bits_opt = 0U;
+            if (!rot_lut_dir.empty()) {
+                const auto hdr_path = std::filesystem::path(rot_lut_dir) / "moe-00.rotlut";
+                std::ifstream hf(hdr_path, std::ios::binary);
+                if (!hf) throw std::runtime_error("nemochonk rot-lut: cannot open " + hdr_path.string());
+                const auto hdr = strix::nemochonk::rot_lut::read_layer_header(hf);
+                rot_lut_bits_opt = hdr.bits;
+                const auto rs = strix::nemochonk::rot_lut::byte_summary(
+                    static_cast<strix::nemochonk::rot_lut::Bits>(hdr.bits), 1U, hdr.hidden, hdr.latent, 1U);
+                options.unit_bytes = rs.layer_bytes;
+            }
             if (options.auto_seed_path.empty())
                 options.auto_seed_path = strix::nemochonk::auto_seed_file(desc_path, ts_slot_offset);
             if (stats) {
@@ -1709,13 +1720,8 @@ int main(int argc, char **argv) try {
                 std::filesystem::remove(temp_desc_path, ec);
             }
             fast_model.set_tierstream_bank(ts_bank.get());
-            if (!rot_lut_dir.empty()) {
-                const auto hdr_path = std::filesystem::path(rot_lut_dir) / "moe-00.rotlut";
-                std::ifstream hf(hdr_path, std::ios::binary);
-                if (!hf) throw std::runtime_error("nemochonk rot-lut: cannot open " + hdr_path.string());
-                const auto hdr = strix::nemochonk::rot_lut::read_layer_header(hf);
-                fast_model.set_rot_lut_ts_bits(hdr.bits);
-            }
+            if (rot_lut_bits_opt != 0U)
+                fast_model.set_rot_lut_ts_bits(rot_lut_bits_opt);
         }
 
         std::unique_ptr<strix::tier::HintPriorRecorder> hint_recorder;
