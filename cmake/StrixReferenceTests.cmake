@@ -112,7 +112,9 @@ if(STRIX_NEMOCHONK_GPU)
             src/vision/decode.cpp
             src/vision/resize.cpp
             src/vision/patchify.cpp
-            src/vision/gguf_weights.cpp)
+            src/vision/gguf_weights.cpp
+            src/model_content_hash.cpp
+            src/model_runtime_binding.cpp)
         target_include_directories(strix-nemochonk-run SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
         target_compile_definitions(strix-nemochonk-run PRIVATE STRIX_NEMOCHONK_VISION=1)
         target_link_libraries(strix-nemochonk-run PRIVATE strix_vision_encoder)
@@ -189,7 +191,9 @@ if(STRIX_NEMOCHONK_GPU)
                 PRIVATE STRIX_HAVE_RDMA=0)
             target_link_libraries(strix_dist PUBLIC Threads::Threads strix_tekken)
             # The pair handshake binds both ranks to one executable by content.
-            target_sources(strix-nemochonk-run PRIVATE src/model_content_hash.cpp src/model_runtime_binding.cpp)
+            if(NOT STRIX_NEMOCHONK_VISION)
+                target_sources(strix-nemochonk-run PRIVATE src/model_content_hash.cpp src/model_runtime_binding.cpp)
+            endif()
         else()
             find_package(CUDAToolkit REQUIRED)
         endif()

@@ -81,6 +81,7 @@ void validate_vision_config(const VisionConfig& cfg);
 
 // Parses and validates a Pixtral mmproj GGUF header (e.g. NemoChonk-Nano-95B mmproj-BF16.gguf).
 // When recipe_out is non-null, populates image mean/std and resampler from the GGUF metadata.
+struct VisionRecipe;
 [[nodiscard]] VisionConfig parse_gguf_vision_config(const gguf::FileInfo& info, VisionRecipe* recipe_out = nullptr);
 
 // Exact safetensors inventory for the vision encoder + projector inside dense-00001-of-00001.safetensors.

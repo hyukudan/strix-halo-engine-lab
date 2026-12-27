@@ -9990,6 +9990,14 @@ inline bool dense_iu4a4_enabled() {
 struct NanoRunner {
     ModelConfig cfg;
     ResidentStore store;
+    struct EmbedOverride {
+        unsigned prompt_pos = 0U;
+        unsigned count = 0U;
+        const std::uint16_t *d_bf16_rows = nullptr;  // device pointer to [count][hidden] BF16 rows
+    };
+    std::vector<EmbedOverride> embed_overrides;
+    bool override_active = false;
+    unsigned active_override_pos0 = 0U;
     unsigned capacity = 4096;
     unsigned prefill_chunk = 2048;
     bool use_graph = true;
@@ -10076,15 +10084,6 @@ struct NanoRunner {
             cur_graph = nullptr;
         }
     };
-    struct EmbedOverride {
-        unsigned prompt_pos = 0U;
-        unsigned count = 0U;
-        const std::uint16_t *d_bf16_rows = nullptr;  // device pointer to [count][hidden] BF16 rows
-    };
-    std::vector<EmbedOverride> embed_overrides;
-    bool override_active = false;
-    unsigned active_override_pos0 = 0U;
-
     EpFwdGraphSeq ep_fwd_graphs[kEpMaxGraphT + 1][2];
     EpFwdGraphSeq *ep_active_seq = nullptr;
     struct EpMtpGraphPair {
