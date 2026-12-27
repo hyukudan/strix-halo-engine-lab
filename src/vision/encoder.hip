@@ -427,7 +427,9 @@ __global__ __launch_bounds__(256) void norm_wave_kernel(const float* x, unsigned
 // EncoderConfig::qk_norm: every head's q and k vector of a row is normed over head_dim, in place, before the rotary
 // step (the tower's norm kind and eps; w, b of head_dim shared by the heads). One wave per vector: grid (rows,
 // ceil(2 heads / 8)), vector v = 8 blockIdx.y + wave: q of head v for v < heads, k of head v - heads after. A lane
-// holds elements lane, lane + 32, lane + 64 (d <= 96); the sums are wave reductions, the formula is norm_kernel's.
+// holds elements lane + 32 * k (k < Items; Items=3 for d <= 96, Items=4 for d <= 128); the sums are wave reductions,
+// the formula is norm_kernel's.
+template <unsigned Items>
 __global__ __launch_bounds__(256) void qk_norm_kernel(float* qkv, unsigned qstride, unsigned heads, unsigned d, unsigned w,
                                                       const float* qw, const float* qb, const float* kw, const float* kb, float eps,
                                                       unsigned layer) {
@@ -437,9 +439,9 @@ __global__ __launch_bounds__(256) void qk_norm_kernel(float* qkv, unsigned qstri
     float* const p = qkv + static_cast<std::size_t>(blockIdx.x) * qstride + (key ? w : 0U) + (key ? vec - heads : vec) * d;
     const float* const nw = key ? kw : qw;
     const float* const nb = key ? kb : qb;
-    float v[3];
+    float v[Items];
 #pragma unroll
-    for (unsigned k = 0; k < 3U; ++k) {
+    for (unsigned k = 0; k < Items; ++k) {
         const unsigned e = lane + 32U * k;
         v[k] = e < d ? p[e] : 0.0F;
     }
@@ -451,20 +453,20 @@ __global__ __launch_bounds__(256) void qk_norm_kernel(float* qkv, unsigned qstri
     if (layer) {
         float s = 0.0F;
 #pragma unroll
-        for (unsigned k = 0; k < 3U; ++k)
+        for (unsigned k = 0; k < Items; ++k)
             if (lane + 32U * k < d) s += v[k];
         mean = wave_sum(s) / static_cast<float>(d);
     }
     float s = 0.0F;
 #pragma unroll
-    for (unsigned k = 0; k < 3U; ++k)
+    for (unsigned k = 0; k < Items; ++k)
         if (lane + 32U * k < d) {
             const float c = v[k] - mean;
             s += c * c;
         }
     const float inv = 1.0F / sqrtf(wave_sum(s) / static_cast<float>(d) + eps);
 #pragma unroll
-    for (unsigned k = 0; k < 3U; ++k) {
+    for (unsigned k = 0; k < Items; ++k) {
         const unsigned e = lane + 32U * k;
         if (e < d) p[e] = (v[k] - mean) * inv * nw[e] + nb[e];
     }
@@ -690,13 +692,22 @@ struct BidirPolicy {
     // budget here: the generic eight-wave occupancy target spills the low terms.
     // The encoder never splits K. Each wave still owns the same 16 consecutive
     // queries with the same first and last active 16-key tiles in ascending order.
-    static constexpr bool wide_pair = Terms == 2 && DP >= 80;
-    using Shape = attn_core::dense::Shape<DP, 1, 1, wide_pair ? 128U : 64U>;
-    static_assert(!wide_pair || Shape::per_thread == 1);
-    static constexpr unsigned kWavesPerEu = wide_pair ? 5U :
+    static constexpr bool wide_pair = Terms == 2 && DP >= 80 && DP < 128;
+    // DP=128 one-term: 8 waves (128 positions, Split=1, per_thread=1, LDS 18,688 B, live ~224 VGPRs -> 6 waves/SIMD).
+    // DP=128 two-term: Split=2 across 8 waves (64 positions, frags=4, per_thread=1, LDS 27,136 B, cap at 5 waves/SIMD)
+    // to keep the low-term Q/O fragments inside the 256-VGPR wave32 file without spilling.
+    static constexpr bool wide_two = Terms == 2 && DP == 128;
+    static constexpr unsigned split = wide_two ? 2U : 1U;
+    static constexpr unsigned positions = wide_two ? 64U : (DP == 128 || wide_pair ? 128U : 64U);
+    using Shape = attn_core::dense::Shape<DP, 1, split, positions>;
+    static_assert((!wide_pair && !wide_two) || Shape::per_thread == 1);
+    static constexpr unsigned kWavesPerEu = (wide_pair || wide_two) ? 5U :
         attn_core::dense::occupancy_target(Shape::frags, Shape::per_thread, Terms, Shape::waves);
-    static constexpr float kInvSqrt =
-        D == 64U ? 0.125F : D == 72U ? 0.11785113019775792F : D == 80U ? 0.11180339887498948F : 0.10206207261596577F;
+    static constexpr float kInvSqrt = D == 64U    ? 0.125F
+                                    : D == 72U  ? 0.11785113019775792F
+                                    : D == 80U  ? 0.11180339887498948F
+                                    : D == 96U  ? 0.10206207261596577F
+                                                : 0.08838834764831844F;
     static constexpr float kScaleLog2 = kInvSqrt * 1.44269504088896341F;
     static constexpr attn_core::tile::Operand kOp = attn_core::tile::Operand::f16;
     __device__ static bool valid(const Args& a) {
@@ -1107,12 +1118,14 @@ struct Encoder::Impl {
         static_assert(Policy<72, 80, Terms>::Shape::positions <= 128U && 128U % Policy<72, 80, Terms>::Shape::positions == 0U);
         static_assert(Policy<80, 80, Terms>::Shape::positions <= 128U && 128U % Policy<80, 80, Terms>::Shape::positions == 0U);
         static_assert(Policy<96, 96, Terms>::Shape::positions <= 128U && 128U % Policy<96, 96, Terms>::Shape::positions == 0U);
+        static_assert(Policy<128, 128, Terms>::Shape::positions <= 128U && 128U % Policy<128, 128, Terms>::Shape::positions == 0U);
         const auto dispatch = [&](const AttnArgs& slice) {
             switch (d) {
             case 64: attn_core::dense::launch<Policy<64, 64, Terms>>(slice, slice.heads, stream); break;
             case 72: attn_core::dense::launch<Policy<72, 80, Terms>>(slice, slice.heads, stream); break;
             case 80: attn_core::dense::launch<Policy<80, 80, Terms>>(slice, slice.heads, stream); break;
             case 96: attn_core::dense::launch<Policy<96, 96, Terms>>(slice, slice.heads, stream); break;
+            case 128: attn_core::dense::launch<Policy<128, 128, Terms>>(slice, slice.heads, stream); break;
             default: throw std::invalid_argument("vision encoder: head dimension");
             }
         };
@@ -1414,10 +1427,18 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
             const auto& B = im.blocks[l];
             if (g.stage_f16) im.staged(B.qkv, reinterpret_cast<_Float16*>(nrm), N, N, qkvb, g.q16, false);
             else im.linear(B.qkv, nrm, N, qkvb, qkvb, g.q16, false, lo, ylo);
-            if (c.qk_norm)
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qk_norm_kernel, dim3(N, (2U * g.heads + 7U) / 8U), dim3(256), 0, stream, qkvb, g.q16, g.heads, g.d,
-                                   g.w, B.qnw.as<const float>(), B.qnb.as<const float>(), B.knw.as<const float>(), B.knb.as<const float>(),
-                                   c.eps, c.norm == EncoderConfig::Norm::layernorm ? 1U : 0U);
+            if (c.qk_norm) {
+                const dim3 qk_grid(N, (2U * g.heads + 7U) / 8U);
+                const unsigned layer = c.norm == EncoderConfig::Norm::layernorm ? 1U : 0U;
+                if (g.d <= 96U)
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qk_norm_kernel<3U>, qk_grid, dim3(256), 0, stream, qkvb, g.q16, g.heads, g.d, g.w,
+                                         B.qnw.as<const float>(), B.qnb.as<const float>(), B.knw.as<const float>(), B.knb.as<const float>(),
+                                         c.eps, layer);
+                else
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qk_norm_kernel<4U>, qk_grid, dim3(256), 0, stream, qkvb, g.q16, g.heads, g.d, g.w,
+                                         B.qnw.as<const float>(), B.qnb.as<const float>(), B.knw.as<const float>(), B.knb.as<const float>(),
+                                         c.eps, layer);
+            }
             slot0 = 0;
         }
         void rope(unsigned) {}

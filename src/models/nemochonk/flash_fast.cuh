@@ -2712,6 +2712,16 @@ class FlashFastRunner {
     bool dev_reduce_bufs_ = false;
     bool prof_en_ = false;
     bool pf_prof_en_ = false;
+public:
+    // Optional embedding-row splice for multimodal prefill (empty on text-only runs).
+    struct EmbedOverride {
+        std::size_t prompt_pos = 0;  // 0-based prompt token index for row 0
+        std::uint32_t rows = 0;
+        const std::uint16_t* bf16 = nullptr;  // [rows][kD], must stay valid until prefill completes
+    };
+private:
+    std::vector<EmbedOverride> embed_overrides_{};
+    std::size_t embed_cursor_ = 0;
     bool mtp_prof_en_ = false;
     bool use_hip_graphs_ = false;
     strix::hip::core::nano_mapped_join::MappedJoinFrame mapped_join_;
@@ -4332,6 +4342,22 @@ private:
         tp_allreduce_prefill_finish(st, exchange_batch);
     }
 
+    void set_embed_override(std::vector<EmbedOverride> overrides) {
+        embed_overrides_ = std::move(overrides);
+    }
+    void reset_embed_cursor() noexcept { embed_cursor_ = 0; }
+    void clear_embed_overrides() noexcept {
+        embed_overrides_.clear();
+        embed_cursor_ = 0;
+    }
+    const std::uint16_t* find_embed_override(std::size_t prompt_pos) const noexcept {
+        for (const auto& ov : embed_overrides_) {
+            if (ov.bf16 && prompt_pos >= ov.prompt_pos && prompt_pos - ov.prompt_pos < ov.rows)
+                return ov.bf16 + (prompt_pos - ov.prompt_pos) * kD;
+        }
+        return nullptr;
+    }
+
     template <class ExchangeBatchFn>
     void forward_prefill_chunk(std::span<const unsigned> tokens, ExchangeBatchFn &&exchange_batch) {
         const unsigned T = unsigned(tokens.size());
@@ -4367,12 +4393,17 @@ private:
         const auto pf_te0 = pf_prof_en_ ? pfnow() : PFClk::time_point{};
         std::vector<std::uint16_t> emb_host(std::size_t(T) * kD);
         for (unsigned t = 0; t < T; ++t) {
+            if (const std::uint16_t* ov = embed_overrides_.empty() ? nullptr : find_embed_override(embed_cursor_ + t)) {
+                std::memcpy(emb_host.data() + std::size_t(t) * kD, ov, std::size_t(kD) * 2U);
+                continue;
+            }
             weight::Slice row_slice;
             auto st = weight::subslice(emb_slice_, {size_t(tokens[t]) * kD * 2U, kD * 2U}, row_slice);
             if (!st) throw std::runtime_error(st.detail);
             weight::check_read(weight::read_slice(row_slice,
                 std::as_writable_bytes(std::span(emb_host.data() + size_t(t) * kD, kD))));
         }
+        embed_cursor_ += T;
         gpu::check(hipMemcpyAsync(d_pf_emb_bf16_, emb_host.data(), emb_host.size() * 2U,
                                   hipMemcpyHostToDevice, stream_));
         init_lanes_from_bf16_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
@@ -5351,11 +5382,16 @@ private:
         };
         if (prof_en_) prof_.tokens++;
         // 1. Fetch 1 BF16 embedding row (11 KiB) and broadcast into 3 lanes on GPU
-        weight::Slice row_slice;
-        auto status = weight::subslice(emb_slice_, {size_t(token_id) * kD * 2U, kD * 2U}, row_slice);
-        if (!status) throw std::runtime_error(status.detail);
         std::array<std::uint16_t, kD> row_bf16;
-        weight::check_read(weight::read_slice(row_slice, std::as_writable_bytes(std::span(row_bf16))));
+        if (const std::uint16_t* ov = embed_overrides_.empty() ? nullptr : find_embed_override(embed_cursor_)) {
+            std::memcpy(row_bf16.data(), ov, std::size_t(kD) * 2U);
+        } else {
+            weight::Slice row_slice;
+            auto status = weight::subslice(emb_slice_, {size_t(token_id) * kD * 2U, kD * 2U}, row_slice);
+            if (!status) throw std::runtime_error(status.detail);
+            weight::check_read(weight::read_slice(row_slice, std::as_writable_bytes(std::span(row_bf16))));
+        }
+        embed_cursor_ += 1;
         gpu::check(hipMemcpyAsync(d_emb_row_, row_bf16.data(), kD * 2U, hipMemcpyHostToDevice, stream_));
         init_lanes_from_bf16_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_emb_row_, d_lanes_, kD);
 
@@ -5725,6 +5761,7 @@ private:
 
     void reset_single_state() {
         has_pf_last_h_ = false;
+        embed_cursor_ = 0;
         const std::size_t mem_n = std::size_t(gdp_heads_) * 128U * 64U;
         const std::size_t hist_n = std::size_t(gdp_heads_) * 704U * 4U;
         for (unsigned l = 0; l < 92; ++l) {

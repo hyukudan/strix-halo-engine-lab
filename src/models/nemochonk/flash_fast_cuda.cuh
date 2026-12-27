@@ -3061,6 +3061,20 @@ class FlashFastCudaRunner {
     weight::MappedBytes emb_map_{};
     bool emb_mapped_ = false;
     std::vector<std::uint16_t> h_emb_bf16_;
+    struct EmbedOverrideRef {
+        std::size_t prompt_pos = 0;
+        std::uint32_t rows = 0;
+        const std::uint16_t *bf16 = nullptr;
+    };
+    std::vector<EmbedOverrideRef> embed_overrides_{};
+    std::size_t embed_cursor_ = 0;
+    const std::uint16_t *find_embed_override(std::size_t prompt_pos) const noexcept {
+        for (const auto &ov : embed_overrides_) {
+            if (ov.bf16 && prompt_pos >= ov.prompt_pos && prompt_pos - ov.prompt_pos < ov.rows)
+                return ov.bf16 + (prompt_pos - ov.prompt_pos) * kD;
+        }
+        return nullptr;
+    }
     PinnedBuf<std::uint16_t> h_emb_bf16_pin_;
     PinnedBuf<unsigned> h_dsa_pos_pin_;
     PinnedBuf<unsigned> h_pick_pin_;
@@ -4263,6 +4277,11 @@ class FlashFastCudaRunner {
         if (emb_mapped_) {
             const auto *base = reinterpret_cast<const std::uint8_t *>(emb_map_.bytes.data());
             for (unsigned t = 0; t < T; ++t) {
+                if (const std::uint16_t *ov =
+                        embed_overrides_.empty() ? nullptr : find_embed_override(embed_cursor_ + t)) {
+                    std::memcpy(h_emb_bf16_.data() + std::size_t(t) * kD, ov, row_bytes);
+                    continue;
+                }
                 const unsigned id = ids[t];
                 if (id >= kVocab)
                     throw std::out_of_range("tok_embeddings.weight");
@@ -4271,6 +4290,11 @@ class FlashFastCudaRunner {
             }
         } else {
             for (unsigned t = 0; t < T; ++t) {
+                if (const std::uint16_t *ov =
+                        embed_overrides_.empty() ? nullptr : find_embed_override(embed_cursor_ + t)) {
+                    std::memcpy(h_emb_bf16_.data() + std::size_t(t) * kD, ov, row_bytes);
+                    continue;
+                }
                 const unsigned id = ids[t];
                 if (id >= kVocab)
                     throw std::out_of_range("tok_embeddings.weight");
@@ -4282,6 +4306,7 @@ class FlashFastCudaRunner {
                             h_emb_bf16_.data() + std::size_t(t) * kD, kD))));
             }
         }
+        embed_cursor_ += T;
         d_emb_bf16_.upload(h_emb_bf16_.data(), std::size_t(T) * kD, stream_);
         init_lanes_bf16_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
             d_emb_bf16_.ptr, d_lanes_.ptr, kD, T);
@@ -4719,6 +4744,24 @@ class FlashFastCudaRunner {
     const float *hidden_ptr(unsigned row) const { return d_h_final_.ptr + std::size_t(row) * kD; }
     const float *hidden_ptr() const { return d_h_final_.ptr + std::size_t(last_row_) * kD; }
     float *mtp_h_ptr(unsigned i) { return d_mtp_h_[i].ptr; }
+
+    // Optional embedding-row splice for multimodal prefill (empty on text-only runs).
+    struct EmbedOverride {
+        std::size_t prompt_pos = 0;  // 0-based prompt token index for row 0
+        std::uint32_t rows = 0;
+        const std::uint16_t *bf16 = nullptr;  // [rows][kD], must stay valid until prefill completes
+    };
+    void set_embed_override(std::vector<EmbedOverride> overrides) {
+        embed_overrides_.clear();
+        embed_overrides_.reserve(overrides.size());
+        for (const auto &ov : overrides)
+            embed_overrides_.push_back({ov.prompt_pos, ov.rows, ov.bf16});
+    }
+    void reset_embed_cursor() noexcept { embed_cursor_ = 0; }
+    void clear_embed_overrides() noexcept {
+        embed_overrides_.clear();
+        embed_cursor_ = 0;
+    }
 
     void forward_prefill_chunk(std::span<const unsigned> ids) {
         forward_rows(ids, false);

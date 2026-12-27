@@ -13,6 +13,16 @@
 #include "strix/serve/json.hpp"
 #include "strix/spec/draft_budget.hpp"
 #include "strix/tokenizer/tekken.hpp"
+#ifdef STRIX_NEMOCHONK_VISION
+#include "core/sha256.hpp"
+#include "nemochonk/vision_adapter.hpp"
+#include "strix/vision/encoder.hpp"
+#ifdef STRIX_NEMOCHONK_VISION_CUDA
+#include "strix/vision/encoder_cuda.hpp"
+#endif
+#include "strix/vision/image.hpp"
+#include "strix/vision/lookup_weights.hpp"
+#endif
 #ifdef STRIX_ROW_TIERSTREAM
 #include "nemochonk/tiers.hpp"
 #endif
@@ -820,6 +830,7 @@ int main(int argc, char **argv) try {
     std::string pair_peer;
     [[maybe_unused]] unsigned pair_wait = 180;
     std::string root, experts, prompt, probe, reasoning_effort = "high";
+    std::string image_path;
     bool mtp_probe = false, chat = false, probability = false;
     bool use_ragged = false, no_ragged = false;
     unsigned ragged_layers = 16;
@@ -1010,6 +1021,8 @@ int main(int argc, char **argv) try {
             trace_path = value;
         else if (arg == "--prompt")
             prompt = value;
+        else if (arg == "--image")
+            image_path = value;
         else if (arg == "--probe" || arg == "--mtp-probe") {
             mtp_probe = arg == "--mtp-probe";
             probe = value;
@@ -1083,6 +1096,16 @@ int main(int argc, char **argv) try {
         }
     }
     size_t max_prompt_len = ids.size();
+#ifdef STRIX_NEMOCHONK_VISION
+    if (!image_path.empty()) {
+        std::ifstream pf(root + "/params.json");
+        if (!pf) throw std::runtime_error("vision: cannot open params.json");
+        const VisionConfig vcfg = parse_vision_config(std::string(std::istreambuf_iterator<char>(pf), {}));
+        const size_t max_side_cells = std::size_t{vcfg.max_image_size / vcfg.cell()};
+        // Reserve room for every merged image token plus one break/end token per row.
+        max_prompt_len += vcfg.max_grid_tokens() + max_side_cells;
+    }
+#endif
     if (distinct_prompts && concurrency > 1U) {
         for (unsigned c = 1U; c < concurrency; ++c) {
             const std::string &dp = kDistinctPool[c % kDistinctPool.size()];
@@ -1274,6 +1297,105 @@ int main(int argc, char **argv) try {
 #endif
         const double load_sec = std::chrono::duration<double>(FastClock::now() - load_t0).count();
         const unsigned stop = tok.special("</s>");
+
+        // Optional multimodal image input: rank 0 runs the shared vision encoder + projector and
+        // broadcasts the projected BF16 rows + merged grid to rank 1 so both ranks splice identical
+        // tokens and rows without rank mismatch.
+        std::vector<std::uint16_t> vision_rows_bf16;
+        if (!image_path.empty()) {
+#ifdef STRIX_NEMOCHONK_VISION
+            std::array<std::uint32_t, 4> vis_hdr{};  // {rows, width, grid_h, grid_w}
+            VisionConfig vcfg;
+            {
+                std::ifstream pf(root + "/params.json");
+                if (!pf) throw std::runtime_error("vision: cannot open params.json");
+                vcfg = parse_vision_config(std::string(std::istreambuf_iterator<char>(pf), {}));
+            }
+            if (rank == 0U) {
+                std::ifstream imf(image_path, std::ios::binary);
+                if (!imf) throw std::runtime_error("vision: cannot open --image " + image_path);
+                std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(imf)), {});
+                const auto img = vision::decode(bytes);
+
+                weight::TensorLookup lookup;
+                const auto st = open_vision_lookup(root, vcfg, lookup);
+                if (!st) throw std::runtime_error("vision: " + st.detail);
+                vision::LookupWeights wsrc(lookup);
+
+                const std::string digest = core::sha256_hex(bytes.data(), bytes.size());
+                VisionAdapter adapter(vcfg, digest);
+                vision::EncoderWeights ew;
+                adapter.bind(wsrc, ew);
+                const vision::PatchGrid grid = adapter.patches(img);
+                const vision::EncoderConfig ecfg = adapter.config();
+                const vision::PositionInputs pos = adapter.positions(ecfg, ew, grid);
+#ifdef STRIX_NEMOCHONK_VISION_HIP
+                std::string why;
+                if (!vision::hip_supported(ecfg, &why))
+                    throw std::runtime_error("vision: HIP encoder does not support tower config: " + why);
+                const auto vis_t0 = FastClock::now();
+                vision::Encoder enc(ecfg);
+                enc.load(ew);
+                const auto vis_t1 = FastClock::now();
+                vision::EncoderOutput hidden = enc.encode(grid, pos);
+                const auto vis_t2 = FastClock::now();
+                vision::ProjectedRows proj;
+                adapter.project(hidden, grid, enc, proj);
+                const auto vis_t3 = FastClock::now();
+                const double vis_load_ms = std::chrono::duration<double, std::milli>(vis_t1 - vis_t0).count();
+                const double vis_enc_ms = std::chrono::duration<double, std::milli>(vis_t2 - vis_t1).count();
+                const double vis_proj_ms = std::chrono::duration<double, std::milli>(vis_t3 - vis_t2).count();
+                std::cerr << "vision: HIP load " << vis_load_ms << " ms, encode " << vis_enc_ms
+                          << " ms, project " << vis_proj_ms << " ms (total "
+                          << (vis_load_ms + vis_enc_ms + vis_proj_ms) << " ms)\n";
+#else
+                throw std::runtime_error("vision: HIP vision encoder required (build with -DSTRIX_NEMOCHONK_HIP=ON -DSTRIX_NEMOCHONK_VISION=ON)");
+#endif
+                const vision::SpanLayout lay = adapter.layout(grid);
+                vision_rows_bf16 = std::move(proj.bf16);
+                vis_hdr = {proj.rows, proj.width, lay.grid_h, lay.grid_w};
+                std::cerr << "vision: encoded " << image_path << " -> grid " << lay.grid_h << "x" << lay.grid_w
+                          << " (" << proj.rows << " rows x " << proj.width << " BF16, identity="
+                          << adapter.identity() << ")\n";
+            }
+#ifdef STRIX_ROW_EP2
+            if (paired) {
+                if (rank == 0U) {
+                    opened.host->send(std::as_bytes(std::span(vis_hdr)));
+                    opened.host->send(std::as_bytes(std::span(vision_rows_bf16)));
+                } else {
+                    opened.host->receive(std::as_writable_bytes(std::span(vis_hdr)));
+                    vision_rows_bf16.resize(std::size_t{vis_hdr[0]} * vis_hdr[1]);
+                    opened.host->receive(std::as_writable_bytes(std::span(vision_rows_bf16)));
+                }
+            }
+#endif
+            if (vis_hdr[1] != flash_fast::kD)
+                throw std::runtime_error("vision: projected row width mismatch");
+            const auto img_tokens = build_image_prompt_tokens(vis_hdr[2], vis_hdr[3], vcfg);
+            std::size_t insert_at = (!ids.empty() && ids[0] == tok.special("<s>")) ? 1U : 0U;
+            if (chat) {
+                const unsigned inst_tok = tok.special("[INST]");
+                const auto it = std::find(ids.begin(), ids.end(), inst_tok);
+                if (it != ids.end())
+                    insert_at = static_cast<std::size_t>(it - ids.begin()) + 1U;
+            }
+            ids.insert(ids.begin() + static_cast<std::ptrdiff_t>(insert_at), img_tokens.begin(), img_tokens.end());
+
+            // Build contiguous override spans for each grid row of image_token_id entries.
+            std::vector<flash_fast::FlashFastRunner::EmbedOverride> ovs;
+            std::size_t row_cursor = 0;
+            for (unsigned y = 0; y < vis_hdr[2]; ++y) {
+                const std::size_t pos = insert_at + std::size_t{y} * (std::size_t{vis_hdr[3]} + 1U);
+                ovs.push_back({pos, vis_hdr[3], vision_rows_bf16.data() + row_cursor * flash_fast::kD});
+                row_cursor += vis_hdr[3];
+            }
+            fast_model.set_embed_override(std::move(ovs));
+            fast_model.reset_embed_cursor();
+#else
+            throw std::invalid_argument("--image requires building with -DSTRIX_NEMOCHONK_VISION=ON");
+#endif
+        }
 
         // Keep batched scratch setup and teardown outside the prefill timing.
         if (ids.size() > 8)
@@ -1746,6 +1868,93 @@ int main(int argc, char **argv) try {
 
         const double load_sec = std::chrono::duration<double>(FastClock::now() - load_t0).count();
         const unsigned stop = tok.special("</s>");
+
+        // Optional multimodal image input: encode and project with the shared CUDA vision encoder
+        // and splice BF16 projected rows into the prompt at the image token positions (supports
+        // full HD max_image_size=1540 -> up to 55x55=3025 tokens across prefill_chunk boundaries).
+        std::vector<std::uint16_t> vision_rows_bf16;
+        if (!image_path.empty()) {
+#ifdef STRIX_NEMOCHONK_VISION
+#ifdef STRIX_NEMOCHONK_VISION_CUDA
+            VisionConfig vcfg;
+            {
+                std::ifstream pf(root + "/params.json");
+                if (!pf) throw std::runtime_error("vision: cannot open params.json");
+                vcfg = parse_vision_config(std::string(std::istreambuf_iterator<char>(pf), {}));
+            }
+            std::ifstream imf(image_path, std::ios::binary);
+            if (!imf) throw std::runtime_error("vision: cannot open --image " + image_path);
+            std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(imf)), {});
+            const auto img = vision::decode(bytes);
+
+            weight::TensorLookup lookup;
+            const auto st = open_vision_lookup(root, vcfg, lookup);
+            if (!st) throw std::runtime_error("vision: " + st.detail);
+            vision::LookupWeights wsrc(lookup);
+
+            const std::string digest = core::sha256_hex(bytes.data(), bytes.size());
+            VisionAdapter adapter(vcfg, digest);
+            vision::EncoderWeights ew;
+            adapter.bind(wsrc, ew);
+            const vision::PatchGrid grid = adapter.patches(img);
+            const vision::EncoderConfig ecfg = adapter.config();
+            const vision::PositionInputs pos = adapter.positions(ecfg, ew, grid);
+
+            std::string why;
+            if (!vision::cuda_supported(ecfg, &why))
+                throw std::runtime_error("vision: CUDA encoder does not support tower config: " + why);
+            const auto vis_t0 = FastClock::now();
+            vision::CudaEncoderOptions cuda_opt;
+            cuda_opt.tensor_cores = true;
+            vision::CudaEncoder enc(ecfg, cuda_opt);
+            enc.load(ew);
+            const auto vis_t1 = FastClock::now();
+            vision::EncoderOutput hidden = enc.encode(grid, pos);
+            const auto vis_t2 = FastClock::now();
+            vision::ProjectedRows proj;
+            adapter.project(hidden, grid, enc, proj);
+            const auto vis_t3 = FastClock::now();
+            const double vis_load_ms = std::chrono::duration<double, std::milli>(vis_t1 - vis_t0).count();
+            const double vis_enc_ms = std::chrono::duration<double, std::milli>(vis_t2 - vis_t1).count();
+            const double vis_proj_ms = std::chrono::duration<double, std::milli>(vis_t3 - vis_t2).count();
+            std::cerr << "vision: CUDA load " << vis_load_ms << " ms, encode " << vis_enc_ms
+                      << " ms, project " << vis_proj_ms << " ms (total "
+                      << (vis_load_ms + vis_enc_ms + vis_proj_ms) << " ms)\n";
+
+            const vision::SpanLayout lay = adapter.layout(grid);
+            if (proj.width != flash_fast_cuda::kD)
+                throw std::runtime_error("vision: projected row width mismatch");
+            vision_rows_bf16 = std::move(proj.bf16);
+            std::cerr << "vision: encoded " << image_path << " -> grid " << lay.grid_h << "x" << lay.grid_w
+                      << " (" << proj.rows << " rows x " << proj.width << " BF16, max_image_size="
+                      << vcfg.max_image_size << ", identity=" << adapter.identity() << ")\n";
+
+            const auto img_tokens = build_image_prompt_tokens(lay.grid_h, lay.grid_w, vcfg);
+            std::size_t insert_at = (!ids.empty() && ids[0] == tok.special("<s>")) ? 1U : 0U;
+            if (chat) {
+                const unsigned inst_tok = tok.special("[INST]");
+                const auto it = std::find(ids.begin(), ids.end(), inst_tok);
+                if (it != ids.end())
+                    insert_at = static_cast<std::size_t>(it - ids.begin()) + 1U;
+            }
+            ids.insert(ids.begin() + static_cast<std::ptrdiff_t>(insert_at), img_tokens.begin(), img_tokens.end());
+
+            std::vector<flash_fast_cuda::FlashFastCudaRunner::EmbedOverride> ovs;
+            std::size_t row_cursor = 0;
+            for (unsigned y = 0; y < lay.grid_h; ++y) {
+                const std::size_t pos_tok = insert_at + std::size_t{y} * (std::size_t{lay.grid_w} + 1U);
+                ovs.push_back({pos_tok, lay.grid_w, vision_rows_bf16.data() + row_cursor * flash_fast_cuda::kD});
+                row_cursor += lay.grid_w;
+            }
+            fast_model.set_embed_override(std::move(ovs));
+            fast_model.reset_embed_cursor();
+#else
+            throw std::runtime_error("vision: CUDA vision encoder required (build with -DSTRIX_NEMOCHONK_VISION=ON)");
+#endif
+#else
+            throw std::invalid_argument("--image requires building with -DSTRIX_NEMOCHONK_VISION=ON");
+#endif
+        }
 
         // Prefill: batched cublasGemmEx BF16 TC when T > 1
         const auto pf_t0 = FastClock::now();
