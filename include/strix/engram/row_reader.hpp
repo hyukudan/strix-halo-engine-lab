@@ -106,7 +106,7 @@ struct ReaderOptions {
     // On-disk row scale format (used to tag cached rows in persistent hot-set snapshots when cache_i8_bf16 == false).
     RowScale disk_row_scale = RowScale::none;
     // Optional explicit persistent hot-set snapshot configuration (overrides STRIX_ENGRAM_SNAPSHOT* env vars).
-    std::optional<SnapshotOptions> snapshot;
+    std::optional<SnapshotOptions> snapshot = std::nullopt;
     // Shared AsyncPrefetcher lookahead hook (default ON; honors STRIX_ENGRAM_ASYNC_PREFETCH=0 for sync fallback).
     // Queue depth 0 disables RowReader's built-in AsyncPrefetcher. Worker thread starts lazily on first prefetch.
     bool async_prefetch = true;

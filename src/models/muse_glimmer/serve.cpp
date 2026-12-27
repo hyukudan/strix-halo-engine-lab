@@ -127,6 +127,7 @@ int main(int argc, char** argv) try {
         }
         else if (arg=="--drafter") draft = value;
         else if (arg=="--port") http.port = static_cast<std::uint16_t>(number(value,65535));
+        else if (arg=="--host" || arg=="--bind") http.bind_address = value;
         else if (arg=="--slots") slots = number(value,65535);
         else if (arg=="--context") context = number(value,1048576);
         else if (arg=="--rank") { rank = number(value,1); ranked = true; }
