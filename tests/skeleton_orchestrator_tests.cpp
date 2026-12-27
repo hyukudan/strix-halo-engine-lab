@@ -1657,7 +1657,7 @@ void test_roi3_verdict_trie_history() {
 
     // 3. P1-2: when engine_samples == false (greedy-only backend that cannot read final logits, e.g. Nemochonk Nano),
     //    VerdictTrieHistory MUST NOT be attached and planner_job.sampling.history must stay nullptr!
-    for (const std::string close_marker : {std::string{}, std::string{"</think>"}}) {
+    for (const std::string& close_marker : {std::string{}, std::string{"</think>"}}) {
         GenerationQueue queue;
         MockBpeVerdictTokenizer tokenizer(false);
         GenerationTicket parent;
