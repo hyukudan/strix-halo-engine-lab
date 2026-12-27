@@ -21,6 +21,7 @@
 #include "strix/pair/state_commit.hpp"
 #include "strix/ds41_attention.hpp"
 #include "strix/ds41_engram.hpp"
+#include "strix/ds41_state_transfer_v2.hpp"
 #include "strix/vision/image_prompt.hpp"
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/serve/api.hpp"
@@ -122,7 +123,7 @@ const std::vector<std::uint32_t>& BatchForward::step(std::span<const BatchRow> r
     witness::record(t);if(witness::after_step)witness::after_step();return tokens_;
 }
 // Greedy fixture: no row samples, so the sampled-row overload is the greedy step.
-const std::vector<std::uint32_t>& BatchForward::step(std::span<const BatchRow> rows, std::uint32_t sampled_rows,
+const std::vector<std::uint32_t>& BatchForward::step(std::span<const BatchRow> rows, std::uint64_t sampled_rows,
                                                     std::span<TokenSampler* const>) {
     witness::check(sampled_rows==0U,"greedy fixture received sampled rows");return step(rows);
 }
@@ -314,10 +315,10 @@ public:
     void forget(const std::vector<unsigned>&,const strix::deepseek41::PrefixLookup&){}
     strix::deepseek41::PrefixLookup settle(const std::vector<unsigned>&,const strix::deepseek41::PrefixLookup& hit,std::uint32_t,std::uint32_t){return hit;}
     bool admit(unsigned,bool=true){return retention.active;}
-    std::unique_ptr<Task> begin(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,RetentionProbe::Capture insert,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr,bool=true,const std::vector<unsigned>& =std::vector<unsigned>{}){
+    std::unique_ptr<Task> begin(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,RetentionProbe::Capture insert,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr,bool=true,const std::vector<unsigned>& =std::vector<unsigned>{},unsigned=0){
         retention.capture(s,p,insert);
         witness::check(!embeds,"text fixture prefill begin received image");witness::record("prefill begin "+std::to_string(s));return std::make_unique<Task>(s,p);}
-    PrefillOutcome run(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,RetentionProbe::Capture insert,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr,std::vector<float>* =nullptr,const std::vector<unsigned>& =std::vector<unsigned>{}){
+    PrefillOutcome run(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,RetentionProbe::Capture insert,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr,std::vector<float>* =nullptr,const std::vector<unsigned>& =std::vector<unsigned>{},unsigned=0){
         retention.capture(s,p,insert);
         witness::check(!embeds,"text fixture prefill run received image");Task t(s,p);return t.finish();}
     std::vector<PrefillOutcome> run_group(const std::vector<GroupMember>& members,const std::vector<bool>& insert){
@@ -409,6 +410,10 @@ void actual_lead(Args a,const Prepare& prepare) {
     // The actual lead runs the owner through native_run (serve_native_loop in the serve binary); the fixture has no listener.
     bool native_serving=true;
     const auto native_run=[&]{runtime.run();};
+    std::atomic<std::uint32_t> parked_imports{0};
+    const std::uint32_t effective_import_parked = (!a.rtx_prefill_url.empty() && !a.import_parked_set)
+        ? std::max<std::uint32_t>(a.slots, 1U)
+        : std::max<std::uint32_t>(a.import_parked, 1U);
 #define session_generation fixture_session_generation
 #include "owner.inc"
 #undef session_generation
