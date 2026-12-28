@@ -69,6 +69,7 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 }
 #else
 #include <cuda_runtime.h>
+#include "cuda/models/nemochonk/attn_splitkv_cuda.cuh"
 #include <cuda_fp16.h>
 #include "cuda/core/dense/q8_soa_to_bf16.cuh"
 #include "attn_core/split_decode_e4m3.cuh"
@@ -10498,10 +10499,8 @@ struct NanoRunner {
 #endif
         std::unique_ptr<gpu::Buffer<float>> dense_act;
         std::unique_ptr<gpu::Buffer<float>> attn_q, attn_k, attn_v, attn_out, idx_k;
-#ifdef __HIPCC__
         std::unique_ptr<gpu::Buffer<float>> attn_splitkv_m, attn_splitkv_l, attn_splitkv_o;
         unsigned attn_splitkv_cap_t = 0;
-#endif
         std::unique_ptr<gpu::Buffer<float>> moe_z, moe_mixed, moe_up, moe_logits, moe_weights, moe_act, moe_slots;
         std::unique_ptr<gpu::Buffer<float>> shexp_act, shexp_out;
         std::unique_ptr<gpu::Buffer<unsigned>> d_tok_ids, moe_ids, counts, offsets, cursors,
@@ -10710,6 +10709,17 @@ struct NanoRunner {
             pf.attn_splitkv_l = std::make_unique<gpu::Buffer<float>>(n_ml);
             pf.attn_splitkv_o = std::make_unique<gpu::Buffer<float>>(
                 n_ml * strix::hip::core::attn_splitkv::kHeadDim);
+            pf.attn_splitkv_cap_t = t_sk;
+        }
+#endif
+#ifndef __HIPCC__
+        if (split_kv_enabled && cfg.head_dim == strix::cuda::core::attn_splitkv::kHeadDim) {
+            const unsigned t_sk = std::min<unsigned>(max_t, 16U);
+            const size_t n_ml = size_t(t_sk) * local_attn_heads * strix::cuda::core::attn_splitkv::kDefaultSplits;
+            pf.attn_splitkv_m = std::make_unique<gpu::Buffer<float>>(n_ml);
+            pf.attn_splitkv_l = std::make_unique<gpu::Buffer<float>>(n_ml);
+            pf.attn_splitkv_o = std::make_unique<gpu::Buffer<float>>(
+                n_ml * strix::cuda::core::attn_splitkv::kHeadDim);
             pf.attn_splitkv_cap_t = t_sk;
         }
 #endif
@@ -12493,6 +12503,14 @@ struct NanoRunner {
                     ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
                     pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
                     d_pos0, AH, T, strix::hip::core::attn_splitkv::kDefaultSplits, stream);
+            } else
+#else
+            if (!multislot && split_kv_enabled && ac.d == strix::cuda::core::attn_splitkv::kHeadDim &&
+                T <= pf.attn_splitkv_cap_t && pf.attn_splitkv_m && pf.attn_splitkv_l && pf.attn_splitkv_o) {
+                strix::cuda::core::attn_splitkv::launch_splitkv_d256(
+                    ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
+                    pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
+                    d_pos0, AH, T, strix::cuda::core::attn_splitkv::kDefaultSplits, stream);
             } else
 #endif
             attn_prefill_dense_batch_dev_kernel<<<dim3(AH, T), 256, ac.d * sizeof(float), stream>>>(
@@ -14810,9 +14828,9 @@ inline int run_main(int argc, char **argv) {
 #endif
     std::vector<std::string> shard_paths;
     std::string model_dir, mtp_path, prompt_ids_str = "1";
-    std::string vision_path;
+    std::string vision_path, stream_out_path;
     std::vector<std::string> image_paths;
-    bool prompt_ids_set = false;
+    bool prompt_ids_set = false, stream_tokens = false;
     unsigned max_tokens = 128, ctx = 8192, prefill_chunk = 2048, mtp_draft = 0, prompt_fill = 0, screened_bits = 0;
     unsigned concurrency = 1U;
     bool distinct_prompts = false;
@@ -14859,6 +14877,8 @@ inline int run_main(int argc, char **argv) {
         else if (a == "--mtp") mtp_path = next();
         else if (a == "--vision") vision_path = next();
         else if (a == "--image") image_paths.push_back(next());
+        else if (a == "--stream") stream_tokens = true;
+        else if (a == "--stream-out") { stream_out_path = next(); stream_tokens = true; }
         else if (a == "--mtp-draft" || a == "--mtp-max-drafts") { mtp_draft = unsigned(std::stoul(next())); mtp_draft_set = true; }
         else if (a == "--mtp-h-first") mtp_h_first = true;
         else if (a == "--mtp-pre-norm") mtp_pre_norm = true;
@@ -14905,6 +14925,8 @@ inline int run_main(int argc, char **argv) {
                       << "  --mtp <path>               MTP BF16 GGUF (blk.40.* only)\n"
                       << "  --vision <mmproj.gguf>     Pixtral vision tower GGUF (BF16/F32)\n"
                       << "  --image <path>             Input image (PNG/JPEG, repeatable for multi-image)\n"
+                      << "  --stream                   Stream generated token text live to stdout (flushed)\n"
+                      << "  --stream-out <path>        Stream generated token text live to file (flushed)\n"
                       << "  --mtp-draft <K>            MTP draft depth 0..3 (default: 0 or 1 in fast/turbo w/ --mtp)\n"
                       << "  --no-graph/--no-hip-graphs Disable CUDA/HIP Graphs\n"
                       << "  --profile-prefill          Print event-based prefill profile\n"
@@ -14946,6 +14968,7 @@ inline int run_main(int argc, char **argv) {
         if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head (51 MiB), 128/128 exact
 #else
         if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
+        if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1;
         if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head
 #endif
     } else {
@@ -15586,6 +15609,27 @@ inline int run_main(int argc, char **argv) {
 
     std::vector<unsigned> generated;
     generated.push_back(next_id);
+    std::ofstream stream_file;
+    if (!stream_out_path.empty()) {
+        stream_file.open(stream_out_path, std::ios::binary | std::ios::trunc);
+        if (!stream_file) throw std::runtime_error("cannot open --stream-out " + stream_out_path);
+    }
+    auto emit_tok = [&](unsigned tid) {
+        if (!stream_tokens || set.vocab_tokens.empty() || tid >= set.vocab_tokens.size()) return;
+        const std::string &piece = set.vocab_tokens[tid];
+        if (!stream_out_path.empty()) {
+            stream_file.write(piece.data(), static_cast<std::streamsize>(piece.size()));
+            stream_file.flush();
+        }
+        std::cout.write(piece.data(), static_cast<std::streamsize>(piece.size()));
+        std::cout.flush();
+    };
+    if (stream_tokens) {
+        std::cout << "--- STREAM BEGIN ---\n" << std::flush;
+        emit_tok(next_id);
+    }
+    auto last_progress_tp = Clock::now();
+    size_t last_progress_gen = 1U;
     size_t mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0;
     size_t multislot_total_gen = 0;
     bool multislot_parity_ok = true;
@@ -15877,11 +15921,25 @@ inline int run_main(int argc, char **argv) {
             mtp_accepted += accepted;
             for (unsigned i = 0; i < accepted && generated.size() < max_tokens; ++i) {
                 generated.push_back(h_draft[i]);
+                emit_tok(h_draft[i]);
                 if (h_draft[i] == set.cfg.eos_id) { next_id = set.cfg.eos_id; break; }
             }
             if (next_id != set.cfg.eos_id && generated.size() < max_tokens) {
                 next_id = h_target[accepted];
                 generated.push_back(next_id);
+                emit_tok(next_id);
+            }
+            if (stream_tokens && (generated.size() - last_progress_gen >= 256U ||
+                                  std::chrono::duration<double>(Clock::now() - last_progress_tp).count() >= 5.0)) {
+                const double el = std::chrono::duration<double>(Clock::now() - d0).count();
+                const double rate = double(generated.size() > 1 ? generated.size() - 1 : 0) / std::max(el, 1e-9);
+                const double acc_pct = 100.0 * double(mtp_accepted) / std::max<size_t>(1, mtp_drafted);
+                std::cerr << "[progress] tok=" << generated.size() << "/" << max_tokens
+                          << " pos=" << (pos + accepted + 1)
+                          << " rate=" << std::fixed << std::setprecision(1) << rate << " tok/s"
+                          << " mtp_acc=" << acc_pct << "%\n" << std::flush;
+                last_progress_tp = Clock::now();
+                last_progress_gen = generated.size();
             }
             if (accepted < K) runner.restore_gdp_snap(accepted);
             const float *hv_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
@@ -15939,6 +15997,17 @@ inline int run_main(int argc, char **argv) {
             }
             if (bad) throw std::runtime_error("non-finite logits at decode step " + std::to_string(step));
             generated.push_back(next_id);
+            emit_tok(next_id);
+            if (stream_tokens && (generated.size() - last_progress_gen >= 256U ||
+                                  std::chrono::duration<double>(Clock::now() - last_progress_tp).count() >= 5.0)) {
+                const double el = std::chrono::duration<double>(Clock::now() - d0).count();
+                const double rate = double(generated.size() > 1 ? generated.size() - 1 : 0) / std::max(el, 1e-9);
+                std::cerr << "[progress] tok=" << generated.size() << "/" << max_tokens
+                          << " pos=" << (pos + 1)
+                          << " rate=" << std::fixed << std::setprecision(1) << rate << " tok/s\n" << std::flush;
+                last_progress_tp = Clock::now();
+                last_progress_gen = generated.size();
+            }
             ++pos;
         }
     }
@@ -16007,7 +16076,10 @@ inline int run_main(int argc, char **argv) {
         runner.ep_hooks.print_stats(std::cout);
     }
 #endif
-    if (!set.vocab_tokens.empty()) {
+    if (stream_tokens) {
+        std::cout << "\n--- STREAM END ---\n" << std::flush;
+    }
+    if (!stream_tokens && !set.vocab_tokens.empty()) {
         std::cout << "Text: ";
         for (unsigned id : generated)
             if (id < set.vocab_tokens.size()) std::cout << set.vocab_tokens[id];
