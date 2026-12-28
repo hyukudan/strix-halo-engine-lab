@@ -11055,7 +11055,7 @@ struct NanoRunner {
             pf.hip_a4_cache.invalidate();
         }
         if (split_kv_enabled && cfg.head_dim == strix::hip::core::attn_splitkv::kHeadDim) {
-            const unsigned t_sk = std::min<unsigned>(max_t, 16U);
+            const unsigned t_sk = std::min<unsigned>(max_t, 64U);
             const size_t n_ml = size_t(t_sk) * local_attn_heads * strix::hip::core::attn_splitkv::kDefaultSplits;
             pf.attn_splitkv_m = std::make_unique<gpu::Buffer<float>>(n_ml);
             pf.attn_splitkv_l = std::make_unique<gpu::Buffer<float>>(n_ml);
@@ -11066,7 +11066,7 @@ struct NanoRunner {
 #endif
 #ifndef __HIPCC__
         if (split_kv_enabled && cfg.head_dim == strix::cuda::core::attn_splitkv::kHeadDim) {
-            const unsigned t_sk = std::min<unsigned>(max_t, 16U);
+            const unsigned t_sk = std::min<unsigned>(max_t, 64U);
             const size_t n_ml = size_t(t_sk) * local_attn_heads * strix::cuda::core::attn_splitkv::kMaxSplits;
             pf.attn_splitkv_m = std::make_unique<gpu::Buffer<float>>(n_ml);
             pf.attn_splitkv_l = std::make_unique<gpu::Buffer<float>>(n_ml);
@@ -11220,7 +11220,44 @@ struct NanoRunner {
             mtp_drafter->attn_cache_slots = std::make_unique<MultiSlotAttnCache>(
                 capacity, C, cfg.head_dim, skip_indexer ? 0U : cfg.idx_dim);
         }
-        ensure_prefill_scratch(std::max(prefill_chunk, with_mtp ? (C * 2U) : C));
+        ensure_prefill_scratch(std::max(prefill_chunk, max_m));
+#ifdef __HIPCC__
+        // Pre-allocate hip_x16_tmp / hip_x16_act for multislot batch width max_m so
+        // multislot_decode_graph capture for C > 8 cannot trigger lazy allocations.
+        {
+            const size_t max_k = std::max<size_t>({
+                size_t(cfg.hidden),
+                size_t(local_dinter),
+                size_t(local_shexp_inter),
+                size_t(cfg.latent),
+                size_t(local_gdp_heads) * 64U,
+                size_t(local_attn_heads) * cfg.head_dim,
+            });
+            const size_t q8_t16_bytes =
+                size_t(16U) * max_k + size_t(16U) * ((max_k + 63U) >> 6) * sizeof(float);
+            const unsigned moe_tc = std::min<unsigned>(max_m, 8U);
+            const size_t moe_slots = size_t(moe_tc) * std::max<unsigned>(cfg.top_k, 1U);
+            const size_t max_moe_inter = std::max<size_t>(local_moe_inter, 4096U);
+            const size_t moe_q8_bytes = std::max(
+                size_t(moe_tc) * cfg.latent + size_t(moe_tc) * ((cfg.latent + 63U) >> 6) * sizeof(float),
+                moe_slots * max_moe_inter + moe_slots * ((max_moe_inter + 63U) >> 6) * sizeof(float));
+            const size_t mtp_moe_q8_bytes =
+                (with_mtp && mtp_drafter)
+                    ? std::max(size_t(C) * cfg.latent + size_t(C) * ((cfg.latent + 63U) >> 6) * sizeof(float),
+                               size_t(C) * std::max<unsigned>(cfg.top_k, 1U) * 4096U +
+                                   size_t(C) * std::max<unsigned>(cfg.top_k, 1U) * (4096U >> 6) * sizeof(float))
+                    : 0ULL;
+            const size_t q8_need_elems =
+                (std::max({q8_t16_bytes, moe_q8_bytes, mtp_moe_q8_bytes}) + sizeof(_Float16) - 1U) /
+                sizeof(_Float16);
+            const size_t x16_need = std::max(size_t(max_m) * max_k, q8_need_elems);
+            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x16_need)
+                pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x16_need);
+            const size_t x16_act_need = size_t(max_m) * std::max<size_t>(local_dinter, local_shexp_inter);
+            if (x16_act_need > 0U && (!pf.hip_x16_act || pf.hip_x16_act->n < x16_act_need))
+                pf.hip_x16_act = std::make_unique<gpu::Buffer<_Float16>>(x16_act_need);
+        }
+#endif
     }
 
     void copy_single_state_to_slot(unsigned slot) {
@@ -16428,7 +16465,8 @@ inline int run_main(int argc, char **argv) {
     size_t free_b = 0, total_b = 0;
     gpu::check(STRIX_GN_API(MemGetInfo)(&free_b, &total_b));
 #ifdef __HIPCC__
-    const bool multislot_graph_ok = (concurrency <= 8U);
+    // hip_x16_tmp / hip_x16_act are pre-allocated in init_multislot() for C > 8.
+    const bool multislot_graph_ok = true;
 #else
     const bool multislot_graph_ok = true;
 #endif
@@ -17172,10 +17210,8 @@ inline int run_main(int argc, char **argv) {
                 runner.argmax_batch_device(runner.pf.h_all->p, concurrency);
                 runner.prof_end_decode_step();
             } else if (use_graph && multislot_graph_ok) {
-                // On HIP, only capture multislot_decode_graph for concurrency <= 8: wider batches
-                // (16/32/64) enter T > 8 / T >= 16 branches that can lazily allocate scratch buffers
-                // (e.g. pf.hip_x16_tmp / pf.hip_x16_act) or synchronize inside stream capture,
-                // matching the <= 8 guard in nano_cohort_backend.hpp. CUDA pre-warms C >= 16.
+                // On HIP, init_multislot() pre-allocates pf.hip_x16_tmp / pf.hip_x16_act
+                // for batch width max_m so stream capture succeeds for concurrency > 8 as well.
                 runner.multislot_decode_graph.launch(runner.stream, [&]() {
                     runner.forward_multislot_device(concurrency, runner.d_pos_slots->p);
                     runner.argmax_batch_device(runner.pf.h_all->p, concurrency);
