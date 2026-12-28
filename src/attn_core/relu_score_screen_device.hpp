@@ -5,6 +5,8 @@
 
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
+#include "strix/hip_arch_caps.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #else
 #include <cuda_runtime.h>
 #endif
@@ -64,7 +66,7 @@ __device__ __forceinline__ unsigned to_bits(float value) {
 }
 __device__ __forceinline__ float exchange(float value, unsigned offset) {
 #if defined(__HIPCC__)
-    return __shfl_xor(value, static_cast<int>(offset), warp_width);
+    return ::strix::hip_wave32_dpp::xor32(value, offset);
 #else
     return __shfl_xor_sync(full_warp, value, static_cast<int>(offset));
 #endif
@@ -77,7 +79,7 @@ __device__ __forceinline__ unsigned broadcast(unsigned value) {
 #endif
 }
 __device__ __forceinline__ int dot4(unsigned a, unsigned b, int accum) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1151__) || defined(__gfx1150__))
+#if defined(__HIP_DEVICE_COMPILE__) && defined(STRIX_HAS_SUDOT4) && STRIX_HAS_SUDOT4
     return __builtin_amdgcn_sudot4(true, a, true, b, accum, false);
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     return __dp4a(static_cast<int>(a), static_cast<int>(b), accum);

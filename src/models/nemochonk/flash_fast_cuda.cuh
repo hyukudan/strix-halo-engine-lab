@@ -416,21 +416,6 @@ __global__ void concat_eh_batch_kernel(const float *__restrict__ e_norm,
     eh[std::size_t(t) * 2U * d + d + j] = h_norm[i];
 }
 
-__global__ void init_lanes_batch_kernel(const float *__restrict__ emb,
-                                        float *__restrict__ lanes,
-                                        unsigned d, unsigned T) {
-    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const std::size_t total = std::size_t(T) * d;
-    if (i >= total) return;
-    const unsigned t = unsigned(i / d);
-    const unsigned j = unsigned(i - std::size_t(t) * d);
-    const float v = emb[i];
-    float *base = lanes + std::size_t(t) * 3U * d;
-    base[j] = v;
-    base[d + j] = v;
-    base[2U * d + j] = v;
-}
-
 __global__ void init_lanes_bf16_batch_kernel(const std::uint16_t *__restrict__ emb,
                                              float *__restrict__ lanes,
                                              unsigned d, unsigned T) {
@@ -1270,25 +1255,6 @@ __global__ void dsa_round_iq_e4m3_kernel(const float *__restrict__ iq_in,
         dst[j] = scale * sf::e4m3(sf::e4m3_encode(src[j] / scale));
 }
 
-__global__ void dsa_index_scores_kernel(const std::uint8_t *__restrict__ keys,
-                                        const float *__restrict__ scales,
-                                        const float *__restrict__ q,
-                                        const float *__restrict__ w,
-                                        float *__restrict__ scores,
-                                        unsigned n) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float sc = scales[i];
-    float sum = 0.0f;
-    for (unsigned h = 0; h < kDsaIdxHeads; ++h) {
-        float a = 0.0f;
-        for (unsigned j = 0; j < kDsaIdxDim; ++j)
-            a += q[h * kDsaIdxDim + j] * sf::e4m3(keys[std::size_t(i) * kDsaIdxDim + j]) * sc;
-        sum += w[h] * fmaxf(a, 0.0f);
-    }
-    scores[i] = sum / sqrtf(float(kDsaIdxDim * kDsaIdxHeads));
-}
-
 // Causal full-context attention (when n <= kDsaTop) or selected top-k attention (when n > kDsaTop).
 // For full-context, runs all T tokens in parallel with grid = (kDsaHeads, T).
 // 4-head-tiled causal full-context attention (for n_end <= kDsaTop).
@@ -1435,48 +1401,6 @@ __global__ void dsa_attend_causal_batch_online_kernel(const std::uint8_t *__rest
         out[tid] = acc / running_sum;
 }
 
-__global__ void dsa_attend_selected_kernel(const std::uint8_t *__restrict__ kv,
-                                           const float *__restrict__ kv_scales,
-                                           const unsigned *__restrict__ ids,
-                                           const float *__restrict__ q_all,
-                                           float *__restrict__ out_all,
-                                           unsigned n_sel) {
-    const unsigned h = blockIdx.x;
-    const unsigned tid = threadIdx.x;
-    const float *q = q_all + h * kDsaDim;
-    float *out = out_all + h * kDsaDim;
-    extern __shared__ float scores[];
-    const float inv_sqrt_d = 1.0f / sqrtf(float(kDsaDim));
-    for (unsigned s = tid; s < n_sel; s += blockDim.x) {
-        const unsigned p = ids[s];
-        const std::uint8_t *kp = kv + std::size_t(p) * 2U * kDsaDim;
-        const float sc0 = kv_scales[std::size_t(p) * 4U];
-        const float sc1 = kv_scales[std::size_t(p) * 4U + 1U];
-        float a = 0.0f;
-        for (unsigned i = 0; i < 128U; ++i)
-            a += q[i] * sf::e4m3(kp[i]) * sc0;
-        for (unsigned i = 128U; i < kDsaDim; ++i)
-            a += q[i] * sf::e4m3(kp[i]) * sc1;
-        scores[s] = a * inv_sqrt_d;
-    }
-    __syncthreads();
-    if (tid < kDsaDim) {
-        float peak = -INFINITY;
-        for (unsigned s = 0; s < n_sel; ++s)
-            peak = fmaxf(peak, scores[s]);
-        float total = 0.0f, sum = 0.0f;
-        for (unsigned s = 0; s < n_sel; ++s) {
-            const float w = expf(scores[s] - peak);
-            total += w;
-            const unsigned p = ids[s];
-            const float v = sf::e4m3(kv[(std::size_t(p) * 2U + 1U) * kDsaDim + tid]) *
-                            kv_scales[std::size_t(p) * 4U + 2U + (tid >> 7)];
-            sum += w * v;
-        }
-        out[tid] = sum / total;
-    }
-}
-
 // IEEE-754 float -> descending monotonic uint32 key (larger float => smaller key, NaN => 0xFFFFFFFF)
 __device__ __forceinline__ std::uint32_t dsa_float_to_desc_key(float f) {
     if (isnan(f)) return 0xFFFFFFFFU;
@@ -1486,7 +1410,7 @@ __device__ __forceinline__ std::uint32_t dsa_float_to_desc_key(float f) {
 }
 
 // Tiled batched DSA indexer score kernel: loads/dequantizes BK=16 E4M3 keys once per BQ=8 queries.
-// Exact math matches dsa_index_scores_kernel: sum_h w[h] * max(dot(q_h, k), 0) / sqrt(128 * 8).
+// Exact math: sum_h w[h] * max(dot(q_h, k), 0) / sqrt(128 * 8).
 __global__ __launch_bounds__(128) void dsa_index_scores_batch_kernel(
     const std::uint8_t *__restrict__ keys,
     const float *__restrict__ scales,
@@ -1503,7 +1427,7 @@ __global__ __launch_bounds__(128) void dsa_index_scores_batch_kernel(
     constexpr unsigned M = 128U;
     constexpr unsigned HEADS = 8U;
 
-    __shared__ float s_k[BK][M]; // 8 KiB
+    __shared__ float s_k[BK][M + 1U]; // +1 pad eliminates 16-way shared memory bank conflict
 
     const unsigned tid = threadIdx.x;
     const unsigned kt = blockIdx.x * BK;
@@ -1694,50 +1618,6 @@ __global__ __launch_bounds__(256) void dsa_topk_batch_kernel(
     }
 }
 
-__global__ void dsa_attend_selected_batch_kernel(const std::uint8_t *__restrict__ kv,
-                                                 const float *__restrict__ kv_scales,
-                                                 const unsigned *__restrict__ ids_all,
-                                                 const float *__restrict__ q_all,
-                                                 float *__restrict__ out_all,
-                                                 unsigned n_sel) {
-    const unsigned h = blockIdx.x;
-    const unsigned t = blockIdx.y;
-    const unsigned tid = threadIdx.x;
-    const unsigned *ids = ids_all + std::size_t(t) * n_sel;
-    const float *q = q_all + (std::size_t(t) * kDsaHeads + h) * kDsaDim;
-    float *out = out_all + (std::size_t(t) * kDsaHeads + h) * kDsaDim;
-    extern __shared__ float scores[];
-    const float inv_sqrt_d = 1.0f / sqrtf(float(kDsaDim));
-    for (unsigned s = tid; s < n_sel; s += blockDim.x) {
-        const unsigned p = ids[s];
-        const std::uint8_t *kp = kv + std::size_t(p) * 2U * kDsaDim;
-        const float sc0 = kv_scales[std::size_t(p) * 4U];
-        const float sc1 = kv_scales[std::size_t(p) * 4U + 1U];
-        float a = 0.0f;
-        for (unsigned i = 0; i < 128U; ++i)
-            a += q[i] * sf::e4m3(kp[i]) * sc0;
-        for (unsigned i = 128U; i < kDsaDim; ++i)
-            a += q[i] * sf::e4m3(kp[i]) * sc1;
-        scores[s] = a * inv_sqrt_d;
-    }
-    __syncthreads();
-    if (tid < kDsaDim) {
-        float peak = -INFINITY;
-        for (unsigned s = 0; s < n_sel; ++s)
-            peak = fmaxf(peak, scores[s]);
-        float total = 0.0f, sum = 0.0f;
-        for (unsigned s = 0; s < n_sel; ++s) {
-            const float w = expf(scores[s] - peak);
-            total += w;
-            const unsigned p = ids[s];
-            const float v = sf::e4m3(kv[(std::size_t(p) * 2U + 1U) * kDsaDim + tid]) *
-                            kv_scales[std::size_t(p) * 4U + 2U + (tid >> 7)];
-            sum += w * v;
-        }
-        out[tid] = sum / total;
-    }
-}
-
 // Grouped 4-head selected attention: decodes shared E4M3 K/V once per 4 heads (4x fewer decodes/reads).
 // Grid: (kDsaHeads/4, q_cnt); Block: 256; smem: 4 * n_sel * sizeof(float) (32 KiB for n_sel=2048).
 __global__ __launch_bounds__(256) void dsa_attend_selected_batch_h4_kernel(
@@ -1749,11 +1629,6 @@ __global__ __launch_bounds__(256) void dsa_attend_selected_batch_h4_kernel(
     unsigned n_sel) {
     ::strix::cuda_core::attend_mqa_h4<kDsaHeads, kDsaDim, true>(
         kv, kv_scales, nullptr, ids_all, q_all, out_all, n_sel, n_sel);
-}
-
-__global__ void fill_iota_kernel(unsigned *out, unsigned n) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = i;
 }
 
 // ---------------------------------------------------------------------------

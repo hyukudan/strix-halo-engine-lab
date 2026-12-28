@@ -457,15 +457,6 @@ __global__ void wide_read_rms_norm_kernel(const float *__restrict__ lanes,
         out[j] = out[j] * inv * gain[j];
 }
 
-__global__ void wide_read_kernel(const float *__restrict__ lanes,
-                                 ReadCoeff c,
-                                 float *__restrict__ out,
-                                 unsigned d) {
-    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j < d)
-        out[j] = c.w0 * lanes[j] + c.w1 * lanes[d + j] + c.w2 * lanes[2U * d + j];
-}
-
 __global__ void wide_write_kernel(float *__restrict__ lanes,
                                   WriteCoeff c,
                                   const float *__restrict__ y,
@@ -846,11 +837,6 @@ __global__ void selected_fast_kernel(const std::uint8_t *__restrict__ kv,
     }
 }
 
-__global__ void fill_iota_kernel(unsigned *ids, unsigned n) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) ids[i] = i;
-}
-
 __global__ void round_iq_e4m3_batch_kernel(const float *__restrict__ iq,
                                            float *__restrict__ out,
                                            unsigned m, unsigned heads) {
@@ -900,7 +886,7 @@ __global__ __launch_bounds__(128) void dsa_index_scores_batch_kernel(
     constexpr unsigned M = 128U;
     constexpr unsigned HEADS = 8U;
 
-    __shared__ float s_k[BK][M]; // 8 KiB
+    __shared__ float s_k[BK][M + 1U]; // +1 pad eliminates 16-way LDS bank conflict
 
     const unsigned tid = threadIdx.x;
     const unsigned kt = blockIdx.x * BK;
@@ -1562,11 +1548,6 @@ __global__ void bf16_to_f32_clamp_kernel(const std::uint16_t *__restrict__ src,
         const float v = __uint_as_float(unsigned(src[i]) << 16U);
         dst[i] = (clamp >= 0.0f) ? gguf_nano::apply_sq_clamp(v, clamp) : v;
     }
-}
-
-__global__ void clamp_relu2_inplace_kernel(float *__restrict__ x, std::size_t n, float clamp) {
-    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) x[i] = gguf_nano::apply_sq_clamp(x[i], clamp);
 }
 
 __global__ void init_lanes_from_bf16_batch_kernel(const std::uint16_t *__restrict__ emb_bf16,
@@ -3366,11 +3347,11 @@ private:
             throw std::invalid_argument("flash_fast: need at least 36 MoE layer files");
         int least_prio = 0, greatest_prio = 0;
         if (hipDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == hipSuccess && greatest_prio < least_prio) {
-            gpu::check(hipStreamCreateWithPriority(&stream_, hipStreamDefault, greatest_prio));
+            gpu::check(hipStreamCreateWithPriority(&stream_, hipStreamNonBlocking, greatest_prio));
             gpu::check(hipStreamCreateWithPriority(&stream_sh_, hipStreamNonBlocking, least_prio));
             gpu::check(hipStreamCreateWithPriority(&stream_comm_, hipStreamNonBlocking, greatest_prio));
         } else {
-            gpu::check(hipStreamCreate(&stream_));
+            gpu::check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking));
             gpu::check(hipStreamCreateWithFlags(&stream_sh_, hipStreamNonBlocking));
             gpu::check(hipStreamCreateWithFlags(&stream_comm_, hipStreamNonBlocking));
         }
@@ -6044,10 +6025,6 @@ private:
         init_lanes_from_bf16_batch_kernel<<<dim3((kD + 255U) / 256U, BM), 256, 0, stream_>>>(
             d_ver_emb_bf16_, d_ver_lanes_, kD, BM);
 
-        std::vector<std::vector<std::pair<unsigned, unsigned>>> exp_bins(expert_count_);
-        std::array<unsigned, 4> h_ti{};
-        std::array<float, 4> h_tw{};
-
         for (unsigned l = 0; l < 92; ++l) {
             if (pattern_[l] == 'E') continue;
             auto &fl = layers_[l];
@@ -6750,7 +6727,8 @@ private:
 
     void launch_lm_head_batch(const float *hidden_ptr, unsigned BM, unsigned *out_ids) {
         const unsigned lm_blocks = (head_rows_ + 3U) / 4U;
-        if (output_head_.fmt == DenseFormat::IU4 && (BM == 2U || BM == 3U || BM == 4U || BM == 6U || BM == 8U)) {
+        if (output_head_.fmt == DenseFormat::IU4 && BM <= ver_max_bm_ &&
+            (BM == 2U || BM == 3U || BM == 4U || BM == 6U || BM == 8U || BM == 16U)) {
             if (BM == 2U)
                 lm_head_argmax_iu4_g64_soa_batch_kernel<4, 2><<<lm_blocks, 128, 0, stream_>>>(
                     output_head_.ptr, hidden_ptr, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
@@ -6763,9 +6741,18 @@ private:
             else if (BM == 6U)
                 lm_head_argmax_iu4_g64_soa_batch_kernel<4, 6><<<lm_blocks, 128, 0, stream_>>>(
                     output_head_.ptr, hidden_ptr, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
-            else
+            else if (BM == 8U)
                 lm_head_argmax_iu4_g64_soa_batch_kernel<4, 8><<<lm_blocks, 128, 0, stream_>>>(
                     output_head_.ptr, hidden_ptr, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
+            else { // BM == 16U: 2x BM=8 launches into [0..7] and [8..15], 1 reduce + 1 sync
+                lm_head_argmax_iu4_g64_soa_batch_kernel<4, 8><<<lm_blocks, 128, 0, stream_>>>(
+                    output_head_.ptr, hidden_ptr, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
+                lm_head_argmax_iu4_g64_soa_batch_kernel<4, 8><<<lm_blocks, 128, 0, stream_>>>(
+                    output_head_.ptr, hidden_ptr + std::size_t(8U) * kD,
+                    d_ver_lm_val_ + std::size_t(8U) * lm_blocks,
+                    d_ver_lm_idx_ + std::size_t(8U) * lm_blocks,
+                    kD, head_rows_);
+            }
             argmax_reduce_final_batch_kernel<<<BM, 256, 0, stream_>>>(
                 d_ver_lm_val_, d_ver_lm_idx_, lm_blocks, d_ver_best_ids_, d_ver_best_vals_, head_row_off_);
             std::array<float, 16> tvals{};

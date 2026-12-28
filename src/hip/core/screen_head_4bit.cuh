@@ -44,6 +44,7 @@ inline constexpr int kQMin = -8;
 inline constexpr int kQMax = 7;
 inline constexpr unsigned kCompactThreads = 256U;
 inline constexpr unsigned kPass1Waves = 8U;         // 8 Wave32s = 256 threads per block
+inline constexpr unsigned kPass2Threads = 512U;     // 16 Wave32s per block for single-CTA pass-2 argmax
 inline constexpr unsigned kAllRows = 0xffffffffU;
 inline constexpr unsigned kMaxWidth = 8192U;        // x staged in LDS (<= 32 KiB)
 inline constexpr float kOverflowGuard = 1.0e37F;
@@ -646,7 +647,9 @@ inline hipError_t enqueue_screen_4bit_pass1_and_compact(
 
 // Pass-2 exact argmax over compacted candidate IDs (or full rows on fallback)
 // reading directly from ggml Q8_0 or BF16 weights.
-static __global__ void __launch_bounds__(256) screen_4bit_pass2_argmax_kernel(
+// Stages `x` in LDS (up to kMaxWidth) and coalesces Q8_0 (4 lanes/block = 272B/wave)
+// and BF16 (uint4 = 512B/wave) reads while preserving the single-CTA launcher contract.
+static __global__ void __launch_bounds__(kPass2Threads) screen_4bit_pass2_argmax_kernel(
     const State* __restrict__ state,
     const unsigned* __restrict__ ids,
     unsigned rows,
@@ -659,42 +662,116 @@ static __global__ void __launch_bounds__(256) screen_4bit_pass2_argmax_kernel(
     float* __restrict__ out_value,
     unsigned* __restrict__ out_bad,
     unsigned* __restrict__ out_used_fallback) {
-    __shared__ float s_val[8];
-    __shared__ unsigned s_id[8];
+    extern __shared__ float xs[];
+    __shared__ float s_val[32];
+    __shared__ unsigned s_id[32];
     const bool full = (state->flag != 0U) || (state->count == kAllRows);
     const unsigned n = full ? rows : state->count;
     const unsigned tid = threadIdx.x;
     const unsigned wave = tid >> 5U;
     const unsigned lane = tid & 31U;
+    const unsigned n_waves = blockDim.x >> 5U;
+
+    const bool stage_x = (n > 0U) && (width <= kMaxWidth);
+    if (stage_x) {
+        if ((reinterpret_cast<std::uintptr_t>(x) & 15U) == 0U && (width & 3U) == 0U) {
+            const unsigned n4 = width >> 2U;
+            const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x);
+            float4* __restrict__ xs4 = reinterpret_cast<float4*>(xs);
+            for (unsigned i = tid; i < n4; i += blockDim.x) {
+                xs4[i] = x4[i];
+            }
+        } else {
+            for (unsigned i = tid; i < width; i += blockDim.x) {
+                xs[i] = x[i];
+            }
+        }
+        __syncthreads();
+    }
+    const float* __restrict__ xp = stage_x ? xs : x;
+    const bool xp_aligned = stage_x || ((reinterpret_cast<std::uintptr_t>(x) & 15U) == 0U);
+    const bool bf16_aligned = (bf16_data != nullptr) &&
+                              ((reinterpret_cast<std::uintptr_t>(bf16_data) & 15U) == 0U) &&
+                              ((width & 7U) == 0U);
 
     float best_v = -__builtin_inff();
     unsigned best_i = 0U;
     bool bad = false;
 
-    for (unsigned idx = wave; idx < n; idx += 8U) {
+    for (unsigned idx = wave; idx < n; idx += n_waves) {
         const unsigned r = full ? idx : ids[idx];
         float acc = 0.0F;
         if (q8_data != nullptr) {
             const unsigned nblk = width / kBlock;
-            const std::uint8_t* row_p = q8_data + static_cast<std::size_t>(r) * q8_row_bytes;
-            for (unsigned b = lane; b < nblk; b += 32U) {
-                const std::uint8_t* blk = row_p + static_cast<std::size_t>(b) * 34U;
-                const std::uint16_t db =
-                    static_cast<std::uint16_t>(blk[0]) | (static_cast<std::uint16_t>(blk[1]) << 8U);
-                const float d = fp16_to_f32(db);
-                const std::int8_t* qs = reinterpret_cast<const std::int8_t*>(blk + 2U);
-                const float* xb = x + static_cast<std::size_t>(b) * kBlock;
-                float bacc = 0.0F;
-#pragma unroll
-                for (unsigned k = 0; k < kBlock; ++k) {
-                    bacc = __fmaf_rn(static_cast<float>(qs[k]), xb[k], bacc);
+            const std::uint8_t* __restrict__ row_p = q8_data + static_cast<std::size_t>(r) * q8_row_bytes;
+            const unsigned sub = lane & 3U;
+            const unsigned blk_in_wave = lane >> 2U;
+            const int scale_src_lane = static_cast<int>(lane & ~3U);
+            for (unsigned b0 = 0U; b0 < nblk; b0 += 8U) {
+                const unsigned b = b0 + blk_in_wave;
+                const bool active = (b < nblk);
+                float d = 0.0F;
+                if (active && sub == 0U) {
+                    const std::uint8_t* __restrict__ blk0 = row_p + static_cast<std::size_t>(b) * 34U;
+                    std::uint16_t db = 0U;
+                    __builtin_memcpy(&db, blk0, sizeof(db));
+                    d = fp16_to_f32(db);
                 }
-                acc = __fmaf_rn(d, bacc, acc);
+                d = __shfl(d, scale_src_lane, 32);
+                if (active) {
+                    const std::uint8_t* __restrict__ blk = row_p + static_cast<std::size_t>(b) * 34U;
+                    uint2 qv;
+                    __builtin_memcpy(&qv, blk + 2U + sub * 8U, sizeof(qv));
+                    const float* __restrict__ xb = xp + static_cast<std::size_t>(b) * kBlock + sub * 8U;
+                    float4 x0, x1;
+                    if (xp_aligned) {
+                        x0 = *reinterpret_cast<const float4*>(xb);
+                        x1 = *reinterpret_cast<const float4*>(xb + 4U);
+                    } else {
+                        x0 = make_float4(xb[0], xb[1], xb[2], xb[3]);
+                        x1 = make_float4(xb[4], xb[5], xb[6], xb[7]);
+                    }
+                    float bacc = 0.0F;
+                    bacc = __fmaf_rn(static_cast<float>(static_cast<std::int8_t>(qv.x)), x0.x, bacc);
+                    bacc = __fmaf_rn(static_cast<float>(static_cast<std::int8_t>(qv.x >> 8U)), x0.y, bacc);
+                    bacc = __fmaf_rn(static_cast<float>(static_cast<std::int8_t>(qv.x >> 16U)), x0.z, bacc);
+                    bacc = __fmaf_rn(static_cast<float>(static_cast<std::int8_t>(qv.x >> 24U)), x0.w, bacc);
+                    bacc = __fmaf_rn(static_cast<float>(static_cast<std::int8_t>(qv.y)), x1.x, bacc);
+                    bacc = __fmaf_rn(static_cast<float>(static_cast<std::int8_t>(qv.y >> 8U)), x1.y, bacc);
+                    bacc = __fmaf_rn(static_cast<float>(static_cast<std::int8_t>(qv.y >> 16U)), x1.z, bacc);
+                    bacc = __fmaf_rn(static_cast<float>(static_cast<std::int8_t>(qv.y >> 24U)), x1.w, bacc);
+                    acc = __fmaf_rn(d, bacc, acc);
+                }
             }
         } else if (bf16_data != nullptr) {
-            const std::uint16_t* row_p = bf16_data + static_cast<std::size_t>(r) * width;
-            for (unsigned k = lane; k < width; k += 32U) {
-                acc = __fmaf_rn(bf16_to_f32(row_p[k]), x[k], acc);
+            const std::uint16_t* __restrict__ row_p = bf16_data + static_cast<std::size_t>(r) * width;
+            if (bf16_aligned) {
+                const unsigned units = width >> 3U;
+                const uint4* __restrict__ w4 = reinterpret_cast<const uint4*>(row_p);
+                for (unsigned u = lane; u < units; u += 32U) {
+                    const uint4 wv = w4[u];
+                    const float* __restrict__ xb = xp + static_cast<std::size_t>(u) * 8U;
+                    float4 x0, x1;
+                    if (xp_aligned) {
+                        x0 = *reinterpret_cast<const float4*>(xb);
+                        x1 = *reinterpret_cast<const float4*>(xb + 4U);
+                    } else {
+                        x0 = make_float4(xb[0], xb[1], xb[2], xb[3]);
+                        x1 = make_float4(xb[4], xb[5], xb[6], xb[7]);
+                    }
+                    acc = __fmaf_rn(bf16_to_f32(static_cast<std::uint16_t>(wv.x & 0xffffU)), x0.x, acc);
+                    acc = __fmaf_rn(bf16_to_f32(static_cast<std::uint16_t>(wv.x >> 16U)), x0.y, acc);
+                    acc = __fmaf_rn(bf16_to_f32(static_cast<std::uint16_t>(wv.y & 0xffffU)), x0.z, acc);
+                    acc = __fmaf_rn(bf16_to_f32(static_cast<std::uint16_t>(wv.y >> 16U)), x0.w, acc);
+                    acc = __fmaf_rn(bf16_to_f32(static_cast<std::uint16_t>(wv.z & 0xffffU)), x1.x, acc);
+                    acc = __fmaf_rn(bf16_to_f32(static_cast<std::uint16_t>(wv.z >> 16U)), x1.y, acc);
+                    acc = __fmaf_rn(bf16_to_f32(static_cast<std::uint16_t>(wv.w & 0xffffU)), x1.z, acc);
+                    acc = __fmaf_rn(bf16_to_f32(static_cast<std::uint16_t>(wv.w >> 16U)), x1.w, acc);
+                }
+            } else {
+                for (unsigned k = lane; k < width; k += 32U) {
+                    acc = __fmaf_rn(bf16_to_f32(row_p[k]), xp[k], acc);
+                }
             }
         }
         const float dot = wave_sum32(acc);
@@ -716,7 +793,7 @@ static __global__ void __launch_bounds__(256) screen_4bit_pass2_argmax_kernel(
         float g_v = -__builtin_inff();
         unsigned g_i = 0U;
         unsigned g_bad = 0U;
-        for (unsigned w = 0; w < 8U; ++w) {
+        for (unsigned w = 0; w < n_waves; ++w) {
             const float v = s_val[w];
             if (!isfinite(v)) {
                 if (isnan(v)) g_bad = 1U;
@@ -749,8 +826,9 @@ inline hipError_t enqueue_screen_4bit_pass2_argmax(
     unsigned* out_bad,
     unsigned* out_used_fallback,
     hipStream_t stream) {
+    const std::size_t shmem = (width <= kMaxWidth) ? static_cast<std::size_t>(width) * sizeof(float) : 0U;
     hipLaunchKernelGGL(
-        screen_4bit_pass2_argmax_kernel, dim3(1), dim3(256), 0, stream,
+        screen_4bit_pass2_argmax_kernel, dim3(1), dim3(kPass2Threads), shmem, stream,
         d_state, d_ids, rows, width, q8_data, q8_row_bytes, bf16_data, d_x,
         out_token_id, out_value, out_bad, out_used_fallback);
     return hipGetLastError();

@@ -124,6 +124,7 @@ struct CudaEncoder::Impl {
     std::size_t capacity = 0;
     std::uint64_t epoch = 0;
     const std::shared_ptr<const void> owner = std::make_shared<const char>(0);
+    bool stream_pending = false;
 
     ~Impl() {
         if (stream) cudaStreamSynchronize(stream);
@@ -131,8 +132,14 @@ struct CudaEncoder::Impl {
         if (pinned) cudaFreeHost(pinned);
         if (stream) cudaStreamDestroy(stream);
     }
+    void drain_stream(const char* what) {
+        if (!stream_pending) return;
+        ck(cudaStreamSynchronize(stream), what);
+        stream_pending = false;
+    }
     void reserve_host(std::size_t count) {
         if (capacity >= count) return;
+        if (pinned) drain_stream("staging resize");
         float* next = nullptr;
         ck(cudaMallocHost(&next, count * sizeof(float)), "staging");
         if (pinned) cudaFreeHost(pinned);
@@ -143,6 +150,7 @@ struct CudaEncoder::Impl {
         reserve_host(count);
         ck(cudaMemcpyAsync(pinned, src, count * 4U, cudaMemcpyDeviceToHost, stream), "download");
         ck(cudaStreamSynchronize(stream), "vision completion");
+        stream_pending = false;
         std::memcpy(dst, pinned, count * 4U);
     }
 
@@ -250,6 +258,7 @@ void CudaEncoder::load(const EncoderWeights& w) {
         blocks.push_back(std::move(d));
     }
     ck(cudaStreamSynchronize(nullptr), "tower upload");
+    im.drain_stream("tower reload");
     // Publish (move-only, no allocation, cannot fail).
     im.projector.clear();
     im.ws.reset();
@@ -269,6 +278,7 @@ void CudaEncoder::load(const EncoderWeights& w) {
 }
 void CudaEncoder::unload() {
     auto& im = *impl_;
+    im.drain_stream("unload");
     im.blocks.clear();
     im.projector.clear();
     im.ws.reset();
@@ -318,6 +328,7 @@ EncoderOutput CudaEncoder::run(const PatchGrid& grid, const PositionInputs& pos,
     const tower::Buffers b = tower::buffers(c, N, chunk, addend);
     const std::size_t floats = b.total();
     ++im.epoch;
+    im.drain_stream("pending resident encode");
     im.hidden = nullptr;
     if (im.ws.n < floats * 4U) {
         im.ws.reset();
@@ -389,7 +400,13 @@ EncoderOutput CudaEncoder::run(const PatchGrid& grid, const PositionInputs& pos,
     im.hidden = im.x;
     tower::drive(c, tiles, N, chunk, addend, steps, out);
     if (resident) {
-        ck(cudaStreamSynchronize(im.stream), "resident encode");
+        if (!out.taps.empty()) {
+            ck(cudaStreamSynchronize(im.stream), "resident encode");
+            im.stream_pending = false;
+        } else {
+            // Leave im.stream async so an immediately following merge_project() queues on the same stream without a stall.
+            im.stream_pending = true;
+        }
         out.device_epoch = im.epoch;
         out.device_owner = im.owner;
     } else out.hidden = im.download(im.hidden);
@@ -408,6 +425,7 @@ void CudaEncoder::reserve(unsigned rows, unsigned tiles) {
     const tower::Buffers b = tower::buffers(c, rows, chunk, c.has_learned());
     const std::size_t bytes = b.total() * 4U;
     if (im.ws.n < bytes) {
+        im.drain_stream("reserve");
         im.hidden = nullptr;
         ++im.epoch;
         im.ws.reset();
@@ -422,6 +440,7 @@ void CudaEncoder::linear(const Tensor& w, const Tensor& bias, const float* x, st
     if (!x || !y) throw std::invalid_argument("vision cuda: linear operands");
     const Panel& p = im.panel_for(w, bias);
     if (!rows) return;
+    im.drain_stream("linear");
     im.project.reserve(rows * (p.k + p.n) * 4U);
     im.reserve_host(rows * std::max(p.k, p.n));
     float* input = im.project.f();

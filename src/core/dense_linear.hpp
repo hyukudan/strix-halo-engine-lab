@@ -195,6 +195,7 @@ struct TightGroupSweep {
 #include "streaming_weight_load.hpp"
 #include "strix/attn/group_indexer.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 #include "weight_decode.hpp"
 
@@ -225,7 +226,7 @@ __device__ __forceinline__ float wave_sum32(float v) {
     // Fixed butterfly (xor 16,8,4,2,1): identical bits for every schedule.
 #pragma unroll
     for (unsigned m = 16U; m > 0U; m >>= 1U)
-        v += __shfl_xor(v, int(m), 32);
+        v += ::strix::hip_wave32_dpp::xor32(v, m);
     return v;
 }
 __device__ __forceinline__ float silu(float x) { return x / (1.0F + expf(-x)); }

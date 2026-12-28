@@ -50,6 +50,62 @@ __device__ __forceinline__ float group_scale_128(const float *x, unsigned len, u
     return (peak == 0.f) ? 1.f : exp2f(ceilf(log2f(fmaxf(peak / 448.f, 0x1p-126f))));
 }
 
+__device__ __forceinline__ void encode_e4m3_group_128(const float *__restrict__ src,
+                                                      std::uint8_t *__restrict__ dst,
+                                                      float *__restrict__ dst_scale,
+                                                      unsigned len, unsigned lane) {
+    namespace sf = ::strix::weight::scalar_float;
+    float vals[4]{};
+    float peak = 0.f;
+#pragma unroll
+    for (unsigned i = 0; i < 4U; ++i) {
+        const unsigned j = lane + i * 32U;
+        if (j < len) {
+            const float x = src[j];
+            vals[i] = x;
+            peak = fmaxf(peak, fabsf(x));
+        }
+    }
+    peak = warp_bcast32(warp_max32(peak), 0);
+    const float sc = (peak == 0.f) ? 1.f : exp2f(ceilf(log2f(fmaxf(peak / 448.f, 0x1p-126f))));
+    if (lane == 0U) *dst_scale = sc;
+#pragma unroll
+    for (unsigned i = 0; i < 4U; ++i) {
+        const unsigned j = lane + i * 32U;
+        if (j < len) dst[j] = sf::e4m3_encode(vals[i] / sc);
+    }
+}
+
+template <int TCONV>
+__device__ __forceinline__ void load_tconv(const float *__restrict__ base, unsigned ch, float (&dst)[TCONV]) {
+    const float *ptr = base + size_t(ch) * TCONV;
+    if constexpr (TCONV == 4) {
+        if ((reinterpret_cast<std::uintptr_t>(base) & 15U) == 0U) {
+            const float4 v = *reinterpret_cast<const float4 *>(ptr);
+            dst[0] = v.x;
+            dst[1] = v.y;
+            dst[2] = v.z;
+            dst[3] = v.w;
+            return;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < TCONV; ++t) dst[t] = ptr[t];
+}
+
+template <int TCONV>
+__device__ __forceinline__ void store_tconv(float *__restrict__ base, unsigned ch, const float (&src)[TCONV]) {
+    float *ptr = base + size_t(ch) * TCONV;
+    if constexpr (TCONV == 4) {
+        if ((reinterpret_cast<std::uintptr_t>(base) & 15U) == 0U) {
+            *reinterpret_cast<float4 *>(ptr) = make_float4(src[0], src[1], src[2], src[3]);
+            return;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < TCONV; ++t) ptr[t] = src[t];
+}
+
 // Multi-slot (T = C, 1 token per slot) GDP conv1d+SiLU kernel.
 // Slot c owns hist_slots + c * hist_stride.
 // Grid: (heads, ceil(W/128), C), Block: 128.
@@ -68,11 +124,8 @@ __global__ void gdp_conv_silu_multislot_kernel(float *__restrict__ hist_slots,
     float *history = hist_slots + size_t(slot) * hist_stride;
     float p[TCONV];
     float w[TCONV];
-#pragma unroll
-    for (int t = 0; t < TCONV; ++t) {
-        p[t] = history[ch * TCONV + t];
-        w[t] = taps[ch * TCONV + t];
-    }
+    load_tconv<TCONV>(history, ch, p);
+    load_tconv<TCONV>(taps, ch, w);
 #pragma unroll
     for (int t = 0; t < TCONV - 1; ++t)
         p[t] = p[t + 1];
@@ -82,9 +135,7 @@ __global__ void gdp_conv_silu_multislot_kernel(float *__restrict__ hist_slots,
     for (int t = 0; t < TCONV; ++t)
         a = fmaf(p[t], w[t], a);
     x_conv_b[size_t(slot) * heads * W + ch] = a / (1.f + expf(-a));
-#pragma unroll
-    for (int t = 0; t < TCONV; ++t)
-        history[ch * TCONV + t] = p[t];
+    store_tconv<TCONV>(history, ch, p);
 }
 
 // Multi-slot (T = C, 1 token per slot) GDP register-resident state recurrence.
@@ -154,8 +205,6 @@ __global__ void attn_cache_append_multislot_dev_kernel(std::uint8_t *__restrict_
                                                        unsigned d, unsigned m,
                                                        size_t kv_stride, size_t kv_sc_stride,
                                                        size_t idx_stride, size_t idx_sc_stride) {
-    namespace sf = ::strix::weight::scalar_float;
-
     const unsigned slot = blockIdx.x, pos = d_pos_slots[slot];
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
     const unsigned d_groups = (d + 127U) >> 7, m_groups = (m + 127U) >> 7;
@@ -170,26 +219,20 @@ __global__ void attn_cache_append_multislot_dev_kernel(std::uint8_t *__restrict_
     if (wid == 0) {
         for (unsigned g = 0; g < d_groups; ++g) {
             const unsigned off = g * 128U, len = min(128U, d - off);
-            const float sc = group_scale_128(k + off, len, lane);
-            if (lane == 0) kv_scales[size_t(pos) * 2 * d_groups + g] = sc;
-            for (unsigned j = lane; j < len; j += 32U)
-                kv[size_t(pos) * 2 * d + off + j] = sf::e4m3_encode(k[off + j] / sc);
+            encode_e4m3_group_128(k + off, kv + size_t(pos) * 2 * d + off,
+                                  kv_scales + size_t(pos) * 2 * d_groups + g, len, lane);
         }
     } else if (wid == 1) {
         for (unsigned g = 0; g < d_groups; ++g) {
             const unsigned off = g * 128U, len = min(128U, d - off);
-            const float sc = group_scale_128(v + off, len, lane);
-            if (lane == 0) kv_scales[(size_t(pos) * 2 + 1) * d_groups + g] = sc;
-            for (unsigned j = lane; j < len; j += 32U)
-                kv[(size_t(pos) * 2 + 1) * d + off + j] = sf::e4m3_encode(v[off + j] / sc);
+            encode_e4m3_group_128(v + off, kv + (size_t(pos) * 2 + 1) * d + off,
+                                  kv_scales + (size_t(pos) * 2 + 1) * d_groups + g, len, lane);
         }
     } else if (wid == 2 && m > 0) {
         for (unsigned g = 0; g < m_groups; ++g) {
             const unsigned off = g * 128U, len = min(128U, m - off);
-            const float sc = group_scale_128(ik + off, len, lane);
-            if (lane == 0) idx_scales[size_t(pos) * m_groups + g] = sc;
-            for (unsigned j = lane; j < len; j += 32U)
-                idx[size_t(pos) * m + off + j] = sf::e4m3_encode(ik[off + j] / sc);
+            encode_e4m3_group_128(ik + off, idx + size_t(pos) * m + off,
+                                  idx_scales + size_t(pos) * m_groups + g, len, lane);
         }
     }
 }
@@ -883,11 +926,8 @@ __global__ void gdp_conv_silu_multislot_verify2_kernel(float *__restrict__ hist_
     float *snap = hist_snap_slots + size_t(slot) * hist_stride;
     float p[TCONV];
     float w[TCONV];
-#pragma unroll
-    for (int t = 0; t < TCONV; ++t) {
-        p[t] = history[ch * TCONV + t];
-        w[t] = taps[ch * TCONV + t];
-    }
+    load_tconv<TCONV>(history, ch, p);
+    load_tconv<TCONV>(taps, ch, w);
 #pragma unroll
     for (int sub = 0; sub < 2; ++sub) {
         const size_t tok = size_t(slot) * 2U + unsigned(sub);
@@ -899,11 +939,9 @@ __global__ void gdp_conv_silu_multislot_verify2_kernel(float *__restrict__ hist_
         for (int t = 0; t < TCONV; ++t) a = fmaf(p[t], w[t], a);
         x_conv_b[tok * heads * W + ch] = a / (1.f + expf(-a));
         if (sub == 0) {
-#pragma unroll
-            for (int t = 0; t < TCONV; ++t) snap[ch * TCONV + t] = p[t];
+            store_tconv<TCONV>(snap, ch, p);
         } else {
-#pragma unroll
-            for (int t = 0; t < TCONV; ++t) history[ch * TCONV + t] = p[t];
+            store_tconv<TCONV>(history, ch, p);
         }
     }
 }
@@ -983,8 +1021,6 @@ __global__ void attn_cache_append_multislot_verify2_dev_kernel(std::uint8_t *__r
                                                                unsigned d, unsigned m,
                                                                size_t kv_stride, size_t kv_sc_stride,
                                                                size_t idx_stride, size_t idx_sc_stride) {
-    namespace sf = ::strix::weight::scalar_float;
-
     const unsigned tok = blockIdx.x, slot = tok >> 1U, sub = tok & 1U;
     const unsigned pos = d_pos_slots[slot] + sub;
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
@@ -1000,26 +1036,20 @@ __global__ void attn_cache_append_multislot_verify2_dev_kernel(std::uint8_t *__r
     if (wid == 0) {
         for (unsigned g = 0; g < d_groups; ++g) {
             const unsigned off = g * 128U, len = min(128U, d - off);
-            const float sc = group_scale_128(k + off, len, lane);
-            if (lane == 0) kv_scales[size_t(pos) * 2 * d_groups + g] = sc;
-            for (unsigned j = lane; j < len; j += 32U)
-                kv[size_t(pos) * 2 * d + off + j] = sf::e4m3_encode(k[off + j] / sc);
+            encode_e4m3_group_128(k + off, kv + size_t(pos) * 2 * d + off,
+                                  kv_scales + size_t(pos) * 2 * d_groups + g, len, lane);
         }
     } else if (wid == 1) {
         for (unsigned g = 0; g < d_groups; ++g) {
             const unsigned off = g * 128U, len = min(128U, d - off);
-            const float sc = group_scale_128(v + off, len, lane);
-            if (lane == 0) kv_scales[(size_t(pos) * 2 + 1) * d_groups + g] = sc;
-            for (unsigned j = lane; j < len; j += 32U)
-                kv[(size_t(pos) * 2 + 1) * d + off + j] = sf::e4m3_encode(v[off + j] / sc);
+            encode_e4m3_group_128(v + off, kv + (size_t(pos) * 2 + 1) * d + off,
+                                  kv_scales + (size_t(pos) * 2 + 1) * d_groups + g, len, lane);
         }
     } else if (wid == 2 && m > 0) {
         for (unsigned g = 0; g < m_groups; ++g) {
             const unsigned off = g * 128U, len = min(128U, m - off);
-            const float sc = group_scale_128(ik + off, len, lane);
-            if (lane == 0) idx_scales[size_t(pos) * m_groups + g] = sc;
-            for (unsigned j = lane; j < len; j += 32U)
-                idx[size_t(pos) * m + off + j] = sf::e4m3_encode(ik[off + j] / sc);
+            encode_e4m3_group_128(ik + off, idx + size_t(pos) * m + off,
+                                  idx_scales + size_t(pos) * m_groups + g, len, lane);
         }
     }
 }

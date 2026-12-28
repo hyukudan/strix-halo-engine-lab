@@ -25,6 +25,7 @@ struct W2ColPlanes {
 }
 
 #if defined(__CUDACC__)
+#include <atomic>
 #include <math_constants.h>
 namespace sparse_w2_detail {
 template<bool Pdl>
@@ -34,12 +35,16 @@ __global__ void pack_mask(const float* h, std::uint32_t* mask, unsigned mid, uns
 #endif
     const unsigned lane = threadIdx.x & 31U;
     const unsigned word = blockIdx.x * (blockDim.x / 32U) + threadIdx.x / 32U;
-    if (word >= words) return;
-    const unsigned col = word * 32U + lane;
-    const bool active = col < mid && (__float_as_uint(h[std::size_t(blockIdx.y) * mid + col])
-                                      & 0x7fffffffU) != 0;
-    const unsigned bits = __ballot_sync(0xffffffffU, active);
-    if (lane == 0) mask[std::size_t(blockIdx.y) * words + word] = bits;
+    if (word < words) {
+        const unsigned col = word * 32U + lane;
+        const bool active = col < mid && (__float_as_uint(h[std::size_t(blockIdx.y) * mid + col])
+                                          & 0x7fffffffU) != 0;
+        const unsigned bits = __ballot_sync(0xffffffffU, active);
+        if (lane == 0) mask[std::size_t(blockIdx.y) * words + word] = bits;
+    }
+#if CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if constexpr (Pdl) cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 __device__ __forceinline__ float decode_e8m0(std::uint8_t exponent) {
@@ -88,7 +93,10 @@ __global__ void sparse_w2_gemv_kernel(
 
     const unsigned slot = blockIdx.y;
     const unsigned expert = expert_ids ? __ldg(expert_ids + slot) : slot;
-    if (expert_ids && expert >= num_experts) return;
+    if (expert_ids && expert >= num_experts) {
+        out[std::size_t(slot) * out_dim + std::size_t(rb) * kMxfp4BlockElements + lane] = 0.0F;
+        return;
+    }
 
     const std::size_t expert_scales_bytes = std::size_t(mid_dim) * out_blocks;
     const std::size_t expert_codes_bytes = expert_scales_bytes * kMxfp4CodeBytesPerBlock;
@@ -130,11 +138,34 @@ __global__ void sparse_w2_gemv_kernel(
     out[std::size_t(slot) * out_dim + std::size_t(rb) * kMxfp4BlockElements + lane] = acc;
 }
 
+#if CUDART_VERSION >= 12000
+inline cudaError_t check_sm120_pdl_support() {
+    static std::atomic<int> cache[64]{}; // 0 = unknown, 1 = sm_120, 2 = not sm_120
+    int device = -1;
+    cudaError_t status = cudaGetDevice(&device);
+    if (status != cudaSuccess) return status;
+    if (device >= 0 && device < 64) {
+        const int cached = cache[device].load(std::memory_order_relaxed);
+        if (cached != 0) return cached == 1 ? cudaSuccess : cudaErrorNotSupported;
+    }
+    int major = 0, minor = 0;
+    status = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+    if (status != cudaSuccess) return status;
+    status = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
+    if (status != cudaSuccess) return status;
+    const bool ok = (major == 12 && minor == 0);
+    if (device >= 0 && device < 64) {
+        cache[device].store(ok ? 1 : 2, std::memory_order_relaxed);
+    }
+    return ok ? cudaSuccess : cudaErrorNotSupported;
+}
+#endif
+
 } // namespace sparse_w2_detail
 
 // Enqueue after post-activation W1 on the same stream. Each slot overwrites
 // mask_words(mid) words, including zero tail bits. Both signs of zero are inactive.
-// PDL requires a native sm_120a build. Early launch requires a producer trigger.
+// PDL requires a native sm_120a build; pack_mask<true> triggers downstream PDL consumers.
 [[nodiscard]] inline cudaError_t launch_w1_nz_mask(
     const float* d_h, std::uint32_t* d_h_nz_mask, unsigned slots, unsigned mid,
     cudaStream_t stream, bool pdl = false) {
@@ -147,14 +178,8 @@ __global__ void sparse_w2_gemv_kernel(
         return cudaGetLastError();
     }
 #if CUDART_VERSION >= 12000
-    int device, major, minor;
-    auto status = cudaGetDevice(&device);
+    const cudaError_t status = sparse_w2_detail::check_sm120_pdl_support();
     if (status != cudaSuccess) return status;
-    status = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
-    if (status != cudaSuccess) return status;
-    status = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
-    if (status != cudaSuccess) return status;
-    if (major != 12 || minor != 0) return cudaErrorNotSupported;
     cudaLaunchAttribute attr{};
     attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr.val.programmaticStreamSerializationAllowed = 1;
@@ -177,7 +202,8 @@ __global__ void sparse_w2_gemv_kernel(
 // Requirements:
 // - out_dim and mid_dim must be positive multiples of 32.
 // - d_w2_col_codes must be 16-byte aligned (guaranteed by cudaMalloc).
-// - If d_expert_ids != nullptr, num_experts must be > 0; out-of-bounds expert ids are skipped.
+// - If d_expert_ids != nullptr, num_experts must be > 0; out-of-bounds expert ids write 0.0f.
+// - If d_expert_ids == nullptr and num_experts > 0, slots must be <= num_experts.
 // - PDL requires a native sm_120a build and a producer trigger on the same stream.
 [[nodiscard]] inline cudaError_t launch_sparse_w2_gemv(
     const std::uint8_t* d_w2_col_codes,
@@ -196,7 +222,8 @@ __global__ void sparse_w2_gemv_kernel(
         slots == 0U || slots > 65535U || out_dim == 0U || mid_dim == 0U ||
         (out_dim % kMxfp4BlockElements) != 0U || (mid_dim % kMxfp4BlockElements) != 0U ||
         !mxfp4_is_aligned(d_w2_col_codes, kMxfp4SoaAlignment) ||
-        (d_expert_ids != nullptr && num_experts == 0U)) {
+        (d_expert_ids != nullptr && num_experts == 0U) ||
+        (d_expert_ids == nullptr && num_experts > 0U && slots > num_experts)) {
         return cudaErrorInvalidValue;
     }
 
@@ -214,14 +241,8 @@ __global__ void sparse_w2_gemv_kernel(
         return cudaGetLastError();
     }
 #if CUDART_VERSION >= 12000
-    int device, major, minor;
-    auto status = cudaGetDevice(&device);
+    const cudaError_t status = sparse_w2_detail::check_sm120_pdl_support();
     if (status != cudaSuccess) return status;
-    status = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
-    if (status != cudaSuccess) return status;
-    status = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
-    if (status != cudaSuccess) return status;
-    if (major != 12 || minor != 0) return cudaErrorNotSupported;
     cudaLaunchAttribute attr{};
     attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr.val.programmaticStreamSerializationAllowed = 1;

@@ -75,14 +75,20 @@ __device__ __forceinline__ float f16_bits_to_f32(std::uint16_t bits) {
 }
 
 __device__ __forceinline__ float apply_sq_clamp(float v, float clamp) {
-    if (clamp < 0.0f) return v;
-    if (v <= 0.0f) return 0.0f;
-    const float s = v * v;
-    return s > clamp ? clamp : s;
+    if (clamp >= 0.0f) {
+        v = fmaxf(v, 0.0f);
+        if (clamp > 0.0f) {
+            v = clamp * tanhf(v / clamp);
+        }
+        v *= v;
+    }
+    return v;
 }
 
 __device__ __forceinline__ uint4 load_nt_u4(const uint4 *ptr) {
-#if defined(__clang__) && defined(__HIP__)
+#if defined(__CUDACC__)
+    return __ldcs(ptr);
+#elif defined(__clang__) && defined(__HIP__)
     using u32x4_nt = std::uint32_t __attribute__((ext_vector_type(4)));
     const u32x4_nt v = __builtin_nontemporal_load(reinterpret_cast<const u32x4_nt *>(ptr));
     return make_uint4(v.x, v.y, v.z, v.w);
@@ -101,10 +107,18 @@ __device__ __forceinline__ std::int32_t unpack_i4x4_to_i8x4(std::uint32_t w) {
 
 // Fast branchless unpack of 8 signed int4 nibbles in a uint32_t into two
 // contiguous signed int8x4 words (lo=[n3,n2,n1,n0], hi=[n7,n6,n5,n4]).
-// On RDNA3/3.5 this uses carry-free bytewise sign-extension + v_perm_b32.
+// Uses carry-free bytewise sign-extension + __byte_perm (prmt.b32) on CUDA
+// and v_perm_b32 on RDNA3/3.5.
 __device__ __forceinline__ void unpack_i4x8_to_i8x4_pair(
     std::uint32_t w, std::int32_t &lo, std::int32_t &hi) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+#if defined(__CUDACC__)
+    std::uint32_t ev = w & 0x0F0F0F0Fu;
+    std::uint32_t od = (w >> 4) & 0x0F0F0F0Fu;
+    ev |= (ev & 0x08080808u) * 0x1Eu;
+    od |= (od & 0x08080808u) * 0x1Eu;
+    lo = static_cast<std::int32_t>(__byte_perm(ev, od, 0x5140u));
+    hi = static_cast<std::int32_t>(__byte_perm(ev, od, 0x7362u));
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     std::uint32_t ev = w & 0x0F0F0F0Fu;
     std::uint32_t od = (w >> 4) & 0x0F0F0F0Fu;
@@ -137,7 +151,7 @@ __device__ __forceinline__ std::int32_t dot4_i8(std::int32_t a, std::int32_t b, 
 
 // Quantize [T, K] FP32 activations into per-group-64 int8_t + float scale.
 // Grid: ceil(T * (K / 64) / 4), Block: 128 (4 warps, 1 warp per group of 64).
-__global__ void quantize_f32_to_q8_1_g64_kernel(
+__global__ __launch_bounds__(128) void quantize_f32_to_q8_1_g64_kernel(
     const float *__restrict__ X,
     std::int8_t *__restrict__ Q,
     float *__restrict__ S,
@@ -159,9 +173,10 @@ __global__ void quantize_f32_to_q8_1_g64_kernel(
     q0 = max(-127, min(127, q0));
     q1 = max(-127, min(127, q1));
 
-    std::int8_t *dst = Q + base + (lane << 1U);
-    dst[0] = static_cast<std::int8_t>(q0);
-    dst[1] = static_cast<std::int8_t>(q1);
+    const std::uint16_t packed = static_cast<std::uint16_t>(
+        static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q0))) |
+        (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q1))) << 8U));
+    *reinterpret_cast<std::uint16_t *>(Q + base + (lane << 1U)) = packed;
     if (lane == 0U) {
         S[warp_id] = d;
     }
@@ -170,7 +185,7 @@ __global__ void quantize_f32_to_q8_1_g64_kernel(
 // Wave32 T=8 matmat reading IU4_G64_SOA weights and Q8_1 (g64) activations using integer dot4.
 // Each weight uint4 is loaded ONCE and reused across all 8 tokens.
 template <int RPB = 8>
-__global__ void matmat_iu4_g64_soa_q8_1_t8_kernel(
+__global__ __launch_bounds__(RPB * 32) void matmat_iu4_g64_soa_q8_1_t8_kernel(
     const std::uint8_t *__restrict__ W,
     const std::int8_t *__restrict__ QX,
     const float *__restrict__ SX,
@@ -246,7 +261,7 @@ inline void dispatch_matmat_iu4_g64_soa_q8_1_t8(
 // Each weight uint4 is loaded and unpacked ONCE and reused across all 16 tokens in two clean
 // 8-token accumulator loops (sum0[8], sum1[8]) to keep VGPR pressure lean on RDNA3.5 (gfx1151).
 template <int RPB = 4>
-__global__ void matmat_iu4_g64_soa_q8_1_t16_kernel(
+__global__ __launch_bounds__(RPB * 32) void matmat_iu4_g64_soa_q8_1_t16_kernel(
     const std::uint8_t *__restrict__ W,
     const std::int8_t *__restrict__ QX,
     const float *__restrict__ SX,

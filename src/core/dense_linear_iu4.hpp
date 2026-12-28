@@ -54,26 +54,68 @@ inline constexpr bool supported(unsigned outputs, unsigned inputs) {
     return outputs % 64U == 0U && inputs % 512U == 0U && (mg == 10U || mg == 12U || mg == 34U);
 }
 
+// The same conversion (expression of the two kernels below) for producer epilogues.
+__device__ __forceinline__ _Float16 to_f16_value(float v) {
+    return static_cast<_Float16>(v != v ? v : fminf(65504.0F, fmaxf(-65504.0F, v)));
+}
+__device__ __forceinline__ std::uint32_t pack_f16x2(_Float16 lo, _Float16 hi) {
+    return static_cast<std::uint32_t>(__builtin_bit_cast(std::uint16_t, lo)) |
+           (static_cast<std::uint32_t>(__builtin_bit_cast(std::uint16_t, hi)) << 16U);
+}
+
 // Templates (a dummy parameter): a header kernel included by several TUs needs weak linkage (no duplicate symbol).
 template <int = 0>
-__global__ void to_f16_kernel(const float* x, _Float16* h, std::size_t count) {
-    for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += std::size_t(gridDim.x) * blockDim.x) {
-        const float v = x[i];
-        h[i] = static_cast<_Float16>(v != v ? v : fminf(65504.0F, fmaxf(-65504.0F, v)));
+__global__ void __launch_bounds__(256) to_f16_kernel(const float* __restrict__ x, _Float16* __restrict__ h, std::size_t count) {
+    const std::size_t tid = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = std::size_t(gridDim.x) * blockDim.x;
+    const bool aligned = (reinterpret_cast<std::uintptr_t>(x) & (alignof(float4) - 1U)) == 0U &&
+                         (reinterpret_cast<std::uintptr_t>(h) & (alignof(uint2) - 1U)) == 0U;
+    if (aligned && count >= 4U) {
+        const auto* __restrict__ xv = reinterpret_cast<const float4*>(x);
+        auto* __restrict__ hv = reinterpret_cast<uint2*>(h);
+        const std::size_t vec = count / 4U;
+        for (std::size_t i = tid; i < vec; i += stride) {
+            const float4 f = xv[i];
+            hv[i] = make_uint2(pack_f16x2(to_f16_value(f.x), to_f16_value(f.y)),
+                               pack_f16x2(to_f16_value(f.z), to_f16_value(f.w)));
+        }
+        for (std::size_t i = vec * 4U + tid; i < count; i += stride) {
+            h[i] = to_f16_value(x[i]);
+        }
+        return;
+    }
+    for (std::size_t i = tid; i < count; i += stride) {
+        h[i] = to_f16_value(x[i]);
     }
 }
 // Same conversion, stored in the pre-paired layout of the scalar-activation core (permutation inside 8-k blocks; rows
 // start on block boundaries because inputs % 64 == 0).
 template <int = 0>
-__global__ void to_f16_paired_kernel(const float* x, _Float16* h, std::size_t count) {
-    for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += std::size_t(gridDim.x) * blockDim.x) {
-        const float v = x[i];
-        h[iu4_pairs::paired_index(i)] = static_cast<_Float16>(v != v ? v : fminf(65504.0F, fmaxf(-65504.0F, v)));
+__global__ void __launch_bounds__(256) to_f16_paired_kernel(const float* __restrict__ x, _Float16* __restrict__ h, std::size_t count) {
+    const std::size_t tid = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = std::size_t(gridDim.x) * blockDim.x;
+    const bool aligned = (reinterpret_cast<std::uintptr_t>(x) & (alignof(float4) - 1U)) == 0U &&
+                         (reinterpret_cast<std::uintptr_t>(h) & (alignof(uint2) - 1U)) == 0U;
+    if (aligned && count >= 8U) {
+        const auto* __restrict__ xv = reinterpret_cast<const float4*>(x);
+        auto* __restrict__ hv = reinterpret_cast<uint2*>(h);
+        const std::size_t vec8 = count / 8U;
+        for (std::size_t g = tid; g < vec8; g += stride) {
+            const float4 lo = xv[2U * g];
+            const float4 hi = xv[2U * g + 1U];
+            hv[2U * g] = make_uint2(pack_f16x2(to_f16_value(lo.x), to_f16_value(hi.x)),
+                                    pack_f16x2(to_f16_value(lo.y), to_f16_value(hi.y)));
+            hv[2U * g + 1U] = make_uint2(pack_f16x2(to_f16_value(lo.z), to_f16_value(hi.z)),
+                                         pack_f16x2(to_f16_value(lo.w), to_f16_value(hi.w)));
+        }
+        for (std::size_t i = vec8 * 8U + tid; i < count; i += stride) {
+            h[iu4_pairs::paired_index(i)] = to_f16_value(x[i]);
+        }
+        return;
     }
-}
-// The same conversion (expression of the two kernels above) for producer epilogues.
-__device__ __forceinline__ _Float16 to_f16_value(float v) {
-    return static_cast<_Float16>(v != v ? v : fminf(65504.0F, fmaxf(-65504.0F, v)));
+    for (std::size_t i = tid; i < count; i += stride) {
+        h[iu4_pairs::paired_index(i)] = to_f16_value(x[i]);
+    }
 }
 
 // One block's 64 output columns (quad) of one tensor; kernel and group_kernel below differ only in how they pick
@@ -86,7 +128,8 @@ __device__ __forceinline__ _Float16 to_f16_value(float v) {
 // Share = true (cols_kernel only): store at (out_stride, out_quad) instead of (outputs, quad); false compiles to the
 // full-launch store (the share parameters are dead).
 template <unsigned R, unsigned MaxG, unsigned Rc, bool UX, bool Grid2 = false, bool Share = false>
-__device__ __forceinline__ void block_body(const std::uint8_t* w, unsigned inputs, unsigned outputs, const _Float16* xh, float* out,
+__device__ __forceinline__ void block_body(const std::uint8_t* __restrict__ w, unsigned inputs, unsigned outputs,
+                                           const _Float16* __restrict__ xh, float* __restrict__ out,
                                            unsigned nrows, unsigned quad, unsigned out_stride, unsigned out_quad) {
     constexpr unsigned S = kWaves, KT = MaxG * 4U;
     __shared__ float part[R * S * 64];
@@ -132,8 +175,8 @@ __device__ __forceinline__ void block_body(const std::uint8_t* w, unsigned input
 }
 
 template <unsigned R, unsigned MaxG, unsigned Rc = R, bool UX = false, bool Grid2 = false>
-__global__ void __launch_bounds__(32 * kWaves) kernel(const std::uint8_t* w, unsigned inputs, unsigned outputs, const _Float16* xh,
-                                                      float* out, unsigned nrows) {
+__global__ void __launch_bounds__(32 * kWaves) kernel(const std::uint8_t* __restrict__ w, unsigned inputs, unsigned outputs,
+                                                      const _Float16* __restrict__ xh, float* __restrict__ out, unsigned nrows) {
     const unsigned quad = Grid2 ? blockIdx.y : blockIdx.x;
     block_body<R, MaxG, Rc, UX, Grid2>(w, inputs, outputs, xh, out, nrows, quad, outputs, quad);
 }
@@ -143,8 +186,9 @@ __global__ void __launch_bounds__(32 * kWaves) kernel(const std::uint8_t* w, uns
 // pack, N, K, xh and the column (K split and LDS reduction order are per block, block_body), so a share holds bitwise
 // the columns of kernel's full launch. kernel and group_kernel are unchanged (they store at their own quad, stride N).
 template <unsigned R, unsigned MaxG, unsigned Rc = R, bool UX = false>
-__global__ void __launch_bounds__(32 * kWaves) cols_kernel(const std::uint8_t* w, unsigned inputs, unsigned outputs, const _Float16* xh,
-                                                           float* out, unsigned nrows, unsigned quad0, unsigned out_stride) {
+__global__ void __launch_bounds__(32 * kWaves) cols_kernel(const std::uint8_t* __restrict__ w, unsigned inputs, unsigned outputs,
+                                                           const _Float16* __restrict__ xh, float* __restrict__ out,
+                                                           unsigned nrows, unsigned quad0, unsigned out_stride) {
     block_body<R, MaxG, Rc, UX, false, true>(w, inputs, outputs, xh, out, nrows, quad0 + blockIdx.x, out_stride, blockIdx.x);
 }
 
@@ -159,7 +203,7 @@ struct Group {
     unsigned count;
 };
 template <unsigned R, unsigned MaxG, unsigned Rc = R, bool UX = false>
-__global__ void __launch_bounds__(32 * kWaves) group_kernel(Group g, unsigned inputs, const _Float16* xh, unsigned nrows) {
+__global__ void __launch_bounds__(32 * kWaves) group_kernel(Group g, unsigned inputs, const _Float16* __restrict__ xh, unsigned nrows) {
     unsigned m;
     std::uint32_t quad;
     ::strix::decode::locate(g.first, g.count, blockIdx.x, m, quad);  // blockIdx-uniform: scalar

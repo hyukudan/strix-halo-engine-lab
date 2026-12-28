@@ -115,7 +115,26 @@ struct BitplaneW1Bound {
     float err_bound = 0.0F;
 };
 
+namespace bitplane_w1_detail {
+
+// Exact non-contracted IEEE-754 binary32 multiply/add matching CUDA's
+// __fmul_rn / __fadd_rn in bitplane_w1_cuda.cuh. Preventing FMA contraction
+// preserves the intermediate rounding step so host and device block bounds
+// stay bit-identical even under -ffp-contract=fast.
+[[nodiscard]] inline float fmul_rn(float a, float b) noexcept {
+    const volatile float prod = a * b;
+    return prod;
+}
+
+[[nodiscard]] inline float fadd_rn(float a, float b) noexcept {
+    const volatile float sum = a + b;
+    return sum;
+}
+
+} // namespace bitplane_w1_detail
+
 // Accumulate exact coarse midpoint dot product and radius error bound for one 32-element block.
+// Uses sequential non-contracted FP32 multiply-add for bit-exact parity with CUDA block_bound().
 [[nodiscard]] inline BitplaneW1Bound bitplane_w1_block_bound(const Mxfp4BitplaneBlock& blk,
                                                              std::uint8_t e8m0_scale,
                                                              const float x32[kMxfp4BlockElements]) noexcept {
@@ -129,12 +148,16 @@ struct BitplaneW1Bound {
         const std::uint8_t b3 = (blk.sign_b3[byte1] >> shift1) & 0x01U;
         const std::uint8_t b2 = (blk.coarse_b2[byte1] >> shift1) & 0x01U;
         const float xe = x32[e];
-        y_coarse += e2m1_coarse_midpoint(b3, b2) * scale * xe;
-        // Endpoint dots include sequential FP32 accumulation error under cancellation.
+        // Endpoint dots include sequential FP32 accumulation error under cancellation;
+        // keep non-contracted FP32 ops consistent with CUDA __fadd_rn / __fmul_rn.
         const float mid = e2m1_coarse_midpoint(b3, b2);
         const float delta = std::copysign(e2m1_coarse_radius(b2), xe);
-        lower += (mid - delta) * scale * xe;
-        upper += (mid + delta) * scale * xe;
+        y_coarse = bitplane_w1_detail::fadd_rn(
+            y_coarse, bitplane_w1_detail::fmul_rn(bitplane_w1_detail::fmul_rn(mid, scale), xe));
+        lower = bitplane_w1_detail::fadd_rn(
+            lower, bitplane_w1_detail::fmul_rn(bitplane_w1_detail::fmul_rn(mid - delta, scale), xe));
+        upper = bitplane_w1_detail::fadd_rn(
+            upper, bitplane_w1_detail::fmul_rn(bitplane_w1_detail::fmul_rn(mid + delta, scale), xe));
     }
 
     if (!std::isfinite(lower) || !std::isfinite(upper) || !std::isfinite(y_coarse))

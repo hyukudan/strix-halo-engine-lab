@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 #elif defined(__HIPCC__)
 #include <hip/hip_runtime.h>
+#include "strix/hip_wave32_dpp.hpp"
 #endif
 
 namespace strix::attn_core::split_decode {
@@ -16,10 +17,11 @@ namespace strix::attn_core::split_decode {
 // unnormalized partials. The whole-row schedule uses down + broadcast.
 template<bool Partial>
 __device__ __forceinline__ void online_e4m3_256(
-    const std::uint8_t* kv, const float* kv_scales, const float* q, float* out,
+    const std::uint8_t* __restrict__ kv, const float* __restrict__ kv_scales,
+    const float* __restrict__ q, float* __restrict__ out,
     unsigned begin, unsigned end, float inv_sqrt_d,
-    float* s_m, float* s_l, float (*s_o)[256],
-    float* maximum = nullptr, float* mass = nullptr) {
+    float* __restrict__ s_m, float* __restrict__ s_l, float (* __restrict__ s_o)[256],
+    float* __restrict__ maximum = nullptr, float* __restrict__ mass = nullptr) {
     namespace sf = ::strix::weight::scalar_float;
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
     float qv[8], ov[8]{};
@@ -51,8 +53,8 @@ __device__ __forceinline__ void online_e4m3_256(
         const float score = __shfl_sync(0xffffffffU, dot, 0) * inv_sqrt_d;
 #endif
         const float new_max = fmaxf(m_max, score);
-        const float alpha = expf(m_max - new_max);
-        const float beta = expf(score - new_max);
+        const float alpha = __expf(m_max - new_max);
+        const float beta = __expf(score - new_max);
         const std::uint8_t *v_row = kv + (size_t(t) * 2U + 1U) * 256U;
         const float *v_sc = kv_scales + (size_t(t) * 2U + 1U) * 2U;
 #pragma unroll
@@ -77,7 +79,7 @@ __device__ __forceinline__ void online_e4m3_256(
         float go[8]{};
         for (int w = 0; w < 8; ++w) {
             if (s_l[w] > 0.f) {
-                const float sc = expf(s_m[w] - gm);
+                const float sc = __expf(s_m[w] - gm);
                 gl += s_l[w] * sc;
 #pragma unroll
                 for (int k = 0; k < 8; ++k) go[k] = fmaf(s_o[w][lane + k * 32U], sc, go[k]);
@@ -96,8 +98,10 @@ __device__ __forceinline__ void online_e4m3_256(
 
 template<bool Partial>
 __device__ __forceinline__ void online_e4m3_256(
-    const std::uint8_t* kv, const float* kv_scales, const float* q, float* out,
-    unsigned begin, unsigned end, float inv_sqrt_d, float* maximum = nullptr, float* mass = nullptr) {
+    const std::uint8_t* __restrict__ kv, const float* __restrict__ kv_scales,
+    const float* __restrict__ q, float* __restrict__ out,
+    unsigned begin, unsigned end, float inv_sqrt_d,
+    float* __restrict__ maximum = nullptr, float* __restrict__ mass = nullptr) {
     __shared__ float s_m[8], s_l[8], s_o[8][256];
     online_e4m3_256<Partial>(kv, kv_scales, q, out, begin, end, inv_sqrt_d, s_m, s_l, s_o, maximum, mass);
 }
@@ -149,7 +153,7 @@ __device__ __forceinline__ uint2 ldg_u2(const uint2* p) {
 
 __device__ __forceinline__ float shfl_xor_f32(float v, int offset) {
 #if defined(__HIPCC__)
-    return __shfl_xor(v, offset, 32);
+    return ::strix::hip_wave32_dpp::xor32(v, offset);
 #else
     return __shfl_xor_sync(0xffffffffU, v, offset);
 #endif
@@ -286,7 +290,7 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_d256_kernel(
         s_l[wid] = l_sum;
     }
 #pragma unroll
-    for (int k = 0; k < 8; ++k) s_o[wid][lane * 8U + k] = ov[k];
+    for (int k = 0; k < 8; ++k) s_o[wid][k * 32U + lane] = ov[k];
     __syncthreads();
 
     if (wid == 0U) {
@@ -303,7 +307,7 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_d256_kernel(
                 const float sc = __expf(s_m[w] - gm);
                 gl += s_l[w] * sc;
 #pragma unroll
-                for (int k = 0; k < 8; ++k) go[k] = fmaf(s_o[w][lane * 8U + k], sc, go[k]);
+                for (int k = 0; k < 8; ++k) go[k] = fmaf(s_o[w][k * 32U + lane], sc, go[k]);
             }
         }
         if (lane == 0U) {
@@ -467,7 +471,7 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_mqa_g4_d256_ker
 #pragma unroll
     for (unsigned g = 0U; g < kMqaGroup; ++g) {
 #pragma unroll
-        for (int k = 0; k < 8; ++k) s_o[g][wid][lane * 8U + k] = ov[g][k];
+        for (int k = 0; k < 8; ++k) s_o[g][wid][k * 32U + lane] = ov[g][k];
     }
     __syncthreads();
 
@@ -489,7 +493,7 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_mqa_g4_d256_ker
                 const float sc = __expf(s_m[g][w] - gm);
                 gl += s_l[g][w] * sc;
 #pragma unroll
-                for (int k = 0; k < 8; ++k) go[k] = fmaf(s_o[g][w][lane * 8U + k], sc, go[k]);
+                for (int k = 0; k < 8; ++k) go[k] = fmaf(s_o[g][w][k * 32U + lane], sc, go[k]);
             }
         }
         if (lane == 0U) {

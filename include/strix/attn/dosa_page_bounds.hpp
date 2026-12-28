@@ -101,9 +101,14 @@ inline float upper_bound(const PageBounds<T>& page, const std::array<Key, 4>& qu
     float sum = 0;
     for (std::size_t h = 0; h < queries.size(); ++h) {
         if (!std::isfinite(weights[h])) return detail::infinity;
-        // A nonpositive weight times ReLU contributes at most zero.
-        if (weights[h] > 0)
+        // A nonpositive weight times ReLU contributes at most zero, unless the query is nonfinite.
+        if (weights[h] > 0) {
             sum = detail::add_product_up(sum, weights[h], upper_bound(page, queries[h]));
+        } else {
+            for (float q : queries[h]) {
+                if (!std::isfinite(q)) return detail::infinity;
+            }
+        }
     }
     return sum;
 }

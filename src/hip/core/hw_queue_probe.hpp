@@ -288,95 +288,6 @@ private:
     bool created_before_sync_memcpy_ = false;
 };
 
-// Dynamic-size RAII array of hipStreamNonBlocking streams.
-class NonBlockingStreamArray {
-public:
-    NonBlockingStreamArray() = default;
-    ~NonBlockingStreamArray() { reset(); }
-
-    NonBlockingStreamArray(const NonBlockingStreamArray&) = delete;
-    NonBlockingStreamArray& operator=(const NonBlockingStreamArray&) = delete;
-
-    NonBlockingStreamArray(NonBlockingStreamArray&& other) noexcept
-        : streams_(std::move(other.streams_)),
-          valid_(other.valid_),
-          last_error_(other.last_error_),
-          created_before_sync_memcpy_(other.created_before_sync_memcpy_) {
-        other.valid_ = false;
-        other.last_error_ = hipSuccess;
-        other.created_before_sync_memcpy_ = false;
-    }
-
-    NonBlockingStreamArray& operator=(NonBlockingStreamArray&& other) noexcept {
-        if (this != &other) {
-            reset();
-            streams_ = std::move(other.streams_);
-            valid_ = other.valid_;
-            last_error_ = other.last_error_;
-            created_before_sync_memcpy_ = other.created_before_sync_memcpy_;
-            other.valid_ = false;
-            other.last_error_ = hipSuccess;
-            other.created_before_sync_memcpy_ = false;
-        }
-        return *this;
-    }
-
-    hipError_t init(std::size_t count, bool before_sync_memcpy = true) noexcept {
-        reset();
-        created_before_sync_memcpy_ = before_sync_memcpy;
-        try {
-            streams_.assign(count, nullptr);
-        } catch (...) {
-            last_error_ = hipErrorOutOfMemory;
-            return last_error_;
-        }
-        for (std::size_t i = 0; i < count; ++i) {
-            const hipError_t err = hipStreamCreateWithFlags(&streams_[i], hipStreamNonBlocking);
-            if (err != hipSuccess) {
-                last_error_ = err;
-                reset();
-                last_error_ = err;
-                return err;
-            }
-        }
-        valid_ = (count > 0);
-        last_error_ = hipSuccess;
-        return hipSuccess;
-    }
-
-    void reset() noexcept {
-        for (hipStream_t s : streams_) {
-            if (s != nullptr) (void)hipStreamDestroy(s);
-        }
-        streams_.clear();
-        valid_ = false;
-        last_error_ = hipSuccess;
-    }
-
-    hipError_t sync_all() const noexcept {
-        hipError_t first_err = hipSuccess;
-        for (hipStream_t s : streams_) {
-            if (s == nullptr) continue;
-            const hipError_t err = hipStreamSynchronize(s);
-            if (err != hipSuccess && first_err == hipSuccess) first_err = err;
-        }
-        return first_err;
-    }
-
-    [[nodiscard]] std::size_t size() const noexcept { return streams_.size(); }
-    [[nodiscard]] bool all_valid() const noexcept { return valid_; }
-    [[nodiscard]] bool created_before_sync_memcpy() const noexcept { return created_before_sync_memcpy_; }
-    [[nodiscard]] hipError_t last_error() const noexcept { return last_error_; }
-    [[nodiscard]] hipStream_t operator[](std::size_t i) const noexcept { return streams_[i]; }
-    [[nodiscard]] const hipStream_t* data() const noexcept { return streams_.data(); }
-
-private:
-    std::vector<hipStream_t> streams_;
-    bool valid_ = false;
-    hipError_t last_error_ = hipSuccess;
-    bool created_before_sync_memcpy_ = false;
-};
-
 // Convenience factory: allocate a pair of hipStreamNonBlocking streams early.
 inline NonBlockingStreamSet<2> create_early_stream_pair(bool before_sync_memcpy = true) noexcept {
     NonBlockingStreamSet<2> pair;
@@ -488,13 +399,6 @@ inline QueueConcurrencyReport probe_streams_concurrent(
     std::uint64_t hold_cycles = 20000000ULL,
     double min_overlap_ratio = 0.15) {
     return probe_streams_concurrent(set.data(), set.size(), hold_cycles, min_overlap_ratio);
-}
-
-inline QueueConcurrencyReport probe_streams_concurrent(
-    const NonBlockingStreamArray& arr,
-    std::uint64_t hold_cycles = 20000000ULL,
-    double min_overlap_ratio = 0.15) {
-    return probe_streams_concurrent(arr.data(), arr.size(), hold_cycles, min_overlap_ratio);
 }
 
 inline QueueConcurrencyReport probe_streams_concurrent(

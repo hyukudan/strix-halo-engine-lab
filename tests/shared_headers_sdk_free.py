@@ -261,7 +261,6 @@ NATIVE_HEADERS = {
     "src/xport/stream_retirement.hpp",  # HIP stream query of the channel retirement.
     "src/xport/selected_row_split_hip.hpp",  # HIP pack / unpack kernels of the selected-row split wire.
     "src/xport/tp_gather_hip.hpp",
-    "src/core/staged_tp_gather_hip.hpp",  # HIP staged link probe of the tensor-pair gather.
     "src/xport/tp_join_bf16_hip.hpp",
     "src/xport/tp_join_exec_hip.hpp",
     "src/xport/tp_join_map_hip.hpp",
