@@ -151,6 +151,9 @@ struct CudaEncoder::Impl {
     float *x = nullptr, *nrm = nullptr, *qkv = nullptr, *ao = nullptr, *mid = nullptr, *act = nullptr, *patches = nullptr, *pos = nullptr,
           *cs = nullptr, *sn = nullptr;
     const float* hidden = nullptr;
+    // Cached RoPE trig signature so repeated encodes with identical layout skip CPU trig + H2D upload.
+    float *rope_cs = nullptr, *rope_sn = nullptr;
+    std::vector<float> rope_angles;
 
     cv::Norm norm_kind() const { return cfg.norm == EncoderConfig::Norm::layernorm ? cv::Norm::layernorm : cv::Norm::rmsnorm; }
     void norm(const float* in, float* out, const Dev& w, const Dev& b) const {
@@ -253,6 +256,9 @@ void CudaEncoder::load(const EncoderWeights& w) {
     im.project.reset();
     im.scratch.reset();
     im.hidden = nullptr;
+    im.rope_cs = nullptr;
+    im.rope_sn = nullptr;
+    im.rope_angles.clear();
     im.patch = std::move(patch);
     im.enw = std::move(enw);
     im.enb = std::move(enb);
@@ -269,6 +275,9 @@ void CudaEncoder::unload() {
     im.project.reset();
     im.scratch.reset();
     im.hidden = nullptr;
+    im.rope_cs = nullptr;
+    im.rope_sn = nullptr;
+    im.rope_angles.clear();
     im.patch = Panel{};
     im.enw.reset();
     im.enb.reset();
@@ -345,12 +354,17 @@ EncoderOutput CudaEncoder::run(const PatchGrid& grid, const PositionInputs& pos,
     if (addend) send(im.pos, pos.addend);
     if (c.has_rope()) {
         const std::size_t count = pos.angles.size();
-        float* const cs = staging;
-        float* const sn = staging + count;
-        staging += 2U * count;
-        layout::compute_rope_trig(pos.angles.data(), count, cs, sn);
-        ck(cudaMemcpyAsync(im.cs, cs, count * 4U, cudaMemcpyHostToDevice, im.stream), "encode input");
-        ck(cudaMemcpyAsync(im.sn, sn, count * 4U, cudaMemcpyHostToDevice, im.stream), "encode input");
+        if (im.rope_cs != im.cs || im.rope_sn != im.sn || im.rope_angles != pos.angles) {
+            float* const cs = staging;
+            float* const sn = staging + count;
+            staging += 2U * count;
+            layout::compute_rope_trig(pos.angles.data(), count, cs, sn);
+            ck(cudaMemcpyAsync(im.cs, cs, count * 4U, cudaMemcpyHostToDevice, im.stream), "encode input");
+            ck(cudaMemcpyAsync(im.sn, sn, count * 4U, cudaMemcpyHostToDevice, im.stream), "encode input");
+            im.rope_cs = im.cs;
+            im.rope_sn = im.sn;
+            im.rope_angles = pos.angles;
+        }
     }
     EncoderOutput out;
     out.rows = N;

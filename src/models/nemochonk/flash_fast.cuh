@@ -4212,7 +4212,8 @@ private:
         flash_w4a16::enqueue_rm_iu4_x16(v, x16_buf, stream, clamp, w4a16_waves_);
     }
 
-    void gemm_dense(const DenseMat &m, const float *x_f32, float *y_f32, unsigned T, float clamp = -1.0f) {
+    void gemm_dense(const DenseMat &m, const float *x_f32, float *y_f32, unsigned T, float clamp = -1.0f,
+                    bool x_already_bf16 = false) {
         if (w4a16_en_ && m.fmt == DenseFormat::IU4 && (m.cols % 128U) == 0U && (m.rows % 16U) == 0U) {
             gemm_dense_w4a16(m, x_f32, y_f32, T, clamp, d_pf_x16_, stream_);
             return;
@@ -4223,7 +4224,9 @@ private:
         }
         const std::size_t nx = std::size_t(T) * m.cols;
         const std::size_t ny = std::size_t(T) * m.rows;
-        f32_to_bf16_batch_kernel<<<unsigned((nx + 255U) / 256U), 256, 0, stream_>>>(x_f32, d_pf_x_bf16_, nx);
+        if (!x_already_bf16) {
+            f32_to_bf16_batch_kernel<<<unsigned((nx + 255U) / 256U), 256, 0, stream_>>>(x_f32, d_pf_x_bf16_, nx);
+        }
         const std::uint16_t *w_bf16 = dequant_dense_to_bf16(m);
         gemm_bf16_raw(w_bf16, d_pf_x_bf16_, d_pf_c_bf16_, T, m.cols, m.rows);
         bf16_to_f32_clamp_kernel<<<unsigned((ny + 255U) / 256U), 256, 0, stream_>>>(d_pf_c_bf16_, y_f32, ny, clamp);
