@@ -1977,11 +1977,12 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         const auto fit=resolve(r,real_memory);
         expect(fit.options.known_prefix_prefill_rows==4096,"real owner/staging pressure falls back before allocation in inspection and execution");
         validate_effective_startup(fit);
+        const auto reserve=qwen_http_batch_staging_reserve(fit.options,model,layout);
         expect(fit.host_compilation.at("serve_batch_staging_bytes")==
-            qwen_http_batch_staging_reserve(fit.options,model,layout),"inspection records the runtime shared staging reserve");
-        expect(fit.host_compilation.at("serve_prefix_cache_staging_reserve_bytes")==
-            qwen_cache_committed_charge(fit.options,qwen_http_batch_staging_reserve(fit.options,model,layout)).staging,
-            "inspection records the staging term of the runtime first-slot cache charge");
+            (fit.options.prefix_cache_contract ? UINT64_C(0) : reserve),
+            "inspection records the runtime shared staging reserve");
+        expect(fit.host_compilation.at("serve_prefix_cache_staging_reserve_bytes")==reserve,
+            "inspection records the prefix cache staging reserve");
         real_memory.available=1;
         const auto fail=resolve(r,real_memory);
         bool refused_all=false;

@@ -284,6 +284,8 @@ void test_empty_and_zero_alloc_reuse() {
         CountAllocations guard;
         std::vector<std::uint32_t> probe;
         probe.reserve(16U);
+        volatile std::uint32_t* sink = probe.data();
+        (void)sink;
         CHECK(guard.count > 0U);
     }
 

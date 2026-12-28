@@ -748,7 +748,10 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
             std::size_t best = kNoReplica;
             for (std::size_t r = 0; r < n; ++r) {
                 if (!((best_mask >> r) & 1U)) continue;
-                if (best == kNoReplica || (priced_ ? priced(r) < priced(best) : less_loaded(r, best))) best = r;
+                const bool better = best == kNoReplica || (priced_
+                    ? priced(r) < priced(best) || (priced(r) == priced(best) && less_loaded(r, best))
+                    : less_loaded(r, best));
+                if (better) best = r;
             }
             // A hot prefix may not pile a whole burst on one node: more than one request of imbalance overrides affinity.
             bool keep = policy ? priced(best) < priced(least) || best == least

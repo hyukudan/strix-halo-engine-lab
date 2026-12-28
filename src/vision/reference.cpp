@@ -268,11 +268,9 @@ PositionInputs default_positions(const EncoderConfig& c, const EncoderWeights& w
                     const float* const p2 = pos_data + idx[2] * W;
                     const float* const p3 = pos_data + idx[3] * W;
                     for (unsigned k = 0; k < W; ++k) {
+                        const float* const pts[4] = {p0, p1, p2, p3};
                         float acc = 0.0F;
-                        acc += p0[k] * wt[0];
-                        acc += p1[k] * wt[1];
-                        acc += p2[k] * wt[2];
-                        acc += p3[k] * wt[3];
+                        for (unsigned j = 0; j < 4U; ++j) acc += pts[j][k] * wt[j];
                         dst[k] = acc;
                     }
                 } else {

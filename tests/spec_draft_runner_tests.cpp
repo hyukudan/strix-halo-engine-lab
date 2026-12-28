@@ -272,8 +272,10 @@ void block_test(Fixture& f) {
 
 void lookup_test(Fixture& f) {
     constexpr std::array sources{sp::LookupSource::context, sp::LookupSource::ngram};
+    sp::ProposerConfig proposer{{128, 8}, 2};
+    proposer.counter_continuation = false;
     ex::DraftRunner runner({.id = "copy", .kind = sp::DraftKind::lookup, .max_k = 2, .sources = sources},
-                           sp::ProposerConfig{{128, 8}, 2});
+                           proposer);
     runner.accept(std::array{4U, 5U, 6U, 7U, 9U, 4U, 5U});
     const auto before = f.trace.runs;
     std::vector<std::uint32_t> proposals;

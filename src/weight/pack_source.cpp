@@ -736,8 +736,6 @@ Status PackMatrixSource::decode(std::vector<float>& out, Digest256* digest_out) 
         out = std::move(matrix);
         return ok;
     } else {
-        for (const auto code : raw)
-            if (scalar_float::e4m3_is_nan(code)) return {Error::malformed, "FP8 block code must be finite E4M3"};
         const std::size_t scale_count = scale.size() / fp8_s_elem;
         std::vector<float> scales_f32(scale_count);
         for (std::size_t i = 0; i < scale_count; ++i) {

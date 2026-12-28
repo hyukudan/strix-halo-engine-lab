@@ -381,9 +381,8 @@ int main() {
         // matching continuation and remains on the plain arm.
         std::vector<std::uint32_t> prose(200);
         std::iota(prose.begin(), prose.end(), 100U);
-        for (std::size_t i = 64; i + 1U < prose.size(); i += 3) {
-            prose[i] = 102U;
-            prose[i + 1U] = 103U;
+        for (std::size_t i = 64; i < prose.size(); i += 3) {
+            prose[i] = 100U + static_cast<std::uint32_t>(((i - 64U) * 7U + 2U) % 64U);
         }
         check_continuation(prose, 64U, 120U, 200U, spec::Source::serial);
         copy[187] = 60U;

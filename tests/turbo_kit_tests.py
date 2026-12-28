@@ -54,6 +54,8 @@ class BenchTests(unittest.TestCase):
 
     def test_minimax_cli_receipt_matches_policy(self):
         env = {key: value for key, value in os.environ.items() if not key.startswith("STRIX_")}
+        # TURBO enables int8 TP2 wire by default while FAST uses bf16; pin STRIX_TP2_WIRE_INT8=0 to compare the nested FAST bundle.
+        env["STRIX_TP2_WIRE_INT8"] = "0"
 
         def effective(profile):
             result = run(HELPER, "--minimax-cli", "--profile", profile, "--print-effective-config", env=env)

@@ -186,7 +186,8 @@ void families() {
                 what);
         return t;
     };
-    const auto execution = same_policy({}, "MiniMax TURBO prefill policy equals FAST (default)");
+    // TURBO enables int8 TP2 wire by default while FAST uses bf16; pin STRIX_TP2_WIRE_INT8=0 to compare the nested FAST bundle.
+    const auto execution = same_policy({{"STRIX_TP2_WIRE_INT8", "0"}}, "MiniMax TURBO prefill policy equals FAST (default)");
     require(execution.bundle_from_profile && execution.msa_flash == 1 && execution.router_wmma &&
                 execution.msa_flash_layers == md::kMsaFlashLayers && find(admitted, "router_wmma")->value == "1",
             "MiniMax TURBO dispatches the whole FAST bundle (flash on the FAST layer set + router)");
@@ -194,7 +195,7 @@ void families() {
             "MiniMax actual adapter receipt matches engine flash mode");
     require(find(admitted, "msa_flash_layers")->value == execution.msa_flash_layers,
             "MiniMax actual adapter receipt matches engine layer set");
-    const auto off = same_policy({{"STRIX_MM_FAST_PREFILL", "0"}}, "MiniMax TURBO bundle switch 0 equals FAST");
+    const auto off = same_policy({{"STRIX_MM_FAST_PREFILL", "0"}, {"STRIX_TP2_WIRE_INT8", "0"}}, "MiniMax TURBO bundle switch 0 equals FAST");
     require(off.msa_flash == 0 && !off.router_wmma, "MiniMax STRIX_MM_FAST_PREFILL=0 turns both members off in TURBO");
     // TURBO nests FAST on the IU4 base too (fp::nest_admit): FAST declines both members on FAST_I4 (their FAST gate
     // fails there); TURBO keeps the whole bundle (dropping it measured +6..10 % prefill time, pi-iu4glm 12-08).

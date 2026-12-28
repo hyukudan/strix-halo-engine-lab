@@ -2441,9 +2441,15 @@ void skeleton_cluster_fanout_http() {
 
         std::vector<std::uint32_t> out;
         bool done = false;
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
         while (!done) {
             auto ids = parent.wait(50ms, done);
             out.insert(out.end(), ids.begin(), ids.end());
+            if (!done && std::chrono::steady_clock::now() >= deadline) {
+                parent.cancel();
+                orchestrator.join();
+                require(false, "connect-refusal failover timed out waiting for completion");
+            }
         }
         orchestrator.join();
         require(parent.error().empty(), "HTTP DP2 fan-out must succeed without error");
@@ -2566,9 +2572,15 @@ void skeleton_cluster_fanout_http() {
 
         std::vector<std::uint32_t> out;
         bool done = false;
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
         while (!done) {
             auto ids = parent.wait(50ms, done);
             out.insert(out.end(), ids.begin(), ids.end());
+            if (!done && std::chrono::steady_clock::now() >= deadline) {
+                parent.cancel();
+                orchestrator.join();
+                require(false, "connect-refusal failover timed out waiting for completion");
+            }
         }
         orchestrator.join();
         require(parent.error().empty(), "pre-emission 409 refusal must fail over cleanly to healthy peer");
@@ -2624,9 +2636,15 @@ void skeleton_cluster_fanout_http() {
 
         std::vector<std::uint32_t> out;
         bool done = false;
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
         while (!done) {
             auto ids = parent.wait(50ms, done);
             out.insert(out.end(), ids.begin(), ids.end());
+            if (!done && std::chrono::steady_clock::now() >= deadline) {
+                parent.cancel();
+                orchestrator.join();
+                require(false, "connect-refusal failover timed out waiting for completion");
+            }
         }
         orchestrator.join();
         require(parent.error().empty(), "pre-emission connect refusal must fail over cleanly to healthy peer");

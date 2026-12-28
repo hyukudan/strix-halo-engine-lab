@@ -90,7 +90,7 @@ void check_group_sweeps() {
             expect(launches == (rows + 15U) / 16U, "one launch per sweep", rows, launches);
         }
     }
-    for (const auto plan : {dl::TightGroupSweep{1U, 32U, 4096U, 1024U}, {9U, 32U, 4096U, 1024U},
+    for (const auto plan : {dl::TightGroupSweep{1U, 32U, 4096U, 1024U}, {dl::kWideTightGroupMax + 1U, 32U, 4096U, 1024U},
                             {4U, 16U, 4096U, 1024U}, {4U, 32U, 4096U, 512U}, {4U, 32U, 0U, 1024U},
                             {8U, UINT32_MAX, UINT32_MAX, 1024U}})
         expect(!plan.eligible(true, x, y), "ineligible wide sweep", plan.count, plan.rows);

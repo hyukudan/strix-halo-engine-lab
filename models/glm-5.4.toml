@@ -174,3 +174,19 @@ levers = "fast"
 
 [presets.turbo]
 levers = "turbo"
+
+[multi_device.partition]
+# Weight byte counts are derived from the selected tensor table.
+layers = 78
+width = 6144
+mixer_units = 64
+dense_units = 1
+experts = 256
+top_k = 8
+vocab_units = 154880
+join_bytes_per_row = 12288
+seam_bytes_per_row = 12288
+join = "reduce"
+expert_join = "reduce"
+reduce_reference_world = 2
+drafter = true
