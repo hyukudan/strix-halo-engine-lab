@@ -16051,7 +16051,7 @@ inline int run_main(int argc, char **argv, Ep2Factory ep2_factory = {}) {
 inline int run_main(int argc, char **argv) {
 #endif
     std::vector<std::string> shard_paths;
-    std::string model_dir, mtp_path, prompt_ids_str = "1", prompt_ids_file, distinct_prompt_files;
+    std::string model_dir, mtp_path, prompt_ids_str = "1", prompt_ids_file, distinct_prompt_files, slots_out_prefix;
     std::string vision_path, stream_out_path, rot_lut_dir;
     std::vector<std::string> image_paths;
     bool prompt_ids_set = false, stream_tokens = false, serve_stdin = false;
@@ -16094,6 +16094,7 @@ inline int run_main(int argc, char **argv) {
         else if (a == "--prompt-ids") { prompt_ids_str = next(); prompt_ids_set = true; }
         else if (a == "--prompt-ids-file") { prompt_ids_file = next(); prompt_ids_set = true; }
         else if (a == "--distinct-prompt-files") { distinct_prompt_files = next(); distinct_prompts = true; }
+        else if (a == "--slots-out-prefix") slots_out_prefix = next();
         else if (a == "--prompt-fill") prompt_fill = unsigned(std::stoul(next()));
         else if (a == "--max-tokens" || a == "--tokens") max_tokens = unsigned(std::stoul(next()));
         else if (a == "--ctx") ctx = unsigned(std::stoul(next()));
@@ -17323,6 +17324,7 @@ inline int run_main(int argc, char **argv) {
     size_t mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0;
     size_t multislot_total_gen = 0;
     bool multislot_parity_ok = true;
+    std::vector<std::vector<unsigned>> all_slot_gen;
     NanoRunner::ExpertStatsSummary expert_stats_summary{};
     unsigned expert_stats_step = 0U;
     unsigned expert_stats_rows = 0U;
@@ -17475,6 +17477,7 @@ inline int run_main(int argc, char **argv) {
             }
         }
         generated = slot_gen[0];
+        all_slot_gen = slot_gen;
         multislot_total_gen = 0;
         for (unsigned c = 0; c < concurrency; ++c) {
             if (slot_gen[c].size() > 1) multislot_total_gen += slot_gen[c].size() - 1;
@@ -17543,6 +17546,7 @@ inline int run_main(int argc, char **argv) {
             }
         }
         generated = slot_gen[0];
+        all_slot_gen = slot_gen;
         multislot_total_gen = size_t(concurrency) * (generated.size() > 0 ? generated.size() - 1 : 0);
         if (!distinct_prompts) {
             for (unsigned c = 1; c < concurrency; ++c) {
@@ -17768,6 +17772,15 @@ inline int run_main(int argc, char **argv) {
                   << " accepted=" << mtp_accepted << " ("
                   << (100.0 * double(mtp_accepted) / std::max<size_t>(1, mtp_drafted))
                   << "%) avg_tok/round=" << (double(mtp_accepted + mtp_rounds) / double(mtp_rounds)) << "\n";
+    if (!slots_out_prefix.empty() && !all_slot_gen.empty() && !set.vocab_tokens.empty()) {
+        for (size_t c = 0; c < all_slot_gen.size(); ++c) {
+            std::ofstream sf(slots_out_prefix + "_slot" + std::to_string(c) + ".txt", std::ios::binary | std::ios::trunc);
+            for (unsigned id : all_slot_gen[c]) {
+                if (id == set.cfg.eos_id) break;
+                if (id < set.vocab_tokens.size()) sf << set.vocab_tokens[id];
+            }
+        }
+    }
     std::cout << "Token IDs:";
     for (unsigned id : generated) std::cout << " " << id;
     std::cout << "\n";
