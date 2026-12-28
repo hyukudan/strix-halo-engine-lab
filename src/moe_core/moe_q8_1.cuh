@@ -603,9 +603,9 @@ inline void launch_moe_b17_down_dedup128_q8_1(
 // ---------------------------------------------------------------------------
 // Portable HIP (gfx1151 wave32) / CUDA (warp32) dedup256 Q8_1 sudot4 kernels
 // ---------------------------------------------------------------------------
-// 256-bit active-slot mask per unique expert (d_uniq_mask[u * 4 + 0..3]),
-// supporting T <= 16 (up to 256 routed slots) or chunked 16-token slices for
-// larger batches (C=32/64) with zero dropped tokens for arbitrary mask popcount.
+// The legacy dedup256 name covers 4, 6 or 10 uint64_t words per expert.
+// Choose the same MASK_WORDS for allocation, dedup and both projections.
+// Each expert drains its entire mask in ascending slot order across tiles.
 //
 // K-tiled LDS staging (USE_LDS = true, 32 MXFP4 blocks = 1024 elements/K-tile):
 //   s_qx: (TILE_T * 64 + 4) uint4s — lo[TILE_T][32], 64B bank pad, hi[TILE_T][32]
@@ -628,13 +628,13 @@ __device__ __forceinline__ std::uint32_t ballot32(bool pred) {
 }
 
 template <int TILE_T = 16, bool USE_LDS = true>
-constexpr unsigned dedup256_q8_1_lds_bytes() {
+__host__ __device__ constexpr unsigned dedup256_q8_1_lds_bytes() {
     if constexpr (!USE_LDS) return 0U;
     return (unsigned(TILE_T) * 64U + 4U) * unsigned(sizeof(uint4)) +
            unsigned(TILE_T) * 16U * unsigned(sizeof(float));
 }
 
-constexpr int dedup256_q8_1_min_blocks(int rpb, bool use_lds) {
+__host__ __device__ constexpr int dedup256_q8_1_min_blocks(int rpb, bool use_lds) {
     if (use_lds || rpb > 8) return 1;
 #if defined(__CUDACC__)
     return 32 / rpb; // 4 blocks/SM (1024 threads/SM) for RPB=8; safe on sm_80..sm_120a
@@ -646,10 +646,11 @@ constexpr int dedup256_q8_1_min_blocks(int rpb, bool use_lds) {
 #endif
 }
 
-// On-device 256-slot active-expert deduplicator (1 wave32, 1,024 B LDS).
-// Writes d_uniq_eid[0..ucount-1] in exact first-seen slot order, 4x uint64_t
-// slot masks at d_uniq_mask[u * 4 + 0..3], and *d_uniq_count = ucount.
-// Static <<<1, 32>>> launch => 100% HIP/CUDA Graph capturable.
+// One graph-capturable block of complete wave32s (legacy <<<1, 32>>> also works).
+// The caller supplies total_slots <= 64 * MASK_WORDS and space for one
+// output row per distinct expert. Rank first occurrences by descending
+// popcount, then ascending slot, before writing the paired id and mask.
+template <int MASK_WORDS = 4>
 __global__ void moe_dedup_slots256_q8_1_kernel(
     const unsigned *__restrict__ d_ids,
     unsigned total_slots,
@@ -657,50 +658,67 @@ __global__ void moe_dedup_slots256_q8_1_kernel(
     std::uint64_t *__restrict__ d_uniq_mask,
     unsigned *__restrict__ d_uniq_count) {
     if (blockIdx.x != 0U) return;
-    __shared__ unsigned s_ids[256];
-    const unsigned n = (total_slots < 256U) ? total_slots : 256U;
-    const unsigned lane = threadIdx.x & 31U;
+    static_assert(MASK_WORDS == 4 || MASK_WORDS == 6 || MASK_WORDS == 10);
+    constexpr unsigned capacity = 64U * MASK_WORDS;
+    __shared__ unsigned ids[capacity];
+    __shared__ unsigned keys[capacity];
+    __shared__ unsigned ranks[capacity];
+    const unsigned n = total_slots < capacity ? total_slots : capacity;
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31U;
+    const unsigned wave = tid >> 5U;
+    const unsigned waves = blockDim.x >> 5U;
+    for (unsigned s = tid; s < n; s += blockDim.x) ids[s] = d_ids[s];
+    __syncthreads();
 
-#pragma unroll
-    for (unsigned c = 0U; c < 8U; ++c) {
-        const unsigned idx = lane + c * 32U;
-        s_ids[idx] = (idx < n) ? d_ids[idx] : 0xffffffffU;
+    for (unsigned s = wave; s < n; s += waves) {
+        const unsigned eid = ids[s];
+        unsigned count = 0U;
+        for (unsigned base = 0; base < n; base += 32U) {
+            const unsigned i = base + lane;
+            const unsigned bits = ballot32(i < n && ids[i] == eid);
+            if (bits && base + unsigned(__ffs(bits) - 1) < s) {
+                count = 0U;
+                break;
+            }
+            count += unsigned(__popc(bits));
+        }
+        if (lane == 0U) keys[s] = count ? count * capacity + (capacity - 1U - s) : 0U;
     }
     __syncthreads();
 
-    unsigned e_reg[8];
-    std::uint32_t done[8] = {};
-#pragma unroll
-    for (unsigned c = 0U; c < 8U; ++c) {
-        e_reg[c] = s_ids[lane + c * 32U];
+    // Rank in parallel. Zero keys are duplicates and rank after every leader.
+    for (unsigned s = tid; s < n; s += blockDim.x) {
+        const unsigned key = keys[s];
+        if (!key) continue;
+        unsigned rank = 0U;
+        unsigned unique = 0U;
+        for (unsigned i = 0; i < n; ++i) {
+            rank += keys[i] > key;
+            unique += keys[i] != 0U;
+        }
+        if (s == 0U) *d_uniq_count = unique;
+        ranks[s] = rank;
+        d_uniq_eid[rank] = ids[s];
     }
+    __syncthreads();
 
-    unsigned ucount = 0U;
-    for (unsigned s0 = 0U; s0 < n; ++s0) {
-        if ((done[s0 >> 5U] >> (s0 & 31U)) & 1U) continue;
-        const unsigned e = s_ids[s0];
-        std::uint32_t m[8];
-#pragma unroll
-        for (unsigned c = 0U; c < 8U; ++c) {
-            const unsigned idx = lane + c * 32U;
-            const bool match = (idx < n) && (e_reg[c] == e);
-            m[c] = (n > c * 32U) ? ballot32(match) : 0U;
-            done[c] |= m[c];
+    // Rebuild only leader masks with ballots, avoiding per-thread mask arrays.
+    for (unsigned s = wave; s < n; s += waves) {
+        if (!keys[s]) continue;
+        const unsigned rank = ranks[s];
+        const unsigned eid = ids[s];
+        for (unsigned w = 0; w < MASK_WORDS; ++w) {
+            const unsigned i = w * 64U + lane;
+            const std::uint64_t lo = ballot32(i < n && ids[i] == eid);
+            const std::uint64_t hi = ballot32(i + 32U < n && ids[i + 32U] == eid);
+            if (lane == 0U) d_uniq_mask[rank * MASK_WORDS + w] = lo | (hi << 32U);
         }
-        if (lane == 0U) {
-            d_uniq_eid[ucount] = e;
-            d_uniq_mask[ucount * 4U + 0U] = std::uint64_t(m[0]) | (std::uint64_t(m[1]) << 32U);
-            d_uniq_mask[ucount * 4U + 1U] = std::uint64_t(m[2]) | (std::uint64_t(m[3]) << 32U);
-            d_uniq_mask[ucount * 4U + 2U] = std::uint64_t(m[4]) | (std::uint64_t(m[5]) << 32U);
-            d_uniq_mask[ucount * 4U + 3U] = std::uint64_t(m[6]) | (std::uint64_t(m[7]) << 32U);
-        }
-        ++ucount;
     }
-    if (lane == 0U) {
-        *d_uniq_count = ucount;
-    }
+    if (tid == 0U && !n) *d_uniq_count = 0U;
 }
 
+template <int MASK_WORDS = 4>
 inline void launch_moe_dedup_slots256_q8_1(
     const unsigned *d_ids,
     unsigned total_slots,
@@ -708,11 +726,11 @@ inline void launch_moe_dedup_slots256_q8_1(
     std::uint64_t *d_uniq_mask,
     unsigned *d_uniq_count,
     stream_t stream) {
-    moe_dedup_slots256_q8_1_kernel<<<1, 32, 0, stream>>>(
+    moe_dedup_slots256_q8_1_kernel<MASK_WORDS><<<1, 256, 0, stream>>>(
         d_ids, total_slots, d_uniq_eid, d_uniq_mask, d_uniq_count);
 }
 
-template <int TILE_T, bool WITH_TOKS>
+template <int TILE_T, bool WITH_TOKS, int MASK_WORDS = 4>
 __device__ __forceinline__ int extract_dedup256_chunk(
     const std::uint64_t *__restrict__ mask_u,
     int &word,
@@ -720,16 +738,17 @@ __device__ __forceinline__ int extract_dedup256_chunk(
     unsigned top_k,
     unsigned (&slots)[TILE_T],
     unsigned (&toks)[TILE_T]) {
+    static_assert(MASK_WORDS == 4 || MASK_WORDS == 6 || MASK_WORDS == 10);
     int ns = 0;
 #pragma unroll
     for (int i = 0; i < TILE_T; ++i) {
-        while (cur_mask == 0ULL && word < 4) {
+        while (cur_mask == 0ULL && word < MASK_WORDS) {
             ++word;
-            if (word < 4) {
+            if (word < MASK_WORDS) {
                 cur_mask = mask_u[unsigned(word)];
             }
         }
-        if (word >= 4) break;
+        if (word >= MASK_WORDS) break;
         const int bit = __ffsll(static_cast<long long>(cur_mask)) - 1;
         const unsigned s = unsigned((word << 6) + bit);
         slots[i] = s;
@@ -850,7 +869,7 @@ __device__ __forceinline__ void accum_q8_1_e2m1_block_ldg(
     }
 }
 
-template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true>
+template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4>
 __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) void moe_mxfp4_soa_up_dedup256_q8_1_kernel(
     const std::uint8_t *__restrict__ up_exps,
     const unsigned *__restrict__ d_uniq_eid,
@@ -885,7 +904,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
         if (!row_valid) return;
         for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
             const unsigned eid = d_uniq_eid[u];
-            const std::uint64_t *mask_u = d_uniq_mask + size_t(u) * 4U;
+            const std::uint64_t *mask_u = d_uniq_mask + size_t(u) * MASK_WORDS;
             const size_t row_blk = size_t(eid) * exp_blocks + size_t(r) * nblocks;
             const uint4 *codes = reinterpret_cast<const uint4 *>(up_exps) + row_blk;
             const std::uint8_t *scales = scales_base + row_blk;
@@ -895,7 +914,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
             while (true) {
                 unsigned slots[TILE_T];
                 unsigned toks[TILE_T];
-                const int ns = extract_dedup256_chunk<TILE_T, true>(
+                const int ns = extract_dedup256_chunk<TILE_T, true, MASK_WORDS>(
                     mask_u, word, cur_mask, top_k, slots, toks);
                 if (ns == 0) break;
 
@@ -921,7 +940,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
                         d_act_orig[size_t(slots[t]) * inter + r] = apply_sq_clamp_q8_1(v, clamp);
                     }
                 }
-                if (word >= 4 || (word == 3 && cur_mask == 0ULL)) break;
+                if (word >= MASK_WORDS || (word == MASK_WORDS - 1 && cur_mask == 0ULL)) break;
             }
         }
     } else {
@@ -931,7 +950,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
 
         for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
             const unsigned eid = d_uniq_eid[u];
-            const std::uint64_t *mask_u = d_uniq_mask + size_t(u) * 4U;
+            const std::uint64_t *mask_u = d_uniq_mask + size_t(u) * MASK_WORDS;
             const size_t row_blk = size_t(eid) * exp_blocks + size_t(r) * nblocks;
             const uint4 *codes = reinterpret_cast<const uint4 *>(up_exps) + row_blk;
             const std::uint8_t *scales = scales_base + row_blk;
@@ -941,7 +960,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
             while (true) {
                 unsigned slots[TILE_T];
                 unsigned toks[TILE_T];
-                const int ns = extract_dedup256_chunk<TILE_T, true>(
+                const int ns = extract_dedup256_chunk<TILE_T, true, MASK_WORDS>(
                     mask_u, word, cur_mask, top_k, slots, toks);
                 if (ns == 0) break;
 
@@ -978,13 +997,13 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
                         }
                     }
                 }
-                if (word >= 4 || (word == 3 && cur_mask == 0ULL)) break;
+                if (word >= MASK_WORDS || (word == MASK_WORDS - 1 && cur_mask == 0ULL)) break;
             }
         }
     }
 }
 
-template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true>
+template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4>
 __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) void moe_mxfp4_soa_down_dedup256_q8_1_kernel(
     const std::uint8_t *__restrict__ dn_exps,
     const unsigned *__restrict__ d_uniq_eid,
@@ -1017,7 +1036,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
         if (!row_valid) return;
         for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
             const unsigned eid = d_uniq_eid[u];
-            const std::uint64_t *mask_u = d_uniq_mask + size_t(u) * 4U;
+            const std::uint64_t *mask_u = d_uniq_mask + size_t(u) * MASK_WORDS;
             const size_t row_blk = size_t(eid) * exp_blocks + size_t(r) * nblocks;
             const uint4 *codes = reinterpret_cast<const uint4 *>(dn_exps) + row_blk;
             const std::uint8_t *scales = scales_base + row_blk;
@@ -1027,7 +1046,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
             while (true) {
                 unsigned slots[TILE_T];
                 unsigned unused_toks[TILE_T];
-                const int ns = extract_dedup256_chunk<TILE_T, false>(
+                const int ns = extract_dedup256_chunk<TILE_T, false, MASK_WORDS>(
                     mask_u, word, cur_mask, 1U, slots, unused_toks);
                 if (ns == 0) break;
 
@@ -1053,7 +1072,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
                         d_slots_orig[size_t(slots[t]) * latent + r] = v;
                     }
                 }
-                if (word >= 4 || (word == 3 && cur_mask == 0ULL)) break;
+                if (word >= MASK_WORDS || (word == MASK_WORDS - 1 && cur_mask == 0ULL)) break;
             }
         }
     } else {
@@ -1063,7 +1082,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
 
         for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
             const unsigned eid = d_uniq_eid[u];
-            const std::uint64_t *mask_u = d_uniq_mask + size_t(u) * 4U;
+            const std::uint64_t *mask_u = d_uniq_mask + size_t(u) * MASK_WORDS;
             const size_t row_blk = size_t(eid) * exp_blocks + size_t(r) * nblocks;
             const uint4 *codes = reinterpret_cast<const uint4 *>(dn_exps) + row_blk;
             const std::uint8_t *scales = scales_base + row_blk;
@@ -1073,7 +1092,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
             while (true) {
                 unsigned slots[TILE_T];
                 unsigned unused_toks[TILE_T];
-                const int ns = extract_dedup256_chunk<TILE_T, false>(
+                const int ns = extract_dedup256_chunk<TILE_T, false, MASK_WORDS>(
                     mask_u, word, cur_mask, 1U, slots, unused_toks);
                 if (ns == 0) break;
 
@@ -1110,13 +1129,13 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
                         }
                     }
                 }
-                if (word >= 4 || (word == 3 && cur_mask == 0ULL)) break;
+                if (word >= MASK_WORDS || (word == MASK_WORDS - 1 && cur_mask == 0ULL)) break;
             }
         }
     }
 }
 
-template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true>
+template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4>
 __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) void moe_b17_up_dedup256_q8_1_kernel(
     const std::uint8_t *__restrict__ up_exps,
     const unsigned *__restrict__ d_uniq_eid,
@@ -1149,7 +1168,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
         if (!row_valid) return;
         for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
             const unsigned eid = d_uniq_eid[u];
-            const std::uint64_t *mask_u = d_uniq_mask + size_t(u) * 4U;
+            const std::uint64_t *mask_u = d_uniq_mask + size_t(u) * MASK_WORDS;
             const size_t row_idx = size_t(eid) * inter + r;
             const bool row_safe = (experts > 0U)
                 ? ((row_idx + 1U) < size_t(experts) * inter)
@@ -1161,7 +1180,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
             while (true) {
                 unsigned slots[TILE_T];
                 unsigned toks[TILE_T];
-                const int ns = extract_dedup256_chunk<TILE_T, true>(
+                const int ns = extract_dedup256_chunk<TILE_T, true, MASK_WORDS>(
                     mask_u, word, cur_mask, top_k, slots, toks);
                 if (ns == 0) break;
 
@@ -1190,7 +1209,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
                         d_act_orig[size_t(slots[t]) * inter + r] = apply_sq_clamp_q8_1(v, clamp);
                     }
                 }
-                if (word >= 4 || (word == 3 && cur_mask == 0ULL)) break;
+                if (word >= MASK_WORDS || (word == MASK_WORDS - 1 && cur_mask == 0ULL)) break;
             }
         }
     } else {
@@ -1200,7 +1219,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
 
         for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
             const unsigned eid = d_uniq_eid[u];
-            const std::uint64_t *mask_u = d_uniq_mask + size_t(u) * 4U;
+            const std::uint64_t *mask_u = d_uniq_mask + size_t(u) * MASK_WORDS;
             const size_t row_idx = size_t(eid) * inter + r;
             const bool row_safe = (experts > 0U)
                 ? ((row_idx + 1U) < size_t(experts) * inter)
@@ -1212,7 +1231,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
             while (true) {
                 unsigned slots[TILE_T];
                 unsigned toks[TILE_T];
-                const int ns = extract_dedup256_chunk<TILE_T, true>(
+                const int ns = extract_dedup256_chunk<TILE_T, true, MASK_WORDS>(
                     mask_u, word, cur_mask, top_k, slots, toks);
                 if (ns == 0) break;
 
@@ -1252,13 +1271,13 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
                         }
                     }
                 }
-                if (word >= 4 || (word == 3 && cur_mask == 0ULL)) break;
+                if (word >= MASK_WORDS || (word == MASK_WORDS - 1 && cur_mask == 0ULL)) break;
             }
         }
     }
 }
 
-template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true>
+template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4>
 __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) void moe_b17_down_dedup256_q8_1_kernel(
     const std::uint8_t *__restrict__ dn_exps,
     const unsigned *__restrict__ d_uniq_eid,
@@ -1289,7 +1308,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
         if (!row_valid) return;
         for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
             const unsigned eid = d_uniq_eid[u];
-            const std::uint64_t *mask_u = d_uniq_mask + size_t(u) * 4U;
+            const std::uint64_t *mask_u = d_uniq_mask + size_t(u) * MASK_WORDS;
             const size_t row_idx = size_t(eid) * latent + r;
             const bool row_safe = (experts > 0U)
                 ? ((row_idx + 1U) < size_t(experts) * latent)
@@ -1301,7 +1320,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
             while (true) {
                 unsigned slots[TILE_T];
                 unsigned unused_toks[TILE_T];
-                const int ns = extract_dedup256_chunk<TILE_T, false>(
+                const int ns = extract_dedup256_chunk<TILE_T, false, MASK_WORDS>(
                     mask_u, word, cur_mask, 1U, slots, unused_toks);
                 if (ns == 0) break;
 
@@ -1330,7 +1349,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
                         d_slots_orig[size_t(slots[t]) * latent + r] = v;
                     }
                 }
-                if (word >= 4 || (word == 3 && cur_mask == 0ULL)) break;
+                if (word >= MASK_WORDS || (word == MASK_WORDS - 1 && cur_mask == 0ULL)) break;
             }
         }
     } else {
@@ -1340,7 +1359,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
 
         for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
             const unsigned eid = d_uniq_eid[u];
-            const std::uint64_t *mask_u = d_uniq_mask + size_t(u) * 4U;
+            const std::uint64_t *mask_u = d_uniq_mask + size_t(u) * MASK_WORDS;
             const size_t row_idx = size_t(eid) * latent + r;
             const bool row_safe = (experts > 0U)
                 ? ((row_idx + 1U) < size_t(experts) * latent)
@@ -1352,7 +1371,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
             while (true) {
                 unsigned slots[TILE_T];
                 unsigned unused_toks[TILE_T];
-                const int ns = extract_dedup256_chunk<TILE_T, false>(
+                const int ns = extract_dedup256_chunk<TILE_T, false, MASK_WORDS>(
                     mask_u, word, cur_mask, 1U, slots, unused_toks);
                 if (ns == 0) break;
 
@@ -1392,13 +1411,13 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
                         }
                     }
                 }
-                if (word >= 4 || (word == 3 && cur_mask == 0ULL)) break;
+                if (word >= MASK_WORDS || (word == MASK_WORDS - 1 && cur_mask == 0ULL)) break;
             }
         }
     }
 }
 
-template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true>
+template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4>
 inline void launch_moe_mxfp4_soa_up_dedup256_q8_1(
     const std::uint8_t *up_exps,
     const unsigned *d_uniq_eid,
@@ -1415,12 +1434,12 @@ inline void launch_moe_mxfp4_soa_up_dedup256_q8_1(
     unsigned dedup_grid_y,
     stream_t stream) {
     if (dedup_grid_y == 0U) return;
-    moe_mxfp4_soa_up_dedup256_q8_1_kernel<RPB, TILE_T, USE_LDS><<<dim3((inter + unsigned(RPB) - 1U) / unsigned(RPB), dedup_grid_y), unsigned(RPB) * 32U, 0, stream>>>(
+    moe_mxfp4_soa_up_dedup256_q8_1_kernel<RPB, TILE_T, USE_LDS, MASK_WORDS><<<dim3((inter + unsigned(RPB) - 1U) / unsigned(RPB), dedup_grid_y), unsigned(RPB) * 32U, 0, stream>>>(
         up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
         experts, latent, inter, top_k, clamp);
 }
 
-template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true>
+template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4>
 inline void launch_moe_mxfp4_soa_down_dedup256_q8_1(
     const std::uint8_t *dn_exps,
     const unsigned *d_uniq_eid,
@@ -1435,12 +1454,12 @@ inline void launch_moe_mxfp4_soa_down_dedup256_q8_1(
     unsigned dedup_grid_y,
     stream_t stream) {
     if (dedup_grid_y == 0U) return;
-    moe_mxfp4_soa_down_dedup256_q8_1_kernel<RPB, TILE_T, USE_LDS><<<dim3((latent + unsigned(RPB) - 1U) / unsigned(RPB), dedup_grid_y), unsigned(RPB) * 32U, 0, stream>>>(
+    moe_mxfp4_soa_down_dedup256_q8_1_kernel<RPB, TILE_T, USE_LDS, MASK_WORDS><<<dim3((latent + unsigned(RPB) - 1U) / unsigned(RPB), dedup_grid_y), unsigned(RPB) * 32U, 0, stream>>>(
         dn_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qact_orig, sact_orig, d_slots_orig,
         experts, inter, latent);
 }
 
-template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true>
+template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4>
 inline void launch_moe_b17_up_dedup256_q8_1(
     const std::uint8_t *up_exps,
     const unsigned *d_uniq_eid,
@@ -1457,12 +1476,12 @@ inline void launch_moe_b17_up_dedup256_q8_1(
     stream_t stream,
     unsigned experts = 0U) {
     if (dedup_grid_y == 0U) return;
-    moe_b17_up_dedup256_q8_1_kernel<RPB, TILE_T, USE_LDS><<<dim3((inter + unsigned(RPB) - 1U) / unsigned(RPB), dedup_grid_y), unsigned(RPB) * 32U, 0, stream>>>(
+    moe_b17_up_dedup256_q8_1_kernel<RPB, TILE_T, USE_LDS, MASK_WORDS><<<dim3((inter + unsigned(RPB) - 1U) / unsigned(RPB), dedup_grid_y), unsigned(RPB) * 32U, 0, stream>>>(
         up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
         latent, inter, top_k, clamp, experts);
 }
 
-template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true>
+template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4>
 inline void launch_moe_b17_down_dedup256_q8_1(
     const std::uint8_t *dn_exps,
     const unsigned *d_uniq_eid,
@@ -1477,13 +1496,13 @@ inline void launch_moe_b17_down_dedup256_q8_1(
     stream_t stream,
     unsigned experts = 0U) {
     if (dedup_grid_y == 0U) return;
-    moe_b17_down_dedup256_q8_1_kernel<RPB, TILE_T, USE_LDS><<<dim3((latent + unsigned(RPB) - 1U) / unsigned(RPB), dedup_grid_y), unsigned(RPB) * 32U, 0, stream>>>(
+    moe_b17_down_dedup256_q8_1_kernel<RPB, TILE_T, USE_LDS, MASK_WORDS><<<dim3((latent + unsigned(RPB) - 1U) / unsigned(RPB), dedup_grid_y), unsigned(RPB) * 32U, 0, stream>>>(
         dn_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qact_orig, sact_orig, d_slots_orig,
         inter, latent, experts);
 }
 
 // Convenience gfx1151 zero-activation-LDS (RPB=8, TILE_T=8, 0 B LDS, 0 barriers) wrappers.
-template <int RPB = 8, int TILE_T = 8>
+template <int RPB = 8, int TILE_T = 8, int MASK_WORDS = 4>
 inline void launch_moe_mxfp4_soa_up_dedup256_q8_1_nolocal(
     const std::uint8_t *up_exps,
     const unsigned *d_uniq_eid,
@@ -1499,12 +1518,12 @@ inline void launch_moe_mxfp4_soa_up_dedup256_q8_1_nolocal(
     float clamp,
     unsigned dedup_grid_y,
     stream_t stream) {
-    launch_moe_mxfp4_soa_up_dedup256_q8_1<RPB, TILE_T, false>(
+    launch_moe_mxfp4_soa_up_dedup256_q8_1<RPB, TILE_T, false, MASK_WORDS>(
         up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
         experts, latent, inter, top_k, clamp, dedup_grid_y, stream);
 }
 
-template <int RPB = 8, int TILE_T = 8>
+template <int RPB = 8, int TILE_T = 8, int MASK_WORDS = 4>
 inline void launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal(
     const std::uint8_t *dn_exps,
     const unsigned *d_uniq_eid,
@@ -1518,12 +1537,12 @@ inline void launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal(
     unsigned latent,
     unsigned dedup_grid_y,
     stream_t stream) {
-    launch_moe_mxfp4_soa_down_dedup256_q8_1<RPB, TILE_T, false>(
+    launch_moe_mxfp4_soa_down_dedup256_q8_1<RPB, TILE_T, false, MASK_WORDS>(
         dn_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qact_orig, sact_orig, d_slots_orig,
         experts, inter, latent, dedup_grid_y, stream);
 }
 
-template <int RPB = 8, int TILE_T = 8>
+template <int RPB = 8, int TILE_T = 8, int MASK_WORDS = 4>
 inline void launch_moe_b17_up_dedup256_q8_1_nolocal(
     const std::uint8_t *up_exps,
     const unsigned *d_uniq_eid,
@@ -1539,12 +1558,12 @@ inline void launch_moe_b17_up_dedup256_q8_1_nolocal(
     unsigned dedup_grid_y,
     stream_t stream,
     unsigned experts = 0U) {
-    launch_moe_b17_up_dedup256_q8_1<RPB, TILE_T, false>(
+    launch_moe_b17_up_dedup256_q8_1<RPB, TILE_T, false, MASK_WORDS>(
         up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
         latent, inter, top_k, clamp, dedup_grid_y, stream, experts);
 }
 
-template <int RPB = 8, int TILE_T = 8>
+template <int RPB = 8, int TILE_T = 8, int MASK_WORDS = 4>
 inline void launch_moe_b17_down_dedup256_q8_1_nolocal(
     const std::uint8_t *dn_exps,
     const unsigned *d_uniq_eid,
@@ -1558,7 +1577,7 @@ inline void launch_moe_b17_down_dedup256_q8_1_nolocal(
     unsigned dedup_grid_y,
     stream_t stream,
     unsigned experts = 0U) {
-    launch_moe_b17_down_dedup256_q8_1<RPB, TILE_T, false>(
+    launch_moe_b17_down_dedup256_q8_1<RPB, TILE_T, false, MASK_WORDS>(
         dn_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qact_orig, sact_orig, d_slots_orig,
         inter, latent, dedup_grid_y, stream, experts);
 }
