@@ -10307,8 +10307,8 @@ struct NanoRunner {
         static constexpr unsigned kCapacity = core::screened_head_plan::kCapacity;
         std::unique_ptr<gpu::Buffer<std::uint8_t>> data, scratch;
         std::unique_ptr<gpu::Buffer<float>> residual, amplitude;
-        std::unique_ptr<gpu::Buffer<float>> sh4_upper;
-        std::unique_ptr<gpu::Buffer<unsigned>> sh4_ids;
+        std::unique_ptr<gpu::Buffer<float>> sh4_upper, sh4_value;
+        std::unique_ptr<gpu::Buffer<unsigned>> sh4_ids, sh4_fallback;
         std::unique_ptr<gpu::Buffer<strix::hip::core::screen_head_4bit::State>> sh4_state;
         strix::hip::core::screen_head_4bit::PlaneView sh4_view{};
         strix::hip::core::screen_head_4bit::Bound sh4_bound{};
@@ -10353,7 +10353,9 @@ struct NanoRunner {
                 amplitude = std::make_unique<gpu::Buffer<float>>(plane.amplitude.size());
                 amplitude->put(plane.amplitude);
                 sh4_upper = std::make_unique<gpu::Buffer<float>>(std::size_t(rows));
+                sh4_value = std::make_unique<gpu::Buffer<float>>(1U);
                 sh4_ids = std::make_unique<gpu::Buffer<unsigned>>(std::size_t(kCapacity));
+                sh4_fallback = std::make_unique<gpu::Buffer<unsigned>>(1U);
                 sh4_state = std::make_unique<gpu::Buffer<sh4::State>>(1U);
                 sh4_view = plane.view(data->p, residual->p, amplitude->p);
                 sh4_bound = sh4::make_bound(width);
@@ -10436,8 +10438,8 @@ struct NanoRunner {
                 if (err != hipSuccess) return err;
                 return sh4::enqueue_screen_4bit_pass2_argmax(
                     sh4_state->p, sh4_ids->p, head.rows, head.width,
-                    head.q8_data, head.q8_row_bytes, head.bf16_data, x,
-                    &reply->token_id, &reply->value, &reply->bad, &reply->used_fallback, s);
+                    head.q8_data, head.q8_row_bytes, head.weights, x,
+                    &reply->token, sh4_value->p, &reply->status, sh4_fallback->p, s);
             }
             return core::hip_screened_head::enqueue_screened_greedy(
                 view, bound, head, x, scratch->p, kCapacity, reply, s);

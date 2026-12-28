@@ -56,7 +56,7 @@ inline constexpr float kOverflowGuard = 1.0e37F;
 
 // Portable bit casts (safe in C++17/C++20 host and HIP device code).
 STRIX_SH4_HD std::uint32_t f2u(float x) noexcept {
-#if defined(__HIPCC__)
+#if defined(__HIP_DEVICE_COMPILE__)
     return __float_as_uint(x);
 #else
     std::uint32_t u = 0;
@@ -66,7 +66,7 @@ STRIX_SH4_HD std::uint32_t f2u(float x) noexcept {
 }
 
 STRIX_SH4_HD float u2f(std::uint32_t u) noexcept {
-#if defined(__HIPCC__)
+#if defined(__HIP_DEVICE_COMPILE__)
     return __uint_as_float(u);
 #else
     float x = 0.0F;
