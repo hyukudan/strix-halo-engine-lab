@@ -9103,6 +9103,86 @@ __global__ void argmax_iu4_g64_soa_batch_partial_kernel(const std::uint8_t *__re
         part_id[size_t(m) * gridDim.x + blockIdx.x] = bi;
     }
 }
+
+template <int RPB = 8, int BM = 8>
+__global__ void argmax_iu4_g64_soa_batch_q8_1_partial_kernel(const std::uint8_t *__restrict__ W,
+                                                             const std::int8_t *__restrict__ QX,
+                                                             const float *__restrict__ SX,
+                                                             float *__restrict__ part_val,
+                                                             unsigned *__restrict__ part_id,
+                                                             unsigned *__restrict__ bad_flag,
+                                                             unsigned k, unsigned vocab) {
+    __shared__ float s_val[BM][RPB];
+    __shared__ unsigned s_id[RPB];
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
+    float v[BM];
+#pragma unroll
+    for (int m = 0; m < BM; ++m) v[m] = -sf::u2f(0x7f800000U);
+    if (r < vocab) {
+        const unsigned n_groups = k >> 6;
+        const unsigned n32 = k >> 5;
+        const size_t packed_total = size_t(vocab) * (k >> 1U);
+        const uint4 *w4 = reinterpret_cast<const uint4 *>(W + size_t(r) * (k >> 1U));
+        const std::uint16_t *sc = reinterpret_cast<const std::uint16_t *>(W + packed_total) + size_t(r) * n_groups;
+        float sum[BM]{};
+        for (unsigned jj = lane; jj < n32; jj += 32U) {
+            const uint4 wv = strix::core::act_q8_1::load_nt_u4(w4 + jj);
+            const unsigned grp = jj >> 1U;
+            const float d_w = strix::core::act_q8_1::f16_bits_to_f32(__ldg(sc + grp));
+
+            const std::int32_t wq0 = strix::core::act_q8_1::unpack_i4x4_to_i8x4(wv.x);
+            const std::int32_t wq1 = strix::core::act_q8_1::unpack_i4x4_to_i8x4(wv.x >> 16);
+            const std::int32_t wq2 = strix::core::act_q8_1::unpack_i4x4_to_i8x4(wv.y);
+            const std::int32_t wq3 = strix::core::act_q8_1::unpack_i4x4_to_i8x4(wv.y >> 16);
+            const std::int32_t wq4 = strix::core::act_q8_1::unpack_i4x4_to_i8x4(wv.z);
+            const std::int32_t wq5 = strix::core::act_q8_1::unpack_i4x4_to_i8x4(wv.z >> 16);
+            const std::int32_t wq6 = strix::core::act_q8_1::unpack_i4x4_to_i8x4(wv.w);
+            const std::int32_t wq7 = strix::core::act_q8_1::unpack_i4x4_to_i8x4(wv.w >> 16);
+
+            const unsigned x4_off = jj << 1U;
+#pragma unroll
+            for (int m = 0; m < BM; ++m) {
+                const uint4 *x4 = reinterpret_cast<const uint4 *>(QX + size_t(m) * k);
+                const uint4 x0 = __ldg(x4 + x4_off);
+                const uint4 x1 = __ldg(x4 + x4_off + 1U);
+                std::int32_t acc = 0;
+                acc = strix::core::act_q8_1::dot4_i8(wq0, static_cast<std::int32_t>(x0.x), acc);
+                acc = strix::core::act_q8_1::dot4_i8(wq1, static_cast<std::int32_t>(x0.y), acc);
+                acc = strix::core::act_q8_1::dot4_i8(wq2, static_cast<std::int32_t>(x0.z), acc);
+                acc = strix::core::act_q8_1::dot4_i8(wq3, static_cast<std::int32_t>(x0.w), acc);
+                acc = strix::core::act_q8_1::dot4_i8(wq4, static_cast<std::int32_t>(x1.x), acc);
+                acc = strix::core::act_q8_1::dot4_i8(wq5, static_cast<std::int32_t>(x1.y), acc);
+                acc = strix::core::act_q8_1::dot4_i8(wq6, static_cast<std::int32_t>(x1.z), acc);
+                acc = strix::core::act_q8_1::dot4_i8(wq7, static_cast<std::int32_t>(x1.w), acc);
+                const float d_x = __ldg(SX + size_t(m) * n_groups + grp);
+                sum[m] = fmaf(d_w * d_x, static_cast<float>(acc), sum[m]);
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            v[m] = warp_sum32(sum[m]);
+            if (lane == 0 && !isfinite(v[m])) atomicExch(bad_flag, 1U);
+        }
+    }
+    if (lane == 0) {
+        s_id[wid] = r;
+#pragma unroll
+        for (int m = 0; m < BM; ++m) s_val[m][wid] = v[m];
+    }
+    __syncthreads();
+    if (threadIdx.x < unsigned(BM)) {
+        const unsigned m = threadIdx.x;
+        float bv = -sf::u2f(0x7f800000U);
+        unsigned bi = 0;
+        for (int i = 0; i < RPB; ++i)
+            if (s_id[i] < vocab && (s_val[m][i] > bv || (s_val[m][i] == bv && s_id[i] < bi))) {
+                bv = s_val[m][i];
+                bi = s_id[i];
+            }
+        part_val[size_t(m) * gridDim.x + blockIdx.x] = bv;
+        part_id[size_t(m) * gridDim.x + blockIdx.x] = bi;
+    }
+}
 #endif
 
 __global__ void argmax_batch_final_kernel(const float *__restrict__ part_val,
@@ -14374,8 +14454,29 @@ struct NanoRunner {
             float *pvo = d_batch_part_val.p + size_t(off) * gb;
             unsigned *pio = d_batch_part_id.p + size_t(off) * gb;
             if (rem >= 8U) {
-                argmax_iu4_g64_soa_batch_partial_kernel<8, 8><<<gb, 256, 0, stream>>>(
-                    w_iu4, ho, pvo, pio, bad_flag.p, cfg.hidden, vn);
+                static const bool use_t8_q8_1 = []() {
+                    const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_T8_Q8_1");
+                    return v != nullptr && v[0] == '1';
+                }();
+                if (use_t8_q8_1 && (cfg.hidden & 63U) == 0U) {
+                    const unsigned n_groups = cfg.hidden >> 6;
+                    const size_t q_bytes = size_t(8U) * cfg.hidden;
+                    const size_t s_elems = size_t(8U) * n_groups;
+                    const size_t need_bytes = q_bytes + s_elems * sizeof(float);
+                    if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need_bytes) {
+                        pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>((need_bytes + 1U) / 2U);
+                    }
+                    auto *q_buf = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
+                    auto *s_buf = reinterpret_cast<float *>(q_buf + q_bytes);
+                    const unsigned total_groups = 8U * n_groups;
+                    strix::core::act_q8_1::quantize_f32_to_q8_1_g64_kernel<<<(total_groups + 3U) / 4U, 128, 0, stream>>>(
+                        ho, q_buf, s_buf, 8U, cfg.hidden);
+                    argmax_iu4_g64_soa_batch_q8_1_partial_kernel<8, 8><<<gb, 256, 0, stream>>>(
+                        w_iu4, q_buf, s_buf, pvo, pio, bad_flag.p, cfg.hidden, vn);
+                } else {
+                    argmax_iu4_g64_soa_batch_partial_kernel<8, 8><<<gb, 256, 0, stream>>>(
+                        w_iu4, ho, pvo, pio, bad_flag.p, cfg.hidden, vn);
+                }
                 off += 8U;
             } else if (rem >= 6U) {
                 argmax_iu4_g64_soa_batch_partial_kernel<8, 6><<<gb, 256, 0, stream>>>(
