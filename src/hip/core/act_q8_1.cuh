@@ -168,11 +168,14 @@ __global__ void matmat_iu4_g64_soa_q8_1_t8_kernel(
 inline void dispatch_matmat_iu4_g64_soa_q8_1_t8(
     const std::uint8_t *W, const float *X, float *Y,
     std::int8_t *q_buf, float *s_buf,
-    unsigned k, unsigned rows, float clamp, hipStream_t stream) {
-    const unsigned n_groups = k >> 6;
-    const unsigned total_groups = 8U * n_groups;
-    quantize_f32_to_q8_1_g64_kernel<<<(total_groups + 3U) / 4U, 128, 0, stream>>>(
-        X, q_buf, s_buf, 8U, k);
+    unsigned k, unsigned rows, float clamp, hipStream_t stream,
+    bool skip_quant = false) {
+    if (!skip_quant) {
+        const unsigned n_groups = k >> 6;
+        const unsigned total_groups = 8U * n_groups;
+        quantize_f32_to_q8_1_g64_kernel<<<(total_groups + 3U) / 4U, 128, 0, stream>>>(
+            X, q_buf, s_buf, 8U, k);
+    }
     matmat_iu4_g64_soa_q8_1_t8_kernel<4><<<(rows + 3U) / 4U, 128, 0, stream>>>(
         W, q_buf, s_buf, Y, k, rows, clamp);
 }

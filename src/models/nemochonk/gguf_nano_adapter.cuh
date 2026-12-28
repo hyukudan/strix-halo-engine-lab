@@ -11333,7 +11333,8 @@ struct NanoRunner {
 
     void launch_matmat_from(const ResidentStore &st, const std::string &name, const float *X, float *Y,
                             unsigned T, unsigned k, unsigned rows, float clamp = -1.f,
-                            bool reuse_x_bf16 = false, bool reuse_x_a4 = false) {
+                            bool reuse_x_bf16 = false, bool reuse_x_a4 = false,
+                            bool reuse_x_q8 = false) {
         GgmlType type{};
         const void *w = st.mat_ptr(name, type);
 #ifdef __HIPCC__
@@ -11528,7 +11529,8 @@ struct NanoRunner {
                 auto *q_buf = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
                 auto *s_buf = reinterpret_cast<float *>(q_buf + q_bytes);
                 strix::core::act_q8_1::dispatch_matmat_iu4_g64_soa_q8_1_t8(
-                    static_cast<const std::uint8_t *>(w), X, Y, q_buf, s_buf, k, rows, clamp, stream);
+                    static_cast<const std::uint8_t *>(w), X, Y, q_buf, s_buf, k, rows, clamp, stream,
+                    reuse_x_q8);
                 return;
             }
             dispatch_matmat_iu4_g64_soa_hip(
@@ -14853,9 +14855,9 @@ struct NanoRunner {
             }
         } else {
             launch_matmat_from(ms, p + "attn_q.weight", pf.x->p, pf.attn_q->p, C, H, rq);
-            launch_matmat_from(ms, p + "attn_k.weight", pf.x->p, pf.attn_k->p, C, H, rk);
-            launch_matmat_from(ms, p + "attn_v.weight", pf.x->p, pf.attn_v->p, C, H, rv);
-            if (!skip_indexer) launch_matmat_from(ms, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, C, H, ri);
+            launch_matmat_from(ms, p + "attn_k.weight", pf.x->p, pf.attn_k->p, C, H, rk, -1.f, false, false, true);
+            launch_matmat_from(ms, p + "attn_v.weight", pf.x->p, pf.attn_v->p, C, H, rv, -1.f, false, false, true);
+            if (!skip_indexer) launch_matmat_from(ms, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, C, H, ri, -1.f, false, false, true);
         }
         if (!skip_indexer)
             layernorm_batch_kernel<<<C, 256, 0, stream>>>(
