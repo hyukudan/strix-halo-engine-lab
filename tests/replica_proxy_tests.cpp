@@ -2441,14 +2441,14 @@ void skeleton_cluster_fanout_http() {
 
         std::vector<std::uint32_t> out;
         bool done = false;
-        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        const auto done_deadline = std::chrono::steady_clock::now() + 30s;
         while (!done) {
             auto ids = parent.wait(50ms, done);
             out.insert(out.end(), ids.begin(), ids.end());
-            if (!done && std::chrono::steady_clock::now() >= deadline) {
+            if (!done && std::chrono::steady_clock::now() >= done_deadline) {
                 parent.cancel();
                 orchestrator.join();
-                require(false, "connect-refusal failover timed out waiting for completion");
+                require(false, "HTTP DP2 fan-out timed out waiting for completion");
             }
         }
         orchestrator.join();
