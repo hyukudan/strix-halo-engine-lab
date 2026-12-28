@@ -3210,6 +3210,7 @@ void run_hy4_tp2_dual_role_handoff() {
             auto ticket_a = queue0.submit(std::move(job_a));
             session0.runtime().step(false);
             session0.runtime().step(false);
+            rep.keepalive();  // The next exchange waits for rank 1's verify before we inspect its graphs.
             check(session0.runtime().live() == 1U && r0.captured_graphs.contains({2U, 0U}) &&
                       r1.captured_graphs.contains({2U, 0U}),
                   "C=1 joint decoded in world=2 epoch=0 on both ranks");
@@ -3349,6 +3350,7 @@ void run_hy4_tp2_dual_role_handoff() {
             auto ticket_c = queue0.submit(std::move(job_c));
             session0.runtime().step(false);
             session0.runtime().step(false);
+            rep.keepalive();  // Wait for rank 1's rejoined verify as above.
             check(session0.runtime().live() == 1U && r0.joint_prefill_seq == 2U && r1.joint_prefill_seq == 2U &&
                       r0.captured_graphs.contains({2U, 2U}) && r1.captured_graphs.contains({2U, 2U}) &&
                       !r0.captured_graphs.contains({2U, 0U}) && !r1.captured_graphs.contains({2U, 0U}),
