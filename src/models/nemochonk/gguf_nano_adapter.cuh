@@ -17936,6 +17936,7 @@ inline int run_main(int argc, char **argv) {
             slot_gen[c].push_back(slot_tok[c]);
         }
         const auto compact_finished_slots = [&]() {
+            const unsigned previous_c = active_c;
             for (unsigned c = active_c; c-- > 0U;) {
                 if (slot_tok[c] == set.cfg.eos_id) {
                     --active_c;
@@ -17947,6 +17948,9 @@ inline int run_main(int argc, char **argv) {
                     }
                 }
             }
+            // Width only decreases. After the synchronized readback the old
+            // graph can never be reused. Capture the next width on demand.
+            if (active_c != previous_c) runner.multislot_decode_graph.reset();
         };
         if (distinct_prompts) compact_finished_slots();
         for (unsigned step = 1; step < max_tokens && active_c > 0U; ++step) {
@@ -17965,12 +17969,19 @@ inline int run_main(int argc, char **argv) {
                 runner.forward_multislot_device(active_c, runner.d_pos_slots->p);
                 runner.argmax_batch_device(runner.pf.h_all->p, active_c);
                 runner.prof_end_decode_step();
-            } else if (use_graph && multislot_graph_ok && active_c == concurrency) {
+            } else if (use_graph && multislot_graph_ok) {
+#if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
+                // A compacted FP8 width needs its own workspace and autotuning
+                // before capture, just like the initial width at startup.
+                if (!runner.multislot_decode_graph.captured && active_c < concurrency &&
+                    dense_fmt != DenseFmt::BF16 && active_c % 16U == 0U)
+                    runner.warmup_fp8_dense(active_c);
+#endif
                 // On HIP, init_multislot() pre-allocates pf.hip_x16_tmp / pf.hip_x16_act
                 // for batch width max_m so stream capture succeeds for concurrency > 8 as well.
                 runner.multislot_decode_graph.launch(runner.stream, [&]() {
-                    runner.forward_multislot_device(concurrency, runner.d_pos_slots->p);
-                    runner.argmax_batch_device(runner.pf.h_all->p, concurrency);
+                    runner.forward_multislot_device(active_c, runner.d_pos_slots->p);
+                    runner.argmax_batch_device(runner.pf.h_all->p, active_c);
                 });
             } else {
                 runner.forward_multislot_device(active_c, runner.d_pos_slots->p);
@@ -18226,6 +18237,17 @@ inline int run_main(int argc, char **argv) {
             std::cout << " (n/a tok/s agg, n/a tok/s/slot)";
         }
         std::cout << " | slot_parity=" << (distinct_prompts ? "DISTINCT" : (multislot_parity_ok ? "EXACT" : "MISMATCH")) << "\n";
+        if (distinct_prompts && !use_mtp) {
+            std::cout << "Active slots: " << concurrency;
+            std::vector<size_t> eos_lengths;
+            for (const auto &ids : all_slot_gen) {
+                if (!ids.empty() && ids.back() == set.cfg.eos_id) eos_lengths.push_back(ids.size());
+            }
+            std::sort(eos_lengths.begin(), eos_lengths.end());
+            for (size_t i = 0; i < eos_lengths.size(); ++i)
+                std::cout << " -> " << (concurrency - i - 1) << " after token " << eos_lengths[i];
+            std::cout << "\n";
+        }
     } else if (generated.size() > 1) {
         const size_t total_gen = generated.size() - 1;
         const size_t timed_gen = (total_gen >= stats_step_gen) ? (total_gen - stats_step_gen) : 0U;
