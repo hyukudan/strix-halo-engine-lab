@@ -1538,7 +1538,7 @@ template <bool IsIU4, int RPB = 8, int BM = 1>
 __global__ void argmax_soa_batch_partial_cuda_kernel(
     const std::uint8_t *__restrict__ W, const float *__restrict__ X,
     float *__restrict__ part_val, unsigned *__restrict__ part_id,
-    unsigned *__restrict__ bad_flag, unsigned k, unsigned vocab) {
+    unsigned *__restrict__ bad_flag, unsigned k, unsigned vocab, unsigned valid_m = BM) {
     extern __shared__ __half s_xh[];
     __shared__ float s_val[BM][RPB];
     __shared__ unsigned s_id[BM][RPB];
@@ -1564,7 +1564,7 @@ __global__ void argmax_soa_batch_partial_cuda_kernel(
 #pragma unroll
         for (int m = 0; m < BM; ++m) {
             const float v = warp_sum32(sum[m]);
-            if (lane == 0U) {
+            if (lane == 0U && (BM != 8 || unsigned(m) < valid_m)) {
                 if (!isfinite(v)) atomicExch(bad_flag, 1U);
                 else if (v > bv[m] || (v == bv[m] && r < bi[m])) { bv[m] = v; bi[m] = r; }
             }
@@ -1581,6 +1581,9 @@ __global__ void argmax_soa_batch_partial_cuda_kernel(
     if (threadIdx.x == 0U) {
 #pragma unroll
         for (int m = 0; m < BM; ++m) {
+            if constexpr (BM == 8) {
+                if (unsigned(m) >= valid_m) break;
+            }
             float fv = -sf::u2f(0x7f800000U);
             unsigned fi = 0U;
             for (int w = 0; w < RPB; ++w) {
@@ -11395,6 +11398,9 @@ struct NanoRunner {
     unsigned argmax_blocks = 0;
     unsigned soa_argmax_blocks = 0;
     unsigned argmax_batch_cap = 16U;
+#ifndef __HIPCC__
+    gpu::Buffer<float> d_argmax_tail;
+#endif
     gpu::Buffer<float> d_batch_part_val, d_batch_best_val;
     gpu::Buffer<unsigned> d_token_id, d_pos, d_mtp_pos[6], d_batch_part_id, d_batch_best_id, d_draft_ids, bad_flag;
 
@@ -11404,6 +11410,9 @@ struct NanoRunner {
           argmax_blocks((c.vocab + 7U) / 8U),
           soa_argmax_blocks(std::min<unsigned>((c.vocab + 7U) / 8U, 752U)),
           argmax_batch_cap(std::max(16U, max_batch)),
+#ifndef __HIPCC__
+          d_argmax_tail(size_t(8) * c.hidden),
+#endif
           d_batch_part_val(size_t(argmax_batch_cap) * ((c.vocab + 7U) / 8U)), d_batch_best_val(argmax_batch_cap),
           d_token_id(1), d_pos(1),
           d_mtp_pos{gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1),
@@ -15500,20 +15509,34 @@ struct NanoRunner {
         auto dispatch = [&](auto iu4_tag) {
             constexpr bool IU4 = decltype(iu4_tag)::value;
             unsigned off = 0U;
-            // Each specialization reads exactly BM rows. Split tails of 5..7 into 4 + 1..3.
             auto launch = [&](auto bm_tag) {
                 constexpr int BM = decltype(bm_tag)::value;
-                if (M - off < BM) return;
                 const unsigned smem = IU4 ? iu4_h2_smem_bytes(BM, cfg.hidden) : 0U;
+                // Keep the split if a wider IU4 tile would switch from half to float inputs.
+                const unsigned min_m = BM == 8 && (!IU4 || smem != 0U) ? 5U : BM;
+                if (M - off < min_m) return;
                 if constexpr (IU4)
                     ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, BM>, smem);
                 do {
+                    const unsigned valid_m = std::min<unsigned>(BM, M - off);
+                    const float *x = h_batch + size_t(off) * cfg.hidden;
+                    if constexpr (BM == 8) {
+                        // Pad only the final 5..7 rows so all SoA dot paths can read a full tile.
+                        if (valid_m < BM) {
+                            const size_t n = size_t(valid_m) * cfg.hidden;
+                            gpu::check(cudaMemcpyAsync(d_argmax_tail.p, x, n * sizeof(float),
+                                                       cudaMemcpyDeviceToDevice, stream));
+                            gpu::check(cudaMemsetAsync(d_argmax_tail.p + n, 0,
+                                                       (BM - valid_m) * cfg.hidden * sizeof(float), stream));
+                            x = d_argmax_tail.p;
+                        }
+                    }
                     const size_t part = size_t(off) * blocks;
                     argmax_soa_batch_partial_cuda_kernel<IU4, 8, BM><<<blocks, 256, smem, stream>>>(
-                        weights, h_batch + size_t(off) * cfg.hidden, d_batch_part_val.p + part,
-                        d_batch_part_id.p + part, bad_flag.p, cfg.hidden, rows);
-                    off += BM;
-                } while (M - off >= BM);
+                        weights, x, d_batch_part_val.p + part,
+                        d_batch_part_id.p + part, bad_flag.p, cfg.hidden, rows, valid_m);
+                    off += valid_m;
+                } while (M - off >= min_m);
             };
             launch(std::integral_constant<int, 8>{});
             launch(std::integral_constant<int, 4>{});
