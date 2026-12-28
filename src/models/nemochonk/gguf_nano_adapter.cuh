@@ -15816,10 +15816,11 @@ inline int run_main(int argc, char **argv) {
         }
     }
 
-    // Auto-discover sibling MTP sidecar under exact/fast/turbo unless explicitly disabled.
-    const bool exact_mtp_ok = (profile == "exact" && concurrency * 2U <= 8U);
+    // Auto-discover sibling MTP sidecar under exact/fast/turbo for C=1 unless explicitly disabled.
+    // On real multi-user C>=2 traffic, mtp=off beats MTP K=1 on both RTX and Strix Halo.
+    const bool exact_mtp_ok = (profile == "exact" && concurrency == 1U);
     if (mtp_path.empty() && !model_dir.empty() && !no_mtp && !(mtp_draft_set && mtp_draft == 0U) &&
-        (exact_mtp_ok || profile == "fast" || profile == "turbo")) {
+        concurrency == 1U && (exact_mtp_ok || profile == "fast" || profile == "turbo")) {
         const std::string found_mtp = discover_mtp_sidecar(model_dir);
         if (!found_mtp.empty()) {
             mtp_path = found_mtp;
@@ -15836,7 +15837,7 @@ inline int run_main(int argc, char **argv) {
 #else
         if (!screened_bits_set) screened_bits = 8;
 #endif
-        if (!mtp_draft_set && !mtp_path.empty() && concurrency * 2U <= 8U) mtp_draft = 1;
+        if (!mtp_draft_set && !mtp_path.empty() && concurrency == 1U) mtp_draft = 1;
     } else if (profile == "fast") {
         if (!dense_fmt_set) dense_fmt = DenseFmt::Q8_0;
         if (!head_fmt_set) head_fmt = HeadFmt::Q8_0;
@@ -15847,7 +15848,7 @@ inline int run_main(int argc, char **argv) {
         if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
         if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head
 #endif
-        if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1;
+        if (!mtp_draft_set && !mtp_path.empty() && concurrency == 1U) mtp_draft = 1;
     } else if (profile == "turbo") {
         if (!dense_fmt_set) dense_fmt = DenseFmt::IU4;
         if (!head_fmt_set) head_fmt = HeadFmt::IU4;
@@ -15855,12 +15856,12 @@ inline int run_main(int argc, char **argv) {
         t8_q8_1_turbo_default() = true;
         moe_q8_1_turbo_default() = true;
         if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4;
-        if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1; // 65.80 Paris / 80.65 fib K=1 on 1x Strix Halo
+        if (!mtp_draft_set && !mtp_path.empty() && concurrency == 1U) mtp_draft = 1; // 65.80 Paris / 80.65 fib K=1 on 1x Strix Halo
         if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head (51 MiB), 128/128 exact
 #else
         t16_fp8_turbo_default() = true;
         if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
-        if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1;
+        if (!mtp_draft_set && !mtp_path.empty() && concurrency == 1U) mtp_draft = 1;
         if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head
 #endif
     } else {
