@@ -13803,10 +13803,15 @@ struct NanoRunner {
 #ifdef __HIPCC__
         static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
         static const bool use_dense_a4w4 = dense_iu4a4_enabled();
+        static const bool use_t8_q8_1 = []() {
+            const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_T8_Q8_1");
+            return v != nullptr && v[0] == '1';
+        }();
         const auto &su_t = store.req(p + "ffn_up_shexp.weight");
         const auto &sd_t = store.req(p + "ffn_down_shexp.weight");
         const unsigned SINTER = local_shexp_inter;
-        if (!force_dense_bf16 && !use_dense_a4w4 && T >= 8U && (cfg.hidden % 128U) == 0U &&
+        if (!force_dense_bf16 && !use_dense_a4w4 && !(use_t8_q8_1 && T == 8U) &&
+            T >= 8U && (cfg.hidden % 128U) == 0U &&
             (SINTER % 128U) == 0U &&
             su_t.dtype == GgmlType::IU4_G64_SOA && sd_t.dtype == GgmlType::IU4_G64_SOA) {
             const size_t x_need = size_t(T) * cfg.hidden;
