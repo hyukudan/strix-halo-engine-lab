@@ -17,6 +17,9 @@
 #include "strix/moe/mxfp4_soa.hpp"
 #include "core/act_q8_1.cuh"
 #include "core/screened_head.hpp"
+#ifdef __HIPCC__
+#include "strix/core/lm_head_masked_argmax.cuh"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -10767,6 +10770,16 @@ inline bool &moe_q8_1_turbo_default() {
 }
 
 #ifdef __HIPCC__
+inline bool masked_t16_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_MASKED_T16", false);
+    return enabled;
+}
+
+inline unsigned masked_width(unsigned rows) {
+    if (rows < 5U || rows == 8U || rows >= 16U || !masked_t16_enabled()) return 0U;
+    return rows < 8U ? 8U : 16U;
+}
+
 inline bool multi_q8_1_enabled() {
     static const bool enabled = strix::envcfg::flag("STRIX_NANO_MULTI_Q8_1", false);
     return enabled;
@@ -11471,21 +11484,37 @@ struct NanoRunner {
     } pf;
 
 #ifdef __HIPCC__
+    unsigned masked_decode_bm = 0U;
+
+    std::pair<std::int8_t *, float *> q8_scratch(unsigned bm, unsigned k) {
+        const size_t bytes = size_t(bm) * k;
+        const size_t need = bytes + (bytes / 64U) * sizeof(float);
+        if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need)
+            pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(need / sizeof(_Float16));
+        auto *q = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
+        return {q, reinterpret_cast<float *>(q + bytes)};
+    }
+
     bool use_multi_q8_1(unsigned T) const {
-        return (T == 8U || T == 16U) && cfg.hidden % 64U == 0U && multi_q8_1_enabled();
+        return (T == 8U || T == 16U || masked_decode_bm) && cfg.hidden % 64U == 0U && multi_q8_1_enabled();
     }
 
     template <int N>
     void project_multi_q8_1(unsigned T, const float *x,
                             const strix::core::act_q8_1::MultiOutput<N> &outputs) {
         namespace act = strix::core::act_q8_1;
-        const size_t bytes = size_t(T) * cfg.hidden;
-        const size_t need = bytes + (bytes / 64U) * sizeof(float);
-        if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need)
-            pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(need / sizeof(_Float16));
-        auto *q = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
-        auto *scales = reinterpret_cast<float *>(q + bytes);
-        if (T == 8U)
+        auto [q, scales] = q8_scratch(masked_decode_bm ? masked_decode_bm : T, cfg.hidden);
+        if (masked_decode_bm == 16U)
+            act::dispatch_matmat_iu4_g64_soa_q8_1_multi_masked(outputs, x, q, scales, cfg.hidden, T, stream);
+        else if (masked_decode_bm == 8U) {
+            bool reuse = false;
+            for (const auto &mat : outputs.mats) {
+                if (!mat.active_rows()) continue;
+                act::dispatch_matmat_iu4_g64_soa_q8_1_t8_masked(
+                    mat.W, x, mat.Y, q, scales, cfg.hidden, mat.rows, mat.clamp, T, stream, reuse);
+                reuse = true;
+            }
+        } else if (T == 8U)
             act::dispatch_matmat_iu4_g64_soa_q8_1_multi<8>(outputs, x, q, scales, cfg.hidden, stream);
         else
             act::dispatch_matmat_iu4_g64_soa_q8_1_multi<16>(outputs, x, q, scales, cfg.hidden, stream);
@@ -12224,6 +12253,18 @@ struct NanoRunner {
         GgmlType type{};
         const void *w = st.mat_ptr(name, type);
 #ifdef __HIPCC__
+        if (masked_decode_bm && type == GgmlType::IU4_G64_SOA && k % 64U == 0U) {
+            namespace act = strix::core::act_q8_1;
+            auto [q, scales] = q8_scratch(masked_decode_bm, k);
+            const auto *weights = static_cast<const std::uint8_t *>(w);
+            if (masked_decode_bm == 16U)
+                act::dispatch_matmat_iu4_g64_soa_q8_1_t16_masked(
+                    weights, X, Y, q, scales, k, rows, clamp, T, stream);
+            else
+                act::dispatch_matmat_iu4_g64_soa_q8_1_t8_masked(
+                    weights, X, Y, q, scales, k, rows, clamp, T, stream);
+            return;
+        }
         // F1: Opt-in in-LDS W4A16 WMMA decode for IU4_G64_SOA when BM in [6..15] (e.g. C=8, T=9..15).
         // Avoids the scalar FP32 fallback that reloads X for every weight word (~133 GB cache traffic at C=8).
         if (wmma_decode_enabled() && type == GgmlType::IU4_G64_SOA &&
@@ -13853,7 +13894,7 @@ struct NanoRunner {
         const auto &dn_t = store.req(p + "ffn_down.weight");
         const unsigned DINTER = local_dinter;
         if (!force_dense_bf16 && !use_dense_a4w4 && T >= 8U && (cfg.hidden % 128U) == 0U &&
-            !(t8_q8_1_enabled() && T == 8U) &&
+            !masked_decode_bm && !(t8_q8_1_enabled() && T == 8U) &&
             (DINTER % 128U) == 0U &&
             up_t.dtype == GgmlType::IU4_G64_SOA && dn_t.dtype == GgmlType::IU4_G64_SOA) {
             const size_t x_need = size_t(T) * cfg.hidden;
@@ -14969,7 +15010,7 @@ struct NanoRunner {
         const auto &su_t = store.req(p + "ffn_up_shexp.weight");
         const auto &sd_t = store.req(p + "ffn_down_shexp.weight");
         const unsigned SINTER = local_shexp_inter;
-        if (!force_dense_bf16 && !use_dense_a4w4 && !(use_t8_q8_1 && T >= 8U && (T & 7U) == 0U) &&
+        if (!masked_decode_bm && !force_dense_bf16 && !use_dense_a4w4 && !(use_t8_q8_1 && T >= 8U && (T & 7U) == 0U) &&
             T >= 8U && (cfg.hidden % 128U) == 0U &&
             (SINTER % 128U) == 0U &&
             su_t.dtype == GgmlType::IU4_G64_SOA && sd_t.dtype == GgmlType::IU4_G64_SOA) {
@@ -15074,6 +15115,13 @@ struct NanoRunner {
     }
 
     void forward_multislot_device(unsigned C, const unsigned *d_pos_per_slot) {
+#ifdef __HIPCC__
+        struct ResetWidth {
+            unsigned &bm;
+            ~ResetWidth() { bm = 0U; }
+        } reset{masked_decode_bm};
+        masked_decode_bm = t8_q8_1_enabled() ? masked_width(C) : 0U;
+#endif
         forward_batch_device_impl(C, d_pos_per_slot, false, true, false);
     }
     void forward_multislot_verify2_device(unsigned C, const unsigned *d_pos_per_slot) {
@@ -15525,6 +15573,29 @@ struct NanoRunner {
         const unsigned vn = vocab_n ? vocab_n : cfg.vocab;
         const unsigned gb = grid_blocks ? grid_blocks : argmax_blocks;
         gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
+        if (masked_width(M) && cfg.hidden % 64U == 0U && gb == (vn + 7U) / 8U) {
+            const auto tile = strix::core::plan_lm_head_tiles(M, {8, 16}).last;
+            auto partial = [&](const auto *x, const float *scales) {
+                if (tile.physical_bm == 16)
+                    strix::core::lm_head_masked_argmax_partial<16><<<gb, 256, 0, stream>>>(
+                        w_iu4, x, scales, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, vn, tile);
+                else
+                    strix::core::lm_head_masked_argmax_partial<8><<<gb, 256, 0, stream>>>(
+                        w_iu4, x, scales, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, vn, tile);
+            };
+            if (t8_q8_1_enabled()) {
+                auto [q, scales] = q8_scratch(M, cfg.hidden);
+                const unsigned groups = M * (cfg.hidden >> 6);
+                strix::core::act_q8_1::quantize_f32_to_q8_1_g64_kernel<<<(groups + 3U) / 4U, 128, 0, stream>>>(
+                    h_batch, q, scales, M, cfg.hidden);
+                partial(q, scales);
+            } else {
+                partial(h_batch, nullptr);
+            }
+            strix::core::lm_head_masked_argmax_final<<<M, 256, 0, stream>>>(
+                d_batch_part_val.p, d_batch_part_id.p, gb, out_ids, d_batch_best_val.p);
+            return;
+        }
         for (unsigned off = 0U; off < M;) {
             const unsigned rem = M - off;
             const float *ho = h_batch + size_t(off) * cfg.hidden;
