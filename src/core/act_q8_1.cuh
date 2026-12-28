@@ -440,4 +440,98 @@ inline void dispatch_matmat_iu4_g64_soa_q8_1_multi(
         <<<1U + (rows - 1U) / RPB, RPB * 32, 0, stream>>>(outputs, q_buf, s_buf, k);
 }
 
+// Q8_0_SOA has rows*k signed bytes followed by [rows,k/32] FP16 scales.
+// One logical warp per row. Each lane streams 16 contiguous codes and
+// reuses them across T tokens. Four lanes share one g64 activation scale.
+template <int T, int RPB>
+__device__ __forceinline__ void matmat_q8_0_soa_q8_1_row(
+    const std::uint8_t *__restrict__ W,
+    const std::int8_t *__restrict__ QX,
+    const float *__restrict__ SX,
+    float *__restrict__ Y,
+    unsigned k, unsigned rows, float clamp) {
+    const unsigned r = blockIdx.x * RPB + (threadIdx.x >> 5);
+    if (r >= rows) return;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned n16 = k >> 4;
+    const unsigned n_groups = k >> 6;
+    const uint4 *w4 = reinterpret_cast<const uint4 *>(W + size_t(r) * k);
+    const auto *sc = reinterpret_cast<const std::uint16_t *>(W + size_t(rows) * k)
+                   + size_t(r) * (k >> 5);
+
+    float sum[T]{};
+    for (unsigned j = lane; j < n16; j += 32U) {
+        const uint4 w = load_nt_u4(w4 + j);
+        const float dw = f16_bits_to_f32(__ldg(sc + (j >> 1)));
+#pragma unroll
+        for (int m = 0; m < T; ++m) {
+            const uint4 x = __ldg(reinterpret_cast<const uint4 *>(QX) + size_t(m) * n16 + j);
+            const float dx = __ldg(SX + size_t(m) * n_groups + (j >> 2));
+            int a = dot4_i8(static_cast<int>(w.x), static_cast<int>(x.x), 0);
+            int b = dot4_i8(static_cast<int>(w.y), static_cast<int>(x.y), 0);
+            a = dot4_i8(static_cast<int>(w.z), static_cast<int>(x.z), a);
+            b = dot4_i8(static_cast<int>(w.w), static_cast<int>(x.w), b);
+            sum[m] = fmaf(dw * dx, static_cast<float>(a + b), sum[m]);
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < T; ++m) {
+        const float v = warp_sum32(sum[m]);
+        if (lane == 0U) Y[size_t(m) * rows + r] = apply_sq_clamp(v, clamp);
+    }
+}
+
+// As for IU4, k must be a positive multiple of 64. skip_quant reuses
+// q_buf[T,k] and s_buf[T,k/64] from the same input.
+template <int RPB = 8>
+__global__ __launch_bounds__(RPB * 32) void matmat_q8_0_soa_q8_1_t8_kernel(
+    const std::uint8_t *__restrict__ W,
+    const std::int8_t *__restrict__ QX,
+    const float *__restrict__ SX,
+    float *__restrict__ Y,
+    unsigned k, unsigned rows, float clamp) {
+    matmat_q8_0_soa_q8_1_row<8, RPB>(W, QX, SX, Y, k, rows, clamp);
+}
+
+inline void dispatch_matmat_q8_0_soa_q8_1_t8(
+    const std::uint8_t *W, const float *X, float *Y,
+    std::int8_t *q_buf, float *s_buf,
+    unsigned k, unsigned rows, float clamp, stream_t stream,
+    bool skip_quant = false) {
+    if (!rows) return;
+    if (!skip_quant) {
+        const unsigned total_groups = 8U * (k >> 6);
+        quantize_f32_to_q8_1_g64_kernel<<<total_groups / 4U, 128, 0, stream>>>(
+            X, q_buf, s_buf, 8U, k);
+    }
+    matmat_q8_0_soa_q8_1_t8_kernel<8><<<1U + (rows - 1U) / 8U, 256, 0, stream>>>(
+        W, q_buf, s_buf, Y, k, rows, clamp);
+}
+
+template <int RPB = 4>
+__global__ __launch_bounds__(RPB * 32) void matmat_q8_0_soa_q8_1_t16_kernel(
+    const std::uint8_t *__restrict__ W,
+    const std::int8_t *__restrict__ QX,
+    const float *__restrict__ SX,
+    float *__restrict__ Y,
+    unsigned k, unsigned rows, float clamp) {
+    matmat_q8_0_soa_q8_1_row<16, RPB>(W, QX, SX, Y, k, rows, clamp);
+}
+
+inline void dispatch_matmat_q8_0_soa_q8_1_t16(
+    const std::uint8_t *W, const float *X, float *Y,
+    std::int8_t *q_buf, float *s_buf,
+    unsigned k, unsigned rows, float clamp, stream_t stream,
+    bool skip_quant = false) {
+    if (!rows) return;
+    if (!skip_quant) {
+        const unsigned total_groups = 16U * (k >> 6);
+        quantize_f32_to_q8_1_g64_kernel<<<total_groups / 4U, 128, 0, stream>>>(
+            X, q_buf, s_buf, 16U, k);
+    }
+    matmat_q8_0_soa_q8_1_t16_kernel<4><<<1U + (rows - 1U) / 4U, 128, 0, stream>>>(
+        W, q_buf, s_buf, Y, k, rows, clamp);
+}
+
 } // namespace strix::core::act_q8_1
