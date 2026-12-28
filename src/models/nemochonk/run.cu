@@ -1508,6 +1508,43 @@ int main(int argc, char **argv) try {
         unsigned dec_steady_gen = 0;
         unsigned next = (use_multislot && distinct_prompts) ? slot_tok[0] : fast_model.select_next();
         output.push_back(next);
+        std::ofstream stream_file;
+        if (!stream_out_path.empty()) {
+            stream_file.open(stream_out_path, std::ios::binary | std::ios::trunc);
+            if (!stream_file) throw std::runtime_error("cannot open --stream-out " + stream_out_path);
+        }
+        auto emit_tok = [&](unsigned tid) {
+            if (!stream_tokens) return;
+            const std::string piece = tok.decode(std::span<const unsigned>(&tid, 1));
+            if (!stream_out_path.empty()) {
+                stream_file.write(piece.data(), static_cast<std::streamsize>(piece.size()));
+                stream_file.flush();
+            }
+            std::cout.write(piece.data(), static_cast<std::streamsize>(piece.size()));
+            std::cout.flush();
+        };
+        if (stream_tokens) {
+            std::cout << "--- STREAM BEGIN ---\n" << std::flush;
+            emit_tok(next);
+        }
+        auto last_progress_tp = FastClock::now();
+        std::size_t last_progress_gen = 1U;
+        auto maybe_progress = [&]() {
+            if (!stream_tokens) return;
+            const auto now = FastClock::now();
+            if (output.size() - last_progress_gen >= 128U ||
+                std::chrono::duration<double>(now - last_progress_tp).count() >= 5.0) {
+                const double el = std::chrono::duration<double>(now - dec_t0).count();
+                const double rate = double(output.size() > 1 ? output.size() - 1 : 0) / std::max(el, 1e-9);
+                std::cerr << "[progress] tok=" << output.size() << "/" << count
+                          << " rate=" << rate << " tok/s";
+                if (mtp_drafted > 0)
+                    std::cerr << " mtp_acc=" << (100.0 * double(mtp_accepted) / double(mtp_drafted)) << "%";
+                std::cerr << "\n" << std::flush;
+                last_progress_tp = now;
+                last_progress_gen = output.size();
+            }
+        };
         if (use_multislot) {
             if (!distinct_prompts) {
                 fast_model.copy_single_state_to_slots(concurrency);
@@ -1525,6 +1562,8 @@ int main(int argc, char **argv) try {
                         slot_gen[c].push_back(truth[c]);
                     }
                     output.push_back(truth[0]);
+                    emit_tok(truth[0]);
+                    maybe_progress();
                     if (!distinct_prompts && truth[0] == stop) break;
                 }
             } else {
@@ -1611,7 +1650,12 @@ int main(int argc, char **argv) try {
                     if (!dec_steady_started) { dec_steady_t0 = FastClock::now(); dec_steady_started = true; }
                     else { for (unsigned c = 0; c < concurrency; ++c) dec_steady_gen += kept[c]; }
                     mtp_rounds++;
+                    const std::size_t prev_slot0_size = output.size();
                     output = slot_gen[0];
+                    for (std::size_t si = prev_slot0_size; si < output.size(); ++si)
+                        emit_tok(output[si]);
+                    if (output.size() > prev_slot0_size)
+                        maybe_progress();
                 }
             }
             for (unsigned c = 0; c < concurrency; ++c) {
@@ -1624,6 +1668,8 @@ int main(int argc, char **argv) try {
                 fast_model.forward_token(next, exchange_fn);
                 next = fast_model.select_next();
                 output.push_back(next);
+                emit_tok(next);
+                maybe_progress();
                 if (!dec_steady_started) { dec_steady_t0 = FastClock::now(); dec_steady_started = true; }
                 else { ++dec_steady_gen; }
             }
@@ -1666,12 +1712,15 @@ int main(int argc, char **argv) try {
                 unsigned emitted = 0;
                 for (unsigned i = 0; i < accepted && output.size() < count; ++i) {
                     output.push_back(guesses[i]);
+                    emit_tok(guesses[i]);
                     ++emitted;
                 }
                 if (output.size() < count) {
                     output.push_back(bonus);
+                    emit_tok(bonus);
                     ++emitted;
                 }
+                maybe_progress();
                 if (!dec_steady_started) { dec_steady_t0 = FastClock::now(); dec_steady_started = true; }
                 else { dec_steady_gen += emitted; }
                 next = bonus;

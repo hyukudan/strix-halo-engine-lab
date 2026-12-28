@@ -223,6 +223,12 @@ inline ts_status plan_bank(const ts_desc *d, const tierstream::ResidencySeed &se
 #endif
     if (status == TS_OK && options.unit_bytes != 0)
         o.direct_io = 0; // NCRTLT01 has a 64B header (unaligned for Windows FILE_FLAG_NO_BUFFERING)
+#if !defined(__HIPCC__)
+    if (status == TS_OK) {
+        o.dg_flush_ready = 1; // zero-wait cuStreamQuery after WriteValue32 for WDDM (fixes TS_1PASS=1 token 1 timeout)
+        o.dg_clean_evict = 1; // expert weights are read-only (kills 490 GB needless PCIe D2H writeback)
+    }
+#endif
     if (status == TS_OK && options.policy) {
         tier::apply(*options.policy, o);
         if (options.policy->evict == tier::Evict::lru)
