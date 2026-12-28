@@ -14840,6 +14840,126 @@ inline std::vector<std::vector<unsigned>> build_distinct_prompts(const GgufSet &
     return prompts;
 }
 
+struct ServeRequest {
+    bool quit = false;
+    std::vector<std::string> images;
+    bool has_images = false;
+    std::string prompt_ids;
+    std::string prompt_ids_file;
+    unsigned max_tokens = 0U;
+    std::string stream_out;
+    bool has_stream = false;
+    bool stream = false;
+};
+
+inline std::string json_escape_str(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 8U);
+    for (char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (static_cast<unsigned char>(c) < 0x20U) out += ' ';
+        else out += c;
+    }
+    return out;
+}
+
+inline void parse_serve_request_json(const std::string &line, ServeRequest &req) {
+    size_t i = 0;
+    const size_t n = line.size();
+    auto skip_ws = [&]() {
+        while (i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n')) ++i;
+    };
+    auto parse_str = [&]() -> std::string {
+        skip_ws();
+        if (i >= n || line[i] != '"') throw std::invalid_argument("expected JSON string");
+        ++i;
+        std::string s;
+        while (i < n) {
+            char c = line[i++];
+            if (c == '"') return s;
+            if (c == '\\') {
+                if (i >= n) throw std::invalid_argument("unterminated JSON escape");
+                char e = line[i++];
+                if (e == '"' || e == '\\' || e == '/') s.push_back(e);
+                else if (e == 'n') s.push_back('\n');
+                else if (e == 'r') s.push_back('\r');
+                else if (e == 't') s.push_back('\t');
+                else s.push_back(e);
+            } else {
+                s.push_back(c);
+            }
+        }
+        throw std::invalid_argument("unterminated JSON string");
+    };
+    auto parse_bool = [&]() -> bool {
+        skip_ws();
+        if (line.compare(i, 4, "true") == 0) { i += 4; return true; }
+        if (line.compare(i, 5, "false") == 0) { i += 5; return false; }
+        throw std::invalid_argument("expected JSON boolean");
+    };
+    auto parse_uint = [&]() -> unsigned {
+        skip_ws();
+        size_t start = i;
+        while (i < n && line[i] >= '0' && line[i] <= '9') ++i;
+        if (i == start) throw std::invalid_argument("expected JSON unsigned integer");
+        return static_cast<unsigned>(std::stoul(line.substr(start, i - start)));
+    };
+    auto skip_val = [&]() {
+        skip_ws();
+        if (i >= n) throw std::invalid_argument("unexpected EOF in JSON value");
+        if (line[i] == '"') { (void)parse_str(); return; }
+        while (i < n && line[i] != ',' && line[i] != '}') ++i;
+    };
+    skip_ws();
+    if (i >= n || line[i] != '{') throw std::invalid_argument("expected JSON object");
+    ++i;
+    while (true) {
+        skip_ws();
+        if (i >= n) throw std::invalid_argument("unterminated JSON object");
+        if (line[i] == '}') { ++i; break; }
+        const std::string key = parse_str();
+        skip_ws();
+        if (i >= n || line[i] != ':') throw std::invalid_argument("expected ':' after key " + key);
+        ++i;
+        skip_ws();
+        if (key == "quit") {
+            req.quit = parse_bool();
+        } else if (key == "prompt_ids") {
+            req.prompt_ids = parse_str();
+        } else if (key == "prompt_ids_file") {
+            req.prompt_ids_file = parse_str();
+        } else if (key == "max_tokens" || key == "tokens") {
+            req.max_tokens = parse_uint();
+        } else if (key == "stream_out") {
+            req.stream_out = parse_str();
+        } else if (key == "stream") {
+            req.has_stream = true;
+            req.stream = parse_bool();
+        } else if (key == "images") {
+            req.has_images = true;
+            req.images.clear();
+            if (i >= n || line[i] != '[') throw std::invalid_argument("expected '[' for images");
+            ++i;
+            while (true) {
+                skip_ws();
+                if (i >= n) throw std::invalid_argument("unterminated images array");
+                if (line[i] == ']') { ++i; break; }
+                req.images.push_back(parse_str());
+                skip_ws();
+                if (i < n && line[i] == ',') ++i;
+            }
+        } else {
+            skip_val();
+        }
+        skip_ws();
+        if (i < n && line[i] == ',') ++i;
+    }
+}
+
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
 inline int run_main(int argc, char **argv, Ep2Factory ep2_factory = {}) {
 #else
@@ -14849,7 +14969,7 @@ inline int run_main(int argc, char **argv) {
     std::string model_dir, mtp_path, prompt_ids_str = "1", prompt_ids_file;
     std::string vision_path, stream_out_path;
     std::vector<std::string> image_paths;
-    bool prompt_ids_set = false, stream_tokens = false;
+    bool prompt_ids_set = false, stream_tokens = false, serve_stdin = false;
     unsigned max_tokens = 128, ctx = 8192, prefill_chunk = 2048, mtp_draft = 0, prompt_fill = 0, screened_bits = 0;
     unsigned concurrency = 1U;
     bool distinct_prompts = false;
@@ -14899,6 +15019,7 @@ inline int run_main(int argc, char **argv) {
         else if (a == "--image") image_paths.push_back(next());
         else if (a == "--stream") stream_tokens = true;
         else if (a == "--stream-out") { stream_out_path = next(); stream_tokens = true; }
+        else if (a == "--serve-stdin") serve_stdin = true;
         else if (a == "--mtp-draft" || a == "--mtp-max-drafts") { mtp_draft = unsigned(std::stoul(next())); mtp_draft_set = true; }
         else if (a == "--mtp-h-first") mtp_h_first = true;
         else if (a == "--mtp-pre-norm") mtp_pre_norm = true;
@@ -14947,6 +15068,7 @@ inline int run_main(int argc, char **argv) {
                       << "  --image <path>             Input image (PNG/JPEG, repeatable for multi-image)\n"
                       << "  --stream                   Stream generated token text live to stdout (flushed)\n"
                       << "  --stream-out <path>        Stream generated token text live to file (flushed)\n"
+                      << "  --serve-stdin              Keep model (+vision/MTP) loaded in VRAM and serve JSON-line requests on stdin\n"
                       << "  --mtp-draft <K>            MTP draft depth 0..3 (default: 0 or 1 in fast/turbo w/ --mtp)\n"
                       << "  --no-graph/--no-hip-graphs Disable CUDA/HIP Graphs\n"
                       << "  --profile-prefill          Print event-based prefill profile\n"
@@ -15183,7 +15305,7 @@ inline int run_main(int argc, char **argv) {
         throw std::invalid_argument("--image requires --vision MMPROJ.gguf");
     std::unique_ptr<gpu::Buffer<std::uint16_t>> d_vision_rows;
 #ifdef STRIX_NEMOCHONK_VISION
-    if (!image_paths.empty()) {
+    if (!serve_stdin && !image_paths.empty()) {
         if (concurrency > 1U)
             throw std::invalid_argument("--image currently supports --concurrency 1");
         if (distinct_prompts)
@@ -15312,7 +15434,7 @@ inline int run_main(int argc, char **argv) {
         }
     }
     const size_t mtp_verify_extra = (concurrency > 1U && mtp_draft > 0U) ? 1U : 0U;
-    if (max_prompt_len + size_t(max_tokens) + mtp_verify_extra > size_t(ctx)) {
+    if (!serve_stdin && max_prompt_len + size_t(max_tokens) + mtp_verify_extra > size_t(ctx)) {
         throw std::invalid_argument("prompt length (" + std::to_string(max_prompt_len) +
                                     ") + max_tokens (" + std::to_string(max_tokens) +
                                     (mtp_verify_extra ? ") + 1 (MTP verify" : "") +
@@ -15320,7 +15442,8 @@ inline int run_main(int argc, char **argv) {
     }
     const bool force_indexer = (strix::envcfg::lookup_unrecorded("STRIX_NANO_INDEXER_FORCE") != nullptr);
     const unsigned max_seq_est = unsigned(max_prompt_len) + max_tokens + unsigned(mtp_verify_extra);
-    runner.skip_indexer = !force_indexer && (ctx <= set.cfg.idx_top_k || max_seq_est <= set.cfg.idx_top_k);
+    runner.skip_indexer = !force_indexer && (serve_stdin ? (ctx <= set.cfg.idx_top_k)
+                                                         : (ctx <= set.cfg.idx_top_k || max_seq_est <= set.cfg.idx_top_k));
     auto t0 = Clock::now();
     const unsigned load_ep_world = runner.window_ring_mode ? 1U : eff_ep_world;
     for (size_t i = 0; i < set.shards.size(); ++i)
@@ -15558,6 +15681,384 @@ inline int run_main(int argc, char **argv) {
         }
     }
 #endif
+
+    if (use_mtp) {
+        runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, mtp_draft + 1));
+        runner.ensure_gdp_snaps(mtp_draft + 1);
+    }
+
+    if (serve_stdin) {
+        if (concurrency > 1U)
+            throw std::invalid_argument("--serve-stdin requires --concurrency 1");
+        if (distinct_prompts)
+            throw std::invalid_argument("--serve-stdin is not compatible with --distinct-prompts");
+        if (pf_window_ring)
+            throw std::invalid_argument("--serve-stdin is not compatible with STRIX_NANO_PF_WINDOW_RING=1");
+        bool serve_vision_ok = false;
+#ifdef STRIX_NEMOCHONK_VISION
+        std::unique_ptr<vision::GgufWeights> srv_vw;
+        VisionConfig srv_vcfg{};
+        VisionRecipe srv_recipe{};
+        std::unique_ptr<VisionAdapter> srv_adapter;
+        vision::EncoderWeights srv_ew;
+        vision::EncoderConfig srv_ecfg{};
+        std::unique_ptr<vision::EncoderBackend> srv_enc;
+        if (!vision_path.empty()) {
+            const auto vt0 = Clock::now();
+            srv_vw = std::make_unique<vision::GgufWeights>(std::filesystem::path(vision_path), vision_gguf_limits());
+            srv_vcfg = parse_gguf_vision_config(srv_vw->info(), &srv_recipe);
+            if (srv_vcfg.text_hidden_size != set.cfg.hidden) {
+                throw std::runtime_error("vision: projection_dim (" + std::to_string(srv_vcfg.text_hidden_size) +
+                                         ") != language hidden (" + std::to_string(set.cfg.hidden) + ")");
+            }
+            srv_adapter = std::make_unique<VisionAdapter>(srv_vcfg, std::string(64, '0'), srv_recipe);
+            srv_adapter->bind_gguf(*srv_vw, srv_ew);
+            srv_ecfg = srv_adapter->config();
+#ifdef STRIX_NEMOCHONK_VISION_CUDA
+            {
+                std::string why;
+                if (!vision::cuda_supported(srv_ecfg, &why))
+                    throw std::runtime_error("vision: CUDA encoder does not support tower config: " + why);
+                auto cuda_enc = std::make_unique<vision::CudaEncoder>(srv_ecfg);
+                cuda_enc->load(srv_ew);
+                srv_enc = std::move(cuda_enc);
+            }
+#elif defined(STRIX_NEMOCHONK_VISION_HIP)
+            {
+                std::string why;
+                if (!vision::hip_supported(srv_ecfg, &why))
+                    throw std::runtime_error("vision: HIP encoder does not support tower config: " + why);
+                auto hip_enc = std::make_unique<vision::Encoder>(srv_ecfg);
+                hip_enc->load(srv_ew);
+                srv_enc = std::move(hip_enc);
+            }
+#else
+            srv_enc = std::make_unique<vision::ReferenceEncoder>(srv_ecfg, srv_ew);
+#endif
+            serve_vision_ok = true;
+            const double vload_ms = std::chrono::duration<double, std::milli>(Clock::now() - vt0).count();
+            size_t fb2 = 0, tb2 = 0;
+            gpu::check(STRIX_GN_API(MemGetInfo)(&fb2, &tb2));
+            std::cout << "Vision tower resident: load=" << std::fixed << std::setprecision(1) << vload_ms
+                      << " ms | VRAM=" << std::setprecision(2)
+                      << (double(tb2 - fb2) / double(1ULL << 30)) << " / "
+                      << (double(tb2) / double(1ULL << 30)) << " GiB\n";
+        }
+#endif
+        std::cout << "SERVE_READY {\"ctx\":" << ctx
+                  << ",\"vision\":" << (serve_vision_ok ? "true" : "false")
+                  << ",\"mtp\":" << (use_mtp ? "true" : "false")
+                  << "}\n" << std::flush;
+
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            const auto first_non_ws = line.find_first_not_of(" \t\r\n");
+            if (first_non_ws == std::string::npos) continue;
+            try {
+                ServeRequest req;
+                parse_serve_request_json(line, req);
+                if (req.quit) {
+                    std::cout << "SERVE_BYE\n" << std::flush;
+                    return 0;
+                }
+                const unsigned turn_max_tokens = req.max_tokens > 0U ? req.max_tokens : max_tokens;
+                const bool turn_stream_stdout = req.has_stream ? req.stream : false;
+                const std::string turn_stream_out = req.stream_out;
+
+                std::string turn_pids_str = req.prompt_ids;
+                if (!req.prompt_ids_file.empty()) {
+                    std::ifstream pif(req.prompt_ids_file);
+                    if (!pif) throw std::runtime_error("cannot open prompt_ids_file " + req.prompt_ids_file);
+                    turn_pids_str.assign((std::istreambuf_iterator<char>(pif)), {});
+                }
+                std::vector<unsigned> turn_prompt = turn_pids_str.empty()
+                    ? std::vector<unsigned>{set.cfg.bos_id}
+                    : parse_ids(turn_pids_str);
+                if (turn_prompt.empty()) turn_prompt.push_back(set.cfg.bos_id);
+
+                // Reset transient per-turn state while keeping weights/vision/MTP resident.
+                runner.reset_single_gdp();
+                runner.embed_overrides.clear();
+                d_vision_rows.reset();
+                gpu::check(STRIX_GN_API(MemsetAsync)(runner.bad_flag.p, 0, sizeof(unsigned), runner.stream));
+                double encode_ms = 0.0;
+
+#ifdef STRIX_NEMOCHONK_VISION
+                if (req.has_images && !req.images.empty()) {
+                    if (!srv_enc) throw std::invalid_argument("request contains images but server was started without --vision");
+                    size_t insert_at = (!turn_prompt.empty() && turn_prompt[0] == set.cfg.bos_id) ? 1U : 0U;
+                    {
+                        const auto it = std::find(turn_prompt.begin(), turn_prompt.end(), 3U /* [INST] */);
+                        if (it != turn_prompt.end()) insert_at = static_cast<size_t>(it - turn_prompt.begin()) + 1U;
+                    }
+                    std::vector<std::uint16_t> all_bf16;
+                    struct PendingSpan {
+                        unsigned prompt_pos = 0U;
+                        unsigned count = 0U;
+                        size_t row_offset = 0U;
+                    };
+                    std::vector<PendingSpan> spans;
+                    const auto vt1 = Clock::now();
+                    for (size_t idx = 0; idx < req.images.size(); ++idx) {
+                        const std::string &img_path = req.images[idx];
+                        std::ifstream imf(img_path, std::ios::binary);
+                        if (!imf) throw std::runtime_error("vision: cannot open image " + img_path);
+                        const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(imf)), {});
+                        const vision::Image img = vision::decode(bytes);
+                        const vision::PatchGrid grid = srv_adapter->patches(img);
+                        const vision::PositionInputs pos_in = srv_adapter->positions(srv_ecfg, srv_ew, grid);
+                        vision::EncoderOutput hidden = srv_enc->encode(grid, pos_in);
+                        vision::ProjectedRows proj;
+                        srv_adapter->project(hidden, grid, *srv_enc, proj);
+                        const vision::SpanLayout lay = srv_adapter->layout(grid);
+                        const auto img_tokens = build_image_prompt_tokens(lay.grid_h, lay.grid_w, srv_vcfg);
+                        const size_t base_row = all_bf16.size() / srv_vcfg.text_hidden_size;
+                        all_bf16.insert(all_bf16.end(), proj.bf16.begin(), proj.bf16.end());
+
+                        turn_prompt.insert(turn_prompt.begin() + static_cast<std::ptrdiff_t>(insert_at),
+                                           img_tokens.begin(), img_tokens.end());
+                        size_t row_cursor = 0U;
+                        for (size_t k = 0; k < img_tokens.size();) {
+                            if (img_tokens[k] != srv_vcfg.image_token_id) { ++k; continue; }
+                            size_t run_end = k;
+                            while (run_end < img_tokens.size() && img_tokens[run_end] == srv_vcfg.image_token_id) ++run_end;
+                            const unsigned n_run = static_cast<unsigned>(run_end - k);
+                            spans.push_back({static_cast<unsigned>(insert_at + k), n_run, base_row + row_cursor});
+                            row_cursor += n_run;
+                            k = run_end;
+                        }
+                        if (row_cursor != proj.rows)
+                            throw std::runtime_error("vision: image token count mismatch for " + img_path);
+                        insert_at += img_tokens.size();
+                    }
+                    encode_ms = std::chrono::duration<double, std::milli>(Clock::now() - vt1).count();
+                    d_vision_rows = std::make_unique<gpu::Buffer<std::uint16_t>>(all_bf16.size());
+                    gpu::check(STRIX_GN_API(MemcpyAsync)(d_vision_rows->p, all_bf16.data(),
+                                                         all_bf16.size() * sizeof(std::uint16_t),
+                                                         STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                    runner.embed_overrides.reserve(spans.size());
+                    for (const auto &sp : spans) {
+                        runner.embed_overrides.push_back({
+                            sp.prompt_pos, sp.count, d_vision_rows->p + sp.row_offset * srv_vcfg.text_hidden_size
+                        });
+                    }
+                    gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+                }
+#else
+                if (req.has_images && !req.images.empty())
+                    throw std::invalid_argument("server built without STRIX_NEMOCHONK_VISION");
+#endif
+                if (turn_prompt.size() + size_t(turn_max_tokens) > size_t(ctx)) {
+                    throw std::invalid_argument("prompt length (" + std::to_string(turn_prompt.size()) +
+                                                ") + max_tokens (" + std::to_string(turn_max_tokens) +
+                                                ") exceeds --ctx (" + std::to_string(ctx) + ")");
+                }
+
+                // Prefill
+                const auto tp0 = Clock::now();
+                unsigned tpos = 0U;
+                const unsigned tchunk = runner.prefill_chunk;
+                for (size_t off = 0; off < turn_prompt.size(); off += tchunk) {
+                    const unsigned t = unsigned(std::min<size_t>(tchunk, turn_prompt.size() - off));
+                    gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, turn_prompt.data() + off,
+                                                         t * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice),
+                                                         runner.stream));
+                    gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &tpos, sizeof(unsigned),
+                                                         STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                    runner.override_active = !runner.embed_overrides.empty();
+                    runner.active_override_pos0 = tpos;
+                    runner.forward_batch_device(t, runner.d_pos.p, false);
+                    runner.override_active = false;
+                    if (use_mtp && t > 1U) {
+                        const float *h_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
+                        runner.warm_mtp_kv_batch(t - 1U, runner.pf.d_tok_ids->p + 1U, h_src, runner.d_pos.p, mtp_h_first);
+                    }
+                    tpos += t;
+                }
+                runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                unsigned tnext = 0U, tbad = 0U;
+                gpu::check(STRIX_GN_API(MemcpyAsync)(&tnext, runner.d_batch_best_id.p, sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(&tbad, runner.bad_flag.p, sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                if (use_mtp) {
+                    const unsigned last_t = unsigned((turn_prompt.size() - 1) % tchunk);
+                    const float *h_last = (mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p) +
+                                          size_t(last_t) * set.cfg.hidden;
+                    gpu::check(STRIX_GN_API(MemcpyAsync)(runner.mtp_prev_h.p, h_last, set.cfg.hidden * sizeof(float),
+                                                         STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
+                }
+                gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+                const double tprefill_s = std::chrono::duration<double>(Clock::now() - tp0).count();
+                if (tbad) throw std::runtime_error("non-finite logits on prefill");
+
+                std::ofstream tstream_file;
+                if (!turn_stream_out.empty()) {
+                    tstream_file.open(turn_stream_out, std::ios::binary | std::ios::trunc);
+                    if (!tstream_file) throw std::runtime_error("cannot open stream_out " + turn_stream_out);
+                }
+                auto temit = [&](unsigned tid) {
+                    if (set.vocab_tokens.empty() || tid >= set.vocab_tokens.size()) return;
+                    const std::string &piece = set.vocab_tokens[tid];
+                    if (tstream_file.is_open()) {
+                        tstream_file.write(piece.data(), static_cast<std::streamsize>(piece.size()));
+                        tstream_file.flush();
+                    }
+                    if (turn_stream_stdout) {
+                        std::cout.write(piece.data(), static_cast<std::streamsize>(piece.size()));
+                        std::cout.flush();
+                    }
+                };
+
+                std::vector<unsigned> tgen;
+                tgen.reserve(std::min<size_t>(turn_max_tokens, 65536U));
+                tgen.push_back(tnext);
+                temit(tnext);
+
+                const auto td0 = Clock::now();
+                auto tlast_tp = td0;
+                size_t tlast_gen = 1U;
+                size_t trounds = 0U, tdrafted = 0U, taccepted = 0U;
+                if (use_mtp) {
+                    unsigned h_draft[4]{}, h_target[4]{};
+                    while (tgen.size() < turn_max_tokens && tnext != set.cfg.eos_id) {
+                        const unsigned remaining = unsigned(turn_max_tokens - tgen.size());
+                        const unsigned K = std::min(mtp_draft, remaining > 0 ? remaining - 1U : 0U);
+                        if (K == 0U) {
+                            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, &tnext, sizeof(unsigned),
+                                                                 STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &tpos, sizeof(unsigned),
+                                                                 STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                            runner.forward_batch_device(1, runner.d_pos.p, false);
+                            runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                            gpu::check(STRIX_GN_API(MemcpyAsync)(&tnext, runner.d_batch_best_id.p, sizeof(unsigned),
+                                                                 STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                            gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+                            tgen.push_back(tnext);
+                            temit(tnext);
+                            break;
+                        }
+                        const unsigned pos_m1 = tpos - 1U;
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_token_id.p, &tnext, sizeof(unsigned),
+                                                             STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos_m1, sizeof(unsigned),
+                                                             STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                        if (use_graph && runner.ep_world == 1U) {
+                            runner.mtp_graphs[K].launch(runner.stream, [&]() { runner.mtp_round_body(K, mtp_h_first); });
+                        } else {
+                            runner.mtp_round_body(K, mtp_h_first);
+                        }
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(h_draft, runner.d_draft_ids.p, K * sizeof(unsigned),
+                                                             STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(h_target, runner.d_batch_best_id.p, (K + 1) * sizeof(unsigned),
+                                                             STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(&tbad, runner.bad_flag.p, sizeof(unsigned),
+                                                             STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                        gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+                        if (tbad) throw std::runtime_error("non-finite logits during MTP verify");
+
+                        unsigned accepted = 0U;
+                        while (accepted < K && h_target[accepted] == h_draft[accepted]) ++accepted;
+                        ++trounds;
+                        tdrafted += K;
+                        taccepted += accepted;
+                        for (unsigned i = 0U; i < accepted && tgen.size() < turn_max_tokens; ++i) {
+                            tgen.push_back(h_draft[i]);
+                            temit(h_draft[i]);
+                            if (h_draft[i] == set.cfg.eos_id) { tnext = set.cfg.eos_id; break; }
+                        }
+                        if (tnext != set.cfg.eos_id && tgen.size() < turn_max_tokens) {
+                            tnext = h_target[accepted];
+                            tgen.push_back(tnext);
+                            temit(tnext);
+                        }
+                        if (tgen.size() - tlast_gen >= 512U ||
+                            std::chrono::duration<double>(Clock::now() - tlast_tp).count() >= 5.0) {
+                            const double el = std::chrono::duration<double>(Clock::now() - td0).count();
+                            const double rate = double(tgen.size() > 1 ? tgen.size() - 1 : 0) / std::max(el, 1e-9);
+                            const double acc_pct = 100.0 * double(taccepted) / std::max<size_t>(1, tdrafted);
+                            std::cerr << "[progress] tok=" << tgen.size() << "/" << turn_max_tokens
+                                      << " pos=" << (tpos + accepted + 1U)
+                                      << " rate=" << std::fixed << std::setprecision(1) << rate << " tok/s"
+                                      << " mtp_acc=" << acc_pct << "%\n" << std::flush;
+                            tlast_tp = Clock::now();
+                            tlast_gen = tgen.size();
+                        }
+                        if (accepted < K) runner.restore_gdp_snap(accepted);
+                        const float *hv_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.mtp_prev_h.p, hv_src + size_t(accepted) * set.cfg.hidden,
+                                                             set.cfg.hidden * sizeof(float),
+                                                             STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
+                        if (accepted == K && tnext != set.cfg.eos_id && tgen.size() < turn_max_tokens) {
+                            const unsigned warm_pos = tpos + K - 1U;
+                            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &warm_pos, sizeof(unsigned),
+                                                                 STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                            runner.warm_mtp_kv_batch(1U, runner.pf.d_tok_ids->p + K,
+                                                     hv_src + size_t(K - 1U) * set.cfg.hidden,
+                                                     runner.d_pos.p, mtp_h_first);
+                        }
+                        tpos += accepted + 1U;
+                    }
+                } else {
+                    for (unsigned step = 1U; step < turn_max_tokens && tnext != set.cfg.eos_id; ++step) {
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, &tnext, sizeof(unsigned),
+                                                             STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &tpos, sizeof(unsigned),
+                                                             STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                        if (use_graph && (runner.ep_world == 1U || runner.window_ring_mode)) {
+                            runner.decode_graph.launch(runner.stream, [&]() {
+                                runner.forward_batch_device(1, runner.d_pos.p, false);
+                                runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                            });
+                        } else {
+                            runner.forward_batch_device(1, runner.d_pos.p, false);
+                            runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                        }
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(&tnext, runner.d_batch_best_id.p, sizeof(unsigned),
+                                                             STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(&tbad, runner.bad_flag.p, sizeof(unsigned),
+                                                             STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                        gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+                        if (tbad) throw std::runtime_error("non-finite logits at decode step " + std::to_string(step));
+                        tgen.push_back(tnext);
+                        temit(tnext);
+                        if (tgen.size() - tlast_gen >= 512U ||
+                            std::chrono::duration<double>(Clock::now() - tlast_tp).count() >= 5.0) {
+                            const double el = std::chrono::duration<double>(Clock::now() - td0).count();
+                            const double rate = double(tgen.size() > 1 ? tgen.size() - 1 : 0) / std::max(el, 1e-9);
+                            std::cerr << "[progress] tok=" << tgen.size() << "/" << turn_max_tokens
+                                      << " pos=" << (tpos + 1U)
+                                      << " rate=" << std::fixed << std::setprecision(1) << rate << " tok/s\n" << std::flush;
+                            tlast_tp = Clock::now();
+                            tlast_gen = tgen.size();
+                        }
+                        ++tpos;
+                    }
+                }
+                gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+                const double tdecode_s = std::chrono::duration<double>(Clock::now() - td0).count();
+                const size_t n_dec = tgen.size() > 1 ? tgen.size() - 1 : 0;
+                const double dtps = double(n_dec) / std::max(tdecode_s, 1e-9);
+                const double mtp_acc = tdrafted > 0 ? (100.0 * double(taccepted) / double(tdrafted)) : 0.0;
+                const char *stop_reason = (tnext == set.cfg.eos_id) ? "eos" : "length";
+                if (turn_stream_stdout) std::cout << "\n";
+                std::cout << std::fixed << std::setprecision(2)
+                          << "SERVE_DONE {\"ok\":true,\"prefill_tokens\":" << turn_prompt.size()
+                          << ",\"gen_tokens\":" << tgen.size()
+                          << ",\"encode_ms\":" << encode_ms
+                          << ",\"prefill_s\":" << tprefill_s
+                          << ",\"decode_s\":" << tdecode_s
+                          << ",\"decode_tps\":" << dtps
+                          << ",\"mtp_acc\":" << mtp_acc
+                          << ",\"stop\":\"" << stop_reason << "\"}\n" << std::flush;
+            } catch (const std::exception &ex) {
+                std::cout << "SERVE_ERROR {\"ok\":false,\"error\":\""
+                          << json_escape_str(ex.what()) << "\"}\n" << std::flush;
+            }
+        }
+        std::cout << "SERVE_BYE\n" << std::flush;
+        return 0;
+    }
 
     // Prefill
     auto p0 = Clock::now();
