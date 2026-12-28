@@ -188,6 +188,13 @@ template <unsigned TC> __global__ __launch_bounds__(256) void gemm_kernel(GemmAr
     tall::core<TC>(a.x, a.in, a.rows, GemmCols{a}, lds, GemmStore{a}, (a.flags & kSkipIdle) != 0U);
 }
 
+// Zero-LDS, zero-barrier register-streaming FP16 WMMA fast path for small row batches (rows <= 16).
+// Same ascending K16 WMMA chain and fused store/epilogue as gemm_kernel/gemm_form_kernel (bit-identical).
+template <unsigned R16Waves = tall::kR16Waves>
+__global__ __launch_bounds__(32U * R16Waves) void gemm_r16_kernel(GemmArgs a) {
+    tall::core_r16<R16Waves>(a.x, a.in, a.rows, a.tiles, GemmCols{a}, GemmStore{a});
+}
+
 // ---- EncoderForms: column-fast grid, one-pass split operand, pair epilogue ------------------------------------------
 
 // The low operand of a split activation, as split_lo_kernel + the core's cast produce it: fp16(x - fp32(fp16(x))),
@@ -973,6 +980,13 @@ struct Encoder::Impl {
         const bool tail = tall::tail_policy();
         GemmArgs a{x, p.w.as<const _Float16>(), y, p.inp, rows, p.n16, p.n16 / 16U, 0U, dst, p.b.as<const float>(), failure.as<unsigned>(),
                    dstride, p.n, flags | (tail ? kSkipIdle : 0U), p.inv};
+        if (tall::r16_wmma_enabled() && rows > 0U && rows <= 16U && a.tiles > 0U && p.inp % layout::kGemmIn == 0U &&
+            static_cast<std::uint64_t>(rows) * p.inp * 4ULL < 0x100000000ULL) {
+            const unsigned grid_x = (a.tiles + tall::kR16Waves - 1U) / tall::kR16Waves;
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gemm_r16_kernel<tall::kR16Waves>, dim3(grid_x),
+                                 dim3(32U * tall::kR16Waves), 0, stream, a);
+            return;
+        }
         const unsigned gx = (rows + tall::kRows - 1U) / tall::kRows;
         const tall::Plan pl = tall::plan(a.tiles, rows, tail);
         if (opt.forms.column_fast) {  // the same launches on a column-fast grid (grid.x = column block)

@@ -44,6 +44,8 @@
 #include "core/dense_linear.hpp"
 #include "core/hip_screened_head.hpp"
 #include "core/iu4_onfly.hpp"
+#include "hip/core/hw_queue_probe.hpp"
+#include "hip/core/screen_head_4bit.cuh"
 #include "hip/core/q8_soa_to_bf16.cuh"
 #include "hip/core/attn_splitkv_hip.cuh"
 #include "hip/core/nano_slot_kernels_hip.cuh"
@@ -82,7 +84,9 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #define STRIX_GN_API(x) cuda##x
 #endif
 #include "strix/spec/draft_shortlist.hpp"
+#include "spec/adaptive_mtp_planner.hpp"
 #ifdef STRIX_NEMOCHONK_VISION
+#include "vision/embedding_cache.hpp"
 #include "nemochonk/vision_adapter.hpp"
 #include "strix/vision/encoder.hpp"
 #include "strix/vision/gguf_weights.hpp"
@@ -2884,6 +2888,11 @@ struct CublasCtx {
             gpu::check(hipEventCreateWithFlags(&moe_join_ev[i], hipEventDisableTiming));
         }
         gpu::check(hipEventCreateWithFlags(&moe_fork_ev, hipEventDisableTiming));
+        if (const char *pq = strix::envcfg::lookup_unrecorded("STRIX_NANO_PROBE_HW_QUEUES");
+            pq != nullptr && pq[0] == '1') {
+            const auto rep = strix::hip::core::probe_streams_concurrent(moe_streams, kMoeStreams);
+            std::cout << rep.summary() << "\n";
+        }
     }
     ~CublasCtx() {
         if (c_bf16) (void)hipFree(c_bf16);
@@ -10112,7 +10121,7 @@ struct NanoRunner {
         bool captured = false;
         void reset() { pre_graph.reset(); post_graph.reset(); captured = false; }
     };
-    EpMtpGraphPair ep_mtp_graphs[4];
+    EpMtpGraphPair ep_mtp_graphs[5];
 #endif
 
     std::map<unsigned, std::unique_ptr<gpu::Recurrent<128, 64, 3, 4>>> gdp_state;
@@ -10146,7 +10155,7 @@ struct NanoRunner {
     STRIX_GN_API(Stream_t) stream = nullptr;
     CublasCtx cublas;
     DecodeGraph decode_graph;
-    DecodeGraph mtp_graphs[5]; // indexed by K in 1..4
+    DecodeGraph mtp_graphs[6]; // indexed by K in 1..5
     std::unique_ptr<MtpDrafter> mtp_drafter;
 #ifdef __HIPCC__
     struct NanoScreenedHead {
@@ -10156,15 +10165,63 @@ struct NanoRunner {
         static constexpr unsigned kCapacity = core::screened_head_plan::kCapacity;
         std::unique_ptr<gpu::Buffer<std::uint8_t>> data, scratch;
         std::unique_ptr<gpu::Buffer<float>> residual, amplitude;
+        std::unique_ptr<gpu::Buffer<float>> sh4_upper;
+        std::unique_ptr<gpu::Buffer<unsigned>> sh4_ids;
+        std::unique_ptr<gpu::Buffer<strix::hip::core::screen_head_4bit::State>> sh4_state;
+        strix::hip::core::screen_head_4bit::PlaneView sh4_view{};
+        strix::hip::core::screen_head_4bit::Bound sh4_bound{};
         PlaneView view{};
         core::screened_head::Bound bound{};
         HeadSpec head{};
         size_t total_bytes = 0, shared_limit = 0;
         unsigned max_lanes = 0;
+        bool is_4bit = false;
         bool ok = false;
 
         NanoScreenedHead(const void *dev_w, GgmlType w_type, unsigned rows, unsigned width, unsigned bits,
                          unsigned lanes, hipStream_t stream) {
+            if (bits == 4U) {
+                namespace sh4 = strix::hip::core::screen_head_4bit;
+                if (!sh4::width_supported(width) || rows == 0U) return;
+                sh4::Plane plane;
+                if (w_type == GgmlType::Q8_0) {
+                    const std::size_t q8_rb = std::size_t(width / 32U) * 34U;
+                    const auto *dev_q8 = reinterpret_cast<const std::uint8_t *>(dev_w);
+                    std::vector<std::uint8_t> host(std::size_t(rows) * q8_rb);
+                    gpu::check(hipMemcpyAsync(host.data(), dev_q8, host.size(), hipMemcpyDeviceToHost, stream));
+                    gpu::check(hipStreamSynchronize(stream));
+                    plane = sh4::build_plane_from_q8_0(host.data(), q8_rb, rows, width);
+                    head = HeadSpec{nullptr, rows, width, 0.0F, {}, dev_q8, q8_rb};
+                } else if (w_type == GgmlType::BF16) {
+                    const auto *dev_bf16 = reinterpret_cast<const std::uint16_t *>(dev_w);
+                    std::vector<std::uint16_t> host(std::size_t(rows) * width);
+                    gpu::check(hipMemcpyAsync(host.data(), dev_bf16, host.size() * sizeof(std::uint16_t),
+                                              hipMemcpyDeviceToHost, stream));
+                    gpu::check(hipStreamSynchronize(stream));
+                    plane = sh4::build_plane_from_bf16(host.data(), rows, width);
+                    head = HeadSpec{dev_bf16, rows, width, 0.0F};
+                } else {
+                    return;
+                }
+                if (!plane.usable) return;
+                data = std::make_unique<gpu::Buffer<std::uint8_t>>(plane.data.size());
+                data->put(plane.data);
+                residual = std::make_unique<gpu::Buffer<float>>(plane.residual.size());
+                residual->put(plane.residual);
+                amplitude = std::make_unique<gpu::Buffer<float>>(plane.amplitude.size());
+                amplitude->put(plane.amplitude);
+                sh4_upper = std::make_unique<gpu::Buffer<float>>(std::size_t(rows));
+                sh4_ids = std::make_unique<gpu::Buffer<unsigned>>(std::size_t(kCapacity));
+                sh4_state = std::make_unique<gpu::Buffer<sh4::State>>(1U);
+                sh4_view = plane.view(data->p, residual->p, amplitude->p);
+                sh4_bound = sh4::make_bound(width);
+                total_bytes = plane.bytes() + std::size_t(rows) * sizeof(float)
+                    + std::size_t(kCapacity) * sizeof(unsigned) + sizeof(sh4::State);
+                max_lanes = lanes;
+                is_4bit = true;
+                ok = true;
+                return;
+            }
             if (w_type == GgmlType::Q8_0) {
                 const std::size_t q8_rb = std::size_t(width / 32U) * 34U;
                 const auto *dev_q8 = reinterpret_cast<const std::uint8_t *>(dev_w);
@@ -10230,11 +10287,28 @@ struct NanoRunner {
         bool usable() const noexcept { return ok; }
         size_t device_bytes() const noexcept { return total_bytes; }
         hipError_t enqueue(const float *x, HipGreedyRowsReply *reply, hipStream_t s) const {
+            if (is_4bit) {
+                namespace sh4 = strix::hip::core::screen_head_4bit;
+                const hipError_t err = sh4::enqueue_screen_4bit_pass1_and_compact(
+                    sh4_view, sh4_bound, x, sh4_state->p, sh4_upper->p, sh4_ids->p, kCapacity, s);
+                if (err != hipSuccess) return err;
+                return sh4::enqueue_screen_4bit_pass2_argmax(
+                    sh4_state->p, sh4_ids->p, head.rows, head.width,
+                    head.q8_data, head.q8_row_bytes, head.bf16_data, x,
+                    &reply->token_id, &reply->value, &reply->bad, &reply->used_fallback, s);
+            }
             return core::hip_screened_head::enqueue_screened_greedy(
                 view, bound, head, x, scratch->p, kCapacity, reply, s);
         }
         hipError_t enqueue_lanes(const float *x, unsigned lanes, unsigned x_stride,
                                  HipGreedyRowsReply *replies, hipStream_t s) const {
+            if (is_4bit) {
+                for (unsigned i = 0U; i < lanes; ++i) {
+                    const hipError_t err = enqueue(x + std::size_t(i) * x_stride, replies + i, s);
+                    if (err != hipSuccess) return err;
+                }
+                return hipSuccess;
+            }
             const unsigned per = core::screened_head_plan::pass1_lanes(head.width, lanes, shared_limit);
             const core::screened_head_plan::Launch launch{
                 view, bound, head, x, scratch->p, kCapacity, lanes, x_stride, {}, per == 0U ? 1U : per};
@@ -10538,7 +10612,7 @@ struct NanoRunner {
     unsigned soa_argmax_blocks = 0;
     unsigned argmax_batch_cap = 16U;
     gpu::Buffer<float> d_batch_part_val, d_batch_best_val;
-    gpu::Buffer<unsigned> d_token_id, d_pos, d_mtp_pos[4], d_batch_part_id, d_batch_best_id, d_draft_ids, bad_flag;
+    gpu::Buffer<unsigned> d_token_id, d_pos, d_mtp_pos[6], d_batch_part_id, d_batch_best_id, d_draft_ids, bad_flag;
 
     NanoRunner(const ModelConfig &c, unsigned cap, bool graph = true, unsigned max_batch = 16U)
         : cfg(c), capacity(cap), use_graph(graph),
@@ -10548,7 +10622,8 @@ struct NanoRunner {
           argmax_batch_cap(std::max(16U, max_batch)),
           d_batch_part_val(size_t(argmax_batch_cap) * ((c.vocab + 7U) / 8U)), d_batch_best_val(argmax_batch_cap),
           d_token_id(1), d_pos(1),
-          d_mtp_pos{gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1)},
+          d_mtp_pos{gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1),
+                    gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1)},
           d_batch_part_id(size_t(argmax_batch_cap) * ((c.vocab + 7U) / 8U)), d_batch_best_id(argmax_batch_cap), d_draft_ids(16), bad_flag(1) {
         gpu::check(STRIX_GN_API(StreamCreateWithFlags)(&stream, STRIX_GN_API(StreamNonBlocking)));
         gpu::check(STRIX_GN_API(EventCreate)(&pe0));
@@ -11017,7 +11092,7 @@ struct NanoRunner {
     }
 #endif
 
-    DecodeGraph snap_graphs[4];
+    DecodeGraph snap_graphs[5];
     void restore_gdp_snap(unsigned snap_idx) {
         auto run_copies = [&]() {
             for (auto &[l, st] : gdp_state) {
@@ -11030,7 +11105,7 @@ struct NanoRunner {
                                                      STRIX_GN_API(MemcpyDeviceToDevice), stream));
             }
         };
-        if (use_graph && snap_idx < 4U) snap_graphs[snap_idx].launch(stream, run_copies);
+        if (use_graph && snap_idx < 5U) snap_graphs[snap_idx].launch(stream, run_copies);
         else run_copies();
     }
 
@@ -14402,7 +14477,7 @@ struct NanoRunner {
         if (dec_prof_active) dec_prof.output_head_bytes += out_w.dev->n;
     }
 
-    // Entire MTP draft+verify round for fixed K in [1..3] (100% CUDA Graph capturable!)
+    // Entire MTP draft+verify round for fixed K in [1..5] (100% CUDA Graph capturable!)
     void mtp_round_body(unsigned K, bool h_first) {
         const auto *emb_p = reinterpret_cast<const std::uint16_t *>(store.req("token_embd.weight").dev->p);
         const float *prev_h_ptr = mtp_prev_h.p;
@@ -14478,9 +14553,9 @@ struct NanoRunner {
         }
         // Build verify batch V = [next_id, draft[0..K-1]] at target pos = *d_pos + 1
         mtp_build_verify_ids_kernel<<<1, K + 1, 0, stream>>>(d_token_id.p, d_draft_ids.p, pf.d_tok_ids->p, K);
-        mtp_inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.p, d_mtp_pos[3].p, 1U);
+        mtp_inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.p, d_mtp_pos[5].p, 1U);
         prof_dec_mark(&dec_prof.draft_other_ms);
-        forward_batch_device(K + 1, d_mtp_pos[3].p, true);
+        forward_batch_device(K + 1, d_mtp_pos[5].p, true);
         argmax_batch_device(pf.h_all->p, K + 1);
         prof_dec_mark(&dec_prof.output_head_ms);
     }
@@ -14990,7 +15065,7 @@ inline int run_main(int argc, char **argv) {
     std::string profile = "fast";
     bool dense_fmt_set = false, draft_fmt_set = false, head_fmt_set = false, draft_head_fmt_set = false;
     bool screened_bits_set = false, mtp_draft_set = false, prefill_chunk_set = false;
-    bool use_graph = true, profile_prefill = false, profile_decode = false, mtp_h_first = false, mtp_pre_norm = false;
+    bool use_graph = true, profile_prefill = false, profile_decode = false, mtp_h_first = false, mtp_pre_norm = false, mtp_adaptive = false;
     int device = 0;
     [[maybe_unused]] int ep2_rank = -1;
     [[maybe_unused]] unsigned ep2_world = 1U;
@@ -15021,6 +15096,7 @@ inline int run_main(int argc, char **argv) {
         else if (a == "--stream-out") { stream_out_path = next(); stream_tokens = true; }
         else if (a == "--serve-stdin") serve_stdin = true;
         else if (a == "--mtp-draft" || a == "--mtp-max-drafts") { mtp_draft = unsigned(std::stoul(next())); mtp_draft_set = true; }
+        else if (a == "--mtp-adaptive") mtp_adaptive = true;
         else if (a == "--mtp-h-first") mtp_h_first = true;
         else if (a == "--mtp-pre-norm") mtp_pre_norm = true;
         else if (a == "--no-graph" || a == "--no-hip-graphs") use_graph = false;
@@ -15069,7 +15145,8 @@ inline int run_main(int argc, char **argv) {
                       << "  --stream                   Stream generated token text live to stdout (flushed)\n"
                       << "  --stream-out <path>        Stream generated token text live to file (flushed)\n"
                       << "  --serve-stdin              Keep model (+vision/MTP) loaded in VRAM and serve JSON-line requests on stdin\n"
-                      << "  --mtp-draft <K>            MTP draft depth 0..3 (default: 0 or 1 in fast/turbo w/ --mtp)\n"
+                      << "  --mtp-draft <K>            MTP draft depth 0..5 (default: 0 or 1 in fast/turbo w/ --mtp)\n"
+                      << "  --mtp-adaptive             Adapt MTP draft depth K in [0, --mtp-draft] online\n"
                       << "  --no-graph/--no-hip-graphs Disable CUDA/HIP Graphs\n"
                       << "  --profile-prefill          Print event-based prefill profile\n"
                       << "  --ep2-rank <0|1>           EP2 rank (with --ep2-peer)\n"
@@ -15125,7 +15202,7 @@ inline int run_main(int argc, char **argv) {
 #endif
               << ", mtp_draft=" << mtp_draft << ")\n";
 
-    if (mtp_draft > 3) throw std::invalid_argument("--mtp-draft must be in [0, 3]");
+    if (mtp_draft > 5) throw std::invalid_argument("--mtp-draft must be in [0, 5]");
     if (concurrency != 1U && concurrency != 2U && concurrency != 4U && concurrency != 8U &&
         concurrency != 16U && concurrency != 32U && concurrency != 64U)
         throw std::invalid_argument("--concurrency must be 1, 2, 4, 8, 16, 32, or 64");
@@ -15703,6 +15780,7 @@ inline int run_main(int argc, char **argv) {
         vision::EncoderWeights srv_ew;
         vision::EncoderConfig srv_ecfg{};
         std::unique_ptr<vision::EncoderBackend> srv_enc;
+        vision::EmbeddingCache srv_embed_cache;
         if (!vision_path.empty()) {
             const auto vt0 = Clock::now();
             srv_vw = std::make_unique<vision::GgufWeights>(std::filesystem::path(vision_path), vision_gguf_limits());
@@ -15782,6 +15860,7 @@ inline int run_main(int argc, char **argv) {
                 d_vision_rows.reset();
                 gpu::check(STRIX_GN_API(MemsetAsync)(runner.bad_flag.p, 0, sizeof(unsigned), runner.stream));
                 double encode_ms = 0.0;
+                std::uint64_t vis_cache_hits = 0U;
 
 #ifdef STRIX_NEMOCHONK_VISION
                 if (req.has_images && !req.images.empty()) {
@@ -15804,13 +15883,23 @@ inline int run_main(int argc, char **argv) {
                         std::ifstream imf(img_path, std::ios::binary);
                         if (!imf) throw std::runtime_error("vision: cannot open image " + img_path);
                         const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(imf)), {});
-                        const vision::Image img = vision::decode(bytes);
-                        const vision::PatchGrid grid = srv_adapter->patches(img);
-                        const vision::PositionInputs pos_in = srv_adapter->positions(srv_ecfg, srv_ew, grid);
-                        vision::EncoderOutput hidden = srv_enc->encode(grid, pos_in);
+                        const auto key = vision::EmbeddingCacheKey::make(bytes, srv_ecfg, srv_adapter->identity());
+                        auto cached = srv_embed_cache.get(key);
                         vision::ProjectedRows proj;
-                        srv_adapter->project(hidden, grid, *srv_enc, proj);
-                        const vision::SpanLayout lay = srv_adapter->layout(grid);
+                        vision::SpanLayout lay;
+                        if (cached) {
+                            ++vis_cache_hits;
+                            proj = cached->projected;
+                            lay = cached->layout;
+                        } else {
+                            const vision::Image img = vision::decode(bytes);
+                            const vision::PatchGrid grid = srv_adapter->patches(img);
+                            const vision::PositionInputs pos_in = srv_adapter->positions(srv_ecfg, srv_ew, grid);
+                            vision::EncoderOutput hidden = srv_enc->encode(grid, pos_in);
+                            srv_adapter->project(hidden, grid, *srv_enc, proj);
+                            lay = srv_adapter->layout(grid);
+                            srv_embed_cache.put(key, proj, lay);
+                        }
                         const auto img_tokens = build_image_prompt_tokens(lay.grid_h, lay.grid_w, srv_vcfg);
                         const size_t base_row = all_bf16.size() / srv_vcfg.text_hidden_size;
                         all_bf16.insert(all_bf16.end(), proj.bf16.begin(), proj.bf16.end());
@@ -15920,10 +16009,15 @@ inline int run_main(int argc, char **argv) {
                 size_t tlast_gen = 1U;
                 size_t trounds = 0U, tdrafted = 0U, taccepted = 0U;
                 if (use_mtp) {
-                    unsigned h_draft[4]{}, h_target[4]{};
+                    unsigned h_draft[5]{}, h_target[6]{};
+                    strix::spec::AdaptiveMtpConfig srv_ap_cfg;
+                    srv_ap_cfg.max_k = mtp_draft;
+                    strix::spec::AdaptiveMtpPlanner srv_mtp_planner(srv_ap_cfg);
                     while (tgen.size() < turn_max_tokens && tnext != set.cfg.eos_id) {
                         const unsigned remaining = unsigned(turn_max_tokens - tgen.size());
-                        const unsigned K = std::min(mtp_draft, remaining > 0 ? remaining - 1U : 0U);
+                        const unsigned K = mtp_adaptive
+                            ? srv_mtp_planner.choose_k(remaining, mtp_draft)
+                            : std::min(mtp_draft, remaining > 0 ? remaining - 1U : 0U);
                         if (K == 0U) {
                             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, &tnext, sizeof(unsigned),
                                                                  STRIX_GN_API(MemcpyHostToDevice), runner.stream));
@@ -15936,6 +16030,11 @@ inline int run_main(int argc, char **argv) {
                             gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
                             tgen.push_back(tnext);
                             temit(tnext);
+                            if (mtp_adaptive) {
+                                srv_mtp_planner.observe_acceptance(0U, 0U);
+                                ++tpos;
+                                if (remaining > 1U) continue;
+                            }
                             break;
                         }
                         const unsigned pos_m1 = tpos - 1U;
@@ -15959,6 +16058,7 @@ inline int run_main(int argc, char **argv) {
 
                         unsigned accepted = 0U;
                         while (accepted < K && h_target[accepted] == h_draft[accepted]) ++accepted;
+                        if (mtp_adaptive) srv_mtp_planner.observe_acceptance(K, accepted);
                         ++trounds;
                         tdrafted += K;
                         taccepted += accepted;
@@ -16050,6 +16150,7 @@ inline int run_main(int argc, char **argv) {
                           << ",\"decode_s\":" << tdecode_s
                           << ",\"decode_tps\":" << dtps
                           << ",\"mtp_acc\":" << mtp_acc
+                          << ",\"vis_cache_hits\":" << vis_cache_hits
                           << ",\"stop\":\"" << stop_reason << "\"}\n" << std::flush;
             } catch (const std::exception &ex) {
                 std::cout << "SERVE_ERROR {\"ok\":false,\"error\":\""
@@ -16388,10 +16489,15 @@ inline int run_main(int argc, char **argv) {
     if (use_mtp) {
         runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, mtp_draft + 1));
         runner.ensure_gdp_snaps(mtp_draft + 1);
-        unsigned h_draft[4]{}, h_target[4]{};
+        unsigned h_draft[5]{}, h_target[6]{};
+        strix::spec::AdaptiveMtpConfig ap_cfg;
+        ap_cfg.max_k = mtp_draft;
+        strix::spec::AdaptiveMtpPlanner mtp_planner(ap_cfg);
         while (generated.size() < max_tokens && next_id != set.cfg.eos_id) {
             const unsigned remaining = unsigned(max_tokens - generated.size());
-            const unsigned K = std::min(mtp_draft, remaining > 0 ? remaining - 1 : 0U);
+            const unsigned K = mtp_adaptive
+                ? mtp_planner.choose_k(remaining, mtp_draft)
+                : std::min(mtp_draft, remaining > 0 ? remaining - 1 : 0U);
             if (K == 0) {
                 gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, &next_id, sizeof(unsigned),
                                                      STRIX_GN_API(MemcpyHostToDevice), runner.stream));
@@ -16403,6 +16509,11 @@ inline int run_main(int argc, char **argv) {
                                                      STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
                 gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
                 generated.push_back(next_id);
+                if (mtp_adaptive) {
+                    mtp_planner.observe_acceptance(0U, 0U);
+                    ++pos;
+                    if (remaining > 1U) continue;
+                }
                 break;
             }
             const unsigned pos_m1 = pos - 1U;
@@ -16442,6 +16553,7 @@ inline int run_main(int argc, char **argv) {
 
             unsigned accepted = 0;
             while (accepted < K && h_target[accepted] == h_draft[accepted]) ++accepted;
+            if (mtp_adaptive) mtp_planner.observe_acceptance(K, accepted);
             ++mtp_rounds;
             mtp_drafted += K;
             mtp_accepted += accepted;
