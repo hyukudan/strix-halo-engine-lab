@@ -10766,6 +10766,13 @@ inline bool &moe_q8_1_turbo_default() {
     return enabled;
 }
 
+#ifdef __HIPCC__
+inline bool multi_q8_1_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_MULTI_Q8_1", false);
+    return enabled;
+}
+#endif
+
 inline bool moe_q8_1_enabled() {
     static const int env_override = []() {
         const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_Q8_1");
@@ -11462,6 +11469,28 @@ struct NanoRunner {
         std::unique_ptr<gpu::Buffer<float>> ep_tx_i8, ep_rx_i8;
 #endif
     } pf;
+
+#ifdef __HIPCC__
+    bool use_multi_q8_1(unsigned T) const {
+        return (T == 8U || T == 16U) && cfg.hidden % 64U == 0U && multi_q8_1_enabled();
+    }
+
+    template <int N>
+    void project_multi_q8_1(unsigned T, const float *x,
+                            const strix::core::act_q8_1::MultiOutput<N> &outputs) {
+        namespace act = strix::core::act_q8_1;
+        const size_t bytes = size_t(T) * cfg.hidden;
+        const size_t need = bytes + (bytes / 64U) * sizeof(float);
+        if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need)
+            pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(need / sizeof(_Float16));
+        auto *q = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
+        auto *scales = reinterpret_cast<float *>(q + bytes);
+        if (T == 8U)
+            act::dispatch_matmat_iu4_g64_soa_q8_1_multi<8>(outputs, x, q, scales, cfg.hidden, stream);
+        else
+            act::dispatch_matmat_iu4_g64_soa_q8_1_multi<16>(outputs, x, q, scales, cfg.hidden, stream);
+    }
+#endif
 
     // Single-token decode & MTP scratch
     gpu::Buffer<float> x_buf, mtp_emb_buf, mtp_prev_h, mtp_h_out;
@@ -13071,7 +13100,17 @@ struct NanoRunner {
             static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
             static const bool use_dense_a4w4 = dense_iu4a4_enabled();
             const bool hip_fused_gdp6 = (!multislot && !force_dense_bf16 && !use_dense_a4w4 && gdp_iu4 && T >= 16U && (GH == 24U || GH == 12U) && (cfg.hidden % 128U) == 0U);
-            if (hip_fused_gdp6) {
+            if (gdp_iu4 && use_multi_q8_1(T)) {
+                // Projection only. Leave hip_did_fused_gdp6 false for GDP packing.
+                project_multi_q8_1<6>(T, pf.x->p, {{
+                    {store.req(p + "attn_q.weight").dev->p, pf.gdp_q->p, GH * 128U},
+                    {store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, GH * 384U},
+                    {store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, GH * 192U},
+                    {store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p, GH * 3U},
+                    {store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, GH},
+                    {store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, GH * 64U},
+                }});
+            } else if (hip_fused_gdp6) {
                 const size_t n = size_t(T) * cfg.hidden;
                 if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
                     pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(n);
@@ -13476,6 +13515,16 @@ struct NanoRunner {
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_v.weight").dev->p), pf.attn_v->p, rv,
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "indexer.attn_k.weight").dev->p), pf.idx_k->p, ri,
                 pf.x->p, cfg.hidden);
+#ifdef __HIPCC__
+        } else if (attn_all_same && attn_dt == GgmlType::IU4_G64_SOA && use_multi_q8_1(T)) {
+            project_multi_q8_1<4>(T, pf.x->p, {{
+                {store.req(p + "attn_q.weight").dev->p, pf.attn_q->p, AH * cfg.head_dim},
+                {store.req(p + "attn_k.weight").dev->p, pf.attn_k->p, cfg.head_dim},
+                {store.req(p + "attn_v.weight").dev->p, pf.attn_v->p, cfg.head_dim},
+                {skip_indexer ? nullptr : store.req(p + "indexer.attn_k.weight").dev->p,
+                 skip_indexer ? nullptr : pf.idx_k->p, skip_indexer ? 0U : cfg.idx_dim},
+            }});
+#endif
         } else if (attn_bf16 && ((T >= 2 && T <= 4)
 #ifndef __HIPCC__
                                  || T == 8
@@ -13936,6 +13985,18 @@ struct NanoRunner {
                 pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, pf.moe_ids->p,
                 pf.moe_weights->p);
             prof_dec_mark(&dec_prof.moe_topk_ms);
+#ifdef __HIPCC__
+        } else if (moe_pair_same && moe_pair_dt == GgmlType::IU4_G64_SOA && use_multi_q8_1(T)) {
+            project_multi_q8_1<2>(T, pf.shortcut->p, {{
+                {store.req(p + "ffn_gate_inp.weight").dev->p, pf.moe_logits->p, cfg.experts},
+                {store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent},
+            }});
+            prof_dec_mark(&dec_prof.moe_gate_ms);
+            route_fast_batch_kernel<<<T, 32, 0, stream>>>(
+                pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, pf.moe_ids->p,
+                pf.moe_weights->p);
+            prof_dec_mark(&dec_prof.moe_topk_ms);
+#endif
         } else if (((T >= 2 && T <= 4) || T == 8) && (moe_pair_bf16 ||
 #ifndef __HIPCC__
                    (moe_pair_same &&
@@ -14641,17 +14702,30 @@ struct NanoRunner {
                         const float *z_p = pf.moe_z->p + size_t(off) * cfg.latent;
                         float *act_p = pf.moe_act->p + size_t(off) * cfg.top_k * INTER;
                         float *slots_p = pf.moe_slots->p + size_t(off) * cfg.top_k * cfg.latent;
-                        q8::launch_moe_dedup_slots256_q8_1<MW>(
-                            ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p, stream);
+                        // Select the mask producer and all consumers together, before chunking.
+                        const bool narrow = T <= 8U && total_slots <= 128U;
+                        if (narrow) {
+                            strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
+                                ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                        } else {
+                            q8::launch_moe_dedup_slots256_q8_1<MW>(
+                                ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p, stream);
+                        }
                         q8::launch_quantize_moe_act_q8_1_g64(
                             z_p, q_buf, sz_buf, tc, cfg.latent, stream);
                         if (up_exps.dtype == GgmlType::MXFP4_SOA) {
-                            q8::launch_moe_mxfp4_soa_up_dedup256_q8_1_nolocal<8, 8, MW>(
+                            const auto project = narrow
+                                ? q8::launch_moe_mxfp4_soa_up_dedup128_q8_1<16, 8>
+                                : q8::launch_moe_mxfp4_soa_up_dedup256_q8_1_nolocal<8, 8, MW>;
+                            project(
                                 up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sz_buf, act_p, cfg.experts, cfg.latent, INTER, cfg.top_k,
                                 cfg.expert_clamp, dedup_grid_y, stream);
                         } else {
-                            q8::launch_moe_b17_up_dedup256_q8_1_nolocal<8, 8, MW>(
+                            const auto project = narrow
+                                ? q8::launch_moe_b17_up_dedup128_q8_1<16, 8>
+                                : q8::launch_moe_b17_up_dedup256_q8_1_nolocal<8, 8, MW>;
+                            project(
                                 up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sz_buf, act_p, cfg.latent, INTER, cfg.top_k,
                                 cfg.expert_clamp, dedup_grid_y, stream, cfg.experts);
@@ -14659,12 +14733,18 @@ struct NanoRunner {
                         q8::launch_quantize_moe_act_q8_1_g64(
                             act_p, q_buf, sact_buf, slot_count, INTER, stream);
                         if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
-                            q8::launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal<8, 8, MW>(
+                            const auto project = narrow
+                                ? q8::launch_moe_mxfp4_soa_down_dedup128_q8_1<16, 8>
+                                : q8::launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal<8, 8, MW>;
+                            project(
                                 dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sact_buf, slots_p, cfg.experts, INTER, cfg.latent,
                                 dedup_grid_y, stream);
                         } else {
-                            q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, 8, MW>(
+                            const auto project = narrow
+                                ? q8::launch_moe_b17_down_dedup128_q8_1<16, 8>
+                                : q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, 8, MW>;
+                            project(
                                 dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sact_buf, slots_p, INTER, cfg.latent,
                                 dedup_grid_y, stream, cfg.experts);
