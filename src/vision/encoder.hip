@@ -530,6 +530,63 @@ __global__ __launch_bounds__(256) void staged_kernel(StageArgs a) {
     tall::core<TC>(nullptr, a.in, a.rows, cols, lds, StageStore<Gelu>{a}, a.skip);
 }
 
+// SwiGLU in the store of the first staged MLP GEMM: reads X16Cols FP16 tiled input and writes
+// X16Cols FP16 tiled activation directly, avoiding FP32->FP16 reconversion across K steps.
+// A work-group of TC column tiles covers TC / 2 output tiles (tiles = mlp_width / 16).
+struct StagePairArgs {
+    const _Float16 *x, *w;
+    const float* bias;
+    _Float16* act;
+    unsigned* failure;
+    unsigned in, rows, tile_rows, tiles, tile0, pitch, gate_first;
+    float scale, limit;
+    bool skip;
+};
+template <unsigned TC> struct StagePairCols {
+    static constexpr bool kColumnFast = true;
+    const StagePairArgs& a;
+    __device__ __forceinline__ tall::ColumnTile tile(unsigned i) const {
+        const unsigned t = i % TC, ot = a.tile0 + i / TC * (TC / 2U) + t % (TC / 2U);
+        const bool live = ot < a.tiles;
+        const unsigned o = live ? ot : a.tiles - 1U, u = o + (t >= TC / 2U ? a.tiles : 0U);
+        return {a.w + static_cast<std::size_t>(u) * 16U * a.in, nullptr, 0U, live};
+    }
+};
+template <unsigned TC> struct StagePairStore {
+    const StagePairArgs& a;
+    unsigned bad = 0;
+    struct Tile {
+        unsigned col;
+        float gate_bias, up_bias;
+    };
+    __device__ __forceinline__ Tile open(unsigned i, const tall::ColumnTile&, unsigned c) const {
+        const unsigned col = (a.tile0 + i / TC * (TC / 2U) + i % TC) * 16U + c;
+        const unsigned other = a.tiles * 16U + col;
+        return {col, a.bias[a.gate_first ? col : other], a.bias[a.gate_first ? other : col]};
+    }
+    __device__ __forceinline__ void put_pair(const Tile& t, unsigned r, float first, float second) {
+        float g = (a.gate_first ? first : second) * a.scale + t.gate_bias;
+        float u = (a.gate_first ? second : first) * a.scale + t.up_bias;
+        if (a.limit > 0.0F) {
+            g = fminf(g, a.limit);
+            u = fminf(fmaxf(u, -a.limit), a.limit);
+        }
+        const float y = g / (1.0F + expf(-g)) * u;
+        if (!__builtin_isfinite(y)) bad = 1U;
+        put_operand(a.act, r, t.col, 0U, a.pitch, y);
+    }
+    __device__ __forceinline__ void close() const {
+        if (bad) atomicOr(a.failure, kNonfinite);
+    }
+    template <class F> __device__ __forceinline__ void run(F&& f) { f(*this); }
+};
+template <unsigned TC>
+__global__ __launch_bounds__(256) void staged_pair_kernel(StagePairArgs a) {
+    __shared__ tall::Storage<TC> lds;
+    const tall::X16Cols<StagePairCols<TC>> cols{{a}, a.x, a.tile_rows};
+    tall::core<TC>(nullptr, a.in, a.rows, cols, lds, StagePairStore<TC>{a}, a.skip);
+}
+
 struct ActArgs {
     const float* mid;   // [rows][mstride] raw GEMM sums
     float* out;         // [rows][ostride]
@@ -1116,6 +1173,27 @@ struct Encoder::Impl {
             }
         }
     }
+    void staged_pair(const Panel& p, const _Float16* x, unsigned tile_rows, unsigned rows, _Float16* act,
+                     unsigned pitch, bool gate_first, float limit) const {
+#if defined(STRIX_HAS_WMMA_F16_W32) || defined(__gfx1151__) || defined(__HIP_PLATFORM_AMD__)
+        const bool tail = tall::tail_policy();
+        const unsigned cap = std::min(65535U * tall::kRows, std::max(128U, static_cast<unsigned>(0xFFFFFFFFULL / (4ULL * p.inp)) / 128U * 128U));
+        for (unsigned r0 = 0; r0 < rows; r0 += cap) {
+            const unsigned nr = std::min(cap, rows - r0), gy = (nr + tall::kRows - 1U) / tall::kRows;
+            StagePairArgs a{x + std::size_t{r0} * 64U, p.w.as<const _Float16>(), p.b.as<const float>(),
+                            act + std::size_t{r0} * 64U, failure.as<unsigned>(), p.inp, nr, tile_rows,
+                            p.n / 32U, 0U, pitch, gate_first ? 1U : 0U, p.inv, limit, tail};
+            // Like staged(), X16Cols loads A fragments from global memory, so cap at TC=4 (2 output tiles per WG).
+            const unsigned full = a.tiles / 2U;
+            if (full) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (staged_pair_kernel<4>), dim3(full, gy), dim3(256), 0, stream, a);
+            a.tile0 = full * 2U;
+            if (a.tiles % 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (staged_pair_kernel<2>), dim3(1U, gy), dim3(256), 0, stream, a);
+        }
+#else
+        (void)p; (void)x; (void)tile_rows; (void)rows; (void)act; (void)pitch; (void)gate_first; (void)limit;
+        throw std::logic_error("vision encoder: staged SwiGLU requires gfx1151 / WMMA F16 W32");
+#endif
+    }
     template <class Out>
     void norm(const float* x, Out* y, unsigned pitch, unsigned rows, const Dev& w, const Dev& b) const {
         const unsigned layer = cfg.norm == EncoderConfig::Norm::layernorm ? 1U : 0U;
@@ -1496,7 +1574,11 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
             if (g.stage_f16) {
                 auto* const tile = reinterpret_cast<_Float16*>(act);
                 const auto* const input = reinterpret_cast<const _Float16*>(nrm) + std::size_t{r0} * 64U;
-                im.staged<true>(B.mlp1, input, N, nr, nullptr, g.chunk, false, tile);
+                if (mode == 2U) {
+                    im.staged_pair(B.mlp1, input, N, nr, tile, g.chunk, c.swiglu_gate_first, c.swiglu_limit);
+                } else {
+                    im.staged<true>(B.mlp1, input, N, nr, nullptr, g.chunk, false, tile);
+                }
                 im.staged(B.mlp2, tile, g.chunk, nr, x + std::size_t{r0} * g.wp, g.wp, true);
                 return;
             }

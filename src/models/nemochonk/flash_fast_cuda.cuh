@@ -20,8 +20,10 @@
 #include "cuda/core/common.cuh"
 #include "cuda/core/attn_mqa_h4.cuh"
 #include "cuda/core/dense/bf16_gemv.cuh"
+#include "cuda/core/hybrid_rot_lut_cuda.cuh"
 #include "nemochonk/reference.hpp"
 #include "ragged_bank.cuh"
+#include "spec/adaptive_mtp_planner.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/exec/gpu_rows.cuh"
@@ -2536,6 +2538,8 @@ class FlashFastCudaRunner {
 
     std::vector<CudaLayer> layers_;
     std::unique_ptr<CudaMTP> mtp_;
+    strix::spec::AdaptiveMtpPlanner adaptive_mtp_planner_{};
+    bool adaptive_mtp_enabled_ = false; // opt-in; default preserves fixed mtp_k_ behavior
     DevBuf<float> final_norm_;
     ReadCoeff final_read_{};
     Bf16Mat lm_head_;
@@ -3045,6 +3049,29 @@ class FlashFastCudaRunner {
             return res;
         }();
         return enabled;
+    }
+    // Opt-in prefill imma_walk gate for rot-lut275/325 (n_rows >= 8).
+    // Default OFF so the existing MXFP4 prefill path is completely unchanged.
+    static bool rotlut_imma_enabled() {
+        static const bool enabled = [] {
+            const char *v = strix::envcfg::lookup_unrecorded("STRIX_F422_ROTLUT_IMMA");
+            const bool res = (v && *v && std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0);
+            strix::envcfg::record("STRIX_F422_ROTLUT_IMMA", v, res ? "1" : "0");
+            return res;
+        }();
+        return enabled;
+    }
+    static bool use_rotlut_imma_prefill(unsigned n_rows) {
+        return rotlut_imma_enabled() && n_rows >= 8U;
+    }
+    template <unsigned Bits, class Epilogue, class SlotLookup>
+    static cudaError_t launch_rotlut_imma_prefill(
+        const strix::cuda::core::hybrid_rot_lut::PrefillImmaArgs<SlotLookup> &args,
+        unsigned n_groups,
+        unsigned z_tiles,
+        cudaStream_t stream) {
+        return strix::cuda::core::hybrid_rot_lut::launch_prefill_imma_slot<Bits, Epilogue, SlotLookup>(
+            args, n_groups, z_tiles, stream);
     }
     void launch_ts_expert(int g, unsigned eid, std::size_t w1_bytes, std::size_t w2_bytes, unsigned T = 1U) {
         const unsigned n_rows = exp_cnt_[eid];
@@ -4022,6 +4049,28 @@ class FlashFastCudaRunner {
     bool has_mtp() const { return mtp_ != nullptr; }
     unsigned mtp_used() const { return mtp_ ? mtp_->dsa->used : 0U; }
     void set_mtp_used(unsigned u) { if (mtp_) mtp_->dsa->used = u; }
+    void set_adaptive_mtp(bool enable, strix::spec::AdaptiveMtpConfig cfg = {}) {
+        adaptive_mtp_enabled_ = enable;
+        adaptive_mtp_planner_ = strix::spec::AdaptiveMtpPlanner(cfg);
+    }
+    bool adaptive_mtp_enabled() const { return adaptive_mtp_enabled_; }
+    strix::spec::AdaptiveMtpPlanner &adaptive_mtp_planner() { return adaptive_mtp_planner_; }
+    const strix::spec::AdaptiveMtpPlanner &adaptive_mtp_planner() const { return adaptive_mtp_planner_; }
+    unsigned suggest_mtp_k(unsigned remaining_tokens,
+                           unsigned hard_cap = strix::spec::kMaxAdaptiveMtpK) {
+        if (!adaptive_mtp_enabled_ || !mtp_) {
+            return remaining_tokens > 1U ? std::min({mtp_k_, hard_cap, remaining_tokens - 1U}) : 0U;
+        }
+        return adaptive_mtp_planner_.choose_k(remaining_tokens, std::min(mtp_k_, hard_cap));
+    }
+    void observe_mtp_round(unsigned drafted_k,
+                           unsigned accepted,
+                           double total_draft_ms = -1.0,
+                           double verify_ms = -1.0,
+                           double rollback_ms = -1.0) {
+        if (!adaptive_mtp_enabled_) return;
+        adaptive_mtp_planner_.observe_round(drafted_k, accepted, total_draft_ms, verify_ms, rollback_ms);
+    }
     void warm_mtp_kv_from_ver_hidden(unsigned ver_row, unsigned token_id, unsigned pos) {
         if (!mtp_ || !mtp_->dsa) return;
         auto &d = *mtp_->dsa;
