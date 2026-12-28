@@ -12024,6 +12024,29 @@ struct NanoRunner {
 
 #if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
     std::unordered_map<unsigned, std::unique_ptr<strix::cuda::core::nvfp4::sm120::FourLtFp8Soa>> fp8_soa_cache;
+    struct Fp8Padding {
+        std::unique_ptr<gpu::Buffer<float>> x, y;
+        const float *source = nullptr;
+        size_t capacity = 0;
+        unsigned live = 0, stride = 0;
+
+        void reserve(unsigned width, unsigned k, unsigned rows, cudaStream_t stream) {
+            if (capacity < size_t(width) * k) {
+                // End every live input at the same boundary. Its zero tail is never overwritten.
+                capacity = size_t(width) * k;
+                const size_t tail = size_t(15) * k;
+                x = std::make_unique<gpu::Buffer<float>>(capacity + tail);
+                gpu::check(cudaMemsetAsync(x->p + capacity, 0, tail * sizeof(float), stream));
+                source = nullptr;
+            }
+            if (!y || y->n < size_t(width) * rows)
+                y = std::make_unique<gpu::Buffer<float>>(size_t(width) * rows);
+        }
+    };
+    // Keep captured addresses stable across different graph widths.
+    std::unordered_map<unsigned, Fp8Padding> fp8_padding;
+    static unsigned fp8_width(unsigned T) { return (T + 15U) & ~15U; }
+
     bool use_fp8_dense() const {
         static const bool force_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
         return !force_bf16;
@@ -12040,10 +12063,11 @@ struct NanoRunner {
         return slot.get();
     }
     void warmup_fp8_dense(unsigned T, const ResidentStore *target = nullptr) {
-        if (!use_fp8_dense() || T <= 8U || (T % 16U) != 0U) return;
-        auto *fp8 = get_fp8_soa(T);
+        if (!use_fp8_dense() || T <= 8U) return;
+        auto *fp8 = get_fp8_soa(fp8_width(T));
         if (!fp8) return;
         const ResidentStore &st = target ? *target : store;
+        unsigned max_rows = 0;
         for (const auto &kv : st.map) {
             const auto &rt = kv.second;
             if (rt.dtype != GgmlType::IU4_G64_SOA && rt.dtype != GgmlType::Q8_0_SOA) continue;
@@ -12053,6 +12077,7 @@ struct NanoRunner {
             const unsigned n = unsigned(rt.info->dims[1]);
             if ((n % 128U) != 0U || (k % 256U) != 0U) continue;
             if (k > fp8->max_k_dim()) continue;
+            max_rows = std::max(max_rows, n);
             const auto *bytes = static_cast<const std::uint8_t *>(rt.dev->p);
             const size_t need = size_t(n) * k;
             if (rt.dtype == GgmlType::IU4_G64_SOA) {
@@ -12061,6 +12086,8 @@ struct NanoRunner {
                 fp8->warmup_q8(bytes, reinterpret_cast<const __half *>(bytes + need), n, k, stream);
             }
         }
+        if (max_rows && T != fp8_width(T))
+            fp8_padding[fp8_width(T)].reserve(fp8_width(T), fp8->max_k_dim(), max_rows, stream);
     }
     void stage_weight_bf16_cuda(const ResidentTensor &rt, unsigned rows, unsigned k, std::uint16_t *dst) const {
         const size_t need = size_t(rows) * k;
@@ -12165,21 +12192,42 @@ struct NanoRunner {
 #endif
             if (type == GgmlType::Q8_0_SOA || type == GgmlType::IU4_G64_SOA) {
 #ifndef __HIPCC__
-                if (use_fp8_dense() && (T % 16U) == 0U && (rows % 128U) == 0U && (k % 256U) == 0U) {
-                    if (auto *fp8 = get_fp8_soa(T)) {
+                if (use_fp8_dense() && T > 8U && (rows % 128U) == 0U && (k % 256U) == 0U) {
+                    const unsigned width = fp8_width(T);
+                    if (auto *fp8 = get_fp8_soa(width); fp8 && k <= fp8->max_k_dim()) {
+                        const float *input = X;
+                        float *output = Y;
+                        bool reuse = reuse_x_bf16;
+                        if (width != T) {
+                            auto &pad = fp8_padding[width];
+                            pad.reserve(width, k, rows, stream);
+                            const size_t live = size_t(T) * k;
+                            float *staged = pad.x->p + (pad.capacity - live);
+                            reuse = reuse && pad.source == X && pad.live == T && pad.stride == k;
+                            if (!reuse) {
+                                gpu::check(cudaMemcpyAsync(staged, X, live * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                                pad.source = X;
+                                pad.live = T;
+                                pad.stride = k;
+                            }
+                            input = staged;
+                            output = pad.y->p;
+                        }
                         const auto *bytes = static_cast<const std::uint8_t *>(w);
                         const size_t need = size_t(rows) * k;
                         bool ok = false;
                         if (type == GgmlType::IU4_G64_SOA) {
                             ok = fp8->project_iu4(
                                 bytes, reinterpret_cast<const __half *>(bytes + need / 2U),
-                                X, Y, rows, k, T, stream, reuse_x_bf16);
+                                input, output, rows, k, width, stream, reuse);
                         } else {
                             ok = fp8->project_q8(
                                 bytes, reinterpret_cast<const __half *>(bytes + need),
-                                X, Y, rows, k, T, stream, reuse_x_bf16);
+                                input, output, rows, k, width, stream, reuse);
                         }
                         if (ok) {
+                            if (width != T)
+                                gpu::check(cudaMemcpyAsync(Y, output, size_t(T) * rows * sizeof(float), cudaMemcpyDeviceToDevice, stream));
                             if (clamp >= 0.f) {
                                 const size_t n = size_t(T) * rows;
                                 apply_sq_clamp_inplace_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
@@ -12997,7 +13045,7 @@ struct NanoRunner {
                 x_cast = !use_dense_a4w4;
 #else
                 const auto dt_q = store.req(p + "attn_q.weight").dtype;
-                const bool fp8_active = use_fp8_dense() && (T % 16U) == 0U &&
+                const bool fp8_active = use_fp8_dense() && T > 8U &&
                                         (dt_q == GgmlType::IU4_G64_SOA || dt_q == GgmlType::Q8_0_SOA);
                 if (!fp8_active) {
                     const size_t n_b = size_t(T) * cfg.hidden;
@@ -13915,7 +13963,7 @@ struct NanoRunner {
 #endif
 #if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
             static const bool pf_pair = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_PF_PAIR") == nullptr);
-            const bool pair_fp8 = use_fp8_dense() && (T % 16U) == 0U &&
+            const bool pair_fp8 = use_fp8_dense() && T > 8U &&
                                   (moe_pair_dt == GgmlType::IU4_G64_SOA || moe_pair_dt == GgmlType::Q8_0_SOA);
             if (!pair_fp8 && pf_pair && T > 8 && (moe_pair_dt == GgmlType::IU4_G64_SOA || moe_pair_dt == GgmlType::Q8_0_SOA || moe_pair_dt == GgmlType::BF16)) {
                 const unsigned r0 = cfg.experts, r1 = cfg.latent, tot_r = r0 + r1;
@@ -17198,9 +17246,9 @@ inline int run_main(int argc, char **argv) {
         runner.cublas.gemm_bf16_f32(runner.pf.x_bf16->p, runner.pf.x_bf16->p, runner.pf.y->p, 64, 64, 64, runner.stream);
         gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
     }
-    if (dense_fmt != DenseFmt::BF16 && prompt.size() >= 16U) {
+    if (dense_fmt != DenseFmt::BF16 && prompt.size() > 8U) {
         const unsigned warm_t = unsigned(std::min<size_t>(runner.prefill_chunk, prompt.size()));
-        runner.warmup_fp8_dense((warm_t / 16U) * 16U);
+        runner.warmup_fp8_dense(warm_t);
     }
     if (concurrency >= 16U || (concurrency > 1U && use_mtp && (concurrency * 2U) >= 16U)) {
         if (!runner.pf.w_bf16_tmp || runner.pf.w_bf16_tmp->n < 12288ULL * 4096ULL)
@@ -17974,7 +18022,7 @@ inline int run_main(int argc, char **argv) {
                 // A compacted FP8 width needs its own workspace and autotuning
                 // before capture, just like the initial width at startup.
                 if (!runner.multislot_decode_graph.captured && active_c < concurrency &&
-                    dense_fmt != DenseFmt::BF16 && active_c % 16U == 0U)
+                    dense_fmt != DenseFmt::BF16 && active_c > 8U)
                     runner.warmup_fp8_dense(active_c);
 #endif
                 // On HIP, init_multislot() pre-allocates pf.hip_x16_tmp / pf.hip_x16_act
