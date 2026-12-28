@@ -1135,15 +1135,18 @@ __device__ __forceinline__ void cuda_load_x_to_half_smem(const float *__restrict
                                                          unsigned k) {
     const unsigned n32 = k >> 5U;
     const unsigned k2p = n32 * 17U;
-    const unsigned total = BM * n32 * 16U;
+    const unsigned row_pairs = n32 << 4U;
     __half2 *s2 = reinterpret_cast<__half2 *>(s_xh);
-    for (unsigned idx = threadIdx.x; idx < total; idx += blockDim.x) {
-        const unsigned m = idx / (n32 * 16U);
-        const unsigned rem = idx - m * (n32 * 16U);
-        const unsigned j = rem >> 4U;
-        const unsigned t = rem & 15U;
-        const float2 v = __ldg(reinterpret_cast<const float2 *>(X + size_t(m) * k + (j << 5U) + (t << 1U)));
-        s2[size_t(m) * k2p + j * 17U + t] = __float22half2_rn(v);
+#pragma unroll
+    for (unsigned m = 0; m < BM; ++m) {
+        const float *Xm = X + size_t(m) * k;
+        __half2 *sm = s2 + size_t(m) * k2p;
+        for (unsigned rem = threadIdx.x; rem < row_pairs; rem += blockDim.x) {
+            const unsigned j = rem >> 4U;
+            const unsigned t = rem & 15U;
+            const float2 v = __ldg(reinterpret_cast<const float2 *>(Xm + (j << 5U) + (t << 1U)));
+            sm[j * 17U + t] = __float22half2_rn(v);
+        }
     }
     __syncthreads();
 }
@@ -6533,23 +6536,39 @@ __global__ void route_dedup_fast_batch_kernel(float *__restrict__ logits_b, cons
             if (lane == 0) {
                 ids[j] = best_idx;
                 s_ids[wid * k + j] = best_idx;
-                a = fminf(a, 0.f) - log1pf(expf(-fabsf(a)));
+                a = fminf(a, 0.f) - __logf(1.f + __expf(-fabsf(a)));
                 weights[j] = a;
                 peak = fmaxf(peak, a);
             }
         }
         if (lane == 0) {
             float sum = 0.f;
-            for (unsigned j = 0; j < k; ++j) { const float e = expf(weights[j] - peak); weights[j] = e; sum += e; }
-            for (unsigned j = 0; j < k; ++j) weights[j] /= sum;
+            for (unsigned j = 0; j < k; ++j) { const float e = __expf(weights[j] - peak); weights[j] = e; sum += e; }
+            const float inv_sum = 1.f / sum;
+            for (unsigned j = 0; j < k; ++j) weights[j] *= inv_sum;
         }
     }
     __syncthreads();
     if (wid != 0U) return;
     const unsigned total_slots = T * k;
+    const unsigned e_lo = (lane < total_slots) ? s_ids[lane] : 0xffffffffU;
+    if (total_slots <= 32U) {
+        if (lane < total_slots) {
+            const unsigned active = (total_slots == 32U) ? 0xffffffffU : ((1U << total_slots) - 1U);
+            const unsigned m = __match_any_sync(active, e_lo);
+            const bool is_head = (__ffs(m) - 1 == int(lane));
+            const unsigned head_mask = __ballot_sync(active, is_head);
+            if (is_head) {
+                const unsigned out_idx = unsigned(__popc(head_mask & ((1U << lane) - 1U)));
+                d_uniq_eid[out_idx] = e_lo;
+                d_uniq_mask[out_idx] = std::uint64_t(m);
+            }
+            if (lane == 0U) *d_uniq_count = unsigned(__popc(head_mask));
+        }
+        return;
+    }
     unsigned done_lo = 0U, done_hi = 0U;
     unsigned ucount = 0U;
-    const unsigned e_lo = (lane < total_slots) ? s_ids[lane] : 0xffffffffU;
     const unsigned e_hi = (lane + 32U < total_slots) ? s_ids[lane + 32U] : 0xffffffffU;
     for (unsigned s0 = 0U; s0 < total_slots; ++s0) {
         const bool already = (s0 < 32U) ? (((done_lo >> s0) & 1U) != 0U)
@@ -10715,7 +10734,7 @@ struct NanoRunner {
 #ifndef __HIPCC__
         if (split_kv_enabled && cfg.head_dim == strix::cuda::core::attn_splitkv::kHeadDim) {
             const unsigned t_sk = std::min<unsigned>(max_t, 16U);
-            const size_t n_ml = size_t(t_sk) * local_attn_heads * strix::cuda::core::attn_splitkv::kDefaultSplits;
+            const size_t n_ml = size_t(t_sk) * local_attn_heads * strix::cuda::core::attn_splitkv::kMaxSplits;
             pf.attn_splitkv_m = std::make_unique<gpu::Buffer<float>>(n_ml);
             pf.attn_splitkv_l = std::make_unique<gpu::Buffer<float>>(n_ml);
             pf.attn_splitkv_o = std::make_unique<gpu::Buffer<float>>(
@@ -12730,8 +12749,8 @@ struct NanoRunner {
                 auto launch = [&](auto iu4_tag, auto bm_tag) {
                     const unsigned h2_smem = decltype(iu4_tag)::value ? iu4_h2_smem_bytes(T, cfg.hidden) : 0U;
                     if constexpr (decltype(iu4_tag)::value)
-                        ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, 8, decltype(bm_tag)::value>, h2_smem);
-                    matmat_soa_pair_cuda_kernel<decltype(iu4_tag)::value, 8, decltype(bm_tag)::value><<<(cfg.experts + cfg.latent + 7) / 8, 256, h2_smem, stream>>>(
+                        ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, 4, decltype(bm_tag)::value>, h2_smem);
+                    matmat_soa_pair_cuda_kernel<decltype(iu4_tag)::value, 4, decltype(bm_tag)::value><<<(cfg.experts + cfg.latent + 3) / 4, 128, h2_smem, stream>>>(
                         tg.dev->p, pf.moe_logits->p, cfg.experts,
                         store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
                         pf.shortcut->p, cfg.hidden);
@@ -12775,7 +12794,7 @@ struct NanoRunner {
             prof_dec_mark(&dec_prof.moe_gate_ms);
 #ifndef __HIPCC__
             if (cfg.experts <= 512U && T * cfg.top_k <= 64U) {
-                route_dedup_fast_batch_kernel<<<1, 32U * 4U, 0, stream>>>(
+                route_dedup_fast_batch_kernel<<<1, 32U * T, 0, stream>>>(
                     pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, T,
                     pf.moe_ids->p, pf.moe_weights->p,
                     pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
@@ -14827,7 +14846,7 @@ inline int run_main(int argc, char **argv, Ep2Factory ep2_factory = {}) {
 inline int run_main(int argc, char **argv) {
 #endif
     std::vector<std::string> shard_paths;
-    std::string model_dir, mtp_path, prompt_ids_str = "1";
+    std::string model_dir, mtp_path, prompt_ids_str = "1", prompt_ids_file;
     std::string vision_path, stream_out_path;
     std::vector<std::string> image_paths;
     bool prompt_ids_set = false, stream_tokens = false;
@@ -14868,6 +14887,7 @@ inline int run_main(int argc, char **argv) {
         if (a == "--model" || a == "--model-dir") model_dir = next();
         else if (a == "--shard") shard_paths.push_back(next());
         else if (a == "--prompt-ids") { prompt_ids_str = next(); prompt_ids_set = true; }
+        else if (a == "--prompt-ids-file") { prompt_ids_file = next(); prompt_ids_set = true; }
         else if (a == "--prompt-fill") prompt_fill = unsigned(std::stoul(next()));
         else if (a == "--max-tokens" || a == "--tokens") max_tokens = unsigned(std::stoul(next()));
         else if (a == "--ctx") ctx = unsigned(std::stoul(next()));
@@ -15147,6 +15167,11 @@ inline int run_main(int argc, char **argv) {
                   << " hc_f16_out=" << (hc_f16_out ? "on" : "off")
                   << " window_ring=" << (runner.window_ring_mode ? "on" : "off")
                   << " bf16_band128=" << (band128_active ? "on" : "off") << "\n";
+    }
+    if (!prompt_ids_file.empty()) {
+        std::ifstream pif(prompt_ids_file);
+        if (!pif) throw std::runtime_error("cannot open --prompt-ids-file " + prompt_ids_file);
+        prompt_ids_str.assign((std::istreambuf_iterator<char>(pif)), {});
     }
     auto prompt = parse_ids(prompt_ids_str);
     if (prompt_fill > 0) {
