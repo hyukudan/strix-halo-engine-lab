@@ -10139,8 +10139,8 @@ struct NanoRunner {
     unsigned local_moe_inter = 4096U;
 #ifndef __HIPCC__
     struct RotLutLayer {
-        std::unique_ptr<gpu::Buf<std::uint8_t>> up_dev;
-        std::unique_ptr<gpu::Buf<std::uint8_t>> dn_dev;
+        std::unique_ptr<gpu::Buffer<std::uint8_t>> up_dev;
+        std::unique_ptr<gpu::Buffer<std::uint8_t>> dn_dev;
         std::size_t up_stride = 0U;
         std::size_t dn_stride = 0U;
         bool ready = false;
@@ -10156,9 +10156,9 @@ struct NanoRunner {
         if (dir.empty()) return;
         namespace fs = std::filesystem;
         rot_lut_layers.clear();
-        rot_lut_layers.resize(cfg.layers);
+        rot_lut_layers.resize(cfg.n_layers);
         unsigned loaded = 0U;
-        for (unsigned l = 0U; l < cfg.layers; ++l) {
+        for (unsigned l = 0U; l < cfg.n_layers; ++l) {
             char fname[32];
             std::snprintf(fname, sizeof(fname), "moe-%02u.rotlut", l);
             const fs::path p = fs::path(dir) / fname;
@@ -10182,17 +10182,17 @@ struct NanoRunner {
             slot.dn_stride = static_cast<std::size_t>(dn_bytes / cfg.experts);
             std::vector<std::uint8_t> buf(static_cast<std::size_t>(up_bytes));
             f.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(up_bytes));
-            slot.up_dev = std::make_unique<gpu::Buf<std::uint8_t>>(buf.size());
+            slot.up_dev = std::make_unique<gpu::Buffer<std::uint8_t>>(buf.size());
             gpu::check(cudaMemcpy(slot.up_dev->p, buf.data(), buf.size(), cudaMemcpyHostToDevice));
             buf.resize(static_cast<std::size_t>(dn_bytes));
             f.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(dn_bytes));
-            slot.dn_dev = std::make_unique<gpu::Buf<std::uint8_t>>(buf.size());
+            slot.dn_dev = std::make_unique<gpu::Buffer<std::uint8_t>>(buf.size());
             gpu::check(cudaMemcpy(slot.dn_dev->p, buf.data(), buf.size(), cudaMemcpyHostToDevice));
             slot.ready = true;
             ++loaded;
         }
         rot_lut_loaded = (loaded > 0U);
-        std::cout << "[rot-lut] loaded " << loaded << "/" << cfg.layers << " layers from " << dir << "\n";
+        std::cout << "[rot-lut] loaded " << loaded << "/" << cfg.n_layers << " layers from " << dir << "\n";
     }
 #endif
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
@@ -13695,9 +13695,9 @@ struct NanoRunner {
                                        (moe_pair_bf16 ||
                                         store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::IU4_G64_SOA ||
                                         store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::Q8_0_SOA));
-            if (rot_lut_loaded && T <= 4U && layer < rot_lut_layers.size() && rot_lut_layers[layer].ready) {
+            if (rot_lut_loaded && T <= 4U && l < rot_lut_layers.size() && rot_lut_layers[l].ready) {
                 namespace hrl = strix::cuda::core::hybrid_rot_lut;
-                const auto &rl = rot_lut_layers[layer];
+                const auto &rl = rot_lut_layers[l];
                 hrl::DecodeDp4aArgs<hrl::DirectSlot> up_args{};
                 up_args.arenas[0] = {rl.up_dev->p, rl.up_stride};
                 up_args.lookup = hrl::DirectSlot{cfg.experts};
