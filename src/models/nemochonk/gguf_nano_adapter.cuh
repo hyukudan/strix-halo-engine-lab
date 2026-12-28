@@ -75,6 +75,7 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #include <cuda_fp16.h>
 #include "cuda/core/dense/q8_soa_to_bf16.cuh"
 #include "attn_core/split_decode_e4m3.cuh"
+#include "cuda/core/hybrid_rot_lut_cuda.cuh"
 #include "strix/moe/mxfp4_soa.hpp"
 #ifdef STRIX_NANO_USE_CUBLAS
 #include <cublas_v2.h>
@@ -10054,6 +10055,64 @@ struct NanoRunner {
     unsigned local_dinter = 12288U;
     unsigned local_shexp_inter = 4096U;
     unsigned local_moe_inter = 4096U;
+#ifndef __HIPCC__
+    struct RotLutLayer {
+        std::unique_ptr<gpu::Buf<std::uint8_t>> up_dev;
+        std::unique_ptr<gpu::Buf<std::uint8_t>> dn_dev;
+        std::size_t up_stride = 0U;
+        std::size_t dn_stride = 0U;
+        bool ready = false;
+    };
+    struct RotLutLinearEpilogue {
+        static constexpr unsigned kMatrices = 1U;
+        __device__ __forceinline__ static float value(float a, float) { return a; }
+    };
+    std::vector<RotLutLayer> rot_lut_layers;
+    bool rot_lut_loaded = false;
+
+    void load_rot_lut_dir(const std::string &dir) {
+        if (dir.empty()) return;
+        namespace fs = std::filesystem;
+        rot_lut_layers.clear();
+        rot_lut_layers.resize(cfg.layers);
+        unsigned loaded = 0U;
+        for (unsigned l = 0U; l < cfg.layers; ++l) {
+            char fname[32];
+            std::snprintf(fname, sizeof(fname), "moe-%02u.rotlut", l);
+            const fs::path p = fs::path(dir) / fname;
+            if (!fs::exists(p)) continue;
+            std::ifstream f(p, std::ios::binary | std::ios::ate);
+            if (!f) throw std::runtime_error("rot-lut: cannot open " + p.string());
+            const auto file_bytes = static_cast<std::size_t>(f.tellg());
+            if (file_bytes < 64U) throw std::runtime_error("rot-lut: truncated header in " + p.string());
+            f.seekg(0);
+            std::uint8_t hdr[64]{};
+            f.read(reinterpret_cast<char *>(hdr), 64);
+            if (std::memcmp(hdr, "NCRTLT01", 8) != 0)
+                throw std::runtime_error("rot-lut: bad magic (expected NCRTLT01) in " + p.string());
+            std::uint64_t up_bytes = 0U, dn_bytes = 0U;
+            std::memcpy(&up_bytes, hdr + 16, 8);
+            std::memcpy(&dn_bytes, hdr + 24, 8);
+            if (64U + up_bytes + dn_bytes > file_bytes || cfg.experts == 0U || up_bytes == 0U || dn_bytes == 0U)
+                throw std::runtime_error("rot-lut: invalid section sizes in " + p.string());
+            auto &slot = rot_lut_layers[l];
+            slot.up_stride = static_cast<std::size_t>(up_bytes / cfg.experts);
+            slot.dn_stride = static_cast<std::size_t>(dn_bytes / cfg.experts);
+            std::vector<std::uint8_t> buf(static_cast<std::size_t>(up_bytes));
+            f.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(up_bytes));
+            slot.up_dev = std::make_unique<gpu::Buf<std::uint8_t>>(buf.size());
+            gpu::check(cudaMemcpy(slot.up_dev->p, buf.data(), buf.size(), cudaMemcpyHostToDevice));
+            buf.resize(static_cast<std::size_t>(dn_bytes));
+            f.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(dn_bytes));
+            slot.dn_dev = std::make_unique<gpu::Buf<std::uint8_t>>(buf.size());
+            gpu::check(cudaMemcpy(slot.dn_dev->p, buf.data(), buf.size(), cudaMemcpyHostToDevice));
+            slot.ready = true;
+            ++loaded;
+        }
+        rot_lut_loaded = (loaded > 0U);
+        std::cout << "[rot-lut] loaded " << loaded << "/" << cfg.layers << " layers from " << dir << "\n";
+    }
+#endif
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     Ep2Hooks ep_hooks;
     strix::hip::core::nano_mapped_join::PinnedHostBuffer<unsigned> ep_h_ids;
@@ -13501,7 +13560,36 @@ struct NanoRunner {
                                        (moe_pair_bf16 ||
                                         store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::IU4_G64_SOA ||
                                         store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::Q8_0_SOA));
-            if (use_dedup) {
+            if (rot_lut_loaded && T <= 4U && layer < rot_lut_layers.size() && rot_lut_layers[layer].ready) {
+                namespace hrl = strix::cuda::core::hybrid_rot_lut;
+                const auto &rl = rot_lut_layers[layer];
+                hrl::DecodeDp4aArgs<hrl::DirectSlot> up_args{};
+                up_args.arenas[0] = {rl.up_dev->p, rl.up_stride};
+                up_args.lookup = hrl::DirectSlot{cfg.experts};
+                up_args.fp32_x = pf.moe_z->p;
+                up_args.experts = pf.moe_ids->p;
+                up_args.out = pf.moe_act->p;
+                up_args.out_rows = INTER;
+                up_args.cols = cfg.latent;
+                up_args.lane_shift = 2U;
+                up_args.n_tokens = T;
+                gpu::check(hrl::launch_decode_dp4a<275U, RotLutLinearEpilogue, hrl::DirectSlot, 4U, true>(
+                    up_args, total_slots, stream));
+                prof_dec_mark(&dec_prof.moe_b17_up_ms);
+                hrl::DecodeDp4aArgs<hrl::DirectSlot> dn_args{};
+                dn_args.arenas[0] = {rl.dn_dev->p, rl.dn_stride};
+                dn_args.lookup = hrl::DirectSlot{cfg.experts};
+                dn_args.fp32_x = pf.moe_act->p;
+                dn_args.experts = pf.moe_ids->p;
+                dn_args.out = pf.moe_slots->p;
+                dn_args.out_rows = cfg.latent;
+                dn_args.cols = INTER;
+                dn_args.lane_shift = 2U;
+                dn_args.n_tokens = T;
+                gpu::check(hrl::launch_decode_dp4a<275U, RotLutLinearEpilogue, hrl::DirectSlot, 4U, true>(
+                    dn_args, total_slots, stream));
+                prof_dec_mark(&dec_prof.moe_b17_dn_ms);
+            } else if (use_dedup) {
                 moe_mxfp4_soa_up_sub4_dedup_ih2_kernel<64, 4><<<dim3((INTER + 63) / 64, total_slots), 256, 0, stream>>>(
                     up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                     pf.moe_z->p, pf.moe_act->p, cfg.experts, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
@@ -15052,7 +15140,7 @@ inline int run_main(int argc, char **argv) {
 #endif
     std::vector<std::string> shard_paths;
     std::string model_dir, mtp_path, prompt_ids_str = "1", prompt_ids_file;
-    std::string vision_path, stream_out_path;
+    std::string vision_path, stream_out_path, rot_lut_dir;
     std::vector<std::string> image_paths;
     bool prompt_ids_set = false, stream_tokens = false, serve_stdin = false;
     unsigned max_tokens = 128, ctx = 8192, prefill_chunk = 2048, mtp_draft = 0, prompt_fill = 0, screened_bits = 0;
@@ -15101,6 +15189,7 @@ inline int run_main(int argc, char **argv) {
         else if (a == "--prefill-chunk") { prefill_chunk = unsigned(std::stoul(next())); prefill_chunk_set = true; }
         else if (a == "--mtp") mtp_path = next();
         else if (a == "--vision") vision_path = next();
+        else if (a == "--rot-lut-dir") rot_lut_dir = next();
         else if (a == "--image") image_paths.push_back(next());
         else if (a == "--stream") stream_tokens = true;
         else if (a == "--stream-out") { stream_out_path = next(); stream_tokens = true; }
@@ -15151,6 +15240,7 @@ inline int run_main(int argc, char **argv) {
                       << "  --prefill-chunk <N>        Prefill chunk size (default: HIP 4096 (2048 if <4 GiB free), HIP EP2 2048, CUDA 8192 (2048 if <12 GiB free); 1=ref)\n"
                       << "  --mtp <path>               MTP BF16 GGUF (blk.40.* only)\n"
                       << "  --vision <mmproj.gguf>     Pixtral vision tower GGUF (BF16/F32)\n"
+                      << "  --rot-lut-dir <dir>        Resident rot-lut275 MoE expert directory (moe-XX.rotlut)\n"
                       << "  --image <path>             Input image (PNG/JPEG, repeatable for multi-image)\n"
                       << "  --stream                   Stream generated token text live to stdout (flushed)\n"
                       << "  --stream-out <path>        Stream generated token text live to file (flushed)\n"
@@ -15291,6 +15381,9 @@ inline int run_main(int argc, char **argv) {
     }
     const unsigned max_argmax_batch = std::max(16U, concurrency * (mtp_draft > 0U ? 2U : 1U));
     NanoRunner runner(set.cfg, ctx, use_graph, max_argmax_batch);
+#ifndef __HIPCC__
+    if (!rot_lut_dir.empty()) runner.load_rot_lut_dir(rot_lut_dir);
+#endif
     runner.ep_rank = eff_ep_rank;
     runner.ep_world = eff_ep_world;
     runner.local_gdp_heads = set.cfg.gdp_heads;
