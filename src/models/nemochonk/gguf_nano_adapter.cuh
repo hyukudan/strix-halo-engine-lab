@@ -11765,7 +11765,7 @@ struct NanoRunner {
             });
             const size_t q8_t16_bytes =
                 size_t(16U) * max_k + size_t(16U) * ((max_k + 63U) >> 6) * sizeof(float);
-            const unsigned moe_tc = std::min<unsigned>(max_m, 8U);
+            const unsigned moe_tc = std::min(max_m, 64U);
             const size_t moe_slots = size_t(moe_tc) * std::max<unsigned>(cfg.top_k, 1U);
             const size_t max_moe_inter = std::max<size_t>(local_moe_inter, 4096U);
             const size_t moe_q8_bytes = std::max(
@@ -14077,12 +14077,12 @@ struct NanoRunner {
 #endif
 
 #ifdef __HIPCC__
-        const bool hip_ms_moe_q8_1_t16 = multislot && T > 8U && cfg.top_k <= 16U &&
+        const bool hip_ms_moe_q8_1 = multislot && T > 8U && cfg.top_k <= 16U &&
                                         (cfg.latent & 63U) == 0U && moe_q8_1_enabled();
 #endif
 #ifdef STRIX_NANO_HAS_BLAS
 #ifndef __HIPCC__
-        const bool hip_ms_moe_q8_1_t16 = false;
+        const bool hip_ms_moe_q8_1 = false;
 #endif
         const bool cuda_ms_dedup256 =
 #ifndef __HIPCC__
@@ -14093,7 +14093,7 @@ struct NanoRunner {
 #else
             false;
 #endif
-        if (T > 8 && !hip_ms_moe_q8_1_t16 && !cuda_ms_dedup256) {
+        if (T > 8 && !hip_ms_moe_q8_1 && !cuda_ms_dedup256) {
             const unsigned total_slots = T * cfg.top_k;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
             if (!local_full_width && ep_world > 1U) {
@@ -14523,13 +14523,13 @@ struct NanoRunner {
                         pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
                 }
             } else if ((multislot && T >= 2U && T <= 8U && total_slots <= 128U) ||
-                       hip_ms_moe_q8_1_t16) {
+                       hip_ms_moe_q8_1) {
                 const bool use_moe_q8_1 = moe_q8_1_enabled();
                 if (use_moe_q8_1 &&
                     (cfg.latent & 63U) == 0U && (INTER & 63U) == 0U) {
                     namespace q8 = strix::moe_core::q8_1;
-                    const bool wide = T > 8U;
-                    const unsigned capacity = std::min(T, 16U);
+                    const bool full_batch = T <= 64U && total_slots <= 640U;
+                    const unsigned capacity = full_batch ? T : 16U;
                     const unsigned max_slots = capacity * cfg.top_k;
                     const size_t qz_bytes = size_t(capacity) * cfg.latent;
                     const size_t sz_bytes = size_t(capacity) * (cfg.latent >> 6) * sizeof(float);
@@ -14542,55 +14542,50 @@ struct NanoRunner {
                     auto *q_buf = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
                     auto *sz_buf = reinterpret_cast<float *>(q_buf + qz_bytes);
                     auto *sact_buf = reinterpret_cast<float *>(q_buf + qact_bytes);
-                    for (unsigned off = 0U; off < T; off += 16U) {
-                        const unsigned tc = std::min(16U, T - off);
+                    auto launch = [&](auto words, unsigned off, unsigned tc) {
+                        constexpr int MW = decltype(words)::value;
                         const unsigned slot_count = tc * cfg.top_k;
-                        const unsigned dedup_grid_y = std::min(slot_count, wide ? 64U : 16U);
+                        const unsigned dedup_grid_y = std::min(slot_count, 16U);
                         const unsigned *ids_p = pf.moe_ids->p + size_t(off) * cfg.top_k;
                         const float *z_p = pf.moe_z->p + size_t(off) * cfg.latent;
                         float *act_p = pf.moe_act->p + size_t(off) * cfg.top_k * INTER;
                         float *slots_p = pf.moe_slots->p + size_t(off) * cfg.top_k * cfg.latent;
-                        if (wide) {
-                            q8::launch_moe_dedup_slots256_q8_1(
-                                ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p, stream);
-                        } else {
-                            strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
-                                ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
-                        }
-                        strix::moe_core::q8_1::launch_quantize_moe_act_q8_1_g64(
+                        q8::launch_moe_dedup_slots256_q8_1<MW>(
+                            ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p, stream);
+                        q8::launch_quantize_moe_act_q8_1_g64(
                             z_p, q_buf, sz_buf, tc, cfg.latent, stream);
                         if (up_exps.dtype == GgmlType::MXFP4_SOA) {
-                            const auto launch = wide ? q8::launch_moe_mxfp4_soa_up_dedup256_q8_1_nolocal<8, 8>
-                                                     : q8::launch_moe_mxfp4_soa_up_dedup128_q8_1<16, 8>;
-                            launch(
+                            q8::launch_moe_mxfp4_soa_up_dedup256_q8_1_nolocal<8, 8, MW>(
                                 up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sz_buf, act_p, cfg.experts, cfg.latent, INTER, cfg.top_k,
                                 cfg.expert_clamp, dedup_grid_y, stream);
                         } else {
-                            const auto launch = wide ? q8::launch_moe_b17_up_dedup256_q8_1_nolocal<8, 8>
-                                                     : q8::launch_moe_b17_up_dedup128_q8_1<16, 8>;
-                            launch(
+                            q8::launch_moe_b17_up_dedup256_q8_1_nolocal<8, 8, MW>(
                                 up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sz_buf, act_p, cfg.latent, INTER, cfg.top_k,
                                 cfg.expert_clamp, dedup_grid_y, stream, cfg.experts);
                         }
-                        strix::moe_core::q8_1::launch_quantize_moe_act_q8_1_g64(
+                        q8::launch_quantize_moe_act_q8_1_g64(
                             act_p, q_buf, sact_buf, slot_count, INTER, stream);
                         if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
-                            const auto launch = wide ? q8::launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal<8, 8>
-                                                     : q8::launch_moe_mxfp4_soa_down_dedup128_q8_1<16, 8>;
-                            launch(
+                            q8::launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal<8, 8, MW>(
                                 dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sact_buf, slots_p, cfg.experts, INTER, cfg.latent,
                                 dedup_grid_y, stream);
                         } else {
-                            const auto launch = wide ? q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, 8>
-                                                     : q8::launch_moe_b17_down_dedup128_q8_1<16, 8>;
-                            launch(
+                            q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, 8, MW>(
                                 dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sact_buf, slots_p, INTER, cfg.latent,
                                 dedup_grid_y, stream, cfg.experts);
                         }
+                    };
+                    if (full_batch) {
+                        if (total_slots <= 256U) launch(std::integral_constant<int, 4>{}, 0U, T);
+                        else if (total_slots <= 384U) launch(std::integral_constant<int, 6>{}, 0U, T);
+                        else launch(std::integral_constant<int, 10>{}, 0U, T);
+                    } else {
+                        for (unsigned off = 0U; off < T; off += 16U)
+                            launch(std::integral_constant<int, 4>{}, off, std::min(16U, T - off));
                     }
                 } else {
                     const unsigned dedup_grid_y = (total_slots < 16U) ? total_slots : 16U;
