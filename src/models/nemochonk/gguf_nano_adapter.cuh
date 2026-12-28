@@ -6775,13 +6775,15 @@ __global__ void route_dedup_fast_batch_kernel(float *__restrict__ logits_b, cons
                                               unsigned *__restrict__ d_uniq_eid,
                                               std::uint64_t *__restrict__ d_uniq_mask,
                                               unsigned *__restrict__ d_uniq_count) {
+    // Both callers bound T * k to 64. Each warp owns its lane-zero scratch slice.
     __shared__ unsigned s_ids[64];
+    __shared__ float s_weights[64];
     const unsigned wid = threadIdx.x >> 5;
     const unsigned lane = threadIdx.x & 31U;
     if (wid < T) {
         float *logits = logits_b + size_t(wid) * n;
         unsigned *ids = ids_b + size_t(wid) * k;
-        float *weights = weights_b + size_t(wid) * k;
+        float *weights = s_weights + wid * k;
         float peak = -sf::u2f(0x7f800000U);
         float lv[16], sv[16];
 #pragma unroll
@@ -6833,7 +6835,7 @@ __global__ void route_dedup_fast_batch_kernel(float *__restrict__ logits_b, cons
             float sum = 0.f;
             for (unsigned j = 0; j < k; ++j) { const float e = __expf(weights[j] - peak); weights[j] = e; sum += e; }
             const float inv_sum = 1.f / sum;
-            for (unsigned j = 0; j < k; ++j) weights[j] *= inv_sum;
+            for (unsigned j = 0; j < k; ++j) weights_b[wid * k + j] = weights[j] * inv_sum;
         }
     }
     __syncthreads();
@@ -13308,7 +13310,7 @@ struct NanoRunner {
         const auto &up_t = store.req(p + "ffn_up.weight");
         const auto &dn_t = store.req(p + "ffn_down.weight");
         const unsigned DINTER = local_dinter;
-        if (!force_dense_bf16 && !use_dense_a4w4 && T >= 16U && (cfg.hidden % 128U) == 0U &&
+        if (!force_dense_bf16 && !use_dense_a4w4 && T >= 8U && (cfg.hidden % 128U) == 0U &&
             (DINTER % 128U) == 0U &&
             up_t.dtype == GgmlType::IU4_G64_SOA && dn_t.dtype == GgmlType::IU4_G64_SOA) {
             const size_t x_need = size_t(T) * cfg.hidden;
@@ -13318,7 +13320,7 @@ struct NanoRunner {
                 pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x_need);
             if (!pf.hip_x16_act || pf.hip_x16_act->n < h_need)
                 pf.hip_x16_act = std::make_unique<gpu::Buffer<_Float16>>(h_need);
-            const bool have_x16 = hc_f16_out_enabled() && x16_existed && skip_hc_read &&
+            const bool have_x16 = T >= 16U && hc_f16_out_enabled() && x16_existed && skip_hc_read &&
                                   (cfg.hidden & 63U) == 0U &&
                                   (gdp_state.count(l) != 0 || attn_cache.count(l) != 0);
             if (!have_x16) {
@@ -13452,7 +13454,9 @@ struct NanoRunner {
             if (tg.dtype == GgmlType::IU4_G64_SOA || tg.dtype == GgmlType::Q8_0_SOA) {
                 const bool is_iu4 = (tg.dtype == GgmlType::IU4_G64_SOA);
                 auto launch = [&](auto iu4_tag, auto bm_tag) {
-                    constexpr int kRpb = (decltype(bm_tag)::value == 2) ? 8 : 4;
+                    // Use kRpb=4 for T=2 as well so rows_tot=1280 launches 320 CTAs
+                    // instead of 160 CTAs (which left ~15% of 188 SMs idle).
+                    constexpr int kRpb = 4;
                     const unsigned rows_tot = cfg.experts + cfg.latent;
                     const unsigned h2_smem = decltype(iu4_tag)::value ? iu4_h2_smem_bytes(T, cfg.hidden) : 0U;
                     if constexpr (decltype(iu4_tag)::value)
@@ -13636,7 +13640,7 @@ struct NanoRunner {
             const auto &su_t = store.req(p + "ffn_up_shexp.weight");
             const auto &sd_t = store.req(p + "ffn_down_shexp.weight");
             const unsigned SINTER = local_shexp_inter;
-            if (!force_dense_bf16 && !use_dense_a4w4 && T >= 16U && (cfg.hidden % 128U) == 0U &&
+            if (!force_dense_bf16 && !use_dense_a4w4 && T >= 8U && (cfg.hidden % 128U) == 0U &&
                 (SINTER % 128U) == 0U &&
                 su_t.dtype == GgmlType::IU4_G64_SOA && sd_t.dtype == GgmlType::IU4_G64_SOA) {
                 const size_t x_need = size_t(T) * cfg.hidden;
