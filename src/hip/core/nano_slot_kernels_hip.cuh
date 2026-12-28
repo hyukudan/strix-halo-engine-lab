@@ -138,11 +138,40 @@ __global__ void gdp_conv_silu_multislot_kernel(float *__restrict__ hist_slots,
     store_tconv<TCONV>(history, ch, p);
 }
 
+// State strides count scalar elements. Each lane owns one aligned group of four.
+template <typename StateT>
+struct GdpStateLane;
+
+template <>
+struct GdpStateLane<float> {
+    using Pack = float4;
+    __device__ static __forceinline__ Pack pack(float4 s) { return s; }
+    __device__ static __forceinline__ float4 unpack(Pack s) { return s; }
+};
+
+template <>
+struct GdpStateLane<_Float16> {
+    using Half4 = _Float16 __attribute__((ext_vector_type(4)));
+    using Pack = Half4;
+    static_assert(sizeof(Pack) == 8 && alignof(Pack) == 8);
+
+    __device__ static __forceinline__ Pack pack(float4 s) {
+        Half4 bits = {static_cast<_Float16>(s.x), static_cast<_Float16>(s.y),
+                      static_cast<_Float16>(s.z), static_cast<_Float16>(s.w)};
+        // Make the RNE result opaque to LLVM before widening it for the next token.
+        asm volatile("" : "+v"(bits));
+        return bits;
+    }
+    __device__ static __forceinline__ float4 unpack(Pack s) {
+        return make_float4(float(s.x), float(s.y), float(s.z), float(s.w));
+    }
+};
+
 // Multi-slot (T = C, 1 token per slot) GDP register-resident state recurrence.
 // Slot c owns mem_slots + c * mem_stride.
 // Grid: (heads, V/WARPS_PER_BLK, C), Block: 256.
-template <int K, int V, int R, int WARPS_PER_BLK = 8>
-__global__ void gdp_state_recur_multislot_reg_kernel(float *__restrict__ mem_slots,
+template <int K, int V, int R, int WARPS_PER_BLK = 8, typename StateT = float>
+__global__ void gdp_state_recur_multislot_reg_kernel(StateT *__restrict__ mem_slots,
                                                      const float *__restrict__ x_b,
                                                      const float *__restrict__ inv_beta_b,
                                                      const float *__restrict__ retain_b,
@@ -160,8 +189,10 @@ __global__ void gdp_state_recur_multislot_reg_kernel(float *__restrict__ mem_slo
 
     const float inv_sqrt_k = 1.f / sqrtf(float(K));
     const size_t s_row_off = (size_t(h) * V + v) * K;
-    float *memory = mem_slots + size_t(slot) * mem_stride;
-    float4 s = reinterpret_cast<const float4 *>(memory + s_row_off)[lane];
+    using Lane = GdpStateLane<StateT>;
+    using Pack = typename Lane::Pack;
+    auto *memory = reinterpret_cast<Pack *>(mem_slots + size_t(slot) * mem_stride + s_row_off);
+    float4 s = Lane::unpack(memory[lane]);
 
     const float *x = x_b + size_t(slot) * heads * W + h * W;
     const float *ib = inv_beta_b + (size_t(slot) * heads + h) * R;
@@ -188,7 +219,7 @@ __global__ void gdp_state_recur_multislot_reg_kernel(float *__restrict__ mem_slo
         const float g = __ldg(gate_p);
         *y_p = a * inv_sqrt_k * (g / (1.f + __expf(-g)));
     }
-    reinterpret_cast<float4 *>(memory + s_row_off)[lane] = s;
+    memory[lane] = Lane::pack(s);
 }
 
 // Multi-slot (T = C, 1 token per slot) E4M3 KV + optional indexer cache append.
@@ -948,9 +979,9 @@ __global__ void gdp_conv_silu_multislot_verify2_kernel(float *__restrict__ hist_
 
 // GDP register-resident state recurrence verify2 with post-t0 snapshot.
 // Grid: (heads, V/WARPS_PER_BLK, C), Block: 256.
-template <int K, int V, int R, int WARPS_PER_BLK = 8>
-__global__ void gdp_state_recur_multislot_verify2_reg_kernel(float *__restrict__ mem_slots,
-                                                             float *__restrict__ mem_snap_slots,
+template <int K, int V, int R, int WARPS_PER_BLK = 8, typename StateT = float>
+__global__ void gdp_state_recur_multislot_verify2_reg_kernel(StateT *__restrict__ mem_slots,
+                                                             StateT *__restrict__ mem_snap_slots,
                                                              const float *__restrict__ x_b,
                                                              const float *__restrict__ inv_beta_b,
                                                              const float *__restrict__ retain_b,
@@ -968,9 +999,11 @@ __global__ void gdp_state_recur_multislot_verify2_reg_kernel(float *__restrict__
 
     const float inv_sqrt_k = 1.f / sqrtf(float(K));
     const size_t s_row_off = (size_t(h) * V + v) * K;
-    float *memory = mem_slots + size_t(slot) * mem_stride;
-    float *snap = mem_snap_slots + size_t(slot) * mem_stride;
-    float4 s = reinterpret_cast<const float4 *>(memory + s_row_off)[lane];
+    using Lane = GdpStateLane<StateT>;
+    using Pack = typename Lane::Pack;
+    auto *memory = reinterpret_cast<Pack *>(mem_slots + size_t(slot) * mem_stride + s_row_off);
+    auto *snap = reinterpret_cast<Pack *>(mem_snap_slots + size_t(slot) * mem_stride + s_row_off);
+    float4 s = Lane::unpack(memory[lane]);
 
 #pragma unroll
     for (int sub = 0; sub < 2; ++sub) {
@@ -1001,10 +1034,13 @@ __global__ void gdp_state_recur_multislot_verify2_reg_kernel(float *__restrict__
             *y_p = a * inv_sqrt_k * (g / (1.f + __expf(-g)));
         }
         if (sub == 0) {
-            reinterpret_cast<float4 *>(snap + s_row_off)[lane] = s;
+            // Continue from exactly the state a rejected draft would reload.
+            const Pack snapshot = Lane::pack(s);
+            snap[lane] = snapshot;
+            s = Lane::unpack(snapshot);
         }
     }
-    reinterpret_cast<float4 *>(memory + s_row_off)[lane] = s;
+    memory[lane] = Lane::pack(s);
 }
 
 // Multi-slot verify2 E4M3 KV + optional indexer cache append (T = 2*C).
@@ -1205,16 +1241,17 @@ __global__ void attn_decode_mqa_multislot_verify2_dev_kernel(const std::uint8_t 
     if (tid < d) out[tid] = o_acc / l_sum;
 }
 
-template <int = 0>
-__global__ void gdp_restore_slot_snap_kernel(float *__restrict__ state_slots,
-                                             const float *__restrict__ snap_slots,
+template <int = 0, typename StateT = float>
+__global__ void gdp_restore_slot_snap_kernel(StateT *__restrict__ state_slots,
+                                             const StateT *__restrict__ snap_slots,
                                              const unsigned *__restrict__ d_accept,
                                              size_t stride) {
     const unsigned slot = blockIdx.y;
     if (d_accept[slot] != 0U) return;
+    using Pack = typename GdpStateLane<StateT>::Pack;
     const size_t n4 = stride >> 2U;
-    float4 *dst = reinterpret_cast<float4 *>(state_slots + size_t(slot) * stride);
-    const float4 *src = reinterpret_cast<const float4 *>(snap_slots + size_t(slot) * stride);
+    Pack *dst = reinterpret_cast<Pack *>(state_slots + size_t(slot) * stride);
+    const Pack *src = reinterpret_cast<const Pack *>(snap_slots + size_t(slot) * stride);
     for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += size_t(gridDim.x) * blockDim.x)
         dst[i] = src[i];
 }
