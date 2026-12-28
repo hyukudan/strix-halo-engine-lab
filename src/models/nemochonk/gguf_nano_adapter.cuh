@@ -5389,8 +5389,8 @@ __global__ void moe_mxfp4_soa_down_sub16_dedup128_ih2_skip_kernel(const Byte *__
     }
 }
 
-// 256-bit mask active-expert deduplicated planar MXFP4_SOA UP for C=16 (chunked TILE_T=8, zero dropped tokens).
-template <int RPB = 64, int MAX_T = 8>
+// Multiword mask active-expert deduplicated planar MXFP4_SOA UP (chunked TILE_T=8, zero dropped tokens).
+template <int RPB = 64, int MAX_T = 8, int MASK_WORDS = 4>
 __global__ void moe_mxfp4_soa_up_sub4_dedup256_ih2_kernel(const Byte *__restrict__ up_exps,
                                                           const unsigned *__restrict__ d_uniq_eid,
                                                           const std::uint64_t *__restrict__ d_uniq_mask,
@@ -5408,7 +5408,7 @@ __global__ void moe_mxfp4_soa_up_sub4_dedup256_ih2_kernel(const Byte *__restrict
     const uint4 *codes = reinterpret_cast<const uint4 *>(up_exps) + row_blk;
     const Byte *scales = up_exps + size_t(experts) * inter * 24U * 16U + row_blk;
     int word = 0;
-    std::uint64_t cur_mask = d_uniq_mask[u * 4U + 0U];
+    std::uint64_t cur_mask = d_uniq_mask[u * MASK_WORDS + 0U];
     while (true) {
         unsigned slots[MAX_T];
         unsigned toks[MAX_T];
@@ -5416,10 +5416,10 @@ __global__ void moe_mxfp4_soa_up_sub4_dedup256_ih2_kernel(const Byte *__restrict
         while (ns < MAX_T) {
             while (cur_mask == 0ULL) {
                 ++word;
-                if (word >= 4) break;
-                cur_mask = d_uniq_mask[u * 4U + unsigned(word)];
+                if (word >= MASK_WORDS) break;
+                cur_mask = d_uniq_mask[u * MASK_WORDS + unsigned(word)];
             }
-            if (word >= 4) break;
+            if (word >= MASK_WORDS) break;
             const int bit = __ffsll(static_cast<long long>(cur_mask)) - 1;
             const unsigned s = unsigned(word * 64 + bit);
             slots[ns] = s;
@@ -5486,13 +5486,13 @@ __global__ void moe_mxfp4_soa_up_sub4_dedup256_ih2_kernel(const Byte *__restrict
                 }
             }
         }
-        if (word >= 4 && cur_mask == 0ULL) break;
+        if (word >= MASK_WORDS && cur_mask == 0ULL) break;
         __syncthreads();
     }
 }
 
-// 256-bit mask active-expert deduplicated planar MXFP4_SOA DOWN for C=16 (chunked TILE_T=8, dynamic smem 69,632 B).
-template <int RPB = 64, int MAX_T = 8>
+// Multiword mask active-expert deduplicated planar MXFP4_SOA DOWN (chunked TILE_T=8, dynamic smem 69,632 B).
+template <int RPB = 64, int MAX_T = 8, int MASK_WORDS = 4>
 __global__ void moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel(const Byte *__restrict__ dn_exps,
                                                              const unsigned *__restrict__ d_uniq_eid,
                                                              const std::uint64_t *__restrict__ d_uniq_mask,
@@ -5510,17 +5510,17 @@ __global__ void moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel(const Byte *__restr
     const uint4 *codes = reinterpret_cast<const uint4 *>(dn_exps) + row_blk;
     const Byte *scales = dn_exps + size_t(experts) * latent * 128U * 16U + row_blk;
     int word = 0;
-    std::uint64_t cur_mask = d_uniq_mask[u * 4U + 0U];
+    std::uint64_t cur_mask = d_uniq_mask[u * MASK_WORDS + 0U];
     while (true) {
         unsigned slots[MAX_T];
         int ns = 0;
         while (ns < MAX_T) {
             while (cur_mask == 0ULL) {
                 ++word;
-                if (word >= 4) break;
-                cur_mask = d_uniq_mask[u * 4U + unsigned(word)];
+                if (word >= MASK_WORDS) break;
+                cur_mask = d_uniq_mask[u * MASK_WORDS + unsigned(word)];
             }
-            if (word >= 4) break;
+            if (word >= MASK_WORDS) break;
             const int bit = __ffsll(static_cast<long long>(cur_mask)) - 1;
             slots[ns] = unsigned(word * 64 + bit);
             ++ns;
@@ -5588,7 +5588,7 @@ __global__ void moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel(const Byte *__restr
                 }
             }
         }
-        if (word >= 4 && cur_mask == 0ULL) break;
+        if (word >= MASK_WORDS && cur_mask == 0ULL) break;
         __syncthreads();
     }
 }
@@ -7156,8 +7156,67 @@ __global__ void route_dedup_fast_batch_kernel(float *__restrict__ logits_b, cons
     if (lane == 0U) *d_uniq_count = ucount;
 }
 
-// 128-bit mask active-expert deduplication for C<=8 (total_slots <= 128, experts <= 512).
-// 1 CTA with T warps runs top-k in parallel, then warp 0 runs __ballot_sync dedup across 4x32-bit lanes.
+// One CTA, at most 512 experts. Each slot sets exactly one bit, so the
+// histogram key is the mask popcount even across multiple MAX_T drains.
+template <int MASK_WORDS>
+__device__ __forceinline__ void moe_emit_uniq_lpt(const unsigned *ids, unsigned total_slots,
+                                                  unsigned *eid, std::uint64_t *mask, unsigned *count) {
+    constexpr unsigned capacity = 64U * MASK_WORDS;
+    __shared__ unsigned bits[2 * MASK_WORDS][512];
+    __shared__ unsigned offsets[capacity];
+    const unsigned tid = threadIdx.x;
+    for (unsigned e = tid; e < 512U; e += blockDim.x) {
+#pragma unroll
+        for (int w = 0; w < 2 * MASK_WORDS; ++w) bits[w][e] = 0U;
+    }
+    for (unsigned i = tid; i < capacity; i += blockDim.x) offsets[i] = 0U;
+    __syncthreads();
+    for (unsigned s = tid; s < total_slots; s += blockDim.x)
+        atomicOr(&bits[s >> 5U][ids[s]], 1U << (s & 31U));
+    __syncthreads();
+
+    // Two experts per thread in the 256-thread route and builder CTAs.
+    unsigned loads[2] = {};
+#pragma unroll
+    for (unsigned i = 0; i < 2U; ++i) {
+        const unsigned e = tid + i * 256U;
+#pragma unroll
+        for (int w = 0; w < 2 * MASK_WORDS; ++w) loads[i] += unsigned(__popc(bits[w][e]));
+        if (loads[i]) atomicAdd(&offsets[loads[i] - 1U], 1U);
+    }
+    __syncthreads();
+    // Warp zero computes exclusive bucket starts from heaviest to lightest.
+    if (tid < 32U) {
+        unsigned base = 0U;
+        for (unsigned end = capacity; end; end -= 32U) {
+            const unsigned key = end - 1U - tid;
+            const unsigned n = offsets[key];
+            unsigned sum = n;
+#pragma unroll
+            for (int d = 1; d < 32; d *= 2) {
+                const unsigned prev = __shfl_up_sync(0xffffffffU, sum, d);
+                if (tid >= unsigned(d)) sum += prev;
+            }
+            offsets[key] = base + sum - n;
+            base += __shfl_sync(0xffffffffU, sum, 31);
+        }
+        if (!tid) *count = base;
+    }
+    __syncthreads();
+    // Ties may issue in any order. Both consumers scatter to original slots.
+#pragma unroll
+    for (unsigned i = 0; i < 2U; ++i) {
+        if (!loads[i]) continue;
+        const unsigned e = tid + i * 256U;
+        const unsigned u = atomicAdd(&offsets[loads[i] - 1U], 1U);
+        eid[u] = e;
+#pragma unroll
+        for (int w = 0; w < MASK_WORDS; ++w)
+            mask[u * MASK_WORDS + unsigned(w)] = std::uint64_t(bits[2 * w][e]) |
+                                                (std::uint64_t(bits[2 * w + 1][e]) << 32U);
+    }
+}
+
 __global__ void route_dedup_fast_batch128_kernel(float *__restrict__ logits_b, const float *__restrict__ bias,
                                                  unsigned n, unsigned k, unsigned T,
                                                  unsigned *__restrict__ ids_b, float *__restrict__ weights_b,
@@ -7225,74 +7284,15 @@ __global__ void route_dedup_fast_batch128_kernel(float *__restrict__ logits_b, c
         }
     }
     __syncthreads();
-    if (wid != 0U) return;
-    const unsigned total_slots = T * k;
-    unsigned done0 = 0U, done1 = 0U, done2 = 0U, done3 = 0U;
-    unsigned ucount = 0U;
-    const unsigned e0 = (lane < total_slots) ? s_ids[lane] : 0xffffffffU;
-    const unsigned e1 = (lane + 32U < total_slots) ? s_ids[lane + 32U] : 0xffffffffU;
-    const unsigned e2 = (lane + 64U < total_slots) ? s_ids[lane + 64U] : 0xffffffffU;
-    const unsigned e3 = (lane + 96U < total_slots) ? s_ids[lane + 96U] : 0xffffffffU;
-    for (unsigned s0 = 0U; s0 < total_slots; ++s0) {
-        bool already = false;
-        if (s0 < 32U) already = ((done0 >> s0) & 1U) != 0U;
-        else if (s0 < 64U) already = ((done1 >> (s0 - 32U)) & 1U) != 0U;
-        else if (s0 < 96U) already = ((done2 >> (s0 - 64U)) & 1U) != 0U;
-        else already = ((done3 >> (s0 - 96U)) & 1U) != 0U;
-        if (already) continue;
-        const unsigned e = s_ids[s0];
-        const unsigned m0 = __ballot_sync(0xffffffffU, e0 == e);
-        const unsigned m1 = (total_slots > 32U) ? __ballot_sync(0xffffffffU, e1 == e) : 0U;
-        const unsigned m2 = (total_slots > 64U) ? __ballot_sync(0xffffffffU, e2 == e) : 0U;
-        const unsigned m3 = (total_slots > 96U) ? __ballot_sync(0xffffffffU, e3 == e) : 0U;
-        done0 |= m0; done1 |= m1; done2 |= m2; done3 |= m3;
-        if (lane == 0U) {
-            d_uniq_eid[ucount] = e;
-            d_uniq_mask[ucount * 2U + 0U] = std::uint64_t(m0) | (std::uint64_t(m1) << 32U);
-            d_uniq_mask[ucount * 2U + 1U] = std::uint64_t(m2) | (std::uint64_t(m3) << 32U);
-        }
-        ++ucount;
-    }
-    if (lane == 0U) *d_uniq_count = ucount;
+    moe_emit_uniq_lpt<2>(s_ids, T * k, d_uniq_eid, d_uniq_mask, d_uniq_count);
 }
 
-__global__ void moe_build_uniq256_kernel(const unsigned *__restrict__ d_ids,
-                                         unsigned total_slots,
-                                         unsigned *__restrict__ d_uniq_eid,
-                                         std::uint64_t *__restrict__ d_uniq_mask,
-                                         unsigned *__restrict__ d_uniq_count) {
-    __shared__ unsigned s_ids[256];
-    const unsigned lane = threadIdx.x & 31U;
-#pragma unroll
-    for (unsigned c = 0U; c < 8U; ++c) {
-        const unsigned idx = lane + c * 32U;
-        s_ids[idx] = (idx < total_slots) ? d_ids[idx] : 0xffffffffU;
-    }
-    __syncwarp();
-    unsigned e_reg[8];
-    unsigned done[8] = {};
-#pragma unroll
-    for (unsigned c = 0U; c < 8U; ++c) e_reg[c] = s_ids[lane + c * 32U];
-    unsigned ucount = 0U;
-    for (unsigned s0 = 0U; s0 < total_slots; ++s0) {
-        if ((done[s0 >> 5U] >> (s0 & 31U)) & 1U) continue;
-        const unsigned e = s_ids[s0];
-        unsigned m[8];
-#pragma unroll
-        for (unsigned c = 0U; c < 8U; ++c) {
-            m[c] = (total_slots > c * 32U) ? __ballot_sync(0xffffffffU, e_reg[c] == e) : 0U;
-            done[c] |= m[c];
-        }
-        if (lane == 0U) {
-            d_uniq_eid[ucount] = e;
-            d_uniq_mask[ucount * 4U + 0U] = std::uint64_t(m[0]) | (std::uint64_t(m[1]) << 32U);
-            d_uniq_mask[ucount * 4U + 1U] = std::uint64_t(m[2]) | (std::uint64_t(m[3]) << 32U);
-            d_uniq_mask[ucount * 4U + 2U] = std::uint64_t(m[4]) | (std::uint64_t(m[5]) << 32U);
-            d_uniq_mask[ucount * 4U + 3U] = std::uint64_t(m[6]) | (std::uint64_t(m[7]) << 32U);
-        }
-        ++ucount;
-    }
-    if (lane == 0U) *d_uniq_count = ucount;
+template <int MASK_WORDS>
+__global__ void moe_build_uniq_kernel(const unsigned *__restrict__ d_ids, unsigned total_slots,
+                                      unsigned *__restrict__ d_uniq_eid,
+                                      std::uint64_t *__restrict__ d_uniq_mask,
+                                      unsigned *__restrict__ d_uniq_count) {
+    moe_emit_uniq_lpt<MASK_WORDS>(d_ids, total_slots, d_uniq_eid, d_uniq_mask, d_uniq_count);
 }
 #endif // !__HIPCC__
 
@@ -11617,8 +11617,8 @@ struct NanoRunner {
         pf.sorted_tok = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
         pf.orig_to_sorted = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
         pf.d_group_eids = std::make_unique<gpu::Buffer<unsigned>>(kMoeGroup);
-        pf.d_uniq_eid = std::make_unique<gpu::Buffer<unsigned>>(256);
-        pf.d_uniq_mask = std::make_unique<gpu::Buffer<std::uint64_t>>(1024);
+        pf.d_uniq_eid = std::make_unique<gpu::Buffer<unsigned>>(640);
+        pf.d_uniq_mask = std::make_unique<gpu::Buffer<std::uint64_t>>(640U * 10U);
         pf.d_uniq_count = std::make_unique<gpu::Buffer<unsigned>>(1);
 #ifndef __HIPCC__
         if (env_w2_sparsity_stats_enabled() && !d_w2_stats) {
@@ -11964,6 +11964,8 @@ struct NanoRunner {
         ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8>, 69632U);
         ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_skip_kernel<64, 8>, 69632U);
         ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8>, 69632U);
+        ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8, 6>, 69632U);
+        ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8, 10>, 69632U);
     }
 #endif
 
@@ -14665,23 +14667,31 @@ struct NanoRunner {
                 prof_dec_mark(&dec_prof.moe_b17_dn_ms);
             } else if (use_dedup256) {
                 const unsigned dn_smem = 8U * 128U * 17U * unsigned(sizeof(__half2));
-                ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8>, dn_smem);
-                for (unsigned off = 0U; off < T; off += 16U) {
-                    const unsigned tc = std::min(16U, T - off);
+                const auto launch = [&](auto width, unsigned off, unsigned tc) {
+                    constexpr int words = decltype(width)::value;
+                    ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8, words>, dn_smem);
                     const unsigned cs = tc * cfg.top_k;
-                    moe_build_uniq256_kernel<<<1, 32, 0, stream>>>(
+                    moe_build_uniq_kernel<words><<<1, 256, 0, stream>>>(
                         pf.moe_ids->p + size_t(off) * cfg.top_k, cs,
                         pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
-                    moe_mxfp4_soa_up_sub4_dedup256_ih2_kernel<64, 8><<<dim3((INTER + 63) / 64, cs), 256, 0, stream>>>(
+                    moe_mxfp4_soa_up_sub4_dedup256_ih2_kernel<64, 8, words><<<dim3((INTER + 63) / 64, cs), 256, 0, stream>>>(
                         up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_z->p + size_t(off) * cfg.latent, pf.moe_act->p + size_t(off) * cfg.top_k * INTER,
                         cfg.experts, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
                     prof_dec_mark(&dec_prof.moe_b17_up_ms);
-                    moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8><<<dim3((cfg.latent + 63) / 64, cs), 1024, dn_smem, stream>>>(
+                    moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8, words><<<dim3((cfg.latent + 63) / 64, cs), 1024, dn_smem, stream>>>(
                         dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_act->p + size_t(off) * cfg.top_k * INTER, pf.moe_slots->p + size_t(off) * cfg.top_k * cfg.latent,
                         cfg.experts, INTER, cfg.latent);
                     prof_dec_mark(&dec_prof.moe_b17_dn_ms);
+                };
+                if (cfg.top_k <= 10U && total_slots <= 640U) {
+                    if (total_slots <= 256U) launch(std::integral_constant<int, 4>{}, 0U, T);
+                    else if (total_slots <= 384U) launch(std::integral_constant<int, 6>{}, 0U, T);
+                    else launch(std::integral_constant<int, 10>{}, 0U, T);
+                } else {
+                    for (unsigned off = 0U; off < T; off += 16U)
+                        launch(std::integral_constant<int, 4>{}, off, std::min(16U, T - off));
                 }
             } else {
                 if (up_exps.dtype == GgmlType::MXFP4_SOA && cfg.latent == 768U) {
