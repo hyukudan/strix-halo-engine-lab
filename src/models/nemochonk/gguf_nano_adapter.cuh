@@ -7680,11 +7680,53 @@ __global__ void gdp_precompute_gates_kernel(float *__restrict__ decay_b, float *
 // ZERO __syncthreads(), ZERO shared memory, ZERO expf/log1pf/div in inner loop!
 // WARPS_PER_BLK=8 puts 8 v-rows of the same head h in one CTA (high L1 hit rate on q/k!).
 // grid = (gdp_heads, V/8) = 24 * 8 = 192 CTAs (1.02 waves on 188 SMs!).
-template <int K, int V, int R, int WARPS_PER_BLK = 8>
-__global__ void gdp_state_recur_reg_kernel(float *__restrict__ memory, const float *__restrict__ x_b,
+inline bool gdp_fp16_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_GDP_FP16", false);
+    return enabled;
+}
+
+inline size_t gdp_mem_elem_bytes() { return gdp_fp16_enabled() ? 2U : sizeof(float); }
+
+#ifdef __HIPCC__
+using GdpHalf = _Float16;
+using strix::hip::core::nano_slot::GdpStateLane;
+#else
+using GdpHalf = __half;
+template <typename StateT> struct GdpStateLane;
+template <> struct GdpStateLane<float> {
+    using Pack = float4;
+    __device__ static __forceinline__ Pack pack(float4 s) { return s; }
+    __device__ static __forceinline__ float4 unpack(Pack s) { return s; }
+};
+template <> struct GdpStateLane<__half> {
+    using Pack = uint2;
+    __device__ static __forceinline__ Pack pack(float4 s) {
+        const __half2 pairs[2] = {__floats2half2_rn(s.x, s.y), __floats2half2_rn(s.z, s.w)};
+        Pack bits;
+        memcpy(&bits, pairs, sizeof(bits));
+        return bits;
+    }
+    __device__ static __forceinline__ float4 unpack(Pack bits) {
+        __half2 pairs[2];
+        memcpy(pairs, &bits, sizeof(bits));
+        const float2 lo = __half22float2(pairs[0]);
+        const float2 hi = __half22float2(pairs[1]);
+        return make_float4(lo.x, lo.y, hi.x, hi.y);
+    }
+};
+#endif
+
+template <typename Launch>
+inline void dispatch_gdp_state(Launch launch) {
+    if (gdp_fp16_enabled()) launch(static_cast<GdpHalf *>(nullptr));
+    else launch(static_cast<float *>(nullptr));
+}
+
+template <int K, int V, int R, int WARPS_PER_BLK = 8, typename StateT = float>
+__global__ void gdp_state_recur_reg_kernel(StateT *__restrict__ memory, const float *__restrict__ x_b,
                                            const float *__restrict__ inv_beta_b, const float *__restrict__ retain_b,
                                            const float *__restrict__ gate_b, float *__restrict__ y_raw_b,
-                                           unsigned heads, unsigned n_tok, float *__restrict__ snap_mem,
+                                           unsigned heads, unsigned n_tok, StateT *__restrict__ snap_mem,
                                            unsigned snap_stride_mem) {
     constexpr int W = K + (K + V) * R;
     static_assert(K == 128, "specialized for K=128 (float4 per lane)");
@@ -7696,7 +7738,10 @@ __global__ void gdp_state_recur_reg_kernel(float *__restrict__ memory, const flo
 
     const float inv_sqrt_k = 1.f / sqrtf(float(K));
     const size_t s_row_off = (size_t(h) * V + v) * K;
-    float4 s = reinterpret_cast<const float4 *>(memory + s_row_off)[lane];
+    using Lane = GdpStateLane<StateT>;
+    using Pack = typename Lane::Pack;
+    auto *row = reinterpret_cast<Pack *>(memory + s_row_off);
+    float4 s = Lane::unpack(row[lane]);
 
     const size_t x_tok_stride = size_t(heads) * W;
     const size_t b_tok_stride = size_t(heads) * R;
@@ -7728,15 +7773,19 @@ __global__ void gdp_state_recur_reg_kernel(float *__restrict__ memory, const flo
             const float g = __ldg(gate_p);
             *y_p = a * inv_sqrt_k * (g / (1.f + __expf(-g)));
         }
-        if (snap_mem && tok + 1U < n_tok)
-            reinterpret_cast<float4 *>(snap_mem + size_t(tok) * snap_stride_mem + s_row_off)[lane] = s;
+        if (tok + 1U < n_tok) {
+            const Pack packed = Lane::pack(s);
+            if (snap_mem)
+                reinterpret_cast<Pack *>(snap_mem + size_t(tok) * snap_stride_mem + s_row_off)[lane] = packed;
+            s = Lane::unpack(packed);
+        }
         x += x_tok_stride;
         ib += b_tok_stride;
         ret_p += heads;
         gate_p += g_tok_stride;
         y_p += g_tok_stride;
     }
-    reinterpret_cast<float4 *>(memory + s_row_off)[lane] = s;
+    row[lane] = Lane::pack(s);
 }
 
 #ifndef __HIPCC__
@@ -7775,8 +7824,8 @@ __global__ void gdp_conv_silu_multislot_kernel(float *__restrict__ hist_slots,
 
 // Multi-slot (T = C, 1 token per slot) GDP register-resident state recurrence!
 // Slot c owns memory + c * mem_stride. Grid: (heads, V/WARPS_PER_BLK, C), Block: 256.
-template <int K, int V, int R, int WARPS_PER_BLK = 8>
-__global__ void gdp_state_recur_multislot_reg_kernel(float *__restrict__ mem_slots,
+template <int K, int V, int R, int WARPS_PER_BLK = 8, typename StateT = float>
+__global__ void gdp_state_recur_multislot_reg_kernel(StateT *__restrict__ mem_slots,
                                                      const float *__restrict__ x_b,
                                                      const float *__restrict__ inv_beta_b,
                                                      const float *__restrict__ retain_b,
@@ -7794,8 +7843,11 @@ __global__ void gdp_state_recur_multislot_reg_kernel(float *__restrict__ mem_slo
 
     const float inv_sqrt_k = 1.f / sqrtf(float(K));
     const size_t s_row_off = (size_t(h) * V + v) * K;
-    float *memory = mem_slots + size_t(slot) * mem_stride;
-    float4 s = reinterpret_cast<const float4 *>(memory + s_row_off)[lane];
+    StateT *memory = mem_slots + size_t(slot) * mem_stride;
+    using Lane = GdpStateLane<StateT>;
+    using Pack = typename Lane::Pack;
+    auto *row = reinterpret_cast<Pack *>(memory + s_row_off);
+    float4 s = Lane::unpack(row[lane]);
 
     const float *x = x_b + size_t(slot) * heads * W + h * W;
     const float *ib = inv_beta_b + (size_t(slot) * heads + h) * R;
@@ -7822,7 +7874,7 @@ __global__ void gdp_state_recur_multislot_reg_kernel(float *__restrict__ mem_slo
         const float g = __ldg(gate_p);
         *y_p = a * inv_sqrt_k * (g / (1.f + __expf(-g)));
     }
-    reinterpret_cast<float4 *>(memory + s_row_off)[lane] = s;
+    row[lane] = Lane::pack(s);
 }
 
 // Multi-slot MTP K=1 (T = 2*C, interleaved [slot*2+0, slot*2+1]) GDP conv1d+SiLU with post-t0 snapshot.
@@ -7869,9 +7921,9 @@ __global__ void gdp_conv_silu_multislot_verify2_kernel(float *__restrict__ hist_
 }
 
 // Multi-slot MTP K=1 (T = 2*C, interleaved [slot*2+0, slot*2+1]) GDP recurrence with post-t0 snapshot.
-template <int K, int V, int R, int WARPS_PER_BLK = 8>
-__global__ void gdp_state_recur_multislot_verify2_reg_kernel(float *__restrict__ mem_slots,
-                                                             float *__restrict__ mem_snap_slots,
+template <int K, int V, int R, int WARPS_PER_BLK = 8, typename StateT = float>
+__global__ void gdp_state_recur_multislot_verify2_reg_kernel(StateT *__restrict__ mem_slots,
+                                                             StateT *__restrict__ mem_snap_slots,
                                                              const float *__restrict__ x_b,
                                                              const float *__restrict__ inv_beta_b,
                                                              const float *__restrict__ retain_b,
@@ -7889,9 +7941,12 @@ __global__ void gdp_state_recur_multislot_verify2_reg_kernel(float *__restrict__
 
     const float inv_sqrt_k = 1.f / sqrtf(float(K));
     const size_t s_row_off = (size_t(h) * V + v) * K;
-    float *memory = mem_slots + size_t(slot) * mem_stride;
-    float *snap = mem_snap_slots + size_t(slot) * mem_stride;
-    float4 s = reinterpret_cast<const float4 *>(memory + s_row_off)[lane];
+    StateT *memory = mem_slots + size_t(slot) * mem_stride;
+    StateT *snap = mem_snap_slots + size_t(slot) * mem_stride;
+    using Lane = GdpStateLane<StateT>;
+    using Pack = typename Lane::Pack;
+    auto *row = reinterpret_cast<Pack *>(memory + s_row_off);
+    float4 s = Lane::unpack(row[lane]);
 
 #pragma unroll
     for (int sub = 0; sub < 2; ++sub) {
@@ -7922,10 +7977,12 @@ __global__ void gdp_state_recur_multislot_verify2_reg_kernel(float *__restrict__
             *y_p = a * inv_sqrt_k * (g / (1.f + __expf(-g)));
         }
         if (sub == 0) {
-            reinterpret_cast<float4 *>(snap + s_row_off)[lane] = s;
+            const Pack packed = Lane::pack(s);
+            reinterpret_cast<Pack *>(snap + s_row_off)[lane] = packed;
+            s = Lane::unpack(packed);
         }
     }
-    reinterpret_cast<float4 *>(memory + s_row_off)[lane] = s;
+    row[lane] = Lane::pack(s);
 }
 
 __global__ void gdp_restore_slot_snap_kernel(float *__restrict__ state_slots,
@@ -8387,7 +8444,8 @@ struct ScanStage {
     __half s_U[16][kM];
 };
 
-__global__ void gdp_wy_scan_kernel(float *__restrict__ memory,
+template <typename StateT = float>
+__global__ void gdp_wy_scan_kernel(StateT *__restrict__ memory,
                                    const __half *__restrict__ wy_W,
                                    const __half *__restrict__ wy_K,
                                    const __half *__restrict__ wy_U,
@@ -8610,18 +8668,19 @@ __global__ void gdp_wy_scan_kernel(float *__restrict__ memory,
     }
 }
 
-inline void launch_wy_scan(float *memory, const __half *wy_W, const __half *wy_K, const __half *wy_U,
+template <typename StateT = float>
+inline void launch_wy_scan(StateT *memory, const __half *wy_W, const __half *wy_K, const __half *wy_U,
                            const __half *wy_Q, const __half *wy_P, const float *wy_eL,
                            const float *gate_b, float *y_raw_b,
                            unsigned heads, unsigned n_tok, unsigned num_chunks, cudaStream_t stream) {
     constexpr size_t SmemBytes = 2ULL * sizeof(ScanStage) + 16ULL * kM * sizeof(__half) + 4ULL * 16ULL * kM * sizeof(float);
     static bool attr_set = false;
     if (!attr_set) {
-        gpu::check(cudaFuncSetAttribute(gdp_wy_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        gpu::check(cudaFuncSetAttribute(gdp_wy_scan_kernel<StateT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         static_cast<int>(SmemBytes)));
         attr_set = true;
     }
-    gdp_wy_scan_kernel<<<dim3(heads, 64 / 16), 128, SmemBytes, stream>>>(
+    gdp_wy_scan_kernel<StateT><<<dim3(heads, 64 / 16), 128, SmemBytes, stream>>>(
         memory, wy_W, wy_K, wy_U, wy_Q, wy_P, wy_eL, gate_b, y_raw_b, heads, n_tok, num_chunks);
 }
 
@@ -10910,7 +10969,18 @@ struct NanoRunner {
     EpMtpGraphPair ep_mtp_graphs[5];
 #endif
 
-    std::map<unsigned, std::unique_ptr<gpu::Recurrent<128, 64, 3, 4>>> gdp_state;
+    // Buffer counts are physical float words throughout copies, snapshots and cohort
+    // storage. Only recurrence kernels address logical StateT elements.
+    struct GdpStorage {
+        gpu::Buffer<float> memory, history;
+        explicit GdpStorage(unsigned heads)
+            : memory(size_t(heads) * 128 * 64 * gdp_mem_elem_bytes() / sizeof(float)),
+              history(size_t(heads) * gpu::Recurrent<128, 64, 3, 4>::W * 4) {
+            memory.zero();
+            history.zero();
+        }
+    };
+    std::map<unsigned, std::unique_ptr<GdpStorage>> gdp_state;
     std::map<unsigned, std::unique_ptr<gpu::Buffer<float>>> gdp_log_a;
     std::map<unsigned, std::unique_ptr<DeviceAttnCache>> attn_cache;
     unsigned concurrency = 1U;
@@ -11504,7 +11574,7 @@ struct NanoRunner {
             if (store.map.count(p + "ffn_gate_inp.weight"))
                 store.cast_f32_mat_to_bf16(p + "ffn_gate_inp.weight", stream);
             if (set.find(p + "ssm_a.weight") && store.map.count(p + "ssm_a.weight")) {
-                gdp_state.emplace(l, std::make_unique<gpu::Recurrent<128, 64, 3, 4>>(local_gdp_heads));
+                gdp_state.emplace(l, std::make_unique<GdpStorage>(local_gdp_heads));
                 std::vector<float> a(local_gdp_heads);
                 gpu::check(STRIX_GN_API(Memcpy)(a.data(), store.req(p + "ssm_a.weight").dev->p,
                                                 a.size() * sizeof(float), STRIX_GN_API(MemcpyDeviceToHost)));
@@ -12857,14 +12927,17 @@ struct NanoRunner {
                 GH, 1e-6f, -20.f);
             prof_dec_mark(&dec_prof.gdp_pack_conv_ms);
 
-            gdp_state_recur_reg_kernel<128, 64, 3, 8><<<dim3(GH, 64 / 8), 256, 0, stream>>>(
-                st.memory.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-                pf.gdp_gate->p, pf.gdp_yraw->p, GH, 1, nullptr, 0);
+            dispatch_gdp_state([&](auto *tag) {
+                using StateT = std::remove_pointer_t<decltype(tag)>;
+                gdp_state_recur_reg_kernel<128, 64, 3, 8><<<dim3(GH, 64 / 8), 256, 0, stream>>>(
+                    reinterpret_cast<StateT *>(st.memory.p), pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                    pf.gdp_gate->p, pf.gdp_yraw->p, GH, 1, static_cast<StateT *>(nullptr), 0);
+            });
             gdp_out_rmsnorm_batch_kernel<64><<<dim3(GH, 1), 64, 0, stream>>>(
                 pf.gdp_yraw->p, store.f32(p + "ssm_norm.weight"), pf.gdp_out->p, GH, cfg.rms_eps);
             prof_dec_mark(&dec_prof.gdp_state_ms);
             if (dec_prof_active)
-                dec_prof.gdp_state_bytes += size_t(GH) * 64 * 128 * sizeof(float) * 2;
+                dec_prof.gdp_state_bytes += size_t(GH) * 64 * 128 * gdp_mem_elem_bytes() * 2;
 
             launch_matmat(p + "attn_output.weight", pf.gdp_out->p, pf.y->p, 1, GH * 64, cfg.hidden);
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
@@ -13163,9 +13236,12 @@ struct NanoRunner {
                     pf.gdp_beta_hr->p + beta_off, pf.gdp_decay->p + decay_off,
                     gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"), sub_t, -20.f, 1e-6f, ws);
                 wy_p_ms += prof_mark();
-                flash_wy_fa::gdp_wy_scan_kernel<<<GH, 256, 0, stream>>>(
-                    st.memory.p, st.history.p, pf.gdp_qkv->p + qkv_off, pf.gdp_gate->p + gv_off,
-                    store.f32(p + "ssm_norm.weight"), pf.gdp_out->p + gv_off, sub_t, sub_chunks, cfg.rms_eps, ws);
+                dispatch_gdp_state([&](auto *tag) {
+                    using StateT = std::remove_pointer_t<decltype(tag)>;
+                    flash_wy_fa::gdp_wy_scan_kernel<<<GH, 256, 0, stream>>>(
+                        reinterpret_cast<StateT *>(st.memory.p), st.history.p, pf.gdp_qkv->p + qkv_off, pf.gdp_gate->p + gv_off,
+                        store.f32(p + "ssm_norm.weight"), pf.gdp_out->p + gv_off, sub_t, sub_chunks, cfg.rms_eps, ws);
+                });
                 wy_s_ms += prof_mark();
             }
             pf_prof.gdp_wy_prep_ms += wy_p_ms;
@@ -13240,45 +13316,51 @@ struct NanoRunner {
                 GH, T, num_chunks);
             gpu::check(STRIX_GN_API(GetLastError)());
             double wy_p_ms = prof_mark(); pf_prof.gdp_wy_prep_ms += wy_p_ms;
-            gdp_wy::launch_wy_scan(
-                st.memory.p, pf.gdp_wy_W->p, pf.gdp_wy_K->p, pf.gdp_wy_U->p, pf.gdp_wy_Q->p, pf.gdp_wy_P->p,
-                pf.gdp_wy_eL->p, pf.gdp_gate->p, pf.gdp_yraw->p, GH, T, num_chunks, stream);
+            dispatch_gdp_state([&](auto *tag) {
+                using StateT = std::remove_pointer_t<decltype(tag)>;
+                gdp_wy::launch_wy_scan(
+                    reinterpret_cast<StateT *>(st.memory.p), pf.gdp_wy_W->p, pf.gdp_wy_K->p, pf.gdp_wy_U->p, pf.gdp_wy_Q->p, pf.gdp_wy_P->p,
+                    pf.gdp_wy_eL->p, pf.gdp_gate->p, pf.gdp_yraw->p, GH, T, num_chunks, stream);
+            });
             gpu::check(STRIX_GN_API(GetLastError)());
             double wy_s_ms = prof_mark(); pf_prof.gdp_wy_scan_ms += wy_s_ms;
             pf_prof.gdp_recur_ms += (wy_p_ms + wy_s_ms);
         } else
 #endif
         {
+        dispatch_gdp_state([&](auto *tag) {
+            using StateT = std::remove_pointer_t<decltype(tag)>;
 #ifndef __HIPCC__
-        if (multislot_verify2) {
-            gdp_state_recur_multislot_verify2_reg_kernel<128, 64, 3, 8>
-                <<<dim3(cfg.gdp_heads, 64 / 8, T >> 1U), 256, 0, stream>>>(
-                    gdp_mem_slots.at(l)->p, gdp_mem_snap_slots.at(l)->p,
-                    pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-                    pf.gdp_gate->p, pf.gdp_yraw->p, cfg.gdp_heads, st.memory.n);
-        } else if (multislot) {
-            gdp_state_recur_multislot_reg_kernel<128, 64, 3, 8>
-                <<<dim3(GH, 64 / 8, T), 256, 0, stream>>>(
-                    gdp_mem_slots.at(l)->p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-                    pf.gdp_gate->p, pf.gdp_yraw->p, GH, st.memory.n);
-        } else
+            if (multislot_verify2) {
+                gdp_state_recur_multislot_verify2_reg_kernel<128, 64, 3, 8>
+                    <<<dim3(cfg.gdp_heads, 64 / 8, T >> 1U), 256, 0, stream>>>(
+                        reinterpret_cast<StateT *>(gdp_mem_slots.at(l)->p), reinterpret_cast<StateT *>(gdp_mem_snap_slots.at(l)->p),
+                        pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                        pf.gdp_gate->p, pf.gdp_yraw->p, cfg.gdp_heads, st.memory.n * sizeof(float) / sizeof(StateT));
+            } else if (multislot) {
+                gdp_state_recur_multislot_reg_kernel<128, 64, 3, 8>
+                    <<<dim3(GH, 64 / 8, T), 256, 0, stream>>>(
+                        reinterpret_cast<StateT *>(gdp_mem_slots.at(l)->p), pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                        pf.gdp_gate->p, pf.gdp_yraw->p, GH, st.memory.n * sizeof(float) / sizeof(StateT));
+            } else
 #else
-        if (multislot_verify2) {
-            strix::hip::core::nano_slot::gdp_state_recur_multislot_verify2_reg_kernel<128, 64, 3, 8>
-                <<<dim3(GH, 64 / 8, T >> 1U), 256, 0, stream>>>(
-                    gdp_mem_slots.at(l)->p, gdp_mem_snap_slots.at(l)->p,
-                    pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-                    pf.gdp_gate->p, pf.gdp_yraw->p, GH, st.memory.n);
-        } else if (multislot) {
-            strix::hip::core::nano_slot::gdp_state_recur_multislot_reg_kernel<128, 64, 3, 8>
-                <<<dim3(GH, 64 / 8, T), 256, 0, stream>>>(
-                    gdp_mem_slots.at(l)->p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-                    pf.gdp_gate->p, pf.gdp_yraw->p, GH, st.memory.n);
-        } else
+            if (multislot_verify2) {
+                strix::hip::core::nano_slot::gdp_state_recur_multislot_verify2_reg_kernel<128, 64, 3, 8>
+                    <<<dim3(GH, 64 / 8, T >> 1U), 256, 0, stream>>>(
+                        reinterpret_cast<StateT *>(gdp_mem_slots.at(l)->p), reinterpret_cast<StateT *>(gdp_mem_snap_slots.at(l)->p),
+                        pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                        pf.gdp_gate->p, pf.gdp_yraw->p, GH, st.memory.n * sizeof(float) / sizeof(StateT));
+            } else if (multislot) {
+                strix::hip::core::nano_slot::gdp_state_recur_multislot_reg_kernel<128, 64, 3, 8>
+                    <<<dim3(GH, 64 / 8, T), 256, 0, stream>>>(
+                        reinterpret_cast<StateT *>(gdp_mem_slots.at(l)->p), pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                        pf.gdp_gate->p, pf.gdp_yraw->p, GH, st.memory.n * sizeof(float) / sizeof(StateT));
+            } else
 #endif
-        gdp_state_recur_reg_kernel<128, 64, 3, 8><<<dim3(GH, 64 / 8), 256, 0, stream>>>(
-            st.memory.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-            pf.gdp_gate->p, pf.gdp_yraw->p, GH, T, sm, ssm);
+            gdp_state_recur_reg_kernel<128, 64, 3, 8><<<dim3(GH, 64 / 8), 256, 0, stream>>>(
+                reinterpret_cast<StateT *>(st.memory.p), pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                pf.gdp_gate->p, pf.gdp_yraw->p, GH, T, reinterpret_cast<StateT *>(sm), unsigned(ssm * sizeof(float) / sizeof(StateT)));
+        });
         }
         gdp_out_rmsnorm_batch_kernel<64><<<dim3(GH, T), 64, 0, stream>>>(
             pf.gdp_yraw->p, store.f32(p + "ssm_norm.weight"), pf.gdp_out->p, GH, cfg.rms_eps);
@@ -16606,6 +16688,8 @@ inline int run_main(int argc, char **argv) {
 
     // Apply verified tier defaults (explicit flags always win).
     if (profile == "exact") {
+        if (gdp_fp16_enabled())
+            throw std::invalid_argument("STRIX_NANO_GDP_FP16=1 is incompatible with --profile exact");
         if (!dense_fmt_set) dense_fmt = DenseFmt::BF16;
         if (!head_fmt_set) head_fmt = HeadFmt::BF16;
 #ifdef __HIPCC__
@@ -16814,6 +16898,7 @@ inline int run_main(int argc, char **argv) {
                   << " mapped_decode_join=" << (mapped_join ? "on" : "off")
                   << " split_kv=" << (runner.split_kv_enabled ? "on" : "off")
                   << " wmma_decode=" << (wmma_decode_enabled() ? "on" : "off")
+                  << " gdp_fp16=" << (gdp_fp16_enabled() ? "on" : "off")
                   << " hc_f16_out=" << (hc_f16_out ? "on" : "off")
                   << " window_ring=" << (runner.window_ring_mode ? "on" : "off")
                   << " bf16_band128=" << (band128_active ? "on" : "off") << "\n";
