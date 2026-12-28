@@ -1,16 +1,31 @@
 #pragma once
 
 #include <cstdint>
+#if defined(__CUDACC__)
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#else
 #include <hip/hip_runtime.h>
+#endif
 
 namespace strix::core::act_q8_1 {
 
 constexpr unsigned kGroupSize = 64U;
 
+#if defined(__CUDACC__)
+using stream_t = cudaStream_t;
+#else
+using stream_t = hipStream_t;
+#endif
+
 __device__ __forceinline__ float warp_sum32(float v) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
+#if defined(__CUDACC__)
+        v += __shfl_xor_sync(0xffffffffu, v, offset, 32);
+#else
         v += __shfl_xor(v, offset, 32);
+#endif
     }
     return v;
 }
@@ -18,7 +33,11 @@ __device__ __forceinline__ float warp_sum32(float v) {
 __device__ __forceinline__ float warp_max32(float v) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
+#if defined(__CUDACC__)
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset, 32));
+#else
         v = fmaxf(v, __shfl_xor(v, offset, 32));
+#endif
     }
     return v;
 }
@@ -36,9 +55,9 @@ __device__ __forceinline__ float apply_sq_clamp(float v, float clamp) {
     return s > clamp ? clamp : s;
 }
 
-using u32x4_nt = std::uint32_t __attribute__((ext_vector_type(4)));
 __device__ __forceinline__ uint4 load_nt_u4(const uint4 *ptr) {
 #if defined(__clang__) && defined(__HIP__)
+    using u32x4_nt = std::uint32_t __attribute__((ext_vector_type(4)));
     const u32x4_nt v = __builtin_nontemporal_load(reinterpret_cast<const u32x4_nt *>(ptr));
     return make_uint4(v.x, v.y, v.z, v.w);
 #else
@@ -55,7 +74,9 @@ __device__ __forceinline__ std::int32_t unpack_i4x4_to_i8x4(std::uint32_t w) {
 }
 
 __device__ __forceinline__ std::int32_t dot4_i8(std::int32_t a, std::int32_t b, std::int32_t acc) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+#if defined(__CUDACC__)
+    return __dp4a(a, b, acc);
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     return __builtin_amdgcn_sudot4(true, a, true, b, acc, false);
 #else
@@ -168,7 +189,7 @@ __global__ void matmat_iu4_g64_soa_q8_1_t8_kernel(
 inline void dispatch_matmat_iu4_g64_soa_q8_1_t8(
     const std::uint8_t *W, const float *X, float *Y,
     std::int8_t *q_buf, float *s_buf,
-    unsigned k, unsigned rows, float clamp, hipStream_t stream,
+    unsigned k, unsigned rows, float clamp, stream_t stream,
     bool skip_quant = false) {
     if (!skip_quant) {
         const unsigned n_groups = k >> 6;

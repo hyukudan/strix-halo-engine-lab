@@ -49,7 +49,7 @@
 #include "hip/core/q8_soa_to_bf16.cuh"
 #include "hip/core/attn_splitkv_hip.cuh"
 #include "hip/core/nano_slot_kernels_hip.cuh"
-#include "hip/core/act_q8_1.cuh"
+#include "core/act_q8_1.cuh"
 #include "models/nemochonk/flash_w4a16.cuh"
 #include "models/nemochonk/nano_hip_pf.cuh"
 #include "strix/weight/formats/bf16_exponent_band.hpp"
@@ -11267,8 +11267,8 @@ struct NanoRunner {
 
     void launch_matmat(const std::string &name, const float *X, float *Y, unsigned T, unsigned k,
                        unsigned rows, float clamp = -1.f, bool reuse_x_bf16 = false,
-                       bool reuse_x_a4 = false) {
-        launch_matmat_from(store, name, X, Y, T, k, rows, clamp, reuse_x_bf16, reuse_x_a4);
+                       bool reuse_x_a4 = false, bool reuse_x_q8 = false) {
+        launch_matmat_from(store, name, X, Y, T, k, rows, clamp, reuse_x_bf16, reuse_x_a4, reuse_x_q8);
     }
 
 #if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
@@ -12244,9 +12244,9 @@ struct NanoRunner {
 #endif
             launch_matmat(p + "attn_q.weight", pf.x->p, pf.gdp_q->p, T, cfg.hidden, GH * 128, -1.f, false, a4_gdp_reuse);
             double mq = prof_mark(); pf_prof.gdp_q_ms += mq;
-            launch_matmat(p + "attn_k.weight", pf.x->p, pf.gdp_k->p, T, cfg.hidden, GH * 384, -1.f, x_cast, a4_gdp_reuse);
+            launch_matmat(p + "attn_k.weight", pf.x->p, pf.gdp_k->p, T, cfg.hidden, GH * 384, -1.f, x_cast, a4_gdp_reuse, true);
             double mk = prof_mark(); pf_prof.gdp_k_ms += mk;
-            launch_matmat(p + "attn_v.weight", pf.x->p, pf.gdp_v->p, T, cfg.hidden, GH * 192, -1.f, x_cast, a4_gdp_reuse);
+            launch_matmat(p + "attn_v.weight", pf.x->p, pf.gdp_v->p, T, cfg.hidden, GH * 192, -1.f, x_cast, a4_gdp_reuse, true);
             double mv = prof_mark(); pf_prof.gdp_v_ms += mv;
             launch_matmat(p + "ssm_beta.weight", pf.x->p, pf.gdp_beta->p, T, cfg.hidden, GH * 3, -1.f,
 #ifndef __HIPCC__
@@ -12254,11 +12254,11 @@ struct NanoRunner {
 #else
                           x_cast,
 #endif
-                          a4_gdp_reuse);
+                          a4_gdp_reuse, true);
             double mb = prof_mark(); pf_prof.gdp_beta_ms += mb;
-            launch_matmat(p + "ssm_alpha.weight", pf.x->p, pf.gdp_decay->p, T, cfg.hidden, GH, -1.f, x_cast, a4_gdp_reuse);
+            launch_matmat(p + "ssm_alpha.weight", pf.x->p, pf.gdp_decay->p, T, cfg.hidden, GH, -1.f, x_cast, a4_gdp_reuse, true);
             double ma = prof_mark(); pf_prof.gdp_alpha_ms += ma;
-            launch_matmat(p + "attn_gate.weight", pf.x->p, pf.gdp_gate->p, T, cfg.hidden, GH * 64, -1.f, x_cast, a4_gdp_reuse);
+            launch_matmat(p + "attn_gate.weight", pf.x->p, pf.gdp_gate->p, T, cfg.hidden, GH * 64, -1.f, x_cast, a4_gdp_reuse, true);
             double mg = prof_mark(); pf_prof.gdp_gate_ms += mg;
             pf_prof.gdp_proj_ms = pf_prof.gdp_q_ms + pf_prof.gdp_k_ms + pf_prof.gdp_v_ms +
                                   pf_prof.gdp_beta_ms + pf_prof.gdp_alpha_ms + pf_prof.gdp_gate_ms;
@@ -12662,10 +12662,10 @@ struct NanoRunner {
             const bool a4_attn_reuse = false;
 #endif
             launch_matmat(p + "attn_q.weight", pf.x->p, pf.attn_q->p, T, cfg.hidden, AH * cfg.head_dim, -1.f, x_cast, a4_attn_reuse);
-            launch_matmat(p + "attn_k.weight", pf.x->p, pf.attn_k->p, T, cfg.hidden, cfg.head_dim, -1.f, x_cast, a4_attn_reuse);
-            launch_matmat(p + "attn_v.weight", pf.x->p, pf.attn_v->p, T, cfg.hidden, cfg.head_dim, -1.f, x_cast, a4_attn_reuse);
+            launch_matmat(p + "attn_k.weight", pf.x->p, pf.attn_k->p, T, cfg.hidden, cfg.head_dim, -1.f, x_cast, a4_attn_reuse, true);
+            launch_matmat(p + "attn_v.weight", pf.x->p, pf.attn_v->p, T, cfg.hidden, cfg.head_dim, -1.f, x_cast, a4_attn_reuse, true);
             if (!skip_indexer)
-                launch_matmat(p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, T, cfg.hidden, cfg.idx_dim, -1.f, x_cast, a4_attn_reuse);
+                launch_matmat(p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, T, cfg.hidden, cfg.idx_dim, -1.f, x_cast, a4_attn_reuse, true);
         }
         if (!skip_indexer)
             layernorm_batch_kernel<<<T, 256, 0, stream>>>(
@@ -13127,7 +13127,7 @@ struct NanoRunner {
                 pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, pf.moe_ids->p,
                 pf.moe_weights->p);
             pf_prof.moe_topk_ms += prof_mark();
-            launch_matmat(p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, T, cfg.hidden, cfg.latent, -1.f, sc_reuse, a4_moe_reuse);
+            launch_matmat(p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, T, cfg.hidden, cfg.latent, -1.f, sc_reuse, a4_moe_reuse, true);
             pf_prof.moe_lat_down_ms += prof_mark();
             pf_prof.moe_route_ms = pf_prof.moe_gate_gemm_ms + pf_prof.moe_topk_ms + pf_prof.moe_lat_down_ms;
             }
@@ -13842,9 +13842,9 @@ struct NanoRunner {
         const bool a4_mtp_reuse = false;
 #endif
         launch_matmat_from(mtp_drafter->store, p + "attn_k.weight", pf.x->p, pf.attn_k->p, t_warm, H, cfg.head_dim, -1.f, false, a4_mtp_reuse);
-        launch_matmat_from(mtp_drafter->store, p + "attn_v.weight", pf.x->p, pf.attn_v->p, t_warm, H, cfg.head_dim, -1.f, x_cast, a4_mtp_reuse);
+        launch_matmat_from(mtp_drafter->store, p + "attn_v.weight", pf.x->p, pf.attn_v->p, t_warm, H, cfg.head_dim, -1.f, x_cast, a4_mtp_reuse, true);
         if (!skip_indexer) {
-            launch_matmat_from(mtp_drafter->store, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, t_warm, H, cfg.idx_dim, -1.f, x_cast, a4_mtp_reuse);
+            launch_matmat_from(mtp_drafter->store, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, t_warm, H, cfg.idx_dim, -1.f, x_cast, a4_mtp_reuse, true);
             layernorm_batch_kernel<<<t_warm, 256, 0, stream>>>(
                 pf.idx_k->p, pf.idx_k->p,
                 mtp_drafter->store.f32(p + "indexer.k_norm.weight"),
@@ -14907,7 +14907,7 @@ struct NanoRunner {
             }
         } else {
             launch_matmat_from(ms, p + "ffn_gate_inp.weight", pf.shortcut->p, pf.moe_logits->p, C, H, mc.experts);
-            launch_matmat_from(ms, p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, C, H, mc.latent);
+            launch_matmat_from(ms, p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, C, H, mc.latent, -1.f, false, false, true);
         }
         const unsigned total_slots = C * mc.top_k;
         const auto &up_exps = ms.req(p + "ffn_up_exps.weight");

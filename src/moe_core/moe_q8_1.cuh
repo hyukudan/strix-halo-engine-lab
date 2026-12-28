@@ -1,0 +1,219 @@
+#pragma once
+
+#include <cstdint>
+#include "../core/act_q8_1.cuh"
+
+namespace strix::moe_core::q8_1 {
+
+using strix::core::act_q8_1::dot4_i8;
+using strix::core::act_q8_1::f16_bits_to_f32;
+using strix::core::act_q8_1::kGroupSize;
+using strix::core::act_q8_1::load_nt_u4;
+using strix::core::act_q8_1::stream_t;
+using strix::core::act_q8_1::unpack_i4x4_to_i8x4;
+using strix::core::act_q8_1::warp_max32;
+using strix::core::act_q8_1::warp_sum32;
+
+enum class MoeWeightFormat : int {
+    IU4_G64_SOA = 0,
+    MXFP4_SOA = 1,
+};
+
+// Decode 4 packed E2M1 nibbles into 4 signed int8 values scaled by 2x
+// (exact integers: 0, 1, 2, 3, 4, 6, 8, 12, negated by sign bit).
+// Callers multiply the group scale by 0.5f to cancel the 2x factor.
+__device__ __forceinline__ std::int32_t unpack_e2m1x4_to_i8x4_x2(std::uint32_t w) {
+    constexpr std::uint32_t kMagLut = 0xC8643210u; // nibbles: 0,1,2,3,4,6,8,12
+    std::int32_t out = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const std::uint32_t nib = (w >> (i * 4)) & 0xFu;
+        const int mag = static_cast<int>((kMagLut >> ((nib & 0x7u) * 4)) & 0xFu);
+        const int val = (nib & 0x8u) ? -mag : mag;
+        out |= (val & 0xFF) << (i * 8);
+    }
+    return out;
+}
+
+__device__ __forceinline__ float e8m0_to_f32(std::uint8_t e) {
+    return __uint_as_float(static_cast<std::uint32_t>(e) << 23);
+}
+
+// Quantize [T, K] FP32 activations (or routed intermediate z) into per-group-64
+// int8_t quantized values + float scale.
+// Grid: ceil(T * (K / 64) / 4), Block: 128 (4 warps, 1 warp per group of 64).
+__global__ void quantize_moe_act_q8_1_g64(
+    const float *__restrict__ X,
+    std::int8_t *__restrict__ Q,
+    float *__restrict__ S,
+    unsigned T,
+    unsigned K) {
+    const unsigned n_groups = K >> 6;
+    const unsigned total_groups = T * n_groups;
+    const unsigned warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    if (warp_id >= total_groups) return;
+
+    const unsigned base = warp_id << 6;
+    const float2 xv = *reinterpret_cast<const float2 *>(X + base + (lane << 1U));
+    const float amax = warp_max32(fmaxf(fabsf(xv.x), fabsf(xv.y)));
+    const float d = amax * (1.0f / 127.0f);
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+
+    int q0 = __float2int_rn(xv.x * inv_d);
+    int q1 = __float2int_rn(xv.y * inv_d);
+    q0 = max(-127, min(127, q0));
+    q1 = max(-127, min(127, q1));
+
+    std::int8_t *dst = Q + base + (lane << 1U);
+    dst[0] = static_cast<std::int8_t>(q0);
+    dst[1] = static_cast<std::int8_t>(q1);
+    if (lane == 0U) {
+        S[warp_id] = d;
+    }
+}
+
+// Wave32/warp32 grouped/deduped MoE up/gate projection reading Q8_1 (g64) activations
+// via portable dot4_i8 (__dp4a on CUDA, __builtin_amdgcn_sudot4 on HIP gfx11xx).
+//
+// Each expert group handles up to MAX_C (default 8) routed token slots that share
+// the same expert weight matrix. Each weight uint4 is loaded ONCE and reused across
+// all active slots in the group.
+//
+// Weight layouts per expert e (size = rows * (k / 2) packed bytes + scales):
+//   IU4_G64_SOA: packed int4 [rows, k/2] followed by fp16 scales [rows, k/64].
+//   MXFP4_SOA:   packed e2m1 [rows, k/2] followed by e8m0 scales [rows, k/32].
+template <MoeWeightFormat FMT = MoeWeightFormat::IU4_G64_SOA, int RPB = 4, int MAX_C = 8>
+__global__ void moe_up_q8_1_wave_kernel(
+    const std::uint8_t *__restrict__ W_experts,
+    const std::int8_t *__restrict__ QX,
+    const float *__restrict__ SX,
+    const int *__restrict__ group_expert_ids,
+    const int *__restrict__ group_offsets,
+    const int *__restrict__ slot_token_ids,
+    float *__restrict__ Y,
+    unsigned k,
+    unsigned rows,
+    unsigned num_groups) {
+    const unsigned g = blockIdx.y;
+    if (g >= num_groups) return;
+
+    const int begin = group_offsets[g];
+    const int end = group_offsets[g + 1];
+    const int count = min(end - begin, MAX_C);
+    if (count <= 0) return;
+
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned r = blockIdx.x * RPB + wid;
+    if (r >= rows) return;
+
+    const unsigned expert = static_cast<unsigned>(group_expert_ids[g]);
+    const unsigned n_groups_64 = k >> 6;
+    const unsigned n32 = k >> 5;
+    const size_t packed_bytes = size_t(rows) * (k >> 1U);
+    const size_t scale_bytes = (FMT == MoeWeightFormat::IU4_G64_SOA)
+        ? size_t(rows) * n_groups_64 * sizeof(std::uint16_t)
+        : size_t(rows) * n32 * sizeof(std::uint8_t);
+    const std::uint8_t *W = W_experts + size_t(expert) * (packed_bytes + scale_bytes);
+
+    const uint4 *w4 = reinterpret_cast<const uint4 *>(W + size_t(r) * (k >> 1U));
+    const std::uint8_t *sc_base = W + packed_bytes;
+
+    int tok[MAX_C];
+#pragma unroll
+    for (int m = 0; m < MAX_C; ++m) {
+        tok[m] = (m < count) ? slot_token_ids[begin + m] : 0;
+    }
+
+    float sum[MAX_C]{};
+    for (unsigned jj = lane; jj < n32; jj += 32U) {
+        const uint4 wv = load_nt_u4(w4 + jj);
+        const unsigned grp64 = jj >> 1U;
+
+        std::int32_t wq0, wq1, wq2, wq3, wq4, wq5, wq6, wq7;
+        float d_w;
+        if constexpr (FMT == MoeWeightFormat::IU4_G64_SOA) {
+            const std::uint16_t *sc = reinterpret_cast<const std::uint16_t *>(sc_base) + size_t(r) * n_groups_64;
+            d_w = f16_bits_to_f32(__ldg(sc + grp64));
+            wq0 = unpack_i4x4_to_i8x4(wv.x);
+            wq1 = unpack_i4x4_to_i8x4(wv.x >> 16);
+            wq2 = unpack_i4x4_to_i8x4(wv.y);
+            wq3 = unpack_i4x4_to_i8x4(wv.y >> 16);
+            wq4 = unpack_i4x4_to_i8x4(wv.z);
+            wq5 = unpack_i4x4_to_i8x4(wv.z >> 16);
+            wq6 = unpack_i4x4_to_i8x4(wv.w);
+            wq7 = unpack_i4x4_to_i8x4(wv.w >> 16);
+        } else {
+            const std::uint8_t *sc = sc_base + size_t(r) * n32;
+            d_w = e8m0_to_f32(__ldg(sc + jj)) * 0.5f;
+            wq0 = unpack_e2m1x4_to_i8x4_x2(wv.x);
+            wq1 = unpack_e2m1x4_to_i8x4_x2(wv.x >> 16);
+            wq2 = unpack_e2m1x4_to_i8x4_x2(wv.y);
+            wq3 = unpack_e2m1x4_to_i8x4_x2(wv.y >> 16);
+            wq4 = unpack_e2m1x4_to_i8x4_x2(wv.z);
+            wq5 = unpack_e2m1x4_to_i8x4_x2(wv.z >> 16);
+            wq6 = unpack_e2m1x4_to_i8x4_x2(wv.w);
+            wq7 = unpack_e2m1x4_to_i8x4_x2(wv.w >> 16);
+        }
+
+        const unsigned x4_off = jj << 1U;
+#pragma unroll
+        for (int m = 0; m < MAX_C; ++m) {
+            if (m >= count) break;
+            const uint4 *x4 = reinterpret_cast<const uint4 *>(QX + size_t(tok[m]) * k);
+            const uint4 x0 = __ldg(x4 + x4_off);
+            const uint4 x1 = __ldg(x4 + x4_off + 1U);
+            std::int32_t acc = 0;
+            acc = dot4_i8(wq0, static_cast<std::int32_t>(x0.x), acc);
+            acc = dot4_i8(wq1, static_cast<std::int32_t>(x0.y), acc);
+            acc = dot4_i8(wq2, static_cast<std::int32_t>(x0.z), acc);
+            acc = dot4_i8(wq3, static_cast<std::int32_t>(x0.w), acc);
+            acc = dot4_i8(wq4, static_cast<std::int32_t>(x1.x), acc);
+            acc = dot4_i8(wq5, static_cast<std::int32_t>(x1.y), acc);
+            acc = dot4_i8(wq6, static_cast<std::int32_t>(x1.z), acc);
+            acc = dot4_i8(wq7, static_cast<std::int32_t>(x1.w), acc);
+            const float d_x = __ldg(SX + size_t(tok[m]) * n_groups_64 + grp64);
+            sum[m] = fmaf(d_w * d_x, static_cast<float>(acc), sum[m]);
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < MAX_C; ++m) {
+        if (m >= count) break;
+        const float v = warp_sum32(sum[m]);
+        if (lane == 0U) {
+            Y[size_t(begin + m) * rows + r] = v;
+        }
+    }
+}
+
+inline void launch_quantize_moe_act_q8_1_g64(
+    const float *X, std::int8_t *Q, float *S,
+    unsigned T, unsigned K, stream_t stream) {
+    const unsigned n_groups = K >> 6;
+    const unsigned total_groups = T * n_groups;
+    quantize_moe_act_q8_1_g64<<<(total_groups + 3U) / 4U, 128, 0, stream>>>(X, Q, S, T, K);
+}
+
+template <MoeWeightFormat FMT = MoeWeightFormat::IU4_G64_SOA, int RPB = 4, int MAX_C = 8>
+inline void launch_moe_up_q8_1_wave(
+    const std::uint8_t *W_experts,
+    const std::int8_t *QX,
+    const float *SX,
+    const int *group_expert_ids,
+    const int *group_offsets,
+    const int *slot_token_ids,
+    float *Y,
+    unsigned k,
+    unsigned rows,
+    unsigned num_groups,
+    stream_t stream) {
+    const dim3 grid((rows + RPB - 1U) / RPB, num_groups);
+    const dim3 block(RPB * 32U);
+    moe_up_q8_1_wave_kernel<FMT, RPB, MAX_C><<<grid, block, 0, stream>>>(
+        W_experts, QX, SX, group_expert_ids, group_offsets, slot_token_ids,
+        Y, k, rows, num_groups);
+}
+
+} // namespace strix::moe_core::q8_1
