@@ -12109,9 +12109,7 @@ struct NanoRunner {
         const bool t16_fp8 = t16_fp8_enabled();
 #endif
         if (T > 8
-#ifdef __HIPCC__
-            && !(T == 16U && type == GgmlType::IU4_G64_SOA && (k & 63U) == 0U && t8_q8_1_enabled())
-#else
+#ifndef __HIPCC__
             && !(T == 16U && (type == GgmlType::IU4_G64_SOA || type == GgmlType::Q8_0_SOA) && !t16_fp8)
 #endif
         ) {
@@ -13667,7 +13665,7 @@ struct NanoRunner {
         const auto &dn_t = store.req(p + "ffn_down.weight");
         const unsigned DINTER = local_dinter;
         if (!force_dense_bf16 && !use_dense_a4w4 && T >= 8U && (cfg.hidden % 128U) == 0U &&
-            !(t8_q8_1_enabled() && (T == 8U || T == 16U)) &&
+            !(t8_q8_1_enabled() && T == 8U) &&
             (DINTER % 128U) == 0U &&
             up_t.dtype == GgmlType::IU4_G64_SOA && dn_t.dtype == GgmlType::IU4_G64_SOA) {
             const size_t x_need = size_t(T) * cfg.hidden;
@@ -14499,7 +14497,7 @@ struct NanoRunner {
                     for (unsigned off = 0U; off < T; off += 16U) {
                         const unsigned tc = std::min(16U, T - off);
                         const unsigned slot_count = tc * cfg.top_k;
-                        const unsigned dedup_grid_y = std::min(slot_count, 16U);
+                        const unsigned dedup_grid_y = std::min(slot_count, wide ? 64U : 16U);
                         const unsigned *ids_p = pf.moe_ids->p + size_t(off) * cfg.top_k;
                         const float *z_p = pf.moe_z->p + size_t(off) * cfg.latent;
                         float *act_p = pf.moe_act->p + size_t(off) * cfg.top_k * INTER;
