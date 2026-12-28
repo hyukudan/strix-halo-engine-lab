@@ -124,6 +124,26 @@ static int test_planner_regimes() {
     return fails;
 }
 
+static int test_batch_buckets() {
+    int fails = 0;
+    AdaptiveMtpConfig cfg;
+    cfg.accept_ema_alpha = 1.0;
+    cfg.timing_ema_alpha = 1.0;
+    AdaptiveMtpBuckets buckets(cfg);
+    auto &single = buckets.for_batch_size(1U);
+    single.observe_round(2U, 0U, 4.0);
+    auto &batch = buckets.for_batch_size(4U);
+    if (!check(batch.rounds_seen() == 0U && batch.draft_step_ms() == cfg.draft_step_ms &&
+               batch.cond_accept(0U) == cfg.initial_cond_accept, "new bucket starts at priors")) ++fails;
+    batch.observe_round(2U, 2U, 0.5);
+    auto &again = buckets.for_batch_size(1U);
+    if (!check(again.rounds_seen() == 1U && again.draft_step_ms() == 2.0 &&
+               again.cond_accept(0U) == 0.0, "batch switch preserves single-slot history")) ++fails;
+    if (!check(again.choose_k(32U) == 0U && batch.choose_k(32U) >= 2U,
+               "batch sizes choose independent depths")) ++fails;
+    return fails;
+}
+
 static int test_coupled_gumbel_max() {
     int fails = 0;
     const std::vector<float> logits = {2.0f, 1.0f, 0.5f, -1.0f, -4.0f};
@@ -222,6 +242,7 @@ static int test_gdp_rollback_log() {
 int main() {
     int fails = 0;
     fails += test_planner_regimes();
+    fails += test_batch_buckets();
     fails += test_coupled_gumbel_max();
     fails += test_gdp_rollback_log();
     if (fails == 0) {

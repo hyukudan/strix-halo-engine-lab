@@ -184,18 +184,12 @@ __global__ __launch_bounds__(128) void quantize_f32_to_q8_1_g64_kernel(
 
 // Wave32 T=8 matmat reading IU4_G64_SOA weights and Q8_1 (g64) activations using integer dot4.
 // Each weight uint4 is loaded ONCE and reused across all 8 tokens.
-template <int RPB = 8>
-__global__ __launch_bounds__(RPB * 32) void matmat_iu4_g64_soa_q8_1_t8_kernel(
+__device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_t8_row(
     const std::uint8_t *__restrict__ W,
     const std::int8_t *__restrict__ QX,
     const float *__restrict__ SX,
     float *__restrict__ Y,
-    unsigned k, unsigned rows, float clamp) {
-    const unsigned wid = threadIdx.x >> 5;
-    const unsigned lane = threadIdx.x & 31U;
-    const unsigned r = blockIdx.x * RPB + wid;
-    if (r >= rows) return;
-
+    unsigned k, unsigned rows, float clamp, unsigned r, unsigned lane) {
     const unsigned n_groups = k >> 6;
     const unsigned n32 = k >> 5;
     const size_t packed_total = size_t(rows) * (k >> 1U);
@@ -242,6 +236,20 @@ __global__ __launch_bounds__(RPB * 32) void matmat_iu4_g64_soa_q8_1_t8_kernel(
     }
 }
 
+template <int RPB = 8>
+__global__ __launch_bounds__(RPB * 32) void matmat_iu4_g64_soa_q8_1_t8_kernel(
+    const std::uint8_t *__restrict__ W,
+    const std::int8_t *__restrict__ QX,
+    const float *__restrict__ SX,
+    float *__restrict__ Y,
+    unsigned k, unsigned rows, float clamp) {
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned r = blockIdx.x * RPB + wid;
+    if (r >= rows) return;
+    matmat_iu4_g64_soa_q8_1_t8_row(W, QX, SX, Y, k, rows, clamp, r, lane);
+}
+
 inline void dispatch_matmat_iu4_g64_soa_q8_1_t8(
     const std::uint8_t *W, const float *X, float *Y,
     std::int8_t *q_buf, float *s_buf,
@@ -260,18 +268,12 @@ inline void dispatch_matmat_iu4_g64_soa_q8_1_t8(
 // Wave32 T=16 matmat reading IU4_G64_SOA weights and Q8_1 (g64) activations using integer dot4.
 // Each weight uint4 is loaded and unpacked ONCE and reused across all 16 tokens in two clean
 // 8-token accumulator loops (sum0[8], sum1[8]) to keep VGPR pressure lean on RDNA3.5 (gfx1151).
-template <int RPB = 4>
-__global__ __launch_bounds__(RPB * 32) void matmat_iu4_g64_soa_q8_1_t16_kernel(
+__device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_t16_row(
     const std::uint8_t *__restrict__ W,
     const std::int8_t *__restrict__ QX,
     const float *__restrict__ SX,
     float *__restrict__ Y,
-    unsigned k, unsigned rows, float clamp) {
-    const unsigned wid = threadIdx.x >> 5;
-    const unsigned lane = threadIdx.x & 31U;
-    const unsigned r = blockIdx.x * RPB + wid;
-    if (r >= rows) return;
-
+    unsigned k, unsigned rows, float clamp, unsigned r, unsigned lane) {
     const unsigned n_groups = k >> 6;
     const unsigned n32 = k >> 5;
     const size_t packed_total = size_t(rows) * (k >> 1U);
@@ -343,6 +345,20 @@ __global__ __launch_bounds__(RPB * 32) void matmat_iu4_g64_soa_q8_1_t16_kernel(
     }
 }
 
+template <int RPB = 4>
+__global__ __launch_bounds__(RPB * 32) void matmat_iu4_g64_soa_q8_1_t16_kernel(
+    const std::uint8_t *__restrict__ W,
+    const std::int8_t *__restrict__ QX,
+    const float *__restrict__ SX,
+    float *__restrict__ Y,
+    unsigned k, unsigned rows, float clamp) {
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned r = blockIdx.x * RPB + wid;
+    if (r >= rows) return;
+    matmat_iu4_g64_soa_q8_1_t16_row(W, QX, SX, Y, k, rows, clamp, r, lane);
+}
+
 inline void dispatch_matmat_iu4_g64_soa_q8_1_t16(
     const std::uint8_t *W, const float *X, float *Y,
     std::int8_t *q_buf, float *s_buf,
@@ -356,6 +372,72 @@ inline void dispatch_matmat_iu4_g64_soa_q8_1_t16(
     }
     matmat_iu4_g64_soa_q8_1_t16_kernel<4><<<(rows + 3U) / 4U, 128, 0, stream>>>(
         W, q_buf, s_buf, Y, k, rows, clamp);
+}
+
+// Host-side descriptors passed by value. Each active W has its own trailing
+// scale plane and Y is contiguous [BM, rows]. A negative clamp is linear.
+template <int N_MATS>
+struct MultiOutput {
+    static_assert(N_MATS == 2 || N_MATS == 4 || N_MATS == 6);
+    struct Matrix {
+        const std::uint8_t *W;
+        float *Y;
+        unsigned rows;
+        float clamp = -1.0f;
+
+        __host__ __device__ unsigned active_rows() const {
+            return W && Y ? rows : 0U;
+        }
+    };
+    Matrix mats[N_MATS];
+
+    // Keep descriptor indices constant so the array stays in kernel parameters.
+    template <int I = 0>
+    __device__ __forceinline__ Matrix select(unsigned &r) const {
+        const unsigned rows = mats[I].active_rows();
+        if (r < rows) return mats[I];
+        r -= rows;
+        if constexpr (I + 1 < N_MATS) return select<I + 1>(r);
+        return {};
+    }
+};
+
+// Flatten active rows so uneven projections need no padding. Every lane
+// in a warp selects the same matrix, even across a block boundary.
+template <int RPB, int BM, int N_MATS>
+__global__ __launch_bounds__(RPB * 32) void matmat_iu4_g64_soa_q8_1_multi_kernel(
+    const MultiOutput<N_MATS> outputs, const std::int8_t *QX, const float *SX, unsigned k) {
+    static_assert(BM == 8 || BM == 16);
+    unsigned r = blockIdx.x * RPB + (threadIdx.x >> 5);
+    const auto selected = outputs.select(r);
+    if (!selected.rows) return;
+    if constexpr (BM == 8) {
+        matmat_iu4_g64_soa_q8_1_t8_row(
+            selected.W, QX, SX, selected.Y, k, selected.rows, selected.clamp, r, threadIdx.x & 31U);
+    } else {
+        matmat_iu4_g64_soa_q8_1_t16_row(
+            selected.W, QX, SX, selected.Y, k, selected.rows, selected.clamp, r, threadIdx.x & 31U);
+    }
+}
+
+// As for the single-output launchers, k is a positive multiple of 64.
+// skip_quant reuses the caller's [BM,k] codes and [BM,k/64] scales.
+template <int BM, int N_MATS>
+inline void dispatch_matmat_iu4_g64_soa_q8_1_multi(
+    const MultiOutput<N_MATS> &outputs, const float *X,
+    std::int8_t *q_buf, float *s_buf, unsigned k, stream_t stream,
+    bool skip_quant = false) {
+    constexpr unsigned RPB = 4;
+    unsigned rows = 0;
+    for (const auto &mat : outputs.mats) rows += mat.active_rows();
+    if (!rows) return;
+    if (!skip_quant) {
+        const unsigned total_groups = BM * (k >> 6);
+        quantize_f32_to_q8_1_g64_kernel<<<(total_groups + 3U) / 4U, 128, 0, stream>>>(
+            X, q_buf, s_buf, BM, k);
+    }
+    matmat_iu4_g64_soa_q8_1_multi_kernel<RPB, BM, N_MATS>
+        <<<1U + (rows - 1U) / RPB, RPB * 32, 0, stream>>>(outputs, q_buf, s_buf, k);
 }
 
 } // namespace strix::core::act_q8_1

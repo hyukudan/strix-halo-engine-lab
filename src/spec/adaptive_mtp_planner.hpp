@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <unordered_map>
 #include <vector>
 
 namespace strix::spec {
@@ -238,6 +239,20 @@ private:
     unsigned rounds_seen_ = 0U;
     unsigned last_k_ = 0U;
     unsigned rounds_since_probe_ = 0U;
+};
+
+// Keep independent acceptance, timing and probe history for each exact batch size.
+class AdaptiveMtpBuckets {
+public:
+    explicit AdaptiveMtpBuckets(AdaptiveMtpConfig cfg = {}) : cfg_(cfg) {}
+
+    AdaptiveMtpPlanner &for_batch_size(std::size_t batch_size) {
+        return planners_.try_emplace(batch_size, cfg_).first->second;
+    }
+
+private:
+    AdaptiveMtpConfig cfg_;
+    std::unordered_map<std::size_t, AdaptiveMtpPlanner> planners_;
 };
 
 // ---------------------------------------------------------------------------

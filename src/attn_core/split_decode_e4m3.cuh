@@ -12,6 +12,25 @@
 #endif
 
 namespace strix::attn_core::split_decode {
+namespace vec {
+__device__ __forceinline__ void decode_e4m3x2(std::uint16_t raw2, float& f0, float& f1);
+}
+
+// Pair adjacent iterations, not adjacent columns: preserve the legacy lane reduction.
+__device__ __forceinline__ void load_e4m3_pair_256(const std::uint8_t* p, float& a, float& b) {
+    namespace sf = ::strix::weight::scalar_float;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const unsigned lo = __ldcs(p), hi = __ldcs(p + 32);
+    vec::decode_e4m3x2(static_cast<std::uint16_t>(lo | (hi << 8)), a, b);
+    // Hardware conversion can canonicalize NaNs. Match sf::e4m3 including sign.
+    if ((lo & 127U) == 127U) a = sf::u2f(0x7fc00000U | ((lo & 128U) << 24));
+    if ((hi & 127U) == 127U) b = sf::u2f(0x7fc00000U | ((hi & 128U) << 24));
+#else
+    a = sf::e4m3(p[0]);
+    b = sf::e4m3(p[32]);
+#endif
+}
+
 // One 256-thread block per local query head. Interleaved K,V rows have
 // two scales each. The contiguous split schedule uses XOR and exports
 // unnormalized partials. The whole-row schedule uses down + broadcast.
@@ -33,9 +52,12 @@ __device__ __forceinline__ void online_e4m3_256(
         const float *k_sc = kv_scales + size_t(t) * 4U;
         float dot = 0.f;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < 8; k += 2) {
             const unsigned col = lane + k * 32U;
-            dot = fmaf(qv[k], sf::e4m3(k_row[col]) * k_sc[col >> 7], dot);
+            float a, b;
+            load_e4m3_pair_256(k_row + col, a, b);
+            dot = fmaf(qv[k], a * k_sc[col >> 7], dot);
+            dot = fmaf(qv[k + 1], b * k_sc[col >> 7], dot);
         }
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
@@ -58,10 +80,12 @@ __device__ __forceinline__ void online_e4m3_256(
         const std::uint8_t *v_row = kv + (size_t(t) * 2U + 1U) * 256U;
         const float *v_sc = kv_scales + (size_t(t) * 2U + 1U) * 2U;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < 8; k += 2) {
             const unsigned col = lane + k * 32U;
-            const float v_val = sf::e4m3(v_row[col]) * v_sc[col >> 7];
-            ov[k] = ov[k] * alpha + beta * v_val;
+            float a, b;
+            load_e4m3_pair_256(v_row + col, a, b);
+            ov[k] = ov[k] * alpha + beta * (a * v_sc[col >> 7]);
+            ov[k + 1] = ov[k + 1] * alpha + beta * (b * v_sc[col >> 7]);
         }
         l_sum = l_sum * alpha + beta;
         m_max = new_max;
