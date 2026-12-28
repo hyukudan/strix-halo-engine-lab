@@ -74,6 +74,99 @@ __global__ __launch_bounds__(threads) void gather(
         for (unsigned i = 0; i < Rows; ++i) y[slot * out + r + i] = sum[i];
     }
 }
+// One CTA per (first occurrence of expert, 64 outputs). Each of eight
+// warps supplies one activation mask and consumes only its own set bits.
+template<bool Grouped>
+__global__ void gather_vec(const std::uint8_t* codes, const std::uint8_t* scales,
+                           const float* x, float* y, const int* ids,
+                           std::size_t experts, std::size_t mid, std::size_t out,
+                           unsigned slots) {
+    constexpr unsigned Warps = 8;
+    const unsigned slot = blockIdx.y;
+    const unsigned tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    const auto r = std::size_t(blockIdx.x) * 64;
+    const int id = ids ? ids[slot] : static_cast<int>(slot);
+    if (id < 0 || static_cast<std::size_t>(id) >= experts) {
+        if (tid < 64) y[slot * out + r + tid] = 0.0F;
+        return;
+    }
+    if constexpr (Grouped) {
+        for (unsigned i = 0; i < slot; ++i)
+            if (ids[i] == id) return;
+    }
+    // Without grouping all warps ballot the same slot, but only warp zero
+    // consumes the tile. With grouping, warp t owns slot t.
+    const unsigned t = Grouped ? warp : slot;
+    const bool match = Grouped ? (t < slots && ids[t] == id) : warp == 0;
+    const auto base = static_cast<std::size_t>(id) * mid;
+    // Stage four scale blocks together to overlap independent global loads.
+    constexpr unsigned batch = 4;
+    __shared__ unsigned masks[batch][Warps];
+    __shared__ unsigned words[batch][32][8];
+    __shared__ unsigned exponents[batch][16];
+    float lo = 0, hi = 0;
+    for (std::size_t k = 0; k < mid; k += 32 * batch) {
+        float a[batch];
+        unsigned mask[batch];
+#pragma unroll
+        for (unsigned b = 0; b < batch; ++b) {
+            a[b] = (!Grouped || match) && k + 32 * b < mid
+                       ? x[t * mid + k + 32 * b + lane] : 0.0F;
+            mask[b] = __ballot_sync(0xffffffffU, a[b] != 0.0F);
+        }
+        // Finish reading the previous tile before recycling its storage.
+        __syncthreads();
+        if constexpr (Grouped) {
+#pragma unroll
+            for (unsigned b = 0; b < batch; ++b)
+                if (!lane) masks[b][warp] = mask[b];
+            __syncthreads();
+        }
+#pragma unroll
+        for (unsigned b = 0; b < batch; ++b) {
+            unsigned active = mask[b];
+            if constexpr (Grouped) {
+#pragma unroll
+                for (unsigned i = 0; i < Warps; ++i) active |= masks[b][i];
+            }
+            const auto row = base + k + 32 * b;
+            if (active && tid < 16) {
+                const auto* p = scales + (row / 32) * out + r;
+                exponents[b][tid] = reinterpret_cast<const unsigned*>(p)[tid];
+            }
+            // Eight adjacent lanes cover one group of 64 E2M1 codes.
+            const unsigned j = tid / 8;
+            if (active & (1U << j)) {
+                const auto* p = codes + (row + j) * (out / 2) + r / 2;
+                words[b][j][tid % 8] = reinterpret_cast<const unsigned*>(p)[tid % 8];
+            }
+        }
+        __syncthreads();
+        if (!match) continue;
+#pragma unroll
+        for (unsigned b = 0; b < batch; ++b) {
+            if (!mask[b]) continue;
+            const unsigned s = exponents[b][lane / 2] >> (16 * (lane % 2));
+            const float sl = scale_float(s & 255U), sh = scale_float((s >> 8) & 255U);
+            while (mask[b]) {
+                const unsigned j = __ffs(mask[b]) - 1;
+                mask[b] &= mask[b] - 1;
+                const float v = __shfl_sync(0xffffffffU, a[b], j);
+                const auto pair = static_cast<unsigned char>(
+                    words[b][j][lane / 4] >> (8 * (lane % 4)));
+                const __half2 h = __nv_cvt_fp4x2_to_halfraw2(pair, __NV_E2M1);
+                const float2 f = __half22float2(h);
+                // E2M1 is exact in half. Round each FP32 operation as in gather.
+                lo = __fadd_rn(lo, __fmul_rn(__fmul_rn(f.x, sl), v));
+                hi = __fadd_rn(hi, __fmul_rn(__fmul_rn(f.y, sh), v));
+            }
+        }
+    }
+    if (match) {
+        y[t * out + r + lane * 2] = lo;
+        y[t * out + r + lane * 2 + 1] = hi;
+    }
+}
 } // namespace w2_col_detail
 
 // Non-overlapping device buffers: contiguous layout planes, x[slots,mid], y[slots,out].
@@ -101,6 +194,33 @@ __global__ __launch_bounds__(threads) void gather(
     else
         gather<2><<<grid, threads, 0, stream>>>(d_weights, scales, d_x, d_y, d_expert_ids,
                                                layout.num_experts, layout.mid_dim, layout.out_dim);
+    return cudaGetLastError();
+}
+
+// Same contract as the scalar launcher. Reuse across all matching IDs for
+// up to eight slots on word-aligned, full tiles. Other shapes use gather.
+[[nodiscard]] inline cudaError_t launch_sparse_w2_lossless_col_dot_vec(
+    const W2LosslessColLayout& layout, const std::uint8_t* d_weights,
+    const float* d_x, float* d_y, std::size_t slots,
+    const int* d_expert_ids = nullptr, cudaStream_t stream = nullptr) {
+    using namespace w2_col_detail;
+    if (!d_weights || !d_x || !d_y || !slots || slots > 8 ||
+        (!d_expert_ids && slots > layout.num_experts) ||
+        layout.mid_dim > SIZE_MAX / sizeof(float) / slots ||
+        layout.out_dim > SIZE_MAX / sizeof(float) / slots ||
+        layout.out_dim % 64 || layout.out_dim / 64 > 0x7fffffffU ||
+        (reinterpret_cast<std::uintptr_t>(d_weights) & 3U))
+        return launch_sparse_w2_lossless_col_dot(layout, d_weights, d_x, d_y, slots,
+                                                 d_expert_ids, stream);
+    const auto n = static_cast<unsigned>(slots);
+    const dim3 grid(static_cast<unsigned>(layout.out_dim / 64), n);
+    const auto* scales = d_weights + layout.codes_bytes;
+    if (n == 1 || !d_expert_ids)
+        gather_vec<false><<<grid, 256, 0, stream>>>(d_weights, scales, d_x, d_y, d_expert_ids,
+                                              layout.num_experts, layout.mid_dim, layout.out_dim, n);
+    else
+        gather_vec<true><<<grid, 256, 0, stream>>>(d_weights, scales, d_x, d_y, d_expert_ids,
+                                               layout.num_experts, layout.mid_dim, layout.out_dim, n);
     return cudaGetLastError();
 }
 } // namespace strix::moe
