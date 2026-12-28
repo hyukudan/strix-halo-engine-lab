@@ -23,7 +23,9 @@
 #include "strix/moe/overlap_partition.hpp"
 #include "strix/pair/int8_g256_wire.hpp"
 #include "strix/moe/shared_expert_partition.hpp"
+#include "hip/core/hw_queue_probe.hpp"
 #include "hip/core/nano_mapped_join.cuh"
+#include "spec/adaptive_mtp_planner.hpp"
 #include "strix/weight/reference_checkpoint.hpp"
 #ifdef STRIX_ROW_EP2
 #include "strix/dist/communicator.hpp"
@@ -2648,6 +2650,8 @@ struct FastMTP {
     float *d_eh = nullptr;       // [2*kD]
     float *d_fused = nullptr;    // [kD]
     float *d_h_out[4]{};         // up to 4 chained draft hidden states
+    bool adaptive_planner_en = false; // opt-in (default OFF)
+    strix::spec::AdaptiveMtpPlanner adaptive_planner{};
 };
 
 // ---------------------------------------------------------------------------
@@ -3320,6 +3324,12 @@ private:
             gpu::check(hipStreamCreate(&stream_));
             gpu::check(hipStreamCreateWithFlags(&stream_sh_, hipStreamNonBlocking));
             gpu::check(hipStreamCreateWithFlags(&stream_comm_, hipStreamNonBlocking));
+        }
+        if (const char *probe_env = strix::envcfg::lookup_unrecorded("STRIX_F422_PROBE_HW_QUEUES");
+            probe_env != nullptr && probe_env[0] == '1' && probe_env[1] == '\0') {
+            const hipStream_t probe_streams[3] = {stream_, stream_sh_, stream_comm_};
+            const auto report = strix::hip::core::probe_streams_concurrent(probe_streams, 3U);
+            std::cerr << "[flash_fast] " << report.summary() << "\n";
         }
         gpu::check(hipEventCreateWithFlags(&ev_ffn_norm_, hipEventDisableTiming));
         gpu::check(hipEventCreateWithFlags(&ev_sh_done_, hipEventDisableTiming));
