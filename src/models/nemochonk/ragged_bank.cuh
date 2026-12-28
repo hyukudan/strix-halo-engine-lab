@@ -2,6 +2,7 @@
 // Lossless ragged dead-neuron MoE bank for NemoChonk-Flash-422B (planar MXFP4+E8M0).
 // Wraps strix::moe::ragged::CompactLayer with exact HIP/CUDA kernels matching
 // strix::exec::gpu_rows::matvec<Layout::planar> (including clamped squared-ReLU).
+#include "core/act_q8_1.cuh"
 #include "strix/exec/gpu_rows.cuh"
 #include "strix/moe/ragged_compact.hpp"
 
@@ -26,15 +27,7 @@ static constexpr int kBlockRowsW1 = 4;
 static constexpr int kBlockRowsW2 = 8;
 
 __device__ __forceinline__ float warp_sum32(float v) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-#ifdef __HIPCC__
-        v += __shfl_xor(v, offset, 32);
-#else
-        v += __shfl_xor_sync(0xffffffffU, v, offset, 32);
-#endif
-    }
-    return v;
+    return strix::core::act_q8_1::warp_sum32(v);
 }
 
 __device__ __forceinline__ float dev_e2m1_2x(std::uint32_t nib) {

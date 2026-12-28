@@ -15,6 +15,7 @@
 #include "strix/exec/gpu_rows.cuh"
 #include "strix/env_flags.hpp"
 #include "strix/moe/mxfp4_soa.hpp"
+#include "core/act_q8_1.cuh"
 #include "core/screened_head.hpp"
 
 #include <algorithm>
@@ -130,25 +131,11 @@ inline bool env_gfold2_enabled() noexcept {
 // Warp / block reductions & math helpers
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ float warp_sum32(float v) {
-#ifdef __HIPCC__
-    for (int d = 16; d > 0; d >>= 1)
-        v += __shfl_down(v, d, 32);
-#else
-    for (int d = 16; d > 0; d >>= 1)
-        v += __shfl_down_sync(0xffffffffU, v, d);
-#endif
-    return v;
+    return strix::core::act_q8_1::warp_sum32(v);
 }
 
 __device__ __forceinline__ float warp_max32(float v) {
-#ifdef __HIPCC__
-    for (int d = 16; d > 0; d >>= 1)
-        v = fmaxf(v, __shfl_down(v, d, 32));
-#else
-    for (int d = 16; d > 0; d >>= 1)
-        v = fmaxf(v, __shfl_down_sync(0xffffffffU, v, d));
-#endif
-    return v;
+    return strix::core::act_q8_1::warp_max32(v);
 }
 
 __device__ __forceinline__ float warp_bcast32(float v, int src = 0) {
@@ -10158,6 +10145,42 @@ inline bool bf16_band128_enabled() {
     return enabled;
 }
 
+inline bool &t8_q8_1_turbo_default() {
+    static bool enabled = false;
+    return enabled;
+}
+
+inline bool t8_q8_1_enabled() {
+    static const int env_override = []() {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_T8_Q8_1");
+        return v == nullptr ? -1 : (v[0] == '1' ? 1 : 0);
+    }();
+    if (env_override >= 0) return env_override != 0;
+#ifdef __HIPCC__
+    return t8_q8_1_turbo_default();
+#else
+    return false;
+#endif
+}
+
+inline bool &moe_q8_1_turbo_default() {
+    static bool enabled = false;
+    return enabled;
+}
+
+inline bool moe_q8_1_enabled() {
+    static const int env_override = []() {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_Q8_1");
+        return v == nullptr ? -1 : (v[0] == '1' ? 1 : 0);
+    }();
+    if (env_override >= 0) return env_override != 0;
+#ifdef __HIPCC__
+    return moe_q8_1_turbo_default();
+#else
+    return false;
+#endif
+}
+
 inline bool dense_iu4a4_enabled() {
     static const bool enabled = []() -> bool {
         const char *raw = strix::envcfg::text("STRIX_NANO_DENSE_IU4A4");
@@ -11596,10 +11619,7 @@ struct NanoRunner {
             return;
         }
         if (type == GgmlType::IU4_G64_SOA) {
-            static const bool use_t8_q8_1 = []() {
-                const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_T8_Q8_1");
-                return v != nullptr && v[0] == '1';
-            }();
+            const bool use_t8_q8_1 = t8_q8_1_enabled();
             if (use_t8_q8_1 && T == 8U && (k & 63U) == 0U) {
                 const size_t q_bytes = size_t(8U) * k;
                 const size_t s_elems = size_t(8U) * (k >> 6);
@@ -13694,10 +13714,7 @@ struct NanoRunner {
                 const unsigned dedup_grid_y = (total_slots < 16U) ? total_slots : 16U;
                 strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
                     pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
-                static const bool use_moe_q8_1 = []() {
-                    const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_Q8_1");
-                    return v != nullptr && v[0] == '1';
-                }();
+                const bool use_moe_q8_1 = moe_q8_1_enabled();
                 if (use_moe_q8_1 &&
                     (cfg.latent & 63U) == 0U && (INTER & 63U) == 0U) {
                     const size_t qz_bytes = size_t(T) * cfg.latent;
@@ -13883,10 +13900,7 @@ struct NanoRunner {
 #ifdef __HIPCC__
         static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
         static const bool use_dense_a4w4 = dense_iu4a4_enabled();
-        static const bool use_t8_q8_1 = []() {
-            const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_T8_Q8_1");
-            return v != nullptr && v[0] == '1';
-        }();
+        const bool use_t8_q8_1 = t8_q8_1_enabled();
         const auto &su_t = store.req(p + "ffn_up_shexp.weight");
         const auto &sd_t = store.req(p + "ffn_down_shexp.weight");
         const unsigned SINTER = local_shexp_inter;
@@ -14454,10 +14468,7 @@ struct NanoRunner {
             float *pvo = d_batch_part_val.p + size_t(off) * gb;
             unsigned *pio = d_batch_part_id.p + size_t(off) * gb;
             if (rem >= 8U) {
-                static const bool use_t8_q8_1 = []() {
-                    const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_T8_Q8_1");
-                    return v != nullptr && v[0] == '1';
-                }();
+                const bool use_t8_q8_1 = t8_q8_1_enabled();
                 if (use_t8_q8_1 && (cfg.hidden & 63U) == 0U) {
                     const unsigned n_groups = cfg.hidden >> 6;
                     const size_t q_bytes = size_t(8U) * cfg.hidden;
@@ -15536,6 +15547,8 @@ inline int run_main(int argc, char **argv) {
         if (!dense_fmt_set) dense_fmt = DenseFmt::IU4;
         if (!head_fmt_set) head_fmt = HeadFmt::IU4;
 #ifdef __HIPCC__
+        t8_q8_1_turbo_default() = true;
+        moe_q8_1_turbo_default() = true;
         if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4;
         if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1; // 65.80 Paris / 80.65 fib K=1 on 1x Strix Halo
         if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head (51 MiB), 128/128 exact

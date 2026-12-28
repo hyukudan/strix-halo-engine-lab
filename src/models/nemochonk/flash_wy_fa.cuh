@@ -4,6 +4,7 @@
 
 #if defined(__HIPCC__)
 
+#include "core/act_q8_1.cuh"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include <hip/hip_runtime.h>
 #include <cstdint>
@@ -29,9 +30,7 @@ __device__ __forceinline__ Half16 load_h16(const _Float16 *p) {
 }
 
 __device__ __forceinline__ float warp_sum32(float v) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
-    return v;
+    return strix::core::act_q8_1::warp_sum32(v);
 }
 
 // ============================================================================
