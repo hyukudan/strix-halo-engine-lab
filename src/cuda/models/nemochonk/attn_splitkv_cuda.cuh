@@ -38,4 +38,25 @@ inline void launch_splitkv_d256(
         kv, kv_scales, q_b, out_b, partial_m, partial_l, partial_o, d_pos0, attn_heads, T, num_splits, stream);
 }
 
+template <bool Verify2 = false>
+inline void launch_splitkv_multislot_d256(
+    const std::uint8_t* kv,
+    const float* kv_scales,
+    const float* q_b,
+    float* out_b,
+    float* partial_m,
+    float* partial_l,
+    float* partial_o,
+    const unsigned* d_pos_slots,
+    unsigned attn_heads,
+    unsigned T,
+    unsigned num_splits,
+    size_t kv_stride,
+    size_t kv_sc_stride,
+    cudaStream_t stream) {
+    shared::launch_splitkv_multislot_d256<kDefaultSplits, kMaxSplits, Verify2>(
+        kv, kv_scales, q_b, out_b, partial_m, partial_l, partial_o, d_pos_slots,
+        attn_heads, T, num_splits, kv_stride, kv_sc_stride, stream);
+}
+
 }  // namespace strix::cuda::core::attn_splitkv

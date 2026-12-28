@@ -172,7 +172,7 @@ __device__ __forceinline__ void decode_e4m3x2(std::uint16_t raw2, float& f0, flo
 // Stage 1 (single query head per CTA): compute per-split online softmax state (m, l, o[256]).
 // Grid:  dim3(attn_heads, num_splits, T)
 // Block: 256 threads (8 warps of 32 lanes; each lane owns 8 contiguous dims: lane*8 + 0..7)
-template <int = 0>
+template <int = 0, bool PerSlotPos = false, bool Verify2 = false>
 __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_d256_kernel(
     const std::uint8_t* __restrict__ kv,
     const float* __restrict__ kv_scales,
@@ -182,7 +182,9 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_d256_kernel(
     float* __restrict__ partial_o,
     const unsigned* __restrict__ d_pos0,
     unsigned attn_heads,
-    unsigned num_splits) {
+    unsigned num_splits,
+    size_t kv_stride = 0,
+    size_t kv_sc_stride = 0) {
     namespace sf = ::strix::weight::scalar_float;
 
     const unsigned h = blockIdx.x;
@@ -193,7 +195,21 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_d256_kernel(
     const unsigned lane = tid & 31U;
     const unsigned half = lane >> 4;  // 0: cols 0..127, 1: cols 128..255
 
-    const unsigned n = *d_pos0 + tok + 1U;
+    unsigned slot = 0U;
+    unsigned n;
+    if constexpr (PerSlotPos) {
+        if constexpr (Verify2) {
+            slot = tok >> 1U;
+            n = d_pos0[slot] + (tok & 1U) + 1U;
+        } else {
+            slot = tok;
+            n = d_pos0[slot] + 1U;
+        }
+    } else {
+        n = *d_pos0 + tok + 1U;
+    }
+    const std::uint8_t* kv_slot = kv + size_t(slot) * kv_stride;
+    const float* kv_sc_slot = kv_scales + size_t(slot) * kv_sc_stride;
     const unsigned chunk = (n + num_splits - 1U) / num_splits;
     const unsigned t_begin = s * chunk;
     const unsigned t_end = (t_begin + chunk < n) ? (t_begin + chunk) : n;
@@ -228,10 +244,10 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_d256_kernel(
     float l_sum = 0.0f;
 
     for (unsigned t = t_begin + wid; t < t_end; t += kWarpsPerBlock) {
-        const uint2 k_u2 = ldg_u2(reinterpret_cast<const uint2*>(kv + size_t(t) * 512U) + lane);
-        const uint2 v_u2 = ldg_u2(reinterpret_cast<const uint2*>(kv + size_t(t) * 512U + 256U) + lane);
-        const float k_sc = ldg_f1(kv_scales + size_t(t) * 4U + half);
-        const float v_sc = ldg_f1(kv_scales + size_t(t) * 4U + 2U + half);
+        const uint2 k_u2 = ldg_u2(reinterpret_cast<const uint2*>(kv_slot + size_t(t) * 512U) + lane);
+        const uint2 v_u2 = ldg_u2(reinterpret_cast<const uint2*>(kv_slot + size_t(t) * 512U + 256U) + lane);
+        const float k_sc = ldg_f1(kv_sc_slot + size_t(t) * 4U + half);
+        const float v_sc = ldg_f1(kv_sc_slot + size_t(t) * 4U + 2U + half);
 
         const std::uint16_t* kp = reinterpret_cast<const std::uint16_t*>(&k_u2);
         float dot = 0.0f;
@@ -302,7 +318,7 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_d256_kernel(
 // Stage 1 (MQA-G4): 4 query heads share 1 CTA and 1 K/V load (4x fewer KV loads).
 // Grid:  dim3(attn_heads / 4, num_splits, T)
 // Block: 256 threads (8 warps of 32 lanes; each lane owns 8 contiguous dims: lane*8 + 0..7)
-template <int = 0>
+template <int = 0, bool PerSlotPos = false, bool Verify2 = false>
 __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_mqa_g4_d256_kernel(
     const std::uint8_t* __restrict__ kv,
     const float* __restrict__ kv_scales,
@@ -312,7 +328,9 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_mqa_g4_d256_ker
     float* __restrict__ partial_o,
     const unsigned* __restrict__ d_pos0,
     unsigned attn_heads,
-    unsigned num_splits) {
+    unsigned num_splits,
+    size_t kv_stride = 0,
+    size_t kv_sc_stride = 0) {
     namespace sf = ::strix::weight::scalar_float;
 
     const unsigned h0 = blockIdx.x * kMqaGroup;
@@ -323,7 +341,21 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_mqa_g4_d256_ker
     const unsigned lane = tid & 31U;
     const unsigned half = lane >> 4;  // 0: cols 0..127, 1: cols 128..255
 
-    const unsigned n = *d_pos0 + tok + 1U;
+    unsigned slot = 0U;
+    unsigned n;
+    if constexpr (PerSlotPos) {
+        if constexpr (Verify2) {
+            slot = tok >> 1U;
+            n = d_pos0[slot] + (tok & 1U) + 1U;
+        } else {
+            slot = tok;
+            n = d_pos0[slot] + 1U;
+        }
+    } else {
+        n = *d_pos0 + tok + 1U;
+    }
+    const std::uint8_t* kv_slot = kv + size_t(slot) * kv_stride;
+    const float* kv_sc_slot = kv_scales + size_t(slot) * kv_sc_stride;
     const unsigned chunk = (n + num_splits - 1U) / num_splits;
     const unsigned t_begin = s * chunk;
     const unsigned t_end = (t_begin + chunk < n) ? (t_begin + chunk) : n;
@@ -373,10 +405,10 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_mqa_g4_d256_ker
     const float inv_sqrt_d = 0.0625f;
 
     for (unsigned t = t_begin + wid; t < t_end; t += kWarpsPerBlock) {
-        const uint2 k_u2 = ldg_u2(reinterpret_cast<const uint2*>(kv + size_t(t) * 512U) + lane);
-        const uint2 v_u2 = ldg_u2(reinterpret_cast<const uint2*>(kv + size_t(t) * 512U + 256U) + lane);
-        const float k_sc = ldg_f1(kv_scales + size_t(t) * 4U + half);
-        const float v_sc = ldg_f1(kv_scales + size_t(t) * 4U + 2U + half);
+        const uint2 k_u2 = ldg_u2(reinterpret_cast<const uint2*>(kv_slot + size_t(t) * 512U) + lane);
+        const uint2 v_u2 = ldg_u2(reinterpret_cast<const uint2*>(kv_slot + size_t(t) * 512U + 256U) + lane);
+        const float k_sc = ldg_f1(kv_sc_slot + size_t(t) * 4U + half);
+        const float v_sc = ldg_f1(kv_sc_slot + size_t(t) * 4U + 2U + half);
 
         const std::uint16_t* kp = reinterpret_cast<const std::uint16_t*>(&k_u2);
         float dot[kMqaGroup] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -541,6 +573,39 @@ inline void launch_splitkv_d256(
     } else {
         attn_splitkv_d256_kernel<0><<<dim3(attn_heads, num_splits, T), kThreadsPerBlock, 0, stream>>>(
             kv, kv_scales, q_b, partial_m, partial_l, partial_o, d_pos0, attn_heads, num_splits);
+    }
+    attn_splitkv_merge_d256_kernel<MaxSplits><<<dim3(attn_heads, T), kThreadsPerBlock, 0, stream>>>(
+        partial_m, partial_l, partial_o, out_b, attn_heads, num_splits);
+}
+
+template <unsigned DefaultSplits, unsigned MaxSplits, bool Verify2 = false, typename StreamT>
+inline void launch_splitkv_multislot_d256(
+    const std::uint8_t* kv,
+    const float* kv_scales,
+    const float* q_b,
+    float* out_b,
+    float* partial_m,
+    float* partial_l,
+    float* partial_o,
+    const unsigned* d_pos_slots,
+    unsigned attn_heads,
+    unsigned T,
+    unsigned num_splits,
+    size_t kv_stride,
+    size_t kv_sc_stride,
+    StreamT stream) {
+    if (num_splits == 0U) num_splits = DefaultSplits;
+    if (num_splits > MaxSplits) num_splits = MaxSplits;
+    if ((attn_heads % kMqaGroup) == 0U) {
+        attn_splitkv_mqa_g4_d256_kernel<0, true, Verify2>
+            <<<dim3(attn_heads / kMqaGroup, num_splits, T), kThreadsPerBlock, 0, stream>>>(
+                kv, kv_scales, q_b, partial_m, partial_l, partial_o, d_pos_slots,
+                attn_heads, num_splits, kv_stride, kv_sc_stride);
+    } else {
+        attn_splitkv_d256_kernel<0, true, Verify2>
+            <<<dim3(attn_heads, num_splits, T), kThreadsPerBlock, 0, stream>>>(
+                kv, kv_scales, q_b, partial_m, partial_l, partial_o, d_pos_slots,
+                attn_heads, num_splits, kv_stride, kv_sc_stride);
     }
     attn_splitkv_merge_d256_kernel<MaxSplits><<<dim3(attn_heads, T), kThreadsPerBlock, 0, stream>>>(
         partial_m, partial_l, partial_o, out_b, attn_heads, num_splits);

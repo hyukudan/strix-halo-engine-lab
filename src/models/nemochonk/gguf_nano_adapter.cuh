@@ -12833,9 +12833,18 @@ struct NanoRunner {
                 as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride);
             pf_prof.attn_kv_ms += prof_mark();
             prof_dec_mark(&dec_prof.attn_kv_ms);
-            strix::hip::core::nano_slot::attn_decode_mqa_multislot_verify2_dev_kernel<<<dim3(AH, T), 256, as.d * sizeof(float), stream>>>(
-                as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, AH, as.d,
-                as.kv_stride, as.kv_sc_stride);
+            if (split_kv_enabled && as.d == strix::hip::core::attn_splitkv::kHeadDim &&
+                T <= pf.attn_splitkv_cap_t && pf.attn_splitkv_m && pf.attn_splitkv_l && pf.attn_splitkv_o) {
+                strix::hip::core::attn_splitkv::launch_splitkv_multislot_d256<true>(
+                    as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
+                    pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
+                    d_pos0, AH, T, strix::hip::core::attn_splitkv::kDefaultSplits,
+                    as.kv_stride, as.kv_sc_stride, stream);
+            } else {
+                strix::hip::core::nano_slot::attn_decode_mqa_multislot_verify2_dev_kernel<<<dim3(AH, T), 256, as.d * sizeof(float), stream>>>(
+                    as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, AH, as.d,
+                    as.kv_stride, as.kv_sc_stride);
+            }
         } else if (multislot) {
             auto &as = *attn_cache_slots.at(l);
             strix::hip::core::nano_slot::attn_cache_append_multislot_dev_kernel<<<T, 96, 0, stream>>>(
@@ -12845,9 +12854,18 @@ struct NanoRunner {
                 as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride);
             pf_prof.attn_kv_ms += prof_mark();
             prof_dec_mark(&dec_prof.attn_kv_ms);
-            strix::hip::core::nano_slot::attn_decode_mqa_multislot_dev_kernel<<<dim3(AH, T), 256, as.d * sizeof(float), stream>>>(
-                as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, AH, as.d,
-                as.kv_stride, as.kv_sc_stride);
+            if (split_kv_enabled && as.d == strix::hip::core::attn_splitkv::kHeadDim &&
+                T <= pf.attn_splitkv_cap_t && pf.attn_splitkv_m && pf.attn_splitkv_l && pf.attn_splitkv_o) {
+                strix::hip::core::attn_splitkv::launch_splitkv_multislot_d256<false>(
+                    as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
+                    pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
+                    d_pos0, AH, T, strix::hip::core::attn_splitkv::kDefaultSplits,
+                    as.kv_stride, as.kv_sc_stride, stream);
+            } else {
+                strix::hip::core::nano_slot::attn_decode_mqa_multislot_dev_kernel<<<dim3(AH, T), 256, as.d * sizeof(float), stream>>>(
+                    as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, AH, as.d,
+                    as.kv_stride, as.kv_sc_stride);
+            }
         } else {
 #else
         if (multislot_verify2) {
@@ -12859,9 +12877,18 @@ struct NanoRunner {
                 as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride);
             pf_prof.attn_kv_ms += prof_mark();
             prof_dec_mark(&dec_prof.attn_kv_ms);
-            attn_decode_mqa_multislot_verify2_dev_kernel<<<dim3(cfg.attn_heads, T), 256, as.d * sizeof(float), stream>>>(
-                as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, cfg.attn_heads, as.d,
-                as.kv_stride, as.kv_sc_stride);
+            if (split_kv_enabled && as.d == strix::cuda::core::attn_splitkv::kHeadDim &&
+                T <= pf.attn_splitkv_cap_t && pf.attn_splitkv_m && pf.attn_splitkv_l && pf.attn_splitkv_o) {
+                strix::cuda::core::attn_splitkv::launch_splitkv_multislot_d256<true>(
+                    as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
+                    pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
+                    d_pos0, cfg.attn_heads, T, strix::cuda::core::attn_splitkv::kDefaultSplits,
+                    as.kv_stride, as.kv_sc_stride, stream);
+            } else {
+                attn_decode_mqa_multislot_verify2_dev_kernel<<<dim3(cfg.attn_heads, T), 256, as.d * sizeof(float), stream>>>(
+                    as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, cfg.attn_heads, as.d,
+                    as.kv_stride, as.kv_sc_stride);
+            }
         } else if (multislot) {
             auto &as = *attn_cache_slots.at(l);
             attn_cache_append_multislot_dev_kernel<<<T, 96, 0, stream>>>(
@@ -12871,9 +12898,18 @@ struct NanoRunner {
                 as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride);
             pf_prof.attn_kv_ms += prof_mark();
             prof_dec_mark(&dec_prof.attn_kv_ms);
-            attn_decode_mqa_multislot_dev_kernel<<<dim3(cfg.attn_heads, T), 256, as.d * sizeof(float), stream>>>(
-                as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, cfg.attn_heads, as.d,
-                as.kv_stride, as.kv_sc_stride);
+            if (split_kv_enabled && as.d == strix::cuda::core::attn_splitkv::kHeadDim &&
+                T <= pf.attn_splitkv_cap_t && pf.attn_splitkv_m && pf.attn_splitkv_l && pf.attn_splitkv_o) {
+                strix::cuda::core::attn_splitkv::launch_splitkv_multislot_d256<false>(
+                    as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
+                    pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
+                    d_pos0, cfg.attn_heads, T, strix::cuda::core::attn_splitkv::kDefaultSplits,
+                    as.kv_stride, as.kv_sc_stride, stream);
+            } else {
+                attn_decode_mqa_multislot_dev_kernel<<<dim3(cfg.attn_heads, T), 256, as.d * sizeof(float), stream>>>(
+                    as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, cfg.attn_heads, as.d,
+                    as.kv_stride, as.kv_sc_stride);
+            }
         } else {
 #endif
         auto &ac = *attn_cache.at(l);
