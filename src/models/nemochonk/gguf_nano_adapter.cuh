@@ -13619,7 +13619,6 @@ struct NanoRunner {
                     return v != nullptr && v[0] == '1';
                 }();
                 if (use_moe_q8_1 &&
-                    up_exps.dtype == GgmlType::MXFP4_SOA && dn_exps.dtype == GgmlType::MXFP4_SOA &&
                     (cfg.latent & 63U) == 0U && (INTER & 63U) == 0U) {
                     const size_t qz_bytes = size_t(T) * cfg.latent;
                     const size_t sz_bytes = size_t(T) * (cfg.latent >> 6) * sizeof(float);
@@ -13634,16 +13633,30 @@ struct NanoRunner {
                     auto *sact_buf = reinterpret_cast<float *>(q_buf + qact_bytes);
                     strix::moe_core::q8_1::launch_quantize_moe_act_q8_1_g64(
                         pf.moe_z->p, q_buf, sz_buf, T, cfg.latent, stream);
-                    strix::moe_core::q8_1::launch_moe_mxfp4_soa_up_dedup128_q8_1<16, 8>(
-                        up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
-                        q_buf, sz_buf, pf.moe_act->p, cfg.experts, cfg.latent, INTER, cfg.top_k,
-                        cfg.expert_clamp, dedup_grid_y, stream);
+                    if (up_exps.dtype == GgmlType::MXFP4_SOA) {
+                        strix::moe_core::q8_1::launch_moe_mxfp4_soa_up_dedup128_q8_1<16, 8>(
+                            up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                            q_buf, sz_buf, pf.moe_act->p, cfg.experts, cfg.latent, INTER, cfg.top_k,
+                            cfg.expert_clamp, dedup_grid_y, stream);
+                    } else {
+                        strix::moe_core::q8_1::launch_moe_b17_up_dedup128_q8_1<16, 8>(
+                            up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                            q_buf, sz_buf, pf.moe_act->p, cfg.latent, INTER, cfg.top_k,
+                            cfg.expert_clamp, dedup_grid_y, stream);
+                    }
                     strix::moe_core::q8_1::launch_quantize_moe_act_q8_1_g64(
                         pf.moe_act->p, q_buf, sact_buf, total_slots, INTER, stream);
-                    strix::moe_core::q8_1::launch_moe_mxfp4_soa_down_dedup128_q8_1<16, 8>(
-                        dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
-                        q_buf, sact_buf, pf.moe_slots->p, cfg.experts, INTER, cfg.latent,
-                        dedup_grid_y, stream);
+                    if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
+                        strix::moe_core::q8_1::launch_moe_mxfp4_soa_down_dedup128_q8_1<16, 8>(
+                            dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                            q_buf, sact_buf, pf.moe_slots->p, cfg.experts, INTER, cfg.latent,
+                            dedup_grid_y, stream);
+                    } else {
+                        strix::moe_core::q8_1::launch_moe_b17_down_dedup128_q8_1<16, 8>(
+                            dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                            q_buf, sact_buf, pf.moe_slots->p, INTER, cfg.latent,
+                            dedup_grid_y, stream);
+                    }
                 } else {
                     if (up_exps.dtype == GgmlType::MXFP4_SOA) {
                         strix::hip::core::nano_slot::moe_mxfp4_soa_up_compact_dedup128_kernel<16, 8><<<dim3((INTER + 15) / 16, dedup_grid_y), 512, 0, stream>>>(

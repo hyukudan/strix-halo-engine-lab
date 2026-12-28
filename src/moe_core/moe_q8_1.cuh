@@ -438,4 +438,221 @@ inline void launch_moe_mxfp4_soa_down_dedup128_q8_1(
         experts, inter, latent);
 }
 
+__device__ __forceinline__ std::uint32_t load_u32_unaligned(const std::uint8_t *p) {
+    return std::uint32_t(p[0]) | (std::uint32_t(p[1]) << 8) |
+           (std::uint32_t(p[2]) << 16) | (std::uint32_t(p[3]) << 24);
+}
+
+template <int RPB = 16, int MAX_T = 8>
+__global__ void moe_b17_up_dedup128_q8_1_kernel(
+    const std::uint8_t *__restrict__ up_exps,
+    const unsigned *__restrict__ d_uniq_eid,
+    const std::uint64_t *__restrict__ d_uniq_mask,
+    const unsigned *__restrict__ d_uniq_count,
+    const std::int8_t *__restrict__ qz_b,
+    const float *__restrict__ sz_b,
+    float *__restrict__ d_act_orig,
+    unsigned latent,
+    unsigned inter,
+    unsigned top_k,
+    float clamp) {
+    const unsigned uniq_count = *d_uniq_count;
+    if (blockIdx.y >= uniq_count) return;
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned r = blockIdx.x * RPB + wid;
+    if (r >= inter) return;
+
+    const unsigned nblocks = latent >> 5;
+    const unsigned n_groups_64 = latent >> 6;
+
+    for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
+        const unsigned eid = d_uniq_eid[u];
+        unsigned slots[MAX_T];
+        unsigned toks[MAX_T];
+        float sums[MAX_T]{};
+        int ns = 0;
+#pragma unroll
+        for (int word = 0; word < 2; ++word) {
+            std::uint64_t mask = d_uniq_mask[u * 2U + unsigned(word)];
+            while (mask && ns < MAX_T) {
+                const int s = (word << 6) + (__ffsll(static_cast<long long>(mask)) - 1);
+                slots[ns] = unsigned(s);
+                toks[ns] = unsigned(s) / top_k;
+                ++ns;
+                mask &= (mask - 1ULL);
+            }
+        }
+        if (ns == 0) continue;
+
+        const std::uint8_t *wrow = up_exps + (size_t(eid) * inter + r) * nblocks * 17U;
+
+        for (unsigned b = lane; b < nblocks; b += 32U) {
+            const std::uint8_t *blk = wrow + b * 17U;
+            const unsigned grp64 = b >> 1U;
+            const float d_w = e8m0_to_f32(__ldg(blk)) * 0.5f;
+            const std::uint32_t w0 = load_u32_unaligned(blk + 1);
+            const std::uint32_t w1 = load_u32_unaligned(blk + 5);
+            const std::uint32_t w2 = load_u32_unaligned(blk + 9);
+            const std::uint32_t w3 = load_u32_unaligned(blk + 13);
+            const std::int32_t wq0 = unpack_e2m1x4_to_i8x4_x2(w0);
+            const std::int32_t wq1 = unpack_e2m1x4_to_i8x4_x2(w0 >> 16);
+            const std::int32_t wq2 = unpack_e2m1x4_to_i8x4_x2(w1);
+            const std::int32_t wq3 = unpack_e2m1x4_to_i8x4_x2(w1 >> 16);
+            const std::int32_t wq4 = unpack_e2m1x4_to_i8x4_x2(w2);
+            const std::int32_t wq5 = unpack_e2m1x4_to_i8x4_x2(w2 >> 16);
+            const std::int32_t wq6 = unpack_e2m1x4_to_i8x4_x2(w3);
+            const std::int32_t wq7 = unpack_e2m1x4_to_i8x4_x2(w3 >> 16);
+            const unsigned x4_off = b << 1U;
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (t >= ns) break;
+                const uint4 *x4 = reinterpret_cast<const uint4 *>(qz_b + size_t(toks[t]) * latent);
+                const uint4 x0 = __ldg(x4 + x4_off);
+                const uint4 x1 = __ldg(x4 + x4_off + 1U);
+                std::int32_t acc = 0;
+                acc = dot4_i8(wq0, static_cast<std::int32_t>(x0.x), acc);
+                acc = dot4_i8(wq1, static_cast<std::int32_t>(x0.y), acc);
+                acc = dot4_i8(wq2, static_cast<std::int32_t>(x0.z), acc);
+                acc = dot4_i8(wq3, static_cast<std::int32_t>(x0.w), acc);
+                acc = dot4_i8(wq4, static_cast<std::int32_t>(x1.x), acc);
+                acc = dot4_i8(wq5, static_cast<std::int32_t>(x1.y), acc);
+                acc = dot4_i8(wq6, static_cast<std::int32_t>(x1.z), acc);
+                acc = dot4_i8(wq7, static_cast<std::int32_t>(x1.w), acc);
+                const float d_x = __ldg(sz_b + size_t(toks[t]) * n_groups_64 + grp64);
+                sums[t] = fmaf(d_w * d_x, static_cast<float>(acc), sums[t]);
+            }
+        }
+        for (int t = 0; t < ns; ++t) {
+            const float v = warp_sum32(sums[t]);
+            if (lane == 0U) {
+                d_act_orig[size_t(slots[t]) * inter + r] = apply_sq_clamp_q8_1(v, clamp);
+            }
+        }
+    }
+}
+
+template <int RPB = 16, int MAX_T = 8>
+__global__ void moe_b17_down_dedup128_q8_1_kernel(
+    const std::uint8_t *__restrict__ dn_exps,
+    const unsigned *__restrict__ d_uniq_eid,
+    const std::uint64_t *__restrict__ d_uniq_mask,
+    const unsigned *__restrict__ d_uniq_count,
+    const std::int8_t *__restrict__ qact_orig,
+    const float *__restrict__ sact_orig,
+    float *__restrict__ d_slots_orig,
+    unsigned inter,
+    unsigned latent) {
+    const unsigned uniq_count = *d_uniq_count;
+    if (blockIdx.y >= uniq_count) return;
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned r = blockIdx.x * RPB + wid;
+    if (r >= latent) return;
+
+    const unsigned nblocks = inter >> 5;
+    const unsigned n_groups_64 = inter >> 6;
+
+    for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
+        const unsigned eid = d_uniq_eid[u];
+        unsigned slots[MAX_T];
+        float sums[MAX_T]{};
+        int ns = 0;
+#pragma unroll
+        for (int word = 0; word < 2; ++word) {
+            std::uint64_t mask = d_uniq_mask[u * 2U + unsigned(word)];
+            while (mask && ns < MAX_T) {
+                const int s = (word << 6) + (__ffsll(static_cast<long long>(mask)) - 1);
+                slots[ns] = unsigned(s);
+                ++ns;
+                mask &= (mask - 1ULL);
+            }
+        }
+        if (ns == 0) continue;
+
+        const std::uint8_t *wrow = dn_exps + (size_t(eid) * latent + r) * nblocks * 17U;
+
+        for (unsigned b = lane; b < nblocks; b += 32U) {
+            const std::uint8_t *blk = wrow + b * 17U;
+            const unsigned grp64 = b >> 1U;
+            const float d_w = e8m0_to_f32(__ldg(blk)) * 0.5f;
+            const std::uint32_t w0 = load_u32_unaligned(blk + 1);
+            const std::uint32_t w1 = load_u32_unaligned(blk + 5);
+            const std::uint32_t w2 = load_u32_unaligned(blk + 9);
+            const std::uint32_t w3 = load_u32_unaligned(blk + 13);
+            const std::int32_t wq0 = unpack_e2m1x4_to_i8x4_x2(w0);
+            const std::int32_t wq1 = unpack_e2m1x4_to_i8x4_x2(w0 >> 16);
+            const std::int32_t wq2 = unpack_e2m1x4_to_i8x4_x2(w1);
+            const std::int32_t wq3 = unpack_e2m1x4_to_i8x4_x2(w1 >> 16);
+            const std::int32_t wq4 = unpack_e2m1x4_to_i8x4_x2(w2);
+            const std::int32_t wq5 = unpack_e2m1x4_to_i8x4_x2(w2 >> 16);
+            const std::int32_t wq6 = unpack_e2m1x4_to_i8x4_x2(w3);
+            const std::int32_t wq7 = unpack_e2m1x4_to_i8x4_x2(w3 >> 16);
+            const unsigned x4_off = b << 1U;
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (t >= ns) break;
+                const uint4 *x4 = reinterpret_cast<const uint4 *>(qact_orig + size_t(slots[t]) * inter);
+                const uint4 x0 = __ldg(x4 + x4_off);
+                const uint4 x1 = __ldg(x4 + x4_off + 1U);
+                std::int32_t acc = 0;
+                acc = dot4_i8(wq0, static_cast<std::int32_t>(x0.x), acc);
+                acc = dot4_i8(wq1, static_cast<std::int32_t>(x0.y), acc);
+                acc = dot4_i8(wq2, static_cast<std::int32_t>(x0.z), acc);
+                acc = dot4_i8(wq3, static_cast<std::int32_t>(x0.w), acc);
+                acc = dot4_i8(wq4, static_cast<std::int32_t>(x1.x), acc);
+                acc = dot4_i8(wq5, static_cast<std::int32_t>(x1.y), acc);
+                acc = dot4_i8(wq6, static_cast<std::int32_t>(x1.z), acc);
+                acc = dot4_i8(wq7, static_cast<std::int32_t>(x1.w), acc);
+                const float d_x = __ldg(sact_orig + size_t(slots[t]) * n_groups_64 + grp64);
+                sums[t] = fmaf(d_w * d_x, static_cast<float>(acc), sums[t]);
+            }
+        }
+        for (int t = 0; t < ns; ++t) {
+            const float v = warp_sum32(sums[t]);
+            if (lane == 0U) {
+                d_slots_orig[size_t(slots[t]) * latent + r] = v;
+            }
+        }
+    }
+}
+
+template <int RPB = 16, int MAX_T = 8>
+inline void launch_moe_b17_up_dedup128_q8_1(
+    const std::uint8_t *up_exps,
+    const unsigned *d_uniq_eid,
+    const std::uint64_t *d_uniq_mask,
+    const unsigned *d_uniq_count,
+    const std::int8_t *qz_b,
+    const float *sz_b,
+    float *d_act_orig,
+    unsigned latent,
+    unsigned inter,
+    unsigned top_k,
+    float clamp,
+    unsigned dedup_grid_y,
+    stream_t stream) {
+    moe_b17_up_dedup128_q8_1_kernel<RPB, MAX_T><<<dim3((inter + RPB - 1U) / RPB, dedup_grid_y), RPB * 32U, 0, stream>>>(
+        up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
+        latent, inter, top_k, clamp);
+}
+
+template <int RPB = 16, int MAX_T = 8>
+inline void launch_moe_b17_down_dedup128_q8_1(
+    const std::uint8_t *dn_exps,
+    const unsigned *d_uniq_eid,
+    const std::uint64_t *d_uniq_mask,
+    const unsigned *d_uniq_count,
+    const std::int8_t *qact_orig,
+    const float *sact_orig,
+    float *d_slots_orig,
+    unsigned inter,
+    unsigned latent,
+    unsigned dedup_grid_y,
+    stream_t stream) {
+    moe_b17_down_dedup128_q8_1_kernel<RPB, MAX_T><<<dim3((latent + RPB - 1U) / RPB, dedup_grid_y), RPB * 32U, 0, stream>>>(
+        dn_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qact_orig, sact_orig, d_slots_orig,
+        inter, latent);
+}
+
 } // namespace strix::moe_core::q8_1
