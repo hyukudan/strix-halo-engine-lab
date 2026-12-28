@@ -86,6 +86,9 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #endif
 #include "strix/spec/draft_shortlist.hpp"
 #include "spec/adaptive_mtp_planner.hpp"
+#include "attn_core/affine_folded_kv8.hpp"
+#include "attn_core/alpha_skip_pv_share.hpp"
+#include "moe_core/gfold2_tile_queue.hpp"
 #ifdef STRIX_NEMOCHONK_VISION
 #include "vision/embedding_cache.hpp"
 #include "nemochonk/vision_adapter.hpp"
@@ -102,6 +105,24 @@ namespace gpu = exec::gpu_rows;
 namespace sf = weight::scalar_float;
 using Byte = std::uint8_t;
 using Clock = std::chrono::steady_clock;
+
+// ---------------------------------------------------------------------------
+// Opt-in hooks for original SDK-free optimizations (default OFF for parity)
+// ---------------------------------------------------------------------------
+inline bool env_folded_kv8_enabled() noexcept {
+    static const bool enabled = strix::env_flag_default_off("STRIX_NANO_FOLDED_KV8");
+    return enabled;
+}
+
+inline bool env_alpha_skip_enabled() noexcept {
+    static const bool enabled = strix::env_flag_default_off("STRIX_NANO_ALPHA_SKIP");
+    return enabled;
+}
+
+inline bool env_gfold2_enabled() noexcept {
+    static const bool enabled = strix::env_flag_default_off("STRIX_NANO_GFOLD2");
+    return enabled;
+}
 
 // ---------------------------------------------------------------------------
 // Warp / block reductions & math helpers
