@@ -1098,20 +1098,17 @@ void test_p0_sampling_thinking_tools_and_penalties() {
               "minimax XML tool_call name and typed nested arguments");
     }
 
-    // 5. Penalties (repetition/presence/frequency) and thinking_budget accepted without HTTP 400.
+    // 5. Penalties (repetition/presence/frequency) and thinking_budget are rejected truthfully while
+    // MiniMax advertises engine_logit_transforms=false and engine_thinking_budget=false.
     decoded_reply = "done";
     engine.next({{5, kEos}});
     Writer w_pen;
     api.handle(post("/v1/chat/completions",
                     R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":32,"temperature":0,"repetition_penalty":1.15,"presence_penalty":0.5,"frequency_penalty":0.25,"thinking_budget":8})"),
                w_pen);
-    check(w_pen.status == 200 && engine.constraint() != nullptr &&
-              engine.constraint()->transform.repetition == 1.15 &&
-              engine.constraint()->transform.presence == 0.5 &&
-              engine.constraint()->transform.frequency == 0.25 &&
-              engine.constraint()->thinking.has_value() &&
-              engine.constraint()->thinking->max_thinking_tokens == 8U,
-          "penalties and thinking_budget accepted without HTTP 400 and bound to job.constraint (status=" +
+    check(w_pen.status == 400 &&
+              w_pen.body.find("this engine does not execute logit transforms") != std::string::npos,
+          "penalties rejected with HTTP 400 when engine_logit_transforms=false (status=" +
               std::to_string(w_pen.status) + " body=" + w_pen.body + ")");
 }
 

@@ -34,6 +34,7 @@ bool valid_role_key(std::string_view key) {
 
 bool is_weight_format_name(std::string_view name) {
     if (name.empty()) return false;
+    if (name == "fractional_q4") return true;
     for (const auto& format : builtin_registry().formats) {
         const auto id = format.id.name;
         if (name == id || name == format.wire_schema || id_has_key(format.id, name)) return true;

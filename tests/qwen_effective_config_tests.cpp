@@ -1977,7 +1977,9 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         const auto fit=resolve(r,real_memory);
         expect(fit.options.known_prefix_prefill_rows==4096,"real owner/staging pressure falls back before allocation in inspection and execution");
         validate_effective_startup(fit);
-        const auto reserve=qwen_http_batch_staging_reserve(fit.options,model,layout);
+        auto staging_opts=fit.options;
+        staging_opts.prefix_cache_host_bytes=r.options.prefix_cache_host_bytes;
+        const auto reserve=qwen_http_batch_staging_reserve(staging_opts,model,layout);
         expect(fit.host_compilation.at("serve_batch_staging_bytes")==
             (fit.options.prefix_cache_contract ? UINT64_C(0) : reserve),
             "inspection records the runtime shared staging reserve");

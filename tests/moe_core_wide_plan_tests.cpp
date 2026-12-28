@@ -282,10 +282,12 @@ void test_empty_and_zero_alloc_reuse() {
     // Positive control: allocation counter detects a real heap allocation.
     {
         CountAllocations guard;
-        std::vector<std::uint32_t> probe;
-        probe.reserve(16U);
-        volatile std::uint32_t* sink = probe.data();
+        std::size_t probe_bytes = 16U * sizeof(std::uint32_t);
+        volatile std::size_t* bytes_ptr = &probe_bytes;
+        void* raw = ::operator new(*bytes_ptr);
+        volatile void* sink = raw;
         (void)sink;
+        ::operator delete(raw);
         CHECK(guard.count > 0U);
     }
 

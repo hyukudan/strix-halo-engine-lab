@@ -200,7 +200,8 @@ void families() {
     // TURBO nests FAST on the IU4 base too (fp::nest_admit): FAST declines both members on FAST_I4 (their FAST gate
     // fails there); TURBO keeps the whole bundle (dropping it measured +6..10 % prefill time, pi-iu4glm 12-08).
     const auto fast_i4 = md::prefill_policy(env_of({{md::kProductProfileEnv, "fast"}, {"STRIX_MMX_MODEL_FORMAT", "fast_i4"}}));
-    const auto turbo_i4 = md::prefill_policy(env_of({{md::kProductProfileEnv, "turbo"}, {"STRIX_MMX_MODEL_FORMAT", "fast_i4"}}));
+    const auto turbo_i4 = md::prefill_policy(env_of({{md::kProductProfileEnv, "turbo"}, {"STRIX_MMX_MODEL_FORMAT", "fast_i4"},
+                                                    {"STRIX_TP2_WIRE_INT8", "0"}}));
     require(fast_i4.fast_i4 && fast_i4.msa_flash == 0 && !fast_i4.router_wmma, "MiniMax FAST_I4 admits no bundle member in FAST");
     require(turbo_i4.fast_i4 && turbo_i4.msa_flash == 1 && turbo_i4.router_wmma &&
                 turbo_i4.msa_flash_layers == md::kMsaFlashLayers && turbo_i4.policies == execution.policies,

@@ -90,6 +90,23 @@ inline constexpr std::int64_t sparse_layers = 75;
 inline constexpr std::int64_t top_k = 8;
 inline constexpr std::int64_t topk_group = 1;
 } // namespace moe
+namespace multi_device {
+namespace partition {
+inline constexpr std::int64_t dense_units = 1;
+inline constexpr bool drafter = true;
+inline constexpr std::string_view expert_join = "reduce";
+inline constexpr std::int64_t experts = 256;
+inline constexpr std::string_view join = "reduce";
+inline constexpr std::int64_t join_bytes_per_row = 12288;
+inline constexpr std::int64_t layers = 78;
+inline constexpr std::int64_t mixer_units = 64;
+inline constexpr std::int64_t reduce_reference_world = 2;
+inline constexpr std::int64_t seam_bytes_per_row = 12288;
+inline constexpr std::int64_t top_k = 8;
+inline constexpr std::int64_t vocab_units = 154880;
+inline constexpr std::int64_t width = 6144;
+} // namespace partition
+} // namespace multi_device
 inline constexpr std::string_view name = "glm-5.4";
 namespace params {
 namespace loop {
