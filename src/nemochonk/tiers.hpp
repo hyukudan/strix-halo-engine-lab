@@ -183,6 +183,8 @@ inline ts_status plan_bank(const ts_desc *d, const tierstream::ResidencySeed &se
     if (size_t(layer_offset) + layers > full_weights.size())
         return TS_E_INVALID;
     limits.layers = layers;
+    if (options.unit_bytes != 0)
+        limits.unit_bytes = options.unit_bytes;
     limits.weights = slice_layer_weights(full_weights, layer_offset, layers);
     limits.max_pinned_bytes = options.pinned;
     limits.vram_total_bytes = device;
@@ -219,6 +221,14 @@ inline ts_status plan_bank(const ts_desc *d, const tierstream::ResidencySeed &se
     (void)local;
     status = recipe::plan(d, device, host, hot, b, o, p, options.rows, nullptr, limits);
 #endif
+    if (status == TS_OK && options.unit_bytes != 0)
+        o.direct_io = 0; // NCRTLT01 has a 64B header (unaligned for Windows FILE_FLAG_NO_BUFFERING)
+#if !defined(__HIPCC__)
+    if (status == TS_OK) {
+        o.dg_flush_ready = 1; // zero-wait cuStreamQuery after WriteValue32 for WDDM (fixes TS_1PASS=1 token 1 timeout)
+        o.dg_clean_evict = 1; // expert weights are read-only (kills 490 GB needless PCIe D2H writeback)
+    }
+#endif
     if (status == TS_OK && options.policy) {
         tier::apply(*options.policy, o);
         if (options.policy->evict == tier::Evict::lru)
@@ -239,8 +249,9 @@ inline std::unique_ptr<gpu::GatedBank> open_bank(const std::string &path, gpu::T
     if (options.winpf_top_k == 0)
         options.winpf_top_k = recipe::top_k;
     unsigned units = recipe::experts / world;
+    const uint64_t unit_bytes = options.unit_bytes ? options.unit_bytes : recipe::unit_bytes;
     return std::make_unique<gpu::GatedBank>(
-        path, options, rank * units, units, recipe::unit_bytes,
+        path, options, rank * units, units, unit_bytes,
         [&](const ts_desc *d, const tierstream::ResidencySeed &seed, ts_budget &b, ts_options &o, ts_plan **p) {
             return plan_bank(d, seed, options, layers, device, host, rank, world, local, b, o, p, layer_offset);
         });

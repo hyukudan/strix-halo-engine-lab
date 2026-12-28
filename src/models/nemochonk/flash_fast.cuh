@@ -15,6 +15,7 @@
 
 #include "gguf_nano_adapter.cuh"
 #include "flash_w4a16.cuh"
+#include "rot_lut_layer.cuh"
 #include "moe_core/grouped_mxfp4_dispatch.hpp"
 #include "nemochonk/reference.hpp"
 #include "ragged_bank.cuh"
@@ -2711,6 +2712,16 @@ class FlashFastRunner {
     bool dev_reduce_bufs_ = false;
     bool prof_en_ = false;
     bool pf_prof_en_ = false;
+public:
+    // Optional embedding-row splice for multimodal prefill (empty on text-only runs).
+    struct EmbedOverride {
+        std::size_t prompt_pos = 0;  // 0-based prompt token index for row 0
+        std::uint32_t rows = 0;
+        const std::uint16_t* bf16 = nullptr;  // [rows][kD], must stay valid until prefill completes
+    };
+private:
+    std::vector<EmbedOverride> embed_overrides_{};
+    std::size_t embed_cursor_ = 0;
     bool mtp_prof_en_ = false;
     bool use_hip_graphs_ = false;
     strix::hip::core::nano_mapped_join::MappedJoinFrame mapped_join_;
@@ -2839,9 +2850,26 @@ private:
     std::vector<FastLayer> layers_;
 
     // Experts: [0, n_compact) compacted, [n_compact, 36) planar resident
+    // Optional opt-in rot-lut slots (active only when explicitly loaded via load_rot_lut_experts).
     std::vector<std::unique_ptr<ragged_bank::DeviceCompactLayer>> compact_slots_;
     std::vector<std::unique_ptr<PlanarResidentLayer>> planar_slots_;
+    std::vector<std::unique_ptr<rot_lut::device::RotLutResidentLayer>> rot_lut_slots_;
     unsigned n_compact_ = 0;
+
+    void load_rot_lut_experts(const std::vector<std::string> &layer_paths, unsigned max_top_k = kTopK) {
+        if (layer_paths.size() < 36U)
+            throw std::invalid_argument("flash_fast: load_rot_lut_experts requires 36 layer files");
+        rot_lut_slots_.resize(36U);
+        std::size_t total_bytes = 0;
+        for (unsigned s = 0; s < 36U; ++s) {
+            auto rl = std::make_unique<rot_lut::device::RotLutResidentLayer>();
+            rl->load_from_file(layer_paths[s], first_expert_, expert_count_, max_top_k);
+            total_bytes += rl->total_bytes();
+            rot_lut_slots_[s] = std::move(rl);
+        }
+        std::fprintf(stderr, "flash-fast rank %u/%u: loaded 36 opt-in rot-lut expert layers (%.3f GiB)\n",
+                     rank_, world_, double(total_bytes) / (1024.0 * 1024.0 * 1024.0));
+    }
 
     // Optional MTP drafter + BM<=8 verify/multi-slot buffers
     std::unique_ptr<FastMTP> mtp_;
@@ -4314,6 +4342,22 @@ private:
         tp_allreduce_prefill_finish(st, exchange_batch);
     }
 
+    void set_embed_override(std::vector<EmbedOverride> overrides) {
+        embed_overrides_ = std::move(overrides);
+    }
+    void reset_embed_cursor() noexcept { embed_cursor_ = 0; }
+    void clear_embed_overrides() noexcept {
+        embed_overrides_.clear();
+        embed_cursor_ = 0;
+    }
+    const std::uint16_t* find_embed_override(std::size_t prompt_pos) const noexcept {
+        for (const auto& ov : embed_overrides_) {
+            if (ov.bf16 && prompt_pos >= ov.prompt_pos && prompt_pos - ov.prompt_pos < ov.rows)
+                return ov.bf16 + (prompt_pos - ov.prompt_pos) * kD;
+        }
+        return nullptr;
+    }
+
     template <class ExchangeBatchFn>
     void forward_prefill_chunk(std::span<const unsigned> tokens, ExchangeBatchFn &&exchange_batch) {
         const unsigned T = unsigned(tokens.size());
@@ -4349,12 +4393,17 @@ private:
         const auto pf_te0 = pf_prof_en_ ? pfnow() : PFClk::time_point{};
         std::vector<std::uint16_t> emb_host(std::size_t(T) * kD);
         for (unsigned t = 0; t < T; ++t) {
+            if (const std::uint16_t* ov = embed_overrides_.empty() ? nullptr : find_embed_override(embed_cursor_ + t)) {
+                std::memcpy(emb_host.data() + std::size_t(t) * kD, ov, std::size_t(kD) * 2U);
+                continue;
+            }
             weight::Slice row_slice;
             auto st = weight::subslice(emb_slice_, {size_t(tokens[t]) * kD * 2U, kD * 2U}, row_slice);
             if (!st) throw std::runtime_error(st.detail);
             weight::check_read(weight::read_slice(row_slice,
                 std::as_writable_bytes(std::span(emb_host.data() + size_t(t) * kD, kD))));
         }
+        embed_cursor_ += T;
         gpu::check(hipMemcpyAsync(d_pf_emb_bf16_, emb_host.data(), emb_host.size() * 2U,
                                   hipMemcpyHostToDevice, stream_));
         init_lanes_from_bf16_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
@@ -5333,11 +5382,16 @@ private:
         };
         if (prof_en_) prof_.tokens++;
         // 1. Fetch 1 BF16 embedding row (11 KiB) and broadcast into 3 lanes on GPU
-        weight::Slice row_slice;
-        auto status = weight::subslice(emb_slice_, {size_t(token_id) * kD * 2U, kD * 2U}, row_slice);
-        if (!status) throw std::runtime_error(status.detail);
         std::array<std::uint16_t, kD> row_bf16;
-        weight::check_read(weight::read_slice(row_slice, std::as_writable_bytes(std::span(row_bf16))));
+        if (const std::uint16_t* ov = embed_overrides_.empty() ? nullptr : find_embed_override(embed_cursor_)) {
+            std::memcpy(row_bf16.data(), ov, std::size_t(kD) * 2U);
+        } else {
+            weight::Slice row_slice;
+            auto status = weight::subslice(emb_slice_, {size_t(token_id) * kD * 2U, kD * 2U}, row_slice);
+            if (!status) throw std::runtime_error(status.detail);
+            weight::check_read(weight::read_slice(row_slice, std::as_writable_bytes(std::span(row_bf16))));
+        }
+        embed_cursor_ += 1;
         gpu::check(hipMemcpyAsync(d_emb_row_, row_bf16.data(), kD * 2U, hipMemcpyHostToDevice, stream_));
         init_lanes_from_bf16_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_emb_row_, d_lanes_, kD);
 
@@ -5478,7 +5532,11 @@ private:
                     }
                     gguf_nano::route_fast_batch_kernel<<<1, 32, 0, stream_>>>(
                         d_moe_logits_, m.router_biases->p, kExperts, kTopK, d_moe_ids_, d_moe_wts_);
-                    if (slot < n_compact_) {
+                    if (slot < rot_lut_slots_.size() && rot_lut_slots_[slot]) {
+                        rot_lut_slots_[slot]->run_routed_slots(
+                            d_moe_ids_, kTopK, d_z_, d_moe_act_, d_moe_slots_,
+                            kClamp, kRoutedScale, d_moe_wts_, stream_);
+                    } else if (slot < n_compact_) {
                         compact_slots_[slot]->run_routed_slots(
                             d_moe_ids_, first_expert_, kTopK, d_z_, d_moe_act_, d_moe_slots_,
                             kClamp, kRoutedScale, d_moe_wts_, stream_);
@@ -5703,6 +5761,7 @@ private:
 
     void reset_single_state() {
         has_pf_last_h_ = false;
+        embed_cursor_ = 0;
         const std::size_t mem_n = std::size_t(gdp_heads_) * 128U * 64U;
         const std::size_t hist_n = std::size_t(gdp_heads_) * 704U * 4U;
         for (unsigned l = 0; l < 92; ++l) {
