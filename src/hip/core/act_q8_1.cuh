@@ -1,0 +1,180 @@
+#pragma once
+
+#include <cstdint>
+#include <hip/hip_runtime.h>
+
+namespace strix::core::act_q8_1 {
+
+constexpr unsigned kGroupSize = 64U;
+
+__device__ __forceinline__ float warp_sum32(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor(v, offset, 32);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_max32(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor(v, offset, 32));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float f16_bits_to_f32(std::uint16_t bits) {
+    __half h;
+    *reinterpret_cast<std::uint16_t *>(&h) = bits;
+    return __half2float(h);
+}
+
+__device__ __forceinline__ float apply_sq_clamp(float v, float clamp) {
+    if (clamp < 0.0f) return v;
+    if (v <= 0.0f) return 0.0f;
+    const float s = v * v;
+    return s > clamp ? clamp : s;
+}
+
+using u32x4_nt = std::uint32_t __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ uint4 load_nt_u4(const uint4 *ptr) {
+#if defined(__clang__) && defined(__HIP__)
+    const u32x4_nt v = __builtin_nontemporal_load(reinterpret_cast<const u32x4_nt *>(ptr));
+    return make_uint4(v.x, v.y, v.z, v.w);
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ std::int32_t unpack_i4x4_to_i8x4(std::uint32_t w) {
+    const int n0 = (static_cast<int>(w << 28)) >> 28;
+    const int n1 = (static_cast<int>(w << 24)) >> 28;
+    const int n2 = (static_cast<int>(w << 20)) >> 28;
+    const int n3 = (static_cast<int>(w << 16)) >> 28;
+    return (n0 & 0xFF) | ((n1 & 0xFF) << 8) | ((n2 & 0xFF) << 16) | ((n3 & 0xFF) << 24);
+}
+
+__device__ __forceinline__ std::int32_t dot4_i8(std::int32_t a, std::int32_t b, std::int32_t acc) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    return __builtin_amdgcn_sudot4(true, a, true, b, acc, false);
+#else
+    const auto *pa = reinterpret_cast<const std::int8_t *>(&a);
+    const auto *pb = reinterpret_cast<const std::int8_t *>(&b);
+    return acc +
+           static_cast<std::int32_t>(pa[0]) * static_cast<std::int32_t>(pb[0]) +
+           static_cast<std::int32_t>(pa[1]) * static_cast<std::int32_t>(pb[1]) +
+           static_cast<std::int32_t>(pa[2]) * static_cast<std::int32_t>(pb[2]) +
+           static_cast<std::int32_t>(pa[3]) * static_cast<std::int32_t>(pb[3]);
+#endif
+}
+
+// Quantize [T, K] FP32 activations into per-group-64 int8_t + float scale.
+// Grid: ceil(T * (K / 64) / 4), Block: 128 (4 warps, 1 warp per group of 64).
+__global__ void quantize_f32_to_q8_1_g64_kernel(
+    const float *__restrict__ X,
+    std::int8_t *__restrict__ Q,
+    float *__restrict__ S,
+    unsigned T, unsigned K) {
+    const unsigned n_groups = K >> 6;
+    const unsigned total_groups = T * n_groups;
+    const unsigned warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    if (warp_id >= total_groups) return;
+
+    const unsigned base = warp_id << 6;
+    const float2 xv = *reinterpret_cast<const float2 *>(X + base + (lane << 1U));
+    const float amax = warp_max32(fmaxf(fabsf(xv.x), fabsf(xv.y)));
+    const float d = amax * (1.0f / 127.0f);
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+
+    int q0 = __float2int_rn(xv.x * inv_d);
+    int q1 = __float2int_rn(xv.y * inv_d);
+    q0 = max(-127, min(127, q0));
+    q1 = max(-127, min(127, q1));
+
+    std::int8_t *dst = Q + base + (lane << 1U);
+    dst[0] = static_cast<std::int8_t>(q0);
+    dst[1] = static_cast<std::int8_t>(q1);
+    if (lane == 0U) {
+        S[warp_id] = d;
+    }
+}
+
+// Wave32 T=8 matmat reading IU4_G64_SOA weights and Q8_1 (g64) activations using integer dot4.
+// Each weight uint4 is loaded ONCE and reused across all 8 tokens.
+template <int RPB = 4>
+__global__ void matmat_iu4_g64_soa_q8_1_t8_kernel(
+    const std::uint8_t *__restrict__ W,
+    const std::int8_t *__restrict__ QX,
+    const float *__restrict__ SX,
+    float *__restrict__ Y,
+    unsigned k, unsigned rows, float clamp) {
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned r = blockIdx.x * RPB + wid;
+    if (r >= rows) return;
+
+    const unsigned n_groups = k >> 6;
+    const unsigned n32 = k >> 5;
+    const size_t packed_total = size_t(rows) * (k >> 1U);
+    const uint4 *w4 = reinterpret_cast<const uint4 *>(W + size_t(r) * (k >> 1U));
+    const std::uint16_t *sc = reinterpret_cast<const std::uint16_t *>(W + packed_total) + size_t(r) * n_groups;
+
+    float sum[8]{};
+    for (unsigned jj = lane; jj < n32; jj += 32U) {
+        const uint4 wv = load_nt_u4(w4 + jj);
+        const unsigned grp = jj >> 1U;
+        const float d_w = f16_bits_to_f32(__ldg(sc + grp));
+
+        const std::int32_t wq0 = unpack_i4x4_to_i8x4(wv.x);
+        const std::int32_t wq1 = unpack_i4x4_to_i8x4(wv.x >> 16);
+        const std::int32_t wq2 = unpack_i4x4_to_i8x4(wv.y);
+        const std::int32_t wq3 = unpack_i4x4_to_i8x4(wv.y >> 16);
+        const std::int32_t wq4 = unpack_i4x4_to_i8x4(wv.z);
+        const std::int32_t wq5 = unpack_i4x4_to_i8x4(wv.z >> 16);
+        const std::int32_t wq6 = unpack_i4x4_to_i8x4(wv.w);
+        const std::int32_t wq7 = unpack_i4x4_to_i8x4(wv.w >> 16);
+
+        const unsigned x4_off = jj << 1U;
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const uint4 *x4 = reinterpret_cast<const uint4 *>(QX + size_t(m) * k);
+            const uint4 x0 = __ldg(x4 + x4_off);
+            const uint4 x1 = __ldg(x4 + x4_off + 1U);
+            std::int32_t acc = 0;
+            acc = dot4_i8(wq0, static_cast<std::int32_t>(x0.x), acc);
+            acc = dot4_i8(wq1, static_cast<std::int32_t>(x0.y), acc);
+            acc = dot4_i8(wq2, static_cast<std::int32_t>(x0.z), acc);
+            acc = dot4_i8(wq3, static_cast<std::int32_t>(x0.w), acc);
+            acc = dot4_i8(wq4, static_cast<std::int32_t>(x1.x), acc);
+            acc = dot4_i8(wq5, static_cast<std::int32_t>(x1.y), acc);
+            acc = dot4_i8(wq6, static_cast<std::int32_t>(x1.z), acc);
+            acc = dot4_i8(wq7, static_cast<std::int32_t>(x1.w), acc);
+            const float d_x = __ldg(SX + size_t(m) * n_groups + grp);
+            sum[m] = fmaf(d_w * d_x, static_cast<float>(acc), sum[m]);
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        const float v = warp_sum32(sum[m]);
+        if (lane == 0U) {
+            Y[size_t(m) * rows + r] = apply_sq_clamp(v, clamp);
+        }
+    }
+}
+
+inline void dispatch_matmat_iu4_g64_soa_q8_1_t8(
+    const std::uint8_t *W, const float *X, float *Y,
+    std::int8_t *q_buf, float *s_buf,
+    unsigned k, unsigned rows, float clamp, hipStream_t stream) {
+    const unsigned n_groups = k >> 6;
+    const unsigned total_groups = 8U * n_groups;
+    quantize_f32_to_q8_1_g64_kernel<<<(total_groups + 3U) / 4U, 128, 0, stream>>>(
+        X, q_buf, s_buf, 8U, k);
+    matmat_iu4_g64_soa_q8_1_t8_kernel<4><<<(rows + 3U) / 4U, 128, 0, stream>>>(
+        W, q_buf, s_buf, Y, k, rows, clamp);
+}
+
+} // namespace strix::core::act_q8_1

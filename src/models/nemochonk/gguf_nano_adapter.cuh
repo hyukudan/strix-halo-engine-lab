@@ -49,6 +49,7 @@
 #include "hip/core/q8_soa_to_bf16.cuh"
 #include "hip/core/attn_splitkv_hip.cuh"
 #include "hip/core/nano_slot_kernels_hip.cuh"
+#include "hip/core/act_q8_1.cuh"
 #include "models/nemochonk/flash_w4a16.cuh"
 #include "models/nemochonk/nano_hip_pf.cuh"
 #include "strix/weight/formats/bf16_exponent_band.hpp"
@@ -11513,6 +11514,23 @@ struct NanoRunner {
             return;
         }
         if (type == GgmlType::IU4_G64_SOA) {
+            static const bool use_t8_q8_1 = []() {
+                const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_T8_Q8_1");
+                return v != nullptr && v[0] == '1';
+            }();
+            if (use_t8_q8_1 && T == 8U && (k & 63U) == 0U) {
+                const size_t q_bytes = size_t(8U) * k;
+                const size_t s_elems = size_t(8U) * (k >> 6);
+                const size_t need_bytes = q_bytes + s_elems * sizeof(float);
+                if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need_bytes) {
+                    pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>((need_bytes + 1U) / 2U);
+                }
+                auto *q_buf = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
+                auto *s_buf = reinterpret_cast<float *>(q_buf + q_bytes);
+                strix::core::act_q8_1::dispatch_matmat_iu4_g64_soa_q8_1_t8(
+                    static_cast<const std::uint8_t *>(w), X, Y, q_buf, s_buf, k, rows, clamp, stream);
+                return;
+            }
             dispatch_matmat_iu4_g64_soa_hip(
                 static_cast<const std::uint8_t *>(w), X, Y, T, k, rows, clamp, stream);
             return;
