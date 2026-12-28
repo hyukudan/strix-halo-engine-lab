@@ -22,6 +22,7 @@ enum class Sym : std::uint8_t {
     experts, expert_ff, latent, shared_ff, index_heads, index_key, index_pool, hc, hc_mix, hc_plus1,
     lookup_dim, lookup_heads, lookup_rows,
     kv_b_head,  // MLA kv_b rows per head in the unsplit (safetensors) form: qk_nope + v_head
+    lc_ff, lc_rank, lc_slots, confidence_in,  // block-drafter logit correction & confidence input width
     count
 };
 

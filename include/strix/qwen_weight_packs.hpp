@@ -42,16 +42,17 @@ inline constexpr std::string_view expert_arithmetic_name(ExpertArithmetic arithm
 }
 
 namespace t {
-inline constexpr std::uint32_t f32 = 0, f16 = 1, q5_1 = 7, q8_0 = 8, q4_k = 12, q5_k = 13, q6_k = 14, iq3_xxs = 18,
-                               iq4_nl = 20, iq3_s = 21, iq2_s = 22, iq4_xs = 23, bf16 = 30, q2_0 = 42;
+inline constexpr std::uint32_t f32 = 0, f16 = 1, q5_1 = 7, q8_0 = 8, q2_k = 10, q3_k = 11, q4_k = 12, q5_k = 13,
+                               q6_k = 14, iq2_xxs = 16, iq3_xxs = 18, iq4_nl = 20, iq3_s = 21, iq2_s = 22,
+                               iq4_xs = 23, bf16 = 30, q2_0 = 42;
 }
 inline constexpr std::array<std::uint32_t, 2> a8_gate{t::q4_k, t::q5_k}, a8_down{t::q5_1, t::q8_0},
     a8_dense{t::q8_0, t::f32}, ple{t::iq4_nl}, indexer{t::bf16, t::f32}, gsq_down{t::iq4_nl, t::q2_0};
 inline constexpr std::array<std::uint32_t, 4> gsq_gate{t::iq2_s, t::iq3_xxs, t::iq3_s, t::iq4_xs};
-// every type the load-time transcode and the native MoE decode (strix/cuda_qwen_quant.cuh geometry table)
-inline constexpr std::array<std::uint32_t, 14> decodable{t::f32, t::f16, t::q5_1, t::q8_0, t::q4_k, t::q5_k, t::q6_k,
-                                                         t::iq3_xxs, t::iq4_nl, t::iq3_s, t::iq2_s, t::iq4_xs, t::bf16,
-                                                         t::q2_0};
+// every type the load-time transcode and the native MoE decode (src/cuda/weight/ggml_sources.cuh geometry table)
+inline constexpr std::array<std::uint32_t, 17> decodable{t::f32, t::f16, t::q5_1, t::q8_0, t::q2_k, t::q3_k, t::q4_k,
+                                                         t::q5_k, t::q6_k, t::iq2_xxs, t::iq3_xxs, t::iq4_nl, t::iq3_s,
+                                                         t::iq2_s, t::iq4_xs, t::bf16, t::q2_0};
 
 inline constexpr std::array<weight_pack::Rule, 5> product_rules{{
     {"routed gate/up", "_gate_exps", a8_gate}, {"routed gate/up", "_up_exps", a8_gate},

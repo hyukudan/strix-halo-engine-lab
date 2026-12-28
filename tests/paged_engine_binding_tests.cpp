@@ -334,6 +334,79 @@ void test_kv_adapter() {
         hooks.release(handle);
         check(!adapter.is_open(1U) && order.back() == "engine-release-closed", "release closes the slot before the engine's hook");
     }
+
+    // Prefix KV copy-on-write on PagedKvEngineAdapter: disabled without CopyPage, enabled with CopyPage.
+    {
+        // Without CopyPage: exact existing behavior preserved.
+        eng::PagedKvEngineAdapter no_cow(small_config(pkv::Mode::exact_bf16, 3U));
+        check(!no_cow.copy_on_write_supported(), "uniform adapter without CopyPage disables CoW");
+        no_cow.open(0U);
+        check(no_cow.append(0U, 67U).has_value(), "append without CopyPage");
+        static_cast<void>(no_cow.commit(0U, 67U));
+        check(!no_cow.fork_prefix(0U, 1U), "fork_prefix refused without CopyPage");
+        strix::session::Hooks no_cow_hooks;
+        eng::install_session_hooks(no_cow_hooks, no_cow, 0U);
+        check(!no_cow_hooks.copy_on_write_supported && !no_cow_hooks.fork_rank, "install_session_hooks leaves CoW off without CopyPage");
+
+        // Hybrid mode never enables CoW even if a CopyPage callback is supplied.
+        eng::PagedKvEngineAdapter hybrid_cow(small_config(pkv::Mode::fast_hybrid_int8, 2U),
+            [](std::uint32_t, std::uint32_t) { return true; });
+        check(!hybrid_cow.copy_on_write_supported(), "hybrid adapter does not advertise CoW");
+        strix::session::Hooks hybrid_hooks;
+        eng::install_session_hooks(hybrid_hooks, hybrid_cow, 0U);
+        check(!hybrid_hooks.copy_on_write_supported, "hybrid install_session_hooks leaves CoW off");
+
+        // Uniform mode with CopyPage: shared prefix refcount > 1, write to forked slot triggers CopyPage
+        // without mutating sibling slot, and clean release returns all pages.
+        auto config = small_config(pkv::Mode::exact_bf16, 3U);
+        config.primary_capacity_pages = 8U;
+        const auto page_bytes = pkv::make_layout(pkv::LayoutKind::exact_bf16, config.geometry).page_bytes;
+        std::vector<std::vector<std::uint8_t>> arena(config.primary_capacity_pages,
+            std::vector<std::uint8_t>(static_cast<std::size_t>(page_bytes), std::uint8_t{0U}));
+        std::uint32_t copies = 0U;
+        eng::CopyPage copy_page = [&](std::uint32_t old_page, std::uint32_t fresh_page) {
+            ++copies;
+            arena[fresh_page] = arena[old_page];
+            return true;
+        };
+        eng::PagedKvEngineAdapter cow(config, copy_page);
+        check(cow.copy_on_write_supported(), "uniform adapter with CopyPage enables CoW");
+        cow.open(0U);
+        check(cow.append(0U, 67U).has_value(), "append prefix to slot 0");
+        check(!cow.fork_prefix(0U, 1U), "cannot fork uncommitted tentative rows");
+        static_cast<void>(cow.commit(0U, 67U));
+        const auto p0 = cow.view(0U).page_table[0];
+        const auto p1 = cow.view(0U).page_table[1];
+        arena[p0].assign(arena[p0].size(), std::uint8_t{0x11U});
+        arena[p1].assign(arena[p1].size(), std::uint8_t{0x22U});
+
+        check(cow.fork_prefix(0U, 1U), "fork_prefix shares committed prefix pages");
+        check(copies == 0U, "fork_prefix performs zero eager page copies");
+        check(cow.uniform_pool()->refcount(p0) == 2U && cow.uniform_pool()->refcount(p1) == 2U,
+            "shared prefix pages have refcount > 1");
+        check(cow.view(1U).page_table[0] == p0 && cow.view(1U).page_table[1] == p1 &&
+              cow.committed(1U) == 67U && cow.view(1U).sealed_blocks == 16U, "forked slot shares page table and frontier");
+
+        // Appending to forked slot 1 detaches only the partial tail page via CopyPage.
+        const auto appended = cow.append(1U, 1U);
+        check(appended && appended->first == 67U && appended->count == 1U, "append to forked slot succeeds");
+        check(copies == 1U, "write to forked partial tail triggers CopyPage once");
+        const auto forked_p0 = cow.view(1U).page_table[0];
+        const auto forked_p1 = cow.view(1U).page_table[1];
+        check(forked_p0 == p0 && forked_p1 != p1, "full prefix page stays shared, tail page detached");
+        check(cow.uniform_pool()->refcount(p0) == 2U && cow.uniform_pool()->refcount(p1) == 1U &&
+              cow.uniform_pool()->refcount(forked_p1) == 1U, "refcounts updated after CoW detach");
+        check(arena[forked_p1][0] == 0x22U, "copied tail page preserves prefix bytes");
+        arena[forked_p1][0] = 0x99U;
+        check(arena[p1][0] == 0x22U, "mutating forked slot tail does not mutate sibling slot");
+
+        cow.close(1U);
+        check(cow.uniform_pool()->refcount(p0) == 1U && cow.uniform_pool()->used_pages() == 2U,
+            "closing forked slot drops shared refcount cleanly");
+        cow.close(0U);
+        check(cow.uniform_pool()->used_pages() == 0U && cow.used_bytes() == 0U,
+            "closing all slots releases every page");
+    }
 }
 
 // ---- lookup adapter -----------------------------------------------------------------------------------------------------

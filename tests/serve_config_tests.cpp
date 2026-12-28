@@ -3,6 +3,7 @@
 // refusals with file:line; secrets refused or redacted; untrusted files refused (POSIX). Host-only fixtures.
 #include "../apps/hip_decode_options.hpp"
 #include "strix/serve/serve_config.hpp"
+#include "strix/serve/serve_config_options.hpp"
 
 #include <filesystem>
 #include <algorithm>
@@ -167,6 +168,37 @@ int main() try {
     check(refused, "group/world-writable serve config refused");
 #endif
     std::filesystem::remove_all(dir);
+    // 5. unified serve.toml key tables shared by `strix serve` and `strix-serve`
+    {
+        static_assert(cf::kShellServeConfigOptions.size() ==
+                      cf::kCliServeConfigOptions.size() + cf::kShellOnlyServeConfigOptions.size());
+        for (std::size_t idx = 0; idx < cf::kCliServeConfigOptions.size(); ++idx) {
+            const auto& cli_opt = cf::kCliServeConfigOptions[idx];
+            const auto& shell_opt = cf::kShellServeConfigOptions[idx];
+            check(cli_opt.key == shell_opt.key && cli_opt.flag == shell_opt.flag && cli_opt.kind == shell_opt.kind,
+                  "kCliServeConfigOptions and kShellServeConfigOptions stay aligned");
+        }
+        const std::string unified =
+            "host = \"0.0.0.0\"\n"
+            "placement_prompt_rows = 1024\n"
+            "topology = \"topo.toml\"\n"
+            "rank = 0\n"
+            "pair_mode = \"replica\"\n"
+            "rot_lut = \"off\"\n"
+            "native_profile = true\n"
+            "registry_root = \"data\"\n";
+        const auto shell_exp = cf::expand_text(unified, "/cfg/serve.toml", {"strix-serve"}, cf::kShellServeConfigOptions);
+        const std::string joined = join(shell_exp.argv);
+        check(joined.find("--bind 0.0.0.0 ") != std::string::npos &&
+                  joined.find("--placement-prompt-rows 1024 ") != std::string::npos &&
+                  joined.find("--topology ") != std::string::npos &&
+                  joined.find("--rank 0 ") != std::string::npos &&
+                  joined.find("--pair-mode replica ") != std::string::npos &&
+                  joined.find("--rot-lut off ") != std::string::npos &&
+                  joined.find("--native-profile ") != std::string::npos &&
+                  joined.find("--registry-root ") != std::string::npos,
+              "unified shell serve.toml table expands all shared and shell-only keys");
+    }
     std::cout << "serve config tests: failures=" << failures << '\n';
     return failures ? 1 : 0;
 } catch (const std::exception& e) {

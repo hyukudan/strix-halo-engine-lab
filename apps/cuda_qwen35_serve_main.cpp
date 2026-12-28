@@ -1,6 +1,7 @@
 #include "../src/qwen35/cuda/cohort_backend.hpp"
 #include "strix/device/cuda_enumerator.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/model_content_hash.hpp"
 #include "strix/qwen35/serve_policy.hpp"
 #include "strix/serve/cli_options.hpp"
 #include "strix/serve/api.hpp"
@@ -10,7 +11,9 @@
 
 #include <atomic>
 #include <csignal>
+#include <filesystem>
 #include <iostream>
+#include <span>
 #include <string_view>
 
 namespace {
@@ -99,6 +102,19 @@ private:
     sv::ApiConfig api_config(const Options& options) {
         sv::ApiConfig config;
         session_.configure_api(config);
+        if (std::error_code missing; !options.model.empty() && std::filesystem::exists(options.model, missing)) {
+            const auto drafter = !options.draft ? "off" : engine_->has_mtp() ? "mtp+context" : "context";
+            auto values = sv::Json::object();
+            values.set("mixed_prefill", sv::Json(options.mixed));
+            values.set("identity", engine_->identity());
+            values.set("drafter", sv::Json(drafter));
+            values.set("route_key", sv::Json(q::effective_route_key(engine_->options(), drafter)));
+            values.set("lane_speculation", sv::Json(options.draft && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false)));
+            const auto text = values.dump();
+            sv::bind_worker_execution_identity(config.deployment, "qwen35",
+                strix::model_content_identity_hex(strix::pack_content_identity(options.model)), "fast",
+                "cfg=" + strix::model_content_identity_hex(strix::sha256_bytes_fast(std::as_bytes(std::span(text)))));
+        }
         config.model_id = "qwen3.8-27b";
         config.engine_description = "CUDA dense packed CohortDecoder";
         q::cuda_packed.bind(config, *tokenizer_);

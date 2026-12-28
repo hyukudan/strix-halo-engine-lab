@@ -33,6 +33,18 @@ class SlotMtpDrafts {
 public:
     using Rows = typename Engine::Rows;
     using Chain = spec::MtpChain<Engine, Dev>;
+    // An engine whose capture_slot / restore_slot retains per-slot MTP KV and that
+    // exposes synchronous device<->host f32 transfers for the tail hidden row.
+    static constexpr bool kDraftState = requires(Engine& e, const float* src, float* dst, std::size_t n) {
+        { e.slot_state_includes_mtp() } -> std::convertible_to<bool>;
+        e.read_f32(src, n, dst);
+        e.write_f32(dst, src, n);
+    };
+    struct DraftSnapshot {
+        std::uint32_t mtp_pos = 0;
+        bool active = false;
+        std::vector<float> tail;
+    };
     struct Declared {
         std::uint32_t mtp_rows = 16;  // widest MTP pass of the engine
         std::span<const std::string_view> arms{};
@@ -190,6 +202,52 @@ public:
             return name == "mtp" ? lane_chain_drafter(lane, anchor) : nullptr;
         });
     }
+    void release(std::uint32_t lane) {
+        if (lane < drafts_.size() && drafts_[lane]) drafts_[lane]->set_row_rule({});
+        if (lane < round_.size()) round_[lane].held = false;
+    }
+
+    [[nodiscard]] bool supports_lane_state() const {
+        if constexpr (kDraftState) return !on() || e_.slot_state_includes_mtp();
+        else return !on();
+    }
+    // Prepare `lane`'s MTP KV cache for engine capture at `rows` committed target rows
+    // and return the host-side draft state (mtp_pos + tail hidden row).
+    [[nodiscard]] DraftSnapshot capture_lane_state(std::uint32_t lane, std::uint32_t rows)
+        requires kDraftState {
+        DraftSnapshot snap;
+        if (!on() || rows == 0U) return snap;
+        auto* const draft = lane < drafts_.size() ? drafts_[lane].get() : nullptr;
+        if (!draft) throw std::logic_error("slot drafts: capture on a lane without draft state");
+        const std::uint32_t target_mtp = rows - 1U;
+        if (draft->chain().mtp_position() < target_mtp)
+            throw std::logic_error("slot drafts: MTP position trails the captured frontier");
+        if (!serial_) e_.select_mtp_slot(lane);
+        draft->chain().flush_kv_through(target_mtp);
+        snap.active = true;
+        snap.mtp_pos = target_mtp;
+        snap.tail.resize(e_.config().hidden);
+        e_.read_f32(draft->tail(), snap.tail.size(), snap.tail.data());
+        return snap;
+    }
+    [[nodiscard]] bool can_restore_lane_state(const DraftSnapshot& snap, std::uint32_t rows) const noexcept
+        requires kDraftState {
+        if (!on()) return true;
+        return snap.active && rows != 0U && snap.mtp_pos == rows - 1U && snap.tail.size() == e_.config().hidden;
+    }
+    bool restore_lane_state(std::uint32_t lane, const DraftSnapshot& snap, std::uint32_t rows)
+        requires kDraftState {
+        if (lane < round_.size()) round_[lane].held = false;
+        if (!on()) {
+            if (lane < drafts_.size() && drafts_[lane]) drafts_[lane]->reset();
+            return true;
+        }
+        if (!can_restore_lane_state(snap, rows)) return false;
+        auto& slot = drafts_.at(lane);
+        if (!slot) slot = std::make_unique<SlotDraft>(e_, serial_ ? std::nullopt : std::optional{lane}, d_.mtp_rows);
+        slot->restore(snap.mtp_pos, snap.tail);
+        return true;
+    }
 
 private:
     // One lane's chain on its slot's MTP cache. A committed piece's final row has no known successor until the next
@@ -204,6 +262,7 @@ private:
         SlotDraft& operator=(const SlotDraft&) = delete;
         void reset() {
             chain_.reset();
+            chain_.set_row_rule({});
             tail_pending_ = false;
         }
         [[nodiscard]] bool ready() const { return !tail_pending_; }
@@ -226,7 +285,20 @@ private:
             finish_prompt(tokens.front());
             if (slot_) engine_.select_mtp_slot(*slot_);
             chain_.observe_prefill(out, static_cast<std::uint32_t>(tokens.size()), tokens.data(), successor);
+            if (!tokens.empty()) {
+                const std::size_t hidden = engine_.config().hidden;
+                Dev::copy(engine_, tail_, out.hidden_post + (tokens.size() - 1U) * hidden, hidden);
+            }
         }
+        [[nodiscard]] const float* tail() const noexcept { return tail_; }
+        void restore(std::uint32_t mtp_pos, std::span<const float> tail_host)
+            requires kDraftState {
+            chain_.set_row_rule({});
+            chain_.restore_position(mtp_pos);
+            engine_.write_f32(tail_, tail_host.data(), tail_host.size());
+            tail_pending_ = true;
+        }
+        void set_row_rule(const spec::RowRule& rule) override { chain_.set_row_rule(rule); }
         void draft(std::span<const std::uint32_t> prefix, std::uint32_t depth, std::vector<std::uint32_t>& tokens) override {
             if (slot_) engine_.select_mtp_slot(*slot_);
             chain_.draft(prefix, depth, tokens);

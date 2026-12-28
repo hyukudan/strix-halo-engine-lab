@@ -46,7 +46,10 @@ public:
 
     // Set on an unused owner. The serial owner may then replay after enqueueing
     // an update directly into block(), without reusing the pinned input.
-    void use_external_upload() noexcept { external_upload_ = true; }
+    void use_external_upload() noexcept {
+        external_upload_ = true;
+        input_.disable_zero_copy();
+    }
 
     // Eager lane submission uses the same descriptor address as captured work.
     void upload(Stream stream, const Input& input) {

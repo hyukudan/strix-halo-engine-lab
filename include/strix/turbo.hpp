@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/env_flags.hpp"
 #include "strix/fnv.hpp"
 
 #include <array>
@@ -276,14 +277,7 @@ inline std::string cache_namespace(std::string_view versioned, std::uint64_t lev
 inline std::string exported_namespace(const Env& env = {}) {
     const std::string key(kCacheNamespaceEnv);
     if (env) { const char* v = env(key.c_str()); return v != nullptr ? v : ""; }
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-    const char* v = std::getenv(key.c_str());
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
+    const char* v = ::strix::envcfg::lookup_unrecorded(key.c_str());
     return v != nullptr ? v : "";
 }
 // The drafter's namespace of the same run (DSpark / MTP / prompt-lookup states).

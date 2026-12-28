@@ -128,6 +128,79 @@ int main() {
         check(hits == 1);  // one entry per name, last value wins
         check(strix::envcfg::describe().find(std::string("env ") + key + " 12 (set)\n") != std::string::npos);
     }
+    // Strict recorded boolean flag: case-insensitive 1/true/on/yes and 0/false/off/no, default on unset/empty,
+    // throws std::invalid_argument without recording on unknown values.
+    {
+        constexpr const char* strict_key = "STRIX_ENV_FLAGS_STRICT_TEST_VALUE";
+        const auto put_strict = [&](const char* value) {
+#ifdef _WIN32
+            return _putenv_s(strict_key, value ? value : "");
+#else
+            return value ? ::setenv(strict_key, value, 1) : ::unsetenv(strict_key);
+#endif
+        };
+        const auto find_strict = [&]() -> const strix::envcfg::Entry* {
+            static strix::envcfg::Entry found;
+            for (const auto& e : strix::envcfg::registered())
+                if (e.name == strict_key) { found = e; return &found; }
+            return nullptr;
+        };
+        // Rejecting on a fresh key must not add a registry entry.
+        if (put_strict("offf") != 0) return 2;
+        bool named_err = false;
+        try {
+            (void)strix::envcfg::strict_flag(strict_key, false);
+        } catch (const std::invalid_argument& e) {
+            const std::string msg = e.what();
+            named_err = msg.find(strict_key) != std::string::npos && msg.find("offf") != std::string::npos;
+        }
+        check(named_err);
+        check(find_strict() == nullptr);
+        // Empty literal directly (Windows removes empty env values via _putenv_s).
+        check(strix::envcfg::parse_strict_flag(strict_key, nullptr, true) == true);
+        check(strix::envcfg::parse_strict_flag(strict_key, nullptr, false) == false);
+        check(strix::envcfg::parse_strict_flag(strict_key, "", true) == true);
+        check(strix::envcfg::parse_strict_flag(strict_key, "", false) == false);
+        // Unset returns default_value and records as default.
+        if (put_strict(nullptr) != 0) return 2;
+        check(strix::envcfg::strict_flag(strict_key, true) == true);
+        {
+            const auto* e = find_strict();
+            check(e && !e->set && e->value == "1");
+        }
+        check(strix::envcfg::strict_flag(strict_key, false) == false);
+        {
+            const auto* e = find_strict();
+            check(e && !e->set && e->value == "0");
+            check(strix::envcfg::describe().find(std::string("env ") + strict_key + " 0 (default)\n") != std::string::npos);
+        }
+        // Valid true spellings (case-insensitive).
+        for (const char* v : {"1", "true", "TRUE", "True", "tRuE", "on", "ON", "On", "yes", "YES", "Yes"}) {
+            if (put_strict(v) != 0) return 2;
+            check(strix::envcfg::strict_flag(strict_key, false) == true);
+            check(strix::envcfg::strict_flag(strict_key, true) == true);
+            const auto* e = find_strict();
+            check(e && e->set && e->value == "1");
+        }
+        // Valid false spellings (case-insensitive).
+        for (const char* v : {"0", "false", "FALSE", "False", "fAlSe", "off", "OFF", "Off", "no", "NO", "No"}) {
+            if (put_strict(v) != 0) return 2;
+            check(strix::envcfg::strict_flag(strict_key, true) == false);
+            check(strix::envcfg::strict_flag(strict_key, false) == false);
+            const auto* e = find_strict();
+            check(e && e->set && e->value == "0");
+        }
+        // Unknown values throw std::invalid_argument and preserve the previous recorded entry ("0", set).
+        for (const char* bad : {"offf", "ture", "2", "-1", "00", "01", "10", "11",
+                                "0tail", "1tail", " 1", "1 ", " true", "true ", "y", "n", "t", "f", "maybe"}) {
+            if (put_strict(bad) != 0) return 2;
+            check(rejects([&] { return strix::envcfg::strict_flag(strict_key, true); }));
+            check(rejects([&] { return strix::envcfg::strict_flag(strict_key, false); }));
+            const auto* e = find_strict();
+            check(e && e->set && e->value == "0");
+        }
+        if (put_strict(nullptr) != 0) return 2;
+    }
     {  // env_arms: launch value restored before every arm, arm pairs set, '/' and ';' separate arms
         if (put("L") != 0) return 2;
         const auto arms = strix::env_arms::parse("B:-/C:STRIX_ENV_FLAGS_TEST_VALUE=1+STRIX_ENV_ARMS_TEST_X=7;D:STRIX_ENV_ARMS_TEST_X=0");

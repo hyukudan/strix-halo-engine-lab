@@ -788,14 +788,6 @@ struct Engine {
     std::span<const LadderRow> ladder{};    // measured regimes of the lossy cells (ladder rule above)
 };
 
-// Tier words: exact | fast | turbo; `exact` is the default column (spelled "default" in receipts, kept as an alias).
-inline Name parse(std::string_view value) {
-    if (value == "default" || value == "exact") return Name::standard;
-    if (value == "fast") return Name::fast;
-    if (value == "quality") return Name::quality;
-    if (value == "turbo") return Name::turbo;
-    throw std::invalid_argument("--profile must be exact (default), fast, quality or turbo (got '" + std::string(value) + "')");
-}
 inline bool is_name(std::string_view value) {
     return value == "default" || value == "exact" || value == "fast" || value == "quality" || value == "turbo";
 }

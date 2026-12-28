@@ -30,6 +30,19 @@ struct Rng {
 
 // Every reported match is real: the suffix of length `length` ends at source_end, continuation = the stream after it.
 void index_tests() {
+    // Every indexed length can hit with the suffix entirely in hypothetical tokens.
+    for (unsigned length : {1U, 2U, 3U, 4U, 6U, 8U, 12U, 16U}) {
+        auto index = lk::make_ngram_index({64, 64});
+        std::vector<std::uint32_t> suffix;
+        for (unsigned i = 0; i < length; ++i) {
+            suffix.push_back(i);
+            index->append(i);
+        }
+        index->append(99);
+        const auto match = index->longest(suffix, length, 1);
+        SP_CHECK(match.length == length && match.source_end == length - 1 && match.available == 1 &&
+                 match.next[0] == 99, "missing prefix length %u", length);
+    }
     Rng r{11};
     std::uint64_t hits = 0;
     for (const std::uint32_t vocab : {3U, 7U, 40U}) {
@@ -107,10 +120,17 @@ LoopResult run_loop(const std::vector<std::uint32_t>& prompt, const std::vector<
 
 void edit_copy_tests() {
     const std::vector<std::uint32_t> history{1, 2, 10, 7, 10, 8, 9, 1, 2, 11, 7, 11, 8, 6, 1, 2, 12};
+    // Default config enables edit-copy scanning on ordinary lookup misses.
+    sp::ContextProposer default_proposer;
+    default_proposer.commit(history);
+    const auto default_proposal = default_proposer.propose({}, 8);
+    SP_CHECK(default_proposal.tokens == (std::vector<std::uint32_t>{7, 12, 8}),
+             "default ContextProposer enables edit-copy fallback");
+
     sp::ProposerConfig config{{64, 16}, 2, 0};
     sp::ContextProposer plain(config);
     plain.commit(history);
-    SP_CHECK(plain.propose({}, 8).tokens.empty(), "unconfigured edit copy is off");
+    SP_CHECK(plain.propose({}, 8).tokens.empty(), "explicit edit_copy_scan=0 disables edit copy");
 
     config.edit_copy_scan = 32;
     sp::ContextProposer edit(config);
@@ -144,6 +164,133 @@ void edit_copy_tests() {
     sp::ContextProposer wrapped(config);
     wrapped.commit(long_history);
     SP_CHECK(wrapped.propose({}, 8).tokens.empty(), "the evicted header cannot provide evidence");
+}
+
+void counter_continuation_tests() {
+    // 1. Bare constant-step counters: +1, -1, +2.
+    {
+        sp::ContextProposer p;
+        p.commit(std::vector<std::uint32_t>{1, 2, 3});
+        const auto q = p.propose({}, 4);
+        SP_CHECK(q.tokens == (std::vector<std::uint32_t>{4, 5, 6, 7}), "bare +1 counter");
+        SP_CHECK(!q.resumed && q.run == 0 && q.match_length == 3U && q.distance == 1U, "bare +1 metadata");
+    }
+    {
+        sp::ContextProposer p;
+        p.commit(std::vector<std::uint32_t>{10, 9, 8});
+        const auto q = p.propose({}, 3);
+        SP_CHECK(q.tokens == (std::vector<std::uint32_t>{7, 6, 5}), "bare -1 counter");
+    }
+    {
+        sp::ContextProposer p;
+        p.commit(std::vector<std::uint32_t>{100, 102, 104});
+        const auto q = p.propose({}, 3);
+        SP_CHECK(q.tokens == (std::vector<std::uint32_t>{106, 108, 110}), "bare +2 counter");
+    }
+
+    // 2. Periodic / delimited counters (both 3*P aligned and 2*P+1 counter-at-tail).
+    {
+        constexpr std::uint32_t COMMA = 500;
+        sp::ContextProposer p;
+        p.commit(std::vector<std::uint32_t>{1, COMMA, 2, COMMA, 3, COMMA});
+        const auto q = p.propose({}, 6);
+        SP_CHECK(q.tokens == (std::vector<std::uint32_t>{4, COMMA, 5, COMMA, 6, COMMA}), "delimited 3*P counter");
+        SP_CHECK(!q.resumed && q.distance == 2U && q.match_length == 6U, "delimited 3*P metadata");
+    }
+    {
+        constexpr std::uint32_t COMMA = 500;
+        sp::ContextProposer p;
+        p.commit(std::vector<std::uint32_t>{1, COMMA, 2, COMMA, 3});
+        const auto q = p.propose({}, 6);
+        SP_CHECK(q.tokens == (std::vector<std::uint32_t>{COMMA, 4, COMMA, 5, COMMA, 6}), "delimited 2*P+1 counter");
+        SP_CHECK(!q.resumed && q.distance == 2U && q.match_length == 5U, "delimited 2*P+1 metadata");
+    }
+
+    // 3. Structured JSON-like records: `"id": 10, "id": 11, "id": 12` (period 4).
+    {
+        constexpr std::uint32_t ID = 700, COLON = 701, COMMA = 702;
+        sp::ContextProposer p;
+        p.commit(std::vector<std::uint32_t>{ID, COLON, 10, COMMA, ID, COLON, 11, COMMA, ID, COLON, 12});
+        const auto q = p.propose({}, 8);
+        SP_CHECK(q.tokens == (std::vector<std::uint32_t>{COMMA, ID, COLON, 13, COMMA, ID, COLON, 14}),
+                 "JSON-like 2*P+1 counter");
+        p.commit(std::vector<std::uint32_t>{COMMA});
+        const auto q2 = p.propose({}, 8);
+        SP_CHECK(q2.tokens == (std::vector<std::uint32_t>{ID, COLON, 13, COMMA, ID, COLON, 14, COMMA}),
+                 "JSON-like 3*P counter");
+    }
+
+    // 4. Hypothetical extra prefix extension.
+    {
+        sp::ContextProposer p;
+        p.commit(std::vector<std::uint32_t>{10, 11});
+        const std::array<std::uint32_t, 1> extra{12};
+        const auto q = p.propose(extra, 3);
+        SP_CHECK(q.tokens == (std::vector<std::uint32_t>{13, 14, 15}), "counter with extra prefix");
+    }
+
+    // 5. Guards: 2-term insufficient, large step rejected, uint32 underflow stops cleanly, config toggle, min_match.
+    {
+        sp::ContextProposer p;
+        p.commit(std::vector<std::uint32_t>{1, 2});
+        SP_CHECK(p.propose({}, 4).tokens.empty(), "two tokens do not establish a counter");
+    }
+    {
+        sp::ContextProposer p;
+        p.commit(std::vector<std::uint32_t>{100, 200, 300});
+        SP_CHECK(p.propose({}, 4).tokens.empty(), "step > 64 is rejected");
+    }
+    {
+        sp::ContextProposer p;
+        p.commit(std::vector<std::uint32_t>{3, 2, 1});
+        SP_CHECK(p.propose({}, 4).tokens == (std::vector<std::uint32_t>{0}), "underflow stops at 0");
+        p.commit(std::vector<std::uint32_t>{0});
+        SP_CHECK(p.propose({}, 4).tokens.empty(), "underflow below 0 yields empty proposal");
+    }
+    {
+        // Exact n-gram match takes priority over synthetic counter continuation.
+        sp::ContextProposer p;
+        p.commit(std::vector<std::uint32_t>{1, 2, 3, 99, 1, 2, 3});
+        const auto q = p.propose({}, 2);
+        SP_CHECK(!q.tokens.empty() && q.tokens[0] == 99U, "exact n-gram match beats counter fallback");
+    }
+    {
+        sp::ProposerConfig cfg;
+        cfg.counter_continuation = false;
+        sp::ContextProposer p(cfg);
+        p.commit(std::vector<std::uint32_t>{1, 2, 3});
+        SP_CHECK(p.propose({}, 4).tokens.empty(), "counter_continuation=false disables fallback");
+    }
+    {
+        sp::ProposerConfig cfg;
+        cfg.min_match = 4;
+        sp::ContextProposer p(cfg);
+        p.commit(std::vector<std::uint32_t>{1, 2, 3});
+        SP_CHECK(p.propose({}, 4).tokens.empty(), "min_match=4 rejects 3-token counter");
+        p.commit(std::vector<std::uint32_t>{4});
+        const auto q = p.propose({}, 3);
+        SP_CHECK(q.tokens == (std::vector<std::uint32_t>{5, 6, 7}) && q.match_length == 4U,
+                 "min_match=4 accepts 4-token counter");
+    }
+
+    // 6. End-to-end speculative loop on a structured counter stream: bit-exact output and major pass reduction.
+    {
+        constexpr std::uint32_t ID = 700, COLON = 701, COMMA = 702;
+        std::vector<std::uint32_t> prompt{ID, COLON, 10, COMMA, ID, COLON, 11, COMMA, ID, COLON, 12};
+        std::vector<std::uint32_t> truth;
+        for (std::uint32_t id = 13; id < 73; ++id) {
+            truth.push_back(COMMA);
+            truth.push_back(ID);
+            truth.push_back(COLON);
+            truth.push_back(id);
+        }
+        sp::ArbiterConfig cfg;
+        cfg.windows = {1, 2, 3, 4, 8, 16, 32};
+        const auto res = run_loop(prompt, truth, cfg, 1.5);
+        SP_CHECK(res.lookup_passes > 0 && res.passes < truth.size() / 4,
+                 "counter stream should commit > 4 tokens/pass, got %llu passes for %zu tokens",
+                 static_cast<unsigned long long>(res.passes), truth.size());
+    }
 }
 
 void copy_tests() {
@@ -1735,6 +1882,7 @@ int main() {
     wide_window_tests();
     index_tests();
     edit_copy_tests();
+    counter_continuation_tests();
     copy_tests();
     arbiter_tests();
     retreat_horizon_tests();

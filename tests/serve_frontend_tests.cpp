@@ -4,13 +4,18 @@
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/chat_template.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/serve/message_starts.hpp"
 #include "strix/serve/tool_call_stream.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -80,6 +85,115 @@ void template_tests(const char* cases_path) {
     try { ChatTemplateInput late; late.messages = parse_json(R"([{"role":"user","content":"a"},{"role":"system","content":"b"}])");
           (void)render_chat_template(late); } catch (const ChatTemplateError&) { thrown = true; }
     check(thrown, "system message after the start is rejected");
+
+    // Multi-turn generation boundary: zero character & token drift inside [0, boundary) across turns
+    // for all thinking / preserve_thinking combinations (`<think>\n` vs `<think>\n\n</think>\n\n` vs stripped reasoning).
+    {
+        const auto encode_qwen = [](std::string_view text) {
+            static constexpr std::pair<std::string_view, std::uint32_t> words[] = {
+                {"<|im_start|>", 1000}, {"<|im_end|>", 1001}, {"<think>", 1002}, {"</think>", 1003}, {"\n\n", 300}};
+            std::vector<std::uint32_t> ids;
+            while (!text.empty()) {
+                bool matched = false;
+                for (const auto& [tok, id] : words) {
+                    if (text.starts_with(tok)) {
+                        ids.push_back(id);
+                        text.remove_prefix(tok.size());
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    ids.push_back(static_cast<unsigned char>(text.front()));
+                    text.remove_prefix(1);
+                }
+            }
+            return ids;
+        };
+
+        struct Mode {
+            const char* name;
+            bool thinking;
+            bool preserve;
+        };
+        const Mode modes[] = {
+            {"thinking+preserve", true, true},
+            {"thinking+drop", true, false},
+            {"no-thinking+preserve", false, true},
+            {"no-thinking+drop", false, false},
+        };
+        const MessageStartIdentity id{"qwen3.8", {}};
+
+        for (const auto& mode : modes) {
+            ChatTemplateInput t1;
+            t1.messages = parse_json(R"([{"role":"system","content":"You add numbers."},{"role":"user","content":"What is 2+2?"}])");
+            t1.enable_thinking = mode.thinking;
+            t1.preserve_thinking = mode.preserve;
+
+            ChatTemplateInput t2 = t1;
+            t2.messages = parse_json(R"([
+                {"role":"system","content":"You add numbers."},
+                {"role":"user","content":"What is 2+2?"},
+                {"role":"assistant","reasoning_content":"2+2=4","content":"4."},
+                {"role":"user","content":"And 3+3?"}
+            ])");
+
+            ChatTemplateInput t3 = t1;
+            t3.messages = parse_json(R"([
+                {"role":"system","content":"You add numbers."},
+                {"role":"user","content":"What is 2+2?"},
+                {"role":"assistant","reasoning_content":"2+2=4","content":"4."},
+                {"role":"user","content":"And 3+3?"},
+                {"role":"assistant","reasoning_content":"3+3=6","content":"6."},
+                {"role":"user","content":"And 4+4?"}
+            ])");
+
+            const auto r1 = render_with_generation_boundary(render_chat_template, t1);
+            const auto r2 = render_with_generation_boundary(render_chat_template, t2);
+            const auto r3 = render_with_generation_boundary(render_chat_template, t3);
+
+            check(r1.text == render_chat_template(t1), std::string("qwen boundary does not alter bytes (") + mode.name + ")");
+            const std::string want_tail = mode.thinking
+                ? std::string("<think>\n")
+                : std::string("<think>\n\n</think>") + std::string(thinking_answer_separator);
+            check(r1.generation_boundary < r1.text.size() && r1.text.substr(r1.generation_boundary) == want_tail,
+                  std::string("qwen turn 1 boundary sits right before generation thinking suffix (") + mode.name + ")");
+            check(r2.generation_boundary < r2.text.size() && r2.text.substr(r2.generation_boundary) == want_tail,
+                  std::string("qwen turn 2 boundary sits right before generation thinking suffix (") + mode.name + ")");
+
+            // Zero character drift inside [0, boundary) across turns.
+            check(std::string_view(r2.text).starts_with(r1.stable_turn_prefix()),
+                  std::string("qwen turn 1->2 zero char drift inside [0, boundary) (") + mode.name + ")");
+            check(std::string_view(r3.text).starts_with(r2.stable_turn_prefix()),
+                  std::string("qwen turn 2->3 zero char drift inside [0, boundary) (") + mode.name + ")");
+
+            // When preserve_thinking is false, turn 1 has `<think>...` while turn 2 has assistant content right at boundary.
+            if (!mode.preserve) {
+                check(std::string_view(r2.text).substr(r1.generation_boundary).starts_with("4."),
+                      std::string("qwen drop-thinking diverges immediately at generation_boundary (") + mode.name + ")");
+            }
+
+            // Zero token drift inside [0, boundary) and valid message_start token seam.
+            const auto tok1 = encode_qwen(r1.text);
+            const auto tok2 = encode_qwen(r2.text);
+            const auto tok3 = encode_qwen(r3.text);
+            const auto cut1 = message_start(r1.text, tok1, r1.stable_turn_prefix(), id, id, encode_qwen);
+            const auto cut2 = message_start(r2.text, tok2, r2.stable_turn_prefix(), id, id, encode_qwen);
+            check(cut1.has_value() && *cut1 < tok1.size() && *cut1 <= tok2.size() &&
+                  std::equal(tok1.begin(), tok1.begin() + static_cast<std::ptrdiff_t>(*cut1), tok2.begin()),
+                  std::string("qwen turn 1->2 zero token drift inside [0, boundary) (") + mode.name + ")");
+            check(cut2.has_value() && *cut2 < tok2.size() && *cut2 <= tok3.size() &&
+                  std::equal(tok2.begin(), tok2.begin() + static_cast<std::ptrdiff_t>(*cut2), tok3.begin()),
+                  std::string("qwen turn 2->3 zero token drift inside [0, boundary) (") + mode.name + ")");
+        }
+
+        // add_generation_prompt == false: boundary equals full rendered size.
+        ChatTemplateInput no_gen;
+        no_gen.messages = parse_json(R"([{"role":"user","content":"Hi"}])");
+        no_gen.add_generation_prompt = false;
+        const auto r = render_with_generation_boundary(render_chat_template, no_gen);
+        check(r.generation_boundary == r.text.size(), "qwen add_generation_prompt=false boundary == text.size()");
+    }
 }
 
 void output_tests() {

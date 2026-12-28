@@ -49,7 +49,8 @@ public:
         if (room <= 1U) return {SamRoute::target, room};
         if (match.match_len < min_match_ || !match.count)
             return mode_ == SamMode::hybrid ? SamChoice{SamRoute::model, room} : SamChoice{};
-        if (backoff_ || ema_ < 0.35) return {};
+        if (backoff_ || ema_ < 0.35)
+            return mode_ == SamMode::hybrid ? SamChoice{SamRoute::model, room} : SamChoice{};
         const auto confidence = match.match_len >= 16U ? 16U : match.match_len >= 8U ? 8U : 4U;
         const auto recent = ema_ >= 0.85 ? 16U : ema_ >= 0.60 ? 8U : 4U;
         return {SamRoute::copy, std::min({room, confidence, recent, 1U + match.count})};

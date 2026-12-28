@@ -59,6 +59,12 @@ MtpDecodePolicy mtp_decode_policy(std::string_view declaration, std::string_view
             throw std::invalid_argument("MTP confidence cut is outside [0, 1]");
         policy.confidence_cut = static_cast<float>(cut);
     }
+    if (row.contains("depth1_confidence_cut")) {
+        const auto cut = field<double>(row, "depth1_confidence_cut");
+        if (!(cut >= 0.0 && cut <= 1.0))
+            throw std::invalid_argument("MTP depth-1 confidence cut is outside [0, 1]");
+        policy.depth1_confidence_cut = static_cast<float>(cut);
+    }
     return policy;
 }
 

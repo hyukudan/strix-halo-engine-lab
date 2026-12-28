@@ -207,7 +207,7 @@ public:
 
     // The route the next request with this prompt would take (no side effects).
     [[nodiscard]] RouteDecision route_for(std::span<const std::uint32_t> prompt, std::uint64_t cached_rows = 0) const {
-        std::lock_guard lock(mutex_);
+        std::lock_guard lock(state_mutex_);
         return route_locked(prompt, cached_rows);
     }
 
@@ -216,31 +216,52 @@ public:
         Outcome out;
         std::uint32_t token = 0;
         {
-            // The link is held for the paired phase only: the local route and every decode step leave it to keepalive.
-            std::unique_lock lock(mutex_);
+            std::lock_guard state_lock(state_mutex_);
             out.route = route_locked(prompt, cached_rows);
+            if (out.route.route == Route::local) ++counters_.local;
+        }
+        if (out.route.route == Route::paired) {
+            // Compute the prompt digest once outside any mutex; reuse it for the job frame and ack check.
+            const auto digest = prompt_hash(prompt);
+            // Only link_mutex_ is held across the paired wire phase (job -> prompt -> paired prefill -> done),
+            // leaving state_mutex_ unlocked so route_for(), counters() and lost() never block on prefill/I/O.
+            std::unique_lock link_lock(link_mutex_);
+            {
+                std::lock_guard state_lock(state_mutex_);
+                if (!lost_.empty() || closed_) {
+                    out.route.route = Route::local;
+                    out.route.paired_rows = 0;
+                    out.route.reason = closed_ ? "pair-closed" : "pair-link-lost";
+                    ++counters_.local;
+                }
+            }
             if (out.route.route == Route::paired) {
                 const auto sequence = ++sequence_;
                 try {
                     token = detail::abort_on_failure(link_, "disaggregate prefill failed on rank 0", [&] {
-                        detail::send_frame(link_, detail::make(FrameKind::job, sequence, prompt.size(), prompt_hash(prompt),
+                        detail::send_frame(link_, detail::make(FrameKind::job, sequence, prompt.size(), digest,
                                                                out.route.paired_rows));
                         link_.send(std::as_bytes(prompt));
                         const auto first = prefill_(prompt, out.route);
                         const auto done = detail::receive_frame(link_);
                         if (done.kind != static_cast<std::uint64_t>(FrameKind::done) || done.sequence != sequence ||
-                            done.prompt_hash != prompt_hash(prompt))
+                            done.prompt_hash != digest)
                             throw ProtocolError("disaggregate serve: peer acknowledged another job");
                         return first;
                     });
                 } catch (const std::exception& e) {
-                    lost_ = e.what();
+                    std::lock_guard state_lock(state_mutex_);
+                    if (lost_.empty()) lost_ = e.what();
+                    ++counters_.failed;
+                    throw;
+                } catch (...) {
+                    std::lock_guard state_lock(state_mutex_);
+                    if (lost_.empty()) lost_ = "disaggregate prefill failed on rank 0";
                     ++counters_.failed;
                     throw;
                 }
+                std::lock_guard state_lock(state_mutex_);
                 ++counters_.paired;
-            } else {
-                ++counters_.local;
             }
         }
         if (out.route.route == Route::local) token = prefill_(prompt, out.route);
@@ -255,35 +276,48 @@ public:
         return out;
     }
 
-    // Bounded transport idle timeouts: one idle frame on a healthy link. No-op after a failure. A failed idle frame
-    // takes the pair out of service and aborts the link, so the peer stops instead of waiting for the next job.
+    // Bounded transport idle timeouts: one idle frame on a healthy idle link. No-op while a paired job holds the link,
+    // or after a failure/shutdown. A failed idle frame takes the pair out of service and aborts the link, so the peer
+    // stops instead of waiting for the next job.
     void keepalive() {
-        std::lock_guard lock(mutex_);
-        if (!lost_.empty() || closed_) return;
+        std::unique_lock link_lock(link_mutex_, std::try_to_lock);
+        if (!link_lock.owns_lock()) return;
+        {
+            std::lock_guard state_lock(state_mutex_);
+            if (!lost_.empty() || closed_) return;
+        }
         try {
             detail::abort_on_failure(link_, "disaggregate keepalive failed on rank 0",
                 [&] { detail::send_frame(link_, detail::make(FrameKind::idle, sequence_)); });
         } catch (const std::exception& e) {
-            lost_ = e.what();
+            std::lock_guard state_lock(state_mutex_);
+            if (lost_.empty()) lost_ = e.what();
+            throw;
+        } catch (...) {
+            std::lock_guard state_lock(state_mutex_);
+            if (lost_.empty()) lost_ = "disaggregate keepalive failed on rank 0";
             throw;
         }
     }
 
     // Release the peer (it returns from Peer::serve). No-op after a failure or a second call.
     void shutdown() {
-        std::lock_guard lock(mutex_);
-        if (!lost_.empty() || closed_) return;
-        closed_ = true;
+        std::lock_guard link_lock(link_mutex_);
+        {
+            std::lock_guard state_lock(state_mutex_);
+            if (!lost_.empty() || closed_) return;
+            closed_ = true;
+        }
         detail::send_frame(link_, detail::make(FrameKind::shutdown, sequence_));
     }
 
     [[nodiscard]] Counters counters() const {
-        std::lock_guard lock(mutex_);
+        std::lock_guard lock(state_mutex_);
         return counters_;
     }
     // The failure that took the pair out of service ("" while it serves).
     [[nodiscard]] std::string lost() const {
-        std::lock_guard lock(mutex_);
+        std::lock_guard lock(state_mutex_);
         return lost_;
     }
 
@@ -303,7 +337,10 @@ private:
     PairRule rule_;
     Prefill prefill_;
     Decode decode_;
-    mutable std::mutex mutex_;
+    // Lock order when both are taken: link_mutex_ before state_mutex_.
+    // link_mutex_ serializes wire framing and sequence_; state_mutex_ guards lost_, closed_ and counters_.
+    mutable std::mutex link_mutex_;
+    mutable std::mutex state_mutex_;
     std::uint64_t sequence_ = 0;
     std::string lost_;
     bool closed_ = false;

@@ -5,6 +5,7 @@
 // bitwise (tests/hip_ds41_dspark_tests.hip).
 
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_batch_plan.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_context.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
 
@@ -66,6 +67,20 @@ struct DeviceDrafterOptions {
     const std::uint16_t* shared_token_embd = nullptr;  // borrowed FP16 [vocab][hidden] on device (skips upload)
     std::uint32_t expert_first = 0U;                   // first routed expert owned by this rank
     std::uint32_t expert_count = max_experts;              // routed experts owned by this rank (max_experts or max_experts/2)
+    // Two ranks (set_rank world 2): both ranks feed every context the same ids in the same order (set_vocabulary,
+    // add_vocabulary, draft anchors), as the EP2 cohort pair does. With an explicit STRIX_DS41_DSPARK_SHORTLIST=1 the
+    // split head then keeps the dynamic shortlist domain (ds41_dspark_shortlist.hpp split_admitted). A pair-level
+    // contract: both ranks pass the same value. set_rank(world 2) then exchanges both ranks' shortlist admission words
+    // once through `exchange` and throws on both ranks when they differ. Default false.
+    bool replicated_history = false;
+    // Immutable device Q8_0 rows from the same base checkpoint, owned by the target.
+    // When shared_output_count != 0 && shared_output_count < vocab (TP2 split head),
+    // shared_output covers rows [shared_output_first, shared_output_first + shared_output_count).
+    std::span<const std::uint8_t> shared_output{};
+    // Default for STRIX_DS41_DSPARK_BATCH_1PASS when unset in the environment.
+    bool default_batch_one_pass = false;
+    std::uint32_t shared_output_first = 0U;
+    std::uint32_t shared_output_count = 0U;
 };
 
 class DeviceDrafter {
@@ -115,9 +130,7 @@ public:
     static constexpr std::uint64_t chain_scratch_bytes = std::uint64_t{stages} * (window + block_size) * entry_bytes;
     void set_chain_capture(bool on);
     [[nodiscard]] Draft draft_next_block(std::uint32_t token, ChainContext context, DraftTimes* times = nullptr);
-    struct DraftRequest {
-        std::uint32_t sequence, token, depth;
-    };
+    using DraftRequest = batch::DraftRequest;
     // Independent context proposals in request order. Input staging and the
     // reply transfer are shared. Each request uses its own rings and vocabulary.
     // STRIX_DS41_DSPARK_BATCH_1PASS=1 (default 0, read at construction): two or more requests run as one batched
@@ -169,7 +182,9 @@ public:
     };
     [[nodiscard]] MarkovGateStats markov_gate_stats() const noexcept;
     // Shortlist head (strix/deepseek41/dspark/ds41_dspark_shortlist.hpp, read at construction):
-    // STRIX_DS41_DSPARK_SHORTLIST=1 turns a full-vocabulary set_vocabulary of a one-context, one-rank drafter into the
+    // STRIX_DS41_DSPARK_SHORTLIST=1 turns a full-vocabulary set_vocabulary of a one-rank drafter (or a two-rank one with
+    // Options::replicated_history and the switch set to 1 explicitly on both ranks, agreed at set_rank: each rank scores
+    // half of the shortlist domain and both compare a digest of each draft's domain, depth and decision first) into the
     // shared shortlist domain (strix/spec/dspark/shortlist_domain.hpp): static ids, the control range and gathered rows
     // of the prompt's and the committed stream's other ids (add_vocabulary feeds it: before the first draft as prompt
     // context, after it as committed ids), with the full head for the next draft after a miss. Default 0: the incumbent

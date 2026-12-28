@@ -84,9 +84,10 @@ struct Pair225 {
     }
     // Sixteen signed level bytes (4 packed words) for K-subtile K16 in 0..3 (ascending column order).
     template <class Ops, unsigned K16>
-    __device__ static __forceinline__ walk::K16Words fragment(const Words& w) {
+    __device__ static __forceinline__ walk::K16Words fragment(const Words& w, bool upper = false) {
         static_assert(K16 < 4U);
-        const unsigned word = K16 == 0U ? w.a.x : K16 == 1U ? w.a.y : K16 == 2U ? w.a.z : w.a.w;
+        const unsigned word = K16 < 2U ? (upper || K16 == 1U ? w.a.y : w.a.x)
+                                       : (upper || K16 == 3U ? w.a.w : w.a.z);
         return {{Ops::template levels<false>(strip_first(word, 0U)), Ops::template levels<true>(strip_second(word, 0U)),
                  Ops::template levels<false>(strip_first(word, 1U)), Ops::template levels<true>(strip_second(word, 1U))}};
     }

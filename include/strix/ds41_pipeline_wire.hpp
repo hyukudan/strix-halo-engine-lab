@@ -41,6 +41,11 @@ inline constexpr std::uint32_t kMagic = 0x50345344U;  // "DS4P"
 inline constexpr std::uint16_t kVersion = 1;
 inline constexpr std::size_t kHeaderBytes = 32;
 inline constexpr std::uint64_t kMaxMessageBytes = std::uint64_t{1} << 31U;  // state messages; steps are far smaller
+// Header::flags capability bit negotiated on MULTI_HELLO -> HELLO_ACK (strix/ds41-pipeline-multi-v1): when both FRONT
+// and TAIL advertise kFlagStreamBf16, STEP / SEQ_BOUNDARY payloads pack the residual stream as little-endian BF16
+// (2 bytes/element instead of 4, marked per-step with kStepStreamBf16 in StepMsg::flags). Opt-in via
+// STRIX_DS41_PIPE_STREAM_BF16=1 (default off: DS41 HC residuals are full FP32, so BF16 packing uses round-to-nearest-even).
+inline constexpr std::uint32_t kFlagStreamBf16 = 1U << 0U;
 
 class WireError : public std::runtime_error {
 public:
@@ -96,7 +101,9 @@ struct BoundaryGeometry {
     std::uint32_t layers = 0, hidden = 0, hc = 0, vocab = 0, topk = 0, candidate_block = 0;
     std::uint32_t kv_entry_bytes = 0, idx_entry_bytes = 0;  // one compressed position: FP4 KV + scales, FP4 index key + scales
     [[nodiscard]] std::uint32_t mix_floats() const noexcept { return 2U * hc + hc * hc; }
-    [[nodiscard]] std::uint64_t stream_bytes_per_row() const noexcept { return std::uint64_t{hc} * hidden * 4U; }
+    [[nodiscard]] std::uint64_t stream_bytes_per_row(bool bf16 = false) const noexcept {
+        return std::uint64_t{hc} * hidden * (bf16 ? 2U : 4U);
+    }
 };
 [[nodiscard]] BoundaryGeometry boundary_geometry(const deepseek41::Config& config);
 
@@ -118,7 +125,8 @@ struct StepBytes {
     [[nodiscard]] std::uint64_t total() const noexcept { return tokens + stream + mix + kv + topk_max + candidates + framing; }
     [[nodiscard]] std::uint64_t side() const noexcept { return mix + kv + topk_max + candidates; }
 };
-[[nodiscard]] StepBytes step_bytes(const BoundaryPlan& plan, const BoundaryGeometry& g, std::uint32_t position, std::uint32_t rows);
+[[nodiscard]] StepBytes step_bytes(const BoundaryPlan& plan, const BoundaryGeometry& g, std::uint32_t position, std::uint32_t rows,
+                                   bool stream_bf16 = false);
 
 struct Section {
     SectionKind kind = SectionKind::mix_ffn;
@@ -152,6 +160,18 @@ inline constexpr std::uint32_t kStepWantLogits = 1U;  // RESULT carries every lo
 // RESULT carries every row's full-logits FNV also for R > 1 (a TAIL with gathered logits gathers each row's vocabulary
 // slices after the step; a check, not the production path)
 inline constexpr std::uint32_t kStepWantRowFnv = 2U;
+// STEP payload stream is packed as little-endian BF16 (2 bytes/element, stream_floats * 2 bytes) instead of FP32.
+// Bit 4 stays clear of kStepWantLogits (1), kStepWantRowFnv (2), kStepVerify (4) and kStepFill (8).
+inline constexpr std::uint32_t kStepStreamBf16 = 1U << 4U;
+
+// Opt-in switch for kFlagStreamBf16 (STRIX_DS41_PIPE_STREAM_BF16=1, default off).
+[[nodiscard]] bool stream_bf16_enabled();
+// Pack FP32 stream values to little-endian BF16 (2 bytes/element). When `require_exact` is true, fails closed with
+// WireError on any non-BF16 FP32 word (strix::pair::bf16_wire::encode contract); otherwise rounds to nearest even
+// (weight::scalar_float::bf16_encode, bitwise identical when low 16 bits are zero).
+void pack_stream_bf16(std::span<const float> src, std::span<std::uint8_t> dst, bool require_exact = false);
+// Unpack little-endian BF16 stream bytes (2 bytes/element) back to FP32 (strix::pair::bf16_wire::decode).
+void unpack_stream_bf16(std::span<const std::uint8_t> src, std::span<float> dst);
 
 struct Hello {
     std::array<std::uint8_t, 32> token{};  // session secret (--stage-token-file)

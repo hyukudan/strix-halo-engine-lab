@@ -44,7 +44,7 @@ inline void* const MAP_FAILED = reinterpret_cast<void*>(static_cast<std::intptr_
 #endif
 
 namespace fake {
-enum class Mode { normal, sink, partial_sink, denied, fatal_pending, fatal_consumed, read_error };
+enum class Mode { normal, sink, partial_sink, denied, fatal_pending, fatal_consumed, read_error, eof_partial };
 struct SQ { std::atomic<unsigned> head{0}, tail{0}; unsigned mask = 7; unsigned array[8]{}; } sq;
 struct CQ { std::atomic<unsigned> head{0}, tail{0}; unsigned mask = 7; io_uring_cqe entries[8]{}; } cq;
 io_uring_sqe sqes[8]{};
@@ -52,16 +52,22 @@ std::vector<io_uring_sqe> deferred;
 std::thread producer;
 std::atomic<unsigned> active{0};
 unsigned allocations = 0, enters = 0, submitted = 0, closes = 0;
+std::vector<unsigned> enter_wants;
+std::vector<int> submitted_fds;
 bool unsafe_release = false, deny_setup = false;
 Mode mode = Mode::normal;
 
 void expect(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
+std::uint8_t pattern_byte(int fd, std::uint64_t off) {
+    return static_cast<std::uint8_t>((off + static_cast<std::uint64_t>(fd - 7) * 37ULL) % 251U);
+}
 void finish(const io_uring_sqe& e, bool error = false) {
     auto* data = reinterpret_cast<std::uint8_t*>(e.addr);
-    for (unsigned i = 0; i < e.len; ++i) data[i] = static_cast<std::uint8_t>((e.off + i) % 251U);
+    const unsigned valid_len = (mode == Mode::eof_partial && e.len > 123U) ? (e.len - 123U) : e.len;
+    for (unsigned i = 0; i < valid_len; ++i) data[i] = pattern_byte(e.fd, e.off + i);
     const auto tail = cq.tail.load();
     cq.entries[tail & cq.mask].user_data = e.user_data;
-    cq.entries[tail & cq.mask].res = error ? -EIO : static_cast<std::int32_t>(e.len);
+    cq.entries[tail & cq.mask].res = error ? -EIO : static_cast<std::int32_t>(valid_len);
     --active;
     cq.tail.store(tail + 1U, std::memory_order_release);
 }
@@ -70,6 +76,8 @@ void reset(Mode next) {
     expect(allocations == 0 && active == 0 && !unsafe_release, "prior ring did not release safely");
     sq.head = 0; sq.tail = 0; cq.head = 0; cq.tail = 0;
     enters = submitted = closes = 0;
+    enter_wants.clear();
+    submitted_fds.clear();
     deferred.clear(); mode = next; deny_setup = false;
 }
 long syscall(long, unsigned, io_uring_params* p) {
@@ -81,8 +89,9 @@ long syscall(long, unsigned, io_uring_params* p) {
     p->cq_off.ring_mask = offsetof(CQ, mask); p->cq_off.cqes = offsetof(CQ, entries);
     return 42;
 }
-long syscall(long, int, unsigned pending, unsigned, unsigned, std::nullptr_t, int) {
+long syscall(long, int, unsigned pending, unsigned want, unsigned, std::nullptr_t, int) {
     ++enters;
+    enter_wants.push_back(want);
     if (mode == Mode::denied) { errno = EPERM; return -1; }
     if (mode == Mode::fatal_pending && enters == 2U) {
         producer = std::thread([] { std::this_thread::sleep_for(std::chrono::milliseconds(5)); finish(deferred.front()); });
@@ -97,6 +106,7 @@ long syscall(long, int, unsigned pending, unsigned, unsigned, std::nullptr_t, in
         const auto e = sqes[sq.array[head & sq.mask]];
         sq.head.store(head + 1U, std::memory_order_release);
         ++active; ++submitted;
+        submitted_fds.push_back(e.fd);
         if (mode == Mode::fatal_pending || mode == Mode::fatal_consumed ||
             ((mode == Mode::sink || mode == Mode::read_error) && i != 0U && enters == 1U)) deferred.push_back(e);
         else finish(e, mode == Mode::read_error);
@@ -239,6 +249,81 @@ int main(int argc, char** argv) try {
     {
         auto ring = DirectRowFetcher::make(7, 3);
         for (unsigned n = 0; n < 4; ++n) ring->fetch(rows, check_row);
+    }
+    fake::reset(fake::Mode::normal);
+    {
+        // Multi-FD ring: 4 distinct FDs submitted in 1 io_uring_enter with min_complete == in_flight,
+        // same-FD 4K/8K coalescing, and zero cross-FD coalescing even at identical offsets.
+        auto ring = DirectRowFetcher::make(8);
+        expect(ring != nullptr && ring->capacity() == 8U, "multi-fd ring setup");
+        const std::array<RowFetch, 7> multi{{
+            {4096 + 10, 96, 10},
+            {4096 + 500, 96, 10},   // same FD & same 4K page as row 0 -> coalesced
+            {8192 + 20, 96, 10},    // same FD & adjacent 4K page -> coalesced into 8K read
+            {4096 + 10, 96, 11},    // identical offset on FD 11 -> must NOT coalesce with FD 10
+            {4096 + 10, 96, 12},    // FD 12
+            {4096 + 10, 96, 13},    // FD 13
+            {4096 + 10, 96, 13},    // duplicate on FD 13 -> coalesced
+        }};
+        std::array<bool, 7> seen{};
+        strix::core::RowFetchStats fs{};
+        ring->fetch(multi, [&](std::uint32_t i, const std::uint8_t* p) {
+            expect(i < multi.size() && !seen[i], "multi-fd delivery index");
+            seen[i] = true;
+            for (unsigned j = 0; j < multi[i].bytes; ++j)
+                expect(p[j] == fake::pattern_byte(multi[i].fd, multi[i].offset + j), "multi-fd payload");
+        }, &fs);
+        for (bool ok : seen) expect(ok, "every multi-fd row delivered");
+        expect(fs.reads == 4U && fs.shared == 3U && fs.rows == 7U, "multi-fd per-fd coalescing stats");
+        expect(fake::enters == 1U && fake::enter_wants.size() == 1U && fake::enter_wants[0] == 4U,
+               "single io_uring_enter with min_complete == in_flight");
+    }
+    fake::reset(fake::Mode::normal);
+    {
+        // Staged fetch: empty leading/middle stages, stage callbacks in order, and callback exception drains cleanly.
+        auto ring = DirectRowFetcher::make(7, 8);
+        const std::array<RowFetch, 4> staged_rows{{{0, 64}, {4096, 64}, {32768, 64}, {65536, 64}}};
+        const std::array<std::size_t, 4> ends{0, 2, 2, 4};
+        std::array<bool, 4> delivered{};
+        std::vector<std::size_t> stages;
+        ring->fetch_staged(staged_rows, ends,
+            [&](std::uint32_t i, const std::uint8_t* p) {
+                delivered[i] = true;
+                for (unsigned j = 0; j < staged_rows[i].bytes; ++j)
+                    expect(p[j] == fake::pattern_byte(7, staged_rows[i].offset + j), "staged payload");
+            },
+            [&](std::size_t s) {
+                const std::size_t lo = s ? ends[s - 1U] : 0U;
+                for (std::size_t i = lo; i < ends[s]; ++i) expect(delivered[i], "stage delivered before callback");
+                stages.push_back(s);
+            });
+        expect(stages == std::vector<std::size_t>({0, 1, 2, 3}), "staged callbacks order");
+        // Callback exception stops later stages, drains I/O, and leaves ring usable.
+        fake::mode = fake::Mode::sink;
+        stages.clear();
+        bool caught = false;
+        try {
+            ring->fetch_staged(staged_rows, ends, [](std::uint32_t, const std::uint8_t*) {},
+                [&](std::size_t s) {
+                    stages.push_back(s);
+                    if (s == 1U) throw 91;
+                });
+        } catch (int v) { caught = v == 91; }
+        expect(caught && stages == std::vector<std::size_t>({0, 1}) && fake::active == 0U, "staged callback throw drains");
+        fake::mode = fake::Mode::normal;
+        ring->fetch(std::span(rows).first(1), check_row);
+    }
+    fake::reset(fake::Mode::eof_partial);
+    {
+        // Partial EOF page (c.res >= min_bytes && c.res < g.length) succeeds without pread fallback failure.
+        auto ring = DirectRowFetcher::make(7, 4);
+        const std::array<RowFetch, 1> tail{{{100, 264}}};
+        bool ok = false;
+        ring->fetch(tail, [&](std::uint32_t, const std::uint8_t* p) {
+            ok = true;
+            for (unsigned j = 0; j < 264U; ++j) expect(p[j] == fake::pattern_byte(7, 100U + j), "eof partial payload");
+        });
+        expect(ok, "eof partial row delivered");
     }
     expect(fake::allocations == 0 && !fake::unsafe_release, "recycled ring ownership");
     std::puts("PASS read_error_reuse_setup_denial_and_depth3_recycling");

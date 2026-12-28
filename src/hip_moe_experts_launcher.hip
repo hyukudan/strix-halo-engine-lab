@@ -3974,17 +3974,18 @@ void known_moe_rows_enqueue(std::span<const ExecutionDispatchContext> rows,
     }
     const auto& first = *p.rows[0].quantized;
     if (first.a8_down_request) { window.down_type = first.a8_down_request->weight_type; window.down_weights = p.a8_down[0].weights; }
-    // Opt-in (STRIX_MOE_WINDOW_SINGLE_READ=1) for admitted 16/32-row float windows until it is qualified on this
-    // tree (device identity, then timing); off keeps the G2 grid.
+    // Opt-in (STRIX_MOE_WINDOW_SINGLE_READ=1) for admitted 8/16/32-row float windows until it is qualified on this
+    // tree (device identity, then timing); off keeps the G2 grid. Lockstep pairs keep their own local-batch path.
+    auto* pair = dist::lockstep::ExecutionScope::checked(stream);
     static const bool single_read = envcfg::flag("STRIX_MOE_WINDOW_SINGLE_READ", false);
-    window.single_read = single_read && moe::routed_window_single_read_supported(
-        count, !first.a8_down_request, moe_q4k_a8::wmma_window_enabled());
+    window.single_read = !pair && single_read && first.request.gate_type == 12U && first.request.up_type == 12U &&
+        moe::routed_window_single_read_supported(count, !first.a8_down_request, moe_q4k_a8::wmma_window_enabled());
     // Opt-in (STRIX_MOE_WINDOW_SINGLETON=1) until the device identity and timing receipt: single-read batches of one
     // assignment read their row directly (no staged copy, no barrier), same bits.
     static const bool singleton = envcfg::flag("STRIX_MOE_WINDOW_SINGLETON", false);
     window.singleton_direct = window.single_read && singleton;
     std::optional<quantized_pair::Visit> visit;
-    if (auto* pair = dist::lockstep::ExecutionScope::checked(stream)) {
+    if (pair) {
         if (count > 8U || first.a8_down_request || first.request.gate_type != 12U || first.request.up_type != 12U)
             throw std::invalid_argument("lockstep A8 union requires Q4_K gate/up and float Q5_1 down");
         visit.emplace(pair->routed, config, p.narrow(count), active, stream);
@@ -4913,6 +4914,13 @@ template <bool Wide, template <class> class Addr>
 void exact_rows_plan(std::uint32_t list_rows, Addr<const std::uint32_t> routes, Addr<const float> weights, std::uint32_t K,
     std::uint32_t E, std::uint32_t summary_rows, std::uint32_t active, std::uintptr_t arena,
     const q51_known_rows::ExactUnionLayout& layout, hipStream_t stream, const char* clear_what, const char* summary_what) {
+    // Packed lockstep rows use direct addresses even beyond eight rows.
+    // The last histogram bucket must include all larger expert populations.
+    if constexpr (!Wide) {
+        if (list_rows > 8U)
+            return exact_rows_plan<true>(list_rows, routes, weights, K, E, summary_rows, active, arena,
+                                         layout, stream, clear_what, summary_what);
+    }
     const auto at = [&](std::uint64_t offset) { return reinterpret_cast<std::uint32_t*>(arena + offset); };
     auto* status = at(layout.status);
     auto* counts = at(layout.counts);
@@ -5344,7 +5352,7 @@ void stored_rot_lut_window_rows(std::span<const ExecutionDispatchContext> rows, 
 
 void dist::lockstep::enqueue_packed_experts(const PackedExpertRows& rows) {
     if (!rows.width || rows.width % 256U || !rows.intermediate || rows.intermediate % 32U ||
-        !rows.rows || rows.rows > 8U || !rows.gate || !rows.up || !rows.down || !rows.input ||
+        !rows.rows || rows.rows > dist::coop::max_rows || !rows.gate || !rows.up || !rows.down || !rows.input ||
         !rows.routes || !rows.weights || !rows.output || !rows.slots || !rows.accumulation || !rows.plan ||
         (!hip_deferred_moe_status() && (!hip_graph_status() || !ExecutionScope::current())) ||
         (rows.upstream && !ExecutionScope::current()))

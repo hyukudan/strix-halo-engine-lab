@@ -40,7 +40,7 @@ __device__ __forceinline__ float round_bf16(float x) {
 
 template <Math M>
 struct StripedArithmetic {
-    static_assert(M == Math::gfx1151_v1);
+    static constexpr bool is_native = (M == Math::native);
 
     __device__ static __forceinline__ float sum_head(const float (&p)[4]) {
         const float local = __fadd_rn(__fadd_rn(p[0], p[2]), __fadd_rn(p[1], p[3]));
@@ -50,20 +50,38 @@ struct StripedArithmetic {
     __device__ static __forceinline__ float log_decay(float projected, float dt, float a, const am::Tables& t) {
         const float x = __fadd_rn(projected, dt);
         if (x > 20.0F) return __fmul_rn(a, x);
-        const float e = am::amd_expf(t, x);
-        return __fmul_rn(a, x < -20.0F ? e : ::strix::cuda::amdmath::amd_log1pf(t, e));
+        if constexpr (is_native) {
+            const float e = __expf(x);
+            return __fmul_rn(a, x < -20.0F ? e : log1pf(e));
+        } else {
+            const float e = am::amd_expf(t, x);
+            return __fmul_rn(a, x < -20.0F ? e : ::strix::cuda::amdmath::amd_log1pf(t, e));
+        }
     }
 
     __device__ static __forceinline__ float sigmoid(float x, const am::Tables& t) {
-        return __fdiv_rn(1.0F, sigmoid_denominator(x, t));
+        if constexpr (is_native) return __fdividef(1.0F, __fadd_rn(1.0F, __expf(-x)));
+        else return __fdiv_rn(1.0F, sigmoid_denominator(x, t));
+    }
+
+    __device__ static __forceinline__ float silu(float x, const am::Tables& t) {
+        if constexpr (is_native) return __fdividef(x, __fadd_rn(1.0F, __expf(-x)));
+        else return __fdiv_rn(x, sigmoid_denominator(x, t));
     }
 
     __device__ static __forceinline__ float sigmoid_denominator(float x, const am::Tables& t) {
-        return __fadd_rn(1.0F, am::amd_expf(t, -x));
+        if constexpr (is_native) return __fadd_rn(1.0F, __expf(-x));
+        else return __fadd_rn(1.0F, am::amd_expf(t, -x));
+    }
+
+    __device__ static __forceinline__ float rsqrt(float x, const am::Tables& t) {
+        if constexpr (is_native) return rsqrtf(x);
+        else return am::amd_rsqrtf(t, x);
     }
 };
 
-using DecodeArithmetic = StripedArithmetic<Math::gfx1151_v1>;
+using ExactArithmetic = StripedArithmetic<Math::gfx1151_v1>;
+using NativeArithmetic = StripedArithmetic<Math::native>;
 
 template <class Layout, class Arithmetic>
 __device__ __forceinline__ void project_gate(const DecodeWeights& w, const DecodeRow& row,
@@ -118,14 +136,13 @@ __device__ __forceinline__ void convolve_decode(const DecodeWeights& w, const De
             sum = __fmaf_rn(cuda_core::bf16_lo(samples[i]), w.conv[c * Layout::taps + i], sum);
             next[c * Layout::taps + i] = samples[i];
         }
-        const float den = Arithmetic::sigmoid_denominator(sum, t);
-        value[part] = round_bf16(__fdiv_rn(sum, den));
+        value[part] = round_bf16(Arithmetic::silu(sum, t));
         square[part] = __fmul_rn(value[part], value[part]);
     }
     if (blockIdx.x < 2U * Layout::key_heads) {
-        const float inverse = am::amd_rsqrtf(t, __fadd_rn(Arithmetic::sum_head(square), w.l2_eps));
+        const float inverse = Arithmetic::rsqrt(__fadd_rn(Arithmetic::sum_head(square), w.l2_eps), t);
         const float q_scale = blockIdx.x < Layout::key_heads
-            ? am::amd_rsqrtf(t, static_cast<float>(Layout::head_dim)) : 1.0F;
+            ? Arithmetic::rsqrt(static_cast<float>(Layout::head_dim), t) : 1.0F;
 #pragma unroll
         for (unsigned part = 0U; part < 4U; ++part)
             value[part] = __fmul_rn(__fmul_rn(value[part], inverse), q_scale);
@@ -151,22 +168,29 @@ struct LanesRow {
 
 constexpr unsigned kLanes = 4;
 
-template <class Layout, RecurrentStateType Type>
+template <class Layout, RecurrentStateType Type, bool NativeMath = false>
 __global__ __launch_bounds__(lanes::RecShape<kLanes, Layout::head_dim>::Threads) void decode_delta(
     LanesRow row, const void* matrix_in, void* matrix_out, am::Tables t) {
-    lanes::recurrence_body<kLanes, Type, false, true, Layout>(row, 1U, static_cast<const float*>(matrix_in),
+    lanes::recurrence_body<kLanes, Type, false, true, Layout, NativeMath>(row, 1U, static_cast<const float*>(matrix_in),
                                                      static_cast<float*>(matrix_out), nullptr, &t);
 }
 
-template <class Layout>
+template <class Layout, class Arithmetic>
 __device__ __forceinline__ void store_a8(float x, DecodeA8 a8, unsigned feature, unsigned lane) {
     const bool bad = __any_sync(lanes::kFull, !isfinite(x));
     float max = fabsf(x);
 #pragma unroll
     for (int d = 16; d > 0; d /= 2) max = fmaxf(max, __shfl_xor_sync(lanes::kFull, max, d));
     const bool tiny = max > 0.0F && max < 0x1p-119F;
-    const float delta = bad ? __uint_as_float(0x7fc00000U) : max == 0.0F || tiny ? 1.0F : __fdiv_rn(max, 127.0F);
-    const float r = bad || tiny ? 0.0F : rintf(__fdiv_rn(x, delta));
+    float delta, r;
+    if constexpr (Arithmetic::is_native) {
+        delta = bad ? __uint_as_float(0x7fc00000U) : max == 0.0F || tiny ? 1.0F : __fmul_rn(max, 1.0F / 127.0F);
+        const float inv_delta = (bad || max == 0.0F || tiny) ? 1.0F : __fdividef(1.0F, delta);
+        r = bad || tiny ? 0.0F : rintf(__fmul_rn(x, inv_delta));
+    } else {
+        delta = bad ? __uint_as_float(0x7fc00000U) : max == 0.0F || tiny ? 1.0F : __fdiv_rn(max, 127.0F);
+        r = bad || tiny ? 0.0F : rintf(__fdiv_rn(x, delta));
+    }
     a8.codes[feature] = static_cast<std::int8_t>(static_cast<int>(fminf(127.0F, fmaxf(-127.0F, r))));
     if (lane == 0U) a8.deltas[feature / 32U * Layout::a8_pitch] = delta;
 }
@@ -196,15 +220,17 @@ __global__ __launch_bounds__(256) void decode_norm(DecodeWeights w, Binding bind
         value[part] = row.out[base + part * 32U + lane];
         square[part] = __fmul_rn(value[part], value[part]);
     }
-    const float mean = __fdiv_rn(Arithmetic::sum_head(square), static_cast<float>(Layout::head_dim));
-    const float inverse = am::amd_rsqrtf(t, __fadd_rn(mean, w.rms_eps));
+    const float mean = Arithmetic::is_native
+        ? __fmul_rn(Arithmetic::sum_head(square), 1.0F / static_cast<float>(Layout::head_dim))
+        : __fdiv_rn(Arithmetic::sum_head(square), static_cast<float>(Layout::head_dim));
+    const float inverse = Arithmetic::rsqrt(__fadd_rn(mean, w.rms_eps), t);
 #pragma unroll
     for (unsigned part = 0U; part < 4U; ++part) {
         const unsigned c = part * 32U + lane, feature = base + c;
         const float gate = Arithmetic::sigmoid(row.z[feature], t);
         const float result = __fmul_rn(__fmul_rn(__fmul_rn(value[part], inverse), w.gain[c]), gate);
         row.out[feature] = result;
-        if constexpr (A8) store_a8<Layout>(result, a8, feature, lane);
+        if constexpr (A8) store_a8<Layout, Arithmetic>(result, a8, feature, lane);
     }
 }
 
@@ -214,7 +240,7 @@ __device__ __forceinline__ DecodeReplayImages replay_images(const Binding& step)
     else return {};
 }
 
-template <class Layout, unsigned R, class Binding>
+template <class Layout, unsigned R, class Arithmetic, class Binding>
 __device__ __forceinline__ void decode_step_front_body(DecodeWeights w, const Binding& step, am::Tables t) {
     constexpr bool replay = std::is_same_v<Binding, DecodeReplayStep>;
     const auto images = replay_images<Layout, R>(step);
@@ -227,7 +253,7 @@ __device__ __forceinline__ void decode_step_front_body(DecodeWeights w, const Bi
             else return decode_source(step, r).history != nullptr;
         }();
         if (valid)
-            project_gate<Layout, DecodeArithmetic>(w, decode_row(step, r), t, gate_block % Layout::gate_blocks);
+            project_gate<Layout, Arithmetic>(w, decode_row(step, r), t, gate_block % Layout::gate_blocks);
         return;
     }
 
@@ -248,21 +274,21 @@ __device__ __forceinline__ void decode_step_front_body(DecodeWeights w, const Bi
                 ? reinterpret_cast<const std::uint16_t*>(src.history->base)
                 : step.pending_history + src.parent * Layout::history_elements;
         }
-        convolve_decode<Layout, DecodeArithmetic>(w, decode_row(step, r), history, next, t);
+        convolve_decode<Layout, Arithmetic>(w, decode_row(step, r), history, next, t);
     }
 }
 
-template <class Layout, unsigned R>
+template <class Layout, unsigned R, class Arithmetic>
 __global__ __launch_bounds__(256) void decode_step_front(DecodeWeights w, DecodeStep step, am::Tables t) {
-    decode_step_front_body<Layout, R>(w, step, t);
+    decode_step_front_body<Layout, R, Arithmetic>(w, step, t);
 }
 
-template <class Layout, unsigned R>
+template <class Layout, unsigned R, class Arithmetic>
 __global__ __launch_bounds__(256) void decode_step_front(DecodeWeights w, DecodeReplayStep step, am::Tables t) {
-    decode_step_front_body<Layout, R>(w, step, t);
+    decode_step_front_body<Layout, R, Arithmetic>(w, step, t);
 }
 
-template <class Layout, unsigned R, RecurrentStateType Type, class Binding>
+template <class Layout, unsigned R, RecurrentStateType Type, bool NativeMath, class Binding>
 __device__ __forceinline__ void decode_step_delta_body(const Binding& step, am::Tables t) {
     constexpr bool replay = std::is_same_v<Binding, DecodeReplayStep>;
     const auto images = replay_images<Layout, R>(step);
@@ -286,41 +312,42 @@ __device__ __forceinline__ void decode_step_delta_body(const Binding& step, am::
         const LanesRow prepared{row.prepared, row.beta, row.log_decay, row.out, Layout::channels};
         // The shared body dots in FP32, then stores through the typed codec.
         // Each block reads back only the same cells it owned for the parent.
-        lanes::recurrence_body<kLanes, Type, false, true, Layout>(
+        lanes::recurrence_body<kLanes, Type, false, true, Layout, NativeMath>(
             prepared, 1U, matrix, next, nullptr, &t);
         __syncthreads();
     }
 }
 
-template <class Layout, unsigned R, RecurrentStateType Type>
+template <class Layout, unsigned R, RecurrentStateType Type, bool NativeMath = false>
 __global__ __launch_bounds__(lanes::RecShape<kLanes, Layout::head_dim>::Threads) void decode_step_delta(DecodeStep step, am::Tables t) {
-    decode_step_delta_body<Layout, R, Type>(step, t);
+    decode_step_delta_body<Layout, R, Type, NativeMath>(step, t);
 }
 
-template <class Layout, unsigned R, RecurrentStateType Type>
+template <class Layout, unsigned R, RecurrentStateType Type, bool NativeMath = false>
 __global__ __launch_bounds__(lanes::RecShape<kLanes, Layout::head_dim>::Threads) void decode_step_delta(DecodeReplayStep step, am::Tables t) {
-    decode_step_delta_body<Layout, R, Type>(step, t);
+    decode_step_delta_body<Layout, R, Type, NativeMath>(step, t);
 }
 
-template <class Layout>
-cudaError_t enqueue_single(const DecodeWeights& w, DecodeRow row, DecodeState state,
-                           const am::Tables& t, DecodeA8 a8, cudaStream_t stream) {
+template <class Layout, class Arithmetic>
+cudaError_t enqueue_single_with(const DecodeWeights& w, DecodeRow row, DecodeState state,
+                                const am::Tables& t, DecodeA8 a8, cudaStream_t stream) {
+    constexpr bool native = Arithmetic::is_native;
     if (!w.beta || !w.alpha || !w.dt || !w.a || !w.conv || !w.gain || !row.input || !row.qkv || !row.z ||
         !row.prepared || !row.beta || !row.log_decay || !row.out || !state.history || !state.matrix_in ||
         !state.matrix_out || reinterpret_cast<std::uintptr_t>(row.prepared) % 16U ||
-        !t.exp_bits || !t.rsq_bits || !t.rcp_bits || (bool(a8.codes) != bool(a8.deltas)))
+        (!native && (!t.exp_bits || !t.rsq_bits || !t.rcp_bits)) || (bool(a8.codes) != bool(a8.deltas)))
         return cudaErrorInvalidValue;
     if (state.type != RecurrentStateType::f32 && state.type != RecurrentStateType::f16 &&
         state.type != RecurrentStateType::bf16)
         return cudaErrorInvalidValue;
 
-    decode_front<Layout, DecodeArithmetic><<<2U * Layout::key_heads + 3U * Layout::value_heads, 256, 0, stream>>>(
+    decode_front<Layout, Arithmetic><<<2U * Layout::key_heads + 3U * Layout::value_heads, 256, 0, stream>>>(
         w, row, state.history, t);
     if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
 
     const LanesRow prepared{row.prepared, row.beta, row.log_decay, row.out, Layout::channels};
     const auto launch = [&]<RecurrentStateType Type>() {
-        decode_delta<Layout, Type><<<Layout::value_heads * (Layout::head_dim / 32U), lanes::RecShape<kLanes, Layout::head_dim>::Threads, 0, stream>>>(
+        decode_delta<Layout, Type, native><<<Layout::value_heads * (Layout::head_dim / 32U), lanes::RecShape<kLanes, Layout::head_dim>::Threads, 0, stream>>>(
             prepared, state.matrix_in, state.matrix_out, t);
     };
     switch (state.type) {
@@ -330,23 +357,31 @@ cudaError_t enqueue_single(const DecodeWeights& w, DecodeRow row, DecodeState st
     }
     if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
 
-    if (a8.codes) decode_norm<Layout, DecodeArithmetic, true><<<Layout::value_heads / 8U, 256, 0, stream>>>(w, row, t, a8);
-    else decode_norm<Layout, DecodeArithmetic, false><<<Layout::value_heads / 8U, 256, 0, stream>>>(w, row, t, a8);
+    if (a8.codes) decode_norm<Layout, Arithmetic, true><<<Layout::value_heads / 8U, 256, 0, stream>>>(w, row, t, a8);
+    else decode_norm<Layout, Arithmetic, false><<<Layout::value_heads / 8U, 256, 0, stream>>>(w, row, t, a8);
     return cudaGetLastError();
 }
 
-template <class Layout, class Binding>
-cudaError_t enqueue_step(unsigned width, const DecodeWeights& w, const Binding& step,
-                         const am::Tables& t, cudaStream_t stream) {
+template <class Layout>
+cudaError_t enqueue_single(const DecodeWeights& w, DecodeRow row, DecodeState state,
+                           const am::Tables& t, DecodeA8 a8, cudaStream_t stream, Math math) {
+    if (math == Math::native) return enqueue_single_with<Layout, NativeArithmetic>(w, row, state, t, a8, stream);
+    return enqueue_single_with<Layout, ExactArithmetic>(w, row, state, t, a8, stream);
+}
+
+template <class Layout, class Arithmetic, class Binding>
+cudaError_t enqueue_step_with(unsigned width, const DecodeWeights& w, const Binding& step,
+                              const am::Tables& t, cudaStream_t stream) {
+    constexpr bool native = Arithmetic::is_native;
     if (!w.beta || !w.alpha || !w.dt || !w.a || !w.conv || !w.gain ||
-        !t.exp_bits || !t.rsq_bits || !t.rcp_bits)
+        (!native && (!t.exp_bits || !t.rsq_bits || !t.rcp_bits)))
         return cudaErrorInvalidValue;
     return ::strix::cuda::core::dispatch_step_rows(width, [&]<unsigned R>() {
-        decode_step_front<Layout, R><<<Layout::conv_blocks + R * Layout::gate_blocks, 256, 0, stream>>>(w, step, t);
+        decode_step_front<Layout, R, Arithmetic><<<Layout::conv_blocks + R * Layout::gate_blocks, 256, 0, stream>>>(w, step, t);
         if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
 
         const auto launch = [&]<RecurrentStateType Type>() {
-            decode_step_delta<Layout, R, Type><<<Layout::delta_blocks, lanes::RecShape<kLanes, Layout::head_dim>::Threads, 0, stream>>>(step, t);
+            decode_step_delta<Layout, R, Type, native><<<Layout::delta_blocks, lanes::RecShape<kLanes, Layout::head_dim>::Threads, 0, stream>>>(step, t);
         };
         switch (step.type) {
         case RecurrentStateType::f32: launch.template operator()<RecurrentStateType::f32>(); break;
@@ -356,10 +391,17 @@ cudaError_t enqueue_step(unsigned width, const DecodeWeights& w, const Binding& 
         if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
 
         const dim3 grid(Layout::value_heads / 8U, R);
-        if (step.a8.codes) decode_norm<Layout, DecodeArithmetic, true><<<grid, 256, 0, stream>>>(w, step, t, step.a8);
-        else decode_norm<Layout, DecodeArithmetic, false><<<grid, 256, 0, stream>>>(w, step, t, step.a8);
+        if (step.a8.codes) decode_norm<Layout, Arithmetic, true><<<grid, 256, 0, stream>>>(w, step, t, step.a8);
+        else decode_norm<Layout, Arithmetic, false><<<grid, 256, 0, stream>>>(w, step, t, step.a8);
         return cudaGetLastError();
     });
+}
+
+template <class Layout, class Binding>
+cudaError_t enqueue_step(unsigned width, const DecodeWeights& w, const Binding& step,
+                         const am::Tables& t, cudaStream_t stream, Math math) {
+    if (math == Math::native) return enqueue_step_with<Layout, NativeArithmetic>(width, w, step, t, stream);
+    return enqueue_step_with<Layout, ExactArithmetic>(width, w, step, t, stream);
 }
 
 // One TU serves every described GDN geometry (it is also compiled into strix_cuda_core, so it must not depend on the
@@ -380,22 +422,22 @@ template <unsigned I = 0U, class F> cudaError_t with_layout(GdnDecodeShape s, F&
 }  // namespace
 
 cudaError_t enqueue_decode(GdnDecodeShape shape, const DecodeWeights& w, DecodeRow row, DecodeState state,
-                           const am::Tables& t, DecodeA8 a8, cudaStream_t stream) {
+                           const am::Tables& t, DecodeA8 a8, cudaStream_t stream, Math math) {
     return with_layout(shape, [&](auto layout) {
-        return enqueue_single<decltype(layout)>(w, row, state, t, a8, stream);
+        return enqueue_single<decltype(layout)>(w, row, state, t, a8, stream, math);
     });
 }
 
 cudaError_t enqueue_decode_step(GdnDecodeShape shape, unsigned width, const DecodeWeights& w, const DecodeStep& step,
-                                const am::Tables& t, cudaStream_t stream) {
+                                const am::Tables& t, cudaStream_t stream, Math math) {
     if (!valid_decode_step(shape, width, step)) return cudaErrorInvalidValue;
-    return with_layout(shape, [&](auto layout) { return enqueue_step<decltype(layout)>(width, w, step, t, stream); });
+    return with_layout(shape, [&](auto layout) { return enqueue_step<decltype(layout)>(width, w, step, t, stream, math); });
 }
 
 cudaError_t enqueue_decode_replay_step(GdnDecodeShape shape, unsigned width, const DecodeWeights& w, const DecodeReplayStep& step,
-                                       const am::Tables& t, cudaStream_t stream) {
+                                       const am::Tables& t, cudaStream_t stream, Math math) {
     if (!valid_decode_replay_step(shape, width, step)) return cudaErrorInvalidValue;
-    return with_layout(shape, [&](auto layout) { return enqueue_step<decltype(layout)>(width, w, step, t, stream); });
+    return with_layout(shape, [&](auto layout) { return enqueue_step<decltype(layout)>(width, w, step, t, stream, math); });
 }
 
 }  // namespace strix::cuda::recur

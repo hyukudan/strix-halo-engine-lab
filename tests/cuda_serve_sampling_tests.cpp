@@ -70,6 +70,34 @@ void test_sampled() {
     expect(differ, "distinct seeds produce distinct streams");
 }
 
+void test_replica_penalties() {
+    namespace replica = strix::ds41::replica_serve;
+    for (auto args : std::vector<std::vector<std::string>>{
+             {"--presence-penalty", "0.5"}, {"--temperature=0", "--frequency-penalty=0"},
+             {"--temperature=1", "--frequency-penalty=nan"}, {"--temperature=1", "--repetition-penalty=0"}}) {
+        try {
+            (void)replica::take_sampling_args(args);
+            expect(false, "greedy or invalid penalties rejected");
+        } catch (const replica::SamplingReject&) {}
+    }
+    std::vector<std::string> args{"--temperature=1", "--top-k=1", "--presence-penalty", "1",
+                                  "--frequency-penalty=0.5", "--repetition-penalty", "2"};
+    auto request = replica::take_sampling_args(args);
+    expect(request && args.empty(), "penalty flags belong to the spool request");
+    if (!request) return;
+    const auto receipt = replica::sampling_receipt_fields(request->policy(), request->penalties);
+    expect(receipt.find(R"("presence_penalty":1,"frequency_penalty":0.5,"repetition_penalty":2)") !=
+               std::string::npos, "penalty receipt");
+    constexpr std::array<unsigned, 2> prompt{0, 0};
+    constexpr std::array<float, 6> rows{100, 0, 0, 6, 5, 2};
+    for (unsigned chat = 0; chat < 2; ++chat) {
+        request->begin_chat(prompt);
+        expect(replica::sample_final_row(*request, rows, 2, 2) == 1, "prompt repetition applies once");
+        expect(replica::sample_final_row(*request, rows, 2, 3) == 0, "presence and frequency use reply counts");
+        expect(replica::sample_final_row(*request, rows, 2, 4) == 2, "prompt and reply penalties compose");
+    }
+}
+
 void test_replica_sampling() {
     namespace replica = strix::ds41::replica_serve;
     const std::vector<std::string> plain{"--phases", "chats0", "--chat-steps", "1"};
@@ -143,5 +171,6 @@ int main() {
     test_greedy();
     test_sampled();
     test_replica_sampling();
+    test_replica_penalties();
     return failures == 0 ? 0 : 1;
 }

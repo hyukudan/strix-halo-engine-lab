@@ -385,6 +385,20 @@ void wide_decode_table() {
     CHECK(policy.decode_width(50U, 63U) == 50U);
     CHECK(policy.decode_width(70U, 96U) == 72U);  // class 96: padded to the step
     CHECK(policy.limit_padding(33U, 0U) == 0U);
+    // Power-of-two buckets in automatic mode must still respect limit_padding() above kStepMaskRows.
+    policy.power_of_two_widths = true;
+    CHECK(policy.decode_width(5U, 64U) == 8U);
+    CHECK(policy.decode_width(17U, 64U) == 32U);
+    CHECK(policy.decode_width(33U, 64U) == 40U);
+    CHECK(policy.decode_width(47U, 64U) == 48U);
+    CHECK(policy.decode_width(64U, 64U) == 64U);
+    CHECK(policy.decode_width(65U, 512U) == 72U);
+    CHECK(policy.decode_width(33U, 63U) == 33U);
+    policy.widths = ex::CohortWidthMode::classes;
+    CHECK(policy.decode_width(33U, 64U) == 64U);
+    CHECK(policy.decode_width(65U, 512U) == 128U);
+    policy.power_of_two_widths = false;
+    policy.widths = ex::CohortWidthMode::automatic;
     policy.enabled = false;
     CHECK(policy.decode_width(64U, 512U) == 0U);
 

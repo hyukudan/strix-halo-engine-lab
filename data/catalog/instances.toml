@@ -1,5 +1,5 @@
 schema = "strix-kernel-instances-v1"
-fragments = ["data/catalog/mix.toml", "src/cuda/core/select_catalog.toml", "data/catalog/cuda_decode.toml", "data/catalog/hip_decode.toml"]
+fragments = ["data/catalog/mix.toml", "src/cuda/core/select_catalog.toml", "data/catalog/cuda_decode.toml", "data/catalog/hip_decode.toml", "data/catalog/tall.toml"]
 
 # Each record expands to a key per weight ID and supported rows class
 # (1, 2–8, 9–32, >32). max_rows caps a partial class. Dimensions and chain

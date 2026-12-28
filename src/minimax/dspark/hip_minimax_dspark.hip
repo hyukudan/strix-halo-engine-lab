@@ -1206,10 +1206,13 @@ void DeviceDrafter::apply_packed_transition_bias(std::uint32_t depth, std::uint3
         if ((active & (1U << i)) != 0U) out[i] = reply[i];
 }
 
-void DeviceDrafter::confidence(const std::array<std::uint32_t, block>& prev, float* out, hipStream_t st) {
+void DeviceDrafter::confidence(const std::array<std::uint32_t, block>& prev, float* out, hipStream_t st,
+                               std::size_t block_index) {
+    const std::size_t max_blocks = opt_.packed_blocks ? kBatchBlocks : 1U;
+    if (block_index >= max_blocks) throw std::invalid_argument("dspark: invalid confidence block index");
     hip_ok(hipMemcpyAsync(prev_dev_, prev.data(), block * 4, hipMemcpyHostToDevice, st), "prev");
-    hipLaunchKernelGGL(confidence_kernel, dim3(1), dim3(32 * block), 0, st, y_, dev_.markov_w1, prev_dev_, dev_.confidence_w,
-                       dev_.confidence_b, out);
+    hipLaunchKernelGGL(confidence_kernel, dim3(1), dim3(32 * block), 0, st, y_ + block_index * block * hidden,
+                       dev_.markov_w1, prev_dev_, dev_.confidence_w, dev_.confidence_b, out);
     hip_ok(hipGetLastError(), "confidence");
     hip_ok(hipStreamSynchronize(st), "confidence sync");
 }
@@ -1221,8 +1224,9 @@ Candidate DeviceDrafter::apply_transition_bias_host(std::uint32_t prev, const fl
     return c;
 }
 
-std::array<float, block> DeviceDrafter::confidence_host(const std::array<std::uint32_t, block>& prev, hipStream_t st) {
-    confidence(prev, conf_, st);
+std::array<float, block> DeviceDrafter::confidence_host(const std::array<std::uint32_t, block>& prev, hipStream_t st,
+                                                        std::size_t block_index) {
+    confidence(prev, conf_, st, block_index);
     std::array<float, block> c{};
     hip_ok(hipMemcpy(c.data(), conf_, block * 4, hipMemcpyDeviceToHost), "confidence");
     return c;

@@ -131,11 +131,11 @@ class PendingEnv {
 public:
     template<class ApplyPending>
     explicit PendingEnv(ApplyPending&& apply_pending) {
-        apply_pending([this](const char* name, const char* value) { if (std::getenv(name) == nullptr) pending_[name] = value; });
+        apply_pending([this](const char* name, const char* value) { if (strix::envcfg::lookup_unrecorded(name) == nullptr) pending_[name] = value; });
     }
     const char* operator()(const char* name) const {
         const auto it = pending_.find(name);
-        return it != pending_.end() ? it->second.c_str() : static_cast<const char*>(std::getenv(name));
+        return it != pending_.end() ? it->second.c_str() : strix::envcfg::lookup_unrecorded(name);
     }
 
 private:

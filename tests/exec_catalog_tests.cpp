@@ -131,6 +131,20 @@ void check_named_keys() {
                 found.front()->launcher->symbol == "strix::moe_core::microscaled_r1::launch_down_combine_tail" &&
                 found.front()->launcher->mode == "r1.k8.conv4_residual", "CUDA fused down-combine tail launcher");
     }
+    const KernelKey tall_bf16{graph::Op::linear, "tall", weight::kBf16WeightStorage, bf16_mma, tall};
+    const auto tall_bf16_hit = cuda.find(tall_bf16, sm120);
+    require(tall_bf16_hit.size() == 1 &&
+            tall_bf16_hit.front()->launcher->symbol == "strix::cuda_core::dense_big_gemm" &&
+            tall_bf16_hit.front()->launcher->mode == "bf16.terms3" &&
+            cuda.find(tall_bf16, device::Capabilities{8, 9}).size() == 1,
+            "CUDA tall BF16 launcher on SM120 and SM89");
+    const KernelKey tall_fp4{graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1}, fp4_mma, tall};
+    const auto tall_fp4_hit = cuda.find(tall_fp4, sm120);
+    require(tall_fp4_hit.size() == 1 &&
+            tall_fp4_hit.front()->launcher->symbol == "strix::cuda::core::nvfp4::tile::gemm_enqueue" &&
+            cuda.find(tall_fp4, device::Capabilities{12, 1}).size() == 1 &&
+            cuda.find(tall_fp4, device::Capabilities{8, 9}).empty(),
+            "CUDA tall NVFP4 FP4 MMA launcher requires SM120/SM121");
 
     LaunchSite compute_site{};
     compute_site.macs = 1000000;
@@ -145,6 +159,13 @@ void check_named_keys() {
     const auto gemv = hip.find(bf16, hip_arch);
     require(gemv.size() == 1 && gemv.front()->launcher->symbol == "strix::core::dense_linear::enqueue_bf16_tight_rows",
             "HIP direct BF16 GEMV launcher");
+    const KernelKey hip_int4_gu{graph::Op::linear, "q4k_a8.gate_up", {"strix.int4_g128", 1}, f32_fma, r1};
+    const KernelKey hip_int4_dn{graph::Op::linear, "q4k_a8.down", {"strix.int4_g128", 1}, f32_fma, r1};
+    require(hip.find(hip_int4_gu, hip_arch).size() == 1 &&
+            hip.find(hip_int4_gu, hip_arch).front()->launcher->symbol == "strix::moe_q4k_a8::enqueue_probe" &&
+            hip.find(hip_int4_dn, hip_arch).size() == 1 &&
+            hip.find(hip_int4_dn, hip_arch).front()->launcher->symbol == "strix::moe_q4k_a8::enqueue_down_rawdots",
+            "HIP int4_g128 routed MoE decode launchers");
     BindingFixture fixture{gemv.front()->launcher, 0};
     EntryBinder arena{resolve, &fixture};
     LaunchSite site{};
@@ -239,7 +260,7 @@ void check_target_images() {
                     "SM89 cannot use PDL or native block scaling");
         }
     }
-    require(portable == 148 && dependent == 8 && native == 6, "CUDA launcher feature census");
+    require(portable == 156 && dependent == 8 && native == 18, "CUDA launcher feature census");
 
     const auto& hip = Catalog::builtin(Backend::hip);
     Capabilities wave{};
@@ -269,6 +290,61 @@ void check_target_images() {
     require(device::arch_mask("gfx1150") == ArchMask::gfx1150 && device::arch_mask("gfx1152") == ArchMask::gfx1152 &&
             device::arch_mask("gfx1153") == ArchMask::gfx1153 && device::arch_mask("gfx1159") == ArchMask::none,
             "known and unknown RDNA targets");
+    require(device::arch_mask("gfx1200") == ArchMask::gfx1200 && device::arch_mask("gfx1201") == ArchMask::gfx1201 &&
+            device::arch_mask("gfx1200:xnack-") == ArchMask::gfx1200 &&
+            device::arch_mask("gfx942") == ArchMask::gfx942 && device::arch_mask("gfx950") == ArchMask::gfx950 &&
+            device::arch_mask("gfx950:sramecc+") == ArchMask::gfx950 &&
+            device::arch_mask("sm_100") == ArchMask::sm100 && device::arch_mask("sm_100a") == ArchMask::sm100 &&
+            device::arch_mask("sm_103") == ArchMask::sm103 && device::arch_mask("sm_103a") == ArchMask::sm103 &&
+            device::arch_mask("sm_130") == ArchMask::sm130 && device::arch_mask("sm_130a") == ArchMask::sm130,
+            "future HIP and CUDA target names");
+
+    // Future architectures match entries registered for their ArchMask (without borrowing gfx1151/sm120 entries).
+    Catalog future;
+    auto entry_gfx1200 = first;
+    entry_gfx1200.arch = ArchMask::gfx1200;
+    entry_gfx1200.identity = "hip-gfx1200-future-v1";
+    auto entry_gfx950 = first;
+    entry_gfx950.arch = ArchMask::gfx950;
+    entry_gfx950.identity = "hip-gfx950-future-v1";
+    auto entry_sm100 = entries.front();
+    entry_sm100.arch = ArchMask::sm100;
+    entry_sm100.identity = "cuda-sm100-future-v1";
+    auto entry_sm103 = entries.front();
+    entry_sm103.arch = ArchMask::sm103;
+    entry_sm103.identity = "cuda-sm103-future-v1";
+    auto entry_sm130 = entries.front();
+    entry_sm130.arch = ArchMask::sm130;
+    entry_sm130.identity = "cuda-sm130-future-v1";
+    const std::array future_hip{entry_gfx1200, entry_gfx950};
+    const std::array future_cuda{entry_sm100, entry_sm103, entry_sm130};
+    future.add(future_hip);
+    future.add(future_cuda);
+
+    Capabilities rdna4{};
+    rdna4.hip_arch = "gfx1200";
+    rdna4.wave_size = 32;
+    require(future.find(first.key, rdna4).size() == 1 && future.find(first.key, rdna4).front()->arch == ArchMask::gfx1200,
+            "gfx1200 capability lookup");
+    require(hip.find(first.key, rdna4).empty(), "gfx1200 must not borrow gfx1151 builtin entry");
+    rdna4.wave_size = 64;
+    require(future.find(first.key, rdna4).empty(), "gfx1200 requires wave32");
+
+    Capabilities cdna4{};
+    cdna4.hip_arch = "gfx950:sramecc+";
+    cdna4.wave_size = 64;
+    require(future.find(first.key, cdna4).size() == 1 && future.find(first.key, cdna4).front()->arch == ArchMask::gfx950,
+            "gfx950 capability lookup");
+    cdna4.wave_size = 32;
+    require(future.find(first.key, cdna4).empty(), "gfx950 requires wave64");
+
+    require(future.find(entries.front().key, Capabilities{10, 0}).size() == 1 &&
+            future.find(entries.front().key, Capabilities{10, 0}).front()->arch == ArchMask::sm100 &&
+            future.find(entries.front().key, Capabilities{10, 3}).size() == 1 &&
+            future.find(entries.front().key, Capabilities{10, 3}).front()->arch == ArchMask::sm103 &&
+            future.find(entries.front().key, Capabilities{13, 0}).size() == 1 &&
+            future.find(entries.front().key, Capabilities{13, 0}).front()->arch == ArchMask::sm130,
+            "sm_100/sm_103/sm_130 capability lookup");
 }
 
 void check_launchsite_cost_scratch() {
@@ -396,12 +472,114 @@ void check_add() {
     }
 }
 
+void check_calibrated_cost_and_profiles() {
+    using enum OperandClass;
+    using device::ArchMask;
+
+    // 1. operand_peak_tops covers a4_imma (2x int8 on RDNA 3.5 when fp4 == 0, fp4 on Blackwell),
+    //    f16_hilo (fp16), and i8_dp4a (4x fp32 when enabled, 0 when disabled).
+    const auto halo = default_arch_profile(ArchMask::gfx1151);
+    require(halo.arch == "gfx1151" && halo.memory_gbytes_ps == 243.0 && halo.unified && !halo.unmeasured &&
+                halo.units == 40U && halo.peaks.fp32 == 29.7 && halo.peaks.int8 == 59.4 &&
+                halo.peaks.int4 == 118.8,
+            "gfx1151 default arch profile mismatch");
+    require(operand_peak_tops(a8_imma, halo.peaks) == 59.4, "gfx1151 a8_imma peak mismatch");
+    require(std::abs(operand_peak_tops(a4_imma, halo.peaks) - 118.8) < 1e-9,
+            "gfx1151 a4_imma must reflect 2x int8 (118.8 TOPS) IU4 WMMA ceiling");
+    require(operand_peak_tops(f16_hilo, halo.peaks) == 59.4, "f16_hilo must use fp16 peak");
+    require(operand_peak_tops(i8_dp4a, halo.peaks, false) == 0.0 &&
+                std::abs(operand_peak_tops(i8_dp4a, halo.peaks, true) - 4.0 * 29.7) < 1e-9,
+            "i8_dp4a peak must honor dp4a_from_fp32");
+
+    const auto bw = default_arch_profile(ArchMask::sm120);
+    require(bw.arch == "sm_120" && !bw.unmeasured && bw.memory_gbytes_ps == 1792.0 && bw.peaks.fp4 == 2000.0 &&
+                operand_peak_tops(a4_imma, bw.peaks) == 2000.0 &&
+                operand_peak_tops(fp4_mma, bw.peaks) == 2000.0,
+            "sm120 default arch profile and fp4/a4 peak mismatch");
+    require(default_arch_profile(ArchMask::gfx1201).memory_gbytes_ps == 640.0 &&
+                default_arch_profile(ArchMask::gfx1201).unmeasured &&
+                default_arch_profile(ArchMask::sm89).memory_gbytes_ps == 1008.0 &&
+                default_arch_profile(ArchMask::sm89).unmeasured &&
+                default_arch_profile(ArchMask::sm121).unified &&
+                default_arch_profile(ArchMask::sm121).unmeasured,
+            "sibling default arch profiles mismatch");
+
+    // 1b. CDNA3 (gfx942) vs CDNA4 (gfx950) must be separated honestly and labeled unmeasured.
+    const auto cdna3 = default_arch_profile(ArchMask::gfx942);
+    const auto cdna4 = default_arch_profile(ArchMask::gfx950);
+    require(cdna3.arch == "gfx942" && cdna3.unmeasured && !cdna3.note.empty() && cdna3.units == 304U &&
+                cdna3.memory_gbytes_ps == 5300.0 && cdna3.peaks.fp4 == 0.0 && cdna3.peaks.fp8 == 2614.0 &&
+                operand_peak_tops(fp4_mma, cdna3.peaks) == 0.0,
+            "gfx942 default profile must reflect unmeasured CDNA3 (304 CUs, no native FP4)");
+    require(cdna4.arch == "gfx950" && cdna4.unmeasured && !cdna4.note.empty() && cdna4.units == 256U &&
+                cdna4.memory_gbytes_ps == 8000.0 && cdna4.peaks.fp4 == 9228.0 && cdna4.peaks.bf16 == 2309.0 &&
+                cdna4.units != cdna3.units && cdna4.memory_gbytes_ps != cdna3.memory_gbytes_ps &&
+                operand_peak_tops(fp4_mma, cdna4.peaks) == 9228.0,
+            "gfx950 default profile must be distinct from gfx942 (256 CUs, HBM3E, native FP4, unmeasured)");
+
+    // 1c. Unknown, unprofiled, or ambiguous architecture masks must return a conservative
+    //     unqualified fallback (zero rates, unmeasured=true), never Blackwell defaults.
+    for (const auto unknown_mask : {ArchMask::none, ArchMask::sm100, ArchMask::sm103, ArchMask::sm130,
+                                    static_cast<ArchMask>(1U << 30U), ArchMask::gfx942 | ArchMask::gfx950,
+                                    ArchMask::gfx1151 | ArchMask::sm120}) {
+        const auto unk = default_arch_profile(unknown_mask);
+        require(unk.unmeasured && !unk.unified && unk.units == 0U && unk.memory_gbytes_ps == 0.0 &&
+                    unk.peaks.fp32 == 0.0 && unk.peaks.fp16 == 0.0 && unk.peaks.bf16 == 0.0 &&
+                    unk.peaks.fp8 == 0.0 && unk.peaks.fp4 == 0.0 && unk.peaks.int8 == 0.0 && unk.peaks.int4 == 0.0,
+                "unknown/unprofiled/ambiguous arch must use conservative unqualified zero-rate fallback");
+    }
+
+    // 2. calibrated_cost prices unpriced_single_launch entries via operand roofline fallback,
+    //    applies launch overhead, efficiency scaling, and bytes_written.
+    const auto& cuda = Catalog::builtin(Backend::cuda);
+    const KernelKey f32_group{graph::Op::linear, "r1.bf16_image.group", weight::kBf16WeightStorage, f32_fma, RowsClass::r1};
+    const KernelKey mma_group{graph::Op::linear, "r1.bf16_image.group", weight::kBf16WeightStorage, bf16_mma, RowsClass::r1};
+    const auto f32_found = cuda.find(f32_group, ArchMask::sm120);
+    const auto mma_found = cuda.find(mma_group, ArchMask::sm120);
+    require(f32_found.size() == 1 && mma_found.size() == 1, "expected both r1.bf16_image.group CUDA entries");
+
+    LaunchSite site{};
+    site.macs = 500ULL * 1000000ULL; // 1 GFLOP
+    require(std::isinf(f32_found.front()->cost(site, bw).us) && std::isinf(mma_found.front()->cost(site, bw).us),
+            "raw unpriced_single_launch entries stay +inf for legacy callers");
+    const auto f32_cal = calibrated_cost(*f32_found.front(), site, bw);
+    const auto mma_cal = calibrated_cost(*mma_found.front(), site, bw);
+    require(std::abs(f32_cal.us - 8.0) < 1e-9 && std::abs(mma_cal.us - 2.0) < 1e-9,
+            "calibrated_cost must price unpriced entries with matching operand peak (8us f32 vs 2us bf16)");
+
+    CostCalibration disabled{};
+    disabled.price_unpriced_fallback = false;
+    require(std::isinf(calibrated_cost(*mma_found.front(), site, bw, disabled).us),
+            "disabling price_unpriced_fallback must preserve +inf");
+
+    // Launch overhead, efficiency, and bytes_written on a roofline-priced entry.
+    const KernelKey rows_key{graph::Op::linear, "rows", weight::kBf16WeightStorage, f32_fma, RowsClass::r1};
+    const auto rows_found = cuda.find(rows_key, ArchMask::sm120);
+    require(rows_found.size() == 1, "expected CUDA dense rows entry");
+    LaunchSite rw_site{};
+    rw_site.weight_bytes = 500U;
+    rw_site.state_bytes = 250U;
+    rw_site.bytes_written = 250U; // total 1000 bytes
+    rw_site.launches = 2U;
+    device::Profile unit{};
+    unit.memory_gbytes_ps = 1.0; // 1000 bytes / 1 GB/s = 1.0 us
+    unit.peaks.fp32 = 1.0;
+    CostCalibration cal{};
+    cal.launch_overhead_us = 3.0;
+    cal.bandwidth_efficiency = 0.5; // effective 0.5 GB/s -> 2.0 us memory + 2 * 3.0 us launch = 8.0 us
+    const auto rw_cost = calibrated_cost(*rows_found.front(), rw_site, unit, cal);
+    require(std::abs(rw_cost.us - 8.0) < 1e-9 && rw_cost.bytes_written == 250U && rw_cost.launches == 2U,
+            "calibrated_cost must include launch_overhead_us, bandwidth_efficiency, and bytes_written");
+    require(std::isinf(calibrated_cost(*rows_found.front(), rw_site, default_arch_profile(ArchMask::none)).us),
+            "calibrated_cost on conservative unknown-arch profile must stay unpriced (+inf)");
+}
+
 } // namespace
 
 int main() {
     try {
-        check_entries(Backend::cuda, device::ArchMask::sm120, device::ArchMask::gfx1151, 162, 54);
-        check_entries(Backend::hip, device::ArchMask::gfx1151, device::ArchMask::sm120, 134, 25);
+        check_entries(Backend::cuda, device::ArchMask::sm120, device::ArchMask::gfx1151, 182, 54);
+        check_entries(Backend::hip, device::ArchMask::gfx1151, device::ArchMask::sm120, 136, 25);
         check_named_keys();
         check_target_images();
         const strix::ExecutionLauncher native{.key = "fixture", .implementation_identity = 1U,
@@ -416,18 +594,62 @@ int main() {
             strix::ExecutionKernelBinding binding;
             binding.op = op;
             require(bind_hip_serial_stage(binding, 1U, &native) == &native, "missing typed HIP serial stage");
-            for (const std::uint32_t rows : {2U, 8U, 9U, 32U, 33U, 4096U})
+            require(bind_hip_serial_stage_for_arch(binding, 1U, &native, device::ArchMask::gfx1151) == &native,
+                    "explicit gfx1151 serial stage binding must match default");
+            for (const std::uint32_t rows : {2U, 8U, 9U, 32U, 33U, 4096U}) {
                 require(bind_hip_serial_stage(binding, rows, &native) == &native,
                         "window / prompt rows class missing a typed HIP serial stage");
+                require(bind_hip_serial_stage_for_arch(binding, rows, &native, device::ArchMask::gfx1151) == &native,
+                        "explicit gfx1151 window / prompt rows class missing a typed HIP serial stage");
+            }
+            for (const auto unsupported :
+                 {device::ArchMask::none, device::ArchMask::gfx1150, device::ArchMask::gfx1200,
+                  device::ArchMask::gfx1201, device::ArchMask::gfx942, device::ArchMask::gfx950,
+                  device::ArchMask::sm120, device::ArchMask::gfx1151 | device::ArchMask::gfx950}) {
+                require(!bind_hip_serial_stage_for_arch(binding, 1U, &native, unsupported),
+                        "unsupported or mixed arch mask must refuse HIP serial stage binding");
+            }
             require(!bind_hip_serial_stage(binding, 0U, &native), "empty site admitted by serial stage");
             require(!bind_hip_serial_stage(binding, 1U, nullptr), "stage admitted without a launcher");
+            require(!bind_hip_serial_stage_for_arch(binding, 0U, &native, device::ArchMask::gfx1151),
+                    "empty site admitted by arch-aware serial stage");
+            require(!bind_hip_serial_stage_for_arch(binding, 1U, nullptr, device::ArchMask::gfx1151),
+                    "null launcher admitted by arch-aware serial stage");
+        }
+        {
+            const bool enable_catalogue = true;
+            const strix::SerialLauncherBinder legacy_binder = enable_catalogue ? bind_hip_serial_stage : nullptr;
+            require(legacy_binder == bind_hip_serial_stage,
+                    "bind_hip_serial_stage must stay unambiguously convertible to SerialLauncherBinder");
+            strix::ExecutionKernelBinding binding;
+            binding.op = SerialOp::lm_head;
+            device::Capabilities caps{};
+            caps.hip_arch = "gfx1151:xnack-";
+            caps.wave_size = 32U;
+            require(bind_hip_serial_stage_for_arch(binding, 1U, &native, caps) == &native,
+                    "qualified gfx1151 capabilities must bind HIP serial stage");
+            caps.wave_size = 64U;
+            require(!bind_hip_serial_stage_for_arch(binding, 1U, &native, caps),
+                    "wrong wave size must refuse HIP serial stage");
+            caps.hip_arch = "gfx950:sramecc+";
+            caps.wave_size = 64U;
+            require(!bind_hip_serial_stage_for_arch(binding, 1U, &native, caps),
+                    "unqualified gfx950 capabilities must refuse HIP serial stage");
+            caps.hip_arch = "gfx942";
+            require(!bind_hip_serial_stage_for_arch(binding, 1U, &native, caps),
+                    "unqualified gfx942 capabilities must refuse HIP serial stage");
+            require(!bind_hip_serial_stage_for_arch(binding, 1U, &native, device::Capabilities{12, 0}),
+                    "CUDA capabilities must refuse HIP serial stage");
+            require(!bind_hip_serial_stage_for_arch(binding, 1U, &native, device::Capabilities{}),
+                    "empty capabilities must refuse HIP serial stage");
         }
         check_launchsite_cost_scratch();
+        check_calibrated_cost_and_profiles();
         check_add();
         check_operation_capabilities();
         require(Catalog::builtin(Backend::cpu).size() == 0 && Catalog::builtin(Backend::sycl).size() == 0,
                 "unexpected CPU or SYCL builtin");
-        std::cout << "PASS exec_catalog: 162 CUDA keys, 134 HIP keys, host bindings and cost fields\n";
+        std::cout << "PASS exec_catalog: 182 CUDA keys, 136 HIP keys, host bindings and cost fields\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL exec_catalog: " << error.what() << '\n';
         return 1;

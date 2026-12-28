@@ -136,6 +136,63 @@ void q8_rows() {
     }
     check(bad_width, "q8 refuses a width that is not a multiple of 32");
     check(dfly::parse_pack_format("q8") == dfly::PackFormat::q8_0 && dfly::parse_pack_format("bf16") == dfly::PackFormat::bf16, "format names");
+
+    // Own lm_head packing (BF16 and Q8_0)
+    g.has_own_lm_head = true;
+    g.vocab = 32;
+    auto w_head = dfly::synthetic_weights(g, 13U);
+    const auto p_bf16 = dfly::build_pack(g, *w_head, 5U, dfly::PackFormat::bf16);
+    const auto p_q8 = dfly::build_pack(g, *w_head, 5U, dfly::PackFormat::q8_0);
+    check(p_bf16.has_own_lm_head && p_bf16.has("dfly.lm_head") &&
+              p_bf16.at("dfly.lm_head").ggml_type == dfly::kGgmlBf16 &&
+              p_bf16.at("dfly.lm_head").dims == std::vector<std::uint64_t>{g.hidden, g.vocab},
+          "bf16 pack includes dfly.lm_head");
+    check(p_q8.has_own_lm_head && p_q8.has("dfly.lm_head") &&
+              p_q8.at("dfly.lm_head").ggml_type == dfly::kGgmlQ8_0 &&
+              p_q8.at("dfly.lm_head").dims == std::vector<std::uint64_t>{g.hidden, g.vocab} &&
+              p_q8.at("dfly.lm_head").bytes.size() == std::size_t{g.vocab} * (g.hidden / 32U) * 34U,
+          "q8 pack includes dfly.lm_head");
+}
+
+void norm_sink_length_validation() {
+    struct TruncatingWeights : strix::hy4::Weights {
+        strix::hy4::Weights& base;
+        std::string target;
+        std::vector<float> bad;
+        TruncatingWeights(strix::hy4::Weights& b, std::string t, std::size_t n) : base(b), target(std::move(t)), bad(n, 1.0F) {}
+        const std::vector<float>& tensor(const std::string& name) override {
+            return name == target ? bad : base.tensor(name);
+        }
+        std::vector<float> row(const std::string& name, std::uint64_t r) override {
+            return base.row(name, r);
+        }
+    };
+
+    const auto g = dfly::Geometry::tiny();  // 2 layers, attn_post_proj_norm=true, has_hidden_correction=true
+    auto w = dfly::synthetic_weights(g, 19U);
+    const char* const kCheckedNormsAndSinks[] = {
+        "1.input_layernorm.weight",
+        "1.self_attn.q_a_layernorm.weight",
+        "1.self_attn.kv_a_layernorm.weight",
+        "1.self_attn.post_proj_norm.weight",
+        "1.self_attn.learnable_sink_param",
+        "1.post_attention_layernorm.weight",
+        "mtp_fusion.enorm.weight",
+        "mtp_fusion.hnorm.weight",
+        "final_norm.weight",
+        "hidden_correction.hidden_norm.weight",
+        "hidden_correction.embed_norm.weight",
+    };
+    for (const char* tname : kCheckedNormsAndSinks) {
+        TruncatingWeights truncated(*w, tname, 1U);
+        bool threw = false;
+        try {
+            (void)dfly::build_pack(g, truncated, 43U, dfly::PackFormat::bf16);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, std::string("put_f32 rejects truncated ") + tname);
+    }
 }
 
 }  // namespace
@@ -144,6 +201,7 @@ int main() {
     try {
         bf16_layout();
         q8_rows();
+        norm_sink_length_validation();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL exception %s\n", e.what());
         return 1;

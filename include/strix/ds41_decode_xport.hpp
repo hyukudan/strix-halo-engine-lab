@@ -12,6 +12,8 @@
 
 #include "strix/lever.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -34,6 +36,22 @@ inline constexpr lever::Decl decode_xport_lever{
 }
 
 [[nodiscard]] inline const char* decode_xport_name(bool channel) noexcept { return channel ? "channel" : "communicator"; }
+
+// Floor of the DS41 decode Channel payload slot (1 MiB): keeps W <= 51 (H = 5120) at the original size while
+// sizing wider steps (e.g. W = 64 -> 1.25 MiB) so o_b / half_sum stay on the direct Channel path instead of
+// falling off at R >= 52.
+inline constexpr std::size_t kMinDecodeChannelCapacity = std::size_t{1} << 20U;
+
+[[nodiscard]] inline std::size_t decode_channel_capacity_bytes(std::size_t max_rows, std::size_t hidden) {
+    constexpr std::uint64_t kMax = static_cast<std::uint64_t>(~std::size_t{0});
+    const std::uint64_t r = static_cast<std::uint64_t>(max_rows);
+    const std::uint64_t h = static_cast<std::uint64_t>(hidden);
+    if (h != 0 && r > kMax / h) throw std::overflow_error("deepseek41 decode channel capacity overflow");
+    const std::uint64_t elems = r * h;
+    if (elems > kMax / sizeof(float)) throw std::overflow_error("deepseek41 decode channel capacity overflow");
+    const std::size_t full = static_cast<std::size_t>(elems * sizeof(float));
+    return full > kMinDecodeChannelCapacity ? full : kMinDecodeChannelCapacity;
+}
 
 // Logit collection does not change the transport. Qualification must fail if a
 // selected Channel cannot execute the step, instead of checking the fallback.

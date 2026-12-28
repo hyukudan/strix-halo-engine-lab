@@ -39,7 +39,17 @@ template <class S> struct LatentPolicy {
     static constexpr float kScaleLog2 = S::kScale * 1.4426950408889634F;
     static constexpr bool kWindow = S::kSelect == contract::Select::Window;
     static constexpr unsigned kGroups = S::kGroups;
+    static constexpr bool kAbsorbedMultiQuery = true;
     static_assert(kGroups == 1U || kGroups == 2U || kGroups == 4U, "head groups: a power of two (row / kGroups is a shift)");
+
+    __host__ static bool multi_query_eligible(const Args& a) {
+        if constexpr (kWindow) return a.window > 0U;
+        else return a.list_stride == 0U && a.lists != nullptr && a.list_n != nullptr;
+    }
+    __device__ static unsigned window_t0(const Args& a) { return a.t0; }
+    __device__ static unsigned window_len(const Args& a) { return a.window; }
+    __device__ static unsigned token_count(const Args& a, unsigned tok) { return a.list_n[tok]; }
+    __device__ static unsigned shared_key(const Args& a, unsigned j) { return a.lists[j]; }
 
     __device__ static unsigned token(unsigned r) { return r / kGroups; }
     __device__ static unsigned count(const Args& a, unsigned r) {
@@ -75,6 +85,7 @@ template <class S> struct LatentPolicy {
 template <class S> struct SharedPrefixPolicy : LatentPolicy<S> {
     using Base = LatentPolicy<S>;
     using Args = typename Base::Args;
+    static constexpr bool kAbsorbedMultiQuery = false;
     static_assert(!Base::kWindow);
 
     __device__ static unsigned count(const Args& a, unsigned r) {

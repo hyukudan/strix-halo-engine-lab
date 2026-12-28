@@ -26,7 +26,7 @@ enum class Phase : std::uint8_t {
 
 struct ProgramKey {
     Phase phase = Phase::decode;
-    std::uint32_t rows = 1;  // Decode/verify use 1, 2, 4, 8, 16 or 32. Prefill can be tall.
+    std::uint32_t rows = 1;  // Decode uses powers of two to 32. Verify also admits 1..8. Prefill can be tall.
     graph::Pos pos = graph::Pos::any;
     bool tree = false;
     bool sampled = false;

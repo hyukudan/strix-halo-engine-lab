@@ -2,7 +2,10 @@
 // Hy4-flash decode route settings shared by the native rank (apps/hy4_rank_main.cpp) and the serve family
 // (src/hy4/serve/session_service.cpp): the model only declares its speculative capability; the shared default
 // resolver (strix/session/speculation_default.hpp) decides. Host-only.
+#include "strix/model_data/hy4_1_flash.hpp"
+#include "strix/model_data/hy4_1_flash_int4.hpp"
 #include "strix/model_data/hy4_flash.hpp"
+#include "strix/model_description.hpp"
 #include "strix/spec/draft/speculation_default.hpp"
 #include "strix/spec/draft/drafter_source.hpp"
 
@@ -23,13 +26,49 @@ namespace strix::hy4 {
 namespace draft_data = ::strix::model_data::hy4_flash::drafter::policy;
 inline constexpr char dfly_live_decline[] = "hy4-dfly-requires-one-active-lane";
 
+struct BlockDrafterPolicy {
+    bool block = draft_data::block;
+    std::string block_sidecar{draft_data::block_sidecar};
+};
+
+[[nodiscard]] inline BlockDrafterPolicy block_drafter_policy(std::string_view model_name) {
+    if (model_name == ::strix::model_data::hy4_1_flash_int4::name || model_name == "hy4_1_flash_int4") {
+        namespace v41i4 = ::strix::model_data::hy4_1_flash_int4::drafter::policy;
+        return {v41i4::block, std::string(v41i4::block_sidecar)};
+    }
+    if (model_name == ::strix::model_data::hy4_1_flash::name || model_name == "hy4_1_flash") {
+        namespace v41 = ::strix::model_data::hy4_1_flash::drafter::policy;
+        return {v41::block, std::string(v41::block_sidecar)};
+    }
+    return {draft_data::block, std::string(draft_data::block_sidecar)};
+}
+
+[[nodiscard]] inline BlockDrafterPolicy block_drafter_policy(
+    const ::strix::model_description::ModelDescription& description,
+    std::string_view fallback_model_name = {}) {
+    std::string_view resolved_name = fallback_model_name;
+    if (const auto* name = description.find("name")) {
+        if (const auto* text = std::get_if<std::string>(&name->data)) resolved_name = *text;
+    }
+    BlockDrafterPolicy policy = block_drafter_policy(resolved_name);
+    if (const auto* block = description.find("drafter.policy.block")) {
+        if (const auto* flag = std::get_if<bool>(&block->data)) policy.block = *flag;
+    }
+    if (const auto* sidecar = description.find("drafter.policy.block_sidecar")) {
+        if (const auto* text = std::get_if<std::string>(&sidecar->data)) policy.block_sidecar = *text;
+    }
+    return policy;
+}
+
 [[nodiscard]] inline ::strix::spec::ResolvedDrafter resolve_block_drafter(std::string_view option,
-    const std::filesystem::path& pack, bool enabled) {
+    const std::filesystem::path& pack, bool enabled, BlockDrafterPolicy policy = {}) {
     if (option == "off" || !enabled)
         return ::strix::spec::resolve_drafter_file({{}, option == "off", false}, pack, {});
+    if ((option.empty() || option == "beside") && !policy.block)
+        return ::strix::spec::resolve_drafter_file({{}, false, false}, pack, {});
     return ::strix::spec::resolve_drafter_file(
-        {option == "beside" ? std::string_view{} : option, false, draft_data::block && !pack.empty()},
-        pack, draft_data::block_sidecar);
+        {option == "beside" ? std::string_view{} : option, false, policy.block && !pack.empty()},
+        pack, policy.block_sidecar);
 }
 
 struct SpeculationRun {

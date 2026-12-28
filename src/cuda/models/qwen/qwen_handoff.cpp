@@ -44,9 +44,9 @@ bool is_identity(const std::string& codec) { return codec.empty() || codec == "i
 
 }  // namespace
 
-std::uint32_t element_width(const std::string& component) {
+std::uint32_t element_width(const std::string& component, RecurrentStateType state_type) {
     if (component == "recurrent_matrix")  // the stored element of the active recurrent-state contract
-        return static_cast<std::uint32_t>(recurrent_state_element_bytes(recurrent_state_policy().type));
+        return static_cast<std::uint32_t>(recurrent_state_element_bytes(state_type));
     if (component == "ngram_history" || component == "position_history") return 4;
     return 2;
 }
@@ -150,7 +150,7 @@ Sender::~Sender() {
 
 const Layout& Sender::layout() {
     // v1 echoes the consumer identity; it does not negotiate the producer codec.
-    require_f32_recurrent_state(recurrent_state_policy().type, "node handoff (no producer state contract)");
+    require_f32_recurrent_state(impl_->opts.recurrent_state, "node handoff (no producer state contract)");
     if (impl_->have_layout) return impl_->layout;
     const auto t0 = Clock::now();
     auto [status, body] = impl_->client.get(impl_->base_path + "/layout", impl_->auth);
@@ -172,8 +172,8 @@ const Layout& Sender::layout() {
     if (const auto* c = j.find("max_context")) l.max_context = u64_of(c, "max_context");
     if (const auto* c = j.find("codecs"); c && c->is_array())
         for (const auto& name : c->as_array()) if (name.is_string()) l.codecs.push_back(name.as_string());
-    for (const auto& r : l.rows) impl_->row_width.push_back(element_width(r.name));
-    for (const auto& f : l.fixed) impl_->fixed_width.push_back(element_width(f.name));
+    for (const auto& r : l.rows) impl_->row_width.push_back(element_width(r.name, impl_->opts.recurrent_state));
+    for (const auto& f : l.fixed) impl_->fixed_width.push_back(element_width(f.name, impl_->opts.recurrent_state));
     impl_->have_layout = true;
     timing_.layout_s = secs(t0);
     return l;

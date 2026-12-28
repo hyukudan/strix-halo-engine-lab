@@ -253,8 +253,10 @@ int accept(int argc, char** argv) {
             while (std::getline(in, v, ';')) variants.push_back(v);
         }
     }
-    auto g = strix::hy4::dfly::Geometry::official();
-    if (block >= 2U) g.block = block;  // the old pack has no per-slot table: the block length is a serving choice
+    auto g = strix::hy4::dfly::Geometry::from_shard(shard);
+    const std::uint32_t min_block = g.sample_from_anchor ? 1U : 2U;
+    if (block >= min_block) g.block = block;  // override block length when explicitly requested
+    const std::uint32_t drafts = g.sample_from_anchor ? g.block : g.block - 1U;
     auto w = strix::hy4::dfly::shard_weights(shard);
     const auto head = read_head(std::filesystem::path(dirs.front()) / "head.bf16");
     const auto table_path = std::filesystem::path(dirs.front()) / "embed_table.bf16";
@@ -263,13 +265,13 @@ int accept(int argc, char** argv) {
     for (const auto& d : dirs) sets.push_back(std::make_unique<TapTarget>(d, &head, table.empty() ? nullptr : &table));
     for (const auto& text : variants) {
         const auto v = strix::hy4::dfly::parse_variant(text);
-        std::vector<std::uint32_t> hit(g.block - 1U, 0U), runs(g.block, 0U);
+        std::vector<std::uint32_t> hit(drafts, 0U), runs(drafts + 1U, 0U);
         std::uint64_t accepted = 0, blocks = 0;
         std::uint32_t anchor_index = 0;
         double ms = 0.0;
         for (std::size_t s = 0; s < sets.size(); ++s) {
             auto& t = *sets[s];
-            for (std::uint32_t p = t.prompt - 1U; p + g.block - 1U <= t.P; ++p) {
+            for (std::uint32_t p = t.prompt - 1U; p + drafts <= t.P; ++p) {
                 const auto& hs = v.hidden == strix::hy4::dfly::HiddenForm::pre_norm ? t.pre : t.post;
                 const std::span<const float> h(hs.data() + std::size_t{p - 1U} * g.hidden, g.hidden);
                 // --anchors FIRST:COUNT: score only that slice of the anchor list (short processes on a shared host)
@@ -281,7 +283,7 @@ int accept(int argc, char** argv) {
                 std::uint32_t run = 0;
                 bool alive = true;
                 std::cout << "block " << s << " p " << p << " drafts";
-                for (std::uint32_t j = 0; j + 1U < g.block; ++j) {
+                for (std::uint32_t j = 0; j < drafts; ++j) {
                     const bool ok = b.proposals[j] == t.ids[p + 1U + j];
                     hit[j] += ok ? 1U : 0U;
                     alive = alive && ok;
@@ -299,9 +301,9 @@ int accept(int argc, char** argv) {
         std::cout << " ms_per_block " << ms / static_cast<double>(blocks) << " | " << text << '\n';
         // E(K) = 1 + mean min(run, K): the block truncated to K drafts (exact for the causal mask)
         std::cout << "EK";
-        for (std::uint32_t k = 1; k < g.block; ++k) {
+        for (std::uint32_t k = 1; k <= drafts; ++k) {
             std::uint64_t sum = 0;
-            for (std::uint32_t r = 0; r < g.block; ++r) sum += std::uint64_t{std::min(r, k)} * runs[r];
+            for (std::uint32_t r = 0; r <= drafts; ++r) sum += std::uint64_t{std::min(r, k)} * runs[r];
             std::cout << ' ' << 1.0 + static_cast<double>(sum) / static_cast<double>(blocks);
         }
         std::cout << " | " << text << '\n' << std::flush;

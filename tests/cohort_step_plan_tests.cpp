@@ -28,8 +28,9 @@ void require(bool pass, std::source_location at = std::source_location::current(
 static_assert(strix::cohort_row_split(24U)[1].offset == 16U);
 static_assert(strix::cohort_row_split(15U)[0].rows == 16U);
 static_assert(strix::cohort_row_split(31U)[0].rows == 32U);
-// The exact QSA cohort form takes every one-tile round above 8 rows (irregular 9..15 / 17..31 included), never a
-// round an owner runs (<= 8), never past one tile, never dense F16 / trellis or without the exact batch.
+// The exact QSA cohort form takes every round above 8 rows up to kQsaMergedVerifyRows (128): multiples of 16
+// without padding, and irregular totals (9..128) with the irregular tile; never <= 8, > 128, dense F16 / trellis
+// or without the exact batch.
 static_assert(!strix::known_window_qsa_exact_wide(true, false, false, 8U, true));
 static_assert(strix::known_window_qsa_exact_wide(true, false, false, 9U, true));
 static_assert(strix::known_window_qsa_exact_wide(true, false, false, 10U, true));
@@ -37,28 +38,41 @@ static_assert(strix::known_window_qsa_exact_wide(true, false, false, 12U, true))
 static_assert(strix::known_window_qsa_exact_wide(true, false, false, 16U, true));
 static_assert(strix::known_window_qsa_exact_wide(true, false, false, 24U, true));
 static_assert(strix::known_window_qsa_exact_wide(true, false, false, 32U, true));
-static_assert(!strix::known_window_qsa_exact_wide(true, false, false, 33U, true));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 33U, true));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 34U, true));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 64U, true));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 128U, true));
+static_assert(!strix::known_window_qsa_exact_wide(true, false, false, 129U, true));
 static_assert(!strix::known_window_qsa_exact_wide(false, false, false, 12U, true));
 static_assert(!strix::known_window_qsa_exact_wide(true, true, false, 12U, true));
 static_assert(!strix::known_window_qsa_exact_wide(true, false, true, 16U, true));
 static_assert(!strix::known_window_qsa_exact_wide(true, false, false, 12U, false));
+static_assert(!strix::known_window_qsa_exact_wide(true, false, false, 34U, false));
 static_assert(strix::known_window_qsa_exact_wide(true, false, false, 16U, false));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 48U, false));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 64U, false));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 128U, false));
 // A served C4 / C8 TURBO window (no dense A8) now plans the 16-row step: with the QSA term complete the planner keeps
 // cohort_step_rows() instead of the owner width.
 static_assert(strix::cohort_plan_step_rows(16U, false, strix::known_window_qsa_exact_wide(true, false, false, 16U, true), 8U) == 16U);
-// Merged verify form of the exact QSA tile: served C8 d=1 (8 x 2 rows) and C16 (16 x 2 rows, one 32-row tile) take
-// it; it needs the merged prelude, its switch and no split-K, and fits the merged tables (<= 32 rows, <= 16 sessions).
+// Merged verify form of the exact QSA tile: C8..C64 (up to 128 rows, 64 sessions via Qsa2DescriptorRing) take it;
+// it needs the merged prelude, its switch and no split-K, and fits the descriptor ring tables (<= 128 rows, <= 64 sessions).
 static_assert(strix::known_window_qsa_merged_verify({true, true, false, 16U, 8U}));
 static_assert(strix::known_window_qsa_merged_verify({true, true, false, 32U, 16U}));
 static_assert(strix::known_window_qsa_merged_verify({true, true, false, 32U, 4U}));   // 4 x 8 rows
 static_assert(strix::known_window_qsa_merged_verify({true, true, false, 12U, 3U}));   // irregular 8 + 2 + 2
+static_assert(strix::known_window_qsa_merged_verify({true, true, false, 34U, 17U}));  // C17 R2 via descriptor ring
+static_assert(strix::known_window_qsa_merged_verify({true, true, false, 64U, 32U}));  // C32 R2 via descriptor ring
+static_assert(strix::known_window_qsa_merged_verify({true, true, false, 128U, 64U})); // C64 R2: full ring capacity
+static_assert(strix::known_window_qsa_merged_verify({true, true, false, 128U, 16U})); // 16 x 8 rows
 static_assert(!strix::known_window_qsa_merged_verify({false, true, false, 16U, 8U})); // prelude off: per-session
 static_assert(!strix::known_window_qsa_merged_verify({true, false, false, 16U, 8U})); // STRIX_COHORT_QSA2_VERIFY=0
 static_assert(!strix::known_window_qsa_merged_verify({true, true, true, 16U, 8U}));   // FAST split-K verify form
 static_assert(!strix::known_window_qsa_merged_verify({true, true, false, 8U, 4U}));   // <= 8 rows: not the exact tile
-static_assert(!strix::known_window_qsa_merged_verify({true, true, false, 34U, 17U})); // beyond the merged tables
+static_assert(!strix::known_window_qsa_merged_verify({true, true, false, 129U, 64U})); // beyond ring row capacity
+static_assert(!strix::known_window_qsa_merged_verify({true, true, false, 128U, 65U})); // beyond ring session capacity
 static_assert(!strix::known_window_qsa_merged_verify({true, true, false, 16U, 1U}));
-static_assert(strix::kQsaMergedVerifyRows == 32U && strix::kQsaMergedVerifySessions == 16U);
+static_assert(strix::kQsaMergedVerifyRows == 128U && strix::kQsaMergedVerifySessions == 64U);
 // Route of one QSA cohort tile under the default switches (merged prelude automatic from 3 sessions, merged verify on,
 // no split-K, irregular tile on): which part 2 branch a served round of these window sizes takes, or chunked when the
 // wide QSA step is not admitted (each owner-width chunk then runs its own tile).
@@ -98,7 +112,10 @@ static_assert(qsa_step_route({8, 8}, true) == StepRoute::per_session);
 static_assert(qsa_step_route({8, 4}, true) == StepRoute::per_session);
 static_assert(qsa_step_route({2, 2, 2, 2, 1}, true) == StepRoute::chunked);
 static_assert(qsa_step_route({2, 2, 2, 2}, true) == StepRoute::chunked);
-static_assert(qsa_step_route({4, 4, 4, 4, 4, 4, 4, 4, 2}, true) == StepRoute::chunked);  // 34 rows: past one tile
+static_assert(qsa_step_route({4, 4, 4, 4, 4, 4, 4, 4, 2}, true) == StepRoute::merged_verify);  // 34 rows: admitted via descriptor ring
+static_assert(qsa_step_route({4, 4, 4, 4, 4, 4, 4, 4, 2}, false) == StepRoute::chunked);       // 34 rows without irregular tile
+static_assert(qsa_step_route({8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8}, false) == StepRoute::merged_verify);  // 128 rows: full ring
+static_assert(qsa_step_route({8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 2}, true) == StepRoute::chunked);     // 130 rows: past 128
 // The non-exact (dense A8 / <= 8-row) tile: merged part 2, the segment schedule, else per session.
 static_assert(strix::known_window_qsa_tile_route({false, false, false, true, true}) == strix::QsaTileRoute::merged_part2);
 static_assert(strix::known_window_qsa_tile_route({false, false, false, false, true}) == strix::QsaTileRoute::segments);

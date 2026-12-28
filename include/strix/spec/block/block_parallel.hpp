@@ -35,7 +35,7 @@ namespace strix::spec {
 
 enum class KvSource : std::uint8_t { own_ring, target_share };
 enum class BlockMask : std::uint8_t { bidirectional, causal };
-enum class Fusion : std::uint8_t { none, slot0, every_row };  // where the target hidden enters the block rows
+enum class Fusion : std::uint8_t { none, slot0, fuse012, every_row };  // where the target hidden enters the block rows
 
 inline constexpr std::size_t max_draft_layers = 8;
 
@@ -48,6 +48,7 @@ struct BlockPolicy {
     BlockMask mask = BlockMask::bidirectional;
     Fusion fusion = Fusion::none;
     bool correction = false;          // hidden_correction chain: slot j corrected by E(prev pick) after final_norm (DFly2)
+    bool logit_correction = false;    // logit_correction chain: low-rank per-slot logit delta after final_norm (DFly2 v4.1)
     bool anchor_proposes = false;
     bool prefix_in_block = false;     // known tokens may replace the leading fill rows (hybrid extension)
     std::uint32_t draft_layers = 0;
@@ -73,6 +74,7 @@ void block_ids(const BlockPolicy& p, std::uint32_t anchor, std::span<const std::
 // Presets (policy as data). Sources: hy4/web/config.json + README (DFly2); include/strix/ds41_dspark.hpp:3-23, :66
 // (DSpark); src/gemma4/dflash/dflash.hpp:3-20 (DFlash). Binding owners re-check their row rule on their fixture.
 [[nodiscard]] BlockPolicy hy4_dfly2();
+[[nodiscard]] BlockPolicy hy4_dfly2_v41();
 [[nodiscard]] BlockPolicy ds41_dspark();
 [[nodiscard]] BlockPolicy g4_dflash();
 
@@ -110,15 +112,21 @@ public:
     // 1node-reach golden ran 33.0 vs 35.3 tok/s best with it, the device receipt decides). One-shot: a draft without a price for that
     // call is not trimmed. An explicit bind_row_prior keeps its own prices and ignores this.
     [[nodiscard]] bool defer_draft() noexcept override { return row_cfg_.plain_skip && plain_skip_.defer(); }
-    void price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) override;
+    [[nodiscard]] std::uint32_t max_extension(std::uint32_t prefix, std::uint32_t chain_max_k) const noexcept override {
+        if (prefix > 0U && !policy_.prefix_in_block) return 0U;
+        return std::min(chain_max_k, max_drafts(policy_, prefix));
+    }
+    void price_verify(const Arbiter& arbiter, std::uint64_t context, strix::spec::ChainPrice price) override;
     [[nodiscard]] const BlockPolicy& policy() const { return policy_; }
     [[nodiscard]] std::uint64_t passes() const { return passes_; }
     [[nodiscard]] std::uint64_t anchor_pos() const { return anchor_pos_; }
     [[nodiscard]] std::span<const float> last_confidence() const { return confidence_; }
 
+    // Hybrid blocks keep the extension priced by plan(). Pure blocks keep at least one proposal
+    // when its expected gain covers the incremental verify cost at the serial rate.
     // The drafter's confidence as a per-row prior (opt-in; unbound = no trim). After the block
-    // pass (its cost is flat in k, so it is already paid) a model block without a prefix keeps the k' <= k proposals that
-    // maximise (1 + sum_j prod_{i<=j} p_i) / (verify_ms(k' + 1) + draft_ms), p_i = calibrated acceptance of row i given
+    // pass (its cost is flat in k, so it is already paid) a pure model block keeps the k' <= k proposals that
+    // maximise expected extra tokens minus the run rate times extra verify ms, p_i = calibrated acceptance of row i given
     // its prefix accepted, learned per confidence bin from the verified rows. prior_weight = 0: a block whose rows' bins
     // lack evidence is not trimmed. prior_weight > 0: every bin starts with that many pseudo-labels at its midpoint (the
     // drafter's confidence read as its acceptance), so the trim prices rows from the first block and the verified labels
@@ -126,33 +134,43 @@ public:
     // one row every explore_every times so the first-row bins keep learning. Only the rows verified change; emitted
     // tokens never do.
     struct RowPriorConfig {
-        std::uint32_t bins = 8;           // confidence bins over [0, 1]
+        std::uint32_t bins = 8U;           // base bins, subdivide the upper quartile fourfold
         double min_evidence = 8.0;        // decayed labels a bin needs before it prices a row (prior_weight == 0 only)
         double prior_weight = 2.0;        // pseudo-labels per bin at the bin midpoint (0: evidence only, min_evidence)
-        double half_life = 256.0;         // labels
-        double draft_ms = 0.0;            // the block pass (part of the pass the rate divides by)
+        double half_life = 256.0;         // rounds
+        double draft_ms = 0.0;            // retained for existing explicit bindings
         std::uint32_t explore_every = 16;
         bool plain_skip = false;          // skip 1, 2, 3, 3, ... offers after successive plain decisions
     };
+    // Opt in per request. A shared intercept adjusts only the bin pseudo-counts.
+    void enable_logit_offset() noexcept { calibrate_ = true; }
     void bind_row_prior(std::function<double(std::uint32_t rows)> verify_ms, RowPriorConfig config);
     void bind_row_prior_curve(std::span<const double> verify_ms, RowPriorConfig config);
-    [[nodiscard]] double row_prior(float confidence) const;  // calibrated acceptance; < 0: no evidence (or unbound)
+    // Zero-based proposal slot including the copy prefix. Negative result means insufficient evidence or unbound.
+    [[nodiscard]] double row_prior(float confidence, std::size_t slot = 0) const;
     [[nodiscard]] std::uint64_t trimmed() const { return trimmed_; }
 
 private:
-    [[nodiscard]] std::uint32_t trim(std::uint32_t k);
+    [[nodiscard]] std::uint32_t trim(std::uint32_t n, std::uint32_t k);
     void label(std::span<const std::uint32_t> emitted);
     [[nodiscard]] std::size_t bin_of(float confidence) const;
     BlockPolicy policy_;
     BlockForward& forward_;
     std::function<double(std::uint32_t)> row_verify_ms_;
     RowPriorConfig row_cfg_{};
+    ChainPrice trim_price_{};
+    std::size_t pending_prefix_ = 0;
+    std::size_t pending_kept_ = 0;
     const Arbiter* price_ = nullptr;  // this draft's verify price (price_verify), cleared by draft()
     std::uint64_t price_context_ = 0;
     bool priced_binding_ = false;     // the row prior was bound by price_verify (needs a price per draft)
     bool row_prior_on_ = false;       // STRIX_DRAFT_ROW_PRIOR
+    bool calibrate_ = false;
+    double offset_ = 0.0;
+    double labels_ = 0.0;
     PlainDraftSkip plain_skip_;
     std::vector<std::array<double, 2>> bins_;  // decayed (accepted, rejected) per confidence bin
+    std::vector<std::array<double, 2>> boundary_bins_;  // discarded proposals, indexed by slot then confidence
     std::vector<std::uint32_t> pending_;       // verified proposals of the last model block (labelled on accept)
     std::vector<float> pending_conf_;
     std::uint64_t trimmed_ = 0, zero_picks_ = 0;
@@ -219,6 +237,9 @@ template <class Forward>
 // absorbed K_b / V_b, BF16 head, F32 router), selected K/V per row, one routed expert of one layer (Q4_K gate + up
 // 1536 x 1536 each, Q6_K down 1536 x 1536 = 4.59 MB), 512 experts top 16 on 41 MoE layers.
 [[nodiscard]] MoeVerifyBytes hy4_verify_bytes();
+// HY4.1-flash-INT4 target, one node: native 68 B/group symmetric int4_g128 routed experts
+// (3 x 1536 x 1536 x 68/128 = 3.76 MB per expert) + Q8_0 decode head.
+[[nodiscard]] MoeVerifyBytes hy4_int4_verify_bytes();
 
 // Verify cost of a routed-MoE target in the terms a pass actually spends (any backend, any topology):
 //   ms(R) = fixed_ms + trips x trip_ms + per_row_ms x R + per_expert_ms x reads(R)

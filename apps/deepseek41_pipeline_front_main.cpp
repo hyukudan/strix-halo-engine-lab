@@ -315,7 +315,7 @@ int serve_http(const Args& a, pipe::FrontBackend& front, pipe::StageClient& clie
     http.bind_address = host;
     http.port = port;
     serve::HttpServer server(http, [&](const serve::HttpRequest& request, serve::HttpResponseWriter& response) {
-        if (request.method == "GET" && (request.path == "/health" || request.path == "/v1/health")) {
+        if ((request.method == "GET" || request.method == "HEAD") && (request.path == "/health" || request.path == "/v1/health")) {
             serve::Json out = serve::Json::object();
             const bool up = engine.connected() && !draining.load();
             out.set("status", serve::Json(draining.load() ? "draining" : engine.connected() ? "ok" : "failed"));

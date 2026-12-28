@@ -420,6 +420,91 @@ static void grouped_restore_plan_tests() {
     {GroupedRestoreLedger::Ticket moved=std::move(b.second);require(!b.second && moved && moved.slot()==2,"ticket moves");}
     require(ledger.held()==1,"a destroyed ticket releases its slot");
 }
+void scope_eviction_observer_reentrancy_and_isolation_tests() {
+    using namespace strix;
+    const auto make_scoped_entry = [](std::uint64_t scope, std::string name, std::uint64_t charge) {
+        auto cp = std::make_shared<PrefixCacheCheckpoint>();
+        cp->retention.scope = scope;
+        cp->retention.max_entries = 4U;
+        cp->retention.max_bytes = 2048U;
+        cp->charge = charge;
+        cp->name = name;
+        cp->replacement = std::move(name);
+        return cp;
+    };
+
+    // 1. Observer calling back into cache inspection/stats/query must not deadlock on mutex_.
+    {
+        PrefixStateCache cache({1024U, {}, 0U, PrefixCacheRetention::lru}, heap);
+        const auto scope = cache.new_scope();
+        std::size_t calls = 0U;
+        bool saw_explicit = false;
+        std::size_t observed_count = 999U;
+        std::uint64_t observed_evicted = 0U;
+        cache.set_scope_eviction_observer(
+            scope, [&](std::span<const std::shared_ptr<const PrefixCacheCheckpoint>> victims, bool explicit_remove) {
+                ++calls;
+                saw_explicit = explicit_remove;
+                require(!victims.empty(), "observer receives non-empty evicted batch");
+                observed_count = cache.entry_count(scope);
+                observed_evicted = cache.stats().evicted;
+                (void)cache.counters();
+                (void)cache.retained_charge(scope);
+                (void)cache.query(scope, [](const PrefixCacheCheckpoint&) { return 1ULL; }, false);
+            });
+
+        require(cache.retain(make_scoped_entry(scope, "a", 400U), true), "retain entry a");
+        require(cache.retain(make_scoped_entry(scope, "b", 400U), true), "retain entry b");
+        require(calls == 0U, "no eviction observer call before pressure");
+        // Retaining c (400B) exceeds 1024B budget -> evicts a and invokes observer outside mutex_.
+        require(cache.retain(make_scoped_entry(scope, "c", 400U), true), "retain entry c triggers eviction");
+        require(calls == 1U && !saw_explicit && observed_count == 2U && observed_evicted == 1U,
+                "observer reentered entry_count/stats/query without deadlocking on budget eviction");
+
+        // Explicit remove() also dispatches observer outside mutex_.
+        const auto removed = cache.remove(scope, [](const PrefixCacheCheckpoint& cp) { return cp.name == "b"; });
+        require(removed == 1U && calls == 2U && saw_explicit && observed_count == 1U,
+                "observer reentered cache methods cleanly during remove()");
+
+        // reclaim() also dispatches observer outside mutex_.
+        require(cache.reclaim(scope, [](std::uint64_t bytes) { return bytes == 0U; }), "reclaim drains scope");
+        require(calls == 3U && !saw_explicit && observed_count == 0U,
+                "observer reentered cache methods cleanly during reclaim()");
+    }
+
+    // 2. A throwing observer on one scope must not drop notifications for subsequent scopes.
+    {
+        PrefixStateCache cache({1024U, {}, 0U, PrefixCacheRetention::lru}, heap);
+        const auto scope_a = cache.new_scope();
+        const auto scope_b = cache.new_scope();
+        std::size_t a_calls = 0U;
+        std::size_t b_calls = 0U;
+        std::string b_victim;
+
+        cache.set_scope_eviction_observer(
+            scope_a, [&](std::span<const std::shared_ptr<const PrefixCacheCheckpoint>>, bool) {
+                ++a_calls;
+                throw std::runtime_error("observer failure on scope A");
+            });
+        cache.set_scope_eviction_observer(
+            scope_b, [&](std::span<const std::shared_ptr<const PrefixCacheCheckpoint>> victims, bool explicit_remove) {
+                ++b_calls;
+                require(!explicit_remove && victims.size() == 1U, "scope B observer receives its victim");
+                b_victim = victims.front()->name;
+                (void)cache.stats();
+            });
+
+        require(cache.retain(make_scoped_entry(scope_a, "alpha", 400U), true), "retain alpha in scope A");
+        require(cache.retain(make_scoped_entry(scope_b, "beta", 400U), true), "retain beta in scope B");
+
+        // Single shrink_to_release evicts both scope A and scope B in one batch.
+        const auto receipt = cache.shrink_to_release(1024U);
+        require(receipt.retained_after == 0U, "shrink_to_release evicts both scopes");
+        require(a_calls == 1U && b_calls == 1U && b_victim == "beta",
+                "throwing observer on scope A never drops scope B eviction notification");
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 3) {
         try {
@@ -1649,6 +1734,7 @@ int main(int argc, char** argv) {
         }
         prefix_dma_tests();
         grouped_restore_plan_tests();
+        scope_eviction_observer_reentrancy_and_isolation_tests();
         std::cout << "prefix state cache tests passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -100,6 +100,9 @@ public:
     // inside the vocabulary, without building the mask; a full walk may additionally stop on evaluation limits.
     [[nodiscard]] bool admits(const State&, std::uint32_t id) const;
     void set_argmax_first(bool on) noexcept { argmax_first_ = on; }
+    [[nodiscard]] bool supports_known_argmax() const noexcept {
+        return argmax_first_ && !spec_->logprobs && !spec_->transform.active();
+    }
     // Ranked membership (part of argmax-first): when the row's maximum is refused, the next `count` logits in
     // masked-greedy order (value descending, lowest ID first among equals) are checked with admits(); the
     // first admitted one is the masked result, so the row needs no mask walk. 0 (the default) turns it off; a
@@ -142,6 +145,7 @@ public:
     ~ConstraintWindowSelection() override;
     std::uint32_t select(std::span<const float>) override;
     std::optional<std::uint32_t> select_known(std::uint32_t token, std::uint32_t status) override;
+    [[nodiscard]] bool supports_known_argmax() const noexcept override { return selection_->supports_known_argmax(); }
     std::unique_ptr<MtpSelectionReceipt> seal() override;
     void note_row_ns(std::uint64_t ns) noexcept override { ++selection_->profile_.window_rows; selection_->profile_.window_row_ns += ns; }
 private:

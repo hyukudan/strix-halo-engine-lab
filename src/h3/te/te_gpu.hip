@@ -299,9 +299,9 @@ DeviceBuffer upload_bf16_as_float(const SafetensorsFile& f, const std::string& n
 // Only tensor roles and arithmetic live here. The queue owns pinned images,
 // nonblocking copies and completion events. A queued reader retains the same
 // admitted source as the metadata checks. There are no borrowed host vectors.
-void load_layer(Layer& layer, const std::string& path, core::WeightLoadQueue* queue) {
-    auto f = std::make_shared<SafetensorsFile>(path);
+void load_layer(Layer& layer, std::shared_ptr<SafetensorsFile> f, int comfy_layer, core::WeightLoadQueue* queue) {
     core::WeightUploadBatch batch;
+    const bool comfy = comfy_layer >= 0;
     const auto add = [&]<class T>(T*& view, std::size_t count, auto fill) {
         if (queue) {
             batch.append(view, count, std::move(fill));
@@ -313,16 +313,33 @@ void load_layer(Layer& layer, const std::string& path, core::WeightLoadQueue* qu
         }
     };
     const auto linear = [&](Linear& l, const std::string& name, unsigned n, unsigned k) {
-        const auto key = "blk." + name;
+        const auto base = comfy ? comfy_linear_base(comfy_layer, name) : ("blk." + name);
+        const auto codes_key = comfy ? (base + ".weight") : (base + ".codes");
+        const auto scale_key = comfy ? (base + ".weight_scale") : (base + ".bscale");
+        const auto tscale_key = comfy ? (base + ".weight_scale_2") : (base + ".tscale");
         l.n = n;
         l.k = k;
-        const auto codes = f->expect(key + ".codes", "U8", {n, k / 2}).bytes();
-        const auto scales = f->expect(key + ".bscale", "U8", {n, k / 16}).bytes();
-        l.tscale = f->read_f32_scalar(key + ".tscale");
+        const auto codes = f->expect(codes_key, "U8", {n, k / 2}).bytes();
+        const auto scales = comfy ? static_cast<std::size_t>(n) * (k / 16U)
+                                  : f->expect(scale_key, "U8", {n, k / 16}).bytes();
+        if (comfy) {
+            const auto& sc_info = f->info(scale_key);
+            if ((sc_info.dtype != "F8_E4M3" && sc_info.dtype != "F8_E4M3FN" && sc_info.dtype != "U8") ||
+                sc_info.shape != std::vector<std::int64_t>{n, k / 16})
+                throw PackError("te comfy: " + scale_key + " expected F8_E4M3 [" + std::to_string(n) + "," +
+                                std::to_string(k / 16) + "]");
+        }
+        l.tscale = f->read_f32_scalar(tscale_key);
         if (!std::isfinite(l.tscale) || !(l.tscale > 0.0F))
-            throw PackError("te pack: " + key + ".tscale is not a positive finite value");
-        add(l.codes, codes, [f, key, codes](std::uint8_t* dst) { f->read(key + ".codes", dst, codes); });
-        add(l.bscale, scales, [f, key, scales](std::uint8_t* dst) { f->read(key + ".bscale", dst, scales); });
+            throw PackError("te pack: " + tscale_key + " is not a positive finite value");
+        add(l.codes, codes, [f, codes_key, codes](std::uint8_t* dst) { f->read(codes_key, dst, codes); });
+        if (comfy) {
+            add(l.bscale, scales, [f, scale_key, n, k, scales](std::uint8_t* dst) {
+                read_bscale_unswizzled(*f, scale_key, n, k / 16, dst, scales);
+            });
+        } else {
+            add(l.bscale, scales, [f, scale_key, scales](std::uint8_t* dst) { f->read(scale_key, dst, scales); });
+        }
     };
     const auto norm = [&](float*& view, const std::string& key, unsigned n) {
         (void)f->expect(key, "BF16", {n});
@@ -343,6 +360,7 @@ void load_layer(Layer& layer, const std::string& path, core::WeightLoadQueue* qu
             for (const auto& [n, value] : runs) p = std::fill_n(p, n, value);
         });
     };
+    const std::string pre = comfy ? ("model.layers." + std::to_string(comfy_layer) + ".") : "";
     linear(layer.q, "q", kAttn, kHidden);
     linear(layer.k, "k", kKvHeads * kHeadDim, kHidden);
     linear(layer.v, "v", kKvHeads * kHeadDim, kHidden);
@@ -350,12 +368,12 @@ void load_layer(Layer& layer, const std::string& path, core::WeightLoadQueue* qu
     linear(layer.gate, "gate", kFfn, kHidden);
     linear(layer.up, "up", kFfn, kHidden);
     linear(layer.down, "down", kHidden, kFfn);
-    norm(layer.attn_norm, "blk.attn_norm", kHidden);
-    norm(layer.ffn_norm, "blk.ffn_norm", kHidden);
-    norm(layer.q_norm, "blk.q_norm", kHeadDim);
-    norm(layer.k_norm, "blk.k_norm", kHeadDim);
-    norm(layer.o_prescale, "blk.o.prescale", kAttn);
-    norm(layer.down_prescale, "blk.down.prescale", kFfn);
+    norm(layer.attn_norm, comfy ? (pre + "input_layernorm.weight") : "blk.attn_norm", kHidden);
+    norm(layer.ffn_norm, comfy ? (pre + "post_attention_layernorm.weight") : "blk.ffn_norm", kHidden);
+    norm(layer.q_norm, comfy ? (pre + "self_attn.q_norm.weight") : "blk.q_norm", kHeadDim);
+    norm(layer.k_norm, comfy ? (pre + "self_attn.k_norm.weight") : "blk.k_norm", kHeadDim);
+    norm(layer.o_prescale, comfy ? (comfy_linear_base(comfy_layer, "o") + ".pre_quant_scale") : "blk.o.prescale", kAttn);
+    norm(layer.down_prescale, comfy ? (comfy_linear_base(comfy_layer, "down") + ".pre_quant_scale") : "blk.down.prescale", kFfn);
     scale(layer.scale_qkv, {&layer.q, &layer.k, &layer.v});
     scale(layer.scale_o, {&layer.o});
     scale(layer.scale_gu, {&layer.gate, &layer.up});
@@ -384,7 +402,7 @@ struct TextEncoder::Impl {
     bool tap_sub = false;
     std::vector<float> taps;
 
-    bool pipeline = strix::envcfg::flag("STRIX_H3_TE_GEMM_PIPE", false);
+    bool pipeline = strix::envcfg::flag("STRIX_H3_TE_GEMM_PIPE", true);
     bool expand_tiled = false;
     void expand(const Linear& l, _Float16* dst) const {
         const dim3 grid((l.k / 16U + 15U) / 16U, (l.n + 15U) / 16U);
@@ -466,32 +484,49 @@ const char* TextEncoder::requested_identity() { return text_identity(requested_s
 
 std::unique_ptr<TextEncoder> TextEncoder::load(const std::string& dir, int n_layers) {
     const auto t0 = std::chrono::steady_clock::now();
-    std::vector<std::string> names{"te-embed.safetensors"};
     if (n_layers <= 0) throw std::invalid_argument("te load: n_layers");
-    for (int L = 0; L < n_layers; ++L) {
-        char name[64];
-        std::snprintf(name, sizeof name, "te-blk.%02d.safetensors", L);
-        names.emplace_back(name);
+    const bool comfy = is_comfy_single_file(dir);
+    std::shared_ptr<SafetensorsFile> comfy_file;
+    std::unique_ptr<PackCheck> check;
+    PackManifest comfy_manifest;
+    if (comfy) {
+        comfy_file = std::make_shared<SafetensorsFile>(dir);
+        comfy_manifest = read_comfy_manifest(*comfy_file);
+    } else {
+        std::vector<std::string> names{"te-embed.safetensors"};
+        for (int L = 0; L < n_layers; ++L) {
+            char name[64];
+            std::snprintf(name, sizeof name, "te-blk.%02d.safetensors", L);
+            names.emplace_back(name);
+        }
+        check = std::make_unique<PackCheck>(dir, std::move(names));
     }
-    PackCheck check(dir, names);
+    const PackManifest& m = comfy ? comfy_manifest : check->manifest();
     {
-        const auto& m = check.manifest();
         const bool geom = m.hidden == kHidden && m.ffn == kFfn && m.n_heads == kHeads && m.n_kv_heads == kKvHeads &&
                           m.head_dim == kHeadDim && m.n_layers == 50 && m.rope_theta == 5000000.0 && m.rms_eps == 1e-6 &&
                           !m.final_norm && m.mrope_interleaved && m.mrope_sections == std::vector<std::int64_t>{24, 20, 20};
-        if (!geom) throw PackError("te pack: te-pack.json geometry does not match the engine (Qwen3-VL-32B, 50 layers)");
+        if (!geom) throw PackError("te pack: geometry does not match the engine (Qwen3-VL-32B, 50 layers)");
         if (n_layers > m.n_layers) throw std::invalid_argument("te load: more layers than the pack has");
     }
     std::unique_ptr<TextEncoder> te(new TextEncoder());
     auto& im = *te->impl_;
-    im.pack_sha256 = check.manifest().json_sha256;
+    im.pack_sha256 = m.json_sha256;
     ck(hipStreamCreateWithFlags(&im.stream, hipStreamNonBlocking), "stream");
-    im.expand_tiled = strix::envcfg::flag("STRIX_H3_TE_EXPAND_TILED", false);
+    im.expand_tiled = strix::envcfg::flag("STRIX_H3_TE_EXPAND_TILED", true);
     im.split = requested_split();
-    {
+    if (comfy) {
+        const auto& q = comfy_file->expect("model.embed_tokens.weight", "I8", {});
+        if (q.shape.size() != 2 || q.shape[1] != kHidden || q.shape[0] != m.vocab)
+            throw PackError("te comfy: model.embed_tokens.weight geometry");
+        im.embed_q = comfy_file->read_vector<std::int8_t>("model.embed_tokens.weight", "I8", {q.shape[0], kHidden});
+        const auto& sc = comfy_file->expect("model.embed_tokens.weight_scale", "F32", {});
+        if (sc.elements() != q.shape[0]) throw PackError("te comfy: model.embed_tokens.weight_scale geometry");
+        im.embed_scale = comfy_file->read_vector<float>("model.embed_tokens.weight_scale", "F32", sc.shape);
+    } else {
         SafetensorsFile e(dir + "/te-embed.safetensors");
         const auto& q = e.expect("tok_embd.q", "I8", {});
-        if (q.shape.size() != 2 || q.shape[1] != kHidden || q.shape[0] != check.manifest().vocab)
+        if (q.shape.size() != 2 || q.shape[1] != kHidden || q.shape[0] != m.vocab)
             throw PackError("te pack: tok_embd.q geometry");
         im.embed_q = e.read_vector<std::int8_t>("tok_embd.q", "I8", {q.shape[0], kHidden});
         im.embed_scale = e.read_vector<float>("tok_embd.scale", "F32", {q.shape[0]});
@@ -502,15 +537,19 @@ std::unique_ptr<TextEncoder> TextEncoder::load(const std::string& dir, int n_lay
         // including the partially admitted last layer on an exception.
         std::unique_ptr<core::HipWeightUploader> uploader;
         std::unique_ptr<core::WeightLoadQueue> queue;
-        if (strix::envcfg::flag("STRIX_H3_TE_UPLOAD_BATCH", false)) {
+        if (strix::envcfg::flag("STRIX_H3_TE_UPLOAD_BATCH", true)) {
             uploader = std::make_unique<core::HipWeightUploader>();
             queue = std::make_unique<core::WeightLoadQueue>(*uploader, core::WeightLoadOptions{});
         }
         for (int L = 0; L < n_layers; ++L) {
-            char name[64];
-            std::snprintf(name, sizeof name, "/te-blk.%02d.safetensors", L);
             Layer& layer = im.layers.emplace_back();
-            load_layer(layer, dir + name, queue.get());
+            if (comfy) {
+                load_layer(layer, comfy_file, L, queue.get());
+            } else {
+                char name[64];
+                std::snprintf(name, sizeof name, "/te-blk.%02d.safetensors", L);
+                load_layer(layer, std::make_shared<SafetensorsFile>(dir + name), -1, queue.get());
+            }
             for (const auto& allocation : layer.storage) im.bytes += allocation.n;
         }
         if (queue) queue->publish();
@@ -520,7 +559,7 @@ std::unique_ptr<TextEncoder> TextEncoder::load(const std::string& dir, int n_lay
     im.w_gu = DeviceBuffer(std::size_t(2 * kFfn) * kHidden * 2);
     im.w_down = DeviceBuffer(std::size_t(kHidden) * kFfn * 2);
     im.bytes += im.w_qkv.n + im.w_o.n + im.w_gu.n + im.w_down.n;
-    check.finish();  // SHA-256 of every file read (STRIX_H3_TE_VERIFY=0 skips the hashes)
+    if (check) check->finish();  // SHA-256 of every file read (STRIX_H3_TE_VERIFY=0 skips the hashes)
     im.load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return te;
 }
@@ -897,7 +936,7 @@ std::vector<float> gemm_rows(const std::vector<float>& x, const std::vector<floa
     std::vector<float> sc(n, 1.0F);
     DeviceBuffer ds = upload(sc.data(), sc.size() * 4);
     panel_gemm::launch<false>(dw.as<_Float16>(), da.as<_Float16>(), rows, n, k, ds.as<float>(), nullptr, dout.as<float>(),
-                              split, strix::envcfg::flag("STRIX_H3_TE_GEMM_PIPE", false), nullptr);
+                              split, strix::envcfg::flag("STRIX_H3_TE_GEMM_PIPE", true), nullptr);
     launched("probe gemm");
     std::vector<float> o(std::size_t(rows) * n);
     ck(hipMemcpy(o.data(), dout.p, o.size() * 4, hipMemcpyDeviceToHost), "download");
@@ -967,7 +1006,7 @@ struct VisionTower::Impl {
     std::vector<VMerger> deep;
     std::uint64_t bytes = 0;
 
-    bool pipeline = strix::envcfg::flag("STRIX_H3_TE_GEMM_PIPE", false);
+    bool pipeline = strix::envcfg::flag("STRIX_H3_TE_GEMM_PIPE", true);
     bool query_group = false;
     bool split = true;  // vision tower: split-A by default (env STRIX_H3_TE_VSPLIT=0 disables)
     std::size_t plane(unsigned rows, unsigned stride) const { return split ? std::size_t(rows) * stride : 0; }
@@ -1009,21 +1048,26 @@ VisionTower::~VisionTower() {
 }
 
 std::unique_ptr<VisionTower> VisionTower::load(const std::string& dir) {
-    PackCheck check(dir, {"te-vision.safetensors"});
+    const bool comfy = is_comfy_single_file(dir);
+    std::unique_ptr<PackCheck> check;
+    if (!comfy) check = std::make_unique<PackCheck>(dir, std::vector<std::string>{"te-vision.safetensors"});
     std::unique_ptr<VisionTower> vt(new VisionTower());
     auto& im = *vt->impl_;
     ck(hipStreamCreateWithFlags(&im.stream, hipStreamNonBlocking), "stream");
-    im.query_group = strix::envcfg::flag("STRIX_H3_TE_VISION_GROUP", false);
+    im.query_group = strix::envcfg::flag("STRIX_H3_TE_VISION_GROUP", true);
     if (const char* sp = ::strix::levers::raw("STRIX_H3_TE_VSPLIT"); sp && sp[0] == '0') im.split = false;
-    SafetensorsFile f(dir + "/te-vision.safetensors");
-    im.patch = load_vlinear(f, "v.patch_embed.proj", im.stream, {1152, 3, 2, 16, 16});
+    SafetensorsFile f(comfy ? dir : (dir + "/te-vision.safetensors"));
+    const auto vkey = [&](const std::string& k) { return comfy ? comfy_vision_name(k) : k; };
+    if (comfy && !f.has(vkey("v.patch_embed.proj.weight")))
+        throw PackError("te comfy: vision tower tensors (visual.*) are absent in " + dir);
+    im.patch = load_vlinear(f, vkey("v.patch_embed.proj"), im.stream, {1152, 3, 2, 16, 16});
     {
-        const auto raw = f.read_vector<std::uint16_t>("v.pos_embed.weight", "BF16", {2304, 1152});
+        const auto raw = f.read_vector<std::uint16_t>(vkey("v.pos_embed.weight"), "BF16", {2304, 1152});
         im.pos_embed.resize(raw.size());
         for (std::size_t i = 0; i < raw.size(); ++i) im.pos_embed[i] = host_bf16(raw[i]);
     }
     for (int b = 0; b < 27; ++b) {
-        const std::string p = "v.blocks." + std::to_string(b) + ".";
+        const std::string p = vkey("v.blocks." + std::to_string(b) + ".");
         VBlock blk;
         blk.n1w = upload_bf16_as_float(f, p + "norm1.weight", 1152);
         blk.n1b = upload_bf16_as_float(f, p + "norm1.bias", 1152);
@@ -1037,18 +1081,19 @@ std::unique_ptr<VisionTower> VisionTower::load(const std::string& dir) {
         im.blocks.push_back(std::move(blk));
     }
     const auto merger = [&](const std::string& p, unsigned width) {
+        const std::string vp = vkey(p);
         VMerger m;
-        m.nw = upload_bf16_as_float(f, p + ".norm.weight", width);
-        m.nb = upload_bf16_as_float(f, p + ".norm.bias", width);
-        m.fc1 = load_vlinear(f, p + ".linear_fc1", im.stream, {4608, 4608});
-        m.fc2 = load_vlinear(f, p + ".linear_fc2", im.stream, {5120, 4608});
+        m.nw = upload_bf16_as_float(f, vp + ".norm.weight", width);
+        m.nb = upload_bf16_as_float(f, vp + ".norm.bias", width);
+        m.fc1 = load_vlinear(f, vp + ".linear_fc1", im.stream, {4608, 4608});
+        m.fc2 = load_vlinear(f, vp + ".linear_fc2", im.stream, {5120, 4608});
         m.norm_width = width;
         im.bytes += m.fc1.panels.n + m.fc2.panels.n;
         return m;
     };
     im.merger = merger("v.merger", 1152U);
     for (int d = 0; d < 3; ++d) im.deep.push_back(merger("v.deepstack_merger_list." + std::to_string(d), 4608U));
-    check.finish();
+    if (check) check->finish();
     return vt;
 }
 

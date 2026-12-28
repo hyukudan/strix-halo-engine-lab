@@ -1,7 +1,9 @@
 #pragma once
-// Qwen4 35B-A3B binding of the shared image prompt hooks (strix/vision/image_prompt.hpp, the HIP / CUDA image rows
-// splice and per-row rotary table): spec values only, from the generated model header (models/qwen4-35b-a3b.toml
-// [vision] and [rope]). Header only, no device code.
+// Qwen image-prompt bindings for the shared image prompt hooks (strix/vision/image_prompt.hpp, the HIP / CUDA image
+// rows splice and per-row rotary table): spec values only, from the generated model headers (models/qwen4-35b-a3b.toml
+// [vision] and [rope], models/qwen3.8-27b.toml [dims] / [attention.full] + config.json vision fields). Header only,
+// no device code.
+#include "strix/model_data/qwen3_8_27b.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/vision/image_prompt.hpp"
 #include "strix/vision/mrope.hpp"
@@ -30,5 +32,28 @@ namespace strix::qwen_vision {
 }
 // The axis of each of the 32 rotary pairs (rotary width 64).
 [[nodiscard]] inline std::array<std::uint8_t, 32> qwen4_rotary_axis() { return vision::mrope_axis_table<32>(qwen4_mrope_sections()); }
+
+// Qwen3.8-27B (Qwen3_5ForConditionalGeneration config.json: image_token_id 248056, out_hidden_size 5120,
+// mrope_section [11, 11, 10], mrope_interleaved true, rotary width 64).
+inline constexpr std::uint32_t kQwen38ImageTokenId = 248056U;
+inline constexpr std::uint32_t kQwen38VisionStartTokenId = 248053U;
+inline constexpr std::uint32_t kQwen38VisionEndTokenId = 248054U;
+
+[[nodiscard]] inline vision::ImagePromptBinding qwen38_27b_image_prompt_binding() {
+    namespace md = model_data::qwen3_8_27b;
+    vision::ImagePromptBinding b;
+    b.width = static_cast<std::uint32_t>(md::dims::hidden);
+    b.image_token = kQwen38ImageTokenId;
+    b.multi_axis = true;
+    return b;
+}
+[[nodiscard]] inline vision::MropeSections qwen38_27b_mrope_sections() {
+    static_assert(11U + 11U + 10U == model_data::qwen3_8_27b::attention::full::rope_dim / 2);
+    return {{11U, 11U, 10U}, true};
+}
+// The axis of each of the 32 rotary pairs (rotary width 64).
+[[nodiscard]] inline std::array<std::uint8_t, 32> qwen38_27b_rotary_axis() {
+    return vision::mrope_axis_table<32>(qwen38_27b_mrope_sections());
+}
 
 }  // namespace strix::qwen_vision

@@ -35,4 +35,13 @@ template<class Read>
     return out;
 }
 
+[[nodiscard]] inline std::string usb4_completion_mode(std::string_view driver_state) {
+    constexpr std::string_view key = "completion_inferred=";
+    const auto pos = driver_state.find(key);
+    if (pos == std::string_view::npos) return "unknown";
+    const auto start = pos + key.size();
+    const auto end = driver_state.find(' ', start);
+    return std::string(driver_state.substr(start, end == std::string_view::npos ? end : end - start));
+}
+
 } // namespace strix::dist

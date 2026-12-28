@@ -204,6 +204,7 @@ void HybridJoin::project_sum(const OutputProjection& projection) {
     case 2U: launch.template operator()<2U>(); break;
     case 4U: launch.template operator()<4U>(); break;
     case 8U: launch.template operator()<8U>(); break;
+    case 16U: launch.template operator()<16U>(); break;
     default: throw std::invalid_argument("unsupported output projection height");
     }
     hip_check(hipGetLastError());
@@ -238,7 +239,7 @@ void HybridJoin::project_columns(const OutputProjection& projection) {
         p.failure = s.status.data();
         for (unsigned r = 0; r < Rows; ++r) p.input[r] = projection.input[r];
         gather(heads);
-        if constexpr (Rows == 4U || Rows == 8U) {
+        if constexpr (Rows == 4U || Rows == 8U || Rows == 16U) {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(
                 q8_rows::project_wide_rows_coef_kernel<Q8ColumnImage<Rows>, 4U, 4U, 4U, true>),
                 dim3(half / 4U), dim3(32U * (Rows / 4U)), 0, stream, p);
@@ -258,6 +259,7 @@ void HybridJoin::project_columns(const OutputProjection& projection) {
     case 2U: launch.template operator()<2U>(); break;
     case 4U: launch.template operator()<4U>(); break;
     case 8U: launch.template operator()<8U>(); break;
+    case 16U: launch.template operator()<16U>(); break;
     default: throw std::invalid_argument("unsupported output projection height");
     }
 }

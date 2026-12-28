@@ -28,6 +28,11 @@ inline constexpr const char* kIdentity = "cuda-trellis-experts-k21-v1";
 // Draft arithmetic identity. One ascending-K m16n8k16 FP32 accumulator
 // chain replaces the split core above. Transform and finish order stay fixed.
 inline constexpr const char* kMmaIdentity = "cuda-trellis-experts-k21-mma-v1";
+// Draft per-group dispatch (Table::mma_min_rows): a union group of at least mma_min_rows entries runs the kMmaIdentity
+// core, a smaller group the split core of kIdentity; transforms and finishes are those of the chosen core. The bits of
+// an entry depend on its group's population, so the identity carries the threshold ("...-mixed-v1:<rows>"). A window
+// whose groups all stay below the threshold (decode and verify windows of fewer rows) gives kIdentity's bits.
+inline constexpr const char* kMixedIdentity = "cuda-trellis-experts-k21-mixed-v1";
 inline constexpr unsigned kRowChunk = 8;        // entries of one expert sharing every decoded tile
 inline constexpr unsigned kDescBitsShift = 56;  // descriptor word: byte offset | K << 56
 inline constexpr std::uint64_t kDescOffsetMask = (std::uint64_t{1} << kDescBitsShift) - 1U;
@@ -43,6 +48,7 @@ struct Table {
     std::uint32_t hidden = 0, inter = 0;          // multiples of 128; H / 16 and I / 16 divisible by the splits
     std::uint32_t gate_splits = 0, down_splits = 0;
     bool mma = false;  // requires both split counts to be one
+    std::uint32_t mma_min_rows = 0;  // > 0 (needs !mma): per-group dispatch, kMixedIdentity; 0 = off
 };
 
 // Routed entries grouped by expert (the MoeRoutes form of the engine's routes): union slot j < counts[0] holds the
@@ -55,6 +61,17 @@ struct Groups {
     const std::uint32_t* slots = nullptr;
     const std::uint32_t* counts = nullptr;
     std::uint32_t max_union = 0;
+};
+
+// Single-pass ordered combine. order contains absolute raw slots in ascending
+// expert order. The optional four-stream HC output can alias its residual.
+struct Combine {
+    const float *shared, *weights;
+    const std::uint32_t *order, *low_counts;
+    std::uint32_t top_k;
+    float* out;
+    const float *hc_residual, *hc_mixes;
+    float *hc_out, *hc_pre_carry;
 };
 
 struct View {
@@ -75,6 +92,10 @@ struct Scratch {
     float* gate_up_part = nullptr;
     std::uint16_t* down_in = nullptr;
     float* down_part = nullptr;
+    std::uint32_t* inverse = nullptr;  // [slot] -> grouped entry
+    // Mixed only. Each list has a count followed by grouped indices.
+    std::uint32_t *split_groups = nullptr, *mma_groups = nullptr;
+    std::uint8_t* use_mma = nullptr;  // [grouped entry]
 };
 [[nodiscard]] std::size_t workspace_bytes(const Table& t, std::uint32_t entries) noexcept;
 [[nodiscard]] Scratch scratch_views(const Table& t, std::uint32_t entries, void* workspace) noexcept;
@@ -82,5 +103,9 @@ struct Scratch {
 // Throws std::invalid_argument on a geometry the kernels do not cover.
 void validate(const Table& t);
 void enqueue(const View& v, cudaStream_t stream);
+// Instead of enqueue: production through down partials, then the shared
+// expert join on the caller's stream, then the fused finish (no raw slots).
+void enqueue_partials(const View& v, cudaStream_t stream);
+void enqueue_combine(const View& v, const Combine& c, cudaStream_t stream);
 
 }  // namespace strix::cuda::core::trellis_experts

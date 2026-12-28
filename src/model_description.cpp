@@ -308,6 +308,15 @@ const Value* ModelDescription::find(std::string_view path) const noexcept {
 
 ModelDescription parse(std::string_view text, TableSyntax syntax) { return Parser(text, syntax).run(); }
 
+std::optional<std::uint64_t> default_context(const ModelDescription& description) {
+    const auto* value = description.find("default_context");
+    if (!value) return std::nullopt;
+    const auto* number = std::get_if<std::int64_t>(&value->data);
+    if (!number || *number <= 0)
+        throw std::invalid_argument("default_context must be a positive integer");
+    return static_cast<std::uint64_t>(*number);
+}
+
 ModelDescription load(const std::string& path, TableSyntax syntax) {
     std::ifstream input(path, std::ios::binary);
     if (!input) throw std::runtime_error("cannot open model description: " + path);

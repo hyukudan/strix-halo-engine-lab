@@ -1,3 +1,5 @@
+#include "strix/spec/device_accept.hpp"
+#include "strix/spec/verify/chained_verify.hpp"
 #include "strix/serve/slot_windows.hpp"
 #include "../../../device/hip_cost_identity.hpp"
 #include "strix/env_flags.hpp"
@@ -157,13 +159,17 @@ struct HipMtpWindowVerifier::Impl {
     // Min-p controller (D-022): owner cost per cycle (draft included), serial cost per emitted token,
     // per-bin acceptance; host logic in MtpMinPWindowController.
     float min_probability=0.0F;
+    float depth1_min_probability=0.0F;
     // Candidate rows from `external_first` on were proposed by another source (context n-grams) with
     // their own learned acceptance: used to size the next window, never fed to the draft calibration.
     std::size_t external_first=SIZE_MAX;
     std::vector<double> external;
+    bool external_block_pass=false;
     bool timing_independent=false;
+    bool block_bound=false;
     HipMtpWindowVerificationPolicy::WindowAgreement agree_window;
     std::vector<float> sampled_logits;
+    std::vector<float> transaction_logits;
     struct DeviceAccept {
         HipMtpDeviceAccept* owner = nullptr;
         std::uint64_t epoch = 0;
@@ -227,16 +233,16 @@ struct HipMtpWindowVerifier::Impl {
     HipMtpTargetWindowCapture::TransactionSelection transaction_selection(MtpSelectionTransaction& transaction,
         void* stream,std::span<const std::uint32_t> candidates,std::uint32_t rows,std::uint32_t budget,
         std::span<const std::uint32_t> eos) {
-        return [&transaction,stream,candidates,rows,budget,eos,host=std::vector<float>{},vocab=target->model().vocab_size](
-            std::span<const ExecutionBufferAddress> logits,std::span<const HipGreedyRowsReply> replies) mutable {
+        return [this,&transaction,stream,candidates,rows,budget,eos,vocab=target->model().vocab_size](
+            std::span<const ExecutionBufferAddress> logits,std::span<const HipGreedyRowsReply> replies) {
             return walk_mtp_selection(candidates,rows,budget,eos,[&](std::size_t r) {
                 const auto t0=std::chrono::steady_clock::now();
                 struct Timed {MtpSelectionTransaction& t;std::chrono::steady_clock::time_point t0;
                     ~Timed(){t.note_row_ns(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-t0).count()));}}
                     timed{transaction,t0};
                 if(r<replies.size()) if(const auto known=transaction.select_known(replies[r].token,replies[r].status)) return *known;
-                read_hip_logits_row(logits[r],static_cast<std::uint32_t>(vocab),stream,host);
-                return transaction.select(host);
+                read_hip_logits_row(logits[r],static_cast<std::uint32_t>(vocab),stream,transaction_logits);
+                return transaction.select(transaction_logits);
             });
         };
     }
@@ -257,12 +263,25 @@ struct HipMtpWindowVerifier::Impl {
             std::vector<TokenDecision> decisions;
             if(device_token_sampling_enabled(sampler->policy())) {
                 // Every row on the device at once; the stopping rule of TokenSampler::decide_rows on the results.
-                if(!device_sampler) device_sampler=std::make_unique<HipTokenSamplerDevice>(static_cast<std::uint32_t>(vocabulary),8U);
+                if(!device_sampler) device_sampler=std::make_unique<HipTokenSamplerDevice>(static_cast<std::uint32_t>(vocabulary),spec::sampled_window_max_rows);
                 std::vector<DeviceSampleRow> device_rows(n);
                 for(std::uint32_t r=0;r<n;++r) device_rows[r]={logits[r],first+r,r<drafts.size()?&drafts[r]:nullptr};
-                auto all=device_sampler->decide(*sampler,device_rows,stream);
+                std::vector<TokenDecision> all;
+                if(n>1U && n<=spec::sampled_window_max_rows && drafts.size()==n-1U &&
+                   eos.size()<=spec::sampled_window_max_stops && !sampler->coupled() &&
+                   !sampler->rng_digest() && spec::deferred_bonus_enabled()) {
+                    const DeviceSampleWindow batch{{sampler.get(),device_rows},eos};
+                    spec::SampledWindowResult result{};
+                    device_sampler->decide_windows({&batch,1U},{&result,1U},stream);
+                    if(result.keep) {
+                        for(std::uint32_t r=0;r+1U<result.keep;++r)
+                            all.push_back({drafts[r].token,true,true,false});
+                        all.push_back(result.last);
+                    }
+                }
+                if(all.empty()) all=device_sampler->decide(*sampler,device_rows,stream);
                 sampler->begin_window();
-                for(std::uint32_t r=0;r<n;++r) {
+                for(std::uint32_t r=0;r<all.size();++r) {
                     sampler->force_rejection(all[r],r); // test-only switch; a no-op by default
                     decisions.push_back(all[r]);sampler->count(all[r]);
                     if(!device_rows[r].draft || !all[r].accepted || std::find(eos.begin(),eos.end(),all[r].token)!=eos.end()) break;
@@ -377,12 +396,14 @@ struct HipMtpWindowVerifier::Impl {
          maximum_history_intervals(policy.capture.maximum_history_intervals),bounded(policy.bounded_window_rollback),
          require_width_identity(policy.require_width_identity),width_proof(std::move(policy.width_proof)),
          width_identities(std::move(policy.width_identities)),min_probability(policy.min_probability),
+         depth1_min_probability(policy.depth1_min_probability.value_or(policy.min_probability)),
          timing_independent(policy.timing_independent_schedule),agree_window(std::move(policy.agree_window)) {
         require(target && resource_owner && resources.session_state_layout && !w.empty() &&
             resources.session_state_memory==&target->memory_owner()->state() &&
             resources.scratch==&target->memory_owner()->scratch() &&
             resources.model_weights==&target->weights_owner()->binding() &&
-            min_probability>=0.0F && min_probability<=1.0F,"MTP window verifier requires actual target owners");
+            min_probability>=0.0F && min_probability<=1.0F &&
+            depth1_min_probability>=0.0F && depth1_min_probability<=1.0F,"MTP window verifier requires actual target owners");
         for(const auto& candidate:w) require(!!candidate,"MTP window verifier requires actual closed all-row target owners");
         std::sort(w.begin(),w.end(),[](const auto& a,const auto& b){return a->logical_rows()<b->logical_rows();});
         for(const auto& candidate:w) {
@@ -415,11 +436,13 @@ struct HipMtpWindowVerifier::Impl {
             const auto model=cost && std::string_view(cost)=="legacy"?MtpWindowCostEstimate::Model::legacy:MtpWindowCostEstimate::Model::robust;
             std::vector<std::uint32_t> rows;for(const auto& o:owners) rows.push_back(o.rows);
             minp=std::make_unique<MtpMinPWindowController>(std::move(rows),min_probability,model,64,timing_independent,price_draft_steps);
+            minp->set_depth1_min_probability(depth1_min_probability);
         }
         if(prefix && mtp_depth_controller_enabled() && !timing_independent) {
             require(!target->token_sampler(),"depth MTP controller requires greedy selection");
             std::vector<std::uint32_t> rows;for(const auto& o:owners)rows.push_back(o.rows);
             depth=std::make_unique<MtpDepthWindowController>(std::move(rows),min_probability,mtp_depth_domain_prior());
+            depth->set_depth1_min_probability(depth1_min_probability);
         }
         // The survival controller prices options by measured time: never with a timing-independent schedule.
         survival=prefix && hip_mtp_survival_controller() && !timing_independent;
@@ -746,6 +769,9 @@ std::uint32_t HipMtpWindowVerifier::max_admitted_rows() const noexcept {
         if(impl_->width_admitted(o->rows)) return o->rows;
     return 1U;
 }
+bool HipMtpWindowVerifier::supports_chained_verify() const noexcept {
+    return impl_->prefix && !impl_->window->requires_window_verification();
+}
 std::string_view HipMtpWindowVerifier::verify_width_identity(std::uint32_t rows) const noexcept {
     return impl_->width_identity(rows);
 }
@@ -768,7 +794,8 @@ std::uint32_t HipMtpWindowVerifier::cohort_rows(const SerialSessionContext& sess
     std::uint32_t want=2U;
     if(i.min_probability>0.0F && probabilities.size()==candidates.size()) {
         std::uint32_t lead=1U;
-        while(lead-1U<probabilities.size() && probabilities[lead-1U]>=i.min_probability) ++lead;
+        while(lead-1U<probabilities.size() &&
+              probabilities[lead-1U]>=(lead-1U==0U?i.depth1_min_probability:i.min_probability)) ++lead;
         want=std::max(want,lead);
     } else want=std::max<std::uint32_t>(want,static_cast<std::uint32_t>(candidates.size())+1U);
     for(const auto& o:i.owners) if(o.rows>=want && i.fits(session,o,candidates.size(),budget)) return o.rows;
@@ -942,13 +969,15 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
             require(!sampler && q.verifier->policy_selection_admitted(),"MTP cohort policy route is not serial equivalent");
             q.transaction->reset();q.transaction->expect(q.candidates);
             p.capture->set_transaction_selection(i.transaction_selection(*q.transaction,p.capture->source_stream(),q.candidates,q.rows,
-                q.selection_rows?std::min(q.selection_rows,q.budget):q.budget,q.eos));
+                q.selection_rows?std::min(q.selection_rows,q.budget):q.budget,q.eos),q.transaction->supports_known_argmax());
         }
         // Rows past the active prefix are padding (outside the expert union) and never decided; the decisions are
         // positional (first + row), as the single-request verify's.
         const auto active=active_rows(q);
+        const bool fixed_sample=i.block_bound && sampler && !sampler->coupled() && i.prefix;
         if(sampler) p.capture->set_row_selection(i.sampled_selection(sampler,session.next_position+1U,p.capture->source_stream(),
-            active,std::min(active,q.budget),q.drafts,q.eos));
+            active,fixed_sample?std::min({active,q.budget,static_cast<std::uint32_t>(q.drafts.size()+1U)}):std::min(active,q.budget),
+            fixed_sample?q.drafts.first(std::min<std::size_t>(active-1U,q.drafts.size())):q.drafts,q.eos));
         p.greedy=!sampler && !q.transaction;
         p.pending=pending;
         if(p.greedy && !batch_candidate)
@@ -1257,6 +1286,7 @@ void HipMtpWindowVerifier::begin_session() {
         if(i.depth) {
             std::vector<std::uint32_t> rows;for(const auto& o:i.owners)rows.push_back(o.rows);
             i.depth=std::make_unique<MtpDepthWindowController>(std::move(rows),i.min_probability,mtp_depth_domain_prior());
+            i.depth->set_depth1_min_probability(i.depth1_min_probability);
         }
         for(auto& o:i.owners)o.warmed=false;
         for(auto& option:i.options)option=Impl::Option{option.owner,option.active};
@@ -1290,10 +1320,9 @@ std::uint64_t HipMtpWindowVerifier::retained_payload_bytes() const noexcept {ret
 void HipMtpWindowVerifier::set_external_rows(std::size_t first,std::span<const double> acceptance,bool block_pass) {
     auto& i=*impl_;
     require(!i.busy && i.minp,"MTP window verifier external rows are set between prefix cycles");
-    if (i.survival) {
-        i.external_first=first;
-        i.external.assign(acceptance.begin(),acceptance.end());
-    }
+    i.external_first=first;
+    i.external.assign(acceptance.begin(),acceptance.end());
+    i.external_block_pass=block_pass;
     i.minp->set_external_rows(first,acceptance,block_pass);
     if(i.depth)i.depth->set_external_rows(first,acceptance);
 }
@@ -1301,10 +1330,12 @@ void HipMtpWindowVerifier::clear_external_rows() noexcept {
     auto& i=*impl_;
     i.external_first=SIZE_MAX;
     i.external.clear();
+    i.external_block_pass=false;
     if(i.minp)i.minp->clear_external_rows();
     if(i.depth)i.depth->clear_external_rows();
 }
 void HipMtpWindowVerifier::set_external_width_adapt(bool enabled) noexcept {
+    impl_->block_bound=true;
     if(impl_->minp)impl_->minp->set_external_adaptive(enabled);
 }
 bool HipMtpWindowVerifier::worth_drafting(std::span<const float> probabilities,std::span<const float> runner_ups,
@@ -1410,8 +1441,73 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
     for(auto token:candidates)require(token<vocabulary,"MTP target candidate outside vocabulary");
     for(auto token:eos)require(token<vocabulary,"MTP target EOS outside vocabulary");
     auto is_eos=[&](std::uint32_t token){return std::find(eos.begin(),eos.end(),token)!=eos.end();};
-    require(candidates.size()<i.window->logical_rows(),"MTP verifier admits only one closed window per cycle");
+    const bool chained_candidate = candidates.size() >= i.window->logical_rows();
+    require(!chained_candidate || (supports_chained_verify() && !resident && !diagnostic && !transaction &&
+        candidates.size() <= spec::kSpecMaxDrafts),
+        "MTP verifier admits only one closed window per cycle");
     auto pending=initial.predicted_token();
+    if(chained_candidate) {
+        HipMtpVerifiedTargetRows empty;
+        if(is_eos(pending)) return empty;
+        const auto capacity=std::min(i.resources.session_state_layout->context_tokens,i.target->model().effective_max_positions());
+        require(session.next_position<capacity,"MTP verifier target context is full");
+        const auto saved_ext_first=i.external_first;
+        const auto saved_ext=i.external;
+        const bool saved_ext_pass=i.external_block_pass;
+        const std::size_t first_limit=static_cast<std::size_t>(i.window->logical_rows()-1U);
+        const auto first_cands=candidates.first(first_limit);
+        const auto first_probs=probabilities.size()==candidates.size()?probabilities.first(first_limit):std::span<const float>{};
+        const auto first_drafts=drafts.empty()?std::span<const TokenDraft>{}:drafts.first(first_limit);
+        const auto first_rups=runner_ups.size()==candidates.size()?runner_ups.first(first_limit):std::span<const float>{};
+        if(saved_ext_first<first_limit && !saved_ext.empty()) {
+            const auto take=std::min(saved_ext.size(),first_limit-saved_ext_first);
+            set_external_rows(saved_ext_first,std::span<const double>(saved_ext).first(take),saved_ext_pass);
+        } else {
+            clear_external_rows();
+        }
+        auto out=verify(session,dispatcher,initial,first_cands,budget,eos,first_probs,first_drafts,first_rups,nullptr,nullptr);
+        if(out.emitted_tokens.empty() || out.accepted_candidates!=first_limit ||
+           out.emitted_tokens.size()>=budget || is_eos(out.emitted_tokens.back()) ||
+           session.next_position>=capacity)
+            return out;
+        // Window 1's bonus token evaluates candidates[first_limit].
+        ++out.verified_candidates;
+        if(out.emitted_tokens.back()!=candidates[first_limit]) return out;
+        ++out.accepted_candidates;
+        std::exchange(out.device_seed,{}).collect_feedback();
+        const std::size_t next_off=first_limit+1U;
+        const auto tail_cands=candidates.subspan(next_off);
+        const auto tail_probs=probabilities.size()==candidates.size()?probabilities.subspan(next_off):std::span<const float>{};
+        const auto tail_drafts=drafts.empty()?std::span<const TokenDraft>{}:drafts.subspan(next_off);
+        const auto tail_rups=runner_ups.size()==candidates.size()?runner_ups.subspan(next_off):std::span<const float>{};
+        const auto tail_budget=budget-static_cast<std::uint32_t>(out.emitted_tokens.size());
+        if(saved_ext_first!=SIZE_MAX && !saved_ext.empty()) {
+            if(saved_ext_first<=next_off) {
+                const auto skip=next_off-saved_ext_first;
+                if(skip<saved_ext.size())
+                    set_external_rows(0U,std::span<const double>(saved_ext).subspan(skip),saved_ext_pass);
+            } else {
+                set_external_rows(saved_ext_first-next_off,saved_ext,saved_ext_pass);
+            }
+        }
+        auto tail=verify(session,dispatcher,out.committed_rows.back(),tail_cands,tail_budget,eos,
+            tail_probs,tail_drafts,tail_rups,nullptr,nullptr);
+        out.committed_rows.reserve(out.committed_rows.size()+tail.committed_rows.size());
+        for(auto& ticket:tail.committed_rows) out.committed_rows.push_back(std::move(ticket));
+        out.emitted_tokens.insert(out.emitted_tokens.end(),tail.emitted_tokens.begin(),tail.emitted_tokens.end());
+        out.accepted_candidates+=tail.accepted_candidates;
+        out.verified_candidates+=tail.verified_candidates;
+        out.target_forwards+=tail.target_forwards;
+        out.r2_dispatches+=tail.r2_dispatches;
+        out.projection_launches_saved+=tail.projection_launches_saved;
+        out.physical_rows+=tail.physical_rows;
+        out.chosen_rows+=tail.chosen_rows;
+        out.accepted_window=out.accepted_window && tail.accepted_window;
+        out.restored_checkpoint=out.restored_checkpoint || tail.restored_checkpoint;
+        out.device_seed=std::move(tail.device_seed);
+        out.target_completion=std::move(tail.target_completion);
+        return out;
+    }
     HipMtpVerifiedTargetRows out;out.committed_rows.reserve(candidates.size()+1);out.emitted_tokens.reserve(candidates.size()+1);
     if(is_eos(pending))return out;
     const auto capacity=std::min(i.resources.session_state_layout->context_tokens,i.target->model().effective_max_positions());
@@ -1422,13 +1518,23 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
     const bool pad=i.prefix && (i.min_probability>0.0F || i.survival);
     const auto room=capacity-session.next_position;
     const bool history=session.arithmetic_lineage.intervals.size()<i.maximum_history_intervals;
-    const bool survival=i.survival && probabilities.size()==candidates.size();
+    const bool fixed_sample=i.block_bound && sampler && !sampler->coupled() && i.prefix;
+    const bool survival=i.survival && !fixed_sample && probabilities.size()==candidates.size();
     Impl::Option* option=nullptr;Impl::Owner* owner=nullptr;
     if(resident) {
         require(!transaction && candidates.empty() && resident->position==session.next_position,
             "MTP resident verify requires the fixed greedy frontier");
         owner=i.owner_of(resident_rows(session,resident->count,budget));
         require(owner,"MTP resident window lost admission");
+    } else if(fixed_sample && !candidates.empty()) {
+        // The conditional-law planner already admitted the prefix. Cover it without
+        // a second timing-based cut or a choice based on the sampled suffix.
+        for(auto& o:i.owners) {
+            if(!history || !i.width_admitted(o.rows) || o.rows>room || o.rows>budget ||
+               (!pad && o.rows>candidates.size()+1U)) continue;
+            owner=&o;
+            if(o.rows>=candidates.size()+1U) break;
+        }
     } else if(survival) {
         option=i.survival_choose(probabilities,runner_ups,candidates.size(),[&](const Impl::Option& o){
             return i.width_admitted(o.owner->rows) && budget>=o.active && room>=o.owner->rows && history && !candidates.empty();});
@@ -1498,10 +1604,11 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
         // Sampled rows: decided in order from row 0 (the token at next_position + 1) until the first
         // row without a draft, a rejection, EOS or the budget; later rows are never accepted.
         if(sampler) capture->set_row_selection(i.sampled_selection(sampler,session.next_position+1U,capture->source_stream(),
-            active,std::min(active,budget),drafts,eos)); // padding rows are never decided
+            active,fixed_sample?std::min({active,budget,static_cast<std::uint32_t>(drafts.size()+1U)}):std::min(active,budget),
+            fixed_sample?drafts.first(std::min<std::size_t>(active-1U,drafts.size())):drafts,eos)); // padding rows are never decided
         else capture->set_row_selection({});
         if(transaction) capture->set_transaction_selection(i.transaction_selection(*transaction,capture->source_stream(),
-            candidates,diagnostic?1U:active,budget,eos));
+            candidates,diagnostic?1U:active,budget,eos),transaction->supports_known_argmax());
     }
     // The selection borrows this call's locals: never leave it attached past the call.
 
@@ -1521,7 +1628,7 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
                 ? i.arm_device_accept(*owner,*capture,previous.next_position,pending,candidates,active,budget,eos,resident) : Impl::DeviceAccept{};
             host_phase_mark("4 verify prologue");
             ++out.target_forwards;
-            std::array<std::uint32_t,8> completed_inputs{};
+            std::array<std::uint32_t,spec::kSpecMaxVerifyRows> completed_inputs{};
             auto native=[&] {
                 if(resident) return owner->window->execute_mtp_resident(session,pending,*resident,capture);
                 std::vector<std::uint32_t> inputs;inputs.reserve(rows);inputs.push_back(pending);
@@ -1623,7 +1730,10 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
                 index<drafts.size()?&drafts[index]:nullptr,
                 transaction?HipMtpHostRowSelector{[&](auto row){
                     try{return transaction->select(row);}catch(const MtpSelectionError& e){out.selection_failure=e.what();return 0U;}
-                }}:HipMtpHostRowSelector{});
+                }}:HipMtpHostRowSelector{},
+                transaction && transaction->supports_known_argmax()?HipMtpKnownRowSelector{[&](std::uint32_t tok,std::uint32_t status) -> std::optional<std::uint32_t> {
+                    try{return transaction->select_known(tok,status);}catch(const MtpSelectionError& e){out.selection_failure=e.what();return 0U;}
+                }}:HipMtpKnownRowSelector{});
             attempted_target=true;
             if(out.selection_failure.has_value())break;
             pending=ticket.predicted_token();out.committed_rows.push_back(std::move(ticket));out.emitted_tokens.push_back(pending);

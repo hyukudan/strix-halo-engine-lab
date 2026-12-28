@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/weight/admission.hpp"
+#include "strix/weight/formats/int4_g128.hpp"
 #include "strix/weight/formats/microscaled_matrix.hpp"
 
 #include <filesystem>
@@ -32,7 +33,10 @@ struct PackMatrixSource {
     // "<module>.weight", F8_E8M0 [ceil(rows / 32), ceil(columns / 32)]); value = e4m3(code) * 2^(scale - 127).
     // mxfp4 (I8 [rows, columns / 2], two E2M1 codes per byte, low nibble first, one E8M0 per 32 columns of a row)
     // binds its scale plane as "<name>_scale_inv" or as that sibling "<module>.scale".
-    enum class Encoding { bf16, mxfp4, fp8_block, nvfp4, mxfp8, exl3, q8_0, gguf_expert, fp8_block32 };
+    // int4_g128: compressed-tensors symmetric INT4 group-128 pack-quantized matrix (I32 [rows, columns / 8], 8 nibbles
+    // per word, signed value = nibble - 8, with BF16/F16/F32 scales [rows, columns / 128] in "<base>.weight_scale" or
+    // fused rank-3 bank "*_packed" + "*_scale").
+    enum class Encoding { bf16, mxfp4, fp8_block, nvfp4, mxfp8, exl3, q8_0, gguf_expert, fp8_block32, int4_g128 };
     Encoding encoding{};
     std::size_t rows{}, columns{};
     Slice codes{}, scales{};
@@ -48,6 +52,9 @@ struct PackMatrixSource {
     // together with "<base>.suh" and "<base>.svh".
     Slice output_scales{};
     std::uint32_t ggml_type{};
+    // Scale element type for fp8_block (F32 / BF16 / F16; none defaults to F32 for legacy struct literals) and
+    // int4_g128 (F32 / BF16 / F16).
+    int4_g128::ScaleDtype scale_dtype{};
 
     static Status bind(const PackCheckpoint&, const RawTensor&, PackMatrixSource&);
     static Status bind(const microscaled::MatrixView&, microscaled::RowOrder, std::size_t first,
@@ -61,6 +68,16 @@ struct PackMatrixSource {
 Status bind_pack_bank(const PackCheckpoint&, const RawTensor&, microscaled::RowOrder,
                       microscaled::ExpertSlabView&);
 Status pack_expert(const microscaled::ExpertSlabView&, std::size_t expert, PackMatrixSource&);
+// Bind one rank-3 fused compressed-tensors INT4 g128 expert bank ("*_packed" I32 [E, rows, cols/8] + "*_scale").
+struct Int4G128BankView {
+    std::size_t experts{}, rows{}, columns{};
+    Slice codes{}, scales{};
+    int4_g128::ScaleDtype scale_dtype{};
+};
+Status bind_int4_g128_bank(const PackCheckpoint&, const RawTensor&, Int4G128BankView&);
+Status pack_int4_g128_expert(const Int4G128BankView&, std::size_t expert, PackMatrixSource&);
+Status pack_int4_g128_expert_rows(const Int4G128BankView&, std::size_t expert, std::size_t first_row,
+                                  std::size_t row_count, PackMatrixSource&);
 // GGUF banks are indexed in logical [expert, output, input] order.
 Status pack_gguf_expert(const RawTensor&, std::size_t expert, PackMatrixSource&);
 // Exact matrix names take precedence over the canonical bank#expert spelling.

@@ -315,10 +315,27 @@ std::shared_ptr<HipMtpTargetHidden> HipMtpTargetHidden::create(
 HipMtpTargetHiddenTicket HipMtpTargetHidden::execute_serial(
     SerialSessionContext& session,const ExecutionRuntimeResources& resources,
     DirectLaunchDispatcher& dispatcher,std::uint32_t token,const TokenDraft* draft,
-    const HipMtpHostRowSelector& host_selector) {
+    const HipMtpHostRowSelector& host_selector,
+    const HipMtpKnownRowSelector& known_selector) {
     auto ticket=execute_serial_unselected(session,resources,dispatcher,token,draft,!!host_selector);
     if(host_selector) {
         auto& i=*impl_;
+        if(known_selector) {
+            HipGreedyRowsReply reply{};
+            try {
+                reply=i.selector->select_reply(i.logits,static_cast<std::uint32_t>(i.model->vocab_size),
+                    ticket.lease_->position,++i.epoch);
+            } catch(...) {
+                i.failed=true;i.guard->recover_or_fail_stop();
+                session.health=SerialSessionHealth::poisoned;session.arithmetic_lineage.tainted=true;
+                throw;
+            }
+            if(const auto known=known_selector(reply.token,reply.status)) {
+                if(*known>=i.model->vocab_size) throw std::invalid_argument("host row selector token outside vocabulary");
+                std::const_pointer_cast<HipMtpTargetHiddenTicket::Lease>(ticket.lease_)->predicted=*known;
+                return ticket;
+            }
+        }
         try {
             read_hip_logits_row(i.logits,static_cast<std::uint32_t>(i.model->vocab_size),i.stream,i.sampled_logits);
         } catch(...) {

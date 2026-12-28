@@ -132,6 +132,7 @@ struct MtpServeRequest {
     std::string cache_conversation;
     std::span<const std::uint32_t> prompt;
     std::uint32_t stable_prefix = 0; // GenerationJob::stable_prefix: the prompt's root mark (prefix_root_capture)
+    std::uint32_t ephemeral_prefix = 0; // GenerationJob::ephemeral_prefix: intra-request RAM-only shared prefix mark
     std::optional<std::uint64_t> prefix_intermediate_limit = {};
     std::vector<std::uint32_t> message_starts = {};
     std::uint64_t max_tokens = 0;
@@ -428,10 +429,10 @@ struct MtpDecodeTargetParents final {
         // its final bilateral vote and the pipe). Null or empty: the boundary agreed a solo route.
         std::unique_ptr<qwen_pp::PairTransport>* pair_link = nullptr;
     } tiled;
-    // A block drafter bound as the external proposal source of this state's greedy cycles
+    // A block drafter bound as the external proposal source of this state's unconstrained cycles
     // (HipMtpGreedyRuntime::set_block_proposer; apps/qwen_dflash_binding.hpp, --dflash): the proposer and the taps
     // of every target row of this state (serial rows of the target producer, the verify windows' rows; the tiled
-    // prompt's block rows through tiled.tap_rows). Unset: no proposer and no tap. Greedy unconstrained cycles only.
+    // prompt's block rows through tiled.tap_rows). Unset: no proposer and no tap. Coupled sampling keeps the chain.
     struct BlockDraft {
         std::shared_ptr<spec::BlockProposer> proposer;
         // The proposer adapts its width (block-width-adapt-v1). The window owner's width choice for these cycles
@@ -562,6 +563,8 @@ inline std::string rtx_import_receipt(const PrefixStateCacheRequestStats& q) {
        <<",\"restore_ms\":"<<q.rtx_restore_ms<<",\"verify_ms\":"<<q.rtx_verify_ms<<",\"sha_ok\":"<<(q.rtx_sha_ok?"true":"false")
        <<",\"manifest_sha256\":\""<<q.rtx_manifest_sha256<<"\"";
     if(q.rtx_local_rows) out<<",\"local_rows\":"<<q.rtx_local_rows<<",\"local_bytes\":"<<q.rtx_local_bytes;
+    if(q.rtx_cached) out<<",\"cached\":true";
+    if(q.rtx_cache_hit) out<<",\"cache_hit\":true";
     out<<"}";
     return out.str();
 }
@@ -608,7 +611,8 @@ public:
         HipMtpHostRowSelector final_selector={},std::function<void(serve::GenerationProgress)> progress={}, bool session_resume=false, bool tiled_suffix=true, bool batch=false, BatchCertContext batch_cert={}, bool defer_cache_lookup=false,
         std::uint32_t stable_prefix=0, std::optional<std::uint64_t> intermediate_limit={},
         std::span<const std::uint32_t> message_starts={}, std::shared_ptr<const PrefixLookupTicket> lookup={},
-        std::span<const std::uint32_t> prefix_key={}, std::optional<RequestPrefillPolicy> policy={})
+        std::span<const std::uint32_t> prefix_key={}, std::optional<RequestPrefillPolicy> policy={},
+        std::uint32_t ephemeral_prefix=0)
         :tokens_(tokens.begin(),tokens.end()),key_(prefix_key.begin(),prefix_key.end()),tiled_(tiled),session_(session),target_(target),runtime_(runtime),qualified_(qualified),
          activated_(activated),resources_(resources),dispatcher_(dispatcher),held_(held),final_sampler_(std::move(final_sampler)),final_selector_(std::move(final_selector)),progress_(std::move(progress)),policy_(policy) {
         producer_rotary_=model.rotary_identity();
@@ -684,6 +688,7 @@ public:
         if (deferred_lookup_ && key_.empty()) prepared_lookup_ = std::move(lookup);
         start_=std::chrono::steady_clock::now();
         stable_prefix_=stable_prefix;
+        ephemeral_prefix_=ephemeral_prefix;
         intermediate_limit_=intermediate_limit;
         if (intermediate_limit_) message_starts_.assign(message_starts.begin(), message_starts.end());
         if(session_resume) {
@@ -1285,13 +1290,16 @@ private:
         if(!tiled_.cache || !certified_request_) return;
         if(const auto root=prefix_root_capture(stable_prefix_,n_,plan_config_.rows); root>restored_)
             tiled_.cache->request_capture(root);
-        tiled_.cache->plan_publication(restored_, stable_prefix_, intermediate_limit_, message_starts_);
+        if(const auto eph=prefix_root_capture(ephemeral_prefix_,n_,plan_config_.rows); eph>restored_)
+            tiled_.cache->request_capture(eph);
+        tiled_.cache->plan_publication(restored_, stable_prefix_, intermediate_limit_, message_starts_, ephemeral_prefix_);
     }
     QwenTiledPlanConfig plan_config_;
     bool certified_request_=false,batch_=false;
     bool deferred_lookup_=false;
     std::shared_ptr<const PrefixLookupTicket> prepared_lookup_;
     std::uint32_t stable_prefix_=0;
+    std::uint32_t ephemeral_prefix_=0;
     std::optional<std::uint64_t> intermediate_limit_;
     std::vector<std::uint32_t> message_starts_;
     BatchCertContext batch_cert_;
@@ -1658,10 +1666,11 @@ inline HipMtpTargetHiddenTicket run_tiled_mtp_prompt(std::span<const std::uint32
     std::function<void(serve::GenerationProgress)> progress={},std::uint32_t stable_prefix=0,DeferredMtpPriming* deferred=nullptr,
     bool whole_prompt=false,bool final_block=true,std::optional<std::uint64_t> intermediate_limit={},
     std::span<const std::uint32_t> message_starts={},std::span<const std::uint32_t> cache_key={},
-    std::optional<RequestPrefillPolicy> policy={}, std::string* served_logits_digest=nullptr) {
+    std::optional<RequestPrefillPolicy> policy={}, std::string* served_logits_digest=nullptr,
+    std::uint32_t ephemeral_prefix=0) {
     TiledMtpPrompt prompt(tokens,model,compiled,tiled,session,target,runtime,qualified,activated,resources,dispatcher,held,
         std::move(final_sampler),std::move(final_selector),std::move(progress),false,true,false,{},false,stable_prefix,
-        intermediate_limit,message_starts,{},cache_key,policy);
+        intermediate_limit,message_starts,{},cache_key,policy,ephemeral_prefix);
     if(deferred) prompt.allow_deferred_priming(whole_prompt,final_block);
     while(!prompt.done()) prompt.step();
     auto ticket=prompt.finish(receipt,served_logits_digest);
@@ -1717,6 +1726,7 @@ struct MtpBatchRequest {
     std::shared_ptr<HipImagePrompt> image;
     std::vector<std::uint32_t> cache_key;
     std::uint32_t stable_prefix = 0; // GenerationJob::stable_prefix: the prompt's root mark (prefix_root_capture)
+    std::uint32_t ephemeral_prefix = 0; // GenerationJob::ephemeral_prefix: intra-request RAM-only shared prefix mark
     std::optional<std::uint64_t> prefix_intermediate_limit = {};
     std::vector<std::uint32_t> message_starts = {};
     std::uint64_t max_tokens = 0;
@@ -1929,6 +1939,13 @@ public:
     }
     [[nodiscard]] std::uint64_t vocabulary() const noexcept { return model_.vocab_size; }
     [[nodiscard]] std::string_view model_name() const noexcept { return model_.name; }
+    [[nodiscard]] std::string gpu_arch() const {
+        int device = 0;
+        hipDeviceProp_t props{};
+        if (hipGetDevice(&device) == hipSuccess && hipGetDeviceProperties(&props, device) == hipSuccess)
+            return props.gcnArchName;
+        return {};
+    }
     // Queue protection over the prefix store every slot shares (slot 0's session supplies the lookup identity
     // and block rows). Resolved at each call: the automatic cache attaches only after the late fit, and a
     // declined or absent cache makes both calls no-ops. The HTTP owner binds it; default OFF (envcfg lever).
@@ -2372,7 +2389,8 @@ private:
             s.request.constraint?HipMtpHostRowSelector{[state=s.request.constraint](auto row){return state->select(row);}}:HipMtpHostRowSelector{},
             s.request.on_progress,false,true,true,batch_cert_context(s),
             (options_.prefix_cache_inflight && interleave_ && !service_mode_) || cohort_defer_,s.request.stable_prefix,
-            s.request.prefix_intermediate_limit,s.request.message_starts,std::move(s.request.prepared_prefix),cache_key(s),policy);
+            s.request.prefix_intermediate_limit,s.request.message_starts,std::move(s.request.prepared_prefix),cache_key(s),policy,
+            s.request.ephemeral_prefix);
         static_cast<void>(m);
         ++stats_.admitted;
         s.order = stats_.admitted;
@@ -3345,7 +3363,8 @@ private:
             // A block proposer belongs only to the slot whose target rows it observes.
             if (s.window && !s.request.constraint && s.parents->block_draft.proposer) {
                 s.window->set_external_width_adapt(s.parents->block_draft.width_adapt);
-                s.greedy->set_block_proposer(s.parents->block_draft.proposer);
+                s.greedy->set_block_proposer(s.parents->block_draft.proposer, s.request.prompt,
+                    options_.product_profile.profile == strix::profile::Name::standard);
             }
             if (m.draft_chain) {
                 s.greedy->set_draft_min_probability(mtp_draft_min_probability(m));
@@ -3363,7 +3382,7 @@ private:
             if (s.request.draft_depth_max) s.greedy->set_draft_depth_max(s.request.draft_depth_max);
             if (!s.request.constraint && (s.request.tool_draft.value_or(s.request.sampler
                     ? mtp_sampled_tool_draft_default() : tool_draft_default)) &&
-                frame_tokens[0] != frame_tokens[1] && (!s.request.sampler || !s.request.sampler->coupled()) && s.window && m.draft_chain) {
+                frame_tokens[0] != frame_tokens[1] && s.window && m.draft_chain) {
                 if(const auto frame=mtp_tool_frame_config(frame_tokens[0],frame_tokens[1]))
                     s.greedy->enable_frame_draft(s.request.prompt,*frame);
             }
@@ -3559,7 +3578,7 @@ private:
         const auto line = [](const std::string& name, const char* env, bool active, const std::string& value) {
             std::fprintf(stderr, "serve lever name=%s env=%s active=%d value=%s\n", name.c_str(), env, active ? 1 : 0, value.c_str());
         };
-        const auto raw = [](const char* name) { const char* v = std::getenv(name); return std::string(v && *v ? v : "unset"); };
+        const auto raw = [](const char* name) { const char* v = strix::envcfg::lookup_unrecorded(name); return std::string(v && *v ? v : "unset"); };
         line("receipt", "STRIX_SERVE_RECEIPT", true, "1");
         for (const auto& l : hip_mtp_serve_levers()) line(l.name, l.env.c_str(), l.active, l.value);
         line("prompt_small", "STRIX_BATCH_PROMPT_SMALL", batch_prompt_small(options_), batch_prompt_small(options_) ? "1" : "0");
@@ -4173,7 +4192,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                             r,dispatcher,tiled_held,request_receipt,q.sampler,
                             q.constraint?HipMtpHostRowSelector{[state=q.constraint](auto row){return state->select(row);}}:HipMtpHostRowSelector{},q.on_progress,
                             q.stable_prefix,defer_request?&request_priming:nullptr,defer_request,false,
-                            q.prefix_intermediate_limit,q.message_starts,image_key,request_policy,&out.terminal_logits_digest);
+                            q.prefix_intermediate_limit,q.message_starts,image_key,request_policy,&out.terminal_logits_digest,
+                            q.ephemeral_prefix);
                         static const bool state_digest=strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST", false);
                         if(state_digest && parents->tiled.cache)
                             out.prompt_state_digest=model_content_identity_hex(parents->tiled.cache->state_digest(session.next_position));
@@ -4203,7 +4223,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if((!q.constraint || route.mtp) && window)greedy.use_window_verifier(window);
                         if(!q.constraint && window && parents->block_draft.proposer) {
                             window->set_external_width_adapt(parents->block_draft.width_adapt);
-                            greedy.set_block_proposer(parents->block_draft.proposer);
+                            greedy.set_block_proposer(parents->block_draft.proposer, q.prompt,
+                                options.product_profile.profile == strix::profile::Name::standard);
                         }
                         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
                         if(!q.constraint)greedy.set_draft_confidence_depth(m.confidence_depth);
@@ -4212,9 +4233,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(!q.constraint && window && m.draft_chain) {
                             if(!q.sampler ? (q.ngram_draft ? *q.ngram_draft && ngram_wanted(false) :
                                     !m.ngram_off && ngram_wanted(m.ngram_draft)) :
-                                    !q.sampler->coupled() && q.ngram_draft.value_or(m.ngram_draft))
+                                    q.ngram_draft.value_or(m.ngram_draft))
                                 enable_ngram(greedy,q.prompt);
-                            if(q.frame_draft && (!q.sampler || !q.sampler->coupled()))
+                            if(q.frame_draft)
                                 greedy.enable_frame_draft(q.prompt,*q.frame_draft);
                         }
                         bind_mtp_history_copy(options,greedy,q.prompt,
@@ -4405,9 +4426,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         };
                     }
                     runner.enable_context=[lookup,&enable_ngram,&m](HipMtpGreedyRuntime& greedy,std::span<const std::uint32_t> prompt,
-                        const std::shared_ptr<TokenSampler>& request_sampler,std::optional<bool> request) {
+                        const std::shared_ptr<TokenSampler>&,std::optional<bool> request) {
                         const bool wanted=request.value_or(lookup.on);
-                        if(!wanted || (request_sampler && request_sampler->coupled()) || !greedy.window_verifier() ||
+                        if(!wanted || !greedy.window_verifier() ||
                            (greedy.window_verifier()->survival_controller() && !request && !m.ngram_draft && !lookup.cohort_first) ||
                            !m.draft_chain) return;
                         if(!lookup.default_context) {enable_ngram(greedy,prompt);return;}
@@ -4921,14 +4942,15 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         if(window && !qualify)greedy.use_window_verifier(window);
         if(window && !qualify && parents->block_draft.proposer) {
             window->set_external_width_adapt(parents->block_draft.width_adapt);
-            greedy.set_block_proposer(parents->block_draft.proposer);
+            greedy.set_block_proposer(parents->block_draft.proposer, options.tokens,
+                options.product_profile.profile == strix::profile::Name::standard);
         }
         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
         greedy.set_draft_confidence_depth(m.confidence_depth);
         greedy.set_depth_grouping(!sampler && m.decode_policy.group_by_depth);
         if(!qualify && !m.ngram_off && (!sampler ? ngram_wanted(m.ngram_draft) :
-            !sampler->coupled() && m.ngram_draft && m.sample_speculation)) enable_ngram(greedy,options.tokens);
-        if(!qualify && sampler && !sampler->coupled() && m.sample_speculation &&
+            m.ngram_draft && m.sample_speculation)) enable_ngram(greedy,options.tokens);
+        if(!qualify && sampler && m.sample_speculation &&
             window && mtp_sampled_tool_draft_default()) {
             const auto tokenizer=serve::BpeTokenizer::load_gguf(options.model_path);
             if(const auto frame=mtp_tool_frame_config(*tokenizer)) greedy.enable_frame_draft(options.tokens,*frame);

@@ -6,6 +6,7 @@
 #include "strix/profile/decline.hpp"
 #include "strix/spec/round_receipt.hpp"
 
+#include "strix/device_allocation_error.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/session/embed_splice.hpp"
@@ -27,6 +28,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -1689,12 +1691,54 @@ public:
     }
 
     bool supports_lane_fork() const override {
-        return kForks;
+        if constexpr (kForks) {
+            if constexpr (requires(const Decoder& decoder) { { decoder.supports_fork_slot() } -> std::convertible_to<bool>; })
+                return decoder_->supports_fork_slot();
+            else return true;
+        } else if constexpr (kPagedPrefix) {
+            if constexpr (requires(const Decoder& decoder) { decoder.paged_kv_block_rows(); })
+                return decoder_->paged_kv_block_rows() != 0U;
+            else return true;
+        } else if constexpr (kLaneState) {
+            return decoder_->slot_state_supported();
+        } else {
+            return false;
+        }
+    }
+    bool fork_slot(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) {
+        return fork_lane_from(src, dst, rows);
     }
     bool fork_lane_from(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) override {
+        if (src == dst || src >= lanes_ || dst >= lanes_ || rows == 0U || rows >= context_) return false;
         if constexpr (kForks) {
+            if (!supports_lane_fork()) return false;
             before_work();
             if (!decoder_->fork_slot(src, dst, rows)) return false;
+            if (dst < generations_.size()) generations_[dst] = {};
+            return true;
+        } else if constexpr (kPagedPrefix) {
+            if (!supports_lane_fork()) return false;
+            before_work();
+            auto image = decoder_->capture_slot_prefix(src, rows);
+            if (!image) return false;
+            if (!decoder_->restore_slot_prefix(dst, rows, *image)) return false;
+            if (dst < generations_.size()) generations_[dst] = {};
+            return true;
+        } else if constexpr (kLaneState) {
+            if (!decoder_->slot_state_supported()) return false;
+            before_work();
+            session::RankState state;
+            try {
+                state = decoder_->capture_slot_state(src, rows, LaneStatePurpose::prompt);
+            } catch (const std::bad_alloc&) {
+                throw;
+            } catch (const DeviceAllocationError&) {
+                throw;
+            } catch (const std::exception&) {
+                return false;
+            }
+            if (!state.owner) return false;
+            if (!decoder_->restore_slot_state(dst, state, rows)) return false;
             if (dst < generations_.size()) generations_[dst] = {};
             return true;
         }
@@ -1752,6 +1796,9 @@ public:
         if constexpr (kLaneFiles) return decoder_->slot_state_supported();
         else return false;
     }
+    [[nodiscard]] bool lane_state_files_async_safe() const override {
+        return lane_state_files();
+    }
     void save_lane_state(const session::RankState& state, const std::string& file) override {
         if constexpr (kLaneFiles) {
             const auto bytes = decoder_->encode_slot_state(state);
@@ -1760,9 +1807,33 @@ public:
             CohortBackend::save_lane_state(state, file);
         }
     }
+    [[nodiscard]] std::optional<std::vector<LaneStateFileDigest>> save_lane_state_digested(
+        const session::RankState& state, const std::string& file) override {
+        if constexpr (kLaneFiles) {
+            const auto bytes = decoder_->encode_slot_state(state);
+            const auto d = lane_state_file::write_digested(file, decoder_->slot_state_layout(), bytes);
+            return std::vector<LaneStateFileDigest>{{file, d.bytes, d.fnv}};
+        } else {
+            return CohortBackend::save_lane_state_digested(state, file);
+        }
+    }
     [[nodiscard]] session::RankState load_lane_state(const std::string& file) override {
         if constexpr (kLaneFiles) return decoder_->decode_slot_state(lane_state_file::read(file, decoder_->slot_state_layout()));
         else return CohortBackend::load_lane_state(file);
+    }
+    [[nodiscard]] bool load_lane_state_verified(
+        const std::string& file, std::span<const LaneStateFileDigest> expected,
+        session::RankState& out) override {
+        if constexpr (kLaneFiles) {
+            if (expected.size() == 1U && expected.front().path == file) {
+                out = decoder_->decode_slot_state(lane_state_file::read_verified(
+                    file, decoder_->slot_state_layout(), expected.front().bytes, expected.front().fnv));
+                return true;
+            }
+            return false;
+        } else {
+            return CohortBackend::load_lane_state_verified(file, expected, out);
+        }
     }
     [[nodiscard]] std::uint64_t lane_prefill_rows(const session::RankState& state) const override {
         if constexpr (requires(const Decoder& d) { { d.slot_prefill_rows(state) } -> std::same_as<std::uint64_t>; })
@@ -2162,6 +2233,10 @@ private:
     };
     static constexpr bool kForks = requires(Decoder& decoder) {
         { decoder.fork_slot(std::uint32_t{}, std::uint32_t{}, std::uint64_t{}) } -> std::convertible_to<bool>;
+    };
+    static constexpr bool kPagedPrefix = requires(Decoder& decoder, const CohortPrefixImage& image) {
+        { decoder.capture_slot_prefix(std::uint32_t{}, std::uint64_t{}) } -> std::same_as<std::unique_ptr<const CohortPrefixImage>>;
+        { decoder.restore_slot_prefix(std::uint32_t{}, std::uint64_t{}, image) } -> std::convertible_to<bool>;
     };
     static constexpr bool kReleases = requires(Decoder& decoder) { decoder.release_slot(std::uint32_t{}); };
     static constexpr bool kProposes = requires(Decoder& decoder, std::vector<std::uint32_t>& tokens,

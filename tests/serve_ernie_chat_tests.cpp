@@ -258,6 +258,73 @@ void test_api(const std::shared_ptr<const BpeTokenizer>& tok) {
     script(std::string(wire_call) + "<|ernie:im_end|>");
     check(field(field(choice(send(api, body)), "message"), "tool_calls").is_null(), "ambiguous types do not yield a call");
 }
+void test_ernie_skeleton(const std::shared_ptr<const BpeTokenizer>& tok) {
+    ApiConfig config;
+    bind_ernie_chat(config, tok);
+    check(config.reasoning_end_marker == "</ernie:think>", "ERNIE binds </ernie:think> reasoning_end_marker");
+    config.http_slots = 4;
+
+    struct MultiScript final : GenerationEngine {
+        std::vector<std::vector<std::uint32_t>> replies;
+        std::size_t index = 0;
+        bool supports_sampling() const override { return false; }
+        std::uint64_t context_tokens() const override { return 4096; }
+        GenerationStats generate(GenerationJob& job) override {
+            check(!job.family_context, "ERNIE clears file-local family_context after prepare_job");
+            if (job.on_admitted) job.on_admitted();
+            GenerationStats stats;
+            stats.prompt_tokens = job.prompt.size();
+            stats.finish = "length";
+            const auto& ids = replies.at(index++);
+            for (const auto id : ids) {
+                ++stats.generated_tokens;
+                if (!job.on_tokens(std::span(&id, 1))) { stats.finish = "cancelled"; break; }
+                if (std::ranges::find(job.stop_tokens, id) != job.stop_tokens.end()) { stats.finish = "stop"; break; }
+            }
+            return stats;
+        }
+    } engine;
+    GenerationQueue queue;
+    ApiService api(config, tok, queue, engine.context_tokens(), false);
+    std::jthread worker([&](std::stop_token stop) {
+        std::stop_callback shutdown(stop, [&] { queue.shutdown(); });
+        queue.run(engine);
+    });
+
+    // 1) Plain ERNIE chat with strix.skeleton=on runs SkeletonOrchestrator (not declined by family_context/output).
+    engine.replies = {
+        tok->encode("Plan thought</ernie:think>[\"Part A\",\"Part B\"]<|ernie:im_end|>"),
+        tok->encode("Alpha body.<|ernie:im_end|>"),
+        tok->encode("Beta body.<|ernie:im_end|>"),
+    };
+    const auto plain_body = parse_json(
+        R"({"messages":[{"role":"user","content":"Compare A and B"}],"temperature":0,"max_tokens":512,"strix":{"skeleton":"on"}})");
+    const auto plain_wire = parse_json(send(api, plain_body).wire);
+    const auto plain_strix = field(plain_wire, "strix");
+    const auto plain_skel = field(plain_strix, "skeleton");
+    check(field(plain_skel, "effective").as_string() == "on" && field(plain_skel, "reason").as_string() == "parallel",
+          "plain ERNIE chat must run SkeletonOrchestrator in parallel");
+    check(field(plain_strix, "skeleton_branches").as_int() == 2, "plain ERNIE chat must execute 2 SoT branches");
+    const auto plain_msg = field(field(plain_wire, "choices").as_array().at(0), "message");
+    check(field(plain_msg, "reasoning_content").as_string() == "Plan thought", "ERNIE SoT reasoning_content via </ernie:think>");
+    check(field(plain_msg, "content").as_string() == "Alpha body.Beta body.", "ERNIE SoT stitched content");
+
+    // 2) ERNIE chat with tools remains safely declined by SoT.
+    engine.replies.push_back(tok->encode("Tool thought</ernie:think>Direct.<|ernie:im_end|>"));
+    const auto tools_body = parse_json(
+        R"({"messages":[{"role":"user","content":"Weather?"}],"temperature":0,"max_tokens":512,"strix":{"skeleton":"on"},"tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object"}}}]})");
+    const auto tools_wire = parse_json(send(api, tools_body).wire);
+    check(field(field(field(tools_wire, "strix"), "skeleton"), "reason").as_string() == "tools",
+          "ERNIE chat with tools must still be declined by SoT");
+
+    // 3) ERNIE chat with tool_choice=none remains safely declined by SoT (output->skeleton_safe=false).
+    engine.replies.push_back(tok->encode("No-tools thought</ernie:think>Plain.<|ernie:im_end|>"));
+    const auto none_body = parse_json(
+        R"({"messages":[{"role":"user","content":"Compare A and B"}],"temperature":0,"max_tokens":512,"tool_choice":"none","strix":{"skeleton":"on"}})");
+    const auto none_wire = parse_json(send(api, none_body).wire);
+    check(field(field(field(none_wire, "strix"), "skeleton"), "reason").as_string() == "output",
+          "ERNIE chat with tool_choice=none must still be declined by SoT");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -273,6 +340,7 @@ int main(int argc, char** argv) {
         const auto toy = byte_fixture();
         test_prompts(cases, *toy);
         test_api(toy);
+        test_ernie_skeleton(toy);
         if (argc >= 5) {
             const auto official = load_ernie_tokenizer(argv[4]);
             test_checkpoint_tokenizer(*official);

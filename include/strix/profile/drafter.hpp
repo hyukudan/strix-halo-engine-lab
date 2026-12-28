@@ -27,7 +27,7 @@ inline constexpr std::string_view kSplitHalfEnv = "STRIX_DFLASH_SPLIT_HALF";
 // control and hot-rare candidates instead of the full vocabulary. Emitted ids are the verifier's and do not change
 // under greedy verification, but the drafter's proposals, their confidences and the proposal digest do (the scalar
 // reference scorer is not the arithmetic of the engine's full head), so acceptance can move: bit-changing, its own
-// identity, opt-in under FAST / TURBO only, HIP only, default off until an acceptance receipt decides it. An explicit
+// identity, opt-in under FAST / TURBO only, HIP or CUDA, default off until an acceptance receipt decides it. An explicit
 // 1 elsewhere is refused.
 inline constexpr std::string_view kShortlistHead = "draft.shortlist-head";
 inline constexpr std::string_view kShortlistHeadEnv = "STRIX_DFLASH_SHORTLIST_HEAD";
@@ -202,7 +202,7 @@ struct PostMixSchedule {
 inline constexpr std::string_view kSplitHalfBackendRefusal =
     "STRIX_DFLASH_SPLIT_HALF=1 requires the HIP (gfx1151) drafter";
 inline constexpr std::string_view kShortlistHeadBackendRefusal =
-    "STRIX_DFLASH_SHORTLIST_HEAD=1 requires the HIP (gfx1151) drafter";
+    "STRIX_DFLASH_SHORTLIST_HEAD=1 requires a HIP or CUDA drafter";
 
 // True when the drafter runs the split-half schedule. `window_admitted`: split_kv_window() resolved on for this
 // drafter. Throws on an explicit 1 outside TURBO, on another backend, or without the split-KV window lever: never
@@ -219,13 +219,13 @@ inline constexpr std::string_view kShortlistHeadBackendRefusal =
 }
 
 // True when the drafter binds the shortlist head. Throws on an explicit 1 outside FAST / TURBO or on another backend.
-[[nodiscard]] inline bool shortlist_head(Name tier, bool hip_drafter, const Lookup& env = {}) {
+[[nodiscard]] inline bool shortlist_head(Name tier, bool backend_supported, const Lookup& env = {}) {
     const bool wanted = detail::asked(env, kShortlistHeadEnv);
     const bool tiered = tier == Name::fast || tier == Name::turbo;
     if (wanted && !tiered)
         throw std::invalid_argument("STRIX_DFLASH_SHORTLIST_HEAD=1 requires the FAST or TURBO profile");
     if (!tiered) return false;
-    if (wanted && !hip_drafter) throw std::invalid_argument(std::string(kShortlistHeadBackendRefusal));
+    if (wanted && !backend_supported) throw std::invalid_argument(std::string(kShortlistHeadBackendRefusal));
     return detail::resolved_on(tier, kShortlistHead, kShortlistHeadEnv, env);
 }
 

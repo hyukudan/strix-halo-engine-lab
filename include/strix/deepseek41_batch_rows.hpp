@@ -51,9 +51,9 @@ inline constexpr std::uint32_t physical_rows = 64;
 // enqueue_f16_step_rows) and of the router (ds41::product_max_rows); the forward's translation unit asserts both.
 inline constexpr std::uint32_t site_part_rows = 16;
 inline constexpr std::uint32_t router_part_rows = 8;
-// Sampled rows of one step: their indices travel in a 32-bit mask of the control frame and their logits in one
-// exchange sized for the configured row capacity.
-inline constexpr std::uint32_t sampled_mask_rows = 32;
+// Sampled rows of one step: their indices travel in a 64-bit mask of the control frame (low 32 bits in pflags, high
+// 32 bits in reserved_prefill[0]) and their logits in chunked exchanges sized to the communicator capacity.
+inline constexpr std::uint32_t sampled_mask_rows = 64;
 inline constexpr std::uint32_t sampled_rows_per_step = sampled_mask_rows;
 static_assert(segment_rows <= qualified_rows && qualified_rows <= physical_rows && physical_rows % segment_rows == 0U);
 
@@ -155,21 +155,22 @@ struct RowParts {
 [[nodiscard]] constexpr bool sampling_admitted(std::uint32_t row_limit, bool sampling) noexcept {
     return !sampling || row_limit <= sampled_rows_per_step;
 }
+// Every row of the step as a 64-bit mask (rows past the mask are never sampled).
+[[nodiscard]] constexpr std::uint64_t wire_all_rows(std::uint32_t rows) noexcept {
+    return rows >= sampled_mask_rows ? ~std::uint64_t{0} : (std::uint64_t{1} << rows) - 1U;
+}
+[[nodiscard]] constexpr std::uint64_t wire_row_bit(std::uint32_t row) noexcept {
+    return row < sampled_mask_rows ? std::uint64_t{1} << row : std::uint64_t{0};
+}
 // The sampled rows of a step the forward takes: every index below the wire mask, at most sampled_rows_per_step of them.
 [[nodiscard]] constexpr bool sampled_rows_admitted(std::uint64_t sampled_mask, std::uint32_t rows) noexcept {
     if (rows > physical_rows) return false;
     const std::uint64_t all = rows == 64U ? ~std::uint64_t{0} : (std::uint64_t{1} << rows) - 1U;
-    if ((sampled_mask & ~all) != 0U || (sampled_mask >> sampled_mask_rows) != 0U) return false;
+    static_assert(sampled_mask_rows <= 64U);
+    if ((sampled_mask & ~all) != 0U || (sampled_mask & ~wire_all_rows(sampled_mask_rows)) != 0U) return false;
     std::uint32_t count = 0;
     for (std::uint64_t m = sampled_mask; m != 0U; m &= m - 1U) ++count;
     return count <= sampled_rows_per_step;
-}
-// Every row of the step as a 32-bit mask (rows past the mask are never sampled).
-[[nodiscard]] constexpr std::uint32_t wire_all_rows(std::uint32_t rows) noexcept {
-    return rows >= sampled_mask_rows ? ~std::uint32_t{0} : (std::uint32_t{1} << rows) - 1U;
-}
-[[nodiscard]] constexpr std::uint32_t wire_row_bit(std::uint32_t row) noexcept {
-    return row < sampled_mask_rows ? std::uint32_t{1} << row : 0U;
 }
 
 // ---- residency ----

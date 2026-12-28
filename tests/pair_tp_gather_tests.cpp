@@ -42,6 +42,12 @@ struct FakeOps {
     static std::uint64_t tag(std::uint64_t call) noexcept { return call; }
 };
 template<char C> struct FakeExchange {
+    std::size_t last_hint = 0;
+    int hints = 0;
+    void set_next_direct_hint(std::size_t next_bytes) noexcept {
+        ++hints;
+        last_hint = next_bytes;
+    }
     void exchange(int*, const void* local, void* remote, std::size_t bytes, std::uint64_t tag) {
         events.push_back({C, local, remote, bytes, tag});
     }
@@ -260,12 +266,20 @@ void test_route_split() {
     check(pr::gather_route_label(pr::GatherRoute::device_direct, 65536U) ==
               std::string("device direct (stream-ordered) above 65536 B; staged (host-staged exchange) up to 65536 B"), "split label");
     check(pr::gather_route_label(pr::GatherRoute::device_direct, 0U) == std::string("device direct (stream-ordered)"), "plain label");
+    check(std::string(pr::gather_route_key(pr::GatherRoute::staged)) == "staged" &&
+              std::string(pr::gather_route_key(pr::GatherRoute::device_direct)) == "device_direct" &&
+              std::string(pr::gather_route_key(pr::GatherRoute::channel)) == "channel",
+          "gather_route_key canonical names");
     Legacy legacy;
     Fast fast;
-    const Link d(0U, pr::GatherRoute::device_direct, &legacy, &fast, 65536U);
+    Link d(0U, pr::GatherRoute::device_direct, &legacy, &fast, 65536U);
     check(d.route_for(10240U) == pr::GatherRoute::staged && d.route_for(1U << 20U) == pr::GatherRoute::device_direct &&
               d.host_max_bytes() == 65536U, "link: route per size");
-    const Link st(0U, pr::GatherRoute::staged, &legacy, &fast, 65536U);
+    Link::hint(&d, 4096U);
+    check(legacy.hints == 1 && legacy.last_hint == 4096U, "device_direct forwards hint_next");
+    Link st(0U, pr::GatherRoute::staged, &legacy, &fast, 65536U);
+    Link::hint(&st, 8192U);
+    check(legacy.hints == 1, "staged ignores hint_next");
     check(st.host_max_bytes() == 0U && st.route_label() == std::string(pr::gather_route_name(pr::GatherRoute::staged)),
           "a split given to another route is dropped");
 }

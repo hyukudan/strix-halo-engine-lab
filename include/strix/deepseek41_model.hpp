@@ -6,6 +6,7 @@
 #include "strix/model_runtime_binding.hpp"
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -97,7 +98,15 @@ struct TargetModel {
     EngramContract engram;
     std::vector<LayerAttributes> layers;
     ModelManifest manifest;
+    // A slim target whose routed banks a pack outside the GGUF binds (SlimRoutedBinder): that binder's receipt,
+    // e.g. "k2:ds41-expert-k21-v1:single:sha256-manifest:0123456789abcdef"; empty otherwise.
+    std::string slim_banks;
 };
+
+// A routed-expert source outside the GGUF that binds every routed bank of a slim target (the EXL3 trellis pack,
+// ds41_k2_slim.hpp). Called with the target's config, it checks that it binds every layer [0, num_hidden_layers) and
+// returns its receipt; it throws otherwise. An empty function binds nothing.
+using SlimRoutedBinder = std::function<std::string(const Config&)>;
 
 struct DraftModel {
     std::uint32_t stages = 0, block_size = 0, markov_rank = 0, noise_token_id = 0;
@@ -106,25 +115,44 @@ struct DraftModel {
     ModelManifest manifest;
 };
 
+// Admitted wire storage types as a bit set over GGML type IDs < 64 (matching strix::weight::tensor_map).
+[[nodiscard]] constexpr std::uint64_t type_bit(std::uint32_t ggml_type) noexcept {
+    return ggml_type < 64U ? (std::uint64_t{1} << ggml_type) : 0ULL;
+}
+[[nodiscard]] constexpr bool allows_type(std::uint64_t type_mask, std::uint32_t ggml_type) noexcept {
+    return (type_mask & type_bit(ggml_type)) != 0ULL;
+}
+[[nodiscard]] constexpr std::uint32_t canonical_type(std::uint64_t type_mask) noexcept {
+    return type_mask == 0ULL ? 0U : static_cast<std::uint32_t>(std::countr_zero(type_mask));
+}
+
 struct ExpectedTensor {
     std::string name;
     std::vector<std::uint64_t> dimensions;
-    std::uint32_t ggml_type = 0;
+    std::uint64_t type_mask = 0;
     TensorRole role = TensorRole::unknown;
     ResidencyPolicy residency = ResidencyPolicy::resident;
     std::int32_t layer = -1;
 };
 
 [[nodiscard]] std::vector<LayerAttributes> layer_attributes(const Config& config);
-// The exact inventory of the admitted files: names, shapes (GGUF order) and storage types.
+// The exact inventory of the admitted files: names, shapes (GGUF order) and allowed storage-type masks.
 [[nodiscard]] std::vector<ExpectedTensor> expected_target_tensors(const Config& config);
 [[nodiscard]] std::vector<ExpectedTensor> expected_draft_tensors(const Config& config);
+// Validates a GGUF tensor inventory against an explicit expected-tensor list (names, dimensions, type_mask).
+[[nodiscard]] ModelManifest validate_manifest(const gguf::FileInfo& info, const std::vector<ExpectedTensor>& expected,
+                                              const std::string& architecture);
 
 // Full structural validation (metadata cross-checks, Engram contract, inventory: no missing, extra or
 // mismatched tensor). Throws std::invalid_argument naming the first violation.
 [[nodiscard]] TargetModel validate_target(const gguf::FileInfo& info);
-// Only for consumers that skip every routed bank in both the residency plan and the upload loop.
-[[nodiscard]] TargetModel validate_batch_target(const gguf::FileInfo& info, const weight::hybrid_rot_lut::Overlay& overlay);
+// Only for consumers that skip every routed bank in both the residency plan and the upload loop. A slim target needs
+// exactly one routed binder: the rot-lut overlay (its pack and checkpoint identities must match the slim manifest) or
+// `routed` (a pack outside the GGUF, recorded in TargetModel::slim_banks); the two are mutually exclusive.
+[[nodiscard]] TargetModel validate_batch_target(const gguf::FileInfo& info, const weight::hybrid_rot_lut::Overlay& overlay,
+                                                const SlimRoutedBinder& routed = {});
+// The same without a rot-lut overlay: a slim target needs `routed`.
+[[nodiscard]] TargetModel validate_routed_batch_target(const gguf::FileInfo& info, const SlimRoutedBinder& routed);
 [[nodiscard]] DraftModel validate_draft(const gguf::FileInfo& info, const Config& target);
 
 // The image tower file (`general.architecture = deepseek4-vision`): a pre-norm ViT (RMSNorm, fused qkv with bias,

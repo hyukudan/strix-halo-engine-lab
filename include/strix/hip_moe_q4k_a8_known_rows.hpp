@@ -160,6 +160,10 @@ struct DirectBOperands { const unsigned char* gate=nullptr; const unsigned char*
 void enqueue_prefill(const Request&, const PrefillRows&, unsigned rows, unsigned clear_words,
     const unsigned char* gate, const unsigned char* up, unsigned down_type, const unsigned char* down_weights, hipStream_t,
     int form = -1, DirectBOperands direct = {}, const ::strix::moe_core::grouped_iu4_g64::LayerImage* w4a4 = nullptr);
+// Format-agnostic WeightOperand overload (required for non-GGML native formats such as WeightOperand::int4_g128).
+void enqueue_prefill(const Request&, const PrefillRows&, unsigned rows, unsigned clear_words,
+    const unsigned char* gate, const unsigned char* up, WeightOperand down_operand, const unsigned char* down_weights, hipStream_t,
+    int form = -1, DirectBOperands direct = {}, const ::strix::moe_core::grouped_iu4_g64::LayerImage* w4a4 = nullptr);
 [[nodiscard]] bool prefill_w4a4_supported(const Request&, unsigned rows) noexcept;
 // Whether enqueue_prefill takes a W4A4 image for this call: a full image (down_a4) wherever the class is supported; a
 // gate / up only image only where the call runs the K-quant envelope (form 3 with a K-quant down, top_k > 10, wide
@@ -173,6 +177,7 @@ void reserve_prefill_w4a4(unsigned rows, unsigned hidden, unsigned intermediate,
 // The kernels enqueue_prefill runs for this request, down type and form (receipts count GSQ rows per form).
 enum class PrefillKernelForm : unsigned { dot4, iu8_wmma, f16_wmma, iu8_gate_f16_down };
 PrefillKernelForm prefill_kernel_form(const Request&, unsigned down_type, int form);
+PrefillKernelForm prefill_kernel_form(const Request&, WeightOperand down_operand, int form);
 // The MoE tune of a FP16 prefill call (STRIX_INTPREFILL_MOE_TUNE or the form, bit 1 cleared below 96 assignments per
 // expert); the GSQ FP16 kernels run it masked with gsq_f16_tune_mask (batch-major bit 1, A16 image bit 4, diagnostics).
 unsigned prefill_effective_tune(const Request&, unsigned count, unsigned down_type, int form);

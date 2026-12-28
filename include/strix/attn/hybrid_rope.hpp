@@ -19,12 +19,9 @@ struct HybridYarn {
     double original_context, factor, beta_fast, beta_slow;
 };
 
-// Callers bind the domain, base and pair count. Evaluate in double and round
-// once, retaining the hybrid attention reference's operation order.
-inline void hybrid_rope_row(std::uint64_t position, double base, const HybridYarn* yarn,
-                            std::span<float> c, std::span<float> s) {
-    if (c.size() != s.size()) throw std::invalid_argument("hybrid RoPE: table sizes differ");
-    const double dim = 2.0 * static_cast<double>(c.size());
+template<class Emit>
+inline void hybrid_frequencies(std::size_t pairs, double base, const HybridYarn* yarn, Emit emit) {
+    const double dim = 2.0 * static_cast<double>(pairs);
     double low = 0, high = 0;
     if (yarn) {
         const auto corrected = [&](double rotations) {
@@ -34,7 +31,7 @@ inline void hybrid_rope_row(std::uint64_t position, double base, const HybridYar
         low = std::max(std::floor(corrected(yarn->beta_fast)), 0.0);
         high = std::min(std::ceil(corrected(yarn->beta_slow)), dim - 1.0);
     }
-    for (std::size_t i = 0; i < c.size(); ++i) {
+    for (std::size_t i = 0; i < pairs; ++i) {
         const double pair = static_cast<double>(i);
         double f = 1.0 / std::pow(base, (2.0 * pair) / dim);
         if (yarn) {
@@ -42,10 +39,49 @@ inline void hybrid_rope_row(std::uint64_t position, double base, const HybridYar
             const double smooth = 1.0 - ramp;
             f = f / yarn->factor * (1.0 - smooth) + f * smooth;
         }
+        emit(i, f);
+    }
+}
+
+struct RopeFreqs32 {
+    double inv_freq[32];
+
+    static RopeFreqs32 make(double base, const HybridYarn* yarn = nullptr) {
+        RopeFreqs32 out{};
+        hybrid_frequencies(32, base, yarn, [&](std::size_t i, double f) { out.inv_freq[i] = f; });
+        return out;
+    }
+};
+static_assert(sizeof(RopeFreqs32) == 256);
+
+struct RopePhase {
+    const RopeFreqs32* freqs;
+    std::uint64_t position;
+
+    STRIX_HYBRID_ROPE_HD void pair(unsigned i, float& c, float& s) const {
+        const double angle = static_cast<double>(position) * freqs->inv_freq[i];
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        double sd, cd;
+        sincos(angle, &sd, &cd);
+        c = static_cast<float>(cd);
+        s = static_cast<float>(sd);
+#else
+        c = static_cast<float>(std::cos(angle));
+        s = static_cast<float>(std::sin(angle));
+#endif
+    }
+};
+
+// Callers bind the domain, base and pair count. Evaluate in double and round
+// once, retaining the hybrid attention reference's operation order.
+inline void hybrid_rope_row(std::uint64_t position, double base, const HybridYarn* yarn,
+                            std::span<float> c, std::span<float> s) {
+    if (c.size() != s.size()) throw std::invalid_argument("hybrid RoPE: table sizes differ");
+    hybrid_frequencies(c.size(), base, yarn, [&](std::size_t i, double f) {
         const double angle = static_cast<double>(position) * f;
         c[i] = static_cast<float>(std::cos(angle));
         s[i] = static_cast<float>(std::sin(angle));
-    }
+    });
 }
 
 STRIX_HYBRID_ROPE_HD void rope_pair(float& x0, float& x1, float c, float s, bool inverse) {

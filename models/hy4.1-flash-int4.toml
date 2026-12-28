@@ -1,0 +1,180 @@
+schema = "strix-model/v1"
+name = "hy4.1-flash-int4"
+
+# Descriptive entry for the official Hy4.1-flash INT4 checkpoint (HuggingFace safetensors directory with native
+# 68 B/group symmetric INT4 g128 routed experts, BF16/FP8 linears transcoded to Q8_0 at load via PackTensorSource,
+# and 4-table 192 B/row BF16 Engram on SSD). strix-serve --model hy4_1_flash_int4 selects the hy4_flash ServiceFactory.
+# The official INT4 checkpoint ships num_nextn_predict_layers = 0 (no bundled MTP block); DFly2 v4.1 INT4/FP8 drafter
+# (model-00132-of-00132.safetensors) is enabled below via block = true.
+
+[weights.role]
+experts = "int4_g128"
+
+[sampling]
+temperature = 0.9
+top_p = 1.0
+top_k = -1
+repetition_penalty = 1.05
+
+# Launchers project these columns into the engine's native, gated registry.
+# Measured prefill sweep on 1x Strix Halo (cluster1, gfx1151, ROCm 10.2, 42L 81.167 GiB resident):
+#   - Window scaling (int4_g128 form 71 iu8 WMMA, all 4 levers OFF, 100% bitwise identical across R):
+#       1K prompt: R=32 128.2 -> R=64 193.4 -> R=128 279.4 -> R=256 379.2 -> R=512 471.9 -> R=1024 553.9 tok/s (4.32x)
+#       2K prompt: R=1024 506.9 -> R=2048 602.3 tok/s (+18.8%, bitwise exact); FAST default prompt_rows=4096.
+#   - Promoted ON by default:
+#       * pf_mha=1 (FAST/TURBO incumbent, STRIX_HY4_PF_MHA=0 rollback): 1K +1.39% (551.3->559.0 / 574.0 tok/s,
+#         cos=0.99819, KL=1.29e-5), 2K +4.83% (602.3->631.4 tok/s, cos=0.99707, KL=1e-7), top-1 & top-5 exact.
+#       * moe_route_bf16=1 (bit-exact default ON for int4_g128 in hy4_hip_forward, STRIX_HY4_MOE_ROUTE_BF16=0 rollback):
+#         100% bitwise identical (max_d=0, KL=0), halves rawdots UMA (192->96 MiB @ R=2048), +3.47% over base
+#         (551.3->570.4 tok/s @ 1K), +3.20% over MHA (574.0->592.4 tok/s @ 1K), +3.07% over MHA (631.4->650.8 tok/s @ 2K).
+#   - Kept opt-in (FAST/TURBO):
+#       * pf_router_wmma=1 (BF16 router WMMA fixed for 41/41 layers, +123 MiB): +1.53% @ 1K (592.4->601.4 tok/s) and
+#         +0.58% @ 2K (650.8->654.5 tok/s) over MHA+BF16, cos=0.9976..0.9984, KL<=1.1e-5, top-1 match; bit-changing.
+#       * prompt_q8_f16=1: measured slower (-3.8% clean, 551.3->530.9 tok/s @ R=1024) vs q8a8_rows + pf_a8_producer.
+[presets]
+default = "fast"
+native_kv = "bf16 latent"
+reference = "base"
+
+[presets.exact]
+levers = "exact"
+
+[presets.fast]
+levers = "fast"
+
+[presets.turbo]
+# Native TURBO column (include/strix/profiles/hy4.hpp): nests FAST (prompt_rows=4096, head_q8=1, pf_mha=1) and
+# enables decode_q6 (hy4-q6-attn-shexp-latent-v1: Q6P32 copies of the 12 attention + shared expert + latent Q8_0
+# linears transcoded by PackTensorSource; -1.265 GiB/tok decode read bandwidth, +10.9% ABBA decode tok/s on gfx1151
+# ROCm 10.2, route-replayed prose+code KL 0.0190, cos 0.9976, top-1 97.7%). Supported on one node, layer pair, and TP2.
+# decode_iu4 (STRIX_HY4_DECODE_IU4=attn_gate) remains pending/opt-in: it requires an offline calibrated strix.q4_g64
+# pack (strix-lowbit-calib-pack) which does not exist yet for hy4.1-flash-int4.
+levers = "turbo"
+
+[drafter]
+kind = "model"
+
+[drafter.policy]
+lookup = true
+mtp = false
+# Official Hy4.1-flash INT4 ships DFly2 v4.1 (FP8/INT4 g128 + base-provenance FP8 lm_head) in model-00132-of-00132.safetensors.
+# Verified on 1x Strix Halo (gfx1151, ROCm 10.2, ids_equal=1, ROWS_BITWISE 15/15) with full-vocab int4_g128 LC,
+# shared BF16->Q8_0 base lm_head (-394 MB), and confidence head trimming: HTML 42.53 / Code 41.81 / Reasoning 34.63 /
+# JSON 33.05 / Summary 30.17 / Prose-tech 24.47 / Prose-creative 19.31 tok/s vs ~19.0 plain. Rollback: --dfly off.
+block = true
+block_sidecar = "model-00132-of-00132.safetensors"
+block_probe_min_tokens = 1.5
+block_probe_min_tokens_pair = 1.5
+block_wins_ties = true
+block_confidence = true
+block_device_chain = true
+block_first_min_context = 0
+block_sparse = true
+block_step_ms = 0.5
+block_flush_ms = 8.0
+
+[multi_device]
+version = 1
+order = ["concurrent", "measured_decode", "pair_prefill_fast", "pair_prefill", "pair_decode_fast", "pair_decode"]
+
+[multi_device.forms.layers]
+ranks = 2
+axis = "layer"
+wire = "reference"
+
+[multi_device.forms.ring]
+ranks = 2
+wire = "reference"
+
+[multi_device.forms.tensor]
+ranks = 2
+wire = "bf16-exact"
+expert_partition = "slots"
+expert_shares = [0.5, 0.5]
+draft_placement = "split"
+
+[multi_device.forms.replica]
+ranks = 2
+objective = "throughput"
+
+[multi_device.regimes.concurrent]
+phase = "request"
+min_ready_requests = 2
+prefer = ["replica"]
+
+[multi_device.regimes.measured_decode]
+phase = "decode"
+min_tier = "fast"
+prefer = ["tensor"]
+lever = "hy4_tp_mtp_decode"
+measured = true
+
+[multi_device.regimes.pair_prefill_fast]
+phase = "prefill"
+min_tier = "fast"
+prefer = ["ring"]
+
+[multi_device.regimes.pair_prefill]
+phase = "prefill"
+prefer = ["layers"]
+
+[multi_device.regimes.pair_decode_fast]
+phase = "decode"
+min_tier = "fast"
+prefer = ["tensor"]
+
+[multi_device.regimes.pair_decode]
+phase = "decode"
+prefer = ["layers"]
+
+[multi_device.legacy_env]
+STRIX_HY4_TP_JOIN_BF16 = "forms.tensor.wire"
+STRIX_HY4_TP_DRAFT = "forms.tensor.draft_placement"
+
+[catalogue]
+engines = ["hy4", "hy4-flash", "hy4.1-flash", "hy4.1-flash-int4"]
+
+[exec]
+spec = "spec/hy4-flash.toml"
+
+[multi_device.partition]
+layers = 42
+width = 3072
+mixer_units = 32
+dense_units = 1
+experts = 512
+top_k = 16
+vocab_units = 120832
+join_bytes_per_row = 12288
+seam_bytes_per_row = 24576
+join = "reduce"
+expert_join = "reduce"
+reduce_reference_world = 0
+drafter = false
+
+[vision]
+depth = 27
+hidden_size = 1152
+num_heads = 16
+intermediate_size = 4304
+hidden_act = "gelu"
+patch_size = 16
+temporal_patch_size = 1
+spatial_merge_size = 2
+num_channels = 3
+out_hidden_size = 3072
+min_image_size = 512
+max_image_size = 2048
+max_image_tokens = 4096
+max_vit_seq_len = 16384
+projector_type = "rmsnorm_mlp_adapter"
+interpolate_mode = "bilinear"
+rms_norm_eps = 1e-5
+rope_2d_theta = 10000.0
+image_start_token_id = 120118
+image_end_token_id = 120119
+image_token_id = 120120
+image_newline_token_id = 120121
+video_start_token_id = 120122
+video_end_token_id = 120123
+video_token_id = 120124

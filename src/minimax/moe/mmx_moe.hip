@@ -9,6 +9,7 @@
 #include "minimax/engine/route_identity.hpp"
 // minimax-m3 decode MoE and dense EXL3 linears (identity and launch structure: mmx_moe.hpp).
 #include "minimax/moe/mmx_moe.hpp"
+#include "xport/exchange_format_hip.hpp"
 #include "xport/split_frame.hpp"
 #include "strix/levers.hpp"
 
@@ -92,6 +93,7 @@ struct Args {
     PublishTarget pub_head{};
     bool wide_down_stage = false;
     bool compact_routes = false;
+    bool dn_splitk1 = false;
     __device__ std::size_t split_index(unsigned r, unsigned c) const {
         return xport::SplitLayout{rows, kHidden, kHidden / 2}.index(r, c);
     }
@@ -172,6 +174,28 @@ __device__ __forceinline__ void lean_publish(const PublishTarget& p, unsigned bl
             __hip_atomic_store(p.flag, p.sequence, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         }
     }
+}
+
+// Writes one 4-element output stripe either as FP32 to `y` or packed (f16/bf16) directly into `pub.wire`.
+// At most one system-scope invalid atomic per call when a finite value overflows the 16-bit wire format.
+__device__ __forceinline__ void linear_store_pub4(const PublishTarget& pub, float* y, std::size_t row_base, unsigned block,
+                                                  unsigned lane, const float (&val)[4]) {
+    if (pub.wire != nullptr && pub.fmt != 0U) {
+        bool overflow = false;
+        const bool bf = pub.fmt == static_cast<unsigned>(strix::xport::ExchangeFormat::bf16);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const std::size_t idx = row_base + block * 128 + lane + 32U * static_cast<unsigned>(q);
+            if (bf) overflow |= strix::xport::hip::store_exchange_scalar<strix::xport::ExchangeFormat::bf16>(pub.wire, idx, val[q]);
+            else overflow |= strix::xport::hip::store_exchange_scalar<strix::xport::ExchangeFormat::f16>(pub.wire, idx, val[q]);
+        }
+        if (overflow && pub.invalid != nullptr)
+            __hip_atomic_fetch_add(pub.invalid, 1U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        return;
+    }
+#pragma unroll
+    for (int q = 0; q < 4; ++q)
+        y[row_base + block * 128 + lane + 32U * static_cast<unsigned>(q)] = val[q];
 }
 
 // ---------------------------------------------------------------- router + top-4 + dispatch table
@@ -704,8 +728,9 @@ __device__ __forceinline__ bool single_stream_for(const Args& a, const Dispatch*
 // K3 singleton stream: each wave coalesces a complete 96-byte tile with one dword/lane, then shuffles the two
 // needed words to their decoder lanes. Four k-tiles in flight, one row's two fdot2 chains, no MaxR=8 arrays.
 // K3's third word cannot affect any of its eight states (the same identity used by LdsRingU).
+template <bool Accum = false>
 __device__ __forceinline__ void singleton3_core(const Exl3& w, unsigned output, unsigned col, unsigned split,
-                                               const _Float16* xs, unsigned lane, float* part) {
+                                               const _Float16* xs, unsigned lane, float* part, unsigned col_offset = 0U) {
     constexpr unsigned depth = 4, tiles = kSplitCh / 16;
     const d::LaneGeom<3> geo(lane);
     const auto* base = (d::GlobalU32*)(d::uniform(w.trellis)) +
@@ -735,14 +760,21 @@ __device__ __forceinline__ void singleton3_core(const Exl3& w, unsigned output, 
     const float a0 = 0.0F + d::reduce4(sums[0][0]);
     const float a1 = 0.0F + d::reduce4(sums[0][1]);
     if ((lane & 3U) == 0) {
-        part[col * 16U + lane / 4U] = a0;
-        part[col * 16U + lane / 4U + 8U] = a1;
+        if constexpr (Accum) {
+            float* pr = part + col_offset * 16U + lane / 4U;
+            pr[0] = split == 0U ? 0.0F + a0 : pr[0] + a0;
+            pr[8] = split == 0U ? 0.0F + a1 : pr[8] + a1;
+        } else {
+            part[col * 16U + lane / 4U] = a0;
+            part[col * 16U + lane / 4U + 8U] = a1;
+        }
     }
 }
 
-template <int Bits, int R, int Depth>
+template <int Bits, int R, int Depth, bool Accum = false>
 __device__ __forceinline__ void split4_core(const Exl3& w, unsigned output, unsigned kt, unsigned splits, unsigned col, unsigned split,
-                            const _Float16* xs, unsigned nrows, unsigned lane, float* part0, std::size_t part_stride) {
+                            const _Float16* xs, unsigned nrows, unsigned lane, float* part0, std::size_t part_stride,
+                            unsigned col_offset = 0U) {
     float acc[R][2];
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r][0] = acc[r][1] = 0.0F;
@@ -757,24 +789,30 @@ __device__ __forceinline__ void split4_core(const Exl3& w, unsigned output, unsi
 #pragma unroll
         for (int r = 0; r < R; ++r)
             if (static_cast<unsigned>(r) < nrows) {
-                float* pr = part0 + static_cast<std::size_t>(r) * part_stride + col * 16 + lane / 4;
-                pr[0] = acc[r][0];
-                pr[8] = acc[r][1];
+                float* pr = part0 + static_cast<std::size_t>(r) * part_stride + (Accum ? col_offset : col) * 16U + lane / 4U;
+                if constexpr (Accum) {
+                    pr[0] = split == 0U ? 0.0F + acc[r][0] : pr[0] + acc[r][0];
+                    pr[8] = split == 0U ? 0.0F + acc[r][1] : pr[8] + acc[r][1];
+                } else {
+                    pr[0] = acc[r][0];
+                    pr[8] = acc[r][1];
+                }
             }
 }
-template <int MaxR, int Depth, int DepthBig = Depth>
+template <int MaxR, int Depth, int DepthBig = Depth, bool Accum = false>
 __device__ __forceinline__ void split4_rows(const Exl3& w, unsigned output, unsigned kt, unsigned splits, unsigned col, unsigned split,
-                            const _Float16* xs, unsigned nrows, unsigned lane, float* part0, std::size_t part_stride) {
+                            const _Float16* xs, unsigned nrows, unsigned lane, float* part0, std::size_t part_stride,
+                            unsigned col_offset = 0U) {
     auto run = [&](auto bits_tag) {
         constexpr int Bits = decltype(bits_tag)::value;
         if constexpr (MaxR == 1) {
-            split4_core<Bits, 1, Depth>(w, output, kt, splits, col, split, xs, nrows, lane, part0, part_stride);
+            split4_core<Bits, 1, Depth, Accum>(w, output, kt, splits, col, split, xs, nrows, lane, part0, part_stride, col_offset);
         } else {
-            if (nrows == 1) split4_core<Bits, 1, Depth>(w, output, kt, splits, col, split, xs, nrows, lane, part0, part_stride);
-            else if (nrows == 2 || MaxR == 2) split4_core<Bits, 2, Depth>(w, output, kt, splits, col, split, xs, nrows, lane, part0, part_stride);
+            if (nrows == 1) split4_core<Bits, 1, Depth, Accum>(w, output, kt, splits, col, split, xs, nrows, lane, part0, part_stride, col_offset);
+            else if (nrows == 2 || MaxR == 2) split4_core<Bits, 2, Depth, Accum>(w, output, kt, splits, col, split, xs, nrows, lane, part0, part_stride, col_offset);
             else if constexpr (MaxR >= 4) {
-                if (nrows <= 4 || MaxR == 4) split4_core<Bits, 4, Depth>(w, output, kt, splits, col, split, xs, nrows, lane, part0, part_stride);
-                else split4_core<Bits, MaxR, DepthBig>(w, output, kt, splits, col, split, xs, nrows, lane, part0, part_stride);
+                if (nrows <= 4 || MaxR == 4) split4_core<Bits, 4, Depth, Accum>(w, output, kt, splits, col, split, xs, nrows, lane, part0, part_stride, col_offset);
+                else split4_core<Bits, MaxR, DepthBig, Accum>(w, output, kt, splits, col, split, xs, nrows, lane, part0, part_stride, col_offset);
             }
         }
     };
@@ -785,27 +823,35 @@ __device__ __forceinline__ void split4_rows(const Exl3& w, unsigned output, unsi
 
 // Wide MoE core (STRIX_MMX_MOE_WIDE=1; the linear v10 scheme): CTA = 4 waves x 16 adjacent columns x one split; wave
 // owns 4 columns, streams their contiguous k-row runs (4 x Bits x 32 bytes) with 16-byte loads through a register
-// ring and a wave-private LDS row (rowbuf, 8 x Bits uint4 per wave; no barrier), reuses one activation read per k for
-// its 4 columns. Rows: static bucket R (rows past nrows read finite or stale LDS inputs; their results are never
-// stored). Same chains as split4_core (bitwise).
+// ring and a wave-private LDS row (rowbuf, 32 * UPL uint4 per wave, padded for unconditional stores; no barrier),
+// reuses one activation read per k for its 4 columns. Rows: static bucket R (rows past nrows read finite or stale LDS
+// inputs; their results are never stored). Same chains as split4_core (bitwise).
 constexpr unsigned kWideDepth = 4;
+constexpr unsigned kWideRowbufU = 64;  // max 32 * ceil(8 * Bits / 32) across Bits = 3, 5
 using WideV4 = std::uint32_t __attribute__((ext_vector_type(4)));
-template <int Bits, int R>
+using WideGV4 = const WideV4 __attribute__((address_space(1)));
+template <int Bits, int R, bool Accum = false>
 __device__ __forceinline__ void split16_core(const Exl3& w, unsigned output, unsigned kt, unsigned splits, unsigned col0,
                                              unsigned split, const _Float16* xs, unsigned nrows, unsigned wave, unsigned lane,
-                                             WideV4* rowbuf_all, float* part0, std::size_t part_stride) {
-    constexpr unsigned runU = 8U * Bits, UPL = (runU + 31U) / 32U;
-    WideV4* rowbuf = rowbuf_all + wave * runU;
+                                             WideV4* rowbuf_all, float* part0, std::size_t part_stride,
+                                             unsigned col_offset = 0U) {
+    constexpr unsigned runU = 8U * Bits, UPL = (runU + 31U) / 32U, rowbufU = 32U * UPL;
+    static_assert(rowbufU <= kWideRowbufU, "kWideRowbufU must cover every wave's padded row buffer");
+    WideV4* rowbuf = rowbuf_all + wave * rowbufU;
     const unsigned k0 = kt * split / splits, k1 = kt * (split + 1) / splits, cols = output / 16U;
-    const auto* gw = reinterpret_cast<const WideV4*>(d::uniform(w.trellis));
+    // Global address space explicitly: the readfirstlane-rebuilt pointer is generic and would give flat loads, which
+    // also count on lgkmcnt, so any LDS wait would drain the weight ring.
+    const auto* gw = (WideGV4*)(reinterpret_cast<const WideV4*>(d::uniform(w.trellis)));
     const std::size_t kstride = static_cast<std::size_t>(cols) * 2U * Bits, cbase = static_cast<std::size_t>(col0) * 2U * Bits;
-    WideV4 ring[kWideDepth][UPL] = {};
+    constexpr unsigned depth = (R >= 8) ? 2U : kWideDepth;
+    WideV4 ring[depth][UPL];
+    // Branch-free: lanes past the run re-load its last 16 bytes (same cache line, never read from rowbuf).
     auto load = [&](unsigned k, auto slot) __attribute__((always_inline)) {
         constexpr unsigned q = decltype(slot)::value;
 #pragma unroll
         for (unsigned u = 0; u < UPL; ++u) {
             const unsigned e = lane + 32U * u;
-            if (e < runU) ring[q][u] = gw[static_cast<std::size_t>(k) * kstride + cbase + e];
+            ring[q][u] = gw[static_cast<std::size_t>(k) * kstride + cbase + (e < runU ? e : runU - 1U)];
         }
     };
     const d::LaneGeom<Bits> geo(lane);
@@ -816,14 +862,13 @@ __device__ __forceinline__ void split16_core(const Exl3& w, unsigned output, uns
         for (int r = 0; r < R; ++r) sums[c][r][0] = sums[c][r][1] = 0.0F;
     const auto* rl = (d::LocalU32*)(reinterpret_cast<const std::uint32_t*>(rowbuf));
     const auto* xw = (d::LocalU32*)(reinterpret_cast<const std::uint32_t*>(xs)) + (lane & 3U);
-    auto step = [&](unsigned k, auto slot) __attribute__((always_inline)) {
+    // Unconditional LDS store (padded rowbuf) and compile-time Load flag instead of `if (k + depth < k1)`:
+    // a divergent store block or conditionally issued load makes the waitcnt pass fall back to vmcnt(0) inside the loop.
+    auto step = [&](unsigned k, auto slot, auto with_load) __attribute__((always_inline)) {
         constexpr unsigned q = decltype(slot)::value;
 #pragma unroll
-        for (unsigned u = 0; u < UPL; ++u) {
-            const unsigned e = lane + 32U * u;
-            if (e < runU) rowbuf[e] = ring[q][u];
-        }
-        if (k + kWideDepth < k1) load(k + kWideDepth, slot);
+        for (unsigned u = 0; u < UPL; ++u) rowbuf[lane + 32U * u] = ring[q][u];
+        if constexpr (decltype(with_load)::value) load(k + depth, slot);
         d::Half2 act[R][2];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
@@ -845,20 +890,51 @@ __device__ __forceinline__ void split16_core(const Exl3& w, unsigned output, uns
             }
             d::compute_slot<Bits, R>(cur, geo, static_cast<unsigned>(R), sums[c]);
         }
+        // Keep step boundaries when the 4-slot ring fits in registers (R < 8); for R >= 8 avoid pinning live ranges.
+        if constexpr (depth == kWideDepth) __builtin_amdgcn_sched_barrier(0);
     };
     using S0 = std::integral_constant<unsigned, 0>;
     using S1 = std::integral_constant<unsigned, 1>;
     using S2 = std::integral_constant<unsigned, 2>;
     using S3 = std::integral_constant<unsigned, 3>;
-    if (k0 + 0 < k1) load(k0 + 0, S0{});
-    if (k0 + 1 < k1) load(k0 + 1, S1{});
-    if (k0 + 2 < k1) load(k0 + 2, S2{});
-    if (k0 + 3 < k1) load(k0 + 3, S3{});
-    for (unsigned k = k0; k < k1; k += 4) {
-        step(k, S0{});
-        if (k + 1 < k1) step(k + 1, S1{});
-        if (k + 2 < k1) step(k + 2, S2{});
-        if (k + 3 < k1) step(k + 3, S3{});
+    using Ld = std::true_type;
+    using NoLd = std::false_type;
+    if constexpr (depth == kWideDepth) {
+        // Issue order pinned (sched barriers) so in-order vmcnt tracks slot 0 oldest -> slot 3 youngest.
+        __builtin_amdgcn_sched_barrier(0);
+        load(k0 + 0, S0{});
+        __builtin_amdgcn_sched_barrier(0);
+        load(k0 + 1, S1{});
+        __builtin_amdgcn_sched_barrier(0);
+        load(k0 + 2, S2{});
+        __builtin_amdgcn_sched_barrier(0);
+        load(k0 + 3, S3{});
+        __builtin_amdgcn_sched_barrier(0);
+        // k-tiles [k0, k1) in groups of 4 (MiniMax splits are 24 k-tiles = 6 * 4); last group peeled at compile time.
+        unsigned k = k0;
+        for (; k + depth < k1; k += depth) {
+            step(k + 0, S0{}, Ld{});
+            step(k + 1, S1{}, Ld{});
+            step(k + 2, S2{}, Ld{});
+            step(k + 3, S3{}, Ld{});
+        }
+        step(k + 0, S0{}, NoLd{});
+        step(k + 1, S1{}, NoLd{});
+        step(k + 2, S2{}, NoLd{});
+        step(k + 3, S3{}, NoLd{});
+    } else {
+        static_assert(depth == 2U, "split16_core supports depth 2 or 4");
+        // High-row bucket (R >= 8): shallower 2-slot ring without sched_barrier pinning to avoid scratch blowup.
+        load(k0 + 0, S0{});
+        load(k0 + 1, S1{});
+        // k-tiles [k0, k1) in groups of 2 (MiniMax splits are 24 k-tiles = 12 * 2); last group peeled at compile time.
+        unsigned k = k0;
+        for (; k + depth < k1; k += depth) {
+            step(k + 0, S0{}, Ld{});
+            step(k + 1, S1{}, Ld{});
+        }
+        step(k + 0, S0{}, NoLd{});
+        step(k + 1, S1{}, NoLd{});
     }
 #pragma unroll
     for (unsigned c = 0; c < 4; ++c)
@@ -866,23 +942,28 @@ __device__ __forceinline__ void split16_core(const Exl3& w, unsigned output, uns
         for (int r = 0; r < R; ++r) {
             const float v0 = 0.0F + d::reduce4(sums[c][r][0]), v1 = 0.0F + d::reduce4(sums[c][r][1]);
             if ((lane & 3U) == 0 && static_cast<unsigned>(r) < nrows) {
-                float* pr = part0 + static_cast<std::size_t>(r) * part_stride + (col0 + c) * 16 + lane / 4;
-                pr[0] = v0;
-                pr[8] = v1;
+                float* pr = part0 + static_cast<std::size_t>(r) * part_stride + ((Accum ? col_offset : col0) + c) * 16U + lane / 4U;
+                if constexpr (Accum) {
+                    pr[0] = split == 0U ? 0.0F + v0 : pr[0] + v0;
+                    pr[8] = split == 0U ? 0.0F + v1 : pr[8] + v1;
+                } else {
+                    pr[0] = v0;
+                    pr[8] = v1;
+                }
             }
         }
 }
-template <int MaxR>
+template <int MaxR, bool Accum = false>
 __device__ void split16_rows(const Exl3& w, unsigned output, unsigned kt, unsigned splits, unsigned col0, unsigned split,
                              const _Float16* xs, unsigned nrows, unsigned wave, unsigned lane, WideV4* rowbuf, float* part0,
-                             std::size_t part_stride) {
+                             std::size_t part_stride, unsigned col_offset = 0U) {
     auto run = [&](auto bits_tag) {
         constexpr int Bits = decltype(bits_tag)::value;
-        if (nrows == 1 || MaxR == 1) split16_core<Bits, 1>(w, output, kt, splits, col0, split, xs, nrows, wave, lane, rowbuf, part0, part_stride);
-        else if (nrows == 2 || MaxR == 2) split16_core<Bits, 2>(w, output, kt, splits, col0, split, xs, nrows, wave, lane, rowbuf, part0, part_stride);
+        if (nrows == 1 || MaxR == 1) split16_core<Bits, 1, Accum>(w, output, kt, splits, col0, split, xs, nrows, wave, lane, rowbuf, part0, part_stride, col_offset);
+        else if (nrows == 2 || MaxR == 2) split16_core<Bits, 2, Accum>(w, output, kt, splits, col0, split, xs, nrows, wave, lane, rowbuf, part0, part_stride, col_offset);
         else if constexpr (MaxR >= 4) {
-            if (nrows <= 4 || MaxR == 4) split16_core<Bits, 4>(w, output, kt, splits, col0, split, xs, nrows, wave, lane, rowbuf, part0, part_stride);
-            else split16_core<Bits, MaxR>(w, output, kt, splits, col0, split, xs, nrows, wave, lane, rowbuf, part0, part_stride);
+            if (nrows <= 4 || MaxR == 4) split16_core<Bits, 4, Accum>(w, output, kt, splits, col0, split, xs, nrows, wave, lane, rowbuf, part0, part_stride, col_offset);
+            else split16_core<Bits, MaxR, Accum>(w, output, kt, splits, col0, split, xs, nrows, wave, lane, rowbuf, part0, part_stride, col_offset);
         }
     };
     if (w.bits == 3) run(std::integral_constant<int, 3>{});
@@ -898,7 +979,7 @@ __device__ __forceinline__ void publish_gu_ready(const Args& a, unsigned slot, u
 
 // One gate/up CTA of slot `slot` (rows: the slot's call rows, or 0..nrows-1 for the shared expert).
 // ready != 0: the pipelined launch; each finished block is published with that epoch.
-// Wide: cg indexes 16-column groups (2 output blocks per CTA) and the wide core runs (rowbuf: 4 x 8 x Bits uint4).
+// Wide: cg indexes 16-column groups (2 output blocks per CTA) and the wide core runs (rowbuf: 4 x kWideRowbufU uint4).
 struct MinimaxDecodeOps {
     template <class... T> static __device__ __forceinline__ decltype(auto) last_arrival(T&&... values) {
         return strix::minimax::moe::opt::last_arrival(static_cast<T&&>(values)...);
@@ -924,17 +1005,26 @@ struct MinimaxDecodeOps {
     template <auto A, class... T> static __device__ __forceinline__ decltype(auto) split16_rows(T&&... values) {
         return strix::minimax::moe::opt::split16_rows<A>(static_cast<T&&>(values)...);
     }
+    template <auto A, class... T> static __device__ __forceinline__ decltype(auto) split16_rows_accum(T&&... values) {
+        return strix::minimax::moe::opt::split16_rows<A, true>(static_cast<T&&>(values)...);
+    }
     template <auto A, auto B, auto C, class... T> static __device__ __forceinline__ decltype(auto) split4_rows(T&&... values) {
         return strix::minimax::moe::opt::split4_rows<A, B, C>(static_cast<T&&>(values)...);
     }
+    template <auto A, auto B, auto C, class... T> static __device__ __forceinline__ decltype(auto) split4_rows_accum(T&&... values) {
+        return strix::minimax::moe::opt::split4_rows<A, B, C, true>(static_cast<T&&>(values)...);
+    }
     template <class... T> static __device__ __forceinline__ decltype(auto) singleton3_core(T&&... values) {
         return strix::minimax::moe::opt::singleton3_core(static_cast<T&&>(values)...);
+    }
+    template <class... T> static __device__ __forceinline__ decltype(auto) singleton3_core_accum(T&&... values) {
+        return strix::minimax::moe::opt::singleton3_core<true>(static_cast<T&&>(values)...);
     }
     template <auto A, class... T> static __device__ __forceinline__ decltype(auto) single_stream_for(T&&... values) {
         return strix::minimax::moe::opt::single_stream_for<A>(static_cast<T&&>(values)...);
     }
     template <class... T> static __device__ __forceinline__ decltype(auto) transform_block_at(T&&... values) {
-        return d::transform_block_at(static_cast<T&&>(values)...);
+        return strix::moe_core::transform_block_at_batched(static_cast<T&&>(values)...);
     }
     template <class... T> static __device__ __forceinline__ decltype(auto) hadamard128(T&&... values) {
         return d::hadamard128(static_cast<T&&>(values)...);
@@ -958,16 +1048,22 @@ __device__ void gate_up4_body(const Args& a, const Dispatch* dp, const ExpertSli
     DecodeCore::gate_up4_body<MaxR, Depth, W, DepthBig, Wide, Single>(a, dp, E, slot, nrows, first, cg, split, m, xs, rowbuf, single, ready);
 }
 
-template <int MaxR, int Depth, int W, int DepthBig, bool SkipShared, bool Wide = false, bool Single = false>
+template <int MaxR, int Depth, int W, int DepthBig, bool SkipShared, bool Wide = false, bool Single = false,
+          bool SplitK1 = false>
 __device__ __forceinline__ void gate_up4_cta(const Args& a, unsigned bxr, unsigned by, unsigned bz, _Float16* xs, WideV4* rowbuf,
-                                             std::uint32_t ready = 0) {
-    DecodeCore::gate_up4_cta<MaxR, Depth, W, DepthBig, SkipShared, Wide, Single>(a, bxr, by, bz, xs, rowbuf, ready);
+                                             std::uint32_t ready = 0, float* fin = nullptr) {
+    DecodeCore::gate_up4_cta<MaxR, Depth, W, DepthBig, SkipShared, Wide, Single, SplitK1>(a, bxr, by, bz, xs, rowbuf, ready, fin);
 }
+// Negative Depth encodes SplitK1 = true with ring depth -Depth (preserves exact mangled names for Depth > 0).
 template <int MaxR, int Depth, int W, int DepthBig, bool SkipShared, bool Wide = false, bool Single = false>
 __global__ __launch_bounds__(32 * W) void gate_up4_kernel(Args a) {
+    constexpr bool kSplitK1 = Depth < 0;
+    constexpr int kDepth = kSplitK1 ? -Depth : Depth;
+    constexpr int kDepthBig = DepthBig < 0 ? -DepthBig : DepthBig;
     __shared__ _Float16 xs[MaxR * kSplitCh];
-    __shared__ WideV4 rowbuf[Wide ? 4 * 8 * 5 : 1];
-    gate_up4_cta<MaxR, Depth, W, DepthBig, SkipShared, Wide, Single>(a, blockIdx.x, blockIdx.y, blockIdx.z, xs, rowbuf);
+    __shared__ WideV4 rowbuf[Wide ? 4 * kWideRowbufU : 1];
+    __shared__ float fin[kSplitK1 ? MaxR * 16 * W : 1];
+    gate_up4_cta<MaxR, kDepth, W, kDepthBig, SkipShared, Wide, Single, kSplitK1>(a, blockIdx.x, blockIdx.y, blockIdx.z, xs, rowbuf, 0, fin);
 }
 
 // Router + shared expert in one launch (STRIX_MMX_MOE_OVERLAP=1): CTAs 0..127 are router CTAs (one expert each, its
@@ -979,7 +1075,7 @@ template <int MaxR, int Depth, int DepthBig, bool Wide = false>
 __global__ __launch_bounds__(128) void router_shared_kernel(Args a) {
     __shared__ float wsm[kRsChunk];
     __shared__ _Float16 xs[MaxR * kSplitCh];
-    __shared__ WideV4 rowbuf[Wide ? 4 * 8 * 5 : 1];
+    __shared__ WideV4 rowbuf[Wide ? 4 * kWideRowbufU : 1];
     const unsigned wave = threadIdx.x >> 5U, lane = threadIdx.x & 31U;
     if (blockIdx.x < kExperts) {
         const unsigned e = blockIdx.x;
@@ -1030,36 +1126,42 @@ __global__ __launch_bounds__(128) void router_shared_kernel(Args a) {
 // Shared by the last-arrival path and the stream-ordered finish launch: identical four-split sum,
 // H128/scales, ascending-expert fmaf and shared add. Each wave owns complete rows of one output tile.
 template <int W, bool SplitOut = false>
-__device__ __forceinline__ void down4_combine(const Args& a, const Dispatch* dp, unsigned block) {
-    DecodeCore::down4_combine<W, SplitOut>(a, dp, block);
+__device__ __forceinline__ void down4_combine(const Args& a, const Dispatch* dp, unsigned block, bool splitk1 = false) {
+    DecodeCore::down4_combine<W, SplitOut>(a, dp, block, splitk1);
 }
 
 template <bool Split = false>
 __global__ __launch_bounds__(128) void down4_combine_kernel(Args a) {
-    if constexpr (Split) down4_combine<4, true>(a, a.disp(), a.dn_blk0 + blockIdx.x);  // tile range of this half
-    else down4_combine<4>(a, a.disp(), blockIdx.x);
+    if constexpr (Split) down4_combine<4, true>(a, a.disp(), a.dn_blk0 + blockIdx.x, a.dn_splitk1);  // tile range of this half
+    else down4_combine<4, false>(a, a.disp(), blockIdx.x, a.dn_splitk1);
     lean_publish(a.pub, a.pub.tiles);  // exactly one publisher per completed 128-output tile
 }
 
 template <int MaxR, int Depth, int W, int DepthBig, bool Wide = false, bool Single = false, bool PartialOnly = false,
-          bool SplitOut = false>
+          bool SplitOut = false, bool SplitK1 = false>
 __device__ __forceinline__ void down4_cta(const Args& a, unsigned bx, unsigned by, _Float16* xs, WideV4* rowbuf,
-                                          std::uint32_t ready = 0) {
-    DecodeCore::down4_cta<MaxR, Depth, W, DepthBig, Wide, Single, PartialOnly, SplitOut>(a, bx, by, xs, rowbuf, ready);
+                                          std::uint32_t ready = 0, float* fin = nullptr) {
+    DecodeCore::down4_cta<MaxR, Depth, W, DepthBig, Wide, Single, PartialOnly, SplitOut, SplitK1>(a, bx, by, xs, rowbuf, ready, fin);
 }
 // Split: the grid covers a.dn_half column groups starting at a.dn_cg0 (x = split * dn_half + group); bx is remapped to the
 // full-grid index (cg + groups * split), so every CTA computes exactly what it computes in the unsplit grid.
+// Negative Depth encodes SplitK1 = true with ring depth -Depth (preserves exact mangled names for Depth > 0).
 template <int MaxR, int Depth, int W, int DepthBig, bool Wide = false, bool Single = false, bool PartialOnly = false,
           bool Split = false>
 __global__ __launch_bounds__(32 * W) void down4_kernel(Args a) {
+    constexpr bool kSplitK1 = Depth < 0;
+    constexpr int kDepth = kSplitK1 ? -Depth : Depth;
+    constexpr int kDepthBig = DepthBig < 0 ? -DepthBig : DepthBig;
     alignas(16) __shared__ _Float16 xs[MaxR * kSplitCh];
-    __shared__ WideV4 rowbuf[Wide ? 4 * 8 * 5 : 1];
+    __shared__ WideV4 rowbuf[Wide ? 4 * kWideRowbufU : 1];
+    __shared__ float fin[kSplitK1 ? MaxR * 16 * W : 1];
     if constexpr (Split) {
         constexpr unsigned groups = Wide ? kHidden / 256U : kHidden / (16U * W);
-        const unsigned bx = a.dn_cg0 + blockIdx.x % a.dn_half + groups * (blockIdx.x / a.dn_half);
-        down4_cta<MaxR, Depth, W, DepthBig, Wide, Single, PartialOnly, true>(a, bx, blockIdx.y, xs, rowbuf);
+        const unsigned bx = kSplitK1 ? (a.dn_cg0 + blockIdx.x)
+                                     : (a.dn_cg0 + blockIdx.x % a.dn_half + groups * (blockIdx.x / a.dn_half));
+        down4_cta<MaxR, kDepth, W, kDepthBig, Wide, Single, PartialOnly, true, kSplitK1>(a, bx, blockIdx.y, xs, rowbuf, 0, fin);
     } else {
-        down4_cta<MaxR, Depth, W, DepthBig, Wide, Single, PartialOnly>(a, blockIdx.x, blockIdx.y, xs, rowbuf);
+        down4_cta<MaxR, kDepth, W, kDepthBig, Wide, Single, PartialOnly, false, kSplitK1>(a, blockIdx.x, blockIdx.y, xs, rowbuf, 0, fin);
     }
 }
 
@@ -1071,7 +1173,7 @@ __global__ __launch_bounds__(32 * W) void down4_kernel(Args a) {
 template <int MaxR, int Depth, int W, int DepthBig, bool Wide, bool Single, bool SharedFirst>
 __global__ __launch_bounds__(32 * W) void moe_pipe4_kernel(Args a, unsigned gu_x, unsigned gu_z, unsigned slots, unsigned dn_x) {
     alignas(16) __shared__ _Float16 xs[MaxR * kSplitCh];
-    __shared__ WideV4 rowbuf[Wide ? 4 * 8 * 5 : 1];
+    __shared__ WideV4 rowbuf[Wide ? 4 * kWideRowbufU : 1];
     __shared__ unsigned s_ticket;
     DecodeCore::pipe4<MaxR, Depth, W, DepthBig, Wide, Single, SharedFirst>(a, gu_x, gu_z, slots, dn_x, xs, rowbuf, s_ticket);
 }
@@ -1091,6 +1193,8 @@ Args make_args(const MoeView& v) {
         throw std::invalid_argument("minimax moe: controlled ids and weights must be supplied together");
     Args a{v.rows, v.h, v.part0, v.part1, v.norm_w, v.y, v.router_w, v.bias, v.experts, v.shared, v.out, v.ids, v.weights,
            static_cast<unsigned char*>(v.ws.base)};
+    if (v.pub.wire != nullptr)
+        throw std::invalid_argument("minimax moe: packed producer publish (pub.wire) is not supported in enqueue_moe yet");
     a.pub = v.pub;
     a.pub_head = v.pub_head;
     a.split_out = v.split;
@@ -1256,32 +1360,71 @@ void launch_experts4_grid(const Args& input, hipStream_t stream, hipEvent_t* mar
             return;
         }
     }
-    const dim3 gu_grid(gu_groups * kGateSplits * (a.interleave_gu ? 2U : 1U), grid_rows.standalone_gate_up,
+    constexpr bool kAllowSplitK1 = !Wide && Depth == 4 && W == 4 && MaxR == 8;
+    const bool splitk1_on = kAllowSplitK1 && strix::moe_core::decode_splitk1_enabled();
+    const unsigned est_routed = a.rows * kTopE < kMaxSlots ? a.rows * kTopE : kMaxSlots;
+    const unsigned gu_est_slots = SkipShared ? est_routed : est_routed + 1U;
+    const unsigned dn_est_slots = est_routed + 1U;
+    const bool gu_splitk1 = splitk1_on && strix::moe_core::decode_splitk1_fills_device(gu_groups * gu_est_slots * 2U);
+    const bool dn_splitk1 = splitk1_on && strix::moe_core::decode_splitk1_fills_device(dn_groups * dn_est_slots);
+    const unsigned gu_splits = gu_splitk1 ? 1U : kGateSplits;
+    const dim3 gu_grid(gu_groups * gu_splits * (a.interleave_gu ? 2U : 1U), grid_rows.standalone_gate_up,
                        a.interleave_gu ? 1U : 2U);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gate_up4_kernel<MaxR, Depth, W, DepthBig, SkipShared, Wide, Single>),
-                       gu_grid, dim3(32 * W), 0, stream, a);
+    if constexpr (kAllowSplitK1) {
+        if (gu_splitk1) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gate_up4_kernel<MaxR, -Depth, W, -DepthBig, SkipShared, Wide, Single>),
+                               gu_grid, dim3(32 * W), 0, stream, a);
+        } else {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gate_up4_kernel<MaxR, Depth, W, DepthBig, SkipShared, Wide, Single>),
+                               gu_grid, dim3(32 * W), 0, stream, a);
+        }
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gate_up4_kernel<MaxR, Depth, W, DepthBig, SkipShared, Wide, Single>),
+                           gu_grid, dim3(32 * W), 0, stream, a);
+    }
     launched("gate_up4");
     if (marks != nullptr) (void)hipEventRecord(marks[1], stream);
     if constexpr (SkipShared && W == 4) {
         if (a.split_out) {  // split-producer chunk frame: the down (+ combine) twice on the column halves, gate/up once
             const bool partials = route::moe_down_split(a.down_split, a.rows, Wide, W, Depth);
             const unsigned half = dn_groups / 2;
+            const bool half_splitk1 = splitk1_on && strix::moe_core::decode_splitk1_fills_device(half * dn_est_slots);
             for (unsigned part = 0; part < 2; ++part) {
                 Args p = a;
+                p.dn_splitk1 = half_splitk1;
                 p.pub = part == 0 ? a.pub_head : a.pub;
                 p.pub.tiles = kOutBlocks / 2;  // 24 tiles per message part
                 p.dn_half = half;
                 p.dn_cg0 = part * half;
                 p.dn_blk0 = part * (kOutBlocks / 2);
+                const unsigned dn_splits = half_splitk1 ? 1U : kDownSplits;
                 if (partials) {  // same two launches per half as the unsplit down split
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, true, true>),
-                                       dim3(half * kDownSplits, slots), dim3(32 * W), 0, stream, p);
+                    if constexpr (kAllowSplitK1) {
+                        if (half_splitk1)
+                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, -Depth, W, -DepthBig, Wide, Single, true, true>),
+                                               dim3(half * dn_splits, slots), dim3(32 * W), 0, stream, p);
+                        else
+                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, true, true>),
+                                               dim3(half * dn_splits, slots), dim3(32 * W), 0, stream, p);
+                    } else {
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, true, true>),
+                                           dim3(half * dn_splits, slots), dim3(32 * W), 0, stream, p);
+                    }
                     launched("down4 partials (split)");
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, down4_combine_kernel<true>, dim3(kOutBlocks / 2), dim3(128), 0, stream, p);
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_combine_kernel<true>), dim3(kOutBlocks / 2), dim3(128), 0, stream, p);
                     launched("down4 combine (split)");
                 } else {
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, false, true>),
-                                       dim3(half * kDownSplits, slots), dim3(32 * W), 0, stream, p);
+                    if constexpr (kAllowSplitK1) {
+                        if (half_splitk1)
+                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, -Depth, W, -DepthBig, Wide, Single, false, true>),
+                                               dim3(half * dn_splits, slots), dim3(32 * W), 0, stream, p);
+                        else
+                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, false, true>),
+                                               dim3(half * dn_splits, slots), dim3(32 * W), 0, stream, p);
+                    } else {
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, false, true>),
+                                           dim3(half * dn_splits, slots), dim3(32 * W), 0, stream, p);
+                    }
                     launched("down4 (split)");
                 }
             }
@@ -1289,18 +1432,38 @@ void launch_experts4_grid(const Args& input, hipStream_t stream, hipEvent_t* mar
             return;
         }
     }
+    a.dn_splitk1 = dn_splitk1;
+    const unsigned dn_splits = dn_splitk1 ? 1U : kDownSplits;
     if (route::moe_down_split(a.down_split, a.rows, Wide, W, Depth)) {
         // Same producers and scratch addresses, without any U-wide arrival counters or finish epilogue.
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, true>),
-                           dim3(dn_groups * kDownSplits, slots), dim3(32 * W), 0, stream, a);
+        if constexpr (kAllowSplitK1) {
+            if (dn_splitk1)
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, -Depth, W, -DepthBig, Wide, Single, true>),
+                                   dim3(dn_groups * dn_splits, slots), dim3(32 * W), 0, stream, a);
+            else
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, true>),
+                                   dim3(dn_groups * dn_splits, slots), dim3(32 * W), 0, stream, a);
+        } else {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, true>),
+                               dim3(dn_groups * dn_splits, slots), dim3(32 * W), 0, stream, a);
+        }
         launched("down4 partials");
         if (a.down_done != nullptr) (void)hipEventRecord(a.down_done, stream);
         // Stream ordering makes all partial stores visible; no spin, fences or producer counters needed.
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, down4_combine_kernel<false>, dim3(kOutBlocks), dim3(128), 0, stream, a);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_combine_kernel<false>), dim3(kOutBlocks), dim3(128), 0, stream, a);
         launched("down4 combine");
     } else {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single>),
-                           dim3(dn_groups * kDownSplits, slots), dim3(32 * W), 0, stream, a);
+        if constexpr (kAllowSplitK1) {
+            if (dn_splitk1)
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, -Depth, W, -DepthBig, Wide, Single>),
+                                   dim3(dn_groups * dn_splits, slots), dim3(32 * W), 0, stream, a);
+            else
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single>),
+                                   dim3(dn_groups * dn_splits, slots), dim3(32 * W), 0, stream, a);
+        } else {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single>),
+                               dim3(dn_groups * dn_splits, slots), dim3(32 * W), 0, stream, a);
+        }
         launched("down4");
         if (a.down_done != nullptr) (void)hipEventRecord(a.down_done, stream);
     }
@@ -1832,11 +1995,20 @@ __global__ __launch_bounds__(128) void linear_core4_kernel(LinArgs a) {
             for (int q = 0; q < 4; ++q)
                 v[q] += load_agent(part + (static_cast<std::size_t>(sp) * rows + r) * j.w.output + block * 128 + lane + 32U * static_cast<unsigned>(q));
         d::hadamard128(v, lane);
+        if constexpr (Cols) {
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const unsigned i = block * 128 + lane + 32U * static_cast<unsigned>(q);
-            if constexpr (Cols) j.y[static_cast<std::size_t>(r) * j.y_stride + (i - a.col_begin)] = v[q] * d::half_bits(j.w.svh[i]);
-            else j.y[static_cast<std::size_t>(r) * j.y_stride + i] = v[q] * d::half_bits(j.w.svh[i]);
+            for (int q = 0; q < 4; ++q) {
+                const unsigned i = block * 128 + lane + 32U * static_cast<unsigned>(q);
+                j.y[static_cast<std::size_t>(r) * j.y_stride + (i - a.col_begin)] = v[q] * d::half_bits(j.w.svh[i]);
+            }
+        } else {
+            float scaled[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const unsigned i = block * 128 + lane + 32U * static_cast<unsigned>(q);
+                scaled[q] = d::materialize(v[q] * d::half_bits(j.w.svh[i]));
+            }
+            linear_store_pub4(a.pub, j.y, static_cast<std::size_t>(r) * j.y_stride, block, lane, scaled);
         }
     }
     lean_publish(a.pub, a.pub.tiles);  // the finisher of each 128-output tile counts once (STRIX_MM_XB_PUBLISH)
@@ -1844,7 +2016,7 @@ __global__ __launch_bounds__(128) void linear_core4_kernel(LinArgs a) {
 
 // Output transform of one 128-output block by the last-arriving CTA (shared by v4/v5/v6; v4 has its own copy).
 __device__ __forceinline__ void linear_finish(const LinJob& j, const float* part, unsigned block, unsigned rows, unsigned wave,
-                                              unsigned lane) {
+                                              unsigned lane, const PublishTarget& pub = {}) {
     for (unsigned r = wave; r < rows; r += 4) {  // output_transform: values = 0; += partial over splits ascending
         float v[4] = {0.0F, 0.0F, 0.0F, 0.0F};
         for (unsigned sp = 0; sp < j.splits; ++sp)
@@ -1852,11 +2024,13 @@ __device__ __forceinline__ void linear_finish(const LinJob& j, const float* part
             for (int q = 0; q < 4; ++q)
                 v[q] += load_agent(part + (static_cast<std::size_t>(sp) * rows + r) * j.w.output + block * 128 + lane + 32U * static_cast<unsigned>(q));
         d::hadamard128(v, lane);
+        float scaled[4];
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const unsigned i = block * 128 + lane + 32U * static_cast<unsigned>(q);
-            j.y[static_cast<std::size_t>(r) * j.y_stride + i] = v[q] * d::half_bits(j.w.svh[i]);
+            scaled[q] = d::materialize(v[q] * d::half_bits(j.w.svh[i]));
         }
+        linear_store_pub4(pub, j.y, static_cast<std::size_t>(r) * j.y_stride, block, lane, scaled);
     }
 }
 template <int R>
@@ -2253,7 +2427,10 @@ __global__ __launch_bounds__(128) void linear_core10_kernel(LinArgs a) {
 #pragma unroll
     for (unsigned h = 0; h < 2; ++h) {
         const unsigned block = group * 2U + h;
-        if (last_arrival(counters + j.block_begin + block, j.splits)) linear_finish(j, part, block, rows, wave, lane);
+        if (last_arrival(counters + j.block_begin + block, j.splits)) {
+            linear_finish(j, part, block, rows, wave, lane, a.pub);
+            lean_publish(a.pub, a.pub.tiles);  // the finisher of each 128-output tile counts once (STRIX_MM_XB_PUBLISH)
+        }
     }
 }
 
@@ -2643,7 +2820,17 @@ void enqueue_linears_impl(const LinearJob* jobs, unsigned count, unsigned rows, 
     const bool sched = force_version == 0 && (force_schedule || linear_version() == 0);
     const int v = force_version != 0 ? force_version : (sched ? scheduled_linear_version(jobs, count, rows) : linear_version());
     if (pub != nullptr && pub->flag != nullptr) {
-        if (v != 4) throw std::logic_error("minimax linears: the publish epilogue needs the v4 core (STRIX_MMX_LINEAR_V=4)");
+        if (v != 4 && v != 10)
+            throw std::logic_error("minimax linears: the publish epilogue needs the v4 or v10 core (STRIX_MMX_LINEAR_V=4 or 10)");
+        if (pub->wire != nullptr && pub->fmt != 0U) {
+            const auto fmt = static_cast<strix::xport::ExchangeFormat>(pub->fmt);
+            if (!strix::xport::hip::exchange_scalar_pack_supported(fmt) || fmt == strix::xport::ExchangeFormat::f32)
+                throw std::logic_error("minimax linears: direct packed publish supports f16/bf16 only");
+            if (pub->invalid == nullptr)
+                throw std::invalid_argument("minimax linears: direct packed publish needs an invalid-value counter");
+            if (p.args.col_count != 0)
+                throw std::logic_error("minimax linears: split-frame column ranges do not support direct packed publish");
+        }
         p.args.pub = *pub;
         p.args.pub.tiles = 0;
         for (unsigned i = 0; i < count; ++i) p.args.pub.tiles += (jobs[i].col_count != 0 ? jobs[i].col_count : jobs[i].w.output) / 128U;

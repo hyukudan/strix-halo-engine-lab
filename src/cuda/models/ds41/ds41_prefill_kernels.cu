@@ -82,6 +82,7 @@ void enqueue_engram(const EngramView& v, cudaStream_t stream) {
 }
 
 void enqueue_router(const RouterView& v, cudaStream_t stream) {
+    if (v.band) return ::strix::ds41::cuda::enqueue_router(v, stream);
     const std::uint32_t experts = v.weight.rows, hidden = v.weight.width;
     require(v.rows > 0 && experts > 0 && experts <= 32U * ::strix::cuda::core::ordered_route_experts_per_lane && hidden > 0 && v.top_k > 0 && v.top_k <= 32U &&
                 v.top_k <= experts && v.scores && v.ids && v.weights && v.bias && (!v.image_rows || v.bias_image),

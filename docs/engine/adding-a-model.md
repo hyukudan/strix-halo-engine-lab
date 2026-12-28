@@ -89,6 +89,20 @@ The description is checked against what each engine actually reads; nothing here
 The adapters compare against compiled names, dimensions and templates. Changing the name or a dimension in a TOML and
 adding a registry row therefore does not make a different size run.
 
+### Adding a new Qwen size or quant
+
+Compiled Qwen family contracts are data-driven via `QwenContractDescriptor` and
+`ModelContract::from_qwen_descriptor()` (`include/strix/model_contract.hpp`, `src/model_contract.cpp`). Adding a new
+Qwen size or quant variant requires no per-size C++ factory code:
+
+1. Add the model description `models/<name>.toml` (and its generated `include/strix/model_data/<ident>.hpp` header).
+2. Add one `STRIX_QWEN_CONTRACT_DESCRIPTOR(...)` row to `kDescribedQwenDescriptors[]` in `src/model_contract.cpp`
+   (along with gate receipts via `STRIX_QWEN_GATE_RECEIPTS(...)` when applicable).
+3. Register the entry in `models/registry.toml`.
+
+`ModelContract::described_qwen_descriptors()` exposes the descriptor table and `ModelContract::from_qwen_descriptor()`
+constructs the complete `ModelContract` from any descriptor row.
+
 ### External safetensors shards
 
 GLM and MiniMax packs can reference external shards in `model.safetensors.index.json`.

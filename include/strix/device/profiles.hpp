@@ -18,7 +18,7 @@
 namespace strix::device {
 
 struct Peaks {
-    double fp32 = 0, fp16 = 0, bf16 = 0, fp8 = 0, fp4 = 0, int8 = 0; // dense TFLOPS / TOPS
+    double fp32 = 0, fp16 = 0, bf16 = 0, fp8 = 0, fp4 = 0, int8 = 0, int4 = 0; // dense TFLOPS / TOPS
 };
 
 struct Profile {

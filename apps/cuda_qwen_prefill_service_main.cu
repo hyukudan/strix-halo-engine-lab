@@ -197,6 +197,7 @@ private:
             if (job.has_final_rows) run_options.final_block_rows = job.final_rows;
             qh::Options options = handoff_;
             options.trace = trace.get();
+            options.recurrent_state = config_.recurrent_state;
             if (job.has_codec) options.codec = job.codec;
             (void)qp::plan_blocks(position, config_.block_schedule,
                 job.has_schedule ? job.tail_large : config_.tail_large,

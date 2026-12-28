@@ -8,7 +8,8 @@ namespace strix::device {
 
 // Online schedulers can use observed reply times in their next step's policy.
 [[nodiscard]] inline bool hip_pinned_replies_enabled() {
-    return envcfg::flag("STRIX_HIP_PINNED_REPLIES", false, EnvFlagMatch::exact);
+    static const bool enabled = envcfg::flag("STRIX_HIP_PINNED_REPLIES", false, EnvFlagMatch::exact);
+    return enabled;
 }
 
 struct HipReadbackBackend {

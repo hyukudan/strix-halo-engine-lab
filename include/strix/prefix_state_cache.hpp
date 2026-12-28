@@ -67,6 +67,7 @@ struct PrefixCacheSegment {
     std::uint64_t block_index = 0;  // 0-based: rows [block_index*T, (block_index+1)*T)
     std::uint32_t block_rows = 0;
     std::vector<std::uint32_t> tokens;  // the T tokens of this block
+    std::array<std::uint64_t, 3> rtx_producer{};  // nonzero triple (numerical, reduction, state_update) for RTX imports
     PrefixCacheBuffer payload;
     // Scoped chain adopters retain ancestry once, rather than a full prefix
     // vector per snapshot. Zero charge/ancestor preserve the tiled producer.
@@ -79,6 +80,7 @@ struct PrefixCacheSegment {
 
 struct PrefixCacheCheckpoint {
     ModelContentIdentity identity, digest;
+    std::array<std::uint64_t, 3> rtx_producer{};  // nonzero triple (numerical, reduction, state_update) for RTX imports
     std::vector<std::uint64_t> producer_certificate; // nonempty: certified producer family
     std::string conversation; // retention only; never serialized or part of numerical identity
     bool intermediate_mark = false; // optional publication, first to yield under host pressure
@@ -488,7 +490,10 @@ public:
     bool retain(std::shared_ptr<PrefixCacheCheckpoint>, bool replace, Reservation* = nullptr,
         std::vector<std::string>* victims = nullptr);
     bool retention_room(const PrefixEntryPolicy&, std::uint64_t, std::string_view replacement = {}, std::string_view keep = {}) const;
-    std::size_t remove(std::uint64_t scope, const EntryPredicate&, bool unleased_only = false) noexcept;
+    std::size_t remove(std::uint64_t scope, const EntryPredicate&, bool unleased_only = false, bool notify = true) noexcept;
+    using ScopeEvictionObserver =
+        std::function<void(std::span<const std::shared_ptr<const PrefixCacheCheckpoint>>, bool explicit_remove)>;
+    void set_scope_eviction_observer(std::uint64_t scope, ScopeEvictionObserver observer);
     bool unpin(std::uint64_t scope, const std::string&);
     bool reclaim(std::uint64_t scope, const std::function<bool(std::uint64_t)>&,
         const std::optional<std::string>& protected_name = {});
@@ -675,6 +680,17 @@ private:
     static void reap_immutable_locked(Ledger&);
     std::uint64_t next_scope_ = 0;
     std::map<std::uint64_t, std::uint64_t> scope_evictions_;
+    struct PendingScopeNotification {
+        ScopeEvictionObserver observer;
+        std::vector<std::shared_ptr<const PrefixCacheCheckpoint>> items;
+        bool explicit_remove = false;
+    };
+    class EvictionLock;
+    std::map<std::uint64_t, ScopeEvictionObserver> scope_eviction_observers_;
+    std::vector<std::pair<std::shared_ptr<const PrefixCacheCheckpoint>, bool>> pending_scope_evictions_;
+    void record_scope_eviction_locked(const std::shared_ptr<const PrefixCacheCheckpoint>& cp, bool explicit_remove) noexcept;
+    std::vector<PendingScopeNotification> take_scope_evictions_locked() noexcept;
+    static void dispatch_scope_evictions(std::vector<PendingScopeNotification>& notifications) noexcept;
     struct ChainRef { std::uint64_t scope=0, refs=0, pins=0, charge=0; };
     std::map<ModelContentIdentity, ChainRef, DigestLess> chain_refs_;
     std::map<std::uint64_t, ChainStats> chain_stats_;

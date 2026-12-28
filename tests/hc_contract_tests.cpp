@@ -209,9 +209,9 @@ void identity_is_a_skip() {
 void mix_epsilon_position() {
     strix::hc::Spec spec{.streams = 1, .hidden = 1, .site = strix::hc::Site::head, .norm_eps = 0.25F};
     constexpr std::array<float, 1> row{0.25F}, weight{1.0F};
-    const strix::hc::SiteWeights weights{{}, weight, {}, {}};
+    strix::hc::SiteWeights weights{{}, weight, {}, {}};
     const float inside = strix::hc::raw_mixes(spec, row, weights).front();
-    spec.norm_eps_outside_sqrt = true;
+    weights.epsilon_position = strix::hc::MixEpsilon::outside_sqrt;
     const float outside = strix::hc::raw_mixes(spec, row, weights).front();
     check(std::fabs(inside - 0.25F / std::sqrt(0.3125F)) < 1e-6F, "mix epsilon inside RMS square root");
     check(outside == 0.5F, "mix epsilon outside RMS square root");
@@ -232,7 +232,7 @@ void outside_root_sublayer_cases(std::mt19937& random) {
     using namespace strix::hc;
     constexpr Spec spec{.streams = 4, .hidden = 4096, .sinkhorn_iters = 20,
                         .store = Store::bf16, .pre_eps = 1e-6F, .comb_eps = 1e-6F,
-                        .norm_eps = 0.5F, .norm_eps_outside_sqrt = true};
+                        .norm_eps = 0.5F};
     constexpr float layer_epsilon = 1e-6F;
     constexpr std::size_t hidden = spec.hidden, flat = spec.flat(), rows = spec.mix_rows();
     constexpr std::array scales{1.0F, 1.0F, 1.0F};
@@ -242,7 +242,7 @@ void outside_root_sublayer_cases(std::mt19937& random) {
     auto pinned_post = std::span(weight).subspan(spec.streams * flat, flat);
     std::ranges::fill(pinned_post, 0.0F);
     pinned_post.front() = 1.5F;
-    const SiteWeights weights{{}, weight, base, scales};
+    const SiteWeights weights{{}, weight, base, scales, FnLayout::mix_major, MixEpsilon::outside_sqrt};
     enum class Input { full, broadcast, post };
     for (const auto count : {1U, 8U, 128U}) {
         for (const auto entry : {Input::full, Input::broadcast, Input::post}) {

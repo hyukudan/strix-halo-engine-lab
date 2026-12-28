@@ -20,6 +20,8 @@ public:
     void observe(std::size_t owner,std::size_t emitted,double ms);
     void set_external_rows(std::size_t first,std::span<const double>);
     void clear_external_rows() noexcept {external_first_=serial;external_.clear();}
+    void set_depth1_min_probability(float p);
+    [[nodiscard]] float depth1_min_probability() const noexcept {return depth1_min_probability_;}
     // Draft depth to launch BEFORE the chain exists (hosts whose chain is one fixed-depth launch, e.g. the CUDA Qwen graph:
     // a min-p stop saves nothing there). Maximises expected tokens / (measured window cost of owner depth+1 + measured
     // draft cost of that depth) with the per-position acceptance calibrated so far (prior until 8 tests). A cell with no
@@ -47,6 +49,7 @@ private:
     // Future priors come from complete-position data, never selected R8 outcomes.
     Prior prior_;
     float min_probability_;
+    float depth1_min_probability_;
     std::size_t filled_=0,external_first_=serial;
     std::uint32_t drafted_=0;
     double current_draft_ms_=0;

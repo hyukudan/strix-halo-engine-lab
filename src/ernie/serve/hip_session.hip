@@ -413,7 +413,7 @@ private:
         .layout = pair::RankLayout::tensor,
         .tensor_supported = true,
         .wide_prefill = envcfg::flag("STRIX_ERNIE_TP_PREFILL_WIDE", true),
-        .channel = envcfg::flag("STRIX_TP_CHANNEL", true),
+        .channel = true,  // resolved from the opened link in TpPairRank
         .speculate = true,  // the pair round with a complete head, with or without a drafter
         .split_head = false,
         .context = options.pair.context,

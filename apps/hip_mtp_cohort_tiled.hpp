@@ -75,7 +75,7 @@ inline MtpDecodeBatchServe make_cohort_tiled_run(const Options& options, const M
             runner.admit(std::move(request));
         };
         double prompts_ms = 0.0; // lockstep with interleaved admission: from admission to the end of the last prompt
-        const auto verify = HipMtpCohortBackend::resolve_verify_policy(options, runner.model_name());
+        const auto verify = HipMtpCohortBackend::resolve_verify_policy(options, runner.model_name(), runner.gpu_arch());
         const auto initial_regime = verify.regimes.select(static_cast<unsigned>(prompts.size()));
         const bool shared_decoder = !options.baseline && lockstep && !mtp_sampling(m) &&
             (initial_regime != serve::CohortRegime::incumbent || verify.incumbent_trial || verify.wide_verify);
@@ -84,7 +84,7 @@ inline MtpDecodeBatchServe make_cohort_tiled_run(const Options& options, const M
                 throw std::invalid_argument("shared cohort context or token budget exceeds uint32");
             const bool drafts = !strix::envcfg::flag("STRIX_QWEN_FLASH_SPEC_OFF", false);
             HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens), verify.wide_verify,
-                                        {}, false, verify.regimes);
+                                        {}, false, verify.regimes, {}, verify.plain_shared);
             const auto tier = options.product_profile.profile;
             backend.keep_configured_step(tier != profile::Name::fast && tier != profile::Name::turbo);
             auto config = backend.cohort_config(drafts, false);

@@ -2,6 +2,7 @@
 #include "strix/ds41_prepared_load.hpp"
 #include "strix/ds41_expert_tp.hpp"
 #include "strix/ds41_weight_overlay.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/model_content_hash.hpp"
 #include <algorithm>
 #include <array>
@@ -30,7 +31,7 @@ namespace strix::ds41::prepared {
 namespace {
 constexpr std::uint64_t manifest_limit = 4U << 20U;
 void require(bool ok, const std::string& why) { if (!ok) throw std::runtime_error("ds41 prepared: " + why); }
-std::string env(const char* key) { const char* v = std::getenv(key); return v ? v : ""; }
+std::string env(const char* key) { const char* v = ::strix::envcfg::lookup_unrecorded(key); return v ? v : ""; }
 void valid_name(const std::string& name) {
     require(!name.empty() && name.size() < 256 && name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == std::string::npos
             && name != "." && name != "..", "invalid tensor name");

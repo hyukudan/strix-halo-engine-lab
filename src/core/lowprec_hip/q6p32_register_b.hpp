@@ -17,6 +17,8 @@
 #include "core/row_transforms.hpp"
 #include "strix/attn/cache_rows.hpp"
 #include "strix/device/runtime.hpp"
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "strix/lowprec/q6p32.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
 #include "strix/q6p_registry.hpp"
@@ -120,7 +122,7 @@ __device__ __forceinline__ void unit_codes(std::uint32_t low0, std::uint32_t low
 
 // Word of the same column in the other lane half (lane xor 16): one v_permlanex16 (VALU, no LDS queue entry).
 __device__ __forceinline__ std::uint32_t other_half(std::uint32_t word) {
-    return __builtin_amdgcn_permlanex16(word, word, 0x76543210U, 0xfedcba98U, false, false);
+    return STRIX_HIP_EXCHANGE16(word, word, false, false);
 }
 
 __device__ __forceinline__ Bf16x16 fragment(const std::uint32_t (&words)[8]) {
@@ -257,8 +259,8 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
                 for (unsigned f = 0U; f < kFragments; ++f) {
                     const std::uint16_t* xr = &xs[16U * f + c][32U * block];
                     F32x8 sum{};
-                    sum = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(lds_fragment(xr), w0, sum);
-                    sum = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(lds_fragment(xr + 16U), w1, sum);
+                    sum = STRIX_HIP_WMMA_BF16(lds_fragment(xr), w0, sum);
+                    sum = STRIX_HIP_WMMA_BF16(lds_fragment(xr + 16U), w1, sum);
 #pragma unroll
                     for (unsigned j = 0U; j < 8U; ++j) acc[f][j] = __builtin_fmaf(sum[j], d, acc[f][j]);
                 }
@@ -388,7 +390,7 @@ public:
         const unsigned slices = launch_slices(bindings, rows);
         const auto run = [&]<unsigned RowTile, bool Split>() {
             const dim3 grid(ctas, (rows + RowTile - 1U) / RowTile, Split ? slices : 1U);
-            hipLaunchKernelGGL((kernel::project<Activation, RowTile, Split>), grid, dim3(128), 0, stream, x, batch,
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel::project<Activation, RowTile, Split>), grid, dim3(128), 0, stream, x, batch,
                                rows, inputs);
             return hipGetLastError();
         };

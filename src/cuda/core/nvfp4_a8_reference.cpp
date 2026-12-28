@@ -8,6 +8,7 @@
 #include <stdexcept>
 
 #include "strix/cuda/core/nvfp4.hpp"
+#include "../weight/ggml_sources.cuh"
 
 namespace strix::cuda::core::nvfp4_a8 {
 namespace {
@@ -72,6 +73,93 @@ float reference_dot(const std::uint8_t* codes, const std::uint8_t* scales, float
     }
     volatile float y = lane[0] * (0.5F * tensor_scale);
     return y;
+}
+
+float e4m3_signed(std::uint8_t code) {
+    const float mag = nvfp4::e4m3(static_cast<std::uint8_t>(code & 0x7FU));
+    return (code & 0x80U) ? -mag : mag;
+}
+
+std::uint8_t encode_e4m3_signed(float x) {
+    if (!std::isfinite(x)) throw std::invalid_argument("nonfinite FP8 input");
+    const float a = std::min(std::fabs(x), 448.0F);
+    return static_cast<std::uint8_t>(nvfp4::encode_e4m3(a) | (std::signbit(x) ? 0x80U : 0U));
+}
+
+void reference_convert_ggml_nvfp4(std::uint32_t ggml_type, const std::uint8_t* src, std::uint32_t n, std::uint32_t k,
+                                  std::uint8_t* codes, std::uint8_t* scales, float* tensor_scale) {
+    if (!supports_ggml_repack(ggml_type) || !src || !codes || !scales || !tensor_scale || n == 0 || k == 0)
+        throw std::invalid_argument("ggml nvfp4 view");
+    const auto geo = ::strix::cuda::quant::geometry(ggml_type);
+    if (geo.block_elements == 0U || k % geo.block_elements != 0U)
+        throw std::invalid_argument("ggml nvfp4 shape");
+    const std::size_t row_bytes = std::size_t{k / geo.block_elements} * geo.block_bytes;
+    std::vector<float> x(std::size_t{n} * k);
+    float amax = 0.0F;
+    for (std::size_t r = 0; r < n; ++r) {
+        const std::uint8_t* row = src + r * row_bytes;
+        for (std::uint32_t g = 0; g < k / kBlock; ++g) {
+            float vals[kBlock];
+            ::strix::cuda::quant::decode_row_group(ggml_type, row, g, vals);
+            for (std::uint32_t j = 0; j < kBlock; ++j) {
+                if (!std::isfinite(vals[j])) throw std::invalid_argument("nonfinite ggml weight");
+                x[r * k + std::size_t{g} * kBlock + j] = vals[j];
+                amax = std::max(amax, std::fabs(vals[j]));
+            }
+        }
+    }
+    *tensor_scale = tensor_scale_for_amax(amax);
+    nvfp4::quantize(x.data(), k, n, k, codes, k / 2, scales, k / 16, *tensor_scale);
+}
+
+void reference_convert_ggml_mxfp8(std::uint32_t ggml_type, const std::uint8_t* src, std::uint32_t n, std::uint32_t k,
+                                  std::uint8_t* codes, std::uint8_t* scales) {
+    if (!supports_ggml_repack(ggml_type) || !src || !codes || !scales || n == 0 || k == 0)
+        throw std::invalid_argument("ggml mxfp8 view");
+    const auto geo = ::strix::cuda::quant::geometry(ggml_type);
+    if (geo.block_elements == 0U || k % geo.block_elements != 0U)
+        throw std::invalid_argument("ggml mxfp8 shape");
+    const std::size_t row_bytes = std::size_t{k / geo.block_elements} * geo.block_bytes;
+    for (std::size_t r = 0; r < n; ++r) {
+        const std::uint8_t* row = src + r * row_bytes;
+        for (std::uint32_t g = 0; g < k / kBlock; ++g) {
+            float vals[kBlock];
+            ::strix::cuda::quant::decode_row_group(ggml_type, row, g, vals);
+            float amax = 0.0F;
+            for (std::uint32_t j = 0; j < kBlock; ++j) {
+                if (!std::isfinite(vals[j])) throw std::invalid_argument("nonfinite ggml weight");
+                amax = std::max(amax, std::fabs(vals[j]));
+            }
+            const std::size_t scale_idx = r * (k / kBlock) + g;
+            std::uint8_t* out_codes = codes + r * k + std::size_t{g} * kBlock;
+            if (amax == 0.0F) {
+                scales[scale_idx] = 0U;
+                std::memset(out_codes, 0, kBlock);
+                continue;
+            }
+            const float q = amax / 448.0F;
+            std::uint32_t qb = 0;
+            std::memcpy(&qb, &q, 4);
+            const std::uint32_t sb = std::min(254U, std::max(1U, (qb + 0x7FFFFFU) >> 23));
+            scales[scale_idx] = static_cast<std::uint8_t>(sb);
+            const float scale = std::ldexp(1.0F, static_cast<int>(sb) - 127);
+            for (std::uint32_t j = 0; j < kBlock; ++j) out_codes[j] = encode_e4m3_signed(vals[j] / scale);
+        }
+    }
+}
+
+float reference_mxfp8_dot(const std::uint8_t* codes, const std::uint8_t* scales, const float* x, std::uint32_t k) {
+    double sum = 0.0;
+    for (std::uint32_t g = 0; g < k / kBlock; ++g) {
+        const std::uint8_t sb = scales[g];
+        if (sb == 0U) continue;
+        const double s = std::ldexp(1.0, static_cast<int>(sb) - 127);
+        for (std::uint32_t j = 0; j < kBlock; ++j) {
+            const std::uint32_t idx = g * kBlock + j;
+            sum += (static_cast<double>(e4m3_signed(codes[idx])) * s) * static_cast<double>(x[idx]);
+        }
+    }
+    return static_cast<float>(sum);
 }
 
 }  // namespace strix::cuda::core::nvfp4_a8

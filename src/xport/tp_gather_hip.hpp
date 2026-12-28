@@ -133,6 +133,10 @@ public:
 
     [[nodiscard]] Link& link() noexcept { return link_; }
 
+    // Forward a one-shot next-exchange size hint to the device-direct exchange (expect_next pre-posting).
+    // Both ranks must pass the same byte count; 0 ends a pre-post chain. No-op on staged/channel routes.
+    void set_next_direct_hint(std::size_t next_bytes) noexcept { link_.hint_next(next_bytes); }
+
     // Times the gather form on the engine stream at the start-up sizes that fit the capacity (probe_gather_link) and
     // agrees field-wise with the peer. Restarts the counters.
     static constexpr unsigned kProbeChain = kGatherProbeChain;

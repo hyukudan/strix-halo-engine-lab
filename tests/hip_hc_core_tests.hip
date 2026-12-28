@@ -74,7 +74,7 @@ bool same(const char* what, const char* name, std::size_t row, const float* a, c
 }
 
 // One Spec end to end: mixes of every row, collapse with the device mixes (or copy 0), expand when a sublayer site.
-template <hc::Spec S>
+template <hc::Spec S, hc::MixEpsilon Epsilon = hc::MixEpsilon::inside_sqrt>
 void run_case(const char* name, const hc::Spec& ref_spec, unsigned rows, unsigned iters, float hc_eps, bool copy0, bool rank_sum,
               std::uint64_t seed) {
     using M = hcc::MixRow<S>;
@@ -97,12 +97,13 @@ void run_case(const char* name, const hc::Spec& ref_spec, unsigned rows, unsigne
     w.fn_f32 = fn_f;
     w.base = base;
     w.scale = scale;
+    w.epsilon_position = Epsilon;
 
     Dev<float> d_stream(stream), d_base(base), d_scale(scale), d_partial(hcc::mix_partial_floats<S>(rows, hidden));
     Dev<Fn> d_fn(fn);
     Dev<M> d_mix(rows);
     hipStream_t s = nullptr;
-    strix::hip_check(hcc::enqueue_mixes<S>(d_stream.p, d_fn.p, d_base.p, d_scale.p, rows, hidden, iters, hc_eps, ref_spec.norm_eps,
+    strix::hip_check(hcc::enqueue_mixes<S, Epsilon>(d_stream.p, d_fn.p, d_base.p, d_scale.p, rows, hidden, iters, hc_eps, ref_spec.norm_eps,
                                            d_mix.p, d_partial.p, s),
                      "mixes");
     Dev<float> d_collapse(std::size_t{rows} * hidden);
@@ -180,7 +181,7 @@ hc::Spec ds41_ref(std::uint32_t hidden, std::uint32_t iters) {
 // device). A large eps makes the two eps placements differ in every row.
 constexpr hc::Spec ernie_device{.streams = 4, .hidden = 0, .site = hc::Site::sublayer, .comb = hc::Comb::sinkhorn,
                                 .sinkhorn_iters = 0, .fn = hc::FnType::f32, .store = hc::Store::bf16,
-                                .post_magnitude = 2.0F, .norm_eps_outside_sqrt = true};
+                                .post_magnitude = 2.0F};
 hc::Spec ernie_ref(std::uint32_t hidden, std::uint32_t iters) {
     hc::Spec s = ernie_device;
     s.hidden = hidden;
@@ -200,7 +201,7 @@ int main() {
         run_case<modelb_head>("modelb-head", modelb_head, 9, 0, modelb_head.pre_eps, false, false, 3);
         run_case<ds41_device>("ds41", ds41_ref(1536, 20), 9, 20, 1e-6F, false, true, 4);
         run_case<ds41_device>("ds41-copy0", ds41_ref(1536, 1), 2, 1, 1e-6F, true, false, 5);
-        run_case<ernie_device>("ernie-sublayer-eps-outside", ernie_ref(4096, 20), 9, 20, 1e-6F, false, false, 6);
+        run_case<ernie_device, hc::MixEpsilon::outside_sqrt>("ernie-sublayer-eps-outside", ernie_ref(4096, 20), 9, 20, 1e-6F, false, false, 6);
     } catch (const std::exception& e) {
         std::printf("hc-core: error %s\n", e.what());
         return 2;

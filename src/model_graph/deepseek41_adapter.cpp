@@ -102,7 +102,7 @@ mg::ModelGraph model_graph_from_config(const Config& config) {
     }
     for (const auto& t : expected_target_tensors(c)) {
         mg::TensorRequirement requirement;
-        requirement.role = t.name; requirement.format = "ggml-type/" + std::to_string(t.ggml_type);
+        requirement.role = t.name; requirement.format = "ggml-type/" + std::to_string(canonical_type(t.type_mask));
         requirement.ownership = t.role == TensorRole::moe_expert ? "expert_partitionable" : "model";
         for (const auto extent : t.dimensions) requirement.shape.push_back(std::to_string(extent));
         if (t.layer < 0) g.tensors.push_back(std::move(requirement));
@@ -116,7 +116,7 @@ mg::ModelGraph model_graph_from_config(const Config& config) {
                                     c.compress_ratios[std::size_t{c.num_hidden_layers} + i], true));
         for (const auto& t : expected_draft_tensors(c)) {
             mg::TensorRequirement requirement;
-            requirement.role = t.name; requirement.format = "ggml-type/" + std::to_string(t.ggml_type);
+            requirement.role = t.name; requirement.format = "ggml-type/" + std::to_string(canonical_type(t.type_mask));
             requirement.ownership = "attachment";
             for (const auto extent : t.dimensions) requirement.shape.push_back(std::to_string(extent));
             a.layers[static_cast<std::size_t>(t.layer)].tensors.push_back(std::move(requirement));

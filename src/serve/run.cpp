@@ -8,6 +8,7 @@
 #include "strix/serve/run.hpp"
 #include "strix/serve/prefix_mark_options.hpp"
 #include "strix/serve/serve_config.hpp"
+#include "strix/serve/serve_config_options.hpp"
 #include "strix/session/kv_precision.hpp"
 
 #include <algorithm>
@@ -65,21 +66,9 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         return 2;
     };
     try {
-        // --serve-config FILE: the shell options below, validated and expanded in front of the command line
-        using config_file::Kind;
-        static constexpr config_file::Option shell_options[] = {
-            {"model", "--model", Kind::value}, {"registry_root", "--registry-root", Kind::path}, {"registry", "--registry", Kind::path},
-            {"description", "--description", Kind::value}, {"bind", "--bind", Kind::value}, {"port", "--port", Kind::value},
-            {"profile", "--profile", Kind::value}, {"backend", "--backend", Kind::value}, {"asset", "--asset", Kind::path},
-            {"device_count", "--device-count", Kind::value}, {"concurrency", "--concurrency", Kind::value},
-            {"placement", "--placement", Kind::value},
-            {"prefix_cache_intermediate_limit", "--prefix-cache-intermediate-limit", Kind::value},
-            {"all_on", "--all-on", Kind::flag}, {"all_on_band", "--all-on-band", Kind::value},
-            {"moe_topk", "--moe-topk", Kind::value}, {"moe_norm_scale", "--moe-norm-scale", Kind::value, 0, {}, "--moe-topk"},
-            {"loop", "--loop", Kind::value}, {"loop_exit", "--loop-exit", Kind::value},
-            {"vision", "--vision", Kind::path},
-            session::kv_precision::kServeConfigOption};
-        auto file = config_file::expand(argc, argv, shell_options);
+        // --serve-config FILE: shared shell options (include/strix/serve/serve_config_options.hpp),
+        // validated and expanded in front of the command line
+        auto file = config_file::expand(argc, argv, config_file::kShellServeConfigOptions);
         if (file.print) { out << file.effective; return 0; }
         std::vector<char*> expanded;
         for (auto& arg : file.argv) expanded.push_back(arg.data());
@@ -105,7 +94,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 out << "strix-serve --model FAMILY|ID|NAME [--profile exact|fast|quality|turbo] [--rot-lut auto|off|PATH] [--loop off|N|auto] [--loop-exit off|on] [--asset PATH]\n"
                     "  --backend hip|cuda --native-profile --print-effective-config [-- ENGINE_ARGS]\n"
                     "  --topology FILE --rank R --device-count N --concurrency N --placement FORM --placement-prompt-rows N\n"
-                    "  (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)\n"
+                    "  (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode, ring)\n"
                     "  --pair-mode auto|replica|split|disaggregate (native HIP route of every family: the engine's own\n"
                     "              ledger where it reads the option, the model's [multi_device] declaration otherwise)\n"
                     "  (--pair|--cluster|--replicas) --replica URL ... (2..64) [--placement replica] [-- ROUTER_OPTIONS]\n"
@@ -210,7 +199,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 const auto form = value(i);
                 request.placement.placement = profile::multi_device::parse_form(form);
                 if (!request.placement.placement)
-                    throw std::invalid_argument("--placement requires single, replica, layers, tensor, speculation, hybrid_ep_tp or prefill_decode");
+                    throw std::invalid_argument("--placement requires single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode or ring");
             }
             else if (arg == "--vision") {
                 if (!request.vision.empty()) throw std::invalid_argument("duplicate --vision");
@@ -254,6 +243,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             auto d = model_description::load((fs::path(root) / e.description).string());
             if (text(d, "schema") != "strix-model/v1" || text(d, "name") != e.name)
                 throw std::invalid_argument("description schema/name differs from registry");
+            (void)model_description::default_context(d);
             return d;
         };
         if (list) {
@@ -307,7 +297,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             return shell.launch(selection, request, out);
         }
         if (request.asset.empty() && selection.arguments.empty() && selection.description.find("presets")) {
-            auto local = profile::load_model_launch(".", selection.model.name, "serve");
+            auto local = profile::load_model_launch_defaults(selection.model.name, "serve");
             request.asset = std::move(local.asset);
             selection.arguments = std::move(local.args);
             request.moe_expansion.inherit(selection.arguments);

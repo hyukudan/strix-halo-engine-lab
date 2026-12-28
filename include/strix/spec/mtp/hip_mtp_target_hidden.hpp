@@ -56,6 +56,9 @@ struct HipMtpTargetDeferredConfig {
 // Optional host selection is per-call and never retained by the producer. The
 // callback sees a fully validated finite row and replaces the actual ticket token.
 using HipMtpHostRowSelector = std::function<std::uint32_t(std::span<const float>)>;
+// Optional argmax-first selector: receives the device greedy (token, status) reply
+// and returns the selected token when full-row FP32 logits readback is unnecessary.
+using HipMtpKnownRowSelector = std::function<std::optional<std::uint32_t>(std::uint32_t, std::uint32_t)>;
 // Read-only observer of the producer's serial rows: called after each step of each row is enqueued, on the calling
 // thread inside the row's launch scope (hip_execution_stream() is the producer stream). It may enqueue copies of the
 // step's outputs on that stream; it must not write target state (a block drafter's post-mix taps, for example).
@@ -109,7 +112,8 @@ public:
     [[nodiscard]] HipMtpTargetHiddenTicket execute_serial(
         SerialSessionContext&,const ExecutionRuntimeResources&,
         DirectLaunchDispatcher&,std::uint32_t input_token,const TokenDraft* draft=nullptr,
-        const HipMtpHostRowSelector& host_selector={});
+        const HipMtpHostRowSelector& host_selector={},
+        const HipMtpKnownRowSelector& known_selector={});
     // Opt-in raw completed-head observer for session qualification (serial and adopted tiled terminal rows).
     void set_session_logits_observer(std::function<void(std::uint64_t, std::span<const float>)>);
     // Serial rows only (verify windows and prompt blocks have their own step observers). Set or cleared while idle.

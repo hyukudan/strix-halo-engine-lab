@@ -11,6 +11,8 @@
 // Pieces (all of them policies of the shared family's kernels, no kernel of their own):
 //   Bf16Segments  load-time weight source of the family's requantise kernel: image column c = row c - first_col[s] of
 //                 segment s's BF16 matrix (pitched rows), requantised by iu4a4_rot::requantise_values.
+//   FractionalG256Segments  load-time weight source for segmented fractional-Q4 G256 matrices (in % (256 * parts) == 0,
+//                 parts in {1, 2}), decoded via weight::fractional_q4 before the W4 rotation.
 //   SplitCols     Cols policy of the family's GEMM: column tile i -> the owning segment's output.
 //   RoundBf16Store  Store policy: the GEMM's output value (acc * base) rounded to BF16 (nearest even, NaN stays NaN)
 //                 and stored widened to FP32, for calls whose projections publish BF16-valued outputs. It and the FP32
@@ -21,6 +23,8 @@
 //   Bf16SigmoidGate  map2 functor of the family's quantiser: the gated product bf16(bf16(x) * sigmoid(bf16(g)))
 //                 (core/row_transforms.hpp Bf16SigmoidProduct, same operations), so a gated input is quantised without
 //                 storing the FP32 product.
+//   Bf16Swiglu    map2 functor of the family's quantiser: bf16(gate / (1 + exp(-gate)) * up), so MLP down_proj
+//                 quantises the SwiGLU output in registers without storing or rereading an FP32 intermediate.
 #include "core/iu4a4_dense.hpp"
 #include "core/iu4a4_projection_layout.hpp"
 #include "strix/attn/group_indexer.hpp"
@@ -46,6 +50,32 @@ struct Bf16Segments {
         const std::uint16_t* row = weights[s] + std::size_t(col - layout.first_col[s]) * pitch[s] + std::size_t(b) * rot::kBlock;
         const auto value = [row](unsigned i) { return __builtin_bit_cast(float, std::uint32_t{row[i]} << 16U); };
         return rot::requantise_values(value, b, col, n, dst, rule);
+    }
+};
+
+struct FractionalG256Segments {
+    const std::uint8_t* codes[kMaxSegments]{};
+    const std::uint16_t* scales[kMaxSegments]{};
+    const std::uint16_t* offsets[kMaxSegments]{};
+    Layout layout{};
+    rot::WeightRule rule = rot::WeightRule::amax;
+    unsigned parts = 1U;  // 1 = contiguous rows; 2 = two back-to-back K-halves ([parts][outputs][in/parts])
+
+    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t* dst) const {
+        const unsigned s = layout.segment(col);
+        const unsigned seg_col = col - layout.first_col[s];
+        const unsigned seg_n = layout.outputs(s);
+        if ((parts != 1U && parts != 2U) || layout.in == 0U || (layout.in % (256U * parts)) != 0U) return 0.0F;
+        const unsigned part_in = layout.in / parts;
+        const unsigned k0 = b * rot::kBlock;
+        const unsigned part = k0 / part_in;
+        const unsigned local_k0 = k0 - part * part_in;
+        const std::size_t first = (std::size_t(part) * seg_n + seg_col) * part_in + local_k0;
+        const float scale = onfly::f16_bits_to_f32(scales[s][first / 256U]);
+        const float offset = onfly::f16_bits_to_f32(offsets[s][first / 256U]);
+        return rot::requantise_values([&](unsigned i) {
+            return weight::fractional_q4(weight::nibble(codes[s][(first + i) / 2U], i), offset, scale);
+        }, b, col, n, dst, rule);
     }
 };
 
@@ -87,6 +117,12 @@ struct Bf16SigmoidGate {
     }
 };
 
+struct Bf16Swiglu {
+    __device__ __forceinline__ static float apply(float gate, float up) {
+        return attn::group_indexer::bf16_round(__fmul_rn(__fdiv_rn(gate, __fadd_rn(1.0F, expf(-gate))), up));
+    }
+};
+
 // A call's rotated weight image (built once at load by enqueue_build_image), its layout and its seal (seal_of: what
 // it was built from and the rounding of its calls; match_call and enqueue_call refuse a call that differs).
 struct Image {
@@ -101,6 +137,14 @@ struct Image {
     Seal seal{};
     seal.in = src.layout.in;
     for (unsigned s = 0; s < src.layout.count && s < kMaxSegments; ++s) seal.row_bytes[s] = src.pitch[s] * sizeof(std::uint16_t);
+    seal.round = round;
+    seal.rule = static_cast<unsigned>(src.rule);
+    return seal;
+}
+[[nodiscard]] inline Seal seal_of(const FractionalG256Segments& src, RoundPolicy round) noexcept {
+    Seal seal{};
+    seal.in = src.layout.in;
+    for (unsigned s = 0; s < src.layout.count && s < kMaxSegments; ++s) seal.row_bytes[s] = std::size_t(src.layout.in) / 2U;
     seal.round = round;
     seal.rule = static_cast<unsigned>(src.rule);
     return seal;
@@ -132,6 +176,16 @@ inline hipError_t enqueue_build_image(const Bf16Segments& src, std::uint8_t* cod
     ad::enqueue_requantise_source(src, l.in, l.n, codes, step, stream);
     return hipGetLastError();
 }
+inline hipError_t enqueue_build_image(const FractionalG256Segments& src, std::uint8_t* codes, float* step, hipStream_t stream) {
+    const Layout& l = src.layout;
+    if (!l.admitted() || !ad::FractionalG256Source::shape_supported(l.in, l.n, src.parts) ||
+        !codes || !step || !detail::aligned16(codes) || !detail::aligned16(step))
+        return hipErrorInvalidValue;
+    for (unsigned s = 0; s < l.count; ++s)
+        if (!src.codes[s] || !src.scales[s] || !src.offsets[s]) return hipErrorInvalidValue;
+    ad::enqueue_requantise_source(src, l.in, l.n, codes, step, stream);
+    return hipGetLastError();
+}
 
 // Whether a call of `rows` rows of image.layout fits the workspace and the family's limits (asked before enqueueing).
 // The trait stores RoundPolicy none (FP32) and incumbent (RoundBf16Store); an image sealed for `separate` is refused.
@@ -144,11 +198,12 @@ inline hipError_t enqueue_build_image(const Bf16Segments& src, std::uint8_t* cod
 }
 
 // One call: y_s[r][o] for every segment s, r < rows, from input rows x0 (row stride x_stride floats, a multiple of 4,
-// 16-byte aligned). Gate (non-null x1, same stride): the quantised value is Bf16SigmoidGate(x0, x1). outputs[s] is
+// 16-byte aligned). When x1 is non-null (same stride), the quantised value is Map2::apply(x0, x1). outputs[s] is
 // segment s's output [rows][layout.outputs(s)]; outputs must not overlap the input, the workspace or each other.
 // round_bf16 must be the image's sealed policy (incumbent: true, none: false); any other call is refused.
-inline hipError_t enqueue_call(const float* x0, const float* x1, unsigned x_stride, unsigned rows, const Image& image,
-                               std::span<float* const> outputs, bool round_bf16, const Workspace& ws, hipStream_t stream) {
+template <class Map2 = Bf16SigmoidGate>
+inline hipError_t enqueue_call_map2(const float* x0, const float* x1, unsigned x_stride, unsigned rows, const Image& image,
+                                    std::span<float* const> outputs, bool round_bf16, const Workspace& ws, hipStream_t stream) {
     const Layout& l = image.layout;
     if (!x0 || !detail::aligned16(x0) || (x1 && !detail::aligned16(x1)) || x_stride < l.in || x_stride % 4U != 0U ||
         !admits(image, rows, ws, x1 != nullptr) || outputs.size() != l.count ||
@@ -161,12 +216,16 @@ inline hipError_t enqueue_call(const float* x0, const float* x1, unsigned x_stri
         cols.y[s] = outputs[s];
     }
     const ad::Act act{ws.codes, ws.u, ws.base, rows, l.in};
-    if (x1) ad::enqueue_quantise_map2<Bf16SigmoidGate>(x0, x1, x_stride, act, stream);
+    if (x1) ad::enqueue_quantise_map2<Map2>(x0, x1, x_stride, act, stream);
     else ad::enqueue_quantise(x0, x_stride, act, stream);
     const ad::Weights w{image.codes, image.step, l.in, l.n};
     if (round_bf16) ad::enqueue_gemm(w, act, cols, stream, RoundBf16Store{});
     else ad::enqueue_gemm(w, act, cols, stream, ad::StagedRawStore{});
     return hipGetLastError();
+}
+inline hipError_t enqueue_call(const float* x0, const float* x1, unsigned x_stride, unsigned rows, const Image& image,
+                               std::span<float* const> outputs, bool round_bf16, const Workspace& ws, hipStream_t stream) {
+    return enqueue_call_map2<Bf16SigmoidGate>(x0, x1, x_stride, rows, image, outputs, round_bf16, ws, stream);
 }
 
 }  // namespace strix::core::iu4a4_projections

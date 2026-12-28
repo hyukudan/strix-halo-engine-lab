@@ -694,6 +694,7 @@ private:
         // Folded value-head mix begins with this very BF16 store. Move it before the wire pack in wide prefill.
         if (join.uses_bf16())
             STRIX_ERNIE_ATT(elements(std::size_t{n} * kQh, core::row_transforms::Bf16Round{heads}, stream));
+        join.expect_next(std::size_t{n} * kGroupsH * kGroupOut);
         join.join_into(n, kQh, ctx_, stream);  // ctx_ [n][64][512]
         step_next(clock_, Step::hca_out, stream);
         if (join.uses_bf16()) {
@@ -715,6 +716,7 @@ private:
         float* gated = join.begin(std::size_t{n} * kGroupsH * kGroupOut);
         STRIX_ERNIE_ATT(elements(std::size_t{n} * kGroupsH * kGroupOut,
                                  core::row_transforms::Bf16RoundedSigmoidProduct<core::row_transforms::DeclaredSigmoidExp>{grouped, gate_, gated}, stream));
+        join.expect_next(std::size_t{n} * kOutH);
         join.join_into(n, std::size_t{kGroupsH} * kGroupOut, ctx_, stream);  // [n][8192]
         STRIX_ERNIE_ATT(linear<true>(*o_proj_, ctx_, join.begin(std::size_t{n} * kOutH), n, stream));
         join.join_into(n, kOutH, out, stream);

@@ -108,15 +108,15 @@ int main() {
             "declarations are selected by model name and unknown models have no candidate");
         const auto solo = mtp_decode_policy(flash, "gfx1151:xnack-", 1U, true, true);
         const auto shared = mtp_decode_policy(flash, "gfx1150", 4U, true, true);
-        expect(solo.confidence_cut == .8F && !solo.group_by_depth && solo.require_width_identity,
-            "solo gfx115x resolves the declared 0.8 cut and its identity requirement");
+        expect(solo.confidence_cut == .8F && solo.depth1_confidence_cut == .35F && !solo.group_by_depth && solo.require_width_identity,
+            "solo gfx115x resolves the declared 0.8 cut, 0.35 depth-1 cut and its identity requirement");
         expect(!shared.confidence_cut && shared.group_by_depth && shared.proposal_vocabulary_rows == 32768U,
             "shared gfx115x groups by depth with a capped proposal vocabulary");
         const auto qwen4_solo = mtp_decode_policy(qwen4, "gfx1151", 1U, true, true);
         const auto qwen4_shared = mtp_decode_policy(qwen4, "gfx1151", 4U, true, true);
-        expect(qwen4_solo.confidence_cut == .75F && qwen4_solo.group_by_depth && qwen4_solo.proposal_q4_0 &&
+        expect(qwen4_solo.confidence_cut == .75F && qwen4_solo.depth1_confidence_cut == .35F && qwen4_solo.group_by_depth && qwen4_solo.proposal_q4_0 &&
             qwen4_solo.proposal_vocabulary_rows == 32768U && qwen4_solo.require_width_identity &&
-            qwen4_shared.confidence_cut == .8F && qwen4_shared.group_by_depth && qwen4_shared.proposal_q4_0 &&
+            qwen4_shared.confidence_cut == .8F && qwen4_shared.depth1_confidence_cut == .35F && qwen4_shared.group_by_depth && qwen4_shared.proposal_q4_0 &&
             qwen4_shared.proposal_vocabulary_rows == 32768U && qwen4_shared.require_width_identity,
             "Qwen4 binds its own solo and shared decode rows");
         expect(!mtp_decode_policy(flash, "gfx11510", 1U, true, true).confidence_cut &&
@@ -125,6 +125,31 @@ int main() {
             !mtp_decode_policy(qwen4, "gfx1151", 4U, true, false).group_by_depth &&
             !mtp_decode_policy({}, "gfx1151", 4U, true, true).group_by_depth,
             "wrong devices, sampled lanes and the off switch keep the baseline policy");
+
+        // Depth-1 confidence cut <= 0.35 preserves R2 verify on mid-confidence first drafts while gating R4 at 0.75.
+        {
+            C d1({2,4,8}, qwen4_solo.confidence_cut.value());
+            d1.set_depth1_min_probability(qwen4_solo.depth1_confidence_cut.value());
+            const std::array mid_first{.50F,.50F,.50F};
+            const std::array low_first{.20F,.95F,.95F};
+            const std::array high_tail{.50F,.85F,.85F};
+            expect(d1.choose(mid_first, mid_first.size(), all) == 0U,
+                "depth-1 cut 0.35 selects R2 (owner 0) for p0=0.50 instead of serial");
+            expect(d1.choose(low_first, low_first.size(), all) == C::serial || d1.choose(low_first, low_first.size(), all) == 0U,
+                "p0 below depth-1 cut stays within R1/R2");
+            expect(d1.choose(high_tail, high_tail.size(), all) == 1U,
+                "depth-1 pass + depth>=2 >= 0.75 advances to R4");
+
+            strix::MtpMinPWindowController m({2,4,8}, qwen4_solo.confidence_cut.value(),
+                strix::MtpWindowCostEstimate::Model::robust, 64, /*timing_independent=*/true);
+            m.set_depth1_min_probability(qwen4_solo.depth1_confidence_cut.value());
+            expect(m.choose(mid_first, mid_first.size(), all) == 0U,
+                "min-p controller honors depth-1 cut 0.35 for R2 while holding R4 at 0.75");
+            expect(m.choose(low_first, low_first.size(), all) == strix::MtpMinPWindowController::serial,
+                "min-p controller falls to serial below depth-1 cut 0.35");
+            expect(m.choose(high_tail, high_tail.size(), all) == 1U,
+                "min-p controller advances to R4 when depth-1 >= 0.35 and depth>=2 >= 0.75");
+        }
 
         C c({2,4,8}, solo.confidence_cut.value());
         const std::array probabilities{.82F,.97F,.99F,.95F,.99F,.99F,.99F};

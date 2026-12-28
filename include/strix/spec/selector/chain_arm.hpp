@@ -49,10 +49,11 @@ inline void bind_chain_arm(BlockSetup& setup, const ChainArm& offer, ChainDrafte
     setup.chain = [chain](BlockConfig&) { return chain; };
     if (offer.tune) setup.tune = offer.tune;
     if (offer.seed) setup.seed = offer.seed;
-    if (!offer.copy)
-        setup.tune = [tune = std::move(setup.tune)](BlockConfig& c) {
+    if (!offer.copy || (!chain && offer.available))
+        setup.tune = [tune = std::move(setup.tune), copy = offer.copy](BlockConfig& c) {
             if (tune) tune(c);
-            c.copy = false;
+            if (!copy) c.copy = false;
+            else c.proposer.defer_index = true;
         };
 }
 

@@ -16,8 +16,9 @@ struct dim3 {
     dim3() = default;
     dim3(unsigned a, unsigned b = 1U, unsigned c = 1U) : x(a), y(b), z(c) {}
 };
-constexpr int cudaSuccess = 0, cudaStreamCaptureModeRelaxed = 0, cudaMemcpyHostToDevice = 0;
+constexpr int cudaSuccess = 0, cudaErrorNotReady = 600, cudaStreamCaptureModeRelaxed = 0, cudaMemcpyHostToDevice = 0;
 constexpr int cudaDevAttrMultiProcessorCount = 0;
+int draft_qs = cudaSuccess;
 enum cudaStreamCaptureStatus { cudaStreamCaptureStatusNone, active, invalidated };
 using cudaGraph_t = void*;
 cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
@@ -33,6 +34,7 @@ int cudaStreamBeginCapture(int, int) {
     if (code == cudaSuccess) status = active;
     return code;
 }
+int cudaStreamSynchronize(int) { return cudaSuccess; }
 int cudaMemcpyAsync(void*, const void*, std::size_t, int, int) { return step(); }
 int cudaStreamIsCapturing(int, cudaStreamCaptureStatus* out) { *out = status; return cudaSuccess; }
 int cudaStreamEndCapture(int, cudaGraph_t* out) {
@@ -70,6 +72,7 @@ struct Session {
     void *mtp_kv = nullptr, *mtp_index = nullptr, *mtp_pooled = nullptr;
 } S;
 struct Driver {
+    struct CommitTail { void synced() {} } commit_tail;
     std::uint64_t draft_pos_pinned[kMaxStepRows + 1]{}, draft_pos[kMaxStepRows]{};
     qsa::SegmentMap qsa_maps_pinned[20]{}, qsa_maps[20]{};
     unsigned token = 0;

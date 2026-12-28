@@ -55,7 +55,7 @@ struct Resolved {
                 "off (native pack)") + "\n";
             out += tb::describe_facts({{"precision", onfly_nvfp4 ? "weights nvfp4 e2m1/e4m3 g16 x a8 int8 g32" : "pack"},
                                        {"hardware", "sm_120"}, {"backend", "cuda"},
-                                       {"chunks", "prefill unchanged (Q8_0 >= 16 rows)"}});
+                                       {"chunks", "turbo prefill levers enabled by default (override via STRIX_QRTX_*)"}});
         }
         for (const auto& n : resolution.notices()) out += "notice " + n + "\n";
         return out;

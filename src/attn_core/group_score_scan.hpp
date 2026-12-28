@@ -41,58 +41,108 @@ template <class Key> __device__ __forceinline__ float4 load4(const Key* row, uns
 template <class V>
 __global__ __launch_bounds__(kThreads) void score_kernel(typename V::Rows d, const float* qI, const float* wraw,
                                                          std::uint32_t* keys, unsigned key_stride, std::uint32_t* hist0) {
-    __shared__ float4 qs[V::kHeads * V::kDim / 4];
-    __shared__ float wh[V::kHeads];
-    __shared__ unsigned lh[256];
+    // Reuse query LDS for the top-byte histogram after dot products finish (8,192 B at 16 heads vs 9,280 B -> 8 vs 6
+    // waves/SIMD on gfx1151).
+    __shared__ union {
+        float4 qs[V::kHeads * V::kDim / 4];
+        unsigned lh[256];
+    } smem;
     const unsigned r = blockIdx.y, l = threadIdx.x;
     const unsigned P = V::pools(d, r), p0 = blockIdx.x * kThreads;
     if (p0 >= P) return;
     const float4* q4 = reinterpret_cast<const float4*>(qI + static_cast<std::size_t>(r) * V::kHeads * V::kDim);
-    for (unsigned e = l; e < V::kHeads * V::kDim / 4; e += kThreads) qs[e] = q4[e];
-    if (l < V::kHeads) wh[l] = V::weight(wraw[static_cast<std::size_t>(r) * V::kHeads + l]);
-    for (unsigned e = l; e < 256; e += kThreads) lh[e] = 0;
+    for (unsigned e = l; e < V::kHeads * V::kDim / 4; e += kThreads) smem.qs[e] = q4[e];
     __syncthreads();
     const unsigned p = p0 + l;
+    float dot[V::kHeads]{};
     if (p < P) {
         const typename V::Key* K = V::keys(d, r) + static_cast<std::size_t>(p) * V::kDim;
-        float dot[V::kHeads];
+        if constexpr (sizeof(typename V::Key) == 2 && (V::kDim % 32U) == 0U) {
+            const uint4* k8 = reinterpret_cast<const uint4*>(K);
+            for (unsigned c = 0; c < V::kDim / 32U; ++c) {
+                // Issue one full 64-byte cache line (32 BF16 = 4 x uint4) per iteration so 8 CTAs/CU do not thrash L0.
+                uint4 raw[4];
 #pragma unroll
-        for (unsigned h = 0; h < V::kHeads; ++h) dot[h] = 0.0F;
-        for (unsigned i4 = 0; i4 < V::kDim / 4; ++i4) {
-            const float4 kv = load4(K, i4);
+                for (unsigned j = 0; j < 4U; ++j) raw[j] = k8[4U * c + j];
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
 #pragma unroll
-            for (unsigned h = 0; h < V::kHeads; ++h) {
-                const float4 q = qs[h * (V::kDim / 4) + i4];
-                dot[h] = __builtin_fmaf(q.x, kv.x, dot[h]);
-                dot[h] = __builtin_fmaf(q.y, kv.y, dot[h]);
-                dot[h] = __builtin_fmaf(q.z, kv.z, dot[h]);
-                dot[h] = __builtin_fmaf(q.w, kv.w, dot[h]);
+                for (unsigned j = 0; j < 4U; ++j) {
+                    const float4 kv0{__builtin_bit_cast(float, raw[j].x << 16U), __builtin_bit_cast(float, raw[j].x & 0xFFFF0000U),
+                                     __builtin_bit_cast(float, raw[j].y << 16U), __builtin_bit_cast(float, raw[j].y & 0xFFFF0000U)};
+                    const unsigned i4_0 = 8U * c + 2U * j;
+#pragma unroll
+                    for (unsigned h = 0; h < V::kHeads; ++h) {
+                        const float4 q0 = smem.qs[h * (V::kDim / 4) + i4_0];
+                        dot[h] = __builtin_fmaf(q0.x, kv0.x, dot[h]);
+                        dot[h] = __builtin_fmaf(q0.y, kv0.y, dot[h]);
+                        dot[h] = __builtin_fmaf(q0.z, kv0.z, dot[h]);
+                        dot[h] = __builtin_fmaf(q0.w, kv0.w, dot[h]);
+                    }
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
+                    const float4 kv1{__builtin_bit_cast(float, raw[j].z << 16U), __builtin_bit_cast(float, raw[j].z & 0xFFFF0000U),
+                                     __builtin_bit_cast(float, raw[j].w << 16U), __builtin_bit_cast(float, raw[j].w & 0xFFFF0000U)};
+#pragma unroll
+                    for (unsigned h = 0; h < V::kHeads; ++h) {
+                        const float4 q1 = smem.qs[h * (V::kDim / 4) + i4_0 + 1U];
+                        dot[h] = __builtin_fmaf(q1.x, kv1.x, dot[h]);
+                        dot[h] = __builtin_fmaf(q1.y, kv1.y, dot[h]);
+                        dot[h] = __builtin_fmaf(q1.z, kv1.z, dot[h]);
+                        dot[h] = __builtin_fmaf(q1.w, kv1.w, dot[h]);
+                    }
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
+                }
+            }
+        } else {
+            for (unsigned i4 = 0; i4 < V::kDim / 4; ++i4) {
+                const float4 kv = load4(K, i4);
+#pragma unroll
+                for (unsigned h = 0; h < V::kHeads; ++h) {
+                    const float4 q = smem.qs[h * (V::kDim / 4) + i4];
+                    dot[h] = __builtin_fmaf(q.x, kv.x, dot[h]);
+                    dot[h] = __builtin_fmaf(q.y, kv.y, dot[h]);
+                    dot[h] = __builtin_fmaf(q.z, kv.z, dot[h]);
+                    dot[h] = __builtin_fmaf(q.w, kv.w, dot[h]);
+                }
             }
         }
-        float acc = 0.0F;
+    }
+    __syncthreads();
+    for (unsigned e = l; e < 256; e += kThreads) smem.lh[e] = 0;
+    float acc = 0.0F;
+    const float* wr = wraw + static_cast<std::size_t>(r) * V::kHeads;
 #pragma unroll
-        for (unsigned h = 0; h < V::kHeads; ++h) {
-            const float sc = V::scaled(dot[h]);
-            acc = __builtin_fmaf(wh[h], sc > 0.0F ? sc : 0.0F, acc);
-        }
+    for (unsigned h = 0; h < V::kHeads; ++h) {
+        const float wh = V::weight(wr[h]);
+        const float sc = V::scaled(dot[h]);
+        acc = __builtin_fmaf(wh, sc > 0.0F ? sc : 0.0F, acc);
+    }
+    __syncthreads();
+    if (p < P) {
         const std::uint32_t key = V::key_of(acc);
         keys[static_cast<std::size_t>(r) * key_stride + p] = key;
-        atomicAdd(&lh[key >> 24U], 1U);
+        atomicAdd(&smem.lh[key >> 24U], 1U);
     }
     __syncthreads();
     for (unsigned e = l; e < 256; e += kThreads)
-        if (lh[e]) atomicAdd(&hist0[r * 256 + e], lh[e]);
+        if (smem.lh[e]) atomicAdd(&hist0[r * 256 + e], smem.lh[e]);
 }
 
-// RG=2 uses 35,072 bytes of LDS at 32 heads; RG=4 would exceed 64 KiB.
+// RG=2 reuses query LDS for histograms (16,384 B at 16 heads, 32,768 B at 32 heads); RG=4 would exceed 64 KiB.
 template <class V, unsigned RG>
 __global__ __launch_bounds__(kThreads) void score_rg_kernel(typename V::Rows d, const float* qI, const float* wraw,
                                                             std::uint32_t* keys, unsigned key_stride, std::uint32_t* hist0) {
     static_assert(RG == 2, "indexer row grouping must fit in 64 KiB LDS");
-    __shared__ float4 qs[RG][V::kHeads * V::kDim / 4];
-    __shared__ float wh[RG][V::kHeads];
-    __shared__ unsigned lh[RG][256];
-    static_assert(sizeof(qs) + sizeof(wh) + sizeof(lh) <= 65536, "indexer LDS budget");
+    __shared__ union {
+        float4 qs[RG][V::kHeads * V::kDim / 4];
+        unsigned lh[RG][256];
+    } smem;
+    static_assert(sizeof(smem) <= 65536, "indexer LDS budget");
     const unsigned g0 = blockIdx.y * RG, l = threadIdx.x;
     const unsigned p = blockIdx.x * kThreads + l;
     const typename V::Key* pooled[RG];
@@ -104,12 +154,11 @@ __global__ __launch_bounds__(kThreads) void score_rg_kernel(typename V::Rows d, 
         pools[u] = r < V::rows(d) ? V::pools(d, r) : 0U;
         if (r < V::rows(d)) {
             const float4* q4 = reinterpret_cast<const float4*>(qI + static_cast<std::size_t>(r) * V::kHeads * V::kDim);
-            for (unsigned e = l; e < V::kHeads * V::kDim / 4; e += kThreads) qs[u][e] = q4[e];
-            if (l < V::kHeads) wh[u][l] = V::weight(wraw[static_cast<std::size_t>(r) * V::kHeads + l]);
+            for (unsigned e = l; e < V::kHeads * V::kDim / 4; e += kThreads) smem.qs[u][e] = q4[e];
         }
-        for (unsigned e = l; e < 256; e += kThreads) lh[u][e] = 0;
     }
     __syncthreads();
+    std::uint32_t row_key[RG] = {};
     // Pass 0 shares the first slot's keys. Other slots retain their own key loads.
 #pragma unroll
     for (unsigned pass = 0; pass < RG; ++pass) {
@@ -135,7 +184,7 @@ __global__ __launch_bounds__(kThreads) void score_rg_kernel(typename V::Rows d, 
                     if (active[u]) {
 #pragma unroll
                         for (unsigned h = 0; h < V::kHeads; ++h) {
-                            const float4 q = qs[u][h * (V::kDim / 4) + i4];
+                            const float4 q = smem.qs[u][h * (V::kDim / 4) + i4];
                             dot[u][h] = __builtin_fmaf(q.x, kv.x, dot[u][h]);
                             dot[u][h] = __builtin_fmaf(q.y, kv.y, dot[u][h]);
                             dot[u][h] = __builtin_fmaf(q.z, kv.z, dot[u][h]);
@@ -148,14 +197,16 @@ __global__ __launch_bounds__(kThreads) void score_rg_kernel(typename V::Rows d, 
             for (unsigned u = 0; u < RG; ++u) {
                 if (active[u]) {
                     float acc = 0.0F;
+                    const float* wr = wraw + static_cast<std::size_t>(g0 + u) * V::kHeads;
 #pragma unroll
                     for (unsigned h = 0; h < V::kHeads; ++h) {
+                        const float wh = V::weight(wr[h]);
                         const float sc = V::scaled(dot[u][h]);
-                        acc = __builtin_fmaf(wh[u][h], sc > 0.0F ? sc : 0.0F, acc);
+                        acc = __builtin_fmaf(wh, sc > 0.0F ? sc : 0.0F, acc);
                     }
                     const std::uint32_t key = V::key_of(acc);
                     keys[static_cast<std::size_t>(g0 + u) * key_stride + p] = key;
-                    atomicAdd(&lh[u][key >> 24U], 1U);
+                    row_key[u] = key;
                 }
             }
         }
@@ -163,9 +214,17 @@ __global__ __launch_bounds__(kThreads) void score_rg_kernel(typename V::Rows d, 
     __syncthreads();
 #pragma unroll
     for (unsigned u = 0; u < RG; ++u)
+        for (unsigned e = l; e < 256; e += kThreads) smem.lh[u][e] = 0;
+    __syncthreads();
+#pragma unroll
+    for (unsigned u = 0; u < RG; ++u)
+        if (p < pools[u]) atomicAdd(&smem.lh[u][row_key[u] >> 24U], 1U);
+    __syncthreads();
+#pragma unroll
+    for (unsigned u = 0; u < RG; ++u)
         if (g0 + u < V::rows(d))
             for (unsigned e = l; e < 256; e += kThreads)
-                if (lh[u][e]) atomicAdd(&hist0[(g0 + u) * 256 + e], lh[u][e]);
+                if (smem.lh[u][e]) atomicAdd(&hist0[(g0 + u) * 256 + e], smem.lh[u][e]);
 }
 
 // Register-blocked: RK_ROWS = 2 or 1. 64 lanes cover 128 groups: lane l owns p0+l and p0+l+64. Only row histograms use

@@ -9,6 +9,7 @@
 #include "strix/session/prefill_session.hpp"
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -366,6 +367,39 @@ void bf16_wire_roundtrip() {
     }
 }
 
+// i8b64 wire oracle (STRIX_TP2_WIRE_INT8=1, TURBO default). RS: the owner packs + widens its own term in place
+// and widens the peer's packed term; the row sum is widen(pack(r0)) + widen(pack(r1)) whichever rank owns the row,
+// so it equals the packed join of both images.
+void i8b64_wire_roundtrip() {
+    using namespace strix::xport;
+    constexpr std::size_t kElems = 64;
+    std::array<float, kElems> a{}, b{};
+    for (std::size_t i = 0; i < kElems; ++i) {
+        a[i] = std::sin(static_cast<float>(i) * 0.17F) * 2.5F;
+        b[i] = std::cos(static_cast<float>(i) * 0.23F) * 1.75F;
+    }
+    const std::size_t wire_bytes = exchange_payload_bytes(ExchangeFormat::i8b64, 1, kElems);
+    require(wire_bytes == 68U);
+    std::vector<std::byte> wa(wire_bytes), wb(wire_bytes);
+    std::array<float, kElems> joined{}, a_local{}, b_local{}, a_image{}, b_image{};
+    require(pack_exchange(ExchangeFormat::i8b64, a, wa));
+    require(pack_exchange(ExchangeFormat::i8b64, b, wb));
+    exchange_peer_sum(ExchangeFormat::i8b64, wa, wb, joined);
+    widen_exchange(ExchangeFormat::i8b64, wa, a_local);
+    widen_exchange(ExchangeFormat::i8b64, wb, b_local);
+    widen_exchange(ExchangeFormat::i8b64, wa, a_image);
+    widen_exchange(ExchangeFormat::i8b64, wb, b_image);
+    for (std::size_t i = 0; i < kElems; ++i) {
+        volatile float owner0 = a_local[i], peer0 = b_image[i], owner1 = b_local[i], peer1 = a_image[i];
+        const float sum0 = owner0 + peer0;
+        const float sum1 = peer1 + owner1;
+        require(std::bit_cast<std::uint32_t>(sum0) == std::bit_cast<std::uint32_t>(joined[i]));
+        require(std::bit_cast<std::uint32_t>(sum1) == std::bit_cast<std::uint32_t>(joined[i]));
+    }
+    for (unsigned rows : {4U, 8192U})
+        require(exchange_payload_bytes(ExchangeFormat::i8b64, rows, 4096) <= GlmSchedule::row_bytes(rows) / 2);
+}
+
 // Exercise the exact planar wire layout used by the device adapter, with
 // distinctive ordered lists, variable causal counts and poisoned peer rows.
 void selected_lists(unsigned rows) {
@@ -459,6 +493,8 @@ int main() {
         roundtrip(rows, 2);
     }
     for (unsigned rows : {1024U, 8192U, 65536U}) tiled_plan(rows, 2);
+    bf16_wire_roundtrip();
+    i8b64_wire_roundtrip();
     direct_wire();
     bandwidth_bound();
     std::puts("glm seqpar host ownership/tile/payload/bitwise roundtrip/direct-wire/bandwidth/single-stream tests: PASS");

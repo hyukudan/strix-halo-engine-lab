@@ -3,6 +3,7 @@
 #include "strix/cuda/qwen_cohort.hpp"
 #include "strix/cuda/qwen_prefix_plan.hpp"
 #include "strix/levers.hpp"
+#include "qwen_turbo_mode.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -52,6 +53,8 @@ IdentityFields identity_fields(const qwen_prefill::Config& c, std::uint32_t bloc
     put("layout", "qwen-rtx-prefix-v1");
     if (c.qsa_kv_fp16) put("kv.storage", std::string(qwen::cuda_profile::kFp16KvIdentity));
     if (c.decode_f32_residual) put("target.residual", std::string(residual_precision::kIdentity));
+    if (c.recurrent_state != RecurrentStateType::f32)
+        put("recurrent_state", std::string(recurrent_state_contract(c.recurrent_state, c.recurrent_state_cadence)));
     // Preserve every OFF key byte. Experimental identities have their own pair
     // even while candidate cache admission is refused.
     if (qwen_options::resolve_route(c).route_policy->enabled) {
@@ -105,6 +108,21 @@ IdentityFields identity_fields(const qwen_prefill::Config& c, std::uint32_t bloc
     put("STRIX_QRTX_DRAFT_BATCH", strix::cuda::qwen_cohort::draft_batch_default() ? "1" : "0");
     const auto* cap = ::strix::levers::raw("STRIX_QRTX_GRAPH_CACHE");
     put("STRIX_QRTX_GRAPH_CACHE", std::to_string(cap ? std::max<unsigned long>(1, std::strtoul(cap, nullptr, 10)) : 512));
+    // Turbo-scope prefill levers (src/cuda/models/qwen/qwen_turbo_mode.hpp): explicit env overrides
+    // take precedence over turbo defaults; record effective values so EXACT/TURBO + override never collides.
+    const bool turbo_prefill = !c.turbo_namespace.empty();
+    for (const auto* name : {"STRIX_QRTX_GDN_FAST_CONV", "STRIX_QRTX_DENSE_LT", "STRIX_QRTX_HC_LT",
+                             "STRIX_QRTX_ROUTE_FAST", "STRIX_QRTX_MOE_MXFP8", "STRIX_QRTX_QSA_IDX_TC",
+                             "STRIX_QRTX_QSA_BLKSC_TC", "STRIX_QRTX_QSA_FA_DENSE"}) {
+        const int ov = qwen_turbo_mode::env_override(name);
+        put(name, (ov >= 0 ? (ov == 1) : turbo_prefill) ? "1" : "0");
+    }
+    const char* gdn_chunk_raw = ::strix::envcfg::text("STRIX_QRTX_GDN_CHUNK");
+    const int gdn_chunk_ov = (gdn_chunk_raw && gdn_chunk_raw[0]) ? std::atoi(gdn_chunk_raw) : -1;
+    put("STRIX_QRTX_GDN_CHUNK", std::to_string(gdn_chunk_ov >= 0 ? gdn_chunk_ov : (turbo_prefill ? 3 : 0)));
+    const char* dense_chunk_raw = ::strix::envcfg::text("STRIX_QRTX_DENSE_LT_CHUNK");
+    const int dense_chunk_ov = (dense_chunk_raw && dense_chunk_raw[0]) ? std::atoi(dense_chunk_raw) : -1;
+    put("STRIX_QRTX_DENSE_LT_CHUNK", std::to_string(dense_chunk_ov >= 256 ? dense_chunk_ov : 2048));
     return f;
 }
 

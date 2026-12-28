@@ -19,6 +19,7 @@ std::uint64_t row_bytes(Format f, std::uint64_t width) {
         case Format::q4_k: need(256U); return width / 256U * 144U;
         case Format::q6_k: need(256U); return width / 256U * 210U;
         case Format::iu4: need(64U); return width / 2U + width / 64U * 2U;  // IU4 g64: packed nibbles + FP16 scale per 64
+        case Format::int4_g128: need(128U); return width / 128U * 68U;      // INT4 g128: FP32 scale + 64B packed nibbles per 128
         case Format::nvfp4:
         case Format::mxfp8: {
             const auto& info = weight::decoder_format(f == Format::nvfp4 ?

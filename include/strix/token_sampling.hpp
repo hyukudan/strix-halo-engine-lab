@@ -3,6 +3,7 @@
 #include "strix/spec/verify/speculation_rng.hpp"
 
 #include <algorithm>
+#include <bitset>
 #include <memory>
 #include <cstdint>
 #include <functional>
@@ -203,36 +204,67 @@ struct LogitPatch {
 // Check collisions against the ring and never follow a link outside the live window.
 class DryPenalty {
 public:
-    void push(std::uint32_t token, bool breaker = false) noexcept {
+    void push(std::uint32_t token, bool breaker = false, bool soft = false) noexcept {
         if (breaker) { start_ = count_; return; }
         ++count_;
         tokens_[count_ % window] = token;
+        soft_[count_ % window] = soft;
         if (count_ - start_ >= 2) {
             auto& head = heads_[bucket()];
             previous_[count_ % window] = head;
             head = count_;
         }
     }
-    void append(LogitPatch& patch) const noexcept {
-        if (count_ - start_ < 3) return;
-        const auto floor = count_ > window ? std::max(start_, count_ - window) : start_;
-        auto end = previous_[count_ % window];
-        for (unsigned probe = 0; probe < 16 && end > floor; ++probe, end = previous_[end % window]) {
-            unsigned length = 0;
-            while (length < 24 && end - length > floor &&
-                   tokens_[(end - length) % window] == tokens_[(count_ - length) % window]) ++length;
-            if (length < 3) continue;
+    void push_soft(std::uint32_t token) noexcept { push(token, false, true); }
+    unsigned echo() const noexcept {
+        unsigned longest = 0;
+        matches(64, [&](unsigned, unsigned length, unsigned) { longest = std::max(longest, length); });
+        return longest;
+    }
+    // Zero retains the v2 cap and unbounded short penalty.
+    void append(LogitPatch& patch, unsigned min_hits = 0, bool long_only = false) const noexcept {
+        struct Hit { unsigned token, count; };
+        Hit hits[16]{};
+        unsigned used = 0;
+        matches(min_hits ? 64U : 24U, [&](unsigned end, unsigned length, unsigned short_length) {
+            if (soft_[(end + 1) % window]) return;
             const auto next = tokens_[(end + 1) % window];
+            unsigned score = long_only ? 0 : short_length;
+            if (min_hits && length >= 16 && length > short_length) {
+                unsigned k = 0;
+                while (k < used && hits[k].token != next) ++k;
+                if (k == used) hits[used++] = {next, 0};
+                if (++hits[k].count >= min_hits) score = length;
+            }
+            if (score < 3) return;
             float delta = -0.8F;
-            for (unsigned j = 3; j < length; ++j) delta *= 1.75F;
+            for (unsigned j = 3; j < score; ++j) delta *= 1.75F;
+            if (min_hits) delta = std::max(delta, -40.F);
             unsigned i = 0;
             while (i < patch.size && patch.entries[i].token != next) ++i;
             if (i < patch.size) patch.entries[i].delta = std::min(patch.entries[i].delta, delta);
             else if (i < 17) patch.entries[patch.size++] = {next, delta};
-        }
+        });
     }
 private:
+    template<class Visit>
+    void matches(unsigned cap, Visit visit) const noexcept {
+        if (count_ - start_ < 3) return;
+        const auto floor = count_ > window ? std::max(start_, count_ - window) : start_;
+        auto end = previous_[count_ % window];
+        for (unsigned probe = 0; probe < 16 && end > floor; ++probe, end = previous_[end % window]) {
+            unsigned length = 0, prefix = 0;
+            while (length < cap && end - length > floor) {
+                const auto a = (end - length) % window, b = (count_ - length) % window;
+                if (tokens_[a] != tokens_[b]) break;
+                if (prefix == length && !soft_[a] && !soft_[b]) ++prefix;
+                ++length;
+            }
+            if (length) visit(end, length, prefix);
+        }
+    }
     static constexpr unsigned window = 2048;
+    std::bitset<window> soft_;
     std::uint32_t tokens_[window]{}, previous_[window]{}, heads_[window]{};
     std::uint32_t count_ = 0, start_ = 0;
     unsigned bucket() const noexcept {

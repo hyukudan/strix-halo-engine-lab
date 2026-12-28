@@ -192,6 +192,67 @@ SuffixReplayPlan plan_bounded_replay(const SuffixReplayGeometry& g, std::uint64_
     return plan;
 }
 
+ForkResumeCone plan_fork_resume_cone(const SuffixReplayGeometry& g,
+                                     std::uint64_t shared_kv_end,
+                                     std::uint64_t resume_snapshot_end,
+                                     std::uint64_t prompt_len) {
+    require_geometry(g);
+    if (prompt_len == 0U || resume_snapshot_end > shared_kv_end || shared_kv_end > prompt_len)
+        throw std::invalid_argument("ds41 fork resume cone: require 0 <= resume <= shared <= prompt_len and prompt_len > 0");
+    ForkResumeCone cone;
+    cone.resume_snapshot_end = resume_snapshot_end;
+    cone.shared_kv_end = shared_kv_end;
+    cone.prompt_len = prompt_len;
+    cone.fork_gap_rows = shared_kv_end - resume_snapshot_end;
+    cone.suffix_rows = prompt_len - shared_kv_end;
+    cone.full_gap_row_layers = cone.fork_gap_rows * g.layers;
+    cone.layers.resize(g.layers);
+
+    if (resume_snapshot_end == prompt_len) {
+        cone.decoder_input_begin = prompt_len;
+        cone.encoder_output_begin = prompt_len;
+        cone.encoder_input_begin = prompt_len;
+        for (std::uint32_t layer = 0; layer < g.layers; ++layer) cone.layers[layer] = {layer, prompt_len, prompt_len};
+        return cone;
+    }
+
+    const auto t = static_cast<std::int64_t>(prompt_len);
+    const auto w = static_cast<std::int64_t>(g.window);
+    const auto draft_begin = g.draft_rows ? t - static_cast<std::int64_t>(g.draft_rows) : t;
+
+    // Decoder cone: without a snapshot at shared_kv_end, decoder rings are only saved at resume_snapshot_end.
+    std::int64_t out_begin = t - 1;
+    for (std::uint32_t layer = g.layers; layer-- > g.first_decoder;) {
+        const std::int64_t kv_begin = std::min(out_begin - (w - 1), t - w);
+        auto& l = cone.layers[layer];
+        l.layer = layer;
+        l.out_begin = clamp_down(out_begin, resume_snapshot_end);
+        l.kv_begin = clamp_down(kv_begin, resume_snapshot_end);
+        if (l.out_begin < shared_kv_end) cone.decoder_gap_row_layers += shared_kv_end - l.out_begin;
+        std::int64_t input_begin = std::min(out_begin, kv_begin);
+        if (layer >= g.layers - g.draft_layers) input_begin = std::min(input_begin, draft_begin);
+        out_begin = input_begin;
+    }
+    cone.decoder_input_begin = clamp_down(out_begin, resume_snapshot_end);
+    cone.decoder_crosses_shared = cone.decoder_input_begin < shared_kv_end;
+
+    // Encoder cone: must produce every row from min(shared_kv_end, decoder_input_begin) onward,
+    // plus the sliding-window predecessor rows needed to rebuild each encoder layer's ring.
+    cone.encoder_output_begin = std::min(shared_kv_end, cone.decoder_input_begin);
+    std::int64_t enc_out = static_cast<std::int64_t>(cone.encoder_output_begin);
+    for (std::uint32_t layer = g.first_decoder; layer-- > 0U;) {
+        const std::int64_t kv_begin = std::min(enc_out - (w - 1), t - w);
+        auto& l = cone.layers[layer];
+        l.layer = layer;
+        l.out_begin = clamp_down(enc_out, resume_snapshot_end);
+        l.kv_begin = clamp_down(kv_begin, resume_snapshot_end);
+        if (l.out_begin < shared_kv_end) cone.encoder_gap_row_layers += shared_kv_end - l.out_begin;
+        enc_out = std::min(enc_out, kv_begin);
+    }
+    cone.encoder_input_begin = g.first_decoder > 0U ? cone.layers[0].out_begin : cone.encoder_output_begin;
+    return cone;
+}
+
 std::uint32_t moe_window_rows(std::uint32_t base, std::uint32_t chunk, std::uint32_t pass_rows, std::uint32_t cap) {
     if (base == 0U || chunk == 0U) throw std::invalid_argument("ds41 moe window: base and chunk rows must be positive");
     const std::uint64_t whole = (std::uint64_t{pass_rows} + chunk - 1U) / chunk * chunk;

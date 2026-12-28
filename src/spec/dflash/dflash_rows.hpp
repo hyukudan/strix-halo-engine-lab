@@ -1052,9 +1052,84 @@ struct GreedyPath {
     }
 };
 
-// One thread walks one independent selector path. Coupled target verification
+// One logical warp per path. Lane p owns the suffix starting after predecessor p.
+// V[j,p] = max_c(edge[j,p,c] + gamma * V[j+1,c]). Strict comparison
+// keeps the first column on ties. Gamma zero restores the local selector.
+struct ViterbiPath {
+    GreedyPath path;
+    float gamma = 1.F;
+    static constexpr unsigned width = 32, max_steps = 15;
+
+    STRIX_DFLASH_HD void emit(unsigned j, unsigned prev, unsigned best) const {
+        path.picks[j] = path.cand[j * path.K + best];
+        if (path.confidence) {
+            const auto* row = path.scores + (j * path.K + prev) * path.K;
+            path.confidence[j] = pick_confidence::candidate_confidence(row, path.K, best);
+        }
+    }
+
+    STRIX_DFLASH_HD void operator()(std::size_t lane) const {
+        const unsigned K = path.K;
+        if (gamma == 0.F || K <= 1 || K > width || path.steps > max_steps) {
+            if (!lane) path(0);
+            return;
+        }
+        unsigned prev = 0;
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        float suffix = 0.F;
+        unsigned char choice[max_steps];
+        for (unsigned j = path.steps; j-- > 0;) {
+            const auto* row = path.scores + (j * K + (lane < K ? lane : 0U)) * K;
+            float best = negative_infinity();
+            unsigned winner = 0;
+            for (unsigned c = 0; c < K; ++c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                const float next = __shfl(suffix, static_cast<int>(c), 32);
+#else
+                const float next = __shfl_sync(0xffffffffU, suffix, static_cast<int>(c));
+#endif
+                const float value = row[c] + gamma * next;
+                if (value > best) { best = value; winner = c; }
+            }
+            choice[j] = static_cast<unsigned char>(winner);
+            suffix = best;
+        }
+        for (unsigned j = 0; j < path.steps; ++j) {
+#if defined(__HIP_DEVICE_COMPILE__)
+            const unsigned best = __shfl(unsigned(choice[j]), static_cast<int>(prev), 32);
+#else
+            const unsigned best = __shfl_sync(0xffffffffU, unsigned(choice[j]), static_cast<int>(prev));
+#endif
+            if (!lane) emit(j, prev, best);
+            prev = best;
+        }
+#else
+        if (lane) return;
+        float values[2][width]{};
+        unsigned choice[max_steps][width]{};
+        for (unsigned j = path.steps; j-- > 0;) {
+            for (unsigned p = 0; p < K; ++p) {
+                const auto* row = path.scores + (j * K + p) * K;
+                float best = negative_infinity();
+                for (unsigned c = 0; c < K; ++c) {
+                    const float value = row[c] + gamma * values[(j + 1) % 2][c];
+                    if (value > best) { best = value; choice[j][p] = c; }
+                }
+                values[j % 2][p] = best;
+            }
+        }
+        for (unsigned j = 0; j < path.steps; ++j) {
+            const unsigned best = choice[j][prev];
+            emit(j, prev, best);
+            prev = best;
+        }
+#endif
+    }
+};
+
+// One independent selector path per request. Coupled target verification
 // only needs the selected IDs and their confidence for row budgeting.
-template <bool Sampled>
+template <bool Sampled, bool Warp = false>
 struct BatchPaths {
     const float* scores;
     const std::uint32_t* candidates;
@@ -1063,15 +1138,20 @@ struct BatchPaths {
     std::uint32_t* picks;
     float* confidence;
     unsigned* failure;
+    float gamma = 1.F;
 
-    STRIX_DFLASH_HD void operator()(std::size_t lane) const {
+    STRIX_DFLASH_HD void operator()(std::size_t index) const {
+        const auto lane = Warp ? index / ViterbiPath::width : index;
+        const auto thread = Warp ? index % ViterbiPath::width : 0U;
         const auto first = lane * depth;
         const auto* edges = scores + first * K * K;
         const auto* ids = candidates + first * K;
         auto* selected = picks + first;
         auto* claims = confidence + first;
         const auto input = lanes[lane];
-        if (input.count == 0U) {
+        const unsigned count = input.count < depth ? input.count : depth;
+        if (count == 0U) {
+            if (thread) return;
             for (unsigned row = 0U; row < depth; ++row) {
                 selected[row] = 0U;
                 claims[row] = 0.0F;
@@ -1081,13 +1161,22 @@ struct BatchPaths {
         bool greedy = !Sampled;  // a non-const flag: the constant template test is no MSVC C4127 under /WX
         greedy = greedy || input.temperature == 0.0 || K == 1U;
         if (greedy) {
-            GreedyPath{edges, ids, depth, K, selected, claims}(0U);
+            if constexpr (Warp) {
+                ViterbiPath{{edges, ids, count, K, selected, claims}, gamma}(thread);
+                if (!thread) for (unsigned j = count; j < depth; ++j) {
+                    selected[j] = 0U;
+                    claims[j] = 0.F;
+                }
+            } else {
+                GreedyPath{edges, ids, depth, K, selected, claims}(0U);
+            }
             return;
         }
+        if (thread) return;
         unsigned previous = 0U;
         std::uint32_t tokens[kMaxTopK];
         double probabilities[kMaxTopK];
-        for (unsigned row = 0; row < input.count; ++row) {
+        for (unsigned row = 0; row < count; ++row) {
             const auto offset = std::size_t{row} * K;
             const auto position = std::uint64_t{input.position} + row + 1U;
             const auto draw = speculation_rng_detail::uniform(input.rng_key, position, SpeculationRandomDrawClass::serial_target);
@@ -1102,7 +1191,7 @@ struct BatchPaths {
             for (unsigned col = 0; col < K; ++col)
                 if (tokens[col] == draft.token) claims[row] = static_cast<float>(probabilities[col]);
         }
-        for (unsigned row = input.count; row < depth; ++row) {
+        for (unsigned row = count; row < depth; ++row) {
             selected[row] = 0U;
             claims[row] = 0.0F;
         }

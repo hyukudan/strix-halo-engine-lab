@@ -205,7 +205,7 @@ void set_tune(int mask) { g_tune = mask < 0 || mask > 4 ? -1 : mask; }
 // K/V per head at D128) is issued as one launch per (block, head). With all heads in one grid, the resident
 // work-groups straddle two heads at every head transition, and two heads' K/V no longer fit the 32 MB last-level
 // cache (fused 37910^2 measured 19.5 TF in one launch vs 34.0 TF as 56 one-head launches).
-constexpr unsigned kHeadSplitKeys = 24576;
+constexpr unsigned kHeadSplitKeys = 8192;
 static int g_head_split = -2;  // -2: environment (STRIX_H3_ATTN_HEAD_SPLIT=0/1; unset = automatic), -1 automatic, 0 off, 1 on
 static bool head_split(const KeyBlock* blocks, unsigned nblocks) {
     static const int env = [] {

@@ -196,3 +196,20 @@ join = "reduce"
 expert_join = "reduce"
 reduce_reference_world = 2
 drafter = true
+
+[tierstream.policy]
+evict = "auto"
+seed = "auto"
+landings_per_lookahead = 0
+landing_ttl = 0
+disk_queue = "auto"
+clean_copies = 0
+bank_keep = 0
+wb_defer = true
+wb_stream = true
+
+[tierstream.policy.winpf]
+enable = false
+prior = "none"
+prior_layers = 4
+prior_pmin = 0.7

@@ -24,6 +24,7 @@
 #include <thread>
 #include <vector>
 
+#include "strix/crc32c.hpp"
 #include "strix/dist/pipeline_timeline.hpp"
 
 namespace strix::pair {
@@ -61,7 +62,7 @@ struct StageCut {
 class SeamCrc {
 public:
     void update(std::span<const std::byte> bytes) noexcept {
-        for (const auto value : bytes) crc_ = table_[(crc_ ^ std::to_integer<unsigned>(value)) & 255U] ^ (crc_ >> 8U);
+        crc_ = strix::crc32c::update(crc_, bytes);
     }
     std::uint32_t value() const noexcept { return ~crc_; }
     // Concatenate finalized CRCs over GF(2); do not scan each piece twice.
@@ -95,15 +96,6 @@ private:
     static void square(std::array<std::uint32_t, 32>& result, const std::array<std::uint32_t, 32>& matrix) noexcept {
         for (std::size_t index = 0; index < result.size(); ++index) result[index] = times(matrix, matrix[index]);
     }
-    static constexpr auto table_ = [] {
-        std::array<std::uint32_t, 256> values{};
-        for (std::uint32_t index = 0; index < 256U; ++index) {
-            auto value = index;
-            for (unsigned bit = 0; bit < 8U; ++bit) value = (value >> 1U) ^ ((value & 1U) ? 0x82f63b78U : 0U);
-            values[index] = value;
-        }
-        return values;
-    }();
 };
 // A slot owns staging until consumption ACK. Native implementations use pinned host
 // memory and a separate device snapshot, never the next chunk's mutable arena.

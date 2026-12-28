@@ -1341,7 +1341,77 @@ void test_adaptive_draft() {
     AS_CHECK(selector.begin_pass(boundary + 20U) == block, "unavailable preferred arm falls back");
 }
 
+static void test_greedy_arm_competition() {
+    using Policy = sp::GreedyArmSelector;
+    Policy policy(Policy::Pricing::measured);
+    std::array<unsigned, 3> idle{};
+    std::array<std::uint32_t, 8> ids{};
+    auto phase = [&](std::array<unsigned, 3> yield, std::array<double, 3> cost, Policy::Arm winner) {
+        for (unsigned round = 0; round < 256; ++round) {
+            const auto arm = policy.begin();
+            for (auto& age : idle) ++age;
+            idle[arm] = 0;
+            for (auto age : idle) AS_CHECK(age <= 36U, "starved arm for %u passes", age);
+            policy.finish(arm, std::span(ids).first(yield[arm]), cost[arm]);
+        }
+        AS_CHECK(policy.selector().active() == winner, "wrong regime winner %zu", policy.selector().active());
+    };
+    phase({3, 2, 1}, {2, 3, 1}, Policy::mtp);      // prose
+    phase({3, 8, 1}, {2, 3, 1}, Policy::block);    // code
+    phase({4, 8, 1}, {2, 3, 1}, Policy::block);    // structured output
+    phase({1, 1, 1}, {2, 3, 1}, Policy::plain);    // no acceptance
+    phase({3, 3, 1}, {2, 3, 1}, Policy::mtp);
+    phase({3, 8, 1}, {2, 1000, 1}, Policy::mtp);   // even costly arms get another probe
+
+    Policy ties(Policy::Pricing::measured);
+    Policy left(Policy::Pricing::deterministic), right(Policy::Pricing::deterministic);
+    for (unsigned round = 0; round < 512; ++round) {
+        const auto challenger = ties.begin();
+        ties.finish(challenger, std::span(ids).first(1), challenger == Policy::mtp ? 1.0 : 0.96);
+        AS_CHECK(ties.selector().switches() == 0, "near tie changed incumbent");
+        const auto arm = left.begin();
+        AS_CHECK(arm == right.begin(), "timing changed deterministic choice");
+        const auto count = arm == Policy::block && round < 256 ? 8U : 1U;
+        const auto emitted = std::span(ids).first(count);
+        left.finish(arm, emitted, arm == Policy::block ? 100.0 : 0.01);
+        right.finish(arm, emitted, arm == Policy::block ? 0.01 : 100.0);
+        AS_CHECK(left.selector().rate(arm) == right.selector().rate(arm), "wall entered frozen cost");
+    }
+    AS_CHECK(left.selector().stats(Policy::block).wins && left.selector().active() == Policy::plain,
+             "frozen prices must still respond to acceptance");
+}
+
+void test_conditional_fallback_not_retired_while_base_unavailable() {
+    bool primary_ok = true;
+    sp::ArmSelector selector;  // default retire_after = 2, exit_after = 3
+    const auto primary = selector.add("primary", 0.0, [&](std::uint64_t, std::uint32_t) { return primary_ok; });
+    const auto fallback = selector.add("fallback", 0.0, [&](std::uint64_t, std::uint32_t) { return !primary_ok; });
+    AS_CHECK(primary == 0U && fallback == 1U && selector.base() == 0U, "primary is default base");
+    const std::uint32_t one[] = {7U}, four[] = {7U, 8U, 9U, 10U};
+    for (std::uint32_t i = 0; i < 4U; ++i) {
+        AS_CHECK(selector.begin_pass(i, 8U) == primary, "primary runs when available");
+        selector.end_pass(primary, four, 20.0);
+    }
+    primary_ok = false;
+    for (std::uint32_t i = 0; i < 10U; ++i) {
+        AS_CHECK(selector.begin_pass(10U + i, 8U) == fallback, "fallback serves while primary is unavailable");
+        selector.end_pass(fallback, one, 20.0);
+    }
+    AS_CHECK(!selector.retired(fallback) && selector.retirements() == 0U,
+             "fallback must not be retired when base arm is unavailable");
+    primary_ok = true;
+    AS_CHECK(selector.begin_pass(25U, 8U) == primary, "control returns to primary once available again");
+}
+
 int main() {
+    {
+        sp::ArmSelector selector;
+        selector.add("plain");
+        selector.end_compute_pass(selector.begin_pass(), 1, 5.0, {3, 100, 2.0});
+        selector.end_pass_count(selector.begin_pass(), 1, 11.0);
+        AS_CHECK(selector.stats(0).ms == 22.0, "charge exposed waits exactly once");
+    }
+    test_greedy_arm_competition();
     test_adaptive_draft();
     test_calibrated_arm_selection();
     test_calibrated_padded_depths();
@@ -1373,6 +1443,7 @@ int main() {
     test_batched_arms();
     test_fast_exit();
     test_retirement();
+    test_conditional_fallback_not_retired_while_base_unavailable();
     test_retired_follow();
     test_probe_drafts();
     test_timed_pass_prices_idle_follow();

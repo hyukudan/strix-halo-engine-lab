@@ -33,7 +33,8 @@ std::vector<std::string> selected;
 std::vector<std::uint32_t> groups;
 std::string bad_hello;
 std::uint64_t last_epoch = 0;
-unsigned hello_count = 0;
+unsigned hello_count = 0, warmup_count = 0;
+strix::transport::GpuQueueSyscall owned_ioctl_reply{0, 0};
 
 struct Control : Transport {
     std::string corrupt, response, flip;
@@ -87,6 +88,7 @@ struct Links : GpuDirectLinks {
         for (std::size_t j = 0; j < weights.size(); ++j) links[j].weight = weights[j];
     }
     void keep(std::size_t n) override { links.resize(n); }
+    void warmup() override { ++warmup_count; }
     std::vector<double> round_trip_us(std::size_t, std::size_t) override {
         std::vector<double> times(links.size());
         std::iota(times.begin(), times.end(), 1.0);
@@ -142,33 +144,41 @@ struct CrossedLinks final : Links {
     }
 };
 
-void crossed_rings(const std::vector<std::size_t>& crossed, bool mismatch, bool rate_mismatch = false) {
+void crossed_rings(const std::vector<std::size_t>& crossed, bool mismatch, bool rate_mismatch = false,
+                   std::array<unsigned, 2> ranks = {0U, 1U}, bool explicit_peer = false) {
     std::barrier both(2);
     std::array<PeerControl, 2> control;
     std::array<CrossedLinks, 2> links;
     std::array<std::string, 2> errors;
-    links[1].remote = crossed;
-    links[0].remote.resize(crossed.size());
-    for (std::size_t j = 0; j < crossed.size(); ++j) links[0].remote.at(crossed[j]) = j;
+    const unsigned lower_side = ranks[0] < ranks[1] ? 0U : 1U;
+    const unsigned higher_side = 1U - lower_side;
+    links[higher_side].remote = crossed;
+    links[lower_side].remote.resize(crossed.size());
+    for (std::size_t j = 0; j < crossed.size(); ++j) links[lower_side].remote.at(crossed[j]) = j;
     // Each side still sees a permutation, but the mappings disagree.
-    if (mismatch) std::swap(links[1].remote[0], links[1].remote[1]);
-    const auto run = [&](unsigned rank) {
-        auto& local = links[rank];
-        local.both = control[rank].both = &both;
-        local.peer = &links[1U - rank];
-        control[rank].peer = &control[1U - rank];
+    if (mismatch) std::swap(links[higher_side].remote[0], links[higher_side].remote[1]);
+    const auto run = [&](unsigned side) {
+        const unsigned rank = ranks[side];
+        const unsigned peer_rank = ranks[1U - side];
+        const bool is_higher = side == higher_side;
+        auto& local = links[side];
+        local.both = control[side].both = &both;
+        local.peer = &links[1U - side];
+        control[side].peer = &control[1U - side];
         std::vector<GpuDirectRing> rings;
         std::vector<std::uint32_t> rates;
         for (std::size_t j = 0; j < crossed.size(); ++j) {
-            const auto physical = rank ? crossed[j] : j;
+            const auto physical = is_higher ? crossed[j] : j;
             const auto wire = std::to_string(physical);
             rates.push_back(physical % 2U ? 20000U : 40000U);
             local.links.emplace_back().name = wire;
-            rings.push_back({wire, "data" + std::to_string(j), rank ? "B" : "A", rank ? "A" : "B"});
+            rings.push_back({wire, "data" + std::to_string(j), is_higher ? "B" : "A", is_higher ? "A" : "B"});
         }
-        if (rank && rate_mismatch) rates.front() = 10000U;
-        try { (void)gpu_direct_bootstrap(local, rank, control[rank], rings, 42, {false, rates}); }
-        catch (const std::exception& e) { errors[rank] = e.what(); }
+        if (is_higher && rate_mismatch) rates.front() = 10000U;
+        GpuDirectBootstrapOptions opts{false, rates};
+        if (explicit_peer) opts.peer_rank = peer_rank;
+        try { (void)gpu_direct_bootstrap(local, rank, control[side], rings, 42, opts); }
+        catch (const std::exception& e) { errors[side] = e.what(); }
         both.arrive_and_drop();
     };
     std::thread peer(run, 1U);
@@ -180,12 +190,12 @@ void crossed_rings(const std::vector<std::size_t>& crossed, bool mismatch, bool 
         return;
     }
     std::string expected = "binding 42";
-    for (auto j : links[0].remote) expected += " " + std::to_string(j);
-    for (unsigned rank : {0U, 1U}) {
-        require(errors[rank].empty() && control[rank].binding == expected, "crossed binding must be rank 0 to rank 1");
+    for (auto j : links[lower_side].remote) expected += " " + std::to_string(j);
+    for (unsigned side : {0U, 1U}) {
+        require(errors[side].empty() && control[side].binding == expected, "crossed binding must be lower rank to higher rank");
         for (std::size_t j = 0; j < crossed.size(); ++j) {
-            require(links[rank].link_name(j) == std::to_string(j), "crossed physical wire reordered incorrectly");
-            require(links[rank].links[j].weight == (rate_mismatch ? 0U : (j % 2U ? 20000U : 40000U)),
+            require(links[side].link_name(j) == std::to_string(j), "crossed physical wire reordered incorrectly");
+            require(links[side].links[j].weight == (rate_mismatch ? 0U : (j % 2U ? 20000U : 40000U)),
                     "rates must be agreed in physical order or disabled on both ranks");
         }
     }
@@ -206,8 +216,12 @@ void driver_state() {
     require(observe().find("completion_inferred=IRQ") != std::string::npos &&
             observe().find("WARNING: IRQ") != std::string::npos && observe().find("WARNING: CLx") != std::string::npos,
             "IRQ or CLx misconfiguration went unreported");
+    require(usb4_completion_mode(state) == "poll", "completion mode poll parse");
+    require(usb4_completion_mode(observe()) == "IRQ", "completion mode IRQ parse");
     values.clear();
     require(observe().find("completion_inferred=unknown") != std::string::npos, "invented driver mode");
+    require(usb4_completion_mode(observe()) == "unknown", "completion mode unknown parse");
+    require(usb4_completion_mode("no field here") == "unknown", "completion mode missing parse");
 }
 
 void descriptor() {
@@ -287,7 +301,7 @@ void setup() {
         require(!inspect(direct).options.weighted && !inspect(direct).options.cable_shares, "all-Direct default split changed");
     };
     incumbent();
-    require(hello_count == 2, "layout skipped HELLO");
+    require(hello_count == 2 && warmup_count == 2, "layout skipped HELLO or warmup");
     for (auto field : {" spread ", " weighted ", " cable_shares "}) {
         peer.flip = field;
         refuses([&] { (void)open(1); });
@@ -331,11 +345,18 @@ void setup() {
     ::unsetenv(weighted);
     ::setenv(shares, "0", 1);
     incumbent();
+    const auto warmups_before_faults = warmup_count;
     for (const auto* phase : {"host ", "SGPD2 ", "session ", "armed ", "HELLO ", "binding ", "parameters ", "ready "}) {
         peer.corrupt = phase;
         peer.response = "SGPD2 0 0 0 ABI wrong route paired 18446744073709551615";
         refuses([&] { (void)open(2); });
     }
+    require(warmup_count == warmups_before_faults, "failed setup must not invoke warmup");
+    peer.corrupt = "warmup ";
+    peer.response = "warmup mismatch";
+    refuses([&] { (void)open(2); });
+    refuses([&] { (void)all(2); });
+    require(warmup_count == warmups_before_faults + 2U, "post-warmup agreement must run after warmup() and refuse peer mismatch");
     peer.corrupt = "4 ";
     for (const auto* record : {"-1 1", "18446744073709551615 1", "4 0 x", "4 1 data0 data0 data1 data1 extra"}) {
         peer.response = record;
@@ -348,6 +369,51 @@ void setup() {
     for (const auto* fault : {"endpoint", "rank", "nonce", "duplicate", "trailing"}) {
         bad_hello = fault;
         refuses([&] { (void)open(2); });
+    }
+    bad_hello.clear();
+    // Hot-path preflight caching (W2-10): verified once at setup, cached on the real-time hot path,
+    // and invalidated immediately on unexpected ioctl errors (excluding EAGAIN/EINTR) or SGU_IOC_RECOVER.
+    {
+        ::unsetenv("STRIX_DIST_GPU_PREFLIGHT_MS");
+        const auto cfg_file = root / "0-1.0/data0/gpu_direct";
+        std::ofstream(cfg_file) << '1';
+        owned_ioctl_reply = {0, 0};
+        auto live = open(1);
+        const auto& io = inspect(live).links.at(0).io;
+        // Flip ConfigFS off after setup: hot-path ioctl_owned and require_current must NOT re-read ConfigFS.
+        std::ofstream(cfg_file) << '0';
+        require(io.ioctl_owned(SGU_IOC_SUBMIT, nullptr).result == 0, "cached hot-path ioctl_owned must succeed");
+        io.require_current();
+        // EAGAIN / EINTR are normal non-blocking answers and must keep the hot-path cache warm.
+        owned_ioctl_reply = {-1, EAGAIN};
+        require(io.ioctl_owned(SGU_IOC_EVENT, nullptr).error == EAGAIN, "EAGAIN preserved");
+        io.require_current();
+        owned_ioctl_reply = {-1, EINTR};
+        require(io.ioctl_owned(SGU_IOC_EVENT, nullptr).error == EINTR, "EINTR preserved");
+        io.require_current();
+        // An unexpected ioctl error must invalidate the cache so the immediate verify() re-reads ConfigFS.
+        owned_ioctl_reply = {-1, EIO};
+        require(io.ioctl_owned(SGU_IOC_EVENT, nullptr).error == EIO, "EIO preserved");
+        refuses([&] { io.require_current(); });
+        // Restoring ConfigFS + SGU_IOC_RECOVER -> SGU_IOC_ARM re-verifies and re-caches.
+        std::ofstream(cfg_file) << '1';
+        owned_ioctl_reply = {0, 0};
+        require(io.ioctl_call(SGU_IOC_RECOVER, nullptr).result == 0, "RECOVER succeeds when gpu_direct=1");
+        require(io.ioctl_call(SGU_IOC_ARM, nullptr).result == 0, "ARM re-caches preflight");
+        std::ofstream(cfg_file) << '0';
+        require(io.ioctl_owned(SGU_IOC_SUBMIT, nullptr).result == 0, "re-cached after ARM");
+        // SGU_IOC_RECOVER must always re-read ConfigFS and fail when gpu_direct=0.
+        refuses([&] { (void)io.ioctl_call(SGU_IOC_RECOVER, nullptr); });
+        // Explicit STRIX_DIST_GPU_PREFLIGHT_MS>0 opts back into periodic ConfigFS re-reads.
+        std::ofstream(cfg_file) << '1';
+        ::setenv("STRIX_DIST_GPU_PREFLIGHT_MS", "1", 1);
+        auto periodic = open(1);
+        const auto& pio = inspect(periodic).links.at(0).io;
+        std::ofstream(cfg_file) << '0';
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        refuses([&] { (void)pio.ioctl_owned(SGU_IOC_SUBMIT, nullptr); });
+        ::unsetenv("STRIX_DIST_GPU_PREFLIGHT_MS");
+        std::ofstream(cfg_file) << '1';
     }
     fs::remove_all(root);
 }
@@ -364,7 +430,10 @@ namespace strix::transport {
 GpuQueueIo open_linux_gpu_queue(const std::string&, std::function<void()> preflight) {
     preflight();
     GpuQueueIo io;
-    io.ioctl_call = [](unsigned long cmd, void* arg) {
+    io.require_current = preflight;
+    io.ioctl_call = [preflight](unsigned long cmd, void* arg) {
+        preflight();
+        if (cmd == SGU_IOC_RECOVER || cmd == SGU_IOC_ARM) return GpuQueueSyscall{0, 0};
         require(cmd == SGU_IOC_QUERY, "unexpected ioctl");
         auto& q = *static_cast<sgu_query*>(arg);
         q.fence.abi_cookie = SGU_ABI_COOKIE;
@@ -374,6 +443,10 @@ GpuQueueIo open_linux_gpu_queue(const std::string&, std::function<void()> prefli
         q.ring_frames = 256;
         q.state = SGU_STATE_OPEN;
         return GpuQueueSyscall{0, 0};
+    };
+    io.ioctl_owned = [preflight](unsigned long, void*) {
+        preflight();
+        return owned_ioctl_reply;
     };
     return io;
 }
@@ -402,6 +475,9 @@ int main() {
     crossed_rings({1, 2, 0}, false);
     crossed_rings({2, 0, 3, 1}, true);
     crossed_rings({2, 0, 3, 1}, false, true);
+    // N-rank ring edges (e.g., 4x Strix ring edges 2<->3 and wrap-around 3<->0).
+    crossed_rings({2, 0, 3, 1}, false, false, {2U, 3U}, true);
+    crossed_rings({1, 2, 0}, false, false, {3U, 0U}, true);
     driver_state();
     descriptor();
     setup();

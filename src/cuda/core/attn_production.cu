@@ -12,6 +12,7 @@
 #include "strix/attn/kv_grouped_rows.hpp"
 #include "strix/session/kv_pages.hpp"
 #include "strix/lever.hpp"
+#include "strix/env_flags.hpp"
 
 #include <atomic>
 #include <limits>
@@ -31,6 +32,11 @@
 
 namespace strix::cuda_core {
 namespace {
+
+bool verify_graph_invariants() {
+    static const bool on = strix::envcfg::flag("STRIX_VERIFY_GRAPH_INVARIANTS", false);
+    return on;
+}
 
 
 constexpr std::uint32_t CH = kAttnChunk;  // 256 positions per chunk
@@ -1095,7 +1101,7 @@ cudaError_t append_attention_prepared_bf16(const AttentionDims& d, const Prepare
                                            __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, std::uint32_t pos0,
                                            std::uint32_t rows, float* out, cudaStream_t stream,
                                            FlashPipe pipe, unsigned* failure, const std::uint32_t* device_position, bool kv_written) {
-    if ((device_position && rows > 1U && !prepared.bidirectional) ||
+    if ((device_position && rows > 1U && !(prepared.bidirectional || prepared.row_window)) ||
         !can_launch_prepared_bf16_flash(d, prepared, q, k_cache, v_cache, pos0, rows, out, pipe))
         return cudaErrorInvalidValue;
     if (!kv_written) {
@@ -1104,7 +1110,7 @@ cudaError_t append_attention_prepared_bf16(const AttentionDims& d, const Prepare
         if (status != cudaSuccess) return status;
     }
     const auto status = attention_prefill_prepared_bf16(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream, pipe, device_position);
-    if (status != cudaSuccess || !failure) return status;
+    if (status != cudaSuccess || !failure || !verify_graph_invariants()) return status;
     return attn_core::enqueue_validate_prepared_finite(
         {q, k, v, prepared.relative_bias, prepared.sinks, out, pos0, rows},
         d.heads, d.kv_heads, d.head_dim, prepared.relative_extent, failure, stream);
@@ -1115,7 +1121,7 @@ namespace {
 bool admits_prepared_kv_view(const AttentionDims& d, const PreparedBf16Flash& prepared, const float* q,
                              const float* k, const float* v, void* keys, void* values, std::uint32_t first,
                              std::uint32_t rows, float* out, unsigned* failure, PreparedKvTail tail) {
-    if (!k || !v || !failure || prepared.bidirectional || rows > kMaxStoreGridRows ||
+    if (!k || !v || !failure || prepared.bidirectional || prepared.row_window || rows > kMaxStoreGridRows ||
         !can_launch_prepared_bf16_flash(d, prepared, q, static_cast<const __nv_bfloat16*>(keys),
             static_cast<const __nv_bfloat16*>(values), first, rows, out, FlashPipe::pad2)) return false;
     if (!tail.keys && !tail.values) return tail.device_rows == 0U;
@@ -1138,7 +1144,7 @@ cudaError_t finish_kv_view(const AttentionDims& d, const PreparedBf16Flash& prep
                            std::uint32_t first, std::uint32_t rows, float* out, cudaStream_t stream,
                            unsigned* failure, PreparedKvTail tail, KvViewForm form) {
     const auto status = flash_prepared_kv_view(d, prepared, q, keys, values, first, rows, out, failure, stream, tail, form);
-    if (status != cudaSuccess) return status;
+    if (status != cudaSuccess || !verify_graph_invariants()) return status;
     return attn_core::enqueue_validate_prepared_finite(
         {q, k, v, prepared.relative_bias, prepared.sinks, out, first, rows},
         d.heads, d.kv_heads, d.head_dim, prepared.relative_extent, failure, stream);
@@ -1181,7 +1187,7 @@ cudaError_t append_attention_prepared_paged(const AttentionDims& d, const Prepar
     namespace pk = attn_core::paged_kv;
     const pk::Append append{pages, k, v, first, rows, d.kv_heads, d.head_dim, d.max_positions, prepared.wrapped, failure,
                             writer};
-    if (!pk::valid(append) || prepared.bidirectional ||
+    if (!pk::valid(append) || prepared.bidirectional || prepared.row_window ||
         !admits_paged_row_split(d, prepared, form, row_split) ||
         !can_launch_prepared_flash_geometry(d, prepared, q, first, rows, out, FlashPipe::pad2))
         return cudaErrorInvalidValue;
@@ -1191,7 +1197,7 @@ cudaError_t append_attention_prepared_paged(const AttentionDims& d, const Prepar
     if (status != cudaSuccess) return status;
     status = flash_prepared_paged_rows(d, prepared, q, pages, form, first, rows, out, failure, stream, device_position,
                                        row_split);
-    if (status != cudaSuccess) return status;
+    if (status != cudaSuccess || !verify_graph_invariants()) return status;
     return attn_core::enqueue_validate_prepared_finite(
         {q, k, v, prepared.relative_bias, prepared.sinks, out, first, rows},
         d.heads, d.kv_heads, d.head_dim, prepared.relative_extent, failure, stream);
@@ -1206,7 +1212,7 @@ cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& d, const 
                                                  kv::Writer writer) {
     namespace grouped = attn::kv_grouped_rows;
     namespace pk = attn_core::paged_kv;
-    if (shape.bidirectional || lanes.empty() || !admits_paged_row_split(d, shape, form, row_split) ||
+    if (shape.bidirectional || shape.row_window || lanes.empty() || !admits_paged_row_split(d, shape, form, row_split) ||
         (metadata.lanes ? metadata.count != lanes.size() :
         !grouped::valid_lanes(lanes, d.max_positions, shape.wrapped, shape.window))) return cudaErrorInvalidValue;
     const auto count = static_cast<unsigned>(lanes.size());
@@ -1254,6 +1260,7 @@ cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& d, const 
         if (status != cudaSuccess) return status;
         first += width;
     }
+    if (!verify_graph_invariants()) return cudaSuccess;
     return attn_core::enqueue_validate_prepared_finite(
         {images.q, images.k, images.v, images.relative_bias, images.sinks, images.out, 0U, count},
         d.heads, d.kv_heads, d.head_dim, shape.relative_extent, failure, stream);
@@ -1273,7 +1280,7 @@ cudaError_t append_attention_prepared_paged_step_lanes(const AttentionDims& d, c
     if (lanes.first_row != 0U || lanes.count == 0U || lanes.count > 65535U || lanes.count != view.lanes ||
         !view.entries || !view.position || !view.slot || !view.flags || view.slots == 0U || view.stride == 0U ||
         lanes.table.state == state::kNoLanePlane || lanes.table.offset % alignof(std::uintptr_t) != 0U ||
-        shape.bidirectional || !images.k || !images.v || !failure || !admits_paged_row_split(d, shape, form, row_split) ||
+        shape.bidirectional || shape.row_window || !images.k || !images.v || !failure || !admits_paged_row_split(d, shape, form, row_split) ||
         !can_launch_prepared_flash_geometry(d, geometry, images.q, 0U, 1U, images.out, FlashPipe::pad2))
         return cudaErrorInvalidValue;
     const pk::Append stores{{}, images.k, images.v, 0U, lanes.count, d.kv_heads, d.head_dim,
@@ -1283,7 +1290,7 @@ cudaError_t append_attention_prepared_paged_step_lanes(const AttentionDims& d, c
     }, cudaErrorNotSupported);
     if (status != cudaSuccess) return status;
     status = flash_prepared_paged_lanes(d, shape, images, lanes, form, failure, stream, row_split);
-    if (status != cudaSuccess) return status;
+    if (status != cudaSuccess || !verify_graph_invariants()) return status;
     return attn_core::enqueue_validate_prepared_finite(
         {images.q, images.k, images.v, images.relative_bias, images.sinks, images.out, 0U, lanes.count},
         d.heads, d.kv_heads, d.head_dim, shape.relative_extent, failure, stream);
@@ -1412,7 +1419,7 @@ cudaError_t submit_append_prepared_bf16(const PreparedProjectedAppend& append, c
     if (status != cudaSuccess) return status;
     if (hook) hook();  // test seam: null in production
     status = launch_prepared_bf16_projected(append.launch_, stream);
-    if (status != cudaSuccess || !append.failure_) return status;
+    if (status != cudaSuccess || !append.failure_ || !verify_graph_invariants()) return status;
     // The flash flagged the projected logits; the remaining operands are checked as on the image route.
     const auto& d = append.dims_;
     return attn_core::enqueue_validate_prepared_finite(
@@ -1482,7 +1489,7 @@ cudaError_t append_attention_prepared_bf16_lanes(const AttentionDims& d, const P
             : lanes_detail::launch_prepared_bf16_lanes_flash(d, shape, images, block, stream, pipe, layout, plan);
         if (status != cudaSuccess) return status;
     }
-    if (!failure) return cudaSuccess;
+    if (!failure || !verify_graph_invariants()) return cudaSuccess;
     // Element-wise and row independent: one pass over the packed rows checks exactly the per-lane elements.
     return attn_core::enqueue_validate_prepared_finite(
         {images.q, images.k, images.v, images.relative_bias, images.sinks, images.out, 0U,
@@ -1494,7 +1501,7 @@ bool can_launch_prepared_bf16_step_lanes(const AttentionDims& d, const PreparedB
                                          const PreparedBf16LaneImages& images, const PreparedBf16StepLanes& lanes,
                                          FlashPipe pipe) {
     const auto& view = lanes.lanes;
-    if (shape.bidirectional || !view.position || !view.slot || !view.flags || !view.entries || view.slots == 0U ||
+    if (shape.bidirectional || shape.row_window || !view.position || !view.slot || !view.flags || !view.entries || view.slots == 0U ||
         view.lanes == 0U || view.lanes > 65535U || lanes.cache_slots == 0U || lanes.keys.offset % 16U != 0U ||
         lanes.values.offset % 16U != 0U || (lanes.keys.state == lanes.values.state &&
                                             lanes.keys.offset == lanes.values.offset))
@@ -1553,7 +1560,7 @@ cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, co
     if (status != cudaSuccess) return status;
     if (used_bf16_output) *used_bf16_output = planning.direct_bf16_output != nullptr;
     if (used_gate) *used_gate = planning.gate_logits != nullptr;
-    if (!failure) return cudaSuccess;
+    if (!failure || !verify_graph_invariants()) return cudaSuccess;
     // The usual operand check also accepts a packed BF16 result.
     const attn_core::PreparedGqaAttentionRows operands{images.q, images.k, images.v, images.relative_bias, images.sinks,
                                                        images.out, 0U, lanes.lanes.lanes};

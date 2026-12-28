@@ -3,6 +3,7 @@
 #include "strix/ds41_packed.hpp"
 #include "../src/core/mxfp8_quant.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -112,6 +113,50 @@ int main() try {
         threw = true;
     }
     expect(threw, "U5 packing of 6-bit codes is rejected");
+
+    // Onfly U6 requantization (ds41-dense-u6-rtn-v1): 6-bit blocks unchanged, wide blocks requantized into [-32, 31],
+    // the result packs to U6 rows that unpack to the requantized Q8_0 blocks, deterministic, bounded error.
+    {
+        const std::size_t width = 1280, rows = 6;
+        auto q8 = q8_from(rng, rows, width, range(-127, 127));
+        const auto narrow = q8_from(rng, 1, width, range(-32, 31));  // first row: already U6
+        std::memcpy(q8.data(), narrow.data(), narrow.size());
+        RequantU6Stats st, st2;
+        const auto out = requant_q8_to_u6(q8, &st);
+        const auto again = requant_q8_to_u6(q8, &st2);
+        expect(out == again && st.err2 == st2.err2, "U6 requant is deterministic");
+        expect(out.size() == q8.size(), "U6 requant keeps the Q8_0 size");
+        expect(std::memcmp(out.data(), q8.data(), narrow.size()) == 0, "6-bit blocks are copied bit for bit");
+        expect(st.blocks == rows * width / 32U && st.requantized > 0U && st.requantized <= st.blocks - width / 32U,
+               "U6 requant counts its blocks");
+        const auto choice = choose_packing(out);
+        expect(choice && choice->kind == PackedKind::u6, "requantized codes pack to U6");
+        std::size_t worse = 0;
+        for (std::size_t b = 0; b < q8.size() / 34U; ++b) {
+            std::uint16_t d0, d1;
+            std::memcpy(&d0, q8.data() + b * 34U, 2);
+            std::memcpy(&d1, out.data() + b * 34U, 2);
+            double amax = 0.0;
+            for (std::size_t j = 0; j < 32U; ++j) amax = std::max(amax, std::fabs(static_cast<double>(f16_to_float(d0)) * static_cast<std::int8_t>(q8[b * 34U + 2U + j])));
+            for (std::size_t j = 0; j < 32U; ++j) {
+                const double ref = static_cast<double>(f16_to_float(d0)) * static_cast<std::int8_t>(q8[b * 34U + 2U + j]);
+                const double got = static_cast<double>(f16_to_float(d1)) * static_cast<std::int8_t>(out[b * 34U + 2U + j]);
+                worse += std::fabs(got - ref) > amax / 30.0 * 1.01 + 1e-12;  // one 6-bit step (scale up to amax / 30; a clamped end)
+            }
+        }
+        expect(worse == 0U, "U6 requant error is at most one step (" + std::to_string(worse) + " weights beyond)");
+        expect(st.ref2 > 0.0 && std::sqrt(st.err2 / st.ref2) < 0.05, "U6 requant relative RMS error is small");
+        const auto packed = pack_rows(out, width, PackedChoice{PackedKind::u6, {}}, PackedLayout::interleaved);
+        std::size_t diff = 0;
+        std::uint8_t block[34];
+        for (std::size_t r = 0; r < rows; ++r)
+            for (std::size_t g = 0; g < width / 32U; ++g) {
+                unpack_group(packed.data() + r * packed_row_bytes(PackedKind::u6, width), width, g, PackedChoice{PackedKind::u6, {}},
+                             PackedLayout::interleaved, block);
+                diff += std::memcmp(block, out.data() + (r * width / 32U + g) * 34U, 34) != 0;
+            }
+        expect(diff == 0U, "U6 rows of the requantized tensor unpack to its Q8_0 blocks");
+    }
 
     // F16 rows that are E4M3 x 2^k per 32 values (signed zeros, subnormal E4M3, both exponent ends) -> F8 rows
     {

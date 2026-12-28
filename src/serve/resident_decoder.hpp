@@ -379,6 +379,10 @@ public:
         if (visit_last_ == Model::visits) throw std::logic_error("resident decoder: the last stage ends the window");
         slots_.front()->state().reopen_last(rows);
     }
+    // Pair window ring: advance the frontier past peer-owned window rows loaded via import_visit_rows.
+    void advance_window(unsigned rows) {
+        slots_.front()->state().advance_frontier(rows);
+    }
     // Device arena of the activation images (image i of a window of `rows` rows at i * rows * Model::hidden_width floats).
     [[nodiscard]] float* seam_arena() noexcept { return activations_.span().data(); }
     void synchronize() { device::native::synchronize(stream_.get()); }
@@ -394,6 +398,16 @@ public:
     }
     void import_visit_state(unsigned visit, std::span<const std::byte> in, bool live_ring_only = true) {
         move_visit_state(visit, const_cast<std::byte*>(in.data()), in.size(), false, live_ring_only);
+    }
+    // One visit's handoff state for window [p0, p1) (pair window ring: KV slot spans + full convolution histories).
+    [[nodiscard]] std::uint64_t visit_state_row_bytes(unsigned visit, std::uint64_t p0, std::uint64_t p1) {
+        return session::visit_state_row_bytes(layout_, Model::schedule().at(visit), p0, p1);
+    }
+    void export_visit_rows(unsigned visit, std::uint64_t p0, std::uint64_t p1, std::span<std::byte> out) {
+        move_visit_rows(visit, p0, p1, out.data(), out.size(), true);
+    }
+    void import_visit_rows(unsigned visit, std::uint64_t p0, std::uint64_t p1, std::span<const std::byte> in) {
+        move_visit_rows(visit, p0, p1, const_cast<std::byte*>(in.data()), in.size(), false);
     }
     // Self-cut identity: every KV slot of the visit (the whole ring / cache, not only the exported rows) and every
     // history row become NaN bf16 / FP32 images, so a read of a slot the relay does not carry shows as a difference.
@@ -685,6 +699,21 @@ public:
         owner.state().adopt_checkpoint(image->frontier);
         last_logit_rows_ = 0U;
         return true;
+    }
+
+    [[nodiscard]] bool supports_fork_slot() const {
+        return layout_.paged() && layout_.kv_form() == kv::Form::bf16 &&
+            layout_.host_kv_elements_per_plane() == 0U &&
+            paged_kv_block_rows() == attn::kv_grouped_rows::prefix_page_rows &&
+            (!(lowbit_timing_ || calibrated_decode_) || supports_decode_independent_prompt_kv());
+    }
+
+    bool fork_slot(unsigned src, unsigned dst, std::uint64_t rows) {
+        if (src == dst || src >= slots_.size() || dst >= slots_.size() || rows == 0U || !supports_fork_slot())
+            return false;
+        auto image = capture_slot_prefix(src, rows);
+        if (!image) return false;
+        return restore_slot_prefix(dst, rows, *image);
     }
 
     [[nodiscard]] std::uint64_t slot_checkpoint_bytes(unsigned slot, std::uint64_t rows) {
@@ -3151,6 +3180,7 @@ private:
     }
 
     void move_visit_state(unsigned visit, std::byte* host, std::size_t bytes, bool save, bool live_ring_only);
+    void move_visit_rows(unsigned visit, std::uint64_t p0, std::uint64_t p1, std::byte* host, std::size_t bytes, bool save);
 
     unsigned append_prefill(AppendState& state, std::span<const unsigned> prompt, bool project_final,
                             std::span<float> logits = {}, Top2Read* top2 = nullptr) {

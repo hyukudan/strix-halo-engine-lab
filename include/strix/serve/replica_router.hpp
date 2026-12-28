@@ -26,6 +26,7 @@ struct ReplicaState {
     bool healthy = false;
     double ewma_ms_per_token = 0; // 0 = unknown
     std::string worker_instance_id{}; // empty for a legacy status response
+    std::string model_id{};           // published "model" in status; empty if not published
     // Pack, tier, numerical and lever identity of the worker's execution; empty for a worker that does not publish it.
     // Two replicas with different values can return different tokens for the same request.
     std::string execution_identity{};
@@ -48,6 +49,12 @@ struct ReplicaState {
     bool joint = false;
     Json cluster_status{};            // whitelisted physical counters from the last probe
     std::uint64_t phase_prompt_rows = 0; // zero or absent = no effective phase-program bound
+    // Additive prefix-cache eviction telemetry from /api/status (`prefix_cache`).
+    // Monotonic per worker incarnation; 0 when unpublished or no eviction has occurred.
+    std::uint64_t prefix_eviction_epoch = 0;
+    std::vector<std::uint64_t> evicted_prefix_chains{};
+    std::vector<std::string> evicted_prefix_prompts{};
+    bool prefix_full_invalidation = false;
 };
 
 // A pair binding is all-or-nothing. Plain replicas have no group, and a
@@ -73,6 +80,8 @@ struct RouteRequest {
     std::uint64_t kv_bytes_per_token = 0;
     bool co_forward_eligible = false; // exact prompt rows, greedy whole prompt, no selection policy
     bool local_only = false;  // a coordinated worker explicitly declined joint admission before work
+    // True when the request carries its full prompt rather than a delta against worker-only session state.
+    bool full_prompt = false;
 };
 
 [[nodiscard]] std::uint64_t estimated_kv_bytes(const RouteRequest& request, const ReplicaState& worker) noexcept;
@@ -124,6 +133,9 @@ struct ReplicaRouterOptions {
     bool idle_peer_guard = false;
     // Never place more slot-holding requests on a replica than its slots_total.
     bool slot_cap = false;
+    // When a pinned session's holder is at slot capacity and another usable replica is idle, escape and re-bind
+    // ONLY for requests carrying their full prompt (not worker-only session state).
+    bool session_escape_when_full = false;
     // Shortest matched prefix (estimated tokens, bytes / 4) a busy holder keeps. kGuardPrefixAuto scales with the
     // block size: one block for the priced policy (the shortest prefix the router recognises; its cost comparison
     // decides), kGuardCountingBlocks blocks for the counting and token-sum policies.
@@ -146,6 +158,7 @@ struct ReplicaRouterOptions {
     // the sample of that request replaces it. In between the estimate moves linearly, and a new sample weighs
     // against the old estimate by the same fraction. 0 = an estimate never ages.
     std::uint32_t estimator_stale_placements = 32;
+    bool allow_heterogeneous = false;
     std::optional<ClusterPolicy> cluster{};
 };
 
@@ -165,14 +178,15 @@ struct ReplicaRouterOptions {
 // Load = max(slots_busy + queue_depth as reported, requests this router placed there and has not finished): the
 // second term covers placements made between two status reads.
 // Unhealthy replicas are never chosen; with none healthy place() returns kNoReplica and records nothing.
-// Thread-safe. Memory is fixed at construction: affinity_entries prefix slots (direct-mapped, a newer prompt
-// replaces an older one) and affinity_entries session slots in sets of kSessionWays (a new session takes a free
-// slot of its set, else replaces the set's least recently used one), so two session ids that share a set do not
-// replace each other.
+// Thread-safe. Memory is fixed at construction: affinity_entries prefix slots in sets of kPrefixWays (a new block
+// takes a free slot of its set, else replaces the set's least recently used one) and affinity_entries session slots in
+// sets of kSessionWays (a new session takes a free slot of its set, else replaces the set's least recently used one),
+// so colliding keys that share a set do not immediately evict each other.
 class ReplicaRouter {
 public:
     static constexpr std::size_t kMaxReplicas = 64;
     static constexpr std::size_t kSessionWays = 8;
+    static constexpr std::size_t kPrefixWays = 4;
     // The counting policy: no guard, no slot cap; token sums when work_aware.
     explicit ReplicaRouter(std::size_t replicas, std::size_t affinity_entries = 4096, std::size_t block_bytes = 1024,
         bool work_aware = false, bool prefer_capacity = false);
@@ -202,6 +216,15 @@ public:
 
     // A replica restarted or went away: drop the sessions, prefix chains and speed estimates recorded for it.
     void forget(std::size_t replica) noexcept;
+    // A replica evicted a cached prefix: drop its affinity for one block hash or for every block of `prompt_bytes`.
+    void forget_prefix(std::uint64_t prefix_hash, std::size_t replica) noexcept;
+    void forget_prefix(std::string_view prompt_bytes, std::size_t replica) noexcept;
+    // Drop all cached prefix affinity for `replica` while preserving active sessions and speed estimators.
+    void forget_all_prefixes(std::size_t replica) noexcept;
+    // Chain hash of the deepest full block of `prompt_bytes`, or 0 when shorter than block_bytes (for forget_prefix).
+    [[nodiscard]] std::uint64_t prefix_hash(std::string_view prompt_bytes) const noexcept;
+    // All full-block chain hashes of `prompt_bytes` in block order (matching `forget_prefix`).
+    [[nodiscard]] std::vector<std::uint64_t> prefix_chain_hashes(std::string_view prompt_bytes) const;
 
     // The session is known to live on `replica` (a session command it answered with success): later requests of
     // the session return there. For front ends; place() binds the session of every generation itself.
@@ -228,7 +251,7 @@ public:
 
 private:
     struct Session { std::uint64_t key = 0; std::uint32_t replica_plus_one = 0, used = 0; };
-    struct Chain { std::uint64_t key = 0; std::uint64_t mask = 0; };
+    struct Chain { std::uint64_t key = 0; std::uint64_t mask = 0; std::uint64_t used = 0; };
     template<class F> void for_each_block(std::string_view prompt, F&& visit) const;
     // Caller holds mutex_. The set of a session key; its slot in that set (or nullptr); bind: its slot, a free one
     // or the least recently used of the set.
@@ -236,6 +259,11 @@ private:
     [[nodiscard]] std::size_t session_set(std::uint64_t key) const noexcept;
     [[nodiscard]] const Session* find_session(std::uint64_t key) const noexcept;
     void bind_session_slot(std::uint64_t key, std::size_t replica) noexcept;
+    // Caller holds mutex_. 4-way set-associative LRU table for prefix chains.
+    [[nodiscard]] std::size_t chain_set(std::uint64_t key) const noexcept;
+    [[nodiscard]] const Chain* find_chain(std::uint64_t key) const noexcept;
+    void record_chain(std::uint64_t key, std::size_t replica) noexcept;
+    void clear_chain(std::uint64_t key, std::size_t replica) noexcept;
     // One speed estimate of one replica: its value, the samples offered since the last reset and the placements
     // that passed the replica over since its last accepted sample.
     struct Estimate { double value = 0.0; std::uint32_t offered = 0, passed_over = 0; };
@@ -254,13 +282,19 @@ private:
     std::vector<Chain> chains_;
     std::size_t session_ways_ = 1;
     std::uint32_t session_clock_ = 0;   // advances on every session use; compared by distance, so it may wrap
+    std::size_t prefix_ways_ = 1;
+    std::uint64_t chain_clock_ = 0;     // advances on every prefix block write; compared by distance, so it may wrap
     std::size_t cursor_ = 0;
     RouteReason last_reason_ = RouteReason::none;
     ClusterCounters cluster_;
+    struct GroupOwnership {
+        std::optional<std::uint64_t> confirmed_epoch{};
+        bool joint = false;
+        std::chrono::steady_clock::time_point split_at{};
+    };
     void observe_ownership(std::size_t leader, bool joint, std::uint64_t epoch) noexcept;
-    std::optional<std::uint64_t> confirmed_epoch_;
-    std::size_t joint_leader_ = kNoReplica;
-    std::chrono::steady_clock::time_point split_at_{};
+    std::vector<GroupOwnership> group_ownership_;
+    std::vector<std::size_t> member_leader_;
 };
 
 // Bounded wait for a slot. A request that place() answered `saturated` parks its thread here; a completion calls

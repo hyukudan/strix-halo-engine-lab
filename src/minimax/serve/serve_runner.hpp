@@ -13,6 +13,7 @@
 #include "strix/serve/slot_windows.hpp"
 #include <algorithm>
 #include <cstdlib>
+#include <optional>
 #include "strix/levers.hpp"
 namespace strix::minimax::serve::native {
 namespace mm = strix::minimax::engine;
@@ -41,7 +42,36 @@ struct Runner {
     // Validation counters only; the sole token/LCP/eviction index is PrefixCache.
     struct ResidentFrontier { std::uint64_t rows = 0, generation = 0, total = 0; };
     std::vector<ResidentFrontier> resident_frontiers;
-    void invalidate_residents() noexcept { for (auto& f : resident_frontiers) f.rows = 0; }
+    std::uint64_t restored_contexts = 0;  // slots whose DSpark ring was imported for a restored prefix
+    struct PrefillDraftBoundary {
+        std::uint64_t rows = 0;
+        std::optional<ds::ContextSnapshot> snapshot;
+    };
+    std::vector<PrefillDraftBoundary> prefill_draft_boundaries;
+    void invalidate_residents() noexcept {
+        for (auto& f : resident_frontiers) f.rows = 0;
+        restored_contexts = 0;
+        for (auto& b : prefill_draft_boundaries) b = {};
+    }
+    ds::ContextSnapshot export_draft_context(std::uint32_t slot, std::uint64_t target_rows = 0) {
+        if (dd == nullptr) throw std::logic_error("MiniMax export_draft_context: no DSpark drafter");
+        if (target_rows > 0U && slot < prefill_draft_boundaries.size() &&
+            prefill_draft_boundaries[slot].snapshot &&
+            prefill_draft_boundaries[slot].rows >= target_rows) {
+            if (auto trimmed = ds::trim_context_snapshot(*prefill_draft_boundaries[slot].snapshot, target_rows))
+                return std::move(*trimmed);
+        }
+        dd->flush(slot, nullptr);
+        return dd->export_context(slot);
+    }
+    void import_draft_context(std::uint32_t slot, const ds::ContextSnapshot& snapshot, std::uint64_t frontier) {
+        if (dd == nullptr) throw std::logic_error("MiniMax import_draft_context: no DSpark drafter");
+        if (slot >= eng.slots()) throw std::out_of_range("MiniMax import_draft_context: invalid slot");
+        dd->import_context(slot, snapshot, frontier);
+        restored_contexts |= (std::uint64_t{1} << slot);
+        if (prefill_draft_boundaries.size() < eng.slots()) prefill_draft_boundaries.resize(eng.slots());
+        prefill_draft_boundaries[slot] = {frontier, snapshot};
+    }
     // Rows installed into a slot from a captured state (the shared KV home): a resident frontier the slot's next prefill
     // may restart at, as if its last prefill had written them (callers restore reuse-aligned prefixes only).
     void install_resident(std::uint32_t slot, std::uint64_t rows) {
@@ -108,15 +138,22 @@ struct Runner {
     }
     void retire_contexts(std::uint64_t mask) {
         contexts &= ~mask;
-        if (dd != nullptr) for (std::uint32_t s = 0; s < eng.slots(); ++s)
-            if ((mask >> s) & 1U) dd->drop_staged(s);
+        restored_contexts &= ~mask;
+        for (std::uint32_t s = 0; s < eng.slots(); ++s) {
+            if ((mask >> s) & 1U) {
+                if (dd != nullptr) dd->drop_staged(s);
+                if (s < prefill_draft_boundaries.size()) prefill_draft_boundaries[s] = {};
+            }
+        }
     }
     void prefill_begin(std::uint32_t slot, std::span<const std::uint32_t> prompt, bool context,
                        std::uint64_t id, std::uint64_t parent = 0, std::uint64_t generation = 0, std::uint64_t resident = 0) {
+        const bool has_restored_draft = ((restored_contexts >> slot) & 1U) != 0U;
+        restored_contexts &= ~(std::uint64_t{1} << slot);
         if (prefix_reuse) {
             if (resident_frontiers.empty()) resident_frontiers.resize(eng.slots());
             auto& f = resident_frontiers.at(slot);
-            if (resident && ((dd && context) || parent || state_endpoint || !generation || generation <= f.generation ||
+            if (resident && ((dd && context && !has_restored_draft) || parent || state_endpoint || !generation || generation <= f.generation ||
                 resident > f.rows || (!conversation && resident % eng.prefill_reuse_rows())))
                 throw std::runtime_error("MiniMax stale/unqualified resident frontier");
             f.rows = resident; f.generation = generation; f.total = resident + prompt.size();
@@ -128,9 +165,46 @@ struct Runner {
         }
         contexts = (contexts & ~(std::uint64_t{1} << slot)) | (context ? std::uint64_t{1} << slot : 0U);
         if (dd != nullptr) dd->drop_staged(slot);  // a new sequence: the previous one's staged rows are never read
+        if (prefill_draft_boundaries.size() < eng.slots()) prefill_draft_boundaries.resize(eng.slots());
+        const std::uint64_t reuse_rows = prefix_reuse ? eng.prefill_reuse_rows() : 0U;
+        const std::uint64_t total_prefill = resident + prompt.size();
+        const std::uint64_t aligned_rows = reuse_rows ? (total_prefill - total_prefill % reuse_rows) : 0U;
+        if (dd != nullptr && context && has_restored_draft && aligned_rows > 0U && resident == aligned_rows) {
+            if (prefill_draft_boundaries[slot].rows != aligned_rows || !prefill_draft_boundaries[slot].snapshot) {
+                dd->flush(slot, nullptr);
+                if (auto trimmed = ds::trim_context_snapshot(dd->export_context(slot), aligned_rows))
+                    prefill_draft_boundaries[slot] = {aligned_rows, std::move(*trimmed)};
+                else
+                    prefill_draft_boundaries[slot] = {};
+            }
+        } else {
+            prefill_draft_boundaries[slot] = {};
+        }
         mm::Engine::PrefillTapSink sink;
-        if (dd != nullptr && context)
-            sink = [this](const float* taps, std::size_t n, std::uint32_t s, std::uint64_t pos0) { if ((contexts >> s) & 1U) dd->append(s, taps, n, pos0, nullptr); };
+        if (dd != nullptr && context) {
+            sink = [this, aligned_rows](const float* taps, std::size_t n, std::uint32_t s, std::uint64_t pos0) {
+                if (((contexts >> s) & 1U) == 0U) return;
+                const auto stash_boundary = [&]() {
+                    if (s >= prefill_draft_boundaries.size()) return;
+                    dd->flush(s, nullptr);
+                    if (auto trimmed = ds::trim_context_snapshot(dd->export_context(s), aligned_rows))
+                        prefill_draft_boundaries[s] = {aligned_rows, std::move(*trimmed)};
+                };
+                if (aligned_rows > 0U && pos0 < aligned_rows && pos0 + n >= aligned_rows) {
+                    const auto before = static_cast<std::size_t>(aligned_rows - pos0);
+                    dd->append(s, taps, before, pos0, nullptr);
+                    stash_boundary();
+                    if (before < n)
+                        dd->append(s, taps + before * ds::tap_width, n - before, aligned_rows, nullptr);
+                    return;
+                }
+                if (aligned_rows > 0U && pos0 == aligned_rows && s < prefill_draft_boundaries.size() &&
+                    !prefill_draft_boundaries[s].snapshot) {
+                    stash_boundary();
+                }
+                dd->append(s, taps, n, pos0, nullptr);
+            };
+        }
         if (id == 0) throw std::runtime_error("prefill begin: missing task ID");
         eng.prefill_begin_task(id, parent, generation, slot, prompt, resident, std::move(sink));
     }
@@ -149,6 +223,7 @@ struct Runner {
             }
             contexts &= ~(std::uint64_t{1} << m.slot);
             if (dd != nullptr) dd->drop_staged(m.slot);  // a new sequence: the previous one's staged rows are never read
+            if (m.slot < prefill_draft_boundaries.size()) prefill_draft_boundaries[m.slot] = {};
         }
         auto next = eng.prefill_slots(members);
         if (prefix_reuse)
@@ -184,17 +259,27 @@ struct Runner {
     } catch (...) { invalidate_residents(); throw; }
     void prefill_cancel(std::uint64_t id) {
         if (id == 0) throw std::runtime_error("prefill cancel: missing task ID");
+        std::optional<std::uint32_t> cancelled_slot;
+        if (eng.prefill_active() && eng.prefill_progress().id == id)
+            cancelled_slot = eng.prefill_progress().slot;
+        else if (eng.prefill_progress(true).open && eng.prefill_progress(true).id == id)
+            cancelled_slot = eng.prefill_progress(true).slot;
         eng.prefill_cancel(id);
+        if (cancelled_slot && *cancelled_slot < prefill_draft_boundaries.size())
+            prefill_draft_boundaries[*cancelled_slot] = {};
     }
     void cancel_all() {
         if (eng.prefill_active()) prefill_cancel(eng.prefill_progress().id);
         if (eng.prefill_progress(true).open) prefill_cancel(eng.prefill_progress(true).id);
     }
-    // DSpark block + Markov chain (one 8-byte candidate exchange per step).
+    // DSpark block + Markov chain (one 8-byte candidate exchange per step) + per-row confidence.
     Drafts draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t pos) {
         if (slot >= eng.slots() || ((contexts >> slot) & 1U) == 0) throw std::runtime_error("draft: retired drafter context");
         Drafts out;
-        out.tokens = ms::draft_block(eng, *dd, slot, anchor, pos, ds::block, true, &cand);
+        const bool with_conf = ms::dspark_confidence_enabled();
+        out.tokens = ms::draft_block(eng, *dd, slot, anchor, pos, ds::block, true, &cand,
+                                     with_conf ? &out.confidence : nullptr);
+        out.has_confidence = with_conf;
         return out;
     }
     void draft_owned_slots(std::span<const strix::spec::pair_round::SlotDraft> lanes,
@@ -209,12 +294,17 @@ struct Runner {
             [&](auto local, auto peer) { eng.exchange_bytes(local.data(), peer.data(), local.size()); });
     }
     void draft_batch(std::span<const sv::CohortProposal> lanes,
-                     std::span<std::array<std::uint32_t, ds::block>> results) {
+                     std::span<std::array<std::uint32_t, ds::block>> results,
+                     std::span<std::vector<double>> probabilities = {}) {
         if (!dd) throw std::logic_error("packed slot draft needs DSpark");
-        for (const auto& lane : lanes)
+        const bool with_conf = !probabilities.empty() && ms::dspark_confidence_enabled();
+        for (const auto& lane : lanes) {
             if (lane.lane >= eng.slots() || lane.lane >= results.size() || ((contexts >> lane.lane) & 1U) == 0 ||
-                lane.room == 0U || lane.room > ds::block)
+                lane.room == 0U || lane.room > ds::block ||
+                (!probabilities.empty() && lane.lane >= probabilities.size()))
                 throw std::invalid_argument("packed slot draft: invalid lane, depth or retired context");
+            if (!probabilities.empty()) probabilities[lane.lane].clear();
+        }
         constexpr auto kBatch = ds::DeviceDrafter::kBatchBlocks;
         for (std::size_t first = 0; first < lanes.size(); first += kBatch) {
             const auto part = lanes.subspan(first, std::min(kBatch, lanes.size() - first));
@@ -226,6 +316,15 @@ struct Runner {
                 block[i] = {lane.lane, eng.embed_row(lane.pending), lane.position};
                 chain[i] = {lane.lane, lane.pending, lane.position, lane.room};
             }
+            const auto record_confidence = [&](std::size_t block_idx, const pair::SlotDraft& item) {
+                if (!with_conf) return;
+                const auto prev = ms::block_confidence_prev(
+                    item.anchor, std::span<const std::uint32_t>(results[item.slot].data(), item.room));
+                const auto scores = dd->confidence_host(prev, nullptr, block_idx);
+                auto& dst = probabilities[item.slot];
+                dst.resize(item.room);
+                for (std::uint32_t r = 0; r < item.room; ++r) dst[r] = static_cast<double>(scores[r]);
+            };
             dd->forward_blocks(std::span(block).first(part.size()), eng.embed_row(ds::noise_token), nullptr);
             const auto [base, width] = eng.vocab_range();
             if (grouped_draft) {
@@ -252,6 +351,7 @@ struct Runner {
                 }
                 if (done) {
                     ms::check_chains(eng, cand, hash);
+                    for (std::size_t i = 0; i < part.size(); ++i) record_confidence(i, chain[i]);
                     ++packed_draft_passes;
                     packed_draft_lanes += part.size();
                     packed_draft_max = std::max(packed_draft_max, part.size());
@@ -278,6 +378,7 @@ struct Runner {
                     ++packed_depth_exchanges;
                 },
                 [](auto local, auto peer) { return ds::combine(local, peer).id; });
+            for (std::size_t i = 0; i < part.size(); ++i) record_confidence(i, chain[i]);
             ++packed_draft_passes;
             packed_draft_lanes += part.size();
             packed_draft_max = std::max(packed_draft_max, part.size());

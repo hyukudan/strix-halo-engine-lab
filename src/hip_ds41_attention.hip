@@ -13,10 +13,12 @@
 #include "attn_core/banded_flash_prefill.hpp"
 #include "attn_core/index_score_wmma.hpp"
 #include "strix/attn/index_fp4_operands.hpp"
+#include "attn_core/index_scan_tiled.hpp"
 #include "attn_core/select_threshold.hpp"
 #include "attn_core/sparse_flash_wmma.hpp"
 #include "strix/levers.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -93,19 +95,25 @@ __device__ __forceinline__ float wave_max(float v, int from = 16) {
 __device__ __forceinline__ void norm512(float (&x)[16], const float* w, unsigned lane) {
     ops::norm::rmsnorm_contiguous_lane<512>(x, w, lane, kNormEps, [](float sum) { return wave_sum(sum); });
 }
+__device__ __forceinline__ void rotate_pair(float& a, float& b, const RopeRows::Rotation& row, unsigned pair, bool inverse) {
+    float c, s;
+    row.pair(pair, c, s);
+    rope_pair(a, b, c, s, inverse);
+}
+
 // lanes 28..31 own dims 448..511 = rope pairs 8(lane-28)..+7
-__device__ __forceinline__ void rope512(float (&x)[16], const RopeRow& rope, unsigned lane, bool inverse) {
+__device__ __forceinline__ void rope512(float (&x)[16], const RopeRows::Rotation& rope, unsigned lane, bool inverse) {
     if (lane < 28U) return;
 #pragma unroll
     for (unsigned i = 0; i < 8; ++i) {
         const unsigned pair = 8U * (lane - 28U) + i;
-        rope_pair(x[2 * i], x[2 * i + 1], rope.c[pair], rope.s[pair], inverse);
+        rotate_pair(x[2 * i], x[2 * i + 1], rope, pair, inverse);
     }
 }
 
 // One wave: the ring entry of one kv row (lane: dims 16 lane .. +15, its 16 code bytes and, even lanes, the scale byte).
 __device__ unsigned short bf_rn(float f);
-__device__ __forceinline__ void window_entry(const float* kv, const float* norm, const RopeRow& rope, unsigned lane, std::uint8_t* entry, std::uint16_t* mirror = nullptr) {
+__device__ __forceinline__ void window_entry(const float* kv, const float* norm, const RopeRows::Rotation& rope, unsigned lane, std::uint8_t* entry, std::uint16_t* mirror = nullptr) {
     float x[16];
 #pragma unroll
     for (unsigned i = 0; i < 16; ++i) x[i] = kv[16 * lane + i];
@@ -342,7 +350,7 @@ __device__ __forceinline__ void compress_body(const CompressView& v, const uint3
     __syncthreads();
     DS41_CMARK(5U);
     if (wave != 0U) return;
-    const RopeRow& rope = v.rope[r];
+    const RopeRows::Rotation& rope = v.rope[r];
     const std::uint64_t slot = p / v.ratio;
     float k[4];
 #pragma unroll
@@ -355,8 +363,8 @@ __device__ __forceinline__ void compress_body(const CompressView& v, const uint3
     for (unsigned o = 0; o < 4; ++o) k[o] = (k[o] * rk) * v.knorm[4 * lane + o];
     DS41_CMARK(6U);
     if (lane >= 16U) {
-        rope_pair(k[0], k[1], rope.c[2 * (lane - 16U)], rope.s[2 * (lane - 16U)], false);
-        rope_pair(k[2], k[3], rope.c[2 * (lane - 16U) + 1], rope.s[2 * (lane - 16U) + 1], false);
+        rotate_pair(k[0], k[1], rope, 2 * (lane - 16U), false);
+        rotate_pair(k[2], k[3], rope, 2 * (lane - 16U) + 1, false);
     }
     float amax = fmaxf(fmaxf(fabsf(k[0]), fabsf(k[1])), fmaxf(fabsf(k[2]), fabsf(k[3])));
     amax = fmaxf(wave_max(amax, 4), 7.05296657e-38F);
@@ -501,9 +509,9 @@ __device__ __forceinline__ void index_qprep_body(const IndexView& v, const uint3
 #pragma unroll
     for (unsigned i = 0; i < 16; ++i) q[i] = v.q[(r * kIdxHeads + h) * kIdxDim + 16 * part + i];
     if (part >= 4U) {
-        const RopeRow& rope = v.rope[r];
+        const RopeRows::Rotation& rope = v.rope[r];
 #pragma unroll
-        for (unsigned i = 0; i < 8; ++i) rope_pair(q[2 * i], q[2 * i + 1], rope.c[8 * (part - 4U) + i], rope.s[8 * (part - 4U) + i], false);
+        for (unsigned i = 0; i < 8; ++i) rotate_pair(q[2 * i], q[2 * i + 1], rope, 8 * (part - 4U) + i, false);
     }
     float amax = 0.0F;
 #pragma unroll
@@ -584,6 +592,65 @@ __device__ __forceinline__ void index_scores_body(const IndexView& v, const uint
         if (cand != nullptr ? wanted(r) : t < (v.pos[r] + 1U) / v.ratio) v.scores[r * v.max_count + t] = out_s[rr][tid];
     }
 }
+// STRIX_DS41_IDX_SCAN_TILE (opt-in, EXACT schedule): index_scores_body's scores over the shared cache-aware tile
+// (attn_core/index_scan_tiled.hpp, tile from strix/attn/index_scan_plan.hpp). The adapter supplies the E2M1 key decode
+// and index_scores_body's score expression for one (row, key) pair; the stores are its conditions.
+struct Ds41IndexScan {
+    using View = IndexView;
+    struct Key { int kv8[32]; float ks[4]; };
+#if defined(STRIX_DS41_ATTN_TIMING)
+    struct Scope : BlockTimer { __device__ Scope() : BlockTimer(3U) {} };
+#else
+    struct Scope {};
+#endif
+    __device__ static std::uint64_t max_keys(const View& v) { return v.max_count; }
+    __device__ static unsigned rows(const View& v) { return v.rows; }
+    __device__ static std::uint64_t count(const View& v, unsigned r) { return (v.pos[r] + 1U) / v.ratio; }
+    __device__ static bool filtered(const View& v) { return v.candidates != nullptr; }
+    __device__ static bool wanted(const View& v, unsigned r, std::uint64_t t) {
+        namespace bits = ::strix::attn::candidate_bits;
+        if (t >= count(v, r)) return false;
+        if (v.candidates == nullptr) return true;
+        const auto stride = static_cast<std::size_t>(bits::row_words(v.max_count, v.block_size));
+        return bits::test(v.candidates + r * stride, static_cast<std::uint32_t>(t / v.block_size));
+    }
+    __device__ static void load(const View& v, std::uint64_t t, bool live, Key& k) {
+        // a key that is not live is never stored: zero operands, no read
+        const std::uint32_t* e = reinterpret_cast<const std::uint32_t*>(v.idx_cache + (live ? t : 0U) * kIdxEntryBytes);
+#pragma unroll
+        for (unsigned i = 0; i < 16; ++i) {
+            const std::uint32_t w = live ? e[i] : 0U;
+            k.kv8[2 * i] = static_cast<int>(e2m1x4_to_i8(w & 0xFFFFU));
+            k.kv8[2 * i + 1] = static_cast<int>(e2m1x4_to_i8(w >> 16U));
+        }
+        const std::uint32_t sc = live ? e[16] : 0U;
+#pragma unroll
+        for (unsigned b = 0; b < 4; ++b) k.ks[b] = e8m0_value(static_cast<std::uint8_t>(sc >> (8U * b)));
+    }
+    template <unsigned K>
+    __device__ static void scores(const View& v, unsigned r, const Key (&key)[K], float (&score)[K]) {
+        const QPrep& q = static_cast<const QPrep*>(v.qprep)[r];
+#pragma unroll
+        for (unsigned k = 0; k < K; ++k) score[k] = 0.0F;
+#pragma unroll 2
+        for (unsigned h = 0; h < kIdxHeads; ++h) {
+#pragma unroll
+            for (unsigned k = 0; k < K; ++k) {  // index_scores_body's chain for key k
+                float term[4];
+#pragma unroll
+                for (unsigned b = 0; b < 4; ++b) {
+                    int dot = 0;
+#pragma unroll
+                    for (unsigned i = 0; i < 8; ++i) dot = STRIX_HIP_SUDOT4(true, q.qv[h][8 * b + i], true, key[k].kv8[8 * b + i], dot, false);
+                    term[b] = ((static_cast<float>(dot) * q.qs[h][b]) * key[k].ks[b]) * 0.25F;
+                }
+                const float d = ((term[0] + term[1]) + term[2]) + term[3];
+                score[k] = fmaf(fmaxf(d, 0.0F), q.w[h], score[k]);
+            }
+        }
+    }
+    __device__ static void store(const View& v, unsigned r, std::uint64_t t, float score) { v.scores[r * v.max_count + t] = score; }
+};
 
 // ---- deterministic top-k: the shared Threshold select schedule (src/attn_core/select_threshold.hpp): radix threshold
 // over order keys, ordered compaction, candidate-block pass, two-level slice / merge for long rows (max_count > kSelSlice).
@@ -1613,6 +1680,39 @@ static void check_index(const IndexView& v) {
     if (v.candidates && !v.block_size) throw std::invalid_argument("ds41 index candidate block size");
     if (v.qprep == nullptr) throw std::invalid_argument("ds41 index scores: IndexView::qprep scratch (rows x kIdxPrepBytes) is required");
 }
+// ---- STRIX_DS41_IDX_SCAN_TILE: cache-aware tile of the scalar scores (strix/attn/index_scan_plan.hpp) ----
+namespace {
+int index_scan_tile_mode = -1;
+constexpr ::strix::attn::index_scan::Tile incumbent_scan_tile() { return {kMaxRows, 1U}; }
+// The current device's cache and compute units, read once per device (no device size is compiled in).
+::strix::attn::index_scan::DeviceFacts scan_device_facts() {
+    constexpr int kDevices = 16;
+    static std::atomic<std::uint64_t> cache[kDevices]{};
+    static std::atomic<unsigned> units[kDevices]{};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kDevices) return {};
+    const auto d = static_cast<std::size_t>(dev);
+    if (units[d].load(std::memory_order_relaxed) == 0U) {
+        int l2 = 0, cu = 0;
+        if (hipDeviceGetAttribute(&l2, hipDeviceAttributeL2CacheSize, dev) != hipSuccess ||
+            hipDeviceGetAttribute(&cu, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess || l2 <= 0 || cu <= 0)
+            return {};
+        cache[d].store(static_cast<std::uint64_t>(l2), std::memory_order_relaxed);
+        units[d].store(static_cast<unsigned>(cu), std::memory_order_relaxed);
+    }
+    return {cache[d].load(std::memory_order_relaxed), units[d].load(std::memory_order_relaxed)};
+}
+::strix::attn::index_scan::Tile scan_tile_of(const IndexView& v) {
+    if (!index_scan_tile() || v.max_count == 0U) return incumbent_scan_tile();
+    const ::strix::attn::index_scan::ScanShape shape{v.rows, v.max_count, kIdxEntryBytes, static_cast<unsigned>(sizeof(QPrep))};
+    return ::strix::attn::index_scan::plan(shape, scan_device_facts(), kMaxRows, ::strix::attn_core::idx_scan::kScanThreads);
+}
+}  // namespace
+void set_index_scan_tile(int mode) { index_scan_tile_mode = mode; }
+bool index_scan_tile() {
+    static strix::lever_cache<bool> env{[] { return strix::ds41::idx_scan_tile_default(); }};
+    return index_scan_tile_mode < 0 ? env.get() : index_scan_tile_mode != 0;
+}
 void enqueue_index_scores(const IndexView& v, hipStream_t stream) {
     check_rows(v.rows);
     if (v.max_count == 0U) return;
@@ -1622,6 +1722,8 @@ void enqueue_index_scores(const IndexView& v, hipStream_t stream) {
         const auto split = idx::wmma_split((v.max_count + idx::kKeys - 1U) / idx::kKeys);
         const auto groups = (v.rows + idx::kWaves - 1U) / idx::kWaves;
         idx::launch<Bf16Index, true>(v, split, groups, stream);
+    } else if (const auto tile = scan_tile_of(v); tile != incumbent_scan_tile()) {
+        ::strix::attn_core::idx_scan::launch<Ds41IndexScan>(v, tile, v.max_count, v.rows, stream);
     } else {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_scores_kernel, dim3((v.max_count + 255U) / 256U, (v.rows + kMaxRows - 1U) / kMaxRows), dim3(256), 0, stream, v);
     }

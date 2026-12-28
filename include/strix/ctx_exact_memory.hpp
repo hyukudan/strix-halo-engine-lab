@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/env_flags.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include <array>
 #include <cstdint>
@@ -18,13 +19,13 @@ template<class Get> bool ctx_exact_memory_enabled(Get get, const char* item) {
     return on("STRIX_CTX_EXACT_MEMORY") && on(item);
 }
 inline bool ctx_exact_memory_enabled(const char* item) {
-    return ctx_exact_memory_enabled([](const char* name){return std::getenv(name);},item);
+    return ctx_exact_memory_enabled([](const char* name){return ::strix::envcfg::lookup_unrecorded(name);},item);
 }
 inline bool qsa_score_ring_enabled() {
     if (!ctx_exact_memory_enabled("STRIX_QSA_SCORE_RING")) return false;
     // These diagnostic routes replay or inspect the complete score image.
     for (const char* name : {"STRIX_QSA_PREFILL_SELFCHECK", "STRIX_QSA_PREFILL_TILES", "STRIX_QSA_POOLED_CHECK"})
-        if (const char* v=std::getenv(name);v && v[0]!='0') return false;
+        if (const char* v=::strix::envcfg::lookup_unrecorded(name);v && v[0]!='0') return false;
     if(const char* v=::strix::levers::raw("STRIX_QRTX_STEP_DUMP");v && *v) return false;
     if(const char* v=::strix::levers::raw("STRIX_PREFILL_FULL_QSA");v && v[0]=='0') return false;
     return true;

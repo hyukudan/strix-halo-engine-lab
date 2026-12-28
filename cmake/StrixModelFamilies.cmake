@@ -57,7 +57,7 @@ function(strix_register_model_family)
 endfunction()
 
 function(strix_model_launch family backend operation source binary)
-    cmake_parse_arguments(PARSE_ARGV 5 R "RTX_ASSETS;PAIR_PLACEMENT;SHELL" "MODEL;SERVE;HOST;PORT;PAIR;LEADER_PORT" "")
+    cmake_parse_arguments(PARSE_ARGV 5 R "RTX_ASSETS;PAIR_PLACEMENT;SHELL;TEXT_PROMPT" "MODEL;SERVE;HOST;PORT;PAIR;LEADER_PORT" "")
     get_property(keys GLOBAL PROPERTY STRIX_MODEL_FAMILIES)
     if(NOT family IN_LIST keys OR NOT backend MATCHES "^(hip|cuda)$" OR R_UNPARSED_ARGUMENTS OR R_KEYWORDS_MISSING_VALUES
        OR NOT operation MATCHES "^[a-z][a-z0-9_/-]*$" OR NOT binary MATCHES "^[a-zA-Z0-9_-]+$"
@@ -82,6 +82,9 @@ function(strix_model_launch family backend operation source binary)
     if(operation STREQUAL "serve")
         if(NOT R_HOST OR NOT R_PORT)
             message(FATAL_ERROR "Missing listener flags for ${binary}")
+        endif()
+        if(R_TEXT_PROMPT)
+            message(FATAL_ERROR "TEXT_PROMPT on a serving route: ${binary}")
         endif()
     elseif(R_HOST OR R_PORT OR R_SERVE OR R_SHELL OR R_LEADER_PORT)
         message(FATAL_ERROR "Listener option on a non-serving route: ${binary}")
@@ -110,8 +113,13 @@ function(strix_model_launch family backend operation source binary)
     else()
         set(rtx false)
     endif()
+    if(R_TEXT_PROMPT)
+        set(text_prompt true)
+    else()
+        set(text_prompt false)
+    endif()
     set_property(GLOBAL APPEND PROPERTY STRIX_MODEL_ROUTES
-        "    {\"${family}\", \"${source}\", \"${binary}\", \"${backend}\", \"${operation}\", \"${R_MODEL}\", \"${R_SERVE}\", \"${R_HOST}\", \"${R_PORT}\", LaunchRoute::${R_PAIR}, ${rtx}, LaunchKind::${kind}, \"${R_LEADER_PORT}\"},\n")
+        "    {\"${family}\", \"${source}\", \"${binary}\", \"${backend}\", \"${operation}\", \"${R_MODEL}\", \"${R_SERVE}\", \"${R_HOST}\", \"${R_PORT}\", LaunchRoute::${R_PAIR}, ${rtx}, LaunchKind::${kind}, \"${R_LEADER_PORT}\", ${text_prompt}},\n")
 endfunction()
 
 # Platform products before the installer's TARGET and host-only filters.

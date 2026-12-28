@@ -204,6 +204,32 @@ inline bool flag(const char* name, bool default_on, EnvFlagMatch match = EnvFlag
     return on;
 }
 
+// Strict boolean switch: parses 1/true/on/yes and 0/false/off/no (ASCII case-insensitive),
+// returns `default_value` when unset or empty, and throws std::invalid_argument on unknown values.
+inline bool parse_strict_flag(const char* name, const char* raw, bool default_value) {
+    if (raw == nullptr || raw[0] == '\0') return default_value;
+    const auto ieq = [](const char* a, const char* b) noexcept {
+        while (*a != '\0' && *b != '\0') {
+            unsigned char ca = static_cast<unsigned char>(*a);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+            if (ca != static_cast<unsigned char>(*b)) return false;
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (ieq(raw, "1") || ieq(raw, "true") || ieq(raw, "on") || ieq(raw, "yes")) return true;
+    if (ieq(raw, "0") || ieq(raw, "false") || ieq(raw, "off") || ieq(raw, "no")) return false;
+    detail::env_reject(name, raw, "expected boolean (1/0/true/false/on/off/yes/no)");
+}
+
+inline bool strict_flag(const char* name, bool default_value) {
+    const char* raw = envcfg::lookup_unrecorded(name);
+    const bool on = parse_strict_flag(name, raw, default_value);
+    record(name, raw, on ? "1" : "0");
+    return on;
+}
+
 // Integer switch: atoi of the value, `fallback` when unset (empty -> 0 like atoi).
 inline int integer(const char* name, int fallback) {
     const char* raw = envcfg::lookup_unrecorded(name);

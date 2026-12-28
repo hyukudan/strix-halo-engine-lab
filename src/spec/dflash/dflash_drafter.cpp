@@ -4,6 +4,7 @@
 
 #include "attn_core/masks.hpp"
 #include "dflash_math.hpp"
+#include "dflash_rows.hpp"
 #include "ops/rope/rope.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/weight/tensor_access.hpp"
@@ -670,7 +671,14 @@ void Drafter::draft_impl(std::uint32_t anchor, std::uint32_t k, Draft& out, Path
             }
         }
     std::vector<std::uint32_t> pick(k);
-    if (path == Path::viterbi && temperature <= 0.0) {
+    if (path == Path::resident_map && temperature <= 0.0) {
+        // Match Resident's raw edge scores and first-column tie breaking.
+        row_ops::ViterbiPath{{s.data(), cand.data(), k, K, pick.data()}, 1.F}(0);
+        for (std::size_t j = 0; j < k; ++j) {
+            const auto* row = cand.data() + j * K;
+            pick[j] = static_cast<std::uint32_t>(std::find(row, row + K, pick[j]) - row);
+        }
+    } else if (path == Path::viterbi && temperature <= 0.0) {
         // MAP path of the locally normalised chain (log-softmax per predecessor row).
         std::vector<double> score(K), next(K);
         std::vector<std::uint32_t> back(std::size_t{k} * K);

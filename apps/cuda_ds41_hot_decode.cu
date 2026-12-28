@@ -137,7 +137,7 @@ int export_prompt(int argc, char** argv) {
     const auto identity = ho::identify(asset, argv[1], o.engram);
     (void)ho::header(identity);
     o.moe_chunk_rows = std::min(o.moe_chunk_rows, o.pass_rows);
-    ko.pack = k2_pack_from(pack);
+    ko.pack = k2_pack_from(pack, argv[1]);
     K2Experts bank;
     if (!ko.pack.empty()) {
         ko.capacity_rows = ko.pass_rows = o.moe_chunk_rows;

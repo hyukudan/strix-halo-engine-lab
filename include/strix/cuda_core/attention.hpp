@@ -154,7 +154,7 @@ struct PreparedBf16Flash {
     std::uint32_t window = 0;  // Zero retains the full prefix. Causal and per-row masks count the current query.
     bool wrapped = false;     // Cache slot = absolute position % max_positions.
     bool bidirectional = false;  // Entire block plus preceding context; no bias or sinks.
-    bool row_window = false;     // Bidirectional block with context bounded by each query's inclusive window.
+    bool row_window = false;     // Block with context bounded by each query's inclusive window (bidirectional or causal block).
 };
 
 // Projected relative bias of the prepared prompt flash (the shared attn_core::RelativeBiasProjection chain, width
@@ -185,7 +185,7 @@ inline constexpr std::uint32_t kPreparedProjectedBiasMaxExtent = 1024;  // [d][1
 // window, a window wider than the extent, no bias table) the incumbent instance runs unchanged.
 inline constexpr std::uint32_t kPreparedFlashBiasAheadMinWindow = 256;
 [[nodiscard]] inline bool prepared_flash_bias_ahead(const PreparedBf16Flash& p) {
-    return p.relative_bias != nullptr && !p.bidirectional && p.window >= kPreparedFlashBiasAheadMinWindow &&
+    return p.relative_bias != nullptr && !p.bidirectional && !p.row_window && p.window >= kPreparedFlashBiasAheadMinWindow &&
            p.window <= p.relative_extent;
 }
 
@@ -211,16 +211,16 @@ cudaError_t kv_store_prepared_bf16(const AttentionDims& d, const float* k, const
 // [row][head][dim] and BF16 K/V [slot][kv_head][dim]. Store the chunk's own K/V
 // before launch. A wrapped cache must fit the whole live prefix of the chunk.
 // FP32 online softmax and BF16 PV operands. Relative bias is added after QK scaling.
-// A device position can address either one causal row or a whole bidirectional
-// block at replay. The caller must stage valid K/V and attest the replay position
-// fits the cache. An out-of-bounds bidirectional block writes no output.
+// A device position can address either one causal row or a whole block (bidirectional
+// or causal-block row_window) at replay. The caller must stage valid K/V and attest the replay position
+// fits the cache. An out-of-bounds block writes no output.
 cudaError_t attention_prefill_prepared_bf16(const AttentionDims& d, const PreparedBf16Flash& prepared,
                                             const float* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                             std::uint32_t pos0, std::uint32_t rows, float* out, cudaStream_t stream,
                                             FlashPipe pipe = FlashPipe::pad2,
                                             const std::uint32_t* device_position = nullptr);
 
-// Qualification entry for split-KV bidirectional attention. Callers
+// Qualification entry for split-KV block attention (bidirectional or causal-block row_window). Callers
 // own the pre-appended cache and must qualify the numerical identity before
 // binding this route in a production tier.
 std::size_t prepared_bf16_block_split_workspace_floats(const AttentionDims& d, unsigned rows, unsigned window);
@@ -540,7 +540,7 @@ cudaError_t append_attention_prepared_bf16_lanes(const AttentionDims& d, const P
                                                  PreparedDecodeLanes layout = PreparedDecodeLanes::legacy,
                                                  unsigned multiprocessors = 0U,
                                                  PreparedBf16EagerRowSplit row_split = {}, bool kv_written = false);
-// Unsplit bidirectional blocks with one width and an independent prepared
+// Unsplit blocks (bidirectional or causal-block row_window) with one width and an independent prepared
 // ring per lane. The caller enqueues each block's K/V store before the flash.
 cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, const PreparedBf16Flash& shape,
     const PreparedBf16LaneImages& image, unsigned rows, std::span<const attn::lanes::PreparedBf16Lane> lanes,

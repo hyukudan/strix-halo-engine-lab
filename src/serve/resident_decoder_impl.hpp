@@ -3024,6 +3024,35 @@ void ResidentDecoder<Binding>::move_visit_state(unsigned visit, std::byte* host,
 }
 
 template <class Binding>
+void ResidentDecoder<Binding>::move_visit_rows(unsigned visit, std::uint64_t p0, std::uint64_t p1, std::byte* host,
+                                               std::size_t bytes, bool save) {
+    if (layout_.paged()) throw std::invalid_argument("window ring row transfer requires linear KV");
+    const auto entry = Model::schedule().at(visit);
+    const auto regions = session::visit_state_row_regions(layout_, entry, p0, p1);
+    auto& slot = *slots_.front();
+    const auto planes = slot.planes();
+    const auto history = slot.history();
+    std::size_t at = 0;
+    const auto move = [&](std::span<std::byte> region) {
+        const auto n = region.size();
+        if (n > bytes - at) throw std::invalid_argument("resident decoder: visit row buffer too small");
+        if (save) device::native::copy(host + at, region.data(), n, device::native::device_to_host, stream_.get());
+        else device::native::copy(region.data(), host + at, n, device::native::host_to_device, stream_.get());
+        at += n;
+    };
+    for (const auto& region : regions) {
+        if (region.plane == session::VisitStatePlane::history) {
+            move(std::as_writable_bytes(history.subspan(region.offset, region.elements)));
+            continue;
+        }
+        const auto plane = region.plane == session::VisitStatePlane::values ? planes.values : planes.keys;
+        move(std::as_writable_bytes(plane.subspan(region.offset, region.elements)));
+    }
+    if (at != bytes) throw std::invalid_argument("resident decoder: visit row bytes differ from the layout");
+    device::native::synchronize(stream_.get());
+}
+
+template <class Binding>
 void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> ids,
                 std::span<std::uint32_t> top, [[maybe_unused]] bool reads_scores,
                 std::span<const std::span<const std::uint32_t>> stops, std::span<std::uint32_t> keep,

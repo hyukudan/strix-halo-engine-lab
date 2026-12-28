@@ -39,7 +39,7 @@ strix::deepseek41::TargetModel real_model() {
         strix::ManifestTensor mt;
         mt.name = t.name;
         mt.dimensions = t.dimensions;
-        mt.ggml_type = t.ggml_type;
+        mt.ggml_type = canonical_type(t.type_mask);
         mt.role = t.role;
         mt.residency = t.residency;
         m.manifest.tensors.push_back(mt);

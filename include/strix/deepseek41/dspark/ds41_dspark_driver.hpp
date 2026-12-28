@@ -20,7 +20,9 @@
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_context.hpp"
 #include "strix/spec/chain_window.hpp"
+#include "strix/spec/marginal_miss_cutter.hpp"
 #include "strix/spec/expert_window.hpp"
+#include "strix/spec/hybrid_proposer.hpp"
 #include <string_view>
 
 #include <algorithm>
@@ -48,6 +50,7 @@ public:
     // Appends committed rows (main_hidden [rows][main_width]) at the next positions.
     virtual void append(std::span<const float> main_hidden, std::uint32_t rows) = 0;
     virtual Draft draft(std::uint32_t token) = 0;
+    virtual Draft draft_prefix(std::uint32_t token, std::uint32_t) { return draft(token); }
     // Context tokens (prompt, committed tokens) for a restricted draft vocabulary; ignored by default.
     virtual void add_context(std::span<const std::uint32_t> ids) { (void)ids; }
     // Chained windows (STRIX_DS41_DSPARK_CHAIN2): enable_chain(context) returns whether this drafter can draft a second
@@ -68,6 +71,7 @@ public:
     explicit HostDrafter(const Weights& weights, Vocab vocabulary = {}) : weights_(weights), vocabulary_(std::move(vocabulary)) {}
     void append(std::span<const float> main_hidden, std::uint32_t rows) override;
     Draft draft(std::uint32_t token) override;
+    Draft draft_prefix(std::uint32_t token, std::uint32_t rows) override;
     void add_context(std::span<const std::uint32_t> ids) override;
     bool enable_chain(ChainContext context) override;
     Draft draft_next_block(std::uint32_t token, ChainContext context) override;
@@ -122,6 +126,7 @@ private:
 class WindowController {
 public:
     static constexpr std::uint32_t bins = 8, max_rows = block_size + 1U, explore_every = 16;
+    static constexpr std::size_t context_bins = 5;
     static_assert(bins == 8 && block_size == 5 && max_rows + 1U == 7);
     using Costs = ControllerSnapshot::Costs;
     using Snapshot = ControllerSnapshot;
@@ -130,14 +135,37 @@ public:
         s.validate();
         costs_ = s.costs; seen_ = s.seen; hits_ = s.hits;
         decisions_ = s.decisions; sweep_ = s.sweep; explore_ = s.explore;
+        context_bins_ = {};
+        context_ = 0;
     }
     void set_expert_window(spec::ExpertWindow price) { expert_ = price; }
-    void set_costs(const Costs& costs) { costs_ = costs; }
+    void set_costs(const Costs& costs) {
+        costs_ = costs;
+        context_bins_ = {};
+    }
     [[nodiscard]] const Costs& costs() const noexcept { return costs_; }
+    // Context-aware verify cost bins (matching strix::spec::context_bin: < 2K, 2K-8K, 8K-32K, 32K-128K, >= 128K).
+    // Default context is 0 (bin 0, backed by costs_), preserving existing behavior when callers do not supply context.
+    [[nodiscard]] static std::size_t context_bin(std::uint64_t positions);
+    void set_context(std::uint64_t positions) noexcept { context_ = positions; }
+    [[nodiscard]] std::uint64_t context() const noexcept { return context_; }
+    void observe_verify(unsigned rows, double seconds, bool captured = false,
+                        std::uint64_t context = ~std::uint64_t{0});
+    [[nodiscard]] spec::HybridArbiter::Prices hybrid_prices(const Draft& draft, unsigned depth) const;
+    void observe_native_io(std::span<const double> hits, std::uint64_t bytes, std::uint64_t promoted,
+                           std::uint64_t wait_ns);
+    void set_native_io(std::span<const double> hit_rates, double nvme_gbps);
+    [[nodiscard]] unsigned incremental_limit(const spec::IncrementalStop&, unsigned limit) const;
     [[nodiscard]] bool draft_next();
-    [[nodiscard]] std::uint32_t choose(const Draft& d);
+    [[nodiscard]] std::uint32_t choose(const Draft& d, unsigned limit = block_size);
     void observe(const Draft& d, std::uint32_t verified, std::uint32_t accepted);
+    // Keep an admitted neural prefix only if it pays for the launch against a single target step.
+    [[nodiscard]] std::uint32_t hybrid_depth(const Draft& draft, std::uint32_t limit) const;
+    [[nodiscard]] std::uint32_t safe_drafts(const Draft& draft, std::uint32_t drafts,
+                                            double verify_seconds, double wait_per_row) const;
     [[nodiscard]] double verify_cost(std::uint32_t rows) const;
+    [[nodiscard]] double verify_cost(std::uint32_t rows, std::uint64_t context) const;
+    [[nodiscard]] std::uint32_t verify_samples(std::uint32_t rows, std::uint64_t context) const;
     [[nodiscard]] double probability(std::uint32_t depth, float confidence) const;
     [[nodiscard]] double pooled(std::uint32_t depth) const;
     [[nodiscard]] double window_rate(std::uint32_t drafts, const std::array<double, block_size>& p) const;
@@ -156,9 +184,16 @@ public:
     void set_explore_every(std::uint32_t n) noexcept { explore_every_ = n; }
 
 private:
+    struct VerifyBin {
+        std::array<float, max_rows + 1U> verify{};
+        std::array<std::uint32_t, max_rows + 1U> samples{};
+    };
     [[nodiscard]] double fitted_verify_cost(std::uint32_t rows) const;
+    [[nodiscard]] double fitted_verify_cost(std::uint32_t rows, std::uint64_t context) const;
     spec::ExpertWindow expert_;
     Costs costs_;
+    std::array<VerifyBin, context_bins - 1U> context_bins_{};  // bins 1..context_bins-1; bin 0 lives in costs_
+    std::uint64_t context_ = 0;
     std::array<std::array<std::uint32_t, bins>, block_size> seen_{}, hits_{};
     std::uint64_t decisions_ = 0;
     std::uint32_t sweep_ = 0;
@@ -251,6 +286,8 @@ struct WindowPolicy {
     std::array<float, block_size + 1U> cost{1.0F, 1.15F, 1.3F, 1.45F, 1.6F, 1.75F};
     std::shared_ptr<SurvivalController> survival;       // STRIX_DS41_DSPARK_WINDOW=survival[:c0,..,c5]
     std::shared_ptr<WindowController> controller;       // STRIX_DS41_DSPARK_WINDOW=controller
+    spec::IncrementalStop incremental_stop{};
+    bool hybrid_proposer = false;
     [[nodiscard]] std::uint32_t choose(const Draft& d) const;
     void observe(const Draft& d, std::uint32_t verified, std::uint32_t accepted) const;
 };

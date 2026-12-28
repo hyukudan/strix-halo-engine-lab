@@ -231,7 +231,7 @@ void surface_and_validation() {
     need(get("/health")==R"({"status":"ok"})","frozen health bytes");
     need(sv::parse_json(get("/v1/models")).find("data")->as_array()[0].find("context_length")->as_int()==16384,"model context");
     const auto caps=sv::parse_json(get("/v1/capabilities"));
-    need(!caps.find("logprobs")->as_bool() && !caps.find("json_schema")->as_bool() && caps.find("thinking_budget")->as_bool() && caps.find("penalties")->as_bool(),"capabilities match supported policies");
+    need(!caps.find("logprobs")->as_bool() && !caps.find("json_schema")->as_bool() && !caps.find("thinking_budget")->as_bool() && !caps.find("penalties")->as_bool(),"capabilities match supported policies");
     need(!sv::observe_armed(),"metadata routes do not arm");
     need(!sv::parse_json(get("/api/status","notdetail=true")).find("armed")->as_bool(),"only exact detail query arms");
     need(sv::parse_json(get("/api/status")).find("capacity")->find("slots_total")->as_int()==1,"legacy slot capacity without new generation headers");

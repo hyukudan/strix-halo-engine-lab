@@ -339,7 +339,7 @@ struct Draft {
 [[nodiscard]] Draft draft(const Weights& w, const State& state, std::uint32_t token, bool keep_logits, const Vocab& vocabulary = {});
 // The head of a draft from the last stage's streams and pre mix (exposed for the device fixture).
 void draft_head(const Weights& w, std::span<const float> streams, std::span<const float> pre_mix, Draft& out, bool keep_logits,
-                const Vocab& vocabulary = {});
+                const Vocab& vocabulary = {}, std::uint32_t rows = block_size);
 // Markov bias of one vocabulary row: lane l sums elements 8l..8l+7 in ascending order from 0 (one
 // 16-byte load per lane), then the butterfly.
 [[nodiscard]] float markov_dot(const std::uint16_t* head_row, const float* e) noexcept;
@@ -368,7 +368,8 @@ struct BlockTail {
 // positions ring next .. first - 1; capture (optional) receives this block's own per-stage entries. With first = ring
 // next, no tail and no capture this is draft(), bit for bit.
 [[nodiscard]] Draft draft_block(const Weights& w, const State& state, std::uint32_t token, std::uint64_t first, const BlockTail* tail,
-                                BlockTail* capture, bool keep_logits, const Vocab& vocabulary = {});
+                                BlockTail* capture, bool keep_logits, const Vocab& vocabulary = {},
+                                std::uint32_t head_rows = block_size);
 // A chained window's drafts and confidences: block 1, then block 2 (when drafted).
 struct ChainDraft {
     std::array<std::uint32_t, chain_drafts + 1U> tokens{};  // tokens[0] = t, then d_1 .. d_10

@@ -10,6 +10,7 @@
 #include "strix/serve/prefix_mark_options.hpp"
 
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -24,8 +25,9 @@ struct Settings {
     std::uint32_t block = 256;
     std::uint64_t stride = 16384;
     // Root mark: also checkpoint at the last block boundary inside the request's system + tools prefix
-    // (GenerationJob::stable_prefix), so other conversations with that prefix resume there. Off until measured.
-    bool root = false;
+    // (GenerationJob::stable_prefix), so other conversations with that prefix resume there.
+    // Opt-in via STRIX_CUDA_QWEN_CACHE_ROOT=1 (or --prefix-cache-root on); default off until measured.
+    bool root = default_root_enabled();
     std::optional<std::uint64_t> max_intermediate = {};
     std::uint64_t host_bytes = default_host_budget(), vram_bytes = 0;
     // Reply end (--reply-cache): when a reply finishes, keep the whole lane (rows [0, prompt + reply - 1) + fixed state)
@@ -110,12 +112,12 @@ public:
     struct Plan {
         std::vector<std::uint64_t> stops, selected;
         bool bounded = false;
-        std::uint64_t root = 0, end = 0;
+        std::uint64_t root = 0, ephemeral = 0, end = 0;
 
         bool publishes(std::uint64_t p) const {
             return std::binary_search(selected.begin(), selected.end(), p);
         }
-        bool intermediate(std::uint64_t p) const { return bounded && p != root && p != end; }
+        bool intermediate(std::uint64_t p) const { return bounded && p != root && p != ephemeral && p != end; }
     };
 
     Cache(const qwen_prefill::Config& config, const Settings& settings)
@@ -170,16 +172,19 @@ public:
         if (!enabled()) return p;
         const auto n = job.prompt.size();
         const auto root = settings_.root ? job.stable_prefix : 0U;
-        p.stops = capture_points(n, settings_.block, restored, settings_.stride, root);
+        const auto ephemeral = settings_.root ? job.ephemeral_prefix : 0U;
+        p.stops = capture_points(n, settings_.block, restored, settings_.stride, root, {}, {}, 0U, true, ephemeral);
         // The full grid still ends prefill chunks; publication preserves the
         // chunk schedule and the family's numerical identity.
         if (settings_.max_intermediate) {
             p.bounded = true;
             p.root = session::root_mark(root, n, settings_.block, 2);
+            p.ephemeral = session::root_mark(ephemeral, n, settings_.block, 2);
             if (!p.stops.empty()) p.end = p.stops.back();
             p.selected = capture_points(n, settings_.block, restored, settings_.stride, root,
                                          settings_.max_intermediate, job.message_starts,
-                                         *settings_.max_intermediate ? serve::prefix_replay_tail() : 0U, mtp_);
+                                         *settings_.max_intermediate ? serve::prefix_replay_tail() : 0U, mtp_,
+                                         ephemeral);
         } else p.selected = p.stops;
         return p;
     }

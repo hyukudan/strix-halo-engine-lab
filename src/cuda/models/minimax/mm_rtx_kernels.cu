@@ -9,6 +9,7 @@
 #include "cuda/core/router_logit_projection.cuh"
 #include "cuda/core/route_select.cuh"
 #include "cuda/core/select_score.cuh"
+#include "strix/env_flags.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -157,7 +158,7 @@ void prepare_msa_score_tiles() {
 }
 
 void prepare_msa_attention() {
-    const char* value = std::getenv("MM_RTX_ATTN_DIAG");
+    const char* value = ::strix::envcfg::lookup_unrecorded("MM_RTX_ATTN_DIAG");
     const long diag = value ? std::strtol(value, nullptr, 10) : 0;
     if (diag == 1 || diag == 2)
         throw std::invalid_argument("MMATTN refused MiniMax RTX MM_RTX_ATTN_DIAG");
@@ -178,7 +179,7 @@ void msa_attend(const attn::SelectedBlockSequence* seqs_d, select::StridedScoreA
                 float* o, cudaStream_t s, bool legacy) {
     const unsigned rows = score_args.row_count;
     if (!rows) return;
-    static const bool prof = std::getenv("MM_RTX_PROFILE") != nullptr;
+    static const bool prof = ::strix::envcfg::lookup_unrecorded("MM_RTX_PROFILE") != nullptr;
     SubLap sl(prof);
     using select::ScoreForm;
     check(legacy ? select::enqueue_scores<ScoreForm::block_max>(score_args, kMsaScore, s)

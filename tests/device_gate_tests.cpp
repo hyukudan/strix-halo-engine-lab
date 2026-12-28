@@ -250,17 +250,27 @@ void gate() {
     rejects([&] { (void)resolve(&d, {main_card}, want(Vendor::nvidia, {}, -1, "draft")); }, "role draft", "role not declared");
     require(resolve(&d, {main_card}, want(Vendor::nvidia, {}, -1, "replica")).device.id == "main", "declared role");
     rejects([&] { (void)resolve(&d, {}, want(Vendor::nvidia)); }, "no nvidia device is visible", "nothing visible");
-    rejects([&] { (void)resolve(nullptr, {main_card}, want(Vendor::nvidia)); }, "no device declaration", "nvidia without a declaration");
+    bound = resolve(nullptr, {main_card}, want(Vendor::nvidia));
+    require(bound.source == "implicit" && bound.device.attach.kind == "pcie" && bound.visible.uuid == main_card.uuid,
+            "single discrete nvidia without a declaration is implicitly admitted");
+    rejects([&] { (void)resolve(nullptr, {main_card, spare_card}, want(Vendor::nvidia)); }, "no device declaration",
+            "two nvidia devices without a declaration");
+    rejects([&] { (void)resolve(nullptr, {main_card}, want(Vendor::nvidia, {}, 1)); }, "no device declaration",
+            "single discrete nvidia respects explicit ordinal");
+    rejects([&] { (void)resolve(nullptr, {main_card}, want(Vendor::nvidia, "main")); }, "no device declaration",
+            "single discrete nvidia respects explicit id selection");
     rejects([&] { (void)resolve(&d, {amd(0, "c5:00.0", true)}, want(Vendor::nvidia)); }, "no nvidia device is visible", "other vendor only");
 
-    // AMD: a lone integrated device keeps working without a file; anything else needs the declaration.
+    // AMD: a lone integrated or discrete device keeps working without a file; multi-GPU still needs the declaration.
     const auto igpu = amd(0, "c5:00.0", true);
     const auto dgpu = amd(1, "03:00.0", false, "gfx1100");
     bound = resolve(nullptr, {igpu}, want(Vendor::amd));
     require(bound.source == "implicit" && bound.device.attach.kind == "integrated" && bound.visible.pci == "0000:c5:00.0", "implicit integrated");
     require(receipt_line(bound).find("declared=implicit") != std::string::npos, "implicit receipt");
     rejects([&] { (void)resolve(nullptr, {igpu, dgpu}, want(Vendor::amd)); }, "no device declaration", "two HIP devices without a file");
-    rejects([&] { (void)resolve(nullptr, {dgpu}, want(Vendor::amd)); }, "no device declaration", "discrete HIP device without a file");
+    bound = resolve(nullptr, {dgpu}, want(Vendor::amd));
+    require(bound.source == "implicit" && bound.device.attach.kind == "pcie" && bound.visible.pci == "0000:03:00.0",
+            "single discrete HIP device without a file is implicitly admitted");
     const auto node = parse_declaration("schema = \"strix-devices-v1\"\n[devices.igpu]\nvendor = \"amd\"\narch = \"gfx1151\"\npci = \"0000:c5:00.0\"\n"
                                         "attach = { kind = \"integrated\" }\nroles = [\"pair\", \"decode\", \"prefill\"]\n");
     require(resolve(&node, {dgpu, igpu}, want(Vendor::amd)).device.id == "igpu", "PCI selection with an undeclared second device");
@@ -325,7 +335,9 @@ void hip_profiles_and_admission() {
 
     auto discrete = amd(0, "03:00.0", false, "gfx1100");
     discrete.wave_size = 32;
-    rejects([&] { (void)resolve(nullptr, {discrete}, Request{}); }, "no device declaration", "discrete default stays fail closed");
+    const auto default_discrete = resolve(nullptr, {discrete}, Request{});
+    require(default_discrete.source == "implicit" && default_discrete.device.attach.kind == "pcie",
+            "single discrete default is implicitly admitted");
     mode.ordinal = 1;
     rejects([&] { (void)resolve(nullptr, {discrete}, mode); }, "no device declaration", "generic opt-in respects explicit ordinal");
     mode.ordinal = -1;

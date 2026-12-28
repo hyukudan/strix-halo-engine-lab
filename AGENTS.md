@@ -95,6 +95,62 @@ reason why the specification and shared components cannot express the model's re
 4. The pull request carries the table `stage | shared component | model-specific code` and lists
    every new file under the model directory with the reason it cannot be shared.
 
+### Shared-core reuse checklist (CUDA + HIP)
+
+- **Screened LM Head (BF16, bit-exact greedy):** reuse `src/core/screened_head.hpp`,
+  `src/cuda/core/head_screened.cuh`, and `src/core/hip_screened_head.hpp` instead of
+  full-vocab argmax scans (4-bit/2-bit planes cut `output.weight` traffic by ~72-84% with
+  exact Cauchy-Schwarz bounds and full fallback; preserve FP32 identity when
+  `unemb_logits_in_fp32 = true`).
+- **Microscaled / MXFP4 MoE (zero disk repack):** parameterize
+  `src/cuda/core/moe_mxfp4.cu` (`planar {codes, scales}` vs GGUF `b17_interleaved`
+  17-byte blocks) alongside `src/core/mxfp4_rows_operand.hpp` and
+  `src/core/weight_decode.hpp` on HIP; parameterize activation epilogues
+  (`swiglu_clamped` vs `squared_relu_clamped`).
+- **Recurrent / GDN / GDP:** parameterize `include/strix/gdn_chunk.hpp`,
+  `src/cuda/core/recur_chunk.cu`, and `recur_decode.cu` by `(R, K, V, T)` and layout
+  descriptors (`conv_order`, `reflection_major`) so `R=3` GDP shares the chunked WY
+  prefill and warp-per-`v` decode kernels with `R=1` GDN.
+- **Graph replay & MTP speculation:** reuse `include/strix/exec/graph_runner.hpp`
+  (`StepGraphRunner`), `draft_graph.hpp`, and `src/cuda/core/spec_accept.cu` (plus HIP
+  equivalents) instead of ad-hoc per-model `DecodeGraph` / `mtp_graphs` wrappers.
+- **Cross-node transport & overlap:** reuse shared `int8_g256` / `i4b64` wire codecs,
+  `set_next_direct_hint`, and dedicated comm-stream overlap.
+- **Declarative TOML config:** prefer optional opt-in tables (`[params.moe.layout]`,
+  `[params.gdp.layout]`, `[params.head.screened]`, `[params.mtp.graph]`).
+
+## Adding or optimizing a hardware target
+
+Follow [`skills/hardware-optimization/SKILL.md`](skills/hardware-optimization/SKILL.md)
+(with [`common-core-map.md`](skills/hardware-optimization/references/common-core-map.md) and
+the four parameterized phase prompts in
+[`agent-prompts.md`](skills/hardware-optimization/references/agent-prompts.md)) whenever
+bringing up or tuning **any** GPU architecture (AMD RDNA 3/3.5/4, AMD CDNA 3/4, NVIDIA
+Ada/Hopper/Blackwell, Intel Arc Xe2, Apple Silicon, or Vulkan).
+
+1. **Inspect declarations first:** check existing target traits, guards, build lists, and
+   instruction capabilities (`include/strix/hip/arch.hpp`, `include/strix/hip_arch_caps.hpp`,
+   `include/strix/lowprec/capability.hpp`, `include/strix/exec/catalog.hpp`,
+   `cmake/StrixHipArchs.cmake`, and the CUDA/Intel/Metal/Vulkan equivalents listed in
+   `common-core-map.md`). Never invent a parallel macro system.
+2. **Extend shared cores, preserve incumbents:** keep tile/window planning, cost models,
+   and numerical contracts in shared code; guard arch-specific builtins (e.g. wave32 RDNA
+   WMMA vs wave64 CDNA MFMA) so existing qualified targets emit identical code and
+   unsupported routes fail closed before launch with clear refusal reasons.
+3. **Calibrate locally, keep switches governed:** never transplant tuning tables across
+   memory classes (UMA vs HBM3E vs GDDR7). Gate every env switch through
+   `include/strix/env_flags.hpp` (`strix::envcfg::*`), keep defaults unchanged until
+   qualified, and separate compile success from native execution and perf receipts.
+4. **One worktree, one slice, mandatory gates:** run
+   `python3 -I -B tools/ci/check_layering.py`,
+   `python3 -B tools/env_switch_census.py --check --root .`, relevant `ctest` targets,
+   and `git diff --check` before merging. For a worked dual-GPU example, see
+   [`mi350p-gfx950-roadmap.md`](skills/hardware-optimization/references/examples/mi350p-gfx950-roadmap.md).
+- **CUDA + HIP parity:** every new model adapter must compile cleanly with both `nvcc`
+  (`sm_120a`) and `hipcc` (`gfx1151`), wire real BLAS (`cublasGemmEx` /
+  `hipblasGemmEx`) and real CUDA/HIP Graphs (no silent eager fallbacks), and verify
+  bit-exact greedy parity against the single-token reference path.
+
 # Performance tiers, quality gate and the route to main
 
 ## Tiers (one mechanism: the shared `strix::profile` resolver, word `--profile exact|fast|turbo`)
@@ -220,13 +276,9 @@ changes the implementation, retain the recorded serving default until the same-b
 check establishes bitwise EXACT identity and confirms the winning regime. Record resolved
 route, capacity and policy. [Cohort serving defaults and readiness](docs/engine/scheduling/multi-request-cohort.md#shared-serving-decoder).
 
-| Engine | Recommended command / contract | Inspect | Baseline |
-|---|---|---|---|
-| Qwen | `strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256`; [auto route](docs/getting-started/engine-reference.md#command-line); exact MTP decode is on when the [drafter bundle](docs/engine/speculative/mtp-native-cli.md#default-mtp-drafter-bundle) is beside the model (`--no-mtp` / `STRIX_MTP=0` = plain decode, same tokens) | `--print-effective-config` | `--baseline` / `STRIX_BASELINE=1` |
-| DeepSeek pair | `strix-deepseek41-serve MODEL.gguf --rank R --transport usb4auto`, one rank per node; [production defaults](docs/models/deepseek-v4.1/production-defaults.md) | `--print-effective-config` | `STRIX_DS41_BASELINE=1` |
-| DeepSeek RTX | Use the [standalone command and required receipt/state/reference assets](docs/models/deepseek-v4.1/rtx-standalone.md#run-and-persistent-worker) | `--print-config` | `--baseline` / `STRIX_DS41_RTX_BASELINE=1` |
-| MiniMax | `strix-minimax-rank MODEL_DIR R usb4-auto OUTPUT_DIR`, one rank per node; [resolver](src/minimax/engine/mm_defaults.cpp) | `--print-effective-config` | `STRIX_MM_BASELINE=1` |
-| GLM | `strix-glm5-rank MODEL_DIR --world 2 --rank R --transport usb4-auto --prompt PROMPT.u32 --decode 64`, one rank per node; [resolver](src/glm/load/glm_rank_defaults.hpp) | `--print-effective-config` | `--baseline` / `STRIX_GLM_BASELINE=1` |
+See [README.md](README.md) and each engine's model doc under `docs/models/` for canonical
+launch commands, production defaults, and baseline/off switches (inspect at runtime with
+`--print-effective-config`, `--print-config`, or `bash scripts/bench/bench.sh list`).
 
 Qwen startup prints one `strix-build-info` and one `strix-startup-event` JSON line on stderr (read-only
 [preflight and build identity](docs/operations/startup-preflight.md); not in `--print-effective-config`
@@ -250,22 +302,7 @@ restores R1. Exactness references must match that identity.
 
 Qwen HTTP serving: omitted `--http-batch` = as many slots as memory admits (startup line `http slots N (...)`, built on demand), `N` caps, `0` = one request at a time. In-block decode service, short-first, nested admission and boundary cancellation are on (`STRIX_BATCH_SERVICE_MS`, `STRIX_BATCH_SHORT_FIRST_ROWS`, `STRIX_BATCH_NEST_ROWS`, `STRIX_BATCH_CANCEL_POINTS`; `0` = off). Gates: `tests/batch_service_gpu_gate.py`, `tests/http_slots_gpu_gate.py` ([serving](docs/engine/serving/serving.md#scheduling-qualification)).
 
-Qwen certified prefix caching is ON by default only for single tiled-MTP HTTP (`--http-batch 0`
-or auto capacity resolving to the single runner), T=2048, default numerical profile/schedule/tails
-and model assets, context up to 16384. Gated outputs, raw logits and canonical state digests are
-bitwise identical to cache-off in the same binary/configuration. After native residency,
-`B = min(4 GiB, A/16, A - reserve)`, aligned down to 4 KiB; A is conservative available memory
-and reserve protects headroom, remaining OFF commitments, metadata and staging. Never reduce
-context, slots or lazy growth for caching. Startup `qwen cache policy`, `--print-effective-config`,
-`/v1/capabilities` report requested/effective/source/reason/phase, including declines/OFF;
-`/v1/cache/stats` includes policy only while storage is active. Inspection
-is pending without device work. Other automatic configurations decline by name and preserve
-cache-off execution. Batch routes, sessions, serial CLI, YaRN and other profiles remain
-unqualified for automatic reuse; preserve their explicit-only contracts and scheduler defaults.
-OFF controls: `--prefix-cache off`, `--prefix-batch-cert off`, `--session-cache off`.
-Explicit `--prefix-cache-host-bytes` keeps its existing behavior. Widening qualification requires
-complete token/logit/state equality, unchanged capacity, interleaved cold-cost/noise checks and
-useful warm reuse; a startup smoke does not establish these gates.
+Qwen certified prefix caching defaults ON only for single tiled-MTP HTTP (`--http-batch 0` or auto capacity resolving to single runner, `T=2048`, context `<= 16384`, exact bitwise parity to cache-off); other routes decline by name. OFF controls: `--prefix-cache off`, `--prefix-batch-cert off`, `--session-cache off`. See [serving](docs/engine/serving/serving.md#scheduling-qualification).
 
 Use each engine's built-in exactness gates and compare complete token IDs and logits/state digests.
 Qwen: profile-pair qualification and operator byte checks; DeepSeek pair: both-rank prefill/greedy/verify/batch
@@ -327,78 +364,19 @@ identities for each numerical policy.
 
 ## Bit-changing Qwen prefill options
 
-The single registry and active-set identity live in
-[include/strix/prefill_identity.hpp](include/strix/prefill_identity.hpp).
-Every governed prefill option is on by default once READY, must have an individual
-off switch (`--prefill-disable NAME`, config `prefill_disable`, `STRIX_PREFILL_<NAME>=0`),
-and must honor the master (`--prefill-exact-fp16`, config `prefill_exact_fp16 = true`,
-`STRIX_PREFILL_EXACT_FP16=1`). Keep unfinished options out of `kPrefillOptionsReady`.
-Receipts, effective config and HTTP capabilities must report the active name, 16-hex
-identity hash and option list. Re-qualify every changed active set: compiler, native
-execution, model fidelity and complete-workload gates must pass before READY.
-These controls are server-level only; changing a shared prefill plan or prefix-state
-cache identity requires a server restart. See the
-[option catalog](docs/optimizations.md#bit-changing-prefill-options).
+The single registry lives in [include/strix/prefill_identity.hpp](include/strix/prefill_identity.hpp).
+Every governed option is on by default once READY, has an individual off switch
+(`--prefill-disable NAME`, `prefill_disable`, `STRIX_PREFILL_<NAME>=0`), and honors the
+master (`--prefill-exact-fp16`, `prefill_exact_fp16 = true`, `STRIX_PREFILL_EXACT_FP16=1`).
+Keep unfinished options out of `kPrefillOptionsReady` and re-qualify every changed active
+set before READY. Controls are server-level only (restart required).
 
-Qwen `hc_output_wmma` is ON under `--profile fast` and `--profile turbo`; `--profile exact`, the bit-exact reference, resolves it off together with the FP16 WMMA prefill; a run with no `--profile` resolves the FAST preset (the model's `presets.default`, as `strix run` does), so the default keeps it on. `hc_output_wmma` passed a pre-declared confirmation held-out set; its NLL endpoint is measured against a rounding-equivalent control whose per-case movement is capped at +-0.02 nats/token (a bounded control allowance, not an unbiased estimate of the uncapped difference); the absolute NLL change vs the exact reference also passed (-0.37 % NLL/token, upper bound +0.38 %). The off switch restores the exact output path.
-Controls are server-level only: `STRIX_PREFILL_HC_OUTPUT_WMMA=0`,
-`--prefill-disable hc_output_wmma`, or config `prefill_disable = ["hc_output_wmma"]`;
-master `STRIX_PREFILL_EXACT_FP16=1`, `--prefill-exact-fp16`, or config
-`prefill_exact_fp16 = true`. Restart the server; request-level controls return HTTP 400.
-Fast HC with this option is excluded from MTP and nested admission pending qualification;
-ordinary MTP/HTTP profiles retain their existing arithmetic. OFF restoration compares logits
-and seven state payloads to public main; compiled, lineage and cache identity bytes may differ.
-
-## Exact Qwen bundle controls and candidate indexer
-
-Exact defaults are ON: early static admission (`STRIX_QPF2K_EARLY_SETUP=0`,
-`--no-early-setup`, config `qpf2k_early_setup = false`); eager HIP code loading
-(`STRIX_EAGER_CODE_LOAD=0`, `--no-eager-code-load`, config `eager_code_load = false`);
-automatic T16384 from 32,768 prompt tokens (`STRIX_QPF2K_T16K=0`); exact indexer
-batching (`STRIX_QPF2K_INDEX_BATCH=0`). These are outside the bit-changing registry.
-Eager loading never overrides a user-set `HIP_ENABLE_DEFERRED_LOADING`. Setup and
-code loading move work into startup, without establishing reduced process wall time.
-T16384 must fall back to T8192 when its full UMA/GTT reservation does not fit.
-
-`index_proj_wmma` is implemented but outside `kPrefillOptionsReady`: default OFF,
-opt in with `STRIX_PREFILL_INDEX_PROJ_WMMA=1`. It uses tag `idxproj16` and the standard
-individual/master OFF controls. This explicit draft exception stays OFF until compiler,
-native execution, model fidelity and complete-workload gates pass. Existing
-`hc_output_wmma` behavior and the FAST prefill hashes remain unchanged.
-See the [native bundle gates](docs/engine/prefill/hc-output-wmma-qualification.md#bundle-native-gates).
-
-HC low-band layout defaults to mode 3 through decoder qpf2k defaults;
-`STRIX_QPF2K_HC_LOWBAND=0` restores the old layout. It is live only with `hc_output_wmma` OFF (the exact-FP16 output route),
-not with the default output WMMA identity. Only the qpf2k projection
-form 4 to FP32 output v3 band 16 uses it. HC output WMMA, check mode, normalized16,
-inverse and other routes retain their old layout. Arithmetic and numerical identities
-are unchanged; restart for this cached control. Native local CI passed 132/132 cases
-without stray stores, including eight T8224 cases with 512-row pool rounding, and
-32K last-row logits matched mode 0 bitwise with `hc_output_wmma` OFF. Exact,
-bitwise-checked; no timing claim because low-band is inactive on the default route.
-See [local CI](docs/engine/prefill/hc-output-wmma-qualification.md#bundle-local-ci-evidence).
-
-Exact [compact QSA output images](docs/engine/prefill/compact-stage-images.md)
-default ON for eligible full-T score-ring owners;
-`STRIX_QPF2K_COMPACT_IMAGES=0` restores FP32 containers after restart.
-Calculated memory saving is 96 MiB per T8192 owner. Native local CI passed the
-host/HIP fixtures and 32K last-row bitwise logit comparison. Interleaved 32K A/B
-was neutral within noise. Already rounded BF16 bits widen identically. Numerical,
-rotary, kernel-plan and saved-state/cache numerical identities are unchanged.
-The physical execution identity must change because it hashes the smaller arena
-sizes, offsets and strides; it is not a numerical identity. Effective config
-reports the requested policy; compiled organization reports admitted savings.
-
-PLE staged-gather acceptance now tracks successful independent row-0 consumption
-and accepts the complete ordered deferred tail only after comparing every staged
-row ID, including row 0. This bug fix is unconditional, with no switch; copy
-semantics, staging guards, worker-error fallback, slot events and identities stay
-unchanged. Native local CI passed all 11 device/host fixtures, including the PLE
-launcher and staged-gather tests. Baseline and `STRIX_QPF2K_DEFAULTS=0` each turn
-every controlled exact organization item off. At 32K, last-row logits match bitwise between
-default and each OFF arm (early setup, eager loading, T16384, index batching, compact
-images). See the linked qualification record for the interleaved comparisons.
-At 131,072 and 262,143 real-text tokens the default admits automatic T16384, and with
-`STRIX_QPF2K_T16K=0` it admits T8192 as before, with no fallback. Open, nonblocking gates
-are the seven state payloads, T16384 at 262K and pressure fallback, and staged versus
-unstaged PLE gathered bytes; see [local CI](docs/engine/prefill/hc-output-wmma-qualification.md#bundle-local-ci-evidence).
+- `hc_output_wmma` is ON under `fast`/`turbo` (excluded from `exact`); `index_proj_wmma`
+  (`idxproj16`) stays opt-in (`STRIX_PREFILL_INDEX_PROJ_WMMA=1`).
+- Exact Qwen defaults (outside the bit-changing registry): early setup
+  (`STRIX_QPF2K_EARLY_SETUP=0`), eager code load (`STRIX_EAGER_CODE_LOAD=0`), automatic
+  T16384 from 32,768 tokens (`STRIX_QPF2K_T16K=0`), indexer batching
+  (`STRIX_QPF2K_INDEX_BATCH=0`), HC low-band mode 3 (`STRIX_QPF2K_HC_LOWBAND=0`), and
+  compact QSA images (`STRIX_QPF2K_COMPACT_IMAGES=0`). Master off: `STRIX_QPF2K_DEFAULTS=0`.
+- Full CI evidence and qualification history: [hc-output-wmma-qualification.md](docs/engine/prefill/hc-output-wmma-qualification.md#bundle-native-gates)
+  and [compact-stage-images.md](docs/engine/prefill/compact-stage-images.md).

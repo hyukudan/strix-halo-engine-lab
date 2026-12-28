@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/env_flags.hpp"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -142,23 +143,15 @@ constexpr CohortPadLayout cohort_pad_layout(std::size_t pad_rows, std::uint64_t 
 }
 namespace detail {
 // One process-wide setting, read once by the callers' statics (nullptr when unset).
-inline const char* cohort_setting(const char* name, char (&buffer)[8]) {
-#if defined(_MSC_VER)
-    std::size_t required = 0;
-    if (getenv_s(&required, buffer, sizeof(buffer), name) != 0 || required == 0) return nullptr;
-    return buffer;
-#else
-    static_cast<void>(buffer);
-    return std::getenv(name);
-#endif
+inline const char* cohort_setting(const char* name) noexcept {
+    return ::strix::envcfg::lookup_unrecorded(name);
 }
 }  // namespace detail
 // Served MTP cohort policy: <=8 rows -> default path, 9-15 -> wide R16 MoE,
 // exactly 16 -> wide with project G=4. STRIX_COHORT_AUTO=0 restores the old defaults; explicit knobs win.
 inline bool cohort_auto() {
     static const bool enabled = [] {
-        char buffer[8]{};
-        const char* value = detail::cohort_setting("STRIX_COHORT_AUTO", buffer);
+        const char* value = detail::cohort_setting("STRIX_COHORT_AUTO");
         if (!value) return true;
         return !(value[0] == '0' && value[1] == '\0');
     }();
@@ -166,8 +159,7 @@ inline bool cohort_auto() {
 }
 inline std::uint32_t cohort_step_rows() {
     static const std::uint32_t rows = [] {
-        char buffer[8]{};
-        const char* value = detail::cohort_setting("STRIX_COHORT_STEP_ROWS", buffer);
+        const char* value = detail::cohort_setting("STRIX_COHORT_STEP_ROWS");
         if (!value) return cohort_auto() ? kCohortWidthLimits.front().step_rows : 8U;
         return std::string_view(value) == "16" ? 16U : 8U;
     }();
@@ -176,8 +168,7 @@ inline std::uint32_t cohort_step_rows() {
 // STRIX_COHORT_STEP_ROWS given explicitly (the planners then keep cohort_step_rows() as set).
 inline bool cohort_step_rows_explicit() {
     static const bool set = [] {
-        char buffer[8]{};
-        return detail::cohort_setting("STRIX_COHORT_STEP_ROWS", buffer) != nullptr;
+        return detail::cohort_setting("STRIX_COHORT_STEP_ROWS") != nullptr;
     }();
     return set;
 }
@@ -197,8 +188,7 @@ inline std::uint32_t cohort_plan_step_rows(bool wide_rows_complete, std::uint32_
 // max(this, 2 * lanes) verify rows (the batch runner's joint cycle and the serve cohort route).
 inline std::uint32_t cohort_joint_rows() {
     static const std::uint32_t rows = [] {
-        char buffer[8]{};
-        const char* value = detail::cohort_setting("STRIX_COHORT_ROWS", buffer);
+        const char* value = detail::cohort_setting("STRIX_COHORT_ROWS");
         return value && std::atoi(value) == 16 ? 16U : kCohortWidthLimits.front().joint_rows;
     }();
     return rows;
@@ -209,8 +199,7 @@ inline std::uint32_t cohort_joint_rows() {
 // (16 | 32) overrides it (32 = the joint cycle's budget, the former table). The joint cycle keeps cohort_joint_rows().
 inline std::uint32_t cohort_priced_rows() {
     static const std::uint32_t rows = [] {
-        char buffer[8]{};
-        if (detail::cohort_setting("STRIX_COHORT_ROWS", buffer)) return cohort_joint_rows();
+        if (detail::cohort_setting("STRIX_COHORT_ROWS")) return cohort_joint_rows();
         return cohort_step_rows();
     }();
     return rows;
@@ -220,8 +209,7 @@ inline std::uint32_t cohort_priced_rows() {
 // per lane at 5..8 lanes); the class price then picks one step (16 rows) or the joint rows per round from the lanes'
 // acceptance and the measured round walls. STRIX_COHORT_ROWS set keeps its value either way.
 inline std::uint32_t cohort_priced_rows(bool class_priced_rounds) {
-    char buffer[8]{};
-    if (class_priced_rounds && !detail::cohort_setting("STRIX_COHORT_ROWS", buffer)) return cohort_joint_rows();
+    if (class_priced_rounds && !detail::cohort_setting("STRIX_COHORT_ROWS")) return cohort_joint_rows();
     return cohort_priced_rows();
 }
 // The priced cycle's row budget at `lanes` lanes, at least two rows per lane: every pricer of the decoder's draft rows
@@ -237,8 +225,7 @@ inline std::uint32_t cohort_round_budget(std::uint32_t lanes, bool class_priced_
 // A budget group of at most 8 rows runs the default small plan (STRIX_COHORT_SMALL_DEFAULT=1|0, default cohort_auto()).
 inline bool cohort_small_default() {
     static const bool enabled = [] {
-        char buffer[8]{};
-        const char* value = detail::cohort_setting("STRIX_COHORT_SMALL_DEFAULT", buffer);
+        const char* value = detail::cohort_setting("STRIX_COHORT_SMALL_DEFAULT");
         if (!value) return cohort_auto();
         return std::string_view(value) == "1";
     }();

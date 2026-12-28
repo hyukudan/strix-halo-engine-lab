@@ -10,6 +10,7 @@
 
 #include "strix/bp_codec.hpp"
 #include "strix/qwen_prefill_trace.hpp"
+#include "strix/recurrent_state_type.hpp"
 
 #include <cstdint>
 #include <span>
@@ -48,6 +49,7 @@ struct Options {
     unsigned connections = 1;     // chunk POSTs in flight, one keep-alive connection each
     std::uint64_t chunk_bytes = std::uint64_t{32} << 20;  // target plain body size of one chunks POST
     qwen_prefill_trace::Trace* trace = nullptr; // must outlive sender
+    RecurrentStateType recurrent_state = RecurrentStateType::f32;  // resolved producer GDN recurrent state
 };
 
 struct Timing {
@@ -60,7 +62,8 @@ struct Timing {
 
 // Element width of a component for the byte-plane transform: 4 for the FP32 recurrent matrices and the host words,
 // 2 for the BF16 rest (KV, index, conv histories, MTP rows). Only the ratio depends on it.
-[[nodiscard]] std::uint32_t element_width(const std::string& component);
+[[nodiscard]] std::uint32_t element_width(const std::string& component,
+    RecurrentStateType state_type = RecurrentStateType::f32);
 // The wire body of one chunk: the plain multi-segment body (encoded == false), or its bp-v1 frame (each segment header
 // a width-1 region, each piece's data a region of widths[i]).
 [[nodiscard]] std::vector<std::uint8_t> build_chunk_body(std::span<const Piece> pieces, std::span<const std::uint32_t> widths,

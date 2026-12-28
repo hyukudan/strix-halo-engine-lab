@@ -502,6 +502,7 @@ private:
             if (auto st = linear<true>(*dense_.w3, x, sc.dense_u, n, s); st != hipSuccess) return st;
             if (auto st = situ(sc.dense_g, sc.dense_u, std::size_t{n} * half, join.begin(std::size_t{n} * half), s); st != hipSuccess)
                 return st;
+            join.expect_next(std::size_t{n} * outs);
             join.join_into(n, half, tp_->act, s);
             if (auto st = linear<true>(*dense_.w2, tp_->act, join.begin(std::size_t{n} * outs), n, s); st != hipSuccess) return st;
             join.join_into(n, outs, out, s);
@@ -571,13 +572,26 @@ private:
             return moe_core::slot_owner::join(sc.ids, wire + rank * count, wire + (1U - rank) * count, tp_->eo,
                                               slots, kLatent, tp_->first, tp_->end, s);
         };
-        if (join.uses_bf16()) {
+        if (join.uses_int8_g256()) {
+            join.expect_next(std::size_t{n} * outs);
+            const auto* wire = join.swap_int8_g256(s);
+            const auto w_words = pair::int8_g256_wire::wire_words(count);
+            const auto groups = pair::int8_g256_wire::groups(count);
+            if (auto st = moe_core::slot_owner::join_int8_g256(sc.ids, wire + rank * w_words, wire + (1U - rank) * w_words,
+                                                               groups, tp_->eo, slots, kLatent, tp_->first, tp_->end, s);
+                st != hipSuccess) return st;
+            const xport::int8_g256_wire::PlaceArgs place{wire, w_words, groups, shared_offset, shared_half, shared_half, n,
+                                                         tp_->act, 2U * shared_half};
+            if (auto st = xport::int8_g256_wire::enqueue_place(place, s); st != hipSuccess) return st;
+        } else if (join.uses_bf16()) {
+            join.expect_next(std::size_t{n} * outs);
             const auto* wire = join.swap_bf16(s);
             if (auto st = join_slots(wire); st != hipSuccess) return st;
             const xport::bf16_wire::PlaceArgs place{wire, count, shared_offset, shared_half, shared_half, n,
                                                    tp_->act, 2U * shared_half};
             if (auto st = xport::bf16_wire::enqueue_place(place, s); st != hipSuccess) return st;
         } else {
+            join.expect_next(std::size_t{n} * outs);
             const float* wire = join.swap(s);
             if (auto st = join_slots(wire); st != hipSuccess) return st;
             const std::size_t pitch = std::size_t{shared_half} * sizeof(float);

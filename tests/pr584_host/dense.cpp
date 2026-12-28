@@ -166,7 +166,7 @@ int main(int argc, char** argv) {
         require(enqueue_fast_dense(v, nullptr), "first unfused call rejected");
         v.k_offset += v.width; v.codes += v.width; v.deltas += v.width / 32U; v.accumulate = true;
         require(enqueue_fast_dense(v, nullptr) && out == 1.0F, "unfused arithmetic differs");
-        q::calls.clear(); v.width = 64; v.k_parts = 2;
+        q::calls.clear(); v.width = 32; v.k_parts = 2;
         require(!enqueue_fast_dense(v, nullptr) && q::calls.empty(), "unsupported part partially launched");
         v.width = 128; v.k_parts = 1; v.accumulate = false; v.rows = 1;
         require(q8_0_a8_fast_core_supported(v), "shared core must admit short tails");

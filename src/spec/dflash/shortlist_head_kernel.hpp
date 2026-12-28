@@ -26,7 +26,7 @@
 
 #include "dflash_rows.hpp"
 #include "shortlist_top_epilogue.hpp"
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 #include "core/bf16_lm_head_ordered_hip.hpp"
 #endif
 #include "strix/spec/dflash/shortlist_head.hpp"
@@ -146,13 +146,13 @@ struct GatherTailRows {
     }
 };
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 // k in [1, row_ops::kMaxTopK]. Output layout [rows][top.segments][k]; a caller with segments > 1 runs top.merge
 // over `rows` elements afterwards.
-inline hipError_t launch_fused_top(unsigned k, unsigned rows, const FusedTop& top, hipStream_t stream) {
-    if (!top.score.image.geometry.valid() || top.score.image.hidden == 0U) return hipErrorInvalidValue;
+inline device::native::Status launch_fused_top(unsigned k, unsigned rows, const FusedTop& top, device::native::Stream stream) {
+    if (!top.score.image.geometry.valid() || top.score.image.hidden == 0U) return device::native::invalid_value;
     const auto size = top.score.image.geometry.candidates();
-    if (top.score.begin > size || top.score.candidates() > size - top.score.begin) return hipErrorInvalidValue;
+    if (top.score.begin > size || top.score.candidates() > size - top.score.begin) return device::native::invalid_value;
     return launch_top_epilogue(k, rows, top, stream);
 }
 
@@ -175,20 +175,19 @@ struct PlaneScore : ScalarReferenceScore {
 // The caller owns the ordinary head plane, also large enough for an indexed
 // pass. Only live candidates are materialized. Keep the existing top-k and
 // segment merge, including padding, failures and the total order on ties.
-inline hipError_t launch_ordered_top(unsigned k, unsigned rows, const FusedTop& top, float* logits, hipStream_t stream) {
+inline device::native::Status launch_ordered_top(unsigned k, unsigned rows, const FusedTop& top, float* logits, device::native::Stream stream) {
     const auto& score = top.score;
     const auto width = score.image.hidden;
     if (k != 16U || width % 8U || !rows) return launch_fused_top(k, rows, top, stream);
     const auto size = score.image.geometry.candidates();
     if (!score.image.geometry.valid() || !top.segments || score.begin > size || score.candidates() > size - score.begin)
-        return hipErrorInvalidValue;
+        return device::native::invalid_value;
     const auto result = core::head::ordered_bf16_rows(CandidateWeights{score.image, score.begin},
         score.candidates(), width, score.hidden, rows, logits, stream);
-    if (result != hipSuccess) return result;
+    if (result != device::native::success) return result;
     const TopEpilogue<PlaneScore> plane{{score, logits}, top.segments, top.out_values, top.out_ids, top.failure};
-    hipLaunchKernelGGL((top_epilogue_kernel<16U, PlaneScore>), dim3(rows, top.segments), dim3(kEpilogueThreads),
-                       0, stream, plane);
-    return hipGetLastError();
+    top_epilogue_kernel<16U, PlaneScore><<<dim3(rows, top.segments), kEpilogueThreads, 0, stream>>>(plane);
+    return device::native::take_last_error();
 }
 #endif
 

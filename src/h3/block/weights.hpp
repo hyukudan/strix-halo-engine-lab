@@ -50,10 +50,11 @@ struct QLinear {
     gemm::PackedW4A8 packed;
 };
 
-// Only this operand has an admitted permutation and fused epilogue.
+// Both int8_convrot and packed w4a8 have an admitted row permutation and fused SwiGLU epilogue.
 // The decision belongs to the uploaded block, independent of modality.
 inline bool fuse_fc1(const QLinear& fc1, bool requested) {
-    return requested && fc1.operand == gemm::Operand::int8_convrot && fc1.bf16.empty();
+    return requested && fc1.bf16.empty() &&
+           (fc1.operand == gemm::Operand::int8_convrot || fc1.operand == gemm::Operand::w4a8);
 }
 
 // bf16 linear (refiner, condition_proj): w[n][k] bf16 bits, optional bias bf16 bits.

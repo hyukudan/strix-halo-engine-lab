@@ -27,6 +27,7 @@ std::uint64_t build_identity(
     const PromptLookupDraftConfig& config,
     std::span<const std::uint32_t> initial_history) noexcept {
     std::uint64_t hash = fnv_offset;
+    if (config.indexed) hash_u64(hash, 0x68796272696401ULL); // hybrid v1
     hash_u64(hash, config.ngram_size);
     hash_u64(hash, config.history_capacity_tokens);
     hash_u64(hash, initial_history.size());
@@ -60,6 +61,11 @@ PromptLookupDraftBackend::PromptLookupDraftBackend(
         build_identity(
             config_,
             history_);
+    if (config.indexed) {
+        if (config.ngram_size != 4 || config.history_capacity_tokens != spec::HybridArbiter::capacity)
+            throw std::invalid_argument("indexed prompt lookup requires the hybrid configuration");
+        index_.emplace().commit(history_);
+    }
     if (proposal_identity_ == 0) {
         throw std::logic_error(
             "prompt lookup proposal identity must be non-zero");
@@ -94,6 +100,14 @@ PromptLookupDraftBackend::propose_candidates(
     validate_state(
         proposal_state,
         DraftProposalStatePhase::proposal_active);
+
+    if (index_) {
+        // Lookup-only owner: no neural provider, so misses take the short rescue.
+        (void)index_->begin(max_candidate_depth);
+        const auto copy = index_->finish({});
+        proposed_.assign(copy.begin(), copy.end());
+        return proposed_;
+    }
 
     if (max_candidate_depth == 0 ||
         history_.size() <=
@@ -166,6 +180,12 @@ void PromptLookupDraftBackend::reconcile_after_target(
         proposal_state,
         DraftProposalStatePhase::reconciliation_required);
 
+    if (index_) {
+        const auto matched = std::mismatch(proposed_.begin(), proposed_.end(), emitted_tokens.begin(), emitted_tokens.end()).first;
+        index_->observe(static_cast<unsigned>(matched - proposed_.begin()));
+        index_->commit(emitted_tokens);
+        return;
+    }
     if (emitted_tokens.size() >
         std::numeric_limits<std::size_t>::max() -
             history_.size()) {

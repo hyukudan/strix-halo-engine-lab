@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/cohort_step_plan.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/execution_runtime.hpp"
 #include "strix/levers.hpp"
@@ -49,21 +50,22 @@ inline constexpr bool kKnownWindowExactBatchDefault = true;
 [[nodiscard]] inline bool known_window_exact_wide_rows(bool lossy_registration) {
     return known_window_exact_batch_enabled() && !lossy_registration;
 }
-// The QSA cohort step of `total` rows in the exact Q8 wide form (no dense A8): one tile of 9..32 rows padded to the
-// 16 / 32-row projections. Every row keeps its R1 bits in that form and the pad rows read row 0's input and write
-// only a pad sink, so an irregular round (4 + 4 + 2 + 2 = 12 rows) gives each row the bits of its own window.
+// The QSA cohort step of `total` rows in the exact Q8 wide form (no dense A8): up to kQsaMergedVerifyRows (128) rows,
+// with input/output projections run in <= 32-row exact Q8 tiles (padded to 4 / 8 / 16 / 32 rows) and part 2 merged
+// across the whole cohort via the device descriptor ring. Every row keeps its R1 bits in that form and the pad rows
+// read row 0's input and write only a pad sink, so an irregular round (4 + 4 + 2 + 2 = 12 rows, or 17 x 2 = 34 rows)
+// gives each row the bits of its own window.
 // exact_wide: the exact batch (and, for the planner, no lossy weight copy: known_window_exact_wide_rows).
 // Steps of at most 8 rows run through the 1..8-row forms of their owner; dense F16 / trellis have no exact wide form.
 [[nodiscard]] inline bool known_window_qsa_irregular_enabled() {
     static const bool enabled = envcfg::flag("STRIX_COHORT_QSA_IRREGULAR", false);
     return enabled;
 }
-// The irregular exact QSA tile alone: a wide QSA cohort step whose total is 9..32 rows but not 16 / 32 (mixed 2 / 4 /
-// 8-row windows, a lane clipped by its budget or leaving) runs as one tile padded to the 16 / 32-row projections and
-// the merged verify part 2, instead of once per owner-width chunk (one more pass over the QSA projection weights per
-// chunk, and the per-session part 2 for a chunk of two sessions). Identity: strix-hip-known-window-tests
-// --qsa-cohort-exact, irregular shapes {4,2,2,2} {4,4,2,2} {8,8,4,2,2} at unequal placements, bit-exact against each
-// session's own window. Default ON in every tier; STRIX_COHORT_QSA_IRREGULAR_TILE=0 restores the chunk route.
+// The irregular exact QSA tile alone: a wide QSA cohort step whose total is 9..128 rows and not a multiple of 16
+// (mixed 2 / 4 / 8-row windows, a lane clipped by its budget or leaving, or C17..C64 irregular counts) runs through
+// the padded 4 / 8 / 16 / 32-row projections and one merged verify part 2, instead of once per owner-width chunk.
+// Identity: strix-hip-known-window-tests --qsa-cohort-exact, bit-exact against each session's own window.
+// Default ON in every tier; STRIX_COHORT_QSA_IRREGULAR_TILE=0 restores the chunk route for non-multiples of 16.
 // STRIX_COHORT_QSA_IRREGULAR (planner step width, MoE combine lone tail) keeps its own schedule and implies the tile.
 [[nodiscard]] inline bool known_window_qsa_irregular_tile_enabled() {
     static const bool enabled = envcfg::flag("STRIX_COHORT_QSA_IRREGULAR_TILE", true) || known_window_qsa_irregular_enabled();
@@ -74,7 +76,7 @@ inline constexpr bool kKnownWindowExactBatchDefault = true;
 // and arithmetic each session's own verify window runs (window-v2 score, the verify value/gate shape), instead of
 // the merged prelude followed by every stage once per session. It needs the merged prelude (batch_prelude: merged
 // part 2 selected for the regime, no pooled/selection witness, no compact QSA inputs, qsa2/qsaseg not switched
-// off), the merged argument tables (at most 32 rows, 16 sessions) and no FAST split-K verify form (it has no
+// off), the device descriptor ring tables (at most 128 rows, 64 sessions) and no FAST split-K verify form (it has no
 // merged form). STRIX_COHORT_QSA2_VERIFY=0 (or STRIX_COHORT_AB_OFF=qsa2v) restores the per-session stages.
 struct QsaMergedVerifyInputs {
     bool batch_prelude = false;
@@ -83,7 +85,8 @@ struct QsaMergedVerifyInputs {
     std::size_t rows = 0;
     std::size_t sessions = 0;
 };
-inline constexpr std::size_t kQsaMergedVerifyRows = 32U, kQsaMergedVerifySessions = 16U;
+inline constexpr std::size_t kQsaMergedVerifyRows = kCohortOperatorMaxRows;
+inline constexpr std::size_t kQsaMergedVerifySessions = kCohortOperatorMaxSessions;
 [[nodiscard]] constexpr bool known_window_qsa_merged_verify(const QsaMergedVerifyInputs& in) noexcept {
     return in.batch_prelude && in.enabled && !in.split_k && in.sessions >= 2U && in.sessions <= kQsaMergedVerifySessions &&
         in.rows > 8U && in.rows <= kQsaMergedVerifyRows;
@@ -94,8 +97,8 @@ inline constexpr std::size_t kQsaMergedVerifyRows = 32U, kQsaMergedVerifySession
 }
 [[nodiscard]] constexpr bool known_window_qsa_exact_wide(bool exact_wide, bool dense_f16, bool dense_trellis,
                                                          std::size_t total, bool irregular) noexcept {
-    return exact_wide && !dense_f16 && !dense_trellis &&
-        (total == 16U || total == 32U || (irregular && total > 8U && total < 32U));
+    return exact_wide && !dense_f16 && !dense_trellis && total > 8U && total <= kQsaMergedVerifyRows &&
+        (total % 16U == 0U || irregular);
 }
 
 // Part 2 route of one QSA cohort tile (enqueue_qsa_cohort_tile), classified once per tile so a served pass can say

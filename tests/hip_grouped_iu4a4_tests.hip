@@ -383,11 +383,11 @@ int bench(unsigned tokens) {
         CHECK(hipEventRecord(ev[0], nullptr));
         ad::enqueue_quantise_rows(dx, hidden, tok.act, nullptr);
         CHECK(hipEventRecord(ev[1], nullptr));
-        ad::enqueue_grouped_gemm(gs, tiles, 256U, ng, tok.act, nullptr, epi);
+        ad::enqueue_grouped_gemm(gs, tiles, l.max_rows, ng, tok.act, nullptr, epi);
         CHECK(hipEventRecord(ev[2], nullptr));
         ad::enqueue_quantise_rows(dh, ffn, hact.act, nullptr);
         CHECK(hipEventRecord(ev[3], nullptr));
-        ad::enqueue_grouped_gemm(ds, tiles, 256U, hidden, hact.act, nullptr);
+        ad::enqueue_grouped_gemm(ds, tiles, l.max_rows, hidden, hact.act, nullptr);
         CHECK(hipEventRecord(ev[4], nullptr));
         CHECK(hipEventSynchronize(ev[4]));
         if (it < 2U) continue;
@@ -708,6 +708,8 @@ int main(int argc, char** argv) {
     fails += fixture(150U, 6U, 4U, 256U, 128U, F::mxfp8, O::contiguous, false, 3U, false);
     fails += fixture(200U, 3U, 2U, 128U, 256U, F::nvfp4, O::contiguous, true, 4U, true);  // device tile count cuts the last tile
     fails += fixture(700U, 3U, 2U, 256U, 128U, F::nvfp4, O::contiguous, true, 5U, false, 256U);  // 256-row tiles: row slices
+    fails += fixture(16U, 8U, 4U, 256U, 128U, F::nvfp4, O::contiguous, false, 6U, false, 16U);   // R<=16 small-M grouped WMMA
+    fails += fixture(12U, 5U, 3U, 384U, 128U, F::mxfp8, O::interleaved_halves, true, 7U, true, 16U);  // R<=16 skew + cut
     fails += faults();
     fails += pass_cases();
     std::printf("%s\n", fails ? "FAIL" : "ALL PASS");

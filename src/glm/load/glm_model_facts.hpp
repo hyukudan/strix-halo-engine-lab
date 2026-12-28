@@ -30,8 +30,9 @@ struct MtpTensorRole {
     std::vector<std::uint64_t> shape;
     bool trellis = false;  // Last dimension is 16*b, integer b in [1,8].
 };
-inline std::vector<MtpTensorRole> mtp_tensor_roles() {
-    const std::string p = "model.language_model.layers.45.";
+inline constexpr unsigned kDefaultMtpLayerId = 45;
+inline std::vector<MtpTensorRole> mtp_tensor_roles(unsigned mtp_layer_id = kDefaultMtpLayerId) {
+    const std::string p = "model.language_model.layers." + std::to_string(mtp_layer_id) + ".";
     std::vector<MtpTensorRole> roles;
     auto fixed = [&](const std::string& n, const char* dtype, std::vector<std::uint64_t> shape) {
         roles.push_back({p + n, dtype, std::move(shape), false});
@@ -68,13 +69,14 @@ inline std::vector<MtpTensorRole> mtp_tensor_roles() {
     }
     return roles;
 }
-inline std::vector<std::string> mtp_tensor_names() {
+inline std::vector<std::string> mtp_tensor_names(unsigned mtp_layer_id = kDefaultMtpLayerId) {
     std::vector<std::string> names;
-    for (const auto& role : mtp_tensor_roles()) names.push_back(role.name);
+    for (const auto& role : mtp_tensor_roles(mtp_layer_id)) names.push_back(role.name);
     return names;
 }
-inline ModelFacts probe_model_mtp(const std::filesystem::path& dir) {
+inline ModelFacts probe_model_mtp(const std::filesystem::path& dir, unsigned mtp_layer_id = kDefaultMtpLayerId) {
     ModelFacts facts;
+    const std::string mtp_prefix = "model.language_model.layers." + std::to_string(mtp_layer_id) + ".";
     try {
         facts.mtp_present = std::filesystem::is_regular_file(dir / "mtp.safetensors");
         // Match PackReader: unique weight_map shards, then every unindexed safetensors shard.
@@ -117,7 +119,7 @@ inline ModelFacts probe_model_mtp(const std::filesystem::path& dir) {
             bool has_next_layer = false;
             for (const auto& [name, metadata] : json.obj()) {
                 if (name == "__metadata__") continue;
-                has_next_layer |= name.starts_with("model.language_model.layers.45.");
+                has_next_layer |= name.starts_with(mtp_prefix);
                 if (!tensors.emplace(name, Metadata{metadata, size - 8 - length, path, 8 + length}).second)
                     throw std::runtime_error("tensor defined twice: " + name);
             }
@@ -138,7 +140,7 @@ inline ModelFacts probe_model_mtp(const std::filesystem::path& dir) {
             return static_cast<std::uint64_t>(n);
         };
         std::vector<ModelFacts::Span> spans;
-        for (const auto& role : mtp_tensor_roles()) {
+        for (const auto& role : mtp_tensor_roles(mtp_layer_id)) {
             const auto& name = role.name;
             if (!tensors.count(name)) { facts.reason = "incomplete head: missing " + name; return facts; }
             try {
@@ -173,7 +175,7 @@ inline ModelFacts probe_model_mtp(const std::filesystem::path& dir) {
             }
         }
         facts.mtp_complete = true;
-        facts.reason = "complete layer-45 inventory";
+        facts.reason = "complete layer-" + std::to_string(mtp_layer_id) + " inventory";
         facts.mtp_files = std::move(mtp_files);
         facts.mtp_spans = std::move(spans);
     } catch (const std::exception& e) { facts.reason = std::string("invalid MTP header: ") + e.what(); }

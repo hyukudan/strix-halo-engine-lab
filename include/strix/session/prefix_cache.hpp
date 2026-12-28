@@ -47,6 +47,19 @@ struct PrefixSnapshot {
   std::uint64_t recurrent_frontier = 0;
   std::optional<TurnMetadata> turn;
   std::shared_ptr<const PromptLeaf> leaf = {};
+  // True only when the snapshot's physical state is pure positional KV that
+  // can be safely truncated to a leading prefix < state.tokens.size().
+  // Hybrid/recurrent (GDN/conv/SSM) snapshots must keep this false.
+  bool positional_kv_truncatable = false;
+  // Optional ReplicaRouter block-chain hashes associated with this cached prefix.
+  std::vector<std::uint64_t> route_chains = {};
+  bool route_chains_tracked = false;
+};
+
+struct PrefixHit {
+  std::shared_ptr<const PrefixSnapshot> snapshot;
+  std::uint64_t matched_tokens = 0;
+  bool truncated = false;
 };
 
 // A free physical slot, not an immutable payload. Valid only while its store
@@ -64,7 +77,7 @@ struct ResidentHit {
   std::uint64_t rows = 0;
 };
 
-enum class EvictionPolicy { lru, fifo };
+enum class EvictionPolicy { lru, fifo, fair };
 struct Policy {
   bool enabled = true;
   bool store = true;
@@ -83,7 +96,7 @@ struct Policy {
   // Some physical cache contracts charge only resident state, excluding the
   // host token index. Defaults preserve the existing total-byte accounting.
   bool charge_token_bytes = true;
-  // Explicit default-OFF. Requires finite nonzero max_bytes and LRU. The same
+  // Explicit default-OFF. Requires finite nonzero max_bytes and LRU or fair eviction. The same
   // RAM/entry budget covers ordinary entries and protected completed turns.
   // Legacy sole-oversize and token-charge exemptions cannot bypass this bound.
   bool completed_turns = false;
@@ -135,8 +148,21 @@ public:
   // of `prompt`, including an entry equal to it. Used when a request on that path produced non-finite logits: any
   // of those states may be the poisoned one. Returns the number removed. Leases already taken stay valid.
   std::size_t purge_prefixes(std::span<const std::uint32_t> prompt, const Identity& identity) noexcept;
+  // Removes every entry owned by this cache scope. When `notify` is true, triggers any eviction observer.
+  std::size_t clear(bool notify = true) noexcept;
+  // Registers (or clears when empty) an observer invoked whenever entries in this scope are evicted or removed.
+  void set_eviction_observer(PrefixStateCache::ScopeEvictionObserver observer);
   [[nodiscard]] std::shared_ptr<const PrefixSnapshot> lookup(
       std::span<const std::uint32_t>, const Identity&, const PromptLeafKey* = nullptr) const;
+  // Longest-common-prefix lookup. When allow_positional_truncation is false
+  // (default), matches only complete cached prefixes (same as lookup()). When
+  // true, entries marked `positional_kv_truncatable` may match on a shared
+  // leading prefix shorter than their stored token count; non-truncatable
+  // entries (hybrid/recurrent GDN/conv state) still require an exact prefix
+  // match. Respects policy_.leave_one_token and never truncates leaf entries.
+  [[nodiscard]] PrefixHit find_longest_prefix(
+      std::span<const std::uint32_t> prompt, const Identity& identity,
+      bool allow_positional_truncation = false, const PromptLeafKey* key = nullptr) const;
   [[nodiscard]] std::shared_ptr<const PrefixSnapshot> lookup_turn(
       std::span<const std::uint32_t>, const Identity&, const TurnMetadata&) const;
   // The completed turn of this conversation sharing the longest leading run of tokens with `prompt` (a follow-up
@@ -170,9 +196,21 @@ private:
   std::uint64_t scope_;
 };
 
+class PageLockedHostPool;
+
 // No slab is allocated from a legacy unlimited sentinel. Host payload extents
 // are adopted on demand, with physical credits held through the common ledger.
 std::shared_ptr<PrefixStateCache> make_cache_owner(std::uint64_t budget);
+
+// Opt-in page-locked host allocator for parked session / prefix state buffers.
+// Falls back gracefully to ordinary pageable memory when `pool` is null,
+// disabled, at its lock byte cap, or refused by the OS (strictly lossless).
+PrefixCacheAllocator make_page_locked_allocator(std::shared_ptr<PageLockedHostPool> pool);
+std::shared_ptr<PrefixStateCache> make_cache_owner(std::uint64_t budget,
+    std::shared_ptr<PageLockedHostPool> pin_pool);
+std::shared_ptr<PrefixStateCache> make_cache_owner(std::uint64_t budget,
+    std::shared_ptr<PageLockedHostPool> pin_pool,
+    PrefixCacheRetention retention);
 
 // Named, opaque, immutable checkpoints. Physical codecs, paired
 // agreement and durable manifests stay with the family. This owner supplies

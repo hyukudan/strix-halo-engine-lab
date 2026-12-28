@@ -4,12 +4,14 @@
 // two concurrent clients through the FIFO queue, and cancellation when a client disconnects.
 #include "strix/power/sampler.hpp"
 #include "strix/qwen35/serve_policy.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/constraint_selection.hpp"
 #include "strix/serve/serial_target.hpp"
 #include "strix/serve/request_fields.hpp"
 
+#include "strix/serve/reasoning_effort.hpp"
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -169,7 +171,7 @@ public:
             script = "Reason</think>Checking.<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"weather\">\n"
                      "</｜DSML｜ invoke>\n</｜DSML｜ calls><|im_end|>";
         if (prompt.find("FANOUT") != std::string::npos) {
-            if (prompt.find("Plan the answer") != std::string::npos)
+            if (!job.fork_frontier && prompt.find("Plan the answer") != std::string::npos)
                 script = "Once</think>1. A\n2. B<|im_end|>";
             else if (job.fork_frontier)
                 script = prompt.find("section 1 (") != std::string::npos ? "First<|im_end|>" : "Second<|im_end|>";
@@ -1473,6 +1475,9 @@ void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
         const auto caps = parse_json(call(service, "GET", "/v1/capabilities").body);
         check(at(at(caps, "thinking_loop_guard"), "greedy").as_bool() && at(caps, "thinking_budget").as_bool(),
               "DS41 guard and budget advertised");
+        check(at(at(caps, "thinking_loop_guard"), "policy").as_string() ==
+                  (thinking_guard_policy().span_dry ? "think-loop-guard-v3" : "think-loop-guard-v2"),
+              "DS41 advertises the resolved guard version");
         auto capped = parse_json(R"({"messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":64,"reasoning_effort":"minimal","thinking_budget":3})");
         const auto reply = post("/v1/chat/completions", capped, service);
         check(reply.status == 200 && at(at(parse_json(reply.body), "strix"), "closure_reason").as_string() == "budget" &&
@@ -2108,6 +2113,12 @@ int main(int argc, char** argv) try {
     ApiService thinking_off_api(thinking_config, tokenizer, queue, engine.context_tokens(), false);
     thinking_config.default_thinking = true;
     ApiService thinking_on_api(thinking_config, tokenizer, queue, engine.context_tokens(), false);
+    auto allow_remote_planner_config = config;
+    allow_remote_planner_config.allow_remote_planner = true;
+    ApiService allow_remote_planner_api(allow_remote_planner_config, tokenizer, queue, engine.context_tokens(), false);
+    auto configured_planner_config = config;
+    configured_planner_config.planner_url = "http://192.168.1.50:8080/v1/chat/completions";
+    ApiService configured_planner_api(configured_planner_config, tokenizer, queue, engine.context_tokens(), false);
     HttpServerConfig http_config;
     http_config.port = 0;
     HttpServer server(http_config, [&](const HttpRequest& r, HttpResponseWriter& w) {
@@ -2132,6 +2143,8 @@ int main(int argc, char** argv) try {
         else if (mode == "default-policy") default_policy_api.handle(r, w);
         else if (mode == "fixed-seed") fixed_seed_api.handle(r, w);
         else if (mode == "server-seed") server_seed_api.handle(r, w);
+        else if (mode == "allow-remote-planner") allow_remote_planner_api.handle(r, w);
+        else if (mode == "configured-planner") configured_planner_api.handle(r, w);
         else if (mode == "throw-utf8") throw std::runtime_error("handler failed: caf\xc3\xa9\x01!");
         else if (mode == "throw-bad-utf8") throw std::runtime_error("handler failed: \xff\xc3(\xe2\x82 end");
         else api.handle(r, w);
@@ -2143,13 +2156,28 @@ int main(int argc, char** argv) try {
     const std::string auth = "Authorization: Bearer secret\r\n";
     {
         const auto path_chat = "/v1/chat/completions";
-        const auto body_chat = R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":256,"strix":{"skeleton":"on"}})";
+        const auto body_chat = R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":512,"strix":{"skeleton":"on"}})";
         const auto fanout = http(port, "POST", path_chat, body_chat, auth);
         check(fanout.status == 200 && fanout.body.find("FirstSecond") != std::string::npos &&
               fanout.body.find("skeleton_branches") != std::string::npos &&
               fanout.body.find("effective_wall_tps") != std::string::npos, "ordered skeleton receipt");
+        check(at(at(at(parse_json(fanout.body), "strix"), "skeleton"), "effective").as_string() == "on",
+              "skeleton effective");
+        const auto decision = [&](const char* body) {
+            const auto reply = http(port, "POST", path_chat, body, auth + "X-Test-Config: constraints-greedy\r\n");
+            check(reply.status == 200, "skeleton bypass status");
+            return at(at(parse_json(reply.body), "strix"), "skeleton");
+        };
+        const auto constrained = decision(
+            R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":256,"presence_penalty":1,"strix":{"skeleton":"on"}})");
+        check(at(constrained, "requested").as_string() == "on" && at(constrained, "effective").as_string() == "off" &&
+              at(constrained, "reason").as_string() == "constraint", "skeleton constraint bypass");
+        const auto automatic = decision(
+            R"({"messages":[{"role":"system","content":"list items"},{"role":"user","content":"FANOUT"}],"max_tokens":512,"strix":{"skeleton":"auto"}})");
+        check(at(automatic, "requested").as_string() == "auto" && at(automatic, "effective").as_string() == "off" &&
+              at(automatic, "reason").as_string() == "classifier", "ignore system list instruction");
         const auto events = http(port, "POST", path_chat,
-            R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":256,"stream":true})",
+            R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":512,"stream":true})",
             auth + "X-Strix-Skeleton: on\r\n");
         check(events.status == 200 && events.body.find("skeleton_branches") != std::string::npos &&
               events.body.find("[DONE]") != std::string::npos, "stream skeleton header");
@@ -2157,6 +2185,242 @@ int main(int argc, char** argv) try {
               "conflicting skeleton modes");
         check(http(port, "POST", path_chat, R"({"messages":[{"role":"user","content":"hi"}],"strix":{"skeleton":"bad"}})",
                    auth).status == 400, "invalid skeleton mode");
+        // Remote planner URL validation (P1-5): reject https://, invalid URLs, and non-loopback SSRF with 400.
+        {
+            const auto https_reply = http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":512,"strix":{"skeleton":"on","planner_url":"https://127.0.0.1:8443/v1/chat/completions"}})",
+                auth);
+            check(https_reply.status == 400 && https_reply.body.find("https://") != std::string::npos &&
+                  https_reply.body.find("strix.planner_url") != std::string::npos,
+                  "https:// planner_url rejected with 400");
+            check(http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"hi"}],"strix":{"skeleton":"on","planner_url":"file:///etc/passwd"}})",
+                auth).status == 400, "non-http planner_url rejected with 400");
+            check(http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"hi"}],"strix":{"skeleton":"on","planner_url":"http://127.0.0.1:99999/v1/chat/completions"}})",
+                auth).status == 400, "out-of-range port planner_url rejected with 400");
+            check(http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"hi"}],"strix":{"skeleton":"on","planner_url":"http://169.254.169.254/latest/meta-data"}})",
+                auth).status == 400, "metadata IP planner_url rejected by SSRF guard");
+            check(http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"hi"}],"strix":{"skeleton":"on","planner_url":"http://192.168.1.50:8080/v1/chat/completions"}})",
+                auth).status == 400, "non-loopback planner_url rejected without server opt-in");
+            check(http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://127.0.0.1:8080/v1/chat/completions"}})",
+                auth).status == 200, "loopback http:// planner_url accepted");
+            check(http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://192.168.1.50:8080/v1/chat/completions"}})",
+                auth + "X-Test-Config: allow-remote-planner\r\n").status == 200,
+                "non-loopback planner_url accepted with allow_remote_planner");
+            check(http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"https://192.168.1.50:8443/v1/chat/completions"}})",
+                auth + "X-Test-Config: allow-remote-planner\r\n").status == 400,
+                "https:// planner_url still rejected even with allow_remote_planner");
+            check(http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://192.168.1.50:8080/v1/chat/completions"}})",
+                auth + "X-Test-Config: configured-planner\r\n").status == 200,
+                "matching configured planner_url accepted");
+            check(http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://192.168.1.99:8080/v1/chat/completions"}})",
+                auth + "X-Test-Config: configured-planner\r\n").status == 400,
+                "non-matching remote planner_url rejected even when server has configured planner_url");
+
+            // Env-var opt-in wiring (P1 #2): STRIX_ALLOW_REMOTE_PLANNER + STRIX_PLANNER_URL.
+            struct ScopedEnv {
+                std::string name;
+                bool had = false;
+                std::string prev;
+                static void assign(const char* k, const char* v) {
+#ifdef _WIN32
+                    ::_putenv_s(k, v ? v : "");
+#else
+                    if (v) ::setenv(k, v, 1);
+                    else ::unsetenv(k);
+#endif
+                }
+                ScopedEnv(const char* k, const char* v) : name(k) {
+                    if (const char* cur = strix::envcfg::lookup_unrecorded(k)) {
+                        had = true;
+                        prev = cur;
+                    }
+                    assign(k, v);
+                }
+                ~ScopedEnv() { assign(name.c_str(), had ? prev.c_str() : nullptr); }
+            };
+            struct LocalCapture final : HttpResponseWriter {
+                Reply reply;
+                void send(int status, std::string_view, std::string_view body,
+                          const std::vector<std::pair<std::string, std::string>>& headers) override {
+                    reply.status = status;
+                    reply.body = std::string(body);
+                    for (const auto& [k, v] : headers) reply.headers += k + ": " + v + "\r\n";
+                }
+                bool begin_stream(int status, std::string_view,
+                                  const std::vector<std::pair<std::string, std::string>>&) override {
+                    reply.status = status;
+                    return true;
+                }
+                bool write(std::string_view data) override { reply.body.append(data); return true; }
+                void end_stream() override {}
+                bool client_gone() const override { return false; }
+            };
+            const auto post_local = [&](ApiService& svc, std::string body) {
+                HttpRequest req;
+                req.method = "POST";
+                req.target = req.path = path_chat;
+                req.headers.emplace_back("content-type", "application/json");
+                req.headers.emplace_back("authorization", "Bearer secret");
+                req.body = std::move(body);
+                LocalCapture cap;
+                svc.handle(req, cap);
+                return std::move(cap.reply);
+            };
+            {
+                const ScopedEnv clear_allow("STRIX_ALLOW_REMOTE_PLANNER", nullptr);
+                const ScopedEnv clear_url("STRIX_PLANNER_URL", nullptr);
+                ApiService default_env_api(config, tokenizer, queue, engine.context_tokens(), false);
+                const auto refused = post_local(default_env_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://192.168.1.50:8080/v1/chat/completions"}})");
+                check(refused.status == 400 &&
+                      refused.body.find("STRIX_ALLOW_REMOTE_PLANNER=1") != std::string::npos &&
+                      refused.body.find("STRIX_PLANNER_URL") != std::string::npos &&
+                      refused.body.find("--allow-remote-planner") == std::string::npos &&
+                      refused.body.find("--planner-url") == std::string::npos,
+                      "default env refuses non-loopback planner_url and names env opt-in controls");
+            }
+            {
+                const ScopedEnv allow_off("STRIX_ALLOW_REMOTE_PLANNER", "false");
+                const ScopedEnv clear_url("STRIX_PLANNER_URL", nullptr);
+                ApiService env_off_api(config, tokenizer, queue, engine.context_tokens(), false);
+                check(post_local(env_off_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://192.168.1.50:8080/v1/chat/completions"}})").status == 400,
+                    "STRIX_ALLOW_REMOTE_PLANNER=false refuses non-loopback planner_url");
+            }
+            {
+                const ScopedEnv allow_bad("STRIX_ALLOW_REMOTE_PLANNER", "maybe");
+                bool threw = false;
+                try {
+                    ApiService bad_env_api(config, tokenizer, queue, engine.context_tokens(), false);
+                } catch (const std::invalid_argument& e) {
+                    threw = std::string(e.what()).find("STRIX_ALLOW_REMOTE_PLANNER") != std::string::npos;
+                }
+                check(threw, "invalid STRIX_ALLOW_REMOTE_PLANNER throws std::invalid_argument");
+            }
+            {
+                const ScopedEnv allow_on("STRIX_ALLOW_REMOTE_PLANNER", "1");
+                const ScopedEnv clear_url("STRIX_PLANNER_URL", nullptr);
+                ApiService env_on_api(config, tokenizer, queue, engine.context_tokens(), false);
+                check(post_local(env_on_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://192.168.1.50:8080/v1/chat/completions"}})").status == 200,
+                    "STRIX_ALLOW_REMOTE_PLANNER=1 accepts non-loopback http:// planner_url");
+                check(post_local(env_on_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"https://192.168.1.50:8443/v1/chat/completions"}})").status == 400,
+                    "STRIX_ALLOW_REMOTE_PLANNER=1 still rejects https:// planner_url");
+            }
+            {
+                const ScopedEnv clear_allow("STRIX_ALLOW_REMOTE_PLANNER", nullptr);
+                const ScopedEnv env_url("STRIX_PLANNER_URL", "http://192.168.1.50:8080/v1/chat/completions");
+                ApiService env_url_api(config, tokenizer, queue, engine.context_tokens(), false);
+                check(post_local(env_url_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://192.168.1.50:8080/v1/chat/completions"}})").status == 200,
+                    "STRIX_PLANNER_URL accepts matching non-loopback planner_url");
+                check(post_local(env_url_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://192.168.1.99:8080/v1/chat/completions"}})").status == 400,
+                    "STRIX_PLANNER_URL rejects non-matching non-loopback planner_url");
+            }
+            {
+                // End-to-end remote planner execution via STRIX_PLANNER_URL against a loopback mock planner.
+                std::atomic<int> planner_hits{0};
+                HttpServerConfig planner_http_cfg;
+                planner_http_cfg.port = 0;
+                HttpServer planner_srv(planner_http_cfg, [&](const HttpRequest&, HttpResponseWriter& w) {
+                    planner_hits.fetch_add(1);
+                    w.send(200, "application/json",
+                           R"({"choices":[{"message":{"content":"LIST\n1|1. A\n1|2. B\nEND\n"}}],"usage":{"completion_tokens":8}})");
+                });
+                planner_srv.listen();
+                const std::string mock_planner_url =
+                    "http://127.0.0.1:" + std::to_string(planner_srv.port()) + "/v1/chat/completions";
+                std::thread planner_thread([&] { planner_srv.serve(); });
+                {
+                    const ScopedEnv clear_allow("STRIX_ALLOW_REMOTE_PLANNER", nullptr);
+                    const ScopedEnv env_url("STRIX_PLANNER_URL", mock_planner_url.c_str());
+                    ApiService e2e_planner_api(config, tokenizer, queue, engine.context_tokens(), false);
+                    const auto reply = post_local(e2e_planner_api,
+                        R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":512,"strix":{"skeleton":"on","plan":"v2"}})");
+                    check(reply.status == 200 && planner_hits.load() == 1 &&
+                          reply.body.find("skeleton_branches") != std::string::npos,
+                          "STRIX_PLANNER_URL executes remote planner end-to-end");
+                }
+                planner_srv.stop();
+                planner_thread.join();
+            }
+            {
+                const ScopedEnv clear_allow("STRIX_ALLOW_REMOTE_PLANNER", nullptr);
+                const ScopedEnv bad_url("STRIX_PLANNER_URL", "https://127.0.0.1:8443/v1/chat/completions");
+                bool threw = false;
+                try {
+                    ApiService bad_url_api(config, tokenizer, queue, engine.context_tokens(), false);
+                } catch (const std::invalid_argument& e) {
+                    const std::string msg = e.what();
+                    threw = msg.find("STRIX_PLANNER_URL") != std::string::npos &&
+                            msg.find("https://") != std::string::npos;
+                }
+                check(threw, "invalid https:// STRIX_PLANNER_URL throws std::invalid_argument at startup");
+            }
+            // SoT v2 scale-up plumbing (Carbon Item #5): strix.max_units bounds + STRIX_SOT_MAX_SECTIONS / MAX_SHELL_BYTES.
+            {
+                const ScopedEnv clear_sec("STRIX_SOT_MAX_SECTIONS", nullptr);
+                const ScopedEnv clear_shell("STRIX_SOT_MAX_SHELL_BYTES", nullptr);
+                ApiService scale_api(config, tokenizer, queue, engine.context_tokens(), false);
+                for (const char* bad_body : {
+                         R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","max_units":0}})",
+                         R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","max_units":1}})",
+                         R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","max_units":33}})",
+                         R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","max_units":-2}})",
+                         R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","max_units":"16"}})",
+                         R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","max_units":16.5}})",
+                     }) {
+                    const auto r = post_local(scale_api, bad_body);
+                    check(r.status == 400 && r.body.find("strix.max_units") != std::string::npos,
+                          "invalid strix.max_units must return 400 naming strix.max_units");
+                }
+                check(post_local(scale_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","max_units":null}})").status == 200,
+                    "null strix.max_units accepted");
+                check(post_local(scale_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","max_units":24}})").status == 200,
+                    "strix.max_units=24 accepted");
+                check(post_local(scale_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","max_units":32}})").status == 200,
+                    "strix.max_units=32 accepted");
+            }
+            {
+                const ScopedEnv env_sec("STRIX_SOT_MAX_SECTIONS", "24");
+                const ScopedEnv env_shell("STRIX_SOT_MAX_SHELL_BYTES", "4096");
+                ApiService ok_env_api(config, tokenizer, queue, engine.context_tokens(), false);
+                check(post_local(ok_env_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4})").status == 200,
+                    "valid STRIX_SOT_MAX_SECTIONS + STRIX_SOT_MAX_SHELL_BYTES accepted at startup");
+            }
+            for (const auto& [env_name, bad_val] : std::vector<std::pair<const char*, const char*>>{
+                     {"STRIX_SOT_MAX_SECTIONS", "1"},
+                     {"STRIX_SOT_MAX_SECTIONS", "33"},
+                     {"STRIX_SOT_MAX_SHELL_BYTES", "64"},
+                     {"STRIX_SOT_MAX_SHELL_BYTES", "999999"},
+                 }) {
+                const ScopedEnv clear_sec("STRIX_SOT_MAX_SECTIONS", nullptr);
+                const ScopedEnv clear_shell("STRIX_SOT_MAX_SHELL_BYTES", nullptr);
+                const ScopedEnv bad_env(env_name, bad_val);
+                bool threw = false;
+                try {
+                    ApiService bad_env_api(config, tokenizer, queue, engine.context_tokens(), false);
+                } catch (const std::invalid_argument&) {
+                    threw = true;
+                }
+                check(threw, "out-of-range STRIX_SOT_MAX_SECTIONS / STRIX_SOT_MAX_SHELL_BYTES throws at startup");
+            }
+        }
         // A terminal receipt parse throws inside ApiService after SSE headers. The API must let the server close
         // the connection, rather than swallowing the exception and answering a pipelined request inside the SSE.
         for (const auto* path : {"/v1/completions", "/v1/chat/completions", "/v1/messages"}) {
@@ -2454,7 +2718,11 @@ int main(int argc, char** argv) try {
         auto responses = request("FORCE", 4, 20, 64);
         responses.set("input", Json("FORCE")); responses.set("max_output_tokens", Json(64));
         auto rr = http(port, "POST", "/v1/responses", responses.dump(), mode);
-        check(rr.status == 200 && at(at(parse_json(rr.body), "strix"), "thinking").find("forced_ids"), "Responses executes policy");
+        const auto rr_json = parse_json(rr.body);
+        check(rr.status == 200 && at(at(rr_json, "strix"), "thinking").find("forced_ids"), "Responses executes policy");
+        check(at(at(at(rr_json, "usage"), "output_tokens_details"), "reasoning_tokens").as_int() == 4, "Responses usage output_tokens_details.reasoning_tokens");
+        check(at(rr_json, "max_output_tokens").as_int() == 64, "Responses echoes max_output_tokens");
+        check(at(at(at(composed, "usage"), "completion_tokens_details"), "reasoning_tokens").as_int() > 0, "chat usage completion_tokens_details.reasoning_tokens");
         const auto before = engine.prompts().size();
         for (auto invalid : {request("FORCE", 0, 20, 64), request("FORCE", 5, 64, 64), request("FORCE", 5, 20, 1)})
             check(run(invalid).status == 400, "impossible budget rejected");
@@ -2976,10 +3244,14 @@ int main(int argc, char** argv) try {
         const auto& usage = at(full, "usage");
         check(at(usage, "input_tokens").as_int() + at(usage, "output_tokens").as_int() == at(usage, "total_tokens").as_int() &&
             at(at(usage, "input_tokens_details"), "cached_tokens").as_int() == 0, "responses usage");
+        check(!at(usage, "output_tokens_details").find("reasoning_tokens"), "responses does not fabricate reasoning_tokens=0 when unmeasured");
         check(at(at(full, "strix"), "sampling_requested").as_string() == "sample" && at(at(full, "strix"), "sampling_effective").as_string() == "greedy" &&
             !at(at(full, "strix"), "note").as_string().empty(), "responses downgrade receipt");
-        const auto incomplete = parse_json(http(port, "POST", "/v1/responses", R"({"input":"Hi","max_output_tokens":4})", auth).body);
+        const auto incomplete_resp = http(port, "POST", "/v1/responses", R"({"input":"Hi","max_output_tokens":4,"instructions":"Be brief.","temperature":0.5,"top_p":0.9})", auth);
+        const auto incomplete = parse_json(incomplete_resp.body);
         check(at(incomplete, "status").as_string() == "incomplete" && at(at(incomplete, "incomplete_details"), "reason").as_string() == "max_output_tokens", "responses non-stream incomplete");
+        check(at(incomplete, "instructions").as_string() == "Be brief." && at(incomplete, "max_output_tokens").as_int() == 4 &&
+            at(incomplete, "temperature").as_double() == 0.5 && at(incomplete, "top_p").as_double() == 0.9, "responses echoes request fields");
         const auto status = parse_json(http(port, "GET", "/api/status", "").body);
         check(at(at(status, "requests").as_array()[0], "route").as_string() == "responses", "responses recent request route");
         // Host power telemetry is not part of the open status: with an API key configured it needs the key.
@@ -3210,6 +3482,9 @@ int main(int argc, char** argv) try {
         const std::vector<std::pair<std::string, std::string>> refused = {
             {"prefill_exact_fp16", "true"}, {"prefill_exact_fp16", "false"},
             {"prefill_disable", R"(["gdn_chunked"])"},
+            {"ignore_eos", "true"}, {"min_tokens", "3"}, {"stop_token_ids", R"([42])"},
+            {"guided_json", R"({"type":"object"})"}, {"guided_regex", R"("abc")"},
+            {"guided_choice", R"(["a","b"])"}, {"guided_grammar", R"("root ::= 'a'")"},
             {"presence_penalty", R"(0.5)"}, {"frequency_penalty", R"(-1)"}, {"repetition_penalty", R"(1.1)"},
             {"logit_bias", R"({"5":-100})"}, {"logprobs", R"(true)"}, {"top_logprobs", R"(3)"},
             {"response_format", R"({"type":"json_object"})"}, {"parallel_tool_calls", R"(false)"}, {"tool_choice", R"("required")"},
@@ -3229,8 +3504,10 @@ int main(int argc, char** argv) try {
         check(any.status == 400, "messages forced tool_choice refused");
         for (const char* body : {R"({"input":"Hi","include":["reasoning.encrypted_content"]})", R"({"input":"Hi","truncation":"auto"})", R"({"input":"Hi","max_tool_calls":2})"})
             check(http(port, "POST", "/v1/responses", body, auth).status == 400, std::string("responses refuses ") + body);
+        const auto steer = http(port, "POST", "/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"steering_scale":0.5})", auth);
+        check(steer.status == 400 && at(at(parse_json(steer.body), "error"), "param").as_string() == "steering_scale", "steering_scale refused when unloaded");
         check(engine.prompts().size() == before, "refused requests never reach the engine");
-        const auto neutral = http(port, "POST", "/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"presence_penalty":0,"frequency_penalty":0,"logit_bias":{},"logprobs":false,"top_logprobs":0,"response_format":{"type":"text"},"parallel_tool_calls":true,"tool_choice":"auto"})", auth);
+        const auto neutral = http(port, "POST", "/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"ignore_eos":false,"min_tokens":0,"stop_token_ids":[],"presence_penalty":0,"frequency_penalty":0,"logit_bias":{},"logprobs":false,"top_logprobs":0,"response_format":{"type":"text"},"parallel_tool_calls":true,"tool_choice":"auto"})", auth);
         check(neutral.status == 200, "neutral values pass " + neutral.body);
         const auto neutral_messages = http(port, "POST", "/v1/messages", R"({"max_tokens":8,"messages":[{"role":"user","content":"Hi"}],"tool_choice":{"type":"auto"}})", auth);
         check(neutral_messages.status == 200, "messages auto tool_choice passes " + neutral_messages.body);
@@ -3270,9 +3547,10 @@ int main(int argc, char** argv) try {
         for (const char* body : {
                  R"({"max_tokens":8,"messages":[{"role":"user","content":"Hi"}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true}})",
                  R"({"max_tokens":8,"messages":[{"role":"user","content":"Hi"}],"tools":[{"name":"f","strict":true,"input_schema":{"type":"object"}}]})",
-                 R"({"max_tokens":8,"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"adaptive"}})",
                  R"({"max_tokens":8,"messages":[{"role":"user","content":"Hi"}],"output_config":{"effort":"low"}})"})
             check(http(port, "POST", "/v1/messages", body, auth).status == 400, std::string("messages refuses ") + body);
+        check(http(port, "POST", "/v1/messages", R"({"max_tokens":8,"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"adaptive"}})", auth).status == 200,
+              "messages accepts thinking.type adaptive");
         const auto budget = http(port, "POST", "/v1/messages", R"({"max_tokens":8,"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"enabled","budget_tokens":1024}})", auth);
         check(budget.status == 200 && budget.body.find("budget_tokens not enforced") != std::string::npos, "thinking budget stated as not enforced");
         const auto budget_stream = http(port, "POST", "/v1/messages", R"({"max_tokens":8,"stream":true,"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"enabled","budget_tokens":1024}})",
@@ -3386,6 +3664,21 @@ int main(int argc, char** argv) try {
         const auto content = stream_text(r.body, &reasoning, &finish, &usage, nullptr);
         check(content == "Hello there, friend." && reasoning == "Let me think.", "chat stream deltas [" + content + "] [" + reasoning + "]");
         check(finish == "stop" && usage && r.body.ends_with("data: [DONE]\n\n"), "chat stream finish, usage and [DONE]");
+    }
+    {
+        const auto r = http(port, "POST", "/v1/completions",
+            R"({"prompt":"Hi","stream":true,"stream_options":{"include_usage":true}})", auth);
+        int usage_frames = 0;
+        bool trailing_usage = false;
+        for (const auto& frame : sse_data(r.body)) {
+            if (frame.find("usage")) {
+                ++usage_frames;
+                const auto* choices = frame.find("choices");
+                if (choices && choices->is_array() && choices->size() == 0U)
+                    trailing_usage = true;
+            }
+        }
+        check(r.status == 200 && usage_frames == 1 && trailing_usage && r.body.ends_with("data: [DONE]\n\n"), "completions stream emits usage once in trailing chunk");
     }
     {
         // tool_choice "none" after a history with tool calls (Chat, Responses, Messages; streamed or not): the scripted

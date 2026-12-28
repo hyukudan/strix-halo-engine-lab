@@ -134,9 +134,23 @@ public:
     [[nodiscard]] Codec codec() const noexcept;
 
 private:
+    friend std::vector<std::unique_ptr<Sender>> open_senders(std::span<const Endpoint>, const Hello&, const SenderOptions&);
     struct Impl;
+    explicit Sender(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
 };
+
+// Opens 1..kMaxStreams Sender sessions concurrently (1 = single-lane preserving base_hello; >1 = dual/multi-lane
+// direct rank ingress where lane r carries hello.rank = r, hello.world = endpoints.size()). If any lane fails to
+// connect or handshake, remaining attempts are cancelled and already-opened senders are aborted before rethrowing.
+[[nodiscard]] std::vector<std::unique_ptr<Sender>> open_senders(std::span<const Endpoint> endpoints,
+                                                                const Hello& base_hello,
+                                                                const SenderOptions& options = {});
+
+// Finishes 1..N Sender sessions concurrently so pair collectives never deadlock waiting on peer END frames.
+// On any lane failure, all peer senders are aborted immediately before joining and rethrowing the first error.
+[[nodiscard]] std::vector<Reply> finish_senders(std::span<Sender* const> senders);
+[[nodiscard]] std::vector<Reply> finish_senders(std::vector<std::unique_ptr<Sender>>& senders);
 
 struct ReceiverOptions {
     unsigned decode_threads = 4;

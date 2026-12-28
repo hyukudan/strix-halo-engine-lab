@@ -3,6 +3,7 @@
 #if defined(__HIPCC__)
 #include "core/iu4a4_dense.hpp"
 #include "moe_core/expert_activation.hpp"
+#include "strix/env_flags.hpp"
 #endif
 #include "moe_core/grouped_iu4a4_contract.hpp"
 
@@ -111,6 +112,10 @@ static __global__ __launch_bounds__(1024) void validate_kernel(TileSource gate, 
     __syncthreads();
     if (tid == 0U && s_bad != 0U) atomicOr(verdict, kFaultBounds);
 }
+inline bool verify_graph_invariants() {
+    static const bool on = strix::envcfg::flag("STRIX_VERIFY_GRAPH_INVARIANTS", false);
+    return on;
+}
 }  // namespace detail
 
 // Paired epilogue: the incumbent expert activation (moe::SoftcappedSwiglu, BF16 result) stored as FP32.
@@ -168,9 +173,14 @@ inline hipError_t launch(const Pass& p, hipStream_t s) {
     const TileSource down{p.down, p.gate_up, p.index_base, nullptr, p.tile_count, p.fault,
                           p.images->down_codes, p.images->down_stride, p.images->down, p.intermediate, p.hidden,
                           p.y, p.hidden, p.assignments, p.max_tile_rows};
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, detail::validate_kernel, dim3(1), dim3(1024), 0, s, gate, down, p.failure, p.tiles,
-                         p.assignments, p.rows, p.fault);
-    if (const auto e = hipGetLastError(); e != hipSuccess) return e;
+    // When p.failure aliases p.fault (the production dispatcher) or is null, the planner failure word is already
+    // the verdict word and every CTA checks admit(t) in bind(t); skip the redundant O(tiles^2) invariant check unless
+    // STRIX_VERIFY_GRAPH_INVARIANTS=1. Always run when p.failure != p.fault to propagate planner failures.
+    if ((p.failure && p.failure != p.fault) || detail::verify_graph_invariants()) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, detail::validate_kernel, dim3(1), dim3(1024), 0, s, gate, down, p.failure, p.tiles,
+                             p.assignments, p.rows, p.fault);
+        if (const auto e = hipGetLastError(); e != hipSuccess) return e;
+    }
     dense::enqueue_quantise_rows_gated(p.fault, p.tokens, p.hidden, tokens, s);
     if (const auto e = hipGetLastError(); e != hipSuccess) return e;
     dense::enqueue_grouped_gemm(gate, p.tiles, p.max_tile_rows, gate_width, tokens, s, SwigluOut{p.gate_cap, p.up_cap});

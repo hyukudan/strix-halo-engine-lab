@@ -11,6 +11,7 @@ namespace strix::dist { struct ProducerStage; }
 // Engram injection and RoPE, as documented at each call.
 
 #include "strix/ds41_layer.hpp"
+#include "strix/ds41_attention.hpp"
 #include "strix/ds41_prefill.hpp"
 #include "strix/hip_ds41_prefill.hpp"
 
@@ -324,7 +325,7 @@ bool enqueue_fast_a8(const Q8A8DensePrefillView& view, unsigned groups, const st
 // instead of view.out and returns true; the flash core reads it through query_op with the bits of the FP32 path.
 // Returns false (nothing launched) when the FAST dense form declines: the caller runs the FP32 form.
 // rope: const attn::RopeRow* (strix/ds41_attention.hpp), one per output row.
-bool enqueue_q_b_rope_image(const Q8A8DensePrefillView& view, std::uint16_t* image, const void* rope, void* stream);
+bool enqueue_q_b_rope_image(const Q8A8DensePrefillView& view, std::uint16_t* image, attn::RopeRows rope, void* stream);
 // F16 projection (weight [count rows of width]): out[r * out_stride + o] = f16_row_dot(row first + o, x_r),
 // any number of rows (above 8 a tiled kernel with the same lane classes and butterfly, so the same bits).
 struct F16RowsView {

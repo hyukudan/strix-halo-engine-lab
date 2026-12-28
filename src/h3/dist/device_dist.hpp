@@ -15,6 +15,7 @@
 #include "h3/dist/accel.hpp"
 #include "h3/dist/admission.hpp"
 #include "h3/dist/host_dist.hpp"
+#include "h3/dist/pair_options.hpp"
 #include "h3/dist/schedule.hpp"
 
 namespace strix::dist {
@@ -79,6 +80,7 @@ struct DeviceRunOptions {
     std::uint32_t pair_split_tail_pct = 0;
     bool coherent_kv = false;  // opt in on both ranks, one message, mapped host routes only
     bool prune_sparse_kv = false;  // exchange centroids and request only the peer tiles this rank will read
+    KvFmt kv_fmt = KvFmt::bf16;    // opt-in quantized K/V wire format (default bf16 for exact parity)
 };
 
 // Thrown only by the throw_in_flight test hook.

@@ -34,8 +34,8 @@ void hip_gdn_decode_step_dims(const HipGdnDimsStep& step, void* stream);
 // [row0, row0 + rows) of the step's buffers (qkv / beta / gate / core / z, step.rows = the total) and its own conv history
 // and recurrent state (matrix -> matrix_out, nullptr = in place). Every row runs the window forms of
 // hip_gdn_decode_step_dims on its group's state, rows of a group in order: row r has the bits of its slot's lone window.
-// step.conv_state / matrix / matrix_out are not read. Groups: 1..16, non-empty, consecutive.
-inline constexpr std::uint32_t kHipGdnSlotGroups = 16;
+// step.conv_state / matrix / matrix_out are not read. Groups: 1..64, non-empty, consecutive.
+inline constexpr std::uint32_t kHipGdnSlotGroups = 64;
 struct HipGdnSlotGroup {
     std::uint32_t row0 = 0, rows = 0;
     std::uint16_t* conv_state = nullptr;

@@ -527,8 +527,10 @@ void ArmSelector::account_pass(std::size_t arm, std::size_t emitted, double wall
     const bool losing = base.ms > 0.0 && base.n > 0.0
         ? (warm_sample ? x.tok / x.ms : (pass_ms > 0.0 ? n / pass_ms : 0.0)) < base.tok / base.ms
         : (warm_sample ? x.tok / x.n : n) < cfg_.exit_tokens;
+    const auto handback = handback_arm(pass_context_, pass_rows_);
+    const bool can_handback = arm != base_ && available(handback, pass_context_, pass_rows_);
     const bool exit = !context_forced() && enough && cfg_.exit_after != 0U && x.dry >= cfg_.exit_after &&
-                      (arm == probing_ || (arm != base_ && losing));
+                      (arm == probing_ || (can_handback && losing));
     const auto leave = [&](bool incomplete) {
         x.dry = 0;
         back_off(x, incomplete);
@@ -537,7 +539,7 @@ void ArmSelector::account_pass(std::size_t arm, std::size_t emitted, double wall
     };
     if (exit && arm != probing_) {
         leave(warm_passes <= cfg_.cold_reprobe_every);
-        active_ = handback_arm(pass_context_, pass_rows_);
+        active_ = handback;
         return;
     }
     if (arm != probing_) return;

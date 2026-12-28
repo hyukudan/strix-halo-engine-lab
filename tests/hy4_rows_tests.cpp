@@ -10,15 +10,19 @@
 
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -41,6 +45,156 @@ void check_expert_union_switch() {
     strix::env_arms::set_env(key, "0");
     CHECK(!hb::rows::expert_union_enabled());
     strix::env_arms::set_env(key, saved);
+}
+
+void check_tp_verify_split_head_switch() {
+    const char* key = "STRIX_HY4_TP_VERIFY_SPLIT_HEAD";
+    const char* raw = strix::envcfg::text(key);
+    const auto saved = raw ? std::optional<std::string>(raw) : std::nullopt;
+    strix::env_arms::set_env(key, std::nullopt);
+    CHECK(hb::rows::tp_verify_split_head_enabled());
+    strix::env_arms::set_env(key, "0");
+    CHECK(!hb::rows::tp_verify_split_head_enabled());
+    strix::env_arms::set_env(key, "1");
+    CHECK(hb::rows::tp_verify_split_head_enabled());
+    strix::env_arms::set_env(key, saved);
+}
+
+void check_tp_push2_switches() {
+    // AllReduce85Plan gate: off in EXACT (fast_or_turbo=false), on in FAST/TURBO (fast_or_turbo=true), exact-match override.
+    {
+        const char* key = "STRIX_HY4_TP_ALLREDUCE85";
+        const char* raw = strix::envcfg::text(key);
+        const auto saved = raw ? std::optional<std::string>(raw) : std::nullopt;
+        strix::env_arms::set_env(key, std::nullopt);
+        CHECK(!hb::rows::tp_allreduce85_enabled(false));  // EXACT: bitwise 128-gather untouched
+        CHECK(hb::rows::tp_allreduce85_enabled(true));    // FAST & TURBO: default ON
+        strix::env_arms::set_env(key, "1");
+        CHECK(hb::rows::tp_allreduce85_enabled(false));   // explicit opt-in
+        strix::env_arms::set_env(key, "0");
+        CHECK(!hb::rows::tp_allreduce85_enabled(true));   // clean rollback
+        strix::env_arms::set_env(key, "1extra");
+        CHECK(!hb::rows::tp_allreduce85_enabled(false));  // exact-match rejects garbage
+        CHECK(hb::rows::tp_allreduce85_enabled(true));    // exact-match falls back to default (true) on garbage
+        strix::env_arms::set_env(key, saved);
+    }
+    // INT8_G256 wire gate: STRIX_TP2_WIRE_INT8 > STRIX_TP_INT8_WIRE > turbo default (off in EXACT/FAST).
+    {
+        const char* k1 = "STRIX_TP2_WIRE_INT8";
+        const char* k2 = "STRIX_TP_INT8_WIRE";
+        const char* r1 = strix::envcfg::text(k1);
+        const char* r2 = strix::envcfg::text(k2);
+        const auto s1 = r1 ? std::optional<std::string>(r1) : std::nullopt;
+        const auto s2 = r2 ? std::optional<std::string>(r2) : std::nullopt;
+        strix::env_arms::set_env(k1, std::nullopt);
+        strix::env_arms::set_env(k2, std::nullopt);
+        CHECK(!hb::rows::tp_int8_wire_enabled(false));
+        CHECK(hb::rows::tp_int8_wire_enabled(true));
+        strix::env_arms::set_env(k2, "1");
+        CHECK(hb::rows::tp_int8_wire_enabled(false));
+        strix::env_arms::set_env(k2, "0");
+        CHECK(!hb::rows::tp_int8_wire_enabled(true));
+        // Canonical STRIX_TP2_WIRE_INT8 takes precedence over alias STRIX_TP_INT8_WIRE.
+        strix::env_arms::set_env(k1, "1");
+        CHECK(hb::rows::tp_int8_wire_enabled(false));
+        strix::env_arms::set_env(k1, "0");
+        strix::env_arms::set_env(k2, "1");
+        CHECK(!hb::rows::tp_int8_wire_enabled(true));
+        strix::env_arms::set_env(k1, s1);
+        strix::env_arms::set_env(k2, s2);
+    }
+    // IdEp2Plan opt-in strict_flag gate: default off, "1" enables, "0" disables, invalid value throws.
+    {
+        const char* key = "STRIX_HY4_TP_EP2";
+        const char* raw = strix::envcfg::text(key);
+        const auto saved = raw ? std::optional<std::string>(raw) : std::nullopt;
+        strix::env_arms::set_env(key, std::nullopt);
+        CHECK(!hb::rows::tp_ep2_enabled());
+        strix::env_arms::set_env(key, "1");
+        CHECK(hb::rows::tp_ep2_enabled());
+        strix::env_arms::set_env(key, "0");
+        CHECK(!hb::rows::tp_ep2_enabled());
+        strix::env_arms::set_env(key, "maybe");
+        bool threw = false;
+        try { (void)hb::rows::tp_ep2_enabled(); } catch (const std::invalid_argument&) { threw = true; }
+        CHECK(threw);
+        strix::env_arms::set_env(key, saved);
+    }
+}
+
+void check_verify_fusion_switches() {
+    {
+        const char* key = "STRIX_HY4_VERIFY_ATTN_GROUP";
+        const char* raw = strix::envcfg::text(key);
+        const auto saved = raw ? std::optional<std::string>(raw) : std::nullopt;
+        strix::env_arms::set_env(key, std::nullopt);
+        CHECK(hb::rows::verify_attn_group_enabled());
+        strix::env_arms::set_env(key, "0");
+        CHECK(!hb::rows::verify_attn_group_enabled());
+        strix::env_arms::set_env(key, "1");
+        CHECK(hb::rows::verify_attn_group_enabled());
+        strix::env_arms::set_env(key, saved);
+    }
+    {
+        const char* key = "STRIX_HY4_VERIFY_Q8_GLU";
+        const char* raw = strix::envcfg::text(key);
+        const auto saved = raw ? std::optional<std::string>(raw) : std::nullopt;
+        strix::env_arms::set_env(key, std::nullopt);
+        CHECK(hb::rows::verify_q8_glu_enabled());
+        strix::env_arms::set_env(key, "0");
+        CHECK(!hb::rows::verify_q8_glu_enabled());
+        strix::env_arms::set_env(key, "1");
+        CHECK(hb::rows::verify_q8_glu_enabled());
+        strix::env_arms::set_env(key, saved);
+    }
+}
+
+void check_rows_target_device_logits() {
+    struct ThreeArgForward {
+        struct Cfg { std::uint32_t vocab = 8; } cfg;
+        std::vector<std::uint32_t> greedy;
+        std::vector<float> dev_logits;
+        bool last_host_logits = true;
+        bool last_device_logits = true;
+        const Cfg& config() const { return cfg; }
+        void forward_rows(std::span<const std::uint32_t> toks, bool host_logits, bool device_logits = false) {
+            last_host_logits = host_logits;
+            last_device_logits = device_logits;
+            greedy.assign(toks.size(), 3U);
+            dev_logits.assign(toks.size() * cfg.vocab, 0.0F);
+            for (std::size_t r = 0; r < toks.size(); ++r) dev_logits[r * cfg.vocab + 3U] = 10.0F;
+        }
+        std::span<const std::uint32_t> rows_greedy() const { return greedy; }
+        const float* rows_logits_device() const { return dev_logits.data(); }
+        void read_f32(const float* src, std::size_t n, float* dst) const {
+            if (!last_host_logits && !last_device_logits)
+                throw std::logic_error("read_f32 called without full logits");
+            std::copy_n(src, n, dst);
+        }
+        void commit_rows(std::uint32_t) {}
+    } f;
+    hb::rows::RowsTarget<ThreeArgForward> target(f);
+    std::vector<std::uint32_t> out;
+    const std::array<std::uint32_t, 3> toks{1U, 2U, 3U};
+    // Greedy verify: neither host nor device full logits requested (TP2 split head engages).
+    target.verify(toks, out);
+    CHECK(!f.last_host_logits && !f.last_device_logits);
+    CHECK(out.size() == 3U && out[0] == 3U);
+    // Served score-reading verify: full device logits requested without host D2H copy.
+    target.verify_rows(toks, out, false, true);
+    CHECK(!f.last_host_logits && f.last_device_logits);
+    CHECK(target.logits(0U).size() == 8U);
+    // Explicit host logits request.
+    target.verify_rows(toks, out, true);
+    CHECK(f.last_host_logits && !f.last_device_logits);
+    // Sampled row rule: requests full device logits so logits() / sample_verify_rows read valid scores.
+    strix::TokenSamplingPolicy policy;
+    policy.temperature = 0.7F;
+    policy.seed = 42U;
+    target.set_row_rule(strix::spec::RowRule(policy, 1U));
+    target.verify(toks, out);
+    CHECK(!f.last_host_logits && f.last_device_logits);
+    std::printf("rows target device_logits: greedy=(0,0), served_scores=(0,1), host=(1,0), sampled=(0,1) PASS\n");
 }
 
 void check_rings(const strix::hy4::Config& c, const char* name) {
@@ -347,7 +501,23 @@ void check_spec_mtp() {
     CHECK(!skipped && probe.steps == 0U && probe.rewinds == 0U);
     CHECK(strix::spec::probe_verify_step(probe, anchor).has_value());
     CHECK(probe.steps == 2U && probe.rewinds == 2U && probe.token == anchor);
-    hb::rows::seed_spec_options(oo, skipped.value_or(0.0), 2, 0, 0, seeds);
+    strix::spec::BlockConfig pricing;
+    hb::rows::seed_spec_options(oo, seeds.front(), 2);
+    hb::rows::tune_drafter(pricing, oo);
+    CHECK(!oo.verify_ms.empty() && !pricing.fixed_costs);
+    hb::rows::seed_spec_options(oo, seeds.front(), 2, 0, 0, {}, false, true);
+    hb::rows::tune_drafter(pricing, oo);
+    CHECK(oo.online_seed && !pricing.arbiter.learn_costs);
+    pricing.max_block = oo.max_rows;
+    strix::spec::BlockDrafter online(pricing);
+    hb::rows::seed_drafter(online, oo, {});
+    const std::array verified{anchor};
+    online.observe({}, 0, seeds.front() * 1.1, verified, 100);
+    CHECK(online.arbiter().verify_ms(1, 100) > seeds.front());
+    hb::rows::seed_spec_options(oo, skipped.value_or(0.0), 2, 0, 0, seeds, false, true);
+    CHECK(!oo.online_seed);
+    hb::rows::tune_drafter(pricing, oo);
+    CHECK(pricing.fixed_costs);
     CHECK(oo.verify_ms == seeds);
     const auto result = hb::rows::spec_decode(seeded, prompt, anchor, n, oo, source);
     CHECK(result.ids == plain);
@@ -453,6 +623,605 @@ void check_dfly_first() {
     CHECK(arms(room, 0U, false)[0].name == "mtp");    // short prompt: MTP first
     std::printf("dfly first: long prompt starts dfly with the dfly_room predicate shape; refused / pair / short start mtp\n");
 }
+
+// DFly2 v4.1 (block=7, sample_from_anchor=true, logit_correction=true) through DflySource / DflyForward / block_arm /
+// spec_decode: policy auto-detection from Forward::dfly_policy(), rows_needed == k (not k + 1), override bounds,
+// confidence trimming, and exact greedy ID parity against plain decode.
+void check_dfly_v41_source(double row_ms, std::uint32_t expected_k) {
+    struct FakeDflyForward {
+        struct Cfg { std::uint32_t hidden = 4; } cfg;
+        strix::spec::BlockPolicy pol = strix::spec::hy4_dfly2_v41();
+        bool conf_on = true;
+        std::vector<std::uint32_t> hist, greedy;
+        std::vector<float> hidden_rows;
+        std::uint32_t p0 = 0, rows = 0, pred = ~0U;
+        std::uint64_t calls = 0;
+        std::uint32_t max_k_seen = 0;
+        std::function<void(const float*, std::uint32_t, std::uint32_t)> sink;
+
+        static std::uint32_t next(const std::vector<std::uint32_t>& h) {
+            const auto n = static_cast<std::uint32_t>(h.size());
+            if (n % 13U == 0U) return 100U + n % 5U;
+            return (h.back() + 1U) % 11U;
+        }
+        const Cfg& config() const { return cfg; }
+        const strix::spec::BlockPolicy& dfly_policy() const { return pol; }
+        bool dfly_confidence() const { return conf_on; }
+        std::uint32_t position() const { return static_cast<std::uint32_t>(hist.size()); }
+        const float* rows_hidden() const { return hidden_rows.data(); }
+        void set_prompt_hidden(std::function<void(const float*, std::uint32_t, std::uint32_t)> s) { sink = std::move(s); }
+        void dfly_hidden(const float*, std::uint32_t p) { pred = p; }
+        bool dfly_room(std::uint64_t p, std::uint32_t R) const {
+            const std::uint32_t min_r = pol.anchor_proposes ? 1U : 2U;
+            return p > 0U && R >= min_r && R <= hb::rows::kMaxVerifyRows && pred == p - 1U;
+        }
+        void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uint32_t* out, float* conf,
+                        std::span<const std::uint32_t> prefix = {}) {
+            const auto n = static_cast<std::uint32_t>(prefix.size());
+            const std::uint32_t R = strix::spec::rows_needed(pol, n, k);
+            CHECK(dfly_room(p, R));
+            CHECK(p == hist.size());
+            ++calls;
+            if (n != 0U) {
+                ++hybrid_calls;
+                max_prefix_seen = std::max(max_prefix_seen, n);
+            }
+            max_k_seen = std::max(max_k_seen, k);
+            auto sim = hist;
+            sim.push_back(anchor);
+            sim.insert(sim.end(), prefix.begin(), prefix.end());
+            for (std::uint32_t j = 0; j < k; ++j) {
+                const std::uint32_t tok = (j < 6U || (p % 5U) != 0U) ? next(sim) : (next(sim) + 1U);
+                out[j] = tok;
+                if (conf) conf[j] = (j < 6U || (p % 5U) != 0U) ? 0.95F : 0.15F;
+                sim.push_back(tok);
+            }
+        }
+        std::uint64_t hybrid_calls = 0;
+        std::uint32_t max_prefix_seen = 0;
+        std::uint64_t dfly_blocks() const { return calls; }
+        double dfly_ms() const { return double(calls) * 2.0; }
+        void forward_rows(std::span<const std::uint32_t> toks, bool) {
+            p0 = static_cast<std::uint32_t>(hist.size());
+            rows = static_cast<std::uint32_t>(toks.size());
+            greedy.clear();
+            hidden_rows.assign(rows * cfg.hidden, 1.0F);
+            for (const auto t : toks) {
+                hist.push_back(t);
+                greedy.push_back(next(hist));
+            }
+        }
+        std::span<const std::uint32_t> rows_greedy() const { return greedy; }
+        void commit_rows(std::uint32_t k) {
+            hist.resize(p0 + k);
+            rows = 0;
+        }
+    };
+
+    const std::vector<std::uint32_t> prompt{0, 1, 2, 3, 4, 5, 6, 7};
+    const std::uint32_t n = 120;
+    std::vector<std::uint32_t> plain{FakeDflyForward::next(prompt)};
+    {
+        auto h = prompt;
+        while (plain.size() < n) {
+            h.push_back(plain.back());
+            plain.push_back(FakeDflyForward::next(h));
+        }
+    }
+
+    FakeDflyForward f;
+    // Policy selection & override validation
+    const auto p_default = hb::rows::dfly_policy_for(f, 0U);
+    CHECK(p_default.block == 7U && p_default.anchor_proposes && p_default.logit_correction &&
+          p_default.fusion == strix::spec::Fusion::fuse012);
+    const auto p_sub = hb::rows::dfly_policy_for(f, 5U);
+    CHECK(p_sub.block == 5U && p_sub.anchor_proposes);
+    bool threw_over = false;
+    try { (void)hb::rows::dfly_policy_for(f, 8U); }
+    catch (const std::invalid_argument&) { threw_over = true; }
+    CHECK(threw_over);
+
+    // End-to-end speculative decode with DflySource v4.1 (including k=7 draft block + confidence + exact IDs)
+    hb::rows::DflySource<FakeDflyForward> dsrc(f, 0U);
+    dsrc.install(prompt);
+    f.hist = prompt;
+    std::vector<float> prompt_h(prompt.size() * f.cfg.hidden, 1.0F);
+    f.sink(prompt_h.data(), 0U, static_cast<std::uint32_t>(prompt.size()));
+    dsrc.finish_prompt(plain[0]);
+
+    hb::rows::SpecOptions o;
+    o.max_rows = hb::rows::kMaxVerifyRows;
+    o.copy = false;
+    for (std::uint32_t r = 1; r <= o.max_rows; ++r) o.verify_ms.push_back(50.0 + row_ms * (r - 1U));
+    const auto res = hb::rows::spec_decode(f, prompt, plain[0], n, hb::rows::block_options(o), dsrc);
+    CHECK(res.ids == plain);
+    CHECK(f.calls > 0U && f.max_k_seen == expected_k);
+    CHECK(res.accepted > 0U && res.chain_calls == f.calls);
+    std::printf("dfly v4.1 source: block=7 anchor_proposes ids == plain (%u ids, %llu blocks, max_k=%u, accepted=%llu) PASS\n",
+                n, static_cast<unsigned long long>(f.calls), f.max_k_seen, static_cast<unsigned long long>(res.accepted));
+}
+
+// P0-2a (fixed): block_lookup_fallback stays conditionally gated on !dfly_room with base=false so:
+//   - DFly2 stays arm 0 / base_ (never retired under uncalibrated ArmSelector, and never interrupted at pass 8
+//     while winning);
+//   - LaneSpeculator keeps c.copy enabled inside DFly2 during normal decode (both uncalibrated and steady);
+//   - Lookup takes over cleanly whenever DFly2 lacks shared-KV room and cannot be retired while DFly2 is unavailable.
+void check_block_lookup_fallback_availability() {
+    NullChain chain;
+    hb::rows::SpecOptions o;
+    for (std::uint32_t r = 1; r <= o.max_rows; ++r) o.verify_ms.push_back(50.0 + 10.0 * (r - 1U));
+    const auto block = hb::rows::block_arm(chain, strix::spec::hy4_dfly2_v41(), hb::rows::block_options(o),
+        [](std::uint64_t pos, std::uint32_t width) { return pos < 100U && width >= 1U; }, false);
+    CHECK(block.probe_min_tokens == 0.0);
+    for (bool pair : {false, true}) {
+        const auto probe = hb::rows::block_arm(chain, strix::spec::hy4_dfly2_v41(), hb::rows::block_options(o),
+                                               block.available, true, pair);
+        CHECK(probe.probe_min_tokens == 1.5);
+    }
+    CHECK(block.available(10U, 2U));
+    CHECK(!block.available(150U, 2U));
+
+    const auto fallback = hb::rows::block_lookup_fallback(block);
+    CHECK(fallback.chain == nullptr && fallback.name == "lookup" && fallback.copy && !fallback.base);
+    CHECK(fallback.available && !fallback.available(10U, 2U) && fallback.available(150U, 2U));
+    CHECK(fallback.probe_max_tokens <= 1.5);
+
+    // Uncalibrated ArmSelector (default retire_after == 2, exit_after == 3, first_probe == 8):
+    //  1. 10 consecutive 1-token passes on "dfly" (arm 0) must NEVER retire or exit arm 0.
+    {
+        strix::spec::ArmSelector selector;  // default uncalibrated config (retire_after=2, exit_after=3)
+        CHECK(selector.config().retire_after == 2U && selector.config().exit_after == 3U);
+        const auto i0 = selector.add(block.name, block.probe_min_tokens, block.available, block.wins_ties,
+                                     block.probe_max_tokens);
+        const auto i1 = selector.add(fallback.name, fallback.probe_min_tokens, fallback.available, fallback.wins_ties,
+                                     fallback.probe_max_tokens);
+        if (fallback.base) selector.set_base(i1);
+        CHECK(i0 == 0U && i1 == 1U && selector.base() == 0U);
+        for (std::uint32_t pass = 0; pass < 10U; ++pass) {
+            const auto picked = selector.begin_pass(10U + pass, 8U);
+            CHECK(picked == 0U);
+            selector.end_pass_count(picked, 1U, 50.0);
+        }
+        CHECK(!selector.retired(0U) && selector.retirements() == 0U && selector.active() == 0U);
+        CHECK(selector.stats(0U).passes == 10U && selector.stats(1U).passes == 0U);
+    }
+
+    //  2. Winning "dfly" (5 tokens/pass) must NOT be interrupted at pass 8 (first_probe) by a lookup probe.
+    {
+        strix::spec::ArmSelector selector;
+        CHECK(selector.config().first_probe == 8U);
+        (void)selector.add(block.name, block.probe_min_tokens, block.available, block.wins_ties, block.probe_max_tokens);
+        (void)selector.add(fallback.name, fallback.probe_min_tokens, fallback.available, fallback.wins_ties,
+                           fallback.probe_max_tokens);
+        for (std::uint32_t pass = 0; pass < 20U; ++pass) {
+            const auto picked = selector.begin_pass(10U + pass, 8U);
+            CHECK(picked == 0U);
+            selector.end_pass_count(picked, 5U, 55.0);
+        }
+        CHECK(selector.stats(0U).passes == 20U && selector.stats(1U).probes == 0U && selector.stats(1U).passes == 0U);
+    }
+
+    //  3. When dfly_room == false for 10 consecutive 1-token passes, lookup serves safely without being retired,
+    //     and returns control to dfly as soon as dfly_room becomes true again.
+    {
+        bool room_ok = true;
+        const auto dyn_block = hb::rows::block_arm(chain, strix::spec::hy4_dfly2_v41(), hb::rows::block_options(o),
+            [&](std::uint64_t, std::uint32_t width) { return room_ok && width >= 1U; }, false);
+        const auto dyn_fallback = hb::rows::block_lookup_fallback(dyn_block);
+        strix::spec::ArmSelector selector;
+        (void)selector.add(dyn_block.name, dyn_block.probe_min_tokens, dyn_block.available, dyn_block.wins_ties,
+                           dyn_block.probe_max_tokens);
+        (void)selector.add(dyn_fallback.name, dyn_fallback.probe_min_tokens, dyn_fallback.available,
+                           dyn_fallback.wins_ties, dyn_fallback.probe_max_tokens);
+        // Start with dfly winning, then drop room_ok for 10 dry passes, then restore room_ok.
+        for (std::uint32_t pass = 0; pass < 4U; ++pass) {
+            const auto picked = selector.begin_pass(10U + pass, 8U);
+            CHECK(picked == 0U);
+            selector.end_pass_count(picked, 4U, 50.0);
+        }
+        room_ok = false;
+        for (std::uint32_t pass = 0; pass < 10U; ++pass) {
+            const auto picked = selector.begin_pass(20U + pass, 8U);
+            CHECK(picked == 1U);
+            selector.end_pass_count(picked, 1U, 50.0);
+        }
+        CHECK(!selector.retired(0U) && !selector.retired(1U) && selector.retirements() == 0U);
+        room_ok = true;
+        const auto resumed = selector.begin_pass(30U, 8U);
+        CHECK(resumed == 0U);
+    }
+    std::printf("block_lookup_fallback availability: !room + dfly non-retiring + no pass-8 probe PASS\n");
+}
+
+// P0-2b: Causal hybrid copy+DFly2 v4.1 (prefix_in_block):
+//  1. STRIX_HY4_DFLY_HYBRID default-on enables prefix_in_block & BlockConfig::hybrid; =0 cleanly rolls back.
+//  2. Direct DflyForward + ParallelBlockDrafter composition: m copied tokens occupy block[1..m], DFly2 drafts the
+//     exact novel continuation m..k-1, and m=0 produces zero-regression parity.
+//  3. End-to-end spec_decode on a partially repetitive stream fires hybrid copy+DFly2 blocks with exact greedy IDs,
+//     while a non-repetitive stream (0 lookup hits) shows zero regression and STRIX_HY4_DFLY_HYBRID=0 disables hybrid.
+void check_dfly_v41_hybrid_prefix_composition() {
+    const char* key = "STRIX_HY4_DFLY_HYBRID";
+    const char* raw = strix::envcfg::text(key);
+    const auto saved = raw ? std::optional<std::string>(raw) : std::nullopt;
+    struct RestoreEnv {
+        const char* k;
+        std::optional<std::string> v;
+        ~RestoreEnv() { strix::env_arms::set_env(k, v); }
+    } restore{key, saved};
+
+    // 1. Default-on and rollback switch
+    strix::env_arms::set_env(key, std::nullopt);
+    const auto pol_on = strix::spec::hy4_dfly2_v41();
+    CHECK(pol_on.prefix_in_block && pol_on.mask == strix::spec::BlockMask::causal && pol_on.anchor_proposes);
+    CHECK(strix::spec::parallel_block_config(pol_on, 4.5).hybrid);
+    strix::env_arms::set_env(key, "0");
+    const auto pol_off = strix::spec::hy4_dfly2_v41();
+    CHECK(!pol_off.prefix_in_block);
+    CHECK(!strix::spec::parallel_block_config(pol_off, 4.5).hybrid);
+    strix::env_arms::set_env(key, std::nullopt);
+
+    // 2. Hybrid fake target: repeats a 5-token structural tag [200..204] every 9 tokens followed by 4 novel
+    //    deterministic tokens (mimicking HTML tags / JSON keys followed by novel values). Once the anchor lands
+    //    after [200, 201] (matching min_match=2), lookup proposes [202, 203, 204] (m <= 3 copied tokens) and
+    //    DFly2 v4.1 drafts the novel continuation in the same causal block!
+    struct HybridDflyForward {
+        struct Cfg { std::uint32_t hidden = 4; } cfg;
+        strix::spec::BlockPolicy pol = strix::spec::hy4_dfly2_v41();
+        bool conf_on = false;
+        bool repetitive = true;
+        std::vector<std::uint32_t> hist, greedy;
+        std::vector<float> hidden_rows;
+        std::uint32_t p0 = 0, rows = 0, pred = ~0U;
+        std::uint64_t calls = 0, hybrid_calls = 0;
+        std::vector<std::uint32_t> last_prefix;
+        std::uint32_t last_k = 0;
+        std::function<void(const float*, std::uint32_t, std::uint32_t)> sink;
+
+        std::uint32_t next(const std::vector<std::uint32_t>& h) const {
+            const auto n = static_cast<std::uint32_t>(h.size());
+            if (!repetitive) return 500U + n;  // strictly unique stream: 0 lookup hits
+            const std::uint32_t slot = n % 9U;
+            if (slot < 5U) return 200U + slot;
+            return 1000U + n * 3U + slot;      // novel continuation after the 5-token repeated tag
+        }
+        const Cfg& config() const { return cfg; }
+        const strix::spec::BlockPolicy& dfly_policy() const { return pol; }
+        bool dfly_confidence() const { return conf_on; }
+        std::uint32_t position() const { return static_cast<std::uint32_t>(hist.size()); }
+        const float* rows_hidden() const { return hidden_rows.data(); }
+        void set_prompt_hidden(std::function<void(const float*, std::uint32_t, std::uint32_t)> s) { sink = std::move(s); }
+        void dfly_hidden(const float*, std::uint32_t p) { pred = p; }
+        bool dfly_room(std::uint64_t p, std::uint32_t R) const {
+            return p > 0U && R >= 1U && R <= hb::rows::kMaxVerifyRows && pred == p - 1U;
+        }
+        void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uint32_t* out, float*,
+                        std::span<const std::uint32_t> prefix = {}) {
+            const auto m = static_cast<std::uint32_t>(prefix.size());
+            const std::uint32_t R = strix::spec::rows_needed(pol, m, k);
+            CHECK(R == m + k && m + k <= pol.block);
+            CHECK(dfly_room(p, R) && p == hist.size());
+            ++calls;
+            if (m != 0U) ++hybrid_calls;
+            last_prefix.assign(prefix.begin(), prefix.end());
+            last_k = k;
+            auto sim = hist;
+            sim.push_back(anchor);
+            sim.insert(sim.end(), prefix.begin(), prefix.end());
+            for (std::uint32_t j = 0; j < k; ++j) {
+                // Without a copied prefix, miss on slot 2..4 of the repeated tag so proven lookup + causal
+                // DFly2 continuation strictly beats both pure lookup and pure DFly2.
+                const std::uint32_t truth = next(sim);
+                const bool miss = repetitive && m == 0U && ((sim.size() % 9U) >= 2U && (sim.size() % 9U) < 5U);
+                const std::uint32_t tok = miss ? (truth + 1U) : truth;
+                out[j] = tok;
+                sim.push_back(tok);
+            }
+        }
+        std::uint64_t dfly_blocks() const { return calls; }
+        double dfly_ms() const { return double(calls) * 2.0; }
+        void forward_rows(std::span<const std::uint32_t> toks, bool) {
+            p0 = static_cast<std::uint32_t>(hist.size());
+            rows = static_cast<std::uint32_t>(toks.size());
+            greedy.clear();
+            hidden_rows.assign(rows * cfg.hidden, 1.0F);
+            for (const auto t : toks) {
+                hist.push_back(t);
+                greedy.push_back(next(hist));
+            }
+        }
+        std::span<const std::uint32_t> rows_greedy() const { return greedy; }
+        void commit_rows(std::uint32_t k) {
+            hist.resize(p0 + k);
+            rows = 0;
+        }
+    };
+
+    // 2a. Direct DflyForward + ParallelBlockDrafter prefix composition check (m = 2 copied tokens, k = 5 novel)
+    {
+        HybridDflyForward f;
+        // Prompt length 11 so hist ends with [200, 201] and anchor=202; copied=[203, 204] -> 5 novel drafts
+        f.hist = {200U, 201U, 202U, 203U, 204U, 10U, 11U, 12U, 13U, 200U, 201U};
+        f.pred = 10U;
+        hb::rows::DflyForward<HybridDflyForward> dfwd(f);
+        strix::spec::ParallelBlockDrafter pbd(f.pol, dfwd);
+        const std::uint32_t anchor = 202U;
+        pbd.start(anchor, f.hist.size());
+        const std::array<std::uint32_t, 2> copied{203U, 204U};
+        std::vector<std::uint32_t> out;
+        // Two copied slots plus six requested exceed the seven v4.1 scales. Only slots 2..6 may reach forward.
+        pbd.draft(copied, 6U, out);
+        CHECK(f.calls == 1U && f.hybrid_calls == 1U && f.last_k == 5U &&
+              f.last_prefix == std::vector<std::uint32_t>({203U, 204U}));
+        CHECK(out.size() == 5U);
+        auto sim = f.hist;
+        sim.push_back(anchor);
+        sim.insert(sim.end(), copied.begin(), copied.end());
+        for (std::uint32_t j = 0; j < 5U; ++j) {
+            const std::uint32_t want = f.next(sim);
+            CHECK(out[j] == want);
+            sim.push_back(want);
+        }
+        // m = 0 check (no prefix): drafts all 7 tokens from anchor
+        pbd.draft({}, 7U, out);
+        CHECK(f.calls == 2U && f.hybrid_calls == 1U && f.last_prefix.empty() && out.size() == 7U);
+    }
+
+    // 2b. End-to-end spec_decode: partially repetitive stream engages causal hybrid copy+DFly2 with exact IDs
+    const auto run_e2e = [&](bool repetitive, bool allow_hybrid) {
+        strix::env_arms::set_env(key, allow_hybrid ? std::nullopt : std::optional<std::string>("0"));
+        HybridDflyForward f;
+        f.repetitive = repetitive;
+        // Seed prompt with 4 occurrences of the 5-token tag so lookup has clean matches after [200, 201]
+        std::vector<std::uint32_t> prompt;
+        for (std::uint32_t i = 0; i < 36U; ++i) {
+            const std::uint32_t slot = i % 9U;
+            if (!repetitive) prompt.push_back(100U + i);
+            else if (slot < 5U) prompt.push_back(200U + slot);
+            else prompt.push_back(300U + i);
+        }
+        const std::uint32_t n = 220U;
+        std::vector<std::uint32_t> plain;
+        {
+            auto h = prompt;
+            plain.push_back(f.next(h));
+            while (plain.size() < n) {
+                h.push_back(plain.back());
+                plain.push_back(f.next(h));
+            }
+        }
+        hb::rows::DflySource<HybridDflyForward> dsrc(f, 0U);
+        dsrc.install(prompt);
+        f.hist = prompt;
+        std::vector<float> prompt_h(prompt.size() * f.cfg.hidden, 1.0F);
+        f.sink(prompt_h.data(), 0U, static_cast<std::uint32_t>(prompt.size()));
+        dsrc.finish_prompt(plain[0]);
+
+        hb::rows::SpecOptions o;
+        o.max_rows = hb::rows::kMaxVerifyRows;
+        o.copy = true;
+        for (std::uint32_t r = 1; r <= o.max_rows; ++r) o.verify_ms.push_back(50.0 + 4.0 * (r - 1U));
+        auto bo = hb::rows::block_options(o);
+        bo.chain_flush_ms = 4.5;
+        bo.chain_step_ms = 0.05;
+        const auto res = hb::rows::spec_decode(f, prompt, plain[0], n, bo, dsrc);
+        CHECK(res.ids == plain);
+        std::uint64_t hybrid_steps = 0;
+        for (const auto& st : res.steps)
+            if (st.copy > 0U && st.ext > 0U) ++hybrid_steps;
+        return std::tuple{f.calls, f.hybrid_calls, hybrid_steps, res.accepted};
+    };
+
+    const auto [rep_calls, rep_hyb, rep_hyb_steps, rep_acc] = run_e2e(true, true);
+    CHECK(rep_calls > 0U && rep_hyb > 0U && rep_hyb_steps > 0U && rep_acc > 0U);
+    // Rollback with STRIX_HY4_DFLY_HYBRID=0 disables hybrid blocks while preserving exact IDs
+    const auto [rb_calls, rb_hyb, rb_hyb_steps, rb_acc] = run_e2e(true, false);
+    CHECK(rb_calls > 0U && rb_hyb == 0U && rb_hyb_steps == 0U && rb_acc > 0U);
+    // Zero regression when lookup finds 0 tokens: pure DFly2 runs with 0 hybrid overhead and exact IDs
+    const auto [norep_calls, norep_hyb, norep_hyb_steps, norep_acc] = run_e2e(false, true);
+    CHECK(norep_calls > 0U && norep_hyb == 0U && norep_hyb_steps == 0U && norep_acc > 0U);
+    std::printf("dfly v4.1 hybrid prefix: repetitive hybrid=%llu/%llu steps=%llu, rollback hybrid=%llu, non-rep hybrid=%llu PASS\n",
+                static_cast<unsigned long long>(rep_hyb), static_cast<unsigned long long>(rep_calls),
+                static_cast<unsigned long long>(rep_hyb_steps), static_cast<unsigned long long>(rb_hyb),
+                static_cast<unsigned long long>(norep_hyb));
+}
+
+void check_tp_dfly_shard_switch_and_lockstep() {
+    // 1. Strict boolean gate STRIX_HY4_TP_DFLY_SHARD (default true; rollback =0; rejects unknown values).
+    {
+        const char* key = "STRIX_HY4_TP_DFLY_SHARD";
+        const char* raw = strix::envcfg::text(key);
+        const auto saved = raw ? std::optional<std::string>(raw) : std::nullopt;
+        strix::env_arms::set_env(key, std::nullopt);
+        CHECK(hb::rows::tp_dfly_shard_enabled());
+        strix::env_arms::set_env(key, "0");
+        CHECK(!hb::rows::tp_dfly_shard_enabled());
+        strix::env_arms::set_env(key, "false");
+        CHECK(!hb::rows::tp_dfly_shard_enabled());
+        strix::env_arms::set_env(key, "off");
+        CHECK(!hb::rows::tp_dfly_shard_enabled());
+        strix::env_arms::set_env(key, "1");
+        CHECK(hb::rows::tp_dfly_shard_enabled());
+        strix::env_arms::set_env(key, "true");
+        CHECK(hb::rows::tp_dfly_shard_enabled());
+        bool threw = false;
+        strix::env_arms::set_env(key, "maybe");
+        try {
+            (void)hb::rows::tp_dfly_shard_enabled();
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw);
+        strix::env_arms::set_env(key, saved);
+    }
+
+    // 2. Two-rank lockstep simulation of sharded DFly2 (PairVerifyLeader + kBlockDraft + pair_follow),
+    // verifying hidden predecessor sync on commit, exact proposal hash cross-check even with Rank-0
+    // confidence trimming, set_dfly_tp RAII toggle, and ids == plain.
+    struct SimPipe {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::array<std::vector<std::uint8_t>, 2> slot;
+        std::array<std::uint64_t, 2> seq{0, 0};
+        std::array<std::uint64_t, 2> consumed{0, 0};
+        bool aborted = false;
+        void abort() {
+            std::lock_guard<std::mutex> lk(mu);
+            aborted = true;
+            cv.notify_all();
+        }
+        void exchange(std::uint32_t rank, const std::uint8_t* mine, std::uint8_t* peer, std::size_t bytes) {
+            std::unique_lock<std::mutex> lk(mu);
+            const std::uint64_t next_seq = seq[rank] + 1U;
+            cv.wait(lk, [&] { return aborted || consumed[rank] == seq[rank]; });
+            if (aborted) throw std::runtime_error("sim pipe aborted");
+            slot[rank].assign(mine, mine + bytes);
+            seq[rank] = next_seq;
+            cv.notify_all();
+            cv.wait(lk, [&] { return aborted || seq[1U - rank] >= next_seq; });
+            if (aborted) throw std::runtime_error("sim pipe aborted");
+            std::copy_n(slot[1U - rank].data(), bytes, peer);
+            consumed[1U - rank] = next_seq;
+            cv.notify_all();
+        }
+    };
+
+    struct SimShardedDflyForward {
+        struct Cfg { std::uint32_t hidden = 4; } cfg;
+        strix::spec::BlockPolicy pol = strix::spec::hy4_dfly2_v41();
+        std::vector<std::uint32_t> hist, greedy;
+        std::vector<float> rows_h, pred_h;
+        std::uint32_t p0 = 0, rows = 0, pred = ~0U;
+        bool dfly_tp_active = false;
+        std::uint64_t dfly_calls = 0;
+        std::function<void(const float*, std::uint32_t, std::uint32_t)> sink;
+
+        static std::uint32_t next(const std::vector<std::uint32_t>& h) {
+            const auto n = static_cast<std::uint32_t>(h.size());
+            return (h.back() * 7U + n * 3U + 5U) % 53U;
+        }
+        const Cfg& config() const { return cfg; }
+        const strix::spec::BlockPolicy& dfly_policy() const { return pol; }
+        bool dfly_confidence() const { return true; }
+        std::uint32_t position() const { return static_cast<std::uint32_t>(hist.size()); }
+        bool dfly_room(std::uint64_t p, std::uint32_t R) const {
+            return R >= 1U && p > 0U && pred == static_cast<std::uint32_t>(p - 1U);
+        }
+        void set_dfly_tp(bool on) { dfly_tp_active = on; }
+        void set_prompt_hidden(std::function<void(const float*, std::uint32_t, std::uint32_t)> s) { sink = std::move(s); }
+        void dfly_hidden(const float* row, std::uint32_t p) {
+            pred_h.assign(row, row + cfg.hidden);
+            pred = p;
+        }
+        const float* rows_hidden() const { return rows_h.data(); }
+        void forward_rows(std::span<const std::uint32_t> toks, bool) {
+            p0 = position();
+            rows = static_cast<std::uint32_t>(toks.size());
+            greedy.clear();
+            rows_h.assign(std::size_t{rows} * cfg.hidden, 0.0F);
+            for (std::uint32_t r = 0; r < rows; ++r) {
+                hist.push_back(toks[r]);
+                greedy.push_back(next(hist));
+                rows_h[std::size_t{r} * cfg.hidden] = static_cast<float>(p0 + r);
+            }
+        }
+        std::span<const std::uint32_t> rows_greedy() const { return greedy; }
+        void commit_rows(std::uint32_t k) {
+            hist.resize(p0 + k);
+            rows = 0;
+        }
+        void dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* out,
+                        float* confidence = nullptr, std::span<const std::uint32_t> prefix = {}) {
+            if (!dfly_tp_active) throw std::logic_error("sim: set_dfly_tp not active");
+            if (pred != pos - 1U || pred_h.empty() || pred_h[0] != static_cast<float>(pos - 1U))
+                throw std::logic_error("sim: predecessor hidden mismatch");
+            ++dfly_calls;
+            auto sim = hist;
+            sim.push_back(anchor);
+            sim.insert(sim.end(), prefix.begin(), prefix.end());
+            for (std::uint32_t j = 0; j < k; ++j) {
+                const std::uint32_t tok = (j == 4U) ? ((next(sim) + 1U) % 53U) : next(sim);
+                out[j] = tok;
+                sim.push_back(tok);
+                if (confidence != nullptr) confidence[j] = j < 3U ? 0.92F : 0.15F;
+            }
+        }
+        std::uint64_t dfly_blocks() const { return dfly_calls; }
+        double dfly_ms() const { return static_cast<double>(dfly_calls) * 4.0; }
+    };
+
+    const std::vector<std::uint32_t> prompt{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const std::uint32_t gen = 64U;
+    std::vector<std::uint32_t> plain;
+    {
+        auto h = prompt;
+        plain.push_back(SimShardedDflyForward::next(h));
+        while (plain.size() < gen) {
+            h.push_back(plain.back());
+            plain.push_back(SimShardedDflyForward::next(h));
+        }
+    }
+    SimShardedDflyForward f0, f1;
+    std::vector<float> ph(prompt.size() * f0.cfg.hidden, 0.0F);
+    for (std::size_t i = 0; i < prompt.size(); ++i) ph[i * f0.cfg.hidden] = static_cast<float>(i);
+
+    hb::rows::DflySource<SimShardedDflyForward> d0(f0, 0U);
+    d0.install(prompt);
+    f0.hist = prompt;
+    f0.sink(ph.data(), 0U, static_cast<std::uint32_t>(prompt.size()));
+    d0.finish_prompt(plain[0]);
+
+    // Rank 1 only needs dfly_hidden primed (just like hy4_rows_main / hy4_rank_main).
+    hb::rows::DflySource<SimShardedDflyForward> d1(f1, 0U);
+    d1.install(prompt);
+    f1.hist = prompt;
+    f1.sink(ph.data(), 0U, static_cast<std::uint32_t>(prompt.size()));
+    d1.finish_prompt(plain[0]);
+
+    SimPipe pipe;
+    strix::spec::pair_round::Exchange ex0 = [&](const std::uint8_t* m, std::uint8_t* p) {
+        pipe.exchange(0U, m, p, strix::spec::pair_round::kMessageBytes);
+    };
+    strix::spec::pair_round::Exchange ex1 = [&](const std::uint8_t* m, std::uint8_t* p) {
+        pipe.exchange(1U, m, p, strix::spec::pair_round::kMessageBytes);
+    };
+
+    hb::rows::SpecOptions o;
+    o.max_rows = hb::rows::kMaxVerifyRows;
+    for (std::uint32_t r = 1; r <= o.max_rows; ++r) o.verify_ms.push_back(25.0 + 4.0 * (r - 1U));
+    auto bo = hb::rows::block_options(o);
+    bo.dfly_tp = true;
+
+    strix::spec::pair_round::FollowResult fr{};
+    std::exception_ptr r1_err;
+    std::thread t1([&] {
+        try {
+            fr = hb::rows::spec_follow(f1, ex1, true);
+        } catch (...) {
+            r1_err = std::current_exception();
+            pipe.abort();
+        }
+    });
+    hb::rows::SpecResult res{};
+    std::exception_ptr r0_err;
+    try {
+        res = hb::rows::spec_decode(f0, prompt, plain[0], gen, bo, d0, &ex0);
+    } catch (...) {
+        r0_err = std::current_exception();
+        pipe.abort();
+    }
+    t1.join();
+    if (r0_err) std::rethrow_exception(r0_err);
+    if (r1_err) std::rethrow_exception(r1_err);
+
+    CHECK(res.ids == plain);
+    CHECK(f0.dfly_calls > 0U && f0.dfly_calls == f1.dfly_calls);
+    CHECK(fr.drafts == f0.dfly_calls);
+    CHECK(f0.position() == f1.position());
+    CHECK(!f0.dfly_tp_active && !f1.dfly_tp_active);
+    std::printf("tp dfly shard switch + 2-rank lockstep: calls=%llu/%llu drafts=%llu ids_equal=1 PASS\n",
+                static_cast<unsigned long long>(f0.dfly_calls), static_cast<unsigned long long>(f1.dfly_calls),
+                static_cast<unsigned long long>(fr.drafts));
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -464,6 +1233,10 @@ int main(int argc, char** argv) {
         check_rings(wide, "window 512");
         if (argc > 1 && std::filesystem::exists(argv[1])) check_rings(strix::hy4::Config::from_gguf(argv[1]), "pack");
         check_expert_union_switch();
+        check_tp_verify_split_head_switch();
+        check_tp_push2_switches();
+        check_verify_fusion_switches();
+        check_rows_target_device_logits();
         check_words();
         check_window_groups();
         check_nextn_rows(wide, "window 512");
@@ -471,6 +1244,12 @@ int main(int argc, char** argv) {
         check_spec_mtp();
         check_survival_seed();
         check_dfly_first();
+        // The rising curve prices six proposals. Flat verify prices exercise the full block.
+        check_dfly_v41_source(12.0, 6U);
+        check_dfly_v41_source(0.0, 7U);
+        check_block_lookup_fallback_availability();
+        check_dfly_v41_hybrid_prefix_composition();
+        check_tp_dfly_shard_switch_and_lockstep();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "exception: %s\n", e.what());
         return 1;

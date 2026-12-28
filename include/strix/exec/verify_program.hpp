@@ -9,8 +9,9 @@
 
 namespace strix::exec {
 
-// Size classes for a verify family whose leaves mask padded rows.
-[[nodiscard]] std::uint32_t verify_bucket(std::uint32_t active_rows);
+enum class VerifyFamily { dense, moe };
+
+[[nodiscard]] std::uint32_t verify_bucket(std::uint32_t active_rows, VerifyFamily family = VerifyFamily::dense);
 
 // Preserve the family's context class and arithmetic identity. Rows is the
 // physical T bucket. Families with width-sensitive leaves can use exact T.

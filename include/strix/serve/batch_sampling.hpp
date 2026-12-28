@@ -22,6 +22,12 @@ using SamplingRowMask = std::bitset<kSamplingRowCapacity>;
     return static_cast<std::uint32_t>(mask.to_ulong());
 }
 
+[[nodiscard]] inline std::uint64_t sampling_row_wire_mask64(const SamplingRowMask& mask) {
+    constexpr auto wire_rows = std::numeric_limits<std::uint64_t>::digits;
+    if ((mask >> wire_rows).any()) throw std::invalid_argument("sampling rows exceed the 64-bit wire mask");
+    return static_cast<std::uint64_t>(mask.to_ullong());
+}
+
 template<class Rows, class Emits, class Samplers>
 [[nodiscard]] SamplingRowMask sampling_row_mask(const Rows& rows, const Emits& emits, const Samplers& samplers) {
     // Reject malformed batches before indexing caller-owned arrays.

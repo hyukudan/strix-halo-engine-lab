@@ -5,6 +5,7 @@
 #include "chunk.hpp"
 #include "a8_ops.hpp"
 #include "a8_device.hpp"
+#include "strix/env_flags.hpp"
 #include <cstdlib>
 #include <string_view>
 #include "strix/levers.hpp"
@@ -633,7 +634,7 @@ bool a8_ffn_ple_gate(const float* branch, LinearView norm, float* residual, Line
                       const float* ple, unsigned product_stride, unsigned rows, float* out, A8Rows input,
                       unsigned* failure, unsigned* ticket, Queue q, A8Rows quant) {
     const auto on = [](const char* name) {
-        const auto* v = std::getenv(name);
+        const auto* v = ::strix::envcfg::lookup_unrecorded(name);
         return !v || std::string_view(v) != "0";
     };
     const auto* early = ::strix::levers::raw("STRIX_G4_EPILOGUE_EARLY_LOADS");

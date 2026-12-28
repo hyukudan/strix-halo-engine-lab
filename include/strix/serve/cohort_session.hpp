@@ -144,6 +144,10 @@ public:
     void configure_api(ApiConfig&) const;
     // The shared KV home (null = retention off). Owner-thread reads only (stats between turns, named lookups).
     [[nodiscard]] CohortLaneStore* lane_store() noexcept { return home_.get(); }
+    [[nodiscard]] std::optional<PrefixCacheEvictionStatus> prefix_cache_eviction_status() const {
+        return home_ ? std::optional<PrefixCacheEvictionStatus>(home_->prefix_cache_eviction_status()) : std::nullopt;
+    }
+    [[nodiscard]] CohortCacheStats cache_stats() const noexcept;
 
 private:
     static CohortSessionHooks validate_hooks(std::function<void(const GenerationJob&)> validate) {
@@ -205,6 +209,7 @@ private:
         std::uint64_t steps = 0, decode_passes = 0, step_rows = 0, units = 0, prompt_rows = 0;
         std::uint64_t mixed_prefill_passes = 0, prompt_groups = 0, grouped_prompts = 0, gap_overshoots = 0;
         double step_s = 0, prefill_s = 0;
+        CohortCacheStats cache{};
         [[nodiscard]] SchedulerCounters since(const SchedulerCounters&) const noexcept;
     };
     mutable std::mutex scheduler_mutex_;

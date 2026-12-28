@@ -231,6 +231,11 @@ void test_pieces() {
     expect(ds::plan_prefill_pieces(0, 0, 8192, 256, 4096, 9, true) == V{4096, 7936, 8192}, "before_tail: one block before an aligned end");
     expect(ds::plan_prefill_pieces(0, 0, 8000, 256, 4096, 9, true) == V{4096, 7680, 7936, 8000}, "before_tail: one block before the last full block");
     expect(ds::plan_prefill_pieces(7936, 7936, 8192, 256, 4096, 9, true) == V{8192}, "before_tail: nothing before the resume point");
+    // cohort resumed suffix (#1589): max_rows pieces aligned to window_rows (8), short follow-up stays one piece
+    expect(ds::plan_prefill_pieces(1024, 0, 31472, 4096, 4096, 9) == V{5120, 9216, 13312, 17408, 21504, 25600, 28672, 31472},
+           "resumed cohort suffix > max_rows splits into bounded aligned pieces");
+    expect(ds::plan_prefill_pieces(46992, 0, 47005, 4096, 4096, 9) == V{47005},
+           "resumed cohort suffix <= max_rows stays one piece");
 }
 
 namespace fs = std::filesystem;
@@ -277,6 +282,12 @@ void test_runs() {
     expect(q.ends == (V{2048, 2904}) && q.points == (V{2560, 2816}), "reach: near points stay inside");
     q = ds::plan_prefill_runs(0, 0, 3000, 256, 4096, 9, false, 0, 1300);
     expect(q.ends == V{3000} && q.points == (V{1280, 2816}), "extra point (stable prefix) inside the run");
+    q = ds::plan_prefill_runs(0, 0, 3000, 256, 4096, 9, false, 0, 1300, 2060);
+    expect(q.ends == V{3000} && q.points == (V{1280, 2048, 2816}), "both stable and ephemeral prefix points retained");
+    q = ds::select_prefix_prefill_plan(0, 0, 3000, 256, 4096, 9, true, true, false, 0, 1300, 2060);
+    expect(q.ends == V{3000} && q.points == (V{1280, 2048, 2816}), "select_prefix_prefill_plan retains both stable and ephemeral marks");
+    q = ds::select_prefix_prefill_plan(0, 0, 3000, 256, 4096, 9, true, true, false, 0, 1300, 1300);
+    expect(q.ends == V{3000} && q.points == (V{1280, 2816}), "equal stable and ephemeral marks deduplicate");
     q = ds::plan_prefill_runs(0, 0, 3000, 256, 4096, 9, false, 512, 1300);
     expect(q.ends == (V{1280, 3000}) && q.points == V{2816}, "extra point beyond reach splits");
     q = ds::plan_prefill_runs(1536, 1536, 3000, 256, 4096, 9, false, 512, 1300);
@@ -838,6 +849,21 @@ void test_complete_asset_keys() {
     unsetenv("STRIX_DS41_OVERLAY");
     expect(ds::prefix_namespace_from_env(true).text.find("prefill=ds41-expert-tp2-i1152-v1;") != std::string::npos,
            "the served namespace labels TP prefill with its actual layout");
+    {  // the trellis routed-expert pack (STRIX_DS41_K2_EXPERTS) is part of the namespace, by content of its layer directories
+        const auto k2 = dir / "k2pack";
+        fs::create_directories(k2 / "L0");
+        { std::ofstream(k2 / "L0" / "k21.L0.safetensors", std::ios::binary) << "ab"; }
+        expect(base.text.find("k2=") == std::string::npos, "no K2 pack term while the lever is off");
+        setenv("STRIX_DS41_K2_EXPERTS", "1", 1);
+        setenv("STRIX_DS41_K2_PACK", k2.c_str(), 1);
+        const auto with_k2 = ds::prefix_namespace_from_env(false);
+        expect(with_k2.text.find("k2=files:") != std::string::npos && with_k2.tag != base.tag, "a K2 pack changes the namespace");
+        { std::ofstream(k2 / "L0" / "k21.L0.safetensors", std::ios::binary) << "abc"; }
+        expect(ds::prefix_namespace_from_env(false).tag != with_k2.tag, "another K2 pack layer file changes the namespace");
+        unsetenv("STRIX_DS41_K2_EXPERTS");
+        unsetenv("STRIX_DS41_K2_PACK");
+        expect(ds::prefix_namespace_from_env(false).tag == base.tag, "lever off restores the namespace");
+    }
     std::mt19937 rng(31);
     const auto tokens = random_tokens(600, rng);
     auto options = disk_options(dir / "tier");

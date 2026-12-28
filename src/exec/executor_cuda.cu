@@ -33,6 +33,7 @@ static_assert(max_rows == session::step_replay_max_rows);
 struct Staging {
     StepReplayBlock input;
     StepBlock x3_input;
+    PrefillChunkDesc prefill_chunk;
     CudaStepOut output[max_steps * max_rows];
 };
 
@@ -274,6 +275,7 @@ struct CudaExecutor::Impl {
     Impl(bool enable_pdl, bool enable_replay, CudaDescriptorLayout layout)
         : block(layout == CudaDescriptorLayout::legacy ? 1U : 0U),
           x3_block(layout == CudaDescriptorLayout::x3 ? 1U : 0U),
+          prefill_chunk(layout == CudaDescriptorLayout::resident ? 0U : 1U),
           results(layout == CudaDescriptorLayout::resident ? 0U : max_rows), pdl(enable_pdl && envcfg::flag("STRIX_CUDA_PROGRAM_PDL", true) && cuda::arch::has_pdl()), replay(enable_replay) {
         if (layout != CudaDescriptorLayout::resident) {
             stream.emplace();
@@ -421,6 +423,65 @@ struct CudaExecutor::Impl {
         }
     }
 
+    CudaTicket submit_prefill_chunk(const Program& program, const PrefillChunkDesc& chunk,
+                                    CudaSubmitOptions options, const PrefillChunkLimits& limits) {
+        if (!stream || !prefill_chunk.data())
+            throw std::invalid_argument("resident CUDA executor requires submit_prefill_chunk_resident");
+        if (serial == std::numeric_limits<std::uint64_t>::max()) throw std::runtime_error("CUDA ticket serial exhausted");
+        const auto& binding = options.binding ? *options.binding : empty_binding;
+        if (binding.readback == CudaReadback::resident)
+            throw std::invalid_argument("resident CUDA binding requires submit_prefill_chunk_resident");
+        cuda_detail::validate_prefill_chunk_program(program, chunk, binding, limits);
+        validate_program(program, binding);
+        const bool readback = binding.readback == CudaReadback::executor;
+        auto& slot = acquire();
+        auto& staging = *slot.staging;
+        staging.prefill_chunk = chunk;
+        const auto queue = stream->get();
+        const auto resident = static_cast<cudaStream_t>(options.resident_stream);
+        try {
+            if (resident) {
+                native::check(cudaEventRecord(slot.resident_ready, resident), "record resident work before CUDA prefill");
+                native::check(cudaStreamWaitEvent(queue, slot.resident_ready, 0), "wait for resident work");
+            }
+            native::copy(prefill_chunk.data(), &staging.prefill_chunk, sizeof(PrefillChunkDesc),
+                         native::host_to_device, queue);
+            for (std::size_t i = 0; i < program.launches.size(); ++i)
+                launch_bound(program, i, node_kind(binding, i), queue);
+            if (readback)
+                native::copy(staging.output, results.data(), sizeof(CudaStepOut), native::device_to_host, queue);
+            native::check(cudaEventRecord(slot.done, queue), "record CUDA prefill chunk ticket");
+            if (resident)
+                native::check(cudaStreamWaitEvent(resident, slot.done, 0), "wait for CUDA prefill on resident stream");
+        } catch (...) {
+            failed = true;
+            if (resident) (void)cudaStreamSynchronize(queue);
+            throw;
+        }
+        slot.results = readback ? 1U : 0U;
+        slot.serial = ++serial;
+        return {slot.serial};
+    }
+
+    void submit_prefill_chunk_resident(const Program& program, const PrefillChunkDesc& chunk,
+                                       const CudaProgramBinding& binding, cudaStream_t resident,
+                                       const std::function<void()>& prepare, const PrefillChunkLimits& limits) {
+        if (stream || binding.readback != CudaReadback::resident)
+            throw std::invalid_argument("invalid resident CUDA prefill chunk submission");
+        if (!resident || !prepare) throw std::invalid_argument("missing resident CUDA stream or input preparation");
+        if (failed) throw std::runtime_error("CUDA executor has an unresolved submission error");
+        cuda_detail::validate_prefill_chunk_program(program, chunk, binding, limits);
+        validate_program(program, binding);
+        try {
+            prepare();
+            for (std::size_t i = 0; i < program.launches.size(); ++i)
+                launch_bound(program, i, node_kind(binding, i), resident);
+        } catch (...) {
+            failed = true;
+            throw;
+        }
+    }
+
     template <class Block, class Input>
     CudaStepProfile profile(const Program& program, const Input& input, Block* descriptor,
                             const CudaProgramBinding& binding) {
@@ -479,6 +540,7 @@ struct CudaExecutor::Impl {
     native::StreamOwner capture_stream;
     native::Buffer<StepReplayBlock> block;
     native::Buffer<StepBlock> x3_block;
+    native::Buffer<PrefillChunkDesc> prefill_chunk;
     native::Buffer<CudaStepOut> results;
     std::array<Slot, max_tickets> slots;
     std::map<ProgramKey, Cached> graphs;
@@ -495,6 +557,7 @@ CudaExecutor::~CudaExecutor() = default;
 
 StepReplayBlock* CudaExecutor::descriptor() const noexcept { return impl_->block.data(); }
 StepBlock* CudaExecutor::step_descriptor() const noexcept { return impl_->x3_block.data(); }
+PrefillChunkDesc* CudaExecutor::prefill_chunk_descriptor() const noexcept { return impl_->prefill_chunk.data(); }
 CudaStepOut* CudaExecutor::output() const noexcept { return impl_->results.data(); }
 std::span<CudaStepOut> CudaExecutor::output_span() const noexcept { return impl_->results.span(); }
 
@@ -516,6 +579,11 @@ CudaTicket CudaExecutor::submit_x3_chain(const Program& program, const StepBlock
     return impl_->submit(program, first, step_descriptor(), steps, options);
 }
 
+CudaTicket CudaExecutor::submit_prefill_chunk(const Program& program, const PrefillChunkDesc& chunk,
+                                              CudaSubmitOptions options, const PrefillChunkLimits& limits) {
+    return impl_->submit_prefill_chunk(program, chunk, options, limits);
+}
+
 void CudaExecutor::prepare_resident(const Program& program, const CudaProgramBinding& binding) {
     (void)impl_->prepare_resident(program, binding);
 }
@@ -523,6 +591,14 @@ void CudaExecutor::prepare_resident(const Program& program, const CudaProgramBin
 void CudaExecutor::submit_resident(const Program& program, const CudaProgramBinding& binding, void* resident_stream,
                                    const std::function<void()>& prepare) {
     impl_->submit_resident(program, binding, static_cast<cudaStream_t>(resident_stream), prepare);
+}
+
+void CudaExecutor::submit_prefill_chunk_resident(const Program& program, const PrefillChunkDesc& chunk,
+                                                 const CudaProgramBinding& binding, void* resident_stream,
+                                                 const std::function<void()>& prepare,
+                                                 const PrefillChunkLimits& limits) {
+    impl_->submit_prefill_chunk_resident(program, chunk, binding, static_cast<cudaStream_t>(resident_stream), prepare,
+                                         limits);
 }
 
 bool CudaExecutor::poll(CudaTicket ticket, std::span<CudaStepOut> out) {

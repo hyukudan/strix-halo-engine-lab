@@ -31,6 +31,9 @@ struct BlockLut {
 // Retain the full output slot stride and the original LUT base for all other rows.
 void launch_sparse_partials(const attn::Queries& q, const attn::KeyBlock* blocks, const BlockLut* luts, unsigned nblocks, const attn::Partials& p,
                             unsigned slot0, unsigned* lut_errors, void* stream, unsigned first_row = 0);
+// Fused one-block sparse path: one key block covering all keys, normalised output directly (zero DRAM partials).
+void launch_sparse_fused(const attn::Queries& q, const attn::KeyBlock& block, const BlockLut& lut, const attn::Output& out,
+                         unsigned* lut_errors, void* stream);
 // Tests only: the same kernel with a 4-entry LDS stage, so lists longer than the stage exercise the global-read path.
 void launch_sparse_partials_small_stage_for_test(const attn::Queries& q, const attn::KeyBlock* blocks, const BlockLut* luts, unsigned nblocks,
                                                  const attn::Partials& p, unsigned slot0, unsigned* lut_errors, void* stream);

@@ -28,8 +28,10 @@ inline constexpr std::uint32_t lookup_buckets = 6;  // fresh: match 2-3, 4-7, 8-
 struct ProposerConfig {
     strix::lookup::IndexConfig index{1U << 17, 64};  // 128K tokens: prompt + output of every suite task
     std::uint32_t min_match = 2;                     // shortest fresh match proposed
-    std::uint32_t edit_copy_scan = 0;                // committed history to search on an ordinary lookup miss
+    std::uint32_t edit_copy_scan = 256;              // committed history to search on an ordinary lookup miss (0 disables)
     SamConfig dual_sam{};
+    bool counter_continuation = true;                // constant-step numeric/periodic counter fallback on lookup miss
+    bool defer_index = false;  // conditional lookup arm: replay commits on first use
 };
 
 class ContextProposer {
@@ -41,17 +43,23 @@ public:
     [[nodiscard]] Proposal propose(std::span<const std::uint32_t> extra, std::uint32_t max_len);
     // The same into a caller-owned proposal (its token storage is reused across steps).
     void propose(Proposal& out, std::span<const std::uint32_t> extra, std::uint32_t max_len);
-    [[nodiscard]] std::uint64_t tokens() const { return index_ ? index_->tokens() : sam_ ? sam_->tokens() : 0U; }
-    [[nodiscard]] std::size_t bytes() const { return index_ ? index_->bytes() : sam_ ? sam_->bytes() : 0U; }
+    [[nodiscard]] std::uint64_t tokens() const { return index_ ? index_->tokens() : sam_ ? sam_->tokens() : deferred_.size(); }
+    [[nodiscard]] std::size_t bytes() const { return index_ ? index_->bytes() : sam_ ? sam_->bytes() : deferred_.capacity() * sizeof(std::uint32_t); }
     [[nodiscard]] SamMode sam_mode() const noexcept { return config_.dual_sam.mode; }
     [[nodiscard]] SamRoute sam_route() const noexcept { return choice_.route; }
+    // A session may retain this immutable prefix and supply it on the next turn's first
+    // commit. sam_prefix_size checks tokens and limits. Never retain the mutable cursor,
+    // generation SAM or feedback across requests.
     [[nodiscard]] const SamPromptPtr& sam_prompt() const noexcept { return config_.dual_sam.prefix; }
     // Narrow the feedback to the rows actually delivered to the verifier.
     void observe_sam(std::uint32_t proposed, std::uint32_t accepted) noexcept;
     void reset_confidence() noexcept;
 
 private:
+    void materialize_index();
+    std::vector<std::uint32_t> deferred_;
     void propose_edit(Proposal& out, std::size_t max_len) const;
+    void propose_counter(Proposal& out, std::span<const std::uint32_t> extra, std::span<std::uint32_t> scratch) const;
 
     ProposerConfig config_;
     std::unique_ptr<strix::lookup::Index> index_;

@@ -85,6 +85,10 @@ struct ApiVisionConfig {
     // The callback must synchronize with the cache owner and finish withdrawal before returning;
     // the service media mutex does not protect runtime caches.
     std::function<void(std::uint64_t epoch)> on_epoch;
+    // When true, chat_media_text keeps each canonical media part as {"type":<kind>,"media":k} instead of
+    // rewriting it to a {"type":"text"} part (for chat templates that escape "<|" inside text parts while
+    // rendering media part types directly to their unescaped placeholder tokens).
+    bool chat_keep_media_part = false;
 };
 struct ApiChatPrompt {
     std::vector<std::uint32_t> tokens;
@@ -115,6 +119,17 @@ struct ApiRequestObservation {
     ApiTerminalData terminal;
 };
 
+// Additive prefix-cache eviction telemetry published in /api/status (`prefix_cache`).
+// Workers advance `eviction_epoch` monotonically whenever cached prefix blocks are evicted
+// (e.g. under LRU pressure) and report recently evicted 64-bit block chain hashes / digests
+// so ReplicaProxy can invoke ReplicaRouter::forget_prefix for the affected worker.
+struct PrefixCacheEvictionStatus {
+    std::uint64_t eviction_epoch = 0;
+    std::vector<std::uint64_t> evicted_chains;
+    std::vector<std::string> evicted_digests;
+    bool full_invalidation = false;
+};
+
 struct ApiConfig {
     DeploymentCallbacks deployment;
     std::shared_ptr<const ServeHealthRecord> health_record;
@@ -122,6 +137,14 @@ struct ApiConfig {
     const dist::Transport* pair_transport = nullptr; // outlives ApiService
     std::string model_id = "qwen3.8-flash-next";
     std::uint32_t default_max_tokens = 4096;
+    std::uint32_t planner_max_tokens = 512;
+    std::uint32_t skeleton_max_sections = 0; // 0 = auto (STRIX_SOT_MAX_SECTIONS or SkeletonOrchestrator::kDefaultMaxSections)
+    std::size_t skeleton_max_shell_bytes = 0; // 0 = auto (STRIX_SOT_MAX_SHELL_BYTES or scaled from kDefaultMaxShellBytes)
+    // Remote skeleton planner SSRF guard: per-request strix.planner_url is restricted to loopback
+    // http:// endpoints unless allow_remote_planner is true (or STRIX_ALLOW_REMOTE_PLANNER=1)
+    // or the URL matches configured planner_url (or STRIX_PLANNER_URL).
+    bool allow_remote_planner = false;
+    std::string planner_url;
     std::uint32_t http_slots = 0; // resolved capacity; zero leaves engine-specific headers unset
     bool thinking_loop_guard = false;  // greedy and sampled thinking requests
     std::string reasoning_closure_suffix = thinking_answer_separator;
@@ -211,6 +234,7 @@ struct ApiConfig {
     std::function<std::optional<DeviceMemoryStatus>()> device_memory_provider;
     std::function<std::optional<SpeculationStatus>()> speculation_provider;
     std::function<std::optional<TransportStatus>()> transport_provider;
+    std::function<std::optional<PrefixCacheEvictionStatus>()> prefix_cache_provider;
     // POST /admin/drain (authenticated): stop admitting and finish what runs; /health answers 503 "draining" after it.
     // Optional engine notification; shared admission draining is always installed.
     std::function<void()> on_drain;
@@ -241,6 +265,8 @@ struct ApiConfig {
     bool float_sampling_parameters = false;
     bool strict_context_limit = false;
     bool strict_request_json = false;
+    // Optional loaded steering/abliteration sidecar (false = OFF, default preserves EXACT bits).
+    bool steering_loaded = false;
     // Existing compact chat envelope conventions, selected only by an adopter.
     bool compact_chat_envelope = false;
     std::string chat_id_prefix = "chatcmpl-";
@@ -269,6 +295,18 @@ struct ApiConfig {
     ApiVisionConfig vision = {};
     // Must match the family parser, including any suffix supplied by the template.
     std::string reasoning_end_marker = "</think>";
+    // Optional Skeleton-of-Thought branch dispatcher for multi-node DP2/DPN cluster fan-out
+    // (e.g., from make_cluster_branch_dispatch or ReplicaProxy::make_skeleton_branch_dispatch).
+    // Unset preserves the exact local GenerationQueue path.
+    std::function<std::shared_ptr<GenerationTicket>(std::size_t, GenerationJob)> skeleton_branch_dispatch = {};
+    // Optional cluster-wide slot capacity when skeleton_branch_dispatch fans out across workers
+    // (0 = use http_slots).
+    std::uint32_t skeleton_cluster_slots = 0;
+    // Optional dynamic provider for cluster-wide skeleton slot capacity (e.g., returning healthy
+    // cluster slots when >= 2 replicas are healthy and 0 when degraded to single-node so
+    // effective_skeleton_slots falls back cleanly to local http_slots). When unset, static
+    // skeleton_cluster_slots is used.
+    std::function<std::uint32_t()> skeleton_cluster_slots_provider = {};
 };
 
 // Bind the serial CLI sampling contract to a generation service. A temperature

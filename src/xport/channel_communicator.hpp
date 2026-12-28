@@ -67,6 +67,9 @@ public:
         for (auto event : consumers_) runtime_.destroy(event);
     }
     bool active() const { return channel_ != nullptr; }
+    void set_next_direct_hint(std::size_t next_bytes) noexcept {
+        if (!channel_) legacy_->set_next_direct_hint(next_bytes);
+    }
     void drain() { if (channel_) { channel_->drain(); drained_ = true; } }
     // Sample only after drain's acquire of progress completion: Channel::stats
     // is otherwise mutable on the worker. The sink receives cumulative deltas

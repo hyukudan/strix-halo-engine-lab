@@ -80,6 +80,9 @@ struct TrellisHostBlob {
 // Reads an optional checkpoint source revision declared by a trellis pack directory (<dir>/source_revision.txt or
 // safetensors __metadata__ "general.source.revision" / "source_revision"). Returns empty string for legacy unversioned packs.
 [[nodiscard]] std::string trellis_pack_source_revision(const std::filesystem::path& dir);
+// A pack directory's fingerprint: "sha256-manifest:<hash>" of its SHA256 manifest (<dir>.sha256 next to it) when present,
+// else "files:<hash>" of its file names and sizes (with `recursive`, every file below it, by path relative to it).
+[[nodiscard]] std::string trellis_dir_fingerprint(const std::filesystem::path& dir, bool recursive = false);
 
 class TrellisPack {
 public:

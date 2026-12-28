@@ -28,21 +28,36 @@ if (Test-Path $argsFile) {
     }
 }
 if ($Binary -eq '') {
-    $metadata = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'share\strix\support\server.json') -Raw | ConvertFrom-Json
-    $Binary = $metadata.binary
+    $serverJson = Join-Path $PSScriptRoot 'share\strix\support\server.json'
+    if (Test-Path $serverJson) {
+        $metadata = Get-Content -LiteralPath $serverJson -Raw | ConvertFrom-Json
+        $Binary = $metadata.binary
+    } else {
+        $Binary = 'strix'
+    }
 }
 $exe = Join-Path $bin "$Binary.exe"
 if (-not (Test-Path $exe)) { throw "strix-start.ps1: no server binary '$Binary' in $bin" }
 
 $devices = Join-Path $ConfigDir 'devices.toml'
-if ((Test-Path $devices) -and -not ($argv.Contains('--devices') -or $argv.Contains('--device-id'))) {
-    $argv.Insert(0, $devices)
-    $argv.Insert(0, '--devices')
-}
 $toml = Join-Path $ConfigDir 'serve.toml'
-if ((Test-Path $toml) -and ((& $exe --help 2>&1 | Out-String) -match '--serve-config')) {
-    $argv.Insert(0, $toml)
-    $argv.Insert(0, '--serve-config')
+if ($Binary -eq 'strix') {
+    if ($argv.Count -eq 0 -or $argv[0] -ne 'serve') {
+        $argv.Insert(0, 'serve')
+    }
+    if ((Test-Path $toml) -and -not ($argv.Contains('--serve-config') -or $argv.Contains('--config'))) {
+        $argv.Insert(1, $toml)
+        $argv.Insert(1, '--serve-config')
+    }
+} else {
+    if ((Test-Path $devices) -and -not ($argv.Contains('--devices') -or $argv.Contains('--device-id'))) {
+        $argv.Insert(0, $devices)
+        $argv.Insert(0, '--devices')
+    }
+    if ((Test-Path $toml) -and -not $argv.Contains('--serve-config') -and ((& $exe --help 2>&1 | Out-String) -match '--serve-config')) {
+        $argv.Insert(0, $toml)
+        $argv.Insert(0, '--serve-config')
+    }
 }
 
 if ($Console) {

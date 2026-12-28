@@ -109,10 +109,14 @@ int main() {
         on.enabled = true;
         check(!on.after_commit() && on.pending, "on: the commit returns with the tail pending");
         check(on.verify_needs_sync(), "on: verify synchronises a pending tail");
+        check(on.verify_overlap_ok(false, false), "on: verify may overlap a pending tail alone");
+        check(!on.verify_overlap_ok(false, true), "on: other in-flight work stops verify overlap");
+        check(on.verify_overlap_ok(true, true), "on: idle stream always allows verify");
         check(on.draft_replay_ok(false, false), "on: the tail alone does not stop a drafter replay");
         check(!on.draft_replay_ok(false, true), "on: other in-flight work stops it");
         on.synced();
         check(!on.pending && !on.draft_replay_ok(false, false), "synced: busy stream with no tail is not vouched for");
+        check(!on.verify_overlap_ok(false, false), "synced: busy stream with no tail stops verify overlap");
     }
     {  // --all-on record: an entry with no decode steps declines an exported switch, and says so
 #if defined(_WIN32)

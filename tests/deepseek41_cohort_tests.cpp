@@ -390,6 +390,35 @@ void test_stepped_joiner(bool pieces) {
     }
 }
 
+// Co-arrived long prompts (> burst_rows and > prompt_piece_rows) under ds41_cohort_scheduling finish prefill back to
+// back before the first decode round (no stepped-task interleaving or mid-decode stalls); IDs == solo.
+void test_long_burst_admission() {
+    SteppingOps ops(4, 48U);
+    auto cfg = config(4, 7);
+    cfg.prompt_piece_rows = 64U;
+    cfg.group = {.members = 4U, .rows = 128U, .member_rows = 128U, .passes = 1U,
+                 .burst_rows = 128U, .burst_requires_admission = true};
+    cfg.group_policy.max_rows = 128U;
+    cfg.group_policy.short_rows = 128U;
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    const auto sched = ds::ds41_cohort_scheduling(cfg);
+    check(sched.burst_admission && sched.prompt_slice_decoding == 64U, "long burst: burst_admission and pieces bound");
+    CohortDecoder dec(*backend, sched);
+    std::vector<CohortRequest> reqs;
+    for (std::uint32_t i = 0; i < 4U; ++i) reqs.push_back(request(60U + i, prompt_of(300U + i * 5U, i + 1U), 8U));
+    for (const auto& r : reqs) dec.submit(r);
+    dec.run();
+    const auto res = dec.take_finished();
+    check(res.size() == reqs.size(), "long burst: every request finished");
+    for (const auto& r : res) {
+        const auto& q = reqs.at(r.id - 60U);
+        check(r.error.empty() && r.ids == solo(q.prompt, static_cast<std::uint32_t>(q.max_tokens)),
+              "long burst: ids == solo for " + std::to_string(r.id));
+    }
+    check(ops.begins == 0U && ops.steps_inside == 0U,
+          "long burst: co-arrived >burst_rows prompts prefill whole before decode starts");
+}
+
 // Burst prefix sharing beside bounded pieces: the producer runs the unbounded schedule's call up to its checkpoint (a
 // whole call, the slot holds the state there), the followers restore it; ids == solo.
 void test_burst_prefix_pieces() {
@@ -2415,12 +2444,18 @@ void test_dynamic_slot_draft_gate() {
         cfg.dynamic_draft_gate = true;
         const auto sched = ds::ds41_cohort_scheduling(cfg);
         const auto& g = sched.slot_draft_gate;
-        check(g.enabled && g.min_lanes == 4U && g.routed_experts == 384U && g.active_experts == 6U,
-              "DS41 dynamic draft gate binds model MoE geometry");
+        check(g.enabled && g.source_aware && g.min_lanes == 4U && g.routed_experts == 384U && g.active_experts == 6U,
+              "DS41 dynamic draft gate binds model MoE geometry and source awareness");
+        check(sched.device_draft_max_live == sv::kLaneSpecRegimeMaxLive,
+              "DS41 dynamic draft gate caps paid DSpark at <= 4 live lanes");
+        check(!sched.max_draft_by_live.empty() && sched.max_draft_by_live.back() != 0U &&
+                  sched.max_draft_by_live.size() == cfg.row_limit - 1U,
+              "DS41 dynamic draft gate keeps lookup drafts open without a trailing zero cap");
+        check(g.busy_rows == cfg.row_limit, "DS41 dynamic draft gate derives busy_rows from row_limit");
 
-        check(g.limit_rows(4U, 4U, 16U) == 16U && g.limit_rows(5U, 5U, 16U) == 12U &&
-              g.limit_rows(8U, 8U, 8U) == 8U && g.limit_rows(14U, 14U, 16U) == 14U,
-              "busy gate preserves anchors and tighter backend limits");
+        check(g.limit_rows(4U, 4U, 16U) == 16U && g.limit_rows(5U, 5U, 16U) == 16U &&
+              g.limit_rows(8U, 8U, 8U) == 8U && g.limit_rows(14U, 14U, 16U) == 16U,
+              "busy gate derives row ceiling from row_limit and preserves tighter backend limits");
         const sv::CycleCost prior{};
         const sv::SlotDraftGateLiveCost no_live{};
         const auto price4 = sv::resolve_slot_draft_gate_price(g, 4U, prior, no_live, false);
@@ -2436,6 +2471,8 @@ void test_dynamic_slot_draft_gate() {
             for (std::size_t i = 0; i < ewm.size(); ++i) {
                 states[i].ewma = ewm[i];
                 states[i].observations = g.warmup_samples + 5U;
+                states[i].device_draft.ewma = ewm[i];
+                states[i].device_draft.observations = g.warmup_samples + 5U;
             }
             return states;
         };
@@ -2450,7 +2487,8 @@ void test_dynamic_slot_draft_gate() {
             auto st = make_states(std::vector<double>(8U, 0.50));
             std::vector<std::uint32_t> rooms(8U, 1U);
             std::vector<std::uint8_t> reprobes(8U, 0U);
-            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes);
+            std::vector<sv::SlotDraftSource> sources(8U, sv::SlotDraftSource::device_draft);
+            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes, sources);
             check(res.admitted == 0U && res.gated == 8U && res.reprobes == 0U,
                   "C8 all-prose gates all 8 slots to plain");
             check(std::ranges::all_of(rooms, [](auto r) { return r == 0U; }), "C8 all-prose rooms are 0");
@@ -2461,7 +2499,8 @@ void test_dynamic_slot_draft_gate() {
             auto st = make_states({0.90, 0.45, 0.90, 0.45, 0.90, 0.45, 0.90, 0.45});
             std::vector<std::uint32_t> rooms(8U, 1U);
             std::vector<std::uint8_t> reprobes(8U, 0U);
-            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes);
+            std::vector<sv::SlotDraftSource> sources(8U, sv::SlotDraftSource::device_draft);
+            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes, sources);
             check(res.admitted == 4U && res.gated == 4U && res.reprobes == 0U,
                   "C8 mixed admits only the 4 high-acceptance slots");
             for (std::size_t i = 0; i < 8U; ++i)
@@ -2473,7 +2512,8 @@ void test_dynamic_slot_draft_gate() {
             auto st = make_states(std::vector<double>(8U, 0.90));
             std::vector<std::uint32_t> rooms(8U, 1U);
             std::vector<std::uint8_t> reprobes(8U, 0U);
-            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes);
+            std::vector<sv::SlotDraftSource> sources(8U, sv::SlotDraftSource::device_draft);
+            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes, sources);
             check(res.admitted == 8U && res.gated == 0U, "C8 all-code admits all 8 slots");
         }
 
@@ -2482,7 +2522,8 @@ void test_dynamic_slot_draft_gate() {
             auto st = make_states({0.85, 0.40, 0.85, 0.40});
             std::vector<std::uint32_t> rooms(4U, 3U);
             std::vector<std::uint8_t> reprobes(4U, 0U);
-            const auto res = gate.apply(g, 4U, rooms, ptrs(st), price4, reprobes);
+            std::vector<sv::SlotDraftSource> sources(4U, sv::SlotDraftSource::device_draft);
+            const auto res = gate.apply(g, 4U, rooms, ptrs(st), price4, reprobes, sources);
             check(res.admitted == 2U && res.gated == 2U, "C4 mixed admits only the 2 high-acceptance slots");
             check(rooms[0] == 3U && rooms[1] == 0U && rooms[2] == 3U && rooms[3] == 0U,
                   "C4 mixed preserves depth on admitted slots and zeros gated slots");
@@ -2495,7 +2536,8 @@ void test_dynamic_slot_draft_gate() {
             auto st = make_states(std::vector<double>(8U, 0.50));
             std::vector<std::uint32_t> rooms(8U, 1U);
             std::vector<std::uint8_t> reprobes(8U, 0U);
-            const auto res = gate.apply(g, 8U, rooms, ptrs(st), live_price, reprobes);
+            std::vector<sv::SlotDraftSource> sources(8U, sv::SlotDraftSource::device_draft);
+            const auto res = gate.apply(g, 8U, rooms, ptrs(st), live_price, reprobes, sources);
             check(res.admitted == 8U && res.gated == 0U,
                   "live measured low marginal row cost admits slots when route overlap makes drafting profitable");
         }
@@ -2506,7 +2548,8 @@ void test_dynamic_slot_draft_gate() {
             for (auto& s : st) s.gated_rounds = g.reprobe_interval;
             std::vector<std::uint32_t> rooms(8U, 1U);
             std::vector<std::uint8_t> reprobes(8U, 0U);
-            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes);
+            std::vector<sv::SlotDraftSource> sources(8U, sv::SlotDraftSource::device_draft);
+            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes, sources);
             check(res.reprobes == 1U && res.gated == 7U && reprobes[0] == 1U && rooms[0] == 1U,
                   "periodic re-probe admits at most one due gated lane per round");
             // On a re-probe hit, next_reprobe shortens for rapid prose->code recovery.
@@ -2549,7 +2592,6 @@ void test_dynamic_slot_draft_gate() {
 
     const auto run_c8 = [&](std::uint32_t high_mask, bool gate_on, bool exact_sched) {
         ControlledDraftOps ops(8U, high_mask);
-        if (gate_on) ops.row_limit = 12U;
         auto cfg = draft_config(1U);
         cfg.context_draft = false;
         cfg.dynamic_draft_gate = gate_on;
@@ -2558,6 +2600,7 @@ void test_dynamic_slot_draft_gate() {
         sched.learn_cost = false;
         sched.round_arms.enabled = false;
         sched.exact_schedule = exact_sched;
+        sched.device_draft_max_live = 0U;  // paid-draft gate test exercises 8 live lanes without the <=4 DSpark cap
         CohortDecoder dec(*backend, sched);
         dec.set_fake_clock(1.0);
         std::vector<Rows> expected;
@@ -2614,10 +2657,623 @@ void test_dynamic_slot_draft_gate() {
     }
 }
 
+void test_source_aware_draft_gate() {
+    // 1. Unit tests: separate EWMAs, zero draft cost for lookup, lookup admitted when device_draft is declined.
+    {
+        sv::SlotDraftGateConfig g;
+        g.enabled = true;
+        g.source_aware = true;
+        g.min_lanes = 4U;
+        g.warmup_samples = 2U;
+        g.ewma_alpha = 0.25;
+        g.reprobe_interval = 0U;
+        g.margin = 0.02;
+
+        // Legacy mode (source_aware = false) leaves per-source stats untouched and updates single EWMA.
+        {
+            sv::SlotDraftGateConfig legacy = g;
+            legacy.source_aware = false;
+            sv::SlotDraftGateState st;
+            st.observe(true, legacy, sv::SlotDraftSource::lookup);
+            st.observe(false, legacy, sv::SlotDraftSource::device_draft);
+            check(st.observations == 2U && st.lookup.observations == 0U && st.device_draft.observations == 0U,
+                  "source_aware=false keeps legacy single-EWMA behavior");
+        }
+
+        // Source-aware mode tracks lookup and device_draft EWMAs independently.
+        {
+            sv::SlotDraftGateState st;
+            for (int i = 0; i < 6; ++i) st.observe(true, g, sv::SlotDraftSource::lookup);
+            for (int i = 0; i < 6; ++i) st.observe(false, g, sv::SlotDraftSource::device_draft);
+            check(st.lookup.observations == 6U && st.device_draft.observations == 6U,
+                  "source-aware observations increment independently");
+            check(st.ewma_for(sv::SlotDraftSource::lookup, g) > 0.99 &&
+                      st.ewma_for(sv::SlotDraftSource::device_draft, g) < 0.01,
+                  "source-aware EWMAs isolate lookup hits from device_draft misses");
+            check(!st.warming_up(g, sv::SlotDraftSource::lookup) &&
+                      !st.warming_up(g, sv::SlotDraftSource::device_draft),
+                  "source-aware warmup completes per source");
+            sv::SlotDraftGateState half;
+            for (int i = 0; i < 2; ++i) half.observe(true, g, sv::SlotDraftSource::lookup);
+            check(!half.warming_up(g, sv::SlotDraftSource::lookup) &&
+                      half.warming_up(g, sv::SlotDraftSource::device_draft),
+                  "lookup warmup does not warm up device_draft");
+        }
+
+        // Zero draft cost for lookup drafts lowers its marginal threshold vs device_draft.
+        sv::SlotDraftGatePrice price;
+        price.plain_cost = 100.0;
+        price.extra_row_cost = 2.0;      // DeltaU * e + row
+        price.draft_fixed_cost = 10.4;   // measured single DSpark cost
+        price.draft_slot_cost = 1.5;     // per-slot draft cost
+        check(price.marginal_row_cost(sv::SlotDraftSource::lookup) == 2.0 &&
+                  price.fixed_draft_cost(sv::SlotDraftSource::lookup) == 0.0 &&
+                  price.marginal_row_cost(sv::SlotDraftSource::device_draft) == 3.5 &&
+                  price.fixed_draft_cost(sv::SlotDraftSource::device_draft) == 10.4,
+              "lookup charges zero fixed and per-slot draft cost");
+        const double theta_lookup = price.marginal_threshold(32U, g.margin, sv::SlotDraftSource::lookup);
+        const double theta_device = price.marginal_threshold(32U, g.margin, sv::SlotDraftSource::device_draft);
+        check(theta_lookup < theta_device,
+              "lookup marginal acceptance threshold is strictly lower than device_draft threshold");
+
+        // At B=32 with equal acceptance (0.75), lookup lanes are admitted while device_draft lanes are declined.
+        {
+            sv::SlotDraftGate gate;
+            std::vector<sv::SlotDraftGateState> states(32U);
+            std::vector<sv::SlotDraftGateState*> state_ptrs(32U);
+            std::vector<sv::SlotDraftSource> sources(32U);
+            std::vector<std::uint32_t> rooms(32U, 1U);
+            std::vector<std::uint8_t> reprobes(32U, 0U);
+            for (std::size_t i = 0U; i < 32U; ++i) {
+                const bool is_lookup = (i % 2U) == 0U;
+                sources[i] = is_lookup ? sv::SlotDraftSource::lookup : sv::SlotDraftSource::device_draft;
+                states[i].lookup.ewma = 0.75;
+                states[i].lookup.observations = 10U;
+                states[i].device_draft.ewma = 0.75;
+                states[i].device_draft.observations = 10U;
+                state_ptrs[i] = &states[i];
+            }
+            const auto res = gate.apply(g, 32U, rooms, state_ptrs, price, reprobes, sources);
+            check(res.admitted == 16U && res.gated == 16U,
+                  "source-aware gate admits all 16 lookup lanes and declines all 16 device_draft lanes");
+            for (std::size_t i = 0U; i < 32U; ++i) {
+                const std::uint32_t expected_room = (i % 2U) == 0U ? 1U : 0U;
+                check(rooms[i] == expected_room, "lookup lanes keep room while device_draft lanes are gated");
+            }
+        }
+    }
+
+    // 2. Cohort integration: device_draft_max_live=4 stops paid device drafts at C8 while lookup drafts keep running.
+    {
+        auto run_cap = [](std::uint32_t dev_max_live) {
+            DraftOps ops(8U, 0U, 1U);
+            auto cfg = draft_config(1U);
+            cfg.context_draft = true;
+            cfg.dynamic_draft_gate = false;
+            auto backend = ds::make_ds41_cohort(ops, cfg);
+            auto sched = ds::ds41_cohort_scheduling(cfg);
+            sched.learn_cost = false;
+            sched.round_arms.enabled = false;
+            sched.exact_schedule = true;
+            sched.device_draft_max_live = dev_max_live;
+            CohortDecoder dec(*backend, sched);
+            dec.set_fake_clock(1.0);
+            std::vector<Rows> expected;
+            for (std::uint32_t i = 0U; i < 8U; ++i) {
+                const Rows half = prompt_of(12U, i);
+                Rows p = half;
+                p.insert(p.end(), half.begin(), half.end());
+                expected.push_back(solo(p, 24U));
+                dec.submit(request(i + 1U, p, 24U));
+            }
+            dec.run();
+            const auto finished = dec.take_finished();
+            check(finished.size() == 8U, "device_draft_max_live C8: all 8 requests finished");
+            std::uint64_t total_drafted = 0U, total_accepted = 0U;
+            for (const auto& r : finished) {
+                check(r.error.empty() && r.ids == expected.at(static_cast<std::size_t>(r.id - 1U)),
+                      "device_draft_max_live C8: emitted IDs equal exact solo reference");
+                total_drafted += r.drafted;
+                total_accepted += r.accepted;
+            }
+            return std::tuple{ops.draft_calls, total_drafted, total_accepted};
+        };
+
+        const auto [uncapped_drafts, uncapped_drafted, uncapped_accepted] = run_cap(0U);
+        const auto [capped_drafts, capped_drafted, capped_accepted] = run_cap(4U);
+        (void)uncapped_drafted;
+        (void)uncapped_accepted;
+        check(uncapped_drafts > 0U, "default device_draft_max_live=0 runs device drafts at C8");
+        check(capped_drafts == 0U && capped_drafted > 0U,
+              "device_draft_max_live=4 skips paid device drafts at C8 while preserving exact lookup drafting");
+        check(capped_accepted <= capped_drafted,
+              "device_draft_max_live=4 accepted lookup drafts stay bounded by drafted count");
+    }
+
+    // 3. Cohort integration: source_aware=true on a mixed copy/prose C8 cohort preserves exact solo IDs.
+    {
+        DraftOps ops(8U, 0U, 1U);
+        ops.row_limit = 12U;
+        auto cfg = draft_config(1U);
+        cfg.context_draft = true;
+        cfg.dynamic_draft_gate = true;
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        auto sched = ds::ds41_cohort_scheduling(cfg);
+        sched.learn_cost = false;
+        sched.round_arms.enabled = false;
+        sched.exact_schedule = true;
+        sched.slot_draft_gate.source_aware = true;
+        sched.device_draft_max_live = 4U;
+        CohortDecoder dec(*backend, sched);
+        dec.set_fake_clock(1.0);
+        std::vector<Rows> expected;
+        for (std::uint32_t i = 0U; i < 8U; ++i) {
+            Rows p;
+            if (i < 4U) {
+                const Rows half = prompt_of(12U, i);
+                p = half;
+                p.insert(p.end(), half.begin(), half.end());
+            } else {
+                p = prompt_of(24U, i + 10U);
+            }
+            expected.push_back(solo(p, 32U));
+            dec.submit(request(i + 1U, p, 32U));
+        }
+        dec.run();
+        const auto finished = dec.take_finished();
+        check(finished.size() == 8U, "source_aware C8: all 8 requests finished");
+        for (const auto& r : finished) {
+            check(r.error.empty() && r.ids == expected.at(static_cast<std::size_t>(r.id - 1U)),
+                  "source_aware C8: emitted IDs equal exact solo reference");
+        }
+        check(ops.draft_calls == 0U, "source_aware C8 with device_draft_max_live=4 avoids paid device drafts");
+    }
+}
+
+void test_ds41_lookup_limits_and_batched_proposals() {
+    // 1. Wide scheduling config with dynamic_draft_gate enabled vs disabled (default unchanged).
+    for (const auto width : {32U, 64U}) {
+        auto cfg = draft_config(2U);
+        cfg.slots = width;
+        cfg.row_limit = width;
+        cfg.draft_live = sv::kLaneSpecRegimeMaxLive;
+        cfg.context_draft = true;
+
+        cfg.dynamic_draft_gate = false;
+        const auto off = ds::ds41_cohort_scheduling(cfg);
+        check(!off.slot_draft_gate.enabled && !off.slot_draft_gate.source_aware,
+              "default dynamic_draft_gate=false keeps gate disabled");
+        check(off.device_draft_max_live == 0U, "default dynamic_draft_gate=false leaves device_draft_max_live at 0");
+        check(off.max_draft_by_live.size() == sv::kLaneSpecRegimeMaxLive + 1U && off.max_draft_by_live.back() == 0U,
+              "default dynamic_draft_gate=false preserves trailing zero cap");
+
+        cfg.dynamic_draft_gate = true;
+        const auto on = ds::ds41_cohort_scheduling(cfg);
+        check(on.slot_draft_gate.enabled && on.slot_draft_gate.source_aware,
+              "dynamic_draft_gate=true enables source_aware gate");
+        check(on.device_draft_max_live == sv::kLaneSpecRegimeMaxLive,
+              "dynamic_draft_gate=true caps paid DSpark at <= 4 live lanes");
+        check(on.slot_draft_gate.busy_rows == width,
+              "dynamic_draft_gate=true derives busy_rows from row_limit");
+        check(on.slot_draft_gate.limit_rows(width / 2U, width / 2U, width) == width,
+              "dynamic_draft_gate=true allows drafting when spare rows exist at wide C");
+        check(on.max_draft_by_live.size() == width - 1U && on.max_draft_by_live.back() >= 1U,
+              "dynamic_draft_gate=true removes trailing zero cap for free lookup");
+    }
+
+    // 1b. Opt-in hybrid lookup via STRIX_SERVE_LOOKUP_MAX_LIVE (dynamic_draft_gate=false) and
+    //     configurable lane-spec regime ceiling via STRIX_SERVE_LANE_SPEC_MAX_LIVE.
+    {
+        struct ScopedDs41Env {
+            const char* name;
+            explicit ScopedDs41Env(const char* n, const char* v) : name(n) { set(v); }
+            ~ScopedDs41Env() { set(nullptr); }
+            void set(const char* v) const {
+#ifdef _WIN32
+                _putenv_s(name, v ? v : "");
+#else
+                if (v) setenv(name, v, 1);
+                else unsetenv(name);
+#endif
+            }
+        };
+        {
+            const ScopedDs41Env env_lookup("STRIX_SERVE_LOOKUP_MAX_LIVE", "24");
+            auto cfg = draft_config(2U);
+            cfg.slots = 32U;
+            cfg.row_limit = 32U;
+            cfg.draft_live = sv::kLaneSpecRegimeMaxLive;
+            cfg.context_draft = true;
+            cfg.dynamic_draft_gate = false;
+            const auto sched = ds::ds41_cohort_scheduling(cfg);
+            check(!sched.slot_draft_gate.enabled,
+                  "STRIX_SERVE_LOOKUP_MAX_LIVE with dynamic_draft_gate=false keeps slot_draft_gate off");
+            check(sched.device_draft_max_live == sv::kLaneSpecRegimeMaxLive,
+                  "STRIX_SERVE_LOOKUP_MAX_LIVE keeps paid DSpark capped at regime (4)");
+            check(sched.max_draft_by_live.size() == 25U && sched.max_draft_by_live[23U] >= 1U &&
+                  sched.max_draft_by_live.back() == 0U,
+                  "STRIX_SERVE_LOOKUP_MAX_LIVE=24 opens free lookup for C=5..24 with trailing 0");
+        }
+        {
+            const ScopedDs41Env env_regime("STRIX_SERVE_LANE_SPEC_MAX_LIVE", "8");
+            auto cfg = draft_config(2U);
+            cfg.slots = 32U;
+            cfg.row_limit = 32U;
+            cfg.draft_live = 0U;
+            cfg.context_draft = true;
+            cfg.dynamic_draft_gate = true;
+            const auto sched = ds::ds41_cohort_scheduling(cfg);
+            check(sched.device_draft_max_live == 8U,
+                  "dynamic_draft_gate=true respects STRIX_SERVE_LANE_SPEC_MAX_LIVE=8");
+            check(sched.slot_draft_gate.busy_lanes == 9U,
+                  "dynamic_draft_gate=true derives busy_lanes from configurable device_draft_max_live");
+        }
+    }
+
+    // 2. propose_slots splits >16 lanes into batches of up to 16 preserving exact lane order and parity.
+    {
+        constexpr std::uint32_t lanes = 20U;
+        DraftOps ops(lanes, 0U, 1U);
+        ops.row_limit = 32U;
+        auto cfg = draft_config(1U);
+        cfg.slots = lanes;
+        cfg.row_limit = 32U;
+        cfg.context_draft = true;
+        ds::Ds41CohortDecoder<DraftOps> decoder(ops, cfg);
+        std::vector<sv::CohortProposal> batch;
+        batch.reserve(lanes);
+        for (std::uint32_t slot = 0U; slot < lanes; ++slot) {
+            const Rows prompt = prompt_of(6U, slot);
+            const auto first = decoder.prefill_slot_first(slot, prompt, true);
+            batch.push_back({slot, 1U, 0U, static_cast<std::uint64_t>(prompt.size()), first});
+        }
+        decoder.propose_slots(batch);
+        check(ops.draft_calls == lanes, "propose_slots(>16): drafts every lane across split batches without throwing");
+        for (std::uint32_t slot = 0U; slot < lanes; ++slot) {
+            std::vector<std::uint32_t> tokens;
+            std::vector<double> probs;
+            decoder.propose_slot(slot, 1U, tokens, probs);
+            const Rows prompt = prompt_of(6U, slot);
+            const auto expected = synthetic_draft(prompt, next_id(prompt));
+            check(tokens.size() == 1U && probs.size() == 1U && tokens[0] == expected.tokens[1U],
+                  "propose_slots(>16): split-batch proposal matches lane's exact synthetic draft");
+        }
+    }
+}
+
+void test_ds41_fork_slot() {
+    struct ScopedEnv {
+        std::string name;
+        bool had = false;
+        std::string prev;
+        static void assign(const char* k, const char* v) {
+#ifdef _WIN32
+            ::_putenv_s(k, v ? v : "");
+#else
+            if (v) ::setenv(k, v, 1);
+            else ::unsetenv(k);
+#endif
+        }
+        ScopedEnv(const char* k, const char* v) : name(k) {
+            if (const char* cur = strix::envcfg::lookup_unrecorded(k)) {
+                had = true;
+                prev = cur;
+            }
+            assign(k, v);
+        }
+        ~ScopedEnv() { assign(name.c_str(), had ? prev.c_str() : nullptr); }
+    };
+
+    struct ForkOps : FakeOps {
+        using FakeOps::FakeOps;
+        std::uint64_t forks = 0;
+        bool refuse_fork = false;
+        bool throw_fork = false;
+
+        bool fork_slot(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) {
+            check(reserved.at(dst) && ctx[dst].empty(), "ops.fork_slot: dst must be freshly reserved");
+            if (throw_fork) throw std::runtime_error("device fork failure");
+            if (refuse_fork || src == dst || !reserved.at(src) || ctx[src].size() != rows) return false;
+            ctx[dst] = ctx[src];
+            ++forks;
+            return true;
+        }
+    };
+
+    // 1. Ops without fork_slot: FixedKvCohort::fork_slot falls back to capture+restore and enforces all guards.
+    {
+        const ScopedEnv clear_gpu("STRIX_DS41_GPU_FORK_SLOT", nullptr);
+        FakeOps ops(4U);
+        auto cfg = config(4U, 7U);
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        check(backend->supports_lane_fork(), "ds41 fork_slot: advertises supports_lane_fork");
+        const auto prefix = prompt_of(16U, 3U);
+        const auto suffix = prompt_of(5U, 9U);
+        Rows full = prefix;
+        full.insert(full.end(), suffix.begin(), suffix.end());
+        backend->prefill(0U, prefix, true);
+        check(!backend->fork_slot(0U, 0U, prefix.size()), "ds41 fork_slot: self-fork refused");
+        check(!backend->fork_slot(0U, 1U, 0U), "ds41 fork_slot: zero rows refused");
+        check(!backend->fork_slot(0U, 1U, prefix.size() - 1U), "ds41 fork_slot: non-position frontier refused");
+        check(!backend->fork_slot(2U, 1U, prefix.size()), "ds41 fork_slot: unusable src refused");
+        check(backend->fork_slot(0U, 1U, prefix.size()) && ops.captures == 1U && ops.restores == 1U,
+              "ds41 fork_slot: ops without fork_slot uses capture+restore fallback");
+        backend->prefill(1U, suffix, false);
+        check(ops.ctx[1U] == full, "ds41 fork_slot: fallback continuation matches full prompt context");
+        // After a decode row with max_draft > 0, prompt-incompatible state must fail closed.
+        ds::Ds41CohortDecoder<FakeOps> raw_dec(ops, cfg);
+        const auto first = raw_dec.prefill_slot_first(2U, prefix, true);
+        Rows out(1U);
+        raw_dec.decode_slots({2U}, std::span<const std::uint32_t>(&first, 1U), out);
+        check(!raw_dec.fork_slot(2U, 3U, prefix.size() + 1U),
+              "ds41 fork_slot: speculative reply state refused");
+    }
+
+    // 2. Ops with fork_slot: default OFF preserves capture+restore parity; opt-in STRIX_DS41_GPU_FORK_SLOT=1
+    // uses direct ops.fork_slot with zero capture/restore round-trip.
+    {
+        const ScopedEnv default_off("STRIX_DS41_GPU_FORK_SLOT", nullptr);
+        ForkOps ops(4U);
+        auto cfg = config(4U, 0U);
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        const auto prefix = prompt_of(12U, 4U);
+        backend->prefill(0U, prefix, true);
+        check(backend->fork_slot(0U, 1U, prefix.size()) && ops.forks == 0U && ops.captures == 1U && ops.restores == 1U,
+              "ds41 fork_slot: default OFF preserves capture+restore path");
+    }
+    {
+        const ScopedEnv gpu_on("STRIX_DS41_GPU_FORK_SLOT", "1");
+        ForkOps ops(4U);
+        auto cfg = config(4U, 0U);
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        const auto prefix = prompt_of(12U, 5U);
+        const auto tail = prompt_of(4U, 8U);
+        Rows full = prefix;
+        full.insert(full.end(), tail.begin(), tail.end());
+        backend->prefill(0U, prefix, true);
+        check(backend->fork_slot(0U, 1U, prefix.size()) && ops.forks == 1U && ops.captures == 0U && ops.restores == 0U,
+              "ds41 fork_slot: STRIX_DS41_GPU_FORK_SLOT=1 uses direct ops.fork_slot without capture/restore");
+        backend->prefill(1U, tail, false);
+        check(ops.ctx[1U] == full, "ds41 fork_slot: GPU fork continuation matches full prompt context");
+        // Refused ops.fork_slot leaves dst fresh at pos 0 (usable for cold prefill).
+        ops.refuse_fork = true;
+        check(!backend->fork_slot(0U, 2U, prefix.size()), "ds41 fork_slot: refused ops.fork_slot fails closed");
+        backend->prefill(2U, full, true);
+        check(ops.ctx[2U] == full, "ds41 fork_slot: slot remains cold-prefillable after refused GPU fork");
+        // Throwing ops.fork_slot propagates and marks dst unusable until re-reserved.
+        ops.refuse_fork = false;
+        ops.throw_fork = true;
+        bool threw = false;
+        try {
+            (void)backend->fork_slot(0U, 3U, prefix.size());
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, "ds41 fork_slot: throwing ops.fork_slot propagates");
+        ops.throw_fork = false;
+        backend->prefill(3U, full, true);
+        check(ops.ctx[3U] == full, "ds41 fork_slot: slot recovers on next fresh prefill after throwing GPU fork");
+    }
+
+    // 3. Invalid STRIX_DS41_GPU_FORK_SLOT throws std::invalid_argument loudly.
+    {
+        const ScopedEnv bad_flag("STRIX_DS41_GPU_FORK_SLOT", "bogus");
+        ForkOps ops(2U);
+        auto cfg = config(2U, 0U);
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        const auto prefix = prompt_of(8U, 1U);
+        backend->prefill(0U, prefix, true);
+        bool threw = false;
+        try {
+            (void)backend->fork_slot(0U, 1U, prefix.size());
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "ds41 fork_slot: invalid STRIX_DS41_GPU_FORK_SLOT throws");
+    }
+
+    // 4. End-to-end CohortDecoder sibling fork_frontier with STRIX_DS41_GPU_FORK_SLOT=1.
+    {
+        const ScopedEnv gpu_on("STRIX_DS41_GPU_FORK_SLOT", "1");
+        ForkOps ops(4U);
+        auto cfg = config(4U, 0U);
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        auto sched = ds::ds41_cohort_scheduling(cfg);
+        CohortDecoder decoder(*backend, sched);
+        const auto shared = prompt_of(16U, 6U);
+        const auto frontier = std::make_shared<const std::size_t>(shared.size());
+        Rows p0 = shared, p1 = shared;
+        p0.insert(p0.end(), {1U, 2U, 3U});
+        p1.insert(p1.end(), {4U, 5U, 6U});
+        auto r0 = request(10U, p0, 6U);
+        auto r1 = request(11U, p1, 6U);
+        r0.fork_frontier = frontier;
+        r1.fork_frontier = frontier;
+        decoder.submit(r0);
+        decoder.submit(r1);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 2U, "ds41 fork_slot e2e: both siblings finished");
+        check(ops.forks == 1U && ops.captures == 0U && ops.restores == 0U,
+              "ds41 fork_slot e2e: sibling forked via GPU D2D without capture/restore");
+        for (const auto& r : results) {
+            const auto& prompt = (r.id == 10U) ? p0 : p1;
+            check(r.error.empty() && r.ids == solo(prompt, 6U),
+                  "ds41 fork_slot e2e: sibling output matches exact solo IDs");
+            if (r.id == 11U) check(r.restored == shared.size(), "ds41 fork_slot e2e: sibling reports restored frontier");
+        }
+    }
+
+    // 5. End-to-end ReplicatedCohort + follow_cohort forwards supports_lane_fork() and replicates fork_lane_from().
+    {
+        const ScopedEnv gpu_on("STRIX_DS41_GPU_FORK_SLOT", "1");
+        auto [lead, follow] = host_pair();
+        ForkOps ops0(4U), ops1(4U);
+        auto cfg0 = config(4U, 0U);
+        auto cfg1 = cfg0;
+        cfg1.rank = 1U;
+        auto local = ds::make_ds41_cohort(ops0, cfg0);
+        auto remote = ds::make_ds41_cohort(ops1, cfg1);
+        const auto rep_opts0 = ds::ds41_cohort_replica(cfg0, 0U, *lead, "ds41-host");
+        const auto rep_opts1 = ds::ds41_cohort_replica(cfg1, 0U, *follow, "ds41-host");
+        sv::ReplicatedCohort pair(*local, *lead, rep_opts0);
+        auto replica = std::async(std::launch::async, [&] { return sv::follow_cohort(*remote, *follow, rep_opts1); });
+        try {
+            check(pair.supports_lane_fork(), "replicated ds41 fork_slot: ReplicatedCohort advertises supports_lane_fork");
+            auto sched = ds::ds41_cohort_scheduling(cfg0);
+            CohortDecoder decoder(pair, sched);
+            const auto shared = prompt_of(16U, 6U);
+            const auto frontier = std::make_shared<const std::size_t>(shared.size());
+            Rows p0 = shared, p1 = shared;
+            p0.insert(p0.end(), {1U, 2U, 3U});
+            p1.insert(p1.end(), {4U, 5U, 6U});
+            auto r0 = request(20U, p0, 6U);
+            auto r1 = request(21U, p1, 6U);
+            r0.fork_frontier = frontier;
+            r1.fork_frontier = frontier;
+            decoder.submit(r0);
+            decoder.submit(r1);
+            decoder.run();
+            const auto results = decoder.take_finished();
+            pair.close();
+            (void)replica.get();
+            check(results.size() == 2U, "replicated ds41 fork_slot: both siblings finished");
+            check(ops0.forks == 1U && ops1.forks == 1U && ops0.captures == 0U && ops1.captures == 0U &&
+                      ops0.restores == 0U && ops1.restores == 0U,
+                  "replicated ds41 fork_slot: both ranks forked via GPU D2D without capture/restore");
+            for (const auto& r : results) {
+                const auto& prompt = (r.id == 20U) ? p0 : p1;
+                check(r.error.empty() && r.ids == solo(prompt, 6U),
+                      "replicated ds41 fork_slot: sibling output matches exact solo IDs");
+                if (r.id == 21U) check(r.restored == shared.size(), "replicated ds41 fork_slot: sibling reports restored frontier");
+            }
+        } catch (...) {
+            pair.close();
+            (void)replica.get();
+            throw;
+        }
+    }
+
+    // 6. ReplicatedCohort peer fork refusal: rank 1 declines -> rank 0 rolls back dst cleanly and both fall back to cold prefill.
+    {
+        const ScopedEnv gpu_on("STRIX_DS41_GPU_FORK_SLOT", "1");
+        auto [lead, follow] = host_pair();
+        ForkOps ops0(4U), ops1(4U);
+        ops1.refuse_fork = true;
+        auto cfg0 = config(4U, 0U);
+        auto cfg1 = cfg0;
+        cfg1.rank = 1U;
+        auto local = ds::make_ds41_cohort(ops0, cfg0);
+        auto remote = ds::make_ds41_cohort(ops1, cfg1);
+        const auto rep_opts0 = ds::ds41_cohort_replica(cfg0, 0U, *lead, "ds41-host");
+        const auto rep_opts1 = ds::ds41_cohort_replica(cfg1, 0U, *follow, "ds41-host");
+        sv::ReplicatedCohort pair(*local, *lead, rep_opts0);
+        auto replica = std::async(std::launch::async, [&] { return sv::follow_cohort(*remote, *follow, rep_opts1); });
+        try {
+            auto sched = ds::ds41_cohort_scheduling(cfg0);
+            CohortDecoder decoder(pair, sched);
+            const auto shared = prompt_of(16U, 7U);
+            const auto frontier = std::make_shared<const std::size_t>(shared.size());
+            Rows p0 = shared, p1 = shared;
+            p0.insert(p0.end(), {7U, 8U, 9U});
+            p1.insert(p1.end(), {10U, 11U, 12U});
+            auto r0 = request(30U, p0, 6U);
+            auto r1 = request(31U, p1, 6U);
+            r0.fork_frontier = frontier;
+            r1.fork_frontier = frontier;
+            decoder.submit(r0);
+            decoder.submit(r1);
+            decoder.run();
+            const auto results = decoder.take_finished();
+            pair.close();
+            (void)replica.get();
+            check(results.size() == 2U, "replicated ds41 fork_slot peer refusal: both siblings finished");
+            check(ops0.forks == 1U && ops1.forks == 0U,
+                  "replicated ds41 fork_slot peer refusal: rank 0 attempted fork and rank 1 declined");
+            for (const auto& r : results) {
+                const auto& prompt = (r.id == 30U) ? p0 : p1;
+                check(r.error.empty() && r.ids == solo(prompt, 6U),
+                      "replicated ds41 fork_slot peer refusal: cold-prefill fallback matches exact solo IDs");
+                if (r.id == 31U) check(r.restored == 0U, "replicated ds41 fork_slot peer refusal: sibling reports 0 restored");
+            }
+        } catch (...) {
+            pair.close();
+            (void)replica.get();
+            throw;
+        }
+    }
+}
+
+// DS41-3: Ds41LaneDraft::Slot must not bind a static uncalibrated row prior (draft_ms = 0, priced_binding_ = false),
+// and LaneSpeculator::Chain must forward price_verify() so ParallelBlockDrafter prices drafts against the live Arbiter.
+void test_ds41_lane_draft_live_price_verify() {
+    struct ConfigurableDraftOps : DraftOps {
+        explicit ConfigurableDraftOps(float conf) : DraftOps(1U, 0U, 1U), confidence_logit(conf) {}
+        float confidence_logit;
+        dsp::Draft draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t position, std::uint32_t room) {
+            auto d = DraftOps::draft(slot, anchor, position, room);
+            d.confidence.fill(confidence_logit);
+            return d;
+        }
+    };
+
+    const auto prompt = prompt_of(8U, 5U);
+    // 1. Flat verify curve + high confidence: LaneSpeculator runs dspark through LaneSpeculator::Chain and emits drafts.
+    {
+        ConfigurableDraftOps ops(4.0F);
+        auto cfg = draft_config(1U);
+        cfg.slots = 1U;
+        cfg.context_draft = true;
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        auto scheduling = ds::ds41_cohort_scheduling(cfg);
+        scheduling.prior = {.fixed_ms = 10.0, .row_ms = 0.5, .lane_ms = 0.0};  // flat live verify curve (10.5, 11.0, ...)
+        backend->bind_lanes(std::make_unique<ds::Ds41LaneDraft>(*backend, scheduling));
+        backend->prefill(0U, prompt, true);
+        const auto first = backend->prefill_top(0U);
+        std::vector<std::uint32_t> stream(prompt.begin(), prompt.end());
+        stream.push_back(first);
+
+        sv::LaneSpeculator spec(*backend, 0U, scheduling.lane_speculation, dsp::block_size + 1U);
+        spec.start(first, stream);
+        check(spec.chained(), "LaneSpeculator attaches Ds41LaneDraft arms");
+        std::vector<std::uint32_t> emitted;
+        const auto record = spec.step(emitted, {.remaining = 32U, .max_rows = dsp::block_size + 1U, .context = prompt.size()});
+        check(record.source == strix::spec::Source::model && record.proposed > 0U && !emitted.empty(),
+              "LaneSpeculator keeps high-confidence DSpark drafts under flat verify curve");
+    }
+
+    // 2. Steep verify curve + low confidence: LaneSpeculator::Chain must forward price_verify() to ParallelBlockDrafter
+    // so the live Arbiter verify curve trims unprofitable low-confidence drafts down to 0.
+    {
+        ConfigurableDraftOps ops(-3.0F);
+        auto cfg = draft_config(1U);
+        cfg.slots = 1U;
+        cfg.context_draft = true;
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        auto scheduling = ds::ds41_cohort_scheduling(cfg);
+        scheduling.prior = {.fixed_ms = 10.0, .row_ms = 2.0, .lane_ms = 0.0};  // verify curve (12, 14, ...) so BlockDrafter drafts, then price_verify trims low-confidence drafts
+        backend->bind_lanes(std::make_unique<ds::Ds41LaneDraft>(*backend, scheduling));
+        backend->prefill(0U, prompt, true);
+        const auto first = backend->prefill_top(0U);
+        std::vector<std::uint32_t> stream(prompt.begin(), prompt.end());
+        stream.push_back(first);
+
+        sv::LaneSpeculator spec(*backend, 0U, scheduling.lane_speculation, dsp::block_size + 1U);
+        spec.start(first, stream);
+        std::vector<std::uint32_t> emitted;
+        const auto record = spec.step(emitted, {.remaining = 32U, .max_rows = dsp::block_size + 1U, .context = prompt.size()});
+        check(ops.draft_calls == 1U && record.proposed == 0U && !emitted.empty(),
+              "LaneSpeculator::Chain forwards price_verify() so ParallelBlockDrafter trims low-confidence drafts");
+    }
+}
+
 }  // namespace
 
 int main() {
+    test_ds41_lane_draft_live_price_verify();
     test_dynamic_slot_draft_gate();
+    test_source_aware_draft_gate();
+    test_ds41_lookup_limits_and_batched_proposals();
     test_grouped_draft_preparation();
     test_owner_local_drafter();
     test_sample_batch();
@@ -2632,6 +3288,7 @@ int main() {
     test_opt_in_prefill_burst();
     test_stepped_joiner(true);
     test_stepped_joiner(false);
+    test_long_burst_admission();
     test_burst_prefix_pieces();
     test_burst_prefix_beyond_first_piece();
     test_concurrent(7);
@@ -2640,6 +3297,7 @@ int main() {
     test_burst_prefix(false);
     test_group_preserves_prefix_checkpoint();
     test_capture_position();
+    test_ds41_fork_slot();
     test_prefix_producers();
     test_live_decode_route();
     test_speculative_prefix_producer();

@@ -106,7 +106,8 @@ inline YarnMtpOwners yarn_mtp_owners(const Options& o,const ModelContract& m,con
             const auto ids=HipMtpDraftHead::read_token_file(spec,static_cast<std::uint32_t>(m.vocab_size));
             base=ids.size();base_host_capacity=ids.capacity();
         }
-        head_capacity=add(base,mtp.draft_context_vocab);
+        head_capacity=std::min<std::uint64_t>(m.vocab_size,
+            add(base,mtp_effective_draft_context_vocab(mtp,!full)));
         if(!head_capacity || head_capacity>m.vocab_size) throw std::invalid_argument("MTP draft head capacity exceeds vocabulary");
     }
     // Native max_slots=16, Partial=24, Reply=200. Full head borrows target weights.

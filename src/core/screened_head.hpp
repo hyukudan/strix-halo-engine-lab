@@ -2,7 +2,7 @@
 // EXACT screened LM head: backend-neutral bound math and the host plane builder (no HIP/CUDA code).
 //
 // The head computes logits y_i = sum_k w_ik x_k (FP32, the incumbent dense_linear order), G(y_i) = softcap(bf16(y_i)) and
-// takes the first-max over i. A narrow "plane" of the same rows (per 32-element group one BF16 scale and 2-, 4- or 8-bit
+// takes the first-max over i. A narrow "plane" of the same rows (per 32-element group one BF16 scale and 2-, 4-, 6- or 8-bit
 // symmetric integer codes, w_hat = s * q exactly representable in FP32) gives y_hat_i cheaply together with a rigorous
 // per-row error bound e_i, so that  L_i = y_hat_i - e_i <= y_i <= U_i = y_hat_i + e_i  holds for the incumbent's own FP32
 // result (any summation order, FMA or not). With Lstar = max_i L_i, every row with G(U_i) < G(Lstar) is provably not the
@@ -38,7 +38,7 @@ inline constexpr unsigned kUnit = 8U;             // elements per device load un
 inline constexpr float kOverflowGuard = 1.0e37F;  // nx * max_i A_i must stay below this, else the full head runs
 
 constexpr bool layout_supported(unsigned width, unsigned bits) noexcept {
-    return (bits == 2U || bits == 4U || bits == 8U) && width != 0U && width % kGroup == 0U && width < (1U << 22U);
+    return (bits == 2U || bits == 4U || bits == 6U || bits == 8U) && width != 0U && width % kGroup == 0U && width < (1U << 22U);
 }
 
 // Dispatch after validating the plane layout.
@@ -46,6 +46,7 @@ template <class Launch>
 decltype(auto) dispatch_plane_bits(unsigned bits, Launch&& launch) {
     if (bits == 2U) return launch.template operator()<2U>();
     if (bits == 4U) return launch.template operator()<4U>();
+    if (bits == 6U) return launch.template operator()<6U>();
     return launch.template operator()<8U>();
 }
 
@@ -122,7 +123,13 @@ inline Plane build_plane_rows(unsigned width, unsigned live_rows, unsigned bits,
                     w2 += static_cast<double>(w[e]) * w[e];
                     wh2 += wh * wh;
                     d2 += (static_cast<double>(w[e]) - wh) * (static_cast<double>(w[e]) - wh);
-                    if (bits < 8U) {
+                    if (bits == 6U) {
+                        // Four low nibbles followed by their four two-bit refinements.
+                        auto* group = row + (e / 4U) * 3U;
+                        const unsigned code = static_cast<unsigned>(q + bias);
+                        group[(e % 4U) / 2U] |= static_cast<std::uint8_t>((code & 15U) << (4U * (e % 2U)));
+                        group[2] |= static_cast<std::uint8_t>((code >> 4U) << (2U * (e % 4U)));
+                    } else if (bits < 8U) {
                         const unsigned per_byte = 8U / bits;
                         row[e / per_byte] |= static_cast<std::uint8_t>(
                             static_cast<unsigned>(q + bias) << ((e % per_byte) * bits));
@@ -176,6 +183,16 @@ inline Plane build_plane(std::span<const std::uint16_t> bf16, unsigned width, un
     });
 }
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr int six_bit_code(const std::uint8_t* row, unsigned k) noexcept {
+    const auto* group = row + (k / 4U) * 3U;
+    const unsigned lo = (group[(k % 4U) / 2U] >> (4U * (k % 2U))) & 15U;
+    const unsigned hi = (group[2] >> (2U * (k % 4U))) & 3U;
+    return static_cast<int>(lo | (hi << 4U)) - 32;
+}
+
 // The packed 2- and 4-bit formats use offset binary. This is also the device unpack rule.
 #if defined(__CUDACC__) || defined(__HIPCC__)
 __host__ __device__
@@ -193,6 +210,7 @@ inline float plane_scale(const Plane& plane, unsigned row, unsigned group) {
 inline int plane_code(const Plane& plane, unsigned row, unsigned k) {
     const auto* r = plane.data.data() + std::size_t{row} * plane.layout.row_bytes;
     const unsigned bits = plane.layout.bits;
+    if (bits == 6U) return six_bit_code(r, k);
     if (bits == 8U) return static_cast<int>(static_cast<std::int8_t>(r[k]));
     const unsigned per_byte = 8U / bits;
     return offset_binary_code(r[k / per_byte], bits, k % per_byte);

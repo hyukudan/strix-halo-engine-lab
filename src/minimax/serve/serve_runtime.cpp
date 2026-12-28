@@ -4,6 +4,7 @@
 #include "strix/serve/deployment.hpp"
 #include "serve_runtime.hpp"
 #include <stdexcept>
+#include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 #ifdef STRIX_MINIMAX_NATIVE
 #include "strix/dist/communicator_hip.hpp"
@@ -137,11 +138,18 @@ struct CohortNative {
                std::vector<double>& probability) {
         const auto d = run.draft(slot, anchor, pos);
         tokens.assign(d.tokens.begin(), d.tokens.end());
-        probability.clear();  // the device block carries tokens only (greedy DSpark), as the cohort's propose_slot
+        if (d.has_confidence) {
+            probability.resize(d.confidence.size());
+            for (std::size_t i = 0; i < d.confidence.size(); ++i)
+                probability[i] = static_cast<double>(d.confidence[i]);
+        } else {
+            probability.clear();
+        }
     }
     void draft_batch(std::span<const sv::CohortProposal> lanes,
-                     std::span<std::array<std::uint32_t, ds::block>> tokens) {
-        run.draft_batch(lanes, tokens);
+                     std::span<std::array<std::uint32_t, ds::block>> tokens,
+                     std::span<std::vector<double>> probabilities) {
+        run.draft_batch(lanes, tokens, probabilities);
     }
     bool owns_draft_slots() const { return slot_draft; }
     void draft_owned_slots(std::span<const strix::spec::pair_round::SlotDraft> lanes,
@@ -169,6 +177,12 @@ struct CohortNative {
             throw std::invalid_argument("MiniMax cohort route: slot state size");
         run.eng.import_prefix(slot, rows, captured, bytes.data());
         run.install_resident(slot, rows);  // the next prefill of the slot may restart at `rows`
+    }
+    ds::ContextSnapshot export_draft_context(std::uint32_t slot, std::uint64_t rows = 0) {
+        return run.export_draft_context(slot, rows);
+    }
+    void import_draft_context(std::uint32_t slot, const ds::ContextSnapshot& snapshot, std::uint64_t frontier) {
+        run.import_draft_context(slot, snapshot, frontier);
     }
 };
 inline bool cohort_prefix_requested() {
@@ -249,7 +263,7 @@ public:
             if(!strix::minimax::session::parse_option(session_options,a,[&] {return p.session_arguments.at(++i);}))
                 throw std::invalid_argument("unknown session option " + a);
         }
-        const strix::minimax::defaults::Lookup lookup=[](const char* key){return std::getenv(key);};
+        const strix::minimax::defaults::Lookup lookup=[](const char* key){return strix::envcfg::lookup_unrecorded(key);};
         strix::minimax::defaults::Cli cli;cli.app="serve";cli.transport=transport_spec;
         cli.slots=opt.slots;cli.capacity=opt.capacity;cli.max_rows=opt.max_rows;
         strix::minimax::defaults::SessionConfig session_config;
@@ -289,9 +303,11 @@ public:
         group.plan = 0x4d4d5331ULL;  // "MMS1"
         if (deployment_plan) group.plan ^= std::stoull(deployment_plan->hash(),nullptr,16);
         const std::size_t max_bytes = std::max<std::size_t>(std::size_t{opt.max_rows} * 6144, 256 * 782 * 128) * sizeof(float);
-        // exchange module for the decode steps (default on, STRIX_MM_XFER=off disables)
+        // exchange module for the decode steps (default on for host transports, off when a direct DeviceExchange is
+        // open so decode routes through Communicator::device_exchange(); explicit STRIX_MM_XFER=on|load|off overrides)
         namespace md = strix::minimax::defaults;
-        const auto xfer_mode = md::decode_exchange([](const char* key) { return std::getenv(key); });
+        const bool direct_open = gpu_direct != nullptr;
+        const auto xfer_mode = md::decode_exchange([](const char* key) { return strix::envcfg::lookup_unrecorded(key); }, direct_open);
         if (xfer_mode != md::DecodeExchange::off) {
             strix::minimax::xfer::Options xo;
             xo.rank = opt.rank;
@@ -302,7 +318,11 @@ public:
         }
         // The prefill exchange module is decided before model loading. Pair hello checks
         // the same route, chunk size and CRC settings before either rank serves work.
-        const bool serve_pfx = md::serve_pfx_default(cli);
+        // When a direct DeviceExchange is open, default PFX off unless STRIX_MM_SERVE_PFX or STRIX_MM_PFX opts in.
+        const bool serve_pfx = md::serve_pfx_default(cli) && (!direct_open || strix::envcfg::lookup_unrecorded("STRIX_MM_SERVE_PFX") != nullptr);
+        const char* raw_pfx = strix::envcfg::lookup_unrecorded("STRIX_MM_PFX");
+        const bool pfx_active = raw_pfx != nullptr ? std::string_view(raw_pfx) == "on" : serve_pfx;
+        md::decline_direct_profile_wires(direct_open, xfer_mode == md::DecodeExchange::active, pfx_active);
         const bool long_contexts = ms::serve_long_prompt_contexts(
             strix::envcfg::text("STRIX_MM_SERVE_DSPARK_LONG"), ms::serve_baseline(lookup), opt.slots);
         prefill_exchange = pfx::open(*transport, opt.rank, opt.max_rows, serve_pfx, serve_pfx);
@@ -784,6 +804,7 @@ public:
             }
             cohort_session = std::make_unique<sv::CohortSession>(queue, *cohort_lead.replica, cohort_config,
                                                                  std::move(hooks));
+            concurrent_cohort = eng.slots() >= 2U;
             if (session_cli) {
                 // the session command line through the shared home's disk tier (one named session, then exit)
                 if (!cohort_turns) throw std::runtime_error("MiniMax session command line: named sessions are off");

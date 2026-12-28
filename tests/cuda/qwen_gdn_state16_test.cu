@@ -292,6 +292,35 @@ static void test_type(RecurrentStateType t, const Inputs& in, const std::vector<
             label("prefill launch (narrow at store) == host reference", t));
         CK(cudaFree(pi)); CK(cudaFree(po));
     }
+    // fused 1..8-row commit replay (recurrence_dec_kernel<G, ST, RR>): verify both row and window cadences bit-identical
+    // to the host reference (and verify conv rollback completes cleanly alongside typed state).
+    {
+        float* draw_qkv = nullptr;
+        u16 *dconv_before = nullptr, *dconv_out = nullptr;
+        CK(cudaMalloc(&draw_qkv, static_cast<size_t>(T) * CW * sizeof(float)));
+        CK(cudaMemset(draw_qkv, 0, static_cast<size_t>(T) * CW * sizeof(float)));
+        CK(cudaMalloc(&dconv_before, g::kConvStateHalfs * sizeof(u16)));
+        CK(cudaMemset(dconv_before, 0, g::kConvStateHalfs * sizeof(u16)));
+        CK(cudaMalloc(&dconv_out, g::kConvStateHalfs * sizeof(u16)));
+        CK(cudaMemset(dconv_out, 0, g::kConvStateHalfs * sizeof(u16)));
+        for (bool round : {true, false}) {
+            std::vector<float> st = start, core_r;
+            ref_rec(in, 0, T, st, core_r, t, round, decay);
+            u8 *fi = upload(start_bytes), *fo = upload(start_bytes);
+            Workspace ws_f(T);
+            ws_f.put(0, CW, in.qkv); ws_f.put(kOffBeta, VH, in.beta); ws_f.put(kOffGate, VH, in.gate);
+            g::Tuning tuning{4U, t, round};
+            g::launch_commit_replay(ws_f.rows(0), T, reinterpret_cast<const float*>(fi), reinterpret_cast<float*>(fo),
+                draw_qkv, dconv_before, dconv_out, scratch, g_tables, nullptr, tuning);
+            CK(cudaGetLastError());
+            CK(cudaDeviceSynchronize());
+            verdict(same_bits(ws_f.get(kOffCore, VW), core_r) && download(fo, bytes) == encode(st, t),
+                label(round ? "fused decode commit_replay (row cadence) == host reference"
+                            : "fused decode commit_replay (window cadence) == host reference", t));
+            CK(cudaFree(fi)); CK(cudaFree(fo));
+        }
+        CK(cudaFree(draw_qkv)); CK(cudaFree(dconv_before)); CK(cudaFree(dconv_out));
+    }
     // lane mapping independence
     for (u32 lanes : {2U, 8U, 16U}) {
         u8* li = upload(start_bytes); u8* lo = upload(start_bytes);

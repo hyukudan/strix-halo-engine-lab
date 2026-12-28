@@ -1,5 +1,6 @@
 // deepseek41 CUDA prefill: device profile (cuda_ds41_gpu_profile.hpp).
 #include "strix/cuda/ds41_gpu_profile.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 
 #include "strix/cuda/ds41_common.hpp"
@@ -71,10 +72,10 @@ void query_pcie(GpuProfile& p) {
 std::filesystem::path default_cache_dir() {
     if (const char* v = ::strix::levers::raw("STRIX_GPU_PROFILE_DIR")) return v;
 #ifdef _WIN32
-    if (const char* v = std::getenv("LOCALAPPDATA")) return std::filesystem::path(v) / "strix";
+    if (const char* v = ::strix::envcfg::lookup_unrecorded("LOCALAPPDATA")) return std::filesystem::path(v) / "strix";
 #endif
-    if (const char* v = std::getenv("XDG_CACHE_HOME")) return std::filesystem::path(v) / "strix";
-    if (const char* v = std::getenv("HOME")) return std::filesystem::path(v) / ".cache" / "strix";
+    if (const char* v = ::strix::envcfg::lookup_unrecorded("XDG_CACHE_HOME")) return std::filesystem::path(v) / "strix";
+    if (const char* v = ::strix::envcfg::lookup_unrecorded("HOME")) return std::filesystem::path(v) / ".cache" / "strix";
     return std::filesystem::current_path();
 }
 

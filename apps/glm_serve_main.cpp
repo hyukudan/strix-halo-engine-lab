@@ -58,6 +58,7 @@
 // (verify / commit / adaptive K, the CLI --decode route); rank 1 replays mtp_enter / mtp_run / mtp_leave. Any second
 // request ends the decoder at a cycle boundary (deferred rows flushed) and batched plain steps follow.
 #include "device/hip_cost_identity.hpp"
+#include "strix/vision/image_scope.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/glm/pair_state.hpp"
 #include "strix/pair/state_decls.hpp"
@@ -288,6 +289,7 @@ struct EngineOps {
         if (!policy.spec_arbiter) return;
         auto& c = context.at(slot);
         if (pos0 == 0) c.clear();
+        else if (c.size() > pos0) c.resize(static_cast<std::size_t>(pos0));
         c.insert(c.end(), tokens.begin(), tokens.end());
     }
 
@@ -315,13 +317,17 @@ struct EngineOps {
     std::vector<std::uint8_t> state_bytes_upto(std::uint32_t slot, std::uint64_t p) {
         return eng.state_bytes_upto(slot, p);
     }
-    void restore_state(std::uint32_t slot, const std::vector<std::uint8_t>& bytes, std::uint64_t p) {
+    void restore_state(std::uint32_t slot, const std::vector<std::uint8_t>& bytes, std::uint64_t p,
+                       std::span<const std::uint32_t> restored_tokens = {}) {
         // reset() above has cleared SlotSpec and the old seed. pos0 > 0 does not reset bootstrap control.
         control.calibration = sp::Calibration{};
         control.cycle = control.step = 0;
         hp_row.at(slot) = 0;
-        // lookup context: the restored prefix tokens are not known here; the index restarts at the suffix
-        if (policy.spec_arbiter) context.at(slot).clear();
+        // Rebuild/preserve the cached prompt prefix tokens on both ranks so prompt lookup stays alive after prefix hits.
+        if (policy.spec_arbiter) {
+            auto& ctx = context.at(slot);
+            ctx = strix::vision::key_vocabulary_rows(restored_tokens);
+        }
         prefix_restored |= std::uint64_t{1} << slot;
         prefix_bootstrap_pending |= std::uint64_t{1} << slot;
         eng.restore_state(slot, bytes, p);
@@ -693,6 +699,7 @@ struct EngineOps {
     [[nodiscard]] bool prefill_group_supported() const {
         return bootstrap == sp::BootstrapPolicy::Chunked && eng.prefill_mtp_group_supported();
     }
+    [[nodiscard]] unsigned prefill_pipeline() const { return eng.prefill_pipeline(); }
     [[nodiscard]] std::uint64_t prefill_group_rows() const { return eng.prefill_max_rows(); }
     void prefill_mtp_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
                            std::span<std::uint32_t> firsts) {
@@ -767,6 +774,7 @@ struct EngineOps {
                 control.cycle = control.step = 0;
             }
             tokens = provide(tokens, true);
+            remember(slot, tokens, pos0);
             eng.prefill_mtp_begin(slot, tokens, pos0);
             units_end = pos0 + tokens.size();
         }
@@ -940,6 +948,7 @@ struct EngineOps {
             [&]() -> std::uint32_t {
                 if (stager) stager->drop(id);  // both ranks restored: the engine holds the state now
                 std::vector<std::uint8_t>().swap(merged);  // release the merged copy (the engine holds the state now)
+                remember(slot, tokens, 0);
                 if (mtp) {
                     seed = sp::bootstrap(eng, slot, tokens, bootstrap, control, p);
                     seed_slot = slot;
@@ -1398,7 +1407,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         if (const char* s = ::strix::levers::raw("STRIX_GLM_SERVE_SHORT_FIRST"); s != nullptr && *s != '\0') short_first = std::string(s) != "0";
         if (short_first_flag >= 0) short_first = short_first_flag != 0;
         if (const char* m = ::strix::levers::raw("STRIX_GLM_SERVE_MTP"); m != nullptr && std::string(m) == "0") serve_mtp = false;
-        if (strix::session::speculation_environment_off(std::getenv(strix::session::speculation_environment))) serve_mtp = false;
+        if (strix::session::speculation_environment_off(strix::envcfg::lookup_unrecorded(strix::session::speculation_environment))) serve_mtp = false;
         bool serve_g2 = true;
         if (const char* g = ::strix::levers::raw("STRIX_GLM_SERVE_G2"); g != nullptr && std::string(g) == "0") serve_g2 = false;
         const bool sparse_g2 = strix::glm::pf::aux::enabled("STRIX_GLM_SERVE_G2_SPARSE");
@@ -1456,9 +1465,12 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         const auto sampler_options = strix::validate_sampling_startup_environment(eff.sampled_mtp.acceptance());
         const bool mtp_on = eff.mtp_spec.value == "1" && (eff.prefill == "gemv" || eff.prefill == "ref");
         // Lane speculation follows the shared regime (on while the cohort is at most kLaneSpecRegimeMaxLive wide) when
-        // served G2 MTP can draft; STRIX_GLM_SERVE_LANE_SPEC=0 / plain / 1 stay explicit.
+        // served G2 MTP can draft; STRIX_GLM_SERVE_LANE_SPEC=0 / plain / 1 stay explicit. When unset, keep modes that
+        // --cohort rejects (--selftest, --serial, --import-listen, --import-gate) on the legacy route.
         const bool lane_spec_explicit = !sv::lane_spec_by_regime("STRIX_GLM_SERVE_LANE_SPEC");
-        const auto lane_spec = sv::pair_lane_spec_default("STRIX_GLM_SERVE_LANE_SPEC", mtp_on && serve_g2);
+        const bool legacy_only_mode = !import_listen.empty() || selftest > 0 || import_gate_on || serial;
+        const auto lane_spec = gs::resolve_glm_lane_spec(
+            strix::envcfg::text("STRIX_GLM_SERVE_LANE_SPEC"), mtp_on, serve_g2, legacy_only_mode);
         const bool wide_cohort = lane_spec != sv::PairLaneSpec::legacy;
         if (wide_cohort) cohort_route = true;
         const bool batch_mtp_catchup = lane_spec == sv::PairLaneSpec::speculate ||
@@ -1532,6 +1544,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         if (id != "r1" && id != "r1b" && id != "r1b-all") throw std::invalid_argument("--identity r1|r1b|r1b-all");
         opt.identity = id == "r1" ? ge::IdentityMode::kR1 : id == "r1b" ? ge::IdentityMode::kR1b : ge::IdentityMode::kR1bAll;
         opt.decode_xfer = eff.decode_xch.value == "xfer";
+        opt.decode_xfer_explicit = eff.decode_xch.source == "explicit";
         opt.split_frame_mode = static_cast<unsigned>(eff.split_policy.mode);
         opt.split_frame_crossover = static_cast<unsigned>(eff.split_policy.crossover);
         opt.decode_wire_format = static_cast<std::uint32_t>(eff.decode_wire.format);
@@ -1550,11 +1563,21 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         std::unique_ptr<strix::dist::Communicator> comm;
         bool turbo_prefill_device = false;
         std::string_view pair_link = rd::kMeasuredPrefillLayouts[0];  // the negotiated layout (execution key)
+        std::string pair_link_desc;                                  // diagnostic link description (may include mixed rates)
         if (opt.world == 2) {
             if (transport_spec.empty()) throw std::invalid_argument("--world 2 needs --transport");
             (void)::setenv("STRIX_DIST_USB4_TIMEOUT_MS", "600000", 0);
             (void)::setenv("STRIX_DIST_WAIT_TIMEOUT_MS", "600000", 0);
             auto opened = strix::dist::open_pair(transport_spec, opt.rank);
+            if (opened.direct != nullptr) {
+                rd::apply_direct_route(eff, true, [](const char* k, const char* v) { (void)strix::levers::publish_and_export(k, v); });
+                opt.decode_xfer = eff.decode_xch.value == "xfer";
+                opt.decode_xfer_explicit = eff.decode_xch.source == "explicit";
+                opt.decode_wire_format = static_cast<std::uint32_t>(eff.decode_wire.format);
+                opt.decode_wire_identity = eff.decode_wire.identity;
+                opt.pair_run_ahead = eff.pair_run_ahead.on;
+            }
+            pair_link_desc = opened.link_layout.describe();
             pair_link = rd::prefill_link(opened.link_layout);
             turbo_prefill_device = rd::ordinary_lossy_prefill(request, eff) && rd::measured_prefill_pair(opened.link_layout);
             auto transport = std::move(opened.host);
@@ -1757,9 +1780,15 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                                                          rows != 0U ? std::min(rows, opt.max_rows) : opt.max_rows,
                                                          generated, rd::routed_prefill_scratch(), pair_link, promotion, lanes);
                 const bool selected = rd::select_prefill_wmma(request, eff, rd::process_env(), work);
-                rd::report_prefill_wmma(opt.rank, request, eff, rd::process_env(), work, selected);
+                rd::report_prefill_wmma(opt.rank, request, eff, rd::process_env(), work, selected, pair_link_desc);
                 return selected;
             };
+        } else if ((request.product.profile == strix::profile::Name::fast ||
+                    request.product.profile == strix::profile::Name::turbo) &&
+                   !eff.baseline && !strix::glm::pf::wmma_x::enabled()) {
+            const auto work = rd::serve_prefill_work(false, false, 0U, opt.capacity, opt.max_rows,
+                                                     0U, rd::routed_prefill_scratch(), pair_link, promotion);
+            rd::report_prefill_wmma(opt.rank, request, eff, rd::process_env(), work, false, pair_link_desc);
         }
         if (!import_listen.empty()) {
             if (import_key_file.empty() || import_model_sha.empty())
@@ -1881,7 +1910,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             cc.lane_spec_regime = !lane_spec_explicit;
             cc.sparse_drafts = sparse_g2;
             cc.batch_mtp = batch_mtp_catchup;
-            const bool price_g2_seed = strix::envcfg::flag("STRIX_GLM_SERVE_G2_PRICE_SEED", false,
+            const bool price_g2_seed = strix::envcfg::flag("STRIX_GLM_SERVE_G2_PRICE_SEED", true,
                                                          strix::EnvFlagMatch::exact);
             cc.draft_lookahead = cohort_draft_lookahead;
             cc.prefill_chunk = prefill_chunk;
@@ -1917,15 +1946,22 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                 sampler_options.acceptance == strix::SampledAcceptance::rejection;
             cc.price_seeded_drafts = price_g2_seed && cc.batch_mtp && cc.draft_context.rows_per_slot == 0U &&
                 !rejection_windows;
-            // Per-request lookup in the cohort (opt-in): the CLI arbiter's context arm, bound to the shared cohort lane
+            // Per-request lookup in the cohort (default ON when spec_arbiter && adaptive, matching Lead; set
+            // STRIX_GLM_COHORT_LOOKUP=0 to disable): the CLI arbiter's context arm, bound to the shared cohort lane
             // drafter. Rank 0 owns the index; rank 1 replays the verified windows.
-            const bool lookup_asked = strix::envcfg::flag("STRIX_GLM_COHORT_LOOKUP", false, strix::EnvFlagMatch::exact);
-            cc.context_lookup = lookup_asked && eff.spec_arbiter && cc.kmax != 0U && !rejection_windows;
-            if (lookup_asked && cc.context_lookup) std::fprintf(stderr, "glm cohort lookup: on\n");
-            else if (lookup_asked)
+            const auto lookup_raw = strix::envcfg::text("STRIX_GLM_COHORT_LOOKUP");
+            const auto lookup = gs::resolve_glm_cohort_lookup(
+                lookup_raw, eff.spec_arbiter, eff.adaptive, cc.kmax, rejection_windows);
+            strix::envcfg::record("STRIX_GLM_COHORT_LOOKUP", lookup_raw, lookup.enabled ? "1" : "0");
+            cc.context_lookup = lookup.enabled;
+            if (cc.context_lookup) std::fprintf(stderr, "glm cohort lookup: on\n");
+            else if (lookup.asked && lookup.explicit_env)
                 static_cast<void>(strix::profile::record_decline(
                     {"STRIX_GLM_COHORT_LOOKUP", "1", "0", strix::profile::DeclineOrigin::conflict, {},
-                     !eff.spec_arbiter ? "STRIX_SPEC_ARBITER=0" : cc.kmax == 0U ? "no drafts" : "rejection-sampled windows"},
+                     !eff.spec_arbiter ? "STRIX_SPEC_ARBITER=0"
+                     : !eff.adaptive ? "adaptive off"
+                     : cc.kmax == 0U ? "no drafts"
+                     : "rejection-sampled windows"},
                     std::cerr));
             ops.cohort_channel = &ch;
             if (cc.sampled_windows) {
@@ -1997,7 +2033,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                     req.reuse = req.retain = false;  // virtual handles belong to this media request only
                     ops.cohort_embeds[req.id] = job.embeds;
                 }
-                if (job.sampling.temperature == 0.0) return;
+                if (job.sampling.temperature == 0.0 && !job.sampling.history) return;
                 if (!enabled) throw std::invalid_argument("temperature requires a GLM cohort with sampled G2 MTP");
                 req.sampler_options = sampler_options;
             };

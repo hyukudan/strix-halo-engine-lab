@@ -13,9 +13,11 @@
 #include "strix/cuda/ds41_common.hpp"
 #include "strix/cuda/ds41_core.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_batch_plan.hpp"
 
 #include <cstdint>
 #include <memory>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -70,7 +72,11 @@ public:
     // by the next blocking append, draft or state drain.
     void enqueue_hidden_device(const float* main_hidden, std::uint32_t rows, cudaStream_t producer);
     // One draft step from `token` at position next(): five drafted tokens and their confidences.
-    [[nodiscard]] dspark::Draft draft(std::uint32_t token, bool keep_logits = false, CudaDraftTimes* times = nullptr);
+    [[nodiscard]] dspark::Draft draft(std::uint32_t token, bool keep_logits = false, CudaDraftTimes* times = nullptr,
+                                     std::uint32_t heads = dspark::block_size);
+    // A missing selection ends the chain before drawing that position.
+    using SampleRow = std::function<unsigned(std::span<const float>, std::span<const unsigned>)>;
+    void sample_markov(unsigned anchor, unsigned depth, CudaDraftTimes* times, const SampleRow& select);
     [[nodiscard]] std::uint64_t next() const noexcept;
     // Draft vocabulary (default: all ids); extra ids gather their head rows from the output tensor.
     void set_vocabulary(const dspark::Vocab& vocabulary);
@@ -80,9 +86,17 @@ public:
     // Forgets every appended row (new sequence); the next row is at `position` (a sequence continued from an imported
     // state starts with an empty ring there: draft steps attend only to the rows appended since).
     void reset(std::uint64_t position = 0);
+    // Same vocabulary across slots. Device copies preserve captured ring addresses.
+    void reserve_slots(unsigned count);
+    void save_slot(unsigned slot);
+    void load_slot(unsigned slot);
     // Quiescent committed boundary only. Restore validates all shapes before device writes.
     [[nodiscard]] CudaDrafterState export_state() const;
     void import_state(const CudaDrafterState& state);
+    using DraftRequest = dspark::batch::DraftRequest;
+    // Read saved slots without advancing them. Results follow request order.
+    // Singletons and repeated sequences load the selected slot as in the serial loop.
+    [[nodiscard]] std::vector<dspark::Draft> draft_batch(std::span<const DraftRequest> requests);
     // Diagnostics (pruned-drafter study): counts of the routed experts each draft step selects, per stage
     // ([stage][expert], every row of the block x top_k); off by default, part of the draft graph when on.
     void set_route_stats(bool on);
@@ -94,7 +108,10 @@ public:
 
 private:
     struct Impl;
-    static void enqueue_draft_step(Impl& m, bool keep_logits, dspark::Draft& out);
+    static void launch_step(Impl& m, bool keep_logits, dspark::Draft& out, std::uint32_t heads,
+                            const dspark::batch::Pass* pass = nullptr);
+    static void enqueue_draft_step(Impl& m, bool keep_logits, dspark::Draft& out, std::uint32_t heads,
+                                   const dspark::batch::Pass* pass);
     std::unique_ptr<Impl> impl_;
 };
 

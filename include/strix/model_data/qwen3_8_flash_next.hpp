@@ -39,6 +39,7 @@ inline constexpr bool require_width_identity = true;
 } // namespace shared
 namespace solo {
 inline constexpr double confidence_cut = 0x1.999999999999ap-1 /* 0.8 */;
+inline constexpr double depth1_confidence_cut = 0x1.6666666666666p-2 /* 0.35 */;
 inline constexpr std::string_view device = "gfx115?";
 inline constexpr bool group_by_depth = false;
 inline constexpr std::int64_t proposal_vocabulary_rows = 32768;

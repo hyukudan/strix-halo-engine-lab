@@ -69,24 +69,24 @@ public:
         if (!in_forward_) throw std::logic_error("h3 sparse: end_forward without begin_forward");
         in_forward_ = false;
         ++call_;
-        // Each report pair is written by the two scans. Copy the pages
+        // Each report pair is written by the scan(s). Copy the pages
         // once per forward alongside the existing LUT violation check.
-        host_.resize(2U * pending_.size());
+        host_.resize(pending_.size());
         for (std::size_t i = 0; i < pending_.size(); i += kPage) {
-            const auto bytes = 2U * std::min(kPage, pending_.size() - i) * sizeof(LutReport);
-            dev::check(hipMemcpyAsync(host_.data() + 2U * i, reports_[i / kPage].as<void>(), bytes, hipMemcpyDeviceToHost, s), "reports");
+            const auto bytes = std::min(kPage, pending_.size() - i) * sizeof(LutReport);
+            dev::check(hipMemcpyAsync(host_.data() + i, reports_[i / kPage].as<void>(), bytes, hipMemcpyDeviceToHost, s), "reports");
         }
         unsigned errs = 0;
         dev::check(hipMemcpyAsync(&errs, lut_errors_.as<void>(), sizeof(errs), hipMemcpyDeviceToHost, s), "copy");
         dev::check(hipStreamSynchronize(s), "sync");
         if (errs) throw std::runtime_error("h3 sparse: " + std::to_string(errs) + " LUT contract violations");
         for (std::size_t i = 0; i < pending_.size(); ++i) {
-            const auto &a = host_[2U * i], &b = host_[2U * i + 1U];
-            const double density = (static_cast<double>(a.entries) + b.entries) / pending_[i].slots;
+            const auto& r = host_[i];
+            const double density = static_cast<double>(r.entries) / pending_[i].slots;
             ++tele_.sparse_calls;
             tele_.density_sum += density;
-            tele_.union_sum += a.union_sum + b.union_sum;
-            tele_.parts_sum += a.parts_sum + b.parts_sum;
+            tele_.union_sum += r.union_sum;
+            tele_.parts_sum += r.parts_sum;
             tele_.layer_density[pending_[i].layer] = density;
         }
     }
@@ -104,29 +104,14 @@ public:
         const Geometry g = geometry(keys, P_);
         const std::uint32_t layer = layer_++;
         constexpr std::uint64_t W = static_cast<std::uint64_t>(kHeads) * kDim;
-        part_.need(attn::attention_scratch_floats(rows, kHeads, kDim, 2) * 4);
+        const attn::Queries qq{q, kDim, W, rows, kHeads, kDim};
         if (!sparse_call(p_, g, call_, layer)) {
-            const std::uint32_t cut = g.cut ? g.cut : 0U;
-            std::uint32_t cuts[3] = {0U, cut, keys};
-            if (!cut) cuts[1] = keys;
-            attn::AttentionCall c;
-            c.q = q;
-            c.k = k;
-            c.vt = vt;
-            c.rows = rows;
-            c.keys = keys;
-            c.vt_pitch = vt_pitch;
-            c.cuts = cuts;
-            c.nblocks = cut ? 2U : 1U;
-            c.scratch = part_.as<float>();
-            c.out = out;
-            c.bound_rows = bound_rows;
-            attn::attention(c, s);
+            const attn::KeyBlock blk{k, vt, kDim, W, kDim * vt_pitch, vt_pitch, keys};
+            attn::launch_fused_single(qq, blk, attn::Output{out, nullptr, W, bound_rows}, s);
             ++tele_.dense_calls;
             tele_.layer_density.push_back(-1.0);
             return;
         }
-        const std::uint32_t jc = g.cut / kTile;
         kc_.need(static_cast<std::size_t>(g.KT) * W * 2);
         qbar_.need(static_cast<std::size_t>(g.KT) * W * 4);
         st_.need(4U * W * 4);
@@ -136,6 +121,7 @@ public:
         float* st = st_.as<float>();
         float* mean = mv_.as<float>();
         float* var = mean + W;
+        const std::uint32_t jc = g.cut / kTile;
         launch_key_centroids(k, W, g, 0, jc, kc, s);
         launch_key_centroids(k + static_cast<std::size_t>(g.cut) * W, W, g, jc, g.KT, kc + static_cast<std::size_t>(jc) * W, s);
         launch_stats_partial(kc, jc, st, st + W, s);
@@ -144,23 +130,14 @@ public:
         launch_query_centroids(q, W, g, 0, g.KT, qbar_.as<float>(), s);
         launch_thresholds(qbar_.as<float>(), g.KT, mean, var, p_.tau, thr_.as<float>(), s);
         const std::size_t idx = pending_.size();
-        if (idx / kPage >= reports_.size()) reports_.emplace_back(2U * kPage * sizeof(LutReport));
-        auto* report = reports_[idx / kPage].as<LutReport>() + 2U * (idx % kPage);
+        if (idx / kPage >= reports_.size()) reports_.emplace_back(kPage * sizeof(LutReport));
+        auto* report = reports_[idx / kPage].as<LutReport>() + (idx % kPage);
         const auto* qb = qbar_.as<float>();
         const auto* th = thr_.as<float>();
-        enqueue_lut(lut_[0], report, g, p_, 0, g.QT, qb, th, 0, jc, kc, s);
-        enqueue_lut(lut_[1], report + 1, g, p_, 0, g.QT, qb, th, jc, g.KT, kc + static_cast<std::size_t>(jc) * W, s);
-        const BlockLut luts[2] = {{lut_[0].entries.as<std::int32_t>(), lut_[0].offsets.as<std::uint32_t>(), 0},
-                                  {lut_[1].entries.as<std::int32_t>(), lut_[1].offsets.as<std::uint32_t>(), jc}};
-        float* o = part_.as<float>();
-        const attn::Partials parts{o, o + static_cast<std::size_t>(2) * kHeads * rows * kDim, rows, kHeads, kDim, bound_rows};
-        const attn::Queries qq{q, kDim, W, rows, kHeads, kDim};
-        const attn::KeyBlock blocks[2] = {attn::KeyBlock{k, vt, kDim, W, kDim * vt_pitch, vt_pitch, g.cut},
-                                          attn::KeyBlock{k + static_cast<std::size_t>(g.cut) * W, vt + g.cut, kDim, W, kDim * vt_pitch, vt_pitch, keys - g.cut}};
-        launch_sparse_partials(qq, blocks, luts, 2, parts, 0, lut_errors_.as<unsigned>(), s);
-        attn::launch_merge(parts, 2, attn::Output{out, nullptr, W, nullptr}, s);
-        // A later layer can reuse the workspace only after this stream's
-        // partial reads. No per-layer host fence or deferred buffer list.
+        enqueue_lut(lut_[0], report, g, p_, 0, g.QT, qb, th, 0, g.KT, kc, s);
+        const BlockLut lut{lut_[0].entries.as<std::int32_t>(), lut_[0].offsets.as<std::uint32_t>(), 0};
+        const attn::KeyBlock blk{k, vt, kDim, W, kDim * vt_pitch, vt_pitch, keys};
+        launch_sparse_fused(qq, blk, lut, attn::Output{out, nullptr, W, bound_rows}, lut_errors_.as<unsigned>(), s);
         pending_.push_back(Pending{layer, static_cast<double>(g.QT) * kHeads * g.KT});
         tele_.layer_density.push_back(0.0);
     }

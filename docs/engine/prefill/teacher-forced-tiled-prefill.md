@@ -382,7 +382,8 @@ up projections and between the MoE arena and joint input. The budget
 includes pending host staging. The second vote coordinates fallback.
 A veto or required allocation failure releases W4A4 storage on both
 ranks and leaves D1 on the incumbent experts with
-a `strix-decline/v1` diagnostic. A successful vote admits `d1+w4a4` for
+a `strix-decline/v1` diagnostic. A successful vote admits `d1+w4a4`
+(or `d1+w4a4+tp-i1152` under expert TP with the `dup` layout) for
 this request only. A single rank checks its own budget at request entry.
 
 The `ds41 w4a4 memory` line reports both free readings, the reserve,
@@ -433,13 +434,18 @@ incumbent options and goes through the voted whole-prompt route with the
 FAST startup profile, with no row split, no cone and 64 head rows, so
 D1 then runs `m16_sh_eng_fast3`'s arithmetic. Set
 `STRIX_MOE_EXPERT_GEMM=w4a4` on both ranks. The runner refuses the arm
-unless the route is `d1+w4a4` with at least one W4A4 layer, so prompts
+unless the route is `d1+w4a4` (or `d1+w4a4+tp-i1152` under expert TP)
+with at least one W4A4 layer, so prompts
 need at least `STRIX_DS41_W4A4_MIN_ROWS` rows (the 32,768-token band).
 Its run line adds `route`, `w4a4_layers` and the integer `w4a4_mask`
 (bit L selects layer L). The per-layer trace
 (`STRIX_QUALITY_TRACE=1`) only reads data after each layer, so it is not
 a term of the D1 admission and the arm writes the same diagnostic lines
-as the other arms. Gate mode refuses the arm. The other arms keep their
+as the other arms. Gate mode supports the arm with profile `diagnostic`
+(the voted prefill runs D1 + W4A4 and the 64 teacher-forced `extend`
+rows run exact continuation, recorded as `extend_precision=exact` in
+`numerical-config.txt` alongside `route`, `w4a4_mask`, `w4a4_down_mask`
+and `expert_tp_inter`). The other arms keep their
 direct runs: under the switch they decline W4A4 and run A8.
 
 The moments come from a capture run: `STRIX_IU4_TAP_DIR=DIR` on the

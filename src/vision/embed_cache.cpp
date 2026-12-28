@@ -5,11 +5,29 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <stdexcept>
 #include <utility>
 
 namespace strix::vision {
+
+namespace {
+
+void require_finite_rows(const ProjectedRows& rows) {
+    for (const std::uint16_t h : rows.bf16) {
+        if (!std::isfinite(from_bf16(h)))
+            throw std::runtime_error("vision embed cache: non-finite value in projected rows");
+    }
+    for (const auto& d : rows.deep) {
+        for (const std::uint16_t h : d) {
+            if (!std::isfinite(from_bf16(h)))
+                throw std::runtime_error("vision embed cache: non-finite value in deepstack rows");
+        }
+    }
+}
+
+}  // namespace
 
 EmbedCache::EmbedCache(std::size_t budget_bytes) { stats_.budget = budget_bytes; }
 
@@ -45,6 +63,7 @@ EmbedCache::Rows EmbedCache::find(std::string_view identity, const Digest& diges
 }
 
 EmbedCache::Rows EmbedCache::insert(std::string_view identity, const Digest& digest, ProjectedRows&& rows) {
+    require_finite_rows(rows);
     std::string key = key_of(identity, digest);
     const std::size_t bytes = rows.bytes() + key.size();
     Rows shared = std::make_shared<const ProjectedRows>(std::move(rows));
@@ -99,6 +118,7 @@ CachedEncode encode_cached(VisionAdapter& adapter, EncoderBackend& backend, cons
     for (const auto& d : projected.deep)
         if (d.size() != projected.bf16.size()) throw std::logic_error("vision adapter: deepstack row shape");
     if (cache) return {cache->insert(identity, digest, std::move(projected)), false};
+    require_finite_rows(projected);
     return {std::make_shared<const ProjectedRows>(std::move(projected)), false};
 }
 

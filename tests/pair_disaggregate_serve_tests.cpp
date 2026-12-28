@@ -332,6 +332,144 @@ void protocol_errors() {
     expect_peer_error([&](Wire& w) { w.abort("rank 0 exited"); }, "rank 0 exited", "closed link ends the peer");
 }
 
+void lock_scope_and_ack_validation() {
+    // State queries (counters, lost, route_for) and keepalive must not block while a paired prefill holds the link,
+    // and keepalive must not inject an idle frame mid-job; once decode starts, keepalive sends an idle frame again.
+    Wire wire;
+    std::atomic<unsigned> coordinator_aborts{0}, peer_aborts{0};
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    bool in_prefill = false, release_prefill = false;
+    bool in_decode = false, release_decode = false;
+    std::optional<std::uint64_t> served;
+    std::exception_ptr peer_error;
+
+    pd::Coordinator coordinator(wire.link(0, &coordinator_aborts), limits, rule,
+        [&](std::span<const std::uint32_t> prompt, const pd::RouteDecision& route) -> std::uint32_t {
+            if (route.route == pd::Route::paired) {
+                {
+                    std::lock_guard lock(gate_mutex);
+                    in_prefill = true;
+                }
+                gate_cv.notify_all();
+                {
+                    std::unique_lock lock(gate_mutex);
+                    gate_cv.wait(lock, [&] { return release_prefill; });
+                }
+                std::uint64_t state = 0;
+                wire.receive(0, std::as_writable_bytes(std::span(&state, 1)));
+                return static_cast<std::uint32_t>(state % limits.vocab);
+            }
+            return prompt.back();
+        },
+        [&](std::uint32_t token) -> std::uint32_t {
+            {
+                std::lock_guard lock(gate_mutex);
+                in_decode = true;
+            }
+            gate_cv.notify_all();
+            {
+                std::unique_lock lock(gate_mutex);
+                gate_cv.wait(lock, [&] { return release_decode; });
+            }
+            return static_cast<std::uint32_t>((token + 1U) % limits.vocab);
+        });
+
+    std::thread peer_thread([&] {
+        try {
+            pd::Peer peer(wire.link(1, &peer_aborts), limits, [&](std::span<const std::uint32_t> prompt, std::uint64_t) {
+                const std::uint64_t state = prompt.back() + 7U;
+                wire.send(1, std::as_bytes(std::span(&state, 1)));
+            });
+            served = peer.serve();
+        } catch (...) { peer_error = std::current_exception(); }
+    });
+
+    const auto prompt = prompt_of(16, 4);
+    pd::Coordinator::Outcome outcome;
+    std::vector<std::uint32_t> tokens;
+    std::exception_ptr req_error;
+    std::thread req_thread([&] {
+        try {
+            outcome = coordinator.request(prompt, 0, [&](std::uint32_t t) { tokens.push_back(t); return tokens.size() < 2U; });
+        } catch (...) { req_error = std::current_exception(); }
+    });
+
+    {
+        std::unique_lock lock(gate_mutex);
+        gate_cv.wait(lock, [&] { return in_prefill; });
+    }
+    // While rank 0 is paused inside paired prefill, state queries and keepalive must return without deadlocking.
+    const auto sent_during_prefill = wire.sent(0);
+    const auto counters_mid = coordinator.counters();
+    const auto lost_mid = coordinator.lost();
+    const auto route_cached = coordinator.route_for(prompt, 8);
+    const auto route_fresh = coordinator.route_for(prompt, 0);
+    coordinator.keepalive();
+    check(counters_mid.paired == 0 && counters_mid.local == 0 && counters_mid.failed == 0 && lost_mid.empty(),
+          "state queries do not block during paired prefill");
+    check(route_cached.route == pd::Route::local && route_cached.reason == "prefix-cache-hit" &&
+          route_fresh.route == pd::Route::paired, "route_for works during paired prefill");
+    check(wire.sent(0) == sent_during_prefill, "keepalive does not inject an idle frame while paired job holds link");
+    {
+        std::lock_guard lock(gate_mutex);
+        release_prefill = true;
+    }
+    gate_cv.notify_all();
+
+    {
+        std::unique_lock lock(gate_mutex);
+        gate_cv.wait(lock, [&] { return in_decode; });
+    }
+    // Once decode begins, the paired ack is complete and the link is idle again, so keepalive sends one idle frame.
+    const auto sent_before_decode_keepalive = wire.sent(0);
+    coordinator.keepalive();
+    check(wire.sent(0) == sent_before_decode_keepalive + 1U, "keepalive sends an idle frame during decode");
+    {
+        std::lock_guard lock(gate_mutex);
+        release_decode = true;
+    }
+    gate_cv.notify_all();
+
+    req_thread.join();
+    coordinator.shutdown();
+    peer_thread.join();
+    check(!req_error && !peer_error && served == 1U, "paired request and peer completed cleanly after concurrent queries/keepalive");
+    check(outcome.route.route == pd::Route::paired && tokens.size() == 2U && coordinator.counters().paired == 1U,
+          "paired outcome and counters intact");
+
+    // Coordinator validates the peer's done frame against the cached prompt digest and sequence.
+    const auto expect_ack_rejection = [](const std::function<pd::Frame(const pd::Frame&)>& mutate_done, const std::string& what) {
+        Wire w;
+        std::atomic<unsigned> aborts{0};
+        pd::Coordinator c(w.link(0, &aborts), limits, rule,
+            [](std::span<const std::uint32_t> p, const pd::RouteDecision&) { return p.back(); },
+            [](std::uint32_t t) { return t; });
+        std::thread fake_peer([&] {
+            pd::Frame job{};
+            w.receive(1, std::as_writable_bytes(std::span(&job, 1)));
+            std::vector<std::uint32_t> received(static_cast<std::size_t>(job.rows));
+            w.receive(1, std::as_writable_bytes(std::span(received)));
+            pd::Frame done{pd::frame_magic, static_cast<std::uint64_t>(pd::FrameKind::done), job.sequence, job.rows,
+                           job.prompt_hash, job.paired_rows, 0, 0};
+            done = mutate_done(done);
+            w.send(1, std::as_bytes(std::span(&done, 1)));
+        });
+        bool rejected = false;
+        try { (void)c.request(prompt_of(12, 3), 0, [](std::uint32_t) { return false; }); }
+        catch (const pd::ProtocolError& e) { rejected = contains(e.what(), "acknowledged another job"); }
+        fake_peer.join();
+        check(rejected && aborts >= 1 && !c.lost().empty() && c.counters().failed == 1U, what);
+        pd::Coordinator::Outcome fallback = c.request(prompt_of(12, 3), 0, [](std::uint32_t) { return false; });
+        check(fallback.route.route == pd::Route::local && fallback.route.reason == "pair-link-lost",
+              what + " degrades to local");
+    };
+    expect_ack_rejection([](pd::Frame d) { d.prompt_hash ^= 1U; return d; }, "mismatched ack prompt digest rejected");
+    expect_ack_rejection([](pd::Frame d) { d.sequence += 1U; return d; }, "mismatched ack sequence rejected");
+    expect_ack_rejection([](pd::Frame d) { d.kind = static_cast<std::uint64_t>(pd::FrameKind::idle); return d; },
+                         "non-done ack frame kind rejected");
+}
+
 } // namespace
 
 int main() {
@@ -343,6 +481,7 @@ int main() {
         coordinator_failure();
         keepalive_failure();
         protocol_errors();
+        lock_scope_and_ack_validation();
     } catch (const std::exception& e) {
         std::cerr << "pair_disaggregate_serve_tests: " << e.what() << '\n';
         return 1;

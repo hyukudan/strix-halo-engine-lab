@@ -498,6 +498,10 @@ void launch_split_gate_up_form(const PrefillGateUpView& view, hipStream_t stream
 }
 template <WeightFormat Format>
 void launch_split_gate_up(const PrefillGateUpView& view, hipStream_t stream) {
+    if constexpr (Format == WeightFormat::mxfp4) {
+        if (view.resident.slot_of && (prefill_v2() & v2_on))
+            return launch_split_gate_up_v2<Format, v2_on | v2_part>(view, stream);
+    }
     if constexpr (Format == WeightFormat::iq2_xxs) {
         if (const unsigned m = prefill_v2(); (m & v2_on) && view.hidden % (split_chunk_groups * 32U) == 0U) {
             if (m & v2_decode) launch_split_gate_up_v2<Format, v2_on | v2_decode>(view, stream);
@@ -532,6 +536,10 @@ void launch_split_down_form(const PrefillDownView& view, hipStream_t stream) {
 }
 template <WeightFormat Format>
 void launch_split_down(const PrefillDownView& view, hipStream_t stream) {
+    if constexpr (Format == WeightFormat::mxfp4) {
+        if (view.resident.slot_of && (prefill_v2() & v2_on))
+            return launch_split_down_v2<Format, v2_on | v2_part>(view, stream);
+    }
     if constexpr (Format == WeightFormat::q2_k) {
         if (const unsigned m = prefill_v2(); m & v2_on) {
             switch (m & (v2_fma | v2_pin)) {  // prefill_v2() always sets v2_part
@@ -801,7 +809,7 @@ void enqueue_prefill_gate_up(WeightFormat format, const PrefillGateUpView& view,
     // shared expert) -0.6..-2.2 % -> default; IQ2_XXS without the LDS weight tile (two workgroups per WGP) -7.1..-8.2 %
     // at 2048 / 4096 / 8192 rows -> default.
     // STRIX_DS41_PREFILL_STAGE=1 asks for the stage kernels of this file: only a named PF_CORE product overrides it.
-    if (prefill_gate_up_on_core(format, view.hidden, view.routes.batch_rows)) {
+    if (!view.resident.slot_of && prefill_gate_up_on_core(format, view.hidden, view.routes.batch_rows)) {
         if (view.hidden > 5120U) throw std::invalid_argument("ds41 prefill gate/up view: shared core width");
         if (format == WeightFormat::iq2_xxs) launch_gate_up_core<WeightFormat::iq2_xxs>(view, queue);
         else if (format == WeightFormat::q8_0) launch_gate_up_core<WeightFormat::q8_0>(view, queue);
@@ -872,7 +880,7 @@ void enqueue_prefill_down(WeightFormat format, const PrefillDownView& view, void
     const auto queue = static_cast<hipStream_t>(stream);
     // Rank fixture as in gate/up: Q8_0 (the shared expert) -6.0..-7.2 % -> default; Q2_K without the LDS weight tile
     // -2.4..-3.4 % at 2048 / 4096 / 8192 rows -> default. STRIX_DS41_PREFILL_STAGE=1 as in gate/up.
-    if (prefill_down_on_core(format, view.width, view.routes.batch_rows)) {
+    if (!view.resident.slot_of && prefill_down_on_core(format, view.width, view.routes.batch_rows)) {
         if (view.width > 5120U) throw std::invalid_argument("ds41 prefill down view: shared core width");
         if (format == WeightFormat::q2_k) launch_down_core<WeightFormat::q2_k>(view, queue);
         else if (format == WeightFormat::q8_0) launch_down_core<WeightFormat::q8_0>(view, queue);
@@ -945,7 +953,8 @@ void PrefillMoe::pad_activations(std::uint32_t rows, void* stream) {
 }
 
 PrefillMoe::PrefillMoe(const PrefillMoeWeights& weights, std::uint32_t top_k, std::uint32_t experts, std::uint32_t split,
-                       std::uint32_t chunk_rows, std::uint32_t first, std::uint32_t end, std::uint64_t slot_workspace, bool external_only)
+                       std::uint32_t chunk_rows, std::uint32_t first, std::uint32_t end, std::uint64_t slot_workspace, bool external_only,
+                       void* scratch, std::uint64_t capacity)
     : w_(weights), top_k_(top_k), experts_(experts), split_(split), chunk_rows_(chunk_rows), first_(first), end_(end ? end : experts) {
     if (top_k == 0U || top_k > 16U || experts == 0U || chunk_rows == 0U || first_ >= end_ || end_ > experts || !w_.valid_source() ||
          w_.hidden == 0U || w_.inter == 0U || (w_.down_width != 0U && (w_.down_width < w_.inter || w_.down_width % 32U != 0U)))
@@ -972,7 +981,10 @@ PrefillMoe::PrefillMoe(const PrefillMoeWeights& weights, std::uint32_t top_k, st
     slot_workspace_bytes_ = layout.o_raw;
     const bool pad = w_.down_width != w_.inter;
     scratch_bytes_ = layout.bytes;
-    check(hipMalloc(&memory_, layout.bytes), "prefill MoE scratch");
+    if (scratch && capacity >= layout.bytes) {
+        memory_ = scratch;
+        borrowed_ = true;
+    } else check(hipMalloc(&memory_, layout.bytes), "prefill MoE scratch");
     auto* base = static_cast<unsigned char*>(memory_);
     const auto u32 = [&](std::uint64_t at) { return reinterpret_cast<std::uint32_t*>(base + at); };
     routes_ = {u32(layout.o_counts), u32(layout.o_begins), u32(layout.o_rows), u32(layout.o_slots), u32(layout.o_bexp), u32(layout.o_bbeg), u32(layout.o_bcnt), u32(layout.o_btot),
@@ -990,7 +1002,7 @@ PrefillMoe::PrefillMoe(const PrefillMoeWeights& weights, std::uint32_t top_k, st
     }
 }
 PrefillMoe::~PrefillMoe() {
-    (void)hipFree(memory_);
+    if (!borrowed_) (void)hipFree(memory_);
     if (joint_) (void)hipFree(joint_);
 }
 void PrefillMoe::set_weights(const PrefillMoeWeights& weights) {
@@ -999,6 +1011,7 @@ void PrefillMoe::set_weights(const PrefillMoeWeights& weights) {
         weights.gate_up_format != w_.gate_up_format || weights.down_format != w_.down_format)
         throw std::invalid_argument("ds41 prefill MoE: set_weights needs the same geometry and formats");
     const std::uint32_t down_width = w_.down_width;
+    down_ready_ = {};
     w_ = weights;
     if (external_only_ && w_.borrowed_raw) raw_ = w_.borrowed_raw;
     w_.down_width = down_width;
@@ -1016,6 +1029,17 @@ unsigned PrefillMoe::selected_batch_rows(unsigned /*rows*/) const {
     return prefill_r2() && w_.gate_up_format == WeightFormat::iq2_xxs && w_.down_format == WeightFormat::q2_k &&
                    w_.hidden % (split_chunk_groups * 32U) == 0U && w_.down_width % 256U == 0U ? 32U : 16U;
 }
+// The scan emits ceil(count / tile) blocks for each nonempty expert.
+// A masked bank can be much smaller than the full top-k launch bound.
+// Retain one guarded block for a list with no entries.
+static unsigned partition_grid(const PrefillMoeInputs& in, unsigned bound, unsigned tile, unsigned threshold, bool sparse) {
+    if (in.partition_counts.empty()) return bound;
+    unsigned blocks = 0;
+    for (unsigned count : in.partition_counts)
+        if (!threshold || (count <= threshold) == sparse) blocks += (count + tile - 1U) / tile;
+    return std::max(1U, blocks);
+}
+
 void PrefillMoe::experts_rows(const PrefillMoeInputs& in, std::uint32_t row0, std::uint32_t rows, void* stream) {
     if (w_.external_slots) throw std::logic_error("ds41 prefill: external slots require a slot producer");
     const std::uint32_t owned = end_ - first_;
@@ -1034,9 +1058,10 @@ void PrefillMoe::experts_rows(const PrefillMoeInputs& in, std::uint32_t row0, st
         // Each batch (<= 8 entries of one expert) is one window block of the decode kernels.
         RoutesView gr;
         gr.experts = routes_.batch_expert; gr.begins = routes_.batch_begin; gr.inputs = routes_.entry_rows; gr.outputs = routes_.entry_slots;
-        gr.expert_count = prefill_max_batches(rows, top_k_, owned, 8U); gr.max_rows = 8U; gr.counts = routes_.batch_total;
+        gr.expert_count = partition_grid(in, prefill_max_batches(rows, top_k_, owned, 8U), 8U, routes_.sparse_max, true);
+        gr.max_rows = 8U; gr.counts = routes_.batch_total;
         GateUpView gu;
-        gu.gate = w_.gate; gu.up = w_.up; gu.expert_stride_bytes = w_.gate_row_bytes * w_.inter; gu.row_bytes = w_.gate_row_bytes;
+        gu.resident = w_.resident; gu.gate = w_.gate; gu.up = w_.up; gu.expert_stride_bytes = w_.gate_row_bytes * w_.inter; gu.row_bytes = w_.gate_row_bytes;
         gu.hidden = w_.hidden; gu.inter = w_.inter; gu.routes = gr;
         gu.codes = in.codes + static_cast<std::uint64_t>(row0) * w_.hidden;
         gu.deltas = in.deltas + static_cast<std::uint64_t>(row0) * (w_.hidden / 32U);
@@ -1045,24 +1070,27 @@ void PrefillMoe::experts_rows(const PrefillMoeInputs& in, std::uint32_t row0, st
         RoutesProductView dn;
         RoutesView dr = gr;
         dr.inputs = routes_.entry_slots;
-        dn.weights = w_.down; dn.expert_stride_bytes = w_.down_row_bytes * w_.hidden; dn.row_bytes = w_.down_row_bytes;
+        dn.resident = w_.resident; dn.weights = w_.down; dn.expert_stride_bytes = w_.down_row_bytes * w_.hidden; dn.row_bytes = w_.down_row_bytes;
         pad_activations(rows, stream);
         dn.width = w_.down_width; dn.outputs = w_.hidden; dn.routes = dr; dn.codes = down_codes(); dn.deltas = down_deltas(); dn.out = raw_;
+        if (down_ready_.valid()) down_ready_.get();
         enqueue_routes_product(w_.down_format, dn, stream);
         return;
     }
-    const auto view = prefill_expert_assignments_view(routes_, rows, top_k_, owned, batch_rows);
+    auto view = prefill_expert_assignments_view(routes_, rows, top_k_, owned, batch_rows);
+    view.max_batches = partition_grid(in, view.max_batches, batch_rows, routes_.sparse_max, false);
     PrefillGateUpView gu;
-    gu.gate = w_.gate; gu.up = w_.up; gu.expert_stride_bytes = w_.gate_row_bytes * w_.inter; gu.row_bytes = w_.gate_row_bytes;
+    gu.resident = w_.resident; gu.gate = w_.gate; gu.up = w_.up; gu.expert_stride_bytes = w_.gate_row_bytes * w_.inter; gu.row_bytes = w_.gate_row_bytes;
     gu.hidden = w_.hidden; gu.inter = w_.inter; gu.routes = view;
     gu.codes = in.codes + static_cast<std::uint64_t>(row0) * w_.hidden;
     gu.deltas = in.deltas + static_cast<std::uint64_t>(row0) * (w_.hidden / 32U);
     gu.limit = w_.limit; gu.act_codes = act_codes_; gu.act_deltas = act_deltas_; gu.act_sums = act_sums_;
     enqueue_prefill_gate_up(w_.gate_up_format, gu, stream);
     PrefillDownView dn;
-    dn.weights = w_.down; dn.expert_stride_bytes = w_.down_row_bytes * w_.hidden; dn.row_bytes = w_.down_row_bytes;
+    dn.resident = w_.resident; dn.weights = w_.down; dn.expert_stride_bytes = w_.down_row_bytes * w_.hidden; dn.row_bytes = w_.down_row_bytes;
     pad_activations(rows, stream);
     dn.width = w_.down_width; dn.outputs = w_.hidden; dn.routes = view; dn.codes = down_codes(); dn.deltas = down_deltas(); dn.out = raw_;
+    if (down_ready_.valid()) down_ready_.get();
     enqueue_prefill_down(w_.down_format, dn, stream);
 }
 // Histogram selector: one route build with the sparse experts (<= window_mean entries) first; their batches of 8 run
@@ -1077,33 +1105,38 @@ void PrefillMoe::enqueue_experts_split(const PrefillMoeInputs& in, std::uint32_t
     enqueue_build_prefill_expert_assignments(ids, rows, top_k_, experts_, split_, batch_rows, routes_, stream, first_, end_);
     const auto* codes = in.codes + static_cast<std::uint64_t>(row0) * w_.hidden;
     const auto* deltas = in.deltas + static_cast<std::uint64_t>(row0) * (w_.hidden / 32U);
+    // Sparse and dense batches own disjoint activation slots. Submit
+    // both gate/up grids before waiting for the down matrices.
+    RoutesProductView sparse_down{};
     if (routes_.sparse_max > 0U) {
         RoutesView gr;
         gr.experts = routes_.sparse_expert; gr.begins = routes_.sparse_begin; gr.inputs = routes_.entry_rows; gr.outputs = routes_.entry_slots;
-        gr.expert_count = prefill_max_batches(rows, top_k_, owned, 8U); gr.max_rows = 8U; gr.counts = routes_.sparse_total;
+        gr.expert_count = partition_grid(in, prefill_max_batches(rows, top_k_, owned, 8U), 8U, routes_.sparse_max, true);
+        gr.max_rows = 8U; gr.counts = routes_.sparse_total;
         GateUpView gu;
-        gu.gate = w_.gate; gu.up = w_.up; gu.expert_stride_bytes = w_.gate_row_bytes * w_.inter; gu.row_bytes = w_.gate_row_bytes;
+        gu.resident = w_.resident; gu.gate = w_.gate; gu.up = w_.up; gu.expert_stride_bytes = w_.gate_row_bytes * w_.inter; gu.row_bytes = w_.gate_row_bytes;
         gu.hidden = w_.hidden; gu.inter = w_.inter; gu.routes = gr; gu.codes = codes; gu.deltas = deltas;
         gu.limit = w_.limit; gu.act_codes = act_codes_; gu.act_deltas = act_deltas_; gu.act_sums = act_sums_;
         enqueue_gate_up(w_.gate_up_format, gu, stream);
-        RoutesProductView dn;
+        auto& dn = sparse_down;
         RoutesView dr = gr;
         dr.inputs = routes_.entry_slots;
-        dn.weights = w_.down; dn.expert_stride_bytes = w_.down_row_bytes * w_.hidden; dn.row_bytes = w_.down_row_bytes;
-        pad_activations(rows, stream);
+        dn.resident = w_.resident; dn.weights = w_.down; dn.expert_stride_bytes = w_.down_row_bytes * w_.hidden; dn.row_bytes = w_.down_row_bytes;
         dn.width = w_.down_width; dn.outputs = w_.hidden; dn.routes = dr; dn.codes = down_codes(); dn.deltas = down_deltas(); dn.out = raw_;
-        enqueue_routes_product(w_.down_format, dn, stream);
     }
-    const auto view = prefill_expert_assignments_view(routes_, rows, top_k_, owned, batch_rows);
+    auto view = prefill_expert_assignments_view(routes_, rows, top_k_, owned, batch_rows);
+    view.max_batches = partition_grid(in, view.max_batches, batch_rows, routes_.sparse_max, false);
     PrefillGateUpView gu;
-    gu.gate = w_.gate; gu.up = w_.up; gu.expert_stride_bytes = w_.gate_row_bytes * w_.inter; gu.row_bytes = w_.gate_row_bytes;
+    gu.resident = w_.resident; gu.gate = w_.gate; gu.up = w_.up; gu.expert_stride_bytes = w_.gate_row_bytes * w_.inter; gu.row_bytes = w_.gate_row_bytes;
     gu.hidden = w_.hidden; gu.inter = w_.inter; gu.routes = view; gu.codes = codes; gu.deltas = deltas;
     gu.limit = w_.limit; gu.act_codes = act_codes_; gu.act_deltas = act_deltas_; gu.act_sums = act_sums_;
     enqueue_prefill_gate_up(w_.gate_up_format, gu, stream);
     PrefillDownView dn;
-    dn.weights = w_.down; dn.expert_stride_bytes = w_.down_row_bytes * w_.hidden; dn.row_bytes = w_.down_row_bytes;
+    dn.resident = w_.resident; dn.weights = w_.down; dn.expert_stride_bytes = w_.down_row_bytes * w_.hidden; dn.row_bytes = w_.down_row_bytes;
     pad_activations(rows, stream);
     dn.width = w_.down_width; dn.outputs = w_.hidden; dn.routes = view; dn.codes = down_codes(); dn.deltas = down_deltas(); dn.out = raw_;
+    if (down_ready_.valid()) down_ready_.get();
+    if (routes_.sparse_max > 0U) enqueue_routes_product(w_.down_format, sparse_down, stream);
     enqueue_prefill_down(w_.down_format, dn, stream);
 }
 void PrefillMoe::enqueue_combine(const PrefillMoeInputs& in, std::uint32_t chunk, float* y, void* stream) {
@@ -1137,7 +1170,7 @@ void PrefillMoe::down_from_slots(const PrefillMoeInputs& in, void* stream) {
     enqueue_build_prefill_expert_assignments(in.ids, in.rows, top_k_, experts_, split_, batch_rows, routes_, stream, first_, end_);
     const auto view = prefill_expert_assignments_view(routes_, in.rows, top_k_, owned, batch_rows);
     PrefillDownView dn;
-    dn.weights = w_.down; dn.expert_stride_bytes = w_.down_row_bytes * w_.hidden; dn.row_bytes = w_.down_row_bytes;
+    dn.resident = w_.resident; dn.weights = w_.down; dn.expert_stride_bytes = w_.down_row_bytes * w_.hidden; dn.row_bytes = w_.down_row_bytes;
     pad_activations(in.rows, stream);
     dn.width = w_.down_width; dn.outputs = w_.hidden; dn.routes = view; dn.codes = down_codes(); dn.deltas = down_deltas(); dn.out = raw_;
     enqueue_prefill_down(w_.down_format, dn, stream);

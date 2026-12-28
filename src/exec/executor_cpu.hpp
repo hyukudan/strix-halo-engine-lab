@@ -15,6 +15,12 @@ struct CpuStepIn {
     std::span<const std::uint32_t> stops = {};
 };
 
+struct CpuPrefillIn {
+    PrefillChunkDesc chunk{};
+    std::span<const std::uint32_t> tokens{};
+    PrefillChunkLimits limits{};
+};
+
 struct CpuTicket {
     std::uint64_t serial = 0;
 };
@@ -36,12 +42,16 @@ public:
 
     // Stable addresses with the latest descriptor and final-step readback.
     [[nodiscard]] const StepBlock* descriptor() const noexcept;
+    [[nodiscard]] const PrefillChunkDesc* prefill_chunk_descriptor() const noexcept;
     [[nodiscard]] const RowOut* output() const noexcept;
     [[nodiscard]] std::uint32_t commit_mask() const noexcept;
 
     [[nodiscard]] CpuTicket submit(const Program& program, const CpuStepIn& input);
     // Independent decode only. Returns up to eight steps in step-major order.
     [[nodiscard]] CpuTicket submit_chain(const Program& program, const CpuStepIn& first, std::uint32_t steps);
+    // Non-graph contiguous prefill chunk admission (supports tall > 32 rows).
+    // Consume the returned ticket with a 1-element RowOut span for the chunk's final pick.
+    [[nodiscard]] CpuTicket submit_prefill_chunk(const Program& program, const CpuPrefillIn& input);
     [[nodiscard]] bool poll(CpuTicket ticket, std::span<RowOut> out);
     void wait(CpuTicket ticket, std::span<RowOut> out);
     // Layout changes need no cache invalidation. The next call uses its Program's offsets.

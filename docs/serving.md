@@ -6,7 +6,9 @@ Use this guide to choose an HTTP entry point and expose it safely. Check the [mo
 for supported placements and model-specific startup requirements. The measured serving results stay on the model pages; the request contracts, options and gates are
 in [docs/engine/serving/serving.md](engine/serving/serving.md).
 
-Use `strix-serve --model MODEL` for a family with a linked service factory.
+Use `strix-serve --model MODEL` (or `strix serve`, which accepts `--serve-config FILE` /
+`--config FILE`; `strix run` also accepts `-p`/`--prompt` gated by route capability) for a family
+with a linked service factory.
 The shell reads the model registry and starts the shared HTTP lifecycle around that
 adapter. `--list-models` and `--inspect` show registered entries and factory
 availability. `--family-inspect` delegates validation to the linked family.
@@ -23,8 +25,8 @@ backend, tier and effective lever values, both entry points must produce the sam
 | MiniMax M3.1 Flash | `strix-minimax-serve` | greedy decoding; structural DSpark auto admission; deadline resumes, short-first and nested admission; named sessions (`context_length_exceeded` on overflow) | [MiniMax page](models/minimax-m3.1/README.md#how-fast) |
 | GLM-5.3 Flash pair | `strix-glm5-serve` (one per rank) | chat and completions routes with SSE; continuous batching of up to eight requests, every request's tokens equal the same request served alone; exact MTP at one request, batched MTP verify from two (`STRIX_GLM_SERVE_G2=0` off); decode-first chunked prefill (`--prefill-chunk`, 0 off); exact prompt-prefix cache, 4 GiB per rank by default (`--prefix-cache-gib 0` off) (measured rows: prefix cache off; 8 built-in short chat prompts in the GLM chat template, 22–59 prompt tokens (mean ~33), up to 128 greedy tokens each, barrier start) | [GLM page](models/glm-5.3/README.md#glm-serve) |
 | Nemotron 3.5 Bolt E4B | `strix-gemma4-serve` | continuous batching of up to eight chat requests (`STRIX_G4_SERVE_SLOTS`), every request's tokens equal the same request served alone; MTP drafter and prompt lookup at one request; `--profile default\|fast\|quality` | [Nemotron page](models/nemotron-3.5-bolt-e4b/README.md#how-fast) |
-| Qwen4-35B-A3B | `strix-serve --model qwen4-35b-a3b` | Native HIP HTTP uses the pinned 1207 sidecar and a startup calibration prompt. | [Startup procedure](models/qwen4-35b-a3b.md#start-http) |
-| Hy4-flash | `strix-serve --model hy4_flash` | Connected on HIP for one node, a layer pair or TP2. FAST by default. | [Route requirements and device evidence](models/hy4-flash/README.md#serving-routes) |
+| Qwen4-35B-A3B | `strix-serve --model qwen4-35b-a3b` | Native HIP HTTP uses the pinned 1207 sidecar with automatic startup calibration (optional `--prompt-ids` override). | [Startup procedure](models/qwen4-35b-a3b.md#start-http) |
+| Hy4-flash | `strix-serve --model hy4_flash` | Connected on HIP for one node, a layer pair or TP2. FAST by default; one-node `--vision PATH` (8 embedding sites, 12 RoPE sites, `[12, 10, 10]` M-RoPE, text-only bit-identical); single-node and layer-pair lane retention (`--prefix-cache-mb`/`--sessions`); TP2 `--prefill-route auto\|one\|stages\|ring` and opt-in `STRIX_HY4_TP_DEVICE_EXCHANGE=1` (`--transport usb4gpu`). | [Route requirements and device evidence](models/hy4-flash/README.md#serving-routes) |
 
 Qwen on one node with an explicit MTP sidecar recipe (for example
 `recipes/qwen-distill-g-yarn.mtp-bundle.json`): the recipe's target windows need a fixed target
@@ -52,9 +54,16 @@ serial fallback; `--http-selection-mtp off` forces the latter. See
 
 The HTTP servers (`strix-hip-decode-token --http-serve` and `strix-deepseek41-serve`) listen on loopback unless
 `--http-bind` says otherwise. They have no TLS of their own. Authentication is one optional shared key:
-with `--http-api-key-file FILE` every API and admin route (completions, `/admin/drain`, `/admin/import-state`)
+with `--http-api-key-file FILE` every API and admin route (completions, `GET /v1/effective-config`, `/admin/drain`, `/admin/import-state`)
 needs `Authorization: Bearer <key>` or `x-api-key: <key>`; without it the server accepts any client. `/health`,
-`/metrics` and `/api/status` answer without the key. Bodies, queued requests and open connections are bounded
+`/metrics`, `/api/status` and `/dashboard` answer without the key. `GET /v1/effective-config` returns the active
+`strix::envcfg::registered()` and `strix::levers::published()` configuration snapshot (`strix.effective_config`).
+Opening `/dashboard` also provides a **Benchmark** tab (`/dashboard/bench.js`) that pairs with the loopback
+[web benchmark sidecar (`strix-bench-web`)](benchmarking/bench-web.md).
+
+The optional remote planner client (`include/strix/serve/remote_planner.hpp`, `src/serve/remote_planner.cpp`) uses the
+in-process HTTP/1.1 client (`src/serve/http_client.cpp`) with no `curl` subprocess. Plain `http://` endpoints work out
+of the box; `https://` endpoints are rejected by the default transport and require a caller-supplied `HttpPostFn`. Bodies, queued requests and open connections are bounded
 (`--http-max-queue`, `--http-max-connections`). The HTTP servers close a request that is not fully received
 within 60 seconds (408; plus one second per MiB of body) and treat a client that accepts no data for 60 seconds as
 gone, cancelling its generation. Ambiguous request framing (conflicting Content-Length, any Transfer-Encoding,
@@ -230,6 +239,9 @@ pass it would run alone; only the step boundary moves.
 - [Prompt token memo](engine/serving/token-memo.md): a turn that resends its history encodes only the new tail.
 - Queued prefix protection (Qwen server, `STRIX_PREFIX_QUEUE_PROTECT=1`, default off): a waiting request holds the
   longest compatible cached prefix state so eviction cannot drop it before the request is admitted.
+- Shared cohort burst-prefix checkpoints (`STRIX_SERVE_BURST_PREFIX=1`, default on for lane-state-capable backends; `=0`
+  disables), opt-in disk persistence for `stable_prefix` root checkpoints (`STRIX_SERVE_DISK_ROOT_CACHE=0` default,
+  `=1` enables), and opt-in CUDA Qwen root prefix checkpoints (`STRIX_CUDA_QWEN_CACHE_ROOT=0` default, `=1` enables).
 - [Prefix state cache](engine/serving/prefix-state-cache.md) and
   [serving prefill and prefix-cache composition](engine/serving/serving-prefill-prefix-cache.md).
 - [DeepSeek prefix cache qualification](engine/serving/ds41-prefix-cache-qualification.md),

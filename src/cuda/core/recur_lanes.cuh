@@ -64,7 +64,8 @@ template <unsigned G, unsigned HeadDim = kHeadDim> struct RecStage {
 // RR (16-bit only) = round the register state through the stored type after EVERY row (decode / window / commit replay: as
 // if stored per token); prefill (RR false) keeps FP32 inside the call and narrows once at the end. Elements of one thread
 // are G*head_dim apart, so the 16-bit access is scalar through the codec.
-template <unsigned G, RecurrentStateType ST, bool RR, bool Fused = false, class Layout = DefaultLayout, typename RowView>
+template <unsigned G, RecurrentStateType ST, bool RR, bool Fused = false, class Layout = DefaultLayout,
+          bool NativeMath = false, typename RowView>
 __device__ __forceinline__ void recurrence_body(const RowView& rows, std::uint32_t count, const float* state_in, float* state_out,
     const float* __restrict__ decays, const am::Tables* tables = nullptr) {
     using Sh = RecShape<G, Layout::head_dim>;
@@ -98,7 +99,9 @@ __device__ __forceinline__ void recurrence_body(const RowView& rows, std::uint32
         }
         if (thread < 2U * Chunk && first + thread % Chunk < count)
             scalar = thread < Chunk ? rows.beta[static_cast<std::uint64_t>(first + thread) * rows.stride + value_head]
-                   : Fused ? am::amd_expf(*tables, rows.gate[static_cast<std::uint64_t>(first + thread - Chunk) * rows.stride + value_head])
+                   : Fused ? (NativeMath
+                                  ? __expf(rows.gate[static_cast<std::uint64_t>(first + thread - Chunk) * rows.stride + value_head])
+                                  : am::amd_expf(*tables, rows.gate[static_cast<std::uint64_t>(first + thread - Chunk) * rows.stride + value_head]))
                            : decays[(first + thread - Chunk) * Layout::value_heads + value_head];
     };
     const auto commit = [&](RecStage<G, Layout::head_dim>& s) {

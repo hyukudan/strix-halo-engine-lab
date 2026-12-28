@@ -93,6 +93,38 @@ int main() {
     r.source_mask = mc::parse_int4_source_layers("0-13", "L");
     CHECK(r.tag(2001) != p.tag(2001) && p.tag(2001) == mc::Int4LayerPolicy{p}.tag(2001));
 
+    // 128-bit MoE ordinal policy (GLM-5.4 ordinals 63..74 / layers 66..77).
+    {
+        auto refused128 = [](const std::string& spec) {
+            try {
+                (void)mc::parse_int4_source_layers_128(spec, "LAYERS128");
+            } catch (const std::invalid_argument&) {
+                return true;
+            }
+            return false;
+        };
+        const auto m = mc::parse_int4_source_layers_128("0,62,63,64,74", "L");
+        mc::Int4LayerPolicy wide;
+        wide.set_source_mask(m);
+        CHECK(!wide.int4(0) && wide.int4(1) && wide.int4(61) && !wide.int4(62) && !wide.int4(63));
+        CHECK(!wide.int4(64) && wide.int4(65) && wide.int4(73) && !wide.int4(74) && wide.int4(75) && wide.int4(127));
+        CHECK(wide.count(75) == 70U);
+        // Individual bit independence across the 64-bit boundary.
+        for (unsigned target : {0U, 62U, 63U, 64U, 74U}) {
+            mc::Int4LayerPolicy single;
+            single.set_source_mask(mc::parse_int4_source_layers_128(std::to_string(target), "L"));
+            for (unsigned probe : {0U, 62U, 63U, 64U, 74U}) CHECK(single.int4(probe) == (probe != target));
+        }
+        // Tag is bit-identical to legacy 64-bit policy when high word is zero, and changes when high word is set.
+        mc::Int4LayerPolicy hi_only;
+        hi_only.set_source(64U);
+        CHECK(hi_only.source_mask == 0ULL && hi_only.source_mask_hi == 1ULL && hi_only.tag(0) != mc::Int4LayerPolicy{}.tag(0));
+        CHECK(mc::parse_int4_source_layers_128("none", "L") == (std::array<std::uint64_t, 2>{0, 0}));
+        const auto all128 = mc::parse_int4_source_layers_128("0-127", "L");
+        CHECK(all128[0] == ~std::uint64_t{0} && all128[1] == ~std::uint64_t{0});
+        for (const char* bad : {"", "128", "75-74", "001", "01", "a", "64-"}) CHECK(refused128(bad));
+    }
+
     // GLM adapter defaults (the engine resolves an unset STRIX_GLM_FAST_I4_EXL3_LAYERS / _SCOPE to these): INT4 only
     // on the 17 late MoE ordinals 25-41 of GLM-5.3's 42, gate/up only (the set that passes every FAST gate v2 window).
     namespace gf = strix::glm::engine::fast_i4;

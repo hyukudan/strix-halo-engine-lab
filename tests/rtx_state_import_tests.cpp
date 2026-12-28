@@ -7,6 +7,7 @@
 #include "strix/bp_codec.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/rtx_state_import.hpp"
+#include "strix/serve/http_client.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/json.hpp"
 
@@ -21,7 +22,10 @@
 #include <thread>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -372,6 +376,81 @@ void test_registry() {
             lane_a->request().producer.numerical == 111U && lane_b->request().producer.numerical == 222U,
             "each request takes its own verified producer image");
     require(!multiple.take(lane_a_prompt) && !multiple.take(lane_b_prompt), "each lane's image is consumed once");
+    require(multiple.parked_count() == 0U && multiple.in_flight_count() == 0U && multiple.max_parked() == 2U,
+            "parked_count/in_flight_count/max_parked match registry state");
+
+    // Producer tracking (MRU deduplicated order).
+    multiple.record_cached_producer({11, 22, 33}, 0);
+    multiple.record_cached_producer({44, 55, 66}, 0);
+    multiple.record_cached_producer({11, 22, 33}, 0);
+    const auto prods = multiple.known_cached_producers();
+    require(prods.size() == 2U && prods[0].producer == strix::RtxStateProducer{11, 22, 33} &&
+            prods[1].producer == strix::RtxStateProducer{44, 55, 66},
+            "known_cached_producers deduplicates in MRU order");
+}
+
+void test_http_server_reserved_import_connections() {
+#if defined(_WIN32)
+    static const bool wsa_ok = [] { WSADATA d; return WSAStartup(MAKEWORD(2, 2), &d) == 0; }();
+    require(wsa_ok, "WSAStartup");
+    using Sock = SOCKET;
+    constexpr Sock kBad = INVALID_SOCKET;
+    const auto close_fd = [](Sock s) { closesocket(s); };
+#else
+    using Sock = int;
+    constexpr Sock kBad = -1;
+    const auto close_fd = [](Sock s) { ::close(s); };
+#endif
+    strix::serve::HttpServerConfig cfg;
+    cfg.bind_address = "127.0.0.1";
+    cfg.port = 0;
+    cfg.max_connections = 2;
+    cfg.reserved_connections = 2;
+    cfg.reserved_route_prefix = "/admin/import-state";
+    cfg.request_timeout_seconds = 5;
+    strix::serve::HttpServer server(cfg, [](const strix::serve::HttpRequest& req, strix::serve::HttpResponseWriter& resp) {
+        resp.send(200, "application/json", std::string(R"({"path":")") + req.path + R"("})");
+    });
+    server.listen();
+    const auto port = server.port();
+    std::thread srv([&] { server.serve(); });
+
+    const auto open_idle = [&]() -> Sock {
+        Sock s = ::socket(AF_INET, SOCK_STREAM, 0);
+        require(s != kBad, "client socket");
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons(port);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        require(::connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0, "connect idle client");
+        return s;
+    };
+    // Saturate all max_connections (2) with idle regular connections.
+    Sock c1 = open_idle();
+    Sock c2 = open_idle();
+    for (int i = 0; i < 100 && server.active_connections() < 2U; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    require(server.active_connections() == 2U, "both regular connection slots are saturated");
+
+    const std::string origin = "http://127.0.0.1:" + std::to_string(port);
+    // Regular route must still get 503 when max_connections is saturated.
+    {
+        strix::serve::HttpKeepAliveClient regular(origin, 5);
+        const auto [status, body] = regular.get("/v1/models");
+        require(status == 503, "non-import route gets 503 when max_connections is full");
+    }
+    // Reserved import callback route MUST succeed with 200 even while max_connections is saturated!
+    {
+        strix::serve::HttpKeepAliveClient importer(origin, 5);
+        const auto [status, body] = importer.post("/admin/import-state", {{"Content-Type", "application/json"}}, "{}");
+        require(status == 200 && body.find("/admin/import-state") != std::string::npos,
+            "reserved import route succeeds even when regular max_connections is full");
+    }
+
+    close_fd(c1);
+    close_fd(c2);
+    server.stop();
+    srv.join();
 }
 
 void test_file() {
@@ -974,6 +1053,7 @@ int main(int argc, char** argv) {
         test_file_pair();
         test_routes();
         test_routes_codec();
+        test_http_server_reserved_import_connections();
         std::cout << "rtx state import tests passed\n";
         return 0;
     } catch (const std::exception& e) {

@@ -67,7 +67,8 @@ SerialPrefixCacheEntry::capture(
     RuntimeMemoryAllocator& allocator,
     AllocationGenerationSource& generations,
     SessionSnapshotTransferBackend& backend,
-    std::uint64_t alignment, std::optional<SerialPrefixGreedyFrontier> greedy_frontier) {
+    std::uint64_t alignment, std::optional<SerialPrefixGreedyFrontier> greedy_frontier,
+    SessionSnapshotPolicy policy) {
     if (session.health !=
             SerialSessionHealth::ready) {
         throw std::invalid_argument(
@@ -97,8 +98,9 @@ SerialPrefixCacheEntry::capture(
         greedy_frontier->vocabulary_size!=model.vocab_size || greedy_frontier->pending_token>=model.vocab_size))
         throw std::invalid_argument("serial prefix greedy frontier has invalid model, vocabulary or token");
 
+    validate_session_snapshot_policy(policy);
     SerialSessionSnapshotRequest request;
-    request.policy = SessionSnapshotPolicy::full_components;
+    request.policy = policy;
     request.compiled_execution_identity =
         session.execution_identity;
     request.runtime_compatibility_identity =
@@ -117,11 +119,13 @@ SerialPrefixCacheEntry::capture(
             model,
             state_layout,
             request);
+    const bool occupied_kv = policy == SessionSnapshotPolicy::occupied_kv_v1;
     auto prefix =
         make_serial_prefix_snapshot(
             prefix_tokens,
             snapshot,
-            session.arithmetic_lineage);
+            session.arithmetic_lineage,
+            occupied_kv);
     auto memory =
         SessionSnapshotMemoryOwner::allocate(
             snapshot,
@@ -134,7 +138,8 @@ SerialPrefixCacheEntry::capture(
         state_layout,
         state_memory,
         memory.binding(),
-        backend);
+        backend,
+        occupied_kv ? &model : nullptr);
 
     SerialPrefixCacheEntry entry;
     entry.prefix_ =

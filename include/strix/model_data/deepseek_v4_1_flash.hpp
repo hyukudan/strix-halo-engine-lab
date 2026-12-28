@@ -60,7 +60,7 @@ namespace policy {
 namespace block_shortlist {
 inline constexpr std::int64_t control_begin = 128000;
 inline constexpr std::int64_t control_end = 129280;
-inline constexpr bool default_on = true;
+inline constexpr bool default_on = false;
 inline constexpr std::int64_t dynamic_rows = 8192;
 inline constexpr std::int64_t miss_trigger = 4;
 inline constexpr std::int64_t miss_window = 32;
@@ -199,6 +199,31 @@ inline constexpr std::string_view levers = "turbo";
 } // namespace turbo
 } // namespace presets
 inline constexpr std::string_view schema = "strix-model/v1";
+namespace tierstream {
+// fixed_experts: empty array (no constant)
+// fixed_layers: empty array (no constant)
+inline constexpr std::int64_t layer_weights[] = {165, 165, 130, 130, 130, 130, 130, 130, 130, 130, 130, 130, 130,
+    130, 130, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
+    100, 100, 100, 115, 115};
+// pin_experts: empty array (no constant)
+namespace policy {
+inline constexpr std::int64_t bank_keep = 2;
+inline constexpr std::int64_t clean_copies = 0;
+inline constexpr std::string_view disk_queue = "auto";
+inline constexpr std::string_view evict = "auto";
+inline constexpr std::int64_t landing_ttl = 4;
+inline constexpr std::int64_t landings_per_lookahead = 32;
+inline constexpr std::string_view seed = "auto";
+inline constexpr bool wb_defer = true;
+inline constexpr bool wb_stream = true;
+namespace winpf {
+inline constexpr bool enable = false;
+inline constexpr std::string_view prior = "none";
+inline constexpr std::int64_t prior_layers = 5;
+inline constexpr double prior_pmin = 0x1.6666666666666p-1 /* 0.7 */;
+} // namespace winpf
+} // namespace policy
+} // namespace tierstream
 namespace tokens {
 inline constexpr std::int64_t bos_token_id = 0;
 inline constexpr std::int64_t eos_token_id = 1;

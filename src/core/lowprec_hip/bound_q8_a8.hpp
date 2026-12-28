@@ -318,7 +318,7 @@ template <class Site> void launch_dense_a8_projection(const Site& site, const De
     static const unsigned lds = strix::env_number<unsigned>("STRIX_DENSE_A8_LDS", 1U);
     if constexpr (Site::rows % 64U == 0U) {
         const auto lds_blocks = Site::rows / 64U * ((site.outputs + 255U) / 256U);
-        if (!forced && (lds == 2U || (lds == 1U && lds_blocks >= 40U))) {
+        if (forced == 42U || (!forced && (lds == 2U || (lds == 1U && lds_blocks >= 40U)))) {
             static const unsigned lds_waves = strix::env_number<unsigned>("STRIX_DENSE_A8_LDS_WAVES", 8U);
             const auto staged = [&]<unsigned Waves>() {
                 static const unsigned single = strix::env_number<unsigned>("STRIX_INTPREFILL_DENSE_A8_SINGLE_LDS", 0U);
@@ -343,6 +343,5 @@ template <class Site> void launch_dense_a8_projection(const Site& site, const De
     if (forced == 21U && pick.template operator()<2U, 1U>()) return;
     if (forced == 22U && pick.template operator()<2U, 2U>()) return;
     if (forced == 41U && pick.template operator()<4U, 1U>()) return;
-    if (forced == 42U && pick.template operator()<4U, 2U>()) return;
     tiled.template operator()<TM, 1U>();
 }

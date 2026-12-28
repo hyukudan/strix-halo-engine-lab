@@ -144,15 +144,15 @@ inline void run_mtp_cohort_bridge(const Options& options, const ModelContract& m
             if (l.runtime->next_source_position() + 1U != session.next_position)
                 throw std::logic_error("MTP cohort replay did not prime the actual final prompt frontier");
             replay_rows.clear();
-            HipMtpDraftHeadConfig draft; draft.full = m.draft_vocab.empty() && !m.draft_context_vocab;
+            std::vector<std::uint32_t> base_tokens;
             if (!m.draft_vocab.empty()) {
                 const auto spec = HipMtpDraftHead::resolve_vocabulary_spec(m.draft_vocab, request.tokens,
                     static_cast<std::uint32_t>(model.vocab_size), l.draft_vocabulary);
                 if (spec == m.draft_vocab) l.draft_vocabulary = spec;
-                draft.base_tokens = HipMtpDraftHead::read_token_file(spec, static_cast<std::uint32_t>(model.vocab_size));
+                base_tokens = HipMtpDraftHead::read_token_file(spec, static_cast<std::uint32_t>(model.vocab_size));
             }
-            draft.context_capacity = m.draft_context_vocab; draft.q4 = m.draft_q4;
-            if (!mtp_sampling(m)) apply_mtp_proposal_policy(draft,m,request.tokens,static_cast<std::uint32_t>(model.vocab_size));
+            auto draft = mtp_request_draft_head(m, request.tokens, static_cast<std::uint32_t>(model.vocab_size),
+                std::move(base_tokens), mtp_sampling(m));
             draft.iu4 = m.draft_head_iu4; draft.projections = mtp_draft_projections(m);
             l.runtime->enable_draft_chain(std::move(draft), m.draft_exact); l.runtime->observe_draft_context(request.tokens);
             l.greedy = std::make_unique<HipMtpGreedyRuntime>(l.runtime, qualified, activated, l.target, session, r,

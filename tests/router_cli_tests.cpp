@@ -46,14 +46,16 @@ void optimal_default() {
     const auto c = parse({});
     require(c.preset == router_options::Preset::optimal && c.proxy.policy_preset == "optimal", "default preset");
     require(c.proxy.work == WorkPolicy::priced && c.proxy.idle_peer_guard && c.proxy.slot_cap &&
-            c.proxy.kv_from_workers && c.proxy.kv_require_every_worker && c.proxy.kv_bytes_per_token == 0U,
+            c.proxy.kv_from_workers && c.proxy.kv_require_every_worker && c.proxy.kv_bytes_per_token == 0U &&
+            !c.proxy.allow_heterogeneous,
             "no switch: the optimal placement");
     require(c.server.port == 8090 && c.server.max_connections == 256U && c.poll_ms == 250, "listener defaults");
     require(c.proxy.idle_timeout_ms == 60000 && c.proxy.queue_timeout_ms == 180000, "bounded silence and generation-sized queue wait");
     const auto json = router_policy_json(c);
     require(json.find("work_policy")->as_string() == "priced" &&
             json.find("kv_reservation")->as_string() == "worker-if-every-worker-publishes" &&
-            json.find("policy_preset")->as_string() == "optimal", "effective policy reports the default");
+            json.find("policy_preset")->as_string() == "optimal" &&
+            !json.find("allow_heterogeneous")->as_bool(), "effective policy reports the default");
     require(parse({"--preset", "default"}).preset == router_options::Preset::optimal, "--preset default names it");
     require(json.find("idle_timeout_ms")->as_int() == 60000 && json.find("queue_timeout_ms")->as_int() == 180000,
             "effective policy reports both timeouts");
@@ -138,6 +140,9 @@ void values_and_errors() {
     refuses([] { (void)parse({"--placement", "layers"}); }, "--placement requires replica", "placement form");
     refuses([] { (void)parse({"--pair", "--pair"}); }, "duplicate --pair", "duplicate pair");
     require(parse_router_command_line(std::vector<std::string_view>{"--help"}).help, "--help");
+    const auto hetero = parse({"--allow-heterogeneous"});
+    require(hetero.proxy.allow_heterogeneous && router_policy_json(hetero).find("allow_heterogeneous")->as_bool(),
+            "--allow-heterogeneous opts in");
 }
 
 // Every forwarded option of the table is accepted by the router's parser (one table, no drift), and the launcher
@@ -156,6 +161,10 @@ void one_table() {
     require(resolved.proxy.cluster && resolved.proxy.cluster->arrival_gather_ms == 4 &&
             router_policy_json(resolved).find("adaptive_cluster"), "adaptive calibration");
     refuses([&] { (void)parse({adaptive, adaptive}); }, "duplicate", "two calibrations");
+    const auto hetero_cluster = parse({adaptive, "--allow-heterogeneous", "--replica", "http://127.0.0.1:18082"});
+    require(hetero_cluster.proxy.allow_heterogeneous && hetero_cluster.proxy.cluster &&
+            hetero_cluster.proxy.replicas.size() == 3U,
+            "heterogeneous adaptive cluster with 3 replicas admitted");
     for (const auto* option : {"--no-slot-cap", "--no-work-aware", "--queue-aging-tokens-per-ms=0",
                                "--max-queued=1", "--queue-timeout-ms=7"})
         refuses([&] { (void)parse({adaptive, option}); }, "--adaptive-cluster", "unbounded admission");

@@ -1,8 +1,10 @@
 // strix-tokenize: the server's tokenizer from a GGUF file, for prompts and checks.
 //   MODEL may also be a Hugging Face tokenizer.json, or a model directory that holds one (EXL3 models such as GLM-5.3).
 //   A tokenizer.json outside the generic byte-level layouts is read with the ERNIE loader (the layout the server uses).
-//   strix-tokenize MODEL.gguf encode FILE   token IDs of FILE's bytes (special tokens parsed), comma-separated
-//   strix-tokenize MODEL.gguf plain FILE    same without special-token parsing
+//   strix-tokenize MODEL.gguf encode FILE [--sep comma|space | --space]
+//                                           token IDs of FILE's bytes (special tokens parsed), comma- or space-separated
+//   strix-tokenize MODEL.gguf plain FILE [--sep comma|space | --space]
+//                                           same without special-token parsing
 //   strix-tokenize MODEL.gguf decode FILE   text of the comma/space-separated token IDs in FILE
 //   strix-tokenize MODEL.gguf time FILE [K] the tokenizer's load time and the encode time of FILE (special tokens parsed),
 //                                           K runs (default 5): first, min and median, and the token count
@@ -41,9 +43,55 @@ std::shared_ptr<const strix::serve::BpeTokenizer> load_tokenizer(const std::stri
 }  // namespace
 
 int main(int argc, char** argv) try {
+    constexpr const char* kUsage =
+        "usage: strix-tokenize MODEL.gguf|tokenizer.json|MODEL_DIR encode|plain FILE [--sep comma|space | --space]\n"
+        "       strix-tokenize MODEL.gguf|tokenizer.json|MODEL_DIR decode FILE\n"
+        "       strix-tokenize MODEL.gguf|tokenizer.json|MODEL_DIR time FILE [K]\n";
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--help" || arg == "-h") {
+            std::cout << kUsage;
+            return 0;
+        }
+    }
     const std::string mode = argc > 2 ? argv[2] : "";
-    if (argc != 4 && !(argc == 5 && mode == "time")) {
-        std::cerr << "usage: strix-tokenize MODEL.gguf|tokenizer.json|MODEL_DIR encode|plain|decode|time FILE [K]\n";
+    char sep = ',';
+    if (mode == "encode" || mode == "plain") {
+        if (argc < 4) {
+            std::cerr << kUsage;
+            return 2;
+        }
+        for (int i = 4; i < argc; ++i) {
+            const std::string_view arg(argv[i]);
+            if (arg == "--space") {
+                sep = ' ';
+            } else if (arg == "--sep") {
+                if (i + 1 >= argc) {
+                    std::cerr << "strix-tokenize: --sep expects comma or space\n";
+                    return 2;
+                }
+                const std::string_view val(argv[++i]);
+                if (val == "space") sep = ' ';
+                else if (val == "comma") sep = ',';
+                else {
+                    std::cerr << "strix-tokenize: --sep expects comma or space\n";
+                    return 2;
+                }
+            } else if (arg.starts_with("--sep=")) {
+                const std::string_view val = arg.substr(6);
+                if (val == "space") sep = ' ';
+                else if (val == "comma") sep = ',';
+                else {
+                    std::cerr << "strix-tokenize: --sep expects comma or space\n";
+                    return 2;
+                }
+            } else {
+                std::cerr << kUsage;
+                return 2;
+            }
+        }
+    } else if (argc != 4 && !(argc == 5 && mode == "time")) {
+        std::cerr << kUsage;
         return 2;
     }
     std::ifstream file(argv[3], std::ios::binary);
@@ -70,7 +118,10 @@ int main(int argc, char** argv) try {
     }
     if (mode == "encode" || mode == "plain") {
         const auto ids = tokenizer->encode(text, mode == "encode");
-        for (std::size_t i = 0; i < ids.size(); ++i) std::cout << (i ? "," : "") << ids[i];
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (i != 0U) std::cout << sep;
+            std::cout << ids[i];
+        }
         std::cout << '\n';
         return 0;
     }

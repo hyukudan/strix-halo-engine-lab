@@ -1241,7 +1241,14 @@ void exercise_scheduler() {
     check(get.status == 200 && admin.find("schema")->as_string() == "strix-cohort-scheduler-v1" &&
           admin.find("slots")->as_int() == 2 && admin.find("epoch")->as_int() == 0 &&
           admin.find("counters")->find("step_rows")->as_int() > 0 &&
-          admin.find("counters")->find("units")->as_int() > 0, "invalid scheduler JSON shape or counters");
+          admin.find("counters")->find("units")->as_int() > 0 &&
+          admin.find("cache") != nullptr &&
+          admin.find("cache")->find("capture_failed") != nullptr &&
+          admin.find("cache")->find("restore_declined") != nullptr &&
+          admin.find("cache")->find("miss_reasons") != nullptr &&
+          admin.find("cache")->find("miss_reasons")->find("no_match") != nullptr &&
+          admin.find("cache")->find("miss_reasons")->find("restore_declined") != nullptr,
+          "invalid scheduler JSON shape or counters");
     check(http("POST", "/admin/sched", R"({"reset_counters":1})").status == 400 &&
           http("PUT", "/admin/sched").status == 405, "scheduler accepted an invalid update");
     const auto reset = sv::parse_json(http("POST", "/admin/sched", R"({"reset_counters":true})").body);
@@ -1250,7 +1257,11 @@ void exercise_scheduler() {
     const auto metrics = http("GET", "/metrics");
     check(metrics.status == 200 && metrics.body.find("existing_metric 1\n# HELP") != std::string::npos &&
           metrics.body.find("strix_cohort_decode_rows_total 0\n") == std::string::npos &&
-          metrics.body.find("# TYPE strix_cohort_decode_rows_total counter") != std::string::npos,
+          metrics.body.find("# TYPE strix_cohort_decode_rows_total counter") != std::string::npos &&
+          metrics.body.find("strix_cohort_cache_capture_failed_total 0\n") != std::string::npos &&
+          metrics.body.find("strix_cohort_cache_restore_declined_total 0\n") != std::string::npos &&
+          metrics.body.find("strix_cohort_cache_miss_no_match_total 0\n") != std::string::npos &&
+          metrics.body.find("strix_cohort_cache_miss_declined_total 0\n") != std::string::npos,
           "shared metrics were lost or reset with the admin counters");
     const auto pending = sv::parse_json(http("POST", "/admin/sched", R"({"gap_ms":10})").body);
     check(pending.find("epoch")->as_int() == 2 && pending.find("gap_ms")->as_double() == 10.0 &&
@@ -1823,6 +1834,14 @@ int main(int argc, char** argv) {
         exercise_arrival_gather();
         exercise_compatibility();
         exercise_step_budget();
+        {
+            sv::GenerationJob src = job({10, 11, 12, 13, 14}, 4);
+            src.stable_prefix = 3U;
+            sv::CohortRequest dst;
+            sv::bind_cohort_generation(src, dst);
+            check(dst.stable_prefix == 3U && dst.prompt == src.prompt,
+                  "bind_cohort_generation did not propagate stable_prefix");
+        }
         std::cout << "cohort session: concurrent streams, cancellation, reuse, stop and no-prefix policy PASS\n";
         return 0;
     } catch (const std::exception& error) {

@@ -15,7 +15,7 @@ constexpr auto qsa_output_suffix = detail::attention_output_suffix;
 }
 
 Status bind_qwen(const TensorIndex& index,WeightMap& out,bool prepare_q8_planes4) {
-    static constexpr FormatId linear[] = {{"plain.f32",1},{"plain.f16",1},{"plain.bf16",1},{"gguf.q4_0",1},{"gguf.q5_0",1},{"gguf.q5_1",1},{"gguf.q8_0",1},{"gguf.q3_k",1},{"gguf.q4_k",1},{"gguf.q5_k",1},{"gguf.q6_k",1},{"gguf.iq4_nl",1},{"gguf.iq4_xs",1},{"gguf.iq2_s",1},{"gguf.iq3_xxs",1},{"gguf.iq3_s",1},{"gguf.q2_0.strix",1}};
+    static constexpr FormatId linear[] = {{"plain.f32",1},{"plain.f16",1},{"plain.bf16",1},{"gguf.q4_0",1},{"gguf.q5_0",1},{"gguf.q5_1",1},{"gguf.q8_0",1},{"gguf.q2_k",1},{"gguf.q3_k",1},{"gguf.q4_k",1},{"gguf.q5_k",1},{"gguf.q6_k",1},{"gguf.iq2_xxs",1},{"gguf.iq4_nl",1},{"gguf.iq4_xs",1},{"gguf.iq2_s",1},{"gguf.iq3_xxs",1},{"gguf.iq3_s",1},{"gguf.q2_0.strix",1}};
     static constexpr FormatId auxiliary[] = {{"plain.f32",1}};
     static constexpr auto roles = detail::join_roles(std::to_array<detail::RolePattern>({
         {".ssm_a", Role::auxiliary, true, true}, {".ssm_d", Role::auxiliary, true, true}

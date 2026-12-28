@@ -135,10 +135,14 @@ void drive(const EncoderConfig& c, const std::vector<unsigned>& tiles, unsigned 
         be.attn_norm(l);
         be.qkv(l);
         if (c.has_rope()) be.rope(l);
-        unsigned row0 = 0;
-        for (const unsigned end : tiles) {
-            be.attend(l, row0, end - row0);
-            row0 = end;
+        if (!c.full_attention_layers.empty() && c.full_attention_layers[l]) {
+            be.attend(l, 0, rows);
+        } else {
+            unsigned row0 = 0;
+            for (const unsigned end : tiles) {
+                be.attend(l, row0, end - row0);
+                row0 = end;
+            }
         }
         be.out_proj(l);
         be.mlp_norm(l);

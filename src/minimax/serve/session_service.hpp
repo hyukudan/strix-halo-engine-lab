@@ -51,6 +51,7 @@ struct ServiceAssets {
     SessionService sessions;
     bool session_enabled = false;
     bool session_admin = false;  // the private session runtime serves /v1/sessions (the shared home has no admin route yet)
+    bool concurrent_cohort = false;  // true only when CohortSession serves info.slots concurrent slots
     // Construct once after the existing resolver admits the service RAM budget.
     // Named payloads and resident metadata consume the SAME credits; no second B.
     std::shared_ptr<PrefixStateCache> cache_owner;

@@ -82,6 +82,11 @@ public:
     [[nodiscard]] virtual const std::vector<float>& tensor(const std::string& name) = 0;
     // One row of a large table (the Engram table) without decoding the whole tensor.
     [[nodiscard]] virtual std::vector<float> row(const std::string& name, std::uint64_t row) = 0;
+    // Optional native 68 B/group symmetric int4_g128 row-block export (zero FP32 unpack/requantize). Default: unavailable.
+    [[nodiscard]] virtual bool pack_int4_g128(const std::string& /*name*/, std::vector<std::uint8_t>& /*out*/,
+                                              std::uint64_t& /*rows*/, std::uint64_t& /*cols*/) {
+        return false;
+    }
 };
 
 // Random weights with the pack's names and shapes for `config` (deterministic in seed). Tensors whose name contains
@@ -115,6 +120,8 @@ public:
     [[nodiscard]] std::uint32_t columns() const noexcept { return hasher_.columns(); }
     // rows.size() == columns(); flat-table rows (per_layer_token_embd.weight row ids).
     void at(std::span<const std::uint32_t> tokens, std::uint32_t q, std::uint32_t ordinal, std::span<std::uint64_t> rows) const;
+    // rows.size() == columns(); layer-local rows (for multi-table Engram readers where table == ordinal).
+    void at_local(std::span<const std::uint32_t> tokens, std::uint32_t q, std::uint32_t ordinal, std::span<std::uint64_t> rows) const;
 
 private:
     engram::Hasher hasher_;

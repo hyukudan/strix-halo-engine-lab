@@ -289,9 +289,20 @@ void test_item_off_switches() {
         CHECK(bf.decode_wire.format == ExchangeFormat::bf16 && bf.decode_wire.identity == "glm-xjoin-bf16-rne-v1");
         CHECK(rd::print(bf).find("effective decode-wire=bf16 (explicit bf16 under fast (bit-changing, gate required); identity "
                                  "glm-xjoin-bf16-rne-v1)\n") != std::string::npos);
+        CHECK(resolve(turbo, {}).decode_wire.format == ExchangeFormat::i8b64 &&
+              resolve(turbo, {}).decode_wire.identity == "glm-xjoin-i8b64-maxabs-v1");
+        CHECK(resolve(turbo, {{"STRIX_GLM_XPORT_FMT", "f32"}}).decode_wire.format == ExchangeFormat::f32);
+        CHECK(resolve(turbo, {{"STRIX_TP2_WIRE_INT8", "0"}}).decode_wire.format == ExchangeFormat::f32);
         CHECK(resolve(turbo, {{"STRIX_GLM_XPORT_FMT", "bf16"}}).decode_wire.format == ExchangeFormat::bf16);
         CHECK(resolve(turbo, {{"STRIX_GLM_XPORT_FMT", "i8b64"}}).decode_wire.identity == "glm-xjoin-i8b64-maxabs-v1");
         CHECK(resolve(turbo, {{"STRIX_GLM_XPORT_FMT", "i4b64"}}).decode_wire.format == ExchangeFormat::i4b64);
+        CHECK(resolve(turbo, {{"STRIX_TP2_WIRE_INT8", "1"}, {"STRIX_GLM_XPORT_FMT", "f32"}}).decode_wire.format ==
+              ExchangeFormat::f32);
+        CHECK(!resolve(turbo, {{"STRIX_GLM_DECODE_XCH", "comm"}}).decode_wire.packed());
+        CHECK(refused(plain, {{"STRIX_TP2_WIRE_INT8", "1"}}));
+        CHECK(refused(fast, {{"STRIX_TP2_WIRE_INT8", "1"}}));
+        CHECK(refused(cat(turbo, {"--baseline"}), {{"STRIX_TP2_WIRE_INT8", "1"}}));
+        CHECK(refused(turbo, {{"STRIX_TP2_WIRE_INT8", "2"}}));
         // A bit-changing wire never runs where it was not asked for by tier, under a baseline, or off the Xfer pair route.
         for (const char* packed : {"bf16", "i8b64", "i4b64"}) {
             CHECK(refused(plain, {{"STRIX_GLM_XPORT_FMT", packed}}));
@@ -508,7 +519,13 @@ void test_mtp_default() {
         for (const char* tier : {"fast", "turbo"}) {
             const auto request = rd::scan(cat(cat(kDeploy, kDecodeWork), {"--profile", tier}));
             const auto startup = rd::resolve(request, getter(Env{}), facts);
-            CHECK(startup.wire_bf16_on && startup.wire_bf16_profile);
+            CHECK(startup.wire_bf16_on && startup.wire_bf16_profile && !startup.wire_int8_on);
+            if (std::string_view(tier) == "turbo") {
+                const auto i8_off = rd::resolve(request, getter(Env{{"STRIX_TP2_WIRE_INT8", "0"}}), facts);
+                CHECK(!i8_off.wire_int8_on && i8_off.wire_bf16_on);
+                const auto i8_on = rd::resolve(request, getter(Env{{"STRIX_TP2_WIRE_INT8", "1"}}), facts);
+                CHECK(i8_on.wire_int8_on && !i8_on.wire_int8_profile && !i8_on.wire_bf16_on);
+            }
             const Env exported{{"STRIX_GLM_PF_WIRE_BF16", "1"}};
             const rd::PrefillWork inside{true, 8192, 36864, rd::kTurboPrefillRows, 1, rd::kTurboPrefillGenerated, true};
             const rd::PrefillWork point{true, 31258, 36864, rd::kTurboPrefillRows, 1, rd::kTurboPrefillGenerated, true};
@@ -526,6 +543,18 @@ void test_mtp_default() {
         CHECK(!band("fast", w));
         CHECK(!band("fast", prompt(8192), {"--baseline"}));
         CHECK(!band("fast", prompt(8192), {}, {{"STRIX_GLM_PF_WMMA", "0"}}));
+        // Plain-only decode (--mtp-spec 0 -> mtp_spec=0, mtp=0, spec=0): FAST band rows admit it on their own
+        // -plain- key, while the literal MTP 31K TURBO receipt and mixed (--mtp-spec 0 --mtp 1) decline.
+        CHECK(rd::prefill_settings(rd::kMeasuredPrefillLayouts[0], true, false) == rd::kTurboPlainPrefillSettings);
+        CHECK(rd::prefill_settings(rd::kMeasuredPrefillLayouts[0], false, false) == rd::kFullScratchPlainPrefillSettings);
+        CHECK(rd::kTurboPlainPrefillSettings != rd::kTurboPrefillSettings);
+        CHECK(band("fast", prompt(1024), {"--mtp-spec", "0"}));
+        CHECK(band("fast", prompt(8192), {"--mtp-spec", "0"}));
+        CHECK(band("turbo", prompt(8192), {"--mtp-spec", "0"}));
+        CHECK(!band("turbo", prompt(31258), {"--mtp-spec", "0"}));
+        CHECK(!band("fast", prompt(8192), {"--mtp-spec", "0"}, {{"STRIX_GLM_PF_WMMA", "0"}}));
+        CHECK(!band("exact", prompt(8192), {"--mtp-spec", "0"}));
+        CHECK(!band("fast", prompt(8192), {"--mtp-spec", "0", "--mtp", "1"}));
         // Kernel admission is distinct from automatic qualification: explicit WMMA can run longer/multi-lane
         // workloads without pretending the 8K C1 receipt qualifies them. EXACT and each opt-out still win.
         for (const auto length : {16384U, 32768U, 65536U}) {

@@ -5,6 +5,7 @@
 #include "strix/spec/mtp/mtp_chain.hpp"
 #include "strix/spec/draft/draft_reference.hpp"
 #include "strix/spec/mtp/mtp_window_schedule.hpp"
+#include "strix/spec/mtp/mtp_frontier_ring.hpp"
 #include "strix/spec/verify/device_window_accept.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
 #include "strix/spec/mtp/mtp_chain.hpp"
@@ -721,6 +722,32 @@ void resident_window_schedule() {
     if (mtp_window_graph_action(true,nullptr,invalid,frontier)!=Action::eager)
         throw std::runtime_error("MTP packet graph admitted a missing packet");
 
+    // Device-frontier programs read advancing positions/tokens from an owner-managed device buffer.
+    auto device_frontier=key;
+    device_frontier.frontier_source=MtpWindowFrontierSource::device_frontier;
+    device_frontier.frontier_packet=8192U; device_frontier.frontier_packet_generation=3U;
+    const MtpWindowGraphInstall df_installed{device_frontier,frontier};
+    for (const MtpWindowFrontier next : {frontier,MtpWindowFrontier{0U,1U,0U},MtpWindowFrontier{59U,9U,0U},MtpWindowFrontier{60U,11U,0U}}) {
+        if (mtp_window_graph_action(true,&df_installed,device_frontier,next)!=Action::replay)
+            throw std::runtime_error("MTP device-frontier graph recaptured or ran eager at an advanced frontier");
+    }
+    if (mtp_window_graph_action(true,&df_installed,device_frontier,MtpWindowFrontier{61U,0U,0U})!=Action::eager ||
+        mtp_window_graph_action(true,nullptr,device_frontier,MtpWindowFrontier{64U,0U,0U})!=Action::eager)
+        throw std::runtime_error("MTP device-frontier graph ran rows past the captured capacity");
+    auto df_stale=device_frontier; ++df_stale.frontier_packet_generation;
+    auto df_moved=device_frontier; df_moved.frontier_packet+=8U;
+    if (mtp_window_graph_action(true,&df_installed,df_stale,frontier)!=Action::eager ||
+        mtp_window_graph_action(true,&df_installed,df_moved,frontier)!=Action::eager ||
+        mtp_window_graph_action(true,&df_installed,packet,frontier)!=Action::eager ||
+        mtp_window_graph_action(true,&df_installed,key,frontier)!=Action::eager)
+        throw std::runtime_error("MTP device-frontier graph replayed across a frontier lifetime or source change");
+    auto df_bad=device_frontier; df_bad.frontier_packet_generation=0U;
+    if (mtp_window_graph_action(true,nullptr,df_bad,frontier)!=Action::eager)
+        throw std::runtime_error("MTP device-frontier graph admitted a missing generation");
+    df_bad=device_frontier; df_bad.frontier_packet=8193U;
+    if (mtp_window_graph_action(true,nullptr,df_bad,frontier)!=Action::eager)
+        throw std::runtime_error("MTP device-frontier graph admitted a misaligned frontier buffer");
+
     const std::array<std::uint32_t,3> proposals{2U,3U,4U};
     const std::array<std::uint32_t,4> reject{9U,3U,4U,5U}, partial{2U,9U,4U,5U}, accept{2U,3U,4U,5U};
     const std::array<std::uint32_t,1> eos{3U};
@@ -832,6 +859,124 @@ void resident_window_default() {
         throw std::runtime_error("MTP baseline input publication is not read back");
 }
 
+void mtp_frontier_ring_schedule() {
+    using namespace strix::spec;
+    // Flag defaults on; explicit 0 turns it off, 1/unset keeps it on.
+    MC_CHECK(strix::envcfg::parse_flag(nullptr, true, strix::EnvFlagMatch::exact) &&
+             strix::envcfg::parse_flag("1", true, strix::EnvFlagMatch::exact) &&
+             !strix::envcfg::parse_flag("0", true, strix::EnvFlagMatch::exact),
+             "MTP frontier ring flag parsing");
+
+    // Slot index wraps modulo kMtpFrontierRingDepth including across UINT64_MAX.
+    for (std::uint64_t c = 0; c < 12U; ++c)
+        MC_CHECK(mtp_frontier_ring_slot_index(c) == (c & kMtpFrontierRingMask), "ring slot index %llu", (unsigned long long)c);
+    MC_CHECK(mtp_frontier_ring_slot_index(UINT64_MAX) == kMtpFrontierRingMask &&
+             mtp_frontier_ring_slot_index(UINT64_MAX + 1ULL) == 0U, "ring slot index wrap");
+
+    // Single captured graph replays across: cycle 1 (no packet), alternating continuation_slots[0]/[1],
+    // device_token0 fallback, ring wrap-around, mismatched continuation fallback, and eager interruption.
+    MtpFrontierRing ring{};
+    std::array<MtpContinuationPacket, 2> continuation_slots{};
+    std::uint64_t host_cursor = 0U;
+    std::optional<MtpWindowGraphInstall> installed;
+    constexpr std::uint32_t kDepth = 3U;
+    constexpr std::uint64_t kCapacity = (1ULL << 32U) + 1024U;
+    const auto make_key = [&](std::uint32_t vocab_rows) {
+        return MtpWindowGraphKey{kDepth, vocab_rows, kCapacity, 17U, 18U, 2U,
+            {31U, 32U, reinterpret_cast<std::uintptr_t>(&ring.active.token0), 0U, 0U},
+            MtpWindowFrontierSource::continuation_packet,
+            reinterpret_cast<std::uintptr_t>(&ring), 1U};
+    };
+
+    const auto run_cycle = [&](std::uint32_t vocab_rows, std::uint64_t pos0, std::uint32_t fallback_tok,
+                               MtpContinuationRead cont, const std::uint32_t* dev_tok,
+                               MtpWindowGraphAction expected_action) {
+        const auto key = make_key(vocab_rows);
+        const MtpWindowFrontier frontier{pos0, dev_tok ? 0U : fallback_tok, cont.epoch};
+        const auto action = mtp_window_graph_action(true, installed ? &*installed : nullptr, key, frontier);
+        MC_CHECK(action == expected_action, "unexpected frontier ring graph action");
+        if (action == MtpWindowGraphAction::capture) installed = MtpWindowGraphInstall{key, frontier};
+        if (action == MtpWindowGraphAction::capture || action == MtpWindowGraphAction::replay) {
+            const auto idx = mtp_frontier_ring_slot_index(host_cursor);
+            ring.slots[idx] = make_mtp_frontier_ring_slot(pos0, fallback_tok, kDepth, cont, dev_tok);
+            resolve_mtp_frontier_ring(ring);
+            ++host_cursor;
+        }
+        MC_CHECK(host_cursor == ring.device_cursor, "host/device frontier ring cursor diverged");
+    };
+
+    // Cycle 1: post-prefill, no continuation packet yet -> captures unified ring graph.
+    const std::uint64_t base = (1ULL << 32U) + 100U;
+    run_cycle(128U, base, 41U, {}, nullptr, MtpWindowGraphAction::capture);
+    MC_CHECK(ring.active.matched == 0U && ring.active.token0 == 41U &&
+             ring.active.positions[0] == base && ring.active.positions[1] == base + 1U &&
+             ring.active.positions[2] == base + 2U, "cycle 1 fallback resolution");
+
+    // Cycle 2: continuation slot[0] with epoch UINT64_MAX -> replays same graph!
+    continuation_slots[0] = {{base + 3U, 77U, 1U, {2U, 1U}, false}, UINT64_MAX, base + 2U};
+    run_cycle(128U, base + 2U, 77U,
+        MtpContinuationRead{&continuation_slots[0], UINT64_MAX, 77U, {2U, 1U}},
+        nullptr, MtpWindowGraphAction::replay);
+    MC_CHECK(ring.active.matched == 1U && ring.active.token0 == 77U &&
+             ring.active.positions[0] == base + 2U && ring.active.positions[2] == base + 4U,
+             "cycle 2 continuation slot[0] replay");
+
+    // Cycle 3: continuation slot[1] with epoch 1 (different packet address!) -> replays same graph!
+    continuation_slots[1] = {{base + 7U, 88U, 3U, {4U, 0U}, false}, 1U, base + 6U};
+    run_cycle(128U, base + 6U, 88U,
+        MtpContinuationRead{&continuation_slots[1], 1U, 88U, {4U, 0U}},
+        nullptr, MtpWindowGraphAction::replay);
+    MC_CHECK(ring.active.matched == 1U && ring.active.token0 == 88U &&
+             ring.active.positions[0] == base + 6U && ring.active.positions[2] == base + 8U,
+             "cycle 3 continuation slot[1] replay");
+
+    // Cycle 4: device_seed.input without continuation packet -> replays same graph!
+    const std::uint32_t dev_token_word = 95U;
+    run_cycle(128U, base + 9U, 12U, {}, &dev_token_word, MtpWindowGraphAction::replay);
+    MC_CHECK(ring.active.matched == 0U && ring.active.token0 == 95U &&
+             ring.active.positions[0] == base + 9U && ring.active.positions[2] == base + 11U,
+             "cycle 4 device token fallback replay");
+
+    // Cycle 5 (wraps ring cursor 4 -> slot 0): stale epoch/bank/terminal continuation falls back cleanly!
+    continuation_slots[0] = {{base + 13U, 55U, 1U, {2U, 1U}, false}, 2U, base + 12U};
+    run_cycle(128U, base + 12U, 55U,
+        MtpContinuationRead{&continuation_slots[0], 999U, 55U, {2U, 1U}}, // wrong epoch
+        nullptr, MtpWindowGraphAction::replay);
+    MC_CHECK(ring.active.matched == 0U && ring.active.token0 == 55U &&
+             ring.active.positions[0] == base + 12U && ring.active.positions[2] == base + 14U,
+             "cycle 5 wrap-around mismatched continuation fallback");
+
+    // Cycle 6: eager fallback (vocab grew) must NOT advance host_cursor or device_cursor.
+    const auto saved_cursor = host_cursor;
+    run_cycle(256U, base + 15U, 60U,
+        MtpContinuationRead{&continuation_slots[0], 2U, 60U, {2U, 1U}},
+        nullptr, MtpWindowGraphAction::eager);
+    MC_CHECK(host_cursor == saved_cursor && ring.device_cursor == saved_cursor,
+             "eager cycle advanced ring cursor");
+
+    // Cycle 7: out-of-capacity frontier runs eager and keeps cursors aligned.
+    run_cycle(128U, kCapacity - 2U, 61U, {}, nullptr, MtpWindowGraphAction::eager);
+    MC_CHECK(host_cursor == saved_cursor && ring.device_cursor == saved_cursor,
+             "out-of-capacity cycle advanced ring cursor");
+
+    // Cycle 8: resuming replay after eager cycles continues at the exact next slot.
+    continuation_slots[0] = {{base + 17U, 62U, 1U, {2U, 0U}, false}, 3U, base + 16U};
+    run_cycle(128U, base + 16U, 62U,
+        MtpContinuationRead{&continuation_slots[0], 3U, 62U, {2U, 0U}},
+        nullptr, MtpWindowGraphAction::replay);
+    MC_CHECK(ring.active.matched == 1U && ring.active.token0 == 62U &&
+             ring.active.positions[0] == base + 16U && host_cursor == saved_cursor + 1U,
+             "cycle 8 resume replay after eager");
+
+    // Depth clamping above kMtpFrontierMaxPositions never overflows active.positions.
+    MtpResolvedFrontier clamped{};
+    resolve_mtp_frontier_slot(make_mtp_frontier_ring_slot(50U, 9U, kMtpFrontierMaxPositions + 7U), clamped);
+    MC_CHECK(clamped.token0 == 9U && clamped.matched == 0U &&
+             clamped.positions[0] == 50U &&
+             clamped.positions[kMtpFrontierMaxPositions - 1U] == 50U + kMtpFrontierMaxPositions - 1U,
+             "depth clamping");
+}
+
 } // namespace
 
 int main() {
@@ -843,6 +988,7 @@ int main() {
     static_assert(sp::mtp_row_plan(8, 1, true).kv_only == 7 && sp::mtp_row_plan(8, ~0U, true).kv_only == 0);
     static_assert(!sp::mtp_row_plan(8, 0, false).use_rows && sp::mtp_row_plan(8, 0, false).kv_only == 0);
     resident_window_schedule();
+    mtp_frontier_ring_schedule();
     resident_window_draft_collection();
     resident_window_default();
     resident_mtp_depth_policy();

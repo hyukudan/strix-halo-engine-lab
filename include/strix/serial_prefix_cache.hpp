@@ -74,7 +74,8 @@ public:
         AllocationGenerationSource& generations,
         SessionSnapshotTransferBackend& backend,
         std::uint64_t alignment = 64,
-        std::optional<SerialPrefixGreedyFrontier> greedy_frontier = std::nullopt);
+        std::optional<SerialPrefixGreedyFrontier> greedy_frontier = std::nullopt,
+        SessionSnapshotPolicy policy = SessionSnapshotPolicy::full_components);
 
     void restore(
         SerialSessionContext& session,
@@ -103,7 +104,9 @@ public:
         const ArithmeticLineage* requested_history = nullptr) const;
 
     [[nodiscard]] bool valid() const noexcept {
-        return prefix_.snapshot.policy == SessionSnapshotPolicy::full_components && prefix_.prefix_identity != 0 &&
+        return (prefix_.snapshot.policy == SessionSnapshotPolicy::full_components ||
+                prefix_.snapshot.policy == SessionSnapshotPolicy::occupied_kv_v1) &&
+               prefix_.prefix_identity != 0 &&
                arithmetic_lineage_valid(prefix_.arithmetic_lineage, prefix_.snapshot.next_position) &&
                memory_.valid();
     }

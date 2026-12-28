@@ -90,6 +90,8 @@ struct PrefixCacheOptions {
 struct PrefixCacheStats {
     std::uint64_t bytes = 0, blocks = 0, snapshots = 0;
     std::uint64_t lookups = 0, hits = 0, hit_tokens = 0, inserts = 0, evicted_snapshots = 0, evicted_blocks = 0, refused = 0;
+    // Snapshot-less fork gaps observed by lookup (shared > resume).
+    std::uint64_t fork_gap_lookups = 0, fork_gap_rows = 0, fork_gap_max_rows = 0;
     std::uint64_t capture_checks = 0, capture_bypasses = 0, capture_predicted_peak = 0, host_ceiling_bytes = 0;
     std::uint64_t ram_dropped = 0;  // RAM snapshots removed by forget()
     std::uint64_t export_bytes = 0, export_inrun = 0, export_run = 0, export_handoff = 0, export_session = 0;
@@ -275,12 +277,13 @@ struct PrefillRunPlan {
 };
 [[nodiscard]] PrefillRunPlan plan_prefill_runs(std::uint32_t resume, std::uint32_t shared, std::uint32_t total, std::uint32_t block,
                                                std::uint32_t max_rows, std::uint32_t min_rows = 1, bool before_tail = false,
-                                               std::uint32_t reach = 0, std::uint32_t extra = 0);
+                                               std::uint32_t reach = 0, std::uint32_t extra = 0, std::uint32_t extra2 = 0);
 
 // Admission is part of planning: a declined capture has exactly the baseline endpoints and no points.
 [[nodiscard]] PrefillRunPlan select_prefix_prefill_plan(std::uint32_t resume, std::uint32_t shared, std::uint32_t total, std::uint32_t block,
                                                        std::uint32_t max_rows, std::uint32_t min_rows, bool capture, bool inrun,
-                                                       bool before_tail, std::uint32_t reach, std::uint32_t stable);
+                                                       bool before_tail, std::uint32_t reach, std::uint32_t stable,
+                                                       std::uint32_t ephemeral = 0);
 
 // The bit-relevant configuration whose states a cache keeps: everything besides the model file and the layer count that
 // changes a state's bits. `text` is a canonical "key=value;" list (version, weights overlay + CB4, trellis pack, sites and

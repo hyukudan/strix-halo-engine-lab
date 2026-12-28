@@ -1,4 +1,5 @@
 #include "strix/dist/lockstep_target_hip.hpp"
+#include "dist/lockstep_int8_hip.hpp"
 #include "strix/dist/lockstep_hybrid_hip.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/hip_check.hpp"
@@ -8,7 +9,8 @@
 
 namespace strix::dist::lockstep {
 std::size_t TargetGeometry::capacity() const {
-    if (!width || width > 65536U || !top_k || !vocabulary || !max_rows || max_rows > 8U ||
+    if (!width || width > 65536U || !top_k || !vocabulary || !max_rows || max_rows > coop::max_rows ||
+        mode > WireMode::int8_g256 || top_k > 256U / max_rows ||
         column_bytes % 64U || !experts || experts < top_k ||
         (output_sum && (!column_bytes || mode == WireMode::exact_slots)) ||
         (output_columns && (!column_bytes || output_sum)))
@@ -21,6 +23,7 @@ struct LockstepTarget::State {
     LockstepLink& link;
     TargetGeometry shape;
     device::native::Buffer<std::byte> serial, plan, tx, rx;
+    CompactParts parts;
     device::native::Buffer<float> raw;
     device::native::Buffer<unsigned> map;
     device::native::Buffer<std::uint16_t> hidden;
@@ -32,18 +35,28 @@ struct LockstepTarget::State {
     State(LockstepLink& owner, TargetGeometry g, LockstepHead::Greedy project, bool replay)
         : link(owner), shape(g), serial(q51_known_rows::exact_union_layout(2U, g.experts, g.top_k).bytes),
           plan(RoutedWork::plan_bytes(g.experts)), tx(wire_bytes(g.mode, g.max_rows, g.width, g.top_k)),
-          rx(tx.span().size()), raw(g.mode == WireMode::exact_slots ? 1U : exact_slot_cap(g.max_rows, g.top_k) * g.width),
+          rx(tx.span().size()), parts(g.mode == WireMode::int8_g256 ? g.max_rows * g.width : 0U),
+          raw(g.mode == WireMode::exact_slots ? 1U : exact_slot_cap(g.max_rows, g.top_k) * g.width),
           map(g.max_rows * g.top_k), hidden(g.max_rows * g.width),
           head(owner, g.vocabulary, 2U * g.width, std::move(project)), graph(owner, true) {
         hip_check(hipMemsetAsync(tx.data(), 0, tx.span().size(), link.stream()));
         execution.stream = link.stream();
         execution.routed = {link.rank(), g.width, g.top_k, g.experts, g.max_rows, g.mode, serial.data(), plan.data(),
             map.data(), g.mode == WireMode::exact_slots ? reinterpret_cast<float*>(tx.data()) + 1U : raw.data(),
-            tx.data(), rx.data(), [this](std::size_t bytes) {
+            g.mode == WireMode::int8_g256 ? static_cast<void*>(parts.local.data()) : tx.data(),
+            g.mode == WireMode::int8_g256 ? static_cast<void*>(parts.peer.data()) : rx.data(),
+            [this](std::size_t bytes, unsigned rows) {
                 if (bytes > tx.span().size()) throw std::invalid_argument("routed exchange exceeds capacity");
                 const Tag tag{static_cast<unsigned>(TagKind::raw_slots), 0, link.exchanges() + 1U};
                 const auto work = std::exchange(execution.during_routed, {});
-                link.exchange(link.stream(), tx.data(), rx.data(), bytes, 0, tag, Payload::experts, work);
+                const auto transfer = [&] {
+                    link.exchange(link.stream(), tx.data(), rx.data(), bytes, 0, tag, Payload::experts, work);
+                };
+                if (shape.mode == WireMode::int8_g256) {
+                    if (!rows || rows > shape.max_rows || bytes != wire_bytes(shape.mode, rows, shape.width, shape.top_k))
+                        throw std::invalid_argument("invalid compact routed message");
+                    parts.exchange(rows * shape.width, tx.data(), rx.data(), link.stream(), transfer);
+                } else transfer();
             }};
         execution.shared_temporary = std::as_writable_bytes(hidden.span());
         execution.greedy = [this](std::span<const void* const> rows, HipGreedyRowsReply* replies) {

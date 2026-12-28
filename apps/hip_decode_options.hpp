@@ -34,6 +34,7 @@
 #include "strix/raw_baseline_recording.hpp"
 #include "strix/final_generation_state_export.hpp"
 #include "strix/model_contract.hpp"
+#include "strix/session/kv_virtual_config.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/wave_router_contract.hpp"
 #include <algorithm>
@@ -259,9 +260,12 @@ struct MtpCliOptions {
     bool ngram_mode_explicit=false,copy_wide_explicit=false;
     // --mtp-draft-profile NAME: a qualified draft (strix/mtp_draft_profiles.hpp) whose identity and
     // provenance pins fill the sidecar options that are not given (a given pin must agree).
+    // Default dynamic context vocabulary reserved for compact/subset MTP draft heads (with explicit =0 rollback).
+    static constexpr std::uint32_t kDefaultDraftContextVocab = 4096U;
     std::string draft_profile;
     std::string draft_vocab;
     std::uint32_t draft_context_vocab=0;
+    bool draft_context_vocab_explicit=false;
     // Tiled MTP prompt (--known-prefix-window with the tiled prefill): the golden covers only the
     // first calibration_rows prompt pairs, replayed serially before the tiled prefill (0: default 8).
     std::uint32_t calibration_rows=0;
@@ -307,6 +311,16 @@ inline float mtp_draft_min_probability(const MtpCliOptions& m) {
     const auto* profile=find_mtp_draft_profile_by_sha256(m.sidecar_sha256);
     return mtp_depth_domain_min_probability(mtp_draft_backend_min_probability(profile,MtpDraftBackend::hip));
 }
+// Depth-1 (k = 1 -> R2 verify) minimum probability: where HIP's R2 verify owner already pads a plain R1
+// row to 2 rows, honor the model policy's lower depth1_confidence_cut (<= 0.35) on implicit min-p runs
+// while keeping confidence_cut (0.75/0.80) for depth >= 2 entering R4/R8.
+inline float mtp_draft_depth1_min_probability(const MtpCliOptions& m) {
+    const float base = mtp_draft_min_probability(m);
+    if (m.decode_policy.depth1_confidence_cut && !m.window_rows_set.empty() &&
+        (m.runtime_automatic || m.spec_min_p < 0.0))
+        return std::min(base, *m.decode_policy.depth1_confidence_cut);
+    return base;
+}
 // Storage of the drafter's projections: the profiled draft's target data (by sidecar SHA-256, like the min-p above),
 // the incumbent Q4_0 copies for any other sidecar; STRIX_MTP_DRAFT_Q4_ALL=0|1 overrides. Every binding of the draft
 // chain (CLI, cohort) and the prefix-state cache identity take this one value.
@@ -324,26 +338,80 @@ inline std::optional<float> mtp_profile_tier_min_probability(const MtpDraftProfi
        !single_request) return std::nullopt;
     return draft.hip_min_probability_fast;
 }
+// Dynamic context slots reserved for a compact/subset MTP draft head: defaults to 4096 when a
+// subset vocabulary or proposal cap is active, unless explicitly rolled back via --mtp-draft-context-vocab=0.
+inline std::uint32_t mtp_effective_draft_context_vocab(const MtpCliOptions& options, bool has_subset) noexcept {
+    if (options.draft_context_vocab_explicit) return options.draft_context_vocab;
+    if (options.draft_context_vocab != 0U) return options.draft_context_vocab;
+    return has_subset ? MtpCliOptions::kDefaultDraftContextVocab : 0U;
+}
 // Bind the shared ranking to the compact proposal head. Its row IDs still
 // address the full target vocabulary and the target head keeps its own storage.
 inline void apply_mtp_proposal_policy(HipMtpDraftHeadConfig& draft, const MtpCliOptions& options,
     std::span<const std::uint32_t> prompt, std::uint32_t vocabulary) {
     const auto cap = std::min(vocabulary, options.decode_policy.proposal_vocabulary_rows);
     if (!cap) return;
-    const auto context = std::min(draft.context_capacity, cap - 1U);
+    const std::uint32_t requested_context = options.draft_context_vocab_explicit
+        ? options.draft_context_vocab
+        : (draft.context_capacity != 0U ? draft.context_capacity : mtp_effective_draft_context_vocab(options, true));
+    const auto context = std::min(requested_context, cap - 1U);
     const auto* profile = find_mtp_draft_profile_by_sha256(options.sidecar_sha256);
-    const auto ordered = draft.base_tokens.empty() ? prompt : std::span<const std::uint32_t>(draft.base_tokens);
-    std::vector<std::uint32_t> ranked;
+    const auto base_cap = cap - context;
+    std::vector<std::uint32_t> static_ranked;
+    std::size_t control_end = 0U;
     if (profile) {
         const auto& target = profile->target;
-        for (auto id = target.draft_control_first; id < target.draft_control_end; ++id) ranked.push_back(id);
+        for (auto id = target.draft_control_first; id < target.draft_control_end; ++id) static_ranked.push_back(id);
+        control_end = static_ranked.size();
     }
-    ranked.insert(ranked.end(), ordered.begin(), ordered.end());
-    if (profile && ranked.size() < cap - context) {
+    static_ranked.insert(static_ranked.end(), draft.base_tokens.begin(), draft.base_tokens.end());
+    if (profile && static_ranked.size() < base_cap) {
         const auto ranked_prefix = std::min(profile->target.draft_prefix_rows, cap);
-        for (std::uint32_t id = 0; id < ranked_prefix; ++id) ranked.push_back(id);
+        for (std::uint32_t id = 0; id < ranked_prefix; ++id) static_ranked.push_back(id);
     }
-    auto base = spec::mtp_proposal_vocabulary(ranked, vocabulary, cap - context);
+    auto canonical = spec::mtp_proposal_vocabulary(static_ranked, vocabulary, base_cap);
+    // Keep canonical static order (control + core32k.bin) FIRST so HipMtpDraftHead::shared_rows(heads)
+    // stays high (~28,672) across concurrent C>=2 requests, while preserving 100% prompt-token admission
+    // priority ahead of the static tail by appending prompt-only IDs right before the dynamic context slots.
+    std::vector<std::uint8_t> priority(vocabulary, 0U);
+    std::size_t priority_count = 0U;
+    for (std::size_t i = 0; i < control_end && priority_count < base_cap; ++i) {
+        const auto id = static_ranked[i];
+        if (id < vocabulary && !priority[id]) {
+            priority[id] = 1U;
+            ++priority_count;
+        }
+    }
+    std::vector<std::uint32_t> prompt_ids;
+    prompt_ids.reserve(std::min<std::size_t>(prompt.size(), base_cap));
+    for (const auto id : prompt) {
+        if (id >= vocabulary || priority[id]) continue;
+        if (priority_count >= base_cap) break;
+        priority[id] = 1U;
+        ++priority_count;
+        prompt_ids.push_back(id);
+    }
+    const std::size_t non_priority_budget = base_cap - priority_count;
+    std::size_t prefix_len = 0U;
+    std::size_t non_priority_used = 0U;
+    while (prefix_len < canonical.size()) {
+        const auto id = canonical[prefix_len];
+        if (!priority[id]) {
+            if (non_priority_used >= non_priority_budget) break;
+            ++non_priority_used;
+        }
+        ++prefix_len;
+    }
+    std::vector<std::uint32_t> base;
+    base.reserve(std::min<std::size_t>(base_cap, prefix_len + prompt_ids.size()));
+    std::vector<std::uint8_t> in_prefix(vocabulary, 0U);
+    for (std::size_t i = 0; i < prefix_len; ++i) {
+        base.push_back(canonical[i]);
+        in_prefix[canonical[i]] = 1U;
+    }
+    for (const auto id : prompt_ids) {
+        if (!in_prefix[id]) base.push_back(id);
+    }
     if (base.empty()) return;
     draft.base_tokens = std::move(base);
     draft.context_capacity = context;
@@ -356,9 +424,14 @@ inline void apply_mtp_proposal_policy(HipMtpDraftHeadConfig& draft, const MtpCli
 inline HipMtpDraftHeadConfig mtp_request_draft_head(const MtpCliOptions& options, std::span<const std::uint32_t> prompt,
     std::uint32_t vocabulary, std::vector<std::uint32_t> base_tokens, bool sampled_request) {
     HipMtpDraftHeadConfig draft;
-    draft.full = options.draft_vocab.empty() && !options.draft_context_vocab;
+    const bool subset = !options.draft_vocab.empty() || !base_tokens.empty() || options.draft_context_vocab != 0U;
+    draft.full = !subset;
+    const std::uint32_t configured_context = mtp_effective_draft_context_vocab(options, subset);
+    const std::uint32_t room = base_tokens.size() < vocabulary
+        ? static_cast<std::uint32_t>(vocabulary - base_tokens.size())
+        : 0U;
     draft.base_tokens = std::move(base_tokens);
-    draft.context_capacity = options.draft_context_vocab;
+    draft.context_capacity = subset ? std::min(configured_context, room) : 0U;
     draft.q4 = options.draft_q4;
     if (!sampled_request) apply_mtp_proposal_policy(draft, options, prompt, vocabulary);
     return draft;
@@ -370,10 +443,12 @@ inline std::uint64_t mtp_request_draft_head_bytes(const MtpCliOptions& options, 
     std::uint32_t hidden, bool runner_up) {
     const auto row = [&](bool q4) { return static_cast<std::uint64_t>(hidden / 32U) * (q4 ? 18U : 34U); };
     spec::MtpDraftHeadShape configured;
-    configured.full = options.draft_vocab.empty() && !options.draft_context_vocab;
+    const bool subset = !options.draft_vocab.empty() || options.draft_context_vocab != 0U;
+    configured.full = !subset;
     configured.vocabulary = vocabulary; configured.runner_up = runner_up; configured.row_bytes = row(options.draft_q4);
     configured.capacity = std::min<std::uint64_t>(vocabulary,
-        HipMtpDraftHead::vocabulary_capacity_bound(options.draft_vocab, vocabulary) + options.draft_context_vocab);
+        HipMtpDraftHead::vocabulary_capacity_bound(options.draft_vocab, vocabulary) +
+        mtp_effective_draft_context_vocab(options, subset));
     auto bytes = spec::mtp_draft_head_bytes(configured);
     if (const auto cap = std::min(vocabulary, options.decode_policy.proposal_vocabulary_rows)) {
         spec::MtpDraftHeadShape proposal;
@@ -709,6 +784,7 @@ struct Options {
     strix::AttentionKvStorage attention_kv_storage = strix::AttentionKvStorage::bf16;
     bool attention_kv_storage_explicit = false;
     // --kv (and its serve-config key `kv`): the shared KV precision toggle; --attention-kv-storage is its legacy spelling.
+    strix::session::KvVirtualOptions virtual_kv{};
     strix::session::kv_precision::Request kv_request;
     strix::session::kv_precision::Resolution kv;  // resolved with the product tier at the end of parse_options
     // The fast prefill QSA kernels read kv-int8-tok-v1 through their int8 loaders: STRIX_QSA_FAST_INT8=1, or the TURBO
@@ -840,6 +916,7 @@ struct Options {
     // OpenAI/Anthropic-compatible requests until SIGINT/SIGTERM. The command-line prompt is the
     // calibration prompt only. Port 0 binds any free port (printed on stderr).
     bool http_serve = false;
+    bool http_auto_calibration = false;
     bool http_constraints = true;
     bool http_selection_mtp = true;
     bool http_selection_fast = true;
@@ -881,6 +958,11 @@ struct Options {
     bool rtx_state_import = false;
     std::uint64_t rtx_state_import_position = 0; // CPU-validated CLI prefix boundary.
     std::string rtx_state_import_file;  // CLI canonical JSON/bin pair; shares the import registry.
+    // --rtx-prefill URL: opt-in automatic prefill offload to a remote RTX prefill service (empty: off).
+    // Implies --rtx-state-import. Falls back cleanly to local prefill if unreachable or declined.
+    std::string rtx_prefill_url;
+    std::string rtx_prefill_handoff;
+    std::uint32_t rtx_prefill_min_tokens = 2048;
     // --image-rows FILE (repeatable, prompt order): the images of the prompt (embed rows files of strix-qwen4-vision;
     // the prompt holds their image placeholder runs, see strix-qwen4-vision expand). Eager execution; multi-axis rotary
     // rows (strix/vision/image_prompt.hpp).
@@ -1101,7 +1183,7 @@ template<class Get>
     return {};
 }
 [[nodiscard]] inline std::string_view ple_mtp_lease_inactive_reason() noexcept {
-    return ple_mtp_lease_inactive_reason([](const char* name) { return std::getenv(name); });
+    return ple_mtp_lease_inactive_reason([](const char* name) { return strix::envcfg::lookup_unrecorded(name); });
 }
 
 [[nodiscard]] inline std::string_view ple_reclaim_inactive_reason(const Options& options,
@@ -1551,7 +1633,7 @@ inline std::uint64_t mtp_target_profile_identity(DecodeNumericalProfile profile,
 // The resolved prefill option mask, or the environment/CLI resolution when the effective config has not set it yet.
 inline unsigned effective_prefill_option_mask(const Options& options) {
     return options.resolved_prefill_option_mask.value_or(strix::resolve_prefill_options(
-        [](const char* name) { return std::getenv(name); }, options.prefill_exact_fp16, options.prefill_disabled));
+        [](const char* name) { return strix::envcfg::lookup_unrecorded(name); }, options.prefill_exact_fp16, options.prefill_disabled));
 }
 
 inline void validate_prefill_numerical_profile_cli(const Options& options) {
@@ -1790,6 +1872,23 @@ inline void bind_moe_expansion(Options& o, const ModelContract& model) {
 [[nodiscard]] inline std::uint32_t mtp_calibration_rows(const Options& o) noexcept {
     return o.mtp.calibration_rows ? o.mtp.calibration_rows : 8U;
 }
+// Deterministic fallback calibration tokens when --http-serve runs MTP without
+// --prompt-ids or positional token IDs. All IDs stay in [1, 127] (ordinary ASCII
+// tokens valid in every Qwen and test vocabulary, avoiding token 0 and high
+// special IDs) with deterministic mixing so MoE routers see varied inputs.
+[[nodiscard]] inline std::vector<std::uint32_t> default_http_mtp_calibration_tokens(
+    std::uint32_t calibration_rows) {
+    const std::size_t count = static_cast<std::size_t>(calibration_rows) + 1U;
+    std::vector<std::uint32_t> ids;
+    ids.reserve(count);
+    constexpr std::uint64_t kSpan = 127U;
+    std::uint64_t state = 0x9E3779B97F4A7C15ULL;
+    for (std::size_t i = 0; i < count; ++i) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        ids.push_back(static_cast<std::uint32_t>(1U + ((state >> 33U) % kSpan)));
+    }
+    return ids;
+}
 
 [[nodiscard]] inline bool prefix_state_cache_requested(const Options& o) noexcept {
     return o.prefix_cache_host_bytes || !o.prefix_cache_dir.empty() || o.prefix_cache_disk_bytes_explicit ||
@@ -2003,6 +2102,21 @@ inline std::string http_batch_incompatibility(const Options& o) {
     return resident_pair_requested(o) || disaggregate_http_requested(o);
 }
 
+// Populate deterministic startup calibration tokens (and a minimal positive
+// startup budget if --generate was omitted) when --http-serve runs MTP without
+// explicit --prompt-ids or positional token IDs. Explicit tokens are untouched.
+inline void apply_http_mtp_auto_calibration(Options& options) {
+    if (!options.http_serve || !options.mtp.enabled || serial_pair_http(options) || serial_moe_http(options) ||
+        options.print_model_graph || options.print_plan || !options.reference_path.empty() ||
+        !options.serving_prefix_files.empty())
+        return;
+    if (options.tokens.empty()) {
+        options.tokens = default_http_mtp_calibration_tokens(mtp_calibration_rows(options));
+        options.http_auto_calibration = true;
+    }
+    if (options.generate_tokens == 0U) options.generate_tokens = 1U;
+}
+
 // Why the HTTP disaggregate executor cannot serve this launch ("" when it can). The pair-mode decision carries it as
 // the refusal of an explicit --pair-mode=disaggregate, in inspection and on both live ranks.
 [[nodiscard]] inline std::string disaggregate_executor_refusal(const Options& o) {
@@ -2171,6 +2285,15 @@ inline void validate_http_serve(const Options& o, bool defer_prefill = false) {
         throw std::invalid_argument("--serve-route cohort requires batched HTTP serving without live session control");
     if (o.rtx_state_import && o.rtx_state_import_file.empty() && !o.http_serve)
         throw std::invalid_argument("--rtx-state-import requires --http-serve (the tiled MTP prompt)");
+    if (!o.rtx_prefill_url.empty()) {
+        if (!o.http_serve) throw std::invalid_argument("--rtx-prefill requires --http-serve");
+        if (!o.rtx_prefill_url.starts_with("http://") || o.rtx_prefill_url.size() <= 7U)
+            throw std::invalid_argument("--rtx-prefill URL must start with http://");
+        if (!o.rtx_prefill_handoff.empty() && (!o.rtx_prefill_handoff.starts_with("http://") || o.rtx_prefill_handoff.size() <= 7U))
+            throw std::invalid_argument("--rtx-prefill-handoff URL must start with http://");
+        if (!o.rtx_prefill_min_tokens)
+            throw std::invalid_argument("--rtx-prefill-min-tokens must be positive");
+    }
     if (!o.rtx_state_import_file.empty()) {
         for (const auto& flag : o.supplied_options)
             if (flag.starts_with("--http-") || flag == "--rtx-state-import")
@@ -2748,8 +2871,11 @@ inline void validate_mtp_cli(const Options& o,bool resolved=false) {
         throw std::invalid_argument("MTP window HC rows require an actual target window");
     if((m.window_qsa_rows || m.window_prefix) && (!m.window_rows || m.metadata_only))
         throw std::invalid_argument("MTP window QSA rows and prefix acceptance require an actual target window");
-    if((!m.draft_vocab.empty() || m.draft_context_vocab || m.draft_exact || m.draft_q4) && !m.draft_chain)
+    if((!m.draft_vocab.empty() || m.draft_context_vocab || m.draft_context_vocab_explicit || m.draft_exact || m.draft_q4) && !m.draft_chain)
         throw std::invalid_argument("MTP draft vocabulary options require --mtp-draft-chain");
+    if(m.draft_context_vocab_explicit && m.draft_context_vocab==0U && m.draft_vocab.empty() &&
+       !strix::envcfg::flag("STRIX_MTP_DECODE_POLICY",false) && !strix::envcfg::flag("STRIX_MTP_FLASH_POLICY",false))
+        throw std::invalid_argument("MTP draft context vocabulary cap must be 1..uint32");
     if(m.ngram_draft && (!m.draft_chain || !m.window_rows || !m.window_prefix || !mtp_history_sampling_admissible(m) ||
        m.metadata_only || !m.cohort.empty()))
         throw std::invalid_argument("--mtp-ngram-draft requires --mtp-draft-chain, prefix target windows, greedy or rejection sampling, and one request");
@@ -3366,6 +3492,10 @@ inline qwen_lever::Tier lever_tier(strix::profile::Name tier) noexcept {
         const std::string_view arg(argv[i]);
         if (arg == "--http-serve") o.http_serve = true;
         else if (arg == "--rtx-state-import" || arg == "--rtx-state-import-file") o.rtx_state_import = true;
+        else if (arg == "--rtx-prefill") {
+            o.rtx_state_import = true;
+            if (i + 1 < argc) ++i;
+        }
         else if (arg == "--session-live-control") o.session_live_control = true;
         else if (arg == "--http-batch" || arg.starts_with("--http-batch=")) {
             const auto value = arg == "--http-batch" ? (i + 1 < argc ? std::string_view(argv[++i]) : std::string_view{})
@@ -3382,10 +3512,10 @@ inline qwen_lever::Tier lever_tier(strix::profile::Name tier) noexcept {
 // The two raw environment reads of parse_options. They stay in this header, as written before the parser moved out
 // of line, so the per-file raw getenv count of the layering ratchet (tools/ci/check_layering.py) is unchanged.
 inline const char* parse_options_speculation_environment() {
-    return std::getenv(strix::session::speculation_environment);
+    return strix::envcfg::lookup_unrecorded(strix::session::speculation_environment);
 }
 inline std::optional<std::string_view> parse_options_prefix_cache_environment(const char* name) {
-    if (const char* v = std::getenv(name)) return v;
+    if (const char* v = strix::envcfg::lookup_unrecorded(name)) return v;
     return std::nullopt;
 }
 
@@ -3443,7 +3573,10 @@ inline void resolve_mtp_decode_policies(Options& o, const ModelContract& model) 
     const bool vocabulary = strix::envcfg::flag("STRIX_MTP_DECODE_VOCAB", true) &&
         (!legacy || strix::envcfg::flag("STRIX_MTP_FLASH_VOCAB", true));
     for (auto* policy : {&m.decode_policy, &m.shared_decode_policy}) {
-        if (!confidence) policy->confidence_cut.reset();
+        if (!confidence) {
+            policy->confidence_cut.reset();
+            policy->depth1_confidence_cut.reset();
+        }
         if (!vocabulary) {
             policy->proposal_vocabulary_rows = 0U;
             policy->proposal_q4_0 = false;

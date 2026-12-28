@@ -462,6 +462,116 @@ void one_way_routes() {
     }
 }
 
+void route_table_overrides() {
+    auto clear_env = [] {
+        unsetenv("STRIX_DIST_ROUTE");
+        unsetenv("STRIX_DIST_ROUTE_HOST_MAX_BYTES");
+        unsetenv("STRIX_DIST_ROUTE_LARGE");
+    };
+    clear_env();
+    // 1. Named preset STRIX_DIST_ROUTE=gpu_table routes both decode (<=64 KiB) and 16 MiB prefill over GPU-direct.
+    {
+        setenv("STRIX_DIST_ROUTE", "gpu_table", 1);
+        auto ranks = make_pair({.direct = true, .max_bytes = std::size_t{16} << 20U,
+                                .direct_capacity = std::size_t{512} << 10U});
+        expect(ranks[0].comm->route_text() == "32768:gpu:1,262144:gpu:2,inf:gpu:2",
+               "gpu_table preset: " + ranks[0].comm->route_text());
+        for (const std::size_t n : {std::size_t{16} << 10U, std::size_t{64} << 10U, std::size_t{16} << 20U}) {
+            expect(!ranks[0].comm->host_routed(n), "gpu_table routes " + std::to_string(n) + " B to GPU-direct");
+        }
+        const auto errors = run(ranks, [&](unsigned r, Rank& rank) {
+            if (!one_way(*rank.comm, r, 0U, std::size_t{16} << 10U, 9U)) throw std::runtime_error("decode gpu_table failed");
+        });
+        expect(errors[0].empty() && errors[1].empty(), "gpu_table decode exchange: " + errors[0] + " | " + errors[1]);
+        expect(ranks[0].host->sent.load() == 0U && ranks[0].direct->stats().bytes_tx == (std::size_t{16} << 10U),
+               "gpu_table sent 16 KiB purely over GPU-direct");
+        clear_env();
+    }
+    // 2. Granular table overrides: host_max_bytes=0 + large=gpu closes both decode & 16 MiB prefill holes.
+    {
+        setenv("STRIX_DIST_ROUTE_HOST_MAX_BYTES", "0", 1);
+        setenv("STRIX_DIST_ROUTE_LARGE", "gpu", 1);
+        auto ranks = make_pair({.direct = true, .max_bytes = std::size_t{16} << 20U,
+                                .direct_capacity = std::size_t{512} << 10U});
+        expect(ranks[0].comm->route_text() == "32768:gpu:1,262144:gpu:2,inf:gpu:2",
+               "host_max=0 + large=gpu: " + ranks[0].comm->route_text());
+        expect(configured_device_route_identity() != device_route_identity("table"),
+               "non-default table overrides change route identity");
+        clear_env();
+    }
+    // 3. Independent A/B: decode-only GPU-direct (host_max=0) and prefill-only GPU-direct (large=gpu / large=mix).
+    {
+        setenv("STRIX_DIST_ROUTE_HOST_MAX_BYTES", "0", 1);
+        auto ranks = make_pair({.direct = true, .max_bytes = std::size_t{16} << 20U});
+        expect(ranks[0].comm->route_text() == "32768:gpu:1,1048576:gpu:2,16777216:host,inf:mix:2:35",
+               "decode-only GPU-direct: " + ranks[0].comm->route_text());
+        expect(!ranks[0].comm->host_routed(65536U) && ranks[0].comm->host_routed(std::size_t{16} << 20U),
+               "decode-only override routes 64 KiB to GPU and 16 MiB to host");
+        clear_env();
+    }
+    {
+        setenv("STRIX_DIST_ROUTE_LARGE", "gpu", 1);
+        auto ranks = make_pair({.direct = true, .max_bytes = std::size_t{16} << 20U});
+        expect(ranks[0].comm->route_text() == "65536:host,1048576:gpu:2,inf:gpu:2",
+               "prefill-only GPU-direct: " + ranks[0].comm->route_text());
+        expect(ranks[0].comm->host_routed(65536U) && !ranks[0].comm->host_routed(std::size_t{16} << 20U),
+               "prefill-only override routes 64 KiB to host and 16 MiB to GPU");
+        clear_env();
+    }
+    {
+        setenv("STRIX_DIST_ROUTE_LARGE", "mix", 1);
+        auto ranks = make_pair({.direct = true, .max_bytes = std::size_t{16} << 20U});
+        expect(ranks[0].comm->route_text() == "65536:host,1048576:gpu:2,inf:mix:2:35",
+               "prefill-only mix: " + ranks[0].comm->route_text());
+        clear_env();
+    }
+    // 4. Invalid override values are rejected loudly.
+    {
+        setenv("STRIX_DIST_ROUTE_LARGE", "bogus", 1);
+        bool threw = false;
+        try { (void)make_pair({.direct = true, .max_bytes = std::size_t{16} << 20U}); }
+        catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "invalid STRIX_DIST_ROUTE_LARGE rejected");
+        clear_env();
+    }
+    // 5. Large (>1 MiB) direct exchanges without an explicit hint must NOT blindly prepost (avoids dummy() miss rounds),
+    // while <=1 MiB exchanges keep blind prepost and explicit hints on >1 MiB are still honored.
+    {
+        constexpr std::size_t large = 1720320U;  // 1.64 MiB (short_64 prefill size)
+        constexpr std::size_t mid = std::size_t{256} << 10U;
+        setenv("STRIX_DIST_ROUTE_LARGE", "gpu", 1);
+        auto single = make_pair({.direct = true, .max_bytes = std::size_t{16} << 20U,
+                                 .direct_capacity = std::size_t{4} << 20U});
+        const auto err1 = run(single, [&](unsigned r, Rank& rank) {
+            std::vector<std::byte> out(large), in(large);
+            for (std::size_t i = 0; i < large; ++i) out[i] = pattern(r, i, 21U);
+            rank.comm->exchange(nullptr, out.data(), in.data(), large, Tag{1U, 0U, 1U});
+            rank.comm->exchange(nullptr, out.data(), in.data(), mid, Tag{1U, 1U, 2U});
+            rank.comm->set_next_direct_hint(large);
+            rank.comm->exchange(nullptr, out.data(), in.data(), large, Tag{1U, 2U, 3U});
+        });
+        expect(err1[0].empty() && err1[1].empty(), "large direct hint policy (single): " + err1[0] + " | " + err1[1]);
+        const auto& pred1 = single[0].direct->predictions;
+        expect(pred1.size() == 3U && pred1[0].first == 0U && pred1[1].first == mid && pred1[2].first == large,
+               "single-chunk >1 MiB must suppress blind prepost while preserving <=1 MiB and explicit hints");
+
+        auto chunked = make_pair({.direct = true, .max_bytes = std::size_t{16} << 20U,
+                                  .direct_capacity = std::size_t{1} << 20U});
+        const auto err2 = run(chunked, [&](unsigned r, Rank& rank) {
+            std::vector<std::byte> out(large), in(large);
+            for (std::size_t i = 0; i < large; ++i) out[i] = pattern(r, i, 22U);
+            rank.comm->exchange(nullptr, out.data(), in.data(), large, Tag{1U, 0U, 4U});
+        });
+        expect(err2[0].empty() && err2[1].empty(), "large direct hint policy (chunked): " + err2[0] + " | " + err2[1]);
+        const auto& pred2 = chunked[0].direct->predictions;
+        expect(pred2.size() == 2U && pred2[0].first == large - (std::size_t{1} << 20U) && pred2[1].first == 0U,
+               "multi-chunk >1 MiB must prepost intermediate chunk and suppress blind prepost after final chunk");
+        clear_env();
+    }
+    expect(configured_device_route_identity() == device_route_identity("table"),
+           "unset overrides preserve incumbent table identity");
+}
+
 void direct_chunk_overlap() {
     constexpr std::size_t capacity = std::size_t{256} << 10U;
     constexpr std::size_t bytes = 3U * capacity + 65U;
@@ -1104,6 +1214,7 @@ int main() {
     prefixed_host_pieces();
     unsetenv("STRIX_DIST_STAGING");
     one_way_routes();
+    route_table_overrides();
     std::fputs("[dist-contract] starting one_way_carry\n", stderr);
     one_way_carry();
     host_control_routing();

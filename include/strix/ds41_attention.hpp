@@ -10,7 +10,7 @@
 #include <span>
 #include <vector>
 
-#include "strix/attn/hybrid_rope.hpp"
+#include "strix/attn/hybrid_rows.hpp"
 #include "strix/ds41_scalar_codecs.hpp"
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -107,6 +107,7 @@ DS41A_HD std::uint32_t order_key(float x) {  // monotone float -> uint32 (for se
 
 // ---- RoPE (pairs (2i, 2i+1) of the last 64 dims; tables computed in double on the host) ----
 struct RopeRow { float c[kRopePairs]; float s[kRopePairs]; };
+using RopeRows = strix::attn::HybridRows<RopeRow>;
 inline constexpr unsigned kWindowTheta = 10000, kCompressedTheta = 160000;
 inline constexpr strix::attn::HybridYarn kCompressedYarn{65536.0, 16.0, 32.0, 1.0};
 enum class RopeKind : std::uint8_t { window, compressed };  // theta 10000 / theta 160000 + YaRN (factor 16 over 65536)

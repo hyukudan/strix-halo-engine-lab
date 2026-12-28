@@ -59,6 +59,7 @@
 #include "strix/spec/lookup/mtp_context_draft.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/spec/selector/drafting.hpp"
+#include "strix/spec/verify/block_proposer.hpp"
 #include "strix/spec/verify/row_rule.hpp"
 
 namespace strix::spec {
@@ -74,6 +75,13 @@ struct DraftFeed {
 };
 // prefix = the host tokens the chain consumed before its drafts (the hybrid copy span; empty for a chain-only block).
 using PrelaunchFn = std::function<void(std::span<const std::uint32_t> prefix, const DraftFeed& feed)>;
+
+// One draft call. The draft wall is sunk when trimming the verify window.
+struct ChainPrice {
+    double draft_ms = 0.0;
+    double tokens_per_ms = 0.0;
+    double prefix_survival = 1.0;
+};
 
 // A learned drafter that continues the stream by a chain of tokens (e.g. a native MTP head).
 class ChainDrafter {
@@ -103,11 +111,18 @@ public:
     virtual void accept(std::span<const std::uint32_t> emitted) = 0;
     // A priced drafter may defer this pass before the arbiter offers it or times it.
     [[nodiscard]] virtual bool defer_draft() noexcept { return false; }
+    // Maximum novel drafts this drafter can emit after `prefix` copied tokens (capped by chain_max_k).
+    // Parallel block drafters override this with their remaining block capacity so BlockDrafter::plan()
+    // never prices phantom extension depths that would clamp to k = 0.
+    [[nodiscard]] virtual std::uint32_t max_extension(std::uint32_t /*prefix*/,
+                                                      std::uint32_t chain_max_k) const noexcept {
+        return chain_max_k;
+    }
     // Optional: the verify price of the draft() call that follows (the block's arbiter, the context in positions and the
     // drafter's own expected wall for this draft). A drafter that keeps fewer rows by its own confidence prices them
     // with it; emitted ids never change. Called only before draft(), never before draft_prelaunch().
-    virtual void price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) {
-        (void)arbiter, (void)context, (void)draft_ms;
+    virtual void price_verify(const Arbiter& arbiter, std::uint64_t context, ChainPrice price) {
+        (void)arbiter, (void)context, (void)price;
     }
     // Optional: runner-up id (second most likely) of each position written by the last draft(), aligned with its `out`;
     // kNoToken where none. Empty span: the drafter has no runner-ups (no siblings, no probe).
@@ -150,6 +165,7 @@ struct BlockConfig {
     std::uint32_t chain_max_k = 7;    // deepest chain draft (also the hybrid extension)
     bool copy = true, chain = true, hybrid = true;
     double hybrid_switch_in = 1.05;   // the extension must beat the copy-only block by this factor
+    bool parallel_chain = false;  // copied rows occupy block space but require no correction steps
     double chain_seed_step_ms = 1.5;  // chain wall seed per chain step until measured (engine: MTP layer + lm_head)
     double chain_seed_flush_ms = 1.5; // first step after a verify (catch-up of the accepted rows)
     // true: the seeds ARE the cost model. The chain costs flush + step x (k - 1), or its seeded per-depth walls
@@ -162,6 +178,9 @@ struct BlockConfig {
     // never chosen again): measured on CUDA dense 27B, three identical Japanese runs gave 80 / 115 / 99 tok/s and k = 15 /
     // k = 1 / k = 1 where k = 3 was the optimum. false = the previous learned form.
     bool fixed_costs = false;
+    // true: refine warm chain_ms_ online even when fixed_costs pins verify prices (ignored when frozen_prices or
+    // fixed_chain_ms is set). Lets parallel block drafters learn their real flat block wall and unlock deep windows.
+    bool learn_chain_costs = false;
     std::vector<double> fixed_chain_ms{};  // absolute draft costs at depths 1..chain_max_k
     // true: the prices were frozen from a persisted table (fixed_costs with every window and a chain depth priced). The
     // table has no tree price, so no sibling row is bought (place_siblings prices them from this run's walls and rate).
@@ -179,6 +198,15 @@ struct BlockConfig {
     // A matched-workload comparison can pin the model proposal depth per request.
     // Zero retains the process policy and ordinary price-based selection.
     std::uint32_t fixed_model_depth = 0;
+    // Post-chain DualSam suffix-tail extension: extends neural chain drafts within max_block
+    // using O(1) incremental DualSam cursor lookups, priced by the Arbiter's verify curve.
+    // Exactness: proposals never alter target selections. Off by default; enabled by Hy4 tune_drafter.
+    struct SuffixTailConfig {
+        bool enabled = false;
+        std::uint32_t min_match = 3U;
+        std::uint32_t wide_match = 8U;
+        double prior = 1.0;
+    } suffix_tail{};
 };
 
 struct StepParams {
@@ -206,6 +234,7 @@ struct Block {
     Source source = Source::serial;
     std::uint32_t copy = 0;             // leading drafts from the copy source
     std::uint32_t ext = 0;              // trailing drafts from the chain (hybrid: after the copy span)
+    std::uint32_t suffix_tail = 0;      // trailing free suffix-copy drafts appended after the chain
     std::uint32_t bucket = 0;           // copy proposal bucket
     Decision decision{};
     double draft_ms = 0.0;
@@ -215,7 +244,10 @@ struct Block {
     std::vector<float> alt_gap;  // aligned with alts when the drafter reports margins (else empty)
     std::vector<std::uint8_t> sib;
     std::uint32_t siblings = 0;  // sibling rows placed
+    bool model_trimmed = false;
     double sib_gain = 0.0;       // predicted extra tokens of the placed siblings (before calibration)
+    std::vector<ExactDistribution> q{};  // linear drafts only, including any copy prefix
+    [[nodiscard]] ProposalView proposal() const noexcept { return {drafts, q}; }
     [[nodiscard]] std::uint32_t rows() const { return std::uint32_t(drafts.size()) + 1 + siblings; }
     [[nodiscard]] bool hybrid() const { return copy > 0 && ext > 0; }
     // The verify rows (anchor first) in the layout described in the header comment.
@@ -245,19 +277,21 @@ struct TreeAccept {
 TreeAccept accept_tree(const TreeRows& rows, std::span<const std::uint32_t> greedy,
                        std::optional<std::uint32_t> eos = {});
 
+struct MoeVerifyCost;
+
 class BlockDrafter {
 public:
     explicit BlockDrafter(BlockConfig config = {}, ChainDrafter* chain = nullptr);
     void set_row_rule(const RowRule& rule);
     // Emitted stream tokens in order, once each (prompt first; the anchor is part of the stream).
-    void commit(std::span<const std::uint32_t> tokens, const SamPromptPtr& shared_prompt = {}) {
-        if (proposer_) proposer_->commit(tokens, shared_prompt);
-    }
+    void commit(std::span<const std::uint32_t> tokens, const SamPromptPtr& shared_prompt = {});
     [[nodiscard]] SamMode sam_mode() const noexcept { return config_.proposer.dual_sam.mode; }
     [[nodiscard]] const SamPromptPtr& sam_prompt() const noexcept {
         return proposer_ ? proposer_->sam_prompt() : config_.proposer.dual_sam.prefix;
     }
     // Engine's tabled verify wall at `rows` (shape of the cost curve; measured walls rescale it).
+    // Per-drafter online prices for estimated curves only. Persisted tables win.
+    void bind_moe_fit(const MoeVerifyCost& seed);
     void seed_verify_ms(std::uint32_t rows, double ms) { arbiter_.seed_cost(rows, ms); }
     // Accountant for calibrated linear passes: charge the verify rows actually used and
     // the offered draft work, even if a stop or a short reply cut the verified prefix.
@@ -333,7 +367,9 @@ private:
     void fold_chain_ms(std::uint32_t steps, double ms);  // chain_ms_ EWMA and the marginal step slope
     BlockConfig config_;
     ChainDrafter* chain_;
+    std::function<void(Arbiter&, std::uint32_t, double)> fit_verify_;
     std::optional<ContextProposer> proposer_;
+    std::optional<DualSam> suffix_sam_;
     Arbiter arbiter_;
     DraftAcceptance adaptive_acceptance_;
     bool sampled_ = false;

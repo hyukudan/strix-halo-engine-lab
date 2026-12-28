@@ -244,6 +244,17 @@ void enqueue_direct_epoch(std::uint64_t* gate, const std::uint64_t* mapped_ring,
     if (hipGetLastError() != hipSuccess) throw std::runtime_error("gpu-direct: replay epoch launch");
 }
 
+unsigned direct_replay_fused_blocks_per_mp() noexcept {
+    int blocks = 0;
+    if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks, reinterpret_cast<const void*>(&direct_replay_fused_kernel),
+            static_cast<int>(threads), 0U) != hipSuccess || blocks <= 0) {
+        (void)hipGetLastError();
+        return 0U;
+    }
+    return static_cast<unsigned>(blocks);
+}
+
 void enqueue_direct_pair(const GpuDirectParts& tx, const GpuDirectParts& rx, const void* source, void* destination,
                          GpuDirectIdentity relative, GpuDirectScratch* scratch, std::uint64_t* produced,
                          const std::uint64_t* flag, GpuDirectError* error, GpuReplayView view, hipStream_t stream,

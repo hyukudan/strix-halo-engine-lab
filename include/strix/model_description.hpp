@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -29,9 +30,14 @@ struct ModelDescription {
 // Model launch metadata is consumed by the launcher (and [speculation] by the generated model data of the serving step
 // rows). Family validators still validate every field of their compiled tensor and arithmetic contracts.
 [[nodiscard]] constexpr bool is_launch_metadata(std::string_view root_key) noexcept {
-    return root_key == "presets" || root_key == "weights" || root_key == "drafter" || root_key == "speculation" ||
-           root_key == "multi_device" || root_key == "catalogue" || root_key == "exec" || root_key == "sampling";
+    return root_key == "tierstream" || root_key == "presets" || root_key == "weights" || root_key == "drafter" || root_key == "speculation" ||
+           root_key == "multi_device" || root_key == "catalogue" || root_key == "exec" || root_key == "sampling" ||
+           root_key == "default_context";
 }
+
+// Optional serving default context length (root `default_context = <positive int>`).
+// Returns std::nullopt when absent; throws std::invalid_argument on 0, negative, or non-integer values.
+[[nodiscard]] std::optional<std::uint64_t> default_context(const ModelDescription& description);
 
 // Throws std::invalid_argument (with line/column) for malformed, duplicate or
 // unsupported input. load additionally throws std::runtime_error for I/O errors.

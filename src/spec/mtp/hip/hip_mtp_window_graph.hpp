@@ -4,6 +4,7 @@
 #include "strix/hip_check.hpp"
 #include "strix/spec/mtp/mtp_window_schedule.hpp"
 
+#include <atomic>
 #include <optional>
 
 namespace strix {
@@ -46,6 +47,7 @@ public:
     }
 
     void launch(hipStream_t stream) const {
+        std::atomic_thread_fence(std::memory_order_release);
         hip_check(hipGraphLaunch(exec_, stream), "launch fixed MTP graph");
     }
 

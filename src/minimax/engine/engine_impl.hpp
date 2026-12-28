@@ -786,6 +786,7 @@ struct Engine::Impl {
     bool linears_loaded = true;  // STRIX_MM_LINEARS (load time; default on; =off: no raw copies, =load: loaded but off)
     bool dense_raw_only = false;  // true when raw q/k/v/o + dense MLP serve both decode and all prefill widths (no <strix_trellis.h> duplicate)
     bool linears_opt = true;     // decode linears on enqueue_linears (runtime switch once loaded)
+    bool lin_sched_safe = false; // non-publishing sites use per-site schedule unless STRIX_MMX_LINEAR_V was set explicitly
     void* lin_ws = nullptr;
     bool moe_opt = true;  // STRIX_MM_MOE (load time; default opt, =off: G4 chain): MoE layers on the src/minimax/moe kernels
     mmoe::MoeWorkspace moe_ws{};
@@ -924,6 +925,9 @@ struct Engine::Impl {
     // experts, shared) in the FP32 identity of src/minimax/rtxpf (FP32 activations, one fmaf chain per output), which the
     // RTX PRO prefill service reproduces bit for bit. Decode steps are unchanged.
     bool fp32_prefill = false;
+    // Wide decode (> 8 rows) single-pass prefill MoE / dense MLP / head GEMM are bit-changing relative to <= 8-row
+    // decode tiles; enabled only under FAST / TURBO (not EXACT, quality, or baseline).
+    bool wide_batched_decode_allowed = false;
     bool model_fast_i4 = false;   // transient IU4 policy from defaults::prefill_policy
     bool i4_shadow = false;      // STRIX_MMX_FAST_I4_SHADOW (measurement only)
     float* i4_shadow_outputs = nullptr;  // two max_rows x kHidden buffers: exact and fakeq

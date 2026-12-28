@@ -108,6 +108,8 @@ struct GpuReplayView {
     std::uint64_t budget = 0;
 };
 void enqueue_direct_epoch(std::uint64_t* gate, const std::uint64_t* mapped_ring, hipStream_t stream);
+// Active co-resident workgroups per multiprocessor of the fused replay pair kernel on the current device (0 on failure).
+[[nodiscard]] unsigned direct_replay_fused_blocks_per_mp() noexcept;
 // `fused_limit` (0 = two launches): the largest co-resident grid, in workgroups, for which a pair without
 // `independent` work and with disjoint source and destination records one fused launch (gpu_direct_pair_plan.hpp).
 void enqueue_direct_pair(const GpuDirectParts& tx, const GpuDirectParts& rx, const void* source, void* destination,

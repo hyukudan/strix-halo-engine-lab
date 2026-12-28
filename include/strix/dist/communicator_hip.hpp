@@ -164,6 +164,13 @@ public:
         stats_.stage += producer_wait;
         stats_.wire += wire;
         stats_.check += check;
+        // One sample per drain, after progress has stopped. Reuse the Channel
+        // clocks so diagnostics never add a timestamp to a frame.
+        if (trace_channel_ && exchanges != 0)
+            std::fprintf(stderr,
+                         "xport drain rank=%u exchanges=%llu bytes=%llu producer_us=%.3f wire_us=%.3f check_us=%.3f\n",
+                         group_.rank, static_cast<unsigned long long>(exchanges), static_cast<unsigned long long>(bytes),
+                         producer_wait * 1e6, wire * 1e6, check * 1e6);
     }
     [[nodiscard]] const Group& group() const noexcept { return group_; }
     [[nodiscard]] std::string transport_name() const;
@@ -330,6 +337,7 @@ private:
     void direct_hint(std::size_t bytes, unsigned rings);
     void start_direct_chunk(hipStream_t stream, std::size_t offset, std::size_t chunk);
     bool one_way_probed_ = false, one_way_ = false;
+    const bool trace_channel_ = xport::host_wait_enabled();
     CommunicatorStats stats_;
 };
 

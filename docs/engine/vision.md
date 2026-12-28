@@ -11,6 +11,7 @@ has an image tower adapter, a command-line path and a server path that are writt
 | DeepSeek V4.1 | yes, on the pair, behind `--vision` |
 | GLM-5.3 Flash | draft: `strix-glm5-rank --embed-rows` and `strix-glm5-serve --vision`, tower on the CPU; the server runs on the pair (two images answered correctly), `--embed-rows` not yet run |
 | Qwen4 35B-A3B | adapter and M-RoPE positions on the host (`qwen-vision` test); language-model splice, CLI and server not yet wired; projector file not on the nodes ([adapter](vision-adapters.md#qwen4-35b-a3b)) |
+| Hy4-flash / Hy4.1-flash | one node, behind `--vision PATH` (8 embedding sites, 12 RoPE sites, `[12, 10, 10]` split-table M-RoPE via `include/strix/vision/mrope.hpp`; text-only bit-identical; [Hy4 serving routes](../models/hy4-flash/README.md#serving-routes)) |
 | MiniMax, Gemma | not yet |
 
 ## Use

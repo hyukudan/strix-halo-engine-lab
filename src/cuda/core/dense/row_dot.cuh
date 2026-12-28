@@ -6,18 +6,24 @@
 
 namespace strix::cuda_core::row_dot {
 
-// acc <- acc + w * x in the documented order. With CC_DENSE_FMA the product is not rounded separately (one fused rounding).
+// acc <- acc + w * x in the documented order. With CC_DENSE_FMA (or UseFma=true) the product is not rounded separately
+// (one fused rounding). Default UseFma=false preserves the exact Order::dense8 identity when CC_DENSE_FMA is undefined.
+template <bool UseFma = false>
 __device__ __forceinline__ float mac(float acc, float w, float x) {
 #ifdef CC_DENSE_FMA
     return __fmaf_rn(w, x, acc);
 #else
-    return __fadd_rn(acc, __fmul_rn(w, x));
+    if constexpr (UseFma) {
+        return __fmaf_rn(w, x, acc);
+    } else {
+        return __fadd_rn(acc, __fmul_rn(w, x));
+    }
 #endif
 }
 
 // ORO consecutive output rows per warp: the x values of a chunk are loaded once and applied to every weight row (identical
 // per-(output, row) arithmetic and order as ORO = 1).
-template <int R, int ORO>
+template <int R, int ORO, bool UseFma = false>
 __device__ __forceinline__ void dot_bf16(const std::uint16_t* wrow, std::size_t row_stride, const float* x, std::uint32_t in,
                                          std::uint32_t rows, int lane, float (&acc)[ORO][R], bool stream_weights = false) {
     const std::uint32_t nch = in >> 3;
@@ -35,13 +41,13 @@ __device__ __forceinline__ void dot_bf16(const std::uint16_t* wrow, std::size_t 
         for (int r = 0; r < R; ++r) {
             if (static_cast<std::uint32_t>(r) < rows) {
                 const float4* xp = reinterpret_cast<const float4*>(x + static_cast<std::size_t>(r) * in + c * 8);
-                const float4 a = xp[0], b2 = xp[1];
+                const float4 a = __ldg(xp), b2 = __ldg(xp + 1);
                 const float xv[8] = {a.x, a.y, a.z, a.w, b2.x, b2.y, b2.z, b2.w};
 #pragma unroll
                 for (int oi = 0; oi < ORO; ++oi) {
                     float sacc = acc[oi][r];
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) sacc = mac(sacc, w[oi][j], xv[j]);
+                    for (int j = 0; j < 8; ++j) sacc = mac<UseFma>(sacc, w[oi][j], xv[j]);
                     acc[oi][r] = sacc;
                 }
             }

@@ -124,6 +124,37 @@ struct CpuExecutor::Impl {
         std::ranges::copy(input.stops, staged_stops.ids);
         stops = staged_stops;
         block = staged;
+        has_prefill_chunk = false;
+    }
+
+    void prepare_prefill_chunk(const Program& program, const CpuPrefillIn& input) {
+        if (program.key.phase != Phase::prefill)
+            throw std::invalid_argument("CPU prefill chunk submission requires a prefill program");
+        const auto width = program.key.rows;
+        if (width == 0U || program.descriptor.rows != width)
+            throw std::invalid_argument("invalid CPU prefill program dimensions");
+        validate_prefill_chunk(input.chunk, input.limits);
+        if (width > input.limits.max_rows)
+            throw std::invalid_argument("CPU prefill program width exceeds chunk capacity");
+        if (input.chunk.rows > width)
+            throw std::invalid_argument("CPU prefill chunk rows exceed program width");
+        if (input.tokens.size() != input.chunk.rows)
+            throw std::invalid_argument("CPU prefill token count must match chunk rows");
+        validate_program(program, workspace.size());
+        block = {};
+        block.h.rows = width;
+        prefill_chunk = input.chunk;
+        has_prefill_chunk = true;
+    }
+
+    void run_prefill_chunk(const Program& program, std::span<const std::uint32_t> tokens) {
+        committed = 0;
+        auto picks = std::span(result).first(1);
+        picks[0] = masked;
+        CpuLaunchContext context(block, picks, program, workspace, &prefill_chunk, tokens);
+        for (const auto& launch : program.launches) {
+            launch.fn(launch_args(program, launch), launch.grid, &context);
+        }
     }
 
     void run(const Program& program, CpuStepProfile* profile = nullptr) {
@@ -159,6 +190,8 @@ struct CpuExecutor::Impl {
 
     std::span<std::byte> workspace;
     StepBlock block{};
+    PrefillChunkDesc prefill_chunk{};
+    bool has_prefill_chunk = false;
     StepStopTable stops{};
     std::array<RowOut, kStepMaskRows> result{};
     std::uint32_t committed = 0;
@@ -170,6 +203,9 @@ CpuExecutor::CpuExecutor(std::span<std::byte> workspace) : impl_(std::make_uniqu
 CpuExecutor::~CpuExecutor() = default;
 
 const StepBlock* CpuExecutor::descriptor() const noexcept { return &impl_->block; }
+const PrefillChunkDesc* CpuExecutor::prefill_chunk_descriptor() const noexcept {
+    return impl_->has_prefill_chunk ? &impl_->prefill_chunk : nullptr;
+}
 const RowOut* CpuExecutor::output() const noexcept { return impl_->result.data(); }
 std::uint32_t CpuExecutor::commit_mask() const noexcept { return impl_->committed; }
 
@@ -189,6 +225,19 @@ CpuTicket CpuExecutor::submit_chain(const Program& program, const CpuStepIn& fir
         std::ranges::copy(std::span(state.result).first(rows), slot->rows.begin() + i * rows);
     }
     slot->count = steps * rows;
+    slot->serial = ++state.serial;
+    return {slot->serial};
+}
+
+CpuTicket CpuExecutor::submit_prefill_chunk(const Program& program, const CpuPrefillIn& input) {
+    auto& state = *impl_;
+    const auto slot = std::ranges::find(state.completed, 0U, &Impl::Completed::serial);
+    if (slot == state.completed.end() || state.serial == std::numeric_limits<std::uint64_t>::max())
+        throw std::runtime_error("CPU executor has no available ticket");
+    state.prepare_prefill_chunk(program, input);
+    state.run_prefill_chunk(program, input.tokens);
+    slot->rows[0] = state.result[0];
+    slot->count = 1U;
     slot->serial = ++state.serial;
     return {slot->serial};
 }

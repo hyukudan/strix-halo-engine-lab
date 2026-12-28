@@ -8,6 +8,14 @@ as the node server: OpenAI chat completions and completions, Anthropic messages,
 Output is exact greedy: every request gets the token ids it gets when it runs alone, at any slot count and
 with every default below.
 
+`STRIX_QRTX_NVFP4_DENSE=1` enables an experimental loader check in builds with
+`STRIX_CUDA_CORE=ON` and a matching native NVFP4 image (such as `120a`).
+It packs eligible Q8_0 and BF16 dense projections into an additional tile arena,
+rereading BF16 sources before packing. Startup refuses insufficient VRAM or
+missing native support. Prefill and decode still use their original operands.
+Leave the switch unset or set it to `0` for normal loading. Dense tile dispatch,
+device benchmarks and quality qualification remain pending.
+
 ## Build
 
 Windows, Visual Studio 2022 and CUDA 13.0, `sm_120`:
@@ -25,7 +33,7 @@ cmake --build build-rtx --target strix-cuda-qwen-serve
 ```powershell
 .\build-rtx\strix-cuda-qwen-serve.exe --model Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00003.gguf `
   --mtp-sidecar MTP.gguf --draft-vocab DRAFT_VOCAB --tables TABLES_DIR --rope-table ROPE_TABLE `
-  --bind 127.0.0.1 --port 8090
+  --bind 127.0.0.1 --port 8080
 ```
 
 `--model`, `--tables` and `--rope-table` are required. Split GGUF parts are found from the first part.
@@ -35,7 +43,7 @@ beside the model. Omit `--mtp-sidecar` to use discovery, or keep it to select a 
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--bind`, `--port` | `127.0.0.1`, `8090` | Listen address. |
+| `--bind`, `--port` | `127.0.0.1`, `8080` | Listen address. |
 | `--api-key-file F` | none | Require the key in `F` as a bearer token. |
 | `--model-id ID` | `qwen3.8-flash-next` | Model name reported by the API. |
 | `--max-positions N` | 32768 | Context cap per session. A prompt longer than the context returns `context_length_exceeded`; a session never spills to system memory. |

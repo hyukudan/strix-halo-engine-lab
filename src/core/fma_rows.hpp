@@ -14,6 +14,7 @@
 // registers), LDS holds KS inputs of the row tile and of the column tile, transposed so that a k step is two or three
 // 16-byte LDS reads for RT / 4 FMAs. NP == 1: grid.y walks the column blocks of every projection of the group in order.
 // NP > 1: one work group runs up to NP projections that share the activation tile (count <= NP).
+#include <cstddef>
 #include <cstdint>
 
 #if defined(__HIPCC__) || defined(__HIP__)
@@ -89,6 +90,34 @@ template <> struct Reduction<Reduce::blocked16_tree> : Reduction<Reduce::chain> 
     }
 };
 
+// Small-row F16 form. Each lane owns a 256-input chain. The split schedule
+// stages one block per workgroup; the fused schedules reduce across 16 lanes.
+enum class Blocked16Form { split, staged, staged_packed, packed };
+inline constexpr unsigned kBlockedRows = 8, kBlockedOutputs = 4096;
+
+// Caller-owned FP32 scratch size for Blocked16Form::split.
+// `slots` is the total rows * outputs across the group (at most kBlockedOutputs).
+// Non-split forms require 0 workspace floats.
+template <Reduce R = Reduce::blocked16_tree>
+constexpr std::size_t blocked16_workspace_floats(std::size_t slots = kBlockedOutputs,
+                                                 Blocked16Form form = Blocked16Form::split) noexcept {
+    static_assert(R == Reduce::blocked16_tree);
+    return form == Blocked16Form::split ? slots * Reduction<R>::blocks : 0U;
+}
+
+template <Reduce R = Reduce::blocked16_tree>
+constexpr std::size_t blocked16_workspace_bytes(std::size_t slots = kBlockedOutputs,
+                                                Blocked16Form form = Blocked16Form::split) noexcept {
+    return blocked16_workspace_floats<R>(slots, form) * sizeof(float);
+}
+
+// Non-owning device scratch view for caller-owned Blocked16Form::split launches.
+// Distinct streams with distinct workspaces execute concurrently without cross-stream serialization.
+struct Blocked16Workspace {
+    float* parts = nullptr;
+    std::size_t floats = 0;
+};
+
 }  // namespace strix::core::fma_rows
 
 #undef STRIX_FMA_ROWS_HD
@@ -97,10 +126,10 @@ template <> struct Reduction<Reduce::blocked16_tree> : Reduction<Reduce::chain> 
 
 #include "strix/fma_rows_policy.hpp"
 #include "core/round_store.hpp"
+#include "core/streaming_weight_load.hpp"
 #include "strix/attn/group_indexer.hpp"
 
 #include <atomic>
-#include <cstddef>
 #include <stdexcept>
 #include <string_view>
 
@@ -402,6 +431,8 @@ inline void launch_xres(const float* x, Weight wt, unsigned in, unsigned rows, G
     g.first[0] = 0;
     for (unsigned p = 0; p < g.count; ++p) g.first[p + 1] = g.first[p] + (g.n[p] + C - 1) / C;
     const dim3 grid((rows + RT - 1) / RT, (g.first[g.count] + CB - 1) / CB);
+    // xres_kernel loads 32B/64B sub-cacheline strips (KS = 16/32) via 4B load_pair; keep L1/L2 cached so
+    // consecutive stages hit the same 128B cacheline (measured +23% overfetch regression with slc dlc on gfx1151).
     if (wt == Weight::F16)
         xres_kernel<RT, C, Weight::F16, KX, CB, KS><<<grid, C * 4, 0, s>>>(x, in, rows, g);
     else if (wt == Weight::BF16)
@@ -442,6 +473,8 @@ inline void launch(const float* x, Weight wt, unsigned in, unsigned rows, Group 
         else if (nb > blocks) blocks = nb;
     }
     const dim3 grid((rows + RT - 1) / RT, blocks);
+    // pipe_kernel loads 32B/64B sub-cacheline strips (KS = 16/32) via 4B load_pair; keep L1/L2 cached so
+    // consecutive stages hit the same 128B cacheline (measured +23% overfetch regression with slc dlc on gfx1151).
     if (wt == Weight::F16)
         pipe_kernel<RT, C, Weight::F16, NP, KS, DB><<<grid, C * 4, 0, s>>>(x, in, rows, g);
     else if (wt == Weight::BF16)
@@ -518,11 +551,6 @@ inline Form launch_auto(const float* x, Weight wt, unsigned in, unsigned rows, c
     return f;
 }
 
-// Small-row F16 form. Each lane owns a 256-input chain. The split schedule
-// stages one block per workgroup; the fused schedules reduce across 16 lanes.
-enum class Blocked16Form { split, staged, staged_packed, packed };
-inline constexpr unsigned kBlockedRows = 8, kBlockedOutputs = 4096;
-
 struct Blocked16Group {
     const float* x;
     const std::uint16_t* w[kGroupMax];
@@ -530,18 +558,37 @@ struct Blocked16Group {
     unsigned n[kGroupMax], ldx, ldy[kGroupMax], count, rows;
 };
 
+template <Reduce R = Reduce::blocked16_tree>
+constexpr std::size_t blocked16_workspace_floats(const Blocked16Group& group,
+                                                 Blocked16Form form = Blocked16Form::split) noexcept {
+    static_assert(R == Reduce::blocked16_tree);
+    if (form != Blocked16Form::split) return 0U;
+    std::size_t slots = 0;
+    const unsigned count = group.count <= kGroupMax ? group.count : kGroupMax;
+    for (unsigned q = 0; q < count; ++q) slots += static_cast<std::size_t>(group.rows) * group.n[q];
+    return blocked16_workspace_floats<R>(slots, form);
+}
+
+template <Reduce R = Reduce::blocked16_tree>
+constexpr std::size_t blocked16_workspace_bytes(const Blocked16Group& group,
+                                                Blocked16Form form = Blocked16Form::split) noexcept {
+    return blocked16_workspace_floats<R>(group, form) * sizeof(float);
+}
+
 namespace detail {
 struct Blocked16Launch {
     Blocked16Group g;
     unsigned first[kGroupMax + 1], slots[kGroupMax + 1];
+    float* parts;  // null => legacy Blocked16Scratch<R>::parts
 };
 
 template <Reduce R> struct Blocked16Scratch {
-    // Calls using the split form serialize on the same stream as its two launches.
-    static __device__ inline float parts[kBlockedOutputs * Reduction<R>::blocks];
+    // Legacy fallback scratch for split calls without a caller-owned Blocked16Workspace.
+    // Calls using this fallback must serialize on the same stream as its two launches.
+    static __device__ inline float parts[blocked16_workspace_floats<R>()];
 };
 
-template <Reduce R, Blocked16Form F, unsigned Rows>
+template <Reduce R, Blocked16Form F, unsigned Rows, bool Streaming = false>
 __global__ __launch_bounds__(F == Blocked16Form::split ? 64 : 128) void blocked_rows_kernel(Blocked16Launch jobs) {
     using Math = Reduction<R>;
     constexpr bool split = F == Blocked16Form::split, staged = F != Blocked16Form::packed;
@@ -573,7 +620,7 @@ __global__ __launch_bounds__(F == Blocked16Form::split ? 64 : 128) void blocked_
         auto chunk = [&](unsigned c) {
             const std::size_t at = packed ? ((static_cast<std::size_t>(c / 8) * g.n[q] + o) * Math::blocks + j) * 8
                                           : static_cast<std::size_t>(o) * Math::inputs + j * Math::inputs_per_block + c;
-            const uint4 raw = *reinterpret_cast<const uint4*>(g.w[q] + at);
+            const uint4 raw = strix::core::load_weight_u32x4<Streaming, 16U>(g.w[q] + at);
             const auto* h = reinterpret_cast<const std::uint16_t*>(&raw);
 #pragma unroll
             for (unsigned k = 0; k < 8; ++k) {
@@ -600,9 +647,11 @@ __global__ __launch_bounds__(F == Blocked16Form::split ? 64 : 128) void blocked_
     }
 
     if constexpr (split) {
-        if (o < g.n[q])
+        if (o < g.n[q]) {
+            float* const parts = jobs.parts != nullptr ? jobs.parts : Blocked16Scratch<R>::parts;
             for (unsigned r = 0; r < rows; ++r)
-                Blocked16Scratch<R>::parts[(static_cast<std::size_t>(jobs.slots[q]) + r * g.n[q] + o) * Math::blocks + j] = acc[r];
+                parts[(static_cast<std::size_t>(jobs.slots[q]) + static_cast<std::size_t>(r) * g.n[q] + o) * Math::blocks + j] = acc[r];
+        }
     } else {
 #pragma unroll
         for (unsigned r = 0; r < Rows; ++r) {
@@ -625,25 +674,23 @@ __global__ __launch_bounds__(256) void blocked_rows_finish(Blocked16Launch jobs)
     unsigned q = 0;
     while (q + 1 < g.count && slot >= jobs.slots[q + 1]) ++q;
     const unsigned rel = slot - jobs.slots[q];
+    const float* const parts = jobs.parts != nullptr ? jobs.parts : Blocked16Scratch<R>::parts;
     float p[Math::blocks];
     for (unsigned j = 0; j < Math::blocks; ++j)
-        p[j] = Blocked16Scratch<R>::parts[static_cast<std::size_t>(slot) * Math::blocks + j];
+        p[j] = parts[static_cast<std::size_t>(slot) * Math::blocks + j];
     g.y[q][static_cast<std::size_t>(rel / g.n[q]) * g.ldy[q] + rel % g.n[q]] = Math::tree(p);
 }
 
-template <Reduce R, unsigned Rows = 1>
+template <Reduce R, bool Streaming = false, unsigned Rows = 1>
 inline void launch_packed_rows(Blocked16Launch jobs, unsigned groups, hipStream_t stream) {
     if (jobs.g.rows == Rows)
-        blocked_rows_kernel<R, Blocked16Form::packed, Rows><<<groups, 128, 0, stream>>>(jobs);
+        blocked_rows_kernel<R, Blocked16Form::packed, Rows, Streaming><<<groups, 128, 0, stream>>>(jobs);
     else if constexpr (Rows < kBlockedRows)
-        launch_packed_rows<R, Rows + 1>(jobs, groups, stream);
+        launch_packed_rows<R, Streaming, Rows + 1>(jobs, groups, stream);
 }
-}  // namespace detail
-
-// Packed weights are [input/8][output][block][8]. Staged forms require one row.
-// Split calls must be serialized across streams because they share device scratch.
 template <Reduce R>
-inline hipError_t launch(const Blocked16Group& group, Blocked16Form form, hipStream_t stream) {
+inline hipError_t launch_blocked16(const Blocked16Group& group, Blocked16Form form, bool caller_workspace,
+                                   Blocked16Workspace workspace, hipStream_t stream) {
     static_assert(R == Reduce::blocked16_tree);
     const bool split = form == Blocked16Form::split;
     const bool staged = form == Blocked16Form::staged || form == Blocked16Form::staged_packed;
@@ -651,34 +698,66 @@ inline hipError_t launch(const Blocked16Group& group, Blocked16Form form, hipStr
         throw std::invalid_argument("fma_rows blocked16: invalid row count");
     if (group.count == 0 || group.count > kGroupMax)
         throw std::invalid_argument("fma_rows blocked16: invalid group size");
-    detail::Blocked16Launch jobs{group, {}, {}};
+    Blocked16Launch jobs{group, {}, {}, nullptr};
     const unsigned outputs = split ? 64 : 8;
+    bool weights_aligned = true;
     for (unsigned q = 0; q < group.count; ++q) {
         if (group.n[q] == 0 || group.n[q] > (kBlockedOutputs - jobs.slots[q]) / group.rows)
             throw std::invalid_argument("fma_rows blocked16: invalid output count");
+        weights_aligned = weights_aligned && group.w[q] != nullptr &&
+                          (reinterpret_cast<std::uintptr_t>(group.w[q]) % 16U) == 0U;
         jobs.first[q + 1] = jobs.first[q] + (group.n[q] + outputs - 1) / outputs;
         jobs.slots[q + 1] = jobs.slots[q] + group.rows * group.n[q];
     }
+    if (caller_workspace && split) {
+        const std::size_t required = blocked16_workspace_floats<R>(jobs.slots[group.count], form);
+        if (workspace.parts == nullptr || workspace.floats < required ||
+            (reinterpret_cast<std::uintptr_t>(workspace.parts) % alignof(float)) != 0U)
+            throw std::invalid_argument("fma_rows blocked16: invalid caller workspace");
+        jobs.parts = workspace.parts;
+    }
     const unsigned groups = jobs.first[group.count];
-    switch (form) {
-    case Blocked16Form::split: {
-        detail::blocked_rows_kernel<R, Blocked16Form::split, 0><<<dim3(Reduction<R>::blocks, groups), 64, 0, stream>>>(jobs);
-        const hipError_t error = hipGetLastError();
-        if (error != hipSuccess) return error;
-        detail::blocked_rows_finish<R><<<(jobs.slots[group.count] + 255) / 256, 256, 0, stream>>>(jobs);
-        break;
-    }
-    case Blocked16Form::staged:
-        detail::blocked_rows_kernel<R, Blocked16Form::staged, 1><<<groups, 128, 0, stream>>>(jobs);
-        break;
-    case Blocked16Form::staged_packed:
-        detail::blocked_rows_kernel<R, Blocked16Form::staged_packed, 1><<<groups, 128, 0, stream>>>(jobs);
-        break;
-    case Blocked16Form::packed:
-        detail::launch_packed_rows<R>(jobs, groups, stream);
-        break;
-    }
-    return hipGetLastError();
+    const bool stream_weights = weights_aligned && strix::core::mall_stream_weights_enabled();
+    const auto run = [&]<bool Streaming>() -> hipError_t {
+        switch (form) {
+        case Blocked16Form::split: {
+            blocked_rows_kernel<R, Blocked16Form::split, 0, Streaming><<<dim3(Reduction<R>::blocks, groups), 64, 0, stream>>>(jobs);
+            const hipError_t error = hipGetLastError();
+            if (error != hipSuccess) return error;
+            blocked_rows_finish<R><<<(jobs.slots[group.count] + 255) / 256, 256, 0, stream>>>(jobs);
+            break;
+        }
+        case Blocked16Form::staged:
+            blocked_rows_kernel<R, Blocked16Form::staged, 1, Streaming><<<groups, 128, 0, stream>>>(jobs);
+            break;
+        case Blocked16Form::staged_packed:
+            blocked_rows_kernel<R, Blocked16Form::staged_packed, 1, Streaming><<<groups, 128, 0, stream>>>(jobs);
+            break;
+        case Blocked16Form::packed:
+            launch_packed_rows<R, Streaming>(jobs, groups, stream);
+            break;
+        }
+        return hipGetLastError();
+    };
+    return stream_weights ? run.template operator()<true>() : run.template operator()<false>();
+}
+}  // namespace detail
+
+// Packed weights are [input/8][output][block][8]. Staged forms require one row.
+// Caller-owned workspace overload: split calls write partials to `workspace.parts`
+// (floats >= blocked16_workspace_floats<R>(group, form)), so distinct streams with
+// distinct workspaces execute concurrently without cross-stream serialization.
+template <Reduce R>
+inline hipError_t launch(const Blocked16Group& group, Blocked16Form form, Blocked16Workspace workspace,
+                         hipStream_t stream) {
+    return detail::launch_blocked16<R>(group, form, true, workspace, stream);
+}
+
+// Legacy static-scratch overload kept for backwards compatibility.
+// Split calls share device scratch and must be serialized across streams.
+template <Reduce R>
+inline hipError_t launch(const Blocked16Group& group, Blocked16Form form, hipStream_t stream) {
+    return detail::launch_blocked16<R>(group, form, false, {}, stream);
 }
 
 }  // namespace strix::core::fma_rows

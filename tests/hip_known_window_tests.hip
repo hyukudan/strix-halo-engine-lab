@@ -1351,7 +1351,7 @@ void qsa_cohort_family(bool dense, bool bf16_indexer, bool exact_wide = false) {
         ExecutionMemoryBinding arena; ExecutionRuntimeResources resources; std::array<ExecutionDispatchContext, 8> rows;
         HipIndexedAttentionLauncherConfig config;
     };
-    std::array<Session, 16> sessions;
+    std::array<Session, 24> sessions;
     for (std::size_t k = 0; k < sessions.size(); ++k) {
         auto& session = sessions[k];
         session.config = f.config;
@@ -1409,20 +1409,29 @@ void qsa_cohort_family(bool dense, bool bf16_indexer, bool exact_wide = false) {
     std::vector<std::vector<std::uint32_t>> shapes{{2U, 2U}, {4U, 4U}, {2U, 2U, 4U}, {4U, 2U, 2U}};
     const bool irregular = known_window_qsa_irregular_tile_enabled();
     if (exact_wide) {
-        // C8 d=1 / d=3 and C16 d=1 (one 32-row tile of 16 sessions: the merged verify tables' capacity).
-        shapes = {std::vector<std::uint32_t>(8U, 2U), std::vector<std::uint32_t>(8U, 4U), std::vector<std::uint32_t>(16U, 2U)};
-        if (irregular) shapes.insert(shapes.end(), {{4U, 2U, 2U, 2U}, {4U, 4U, 2U, 2U}, {8U, 8U, 4U, 2U, 2U}});
+        // C8..C24 exact tiles (including >16 sessions and >32..128 rows via Qsa2DescriptorRing).
+        shapes = {std::vector<std::uint32_t>(8U, 2U), std::vector<std::uint32_t>(8U, 4U), std::vector<std::uint32_t>(16U, 2U),
+            std::vector<std::uint32_t>(24U, 2U), std::vector<std::uint32_t>(16U, 4U), std::vector<std::uint32_t>(16U, 8U)};
+        if (irregular) shapes.insert(shapes.end(), {{4U, 2U, 2U, 2U}, {4U, 4U, 2U, 2U}, {8U, 8U, 4U, 2U, 2U},
+            std::vector<std::uint32_t>(17U, 2U)});
     }
     if (dense)
         for (const auto& wide : std::vector<std::vector<std::uint32_t>>{{8U, 8U}, {4U, 4U, 4U, 4U}, {8U, 4U, 2U, 2U},
                  {2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U}, {8U, 8U, 8U, 8U}, {8U, 4U, 4U, 8U, 2U, 2U, 2U, 2U},
                  {4U, 4U, 2U}, {8U, 4U, 2U}, {8U, 8U, 4U, 2U, 2U}})
             shapes.push_back(wide);
-    if (dense) shapes.emplace_back(16U, 2U); // maximum descriptor-table occupancy
+    if (dense) {
+        shapes.emplace_back(16U, 2U);
+        shapes.emplace_back(17U, 2U); // >16 sessions, >32 rows in one pitch-64 dense-A8 pass
+        shapes.emplace_back(24U, 2U); // 48 rows, >16 sessions in one pitch-64 dense-A8 pass
+        shapes.emplace_back(16U, 4U); // full pitch-64 dense-A8 slot occupancy
+        shapes.emplace_back(16U, 8U); // 128 rows across two pitch-64 dense-A8 tiles
+    }
     std::vector<std::vector<std::uint64_t>> placements{{0U, 6U, 2045U, 2047U, 1U, 2201U, 3U, 1000U},
         {2047U, 1U, 2201U, 3U, 2042U, 0U, 6U, 1500U}, {2201U, 2042U, 3U, 0U, 1000U, 6U, 2047U, 1U}};
     for (auto& positions : placements) {
         const auto repeat = positions;
+        positions.insert(positions.end(), repeat.begin(), repeat.end());
         positions.insert(positions.end(), repeat.begin(), repeat.end());
     }
     for (const auto& sizes : shapes)
@@ -1484,7 +1493,7 @@ void qsa_cohort_family(bool dense, bool bf16_indexer, bool exact_wide = false) {
         try { indexed_attention_known_window_cohort_preflight(segments); } catch (const std::invalid_argument&) { thrown = true; }
         require(thrown, message);
     };
-    rejected({2U, 4U}, false, "QSA cohort admits only 4, 8 or 9..32 rows in total");
+    rejected({2U, 4U}, false, "QSA cohort admits only 4, 8 or 9..128 rows in total");
     if (!dense && !irregular) rejected({8U, 4U}, false, "irregular Q8 QSA requires its explicit schedule");
     rejected({2U, 2U}, true, "QSA cohort rejects two segments of one session state");
     std::cout << "QSA cohort dense=" << dense << " bf16_indexer=" << bf16_indexer << ": " << compared
@@ -3306,6 +3315,25 @@ void mtp_resident_graph_fixture() {
     work();
     owner.finish();
     require(read(output)==bytes_of(std::vector<float>{1,2,7,8}),"resident eager fallback returned stale rows");
+
+    // Device-frontier graph replays across advancing positions without recapture.
+    auto df_key=key;
+    df_key.frontier_source=spec::MtpWindowFrontierSource::device_frontier;
+    df_key.frontier_packet=ids.address;
+    df_key.frontier_packet_generation=1U;
+    HipMtpWindowGraph df_graph;
+    require(df_graph.action(df_key,frontier)==Action::capture && df_graph.record(df_key,frontier,owner.stream,work),
+        "resident device-frontier capture failed");
+    df_graph.launch(owner.stream);
+    owner.finish();
+    require(read(output)==bytes_of(std::vector<float>{1,2,7,8}),"resident device-frontier captured wrong rows");
+    write(ids,bytes_of(std::vector<std::uint32_t>{3U,2U}));
+    require(df_graph.action(df_key,other)==Action::replay,"resident device-frontier failed to replay at advanced position");
+    df_graph.launch(owner.stream);
+    owner.finish();
+    require(read(output)==bytes_of(std::vector<float>{7,8,5,6}),"resident device-frontier replay did not reread device inputs");
+    const spec::MtpWindowFrontier oob{63U,0U,0U};
+    require(df_graph.action(df_key,oob)==Action::eager,"resident device-frontier replayed past captured capacity");
 
     HipMtpWindowGraph declined;
     require(!declined.record(key,frontier,owner.stream,[]{throw std::runtime_error("fixture capture decline");}) &&

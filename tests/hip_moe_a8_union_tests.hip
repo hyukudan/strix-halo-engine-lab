@@ -6,6 +6,7 @@
 #include "strix/hip_moe_q4k_a8_probe.hpp"
 #include "strix/moe/expert_union.hpp"
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -184,6 +185,173 @@ void run_case(std::uint32_t R, const Weights& w, std::mt19937& g, hipStream_t s,
     const char* names[] = {"codes", "deltas", "sums", "intermediates", "down codes", "down deltas", "down sums", "rawdots"};
     for (std::size_t i = 0; i < 8; ++i) expect(same[i].first->host() == same[i].second->host(), tag + ": " + names[i] + " bitwise == R x C1");
 }
+
+float host_bf16(float x) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &x, 4);
+    if ((bits & 0x7f800000U) == 0x7f800000U && (bits & 0x7fffffU)) return x;
+    bits = (bits + 0x7fffU + ((bits >> 16U) & 1U)) & 0xffff0000U;
+    float out = 0.0F;
+    std::memcpy(&out, &bits, 4);
+    return out;
+}
+
+// EP2 range-filtered union + owned-slot masked BF16-steps combine test:
+// Splits E=64 into Rank 0 [0,32) and Rank 1 [32,64) with half-sized weight buffers, poisons unowned
+// intermediate/rawdot slots with quiet NaNs to prove peer slots are never read, includes extreme rows
+// where 0 slots belong to one rank (all 16 to the peer), and verifies bitwise exactness vs full C1.
+void run_ep2_case(std::uint32_t R, const Weights& w, std::mt19937& g, hipStream_t s, a8::UnionPlanLayout layout) {
+    const bool compact = layout == a8::UnionPlanLayout::compact;
+    const std::uint32_t half_e = E / 2U;
+    const std::string tag = std::string(compact ? "ep2 compact R" : "ep2 mask R") + std::to_string(R);
+
+    std::vector<std::uint32_t> ids(std::size_t{R} * K);
+    std::vector<float> rw(std::size_t{R} * K);
+    std::uniform_real_distribution<float> wd(0.05F, 0.25F);
+    for (std::uint32_t r = 0; r < R; ++r) {
+        if (R >= 3U && r == 1U) {
+            // Row 1: all 16 experts in [0, half_e) -> Rank 1 owns 0 slots!
+            for (std::uint32_t k = 0; k < K; ++k) ids[std::size_t{r} * K + k] = k * 2U;
+        } else if (R >= 3U && r == 2U) {
+            // Row 2: all 16 experts in [half_e, E) -> Rank 0 owns 0 slots!
+            for (std::uint32_t k = 0; k < K; ++k) ids[std::size_t{r} * K + k] = half_e + k * 2U;
+        } else {
+            // Mixed across both halves with cross-row sharing.
+            for (std::uint32_t k = 0; k < K; ++k) ids[std::size_t{r} * K + k] = (k * 3U + r * 5U) % E;
+        }
+        std::sort(ids.begin() + static_cast<std::ptrdiff_t>(std::size_t{r} * K),
+                  ids.begin() + static_cast<std::ptrdiff_t>(std::size_t{r + 1U} * K));
+        for (std::uint32_t k = 0; k < K; ++k) rw[std::size_t{r} * K + k] = wd(g);
+    }
+    std::vector<float> x(std::size_t{R} * L);
+    std::normal_distribution<float> nd(0.0F, 1.5F);
+    for (auto& v : x) v = nd(g);
+
+    // Full 1-node reference via C1.
+    Path ref(R);
+    check(hipMemcpy(ref.input.p, x.data(), ref.input.bytes, hipMemcpyHostToDevice), "ep2 ref input");
+    check(hipMemcpy(ref.routes.p, ids.data(), ref.routes.bytes, hipMemcpyHostToDevice), "ep2 ref routes");
+    const auto dq_full = down_request();
+    for (std::uint32_t r = 0; r < R; ++r) {
+        const a8::Bindings b{ref.input.row(r, R), w.gate.all(), w.up.all(), ref.routes.row(r, R), ref.codes.row(r, R),
+                             ref.deltas.row(r, R), ref.sums.row(r, R), ref.status.all(), ref.output.row(r, R)};
+        a8::enqueue_probe(probe_request(1), b, s);
+        const a8::DownBindings db{ref.output.row(r, R), w.down.all(), ref.routes.row(r, R), ref.dcodes.row(r, R),
+                                  ref.ddeltas.row(r, R), ref.dsums.row(r, R), ref.rawdots.row(r, R), ref.dstatus.all(), {0, 0}};
+        a8::enqueue_down_activation_quantize(dq_full, db, s);
+        a8::enqueue_down_rawdots(dq_full, db, s);
+    }
+    check(hipStreamSynchronize(s), "ep2 ref sync");
+    const auto ref_raw_bytes = ref.rawdots.host();
+    std::vector<float> ref_raw(std::size_t{R} * K * L);
+    std::memcpy(ref_raw.data(), ref_raw_bytes.data(), ref_raw_bytes.size());
+
+    // Split weights into two half-sized rank buffers (Rank 0: [0, 32), Rank 1: [32, 64)).
+    const std::uint64_t g_half = w.gate.bytes / 2U, d_half = w.down.bytes / 2U;
+    Buffer rw_dev(rw.size() * sizeof(float));
+    check(hipMemcpy(rw_dev.p, rw.data(), rw_dev.bytes, hipMemcpyHostToDevice), "ep2 rw");
+
+    std::vector<float> acc_rank[2];
+    for (std::uint32_t rank = 0; rank < 2U; ++rank) {
+        const std::uint32_t e0 = rank * half_e, e1 = e0 + half_e;
+        Buffer g_shard(g_half), u_shard(g_half), d_shard(d_half);
+        check(hipMemcpy(g_shard.p, static_cast<const unsigned char*>(w.gate.p) + rank * g_half, g_half, hipMemcpyDeviceToDevice), "g shard");
+        check(hipMemcpy(u_shard.p, static_cast<const unsigned char*>(w.up.p) + rank * g_half, g_half, hipMemcpyDeviceToDevice), "u shard");
+        check(hipMemcpy(d_shard.p, static_cast<const unsigned char*>(w.down.p) + rank * d_half, d_half, hipMemcpyDeviceToDevice), "d shard");
+
+        Path p(R);
+        // Poison output & rawdots with quiet NaN (0x7FC00000) to guarantee unowned slots are never touched/read.
+        std::vector<std::uint32_t> nan_out(p.output.bytes / 4U, 0x7FC00000U);
+        std::vector<std::uint32_t> nan_raw(p.rawdots.bytes / 4U, 0x7FC00000U);
+        check(hipMemcpy(p.output.p, nan_out.data(), p.output.bytes, hipMemcpyHostToDevice), "poison out");
+        check(hipMemcpy(p.rawdots.p, nan_raw.data(), p.rawdots.bytes, hipMemcpyHostToDevice), "poison raw");
+        check(hipMemcpy(p.input.p, x.data(), p.input.bytes, hipMemcpyHostToDevice), "ep2 input");
+        check(hipMemcpy(p.routes.p, ids.data(), p.routes.bytes, hipMemcpyHostToDevice), "ep2 routes");
+
+        Buffer plan(compact ? a8::compact_union_plan_bytes(R, K, half_e) : eu::plan_bytes);
+        Buffer acc_dev(std::size_t{R} * L * sizeof(float));
+        a8::Request rq = probe_request(R);
+        rq.shape.experts = half_e;
+        a8::DownRequest dq = down_request();
+        dq.shape.experts = half_e;
+        const a8::ExpertRange range{e0, e1, E};
+        const a8::Bindings ub{p.input.all(), g_shard.all(), u_shard.all(), p.routes.all(), p.codes.all(), p.deltas.all(),
+                              p.sums.all(), p.status.all(), p.output.all()};
+        a8::enqueue_probe_union(rq, ub, plan.all(), s, layout, range);
+        const a8::DownBindings udb{p.output.all(), d_shard.all(), p.routes.all(), p.dcodes.all(), p.ddeltas.all(),
+                                   p.dsums.all(), p.rawdots.all(), p.dstatus.all(), {0, 0}};
+        a8::enqueue_down_activation_quantize_union(dq, udb, R, plan.all(), s, layout, range);
+        a8::enqueue_down_rawdots_union(dq, udb, R, plan.all(), s, layout);
+        a8::enqueue_combine_owned_bf16(static_cast<const float*>(rw_dev.p), static_cast<const float*>(p.rawdots.p),
+                                       static_cast<const std::uint32_t*>(p.routes.p), static_cast<float*>(acc_dev.p),
+                                       R, K, L, e0, e1, true, s);
+        check(hipStreamSynchronize(s), "ep2 rank sync");
+
+        std::uint32_t st = 0, dst = 0;
+        std::memcpy(&st, p.status.host().data(), 4);
+        std::memcpy(&dst, p.dstatus.host().data(), 4);
+        expect(st == 0U && dst == 0U, tag + " rank " + std::to_string(rank) + ": status 0 with NaN-poisoned unowned slots");
+
+        const auto raw_bytes = p.rawdots.host();
+        bool owned_exact = true;
+        for (std::uint32_t r = 0; r < R && owned_exact; ++r) {
+            for (std::uint32_t k = 0; k < K && owned_exact; ++k) {
+                const std::uint32_t e = ids[std::size_t{r} * K + k];
+                if (e < e0 || e >= e1) continue;
+                const std::size_t off = (std::size_t{r} * K + k) * L * 4U;
+                owned_exact = std::memcmp(raw_bytes.data() + off, ref_raw_bytes.data() + off, L * 4U) == 0;
+            }
+        }
+        expect(owned_exact, tag + " rank " + std::to_string(rank) + ": owned rawdots bitwise == full C1");
+
+        const auto acc_bytes = acc_dev.host();
+        acc_rank[rank].resize(std::size_t{R} * L);
+        std::memcpy(acc_rank[rank].data(), acc_bytes.data(), acc_bytes.size());
+    }
+
+    // Verify per-rank owned-slot combine matches host BF16-steps oracle bit for bit (including 0-owned-slot rows == 0.0F).
+    bool combine_exact = true;
+    for (std::uint32_t rank = 0; rank < 2U && combine_exact; ++rank) {
+        const std::uint32_t e0 = rank * half_e, e1 = e0 + half_e;
+        for (std::uint32_t r = 0; r < R && combine_exact; ++r) {
+            for (std::uint32_t d = 0; d < L && combine_exact; ++d) {
+                float acc = 0.0F;
+                for (std::uint32_t k = 0; k < K; ++k) {
+                    const std::size_t slot = std::size_t{r} * K + k;
+                    const std::uint32_t e = ids[slot];
+                    if (e < e0 || e >= e1) continue;
+                    const float v = host_bf16(ref_raw[slot * L + d]);
+                    acc = host_bf16(acc + host_bf16(v * rw[slot]));
+                }
+                std::uint32_t got = 0, want = 0;
+                std::memcpy(&got, &acc_rank[rank][std::size_t{r} * L + d], 4);
+                std::memcpy(&want, &acc, 4);
+                if (got != want) combine_exact = false;
+            }
+        }
+    }
+    expect(combine_exact, tag + ": owned-slot BF16 combine bitwise == host oracle (incl. 0-owned-slot rows)");
+
+    // Verify invalid route (e == E) still fails closed under ExpertRange.
+    {
+        std::vector<std::uint32_t> bad_ids = ids;
+        bad_ids[0] = E;
+        Buffer g_shard(g_half), u_shard(g_half);
+        Path p(R);
+        check(hipMemcpy(p.input.p, x.data(), p.input.bytes, hipMemcpyHostToDevice), "bad input");
+        check(hipMemcpy(p.routes.p, bad_ids.data(), p.routes.bytes, hipMemcpyHostToDevice), "bad routes");
+        Buffer plan(compact ? a8::compact_union_plan_bytes(R, K, half_e) : eu::plan_bytes);
+        a8::Request rq = probe_request(R);
+        rq.shape.experts = half_e;
+        const a8::Bindings ub{p.input.all(), g_shard.all(), u_shard.all(), p.routes.all(), p.codes.all(), p.deltas.all(),
+                              p.sums.all(), p.status.all(), p.output.all()};
+        a8::enqueue_probe_union(rq, ub, plan.all(), s, layout, {0U, half_e, E});
+        check(hipStreamSynchronize(s), "bad sync");
+        std::uint32_t st = 0;
+        std::memcpy(&st, p.status.host().data(), 4);
+        expect(st == a8::invalid_route, tag + ": out-of-range route fails closed under ExpertRange");
+    }
+}
 }  // namespace
 
 int main() {
@@ -197,6 +365,7 @@ int main() {
         for (const auto layout : {a8::UnionPlanLayout::row_mask, a8::UnionPlanLayout::compact}) {
             run_case(2U, w, g, s, RouteCase::repeated, layout);
             run_case(2U, w, g, s, RouteCase::out_of_range, layout);
+            for (std::uint32_t R : {1U, 3U, 8U}) run_ep2_case(R, w, g, s, layout);
         }
         check(hipStreamDestroy(s), "stream destroy");
     } catch (const std::exception& e) {

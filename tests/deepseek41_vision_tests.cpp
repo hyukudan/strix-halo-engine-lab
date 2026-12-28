@@ -227,7 +227,7 @@ void test_validate() {
         std::uint64_t n = 1;
         for (const auto d : t.dimensions) n *= d;
         elements += n;
-        CHECK(t.ggml_type == 30);
+        CHECK(t.type_mask == ds::type_bit(30) && ds::allows_type(t.type_mask, 30));
     }
     CHECK(elements * 2U < ds::pinned_file(ds::PinnedFileKind::vision_bf16).bytes);
     CHECK(ds::pinned_file(ds::PinnedFileKind::vision_bf16).bytes - elements * 2U < (1U << 16U));  // header + padding

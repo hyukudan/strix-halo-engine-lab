@@ -17,11 +17,18 @@ ArchMask arch_mask(std::string_view arch) noexcept {
     if (arch == "sm_120" || arch == "sm_120a") return ArchMask::sm120;
     if (arch == "sm_121" || arch == "sm_121a") return ArchMask::sm121;
     if (arch == "sm_89") return ArchMask::sm89;
+    if (arch == "sm_100" || arch == "sm_100a") return ArchMask::sm100;
+    if (arch == "sm_103" || arch == "sm_103a") return ArchMask::sm103;
+    if (arch == "sm_130" || arch == "sm_130a") return ArchMask::sm130;
     arch = hip::arch::base_name(arch);
     if (arch == "gfx1150") return ArchMask::gfx1150;
     if (arch == "gfx1151") return ArchMask::gfx1151;
     if (arch == "gfx1152") return ArchMask::gfx1152;
     if (arch == "gfx1153") return ArchMask::gfx1153;
+    if (arch == "gfx1200") return ArchMask::gfx1200;
+    if (arch == "gfx1201") return ArchMask::gfx1201;
+    if (arch == "gfx942") return ArchMask::gfx942;
+    if (arch == "gfx950") return ArchMask::gfx950;
     return ArchMask::none;
 }
 
@@ -37,19 +44,22 @@ auto key_fields(const KernelKey& key) noexcept {
 
 template <OperandClass Act>
 double peak_tops(const device::Peaks& peaks) {
-    if constexpr (Act == OperandClass::f32_fma) return peaks.fp32;
-    if constexpr (Act == OperandClass::bf16_mma) return peaks.bf16;
-    if constexpr (Act == OperandClass::f16_mma) return peaks.fp16;
-    if constexpr (Act == OperandClass::fp8_mma) return peaks.fp8;
-    // The profile's tensor INT8 rate does not price scalar DP4A.
-    return 0; // Populate when admitting an operand class with a matching device fact.
+    return operand_peak_tops(Act, peaks, /*dp4a_from_fp32=*/false);
 }
 
 // An optimistic roofline estimate, in microseconds. Missing required profile
 // facts yield infinity. Launch overhead and utilization need calibration.
-double roof_time(double work, double rate, double units) {
+double roof_time(double work, double rate, double units) noexcept {
     if (work == 0) return 0;
     return rate > 0 && std::isfinite(rate) ? work / rate / units : std::numeric_limits<double>::infinity();
+}
+
+double sanitize_efficiency(double value) noexcept {
+    return (std::isfinite(value) && value > 0.0) ? std::min(value, 1.0) : 1.0;
+}
+
+double sanitize_overhead_us(double value) noexcept {
+    return (std::isfinite(value) && value > 0.0) ? value : 0.0;
 }
 
 template <OperandClass Act>
@@ -57,13 +67,13 @@ EntryCost estimate(const LaunchSite& site, const device::Profile& profile) {
     const auto bytes = static_cast<double>(site.weight_bytes) + static_cast<double>(site.state_bytes);
     const double memory = roof_time(bytes, profile.memory_gbytes_ps, 1e3);
     const double compute = roof_time(2.0 * static_cast<double>(site.macs), peak_tops<Act>(profile.peaks), 1e6);
-    return {std::max(memory, compute), site.weight_bytes, site.state_bytes, site.macs, site.launches};
+    return {std::max(memory, compute), site.weight_bytes, site.state_bytes, site.macs, site.launches, site.bytes_written};
 }
 
 void workspace(const LaunchSite& site, WorkspaceNeed& need) { need = site.scratch; }
 
 EntryCost unpriced_single_launch(const LaunchSite& site, const device::Profile&) {
-    return {std::numeric_limits<double>::infinity(), site.weight_bytes, site.state_bytes, site.macs, 1U};
+    return {std::numeric_limits<double>::infinity(), site.weight_bytes, site.state_bytes, site.macs, 1U, site.bytes_written};
 }
 
 void no_workspace(const LaunchSite&, WorkspaceNeed& need) { need = {}; }
@@ -363,6 +373,16 @@ constexpr LauncherRef hip_decode_group_pool_q8{"strix::attn_core::group_pool::po
     "src/attn_core/group_pool.hpp", "q8_ape", 1U};
 constexpr LauncherRef hip_decode_group_score{"strix::attn_core::group_scan::score_kernel",
     "src/attn_core/group_score_scan.hpp", "position_rows", 1U};
+constexpr LauncherRef cuda_tall_bf16{"strix::cuda_core::dense_big_gemm",
+    "src/cuda/core/dense/dense_big.cu", "bf16.terms3", 4294967295U};
+constexpr LauncherRef cuda_tall_q8_bf16{"strix::cuda_core::dense_big_gemm",
+    "src/cuda/core/dense/dense_big.cu", "q8.bf16.terms3.group-fold", 4294967295U};
+constexpr LauncherRef cuda_tall_nvfp4_f16{"strix::cuda_core::dense_big_gemm",
+    "src/cuda/core/dense/dense_big.cu", "nvfp4.f16.split-k", 4294967295U, cuda::arch::Feature::native_nvfp4};
+constexpr LauncherRef cuda_tall_nvfp4_fp8{"strix::cuda_core::dense_big_gemm",
+    "src/cuda/core/dense/dense_big.cu", "nvfp4.e4m3.row-scale", 4294967295U, cuda::arch::Feature::native_nvfp4};
+constexpr LauncherRef cuda_tall_nvfp4_fp4{"strix::cuda::core::nvfp4::tile::gemm_enqueue",
+    "src/cuda/core/nvfp4_tile.cu", "nvfp4.e2m1.row-tensor-scale", 4294967295U, cuda::arch::Feature::native_nvfp4};
 
 constexpr KernelEntry cuda_entries[] = {
     instance<OperandClass::f32_fma, RowsClass::r1, cuda_dense_rows>(
@@ -693,6 +713,78 @@ constexpr KernelEntry cuda_entries[] = {
         graph::Op::combine, "microscaled.packed_down_combine_tail.k8", {"nvidia.nvfp4", 1U}, device::ArchMask::sm120, "cuda-sm120-packed-nvfp4-down-combine-conv4-residual-r1-k8-pdl-v1", true),
     instance<OperandClass::f32_fma, RowsClass::r1, cuda_decode_down_combine_tail_mxfp8, unpriced_single_launch, workspace>(
         graph::Op::combine, "microscaled.packed_down_combine_tail.k8", {"block.mxfp8.e4m3-e8m0.g32", 1U}, device::ArchMask::sm120, "cuda-sm120-packed-mxfp8-down-combine-conv4-residual-r1-k8-pdl-v1", true),
+    instance<OperandClass::bf16_mma, RowsClass::r1, cuda_tall_bf16>(
+        graph::Op::linear, "tall", {"plain.bf16", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-bf16-three-term-v1", true),
+    instance<OperandClass::bf16_mma, RowsClass::r2_8, cuda_tall_bf16>(
+        graph::Op::linear, "tall", {"plain.bf16", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-bf16-three-term-v1", true),
+    instance<OperandClass::bf16_mma, RowsClass::r9_32, cuda_tall_bf16>(
+        graph::Op::linear, "tall", {"plain.bf16", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-bf16-three-term-v1", true),
+    instance<OperandClass::bf16_mma, RowsClass::tall, cuda_tall_bf16>(
+        graph::Op::linear, "tall", {"plain.bf16", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-bf16-three-term-v1", true),
+    instance<OperandClass::bf16_mma, RowsClass::r1, cuda_tall_q8_bf16>(
+        graph::Op::linear, "tall", {"gguf.q8_0", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-q8-bf16-group-fold-v1", true),
+    instance<OperandClass::bf16_mma, RowsClass::r2_8, cuda_tall_q8_bf16>(
+        graph::Op::linear, "tall", {"gguf.q8_0", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-q8-bf16-group-fold-v1", true),
+    instance<OperandClass::bf16_mma, RowsClass::r9_32, cuda_tall_q8_bf16>(
+        graph::Op::linear, "tall", {"gguf.q8_0", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-q8-bf16-group-fold-v1", true),
+    instance<OperandClass::bf16_mma, RowsClass::tall, cuda_tall_q8_bf16>(
+        graph::Op::linear, "tall", {"gguf.q8_0", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-q8-bf16-group-fold-v1", true),
+    instance<OperandClass::f16_mma, RowsClass::r1, cuda_tall_nvfp4_f16>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-f16-v1", true),
+    instance<OperandClass::f16_mma, RowsClass::r2_8, cuda_tall_nvfp4_f16>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-f16-v1", true),
+    instance<OperandClass::f16_mma, RowsClass::r9_32, cuda_tall_nvfp4_f16>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-f16-v1", true),
+    instance<OperandClass::f16_mma, RowsClass::tall, cuda_tall_nvfp4_f16>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-f16-v1", true),
+    [] {
+        auto e = instance<OperandClass::fp8_mma, RowsClass::r1, cuda_tall_nvfp4_fp8>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-e4m3-v1", true);
+        e.exact = lever::Exactness::bit_changing;
+        return e;
+    }(),
+    [] {
+        auto e = instance<OperandClass::fp8_mma, RowsClass::r2_8, cuda_tall_nvfp4_fp8>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-e4m3-v1", true);
+        e.exact = lever::Exactness::bit_changing;
+        return e;
+    }(),
+    [] {
+        auto e = instance<OperandClass::fp8_mma, RowsClass::r9_32, cuda_tall_nvfp4_fp8>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-e4m3-v1", true);
+        e.exact = lever::Exactness::bit_changing;
+        return e;
+    }(),
+    [] {
+        auto e = instance<OperandClass::fp8_mma, RowsClass::tall, cuda_tall_nvfp4_fp8>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-e4m3-v1", true);
+        e.exact = lever::Exactness::bit_changing;
+        return e;
+    }(),
+    [] {
+        auto e = instance<OperandClass::fp4_mma, RowsClass::r1, cuda_tall_nvfp4_fp4, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-tile-mma-f32-v1", true);
+        e.exact = lever::Exactness::bit_changing;
+        return e;
+    }(),
+    [] {
+        auto e = instance<OperandClass::fp4_mma, RowsClass::r2_8, cuda_tall_nvfp4_fp4, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-tile-mma-f32-v1", true);
+        e.exact = lever::Exactness::bit_changing;
+        return e;
+    }(),
+    [] {
+        auto e = instance<OperandClass::fp4_mma, RowsClass::r9_32, cuda_tall_nvfp4_fp4, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-tile-mma-f32-v1", true);
+        e.exact = lever::Exactness::bit_changing;
+        return e;
+    }(),
+    [] {
+        auto e = instance<OperandClass::fp4_mma, RowsClass::tall, cuda_tall_nvfp4_fp4, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-tile-mma-f32-v1", true);
+        e.exact = lever::Exactness::bit_changing;
+        return e;
+    }(),
 };
 
 constexpr KernelEntry hip_entries[] = {
@@ -788,10 +880,14 @@ constexpr KernelEntry hip_entries[] = {
         graph::Op::combine, "microscaled.packed_down_combine.k8", {"block.mxfp8.e4m3-e8m0.g32", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-packed-microscaled-down-combine-k8-r1-v1", true),
     instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_gate_up_q4k_a8, unpriced_single_launch, no_workspace>(
         graph::Op::linear, "q4k_a8.gate_up", {"gguf.q4_k", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-q4k-a8-gate-up-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_gate_up_q4k_a8, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "q4k_a8.gate_up", {"strix.int4_g128", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-q4k-a8-gate-up-r1-v1", true),
     instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_down_q4k_a8, unpriced_single_launch, no_workspace>(
         graph::Op::linear, "q4k_a8.down", {"gguf.q4_k", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-q4k-a8-down-r1-v1", true),
     instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_down_q4k_a8, unpriced_single_launch, no_workspace>(
         graph::Op::linear, "q4k_a8.down", {"gguf.q6_k", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-q4k-a8-down-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_down_q4k_a8, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "q4k_a8.down", {"strix.int4_g128", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-q4k-a8-down-r1-v1", true),
     instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_moe_combine, unpriced_single_launch, no_workspace>(
         graph::Op::combine, "moe.bf16_steps", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-moe-combine-bf16-steps-r1-v1", true),
     instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_hc_mixes, unpriced_single_launch, no_workspace>(
@@ -987,9 +1083,16 @@ constexpr TargetRange cuda_targets[] = {
     {159U, 160U, device::ArchMask::sm121, "cuda-sm121-packed-mxfp8-down-combine-r1-k8-pipe-v1"},
     {160U, 161U, device::ArchMask::sm121, "cuda-sm121-packed-nvfp4-down-combine-conv4-residual-r1-k8-pdl-v1"},
     {161U, 162U, device::ArchMask::sm121, "cuda-sm121-packed-mxfp8-down-combine-conv4-residual-r1-k8-pdl-v1"},
+    {162U, 166U, device::ArchMask::sm89, "cuda-sm89-tall-bf16-three-term-v1"},
+    {162U, 166U, device::ArchMask::sm121, "cuda-sm121-tall-bf16-three-term-v1"},
+    {166U, 170U, device::ArchMask::sm89, "cuda-sm89-tall-q8-bf16-group-fold-v1"},
+    {166U, 170U, device::ArchMask::sm121, "cuda-sm121-tall-q8-bf16-group-fold-v1"},
+    {170U, 174U, device::ArchMask::sm121, "cuda-sm121-tall-nvfp4-expanded-f16-v1"},
+    {174U, 178U, device::ArchMask::sm121, "cuda-sm121-tall-nvfp4-expanded-e4m3-v1"},
+    {178U, 182U, device::ArchMask::sm121, "cuda-sm121-tall-nvfp4-tile-mma-f32-v1"},
 };
 
-constexpr auto cuda_variants = expand_targets<310>(cuda_entries, cuda_targets);
+constexpr auto cuda_variants = expand_targets<338>(cuda_entries, cuda_targets);
 // END D4 INSTANCES
 
 // These are composite serial stages. Their retained typed launcher has already
@@ -1020,16 +1123,21 @@ constexpr auto cuda_variants = expand_targets<310>(cuda_entries, cuda_targets);
 STRIX_HIP_SERIAL_STAGES(STRIX_HIP_SERIAL_REF)
 #undef STRIX_HIP_SERIAL_REF
 
+// Only gfx1151 is currently qualified for the retained HIP serial stages; other
+// HIP targets (gfx942, gfx950, gfx120x, etc.) are intentionally excluded and
+// explicitly refused by bind_hip_serial_stage_for_arch until qualified.
+constexpr device::ArchMask kQualifiedHipSerialArch = device::ArchMask::gfx1151;
+
 constexpr KernelEntry hip_serial_entries[] = {
 #define STRIX_HIP_SERIAL_ENTRY(op, kind, form, file) \
     instance<OperandClass::f32_fma, RowsClass::r1, hip_serial_##op>( \
-        graph::Op::kind, form, {"", 0U}, device::ArchMask::gfx1151, form ".hip.v1", false), \
+        graph::Op::kind, form, {"", 0U}, kQualifiedHipSerialArch, form ".hip.v1", false), \
     instance<OperandClass::f32_fma, RowsClass::r2_8, hip_serial_##op>( \
-        graph::Op::kind, form, {"", 0U}, device::ArchMask::gfx1151, form ".hip.r2_8.v1", false), \
+        graph::Op::kind, form, {"", 0U}, kQualifiedHipSerialArch, form ".hip.r2_8.v1", false), \
     instance<OperandClass::f32_fma, RowsClass::r9_32, hip_serial_##op>( \
-        graph::Op::kind, form, {"", 0U}, device::ArchMask::gfx1151, form ".hip.r9_32.v1", false), \
+        graph::Op::kind, form, {"", 0U}, kQualifiedHipSerialArch, form ".hip.r9_32.v1", false), \
     instance<OperandClass::f32_fma, RowsClass::tall, hip_serial_##op>( \
-        graph::Op::kind, form, {"", 0U}, device::ArchMask::gfx1151, form ".hip.tall.v1", false),
+        graph::Op::kind, form, {"", 0U}, kQualifiedHipSerialArch, form ".hip.tall.v1", false),
     STRIX_HIP_SERIAL_STAGES(STRIX_HIP_SERIAL_ENTRY)
 #undef STRIX_HIP_SERIAL_ENTRY
 };
@@ -1039,6 +1147,32 @@ constexpr auto all_hip_entries = [] {
     std::copy(std::begin(hip_serial_entries), std::end(hip_serial_entries), end);
     return all;
 }();
+
+KernelKey hip_serial_key(SerialOp op, std::uint32_t rows) {
+    switch (op) {
+#define STRIX_HIP_SERIAL_KEY(op_name, kind, form, file) \
+    case SerialOp::op_name: return {graph::Op::kind, form, {"", 0U}, OperandClass::f32_fma, rows_class(rows)};
+    STRIX_HIP_SERIAL_STAGES(STRIX_HIP_SERIAL_KEY)
+#undef STRIX_HIP_SERIAL_KEY
+#undef STRIX_HIP_SERIAL_STAGES
+    }
+    throw std::invalid_argument("unsupported HIP serial operator");
+}
+
+const ExecutionLauncher* bind_hip_serial_entry(
+    const KernelEntry* entry, std::uint32_t rows, const ExecutionLauncher* launcher) {
+    if (!entry || !launcher || rows == 0) return nullptr;
+    EntryBinder binder{[](void*, const LauncherRef&, const LaunchSite& site) -> EntryLaunch {
+        EntryLaunch bound{};
+        bound.serial = static_cast<const ExecutionLauncher*>(site.backend_args);
+        return bound;
+    }, nullptr};
+    LaunchSite site{};
+    site.scratch = {};
+    site.rows = rows;
+    site.backend_args = launcher;
+    return entry->bind(site, binder).serial;
+}
 
 Catalog make_catalog(Backend backend) {
     Catalog result;
@@ -1051,31 +1185,29 @@ Catalog make_catalog(Backend backend) {
 
 bool KernelKey::operator==(const KernelKey& other) const noexcept { return key_fields(*this) == key_fields(other); }
 
+const ExecutionLauncher* bind_hip_serial_stage_for_arch(
+    const ExecutionKernelBinding& step, std::uint32_t rows, const ExecutionLauncher* launcher,
+    device::ArchMask arch) {
+    if (!launcher || rows == 0 || arch == device::ArchMask::none) return nullptr;
+    const KernelKey key = hip_serial_key(step.op, rows);
+    const auto entries = Catalog::builtin(Backend::hip).find(key, arch);
+    if (entries.empty() || (entries.front()->arch & arch) != arch) return nullptr;
+    return bind_hip_serial_entry(entries.front(), rows, launcher);
+}
+
+const ExecutionLauncher* bind_hip_serial_stage_for_arch(
+    const ExecutionKernelBinding& step, std::uint32_t rows, const ExecutionLauncher* launcher,
+    const device::Capabilities& caps) {
+    if (!launcher || rows == 0 || caps.hip_arch.empty()) return nullptr;
+    const KernelKey key = hip_serial_key(step.op, rows);
+    const auto entries = Catalog::builtin(Backend::hip).find(key, caps);
+    if (entries.empty()) return nullptr;
+    return bind_hip_serial_entry(entries.front(), rows, launcher);
+}
+
 const ExecutionLauncher* bind_hip_serial_stage(
     const ExecutionKernelBinding& step, std::uint32_t rows, const ExecutionLauncher* launcher) {
-    if (!launcher || rows == 0) return nullptr;
-    const auto key = [&]() -> KernelKey {
-        switch (step.op) {
-#define STRIX_HIP_SERIAL_KEY(op, kind, form, file) \
-        case SerialOp::op: return {graph::Op::kind, form, {"", 0U}, OperandClass::f32_fma, rows_class(rows)};
-        STRIX_HIP_SERIAL_STAGES(STRIX_HIP_SERIAL_KEY)
-#undef STRIX_HIP_SERIAL_KEY
-#undef STRIX_HIP_SERIAL_STAGES
-        }
-        throw std::invalid_argument("unsupported HIP serial operator");
-    }();
-    const auto entries = Catalog::builtin(Backend::hip).find(key, device::ArchMask::gfx1151);
-    if (entries.empty()) return nullptr;
-    EntryBinder binder{[](void*, const LauncherRef&, const LaunchSite& site) -> EntryLaunch {
-        EntryLaunch bound{};
-        bound.serial = static_cast<const ExecutionLauncher*>(site.backend_args);
-        return bound;
-    }, nullptr};
-    LaunchSite site{};
-    site.scratch = {};
-    site.rows = rows;
-    site.backend_args = launcher;
-    return entries.front()->bind(site, binder).serial;
+    return bind_hip_serial_stage_for_arch(step, rows, launcher, kQualifiedHipSerialArch);
 }
 
 bool Catalog::Less::operator()(const KernelKey& lhs, const KernelKey& rhs) const noexcept {
@@ -1121,15 +1253,24 @@ std::span<const KernelEntry* const> Catalog::find(const KernelKey& key, device::
 std::span<const KernelEntry* const> Catalog::find(const KernelKey& key, const device::Capabilities& caps) const {
     using device::ArchMask;
     if (!caps.hip_arch.empty()) {
-        if (caps.major || caps.minor || caps.module ||
-            !hip::arch::launch_refusal(caps.hip_arch, caps.wave_size, hip::arch::LaunchRequirement::Rdna3Layout).empty())
+        if (caps.major || caps.minor || caps.module) return {};
+        const ArchMask arch = device::arch_mask(caps.hip_arch);
+        const auto target = hip::arch::target_from_name(caps.hip_arch);
+        // Related RDNA 3.5 members have catalogue masks but no individual tuning row.
+        const unsigned expected_wave = target == hip::arch::Target::Unknown &&
+                hip::arch::family_from_name(caps.hip_arch) == hip::arch::Family::Rdna35
+            ? 32U : hip::arch::caps(target).wave_size;
+        if (arch == ArchMask::none || !expected_wave || caps.wave_size != expected_wave)
             return {};
-        return find(key, device::arch_mask(caps.hip_arch));
+        return find(key, arch);
     }
     ArchMask arch = ArchMask::none;
     if (caps.major == 8 && caps.minor == 9) arch = ArchMask::sm89;
+    if (caps.major == 10 && caps.minor == 0) arch = ArchMask::sm100;
+    if (caps.major == 10 && caps.minor == 3) arch = ArchMask::sm103;
     if (caps.major == 12 && caps.minor == 0) arch = ArchMask::sm120;
     if (caps.major == 12 && caps.minor == 1) arch = ArchMask::sm121;
+    if (caps.major == 13 && caps.minor == 0) arch = ArchMask::sm130;
     const auto found = find(key, arch);
     if (found.empty() || !caps.module) return found;
     const auto feature = found.front()->launcher->feature;
@@ -1165,6 +1306,162 @@ const Catalog& Catalog::builtin(Backend backend) {
     }
     }
     throw std::invalid_argument("unknown catalogue backend");
+}
+
+double operand_peak_tops(OperandClass act, const device::Peaks& peaks, bool dp4a_from_fp32) noexcept {
+    switch (act) {
+    case OperandClass::f32_fma: return peaks.fp32;
+    case OperandClass::f16_mma:
+    case OperandClass::f16_hilo: return peaks.fp16;
+    case OperandClass::bf16_mma: return peaks.bf16;
+    case OperandClass::fp8_mma: return peaks.fp8;
+    case OperandClass::fp4_mma: return peaks.fp4;
+    case OperandClass::a8_imma: return peaks.int8;
+    case OperandClass::a4_imma:
+        if (peaks.int4 > 0.0) return peaks.int4;
+        if (peaks.fp4 > 0.0) return peaks.fp4;
+        return peaks.int8 > 0.0 ? 2.0 * peaks.int8 : 0.0;
+    case OperandClass::i8_dp4a:
+        return (dp4a_from_fp32 && peaks.fp32 > 0.0) ? 4.0 * peaks.fp32 : 0.0;
+    }
+    return 0.0;
+}
+
+EntryCost calibrated_cost(const KernelEntry& entry, const LaunchSite& site, const device::Profile& profile,
+                          const CostCalibration& calibration) noexcept {
+    EntryCost raw = entry.cost ? entry.cost(site, profile)
+                               : EntryCost{std::numeric_limits<double>::infinity(), site.weight_bytes,
+                                           site.state_bytes, site.macs, site.launches, site.bytes_written};
+    const std::uint32_t launches = raw.launches > 0U ? raw.launches : (site.launches > 0U ? site.launches : 1U);
+    const std::uint64_t bytes_written = std::max(raw.bytes_written, site.bytes_written);
+    raw.launches = launches;
+    raw.bytes_written = bytes_written;
+
+    const double launch_us = sanitize_overhead_us(calibration.launch_overhead_us) * static_cast<double>(launches);
+    const double bw_eff = sanitize_efficiency(calibration.bandwidth_efficiency);
+    const double comp_eff = sanitize_efficiency(calibration.compute_efficiency);
+    const double total_bytes = static_cast<double>(raw.weight_bytes) + static_cast<double>(raw.state_bytes) +
+                               static_cast<double>(bytes_written);
+    const double cal_mem = roof_time(total_bytes, profile.memory_gbytes_ps * bw_eff, 1e3);
+    const double peak = operand_peak_tops(entry.key.act, profile.peaks, calibration.price_dp4a_from_fp32);
+    const double cal_comp = roof_time(2.0 * static_cast<double>(raw.macs), peak * comp_eff, 1e6);
+
+    if (!std::isfinite(raw.us)) {
+        if (!calibration.price_unpriced_fallback) return raw;
+        const double body = std::max(cal_mem, cal_comp);
+        raw.us = std::isfinite(body) ? (body + launch_us) : std::numeric_limits<double>::infinity();
+        return raw;
+    }
+
+    // Detect whether entry.cost returned the pure uncalibrated roofline estimate.
+    // If so, re-evaluate with bytes_written and BW/compute efficiency; otherwise preserve custom entry timing.
+    const double raw_bytes = static_cast<double>(raw.weight_bytes) + static_cast<double>(raw.state_bytes);
+    const double uncal_mem = roof_time(raw_bytes, profile.memory_gbytes_ps, 1e3);
+    const double uncal_comp =
+        roof_time(2.0 * static_cast<double>(raw.macs), operand_peak_tops(entry.key.act, profile.peaks, false), 1e6);
+    const double uncal_roof = std::max(uncal_mem, uncal_comp);
+    if (raw.us == uncal_roof) {
+        const double body = std::max(cal_mem, cal_comp);
+        raw.us = std::isfinite(body) ? (body + launch_us) : std::numeric_limits<double>::infinity();
+    } else {
+        raw.us += launch_us;
+    }
+    return raw;
+}
+
+device::Profile default_arch_profile(device::ArchMask arch) noexcept {
+    using device::ArchMask;
+    device::Profile p{};
+    const auto bits = static_cast<std::uint32_t>(arch);
+    const auto only = [&](ArchMask allowed) noexcept {
+        return bits != 0U && (bits & ~static_cast<std::uint32_t>(allowed)) == 0U;
+    };
+    if (only(ArchMask::gfx1151)) {
+        // Measured Strix Halo (gfx1151) incumbent profile (data/devices/profiles.toml).
+        p.arch = "gfx1151";
+        p.memory_gbytes_ps = 243.0;
+        p.peaks = {.fp32 = 29.7, .fp16 = 59.4, .bf16 = 59.4, .fp8 = 0.0, .fp4 = 0.0, .int8 = 59.4, .int4 = 118.8};
+        p.units = hip::arch::kGfx1151.compute_units;
+        p.unit_kind = "CU";
+        p.unified = true;
+        p.measured = "memory_gbytes_ps,units";
+        p.unmeasured = false;
+    } else if (only(ArchMask::gfx1150 | ArchMask::gfx1151 | ArchMask::gfx1152 | ArchMask::gfx1153)) {
+        // Unmeasured RDNA 3.5 sibling planning baseline (derived from gfx1151 reference).
+        p.memory_gbytes_ps = 243.0;
+        p.peaks = {.fp32 = 29.7, .fp16 = 59.4, .bf16 = 59.4, .fp8 = 0.0, .fp4 = 0.0, .int8 = 59.4, .int4 = 118.8};
+        p.units = 40U;
+        p.unit_kind = "CU";
+        p.unified = true;
+        p.unmeasured = true;
+        p.note = "unmeasured RDNA 3.5 sibling planning baseline; only gfx1151 is measured";
+    } else if (only(ArchMask::gfx1200 | ArchMask::gfx1201)) {
+        // Unmeasured RDNA 4 public-spec planning baseline (RX 9070 XT / gfx1201 reference).
+        p.arch = arch == ArchMask::gfx1200 ? "gfx1200" : "gfx1201";
+        p.memory_gbytes_ps = 640.0;
+        p.peaks = {.fp32 = 48.7, .fp16 = 195.0, .bf16 = 195.0, .fp8 = 389.0, .fp4 = 0.0, .int8 = 389.0};
+        p.units = arch == ArchMask::gfx1200 ? hip::arch::kGfx1200.compute_units : hip::arch::kGfx1201.compute_units;
+        p.unit_kind = "CU";
+        p.unmeasured = true;
+        p.note = "unmeasured RDNA 4 public-spec planning baseline";
+    } else if (only(ArchMask::gfx942)) {
+        // Unmeasured CDNA 3 (gfx942 / MI300X) public-spec planning baseline; no native FP4 MFMA.
+        p.arch = "gfx942";
+        p.memory_gbytes_ps = 5300.0;
+        p.peaks = {.fp32 = 163.4, .fp16 = 1307.0, .bf16 = 1307.0, .fp8 = 2614.0, .fp4 = 0.0, .int8 = 2614.0};
+        p.units = hip::arch::kGfx942.compute_units;
+        p.unit_kind = "CU";
+        p.unmeasured = true;
+        p.note = "unmeasured CDNA3 (gfx942 / MI300X) public-spec planning baseline; no native FP4";
+    } else if (only(ArchMask::gfx950)) {
+        // Unmeasured CDNA 4 (gfx950 / MI350X) public-spec planning baseline (256 CUs, HBM3E, native FP4 MFMA).
+        p.arch = "gfx950";
+        p.memory_gbytes_ps = 8000.0;
+        p.peaks = {.fp32 = 144.2, .fp16 = 2309.0, .bf16 = 2309.0, .fp8 = 4614.0, .fp4 = 9228.0, .int8 = 4614.0};
+        p.units = hip::arch::kGfx950.compute_units;
+        p.unit_kind = "CU";
+        p.unmeasured = true;
+        p.note = "unmeasured CDNA4 (gfx950 / MI350X) public-spec planning baseline; requires target measurement";
+    } else if (only(ArchMask::sm89)) {
+        // Unmeasured Ada (sm_89 / RTX 4090) public-spec planning baseline.
+        p.arch = "sm_89";
+        p.memory_gbytes_ps = 1008.0;
+        p.peaks = {.fp32 = 82.6, .fp16 = 330.3, .bf16 = 165.2, .fp8 = 660.6, .fp4 = 0.0, .int8 = 660.6};
+        p.units = 128U;
+        p.unit_kind = "SM";
+        p.unmeasured = true;
+        p.note = "unmeasured Ada (sm_89 / RTX 4090) public-spec planning baseline";
+    } else if (only(ArchMask::sm120)) {
+        // Blackwell (sm_120 / RTX PRO 6000) planning baseline (data/devices/profiles.toml).
+        p.arch = "sm_120";
+        p.memory_gbytes_ps = 1792.0;
+        p.peaks = {.fp32 = 125.0, .fp16 = 500.0, .bf16 = 500.0, .fp8 = 1000.0, .fp4 = 2000.0, .int8 = 1000.0};
+        p.units = 188U;
+        p.unit_kind = "SM";
+        p.measured = "units";
+        p.unmeasured = false;
+    } else if (only(ArchMask::sm121)) {
+        // Unmeasured GB10 (sm_121 / DGX Spark) public-spec planning baseline.
+        p.arch = "sm_121";
+        p.memory_gbytes_ps = 273.0;
+        p.peaks = {.fp32 = 31.25, .fp16 = 125.0, .bf16 = 125.0, .fp8 = 250.0, .fp4 = 500.0, .int8 = 250.0};
+        p.units = 48U;
+        p.unit_kind = "SM";
+        p.unified = true;
+        p.unmeasured = true;
+        p.note = "unmeasured GB10 (sm_121) public-spec planning baseline";
+    } else {
+        // Conservative unqualified fallback for unknown, unprofiled (e.g. sm_100/sm_103/sm_130),
+        // or ambiguous multi-architecture masks: report zero rates so roofline costing stays
+        // unpriced (+inf) rather than assuming Blackwell-class hardware.
+        p.memory_gbytes_ps = 0.0;
+        p.peaks = {};
+        p.units = 0U;
+        p.unified = false;
+        p.unmeasured = true;
+        p.note = "unqualified or unknown architecture; supply an explicit device::Profile";
+    }
+    return p;
 }
 
 } // namespace strix::exec

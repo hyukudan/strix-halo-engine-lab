@@ -260,7 +260,9 @@ backend = "hip"
 arch = "gfx1151"
 os = "linux"
 function = "pair/multi-node"
-state = "packaged"
+# The default package build in packaging/package.sh omits TierStream (STRIX_TIERSTREAM_DIR)
+# and trellis (STRIX_DS41_TRELLIS_LIBRARY/INCLUDE_DIR), so the trellis dense pack is validated, not packaged.
+state = "validated"
 sources = ["apps/deepseek41_rank_main.cpp"]
 entrypoint = "strix-deepseek41-rank MODEL.gguf --rank R --transport usb4auto --prompt-ids IDS"
 receipt = "docs/performance.md#earlier-snapshot"
@@ -268,8 +270,7 @@ device = "Radeon 8060S (Strix Halo) x2, USB4"
 toolchain = "HIP/ROCm"
 model = "deepseek-v4.1-flash"
 profile = "Published pair default"
-component = "hip"
-note = "Receipt is scoped to checkpoint 1017 with Q2 experts and 6.5-bit/trellis dense weights."
+note = "Receipt is scoped to checkpoint 1017 with Q2 experts and 6.5-bit/trellis dense weights. Not marked packaged because the default package build omits TierStream and trellis archives."
 
 [[support]]
 family = "deepseek41"
@@ -610,6 +611,28 @@ sources = ["src/ernie/serve/session_service.cpp","src/ernie/serve/hip_session.hi
 entrypoint = "strix-serve --model ernie-5.5-flash-preview -- --rank R --model RANK_COPY_DIR"
 note = "The common shell runs HTTP on rank 0. Rank 1 follows. Host transforms require current final scores. Served device qualification is pending."
 
+[[support]]
+family = "nemochonk"
+format = "safetensors-mxfp4-bf16"
+backend = "cpu"
+arch = "x86_64"
+os = "linux"
+function = "inventory"
+state = "implemented"
+sources = ["tests/nemochonk_config_tests.cpp","src/nemochonk/reference.hpp","src/tokenizer/tekken.cpp"]
+note = "Host checkpoint inventory, Tekken tokenizer and operator references only, in the isolated STRIX_REFERENCE_TESTS_ONLY build."
+
+[[support]]
+family = "nemochonk"
+format = "safetensors-mxfp4-bf16"
+backend = "cuda"
+arch = "120"
+os = "windows"
+function = "decode"
+state = "implemented"
+sources = ["src/models/nemochonk/run.cu","include/strix/exec/gpu_rows.cuh","tests/nemochonk_gpu.cu"]
+note = "Experimental 92-slot row runner with NumPy oracle and greedy regression tests in the isolated reference build. No installed entry point, serving route or performance qualification."
+
 [[consumer]]
 component = "FP16 tall dense core"
 operation = "Pack activation tiles"
@@ -831,3 +854,36 @@ state = "implemented"
 sources = ["apps/hy4_ref_main.cpp", "src/hy4/ref/hy4_host_ref.cpp", "src/intel/core/reference_sycl.cpp", "src/intel/core/xmx_sycl.hpp"]
 entrypoint = "strix-hy4-ref PART1.gguf PART2.gguf --backend intel --ids-file PROMPT.ids --gen N"
 note = "PENDING-HARDWARE: compile-only hybrid reference with FP32 projections and MoE selection on device. The default is scalar reference. The explicit xmx_fp16_f32_v1 draft FAST policy narrows operands to FP16 and accumulates in FP32 when the queried tile and subgroup match. Native execution, exactness, quality and workload gain are pending."
+
+[[support]]
+family = "glm_loop"
+format = "unspecified"
+backend = "cpu"
+arch = "x86_64"
+os = "linux"
+function = "inventory"
+state = "implemented"
+sources = ["include/strix/glm/glm_loop_config.hpp", "src/glm/glm_loop_config.cpp", "tests/glm_loop_config_tests.cpp"]
+note = "Pre-quant descriptive specification for GLM-5.4 (glm_loop). Inspection-only until checkpoint and engine land."
+
+[[support]]
+family = "muse_glimmer"
+format = "safetensors-fractional-q4-nvfp4"
+backend = "cuda"
+arch = "120"
+os = "windows"
+function = "decode"
+state = "implemented"
+sources = ["src/models/muse_glimmer/serve.cpp", "src/models/muse_glimmer/plan.cpp", "src/models/muse_glimmer/checkpoint.cpp", "src/models/muse_glimmer/reference.cu"]
+note = "Dedicated reference executable for muse-glimmer-1.5-30b. Qualification receipts are pending."
+
+[[support]]
+family = "nemotron_cascade3"
+format = "unspecified"
+backend = "cpu"
+arch = "x86_64"
+os = "linux"
+function = "inventory"
+state = "implemented"
+sources = ["include/strix/nemotron_cascade3/config.hpp", "src/nemotron_cascade3/config.cpp", "src/nemotron_cascade3/family.cpp", "src/nemotron_cascade3/reference_cpu.cpp"]
+note = "CPU reference and config validation for nemotron-labs-cascade-3-30b-a3b. Native GPU execution and qualification are pending."

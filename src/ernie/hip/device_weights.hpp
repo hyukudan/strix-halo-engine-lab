@@ -77,13 +77,23 @@ inline hipError_t linear(const Matrix& m, const float* x, float* y, unsigned row
     }
 }
 
+inline bool default_decoded_tile() {
+    static const bool enabled = env_flag_default_off("STRIX_DECODED_TILE");
+    return enabled;
+}
+
+inline bool default_index_bf16() {
+    static const bool enabled = env_flag_default_off("STRIX_ERNIE_HIP_INDEX_BF16");
+    return enabled;
+}
+
 class Weights {
 public:
     using Fp8 = weight::BlockScaledE4M3<128, 128, float>;
 
     explicit Weights(const std::string& dir, CheckpointReadPolicy policy = {}, const std::string& expert_pack = {},
-                     bool decoded_tile = env_flag_default_off("STRIX_DECODED_TILE"), bool expert_grouping = true,
-                     bool prompt_e4m3_f16 = false, bool index_bf16 = env_flag_default_off("STRIX_ERNIE_HIP_INDEX_BF16"))
+                     bool decoded_tile = default_decoded_tile(), bool expert_grouping = true,
+                     bool prompt_e4m3_f16 = false, bool index_bf16 = default_index_bf16())
         : decoded_tile_(decoded_tile), expert_grouping_(expert_grouping), prompt_e4m3_f16_(prompt_e4m3_f16),
           index_bf16_(index_bf16) {
         Inventory inventory;

@@ -1,14 +1,18 @@
 #pragma once
 
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/lane_state_file.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/slot_rows.hpp"
 
 #include <algorithm>
 #include <concepts>
 #include <cstddef>
+#include <cstring>
+#include <functional>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -70,12 +74,51 @@ class PackedSlotCohort final : public CohortBackend {
     static constexpr bool kLogits = requires(Engine& engine, std::span<float> output) {
         engine.read_slot_logits(std::uint32_t{}, output);
     };
-    // The state hook is for a target-only engine. Device drafts need their
-    // own captured state and cannot use a target-only snapshot.
-    static constexpr bool kLaneState = !kDrafts && requires(Engine& engine, const session::RankState& state) {
+    // Engine lane state capture/restore is target-only unless Drafts also
+    // implements draft state capture/restore (kDraftsLaneState). When Drafts has
+    // no draft state hooks, lane state stays gated at runtime on !drafts_.on().
+    static constexpr bool kEngineLaneState = requires(Engine& engine, const session::RankState& state) {
         { engine.capture_slot(std::uint32_t{}, std::uint32_t{}) } -> std::same_as<session::RankState>;
         { engine.restore_slot(std::uint32_t{}, state, std::uint32_t{}) } -> std::same_as<bool>;
     };
+    static constexpr bool kDraftsLaneState = kDrafts && requires(Drafts& d) {
+        { d.supports_lane_state() } -> std::convertible_to<bool>;
+        { d.capture_lane_state(std::uint32_t{}, std::uint32_t{}) } -> std::same_as<typename Drafts::DraftSnapshot>;
+        { d.can_restore_lane_state(std::declval<const typename Drafts::DraftSnapshot&>(), std::uint32_t{}) } -> std::convertible_to<bool>;
+        { d.restore_lane_state(std::uint32_t{}, std::declval<const typename Drafts::DraftSnapshot&>(), std::uint32_t{}) } -> std::convertible_to<bool>;
+    };
+    static constexpr bool kEngineLaneFiles = kEngineLaneState && requires(const Engine& engine, const session::RankState& state,
+                                                                          std::span<const std::uint8_t> raw) {
+        { engine.slot_state_layout() } -> std::convertible_to<std::string>;
+        { engine.encode_slot_state(state) } -> std::same_as<std::vector<std::uint8_t>>;
+        { engine.decode_slot_state(raw) } -> std::same_as<session::RankState>;
+    };
+    template <class D, bool Enabled>
+    struct LanePayloadHelper {
+        struct Type { session::RankState engine; };
+    };
+    template <class D>
+    struct LanePayloadHelper<D, true> {
+        struct Type {
+            session::RankState engine;
+            typename D::DraftSnapshot draft;
+        };
+    };
+    using PackedLaneState = typename LanePayloadHelper<Drafts, kDraftsLaneState>::Type;
+
+    [[nodiscard]] bool lane_state_active() const {
+        if constexpr (!kEngineLaneState) return false;
+        else if constexpr (kDraftsLaneState) return drafts_.supports_lane_state();
+        else if constexpr (kDrafts) return !drafts_.on();
+        else return true;
+    }
+    [[nodiscard]] std::string lane_file_layout() const {
+        if constexpr (kEngineLaneFiles) {
+            if constexpr (kDraftsLaneState) return engine_.slot_state_layout() + "|drafts=v1";
+            else return engine_.slot_state_layout();
+        }
+        return {};
+    }
 
 public:
     template <class... DraftArgs>
@@ -126,8 +169,8 @@ public:
     [[nodiscard]] bool prefill_emits_first() const override { return emits_first_; }
     [[nodiscard]] bool supports_final_logits() const override { return kLogits; }
     [[nodiscard]] PromptLeafPlan prompt_leaf_plan() const override {
-        if constexpr (kLogits && kLaneState)
-            if (emits_first_) return {1U, static_cast<std::uint32_t>(logits_.size())};
+        if constexpr (kLogits && kEngineLaneState)
+            if (emits_first_ && lane_state_active()) return {1U, static_cast<std::uint32_t>(logits_.size())};
         return {};
     }
     [[nodiscard]] bool reads_window_rows() const override { return kLogits; }
@@ -186,6 +229,18 @@ public:
                 .local_rows = rows, .window_rows = window, .reason = group_reason_, .burst_rows = group_rows_,
                 .max_rows_per_pass = rows, .max_members_per_pass = prompt_members_};
     }
+
+    [[nodiscard]] bool supports_embed_rows() const override { return static_cast<bool>(embed_binder_); }
+    void bind_lane_embeds(std::uint32_t lane, std::shared_ptr<const session::EmbedTable> table) override {
+        if (!embed_binder_) {
+            CohortBackend::bind_lane_embeds(lane, std::move(table));
+            return;
+        }
+        if (lane_embeds_.empty()) lane_embeds_.resize(slots_);
+        lane_embeds_.at(lane) = std::move(table);
+    }
+    using EmbedBinder = std::function<void(std::uint32_t slot, const std::shared_ptr<const session::EmbedTable>&)>;
+    void set_embed_binder(EmbedBinder binder) { embed_binder_ = std::move(binder); }
 
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         const CohortPrompt prompt{lane, tokens, first};
@@ -248,8 +303,13 @@ private:
         if (decode_rows != tokens.size() || tokens.size() != top.size() || groups_.empty())
             throw std::invalid_argument("packed cohort tokens do not match the groups");
         ids_.insert(ids_.end(), tokens.begin(), tokens.end());
-        for (const auto& prompt : prompts)
+        for (const auto& prompt : prompts) {
             if (prompt.first) engine_.reset_slot(prompt.lane);
+            if (embed_binder_ && prompt.first) {
+                const auto& table = prompt.lane < lane_embeds_.size() ? lane_embeds_[prompt.lane] : empty_embed_;
+                embed_binder_(prompt.lane, table);
+            }
+        }
         if constexpr (requires { engine_.set_serial_score_demand(true); }) {
             // Serial decode has one group. The replica protocol carries reads_scores on both ranks.
             if (groups.size() == 1U && prompts.empty()) engine_.set_serial_score_demand(groups.front().reads_scores);
@@ -343,30 +403,171 @@ public:
         if constexpr (kDrafts) return drafts_.lane_chain_arms(lane, anchor);
         else return CohortBackend::lane_chain_arms(lane, anchor, position);
     }
-    [[nodiscard]] bool lane_state_supported() const override { return kLaneState; }
-    [[nodiscard]] bool decode_rows_reusable() const override { return kLaneState; }
+    [[nodiscard]] bool lane_state_supported() const override { return lane_state_active(); }
+    [[nodiscard]] bool decode_rows_reusable() const override { return lane_state_active(); }
     session::RankState capture_lane(std::uint32_t lane, std::uint64_t rows, LaneStatePurpose purpose) override {
-        if constexpr (kLaneState) {
-            if (rows == 0U || rows > context_) throw std::invalid_argument("invalid packed cohort capture frontier");
-            return engine_.capture_slot(lane, static_cast<std::uint32_t>(rows));
-        } else {
-            return CohortBackend::capture_lane(lane, rows, purpose);
+        if constexpr (kEngineLaneState) {
+            if (lane_state_active()) {
+                if (rows == 0U || rows > context_) throw std::invalid_argument("invalid packed cohort capture frontier");
+                const auto r = static_cast<std::uint32_t>(rows);
+                if constexpr (kDraftsLaneState) {
+                    // Flush per-lane draft KV before engine capture copies the slot's caches.
+                    auto draft = drafts_.capture_lane_state(lane, r);
+                    auto eng = engine_.capture_slot(lane, r);
+                    const std::uint64_t extra = draft.active
+                        ? sizeof(std::uint32_t) + draft.tail.size() * sizeof(float) : 0U;
+                    auto payload = std::make_shared<PackedLaneState>(PackedLaneState{std::move(eng), std::move(draft)});
+                    const auto bytes = payload->engine.bytes + extra;
+                    return {std::move(payload), bytes};
+                } else {
+                    return engine_.capture_slot(lane, r);
+                }
+            }
         }
+        return CohortBackend::capture_lane(lane, rows, purpose);
     }
     bool restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows) override {
-        if constexpr (kLaneState) {
-            return rows != 0U && rows <= context_ && engine_.restore_slot(lane, state, static_cast<std::uint32_t>(rows));
-        } else {
-            return CohortBackend::restore_lane(lane, state, rows);
+        if constexpr (kEngineLaneState) {
+            if (lane_state_active()) {
+                if (rows == 0U || rows > context_) return false;
+                const auto r = static_cast<std::uint32_t>(rows);
+                if constexpr (kDraftsLaneState) {
+                    const auto* payload = static_cast<const PackedLaneState*>(state.owner.get());
+                    if (!payload || !drafts_.can_restore_lane_state(payload->draft, r)) return false;
+                    if (!engine_.restore_slot(lane, payload->engine, r)) return false;
+                    if (!drafts_.restore_lane_state(lane, payload->draft, r)) {
+                        engine_.reset_slot(lane);
+                        engine_.release_slot(lane);
+                        return false;
+                    }
+                    return true;
+                } else {
+                    return engine_.restore_slot(lane, state, r);
+                }
+            }
         }
+        return CohortBackend::restore_lane(lane, state, rows);
+    }
+    [[nodiscard]] bool lane_state_files() const override {
+        if constexpr (kEngineLaneFiles) return lane_state_active();
+        return false;
+    }
+    [[nodiscard]] bool lane_state_files_async_safe() const override {
+        return lane_state_files();
+    }
+    void save_lane_state(const session::RankState& state, const std::string& file) override {
+        if constexpr (kEngineLaneFiles) {
+            if (lane_state_active()) {
+                (void)save_lane_state_digested(state, file);
+                return;
+            }
+        }
+        CohortBackend::save_lane_state(state, file);
+    }
+    [[nodiscard]] std::optional<std::vector<LaneStateFileDigest>> save_lane_state_digested(
+        const session::RankState& state, const std::string& file) override {
+        if constexpr (kEngineLaneFiles) {
+            if (lane_state_active()) {
+                lane_state_file::FileDigest d{};
+                if constexpr (kDraftsLaneState) {
+                    const auto* payload = static_cast<const PackedLaneState*>(state.owner.get());
+                    if (!payload) throw std::invalid_argument("packed cohort: empty lane state");
+                    const auto eng = engine_.encode_slot_state(payload->engine);
+                    const std::uint64_t eng_bytes = eng.size();
+                    const std::uint32_t active = payload->draft.active ? 1U : 0U;
+                    const std::uint32_t mtp_pos = payload->draft.mtp_pos;
+                    const std::uint32_t tail_floats = static_cast<std::uint32_t>(payload->draft.tail.size());
+                    const std::size_t header = sizeof(eng_bytes) + 3U * sizeof(std::uint32_t);
+                    std::vector<std::uint8_t> out(header + eng.size() + std::size_t{tail_floats} * sizeof(float));
+                    std::size_t at = 0;
+                    const auto put = [&](const void* src, std::size_t n) {
+                        if (n != 0U) std::memcpy(out.data() + at, src, n);
+                        at += n;
+                    };
+                    put(&eng_bytes, sizeof(eng_bytes));
+                    put(&active, sizeof(active));
+                    put(&mtp_pos, sizeof(mtp_pos));
+                    put(&tail_floats, sizeof(tail_floats));
+                    put(eng.data(), eng.size());
+                    if (tail_floats != 0U) put(payload->draft.tail.data(), std::size_t{tail_floats} * sizeof(float));
+                    d = lane_state_file::write_digested(file, lane_file_layout(), out);
+                } else {
+                    d = lane_state_file::write_digested(file, lane_file_layout(), engine_.encode_slot_state(state));
+                }
+                return std::vector<LaneStateFileDigest>{{file, d.bytes, d.fnv}};
+            }
+        }
+        return CohortBackend::save_lane_state_digested(state, file);
+    }
+    session::RankState load_lane_state(const std::string& file) override {
+        if constexpr (kEngineLaneFiles) {
+            if (lane_state_active()) {
+                const auto raw = lane_state_file::read(file, lane_file_layout());
+                return decode_packed_lane_raw(raw);
+            }
+        }
+        return CohortBackend::load_lane_state(file);
+    }
+    [[nodiscard]] bool load_lane_state_verified(
+        const std::string& file, std::span<const LaneStateFileDigest> expected,
+        session::RankState& out) override {
+        if constexpr (kEngineLaneFiles) {
+            if (lane_state_active() && expected.size() == 1U && expected.front().path == file) {
+                const auto raw = lane_state_file::read_verified(
+                    file, lane_file_layout(), expected.front().bytes, expected.front().fnv);
+                out = decode_packed_lane_raw(raw);
+                return true;
+            }
+        }
+        return CohortBackend::load_lane_state_verified(file, expected, out);
     }
 
     void release(std::uint32_t lane) override {
         starts_.at(lane) = kAbsent;
+        if (lane < lane_embeds_.size()) lane_embeds_[lane].reset();
+        if constexpr (requires { drafts_.release(lane); }) drafts_.release(lane);
         engine_.release_slot(lane);
     }
 
 private:
+    session::RankState decode_packed_lane_raw(const std::vector<std::uint8_t>& raw) {
+        if constexpr (kEngineLaneFiles) {
+            if constexpr (kDraftsLaneState) {
+                const std::size_t header = sizeof(std::uint64_t) + 3U * sizeof(std::uint32_t);
+                if (raw.size() < header) throw std::runtime_error("packed cohort: truncated lane state file");
+                std::size_t at = 0;
+                const auto take = [&](void* dst, std::size_t n) {
+                    std::memcpy(dst, raw.data() + at, n);
+                    at += n;
+                };
+                std::uint64_t eng_bytes = 0;
+                std::uint32_t active = 0, mtp_pos = 0, tail_floats = 0;
+                take(&eng_bytes, sizeof(eng_bytes));
+                take(&active, sizeof(active));
+                take(&mtp_pos, sizeof(mtp_pos));
+                take(&tail_floats, sizeof(tail_floats));
+                const std::uint64_t tail_bytes = std::uint64_t{tail_floats} * sizeof(float);
+                if (active > 1U || eng_bytes > raw.size() - header || tail_bytes != raw.size() - header - eng_bytes)
+                    throw std::runtime_error("packed cohort: corrupt lane state file");
+                auto eng = engine_.decode_slot_state(
+                    std::span<const std::uint8_t>(raw.data() + at, static_cast<std::size_t>(eng_bytes)));
+                at += static_cast<std::size_t>(eng_bytes);
+                typename Drafts::DraftSnapshot draft;
+                draft.active = active != 0U;
+                draft.mtp_pos = mtp_pos;
+                draft.tail.resize(tail_floats);
+                if (tail_floats != 0U) std::memcpy(draft.tail.data(), raw.data() + at, static_cast<std::size_t>(tail_bytes));
+                const std::uint64_t extra = draft.active ? sizeof(std::uint32_t) + tail_bytes : 0U;
+                auto payload = std::make_shared<PackedLaneState>(PackedLaneState{std::move(eng), std::move(draft)});
+                const auto bytes = payload->engine.bytes + extra;
+                return {std::move(payload), bytes};
+            } else {
+                return engine_.decode_slot_state(raw);
+            }
+        }
+        throw std::logic_error("packed cohort: lane state files unavailable");
+    }
+
     static constexpr auto kAbsent = std::numeric_limits<std::uint32_t>::max();
     Engine& engine_;
     std::uint32_t slots_, row_limit_, context_;
@@ -384,6 +585,9 @@ private:
     std::vector<std::uint32_t> discard_counts_;
     Drafts drafts_;
     std::vector<typename Drafts::Staged> staged_;
+    EmbedBinder embed_binder_;
+    std::vector<std::shared_ptr<const session::EmbedTable>> lane_embeds_;
+    std::shared_ptr<const session::EmbedTable> empty_embed_;
 
     void append(std::uint32_t lane, std::uint32_t rows, std::uint32_t limit) {
         if (lane >= slots_ || starts_[lane] != kAbsent || rows == 0 || rows > limit - packed_rows_)

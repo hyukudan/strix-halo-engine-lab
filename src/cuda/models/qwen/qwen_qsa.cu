@@ -9,6 +9,7 @@
 #include "../../core/select_relu_screen.cuh"
 #include "qsa_fused_order.hpp"
 #include "strix/env_flags.hpp"
+#include "qwen_turbo_mode.hpp"
 #include "strix/cuda/core/decode_rows.hpp"
 #include "strix/lever.hpp"
 #include "strix/cuda/qwen_qsa.hpp"
@@ -17,10 +18,13 @@
 #include "strix/cuda/vram_guard.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace strix::cuda::qwen_qsa {
 namespace {
@@ -193,9 +197,211 @@ void free_workspace(Workspace& w) {
     w = Workspace{};
 }
 
+namespace idx_tc {
+// BF16 Tensor Core GEMM for QSA indexer projection: hidden [rows, kHidden] x [index_q_proj (512) | index_k_proj (128)]^T -> FP32.
+// Tile: BM=64, BN=64, BK=32, 4 warps (2x2 warp layout, each warp owns 32x32 = 2x4 m16n8 tiles).
+constexpr unsigned BM = 64U, BN = 64U, BK = 32U, kSmemPitch = BK + 8U;
+constexpr unsigned kStageBytes = (BM + BN) * kSmemPitch * sizeof(std::uint16_t);
+
+__device__ __forceinline__ void cp16(void* dst, const void* src) {
+    const auto s = static_cast<std::uint32_t>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(s), "l"(src) : "memory");
+}
+__device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const void* p) {
+    const auto s = static_cast<std::uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+__device__ __forceinline__ void ldsm_x2(unsigned (&r)[2], const void* p) {
+    const auto s = static_cast<std::uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(r[0]), "=r"(r[1]) : "r"(s));
+}
+__device__ __forceinline__ void mma_bf16(float (&d)[4], const unsigned (&a)[4], const unsigned (&b)[2]) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+#include "../../core/attn_indexer_tc_body.inc"
+
+bool enabled() {
+    static int env = -2;
+    return qwen_turbo_mode::flag_or_turbo("STRIX_QRTX_QSA_IDX_TC", env);
+}
+}  // namespace idx_tc
+
+namespace fast_prep {
+#include "../../core/attn_norm_rope_fast_body.inc"
+}  // namespace fast_prep
+
+// Wide BF16 TC FlashAttention kernel for QSA (GQA8, D=256):
+// Paired rows (2 rows x 8 heads = FULL M16 tile, 0% wasted MMA!), Rows=4 (or 8 -> 4 pairs / 8 warps = 256 threads),
+// Chunk=32 keys (2x fewer barriers and softmax rescaling than Chunk=16!), zero register spilling.
+// Also handles dense prefix (pos + 1 <= kMaxSelected) directly WITHOUT building union tables!
+namespace qsa_fa {
+constexpr unsigned kD = kHeadDim;
+constexpr unsigned kPitch = kD + 8U;  // 264 bf16 (528 B, ldmatrix bank-conflict-free)
+constexpr unsigned kChunk = 32U;
+constexpr unsigned kSlot = kChunk * kPitch;  // 8,448 bf16 = 16,896 B
+constexpr unsigned kSmemBytes = 4U * kSlot * sizeof(std::uint16_t);  // 67,584 B (double-buffered K + V)
+constexpr float kScaleLog2 = 0.0625F * 1.44269504088896341F;
+
+constexpr bool kSupported = (kG == 8U && kD == 256U);
+
+__device__ __forceinline__ float ex2_fast(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+__device__ __forceinline__ unsigned pack_bf16(float lo, float hi) {
+    unsigned r;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+}
+__device__ __forceinline__ void cp16(void* dst, const void* src) {
+    const auto d = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(d), "l"(src));
+}
+__device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const void* p) {
+    const auto s = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+__device__ __forceinline__ void ldsm_x4_trans(unsigned (&r)[4], const void* p) {
+    const auto s = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+__device__ __forceinline__ void mma_bf16(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+#include "../../core/attn_fa_dense_c32_body.inc"
+
+// O(N) bitmask-based 8-row union builder (replaces O(N log N) binary-search owned()/rank_and_mask()!).
+// Exploits QSA selection structure: complete 4-token blocks (b = tok >> 2) + trailing tokens in [tail_g0*4, last_pos].
+constexpr unsigned kRows8 = 8U;
+constexpr unsigned kUnionCap8 = kRows8 * kMaxSelected;  // 16,408
+constexpr unsigned kMaxUnionBlocks = 16384U;  // supports up to 65,536 context tokens in 16 KiB smem!
+
+#include "../../core/attn_union_bitset_body.inc"
+
+#include "../../core/attn_block_scores_tc_body.inc"
+
+bool blksc_tc_enabled() {
+    static int env = -2;
+    return qwen_turbo_mode::flag_or_turbo("STRIX_QRTX_QSA_BLKSC_TC", env);
+}
+
+#include "../../core/attn_fa_sparse_c32_body.inc"
+
+void launch_dense(const float* q_gate, std::uint32_t rows, std::uint64_t p0, const std::uint16_t* kv, float* out, cudaStream_t stream) {
+    if constexpr (kSupported) {
+        static std::uint64_t attr_mask = 0;
+        int dev = 0;
+        cudaGetDevice(&dev);
+        const std::uint64_t bit = (dev >= 0 && dev < 64) ? (std::uint64_t{1} << dev) : 0ULL;
+        if (!bit || (attr_mask & bit) == 0ULL) {
+            check(cudaFuncSetAttribute(fa_dense_c32_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmemBytes)), "qsa_fa smem");
+            attr_mask |= bit;
+        }
+        fa_dense_c32_kernel<<<dim3(kKvHeads, (rows + 7U) / 8U), 256, kSmemBytes, stream>>>(q_gate, rows, p0, kv, out);
+        check(cudaGetLastError(), "qsa_fa dense c32");
+    } else {
+        (void)q_gate; (void)rows; (void)p0; (void)kv; (void)out; (void)stream;
+    }
+}
+
+void launch_sparse(const float* q_gate, std::uint32_t rows, std::uint64_t p0, const std::uint32_t* selected,
+                   const std::uint16_t* kv, void* scratch, std::size_t scratch_bytes, float* out, cudaStream_t stream) {
+    if constexpr (!kSupported) {
+        (void)q_gate; (void)rows; (void)p0; (void)selected; (void)kv; (void)scratch; (void)scratch_bytes; (void)out; (void)stream;
+        return;
+    } else {
+    const unsigned num_blocks = static_cast<unsigned>((p0 + rows + kRatio - 1ULL) / kRatio);
+    if (num_blocks > kMaxUnionBlocks) {
+        // Fallback for >64K contexts
+        QsaRowgroup p{q_gate, p0, selected, kv, out, rows};
+        rg::enqueue_rowgroup(p, kKvHeads, scratch, scratch_bytes, stream);
+        return;
+    }
+    const unsigned tiles = (rows + kRows8 - 1U) / kRows8;
+    const std::size_t entries = std::size_t{tiles} * kUnionCap8;
+    const std::size_t off_mask = entries * sizeof(std::uint32_t);
+    const std::size_t off_cnt = (entries * 5U + 3U) & ~std::size_t{3};
+    if (scratch_bytes < off_cnt + std::size_t{tiles} * sizeof(std::uint32_t))
+        throw std::invalid_argument("qsa_fa sparse workspace too small");
+    auto* tok = static_cast<std::uint32_t*>(scratch);
+    auto* mask = static_cast<std::uint8_t*>(scratch) + off_mask;
+    auto* cnt = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(scratch) + off_cnt);
+    static std::uint64_t attr_mask = 0;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const std::uint64_t bit = (dev >= 0 && dev < 64) ? (std::uint64_t{1} << dev) : 0ULL;
+    if (!bit || (attr_mask & bit) == 0ULL) {
+        check(cudaFuncSetAttribute(fa_sparse_c32_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmemBytes)), "qsa_fa sparse smem");
+        attr_mask |= bit;
+    }
+    const std::size_t bm_bytes = (std::size_t{num_blocks} + 3U) & ~std::size_t{3};
+    static const bool qprof = envcfg::flag("STRIX_QRTX_QSA_PROF", false);
+    cudaEvent_t ev0{}, ev1{}, ev2{};
+    if (qprof && rows >= 256U) {
+        cudaEventCreate(&ev0); cudaEventCreate(&ev1); cudaEventCreate(&ev2);
+        cudaEventRecord(ev0, stream);
+    }
+    union_r8_bitset_kernel<<<tiles, 256, bm_bytes, stream>>>(rows, p0, num_blocks, selected, tok, mask, cnt);
+    check(cudaGetLastError(), "qsa_fa union8 bitset");
+    if (qprof && rows >= 256U) cudaEventRecord(ev1, stream);
+    fa_sparse_c32_kernel<<<dim3(kKvHeads, tiles), 256, kSmemBytes, stream>>>(q_gate, rows, tok, mask, cnt, kv, out);
+    check(cudaGetLastError(), "qsa_fa sparse c32");
+    if (qprof && rows >= 256U) {
+        cudaEventRecord(ev2, stream);
+        cudaEventSynchronize(ev2);
+        static double tu = 0, ts = 0; static unsigned calls = 0;
+        float mu = 0, ms = 0;
+        cudaEventElapsedTime(&mu, ev0, ev1);
+        cudaEventElapsedTime(&ms, ev1, ev2);
+        cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2);
+        tu += mu; ts += ms;
+        if (++calls % 10 == 0) {
+            std::vector<std::uint32_t> hcnt(tiles);
+            cudaMemcpy(hcnt.data(), cnt, tiles * sizeof(std::uint32_t), cudaMemcpyDeviceToHost);
+            double sum = 0; unsigned mx = 0;
+            for (auto x : hcnt) { sum += x; if (x > mx) mx = x; }
+            std::fprintf(stderr, "qsa_fa sparse r8 (10L rows=%u tiles=%u): union=%.2f fa=%.2f ms (mean_cnt=%.0f max_cnt=%u)\n",
+                         rows, tiles, tu, ts, sum / tiles, mx);
+            tu = ts = 0;
+        }
+    }
+    }
+}
+
+bool enabled() {
+    if constexpr (!kSupported) return false;
+    static int env = -2;
+    return qwen_turbo_mode::flag_or_turbo("STRIX_QRTX_QSA_FA_DENSE", env);
+}
+}  // namespace qsa_fa
+
 void indexer_projection(const std::uint16_t* hidden, std::uint32_t rows, const LayerWeights& w, float* index_query,
     float* index_key, cudaStream_t stream) {
     if (!rows) return;
+    if (rows >= 32U && idx_tc::enabled() && (kIndexQWidth % idx_tc::BN == 0U) && (kIndexDim % idx_tc::BN == 0U) && (kHidden % idx_tc::BK == 0U)) {
+        static bool attr_done = false;
+        if (!attr_done) {
+            check(cudaFuncSetAttribute(idx_tc::indexer_bf16_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       static_cast<int>(2U * idx_tc::kStageBytes)), "idx_tc smem");
+            attr_done = true;
+        }
+        const dim3 grid((rows + idx_tc::BM - 1U) / idx_tc::BM, kIdxOutputs / idx_tc::BN);
+        idx_tc::indexer_bf16_tc_kernel<<<grid, 128, 2U * idx_tc::kStageBytes, stream>>>(
+            hidden, rows, w.index_q_proj, w.index_k_proj, index_query, index_key);
+        check(cudaGetLastError(), "indexer bf16 tc launch");
+        return;
+    }
     static const bool attr = [] {
         check(cudaFuncSetAttribute(indexer_kernel<kIdxSlice>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kIdxSmem)), "indexer smem attr");
         check(cudaFuncSetAttribute(indexer_kernel<kIdxWide>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kIdxSmem)), "indexer smem attr");
@@ -214,6 +420,20 @@ void norm_rope(float* values, std::uint32_t rows, std::uint64_t row_stride, std:
     const amdmath::Tables& tables, cudaStream_t stream) {
     if (!rows) return;
     if (head_dim != 128U && head_dim != 256U) throw std::invalid_argument("qwen_qsa norm_rope: head_dim 128 or 256");
+    if (rows >= 64U && qsa_fa::enabled()) {
+        if (head_dim == 128U) {
+            fast_prep::norm_rope_fast_kernel<128U><<<dim3(heads, rows), 128U, 0, stream>>>(
+                values, row_stride, head_stride, norm, first_position, cs);
+            check(cudaGetLastError(), "norm_rope fast 128");
+            return;
+        }
+        if (head_dim == 256U) {
+            fast_prep::norm_rope_fast_kernel<256U><<<dim3(heads, rows), 256U, 0, stream>>>(
+                values, row_stride, head_stride, norm, first_position, cs);
+            check(cudaGetLastError(), "norm_rope fast 256");
+            return;
+        }
+    }
     norm_rope_kernel<<<dim3(heads, rows), head_dim, 2U * head_dim * sizeof(float), stream>>>(values, row_stride, head_dim,
         head_stride, norm, first_position, cs, tables);
     check(cudaGetLastError(), "norm_rope launch");
@@ -250,6 +470,14 @@ void block_scores_form(ScoreForm form, const float* index_query, std::uint32_t r
         throw std::invalid_argument("qwen_qsa block_scores: visible length exceeds uint64_t");
     const auto groups = (first_position + rows) / kRatio;
     if (groups <= kTopK) return;
+    if (rows >= 64U && qsa_fa::blksc_tc_enabled() && tree_aligned(index_query) && tree_aligned(pooled_keys)) {
+        const auto groups_u = static_cast<std::uint32_t>(groups);
+        qsa_fa::block_scores_bf16_tc_kernel<<<dim3((groups_u + qsa_fa::kBlkN - 1U) / qsa_fa::kBlkN,
+                                                   (rows + qsa_fa::kBlkM - 1U) / qsa_fa::kBlkM), 128U, 0, stream>>>(
+            index_query, rows, first_position, pooled_keys, groups_u, scores, max_blocks);
+        check(cudaGetLastError(), "qsa_fa block_scores bf16 tc");
+        return;
+    }
     const selection::ScoreSegmentInput segment{rows, first_position, pooled_keys};
     ScoreMap map;
     const selection::SegmentScoreShape shape{rows, rows, max_blocks};
@@ -420,14 +648,23 @@ void layer_core_prepared(const RowBuffers& b, std::uint32_t rows, std::uint64_t 
         throw std::invalid_argument("qwen_qsa layer_core: workspace too small for the positions");
     if (state.kv_fp16 && mma_attention)
         throw std::invalid_argument("QSA FP16 K/V requires the FP32 attention body");
+    static const bool qprof = envcfg::flag("STRIX_QRTX_QSA_PROF", false);
+    static double t_idx = 0, t_nr = 0, t_st = 0, t_bp = 0, t_bs = 0, t_sel = 0, t_dn = 0, t_sp = 0;
+    static unsigned qc = 0;
+    cudaEvent_t ev[5];
+    const bool dop = qprof && rows >= 256U;
+    if (dop) { for (int i = 0; i < 5; ++i) cudaEventCreate(&ev[i]); cudaEventRecord(ev[0], stream); }
     indexer_projection(b.hidden, rows, w, b.index_query, b.index_key, stream);
+    if (dop) cudaEventRecord(ev[1], stream);
     // H:4588-4599: index_q, q, k norms (each row only touches its own values; launch order irrelevant).
     norm_rope(b.index_query, rows, kIndexQWidth, kIndexHeads, kIndexDim, kIndexDim, w.index_q_norm, first_position, cs, tables, stream);
     norm_rope(b.q_gate, rows, kQGateWidth, kHeads, kHeadDim, kHeadDim * 2U, w.q_norm, first_position, cs, tables, stream);
     norm_rope(b.k, rows, kKvWidth, kKvHeads, kHeadDim, kHeadDim, w.k_norm, first_position, cs, tables, stream);
+    if (dop) cudaEventRecord(ev[2], stream);
     // Every row's state before any row attends: rows read only positions <= their own, so storing the whole range first
     // equals the HIP group-by-group order (H:5148-5159).
     store_rows(b.index_key, b.k, b.v, rows, first_position, state, stream);
+    if (dop) cudaEventRecord(ev[3], stream);
     const auto last_complete = static_cast<std::uint32_t>((first_position + rows) / kRatio);
     float* pooled = state.pooled ? state.pooled : ws.pooled_keys;
     if (last_complete > kTopK) {
@@ -437,10 +674,18 @@ void layer_core_prepared(const RowBuffers& b, std::uint32_t rows, std::uint64_t 
         if (last_complete > first) block_pool(state.raw_index, first, last_complete - first, w.index_k_norm, cs, tables, pooled, stream);
         if (state.pooled) *state.pooled_valid = last_complete;
     }
+    if (dop) {
+        cudaEventRecord(ev[4], stream);
+        cudaEventSynchronize(ev[4]);
+        float m[4];
+        for (int i = 0; i < 4; ++i) cudaEventElapsedTime(&m[i], ev[i], ev[i + 1]);
+        t_idx += m[0]; t_nr += m[1]; t_st += m[2]; t_bp += m[3];
+    }
     for (std::uint32_t c = 0; c < rows; c += ws.chunk_rows) {
         const auto n = std::min(ws.chunk_rows, rows - c);
         const auto p0 = first_position + c;
         const auto* query = b.index_query + static_cast<std::uint64_t>(c) * kIndexQWidth;
+        if (dop) cudaEventRecord(ev[0], stream);
         static const bool screen = envcfg::flag("STRIX_QRTX_QSA_SCORE_SCREEN", false, EnvFlagMatch::exact);
         constexpr unsigned screen_min_groups = 16384U;
         constexpr unsigned screen_min_rows = 32U;
@@ -448,12 +693,48 @@ void layer_core_prepared(const RowBuffers& b, std::uint32_t rows, std::uint64_t 
         if (!(screen && n >= screen_min_rows && (p0 + n) / kRatio >= screen_min_groups &&
             block_scores_screened(query, n, p0, pooled, ws.block_scores, ws.max_blocks, ws.scores, score_scratch_bytes, stream)))
             block_scores(query, n, p0, pooled, ws.block_scores, ws.max_blocks, stream);
+        if (dop) cudaEventRecord(ev[1], stream);
         select_rows(ws.block_scores, ws.max_blocks, n, p0, ws.selected, stream);
+        if (dop) cudaEventRecord(ev[2], stream);
         const auto* q_gate = b.q_gate + static_cast<std::uint64_t>(c) * kQGateWidth;
         auto* out = b.attention_output + static_cast<std::uint64_t>(c) * kAttnWidth;
-        if (mma_attention) enqueue_attention_mma(q_gate, n, p0, ws.selected, state.kv, ws.scores, out, stream);
-        else if (state.kv_fp16) attention_storage<true>(q_gate, n, p0, ws.selected, state.kv, ws.scores, out, tables, stream);
-        else attention_storage<false>(q_gate, n, p0, ws.selected, state.kv, ws.scores, out, tables, stream);
+        if (mma_attention) {
+            if (qsa_fa::enabled() && n >= 64U && !state.kv_fp16) {
+                constexpr std::uint64_t kDenseLimit = std::uint64_t{kTopK} * kRatio;
+                const auto dense_n = p0 < kDenseLimit ? static_cast<std::uint32_t>(std::min<std::uint64_t>(n, kDenseLimit - p0)) : 0U;
+                if (dense_n > 0U) qsa_fa::launch_dense(q_gate, dense_n, p0, state.kv, out, stream);
+                if (dop) cudaEventRecord(ev[3], stream);
+                if (dense_n < n) {
+                    const std::size_t score_bytes = std::size_t{ws.chunk_rows} * kHeads * kMaxSelected * sizeof(float);
+                    qsa_fa::launch_sparse(q_gate + static_cast<std::uint64_t>(dense_n) * kQGateWidth, n - dense_n,
+                                          p0 + dense_n, ws.selected + static_cast<std::uint64_t>(dense_n) * kMaxSelected,
+                                          state.kv, ws.scores, score_bytes,
+                                          out + static_cast<std::uint64_t>(dense_n) * kAttnWidth, stream);
+                }
+            } else {
+                if (dop) cudaEventRecord(ev[3], stream);
+                enqueue_attention_mma(q_gate, n, p0, ws.selected, state.kv, ws.scores, out, stream);
+            }
+        } else {
+            if (dop) cudaEventRecord(ev[3], stream);
+            if (state.kv_fp16) attention_storage<true>(q_gate, n, p0, ws.selected, state.kv, ws.scores, out, tables, stream);
+            else attention_storage<false>(q_gate, n, p0, ws.selected, state.kv, ws.scores, out, tables, stream);
+        }
+        if (dop) {
+            cudaEventRecord(ev[4], stream);
+            cudaEventSynchronize(ev[4]);
+            float m[4];
+            for (int i = 0; i < 4; ++i) cudaEventElapsedTime(&m[i], ev[i], ev[i + 1]);
+            t_bs += m[0]; t_sel += m[1]; t_dn += m[2]; t_sp += m[3];
+        }
+    }
+    if (dop) {
+        for (int i = 0; i < 5; ++i) cudaEventDestroy(ev[i]);
+        if (++qc % 10 == 0) {
+            std::fprintf(stderr, "qsa prof (10L rows=%u): idx=%.2f nr=%.2f store=%.2f pool=%.2f blk_sc=%.2f sel=%.2f dense=%.2f sparse=%.2f total=%.2f ms\n",
+                         rows, t_idx, t_nr, t_st, t_bp, t_bs, t_sel, t_dn, t_sp, t_idx+t_nr+t_st+t_bp+t_bs+t_sel+t_dn+t_sp);
+            t_idx = t_nr = t_st = t_bp = t_bs = t_sel = t_dn = t_sp = 0;
+        }
     }
 }
 

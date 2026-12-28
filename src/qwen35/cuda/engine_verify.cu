@@ -1,4 +1,5 @@
 #include "engine_impl.cuh"
+#include "strix/spec/mtp/mtp_logits.hpp"
 
 #include "../../cuda/core/head_emit.cuh"
 namespace cuda_head = strix::cuda::core::head;
@@ -320,11 +321,22 @@ void CudaEngine::Impl::mtp_head(std::uint32_t rows, std::uint32_t* feed_out, Cud
                 CK(cuda_head::enqueue_draft_remap(d_mtop, nullptr, rows, 16U, feed_out, s));
         }
     }
+    o.logits_rows = rows;
     o.logits = mlogits;
     o.top = d_mtop;
 }
 
 void CudaEngine::set_draft_rows(strix::spec::DraftRows* rows) { p_->set_draft_rows(rows); }
+
+void CudaEngine::read_mtp_logits(const MtpOut& out, std::uint32_t row, std::vector<float>& logits,
+                                 std::vector<std::uint32_t>& ids) const {
+    const auto pitch = p_->drows ? p_->drows->rows() : p_->c.vocab;
+    spec::read_mtp_row(out.logits, out.logits_rows, row, pitch, p_->drows, logits, ids,
+                       [&](const float* src, float* dst, std::size_t count) {
+        CK(cudaMemcpyAsync(dst, src, count * sizeof(float), cudaMemcpyDeviceToHost, p_->s));
+        CK(cudaStreamSynchronize(p_->s));
+    });
+}
 
 CudaEngine::MtpOut CudaEngine::mtp_forward(const std::uint32_t* next_tokens, const float* hidden_dev, std::uint32_t rows,
                                            std::uint32_t pos0, bool want_top) {

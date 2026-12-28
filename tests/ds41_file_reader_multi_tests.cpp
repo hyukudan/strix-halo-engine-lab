@@ -3,11 +3,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #ifdef STRIX_MFILE_CONTRACT_STUB
@@ -109,6 +111,64 @@ std::string stripe(const Temp& temp, const std::vector<std::uint8_t>& data) {
 }
 #endif
 
+// The staged reader refuses an invalid request as a whole before any read is issued: no stage callback runs, the
+// output is untouched and the reader's counters do not move (record size, slice-size overflow, records past the end
+// of the file, including an offset whose off + record wraps).
+void staged_validation(FileReader& reader, const std::vector<std::uint8_t>& data) {
+    const std::uint64_t size = data.size();
+    std::vector<std::uint8_t> out(4U * FileReader::alignment, 0xA5);
+    const auto untouched = [&] { return std::all_of(out.begin(), out.end(), [](std::uint8_t v) { return v == 0xA5; }); };
+    const auto refused = [&](std::span<const std::uint64_t> offsets, std::size_t record, bool argument, const char* what) {
+        const auto before = reader.stats();
+        const std::size_t ends[2] = {offsets.size() ? offsets.size() - 1U : 0U, offsets.size()};
+        bool called = false, threw = false, right_type = false;
+        try {
+            reader.read_records_queued_staged(offsets, record, out.data(), ends, [&](std::size_t) { called = true; });
+        } catch (const std::invalid_argument&) {
+            threw = true;
+            right_type = argument;
+        } catch (const std::out_of_range&) {
+            threw = true;
+            right_type = !argument;
+        }
+        check(threw && right_type, what);
+        check(!called && untouched(), "refused request issued nothing");
+        const auto after = reader.stats();
+        check(after.reads == before.reads && after.bytes == before.bytes, "refused request moved no counters");
+    };
+    const std::uint64_t ok0 = 4000, ok1 = size - 264;
+    {
+        const std::uint64_t offs[2] = {ok0, ok1};
+        refused(offs, 0, true, "record size 0 refused");
+        refused(offs, FileReader::alignment + 1U, true, "record larger than a page refused");
+        refused(offs, 2U * FileReader::alignment, true, "record of two pages refused");
+    }
+    {   // valid records first: the old reader had issued them before meeting the bad one
+        const std::uint64_t at_end[3] = {ok0, ok1, size};
+        refused(at_end, 264, false, "record at EOF refused");
+        const std::uint64_t past[3] = {ok0, ok1, size - 263};
+        refused(past, 264, false, "record crossing EOF refused");
+        const std::uint64_t beyond[3] = {ok0, ok1, size + 4096};
+        refused(beyond, 264, false, "record beyond EOF refused");
+        const std::uint64_t wrap[3] = {ok0, ok1, std::numeric_limits<std::uint64_t>::max() - 100U};
+        refused(wrap, 264, false, "wrapping offset refused");
+    }
+    {   // a count whose bounce slices overflow size_t: refused from the count alone (the span is never dereferenced)
+        const std::uint64_t one = ok0;
+        const std::size_t huge = std::numeric_limits<std::size_t>::max() / (2U * FileReader::alignment) + 1U;
+        refused(std::span<const std::uint64_t>(&one, huge), 264, true, "slice-size overflow refused");
+    }
+    // the edges stay admitted: a full-page record ending at EOF and a last 264-byte record
+    std::vector<std::uint8_t> page(FileReader::alignment);
+    const std::uint64_t last_page[1] = {size - FileReader::alignment};
+    const std::size_t one_end[1] = {1};
+    reader.read_records_queued_staged(last_page, FileReader::alignment, page.data(), one_end, nullptr);
+    check(std::memcmp(page.data(), data.data() + last_page[0], page.size()) == 0, "page record at EOF");
+    const std::uint64_t last_rec[1] = {ok1};
+    reader.read_records_queued_staged(last_rec, 264, page.data(), one_end, nullptr);
+    check(std::memcmp(page.data(), data.data() + ok1, 264) == 0, "last record at EOF");
+}
+
 void exercise(FileReader& single, FileReader& reader, const std::vector<std::uint8_t>& data) {
     std::mt19937_64 rng(42);
     std::vector<std::uint8_t> a((1U << 20) + 8192), b(a.size());
@@ -174,6 +234,140 @@ void exercise(FileReader& single, FileReader& reader, const std::vector<std::uin
     }
     for (std::size_t i = 0; i < offsets.size(); ++i)
         check(std::memcmp(b.data() + i * 264, data.data() + offsets[i], 264) == 0, "record oracle");
+    // staged: every stage's records in `out` when its callback runs, in stage order (empty stages included)
+    const std::vector<std::size_t> ends = {0, 3, 3, offsets.size()};
+    for (FileReader* r : {&single, &reader}) {
+        std::fill(b.begin(), b.end(), std::uint8_t{0});
+        std::vector<std::size_t> seen;
+        r->read_records_queued_staged(offsets, 264, b.data(), ends, [&](std::size_t s) {
+            for (std::size_t i = s ? ends[s - 1U] : 0U; i < ends[s]; ++i)
+                check(std::memcmp(b.data() + i * 264, data.data() + offsets[i], 264) == 0, "staged record in at its stage");
+            seen.push_back(s);
+        });
+        check(seen == std::vector<std::size_t>({0, 1, 2, 3}), "staged callbacks in order");
+        check(a == b, "staged equality");
+    }
+    // n <= 1024 page dedup & pooled-event / ring reuse: same page, duplicate, right-upgrade (p0 -> p0+p1),
+    // left-upgrade (p1 -> p0+p1), and cross-stage shared pages across repeated calls.
+    {
+        const std::vector<std::uint64_t> dedup_offs = {
+            8192 + 100,    // page 2 (1-page)
+            8192 + 600,    // page 2 (same page dedup)
+            8192 + 4000,   // page 2->3 (upgrades page 2 to 8K)
+            12288 + 500,   // page 3 (covered by upgraded 8K)
+            24576 + 200,   // page 6 (1-page)
+            20480 + 4000,  // page 5->6 (left-upgrades page 6 to [5,7))
+            20480 + 100,   // page 5 (covered by left-upgraded 8K)
+            8192 + 100,    // stage 1 duplicate of stage 0 record
+            24576 + 700,   // stage 1 same page as stage 0 record
+            data.size() - 264,  // EOF partial page
+        };
+        const std::vector<std::size_t> dedup_ends = {5, dedup_offs.size()};
+        std::vector<std::uint8_t> out_dedup(dedup_offs.size() * 264);
+        const auto before_reads = single.stats().reads;
+        for (unsigned iter = 0; iter < 8U; ++iter) {
+            std::vector<std::size_t> stages;
+            single.read_records_queued_staged(dedup_offs, 264, out_dedup.data(), dedup_ends, [&](std::size_t s) {
+                for (std::size_t i = s ? dedup_ends[s - 1U] : 0U; i < dedup_ends[s]; ++i)
+                    check(std::memcmp(out_dedup.data() + i * 264, data.data() + dedup_offs[i], 264) == 0,
+                          "dedup staged record oracle");
+                stages.push_back(s);
+            });
+            check(stages == std::vector<std::size_t>({0, 1}), "dedup staged callbacks");
+        }
+        // Each iteration has 10 records on only 3 distinct 4K/8K spans -> exact 3 reads/iter on Win32 & Linux io_uring!
+        const auto delta_reads = single.stats().reads - before_reads;
+#ifdef _WIN32
+        check(delta_reads == 8U * 3U, "Win32 small-batch 4K page dedup exact read count");
+#else
+        if (single.uring_io()) check(delta_reads == 8U * 3U, "Linux io_uring small-batch 4K page dedup exact read count");
+#endif
+        // Callback exception stops later stages, drains outstanding I/O, and keeps reader healthy.
+        bool cb_threw = false;
+        std::vector<std::size_t> cb_seen;
+        try {
+            single.read_records_queued_staged(dedup_offs, 264, out_dedup.data(), dedup_ends, [&](std::size_t s) {
+                cb_seen.push_back(s);
+                if (s == 0U) throw std::runtime_error("stop after stage 0");
+            });
+        } catch (const std::runtime_error&) { cb_threw = true; }
+        check(cb_threw && cb_seen == std::vector<std::size_t>({0}), "staged callback exception stops later stages");
+        single.read_records_queued(dedup_offs, 264, out_dedup.data());
+        for (std::size_t i = 0; i < dedup_offs.size(); ++i)
+            check(std::memcmp(out_dedup.data() + i * 264, data.data() + dedup_offs[i], 264) == 0, "recovery after callback throw");
+    }
+    // Wide rolling window (> 1024 unique pages, > 4096 total records across multiple stages):
+    // exercises dynamic page-table growth, ring-slot wrap-around, cross-stage 4 KiB/8 KiB dedup + upgrades,
+    // empty stages, EOF partial page, and mid-flight callback cancellation + recovery.
+    {
+        std::vector<std::uint64_t> wide_offs;
+        wide_offs.reserve(6000);
+        // Stage 1: 1400 unique 4 KiB pages (spaced by 3 pages so no accidental adjacency) + page-crossing records
+        for (std::uint64_t p = 0; p < 1400U; ++p) {
+            wide_offs.push_back(p * 3U * 4096U + ((p * 37U) % 3500U));
+            if ((p % 7U) == 0U) wide_offs.push_back(p * 3U * 4096U + 4000U);  // right-upgrade to 8 KiB
+        }
+        const std::size_t end1 = wide_offs.size();
+        // Stage 2: 1200 more unique pages + cross-stage repeats + left-upgrade of stage-1 page + EOF partial page
+        for (std::uint64_t p = 0; p < 1200U; ++p) {
+            wide_offs.push_back((1500U + p) * 3U * 4096U + ((p * 53U) % 3500U));
+        }
+        for (std::uint64_t p = 0; p < 400U; ++p) {
+            wide_offs.push_back(p * 3U * 4096U + 128U);  // shares page with stage 1
+        }
+        // Left-upgrade of stage 1's page p=1 (page 3 -> pages 2..3)
+        wide_offs.push_back(2U * 4096U + 4000U);
+        wide_offs.push_back(data.size() - 264U);  // EOF partial page
+        const std::size_t end2 = wide_offs.size();
+        // Stage 4: pure duplicates of stage 1 & 2 pages (0 new reads on Win32 cross-stage dedup!)
+        for (std::uint64_t p = 0; p < 500U; ++p) {
+            wide_offs.push_back(wide_offs[p]);
+        }
+        const std::vector<std::size_t> wide_ends = {0U, end1, end2, end2, wide_offs.size(), wide_offs.size()};
+        std::vector<std::uint8_t> wide_out(wide_offs.size() * 264U, 0xCC);
+        for (unsigned iter = 0; iter < 2U; ++iter) {
+            std::fill(wide_out.begin(), wide_out.end(), std::uint8_t{0xCC});
+            const auto reads0 = single.stats().reads;
+            std::vector<std::size_t> stages;
+            single.read_records_queued_staged(wide_offs, 264U, wide_out.data(), wide_ends, [&](std::size_t s) {
+                const std::size_t lo = s ? wide_ends[s - 1U] : 0U;
+                for (std::size_t i = lo; i < wide_ends[s]; ++i)
+                    check(std::memcmp(wide_out.data() + i * 264U, data.data() + wide_offs[i], 264U) == 0,
+                          "wide rolling staged oracle");
+                stages.push_back(s);
+            });
+            check(stages == std::vector<std::size_t>({0U, 1U, 2U, 3U, 4U, 5U}), "wide rolling stage order");
+#ifdef _WIN32
+            // 1400 (stage 1) + 1200 (stage 2) + 1 (EOF) = 2601 unique 4K/8K reads (stage 4 + cross-stage repeats = 0!)
+            check(single.stats().reads - reads0 == 2601U, "Win32 wide rolling exact cross-stage dedup read count");
+#endif
+        }
+        // Callback throw mid-flight on wide rolling window: stops later stages, cancels/drains, keeps reader healthy.
+        bool wide_threw = false;
+        std::vector<std::size_t> wide_seen;
+        try {
+            single.read_records_queued_staged(wide_offs, 264U, wide_out.data(), wide_ends, [&](std::size_t s) {
+                wide_seen.push_back(s);
+                if (s == 1U) throw std::runtime_error("stop wide after stage 1");
+            });
+        } catch (const std::runtime_error&) { wide_threw = true; }
+        check(wide_threw && wide_seen == std::vector<std::size_t>({0U, 1U}), "wide callback throw stops later stages");
+        std::fill(wide_out.begin(), wide_out.end(), std::uint8_t{0x55});
+        single.read_records_queued_staged(wide_offs, 264U, wide_out.data(), wide_ends, nullptr);
+        for (std::size_t i = 0; i < wide_offs.size(); ++i)
+            check(std::memcmp(wide_out.data() + i * 264U, data.data() + wide_offs[i], 264U) == 0,
+                  "wide recovery after callback throw");
+    }
+    bool threw = false;
+    try {
+        const std::size_t bad[2] = {4, 2};
+        reader.read_records_queued_staged(offsets, 264, b.data(), bad, nullptr);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    check(threw, "staged ends validated");
+    staged_validation(single, data);
+    staged_validation(reader, data);
 }
 }  // namespace
 
@@ -222,6 +416,18 @@ int main() try {
     options.weight_dirs = "";
     options.environment(true, true, path);
     check(options.weight_dirs.empty() && options.weight_verify == "cached", "explicit empty options");
+    {
+        const auto native_dir = temp.path / "native_shards";
+        const auto secondary_dir = temp.path / "secondary_drive";
+        std::filesystem::create_directories(native_dir);
+        std::filesystem::create_directories(secondary_dir);
+        const auto gguf_trunk = secondary_dir / "trunk.gguf";
+        const auto native_shard = native_dir / "shard0.bin";
+        WeightReadOptions native_opts;
+        native_opts.weight_dirs = secondary_dir.string();
+        check(!native_opts.has_secondary(gguf_trunk), "trunk in secondary dir has no secondary");
+        check(native_opts.has_secondary_utf8(native_shard.string()), "native shard sees secondary dir");
+    }
     for (const auto* invalid : {"0", "-1", "33", "100000", "4294967296", "999999999999999999999999", "1x"}) {
         bool refused = false;
         try { options.set_drive_readers(invalid); } catch (const std::exception&) { refused = true; }

@@ -32,6 +32,7 @@
 //                                      optional expert_schedule = "route-balanced" (explicit placement only)
 //   [multi_device.forms.speculation] ranks, draft_placement, draft_rank, wire, rows_per_message
 //   [multi_device.forms.prefill_decode] two whole-model ranks, reference wire
+//   [multi_device.forms.ring]       ranks, window_rows, wire (context-parallel window ring prefill)
 //
 //   [multi_device.regimes.NAME]     phase, min/max_prompt_rows, min/max_context_tokens,
 //                                   min/max_ready_requests, min_tier, prefer,
@@ -48,7 +49,7 @@ namespace strix::profile::multi_device {
 // Rank-ordered host cost inputs. An unpriced rank or a missing required link is an error.
 [[nodiscard]] pair::partition::Cluster partition_cluster(const device::Topology& topology);
 
-enum class Form { single, replica, layers, tensor, speculation, hybrid_ep_tp, rotated, grouped, rows, prefill_decode };
+enum class Form { single, replica, layers, tensor, speculation, hybrid_ep_tp, rotated, grouped, rows, prefill_decode, ring };
 enum class Phase { request, prefill, decode };
 enum class ExpertSchedule { incumbent, route_balanced };
 
@@ -224,7 +225,7 @@ void agree_placement(const PlacementVote& mine, Exchange&& exchange) {
         throw std::runtime_error("pair placement agreement: the peer sent no placement vote (different build or route)");
     if (peer.form == mine.form && peer.reference == mine.reference) return;
     const auto name = [](std::uint32_t f) {
-        return f <= static_cast<std::uint32_t>(Form::prefill_decode) ? std::string(form_name(static_cast<Form>(f)))
+        return f <= static_cast<std::uint32_t>(Form::ring) ? std::string(form_name(static_cast<Form>(f)))
                                                                   : "form#" + std::to_string(f);
     };
     throw std::runtime_error("pair placement agreement: this rank decided " + name(mine.form) + " (reference fnv " +

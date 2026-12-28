@@ -35,6 +35,7 @@ public:
     void merge_project(const EncoderOutput&, unsigned, unsigned, const MergeProjector&, float*) override;
     void linear(const Tensor& w, const Tensor& bias, const float* x, std::size_t rows, float* y) override;
     void prepare_linear(const Tensor& w, const Tensor& bias) override;
+    void reserve(unsigned rows, unsigned tiles) override;
     // Drops the cached panel of (w, bias); call before freeing or rewriting the storage it was built from. Panels are keyed by
     // the full weight and bias identity (address, type, shape) and are also cleared by load() and unload().
     bool release_linear(const Tensor& w, const Tensor& bias);

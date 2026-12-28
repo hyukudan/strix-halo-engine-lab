@@ -3,6 +3,8 @@
 #include "strix/hip_check.hpp"
 #include "strix/hip_generation_output.hpp"
 #include "strix/spec/mtp/hip_mtp_device_accept.hpp"
+#include "strix/spec/mtp/mtp_frontier_ring.hpp"
+#include "../src/spec/mtp/hip/hip_mtp_window_graph.hpp"
 
 #include <array>
 #include <cstdio>
@@ -34,6 +36,23 @@ __global__ void read_continuation(strix::spec::MtpContinuationRead next, std::ui
         *result = {next.packet->predictor_position, next.packet->plan.next_input, true};
     else
         *result = {};
+}
+
+__global__ void test_resolve_frontier_ring_kernel(strix::spec::MtpFrontierRing* ring) {
+    if (blockIdx.x != 0U || threadIdx.x != 0U) return;
+    const std::uint64_t seq = ring->device_cursor;
+    ring->device_cursor = seq + 1U;
+    const auto idx = strix::spec::mtp_frontier_ring_slot_index(seq);
+    const auto depth = __hip_atomic_load(
+        &ring->slots[idx].depth, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    strix::spec::MtpFrontierRingSlot slot = ring->slots[idx];
+    slot.depth = depth;
+    strix::spec::resolve_mtp_frontier_slot(slot, ring->active);
+}
+
+__global__ void read_resolved_frontier_kernel(const strix::spec::MtpResolvedFrontier* active, Readback* result) {
+    if (blockIdx.x != 0U || threadIdx.x != 0U) return;
+    *result = {active->positions[2], active->token0, active->matched != 0U};
 }
 
 void require(bool ok, const char* message) {
@@ -114,7 +133,77 @@ int main() {
         const auto terminal=slots[0]->continuation({{start+7U,2U,0U,{1U,1U},true},2U,start+6U},0U,true);
         require(!terminal.packet,"cancelled terminal epoch was published");
         terminal.collect_feedback();
-        std::puts("MTP continuation: two slots, delayed collection and terminal cancellation PASS");
+
+        // Exercise MtpFrontierRing graph replay across alternating continuation slots and ring wrap-around (> 4 rounds).
+        void* raw_ring = nullptr;
+        hip_check(hipHostMalloc(&raw_ring, sizeof(strix::spec::MtpFrontierRing),
+            hipHostMallocMapped | hipHostMallocCoherent), "frontier ring allocation");
+        struct RingHostFree { void operator()(strix::spec::MtpFrontierRing* p) const noexcept { (void)hipHostFree(p); } };
+        const std::unique_ptr<strix::spec::MtpFrontierRing, RingHostFree> ring_host(
+            static_cast<strix::spec::MtpFrontierRing*>(raw_ring));
+        *ring_host = {};
+        void* raw_ring_dev = nullptr;
+        hip_check(hipHostGetDevicePointer(&raw_ring_dev, raw_ring, 0), "frontier ring device view");
+        auto* ring_dev = static_cast<strix::spec::MtpFrontierRing*>(raw_ring_dev);
+
+        strix::HipMtpWindowGraph ring_graph;
+        const strix::spec::MtpWindowGraphKey ring_key{3U, 128U, start + 1024U, 1U, 2U, 1U,
+            {reinterpret_cast<std::uintptr_t>(&ring_dev->active.token0), 0U, 0U, 0U, 0U},
+            strix::spec::MtpWindowFrontierSource::continuation_packet,
+            reinterpret_cast<std::uintptr_t>(ring_dev), 1U};
+        std::uint64_t ring_cursor = 0U;
+        for (std::uint64_t round = 0; round < 6U; ++round) {
+            const std::size_t slot_id = static_cast<std::size_t>(round % 2U);
+            const std::uint64_t pos = start + 16U + round * 4U;
+            const std::uint64_t ep = 10U + round;
+            const std::uint32_t expected_tok = static_cast<std::uint32_t>(100U + round);
+            strix::HipMtpDeviceSeed seed;
+            if (round > 0U) {
+                enqueue(slot_id, ep, pos, {{{expected_tok, 0U}, {5U, 0U}, {6U, 0U}, {7U, 0U}}},
+                    static_cast<std::uint32_t>(round % 2U));
+                seed = slots[slot_id]->continuation(
+                    {{pos + 1U, expected_tok, 0U, {1U, static_cast<std::uint32_t>((round % 2U) ^ 1U)}, false},
+                     ep, pos},
+                    1U, true);
+                require(static_cast<bool>(seed.packet), "frontier ring continuation packet missing");
+                seed.feedback->wait_for_packet(streams.consumer);
+            }
+            const strix::spec::MtpWindowFrontier frontier{pos, expected_tok, seed.expected.epoch};
+            const auto action = ring_graph.action(ring_key, frontier);
+            require(action == (round == 0U ? strix::spec::MtpWindowGraphAction::capture
+                                           : strix::spec::MtpWindowGraphAction::replay),
+                "frontier ring did not capture once and replay across alternating continuation slots");
+            if (action == strix::spec::MtpWindowGraphAction::capture) {
+                require(ring_graph.record(ring_key, frontier, streams.consumer, [&] {
+                    hipLaunchKernelGGL(test_resolve_frontier_ring_kernel, dim3(1), dim3(1), 0,
+                        streams.consumer, ring_dev);
+                    hip_check(hipGetLastError(), "record resolve frontier ring");
+                    hipLaunchKernelGGL(read_resolved_frontier_kernel, dim3(1), dim3(1), 0,
+                        streams.consumer, &ring_dev->active, static_cast<Readback*>(observed));
+                    hip_check(hipGetLastError(), "record read resolved frontier");
+                }), "frontier ring graph capture failed");
+            }
+            const auto ring_idx = strix::spec::mtp_frontier_ring_slot_index(ring_cursor);
+            auto& dst = ring_host->slots[ring_idx];
+            dst.expected_pos0 = pos;
+            dst.device_token0 = nullptr;
+            dst.fallback_token0 = expected_tok;
+            dst.continuation = seed.packet ? seed.continuation() : strix::spec::MtpContinuationRead{};
+            __atomic_store_n(&dst.depth, 3U, __ATOMIC_RELEASE);
+            ring_graph.launch(streams.consumer);
+            ++ring_cursor;
+            hip_check(hipStreamSynchronize(streams.consumer), "complete frontier ring round");
+            Readback host{};
+            hip_check(hipMemcpy(&host, observed, sizeof(host), hipMemcpyDeviceToHost), "read frontier ring output");
+            require(host.token == expected_tok && host.position == pos + 2U && host.valid == (round > 0U),
+                "frontier ring resolved wrong token or position");
+            if (seed.packet) {
+                seed.collect_feedback();
+                seed = {};
+                require(slots[slot_id]->ready_for_reuse(), "frontier ring continuation slot did not retire");
+            }
+        }
+        std::puts("MTP continuation: two slots, delayed collection, terminal cancellation and frontier ring replay PASS");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr,"%s\n",e.what());

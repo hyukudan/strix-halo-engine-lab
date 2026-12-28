@@ -128,6 +128,7 @@ public:
             std::function<double()> clock_ms;
             bool prefer_model = false;
             spec::SamConfig dual_sam{};
+            std::vector<double> verify_ms{};  // Optional verify cost curve in ms for rows 1..N
         };
 
         Linear(const Config& config, spec::ChainDrafter* model);
@@ -139,6 +140,8 @@ public:
         spec::StepRecord finish(std::span<const std::uint32_t> greedy, std::span<const std::uint32_t> stops,
                                 double verify_ms, std::vector<std::uint32_t>& emitted);
         [[nodiscard]] const spec::ArmSelector& selector() const { return selector_; }
+        [[nodiscard]] const spec::BlockDrafter* lookup_drafter() const noexcept { return lookup_ ? &*lookup_ : nullptr; }
+        [[nodiscard]] const spec::BlockDrafter* model_drafter() const noexcept { return model_ ? &*model_ : nullptr; }
 
     private:
         std::optional<spec::BlockDrafter> lookup_;
@@ -216,6 +219,9 @@ private:
         bool draft_prelaunch(std::span<const std::uint32_t> prefix, std::uint32_t k, std::vector<std::uint32_t>& out,
                              const spec::PrelaunchFn& launch) override;
         void accept(std::span<const std::uint32_t> emitted) override;
+        [[nodiscard]] bool defer_draft() noexcept override;
+        [[nodiscard]] std::uint32_t max_extension(std::uint32_t prefix, std::uint32_t chain_max_k) const noexcept override;
+        void price_verify(const spec::Arbiter& arbiter, std::uint64_t context, strix::spec::ChainPrice price) override;
         [[nodiscard]] std::span<const std::uint32_t> runner_ups() const override;
         [[nodiscard]] std::span<const float> runner_up_gaps() const override;
         void accept_path(std::span<const std::uint32_t> emitted, std::span<const std::uint32_t> rows) override;

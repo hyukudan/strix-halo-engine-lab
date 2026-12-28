@@ -313,6 +313,16 @@ Gathered gather(const pipe::StepMsg& no_stream, const float* stream, std::size_t
     g.stream_bytes = floats * 4U;
     return g;
 }
+Gathered gather_bf16(const pipe::StepMsg& no_stream, const std::uint8_t* stream_bf16, std::size_t floats) {
+    Gathered g;
+    g.rest = pipe::encode(no_stream);
+    const std::uint64_t n = floats;
+    std::memcpy(g.rest.data() + 16, &n, 8);  // little-endian host (the wire's order; element count)
+    g.split = 24U + 4U * no_stream.boundary.rows;
+    g.stream = stream_bf16;
+    g.stream_bytes = floats * 2U;
+    return g;
+}
 
 }  // namespace
 
@@ -426,6 +436,7 @@ int main(int argc, char** argv) {
         emit("{\"event\":\"loaded\",\"describe\":" + p.describe() + ",\"slots\":" + std::to_string(slots) + ",\"cut\":" + std::to_string(cut) +
              ",\"load_s\":" + std::to_string(ms_between(t_load, Clock::now()) / 1e3) + "}");
         std::vector<float> mix(std::size_t{o.decode_rows} * 24U);
+        std::vector<std::uint8_t> bf16_buf;
         for (std::uint32_t session = 0; sessions == 0U || session < sessions; ++session) {
             try {
                 const auto& [host, port] = stages[std::min<std::size_t>(session, stages.size() - 1U)];
@@ -445,11 +456,16 @@ int main(int argc, char** argv) {
                 if (!o.trellis_shexp.empty()) h.numeric_identity += "+trellis-shexp";
                 mh.slots = slots;
                 mh.max_rows = o.decode_rows;
-                c.send(pipe::MsgType::multi_hello, 1U, pipe::encode(mh));
-                const auto ack = pipe::decode_hello_ack(c.expect(pipe::MsgType::hello_ack).payload);
+                const bool want_stream_bf16 = pipe::stream_bf16_enabled();
+                const std::uint32_t hello_flags = want_stream_bf16 ? pipe::kFlagStreamBf16 : 0U;
+                c.send(pipe::MsgType::multi_hello, 1U, pipe::encode(mh), hello_flags);
+                const auto ack_msg = c.expect(pipe::MsgType::hello_ack);
+                const auto ack = pipe::decode_hello_ack(ack_msg.payload);
                 if (ack.status != 0U) throw std::runtime_error("TAIL refused the session: " + ack.message);
+                const bool use_stream_bf16 = want_stream_bf16 && (ack_msg.header.flags & pipe::kFlagStreamBf16) != 0U;
+                if (use_stream_bf16) bf16_buf.resize(static_cast<std::size_t>(geo.stream_bytes_per_row(true) * o.decode_rows));
                 emit("{\"event\":\"multi_session\",\"index\":" + std::to_string(session) + ",\"tail\":\"" + ack.engine + "\",\"world\":" +
-                     std::to_string(ack.world) + "}");
+                     std::to_string(ack.world) + ",\"stream\":\"" + (use_stream_bf16 ? "bf16" : "fp32") + "\"}");
                 std::vector<double> step_ms, device_ms, send_ms, wait_ms;
                 std::uint64_t steps = 0, rows = 0, imports = 0, resets = 0;
                 auto t_idle = Clock::now();
@@ -479,8 +495,16 @@ int main(int argc, char** argv) {
                             io.sections_cut = cut;
                             const auto s = p.step(q.tokens, io);
                             const auto t1 = Clock::now();
-                            const auto msg = boundary_without_stream(p, s, q.position, q.tokens, cut, plan, geo, mix);
-                            const auto g = gather(msg, s.stream_view, q.tokens.size() * std::size_t{geo.hc} * geo.hidden);
+                            auto msg = boundary_without_stream(p, s, q.position, q.tokens, cut, plan, geo, mix);
+                            const std::size_t floats = q.tokens.size() * std::size_t{geo.hc} * geo.hidden;
+                            Gathered g;
+                            if (use_stream_bf16) {
+                                msg.flags |= pipe::kStepStreamBf16;
+                                pipe::pack_stream_bf16({s.stream_view, floats}, {bf16_buf.data(), floats * 2U});
+                                g = gather_bf16(msg, bf16_buf.data(), floats);
+                            } else {
+                                g = gather(msg, s.stream_view, floats);
+                            }
                             c.send_parts(pipe::MsgType::seq_boundary, m.header.request, g.parts(), q.slot);
                             const auto t2 = Clock::now();
                             ++steps;

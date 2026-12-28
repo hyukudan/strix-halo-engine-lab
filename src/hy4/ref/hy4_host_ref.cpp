@@ -489,6 +489,11 @@ void EngramRows::at(std::span<const std::uint32_t> tokens, std::uint32_t q, std:
     for (auto& r : rows) r += base_[ordinal];
 }
 
+void EngramRows::at_local(std::span<const std::uint32_t> tokens, std::uint32_t q, std::uint32_t ordinal,
+                          std::span<std::uint64_t> rows) const {
+    hasher_.rows_at(tokens, q, ordinal, rows);
+}
+
 // ---- the forward pass -----------------------------------------------------------------------------------------
 struct HostRef::State {
     Config c;

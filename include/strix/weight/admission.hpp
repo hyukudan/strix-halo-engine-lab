@@ -71,4 +71,5 @@ Status bind_glm(const TensorIndex&, WeightMap&);
 Status bind_gemma4(const TensorIndex&, WeightMap&);
 Status bind_h3(const TensorIndex&, WeightMap&);
 Status bind_vision(const TensorIndex&, WeightMap&);
+Status bind_nemotron_h(const TensorIndex&, WeightMap&);
 }

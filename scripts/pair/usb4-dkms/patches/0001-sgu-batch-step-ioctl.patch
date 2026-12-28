@@ -1,0 +1,29 @@
+--- a/drivers/thunderbolt/gpu_stream.c
++++ b/drivers/thunderbolt/gpu_stream.c
+@@ -1974,6 +1974,8 @@ static int sgu_action_wait(struct file *file, struct tbstream_dev *sdev,
+     }
+ }
+ 
++#include "sgu_step.h"
++
+ static int sgu_queue_ioctl(struct tbstream_gpu_context *ctx, void __user *user)
+ {
+     struct sgu_queue_config q;
+@@ -1993,7 +1995,7 @@ static int sgu_queue_ioctl(struct tbstream_gpu_context *ctx, void __user *user)
+     q.maximum_depth = SGU_MAX_QUEUE_DEPTH;
+     q.features = SGU_CAP_MULTI_OP | SGU_CAP_NONBLOCK_SUBMIT | SGU_CAP_SYNC_FILE |
+                  SGU_CAP_SESSION_RECOVERY | SGU_CAP_DMA_TIMEOUT | SGU_CAP_STATS | SGU_CAP_IDLE_RESET | SGU_CAP_GROUP_RESET |
+-                 SGU_CAP_TERMINAL_HEADER;
++                 SGU_CAP_TERMINAL_HEADER | SGU_CAP_BATCH_STEP;
+     if (copy_to_user(user, &q, sizeof(q)))
+         return -EFAULT;
+     spin_lock_irqsave(&ctx->lock, flags);
+@@ -2086,6 +2088,8 @@ static long tbstream_gpu_ioctl(struct file *file, unsigned int command, unsigned
+ 
+     if (command == SGU_IOC_RESET_GROUP)
+         return sgu_reset_group_ioctl(file, user);
++    if (command == SGU_IOC_STEP)
++        return sgu_step_ioctl(file, sdev, user);
+     /* SGU_CAP_NONBLOCK_SUBMIT: a non-blocking publication does not sleep on
+      * the device mutex either, which another ioctl or the data path can hold
+      * for long. Other commands keep their blocking semantics. */

@@ -12,6 +12,7 @@
 // once. The canonical-payload SHA-256 is an optional diagnostic. No GPU here: the engine copies a committed
 // staging into device state.
 #include "strix/bp_codec.hpp"
+#include "strix/recurrent_state_type.hpp"
 #include "strix/rotary_descriptor.hpp"
 #include "strix/model_runtime_binding.hpp"
 #include "strix/prefix_state_cache.hpp"
@@ -53,6 +54,7 @@ struct RtxStateLayout {
     std::uint64_t row_bytes = 0, fixed_bytes = 0;
     std::uint64_t layout_identity = 0;  // the session state layout identity of the consumer
     std::uint64_t context_tokens = 0;  // consumer route capacity
+    RecurrentStateType recurrent_state = RecurrentStateType::f32;  // consumer GDN recurrent state storage contract
     RotaryIdentity rotary;  // resolved model identity, including the existing table SHA256
     // Descriptive (the consumer's own facts, reported so a producer can check it targets the same model):
     // per prompt row, how many times each persistent-state flag generation advances (the serial plan's
@@ -81,6 +83,13 @@ struct RtxStateLayout {
 
 struct RtxStateProducer {
     std::uint64_t numerical = 0, reduction = 0, state_update = 0;  // nonzero: they name the producing arithmetic
+    friend bool operator==(const RtxStateProducer&, const RtxStateProducer&) = default;
+};
+
+struct RtxCachedProducerKey {
+    RtxStateProducer producer;
+    std::uint64_t local_rows = 0;
+    friend bool operator==(const RtxCachedProducerKey&, const RtxCachedProducerKey&) = default;
 };
 
 struct RtxStateBeginRequest {
@@ -225,6 +234,15 @@ public:
     // The longest parked prefix that leaves a prompt row to run. A one-shot is removed atomically;
     // a kept image may be used concurrently by multiple consumers.
     [[nodiscard]] std::shared_ptr<const RtxStateStaging> take(std::span<const std::uint32_t> prompt);
+    // Read-only probe: the longest parked prefix length (< prompt.size()) matching prompt, or 0.
+    [[nodiscard]] std::uint64_t parked_prefix_length(std::span<const std::uint32_t> prompt) const;
+    [[nodiscard]] std::size_t parked_count() const;
+    [[nodiscard]] std::size_t in_flight_count() const;
+    [[nodiscard]] std::size_t max_parked() const noexcept { return max_parked_; }
+    // Tracks producer triples (+ cooperative local_rows) that have been committed to PrefixStateCache
+    // through this registry, most-recently-recorded first, bounded in size. Thread-safe.
+    void record_cached_producer(RtxStateProducer producer, std::uint64_t local_rows = 0);
+    [[nodiscard]] std::vector<RtxCachedProducerKey> known_cached_producers() const;
     [[nodiscard]] std::vector<RtxStateStatusEntry> status() const;
     [[nodiscard]] RtxStateRegistryStats stats() const;
     // The shared decoder pool of encoded chunks (thread-safe; several connections may decode at once).
@@ -242,6 +260,7 @@ private:
     std::shared_ptr<const RtxStateLayout> layout_;
     std::map<std::string, std::shared_ptr<RtxStateStaging>, std::less<>> in_flight_;
     std::vector<std::shared_ptr<const RtxStateStaging>> parked_;
+    std::vector<RtxCachedProducerKey> cached_producers_;
     std::uint64_t counter_ = 0;
     RtxStateRegistryStats stats_;
 };

@@ -9,10 +9,12 @@
 // (BF16), each activation read from shared memory feeds 4 FMAs (4 weight rows in registers); strides 128/64/32 in shared
 // memory, 16..1 by shuffles (4 (row, output) pairs per warp).
 constexpr unsigned kIdxRows = 8, kIdxOuts = 4, kIdxOutputs = kIndexQWidth + kIndexDim, kIdxSlice = 64;
+constexpr unsigned kIdxK = kHidden / 256U;
 constexpr unsigned kIdxPairs = kIdxRows * kIdxOuts;  // 32
 constexpr std::size_t kIdxSmem = kIdxRows * kHidden * sizeof(std::uint16_t) + kIdxPairs * 256U * sizeof(float);
 // Decode form (rows <= 8): kIdxWide outputs per CTA (same per-output arithmetic), 640/kIdxWide CTAs instead of 10.
 constexpr unsigned kIdxWide = 4;
+static_assert(kHidden % 256U == 0U && kIdxK > 0U);
 static_assert(kIdxSlice % kIdxOuts == 0 && kIdxOutputs % kIdxSlice == 0 && kIdxWide % kIdxOuts == 0 && kIdxOutputs % kIdxWide == 0);
 
 template <unsigned kSlice>
@@ -32,14 +34,14 @@ __global__ __launch_bounds__(256) void indexer_kernel(const std::uint16_t* __res
     }
     __syncthreads();
     for (unsigned o0 = blockIdx.y * kSlice; o0 < (blockIdx.y + 1U) * kSlice; o0 += kIdxOuts) {
-        float w[kIdxOuts][10];
+        float w[kIdxOuts][kIdxK];
 #pragma unroll
         for (unsigned oo = 0; oo < kIdxOuts; ++oo) {
             const unsigned o = o0 + oo;
             const std::uint16_t* wrow = o < kIndexQWidth ? wq + static_cast<std::uint64_t>(o) * kHidden
                                                          : wk + static_cast<std::uint64_t>(o - kIndexQWidth) * kHidden;
 #pragma unroll
-            for (unsigned k = 0; k < 10U; ++k) w[oo][k] = bf16f(__ldg(wrow + t + 256U * k));
+            for (unsigned k = 0; k < kIdxK; ++k) w[oo][k] = bf16f(__ldg(wrow + t + 256U * k));
         }
 #pragma unroll 2
         for (unsigned r = 0; r < kIdxRows; ++r) {
@@ -47,7 +49,7 @@ __global__ __launch_bounds__(256) void indexer_kernel(const std::uint16_t* __res
 #pragma unroll
             for (unsigned oo = 0; oo < kIdxOuts; ++oo) sum[oo] = 0.0F;
 #pragma unroll
-            for (unsigned k = 0; k < 10U; ++k) {
+            for (unsigned k = 0; k < kIdxK; ++k) {
                 const float a = bf16f(act[r * kHidden + t + 256U * k]);
 #pragma unroll
                 for (unsigned oo = 0; oo < kIdxOuts; ++oo) sum[oo] = __fmaf_rn(a, w[oo][k], sum[oo]);

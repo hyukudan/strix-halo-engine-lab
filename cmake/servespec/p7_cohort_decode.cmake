@@ -27,6 +27,9 @@ if(TARGET strix_session_runtime)
     strix_servespec_host_test(NAME strix-cohort-lane-store-tests
         SOURCES tests/cohort_lane_store_tests.cpp
         LIBS strix_cohort_session strix_serve)
+    if(WIN32 AND TARGET strix-cohort-lane-store-tests)
+        target_link_libraries(strix-cohort-lane-store-tests PRIVATE ws2_32)
+    endif()
 endif()
 strix_servespec_host_test(NAME strix-cohort-decode-tests
     SOURCES tests/cohort_decode_tests.cpp

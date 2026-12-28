@@ -100,6 +100,12 @@ struct PublishTarget {
     unsigned* counter = nullptr;
     std::uint64_t sequence = 0;
     unsigned tiles = 0;  // set by the enqueue functions: output tiles whose finishers count (callers leave 0)
+    // Optional direct packed TX write (scalar formats: f16/bf16, xport::ExchangeFormat cast to unsigned).
+    // When wire != nullptr && fmt != 0, the producer epilogue packs straight into `wire` (never treating it as float*)
+    // and accumulates finite overflows into `invalid` (required for lossy formats).
+    void* wire = nullptr;
+    unsigned fmt = 0;
+    unsigned* invalid = nullptr;
 };
 
 struct MoeView {

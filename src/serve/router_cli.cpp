@@ -51,7 +51,7 @@ RouterCommandLine parse_router_command_line(std::span<const std::string_view> ar
     auto& proxy = c.proxy;
     // Explicit policy switches, applied over the preset after the whole line is read.
     std::optional<WorkPolicy> work;
-    std::optional<bool> guard, cap;
+    std::optional<bool> guard, cap, escape;
     bool kv_given = false, preset_given = false, idle_given = false;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string_view arg = args[i];
@@ -62,6 +62,7 @@ RouterCommandLine parse_router_command_line(std::span<const std::string_view> ar
             continue;
         }
         if (arg == "--print-effective-config") { c.print = true; continue; }
+        if (arg == "--allow-heterogeneous") { proxy.allow_heterogeneous = true; continue; }
         if (arg == "--work-aware" || arg == "--work-aware=tokens") { work = WorkPolicy::tokens; continue; }
         if (arg == "--work-aware=priced") { work = WorkPolicy::priced; continue; }
         if (arg == "--no-work-aware") { work = WorkPolicy::count; continue; }
@@ -70,6 +71,8 @@ RouterCommandLine parse_router_command_line(std::span<const std::string_view> ar
         if (arg == "--no-idle-peer-guard") { guard = false; continue; }
         if (arg == "--slot-cap") { cap = true; continue; }
         if (arg == "--no-slot-cap") { cap = false; continue; }
+        if (arg == "--session-escape-when-full") { escape = true; continue; }
+        if (arg == "--no-session-escape-when-full") { escape = false; continue; }
         std::optional<std::string_view> inline_value;
         const auto* option = router_options::find(arg, &inline_value);
         if (!option || !option->takes_value) throw std::invalid_argument("unknown option " + std::string(arg));
@@ -142,9 +145,13 @@ RouterCommandLine parse_router_command_line(std::span<const std::string_view> ar
     if (work) proxy.work = *work;
     if (guard) proxy.idle_peer_guard = *guard;
     if (cap) proxy.slot_cap = *cap;
+    if (escape) proxy.session_escape_when_full = *escape;
     if (proxy.cluster) {
-        if (proxy.replicas.size() != (proxy.cluster->memory_fit_single_node ? 2U : 1U))
-            throw std::invalid_argument("--adaptive-cluster: need two whole workers or one sharded leader");
+        const bool valid_replicas = proxy.cluster->memory_fit_single_node
+            ? (proxy.replicas.size() >= 2U && proxy.replicas.size() <= ReplicaRouter::kMaxReplicas)
+            : (proxy.replicas.size() == 1U);
+        if (!valid_replicas)
+            throw std::invalid_argument("--adaptive-cluster: need at least two whole workers or one sharded leader");
         if (!proxy.slot_cap || proxy.work != WorkPolicy::priced || proxy.cohort_dilation != 0 ||
             !(proxy.queue_aging_tokens_per_ms > 0))
             throw std::invalid_argument("--adaptive-cluster: need priced work, slot cap, positive aging and no scalar dilation");
@@ -159,10 +166,12 @@ Json router_policy_json(const RouterCommandLine& command) {
     const auto& p = command.proxy;
     Json out = Json::object();
     out.set("policy_preset", Json(p.policy_preset));
+    out.set("allow_heterogeneous", Json(p.allow_heterogeneous));
     if (p.cluster) out.set("adaptive_cluster", cluster_policy_json(*p.cluster));
     out.set("work_policy", Json(std::string(work_policy_name(p.work))));
     out.set("idle_peer_guard", Json(p.idle_peer_guard));
     out.set("slot_cap", Json(p.slot_cap));
+    out.set("session_escape_when_full", Json(p.session_escape_when_full));
     out.set("kv_reservation", Json(p.kv_bytes_per_token ? "config" : !p.kv_from_workers ? "off"
         : p.kv_require_every_worker ? "worker-if-every-worker-publishes" : "worker"));
     if (p.kv_bytes_per_token) out.set("kv_bytes_per_token", Json(p.kv_bytes_per_token));
@@ -186,7 +195,9 @@ std::string_view router_usage() noexcept {
         "usage: strix-router --replica http://HOST:PORT [--replica ...] [options]\n"
         "  --listen HOST:PORT        address to serve on (default 127.0.0.1:8090)\n"
         "  --pair                    route a model across 2..64 running replicas\n"
-        "  --adaptive-cluster FILE   identity-pinned v1 JSON prices for two replicas or one sharded leader\n"
+        "  --adaptive-cluster FILE   identity-pinned v1 JSON prices for 2..64 replicas or one sharded leader\n"
+        "  --allow-heterogeneous     admit replicas with differing execution_identity (e.g. CUDA + HIP); requires\n"
+        "                            matching model and distinct worker instances (default off)\n"
         "  --print-effective-config  print the resolved placement policy (and, with --description, the replica\n"
         "                            admission) without connecting to the workers\n"
         "  --preset optimal|incumbent  policy preset (default optimal). optimal = --work-aware=priced\n"
@@ -205,6 +216,8 @@ std::string_view router_usage() noexcept {
         "                            (default 0.85; the decode both would pay is not compared)\n"
         "  --slot-cap                never place more generations on a worker than its slots_total; the rest wait\n"
         "                            in the admission queue (default; --no-slot-cap = off)\n"
+        "  --session-escape-when-full  when a pinned session's holder is full and another replica is idle,\n"
+        "                            move full-prompt requests to the idle peer (default off)\n"
         "  --max-queued N            requests that may wait for a slot, 0 = none (default: 4 x healthy slots)\n"
         "  --queue-timeout-ms N      longest wait for a slot before 503 + Retry-After (default 30000)\n"
         "  --queue-aging-tokens-per-ms X  queue order: prompt tokens minus X per waited ms (default 8); a short\n"

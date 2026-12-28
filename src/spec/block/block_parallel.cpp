@@ -73,6 +73,18 @@ BlockPolicy hy4_dfly2() {
     return p;
 }
 
+BlockPolicy hy4_dfly2_v41() {
+    BlockPolicy p = hy4_dfly2();
+    p.block = 7U;                  // dfly_sample_from_anchor = true: 7 rows (anchor + 6 masks), 7 proposals
+    p.anchor_proposes = true;      // row 0 proposes token p+1 (matching 7 logit_correction slots)
+    p.mask = BlockMask::causal;    // dfly_attn_causal = true
+    p.fusion = Fusion::fuse012;    // dfly_mtp_fusion = "fuse012", dfly_use_mtp_fuse012 = true
+    p.correction = false;          // dfly_enable_hidden_correction = false
+    p.logit_correction = true;     // dfly_enable_logit_correction = true (rank 128, ff 3072, 7 slots)
+    p.prefix_in_block = envcfg::flag("STRIX_HY4_DFLY_HYBRID", true, EnvFlagMatch::exact);
+    return p;
+}
+
 BlockPolicy ds41_dspark() {
     BlockPolicy p;
     p.block = 5U;            // last committed token + 4 noise tokens
@@ -105,7 +117,8 @@ ParallelBlockDrafter::ParallelBlockDrafter(const BlockPolicy& policy, BlockForwa
     validate(policy_);
 }
 
-void ParallelBlockDrafter::price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) {
+void ParallelBlockDrafter::price_verify(const Arbiter& arbiter, std::uint64_t context, strix::spec::ChainPrice price) {
+    trim_price_ = price;
     if (!row_prior_on_) return;
     if (!row_verify_ms_) {
         RowPriorConfig config;
@@ -117,11 +130,13 @@ void ParallelBlockDrafter::price_verify(const Arbiter& arbiter, std::uint64_t co
     if (!priced_binding_) return;  // an explicit binding keeps its own prices
     price_ = &arbiter;
     price_context_ = context;
-    row_cfg_.draft_ms = std::isfinite(draft_ms) && draft_ms > 0.0 ? draft_ms : 0.0;
 }
 
 void ParallelBlockDrafter::start(std::uint32_t anchor, std::uint64_t anchor_pos) {
     plain_skip_ = {};
+    offset_ = labels_ = 0.0;
+    pending_.clear();
+    pending_conf_.clear();
     anchor_ = anchor;
     anchor_pos_ = anchor_pos;
 }
@@ -131,8 +146,9 @@ void ParallelBlockDrafter::draft(std::span<const std::uint32_t> prefix, std::uin
     // A priced binding trims only the draft its price was given for (price_verify is one-shot).
     struct Unprice {
         const Arbiter*& price;
-        ~Unprice() { price = nullptr; }
-    } unprice{price_};
+        ChainPrice& terms;
+        ~Unprice() { price = nullptr; terms = {}; }
+    } unprice{price_, trim_price_};
     const bool priced = !priced_binding_ || price_ != nullptr;
     k = std::min(k, max_drafts(policy_, n));  // a block holds at most this many; the caller sees out.size()
     out.clear();
@@ -152,15 +168,20 @@ void ParallelBlockDrafter::draft(std::span<const std::uint32_t> prefix, std::uin
     out.assign(proposals_.begin(), proposals_.end());
     pending_.clear();
     pending_conf_.clear();
-    if (row_verify_ms_ && priced && n == 0U && !confidence_.empty()) {
-        const std::uint32_t keep = trim(k);
+    if (row_verify_ms_ && priced && !confidence_.empty()) {
+        const std::uint32_t keep = trim(n, k);
         if (row_cfg_.plain_skip) plain_skip_.observe(keep == 0U);
         if (keep < k) {
             out.resize(keep);
             ++trimmed_;
         }
-        pending_.assign(out.begin(), out.end());
-        pending_conf_.assign(confidence_.begin(), confidence_.begin() + std::ptrdiff_t(keep));
+        pending_prefix_ = prefix.size();
+        pending_kept_ = pending_prefix_ + keep;
+        pending_.assign(prefix.begin(), prefix.end());
+        // The target also emits the next token when the kept prefix matches.
+        const auto labels = std::ptrdiff_t(keep < k ? keep + 1U : keep);
+        pending_.insert(pending_.end(), proposals_.begin(), proposals_.begin() + labels);
+        pending_conf_.assign(confidence_.begin(), confidence_.begin() + labels);
     }
 }
 
@@ -171,8 +192,10 @@ void ParallelBlockDrafter::bind_row_prior(std::function<double(std::uint32_t row
             "block_parallel: row prior needs a verify cost, bins > 0, half_life > 0, draft_ms >= 0, finite prior_weight >= 0");
     row_verify_ms_ = std::move(verify_ms);
     row_cfg_ = config;
+    offset_ = labels_ = 0.0;
     plain_skip_ = {};
-    bins_.assign(config.bins, {0.0, 0.0});
+    bins_.assign(std::size_t(config.bins) + 3U * (config.bins / 4U), {0.0, 0.0});
+    boundary_bins_.assign(max_drafts(policy_, 0U) * bins_.size(), {0.0, 0.0});
 }
 
 void ParallelBlockDrafter::bind_row_prior_curve(std::span<const double> verify_ms, RowPriorConfig config) {
@@ -185,40 +208,57 @@ void ParallelBlockDrafter::bind_row_prior_curve(std::span<const double> verify_m
 
 std::size_t ParallelBlockDrafter::bin_of(float confidence) const {
     if (!(confidence > 0.0f)) return 0;
-    const auto b = static_cast<std::size_t>(double(confidence) * double(bins_.size()));
-    return std::min(b, bins_.size() - 1U);
+    const auto split = row_cfg_.bins - row_cfg_.bins / 4U;
+    const double x = std::min(double(confidence), 1.0) * row_cfg_.bins;
+    return std::min(static_cast<std::size_t>(x + 3.0 * std::max(0.0, x - split)), bins_.size() - 1U);
 }
 
-double ParallelBlockDrafter::row_prior(float confidence) const {
+double ParallelBlockDrafter::row_prior(float confidence, std::size_t slot) const {
     if (bins_.empty()) return -1.0;
     const std::size_t i = bin_of(confidence);
-    const auto& b = bins_[i];
+    auto b = bins_[i];
+    // A discarded row is selected by the trim decision. Pooling its label across slots
+    // would apply one boundary miss repeatedly in the same survival product.
+    const auto& boundary = boundary_bins_.at(slot * bins_.size() + i);
+    b[0] += boundary[0];
+    b[1] += boundary[1];
     const double evidence = b[0] + b[1];
     if (row_cfg_.prior_weight > 0.0) {
-        const double mid = (double(i) + 0.5) / double(bins_.size());
-        return (b[0] + row_cfg_.prior_weight * mid) / (evidence + row_cfg_.prior_weight);
+        const double split = row_cfg_.bins - row_cfg_.bins / 4U;
+        const double x = double(i) + 0.5;
+        const double mid = (x - 0.75 * std::max(0.0, x - split)) / row_cfg_.bins;
+        // Preserve the incumbent cold start. Shift log odds only after verified evidence.
+        const double prior = labels_ < 8.0 ? mid : mid / (mid + (1.0 - mid) * std::exp(-offset_));
+        return (b[0] + row_cfg_.prior_weight * prior) / (evidence + row_cfg_.prior_weight);
     }
     if (evidence < row_cfg_.min_evidence) return -1.0;
     return (b[0] + 1.0) / (evidence + 2.0);
 }
 
-// Pass rate of keeping kk proposals: expected emitted ids over (verify(kk + 1) + draft). Ties keep the longer block (the
-// controller's pick); every row must be priced by evidence or the block is kept whole.
-std::uint32_t ParallelBlockDrafter::trim(std::uint32_t k) {
-    if (draft::forced_fixed_depth() != 0U) return k;  // forced fixed-K rounds verify every drafted row
+// plan() already priced prefix survival before paying for the hybrid extension.
+std::uint32_t ParallelBlockDrafter::trim(std::uint32_t n, std::uint32_t k) {
+    if (n != 0U) return k;
+    if (k == 0U || draft::forced_fixed_depth() != 0U) return k;
     for (std::uint32_t j = 0; j < k; ++j)
-        if (row_prior(confidence_[j]) < 0.0) return k;
-    double best = -1.0;
+        if (row_prior(confidence_[j], j) < 0.0) return k;
+    const double base = row_verify_ms_(1U);
+    const double serial_rate = 1.0 / std::max(base, 1e-9);
+    const double rate = trim_price_.tokens_per_ms > 0.0 ? trim_price_.tokens_per_ms : serial_rate;
+    double best = 0.0;
     WindowExpectation<double> expected;
-    std::uint32_t pick = k;
-    for (std::uint32_t kk = 0; kk <= k; ++kk) {
-        if (kk > 0U) expected.extend(row_prior(confidence_[kk - 1U]));
-        const double score = expected.tokens / std::max(row_verify_ms_(kk + 1U) + row_cfg_.draft_ms, 1e-9);
+    std::uint32_t pick = 0;
+    for (std::uint32_t kk = 1; kk <= k; ++kk) {
+        expected.extend(row_prior(confidence_[kk - 1U], kk - 1U));
+        const double score = trim_price_.prefix_survival * (expected.tokens - 1.0) -
+                             rate * (row_verify_ms_(kk + 1U) - base);
         if (score >= best) {
             best = score;
             pick = kk;
         }
     }
+    // The draft is sunk. A high running rate alone should not force a serial step.
+    if (pick == 0U && row_prior(confidence_[0], 0U) >= serial_rate * (row_verify_ms_(2U) - base))
+        pick = 1U;
     if (pick == 0U) {
         ++zero_picks_;
         if (row_cfg_.explore_every > 0U && zero_picks_ % row_cfg_.explore_every == 0U) pick = 1U;
@@ -231,19 +271,33 @@ std::uint32_t ParallelBlockDrafter::trim(std::uint32_t k) {
 void ParallelBlockDrafter::label(std::span<const std::uint32_t> emitted) {
     const double decay = std::exp2(-1.0 / row_cfg_.half_life);
     const std::size_t n = std::min(pending_.size(), emitted.size());
-    for (std::size_t j = 0; j < n; ++j) {
-        for (auto& b : bins_) {
+    labels_ *= decay;
+    offset_ *= decay;
+    for (auto* table : {&bins_, &boundary_bins_})
+        for (auto& b : *table) {
             b[0] *= decay;
             b[1] *= decay;
         }
+    if (n <= pending_prefix_ || !std::equal(pending_.begin(), pending_.begin() + std::ptrdiff_t(pending_prefix_),
+                                            emitted.begin())) return;
+    for (std::size_t j = pending_prefix_; j < n; ++j) {
         const bool ok = pending_[j] == emitted[j];
-        bins_[bin_of(pending_conf_[j])][ok ? 0U : 1U] += 1.0;
+        const float confidence = pending_conf_[j - pending_prefix_];
+        if (calibrate_ && j != pending_kept_ && std::isfinite(confidence)) {
+            const double p = std::clamp(double(confidence), 0.001, 0.999);
+            const double predicted = p / (p + (1.0 - p) * std::exp(-offset_));
+            offset_ = std::clamp(offset_ + 0.125 * (double(ok) - predicted), -2.0, 2.0);
+            labels_ += 1.0;
+        }
+        const auto i = bin_of(confidence);
+        auto& bin = j == pending_kept_ ? boundary_bins_[j * bins_.size() + i] : bins_[i];
+        bin[ok ? 0U : 1U] += 1.0;
         if (!ok) break;
     }
 }
 
 void ParallelBlockDrafter::accept(std::span<const std::uint32_t> emitted) {
-    if (!pending_.empty()) label(emitted);
+    if (!bins_.empty()) label(emitted);
     pending_.clear();
     pending_conf_.clear();
     if (emitted.empty()) return;
@@ -257,6 +311,7 @@ BlockConfig parallel_block_config(const BlockPolicy& p, double pass_ms, BlockCon
     base.chain = true;
     const auto verify_cap = base.max_block > 1U ? base.max_block - 1U : 1U;
     base.chain_max_k = std::min(max_drafts(p, 0U), verify_cap);
+    base.parallel_chain = true;
     base.chain_seed_flush_ms = pass_ms;
     base.chain_seed_step_ms = correction_ms;
     base.hybrid = base.hybrid && p.prefix_in_block;
@@ -313,6 +368,21 @@ MoeVerifyBytes hy4_verify_bytes() {
     return m;
 }
 
+MoeVerifyBytes hy4_int4_verify_bytes() {
+    // Official Hy4.1-flash INT4 checkpoint: native 68 B/group symmetric int4_g128 gate + up + down experts
+    // (3 x 1536 x 1536 x 68/128 = 3.76 MB per expert) + Q8_0 Linears + Q8_0 decode head (0.39 GB).
+    constexpr double elems = 1536.0 * 1536.0;
+    constexpr double expert_bytes = 3.0 * elems * 68.0 / 128.0;
+    MoeVerifyBytes m;
+    m.per_row_gb = 0.046;
+    m.fixed_gb = 7.20 - m.per_row_gb;
+    m.expert_gb = expert_bytes * 1e-9;
+    m.experts = 512U;
+    m.top_k = 16U;
+    m.moe_layers = 41U;
+    return m;
+}
+
 double expected_emitted(double alpha, std::uint32_t rows) {
     double e = 0.0, a = 1.0;
     for (std::uint32_t i = 0; i < rows; ++i) {
@@ -359,6 +429,18 @@ double prior_reads(const MoeVerifyCost& c, std::uint32_t rows) {
 
 double verify_ms(const MoeVerifyCost& c, std::uint32_t rows, double reads) {
     return c.fixed_ms + double(c.trips) * c.trip_ms + c.per_row_ms * double(rows) + c.per_expert_ms * reads;
+}
+
+void BlockDrafter::bind_moe_fit(const MoeVerifyCost& seed) {
+    const auto& cfg = arbiter_.config();
+    if (config_.frozen_prices || !cfg.fixed_verify_ms.empty() || cfg.learn_costs ||
+        cfg.mode != ArbiterMode::Adaptive || cfg.windows.back() > MoeVerifyFit::max_rows) return;
+    fit_verify_ = [fit = MoeVerifyFit(seed)](Arbiter& arbiter, std::uint32_t rows, double ms) mutable {
+        const auto skipped = fit.skipped();
+        fit.observe(rows, ms);
+        if (fit.skipped() != skipped) return;
+        for (auto width : arbiter.config().windows) arbiter.seed_cost(width, fit.verify_ms(width));
+    };
 }
 
 MoeVerifyFit::MoeVerifyFit(const MoeVerifyCost& seed, MoeFitConfig config) : seed_(seed), config_(config) {

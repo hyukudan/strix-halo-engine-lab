@@ -62,7 +62,7 @@ int main() {
     CHECK(throws([] { (void)ss::make_row_slot_map({G{0, 2, 0, 0}, G{1, 1, 3, 0}}, 4, 100); }));      // row gap
     CHECK(throws([] { (void)ss::make_row_slot_map({G{0, 0, 0, 0}}, 4, 100); }));                     // empty group
     CHECK(throws([] { (void)ss::make_row_slot_map({G{0, 2, 0, 99}}, 4, 100); }));                    // past capacity
-    CHECK(throws([] { (void)ss::make_row_slot_map({G{0, 9, 0, 0}, G{1, 8, 9, 0}}, 4, 100); }));      // 17 rows
+    CHECK(throws([] { (void)ss::make_row_slot_map({G{0, 33, 0, 0}, G{1, 32, 33, 0}}, 4, 100); }));    // 65 rows (> kRowMapRows)
     CHECK(throws([] { (void)ss::make_row_slot_map({G{0, 1, 0, 0}}, 65536, 65536); }));               // 32-bit cache rows
     CHECK(ss::make_row_slot_map({G{0, 1, 0, 0}}, 65535, 65536).cache_row0[0] == 0U);
     CHECK(throws([] { (void)ss::make_row_slot_map(nullptr, 1, 4, 100); }));
@@ -71,8 +71,17 @@ int main() {
     // A sparse, very large cache does not require a per-slot allocation.
     const auto sparse = ss::make_row_slot_map({G{max_u32 - 1U, 1, 0, 0}}, max_u32, 1);
     CHECK(sparse.rows == 1 && sparse.groups == 1 && sparse.cache_row0[0] == max_u32 - 1U);
-    const auto full = ss::make_row_slot_map({G{0, 8, 0, 0}, G{1, 8, 8, 0}}, 2, 8);
-    CHECK(full.rows == 16 && full.groups == 2 && full.pos[15] == 7 && full.cache_row0[15] == 8);
+    const auto full = ss::make_row_slot_map({G{0, 32, 0, 0}, G{1, 32, 32, 0}}, 2, 32);
+    CHECK(full.rows == 64 && full.groups == 2 && full.pos[63] == 31 && full.cache_row0[63] == 32);
+    std::vector<G> wide_groups;
+    wide_groups.reserve(ss::kRowMapRows);
+    for (std::uint32_t s = 0; s < ss::kRowMapRows; ++s) wide_groups.push_back(G{s, 1U, s, s});
+    const auto full_groups = ss::make_row_slot_map(wide_groups, ss::kRowMapRows, 100);
+    CHECK(full_groups.rows == ss::kRowMapRows && full_groups.groups == ss::kRowMapRows &&
+          full_groups.pos[ss::kRowMapRows - 1U] == ss::kRowMapRows - 1U &&
+          full_groups.group_of[ss::kRowMapRows - 1U] == ss::kRowMapRows - 1U);
+    wide_groups.push_back(G{ss::kRowMapRows, 1U, ss::kRowMapRows, 0U});
+    CHECK(throws([&] { (void)ss::make_row_slot_map(wide_groups, ss::kRowMapRows + 1U, 100); }));       // 65 groups
     std::puts("slot_row_map_tests: OK");
     return 0;
 }

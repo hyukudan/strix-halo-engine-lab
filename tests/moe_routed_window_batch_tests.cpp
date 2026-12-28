@@ -9,7 +9,7 @@ namespace {
 constexpr bool supported_windows() {
     using strix::moe::routed_window_single_read_supported;
     for (std::uint32_t rows = 0; rows <= 128U; ++rows) {
-        const bool expected = rows == 16U || rows == 32U;
+        const bool expected = rows == 8U || rows == 16U || rows == 32U;
         if (routed_window_single_read_supported(rows, true, false) != expected ||
             routed_window_single_read_supported(rows, false, false) ||
             routed_window_single_read_supported(rows, true, true)) return false;
@@ -152,7 +152,7 @@ int main() {
         std::cerr << "Routed-window batch contract failed\n";
         return 1;
     }
-    std::cout << "ROUTED_WINDOW_BATCH PASS rows=16,32 experts=512 assignments=320 cap=16\n";
+    std::cout << "ROUTED_WINDOW_BATCH PASS rows=8,16,32 experts=512 assignments=320 cap=16\n";
     for (const std::uint32_t rows : {8U, 16U, 32U}) {
         DeadBlockCount count, failed;
         for (std::uint32_t seed = 1; seed <= 64U; ++seed) {
@@ -170,7 +170,7 @@ int main() {
         return 1;
     }
     std::cout << "ROUTED_WINDOW_WORKSPACE_IDENTITY PASS window=same cohort=any-owner\n";
-    for (const std::uint32_t rows : {16U, 32U}) {
+    for (const std::uint32_t rows : {8U, 16U, 32U}) {
         std::uint64_t batches = 0, single = 0;
         for (std::uint32_t seed = 1; seed <= 64U; ++seed)
             if (!singletons(rows, seed, batches, single)) {

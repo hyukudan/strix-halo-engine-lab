@@ -26,10 +26,11 @@ struct FakePrefill {
     std::uint64_t max_positions() const { return 64U; }
     std::uint64_t capacity(qp::SessionId) const { return max_positions(); }
     std::uint64_t length(qp::SessionId session) const { return lengths.at(session); }
-    bool mtp_deferred(qp::SessionId) const { return false; }
+    bool mtp_deferred(qp::SessionId session) const { return session < deferred.size() && deferred[session] != 0; }
     void mtp_settle(qp::SessionId) {}
 
     qp::Draft draft(qp::SessionId id, std::uint32_t pending, std::uint32_t depth, float) const {
+        ++serial_draft_calls;
         qp::Draft out;
         auto position = length(id);
         for (std::uint32_t d = 0; d < depth; ++d, ++position) {
@@ -43,10 +44,11 @@ struct FakePrefill {
 
     std::vector<qp::Draft> draft_cohort(const std::vector<qp::DraftRequest>& requests) {
         check(requests.size() <= qc::kWindowRows, "MTP batch exceeds the engine owner");
+        ++draft_cohort_calls;
         if (requests.size() > 1U) ++batched_draft_passes;
         std::vector<qp::Draft> out;
         for (const auto& request : requests) {
-            check(request.depth != 0U, "costed batches must contain active chains");
+            check(request.depth != 0U, "batched MTP requests must contain only active chains");
             out.push_back(draft(request.session, request.pending, request.depth, request.min_probability));
         }
         return out;
@@ -78,8 +80,11 @@ struct FakePrefill {
     }
 
     std::vector<std::uint64_t> lengths;
+    std::vector<char> deferred;
     std::vector<std::pair<qp::SessionId, std::uint32_t>> staged;
     std::uint32_t batched_draft_passes = 0;
+    std::uint32_t draft_cohort_calls = 0;
+    mutable std::uint32_t serial_draft_calls = 0;
 };
 
 std::uint32_t target_count(std::uint32_t lane) { return 12U + lane % 7U; }
@@ -131,10 +136,50 @@ void cost_changes_depth() {
     check(std::accumulate(expensive.rows.begin(), expensive.rows.end(), 0U) == 32U,
           "MTP proposal cost must make an unprofitable round plain");
 }
+void sparse_uncosted_draft_batch_compacts() {
+    // Default uncosted path (round_cost == nullptr) with > kWindowRows lanes where only lanes 0 and 8
+    // have active MTP chains (lanes 1..7 are deferred): both active chains must compact into ONE
+    // batched draft_cohort call rather than splitting into two 1-chain serial fallbacks.
+    constexpr std::uint32_t sessions = 10U;
+    FakePrefill batched(sessions), serial(sessions);
+    batched.deferred.assign(sessions, 1);
+    batched.deferred[0] = 0;
+    batched.deferred[8] = 0;
+    serial.deferred = batched.deferred;
+
+    std::vector<qc::Stream> lanes_batched, lanes_serial;
+    for (std::uint32_t i = 0; i < sessions; ++i) {
+        lanes_batched.push_back({.session = i, .pending = 40U + i, .position = batched.length(i), .tokens_left = 10U});
+        lanes_serial.push_back({.session = i, .pending = 40U + i, .position = serial.length(i), .tokens_left = 10U});
+    }
+    qc::StepOptions opts_batched;
+    opts_batched.mtp = true;
+    opts_batched.depth = 3U;
+    opts_batched.budget = qc::kMaxWindowRows;
+    opts_batched.wide_rule = 0;
+    opts_batched.draft_batch = 1;
+    opts_batched.round_cost = nullptr;
+
+    qc::StepOptions opts_serial = opts_batched;
+    opts_serial.draft_batch = 0;
+
+    const auto r_batched = qc::step(batched, lanes_batched, opts_batched);
+    const auto r_serial = qc::step(serial, lanes_serial, opts_serial);
+
+    check(batched.draft_cohort_calls == 1U && batched.batched_draft_passes == 1U,
+          "sparse active chains across >8 lanes must compact into one batched draft_cohort call");
+    check(serial.draft_cohort_calls == 0U && serial.serial_draft_calls == 2U,
+          "draft_batch=0 must fall back to serial per-session draft()");
+    for (std::uint32_t i = 0; i < sessions; ++i) {
+        check(r_batched[i].tokens == r_serial[i].tokens, "batched and serial sparse draft tokens differ");
+        check(r_batched[i].drafted == r_serial[i].drafted, "batched and serial sparse draft counts differ");
+    }
+}
 }  // namespace
 
 int main() {
     cost_changes_depth();
+    sparse_uncosted_draft_batch_compacts();
     for (const std::uint32_t width : {1U, 2U, 4U, 8U, 16U, 32U}) {
         const auto plain = run(width, false);
         const auto spec = run(width, true);

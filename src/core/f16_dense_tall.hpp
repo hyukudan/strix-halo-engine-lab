@@ -32,8 +32,10 @@
 #include <hip/hip_runtime.h>
 #include "strix/hip/legacy_launch.hpp"
 #include "../hip/weight/arch/gfx1151_sources.hpp"
+#include "f16_dense_tall_plan.hpp"
 #include "f16_hilo_math.hpp"
 #include "register_schedule.hpp"
+#include "lowprec_hip/wmma_fragment.hpp"
 
 #include <concepts>
 #include <cstddef>
@@ -55,6 +57,7 @@ struct DeviceStorageDeleter {
 template <class T> using DeviceStorage = std::unique_ptr<T, DeviceStorageDeleter>;
 
 using Half16 = _Float16 __attribute__((ext_vector_type(16)));
+using Short16 = short __attribute__((ext_vector_type(16)));
 using Float8 = float __attribute__((ext_vector_type(8)));
 using Float4 = float __attribute__((ext_vector_type(4)));
 using U4 = std::uint32_t __attribute__((ext_vector_type(4)));
@@ -118,15 +121,19 @@ constexpr bool b_ring_ok(unsigned tc, unsigned ahead) {
     }
     return true;
 }
-static_assert(b_ring_ok(1, 1) && b_ring_ok(2, 2) && b_ring_ok(4, 2) && b_ring_ok(16, 2) && b_ring_ok(16, 3));
+static_assert(b_ring_ok(1, 1) && b_ring_ok(2, 2) && b_ring_ok(4, 2) && b_ring_ok(8, 2) && b_ring_ok(16, 2) && b_ring_ok(16, 3));
 // B fragment as 8 dwords (two 16-byte LDS loads), bit-cast to 16 halves only as the WMMA operand: a <16 x half> value
 // held across the ring makes gfx11 true16 codegen split and re-pack every dword (v_lshrrev_b32 16 + v_mov_b16 .h per
 // dword: 16 no-op VALU per WMMA, measured 1,026 of 1,458 VALU per 64 WMMA in the q8a8 loop). Bits identical either way
 // (the same fix as tiled_core.hpp / f16_tile_gemm.hpp / hip_moe_prefill_core2.inc).
-typedef std::uint32_t Frag __attribute__((ext_vector_type(8), aligned(16)));
+using wmma_lds::Frag;
 __device__ __forceinline__ Frag staged_fragment(const std::uint32_t* p) {
-    struct { U4 l, h; } v{*reinterpret_cast<const U4*>(p), *reinterpret_cast<const U4*>(p + 4)};
-    return __builtin_bit_cast(Frag, v);
+    return wmma_lds::staged_fragment<U4>(p);
+}
+template <bool Bf16>
+__device__ __forceinline__ Float8 wmma_16x16x16(const std::conditional_t<Bf16, Short16, Half16>& a, const Frag& b, Float8 acc) {
+    if constexpr (Bf16) return STRIX_HIP_WMMA_BF16(a, __builtin_bit_cast(Short16, b), acc);
+    else return STRIX_HIP_WMMA_F16(a, __builtin_bit_cast(Half16, b), acc);
 }
 }  // namespace detail
 
@@ -144,23 +151,38 @@ __device__ __forceinline__ Frag staged_fragment(const std::uint32_t* p) {
 //     CTAs of one row block are dispatched together and share its x through L2: x is read from memory about once,
 //     not once per column block. Same bits. For launches with several column blocks whose x exceeds the caches
 //     (measured on the MiniMax index projection, 6 column blocks, 4096 rows: x re-streamed per block at rows-fast).
+// kBf16Wmma = true: use native BF16 16x16x16 WMMA (Short16 operands, exact BF16 weights) instead of FP16 WMMA.
+template <class C> inline constexpr bool kBf16Wmma = false;
+template <class C> requires requires { C::kBf16Wmma; } inline constexpr bool kBf16Wmma<C> = C::kBf16Wmma;
+// kSingleStage = true: loop one stage (kStageUnits) per iteration instead of two (kPanelUnits = 8U), admitting
+// in % StageK == 0 (e.g. in % 64 == 0 such as MLA K_b 192) with the exact same ascending K16 WMMA chain.
+template <class C> inline constexpr bool kSingleStage = false;
+template <class C> requires requires { C::kSingleStage; } inline constexpr bool kSingleStage<C> = C::kSingleStage;
+template <class C> using AFrag = std::conditional_t<kBf16Wmma<C>, Short16, Half16>;
+
 template <class C> concept ColsStage = requires(const C& c, U4* nb) { c.stage(0U, 0U, 0U, nb); };
-template <class C> concept ColsFragment = requires(const C& c) { { c.fragment(0U, 0U) } -> std::same_as<Half16>; };
+template <class C> concept ColsFragment = requires(const C& c) { { c.fragment(0U, 0U) } -> std::same_as<AFrag<C>>; };
 template <class C> concept ColsFragmentSplit =
-    ColsFragment<C> && requires(const C& c) { { c.fragment_half(c.fragment_load(0U, 0U)) } -> std::same_as<Half16>; };
+    ColsFragment<C> && requires(const C& c) { { c.fragment_half(c.fragment_load(0U, 0U)) } -> std::same_as<AFrag<C>>; };
 //   stage_load(tile, col, unit) -> raw, stage_decode(raw, nb) (optional, both or neither): stage() split in its
 //     global loads and its arithmetic. The core issues the loads after the stage's second barrier and decodes after
 //     the stage's WMMAs, so the load latency hides behind them (stage() must equal stage_decode(stage_load())).
 template <class C> concept ColsStageSplit = requires(const C& c, U4* nb) { c.stage_decode(c.stage_load(0U, 0U, 0U), nb); };
-//   fragment_lo(row, unit) -> Half16 with C::kHiLoBlockUnits and C::kHiLoUnscale (all three or none): hi/lo operand
+//   fragment_lo(row, unit) -> AFrag with C::kHiLoBlockUnits and C::kHiLoUnscale (all three or none): hi/lo operand
 //     split (f16_hilo_math.hpp). The A fragment of the other hooks (or of x) is the high operand, fragment_lo the low
 //     one; the core runs a second chain per tile on the low operand with the same B fragments and stores the merged
 //     value (unscale; kHiLoBlockUnits 0 = unblocked, else a multiple of 8 k units, the core's iteration).
+//   fragment_lo_half(raw) (optional, with ColsFragmentSplit): derives the low operand from the already-loaded raw
+//     activation words without re-reading x.
 template <class C> concept ColsHiLo = requires(const C& c) {
-    { c.fragment_lo(0U, 0U) } -> std::same_as<Half16>;
+    { c.fragment_lo(0U, 0U) } -> std::same_as<AFrag<C>>;
     { C::kHiLoBlockUnits } -> std::convertible_to<unsigned>;
     { C::kHiLoUnscale } -> std::convertible_to<float>;
 };
+template <class C> concept ColsHiLoSplit =
+    ColsHiLo<C> && ColsFragmentSplit<C> && requires(const C& c) {
+        { c.fragment_lo_half(c.fragment_load(0U, 0U)) } -> std::same_as<AFrag<C>>;
+    };
 namespace detail {
 // Low chains and block sums of a ColsHiLo policy; empty (no state, no code) for every other policy.
 template <class C, unsigned TC> struct HiLoChains {};
@@ -235,7 +257,7 @@ template <class S> concept PairStoreMode = requires(S& s, const typename S::Tile
 template <unsigned TC, unsigned StageK = 64U> struct alignas(16) Storage {
     std::uint32_t w[16U * TC][StageK / 2U + 4U];
 };
-static_assert(sizeof(Storage<16>) == 36864 && sizeof(Storage<4>) == 9216 && sizeof(Storage<1>) == 2304);
+static_assert(sizeof(Storage<16>) == 36864 && sizeof(Storage<8>) == 18432 && sizeof(Storage<4>) == 9216 && sizeof(Storage<1>) == 2304);
 // LDS of a kStageA launch: the weight stage plus the A stage, row r's 64 FP16 k values at a[r], the weight stage's pitch
 // (36 dwords: a wave's 16 rows rotate through all 64 banks, conflict-free b128 reads). 128 rows: 55,296 bytes.
 template <unsigned TC, unsigned CtaRows, unsigned StageK = 64U> struct alignas(16) StorageA : Storage<TC, StageK> {
@@ -283,6 +305,98 @@ inline bool tail_policy() {
     static const bool on = envcfg::flag("STRIX_F16_DENSE_TAIL", true);
     return on;
 }
+// STRIX_F16_DENSE_R16_WMMA (default on; 0 = incumbent 8-wave 128-row CTA): specialized M<=16 (one WMMA row tile)
+// zero-LDS, zero-barrier register-streaming dense FP16 WMMA core. Bit-identical to core<TC>.
+inline bool r16_wmma_enabled() {
+    static const bool on = envcfg::flag("STRIX_F16_DENSE_R16_WMMA", true);
+    return on;
+}
+inline constexpr unsigned kR16Waves = 2U;  // 2 waves x 1 column tile = 32 outputs/CTA (16 outputs/wave)
+
+// Specialized M <= 16 (one 16x16x16 FP16 WMMA row tile) core: zero LDS and zero barriers. Every wave owns one column
+// tile (16 outputs) and decodes its own lane's column weights directly into registers, avoiding the 7/8 idle waves and
+// LDS roundtrip of core<TC> at nr <= 16. Every output runs the exact same ascending K16 WMMA chain from +0 as core<TC>.
+template <unsigned R16Waves = kR16Waves, bool UseHalf = false, class Cols, class Store = RawStore>
+__device__ __forceinline__ void core_r16(const float* x, unsigned in, unsigned nr, unsigned total_tiles, Cols cols, Store store = {}) {
+    static_assert(!ColsHiLo<Cols>, "hi/lo policies keep core<TC>");
+    const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U, c = lane & 15U;
+    const unsigned tile = blockIdx.x * R16Waves + wave;
+    if (tile >= total_tiles) return;
+    const unsigned units = detail::uni(in) / 16U;
+    const auto* xb = reinterpret_cast<const unsigned char*>(detail::uniform(x));
+    const std::uint32_t xr = c < nr ? c : 0U, xo = xr * in * 4U;
+    const auto frag_load = [&](unsigned unit) __attribute__((always_inline)) {
+        if constexpr (ColsFragmentSplit<Cols>) return cols.fragment_load(xr, unit);
+        else if constexpr (ColsFragment<Cols>) return cols.fragment(xr, unit);
+        else return detail::row_raw(xb, xo + unit * 64U);
+    };
+    const auto frag_half = [&](const auto& raw) __attribute__((always_inline)) {
+        if constexpr (ColsFragmentSplit<Cols>) return cols.fragment_half(raw);
+        else if constexpr (ColsFragment<Cols>) return raw;
+        else return detail::row_half(raw);
+    };
+    Float8 acc{};
+    auto ar = frag_load(0U);
+    if constexpr (UseHalf && ColsStageHalf<Cols>) {
+        auto sraw = cols.stage_half_load(tile, c, 0U);
+        for (unsigned u0 = 0; u0 < units; u0 += 2U) {
+            U4 nb[4];
+            cols.stage_half_decode(sraw, nb);
+            const bool more = u0 + 2U < units;
+            if (more) sraw = cols.stage_half_load(tile, c, u0 + 2U);
+#pragma unroll
+            for (unsigned kk = 0; kk < 2U; ++kk) {
+                const Half16 a = frag_half(ar);
+                if (kk + 1U < 2U || more) ar = frag_load(u0 + kk + 1U);
+                const struct { U4 l, h; } b{nb[2U * kk], nb[2U * kk + 1U]};
+                acc = STRIX_HIP_WMMA_F16(a, __builtin_bit_cast(Half16, b), acc);
+            }
+        }
+    } else if constexpr (ColsStageSplit<Cols>) {
+        auto sraw = cols.stage_load(tile, c, 0U);
+        for (unsigned u0 = 0; u0 < units; u0 += 4U) {
+            U4 nb[8];
+            cols.stage_decode(sraw, nb);
+            const bool more = u0 + 4U < units;
+            if (more) sraw = cols.stage_load(tile, c, u0 + 4U);
+#pragma unroll
+            for (unsigned kk = 0; kk < 4U; ++kk) {
+                const Half16 a = frag_half(ar);
+                if (kk + 1U < 4U || more) ar = frag_load(u0 + kk + 1U);
+                const struct { U4 l, h; } b{nb[2U * kk], nb[2U * kk + 1U]};
+                acc = STRIX_HIP_WMMA_F16(a, __builtin_bit_cast(Half16, b), acc);
+            }
+        }
+    } else {
+        const auto* wp = ColsStage<Cols> ? nullptr : reinterpret_cast<const unsigned char*>(cols.tile(tile).w) +
+                                                         static_cast<std::size_t>(c) * in * 2U;
+        for (unsigned u0 = 0; u0 < units; u0 += 4U) {
+            U4 nb[8];
+            if constexpr (ColsStage<Cols>) cols.stage(tile, c, u0, nb);
+            else ::strix::weight::hip::RawF16Source::stage(wp, u0, nb);
+            const bool more = u0 + 4U < units;
+#pragma unroll
+            for (unsigned kk = 0; kk < 4U; ++kk) {
+                const Half16 a = frag_half(ar);
+                if (kk + 1U < 4U || more) ar = frag_load(u0 + kk + 1U);
+                const struct { U4 l, h; } b{nb[2U * kk], nb[2U * kk + 1U]};
+                acc = STRIX_HIP_WMMA_F16(a, __builtin_bit_cast(Half16, b), acc);
+            }
+        }
+    }
+    store.run([&](auto& s) __attribute__((always_inline)) {
+        const ColumnTile ct = cols.tile(tile);
+        if (detail::uni(ct.live ? 1U : 0U)) {
+            const auto st = s.open(tile, ct, c);
+#pragma unroll
+            for (unsigned j = 0; j < 8U; ++j) {
+                const unsigned r = 2U * j + (lane >> 4U);
+                if (r < nr) s.put(st, r, acc[j]);
+            }
+        }
+        s.close();
+    });
+}
 
 template <unsigned TC, class Cols, class Store = RawStore, unsigned StageK>
 __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, Cols cols, Storage<TC, StageK>& lds, Store store = {},
@@ -291,7 +405,8 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
     constexpr unsigned RowTiles = kWaveRowTiles<Cols>;
     constexpr unsigned Groups = TC / WaveTiles, RowWaves = kCtaWaves<Cols> / Groups;
     static_assert(TC % WaveTiles == 0U && kCtaWaves<Cols> % Groups == 0U);
-    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 16 || (TC == 8 && Groups > 1U));
+    static_assert(legal_cta_geometry(kCtaWaves<Cols>, TC),
+                  "f16_dense_tall::core requires Wave32 CTA with 32 * kWaves >= 16 * TC stager threads");
     // the 2- and 4-row-tile limits are asserted in their own store branch below; 4 row tiles read A from the A stage only
     static_assert(RowTiles == 1U || RowTiles == 2U || (RowTiles == 4U && kStageA<Cols>));
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U, c = lane & 15U;
@@ -343,7 +458,8 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
     Float8 acc[RowTiles * WaveTiles] = {};  // row tile rt, column tile t: acc[rt * WaveTiles + t]
     [[maybe_unused]] detail::HiLoChains<Cols, WaveTiles> hl;  // ColsHiLo only: low chains and block sums
 
-    constexpr unsigned kPanelUnits = 8U, kStageUnits = StageK / 16U;
+    constexpr unsigned kStageUnits = StageK / 16U;
+    constexpr unsigned kPanelUnits = kSingleStage<Cols> ? kStageUnits : 8U;
     constexpr bool Panel = Groups > 1U && RowTiles == 1U;
     // Two row tiles: each B fragment covers two WMMAs, so one fragment ahead keeps the same LDS lead (fewer VGPRs).
     constexpr bool LateLoads = kStageA<Cols> && StageK == 32U && kStageLate<Cols>;  // see kStageLate
@@ -356,10 +472,11 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
     [[maybe_unused]] std::uint32_t (*lda)[StageK / 2U + 4U] = nullptr;
     [[maybe_unused]] unsigned sa_row = 0U, sa_unit = 0U, sa_xr = 0U, la_row = 0U;
     if constexpr (StageA) {
-        static_assert(ColsFragmentSplit<Cols> && !Panel && !ColsHiLo<Cols> && (StageK == 64U || (StageK == 32U && ColsStageHalf<Cols>)));
+        static_assert(ColsFragmentSplit<Cols> && !Panel && !ColsHiLo<Cols> && CtaRows % 64U == 0U &&
+                      (StageK == 64U || (StageK == 32U && ColsStageHalf<Cols>)));
         lda = static_cast<StorageA<TC, CtaRows, StageK>&>(lds).a;
         sa_row = tid % CtaRows;
-        sa_unit = (kStageUnits / 2U) * (tid / CtaRows);  // 64-k stage: units 0 or 2 (and + 1); 32-k stage: unit 0 or 1
+        sa_unit = detail::uni((kStageUnits / 2U) * (tid / CtaRows));  // wave-uniform: 64-k stage 0/2, 32-k stage 0/1
         sa_xr = rblock * CtaRows + sa_row < nr ? rblock * CtaRows + sa_row : 0U;  // the in-register path's row rule
         la_row = (wave / Groups) * (16U * RowTiles) + c;                          // the lane's row inside the A stage
     }
@@ -373,18 +490,21 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
         return __builtin_bit_cast(Half16, detail::staged_fragment(&lda[la_row + offset][kk * 8U]));
     };
     const auto multiply_unit = [&](unsigned u0, unsigned kk, bool more) __attribute__((always_inline)) {
-        Half16 a;
+        using FragA = AFrag<Cols>;
+        constexpr bool Bf16 = kBf16Wmma<Cols>;
+        FragA a;
         if constexpr (StageA) a = staged_a(kk, 0U);
         else a = Panel ? frag_half(frag_load(u0 + kk)) : frag_half(ar);
-        [[maybe_unused]] Half16 a1;
+        [[maybe_unused]] FragA a1;
         if constexpr (RowTiles >= 2U) {
             if constexpr (StageA) a1 = staged_a(kk, 16U);
             else a1 = frag_half(ar1);
         }
-        [[maybe_unused]] Half16 a23[2];  // row tiles 2 and 3 of a 4-row-tile wave (A stage only)
+        [[maybe_unused]] FragA a23[2];  // row tiles 2 and 3 of a 4-row-tile wave (A stage only)
         if constexpr (RowTiles == 4U) a23[0] = staged_a(kk, 32U), a23[1] = staged_a(kk, 48U);
-        [[maybe_unused]] Half16 al;
-        if constexpr (ColsHiLo<Cols>) al = cols.fragment_lo(xr, u0 + kk);
+        [[maybe_unused]] FragA al;
+        if constexpr (ColsHiLoSplit<Cols>) al = cols.fragment_lo_half(ar);
+        else if constexpr (ColsHiLo<Cols>) al = cols.fragment_lo(xr, u0 + kk);
         if constexpr (!Panel && !StageA) {
             if (kk + 1U < kStageUnits || more) {
                 ar = frag_load(u0 + kk + 1U);
@@ -397,26 +517,26 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
             for (unsigned t = 0; t < WaveTiles; ++t) {
                 const auto b = detail::staged_fragment(&lds.w[16U * (tile_first + t) + c][kk * 8U]);
                 detail::sched_fence();
-                acc[t] = STRIX_HIP_WMMA_F16(a, __builtin_bit_cast(Half16, b), acc[t]);
+                acc[t] = detail::wmma_16x16x16<Bf16>(a, b, acc[t]);
                 detail::sched_fence();
             }
         } else {
-            detail::Frag b[kAhead + 1U];  // 8 dwords each; Half16 only at the WMMA (see staged_fragment)
+            detail::Frag b[kAhead + 1U];  // 8 dwords each; Half16/Short16 only at the WMMA (see staged_fragment)
 #pragma unroll
             for (unsigned t = 0; t < kAhead; ++t) b[t] = detail::staged_fragment(&lds.w[16U * (tile_first + t) + c][kk * 8U]);
             detail::sched_fence();
 #pragma unroll
             for (unsigned t = 0; t < WaveTiles; ++t) {
                 if (t + kAhead < WaveTiles) b[(t + kAhead) % (kAhead + 1U)] = detail::staged_fragment(&lds.w[16U * (tile_first + t + kAhead) + c][kk * 8U]);
-                acc[t] = STRIX_HIP_WMMA_F16(a, __builtin_bit_cast(Half16, b[t % (kAhead + 1U)]), acc[t]);
+                acc[t] = detail::wmma_16x16x16<Bf16>(a, b[t % (kAhead + 1U)], acc[t]);
                 // the same B fragment, second row tile (its own chain: same operands as a one-row-tile wave's)
                 if constexpr (RowTiles >= 2U)
-                    acc[WaveTiles + t] = STRIX_HIP_WMMA_F16(a1, __builtin_bit_cast(Half16, b[t % (kAhead + 1U)]), acc[WaveTiles + t]);
+                    acc[WaveTiles + t] = detail::wmma_16x16x16<Bf16>(a1, b[t % (kAhead + 1U)], acc[WaveTiles + t]);
                 if constexpr (RowTiles == 4U) {  // row tiles 2 and 3: their own chains on the same B fragment
-                    acc[2U * WaveTiles + t] = STRIX_HIP_WMMA_F16(a23[0], __builtin_bit_cast(Half16, b[t % (kAhead + 1U)]), acc[2U * WaveTiles + t]);
-                    acc[3U * WaveTiles + t] = STRIX_HIP_WMMA_F16(a23[1], __builtin_bit_cast(Half16, b[t % (kAhead + 1U)]), acc[3U * WaveTiles + t]);
+                    acc[2U * WaveTiles + t] = detail::wmma_16x16x16<Bf16>(a23[0], b[t % (kAhead + 1U)], acc[2U * WaveTiles + t]);
+                    acc[3U * WaveTiles + t] = detail::wmma_16x16x16<Bf16>(a23[1], b[t % (kAhead + 1U)], acc[3U * WaveTiles + t]);
                 }
-                if constexpr (ColsHiLo<Cols>) hl.lo[t] = STRIX_HIP_WMMA_F16(al, __builtin_bit_cast(Half16, b[t % (kAhead + 1U)]), hl.lo[t]);
+                if constexpr (ColsHiLo<Cols>) hl.lo[t] = detail::wmma_16x16x16<Bf16>(al, b[t % (kAhead + 1U)], hl.lo[t]);
 #if defined(STRIX_WFMT_CAPTURE) && STRIX_WFMT_CAPTURE
                 if constexpr (requires { cols.capture_partial(acc[t]); }) cols.capture_partial(acc[t]);
 #endif
@@ -524,24 +644,35 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
                 detail::sched_fence();
                 multiply_stage(u0, more);
                 if constexpr (LateLoads) {  // the same loads, issued after the WMMAs (kStageLate)
+                    static_assert(16U * TC == 32U * kCtaWaves<Cols>, "kStageLate expects every CTA thread to stage");
                     detail::sched_fence();
-                    if (stager && more) sraw = cols.stage_half_load(stile, tid & 15U, u0 + kStageUnits);
-                    if (more) sa_r0 = cols.fragment_load(sa_xr, u0 + kStageUnits + sa_unit);
-                }
-                if constexpr (HalfStage) {
-                    cols.stage_half_decode(sraw, nb);
-                } else if constexpr (ColsStageSplit<Cols>) {
-                    if constexpr (DecodeAlways) cols.stage_decode(sraw, nb);
-                    else if (stager && more) cols.stage_decode(sraw, nb);
-                }
-                if constexpr (StageA) {
-                    sa_h0 = cols.fragment_half(sa_r0);
-                    if constexpr (!HalfStage) sa_h1 = cols.fragment_half(sa_r1);
+                    // Local raw values (not loop-carried sraw) keep the 9-VGPR weight buffer out of the WMMA live set.
+                    // Branchless un re-issues u0 on the last stage (in-bounds, cached, never stored) so weight and A8
+                    // loads issue together in one burst before any s_waitcnt/decode; inner unrolled stages are always < units.
+                    const unsigned un = (s + 1U < kPanelUnits / kStageUnits || more) ? u0 + kStageUnits : u0;
+                    const auto late_sraw = cols.stage_half_load(stile, tid & 15U, un);
+                    const auto late_sa_r0 = cols.fragment_load(sa_xr, un + sa_unit);
+                    detail::sched_fence();
+                    cols.stage_half_decode(late_sraw, nb);
+                    sa_h0 = cols.fragment_half(late_sa_r0);
+                } else {
+                    if constexpr (HalfStage) {
+                        cols.stage_half_decode(sraw, nb);
+                    } else if constexpr (ColsStageSplit<Cols>) {
+                        if constexpr (DecodeAlways) cols.stage_decode(sraw, nb);
+                        else if (stager && more) cols.stage_decode(sraw, nb);
+                    }
+                    if constexpr (StageA) {
+                        sa_h0 = cols.fragment_half(sa_r0);
+                        if constexpr (!HalfStage) sa_h1 = cols.fragment_half(sa_r1);
+                    }
                 }
             }
         }
         // Hi/lo blocked: after every kHiLoBlockUnits units and the last one, s = s + (h + l * unscale), chains to +0.
         if constexpr (ColsHiLo<Cols>) {
+            static_assert(!kSingleStage<Cols> || Cols::kHiLoBlockUnits == 0U,
+                          "blocked ColsHiLo closes on 8-unit panels and is not paired with kSingleStage");
             if constexpr (Cols::kHiLoBlockUnits != 0U) {
                 if (f16_hilo::merge_after(base + 7U, units, Cols::kHiLoBlockUnits)) {
 #pragma unroll

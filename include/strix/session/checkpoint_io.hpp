@@ -15,6 +15,7 @@ namespace strix::session::checkpoint_io {
 enum class LockMode { blocking, nonblocking };
 // platform_default preserves the broad default lock and one-byte named locks.
 enum class LockRange { platform_default, first_byte };
+enum class LockAccess { exclusive, shared };
 enum class DirectIo { buffered, automatic };
 struct Options {
     bool durable = true;
@@ -56,7 +57,7 @@ public:
     // locks use a validated basename and the legacy one-byte Windows range.
     // Every lock inode is persistent: never unlink/recreate it during cleanup.
     DirectoryLock(const std::filesystem::path&, LockMode, const std::string& basename = ".session.lock",
-                  LockRange = LockRange::platform_default);
+                  LockRange = LockRange::platform_default, LockAccess = LockAccess::exclusive);
     ~DirectoryLock();
     DirectoryLock(const DirectoryLock&) = delete;
     DirectoryLock& operator=(const DirectoryLock&) = delete;

@@ -1,5 +1,6 @@
 #pragma once
 // Host-only envelope around the existing attention serializer. No CUDA dependency.
+#include "strix/env_flags.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/session/checkpoint_io.hpp"
 #include "strix/session/paired_disk_quota.hpp"
@@ -85,10 +86,10 @@ inline std::uint64_t host_memory(bool available) {
     return 0;
 }
 inline fs::path default_directory() {
-    const auto x=std::getenv("XDG_CACHE_HOME");if(x&&*x)return fs::path(x)/"strix-engine"/"sessions";
-    auto home=std::getenv("HOME");
+    const auto x=strix::envcfg::lookup_unrecorded("XDG_CACHE_HOME");if(x&&*x)return fs::path(x)/"strix-engine"/"sessions";
+    auto home=strix::envcfg::lookup_unrecorded("HOME");
 #ifdef _WIN32
-    if(!home||!*home)home=std::getenv("USERPROFILE");
+    if(!home||!*home)home=strix::envcfg::lookup_unrecorded("USERPROFILE");
 #endif
     return home&&*home?fs::path(home)/".cache"/"strix-engine"/"sessions":fs::path{};
 }
@@ -191,7 +192,7 @@ inline bool compat_operational(const std::string& arg) {
         "--ref","--seqs-file","--chats","--chat-prompt","--chat-steps","--steps",
         "--phases","--import-state","--residency-save","--residency-seed","--warm",
         "--draft-device","--session-cache","--session-disk","--session-ram-bytes",
-        "--session-max-parked","--session-dir","--session-disk-bytes"}) if(arg==option)return true;
+        "--prefix-ring-mb","--prefix-ring-dir","--session-max-parked","--session-dir","--session-disk-bytes"}) if(arg==option)return true;
     return false;
 }
 inline bool compat_environment(std::wstring v) {

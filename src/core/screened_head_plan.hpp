@@ -625,3 +625,27 @@ inline constexpr unsigned kRescoreResidentCapacity = 1024U;
 inline bool rescore_enabled() { return env_flag_default_on("STRIX_HEAD_RESCORE"); }
 
 }  // namespace strix::core::screened_head_plan
+
+// Q8_0 x A8 trait. Keep the high six bits of each signed byte and
+// reconstruct at the bin midpoint (q & ~3) + 1.5. Both dots use the SAME
+// rounded FP32 group multiplier m = half_scale * delta. For
+// B = sum_g |m_g| sum_k |x_gk|, the real dots differ by <= 1.5 B.
+// Group dots (including half-integer midpoints) are exactly representable.
+// At width <= 8192 each path has <= 1 product + 32 local + 8 cross-warp
+// adds. gamma(41) < 2.45e-6. Both reductions together cost <= 256 gamma B,
+// and B itself can be low by gamma B. 1.501 covers both and final rounding.
+// Slack exceeds 3 * 512 * FLT_MIN. Reject nonfinite or large B before
+// pruning so even partial sums (<=128 B) cannot overflow on accepted rows.
+namespace strix::core::screened_head_plan {
+struct Q8Window {
+    static constexpr unsigned lanes = 8;
+    static constexpr float radius = 1.501F, slack = 1.e-32F, limit = 1.e35F;
+    static constexpr bool admits(unsigned rows, unsigned width, unsigned n) {
+        return rows && rows <= (1U << 20) && rows % 16 == 0 && width <= kMaxWidth &&
+               screened_head::layout_supported(width, 6) && n && n <= lanes;
+    }
+    static constexpr std::size_t groups(unsigned rows, unsigned width) {
+        return std::size_t(rows) * (width / 32);
+    }
+};
+}  // namespace strix::core::screened_head_plan

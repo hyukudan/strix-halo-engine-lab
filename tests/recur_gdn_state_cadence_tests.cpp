@@ -89,6 +89,47 @@ void check_policy() {
     tags = tags && std::string(recurrent_state_cadence_name(RecurrentStateCadence::row)) == "row" &&
         std::string(recurrent_state_cadence_name(RecurrentStateCadence::window)) == "window";
     check(tags, "row keeps the incumbent contract tags; window has its own");
+
+    // Tier-aware promotion: EXACT / quality / baseline stay f32 + row; FAST promotes to bf16 + row;
+    // TURBO promotes to bf16 + window. Explicit overrides win (subject to tier admission) and unknown values throw.
+    const auto exact_p = recurrent_state_policy_for_tier(profile::Name::standard, false, nullptr, nullptr);
+    const auto quality_p = recurrent_state_policy_for_tier(profile::Name::quality, false, nullptr, nullptr);
+    const auto base_fast = recurrent_state_policy_for_tier(profile::Name::fast, true, nullptr, nullptr);
+    const auto base_turbo = recurrent_state_policy_for_tier(profile::Name::turbo, true, nullptr, nullptr);
+    for (const auto& p : {exact_p, quality_p, base_fast, base_turbo})
+        check(p.type == RecurrentStateType::f32 && p.cadence == RecurrentStateCadence::row && !p.fast &&
+                  std::string(p.origin) == "default" && !recurrent_state_rounds_each_row(p),
+              "EXACT / quality / baseline stay f32 + row");
+    const auto fast_p = recurrent_state_policy_for_tier(profile::Name::fast, false, nullptr, nullptr);
+    check(fast_p.type == RecurrentStateType::bf16 && fast_p.cadence == RecurrentStateCadence::row && fast_p.fast &&
+              std::string(fast_p.origin) == "profile" && recurrent_state_rounds_each_row(fast_p),
+          "FAST promotes unset state to bf16 + row (route-invariant)");
+    const auto turbo_p = recurrent_state_policy_for_tier(profile::Name::turbo, false, nullptr, nullptr);
+    check(turbo_p.type == RecurrentStateType::bf16 && turbo_p.cadence == RecurrentStateCadence::window && turbo_p.fast &&
+              std::string(turbo_p.origin) == "profile" && !recurrent_state_rounds_each_row(turbo_p),
+          "TURBO promotes unset state to bf16 + window (register carry)");
+    const auto turbo_f32 = recurrent_state_policy_for_tier(profile::Name::turbo, false, "f32", "window");
+    check(turbo_f32.type == RecurrentStateType::f32 && turbo_f32.cadence == RecurrentStateCadence::row && !turbo_f32.fast &&
+              std::string(turbo_f32.origin) == "explicit",
+          "explicit f32 opts out in TURBO and resolves window to row");
+    const auto turbo_row = recurrent_state_policy_for_tier(profile::Name::turbo, false, nullptr, "row");
+    check(turbo_row.type == RecurrentStateType::bf16 && turbo_row.cadence == RecurrentStateCadence::row &&
+              recurrent_state_rounds_each_row(turbo_row),
+          "explicit row cadence overrides TURBO window default");
+    const auto turbo_f16 = recurrent_state_policy_for_tier(profile::Name::turbo, false, "f16", nullptr);
+    check(turbo_f16.type == RecurrentStateType::f16 && turbo_f16.cadence == RecurrentStateCadence::window &&
+              !recurrent_state_rounds_each_row(turbo_f16),
+          "explicit 16-bit type in TURBO inherits window cadence");
+    const auto fast_f32 = recurrent_state_policy_for_tier(profile::Name::fast, false, "f32", nullptr);
+    check(fast_f32.type == RecurrentStateType::f32 && fast_f32.cadence == RecurrentStateCadence::row && !fast_f32.fast,
+          "explicit f32 opts out in FAST");
+    check(throws([] { (void)recurrent_state_policy_for_tier(profile::Name::standard, false, "bf16", nullptr); }) &&
+              throws([] { (void)recurrent_state_policy_for_tier(profile::Name::fast, false, nullptr, "window"); }) &&
+              throws([] { (void)recurrent_state_policy_for_tier(profile::Name::fast, false, "bf16", "window"); }) &&
+              throws([] { (void)recurrent_state_policy_for_tier(profile::Name::turbo, true, "bf16", "window"); }) &&
+              throws([] { (void)recurrent_state_policy_for_tier(profile::Name::turbo, false, "fp16", nullptr); }) &&
+              throws([] { (void)recurrent_state_policy_for_tier(profile::Name::turbo, false, nullptr, "rows"); }),
+          "tier-aware resolver fails closed on disallowed tiers and invalid values");
 }
 
 // ---- numerics --------------------------------------------------------------------------------------------------

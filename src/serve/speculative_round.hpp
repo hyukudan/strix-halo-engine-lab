@@ -548,6 +548,7 @@ public:
                 native_reply_->stages[1] = std::move(stage);
                 staging_alt_ = std::move(table);
                 slots_ = ReplySlotRing{2U};
+                histories_.disable_zero_copy();
             } catch (const std::exception&) {
                 // One slot: the lagged path reads synchronously.
             }

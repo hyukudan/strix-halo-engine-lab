@@ -80,6 +80,7 @@ struct RequestExtra {
 struct MinimaxApiOptions {
     strix::serve::DeploymentCallbacks deployment;
     std::uint64_t http_slots = 0;
+    bool concurrent_cohort = false;  // true only when CohortSession serves >= 2 concurrent slots
     bool session_enabled = false;
     std::string model_id = "minimax-m3.1-flash";
     std::uint32_t default_max_tokens = 4096;

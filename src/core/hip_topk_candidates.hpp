@@ -46,8 +46,9 @@ __global__ void first_nonzero_u32_kernel(const std::uint32_t* status, std::uint3
 
 __global__ void topk_candidates_f32_kernel(const float* logits, std::uint32_t vocab, std::uint32_t k,
                                            std::uint32_t* out_ids) {
-    __shared__ std::uint32_t hist[256];
-    __shared__ std::uint32_t scan[256];
+    constexpr std::uint32_t kBlock = 1024U;
+    __shared__ std::uint32_t hist[2048];
+    __shared__ std::uint32_t scan[kBlock];
     __shared__ std::uint32_t s_prefix;
     __shared__ std::uint32_t s_rem;
     __shared__ std::uint32_t s_out;
@@ -58,27 +59,52 @@ __global__ void topk_candidates_f32_kernel(const float* logits, std::uint32_t vo
     std::uint32_t* dst = out_ids + static_cast<std::size_t>(row_idx) * k;
 
     if (k >= vocab) {
-        for (std::uint32_t i = tid; i < vocab; i += 256U) dst[i] = i;
+        for (std::uint32_t i = tid; i < vocab; i += kBlock) dst[i] = i;
         return;
     }
 
-    std::uint32_t prefix = 0U;
-    std::uint32_t mask = 0U;
-    std::uint32_t rem = k;
+    // Pass 0: top 11 bits [31:21] (2048 bins) narrows the cutoff candidate set to ~0.3% of the vocabulary in one pass,
+    // cutting LDS atomic contention and making passes 1..3 (3 x 7 bits = 32 bits exact) nearly atomic-free.
+    hist[tid] = 0U;
+    hist[tid + kBlock] = 0U;
+    __syncthreads();
+    for (std::uint32_t i = tid; i < vocab; i += kBlock) {
+        atomicAdd(&hist[topk_float_desc_key(row[i]) >> 21U], 1U);
+    }
+    __syncthreads();
+    if (tid == 0U) {
+        std::uint32_t acc = 0U;
+        std::uint32_t cut = 0U;
+        for (int b = 2047; b >= 0; --b) {
+            const std::uint32_t c = hist[b];
+            if (acc + c >= k) {
+                cut = static_cast<std::uint32_t>(b);
+                s_rem = k - acc;
+                break;
+            }
+            acc += c;
+        }
+        s_prefix = cut << 21U;
+    }
+    __syncthreads();
 
-    for (std::uint32_t pass = 0U; pass < 4U; ++pass) {
-        const std::uint32_t shift = 24U - pass * 8U;
-        hist[tid] = 0U;
+    std::uint32_t prefix = s_prefix;
+    std::uint32_t mask = 0xffe00000U;
+    std::uint32_t rem = s_rem;
+
+    for (std::uint32_t pass = 0U; pass < 3U; ++pass) {
+        const std::uint32_t shift = 14U - pass * 7U;
+        if (tid < 128U) hist[tid] = 0U;
         __syncthreads();
-        for (std::uint32_t i = tid; i < vocab; i += 256U) {
+        for (std::uint32_t i = tid; i < vocab; i += kBlock) {
             const std::uint32_t key = topk_float_desc_key(row[i]);
-            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 0xffU], 1U);
+            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 0x7fU], 1U);
         }
         __syncthreads();
         if (tid == 0U) {
             std::uint32_t acc = 0U;
             std::uint32_t cut = 0U;
-            for (int b = 255; b >= 0; --b) {
+            for (int b = 127; b >= 0; --b) {
                 const std::uint32_t c = hist[b];
                 if (acc + c >= rem) {
                     cut = static_cast<std::uint32_t>(b);
@@ -92,7 +118,7 @@ __global__ void topk_candidates_f32_kernel(const float* logits, std::uint32_t vo
         }
         __syncthreads();
         prefix = s_prefix;
-        mask |= (0xffU << shift);
+        mask |= (0x7fU << shift);
         rem = s_rem;
     }
 
@@ -100,7 +126,7 @@ __global__ void topk_candidates_f32_kernel(const float* logits, std::uint32_t vo
     __syncthreads();
 
     // Emit every element strictly above the cutoff key.
-    for (std::uint32_t i = tid; i < vocab; i += 256U) {
+    for (std::uint32_t i = tid; i < vocab; i += kBlock) {
         if (topk_float_desc_key(row[i]) > prefix) {
             const std::uint32_t pos = atomicAdd(&s_out, 1U);
             if (pos < k) dst[pos] = i;
@@ -109,24 +135,26 @@ __global__ void topk_candidates_f32_kernel(const float* logits, std::uint32_t vo
     __syncthreads();
 
     // Resolve cutoff ties in strictly ascending token-id order until K elements are filled.
-    for (std::uint32_t base = 0U; base < vocab && s_out < k; base += 256U) {
+    // Skip chunks with no ties in one barrier rather than running a full workgroup prefix scan per chunk.
+    for (std::uint32_t base = 0U; base < vocab && s_out < k; base += kBlock) {
+        const std::uint32_t base_out = s_out;
         const std::uint32_t i = base + tid;
         const std::uint32_t eq = (i < vocab && topk_float_desc_key(row[i]) == prefix) ? 1U : 0U;
+        if (!__syncthreads_or(eq != 0U)) continue;
         scan[tid] = eq;
         __syncthreads();
-        for (std::uint32_t off = 1U; off < 256U; off <<= 1U) {
+        for (std::uint32_t off = 1U; off < kBlock; off <<= 1U) {
             const std::uint32_t add = tid >= off ? scan[tid - off] : 0U;
             __syncthreads();
             scan[tid] += add;
             __syncthreads();
         }
-        const std::uint32_t base_out = s_out;
         if (eq != 0U) {
             const std::uint32_t pos = base_out + scan[tid] - 1U;
             if (pos < k) dst[pos] = i;
         }
-        if (tid == 255U) {
-            const std::uint32_t next = base_out + scan[255U];
+        if (tid == kBlock - 1U) {
+            const std::uint32_t next = base_out + scan[kBlock - 1U];
             s_out = next < k ? next : k;
         }
         __syncthreads();
@@ -141,7 +169,7 @@ inline void enqueue_first_nonzero_u32(const std::uint32_t* status, std::uint32_t
 inline void enqueue_topk_candidates_f32(const float* logits, std::uint32_t rows, std::uint32_t vocab, std::uint32_t k,
                                         std::uint32_t* out_ids, hipStream_t stream) {
     if (rows == 0U || vocab == 0U || k == 0U) return;
-    hipLaunchKernelGGL(topk_candidates_f32_kernel, dim3(rows), dim3(256U), 0, stream, logits, vocab, k, out_ids);
+    hipLaunchKernelGGL(topk_candidates_f32_kernel, dim3(rows), dim3(1024U), 0, stream, logits, vocab, k, out_ids);
 }
 
 }  // namespace strix::core

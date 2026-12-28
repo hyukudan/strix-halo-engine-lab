@@ -473,7 +473,7 @@ int main(int argc, char** argv) {
     auto c = std::make_shared<ServeHealthRecord>();
     c->context_tokens = 8192; c->slots = 1;
     c->prefix_host_bytes = 0;
-    c->build_info = parse_json(R"({"version":"0.1.0","git_sha":"/secret/account","compiler_id":"secret-host","argv":"secret-token","hostname":"private-host"})");
+    c->build_info = parse_json(R"({"version":"0.1.0","git_sha":"/secret/account","compiler_id":"secret-host","cuda_compiler_id":"NVIDIA","cuda_compiler_version":"13.5.0","argv":"secret-token","hostname":"private-host","target_isa":["gfx1151","gfx950","sm_120a-real","sm_120","sm_89","sm_120/secret","sm_evil"]})");
     c->asset_verification = parse_json(R"({"model_key":"private-host","member":"/secret/account"})");
     c->draft_profile = "/secret/account";
     ScriptedProbe probe;
@@ -538,8 +538,35 @@ int main(int argc, char** argv) {
         check(probe.reads == reads_before, "legacy never reads provider");
         env("STRIX_SERVE_HEALTH_RECORD", nullptr);
     }
-    for (const char* seed : {"/secret/account", "private-host", "secret-token", "secret-host"})
+    for (const char* seed : {"/secret/account", "private-host", "secret-token", "secret-host", "sm_evil"})
         check(result.body.find(seed) == std::string::npos, "privacy seed absent");
+    {
+        const auto& build_info = at(at(j, "release"), "build_info");
+        check(at(build_info, "cuda_compiler_id").as_string() == "NVIDIA",
+              "health build_info preserves valid cuda_compiler_id");
+        check(at(build_info, "cuda_compiler_version").as_string() == "13.5.0",
+              "health build_info preserves valid cuda_compiler_version");
+        const auto& isas = at(build_info, "target_isa").as_array();
+        std::vector<std::string> got;
+        for (const auto& item : isas) got.push_back(item.as_string());
+        check(got == std::vector<std::string>{"gfx1151", "gfx950", "sm_120a-real", "sm_120", "sm_89"},
+              "health target_isa preserves valid gfx* (including gfx950) and sm_* entries and filters invalid ones");
+
+        ServeHealthRecord bad_cuda;
+        bad_cuda.build_info = parse_json(R"({"cuda_compiler_id":"secret-nvcc","cuda_compiler_version":"13.5/secret"})");
+        const auto bad_rendered = render_health(bad_cuda, {}, "ready", "public-model", {}).body;
+        const auto& bad_bi = at(at(bad_rendered, "release"), "build_info");
+        check(at(bad_bi, "cuda_compiler_id").is_null() && at(bad_bi, "cuda_compiler_version").is_null(),
+              "health build_info filters invalid cuda_compiler_id and cuda_compiler_version");
+
+        ServeHealthRecord clang_cuda;
+        clang_cuda.build_info = parse_json(R"({"cuda_compiler_id":"Clang","cuda_compiler_version":"20.1.0"})");
+        const auto clang_rendered = render_health(clang_cuda, {}, "ready", "public-model", {}).body;
+        const auto& clang_bi = at(at(clang_rendered, "release"), "build_info");
+        check(at(clang_bi, "cuda_compiler_id").as_string() == "Clang" &&
+              at(clang_bi, "cuda_compiler_version").as_string() == "20.1.0",
+              "health build_info preserves Clang CUDA compiler metadata");
+    }
     check(at(j, "model").as_string() == legacy.model_id, "configured public model preserved and escaped");
     for (const auto state : {BackendState::starting, BackendState::probe_pending, BackendState::unresponsive, BackendState::failed, BackendState::draining}) {
         probe.value.state = state; check(get(api).status == 503, "nonresponsive state 503");

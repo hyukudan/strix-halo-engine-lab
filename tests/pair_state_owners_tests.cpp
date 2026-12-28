@@ -371,9 +371,42 @@ void relay() {
     }
 }
 
+void piece_wire_metadata() {
+    constexpr st::Piece def{};
+    CHECK(def.dtype == st::Dtype::unspecified);
+    CHECK(def.layout == st::Layout::unspecified);
+    CHECK(def.numeric_identity == 0U);
+    CHECK(st::dtype_name(def.dtype) == "unspecified");
+    CHECK(st::layout_name(def.layout) == "unspecified");
+
+    // Existing TOML-bound pieces retain backward-compatible unspecified defaults.
+    for (const auto& p : dc::minimax_pieces) {
+        CHECK(p.dtype == st::Dtype::unspecified);
+        CHECK(p.layout == st::Layout::unspecified);
+        CHECK(p.numeric_identity == 0U);
+    }
+
+    st::Piece a = dc::minimax_pieces[0];
+    st::Piece b = a;
+    CHECK(st::equal(a, b));
+    b.dtype = st::Dtype::bf16;
+    CHECK(!st::equal(a, b));
+    a.dtype = st::Dtype::bf16;
+    CHECK(st::equal(a, b));
+    b.layout = st::Layout::paged;
+    CHECK(!st::equal(a, b));
+    a.layout = st::Layout::paged;
+    CHECK(st::equal(a, b));
+    b.numeric_identity = 0x123456789abcdef0ULL;
+    CHECK(!st::equal(a, b));
+    a.numeric_identity = 0x123456789abcdef0ULL;
+    CHECK(st::equal(a, b));
+}
+
 }  // namespace
 
 int main() {
+    piece_wire_metadata();
     paired_retention();
     dense_prefix_planes();
     minimax_tables();

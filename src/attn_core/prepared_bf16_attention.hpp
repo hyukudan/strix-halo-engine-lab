@@ -374,7 +374,7 @@ struct PreparedSequenceLaneTable {
     __device__ bool continues_window(unsigned) const { return true; }
 
     template <class Policy>
-    __device__ typename Policy::Args bind(const PreparedBf16Args& base, unsigned row) const {
+    __device__ __forceinline__ typename Policy::Args bind(const PreparedBf16Args& base, unsigned row) const {
         const unsigned position = device_position ? *device_position : base.first_position;
         using Shape = typename Policy::Shape;
         auto a = prepared_bf16_lane_args(base,
@@ -720,7 +720,7 @@ struct PreparedPagedRowPolicy : Base {
         return {a.pages, {a.kv_heads, Base::Shape::dim}, block, slot, ring, head, begin, live};
     }
 
-    __device__ static Tile read_kv_tile_pieces(const Args& a, unsigned key, unsigned head) {
+    __device__ __forceinline__ static Tile read_kv_tile_pieces(const Args& a, unsigned key, unsigned head) {
         return bind_kv_tile(a, key, head);
     }
 
@@ -879,7 +879,7 @@ struct PreparedPagedLaneTable {
     __device__ bool continues_window(unsigned i) const { return shares_window(block[i - 1U], block[i]); }
 
     template <class Policy>
-    __host__ __device__ typename Policy::Args bind(const PreparedBf16Args& base, unsigned index) const {
+    __host__ __device__ __forceinline__ typename Policy::Args bind(const PreparedBf16Args& base, unsigned index) const {
         const auto lane = block[index];
         return {prepared_bf16_lane_args(base, {nullptr, nullptr, lane.position, base.cache_slots,
                     base.wrapped ? 1U : 0U}, block.first_row + index,
@@ -908,7 +908,7 @@ struct PreparedPagedStepLanes {
     }
 
     template <class Policy>
-    __device__ typename Policy::Args bind(const PreparedBf16Args& base, unsigned index) const {
+    __device__ __forceinline__ typename Policy::Args bind(const PreparedBf16Args& base, unsigned index) const {
         const auto lane = (*this)[index];
         return {prepared_bf16_lane_args(base, {nullptr, nullptr, lane.position, cache_slots, wrapped ? 1U : 0U},
                     index, base.kv_heads * Policy::Shape::group, Policy::Shape::dim), lane.pages};
@@ -916,7 +916,7 @@ struct PreparedPagedStepLanes {
 };
 
 template <class Policy, class Lanes>
-__device__ auto prepared_lane_args(PreparedBf16Args base, const Lanes& lanes, unsigned index) {
+__device__ __forceinline__ auto prepared_lane_args(const PreparedBf16Args& base, const Lanes& lanes, unsigned index) {
     if constexpr (requires { lanes.template bind<Policy>(base, index); })
         return lanes.template bind<Policy>(base, index);
     else

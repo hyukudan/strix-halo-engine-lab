@@ -24,7 +24,7 @@ const char* domain_suffix() {
 }
 }
 MtpDepthWindowController::MtpDepthWindowController(std::vector<std::uint32_t> rows,float minp,Prior prior)
-    :prior_(prior),min_probability_(minp) {
+    :prior_(prior),min_probability_(minp),depth1_min_probability_(minp) {
     require(!rows.empty() && rows.front()>=2 && rows.back()<=8 && std::is_sorted(rows.begin(),rows.end()) &&
         std::adjacent_find(rows.begin(),rows.end())==rows.end(),"depth controller needs ascending distinct owners in [2,8]");
     require(std::isfinite(minp) && minp>=0 && minp<=1,"depth min-p must be in [0,1]");
@@ -38,6 +38,10 @@ void MtpDepthWindowController::validate(std::span<const float> p) {
 void MtpDepthWindowController::note_draft(std::uint32_t steps,double ms) {
     require(steps<=7 && std::isfinite(ms) && ms>=0,"invalid depth draft timing sample");
     drafted_=steps;current_draft_ms_=steps?ms:0;noted_=true;
+}
+void MtpDepthWindowController::set_depth1_min_probability(float p) {
+    require(std::isfinite(p) && p>=0 && p<=1,"depth-1 min-p must be in [0,1]");
+    depth1_min_probability_=p;
 }
 void MtpDepthWindowController::set_external_rows(std::size_t first,std::span<const double> p) {
     require(first<=7 && p.size()<=7-first,"external rows exceed the shared draft window");
@@ -109,7 +113,8 @@ std::size_t MtpDepthWindowController::choose(std::span<const float> p,std::size_
     while(want-1<p.size()) {
         const auto k=want-1;
         const bool external=k>=external_first_ && k-external_first_<external_.size();
-        if(!external && p[k]<min_probability_)break;
+        const float cut=k==0U?depth1_min_probability_:min_probability_;
+        if(!external && p[k]<cut)break;
         ++want;
     }
     std::size_t cap=owners_.size()-1;

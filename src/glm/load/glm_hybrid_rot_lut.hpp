@@ -29,14 +29,28 @@ namespace strix::glm::hybrid_rot_lut {
 namespace hy = weight::hybrid_rot_lut;
 
 
-inline constexpr std::string_view kMtpLayer = ".layers.45.";  // the MTP drafter layer (glm_model_facts.hpp)
+inline constexpr unsigned kMtpLayerId = 45;                    // the default GLM-5.3 MTP drafter layer (glm_model_facts.hpp)
+inline constexpr std::string_view kMtpLayer = ".layers.45.";   // the default GLM-5.3 MTP drafter layer prefix
 
 // Module names; a non-routed matrix of the MTP layer is a drafter matrix.
-[[nodiscard]] inline hy::Site classify(std::string_view tensor) noexcept {
+[[nodiscard]] inline hy::Site classify(std::string_view tensor, unsigned mtp_layer_id) noexcept {
     hy::Site site = hy::classify_module_names(tensor);
-    if (tensor.find(kMtpLayer) != std::string_view::npos && (site.role == hy::Role::dense || site.role == hy::Role::shared_expert))
-        site.role = hy::Role::drafter;
+    if (site.role == hy::Role::dense || site.role == hy::Role::shared_expert) {
+        const auto pos = tensor.find(".layers.");
+        if (pos != std::string_view::npos) {
+            unsigned layer = 0;
+            const char* first = tensor.data() + pos + 8U;
+            const char* last = tensor.data() + tensor.size();
+            const auto parsed = std::from_chars(first, last, layer);
+            if (parsed.ec == std::errc{} && parsed.ptr != first && parsed.ptr < last && *parsed.ptr == '.' &&
+                layer == mtp_layer_id)
+                site.role = hy::Role::drafter;
+        }
+    }
     return site;
+}
+[[nodiscard]] inline hy::Site classify(std::string_view tensor) noexcept {
+    return classify(tensor, kMtpLayerId);
 }
 
 inline constexpr hy::Family kFamily{"glm", "EXL3 trellis routed banks", classify,

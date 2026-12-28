@@ -1,4 +1,5 @@
 #include "xport/ds41_adapter.hpp"
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <iostream>
@@ -64,6 +65,10 @@ struct FakeCommunicator {
         return finish_staged_ready().data;
     }
     void release_staged(unsigned staged_stream) { release_staged_ready(staged_stream); }
+};
+struct HintedFakeCommunicator : FakeCommunicator {
+    std::vector<std::size_t> hints;
+    void set_next_direct_hint(std::size_t next_bytes) noexcept { hints.push_back(next_bytes); }
 };
 
 // Host rank-order oracle; device consumer kernels remain unchanged by the seam.
@@ -169,6 +174,28 @@ void run_prefill_case(bool joint_case, unsigned prefill_rank) {
 }
 
 int main() {
+    // At every possible park ordinal both workers have finished the same posts.
+    for (unsigned a = 0; a <= 8; ++a) {
+        for (unsigned b = 0; b <= 8; ++b) {
+            strix::xport::HalfSumProgress left, right;
+            for (unsigned unit = 0; unit < a + b; ++unit) {
+                const auto remaining = a + b - unit;
+                if (unit >= b && left.can_post(remaining, b, 3)) ++left.next_row;
+                if (unit >= a && right.can_post(remaining, a, 3)) ++right.next_row;
+                require(left.next_row == right.next_row);
+            }
+            require(left.next_row == std::min(3U, std::min(a, b)));
+        }
+    }
+    FakeCommunicator failed;
+    Values tx{}, rx{};
+    try {
+        strix::xport::ds41_exchange_half_sum(failed, 7U, tx.data(), rx.data(),
+            sizeof(Values), Tag{3, 11, 29}, [] { throw 42; });
+        require(false);
+    } catch (int error) {
+        require(error == 42 && failed.calls == std::vector<unsigned>{1, 3});
+    }
     for (unsigned prefill_rank = 0; prefill_rank < 2; ++prefill_rank) {
         run_prefill_case(false, prefill_rank);
         run_prefill_case(true, prefill_rank);
@@ -180,5 +207,20 @@ int main() {
         }
         run_case(false, false, false, rank_case); // shexp TP: S_r + P_r already in the payload.
     }
-    std::cout << "DS41 half_sum: 10 decode + 4 prefill staged/rank-order cases passed\n";
+    // Hinted half_sum forwards nonzero and 0 (end-of-chain) direct hints and still works without the hook.
+    {
+        HintedFakeCommunicator hinted;
+        Values own{1.0F, 2.0F, 3.0F, 4.0F}, other{};
+        strix::xport::ds41_exchange_half_sum_hinted(hinted, 7U, own.data(), other.data(),
+            sizeof(Values), Tag{3, 11, 29}, 128U, [] {});
+        strix::xport::ds41_exchange_half_sum_hinted(hinted, 7U, own.data(), other.data(),
+            sizeof(Values), Tag{3, 11, 29}, 0U, [] {});
+        require(hinted.hints == std::vector<std::size_t>({128U, 0U}));
+        require(hinted.messages == 2);
+        FakeCommunicator unhinted;
+        strix::xport::ds41_exchange_half_sum_hinted(unhinted, 7U, own.data(), other.data(),
+            sizeof(Values), Tag{3, 11, 29}, 128U, [] {});
+        require(unhinted.messages == 1);
+    }
+    std::cout << "DS41 half_sum: 10 decode + 4 prefill staged/rank-order + 2 hinted cases passed\n";
 }

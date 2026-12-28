@@ -155,6 +155,12 @@ constexpr std::string_view launch_refusal(std::string_view name, unsigned wave_s
     return {};
 }
 
+// A workgroup must consist of complete waves. Zero means no valid launch.
+constexpr unsigned waves_per_block(Target target, unsigned threads) {
+    const unsigned width = caps(target).wave_size;
+    return width && threads <= 1024U && threads % width == 0U ? threads / width : 0U;
+}
+
 // Compile-time dispatch: template kernels take a Target parameter and read ArchTraits<T>::caps.
 template <Target T>
 struct ArchTraits {

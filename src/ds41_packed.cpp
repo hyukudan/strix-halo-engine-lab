@@ -2,6 +2,7 @@
 
 #include "strix/ds41_formats.hpp"
 #include "strix/ds41_layer.hpp"
+#include "strix/numeric/f16_bits.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -93,6 +94,80 @@ std::vector<std::uint8_t> pack_rows(std::span<const std::uint8_t> q8, std::size_
     for (auto& th : pool) th.join();
     if (std::any_of(bad.begin(), bad.end(), [](int b) { return b != 0; }))
         throw std::invalid_argument("ds41 pack_rows: a code is not representable in the chosen packing");
+    return out;
+}
+
+namespace {
+
+// One Q8_0 block into its U6-embeddable form (see requant_q8_to_u6).
+void requant_block_u6(const std::uint8_t* in, std::uint8_t* out, RequantU6Stats& st) {
+    namespace fb = ::strix::numeric::f16_bits;
+    std::memcpy(out, in, q8_block);
+    ++st.blocks;
+    std::uint16_t d_bits;
+    std::memcpy(&d_bits, in, 2);
+    const double d = fb::f16_bits_to_f32(d_bits);
+    int lo = 0, hi = 0, amax = 0;
+    double ref[32];
+    for (unsigned j = 0; j < 32U; ++j) {
+        const int c = static_cast<std::int8_t>(in[2U + j]);
+        lo = std::min(lo, c), hi = std::max(hi, c), amax = std::max(amax, c < 0 ? -c : c);
+        ref[j] = d * c;
+        st.ref2 += ref[j] * ref[j];
+    }
+    if (lo >= -32 && hi <= 31) return;  // already U6: unchanged bits
+    ++st.requantized;
+    constexpr double steps[] = {31.0, 31.5, 32.0, 30.5, 30.0};
+    double best = -1.0;
+    std::uint16_t best_d = d_bits;
+    std::int8_t best_q[32] = {};
+    for (const double s : steps) {
+        const std::uint16_t nd_bits = fb::f32_to_f16_bits(static_cast<float>(d * amax / s));
+        const double nd = fb::f16_bits_to_f32(nd_bits);
+        if (!(nd != 0.0) || !std::isfinite(nd)) continue;
+        double err = 0.0;
+        std::int8_t q[32];
+        for (unsigned j = 0; j < 32U; ++j) {
+            const double v = std::clamp(std::nearbyint(ref[j] / nd), -32.0, 31.0);
+            q[j] = static_cast<std::int8_t>(v);
+            const double e = nd * v - ref[j];
+            err += e * e;
+        }
+        if (best < 0.0 || err < best) {
+            best = err, best_d = nd_bits;
+            std::memcpy(best_q, q, 32);
+        }
+    }
+    if (best < 0.0) {  // no finite non-zero scale (a degenerate or non-finite d): clamp the codes on the old scale
+        for (unsigned j = 0; j < 32U; ++j) best_q[j] = static_cast<std::int8_t>(std::clamp(static_cast<int>(static_cast<std::int8_t>(in[2U + j])), -32, 31));
+        best = 0.0;
+        for (unsigned j = 0; j < 32U; ++j) {
+            const double e = d * best_q[j] - ref[j];
+            best += e * e;
+        }
+    }
+    std::memcpy(out, &best_d, 2);
+    std::memcpy(out + 2, best_q, 32);
+    st.err2 += best;
+}
+
+}  // namespace
+
+std::vector<std::uint8_t> requant_q8_to_u6(std::span<const std::uint8_t> q8, RequantU6Stats* stats) {
+    if (q8.size() % q8_block != 0U) throw std::invalid_argument("ds41 requant_q8_to_u6: not whole Q8_0 blocks");
+    const std::size_t blocks = q8.size() / q8_block;
+    std::vector<std::uint8_t> out(q8.size());
+    const unsigned threads = static_cast<unsigned>(std::max<std::size_t>(1U, std::min<std::size_t>({16U, std::thread::hardware_concurrency(), blocks})));
+    std::vector<RequantU6Stats> part(threads);
+    std::vector<std::thread> pool;
+    for (unsigned t = 0; t < threads; ++t)
+        pool.emplace_back([&, t] {
+            for (std::size_t b = blocks * t / threads; b < blocks * (t + 1U) / threads; ++b)
+                requant_block_u6(q8.data() + b * q8_block, out.data() + b * q8_block, part[t]);
+        });
+    for (auto& th : pool) th.join();
+    if (stats != nullptr)
+        for (const auto& p : part) *stats += p;  // fixed order: the sums do not depend on the scheduling
     return out;
 }
 

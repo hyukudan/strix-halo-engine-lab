@@ -1,11 +1,13 @@
 #include "strix/session/paired_disk_quota.hpp"
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
+#include "strix/exec/prefix_ring.hpp"
 #include "strix/turbo.hpp"
 
 #include "strix/ds41_attention.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/ds41_expert_tp.hpp"
+#include "strix/ds41_k2_experts.hpp"
 #include "strix/ds41_trellis.hpp"
 #include "strix/ds41_native_fp8.hpp"
 #include "strix/session/cache_identity.hpp"
@@ -52,9 +54,7 @@ std::uint64_t fnv_bytes(const void* data, std::size_t n, std::uint64_t h) {
 }
 
 std::uint64_t chain(std::uint64_t parent, std::span<const std::uint32_t> block) {
-    std::uint64_t h = fnv_bytes(&parent, sizeof(parent), kFnvOffset);
-    h = fnv_bytes(block.data(), block.size() * 4U, h);
-    return h == 0U ? 1U : h;  // 0 means "no prefix"
+    return strix::exec::prefix_chain(parent, block);
 }
 
 // The parent of a chain's first block for a whole-prompt route pin (AttentionState::prompt_route): 0 for pin 0 (the
@@ -462,7 +462,7 @@ std::uint64_t prefix_key(std::span<const std::uint32_t> tokens, std::uint32_t bl
 namespace {
 
 std::string env_or(const char* name, const char* fallback = "") {
-    const char* v = std::getenv(name);
+    const char* v = ::strix::envcfg::lookup_unrecorded(name);
     return v != nullptr && *v != 0 ? std::string(v) : std::string(fallback);
 }
 
@@ -538,13 +538,19 @@ PrefixNamespace prefix_namespace_for_layout(bool expert_tp_decode, bool expert_t
         }
         t += "trellis_sites=" + sites + ";";
     }
+    // Trellis routed experts (STRIX_DS41_K2_EXPERTS + STRIX_DS41_K2_PACK): the pack's fingerprint (its <root>.sha256 manifest,
+    // else every file's name and size below the root, so the K mix is in it); absent while the lever is off.
+    if (const auto k2 = ds41::k2::pack_from_env(); !k2.empty()) t += "k2=" + ds41::k2::pack_fingerprint(k2) + ";";
     t += "shexp_tp=" + std::string(trellis_on && strix::env_flag_default_off("STRIX_DS41_SHEXP_TP") ? "1" : "0") + ";";
     const auto ep_map = env_or("STRIX_DS41_EP_MAP");
     t += "ep_map=" + (ep_map.empty() ? std::string("-") : cache_asset_digest(ep_map)) + ";";
     t += std::string("prefill=") + (expert_tp_prefill ? ds41::expert_tp::identity : "ep") + ";";
     // Approximate prefill states must never alias the incumbent namespace.
-    if (!d1_prefix && strix::ds41::fast_profile::moe_on() && strix::ds41::fast_profile::draft_arms().want_half_bf16) {
-        t += "half_wire=ds41-half-bf16-v1;";
+    if (!d1_prefix && strix::ds41::fast_profile::moe_on() &&
+        (strix::ds41::fast_profile::draft_arms().want_wire_int8 || strix::ds41::fast_profile::draft_arms().want_half_bf16)) {
+        t += strix::ds41::fast_profile::draft_arms().want_wire_int8
+            ? "half_wire=ds41-half-i8b64-v1;"
+            : "half_wire=ds41-half-bf16-v1;";
         if (strix::ds41::fast_profile::draft_arms().want_full_peer_lead) t += "lead=ds41-full-peer-lead-v1;";
     }
     if (d1_prefix) {
@@ -639,7 +645,8 @@ std::vector<std::uint32_t> plan_prefill_pieces(std::uint32_t resume, std::uint32
 }
 
 PrefillRunPlan plan_prefill_runs(std::uint32_t resume, std::uint32_t shared, std::uint32_t total, std::uint32_t block,
-                                 std::uint32_t max_rows, std::uint32_t min_rows, bool before_tail, std::uint32_t reach, std::uint32_t extra) {
+                                 std::uint32_t max_rows, std::uint32_t min_rows, bool before_tail, std::uint32_t reach,
+                                 std::uint32_t extra, std::uint32_t extra2) {
     if (block == 0U || block % 8U != 0U || max_rows < 8U) throw std::invalid_argument("plan_prefill_runs: block a multiple of 8, max_rows >= 8");
     if (resume > total) throw std::invalid_argument("plan_prefill_runs: resume beyond the prompt");
     min_rows = std::max<std::uint32_t>(min_rows, 1U);
@@ -661,6 +668,7 @@ PrefillRunPlan plan_prefill_runs(std::uint32_t resume, std::uint32_t shared, std
     if (last_full > resume && last_full < total) cuts.push_back(last_full);
     if (before_tail && last_full >= block && last_full - block > resume) cuts.push_back(last_full - block);
     if (const auto e = extra / block * block; e > resume && e + min_rows <= total) cuts.push_back(e);
+    if (const auto e2 = extra2 / block * block; e2 > resume && e2 + min_rows <= total) cuts.push_back(e2);
     std::sort(cuts.begin(), cuts.end());
     cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
     for (const auto p : cuts)
@@ -677,9 +685,10 @@ PrefillRunPlan plan_prefill_runs(std::uint32_t resume, std::uint32_t shared, std
 
 PrefillRunPlan select_prefix_prefill_plan(std::uint32_t resume, std::uint32_t shared, std::uint32_t total, std::uint32_t block,
                                           std::uint32_t max_rows, std::uint32_t min_rows, bool capture, bool inrun,
-                                          bool before_tail, std::uint32_t reach, std::uint32_t stable) {
+                                          bool before_tail, std::uint32_t reach, std::uint32_t stable,
+                                          std::uint32_t ephemeral) {
     if (!capture) return {plan_prefill_pieces(resume, 0U, total, max_rows, max_rows, min_rows), {}};
-    if (inrun) return plan_prefill_runs(resume, shared, total, block, max_rows, min_rows, before_tail, reach, stable);
+    if (inrun) return plan_prefill_runs(resume, shared, total, block, max_rows, min_rows, before_tail, reach, stable, ephemeral);
     return {plan_prefill_pieces(resume, shared, total, block, max_rows, min_rows, before_tail), {}};
 }
 
@@ -823,6 +832,12 @@ PrefixLookup PrefixCache::lookup(std::span<const std::uint32_t> tokens, std::uin
     if (out.resume > 0U) {
         ++stats_.hits;
         stats_.hit_tokens += out.resume;
+    }
+    if (out.shared > out.resume) {
+        const std::uint64_t gap = out.shared - out.resume;
+        ++stats_.fork_gap_lookups;
+        stats_.fork_gap_rows += gap;
+        if (gap > stats_.fork_gap_max_rows) stats_.fork_gap_max_rows = gap;
     }
     return out;
 }

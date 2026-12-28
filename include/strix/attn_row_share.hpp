@@ -145,6 +145,30 @@ inline constexpr Band gfx1151_mp20_g64_kv1_d768[] = {
       {2U, 1U}, {2U, 1U}, {2U, 1U}, {2U, 1U}, {2U, 1U}}},
 };
 
+// gfx1151 with 40 CUs (HIP multiProcessorCount 20), GQA group 16 x 2 kv heads, Dim 128 (32 Q / 2 KV):
+// - row 1: (1, 1) keeps 32 blocks across 40 CUs for plain single-row decode.
+// - rows 2-16 (and rows > 16): (2, 1) shares K/V across 2 adjacent Q heads while keeping >= 32 blocks and staying
+//   within a single row (2 divides group 16, so per_row_keys preserves it).
+inline constexpr Band gfx1151_mp20_g16_kv2_d128[] = {
+    {~0U,
+     {{1U, 1U},
+      {1U, 1U}, {2U, 1U}, {2U, 1U},
+      {2U, 1U}, {2U, 1U}, {2U, 1U}, {2U, 1U},
+      {2U, 1U}, {2U, 1U}, {2U, 1U}, {2U, 1U},
+      {2U, 1U}, {2U, 1U}, {2U, 1U}, {2U, 1U}, {2U, 1U}}},
+};
+
+// sm_120 with 188 SMs (CUDA RTX PRO 6000), GQA group 16 x 2 kv heads, Dim 128 (32 Q / 2 KV).
+// One band (CUDA contract: walk_cap reads rows 1..16); 1 row keeps one row per block, 2+ rows allow walks up to 12.
+inline constexpr Band sm120_mp188_g16_kv2_d128[] = {
+    {~0U,
+     {{1U, 1U},
+      {1U, 1U}, {12U, 1U}, {12U, 1U},
+      {12U, 1U}, {12U, 1U}, {12U, 1U}, {12U, 1U},
+      {12U, 1U}, {12U, 1U}, {12U, 1U}, {12U, 1U},
+      {12U, 1U}, {12U, 1U}, {12U, 1U}, {12U, 1U}, {12U, 1U}}},
+};
+
 // Device key: a table holds for the device and head shape it was measured on, nothing else. arch = the backend's
 // architecture name without feature suffix (HIP gcnArchName up to ':'; CUDA "sm_" + major * 10 + minor),
 // multiprocessors = the runtime's multiprocessor count as reported (HIP multiProcessorCount: work-group processors on
@@ -162,6 +186,10 @@ inline constexpr DeviceTable dense_decode_tables[] = {
      unsigned(sizeof(sm120_mp188_g6_kv4_d256) / sizeof(Band))},
     {"gfx1151", 20U, 64U, 1U, 768U, gfx1151_mp20_g64_kv1_d768,
      unsigned(sizeof(gfx1151_mp20_g64_kv1_d768) / sizeof(Band))},
+    {"gfx1151", 20U, 16U, 2U, 128U, gfx1151_mp20_g16_kv2_d128,
+     unsigned(sizeof(gfx1151_mp20_g16_kv2_d128) / sizeof(Band))},
+    {"sm_120", 188U, 16U, 2U, 128U, sm120_mp188_g16_kv2_d128,
+     unsigned(sizeof(sm120_mp188_g16_kv2_d128) / sizeof(Band))},
 };
 // The measured table of (device, shape), or nullptr: an unknown device or shape keeps the main schedule.
 constexpr const DeviceTable* find_table(std::string_view arch, unsigned multiprocessors, unsigned group,

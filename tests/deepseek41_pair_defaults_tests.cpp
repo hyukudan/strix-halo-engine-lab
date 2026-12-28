@@ -223,6 +223,16 @@ void test_serve_route() {
     check(flags(automatic.args).at("--serve-route") == "auto" &&
           automatic.serve_prefill_group.find("rows 1024, short below 513") != std::string::npos,
           "inspection resolves the default grouped prompt geometry");
+    const auto file = run({"--native-experts", "desc.json"});
+    check(!has_arg(file, "--serve-route") && has_arg(file, "--layer-span-prefill"),
+          "native experts select native device spans");
+    check(!has_arg(file, "--prefill-rows"), "native admission owns implicit sizing");
+    check(flags(run({"--native-experts", "desc.json", "--prefill-rows", "auto"}).args).at("--prefill-rows") == "auto",
+          "explicit late native sizing survives defaults");
+    check(!has_arg(run({"--native-experts", "desc.json", "--no-layer-span-prefill"}), "--layer-span-prefill"),
+          "native span override");
+    check(!has_arg(run({"--hybrid-proposer"}), "--serve-route"), "hybrid uses the native batch verifier");
+    check(has_arg(run({"--hybrid-proposer", "--no-hybrid-proposer"}), "--serve-route"), "hybrid last switch wins");
     const auto cohort = run({"--serve-route", "cohort"});
     check(flags(cohort.args).at("--serve-route") == "cohort" &&
           env_of(cohort).at("STRIX_DS41_BATCH_ROWS16") == "1", "explicit cohort disables live routing");
@@ -328,9 +338,11 @@ void test_off_switches() {
         check(!has_arg(w.run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto", "--no-mtp"}), "--dspark"), "serve: --no-mtp");
         // explicit flags come after the defaults, so the parsers keep the user's value
         const auto s = w.run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto", "--slots", "4", "--prefill-path", "rows",
-                                              "--dspark-vocab", "full", "--peer-timeout", "60", "--prefill-rows", "4096"});
+                                              "--dspark-vocab", "full", "--peer-timeout", "60", "--prefill-rows", "4096",
+                                              "--skeleton-planner-tokens", "96"});
         const auto f = flags(s.args);
-        check(f.at("--slots") == "4" && f.at("--prefill-path") == "rows" && f.at("--dspark-vocab") == "full" &&
+        check(f.at("--skeleton-planner-tokens") == "96" && f.at("--slots") == "4" &&
+                  f.at("--prefill-path") == "rows" && f.at("--dspark-vocab") == "full" &&
                   f.at("--peer-timeout") == "60" && f.at("--prefill-rows") == "4096",
               "serve: explicit flags win\n" + pd::describe(pd::App::serve, s));
         check(std::count(s.args.begin(), s.args.end(), "--dspark-vocab") == 1, "serve: an explicit --dspark-vocab is not doubled");
@@ -512,6 +524,22 @@ void test_fallbacks() {
 
         check_notices(pd::App::serve, p, {"deepseek41 defaults: serve DSpark off (--prefix-session-snapshots is not exact with --dspark)"},
                       "route not yet GPU-qualified: tp2-http-target", "serve: snapshot notices");
+        const auto disk_c1 = World().run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto",
+                                                          "--native-experts", "desc.json", "--slots", "1"});
+        check(!has_arg(disk_c1, "--dspark"), "serve: disk-tiered C=1: auto DSpark off");
+        check_notices(pd::App::serve, disk_c1,
+                      {"deepseek41 defaults: serve DSpark off (--native-experts with --slots 1: drafter memory evicts disk-tiered experts; pass --dspark to force)"},
+                      "route not yet GPU-qualified: tp2-http-target", "serve: disk-tiered C=1 notice");
+        const auto disk_c1_forced = World().run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto",
+                                                                 "--native-experts", "desc.json", "--slots", "1",
+                                                                 "--dspark", DRAFT});
+        check(flags(disk_c1_forced.args).at("--dspark") == DRAFT, "serve: disk-tiered C=1: explicit --dspark kept");
+        const auto disk_c2 = World().run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto",
+                                                          "--native-experts", "desc.json", "--slots", "2"});
+        check(has_arg(disk_c2, "--dspark"), "serve: disk-tiered C=2: auto DSpark stays on");
+        const auto nondisk_c1 = World().run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto",
+                                                             "--slots", "1"});
+        check(has_arg(nondisk_c1, "--dspark"), "serve: non-disk-tiered C=1: auto DSpark stays on");
     }
     {
         const World w;

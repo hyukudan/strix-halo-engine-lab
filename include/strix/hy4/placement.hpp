@@ -3,10 +3,13 @@
 // tensor naming map component (src/weight/adapters/hy4.cpp), its state layout and its tensor-parallel exchange points. Every
 // decision (cuts, ranks, admission, step estimate) is the shared planners': layer chain (strix/pair/chain.hpp) and exact
 // tensor parallelism (strix/pair/column_split.hpp), fed through strix/pair/placement_inputs.hpp.
-// Exactness contract of the tensor-parallel split (ONE oracle for 1 and N ranks): attention is split by heads and o_proj by
-// the matching K rows, experts by 256-element slices of their inner dimension (gate/up columns, down K), the shared expert and
-// the dense layer-0 FFN by columns / K, the head by vocabulary rows; each sublayer ends in ONE exchange of partial sums that
-// every rank adds in rank order, and the one-rank engine adds the same partials in the same order.
+// Exactness contract of the tensor-parallel split (ONE oracle for 1 and N ranks, matching src/hy4/hip/hy4_hip_forward.hip
+// and include/strix/hy4/tp_layout.hpp): attention is split by heads (gather o) and o_proj by output rows (gather f), the
+// dense layer-0 FFN by gate/up output rows (gather act) and down output rows (gather f), MoE layers by top_k routed slots
+// and shared-expert gate/up output rows in one combined gather (latent up and shared down stay replicated), and the head by
+// vocabulary rows (gather logits); Engram rows are read locally per rank (file-backed, no TP exchange). Each exchange is an
+// all-gather of whole heads / rows / slots computed with one-rank arithmetic, leaving the one-node buffer word for word
+// (3 gathers per MoE layer, 4 on the dense layer, 1 for the head = 128 gathers/step on hy_v4_flash).
 // Home: specific (model table: Hy4 MLA + LatentMoE + Engram layout, src/weight/adapters/hy4.cpp components); placement is
 // shared (include/strix/pair).
 #include <algorithm>
@@ -31,11 +34,14 @@ struct Facts {
     std::uint32_t layers = 42;          // trunk blocks (block 42 is the next-token block)
     std::uint32_t experts = 512, top_k = 16;
     std::uint32_t hidden = 3072, streams = 4, latent = 1536, vocab = 120832;
+    std::uint32_t v_head = 256;         // MLA value head width
+    std::uint32_t sparse_heads = 32, sliding_heads = 64;  // attention heads on indexed vs sliding layers
+    std::uint32_t dense_ff = 13824, shared_ff = 1536;     // dense layer-0 FFN width; MoE shared-expert width
     std::uint32_t kv_row = 576;         // MLA latent 512 + rope 64, bf16 per cached token
     std::uint32_t index_key = 128;      // sparse-attention indexer key, bf16 per cached token
     std::uint32_t window = 512;         // sliding-attention layers keep this many latent rows
     std::uint32_t lookup_heads = 16, lookup_dim = 96;  // Engram rows gathered per token and Engram layer (F8: 1 byte each)
-    std::uint32_t slice_units = 6;      // expert inner dim 1536 in 256-element K blocks: the indivisible tensor-parallel unit
+    std::uint32_t slice_units = 16;     // routed top_k slots: the smallest indivisible tensor-parallel unit
 };
 
 // Role of a component (tensor naming map key) under placement.
@@ -89,20 +95,30 @@ struct Facts {
     for (const auto l : layers_with(records, "engram.proj", f)) r[l] = double(f.lookup_heads) * f.lookup_dim;
     return r;
 }
-// Exchange points of one tensor-parallel decode step over `ranks` ranks (bytes each rank sends): per layer the attention
-// partial (hidden fp32) and the FFN partial (layer 0 dense: hidden fp32; MoE: latent partial + shared-expert partial, one
-// message); per token the Engram rows a rank owns for its peers and its vocabulary share of the logits.
+// Exchange points of one tensor-parallel decode step over `ranks` ranks (bytes each rank sends, matching
+// strix::hy4::tp::step_count in tp_layout.hpp and src/hy4/hip/hy4_hip_forward.hip):
+// - per layer: attention head-split o gather + o_proj output-row gather (2 gathers);
+// - dense layer (no router): FFN gate/up activation gather + FFN down gather (2 gathers -> 4 total for the layer);
+// - MoE layer (with router): combined routed slots + shared-expert activation gather (1 gather -> 3 total for the layer);
+// - head: vocabulary-split logits gather (1 gather). Engram rows are read locally per rank (no TP exchange).
 [[nodiscard]] inline std::vector<tp::Trip> tp_trips(std::span<const place::Record> records, const Facts& f, std::uint32_t ranks) {
     if (ranks == 0U) throw std::invalid_argument("hy4 placement: ranks must be > 0");
     std::vector<tp::Trip> trips;
     const auto moe = layers_with(records, "router", f);
+    const auto indexed = layers_with(records, "indexer", f);
     for (std::uint32_t l = 0; l < f.layers; ++l) {
-        trips.push_back({double(f.hidden) * 4.0});
+        const bool sparse = std::binary_search(indexed.begin(), indexed.end(), l);
+        const std::uint32_t heads = sparse ? f.sparse_heads : f.sliding_heads;
+        trips.push_back({double(heads) * f.v_head * 4.0 / ranks});
+        trips.push_back({double(f.hidden) * 4.0 / ranks});
         const bool routed = std::binary_search(moe.begin(), moe.end(), l);
-        trips.push_back({routed ? double(f.latent + f.hidden) * 4.0 : double(f.hidden) * 4.0});
+        if (routed) {
+            trips.push_back({double(f.top_k * f.latent + f.shared_ff) * 4.0 / ranks});
+        } else {
+            trips.push_back({double(f.dense_ff) * 4.0 / ranks});
+            trips.push_back({double(f.hidden) * 4.0 / ranks});
+        }
     }
-    const auto engram = layers_with(records, "engram.proj", f);
-    trips.push_back({double(engram.size()) * f.lookup_heads * f.lookup_dim / ranks});
     trips.push_back({double(f.vocab) * 4.0 / ranks});
     return trips;
 }
@@ -128,7 +144,7 @@ struct Budget {
     bool drafting = false;               // next-token block resident and split with the trunk
 };
 // Plans for `n` equal nodes on a line: one node (Engram table file-backed, not resident), layer chain over n (Engram slices
-// resident with their layers), exact tensor parallelism over the best k <= n ranks (Engram slices split per rank).
+// resident with their layers), exact tensor parallelism over the best k <= n ranks (Engram table file-backed).
 [[nodiscard]] inline std::vector<PlanRow> decode_plans(std::span<const place::Record> records, const Facts& f, const Node& node,
                                                        std::uint32_t n, const tp::TripCost& link, const Budget& b) {
     if (n == 0U || !(node.read_bytes_per_ms > 0.0)) throw std::invalid_argument("hy4 placement: nodes and read rate must be > 0");
@@ -198,7 +214,7 @@ struct Budget {
         row.name = "tensor-parallel";
         row.ranks = k;
         row.decode_ms = g.est.group_ms;
-        row.resident_bytes_per_rank = place::tp_resident_bytes(in, largest, 1.0 / k, false) + beyond * largest + kv;
+        row.resident_bytes_per_rank = place::tp_resident_bytes(in, largest, 0.0, false) + beyond * largest + kv;
         row.valid = row.resident_bytes_per_rank + b.workspace_bytes <= node.capacity_bytes;
         row.reason = row.valid ? "fits" : "weights and state do not fit a rank";
         rows.push_back(row);

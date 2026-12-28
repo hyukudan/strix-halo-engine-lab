@@ -117,6 +117,13 @@ template <unsigned TC, unsigned Waves> __global__ __launch_bounds__(32 * Waves) 
     __shared__ Storage<TC> lds;
     core<TC>(v.x, v.in, v.rows, X16Cols<Cols<Waves>>{{v}, xt, v.rows}, lds, Store{v.count, v.tile0, v.accumulate});
 }
+// Specialized M <= 16 (zero-LDS, zero-barrier) kernels sharing core_r16: bit-identical to kernel / kernel_x16.
+template <unsigned R16Waves = kR16Waves> __global__ __launch_bounds__(32 * R16Waves) void kernel_r16(View v, unsigned total_tiles) {
+    core_r16<R16Waves, false>(v.x, v.in, v.rows, total_tiles, Cols<R16Waves>{v}, Store{v.count, v.tile0, v.accumulate});
+}
+template <unsigned R16Waves = kR16Waves> __global__ __launch_bounds__(32 * R16Waves) void kernel_x16_r16(View v, const _Float16* xt, unsigned total_tiles) {
+    core_r16<R16Waves, false>(v.x, v.in, v.rows, total_tiles, X16Cols<Cols<R16Waves>>{{v}, xt, v.rows}, Store{v.count, v.tile0, v.accumulate});
+}
 
 // GLU pair sweep: h = F(first x, second x) for two IU4 projections of the same input and width (e.g. gate and up), in
 // ONE launch of the x16 form. Each 16-tile CTA computes 8 output tiles twice (slots 0-7 first member, 8-15 second:
@@ -209,6 +216,13 @@ template <unsigned Waves> inline void launch(View v, hipStream_t stream) {
 
 // Caller checks supported(v) and the launch error (hipGetLastError).
 inline void enqueue(const View& v, hipStream_t stream, unsigned waves = 0U) {
+    if (waves == 0U && v.rows <= 16U && r16_wmma_enabled()) {
+        View w = v;
+        w.tile0 = 0U;
+        const unsigned tiles = (w.count + 15U) / 16U;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_r16<kR16Waves>), dim3((tiles + kR16Waves - 1U) / kR16Waves), dim3(32U * kR16Waves), 0, stream, w, tiles);
+        return;
+    }
     if (waves_for(v.rows, v.in, waves) == 16U) launch<16>(v, stream);
     else launch<8>(v, stream);
 }
@@ -228,6 +242,13 @@ inline unsigned x16_waves_for(unsigned rows, unsigned in, unsigned waves = 0U) {
 }
 // x16 form of enqueue: xt = enqueue_x16_tiles(v.x, xt, v.rows, v.in) of the same x (x16_bytes(rows, in)); same bits.
 inline void enqueue_x16(const View& v, const _Float16* xt, hipStream_t stream, unsigned waves = 0U) {
+    if (waves == 0U && v.rows <= 16U && r16_wmma_enabled()) {
+        View w = v;
+        w.tile0 = 0U;
+        const unsigned tiles = (w.count + 15U) / 16U;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_x16_r16<kR16Waves>), dim3((tiles + kR16Waves - 1U) / kR16Waves), dim3(32U * kR16Waves), 0, stream, w, xt, tiles);
+        return;
+    }
     const auto go = [&](auto wv) {
         constexpr unsigned W = decltype(wv)::value;
         launch_plan<W, true>(v, [&](auto tc, dim3 grid, const View& w) {

@@ -13,6 +13,7 @@
 #include "strix/vision/gguf_weights.hpp"
 #include "strix/vision/image.hpp"
 #include "strix/vision/mrope.hpp"
+#include "strix/weight/tensor_access.hpp"
 
 #include <algorithm>
 #include <array>
@@ -749,6 +750,186 @@ void test_image_scope_entry() {
     CHECK(FakeScope::current() == nullptr);
 }
 
+void test_qwen38_27b_binding_and_safetensors() {
+    const auto lm = qwen_vision::qwen3_8_27b_binding();
+    CHECK(lm.hidden == 5120 && lm.vocab == 248320);
+    CHECK(lm.image_token == 248056 && lm.vision_start == 248053 && lm.vision_end == 248054);
+    CHECK(lm.mrope.sections[0] == 11 && lm.mrope.sections[1] == 11 && lm.mrope.sections[2] == 10 && lm.mrope.interleaved);
+
+    qwen_vision::VisionConfig v = qwen_vision::qwen3_8_27b_tower_config();
+    CHECK(v.layers == 27 && v.width == 1152 && v.heads == 16 && v.mlp_width == 4304);
+    CHECK(v.patch == 16 && v.merge == 2 && v.pos_grid == 48 && v.projection == 5120);
+    CHECK(!throws([&] { qwen_vision::require_qwen3_8_27b_tower(v); }));
+    CHECK(!throws([&] { qwen_vision::require_vision_matches_language(v, lm); }));
+    v.projection = 2048;  // Qwen4 tower refused for Qwen3.8-27B
+    CHECK(throws([&] { qwen_vision::require_qwen3_8_27b_tower(v); }));
+    CHECK(throws([&] { qwen_vision::require_vision_matches_language(v, lm); }));
+
+    // Image prompt binding and rotary axis table match Qwen3.8-27B config.json.
+    const auto pb = qwen_vision::qwen38_27b_image_prompt_binding();
+    CHECK(pb.width == 5120 && pb.image_token == 248056 && pb.multi_axis);
+    const auto axis = qwen_vision::qwen38_27b_rotary_axis();
+    CHECK(axis == qwen_vision::qwen4_rotary_axis());
+    // Quick plan check at hidden width 5120.
+    session::EmbedRows img;
+    img.rows = 4;
+    img.width = 5120;
+    img.real_token_id = 248056;
+    img.data.assign(4U * 5120U, 0x3c00U);
+    const std::vector<std::uint32_t> prompt{1, 2, 248053, 248056, 248056, 248056, 248056, 248054, 9};
+    const vision::ImageRowsInput in[1]{{&img, 2, 2}};
+    const auto plan = vision::plan_image_prompt(prompt, in, pb, 32);
+    CHECK(plan.spans.size() == 1 && plan.spans[0].first == 3 && plan.spans[0].count == 4);
+    CHECK(plan.image_rows() == 4 && plan.override_until(1) == 7);
+    CHECK(plan.positions[7] == (std::array<std::int64_t, 3>{7, 7, 7}));
+    CHECK(plan.positions[8] == (std::array<std::int64_t, 3>{8, 8, 8}));
+
+    // Build a synthetic BF16 safetensors matching small_file() and compare encoder + projector output bit-for-bit.
+    const auto bf16 = [](float x) -> std::uint16_t { return vision::to_bf16(x); };
+    const auto make_st = [&](const std::string& patch_dtype, bool drop_fc2_bias, bool bad_shape) {
+        const File f = small_file();
+        const auto get_t = [&](const std::string& name) -> const TensorData& {
+            for (const auto& t : f.tensors)
+                if (t.name == name) return t;
+            throw std::logic_error("missing " + name);
+        };
+        struct Entry {
+            std::string name;
+            std::string dtype;
+            std::vector<std::uint64_t> shape;
+            std::vector<std::byte> bytes;
+        };
+        std::vector<Entry> entries;
+        const auto push_bf16 = [&](std::string name, std::vector<std::uint64_t> shape, const std::vector<float>& vals) {
+            std::vector<std::byte> raw(vals.size() * 2U);
+            for (std::size_t i = 0; i < vals.size(); ++i) {
+                const std::uint16_t h = bf16(vals[i]);
+                std::memcpy(raw.data() + i * 2U, &h, 2U);
+            }
+            entries.push_back({std::move(name), "BF16", std::move(shape), std::move(raw)});
+        };
+        // Interleave k0 and k1 into [W, 3, 2, patch, patch].
+        {
+            const auto& k0 = get_t("v.patch_embd.weight").data;
+            const auto& k1 = get_t("v.patch_embd.weight.1").data;
+            const std::size_t pp = static_cast<std::size_t>(kPatch * kPatch);
+            std::vector<float> merged(kW * 3U * 2U * pp);
+            for (std::size_t o = 0; o < kW; ++o)
+                for (std::size_t c = 0; c < 3U; ++c)
+                    for (std::size_t k = 0; k < pp; ++k) {
+                        merged[((o * 3U + c) * 2U + 0U) * pp + k] = k0[(o * 3U + c) * pp + k];
+                        merged[((o * 3U + c) * 2U + 1U) * pp + k] = k1[(o * 3U + c) * pp + k];
+                    }
+            if (patch_dtype == "F32") {
+                std::vector<std::byte> raw(merged.size() * 4U);
+                std::memcpy(raw.data(), merged.data(), raw.size());
+                entries.push_back({"model.visual.patch_embed.proj.weight", "F32", {kW, 3, 2, kPatch, kPatch}, std::move(raw)});
+            } else {
+                push_bf16("model.visual.patch_embed.proj.weight", {kW, 3, 2, kPatch, kPatch}, merged);
+            }
+        }
+        push_bf16("model.visual.patch_embed.proj.bias", {kW}, get_t("v.patch_embd.bias").data);
+        push_bf16("model.visual.pos_embed.weight", {kGrid * kGrid, kW}, get_t("v.position_embd.weight").data);
+        push_bf16("model.visual.merger.norm.weight", {kW}, get_t("v.post_ln.weight").data);
+        push_bf16("model.visual.merger.norm.bias", {kW}, get_t("v.post_ln.bias").data);
+        for (std::uint64_t l = 0; l < kLayers; ++l) {
+            const std::string sp = "model.visual.blocks." + std::to_string(l) + ".";
+            const std::string gp = "v.blk." + std::to_string(l) + ".";
+            push_bf16(sp + "norm1.weight", {kW}, get_t(gp + "ln1.weight").data);
+            push_bf16(sp + "norm1.bias", {kW}, get_t(gp + "ln1.bias").data);
+            push_bf16(sp + "norm2.weight", {kW}, get_t(gp + "ln2.weight").data);
+            push_bf16(sp + "norm2.bias", {kW}, get_t(gp + "ln2.bias").data);
+            push_bf16(sp + "attn.qkv.weight", {3 * kW, kW}, get_t(gp + "attn_qkv.weight").data);
+            push_bf16(sp + "attn.qkv.bias", {3 * kW}, get_t(gp + "attn_qkv.bias").data);
+            push_bf16(sp + "attn.proj.weight", {kW, kW}, get_t(gp + "attn_out.weight").data);
+            push_bf16(sp + "attn.proj.bias", {kW}, get_t(gp + "attn_out.bias").data);
+            push_bf16(sp + "mlp.linear_fc1.weight", {kM, kW}, get_t(gp + "ffn_up.weight").data);
+            push_bf16(sp + "mlp.linear_fc1.bias", {kM}, get_t(gp + "ffn_up.bias").data);
+            push_bf16(sp + "mlp.linear_fc2.weight", {kW, kM}, get_t(gp + "ffn_down.weight").data);
+            push_bf16(sp + "mlp.linear_fc2.bias", {kW}, get_t(gp + "ffn_down.bias").data);
+        }
+        push_bf16("model.visual.merger.linear_fc1.weight", {4 * kW, 4 * kW}, get_t("mm.0.weight").data);
+        push_bf16("model.visual.merger.linear_fc1.bias", {4 * kW}, get_t("mm.0.bias").data);
+        push_bf16("model.visual.merger.linear_fc2.weight", {bad_shape ? kP + 1 : kP, 4 * kW},
+                  bad_shape ? std::vector<float>((kP + 1) * 4 * kW, 0.0F) : get_t("mm.2.weight").data);
+        if (!drop_fc2_bias) push_bf16("model.visual.merger.linear_fc2.bias", {kP}, get_t("mm.2.bias").data);
+
+        std::string header = "{";
+        std::size_t off = 0;
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            if (i) header += ",";
+            const auto& e = entries[i];
+            header += "\"" + e.name + "\":{\"dtype\":\"" + e.dtype + "\",\"shape\":[";
+            for (std::size_t d = 0; d < e.shape.size(); ++d) {
+                if (d) header += ",";
+                header += std::to_string(e.shape[d]);
+            }
+            const std::size_t end = off + e.bytes.size();
+            header += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(end) + "]}";
+            off = end;
+        }
+        header += "}";
+        auto buf = std::make_shared<std::vector<std::byte>>(8U + header.size() + off);
+        const std::uint64_t hlen = header.size();
+        std::memcpy(buf->data(), &hlen, 8U);
+        std::memcpy(buf->data() + 8U, header.data(), header.size());
+        std::size_t pos = 8U + header.size();
+        for (const auto& e : entries) {
+            std::memcpy(buf->data() + pos, e.bytes.data(), e.bytes.size());
+            pos += e.bytes.size();
+        }
+        return weight::view_source(*buf, buf);
+    };
+
+    qwen_vision::VisionConfig small_cfg;
+    small_cfg.layers = static_cast<std::uint32_t>(kLayers);
+    small_cfg.width = static_cast<std::uint32_t>(kW);
+    small_cfg.heads = 2;
+    small_cfg.mlp_width = static_cast<std::uint32_t>(kM);
+    small_cfg.patch = static_cast<std::uint32_t>(kPatch);
+    small_cfg.merge = static_cast<std::uint32_t>(kMerge);
+    small_cfg.pos_grid = static_cast<std::uint32_t>(kGrid);
+    small_cfg.projection = static_cast<std::uint32_t>(kP);
+    small_cfg.eps = 1e-6F;
+    small_cfg.mean = {0.5F, 0.5F, 0.5F};
+    small_cfg.stddev = {0.5F, 0.5F, 0.5F};
+
+    auto st_weights = qwen_vision::load_qwen_vision_safetensors(make_st("BF16", false, false), small_cfg);
+    const auto vc = qwen_vision::validate_vision(st_weights.info());
+    CHECK(vc.layers == kLayers && vc.width == kW && vc.projection == kP && vc.pos_grid == kGrid);
+    qwen_vision::VisionAdapter sa(vc, kSha, small_lm(), small_recipe());
+    vision::EncoderWeights sw;
+    sa.bind(st_weights, sw);
+    const auto ec = sa.config();
+    vision::validate(ec, sw);
+    const vision::Image im = synthetic_image(24, 16);
+    const vision::PatchGrid g = sa.patches(im);
+    const vision::PositionInputs pos = sa.positions(ec, sw, g);
+    vision::ReferenceEncoder s_enc(ec, sw);
+    vision::EncoderOutput s_hidden = s_enc.encode(g, pos);
+    const std::vector<float> s_rows = sa.project_f32(s_hidden, g, s_enc);
+    CHECK(s_rows.size() == 24U * kP);
+    for (const float x : s_rows) CHECK(std::isfinite(x));
+
+    // Compare against the GGUF path with identical BF16-rounded weights: must match bit-for-bit.
+    File gf = small_file();
+    for (auto& t : gf.tensors)
+        for (float& x : t.data) x = vision::from_bf16(vision::to_bf16(x));
+    auto g_weights = gf.weights();
+    qwen_vision::VisionAdapter ga(qwen_vision::validate_vision(g_weights.info()), kSha, small_lm(), small_recipe());
+    vision::EncoderWeights gw;
+    ga.bind(g_weights, gw);
+    vision::ReferenceEncoder g_enc(ga.config(), gw);
+    vision::EncoderOutput g_hidden = g_enc.encode(g, ga.positions(ga.config(), gw, g));
+    const std::vector<float> g_rows = ga.project_f32(g_hidden, g, g_enc);
+    CHECK(s_rows == g_rows);
+
+    // Refusals: wrong dtype, missing tensor, wrong shape.
+    CHECK(throws([&] { (void)qwen_vision::load_qwen_vision_safetensors(make_st("F32", false, false), small_cfg); }));
+    CHECK(throws([&] { (void)qwen_vision::load_qwen_vision_safetensors(make_st("BF16", true, false), small_cfg); }));
+    CHECK(throws([&] { (void)qwen_vision::load_qwen_vision_safetensors(make_st("BF16", false, true), small_cfg); }));
+}
+
 }  // namespace
 
 int main() {
@@ -763,6 +944,7 @@ int main() {
         test_image_requests_keys();
         test_image_requests_predicates();
         test_image_scope_entry();
+        test_qwen38_27b_binding_and_safetensors();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL exception: %s\n", e.what());
         return 1;

@@ -21,6 +21,7 @@
 #include "strix/pair/state_commit.hpp"
 #include "strix/ds41_attention.hpp"
 #include "strix/ds41_engram.hpp"
+#include "strix/ds41_state_transfer_v2.hpp"
 #include "strix/vision/image_prompt.hpp"
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/serve/api.hpp"
@@ -32,6 +33,8 @@
 #include "strix/serve/deepseek_chat.hpp"
 #include "strix/serve/prefill_admission.hpp"
 #include "strix/serve/prefill_group.hpp"
+#include "strix/serve/cohort_burst_scheduler.hpp"
+#include "strix/device/linux_dpm_boost_guard.hpp"
 #include "strix/serve/step_gap.hpp"
 #include "strix/ds41_dense_plan.hpp"
 #include "strix/serve/session_api.hpp"
@@ -77,6 +80,9 @@ namespace strix::deepseek41 {
 struct BatchForward::Impl {};
 BatchForward::BatchForward(const std::filesystem::path&, const BatchForwardOptions&) : impl_(std::make_unique<Impl>()) {}
 BatchForward::~BatchForward() = default;
+void BatchForward::read_target_logits(std::uint32_t, std::span<const float>, std::span<float>) {
+    throw std::logic_error("owner fixture has no device logits");
+}
 std::uint32_t BatchForward::row_limit() const noexcept {return max_rows;}
 const TargetModel& BatchForward::model() const noexcept {static const TargetModel m{};return m;}  // text fixture: only config.hidden_size is read
 void BatchForward::reset(std::uint32_t s) { witness::record("reset physical="+std::to_string(101+s*17)); witness::positions[s]=0; }
@@ -117,7 +123,7 @@ const std::vector<std::uint32_t>& BatchForward::step(std::span<const BatchRow> r
     witness::record(t);if(witness::after_step)witness::after_step();return tokens_;
 }
 // Greedy fixture: no row samples, so the sampled-row overload is the greedy step.
-const std::vector<std::uint32_t>& BatchForward::step(std::span<const BatchRow> rows, std::uint32_t sampled_rows,
+const std::vector<std::uint32_t>& BatchForward::step(std::span<const BatchRow> rows, std::uint64_t sampled_rows,
                                                     std::span<TokenSampler* const>) {
     witness::check(sampled_rows==0U,"greedy fixture received sampled rows");return step(rows);
 }
@@ -218,6 +224,10 @@ public:
 // The captured entry includes helpers for both the legacy and the adopted lead.
 // Each fixture build calls only the helpers used by that revision.
 namespace owner_fixture {
+strix::device::LinuxDpmBoostGuard& decode_power() {
+    static strix::device::LinuxDpmBoostGuard guard("");
+    return guard;
+}
 using strix::deepseek41::BatchForward;
 using strix::deepseek41::BatchRow;
 using strix::deepseek41::BatchSequence;
@@ -227,6 +237,7 @@ using Clock=std::chrono::steady_clock;
 namespace sampling_defaults=strix::model_data::deepseek_v4_1_flash_1214::sampling;
 #include "reservation.inc"
 #include "args.inc"
+#include "logit_hash.inc"
 [[noreturn]] void poisoned(unsigned,const std::string& e){throw std::runtime_error(e);}
 #include "control.inc"
 #include "outcome.inc"
@@ -304,10 +315,10 @@ public:
     void forget(const std::vector<unsigned>&,const strix::deepseek41::PrefixLookup&){}
     strix::deepseek41::PrefixLookup settle(const std::vector<unsigned>&,const strix::deepseek41::PrefixLookup& hit,std::uint32_t,std::uint32_t){return hit;}
     bool admit(unsigned,bool=true){return retention.active;}
-    std::unique_ptr<Task> begin(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,RetentionProbe::Capture insert,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr,bool=true,const std::vector<unsigned>& =std::vector<unsigned>{}){
+    std::unique_ptr<Task> begin(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,RetentionProbe::Capture insert,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr,bool=true,const std::vector<unsigned>& =std::vector<unsigned>{},unsigned=0){
         retention.capture(s,p,insert);
         witness::check(!embeds,"text fixture prefill begin received image");witness::record("prefill begin "+std::to_string(s));return std::make_unique<Task>(s,p);}
-    PrefillOutcome run(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,RetentionProbe::Capture insert,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr,std::vector<float>* =nullptr,const std::vector<unsigned>& =std::vector<unsigned>{}){
+    PrefillOutcome run(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,RetentionProbe::Capture insert,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr,std::vector<float>* =nullptr,const std::vector<unsigned>& =std::vector<unsigned>{},unsigned=0){
         retention.capture(s,p,insert);
         witness::check(!embeds,"text fixture prefill run received image");Task t(s,p);return t.finish();}
     std::vector<PrefillOutcome> run_group(const std::vector<GroupMember>& members,const std::vector<bool>& insert){
@@ -399,6 +410,10 @@ void actual_lead(Args a,const Prepare& prepare) {
     // The actual lead runs the owner through native_run (serve_native_loop in the serve binary); the fixture has no listener.
     bool native_serving=true;
     const auto native_run=[&]{runtime.run();};
+    std::atomic<std::uint32_t> parked_imports{0};
+    const std::uint32_t effective_import_parked = (!a.rtx_prefill_url.empty() && !a.import_parked_set)
+        ? std::max<std::uint32_t>(a.slots, 1U)
+        : std::max<std::uint32_t>(a.import_parked, 1U);
 #define session_generation fixture_session_generation
 #include "owner.inc"
 #undef session_generation
@@ -516,6 +531,8 @@ std::string extended_case(const std::string& name){
     std::ostringstream out;out<<"CASE "<<name<<'\n';for(auto& t:witness::trace)out<<t<<'\n';
     for(unsigned i=0;i<tickets.size();++i){
         const auto stats=tickets[i]->stats();
+        if (name == "spec" && i == 0)
+            witness::check(stats.proposed > 0 && stats.accepted <= stats.proposed, "unarmed DSpark draft usage");
         witness::check(stats.generated_tokens==outputs[i].size(),"native receipt must replace logical publications");
         if(stats.finish!="cancelled" && tickets[i]->error().empty()){
             std::vector<unsigned> expected;

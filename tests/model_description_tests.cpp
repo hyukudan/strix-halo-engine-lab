@@ -18,7 +18,8 @@
 
 namespace md = strix::model_description;
 // Serving step rows ([speculation], generated model data) are launch metadata in every family, like [drafter].
-static_assert(md::is_launch_metadata("speculation") && md::is_launch_metadata("drafter") && !md::is_launch_metadata("dims"));
+static_assert(md::is_launch_metadata("speculation") && md::is_launch_metadata("drafter") &&
+              md::is_launch_metadata("default_context") && !md::is_launch_metadata("dims"));
 namespace qd = strix::qwen_description;
 namespace {
 int checks = 0, failures = 0;
@@ -395,6 +396,23 @@ void pair_stage_policy_tests() {
             "layer_ms_per_row = [1, 0.25, 0.5, 2]\n"), 4U);
     }).empty(), "a policy cannot accidentally request unbounded interleaving with zero max windows");
 }
+
+void default_context_tests(const std::string& source) {
+    expect(!md::default_context(md::parse("schema = 'strix-model/v1'\nname = 'm'\n")).has_value(),
+           "omitted default_context returns nullopt");
+    expect(md::default_context(md::parse("schema = 'strix-model/v1'\nname = 'm'\ndefault_context = 65536\n")) == 65536ULL,
+           "valid default_context parsed as uint64_t");
+    for (const auto* bad : {"default_context = 0\n", "default_context = -1\n", "default_context = -8192\n",
+                            "default_context = 4096.0\n", "default_context = \"8192\"\n", "default_context = true\n",
+                            "default_context = [8192]\n", "default_context = { n = 8192 }\n"}) {
+        const auto err = refuses([&] { (void)md::default_context(md::parse(bad)); });
+        expect(err.find("default_context must be a positive integer") != std::string::npos,
+               std::string("invalid default_context refused: ") + bad);
+    }
+    const auto with_ctx = md::parse("default_context = 32768\n" + source);
+    expect(md::default_context(with_ctx) == 32768ULL, "default_context coexists with model contract");
+    qd::assert_matches(qd::described_contract(with_ctx), with_ctx);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -404,6 +422,7 @@ int main(int argc, char** argv) {
         if (!input) throw std::runtime_error("cannot open test fixture");
         const std::string source{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
         parser_tests(); contract_tests(source); gguf_tests(); hook_tests(source); pair_stage_policy_tests();
+        default_context_tests(source);
         expect(qd::contract_from_file(argv[1]).hidden_layers == 48, "load/contract_from_file round trip");
         bool io_refused = false;
         try { (void)md::load(std::string(argv[1]) + ".missing"); } catch (const std::runtime_error&) { io_refused = true; }

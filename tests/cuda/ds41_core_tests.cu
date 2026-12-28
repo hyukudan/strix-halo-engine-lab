@@ -1,6 +1,7 @@
 // deepseek41 CUDA layer core: every kernel bitwise against its host reference (ds41_layer.hpp / ds41_moe.hpp /
 // ds41_formats.hpp) on synthetic inputs. Short: runs in seconds and allocates a few hundred MB at most.
 
+#include "../../src/cuda/core/engram_rows.cuh"
 #include "strix/cuda/ds41_common.hpp"
 #include "strix/cuda/ds41_core.hpp"
 #include "strix/cuda/ds41_layer_core.hpp"
@@ -524,6 +525,49 @@ void test_embed_engram(cudaStream_t s) {
     auto got_kv = kv_out.download(), got_s = stream.download();
     expect_bits("engram_kv projection (F16 lane dot)", got_kv.data(), want_kv.data(), want_kv.size());
     expect_bits("engram injection", got_s.data(), want.data(), want.size());
+    // Direct indexed decode (resident table) vs staged gather + decode and host reference.
+    const std::uint32_t total_rows = rows * cols;
+    const std::size_t total_vals = std::size_t{total_rows} * 256U;
+    c::DeviceBuffer<float> emb_staged(total_vals), emb_direct(total_vals);
+    STRIX_CUDA_CHECK(strix::engram::cuda::decode_e4m3_e8m0_256_bf16(erows.get(), total_rows, total_vals, emb_staged.get(), s, false));
+    STRIX_CUDA_CHECK(strix::engram::cuda::decode_indexed_e4m3_e8m0_256_bf16(detable.get(), deids.get(), total_rows, emb_direct.get(), s, false));
+    auto got_staged = emb_staged.download(), got_direct = emb_direct.download();
+    expect_bits("engram direct indexed decode vs staged decode", got_direct.data(), got_staged.data(), total_vals);
+    if (strix::engram::cuda::folded_pdl_supported()) {
+        c::DeviceBuffer<float> emb_direct_pdl(total_vals);
+        STRIX_CUDA_CHECK(strix::engram::cuda::decode_indexed_e4m3_e8m0_256_bf16(detable.get(), deids.get(), total_rows, emb_direct_pdl.get(), s, true));
+        auto got_direct_pdl = emb_direct_pdl.download();
+        expect_bits("engram direct indexed decode (PDL) vs staged decode", got_direct_pdl.data(), got_staged.data(), total_vals);
+    }
+    if (strix::engram::cuda::decode_indexed_e4m3_e8m0_256_bf16(nullptr, nullptr, 0U, nullptr, s, false) != cudaSuccess)
+        throw std::runtime_error("engram direct indexed decode zero-count guard");
+    if (strix::engram::cuda::decode_indexed_e4m3_e8m0_256_bf16(nullptr, deids.get(), 1U, emb_direct.get(), s, false) != cudaErrorInvalidValue)
+        throw std::runtime_error("engram direct indexed decode null-arg guard");
+    // Multi-chunk folded injection (8, 12, and folded_max_chunks=32 chunks) verifying exact 3-lane chunk-partial reduction.
+    for (const std::uint32_t h_dim : {5120U, 7168U, strix::engram::cuda::folded_max_chunks * strix::engram::inject_chunk}) {
+        const std::uint32_t r_cnt = 2U;
+        auto s_in = random_floats(std::size_t{r_cnt} * 4U * h_dim, 1.5F);
+        auto kv_in = random_floats(std::size_t{r_cnt} * 5U * h_dim, 1.5F);
+        auto qn_in = random_floats(4U * h_dim, 1.0F), kn_in = random_floats(4U * h_dim, 1.0F);
+        auto want_multi = s_in;
+        for (std::uint32_t r = 0; r < r_cnt; ++r)
+            d::engram_inject(std::span<float>(want_multi.data() + std::size_t{r} * 4U * h_dim, 4U * h_dim),
+                             std::span<const float>(kv_in.data() + std::size_t{r} * 5U * h_dim, 5U * h_dim), qn_in, kn_in, 1e-20F);
+        auto ds_in = to_device(s_in), dkv_in = to_device(kv_in), dqn_in = to_device(qn_in), dkn_in = to_device(kn_in);
+        const strix::engram::InjectView iv{strix::engram::InjectForm::folded, ds_in.get(), dkv_in.get(), dqn_in.get(), dkn_in.get(),
+                                           nullptr, r_cnt, h_dim, 4U, 1e-20F};
+        STRIX_CUDA_CHECK(strix::engram::cuda::inject_folded_four(iv, s, false));
+        auto got_multi = ds_in.download();
+        expect_bits(("engram injection hidden=" + std::to_string(h_dim)).c_str(), got_multi.data(), want_multi.data(), want_multi.size());
+        if (strix::engram::cuda::folded_pdl_supported()) {
+            auto ds_pdl = to_device(s_in);
+            auto iv_pdl = iv;
+            iv_pdl.stream = ds_pdl.get();
+            STRIX_CUDA_CHECK(strix::engram::cuda::inject_folded_four(iv_pdl, s, true));
+            auto got_pdl = ds_pdl.download();
+            expect_bits(("engram injection PDL hidden=" + std::to_string(h_dim)).c_str(), got_pdl.data(), want_multi.data(), want_multi.size());
+        }
+    }
 }
 
 void test_step_storage(cudaStream_t s) {

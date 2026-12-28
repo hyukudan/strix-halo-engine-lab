@@ -216,27 +216,43 @@ void LockstepLink::exchange(hipStream_t stream, const void* tx, void* rx, std::s
     count.trunk += payload == Payload::trunk;
 }
 
-void LockstepLink::exchange_host(std::span<const std::byte> out, std::span<std::byte> in) {
+void LockstepLink::exchange_host(std::span<const std::byte> out, std::span<std::byte> in, HostControl control) {
     auto& s = *state_;
     if (s.recording) throw std::logic_error("host control inside lockstep replay");
     if (in.size() != out.size()) throw std::invalid_argument("unequal lockstep control sizes");
     s.pulse.stop();
     const Tag tag{static_cast<unsigned>(TagKind::control), 0U, ++controls_};
-    hip_check(hipStreamSynchronize(s.stream));
+    const bool quiesce = control != HostControl::host_only;
+    if (s.channel) {
+        // Channel shares TX/RX slots and publication flags with s.stream, so
+        // exchange_control() always drains s.stream before host publication.
+        // Only drain here on a split schedule when explicit quiescence is
+        // requested so direct exchange failures surface before putting control
+        // bytes on the wire.
+        if (quiesce && s.comm.device_exchange()) hip_check(hipStreamSynchronize(s.stream));
+        check();
+        s.channel->exchange_control(out, in, tp::Runtime::tag(tag));
+        if (quiesce && s.comm.device_exchange()) check();
+        return;
+    }
+    if (quiesce) hip_check(hipStreamSynchronize(s.stream));
     check();
-    if (s.channel) s.channel->exchange_control(out, in, tp::Runtime::tag(tag));
-    else s.comm.exchange_host(out, in, tag);
+    s.comm.exchange_host(out, in, tag);
 }
 
-void LockstepLink::agree(std::span<const std::byte> local, std::string_view what) {
+void LockstepLink::agree(std::span<const std::byte> local, std::string_view what, HostControl control) {
     std::vector<std::byte> peer(local.size());
-    exchange_host(local, peer);
+    exchange_host(local, peer, control);
     if (!std::equal(local.begin(), local.end(), peer.begin()))
         throw std::runtime_error(std::string("lockstep mismatch: ") + std::string(what));
 }
 
+bool LockstepLink::host_control_drains_stream(HostControl control) const noexcept {
+    return state_->channel != nullptr || control != HostControl::host_only;
+}
+
 void LockstepLink::configure_pulse(unsigned interval_us) {
-    agree(std::as_bytes(std::span(&interval_us, 1)), "control pulse");
+    agree(std::as_bytes(std::span(&interval_us, 1)), "control pulse", HostControl::host_only);
     // Channel owns the host wire for the whole pass on a split schedule.
     if (interval_us && state_->channel)
         throw std::invalid_argument("control pulses need an idle GPU-direct link");

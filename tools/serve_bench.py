@@ -38,14 +38,21 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
+import os
 import re
+import statistics
+import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 SCHEMA = "strix.serve_bench.v1"
+COHORT_REGIME_COSTS_SCHEMA = "strix.cohort_regime_costs.v1"
+COHORT_REGIME_TIERS = ("exact", "fast", "turbo")
+COHORT_REGIME_MAX_WIDE = 64
 LEDGER_SCHEMA = "strix.serve.cycle_ledger.v1"
 SERVE_CYCLE = re.compile(r"^.*?serve cycle (seq=.*)$", re.M)
 BATCH_CYCLE = re.compile(r"^.*?batch cycle (sessions=.*)$", re.M)
@@ -579,36 +586,126 @@ def validate_emission_trace(trace, tokens):
     return (times, counts), None
 
 
-def sse_data(response):
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_loopback_url(url):
+    if not isinstance(url, str) or not url.strip():
+        return False
+    parsed = urllib.parse.urlparse(url.strip())
+    if (parsed.scheme or "").lower() not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    return (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP 30x redirects so Authorization headers can never be forwarded across hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        if fp is not None:
+            try:
+                fp.close()
+            except OSError:
+                pass
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"redirect refused ({msg})",
+            headers,
+            None,
+        )
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+# Never follow 30x redirects or consult HTTP_PROXY/HTTPS_PROXY env vars so loopback
+# Bearer tokens and target allowlists cannot be bypassed.
+_HTTP_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+
+def _open_url(request, timeout):
+    return _HTTP_OPENER.open(request, timeout=timeout)
+
+
+def _resolve_api_key(api_key=None, url=None):
+    """Return explicit api_key or STRIX_API_KEY (loopback targets only); never OPENAI_API_KEY."""
+    if api_key is not None:
+        return api_key or None
+    env_key = os.environ.get("STRIX_API_KEY") or None
+    if url is not None and not _is_loopback_url(url):
+        if env_key:
+            parsed = urllib.parse.urlparse(url.strip())
+            target = parsed.netloc or url
+            print(
+                f"serve_bench WARNING: ignoring STRIX_API_KEY for non-loopback target {target!r}; "
+                "pass api_key explicitly (or --api-key) to authenticate remote targets",
+                file=sys.stderr,
+            )
+        return None
+    return env_key
+
+
+def sse_data(response, *, is_cancelled=None):
     """Yield payloads from the serving API's one-line SSE data fields."""
     for line in response:
+        if is_cancelled is not None and is_cancelled():
+            break
         if line.startswith(b"data:"):
             yield line[5:].strip()
+        if is_cancelled is not None and is_cancelled():
+            break
 
 
-def stream_request(url, body, timeout, clock=time.perf_counter, *, on_content=None):
+def stream_request(url, body, timeout, clock=time.perf_counter, *, on_content=None,
+                   api_key=None, is_cancelled=None, on_open=None):
     """Sends one streamed request and returns its event record (see request_metrics)."""
     event = dict(arrival=clock(), token_times=[], chunk_token_counts=[], tokens=None, error=None)
-    request = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    if is_cancelled is not None and is_cancelled():
+        event["cancelled"] = True
+        return event
+    headers = {"Content-Type": "application/json"}
+    token = _resolve_api_key(api_key, url=url)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open_url(request, timeout=timeout) as response:
+            if on_open is not None:
+                on_open(response)
             for key, header in (("replica", "X-Strix-Replica"), ("cluster_mode", "X-Strix-Cluster-Mode")):
                 value = getattr(response, "headers", {}).get(header)
                 if value:
                     event[key] = value
-            for payload in sse_data(response):
+            for payload in sse_data(response, is_cancelled=is_cancelled):
                 now = clock()
                 if payload == b"[DONE]":
                     event["finished"] = now
                     break
                 chunk = json.loads(payload)
-                trace = find_key(chunk.get("strix"), "token_emissions")
+                strix_chunk = chunk.get("strix")
+                if isinstance(strix_chunk, dict):
+                    event.setdefault("strix", {}).update(strix_chunk)
+                timings_chunk = chunk.get("timings")
+                if isinstance(timings_chunk, dict):
+                    event.setdefault("timings", {}).update(timings_chunk)
+                trace = find_key(strix_chunk, "token_emissions")
                 if trace is not None:
                     event["emission_trace_present"] = True
                     event["emission_trace"] = trace
                 if "error" in chunk:
                     event["error"] = "server error: " + json.dumps(chunk["error"])[:200]
                     break
+                for choice in chunk.get("choices") or []:
+                    if isinstance(choice, dict) and isinstance(choice.get("finish_reason"), str):
+                        event["finish_reason"] = choice["finish_reason"]
                 if _chunk_has_text(chunk):
                     event["token_times"].append(now)
                     if on_content is not None:
@@ -624,23 +721,31 @@ def stream_request(url, body, timeout, clock=time.perf_counter, *, on_content=No
                         event["tokens"] = usage["completion_tokens"]
                     if isinstance(usage.get("prompt_tokens"), int):
                         event["prompt_tokens"] = usage["prompt_tokens"]
+                    details = usage.get("prompt_tokens_details")
+                    if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
+                        event["cached_tokens"] = details["cached_tokens"]
                 for key in RESTORED_KEYS:
                     value = find_key(chunk, key)
                     if isinstance(value, int) and not isinstance(value, bool):
                         event["restored_tokens"] = value
                         break
-                sampling = find_key(chunk.get("strix"), "sampling_receipt")
+                sampling = find_key(strix_chunk, "sampling_receipt")
                 if isinstance(sampling, dict) and isinstance(sampling.get("rng_digest"), str):
                     event["rng_digest"] = sampling["rng_digest"]
                 for key in ID_KEYS:
-                    ids = find_key(chunk.get("strix"), key)
+                    ids = find_key(strix_chunk, key)
                     if isinstance(ids, list):
                         if all(type(token) is int and 0 <= token <= 0xffffffff for token in ids):
                             event["ids_count"] = len(ids)
                         event["ids_sha256"] = hashlib.sha256(",".join(map(str, ids)).encode()).hexdigest()
                         break
+            if is_cancelled is not None and is_cancelled() and "finished" not in event:
+                event["cancelled"] = True
     except (urllib.error.URLError, OSError, ValueError) as error:
-        event["error"] = f"{type(error).__name__}: {error}"[:200]
+        if is_cancelled is not None and is_cancelled():
+            event["cancelled"] = True
+        else:
+            event["error"] = f"{type(error).__name__}: {error}"[:200]
     # A usage mismatch can reveal omitted textless/EOS tokens. Never distribute
     # those tokens over chunks or derive a count from final/cumulative metadata.
     if (event["chunk_token_counts"] is not None and event["tokens"] is not None
@@ -659,7 +764,7 @@ def stream_request(url, body, timeout, clock=time.perf_counter, *, on_content=No
     return event
 
 
-def run_burst(url, prompts, concurrency, max_tokens, chat, extra, timeout, offsets_ms=(0.0,)):
+def run_burst(url, prompts, concurrency, max_tokens, chat, extra, timeout, offsets_ms=(0.0,), *, api_key=None):
     """Release requests at offsets from one barrier; return results in request order."""
     events = [None] * concurrency
     origin = 0.0
@@ -682,7 +787,7 @@ def run_burst(url, prompts, concurrency, max_tokens, chat, extra, timeout, offse
         remaining = origin + offset / 1000 - time.perf_counter()
         if remaining > 0:
             time.sleep(remaining)
-        events[index] = stream_request(url, body, timeout)
+        events[index] = stream_request(url, body, timeout, api_key=api_key)
         events[index].update(planned_offset_ms=offset, prompt_index=prompt_index)
 
     threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(concurrency)]
@@ -693,15 +798,17 @@ def run_burst(url, prompts, concurrency, max_tokens, chat, extra, timeout, offse
     return events
 
 
-def run_campaign(url, prompts, concurrency, count, max_tokens, chat, extra, timeout, mode, rate, offsets_ms=(0.0,)):
+def run_campaign(url, prompts, concurrency, count, max_tokens, chat, extra, timeout, mode, rate, offsets_ms=(0.0,),
+                 *, api_key=None):
     if mode == "burst":
-        return run_burst(url, prompts, concurrency, max_tokens, chat, extra, timeout, offsets_ms)
+        return run_burst(url, prompts, concurrency, max_tokens, chat, extra, timeout, offsets_ms, api_key=api_key)
     if mode == "offline":
-        return run_burst(url, prompts, count, max_tokens, chat, extra, timeout, offsets_ms)
+        return run_burst(url, prompts, count, max_tokens, chat, extra, timeout, offsets_ms, api_key=api_key)
 
     def send(index):
         prompt_index = index % len(prompts)
-        event = stream_request(url, request_body(prompts[prompt_index], max_tokens, chat, extra), timeout)
+        event = stream_request(url, request_body(prompts[prompt_index], max_tokens, chat, extra), timeout,
+                               api_key=api_key)
         event["prompt_index"] = prompt_index
         if mode == "open":
             event["planned_offset_ms"] = 1000 * index / rate
@@ -721,9 +828,15 @@ def run_campaign(url, prompts, concurrency, count, max_tokens, chat, extra, time
         return [request.result() for request in pending]
 
 
-def get_status(base, path, timeout=30):
+def get_status(base, path, timeout=30, api_key=None):
     try:
-        with urllib.request.urlopen(base + path, timeout=timeout) as response:
+        headers = {}
+        target = base + path
+        token = _resolve_api_key(api_key, url=target)
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        request = urllib.request.Request(target, headers=headers)
+        with _open_url(request, timeout=timeout) as response:
             return json.loads(response.read())
     except (urllib.error.URLError, OSError, ValueError):
         return None
@@ -827,6 +940,161 @@ def compare(base, candidate, noise_pct):
     return dict(noise_pct=noise_pct, rows=rows, verdict="PASS" if ok and rows else "FAIL")
 
 
+def _detect_git_commit():
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short=10", "HEAD"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        return out or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _burst_ns_per_token(burst):
+    """Return steady-state nanoseconds per committed token for one burst, or (None, reason)."""
+    client = burst.get("client") or {}
+    if client.get("failed"):
+        return None, "failed_requests"
+    steady = burst.get("steady") or {}
+    width = burst.get("concurrency")
+    if type(width) is not int or width < 1 or width > COHORT_REGIME_MAX_WIDE:
+        return None, "unsupported_width"
+    if steady.get("active_lanes") != width:
+        return None, "partial_active_lanes"
+    cycles = steady.get("cycles")
+    emitted = steady.get("emitted")
+    window_ms = steady.get("window_ms")
+    if not (isinstance(cycles, int) and cycles > 0 and isinstance(emitted, int) and emitted > 0
+            and isinstance(window_ms, (int, float)) and math.isfinite(window_ms) and window_ms > 0.0):
+        return None, "missing_steady_receipt"
+    ns = (float(window_ms) * 1_000_000.0) / float(emitted)
+    if not math.isfinite(ns) or ns <= 0.0:
+        return None, "invalid_cost"
+    return ns, None
+
+
+def _burst_ids_signature(burst):
+    ids = (burst.get("client") or {}).get("ids_sha256")
+    if not isinstance(ids, list) or not ids or any(not isinstance(item, str) or not item for item in ids):
+        return None
+    return sorted(ids)
+
+
+def emit_cohort_regime_costs(incumbent_reports, candidate_reports, *, tier="exact",
+                             model="", gpu_arch="", commit=None):
+    """Build a STRIX_SERVE_COHORT_REGIME_COSTS receipt from paired incumbent (off) vs candidate (on) runs.
+
+    Accepts one or more serve_bench.py JSON reports per arm (e.g. ABBA replicates) and aggregates steady-state
+    nanoseconds per committed token via the median at each concurrency width C in 1..64.
+    For tier='exact', requires identical sorted token-ID sha256 lists across every paired burst at width C
+    (fail-closed: mismatched or unavailable IDs exclude that width from the emitted cost string).
+    """
+    if tier not in COHORT_REGIME_TIERS:
+        raise ValueError(f"unsupported tier {tier!r}; expected one of {COHORT_REGIME_TIERS}")
+    if not incumbent_reports or not candidate_reports:
+        raise ValueError("at least one --incumbent and one --candidate report are required")
+
+    def collect(reports):
+        by_width = {}
+        for report in reports:
+            for burst in report.get("bursts", ()):
+                width = burst.get("concurrency")
+                if type(width) is not int or width < 1 or width > COHORT_REGIME_MAX_WIDE:
+                    continue
+                bucket = by_width.setdefault(width, dict(samples=[], max_tokens=set(), ids=[], rejections=[]))
+                max_tokens = burst.get("max_tokens")
+                if max_tokens is not None:
+                    bucket["max_tokens"].add(max_tokens)
+                ns, reason = _burst_ns_per_token(burst)
+                if reason is not None:
+                    bucket["rejections"].append(reason)
+                    continue
+                bucket["samples"].append(ns)
+                bucket["ids"].append(_burst_ids_signature(burst))
+        return by_width
+
+    inc_map = collect(incumbent_reports)
+    cand_map = collect(candidate_reports)
+    widths = []
+    entries = []
+    for width in sorted(set(inc_map) & set(cand_map)):
+        inc = inc_map[width]
+        cand = cand_map[width]
+        combined_max_tokens = inc["max_tokens"] | cand["max_tokens"]
+        if len(combined_max_tokens) > 1:
+            raise ValueError(
+                f"width C={width} mixes multiple max_tokens values across arms: {sorted(combined_max_tokens)}")
+        record = dict(
+            width=width,
+            max_tokens=next(iter(combined_max_tokens)) if combined_max_tokens else None,
+            incumbent_samples=len(inc["samples"]),
+            candidate_samples=len(cand["samples"]),
+            incumbent_ns=None,
+            candidate_ns=None,
+            delta_pct=None,
+            winner="incumbent",
+            identity="unavailable",
+            admitted=False,
+            reason="ok",
+            rejections=dict(
+                incumbent=list(inc["rejections"]),
+                candidate=list(cand["rejections"]),
+            ),
+        )
+        if not inc["samples"] or not cand["samples"]:
+            record["reason"] = "missing_valid_samples"
+            widths.append(record)
+            continue
+        if inc["rejections"] or cand["rejections"]:
+            record["reason"] = "rejected_bursts"
+            widths.append(record)
+            continue
+        inc_ids = inc["ids"]
+        cand_ids = cand["ids"]
+        if all(sig is not None for sig in inc_ids + cand_ids):
+            ref = inc_ids[0]
+            same = all(sig == ref for sig in inc_ids[1:] + cand_ids)
+            record["identity"] = "identical" if same else "different"
+        inc_ns = max(1, int(round(statistics.median(inc["samples"]))))
+        cand_ns = max(1, int(round(statistics.median(cand["samples"]))))
+        record["incumbent_ns"] = inc_ns
+        record["candidate_ns"] = cand_ns
+        record["delta_pct"] = (cand_ns - inc_ns) * 100.0 / inc_ns
+        record["winner"] = "candidate" if cand_ns < inc_ns else "incumbent"
+        if tier == "exact" and record["identity"] != "identical":
+            record["reason"] = f"exact_identity_{record['identity']}"
+            widths.append(record)
+            continue
+        record["admitted"] = True
+        entries.append(f"{tier}/{width}:{inc_ns}:{cand_ns}")
+        widths.append(record)
+
+    resolved_commit = commit if commit else _detect_git_commit()
+    costs_str = ",".join(entries)
+    arch_label = gpu_arch or "unknown-arch"
+    model_label = model or "unknown-model"
+    cpp_seed_comment = (
+        f"// Receipt: commit={resolved_commit} model={model_label} gpu_arch={arch_label} tier={tier} "
+        f"arms=incumbent:{len(incumbent_reports)},candidate:{len(candidate_reports)}\n"
+        f"// STRIX_SERVE_COHORT_REGIME_COSTS=\"{costs_str}\""
+    )
+    return dict(
+        schema=COHORT_REGIME_COSTS_SCHEMA,
+        tier=tier,
+        model=model,
+        gpu_arch=gpu_arch,
+        commit=resolved_commit,
+        incumbent_arms=len(incumbent_reports),
+        candidate_arms=len(candidate_reports),
+        costs=costs_str,
+        cpp_seed_comment=cpp_seed_comment,
+        widths=widths,
+    )
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Entry point
 
@@ -872,17 +1140,53 @@ def build_parser():
     p.add_argument("--status-path", help="status route that carries the cycle ledger and the slot count")
     p.add_argument("--slots", type=int, help="server slot count (default: slots_total of the status route)")
     p.add_argument("--body-extra", default="{}", help="JSON object merged into every request body")
+    p.add_argument("--api-key", default=None, help="explicit Bearer token for authenticated/remote targets (overrides STRIX_API_KEY)")
     p.add_argument("--timeout", type=float, default=1800.0, help="per-request timeout in seconds")
     p.add_argument("--settle", type=float, default=0.5, help="seconds to wait after a burst before reading the log")
     p.add_argument("--out", help="write the full result as JSON")
     p.add_argument("--replay-events", help="offline: JSON list of request event records for one burst (no server)")
     p.add_argument("--compare", help="baseline result JSON: report identical token ids and rate deltas")
     p.add_argument("--noise-pct", type=float, default=1.0, help="allowed rate change for --compare (default 1 %%)")
+    p.add_argument("--emit-cohort-regime-costs", action="store_true",
+                   help="offline: emit STRIX_SERVE_COHORT_REGIME_COSTS from paired --incumbent / --candidate JSONs")
+    p.add_argument("--incumbent", action="append", default=[],
+                   help="incumbent (STRIX_SERVE_COHORT_REGIMES=off) serve_bench JSON; repeat for ABBA replicates")
+    p.add_argument("--candidate", action="append", default=[],
+                   help="candidate (STRIX_SERVE_COHORT_REGIMES=on) serve_bench JSON; repeat for ABBA replicates")
+    p.add_argument("--tier", choices=COHORT_REGIME_TIERS, default="exact",
+                   help="tier prefix for --emit-cohort-regime-costs (default: exact)")
+    p.add_argument("--model", default="", help="model name metadata for --emit-cohort-regime-costs")
+    p.add_argument("--gpu-arch", default="", help="GPU arch metadata (e.g. gfx1151) for --emit-cohort-regime-costs")
+    p.add_argument("--commit", default=None, help="receipt commit hash override for --emit-cohort-regime-costs")
     return p
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    if args.emit_cohort_regime_costs:
+        if not args.incumbent or not args.candidate:
+            raise SystemExit("--emit-cohort-regime-costs requires at least one --incumbent and one --candidate JSON")
+        incumbent_reports = []
+        for path in args.incumbent:
+            with open(path, encoding="utf-8") as stream:
+                incumbent_reports.append(json.load(stream))
+        candidate_reports = []
+        for path in args.candidate:
+            with open(path, encoding="utf-8") as stream:
+                candidate_reports.append(json.load(stream))
+        try:
+            emitted = emit_cohort_regime_costs(
+                incumbent_reports, candidate_reports,
+                tier=args.tier, model=args.model, gpu_arch=args.gpu_arch, commit=args.commit)
+        except ValueError as error:
+            raise SystemExit(f"--emit-cohort-regime-costs: {error}") from error
+        print(emitted["cpp_seed_comment"])
+        print(f"STRIX_SERVE_COHORT_REGIME_COSTS={emitted['costs']}")
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as stream:
+                json.dump(emitted, stream, indent=1)
+                stream.write("\n")
+        return 0 if emitted["costs"] else 1
     try:
         extra = json.loads(args.body_extra)
         if not isinstance(extra, dict):
@@ -928,21 +1232,22 @@ def main(argv=None):
         for max_tokens in args.max_tokens:
             for concurrency in regimes:
                 if args.warmup:
-                    warm_requests = run_burst(url, prompts, args.warmup, max_tokens, args.chat, extra, args.timeout)
+                    warm_requests = run_burst(url, prompts, args.warmup, max_tokens, args.chat, extra, args.timeout,
+                                              api_key=args.api_key)
                     if any(event["error"] for event in warm_requests):
                         raise SystemExit("warmup request failed")
                     time.sleep(max(args.settle, 0.0))
-                status = get_status(base, args.status_path) if args.status_path else None
+                status = get_status(base, args.status_path, api_key=args.api_key) if args.status_path else None
                 slots = args.slots or find_key(status, "slots_total")
                 limiting = find_key(status, "slot_limit") or find_key(status, "limiting_term")
                 offset = file_size(args.log) if args.log else 0
                 events = run_campaign(url, prompts, concurrency, args.requests or concurrency, max_tokens,
                                       args.chat, extra, args.timeout, args.workload, args.arrival_rate,
-                                      args.arrival_offsets_ms)
+                                      args.arrival_offsets_ms, api_key=args.api_key)
                 time.sleep(max(args.settle, 0.0))
                 log = read_from(args.log, offset) if args.log else ""
                 cycles = parse_cycles(log)
-                after = get_status(base, args.status_path) if args.status_path else None
+                after = get_status(base, args.status_path, api_key=args.api_key) if args.status_path else None
                 report = burst_report(concurrency, max_tokens, events, cycles, slots if isinstance(slots, int) else None,
                                       find_ledger(status), find_ledger(after),
                                       limiting if isinstance(limiting, str) else None,

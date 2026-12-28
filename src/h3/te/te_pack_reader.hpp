@@ -96,4 +96,34 @@ void verify_pack_files(const std::string& dir, const PackManifest& m, const std:
 // geometry and byte counts only.
 bool pack_hash_verification_enabled();
 
+// Read-only adapter for ComfyUI single-file Qwen3-VL-32B NVFP4 AWQ checkpoints
+// (e.g. qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors): maps model.layers.* / model.embed_tokens.* /
+// visual.* onto the te-pack contract in memory with zero disk writes or re-quantization.
+bool is_comfy_single_file(const std::string& path);
+
+// Fast content identity for a single-file safetensors checkpoint: SHA-256 of the 8-byte header
+// length, raw JSON header bytes, and total file byte size (avoids hashing 20+ GB on cache lookups).
+std::string comfy_header_digest(const std::string& path);
+
+// Inverse of the 128x4 tiled (swizzled) NVFP4 E4M3 block-scale layout produced by tensor-core
+// block-scaled GEMMs: tile (rb, cb) of 128 rows x 4 cols stored as [row%32][row/32%4][col%4]
+// -> row-major [rows, cols]. Requires rows % 128 == 0 and cols % 4 == 0.
+void unswizzle_bscale_128x4(const std::uint8_t* src, std::uint8_t* dst, std::int64_t rows, std::int64_t cols);
+
+// Reads an F8_E4M3 (or F8_E4M3FN / U8) [rows, cols] swizzled block-scale tensor from f and writes
+// the row-major unswizzled bytes directly into dst (capacity must equal rows * cols).
+void read_bscale_unswizzled(const SafetensorsFile& f, const std::string& name, std::int64_t rows, std::int64_t cols,
+                            std::uint8_t* dst, std::size_t capacity);
+
+// Derives and validates a PackManifest from an open ComfyUI single-file Qwen3-VL-32B NVFP4 checkpoint.
+// Validates comfy_quant metadata on embed_tokens and layer 0 (and checks required tensor keys exist).
+PackManifest read_comfy_manifest(const SafetensorsFile& f);
+
+// Maps te-pack short linear name (q, k, v, o, gate, up, down) to the ComfyUI layer base key
+// (e.g. "model.layers.0.self_attn.q_proj").
+std::string comfy_linear_base(int layer, const std::string& short_name);
+
+// Maps a te-pack vision key ("v.blocks.0.norm1.weight") to the ComfyUI key ("visual.blocks.0.norm1.weight").
+std::string comfy_vision_name(const std::string& pack_name);
+
 }  // namespace strix::h3::te

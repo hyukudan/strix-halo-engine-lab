@@ -14,11 +14,6 @@
 #else
 #define STRIX_G4_MTP_ROWS
 #endif
-#if defined(STRIX_G4_DRAFT_KV_API)
-#define STRIX_G4_MTP_KV override
-#else
-#define STRIX_G4_MTP_KV
-#endif
 #if defined(STRIX_G4_DRAFT_MULTI_API)
 #define STRIX_G4_MTP_MULTI override
 #else

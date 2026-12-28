@@ -315,6 +315,12 @@ void plan_test() {
                                    "X3 frontier overflow was accepted");
     const se::VerifyWindowPlan narrow(se::RingPlan(4, 3, 3));
     check(std::ranges::equal(narrow.widths(), std::array{1U, 2U}), "ring capacity did not restrict widths");
+    const se::VerifyWindowPlan moe(se::RingPlan(4, 3, 8), {}, ex::VerifyFamily::moe);
+    check(std::ranges::equal(moe.widths(), std::array{1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U}), "MoE widths");
+    constexpr std::array<unsigned, 6> proposed{1, 2, 3, 4, 5, 6};
+    const auto exact = moe.describe(7, max - 7, slot, initial_anchor, proposed);
+    check(moe.row_limit(max - 7, 8) == 7 && exact.h.rows == 7 && exact.h.valid_mask == 127,
+          "MoE should fit seven real rows at the position cap");
     std::puts("PASS B1 X3 verify keys and padding");
 }
 

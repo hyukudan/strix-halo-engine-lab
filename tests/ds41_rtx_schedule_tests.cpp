@@ -174,8 +174,25 @@ int main() {
     using namespace strix::ds41::rtx;
     constexpr std::uint32_t gate = 3041280, down = 3870720;
     constexpr auto p = ce_pacing(gate, down);
+    static_assert(p.layer_bytes == down);
     static_assert(p.background_limit == 9953280);
     static_assert(p.outstanding_threshold == 6082561);
+    // 1-part native MXFP4 expert (~18.8 MB): 2 experts/layer, 4 experts outstanding.
+    constexpr std::uint32_t native_gate = 6291456, native_down = 6291456;
+    constexpr std::uint64_t native_expert = 2ULL * native_gate + native_down;
+    constexpr auto pn = ce_pacing(native_gate, native_down, true);
+    static_assert(pn.layer_bytes == 2ULL * native_expert);
+    static_assert(pn.outstanding_threshold == 4ULL * native_expert);
+    static_assert(pn.background_limit == 4ULL * native_expert);
+    {
+        std::uint64_t out = 0;
+        for (int i = 0; i < 4; ++i) {
+            assert(out < pn.outstanding_threshold);
+            out += native_expert;
+        }
+        assert(out == pn.background_limit);
+        assert(out >= pn.outstanding_threshold);
+    }
     // Any permitted part, including after a partial victim was resurrected,
     // stays under the background bound. Both threshold endpoints matter.
     for (auto outstanding : {0U, gate, 2U * gate, p.outstanding_threshold - 1, p.outstanding_threshold}) {
@@ -220,6 +237,22 @@ int main() {
     assert(b.three_tier && b.refuse == nullptr && b.disk > 0 && b.pinned + b.disk == nonres && b.staging == 8);
     assert(b.need_host_gib <= in.host_avail_gib + 1e-9 && b.pinned_peak_gib <= in.max_pinned_gib + 1e-9);
     assert(b.need_host_gib > in.host_avail_gib - 2.0 * 9953280.0 / gib);  // uses the room (floor of one unit)
+    {
+        auto native = in;
+        native.staging = 32;
+        for (const auto homes : {1U, 2U, 1024U, 4322U}) {
+            native.ram_gib = (homes + native.staging + native.host_spares) * double(native.unit_bytes) / gib;
+            native.host_avail_gib = 100;
+            auto plan = tier_plan(native);
+            const auto peak = plan.pinned_peak_gib;
+            assert(plan.pinned == homes);
+            reserve_native_backings(plan, native);
+            assert(plan.inclusive == (homes <= 2 ? homes - 1 : homes == 1024 ? 176U : 512U));
+            assert(plan.pinned >= 1 && plan.pinned + plan.disk == nonres);
+            assert(plan.pinned + plan.spare_blocks + plan.staging == plan.cap_units);
+            assert(plan.pinned_peak_gib == peak && peak <= native.max_pinned_gib);
+        }
+    }
     // (c) without the file tier the plan stays two-tier (the budget checks refuse as before)
     in.file_tier = false;
     auto c = tier_plan(in);

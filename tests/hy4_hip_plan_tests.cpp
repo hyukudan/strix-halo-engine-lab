@@ -476,6 +476,27 @@ void check_profile_regime() {
     CHECK(head(g, one, 1U << 20) == "1/profile");
     CHECK(head(g, hp::Topology::pair, 32768) == "1/profile");
     CHECK(head(hp::Device::unknown, one, 17) == "0/pending");
+    // decode_q6: TURBO promotes kTurboDecodeQ6Set on gfx1151 one node, layer pair, and TP2; FAST/EXACT stay off; unknown device pending.
+    const auto q6 = [](hp::Device d, hp::Topology t, const char* tier, bool tp = false) {
+        sp::Inputs in;
+        in.env = [](const char*) -> const char* { return nullptr; };
+        std::vector<std::string> args{"--profile", tier};
+        sp::take_options(hp::engine(), args, in);
+        hp::Regime r;
+        r.device = d;
+        r.topology = t;
+        r.prompt_tokens = 256;
+        r.tensor_split = tp;
+        const auto res = hp::resolve(r, in);
+        const auto* e = res->find("decode_q6");
+        return e == nullptr ? std::string("missing") : e->value + "/" + sp::status_name(e->status);
+    };
+    CHECK(q6(g, one, "fast") == "off/builtin");
+    CHECK(q6(g, one, "exact") == "off/builtin");
+    CHECK(q6(g, one, "turbo") == std::string(hp::kTurboDecodeQ6Set) + "/profile");
+    CHECK(q6(g, hp::Topology::pair, "turbo") == std::string(hp::kTurboDecodeQ6Set) + "/profile");
+    CHECK(q6(g, one, "turbo", true) == std::string(hp::kTurboDecodeQ6Set) + "/profile");
+    CHECK(q6(hp::Device::unknown, one, "turbo") == "off/pending");
 }
 
 // pf_mha (environment lever STRIX_HY4_PF_MHA): fast sets it, and strix::profile::apply exports it, exactly where a
@@ -638,6 +659,28 @@ void check_indexer_binding() {
     }
 }
 
+void check_world3_stage_plan() {
+    // 3x Strix prefill stage-map planning on Hy4's 42 layers (world=3; TP3 remains disallowed).
+    const auto p2 = hb::pair_stage_plan(8192U, 42U, 2048U);
+    CHECK(p2.map.world == 2U && p2.map.layers() == 42U && p2.map.stages() == 2U * p2.map.virtual_stages());
+    for (const std::size_t prompt : {std::size_t{8192U}, std::size_t{32768U}}) {
+        for (const std::uint32_t width : {0U, 2048U}) {
+            const auto p3 = hb::pair_stage_plan(prompt, 42U, width, 3U);
+            CHECK(p3.map.world == 3U);
+            CHECK(p3.map.layers() == 42U);
+            CHECK(p3.map.cuts.front() == strix::pair::StageCut(0U));
+            CHECK(p3.map.cuts.back() == strix::pair::StageCut(42U));
+            CHECK(p3.map.stages() == 3U * p3.map.virtual_stages());
+            CHECK(p3.map.virtual_stages() >= 1U && p3.map.virtual_stages() <= 3U);
+            for (std::uint32_t s = 0; s < p3.map.stages(); ++s)
+                CHECK(p3.map.cuts[s + 1U].layer - p3.map.cuts[s].layer >= 4U);
+        }
+    }
+    const auto line3 = strix::pair::StageMap::parse("0,14,28,42", 42U, 3U);
+    CHECK(line3.world == 3U && line3.stages() == 3U && line3.virtual_stages() == 1U &&
+          line3.owns(0U, 0U) && line3.owns(1U, 14U) && line3.owns(2U, 28U));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -649,6 +692,7 @@ int main(int argc, char** argv) {
         check_indexer_binding();
         check_prompt_plan();
         check_stage_windows();
+        check_world3_stage_plan();
         check_profile();
         check_profile_regime();
         check_profile_pf_mha();

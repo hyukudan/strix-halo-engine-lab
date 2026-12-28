@@ -9,6 +9,7 @@
 // the other slots), and the combine then reads the slots in the one-rank order: the joined pass is bitwise the one-rank pass.
 // Home: shared (HIP MoE core). Bound by: ERNIE pair tensor-parallel decode (src/ernie/hip/ffn_device.hpp).
 #include "core/row_transforms.hpp"
+#include "xport/int8_g256_wire_hip.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -63,6 +64,29 @@ inline hipError_t join(const std::uint32_t* ids, const float* mine, const float*
 inline hipError_t join(const std::uint32_t* ids, const std::uint16_t* mine, const std::uint16_t* peer, float* out,
                        unsigned slots, unsigned width, std::uint32_t first, std::uint32_t end, hipStream_t stream) {
     const JoinValues<std::uint16_t> rows{ids, mine, peer, out, first, end, width};
+    return core::row_transforms::elements(std::size_t{slots} * width, rows, stream);
+}
+
+// Read INT8_G256 packed wire halves. Select the owner before dequantizing.
+struct JoinInt8G256Values {
+    const std::uint32_t* ids;
+    const std::uint32_t* mine;
+    const std::uint32_t* peer;
+    std::size_t groups;
+    float* out;
+    std::uint32_t first, end;
+    unsigned width;
+    __device__ void operator()(std::size_t i) const {
+        const std::uint32_t id = ids[i / width];
+        const std::uint32_t* src = id >= first && id < end ? mine : peer;
+        out[i] = xport::int8_g256_wire::decode_at(src, groups, i);
+    }
+};
+
+inline hipError_t join_int8_g256(const std::uint32_t* ids, const std::uint32_t* mine, const std::uint32_t* peer,
+                                 std::size_t groups, float* out, unsigned slots, unsigned width, std::uint32_t first,
+                                 std::uint32_t end, hipStream_t stream) {
+    const JoinInt8G256Values rows{ids, mine, peer, groups, out, first, end, width};
     return core::row_transforms::elements(std::size_t{slots} * width, rows, stream);
 }
 

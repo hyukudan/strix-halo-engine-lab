@@ -15,6 +15,8 @@
 #else
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -28,6 +30,23 @@ using Socket = int;
 inline constexpr Socket bad_socket = -1;
 inline void close_socket(Socket s) { close(s); }
 #endif
+inline constexpr int kSocketBufferBytes = 8 << 20;  // 8 MiB SO_RCVBUF / SO_SNDBUF (best effort)
+inline void quickack(Socket fd) noexcept {
+#if defined(__linux__) && defined(TCP_QUICKACK)
+    const int one = 1;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#else
+    (void)fd;
+#endif
+}
+inline void tune_socket(Socket fd) noexcept {
+    const int one = 1;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+    const int buf = kSocketBufferBytes;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buf), sizeof(buf));
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&buf), sizeof(buf));
+    quickack(fd);
+}
 struct SocketOwner {
     Socket fd = bad_socket;
     ~SocketOwner() {
@@ -65,6 +84,7 @@ inline void io(Socket fd, std::span<std::byte> b, bool write, const std::atomic<
         require(rc > 0, "import socket disconnected/timeout");
         b = b.subspan(static_cast<std::size_t>(rc));
     }
+    if (!write) quickack(fd);
 }
 inline Bytes read_key(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
@@ -82,13 +102,15 @@ inline void validate(const Begin& got, const Begin& expected) {
             "unknown import producer");
 }
 // One authenticated transaction, one connection. ACK 0 = accepted/staged, 1 = locally sealed.
-// No ACK implies rejection. A local seal is NOT permission to decode: peer barriers follow.
+// Begin (op 1) and commit (op 3) are acknowledged (0 / 1); data frames (op 2) stream without per-frame
+// stop-and-wait ACKs unless per_frame_ack is true. No ACK implies rejection. A local seal is NOT permission
+// to decode: peer barriers follow.
 // Optional: `listening` runs once the endpoint is bound (the sender may connect from then on); `cancel` makes the wait
 // for the connection and the packet loop give up (checked every 100 ms / every packet). The listener closes at accept,
 // so the next receive can bind the endpoint while this transfer still runs.
 inline std::unique_ptr<Staging> receive(const std::string& endpoint, const Bytes& key, const Begin& expected,
                                         const std::atomic<bool>* cancel = nullptr, const std::function<void()>& listening = {},
-                                        unsigned transfer_seconds = 900) {
+                                        unsigned transfer_seconds = 900, bool per_frame_ack = false) {
 #ifdef _WIN32
     WSADATA wsa{};
     require(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "WSAStartup");
@@ -109,6 +131,7 @@ inline std::unique_ptr<Staging> receive(const std::string& endpoint, const Bytes
     SocketOwner listener;
     listener.fd = socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
     require(listener.fd != bad_socket, "import socket");
+    tune_socket(listener.fd);
 #ifndef _WIN32
     {  // a previous transfer on this endpoint may still hold it in TIME_WAIT
         const int one = 1;
@@ -135,6 +158,7 @@ inline std::unique_ptr<Staging> receive(const std::string& endpoint, const Bytes
     require(client.fd != bad_socket, "import accept");
     close_socket(listener.fd);
     listener.fd = bad_socket;
+    tune_socket(client.fd);
 #ifdef _WIN32
     DWORD timeout = 120000;
 #else
@@ -192,9 +216,11 @@ inline std::unique_ptr<Staging> receive(const std::string& endpoint, const Bytes
             else
                 require(false, "unknown import operation");
         }
-        Bytes ack{staged->committed ? std::byte{1} : std::byte{0}};
-        io(client.fd, ack, true, cancel, transfer_deadline);
-        ++wire;
+        if (op == 1 || staged->committed || per_frame_ack) {
+            Bytes ack{staged->committed ? std::byte{1} : std::byte{0}};
+            io(client.fd, ack, true, cancel, transfer_deadline);
+            ++wire;
+        }
         if (staged->committed) {
             staged->wire_bytes = wire;
             return staged;

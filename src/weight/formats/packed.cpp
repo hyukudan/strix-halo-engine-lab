@@ -48,6 +48,7 @@ std::span<const FormatDescriptor> packed_formats() {
   // One 256-weight tile of a row; the FP32 row scales are a separate plane (strix/weight/rot_lut_pack.hpp).
   descriptor(kRotLut4G32WeightStorage,"derived-rot-lut4-g32",quantized_linear,false,fixed<256,132,32>),
   descriptor(kRotLut6G32WeightStorage,"derived-rot-lut6-g32",quantized_linear,false,fixed<256,196,32>),
+  descriptor({"strix.int4_g128",1},"int4_g128:68b",quantized_linear,false,fixed<128,68,128>),
   pair_descriptor()
  };
  return formats;

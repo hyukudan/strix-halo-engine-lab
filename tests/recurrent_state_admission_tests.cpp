@@ -67,6 +67,7 @@ void import_admission(strix::RecurrentStateType receiver) {
         auto layout = std::make_shared<RtxStateLayout>();
         layout->layout_identity = 123;
         layout->context_tokens = 8;
+        layout->recurrent_state = receiver;
         layout->fixed_bytes = recurrent_state_bytes(1, producer);
         layout->fixed = {{"recurrent_matrix", layout->fixed_bytes, 0}};
         RtxStateBeginRequest request;
@@ -86,6 +87,35 @@ void import_admission(strix::RecurrentStateType receiver) {
         }
         require(receiver == RecurrentStateType::f32 ? !refused && allocated : refused && !allocated,
             "typed v1 import must refuse before allocation even when identities and sizes match");
+    }
+    // Tier-promoted receiver (e.g. HIP FAST/TURBO without STRIX_RECURRENT_STATE env) carries bf16/f16 on layout:
+    // RtxStateStaging must fail closed from layout->recurrent_state even when process env is unset/f32.
+    if (receiver == RecurrentStateType::f32) {
+        for (const auto tier_type : {RecurrentStateType::bf16, RecurrentStateType::f16}) {
+            auto layout = std::make_shared<RtxStateLayout>();
+            layout->layout_identity = 123;
+            layout->context_tokens = 8;
+            layout->recurrent_state = tier_type;
+            layout->fixed_bytes = recurrent_state_bytes(1, tier_type);
+            layout->fixed = {{"recurrent_matrix", layout->fixed_bytes, 0}};
+            RtxStateBeginRequest request;
+            request.layout_identity = layout->layout_identity;
+            request.position = 1;
+            request.tokens = {1};
+            request.producer = {1, 2, 3};
+            bool allocated = false, refused = false;
+            try {
+                RtxStateStaging staging(layout, request, "tier", [&](std::uint64_t bytes) -> PrefixCacheBuffer {
+                    allocated = true;
+                    return {std::shared_ptr<std::byte>(new std::byte[static_cast<std::size_t>(bytes)],
+                        std::default_delete<std::byte[]>()), bytes};
+                });
+            } catch (const std::invalid_argument& error) {
+                refused = std::string(error.what()).find("no producer state contract") != std::string::npos;
+            }
+            require(refused && !allocated,
+                "tier-promoted layout->recurrent_state must refuse v1 import before allocation even when env is f32");
+        }
     }
 }
 

@@ -25,6 +25,7 @@ namespace {
 struct Registry {
     std::shared_mutex mutex;
     std::unordered_map<const void*, Tensor> tensors;
+    std::map<std::uintptr_t, Tensor> ordered;
     std::atomic<std::uint64_t> hits{0};
 };
 Registry& registry() {
@@ -56,19 +57,24 @@ void register_tensor(const void* original_address, const Tensor& tensor) {
     auto& r = registry();
     const std::unique_lock lock(r.mutex);
     r.tensors[original_address] = tensor;
+    r.ordered[reinterpret_cast<std::uintptr_t>(original_address)] = tensor;
 }
 
 void unregister_tensor(const void* original_address, const unsigned char* copy_address) noexcept {
     auto& r = registry();
     const std::unique_lock lock(r.mutex);
     const auto it = r.tensors.find(original_address);
-    if (it != r.tensors.end() && it->second.base == copy_address) r.tensors.erase(it);
+    if (it != r.tensors.end() && it->second.base == copy_address) {
+        r.tensors.erase(it);
+        r.ordered.erase(reinterpret_cast<std::uintptr_t>(original_address));
+    }
 }
 
 void clear() noexcept {
     auto& r = registry();
     const std::unique_lock lock(r.mutex);
     r.tensors.clear();
+    r.ordered.clear();
 }
 
 const Tensor* find(const void* original_address) noexcept {
@@ -79,6 +85,34 @@ const Tensor* find(const void* original_address) noexcept {
     if (it == r.tensors.end() || (it->second.lossy && iu4::suspended())) return nullptr;
     r.hits.fetch_add(1U, std::memory_order_relaxed);
     return &it->second;
+}
+
+std::optional<Tensor> find_q6p32_slice(const void* address, std::uint32_t rows, std::uint32_t cols,
+                                       bool count_hit) noexcept {
+    if (!kernels_enabled() || address == nullptr || rows == 0U || cols == 0U || (cols % 32U) != 0U)
+        return std::nullopt;
+    auto& r = registry();
+    const std::shared_lock lock(r.mutex);
+    if (const auto exact = r.tensors.find(address); exact != r.tensors.end()) {
+        const auto& t = exact->second;
+        if (t.kind != Kind::q6p32 || t.cols != cols || rows > t.rows || (t.lossy && iu4::suspended()))
+            return std::nullopt;
+        if (count_hit) r.hits.fetch_add(1U, std::memory_order_relaxed);
+        return Tensor{t.base, rows, cols, t.kind, t.lossy, t.replace_decode_windows};
+    }
+    const auto addr_u = reinterpret_cast<std::uintptr_t>(address);
+    auto it = r.ordered.upper_bound(addr_u);
+    if (it == r.ordered.begin()) return std::nullopt;
+    --it;
+    const auto& t = it->second;
+    if (t.kind != Kind::q6p32 || t.cols != cols || (t.lossy && iu4::suspended())) return std::nullopt;
+    const std::uint64_t q8_row_bytes = (std::uint64_t{cols} / 32U) * 34U;
+    const std::uint64_t offset = static_cast<std::uint64_t>(addr_u - it->first);
+    if ((offset % q8_row_bytes) != 0U) return std::nullopt;
+    const std::uint64_t row0 = offset / q8_row_bytes;
+    if (row0 > t.rows || rows > t.rows - row0) return std::nullopt;
+    if (count_hit) r.hits.fetch_add(1U, std::memory_order_relaxed);
+    return Tensor{t.base + q6p32_bytes(row0, cols), rows, cols, t.kind, t.lossy, t.replace_decode_windows};
 }
 
 bool registered(const void* original_address) noexcept {

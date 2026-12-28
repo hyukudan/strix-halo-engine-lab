@@ -22,7 +22,7 @@ k5c_slice(ds ds41/ds41_attention.cu "struct QPrep {" "__global__ __launch_bounds
 k5c_slice(ds ds41/ds41_attention.cu "constexpr unsigned kScoreWarps" "// ---- attention ")
 k5c_slice(ds ds41/ds41_fast_index.cu "constexpr unsigned kXWarps" "// ---- keys:")
 k5c_slice(ds ds41/ds41_fast_index.cu "// ---- scores" "}  // namespace")
-k5c_slice(glm glm/dsa.cu "__device__ U32 ordered(" "__global__ void rms(")
+k5c_slice(glm glm/dsa.cu "__device__ U32 ordered(" "#include \"cuda/core/compressed_index_state.inl\"")
 k5c_slice(glm glm/dsa.cu "template<int Kind>\n__device__ void index_dots" "// One CTA per query/chunk")
 
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/k5c/select_incumbents.inc" CONTENT [=[

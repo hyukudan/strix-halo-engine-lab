@@ -34,6 +34,7 @@ public:
 
     [[nodiscard]] std::uint64_t size() const noexcept { return size_; }
     [[nodiscard]] bool direct() const noexcept { return direct_; }
+    [[nodiscard]] bool uring_io() const noexcept;
     static constexpr std::size_t alignment = 4096;
 
     // Bytes [offset, offset + bytes) into dst, split into pieces of `piece` bytes read by the pool in parallel; blocks
@@ -47,10 +48,21 @@ public:
     // per_job: records (pages with the cache) one pool job reads in turn (32 for prompt batches; 1 spreads a decode
     // step's few records over the pool so their latencies overlap).
     void read_records(std::span<const std::uint64_t> offsets, std::size_t record, std::uint8_t* out, std::size_t per_job = 32);
-    // The same gather issued from the calling thread as one overlapped read per record (all in flight at once, no pool
-    // wake-ups, no page cache): the latency of a decode step's few records (Windows; elsewhere read_records with one
-    // record per job).
+    // The same gather issued from the calling thread as one deep async queue (Windows overlapped I/O with pooled events
+    // and page dedup; Linux io_uring with 4 KiB LBA coalescing, falling back to read_records with one record per job if
+    // io_uring is unavailable).
     void read_records_queued(std::span<const std::uint64_t> offsets, std::size_t record, std::uint8_t* out);
+    // read_records_queued over consecutive stages: records [ends[s-1], ends[s]) form stage s (ends ascending, the last
+    // = offsets.size()). On Windows a bounded rolling overlapped queue deduplicates 4 KiB/8 KiB page spans across all
+    // stages (small and wide jobs alike) with pooled events and bounce ring reuse; on Linux (io_uring) stages share
+    // the ring up to its depth with 4 KiB LBA coalescing. stage_done(s) runs as soon as stage
+    // s's records are in `out`, in stage order (the same bytes as one read_records_queued per stage; overlapping the
+    // stages' latencies when one_queue is active). The request is refused as a whole before any
+    // read is issued when record is 0 or larger than `alignment` or the slices overflow (std::invalid_argument), or a
+    // record does not lie inside the file (std::out_of_range). An error stops the callbacks and is thrown after every
+    // issued read has completed (also when the error or a callback exception ends the call early).
+    void read_records_queued_staged(std::span<const std::uint64_t> offsets, std::size_t record, std::uint8_t* out,
+                                    std::span<const std::size_t> ends, const std::function<void(std::size_t stage)>& stage_done);
     // An LRU cache of the pages read_records reads, kept across calls (bytes rounded down to pages; 0: none).
     void set_page_cache(std::size_t bytes);
 
@@ -87,8 +99,14 @@ private:
 #endif
 #ifdef _WIN32
     void* handle_ = nullptr;
+    struct WinQueueState;
+    std::unique_ptr<WinQueueState> win_queue_;
 #else
     int fd_ = -1;
+    struct UringState;
+    std::unique_ptr<UringState> uring_;
+    bool uring_tried_ = false;
+    bool ensure_uring();
 #endif
     std::vector<std::thread> threads_;
     std::mutex mutex_;

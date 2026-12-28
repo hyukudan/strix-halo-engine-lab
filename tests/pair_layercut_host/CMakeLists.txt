@@ -41,8 +41,10 @@ add_test(NAME strix-handoff-lanes-failed-write COMMAND strix-handoff-lanes-tests
 add_test(NAME strix-handoff-lanes-rejection COMMAND strix-handoff-lanes-tests --rejection)
 add_test(NAME strix-handoff-lanes-stopped COMMAND strix-handoff-lanes-tests --stopped)
 add_test(NAME strix-handoff-lanes-mixed COMMAND strix-handoff-lanes-tests --mixed)
+add_test(NAME strix-handoff-lanes-dual COMMAND strix-handoff-lanes-tests --dual-lane)
 set_tests_properties(strix-handoff-lanes-tests strix-handoff-lanes-failed-write
-    strix-handoff-lanes-rejection strix-handoff-lanes-stopped strix-handoff-lanes-mixed PROPERTIES TIMEOUT 25)
+    strix-handoff-lanes-rejection strix-handoff-lanes-stopped strix-handoff-lanes-mixed
+    strix-handoff-lanes-dual PROPERTIES TIMEOUT 25)
 
 # Compile the actual rank adapter parser without pulling in the HIP execution functions.
 file(READ "${root}/apps/minimax_layercut.inc" adapter)

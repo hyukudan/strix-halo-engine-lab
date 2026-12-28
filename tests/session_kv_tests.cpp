@@ -1,3 +1,4 @@
+#include "strix/attn_core/paged_kv_engine_adapter.hpp"
 #include "strix/session/kv.hpp"
 
 #include <array>
@@ -154,5 +155,126 @@ int main() {
     reject([&]{prompts.restore_prompt(destination,prompt);});
     prompts.reset(destination);failure=true;reject([&]{prompts.restore_prompt(destination,prompt);});
     reject([&]{(void)prompts.capture(destination);});require(restarts==3,"unproven snapshots never reach prompt hooks");
+  }
+  // PagedKvEngineAdapter + KvStore prefix copy-on-write via install_session_hooks.
+  {
+    namespace pkv = strix::session::paged_kv;
+    namespace eng = strix::attn_core::paged_kv_engine;
+
+    eng::Config cfg;
+    cfg.geometry = {1U, 1U, 16U, 8U};
+    cfg.policy.mode = pkv::Mode::exact_bf16;
+    cfg.slots = 3U;
+    cfg.max_slot_tokens = 4U * pkv::kPageTokens;
+    cfg.step_tokens = 64U;
+    cfg.primary_capacity_pages = 8U;
+
+    const auto make_engine_hooks = [](std::map<std::pair<std::uint32_t, std::uint32_t>, int>& cursors) {
+      Hooks h;
+      h.partial_restore_supported = true;
+      h.initialize = [&](KvHandle k) { cursors[{k.slot, 0U}] = 0; };
+      h.reset = [&](KvHandle k) { cursors[{k.slot, 0U}] = 0; };
+      h.release = [&](KvHandle k) { cursors.erase({k.slot, 0U}); };
+      h.view = [&](KvHandle k, std::uint32_t r) {
+        return RankState{std::make_shared<int>(cursors.at({k.slot, r})), sizeof(int)};
+      };
+      h.capture = h.view;
+      h.restore = [&](KvHandle k, std::uint32_t r, const RankState& s) {
+        cursors[{k.slot, r}] = *static_cast<const int*>(s.owner.get());
+      };
+      h.truncate = [&](KvHandle k, std::uint32_t r, std::uint64_t n) {
+        cursors[{k.slot, r}] = static_cast<int>(n);
+      };
+      return h;
+    };
+
+    // Without CopyPage hook: exact existing behavior preserved (supports_fork() is false).
+    {
+      std::map<std::pair<std::uint32_t, std::uint32_t>, int> cursors;
+      eng::PagedKvEngineAdapter adapter(cfg);
+      Hooks h = make_engine_hooks(cursors);
+      eng::install_session_hooks(h, adapter, 0U);
+      KvStore kv(cfg.slots, 1U, std::move(h));
+      require(!kv.supports_fork(), "KvStore fork disabled when no CopyPage hook is provided");
+    }
+
+    // With CopyPage hook: shared prefix refcount > 1, write to forked slot triggers CopyPage
+    // without mutating sibling slot, fork works after source release, and clean release frees all pages.
+    {
+      std::map<std::pair<std::uint32_t, std::uint32_t>, int> cursors;
+      const auto page_bytes = pkv::make_layout(pkv::LayoutKind::exact_bf16, cfg.geometry).page_bytes;
+      std::vector<std::vector<std::uint8_t>> arena(cfg.primary_capacity_pages,
+          std::vector<std::uint8_t>(static_cast<std::size_t>(page_bytes), std::uint8_t{0U}));
+      std::uint32_t copy_calls = 0U;
+      eng::CopyPage copy_page = [&](std::uint32_t old_page, std::uint32_t fresh_page) {
+        ++copy_calls;
+        arena[fresh_page] = arena[old_page];
+        return true;
+      };
+
+      eng::PagedKvEngineAdapter adapter(cfg);
+      Hooks h = make_engine_hooks(cursors);
+      eng::install_session_hooks(h, adapter, 0U, {}, copy_page);
+      require(h.copy_on_write_supported && static_cast<bool>(h.fork_rank), "install_session_hooks enables CoW");
+
+      KvStore kv(cfg.slots, 1U, std::move(h));
+      require(kv.supports_fork(), "KvStore supports_fork() enabled with CopyPage");
+
+      auto src = kv.acquire();
+      require(adapter.append(src.slot, 67U).has_value(), "append 67 prefix tokens");
+      static_cast<void>(adapter.commit(src.slot, 67U));
+      std::vector<std::uint32_t> prefix_tokens(67U);
+      for (std::uint32_t i = 0; i < 67U; ++i) prefix_tokens[i] = 1000U + i;
+      kv.append_consumed(src, prefix_tokens);
+      cursors[{src.slot, 0U}] = 777;
+
+      const auto p0 = adapter.view(src.slot).page_table[0];
+      const auto p1 = adapter.view(src.slot).page_table[1];
+      arena[p0].assign(arena[p0].size(), std::uint8_t{0x33U});
+      arena[p1].assign(arena[p1].size(), std::uint8_t{0x44U});
+
+      std::optional<StateSnapshot> snap = kv.capture(src);
+      require(copy_calls == 0U, "capture does zero page copies");
+      require(adapter.uniform_pool()->refcount(p0) == 2U && adapter.uniform_pool()->refcount(p1) == 2U,
+          "captured snapshot holds refcount > 1 on prefix pages");
+
+      auto forked = kv.fork(*snap);
+      require(copy_calls == 0U, "KvStore::fork does zero eager prefix copies");
+      require(kv.consumed(forked) == 67U && cursors[{forked.slot, 0U}] == 777, "forked metadata and engine state restored");
+      require(adapter.view(forked.slot).page_table[0] == p0 && adapter.view(forked.slot).page_table[1] == p1,
+          "forked slot shares physical prefix pages");
+      require(adapter.uniform_pool()->refcount(p0) == 3U && adapter.uniform_pool()->refcount(p1) == 3U,
+          "shared prefix refcount includes src, snap, and forked");
+
+      // Write to forked slot partial tail page triggers CopyPage without mutating src or snap.
+      const auto next_rows = adapter.append(forked.slot, 1U);
+      require(next_rows && next_rows->first == 67U && next_rows->count == 1U, "forked slot append succeeds");
+      require(copy_calls == 1U, "forked slot tail write triggers CopyPage exactly once");
+      const auto forked_p0 = adapter.view(forked.slot).page_table[0];
+      const auto forked_p1 = adapter.view(forked.slot).page_table[1];
+      require(forked_p0 == p0 && forked_p1 != p1, "full prefix page stays shared; partial tail detached");
+      require(arena[forked_p1][0] == 0x44U, "detached page has copied prefix bytes");
+      arena[forked_p1][0] = 0xAAU;
+      require(arena[p1][0] == 0x44U, "sibling slot tail page is untouched");
+      static_cast<void>(adapter.commit(forked.slot, 68U));
+
+      // Release source slot while snapshot is still live, then fork a second child from the snapshot.
+      kv.release(src);
+      require(adapter.uniform_pool()->refcount(p0) == 2U && adapter.uniform_pool()->refcount(p1) == 1U,
+          "releasing source drops its refs while snapshot retains p1");
+      auto forked2 = kv.fork(*snap);
+      require(copy_calls == 1U && adapter.view(forked2.slot).page_table[0] == p0 &&
+              adapter.view(forked2.slot).page_table[1] == p1 && arena[p1][0] == 0x44U,
+          "fork after source release reuses intact snapshot pages with zero copies");
+
+      // Release snapshot and all forked slots -> every page cleanly returned to pool.
+      snap.reset();
+      require(adapter.uniform_pool()->refcount(p0) == 2U && adapter.uniform_pool()->refcount(p1) == 1U,
+          "dropping snapshot decrements page refcounts");
+      kv.release(forked);
+      kv.release(forked2);
+      require(adapter.uniform_pool()->used_pages() == 0U && adapter.used_bytes() == 0U,
+          "clean release returns all pages to pool");
+    }
   }
 }

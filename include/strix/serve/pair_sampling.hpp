@@ -173,8 +173,10 @@ void sample_pair_topk_or_full_rows(const SamplingRowMask& mask, std::size_t rows
             const std::size_t row = active_rows[i];
             if (row >= choices.size() || row >= tokens.size() || !choices[row].sampler)
                 throw std::logic_error("pair sampling: missing lead sampler");
+            const auto* history = choices[row].sampler->history.get();
+            const bool has_patch = history && (history->patch().force != UINT32_MAX || history->patch().size != 0U);
             const std::uint32_t k = choices[row].sampler->policy().top_k;
-            row_topk[i] = (k >= 1U && k <= kPairTopkMax) ? k : 0U;
+            row_topk[i] = (!has_patch && k >= 1U && k <= kPairTopkMax) ? k : 0U;
         }
     }
     if (follower_width != 0U) {

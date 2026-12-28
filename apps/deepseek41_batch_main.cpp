@@ -239,7 +239,7 @@ RunResult run(BatchForward& fwd, const Args& a, const std::vector<std::vector<st
                 }
             }
             const auto sampled = strix::serve::sampling_row_mask(plan.rows, plan.emits, samplers.views);
-            const auto& tokens = fwd.step(plan.rows, strix::serve::sampling_row_wire_mask(sampled), samplers.views);
+            const auto& tokens = fwd.step(plan.rows, strix::serve::sampling_row_wire_mask64(sampled), samplers.views);
             const auto& st = fwd.last_stats();
             bool decode_only = active.size() == n && plan.rows.size() == count;
             for (std::size_t r = 0; r < plan.rows.size(); ++r) {

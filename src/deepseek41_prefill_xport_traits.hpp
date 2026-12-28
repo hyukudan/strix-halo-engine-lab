@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
+#include "xport/small_progress.hpp"
 
 namespace strix::deepseek41::prefill_xport {
 // DS41 owns only the collective tags and wire identity. Slot leases, CRC and
@@ -30,6 +31,7 @@ struct Traits {
     static constexpr std::uint16_t kDeferred = 1, kPrevious = 2;
     static constexpr std::uint32_t kHeadLayer = 40;
     static constexpr bool kCrc = true, kCrcDeferred = false;
+    static constexpr auto kSmallProgress = xport::SmallProgressPolicy::Mode::automatic;
     static constexpr const char* kEnvironment = "STRIX_DS41_PF_XPORT_";
     static constexpr const char* kMemoryChoices = "host";
     static constexpr int memory_kind(std::string_view value) { return value == "host" ? 0 : -1; }

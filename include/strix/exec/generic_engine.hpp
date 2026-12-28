@@ -29,6 +29,12 @@ public:
         // returned view is consumed by Txn::append before the next call.
         std::function<void(const Program&, std::span<const std::byte>, std::uint32_t,
                            std::span<state::Row>)> state_rows;
+        // Maximum rows admitted per non-graph prefill chunk via PrefillChunkDesc.
+        // 0 keeps the legacy 32-row StepBlock limit (context <= 32); values > 0
+        // lift the 32-row context and prefill cap up to kPrefillChunkMaxRows.
+        std::uint32_t prefill_chunk_rows = 0;
+        // Optional attention sliding-window width carried in PrefillChunkDesc (0 = full causal).
+        std::uint32_t attention_window = 0;
     };
 
     [[nodiscard]] static std::unique_ptr<GenericEngine>

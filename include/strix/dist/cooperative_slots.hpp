@@ -3,18 +3,81 @@
 #include "strix/dist/cooperative_decode.hpp"
 #include "strix/pair/expert_dispatch.hpp"
 #include "strix/pair/device_gain.hpp"
+#include "strix/pair/int8_g256_wire.hpp"
 #include "strix/pair/split_plan.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <numeric>
 #include <stdexcept>
+#include <string_view>
 
 namespace strix::dist::coop {
 
-enum class WireMode : unsigned { exact_slots, fast_bf16_reduce };
+enum class WireMode : unsigned { exact_slots, fast_bf16_reduce, fast_int8_g256_reduce };
 [[nodiscard]] constexpr pair::split::Join join(WireMode mode) {
     return mode == WireMode::exact_slots ? pair::split::Join::slots : pair::split::Join::reduce;
+}
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr std::size_t int8_g256_groups(std::size_t elems) noexcept {
+    constexpr std::size_t g = pair::int8_g256_wire::kGroupElems;
+    return elems == 0U ? 0U : (elems + g - 1U) / g;
+}
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr std::size_t int8_g256_wire_bytes(std::size_t elems) noexcept {
+    const std::size_t g = int8_g256_groups(elems);
+    return (g * pair::int8_g256_wire::kWordsPerGroup + (g + 1U) / 2U) * sizeof(std::uint32_t);
+}
+
+static_assert(int8_g256_wire_bytes(0U) == pair::int8_g256_wire::wire_bytes(0U));
+static_assert(int8_g256_wire_bytes(1U) == pair::int8_g256_wire::wire_bytes(1U));
+static_assert(int8_g256_wire_bytes(256U) == pair::int8_g256_wire::wire_bytes(256U));
+static_assert(int8_g256_wire_bytes(513U) == pair::int8_g256_wire::wire_bytes(513U));
+static_assert(int8_g256_wire_bytes(4096U) == pair::int8_g256_wire::wire_bytes(4096U));
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr unsigned reply_bytes_for(WireMode mode, unsigned rows, unsigned slots, unsigned width) noexcept {
+    if (slots == 0U) return 4U;
+    if (mode == WireMode::exact_slots) return slots * width * 4U;
+    if (mode == WireMode::fast_int8_g256_reduce)
+        return static_cast<unsigned>(int8_g256_wire_bytes(std::size_t{rows} * width));
+    return rows * width * 2U;
+}
+
+[[nodiscard]] constexpr const char* wire_mode_name(WireMode mode) noexcept {
+    switch (mode) {
+    case WireMode::exact_slots: return "exact_slots";
+    case WireMode::fast_bf16_reduce: return "fast_bf16_reduce";
+    case WireMode::fast_int8_g256_reduce: return "int8_g256";
+    }
+    return "unknown";
+}
+
+// Resolves --coop-wire. "auto" honors STRIX_TP2_WIRE_INT8 (exact match), falling back to
+// fast_int8_g256_reduce in turbo and fast_bf16_reduce outside turbo.
+[[nodiscard]] inline WireMode resolve_wire_mode(std::string_view value, bool turbo = false) {
+    if (value == "exact_slots") return WireMode::exact_slots;
+    if (value == "fast_bf16_reduce") return WireMode::fast_bf16_reduce;
+    if (value == "int8_g256" || value == "fast_int8_g256_reduce") return WireMode::fast_int8_g256_reduce;
+    if (value == "auto")
+        return pair::int8_g256_wire::int8_wire_enabled(turbo) ? WireMode::fast_int8_g256_reduce
+                                                              : WireMode::fast_bf16_reduce;
+    throw std::invalid_argument("--coop-wire expects exact_slots, fast_bf16_reduce, int8_g256, or auto");
+}
+
+// Default --coop-wire when omitted: honors STRIX_TP2_WIRE_INT8 (exact match); when unset/empty
+// defaults to INT8_G256 only in turbo, keeping exact_slots outside turbo for exact parity.
+[[nodiscard]] inline WireMode default_wire_mode(bool turbo = false) {
+    return pair::int8_g256_wire::int8_wire_enabled(turbo) ? WireMode::fast_int8_g256_reduce
+                                                          : WireMode::exact_slots;
 }
 
 // Equal-rate specialization of split::assign_slots. Ties give rank zero

@@ -1,4 +1,6 @@
 #pragma once
+#include "strix/tier/runtime_tier_plan.hpp"
+#include "strix/spec/expert_window.hpp"
 
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/weight/borrowed_shard.hpp"
@@ -94,6 +96,13 @@ std::uint64_t batch_pool_free_bytes(const Ranges& ranges, const Roles& roles, co
 
 
 struct BatchForwardOptions {
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    std::filesystem::path native_experts;
+    bool ooo_subset = false;
+    ::strix::tier::Options tier_options;
+    std::string tier_sha256;
+    bool hip_hit_graphs = false;
+#endif
     bool allow_graphs = true;
     bool cohort_graphs = false;  // receipt owner for the shared decoder
     // Pipeline TAIL (strix/ds41-pipeline-multi-v1): first_layer > 0 loads only layers [first_layer, layers) and the
@@ -147,6 +156,9 @@ struct BatchStepStats {
 
 class BatchForward {
 public:
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    [[nodiscard]] spec::ExpertWindow native_price() const;
+#endif
     static constexpr std::uint32_t max_slots = 64U;
     // The model's step data ([drafter.policy] in models/deepseek-v4.1-flash.toml, strix/deepseek41_batch_rows.hpp):
     // max_rows is the longest segment of one request (a verify window included), qualified_max_rows the widest step with
@@ -165,7 +177,7 @@ public:
     // which refuses it when: the rank's residency (the forward's bytes, the device bytes held at load, the caller's
     // resident_pending) exceeds the budget (the device's total bytes as reported at load, or
     // STRIX_DS41_RANK_BUDGET_MIB, 0 = no budget; other text throws); BatchForwardOptions::sampling is set above the
-    // 32-bit mask capacity (batch_rows::sampling_admitted); or the route builder that takes more than
+    // 64-bit mask capacity (batch_rows::sampling_admitted); or the route builder that takes more than
     // qualified_max_rows rows is switched off. Such a step is one pass over the weights and one exchange per join.
     static constexpr std::uint32_t default_row_limit =
         static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::drafter::policy::default_rows);
@@ -224,7 +236,7 @@ public:
     // One forward step over `rows` (1..row_limit(), at most max_rows per request's segment);
     // returns each row's greedy token, in the order of `rows`.
     const std::vector<std::uint32_t>& step(std::span<const BatchRow> rows);
-    const std::vector<std::uint32_t>& step(std::span<const BatchRow> rows, std::uint32_t sampled_rows,
+    const std::vector<std::uint32_t>& step(std::span<const BatchRow> rows, std::uint64_t sampled_rows,
                                           std::span<TokenSampler* const> samplers = {});
     // Collective FP32 read with no token selection or sampler updates. A nonempty prompt
     // supplies the local vocabulary slice. Otherwise index selects a resident decode row.
@@ -297,6 +309,10 @@ public:
     // Tensors held in another form (the F8 Engram KV, the BF16 routers, packed overlay sites) are left out.
     [[nodiscard]] weight::BorrowedShards file_form_weights() const;
     // Borrow the unmodified target F16 table. Null on later stages and embedding overlays.
+    // Full unmodified base head only. The forward owns it through drafter teardown.
+    [[nodiscard]] std::span<const std::uint8_t> base_output_device(std::size_t required, bool split_head = false,
+                                                                   std::uint32_t* first = nullptr,
+                                                                   std::uint32_t* count = nullptr) const;
     [[nodiscard]] const std::uint16_t* token_embd_device() const noexcept;
     void share_prefill_weights(PrefillOptions&) const;
     // Host-only, before load: names and bytes file_form_weights() can return for these options (tensors a load
@@ -339,7 +355,7 @@ private:
                                         std::uint64_t position, TokenSampler* sampler);
     const std::vector<std::uint32_t>& run_step(std::span<const BatchRow> rows, std::uint32_t first_layer,
                                                std::span<const ds41::pipe::Boundary> boundaries, std::uint32_t front_cut,
-                                               std::vector<ds41::pipe::Boundary>* front_out, std::uint32_t sampled_rows = 0,
+                                               std::vector<ds41::pipe::Boundary>* front_out, std::uint64_t sampled_rows = 0,
                                                std::span<TokenSampler* const> samplers = {});
     std::unique_ptr<Impl> impl_;
     std::vector<std::uint32_t> tokens_;

@@ -193,6 +193,11 @@ LaneSpeculator::Linear::Linear(const Config& config, spec::ChainDrafter* model)
     if (sam.enabled()) rows_.reserve(setup.max_rows);
     if (sam.mode == spec::SamMode::standalone) model = nullptr;
     const bool prefer_model = config.prefer_model || sam.mode == spec::SamMode::hybrid;
+    if (!config.verify_ms.empty()) {
+        setup.seed = [&config, max_rows = setup.max_rows](spec::BlockDrafter& d) {
+            d.seed_verify_curve(std::span<const double>(config.verify_ms), max_rows);
+        };
+    }
     setup.tune = [&](spec::BlockConfig& c) {
         c.copy = config.copy;
         c.proposer.index.capacity = config.lookup_tokens;
@@ -373,6 +378,18 @@ bool LaneSpeculator::Chain::draft_prelaunch(std::span<const std::uint32_t> prefi
 
 void LaneSpeculator::Chain::accept(std::span<const std::uint32_t> emitted) {
     if (engine_) engine_->accept(emitted);
+}
+
+bool LaneSpeculator::Chain::defer_draft() noexcept {
+    return engine_ ? engine_->defer_draft() : false;
+}
+
+std::uint32_t LaneSpeculator::Chain::max_extension(std::uint32_t prefix, std::uint32_t chain_max_k) const noexcept {
+    return engine_ ? engine_->max_extension(prefix, chain_max_k) : chain_max_k;
+}
+
+void LaneSpeculator::Chain::price_verify(const spec::Arbiter& arbiter, std::uint64_t context, strix::spec::ChainPrice price) {
+    if (engine_) engine_->price_verify(arbiter, context, price);
 }
 
 std::span<const std::uint32_t> LaneSpeculator::Chain::runner_ups() const {
@@ -862,7 +879,11 @@ void LaneSpeculator::build_arms(const std::vector<spec::ChainArm>& offered) {
     policy.steady_probe_regret = calibrated;
     policy.steady_plain_floor = calibrated && policy.steady_plain_floor;
     const bool steady = policy.steady_probe_tokens != 0U;
-    const bool separate_lookup = std::ranges::any_of(offered, [](const auto& arm) { return !arm.chain && arm.copy; });
+    // Only strip lookup from model arms when an unconditionally available lookup arm
+    // is registered; a conditionally gated fallback cannot serve lookup during normal decode.
+    const bool separate_lookup = std::ranges::any_of(offered, [](const auto& arm) {
+        return !arm.chain && arm.copy && !arm.available;
+    });
     selector_.emplace(std::move(policy));
     const auto add = [&](const spec::ChainArm& offer) {
         auto& arm = *arms_.emplace_back(std::make_unique<Arm>());

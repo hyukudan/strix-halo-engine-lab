@@ -80,7 +80,7 @@ struct HttpUrl {
 // for bulk transfers that issue many requests (the RTX state hand-off). When the server closes the connection
 // (Connection: close, no Content-Length, EOF) the next request reconnects; a request whose send fails, or whose
 // reply finds the connection closed, on a REUSED connection is sent once more on a fresh one. timeout_s bounds each
-// socket wait. Large send buffer (8 MiB), TCP_NODELAY. Not thread safe: one client per thread.
+// socket wait. Large send/receive buffers (8 MiB best-effort), TCP_NODELAY. Not thread safe: one client per thread.
 class HttpKeepAliveClient {
 public:
     using Headers = std::vector<std::pair<std::string, std::string>>;

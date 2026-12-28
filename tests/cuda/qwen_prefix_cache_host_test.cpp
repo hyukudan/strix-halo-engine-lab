@@ -1,6 +1,7 @@
 #include "strix/cuda/qwen_prefix_identity.hpp"
 #include "strix/cuda/qwen_prefix_store.hpp"
 #include "strix/cuda/qwen_prefix_pool.hpp"
+#include "strix/env_arms.hpp"
 #include "strix/serve/conversation_snapshot_cache.hpp"
 
 #include <iostream>
@@ -387,6 +388,124 @@ void reply_end() {
     check(keep.stats().refused == 1 && keep.pending_bytes() == 0, "failed staging counts one refusal");
     std::cout << "PASS reply end: frontier, strict extension, variant, full grant replacement and stats\n";
 }
+
+void root_checkpoint() {
+    struct EnvGuard {
+        const char* name;
+        std::optional<std::string> prev;
+        explicit EnvGuard(const char* n) : name(n) {
+            if (const char* v = strix::envcfg::lookup_unrecorded(n)) prev = v;
+        }
+        ~EnvGuard() { strix::env_arms::set_env(name, prev); }
+    };
+
+    // 1. Env opt-in (STRIX_CUDA_QWEN_CACHE_ROOT): default off, strict boolean parsing.
+    {
+        EnvGuard guard("STRIX_CUDA_QWEN_CACHE_ROOT");
+        strix::env_arms::set_env("STRIX_CUDA_QWEN_CACHE_ROOT", std::nullopt);
+        check(!px::default_root_enabled(), "STRIX_CUDA_QWEN_CACHE_ROOT unset defaults to false");
+        strix::env_arms::set_env("STRIX_CUDA_QWEN_CACHE_ROOT", std::string(""));
+        check(!px::default_root_enabled(), "STRIX_CUDA_QWEN_CACHE_ROOT empty defaults to false");
+        for (const char* on : {"1", "true", "ON", "yes"}) {
+            strix::env_arms::set_env("STRIX_CUDA_QWEN_CACHE_ROOT", std::string(on));
+            check(px::default_root_enabled(), "STRIX_CUDA_QWEN_CACHE_ROOT truthy enables root");
+        }
+        for (const char* off : {"0", "false", "OFF", "no"}) {
+            strix::env_arms::set_env("STRIX_CUDA_QWEN_CACHE_ROOT", std::string(off));
+            check(!px::default_root_enabled(), "STRIX_CUDA_QWEN_CACHE_ROOT falsy disables root");
+        }
+        strix::env_arms::set_env("STRIX_CUDA_QWEN_CACHE_ROOT", std::string("maybe"));
+        bool threw = false;
+        try { (void)px::default_root_enabled(); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "STRIX_CUDA_QWEN_CACHE_ROOT rejects invalid boolean");
+    }
+
+    // 2. Root planning bounds: strictly inside stable_prefix, clamped to n - 2, preserved under max_intermediate=0.
+    check(px::capture_points(22, 4, 0, 0, 0) == std::vector<std::uint64_t>{20}, "root off omits root mark");
+    check(px::capture_points(22, 4, 0, 0, 4) == std::vector<std::uint64_t>{20}, "stable_prefix == block has no strictly interior root");
+    check(px::capture_points(22, 4, 0, 0, 10) == std::vector<std::uint64_t>({8, 20}), "root mark inside stable_prefix");
+    check(px::capture_points(22, 4, 0, 0, 100) == std::vector<std::uint64_t>{20}, "oversize stable_prefix clamped to end");
+    check(px::capture_points(22, 4, 8, 0, 10) == std::vector<std::uint64_t>{20}, "restored at root does not re-emit root");
+    check(px::capture_points(22, 4, 0, 4, 10, 0U) == std::vector<std::uint64_t>({8, 20}),
+          "bounded max_intermediate=0 still selects root mark");
+    check(px::capture_points(22, 4, 0, 0, 10, {}, {}, 0U, true, 18) == std::vector<std::uint64_t>({8, 16, 20}),
+          "both stable_prefix and ephemeral_prefix marks are preserved");
+    check(px::capture_points(22, 4, 0, 4, 10, 0U, {}, 0U, true, 18) == std::vector<std::uint64_t>({8, 16, 20}),
+          "bounded max_intermediate=0 preserves both stable_prefix and ephemeral_prefix marks");
+    check(px::capture_points(22, 4, 0, 0, 10, {}, {}, 0U, true, 10) == std::vector<std::uint64_t>({8, 20}),
+          "equal stable_prefix and ephemeral_prefix deduplicate");
+    check(strix::session::root_mark(10, 22, 4, 2) == 8, "root_mark identifies non-intermediate root");
+
+    // 3. Root capture, sibling restore, and mismatch rejection (MTP on).
+    const auto identity = id("root checkpoint test");
+    PrefixStateCache store({4096, {}, 0, PrefixCacheRetention::lru}, heap);
+    auto conv_a = prompt(22, 100);  // shared system+tools prefix: [0, 10)
+    const auto points = px::capture_points(conv_a.size(), 4, 0, 0, 10);
+    check(points == std::vector<std::uint64_t>({8, 20}), "plan includes root 8 and end 20");
+    for (const auto p : points) {
+        check(px::capture(store, identity, conv_a, 4, p, true, 2, 20,
+            [&](std::uint64_t first, std::uint64_t count, void* dst) {
+                std::memset(dst, static_cast<int>(conv_a[first] & 255), count * 2);
+            },
+            [](void* dst) { std::memset(dst, 55, 20); }),
+            "capture root/end checkpoint");
+    }
+
+    // Sibling conversation B: identical [0, 10), divergent user turn [10, 22).
+    auto conv_b = conv_a;
+    for (std::size_t i = 10; i < conv_b.size(); ++i) conv_b[i] += 5000;
+    auto hit = store.find_longest(identity, conv_b, 4, px::lookup_limit(conv_b.size()), true, {},
+        [&](const PrefixCacheCheckpoint& cp) { return px::boundary_matches(cp, conv_b, true); });
+    check(hit && hit->position == 8 && hit->segments.size() == 2, "sibling restores root checkpoint at 8");
+    check(hit->segments[0]->payload.data.get()[0] == static_cast<std::byte>(conv_a[0] & 255), "root segment 0 payload matches");
+    check(hit->segments[1]->payload.data.get()[0] == static_cast<std::byte>(conv_a[4] & 255), "root segment 1 payload matches");
+    hit.reset();
+
+    // Mismatch inside [0, 8): rejected.
+    auto bad_prefix = conv_b;
+    bad_prefix[3] ^= 1U;
+    check(!store.find_longest(identity, bad_prefix, 4, px::lookup_limit(bad_prefix.size()), true, {},
+        [&](const PrefixCacheCheckpoint& cp) { return px::boundary_matches(cp, bad_prefix, true); }),
+        "prefix token mismatch rejected");
+
+    // Mismatch at MTP lookahead boundary token [8]: rejected under MTP, accepted without MTP.
+    auto bad_boundary = conv_b;
+    bad_boundary[8] ^= 1U;
+    check(!store.find_longest(identity, bad_boundary, 4, px::lookup_limit(bad_boundary.size()), true, {},
+        [&](const PrefixCacheCheckpoint& cp) { return px::boundary_matches(cp, bad_boundary, true); }),
+        "MTP lookahead mismatch at root boundary rejected");
+
+    // Prompt too short (lookup_limit(9) == 7 < 8): cannot restore at 8.
+    std::vector<std::uint32_t> too_short(conv_b.begin(), conv_b.begin() + 9);
+    check(!store.find_longest(identity, too_short, 4, px::lookup_limit(too_short.size()), true, {},
+        [&](const PrefixCacheCheckpoint& cp) { return px::boundary_matches(cp, too_short, true); }),
+        "prompt shorter than root + 2 rejected");
+
+    // 4. Eviction: tight budget keeps hot root alive when touched by sibling, evicts cold leaf.
+    // Root at 8: 2 segments * 8B + 20B fixed + 4B metadata = 40B.
+    // Leaf at 16 (sharing [0, 8)): +2 segments * 8B + 20B fixed + 4B metadata = +40B (total 80B).
+    PrefixStateCache bounded({80, {}, 0, PrefixCacheRetention::lru}, heap);
+    check(px::capture(bounded, identity, conv_a, 4, 8, true, 2, 20,
+        [](auto, auto c, void* d) { std::memset(d, 1, c * 2); }, [](void* d) { std::memset(d, 1, 20); }),
+        "bounded capture root");
+    check(px::capture(bounded, identity, conv_a, 4, 16, true, 2, 20,
+        [](auto, auto c, void* d) { std::memset(d, 2, c * 2); }, [](void* d) { std::memset(d, 2, 20); }),
+        "bounded capture leaf A");
+    // Touch root via sibling B so leaf A becomes LRU.
+    auto root_hit = bounded.find_longest(identity, conv_b, 4, px::lookup_limit(conv_b.size()), true, {},
+        [&](const PrefixCacheCheckpoint& cp) { return px::boundary_matches(cp, conv_b, true); });
+    check(root_hit && root_hit->position == 8, "bounded sibling hits root");
+    root_hit.reset();
+    // Capturing leaf B (40B incremental) evicts LRU leaf A while retaining shared root 8.
+    check(px::capture(bounded, identity, conv_b, 4, 16, true, 2, 20,
+        [](auto, auto c, void* d) { std::memset(d, 3, c * 2); }, [](void* d) { std::memset(d, 3, 20); }),
+        "bounded capture leaf B evicts leaf A");
+    check(bounded.stats().evicted == 1 && bounded.stats().host_bytes <= 80, "bounded root eviction respects budget");
+    auto after_evict = bounded.find_longest(identity, conv_a, 4, px::lookup_limit(conv_a.size()), true, {},
+        [&](const PrefixCacheCheckpoint& cp) { return px::boundary_matches(cp, conv_a, true); });
+    check(after_evict && after_evict->position == 8, "shared root survives leaf eviction");
+    std::cout << "PASS root checkpoint: env opt-in, bounds, capture/restore, mismatch rejection, LRU eviction\n";
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -397,6 +516,7 @@ int main(int argc, char** argv) {
         }
         planner();
         reply_end();
+        root_checkpoint();
         identity();
         store_usage();
         slab_pool();

@@ -299,12 +299,39 @@ void tier_admission() {
         check(!(a == OnflyQ6pAdmission::on && !lossy), "EXACT / quality never run the lossy copies");
     }
 }
+
+void q6p_slice_lookup_matches_row_shares() {
+    namespace q6p = strix::q6p;
+    constexpr std::uint32_t rows = 16U, cols = 64U;
+    constexpr std::size_t q8_row = (cols / 32U) * 34U;
+    constexpr std::size_t q6_row = q6p::q6p32_bytes(1U, cols);
+    static const unsigned char q8_buf[rows * q8_row] = {};
+    static const unsigned char q6_buf[rows * q6_row] = {};
+    q6p::register_tensor(q8_buf, {q6_buf, rows, cols, q6p::Kind::q6p32, true});
+    const auto r0 = q6p::find_q6p32_slice(q8_buf, 8U, cols, false);
+    check(r0 && r0->base == q6_buf && r0->rows == 8U && r0->cols == cols, "TP rank-0 half slice resolves to base");
+    const auto r1 = q6p::find_q6p32_slice(q8_buf + 8U * q8_row, 8U, cols, false);
+    check(r1 && r1->base == q6_buf + 8U * q6_row && r1->rows == 8U && r1->cols == cols,
+          "TP rank-1 half slice resolves to shifted Q6P32 base");
+    const auto full = q6p::find_q6p32_slice(q8_buf, rows, cols, false);
+    check(full && full->base == q6_buf && full->rows == rows, "full tensor resolves through slice lookup");
+    check(!q6p::find_q6p32_slice(q8_buf + 1U, 8U, cols, false), "unaligned offset rejected");
+    check(!q6p::find_q6p32_slice(q8_buf + 10U * q8_row, 8U, cols, false), "overflowing row range rejected");
+    check(!q6p::find_q6p32_slice(q8_buf, 8U, cols + 32U, false), "mismatched column count rejected");
+    {
+        const q6p::iu4::SuspendScope golden;
+        check(!q6p::find_q6p32_slice(q8_buf + 8U * q8_row, 8U, cols, false), "golden scope hides lossy slice");
+    }
+    q6p::unregister_tensor(q8_buf, q6_buf);
+    check(!q6p::find_q6p32_slice(q8_buf + 8U * q8_row, 8U, cols, false), "unregistered slice returns nullopt");
+}
 }  // namespace
 
 int main() {
     tier_admission();
     lossy_copies_hidden_from_exact_golden();
     q8_copy_count_ignores_bf16_router_copies();
+    q6p_slice_lookup_matches_row_shares();
     verbatim_blocks_are_identical();
     chunked_layout_matches_two_pass();
     exhaustive_pack_layout();

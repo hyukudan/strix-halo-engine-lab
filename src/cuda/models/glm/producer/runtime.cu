@@ -1,8 +1,9 @@
+#include "cuda/core/selection_key.cuh"
 // CUDA port of project-owned node mHC kernels; retain ascending chains and FP32 nonlinear arithmetic.
 // Shared CUDA bodies first: <windows.h> (below) defines `small`, a name the shared numeric headers use.
 #include "cuda/core/router_logit_projection_serial.cuh"
 #include "cuda/core/hc_serial_projection.cuh"
-#include "cuda/core/norms/bf16_halving.cuh"
+#include "cuda/core/mla_ops.cuh"
 #include "ops/topk/key_rank.hpp"
 #include "strix/device/graph_inspection.hpp"
 #include "cuda/core/kda.cuh"
@@ -16,11 +17,14 @@
 #include "unit_auth.hpp"
 #include "head_select.hpp"
 #include "runtime.hpp"
+#include "spec_policy.hpp"
 #include "decode_timeline.hpp"
 #include <cuda_profiler_api.h>
 #include "policy.hpp"
 #include "state_slices.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/glm_tier_order.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/model_data/glm_5_3_flash.hpp"
 #include "strix/spec/arm_selector.hpp"
@@ -59,7 +63,7 @@ void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorSt
 void need(bool b,const char* s){if(!b)throw std::runtime_error(s);}
 __device__ float bf16_to_float(U16 v){return __uint_as_float(U32(v)<<16);}
 __device__ float sigmoid(float x){return 1.f/(1.f+declared_exp(-x));}
-__device__ U32 ordered(float v){U32 bits=__float_as_uint(v);if((bits&0x7fffffffu)==0)bits=0;return bits&0x80000000u?~bits:bits^0x80000000u;}
+using ::strix::cuda_core::ordered;
 __device__ void flag_if(unsigned* f,float x){if(f&&!isfinite(x))atomicOr(f,1u);}
 // HC pre site, packed form (opt-in switch hc_projection=packed): the shared CUDA packed projection
 // (src/cuda/core/hc_projection.cuh) in the R1b order of the node engine (256 lane-strided squares + tree,
@@ -79,10 +83,6 @@ static_assert(::strix::model_data::glm_5_3_flash::moe::experts > 0 &&
               ::strix::model_data::glm_5_3_flash::moe::experts <= std::int64_t{expert_capacity} &&
               ::strix::model_data::glm_5_3_flash::moe::top_k == std::int64_t{mtp_moe_top_k},
               "GLM MoE dims are outside the shared trellis / MTP members");
-__global__ void norm(const float* x,const U16* w,float* y,unsigned rows){
-    __shared__ float squares[256];
-    ::strix::cuda::core::row_math::rms_bf16_halving_row<true>(x, w, y, 4096U, 1.e-5F, false, squares);
-}
 __global__ void embed(const U16* e,const U32* ids,float* x,unsigned rows,unsigned streams){
     auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j>=std::size_t(rows)*streams*4096)return;
     unsigned r=j/(streams*4096),d=j%4096;x[j]=bf16_to_float(e[std::size_t(ids[r])*4096+d]);
@@ -514,7 +514,7 @@ struct Runtime::Impl {
         else if(n==1&&dopt.row_hc&&!(dopt.row_r2&r2_hc))hc_pre_staged<HcPlan,false><<<1,256,0,compute.s>>>(x,hc.fn,hc.base,hc.scale,F.as<float>(),mix.as<float>(),collapsed.as<float>());
         else if(n<=4&&dopt.row_hc)hc_pre_staged<HcPlan,true><<<n,256,0,compute.s>>>(x,hc.fn,hc.base,hc.scale,F.as<float>(),mix.as<float>(),collapsed.as<float>());
         else hc_pre_kernel<HcPlan><<<n,256,0,compute.s>>>(x,hc.fn,hc.base,hc.scale,F.as<float>(),mix.as<float>(),collapsed.as<float>());
-        norm<<<n,256,0,compute.s>>>(collapsed.as<float>(),weight,normalized_out,n);
+        ::strix::cuda::core::mla_ops::launch_rms_bf16_gain_4096(collapsed.as<float>(),weight,normalized_out,n,1.e-5F,compute.s);
     }
     void post(const float* x,const float* y,float* out,unsigned n){hc_residual_expand_kernel<HcPlan><<<dim3(16,n),256,0,compute.s>>>(x,mix.as<float>(),y,out,flag.as<unsigned>(),0);}
     void export_state(unsigned l,unsigned P,const StateSink& sink,strix::state::RawRows index_rows){
@@ -603,17 +603,22 @@ struct Runtime::Impl {
             else if(is_kda_layer(l))check_finite<<<unsigned((kda_state_bytes/4+255)/256),256,0,compute.s>>>(kst(l),kda_state_bytes/4,flag.as<unsigned>());
             if(l>=3)ck(cudaEventRecord(ring[l%2].retired.e,compute.s));
         }
-        for(unsigned first=0;first<P;first+=tile){auto chunk=row_tile(first,P,tile);unsigned n=chunk.rows;auto off=std::size_t(first)*4096;hc_final_kernel<HcPlan><<<dim3(16,n),256,0,compute.s>>>(X.as<float>()+off*4,part.as<float>());norm<<<n,256,0,compute.s>>>(part.as<float>(),u16("model.language_model.norm.weight"),hidden.as<float>()+off,n);}
+        for(unsigned first=0;first<P;first+=tile){auto chunk=row_tile(first,P,tile);unsigned n=chunk.rows;auto off=std::size_t(first)*4096;hc_final_kernel<HcPlan><<<dim3(16,n),256,0,compute.s>>>(X.as<float>()+off*4,part.as<float>());::strix::cuda::core::mla_ops::launch_rms_bf16_gain_4096(part.as<float>(),u16("model.language_model.norm.weight"),hidden.as<float>()+off,n,1.e-5F,compute.s);}
         pm(-1,DecodePhase::head);
         zero_layer(45);auto stage_start=std::chrono::steady_clock::now();stage(45);staging_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-stage_start).count();auto& w=*layers[45];pm(45,DecodePhase::stage);
         // Each exact row tile pairs hidden[t] with input[t+1]. Absolute DSA
         // positions and complete pools survive between calls; no padded tokens.
         const unsigned mtp_tile=mtp_row_tile(tile); // MTP in its own (<= 2048-row) pieces
-        for(unsigned first=0;first<P;first+=mtp_tile){auto chunk=row_tile(first,P,mtp_tile);unsigned n=chunk.rows;auto off=std::size_t(first)*4096;
+        unsigned last_mtp_rows=0;
+        for(unsigned first=0;first<P;first+=mtp_tile){auto chunk=row_tile(first,P,mtp_tile);unsigned n=chunk.rows;last_mtp_rows=n;auto off=std::size_t(first)*4096;
             auto sequence=[&]{embed<<<unsigned((std::size_t(n)*4096+255)/256),256,0,compute.s>>>(u16("model.language_model.embed_tokens.weight"),tokens.as<U32>()+first+1,embedding.as<float>(),n,1);
                 MtpCall v{n,first,w.m,dstate(45),embedding.as<float>(),hidden.as<float>()+off,part.as<float>(),flag.as<unsigned>(),mode};v.legacy_fp32_index=legacy_index;ck(enqueue_mtp(v,workspace.p,ws_bytes,compute.s,exec));};
             auto binding=prefill_binding(first,n,graph_identity(identity),legacy_index,session_key(P));if(graphs&&!prof){auto& g=graph[45][chunk.bucket];g.launch(compute.s,binding,sequence);graph_binding_ms+=g.binding_ms;}else sequence();
             pm(45,DecodePhase::mtp);
+        }
+        if(in_session&&dopt.mtp_spec&&last_mtp_rows>0){
+            ck(cudaMemcpyAsync(mtp_out.p,part.as<float>()+std::size_t(last_mtp_rows-1)*4096,16384,cudaMemcpyDeviceToDevice,compute.s));
+            enqueue_draft(0,host_small.as<U32>()+12);
         }
         if(prefill_via_cache)prefill_end(45);
         if(prefill_via_cache&&ts_tier)ts_tier->restore_spares(true); // the decode spare target again, before the residency restore (a failure fails the request)
@@ -708,30 +713,29 @@ struct Runtime::Impl {
     void failed_census()noexcept{try{if(ts_tier&&tier.get()==ts_tier)failed_slots=ts_tier->census(compute.s);}catch(...){cudaGetLastError();}}
     bool decode_mode=false;SessionFrontier sess;std::unique_ptr<ExpertCatalog> catalog;std::unique_ptr<UnitBinding> unit_binding;std::unique_ptr<ExpertTier> tier;
     Buffer kda_s,kda_c,ck_s,ck_c,tail,dlat,dkey,dgate,dpool,head_dec,head_suh,head_svh,head_ws,logits,argres,rx,rx2,hrow,emb,route,mtp_out,host_small,route_sg,route_keys,dlogits;
-    bool have_draft=false;U32 draft_host=0; // mtp_self_spec: the device draft (argres + 16) is valid
-    enum SpecArm : std::size_t { mtp_arm, plain_arm, lookup_arm };
+    bool have_draft=false;U32 draft_host=0;unsigned mtp_seed_row=0; // mtp_self_spec: device draft (argres + 16) and mtp_out[mtp_seed_row] are valid
     std::optional<strix::spec::ArmSelector> spec_selector;
     std::optional<strix::spec::ContextProposer> spec_context;
     strix::spec::Proposal lookup_proposal;
-    static constexpr unsigned spec_drafts =
-        static_cast<unsigned>(::strix::model_data::glm_5_3_flash::drafter::policy::rtx::max_lookup_drafts);
+    MtpChainDepth mtp_chain;
+    static constexpr unsigned spec_drafts = cuda_spec_max_drafts;
     static_assert(spec_drafts >= 1 && spec_drafts <= 3);  // four rows fit the native decode workspace
     void reset_speculation() {
         have_draft = false;
+        draft_host = 0;
+        mtp_seed_row = 0;
         spec_selector.reset();
         spec_context.reset();
         lookup_proposal = {};
+        mtp_chain.reset(dopt.mtp_draft_k);
     }
     void bind_speculation() {
         spec_selector.emplace();
-        spec_selector->add("mtp", 0.0, [](std::uint64_t, std::uint32_t rows) { return rows >= 2; });
-        spec_selector->add("plain");
-        spec_selector->add("lookup", 0.0, [this](std::uint64_t, std::uint32_t rows) {
-            return rows >= 2 && !lookup_proposal.tokens.empty();
-        });
+        bind_cuda_spec_selector(*spec_selector, have_draft, lookup_proposal);
     }
     unsigned tier_ids()const{return dopt.mtp_spec?(spec_drafts+1)*routed_topk:routed_topk;}
     std::vector<std::vector<std::byte>> snapshot;std::vector<std::uint32_t> snapshot_tokens;
+    bool snapshot_have_draft=false;U32 snapshot_draft_host=0;std::vector<std::byte> snapshot_mtp_seed;
     static void check_device(){
         int count=0;ck(cudaGetDeviceCount(&count));need(count==1,"one visible device required");cudaDeviceProp prop{};ck(cudaGetDeviceProperties(&prop,0));
         need(prop.major==12&&prop.minor==0&&std::string(prop.name).find("PRO")!=std::string::npos,"requires sm_120 PRO");}
@@ -780,7 +784,9 @@ struct Runtime::Impl {
         if(d.reference_compare)in.pinned.push_back({compare_part,8*hstride+288*sizeof(Expert)});
         in.pageable={{process_part,process_private}};if(d.reference_compare)in.pageable.push_back({compare_part,hstride});
         add_host_growth_parts(in.pageable,kv); // the bench snapshot (= session state + replay) and driver growth
-        in.tier.keys=c.size();in.tier.unit_bytes=c.unit_stride();in.tier.max_ids=d.mtp_spec?4*routed_topk:routed_topk;in.tier.spare_slots=d.tier_spare_slots;in.tier.spare_permille=d.tier_spare_permille;in.tier.host_spares=d.tier_host_spares;in.tier.staging=d.tier_staging;in.tier.disk_readers=disk_bounce_readers(d);in.tier.disk_readers_auto=disk_auto_readers(d);in.tier.disk_queue_request=d.tier_disk_queue;in.tier.landing_blocks=d.tier_landing_blocks;
+        const auto resolved_pol=resolve_glm_tier_policy(d);
+        const auto eff_d=with_resolved_disk_queue(d,resolved_pol);
+        in.tier.keys=c.size();in.tier.unit_bytes=c.unit_stride();in.tier.max_ids=d.mtp_spec?4*routed_topk:routed_topk;in.tier.spare_slots=d.tier_spare_slots;in.tier.spare_permille=d.tier_spare_permille;in.tier.host_spares=d.tier_host_spares;in.tier.staging=d.tier_staging;in.tier.disk_readers=disk_bounce_readers(eff_d);in.tier.disk_readers_auto=disk_auto_readers(eff_d);in.tier.disk_queue_request=eff_d.tier_disk_queue;in.tier.landing_blocks=d.tier_landing_blocks;
         if(d.tier_ram_gib>=0)in.ram_expert_bytes=gib_bytes(d.tier_ram_gib);
         if(d.tier_vram_gib>=0){TierBudgetIn t=in.tier;const auto req=gib_bytes(d.tier_vram_gib);t.device_bytes=req>(256ULL<<20)?req-(256ULL<<20):0;t.host_bytes=~0ULL>>1;
             in.arena_units=tier_budget(t).resident;} // the explicit arena, planned (and checked) before any load
@@ -918,8 +924,10 @@ struct Runtime::Impl {
         if(ledger.l)ledger.l->observe("cache open (before)",used,process_host_bytes());
         auto [physical,commit]=host_free();const std::uint64_t host_avail=host_budget(physical,commit,floor_gib);
         std::uint64_t avail=0,dev=0,host=host_avail;TierBudget b;Json open_plan;
+        auto resolved_policy=resolve_glm_tier_policy(dopt);
+        const auto eff_dopt=with_resolved_disk_queue(dopt,resolved_policy);
         // Arena-only requests (--tier-vram-gib / --tier-ram-gib) are granted exactly or refused with the numbers.
-        auto arena_units=[&](double gib){TierBudgetIn t;t.keys=keys;t.max_ids=tier_ids();t.unit_bytes=stride;t.spare_slots=dopt.tier_spare_slots;t.spare_permille=dopt.tier_spare_permille;t.host_spares=dopt.tier_host_spares;t.staging=dopt.tier_staging;t.disk_readers=disk_bounce_readers(dopt);t.disk_readers_auto=disk_auto_readers(dopt);t.disk_queue_request=dopt.tier_disk_queue;t.landing_blocks=dopt.tier_landing_blocks;
+        auto arena_units=[&](double gib){TierBudgetIn t;t.keys=keys;t.max_ids=tier_ids();t.unit_bytes=stride;t.spare_slots=dopt.tier_spare_slots;t.spare_permille=dopt.tier_spare_permille;t.host_spares=dopt.tier_host_spares;t.staging=dopt.tier_staging;t.disk_readers=disk_bounce_readers(eff_dopt);t.disk_readers_auto=disk_auto_readers(eff_dopt);t.disk_queue_request=eff_dopt.tier_disk_queue;t.landing_blocks=dopt.tier_landing_blocks;
             const auto req=gib_bytes(gib);t.device_bytes=req>(256ULL<<20)?req-(256ULL<<20):0;t.host_bytes=~0ULL>>1;return tier_budget(t).resident;};
         if(whole_device){
             // Re-plan from what is allocated now (measured device use; process
@@ -941,14 +949,19 @@ struct Runtime::Impl {
             if(dopt.tier_ram_gib>=0){host=gib_bytes(dopt.tier_ram_gib);
                 need(host<=host_avail,("requested tierstream RAM tier "+gib_text(host)+" exceeds the "+gib_text(host_avail)+" host memory available above the floor at cache open").c_str());}
             TierBudgetIn in;in.keys=keys;in.unit_bytes=stride;in.device_bytes=dev>(256ULL<<20)?dev-(256ULL<<20):0;in.host_bytes=host>(256ULL<<20)?host-(256ULL<<20):0;
-            in.max_ids=tier_ids();in.spare_slots=dopt.tier_spare_slots;in.spare_permille=dopt.tier_spare_permille;in.host_spares=dopt.tier_host_spares;in.staging=dopt.tier_staging;in.disk_readers=disk_bounce_readers(dopt);in.disk_readers_auto=disk_auto_readers(dopt);in.disk_queue_request=dopt.tier_disk_queue;in.landing_blocks=dopt.tier_landing_blocks;b=tier_budget(in);
+            in.max_ids=tier_ids();in.spare_slots=dopt.tier_spare_slots;in.spare_permille=dopt.tier_spare_permille;in.host_spares=dopt.tier_host_spares;in.staging=dopt.tier_staging;in.disk_readers=disk_bounce_readers(eff_dopt);in.disk_readers_auto=disk_auto_readers(eff_dopt);in.disk_queue_request=eff_dopt.tier_disk_queue;in.landing_blocks=dopt.tier_landing_blocks;b=tier_budget(in);
         }
         need(b.refuse.empty(),b.refuse.empty()?"":b.refuse.c_str());
+        const std::string resolved_evict_str(strix::tier::to_string(resolved_policy.evict));
         TierOpenConfig cfg;cfg.max_ids=tier_ids();// The cache opens the canonical held path, never the operator's (possibly aliased) name.
-        const auto order=placement_order();cfg.tiers=tier_assignment(b,keys,order);cfg.seed=order;cfg.policy=policy_code(dopt.tier_policy);cfg.budget=b;cfg.unit_bytes=stride;cfg.disk_prefetch=dopt.disk_prefetch;cfg.flush_ready=dopt.tier_flush_ready;cfg.ledger=ledger.l.get();
-        cfg.weight_dirs=dopt.weight_dirs;cfg.drive_readers=dopt.drive_readers;cfg.disk_queue=resolved_disk_queue(dopt.tier_disk_queue,b.disk_readers);cfg.clean_evict=dopt.tier_clean_evict;
+        const auto order=placement_order(stride,resolved_policy.evict);cfg.tiers=tier_assignment(b,keys,order);cfg.seed=order;cfg.policy=policy_code(resolved_evict_str);cfg.budget=b;cfg.unit_bytes=stride;cfg.disk_prefetch=dopt.disk_prefetch;cfg.flush_ready=dopt.tier_flush_ready;cfg.ledger=ledger.l.get();
+        cfg.weight_dirs=dopt.weight_dirs;cfg.drive_readers=dopt.drive_readers;cfg.disk_queue=resolved_disk_queue(eff_dopt.tier_disk_queue,b.disk_readers);cfg.clean_evict=dopt.tier_clean_evict;
+        if(b.three_tier){
+            resolved_policy.disk_queue=cfg.disk_queue?std::optional<unsigned>(cfg.disk_queue):std::nullopt;
+        }
         // Landing options as one group, only when the plan kept the blocks (a file tier): none on a two-tier plan.
-        if(b.landing_blocks){cfg.landing_blocks=std::uint32_t(b.landing_blocks);cfg.landing_max_queued=dopt.tier_landing_max_queued;cfg.landing_ttl=dopt.tier_landing_ttl;cfg.landing_chunk=dopt.tier_landing_chunk;}
+        if(b.landing_blocks){cfg.landing_blocks=std::uint32_t(b.landing_blocks);cfg.landing_max_queued=dopt.tier_landing_max_queued;cfg.landing_ttl=resolved_policy.landing_ttl;cfg.landing_chunk=dopt.tier_landing_chunk;}
+        cfg.tier_policy=resolved_policy;
         // The source path is the bound native path as lossless UTF-8 (tierstream decodes UTF-8);
         // the library opens it through held ancestor handles and requires the authenticated identity.
         BoundCache<UnitBinding> owned(std::move(unit_binding),[&](UnitBinding& u){cfg.descriptor_json=tierstream_descriptor(c,u.bound->utf8(),model_hash).dump();
@@ -963,14 +976,14 @@ struct Runtime::Impl {
         if(prefill_via_cache)need(PrefillResidency::refusal(b).empty(),PrefillResidency::refusal(b).c_str());
         ts_tier->budget=b; // prefill overlap room (PrefillResidency::two_layers), decided per prefill
         {std::uint64_t lo=~0ULL,hi=0;for(unsigned g=0;g<routed_gated;++g){std::uint64_t n=0;for(unsigned u=0;u<routed_experts;++u)n+=cfg.tiers[g*routed_experts+u]==0;lo=std::min(lo,n);hi=std::max(hi,n);}
-            placement.set("resident_per_layer_min",lo);placement.set("resident_per_layer_max",hi);placement.set("policy",dopt.tier_policy);}
+            placement.set("resident_per_layer_min",lo);placement.set("resident_per_layer_max",hi);placement.set("policy",resolved_evict_str);}
         if(dopt.tier_predict)ts_tier->enable_predict();
         if(!dopt.routes_out.empty()){ts_tier->enable_routes();routes_file.open(dopt.routes_out,std::ios::binary|std::ios::app);need(routes_file.is_open(),("open --routes-out "+dopt.routes_out).c_str());}
         need(!dopt.routes_prefill||routes_file.is_open(),"--routes-prefill needs --routes-out on the tierstream expert tier");
         tier_plan=Json::object();tier_plan.set("dsa_short_skip",dopt.dsa_short_skip?1:0);tier_plan.set("hc_projection",dopt.hc_packed?"packed":"serial");tier_plan.set("placement",placement);tier_plan.set("skip_empty_expert_groups",dopt.skip_empty_expert_groups?"on: routed MoE launches only the expert groups holding routed rows (device compaction)":"off");tier_plan.set("persistent_dense_fp16",dopt.persistent_dense_fp16?"on: shared experts and dense FFNs decoded once at startup":persist_note.empty()?std::string("off"):persist_note);tier_plan.set("flush_ready",dopt.tier_flush_ready?"on: dg_flush_ready, the demand stream is flushed after each ready signal (WDDM submission)":"off");tier_plan.set("predicted_prefetch",dopt.tier_predict?"on: next layer's router on this layer's MoE input, ss_dg_enqueue_predict on a side stream (8 ids, layers 3..43 predict 4..44)":"off");tier_plan.set("routes_recording",dopt.routes_out.empty()?"off":dopt.routes_out);
         tier_plan.set("unit_file",dopt.unit_file);tier_plan.set("unit_file_sha256",unit_file_sha);
         tier_plan.set("weight_dirs",dopt.weight_dirs.empty()?std::string("none: the primary only"):dopt.weight_dirs);if(dopt.weight_dirs.empty())tier_plan.set("drive_readers",std::string("n/a: no --weight-dirs"));else tier_plan.set("drive_readers",std::uint64_t(dopt.drive_readers?dopt.drive_readers:4));
-        tier_plan.set("disk_queue_source",b.disk_queue_source);tier_plan.set("disk_bounce_units",std::uint64_t(b.disk_readers));tier_plan.set("landing_blocks_requested",std::uint64_t(dopt.tier_landing_blocks));tier_plan.set("landing_blocks",b.landing_blocks);tier_plan.set("landing_max_queued",std::uint64_t(b.landing_blocks?dopt.tier_landing_max_queued:0));tier_plan.set("landing_ttl",std::uint64_t(b.landing_blocks?dopt.tier_landing_ttl:0));tier_plan.set("landing_chunk",std::uint64_t(b.landing_blocks?dopt.tier_landing_chunk:0));tier_plan.set("clean_evict",b.three_tier&&dopt.tier_clean_evict?"on: device victims with no free pinned block go to their file (no D2H)":"off");tier_plan.set("unit_manifest_sha256",dopt.unit_manifest_sha256);
+        tier_plan.set("disk_queue_source",b.disk_queue_source);tier_plan.set("disk_bounce_units",std::uint64_t(b.disk_readers));tier_plan.set("landing_blocks_requested",std::uint64_t(dopt.tier_landing_blocks));tier_plan.set("landing_blocks",b.landing_blocks);tier_plan.set("landing_max_queued",std::uint64_t(b.landing_blocks?dopt.tier_landing_max_queued:0));tier_plan.set("landing_ttl",std::uint64_t(b.landing_blocks?resolved_policy.landing_ttl:0));tier_plan.set("landing_chunk",std::uint64_t(b.landing_blocks?dopt.tier_landing_chunk:0));tier_plan.set("clean_evict",b.three_tier&&dopt.tier_clean_evict?"on: device victims with no free pinned block go to their file (no D2H)":"off");tier_plan.set("unit_manifest_sha256",dopt.unit_manifest_sha256);
         {auto c=ts_tier->census(compute.s);for(const auto& l:c.find("layers")->as_array())ts_tier->open_persistent.push_back(std::uint32_t(l.find("persistent")->as_int()));
          tier_plan.set("slot_census_at_open",c);} // homes per gated layer as the cache opened
         {auto diag=ts_tier->api->diagnostics();if(diag.find("cuda_module_loading"))tier_plan.set("tierstream_cuda_module_loading",diag.find("cuda_module_loading")->as_string());
@@ -978,6 +991,7 @@ struct Runtime::Impl {
          tier_plan.set("disk_queue",diag.find("disk_queue_resolved")?std::uint64_t(diag.find("disk_queue_resolved")->as_int()):std::uint64_t(b.three_tier?cfg.disk_queue:0));
          if(diag.find("disk_locations"))tier_plan.set("disk_locations",std::uint64_t(diag.find("disk_locations")->as_int()));}
         tier_plan.set("restore_decode_residency",dopt.restore_decode_residency?"on: the open placement is made resident again after every prefill through the cache":"off");
+        if(cfg.tier_policy)tier_plan.set("policy_resolved",strix::tier::describe(*cfg.tier_policy));
         tier_plan.set("unit_file_authenticated",unit_auth_how);tier_plan.set("unit_file_binding",binding_text);tier_plan.set("unit_file_bound_path",bound_path);tier_plan.set("unit_file_hash_ms",unit_hash_ms);tier_plan.set("reference_compare",reference_tier!=nullptr);tier_plan.set("unit_stride",stride);tier_plan.set("resident_units",b.resident);tier_plan.set("pinned_units",b.pinned);tier_plan.set("file_units",b.disk);
         tier_plan.set("arena_slots",b.slots+b.ring);tier_plan.set("spare_slots",b.spare_slots);tier_plan.set("host_spares",b.host_spares);tier_plan.set("disk_staging",b.staging);tier_plan.set("three_tier",b.three_tier);
         tier_plan.set("vram_bytes",(b.slots+b.ring)*stride);tier_plan.set("ram_bytes",b.host_bytes(stride));tier_plan.set("device_budget_bytes",dev);tier_plan.set("host_budget_bytes",host);
@@ -1005,18 +1019,21 @@ struct Runtime::Impl {
     static int policy_code(const std::string& p){if(p=="lru")return 0;if(p=="scored")return 1;need(p=="auto","--tier-policy must be lru, scored or auto");return 2;}
     static std::string read_small(const std::filesystem::path& f){std::error_code ec;const auto n=std::filesystem::file_size(f,ec);need(!ec&&n<=(64ULL<<20),("placement input missing or over 64 MiB: "+f.string()).c_str());
         std::ifstream in(f,std::ios::binary);std::string s(std::size_t(n),'\0');in.read(s.data(),std::streamsize(n));need(bool(in),("cannot read "+f.string()).c_str());return s;}
-    std::vector<std::uint32_t> placement_order(){
+    std::vector<std::uint32_t> placement_order(std::uint64_t stride, strix::tier::Evict eviction){
         placement=Json::object();std::vector<std::uint32_t> res;std::vector<std::uint64_t> counts;std::uint64_t tokens=0;
         if(dopt.expert_residency!="none"){residency_path=dopt.expert_residency.empty()?std::filesystem::path(dopt.unit_file+".residency"):std::filesystem::path(dopt.expert_residency);
             std::error_code ec;if(std::filesystem::exists(residency_path,ec))try{res=parse_residency(read_small(residency_path),model_hash);}
                 catch(const std::exception& e){placement.set("residency_ignored",std::string(e.what()));res.clear();}}
-        for(std::size_t pos=0;!dopt.expert_routes.empty();){const auto next=dopt.expert_routes.find(',',pos);
+        const bool cost=dopt.expert_routes.rfind("cost-v1:",0)==0;
+        if(cost)need(eviction!=strix::tier::Evict::lru,"cost-v1 requires scored or auto tier policy");
+        for(std::size_t pos=0;!cost&&!dopt.expert_routes.empty();){const auto next=dopt.expert_routes.find(',',pos);
             const auto one=dopt.expert_routes.substr(pos,next==std::string::npos?std::string::npos:next-pos);if(!one.empty())tokens+=count_routes(read_small(one),counts);
             if(next==std::string::npos)break;pos=next+1;}
         const unsigned uniform_layers=tokens?fill_unobserved_layers(counts):0u; // e.g. the MTP layer of a prefill census
         auto order=seed_order(res,counts);
+        if(cost)::strix::exec::ts_policy::rank_cost(order,res.size(),stride,read_small(dopt.expert_routes.substr(8)));
         placement.set("residency_file",residency_path.string());placement.set("residency_keys",std::uint64_t(res.size()));placement.set("routes_files",dopt.expert_routes);placement.set("routes_tokens",tokens);placement.set("routes_uniform_layers",std::uint64_t(uniform_layers));
-        placement.set("order",std::string(res.empty()?"":"residency of the previous run, then ")+(tokens?"route counts, then ":"")+"expert-major round-robin across all routed layers");
+        placement.set("order",std::string(res.empty()?"":"residency of the previous run, then ")+(cost?"cost-v1 avoided stall time, then ":tokens?"route counts, then ":"")+"expert-major round-robin across all routed layers");
         return order;}
     std::string save_residency(){
         if(!ts_tier||residency_path.empty())return "";const auto keys=ts_tier->api->residency();if(keys.empty())return "";
@@ -1104,6 +1121,11 @@ struct Runtime::Impl {
         // Slots are reused only after the next acquire's stream synchronization.
         void release(unsigned,void*)override{bound=nullptr;}
         void end_token()override{}
+        bool supports_single_layer_step()const override{return true;}
+        void begin_layer_token(unsigned,unsigned)override{}
+        void acquire_single_layer(unsigned l,const std::uint32_t* ids_device,unsigned count,void* stream)override{acquire(l,ids_device,count,stream);}
+        void release_single_layer(unsigned l,void* stream)override{release(l,stream);}
+        void end_layer_token()override{}
         Json collect_stats()override{auto j=Json::object();j.set("backend","reference");j.set("position",int(position));j.set("layers",layers);j.set("logical_bytes",logical);j.set("h2d_bytes",h2d);j.set("file_bytes",file_physical);
             j.set("device_selections",selections[0]);j.set("pinned_selections",selections[1]);j.set("file_selections",selections[2]);j.set("acquire_host_ms",read_ms);return j;}
         void reset_cache(bool)override{}
@@ -1177,6 +1199,14 @@ struct Runtime::Impl {
         void release(unsigned l,void* s)override{if(l==routed_last_layer)api->enqueue_end(s);}
         // The token stays owned until the library accepted it; a failing end is retired by fail_token.
         void end_token()override{site.end();}
+        bool supports_single_layer_step()const override{return api->supports_make_resident();}
+        void begin_layer_token(unsigned l,unsigned)override{site.begin_layer(gated_ordinal(l));}
+        void acquire_single_layer(unsigned l,const std::uint32_t* ids,unsigned n,void* s)override{
+            auto st=static_cast<cudaStream_t>(s);const unsigned g=gated_ordinal(l);
+            api->enqueue_begin(s);api->enqueue_export(g,reinterpret_cast<const std::int32_t*>(ids),n,s);api->enqueue_wait(g,s);
+            ck(cudaMemsetAsync(desc.p,0,desc.bytes,st));bind_units<<<1,32,0,st>>>(api->view(),g,ids,n,offsets.as<UnitOffsets>(),desc.as<Expert>());ck(cudaGetLastError());}
+        void release_single_layer(unsigned,void* s)override{api->enqueue_end(s);}
+        void end_layer_token()override{site.end();}
         Json collect_stats()override{return api->stats();}
         void reset_cache(bool open)override{if(open)site.reset_open();}
         // Prefill through the cache (reader/resident contract; PrefillResidency).
@@ -1288,7 +1318,7 @@ struct Runtime::Impl {
         // Same drain/ring reset as a failed prefill before any reuse.
         try{run(input,"glm-pf-rtx-native-v1",StateSink{});}catch(...){in_session=false;session_failed();
             for(auto& r:ring){r.layer=-1;if(r.read.valid())try{r.read.get();}catch(...){}cudaEventRecord(r.retired.e,compute.s);}cudaStreamSynchronize(compute.s);throw;}
-        in_session=false;sess.begin(input);reset_speculation();routes_header("session-"+std::to_string(++route_sessions),input.size());auto j=Json::object();j.set("frontier",int(sess.frontier()));j.set("prefill_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());j.set("prefill_timings",last_timings);j.set("row_tile",int(tile));j.set("row_tile_choice",tile_choice);
+        in_session=false;sess.begin(input);reset_speculation();if(dopt.mtp_spec)take_draft(host_small.as<U32>()+12,0);routes_header("session-"+std::to_string(++route_sessions),input.size());auto j=Json::object();j.set("frontier",int(sess.frontier()));j.set("prefill_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());j.set("prefill_timings",last_timings);j.set("row_tile",int(tile));j.set("row_tile_choice",tile_choice);
         // The prefill's own expert cache traffic (counter delta since the last read: reset_open or the last token), so
         // file units read during prefill are visible per request and the first decode token counts only its own traffic.
         if(prefill_via_cache&&ts_tier&&tier.get()==ts_tier){try{j.set("prefill_expert_cache",ts_tier->collect_stats());}catch(const std::exception& e){j.set("prefill_expert_cache_error",std::string(e.what()));}}
@@ -1332,7 +1362,7 @@ struct Runtime::Impl {
             else moe(l,w,normalized.as<float>(),part.as<float>(),rows);
             post(rx2.as<float>(),part.as<float>(),rx.as<float>(),rows);timeline.mark(int(l),DecodePhase::hc_post_ffn,compute.s);
         }
-        hc_final_kernel<HcPlan><<<dim3(16,rows),256,0,compute.s>>>(rx.as<float>(),part.as<float>());norm<<<rows,256,0,compute.s>>>(part.as<float>(),u16("model.language_model.norm.weight"),hrow.as<float>(),rows);
+        hc_final_kernel<HcPlan><<<dim3(16,rows),256,0,compute.s>>>(rx.as<float>(),part.as<float>());::strix::cuda::core::mla_ops::launch_rms_bf16_gain_4096(part.as<float>(),u16("model.language_model.norm.weight"),hrow.as<float>(),rows,1.e-5F,compute.s);
         ck(enqueue_head(head_shape,head(),hrow.as<float>(),logits.as<float>(),rows,head_ws.p,head_ws.bytes,compute.s));
         ck(enqueue_argmax(logits.as<float>(),vocab_size,rows,argres.as<U32>(),argres.as<U32>()+64,compute.s));
     }
@@ -1367,7 +1397,7 @@ struct Runtime::Impl {
             MtpCall m1{1,P,w.m,sdstate(45),emb.as<float>(),hrow.as<float>(),mtp_out.as<float>(),flag.as<unsigned>(),DsaIndex::fp32};m1.phase=1;m1.route_ids=route.as<U32>();m1.row_proj=dopt.row_dsa;m1.row_moe=dopt.row_moe;m1.row_r2=dopt.row_r2;m1.dsa_short_skip=dopt.dsa_short_skip;if(timeline.on)m1.index_query_profile=index_query_pool.next(true,dsa_short_skip_eligible(m1.dsa_short_skip,m1.rows,m1.first));ck(enqueue_mtp(m1,workspace.p,ws_bytes,compute.s,exec));
             tier->acquire(45,route.as<U32>(),8,compute.s);auto m2=m1;m2.phase=2;m2.route_ids=nullptr;m2.w.experts=static_cast<const Expert*>(tier->bind_selected_descriptors(45,compute.s));ck(enqueue_mtp(m2,workspace.p,ws_bytes,compute.s,exec));
             tier->release(45,compute.s);if(draft)enqueue_draft(0,hs+12);ck(cudaMemcpyAsync(hs+4,flag.p,4,cudaMemcpyDeviceToHost,compute.s));timeline.mark(-1,DecodePhase::mtp,compute.s);ck(cudaStreamSynchronize(compute.s));ck(cudaGetLastError());need(!hs[4],"nonfinite MTP activation; session invalidated");
-            if(draft)take_draft(hs+12);else have_draft=false;
+            if(draft)take_draft(hs+12,0);else{have_draft=false;mtp_seed_row=0;}
             tier->end_token();sess.commit(y);
             std::string routes;
             if(ts_tier&&tier.get()==ts_tier&&ts_tier->route_log.p){std::vector<U32> h(std::size_t(routed_gated)*routed_topk);ck(cudaMemcpy(h.data(),ts_tier->route_log.p,h.size()*4,cudaMemcpyDeviceToHost));routes=routes_line(h.data());
@@ -1378,14 +1408,52 @@ struct Runtime::Impl {
         }catch(const std::exception& e){tier->fail_token(e.what());session_failed();if(timeline.on)failed_timeline=timeline.collect_failed();failed_census();throw;}
         catch(...){tier->fail_token("non-standard exception");session_failed();if(timeline.on)failed_timeline=timeline.collect_failed();failed_census();throw;}
     }
-    // MTP self-speculation (mtp_self_spec, K = 1). The draft for the next position is the shared head's argmax
+    // MTP self-speculation (mtp_self_spec, K = 1..3). The first draft for the next position is the shared head's argmax
     // over the MTP output of the last committed row (dlogits; the trunk's logits stay the digest source); it
     // stays on the device (argres + 16) and is read back with the cycle's last synchronization.
     void enqueue_draft(unsigned row,U32* host){
         ck(enqueue_head(head_shape,head(),mtp_out.as<float>()+std::size_t(row)*4096,dlogits.as<float>(),1,head_ws.p,head_ws.bytes,compute.s));
         ck(enqueue_argmax(dlogits.as<float>(),vocab_size,1,argres.as<U32>()+16,argres.as<U32>()+64,compute.s));ck(cudaMemcpyAsync(host,argres.as<U32>()+16,12,cudaMemcpyDeviceToHost,compute.s));
     }
-    void take_draft(const U32* h){have_draft=h[0]<vocab_size&&h[1]==0;draft_host=h[0];}
+    void take_draft(const U32* h,unsigned row){have_draft=h[0]<vocab_size&&h[1]==0;draft_host=h[0];mtp_seed_row=have_draft?row:0;}
+    unsigned chain_mtp_drafts(unsigned pos,unsigned rows,std::array<U32,spec_drafts>& out){
+        out[0]=draft_host;
+        unsigned n=1;
+        const unsigned target_k=mtp_chain.target_k(rows-1);
+        if(target_k<=1||!tier->supports_single_layer_step())return n;
+        unsigned src_row=mtp_seed_row;
+        auto& w=*layers[45];
+        auto* hs=host_small.as<U32>();
+        for(unsigned j=1;j<target_k;++j){
+            const unsigned mtp_pos=pos+j-1;
+            if(mtp_pos>=capacity||pos+j>=capacity)break;
+            const unsigned dst_row=(src_row==0)?1u:0u;
+            bool token_open=false;
+            try{
+                ck(cudaMemsetAsync(flag.p,0,4,compute.s));
+                hs[52]=out[j-1];
+                ck(cudaMemcpyAsync(tokens.as<U32>()+pos+j,hs+52,4,cudaMemcpyHostToDevice,compute.s));
+                embed<<<16,256,0,compute.s>>>(u16("model.language_model.embed_tokens.weight"),tokens.as<U32>()+pos+j,emb.as<float>(),1,1);
+                MtpCall m1{1,mtp_pos,w.m,sdstate(45),emb.as<float>(),mtp_out.as<float>()+std::size_t(src_row)*4096,mtp_out.as<float>()+std::size_t(dst_row)*4096,flag.as<unsigned>(),DsaIndex::fp32};
+                m1.phase=1;m1.route_ids=route.as<U32>();m1.row_proj=dopt.row_dsa;m1.row_moe=dopt.row_moe;m1.row_r2=dopt.row_r2;m1.dsa_short_skip=dopt.dsa_short_skip;
+                tier->begin_layer_token(45,mtp_pos);token_open=true;
+                ck(enqueue_mtp(m1,workspace.p,ws_bytes,compute.s,exec));
+                tier->acquire_single_layer(45,route.as<U32>(),8,compute.s);
+                auto m2=m1;m2.phase=2;m2.route_ids=nullptr;m2.w.experts=static_cast<const Expert*>(tier->bind_selected_descriptors(45,compute.s));
+                ck(enqueue_mtp(m2,workspace.p,ws_bytes,compute.s,exec));
+                tier->release_single_layer(45,compute.s);
+                enqueue_draft(dst_row,hs+56);
+                ck(cudaMemcpyAsync(hs+55,flag.p,4,cudaMemcpyDeviceToHost,compute.s));
+                ck(cudaStreamSynchronize(compute.s));ck(cudaGetLastError());
+                tier->end_layer_token();token_open=false;
+            }catch(const std::exception& e){if(token_open)tier->fail_token(e.what());session_failed();throw;}
+            catch(...){if(token_open)tier->fail_token("mtp draft chain: non-standard exception");session_failed();throw;}
+            if(hs[55]!=0||hs[56]>=vocab_size||hs[57]!=0)break;
+            out[n++]=hs[56];
+            src_row=dst_row;
+        }
+        return n;
+    }
     Json decode_spec(bool qualification, unsigned max_tokens, std::span<const U32> stop = {}) {
         need(decode_mode && dopt.mtp_spec, "decode_spec needs the service opened with mtp_self_spec");
         need(max_tokens > 0, "decode_spec needs a positive token budget");
@@ -1404,14 +1472,22 @@ struct Runtime::Impl {
         }
 
         if (!spec_selector) bind_speculation();
-        const auto arm = rows < 2 ? spec_selector->active()
-            : dopt.spec_always ? (lookup_proposal.tokens.empty() ? mtp_arm : lookup_arm)
-            : spec_selector->begin_pass(pos, rows);
-        const std::span<const U32> drafts = arm == lookup_arm ? std::span<const U32>(lookup_proposal.tokens)
-            : arm == mtp_arm && have_draft && rows >= 2 ? std::span<const U32>(&draft_host, 1)
+        const auto arm = select_cuda_spec_arm(*spec_selector, dopt.spec_always, have_draft, lookup_proposal, pos, rows);
+        std::array<U32, spec_drafts> mtp_drafts{};
+        unsigned mtp_draft_n = 0;
+        if (arm == cuda_mtp_arm && have_draft && rows >= 2) {
+            mtp_draft_n = chain_mtp_drafts(pos, rows, mtp_drafts);
+        }
+        const std::span<const U32> drafts = arm == cuda_lookup_arm ? std::span<const U32>(lookup_proposal.tokens)
+            : mtp_draft_n > 0 ? std::span<const U32>(mtp_drafts.data(), mtp_draft_n)
             : std::span<const U32>();
-        auto out = drafts.empty() ? decode_spec_plain(qualification, arm != plain_arm)
-                                  : verify_drafts(qualification, drafts, arm == mtp_arm, stop);
+        // Layer 45 always runs inside decode_step; always seed the draft so plain steps never wipe have_draft.
+        auto out = drafts.empty() ? decode_spec_plain(qualification, cuda_plain_step_seeds_draft(dopt.mtp_spec))
+                                  : verify_drafts(qualification, drafts, arm == cuda_mtp_arm, stop);
+        if (!drafts.empty() && arm == cuda_mtp_arm) {
+            mtp_chain.observe(static_cast<unsigned>(out.find("drafted")->as_int()),
+                              static_cast<unsigned>(out.find("accepted")->as_int()));
+        }
         if (!dopt.spec_always && rows >= 2) {
             std::array<U32, spec_drafts + 1> emitted{};
             const auto& tokens = out.find("tokens")->as_array();
@@ -1451,8 +1527,7 @@ struct Runtime::Impl {
             auto begin=std::chrono::steady_clock::now();index_query_pool.reset();timeline.start(compute.s);ck(cudaMemsetAsync(flag.p,0,4,compute.s));
             // host_small: argres rows 0..15, flag 24, verify tokens 32.., MTP tokens 40.., draft 48..50
             auto* hs=host_small.as<U32>();hs[32]=sess.pending();for(unsigned j=1;j<R;++j)hs[32+j]=drafts[j-1];
-            if(from_mtp){ck(cudaMemcpyAsync(tokens.as<U32>()+P,hs+32,4,cudaMemcpyHostToDevice,compute.s));ck(cudaMemcpyAsync(tokens.as<U32>()+P+1,argres.as<U32>()+16,4,cudaMemcpyDeviceToDevice,compute.s));}
-            else ck(cudaMemcpyAsync(tokens.as<U32>()+P,hs+32,4*R,cudaMemcpyHostToDevice,compute.s));
+            ck(cudaMemcpyAsync(tokens.as<U32>()+P,hs+32,4*R,cudaMemcpyHostToDevice,compute.s));
             trunk(P,R);
             ck(cudaMemcpyAsync(hs,argres.p,16*R,cudaMemcpyDeviceToHost,compute.s));ck(cudaMemcpyAsync(hs+24,flag.p,4,cudaMemcpyDeviceToHost,compute.s));timeline.mark(-1,DecodePhase::head,compute.s);ck(cudaStreamSynchronize(compute.s));
             if(hs[24]){tier->end_token();have_draft=false;return decode_spec_plain(qualification,true);}
@@ -1478,7 +1553,7 @@ struct Runtime::Impl {
             MtpCall m1{c,P,w.m,sdstate(45),emb.as<float>(),hrow.as<float>(),mtp_out.as<float>(),flag.as<unsigned>(),DsaIndex::fp32};m1.phase=1;m1.route_ids=route.as<U32>();m1.row_proj=dopt.row_dsa;m1.row_moe=dopt.row_moe;m1.row_r2=dopt.row_r2;m1.dsa_short_skip=dopt.dsa_short_skip;if(timeline.on)m1.index_query_profile=index_query_pool.next(true,dsa_short_skip_eligible(m1.dsa_short_skip,m1.rows,m1.first));ck(enqueue_mtp(m1,workspace.p,ws_bytes,compute.s,exec));
             tier->acquire(45,route.as<U32>(),8*c,compute.s);auto m2=m1;m2.phase=2;m2.route_ids=nullptr;m2.w.experts=static_cast<const Expert*>(tier->bind_selected_descriptors(45,compute.s));ck(enqueue_mtp(m2,workspace.p,ws_bytes,compute.s,exec));
             tier->release(45,compute.s);enqueue_draft(c-1,hs+48);ck(cudaMemcpyAsync(hs+24,flag.p,4,cudaMemcpyDeviceToHost,compute.s));timeline.mark(-1,DecodePhase::mtp,compute.s);ck(cudaStreamSynchronize(compute.s));ck(cudaGetLastError());need(!hs[24],"nonfinite MTP activation; session invalidated");
-            take_draft(hs+48);tier->end_token();for(auto y:out)sess.commit(y);
+            take_draft(hs+48,c-1);tier->end_token();for(auto y:out)sess.commit(y);
             record.set("dsa_short_skip",dopt.dsa_short_skip?1:0);record.set("position",int(P));record.set("tokens",tok);record.set("token",std::uint64_t(out[0]));record.set("drafted",int(R-1));record.set("accepted",int(m));record.set("draft_source",from_mtp?"mtp":"lookup");
             record.set("trunk_ms",trunk_ms);record.set("step_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());record.set("experts",tier->collect_stats());
             if(timeline.on){auto t=timeline.collect();t.set("subcounters",index_query_pool.collect());record.set("timeline",t);if(ts_tier&&tier.get()==ts_tier)record.set("slot_census",ts_tier->census(compute.s));}
@@ -1498,9 +1573,14 @@ struct Runtime::Impl {
     }
     std::vector<Buffer*> session_buffers(){return {&kda_s,&kda_c,&ck_s,&ck_c,&tail,&dlat,&dkey,&dgate,&dpool};}
     void snapshot_session(){need(decode_mode&&sess.open(),"no open session");ck(cudaStreamSynchronize(compute.s));snapshot.clear();
-        for(auto* b:session_buffers()){snapshot.emplace_back(b->bytes);ck(cudaMemcpy(snapshot.back().data(),b->p,b->bytes,cudaMemcpyDeviceToHost));}snapshot_tokens=sess.tokens();}
+        for(auto* b:session_buffers()){snapshot.emplace_back(b->bytes);ck(cudaMemcpy(snapshot.back().data(),b->p,b->bytes,cudaMemcpyDeviceToHost));}snapshot_tokens=sess.tokens();
+        snapshot_have_draft=have_draft;snapshot_draft_host=draft_host;snapshot_mtp_seed.clear();
+        if(dopt.mtp_spec&&have_draft){snapshot_mtp_seed.resize(16384);ck(cudaMemcpy(snapshot_mtp_seed.data(),mtp_out.as<float>()+std::size_t(mtp_seed_row)*4096,16384,cudaMemcpyDeviceToHost));}}
     void restore_session(){need(decode_mode&&!snapshot.empty(),"no session snapshot");reset_speculation();ck(cudaStreamSynchronize(compute.s));std::size_t j=0;
-        for(auto* b:session_buffers())ck(cudaMemcpy(b->p,snapshot[j++].data(),b->bytes,cudaMemcpyHostToDevice));sess.reset();sess.begin(snapshot_tokens);}
+        for(auto* b:session_buffers())ck(cudaMemcpy(b->p,snapshot[j++].data(),b->bytes,cudaMemcpyHostToDevice));sess.reset();sess.begin(snapshot_tokens);
+        if(dopt.mtp_spec&&snapshot_have_draft){have_draft=true;draft_host=snapshot_draft_host;mtp_seed_row=0;
+            ck(cudaMemcpy(mtp_out.p,snapshot_mtp_seed.data(),snapshot_mtp_seed.size(),cudaMemcpyHostToDevice));
+            ck(cudaMemcpy(argres.as<U32>()+16,&draft_host,4,cudaMemcpyHostToDevice));}}
 };
 Runtime::Runtime(const std::string& path,unsigned cap,unsigned rows,bool source,bool graphs,unsigned floor_gib,bool legacy,bool serial,const VerifiedManifest* verified,unsigned max_device,unsigned max_pinned,bool require_file,bool decode,const DecodeOptions& dopts):p_(std::make_unique<Impl>(path,cap,rows,source,graphs,floor_gib,verified,max_device,max_pinned,require_file,decode,dopts)){
     p_->allocated_tile=p_->tile;

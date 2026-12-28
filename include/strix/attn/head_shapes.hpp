@@ -58,6 +58,16 @@ static_assert(kPackedQueryGroup <= kPreparedSplitGroupCapacity && kPreparedSplit
            heads / kv_heads <= kPreparedSplitGroupCapacity;
 }
 
+// Wide GQA-16 path (head_dim=128, GQA group up to 16, e.g. 32Q/2KV ungated/NoPE attention on sm120 gqa_fa_wide and
+// HIP dense decode row-share). Separate from prepared_admits, whose split body caps group capacity at 4.
+inline constexpr std::uint32_t kGqa16HeadDim = 128U;
+inline constexpr std::uint32_t kGqa16GroupCapacity = 16U;
+
+[[nodiscard]] constexpr bool gqa16_admits(std::uint32_t head_dim, std::uint32_t heads, std::uint32_t kv_heads) {
+    return head_dim == kGqa16HeadDim && kv_heads != 0U && heads != 0U && heads % kv_heads == 0U &&
+           heads / kv_heads <= kGqa16GroupCapacity;
+}
+
 // Experimental FP16-cache decode flash (attention_decode_prepared_f16x2): no production route today (fixture
 // tests/cuda_core/f16_residual_decode_tests.cu). Its pre-existing compiled members.
 inline constexpr std::uint32_t kF16x2HeadDims[] = {128U, 256U, 512U};

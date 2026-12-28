@@ -506,22 +506,26 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
                 }
             return;
         }
+        constexpr unsigned NB = (kNT % 2U == 0U) ? 2U : 1U;
 #pragma unroll
-        for (unsigned kt = 0; kt < 2U; ++kt) {
-            Frag b[kNT];
+        for (unsigned kt = 0; kt < 2U; ++kt)
 #pragma unroll
-            for (unsigned u = 0; u < kNT; ++u) b[u] = frag(bs, wn * kWN + 16U * u + lane % 16U, kt);
+            for (unsigned up = 0; up < kNT; up += NB) {
+                Frag b[NB];
 #pragma unroll
-            for (unsigned t = 0; t < MT; ++t) {
-                const Frag a = frag(as, wm * WM + 16U * t + lane % 16U, kt);
+                for (unsigned v = 0; v < NB; ++v) b[v] = frag(bs, wn * kWN + 16U * (up + v) + lane % 16U, kt);
 #pragma unroll
-                for (unsigned u = 0; u < kNT; ++u) {
-                    if constexpr (Probe == 2U) {
-                        acc[t][u][0] += __builtin_bit_cast(float, a[0] ^ b[u][1]);
-                    } else acc[t][u] = STRIX_HIP_WMMA_F16(__builtin_bit_cast(h16, a), __builtin_bit_cast(h16, b[u]), acc[t][u]);
+                for (unsigned t = 0; t < MT; ++t) {
+                    const Frag a = frag(as, wm * WM + 16U * t + lane % 16U, kt);
+#pragma unroll
+                    for (unsigned v = 0; v < NB; ++v) {
+                        if constexpr (Probe == 2U) {
+                            acc[t][up + v][0] += __builtin_bit_cast(float, a[0] ^ b[v][1]);
+                        } else acc[t][up + v] = STRIX_HIP_WMMA_F16(__builtin_bit_cast(h16, a), __builtin_bit_cast(h16, b[v]), acc[t][up + v]);
+                    }
                 }
+                __builtin_amdgcn_sched_barrier(0);
             }
-        }
     };
     if constexpr (Probe != 0U) {
         for (unsigned j = thread; j < 2U * StageH; j += Threads) lds[j] = static_cast<_Float16>(0.0F);
@@ -852,7 +856,7 @@ inline _Float16* scratch(hipStream_t stream, std::uint64_t halves) {
 // form 4 is faster for GDN in at T 2048/4096/8192 (-2.2 .. -4.1 %) but slower for QSA q|k|v at T 8192 (+2.4 / +2.7 %,
 // under study), so only the GDN input site declares 4.
 template <class Site> unsigned form(unsigned mode) {
-    const auto read = [](const char* name) { const char* v = std::getenv(name); const int n = v ? std::atoi(v) : -1; return n >= 0 && n <= 4 ? static_cast<unsigned>(n) : ~0U; };
+    const auto read = [](const char* name) { const char* v = ::strix::envcfg::lookup_unrecorded(name); const int n = v ? std::atoi(v) : -1; return n >= 0 && n <= 4 ? static_cast<unsigned>(n) : ~0U; };
     static const unsigned all = read("STRIX_QPF2K_DENSE_FORM"), pre = read("STRIX_QPF2K_DENSE_FORM_PRE");
     if (mode == kPre && pre != ~0U) return pre;
     if (all != ~0U) return all;

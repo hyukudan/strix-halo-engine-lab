@@ -23,7 +23,7 @@
       "displayName": "Inkling CUDA CLI and serving",
       "inherits": "dev-ninja",
       "cacheVariables": {
-        "CMAKE_CUDA_ARCHITECTURES": "120",
+        "CMAKE_CUDA_ARCHITECTURES": "120a-real",
         "STRIX_CUDA_CORE": true,
         "STRIX_EXEC_CUDA": true,
         "STRIX_INKLING2_SERVE_BACKEND": "cuda"

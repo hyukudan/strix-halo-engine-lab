@@ -251,10 +251,13 @@ struct HipServingGreedyBackend::Impl {
         output = std::make_unique<HipGreedyOutput>(static_cast<std::uint32_t>(model.vocab_size),
             *resources.scratch, owner, guard);
         {
-            static const bool screen_on=core::screened_head_plan::enabled() &&
-                strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD",false);
+            // Tiered head (Order::q8_prefetch8) matches the incumbent q8_prefetch8 reduction order (EXACT).
+            // Non-tiered screened pass-2 uses Order::dense16, so gate it on product_tier_fast so EXACT never
+            // switches reduction/tie-break order (STRIX_QWEN_SCREENED_LM_HEAD=0 or STRIX_SCREENED_HEAD=0 disables).
+            const bool screen_on = core::screened_head_plan::enabled() &&
+                strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD", true);
             const bool tiered = core::tiered_head::resolve().enabled;
-            if((tiered || (screen_on && config.product_tier_fast)) && config.prefetch_q8_lm_head &&
+            if ((tiered || (screen_on && config.product_tier_fast)) && config.prefetch_q8_lm_head &&
                 config.activation==HipActivationStorage::bf16 &&
                 serial.io.steps.back().reads.size()>=1) {
                 screened_hidden=resolve_execution_buffer(serial.execution_identity,serial.arena,
@@ -270,12 +273,15 @@ struct HipServingGreedyBackend::Impl {
                             reinterpret_cast<const void*>(rt.address), mt.byte_size,
                             static_cast<unsigned>(model.hidden_size), static_cast<unsigned>(model.vocab_size))) break;
                     try {
+                        const auto order = (tiered || !config.product_tier_fast)
+                            ? core::tiered_head::Order::q8_prefetch8
+                            : core::tiered_head::Order::dense16;
                         auto scr=std::make_unique<core::hip_screened_head::ResidentScreen>(
                             reinterpret_cast<const std::uint8_t*>(rt.address),q8_stride,
                             static_cast<unsigned>(model.vocab_size),
                             static_cast<unsigned>(model.hidden_size),
                             0.0F,scope.stream,core::screened_head_plan::kQ8PlaneBits,1U,
-                            tiered ? core::tiered_head::Order::q8_prefetch8 : core::tiered_head::Order::dense16);
+                            order);
                         if(scr && scr->usable()) {
                             serving_check(hipMalloc(reinterpret_cast<void**>(&screened_fp32),
                                 model.hidden_size*sizeof(float)),"allocate screened head FP32 scratch");
@@ -539,8 +545,9 @@ std::uint32_t HipServingGreedyBackend::execute_greedy(std::uint32_t token, std::
             if (rc != hipSuccess)
                 throw std::runtime_error(std::string("screened head enqueue: ") + hipGetErrorString(rc));
             serving_check(hipStreamSynchronize(impl_->scope.stream), "complete screened head");
-            if (impl_->screened_head->tiered())
-                serving_require(!impl_->screened_reply_host->status, "tiered head found non-finite logits");
+            serving_require(!impl_->screened_reply_host->status,
+                impl_->screened_head->tiered() ? "tiered head found non-finite logits"
+                                               : "screened head found non-finite logits");
             result = impl_->screened_reply_host->token;
             ++impl_->epoch;
         });

@@ -9,6 +9,7 @@
 //   independent of the row count).
 // Home: specific (model layer composition: qwen35 GDN/attention interleave); every kernel is shared (backend core).
 #include "strix/token_sampling.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -30,6 +31,7 @@ namespace strix::pair { struct PairHello; }
 namespace strix::pair::tp { struct LoopTraffic; }
 namespace strix::spec { class DraftRows; }
 namespace strix::core { struct LoopSpec; struct LoopPlan; struct LoopAdapterPack; struct ThinkingRows; }
+namespace strix::vision { struct ImagePromptPlan; }
 
 namespace strix::qwen35 {
 
@@ -153,10 +155,12 @@ struct HipMtpOut {
     const std::uint32_t* top = nullptr;
     const float* hidden_pre = nullptr;   // MTP block output before shared_head_norm
     const float* hidden_post = nullptr;  // after shared_head_norm
+    std::uint32_t logits_rows = 0;
 };
 
 class HipEngine {
 public:
+    static constexpr bool stream_ordered_commit = true;
     using Rows = HipRowsOut;   // shared MtpChain binding (strix/spec/mtp_chain.hpp)
     using MtpOut = HipMtpOut;
     using LogitRows = qwen35::LogitRows;
@@ -234,6 +238,12 @@ public:
     [[nodiscard]] std::size_t state_bytes(std::uint32_t first, std::uint32_t last) const;
     void export_state(std::uint32_t first, std::uint32_t last, void* host) const;
     void import_state(std::uint32_t first, std::uint32_t last, std::uint32_t positions, const void* host);
+    // Row-range variant for context-parallel window ring (strix/pair/window_ring.hpp): for GDN layers the full recurrent
+    // matrix + conv history; for attention layers only K then V rows [row_begin, row_end) (position-major).
+    // export synchronizes; import overwrites [row_begin, row_end) and drops the V^T / shadow copies so they rebuild.
+    [[nodiscard]] std::size_t state_row_bytes(std::uint32_t layer, std::uint32_t row_begin, std::uint32_t row_end) const;
+    void export_state_rows(std::uint32_t layer, std::uint32_t row_begin, std::uint32_t row_end, void* host) const;
+    void import_state_rows(std::uint32_t layer, std::uint32_t row_begin, std::uint32_t row_end, const void* host);
     [[nodiscard]] void* stream_handle() const;          // hipStream_t of every launch (staging copies order on it)
 
     void read_top(const HipRowsOut& o, std::uint32_t rows, std::uint32_t* host) const;  // synchronizes
@@ -255,6 +265,11 @@ public:
     void import_packed_slot(std::uint32_t slot, std::uint32_t rows, std::span<const std::byte> state);
     void reset_slot(std::uint32_t slot);
     void release_slot(std::uint32_t slot);
+    // Opt-in image prompt override for one packed slot (BF16 rows splice + KV-aligned M-RoPE positions for rows below
+    // plan.override_until(1)). Call after reset_slot(slot); cleared on release_slot(slot). Text-only slots are untouched.
+    void bind_slot_image(std::uint32_t slot, const vision::ImagePromptPlan& plan,
+                         const std::array<std::uint8_t, 32>& rotary_axis);
+    void clear_slot_image(std::uint32_t slot);
     void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> tokens,
                        std::uint32_t eager, std::span<std::uint32_t> top);
     void commit_slots(std::span<const std::uint32_t> keep);
@@ -313,6 +328,9 @@ public:
     [[nodiscard]] bool supports_draft_rows() const;
     void set_draft_rows(strix::spec::DraftRows* rows);
     [[nodiscard]] static constexpr std::uint32_t mtp_max_rows() { return 16U; }
+    [[nodiscard]] bool mtp_logits_available() const;
+    void read_mtp_logits(const MtpOut& out, std::uint32_t row, std::vector<float>& logits,
+                         std::vector<std::uint32_t>& ids) const;
     // Row r runs at position pos0 + r with input token next_tokens[r] (the token FOLLOWING the hidden's position) and
     // hidden_dev[r] = the trunk hidden of position pos0 + r. Rows are causal inside the call; earlier positions must have been
     // written by earlier calls (own bf16 KV, positions explicit). want_top=false skips lm_head + argmax.

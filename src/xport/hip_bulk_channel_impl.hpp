@@ -85,6 +85,10 @@ HipBulkChannel<Traits, OptionsType>::HipBulkChannel(dist::Transport& borrowed, O
     if (options_.depth < 2 || options_.depth > 16) throw std::invalid_argument(error_message("depth must be 2..16"));
     if (options_.chunk < (std::size_t{64} << 10) || options_.chunk > (std::size_t{64} << 20) || options_.chunk % 64 != 0)
         throw std::invalid_argument(error_message("chunk must be a multiple of 64 in [64 KiB, 64 MiB]"));
+    // When the underlying transport already verifies every delivered byte (e.g. USB4 integrity links or the in-process
+    // memory pair), skip redundant per-chunk CPU CRC32C passes and worker threads. Both ranks agree on
+    // transport_->verifies_delivery() from pairing, and joined/rendezvous headers check Header::chunk bit 31.
+    if (options_.crc && transport_->verifies_delivery()) options_.crc = false;
     max_chunks_ = (options_.capacity + options_.chunk - 1) / options_.chunk;
     // The joined form writes its record (identity, CRC list) behind the payload of the slot.
     const std::size_t tail = options_.joined ? BulkChannel<Header>::tail_bytes(max_chunks_) : 0;

@@ -1010,12 +1010,18 @@ window stream shared by all slots. The calibration replay runs once.
 | `POST /v1/responses` | OpenAI Responses format, stateless; `stream` with typed events |
 | `GET /v1/models` | the served model (with `capabilities_id`) |
 | `GET /v1/capabilities` | what this server executes: endpoints, sampling policy and modes, stream features, unavailable features |
+| `GET /v1/effective-config` | authenticated `strix.effective_config` JSON combining `strix::envcfg::registered()` (`env`) and `strix::levers::published()` (`levers`) |
 | `POST /tokenize`, `POST /detokenize` | `{"text"}` ↔ `{"tokens"}` with the model tokenizer |
 | `GET /health`, `GET /v1/health` | Qwen [service health record](../../operations/service-health.md), with build/assets, resolved settings and backend evidence; `STRIX_SERVE_HEALTH_RECORD=0` restores the legacy body (including `capabilities_id` when enabled). Failed/draining: 503 |
 | `GET /metrics` | Prometheus text: request counters, token counters, queue depth, busy time |
 | `GET /api/status` | JSON snapshot (`"schema":"strix-serve-status-v1"`): state, queue, totals, recent requests |
+| `GET /dashboard`, `GET /dashboard/bench.js` | built-in status UI and lazy-loaded **Benchmark** tab for [`strix-bench-web`](../../benchmarking/bench-web.md) |
 
-`/health`, `/metrics` and `/api/status` do not require the API key.
+`/health`, `/metrics`, `/api/status`, `/dashboard` and `/dashboard/bench.js` do not require the API key. `GET /v1/effective-config` requires the API key when `--http-api-key-file` is set.
+
+### Remote planner
+
+`call_remote_planner()` (`include/strix/serve/remote_planner.hpp`, `src/serve/remote_planner.cpp`) sends OpenAI-compatible `/v1/chat/completions` POST requests through the in-process HTTP/1.1 client (`src/serve/http_client.cpp`) without spawning a `curl` subprocess. The built-in transport supports `http://` endpoints directly; `https://` endpoints are refused unless the caller supplies a custom `HttpPostFn`.
 
 ### Chat requests
 
@@ -1046,7 +1052,7 @@ window stream shared by all slots. The calibration replay runs once.
 - Generation fields the server does not execute yet are refused with a 400 naming the field, on every route:
   `response_format` other than text / `json_object` / `json_schema` ([constrained output](#constrained-json-output)), `parallel_tool_calls: false`, `required` or named
   `tool_choice` (Anthropic: `any` / `tool`, `disable_parallel_tool_use: true`), `strict` tools, legacy `functions` /
-  `function_call`; on completions also `n` / `best_of` other than 1, a `suffix`; on
+  `function_call`, `ignore_eos`, `min_tokens`, `stop_token_ids`, `guided_json` / `guided_regex` / `guided_choice` / `guided_grammar`; on completions also `n` / `best_of` other than 1, a `suffix`; on
   messages `thinking.type` other than `enabled` / `disabled` and non-null `output_config` members. Neutral values are accepted.
   Enabled `thinking.budget_tokens` is accepted and stated in `strix.note` as not enforced, unless the server runs
   with `--http-anthropic-thinking-budget enforce`, which maps it to `thinking-budget-v1` ([thinking budget](#thinking-budget)).
@@ -1132,6 +1138,11 @@ and 24576 above 80, bounded by the request's remaining room.
 The separate `thinking_loop_guard` capability describes the token-changing
 `think-loop-guard-v2` policy. DeepSeek pair FAST and TURBO apply it during
 thinking, including at temperature zero. EXACT and baseline leave it off.
+Set `STRIX_THINK_LOOP_GUARD_V3=1` before startup to opt into
+`think-loop-guard-v3` on eligible routes (default 0). It matches spans across
+punctuation outside code fences and adds the `paragraph_loop` closure reason.
+After closure it penalizes spans with two prior matching continuations for
+1024 tokens, renewing that window on a hit. Later loops go unchecked after expiry.
 Set `strix.think_loop_guard` to `"off"` to disable the guard for one request.
 Explicit hard budgets remain independent. Penalties and bias precede the
 guard. The terminal `strix.closure_reason` reports `natural`, `budget`,
@@ -2012,6 +2023,19 @@ token 1.6 s against 1.8 s; one to four concurrent requests run the same order (n
 `STRIX_SERVE_ADMIT_FIRST_MIN_LIVE` moves the crossover and `STRIX_SERVE_ADMIT_FIRST_GAP_MS` the wait bound.
 `STRIX_DS41_SERVE_STEP_TRACE=1` prints one line per decode step, device prefill and held step. The rule is
 `serve::AdmitFirst` in `include/strix/serve/prompt_service.hpp`, engine neutral.
+
+**Due-first decode deadline (opt-in).** `STRIX_SERVE_DUE_FIRST_MS=D` (milliseconds, default 0 = off; interleave
+schedule only) holds a persistent decode deadline: the time since the decoding requests last advanced. The clock
+restarts only when a decode step runs or no request decodes, so a terminal prefill unit, a cancellation or an
+admission never erases the obligation of a decoder that is already waiting. Once that gap reaches `D`, the lead
+runs one decode step before it starts another prefill (task begin, direct short prefill or prefill group) and before
+an admit-first hold; the step restarts the clock, so the yielded prompt work runs on the next tick and cannot starve.
+A unit that is already running is not interrupted (`STRIX_DS41_SERVE_SERVICE_MS` bounds it), so the visible gap is
+about `max(D, unit) + one direct prefill` at worst instead of a terminal unit followed by a new prompt's prefill.
+Every prompt keeps its prefill path, pieces and units, so the generated tokens are the same in either order. The
+startup line `sched: due-first on` and the `due_first_ms` policy field report the value; `STRIX_DS41_SERVE_STEP_TRACE=1`
+prints a `steptrace due` line for every yielded tick. No C4/C8 gap receipt exists yet, so the switch stays opt-in.
+The rule is `serve::DecodeDeadline` in `include/strix/serve/prompt_service.hpp`, engine neutral.
 
 **Prefill chunks grouped by the decode cohort.** A server that prefills a new prompt in chunks between decode rounds
 pays a cost per prefill call on top of the cost per token, so many small chunks cost more per token than a few large

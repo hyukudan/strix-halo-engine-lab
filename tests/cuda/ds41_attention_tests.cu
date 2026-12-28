@@ -115,7 +115,7 @@ void caches_case(unsigned ratio, unsigned positions, const std::vector<unsigned>
     dstate.zero();
     DeviceBuffer<std::uint32_t> dvalid(1);
     dvalid.zero();
-    ca::RopeTables rope(positions + 1);
+    ca::RopeFrequencies rope;
     unsigned p0 = 0, k = 0;
     bool ok = true;
     while (p0 < positions) {
@@ -196,7 +196,7 @@ void index_case(unsigned ratio, std::uint64_t last, unsigned R, a::Pool first, S
     const unsigned count_max = static_cast<unsigned>((last + 1) / ratio);
     const auto entries = random_idx_entries(count_max + 1);
     auto dentries = dev(entries);
-    ca::RopeTables rope(static_cast<std::uint32_t>(last + 1));
+    ca::RopeFrequencies rope;
     std::vector<std::uint64_t> pos(R);
     for (unsigned r = 0; r < R; ++r) pos[r] = last + 1 - R + r;
     auto dpos = dev(pos);
@@ -311,7 +311,7 @@ void attention_case(std::uint64_t last, unsigned R, bool compressed, unsigned ra
                               compressed ? std::span<const std::uint32_t>(cnt.data() + r0, n) : std::span<const std::uint32_t>{}, a::kTopK};
         a::attention(args, ring, kv, std::span<float>(o.data() + std::size_t{r0} * 32768, std::size_t{n} * 32768));
     }
-    ca::RopeTables rope(static_cast<std::uint32_t>(last + 1));
+    ca::RopeFrequencies rope;
     auto dring = dev(ring), dkv = dev(kv);
     auto dq = dev(q), dsink = dev(sink);
     auto dpos = dev(pos);
@@ -818,6 +818,10 @@ void prompt_handoff() {
     opt.end_layer = end; opt.hidden = H; opt.q_lora_rank = QA; opt.max_positions = 1024;
     ca::AttentionState wide(plan, ca::decode_attention_options(opt, true, true, 128));
     ca::AttentionState small(plan, ca::decode_attention_options(opt, true, true, 8));
+    auto slot = wide.make_slot();
+    if (slot->candidates() != wide.candidates() || slot->caches(0).ring == wide.caches(0).ring ||
+        slot->device_bytes() >= wide.device_bytes())
+        throw std::runtime_error("shared slot allocation");
     DevRows rows(128, H, QA);
     std::vector<DevLayerWeights> weights;
     for (unsigned l = 0; l < end; ++l) weights.push_back(upload(synthetic_weights(plan[l], H, QA)));
@@ -848,6 +852,9 @@ void prompt_handoff() {
         }
         pos += n;
         const auto lhs = wide.export_state(0, end, pos, n - 1U, nullptr);
+        slot->seed_slot(wide, pos, nullptr);
+        const auto seeded = slot->export_state(0, end, pos, n - 1U, nullptr);
+        if (!same_state(lhs, seeded, true, "shared workspace")) throw std::runtime_error("slot seed mismatch");
         const auto rhs = small.export_state(0, end, pos, (n - 1U) % 6U, nullptr);
         if (!same_state(lhs, rhs, true, "six-row vs wide")) throw std::runtime_error("wide handoff mismatch");
     }
@@ -1095,7 +1102,7 @@ void kernel_bench(unsigned H, unsigned QA, unsigned R, std::uint64_t last) {
     std::vector<std::uint64_t> pos(R);
     for (unsigned r = 0; r < R; ++r) pos[r] = last + 1 - R + r;
     auto dpos = dev(pos);
-    ca::RopeTables rope(count);
+    ca::RopeFrequencies rope;
     auto dring = dev(random_ring(capacity));
     auto dkvc = dev(random_kv(count + 1));
     auto didxc = dev(random_idx_entries(count + 1));

@@ -2,6 +2,7 @@
 
 #include "strix/native_setup_quiescence.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/env_flags.hpp"
 
 #include <algorithm>
 #include <array>
@@ -70,7 +71,7 @@ private:
     }
 
     static Identity observe() {
-        if (const char* override_arch = std::getenv("HSA_OVERRIDE_GFX_VERSION"); override_arch && *override_arch)
+        if (const char* override_arch = strix::envcfg::lookup_unrecorded("HSA_OVERRIDE_GFX_VERSION"); override_arch && *override_arch)
             throw std::runtime_error("HIP native setup rejects architecture override");
         Identity result;
         check(hipGetDevice(&result.device));

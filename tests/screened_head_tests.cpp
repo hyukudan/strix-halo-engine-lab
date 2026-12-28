@@ -373,7 +373,7 @@ void builder_tests() {
     expect(sh::plane_layout(2304U, 8U).row_bytes == 2448U, "layout 2304x8");
     expect(sh::plane_layout(4096U, 8U).row_bytes % 2048U != 0U, "pitch never a 2 KiB multiple");
     for (unsigned width : {32U, 64U, 128U, 256U, 1024U, 2048U, 4096U, 6144U, 8192U})
-        for (unsigned bits : {2U, 4U, 8U}) {
+        for (unsigned bits : {2U, 4U, 6U, 8U}) {
             const auto l = sh::plane_layout(width, bits);
             expect(l.row_bytes % 16U == 0U && l.row_bytes % 2048U != 0U, "layout pitch rule", width, bits);
         }
@@ -383,7 +383,7 @@ void builder_tests() {
     const unsigned rows = 50U, k = 96U;
     std::vector<std::uint16_t> w(std::size_t{rows} * k);
     for (auto& v : w) v = bf16_encode(gauss(rng));
-    for (unsigned bits : {2U, 4U, 8U}) {
+    for (unsigned bits : {2U, 4U, 6U, 8U}) {
         const auto plane = sh::build_plane(w, k, rows, bits);
         expect(plane.usable && plane.rows == rows && plane.data.size() == rows * plane.layout.row_bytes, "plane shape");
         for (unsigned r = 0; r < rows; ++r) {
@@ -510,7 +510,7 @@ void sampled_head_tests() {
     }
     unsigned pruned = 0U;
     const strix::TokenSamplerOptions options{.acceptance = strix::SampledAcceptance::coupled};
-    for (const unsigned bits : {2U, 4U, 8U}) {
+    for (const unsigned bits : {2U, 4U, 6U, 8U}) {
         const auto plane = sh::build_plane(weights, width, rows, bits);
         for (unsigned filter = 0U; filter < 6U; ++filter) {
             const strix::TokenSamplingPolicy policy{
@@ -737,7 +737,7 @@ int main() {
         {"large weights", 600, 256, 1.0e6F, 1.0e6F, 0.0F, false, false, 1.0F},
     };
     for (const auto& sc : scenarios)
-        for (const unsigned bits : {2U, 4U, 8U}) {
+        for (const unsigned bits : {2U, 4U, 6U, 8U}) {
             Stats stats;
             const unsigned trials = sc.width > 1000U ? 3U : 6U;
             for (unsigned t = 0; t < trials; ++t) run(sc, bits, 1000U * t + bits, stats);

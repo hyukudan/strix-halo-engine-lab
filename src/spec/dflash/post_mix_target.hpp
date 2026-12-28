@@ -32,7 +32,7 @@
 // built and a candidate's logit is the full head's logit for that id.
 //
 // Model facts (hidden, streams, layer count, vocabulary, the two tables, the plane capacity, the shortlist policy)
-// come from the binding; nothing of one model is compiled in. HIP only.
+// come from the binding; nothing of one model is compiled in. CUDA and HIP.
 // Home: shared (src/spec/dflash).
 #include "core/gemv_rows.hpp"
 #include "spec/dflash/dflash_resident.hpp"
@@ -114,9 +114,7 @@ public:
     }
     PostMixState(const PostMixState&) = delete;
     PostMixState& operator=(const PostMixState&) = delete;
-    ~PostMixState() {
-        for (const auto& entry : producer_events_) (void)hipEventDestroy(entry.second);
-    }
+    ~PostMixState() = default;
 
     [[nodiscard]] const PostMixFacts& facts() const noexcept { return facts_; }
     [[nodiscard]] const TargetTapContract& contract() const noexcept { return contract_; }
@@ -182,9 +180,9 @@ private:
         // Even a flat plane shares the failure word. A late clear on one stream must not erase a
         // nonfinite input observed on another. Only switching writers needs a device-side edge.
         fence_.order_writer(producer, [&](Stream prior) {
-            const auto event = producer_event(prior);
-            device_ops::check(hipEventRecord(event, prior), "post-mix taps: record the last writer");
-            device_ops::check(hipStreamWaitEvent(producer, event, 0U), "post-mix taps: order writes");
+            const auto& event = producer_event(prior);
+            event.record(prior);
+            device_ops::gpu::StreamEvent::depend(producer, event.get());
         });
         fence_.note(producer);
         // A new sequence: a failure of the previous one does not close this one. The clear precedes the copy on the
@@ -230,9 +228,9 @@ public:
     // launch on the drafter's stream. No host wait and no device-wide drain: other streams keep running.
     void order_producers() {
         fence_.order([&](Stream producer) {
-            hipEvent_t event = producer_event(producer);
-            device_ops::check(hipEventRecord(event, producer), "post-mix taps: record the producer's taps");
-            device_ops::check(hipStreamWaitEvent(stream_, event, 0U), "post-mix taps: order the drafter after them");
+            const auto& event = producer_event(producer);
+            event.record(producer);
+            device_ops::gpu::StreamEvent::depend(stream_, event.get());
         });
     }
 
@@ -254,9 +252,10 @@ public:
     }
 
     // Draft-pass graph binding (PostMixTarget). The drafter pads a captured context tail to its block: every dense
-    // form this target binds keeps a live row's bits at any call height up to the tight-row limit (the BF16 tight
-    // rows of serve::enqueue_resident_hip_dense with packed = false, and a PackedProjector's short-row schedule), so
-    // a padded launch stores the eager launch's bits. 0 (no graph) unless the binding admits the draft graph.
+    // form this target binds keeps a live row's bits at any call height up to the tight-row limit (on HIP, the BF16
+    // tight rows of serve::enqueue_resident_hip_dense with packed = false and a PackedProjector's short-row schedule;
+    // on CUDA, the fixed-order short rows of cuda_core::enqueue_bf16_dense_rows), so a padded launch stores the eager
+    // launch's bits. 0 (no graph) unless the binding admits the draft graph.
     [[nodiscard]] unsigned graph_context_rows() const noexcept {
         if (facts_.tap_ring && contract_.tap_width() > UINT32_MAX / core::gemv_rows::max_rows) return 0U;
         return facts_.draft_graph ? core::gemv_rows::max_rows : 0U;
@@ -414,15 +413,25 @@ public:
 
     [[nodiscard]] serve::DeviceSideStream& side_stream() noexcept { return side_; }
 
+    template<class Copy>
+    struct LiveTap {
+        Copy task;
+        const std::uint64_t* position;
+        std::uint64_t offset, capacity;
+        __device__ void operator()(std::size_t i) const {
+            task.at(i, *position + offset, capacity);
+        }
+    };
+
 private:
     // One reusable event per producer stream (the producers are the target's long-lived streams).
-    [[nodiscard]] hipEvent_t producer_event(Stream producer) {
+    [[nodiscard]] const device_ops::gpu::StreamEvent& producer_event(Stream producer) {
         for (const auto& entry : producer_events_)
-            if (entry.first == producer) return entry.second;
-        hipEvent_t event = nullptr;
-        device_ops::check(hipEventCreateWithFlags(&event, hipEventDisableTiming), "post-mix taps: producer event");
-        producer_events_.emplace_back(producer, event);
-        return event;
+            if (entry.first == producer) return *entry.second;
+        auto event = std::make_unique<device_ops::gpu::StreamEvent>(false);
+        const auto& ref = *event;
+        producer_events_.emplace_back(producer, std::move(event));
+        return ref;
     }
     [[nodiscard]] static std::size_t plane_elements(const PostMixFacts& facts, const TargetTapContract& contract) {
         contract.validate(facts.target_layers);
@@ -435,15 +444,6 @@ private:
             throw std::invalid_argument("post-mix target: tap allocation overflows");
         return std::size_t{facts.tap_slots()} * contract.tap_width();
     }
-    template<class Copy>
-    struct LiveTap {
-        Copy task;
-        const std::uint64_t* position;
-        std::uint64_t offset, capacity;
-        __device__ void operator()(std::size_t i) const {
-            task.at(i, *position + offset, capacity);
-        }
-    };
     // Compact score buffers of a head image's shortlist pass. Growth waits for the stream: a queued launch may
     // still read the old buffers.
     void reserve_shortlist_scores(unsigned rows, const row_ops::ShortlistIds& ids) {
@@ -460,7 +460,7 @@ private:
     device_ops::gpu::Buffer<unsigned> failure_;
     resident_block_detail::PinnedRows<unsigned> failure_host_;  // the failure word's readback
     PostMixProducerFence<Stream> fence_;
-    std::vector<std::pair<Stream, hipEvent_t>> producer_events_;
+    std::vector<std::pair<Stream, std::unique_ptr<device_ops::gpu::StreamEvent>>> producer_events_;
     std::unique_ptr<device_ops::gpu::Buffer<std::uint32_t>> tail_ids_;       // shortlist: tail slot -> id
     std::unique_ptr<device_ops::gpu::Buffer<shortlist::TailUpdate>> tail_updates_;
     std::unique_ptr<device_ops::gpu::Buffer<float>> static_scores_, tail_scores_;  // a head image's compact scores
@@ -484,6 +484,7 @@ public:
     [[nodiscard]] unsigned max_rows() const { return state_->facts().dense_rows; }
     void dense(const float* input, unsigned width, unsigned rows, std::span<const core::Bf16RowProjection> projections,
                device_ops::gpu::Stream stream) {
+#if defined(__HIPCC__)
         const serve::ResidentDensePolicy policy{};
         for (unsigned first = 0U; first < rows;) {  // tight-row slices; each writes the same row image
             const auto take = std::min(rows - first, max_rows());
@@ -495,6 +496,38 @@ public:
                               "post-mix target dense rows");
             first += take;
         }
+#else
+        for (unsigned first = 0U; first < rows;) {  // tight-row slices; each writes the same row image
+            const auto take = std::min(rows - first, max_rows());
+            const float* const in = input + std::size_t{first} * width;
+            slice_.assign(projections.begin(), projections.end());
+            for (std::size_t i = 0U; i < slice_.size(); ++i)
+                slice_[i].output = projections[i].output + std::size_t{first} * projections[i].outputs;
+            device_ops::check(core::for_each_bf16_projection_group<cuda_core::kMaxBf16RowProjections>(
+                slice_, cudaSuccess, [&](std::span<const core::Bf16RowProjection> group) -> cudaError_t {
+                    const cuda_core::Bf16DenseRowGroup dense_group{in, width, group};
+                    if (cuda_core::detail::valid_bf16_dense_row_group(dense_group, take, true)) {
+                        return cuda_core::enqueue_bf16_dense_rows(in, width, take, group, stream,
+                                                                  cuda_core::DenseArith::mma3, nullptr);
+                    }
+                    for (const auto& p : group) {
+                        const cuda_core::DenseWeight weight{p.weights, cuda_core::WeightFormat::bf16, p.outputs, width};
+                        if (const auto status = cuda_core::dense_rows(weight, in, p.output, take, nullptr, stream,
+                                                                      cuda_core::DenseArith::fp32);
+                            status != cudaSuccess)
+                            return status;
+                        if (p.round_bf16) {
+                            if (const auto status = core::pointwise::elements(
+                                    std::size_t{take} * p.outputs, core::row_transforms::Bf16Round{p.output}, stream);
+                                status != cudaSuccess)
+                                return status;
+                        }
+                    }
+                    return cudaSuccess;
+                }), "post-mix target dense rows");
+            first += take;
+        }
+#endif
     }
     [[nodiscard]] serve::DeviceSideStream& side_stream() const noexcept { return state_->side_stream(); }
     [[nodiscard]] row_ops::TableRows embed_rows() const { return state_->embed(); }
@@ -534,11 +567,13 @@ public:
     [[nodiscard]] std::uint64_t graph_identity() const noexcept { return state_->graph_identity(); }
 
 private:
+#if defined(__HIPCC__)
     [[nodiscard]] static unsigned max_outputs(std::span<const core::Bf16RowProjection> projections) {
         unsigned outputs = 1U;
         for (const auto& projection : projections) outputs = std::max(outputs, projection.outputs);
         return outputs;
     }
+#endif
 
     std::shared_ptr<PostMixState> state_;
     std::vector<core::Bf16RowProjection> slice_;

@@ -15,6 +15,7 @@
 #include "rows_f32_input_major.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace strix::cuda_core {
@@ -82,6 +83,59 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32)
 #define STRIX_DENSE_STORE(value) (value)
 #include "rows_body.inc"
 #undef STRIX_DENSE_STORE
+}
+
+// Small-output BF16 row-split kernel with tunable WarpsPerBlock (1, 2, 4, or 8) so routers (e.g. 512 experts on
+// 188-SM Blackwell at R=1..8) saturate all SMs instead of collapsing to 16-64 CTAs. Uses the exact same rows_body.inc
+// one-row dot_bf16<1, 1> chain, so output bits are 0 ULP identical to dense_rows(..., DenseArith::fp32).
+template <int Warps>
+__global__ void __launch_bounds__(Warps * 32)
+    dense_bf16_row_split_kernel(MultiArgs ma, const float* x, std::uint32_t in, std::uint32_t rows) {
+    constexpr auto F = WeightFormat::bf16;
+    constexpr int R = 1, ORO = 1;
+    constexpr bool FUSED = false, RowGrid = true;
+    constexpr int kWarpsPerBlock = Warps;
+    constexpr const void* w1 = nullptr;
+    constexpr const float* resid = nullptr;
+#define STRIX_DENSE_STORE(value) (value)
+#include "rows_body.inc"
+#undef STRIX_DENSE_STORE
+}
+
+std::uint32_t device_sm_count() {
+    constexpr int kDevices = 16;
+    static std::atomic<std::uint32_t> cache[kDevices];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kDevices) {
+        (void)cudaGetLastError();
+        return 0U;
+    }
+    std::uint32_t v = cache[dev].load(std::memory_order_relaxed);
+    if (v != 0U) return v;
+    int sms = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) {
+        (void)cudaGetLastError();
+        return 0U;
+    }
+    v = static_cast<std::uint32_t>(sms);
+    cache[dev].store(v, std::memory_order_relaxed);
+    return v;
+}
+
+cudaError_t launch_bf16_row_split(MultiArgs ma, const float* x, std::uint32_t in, std::uint32_t rows,
+                                  std::uint32_t sms, cudaStream_t s) {
+    ma.stream_weights = serve::resident_tail_overlap_enabled();
+    const std::uint32_t total = ma.row_end[kMaxMulti - 1];
+    auto go = [&]<int Warps>() {
+        const dim3 grid((total + static_cast<std::uint32_t>(Warps) - 1U) / static_cast<std::uint32_t>(Warps), rows);
+        const dim3 block(static_cast<std::uint32_t>(Warps) * 32U);
+        return launch_pdl(dense_bf16_row_split_kernel<Warps>, grid, block, s, ma, x, in, rows);
+    };
+    const std::uint32_t target = sms > 0U ? sms : 1U;
+    if (((total + 7U) / 8U) * rows >= target) return go.template operator()<8>();
+    if (((total + 3U) / 4U) * rows >= target) return go.template operator()<4>();
+    if (((total + 1U) / 2U) * rows >= target) return go.template operator()<2>();
+    return go.template operator()<1>();
 }
 
 // A tile of Tile descriptor rows (CTA stripe blockIdx.y) shares one warp per output and one read of its weight row;
@@ -299,6 +353,12 @@ cudaError_t dispatch(MultiArgs ma, const DenseWeight& a, const void* w1, const f
         for (int j = 0; j < ma.n; ++j) {
             if (ma.out[j] % oro != 0) oro = 1;
         }
+        // Guard against ORO > 1 collapsing a small-output grid (e.g. 512-row router -> 16 CTAs) below GPU SM count.
+        if (oro > 1) {
+            const std::uint32_t sms = device_sm_count();
+            const std::uint32_t oro_ctas = (ma.row_end[kMaxMulti - 1] / oro + kWarpsPerBlock - 1U) / kWarpsPerBlock;
+            if (sms > 0U && oro_ctas < sms) oro = 1;
+        }
         if (oro > 1) {
             for (int j = 0; j < kMaxMulti; ++j) ma.row_end[j] /= oro;
         }
@@ -370,6 +430,8 @@ cudaError_t dense_bf16_fp32_r1_epilogue(const std::uint16_t* weights, const floa
     case Bf16Fp32Store::softcap:
         if (!(cap > 0.0F) || !std::isfinite(cap)) return cudaErrorInvalidValue;
         return launch_pdl(dense_bf16_fp32_store<Bf16Fp32Store::softcap>, grid, block, stream, args, input, in, cap);
+    case Bf16Fp32Store::identity:
+        return launch_pdl(dense_bf16_fp32_store<Bf16Fp32Store::identity>, grid, block, stream, args, input, in, 0.0F);
     }
     return cudaErrorInvalidValue;
 }
@@ -461,6 +523,10 @@ cudaError_t dense_bf16_fp32_r1_mapped_epilogue(const std::uint16_t* weights, con
         return resident_tail::launch_step(dense_bf16_fp32_r1_mapped<Bf16Fp32Store::softcap>,
             grid, block, 0, stream, weights, input, output, ids, count,
             capacity, rows, in, cap, lanes);
+    case Bf16Fp32Store::identity:
+        return resident_tail::launch_step(dense_bf16_fp32_r1_mapped<Bf16Fp32Store::identity>,
+            grid, block, 0, stream, weights, input, output, ids, count,
+            capacity, rows, in, 0.0F, lanes);
     }
     return cudaErrorInvalidValue;
 }
@@ -624,20 +690,28 @@ cudaError_t argmax2_rows(const float* logits, std::uint32_t vocab, std::uint32_t
 cudaError_t dense_fp32_rows_grid(const DenseWeight& w, const float* x, float* y, std::uint32_t rows,
                                 cudaStream_t stream) {
     if (w.format != WeightFormat::bf16 && w.format != WeightFormat::f32) return cudaErrorInvalidValue;
-    // Few BF16 outputs (the 128-expert router): one row per CTA row, the grid form of this entry. The short-row
-    // bucket puts an 8-row router on 4 CTAs (32 warp groups of ORO 4), so 4 SMs stream the whole matrix; the split
-    // gives 16 x rows CTAs. dot_bf16 keeps each (output, row) on its one-row chain: the stored bits do not change.
-    // STRIX_CUDA_ROUTER_ROWS_SPLIT=0 keeps the bucket (serve::router_rows_split_enabled, the leave-one-out switch).
-    if (w.format == WeightFormat::bf16 && rows <= kMaxShortRows && serve::router_rows_split_enabled() &&
-        device::decode_geometry::dense_fma_rows_split(w.out, rows)) {
-        if (!valid(w, rows) || !x || !y) return cudaErrorInvalidValue;
-        MultiArgs ma{};
-        ma.n = 1;
-        ma.w[0] = w.data;
-        ma.y[0] = y;
-        ma.out[0] = w.out;
-        for (auto& end : ma.row_end) end = w.out;
-        return launch<WeightFormat::bf16, 1, false, 1, true>(ma, nullptr, x, nullptr, w.in, rows, stream);
+    // Few BF16 outputs (128- or 512-expert routers, rows > 1): split rows across grid.y and tune warps/CTA so
+    // small-output routers saturate high-SM GPUs (e.g. 512-row router on 188-SM Blackwell gets 192-512 CTAs across
+    // R=2..8 instead of 16 CTAs with ORO=4). R=1 stays on the 8-warp/CTA path (faster than splitting to 2 warps/CTA).
+    // dot_bf16 keeps each (output, row) on its exact one-row chain (0 ULP).
+    // STRIX_CUDA_ROUTER_ROWS_SPLIT=0 keeps the short-row bucket (serve::router_rows_split_enabled, leave-one-out).
+    if (w.format == WeightFormat::bf16 && rows > 1U && rows <= kMaxShortRows && serve::router_rows_split_enabled()) {
+        const std::uint32_t sms = device_sm_count();
+        const std::uint32_t base_ctas = (w.out + kWarpsPerBlock - 1U) / kWarpsPerBlock;
+        const bool l2_small_router =
+            sms > 0U && base_ctas < sms &&
+            static_cast<std::size_t>(w.out) * static_cast<std::size_t>(w.in) * sizeof(std::uint16_t) <=
+                16ULL * 1024ULL * 1024ULL;
+        if (device::decode_geometry::dense_fma_rows_split(w.out, rows) || l2_small_router) {
+            if (!valid(w, rows) || !x || !y) return cudaErrorInvalidValue;
+            MultiArgs ma{};
+            ma.n = 1;
+            ma.w[0] = w.data;
+            ma.y[0] = y;
+            ma.out[0] = w.out;
+            for (auto& end : ma.row_end) end = w.out;
+            return launch_bf16_row_split(ma, x, w.in, rows, sms, stream);
+        }
     }
     if (rows <= kMaxShortRows) return dense_rows(w, x, y, rows, nullptr, stream, DenseArith::fp32);
     if (rows > kFp32GridMaxRows || !valid(w, 1) || w.in == 0 || !x || !y) return cudaErrorInvalidValue;

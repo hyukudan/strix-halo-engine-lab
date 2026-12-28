@@ -11,9 +11,9 @@
 // tree (every block of the row computes the same rr), stages the normalized row and fn row o through shared
 // memory W columns of every block at a time, and thread j < Blocks continues the ascending fmaf chain of block j
 // from +0 (= block_dot); the tree of the Blocks partials (= tree<Blocks>) is z[r][o]. The last block of row r
-// to arrive runs the R6 finish on lane 0, writes the mix row, resets the row's arrival counter and collapses.
-// Every step below is a __host__ __device__ function: the host test (tests/hc_projection_schedule_tests.cpp)
-// replays the same steps thread by thread between the barriers and compares with the scalar oracle.
+// to arrive runs the R6 finish on warp 0, writes the mix row, resets the row's arrival counter and collapses.
+// tests/hc_projection_schedule_tests.cpp replays the projection between barriers
+// and uses the scalar R6 finish as the host counterpart of the CUDA warp finish.
 
 #include "core/hc_core.hpp"
 
@@ -21,6 +21,7 @@
 #include <cstdint>
 
 #if defined(__CUDACC__)
+#include "hc_sinkhorn.cuh"
 #define STRIX_HCP_HD __host__ __device__
 #else
 #define STRIX_HCP_HD
@@ -141,13 +142,13 @@ __global__ __launch_bounds__(P::lanes) void packed_projection_kernel(ProjectionA
     }
     __syncthreads();
     if (sh.last == 0U) return;
-    if (l == 0) {
+    static_assert(P::lanes >= 32U);
+    if (l < 32U) {
         __threadfence();
-        float z[K::mixes];
-        for (unsigned k = 0; k < K::mixes; ++k) z[k] = __ldcg(a.z + static_cast<std::size_t>(r) * K::mixes + k);
-        K::finish(sh.m, z, a.scale, a.base, a.eps);
-        for (unsigned k = 0; k < K::mixes; ++k) a.mix[static_cast<std::size_t>(r) * K::mixes + k] = sh.m[k];
-        a.arrivals[r] = 0U;
+        const auto offset = static_cast<std::size_t>(r) * K::mixes;
+        const float z = l < K::mixes ? __ldcg(a.z + offset + l) : 0.0F;
+        core::hc::finish_projected4<Form>(z, a.base, a.scale, a.eps, sh.m, a.mix + offset);
+        if (l == 0) a.arrivals[r] = 0U;
     }
     __syncthreads();
     for (unsigned d = l; d < K::hidden; d += P::lanes)

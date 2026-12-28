@@ -32,6 +32,48 @@ template <class Codec> struct SiluRound {
     }
 };
 
+// Optional per-channel bias added to the tap sum before SiLU and history-codec rounding (e.g. Mamba-2 conv1d).
+// When bias is null/omitted, delegates directly to SiluRound<Codec> with zero extra addition.
+template <class Codec> struct SiluBiasRound {
+    STRIX_CONV_RING_FHD static float apply(float sum) {
+        return SiluRound<Codec>::apply(sum);
+    }
+    STRIX_CONV_RING_FHD static float apply(float sum, float bias) {
+        return SiluRound<Codec>::apply(sum + bias);
+    }
+    STRIX_CONV_RING_FHD static float apply(float sum, const float* bias, std::uint32_t channel) {
+        return bias != nullptr ? SiluRound<Codec>::apply(sum + bias[channel]) : SiluRound<Codec>::apply(sum);
+    }
+};
+
+// Row stride in elements: 0 defaults to `channels` (dense rows); nonzero stride indexes interleaved rows in place
+// (e.g. 6144 conv channels inside a 10304-wide Mamba-2 in_proj row without a copy kernel).
+STRIX_CONV_RING_FHD constexpr std::uint64_t effective_row_stride(std::uint32_t channels, unsigned row_stride = 0U) {
+    return row_stride != 0U ? static_cast<std::uint64_t>(row_stride) : static_cast<std::uint64_t>(channels);
+}
+
+namespace detail {
+template <class Epilogue>
+STRIX_CONV_RING_FHD float apply_epilogue(float sum, const float* bias, std::uint32_t channel) {
+    if constexpr (requires { Epilogue::apply(sum, bias, channel); }) {
+        return Epilogue::apply(sum, bias, channel);
+    } else if constexpr (requires { Epilogue::apply(sum, 0.0F); }) {
+        return bias != nullptr ? Epilogue::apply(sum, bias[channel]) : Epilogue::apply(sum);
+    } else {
+        return Epilogue::apply(bias != nullptr ? (sum + bias[channel]) : sum);
+    }
+}
+
+template <class Epilogue>
+STRIX_CONV_RING_FHD float apply_epilogue_scalar(float sum, float bias) {
+    if constexpr (requires { Epilogue::apply(sum, bias); }) {
+        return Epilogue::apply(sum, bias);
+    } else {
+        return Epilogue::apply(sum + bias);
+    }
+}
+}  // namespace detail
+
 // Shift one channel's history by one row and append the coded input. The input is read after the shift (the order of
 // the former text: a value read before the shift schedules the loads differently).
 template <class Codec>
@@ -82,7 +124,8 @@ __device__ __forceinline__ float ring_tap_sum(const typename Codec::Slot (&windo
 template <class Codec, class Load, class Epilogue = SiluRound<Codec>>
 __device__ __forceinline__ void ring_update(
     float* qkv, typename Codec::Slot* conv_state, const void* conv_weights,
-    typename Load::Kind weight_kind_value, std::uint32_t kernel_size, std::uint32_t channel) {
+    typename Load::Kind weight_kind_value, std::uint32_t kernel_size, std::uint32_t channel,
+    const float* bias = nullptr) {
     auto* state =
         conv_state +
         static_cast<std::uint64_t>(
@@ -97,9 +140,9 @@ __device__ __forceinline__ void ring_update(
             return Load::load(conv_weights, weight_kind_value,
                               static_cast<std::uint64_t>(channel) * kernel_size + tap);
         });
-    qkv[channel] =
-        Epilogue::apply(
-            sum);
+    qkv[channel] = bias != nullptr
+        ? detail::apply_epilogue<Epilogue>(sum, bias, channel)
+        : Epilogue::apply(sum);
 }
 
 // One row, one thread per channel; a non-null nonzero `reject` (graph status) skips the launch's work.
@@ -195,6 +238,107 @@ __global__ void ring_update_rows_registers_kernel(float* qkv, typename Codec::Sl
 #pragma unroll
             for (unsigned i = 0; i < Taps; ++i) sum += Codec::decode(ring[i]) * weight[i];
             qkv[static_cast<std::uint64_t>(r0 + j) * channels + channel] = Epilogue::apply(sum);
+        }
+    }
+#pragma unroll
+    for (unsigned i = 0; i < Taps; ++i) state[i] = ring[i];
+}
+
+// Companion kernels with optional per-channel bias and optional row_stride (0 defaults to channels), leaving the
+// incumbent kernel signatures and function-pointer types above 100% unchanged.
+template <class Codec, class Load, class Epilogue = SiluBiasRound<Codec>>
+__global__ void ring_update_biased_kernel(
+    float* qkv,
+    typename Codec::Slot* conv_state,
+    const void* conv_weights,
+    typename Load::Kind weight_kind_value,
+    std::uint32_t channels,
+    std::uint32_t kernel_size,
+    std::uint32_t* reject,
+    const float* bias = nullptr) {
+    if (reject != nullptr && *reject != 0) return;
+    const auto channel =
+        static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (channel >= channels) return;
+    ring_update<Codec, Load, Epilogue>(qkv, conv_state, conv_weights, weight_kind_value, kernel_size, channel, bias);
+}
+
+template <class Codec, class Load, bool Stage = false, class Epilogue = SiluBiasRound<Codec>>
+__global__ void ring_update_rows_strided_kernel(
+    float* qkv, typename Codec::Slot* conv_state, const void* conv_weights,
+    typename Load::Kind kind, std::uint32_t channels, std::uint32_t kernel_size,
+    std::uint32_t rows, const typename Codec::Slot* base, typename Codec::Slot* tape,
+    const float* bias = nullptr, unsigned row_stride = 0U) {
+    const auto channel = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (channel >= channels) return;
+    const auto stride = effective_row_stride(channels, row_stride);
+    const auto offset = static_cast<std::uint64_t>(channel) * kernel_size;
+    if constexpr (Stage) {
+        for (std::uint32_t tap = 0; tap < kernel_size; ++tap)
+            conv_state[offset + tap] = base[offset + tap];
+    }
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        const auto row = static_cast<std::uint64_t>(r) * stride;
+        ring_update<Codec, Load, Epilogue>(qkv + row, conv_state, conv_weights, kind, kernel_size, channel, bias);
+        if constexpr (Stage) {
+            if (tape) tape[static_cast<std::uint64_t>(r) * channels + channel] = conv_state[offset + kernel_size - 1U];
+        }
+    }
+}
+
+template <class Codec, class Load, class Groups, class Epilogue = SiluBiasRound<Codec>>
+__global__ void ring_update_slots_strided_kernel(
+    float* qkv, Groups groups, const void* conv_weights, typename Load::Kind kind,
+    std::uint32_t channels, std::uint32_t kernel_size,
+    const float* bias = nullptr, unsigned row_stride = 0U) {
+    const auto channel = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (channel >= channels) return;
+    const auto stride = effective_row_stride(channels, row_stride);
+    const auto& g = groups.group[blockIdx.y];
+    for (std::uint32_t r = 0; r < g.rows; ++r)
+        ring_update<Codec, Load, Epilogue>(qkv + static_cast<std::uint64_t>(g.row0 + r) * stride, g.conv_state,
+                                           conv_weights, kind, kernel_size, channel, bias);
+}
+
+template <class Codec, class Load, unsigned Taps, unsigned Ahead = 8U, bool Stage = false,
+          class Epilogue = SiluBiasRound<Codec>>
+__global__ void ring_update_rows_registers_strided_kernel(
+    float* qkv, typename Codec::Slot* conv_state, const void* conv_weights,
+    typename Load::Kind kind, std::uint32_t channels, std::uint32_t rows,
+    const typename Codec::Slot* base, typename Codec::Slot* tape,
+    const float* bias = nullptr, unsigned row_stride = 0U) {
+    const auto channel = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (channel >= channels) return;
+    const auto stride = effective_row_stride(channels, row_stride);
+    const float ch_bias = bias != nullptr ? bias[channel] : 0.0F;
+    typename Codec::Slot* state = conv_state + static_cast<std::uint64_t>(channel) * Taps;
+    typename Codec::Slot ring[Taps];
+    float weight[Taps];
+#pragma unroll
+    for (unsigned i = 0; i < Taps; ++i) {
+        if constexpr (Stage) ring[i] = base[static_cast<std::uint64_t>(channel) * Taps + i];
+        else ring[i] = state[i];
+        weight[i] = Load::load(conv_weights, kind, static_cast<std::uint64_t>(channel) * Taps + i);
+    }
+    for (std::uint32_t r0 = 0; r0 < rows; r0 += Ahead) {
+        float in[Ahead];
+#pragma unroll
+        for (unsigned j = 0; j < Ahead; ++j)
+            if (r0 + j < rows) in[j] = qkv[static_cast<std::uint64_t>(r0 + j) * stride + channel];
+#pragma unroll
+        for (unsigned j = 0; j < Ahead; ++j) {
+            if (r0 + j >= rows) break;
+#pragma unroll
+            for (unsigned i = 0; i + 1U < Taps; ++i) ring[i] = ring[i + 1U];
+            ring[Taps - 1U] = Codec::encode(in[j]);
+            if constexpr (Stage) {
+                if (tape) tape[static_cast<std::uint64_t>(r0 + j) * channels + channel] = ring[Taps - 1U];
+            }
+            float sum = 0.0F;
+#pragma unroll
+            for (unsigned i = 0; i < Taps; ++i) sum += Codec::decode(ring[i]) * weight[i];
+            qkv[static_cast<std::uint64_t>(r0 + j) * stride + channel] =
+                bias != nullptr ? detail::apply_epilogue_scalar<Epilogue>(sum, ch_bias) : Epilogue::apply(sum);
         }
     }
 #pragma unroll

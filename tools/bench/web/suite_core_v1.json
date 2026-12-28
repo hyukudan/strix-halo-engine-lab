@@ -1,0 +1,129 @@
+{
+  "id": "core",
+  "version": 1,
+  "name": "core-v1",
+  "description": "Neutral serving benchmark suite v1 for strix-bench-web.",
+  "workloads": [
+    {
+      "id": "code",
+      "label": "Code Generation",
+      "kind": "single",
+      "enable_thinking": false,
+      "max_tokens": 512,
+      "min_completion_ratio": 0.5,
+      "allow_cached": false,
+      "concurrency_capable": true,
+      "prompt": "Write a complete, well-structured Python 3 module using only the standard library that implements a thread-safe LRU cache with optional per-entry TTL expiration, hit/miss statistics, snapshot export, and thorough docstrings. Include a small self-test function at the bottom covering eviction order, expiration, and concurrent updates. Provide the full implementation without placeholders or omissions."
+    },
+    {
+      "id": "edit",
+      "label": "Targeted Code Edit",
+      "kind": "single",
+      "enable_thinking": false,
+      "max_tokens": 512,
+      "min_completion_ratio": 0.5,
+      "allow_cached": false,
+      "concurrency_capable": false,
+      "prompt": "Refactor the following Python configuration loader so that it validates required keys, supports nested dot-path lookups, rejects malformed types with clear ValueError messages, preserves original key order when serializing back to JSON, and avoids mutating caller-supplied defaults. Show the complete revised code and then briefly explain each change.\n\n```python\nimport json\n\ndef load_cfg(path, defaults):\n    with open(path) as f:\n        data = json.load(f)\n    for k, v in data.items():\n        defaults[k] = v\n    return defaults\n\ndef get_val(cfg, key):\n    return cfg.get(key)\n\ndef save_cfg(path, cfg):\n    with open(path, 'w') as f:\n        json.dump(cfg, f)\n```"
+    },
+    {
+      "id": "prose",
+      "label": "Long-Form Prose",
+      "kind": "single",
+      "enable_thinking": false,
+      "max_tokens": 512,
+      "min_completion_ratio": 0.5,
+      "allow_cached": false,
+      "concurrency_capable": true,
+      "prompt": "Write a detailed, well-organized technical essay explaining how modern municipal water distribution networks balance storage reservoirs, pumping schedules, pressure zones, leak detection, and seasonal demand shifts. Develop each topic in clear continuous prose with concrete operational examples and no bullet-point shortcuts."
+    },
+    {
+      "id": "summary",
+      "label": "Structured Summary",
+      "kind": "single",
+      "enable_thinking": false,
+      "max_tokens": 512,
+      "min_completion_ratio": 0.5,
+      "allow_cached": false,
+      "concurrency_capable": false,
+      "prompt": "Produce a thorough, structured summary of the following engineering postmortem, covering: (1) incident timeline, (2) root causes, (3) contributing factors, (4) immediate mitigations, and (5) long-term preventive actions.\n\nPostmortem notes: On Tuesday at 04:12 UTC, automated telemetry flagged a 38% increase in p99 latency across the regional storage gateway cluster. Within nine minutes, write requests to partition group 4 began returning 503 responses because the metadata lease coordinator failed to renew leadership locks after a rolling kernel upgrade introduced a 400 ms pause during NIC queue reinitialization. Secondary replicas continued serving stale read snapshots until their 30-second validity window expired at 04:24 UTC. Operators initially suspected a traffic spike because retry storms doubled inbound RPC volume; however, packet captures at 04:31 UTC isolated the stall to the lease heartbeat socket on node meta-02. Draining meta-02 and pinning the coordinator to meta-01 restored write availability by 04:43 UTC. Full backlog compaction finished at 05:18 UTC with zero committed data loss. Follow-up audits showed that client retry backoff lacked jitter, health probes checked TCP connectability rather than lease freshness, and rolling upgrades did not pause when lease jitter exceeded 50 ms."
+    },
+    {
+      "id": "translation",
+      "label": "Technical Translation",
+      "kind": "single",
+      "enable_thinking": false,
+      "max_tokens": 512,
+      "min_completion_ratio": 0.5,
+      "allow_cached": false,
+      "concurrency_capable": false,
+      "prompt": "Translate the following English technical document into natural, accurate Spanish, preserving all technical precision, paragraph structure, and terminology. After the translation, include a brief glossary explaining the Spanish equivalents chosen for key systems terms.\n\nPassage:\nDeterministic scheduling in a multi-tenant inference service requires strict separation between admission control, batch assembly, and device execution. When incoming requests arrive in uneven bursts, an uncontrolled queue can starve short interactive prompts behind long document prefills. By partitioning work into bounded token budgets and tracking per-slot memory residency, the scheduler maintains predictable tail latency without sacrificing steady-state throughput. Furthermore, recording lightweight per-cycle receipts—such as active lane count, padding overhead, and elapsed device time—enables operators to distinguish genuine compute saturation from host-side synchronization bottlenecks during post-deployment analysis."
+    },
+    {
+      "id": "reasoning",
+      "label": "Multi-Step Reasoning",
+      "kind": "single",
+      "enable_thinking": true,
+      "max_tokens": 1024,
+      "min_completion_ratio": 0.5,
+      "allow_cached": false,
+      "concurrency_capable": false,
+      "prompt": "A regional rail line has four stations A, B, C, and D in sequence. Express trains run from A to D stopping only at A and D, taking 18 minutes each way with a 6-minute turnaround at each terminus. Local trains stop at all four stations, taking 10 minutes between consecutive stations with 2-minute dwells at B and C and an 8-minute turnaround at A and D. Both services start simultaneously from A at 06:00. Determine: (1) the exact cycle period of each train type, (2) the first time after 06:00 when an express train and a local train depart station A together again, (3) every station and timestamp where an express train overtakes or meets a local train during the first two hours, and (4) the minimum number of trainsets required to run a 15-minute express headway and a 20-minute local headway. Show every step clearly."
+    },
+    {
+      "id": "json",
+      "label": "Structured JSON",
+      "kind": "single",
+      "enable_thinking": false,
+      "max_tokens": 512,
+      "min_completion_ratio": 0.5,
+      "allow_cached": false,
+      "concurrency_capable": false,
+      "prompt": "Return ONLY a valid JSON object (no markdown fences, no commentary) describing a fictional 4-node laboratory compute cluster inventory. Include top-level keys 'cluster_name', 'location', 'network_fabric', 'nodes' (an array of 4 node objects, each with 'hostname', 'role', 'cpu', 'memory_gib', 'accelerators', 'storage_tb', and 'maintenance_window'), and 'policies' (covering 'power_cap_watts', 'backup_schedule', and 'alert_thresholds'). Populate every field with realistic, detailed values."
+    },
+    {
+      "id": "multi_turn",
+      "label": "Multi-Turn Cache Reuse",
+      "kind": "multi_turn",
+      "enable_thinking": false,
+      "max_tokens": 256,
+      "min_completion_ratio": 0.5,
+      "allow_cached": true,
+      "concurrency_capable": false,
+      "turns": [
+        {
+          "user": "We are designing a lightweight binary log format for an embedded sensor hub that stores temperature, pressure, and voltage readings on flash memory. Propose a compact fixed-size record layout with header versioning and checksum protection.",
+          "assistant": "A practical fixed-size record layout is 32 bytes aligned to flash write boundaries: 2 bytes magic (0x5348), 1 byte format version, 1 byte flags, 8 bytes monotonic timestamp in microseconds, 4 bytes sensor ID, 4 bytes temperature in millidegrees Celsius (int32), 4 bytes pressure in Pascals (uint32), 4 bytes voltage in millivolts (uint32), and 4 bytes CRC-32C covering bytes 0..27."
+        },
+        {
+          "user": "Now design the ring-buffer wear-leveling strategy across 64 erase blocks of 4 KiB each, explaining how the firmware locates the newest valid record after an unexpected power loss.",
+          "assistant": "Each 4 KiB erase block holds 128 records. Reserve a monotonic block sequence counter in the first record of each block or derive order from the 64-bit timestamps. On boot, scan the first record of all 64 blocks to find the highest valid sequence block, then binary-search within that block for the last record whose magic and CRC-32C verify before erased 0xFF bytes. Before wrapping into the next block, erase it completely so partially written records never masquerade as valid history."
+        },
+        {
+          "user": "How should the host-side reader handle clock resets when the sensor hub reboots without an RTC battery, while still keeping records ordered within a single boot session?",
+          "assistant": "Include a 16-bit boot counter in the flags/reserved field or persist a boot-epoch marker record at the start of every power-up. The host reader groups records by monotonically increasing boot epoch and sorts by microsecond timestamp within each epoch, marking any epoch lacking wall-clock sync as relative-time only."
+        },
+        {
+          "user": "Write a complete Python function that parses a bytes buffer of these 32-byte records, validates magic and CRC-32C (or zlib.crc32), skips erased 0xFF slots, and returns both valid decoded records and a corruption summary.",
+          "assistant": null
+        }
+      ]
+    },
+    {
+      "id": "long_context",
+      "label": "Long Context Sweep",
+      "kind": "long_context",
+      "enable_thinking": false,
+      "max_tokens": 256,
+      "min_completion_ratio": 0.5,
+      "allow_cached": false,
+      "concurrency_capable": false,
+      "tiers": [
+        {"id": "2k", "target_tokens": 2048, "filler_chars": 7600},
+        {"id": "8k", "target_tokens": 8192, "filler_chars": 30400},
+        {"id": "32k", "target_tokens": 32768, "filler_chars": 121600}
+      ],
+      "task_prompt": "Ignoring the background sensor log above, write a detailed operational checklist for verifying a newly deployed inference server before accepting production traffic. Organize the checklist into startup verification, latency baseline checks, memory headroom validation, and failure-mode drills."
+    }
+  ]
+}

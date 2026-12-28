@@ -1920,7 +1920,11 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     expect(qwen_prefill_external_memory(small_owners,model).host<with_tails.host,
         "smaller T reduces actual owner storage");
     SerialSessionStateLayoutRequest layout_request; layout_request.context_tokens=owners.context_tokens;
-    const auto layout=build_serial_session_state_layout(model,layout_request);
+    layout_request.recurrent_storage=owners.gdn_recurrent_storage;
+    auto staging_model=model;
+    staging_model.recurrent_state=startup.recurrent_state;
+    staging_model.recurrent_state_cadence=startup.recurrent_state_cadence;
+    const auto layout=build_serial_session_state_layout(staging_model,layout_request);
     auto cert=owners; cert.prefix_batch_cert=2; cert.prefix_cache=true; cert.prefix_cache_host_bytes=gib_bytes;
     cert.prefix_cache_staging_bytes=0;
     std::uint64_t registry_row=0,registry_fixed=0;
@@ -1977,11 +1981,14 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         const auto fit=resolve(r,real_memory);
         expect(fit.options.known_prefix_prefill_rows==4096,"real owner/staging pressure falls back before allocation in inspection and execution");
         validate_effective_startup(fit);
+        auto staging_opts=fit.options;
+        staging_opts.prefix_cache_host_bytes=r.options.prefix_cache_host_bytes;
+        const auto reserve=qwen_http_batch_staging_reserve(staging_opts,model,layout);
         expect(fit.host_compilation.at("serve_batch_staging_bytes")==
-            qwen_http_batch_staging_reserve(fit.options,model,layout),"inspection records the runtime shared staging reserve");
-        expect(fit.host_compilation.at("serve_prefix_cache_staging_reserve_bytes")==
-            qwen_cache_committed_charge(fit.options,qwen_http_batch_staging_reserve(fit.options,model,layout)).staging,
-            "inspection records the staging term of the runtime first-slot cache charge");
+            (fit.options.prefix_cache_contract ? UINT64_C(0) : reserve),
+            "inspection records the runtime shared staging reserve");
+        expect(fit.host_compilation.at("serve_prefix_cache_staging_reserve_bytes")==reserve,
+            "inspection records the prefix cache staging reserve");
         real_memory.available=1;
         const auto fail=resolve(r,real_memory);
         bool refused_all=false;
@@ -8690,6 +8697,35 @@ int main(int argc, char** arguments) {
         const auto* state=j.find("prefill_moe_direct_b");
         expect(state&&state->find("requested")->as_bool()&&state->find("effective")->as_bool()&&
             state->find("layout_version")->dump()=="1","direct B inspection engagement fields");
+    }
+    {
+        // P2-9: effective config labels compile-time GPU arch as assumed when no runtime device name was queried,
+        // and uses normalized runtime GPU arch when provided.
+        RequestedOptions offline_req;
+        offline_req.options = parse({"decoder", "MODEL", "1"});
+        offline_req.environment["STRIX_SERVE_COHORT_REGIMES"] = "auto";
+        const auto offline_cfg = resolve_effective_config(
+            offline_req, ModelContract::qwen4_35b_a3b(), {}, {}, "", {}, {});
+        expect(offline_cfg.cohort_regimes_gpu_arch == hip::arch::Tuning::value.name &&
+               offline_cfg.cohort_regimes_gpu_arch_assumed,
+               "offline effective config marks compile-time cohort_regimes gpu_arch as assumed");
+        const auto offline_json = serve::parse_json(effective_config_json(offline_cfg));
+        const auto* offline_cr = offline_json.find("cohort_regimes");
+        expect(offline_cr && offline_cr->find("gpu_arch")->as_string() == hip::arch::Tuning::value.name &&
+               offline_cr->find("gpu_arch_source")->as_string() == "compile-time-assumed",
+               "offline effective config JSON labels cohort_regimes gpu_arch as compile-time-assumed");
+
+        RequestedOptions runtime_req = offline_req;
+        runtime_req.runtime_gpu_arch = "gfx1151:sramecc-:xnack-";
+        const auto runtime_cfg = resolve_effective_config(
+            runtime_req, ModelContract::qwen4_35b_a3b(), {}, {}, "", {}, {});
+        expect(runtime_cfg.cohort_regimes_gpu_arch == "gfx1151" && !runtime_cfg.cohort_regimes_gpu_arch_assumed,
+               "runtime effective config normalizes runtime gpu_arch and marks it non-assumed");
+        const auto runtime_json = serve::parse_json(effective_config_json(runtime_cfg));
+        const auto* runtime_cr = runtime_json.find("cohort_regimes");
+        expect(runtime_cr && runtime_cr->find("gpu_arch")->as_string() == "gfx1151" &&
+               runtime_cr->find("gpu_arch_source")->as_string() == "runtime",
+               "runtime effective config JSON labels cohort_regimes gpu_arch_source as runtime");
     }
 
     t16k_admission_tests(request,model,info,manifest,capabilities);

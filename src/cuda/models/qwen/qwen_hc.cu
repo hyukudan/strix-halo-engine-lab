@@ -29,6 +29,7 @@
 //       __shfl_down tree adds (+146..).
 #include "../../weight/arch/sm120_sources.cuh"
 #include "strix/env_flags.hpp"
+#include "qwen_turbo_mode.hpp"
 #include "strix/lever.hpp"
 #include "strix/cuda/core/decode_rows.hpp"
 #include "strix/cuda/qwen_hc.hpp"
@@ -43,9 +44,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <memory>
 #include <stdexcept>
 #include <type_traits>
 #include <string>
+#include <unordered_map>
+#if defined(STRIX_QWEN_CUDA_HAS_CUBLASLT) && !defined(__HIPCC__)
+#include <cublasLt.h>
+#include <cuda_bf16.h>
+#endif
 
 namespace strix::cuda::qwen_hc {
 namespace {
@@ -132,68 +139,7 @@ __device__ __forceinline__ Stream stream_value(float v) {
 #include "cuda/core/hc_wide_low_rank_body.inc"
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Elementwise.
-// The K10c fixture extracts this incumbent as its independent byte oracle.
-// Leave it uninstantiated in the engine.
-template <class = void>
-__global__ void embedding_kernel(const unsigned char* __restrict__ table, const std::uint32_t* __restrict__ ids,
-    std::uint16_t* __restrict__ out) {
-    const unsigned row = blockIdx.x;
-    const std::size_t token = ids[row];
-    for (unsigned f = threadIdx.x; f < kHidden; f += blockDim.x) {
-        const unsigned char* block = table + (token * (kHidden / 32U) + f / 32U) * 34U;
-        const float scale = half_bits_to_float(static_cast<std::uint16_t>(block[0] | (block[1] << 8U)));
-        out[static_cast<std::size_t>(row) * kHidden + f] =
-            float_to_bf16(__fmul_rn(scale, static_cast<float>(weight::Q8Block::code(block, f % 32U))));
-    }
-}
-template <class Stream>
-__global__ void expand_kernel(const std::uint16_t* __restrict__ in, Stream* __restrict__ out, std::size_t total) {
-    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= total) return;
-    const std::size_t row = i / kWide, f = i % kHidden;
-    out[i] = stream_value<Stream>(bf16_to_float(in[row * kHidden + f]));
-}
-// Same per-element arithmetic as inject_kernel, 8 elements (16 B) per thread, row = blockIdx.y (lever qwen_hc_inject_vec,
-// bitwise: one fma + one BF16 rounding per element as before; 2560 % 8 == 0 so the 8 elements share one stream).
-__global__ __launch_bounds__(256) void inject_vec_kernel(const std::uint16_t* __restrict__ hyper, const std::uint16_t* __restrict__ hidden,
-    const float* __restrict__ weights, std::uint16_t* __restrict__ out) {
-    const std::size_t row = blockIdx.y;
-    const unsigned within = (blockIdx.x * 256U + threadIdx.x) * 8U, s = within / kHidden, f = within % kHidden;
-    if (within >= kWide) return;
-    const uint4 h = *reinterpret_cast<const uint4*>(hyper + row * kWide + within);
-    const uint4 v = *reinterpret_cast<const uint4*>(hidden + row * kHidden + f);
-    const float w = weights[row * kStreams + s];
-    const unsigned hw[4] = {h.x, h.y, h.z, h.w}, vw[4] = {v.x, v.y, v.z, v.w};
-    unsigned o[4];
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const std::uint16_t lo = float_to_bf16(__fmaf_rn(bf16_to_float(static_cast<std::uint16_t>(vw[k])), w, bf16_to_float(static_cast<std::uint16_t>(hw[k]))));
-        const std::uint16_t hi = float_to_bf16(__fmaf_rn(bf16_to_float(static_cast<std::uint16_t>(vw[k] >> 16U)), w, bf16_to_float(static_cast<std::uint16_t>(hw[k] >> 16U))));
-        o[k] = static_cast<unsigned>(lo) | (static_cast<unsigned>(hi) << 16U);
-    }
-    *reinterpret_cast<uint4*>(out + row * kWide + within) = make_uint4(o[0], o[1], o[2], o[3]);
-}
-template <class Stream>
-__global__ void inject_kernel(const Stream* __restrict__ hyper, const std::uint16_t* __restrict__ hidden,
-    const float* __restrict__ weights, Stream* __restrict__ out, std::size_t total) {
-    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= total) return;
-    const std::size_t row = i / kWide, within = i % kWide, s = within / kHidden, f = within % kHidden;
-    out[i] = stream_value<Stream>(__fmaf_rn(bf16_to_float(hidden[row * kHidden + f]), weights[row * kStreams + s],
-                                            activation_value(hyper[i])));
-}
-// The separate draft adapter consumes a BF16 tap. Its rounded copy never feeds the target HC streams.
-__global__ void draft_tap_kernel(const float* __restrict__ input, std::uint16_t* __restrict__ output, std::size_t count) {
-    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < count) output[i] = float_to_bf16(input[i]);
-}
-__global__ void combine_kernel(const std::uint16_t* __restrict__ a, const std::uint16_t* __restrict__ b,
-    std::uint16_t* __restrict__ out, std::size_t total) {
-    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= total) return;
-    out[i] = float_to_bf16(__fadd_rn(bf16_to_float(a[i]), bf16_to_float(b[i])));
-}
+#include "../../core/hc_elementwise_body.inc"
 
 #include "cuda/core/route_logits_fma_body.inc"
 
@@ -225,45 +171,74 @@ bool hc_rows_split_enabled() {
     static const bool on = strix::envcfg::flag("STRIX_QRTX_HC_ROWS_SPLIT", true);
     return on;
 }
-template <unsigned R, unsigned OG, unsigned RG, unsigned RO>
+bool hc_out_reg_enabled() {
+    static const bool on = strix::envcfg::flag("STRIX_QRTX_HC_OUT_REG", true);
+    return on;
+}
+// Opt-in (default off until live RTX parity/perf gate): compact norm on decode rows forms (bit-identical; skips the
+// 40 KB/row FP32 normalized write/read) and wider row reuse (halves down/up weight re-reads for 4..16-row windows).
+bool hc_rows_compact_enabled() {
+    static const bool on = strix::envcfg::flag("STRIX_QRTX_HC_ROWS_COMPACT", false);
+    return on;
+}
+bool hc_rows_wide_reuse_enabled() {
+    static const bool on = strix::envcfg::flag("STRIX_QRTX_HC_ROWS_WIDE", false);
+    return on;
+}
+template <unsigned R, unsigned OG, unsigned RG, unsigned RO, bool Compact>
 void hc_mix_rows_g(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream, bool split) {
-    hc_projection_rows_kernel<R, OG, RG><<<dim3(kRank / OG + (a.inject ? 1U : 0U), (R + RG - 1U) / RG), 512U, 0, stream>>>(
-        a.normalized, a.packed.down_codes, a.packed.down_scales, a.inject, a.normalized, a.injection, tables);
+    hc_projection_rows_kernel<R, OG, RG, Compact><<<dim3(kRank / OG + (a.inject ? 1U : 0U), (R + RG - 1U) / RG), 512U, 0, stream>>>(
+        a.normalized, a.packed.down_codes, a.packed.down_scales, a.inject, a.normalized, a.injection, tables, a.input, a.norm);
     check(cudaGetLastError(), "projection rows launch");
-    static const bool reg = strix::envcfg::flag("STRIX_QRTX_HC_OUT_REG", true);
-    if (reg && split)  // legacy seam (HC_ROWS_SPLIT=0) keeps the old kernel
-        hc_output_rows_reg_kernel<R, RO, 16U><<<dim3(kHidden / 16U, (R + RO - 1U) / RO), 64U, 0, stream>>>(a.normalized,
+    if constexpr (Compact) {
+        hc_output_rows_reg_kernel<R, RO, 16U, true><<<dim3(kHidden / 16U, (R + RO - 1U) / RO), 64U, 0, stream>>>(a.normalized,
+            a.packed.up_codes, a.packed.up_scales, a.output, tables, a.input, a.norm);
+    } else if (hc_out_reg_enabled() && split) {  // legacy seam (HC_ROWS_SPLIT=0) keeps the old kernel
+        hc_output_rows_reg_kernel<R, RO, 16U, false><<<dim3(kHidden / 16U, (R + RO - 1U) / RO), 64U, 0, stream>>>(a.normalized,
             a.packed.up_codes, a.packed.up_scales, a.output, tables);
-    else
-    hc_output_rows_kernel<R, RO><<<dim3(kHidden / 32U, (R + RO - 1U) / RO), 128U, 0, stream>>>(a.normalized, a.packed.up_codes,
-        a.packed.up_scales, a.output, tables);
+    } else {
+        hc_output_rows_kernel<R, RO><<<dim3(kHidden / 32U, (R + RO - 1U) / RO), 128U, 0, stream>>>(a.normalized, a.packed.up_codes,
+            a.packed.up_scales, a.output, tables);
+    }
     check(cudaGetLastError(), "output rows launch");
 }
-template <unsigned R> void hc_mix_rows_r(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream) {
+template <unsigned R, bool Compact> void hc_mix_rows_r(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream) {
     constexpr unsigned OG = R >= 8U ? 8U : R >= 4U ? 4U : R >= 2U ? 2U : 1U, RG = R >= 8U ? 2U : 1U, RO = R >= 4U ? 2U : 1U;
-    if (hc_rows_split_enabled()) hc_mix_rows_g<R, OG, RG, RO>(a, tables, stream, true);
-    else hc_mix_rows_g<R, 1U, R, R>(a, tables, stream, false);
+    if (!hc_rows_split_enabled()) {
+        hc_mix_rows_g<R, 1U, R, R, Compact>(a, tables, stream, false);
+    } else if (hc_rows_wide_reuse_enabled()) {
+        constexpr unsigned WOG = R >= 4U ? 4U : OG;
+        constexpr unsigned WRG = R >= 8U ? 4U : 1U;
+        constexpr unsigned WRO = R >= 4U ? 4U : 1U;
+        hc_mix_rows_g<R, WOG, WRG, WRO, Compact>(a, tables, stream, true);
+    } else {
+        hc_mix_rows_g<R, OG, RG, RO, Compact>(a, tables, stream, true);
+    }
 }
-void hc_mix_rows(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream) {
+template <unsigned R, bool Compact> void hc_mix_rows_hi(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream) {
+    if (hc_rows_wide_reuse_enabled()) hc_mix_rows_g<R, 4U, 4U, 4U, Compact>(a, tables, stream, true);
+    else hc_mix_rows_g<R, 8U, 2U, 2U, Compact>(a, tables, stream, true);
+}
+template <bool Compact> void hc_mix_rows(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream) {
     switch (a.rows) {
-    case 1: hc_mix_rows_r<1>(a, tables, stream); break;
-    case 2: hc_mix_rows_r<2>(a, tables, stream); break;
-    case 3: hc_mix_rows_r<3>(a, tables, stream); break;
-    case 4: hc_mix_rows_r<4>(a, tables, stream); break;
-    case 5: hc_mix_rows_r<5>(a, tables, stream); break;
-    case 6: hc_mix_rows_r<6>(a, tables, stream); break;
-    case 7: hc_mix_rows_r<7>(a, tables, stream); break;
-    case 8: hc_mix_rows_r<8>(a, tables, stream); break;
-    // 9..16 rows (core::decode_rows_max, split forms only): R is only the row bound of the 2-row groups, so each row's
-    // chains are the R = 8 ones (OG 8, RG 2, RO 2)
-    case 9: hc_mix_rows_g<9, 8U, 2U, 2U>(a, tables, stream, true); break;
-    case 10: hc_mix_rows_g<10, 8U, 2U, 2U>(a, tables, stream, true); break;
-    case 11: hc_mix_rows_g<11, 8U, 2U, 2U>(a, tables, stream, true); break;
-    case 12: hc_mix_rows_g<12, 8U, 2U, 2U>(a, tables, stream, true); break;
-    case 13: hc_mix_rows_g<13, 8U, 2U, 2U>(a, tables, stream, true); break;
-    case 14: hc_mix_rows_g<14, 8U, 2U, 2U>(a, tables, stream, true); break;
-    case 15: hc_mix_rows_g<15, 8U, 2U, 2U>(a, tables, stream, true); break;
-    default: hc_mix_rows_g<16, 8U, 2U, 2U>(a, tables, stream, true); break;
+    case 1: hc_mix_rows_r<1, Compact>(a, tables, stream); break;
+    case 2: hc_mix_rows_r<2, Compact>(a, tables, stream); break;
+    case 3: hc_mix_rows_r<3, Compact>(a, tables, stream); break;
+    case 4: hc_mix_rows_r<4, Compact>(a, tables, stream); break;
+    case 5: hc_mix_rows_r<5, Compact>(a, tables, stream); break;
+    case 6: hc_mix_rows_r<6, Compact>(a, tables, stream); break;
+    case 7: hc_mix_rows_r<7, Compact>(a, tables, stream); break;
+    case 8: hc_mix_rows_r<8, Compact>(a, tables, stream); break;
+    // 9..16 rows (core::decode_rows_max, split forms only): R is only the row bound of the row groups, so each row's
+    // chains are the R = 8 ones
+    case 9: hc_mix_rows_hi<9, Compact>(a, tables, stream); break;
+    case 10: hc_mix_rows_hi<10, Compact>(a, tables, stream); break;
+    case 11: hc_mix_rows_hi<11, Compact>(a, tables, stream); break;
+    case 12: hc_mix_rows_hi<12, Compact>(a, tables, stream); break;
+    case 13: hc_mix_rows_hi<13, Compact>(a, tables, stream); break;
+    case 14: hc_mix_rows_hi<14, Compact>(a, tables, stream); break;
+    case 15: hc_mix_rows_hi<15, Compact>(a, tables, stream); break;
+    default: hc_mix_rows_hi<16, Compact>(a, tables, stream); break;
     }
 }
 bool route_split_enabled() {
@@ -292,13 +267,246 @@ template <unsigned R> void route_rows_r(const std::uint16_t* hidden, const float
 }
 }  // namespace
 
+#if defined(STRIX_QWEN_CUDA_HAS_CUBLASLT) && !defined(__HIPCC__)
+namespace hc_lt {
+constexpr unsigned kChunk = 2048U;
+constexpr unsigned kDownN = kRank + 8U;  // kRank low outputs + kStreams inject outputs + pad to multiple of 8
+
+bool enabled() {
+    static int env = -2;
+    return qwen_turbo_mode::flag_or_turbo("STRIX_QRTX_HC_LT", env);
+}
+
+inline void check_lt(cublasStatus_t s, const char* what) {
+    if (s != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error(std::string("qwen_hc hc_lt: ") + what + " status " + std::to_string(static_cast<int>(s)));
+}
+
+__device__ __forceinline__ float lt_sigmoid(float x) {
+    return 1.0F / (1.0F + __expf(-x));
+}
+
+#include "../../core/hc_lt_kernels_body.inc"
+
+bool route_fast_enabled() {
+    static int env = -2;
+    return qwen_turbo_mode::flag_or_turbo("STRIX_QRTX_ROUTE_FAST", env);
+}
+
+struct Plan {
+    cublasLtMatmulDesc_t op{};
+    cublasLtMatrixLayout_t wa{}, xb{}, yd{};
+    cublasLtMatmulHeuristicResult_t algo{};
+    bool valid = false;
+    void destroy() {
+        if (yd) cublasLtMatrixLayoutDestroy(yd);
+        if (xb) cublasLtMatrixLayoutDestroy(xb);
+        if (wa) cublasLtMatrixLayoutDestroy(wa);
+        if (op) cublasLtMatmulDescDestroy(op);
+        op = nullptr; wa = xb = yd = nullptr; valid = false;
+    }
+    void init(cublasLtHandle_t h, unsigned m, unsigned n, unsigned k, cudaDataType_t out_type, void* ws, std::size_t ws_bytes,
+              cudaStream_t stream) {
+        destroy();
+        check_lt(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "desc");
+        const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+        check_lt(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)), "ta");
+        check_lt(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)), "tb");
+        check_lt(cublasLtMatrixLayoutCreate(&wa, CUDA_R_16BF, k, n, k), "wa");
+        check_lt(cublasLtMatrixLayoutCreate(&xb, CUDA_R_16BF, k, m, k), "xb");
+        check_lt(cublasLtMatrixLayoutCreate(&yd, out_type, n, m, n), "yd");
+        cublasLtMatmulPreference_t pref{};
+        check_lt(cublasLtMatmulPreferenceCreate(&pref), "pref");
+        check_lt(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes)), "ws");
+        int found = 0;
+        constexpr int kMaxCand = 16;
+        cublasLtMatmulHeuristicResult_t cands[kMaxCand]{};
+        check_lt(cublasLtMatmulAlgoGetHeuristic(h, op, wa, xb, yd, yd, pref, kMaxCand, cands, &found), "heur");
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (!found) throw std::runtime_error("qwen_hc hc_lt: no cuBLASLt algo found");
+        algo = cands[0];
+        // Autotune top-16 candidates ONCE per full chunk shape using scratch buffers (with VRAM headroom guard);
+        // tail shapes use the top heuristic directly to avoid first-hit host-sync latency spikes.
+        if (found > 1 && m >= kChunk) {
+            const std::size_t bw = std::size_t{n} * k * sizeof(__nv_bfloat16);
+            const std::size_t bx = std::size_t{k} * m * sizeof(__nv_bfloat16);
+            const std::size_t by = std::size_t{n} * m * (out_type == CUDA_R_32F ? 4ULL : 2ULL);
+            std::size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > bw + bx + by + (1ULL << 30U)) {
+                void *tw = nullptr, *tx = nullptr, *ty = nullptr;
+                if (cudaMalloc(&tw, bw) == cudaSuccess && cudaMalloc(&tx, bx) == cudaSuccess && cudaMalloc(&ty, by) == cudaSuccess) {
+                    cudaMemsetAsync(tw, 0, bw, stream); cudaMemsetAsync(tx, 0, bx, stream); cudaMemsetAsync(ty, 0, by, stream);
+                    cudaEvent_t e0 = nullptr, e1 = nullptr;
+                    cudaEventCreate(&e0); cudaEventCreate(&e1);
+                    const float alpha = 1.0F, beta = 0.0F;
+                    float best_ms = 1e30F;
+                    for (int i = 0; i < found; ++i) {
+                        if (cublasLtMatmul(h, op, &alpha, tw, wa, tx, xb, &beta, ty, yd, ty, yd, &cands[i].algo, ws, ws_bytes, stream) != CUBLAS_STATUS_SUCCESS)
+                            continue;
+                        cudaEventRecord(e0, stream);
+                        if (cublasLtMatmul(h, op, &alpha, tw, wa, tx, xb, &beta, ty, yd, ty, yd, &cands[i].algo, ws, ws_bytes, stream) != CUBLAS_STATUS_SUCCESS)
+                            continue;
+                        cudaEventRecord(e1, stream);
+                        cudaEventSynchronize(e1);
+                        float dt = 1e30F;
+                        cudaEventElapsedTime(&dt, e0, e1);
+                        if (dt < best_ms) { best_ms = dt; algo = cands[i]; }
+                    }
+                    cudaEventDestroy(e0); cudaEventDestroy(e1);
+                }
+                if (tw) cudaFree(tw);
+                if (tx) cudaFree(tx);
+                if (ty) cudaFree(ty);
+            }
+        }
+        valid = true;
+    }
+    void run(cublasLtHandle_t h, const void* w, const void* x, void* y, void* ws, std::size_t ws_bytes, cudaStream_t stream) const {
+        const float alpha = 1.0F, beta = 0.0F;
+        check_lt(cublasLtMatmul(h, op, &alpha, w, wa, x, xb, &beta, y, yd, y, yd, &algo.algo, ws, ws_bytes, stream), "matmul");
+    }
+};
+
+struct WeightKey {
+    const void* dc;
+    const void* inj;
+    const void* uc;
+    bool operator==(const WeightKey& o) const { return dc == o.dc && inj == o.inj && uc == o.uc; }
+};
+struct WeightKeyHash {
+    std::size_t operator()(const WeightKey& k) const {
+        return reinterpret_cast<std::uintptr_t>(k.dc) ^ (reinterpret_cast<std::uintptr_t>(k.inj) * 0x9e3779b97f4a7c15ULL) ^
+               (reinterpret_cast<std::uintptr_t>(k.uc) << 1U);
+    }
+};
+struct CachedWeights {
+    __nv_bfloat16* w_down = nullptr;
+    __nv_bfloat16* w_up = nullptr;
+};
+
+struct PlanPair {
+    Plan down{}, up{};
+};
+
+struct State {
+    cublasLtHandle_t handle{};
+    void* ws = nullptr;
+    std::size_t ws_bytes = 32ULL << 20;
+    __nv_bfloat16* x_bf16 = nullptr;
+    float* low_pre = nullptr;
+    __nv_bfloat16* low_bf16 = nullptr;
+    __nv_bfloat16* gates_bf16 = nullptr;
+    std::unordered_map<WeightKey, CachedWeights, WeightKeyHash> wcache;
+    std::unordered_map<unsigned, std::unique_ptr<PlanPair>> plans;
+    std::unordered_map<const float*, __nv_bfloat16*> route_wcache;
+    std::unordered_map<unsigned, std::unique_ptr<Plan>> route_plans;
+    void ensure() {
+        if (handle) return;
+        check_lt(cublasLtCreate(&handle), "create");
+        check(cudaMalloc(&ws, ws_bytes), "hc_lt ws");
+        check(cudaMalloc(&x_bf16, std::size_t{kChunk} * kWide * sizeof(__nv_bfloat16)), "hc_lt x");
+        check(cudaMalloc(&low_pre, std::size_t{kChunk} * kDownN * sizeof(float)), "hc_lt lp");
+        check(cudaMalloc(&low_bf16, std::size_t{kChunk} * kRank * sizeof(__nv_bfloat16)), "hc_lt lb");
+        check(cudaMalloc(&gates_bf16, std::size_t{kChunk} * kWide * sizeof(__nv_bfloat16)), "hc_lt g");
+    }
+    const CachedWeights& get_weights(const HcMixArgs& a, cudaStream_t stream) {
+        const WeightKey key{a.packed.down_codes, a.inject, a.packed.up_codes};
+        if (auto it = wcache.find(key); it != wcache.end()) return it->second;
+        CachedWeights cw;
+        check(cudaMalloc(&cw.w_down, std::size_t{kDownN} * kWide * sizeof(__nv_bfloat16)), "hc_lt wd");
+        check(cudaMalloc(&cw.w_up, std::size_t{kWide} * kRank * sizeof(__nv_bfloat16)), "hc_lt wu");
+        constexpr std::size_t kDownGroups = std::size_t{kDownN} * (kWide / 32U);
+        dequant_down_bf16_kernel<<<blocks_for(kDownGroups, 256U), 256U, 0, stream>>>(
+            a.packed.down_codes, a.packed.down_scales, a.inject, cw.w_down);
+        constexpr std::size_t kUpQuads = std::size_t{kRank / 4U} * kWide;
+        dequant_up_bf16_kernel<<<blocks_for(kUpQuads, 256U), 256U, 0, stream>>>(
+            a.packed.up_codes, a.packed.up_scales, cw.w_up);
+        return wcache.emplace(key, cw).first->second;
+    }
+    const PlanPair& get_plans(unsigned m, cudaStream_t stream) {
+        auto it = plans.find(m);
+        if (it != plans.end()) return *it->second;
+        auto pp = std::make_unique<PlanPair>();
+        pp->down.init(handle, m, kDownN, kWide, CUDA_R_32F, ws, ws_bytes, stream);
+        pp->up.init(handle, m, kWide, kRank, CUDA_R_16BF, ws, ws_bytes, stream);
+        return *plans.emplace(m, std::move(pp)).first->second;
+    }
+    const __nv_bfloat16* get_route_w(const float* gate_inp, cudaStream_t stream) {
+        if (auto it = route_wcache.find(gate_inp); it != route_wcache.end()) return it->second;
+        __nv_bfloat16* w = nullptr;
+        const std::size_t elems = std::size_t{kExperts} * kHidden;
+        check(cudaMalloc(&w, elems * sizeof(__nv_bfloat16)), "hc_lt route w");
+        f32_to_bf16_vec_kernel<<<blocks_for(elems / 4ULL, 256U), 256U, 0, stream>>>(gate_inp, w, elems / 4ULL);
+        return route_wcache.emplace(gate_inp, w).first->second;
+    }
+    const Plan& get_route_plan(unsigned m, cudaStream_t stream) {
+        if (auto it = route_plans.find(m); it != route_plans.end()) return *it->second;
+        auto p = std::make_unique<Plan>();
+        p->init(handle, m, kExperts, kHidden, CUDA_R_32F, ws, ws_bytes, stream);
+        return *route_plans.emplace(m, std::move(p)).first->second;
+    }
+};
+
+State& state() {
+    static State s;
+    return s;
+}
+
+void run(const HcMixArgs& a, cudaStream_t stream) {
+    auto& s = state();
+    s.ensure();
+    const CachedWeights& cw = s.get_weights(a, stream);
+    for (unsigned r0 = 0; r0 < a.rows; r0 += kChunk) {
+        const unsigned m = std::min(kChunk, a.rows - r0);
+        const PlanPair& pp = s.get_plans(m, stream);
+        norm_to_bf16_kernel<<<dim3(m, kStreams), 256U, 0, stream>>>(
+            a.input + std::size_t{r0} * kWide, a.norm, a.epsilon, s.x_bf16, m);
+        pp.down.run(s.handle, cw.w_down, s.x_bf16, s.low_pre, s.ws, s.ws_bytes, stream);
+        low_epilogue_kernel<<<blocks_for(std::size_t{m} * kDownN, 256U), 256U, 0, stream>>>(
+            s.low_pre, s.low_bf16, a.inject && a.injection ? a.injection + std::size_t{r0} * kStreams : nullptr, m);
+        pp.up.run(s.handle, cw.w_up, s.low_bf16, s.gates_bf16, s.ws, s.ws_bytes, stream);
+        mix_epilogue_bf16_kernel<<<blocks_for(std::size_t{m} * (kHidden / 8U), 256U), 256U, 0, stream>>>(
+            s.x_bf16, s.gates_bf16, a.output + std::size_t{r0} * kHidden, m);
+    }
+    check(cudaGetLastError(), "hc_lt launch");
+}
+
+bool try_route_logits(const std::uint16_t* hidden, const float* gate_inp, std::uint32_t rows, float* logits, cudaStream_t stream) {
+    if (!route_fast_enabled() || rows < 256U || (kHidden & 7U) != 0U || (kExperts & 7U) != 0U) return false;
+    auto& s = state();
+    s.ensure();
+    const __nv_bfloat16* w = s.get_route_w(gate_inp, stream);
+    for (unsigned r0 = 0; r0 < rows; r0 += kChunk) {
+        const unsigned m = std::min(kChunk, rows - r0);
+        const Plan& p = s.get_route_plan(m, stream);
+        p.run(s.handle, w, hidden + std::size_t{r0} * kHidden, logits + std::size_t{r0} * kExperts, s.ws, s.ws_bytes, stream);
+    }
+    check(cudaGetLastError(), "hc_lt route_logits");
+    return true;
+}
+}  // namespace hc_lt
+#endif
+
 void hc_mix(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream, unsigned stages) {
     if (!a.rows) return;
+#if defined(STRIX_QWEN_CUDA_HAS_CUBLASLT) && !defined(__HIPCC__)
+    if (a.mma && stages == 15U && !a.gates && a.rows >= 64U && hc_lt::enabled()) {
+        hc_lt::run(a, stream);
+        return;
+    }
+#endif
     if (a.rows > 65535U * kProjRows) throw std::invalid_argument("qwen_hc mix: too many rows");
-    // rows_cap = the rows_form bound below: an exact automatic call that the rows forms can take is never made compact.
+    // rows_cap = the rows_form bound below: an exact automatic call that the rows forms can take is never made compact
+    // unless opt-in STRIX_QRTX_HC_ROWS_COMPACT=1 is set.
     const unsigned rows_cap = hc_rows_split_enabled() ? core::decode_rows_max() : 8U;
-    const bool compact = hc_compact_workspace(a, stages, hc_compact_norm_enabled(), decode_rows_enabled(), rows_cap,
-        hc_exact_full_enabled());
+    const bool rows_form = a.rows <= 8U || (a.rows <= core::decode_rows_max() && hc_rows_split_enabled());
+    const bool rows_compact = rows_form && stages == 15U && !a.gates && !a.mma && decode_rows_enabled() &&
+        hc_rows_compact_enabled() && hc_rows_split_enabled() && hc_out_reg_enabled() &&
+        a.workspace_layout == HcWorkspaceLayout::automatic && a.input && a.norm &&
+        (reinterpret_cast<std::uintptr_t>(a.input) & 7U) == 0U &&
+        (reinterpret_cast<std::uintptr_t>(a.norm) & 15U) == 0U;
+    const bool compact = rows_compact || hc_compact_workspace(a, stages, hc_compact_norm_enabled(), decode_rows_enabled(),
+        rows_cap, hc_exact_full_enabled());
     if ((stages & 1U) && compact) hc_norm_kernel<true><<<dim3(a.rows, kStreams), 256U, 0, stream>>>(a.input, a.norm, a.epsilon, a.normalized, tables);
     else if (stages & 1U) hc_norm_kernel<<<dim3(a.rows, kStreams), 256U, 0, stream>>>(a.input, a.norm, a.epsilon, a.normalized, tables);
     check(cudaGetLastError(), "norm launch");
@@ -325,9 +533,9 @@ void hc_mix(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream, u
                 a.output, tables);
         return;
     }
-    const bool rows_form = a.rows <= 8U || (a.rows <= core::decode_rows_max() && hc_rows_split_enabled());
-    if (!compact && rows_form && stages == 15U && !a.gates && decode_rows_enabled()) {
-        hc_mix_rows(a, tables, stream);
+    if ((!compact || rows_compact) && rows_form && stages == 15U && !a.gates && decode_rows_enabled()) {
+        if (rows_compact) hc_mix_rows<true>(a, tables, stream);
+        else hc_mix_rows<false>(a, tables, stream);
         return;
     }
     const dim3 proj_grid(out_blocks, (a.rows + kProjRows - 1U) / kProjRows);
@@ -426,6 +634,18 @@ void combine(const std::uint16_t* shared, const std::uint16_t* routed, std::uint
     combine_kernel<<<blocks_for(total, 256U), 256U, 0, stream>>>(shared, routed, out, total);
     check(cudaGetLastError(), "combine launch");
 }
+void combine_inject(const std::uint16_t* hyper, const std::uint16_t* shared, const std::uint16_t* routed,
+    const float* injection, std::uint32_t rows, std::uint16_t* out, cudaStream_t stream) {
+    const std::size_t total = std::size_t{rows} * kWide;
+    if (!total) return;
+    const bool aligned = ((reinterpret_cast<std::uintptr_t>(hyper) | reinterpret_cast<std::uintptr_t>(shared) |
+                           reinterpret_cast<std::uintptr_t>(routed) | reinterpret_cast<std::uintptr_t>(out)) & 15U) == 0U;
+    if (aligned && rows <= 65535U && hc_inject_vec_enabled())
+        combine_inject_vec_kernel<<<dim3((kWide / 8U + 255U) / 256U, rows), 256U, 0, stream>>>(hyper, shared, routed, injection, out);
+    else
+        combine_inject_kernel<<<blocks_for(total, 256U), 256U, 0, stream>>>(hyper, shared, routed, injection, out, total);
+    check(cudaGetLastError(), "combine_inject launch");
+}
 void route_logits(const std::uint16_t* hidden, const float* gate_inp, std::uint32_t rows, float* logits, cudaStream_t stream) {
     if (!rows) return;
     // 9..16 rows (core::decode_rows_max): <= 8-row pieces (hidden / logits rows are dense; each row's logits are its own)
@@ -449,6 +669,9 @@ void route_logits(const std::uint16_t* hidden, const float* gate_inp, std::uint3
         check(cudaGetLastError(), "route logits rows launch");
         return;
     }
+#if defined(STRIX_QWEN_CUDA_HAS_CUBLASLT) && !defined(__HIPCC__)
+    if (hc_lt::try_route_logits(hidden, gate_inp, rows, logits, stream)) return;
+#endif
     route_logits_kernel<<<dim3((rows + kRtRows - 1U) / kRtRows, kExperts / kRtExperts), 256U, 0, stream>>>(hidden, gate_inp, rows, logits);
     check(cudaGetLastError(), "route logits launch");
 }
@@ -463,6 +686,15 @@ void route_select(const float* logits, std::uint32_t rows, std::uint32_t top_k, 
     static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kExperts == moe::kGfx1151RouteExperts, "Flash Next: the 512-expert route instance");
     if (top_k == 0U || top_k > moe::kGfx1151RouteMaxTopK)
         throw std::invalid_argument("qwen_hc route_select: top_k must be 1.." + std::to_string(moe::kGfx1151RouteMaxTopK));
+#if defined(STRIX_QWEN_CUDA_HAS_CUBLASLT) && !defined(__HIPCC__)
+    if constexpr (kExperts == 256U) {
+        if (hc_lt::route_fast_enabled() && rows >= 256U && top_k == 8U) {
+            hc_lt::fast_route_select_256_kernel<8U><<<(rows + 7U) / 8U, 256U, 0, stream>>>(logits, rows, normalize, ids, weights);
+            check(cudaGetLastError(), "route select fast launch");
+            return;
+        }
+    }
+#endif
     const moe::RoutePolicy policy{.score = moe::RouteScore::softmax, .experts = kExperts, .top_k = top_k,
                                   .renormalize = normalize, .renorm_eps = 0.0F, .math = moe::RouteMath::gfx1151_v1};
     // The MoE consumer reports invalid_route from sentinel IDs and nonfinite weights.

@@ -118,7 +118,7 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(sum('hc_attn_fn' in k for k in s), 45)
 
 
-def loopback(rank=0, cases=('success', 'abort', 'corrupt', 'duplicate'), version=1):
+def loopback(rank=0, cases=('success', 'abort', 'corrupt', 'duplicate'), version=1, per_frame_ack=False):
     exe = BUILD/'glm_native_receiver.exe'
     subprocess.run([str(exe)], check=True)
     with tempfile.TemporaryDirectory(dir=BUILD) as td:
@@ -132,7 +132,8 @@ def loopback(rank=0, cases=('success', 'abort', 'corrupt', 'duplicate'), version
             components = [(0, 32*65536), (1, 32*4608)] if layer < 45 and layer % 4 != 3 else [] if version == 2 and rank == 1 else [(2, 5*1024), (3, 5*256), (4, 5*256), (5, 512)]
             for c, n in components:
                 expected.update(bytes([(layer*7+c)%256])*n)
-        env = dict(os.environ, GLM_TEST_WIRE_VERSION=str(version))
+        env = dict(os.environ, GLM_TEST_WIRE_VERSION=str(version), GLM_TEST_PER_FRAME_ACK='1' if per_frame_ack else '0')
+        wire_bytes = None
         for case in cases:
             with socket.socket() as s:
                 s.bind(('127.0.0.1', 0))
@@ -149,13 +150,17 @@ def loopback(rank=0, cases=('success', 'abort', 'corrupt', 'duplicate'), version
                     assert sender.returncode == receiver.returncode == 0, (sender.stderr, err)
                     assert expected.hexdigest() in out, out
                     assert 'LOCALLY_SEALED' in sender.stdout
+                    for tok in sender.stdout.split():
+                        if tok.startswith('wire='):
+                            wire_bytes = int(tok.split('=', 1)[1])
                 else:
                     assert receiver.returncode != 0 and 'REJECT' in err, (out, err)
-                print('PASS production sender -> node CPU staging:', case, 'rank', rank, 'wire version', version)
+                print('PASS production sender -> node CPU staging:', case, 'rank', rank, 'wire version', version, 'per_frame_ack', per_frame_ack)
             finally:
                 if receiver.poll() is None:
                     receiver.kill()
                     receiver.wait()
+        return wire_bytes
 
 
 if __name__ == '__main__':
@@ -181,3 +186,8 @@ if __name__ == '__main__':
     for rank in (0, 1):
         loopback(rank, ('success',), version=2)  # DSA once: rank 0 every component, rank 1 KDA only
     loopback(1, ('extra_dsa', 'premature', 'corrupt'), version=2)  # rank 1 at v2 refuses a DSA frame and an early commit
+    # Verify default end-of-stream ACK vs opt-in per-frame ACK parity (same exact SHA-256 seal; fewer wire bytes).
+    wire_eos = loopback(0, ('success',), version=1, per_frame_ack=False)
+    wire_pfa = loopback(0, ('success',), version=1, per_frame_ack=True)
+    assert wire_eos is not None and wire_pfa is not None and wire_pfa > wire_eos, (wire_eos, wire_pfa)
+    print('PASS end-of-stream vs per-frame ACK wire parity:', wire_eos, '<', wire_pfa)

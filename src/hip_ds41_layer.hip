@@ -28,6 +28,8 @@
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "hip_q8_rows_sites.hpp"
+#include "ops/norm/norm_device.hpp"
 #include "strix/levers.hpp"
 
 #include <array>
@@ -178,115 +180,31 @@ __device__ __forceinline__ void norm_emit_weight(const NormView& v, float* out, 
         else a8_group<false>(y, l, code, deltas + g, nullptr);
     }
 }
-__device__ __forceinline__ void norm_emit(const NormView& v, float* out, std::int8_t* __restrict__ codes, float* __restrict__ deltas,
-                                          std::int32_t* __restrict__ sums, unsigned r, unsigned i, unsigned group, float x, float rr) {
-    norm_emit_weight(v, out, codes, deltas, sums, r, i, group, x, rr, v.weight[i]);
-}
 __device__ __forceinline__ void collapse_pre(const HcMix* __restrict__ mixes, unsigned r, float* pre) {
 #pragma unroll
     for (unsigned j = 0; j < hc_copies; ++j) pre[j] = mixes ? mixes[r].pre[j] : (j == 0 ? 1.0F : 0.0F);
 }
 
-__global__ __launch_bounds__(1024) void norm_kernel(NormView v) {
+template <bool Gather, bool Split>
+__device__ __forceinline__ void norm_row(const NormView& v) {
     __shared__ float sums[32];
-    const unsigned c = threadIdx.x / wave, l = threadIdx.x % wave, r = blockIdx.x, n = v.n;
-    const unsigned chunks = blockDim.x / wave, c0 = c * chunk, len = c0 + chunk < n ? chunk : n - c0, k_count = len / wave;
-    float y[chunk_k];
+    const unsigned r = Split ? blockIdx.y : blockIdx.x;
     float pre[hc_copies];
     collapse_pre(v.mixes, r, pre);
-    float acc = 0.0F;
-#pragma unroll
-    for (unsigned k = 0; k < chunk_k; ++k)
-        if (k < k_count) {
-            y[k] = norm_input(v.x, v.x_stride, v.hc_stream, n, r, c0 + k * wave + l, pre);
-            acc = acc + y[k] * y[k];
-        }
-    acc = butterfly(acc);
-    if (l == 0) sums[c] = acc;
-    __syncthreads();
-    float total = 0.0F;
-    for (unsigned j = 0; j < chunks; ++j) total = total + sums[j];
-    const float rr = declared_rsqrt(total / static_cast<float>(n) + v.eps);
-#pragma unroll
-    for (unsigned k = 0; k < chunk_k; ++k)
-        if (k < k_count) norm_emit(v, v.out, v.codes, v.deltas, v.sums, r, c0 + k * wave + l, c0 / 32U + k, y[k], rr);
+    ops::norm::rmsnorm_row_regs<chunk_k, Gather, Split>(
+        sums, v.n, v.eps, v.weight,
+        [&](unsigned i) { return norm_input(v.x, v.x_stride, v.hc_stream, v.n, r, i, pre); },
+        [](float x) { return declared_rsqrt(x); },
+        [&](unsigned i, float x, float rr, float weight) {
+            norm_emit_weight(v, v.out, v.codes, v.deltas, v.sums, r, i, i / wave, x, rr, weight);
+        });
 }
+__global__ __launch_bounds__(1024) void norm_kernel(NormView v) { norm_row<false, false>(v); }
+__global__ __launch_bounds__(1024) void norm_ilp_kernel(NormView v) { norm_row<true, false>(v); }
+__global__ __launch_bounds__(1024) void norm_split_kernel(NormView v) { norm_row<false, true>(v); }
 
-// STRIX_DS41_NORM_ILP (default on, =0 off): norm_kernel's values, sums (same order) and stores, with the loads
-// gathered: every x value of the lane's chunk is read before the first add and every weight before the first store (in
-// place, x == out, the compiler may not move a weight load past a store). One row at q_lora_rank 1280 is two waves
-// (chunk 640) and norm_kernel waited on its 20 x loads and 20 weight loads one by one: ~18 us a launch for 5 KB
-// (r1fuse D1 trace), on the R1 critical path once per layer.
-__global__ __launch_bounds__(1024) void norm_ilp_kernel(NormView v) {
-    __shared__ float sums[32];
-    const unsigned c = threadIdx.x / wave, l = threadIdx.x % wave, r = blockIdx.x, n = v.n;
-    const unsigned chunks = blockDim.x / wave, c0 = c * chunk, len = c0 + chunk < n ? chunk : n - c0, k_count = len / wave;
-    float y[chunk_k], w[chunk_k];
-    float pre[hc_copies];
-    collapse_pre(v.mixes, r, pre);
-    if (k_count == chunk_k) {
-#pragma unroll
-        for (unsigned k = 0; k < chunk_k; ++k) y[k] = norm_input(v.x, v.x_stride, v.hc_stream, n, r, c0 + k * wave + l, pre);
-#pragma unroll
-        for (unsigned k = 0; k < chunk_k; ++k) w[k] = v.weight[c0 + k * wave + l];
-    } else {
-#pragma unroll
-        for (unsigned k = 0; k < chunk_k; ++k)
-            if (k < k_count) y[k] = norm_input(v.x, v.x_stride, v.hc_stream, n, r, c0 + k * wave + l, pre);
-#pragma unroll
-        for (unsigned k = 0; k < chunk_k; ++k)
-            if (k < k_count) w[k] = v.weight[c0 + k * wave + l];
-    }
-    float acc = 0.0F;
-#pragma unroll
-    for (unsigned k = 0; k < chunk_k; ++k)
-        if (k < k_count) acc = acc + y[k] * y[k];
-    acc = butterfly(acc);
-    if (l == 0) sums[c] = acc;
-    __syncthreads();
-    float total = 0.0F;
-    for (unsigned j = 0; j < chunks; ++j) total = total + sums[j];
-    const float rr = declared_rsqrt(total / static_cast<float>(n) + v.eps);
-#pragma unroll
-    for (unsigned k = 0; k < chunk_k; ++k)
-        if (k < k_count) norm_emit_weight(v, v.out, v.codes, v.deltas, v.sums, r, c0 + k * wave + l, c0 / 32U + k, y[k], rr, w[k]);
-}
 bool norm_ilp_enabled() {
     return norm_ilp();  // default on, STRIX_DS41_NORM_ILP=0 off (ds41_exact_flags.hpp)
-}
-
-// Few rows, out not overlapping the input: block (c, r) recomputes the row's sum of squares exactly as
-// norm_kernel (one wave per chunk, same order, same bits) and writes only chunk c, its 32-value groups
-// spread over the block's waves; the row's work runs on `chunks` CUs instead of one.
-__device__ __forceinline__ void norm_split_body(const NormView& v, const float* __restrict__ x, const float* __restrict__ hc_stream,
-                                                float* __restrict__ out, std::int8_t* __restrict__ codes, float* __restrict__ deltas,
-                                                std::int32_t* __restrict__ sums_out) {
-    __shared__ float sums[32];
-    const unsigned c = threadIdx.x / wave, l = threadIdx.x % wave, r = blockIdx.y, n = v.n, cb = blockIdx.x;
-    const unsigned chunks = blockDim.x / wave, c0 = c * chunk, len = c0 + chunk < n ? chunk : n - c0, k_count = len / wave;
-    float pre[hc_copies];
-    collapse_pre(v.mixes, r, pre);
-    float acc = 0.0F;
-#pragma unroll
-    for (unsigned k = 0; k < chunk_k; ++k)
-        if (k < k_count) {
-            const float xv = norm_input(x, v.x_stride, hc_stream, n, r, c0 + k * wave + l, pre);
-            acc = acc + xv * xv;
-        }
-    acc = butterfly(acc);
-    if (l == 0) sums[c] = acc;
-    __syncthreads();
-    float total = 0.0F;
-    for (unsigned j = 0; j < chunks; ++j) total = total + sums[j];
-    const float rr = declared_rsqrt(total / static_cast<float>(n) + v.eps);
-    const unsigned b0 = cb * chunk, groups = (b0 + chunk < n ? chunk : n - b0) / wave;
-    for (unsigned gg = c; gg < groups; gg += chunks) {
-        const unsigned i = b0 + gg * wave + l;
-        norm_emit(v, out, codes, deltas, sums_out, r, i, b0 / 32U + gg, norm_input(x, v.x_stride, hc_stream, n, r, i, pre), rr);
-    }
-}
-__global__ __launch_bounds__(1024) void norm_split_kernel(NormView v) {
-    norm_split_body(v, v.x, v.hc_stream, v.out, v.codes, v.deltas, v.sums);
 }
 
 // ---- hyper-connection site: expansion + mixes + Sinkhorn + collapse + norm + A8 in one launch -------
@@ -385,9 +303,8 @@ __device__ __forceinline__ void site_body(const HcSiteView& v, auto sub, const f
         if (l == 0) sq[cc] = acc;
     }
     __syncthreads();
-    float total = 0.0F;
-    for (unsigned j = 0; j < norm_chunks; ++j) total = total + sq[j];
-    const float rr = declared_rsqrt(total / static_cast<float>(H) + v.norm_eps);
+    const float rr = ops::norm::rmsnorm_chunk_factor(sq, norm_chunks, H, v.norm_eps,
+                                                      [](float x) { return declared_rsqrt(x); });
     const unsigned b0 = cb * chunk;
     for (unsigned gg = w; gg < chunk_k; gg += site_waves) {
         const unsigned i = b0 + gg * wave + l;
@@ -764,9 +681,8 @@ __device__ __forceinline__ void site_fast_norm(const HcSiteView& v, auto sub, co
         wt[q] = v.norm_weight[b0 + gg * wave + l];
     }
     __syncthreads();
-    float total = 0.0F;
-    for (unsigned j = 0; j < norm_chunks; ++j) total = total + sq[j];
-    const float rr = declared_rsqrt(total / static_cast<float>(H) + v.norm_eps);
+    const float rr = ops::norm::rmsnorm_chunk_factor(sq, norm_chunks, H, v.norm_eps,
+                                                      [](float x) { return declared_rsqrt(x); });
 #pragma unroll
     for (unsigned q = 0; q < site_norm_groups_max; ++q) {
         const unsigned gg = w + q * site_waves;
@@ -843,14 +759,8 @@ __global__ __launch_bounds__(256) void inverse_rope_a8_kernel(InverseRopeA8View 
 // One wave per W consecutive output rows (one group of the grouped site), lane l takes the 32-weight
 // groups l, l + 32, ... in ascending order with the next group's weights in flight; each group term is
 // float(integer dot) * (scale * delta), the integer dot by sudot4 (exact, so its order is free).
-struct Q8Raw { unsigned short d; int q[8]; };
-__device__ __forceinline__ Q8Raw load_q8(const std::uint8_t* __restrict__ row, unsigned g) {
-    Q8Raw raw;
-    const std::uint8_t* block = row + g * 34U;
-    __builtin_memcpy(&raw.d, block, 2);
-    __builtin_memcpy(raw.q, block + 2, 32);
-    return raw;
-}
+using q8_rows::block_a8::Q8Raw;
+using q8_rows::block_a8::load_q8;
 // CB4: 4 words of 4-bit indices (byte j: weight j low nibble, weight j + 16 high nibble) to the 8 words of int8 codes
 // of the equivalent Q8_0 block, by byte permutes of the 16-entry table (entries 0-7 in t0/t1, 8-15 in t2/t3).
 __device__ __forceinline__ unsigned cb4_lookup(unsigned idx, const unsigned* t) {
@@ -915,103 +825,28 @@ __device__ __forceinline__ Q8Raw load_weights(const std::uint8_t* __restrict__ r
         return raw;
     }
 }
-__device__ __forceinline__ int dot32(const int* q, const int4& x0, const int4& x1) {
-    int d = 0;
-    d = STRIX_HIP_SUDOT4(true, q[0], true, x0.x, d, false);
-    d = STRIX_HIP_SUDOT4(true, q[1], true, x0.y, d, false);
-    d = STRIX_HIP_SUDOT4(true, q[2], true, x0.z, d, false);
-    d = STRIX_HIP_SUDOT4(true, q[3], true, x0.w, d, false);
-    d = STRIX_HIP_SUDOT4(true, q[4], true, x1.x, d, false);
-    d = STRIX_HIP_SUDOT4(true, q[5], true, x1.y, d, false);
-    d = STRIX_HIP_SUDOT4(true, q[6], true, x1.z, d, false);
-    d = STRIX_HIP_SUDOT4(true, q[7], true, x1.w, d, false);
-    return d;
-}
-constexpr unsigned q8_waves = 8;
-template <unsigned MaxRows, unsigned W, unsigned P = 0>
-__device__ __forceinline__ void q8_0_a8_body(const Q8A8View& v, const std::uint8_t* __restrict__ weight,
-                                             const std::int8_t* __restrict__ codes, const float* __restrict__ deltas,
-                                             float* __restrict__ out, unsigned bx) {
-    const unsigned wave_index = bx * q8_waves + threadIdx.x / wave, l = threadIdx.x % wave;
-    const unsigned o0 = wave_index * W;
-    if (o0 >= v.count) return;
-    constexpr unsigned block_bytes = packed_block_bytes<P>;
-    const unsigned* table = v.table;
-    const unsigned rows = v.rows, groups = v.width / 32U, row_bytes = (v.row_width ? v.row_width : v.width) / 32U * block_bytes;
-    const unsigned grp = o0 / v.per_group;
-    const signed char* xg = reinterpret_cast<const signed char*>(codes) + static_cast<std::size_t>(grp) * v.width;
-    const float* dg = deltas + static_cast<std::size_t>(grp) * groups;
-    const std::uint8_t* wbase = weight + v.k_offset / 32U * block_bytes;
-    const std::uint8_t* wrow[W];
-#pragma unroll
-    for (unsigned w = 0; w < W; ++w) wrow[w] = wbase + static_cast<std::size_t>(v.first + min(o0 + w, v.count - 1U)) * row_bytes;
-    float acc[W][MaxRows];
-#pragma unroll
-    for (unsigned w = 0; w < W; ++w)
-#pragma unroll
-        for (unsigned r = 0; r < MaxRows; ++r) acc[w][r] = 0.0F;
-    Q8Raw current[W];
-    if (l < groups)
-#pragma unroll
-        for (unsigned w = 0; w < W; ++w) current[w] = load_weights<P>(wrow[w], l, table);
-    for (unsigned g = l; g < groups; g += wave) {
-        const bool more = g + wave < groups;
-        Q8Raw next[W];
-        if (more)
-#pragma unroll
-            for (unsigned w = 0; w < W; ++w) next[w] = load_weights<P>(wrow[w], g + wave, table);
-        int4 x0[MaxRows], x1[MaxRows];
-        float delta[MaxRows];
-#pragma unroll
-        for (unsigned r = 0; r < MaxRows; ++r)
-            if (r < rows) {
-                const auto* x = reinterpret_cast<const int4*>(xg + static_cast<std::size_t>(r) * v.x_stride + 32U * g);
-                x0[r] = x[0]; x1[r] = x[1];
-                delta[r] = dg[static_cast<std::size_t>(r) * (v.x_stride / 32U) + g];
-            }
-#pragma unroll
-        for (unsigned w = 0; w < W; ++w) {
-            const float scale = f16_to_float(current[w].d);
-#pragma unroll
-            for (unsigned r = 0; r < MaxRows; ++r)
-                if (r < rows) acc[w][r] = acc[w][r] + static_cast<float>(dot32(current[w].q, x0[r], x1[r])) * (scale * delta[r]);
-        }
-        if (more)
-#pragma unroll
-            for (unsigned w = 0; w < W; ++w) current[w] = next[w];
+using q8_rows::block_a8::q8_waves;
+using q8_rows::block_a8::q8_staged_outputs;
+
+template <unsigned P>
+struct LayerBlockA8 {
+    static constexpr unsigned block_bytes = packed_block_bytes<P>;
+    static constexpr bool lane_zero = false;
+    __device__ static unsigned stride(const Q8A8View& v) { return (v.row_width ? v.row_width : v.width) / 32U * block_bytes; }
+    __device__ static Q8Raw load(const std::uint8_t* row, unsigned g, const unsigned* table) { return load_weights<P>(row, g, table); }
+    __device__ static float scale(unsigned short d) { return f16_to_float(d); }
+    __device__ static void quantize(float x, unsigned lane, std::int8_t* code, float* delta, std::int32_t* sums) {
+        a8_group(x, lane, code, delta, sums);
     }
-    constexpr unsigned block_outputs = q8_waves * W;
-    __shared__ float tile[MaxRows][block_outputs];  // the block's outputs, for their A8
-#pragma unroll
-    for (unsigned w = 0; w < W; ++w)
-#pragma unroll
-        for (unsigned r = 0; r < MaxRows; ++r) {
-            const float total = butterfly(acc[w][r]);
-            if (l == w * MaxRows + r && r < rows && o0 + w < v.count) {
-                float* y = out + static_cast<std::size_t>(r) * v.out_stride + o0 + w;
-                *y = v.accumulate ? *y + total : total;
-            }
-            if constexpr (block_outputs % 32U == 0U)
-                if (v.a8_codes && l == 0 && r < rows) tile[r][threadIdx.x / wave * W + w] = total;
-        }
-    if constexpr (block_outputs % 32U == 0U) {
-        if (!v.a8_codes) return;  // uniform over the launch; every wave of the block is valid (count % block_outputs == 0)
-        __syncthreads();
-        constexpr unsigned per_row = block_outputs / 32U;
-        for (unsigned j = threadIdx.x / wave; j < rows * per_row; j += q8_waves) {
-            const unsigned r = j / per_row, g = j % per_row, o = bx * block_outputs + 32U * g + l;
-            const std::size_t gi = static_cast<std::size_t>(r) * (v.count / 32U) + o / 32U;
-            a8_group(tile[r][32U * g + l], l, v.a8_codes + static_cast<std::size_t>(r) * v.count + o, v.a8_deltas + gi, v.a8_sums + gi);
-        }
-    }
-}
+};
+
 template <unsigned MaxRows, unsigned W, unsigned P = 0>
 __global__ __launch_bounds__(32 * q8_waves) void q8_0_a8_kernel(Q8A8View v) {
-    q8_0_a8_body<MaxRows, W, P>(v, v.weight, v.codes, v.deltas, v.out, blockIdx.x);
+    q8_rows::block_a8::direct<MaxRows, W, LayerBlockA8<P>>(v, v.weight, v.codes, v.deltas, v.out, blockIdx.x);
 }
 template <unsigned MaxRows, unsigned W, unsigned P = 0>
 __global__ __launch_bounds__(32 * q8_waves) void q8_0_a8_ready_kernel(Q8A8View v, dist::ProducerStage stage) {
-    q8_0_a8_body<MaxRows, W, P>(v, v.weight, v.codes, v.deltas, v.out, blockIdx.x);
+    q8_rows::block_a8::direct<MaxRows, W, LayerBlockA8<P>>(v, v.weight, v.codes, v.deltas, v.out, blockIdx.x);
     // Body returns (including padding waves) reconverge here. Every lane
     // releases its own stores before the last block publishes the TX token.
     dist::publish_staged_view(stage, gridDim.x);
@@ -1019,98 +854,17 @@ __global__ __launch_bounds__(32 * q8_waves) void q8_0_a8_ready_kernel(Q8A8View v
 // Two sites in one launch: the first a_blocks blocks are site a's, the rest site b's (each output the bits of its own launch).
 template <unsigned MaxRows, unsigned W, unsigned P = 0>
 __global__ __launch_bounds__(32 * q8_waves) void q8_0_a8_pair_kernel(Q8A8View a, Q8A8View b, unsigned a_blocks) {
-    if (blockIdx.x < a_blocks) q8_0_a8_body<MaxRows, W, P>(a, a.weight, a.codes, a.deltas, a.out, blockIdx.x);
-    else q8_0_a8_body<MaxRows, W, P>(b, b.weight, b.codes, b.deltas, b.out, blockIdx.x - a_blocks);
+    if (blockIdx.x < a_blocks) q8_rows::block_a8::direct<MaxRows, W, LayerBlockA8<P>>(a, a.weight, a.codes, a.deltas, a.out, blockIdx.x);
+    else q8_rows::block_a8::direct<MaxRows, W, LayerBlockA8<P>>(b, b.weight, b.codes, b.deltas, b.out, blockIdx.x - a_blocks);
 }
 
-// 5-8 rows: the block's 8 waves (q8_staged_outputs outputs of one group, q8_wave_outputs per wave)
-// share the activations, staged in LDS by chunks of q8_stage_groups groups. A chunk starts at a multiple
-// of 32 groups, so lane l still takes its groups l, l + 32, ... of every output in ascending order.
-constexpr unsigned q8_stage_groups = 128, q8_wave_outputs = 4, q8_staged_outputs = q8_waves * q8_wave_outputs;
-template <unsigned P = 0>
-__device__ __forceinline__ void q8_0_a8_staged_body(const Q8A8View& v, const std::uint8_t* __restrict__ weight,
-                                                    const std::int8_t* __restrict__ codes, const float* __restrict__ deltas,
-                                                    float* __restrict__ out) {
-    __shared__ int4 xs[max_rows * q8_stage_groups * 2];
-    __shared__ float ds[max_rows * q8_stage_groups];
-    const unsigned w = threadIdx.x / wave, l = threadIdx.x % wave, o0 = blockIdx.x * q8_staged_outputs;
-    constexpr unsigned block_bytes = packed_block_bytes<P>;
-    const unsigned* table = v.table;
-    const unsigned rows = v.rows, groups = v.width / 32U, row_bytes = (v.row_width ? v.row_width : v.width) / 32U * block_bytes;
-    const unsigned grp = o0 / v.per_group;
-    const signed char* xg = reinterpret_cast<const signed char*>(codes) + static_cast<std::size_t>(grp) * v.width;
-    const float* dg = deltas + static_cast<std::size_t>(grp) * groups;
-    const std::uint8_t* wbase = weight + v.k_offset / 32U * block_bytes;
-    float acc[q8_wave_outputs][max_rows];
-#pragma unroll
-    for (unsigned j = 0; j < q8_wave_outputs; ++j)
-#pragma unroll
-        for (unsigned r = 0; r < max_rows; ++r) acc[j][r] = 0.0F;
-    for (unsigned c0 = 0; c0 < groups; c0 += q8_stage_groups) {
-        const unsigned cg = groups - c0 < q8_stage_groups ? groups - c0 : q8_stage_groups;
-        __syncthreads();
-        for (unsigned i = threadIdx.x; i < rows * cg * 2U; i += blockDim.x) {
-            const unsigned r = i / (cg * 2U), q = i % (cg * 2U);
-            xs[r * q8_stage_groups * 2U + q] =
-                reinterpret_cast<const int4*>(xg + static_cast<std::size_t>(r) * v.x_stride + 32U * c0)[q];
-        }
-        for (unsigned i = threadIdx.x; i < rows * cg; i += blockDim.x) {
-            const unsigned r = i / cg, q = i % cg;
-            ds[r * q8_stage_groups + q] = dg[static_cast<std::size_t>(r) * (v.x_stride / 32U) + c0 + q];
-        }
-        __syncthreads();
-#pragma unroll
-        for (unsigned j = 0; j < q8_wave_outputs; ++j) {
-            const unsigned o = o0 + w * q8_wave_outputs + j;
-            const std::uint8_t* wrow = wbase + static_cast<std::size_t>(v.first + (o < v.count ? o : v.count - 1U)) * row_bytes;
-            unsigned g = c0 + l;
-            Q8Raw current;
-            if (g < c0 + cg) current = load_weights<P>(wrow, g, table);
-            for (; g < c0 + cg; g += wave) {
-                const bool more = g + wave < c0 + cg;
-                Q8Raw next;
-                if (more) next = load_weights<P>(wrow, g + wave, table);
-                const float scale = f16_to_float(current.d);
-                const unsigned q = g - c0;
-#pragma unroll
-                for (unsigned r = 0; r < max_rows; ++r)
-                    if (r < rows) {
-                        const int4 x0 = xs[r * q8_stage_groups * 2U + 2U * q], x1 = xs[r * q8_stage_groups * 2U + 2U * q + 1U];
-                        acc[j][r] = acc[j][r] + static_cast<float>(dot32(current.q, x0, x1)) * (scale * ds[r * q8_stage_groups + q]);
-                    }
-                if (more) current = next;
-            }
-        }
-    }
-    __shared__ float tile[max_rows][q8_staged_outputs];  // the block's outputs, for their A8
-#pragma unroll
-    for (unsigned j = 0; j < q8_wave_outputs; ++j) {
-        const unsigned o = o0 + w * q8_wave_outputs + j;
-#pragma unroll
-        for (unsigned r = 0; r < max_rows; ++r) {
-            const float total = butterfly(acc[j][r]);
-            if (l == j * max_rows + r && r < rows && o < v.count) {
-                float* y = out + static_cast<std::size_t>(r) * v.out_stride + o;
-                *y = v.accumulate ? *y + total : total;
-            }
-            if (v.a8_codes && l == 0 && r < rows) tile[r][w * q8_wave_outputs + j] = total;
-        }
-    }
-    static_assert(q8_staged_outputs == 32U, "one A8 group per staged block");
-    if (!v.a8_codes) return;
-    __syncthreads();
-    for (unsigned r = w; r < rows; r += q8_waves) {
-        const std::size_t gi = static_cast<std::size_t>(r) * (v.count / 32U) + o0 / 32U;
-        a8_group(tile[r][l], l, v.a8_codes + static_cast<std::size_t>(r) * v.count + o0 + l, v.a8_deltas + gi, v.a8_sums + gi);
-    }
-}
 template <unsigned P = 0>
 __global__ __launch_bounds__(32 * q8_waves) void q8_0_a8_staged_kernel(Q8A8View v) {
-    q8_0_a8_staged_body<P>(v, v.weight, v.codes, v.deltas, v.out);
+    q8_rows::block_a8::staged<max_rows, LayerBlockA8<P>>(v, v.weight, v.codes, v.deltas, v.out);
 }
 template <unsigned P = 0>
 __global__ __launch_bounds__(32 * q8_waves) void q8_0_a8_staged_ready_kernel(Q8A8View v, dist::ProducerStage stage) {
-    q8_0_a8_staged_body<P>(v, v.weight, v.codes, v.deltas, v.out);
+    q8_rows::block_a8::staged<max_rows, LayerBlockA8<P>>(v, v.weight, v.codes, v.deltas, v.out);
     dist::publish_staged_view(stage, gridDim.x);
 }
 
@@ -2332,7 +2086,7 @@ namespace {
 std::uint32_t fp8_outputs_per_wave = 0;  // 0: STRIX_DS41_FP8_W or 1
 
 void enqueue_fp8_a8(const Q8A8View& view, hipStream_t q) {
-    require(view.scales && !view.planar && view.rows <= 16U, "native FP8 x A8 site: scales, interleaved rows, 1..16 rows");
+    require(view.scales && !view.planar && view.rows <= site_part_rows, "native FP8 x A8 site: scales, interleaved rows, 1..16 rows");
     if (view.rows > max_rows) {
         launch_fp8_a8<16, 1>(view, q);
         hip_check(hipGetLastError(), "native FP8 x A8 sixteen-row launch");
@@ -2370,7 +2124,7 @@ static Q8A8View checked_q8_0_a8(const Q8A8View& v) {
     require(v.packed == 0U || (v.packed >= 4U && v.packed <= 6U), "Q8_0 x A8 site: packed must be 0, 4, 5 or 6");
     require(!v.planar || v.packed != 0U, "Q8_0 x A8 site: planar needs packed rows");
     require(!v.planar, "Q8_0 x A8 site: no planar packed kernel is registered yet");
-    require(v.weight && v.codes && v.deltas && v.out && v.count && v.width && v.width % 32U == 0 && v.rows >= 1 && v.rows <= 16U &&
+    require(v.weight && v.codes && v.deltas && v.out && v.count && v.width && v.width % 32U == 0 && v.rows >= 1 && v.rows <= site_part_rows &&
                 v.x_stride % 32U == 0 && view.count % view.per_group == 0 && reinterpret_cast<std::uintptr_t>(v.codes) % 16U == 0 &&
                 (v.rows == 1 || v.x_stride >= (view.count / view.per_group) * v.width) &&
                 (!v.row_width || (v.row_width % 32U == 0 && v.k_offset % 32U == 0 && v.k_offset + v.width <= v.row_width &&
@@ -2383,7 +2137,7 @@ static Q8A8View checked_q8_0_a8(const Q8A8View& v) {
 
 void enqueue_q8_0_a8(const Q8A8View& v, void* stream) {
     // More than site_part_rows rows (Q8_0, packed and native FP8 rows alike: a part offsets only the activation rows
-    // and the outputs): parts, each the launch a view of only those rows makes, then the output A8 over all rows.
+    // and the outputs): parts of at most 16 rows, each the launch a view of only those rows makes, then the output A8 over all rows.
     if (v.rows > site_part_rows) {
         require(v.codes && v.deltas && v.out && v.x_stride % 32U == 0 &&
                     (!v.a8_codes || (v.a8_deltas && v.a8_sums && !v.accumulate && v.count % 32U == 0 && v.out_stride == v.count)),
@@ -3454,7 +3208,7 @@ bool enqueue_fast_a8(const Q8A8DensePrefillView& v, unsigned groups, const std::
     d.batch_in = v.width;
     d.batch_out = v.count;
     d.batch_weight_bytes = std::size_t{v.count} * d.row_bytes;
-    if (!q::supported(d)) return false;
+    if (!q::supported_a8(d)) return false;
     const q::A8Output dst{v.a8_codes, v.a8_deltas, v.a8_sums, v.a8_stride};
     if (up) q::enqueue_a8<true>(d, dst, up, limit, as_stream(stream));
     else q::enqueue_a8<false>(d, dst, nullptr, limit, as_stream(stream));
@@ -3475,24 +3229,26 @@ bool enqueue_q8_0_a8_fast_core(const Q8A8DensePrefillView& v, void* stream) {
 // transform is the flash prologue's rope512 (rope_pair on pairs (d, d + 1), d = o % 512 >= 448, pair (d - 448) / 2,
 // the row's table), so image = to_bf16(rope(q)) with the bits query16 + frag_from_f32 produced from the FP32 q.
 struct QbRopeImage {
-    using Args = const attn::RopeRow*;
+    using Args = attn::RopeRows;
     static constexpr strix::attn_core::tile::Operand kOp = strix::attn_core::tile::Operand::bf16;
     static __device__ __forceinline__ void pair(const Args& rope, unsigned r, unsigned o, float& x0, float& x1) {
         const unsigned d = o % attn::kHeadDim;
         if (d < attn::kHeadDim - attn::kRopeDim) return;
         const unsigned p = (d - (attn::kHeadDim - attn::kRopeDim)) / 2U;
-        attn::rope_pair(x0, x1, rope[r].c[p], rope[r].s[p], false);
+        float c, s;
+        rope[r].pair(p, c, s);
+        attn::rope_pair(x0, x1, c, s, false);
     }
 };
-bool enqueue_q_b_rope_image(const Q8A8DensePrefillView& v, std::uint16_t* image, const void* rope, void* stream) {
+bool enqueue_q_b_rope_image(const Q8A8DensePrefillView& v, std::uint16_t* image, attn::RopeRows rope, void* stream) {
     static strix::lever_cache<unsigned> min_rows_cache{[] { return fast_profile::dense_min_rows(); }};
     const unsigned min_rows = min_rows_cache.get();
     namespace q8a8 = strix::core::f16_dense_tall::q8a8;
     const q8a8::View f = fast_dense_view(v);
-    if (!fast_dense_on() || rope == nullptr || v.k_parts != 1U || v.a8_codes != nullptr || v.rows < min_rows ||
+    if (!fast_dense_on() || (!rope.rows && !rope.positions) || v.k_parts != 1U || v.a8_codes != nullptr || v.rows < min_rows ||
         v.count % attn::kHeadDim != 0U || !q8a8::supported_image(f, image))
         return false;
-    q8a8::enqueue_image<QbRopeImage>(f, image, static_cast<const attn::RopeRow*>(rope), as_stream(stream));
+    q8a8::enqueue_image<QbRopeImage>(f, image, rope, as_stream(stream));
     hip_check(hipGetLastError(), "Q8_0 x A8 FP16 dense q image launch");
     return true;
 }

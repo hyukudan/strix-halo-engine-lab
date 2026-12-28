@@ -32,6 +32,7 @@ struct LaunchRoute {
     bool rtx_assets;
     LaunchKind kind;
     std::string_view leader_port;
+    bool text_prompt = false;
 
     [[nodiscard]] bool matches(const model_registry::Entry& entry, bool serving,
                                std::string_view requested_backend) const {

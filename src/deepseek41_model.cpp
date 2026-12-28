@@ -2,6 +2,7 @@
 
 #include "strix/model_content_hash.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/serve/json.hpp"
 #include "strix/weight/hybrid_rot_lut_agreement.hpp"
 
 #include <algorithm>
@@ -22,181 +23,32 @@ void require(bool condition, const std::string& message) {
     if (!condition) fail(message);
 }
 
-// ---- strict JSON (objects, arrays, strings, numbers, true/false/null) ----
+// ---- strict JSON (via shared strix::serve::Json) ----
 
-struct Json {
-    enum class Kind : std::uint8_t { null, boolean, number, string, array, object } kind = Kind::null;
-    bool boolean = false;
-    double number = 0.0;
-    bool integral = false;  // written without fraction or exponent
-    std::int64_t integer = 0;
-    std::string text;
-    std::vector<Json> items;
-    struct Member;
-    std::vector<Member> members;
+using serve::Json;
 
-    const Json* find(std::string_view key) const;
-};
-struct Json::Member {
-    std::string first;
-    Json second;
-};
-const Json* Json::find(std::string_view key) const {
-    for (const auto& [name, value] : members)
-        if (name == key) return &value;
-    return nullptr;
+Json parse_strict_json(std::string_view text) {
+    try {
+        return serve::parse_json_unique(text);
+    } catch (const serve::JsonError& error) {
+        fail(std::string("config JSON: ") + error.what());
+    }
 }
 
-class JsonParser {
-public:
-    explicit JsonParser(std::string_view text) : text_(text) {}
-    Json parse() {
-        Json value = parse_value(0);
-        skip_space();
-        require(pos_ == text_.size(), "config JSON has trailing bytes");
-        return value;
-    }
-
-private:
-    void skip_space() {
-        while (pos_ < text_.size() && (text_[pos_] == ' ' || text_[pos_] == '\n' || text_[pos_] == '\r' || text_[pos_] == '\t'))
-            ++pos_;
-    }
-    char peek() {
-        skip_space();
-        require(pos_ < text_.size(), "config JSON ends early");
-        return text_[pos_];
-    }
-    void expect(char c) {
-        require(peek() == c, std::string("config JSON expected '") + c + "'");
-        ++pos_;
-    }
-    bool literal(std::string_view word) {
-        if (text_.substr(pos_, word.size()) != word) return false;
-        pos_ += word.size();
-        return true;
-    }
-    Json parse_value(int depth) {
-        require(depth < 32, "config JSON nests too deeply");
-        Json value;
-        const char c = peek();
-        if (c == '{') {
-            value.kind = Json::Kind::object;
-            ++pos_;
-            std::set<std::string> seen;
-            if (peek() == '}') { ++pos_; return value; }
-            for (;;) {
-                require(peek() == '"', "config JSON object key must be a string");
-                std::string key = parse_string();
-                require(seen.insert(key).second, "config JSON duplicate key " + key);
-                expect(':');
-                value.members.push_back({std::move(key), parse_value(depth + 1)});
-                if (peek() == ',') { ++pos_; continue; }
-                expect('}');
-                return value;
-            }
-        }
-        if (c == '[') {
-            value.kind = Json::Kind::array;
-            ++pos_;
-            if (peek() == ']') { ++pos_; return value; }
-            for (;;) {
-                value.items.push_back(parse_value(depth + 1));
-                if (peek() == ',') { ++pos_; continue; }
-                expect(']');
-                return value;
-            }
-        }
-        if (c == '"') {
-            value.kind = Json::Kind::string;
-            value.text = parse_string();
-            return value;
-        }
-        if (literal("true")) { value.kind = Json::Kind::boolean; value.boolean = true; return value; }
-        if (literal("false")) { value.kind = Json::Kind::boolean; return value; }
-        if (literal("null")) return value;
-        return parse_number();
-    }
-    std::string parse_string() {
-        expect('"');
-        std::string out;
-        for (;;) {
-            require(pos_ < text_.size(), "config JSON unterminated string");
-            const char c = text_[pos_++];
-            if (c == '"') return out;
-            require(static_cast<unsigned char>(c) >= 0x20U, "config JSON control character in string");
-            if (c != '\\') { out.push_back(c); continue; }
-            require(pos_ < text_.size(), "config JSON bad escape");
-            const char e = text_[pos_++];
-            switch (e) {
-            case '"': case '\\': case '/': out.push_back(e); break;
-            case 'b': out.push_back('\b'); break;
-            case 'f': out.push_back('\f'); break;
-            case 'n': out.push_back('\n'); break;
-            case 'r': out.push_back('\r'); break;
-            case 't': out.push_back('\t'); break;
-            case 'u': {
-                require(pos_ + 4 <= text_.size(), "config JSON bad \\u escape");
-                unsigned code = 0;
-                const auto r = std::from_chars(text_.data() + pos_, text_.data() + pos_ + 4, code, 16);
-                require(r.ec == std::errc{} && r.ptr == text_.data() + pos_ + 4, "config JSON bad \\u escape");
-                pos_ += 4;
-                // Keys and values used here are ASCII; keep other code points as UTF-8 (BMP only).
-                if (code < 0x80U) {
-                    out.push_back(static_cast<char>(code));
-                } else if (code < 0x800U) {
-                    out.push_back(static_cast<char>(0xC0U | (code >> 6)));
-                    out.push_back(static_cast<char>(0x80U | (code & 0x3FU)));
-                } else {
-                    out.push_back(static_cast<char>(0xE0U | (code >> 12)));
-                    out.push_back(static_cast<char>(0x80U | ((code >> 6) & 0x3FU)));
-                    out.push_back(static_cast<char>(0x80U | (code & 0x3FU)));
-                }
-                break;
-            }
-            default: fail("config JSON bad escape");
-            }
-        }
-    }
-    Json parse_number() {
-        const std::size_t begin = pos_;
-        if (pos_ < text_.size() && text_[pos_] == '-') ++pos_;
-        bool digits = false, integral = true;
-        while (pos_ < text_.size()) {
-            const char c = text_[pos_];
-            if (c >= '0' && c <= '9') { digits = true; ++pos_; continue; }
-            if (c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') { integral = false; ++pos_; continue; }
-            break;
-        }
-        require(digits, "config JSON invalid value");
-        const char* first = text_.data() + begin;
-        const char* last = text_.data() + pos_;
-        Json value;
-        value.kind = Json::Kind::number;
-        const auto r = std::from_chars(first, last, value.number);
-        require(r.ec == std::errc{} && r.ptr == last && std::isfinite(value.number), "config JSON invalid number");
-        if (integral) {
-            const auto ri = std::from_chars(first, last, value.integer);
-            require(ri.ec == std::errc{} && ri.ptr == last, "config JSON integer out of range");
-            value.integral = true;
-        }
-        return value;
-    }
-
-    std::string_view text_;
-    std::size_t pos_ = 0;
-};
-
 const Json& member(const Json& object, std::string_view key) {
-    require(object.kind == Json::Kind::object, "config JSON expected an object");
+    require(object.is_object(), "config JSON expected an object");
     const auto* value = object.find(key);
     require(value != nullptr, "config JSON missing key " + std::string(key));
     return *value;
 }
 std::uint64_t as_u64(const Json& value, std::string_view key) {
-    require(value.kind == Json::Kind::number && value.integral && value.integer >= 0,
+    require(value.is_number(), "config " + std::string(key) + " must be a non-negative integer");
+    const auto& src = value.number_source();
+    std::int64_t integer = 0;
+    const auto r = std::from_chars(src.data(), src.data() + src.size(), integer);
+    require(r.ec == std::errc{} && r.ptr == src.data() + src.size() && integer >= 0,
             "config " + std::string(key) + " must be a non-negative integer");
-    return static_cast<std::uint64_t>(value.integer);
+    return static_cast<std::uint64_t>(integer);
 }
 std::uint32_t as_u32(const Json& value, std::string_view key) {
     const auto v = as_u64(value, key);
@@ -204,22 +56,28 @@ std::uint32_t as_u32(const Json& value, std::string_view key) {
     return static_cast<std::uint32_t>(v);
 }
 double as_f64(const Json& value, std::string_view key) {
-    require(value.kind == Json::Kind::number, "config " + std::string(key) + " must be a number");
-    return value.number;
+    require(value.is_number(), "config " + std::string(key) + " must be a number");
+    try {
+        const double v = value.as_double();
+        require(std::isfinite(v), "config " + std::string(key) + " must be a finite number");
+        return v;
+    } catch (const serve::JsonError&) {
+        fail("config " + std::string(key) + " must be a number");
+    }
 }
 std::string as_text(const Json& value, std::string_view key) {
-    require(value.kind == Json::Kind::string, "config " + std::string(key) + " must be a string");
-    return value.text;
+    require(value.is_string(), "config " + std::string(key) + " must be a string");
+    return value.as_string();
 }
 bool as_bool(const Json& value, std::string_view key) {
-    require(value.kind == Json::Kind::boolean, "config " + std::string(key) + " must be a boolean");
-    return value.boolean;
+    require(value.is_bool(), "config " + std::string(key) + " must be a boolean");
+    return value.as_bool();
 }
 template <typename T>
 std::vector<T> as_vector(const Json& value, std::string_view key) {
-    require(value.kind == Json::Kind::array, "config " + std::string(key) + " must be an array");
+    require(value.is_array(), "config " + std::string(key) + " must be an array");
     std::vector<T> out;
-    for (const auto& item : value.items) out.push_back(static_cast<T>(sizeof(T) == 4 ? as_u32(item, key) : as_u64(item, key)));
+    for (const auto& item : value.as_array()) out.push_back(static_cast<T>(sizeof(T) == 4 ? as_u32(item, key) : as_u64(item, key)));
     return out;
 }
 
@@ -405,43 +263,54 @@ void cross_check(const gguf::FileInfo& info, const Config& c) {
     require(meta(info, "tokenizer.ggml.tokens").array_length.value_or(0) == c.vocab_size, "tokenizer size differs from vocab_size");
 }
 
-void add(std::vector<ExpectedTensor>& out, std::string name, std::vector<std::uint64_t> dims, std::uint32_t type, TensorRole role,
+void add(std::vector<ExpectedTensor>& out, std::string name, std::vector<std::uint64_t> dims, std::uint64_t type_mask, TensorRole role,
          std::int32_t layer, ResidencyPolicy residency = ResidencyPolicy::resident) {
-    out.push_back({std::move(name), std::move(dims), type, role, residency, layer});
+    out.push_back({std::move(name), std::move(dims), type_mask, role, residency, layer});
 }
 
-constexpr std::uint32_t F32 = 0, F16 = 1, Q8_0 = 8, Q2_K = 10, IQ2_XXS = 16, I8 = 24, MXFP4 = 39;
+constexpr std::uint32_t F32 = 0, F16 = 1, Q8_0 = 8, Q2_K = 10, IQ2_XXS = 16, I8 = 24, BF16 = 30, MXFP4 = 39;
+
+// Role-level allowed storage-type masks (canonical DS41 types preserved strictly; widen only as DS41 kernels decode new formats).
+constexpr std::uint64_t kF32Types = type_bit(F32);
+constexpr std::uint64_t kF16Types = type_bit(F16);
+constexpr std::uint64_t kAttnLinearTypes = type_bit(Q8_0);
+constexpr std::uint64_t kSharedExpertTypes = type_bit(Q8_0);
+constexpr std::uint64_t kTargetExpertGateUpTypes = type_bit(IQ2_XXS);
+constexpr std::uint64_t kTargetExpertDownTypes = type_bit(Q2_K);
+constexpr std::uint64_t kDraftExpertTypes = type_bit(MXFP4);
+constexpr std::uint64_t kEngramTableTypes = type_bit(I8);
+constexpr std::uint64_t kVisionTypes = type_bit(BF16);
 
 // The block layout shared by target layers and draft stages.
 void add_block(std::vector<ExpectedTensor>& out, const std::string& p, std::int32_t layer, const Config& c,
-               std::uint32_t experts, std::uint32_t expert_gate_up_type, std::uint32_t expert_down_type) {
+               std::uint32_t experts, std::uint64_t expert_gate_up_mask, std::uint64_t expert_down_mask) {
     const std::uint64_t H = c.hidden_size, hc = c.hc_mult, mix = (2U + hc) * hc, I = c.moe_intermediate_size;
     for (const char* site : {"attn", "ffn"}) {
-        add(out, p + "hc_" + site + "_fn.weight", {H * hc, mix}, F16, TensorRole::dense_projection, layer);
-        add(out, p + "hc_" + site + "_base.weight", {mix}, F32, TensorRole::dense_projection, layer);
-        add(out, p + "hc_" + site + "_scale.weight", {3}, F32, TensorRole::dense_projection, layer);
-        add(out, p + site + "_norm.weight", {H}, F32, TensorRole::normalization, layer);
+        add(out, p + "hc_" + site + "_fn.weight", {H * hc, mix}, kF16Types, TensorRole::dense_projection, layer);
+        add(out, p + "hc_" + site + "_base.weight", {mix}, kF32Types, TensorRole::dense_projection, layer);
+        add(out, p + "hc_" + site + "_scale.weight", {3}, kF32Types, TensorRole::dense_projection, layer);
+        add(out, p + site + "_norm.weight", {H}, kF32Types, TensorRole::normalization, layer);
     }
-    add(out, p + "attn_sinks.weight", {c.num_attention_heads}, F32, TensorRole::attention_projection, layer);
-    add(out, p + "attn_q_a.weight", {H, c.q_lora_rank}, Q8_0, TensorRole::attention_projection, layer);
-    add(out, p + "attn_q_a_norm.weight", {c.q_lora_rank}, F32, TensorRole::normalization, layer);
-    add(out, p + "attn_q_b.weight", {c.q_lora_rank, std::uint64_t{c.num_attention_heads} * c.head_dim}, Q8_0,
+    add(out, p + "attn_sinks.weight", {c.num_attention_heads}, kF32Types, TensorRole::attention_projection, layer);
+    add(out, p + "attn_q_a.weight", {H, c.q_lora_rank}, kAttnLinearTypes, TensorRole::attention_projection, layer);
+    add(out, p + "attn_q_a_norm.weight", {c.q_lora_rank}, kF32Types, TensorRole::normalization, layer);
+    add(out, p + "attn_q_b.weight", {c.q_lora_rank, std::uint64_t{c.num_attention_heads} * c.head_dim}, kAttnLinearTypes,
         TensorRole::attention_projection, layer);
-    add(out, p + "attn_kv.weight", {H, c.head_dim}, Q8_0, TensorRole::attention_projection, layer);
-    add(out, p + "attn_kv_a_norm.weight", {c.head_dim}, F32, TensorRole::normalization, layer);
+    add(out, p + "attn_kv.weight", {H, c.head_dim}, kAttnLinearTypes, TensorRole::attention_projection, layer);
+    add(out, p + "attn_kv_a_norm.weight", {c.head_dim}, kF32Types, TensorRole::normalization, layer);
     add(out, p + "attn_output_a.weight",
-        {std::uint64_t{c.num_attention_heads} * c.head_dim / c.o_groups, std::uint64_t{c.o_groups} * c.o_lora_rank}, Q8_0,
+        {std::uint64_t{c.num_attention_heads} * c.head_dim / c.o_groups, std::uint64_t{c.o_groups} * c.o_lora_rank}, kAttnLinearTypes,
         TensorRole::attention_projection, layer);
-    add(out, p + "attn_output_b.weight", {std::uint64_t{c.o_groups} * c.o_lora_rank, H}, Q8_0, TensorRole::attention_projection, layer);
-    add(out, p + "ffn_gate_inp.weight", {H, experts}, F32, TensorRole::moe_router, layer);
-    add(out, p + "exp_probs_b.bias", {experts}, F32, TensorRole::moe_router, layer);
-    add(out, p + "exp_probs_b_vl.bias", {experts}, F32, TensorRole::moe_router, layer);
-    add(out, p + "ffn_gate_shexp.weight", {H, I * c.n_shared_experts}, Q8_0, TensorRole::dense_projection, layer);
-    add(out, p + "ffn_up_shexp.weight", {H, I * c.n_shared_experts}, Q8_0, TensorRole::dense_projection, layer);
-    add(out, p + "ffn_down_shexp.weight", {I * c.n_shared_experts, H}, Q8_0, TensorRole::dense_projection, layer);
-    add(out, p + "ffn_gate_exps.weight", {H, I, experts}, expert_gate_up_type, TensorRole::moe_expert, layer);
-    add(out, p + "ffn_up_exps.weight", {H, I, experts}, expert_gate_up_type, TensorRole::moe_expert, layer);
-    add(out, p + "ffn_down_exps.weight", {I, H, experts}, expert_down_type, TensorRole::moe_expert, layer);
+    add(out, p + "attn_output_b.weight", {std::uint64_t{c.o_groups} * c.o_lora_rank, H}, kAttnLinearTypes, TensorRole::attention_projection, layer);
+    add(out, p + "ffn_gate_inp.weight", {H, experts}, kF32Types, TensorRole::moe_router, layer);
+    add(out, p + "exp_probs_b.bias", {experts}, kF32Types, TensorRole::moe_router, layer);
+    add(out, p + "exp_probs_b_vl.bias", {experts}, kF32Types, TensorRole::moe_router, layer);
+    add(out, p + "ffn_gate_shexp.weight", {H, I * c.n_shared_experts}, kSharedExpertTypes, TensorRole::dense_projection, layer);
+    add(out, p + "ffn_up_shexp.weight", {H, I * c.n_shared_experts}, kSharedExpertTypes, TensorRole::dense_projection, layer);
+    add(out, p + "ffn_down_shexp.weight", {I * c.n_shared_experts, H}, kSharedExpertTypes, TensorRole::dense_projection, layer);
+    add(out, p + "ffn_gate_exps.weight", {H, I, experts}, expert_gate_up_mask, TensorRole::moe_expert, layer);
+    add(out, p + "ffn_up_exps.weight", {H, I, experts}, expert_gate_up_mask, TensorRole::moe_expert, layer);
+    add(out, p + "ffn_down_exps.weight", {I, H, experts}, expert_down_mask, TensorRole::moe_expert, layer);
 }
 
 ModelManifest manifest_of(const gguf::FileInfo& info, const std::vector<ExpectedTensor>& expected, const std::string& architecture) {
@@ -458,7 +327,8 @@ ModelManifest manifest_of(const gguf::FileInfo& info, const std::vector<Expected
         require(it != by_name.end(), "unexpected tensor " + t.name);
         const auto& want = *it->second;
         require(t.dimensions == want.dimensions, "tensor " + t.name + " has unexpected dimensions");
-        require(t.ggml_type == want.ggml_type, "tensor " + t.name + " has unexpected storage type " + std::to_string(t.ggml_type));
+        require(allows_type(want.type_mask, t.ggml_type),
+                "tensor " + t.name + " has unexpected storage type " + std::to_string(t.ggml_type));
         ManifestTensor m;
         m.name = t.name;
         m.dimensions = t.dimensions;
@@ -495,7 +365,7 @@ gguf::Limits vision_reader_limits() noexcept {
 gguf::FileInfo read_file(const std::filesystem::path& path) { return gguf::read_file(path, reader_limits()); }
 
 Config parse_config_json(std::string_view json) {
-    const Json root = JsonParser(json).parse();
+    const Json root = parse_strict_json(json);
     const Json& t = member(root, "text_config");
     Config c;
     const auto u32 = [&](const char* key) { return as_u32(member(t, key), key); };
@@ -626,37 +496,37 @@ std::vector<ExpectedTensor> expected_target_tensors(const Config& c) {
     std::vector<ExpectedTensor> out;
     const auto layers = layer_attributes(c);
     const std::uint64_t H = c.hidden_size, V = c.vocab_size;
-    add(out, "token_embd.weight", {H, V}, F16, TensorRole::embedding, -1);
-    add(out, "output_norm.weight", {H}, F32, TensorRole::normalization, -1);
-    add(out, "output.weight", {H, V}, Q8_0, TensorRole::output_head, -1);
+    add(out, "token_embd.weight", {H, V}, kF16Types, TensorRole::embedding, -1);
+    add(out, "output_norm.weight", {H}, kF32Types, TensorRole::normalization, -1);
+    add(out, "output.weight", {H, V}, kAttnLinearTypes, TensorRole::output_head, -1);
     for (std::uint32_t l = 0; l < c.num_hidden_layers; ++l) {
         const auto layer = static_cast<std::int32_t>(l);
         const std::string p = "blk." + std::to_string(l) + ".";
-        add_block(out, p, layer, c, c.n_routed_experts, IQ2_XXS, Q2_K);
+        add_block(out, p, layer, c, c.n_routed_experts, kTargetExpertGateUpTypes, kTargetExpertDownTypes);
         const auto& a = layers[l];
         if (a.engram) {
             const std::size_t e = static_cast<std::size_t>(
                 std::find(c.engram_layer_ids.begin(), c.engram_layer_ids.end(), l) - c.engram_layer_ids.begin());
             require(e < c.engram_num_embeddings.size(), "Engram table rows missing for a layer");
             const std::uint64_t cols = std::uint64_t{c.engram_max_ngram_size - 1U} * c.engram_n_heads * c.engram_head_dim;
-            add(out, p + "engram_q_norm.weight", {H, c.hc_mult}, F32, TensorRole::ngram_table, layer);
-            add(out, p + "engram_k_norm.weight", {H, c.hc_mult}, F32, TensorRole::ngram_table, layer);
-            add(out, p + "engram_kv.weight", {cols, H * (c.hc_mult + 1U)}, F16, TensorRole::ngram_table, layer);
-            add(out, p + "engram_embd.weight", {c.engram_head_dim + c.engram_head_dim / 32U, c.engram_num_embeddings[e]}, I8,
+            add(out, p + "engram_q_norm.weight", {H, c.hc_mult}, kF32Types, TensorRole::ngram_table, layer);
+            add(out, p + "engram_k_norm.weight", {H, c.hc_mult}, kF32Types, TensorRole::ngram_table, layer);
+            add(out, p + "engram_kv.weight", {cols, H * (c.hc_mult + 1U)}, kF16Types, TensorRole::ngram_table, layer);
+            add(out, p + "engram_embd.weight", {c.engram_head_dim + c.engram_head_dim / 32U, c.engram_num_embeddings[e]}, kEngramTableTypes,
                 TensorRole::ngram_table, layer, ResidencyPolicy::file_backed_candidate);
         }
         if (a.kv_source) {
-            add(out, p + "attn_compressor_kv.weight", {H, c.head_dim}, F16, TensorRole::attention_projection, layer);
-            add(out, p + "attn_compressor_norm.weight", {c.head_dim}, F32, TensorRole::normalization, layer);
-            add(out, p + "indexer.attn_k.weight", {c.head_dim, c.index_head_dim}, F16, TensorRole::sparse_index, layer);
-            add(out, p + "indexer.k_norm.weight", {c.index_head_dim}, F32, TensorRole::sparse_index, layer);
+            add(out, p + "attn_compressor_kv.weight", {H, c.head_dim}, kF16Types, TensorRole::attention_projection, layer);
+            add(out, p + "attn_compressor_norm.weight", {c.head_dim}, kF32Types, TensorRole::normalization, layer);
+            add(out, p + "indexer.attn_k.weight", {c.head_dim, c.index_head_dim}, kF16Types, TensorRole::sparse_index, layer);
+            add(out, p + "indexer.k_norm.weight", {c.index_head_dim}, kF32Types, TensorRole::sparse_index, layer);
             if (a.compressor_gate)
-                add(out, p + "attn_compressor_gate.weight", {H, c.head_dim}, F16, TensorRole::attention_projection, layer);
+                add(out, p + "attn_compressor_gate.weight", {H, c.head_dim}, kF16Types, TensorRole::attention_projection, layer);
         }
         if (a.index_source) {
-            add(out, p + "indexer.attn_q_b.weight", {c.q_lora_rank, std::uint64_t{c.index_n_heads} * c.index_head_dim}, F16,
+            add(out, p + "indexer.attn_q_b.weight", {c.q_lora_rank, std::uint64_t{c.index_n_heads} * c.index_head_dim}, kF16Types,
                 TensorRole::sparse_index, layer);
-            add(out, p + "indexer.proj.weight", {H, c.index_n_heads}, F16, TensorRole::sparse_index, layer);
+            add(out, p + "indexer.proj.weight", {H, c.index_n_heads}, kF16Types, TensorRole::sparse_index, layer);
         }
     }
     return out;
@@ -671,23 +541,28 @@ std::vector<ExpectedTensor> expected_draft_tensors(const Config& c) {
         const std::string p = "mtp." + std::to_string(s) + ".";
         const auto layer = static_cast<std::int32_t>(s);
         if (s == 0) {
-            add(out, p + "main_proj.weight", {H * c.dspark_target_layer_ids.size(), H}, Q8_0, TensorRole::mtp, layer);
-            add(out, p + "main_norm.weight", {H}, F32, TensorRole::mtp, layer);
+            add(out, p + "main_proj.weight", {H * c.dspark_target_layer_ids.size(), H}, kAttnLinearTypes, TensorRole::mtp, layer);
+            add(out, p + "main_norm.weight", {H}, kF32Types, TensorRole::mtp, layer);
         }
         std::vector<ExpectedTensor> block;
-        add_block(block, p, layer, c, c.dspark_n_routed_experts, MXFP4, MXFP4);
+        add_block(block, p, layer, c, c.dspark_n_routed_experts, kDraftExpertTypes, kDraftExpertTypes);
         for (auto& t : block) {
             t.role = TensorRole::mtp;
             out.push_back(std::move(t));
         }
         if (s + 1 == stages) {
-            add(out, p + "norm.weight", {H}, F32, TensorRole::mtp, layer);
-            add(out, p + "markov_head.embed.weight", {c.dspark_markov_rank, V}, F16, TensorRole::mtp, layer);
-            add(out, p + "markov_head.head.weight", {c.dspark_markov_rank, V}, F16, TensorRole::mtp, layer);
-            add(out, p + "confidence_head.proj.weight", {H + c.dspark_markov_rank, 1}, F32, TensorRole::mtp, layer);
+            add(out, p + "norm.weight", {H}, kF32Types, TensorRole::mtp, layer);
+            add(out, p + "markov_head.embed.weight", {c.dspark_markov_rank, V}, kF16Types, TensorRole::mtp, layer);
+            add(out, p + "markov_head.head.weight", {c.dspark_markov_rank, V}, kF16Types, TensorRole::mtp, layer);
+            add(out, p + "confidence_head.proj.weight", {H + c.dspark_markov_rank, 1}, kF32Types, TensorRole::mtp, layer);
         }
     }
     return out;
+}
+
+ModelManifest validate_manifest(const gguf::FileInfo& info, const std::vector<ExpectedTensor>& expected,
+                                const std::string& architecture) {
+    return manifest_of(info, expected, architecture);
 }
 
 static TargetModel target_contract(const gguf::FileInfo& info) {
@@ -708,7 +583,8 @@ TargetModel validate_target(const gguf::FileInfo& info) {
     return model;
 }
 
-TargetModel validate_batch_target(const gguf::FileInfo& info, const weight::hybrid_rot_lut::Overlay& overlay) {
+TargetModel validate_batch_target(const gguf::FileInfo& info, const weight::hybrid_rot_lut::Overlay& overlay,
+                                  const SlimRoutedBinder& routed) {
     if (!info.find_metadata("deepseek41.slim.pack")) return validate_target(info);
     auto model = target_contract(info);
     const auto& c = model.config;
@@ -716,6 +592,12 @@ TargetModel validate_batch_target(const gguf::FileInfo& info, const weight::hybr
     for (auto& t : expected)
         if (t.role == TensorRole::moe_expert) t.dimensions = {256, 1, 1};  // One legal block, never a fallback bank.
     model.manifest = manifest_of(info, expected, "deepseek41");
+    if (routed) {  // a pack outside the GGUF binds every routed bank: the rot-lut identities of the slim manifest do not apply
+        require(!overlay.on(), "slim target: a routed-expert pack and a rot-lut overlay are mutually exclusive");
+        model.slim_banks = routed(c);
+        require(!model.slim_banks.empty(), "slim target: the routed-expert pack returned no receipt");
+        return model;
+    }
     require(overlay.on() && overlay.request().checkpoint.has_value(), "slim target requires a routed overlay");
     namespace hy = weight::hybrid_rot_lut;
     require(meta_text(info, "deepseek41.slim.pack") == hy::content_hex(overlay.content_identity()), "slim pack identity mismatch");
@@ -727,6 +609,10 @@ TargetModel validate_batch_target(const gguf::FileInfo& info, const weight::hybr
         if (t.role == TensorRole::moe_expert)
             require(ds41::hybrid_rot_lut::routed_plan_skips_gguf_bank(plan, t.name), "unbound slim bank " + t.name);
     return model;
+}
+
+TargetModel validate_routed_batch_target(const gguf::FileInfo& info, const SlimRoutedBinder& routed) {
+    return validate_batch_target(info, weight::hybrid_rot_lut::Overlay{}, routed);
 }
 
 DraftModel validate_draft(const gguf::FileInfo& info, const Config& c) {
@@ -750,31 +636,30 @@ DraftModel validate_draft(const gguf::FileInfo& info, const Config& c) {
 }
 
 std::vector<ExpectedTensor> expected_vision_tensors(const VisionConfig& c) {
-    constexpr std::uint32_t BF16 = 30;
     const std::uint64_t W = c.hidden_size, M = c.intermediate_size, P = c.projection_size;
     std::vector<ExpectedTensor> out;
-    add(out, "aligner.w1.bias", {P}, BF16, TensorRole::dense_projection, -1);
-    add(out, "aligner.w1.weight", {c.aligner_inputs(), P}, BF16, TensorRole::dense_projection, -1);
-    add(out, "aligner.w2.bias", {P}, BF16, TensorRole::dense_projection, -1);
-    add(out, "aligner.w2.weight", {P, P}, BF16, TensorRole::dense_projection, -1);
-    add(out, "image_end", {P}, BF16, TensorRole::embedding, -1);
-    add(out, "image_newline", {P}, BF16, TensorRole::embedding, -1);
-    add(out, "image_start", {P}, BF16, TensorRole::embedding, -1);
+    add(out, "aligner.w1.bias", {P}, kVisionTypes, TensorRole::dense_projection, -1);
+    add(out, "aligner.w1.weight", {c.aligner_inputs(), P}, kVisionTypes, TensorRole::dense_projection, -1);
+    add(out, "aligner.w2.bias", {P}, kVisionTypes, TensorRole::dense_projection, -1);
+    add(out, "aligner.w2.weight", {P, P}, kVisionTypes, TensorRole::dense_projection, -1);
+    add(out, "image_end", {P}, kVisionTypes, TensorRole::embedding, -1);
+    add(out, "image_newline", {P}, kVisionTypes, TensorRole::embedding, -1);
+    add(out, "image_start", {P}, kVisionTypes, TensorRole::embedding, -1);
     for (std::uint32_t l = 0; l < c.num_hidden_layers; ++l) {
         const std::string p = "vision.blocks." + std::to_string(l) + ".";
         const auto layer = static_cast<std::int32_t>(l);
-        add(out, p + "attn.wo.bias", {W}, BF16, TensorRole::attention_projection, layer);
-        add(out, p + "attn.wo.weight", {W, W}, BF16, TensorRole::attention_projection, layer);
-        add(out, p + "attn.wqkv.bias", {3U * W}, BF16, TensorRole::attention_projection, layer);
-        add(out, p + "attn.wqkv.weight", {W, 3U * W}, BF16, TensorRole::attention_projection, layer);
-        add(out, p + "mlp.w1.weight", {W, 2U * M}, BF16, TensorRole::dense_projection, layer);
-        add(out, p + "mlp.w2.weight", {M, W}, BF16, TensorRole::dense_projection, layer);
-        add(out, p + "norm1.weight", {W}, BF16, TensorRole::normalization, layer);
-        add(out, p + "norm2.weight", {W}, BF16, TensorRole::normalization, layer);
+        add(out, p + "attn.wo.bias", {W}, kVisionTypes, TensorRole::attention_projection, layer);
+        add(out, p + "attn.wo.weight", {W, W}, kVisionTypes, TensorRole::attention_projection, layer);
+        add(out, p + "attn.wqkv.bias", {3U * W}, kVisionTypes, TensorRole::attention_projection, layer);
+        add(out, p + "attn.wqkv.weight", {W, 3U * W}, kVisionTypes, TensorRole::attention_projection, layer);
+        add(out, p + "mlp.w1.weight", {W, 2U * M}, kVisionTypes, TensorRole::dense_projection, layer);
+        add(out, p + "mlp.w2.weight", {M, W}, kVisionTypes, TensorRole::dense_projection, layer);
+        add(out, p + "norm1.weight", {W}, kVisionTypes, TensorRole::normalization, layer);
+        add(out, p + "norm2.weight", {W}, kVisionTypes, TensorRole::normalization, layer);
     }
-    add(out, "vision.norm.weight", {W}, BF16, TensorRole::normalization, -1);
-    add(out, "vision.patch_embed.proj.bias", {W}, BF16, TensorRole::dense_projection, -1);
-    add(out, "vision.patch_embed.proj.weight", {c.patch_features(), W}, BF16, TensorRole::dense_projection, -1);
+    add(out, "vision.norm.weight", {W}, kVisionTypes, TensorRole::normalization, -1);
+    add(out, "vision.patch_embed.proj.bias", {W}, kVisionTypes, TensorRole::dense_projection, -1);
+    add(out, "vision.patch_embed.proj.weight", {c.patch_features(), W}, kVisionTypes, TensorRole::dense_projection, -1);
     return out;
 }
 

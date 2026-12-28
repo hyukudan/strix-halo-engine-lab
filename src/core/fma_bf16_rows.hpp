@@ -134,7 +134,8 @@ inline hipError_t enqueue_bf16_rows_untraced(const float* input, unsigned input_
                 : dense_linear::enqueue_bf16_verify_rows_group<false>(
                     views, outputs, group.count, input, rows, units, stream, finer_buckets);
         }
-        if (env_flag_default_off("STRIX_DENSE_FMA_ROWS_SPLIT") &&
+        static const bool fma_rows_split = env_flag_default_off("STRIX_DENSE_FMA_ROWS_SPLIT");
+        if (fma_rows_split &&
             bf16_fma_rows_split(input, input_width, rows, projections) && bf16_rows_gfx1151())
             return dense_linear::launch_bf16_tight_rows_group<1U, false, true>(views, outputs, group.count, input,
                                                                              rows, stream);
@@ -186,8 +187,9 @@ inline hipError_t enqueue_bf16_rows_untraced(const float* input, unsigned input_
             if (fixed_wmma && placement == Bf16FixedPlacement::rows32)
                 return f16_tile_gemm::gemm_bf16_rows32_projections<round>(input, rows, input_width,
                     pitch / sizeof(std::uint16_t), wmma_group, stream);
+            static const bool few_rows_enabled = env_flag_default_on("STRIX_HIP_BF16_FEW_ROWS");
             const bool few_rows = fixed_wmma ? placement == Bf16FixedPlacement::few_rows :
-                env_flag_default_on("STRIX_HIP_BF16_FEW_ROWS") &&
+                few_rows_enabled &&
                     bf16_wmma_few_rows(input, input_width, rows, projections) && bf16_rows_gfx1151();
             if (few_rows)
                 return f16_tile_gemm::gemm_bf16_few_rows_projections<round>(input, rows, input_width,

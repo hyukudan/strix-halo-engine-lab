@@ -20,4 +20,18 @@ cudaError_t quantize_q8_0_enqueue(const void* q8, std::uint32_t n, std::uint32_t
 // image.n/k/tensor_scale are written. scratch: one device float.
 cudaError_t convert_q8_0(const void* q8, std::uint32_t n, std::uint32_t k, Image& image, float* scratch,
                          cudaStream_t stream);
+
+// Load-time GGUF K-quant (Q4_K / Q5_K / Q6_K / Q8_0) -> NVFP4 (nvfp4-a8-v1) & planar MXFP8 (E4M3FN + UE8M0 g32)
+// GPU repack kernels. Bit-equal to reference_convert_ggml_nvfp4 / reference_convert_ggml_mxfp8.
+// Controlled by STRIX_CUDA_KQUANT_REPACK_PTX (default on: uses Blackwell hardware cvt.rn.satfinite.e4m3x2/e2m1x2).
+cudaError_t amax_ggml_enqueue(std::uint32_t ggml_type, const void* src, std::uint32_t n, std::uint32_t k, float* amax,
+                              int* nonfinite, cudaStream_t stream);
+cudaError_t quantize_ggml_nvfp4_enqueue(std::uint32_t ggml_type, const void* src, std::uint32_t n, std::uint32_t k,
+                                        float ts, std::uint8_t* codes, std::uint8_t* scales, cudaStream_t stream);
+cudaError_t convert_ggml_nvfp4(std::uint32_t ggml_type, const void* src, std::uint32_t n, std::uint32_t k, Image& image,
+                               float* scratch, cudaStream_t stream);
+cudaError_t quantize_ggml_mxfp8_enqueue(std::uint32_t ggml_type, const void* src, std::uint32_t n, std::uint32_t k,
+                                        std::uint8_t* codes, std::uint8_t* scales, int* nonfinite, cudaStream_t stream);
+cudaError_t convert_ggml_mxfp8(std::uint32_t ggml_type, const void* src, std::uint32_t n, std::uint32_t k,
+                               Mxfp8Image& image, cudaStream_t stream);
 }  // namespace strix::cuda::core::nvfp4_a8

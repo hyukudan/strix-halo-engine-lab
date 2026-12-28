@@ -307,11 +307,13 @@ void append(const Weights& w, State& state, std::span<const float> main_x, std::
 }
 
 void draft_head(const Weights& w, std::span<const float> streams, std::span<const float> pre_mix, Draft& out, bool keep_logits,
-                const Vocab& vocabulary) {
-    constexpr std::uint32_t rows = block_size;
+                const Vocab& vocabulary, std::uint32_t rows) {
+    require(rows && rows <= block_size, "draft head rows");
     const std::uint32_t size = vocabulary.size();
     require(vocabulary.core <= vocab && size >= 1U, "draft vocabulary");
-    out.head_in = hc_pre(streams, rows, pre_mix, mix_count);
+    const auto elements = static_cast<std::size_t>(rows) * stream_width;
+    require(streams.size() >= elements, "draft stream prefix");
+    out.head_in = hc_pre(streams.first(elements), rows, pre_mix, mix_count);
     const auto h = rms_norm(out.head_in, rows, w.final_norm);
     // Head logits of the vocabulary rows (the declared Q8_0 product, A8 of each row).
     std::vector<float> logits(static_cast<std::size_t>(rows) * size);
@@ -360,7 +362,7 @@ Draft draft(const Weights& w, const State& state, std::uint32_t token, bool keep
 }
 
 Draft draft_block(const Weights& w, const State& state, std::uint32_t token, std::uint64_t first, const BlockTail* tail, BlockTail* capture,
-                  bool keep_logits, const Vocab& vocabulary) {
+                  bool keep_logits, const Vocab& vocabulary, std::uint32_t head_rows) {
     constexpr std::uint32_t rows = block_size;
     require(token < vocab, "draft token");
     const auto next = state.rings[0].next;
@@ -398,7 +400,7 @@ Draft draft_block(const Weights& w, const State& state, std::uint32_t token, std
         pre = ffn_mix;
         out.stage_out[s] = streams;
     }
-    draft_head(w, streams, pre, out, keep_logits, vocabulary);
+    draft_head(w, streams, pre, out, keep_logits, vocabulary, head_rows);
     if (capture) capture->valid = true;
     return out;
 }

@@ -13,6 +13,9 @@ function(strix_support_status kind arch out)
     string(TOUPPER "${kind}" _kind)
     string(REGEX REPLACE "^sm_" "" _arch "${arch}")
     string(REGEX REPLACE "-(real|virtual)$" "" _arch "${_arch}")
+    if(_kind STREQUAL "CUDA")
+        string(REGEX REPLACE "[af]$" "" _arch "${_arch}")
+    endif()
     if(_arch IN_LIST STRIX_${_kind}_QUALIFIED_ARCHS AND
        CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
        ((_kind STREQUAL "HIP" AND CMAKE_SYSTEM_NAME STREQUAL "Linux") OR

@@ -32,11 +32,6 @@ typedef struct ihipStream_t* hipStream_t;
 
 namespace strix::minimax::dspark {
 
-struct ContextSnapshot {
-    std::vector<std::uint16_t> k, v; // [5][4096][512], invalid slots canonical zero
-    std::vector<std::int64_t> positions;
-};
-
 class DeviceDrafter {
 public:
     static constexpr std::size_t kBatchBlocks = kPackedBlocks;
@@ -126,7 +121,9 @@ public:
     // argmax over [v0, v1) of base[v - v0] + W2[v] . W1[prev] into `out` (device, 8 bytes: value, id).
     void apply_transition_bias(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, Candidate* out, hipStream_t stream);
     // Confidence of the 7 block rows given t_0..t_6 (host values) into out (device [7] f32).
-    void confidence(const std::array<std::uint32_t, block>& prev, float* out, hipStream_t stream);
+    // block_index selects the block slice inside y() after forward_blocks() (0 for forward_block()).
+    void confidence(const std::array<std::uint32_t, block>& prev, float* out, hipStream_t stream,
+                    std::size_t block_index = 0);
     // apply_transition_bias into the drafter's own buffer, read back to the host (synchronizes).
     Candidate apply_transition_bias_host(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, hipStream_t stream);
     // One Markov reduction and vocabulary-shard reply per active block at this depth, with a single readback fence.
@@ -134,7 +131,8 @@ public:
                                      std::span<const std::uint32_t> prev, std::span<Candidate> out,
                                      std::uint32_t v0, std::uint32_t v1, hipStream_t stream);
     // confidence() read back to the host (synchronizes).
-    std::array<float, block> confidence_host(const std::array<std::uint32_t, block>& prev, hipStream_t stream);
+    std::array<float, block> confidence_host(const std::array<std::uint32_t, block>& prev, hipStream_t stream,
+                                             std::size_t block_index = 0);
     // One-rank chain over the full vocabulary: base [7][vocab] (device). Synchronizes.
     Draft sample(std::uint32_t anchor, const float* base, hipStream_t stream);
 

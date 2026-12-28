@@ -4,9 +4,67 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strix::ds41 {
+
+inline constexpr std::string_view kDefaultImportStateV1Path = "/admin/import-state";
+inline constexpr std::string_view kDefaultImportStateV2Path = "/admin/import-state/v2";
+inline constexpr std::string_view kDefaultStateTransferV2Identity = "ds41-state-v1";
+
+[[nodiscard]] inline std::string_view default_rtx_prefill_handoff_path(bool force_v1) noexcept {
+    return force_v1 ? kDefaultImportStateV1Path : kDefaultImportStateV2Path;
+}
+
+[[nodiscard]] inline bool handoff_path_uses_v2(std::string_view path) noexcept {
+    if (const auto q = path.find_first_of("?#"); q != std::string_view::npos) path = path.substr(0, q);
+    while (!path.empty() && path.back() == '/') path.remove_suffix(1U);
+    return path == "/v2" || path.ends_with("/v2");
+}
+
+[[nodiscard]] inline bool handoff_url_uses_v2(std::string_view url) noexcept {
+    const auto scheme = url.find("://");
+    if (scheme == std::string_view::npos) return handoff_path_uses_v2(url);
+    const auto slash = url.find('/', scheme + 3U);
+    if (slash == std::string_view::npos) return false;
+    return handoff_path_uses_v2(url.substr(slash));
+}
+
+// Normalizes either "/admin/import-state" or "/admin/import-state/v2" (with optional trailing '/')
+// to "/admin/import-state/v2/<tx_id>/" without duplicating "/v2".
+[[nodiscard]] inline std::string state_transfer_v2_base_path(std::string_view endpoint_path, std::string_view tx_id) {
+    if (const auto q = endpoint_path.find_first_of("?#"); q != std::string_view::npos)
+        endpoint_path = endpoint_path.substr(0, q);
+    while (!endpoint_path.empty() && endpoint_path.back() == '/') endpoint_path.remove_suffix(1U);
+    std::string out(endpoint_path);
+    if (!handoff_path_uses_v2(out)) out += "/v2";
+    out += '/';
+    out += tx_id;
+    out += '/';
+    return out;
+}
+
+// Derives the monolithic v1 fallback URL by stripping a trailing "/v2" segment from a v2 handoff URL.
+// Returns empty string when url does not target a "/v2" path.
+[[nodiscard]] inline std::string state_transfer_v1_fallback_url(std::string_view url) {
+    const auto scheme = url.find("://");
+    const std::size_t path_begin = (scheme == std::string_view::npos) ? 0U : url.find('/', scheme + 3U);
+    if (path_begin == std::string_view::npos) return {};
+    const auto suffix_pos = url.find_first_of("?#", path_begin);
+    std::string_view path = (suffix_pos == std::string_view::npos)
+        ? url.substr(path_begin)
+        : url.substr(path_begin, suffix_pos - path_begin);
+    const std::string_view tail = (suffix_pos == std::string_view::npos) ? std::string_view{} : url.substr(suffix_pos);
+    while (!path.empty() && path.back() == '/') path.remove_suffix(1U);
+    if (path != "/v2" && !path.ends_with("/v2")) return {};
+    path.remove_suffix(3U);
+    std::string out(url.substr(0, path_begin));
+    if (path.empty()) out += '/';
+    else out += path;
+    out += tail;
+    return out;
+}
 
 struct StateTransferSection { std::string name; std::uint64_t bytes = 0; };
 struct StateTransferSlice {

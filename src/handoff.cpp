@@ -94,10 +94,20 @@ struct Socket {  // owns one connected stream
     }
 };
 
+void enable_quickack(sock_t s) noexcept {
+#if !defined(_WIN32) && defined(TCP_QUICKACK)
+    int one = 1;
+    ::setsockopt(s, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#else
+    (void)s;
+#endif
+}
+
 void set_opts(sock_t s, int buffer, bool send_side) {
     int one = 1;
     ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
     if (buffer > 0) ::setsockopt(s, SOL_SOCKET, send_side ? SO_SNDBUF : SO_RCVBUF, reinterpret_cast<const char*>(&buffer), sizeof(buffer));
+    if (!send_side) enable_quickack(s);
 }
 
 void set_timeout(sock_t s, std::chrono::milliseconds t, bool send_side) {
@@ -162,8 +172,8 @@ void set_blocking(sock_t s, bool on) {
 #endif
 }
 
-// One non-blocking connect attempt bounded by `until`; true when connected.
-bool connect_once(sock_t s, const sockaddr_in& to, Clock::time_point until) {
+// One non-blocking connect attempt bounded by `until` (and optional peer cancel); true when connected.
+bool connect_once(sock_t s, const sockaddr_in& to, Clock::time_point until, const std::atomic<bool>* cancel = nullptr) {
     set_blocking(s, false);
     if (::connect(s, reinterpret_cast<const sockaddr*>(&to), sizeof(to)) == 0) {
         set_blocking(s, true);
@@ -174,17 +184,25 @@ bool connect_once(sock_t s, const sockaddr_in& to, Clock::time_point until) {
 #else
     if (errno != EINPROGRESS) return false;
 #endif
-    const auto left = std::chrono::duration_cast<std::chrono::microseconds>(until - Clock::now()).count();
-    if (left <= 0) return false;
-    fd_set wr, ex;
-    FD_ZERO(&wr);
-    FD_ZERO(&ex);
-    FD_SET(s, &wr);
-    FD_SET(s, &ex);
-    timeval tv{};
-    tv.tv_sec = static_cast<long>(left / 1000000);
-    tv.tv_usec = static_cast<long>(left % 1000000);
-    if (::select(static_cast<int>(s + 1), nullptr, &wr, &ex, &tv) <= 0 || !FD_ISSET(s, &wr)) return false;
+    for (;;) {
+        if (cancel && cancel->load(std::memory_order_acquire)) return false;
+        const auto left = std::chrono::duration_cast<std::chrono::microseconds>(until - Clock::now()).count();
+        if (left <= 0) return false;
+        const auto slice = cancel ? std::min<long long>(left, 100000) : left;
+        fd_set wr, ex;
+        FD_ZERO(&wr);
+        FD_ZERO(&ex);
+        FD_SET(s, &wr);
+        FD_SET(s, &ex);
+        timeval tv{};
+        tv.tv_sec = static_cast<long>(slice / 1000000);
+        tv.tv_usec = static_cast<long>(slice % 1000000);
+        const int rc = ::select(static_cast<int>(s + 1), nullptr, &wr, &ex, &tv);
+        if (rc < 0) return false;
+        if (rc == 0) continue;
+        if (!FD_ISSET(s, &wr)) return false;
+        break;
+    }
     int err = 0;
 #ifdef _WIN32
     int len = sizeof(err);
@@ -198,11 +216,13 @@ bool connect_once(sock_t s, const sockaddr_in& to, Clock::time_point until) {
 }
 
 // Retries until the deadline (the ranks may still be loading); every attempt is bounded by the deadline too.
-Socket connect_to(const Endpoint& e, int buffer, std::chrono::seconds timeout) {
+Socket connect_to(const Endpoint& e, int buffer, std::chrono::seconds timeout, const std::atomic<bool>* cancel = nullptr) {
     net_init();
     const sockaddr_in to = resolve(e.host, e.port);
     const auto deadline = Clock::now() + timeout;
     for (;;) {
+        if (cancel && cancel->load(std::memory_order_acquire))
+            throw std::runtime_error("handoff: open cancelled by peer failure");
         Socket s(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
         if (s.fd == kBad) throw std::runtime_error("handoff: socket()");
         set_opts(s.fd, buffer, true);
@@ -211,9 +231,31 @@ Socket connect_to(const Endpoint& e, int buffer, std::chrono::seconds timeout) {
             if (::bind(s.fd, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0)
                 throw std::runtime_error("handoff: cannot bind the local address " + e.bind);
         }
-        if (connect_once(s.fd, to, deadline)) return s;
+        if (connect_once(s.fd, to, deadline, cancel)) return s;
+        if (cancel && cancel->load(std::memory_order_acquire))
+            throw std::runtime_error("handoff: open cancelled by peer failure");
         if (Clock::now() >= deadline) throw std::runtime_error("handoff: cannot connect to " + e.host + ":" + std::to_string(e.port));
-        std::this_thread::sleep_for(std::min<Clock::duration>(std::chrono::seconds(1), deadline - Clock::now()));
+        const auto step = cancel ? std::chrono::milliseconds(100) : std::chrono::milliseconds(1000);
+        std::this_thread::sleep_for(std::min<Clock::duration>(step, deadline - Clock::now()));
+    }
+}
+
+void wait_readable_or_cancel(sock_t s, std::chrono::milliseconds timeout, const std::atomic<bool>& cancel) {
+    const auto deadline = Clock::now() + timeout;
+    for (;;) {
+        if (cancel.load(std::memory_order_acquire))
+            throw std::runtime_error("handoff: open cancelled by peer failure");
+        const auto left = std::chrono::duration_cast<std::chrono::microseconds>(deadline - Clock::now()).count();
+        if (left <= 0) return;
+        const auto slice = std::min<long long>(left, 100000);
+        fd_set rd;
+        FD_ZERO(&rd);
+        FD_SET(s, &rd);
+        timeval tv{};
+        tv.tv_sec = static_cast<long>(slice / 1000000);
+        tv.tv_usec = static_cast<long>(slice % 1000000);
+        const int rc = ::select(static_cast<int>(s + 1), &rd, nullptr, nullptr, &tv);
+        if (rc != 0) return;
     }
 }
 
@@ -251,6 +293,7 @@ void send_frame(sock_t s, const Frame& f, const void* payload = nullptr) {
 Frame recv_header(sock_t s, std::uint64_t max_piece) {
     Frame f;
     recv_all(s, &f, sizeof(f));
+    enable_quickack(s);
     if (f.magic != kMagic || f.version != kVersion) throw std::runtime_error("handoff: bad frame magic / version");
     if (f.type < kHello || f.type > kAbort) throw std::runtime_error("handoff: bad frame type");
     if (f.type == kPiece ? (f.wire_bytes > max_piece || f.plain_bytes > max_piece) : f.wire_bytes > kMaxControlPayload)
@@ -728,6 +771,51 @@ struct Sender::Impl {
             if (w.joinable()) w.join();
     }
 
+    void open(const Endpoint& to, const Hello& hello, const SenderOptions& options, const std::atomic<bool>* cancel) {
+        opt = options;
+        check_hello(hello);
+        if (options.streams == 0 || options.streams > kMaxStreams) throw std::invalid_argument("handoff: 1..64 streams");
+        const unsigned n = options.streams;
+        session = hello.session;
+        fold = Xxh64(hello_seed(hello));
+        const std::uint32_t offer = options.codec == Codec::bp_v1 ? 3U : 1U;
+        const auto reply_ms = std::chrono::duration_cast<std::chrono::milliseconds>(options.reply_timeout);
+        const auto send_ms = std::chrono::duration_cast<std::chrono::milliseconds>(options.send_timeout);
+        for (unsigned k = 0; k < n; ++k) {
+            socks.push_back(connect_to(to, options.socket_buffer, options.connect_timeout, cancel));
+            set_timeout(socks.back().fd, reply_ms, false);
+            set_timeout(socks.back().fd, send_ms, true);
+            const auto payload = hello_payload(hello, k, n, offer);
+            Frame f;
+            f.type = kHello;
+            f.wire_bytes = f.plain_bytes = payload.size();
+            send_frame(socks.back().fd, f, payload.data());
+        }
+        std::uint8_t accepted = 0;
+        for (unsigned k = 0; k < n; ++k) {
+            if (cancel) wait_readable_or_cancel(socks[k].fd, reply_ms, *cancel);
+            const Frame a = recv_header(socks[k].fd, 0);
+            if (a.type == kAbort) throw std::runtime_error(recv_abort_text(socks[k].fd, a));
+            if (a.type != kAccept || a.wire_bytes != 0) throw std::runtime_error("handoff: expected ACCEPT");
+            if (a.codec > 1 || ((offer >> a.codec) & 1U) == 0)
+                throw std::runtime_error("handoff: the receiver accepted a codec that was not offered");
+            if (k == 0) accepted = a.codec;
+            else if (a.codec != accepted) throw std::runtime_error("handoff: streams accepted different codecs");
+        }
+        codec = accepted == static_cast<std::uint8_t>(Codec::bp_v1) ? Codec::bp_v1 : Codec::identity;
+        if (codec == Codec::bp_v1) pool = std::make_unique<bp_codec::WorkerPool>(options.encode_threads);
+        t_open = Clock::now();
+        outputs.resize(n);
+        try {
+            encoder = std::thread([this] { encode_loop(); });
+            for (unsigned k = 0; k < n; ++k) writers.emplace_back([this, k] { write_loop(k); });
+        } catch (...) {
+            fail(std::current_exception());
+            join_all();
+            throw;
+        }
+    }
+
     // After the threads stopped: the caller's buffers of pieces that never left are released (exactly once).
     void drop_queues() {
         std::deque<Input> in;
@@ -741,46 +829,112 @@ struct Sender::Impl {
     }
 };
 
+Sender::Sender(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
 Sender::Sender(const Endpoint& to, const Hello& hello, SenderOptions options) : impl_(std::make_unique<Impl>()) {
-    auto& I = *impl_;
-    I.opt = options;
-    check_hello(hello);
-    if (options.streams == 0 || options.streams > kMaxStreams) throw std::invalid_argument("handoff: 1..64 streams");
-    const unsigned n = options.streams;
-    I.session = hello.session;
-    I.fold = Xxh64(hello_seed(hello));
-    const std::uint32_t offer = options.codec == Codec::bp_v1 ? 3U : 1U;
-    for (unsigned k = 0; k < n; ++k) {
-        I.socks.push_back(connect_to(to, options.socket_buffer, options.connect_timeout));
-        set_timeout(I.socks.back().fd, std::chrono::duration_cast<std::chrono::milliseconds>(options.reply_timeout), false);
-        set_timeout(I.socks.back().fd, std::chrono::duration_cast<std::chrono::milliseconds>(options.send_timeout), true);
-        const auto payload = hello_payload(hello, k, n, offer);
-        Frame f;
-        f.type = kHello;
-        f.wire_bytes = f.plain_bytes = payload.size();
-        send_frame(I.socks.back().fd, f, payload.data());
+    impl_->open(to, hello, options, nullptr);
+}
+
+std::vector<std::unique_ptr<Sender>> open_senders(std::span<const Endpoint> endpoints, const Hello& base_hello,
+                                                  const SenderOptions& options) {
+    if (endpoints.empty() || endpoints.size() > kMaxStreams)
+        throw std::invalid_argument("handoff: open_senders requires 1..64 endpoints");
+    if (options.streams == 0 || options.streams > kMaxStreams)
+        throw std::invalid_argument("handoff: 1..64 streams");
+    if (endpoints.size() == 1) {
+        std::vector<std::unique_ptr<Sender>> one;
+        one.push_back(std::make_unique<Sender>(endpoints[0], base_hello, options));
+        return one;
     }
-    std::uint8_t accepted = 0;
-    for (unsigned k = 0; k < n; ++k) {
-        const Frame a = recv_header(I.socks[k].fd, 0);
-        if (a.type == kAbort) throw std::runtime_error(recv_abort_text(I.socks[k].fd, a));
-        if (a.type != kAccept || a.wire_bytes != 0) throw std::runtime_error("handoff: expected ACCEPT");
-        if (a.codec > 1 || ((offer >> a.codec) & 1U) == 0) throw std::runtime_error("handoff: the receiver accepted a codec that was not offered");
-        if (k == 0) accepted = a.codec;
-        else if (a.codec != accepted) throw std::runtime_error("handoff: streams accepted different codecs");
+    const auto world = static_cast<std::uint32_t>(endpoints.size());
+    std::vector<Hello> hellos(endpoints.size(), base_hello);
+    for (std::size_t r = 0; r < endpoints.size(); ++r) {
+        hellos[r].rank = static_cast<std::uint32_t>(r);
+        hellos[r].world = world;
+        check_hello(hellos[r]);
     }
-    I.codec = accepted == static_cast<std::uint8_t>(Codec::bp_v1) ? Codec::bp_v1 : Codec::identity;
-    if (I.codec == Codec::bp_v1) I.pool = std::make_unique<bp_codec::WorkerPool>(options.encode_threads);
-    I.t_open = Clock::now();
-    I.outputs.resize(n);
+    std::vector<std::unique_ptr<Sender>> out(endpoints.size());
+    std::vector<std::exception_ptr> errors(endpoints.size());
+    std::atomic<bool> cancel{false};
+    std::vector<std::thread> openers;
+    openers.reserve(endpoints.size());
     try {
-        I.encoder = std::thread([&I] { I.encode_loop(); });
-        for (unsigned k = 0; k < n; ++k) I.writers.emplace_back([&I, k] { I.write_loop(k); });
+        for (std::size_t r = 0; r < endpoints.size(); ++r) {
+            openers.emplace_back([&, r] {
+                try {
+                    auto impl = std::make_unique<Sender::Impl>();
+                    impl->open(endpoints[r], hellos[r], options, &cancel);
+                    out[r].reset(new Sender(std::move(impl)));
+                } catch (...) {
+                    errors[r] = std::current_exception();
+                    cancel.store(true, std::memory_order_release);
+                }
+            });
+        }
     } catch (...) {
-        I.fail(std::current_exception());
-        I.join_all();
+        cancel.store(true, std::memory_order_release);
+        for (auto& t : openers)
+            if (t.joinable()) t.join();
+        for (auto& s : out)
+            if (s) s->abort("peer open failed");
         throw;
     }
+    for (auto& t : openers)
+        if (t.joinable()) t.join();
+    std::exception_ptr first;
+    for (const auto& e : errors)
+        if (e) {
+            first = e;
+            break;
+        }
+    if (first) {
+        for (auto& s : out)
+            if (s) s->abort("peer open failed");
+        out.clear();
+        std::rethrow_exception(first);
+    }
+    return out;
+}
+
+std::vector<Reply> finish_senders(std::span<Sender* const> senders) {
+    if (senders.empty()) throw std::invalid_argument("handoff: finish_senders requires at least one sender");
+    for (const auto* s : senders)
+        if (!s) throw std::invalid_argument("handoff: null sender in finish_senders");
+    if (senders.size() == 1) return {senders[0]->finish()};
+    std::vector<Reply> replies(senders.size());
+    std::vector<std::exception_ptr> errors(senders.size());
+    std::vector<std::thread> finishers;
+    finishers.reserve(senders.size());
+    try {
+        for (std::size_t r = 0; r < senders.size(); ++r) {
+            finishers.emplace_back([&, r] {
+                try {
+                    replies[r] = senders[r]->finish();
+                } catch (...) {
+                    errors[r] = std::current_exception();
+                    for (std::size_t peer = 0; peer < senders.size(); ++peer)
+                        if (peer != r) senders[peer]->abort("peer finish failed");
+                }
+            });
+        }
+    } catch (...) {
+        for (auto* s : senders) s->abort("finish_senders failed to start worker");
+        for (auto& t : finishers)
+            if (t.joinable()) t.join();
+        throw;
+    }
+    for (auto& t : finishers)
+        if (t.joinable()) t.join();
+    for (const auto& e : errors)
+        if (e) std::rethrow_exception(e);
+    return replies;
+}
+
+std::vector<Reply> finish_senders(std::vector<std::unique_ptr<Sender>>& senders) {
+    std::vector<Sender*> raw;
+    raw.reserve(senders.size());
+    for (auto& s : senders) raw.push_back(s.get());
+    return finish_senders(raw);
 }
 
 Sender::~Sender() {

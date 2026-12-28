@@ -1,3 +1,4 @@
+#include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 #include "strix/spec/cost/cost_table_cache.hpp"
 #include "../../git_checkout.hpp"
@@ -219,10 +220,10 @@ std::optional<std::filesystem::path> cost_table_default_directory() {
         return p;
     };
 #ifdef _WIN32
-    if(const auto base=absolute(std::getenv("LOCALAPPDATA"))) return *base/"strix"/"cost-tables";
+    if(const auto base=absolute(::strix::envcfg::lookup_unrecorded("LOCALAPPDATA"))) return *base/"strix"/"cost-tables";
 #else
-    if(const auto base=absolute(std::getenv("XDG_CACHE_HOME"))) return *base/"strix"/"cost-tables";
-    if(const auto home=absolute(std::getenv("HOME"))) return *home/".cache"/"strix"/"cost-tables";
+    if(const auto base=absolute(::strix::envcfg::lookup_unrecorded("XDG_CACHE_HOME"))) return *base/"strix"/"cost-tables";
+    if(const auto home=absolute(::strix::envcfg::lookup_unrecorded("HOME"))) return *home/".cache"/"strix"/"cost-tables";
 #endif
     return std::nullopt;
 }

@@ -41,6 +41,7 @@ MtpMinPWindowController::MtpMinPWindowController(std::vector<std::uint32_t> owne
     MtpWindowCostEstimate::Model model,std::uint64_t reprobe_cycles,bool timing_independent,bool price_draft,
     bool seed_short_prompt_costs)
     :serial_(model),draft_step_(model),model_(model),min_probability_(min_probability),
+     depth1_min_probability_(min_probability),
      timing_independent_(timing_independent),price_draft_(price_draft && !timing_independent),
      seed_short_prompt_costs_(price_draft_ && seed_short_prompt_costs),reprobe_cycles_(reprobe_cycles) {
     if(owner_rows.empty() || !std::is_sorted(owner_rows.begin(),owner_rows.end()) || owner_rows.front()<2U ||
@@ -52,13 +53,19 @@ MtpMinPWindowController::MtpMinPWindowController(std::vector<std::uint32_t> owne
 namespace {
 std::size_t bin(float p) {return std::min<std::size_t>(9U,static_cast<std::size_t>(std::max(p,0.0F)*10.0F));}
 }
+void MtpMinPWindowController::set_depth1_min_probability(float p) {
+    if(!(p>=0.0F && p<=1.0F)) throw std::invalid_argument("MTP depth-1 minimum probability must be in [0, 1]");
+    depth1_min_probability_=p;
+}
 void MtpMinPWindowController::begin_session() {
     std::vector<std::uint32_t> rows;
     for(const auto& o:owners_) rows.push_back(o.rows);
     const bool external_adaptive=external_adaptive_;
+    const float depth1_min_p=depth1_min_probability_;
     *this=MtpMinPWindowController(std::move(rows),min_probability_,model_,reprobe_cycles_,timing_independent_,
         price_draft_,seed_short_prompt_costs_);
     external_adaptive_=external_adaptive;
+    depth1_min_probability_=depth1_min_p;
 }
 bool MtpMinPWindowController::set_price_draft_steps(bool enabled,bool seed_short_prompt_costs) {
     enabled=enabled && !timing_independent_;
@@ -250,10 +257,13 @@ std::size_t MtpMinPWindowController::choose(std::span<const float> p,std::size_t
     const auto n=owners_.size();
     const auto largest=[&]()->std::size_t{for(std::size_t o=n;o-->0;) if(fits[o]) return o;return serial;};
     if(min_probability_<=0.0F || p.size()!=candidates) return largest();
+    const auto step_min_p = [&](std::uint32_t k) noexcept {
+        return k == 0U ? depth1_min_probability_ : min_probability_;
+    };
     if(timing_independent_) {
         // The smallest owner covering the confident drafts, else the largest that fits.
         std::uint32_t want=1;
-        while(want-1U<p.size() && p[want-1U]>=min_probability_) ++want;
+        while(want-1U<p.size() && p[want-1U]>=step_min_p(want-1U)) ++want;
         if(want==1U) return serial;
         for(std::size_t o=0;o<n;++o) if(owners_[o].rows>=want && fits[o]) return o;
         return largest();
@@ -274,7 +284,7 @@ std::size_t MtpMinPWindowController::choose(std::span<const float> p,std::size_t
     if(external_block) {
         want = static_cast<std::uint32_t>(candidates + 1U);
     } else {
-        while(want-1U<p.size() && p[want-1U]>=min_probability_) ++want;
+        while(want-1U<p.size() && p[want-1U]>=step_min_p(want-1U)) ++want;
     }
     std::size_t cap=n-1U;
     for(std::size_t o=0;o<n;++o) if(owners_[o].rows>=want){cap=o;break;}

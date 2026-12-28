@@ -25,6 +25,31 @@ void expect(bool ok, const std::string& what) {
     }
 }
 
+// due-first (serve::DecodeDeadline): an overdue decoder takes the next decode step before more prompt work. The
+// deadline is the caller's persistent gap clock; it never fires with nothing decoding, a clock step back or when off.
+void due_first_policy() {
+    strix::serve::DecodeDeadline d;
+    expect(!d.enabled() && !d.due(8, 1e9), "default off: never due");
+    d.due_ms = 100.0;
+    expect(d.enabled() && !d.due(4, 99.9) && d.due(4, 100.0) && d.due(1, 5000.0), "due from the deadline on");
+    expect(!d.due(0, 1e9), "nothing decodes: nothing is due");
+    expect(!d.due(4, -1.0), "a clock step back is never due");
+    // default options: due-first off, and it does not touch the prefill path, units or budgets
+    std::map<std::string, std::string> env;
+    const auto o = sc::options_from(true, [&](const char* k) { return env[k]; });
+    expect(!o.due_first.enabled(), "options default: due-first off");
+    auto on = o;
+    on.due_first.due_ms = 100.0;
+    const auto two = [](double) { return 2U; };
+    expect(on.min_rows == o.min_rows && on.target_ms() == o.target_ms() && sc::row_budget(on, false) == sc::row_budget(o, false) &&
+           sc::tick_budget(on, true, false, two) == sc::tick_budget(o, true, false, two), "same prefill path and units either way");
+    // composed with admit-first: a due decoder overrides a hold that the selector would still grant (gap < its bound)
+    strix::serve::AdmitFirst a;
+    a.select = strix::serve::AdmitFirst::Select::always;
+    const bool hold = a.prompt_before_decode(8, 3, 4, 150.0);
+    expect(hold && !(!on.due_first.due(4, 150.0) && hold), "due-first releases an admit-first hold");
+}
+
 void service_options() {
     std::map<std::string, std::string> env;
     const auto options = [&] { return sc::options_from(true, [&](const char* k) { return env[k]; }); };
@@ -577,6 +602,7 @@ int main() {
     service_options();
     auto_rows();
     admit_first_policy();
+    due_first_policy();
     short_first();
     control_trace();
     admission();

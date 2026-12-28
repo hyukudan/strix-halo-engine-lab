@@ -1206,14 +1206,7 @@ struct FileMappedPleEmbeddingLookupBackend::PreissueWorker {
 
 namespace {
 const char* preissue_environment(const char* name) noexcept {
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable : 4996)  // getenv: read once, before the first lookup
-#endif
-    return std::getenv(name);
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
+    return ::strix::envcfg::lookup_unrecorded(name);
 }
 }  // namespace
 

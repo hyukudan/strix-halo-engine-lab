@@ -15,6 +15,7 @@
 // run on the exact rows of the block.
 #include "strix/env_flags.hpp"
 #include "strix/cuda/qwen_prefill.hpp"
+#include "qwen_turbo_mode.hpp"
 #include "strix/cuda/qwen_model_geometry.hpp"
 #include "strix/cuda/qwen_options.hpp"
 #include "strix/device/cuda_enumerator.hpp"
@@ -27,6 +28,7 @@
 #include "qwen_gdn_replay.hpp"
 #include "cuda/core/recur_cuda.cuh"
 #include "../../core/head_argmax.cuh"
+#include "../../core/head_screened.cuh"
 #include "strix/cuda/qwen_hc.hpp"
 #include "strix/cuda/qwen_hc_fp16_range.hpp"
 #include "strix/cuda/amd_math.cuh"
@@ -42,9 +44,14 @@
 #include "strix/cuda/qwen_window_budget.hpp"
 #include "strix/spec/mtp/mtp_draft_split.hpp"
 #include "strix/spec/verify/commit_tail.hpp"
+#include "strix/spec/block/window_tap.hpp"
 #include "strix/cuda/qwen_transcode.hpp"
 #include "strix/cuda/core/moe_route_tap.hpp"
 #include "strix/cuda/core/nvfp4_a8_cuda.hpp"
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+#include "qwen_dense_tiles.hpp"
+#include <cuda_bf16.h>
+#endif
 #include "strix/weight/formats/nvfp4_a8_pack.hpp"
 #include "strix/described_admission.hpp"
 #include "strix/gguf_reader.hpp"
@@ -86,6 +93,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "strix/startup_markers.hpp"
@@ -220,6 +228,13 @@ QsaOutputLaunch bind_qsa_output_launch(const weight::TensorLaunchPlan& plan) {
 #endif
 // Per-layer tensors the step loop reads, resolved once after the upload (no name lookups per step).
 enum LayerTensor : std::uint32_t { k_attn_gate_weight, k_attn_k_weight, k_attn_k_norm_weight, k_attn_output_weight, k_attn_q_weight, k_attn_q_norm_weight, k_attn_qkv_weight, k_attn_v_weight, k_ffn_down_exps_weight, k_ffn_down_shexp_weight, k_ffn_gate_exps_weight, k_ffn_gate_inp_weight, k_ffn_gate_inp_shexp_weight, k_ffn_gate_shexp_weight, k_ffn_up_exps_weight, k_ffn_up_shexp_weight, k_indexer_k_norm_weight, k_indexer_k_proj_weight, k_indexer_q_norm_weight, k_indexer_q_proj_weight, k_ssm_a, k_ssm_alpha_weight, k_ssm_beta_weight, k_ssm_conv1d_weight, k_ssm_dt_bias, k_ssm_norm_weight, k_ssm_out_weight, k_hc_attn_norm, k_hc_attn_inject, k_hc_ffn_norm, k_hc_ffn_inject, kLayerTensors };
+constexpr LayerTensor kDenseRoles[] = {k_attn_qkv_weight, k_attn_gate_weight, k_ssm_out_weight, k_attn_q_weight,
+                                      k_attn_k_weight, k_attn_v_weight, k_attn_output_weight, k_ffn_gate_shexp_weight,
+                                      k_ffn_up_shexp_weight, k_ffn_down_shexp_weight};
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+namespace cc = ::strix::cuda_core;
+#include "cuda/core/dense/q8_0_to_bf16.inc"
+#endif
 constexpr const char* kLayerTensorSuffix[] = {".attn_gate.weight", ".attn_k.weight", ".attn_k_norm.weight", ".attn_output.weight", ".attn_q.weight", ".attn_q_norm.weight", ".attn_qkv.weight", ".attn_v.weight", ".ffn_down_exps.weight", ".ffn_down_shexp.weight", ".ffn_gate_exps.weight", ".ffn_gate_inp.weight", ".ffn_gate_inp_shexp.weight", ".ffn_gate_shexp.weight", ".ffn_up_exps.weight", ".ffn_up_shexp.weight", ".indexer.k_norm.weight", ".indexer.k_proj.weight", ".indexer.q_norm.weight", ".indexer.q_proj.weight", ".ssm_a", ".ssm_alpha.weight", ".ssm_beta.weight", ".ssm_conv1d.weight", ".ssm_dt.bias", ".ssm_norm.weight", ".ssm_out.weight", ".hc_attn_norm.weight", ".hc_attn_inject.weight", ".hc_ffn_norm.weight", ".hc_ffn_inject.weight"};
 
 // Device arena of the uploaded model: one cudaMalloc per tensor (keeps alignment simple; ~1200 tensors).
@@ -306,6 +321,7 @@ struct SessionState {
     std::uint64_t capacity = 0;          // positions the row buffers hold (<= Config::max_positions; reserve_session)
     std::uint64_t bytes = 0;             // device bytes of all of the above
     std::unique_ptr<SessionImage> image; // the image prompt of this session's request (null: text)
+    TapObserver* tap_observer = nullptr; // optional DFlash-2 tap observer (borrowed; null: no taps)
 };
 
 struct StateCopyStream {
@@ -349,6 +365,50 @@ struct NvtxScope {
     ~NvtxScope() { while (depth > 0) pop(); }
 };
 
+struct StageProf {
+    enum Id { kHc = 0, kPle, kDenseQkv, kGdn, kQsa, kDenseOut, kMoeRoute, kMoeShared, kMoeRouted, kCount };
+    bool on = false;
+    bool active_window = false;
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ev_start = nullptr, ev_end = nullptr;
+    int cur = -1;
+    double ms[kCount]{};
+    static bool enabled() {
+        static const bool e = strix::envcfg::flag("STRIX_QRTX_STAGE_PROF", false);
+        return e;
+    }
+    StageProf(cudaStream_t s, bool window, std::uint32_t rows) : on(enabled() && !window && rows >= 256U), stream(s) {
+        if (on) {
+            cudaEventCreate(&ev_start);
+            cudaEventCreate(&ev_end);
+        }
+    }
+    ~StageProf() {
+        if (!on) return;
+        double sum = 0;
+        for (int i = 0; i < kCount; ++i) sum += ms[i];
+        std::fprintf(stderr,
+            "stage_prof: hc=%.2f ple=%.2f dense_qkv=%.2f gdn=%.2f qsa=%.2f dense_out=%.2f route=%.2f shared=%.2f moe=%.2f sum=%.2f ms\n",
+            ms[kHc], ms[kPle], ms[kDenseQkv], ms[kGdn], ms[kQsa], ms[kDenseOut], ms[kMoeRoute], ms[kMoeShared], ms[kMoeRouted], sum);
+        cudaEventDestroy(ev_start);
+        cudaEventDestroy(ev_end);
+    }
+    void begin(Id id) {
+        if (!on) return;
+        cur = static_cast<int>(id);
+        cudaEventRecord(ev_start, stream);
+    }
+    void end() {
+        if (!on || cur < 0) return;
+        cudaEventRecord(ev_end, stream);
+        cudaEventSynchronize(ev_end);
+        float dt = 0.0F;
+        cudaEventElapsedTime(&dt, ev_start, ev_end);
+        ms[cur] += dt;
+        cur = -1;
+    }
+};
+
 // Graph descriptor table (STRIX_QRTX_GRAPH_TABLE, default on): one entry per cohort segment, written from pinned memory
 // at the start of every replayed window, so a captured window reads the session's buffers (and its GDN parity) from here
 // instead of baking pointers: one graph per rows-per-entry layout serves any sessions.
@@ -361,7 +421,20 @@ struct SegTable {
     std::uint16_t* ple_before;
 };
 constexpr std::uint32_t kTableKey = 0xffffffffU;  // first word of a table-mode graph key (never a session id); multiseg: kTableKey - 1
-constexpr std::uint32_t kModeKey = 0xfffffff0U;   // session-keyed graphs: (kModeKey, multiseg) pair at the end (never a session id)
+constexpr std::uint32_t kModeKey = 0xfffffff0U;   // session-keyed graphs: (kModeKey, flags) pair at the end (never a session id)
+constexpr std::uint32_t kLogitsKey = 0xfffffff1U; // table-mode suffix when want_logits requires the full head alongside a screened head
+
+bool qrtx_screened_head_enabled() {
+    static const bool on = strix::envcfg::flag("STRIX_QRTX_SCREENED_HEAD", false);
+    return on;
+}
+unsigned qrtx_screened_head_bits() {
+    static const unsigned bits = [] {
+        constexpr unsigned table[] = {2U, 4U, 8U};
+        return table[strix::env_choice("STRIX_QRTX_SCREENED_HEAD_BITS", 2U, {"2", "4", "8"})];
+    }();
+    return bits;
+}
 
 // dst = src (32-bit words), both read from table slots: the snapshot copies of a table-mode window.
 __global__ void copy_slot_kernel(std::uint16_t* const* src_slot, std::uint16_t* const* dst_slot, std::uint64_t words) {
@@ -434,16 +507,21 @@ struct Prefill::Impl : BlockFields {
     Config cfg;
     std::uint32_t window_stride = cohort_plan::kMaxWindowRows;
     qwen_route::Policy route_policy;
-    // Stored element of the GDN recurrent matrices (STRIX_RECURRENT_STATE, resolved once in the constructor). gdn_state /
+    // Stored element and rounding cadence of the GDN recurrent matrices (STRIX_RECURRENT_STATE /
+    // STRIX_RECURRENT_STATE_ACCUM, resolved once in the constructor or frozen by qwen_options::resolve). gdn_state /
     // gdn_other keep their float* type but hold 2-byte elements for f16 / bf16: state_layer_floats = float-sized units of one
     // layer's matrix (kMatrixFloats for f32, half of it for 16-bit; kMatrixFloats is even).
     RecurrentStateType state_type = RecurrentStateType::f32;
+    RecurrentStateCadence state_cadence = RecurrentStateCadence::row;
     std::uint64_t state_layer_floats = gdn::kMatrixFloats;
     [[nodiscard]] std::uint64_t state_bytes(std::uint64_t layers) const {
         return recurrent_state_bytes(layers * gdn::kMatrixFloats, state_type);
     }
-    // per_row: decode / window / commit-replay launches narrow the state after every row; prefill narrows once at the store
-    [[nodiscard]] gdn::Tuning gdn_tuning(bool per_row) const { return gdn::Tuning{4, state_type, per_row}; }
+    // row cadence (FAST): narrow in-register after every row (schedule-independent & prefix-cache-invariant across
+    // prefill, decode, verify and commit replay); window cadence (TURBO): FP32 register carry, single RNE narrow on store.
+    [[nodiscard]] gdn::Tuning gdn_tuning() const {
+        return gdn::Tuning{4, state_type, recurrent_state_rounds_each_row(state_type, state_cadence)};
+    }
     std::uint64_t snapshot_binding = qwen_route::new_engine_binding();
     cudaStream_t copy_stream = nullptr;                    // release_by_layer: per-layer D2H
     cudaStream_t side_stream = nullptr;                    // decode: the shared expert beside the routed MoE
@@ -498,6 +576,8 @@ struct Prefill::Impl : BlockFields {
     hc::HcPacked hc_out{};                     // final hyper mix (decode)
     float* head_logits = nullptr;              // decode: [cap][vocab]
     std::uint32_t* argmax_dev = nullptr;       // decode: [8]
+    std::unique_ptr<strix::cuda::core::head_screened::ResidentQ8Screen> target_screen;
+    float* target_screen_x = nullptr;          // decode: [max_lanes][hidden] FP32 activations for target_screen
     // ---- decode window (rollback of a partial accept); the window scratch below holds the rows of every session of the
     // open cohort window (session i at its window_offset) until commit_cohort.
     bool window = false;                       // run_block in window mode (GDN rows kept per layer, split state)
@@ -529,12 +609,21 @@ struct Prefill::Impl : BlockFields {
     std::uint32_t* trace_host = nullptr;          // pinned [layer][rows][top_k]
     std::uint32_t trace_cap = 0, trace_step = 0;
     ~Impl() {
+        if (stream && (commit_tail.pending || mtp_inflight)) (void)cudaStreamSynchronize(stream);
         if (trace_file) std::fclose(trace_file);
         if (trace_host) cudaFreeHost(trace_host);
         if (mtp_stash) cudaFree(mtp_stash);
         if (mtp_stash_next) cudaFree(mtp_stash_next);
         if (gdn_replay) cudaFree(gdn_replay);
         if (gdn_replay_pinned) cudaFreeHost(gdn_replay_pinned);
+        if (target_screen_x) cudaFree(target_screen_x);
+        if (draft_screen_x) cudaFree(draft_screen_x);
+        if (draft_sel_pinned) cudaFreeHost(draft_sel_pinned);
+        if (bd_token_pinned) cudaFreeHost(bd_token_pinned);
+        if (bd_sel_pinned) cudaFreeHost(bd_sel_pinned);
+        if (teacher_next_pinned) cudaFreeHost(teacher_next_pinned);
+        if (tap_pos_dev) cudaFree(tap_pos_dev);
+        if (tap_pos_pinned) cudaFreeHost(tap_pos_pinned);
     }
     std::size_t graph_cap = 512;                   // layouts up to 16 rows (C8 with 1-draft windows: 256)
     std::uint64_t graph_clock = 0, graph_captures = 0, graph_replays = 0, graph_evictions = 0, eager_windows = 0;
@@ -547,10 +636,22 @@ struct Prefill::Impl : BlockFields {
     std::uint32_t* moe_sticky_pinned = nullptr;    // [1 + 8]
     SegTable* seg_table = nullptr;                 // decode: device [8] (graph descriptor table)
     SegTable* seg_table_pinned = nullptr;          // [8] host source of the table copy captured in the window prologue
+    std::uint64_t* tap_pos_dev = nullptr;          // decode: device [1] live window position for graph-captured LiveTap
+    std::uint64_t* tap_pos_pinned = nullptr;       // pinned [1] host source of tap_pos_dev copy in window_prologue
+    bool window_has_taps = false;                  // active verify window has a session with a tap_observer
+    void replay_taps(const Segment& seg);          // host ledger update before replaying a graph-captured tap window
+    void tap_begin_sequence(SessionState& s, std::uint64_t prompt_rows) noexcept {
+        if (!s.tap_observer) return;
+        warmed.clear();
+        s.tap_observer->begin_sequence(prompt_rows);
+    }
     gdn::ReplayWindow* gdn_replay = nullptr;
     gdn::ReplayWindow* gdn_replay_pinned = nullptr;
     bool uses_gdn_replay(const Segment* seg, std::uint32_t count) const noexcept {
-        return gdn_replay && count == 1 && seg[0].rows <= gdn::kMaxReplayRows;
+        // recur_decode.cu stores pending_matrix after every row (row cadence); window cadence uses launch_core_split
+        // (recurrence_dec_kernel) which keeps FP32 state in registers across the window and narrows once on store.
+        return gdn_replay && count == 1 && seg[0].rows <= gdn::kMaxReplayRows &&
+               !(state_type != RecurrentStateType::f32 && state_cadence == RecurrentStateCadence::window);
     }
     bool graph_table = true;                       // STRIX_QRTX_GRAPH_TABLE=0: graphs bake session pointers (keyed by session)
     bool table_mode = false;                       // run_block / window_prologue emit table-relative launches (capture)
@@ -569,7 +670,7 @@ struct Prefill::Impl : BlockFields {
     void qsa_layer(std::uint32_t l, const Segment* seg, std::uint32_t count);
     bool multiseg = true;                          // STRIX_QRTX_MULTISEG=0: GDN/QSA cores launched per session
     void window_prologue(const Segment* seg, std::uint32_t count);
-    void step_tail(std::uint32_t rows);
+    void step_tail(std::uint32_t rows, bool want_logits = false);
     void commit_one(SessionState& s, std::uint32_t keep);
     void undo_one(SessionState& s);
     void poison(SessionState& s) noexcept;
@@ -593,10 +694,13 @@ struct Prefill::Impl : BlockFields {
     std::uint32_t* draft_ids = nullptr;
     std::uint32_t draft_vocab = 0;
     float* draft_logits = nullptr;
+    std::unique_ptr<strix::cuda::core::head_screened::ResidentQ8Screen> draft_screen;
+    float* draft_screen_x = nullptr;           // draft: [kMaxStepRows][hidden] FP32 activations for draft_screen
     float* draft_scratch = nullptr;            // routed experts [10][640]
     std::uint16_t* draft_wide = nullptr;       // [3][10240]
     std::uint32_t* draft_token = nullptr;      // device word: the token the next draft step embeds
     std::uint32_t* draft_sel = nullptr;        // device [8][2] token, probability
+    std::uint32_t* draft_sel_pinned = nullptr; // pinned [8][2] D2H target (avoids pageable D2H sync/bounce)
     // draft chain graphs (STRIX_QRTX_DRAFT_GRAPH, default on): one graph per (session buffers, depth); positions, the pending
     // token and the QSA maps (qsa_maps[12 + k]) are copied from pinned memory at the start of every replay
     using DraftKey = std::array<std::uintptr_t, 5>;
@@ -621,9 +725,12 @@ struct Prefill::Impl : BlockFields {
     std::uint16_t* bd_fused = nullptr;         // [8][10240] input-fusion rows
     float* bd_logits = nullptr;                // [8][draft_vocab]
     std::uint32_t* bd_token = nullptr;         // [8] the token each chain's next step embeds
+    std::uint32_t* bd_token_pinned = nullptr;  // pinned [8] H2D staging for draft_cohort
     std::uint32_t* bd_sel = nullptr;           // [8 chains][8 steps][2]
+    std::uint32_t* bd_sel_pinned = nullptr;    // pinned [8][8][2] D2H staging for draft_cohort
     std::uint16_t* teacher_hidden = nullptr;   // [9][10240]
     std::uint32_t* teacher_next = nullptr;     // [9]
+    std::uint32_t* teacher_next_pinned = nullptr; // pinned [window_stride] H2D staging for async commit_one
     void upload_draft();
     pm::MtpWeights mtp_weights() const {
         pm::MtpWeights mwts{};
@@ -646,9 +753,10 @@ struct Prefill::Impl : BlockFields {
     std::vector<void*> hc_storage;
     std::uint64_t gdn_stride = 0;
 
-    // ---- PLE (one-based layer 2): table in mapped pinned host memory, gathered on the device
+    // ---- PLE (one-based layer 2): table in mapped pinned host memory (or VRAM via STRIX_QRTX_PLE_VRAM), gathered on the device
     std::uint8_t* ple_table_host = nullptr;
     const std::uint8_t* ple_table_dev = nullptr;
+    std::uint8_t* ple_table_vram = nullptr;
     std::uint64_t ple_table_rows = 0;
     std::uint32_t ple_table_type = 0;
     pm::PleHistoryHashContract ple_contract{};
@@ -669,6 +777,10 @@ struct Prefill::Impl : BlockFields {
     std::uint64_t onfly_source_bytes = 0, onfly_image_bytes = 0;
     double onfly_seconds = 0;
     void convert_onfly();
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+    dn::DecodeTiles dense_tiles;
+    void pack_dense_tiles();
+#endif
     struct FreeOnfly {
         void operator()(void* p) const { if (p) (void)cudaFree(p); }
     };
@@ -686,6 +798,8 @@ struct Prefill::Impl : BlockFields {
             ck(cudaStreamCreateWithFlags(&state_copy.stream, cudaStreamNonBlocking), "state copy stream");
         mtp_on(qmd::Use::read_rows, s);  // the rows a copy reads are complete (an import drops them first)
         ck(cudaStreamSynchronize(stream), "state copy producer");
+        commit_tail.synced();
+        mtp_inflight = false;
         return state_copy.stream;
     }
     void copy_rows(SessionState& s, std::uint64_t first, std::uint64_t count, void* data, bool importing, bool target_only = false);
@@ -758,6 +872,15 @@ struct Prefill::Impl : BlockFields {
 // the definition in the host pass, with the same flags and implementation.
 #if !defined(__CUDA_ARCH__)
 void Prefill::Impl::upload_model() {
+    const bool pack_dense = strix::envcfg::flag("STRIX_QRTX_NVFP4_DENSE", false);
+    if (pack_dense) {
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+        if (!cc::nvfp4_supported())
+            throw std::runtime_error("Qwen NVFP4 dense requires a matching native image and device");
+#else
+        throw std::runtime_error("Qwen NVFP4 dense requires STRIX_CUDA_CORE=ON");
+#endif
+    }
     // Retain admission of the original merged headers. `info` below describes device storage after transcode.
     if (!admission.pack)
         admission = qwen_packs::admit_model(cfg.model_gguf,qwen_packs::expert_arithmetic_name(cfg.expert_arithmetic));
@@ -988,6 +1111,104 @@ void Prefill::Impl::upload_model() {
     } else if (cfg.turbo_onfly_nvfp4) {
         convert_onfly();
     }
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+    if (pack_dense) pack_dense_tiles();
+#endif
+}
+#endif
+
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+struct DenseTileBudget {
+    std::size_t bytes = 0, scratch_bytes = 0, stage = 0;
+    static constexpr std::size_t converter_bytes = 2 * sizeof(float);
+
+    bool add(const gguf::TensorInfo& t) {
+        if (t.dimensions.size() != 2 || (t.ggml_type != 8 && t.ggml_type != 30)) return false;
+        const auto k = t.dimensions[0], n = t.dimensions[1];
+        if (!k || !n || k > UINT32_MAX || n > UINT32_MAX ||
+            !cc::nvfp4_shape_ok(static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(k))) return false;
+        const std::size_t count = std::size_t{n} * k;
+        const bool q8 = t.ggml_type == 8;
+        if (count > UINT32_MAX || t.byte_size != (q8 ? count / 32 * 34 : count * 2))
+            throw std::runtime_error("Invalid NVFP4 dense source: " + t.name);
+        const auto size = cc::nvfp4_bytes(static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(k));
+        if (size > SIZE_MAX - bytes) throw std::overflow_error("NVFP4 dense arena overflow");
+        bytes += size;
+        scratch_bytes = std::max(scratch_bytes, count * 2);
+        stage = std::max(stage, std::size_t{k + n} * dn::DecodeTiles::chunk);
+        return true;
+    }
+};
+
+// Plan after incumbent allocations. Read BF16 directly from its part because the resident
+// copy has already been transcoded to Q8_0 for the incumbent path.
+void Prefill::Impl::pack_dense_tiles() {
+    struct Source {
+        std::string part;
+        gguf::TensorInfo tensor;
+        const void* q8;
+    };
+    std::unordered_map<std::string, const void*> roles;
+    for (std::uint32_t l = 0; l < geometry.model.layers; ++l)
+        for (const auto role : kDenseRoles)
+            if (lw[l].p[role]) roles.emplace("blk." + std::to_string(l) + kLayerTensorSuffix[role], lw[l].p[role]);
+
+    std::vector<Source> sources;
+    DenseTileBudget budget;
+    const auto parts = model_parts(cfg.model_gguf);
+    for (const auto& part : parts) {
+        const auto header = read_gguf_split(part, parts.front());
+        for (const auto& t : header.tensors) {
+            const auto it = roles.find(t.name);
+            if (it == roles.end() || !budget.add(t)) continue;
+            sources.push_back({part, t, t.ggml_type == 8 ? it->second : nullptr});
+        }
+    }
+    const auto [bytes, scratch_bytes, stage] = budget;
+    if (!bytes) throw std::runtime_error("Qwen NVFP4 dense: no eligible Q8_0 or BF16 projections");
+    std::size_t available = 0, total = 0;
+    ck(cudaMemGetInfo(&available, &total), "NVFP4 dense memory");
+    // Include the shared converter's two device scalars even when sysmem spill is allowed.
+    for (const std::size_t need : {vram_headroom_bytes(), bytes, scratch_bytes, DenseTileBudget::converter_bytes}) {
+        if (need > available) throw std::runtime_error("Qwen NVFP4 dense: insufficient VRAM headroom");
+        available -= need;
+    }
+    tiered::require_budget(bytes + scratch_bytes + DenseTileBudget::converter_bytes, "NVFP4 dense");
+    std::unique_ptr<std::uint8_t, FreeOnfly> arena(dev_alloc<std::uint8_t>(bytes, "NVFP4 dense tiles"));
+    std::unique_ptr<__nv_bfloat16, FreeOnfly> scratch(dev_alloc<__nv_bfloat16>(scratch_bytes / 2, "NVFP4 dense scratch"));
+    std::size_t offset = 0;
+    for (const auto& source : sources) {
+        const auto& t = source.tensor;
+        const auto in = static_cast<std::uint32_t>(t.dimensions[0]);
+        const auto out = static_cast<std::uint32_t>(t.dimensions[1]);
+        if (source.q8) {
+            const auto blocks = t.byte_size / 34;
+            dequant_q8_0_to_bf16_kernel<<<static_cast<unsigned>((blocks + 7) / 8), 256, 0, stream>>>(
+                static_cast<const std::uint8_t*>(source.q8), scratch.get(), blocks);
+            ck(cudaGetLastError(), "NVFP4 dense Q8_0 unpack");
+        } else {
+            std::ifstream file(source.part, std::ios::binary);
+            std::vector<char> raw(t.byte_size);
+            if (!file.seekg(t.absolute_offset).read(raw.data(), static_cast<std::streamsize>(raw.size())))
+                throw std::runtime_error("Short BF16 read: " + t.name);
+            ck(cudaMemcpyAsync(scratch.get(), raw.data(), raw.size(), cudaMemcpyHostToDevice, stream), "NVFP4 BF16");
+            ck(cudaStreamSynchronize(stream), "NVFP4 BF16 upload");
+        }
+        auto* dst = arena.get() + offset;
+        cc::DenseWeight tile{dst, cc::WeightFormat::nvfp4, out, in};
+        ck(cc::nvfp4_quantize_bf16(scratch.get(), out, in, dst, &tile.gscale, stream), "NVFP4 dense pack");
+        tile.nvfp4_splits = 1;  // no lazy workspace allocation during graph capture
+        if (!dense_tiles.weights.emplace(roles.at(t.name), tile).second) throw std::runtime_error("Duplicate dense tensor: " + t.name);
+        offset += cc::nvfp4_bytes(out, in);
+    }
+    ck(cudaStreamSynchronize(stream), "NVFP4 dense ready");
+    onfly_allocations.emplace_back(std::move(arena));
+    scratch.reset();
+    std::unique_ptr<float, FreeOnfly> staging(dev_alloc<float>(stage, "NVFP4 decode staging"));
+    dense_tiles.scratch = staging.get();
+    onfly_allocations.emplace_back(std::move(staging));
+    std::fprintf(stderr, "Qwen NVFP4 dense: packed %zu projections (%zu bytes), decode windows only\n",
+                 dense_tiles.weights.size(), bytes);
 }
 #endif
 
@@ -1027,16 +1248,13 @@ void Prefill::Impl::convert_onfly() {
         if (!in) throw std::runtime_error("cannot open " + it->second.first);
         return pk::source_of(in, it->second.second);
     };
-    constexpr LayerTensor kRoles[] = {k_attn_qkv_weight, k_attn_gate_weight, k_ssm_out_weight, k_attn_q_weight,
-                                      k_attn_k_weight, k_attn_v_weight, k_attn_output_weight, k_ffn_gate_shexp_weight,
-                                      k_ffn_up_shexp_weight, k_ffn_down_shexp_weight};
     constexpr std::uint32_t kQ8_0 = 8;
     const auto t0 = Clock::now();
     const std::unique_ptr<float, FreeOnfly> scratch(dev_alloc<float>(1, "turbo onfly scratch"));
     for (std::uint32_t l = 0; l < geometry.model.layers; ++l) {
         const std::string blk = "blk." + std::to_string(l);
         const auto& chosen = allocated_prefill[l];
-        for (const LayerTensor role : kRoles) {
+        for (const LayerTensor role : kDenseRoles) {
             const bool prefill = role == k_attn_qkv_weight || role == k_attn_gate_weight ? chosen.gdn_in :
                 role == k_ssm_out_weight ? chosen.gdn_out :
                 role == k_attn_output_weight ? chosen.attention_out :
@@ -1118,11 +1336,35 @@ void Prefill::Impl::upload_ple() {
         throw std::runtime_error("PLE table must contain complete BF16, IQ4_NL, Q5_1 or Q8_0 head rows");
     ple_table_type = t->ggml_type;
     ple_table_rows = t->dimensions[1];
-    ck(cudaHostAlloc(&ple_table_host, t->byte_size, cudaHostAllocMapped | cudaHostAllocPortable), "pinned PLE table");
     std::FILE* f = std::fopen(ple_part.c_str(), "rb");
     if (!f) throw std::runtime_error("cannot open " + ple_part);
     _fseeki64(f, static_cast<long long>(t->absolute_offset), SEEK_SET);
     constexpr std::uint64_t kChunk = std::uint64_t{1} << 30;
+    const bool want_vram = strix::envcfg::flag("STRIX_QRTX_PLE_VRAM", !cfg.turbo_namespace.empty());
+    if (want_vram) {
+        std::size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > t->byte_size + (std::uint64_t{1} << 31)) {
+            if (cudaMalloc(&ple_table_vram, t->byte_size) == cudaSuccess) {
+                std::uint8_t* stage = nullptr;
+                ck(cudaHostAlloc(&stage, std::min(kChunk, t->byte_size), cudaHostAllocDefault), "PLE VRAM staging");
+                for (std::uint64_t off = 0; off < t->byte_size; off += kChunk) {
+                    const auto n = std::min(kChunk, t->byte_size - off);
+                    if (std::fread(stage, 1, static_cast<std::size_t>(n), f) != n) {
+                        cudaFreeHost(stage); std::fclose(f); throw std::runtime_error("short read PLE table");
+                    }
+                    ck(cudaMemcpy(ple_table_vram + off, stage, static_cast<std::size_t>(n), cudaMemcpyHostToDevice), "PLE VRAM upload");
+                }
+                cudaFreeHost(stage);
+                std::fclose(f);
+                ple_table_dev = ple_table_vram;
+                ple_contract = pm::ple_history_hash_contract();
+                std::fprintf(stderr, "PLE table resident in VRAM: %.2f GiB\n", static_cast<double>(t->byte_size) / (1024.0 * 1024.0 * 1024.0));
+                return;
+            }
+        }
+        std::fprintf(stderr, "PLE table: STRIX_QRTX_PLE_VRAM requested but falling back to pinned host memory\n");
+    }
+    ck(cudaHostAlloc(&ple_table_host, t->byte_size, cudaHostAllocMapped | cudaHostAllocPortable), "pinned PLE table");
     for (std::uint64_t off = 0; off < t->byte_size; off += kChunk) {
         const auto n = std::min(kChunk, t->byte_size - off);
         if (std::fread(ple_table_host + off, 1, static_cast<std::size_t>(n), f) != n) throw std::runtime_error("short read PLE table");
@@ -1208,6 +1450,7 @@ void Prefill::Impl::upload_draft() {
     draft_wide = dev_alloc<std::uint16_t>(3 * geometry.model.expanded(), "draft wide");
     draft_token = dev_alloc<std::uint32_t>(1, "draft token");
     draft_sel = dev_alloc<std::uint32_t>(2 * kMaxStepRows, "draft selections");
+    ck(cudaMallocHost(&draft_sel_pinned, 2ULL * kMaxStepRows * sizeof(std::uint32_t)), "pinned draft selections");
     draft_pos = dev_zero<std::uint64_t>(kMaxStepRows, "draft positions");
     ck(cudaMallocHost(&draft_pos_pinned, (kMaxStepRows + 1U) * sizeof(std::uint64_t)), "pinned draft positions");
     std::memset(draft_pos_pinned, 0, (kMaxStepRows + 1U) * sizeof(std::uint64_t));
@@ -1215,10 +1458,30 @@ void Prefill::Impl::upload_draft() {
     bd_fused = dev_alloc<std::uint16_t>(std::uint64_t{kMaxStepRows} * geometry.model.expanded(), "batched draft fused");
     bd_logits = dev_alloc<float>(std::uint64_t{kMaxStepRows} * ids.size(), "batched draft logits");
     bd_token = dev_alloc<std::uint32_t>(kMaxStepRows, "batched draft tokens");
+    ck(cudaMallocHost(&bd_token_pinned, std::uint64_t{kMaxStepRows} * sizeof(std::uint32_t)), "pinned batched draft tokens");
     bd_sel = dev_alloc<std::uint32_t>(2ULL * kMaxStepRows * kMaxStepRows, "batched draft selections");
+    ck(cudaMallocHost(&bd_sel_pinned, 2ULL * kMaxStepRows * kMaxStepRows * sizeof(std::uint32_t)), "pinned batched draft selections");
     teacher_hidden = dev_alloc<std::uint16_t>((cohort_plan::kMaxWindowRows + 1) * geometry.model.expanded(), "teacher hidden");
     teacher_next = dev_alloc<std::uint32_t>(cohort_plan::kMaxWindowRows + 1, "teacher next");
+    const std::uint32_t teacher_pin_words = std::max(window_stride, cohort_plan::kMaxWindowRows + 1U);
+    ck(cudaMallocHost(&teacher_next_pinned, std::uint64_t{teacher_pin_words} * sizeof(std::uint32_t)), "pinned teacher next");
     ck(cudaStreamSynchronize(stream), "draft upload");
+    if (qrtx_screened_head_enabled() && draft_head && draft_vocab > 0U) {
+        namespace hs = strix::cuda::core::head_screened;
+        const unsigned width = geometry.model.hidden;
+        const unsigned max_lanes = std::min<unsigned>(kMaxStepRows, strix::core::screened_head_plan::kMaxLanes);
+        const unsigned bits = qrtx_screened_head_bits();
+        auto screen = std::make_unique<hs::ResidentQ8Screen>(
+            static_cast<const std::uint8_t*>(draft_head), static_cast<std::size_t>(kRowBytes),
+            draft_vocab, width, 0.0F, stream, bits, max_lanes);
+        if (screen && screen->usable()) {
+            draft_screen_x = dev_alloc<float>(std::uint64_t{max_lanes} * width, "draft screen x");
+            std::fprintf(stderr, "qwen cuda screened draft head: %u-bit plane, vocab %u, width %u, max_lanes %u (%.1f MiB)\n",
+                         screen->plane_bits(), draft_vocab, width, max_lanes,
+                         static_cast<double>(screen->device_bytes()) / (1024.0 * 1024.0));
+            draft_screen = std::move(screen);
+        }
+    }
 }
 
 // The BlockFields buffers for blocks of up to `rows` rows (the current BlockFields set). qsa_chunk: rows per QSA chunk
@@ -1372,6 +1635,9 @@ void Prefill::Impl::allocate() {
         seg_table = dev_zero<SegTable>(kMaxStepRows, "graph descriptor table");
         ck(cudaMallocHost(&seg_table_pinned, kMaxStepRows * sizeof(SegTable)), "pinned descriptor table");
         std::memset(seg_table_pinned, 0, kMaxStepRows * sizeof(SegTable));
+        tap_pos_dev = dev_zero<std::uint64_t>(1, "tap position");
+        ck(cudaMallocHost(&tap_pos_pinned, sizeof(std::uint64_t)), "pinned tap position");
+        *tap_pos_pinned = 0;
         if (strix::envcfg::flag("STRIX_QRTX_GDN_REPLAY", false) && strix::envcfg::flag("STRIX_QRTX_GDN_DECODE", true)) {
             gdn_replay = dev_alloc<gdn::ReplayWindow>(1, "GDN replay window");
             ck(cudaMallocHost(&gdn_replay_pinned, sizeof(gdn::ReplayWindow)), "pinned GDN replay window");
@@ -1383,6 +1649,23 @@ void Prefill::Impl::allocate() {
         ck(cudaMallocHost(&moe_sticky_pinned, (1 + window_stride) * 4), "pinned moe sticky");
         win_rows = dev_zero<float>(std::uint64_t{geometry.model.gdn_layers()} * window_stride * gdn_stride, "window gdn rows");
         win_raw = dev_zero<float>(std::uint64_t{geometry.model.gdn_layers()} * window_stride * gdn::kConvWidth, "window conv inputs");
+        if (qrtx_screened_head_enabled()) {
+            namespace hs = strix::cuda::core::head_screened;
+            const void* head = w.get("output.weight");
+            const unsigned width = geometry.model.hidden;
+            const std::size_t q8_rb = std::size_t{width / 32U} * 34U;
+            const unsigned max_lanes = std::min<unsigned>(window_stride, strix::core::screened_head_plan::kMaxLanes);
+            const unsigned bits = qrtx_screened_head_bits();
+            auto screen = std::make_unique<hs::ResidentQ8Screen>(
+                static_cast<const std::uint8_t*>(head), q8_rb, hc::kVocab, width, 0.0F, stream, bits, max_lanes);
+            if (screen && screen->usable()) {
+                target_screen_x = dev_alloc<float>(std::uint64_t{max_lanes} * width, "target screen x");
+                std::fprintf(stderr, "qwen cuda screened head: %u-bit plane, vocab %u, width %u, max_lanes %u (%.1f MiB)\n",
+                             screen->plane_bits(), hc::kVocab, width, max_lanes,
+                             static_cast<double>(screen->device_bytes()) / (1024.0 * 1024.0));
+                target_screen = std::move(screen);
+            }
+        }
     }
     // host staging: every row component's rows plus the fixed blob
     const std::uint64_t P = cfg.max_positions;
@@ -1537,6 +1820,16 @@ static ResidencyPlan plan_residency(const Config& config, const DriverGeometry& 
     m.top_k = geometry.model.top_k;
     m.expert_bytes.assign(geometry.model.layers, 0);
     std::vector<unsigned> expert_kinds(geometry.model.layers, 0);
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+    const bool pack_dense = strix::envcfg::flag("STRIX_QRTX_NVFP4_DENSE", false);
+    DenseTileBudget dense;
+    std::unordered_set<std::string> dense_roles;
+    if (pack_dense) {
+        for (std::uint32_t l = 0; l < geometry.model.layers; ++l)
+            for (const auto role : kDenseRoles)
+                dense_roles.emplace("blk." + std::to_string(l) + kLayerTensorSuffix[role]);
+    }
+#endif
     for (const auto& part : model_parts(config.model_gguf)) {
         const auto info = read_gguf_split(part, model_parts(config.model_gguf).front());
         qx::validate_model_geometry(info, geometry.model);
@@ -1559,6 +1852,9 @@ static ResidencyPlan plan_residency(const Config& config, const DriverGeometry& 
                 }
                 continue;
             }
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+            if (pack_dense && dense_roles.contains(t.name)) dense.add(t);
+#endif
             const Target target = transcode_target(t);
             m.core += target == Target::native ? t.byte_size
                     : target == Target::q8_0 ? transcode::q8_0_bytes(elements_of(t)) : elements_of(t) * 4U;
@@ -1566,6 +1862,13 @@ static ResidencyPlan plan_residency(const Config& config, const DriverGeometry& 
     }
     if (std::any_of(expert_kinds.begin(), expert_kinds.end(), [](unsigned kinds) { return kinds != 7U; }))
         throw std::invalid_argument("residency: missing expert tensor");
+    std::size_t pack_scratch = 0;
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+    if (dense.bytes) {
+        m.core += dense.bytes;
+        pack_scratch = dense.scratch_bytes + DenseTileBudget::converter_bytes;
+    }
+#endif
     const bool mtp = !config.mtp_sidecar_gguf.empty();
     if (mtp) {
         for (const auto& t : gguf::read_file(config.mtp_sidecar_gguf).tensors) m.mtp_head += t.byte_size;
@@ -1579,15 +1882,19 @@ static ResidencyPlan plan_residency(const Config& config, const DriverGeometry& 
     s.per_position = (geometry.model.qsa_layers() + (mtp ? 1ULL : 0ULL)) * (geometry.kv_row_bytes() + geometry.index_row_bytes());
     s.per_group = (geometry.model.qsa_layers() + (mtp ? 1ULL : 0ULL)) * qsa::kIndexDim * 4;
     s.group_size = 4;
+    const RecurrentStateType planned_state = config.recurrent_state_resolved
+        ? config.recurrent_state
+        : (config.recurrent_state != RecurrentStateType::f32 ? config.recurrent_state : recurrent_state_policy().type);
     s.fixed = (config.decode ? 2ULL : 1ULL) *
-        (geometry.model.gdn_layers() * gdn::kMatrixFloats * sizeof(float) + geometry.model.gdn_layers() * geometry.gdn_conv_layer_bytes() + geometry.ple_conv_bytes());
+        (recurrent_state_bytes(geometry.model.gdn_layers() * gdn::kMatrixFloats, planned_state) +
+         geometry.model.gdn_layers() * geometry.gdn_conv_layer_bytes() + geometry.ple_conv_bytes());
     if (mtp && config.decode) s.fixed += geometry.model.expanded() * 2;
     s.margin = 512ULL << 20;
     s.sessions = 1;
     s.positions = config.max_positions;
     const std::uint32_t full_rows = round_up(*std::max_element(config.block_schedule.begin(), config.block_schedule.end()), 16U);
     const auto residual_bytes = config.decode_f32_residual ? std::uint64_t{cohort_plan::window_workspace_rows()} * (2U * geometry.model.expanded() + geometry.model.hidden) * sizeof(float) : 0U;
-    s.scratch = scratch_estimate(full_rows) + residual_bytes;
+    s.scratch = scratch_estimate(full_rows) + residual_bytes + pack_scratch;
     r.block_rows = full_rows;
     s.position_scratch = [full_rows](std::uint32_t positions) {
         return qsa::workspace_bytes(std::min(full_rows, 1024U), positions) +
@@ -1609,7 +1916,7 @@ static ResidencyPlan plan_residency(const Config& config, const DriverGeometry& 
     r.decision = resolve(r.options);
     if (r.decision.mode == strix::residency::Mode::tiered) {
         // the tiered route runs blocks of the exchange's rows: its scratch is smaller, so the pool is re-sized with it
-        s.scratch = scratch_estimate(kTierRows) + residual_bytes;
+        s.scratch = scratch_estimate(kTierRows) + residual_bytes + pack_scratch;
         s.position_scratch = [](std::uint32_t positions) {
             return qsa::workspace_bytes(kTierRows, positions) +
                 std::uint64_t{positions} * qsa::kRotaryPairs * sizeof(qsa::RopeTable);
@@ -1665,10 +1972,21 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>(read_model
     if (m.cfg.qsa_kv_fp16 && (!m.cfg.decode || m.cfg.export_state || m.cfg.forms.qsa_mma))
         throw std::invalid_argument("FP16 QSA K/V requires resident decode and FP32 attention");
     m.route_policy = *m.cfg.route_policy; // frozen before device work; no second environment lookup
-    m.state_type = recurrent_state_policy().type;
-    // Typed prefill currently rounds at call boundaries. Reject before device or
-    // cache setup until rounding is independent of scheduling and prefix history.
-    require_f32_recurrent_state(m.state_type, "CUDA application (schedule-independent prefill and prefix reuse unqualified)");
+    if (m.cfg.recurrent_state_resolved || m.cfg.recurrent_state != RecurrentStateType::f32) {
+        m.state_type = m.cfg.recurrent_state;
+        m.state_cadence = m.cfg.recurrent_state_cadence;
+    } else {
+        const auto policy = recurrent_state_policy();
+        m.state_type = policy.type;
+        m.state_cadence = policy.cadence;
+    }
+    m.cfg.recurrent_state = m.state_type;
+    m.cfg.recurrent_state_cadence = m.state_cadence;
+    m.cfg.recurrent_state_resolved = true;
+    // Keep v1 state export fail-closed on f32 until the handoff wire protocol negotiates the producer state codec;
+    // resident CUDA decode/serve admits typed 16-bit recurrent state (row cadence for FAST, window cadence for TURBO).
+    if (m.cfg.export_state)
+        require_f32_recurrent_state(m.state_type, "CUDA state export (node handoff has no producer state contract)");
     m.state_layer_floats = recurrent_state_bytes(gdn::kMatrixFloats, m.state_type) / sizeof(float);
     const auto* diagnostic_graphs = ::strix::levers::raw("STRIX_QRTX_GRAPHS");
     qwen_mtp_diagnostic::admission(config.diagnostic_bf16_mtp, m.route_policy.enabled,
@@ -1823,7 +2141,8 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>(read_model
     }
     if (m.state_type != RecurrentStateType::f32) {
         m.describe.pop_back();
-        m.describe += std::string(",\"recurrent_state\":\"") + recurrent_state_type_name(m.state_type) + "\"}";
+        m.describe += std::string(",\"recurrent_state\":\"") + recurrent_state_type_name(m.state_type) +
+            "\",\"recurrent_state_cadence\":\"" + recurrent_state_cadence_name(m.state_cadence) + "\"}";
     }
     if (!m.block_fit_note.empty()) {  // only when the fit reduced the capacity: other receipts keep their bytes
         m.describe.pop_back();
@@ -1887,6 +2206,8 @@ void Prefill::set_rotary_rows(SessionId session, std::span<const std::array<std:
     if (S.window_open || S.prefilling) throw std::logic_error("set_rotary_rows() with an open window or a chunk in flight");
     if (S.image && S.image->rope) {  // drop a previous gathered table
         ck(cudaStreamSynchronize(m.stream), "rotary rows clear");
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
         ck(cudaFree(S.image->rope), "rotary rows free");
         S.image->rope = nullptr;
         S.image->rope_until = 0;
@@ -1927,11 +2248,50 @@ void Prefill::drop_image(SessionId session) noexcept {
         auto& S = impl_->session(session);
         if (!S.image) return;
         (void)cudaStreamSynchronize(impl_->stream);  // no launch of this session still reads its rows or table
+        impl_->commit_tail.synced();
+        impl_->mtp_inflight = false;
         S.image.reset();
     } catch (...) {}
 }
 
 std::uint32_t Prefill::hidden_size() const noexcept { return static_cast<std::uint32_t>(impl_->geometry.model.hidden); }
+std::uint32_t Prefill::layer_count() const noexcept { return impl_->geometry.model.layers; }
+std::uint32_t Prefill::stream_count() const noexcept { return impl_->geometry.model.hc_streams; }
+std::uint32_t Prefill::vocab_size() const noexcept { return impl_->geometry.model.vocab; }
+
+ResidentTable Prefill::embed_table() const {
+    const auto& m = *impl_;
+    const auto* ptr = static_cast<const std::uint8_t*>(m.w.get("token_embd.weight"));
+    std::uint32_t ggml_type = 8U;
+    for (const auto& t : m.info.tensors)
+        if (t.name == "token_embd.weight") { ggml_type = t.ggml_type; break; }
+    return {ptr, m.geometry.model.vocab, m.geometry.model.hidden, ggml_type};
+}
+
+ResidentTable Prefill::head_table() const {
+    const auto& m = *impl_;
+    if (!m.cfg.decode) throw std::logic_error("head_table() needs Config::decode");
+    const auto* ptr = static_cast<const std::uint8_t*>(m.w.get("output.weight"));
+    std::uint32_t ggml_type = 8U;
+    for (const auto& t : m.info.tensors)
+        if (t.name == "output.weight") { ggml_type = t.ggml_type; break; }
+    return {ptr, m.geometry.model.vocab, m.geometry.model.hidden, ggml_type};
+}
+
+void Prefill::set_tap_observer(SessionId session, TapObserver* observer) {
+    auto& m = *impl_;
+    auto& s = m.session(session);
+    if (s.window_open || s.prefilling || m.cohort_open)
+        throw std::logic_error("set_tap_observer() with an open window or a chunk in flight");
+    if (s.tap_observer == observer) return;
+    if (m.stream) {
+        ck(cudaStreamSynchronize(m.stream), "set_tap_observer sync");
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
+    }
+    m.drop_session_graphs(session);
+    s.tap_observer = observer;
+}
 
 Prefill::~Prefill() = default;
 const weight::WeightMap& Prefill::weight_map() const noexcept { return impl_->source_weights; }
@@ -1982,6 +2342,8 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         for (std::uint32_t i = 0; i < count; ++i)
             if (image_below(seg[i])) throw std::logic_error("run_block: image prompt rows share a block with another session");
     NvtxScope nv;
+    const qwen_turbo_mode::TurboScope turbo_scope(!window && !cfg.turbo_namespace.empty());
+    StageProf sp(stream, window, pad);
     const RopeRowsBlock rope_rows_block(*this, seg, count);  // image prompt rows: eager blocks only (null for text runs)
     // TURBO onfly: decode windows (every row count, so a session's bits never depend on its cohort) read the NVFP4
     // images; prefill blocks keep Q8_0. No registration (exact / FAST): no route changes.
@@ -1992,6 +2354,9 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         rows += seg[i].rows;
     }
     const bool lowbit_prompt = cfg.prefill_allocation && ::strix::qwen::prefill_lowbit::cuda_dense_rows(window, rows);
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+    const dn::TileScope tiles(window && dense_tiles.scratch ? &dense_tiles : nullptr);
+#endif
     const dn::OnflyScope onfly(window ? cfg.turbo_onfly_nvfp4 : lowbit_prompt,
                                window ? &decode_onfly_images : &prefill_lowbit_images);
     if (trace_file && rows > trace_cap) {
@@ -2008,9 +2373,16 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
     // windows already route exactly their rows), so the real rows' bits are unchanged. Prefill blocks and the tiered
     // path keep `pad`.
     const std::uint32_t moe_rows = moe_block_rows(moe_rows_policy(cfg.moe_real_rows, tier != nullptr), window, rows, pad);
+    const bool f32_residual = window && cfg.decode_f32_residual;
+    // Opt-in (default off until live RTX parity/perf gate): unlock FAST MMA on wide decode windows and fuse decode
+    // MoE commit/combine/inject (bit-identical) without altering EXACT/FAST defaults.
+    static const bool window_mma = strix::envcfg::flag("STRIX_QRTX_WINDOW_MMA", false);
+    static const bool decode_fuse = strix::envcfg::flag("STRIX_QRTX_DECODE_FUSE", false);
+    const bool observed = nvtx_on() || after_layer || trace_file || ::strix::cuda::core::route_tap_active();
     const bool inject_at_commit = !window && moe::commit_injection_requested() &&
-        moe_slot_merge::CommitInjection::admits(moe_rows, pad, window, tier != nullptr, route_policy.enabled,
-            nvtx_on() || after_layer || trace_file || ::strix::cuda::core::route_tap_active());
+        moe_slot_merge::CommitInjection::admits(moe_rows, pad, window, tier != nullptr, route_policy.enabled, observed);
+    const bool window_inject_at_commit = window && decode_fuse &&
+        moe_slot_merge::CommitInjection::admits_window(moe_rows, pad, tier != nullptr, route_policy.enabled, f32_residual, observed);
     if (window) {  // verify_cohort packs every segment into the same contiguous pinned input.
         ck(cudaMemcpyAsync(ids, ids_pinned, std::uint64_t{rows} * sizeof(*ids), cudaMemcpyHostToDevice, stream), "window ids");
     } else {
@@ -2022,7 +2394,6 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
     for (std::uint32_t i = 0; i < count; ++i)  // image prompt: positions inside a span take the session's provided rows
         if (const SessionImage* im = seg[i].s->image.get(); im && im->rows.active())
             im->rows.apply(seg[i].p0, seg[i].rows, seg[i].tokens, emb + seg[i].offset * geometry.model.hidden, stream);
-    const bool f32_residual = window && cfg.decode_f32_residual;
     if (f32_residual) hc::hyper_expand(emb, pad, wide_a_f32, stream);
     else hc::hyper_expand(emb, pad, wide_a, stream);
     nv.pop();
@@ -2040,7 +2411,9 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         a.normalized = normalized;
         a.injection = injection;
         a.output = hidden;
-        a.mma = cfg.forms.hc_mma && !window;  // FAST form on run()'s prefill blocks only; verify/step windows stay exact
+        // Default: FAST form on run()'s prefill blocks only; STRIX_QRTX_WINDOW_MMA=1 also unlocks hc_mma on cohort
+        // decode windows above decode_rows_max() (where hc_mix_rows cannot run and exact scalar FMA under-occupies).
+        a.mma = cfg.forms.hc_mma && (!window || (window_mma && pad > ::strix::cuda::core::decode_rows_max() && !f32_residual));
         a.inject_exp = hc_inject_exp;
         a.workspace_layout = hc::HcWorkspaceLayout::automatic;
         if (f32_residual) hc::hc_mix_f32(a, wide_f32, router_input, tables, stream);
@@ -2058,6 +2431,7 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
     };
     for (std::uint32_t l = 0; l < geometry.model.layers; ++l) {
         if (l == 1) {
+            sp.begin(StageProf::kPle);
             // PLE (one-based layer 2): host hashing, device gather from the mapped table, key/value projections, tail
             for (std::uint32_t i = 0; i < count; ++i)
                 pm::ple_history_hash_rows(ple_contract, seg[i].tokens, seg[i].rows, seg[i].p0, seg[i].s->ngram,
@@ -2106,10 +2480,23 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
                 if (f32_residual) tail(wide_f32);
                 else tail(wide);
             }
+            sp.end();
         }
         nv.push("hc");
+        sp.begin(StageProf::kHc);
         mix(lw[l].p[k_hc_attn_norm], lw[l].p[k_hc_attn_inject], hc_attn[l]);
+        sp.end();
         nv.pop();
+        // block_input tap for layer t = l - 1: `hidden` holds the collapsed [pad][hidden] BF16 input of layer l.
+        // Capture strictly the live seg[i].rows of each segment (never padding rows).
+        if (l > 0U) {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                if (auto* obs = seg[i].s->tap_observer; obs && obs->tap_block_input() && obs->taps(l - 1U)) {
+                    obs->capture(l - 1U, hidden + std::uint64_t{seg[i].offset} * geometry.model.hidden,
+                                 seg[i].p0, seg[i].rows, sizeof(std::uint16_t), true, window, stream);
+                }
+            }
+        }
         if (!geometry.model.is_qsa(l)) {
             // gated delta net: qkv||z (A8), core, ssm_out (A8)
             const auto o = geometry.model.gdn_ordinal(l);
@@ -2122,9 +2509,12 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             in.segment[0] = {lw[l].p[k_attn_qkv_weight], gdn::kConvWidth, gr.qkv, gdn_stride};
             in.segment[1] = {lw[l].p[k_attn_gate_weight], gdn::kValueWidth, gr.z, gdn_stride};
             nv.push("dense_qkv");
+            sp.begin(StageProf::kDenseQkv);
             ck(dn::quantize_project(stream, in, pad, dn::Input::bf16, hidden, geometry.model.hidden, codes, deltas, cap), "gdn in");
+            sp.end();
             nv.pop();
             nv.push("gdn");
+            sp.begin(StageProf::kGdn);
             gdn::Weights gw{static_cast<const float*>(lw[l].p[k_ssm_beta_weight]), static_cast<const float*>(lw[l].p[k_ssm_alpha_weight]),
                             static_cast<const float*>(lw[l].p[k_ssm_conv1d_weight]), static_cast<const float*>(lw[l].p[k_ssm_dt_bias]),
                             static_cast<const float*>(lw[l].p[k_ssm_a]), static_cast<const float*>(lw[l].p[k_ssm_norm_weight])};
@@ -2149,7 +2539,7 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
                     }
                 }
                 gdn::launch_core_multi(hidden, geometry.model.hidden, gr, sg, win_raw + std::uint64_t{o} * window_stride * gdn::kConvWidth, gdn_scratch,
-                    gw, tables, stream, gdn_tuning(true));
+                    gw, tables, stream, gdn_tuning());
             } else
             for (std::uint32_t i = 0; i < count; ++i) {
                 const std::uint64_t off = seg[i].offset;
@@ -2166,8 +2556,15 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
                     const strix::cuda::recur::DecodeWeights weights{gw.beta, gw.alpha, gw.dt, gw.a, gw.conv, gw.norm,
                         gw.qk_l2_epsilon, gw.rms_epsilon};
                     const auto step = gdn::bind_replay_layer(geometry.gdn_replay, *gdn_replay, row, strides, o, state_type);
+                    static const bool recur_native_flag = strix::envcfg::flag("STRIX_CUDA_RECUR_NATIVE_MATH", true);
+                    const bool fast_or_turbo = cfg.forms.hc_mma || cfg.forms.mtp_mma || cfg.forms.qsa_mma ||
+                                               cfg.forms.moe_mma || cfg.forms.ple_a8 || !cfg.turbo_namespace.empty() ||
+                                               cfg.turbo_onfly_nvfp4;
+                    const auto recur_math = (fast_or_turbo && recur_native_flag)
+                        ? strix::cuda::core::chain::Math::native
+                        : strix::cuda::core::chain::Math::gfx1151_v1;
                     ck(strix::cuda::recur::enqueue_decode_replay_step(geometry.gdn_replay, std::bit_ceil(seg[i].rows),
-                        weights, step, tables, stream),
+                        weights, step, tables, stream, recur_math),
                         "GDN replay step");
                 } else if (window && table_mode)
                     gdn::launch_core_split_ref(hidden + off * geometry.model.hidden, geometry.model.hidden, grs, seg[i].rows,
@@ -2175,25 +2572,28 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
                         gdn::DevRef<float>{nullptr, &seg_table[i].gdn_state, std::uint64_t{o} * state_layer_floats},
                         gdn::DevRef<float>{nullptr, &seg_table[i].gdn_other, std::uint64_t{o} * state_layer_floats},
                         win_raw + (std::uint64_t{o} * window_stride + off) * gdn::kConvWidth, gdn_scratch, gw, tables, stream,
-                        nullptr, gdn_tuning(true));
+                        nullptr, gdn_tuning());
                 else if (window)
                     gdn::launch_core_split(hidden + off * geometry.model.hidden, geometry.model.hidden, grs, seg[i].rows, ss.gdn_conv + o * gdn::kConvStateHalfs,
                         ss.gdn_state + o * state_layer_floats, ss.gdn_other + o * state_layer_floats,
                         win_raw + (std::uint64_t{o} * window_stride + off) * gdn::kConvWidth, gdn_scratch, gw, tables, stream,
-                        nullptr, gdn_tuning(true));
+                        nullptr, gdn_tuning());
                 else
                     gdn::launch_core(hidden + off * geometry.model.hidden, geometry.model.hidden, grs, seg[i].rows, ss.gdn_conv + o * gdn::kConvStateHalfs,
                                      ss.gdn_state + o * state_layer_floats, gdn_scratch, gw, tables, stream, nullptr,
-                                     gdn_tuning(false));
+                                     gdn_tuning());
             }
+            sp.end();
             nv.pop();
             nv.push("dense_out");
+            sp.begin(StageProf::kDenseOut);
             dn::Site out;
             out.store = dn::Store::bf16;
             out.width = gdn::kValueWidth;
             out.segments = 1;
             out.segment[0] = {lw[l].p[k_ssm_out_weight], geometry.model.hidden, step_out, geometry.model.hidden};
             ck(dn::quantize_project(stream, out, pad, dn::Input::f32, gr.core, gdn_stride, codes, deltas, cap), "gdn out");
+            sp.end();
             nv.pop();
         } else {
             dn::Site in;
@@ -2204,32 +2604,42 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             in.segment[1] = {lw[l].p[k_attn_k_weight], qsa::kKvWidth, qk, qsa::kKvWidth};
             in.segment[2] = {lw[l].p[k_attn_v_weight], qsa::kKvWidth, qv, qsa::kKvWidth};
             nv.push("dense_qkv");
+            sp.begin(StageProf::kDenseQkv);
             ck(dn::quantize_project(stream, in, pad, dn::Input::bf16, hidden, geometry.model.hidden, codes, deltas, cap), "qsa in");
+            sp.end();
             nv.pop();
             nv.push("qsa");
+            sp.begin(StageProf::kQsa);
             if (qsa_cut) qsa_cut(l);
             else if (qsa_dev_shape) qsa_layer_dev(l, seg, count);
             else qsa_layer(l, seg, count);
+            sp.end();
             nv.pop();
             nv.push("dense_out");
+            sp.begin(StageProf::kDenseOut);
             dn::Site out;
             out.store = dn::Store::bf16;
             out.width = qsa::kAttnWidth;
             out.segments = 1;
             out.segment[0] = {lw[l].p[k_attn_output_weight], geometry.model.hidden, step_out, geometry.model.hidden};
             ck(lw[l].qsa_output(stream, out, pad, dn::Input::f32, attn_out, qsa::kAttnWidth, codes, deltas, cap), "qsa out");
+            sp.end();
             nv.pop();
         }
         nv.push("hc");
+        sp.begin(StageProf::kHc);
         inject(step_out);
         mix(lw[l].p[k_hc_ffn_norm], lw[l].p[k_hc_ffn_inject], hc_ffn[l], f32_residual ? router_f32 : nullptr);
+        sp.end();
         nv.pop();
         nv.push("moe_route");
+        sp.begin(StageProf::kMoeRoute);
         const auto* router_weights = static_cast<const float*>(lw[l].p[k_ffn_gate_inp_weight]);
         if (f32_residual) hc::route_logits(router_f32, router_weights, moe_rows, logits, stream);
         else hc::route_logits(hidden, router_weights, moe_rows, logits, stream);
         hc::route_select(logits, moe_rows, geometry.model.top_k, true, tables, routes, route_w, stream);
         strix::cuda::core::route_tap(l, moe_rows, geometry.model.top_k, geometry.model.experts, routes, route_w, stream);  // inactive: one cached test
+        sp.end();
         nv.pop();
         if (trace_file) ck(cudaMemcpyAsync(trace_host + std::uint64_t{l} * rows * geometry.model.top_k, routes, std::uint64_t{rows} * geometry.model.top_k * 4,
                                            cudaMemcpyDeviceToHost, stream), "expert trace");
@@ -2246,8 +2656,10 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             ck(cudaStreamWaitEvent(side_stream, side_fork, 0), "side wait");
         }
         nv.push("moe_shared");
+        sp.begin(StageProf::kMoeShared);
         ck(dn::shared_expert(side ? side_stream : stream, pad, sw, hidden, geometry.model.hidden, shared_ws, 2U * geometry.model.shared_ffn, shared_out, geometry.model.hidden, codes, deltas,
                              cap, tables), "shared expert");
+        sp.end();
         nv.pop();
         if (side) ck(cudaEventRecord(side_join, side_stream), "side join");
         moe::Rows mr;
@@ -2273,6 +2685,8 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         ew.decode_tile = cfg.expert_decode_tile;
         ew.wide_tile = cfg.expert_wide_tile;
         ew.wide_min_avg = cfg.expert_wide_min_rows;
+        ew.native_math = cfg.forms.hc_mma || cfg.forms.mtp_mma || cfg.forms.qsa_mma || cfg.forms.moe_mma ||
+                         cfg.forms.ple_a8 || !cfg.turbo_namespace.empty() || cfg.turbo_onfly_nvfp4;
         ew.gate_type = lw[l].gate_type;
         ew.down_type = lw[l].down_type;
         ew.gate = static_cast<const std::uint8_t*>(lw[l].p[k_ffn_gate_exps_weight]);
@@ -2281,21 +2695,26 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         if (lowbit_prompt && ::strix::qwen::prefill_lowbit::cuda_expert_rows(rows) && prefill_lowbit_int8 && !tier && !route_policy.enabled &&
             !cfg.forms.moe_mma && allocated_prefill[l].routed_experts && moe::gsq_types(ew))
             ew.arithmetic = qwen_packs::ExpertArithmetic::gsq_i8_turbo;
+        const bool moe_mma_arg = cfg.forms.moe_mma && (!window || window_mma);
+        const bool fused_commit_inject = inject_at_commit || window_inject_at_commit;
         nv.push("moe_routed");
+        sp.begin(StageProf::kMoeRouted);
         if (!tier) {
-            // FAST form: prefill blocks only; the receipt records what was dispatched (native experts fall back).
-            // The prefill block owns separate allocations for each image. The combined
-            // scratch is private to the combine/inject pair and has no subsequent reader.
+            // FAST form: prefill blocks by default (or wide decode windows with STRIX_QRTX_WINDOW_MMA=1; qwen_moe.cu
+            // keeps <= 8 rows on decode rows kernels and accurately reports whether MMA dispatched).
+            // With window_inject_at_commit && side, wait_before_commit joins side_stream right before commit_inject_kernel
+            // so shared_expert still overlaps prologue/routed/merge while fusing commit + combine + inject.
             const moe_slot_merge::CommitInjection post{shared_out, wide, injection, wide_next};
             executed_forms.moe_mma |= moe::enqueue(mr, moe_rows, geometry.model.hidden, ew, tables, nullptr, stream,
-                                                    cfg.forms.moe_mma && !window, inject_at_commit ? &post : nullptr);
+                                                    moe_mma_arg, fused_commit_inject ? &post : nullptr,
+                                                    (window_inject_at_commit && side) ? side_join : nullptr);
         } else {
             // Tiered: the prologue reads the real ids; publish maps them to slots (misses -> the zero slot) and hands the
             // misses to the host; the routed kernels run on the slot routes; gather brings the host raw dots back.
             moe::enqueue_prologue(mr, pad, geometry.model.hidden, stream);
             tier->publish(l, rows, pad, routes, tier_routes, moe_codes, moe_deltas, moe_sums, stream);
             mr.routes = {tier_routes, geometry.model.top_k * 4};
-            executed_forms.moe_mma |= moe::enqueue_routed(mr, pad, ew, tables, stream, cfg.forms.moe_mma && !window);
+            executed_forms.moe_mma |= moe::enqueue_routed(mr, pad, ew, tables, stream, moe_mma_arg);
             tier->wait_gather(rows, moe_raw, mr.rawdots.stride, moe_status, mr.status.stride, csr.summary, stream);
             if (!window) {
                 // Latch the pre-combine summary before the next prologue clears
@@ -2326,24 +2745,44 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             moe::enqueue_combine(mr, pad, nullptr, stream);
         }
         executed_moe_route_bf16 |= mr.route_bf16;
+        sp.end();
         nv.pop();
         if (window) {
             moe_sticky_kernel<<<1, 32, 0, stream>>>(csr.summary, moe_status, 4, moe_rows, moe_sticky);
             ck(cudaGetLastError(), "moe sticky");
         }
-        if (side) ck(cudaStreamWaitEvent(stream, side_join, 0), "side join wait");
-        if (inject_at_commit) {
+        if (side && !window_inject_at_commit) ck(cudaStreamWaitEvent(stream, side_join, 0), "side join wait");
+        if (fused_commit_inject) {
             std::swap(wide, wide_next);
+        } else if (window && decode_fuse && !f32_residual) {
+            nv.push("hc");
+            sp.begin(StageProf::kHc);
+            hc::combine_inject(wide, shared_out, routed_out, injection, pad, wide_next, stream);
+            std::swap(wide, wide_next);
+            sp.end();
+            nv.pop();
         } else {
             nv.push("hc");
+            sp.begin(StageProf::kHc);
             hc::combine(shared_out, routed_out, pad, combined, stream);
             inject(combined);
+            sp.end();
             nv.pop();
         }
         if (l == geometry.model.layers - 1U) {
             if (f32_residual) hc::draft_tap(wide_f32, pad, tap, stream);
             else ck(cudaMemcpyAsync(window ? tap : block_tap(), wide, std::uint64_t{pad} * geometry.model.expanded() * 2,
                                     cudaMemcpyDeviceToDevice, stream), "tap");
+        }
+        // post_mix tap for layer l (stream0 / mean): `wide` (or `wide_f32`) holds [pad][streams * hidden] after MLP inject.
+        for (std::uint32_t i = 0; i < count; ++i) {
+            if (auto* obs = seg[i].s->tap_observer; obs && !obs->tap_block_input() && obs->taps(l)) {
+                const void* src = f32_residual
+                    ? static_cast<const void*>(wide_f32 + std::uint64_t{seg[i].offset} * geometry.model.expanded())
+                    : static_cast<const void*>(wide + std::uint64_t{seg[i].offset} * geometry.model.expanded());
+                obs->capture(l, src, seg[i].p0, seg[i].rows,
+                             f32_residual ? sizeof(float) : sizeof(std::uint16_t), false, window, stream);
+            }
         }
         if (after_layer) after_layer(l);
     }
@@ -2486,6 +2925,7 @@ Timing Prefill::run(SessionId session, const std::vector<std::uint32_t>& tokens,
     std::uint8_t* out = m.host;
     const std::uint8_t* held = nullptr;
     S.ngram[0] = S.ngram[1] = 0;
+    m.tap_begin_sequence(S, position);
     while (p0 < position) {
         const auto rows = plan[k];
         mark_stream(m.stream, "block_start", k, {}, p0, rows, 0);
@@ -2636,6 +3076,8 @@ Timing Prefill::run(SessionId session, const std::vector<std::uint32_t>& tokens,
         }
         mark_stream(m.stream, "block_end", k, {}, p0, rows, 0);
         ck(cudaStreamSynchronize(m.stream), "block");
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
         timing.executed_forms = m.executed_forms;
         timing.executed_moe_route_bf16 = m.executed_moe_route_bf16;
         const double bs = std::chrono::duration<double>(Clock::now() - tb).count();
@@ -2643,6 +3085,7 @@ Timing Prefill::run(SessionId session, const std::vector<std::uint32_t>& tokens,
         if (k == 0) timing.first_block_s = bs;
         for (const auto& p : pend) emit(Piece{false, p.name, p.first, p.count, p.data, p.bytes});
         p0 += rows;
+        if (S.tap_observer) S.tap_observer->commit_through(p0);
         ++k;
     }
     // fixed blob pieces (offsets inside each component)
@@ -2663,6 +3106,8 @@ Timing Prefill::run(SessionId session, const std::vector<std::uint32_t>& tokens,
     if (!m.cfg.export_state) {  // decode-only session: nothing leaves the device
         if (m.tier) m.tier_step_end(position);
         else ck(cudaStreamSynchronize(m.stream), "prefill");
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
         timing.rows = position;
         timing.total_s = std::chrono::duration<double>(Clock::now() - t0).count();
         S.length = position;
@@ -2710,7 +3155,7 @@ void Prefill::Impl::commit_one(SessionState& s, std::uint32_t keep) {
             const gdn::Rows gr{base, base + geometry.gdn_offset_z(), base + geometry.gdn_offset_beta(), base + geometry.gdn_offset_gate(), base + geometry.gdn_offset_core(), gdn_stride};
             gdn::launch_commit_replay(gr, keep, s.gdn_state + o * state_layer_floats, s.gdn_other + o * state_layer_floats,
                 win_raw + (std::uint64_t{o} * window_stride + off) * gdn::kConvWidth, s.conv_before + o * gdn::kConvStateHalfs,
-                s.gdn_conv + o * gdn::kConvStateHalfs, gdn_scratch, tables, stream, gdn_tuning(true));
+                s.gdn_conv + o * gdn::kConvStateHalfs, gdn_scratch, tables, stream, gdn_tuning());
         }
         pm::launch_ple_conv_rollback(s.ple_before, ple_keys + off * pm::kExpanded, pm::kExpanded, keep, s.ple_conv, stream);
         s.ngram[0] = s.ngram_before[0];
@@ -2725,7 +3170,8 @@ void Prefill::Impl::commit_one(SessionState& s, std::uint32_t keep) {
         ck(cudaMemcpyAsync(teacher_hidden, s.held, wb, cudaMemcpyDeviceToDevice, stream), "teacher h");
         if (keep > 1)
             ck(cudaMemcpyAsync(teacher_hidden + geometry.model.expanded(), tap + off * geometry.model.expanded(), (keep - 1) * wb, cudaMemcpyDeviceToDevice, stream), "teacher taps");
-        ck(cudaMemcpyAsync(teacher_next, s.window_tokens.data(), std::uint64_t{keep} * 4, cudaMemcpyHostToDevice, stream), "teacher next");
+        std::memcpy(teacher_next_pinned + off, s.window_tokens.data(), std::uint64_t{keep} * 4);
+        ck(cudaMemcpyAsync(teacher_next, teacher_next_pinned + off, std::uint64_t{keep} * 4, cudaMemcpyHostToDevice, stream), "teacher next");
         // in pieces of <= 8 rows: the decode-shaped cache-row kernels (rows <= 8) at every keep, so a 9..16-row copy
         // window writes the same MTP cache bits as two narrow windows (the rows are independent: one position each)
         for (std::uint32_t r0 = 0; r0 < keep; r0 += 8U)
@@ -2762,6 +3208,7 @@ void Prefill::Impl::poison(SessionState& s) noexcept {
     s.ngram[1] = s.ngram_before[1];
     s.window_open = false;
     s.length = 0;
+    tap_begin_sequence(s, 0);
 }
 
 void Prefill::commit_cohort(const std::vector<std::uint32_t>& keep) {
@@ -2781,13 +3228,22 @@ void Prefill::commit_cohort(const std::vector<std::uint32_t>& keep) {
             if (keep[done] == 0) m.undo_one(*members[done]);
             else m.commit_one(*members[done], keep[done]);
         }
-        // Async tail (opt-in): no host reads the commit and it reads no pinned input, so the call returns here; the next
-        // draft queues behind it on this stream and the next window synchronises first (verify_cohort). A device fault
-        // in the tail surfaces at that next synchronisation.
+        // Async tail (opt-in): teacher_next_pinned is disjoint per cohort member and idle at commit entry (verify_cohort
+        // always synchronises before returning), so the H2D DMA is genuinely pinned and stream-ordered. The next draft or
+        // verify window queues behind it on this stream; a device fault in the tail surfaces at the next stream query/sync.
         if (m.commit_tail.after_commit()) ck(cudaStreamSynchronize(m.stream), "commit");
         else ck(cudaGetLastError(), "commit enqueue");
+        // Commit or truncate captured verify-window taps per session to strictly the kept frontier.
+        for (std::size_t i = 0; i < keep.size(); ++i) {
+            if (auto* obs = members[i]->tap_observer) {
+                if (keep[i] == 0) obs->rollback(members[i]->length);
+                else obs->commit_through(members[i]->length);
+            }
+        }
     } catch (...) {
         cudaStreamSynchronize(m.stream);
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
         for (std::size_t i = done; i < members.size(); ++i) m.poison(*members[i]);
         if (done == members.size())  // the final sync failed: nothing is known to be committed
             for (auto* s : members) m.poison(*s);
@@ -2798,15 +3254,39 @@ void Prefill::commit_cohort(const std::vector<std::uint32_t>& keep) {
 void Prefill::abort_cohort() noexcept {
     auto& m = *impl_;
     cudaStreamSynchronize(m.stream);
+    m.commit_tail.synced();
+    m.mtp_inflight = false;
     for (auto* s : m.cohort) m.poison(*s);  // conv/PLE histories may have advanced: the session needs a new prefill
     m.cohort.clear();
     m.cohort_open = false;
     m.window = false;
+    m.window_has_taps = false;
     m.qsa_cut = nullptr;
+}
+
+void Prefill::Impl::replay_taps(const Segment& seg) {
+    auto* obs = seg.s->tap_observer;
+    if (!obs) return;
+    const bool f32_residual = cfg.decode_f32_residual;
+    const ::strix::spec::WindowTap scope(tap_pos_dev, seg.p0, true);
+    if (obs->tap_block_input()) {
+        const void* src = hidden + std::uint64_t{seg.offset} * geometry.model.hidden;
+        for (std::uint32_t l = 1U; l < geometry.model.layers; ++l)
+            if (obs->taps(l - 1U)) obs->capture(l - 1U, src, seg.p0, seg.rows, sizeof(std::uint16_t), true, true, stream);
+    } else {
+        const void* src = f32_residual
+            ? static_cast<const void*>(wide_a_f32 + std::uint64_t{seg.offset} * geometry.model.expanded())
+            : static_cast<const void*>(wide_a + std::uint64_t{seg.offset} * geometry.model.expanded());
+        for (std::uint32_t l = 0U; l < geometry.model.layers; ++l)
+            if (obs->taps(l)) obs->capture(l, src, seg.p0, seg.rows,
+                                           f32_residual ? sizeof(float) : sizeof(std::uint16_t), false, true, stream);
+    }
 }
 
 void Prefill::Impl::window_prologue(const Segment* seg, std::uint32_t count) {
     ck(cudaMemsetAsync(moe_sticky, 0, (1 + window_stride) * 4, stream), "moe sticky clear");
+    if (window_has_taps && tap_pos_dev && tap_pos_pinned)
+        ck(cudaMemcpyAsync(tap_pos_dev, tap_pos_pinned, sizeof(std::uint64_t), cudaMemcpyHostToDevice, stream), "tap position upload");
     if (uses_gdn_replay(seg, count))
         ck(cudaMemcpyAsync(gdn_replay, gdn_replay_pinned, sizeof(gdn::ReplayWindow), cudaMemcpyHostToDevice, stream),
             "GDN replay window upload");
@@ -2827,7 +3307,7 @@ void Prefill::Impl::window_prologue(const Segment* seg, std::uint32_t count) {
     }
 }
 
-void Prefill::Impl::step_tail(std::uint32_t rows) {
+void Prefill::Impl::step_tail(std::uint32_t rows, bool want_logits) {
     nvtx_push("head");
     struct Pop { ~Pop() { nvtx_pop(); } } pop;
     hc::HcMixArgs a;
@@ -2844,22 +3324,33 @@ void Prefill::Impl::step_tail(std::uint32_t rows) {
     else hc::hc_mix(a, tables, stream);
     const void* head = w.get("output.weight");
     static const bool head1 = strix::envcfg::flag("STRIX_QRTX_HEAD1", false);
-    if (head1)  // reference seam: the one-row kernel per row
-        for (std::uint32_t r = 0; r < rows; ++r)
-            hc::lm_head(hidden + std::uint64_t{r} * geometry.model.hidden, head, hc::kVocab, head_logits + std::uint64_t{r} * hc::kVocab, stream);
-    else
-        for (std::uint32_t r0 = 0; r0 < rows; r0 += 8U)  // the head kernel takes 1..8 rows; same per-row DAG at every count
-            hc::lm_head_rows(hidden + std::uint64_t{r0} * geometry.model.hidden, geometry.model.hidden, std::min(8U, rows - r0), head, hc::kVocab,
-                             head_logits + std::uint64_t{r0} * hc::kVocab, hc::kVocab, stream);
-    {  // greedy pick per row (select_greedy_token semantics: a non-finite logit -> 0xffffffff), shared multi-block form
+    const bool use_screened = !want_logits && !head1 && target_screen && target_screen->usable() &&
+                              rows > 0U && rows <= target_screen->max_lanes();
+    if (use_screened) {
+        namespace hs = strix::cuda::core::head_screened;
         namespace hp = strix::cuda::core::head_argmax;
-        hp::View v;
-        v.logits = head_logits;
-        v.stride = hc::kVocab;
-        v.count = hc::kVocab;
-        v.rows = rows;
-        v.partial = reinterpret_cast<strix::head_argmax::Pick*>(argmax_dev + window_stride);
-        ck(hp::pick_rows(v, hp::EmitIndexOrNone{argmax_dev}, stream), "head pick");
+        const unsigned width = geometry.model.hidden;
+        ck(hs::launch_widen_bf16_rows(hidden, rows, width, width, target_screen_x, width, stream), "head widen");
+        ck(target_screen->enqueue(target_screen_x, hp::EmitIndexOrNone{argmax_dev}, stream, rows, width),
+           "head screened");
+    } else {
+        if (head1)  // reference seam: the one-row kernel per row
+            for (std::uint32_t r = 0; r < rows; ++r)
+                hc::lm_head(hidden + std::uint64_t{r} * geometry.model.hidden, head, hc::kVocab, head_logits + std::uint64_t{r} * hc::kVocab, stream);
+        else
+            for (std::uint32_t r0 = 0; r0 < rows; r0 += 8U)  // the head kernel takes 1..8 rows; same per-row DAG at every count
+                hc::lm_head_rows(hidden + std::uint64_t{r0} * geometry.model.hidden, geometry.model.hidden, std::min(8U, rows - r0), head, hc::kVocab,
+                                 head_logits + std::uint64_t{r0} * hc::kVocab, hc::kVocab, stream);
+        {  // greedy pick per row (select_greedy_token semantics: a non-finite logit -> 0xffffffff), shared multi-block form
+            namespace hp = strix::cuda::core::head_argmax;
+            hp::View v;
+            v.logits = head_logits;
+            v.stride = hc::kVocab;
+            v.count = hc::kVocab;
+            v.rows = rows;
+            v.partial = reinterpret_cast<strix::head_argmax::Pick*>(argmax_dev + window_stride);
+            ck(hp::pick_rows(v, hp::EmitIndexOrNone{argmax_dev}, stream), "head pick");
+        }
     }
     ck(cudaMemcpyAsync(argmax_pinned, argmax_dev, std::uint64_t{rows} * 4, cudaMemcpyDeviceToHost, stream), "argmax d2h");
     if (window) ck(cudaMemcpyAsync(moe_sticky_pinned, moe_sticky, (1 + rows) * 4, cudaMemcpyDeviceToHost, stream), "moe sticky d2h");
@@ -2926,22 +3417,30 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
             ++m.moe_padded_windows;
         }
     }
-    // The pinned window inputs (ids_pinned, ple_ids_host, seg_table_pinned) are rewritten below and read by the copies of
-    // this window only when it executes: every earlier window synchronized the decode stream before returning, so no
-    // reader is in flight. Enforced here (one query), so a later change that returns before the sync fails loudly
-    // instead of cross-wiring sessions.
-    // Both tails use this stream. A completed stream needs no further host wait.
+    // The pinned window inputs (ids_pinned, ple_ids_host, seg_table_pinned, gdn_replay_pinned, qsa_maps_pinned) are
+    // rewritten below and read by the copies of this window only when it executes: every earlier window synchronized the
+    // decode stream before returning, and commit_one/undo_one never read any of those pinned buffers on the device.
+    // With STRIX_QRTX_COMMIT_ASYNC=1 (non-tiered, no mtp_inflight), host prep overlaps the pending commit tail and
+    // verify launches directly behind it on m.stream (one-time graph capture below still drains first).
     const auto ready = cudaStreamQuery(m.stream);
     if (ready != cudaSuccess && ready != cudaErrorNotReady) ck(ready, "verify stream");
-    if (m.commit_tail.verify_needs_sync() || m.mtp_inflight) {
-        if (ready == cudaErrorNotReady) ck(cudaStreamSynchronize(m.stream), "verify tails");
+    if (ready == cudaSuccess) {
         m.commit_tail.synced();
         m.mtp_inflight = false;
-    } else if (ready == cudaErrorNotReady)
+    } else if (m.mtp_inflight || (m.commit_tail.verify_needs_sync() && m.tier)) {
+        ck(cudaStreamSynchronize(m.stream), "verify tails");
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
+    } else if (!m.commit_tail.verify_overlap_ok(false, m.mtp_inflight || m.tier != nullptr)) {
         throw std::logic_error("verify_cohort(): the decode stream is still busy (pinned window inputs would race)");
+    }
     std::vector<Segment> segs;
     Impl::GraphKey key;
-    const bool table = m.use_graphs && m.graph_table;  // key = rows per entry; sessions and parity via the descriptor table
+    bool has_taps = false;
+    for (const auto* s : members) has_taps = has_taps || s->tap_observer != nullptr;
+    // Tapped sessions capture pointers to their own PostMixState plane; keep their graphs session-keyed (never shared
+    // across sessions via table_mode) so drop_session_graphs() drops them on observer change.
+    const bool table = m.use_graphs && m.graph_table && !has_taps;
     const bool multi_key = m.multiseg && cohort.size() > 1;  // single-session windows launch the same in both modes
     if (table) key.push_back(multi_key ? kTableKey - 1U : kTableKey);
     std::uint32_t off = 0;
@@ -2963,7 +3462,9 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
         }
         off += c.rows;
     }
-    if (!table) { key.push_back(kModeKey); key.push_back(multi_key ? 1U : 0U); }
+    const bool full_head = want_logits && m.target_screen != nullptr;
+    if (table) { if (full_head) key.push_back(kLogitsKey); }
+    else { key.push_back(kModeKey); key.push_back((multi_key ? 1U : 0U) | (full_head ? 2U : 0U) | (has_taps ? 4U : 0U)); }
     const auto n = static_cast<std::uint32_t>(segs.size());
     // registered before the first launch: any failure below poisons exactly these sessions (n-gram restored, length 0)
     for (auto* s : members) s->window_open = true;
@@ -2971,6 +3472,7 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
     m.cohort_open = true;
     std::vector<float> logits;
     m.window = true;
+    m.window_has_taps = has_taps && n == 1U;
     try {
         if (m.uses_gdn_replay(segs.data(), n)) {
             const auto& s = *segs[0].s;
@@ -2980,7 +3482,9 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
         }
         // a window with rows under an image prompt's overrides runs eager (its rows read the gathered table / spliced rows)
         // Descriptor tables and replay maps only cover native segmented windows.
-        const bool graphs = n <= kMaxStepRows && m.use_graphs && !m.image_window(segs.data(), n);
+        // Multi-session tapped windows run eager; single-session tapped windows capture dynamic-position LiveTap nodes.
+        const bool graphs = n <= kMaxStepRows && m.use_graphs && !m.image_window(segs.data(), n) &&
+                            !(has_taps && (n > 1U || !m.tap_pos_dev || !m.tap_pos_pinned));
         auto it = graphs ? m.graphs.find(key) : m.graphs.end();
         std::uint32_t* seen = nullptr;
         if (graphs && it == m.graphs.end()) {
@@ -2989,12 +3493,14 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
         }
         if (!graphs || (it == m.graphs.end() && *seen == 0)) {
             // eager (also the warm-up before the first capture of this key)
+            if (m.window_has_taps && m.tap_pos_pinned) *m.tap_pos_pinned = segs[0].p0;
             m.window_prologue(segs.data(), n);
             m.run_block(segs.data(), n, pad);
-            m.step_tail(total);
+            m.step_tail(total, want_logits);
             if (seen) *seen += 1;
             ++m.eager_windows;
         } else {
+            bool captured_this_call = false;
             if (it == m.graphs.end()) {
                 // capture: the same launches as the eager path, cut at every QSA core; host-side PLE hashing during the
                 // capture is undone (the replay hashes the window itself)
@@ -3018,6 +3524,11 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
                     ck(st, "graph instantiate");
                     g.seg.push_back(exec);
                 };
+                if (m.commit_tail.verify_needs_sync()) {
+                    ck(cudaStreamSynchronize(m.stream), "verify capture commit tail");
+                    m.commit_tail.synced();
+                }
+                if (m.window_has_taps) *m.tap_pos_pinned = segs[0].p0;
                 ck(cudaStreamBeginCapture(m.stream, cudaStreamCaptureModeRelaxed), "begin capture");
                 if (dev_qsa) {  // one graph: the QSA cores read the maps the replay copies first
                     ck(cudaMemcpyAsync(m.qsa_maps, m.qsa_maps_pinned, impl_->geometry.model.qsa_layers() * sizeof(qsa::ReplaySegmentMap), cudaMemcpyHostToDevice, m.stream),
@@ -3032,8 +3543,13 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
                 try {
                     m.table_mode = table;
                     m.window_prologue(segs.data(), n);
-                    m.run_block(segs.data(), n, pad);
-                    m.step_tail(total);
+                    if (m.window_has_taps) {
+                        const ::strix::spec::WindowTap tap_scope(m.tap_pos_dev, segs[0].p0, false);
+                        m.run_block(segs.data(), n, pad);
+                    } else {
+                        m.run_block(segs.data(), n, pad);
+                    }
+                    m.step_tail(total, want_logits);
                     m.table_mode = false;
                     close();
                 } catch (...) {
@@ -3055,6 +3571,7 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
                 m.warmed.erase(key);
                 ++m.graph_captures;
                 it = m.graphs.emplace(key, std::move(g)).first;
+                captured_this_call = true;
             }
             it->second.used = ++m.graph_clock;
             if (table)  // this window's sessions and buffer parity (the replay copies it to the device first)
@@ -3062,6 +3579,10 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
                     const auto& ss = *segs[i].s;
                     m.seg_table_pinned[i] = SegTable{ss.gdn_state, ss.gdn_other, ss.gdn_conv, ss.ple_conv, ss.conv_before, ss.ple_before};
                 }
+            if (m.window_has_taps) {
+                *m.tap_pos_pinned = segs[0].p0;
+                if (!captured_this_call) m.replay_taps(segs[0]);
+            }
             for (const auto& sg : segs)
                 pm::ple_history_hash_rows(m.ple_contract, sg.tokens, sg.rows, sg.p0, sg.s->ngram,
                                   m.ple_ids_host + std::uint64_t{sg.offset} * pm::kPleHeads);
@@ -3079,16 +3600,22 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
             ++m.graph_replays;
         }
         m.window = false;
+        m.window_has_taps = false;
         if (want_logits) {
             logits.resize(std::uint64_t{total} * hc::kVocab);
             ck(cudaMemcpyAsync(logits.data(), m.head_logits, logits.size() * 4, cudaMemcpyDeviceToHost, m.stream), "logits d2h");
         }
         if (m.tier) m.tier_step_end(cohort_high(cohort));
         else ck(cudaStreamSynchronize(m.stream), "step");
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
     } catch (...) {
         m.window = false;
+        m.window_has_taps = false;
         m.qsa_cut = nullptr;
         cudaStreamSynchronize(m.stream);
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
         for (auto* s : members) m.poison(*s);
         m.cohort.clear();
         m.cohort_open = false;
@@ -3151,8 +3678,11 @@ void Prefill::reserve_session(SessionId session, std::uint64_t positions) {
     if (s.window_open || s.prefilling || m.cohort_open) throw std::logic_error("reserve_session() with an open window or a chunk in flight");
     if (positions == 0 || positions > m.cfg.max_positions) throw std::invalid_argument("reserve_session(): positions 1..max_positions");
     m.mtp_on(qmd::Use::replace_rows, s);  // the state is discarded
+    m.tap_begin_sequence(s, 0);
     if (positions == s.capacity) { s.length = 0; return; }
     ck(cudaStreamSynchronize(m.stream), "session resize");
+    m.commit_tail.synced();
+    m.mtp_inflight = false;
     m.drop_session_graphs(session);
     for (void* p : s.row_allocations) cudaFree(p);
     s.row_allocations.clear();
@@ -3179,6 +3709,8 @@ void Prefill::destroy_session(SessionId session) {
     if (s.window_open || s.prefilling) throw std::logic_error("destroy_session() with an open window or a chunk in flight");
     m.mtp_on(qmd::Use::replace_rows, s);  // never launched into freed rows
     ck(cudaStreamSynchronize(m.stream), "session drop");
+    m.commit_tail.synced();
+    m.mtp_inflight = false;
     m.drop_session_graphs(session);
     for (void* p : s.row_allocations) cudaFree(p);
     for (void* p : s.allocations) cudaFree(p);
@@ -3274,6 +3806,10 @@ void Prefill::import_state(SessionId session, std::uint64_t length, const std::v
     for (auto& valid : s.pooled_valid) valid = 0;
     s.mtp_pooled_valid = 0;
     s.length = length;
+    if (s.tap_observer) {
+        m.tap_begin_sequence(s, 0);
+        s.tap_observer->commit_through(s.length);
+    }
 }
 
 CanonicalState Prefill::capture_canonical(SessionId session) {
@@ -3373,6 +3909,10 @@ void Prefill::restore_canonical(const CanonicalState& state, SessionId session) 
         s.mtp_pooled_valid=state.pool_valid[impl_->geometry.model.qsa_layers()];
     }
     s.length = state.length;
+    if (s.tap_observer) {
+        m.tap_begin_sequence(s, 0);
+        s.tap_observer->commit_through(s.length);
+    }
 }
 
 void Prefill::set_graphs(bool on) {
@@ -3461,6 +4001,7 @@ void Prefill::Impl::prefill_reset(SessionState& S, std::uint64_t position) {
     ck(cudaMemsetAsync(S.ple_conv, 0, geometry.ple_conv_bytes(), stream), "ple conv clear");
     S.ngram[0] = S.ngram[1] = 0;
     S.length = 0;
+    tap_begin_sequence(S, position);
 }
 
 void Prefill::Impl::prefill_draft(const Segment& seg, std::span<const std::uint32_t> tokens, std::uint64_t position,
@@ -3574,7 +4115,10 @@ std::uint64_t Prefill::prefill_chunk(SessionId session, const std::vector<std::u
     const auto rows = m.prefill_enqueue(S, tokens, position, from, max_rows, m.cfg.defer_prompt_mtp);
     if (m.tier) m.tier_step_end(from + rows);
     else ck(cudaStreamSynchronize(m.stream), "prefill chunk");
+    m.commit_tail.synced();
+    m.mtp_inflight = false;
     S.length = from + rows;
+    if (S.tap_observer) S.tap_observer->commit_through(S.length);
     return S.length;
 }
 
@@ -3650,9 +4194,16 @@ void Prefill::prefill_group(std::span<const PrefillMember> members) {
         for (std::size_t i = 0; i < members.size(); ++i)
             m.prefill_draft(segments[i], members[i].tokens, members[i].end, false);
         ck(cudaStreamSynchronize(m.stream), "grouped prefill chunk");
-        for (const auto& seg : std::span(segments).first(count)) seg.s->length = seg.p0 + seg.rows;
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
+        for (const auto& seg : std::span(segments).first(count)) {
+            seg.s->length = seg.p0 + seg.rows;
+            if (seg.s->tap_observer) seg.s->tap_observer->commit_through(seg.s->length);
+        }
     } catch (...) {
         (void)cudaStreamSynchronize(m.stream);
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
         for (const auto& seg : std::span(segments).first(count)) m.poison(*seg.s);
         throw;
     }
@@ -3733,6 +4284,14 @@ void Prefill::prefill_chunk_async(SessionId session, const std::vector<std::uint
     // this session's deferred MTP rows: discarded by a fresh state, else launched on the engine stream (other rows than
     // the chunk's; the prefill set's buffers are its own)
     m.mtp_on(qmd::Use::async_block, S, from == 0);
+    // An async commit tail on m.stream may still be writing session buffers (GDN/PLE/MTP/held); drain before launching
+    // on the separate overlap stream m.pre->stream to prevent a cross-stream data race.
+    if (m.commit_tail.verify_needs_sync()) {
+        const auto qs = cudaStreamQuery(m.stream);
+        if (qs != cudaSuccess && qs != cudaErrorNotReady) ck(qs, "prefill async commit tail");
+        if (qs == cudaErrorNotReady) ck(cudaStreamSynchronize(m.stream), "prefill async commit tail");
+        m.commit_tail.synced();
+    }
     // enqueue with the prefill set swapped in: every launch reads the prefill stream and buffers; nothing is shared with
     // the decode windows (the session is in no window until prefill_wait()).
     std::swap(static_cast<BlockFields&>(m), *m.pre);
@@ -3778,6 +4337,7 @@ PrefillChunk Prefill::prefill_wait() {
     float ms = 0.0F;
     ck(cudaEventElapsedTime(&ms, m.pre_start, m.pre_end), "prefill chunk time");
     S.length = m.pre_length;
+    if (S.tap_observer) S.tap_observer->commit_through(S.length);
     return PrefillChunk{S.length, static_cast<double>(ms)};
 }
 
@@ -3812,7 +4372,6 @@ Draft Prefill::draft(SessionId session, std::uint32_t pending, std::uint32_t dep
     std::uint16_t* wide_attn = m.draft_wide;
     std::uint16_t* wide_mlp = m.draft_wide + impl_->geometry.model.expanded();
     std::uint16_t* wide_src = m.draft_wide + 2 * impl_->geometry.model.expanded();
-    std::uint32_t sel[2];
     static const bool per_step_sync = strix::envcfg::flag("STRIX_QRTX_DRAFT_SYNC", false);
     const auto mix = [&](const std::uint16_t* in, const float* norm, const float* inject, const hc::HcPacked& packed) {
         hc::HcMixArgs a;
@@ -3841,8 +4400,14 @@ Draft Prefill::draft(SessionId session, std::uint32_t pending, std::uint32_t dep
     bool capture = false;
     // stream idle, or only an async commit tail in flight (it reads none of the pinned inputs written below; every earlier
     // chain synchronised before returning), and no deferred MTP rows (strix/spec/commit_tail.hpp)
+    const auto draft_qs = cudaStreamQuery(m.stream);
+    if (draft_qs != cudaSuccess && draft_qs != cudaErrorNotReady) ck(draft_qs, "draft stream");
+    if (draft_qs == cudaSuccess) {
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
+    }
     if (m.use_graphs && m.qsa_graph && m.draft_graph && !per_step_sync && S.mtp_pooled &&
-        m.commit_tail.draft_replay_ok(cudaStreamQuery(m.stream) == cudaSuccess, m.mtp_inflight) &&
+        m.commit_tail.draft_replay_ok(draft_qs == cudaSuccess, m.mtp_inflight) &&
         qsa::graph_shape(&one_row, 1, m.qws, dshape)) {
         const auto it = m.draft_graphs.find(dkey);
         if (it != m.draft_graphs.end()) {
@@ -3857,7 +4422,7 @@ Draft Prefill::draft(SessionId session, std::uint32_t pending, std::uint32_t dep
     }
     const std::uint32_t valid_before = S.mtp_pooled_valid;
     try {
-    if (dexec || capture) {  // this chain's inputs (the stream is idle: no copy of an earlier replay is in flight)
+    if (dexec || capture) {  // this chain's inputs (stream idle or only commit tail in flight: no copy of an earlier replay is in flight)
         for (std::uint32_t k = k0; k < k1; ++k) {
             m.draft_pos_pinned[k] = S.length - 1 + k;
             const qsa::SegmentState st{1, S.length - 1 + k, qsa::LayerState{S.mtp_kv, S.mtp_index, S.mtp_pooled, &S.mtp_pooled_valid}};
@@ -3865,9 +4430,14 @@ Draft Prefill::draft(SessionId session, std::uint32_t pending, std::uint32_t dep
         }
         std::memcpy(m.draft_pos_pinned + kMaxStepRows, &pending, 4);
     } else if (k0 == 0) {
-        ck(cudaMemcpyAsync(m.draft_token, &pending, 4, cudaMemcpyHostToDevice, m.stream), "draft pending");
+        std::memcpy(m.draft_pos_pinned + kMaxStepRows, &pending, 4);
+        ck(cudaMemcpyAsync(m.draft_token, m.draft_pos_pinned + kMaxStepRows, 4, cudaMemcpyHostToDevice, m.stream), "draft pending");
     }
     if (capture) {
+        if (draft_qs == cudaErrorNotReady) {
+            ck(cudaStreamSynchronize(m.stream), "draft capture commit tail");
+            m.commit_tail.synced();
+        }
         ck(cudaStreamBeginCapture(m.stream, cudaStreamCaptureModeRelaxed), "begin draft capture");
         if (k0 == 0)
             ck(cudaMemcpyAsync(m.draft_token, m.draft_pos_pinned + kMaxStepRows, 4, cudaMemcpyHostToDevice, m.stream), "draft pending");
@@ -3919,20 +4489,35 @@ Draft Prefill::draft(SessionId session, std::uint32_t pending, std::uint32_t dep
             m.tables), "draft shared expert");
         md::routed_q8_one_row(m.hidden, m.routes, m.route_w, mw("ffn_gate_exps.weight"), mw("ffn_up_exps.weight"),
             mw("ffn_down_exps.weight"), m.draft_scratch, m.routed_out, m.stream);
-        hc::combine(m.shared_out, m.routed_out, 1, m.combined, m.stream);
-        hc::inject(wide_attn, m.combined, m.injection, 1, wide_mlp, m.stream);
+        static const bool decode_fuse = strix::envcfg::flag("STRIX_QRTX_DECODE_FUSE", false);
+        if (decode_fuse) {
+            hc::combine_inject(wide_attn, m.shared_out, m.routed_out, m.injection, 1, wide_mlp, m.stream);
+        } else {
+            hc::combine(m.shared_out, m.routed_out, 1, m.combined, m.stream);
+            hc::inject(wide_attn, m.combined, m.injection, 1, wide_mlp, m.stream);
+        }
         mix(wide_mlp, mwf("nextn.hc_head_norm.weight"), nullptr, m.mtp_hc_head);
-        hc::lm_head(m.hidden, m.draft_head, m.draft_vocab, m.draft_logits, m.stream);
-        md::select(m.draft_logits, m.draft_vocab, m.draft_ids, m.draft_sel + 2 * k, m.draft_token, m.stream);
+        if (m.draft_screen && m.draft_screen->usable()) {
+            namespace hs = strix::cuda::core::head_screened;
+            const unsigned width = impl_->geometry.model.hidden;
+            ck(hs::launch_widen_bf16_rows(m.hidden, 1U, width, width, m.draft_screen_x, width, m.stream), "draft head widen");
+            ck(m.draft_screen->enqueue_draft(m.draft_screen_x, m.draft_ids, m.draft_sel + 2 * k, 2U, m.draft_token,
+                                             m.stream, 1U, width),
+               "draft head screened");
+        } else {
+            hc::lm_head(m.hidden, m.draft_head, m.draft_vocab, m.draft_logits, m.stream);
+            md::select(m.draft_logits, m.draft_vocab, m.draft_ids, m.draft_sel + 2 * k, m.draft_token, m.stream);
+        }
         ck(cudaMemcpyAsync(wide_src, wide_mlp, impl_->geometry.model.expanded() * 2, cudaMemcpyDeviceToDevice, m.stream), "draft state");
         source = wide_src;
         if (!per_step_sync) continue;
-        ck(cudaMemcpyAsync(sel, m.draft_sel + 2 * k, 8, cudaMemcpyDeviceToHost, m.stream), "draft read");
+        ck(cudaMemcpyAsync(m.draft_sel_pinned, m.draft_sel + 2 * k, 8, cudaMemcpyDeviceToHost, m.stream), "draft read");
         ck(cudaStreamSynchronize(m.stream), "draft step");
         m.commit_tail.synced();
+        m.mtp_inflight = false;
         float probability;
-        std::memcpy(&probability, &sel[1], 4);
-        out.tokens.push_back(sel[0]);
+        std::memcpy(&probability, &m.draft_sel_pinned[1], 4);
+        out.tokens.push_back(m.draft_sel_pinned[0]);
         out.probability.push_back(probability);
         if (probability < min_probability) { stopped = true; break; }  // the node keeps the low draft and stops after it
     }
@@ -3969,16 +4554,15 @@ Draft Prefill::draft(SessionId session, std::uint32_t pending, std::uint32_t dep
         throw;
     }
     if (!per_step_sync) {
-        // every step was launched back to back; one read, then the same stop rule (later steps are discarded)
-        // (one segment = the whole chain: the same stop rule; a stop in segment 1 skips segment 2, whose steps it discards)
-        std::uint32_t all[2 * kMaxStepRows];
-        ck(cudaMemcpyAsync(all, m.draft_sel + 2 * k0, std::uint64_t{k1 - k0} * 8, cudaMemcpyDeviceToHost, m.stream), "draft read");
+        // every step was launched back to back; one pinned D2H read + sync (avoids pageable D2H bounce/double-sync)
+        ck(cudaMemcpyAsync(m.draft_sel_pinned, m.draft_sel + 2 * k0, std::uint64_t{k1 - k0} * 8, cudaMemcpyDeviceToHost, m.stream), "draft read");
         ck(cudaStreamSynchronize(m.stream), "draft chain");
         m.commit_tail.synced();
+        m.mtp_inflight = false;
         for (std::uint32_t k = k0; k < k1; ++k) {
             float probability;
-            std::memcpy(&probability, &all[2 * (k - k0) + 1], 4);
-            out.tokens.push_back(all[2 * (k - k0)]);
+            std::memcpy(&probability, &m.draft_sel_pinned[2 * (k - k0) + 1], 4);
+            out.tokens.push_back(m.draft_sel_pinned[2 * (k - k0)]);
             out.probability.push_back(probability);
             if (probability < min_probability) { stopped = true; break; }
         }
@@ -4021,9 +4605,8 @@ std::vector<Draft> Prefill::draft_cohort(const std::vector<DraftRequest>& reques
     std::stable_sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) { return depth[a] > depth[b]; });
     const auto chains = static_cast<std::uint32_t>(order.size());
     const std::uint32_t steps = depth[order[0]];
-    std::uint32_t pending[kMaxStepRows];
-    for (std::uint32_t j = 0; j < chains; ++j) pending[j] = requests[order[j]].pending;
-    ck(cudaMemcpyAsync(m.bd_token, pending, chains * 4, cudaMemcpyHostToDevice, m.stream), "draft pending");
+    for (std::uint32_t j = 0; j < chains; ++j) m.bd_token_pinned[j] = requests[order[j]].pending;
+    ck(cudaMemcpyAsync(m.bd_token, m.bd_token_pinned, chains * 4, cudaMemcpyHostToDevice, m.stream), "draft pending");
     const auto mw = [&](const char* n) { return m.mw.get(impl_->geometry.mtp_name("") + n); };
     const auto mwf = [&](const char* n) { return static_cast<const float*>(mw(n)); };
     const auto mwts = m.mtp_weights();
@@ -4091,25 +4674,40 @@ std::vector<Draft> Prefill::draft_cohort(const std::vector<DraftRequest>& reques
             md::routed_q8_one_row(m.hidden + std::uint64_t{j} * impl_->geometry.model.hidden, m.routes + std::uint64_t{j} * impl_->geometry.model.top_k,
                 m.route_w + std::uint64_t{j} * impl_->geometry.model.top_k, mw("ffn_gate_exps.weight"), mw("ffn_up_exps.weight"), mw("ffn_down_exps.weight"),
                 m.draft_scratch, m.routed_out + std::uint64_t{j} * impl_->geometry.model.hidden, m.stream);
-        hc::combine(m.shared_out, m.routed_out, a, m.combined, m.stream);
-        hc::inject(wide_attn, m.combined, m.injection, a, wide_mlp, m.stream);
+        static const bool decode_fuse = strix::envcfg::flag("STRIX_QRTX_DECODE_FUSE", false);
+        if (decode_fuse) {
+            hc::combine_inject(wide_attn, m.shared_out, m.routed_out, m.injection, a, wide_mlp, m.stream);
+        } else {
+            hc::combine(m.shared_out, m.routed_out, a, m.combined, m.stream);
+            hc::inject(wide_attn, m.combined, m.injection, a, wide_mlp, m.stream);
+        }
         mix(wide_mlp, a, mwf("nextn.hc_head_norm.weight"), nullptr, m.mtp_hc_head);
-        hc::lm_head_rows(m.hidden, impl_->geometry.model.hidden, a, m.draft_head, m.draft_vocab, m.bd_logits, m.draft_vocab, m.stream);
-        for (std::uint32_t j = 0; j < a; ++j)
-            md::select(m.bd_logits + std::uint64_t{j} * m.draft_vocab, m.draft_vocab, m.draft_ids,
-                m.bd_sel + (std::uint64_t{j} * kMaxStepRows + k) * 2, m.bd_token + j, m.stream);
+        if (m.draft_screen && m.draft_screen->usable() && a <= m.draft_screen->max_lanes()) {
+            namespace hs = strix::cuda::core::head_screened;
+            const unsigned width = impl_->geometry.model.hidden;
+            ck(hs::launch_widen_bf16_rows(m.hidden, a, width, width, m.draft_screen_x, width, m.stream), "draft head widen");
+            ck(m.draft_screen->enqueue_draft(m.draft_screen_x, m.draft_ids, m.bd_sel + 2U * k, 2U * kMaxStepRows,
+                                             m.bd_token, m.stream, a, width),
+               "draft head screened");
+        } else {
+            hc::lm_head_rows(m.hidden, impl_->geometry.model.hidden, a, m.draft_head, m.draft_vocab, m.bd_logits, m.draft_vocab, m.stream);
+            for (std::uint32_t j = 0; j < a; ++j)
+                md::select(m.bd_logits + std::uint64_t{j} * m.draft_vocab, m.draft_vocab, m.draft_ids,
+                    m.bd_sel + (std::uint64_t{j} * kMaxStepRows + k) * 2, m.bd_token + j, m.stream);
+        }
         ck(cudaMemcpyAsync(wide_src, wide_mlp, std::uint64_t{a} * impl_->geometry.model.expanded() * 2, cudaMemcpyDeviceToDevice, m.stream), "draft state");
     }
-    std::vector<std::uint32_t> all(2ULL * kMaxStepRows * chains);
-    ck(cudaMemcpyAsync(all.data(), m.bd_sel, all.size() * 4, cudaMemcpyDeviceToHost, m.stream), "draft read");
+    const std::size_t sel_words = 2ULL * kMaxStepRows * chains;
+    ck(cudaMemcpyAsync(m.bd_sel_pinned, m.bd_sel, sel_words * 4, cudaMemcpyDeviceToHost, m.stream), "draft read");
     ck(cudaStreamSynchronize(m.stream), "draft chains");
     m.commit_tail.synced();
+    m.mtp_inflight = false;
     for (std::uint32_t j = 0; j < chains; ++j) {
         const auto i = order[j];
         for (std::uint32_t k = 0; k < depth[i]; ++k) {
             float probability;
-            std::memcpy(&probability, &all[(std::uint64_t{j} * kMaxStepRows + k) * 2 + 1], 4);
-            out[i].tokens.push_back(all[(std::uint64_t{j} * kMaxStepRows + k) * 2]);
+            std::memcpy(&probability, &m.bd_sel_pinned[(std::uint64_t{j} * kMaxStepRows + k) * 2 + 1], 4);
+            out[i].tokens.push_back(m.bd_sel_pinned[(std::uint64_t{j} * kMaxStepRows + k) * 2]);
             out[i].probability.push_back(probability);
             if (probability < requests[i].min_probability) break;  // the same stop rule as draft()
         }

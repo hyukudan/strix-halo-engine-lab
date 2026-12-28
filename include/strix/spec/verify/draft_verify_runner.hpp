@@ -1,7 +1,7 @@
 #pragma once
 
 #include "strix/spec/draft/draft_runner.hpp"
-#include "strix/spec/verify/linear_verify_step.hpp"
+#include "strix/exec/verify_program.hpp"
 #include "strix/session/ring_plan.hpp"
 
 #include <array>
@@ -184,7 +184,8 @@ class VerifyWindowPlan {
 public:
     static constexpr std::uint32_t max_width = exec::kResidentDraftVerifyRows;
 
-    explicit VerifyWindowPlan(const RingPlan& ring, exec::ProgramKey target_key = {});
+    explicit VerifyWindowPlan(const RingPlan& ring, exec::ProgramKey target_key = {},
+                              exec::VerifyFamily family = exec::VerifyFamily::dense);
 
     [[nodiscard]] std::span<const std::uint32_t> widths() const noexcept { return widths_; }
     // Finite warm set for exec::Compiler::warm(). Bucket 0 is reserved for
@@ -236,8 +237,8 @@ public:
 
     DraftVerifyRunner(Ring& ring, std::uint32_t anchor, std::uint32_t slot, exec::DraftRunner& draft,
                       exec::Compiler& target, spec::ChanceWindowTables tables, Verify verify,
-                      exec::ProgramKey target_key = {})
-        : ring_(ring), anchor_(anchor), slot_(slot), draft_(draft), target_(target), plan_(ring.plan(), target_key),
+                      exec::ProgramKey target_key = {}, exec::VerifyFamily family = exec::VerifyFamily::dense)
+        : ring_(ring), anchor_(anchor), slot_(slot), draft_(draft), target_(target), plan_(ring.plan(), target_key, family),
           arbiter_(detail::chance_arbiter(plan_, std::move(tables))), verify_(std::move(verify)) {
         if (!verify_ || draft_.declaration().kind != spec::DraftKind::block ||
             draft_.declaration().confidence.empty() || anchor_ == spec::kNoToken)

@@ -259,6 +259,14 @@ std::string run_bootstrap(bool renumber, bool foreign = false) {
     // Both ranks keep the first three rings of the agreed order (the way max_streams applies after the bootstrap).
     d0->keep(3);
     d1->keep(3);
+    {
+        std::exception_ptr w1;
+        std::thread warm_peer([&] { try { d1->warmup(); } catch (...) { w1 = std::current_exception(); } });
+        d0->warmup();
+        warm_peer.join();
+        if (w1) std::rethrow_exception(w1);
+        expect(d0->stats().exchanges == 0U && d1->stats().exchanges == 0U, "warmup leaves exchange stats at zero");
+    }
     strix::dist::Communicator c0({0, 2, 1, 1}, std::move(t0), std::move(d0), 8U << 20U), c1({1, 2, 1, 1}, std::move(t1), std::move(d1), 8U << 20U);
     std::atomic<std::size_t> bad{0};
     const std::vector<std::size_t> sizes{5, 64, 20480, 300000, 3000000};

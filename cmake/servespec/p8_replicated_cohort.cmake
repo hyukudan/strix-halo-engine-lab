@@ -7,7 +7,7 @@ strix_servespec_host_test(NAME strix-replicated-cohort-tests
     LIBS strix_serve Threads::Threads)
 if(TARGET strix-replicated-cohort-tests AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # Exercise the real Linux host transports without a device runtime.
-    target_sources(strix-replicated-cohort-tests PRIVATE src/dist_communicator.cpp)
+    target_sources(strix-replicated-cohort-tests PRIVATE src/dist_host_transport.cpp src/dist_communicator.cpp)
     target_include_directories(strix-replicated-cohort-tests PRIVATE tests/stubs/dist_communicator src)
     target_compile_definitions(strix-replicated-cohort-tests PRIVATE STRIX_TEST_REPLICA_TRANSPORTS)
 endif()

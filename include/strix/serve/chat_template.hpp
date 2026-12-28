@@ -28,7 +28,36 @@ struct ChatTemplateInput {
     std::optional<bool> preserve_thinking;        // unset = keep earlier reasoning blocks
     // A renderer can mark byte boundaries inside literal control spellings.
     std::vector<std::size_t>* literal_breaks = nullptr;
+    // Optional output: byte offset in the rendered prompt right before the trailing generation-prompt
+    // control token that can diverge when the current turn becomes history on the next turn
+    // (e.g. DeepSeek `<think>` vs `</think>` when drop_thinking is active, or Qwen `<think>\n` vs
+    // `<think>\n\n</think>` / stripped reasoning). Everything in `[0, *generation_boundary)` is
+    // invariant across turns; set to rendered.size() when no trailing generation prompt is emitted.
+    std::size_t* generation_boundary = nullptr;
 };
+
+// Rendered chat prompt paired with its drift-free multi-turn generation boundary.
+struct RenderedChatPrompt {
+    std::string text;
+    std::size_t generation_boundary = 0;
+
+    [[nodiscard]] std::string_view stable_turn_prefix() const noexcept {
+        return std::string_view(text).substr(0, generation_boundary <= text.size() ? generation_boundary : text.size());
+    }
+};
+
+// Invokes any chat renderer (e.g. render_chat_template, render_deepseek_v41_chat, ApiConfig::chat_renderer)
+// and captures the byte boundary right before the diverging generation-prompt token without altering
+// the rendered prompt bytes.
+template <class Renderer>
+[[nodiscard]] RenderedChatPrompt render_with_generation_boundary(const Renderer& renderer, ChatTemplateInput input) {
+    RenderedChatPrompt out;
+    std::size_t boundary = std::string::npos;
+    input.generation_boundary = &boundary;
+    out.text = renderer(input);
+    out.generation_boundary = boundary <= out.text.size() ? boundary : out.text.size();
+    return out;
+}
 
 // Renders the prompt text exactly as the model's template does for text content. Image and
 // video parts are rejected (the engine has no vision input); a tool call's `arguments` may be an

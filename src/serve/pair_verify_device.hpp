@@ -134,8 +134,9 @@ public:
         pair_verify_detail::launch_cuda(pair_verify_detail::merge<Control, MaxRows>, blocks, threads, stream,
                                        "merge pair verify candidates", local, peer, reply_, rows, rank);
 #endif
-        device::native::copy(storage_.staging(), reply_, offsetof(Reply, picks) + std::size_t{rows} * sizeof(spec::PairVerifyPick),
-                             device::native::device_to_host, stream);
+        if (!storage_.zero_copy())
+            device::native::copy(storage_.staging(), reply_, offsetof(Reply, picks) + std::size_t{rows} * sizeof(spec::PairVerifyPick),
+                                 device::native::device_to_host, stream);
     }
 
     [[nodiscard]] const Reply& reply() const { return *storage_.staging(); }

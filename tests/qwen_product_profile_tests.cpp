@@ -1029,6 +1029,59 @@ void rot_lut_pack_opt_in() {
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+void recurrent_state_tier_wiring() {
+    const auto base_model = strix::ModelContract::qwen38_flash_next();
+    const auto resolve_tier = [&](const char* tier, const dc::Environment& env = {}, bool baseline = false) {
+        auto o = parse({"decoder", "model.gguf", "1", "--profile", tier});
+        o.baseline = baseline;
+        return dc::resolve_effective_config({o, env}, base_model, {}, {}, "", {}, {});
+    };
+    const auto exact = resolve_tier("exact");
+    const auto quality = resolve_tier("quality");
+    const auto fast = resolve_tier("fast");
+    const auto turbo = resolve_tier("turbo");
+    check(exact.recurrent_state == strix::RecurrentStateType::f32 &&
+              exact.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+          "HIP EXACT keeps f32 + row recurrent state");
+    check(quality.recurrent_state == strix::RecurrentStateType::f32 &&
+              quality.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+          "HIP quality keeps f32 + row recurrent state");
+    check(fast.recurrent_state == strix::RecurrentStateType::bf16 &&
+              fast.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+          "HIP FAST promotes recurrent state to bf16 + row");
+    check(turbo.recurrent_state == strix::RecurrentStateType::bf16 &&
+              turbo.recurrent_state_cadence == strix::RecurrentStateCadence::window,
+          "HIP TURBO promotes recurrent state to bf16 + window");
+    const auto fast_f32 = resolve_tier("fast", {{strix::kRecurrentStateEnv, "f32"}});
+    const auto turbo_f32 = resolve_tier("turbo", {{strix::kRecurrentStateEnv, "f32"}});
+    const auto turbo_row = resolve_tier("turbo", {{strix::kRecurrentStateAccumEnv, "row"}});
+    const auto fast_base = resolve_tier("fast", {}, true);
+    check(fast_f32.recurrent_state == strix::RecurrentStateType::f32 &&
+              fast_f32.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+          "HIP FAST rollback via STRIX_RECURRENT_STATE=f32");
+    check(turbo_f32.recurrent_state == strix::RecurrentStateType::f32 &&
+              turbo_f32.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+          "HIP TURBO rollback via STRIX_RECURRENT_STATE=f32");
+    check(turbo_row.recurrent_state == strix::RecurrentStateType::bf16 &&
+              turbo_row.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+          "HIP TURBO explicit row cadence override");
+    check(fast_base.recurrent_state == strix::RecurrentStateType::f32 &&
+              fast_base.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+          "HIP baseline keeps f32 + row in FAST");
+    refuses([&] { (void)resolve_tier("exact", {{strix::kRecurrentStateEnv, "bf16"}}); },
+            "requires a FAST or TURBO profile");
+    refuses([&] { (void)resolve_tier("fast", {{strix::kRecurrentStateAccumEnv, "window"}}); },
+            "requires the TURBO profile");
+    // HIP YaRN admission allows explicit rollback values (f32 / row) and refuses unqualified 16-bit / window values.
+    check(dc::yarn_environment_refusal({{strix::kRecurrentStateEnv, "f32"}}, 2).empty(),
+          "YaRN admits STRIX_RECURRENT_STATE=f32 rollback");
+    check(dc::yarn_environment_refusal({{strix::kRecurrentStateAccumEnv, "row"}}, 2).empty(),
+          "YaRN admits STRIX_RECURRENT_STATE_ACCUM=row rollback");
+    check(!dc::yarn_environment_refusal({{strix::kRecurrentStateEnv, "bf16"}}, 2).empty() &&
+              !dc::yarn_environment_refusal({{strix::kRecurrentStateEnv, "f16"}}, 2).empty() &&
+              !dc::yarn_environment_refusal({{strix::kRecurrentStateAccumEnv, "window"}}, 2).empty(),
+          "YaRN refuses unqualified 16-bit recurrent state and window cadence");
+}
 int main(int argc, char** argv) try {
 #ifndef _WIN32
     if (argc == 2 && std::string_view(argv[1]) == "--restart-child") return restart_child();
@@ -1037,7 +1090,7 @@ int main(int argc, char** argv) try {
     (void)argc; (void)argv;
 #endif
     product(); resolver(); provisional_resolution(); cli_and_receipts(); q6p_promotion(); native_switch_and_yarn(); declined_provenance(); identity();
-    residual_precision_routes(); decode_iu4_opt_in(); rot_lut_pack_opt_in();
+    residual_precision_routes(); decode_iu4_opt_in(); rot_lut_pack_opt_in(); recurrent_state_tier_wiring();
     std::cout << checks << " profile checks passed\n";
     return 0;
 } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

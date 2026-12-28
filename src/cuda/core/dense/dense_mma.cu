@@ -9,6 +9,7 @@
 #include <atomic>
 #include "strix/device/decode_geometry.hpp"
 #include "dense_mma.hpp"
+#include "strix/numeric/declared.hpp"
 #include "bf16_rows_tail.hpp"
 #include "bf16_rows_join.hpp"
 #include "rows_bf16_narrow.cuh"
@@ -206,7 +207,20 @@ struct WLoad {
     float d[2];             // q8 scales
 };
 
-template <WeightFormat F>
+// Keep eight blocks per warp for the exact K chain. Each half uses nine
+// aligned vectors per row, overlapping by eight bytes inside the group.
+template <WeightFormat F, int NT>
+constexpr bool compact_q8 =
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    F == WeightFormat::q8_0 && NT == 1;
+#else
+    false;
+#endif
+
+template <WeightFormat F, int NT>
+constexpr int stage_vectors = compact_q8<F, NT> ? 16 * 9 : 16 * 17;
+
+template <WeightFormat F, bool Compact>
 __device__ __forceinline__ void wload(WLoad<F>& l, const void* base, std::uint32_t in, std::uint32_t o0, int g, int qd, std::uint32_t kb,
                                       const unsigned char* sbase, int ub) {
     if constexpr (F == WeightFormat::bf16) {
@@ -217,6 +231,22 @@ __device__ __forceinline__ void wload(WLoad<F>& l, const void* base, std::uint32
         const std::size_t rb = static_cast<std::size_t>(in >> 5) * 34;
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
+            if constexpr (Compact) {
+                if (sbase) {
+                    const auto* row = reinterpret_cast<const std::uint32_t*>(sbase + (g + 8 * h) * 144);
+                    const int scale = ub * 17 / 2;
+                    l.d[h] = __half2float(__ushort_as_half(static_cast<unsigned short>(row[scale] >> (16 * (ub & 1)))));
+                    const auto* q = row + scale + 2 * qd;
+                    if (ub & 1) {
+                        l.q[h][0] = q[1];
+                        l.q[h][1] = q[2];
+                    } else {
+                        l.q[h][0] = __funnelshift_r(q[0], q[1], 16);
+                        l.q[h][1] = __funnelshift_r(q[1], q[2], 16);
+                    }
+                    continue;
+                }
+            }
             const std::uint16_t* p = reinterpret_cast<const std::uint16_t*>(
                 sbase != nullptr ? sbase + (g + 8 * h) * 272 + ub * 34 : static_cast<const unsigned char*>(base) + (o0 + g + 8 * h) * rb + kb * 34);
             l.d[h] = __half2float(__ushort_as_half(*p));
@@ -284,23 +314,42 @@ __device__ __forceinline__ void mma_dot(const void* base, std::uint32_t in, std:
     static_assert(OT == 1 || (F == WeightFormat::bf16 && !SplitOutputs && !Sp4));
     const std::uint32_t nkb = in >> 5;
     const bool staged = F == WeightFormat::q8_0 && (in & 255) == 0;  // rows 16 B aligned: stage 16 rows x 8 blocks (272 B each) through smem
-    for (std::uint32_t kb0 = warp * U; kb0 < nkb; kb0 += 8 * U) {
+    constexpr bool compact = compact_q8<F, NT>;
+    constexpr int group = compact ? 2 * U : U;
+    // The second half starts 136 bytes into each row, eight bytes past
+    // the aligned copy. Preserve the same ownership on unstaged tails.
+    for (std::uint32_t kb0 = warp * group; kb0 < nkb;
+         kb0 += compact ? ((kb0 & U) ? 8 * group - U : U) : 8 * U) {
         const unsigned char* sbase = nullptr;
         if constexpr (F == WeightFormat::q8_0) {
             if (staged) {
                 const std::size_t rb = static_cast<std::size_t>(nkb) * 34;
-                uint4 v[9];
+                if constexpr (compact) {
+                    __syncwarp();
 #pragma unroll
-                for (int t = 0; t < 9; ++t) {
-                    const int j = lane + 32 * t, r = j / 17, c = j % 17;
-                    if (j < 272) v[t] = __ldg(reinterpret_cast<const uint4*>(static_cast<const unsigned char*>(base) + (o0 + r) * rb + kb0 * 34) + c);
+                    for (int j = lane; j < stage_vectors<F, NT>; j += 32) {
+                        const auto* src = static_cast<const unsigned char*>(base) + (o0 + j / 9) * rb +
+                                          (kb0 & ~7U) * 34 + (kb0 & 4U) * 32 + (j % 9) * 16;
+                        const auto dst = static_cast<unsigned>(__cvta_generic_to_shared(stg + j));
+                        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+                    }
+                    asm volatile("cp.async.wait_all;" ::: "memory");
+                    __syncwarp();
+                    sbase = reinterpret_cast<const unsigned char*>(stg) + (kb0 & 4U) * 2;
+                } else {
+                    uint4 v[9];
+#pragma unroll
+                    for (int t = 0; t < 9; ++t) {
+                        const int j = lane + 32 * t, r = j / 17, c = j % 17;
+                        if (j < 272) v[t] = __ldg(reinterpret_cast<const uint4*>(static_cast<const unsigned char*>(base) + (o0 + r) * rb + kb0 * 34) + c);
+                    }
+                    __syncwarp();
+#pragma unroll
+                    for (int t = 0; t < 9; ++t)
+                        if (lane + 32 * t < 272) stg[lane + 32 * t] = v[t];
+                    __syncwarp();
+                    sbase = reinterpret_cast<const unsigned char*>(stg);
                 }
-                __syncwarp();
-#pragma unroll
-                for (int t = 0; t < 9; ++t)
-                    if (lane + 32 * t < 272) stg[lane + 32 * t] = v[t];
-                __syncwarp();
-                sbase = reinterpret_cast<const unsigned char*>(stg);
             }
         }
         WLoad<F> l[OT][U];
@@ -320,7 +369,7 @@ __device__ __forceinline__ void mma_dot(const void* base, std::uint32_t in, std:
                 } else {
 #pragma unroll
                     for (int ot = 0; ot < OT; ++ot)
-                        wload<F>(l[ot][u], base, in, o0 + ot * core::rows::kTileOut, g, qd, kb, sbase, u);
+                        wload<F, compact>(l[ot][u], base, in, o0 + ot * core::rows::kTileOut, g, qd, kb, sbase, u);
                 }
             }
         }
@@ -380,7 +429,7 @@ __device__ __forceinline__ int warp_id_of(int t) { return t >> 5; }
 // STRIX_MMA_TILE_PROLOGUE: the row prologue argument of the tile's first mma_dot (empty: the stored activation).
 // STRIX_MMA_TILE_STORE(v): the value the tile stores for a completed sum (the incumbent round of RoundBf16).
 #define STRIX_MMA_TILE_PROLOGUE
-#define STRIX_MMA_TILE_STORE(v) (RoundBf16 ? attn::group_indexer::bf16_round(v) : v)
+#define STRIX_MMA_TILE_STORE(v) (RoundBf16 ? (F == WeightFormat::q8_0 ? numeric::round_to_bf16(v) : attn::group_indexer::bf16_round(v)) : v)
 #define STRIX_MMA_TILE_BODY_WEIGHT(Sp4, Exponent) \
     static_assert(OT == 1 || !FUSED); \
     float a0[OT * NT][4], a1[NT][4]; \
@@ -434,9 +483,10 @@ _Pragma("unroll") \
 
 #define STRIX_MMA_TILE_BODY STRIX_MMA_TILE_BODY_WEIGHT(false, 0)
 
+// Zero leaves .minnctapersm unset for the incumbent specializations.
 template <WeightFormat F, int NT, int TERMS, bool FUSED, bool RoundBf16 = false, int OT = 1>
-__global__ void __launch_bounds__(256) mma_kernel(MmaArgs ma, const void* w1, const float* x, const float* resid,
-                                                  std::uint32_t in, std::uint32_t rows) {
+__global__ void __launch_bounds__(256, (compact_q8<F, NT> && TERMS == 1 && !FUSED ? 4 : 0))
+mma_kernel(MmaArgs ma, const void* w1, const float* x, const float* resid, std::uint32_t in, std::uint32_t rows) {
 #include "rows_mma_body.inc"
 }
 
@@ -472,15 +522,15 @@ __global__ void __launch_bounds__(256) mma_step_kernel(MmaArgs ma, const float* 
 
 template <WeightFormat F, int NT, bool Striped = false>
 __global__ void __launch_bounds__(256) mma_kernel(const __grid_constant__ MmaGroupArgs args, std::uint32_t rows) {
-    constexpr int U = F == WeightFormat::bf16 ? 4 : 8;
+    constexpr int U = F == WeightFormat::bf16 || compact_q8<F, NT> ? 4 : 8;
     constexpr int TERMS = 3, OT = 1;
     constexpr bool FUSED = false;
     constexpr const void* w1 = nullptr;
-    constexpr std::size_t kRed = 8 * NT * 128 * sizeof(float), kStg = F == WeightFormat::q8_0 ? 8 * 272 * 16 : 0;
+    constexpr std::size_t kRed = 8 * NT * 128 * sizeof(float), kStg = F == WeightFormat::q8_0 ? 8 * stage_vectors<F, NT> * 16 : 0;
     __shared__ __align__(16) unsigned char smem[kRed > kStg ? kRed : kStg];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, qd = lane & 3;
     auto* red = reinterpret_cast<float(*)[8][NT * 128]>(smem);
-    auto* stg = reinterpret_cast<uint4*>(smem) + warp * 272;
+    auto* stg = reinterpret_cast<uint4*>(smem) + warp * stage_vectors<F, NT>;
     pdl_trigger();
     unsigned member;
     std::uint32_t local;
@@ -499,7 +549,7 @@ __global__ void __launch_bounds__(256) mma_kernel(const __grid_constant__ MmaGro
         if (resid) resid += std::size_t{first} * out;
         rows = rows - first < bucket ? rows - first : bucket;
     }
-    const bool RoundBf16 = F == WeightFormat::bf16 && job.round_bf16;
+    const bool RoundBf16 = job.round_bf16;
     STRIX_MMA_TILE_BODY
 }
 
@@ -909,6 +959,8 @@ static cudaError_t launch_mma(const MmaCall& c, cudaStream_t s,
         }
         return grouped_by_nt<WeightFormat::bf16>(group, c.rows, s);
     } else if constexpr (RoundBf16) {
+        if (c.format == WeightFormat::q8_0)
+            return go<WeightFormat::q8_0, 1, 1, false, true>(c, ma, tiles, s);
         return by_nt<WeightFormat::bf16, 3, false, true>(c, ma, tiles, s);
     } else {
         const bool fused = c.w1 != nullptr;
@@ -1161,7 +1213,7 @@ cudaError_t dense_mma3_rows_grouped(const rows::Plan& plan, cudaStream_t stream,
                 return cudaErrorInvalidValue;
             if (job.epilogue != 0 &&
                 !(job.epilogue == kRowsAddResidual && job.aux[0].data && aligned(job.aux[0].data, alignof(float))) &&
-                !(job.epilogue == kRowsRoundBf16 && is_bf16))
+                job.epilogue != kRowsRoundBf16)
                 return cudaErrorInvalidValue;
         }
     }
@@ -1189,11 +1241,11 @@ cudaError_t dense_mma3_rows_grouped(const rows::Plan& plan, cudaStream_t stream,
     return cudaSuccess;
 }
 
-static bool bf16_mma3_rows_call(MmaCall& call, const DenseWeight* ws, float* const* ys, int n,
+static bool mma_rows_call(MmaCall& call, WeightFormat format, const DenseWeight* ws, float* const* ys, int n,
                                const float* x, std::uint32_t rows, int terms = 3) {
     if (!ws || !ys || !x || n < 1 || n > kMmaMaxMulti || ws[0].in == 0U || (terms != 1 && terms != 3)) return false;
     call.n = n;
-    call.format = WeightFormat::bf16;
+    call.format = format;
     call.in = ws[0].in;
     call.rows = rows;
     call.terms = terms;
@@ -1208,10 +1260,23 @@ static bool bf16_mma3_rows_call(MmaCall& call, const DenseWeight* ws, float* con
     return true;
 }
 
+cudaError_t dense_q8_mma1_rows_round(const DenseWeight* ws, float* const* ys, int n, const float* x,
+                                    std::uint32_t rows, cudaStream_t stream) {
+    MmaCall call{};
+    if (!mma_rows_call(call, WeightFormat::q8_0, ws, ys, n, x, rows, 1) ||
+        !dense_mma_supported_up_to(call, 8) || reinterpret_cast<std::uintptr_t>(x) % 16)
+        return cudaErrorInvalidValue;
+    for (int i = 0; i < n; ++i)
+        if (reinterpret_cast<std::uintptr_t>(ws[i].data) % (call.in % 256 ? 2 : 16) ||
+            reinterpret_cast<std::uintptr_t>(ys[i]) % alignof(float))
+            return cudaErrorInvalidValue;
+    return launch_mma<true>(call, stream);
+}
+
 cudaError_t dense_bf16_mma3_rows_round(const DenseWeight* ws, float* const* ys, int n, const float* x,
                                       std::uint32_t rows, cudaStream_t stream) {
     MmaCall call{};
-    if (!bf16_mma3_rows_call(call, ws, ys, n, x, rows) || !dense_mma_supported(call))
+    if (!mma_rows_call(call, WeightFormat::bf16, ws, ys, n, x, rows) || !dense_mma_supported(call))
         return cudaErrorInvalidValue;
     return launch_mma<true>(call, stream);
 }
@@ -1222,7 +1287,7 @@ cudaError_t dense_bf16_mma3_rows_wide(const DenseWeight* ws, float* const* ys, i
     MmaCall call{};
     // The striped kernel above 64 rows keeps three terms (a superset: zero planes add zero).
     if (rows > kMaxWideBf16Rows) terms = 3;
-    if (rows <= kMaxShortRows || !bf16_mma3_rows_call(call, ws, ys, n, x, rows, terms) ||
+    if (rows <= kMaxShortRows || !mma_rows_call(call, WeightFormat::bf16, ws, ys, n, x, rows, terms) ||
         !dense_mma_supported_up_to(call, kMaxDecodeRows))
         return cudaErrorInvalidValue;
     return round_bf16 ? launch_mma<true, true>(call, stream, reuse) : launch_mma<false, true>(call, stream, reuse);

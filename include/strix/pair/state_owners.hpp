@@ -42,6 +42,55 @@ namespace strix::pair::state {
 
 enum class Owner : std::uint8_t { per_rank, shared, stage, replica };
 enum class Extent : std::uint8_t { rows, fixed };
+enum class Dtype : std::uint8_t {
+    unspecified = 0,
+    f32,
+    bf16,
+    f16,
+    fp8_e4m3,
+    fp8_block,
+    fp4_block,
+    i8,
+    i4,
+    u32,
+    raw_bytes,
+};
+enum class Layout : std::uint8_t {
+    unspecified = 0,
+    row_major,
+    head_major,
+    paged,
+    planar,
+    interleaved,
+};
+
+[[nodiscard]] constexpr std::string_view dtype_name(Dtype d) noexcept {
+    switch (d) {
+    case Dtype::unspecified: return "unspecified";
+    case Dtype::f32: return "f32";
+    case Dtype::bf16: return "bf16";
+    case Dtype::f16: return "f16";
+    case Dtype::fp8_e4m3: return "fp8_e4m3";
+    case Dtype::fp8_block: return "fp8_block";
+    case Dtype::fp4_block: return "fp4_block";
+    case Dtype::i8: return "i8";
+    case Dtype::i4: return "i4";
+    case Dtype::u32: return "u32";
+    case Dtype::raw_bytes: return "raw_bytes";
+    }
+    return "unknown";
+}
+[[nodiscard]] constexpr std::string_view layout_name(Layout l) noexcept {
+    switch (l) {
+    case Layout::unspecified: return "unspecified";
+    case Layout::row_major: return "row_major";
+    case Layout::head_major: return "head_major";
+    case Layout::paged: return "paged";
+    case Layout::planar: return "planar";
+    case Layout::interleaved: return "interleaved";
+    }
+    return "unknown";
+}
 
 // One component of the state, per layer. Rows stored for P prompt rows: rows (P - rows_less) / row_div (floor), or a
 // fixed size. `bytes` is per stored row (rows) or per layer (fixed), per destination slice for per_rank pieces.
@@ -56,6 +105,9 @@ struct Piece {
     std::uint32_t row_div = 1;         // stored rows = floor((P - rows_less) / row_div)
     std::uint32_t rows_less = 0;       // e.g. MTP rows stop one row short
     std::string_view source{};         // consumer file:line that reads it
+    Dtype dtype = Dtype::unspecified;  // wire element dtype (unspecified = legacy/untyped)
+    Layout layout = Layout::unspecified;  // wire memory layout (unspecified = legacy/default)
+    std::uint64_t numeric_identity = 0;  // 0 = unspecified; nonzero binds producer/consumer numeric identity
 };
 
 struct Family {
@@ -113,7 +165,8 @@ constexpr std::array<Piece, N> pieces_of(const std::string_view (&name)[N], cons
 constexpr bool equal(const Piece& a, const Piece& b) {
     return a.name == b.name && a.kind == b.kind && a.owner == b.owner && a.extent == b.extent && a.bytes == b.bytes &&
            a.layers == b.layers && a.layer0 == b.layer0 && a.layer_stride == b.layer_stride && a.row_div == b.row_div &&
-           a.rows_less == b.rows_less && a.source == b.source;
+           a.rows_less == b.rows_less && a.source == b.source && a.dtype == b.dtype && a.layout == b.layout &&
+           a.numeric_identity == b.numeric_identity;
 }
 template <std::size_t N>
 constexpr bool equal(const std::array<Piece, N>& a, const std::array<Piece, N>& b) {

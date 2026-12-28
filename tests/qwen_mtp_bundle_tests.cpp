@@ -491,7 +491,14 @@ int main(int argc,char** argv) try {
         auto serve_args=plain;serve_args.erase(serve_args.end()-2,serve_args.end());
         serve_args.insert(serve_args.end(),{"--generate","8","--http-batch","0","--http-port","8083","--http-serve"});
         const auto served=defer(serve_args);
-        require(served.http_serve && served.mtp.enabled && served.mtp.sidecar==distill.string(),"server discovers the drafter like the CLI");
+        require(served.http_serve && served.mtp.enabled && !served.http_auto_calibration && served.mtp.sidecar==distill.string(),
+            "server discovers the drafter like the CLI");
+        const std::vector<std::string> bare_serve{"decode",pmodel.string(),"--http-batch","0","--http-port","8083","--http-serve"};
+        const auto auto_served=defer(bare_serve);
+        require(auto_served.http_serve && auto_served.mtp.enabled && auto_served.http_auto_calibration &&
+            auto_served.mtp.sidecar==distill.string() && auto_served.tokens.size()==17U && auto_served.generate_tokens==1U &&
+            auto_served.tokens==defer(bare_serve).tokens,
+            "server discovers the drafter and synthesizes deterministic calibration tokens without --prompt-ids");
         auto serve_short=serve_args;serve_short.erase(serve_short.begin()+2+10);
         bool short_ok=false;
         try {short_ok=!defer(serve_short).mtp.enabled;} catch(const std::exception&) {short_ok=true;}

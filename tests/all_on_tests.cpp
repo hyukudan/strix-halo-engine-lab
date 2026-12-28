@@ -205,7 +205,7 @@ std::vector<std::string> models(const std::filesystem::path& root) {
     std::vector<std::string> out;
     for (const auto& entry : std::filesystem::directory_iterator(root / "models")) {
         const auto name = entry.path().stem().string();
-        if (entry.path().extension() == ".toml" && name != "registry") out.push_back(name);
+        if (entry.path().extension() == ".toml" && name != "registry" && name != "catalog") out.push_back(name);
     }
     std::ranges::sort(out);
     return out;

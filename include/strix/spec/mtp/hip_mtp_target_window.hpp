@@ -99,9 +99,11 @@ public:
     using RowSelection=std::function<void(std::span<const ExecutionBufferAddress>,std::span<std::uint32_t>)>;
     void set_row_selection(RowSelection);
     // Rows' FP32 logits and, when the owner reduces them on the GPU, each row's unmasked finite first-max
-    // reply (token, status); empty otherwise.
+    // reply (token, status); empty otherwise. When wants_known_argmax is true and the owner has no
+    // multi-row greedy replies attached, the capture reduces each row with its per-row GPU selector
+    // so select_known() can skip the full FP32 logits D2H copy.
     using TransactionSelection=std::function<MtpSelectionPrefix(std::span<const ExecutionBufferAddress>,std::span<const HipGreedyRowsReply>)>;
-    void set_transaction_selection(TransactionSelection);
+    void set_transaction_selection(TransactionSelection, bool wants_known_argmax = false);
     // Called on the eager producer after the last head launch and before its fence.
     using DeviceAcceptance=std::function<void(const HipGreedyRowsReply*,const GdnRowSpanControl*,void*)>;
     void set_device_acceptance(DeviceAcceptance);

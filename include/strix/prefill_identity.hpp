@@ -237,7 +237,7 @@ inline unsigned resolve_prefill_options(Get get, bool exact = false, unsigned di
 // The active set: environment, then the command line override.
 inline unsigned prefill_options_active() {
     if (const auto* policy = RequestPrefillScope::get()) return policy->option_mask;
-    unsigned mask = resolve_prefill_options([](const char* name) { return std::getenv(name); });
+    unsigned mask = resolve_prefill_options([](const char* name) { return envcfg::lookup_unrecorded(name); });
     const auto& o = detail::prefill_identity_override();
     if (o.set) mask = o.exact ? 0U : mask & ~o.disabled;
     return normalize_prefill_options(mask);

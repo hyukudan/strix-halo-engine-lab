@@ -8,6 +8,7 @@
 // is the one that ran before: same exports, same error strings.
 #include "strix/device/link_class.hpp"
 #include "strix/device/process_topology.hpp"
+#include "strix/env_flags.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
@@ -138,7 +139,7 @@ inline std::vector<char*> strip_flags(int& argc, char**& argv, std::string_view 
         if (transport_seen || !given.transport.empty()) set_env(base + "_TRANSPORT", given.transport.c_str());
     }
     if (!rank_seen && require_rank) {
-        const char* inherited = std::getenv((base + "_RANK").c_str());
+        const char* inherited = ::strix::envcfg::lookup_unrecorded((base + "_RANK").c_str());
         if (!inherited || (std::string_view(inherited) != "0" && std::string_view(inherited) != "1"))
             throw std::invalid_argument("pair prefill requires --rank 0|1");
     }
@@ -148,7 +149,7 @@ inline std::vector<char*> strip_flags(int& argc, char**& argv, std::string_view 
     return kept;
 }
 inline unsigned env_rank(std::string_view prefix) {
-    const char* value = std::getenv((std::string(prefix) + "_RANK").c_str());
+    const char* value = ::strix::envcfg::lookup_unrecorded((std::string(prefix) + "_RANK").c_str());
     const auto rank = value ? parse_rank(value) : std::nullopt;
     const auto* topology = device::resolved_process_topology();
     const auto world = topology && topology->size() > 2 ? topology->size() : 2U;

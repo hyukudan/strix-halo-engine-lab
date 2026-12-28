@@ -56,9 +56,12 @@ bool decode_format(std::uint32_t seed) {
         constexpr std::array<unsigned short, 6> scales{0,0x8000,1,0x03ff,0x0400,0x3c00};
         for (std::size_t block = 0; block < raw.size() / wire.block_bytes; ++block) {
             const auto offset = block * wire.block_bytes;
-            half_at(raw, offset + (Type == quant::t_q6_k ? 208 : 0), scales[(block + seed) % scales.size()]);
+            const std::size_t d_off = Type == quant::t_q6_k ? 208 : Type == quant::t_q3_k ? 108 : Type == quant::t_q2_k ? 80 : 0;
+            half_at(raw, offset + d_off, scales[(block + seed) % scales.size()]);
             if constexpr (Type == quant::t_q5_1 || Type == quant::t_q4_k || Type == quant::t_q5_k)
                 half_at(raw, offset + 2, 0x3400);
+            if constexpr (Type == quant::t_q2_k)
+                half_at(raw, offset + 82, 0x3400);
         }
     }
     WeightView weight{};
@@ -107,8 +110,8 @@ bool cuda_dense_case() {
     for (std::uint32_t seed : {0U, 1U, 5U, 0xffffffffU}) {
 #define DECODE(Type) if (!decode_format<Type>(seed)) return false
         DECODE(0); DECODE(1); DECODE(2); DECODE(6); DECODE(7); DECODE(8);
-        DECODE(12); DECODE(13); DECODE(14); DECODE(18); DECODE(20); DECODE(21);
-        DECODE(22); DECODE(23); DECODE(30); DECODE(42);
+        DECODE(10); DECODE(11); DECODE(12); DECODE(13); DECODE(14); DECODE(16);
+        DECODE(18); DECODE(20); DECODE(21); DECODE(22); DECODE(23); DECODE(30); DECODE(42);
 #undef DECODE
     }
     return true;

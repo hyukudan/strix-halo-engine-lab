@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -83,6 +84,10 @@ void clear() noexcept;
 // Registered copy of the tensor that starts at this device address, or nullptr
 // (always nullptr when STRIX_Q6P=0).
 const Tensor* find(const void* original_address) noexcept;
+// Registered Q6P32 copy matching either a full tensor or a row-aligned contiguous row slice
+// [row0, row0 + rows) inside a registered Q8_0 -> Q6P32 tensor (for tensor-parallel row shares).
+std::optional<Tensor> find_q6p32_slice(const void* address, std::uint32_t rows, std::uint32_t cols,
+                                       bool count_hit = true) noexcept;
 // Whether find() would return a copy, without counting a hit (launch eligibility checks).
 bool registered(const void* original_address) noexcept;
 // Whether every tensor has an admitted lossy decode-window replacement, without counting a hit.

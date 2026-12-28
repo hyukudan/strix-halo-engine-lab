@@ -6,8 +6,9 @@ file becomes command-line arguments in front of the real ones. The binary's pars
 see exactly what the equivalent command line gives them, so a file and the equivalent argv produce the same
 effective configuration, numerics and tokens (`strix-serve-config-tests` checks this through the HIP parser).
 
-Bound today: the HIP decode / serve CLI (`hip_serve_config_options()` in `apps/hip_decode_options.hpp`) and the
-`strix-serve` shell (`--model`, `--registry-root`, `--registry`, `--description`, `--bind`, `--port`). Another
+Bound today: the HIP decode / serve CLI (`hip_serve_config_options()` in `apps/hip_decode_options.hpp`),
+the `strix-serve` shell (`--model`, `--registry-root`, `--registry`, `--description`, `--bind`, `--port`),
+and the `strix serve` launcher (`--serve-config` / `--config` in `src/cli/cli.cpp`). Another
 binary binds it with its own table and one `config_file::expand` call before parsing.
 
 Rules:

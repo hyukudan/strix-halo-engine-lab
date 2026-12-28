@@ -33,7 +33,7 @@ __device__ __forceinline__ std::uint32_t float_to_order_key(float v) {
 // One workgroup (256 threads) per active row: extracts the exact local top-K
 // (logit desc, global token id asc) plus a non-finite flag over [0, valid_count).
 // Exact 4-pass 8-bit MSB radix select in LDS (~2.1 KiB LDS, 0 scratch spills).
-__global__ void pair_topk_radix_kernel(const float* __restrict__ logits, std::size_t stride,
+static __global__ void pair_topk_radix_kernel(const float* __restrict__ logits, std::size_t stride,
                                        std::uint32_t base, std::uint32_t valid_count,
                                        const std::uint32_t* __restrict__ row_indices,
                                        const std::uint32_t* __restrict__ row_ks,

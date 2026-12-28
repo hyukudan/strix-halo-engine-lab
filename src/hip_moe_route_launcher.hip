@@ -1141,6 +1141,46 @@ __global__ void __launch_bounds__(32U * (staged_router_chain_waves<Rows, Experts
                     sum = __builtin_fmaf(value(4U * q + 3U), c.w, sum);
                 }
             }
+        } else if constexpr (sizeof(Activation) == 4U || Rows == 1U) {
+            // Stream activations in 4-vector (16-register) sub-blocks to stay within the
+            // SGPR/VGPR budget (next[32] + raw[32] = 256 registers spilled on float / Rows=1).
+            // Same values, same ascending FMA order.
+            constexpr std::uint32_t packs = chunk / per_vector;
+            constexpr std::uint32_t kSub = 4U;
+            static_assert(packs % kSub == 0U && (kSub * per_vector) % 4U == 0U);
+            constexpr std::uint32_t vecs_per_sub = (kSub * per_vector) / 4U;
+#pragma unroll 1
+            for (std::uint32_t step = 0; step < Steps; ++step) {
+                router_lds_barrier();
+                const float4* coefficients = stage[step % 2U] + local * pitch;
+                const auto* base_hidden = hidden + step * chunk;
+#pragma unroll
+                for (std::uint32_t sb = 0; sb < packs; sb += kSub) {
+                    uint4 raw[kSub];
+#pragma unroll
+                    for (std::uint32_t v = 0; v < kSub; ++v)
+                        raw[v] = StageAct ? act[StageAct ? row : 0U][step * packs + sb + v]
+                                          : *reinterpret_cast<const uint4*>(base_hidden + (sb + v) * per_vector);
+#pragma unroll
+                    for (std::uint32_t lq = 0; lq < vecs_per_sub; ++lq) {
+                        const std::uint32_t q = (sb * per_vector) / 4U + lq;
+                        const auto c = coefficients[q];
+                        const auto& packed = raw[(4U * lq) / per_vector];
+                        const std::uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+                        const auto value = [&](std::uint32_t k) {
+                            const auto i = k % per_vector;
+                            if constexpr (sizeof(Activation) == 2U)
+                                return bf16_to_float(static_cast<std::uint16_t>(i % 2U ? words[i / 2U] >> 16U : words[i / 2U] & 0xffffU));
+                            else return __uint_as_float(words[i]);
+                        };
+                        sum = __builtin_fmaf(value(4U * lq + 0U), c.x, sum);
+                        sum = __builtin_fmaf(value(4U * lq + 1U), c.y, sum);
+                        sum = __builtin_fmaf(value(4U * lq + 2U), c.z, sum);
+                        sum = __builtin_fmaf(value(4U * lq + 3U), c.w, sum);
+                    }
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+            }
         } else {
         // The next chunk's activations are requested before this chunk's FMAs (L2 round trip per chunk).
         constexpr std::uint32_t packs = chunk / per_vector;

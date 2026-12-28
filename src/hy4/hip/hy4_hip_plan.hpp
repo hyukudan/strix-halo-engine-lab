@@ -11,6 +11,7 @@
 #include "strix/a8_row_pitch.hpp"
 #include "strix/attn/cache_rows.hpp"
 #include "strix/deploy/layer_pair.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/attn/group_indexer.hpp"
 #include "strix/hy4/presets.hpp"
 #include "strix/hy4/tp_layout.hpp"
@@ -151,12 +152,14 @@ using PairWindowCost = strix::pair::layers::WindowCost;
 inline constexpr strix::pair::LayerPipeCost kPairPipeCost{267.9, 1.3666, 2.344e-6, 32.0, 140.0 / 2048.0, true, 1.7043, 3.411e-6};
 inline constexpr std::uint32_t kPairWindowRows[] = {1024U, 2048U, 4096U};
 inline constexpr std::uint32_t kPairVirtualStages[] = {1U, 2U, 3U, 4U, 5U};
-// Rows per window and stage map of the pair for a prompt; `width` != 0 keeps that width (the planner picks v only).
-[[nodiscard]] inline strix::pair::StagePlan pair_stage_plan(std::size_t prompt, std::uint32_t layers, std::uint32_t width = 0U) {
+// Rows per window and stage map of the layer pipeline for a prompt; `width` != 0 keeps that width (the planner picks v
+// only). Supports world >= 2 (e.g. world = 3 for 3x Strix prefill stages).
+[[nodiscard]] inline strix::pair::StagePlan pair_stage_plan(std::size_t prompt, std::uint32_t layers, std::uint32_t width = 0U,
+                                                            unsigned world = 2U) {
     const std::uint32_t one[] = {width};
     const std::span<const std::uint32_t> rows = width != 0U ? std::span<const std::uint32_t>(one) : std::span<const std::uint32_t>(kPairWindowRows);
     return strix::pair::plan_stages(prompt, layers, kPairPipeCost, rows, [](std::uint32_t r) { return prompt_window_ok(r); },
-                                    kPairVirtualStages);
+                                    kPairVirtualStages, {}, 4U, {}, world);
 }
 // Rows of the window [p0, p0 + rows) of an indexed layer that attend the causal prefix (slots < 2048); the rest select.
 [[nodiscard]] constexpr std::uint32_t index_dense_rows(std::uint32_t p0, std::uint32_t rows) {
@@ -300,7 +303,10 @@ struct TensorSize { std::string_view name; std::uint64_t bytes = 0; };
     inv.layer_state = [c, rows](std::uint32_t layer, std::uint32_t context) {
         return layer_caches(c, layer, context, rows).bytes();
     };
-    inv.seam_row_bytes = 16ULL * c.hidden; // Forward::seam_row_bytes: 4 x hidden x FP32
+    const auto seam_fmt = strix::envcfg::flag("STRIX_HY4_SEAM_BF16", true)
+                              ? strix::pair::layers::SeamFormat::bf16_exact
+                              : strix::pair::layers::SeamFormat::fp32;
+    inv.seam_row_bytes = strix::pair::layers::seam_wire_bytes(16ULL * c.hidden, seam_fmt); // Forward::seam_row_bytes: 4 x hidden x BF16 (24,576 B)
     inv.prefill_rows = prompt_rows;
     // tp2: Forward::allocate_tp (MoE slot pair, verify-pass rows and ids, bf16 wire) + the gather's two slots of its
     // capacity (strix-hy4-rank: 2 MiB with speculation).

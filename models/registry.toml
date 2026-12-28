@@ -80,6 +80,16 @@ defaults = ["src/glm/load/glm_rank_defaults.hpp"]
 apps = ["apps/glm_rank_main.cpp", "apps/glm_serve_main.cpp"]
 adapter = ["src/glm/load/glm_model_description.hpp"]
 
+# Pre-quant descriptive specification for GLM-5.4 (glm_loop). Inspection-only until checkpoint & engine land.
+[models.glm_5_4]
+name = "glm-5.4"
+description = "models/glm-5.4.toml"
+family = "glm_loop"
+select = "exact"
+defaults = ["models/glm-5.4.toml"]
+apps = ["tests/glm_loop_config_tests.cpp", "tests/glm54_rot_lut225_shape_tests.cpp"]
+adapter = ["include/strix/glm/glm_loop_config.hpp", "src/glm/glm_loop_config.cpp"]
+
 [models.minimax_m3_1_flash]
 name = "minimax-m3.1-flash"
 description = "models/minimax-m3.1-flash.toml"
@@ -126,6 +136,34 @@ defaults = ["src/hy4/serve/session_service.cpp"]
 apps = ["apps/strix_serve_main.cpp", "apps/hy4_rank_main.cpp"]
 adapter = ["src/hy4/serve/session_service.hpp", "src/weight/adapters/hy4.cpp"]
 
+# Same Hy4-flash text_config and vision_config contract, updated 4.1 checkpoint/release name.
+# Explicitly selected by id/name so "--model hy4" continues resolving to hy4-flash above.
+[models.hy4_1_flash]
+name = "hy4.1-flash"
+description = "models/hy4.1-flash.toml"
+family = "hy4_flash"
+cmake = ""
+select = "exact"
+profile_tag = "hy4"
+allow_pending_env = ""
+defaults = ["src/hy4/serve/session_service.cpp"]
+apps = ["apps/strix_serve_main.cpp", "apps/hy4_rank_main.cpp"]
+adapter = ["src/hy4/serve/session_service.hpp", "src/weight/adapters/hy4.cpp"]
+
+# Official Hy4.1-flash INT4 HF checkpoint (native 68 B/group int4_g128 experts + 4-table BF16 Engram).
+# Explicitly selected by id/name so "--model hy4" continues resolving to hy4-flash above.
+[models.hy4_1_flash_int4]
+name = "hy4.1-flash-int4"
+description = "models/hy4.1-flash-int4.toml"
+family = "hy4_flash"
+cmake = ""
+select = "exact"
+profile_tag = "hy4"
+allow_pending_env = ""
+defaults = ["src/hy4/serve/session_service.cpp"]
+apps = ["apps/strix_serve_main.cpp", "apps/hy4_rank_main.cpp"]
+adapter = ["src/hy4/serve/session_service.hpp", "src/weight/adapters/hy4_hf.cpp", "src/hy4/tensor_source.cpp"]
+
 [models.inkling2_mini]
 name = "inkling2-mini"
 description = "models/inkling2-mini.toml"
@@ -147,3 +185,41 @@ allow_pending_env = ""
 defaults = ["include/strix/model_data/inkling2_small.hpp"]
 apps = ["apps/strix_inspection_bindings.cpp"]
 adapter = ["src/inkling2/inkling2_small_spec.hpp"]
+
+[models.nemochonk_flash_422b]
+name = "nemochonk_flash_422b"
+description = "models/nemochonk_flash_422b.toml"
+family = "nemochonk"
+defaults = ["models/nemochonk_flash_422b.toml"]
+apps = ["tests/nemochonk_config_tests.cpp"]
+
+[models.nemochonk_nano_95b]
+name = "nemochonk_nano_95b"
+description = "models/nemochonk_nano_95b.toml"
+family = "nemochonk"
+select = "exact"
+defaults = ["models/nemochonk_nano_95b.toml"]
+apps = ["tests/nemochonk_nano_config_tests.cpp", "apps/hip_nemochonk_nano_serve_main.cpp"]
+
+[models.muse_glimmer_15_30b]
+name = "muse-glimmer-1.5-30b"
+description = "models/muse-glimmer-1.5-30b.toml"
+family = "muse_glimmer"
+select = "exact"
+defaults = ["models/muse-glimmer-1.5-30b.toml"]
+apps = ["src/models/muse_glimmer/serve.cpp"]
+adapter = ["src/models/muse_glimmer/plan.cpp", "src/models/muse_glimmer/checkpoint.cpp", "src/models/muse_glimmer/reference.cu"]
+
+[models.nemotron_labs_cascade_3_30b_a3b]
+name = "nemotron-labs-cascade-3-30b-a3b"
+description = "models/nemotron-labs-cascade-3-30b-a3b.toml"
+family = "nemotron_cascade3"
+cmake = "STRIX_FAMILY_NEMOTRON_CASCADE3"
+select = "exact"
+profile_tag = ""
+allow_pending_env = ""
+defaults = ["include/strix/nemotron_cascade3/config.hpp", "include/strix/model_data/nemotron_labs_cascade_3_30b_a3b.hpp"]
+apps = ["tests/nemotron_cascade3_config_tests.cpp", "tests/nemotron_cascade3_mamba2_oracle_tests.cpp"]
+adapter = ["include/strix/nemotron_cascade3/config.hpp", "include/strix/nemotron_cascade3/state_plan.hpp",
+           "src/nemotron_cascade3/config.cpp", "src/nemotron_cascade3/family.cpp",
+           "src/nemotron_cascade3/reference_cpu.cpp", "src/weight/adapters/nemotron_h.cpp"]

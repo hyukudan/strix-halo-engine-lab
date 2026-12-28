@@ -363,8 +363,9 @@ std::string hex16(std::uint64_t v) {
     return b;
 }
 
-// A pack directory's fingerprint: its SHA256 manifest (<dir>.sha256 next to it) when present, else its file names and sizes.
-std::string dir_fingerprint(const std::filesystem::path& dir) {
+}  // namespace
+
+std::string trellis_dir_fingerprint(const std::filesystem::path& dir, bool recursive) {
     namespace fs = std::filesystem;
     fs::path d = dir;
     if (!d.has_filename()) d = d.parent_path();  // "dir/" -> "dir"
@@ -375,15 +376,19 @@ std::string dir_fingerprint(const std::filesystem::path& dir) {
         return "sha256-manifest:" + hex16(fnv1a(ss.str()));
     }
     std::vector<std::pair<std::string, std::uint64_t>> files;
-    for (const auto& e : fs::directory_iterator(d))
-        if (e.is_regular_file()) files.emplace_back(e.path().filename().string(), e.file_size());
+    const auto add = [&](const fs::directory_entry& e) {
+        if (e.is_regular_file()) files.emplace_back(fs::relative(e.path(), d).generic_string(), e.file_size());
+    };
+    if (recursive)
+        for (const auto& e : fs::recursive_directory_iterator(d)) add(e);
+    else
+        for (const auto& e : fs::directory_iterator(d)) add(e);
     std::sort(files.begin(), files.end());
     std::uint64_t h = 14695981039346656037ULL;
     for (const auto& [n, b] : files) h = fnv1a(n + ":" + std::to_string(b) + ";", h);
     return "files:" + hex16(h);
 }
 
-}  // namespace
 
 std::string trellis_step_identity(std::uint32_t bits, const std::string& site) {
     return "ds41-trellis-k" + std::to_string(bits) + "-v1:" + site;
@@ -466,7 +471,7 @@ std::string trellis_weights_namespace() {
     bool first = true;
     for (const auto& [m, k] : bits) {
         const auto dir = pack.class_dir(m);
-        out += std::string(first ? "" : ",") + m + "=" + dir.string() + "#" + dir_fingerprint(dir);
+        out += std::string(first ? "" : ",") + m + "=" + dir.string() + "#" + trellis_dir_fingerprint(dir);
         first = false;
     }
     return out;

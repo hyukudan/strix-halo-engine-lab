@@ -4,6 +4,7 @@
 #include "strix/hip_arch_caps.hpp"
 #include "strix/hip_integer_projection.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/env_flags.hpp"
 #include <array>
 #include <cstdlib>
 #include <optional>
@@ -24,7 +25,7 @@ template<class T> T* pointer(const ExecutionBindings& b,BufferRole role) {
     return reinterpret_cast<T*>(buffer_address(b[index(role)]));
 }
 void target(const DeviceIdentity& device,hipStream_t stream) {
-    const auto* override_arch=std::getenv("HSA_OVERRIDE_GFX_VERSION");
+    const auto* override_arch=::strix::envcfg::lookup_unrecorded("HSA_OVERRIDE_GFX_VERSION");
     require(!override_arch||!*override_arch,"architecture override prevents gfx1151 attribution");
     int active=-1;hip_check(hipGetDevice(&active),"projection active device");
     require(active==device.index,"projection active HIP device changed");

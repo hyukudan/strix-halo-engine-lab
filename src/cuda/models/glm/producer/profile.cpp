@@ -2,6 +2,7 @@
 #include "strix/profile/multi_option.hpp"
 
 #include "strix/engine_profile.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/model_data/glm_5_3_flash.hpp"
 
 #include <cstdlib>
@@ -121,7 +122,7 @@ constexpr Lever kTable[] = {
                "the prefill producer only; not wired into decode sessions; needs qualification bands", .identity = {{{"fp32", "v1"}, {"mma", "v1"}}}},
 };
 
-const char* environment(const Lookup& env, const char* name) { return env ? env(name) : std::getenv(name); }
+const char* environment(const Lookup& env, const char* name) { return env ? env(name) : ::strix::envcfg::lookup_unrecorded(name); }
 
 using strix::profile::multi_option::takes_value;
 

@@ -83,6 +83,7 @@
 #include "strix/cuda/ds41_replay.hpp"
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/serve/http_client.hpp"
 #include "strix/serve/http_wire.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/serve/secure_equal.hpp"
@@ -223,71 +224,14 @@ Json error_json(const std::string& why) {
 }
 
 // ---------------------------------------------------------------------------------------------------- client
-struct Url {
-    std::string host, port = "80", path = "/";
+struct Endpoint {
+    std::string origin, path;
 };
 
-Url parse_url(const std::string& u) {
-    if (u.rfind("http://", 0) != 0) throw std::invalid_argument("handoff URL must start with http://");
-    Url r;
-    const std::string rest = u.substr(7);
-    const auto slash = rest.find('/');
-    std::string hostport = rest.substr(0, slash);
-    if (slash != std::string::npos) r.path = rest.substr(slash);
-    if (!hostport.empty() && hostport[0] == '[') {  // [v6]:port
-        const auto close = hostport.find(']');
-        if (close == std::string::npos) throw std::invalid_argument("bad handoff URL host");
-        r.host = hostport.substr(1, close - 1);
-        if (close + 1 < hostport.size() && hostport[close + 1] == ':') r.port = hostport.substr(close + 2);
-    } else if (const auto colon = hostport.rfind(':'); colon != std::string::npos) {
-        r.host = hostport.substr(0, colon);
-        r.port = hostport.substr(colon + 1);
-    } else {
-        r.host = hostport;
-    }
-    if (r.host.empty()) throw std::invalid_argument("handoff URL without a host");
-    return r;
-}
-
-Sock connect_to(const Url& u, int timeout_s) {
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    addrinfo* res = nullptr;
-    if (getaddrinfo(u.host.c_str(), u.port.c_str(), &hints, &res) != 0 || res == nullptr) throw std::runtime_error("cannot resolve " + u.host);
-    Sock s = kNoSock;
-    for (auto* a = res; a != nullptr; a = a->ai_next) {
-        s = ::socket(a->ai_family, a->ai_socktype, a->ai_protocol);
-        if (s == kNoSock) continue;
-        if (::connect(s, a->ai_addr, static_cast<int>(a->ai_addrlen)) == 0) break;
-        close_sock(s);
-        s = kNoSock;
-    }
-    freeaddrinfo(res);
-    if (s == kNoSock) throw std::runtime_error("cannot connect to " + u.host + ":" + u.port);
-    int one = 1;
-    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
-    set_timeouts(s, timeout_s);
-    return s;
-}
-
-// POST body to url; returns (status, reply body).
-std::pair<int, std::string> http_post(const std::string& url, const std::vector<std::pair<std::string, std::string>>& headers,
-                                      std::span<const std::uint8_t> body, int timeout_s) {
-    const Url u = parse_url(url);
-    const Sock s = connect_to(u, timeout_s);
-    std::string head = "POST " + u.path + " HTTP/1.1\r\nHost: " + u.host + ":" + u.port + "\r\nConnection: close\r\nContent-Length: " +
-                       std::to_string(body.size()) + "\r\n";
-    for (const auto& [k, v] : headers) head += k + ": " + v + "\r\n";
-    head += "\r\n";
-    const bool sent = send_all(s, head.data(), head.size()) && send_all(s, reinterpret_cast<const char*>(body.data()), body.size());
-    Message m;
-    const std::string err = read_message(s, m, std::size_t{64} << 20, true);
-    close_sock(s);
-    if (!err.empty()) throw std::runtime_error(std::string(sent ? "" : "send failed; ") + "reply: " + err);
-    const auto sp = m.start.find(' ');
-    if (sp == std::string::npos) throw std::runtime_error("bad status line: " + m.start);
-    return {std::atoi(m.start.c_str() + sp + 1), m.body};
+Endpoint split_http_endpoint(const std::string& url) {
+    const auto u = strix::serve::parse_http_url(url);
+    const std::string host = u.host.find(':') == std::string::npos ? u.host : "[" + u.host + "]";
+    return {"http://" + host + ":" + u.port, u.path};
 }
 
 // ---------------------------------------------------------------------------------------------------- service
@@ -336,6 +280,7 @@ struct Config {
 struct Handoff {
     std::string url, api_key;
     std::optional<std::uint64_t> reserve_tokens;
+    bool v2 = false;
 };
 
 // Only the opt-in v2 path uses the platform provider. v1 retains its existing seal path.
@@ -355,22 +300,26 @@ strix::ModelContentIdentity transfer_sha256(std::span<const std::byte> bytes) {
 }
 
 void check_transfer_sha256() {
-    constexpr char abc[] = "abc";
-    const auto empty = strix::model_content_identity_hex(transfer_sha256({}));
-    const auto sample = strix::model_content_identity_hex(transfer_sha256(std::as_bytes(std::span(abc, 3))));
-    if (empty != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" ||
-        sample != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-        throw std::runtime_error("v2 SHA256 known-answer check failed");
+    static std::once_flag once;
+    std::call_once(once, [] {
+        constexpr char abc[] = "abc";
+        const auto empty = strix::model_content_identity_hex(transfer_sha256({}));
+        const auto sample = strix::model_content_identity_hex(transfer_sha256(std::as_bytes(std::span(abc, 3))));
+        if (empty != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" ||
+            sample != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            throw std::runtime_error("v2 SHA256 known-answer check failed");
+    });
 }
 
 class V2StateStream final : public CudaPrefillStateStream {
 public:
     V2StateStream(Handoff handoff, const Config& config) : handoff_(std::move(handoff)), config_(config) {
+        check_transfer_sha256();
         std::random_device random;
         id_ = hex16((std::uint64_t{random()} << 32U) | random()) + hex16((std::uint64_t{random()} << 32U) | random());
-        base_ = handoff_.url;
-        while (!base_.empty() && base_.back() == '/') base_.pop_back();
-        base_ += "/v2/" + id_ + "/";
+        const auto ep = split_http_endpoint(handoff_.url);
+        origin_ = ep.origin;
+        base_path_ = strix::ds41::state_transfer_v2_base_path(ep.path, id_);
         worker_ = std::thread([this] { loop(); });
     }
     ~V2StateStream() override {
@@ -382,7 +331,10 @@ public:
         position_ = position;
         Json manifest = Json::object(), list = Json::array();
         manifest.set("position", Json(std::uint64_t{position}));
-        manifest.set("identity", Json(config_.state_identity));
+        const std::string identity = !config_.state_identity.empty()
+            ? config_.state_identity
+            : std::string(strix::ds41::kDefaultStateTransferV2Identity);
+        manifest.set("identity", Json(identity));
         if (handoff_.reserve_tokens) manifest.set("reserve_tokens", Json(std::uint64_t{*handoff_.reserve_tokens}));
         for (const auto& section : sections) {
             expected_[section.name] = section.bytes;
@@ -473,12 +425,24 @@ private:
                  std::vector<std::pair<std::string, std::string>> headers) {
         const auto& key = handoff_.api_key.empty() ? config_.handoff_api_key : handoff_.api_key;
         if (!key.empty()) headers.emplace_back("Authorization", "Bearer " + key);
+        const std::string_view payload(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        const std::string path = base_path_ + action;
         std::pair<int, std::string> response;
         const auto started = Clock::now();
         for (unsigned attempt = 0;; ++attempt) {
-            try { response = http_post(base_ + action, headers, bytes,
-                      action == "abort" ? std::min(config_.v2_timeout, 5) : config_.v2_timeout); break; }
-            catch (...) { if (attempt >= (action == "abort" ? 0U : 2U)) throw; }  // same id and bytes on retry
+            try {
+                if (action == "abort") {
+                    strix::serve::HttpKeepAliveClient abort_client(origin_, std::min(config_.v2_timeout, 5));
+                    response = abort_client.post(path, headers, payload);
+                } else {
+                    const std::lock_guard lock(client_mu_);
+                    if (!client_) client_ = std::make_unique<strix::serve::HttpKeepAliveClient>(origin_, config_.v2_timeout);
+                    response = client_->post(path, headers, payload);
+                }
+                break;
+            } catch (...) {
+                if (attempt >= (action == "abort" ? 0U : 2U)) throw;  // same id and bytes on retry
+            }
         }
         if (response.first != 200) throw std::runtime_error("v2 " + action + " HTTP " + std::to_string(response.first) + ": " + response.second.substr(0, 256));
         network_ns_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started).count());
@@ -513,7 +477,9 @@ private:
     }
     Handoff handoff_;
     const Config config_;
-    std::string id_, base_;
+    std::string id_, origin_, base_path_;
+    std::mutex client_mu_;
+    std::unique_ptr<strix::serve::HttpKeepAliveClient> client_;
     std::uint32_t position_ = 0;
     std::map<std::string, std::uint64_t> expected_;
     bool begun_ = false, stopping_ = false;
@@ -769,7 +735,7 @@ private:
     // The import POST; fills out["import"] / out["error"] and seconds transfer / import / handoff. Returns 200 or 502.
     int post_state(const Handoff& h, const std::vector<std::uint8_t>& bytes, const std::string& sha, std::uint32_t position, Json& out,
                    Json& sec, V2StateStream* streaming = nullptr) {
-        if (c_.handoff_v2) {
+        if (c_.handoff_v2 || h.v2) {
             const auto started = Clock::now();
             std::unique_ptr<V2StateStream> local;
             try {
@@ -799,7 +765,18 @@ private:
         if (h.reserve_tokens) headers.emplace_back("X-State-Reserve-Tokens", std::to_string(*h.reserve_tokens));
         const auto t0 = Clock::now();
         try {
-            const auto [status, body] = http_post(h.url, headers, bytes, c_.handoff_timeout);
+            const auto ep = split_http_endpoint(h.url);
+            std::pair<int, std::string> posted;
+            {
+                const std::lock_guard lock(handoff_client_mu_);
+                if (!handoff_client_ || handoff_client_origin_ != ep.origin) {
+                    handoff_client_ = std::make_unique<strix::serve::HttpKeepAliveClient>(ep.origin, c_.handoff_timeout);
+                    handoff_client_origin_ = ep.origin;
+                }
+                posted = handoff_client_->post(ep.path, headers,
+                    std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+            }
+            const auto& [status, body] = posted;
             const double post_s = secs(t0, Clock::now());
             sec.set("handoff", Json(post_s));
             Json reply;
@@ -970,7 +947,8 @@ private:
                 const Job& job = *jobs[0];
                 Clock::time_point t_capture;
                 cap.fa = p_.set_fast_attention(cap.want_fa);
-                if (c_.handoff_v2 && job.handoff) {
+                const bool use_v2 = c_.handoff_v2 || (job.handoff && job.handoff->v2);
+                if (use_v2 && o_.pass_rows != 0U && job.handoff) {
                     cap.streaming = std::make_shared<V2StateStream>(*job.handoff, c_);
                     p_.set_state_stream(cap.streaming);
                 }
@@ -1162,7 +1140,9 @@ private:
             const auto t1 = Clock::now();
             serialize_s = secs(t0, t1);
             const auto view = std::as_bytes(std::span(bytes.data(), bytes.size()));
-            sha = strix::model_content_identity_hex(c_.handoff_v2 ? transfer_sha256(view) : strix::sha256_bytes(view));
+            const bool use_v2 = c_.handoff_v2 || (job.handoff && job.handoff->v2);
+            if (use_v2) check_transfer_sha256();
+            sha = strix::model_content_identity_hex(use_v2 ? transfer_sha256(view) : strix::sha256_bytes(view));
             const auto t2 = Clock::now();
             sha_s = secs(t1, t2);
             digest = hex16(cap.state.digest());
@@ -1304,7 +1284,9 @@ private:
     const std::shared_ptr<const strix::levers::LeverSet> levers_ =
         std::make_shared<const strix::levers::LeverSet>(strix::levers::capture_process());
     std::atomic<std::uint64_t> pinned_snapshot_{0};
-    std::mutex mu_, run_mu_;
+    std::mutex mu_, run_mu_, handoff_client_mu_;
+    std::string handoff_client_origin_;
+    std::unique_ptr<strix::serve::HttpKeepAliveClient> handoff_client_;
     std::condition_variable cv_, hcv_, hcv_full_;
     std::deque<std::unique_ptr<Job>> queue_;
     std::deque<std::unique_ptr<Captured>> handoff_q_;
@@ -1325,7 +1307,17 @@ Handoff handoff_from(const Json& body, const Json& url) {
     if (!url.is_string() || url.as_string().empty()) throw std::invalid_argument("handoff must be a URL string");
     Handoff h;
     h.url = url.as_string();
-    (void)parse_url(h.url);
+    (void)strix::serve::parse_http_url(h.url);
+    const bool url_v2 = strix::ds41::handoff_url_uses_v2(h.url);
+    if (const Json* p = body.find("handoff_protocol"); p != nullptr && !p->is_null()) {
+        if (!p->is_string() || (p->as_string() != "v1" && p->as_string() != "v2"))
+            throw std::invalid_argument("handoff_protocol must be v1 or v2");
+        if (p->as_string() == "v1" && url_v2)
+            throw std::invalid_argument("handoff_protocol v1 cannot target a /v2 handoff URL");
+        h.v2 = (p->as_string() == "v2");
+    } else {
+        h.v2 = url_v2;
+    }
     if (const Json* k = body.find("api_key"); k != nullptr && k->is_string()) h.api_key = k->as_string();
     if (const Json* r = body.find("reserve_tokens"); r != nullptr && !r->is_null()) {
         if (!r->is_number() || r->as_int() < 0) throw std::invalid_argument("reserve_tokens must be a number");
@@ -1601,7 +1593,7 @@ int main(int argc, char** argv) {
         if (c.timing) usage("--pass-rows cannot be combined with --timing (yet)");
     }
     std::filesystem::path k2_pack;
-    try { k2_pack = strix::ds41::cuda::k2_pack_from(k2_arg); } catch (const std::exception& e) { usage(e.what()); }
+    try { k2_pack = strix::ds41::cuda::k2_pack_from(k2_arg, model); } catch (const std::exception& e) { usage(e.what()); }
     if (k2_mma && k2_pack.empty()) usage("--k2-mma requires a K2 expert pack");
     if (!k2_pack.empty()) {
         if (o.pass_rows != 0U || !tiers.empty() || o.expert_tp) usage("--k2-experts is not available with --pass-rows, --tiers or --expert-tp");

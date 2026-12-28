@@ -134,7 +134,7 @@ struct CohortProgramPolicy {
         if (widths == CohortWidthMode::exact) return serve::forward_graph_width(lanes, capacity, false);
         if (power_of_two_widths && lanes != 0U && lanes <= std::min(capacity, kCohortTableMaxRows)) {
             const auto width = std::bit_ceil(lanes);
-            return width <= capacity ? width : lanes;
+            return limit_padding(lanes, width <= capacity ? width : lanes);
         }
         return limit_padding(lanes, class_width(lanes, capacity));
     }

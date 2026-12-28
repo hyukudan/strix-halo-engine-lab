@@ -14,7 +14,7 @@ namespace strix::ds41::attn::hip {
 struct WindowView {
     const float* kv;              // R x 512
     const float* norm;            // 512
-    const RopeRow* rope;          // R, at pos[r]
+    RopeRows rope;                // R, at pos[r]
     const std::uint64_t* pos;     // R
     std::uint32_t rows, capacity;
     std::uint8_t* ring;           // capacity x 528
@@ -32,7 +32,7 @@ struct CompressView {
     const float* norm;            // 512
     const std::uint16_t* wk;      // 128 x 512 F16
     const float* knorm;           // 128
-    const RopeRow* rope;          // R, at the group's first position (pos / ratio * ratio)
+    RopeRows rope;                // R, at the group's first position (pos / ratio * ratio)
     const std::uint64_t* pos;     // R
     const float* state_in;        // ratio 2: 1024 floats (kv, score) of the pending group's first token, valid flag below
     const std::uint32_t* state_valid_in;
@@ -61,7 +61,7 @@ struct IndexView {
     std::uint32_t rows, ratio, max_count;   // max_count >= every row's (pos + 1) / ratio
     const float* q;               // R x 32 x 128
     const float* w;               // R x 32
-    const RopeRow* rope;          // R
+    RopeRows rope;                // R
     const std::uint64_t* pos;     // R
     const std::uint8_t* idx_cache;
     float* scores;                // R x max_count
@@ -107,6 +107,12 @@ void set_index_candidate_filter(int mode);
 [[nodiscard]] bool index_candidate_filter();
 void set_index_direct(int mode);
 [[nodiscard]] bool index_direct();
+// STRIX_DS41_IDX_SCAN_TILE (default off, =1 on; EXACT schedule): enqueue_index_scores' scalar scores of a call whose key
+// set does not stay resident in the device cache take the cache-aware tile of strix/attn/index_scan_plan.hpp (wider row
+// groups, then two keys per thread) and the batch-local scan end; the same scores bit for bit. Calls whose keys fit
+// keep today's launch; the segment launcher and the BF16 tensor scores are unchanged. Tests / A-B: 0 off, 1 on, -1 env.
+void set_index_scan_tile(int mode);
+[[nodiscard]] bool index_scan_tile();
 
 // heads: the query heads of this call (all 64, or a tensor-parallel rank's 32): q, sink, o and partial hold them
 // contiguously (head index local to the call); the shared KV head is the same for every head.
@@ -114,7 +120,7 @@ struct AttentionView {
     std::uint32_t rows, capacity, topk;
     const float* q;               // R x heads x 512
     const float* sink;            // heads
-    const RopeRow* rope;          // R
+    RopeRows rope;                // R
     const std::uint64_t* pos;     // R
     const std::uint8_t* ring;
     const std::uint8_t* kv_cache; // may be null when idx_count is null (window-only layer)

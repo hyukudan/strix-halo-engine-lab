@@ -9,12 +9,16 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "strix/serial_request.hpp"
+#include "strix/serve/slot_mtp_drafts.hpp"
 #include "strix/token_sampling_device.hpp"
 #include "strix/spec/verify/engine_target.hpp"
 #include "strix/spec/verify/greedy_continuation.hpp"
+#include "strix/serve/mtp_engine.hpp"
+#include "strix/spec/mtp/mtp_logits.hpp"
 #include "strix/spec/mtp/mtp_chain.hpp"
 
 namespace sp = strix::spec;
@@ -578,6 +582,8 @@ void block_continuation(const TokenSamplingPolicy& policy) {
 }
 
 struct HostMtpEngine {
+    bool has_mtp() const { return true; }
+    void select_mtp_slot(std::uint32_t) {}
     struct Rows {
         const std::uint32_t* top = nullptr;
         const float* hidden_pre = nullptr;
@@ -620,6 +626,128 @@ struct HostMemory {
     static void release(HostMtpEngine&, float* p) { delete[] p; }
     static void copy(HostMtpEngine&, float* dst, const float* src, std::size_t n) { std::copy_n(src, n, dst); }
 };
+
+struct SplitMtpEngine : HostMtpEngine {
+    bool mtp_logits_available() const { return false; }
+};
+
+struct IdOnlyMtpEngine : HostMtpEngine {
+    void read_mtp_logits(const MtpOut&, std::uint32_t, std::vector<float>&, std::vector<std::uint32_t>&) = delete;
+};
+
+template<class Engine>
+void mtp_slot_sampling() {
+    constexpr History prompt{1, 2, 3};
+    constexpr std::uint32_t anchor = 4;
+    Engine engine;
+    strix::serve::SlotMtpDrafts<Engine, HostMemory> slots(engine, 1, {.mtp_rows = 3});
+    const std::array<float, 3> hidden{};
+    const HostMtpEngine::Rows prefill{nullptr, hidden.data(), hidden.data()};
+    std::vector<std::uint32_t> output;
+    bool differs_from_greedy = false;
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        slots.prompt(0, true, prefill, prompt);
+        auto* lane = slots.lane_chain_drafter(0, anchor);
+        check(lane != nullptr, "MTP lane available");
+        const sp::RowRule rule({.temperature = pass == 0 ? 0.8F : 0.0F, .top_k = 3, .seed = 11}, request);
+        // Reuse the slot once without a rule, then explicitly select greedy.
+        if (pass != 1) lane->set_row_rule(rule);
+        engine.top_reads = engine.logit_reads = 0;
+        lane->draft({}, 3, output);
+        check(output.size() == 3, "MTP slot depth");
+        const bool coupled = pass == 0 && sp::MtpLogitsEngine<Engine> && !std::same_as<Engine, SplitMtpEngine>;
+        check(engine.logit_reads == (coupled ? 3U : 0U) && engine.top_reads == (coupled ? 0U : 3U),
+              "MTP slot reads only the selected output");
+        auto input = anchor;
+        for (std::size_t j = 0; j < output.size(); ++j) {
+            const auto position = prompt.size() + 1 + j;
+            const auto compact = engine.logits(input, position);
+            Logits dense;
+            dense.fill(-1000.0F);
+            for (std::size_t i = 0; i < compact.size(); ++i) dense[engine.ids[i]] = compact[i];
+            const auto greedy = sp::RowRule{}.row_token(dense, position);
+            const auto target = rule.row_token(dense, position);
+            differs_from_greedy |= target != greedy;
+            check(output[j] == (coupled ? target : greedy), "MTP slot matches target draw or argmax fallback");
+            input = output[j];
+        }
+    }
+    check(differs_from_greedy, "MTP fixture distinguishes sampling from argmax");
+}
+
+struct NextForward : HostMtpEngine {
+    float* alloc_f32(std::size_t n) { return new float[n]{}; }
+    void free_f32(float* p) { delete[] p; }
+    void copy_f32_async(float* d, const float* s, std::size_t n) { std::copy_n(s, n, d); }
+    void read_ids(const std::uint32_t* src, std::uint32_t n, std::uint32_t* dst) {
+        ++top_reads;
+        std::copy_n(src, n, dst);
+    }
+    Rows nextn_rows(const std::uint32_t* input, const float* h, std::uint32_t n, std::uint32_t pos, bool top) {
+        last = n - 1;
+        return mtp_forward(input, h, n, pos, top);
+    }
+    std::vector<float> nextn_logits() {
+        ++logit_reads;
+        std::vector<float> dense(vocab, -1000.0F);
+        for (std::size_t i = 0; i < ids.size(); ++i) dense[ids[i]] = output[last][i];
+        return dense;
+    }
+    std::uint32_t last = 0;
+};
+
+void mtp_backend_rows() {
+    sp::DraftRowsConfig cfg;
+    cfg.vocab = vocab;
+    cfg.group = 2;
+    cfg.core_groups = 1;
+    cfg.fallback_groups = 0;
+    cfg.always = {6};
+    sp::DraftRows subset(cfg);
+    const float padded[]{0, 0, 0, 0, 99, 99, 1, 2, 3, 4, 99, 99};
+    std::vector<float> values;
+    std::vector<std::uint32_t> tokens;
+    const auto copy = [](const float* src, float* dst, std::size_t n) { std::copy_n(src, n, dst); };
+    sp::read_mtp_row(padded, 2, 1, 6, &subset, values, tokens, copy);
+    check(values == std::vector<float>({1, 2, 3, 4}) && tokens == std::vector<std::uint32_t>({0, 1, 6, 7}),
+          "compact draft skips padding and restores vocabulary ids");
+    sp::read_mtp_row(padded, 2, 1, 4, nullptr, values, tokens, copy);
+    check(tokens.empty() && values == std::vector<float>({99, 99, 1, 2}), "dense draft clears compact ids");
+
+    bool rejected = false;
+    try {
+        sp::read_mtp_row(padded, 2, 2, 6, &subset, values, tokens, copy);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected, "MTP read rejects a row outside the forward");
+
+    constexpr History prompt{1, 2, 3};
+    bool different = false;
+    for (float temperature : {0.0F, 0.8F}) {
+        NextForward f;
+        strix::serve::MtpEngine<NextForward> engine(f);
+        sp::MtpChain<decltype(engine), sp::EngineChainDev> chain(engine, false, 3);
+        const sp::RowRule rule({.temperature = temperature, .top_k = 3, .seed = 11}, request);
+        chain.set_row_rule(rule);
+        const std::array<float, 3> hidden{};
+        chain.observe_prefill({nullptr, hidden.data(), hidden.data()}, 3, prompt.data(), 4);
+        chain.draft({}, 3, tokens);
+        check(tokens.size() == 3 && f.logit_reads == (temperature > 0 ? 3U : 0U) &&
+              f.top_reads == (temperature > 0 ? 0U : 3U), "next-token adapter reads only the selected output");
+        std::uint32_t input = 4;
+        for (std::size_t j = 0; j < tokens.size(); ++j) {
+            const auto compact = f.logits(input, 4 + j);
+            Logits dense;
+            dense.fill(-1000.0F);
+            for (std::size_t i = 0; i < compact.size(); ++i) dense[f.ids[i]] = compact[i];
+            input = rule.row_token(dense, 4 + j);
+            check(tokens[j] == input, "next-token adapter matches target row draw");
+            different |= input != sp::RowRule{}.row_token(dense, 4 + j);
+        }
+    }
+    check(different, "next-token sampling differs from greedy");
+}
 
 void mtp_host_logits() {
     constexpr History prompt{1, 2, 3};
@@ -750,12 +878,498 @@ void observer_score_reads() {
     check(seen == 4U, "the observer saw every observed pass");
 }
 
+struct ScopedEnv {
+    const char* name;
+    std::optional<std::string> previous;
+    ScopedEnv(const char* key, const char* value) : name(key) {
+        if (const char* cur = strix::envcfg::lookup_unrecorded(key)) previous = cur;
+        set(value);
+    }
+    ~ScopedEnv() { set(previous ? previous->c_str() : nullptr); }
+    void set(const char* value) const {
+#ifdef _WIN32
+        _putenv_s(name, value ? value : "");
+#else
+        if (value) setenv(name, value, 1);
+        else unsetenv(name);
+#endif
+    }
+};
+
+struct AsyncStreamEngine : TreeEngine {
+    static constexpr bool stream_ordered_commit = true;
+    enum class LogitRows { all, scores };
+    using TreeEngine::TreeEngine;
+
+    Rows forward_rows(const std::uint32_t* ids, std::uint32_t rows, LogitRows, std::span<float> host = {}) {
+        staged_rows = rows;
+        const auto out = TreeEngine::forward_rows(ids, rows, FakeEngine::LogitRows::all);
+        if (!host.empty()) {
+            for (std::uint32_t r = 0; r < rows; ++r)
+                std::copy(logits[r].begin(), logits[r].end(), host.begin() + static_cast<std::ptrdiff_t>(r * vocab()));
+        }
+        return out;
+    }
+    Rows forward_tree_rows(const sp::TreeRows& tree, LogitRows) {
+        staged_rows = static_cast<std::uint32_t>(tree.tokens.size());
+        return TreeEngine::forward_tree_rows(tree, FakeEngine::LogitRows::all);
+    }
+    static std::uint32_t scored_vocab() { return static_cast<std::uint32_t>(Logits{}.size()); }
+    void read_top(Rows out, std::uint32_t rows, std::uint32_t* host) {
+        drain_stream();
+        TreeEngine::read_top(out, rows, host);
+    }
+    void read_logits_rows(Rows out, std::uint32_t rows, float* host) {
+        drain_stream();
+        TreeEngine::read_logits_rows(out, rows, host);
+    }
+    void commit(std::uint32_t k) {
+        if (fail_commit_sync) throw std::runtime_error("sync commit error");
+        if (k > staged_rows) throw std::invalid_argument("commit past staged window");
+        if (k > 0U) TreeEngine::commit(k);
+        else ++discards;
+        staged_rows = 0;
+        stream_dirty = true;
+        if (fail_commit_async) {
+            fail_commit_async = false;
+            deferred_error = true;
+        }
+    }
+    void commit_path(std::span<const std::uint32_t> path) {
+        if (fail_commit_sync) throw std::runtime_error("sync commit_path error");
+        TreeEngine::commit_path(path);
+        staged_rows = 0;
+        stream_dirty = true;
+        if (fail_commit_async) {
+            fail_commit_async = false;
+            deferred_error = true;
+        }
+    }
+    void sync() {
+        ++sync_calls;
+        if (fail_sync_once) {
+            fail_sync_once = false;
+            stream_dirty = false;
+            throw std::runtime_error("sync error");
+        }
+        drain_stream();
+    }
+
+    std::uint32_t staged_rows = 0;
+    std::uint64_t sync_calls = 0, discards = 0;
+    bool stream_dirty = false;
+    bool fail_commit_sync = false;
+    bool fail_commit_async = false;
+    bool fail_sync_once = false;
+    bool deferred_error = false;
+
+private:
+    void drain_stream() {
+        stream_dirty = false;
+        if (deferred_error) {
+            deferred_error = false;
+            throw std::runtime_error("deferred async commit error");
+        }
+    }
+};
+
+void async_commit_and_error_safety() {
+    const std::array<std::uint32_t, 4> prompt{1, 2, 3, 4};
+    const std::array<std::uint32_t, 3> window{4, 5, 6};
+    sp::TreeRows tree;
+    tree.tokens = {4, 5, 6};
+    tree.parent = {-1, 0, 0};
+    tree.node = {0, 1, 2};
+    tree.depth = {0, 1, 1};
+    const std::array<std::uint32_t, 2> path{0, 2};
+    std::vector<std::uint32_t> picks;
+
+    // 1. The rollback switch restores immediate waits.
+    {
+        ScopedEnv env("STRIX_VERIFY_ASYNC_COMMIT", "0");
+        double clock = 0.0;
+        AsyncStreamEngine engine(prompt, clock, {});
+        sp::EngineVerifyTarget<AsyncStreamEngine> target(engine);
+        check(!target.async_commit() && !target.sync_pending(), "rollback disables async commit");
+        target.verify(window, picks);
+        target.commit(2U);
+        check(engine.sync_calls == 1U && !engine.stream_dirty && !target.sync_pending(),
+              "rollback commit synchronizes immediately");
+        target.verify_tree(tree, picks);
+        target.commit_path(path);
+        check(engine.sync_calls == 2U && !engine.stream_dirty && !target.sync_pending(),
+              "rollback commit_path synchronizes immediately");
+        target.verify_scored(window, picks);
+        target.discard();
+        check(engine.sync_calls == 3U && engine.discards == 1U && !engine.stream_dirty && !target.sync_pending(),
+              "rollback discard synchronizes immediately");
+    }
+
+    // 2. Default stream-ordered commit: defers e_.sync() across commit/commit_path/discard,
+    //    clears sync_pending on the next synchronizing read, explicit sync(), disable, or teardown.
+    {
+        ScopedEnv env("STRIX_VERIFY_ASYNC_COMMIT", nullptr);
+        double clock = 0.0;
+        FakeEngine unordered(prompt, clock, {});
+        check(!sp::EngineVerifyTarget(unordered).async_commit(), "undeclared engines retain immediate waits");
+        AsyncStreamEngine engine(prompt, clock, {});
+        {
+            sp::EngineVerifyTarget<AsyncStreamEngine> target(engine);
+            check(target.async_commit() && !target.sync_pending(), "async commit enabled");
+
+            target.verify(window, picks);
+            target.commit(2U);
+            check(engine.sync_calls == 0U && engine.stream_dirty && target.sync_pending(),
+                  "async commit omits immediate e_.sync()");
+
+            // Next verify read synchronizes the stream without an extra e_.sync().
+            target.verify_tree(tree, picks);
+            check(engine.sync_calls == 0U && !engine.stream_dirty && !target.sync_pending(),
+                  "next verify_tree read clears pending sync");
+            target.commit_path(path);
+            check(engine.sync_calls == 0U && engine.stream_dirty && target.sync_pending(),
+                  "async commit_path omits immediate e_.sync()");
+
+            // Next verify_scored read synchronizes the stream without an extra e_.sync().
+            target.verify_scored(window, picks);
+            check(engine.sync_calls == 0U && !engine.stream_dirty && !target.sync_pending(),
+                  "next verify_scored read clears pending sync");
+            target.discard();
+            check(engine.sync_calls == 0U && engine.discards == 1U && engine.stream_dirty && target.sync_pending(),
+                  "async discard omits immediate e_.sync()");
+
+            // Explicit target.sync() drains immediately.
+            target.sync();
+            check(engine.sync_calls == 1U && !engine.stream_dirty && !target.sync_pending(),
+                  "explicit target.sync() drains pending commit");
+
+            // Disabling async commit while sync_pending_ drains immediately.
+            target.verify(window, picks);
+            target.commit(1U);
+            check(target.sync_pending() && engine.sync_calls == 1U, "pending before disable");
+            target.set_async_commit(false);
+            check(!target.async_commit() && !target.sync_pending() && engine.sync_calls == 2U && !engine.stream_dirty,
+                  "set_async_commit(false) drains pending sync");
+
+            // Re-enable and leave a trailing async commit for destructor teardown.
+            target.set_async_commit(true);
+            target.verify(window, picks);
+            target.commit(1U);
+            check(target.sync_pending() && engine.sync_calls == 2U, "trailing async commit before teardown");
+        }
+        check(engine.sync_calls == 3U && !engine.stream_dirty, "destructor drains trailing async commit");
+    }
+
+    // 3. Error propagation & rollback safety under async commit.
+    {
+        double clock = 0.0;
+        AsyncStreamEngine engine(prompt, clock, {});
+        sp::EngineVerifyTarget<AsyncStreamEngine> target(engine, true);
+
+        // Synchronous commit failure propagates without marking sync_pending or calling sync().
+        target.verify(window, picks);
+        engine.fail_commit_sync = true;
+        bool threw = false;
+        try {
+            target.commit(2U);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        engine.fail_commit_sync = false;
+        check(threw && !target.sync_pending() && engine.sync_calls == 0U,
+              "synchronous commit failure propagates without leaving sync pending");
+        // Engine state still clean for explicit discard rollback.
+        target.commit(0U);
+        check(target.sync_pending() && engine.discards == 1U, "rollback after sync failure succeeds");
+        target.sync();
+
+        // Deferred device error from async commit surfaces on the next verify read.
+        target.verify(window, picks);
+        engine.fail_commit_async = true;
+        target.commit(2U);
+        check(target.sync_pending() && engine.sync_calls == 1U, "async error deferred until stream drain");
+        threw = false;
+        try {
+            target.verify(window, picks);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, "deferred async commit error surfaces on next verify read");
+        target.sync();
+
+        // Deferred device error surfaces on explicit target.sync() and clears sync_pending_.
+        target.verify(window, picks);
+        engine.fail_commit_async = true;
+        target.commit(1U);
+        threw = false;
+        try {
+            target.sync();
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw && !target.sync_pending(), "explicit sync surfaces deferred error and clears pending");
+    }
+
+    // Destructor must not terminate if trailing sync throws.
+    {
+        double clock = 0.0;
+        AsyncStreamEngine engine(prompt, clock, {});
+        {
+            sp::EngineVerifyTarget<AsyncStreamEngine> target(engine, true);
+            target.verify(window, picks);
+            target.commit(1U);
+            engine.fail_sync_once = true;
+        }
+        check(engine.sync_calls == 1U, "destructor attempted trailing sync without terminating");
+    }
+
+    // 4. Governed env flag STRIX_VERIFY_ASYNC_COMMIT=1 and speculative parity (0 mid-loop syncs).
+    {
+        ScopedEnv env("STRIX_VERIFY_ASYNC_COMMIT", "1");
+        std::array<std::uint32_t, 32> long_prompt{};
+        long_prompt.fill(2U);
+        const TokenSamplingPolicy policy{.temperature = 0.8F, .seed = 19};
+        const auto expected = reference(policy, long_prompt, 48U);
+
+        double clock = 0.0;
+        AsyncStreamEngine engine{std::span(long_prompt).first(long_prompt.size() - 1U), clock, {}};
+        {
+            sp::EngineVerifyTarget<AsyncStreamEngine> target(engine);
+            check(target.async_commit(), "STRIX_VERIFY_ASYNC_COMMIT=1 enables async commit");
+            FakeChain chain(long_prompt, Draft::tree, clock, {});
+            sp::BlockDrafter drafter(config(Draft::tree, clock, {}), &chain);
+            sp::BlockSpeculator spec(drafter, target, sp::RowRule(policy, request));
+            seed_costs(drafter, {});
+            drafter.commit(long_prompt);
+            spec.start(long_prompt.back());
+            std::vector<std::uint32_t> out;
+            while (out.size() < 48U) {
+                const auto before = static_cast<std::uint32_t>(out.size());
+                (void)spec.step(out, {48U - before, 16U, long_prompt.size() + before - 1U});
+            }
+            check(out == expected, "async commit preserves exact speculative token sequence");
+            check(engine.sync_calls == 0U, "async commit performs zero mid-loop e_.sync() calls");
+            check(drafter.stats().tree_windows > 0U, "async commit exercised tree windows");
+        }
+        check(engine.sync_calls == 1U, "teardown drains only the single trailing async commit");
+
+        bool recorded = false;
+        for (const auto& entry : strix::envcfg::registered())
+            if (entry.name == "STRIX_VERIFY_ASYNC_COMMIT" && entry.value == "1" && entry.set) recorded = true;
+        check(recorded, "STRIX_VERIFY_ASYNC_COMMIT is governed and recorded in envcfg");
+    }
+}
+
+// Engine supporting device sampling with per-row logical positions (span<const uint64_t>) and linear first.
+struct PositionsDeviceTreeEngine : TreeEngine {
+    enum class LogitRows { all, scores };
+    using TreeEngine::TreeEngine;
+
+    Rows forward_rows(const std::uint32_t* ids, std::uint32_t rows, LogitRows mode) {
+        asked.push_back(mode);
+        return TreeEngine::forward_rows(ids, rows, FakeEngine::LogitRows::all);
+    }
+    Rows forward_tree_rows(const sp::TreeRows& tree, LogitRows mode) {
+        asked.push_back(mode);
+        return TreeEngine::forward_tree_rows(tree, FakeEngine::LogitRows::all);
+    }
+    bool sample_logits_rows(Rows, strix::TokenSampler& sampler, std::uint64_t first,
+                            std::span<std::uint32_t> ids) {
+        if (!allow_device_sample) return false;
+        ++device_linear_samples;
+        for (std::size_t r = 0; r < ids.size(); ++r) ids[r] = sampler.decide(logits[r], first + r, nullptr).token;
+        return true;
+    }
+    bool sample_logits_rows(Rows, strix::TokenSampler& sampler, std::span<const std::uint64_t> positions,
+                            std::span<std::uint32_t> ids) {
+        if (!allow_device_sample) return false;
+        check(positions.size() == ids.size(), "device sample positions extent matches ids");
+        ++device_tree_samples;
+        last_positions.assign(positions.begin(), positions.end());
+        for (std::size_t r = 0; r < ids.size(); ++r) ids[r] = sampler.decide(logits[r], positions[r], nullptr).token;
+        return true;
+    }
+
+    bool allow_device_sample = true;
+    std::uint64_t device_linear_samples = 0, device_tree_samples = 0;
+    std::vector<std::uint64_t> last_positions;
+    std::vector<LogitRows> asked;
+};
+
+// Engine supporting device sampling with the 5-argument (first, depth) overload.
+struct DepthsDeviceTreeEngine : TreeEngine {
+    using TreeEngine::TreeEngine;
+    bool sample_logits_rows(Rows, strix::TokenSampler& sampler, std::uint64_t first,
+                            std::span<const std::uint32_t> depth, std::span<std::uint32_t> ids) {
+        check(depth.size() == ids.size(), "device sample depth extent matches ids");
+        ++device_depth_samples;
+        last_depths.assign(depth.begin(), depth.end());
+        for (std::size_t r = 0; r < ids.size(); ++r)
+            ids[r] = sampler.decide(logits[r], first + depth[r], nullptr).token;
+        return true;
+    }
+    std::uint64_t device_depth_samples = 0;
+    std::vector<std::uint32_t> last_depths;
+};
+
+// Engine supporting ONLY the legacy 4-argument linear device sampling overload.
+struct LinearOnlyDeviceTreeEngine : TreeEngine {
+    using TreeEngine::TreeEngine;
+    bool sample_logits_rows(Rows, strix::TokenSampler& sampler, std::uint64_t first,
+                            std::span<std::uint32_t> ids) {
+        ++device_linear_samples;
+        for (std::size_t r = 0; r < ids.size(); ++r) ids[r] = sampler.decide(logits[r], first + r, nullptr).token;
+        return true;
+    }
+    std::uint64_t device_linear_samples = 0;
+};
+
+void tree_device_sampling() {
+    std::array<std::uint32_t, 32> prompt{};
+    prompt.fill(2U);
+
+    // 1. Positions overload: full tree speculative decode matches serial reference with 0 host logit reads.
+    std::uint64_t total_trees = 0, total_siblings = 0, total_tree_dev = 0, total_lin_dev = 0;
+    for (std::uint64_t seed = 0; seed < 24; ++seed) {
+        const TokenSamplingPolicy policy{.temperature = 0.85F, .top_p = 0.9F, .seed = seed};
+        const auto expected = reference(policy, prompt, 64U);
+        double clock = 0.0;
+        PositionsDeviceTreeEngine engine{std::span(prompt).first(prompt.size() - 1U), clock, {}};
+        sp::EngineVerifyTarget<PositionsDeviceTreeEngine> target(engine);
+        strix::TokenSampler device_sampler(policy, sampler_options());
+        target.bind_device_sampler(&device_sampler);
+        FakeChain chain(prompt, Draft::tree, clock, {});
+        sp::BlockDrafter drafter(config(Draft::tree, clock, {}), &chain);
+        sp::BlockSpeculator spec(drafter, target, sp::RowRule(policy, request));
+        seed_costs(drafter, {});
+        drafter.commit(prompt);
+        spec.start(prompt.back());
+        std::vector<std::uint32_t> out;
+        while (out.size() < 64U) {
+            const auto before = static_cast<std::uint32_t>(out.size());
+            (void)spec.step(out, {64U - before, 16U, prompt.size() + before - 1U});
+        }
+        check(out == expected, "tree device sampling matches serial coupled reference");
+        check(engine.logit_reads == 0U && engine.top_reads == 0U,
+              "tree device sampling avoids host logit D2H fallback");
+        total_trees += drafter.stats().tree_windows;
+        total_siblings += drafter.stats().sibling_taken;
+        total_tree_dev += engine.device_tree_samples;
+        total_lin_dev += engine.device_linear_samples;
+    }
+    check(total_trees > 0U && total_siblings > 0U && total_tree_dev == total_trees && total_lin_dev > 0U,
+          "tree device sampling ran on every tree window and took siblings");
+
+    // 2. Positions overload with explicit non-sequential tree + observer preserving LogitRows::scores,
+    //    plus runtime decline fallback to host logits.
+    {
+        const TokenSamplingPolicy policy{.temperature = 0.7F, .seed = 99};
+        sp::TreeRows tree;
+        tree.tokens = {2, 3, 5, 4};
+        tree.parent = {-1, 0, 0, 2};
+        tree.node = {0, -1, 1, 2};
+        tree.depth = {0, 1, 1, 2};  // sibling at row 1 shares depth 1 with main row 2
+        double clock = 0.0;
+        PositionsDeviceTreeEngine engine(prompt, clock, {});
+        sp::EngineVerifyTarget<PositionsDeviceTreeEngine> target(engine);
+        target.set_row_rule(sp::RowRule(policy, request));
+        strix::TokenSampler device_sampler(policy, sampler_options());
+        target.bind_device_sampler(&device_sampler);
+        unsigned observed = 0;
+        target.set_observer([&](const PositionsDeviceTreeEngine::Rows&, std::uint32_t r) {
+            check(r == 4U, "observer sees tree row count");
+            ++observed;
+        }, true);
+
+        std::vector<std::uint32_t> dev_picks, host_picks;
+        target.verify_tree(tree, dev_picks);
+        const std::uint64_t first = engine.committed() + 1U;
+        check(engine.device_tree_samples == 1U && engine.logit_reads == 0U && observed == 1U,
+              "tree device sampling with score-reading observer avoids host read while keeping LogitRows::scores");
+        check(engine.asked.back() == PositionsDeviceTreeEngine::LogitRows::scores,
+              "sampled tree pass still asks engine for LogitRows::scores");
+        check(engine.last_positions == std::vector<std::uint64_t>{first, first + 1U, first + 1U, first + 2U},
+              "per-row logical positions equal first + depth[r]");
+
+        // Runtime decline falls back cleanly to host logits with identical picks.
+        engine.allow_device_sample = false;
+        target.verify_tree(tree, host_picks);
+        check(engine.logit_reads == 1U && dev_picks == host_picks,
+              "declined device sampling falls back to host logits with identical picks");
+    }
+
+    // 3. 5-argument (first, depth) overload handles both tree and linear windows without host logit reads.
+    {
+        const TokenSamplingPolicy policy{.temperature = 0.7F, .seed = 123};
+        const std::array<std::uint32_t, 3> linear{2, 3, 4};
+        sp::TreeRows tree;
+        tree.tokens = {2, 3, 5, 4};
+        tree.parent = {-1, 0, 0, 2};
+        tree.node = {0, -1, 1, 2};
+        tree.depth = {0, 1, 1, 2};
+        double clock = 0.0;
+        DepthsDeviceTreeEngine engine(prompt, clock, {});
+        sp::EngineVerifyTarget<DepthsDeviceTreeEngine> target(engine);
+        target.set_row_rule(sp::RowRule(policy, request));
+        strix::TokenSampler device_sampler(policy, sampler_options());
+        target.bind_device_sampler(&device_sampler);
+
+        std::vector<std::uint32_t> tree_picks, linear_picks, ref_picks;
+        target.verify_tree(tree, tree_picks);
+        check(engine.device_depth_samples == 1U && engine.logit_reads == 0U && engine.last_depths == tree.depth,
+              "5-arg depth overload handles sampled tree windows");
+        target.verify(linear, linear_picks);
+        check(engine.device_depth_samples == 2U && engine.logit_reads == 0U &&
+                  engine.last_depths == std::vector<std::uint32_t>{0, 1, 2},
+              "5-arg depth overload also handles linear windows when 4-arg linear is absent");
+
+        target.bind_device_sampler(nullptr);
+        target.verify_tree(tree, ref_picks);
+        check(engine.logit_reads == 1U && tree_picks == ref_picks,
+              "5-arg depth overload matches host tree sampling");
+    }
+
+    // 4. Linear-only device sampler falls back to host for non-sequential trees,
+    //    and safely uses linear device sampling for sequential trees.
+    {
+        const TokenSamplingPolicy policy{.temperature = 0.7F, .seed = 456};
+        sp::TreeRows branching;
+        branching.tokens = {2, 3, 5};
+        branching.parent = {-1, 0, 0};
+        branching.node = {0, -1, 1};
+        branching.depth = {0, 1, 1};
+
+        sp::TreeRows sequential;
+        sequential.tokens = {2, 3, 5};
+        sequential.parent = {-1, 0, 1};
+        sequential.node = {0, 1, 2};
+        sequential.depth = {0, 1, 2};
+
+        double clock = 0.0;
+        LinearOnlyDeviceTreeEngine engine(prompt, clock, {});
+        sp::EngineVerifyTarget<LinearOnlyDeviceTreeEngine> target(engine);
+        target.set_row_rule(sp::RowRule(policy, request));
+        strix::TokenSampler device_sampler(policy, sampler_options());
+        target.bind_device_sampler(&device_sampler);
+
+        std::vector<std::uint32_t> picks;
+        target.verify_tree(branching, picks);
+        check(engine.device_linear_samples == 0U && engine.logit_reads == 1U,
+              "linear-only engine falls back to host logits for branching tree");
+        target.verify_tree(sequential, picks);
+        check(engine.device_linear_samples == 1U && engine.logit_reads == 1U,
+              "linear-only engine uses device sampling for sequential tree");
+    }
+}
+
 }  // namespace
 
 int main() {
     lazy_sampled_rows();
     score_read_requirement();
     observer_score_reads();
+    async_commit_and_error_safety();
+    tree_device_sampling();
     identity_and_accounting();
     distribution();
     compact_rejection_distribution();
@@ -765,5 +1379,9 @@ int main() {
     block_continuation<FakeEngine>(sampled);
     block_continuation<DecodeRowEngine>(sampled);
     block_continuation<DecodeRowEngine>(TokenSamplingPolicy{});
+    mtp_backend_rows();
     mtp_host_logits();
+    mtp_slot_sampling<HostMtpEngine>();
+    mtp_slot_sampling<IdOnlyMtpEngine>();
+    mtp_slot_sampling<SplitMtpEngine>();
 }

@@ -23,6 +23,14 @@ inline constexpr std::uint32_t step_replay_valid = 1;
     return width != 0 && width <= step_replay_max_rows && (width & (width - 1U)) == 0;
 }
 
+// Small MoE verify windows avoid dispatching experts for padding rows.
+// Decode and dense verify retain their power-of-two schedules.
+inline constexpr std::uint32_t exact_verify_max_rows = 8;
+
+[[nodiscard]] constexpr bool is_verify_replay_width(std::uint32_t rows) noexcept {
+    return (rows > 0 && rows <= exact_verify_max_rows) || is_step_replay_width(rows);
+}
+
 // Width of the replay graph that runs a verify window of `rows` rows: the smallest replay width
 // >= rows (rows in [1, step_replay_max_rows]). Rows past `rows` are padding: they repeat the last
 // id, are never kept, and do not change the kept rows (causal rows). 0 when rows is out of range.

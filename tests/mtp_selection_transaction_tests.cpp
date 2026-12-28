@@ -631,6 +631,9 @@ void argmax_first() {
         for (unsigned walk = 0; walk < 16; ++walk) {
             auto fast = f.selection(copy_spec(spec)), full = f.selection(copy_spec(spec));
             fast->set_argmax_first(true);
+            const bool expect_known_argmax = !spec.logprobs && !spec.transform.active();
+            check(fast->supports_known_argmax() == expect_known_argmax, "fast supports_known_argmax matches policy");
+            check(!full->supports_known_argmax(), "argmax-first off declines supports_known_argmax");
             for (unsigned depth = 0; depth < 16 && !fast->state().terminal; ++depth) {
                 const auto& state = fast->state();
                 check(same_state(state, full->state(), spec, *f.trie), "fast and full frontiers agree");
@@ -681,6 +684,7 @@ void argmax_first() {
             auto serial = f.selection(serial_spec), windowed = f.selection(window_spec);
             serial->set_argmax_first(true); windowed->set_argmax_first(true);
             auto t = windowed->window_transaction();
+            check(t->supports_known_argmax() == expect_known_argmax, "window transaction supports_known_argmax matches policy");
             std::size_t staged = 0;
             for (unsigned row_index = 0; row_index < 6 && !serial->state().terminal; ++row_index) {
                 const auto row = random_row();

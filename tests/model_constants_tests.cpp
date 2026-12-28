@@ -101,6 +101,21 @@ void emission() {
         refused = has(e.what(), "x.toml: name is missing");
     }
     check(refused, "a description without name is refused");
+    const auto with_dc = strix::model::emit_constants(
+        strix::model_description::parse("schema = \"strix-model/v1\"\nname = \"e\"\ndefault_context = 65536\n"),
+        "models/e.toml");
+    check(has(with_dc, "inline constexpr std::int64_t default_context = 65536;"), "valid default_context emitted");
+    for (const auto* bad : {"default_context = 0\n", "default_context = -1\n", "default_context = \"65536\"\n"}) {
+        bool bad_refused = false;
+        try {
+            (void)strix::model::emit_constants(
+                strix::model_description::parse(std::string("schema = \"strix-model/v1\"\nname = \"e\"\n") + bad),
+                "models/e.toml");
+        } catch (const std::invalid_argument& e) {
+            bad_refused = has(e.what(), "default_context must be a positive integer");
+        }
+        check(bad_refused, std::string("emit_constants refuses invalid ") + bad);
+    }
 }
 
 // The binding helpers are constant expressions; an out-of-range value does not compile.

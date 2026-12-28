@@ -419,6 +419,54 @@ void mesh_collectives() {
         }
     }
     require(throws([] { (void)strix::dist::mesh_exchange({nullptr, nullptr})(1U, {}, {}); }), "missing link refused by name");
+
+    // 1D ring collectives over world 1..6: only ring-neighbor edges ((r +/- 1) mod n) exist.
+    for (std::uint32_t n = 1; n <= 6; ++n) {
+        Hub hub;
+        hub.trace.resize(n);
+        std::vector<std::size_t> bytes_moved(n, 0);
+        std::vector<std::vector<float>> parts(n, std::vector<float>(64));
+        for (auto& p : parts) for (auto& v : p) v = float(int(rng() % 2000) - 1000) * 0.25f;
+        std::vector<std::vector<float>> ordered_out = parts;
+        std::vector<std::vector<float>> chunked_out = parts;
+        std::vector<std::vector<std::uint64_t>> gathered(n, std::vector<std::uint64_t>(n));
+        std::vector<std::thread> threads;
+        for (std::uint32_t r = 0; r < n; ++r)
+            threads.emplace_back([&, r] {
+                const auto base = hub.endpoint(r);
+                const strix::dist::PeerExchange ring_only = [&, r, base](std::uint32_t peer, std::span<const std::byte> out, std::span<std::byte> in) {
+                    if (n >= 3U) {
+                        const std::uint32_t left = (r + n - 1U) % n, right = (r + 1U) % n;
+                        require(peer == left || peer == right, "1D ring collective used non-neighbor edge");
+                    }
+                    base(peer, out, in);
+                };
+                const strix::dist::PeerExchange counted = [&, r, ring_only](std::uint32_t peer, std::span<const std::byte> out, std::span<std::byte> in) {
+                    bytes_moved[r] += out.size();
+                    ring_only(peer, out, in);
+                };
+                const std::uint64_t mine = 2000U + r;
+                strix::dist::all_gather_ring(r, n, std::as_bytes(std::span(&mine, 1)), std::as_writable_bytes(std::span(gathered[r])), ring_only);
+                strix::dist::all_reduce_ordered_ring(r, n, ordered_out[r], ring_only);
+                strix::dist::all_reduce_ring_chunked(r, n, chunked_out[r], counted);
+            });
+        for (auto& t : threads) t.join();
+        for (std::uint32_t r = 0; r < n; ++r) {
+            for (std::uint32_t k = 0; k < n; ++k) require(gathered[r][k] == 2000U + k, "all_gather_ring rank order");
+            for (std::size_t i = 0; i < 64U; ++i) {
+                float serial = parts[0][i];
+                for (std::uint32_t k = 1; k < n; ++k) serial += parts[k][i];
+                require(std::memcmp(&serial, &ordered_out[r][i], 4) == 0, "all_reduce_ordered_ring = serial left fold, bit for bit");
+                // Values are exact binary fractions (multiples of 0.25) so chunked ring sum equals exact serial sum.
+                require(chunked_out[r][i] == serial, "all_reduce_ring_chunked sum differs");
+                require(std::memcmp(&chunked_out[0][i], &chunked_out[r][i], 4) == 0, "all_reduce_ring_chunked differs across ranks");
+            }
+            if (n >= 2U) {
+                const std::size_t chunk_bytes = ((64U + n - 1U) / n) * sizeof(float);
+                require(bytes_moved[r] == 2U * (n - 1U) * chunk_bytes, "chunked ring moved more than 2*(N-1)/N * B bytes");
+            }
+        }
+    }
 }
 
 // ---- 6. facts over N; the pair form sends the frozen wire bytes ----

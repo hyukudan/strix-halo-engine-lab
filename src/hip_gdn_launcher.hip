@@ -199,6 +199,11 @@ __global__ void validate_gdn_graph_values(const float* values, std::uint64_t cou
     }
 }
 
+bool verify_graph_invariants() {
+    static const bool on = strix::envcfg::flag("STRIX_VERIFY_GRAPH_INVARIANTS", false);
+    return on;
+}
+
 void hash_u64(
     std::uint64_t& hash,
     std::uint64_t value) noexcept {
@@ -3347,7 +3352,7 @@ void emit_gdn_sequence(const PreparedGdnLaunch& prepared, const HipGdnLauncherCo
     const auto kernel = prepared.kernel;
     const auto projection_mode = prepared.projection_mode;
     const auto* hidden_input = reinterpret_cast<const std::uint16_t*>(input.address);
-    if (prepared.graph_capture) {
+    if (prepared.graph_capture && verify_graph_invariants()) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_gdn_graph_position, dim3(1), dim3(1), 0, target.stream,
             target.graph_position, target.context_tokens, target.graph_status);
         check_hip(hipGetLastError(), "HIP GDN device position validation");
@@ -3423,7 +3428,7 @@ void emit_gdn_sequence(const PreparedGdnLaunch& prepared, const HipGdnLauncherCo
         value_heads,
         workspace.gate, projection_mode, target.stream, target.ledger);
 
-    if (target.graph_status != nullptr) {
+    if (target.graph_status != nullptr && verify_graph_invariants()) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_gdn_graph_values, dim3(32), dim3(kProjectionThreads), 0,
             target.stream, workspace.qkv,
             static_cast<std::uint64_t>(conv_width) + value_width + value_heads * 2ULL, target.graph_status);
@@ -3523,7 +3528,7 @@ void emit_gdn_sequence(const PreparedGdnLaunch& prepared, const HipGdnLauncherCo
             "HIP GDN q/k normalization launch");
     }
 
-    if (target.graph_status != nullptr) {
+    if (target.graph_status != nullptr && verify_graph_invariants()) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_gdn_graph_values, dim3(32), dim3(kProjectionThreads), 0,
             target.stream, workspace.qkv,
             static_cast<std::uint64_t>(conv_width) + value_width + value_heads * 2ULL, target.graph_status);
@@ -3574,7 +3579,7 @@ void emit_gdn_sequence(const PreparedGdnLaunch& prepared, const HipGdnLauncherCo
         else
             emit_gdn_recurrent_layout(prepared, config.recurrent_layout, target);
     }
-    if (target.graph_status != nullptr) {
+    if (target.graph_status != nullptr && verify_graph_invariants()) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_gdn_graph_values, dim3(32), dim3(kProjectionThreads), 0,
             target.stream, workspace.core, value_width, target.graph_status);
         check_hip(hipGetLastError(), "HIP GDN finite recurrent output validation");
@@ -3625,7 +3630,7 @@ void emit_gdn_sequence(const PreparedGdnLaunch& prepared, const HipGdnLauncherCo
             *tensors.out.runtime, value_width, hidden, reinterpret_cast<std::uint16_t*>(output.address),
             config.virtual_q8_output_projection, config.wave8_q8_output_projection, target.stream, target.ledger);
     }
-    if (target.graph_status != nullptr) {
+    if (target.graph_status != nullptr && verify_graph_invariants()) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_gdn_graph_input, dim3(32), dim3(kProjectionThreads), 0,
             target.stream, reinterpret_cast<const std::uint16_t*>(output.address), hidden,
             target.graph_status, 8U);
@@ -3733,7 +3738,7 @@ void launch_gdn_known_window_core(const GdnKnownWindowRow& row,
         hipGetLastError(),
         "HIP GDN q/k normalization launch");
 
-    if (hip_graph_status() != nullptr) {
+    if (hip_graph_status() != nullptr && verify_graph_invariants()) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_gdn_graph_values, dim3(32), dim3(kProjectionThreads), 0,
             hip_execution_stream(), workspace.qkv,
             static_cast<std::uint64_t>(conv_width) + value_width + value_heads * 2ULL, hip_graph_status());
@@ -3763,7 +3768,7 @@ void launch_gdn_known_window_core(const GdnKnownWindowRow& row,
     check_hip(
         hipGetLastError(),
         "HIP GDN recurrent update launch");
-    if (hip_graph_status() != nullptr) {
+    if (hip_graph_status() != nullptr && verify_graph_invariants()) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_gdn_graph_values, dim3(32), dim3(kProjectionThreads), 0,
             hip_execution_stream(), workspace.core, value_width, hip_graph_status());
         check_hip(hipGetLastError(), "HIP GDN finite recurrent output validation");
@@ -8340,7 +8345,7 @@ void hip_gdn_decode_step_slots(const HipGdnDimsStep& v, const HipGdnSlotGroups& 
     if (v.conv_out || v.conv_tape || v.checkpoints)
         throw std::invalid_argument("hip_gdn_decode_step_slots: staged convolution and checkpoint views require one lane");
     if (groups.count == 0U || groups.count > kHipGdnSlotGroups)
-        throw std::invalid_argument("hip_gdn_decode_step_slots: 1..16 groups");
+        throw std::invalid_argument("hip_gdn_decode_step_slots: 1..64 groups");
     std::uint32_t next = 0;
     for (std::uint32_t g = 0; g < groups.count; ++g) {
         const HipGdnSlotGroup& x = groups.group[g];

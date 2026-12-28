@@ -7,7 +7,7 @@
 // table + embedding norm, its head and its committed tap plane. The composition reuses shared device pieces only: the
 // backend's BF16 dense rows, the RMS rows, split-half RoPE, the prepared BF16 attention (bidirectional block + preceding
 // window bounded by the block or query position through attn_core::mask::block_row_range; with the config's is_causal
-// each block row stops at its own position, attn_core::mask::block_causal_row_range, HIP only), SwiGLU, and the KV row
+// each block row stops at its own position, attn_core::mask::block_causal_row_range), SwiGLU, and the KV row
 // store. Its own pointwise functors cover grouped convolution, canonical top-k, selector edge scores and path, so
 // one body serves CUDA and HIP.
 //
@@ -94,6 +94,10 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#include "strix/spec/dflash/block_proposal.hpp"
+#endif
 
 namespace strix::spec::dflash {
 
@@ -482,13 +486,14 @@ inline void attend(unsigned heads, unsigned kv_heads, unsigned window, bool row_
         : (row_window ? dispatch.template operator()<true, false>() : dispatch.template operator()<false, false>());
     check(status, "attend DFlash block");
 #else
-    // The CUDA block flash has no causal form: Resident refuses such a config before any pass.
-    if (causal) throw std::invalid_argument("DFlash device drafter: causal block rows are bound on HIP only");
+    // Causal block rows on CUDA use the per-query row-window form (ResidentPlan always enables row_window for causal_block).
+    if (causal && !row_window)
+        throw std::invalid_argument("DFlash device drafter: causal block rows on CUDA require row_window");
     (void)zeros;
     (void)window_workspace;
     (void)staged_block;  // HIP only: the drafter refuses the switch on this backend
     const cuda_core::AttentionDims dims{heads, kv_heads, kHeadDim, 1.0F / std::sqrt(static_cast<float>(kHeadDim)), ring.slots};
-    const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, true, row_window};
+    const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, !causal, row_window};
     auto* keys = reinterpret_cast<__nv_bfloat16*>(ring.keys.data());
     auto* values = reinterpret_cast<__nv_bfloat16*>(ring.values.data());
     if (split_workspace.empty()) {
@@ -574,11 +579,12 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
         check(hipErrorInvalidValue, "attend DFlash block lanes");
     }
 #else
-    if (causal) throw std::invalid_argument("DFlash device drafter: causal block rows are bound on HIP only");
+    if (causal && !row_window)
+        throw std::invalid_argument("DFlash device drafter: causal block rows on CUDA require row_window");
     (void)zeros;
     (void)window_workspace;
     const cuda_core::AttentionDims dims{heads, kv_heads, kHeadDim, 1.0F / std::sqrt(static_cast<float>(kHeadDim)), 0U};
-    const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, true, row_window};
+    const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, !causal, row_window};
     check(cuda_core::attention_prefill_prepared_bf16_blocks(dims, policy, {.q = q, .out = output}, rows, lanes, stream, positions, caches),
           "attend DFlash block lanes");
     check(attn_core::enqueue_validate_prepared_finite(
@@ -903,7 +909,7 @@ struct BlockSplitQualification {
 // Optional tap contract: TargetTapContract tap_contract() declares where the committed taps are taken
 // (strix/spec/target_tap.hpp, e.g. TargetTapPoint::post_mix_stream0 at the model's tap layers); the drafter refuses a
 // contract that does not serve its config's tap layers and row width.
-// Optional shortlist head (HIP, STRIX_DFLASH_SHORTLIST_HEAD): shortlist::Geometry shortlist_geometry() (the static
+// Optional shortlist head (STRIX_DFLASH_SHORTLIST_HEAD): shortlist::Geometry shortlist_geometry() (the static
 // rows and the model's control ranges over vocab_out()), shortlist::PressureConfig shortlist_pressure() and one of
 //   plane form     bool shortlist_plane_bind(); void shortlist_plane_update(std::span<const shortlist::TailUpdate>);
 //                  void head_shortlist(const float* rows, unsigned count, float* logits): the adapter scores the
@@ -931,8 +937,8 @@ public:
     // STRIX_SERVE_PRESET binds the shared drafter levers the same way for the command line and the server.
     Resident(Target target, const std::filesystem::path& dir, profile::Name tier = profile::Name::standard,
              BlockSplitQualification split = {}, unsigned lane_slots = 1U, unsigned cohort_rows = 0U,
-             unsigned wide_lanes = 0U, const profile::Lookup& env = {})
-        : Resident(std::move(target), open_asset(dir), tier, split, lane_slots, cohort_rows, wide_lanes, env) {}
+             unsigned wide_lanes = 0U, const profile::Lookup& env = {}, float path_gamma = 1.F)
+        : Resident(std::move(target), open_asset(dir), tier, split, lane_slots, cohort_rows, wide_lanes, env, path_gamma) {}
 
 private:
     using Rings = std::vector<std::unique_ptr<device_ops::KvRing>>;
@@ -951,12 +957,13 @@ private:
     };
 
     Resident(Target target, Asset asset, profile::Name tier, BlockSplitQualification split, unsigned lane_slots,
-             unsigned cohort_rows, unsigned wide_lanes, const profile::Lookup& env)
+             unsigned cohort_rows, unsigned wide_lanes, const profile::Lookup& env, float path_gamma)
         : target_(std::move(target)), stream_(target_.stream()), vocab_out_(target_.vocab_out()),
           // Retain the measured anchored path by default. The query-relative path uses the host mask.
           plan_(asset.config, vocab_out_, target_.max_rows(), device_ops::kMaxTopK,
                 envcfg::flag("STRIX_DFLASH_ROW_WINDOW", false, EnvFlagMatch::exact),
                 profile::drafter::context_rows(tier, env)),
+          path_gamma_(path_gamma),
           w6_options_(device_ops::w6_options(target_, tier)),
           weights_(std::move(asset), stream_, w6_options_.layers, draft_tensor_format(target_, tier),
                    draft_tensor_schedule(target_, tier), context_bf16_requested(tier), draft_w8a8_band(target_, tier),
@@ -999,17 +1006,13 @@ private:
         device_ops::gpu::clear(zero_.data(), zero_.span().size_bytes(), stream_);
         device_ops::gpu::synchronize(stream_);
         reserve_solo_reply();
-#if !defined(__HIPCC__)
-        // Refused at construction, before a draft: the causal block form of the attention kernels is HIP only.
-        if (c_.causal_block) throw std::invalid_argument("DFlash resident: causal block rows are bound on HIP only");
-#endif
         tap_contract_ = bind_tap_contract();
         bind_width_planner();
         // The block drafter levers resolve through the shared profile resolver (strix/profile/drafter.hpp) over the
         // entry point's lookup; an explicit 1 the tier, backend or sibling lever does not admit is refused there.
         split_half_ = resolve_split_half(tier, env);
         ragged_head_ = profile::drafter::ragged_head(tier, env);
-        if (profile::drafter::shortlist_head(tier, kHipDrafter, shortlist_lookup(tier, env))) bind_shortlist_head();
+        if (profile::drafter::shortlist_head(tier, kGpuDrafter, shortlist_lookup(tier, env))) bind_shortlist_head();
         if constexpr (requires(const Target& bound) { { bound.shortlist_chain_feed() } -> std::convertible_to<bool>; })
             chain_feed_ = target_.shortlist_chain_feed();
 #if defined(__HIPCC__)
@@ -1034,7 +1037,7 @@ private:
     }
 
 public:
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
     // Same eight-chain dot and top-k, with proposal rows sharing each weight.
     // Bind before capture. The existing full head plane covers every indexed pass.
     void bind_ordered_draft_head() {
@@ -1044,6 +1047,8 @@ public:
         ordered_head_ = true;
     }
 
+#endif
+#if defined(__HIPCC__)
     // A binding belongs to a single, synchronous greedy lane. The image
     // and tap plane have to outlive every recorded draft program.
     void bind_parallel_drafter(ParallelDrafter& executor) {
@@ -1077,7 +1082,13 @@ public:
                      static_cast<unsigned long long>(passes_ - pinned_replies_));
         auto captures = graphs_.instantiations();
         auto launches = graphs_.submissions().launches;
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
+        if (exact_) {
+            for (const auto& cache : exact_->graphs) if (cache) {
+                captures += cache->instantiations();
+                launches += cache->submissions().launches;
+            }
+        }
         if (fused_top_k_graphs_) {
             captures += fused_top_k_graphs_->instantiations();
             launches += fused_top_k_graphs_->submissions().launches;
@@ -1139,14 +1150,14 @@ public:
     // (shortlist::FallbackReason::unfed), so a serve layer that never calls these hooks never drafts from a table
     // that does not follow its stream.
     [[nodiscard]] bool shortlist_head_bound() const noexcept {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         return shortlist_.has_value();
 #else
         return false;
 #endif
     }
     void observe_prompt_tokens([[maybe_unused]] unsigned slot, [[maybe_unused]] std::span<const std::uint32_t> ids) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if (!shortlist_) return;
         shortlist_->head.observe_prompt(slot, ids);
         shortlist_->fed.at(slot) = 1U;
@@ -1159,14 +1170,14 @@ public:
     // ids: what the target committed for the slot since its last draft pass, in stream order.
     void observe_committed_tokens([[maybe_unused]] unsigned slot,
                                   [[maybe_unused]] std::span<const std::uint32_t> ids) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if (!shortlist_) return;
         shortlist_->head.commit(slot, ids);
         shortlist_->fed.at(slot) = 1U;
 #endif
     }
     [[nodiscard]] shortlist::Stats shortlist_stats() const {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if (shortlist_) return shortlist_->head.stats();
 #endif
         return {};
@@ -2137,7 +2148,7 @@ private:
                 device_input, picks_.data(), storage.tokens.data(), storage.probabilities.data(), storage.batch,
                 failure_.data()}, stream_, "sample DFlash selector path");
         } else {
-            enqueue_greedy_path(count);
+            enqueue_selector_path(count);
         }
         return {picks_.data(), failure_.data(), storage.batch};
     }
@@ -2175,6 +2186,27 @@ public:
         }
     }
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+    // The pinned rows remain valid until the next solo pass. Stage the request
+    // separately so a graph replay never reuses a captured seed or position.
+    std::span<const ExactSelectorRow> draft_exact(unsigned count, double temperature,
+                                                 std::uint64_t key, std::uint64_t first) {
+        if (parallel_) throw std::logic_error("exact selector requires a solo drafter");
+        if (!exact_) exact_.emplace(max_drafts());
+        auto& state = *exact_;
+        state.host.span()[0] = {temperature, key, first};
+        struct Reset {
+            bool& active;
+            ~Reset() { active = false; }
+        } reset{exact_active_};
+        exact_active_ = true;
+        std::vector<unsigned> picks;
+        draft({}, count, picks);
+        if (picks.size() > count) throw std::logic_error("oversized solo draft");
+        return state.rows.span().first(picks.size());
+    }
+#endif
+
     void draft(std::span<const std::uint32_t> prefix, std::uint32_t count, std::vector<std::uint32_t>& out) override {
         if (failed_) throw std::logic_error("invalid resident DFlash session");
         try {
@@ -2196,8 +2228,8 @@ public:
         controller_.accept(emitted);
     }
     [[nodiscard]] bool defer_draft() noexcept override { return controller_.defer_draft(); }
-    void price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) override {
-        controller_.price_verify(arbiter, context, draft_ms);
+    void price_verify(const Arbiter& arbiter, std::uint64_t context, strix::spec::ChainPrice price) override {
+        controller_.price_verify(arbiter, context, price);
     }
 
 private:
@@ -2756,6 +2788,8 @@ private:
     };
     struct LaneGraphKey : serve::StagedDraftReplayKey {
         std::array<unsigned, exec::kCohortTableMaxRows> slots{};
+        // The captured MAP suffix must end at each lane's last live row.
+        std::array<unsigned, exec::kCohortTableMaxRows> counts{};
         bool operator==(const LaneGraphKey&) const = default;
     };
 
@@ -2994,11 +3028,14 @@ private:
         // A shortlist pass (submit_draft decided it) scores and ranks in one launch: no logit plane, no top-k pass.
         bool ranked = false;
         DraftSlice slice{0U, vocab_out_};
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if (shortlist_pass_) {
             // Plane form: the adapter's own head over the candidates, ranked below like a full pass.
             ranked = score_shortlist_rows(rows, k);
-        } else if (parallel_) {
+        } else
+#endif
+#if defined(__HIPCC__)
+        if (parallel_) {
             slice = draft_slice(vocab_out_, parallel_->rank());
             if constexpr (requires { target_.head_slice(rows, k, slice.first, slice.count, logits_.data()); })
                 target_.head_slice(rows, k, slice.first, slice.count, logits_.data());
@@ -3123,7 +3160,7 @@ private:
             for (unsigned lane = 0U; lane < blocks; ++lane) {
                 const auto first = lane * depth;
                 score_token_transitions(first, depth, lanes[lane].anchor, device_lanes ? device_lanes + lane : nullptr);
-                enqueue_greedy_path(depth, first);
+                enqueue_selector_path(std::min(depth, lanes[lane].count), first);
             }
         }
     }
@@ -3179,6 +3216,7 @@ private:
             LaneGraphKey key{{static_cast<unsigned>(lanes.size()), depth, context_identity(target_.graph_identity())}};
             for (std::size_t lane = 0U; lane < lanes.size(); ++lane) {
                 key.slots[lane] = lanes[lane].slot;
+                key.counts[lane] = lanes[lane].count;
                 input.rows[lane] = {lanes[lane].position, lanes[lane].anchor};
             }
             prepare_capture_dense();
@@ -3605,20 +3643,22 @@ private:
                 device_ops::BatchEdgeScores{edge_scores(0U, 0U), lanes, depth}, stream_, "DFlash batch selector scores");
         }
         const auto* scores = path_scores();
+        const auto threads = blocks * device_ops::ViterbiPath::width;
         if (sampled) {
-            device_ops::transform(blocks, device_ops::BatchPaths<true>{scores, cand_.data(), lanes, depth,
-                K, vocab_out_, picks_.data(), confidence_.data(), failure_.data()}, stream_, "DFlash batch sample paths");
+            device_ops::transform(threads, device_ops::BatchPaths<true, true>{scores, cand_.data(), lanes, depth,
+                K, vocab_out_, picks_.data(), confidence_.data(), failure_.data(), path_gamma_}, stream_, "DFlash batch sample paths");
         } else {
-            device_ops::transform(blocks, device_ops::BatchPaths<false>{scores, cand_.data(), lanes, depth,
-                K, vocab_out_, picks_.data(), confidence_.data(), failure_.data()}, stream_, "DFlash batch greedy paths");
+            device_ops::transform(threads, device_ops::BatchPaths<false, true>{scores, cand_.data(), lanes, depth,
+                K, vocab_out_, picks_.data(), confidence_.data(), failure_.data(), path_gamma_}, stream_, "DFlash batch MAP paths");
         }
     }
 
-    void enqueue_greedy_path(unsigned count, unsigned first = 0U) {
+    void enqueue_selector_path(unsigned count, unsigned first = 0U) {
         const auto K = plan_.top_k;
         const auto offset = std::size_t{first} * K;
-        device_ops::transform<true>(1U, device_ops::GreedyPath{path_scores() + offset * K, cand_.data() + offset,
-            count, K, picks_.data() + first, confidence_.data() + first}, stream_, "DFlash selector path");
+        device_ops::transform<true>(device_ops::ViterbiPath::width,
+            device_ops::ViterbiPath{{path_scores() + offset * K, cand_.data() + offset,
+            count, K, picks_.data() + first, confidence_.data() + first}, path_gamma_}, stream_, "DFlash selector path");
     }
 
     [[nodiscard]] exec::DraftGraphInput stage_context(unsigned anchor, unsigned token, bool graph_io = false,
@@ -3649,6 +3689,44 @@ private:
 
     // The synchronous greedy adapter owns staging until completion. A
     // width-specific weight image also keys the actual context tail width.
+#if defined(__HIPCC__) || defined(__CUDACC__)
+    struct Draw {
+        double temperature;
+        std::uint64_t key, first;
+    };
+public:  // CUDA kernel template arguments must be accessible.
+    struct ExactPath {
+        const float* edges;
+        const unsigned* ids;
+        unsigned rows, k, vocabulary;
+        const Draw* draw;
+        const unsigned* failure;
+        ExactSelectorRow* reply;
+
+        __device__ void operator()(std::size_t) const {
+            // The solo launch has one logical thread. Keep the dynamically
+            // indexed insertion-sort buffers in LDS across dependent rows.
+            __shared__ unsigned sorted[16];
+            __shared__ double probabilities[16];
+            if (*failure || !sample_selector_path(edges, ids, rows, k, vocabulary,
+                    draw->temperature, draw->key, draw->first, reply, sorted, probabilities))
+                reply[0].count = 0;
+        }
+    };
+private:
+#endif
+    void enqueue_solo_path(unsigned count) {
+#if defined(__HIPCC__) || defined(__CUDACC__)
+        if (exact_active_) {
+            device_ops::transform<true>(1U, ExactPath{path_scores(), cand_.data(), count, plan_.top_k,
+                vocab_out_, exact_->input.data(), failure_.data(), exact_->reply.data()},
+                stream_, "exact solo proposal");
+            return;
+        }
+#endif
+        enqueue_selector_path(count);
+    }
+
     bool try_graph(unsigned token, unsigned anchor, unsigned proposals, bool fuse_tail) {
         if constexpr (requires(const Target& target) { target.graph_context_rows(); target.graph_identity(); }) {
             if (!graph_enabled_ || (parallel_ && !parallel_->graphs()) || proposals >= exec::kResidentDraftVerifyRows) return false;
@@ -3668,7 +3746,7 @@ private:
             const auto capture = [&](const exec::DraftGraphInput* input) {
                 if (key.shape.context_rows != 0U) project_captured_context(input, key.shape.context_rows);
                 forward_block(0U, 0U, proposals, fuse_tail, input);
-                enqueue_greedy_path(proposals);
+                enqueue_solo_path(proposals);
             };
             if (parallel_) {
                 parallel_->run(key.shape, shortlist_pass_, fuse_tail, metadata, capture);
@@ -3685,7 +3763,7 @@ private:
                 if (metadata.clear_failure) device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
                 refresh(validated_taps(anchor), {metadata.tap_begin, anchor});
                 forward_block(token, anchor, proposals, fuse_tail);
-                enqueue_greedy_path(proposals);
+                enqueue_solo_path(proposals);
             }
             return true;
         }
@@ -3696,7 +3774,12 @@ private:
                                                       exec::kResidentDraftVerifyRows>;
 
     [[nodiscard]] SoloGraphs& solo_graphs([[maybe_unused]] bool fuse_tail) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
+        if (exact_active_) {
+            auto& cache = exact_->graphs[fuse_tail ? 1U : 0U];
+            if (!cache) cache.emplace();
+            return *cache;
+        }
         // A singleton capture cannot replace or evict an incumbent graph.
         if (fuse_tail) {
             if (!fused_top_k_graphs_) fused_top_k_graphs_.emplace();
@@ -3706,6 +3789,11 @@ private:
         return graphs_;
     }
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+    static constexpr bool kGpuDrafter = true;
+#else
+    static constexpr bool kGpuDrafter = false;
+#endif
 #if defined(__HIPCC__)
     static constexpr bool kHipDrafter = true;
 #else
@@ -3790,7 +3878,7 @@ private:
     // one (shortlist_default_on(): the model's policy and a head this drafter can score).
     [[nodiscard]] profile::Lookup shortlist_lookup([[maybe_unused]] profile::Name tier, const profile::Lookup& env) const {
         if constexpr (requires(const Target& target) { { target.shortlist_default_on() } -> std::convertible_to<bool>; })
-            return profile::drafter::with_shortlist_default(env, tier, kHipDrafter && target_.shortlist_default_on());
+            return profile::drafter::with_shortlist_default(env, tier, kGpuDrafter && target_.shortlist_default_on());
         else
             return env;
     }
@@ -3799,7 +3887,7 @@ private:
     // id reported since) followed commits this drafter was not told about, so the slot is unfed from there and its
     // passes hold the full head until the next prompt feeds it again.
     void note_chain_frontier([[maybe_unused]] std::uint32_t position) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if (!chain_feed_ || !shortlist_) return;
         if (chain_frontier_ && *chain_frontier_ != position) {
             chain_gap_ = true;
@@ -3810,7 +3898,7 @@ private:
     }
 
     void bind_shortlist_head() {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if constexpr (requires(Target& target, std::span<const shortlist::TailUpdate> updates, const float* rows,
                                float* logits) {
                           { target.shortlist_geometry() } -> std::convertible_to<shortlist::Geometry>;
@@ -3852,7 +3940,7 @@ private:
         }
 #else
         throw std::invalid_argument("STRIX_DFLASH_SHORTLIST_HEAD=1: the target adapter supplies no shortlist head "
-                                    "(shortlist_geometry, shortlist_pressure, shortlist_head_table; HIP drafter)");
+                                    "(shortlist_geometry, shortlist_pressure, shortlist_head_table; drafter)");
 #endif
     }
 
@@ -3860,7 +3948,7 @@ private:
     // the shortlist head, with the device image brought up to the hot-rare table first. A slot whose prompt or
     // committed ids were not reported since its previous decided pass holds the full head (unfed).
     [[nodiscard]] bool shortlist_solo_pass([[maybe_unused]] std::uint32_t anchor) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if (!shortlist_) return false;
         const unsigned slot = solo_slot_;
         auto& fed = shortlist_->fed.at(slot);
@@ -3883,7 +3971,7 @@ private:
 #endif
     }
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
     void sync_shortlist_image() {
         auto& state = *shortlist_;
         state.pending.clear();
@@ -3969,14 +4057,36 @@ private:
             ~ShortlistScope() { flag = false; }
         } scope{shortlist_pass_};
         shortlist_pass_ = shortlist_solo_pass(anchor.token);
+#if defined(__HIPCC__) || defined(__CUDACC__)
+        if (exact_active_)
+            device_ops::gpu::copy(exact_->input.data(), exact_->host.span().data(), sizeof(Draw),
+                                  device_ops::gpu::host_to_device, stream_);
+#endif
         if ((shortlist_pass_ && !parallel_) || !try_graph(anchor.token, anchor.position, k, fuse_tail)) {
             prepare_context(anchor.position);
             forward_block(anchor.token, anchor.position, k, fuse_tail);
-            enqueue_greedy_path(k);
+            enqueue_solo_path(k);
         }
 
         // Proposal j is read from row j + 1. Confidence is the selector's per-pick softmax.
         const auto scores = confidence.subspan(1U, k);
+#if defined(__HIPCC__) || defined(__CUDACC__)
+        if (exact_active_) {
+            const auto rows_out = exact_->rows.span().first(k);
+            device_ops::gpu::copy(rows_out.data(), exact_->reply.data(), rows_out.size_bytes(),
+                                  device_ops::gpu::device_to_host, stream_);
+            device_ops::gpu::synchronize(stream_);
+            if (!rows_out.front().count) throw std::runtime_error("invalid sampled selector path");
+            for (unsigned i = 0; i < k; ++i) {
+                const auto& row = rows_out[i];
+                picks[i + 1U] = {row.token, 0.0F, 0.0F, exec::RowStatus::picked};
+                scores[i] = 0.0F;
+                for (unsigned j = 0; j < row.count; ++j)
+                    if (row.entries[j].token_id == row.token)
+                        scores[i] = static_cast<float>(row.entries[j].mass) / static_cast<float>(ExactDistribution::denominator);
+            }
+        } else
+#endif
         if (solo_reply_) {
             auto& reply = *solo_reply_;
             reply.enqueue(0U, 1U, k, picks_.data(), confidence_.data(), failure_.data(), stream_);
@@ -4026,6 +4136,7 @@ private:
     device_ops::gpu::Stream stream_;
     unsigned vocab_out_;
     ResidentPlan plan_;
+    const float path_gamma_;
     const lowprec::w6::Options w6_options_;
     ResidentWeights weights_;
     const Config& c_;
@@ -4111,7 +4222,17 @@ private:
     // Exact: one-pass top-k (STRIX_DFLASH_TOPK_ONEPASS, both backends; see topk_onepass()).
     bool one_pass_top_k_ = topk_onepass();
     SoloGraphs graphs_;
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
+    struct ExactState {
+        explicit ExactState(unsigned count) : rows(count), reply(count) {}
+        resident_block_detail::PinnedRows<Draw> host{1U};
+        device_ops::gpu::Buffer<Draw> input{1U};
+        resident_block_detail::PinnedRows<ExactSelectorRow> rows;
+        device_ops::gpu::Buffer<ExactSelectorRow> reply;
+        std::optional<SoloGraphs> graphs[2];
+    };
+    std::optional<ExactState> exact_;
+    bool exact_active_ = false;
     std::optional<SoloGraphs> fused_top_k_graphs_;
 #endif
     serve::DescriptorForwardGraphs<LaneGraphInputs, LaneGraphKey, exec::kWidthGraphCacheEntries> lane_graphs_;
@@ -4151,8 +4272,8 @@ private:
     bool ragged_head_ = false;
     ParallelDrafter* parallel_ = nullptr;
     bool ordered_head_ = false;
-    bool shortlist_pass_ = false;  // the pass being enqueued runs the shortlist head (HIP)
-#if defined(__HIPCC__)
+    bool shortlist_pass_ = false;  // the pass being enqueued runs the shortlist head
+#if defined(__HIPCC__) || defined(__CUDACC__)
     struct ShortlistState {
         static constexpr unsigned segments = 8U;  // candidate segments per proposal row
         ShortlistState(const shortlist::Geometry& geometry, const shortlist::PressureConfig& pressure, unsigned lanes,

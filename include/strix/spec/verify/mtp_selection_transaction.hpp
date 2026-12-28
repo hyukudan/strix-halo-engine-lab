@@ -41,6 +41,9 @@ public:
     // The row's unmasked lowest-ID maximum and finite status (device greedy reply). Returns the selected
     // token when it equals select() on the full row; nullopt: read the row and call select().
     virtual std::optional<std::uint32_t> select_known(std::uint32_t, std::uint32_t) { return std::nullopt; }
+    // Whether select_known() can decide rows for this transaction (argmax-first active without scores or transforms).
+    // Callers without precomputed device argmax replies can skip GPU argmax when false.
+    [[nodiscard]] virtual bool supports_known_argmax() const noexcept { return false; }
     virtual std::unique_ptr<MtpSelectionReceipt> seal() = 0;
     // Wall time of one window row (readback and selection); profiling only.
     virtual void note_row_ns(std::uint64_t) noexcept {}

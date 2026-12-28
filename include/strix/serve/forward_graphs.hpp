@@ -204,6 +204,17 @@ private:
     return resolve_forward_graph_opt_in("STRIX_INKLING_MIXED_PROGRAM", enabled_by_default);
 }
 
+// Gate for UMA zero-copy graph input staging on integrated HIP devices.
+// Discrete GPUs and CUDA always retain separate pinned host staging + device buffers.
+[[nodiscard]] constexpr bool forward_graph_uma_zero_copy_admitted(
+    bool hip_backend, bool integrated_device, bool env_enabled) noexcept {
+    return hip_backend && integrated_device && env_enabled;
+}
+
+[[nodiscard]] inline bool forward_graph_uma_zero_copy_requested() {
+    static const bool enabled = envcfg::flag("STRIX_FORWARD_GRAPH_UMA_ZERO_COPY", true, EnvFlagMatch::exact);
+    return enabled;
+}
 
 }  // namespace strix::serve
 
@@ -225,6 +236,21 @@ private:
 #endif
 
 namespace strix::serve {
+
+[[nodiscard]] inline bool forward_graph_uma_zero_copy_enabled() {
+#if defined(__HIPCC__)
+    if (!forward_graph_uma_zero_copy_requested()) return false;
+    int device = 0;
+    int integrated = 0;
+    if (hipGetDevice(&device) != hipSuccess) return false;
+    return forward_graph_uma_zero_copy_admitted(
+        true,
+        hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, device) == hipSuccess && integrated != 0,
+        true);
+#else
+    return false;
+#endif
+}
 
 [[nodiscard]] inline bool stream_recording_forward(device::native::Stream stream) {
     if (!stream) return false;
@@ -307,6 +333,7 @@ public:
 
     void launch(Stream stream) const {
         step_stage(StepStage::graph, stream);
+        std::atomic_thread_fence(std::memory_order_release);
         device::native::check(STRIX_FORWARD_GRAPH_RT(GraphLaunch)(executable_, stream), "launch forward graph");
         if (marks_) step_graph_replayed(marks_);
         step_stage(StepStage::other, stream);  // closes the replay interval
@@ -481,6 +508,14 @@ public:
     ~ForwardGraphInput() { reset(); }
 
     void reset() noexcept {
+#if defined(__HIPCC__)
+        if (zero_copy_) {
+            device_ = nullptr;
+            if (staging_) (void)hipHostFree(std::exchange(staging_, nullptr));
+            zero_copy_ = false;
+            return;
+        }
+#endif
         if (device_) (void)STRIX_FORWARD_GRAPH_RT(Free)(std::exchange(device_, nullptr));
 #if defined(__HIPCC__)
         if (staging_) (void)hipHostFree(std::exchange(staging_, nullptr));
@@ -489,8 +524,34 @@ public:
 #endif
     }
 
+    // Opt out of UMA zero-copy for owners that mutate device_data() asynchronously on the GPU
+    // or overlap host staging with a prior unretired GPU submission on the same stream.
+    void disable_zero_copy() noexcept {
+        if (zero_copy_) reset();
+        allow_zero_copy_ = false;
+    }
+
+    [[nodiscard]] bool zero_copy() const noexcept { return zero_copy_; }
+
     [[nodiscard]] Element* device_data() {
         const auto bytes = capacity_ * sizeof(Element);
+#if defined(__HIPCC__)
+        if (!device_ && !staging_ && allow_zero_copy_ && forward_graph_uma_zero_copy_enabled()) {
+            void* host{};
+            device::native::check(hipHostMalloc(&host, bytes, hipHostMallocMapped | hipHostMallocCoherent),
+                                  "allocate UMA zero-copy forward graph input");
+            void* mapped{};
+            const auto status = hipHostGetDevicePointer(&mapped, host, 0);
+            if (status != hipSuccess) {
+                (void)hipHostFree(host);
+                device::native::check(status, "map UMA zero-copy forward graph input");
+            }
+            staging_ = static_cast<Element*>(host);
+            device_ = static_cast<Element*>(mapped);
+            zero_copy_ = true;
+            return device_;
+        }
+#endif
         if (!device_) {
             void* address{};
             device::native::check(STRIX_FORWARD_GRAPH_RT(Malloc)(&address, bytes), "allocate forward graph input");
@@ -517,6 +578,10 @@ public:
     // A variable-length element (a step block sized by its rows) copies only its live prefix.
     void enqueue_bytes(device::native::Stream stream, std::size_t bytes) const {
         if (bytes > capacity_ * sizeof(Element)) throw std::invalid_argument("forward graph input copy exceeds capacity");
+        if (zero_copy_) {
+            std::atomic_thread_fence(std::memory_order_release);
+            return;
+        }
         device::native::copy(device_, staging_, bytes, device::native::host_to_device, stream);
     }
 
@@ -524,6 +589,8 @@ private:
     std::size_t capacity_;
     Element* device_{};
     Element* staging_{};
+    bool allow_zero_copy_ = true;
+    bool zero_copy_ = false;
 };
 
 // Fixed descriptor ABIs for drafter and verifier forwards. A prepared key

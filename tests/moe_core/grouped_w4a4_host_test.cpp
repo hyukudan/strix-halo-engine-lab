@@ -1023,6 +1023,162 @@ void mxfp8_layout_round_trip() {
     if (failures == 0) std::puts("MXFP8_HOST scale_vectors and byte_layout PASS");
 }
 
+namespace prefill_operand_fixture {
+namespace gd = strix::moe_core::grouped_dispatch;
+using F = packed::MatrixFormat;
+
+struct NoA8Backend {};
+struct A8OnlyBackend {
+    static constexpr bool supports_a8 = true;
+};
+struct Int4OnlyBackend {
+    static constexpr bool supports_int4_g128 = true;
+};
+struct W4A4Backend : gd::CudaBackend {
+    static int launch_w4a4(const gw::Args&, int) { return 0; }
+};
+struct MixedConfig {
+    static constexpr unsigned hidden = 256U, intermediate = 256U, experts = 4U, layers = 4U;
+    static constexpr F format(unsigned layer) {
+        return layer == 0U ? F::int4_g128
+             : layer == 1U ? F::q4_k
+             : layer == 2U ? F::nvfp4
+                           : F::q8_0;
+    }
+};
+struct NarrowInt4Config {
+    static constexpr unsigned hidden = 128U, intermediate = 128U, experts = 2U, layers = 2U;
+    static constexpr F format(unsigned layer) { return layer == 0U ? F::int4_g128 : F::q4_k; }
+};
+struct BadShapeInt4Config {
+    static constexpr unsigned hidden = 192U, intermediate = 128U, experts = 2U, layers = 1U;
+    static constexpr F format(unsigned) { return F::int4_g128; }
+};
+}  // namespace prefill_operand_fixture
+
+void prefill_operand_binding() {
+    namespace gd = strix::moe_core::grouped_dispatch;
+    namespace mp = strix::profile::moe_prefill;
+    using namespace prefill_operand_fixture;
+    using R = packed::RowOrder;
+    using O = mp::Operand;
+
+    static_assert(gd::a8_block_columns(F::int4_g128) == 128U);
+    static_assert(gd::a8_block_columns(F::q4_k) == 256U && gd::a8_block_columns(F::q6_k) == 256U &&
+                  gd::a8_block_columns(F::iq4_xs) == 256U);
+    static_assert(gd::a8_block_columns(F::q2_0) == 64U);
+    static_assert(gd::a8_block_columns(F::q4_0) == 32U && gd::a8_block_columns(F::q5_1) == 32U &&
+                  gd::a8_block_columns(F::q8_0) == 32U);
+    static_assert(gd::a8_block_columns(F::nvfp4) == 0U && gd::a8_block_columns(F::mxfp8) == 0U &&
+                  gd::a8_block_columns(F::bf16) == 0U);
+    static_assert(gd::has_int4_g128<gd::CudaBackend> && gd::has_a8<gd::CudaBackend>);
+    static_assert(gd::has_int4_g128<gd::HipBackend> && gd::has_a8<gd::HipBackend>);
+    static_assert(!gd::has_int4_g128<NoA8Backend> && !gd::has_a8<NoA8Backend>);
+    static_assert(!gd::has_int4_g128<A8OnlyBackend> && gd::has_a8<A8OnlyBackend>);
+    static_assert(gd::has_int4_g128<Int4OnlyBackend> && !gd::has_a8<Int4OnlyBackend>);
+
+    alignas(16) const std::uint8_t raw[32]{};
+    alignas(16) const std::uint8_t scales[16]{};
+
+    auto make_bank = [&](unsigned experts, unsigned hidden, unsigned inter, const std::uint8_t* ptr,
+                         const std::uint8_t* sc, R order) {
+        std::vector<gd::ExpertWeights> bank(experts);
+        for (auto& e : bank) {
+            e.gate_up = {ptr, sc, 2U * inter, hidden, 1.0F, order};
+            e.down = {ptr, sc, hidden, inter, 1.0F, order};
+        }
+        return bank;
+    };
+
+    const auto int4_bank = make_bank(MixedConfig::experts, MixedConfig::hidden, MixedConfig::intermediate,
+                                     raw, nullptr, R::contiguous);
+    const auto misaligned_bank = make_bank(MixedConfig::experts, MixedConfig::hidden, MixedConfig::intermediate,
+                                           raw + 2U, nullptr, R::contiguous);
+    const auto interleaved_bank = make_bank(MixedConfig::experts, MixedConfig::hidden, MixedConfig::intermediate,
+                                            raw, nullptr, R::interleaved_halves);
+    const auto nvfp4_bank = make_bank(MixedConfig::experts, MixedConfig::hidden, MixedConfig::intermediate,
+                                      raw, scales, R::contiguous);
+    const auto narrow_bank = make_bank(NarrowInt4Config::experts, NarrowInt4Config::hidden,
+                                       NarrowInt4Config::intermediate, raw, nullptr, R::contiguous);
+    const auto bad_shape_bank = make_bank(BadShapeInt4Config::experts, BadShapeInt4Config::hidden,
+                                          BadShapeInt4Config::intermediate, raw, nullptr, R::contiguous);
+
+    // Direct admission checks
+    check(gd::admit_int4_g128<MixedConfig>(0U, int4_bank), "admit_int4_g128 accepts valid 68B-block bank");
+    check(!gd::admit_int4_g128<MixedConfig>(0U, misaligned_bank), "admit_int4_g128 refuses misaligned codes");
+    check(!gd::admit_int4_g128<MixedConfig>(0U, interleaved_bank), "admit_int4_g128 refuses interleaved rows");
+    check(!gd::admit_int4_g128<MixedConfig>(2U, nvfp4_bank), "admit_int4_g128 refuses non-int4_g128 layer");
+    check(!gd::admit_int4_g128<MixedConfig>(99U, int4_bank), "admit_int4_g128 refuses out-of-range layer");
+    check(!gd::admit_int4_g128<MixedConfig>(0U, std::span(int4_bank).first(2U)),
+          "admit_int4_g128 refuses wrong expert count");
+    check(!gd::admit_int4_g128<BadShapeInt4Config>(0U, bad_shape_bank),
+          "admit_int4_g128 refuses non-128-multiple hidden");
+
+    check(gd::admit_a8<MixedConfig>(0U, int4_bank), "admit_a8 accepts int4_g128 layer");
+    check(gd::admit_a8<MixedConfig>(1U, int4_bank), "admit_a8 accepts q4_k layer at H=I=256");
+    check(gd::admit_a8<MixedConfig>(3U, int4_bank), "admit_a8 accepts q8_0 layer");
+    check(!gd::admit_a8<MixedConfig>(2U, nvfp4_bank), "admit_a8 refuses nvfp4 layer");
+    check(!gd::admit_a8<MixedConfig>(1U, misaligned_bank), "admit_a8 refuses misaligned q4_k codes");
+    check(gd::admit_a8<NarrowInt4Config>(0U, narrow_bank), "admit_a8 accepts int4_g128 at H=I=128");
+    check(!gd::admit_a8<NarrowInt4Config>(1U, narrow_bank), "admit_a8 refuses q4_k at H=I=128 (<256 superblock)");
+
+    // bind_prefill_operands: int4_g128 native (incumbent) and int4_g128 A8
+    const auto cuda_int4_inc = gd::bind_prefill_operands<MixedConfig, gd::CudaBackend>({O::incumbent}, 0U, int4_bank);
+    check(cuda_int4_inc.has_value() && cuda_int4_inc->path == gd::PrefillPath::int4_g128 &&
+              cuda_int4_inc->activations == gw::Activations::bf16 &&
+              gd::prefill_operand_identity(*cuda_int4_inc) == "grouped-int4-g128-f32-v1",
+          "bind_prefill_operands resolves native int4_g128 on CudaBackend");
+
+    const auto hip_int4_inc = gd::bind_prefill_operands<MixedConfig, gd::HipBackend>({O::incumbent}, 0U, int4_bank);
+    check(hip_int4_inc.has_value() && hip_int4_inc->path == gd::PrefillPath::int4_g128,
+          "bind_prefill_operands resolves native int4_g128 on HipBackend");
+
+    check(!gd::bind_prefill_operands<MixedConfig, NoA8Backend>({O::incumbent}, 0U, int4_bank).has_value(),
+          "bind_prefill_operands fails closed on int4_g128 without backend trait");
+    check(!gd::bind_prefill_operands<MixedConfig, gd::CudaBackend>({O::incumbent}, 0U, misaligned_bank).has_value(),
+          "bind_prefill_operands fails closed on misaligned int4_g128 bank");
+
+    const auto cuda_int4_a8 = gd::bind_prefill_operands<MixedConfig, gd::CudaBackend>({O::a8}, 0U, int4_bank);
+    check(cuda_int4_a8.has_value() && cuda_int4_a8->path == gd::PrefillPath::int4_g128_a8 &&
+              gd::prefill_operand_identity(*cuda_int4_a8) == "moe-int4-g128-a8g32-iu8-prefill-v1",
+          "bind_prefill_operands resolves int4_g128 A8 on CudaBackend");
+
+    const auto hip_int4_a8 = gd::bind_prefill_operands<MixedConfig, gd::HipBackend>({O::a8}, 0U, int4_bank);
+    check(hip_int4_a8.has_value() && hip_int4_a8->path == gd::PrefillPath::int4_g128_a8,
+          "bind_prefill_operands resolves int4_g128 A8 on HipBackend");
+
+    check(!gd::bind_prefill_operands<MixedConfig, Int4OnlyBackend>({O::a8}, 0U, int4_bank).has_value(),
+          "bind_prefill_operands refuses int4_g128 A8 when backend lacks supports_a8");
+    check(!gd::bind_prefill_operands<MixedConfig, A8OnlyBackend>({O::a8}, 0U, int4_bank).has_value(),
+          "bind_prefill_operands refuses int4_g128 A8 when backend lacks supports_int4_g128");
+
+    // bind_prefill_operands: K-quant / row-block A8
+    const auto cuda_q4k_a8 = gd::bind_prefill_operands<MixedConfig, gd::CudaBackend>({O::a8}, 1U, int4_bank);
+    check(cuda_q4k_a8.has_value() && cuda_q4k_a8->path == gd::PrefillPath::a8_row_image &&
+              gd::prefill_operand_identity(*cuda_q4k_a8) == "grouped-kquant-a8g32-v1",
+          "bind_prefill_operands resolves q4_k A8 on CudaBackend");
+
+    const auto hip_q8_a8 = gd::bind_prefill_operands<MixedConfig, gd::HipBackend>({O::a8}, 3U, int4_bank);
+    check(hip_q8_a8.has_value() && hip_q8_a8->path == gd::PrefillPath::a8_row_image,
+          "bind_prefill_operands resolves q8_0 A8 on HipBackend");
+
+    check(!gd::bind_prefill_operands<MixedConfig, NoA8Backend>({O::a8}, 1U, int4_bank).has_value(),
+          "bind_prefill_operands refuses K-quant A8 without backend supports_a8");
+    check(!gd::bind_prefill_operands<MixedConfig, gd::CudaBackend>({O::a8}, 2U, nvfp4_bank).has_value(),
+          "bind_prefill_operands refuses A8 on nvfp4 layer");
+
+    // Existing incumbent + nvfp4 microscaled binding remains intact
+    const auto inc_nv = gd::bind_prefill_operands<MixedConfig, W4A4Backend>({O::incumbent}, 2U, nvfp4_bank);
+    check(inc_nv.has_value() && inc_nv->path == gd::PrefillPath::microscaled &&
+              inc_nv->activations == gw::Activations::bf16 && gd::prefill_operand_identity(*inc_nv) == "v1",
+          "incumbent microscaled binding unchanged");
+    const auto w4a4_nv = gd::bind_prefill_operands<MixedConfig, W4A4Backend>({O::nvfp4}, 2U, nvfp4_bank);
+    check(w4a4_nv.has_value() && w4a4_nv->path == gd::PrefillPath::microscaled &&
+              w4a4_nv->activations == gw::Activations::nvfp4 &&
+              gd::prefill_operand_identity(*w4a4_nv) == "grouped-nvfp4-w4a4-f32-v1",
+          "nvfp4 W4A4 binding unchanged");
+}
+
 }  // namespace
 
 int strix::moe_core::grouped_dispatch::Bf16Combine::launch(const grouped_rows::CombineArgs&, int) {
@@ -1035,6 +1191,7 @@ int main() {
     mxfp8_vectors();
     mxfp8_layout_round_trip();
     admission();
+    prefill_operand_binding();
     decode_binding();
     decode_descriptor_geometry();
     bf16_panel_geometry();

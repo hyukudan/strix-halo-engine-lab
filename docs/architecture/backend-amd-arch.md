@@ -77,6 +77,18 @@ before submission. Mixed launch groups inherit the strictest requirement among t
 | gfx1200, gfx1201 | Multi-architecture compile check pending. Launch groups requiring the RDNA3 fragment layout refuse before submission. Native execution and qualification are pending. |
 | gfx942, gfx950 | Multi-architecture compile check pending. Guarded wave32 launch groups refuse before submission. Native execution and qualification are pending. |
 
+### Experimental gfx950 geometry
+
+With gfx950 in `STRIX_HIP_ARCHS`, `-DSTRIX_GFX950_WAVE64_ARGMAX=ON` selects native wave64
+shuffles in the shared ordered block argmax for that device pass only. The existing
+256-thread block merges four wave winners. NaNs never win and equal values prefer the
+lower token ID. The option defaults off and is unmeasured-pending-mi350p.
+
+`strix/hip/cdna4.hpp` checks expanded half-word panel storage against both the declared
+160 KiB ceiling and a supplied per-block limit. The primary FP16/BF16 tile uses K32.
+The narrow FP4, MXFP4 and FP6 forms require K128. A fitting tile alone grants no launch
+or numerical qualification.
+
 ## 3. Porting order
 
 1. (this change) Header, configurable arch list tested for RDNA4 / CDNA lists, `core/fma_rows` CU count from the caps.

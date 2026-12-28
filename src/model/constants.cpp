@@ -71,7 +71,7 @@ void validate_drafter(const Value::Table& table) {
     const std::string path = "drafter";
     known_fields(table, path, {"kind", "block", "taps", "layers", "windows", "rank", "head_screen", "weights",
                                "max_window", "rollback", "arms", "asset_dir", "inflight", "lookup", "lookup_tokens",
-                               "file_suffix", "policy", "decode"});
+                               "file_suffix", "policy", "decode", "target_layer_ids", "mask_token_id"});
     const auto& kind = expect<std::string>(required(table, "kind", path), "drafter.kind", "a drafter kind");
     if (!one_of(kind, {"chain", "block", "lookup", "table", "model"}))
         bad_field("drafter.kind", "unknown drafter kind '" + kind + "'");
@@ -80,6 +80,8 @@ void validate_drafter(const Value::Table& table) {
         const auto field = path + "." + key;
         if (one_of(key, {"block", "layers", "rank", "max_window"})) {
             (void)count(value, field);
+        } else if (key == "mask_token_id") {
+            (void)count(value, field, 0);
         } else if (key == "policy" || key == "decode") {
             // decode: per-regime greedy decode candidates (solo, shared), read by the MTP decode policy.
             (void)expect<Value::Table>(value, field, key == "policy" ? "a policy table" : "a decode regime table");
@@ -97,7 +99,7 @@ void validate_drafter(const Value::Table& table) {
             (void)expect<bool>(value, field, "a boolean");
         } else if (key == "lookup_tokens") {
             (void)count(value, field, 64);
-        } else if (key == "taps" || key == "windows") {
+        } else if (key == "taps" || key == "windows" || key == "target_layer_ids") {
             const auto& items = expect<Value::Array>(value, field, "an array");
             const bool named = key == "taps" && !items.empty() && std::holds_alternative<std::string>(items.front().data);
             for (const auto& item : items) {
@@ -111,7 +113,7 @@ void validate_drafter(const Value::Table& table) {
             std::set<std::string_view> seen;
             for (const auto& item : items) {
                 const auto& arm = expect<std::string>(item, field, "a drafter arm name");
-                if (!one_of(arm, {"mtp", "block", "dspark", "lookup"})) bad_field(field, "unknown arm '" + arm + "'");
+                if (!one_of(arm, {"mtp", "block", "dspark", "lookup", "dflash"})) bad_field(field, "unknown arm '" + arm + "'");
                 if (!seen.insert(arm).second) bad_field(field, "duplicate arm '" + arm + "'");
             }
         } else if (key == "weights") {
@@ -289,6 +291,7 @@ void validate_a4_policy(const Value& value) {
 
 void validate_and_project(model_description::ModelDescription& description, std::string_view model,
                           std::span<const std::string_view> lever_names) {
+    (void)model_description::default_context(description);
     (void)pair::partition::declared_spec(description);
     if (const auto* drafter = description.find("drafter"))
         validate_drafter(expect<Value::Table>(*drafter, "drafter", "a table"));

@@ -76,6 +76,15 @@ int main() {
         check(a.pack && a.pack->id == "qwen38-gguf-native-v1", "composite -> generic native label");
         check(a.reason.find("ffn_gate_exps") != std::string::npos, "the refusals name the tensor");
     }
+    {  // lower-bit K-quants & IQ2_XXS (all backed by ggml_sources.cuh decoders) admit via native composite; IQ2_XS (17) stays refused
+        for (const auto low : {t::q2_k, t::q3_k, t::iq2_xxs}) {
+            const auto inv = layer(low, low, t::q4_k, t::q8_0, t::q8_0);
+            const auto a = admit(inv.view());
+            check(a.pack && a.pack->id == "qwen38-gguf-native-v1", "decodable lower-bit K/IQ2 -> generic native label");
+        }
+        const auto inv_iq2xs = layer(17U, 17U, t::q4_k, t::q8_0, t::q8_0);
+        check(admit(inv_iq2xs.view()).pack == nullptr, "IQ2_XS (no decoder) -> no pack");
+    }
     {
         const auto inv = layer(t::q4_k, t::q4_k, 99U, t::q8_0, t::q8_0);
         const auto a = admit(inv.view());

@@ -22,11 +22,12 @@ int main() {
     for (unsigned rows = 1U; rows <= 512U; ++rows) {
         const auto regime = g::regime_for(rows);
         check(regime == (rows <= 16U ? g::Regime::small_m : rows <= 64U ? g::Regime::mid : g::Regime::prefill), "regime", rows);
-        // NVFP4 on sm_120: body for every regime; small-M / mid opt-in at FAST, TURBO default, prefill default.
+        // NVFP4 on sm_120: grouped_w4a4 enabled across small-M (R<=16), mid (R<=64) and prefill in FAST;
+        // TURBO selects grouped_fused in small-M and grouped_w4a4 in mid/prefill.
         const bool small = rows <= 64U;
-        check(g::select(g::ExpertWeights::nvfp4, sm120, rows, true) == (small ? g::Body::incumbent : g::Body::grouped_w4a4),
+        check(g::select(g::ExpertWeights::nvfp4, sm120, rows, true) == g::Body::grouped_w4a4,
               "nvfp4 sm120 table default", rows);
-        check(g::select(g::ExpertWeights::nvfp4, sm120, rows, g::Tier::fast) == (small ? g::Body::incumbent : g::Body::grouped_w4a4),
+        check(g::select(g::ExpertWeights::nvfp4, sm120, rows, g::Tier::fast) == g::Body::grouped_w4a4,
               "nvfp4 sm120 fast tier", rows);
         using F = strix::weight::DecoderFormat;
         for (const auto tier : {g::Tier::exact, g::Tier::fast, g::Tier::turbo}) {
@@ -57,8 +58,8 @@ int main() {
                   "fixed split at all widths", rows);
             check(g::select(weights, sm120, rows, g::Tier::turbo, g::Override::fused) ==
                       (small ? g::Body::grouped_fused : split), "fixed fused through mid", rows);
-            check(g::select(weights, sm120, rows, g::Tier::fast, g::Override::fused) ==
-                      (small ? g::Body::incumbent : split), "no fused body in FAST", rows);
+            check(g::select(weights, sm120, rows, g::Tier::fast, g::Override::fused) == split,
+                  "no fused body in FAST", rows);
             for (const auto over : {g::Override::table, g::Override::fused, g::Override::w4a4, g::Override::incumbent})
                 check(g::select(weights, sm120, rows, g::Tier::exact, over) == g::Body::incumbent,
                       "EXACT override is inert", rows);
@@ -73,18 +74,22 @@ int main() {
         check(g::select(g::ExpertWeights::nvfp4, sm120, rows, false, g::Override::w4a4) == g::Body::incumbent, "exact", rows);
         // No body: other backends, and formats without a block-scaled body (MXFP8 coda, GGUF, EXL3).
         check(g::select(g::ExpertWeights::nvfp4, sm90, rows, true, g::Override::w4a4) == g::Body::incumbent, "nvfp4 other backend", rows);
-        // RDNA: NVFP4 / MXFP8 banks take the integer W4A4 body on prefill launches only, and only when asked.
+        // RDNA 3.5: NVFP4 / MXFP8 banks take the integer W4A4 body across small_m (R<=16), mid (R<=64) and prefill
+        // when explicitly asked (Override::w4a4); default table stays incumbent in FAST/TURBO, and EXACT never selects it.
         for (const auto weights : {g::ExpertWeights::nvfp4, g::ExpertWeights::mxfp8}) {
-            check(g::select(weights, rdna35, rows, true, g::Override::w4a4) == (small ? g::Body::incumbent : g::Body::grouped_iu4a4),
-                  "rdna integer body: explicit, prefill only", rows);
+            check(g::select(weights, rdna35, rows, true, g::Override::w4a4) == g::Body::grouped_iu4a4,
+                  "rdna35 integer body: explicit across small_m / mid / prefill", rows);
             check(g::select(weights, rdna35, rows, true) == g::Body::incumbent && g::select(weights, rdna35, rows, g::Tier::turbo) == g::Body::incumbent,
                   "rdna integer body is opt-in in every tier", rows);
             check(g::select(weights, rdna35, rows, false, g::Override::w4a4) == g::Body::incumbent, "rdna exact", rows);
         }
         for (const auto weights : {g::ExpertWeights::gguf_kquant, g::ExpertWeights::gguf_iq, g::ExpertWeights::exl3_trellis})
             check(g::select(weights, sm120, rows, true, g::Override::w4a4) == g::Body::incumbent, "unsupported format", rows);
-        // MXFP8 coda banks: small-M / mid body opt-in, prefill incumbent, never EXACT, never off sm_120.
-        check(g::select(g::ExpertWeights::mxfp8, sm120, rows, true) == g::Body::incumbent, "mxfp8 table default", rows);
+        // MXFP8 coda banks: small-M / mid enabled in FAST on sm_120, prefill incumbent, never EXACT, never off sm_120.
+        check(g::select(g::ExpertWeights::mxfp8, sm120, rows, true) ==
+                  (small ? g::Body::grouped_mxfp8 : g::Body::incumbent), "mxfp8 table default", rows);
+        check(g::select(g::ExpertWeights::mxfp8, sm120, rows, true, g::Override::incumbent) == g::Body::incumbent,
+              "mxfp8 override incumbent", rows);
         check(g::select(g::ExpertWeights::mxfp8, sm120, rows, true, g::Override::w4a4) ==
                   (small ? g::Body::grouped_mxfp8 : g::Body::incumbent), "mxfp8 override", rows);
         check(g::select(g::ExpertWeights::mxfp8, sm120, rows, false, g::Override::w4a4) == g::Body::incumbent, "mxfp8 exact", rows);

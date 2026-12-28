@@ -1,6 +1,7 @@
 #include "strix/serve/replica_proxy.hpp"
 
 #include "strix/serve/dashboard_html.hpp"
+#include "strix/serve/dashboard_bench_js.hpp"
 #include "strix/serve/deployment.hpp"
 #include "strix/serve/http_client.hpp"
 
@@ -10,7 +11,10 @@
 #include <chrono>
 #include <cstdint>
 #include <set>
+#include <sstream>
 #include <stdexcept>
+#include <thread>
+#include <utility>
 
 namespace strix::serve {
 namespace {
@@ -124,11 +128,13 @@ ReplicaRouterOptions router_options(const ReplicaProxyConfig& config) {
     options.prefer_capacity = config.pair;
     options.idle_peer_guard = config.idle_peer_guard;
     options.slot_cap = config.slot_cap;
+    options.session_escape_when_full = config.session_escape_when_full;
     options.guard_min_prefix_tokens = config.guard_min_prefix_tokens;
     options.guard_cost_ratio = config.guard_cost_ratio;
     options.cohort_dilation = config.cohort_dilation;
     options.estimator_warmup_samples = config.estimator_warmup_samples;
     options.estimator_stale_placements = config.estimator_stale_placements;
+    options.allow_heterogeneous = config.allow_heterogeneous;
     options.cluster = config.cluster;
     return options;
 }
@@ -241,6 +247,24 @@ private:
     std::uint64_t tokens_ = 0;
 };
 
+// Represent active ring-leased replicas as temporarily saturated (healthy = true, slots_busy >= slots_total)
+// instead of passing them in ReplicaRouter's dead/failed `excluded` bitmask. Keeping candidate == true avoids
+// poisoning cluster group health (`broken_group_mask`) after early peer release and preserves pinned session
+// bindings (which wait in AdmissionQueue with RouteReason::saturated instead of re-binding to a peer).
+std::vector<ReplicaState> apply_ring_lease_capacity(const std::vector<ReplicaState>& states,
+                                                    std::uint64_t ring_leased_mask) {
+    std::vector<ReplicaState> effective = states;
+    if (ring_leased_mask == 0U) return effective;
+    for (std::size_t r = 0; r < effective.size() && r < 64U; ++r) {
+        if (((ring_leased_mask >> r) & 1U) == 0U) continue;
+        auto& s = effective[r];
+        s.capacity.slots_busy = std::max<std::uint64_t>(s.capacity.slots_total, 1U);
+        s.capacity.shadow_slots = 0U;
+        s.routed_at_probe.reset();
+    }
+    return effective;
+}
+
 } // namespace
 
 ReplicaProxy::ReplicaProxy(ReplicaProxyConfig config)
@@ -250,6 +274,21 @@ ReplicaProxy::ReplicaProxy(ReplicaProxyConfig config)
 
 void ReplicaProxy::capacity_changed() {
     queue_.wake();
+}
+
+void ReplicaProxy::sync_prefix_evictions(std::size_t replica, const ReplicaState& prev, const ReplicaState& next) {
+    if (!prev.healthy || !next.healthy) return;
+    if (next.prefix_eviction_epoch == prev.prefix_eviction_epoch) return;
+    if (next.prefix_eviction_epoch < prev.prefix_eviction_epoch ||
+        (next.prefix_eviction_epoch - prev.prefix_eviction_epoch) > 1U ||
+        next.prefix_full_invalidation ||
+        (next.evicted_prefix_chains.empty() && next.evicted_prefix_prompts.empty())) {
+        router_.forget_all_prefixes(replica);
+    } else {
+        for (const std::uint64_t h : next.evicted_prefix_chains) router_.forget_prefix(h, replica);
+        for (const auto& p : next.evicted_prefix_prompts) router_.forget_prefix(p, replica);
+    }
+    ++counters_[replica].prefix_evictions_synced;
 }
 
 ReplicaState ReplicaProxy::probe(std::size_t replica, const std::string& connect_host) const {
@@ -307,32 +346,78 @@ void ReplicaProxy::admit_distinct_workers() {
         if (states.size() != r + 1)
             throw std::invalid_argument(replica_label(config_.replicas[r]) + " did not report worker_instance_id");
     }
-    // One execution per placement: a request must return the same tokens whichever worker serves it. A pair launch
-    // requires the identity; otherwise it is required as soon as one worker publishes it.
-    const bool published = std::any_of(states.begin(), states.end(),
-        [](const ReplicaState& state) { return !state.execution_identity.empty(); });
     std::string execution;
-    if (published || config_.pair || config_.cluster) {
-        for (std::size_t r = 0; r < states.size(); ++r) {
-            if (states[r].execution_identity.empty())
-                throw std::invalid_argument(replica_label(config_.replicas[r]) + " did not report execution_identity");
-            if (states[r].execution_identity != states.front().execution_identity)
-                throw std::invalid_argument(replica_label(config_.replicas[r]) +
-                    " executes a different pack, tier, numerical profile or lever set than " +
-                    replica_label(config_.replicas.front()) + " (execution_identity differs)");
+    std::string model;
+    if (config_.allow_heterogeneous) {
+        const bool published_model = std::any_of(states.begin(), states.end(),
+            [](const ReplicaState& state) { return !state.model_id.empty(); });
+        if (published_model || config_.cluster) {
+            for (std::size_t r = 0; r < states.size(); ++r) {
+                if (states[r].model_id.empty())
+                    throw std::invalid_argument(replica_label(config_.replicas[r]) + " did not report model");
+                if (states[r].model_id != states.front().model_id)
+                    throw std::invalid_argument(replica_label(config_.replicas[r]) +
+                        " serves a different model than " + replica_label(config_.replicas.front()) +
+                        " (model differs)");
+            }
+            model = states.front().model_id;
         }
-        execution = states.front().execution_identity;
+        if (config_.cluster) {
+            for (std::size_t r = 0; r < states.size(); ++r) {
+                if (states[r].execution_identity.empty())
+                    throw std::invalid_argument(replica_label(config_.replicas[r]) + " did not report execution_identity");
+            }
+            for (std::size_t r = 0; r < states.size(); ++r) {
+                if (states[r].cluster.group.empty()) continue;
+                for (std::size_t j = r + 1; j < states.size(); ++j) {
+                    if (states[j].cluster.group != states[r].cluster.group) continue;
+                    if (states[j].execution_identity != states[r].execution_identity)
+                        throw std::invalid_argument(replica_label(config_.replicas[j]) +
+                            " executes a different pack, tier, numerical profile or lever set than " +
+                            replica_label(config_.replicas[r]) + " in cluster group '" + states[r].cluster.group +
+                            "' (execution_identity differs)");
+                }
+            }
+        }
+    } else {
+        // One execution per placement: a request must return the same tokens whichever worker serves it. A pair launch
+        // requires the identity; otherwise it is required as soon as one worker publishes it.
+        const bool published = std::any_of(states.begin(), states.end(),
+            [](const ReplicaState& state) { return !state.execution_identity.empty(); });
+        if (published || config_.pair || config_.cluster) {
+            for (std::size_t r = 0; r < states.size(); ++r) {
+                if (states[r].execution_identity.empty())
+                    throw std::invalid_argument(replica_label(config_.replicas[r]) + " did not report execution_identity");
+                if (states[r].execution_identity != states.front().execution_identity)
+                    throw std::invalid_argument(replica_label(config_.replicas[r]) +
+                        " executes a different pack, tier, numerical profile or lever set than " +
+                        replica_label(config_.replicas.front()) + " (execution_identity differs)");
+            }
+            execution = states.front().execution_identity;
+        }
     }
+    std::vector<AdmittedGroupRole> roles;
+    bool has_group = false;
     if (config_.cluster) {
-        if (execution != config_.cluster->execution_identity)
+        if (!config_.allow_heterogeneous && execution != config_.cluster->execution_identity)
             throw std::invalid_argument("adaptive cluster: calibration does not match worker execution_identity");
         if (!cluster_members_compatible(*config_.cluster, states))
             throw std::invalid_argument("adaptive cluster: incompatible worker group, ranks or tier");
-        admitted_group_ = states.front().cluster.group;
-        first_rank_ = states.front().cluster.rank;
+        roles.resize(states.size());
+        for (std::size_t r = 0; r < states.size(); ++r) {
+            roles[r].group = states[r].cluster.group;
+            roles[r].rank = states[r].cluster.rank;
+            if (!roles[r].group.empty()) {
+                roles[r].execution_identity = states[r].execution_identity;
+                has_group = true;
+            }
+        }
     }
     ++status_sweep_;
     admitted_execution_ = std::move(execution);
+    admitted_model_ = std::move(model);
+    admitted_roles_ = std::move(roles);
+    has_admitted_group_ = has_group;
     connect_hosts_ = std::move(connect_hosts);
     states_ = std::move(states);
 }
@@ -353,6 +438,7 @@ void ReplicaProxy::refresh() {
             const std::lock_guard lock(mutex_);
             const bool replaced = states_[r].worker_instance_id != next.worker_instance_id;
             if ((states_[r].healthy && !next.healthy) || replaced) router_.forget(r);
+            else sync_prefix_evictions(r, states_[r], next);
             if (states_[r].healthy != next.healthy || replaced)
                 ++generations_[r];
             next.ewma_ms_per_token = router_.ewma_ms_per_token(r);
@@ -377,15 +463,6 @@ void ReplicaProxy::refresh() {
     // Publish one sweep together so a changed identity cannot temporarily add a duplicate load slot.
     const std::lock_guard lock(mutex_);
     ++status_sweep_;
-    if (config_.cluster) {
-        const auto& first = next.front().cluster;
-        if (!cluster_members_compatible(*config_.cluster, next) || first.group != admitted_group_ ||
-            (!admitted_group_.empty() && (first.rank != first_rank_ ||
-                std::any_of(next.begin(), next.end(), [&](const auto& worker) {
-                    return !worker.healthy || worker.execution_identity != admitted_execution_ || worker.worker_instance_id.empty();
-                }))))
-            for (auto& worker : next) worker.healthy = false;
-    }
     for (std::size_t r = 0; r < next.size(); ++r) {
         auto& state = next[r];
         const auto& id = state.worker_instance_id;
@@ -393,10 +470,61 @@ void ReplicaProxy::refresh() {
                 return peer.worker_instance_id == id;
             }) > 1)
             state.healthy = false;
-        // A replaced worker is routable only with the admitted execution (same pack, tier, numerics, levers).
+        // A replaced worker is routable only with the admitted execution (same pack, tier, numerics, levers),
+        // or with the admitted model in opt-in heterogeneous mode.
         if (!admitted_execution_.empty() && state.execution_identity != admitted_execution_) state.healthy = false;
+        if (!admitted_model_.empty() && state.model_id != admitted_model_) state.healthy = false;
+        if (config_.cluster && config_.allow_heterogeneous && state.execution_identity.empty()) state.healthy = false;
+    }
+    if (config_.cluster) {
+        if (admitted_roles_.size() != next.size()) {
+            for (auto& worker : next) worker.healthy = false;
+        } else {
+            // Standalone workers must remain standalone (cannot silently join a group on refresh).
+            for (std::size_t r = 0; r < next.size(); ++r) {
+                if (admitted_roles_[r].group.empty() && !next[r].cluster.group.empty()) {
+                    next[r].healthy = false;
+                    next[r].cluster = {};
+                }
+            }
+            // Validate each admitted cluster group independently: exact (group, rank, tier, execution_identity)
+            // immutability and health for every member (including followers 1..K-1), without letting an unhealthy
+            // standalone worker mark a healthy TP group unhealthy.
+            std::vector<bool> checked_group(next.size(), false);
+            for (std::size_t r = 0; r < next.size(); ++r) {
+                if (checked_group[r] || admitted_roles_[r].group.empty()) continue;
+                const auto& group = admitted_roles_[r].group;
+                std::vector<std::size_t> members;
+                bool group_ok = true;
+                for (std::size_t j = r; j < next.size(); ++j) {
+                    if (admitted_roles_[j].group != group) continue;
+                    checked_group[j] = true;
+                    members.push_back(j);
+                    const auto& w = next[j];
+                    if (!w.healthy || w.cluster.group != admitted_roles_[j].group ||
+                        w.cluster.rank != admitted_roles_[j].rank || w.cluster.tier != config_.cluster->tier ||
+                        w.execution_identity != admitted_roles_[j].execution_identity) {
+                        group_ok = false;
+                    }
+                }
+                if (!group_ok) {
+                    for (const std::size_t m : members) {
+                        next[m].healthy = false;
+                        next[m].cluster = {};
+                    }
+                }
+            }
+            if (!cluster_members_compatible(*config_.cluster, next)) {
+                for (auto& worker : next) worker.healthy = false;
+            }
+        }
+    }
+    for (std::size_t r = 0; r < next.size(); ++r) {
+        auto& state = next[r];
+        const auto& id = state.worker_instance_id;
         const bool replaced = states_[r].worker_instance_id != id;
         if ((states_[r].healthy && !state.healthy) || replaced) router_.forget(r);
+        else sync_prefix_evictions(r, states_[r], state);
         if (states_[r].healthy != state.healthy || replaced) ++generations_[r];
         state.ewma_ms_per_token = router_.ewma_ms_per_token(r);
         state.ewma_prefill_ms_per_ktok = router_.ewma_prefill_ms_per_ktok(r);
@@ -442,6 +570,11 @@ Json ReplicaProxy::status() const {
         if (!s.execution_identity.empty()) row.set("execution_identity", Json(s.execution_identity));
         if (!admitted_execution_.empty() && s.execution_identity != admitted_execution_)
             row.set("refusal", Json("execution_identity differs from the admitted workers"));
+        else if (r < admitted_roles_.size() && !admitted_roles_[r].execution_identity.empty() &&
+                 s.execution_identity != admitted_roles_[r].execution_identity)
+            row.set("refusal", Json("execution_identity differs from the admitted cluster group"));
+        else if (!admitted_model_.empty() && s.model_id != admitted_model_)
+            row.set("refusal", Json("model differs from the admitted workers"));
         row.set("capacity", std::move(capacity));
         if (config_.cluster) {
             row.set("phase_prompt_rows", s.phase_prompt_rows);
@@ -461,6 +594,8 @@ Json ReplicaProxy::status() const {
         row.set("by_prefix", Json(counters_[r].by_prefix));
         row.set("by_load", Json(counters_[r].by_load));
         row.set("by_fanout", Json(counters_[r].by_fanout));
+        row.set("prefix_eviction_epoch", Json(s.prefix_eviction_epoch));
+        row.set("prefix_evictions_synced", Json(counters_[r].prefix_evictions_synced));
         replicas.as_array().push_back(std::move(row));
     }
     Json out = Json::object();
@@ -477,7 +612,9 @@ Json ReplicaProxy::status() const {
         out.set("adaptive_cluster", std::move(stats));
     }
     if (config_.pair) out.set("pair_decode", Json("replica"));
+    out.set("allow_heterogeneous", Json(config_.allow_heterogeneous));
     if (!admitted_execution_.empty()) out.set("execution_identity", Json(admitted_execution_));
+    if (!admitted_model_.empty()) out.set("model", Json(admitted_model_));
     out.set("retried_before_send", Json(retried_.load()));
     if (config_.work != WorkPolicy::count) out.set("work_aware", Json(true));
     out.set("work_policy", Json(std::string(work_policy_name(config_.work))));
@@ -490,6 +627,7 @@ Json ReplicaProxy::status() const {
     out.set("policy_preset", Json(config_.policy_preset));
     out.set("idle_peer_guard", Json(config_.idle_peer_guard));
     out.set("slot_cap", Json(config_.slot_cap));
+    out.set("session_escape_when_full", Json(config_.session_escape_when_full));
     out.set("cohort_dilation", Json(config_.cohort_dilation));
     // Speeds are measured on SSE generation streams only (token events); other generations give no sample.
     out.set("estimator_source", Json(config_.work == WorkPolicy::priced ? "sse-token-events" : "off"));
@@ -502,16 +640,99 @@ Json ReplicaProxy::status() const {
     return out;
 }
 
+std::string ReplicaProxy::metrics() const {
+    const auto prom_label = [](std::string_view v) {
+        std::string out;
+        out.reserve(v.size());
+        for (const char c : v) {
+            if (c == '\\' || c == '"') { out.push_back('\\'); out.push_back(c); }
+            else if (c == '\n') out += "\\n";
+            else out.push_back(c);
+        }
+        return out;
+    };
+    const std::lock_guard lock(mutex_);
+    std::uint64_t healthy = 0;
+    for (const auto& s : states_) healthy += s.healthy ? 1U : 0U;
+    std::ostringstream m;
+    const auto metric = [&](const char* name, const char* help, const char* type, auto value) {
+        m << "# HELP " << name << ' ' << help << "\n# TYPE " << name << ' ' << type << '\n' << name << ' ' << value << '\n';
+    };
+    metric("strix_router_replicas", "Configured replica count.", "gauge", states_.size());
+    metric("strix_router_replicas_healthy", "Healthy replica count.", "gauge", healthy);
+    metric("strix_router_status_sweeps_total", "Completed replica status refresh sweeps.", "counter", status_sweep_);
+    metric("strix_router_queue_waiting", "Requests currently queued waiting for a replica slot.", "gauge",
+           static_cast<std::uint64_t>(queue_.queued()));
+    metric("strix_router_queued_requests_total", "Total requests that entered the router queue.", "counter", queued_total_.load());
+    metric("strix_router_queue_timeouts_total", "Queued requests that timed out waiting for a slot.", "counter",
+           queue_timeouts_.load());
+    metric("strix_router_queue_rejected_total", "Requests rejected because the router queue was full.", "counter",
+           queue_rejected_.load());
+    metric("strix_router_unplaced_total", "Requests that could not be placed on any replica.", "counter", unplaced_.load());
+    metric("strix_router_retried_before_send_total", "Requests retried on another replica before sending bytes.", "counter",
+           retried_.load());
+    metric("strix_router_unmeasured_generations_total", "Non-SSE generation requests not timed by the router estimator.", "counter",
+           unmeasured_.load());
+
+    const auto per_replica = [&](const char* name, const char* help, const char* type, auto fn) {
+        m << "# HELP " << name << ' ' << help << "\n# TYPE " << name << ' ' << type << '\n';
+        for (std::size_t r = 0; r < states_.size(); ++r) {
+            const std::string ep = prom_label(config_.replicas[r].host + ":" + std::to_string(config_.replicas[r].port));
+            m << name << "{replica=\"" << r << "\",endpoint=\"" << ep << "\"} " << fn(r) << '\n';
+        }
+    };
+    per_replica("strix_router_replica_healthy", "1 if replica is healthy, 0 otherwise.", "gauge",
+                [&](std::size_t r) { return states_[r].healthy ? 1 : 0; });
+    per_replica("strix_router_replica_inflight", "Requests currently in flight to replica.", "gauge",
+                [&](std::size_t r) { return router_.inflight(r); });
+    per_replica("strix_router_replica_decode_inflight", "Decode slots currently in flight to replica.", "gauge",
+                [&](std::size_t r) { return router_.decode_slots_inflight(r); });
+    per_replica("strix_router_replica_forwarded_total", "Requests forwarded to replica.", "counter",
+                [&](std::size_t r) { return counters_[r].forwarded; });
+    per_replica("strix_router_replica_failed_total", "Requests that failed on replica.", "counter",
+                [&](std::size_t r) { return counters_[r].failed; });
+    per_replica("strix_router_replica_slots_busy", "Busy slots reported by replica.", "gauge",
+                [&](std::size_t r) { return states_[r].capacity.slots_busy; });
+    per_replica("strix_router_replica_slots", "Total slots reported by replica.", "gauge",
+                [&](std::size_t r) { return states_[r].capacity.slots_total; });
+    per_replica("strix_router_replica_queue_depth", "Queue depth reported by replica.", "gauge",
+                [&](std::size_t r) { return states_[r].capacity.queue_depth; });
+    return m.str();
+}
+
 void ReplicaProxy::handle(const HttpRequest& request, HttpResponseWriter& response) {
-    if (request.method == "GET" && (request.path == "/" || request.path == "/dashboard")) {
-        response.send(200, "text/html; charset=utf-8", dashboard_html(), {{"Cache-Control", "no-store"}});
+    const bool is_get = request.method == "GET" || request.method == "HEAD";
+    if (is_get && (request.path == "/" || request.path == "/dashboard")) {
+        response.send(200, "text/html; charset=utf-8", dashboard_html(),
+                      {{"Cache-Control", "no-store"},
+                       {"X-Frame-Options", "DENY"},
+                       {"X-Content-Type-Options", "nosniff"},
+                       {"Referrer-Policy", "no-referrer"}});
         return;
     }
-    if (request.method == "GET" && (request.path == "/router/status" || request.path == "/status")) {
+    if (request.path == "/dashboard/bench.js") {
+        if (!is_get) {
+            response.send(405, "application/json",
+                          error_body("invalid_request_error", "method not allowed: " + request.method + " " + request.path),
+                          {{"Allow", "GET, HEAD"}});
+            return;
+        }
+        response.send(200, "application/javascript; charset=utf-8", dashboard_bench_js(),
+                      {{"Cache-Control", "no-store"},
+                       {"X-Frame-Options", "DENY"},
+                       {"X-Content-Type-Options", "nosniff"},
+                       {"Referrer-Policy", "no-referrer"}});
+        return;
+    }
+    if (is_get && request.path == "/metrics") {
+        response.send(200, "text/plain; version=0.0.4; charset=utf-8", metrics());
+        return;
+    }
+    if (is_get && (request.path == "/router/status" || request.path == "/status")) {
         response.send(200, "application/json", status().dump());
         return;
     }
-    if (request.method == "GET" && (request.path == "/health" || request.path == "/v1/health")) {
+    if (is_get && (request.path == "/health" || request.path == "/v1/health")) {
         std::uint64_t healthy = 0;
         for (const auto& s : states()) healthy += s.healthy ? 1U : 0U;
         Json out = Json::object();
@@ -535,8 +756,24 @@ ReplicaProxy::Placed ReplicaProxy::place(RouteRequest& route, std::uint64_t excl
         placed.stale = true;
         return placed;
     }
-    placed.replica = router_.place(route, states_, excluded, drain);
-    placed.reason = router_.last_reason();
+    if (route.holds_slot && ring_leased_mask_ != 0U) {
+        const auto effective_states = apply_ring_lease_capacity(states_, ring_leased_mask_);
+        const std::uint64_t effective_excluded = config_.slot_cap ? excluded : (excluded | ring_leased_mask_);
+        placed.replica = router_.place(route, effective_states, effective_excluded, drain);
+        placed.reason = router_.last_reason();
+        if (!config_.slot_cap && placed.replica == kNoReplica && placed.reason == RouteReason::none) {
+            for (std::uint32_t r = 0; r < states_.size() && r < 64U; ++r) {
+                if (states_[r].healthy && ((excluded >> r) & 1U) == 0U &&
+                    ((ring_leased_mask_ >> r) & 1U) != 0U) {
+                    placed.reason = RouteReason::saturated;
+                    break;
+                }
+            }
+        }
+    } else {
+        placed.replica = router_.place(route, states_, excluded, drain);
+        placed.reason = router_.last_reason();
+    }
     if (placed.replica != kNoReplica) {
         route.kv_bytes_required = estimated_kv_bytes(route, states_[placed.replica]);
         // The ledger is charged. Keep rollback under the placement lock
@@ -547,12 +784,20 @@ ReplicaProxy::Placed ReplicaProxy::place(RouteRequest& route, std::uint64_t excl
 #endif
             placed.generation = generations_[placed.replica];
             placed.expect_worker = states_[placed.replica].worker_instance_id;
+            placed.expect_execution = !admitted_execution_.empty()
+                ? admitted_execution_
+                : (config_.cluster ? states_[placed.replica].execution_identity : std::string{});
             if (config_.cluster && route.holds_slot) {
                 placed.mode = router_.cluster_counters().last.mode;
                 placed.group = states_[placed.replica].cluster.group;
                 if (!placed.group.empty()) {
                     placed.ownership = placed.mode == ClusterExecutionMode::lockstep_pair ? "joint" : "local";
-                    placed.peer = states_.at(1U - placed.replica).worker_instance_id;
+                    std::size_t peer_idx = kNoReplica;
+                    for (std::size_t j = 0; j < states_.size(); ++j) {
+                        if (j == placed.replica || states_[j].cluster.group != placed.group) continue;
+                        if (peer_idx == kNoReplica || states_[j].cluster.rank == 0) peer_idx = j;
+                    }
+                    if (peer_idx != kNoReplica) placed.peer = states_[peer_idx].worker_instance_id;
                 }
             }
         } catch (...) {
@@ -565,7 +810,7 @@ ReplicaProxy::Placed ReplicaProxy::place(RouteRequest& route, std::uint64_t excl
 }
 
 HttpClientRequest ReplicaProxy::outgoing(const HttpRequest& request, std::size_t replica,
-    const std::string& expect_worker) const {
+    const std::string& expect_worker, const std::string& expect_execution) const {
     HttpClientRequest out;
     out.host = config_.replicas[replica].host;
     out.port = config_.replicas[replica].port;
@@ -577,6 +822,7 @@ HttpClientRequest ReplicaProxy::outgoing(const HttpRequest& request, std::size_t
     out.idle_timeout_ms = config_.idle_timeout_ms;
     for (const auto& h : request.headers)
         if (!hop_by_hop(h.first) && h.first != kExpectWorkerHeader && h.first != kExpectExecutionHeader &&
+            h.first != kPrefixBlockBytesHeader &&
             h.first != kClusterOwnershipHeader && h.first != kClusterPeerHeader && h.first != kClusterGroupHeader &&
             h.first != kAdmittedOwnershipHeader && h.first != kAdmittedEpochHeader)
             out.headers.push_back(h);
@@ -584,7 +830,9 @@ HttpClientRequest ReplicaProxy::outgoing(const HttpRequest& request, std::size_t
     // here and executes the admitted identity, and refuses (409 + x-strix-refusal) before any work otherwise.
     // This covers a restart or replacement at the same socket between status sweeps.
     if (!expect_worker.empty()) out.headers.emplace_back(std::string(kExpectWorkerHeader), expect_worker);
-    if (!admitted_execution_.empty()) out.headers.emplace_back(std::string(kExpectExecutionHeader), admitted_execution_);
+    if (!expect_execution.empty()) out.headers.emplace_back(std::string(kExpectExecutionHeader), expect_execution);
+    if (config_.block_bytes != 0U)
+        out.headers.emplace_back(std::string(kPrefixBlockBytesHeader), std::to_string(config_.block_bytes));
     return out;
 }
 
@@ -601,14 +849,20 @@ void ReplicaProxy::delete_session(const HttpRequest& request, HttpResponseWriter
         std::size_t replica;
         std::uint64_t generation;
         std::string expect_worker;
+        std::string expect_execution;
     };
     std::vector<Target> targets;
     std::size_t holder = kNoReplica;
     {
         const std::lock_guard lock(mutex_);
         holder = router_.session_replica(session);
-        for (std::size_t r = 0; r < states_.size(); ++r)
-            if (states_[r].healthy) targets.push_back({r, generations_[r], states_[r].worker_instance_id});
+        for (std::size_t r = 0; r < states_.size(); ++r) {
+            if (!states_[r].healthy) continue;
+            const std::string expect_exec = !admitted_execution_.empty()
+                ? admitted_execution_
+                : (config_.cluster ? states_[r].execution_identity : std::string{});
+            targets.push_back({r, generations_[r], states_[r].worker_instance_id, expect_exec});
+        }
     }
     if (targets.empty()) {
         ++unplaced_;
@@ -625,7 +879,7 @@ void ReplicaProxy::delete_session(const HttpRequest& request, HttpResponseWriter
     std::string failure;
     // One replica after the other, to the end: a client that leaves does not stop a delete half way.
     for (const auto& target : targets) {
-        const auto out = outgoing(request, target.replica, target.expect_worker);
+        const auto out = outgoing(request, target.replica, target.expect_worker, target.expect_execution);
         Answer answer;
         answer.replica = target.replica;
         bool refused = false, unverified = false;
@@ -712,15 +966,34 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
     {
         const std::lock_guard lock(mutex_);
         kv_per_token = kv_bytes_per_token();
-        if (generates_tokens && config_.cluster && !admitted_group_.empty() && route.session_key.empty() &&
+        if (generates_tokens && config_.cluster && has_admitted_group_ && route.session_key.empty() &&
             !route.media_parts && route.prompt_tokens && route.prompt_tokens < config_.cluster->long_prefill_tokens) {
             batch.estimated_tokens = route.estimated_tokens;
-            bool idle = true;
-            for (std::size_t r = 0; r < states_.size(); ++r) {
+            const auto worker_idle = [&](std::size_t r) {
                 const auto& s = states_[r];
-                idle &= s.healthy && !s.capacity.slots_busy && !s.capacity.queue_depth && !router_.inflight(r);
+                const bool ring_leased = r < 64U && ((ring_leased_mask_ >> r) & 1U) != 0U;
+                return s.healthy && !ring_leased && !s.capacity.slots_busy && !s.capacity.queue_depth && !router_.inflight(r);
+            };
+            bool any_healthy_busy = false;
+            for (std::size_t r = 0; r < states_.size(); ++r) {
+                if (states_[r].healthy && !worker_idle(r)) { any_healthy_busy = true; break; }
             }
-            if (idle) batch.gather = std::chrono::milliseconds(config_.cluster->arrival_gather_ms);
+            bool any_group_ready = false;
+            if (!any_healthy_busy && admitted_roles_.size() == states_.size()) {
+                std::vector<bool> checked(states_.size(), false);
+                for (std::size_t r = 0; r < states_.size(); ++r) {
+                    if (checked[r] || admitted_roles_[r].group.empty()) continue;
+                    const auto& g = admitted_roles_[r].group;
+                    bool all_idle = true;
+                    for (std::size_t j = r; j < states_.size(); ++j) {
+                        if (admitted_roles_[j].group != g) continue;
+                        checked[j] = true;
+                        all_idle &= worker_idle(j);
+                    }
+                    if (all_idle) { any_group_ready = true; break; }
+                }
+            }
+            if (any_group_ready) batch.gather = std::chrono::milliseconds(config_.cluster->arrival_gather_ms);
         }
         if (max_queued == ReplicaProxyConfig::kAutoMaxQueued) {
             std::uint64_t slots = 0;
@@ -785,7 +1058,7 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
             }
             ~Placement() { release(); }
         } placement{*this, replica, route};
-        auto out = outgoing(request, replica, expect_worker);
+        auto out = outgoing(request, replica, expect_worker, placed.expect_execution);
         if (!placed.ownership.empty()) {
             out.headers.emplace_back(std::string(kClusterOwnershipHeader), placed.ownership);
             out.headers.emplace_back(std::string(kClusterPeerHeader), placed.peer);
@@ -845,13 +1118,22 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
                             unverified = true;
                             return false;
                         }
-                        if (generations_[replica] == generation && states_[1U - replica].worker_instance_id == placed.peer) {
-                            const auto leader = states_[replica].cluster.rank == 0 ? replica : 1U - replica;
+                        bool peer_match = false;
+                        std::size_t leader = kNoReplica;
+                        for (std::size_t j = 0; j < states_.size(); ++j) {
+                            if (states_[j].cluster.group != placed.group) continue;
+                            if (states_[j].cluster.rank == 0) leader = j;
+                            if (j != replica && states_[j].worker_instance_id == placed.peer) peer_match = true;
+                        }
+                        if (generations_[replica] == generation && peer_match && leader != kNoReplica) {
                             router_.confirm_ownership(leader, placed.ownership == "joint", epoch);
                         }
                     }
-                    ++acknowledged_[static_cast<std::size_t>(placed.mode)];
-                    headers.emplace_back("X-Strix-Cluster-Mode", cluster_mode_name(placed.mode));
+                    const auto executed_mode = placed.mode == ClusterExecutionMode::asymmetric_dp_with_prefill_offload
+                        ? ClusterExecutionMode::replicated_dp
+                        : placed.mode;
+                    ++acknowledged_[static_cast<std::size_t>(executed_mode)];
+                    headers.emplace_back("X-Strix-Cluster-Mode", cluster_mode_name(executed_mode));
                 }
             }
             content_type = head.header("content-type");
@@ -981,6 +1263,729 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
                 {{"X-Strix-Replica", std::to_string(replica)}});
         return;
     }
+}
+
+std::uint32_t ReplicaProxy::healthy_slots() const {
+    const std::lock_guard lock(mutex_);
+    std::uint64_t total = 0;
+    for (const auto& s : states_) {
+        if (s.healthy) total += s.capacity.slots_total;
+    }
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(total, UINT32_MAX));
+}
+
+std::uint32_t ReplicaProxy::skeleton_cluster_slots() const {
+    const std::lock_guard lock(mutex_);
+    std::size_t healthy_count = 0;
+    std::uint64_t total = 0;
+    for (const auto& s : states_) {
+        if (s.healthy) {
+            ++healthy_count;
+            total += s.capacity.slots_total;
+        }
+    }
+    if (healthy_count < 2U) return 0U;
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(total, UINT32_MAX));
+}
+
+RingLeaseGuard::RingLeaseGuard(ReplicaProxy* proxy, std::size_t primary, std::size_t peer,
+                               std::uint64_t primary_gen, std::uint64_t peer_gen) noexcept
+    : proxy_(proxy), primary_(primary), peer_(peer),
+      primary_generation_(primary_gen), peer_generation_(peer_gen),
+      held_mask_((proxy && primary < 64U && peer < 64U) ? ((1ULL << primary) | (1ULL << peer)) : 0U) {}
+
+RingLeaseGuard::RingLeaseGuard(RingLeaseGuard&& other) noexcept
+    : proxy_(std::exchange(other.proxy_, nullptr)),
+      primary_(std::exchange(other.primary_, kNoReplica)),
+      peer_(std::exchange(other.peer_, kNoReplica)),
+      primary_generation_(std::exchange(other.primary_generation_, 0U)),
+      peer_generation_(std::exchange(other.peer_generation_, 0U)),
+      held_mask_(std::exchange(other.held_mask_, 0U)) {}
+
+RingLeaseGuard& RingLeaseGuard::operator=(RingLeaseGuard&& other) noexcept {
+    if (this == &other) return *this;
+    release();
+    proxy_ = std::exchange(other.proxy_, nullptr);
+    primary_ = std::exchange(other.primary_, kNoReplica);
+    peer_ = std::exchange(other.peer_, kNoReplica);
+    primary_generation_ = std::exchange(other.primary_generation_, 0U);
+    peer_generation_ = std::exchange(other.peer_generation_, 0U);
+    held_mask_ = std::exchange(other.held_mask_, 0U);
+    return *this;
+}
+
+RingLeaseGuard::~RingLeaseGuard() {
+    release();
+}
+
+bool RingLeaseGuard::release_peer() noexcept {
+    if (!proxy_ || peer_ >= 64U) return false;
+    const std::uint64_t bit = 1ULL << peer_;
+    if ((held_mask_ & bit) == 0U) return false;
+    held_mask_ &= ~bit;
+    proxy_->release_ring_lease_bits(bit);
+    if (held_mask_ == 0U) proxy_ = nullptr;
+    return true;
+}
+
+void RingLeaseGuard::release() noexcept {
+    if (!proxy_ || held_mask_ == 0U) {
+        proxy_ = nullptr;
+        held_mask_ = 0U;
+        return;
+    }
+    const std::uint64_t mask = std::exchange(held_mask_, 0U);
+    ReplicaProxy* proxy = std::exchange(proxy_, nullptr);
+    proxy->release_ring_lease_bits(mask);
+}
+
+void ReplicaProxy::release_ring_lease_bits(std::uint64_t mask) noexcept {
+    if (mask == 0U) return;
+    const std::lock_guard lock(mutex_);
+    if ((ring_leased_mask_ & mask) == 0U) return;
+    ring_leased_mask_ &= ~mask;
+    capacity_changed();
+}
+
+RingLeaseGuard ReplicaProxy::try_acquire_ring_lease(std::size_t primary, std::size_t peer) {
+    if (primary == peer || primary >= 64U || peer >= 64U) return {};
+    const std::uint64_t pair_mask = (1ULL << primary) | (1ULL << peer);
+    const std::lock_guard lock(mutex_);
+    if (primary >= states_.size() || peer >= states_.size()) return {};
+    if ((ring_leased_mask_ & pair_mask) != 0U) return {};
+    const auto node_idle = [&](std::size_t r) {
+        const auto& s = states_[r];
+        if (!s.healthy || s.capacity.slots_total == 0U) return false;
+        if (router_.inflight(r) != 0U) return false;
+        const std::uint64_t external_busy = s.routed_at_probe
+            ? (s.capacity.slots_busy > *s.routed_at_probe ? s.capacity.slots_busy - *s.routed_at_probe : 0U)
+            : s.capacity.slots_busy;
+        return external_busy == 0U && s.capacity.queue_depth == 0U;
+    };
+    if (!node_idle(primary) || !node_idle(peer)) return {};
+    ring_leased_mask_ |= pair_mask;
+    return RingLeaseGuard(this, primary, peer, generations_[primary], generations_[peer]);
+}
+
+std::uint64_t ReplicaProxy::ring_leased_mask() const noexcept {
+    const std::lock_guard lock(mutex_);
+    return ring_leased_mask_;
+}
+
+BranchDispatchFn make_cluster_branch_dispatch(ClusterBranchDispatchOptions options) {
+    struct Shared {
+        explicit Shared(ClusterBranchDispatchOptions o) : opts(std::move(o)) {}
+        ClusterBranchDispatchOptions opts;
+        std::mutex fallback_mutex;
+        std::mutex& lock_ref() noexcept { return opts.router_mutex ? *opts.router_mutex : fallback_mutex; }
+    };
+    auto shared = std::make_shared<Shared>(std::move(options));
+    return [shared](std::size_t branch_index, GenerationJob job) -> std::shared_ptr<GenerationTicket> {
+        auto& opts = shared->opts;
+        const auto is_local_leased = [&]() -> bool {
+            if (opts.local_replica == kNoReplica || opts.local_replica >= 64U || !opts.leased_mask_provider) {
+                return false;
+            }
+            const std::lock_guard lock(shared->lock_ref());
+            return ((opts.leased_mask_provider() >> opts.local_replica) & 1U) != 0U;
+        };
+        if (!opts.router || !opts.states_provider || (!opts.worker_dispatch && !opts.local_queue)) {
+            return (opts.local_queue && !is_local_leased()) ? opts.local_queue->submit(std::move(job)) : nullptr;
+        }
+        const std::vector<ReplicaState> states = opts.states_provider();
+        if (states.size() != opts.router->replicas()) {
+            return (opts.local_queue && !is_local_leased()) ? opts.local_queue->submit(std::move(job)) : nullptr;
+        }
+        std::size_t healthy_count = 0;
+        for (const auto& s : states) {
+            if (s.healthy) ++healthy_count;
+        }
+        // Single-node fallback: fewer than 2 healthy workers keeps exact local GenerationQueue path,
+        // unless local_replica is currently held by an active ring lease.
+        if (healthy_count < 2U && opts.local_queue != nullptr && !is_local_leased()) {
+            return opts.local_queue->submit(std::move(job));
+        }
+        if (healthy_count == 0U) {
+            return nullptr;
+        }
+
+        RouteRequest route;
+        route.prompt_tokens = job.prompt.size();
+        route.estimated_tokens = static_cast<std::uint64_t>(job.prompt.size()) + job.max_tokens;
+        route.holds_slot = true;
+        route.local_only = true;
+        route.full_prompt = true;
+        // Keep prompt_bytes and session_key empty so ReplicaRouter spreads sibling Skeleton
+        // branches evenly across all healthy DP2/DPN workers by least load.
+
+        std::uint64_t excluded = 0;
+        const std::size_t max_attempts = states.size();
+        for (std::size_t attempt = 0; attempt < max_attempts; ++attempt) {
+            std::size_t replica = kNoReplica;
+            bool replica_leased = false;
+            {
+                const std::lock_guard lock(shared->lock_ref());
+                const std::uint64_t leased = opts.leased_mask_provider ? opts.leased_mask_provider() : 0U;
+                if (leased != 0U) {
+                    const auto effective_states = apply_ring_lease_capacity(states, leased);
+                    replica = opts.router->place(route, effective_states, excluded);
+                } else {
+                    replica = opts.router->place(route, states, excluded);
+                }
+                if (replica != kNoReplica && replica < 64U && ((leased >> replica) & 1U) != 0U) {
+                    opts.router->finished(replica, route);
+                    if (opts.on_capacity_changed) opts.on_capacity_changed();
+                    replica_leased = true;
+                }
+            }
+            if (replica_leased) {
+                excluded |= (1ULL << replica);
+                continue;
+            }
+            if (replica == kNoReplica) return nullptr;
+
+            auto release_slot = [shared, replica, route]() noexcept {
+                const std::lock_guard lock(shared->lock_ref());
+                shared->opts.router->finished(replica, route);
+                if (shared->opts.on_capacity_changed) shared->opts.on_capacity_changed();
+            };
+
+            std::shared_ptr<GenerationTicket> worker_ticket;
+            try {
+                if (replica == opts.local_replica && opts.local_queue != nullptr) {
+                    if (!is_local_leased()) {
+                        worker_ticket = opts.local_queue->submit(job);
+                    }
+                } else if (opts.worker_dispatch) {
+                    GenerationJob remote_job = job;
+                    if (opts.local_replica != kNoReplica) {
+                        remote_job.fork_frontier.reset();
+                    }
+                    worker_ticket = opts.worker_dispatch(replica, branch_index, std::move(remote_job));
+                }
+            } catch (...) {
+                release_slot();
+                throw;
+            }
+            if (!worker_ticket) {
+                release_slot();
+                if (replica < 64U) excluded |= (1ULL << replica);
+                continue;
+            }
+            struct PlacementLease {
+                PlacementLease(std::shared_ptr<GenerationTicket> t, std::function<void()> rel)
+                    : ticket(std::move(t)), on_release(std::move(rel)) {}
+                PlacementLease(const PlacementLease&) = delete;
+                PlacementLease& operator=(const PlacementLease&) = delete;
+                std::shared_ptr<GenerationTicket> ticket;
+                std::function<void()> on_release;
+                ~PlacementLease() {
+                    ticket.reset();
+                    if (on_release) on_release();
+                }
+            };
+            auto lease = std::make_shared<PlacementLease>(std::move(worker_ticket), std::move(release_slot));
+            return std::shared_ptr<GenerationTicket>(lease, lease->ticket.get());
+        }
+        return nullptr;
+    };
+}
+
+namespace {
+
+std::string build_branch_completion_json(const GenerationJob& job) {
+    Json prompt_ids = Json::array();
+    for (const auto id : job.prompt) {
+        prompt_ids.push(Json(static_cast<std::uint64_t>(id)));
+    }
+    Json body = Json::object();
+    body.set("prompt", std::move(prompt_ids));
+    body.set("max_tokens", Json(static_cast<std::uint64_t>(job.max_tokens)));
+    body.set("temperature", Json(job.sampling.temperature));
+    if (job.sampling.top_p < 1.0) body.set("top_p", Json(job.sampling.top_p));
+    if (job.sampling.top_k > 0U) body.set("top_k", Json(static_cast<std::uint64_t>(job.sampling.top_k)));
+    if (job.sampling.min_p > 0.0) body.set("min_p", Json(job.sampling.min_p));
+    if (job.sampling.seeded) body.set("seed", Json(job.sampling.seed));
+    body.set("stream", Json(true));
+    Json strix_opts = Json::object();
+    strix_opts.set("skeleton", Json("off"));
+    body.set("strix", std::move(strix_opts));
+    return body.dump();
+}
+
+void apply_completion_payload(const Json& payload,
+                              const ApiTokenizer& tokenizer,
+                              std::uint64_t prompt_tokens,
+                              GenerationTicket& ticket,
+                              GenerationStats& stats,
+                              std::string& payload_error,
+                              bool& emitted_any) {
+    if (!payload.is_object()) return;
+    if (const auto* err = payload.find("error"); err && !err->is_null()) {
+        if (err->is_object()) {
+            if (const auto* msg = err->find("message"); msg && msg->is_string() && !msg->as_string().empty()) {
+                payload_error = msg->as_string();
+            } else if (const auto* type = err->find("type"); type && type->is_string() && !type->as_string().empty()) {
+                payload_error = type->as_string();
+            } else {
+                payload_error = err->dump();
+            }
+        } else if (err->is_string() && !err->as_string().empty()) {
+            payload_error = err->as_string();
+        } else {
+            payload_error = err->dump();
+        }
+        return;
+    }
+    if (const auto* choices = payload.find("choices"); choices && choices->is_array() && !choices->as_array().empty()) {
+        const auto& choice = choices->as_array().front();
+        if (choice.is_object()) {
+            if (const auto* text = choice.find("text"); text && text->is_string() && !text->as_string().empty()) {
+                const auto ids = tokenizer.encode(text->as_string(), false);
+                if (!ids.empty()) {
+                    emitted_any = true;
+                    (void)ticket.publish_decode(prompt_tokens, ids);
+                }
+            }
+            if (const auto* finish = choice.find("finish_reason");
+                finish && finish->is_string() && !finish->as_string().empty()) {
+                stats.finish = finish->as_string();
+            }
+        }
+    }
+    if (const auto* usage = payload.find("usage"); usage && usage->is_object()) {
+        if (const auto* details = usage->find("prompt_tokens_details"); details && details->is_object()) {
+            if (const auto* cached = details->find("cached_tokens"); cached && cached->is_number()) {
+                const auto v = cached->as_int();
+                if (v >= 0) stats.cached_tokens = static_cast<std::uint64_t>(v);
+            }
+        }
+    }
+}
+
+} // namespace
+
+BranchDispatchFn ReplicaProxy::make_skeleton_branch_dispatch(
+    const ApiTokenizer& tokenizer,
+    GenerationQueue* local_queue,
+    std::size_t local_replica) {
+    ClusterBranchDispatchOptions opts;
+    opts.router = &router_;
+    opts.router_mutex = &mutex_;
+    opts.local_queue = local_queue;
+    opts.local_replica = local_replica;
+    opts.states_provider = [this] { return states(); };
+    opts.leased_mask_provider = [this]() noexcept { return ring_leased_mask_; };
+    opts.on_capacity_changed = [this] { capacity_changed(); };
+    opts.worker_dispatch = [this, &tokenizer](std::size_t replica,
+                                              std::size_t /*branch_index*/,
+                                              GenerationJob job) -> std::shared_ptr<GenerationTicket> {
+        struct TargetMetadata {
+            bool ok = false;
+            ReplicaEndpoint endpoint;
+            std::string connect_host;
+            std::string expect_worker;
+            std::string expect_execution;
+            std::string cluster_group;
+            std::string cluster_peer;
+            std::uint64_t generation = 0;
+        };
+        auto snapshot_target_locked = [this](std::size_t r) -> TargetMetadata {
+            TargetMetadata m;
+            if (r >= config_.replicas.size() || r >= states_.size() || !states_[r].healthy) return m;
+            if (r < 64U && ((ring_leased_mask_ >> r) & 1U) != 0U) return m;
+            m.ok = true;
+            m.endpoint = config_.replicas[r];
+            m.generation = r < generations_.size() ? generations_[r] : 0U;
+            if (r < connect_hosts_.size()) m.connect_host = connect_hosts_[r];
+            m.expect_worker = states_[r].worker_instance_id;
+            m.expect_execution = !admitted_execution_.empty()
+                ? admitted_execution_
+                : (config_.cluster ? states_[r].execution_identity : std::string{});
+            if (config_.cluster && !states_[r].cluster.group.empty()) {
+                m.cluster_group = states_[r].cluster.group;
+                std::size_t peer_idx = kNoReplica;
+                for (std::size_t j = 0; j < states_.size(); ++j) {
+                    if (j == r || states_[j].cluster.group != m.cluster_group) continue;
+                    if (peer_idx == kNoReplica || states_[j].cluster.rank == 0) peer_idx = j;
+                }
+                if (peer_idx != kNoReplica) m.cluster_peer = states_[peer_idx].worker_instance_id;
+            }
+            return m;
+        };
+
+        TargetMetadata initial_target;
+        std::size_t initial_healthy = 0;
+        {
+            const std::lock_guard lock(mutex_);
+            initial_target = snapshot_target_locked(replica);
+            for (const auto& s : states_) {
+                if (s.healthy) ++initial_healthy;
+            }
+        }
+        if (!initial_target.ok) return nullptr;
+
+        std::string req_body = build_branch_completion_json(job);
+        const std::uint64_t prompt_tokens = job.prompt.size();
+        const std::uint64_t max_tokens = job.max_tokens;
+        const int connect_timeout_ms = config_.connect_timeout_ms;
+        const int idle_timeout_ms = config_.idle_timeout_ms;
+
+        struct HttpBranchState {
+            std::shared_ptr<GenerationTicket> ticket = std::make_shared<GenerationTicket>();
+            std::atomic<bool> finished{false};
+        };
+        struct HttpBranchOwner {
+            std::shared_ptr<HttpBranchState> state = std::make_shared<HttpBranchState>();
+            std::thread thread;
+            ~HttpBranchOwner() {
+                if (!state->finished.load(std::memory_order_acquire)) {
+                    state->ticket->cancel();
+                }
+                if (thread.joinable()) thread.join();
+            }
+        };
+
+        auto owner = std::make_shared<HttpBranchOwner>();
+        auto state = owner->state;
+        owner->thread = std::thread([this, &tokenizer, state, replica, initial_healthy,
+                                     target = std::move(initial_target),
+                                     snapshot_target_locked = std::move(snapshot_target_locked),
+                                     req_body = std::move(req_body),
+                                     prompt_tokens, max_tokens, connect_timeout_ms, idle_timeout_ms]() mutable {
+            GenerationStats stats;
+            stats.prompt_tokens = prompt_tokens;
+            stats.finish = "stop";
+            std::string error;
+
+            RouteRequest retry_route;
+            retry_route.prompt_tokens = prompt_tokens;
+            retry_route.estimated_tokens = prompt_tokens + max_tokens;
+            retry_route.holds_slot = true;
+            retry_route.local_only = true;
+            retry_route.full_prompt = true;
+
+            struct FailoverSlotGuard {
+                ReplicaProxy& proxy;
+                const RouteRequest& route;
+                std::size_t replica = kNoReplica;
+                void arm(std::size_t r) noexcept { replica = r; }
+                void release() noexcept {
+                    if (replica == kNoReplica) return;
+                    const std::size_t r = replica;
+                    replica = kNoReplica;
+                    const std::lock_guard lock(proxy.mutex_);
+                    proxy.router_.finished(r, route);
+                    proxy.capacity_changed();
+                }
+                ~FailoverSlotGuard() { release(); }
+            } failover_slot{*this, retry_route};
+
+            std::size_t cur_replica = replica;
+            std::uint64_t excluded = 0;
+            std::size_t failover_hops = 0;
+            const std::size_t max_failover_hops = initial_healthy > 1U ? initial_healthy - 1U : 0U;
+            bool emitted_any = false;
+
+            const auto try_failover = [&]() -> bool {
+                if (emitted_any || state->ticket->cancelled() || failover_hops >= max_failover_hops) return false;
+                if (cur_replica < 64U) excluded |= (1ULL << cur_replica);
+                std::size_t next_replica = kNoReplica;
+                TargetMetadata next_target;
+                {
+                    const std::lock_guard lock(mutex_);
+                    // Release any prior in-thread failover slot before placing the next hop so
+                    // multi-hop failover never leaks intermediate router slots.
+                    if (failover_slot.replica != kNoReplica) {
+                        const std::size_t prev = failover_slot.replica;
+                        failover_slot.replica = kNoReplica;
+                        router_.finished(prev, retry_route);
+                        capacity_changed();
+                    }
+                    if (ring_leased_mask_ != 0U) {
+                        const auto effective_states = apply_ring_lease_capacity(states_, ring_leased_mask_);
+                        const std::uint64_t effective_excluded =
+                            config_.slot_cap ? excluded : (excluded | ring_leased_mask_);
+                        next_replica = router_.place(retry_route, effective_states, effective_excluded);
+                    } else {
+                        next_replica = router_.place(retry_route, states_, excluded);
+                    }
+                    if (next_replica != kNoReplica) {
+                        next_target = snapshot_target_locked(next_replica);
+                        if (!next_target.ok) {
+                            router_.finished(next_replica, retry_route);
+                            capacity_changed();
+                            next_replica = kNoReplica;
+                        }
+                    }
+                }
+                if (next_replica == kNoReplica) return false;
+                failover_slot.arm(next_replica);
+                cur_replica = next_replica;
+                target = std::move(next_target);
+                ++failover_hops;
+                ++retried_;
+                return true;
+            };
+
+            for (;;) {
+                HttpClientRequest req;
+                req.host = target.endpoint.host;
+                req.port = target.endpoint.port;
+                req.connect_host = target.connect_host;
+                req.method = "POST";
+                req.target = "/v1/completions";
+                req.body = req_body;
+                req.connect_timeout_ms = connect_timeout_ms;
+                req.idle_timeout_ms = idle_timeout_ms;
+                req.headers.emplace_back("Content-Type", "application/json");
+                req.headers.emplace_back("Accept", "text/event-stream");
+                if (!target.expect_worker.empty()) {
+                    req.headers.emplace_back(std::string(kExpectWorkerHeader), target.expect_worker);
+                }
+                if (!target.expect_execution.empty()) {
+                    req.headers.emplace_back(std::string(kExpectExecutionHeader), target.expect_execution);
+                }
+                if (!target.cluster_group.empty()) {
+                    req.headers.emplace_back(std::string(kClusterOwnershipHeader), "local");
+                    req.headers.emplace_back(std::string(kClusterPeerHeader), target.cluster_peer);
+                    req.headers.emplace_back(std::string(kClusterGroupHeader), target.cluster_group);
+                }
+
+                int status = 0;
+                bool event_stream = false;
+                bool refused = false;
+                bool ownership_declined = false;
+                bool ownership_verified = false;
+                bool unverified = false;
+                bool unverified_ownership = false;
+                std::string stream_error;
+                std::string buffered;
+                std::string sse_line;
+                std::string sse_data;
+                bool sse_has_data = false;
+                constexpr std::size_t kMaxBufferedBytes = 4ULL << 20U;
+
+                const auto dispatch_sse_event = [&] {
+                    if (!sse_has_data) return;
+                    const std::string data = std::move(sse_data);
+                    sse_data.clear();
+                    sse_has_data = false;
+                    if (data == "[DONE]") return;
+                    try {
+                        const Json payload = parse_json(data);
+                        apply_completion_payload(payload, tokenizer, prompt_tokens, *state->ticket,
+                                                 stats, stream_error, emitted_any);
+                    } catch (const std::exception&) {
+                        // Ignore malformed or non-JSON comment/progress payloads cleanly.
+                    }
+                };
+
+                HttpClientSink sink;
+                sink.cancelled = [&] { return state->ticket->cancelled(); };
+                sink.on_head = [&](const HttpClientHead& head) {
+                    status = head.status;
+                    if (status == 409 && head.header(kRefusalHeader) == kRefusalClusterOwnership) {
+                        ownership_declined = true;
+                        ownership_verified = !target.cluster_group.empty() && !target.expect_worker.empty() &&
+                            head.header(kAdmittedWorkerHeader) == target.expect_worker;
+                        return true;
+                    }
+                    if (status == 409 && head.header(kRefusalHeader) == kRefusalWorkerIdentity) {
+                        refused = true;
+                        return true;
+                    }
+                    if (status >= 200 && status < 300) {
+                        if (!target.expect_worker.empty() &&
+                            head.header(kAdmittedWorkerHeader) != target.expect_worker) {
+                            unverified = true;
+                            return false;
+                        }
+                        if (!target.cluster_group.empty() &&
+                            head.header(kAdmittedOwnershipHeader) != "local") {
+                            unverified = true;
+                            unverified_ownership = true;
+                            return false;
+                        }
+                    }
+                    const auto content_type = head.header("content-type");
+                    event_stream = std::string_view(content_type).starts_with("text/event-stream");
+                    return true;
+                };
+                sink.on_data = [&](std::string_view chunk) {
+                    if (state->ticket->cancelled()) return false;
+                    if (refused || ownership_declined || unverified) return true;
+                    if (!event_stream || status < 200 || status >= 300) {
+                        if (buffered.size() + chunk.size() <= kMaxBufferedBytes) buffered.append(chunk);
+                        return true;
+                    }
+                    for (const char c : chunk) {
+                        if (c != '\n') {
+                            if (sse_line.size() < SseTokenEvents::kMaxFrameBytes) sse_line.push_back(c);
+                            continue;
+                        }
+                        if (!sse_line.empty() && sse_line.back() == '\r') sse_line.pop_back();
+                        if (sse_line.empty()) {
+                            dispatch_sse_event();
+                            if (!stream_error.empty()) return false;
+                        } else if (sse_line.front() != ':') {
+                            const auto colon = sse_line.find(':');
+                            const auto name = std::string_view(sse_line).substr(0, colon);
+                            auto value = (colon == std::string::npos)
+                                ? std::string_view{}
+                                : std::string_view(sse_line).substr(colon + 1U);
+                            if (value.starts_with(' ')) value.remove_prefix(1);
+                            if (name == "data") {
+                                if (sse_has_data) sse_data.push_back('\n');
+                                sse_data.append(value);
+                                sse_has_data = true;
+                            }
+                        }
+                        sse_line.clear();
+                    }
+                    return !state->ticket->cancelled() && stream_error.empty();
+                };
+
+                const auto result = http_exchange(req, sink);
+                if (event_stream && sse_has_data && stream_error.empty() &&
+                    !refused && !ownership_declined && !unverified && !state->ticket->cancelled()) {
+                    dispatch_sse_event();
+                }
+
+                const bool cancelled = state->ticket->cancelled();
+                if (cancelled) {
+                    stats.finish = "cancelled";
+                    break;
+                }
+
+                if (refused || ownership_declined) {
+                    {
+                        const std::lock_guard lock(mutex_);
+                        if (refused || !ownership_verified) {
+                            (void)quarantine(cur_replica, target.generation);
+                        }
+                        if (refused) {
+                            if (cur_replica < counters_.size()) ++counters_[cur_replica].refused;
+                        } else {
+                            ++ownership_declines_;
+                            if (!ownership_verified && cur_replica < counters_.size()) {
+                                ++counters_[cur_replica].refused;
+                            }
+                        }
+                    }
+                    if (try_failover()) continue;
+                    error = refused
+                        ? ("replica " + std::to_string(cur_replica) + " refused worker identity")
+                        : ("replica " + std::to_string(cur_replica) + " declined cluster ownership");
+                    {
+                        const std::lock_guard lock(mutex_);
+                        if (cur_replica < counters_.size()) ++counters_[cur_replica].failed;
+                    }
+                    break;
+                }
+
+                if (unverified) {
+                    {
+                        const std::lock_guard lock(mutex_);
+                        (void)quarantine(cur_replica, target.generation);
+                        if (cur_replica < counters_.size()) {
+                            ++counters_[cur_replica].unverified;
+                            ++counters_[cur_replica].failed;
+                        }
+                    }
+                    error = unverified_ownership
+                        ? ("replica " + std::to_string(cur_replica) + " cluster ownership mismatch")
+                        : ("replica " + std::to_string(cur_replica) + " worker identity mismatch");
+                    break;
+                }
+
+                if (!stream_error.empty()) {
+                    error = "replica " + std::to_string(cur_replica) + " stream error: " + stream_error;
+                    {
+                        const std::lock_guard lock(mutex_);
+                        if (cur_replica < counters_.size()) {
+                            ++counters_[cur_replica].forwarded;
+                            ++counters_[cur_replica].by_load;
+                            ++counters_[cur_replica].failed;
+                        }
+                    }
+                    break;
+                }
+
+                if (!result.ok) {
+                    bool counted_fail = false;
+                    {
+                        const std::lock_guard lock(mutex_);
+                        const bool quarantined = quarantine(cur_replica, target.generation);
+                        if (!result.request_sent && quarantined && cur_replica < counters_.size()) {
+                            ++counters_[cur_replica].failed;
+                            counted_fail = true;
+                        }
+                    }
+                    if (!result.request_sent && try_failover()) continue;
+                    error = "replica " + std::to_string(cur_replica) + " failed: " + result.error;
+                    if (result.request_sent || !counted_fail) {
+                        const std::lock_guard lock(mutex_);
+                        if (cur_replica < counters_.size()) {
+                            if (result.request_sent) {
+                                ++counters_[cur_replica].forwarded;
+                                ++counters_[cur_replica].by_load;
+                            }
+                            ++counters_[cur_replica].failed;
+                        }
+                    }
+                    break;
+                }
+
+                if (status < 200 || status >= 300) {
+                    error = "replica " + std::to_string(cur_replica) + " returned HTTP " + std::to_string(status);
+                    if (!buffered.empty()) {
+                        try {
+                            const Json err_json = parse_json(buffered);
+                            if (const auto* err_obj = err_json.find("error"); err_obj && err_obj->is_object()) {
+                                if (const auto* msg = err_obj->find("message");
+                                    msg && msg->is_string() && !msg->as_string().empty()) {
+                                    error += ": " + msg->as_string();
+                                }
+                            }
+                        } catch (const std::exception&) {
+                            // Keep HTTP status error.
+                        }
+                    }
+                } else if (!event_stream && !buffered.empty()) {
+                    try {
+                        const Json payload = parse_json(buffered);
+                        apply_completion_payload(payload, tokenizer, prompt_tokens, *state->ticket,
+                                                 stats, stream_error, emitted_any);
+                        if (!stream_error.empty()) {
+                            error = "replica " + std::to_string(cur_replica) + " error: " + stream_error;
+                        }
+                    } catch (const std::exception& e) {
+                        error = std::string("replica ") + std::to_string(cur_replica) + " invalid JSON: " + e.what();
+                    }
+                }
+
+                {
+                    const std::lock_guard lock(mutex_);
+                    if (cur_replica < counters_.size()) {
+                        ++counters_[cur_replica].forwarded;
+                        ++counters_[cur_replica].by_load;
+                        if (!error.empty()) ++counters_[cur_replica].failed;
+                    }
+                }
+                break;
+            }
+
+            if (!error.empty()) {
+                stats.finish = "error";
+            }
+            failover_slot.release();
+            state->finished.store(true, std::memory_order_release);
+            state->ticket->finish(std::move(stats), std::move(error));
+        });
+        return std::shared_ptr<GenerationTicket>(owner, owner->state->ticket.get());
+    };
+    return make_cluster_branch_dispatch(std::move(opts));
 }
 
 } // namespace strix::serve

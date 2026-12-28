@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
     const unsigned W = 64, cap = a::kWindow + T;
     try {
         strix::ds41::cuda::select_device(0);
-        ca::RopeTables rope(T + 1);
+        ca::RopeFrequencies rope;
         const auto ring = dev(bytes(cap, a::kWindowEntryBytes, 512, 122, 130, true));
         const auto kv = dev(bytes(T + 1, a::kKvEntryBytes, 256, 0x20, 0x50, false));
         const auto idxc = dev(bytes(T + 1, a::kIdxEntryBytes, 64, 118, 128, false));

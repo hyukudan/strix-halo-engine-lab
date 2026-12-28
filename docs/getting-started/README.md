@@ -1,52 +1,45 @@
-# Getting started: requirements, build and run
+# Getting started
 
 [English](README.md) · [Español](README.es.md) · [Main README](../../README.md)
 
-Choose a model and backend in the [model catalog](../models/README.md) and check
-route availability in the [support matrix](../support-matrix.md). Install a
-[published package](../install.md) for your platform or build from source below.
-Use the [launcher reference](strix-cli.md) to inspect a model, plan device
-placement or preview a command. The [engine reference](engine-reference.md)
-covers native arguments and CMake options.
+Three steps from zero to local inference: **install or build**, **pull or locate a model**, and **run or serve**.
+Check route availability in the [support matrix](../support-matrix.md) and CLI details in the
+[CLI reference](strix-cli.md) and [engine reference](engine-reference.md).
+
+## 1. Download or build
+
+### Option A: Prebuilt packages
+
+Install a release package from the [installation guide](../install.md) (see the
+[prebuilt package blueprint](../releasing/prebuilt-packages.md) for current CI coverage and upcoming bundles):
+
+- **Linux (`.deb` / `.rpm` / `.tar.gz`)**: `strix` and `strix-serve` ship in **`strix-core`** with no
+  `python3-numpy` dependency (`python3-numpy` is only in `strix-tools` for `strix-bitcalc-cmp`).
+  - `/etc/strix/serve.toml` uses flat root keys for `strix-serve --serve-config` (preview with
+    `strix-serve --serve-config /etc/strix/serve.toml --print-serve-config`).
+  - The default `strix.service` systemd unit reads `/etc/strix/strix.env` (`STRIX_MODEL`, `STRIX_SERVE_ARGS`)
+    and does not read `serve.toml`.
+- **Single discrete GPU (NVIDIA RTX / CUDA)**: works implicitly without `devices.toml` or a device UUID.
+  See the [discrete GPU guide](../discrete-gpu.md) for backend and asset requirements.
 
 <a id="what-you-need"></a>
 
-## What you need
+### Requirements
 
-These are example configurations. For Qwen4 on one node, see the
-[Q4_K target and sidecar](../models/qwen4-35b-a3b.md#prepare-a-q4_k-target).
-For other models, use the requirements in their guides.
-
-| Requirement | Qwen3.8-Flash-Next | DeepSeek V4.1 Flash |
+| Target | Hardware / OS | Stack & tools |
 |---|---|---|
-| **Machines** | one Strix Halo (`gfx1151`) with **128 GB** | two Strix Halo with 128 GB each, two direct USB4 cables, the [USB4 driver series](https://github.com/hyukudan/strix-halo-usb4-driver); optionally a CUDA PC with an RTX PRO 6000 |
-| **OS / GPU stack** | Linux, ROCm/HIP (tested with ROCm core 10.1 under `/opt/rocm/core-10.1`) | same; CUDA for the optional RTX parts |
-| **Model files** | UD-Q4_K_XL GGUF (~111 GB) + Q8_0 MTP sidecar | the 2-bit expert GGUF, the 6.5-bit dense overlay, the trellis packs and the DSpark drafter ([docs/models/deepseek-v4.1/production-defaults.md](../models/deepseek-v4.1/production-defaults.md#production-identity-environment-of-both-ranks)) |
-| **Build tools** | CMake >= 3.24, Ninja, a C++20 compiler, OpenSSL development headers if enabling accelerated SHA-256 | same |
+| **1× Strix Halo (`gfx1151`)** | Linux, 128 GiB UMA | ROCm/HIP (tested with ROCm 10.1 at `/opt/rocm/core-10.1` or distro ROCm 7.1+), user in `render` and `video` groups (`/dev/kfd`, `/dev/dri`) |
+| **2× Strix Halo pair** | Two Linux nodes, two direct USB4 cables | Same + [USB4 driver series](https://github.com/hyukudan/strix-halo-usb4-driver); `strix-trellis` for MiniMax / GLM |
+| **1× NVIDIA RTX (`sm_120a`)** | Windows 11 (qualified) or Linux (compile-only) | NVIDIA driver with CUDA 13.0 support (no `devices.toml` needed for a single GPU) |
+| **Source build** | Any of the above | CMake >= 3.24, Ninja, C++20 compiler, optional OpenSSL headers (`STRIX_USE_OPENSSL_SHA256=ON`) |
 
-MiniMax needs its admitted EXL3 3.06-bpw directory and compatible local draft assets for DSpark;
-GLM needs its EXL3 4.05-bpw directory and native MTP assets. Both use two Linux Strix Halo ranks
-with the USB4 driver and trellis library. Standalone RTX needs Windows WDDM, CUDA, the admitted
-Q2/Q8 model and receipt/state/reference assets. Model manifests, conversion provenance and required
-notices are listed in [models and provenance](../reproduce.md#models-and-provenance).
-
-Kernel/IOMMU settings belong to the machine owner. Keep USB4 controllers translated; never disable
-IOMMU for speed. Record the running kernel and `amdgpu.iommu_perfopt` in timing receipts and compare
-PerfOpt on/off only on the same kernel.
-
-The command-line tools take token IDs; the HTTP servers carry the models' own tokenizers and chat templates.
+Keep USB4 controllers IOMMU-translated; never disable IOMMU for speed.
 
 <a id="build"></a>
 
-## Build
+### Option B: Build from source (Linux HIP `gfx1151`)
 
-The commands below assume Linux and `gfx1151`. Set `ROCM_PREFIX` to your HIP
-toolchain; the example path is the tested ROCm 10.1 layout. Install the OpenSSL
-development package for `STRIX_USE_OPENSSL_SHA256=ON`, or set it to `OFF` to use bundled hashing.
-
-Single-config generators (such as Ninja) default to `Release` when `CMAKE_BUILD_TYPE`
-is empty or omitted, including the standalone CUDA build. An explicit build type is
-preserved. Multi-config generators keep their configuration selection (`--config Release`).
+Single-config generators (Ninja) default to `Release` when `CMAKE_BUILD_TYPE` is omitted.
 
 ```sh
 ROCM_PREFIX=/opt/rocm/core-10.1
@@ -57,77 +50,115 @@ cmake -S . -B build -G Ninja \
   -DCMAKE_HIP_COMPILER="$ROCM_PREFIX/bin/amdclang++" \
   -DSTRIX_ENABLE_HIP_RUNTIME=ON \
   -DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON \
-  -DSTRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE=ON \
   -DSTRIX_USE_OPENSSL_SHA256=ON \
   -DBUILD_TESTING=ON
-ninja -C build strix-tokenize strix-hip-decode-token strix-serve
-ninja -C build strix-deepseek41-rank strix-deepseek41-serve   # DeepSeek (family module, STRIX_FAMILY_DEEPSEEK41=ON by default)
+ninja -C build strix strix-serve strix-tokenize strix-hip-decode-token
+ninja -C build strix-deepseek41-rank strix-deepseek41-serve   # DeepSeek (STRIX_FAMILY_DEEPSEEK41=ON by default)
 ```
 
-MiniMax and GLM also need the adopted trellis headers and archive. After the common HIP configuration,
-use a relative `TRELLIS` checkout containing `include/strix_trellis.h` and
-`build-qualification-v03/libstrix_trellis.a`:
+Verify your device environment and registered models before loading weights:
 
 ```sh
-cmake -S . -B build -DSTRIX_FAMILY_MINIMAX=ON -DSTRIX_MINIMAX_TRELLIS_DIR=TRELLIS
-ninja -C build strix-minimax-rank strix-minimax-serve
-cmake -S . -B build -DSTRIX_FAMILY_GLM5=ON -DSTRIX_GLM5_TRELLIS_DIR=TRELLIS
-ninja -C build strix-glm5-rank
+./build/strix doctor
+./build/strix models list
 ```
 
-DeepSeek production trellis API/library settings and the complete per-engine build instructions are in
-[Build each engine](../reproduce.md#build-each-engine). Configure and build both ranks identically.
-MiniMax and GLM family targets require these build options even though their execution defaults are fast.
+For MiniMax/GLM (`-DSTRIX_FAMILY_MINIMAX=ON` / `-DSTRIX_FAMILY_GLM5=ON` with `TRELLIS`), CUDA
+(`-DSTRIX_ENABLE_CUDA_DS41=ON`), and all CMake options, see [Build each engine](../reproduce.md#build-each-engine)
+and [engine-reference.md](engine-reference.md#build-options).
 
-The HIP device gate isolates the SDK's empty GCC-host `__noinline__` macro before
-including further standard-library headers. This avoids a collision with the
-`[[__gnu__::__noinline__]]` attribute used by libstdc++ 16 through `<chrono>` and
-`<format>`; no ROCm header edits or warning suppression are needed. With HIP and
-`BUILD_TESTING=ON`, build `strix-hip-host-header-tests` and run
-`ctest --test-dir build -R '^strix-hip-host-header-tests$' --output-on-failure` for
-the host-only regression (no GPU or model required).
+---
 
-The CUDA parts for the RTX PRO build separately with `-DSTRIX_ENABLE_CUDA_DS41=ON`. `ctest --test-dir build` runs
-the host and device tests (many device tests need the GPU and the model files). All CMake options are listed in
-[docs/getting-started/engine-reference.md](engine-reference.md#build-options).
+## 2. Pull or locate a model
 
-## Prepare token IDs
-
-Save plain prompt text in `prompt.txt`, then tokenize it with the same GGUF you
-will use for generation. The tokenizer emits commas, and the Qwen
-`--prompt-ids` reader expects whitespace. Use `strix-tokenize` from the package
-if you installed it.
+Inspect the pinned Hugging Face URLs, local store paths, resumable `.part` status, and SHA-256 checksums for any
+registered model:
 
 ```sh
-./build/strix-tokenize MODEL.gguf plain prompt.txt | tr ',' ' ' > prompt.ids
+strix pull qwen4-35b-a3b --plan
 ```
 
-For HTTP calibration, run the same command with `calibration.txt` and write
-`calibration.ids`. Qwen's automatic MTP startup requires at least 17 IDs
-(`wc -w < calibration.ids`). Add more representative text if the count is short.
+> **Note:** `strix pull --plan` (alias `--dry-run`) works today to inspect pinned URLs, `.part` resume state, and
+> SHA-256 expectations. The built-in network download backend is not wired yet (running `strix pull <model>` without
+> `--plan` exits 2 with the target directory and URLs unless the files are already complete). Today, download or
+> convert weights with `hf download` or place existing GGUF/pack files in a local folder (e.g.
+> `/var/lib/strix/models/`). See the [model catalog](../models/README.md) for per-model conversion and checksums.
+
+<a id="prepare-token-ids"></a>
+
+### Tokenize a prompt (CLI runs only)
+
+HTTP servers tokenize requests and apply chat templates automatically. For single-shot CLI runs, save plain text
+in `prompt.txt` and tokenize it with the same GGUF you will serve (`--prompt-ids` accepts both comma-separated
+`1,2,3` and space-separated `1 2 3` token IDs):
+
+```sh
+./build/strix-tokenize MODEL.gguf plain prompt.txt > prompt.ids
+```
+
+---
 
 <a id="run"></a>
 
-## Run
+## 3. Run or serve
 
-Start with the plain command for the selected engine: production optimizations are on by default when their model,
-shape, resource and reference guards pass, and `--print-effective-config` (standalone RTX: `--print-config`) shows the
-resolved configuration before any device work ([defaults and off switches](../methodology.md#defaults-and-off-switches)).
-See [profile defaults](../toggles.md#profiles-and-automatic-admission) for differences
-between TOML presets and native entry points. Launch arguments and assets are model-specific.
+### HTTP server (zero-file MTP startup)
 
-- [Qwen4-35B-A3B](../models/qwen4-35b-a3b.md): build the Q4_K pack, generate from the
-  [CLI](../models/qwen4-35b-a3b.md#generate-from-the-cli), or
-  [start HTTP](../models/qwen4-35b-a3b.md#start-http) with the pinned 1207 sidecar.
+Start the OpenAI- and Ollama-compatible HTTP server with the built-in Web Dashboard at `http://127.0.0.1:8080/`
+(and `/dashboard`). When `--prompt-ids` is omitted on HIP HTTP MTP routes (such as Qwen4 with its pinned sidecar),
+startup automatically synthesizes a deterministic in-vocab calibration sequence — no `calibration.ids` file is
+needed:
 
-- [Qwen3.8-Flash-Next](../models/qwen3.8/README.md#qwen-recommended-command): one node; `--profile`,
-  [long context and YaRN](../models/qwen3.8/README.md#qwen-long-context), prefix cache, HTTP server.
-- [DeepSeek V4.1 Flash pair](../models/deepseek-v4.1/README.md#deepseek-pair) and
-  [standalone RTX](../models/deepseek-v4.1/README.md#deepseek-standalone-rtx); RTX + pair:
-  [pipeline stages](../models/deepseek-v4.1/pipeline-stages.md).
-- [MiniMax M3.1 Flash pair](../models/minimax-m3.1/README.md#minimax-pair).
-- [GLM-5.3 Flash pair](../models/glm-5.3/README.md#glm-pair) and [GLM on one RTX PRO 6000](../../src/cuda/models/glm/README.md).
-- [Nemotron 3.5 Bolt E4B](../models/nemotron-3.5-bolt-e4b/README.md#build-and-run) (opt-in build).
-- [Inkling 2 Mini](../models/inkling2-mini/README.md) and [ERNIE 5.5 Flash Preview](../models/ernie-5.5-flash-preview/device-pair.md): generation and HTTP guides.
-- [Hy4-flash](../models/hy4-flash/README.md#serving-routes): experimental HIP HTTP on one node, a layer pair or TP2.
-- Exposing the servers, authentication and limits: [serving](../serving.md#exposing-the-servers).
+```sh
+./build/strix-serve --model qwen4-35b-a3b --backend hip \
+  --asset qwen4-35b-a3b-q4_k.gguf --bind 127.0.0.1 --port 8080
+```
+
+Query the running server:
+
+```sh
+curl -fsS http://127.0.0.1:8080/v1/capabilities
+curl -fsS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
+```
+
+### Single-shot CLI generation
+
+```sh
+./build/strix run qwen4-35b-a3b --backend hip --asset qwen4-35b-a3b-q4_k.gguf \
+  -- --prompt-ids prompt.ids --generate 64 --no-mtp
+```
+
+Drop `--no-mtp` (with at least 17 prompt IDs and the pinned sidecar) to enable speculative MTP decoding.
+
+### Profiles and inspecting effective config
+
+| Profile | Behavior |
+|---|---|
+| `exact` | Bitwise engine reference (Hy4 names its device reference `BASE`). |
+| `fast` | Qualified optimizations that pass `gate v2` (`KL <= 0.02`, `Top-1 >= 93%`, `ΔNLL <= 0.01`). |
+| `turbo` | `fast` plus additional levers that pass the `turbo` gate (`KL <= 0.12`, `Top-1 >= 85%`, `ΔNLL <= 0.06`). |
+
+Pass `--print-effective-config` (or its alias `--print-config`) before `--` on `strix run` / `strix-serve` (or
+directly on native binaries) to print the resolved profile, weights, KV policy, and drafter before any device work.
+See [profile defaults](../toggles.md#profiles-and-automatic-admission).
+
+---
+
+## What works out-of-the-box today vs. multi-node pair
+
+| Scope | Status today | Notes |
+|---|---|---|
+| `strix doctor`, `strix models list`, `strix inspect`, `strix support` | Works out-of-the-box | Ships in `strix-core`; no GPU weights required. |
+| `strix pull <model> --plan` | Works out-of-the-box | Prints pinned HF URLs, `.part` resume status, and SHA-256. Network download backend pending. |
+| Single-node HIP (`1× Strix Halo`) | Works out-of-the-box | Zero-file HTTP MTP startup, built-in Web Dashboard, `--prompt-ids` commas or spaces. |
+| Single discrete GPU (`1× RTX` CUDA) | Works out-of-the-box | Implicit single-GPU selection without `devices.toml` or UUID; see [discrete GPU guide](../discrete-gpu.md). |
+| Multi-node pair (`usb4gpu` / `usb4auto`) | Requires pair setup | Needs 2× Strix Halo, direct USB4 cables, external [USB4 driver](https://github.com/hyukudan/strix-halo-usb4-driver), and per-rank launch ([pair setup](../pair-setup.md)). |
+
+### Model guides
+
+- [Qwen4-35B-A3B](../models/qwen4-35b-a3b.md) · [Qwen3.8-Flash-Next](../models/qwen3.8/README.md) · [Qwen3.8-27B](../models/qwen3.8-27b/README.md)
+- [DeepSeek V4.1 Flash](../models/deepseek-v4.1/README.md) (pair & standalone RTX) · [MiniMax M3.1 Flash](../models/minimax-m3.1/README.md) · [GLM-5.3 Flash](../models/glm-5.3/README.md)
+- [Nemotron 3.5 Bolt E4B](../models/nemotron-3.5-bolt-e4b/README.md) · [Inkling 2 Mini](../models/inkling2-mini/README.md) · [ERNIE 5.5 Flash Preview](../models/ernie-5.5-flash-preview/device-pair.md) · [Hy4-flash](../models/hy4-flash/README.md)
+- Exposing servers, auth, and limits: [serving](../serving.md#exposing-the-servers)

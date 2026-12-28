@@ -19,6 +19,7 @@
 
 #include "strix/deepseek41_state_pieces.hpp"
 #include "strix/handoff.hpp"
+#include "strix/handoff_lanes.hpp"
 
 namespace strix::deepseek41::pieces {
 
@@ -35,8 +36,9 @@ inline std::vector<std::uint8_t> meta_bytes(const StateMeta& m) {
     return v;
 }
 
-inline StateMeta read_meta(const handoff::Hello& h) {
-    if (h.model != kModel || h.meta.size() != 12U || h.world != 1U) throw std::runtime_error("not a deepseek-v4.1 attention state session");
+inline StateMeta read_meta(const handoff::Hello& h, std::uint32_t expected_world = 1U, std::uint32_t expected_rank = 0U) {
+    if (h.model != kModel || h.meta.size() != 12U || h.world != expected_world || h.rank != expected_rank)
+        throw std::runtime_error("not a deepseek-v4.1 attention state session");
     StateMeta m;
     std::memcpy(&m, h.meta.data(), 12);
     return m;
@@ -49,11 +51,14 @@ struct Received {
 };
 
 // Throws on a session error, a missing / repeated / out-of-range record, a second head-tail or an unexpected piece.
-inline Received receive_state_file(handoff::Session& s, std::uint32_t layers) {
+// Default (expected_world = 1, expected_rank = 0) matches single-lane callers; dual-lane direct rank-0 / rank-1
+// receivers pass (2, rank) so both ranks receive the state file concurrently without rank-0 USB4 store-and-forward.
+inline Received receive_state_file(handoff::Session& s, std::uint32_t layers,
+                                   std::uint32_t expected_world = 1U, std::uint32_t expected_rank = 0U) {
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
     Received out;
-    out.meta = read_meta(s.hello());
+    out.meta = read_meta(s.hello(), expected_world, expected_rank);
     if (out.meta.layers != layers) throw std::runtime_error("the state has " + std::to_string(out.meta.layers) + " layers, the server " + std::to_string(layers));
     std::vector<std::vector<std::uint8_t>> records(layers);
     std::vector<bool> got(layers, false);
@@ -174,6 +179,34 @@ inline std::vector<std::uint8_t> head_tail_after_check(std::span<const std::uint
     std::vector<std::uint8_t> ht(lay.head.begin(), lay.head.end());
     ht.insert(ht.end(), lay.tail.begin(), lay.tail.end());
     return ht;
+}
+
+// Sends a serialized DeepSeek V4.1 attention-state file directly to 1 (single-lane) or 2+ (dual-lane rank-0 / rank-1)
+// endpoints concurrently via strix::handoff::LaneGroup. Layer records stream as kind 1 pieces followed by head|tail as
+// kind 2; with 2 endpoints, both ranks receive directly in parallel without rank-0 USB4 store-and-forward.
+inline std::vector<handoff::Reply> send_state_file(std::span<const handoff::Endpoint> endpoints,
+                                                   std::span<const std::uint8_t> state_file,
+                                                   std::uint64_t session_id, const StateMeta& meta,
+                                                   const handoff::LaneGroupOptions& options = {}) {
+    const auto lay = split(state_file);
+    if (lay.records.size() != meta.layers)
+        throw std::invalid_argument("deepseek41 state frames: meta.layers differs from state file");
+    handoff::Hello hello;
+    hello.session = session_id;
+    hello.model = kModel;
+    hello.rank = 0;
+    hello.world = static_cast<std::uint32_t>(endpoints.size());
+    hello.meta = meta_bytes(meta);
+    handoff::LaneGroup group(endpoints, hello, options);
+    for (std::size_t l = 0; l < lay.records.size(); ++l) {
+        const auto rec = lay.records[l];
+        group.broadcast(handoff::PieceHeader{kKindRecord, static_cast<std::uint32_t>(l), 0U, 0U, 0U},
+                        std::vector<bp_codec::Region>{{rec.data(), rec.size(), 1U}});
+    }
+    std::vector<std::uint8_t> ht(lay.head.begin(), lay.head.end());
+    ht.insert(ht.end(), lay.tail.begin(), lay.tail.end());
+    group.broadcast(handoff::PieceHeader{kKindHeadTail, 0U, 0U, 0U, 0U}, std::move(ht), 1U);
+    return group.finish();
 }
 
 }  // namespace strix::deepseek41::pieces

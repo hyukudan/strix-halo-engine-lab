@@ -15,6 +15,7 @@
 #include <hip/hip_runtime.h>
 
 #include "../core/hadamard.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "../core/trellis_codec.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "../hip/weight/trellis_sources.hpp"
@@ -67,6 +68,55 @@ __device__ __forceinline__ void transform_block_at(const float* x, const std::ui
 __device__ __forceinline__ void transform_values(const float* x, const std::uint16_t* suh,
                                                 unsigned begin, unsigned lane, float (&v)[4]) {
     strix::weight::hip::trellis_source_detail::input_registers(x, suh, begin, lane, v);
+}
+// transform_values with the lane's four x and four suh loads issued before any arithmetic. input_registers loads each
+// pair right before its RN32 boundary (an asm statement the compiler does not move loads across), so the four pairs
+// cost four dependent memory round trips; here they share one. Same operations in the same order: same bits.
+__device__ __forceinline__ void transform_values_batched(const float* x, const std::uint16_t* suh, unsigned begin, unsigned lane,
+                                                         float (&v)[4]) {
+    float xv[4];
+    std::uint16_t sv[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned c = begin + lane + 32U * static_cast<unsigned>(j);
+        xv[j] = x[c];
+        sv[j] = suh[c];
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float scaled = materialize(xv[j] * half_bits(sv[j]));
+        v[j] = static_cast<float>(static_cast<_Float16>(scaled));
+    }
+    hadamard128(v, lane);
+#if defined(STRIX_WFMT_CAPTURE) && STRIX_WFMT_CAPTURE
+    for (int j = 0; j < 4; ++j) strix::wfmt_trace::trellis_trace(strix::wfmt_trace::kTrellisInput, v[j]);
+#endif
+}
+// transform_block_at with the lane's four x and four suh loads issued before any arithmetic. input_values loads each
+// suh[c] right before its RN32 boundary (an asm statement the compiler does not move loads across), so the four loads
+// cost four dependent memory round trips; here they share one. Same operations in the same order: same bits.
+__device__ __forceinline__ void transform_block_at_batched(const float* x, const std::uint16_t* suh, _Float16* out,
+                                                           unsigned begin, unsigned obegin, unsigned lane) {
+    float xv[4];
+    std::uint16_t sv[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned c = begin + lane + 32U * static_cast<unsigned>(j);
+        xv[j] = x[c];
+        sv[j] = suh[c];
+    }
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float scaled = materialize(xv[j] * half_bits(sv[j]));
+        v[j] = static_cast<float>(static_cast<_Float16>(scaled));
+    }
+    hadamard128(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) out[obegin + lane + 32U * static_cast<unsigned>(j)] = static_cast<_Float16>(v[j]);
+#if defined(STRIX_WFMT_CAPTURE) && STRIX_WFMT_CAPTURE
+    for (int j = 0; j < 4; ++j) strix::wfmt_trace::trellis_trace(strix::wfmt_trace::kTrellisInput, static_cast<_Float16>(v[j]));
+#endif
 }
 
 // ---------------------------------------------------------------- mul1 decode (shared codec)
@@ -122,8 +172,9 @@ __device__ __forceinline__ void core_tile(const unsigned char* tile, const LaneG
 
 // The 4-lane reduction of one sum; lane (lane & 3) == 0 holds output tile_col * 16 + lane / 4 + h * 8.
 __device__ __forceinline__ float reduce4(float v) {
-    v += __shfl_down(v, 2, 4);
-    v += __shfl_down(v, 1, 4);
+    // Only (lane & 3) == 0 consumes the result; xor32 stays within each 16-lane row and preserves (v0+v2)+(v1+v3).
+    v += strix::hip_wave32_dpp::xor32<2, strix::hip_wave32_dpp::DppExchange>(v);
+    v += strix::hip_wave32_dpp::xor32<1, strix::hip_wave32_dpp::DppExchange>(v);
 #if defined(STRIX_WFMT_CAPTURE) && STRIX_WFMT_CAPTURE
     strix::wfmt_trace::trellis_trace(strix::wfmt_trace::kTrellisPartial, v);
 #endif
@@ -251,7 +302,15 @@ template <int Bits, int Depth> struct LdsRing {
 // Optimization: LdsRing for the MoE expert kernels (split4_core) with the wave-uniform k range / stride / tile
 // base forced into scalar registers and the K3 two-word reader (gu4p2: moe n1 -3 %, n2 -7 %, n4 -8 %, exact). The linear
 // cores keep LdsRing unchanged (with this addressing they measured +1.5..3 % at N1 in gu4p2).
-template <int Bits, int Depth> struct LdsRingU {
+// Steady (policy, default off; the incumbent instantiations keep their code): every slot is primed at
+// min(k0 + j, k1 - 1) and reissued on every step, after its words are consumed, at min(k + Depth, k1 - 1) (run_each).
+// The default reissues while k + Depth < k1, before the slot's words are used: the old and new words of a slot are live
+// together and the conditional leaves the slot a merge of both, which the compiler resolves with register copies behind
+// s_waitcnt vmcnt(0), so the ring drains once per Depth tiles. Steady keeps each slot in its registers and the counter
+// waits exact: Depth - 1 tiles stay in flight while a tile computes, across the whole range. A reissue past the range
+// re-reads the last tile (in range, value unused). The words consumed and the arithmetic are unchanged; the range must
+// hold a tile (k1 > k0).
+template <int Bits, int Depth, bool Steady = false> struct LdsRingU {
     static_assert(Depth >= 1);
     LaneGeom<Bits> g;
     const unsigned char* base;
@@ -266,6 +325,8 @@ template <int Bits, int Depth> struct LdsRingU {
     static constexpr bool kNeedC = lane_window::needs_third_word(Bits);
     static_assert(!lane_window::needs_third_word(3) && lane_window::needs_third_word(5));
     static __device__ __forceinline__ unsigned u(unsigned v) { return uni(v); }
+    // gfx11 s_waitcnt immediate of vmcnt(0) alone (expcnt 7 and lgkmcnt 63: no wait on those counters).
+    static constexpr unsigned kWaitVmcnt0 = (0x3FU << 4U) | 0x7U;
     __device__ __forceinline__ LdsRingU(const std::uint32_t* trellis, unsigned output, unsigned col, unsigned kt_,
                                        unsigned splits_, unsigned s0_, unsigned s1_, unsigned lane)
         : g(lane), kt(kt_), splits(splits_), s0(s0_) {
@@ -276,6 +337,11 @@ template <int Bits, int Depth> struct LdsRingU {
         base = uniform(reinterpret_cast<const unsigned char*>(trellis) + static_cast<std::size_t>(col) * Bits * 32U);
         k0 = u(kt * s0_ / splits);
         k1 = u(kt * s1_ / splits);
+        if constexpr (Steady) {
+#pragma unroll
+            for (int j = 0; j < Depth; ++j) issue(j, last(k0 + static_cast<unsigned>(j)));
+            return;
+        }
 #pragma unroll
         for (int j = 0; j < Depth; ++j)
             if (k0 + static_cast<unsigned>(j) < k1) {
@@ -284,6 +350,59 @@ template <int Bits, int Depth> struct LdsRingU {
                 rb[j] = load_u32(t, g.ob);
                 rc[j] = kNeedC ? load_u32(t, g.oc) : 0U;
             }
+    }
+    // Steady: tile k clamped to the range's last tile, and the reissue of slot j at tile k.
+    __device__ __forceinline__ unsigned last(unsigned k) const { return k < k1 ? k : k1 - 1U; }
+    __device__ __forceinline__ void issue(int j, unsigned k) {
+        const unsigned char* t = base + k * kstride;
+        ra[j] = load_u32(t, g.oa);
+        rb[j] = load_u32(t, g.ob);
+        rc[j] = kNeedC ? load_u32(t, g.oc) : 0U;
+    }
+    // Steady ring over the range with the split ends exposed: done(s, sums) sees split s's lane chains (rows < nrows)
+    // once its last k tile is in, before they restart at 0 for split s + 1. Every split's chain is run's: the same words,
+    // activations and fdot2 order, from 0. The row-chunk kernels (split_trellis_kernels.hpp) store each split's partial
+    // on its own, so a wave can stream several splits back to back with the ring in flight across the boundaries.
+    template <int R, class Done>
+    __device__ __forceinline__ void run_each(const _Float16* xs, unsigned xs_stride, unsigned kofs, unsigned nrows, unsigned lane,
+                                             Done&& done) {
+        static_assert(Steady, "run_each streams the Steady ring");
+        unsigned s = u(s0), send = u(kt * (s0 + 1U) / splits);
+        float sums[R][2];
+#pragma unroll
+        for (int r = 0; r < R; ++r) sums[r][0] = sums[r][1] = 0.0F;
+        const auto* xw = (LocalU32*)(reinterpret_cast<const std::uint32_t*>(xs)) + (lane & 3U);
+        // The callers stage their LDS inputs behind the prime (that wait already covers it), so an explicit vmcnt(0) here
+        // costs nothing and leaves the loop no pending loads of the entry path to merge into its counter waits.
+        __builtin_amdgcn_s_waitcnt(kWaitVmcnt0);
+        for (unsigned kb = u(k0); kb < k1; kb = u(kb + static_cast<unsigned>(Depth))) {
+#pragma unroll
+            for (int j = 0; j < Depth; ++j) {
+                const unsigned k = kb + static_cast<unsigned>(j);
+                if (k < k1) {
+                    Slot<Bits, R> cur;
+                    cur.a = ra[j];
+                    cur.b = rb[j];
+                    cur.c = rc[j];
+#pragma unroll
+                    for (int r = 0; r < R; ++r)
+                        if (static_cast<unsigned>(r) < nrows) {
+                            const auto* p = xw + (static_cast<unsigned>(r) * xs_stride) / 2U + (k - kofs) * 8U;
+                            cur.act[r][0] = __builtin_bit_cast(Half2, p[0]);
+                            cur.act[r][1] = __builtin_bit_cast(Half2, p[4]);
+                        }
+                    compute_slot<Bits, R>(cur, g, nrows, sums);
+                    if (k + 1U == send) {
+                        done(s, sums);
+#pragma unroll
+                        for (int r = 0; r < R; ++r) sums[r][0] = sums[r][1] = 0.0F;
+                        s = u(s + 1U);
+                        send = u(kt * (s + 1U) / splits);
+                    }
+                }
+                issue(j, last(k + static_cast<unsigned>(Depth)));  // after the slot's words are consumed: same registers
+            }
+        }
     }
     template <int R>
     __device__ __forceinline__ void run(const _Float16* xs, unsigned xs_stride, unsigned kofs, unsigned nrows, unsigned lane,

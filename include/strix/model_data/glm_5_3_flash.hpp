@@ -199,6 +199,25 @@ inline constexpr std::string_view levers = "turbo";
 } // namespace turbo
 } // namespace presets
 inline constexpr std::string_view schema = "strix-model/v1";
+namespace tierstream {
+namespace policy {
+inline constexpr std::int64_t bank_keep = 0;
+inline constexpr std::int64_t clean_copies = 0;
+inline constexpr std::string_view disk_queue = "auto";
+inline constexpr std::string_view evict = "auto";
+inline constexpr std::int64_t landing_ttl = 0;
+inline constexpr std::int64_t landings_per_lookahead = 0;
+inline constexpr std::string_view seed = "auto";
+inline constexpr bool wb_defer = true;
+inline constexpr bool wb_stream = true;
+namespace winpf {
+inline constexpr bool enable = false;
+inline constexpr std::string_view prior = "none";
+inline constexpr std::int64_t prior_layers = 4;
+inline constexpr double prior_pmin = 0x1.6666666666666p-1 /* 0.7 */;
+} // namespace winpf
+} // namespace policy
+} // namespace tierstream
 namespace weights {
 namespace role {
 inline constexpr std::string_view dense = "exl3";

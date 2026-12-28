@@ -1,4 +1,5 @@
 #pragma once
+#include "minimax_dspark_policy.hpp"
 #include "minimax_verified_rows.hpp"
 
 #include "minimax/dspark/hip_minimax_dspark.hpp"
@@ -56,20 +57,44 @@ inline void check_chains(engine::Engine& eng, CandChain& chain, std::uint64_t ha
         throw std::runtime_error("markov cand: ranks disagree on the draft chain");
 }
 
+// Builds the [t_0, t_1, ..., t_{block-1}] previous-token array expected by DeviceDrafter::confidence_host():
+// row 0 predicts t_1 from anchor t_0, row k predicts t_{k+1} from t_k. Any trailing positions past `tokens.size()`
+// carry the last valid token id so confidence_kernel never indexes past vocab.
+[[nodiscard]] inline std::array<std::uint32_t, dspark::block> block_confidence_prev(
+    std::uint32_t anchor, std::span<const std::uint32_t> tokens) noexcept {
+    std::array<std::uint32_t, dspark::block> prev{};
+    std::uint32_t current = anchor;
+    for (std::uint32_t i = 0; i < dspark::block; ++i) {
+        prev[i] = current;
+        if (i < tokens.size()) current = tokens[i];
+    }
+    return prev;
+}
+
 inline std::array<std::uint32_t, dspark::block> draft_block(
     engine::Engine& eng, dspark::DeviceDrafter& drafter, std::uint32_t slot,
     std::uint32_t anchor, std::uint64_t pos, std::uint32_t count, bool merge_peer = true,
-    CandChain* cand = nullptr) {
+    CandChain* cand = nullptr, std::array<float, dspark::block>* confidence = nullptr) {
+    const std::uint32_t initial_anchor = anchor;
     drafter.forward_block(slot, eng.embed_row(anchor), eng.embed_row(dspark::noise_token), pos, nullptr);
     const auto [base, width] = eng.vocab_range();
     const float* logits = eng.head_logits(drafter.y(), dspark::block);
     std::array<std::uint32_t, dspark::block> tokens{};
+    const auto fill_confidence = [&]() {
+        if (confidence == nullptr) return;
+        confidence->fill(0.0F);
+        if (!dspark_confidence_enabled() || count == 0U) return;
+        const auto prev = block_confidence_prev(initial_anchor, std::span<const std::uint32_t>(tokens.data(), count));
+        const auto scores = drafter.confidence_host(prev, nullptr);
+        for (std::uint32_t i = 0; i < count; ++i) (*confidence)[i] = scores[i];
+    };
     // A slot owner's local-shard draft (merge_peer false) has no peer half to combine: it keeps its own chain.
     if (merge_peer && cand != nullptr && cand->markov != nullptr) {
         std::array<std::uint32_t, dspark::block> chain{};
         if (cand_block(eng, *cand, logits, anchor, chain)) {
             check_chains(eng, *cand, chain_hash(kChainHashSeed, chain));
             for (std::uint32_t i = 0; i < count; ++i) tokens[i] = chain[i];
+            fill_confidence();
             return tokens;
         }
     }
@@ -83,6 +108,7 @@ inline std::array<std::uint32_t, dspark::block> draft_block(
         }
         tokens[i] = anchor;
     }
+    fill_confidence();
     return tokens;
 }
 

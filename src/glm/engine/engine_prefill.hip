@@ -30,6 +30,7 @@ void Engine::Impl::layers_forward_seqpar(std::span<const Row> rows, unsigned n_l
     xch->complete(stream);
     hip_ok(hipStreamSynchronize(stream), "seqpar entry");
     if (!seqpar_xch) throw std::logic_error("glm seqpar: channel must be admitted by set_prefill before execution");
+    if (comm && comm->device_exchange()) comm->release_transport(stream);
     seqpar_xch->begin_wire();  // clears any count a failed earlier range left (serving keeps the engine)
     const bool fuse = opt.pf_pipeline == 2 && glm::pf::hc_expand_norm_enabled();
     const bool joint_moe = tiles == 2 && glm::pf::aux::enabled("STRIX_GLM_PF_JOINT_MOE") &&
@@ -63,7 +64,7 @@ void Engine::Impl::layers_forward_seqpar(std::span<const Row> rows, unsigned n_l
         normed[i] = false;
         // Restore all rows before KDA recurrence, MLA/KV writes, router or
         // any TP column projection. Absolute positions/cache layouts stay intact.
-        seqpar_xch->start_gather(sp_xn, tile, i, half_stream, seqpar_xch->layer_image());
+        seqpar_xch->start_gather(sp_xn, tile, i, half_stream, seqpar_xch->layer_format());
     };
     auto post = [&](unsigned i) {
         const auto half_stream = seqpar_xch->compute(i);

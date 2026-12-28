@@ -3,9 +3,10 @@
 // codec as the HIP path; FAST lever decode_k2_experts, default OFF). The layers' images live on the device; every
 // routed-expert site of the CUDA object (CudaPrefillOptions::routed_site: run() chunks and step() sites) runs
 // - the engine's routes (enqueue_moe_routes), split in passes of at most pass_rows rows;
-// - the shared CUDA trellis experts (src/cuda/core/trellis_experts.hpp) into the raw slot vectors;
+// - the shared CUDA trellis experts (src/cuda/core/trellis_experts.hpp) through down partials;
 // - the shared expert (site.shared_expert, or the wait for site.shared_join);
-// - the engine's combine (enqueue_moe_combine: (shared + low) + high, ascending expert id, with the site's hc fields).
+// - the fused down finish and (shared + low) + high in ascending expert order, including optional HC expansion.
+// Multiple passes materialize raw slots and use enqueue_moe_combine after all passes.
 // The object then reads no GGUF routed-expert bytes (bind() sets every tier to file, no slots, no streamer).
 #include "strix/cuda/ds41_prefill.hpp"
 #include "strix/ds41_k2_experts.hpp"
@@ -30,6 +31,11 @@ public:
         std::uint32_t pass_rows = 8;      // rows per expert pass (the trellis workspace)
         bool verbose = true;
         bool mma = false;  // draft unsplit FP16 Tensor Core arithmetic
+        // draft per-group dispatch (tx::kMixedIdentity): in passes of more than window_rows rows, union groups of at least
+        // this many entries take the Tensor Core core, smaller groups the split core; 0 = off. Excludes `mma`. Passes of at
+        // most window_rows rows (decode and verify windows) run the kIdentity kernels and launches unchanged.
+        std::uint32_t mma_min_rows = 0;
+        std::uint32_t window_rows = 8;  // the engine's decode / verify window capacity
     };
     K2Experts();
     ~K2Experts();
@@ -42,6 +48,14 @@ public:
     void enqueue(const CudaMoeSite& site) const;
     // Makes `o` call this object for every routed-expert site and read no routed-expert weights of its own.
     void bind(CudaPrefillOptions& o) const;
+    // Prompt passes wider than pass_rows (an EXACT schedule: every entry's arithmetic is independent of its pass). Admits
+    // the widest pass of at most `rows` rows (<= capacity_rows) whose route arrays and trellis workspace fit the device's
+    // free memory minus `reserve_bytes` (and `cap_bytes` when nonzero), allocates it once and returns the admitted rows;
+    // pass_rows when no wider pass fits or rows <= pass_rows. Sites of more than pass_rows rows then run in passes of the
+    // admitted width; smaller sites (decode and verify windows, captured graphs) keep the load-time buffers. Call once,
+    // after the process's other device allocations.
+    std::uint32_t admit_prompt_passes(std::uint32_t rows, std::size_t reserve_bytes, std::size_t cap_bytes = 0);
+    [[nodiscard]] std::uint32_t prompt_pass_rows() const noexcept;
     [[nodiscard]] std::size_t device_bytes() const noexcept;     // layer images and descriptor tables
     [[nodiscard]] std::size_t workspace_bytes() const noexcept;  // routes, passes and trellis scratch
     [[nodiscard]] std::string identity() const;                  // ds41 step identity + the CUDA arithmetic identity
@@ -53,7 +67,8 @@ private:
 };
 
 // The pack of a CUDA DS41 app: the --k2-experts value when given, else STRIX_DS41_K2_EXPERTS / STRIX_DS41_K2_PACK
-// (k2::pack_from_env); empty = off.
-[[nodiscard]] std::filesystem::path k2_pack_from(const std::string& cli);
+// (k2::pack_from_env); empty = off. A pack root that declares its source revision must match the model `gguf`'s
+// (k2::require_source_revision).
+[[nodiscard]] std::filesystem::path k2_pack_from(const std::string& cli, const std::filesystem::path& gguf);
 
 }  // namespace strix::ds41::cuda

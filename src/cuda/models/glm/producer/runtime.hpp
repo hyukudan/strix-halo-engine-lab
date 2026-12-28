@@ -11,6 +11,9 @@
 #include <stdexcept>
 #include "verified_manifest.hpp"
 #include "disk_queue.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/glm_tier_order.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
 namespace strix::glm::rtxpf {
 using strix::cuda::core::trellis_ops::r2_all;
 using strix::cuda::core::trellis_ops::r2_dense;
@@ -33,12 +36,14 @@ struct DecodeOptions {
     // a device victim with no free pinned block goes to its file with no D2H copy and displaces no
     // pinned unit). Placement / IO only: same bytes. Unset = regime: queue-1 plan, then auto only when
     // three-tier with at least 70 % of routed units on file. 0 = explicit auto at any file share.
-    // Auto bills auto_disk_queue_bound readers; if they fit, the open passes TS_DG_DISK_QUEUE_AUTO, else 1.
+    // Auto bills auto_disk_queue_bound readers; if they fit, the binding probes TS_DG_DISK_QUEUE_AUTO, else 1.
     unsigned tier_disk_queue=disk_queue_regime;bool tier_clean_evict=false;
+    bool tier_disk_queue_cli=false;
     // Two-stage file prefetch (tierstream dg_landing_*): predictions of file-homed units are read into
     // landing_blocks pinned blocks (never a GPU slot); a demand copies from there. Needs a file tier and
     // explicit auto or tier_disk_queue > 1; billed as pinned host units. Placement only (same bytes); 0 = off until measured.
     unsigned tier_landing_blocks=0,tier_landing_max_queued=0,tier_landing_ttl=0;
+    bool tier_landing_ttl_cli=false;
     // tierstream dg_landing_chunk (SS_DG_LANDING_YIELD): landing reads run in chunks that yield their reader to a
     // demand read (0 = 4 MiB chunks; 0xFFFFFFFF = whole, unchunked landing reads). Used only with landing blocks.
     std::uint32_t tier_landing_chunk=0;
@@ -64,6 +69,8 @@ struct DecodeOptions {
     // One D2H copy per tile after its kernels (untimed census use; off by default).
     bool routes_prefill=false;
     std::string tier_policy="auto";      // boundary victims: lru | scored | auto (SCORED_AUTO, the DS default)
+    bool tier_policy_cli=false;
+    bool tier_policy_profile=false;
     bool tier_predict=false;             // overlapped next-layer prefetch (ss_dg_enqueue_predict), off by default
     // dg_flush_ready: the library flushes its demand stream after each layer's ready
     // signal, so WDDM submits the ready write at once instead of batching it behind
@@ -89,14 +96,18 @@ struct DecodeOptions {
     // Round 2 of those kernels (opt-in, same values), RowR2 bits: r2pre A loads before the weight decode, r2dense
     // dense FP16 ordinary strips, r2idx FP32 index row chains, r2hc 4-wide hc reads, r2par parallel prefix/compaction.
     unsigned row_r2=0;
-    // MTP self-speculation (profile row mtp_self_spec, pending until a window shows equal digests): the service
-    // opens with 2-row decode buffers and 16 exported ids per layer; decode_spec verifies [pending, MTP draft]
-    // in one 2-row step and commits 1 or 2 tokens. Plain decode_one stays available on the same load.
-    bool mtp_spec=false;
-    bool spec_always=false; // mtp_self_spec "always": verify every step (no adaptive plain steps)
-    // Prompt-lookup drafts for the same verify (profile row lookup_drafts, pending; needs mtp_spec): up to 3
-    // drafts from the session's own tokens when its suffix occurred before, else the MTP draft.
-    bool spec_lookup=false;
+    // MTP self-speculation (profile row mtp_self_spec, models/glm-5.3-flash.toml [drafter.policy.rtx]): the service
+    // opens with multi-row decode buffers and 32 exported ids per layer; decode_spec verifies [pending, drafts...]
+    // in one multi-row step and commits 1..4 tokens. Plain decode_one stays available on the same load.
+    bool mtp_spec = ::strix::model_data::glm_5_3_flash::drafter::policy::rtx::mtp;
+    bool spec_always = false; // mtp_self_spec "always": verify every step (no adaptive plain steps)
+    // Prompt-lookup drafts for the same verify (profile row lookup_drafts; needs mtp_spec): up to 3
+    // drafts from the session's own tokens when its suffix occurred before, else MTP drafts.
+    bool spec_lookup = ::strix::model_data::glm_5_3_flash::drafter::policy::rtx::lookup;
+    // Maximum MTP drafts proposed per verify cycle (1..max_lookup_drafts, default 3): K=1 uses the
+    // catch-up / prefill seed directly; K=2..3 chain additional single-layer Layer 45 steps adaptively.
+    unsigned mtp_draft_k =
+        static_cast<unsigned>(::strix::model_data::glm_5_3_flash::drafter::policy::rtx::max_lookup_drafts);
     // After each prefill through the cache, the open decode placement is made resident again
     // (placement only); without it the last prefilled layers own the arena (profile row).
     bool restore_decode_residency=true;
@@ -150,8 +161,43 @@ inline std::string row_kernels_name(const DecodeOptions& d){
 inline unsigned disk_bounce_readers(const DecodeOptions& d){return d.tier_disk_queue!=disk_queue_regime&&d.tier_disk_queue>1?d.tier_disk_queue:0;}
 // Explicit or regime auto: readers billed only when the plan is three-tier (0 = none: a numeric queue,
 // or fewer than two staging buffers), and the queue an open passes from the readers its plan billed
-// (0 = the library's auto, which never exceeds them: auto_disk_queue_bound for these read locations).
+// (0 = library auto, checked against the reservation before open).
 inline unsigned disk_auto_readers(const DecodeOptions& d){const unsigned q=auto_disk_queue_bound(d.weight_dirs,d.tier_staging);return (d.tier_disk_queue&&d.tier_disk_queue!=disk_queue_regime)||q<2?0:q;}
+inline strix::tier::TierPolicy resolve_glm_tier_policy(const DecodeOptions& d){
+    strix::tier::TierPolicy defaults{};
+    defaults.evict=strix::tier::parse_evict(d.tier_policy);
+    defaults.landing_ttl=d.tier_landing_ttl;
+    defaults.disk_queue=std::nullopt;
+    strix::tier::Overrides platform_defaults{};
+    if(d.tier_policy_profile||(!d.tier_policy_cli&&d.tier_policy!="auto"))
+        platform_defaults.evict=strix::tier::parse_evict(d.tier_policy);
+    strix::tier::Overrides ov{};
+    if(d.tier_policy_cli)ov.evict=strix::tier::parse_evict(d.tier_policy);
+    if(d.tier_landing_ttl_cli)ov.landing_ttl=d.tier_landing_ttl;
+    if(d.tier_disk_queue_cli){
+        ov.disk_queue=d.tier_disk_queue?std::optional<unsigned>(d.tier_disk_queue):std::nullopt;
+    }
+    return strix::glm::tier_policy(ov,defaults,platform_defaults);
+}
+inline DecodeOptions with_resolved_disk_queue(const DecodeOptions& d,const strix::tier::TierPolicy& pol){
+    DecodeOptions out=d;
+    if(pol.disk_queue.has_value()){
+        out.tier_disk_queue=*pol.disk_queue;
+    }else if(d.tier_disk_queue_cli){
+        out.tier_disk_queue=0;
+    }else if(const char* env_dq=::strix::envcfg::text("STRIX_TIERSTREAM_DISK_QUEUE");env_dq&&env_dq[0]!='\0'){
+        out.tier_disk_queue=0;
+    }
+    return out;
+}
+inline const char* disk_queue_policy_source(const DecodeOptions& requested,const DecodeOptions& effective){
+    if(requested.tier_disk_queue_cli)return "explicit-cli";
+    if(effective.tier_disk_queue!=disk_queue_regime){
+        const char* env_dq=::strix::envcfg::text("STRIX_TIERSTREAM_DISK_QUEUE");
+        return (env_dq&&env_dq[0]!='\0')?"explicit-env":"model-toml";
+    }
+    return "default: regime";
+}
 using StateSink=std::function<void(unsigned rank,unsigned layer,unsigned component,std::span<const std::byte>)>;
 // Constructor is the first device work. The service validates the UUID and all
 // host arguments before constructing it. No CPU emulation hides a CUDA failure.

@@ -38,6 +38,7 @@ namespace strix::xport {
 enum class ExchangeFormat : std::uint32_t { f32 = 0, f16 = 1, bf16 = 2, i8b64 = 3, i6b64 = 4, i4b64 = 5 };
 
 inline constexpr const char* kExchangeFormatEnv = "STRIX_TP2_EXCHANGE_FMT";
+inline constexpr const char* kInt8WireEnv = "STRIX_TP2_WIRE_INT8";
 
 inline constexpr const char* exchange_format_name(ExchangeFormat f) {
     switch (f) {

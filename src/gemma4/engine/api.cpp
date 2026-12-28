@@ -148,7 +148,8 @@ struct Api::Impl {
         std::optional<gemma4::serve::PreparedPrompt> prepared;
         session::KvHandle handle;
         std::uint64_t admitted=0, steps=0, width_sum=0, width_max=0, shared_prefill=0;
-        bool prompt_kept=false, ended=false;
+        bool prompt_kept=false, ended=false, allow_skeleton=false;
+        bool skeleton_safe() const noexcept override { return allow_skeleton; }
         std::optional<TurnCacheRequest> turn;
         std::atomic<bool> cancelled{false};
         Cancelled client_gone;
@@ -246,7 +247,7 @@ struct Api::Impl {
             };
         }
         hooks.annotate = [this](const GenerationJob& job, const CohortResult& result, GenerationStats& stats) {
-            if (!result.error.empty()) return;
+            if (!result.error.empty() || !job.output) return;
             auto t = task(job);
             auto& phase = t->packed_result;
             phase.ids = result.ids;
@@ -259,6 +260,7 @@ struct Api::Impl {
             receipt.set("accepted", result.accepted);
             (void)t->chat->end_phase(phase, receipt);
             t->result = t->chat->take();
+            t->ended = true;
             t->output->parsed = gemma4::serve::shared_output(t->result.output);
             auto ids = Json::array(), phases = Json::array();
             for (auto id : result.ids) ids.push(std::uint64_t(id));
@@ -420,6 +422,7 @@ struct Api::Impl {
         if (packed) packed->configure_api(c);
         else c.status_slots = static_cast<std::uint32_t>(slots);
         c.deployment=deployment;c.model_id=model;c.default_thinking=false;
+        c.reasoning_end_marker="<channel|>";
         c.chat_extension_fields={"dflash","thinking_budget","chat_template_kwargs","enable_thinking","preserve_thinking","conversational_mode"};
         c.default_max_tokens=std::uint32_t(defaults.max_tokens);
         configure_serial_sampling(c,defaults.sampling.policy(),defaults.sampling.explicit_temperature);
@@ -461,7 +464,7 @@ struct Api::Impl {
                 // Shared protocol and presentation fields, then the Gemma family's own chat fields.
                 bool known=is_route_field(request.path,key) || is_presentation_field(key);
                 for(const auto* name:{"enable_thinking","preserve_thinking","conversational_mode","thinking_budget",
-                    "chat_template_kwargs","dflash"})known|=key==name;
+                    "chat_template_kwargs","dflash","strix"})known|=key==name;
                 if(!known && strict_fields)throw RequestFieldError(key,"unsupported field: "+key);
                 if(!known)warn_ignored_field(key);
             }
@@ -542,6 +545,22 @@ struct Api::Impl {
                 result.ids.insert(result.ids.end(), ids.begin(), ids.end());
                 return task->chat->absorb(result);
             };
+            if (packed) {
+                output->finish_tokens=[context=std::weak_ptr<Task>(t)] {
+                    const auto task=context.lock();
+                    if (!task || task->ended) return;
+                    auto& phase = task->packed_result;
+                    phase.status = Status::stopped;
+                    (void)task->chat->absorb(phase);
+                    (void)task->chat->end_phase(phase, Json::object());
+                    task->result = task->chat->take();
+                    task->ended = true;
+                    task->output->parsed = gemma4::serve::shared_output(task->result.output);
+                };
+            }
+            t->allow_skeleton = packed && !turns && !t->request.thinking_budget &&
+                !body.find("tools") && !body.find("tool_choice");
+            output->skeleton_safe = t->allow_skeleton;
             t->phase=t->chat->phase_request();job.prompt=t->phase.prompt;job.stop_tokens=t->phase.stop_ids;
             job.family_context=t;job.output=output;
         };

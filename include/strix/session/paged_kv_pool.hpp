@@ -43,6 +43,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <queue>
 #include <span>
 #include <stdexcept>
@@ -224,6 +225,53 @@ public:
     [[nodiscard]] bool is_open(std::uint32_t slot) const { return at(slot).open; }
 
     [[nodiscard]] std::uint32_t refcount(std::uint32_t page) const { return refs_.at(page); }
+
+    struct PrefixPages {
+        std::vector<std::uint32_t> table;
+        std::uint32_t length = 0;
+        std::uint32_t sealed = 0;
+    };
+
+    // Retain a quiescent frontier's live pages by bumping their refcounts.
+    // Every retained prefix must be released via release_prefix().
+    [[nodiscard]] std::optional<PrefixPages> retain_prefix(std::uint32_t slot) {
+        const auto& s = live(slot);
+        if (s.sealed != s.length / kBlockTokens) return std::nullopt;
+        PrefixPages out;
+        out.table.assign(s.table.begin(), s.table.begin() + static_cast<std::ptrdiff_t>(pages_for(s.length)));
+        out.length = s.length;
+        out.sealed = s.sealed;
+        for (const auto page : out.table) ++refs_[page];
+        return out;
+    }
+
+    void release_prefix(std::span<const std::uint32_t> pages) noexcept {
+        for (const auto page : pages) {
+            if (page < refs_.size() && refs_[page] > 0U) drop(page);
+        }
+    }
+
+    // Install a retained prefix into an open or closed slot, sharing its physical pages
+    // without copying page bytes and dropping any previously mapped pages of `dst`.
+    void install_prefix(std::uint32_t dst, const PrefixPages& prefix) {
+        auto& to = at(dst);
+        if (prefix.length > config_.max_slot_tokens ||
+            prefix.table.size() != static_cast<std::size_t>(pages_for(prefix.length)) ||
+            prefix.sealed != prefix.length / kBlockTokens)
+            throw std::invalid_argument("paged KV pool: invalid prefix snapshot");
+        for (const auto page : prefix.table) {
+            if (page >= refs_.size() || refs_[page] == 0U)
+                throw std::invalid_argument("paged KV pool: prefix page is not live");
+        }
+        std::vector<std::uint32_t> next(prefix.table.begin(), prefix.table.end());
+        for (const auto page : next) ++refs_[page];
+        for (const auto page : to.table) drop(page);
+        to.table.swap(next);
+        to.open = true;
+        to.length = prefix.length;
+        to.sealed = prefix.sealed;
+        ++to.epoch;
+    }
 
     // Fork a quiescent frontier into a closed or freshly opened slot. Require
     // complete blocks sealed so no shared trailer needs a subsequent store.

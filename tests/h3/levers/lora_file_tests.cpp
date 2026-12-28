@@ -83,6 +83,10 @@ void test_malformed_headers() {
         R"({"m.lora_B.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]},"m.lora_A.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,4503599627370496]}})",
         R"({"m.lora_B.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,4]},"m.lora_A.weight":{"dtype":"BF16","shape":[1],"data_offsets":[2,4]}})",
         R"({"m.lora_B.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]},"m.lora_A.weight":{"dtype":"BF16","shape":[4294967296,4294967296],"data_offsets":[0,0]}})",
+        R"({"m.lora_B.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]},"m.lora_B.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}})",
+        R"({"m.lora_B.weight":{"dtype":"BF16","shape":[1]}})",
+        R"({"m.lora_B.weight":{"shape":[1],"data_offsets":[0,2]}})",
+        R"({"m.lora_B.weight":{"dtype":"BF16","data_offsets":[0,2]}})",
     };
     for (const auto& h : headers) {
         {

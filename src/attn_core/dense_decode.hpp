@@ -65,6 +65,27 @@ __device__ __forceinline__ void rope_cs(const Params& p, unsigned pos, unsigned 
     rope[2U * idx + 1U] = s;
 }
 
+struct MropeAxisTable {
+    std::uint8_t axis[32];
+};
+
+// Multi-axis RoPE table: selects the position axis per frequency pair from `map`.
+[[maybe_unused]] static __global__ void __launch_bounds__(256) mrope_table_kernel(Params p,
+                                                                                  const std::int64_t* positions,
+                                                                                  std::uint32_t pos_extent,
+                                                                                  MropeAxisTable map, float* rope) {
+    const unsigned half = p.rot_dim / 2U;
+    const unsigned idx = blockIdx.x * 256U + threadIdx.x;
+    if (idx >= p.rows * half) return;
+    const unsigned row = idx / half, pair = idx % half;
+    const unsigned kv_pos = p.pos0 + row;
+    const std::int64_t axis_pos = kv_pos < pos_extent ? positions[std::size_t(kv_pos) * 3U + map.axis[pair]] : kv_pos;
+    float c, s;
+    rope_cs(p, static_cast<unsigned>(axis_pos), pair, c, s);
+    rope[2U * idx] = c;
+    rope[2U * idx + 1U] = s;
+}
+
 // Map a logical position to a row. A block's payload can contain many
 // layers and both K and V; plane selects the corresponding slice.
 template <class T, unsigned BlockRows>
@@ -642,7 +663,7 @@ struct SlotKeys {
     __device__ __forceinline__ unsigned last(unsigned t) const { return pos[t]; }
     __device__ __forceinline__ unsigned slot(unsigned t, unsigned k) const { return base[t] + k; }
 };
-// Host: the keys of a map whose groups address the slot cache by group index (needs 16 << shift to fit 32 bits).
+// Host: the keys of a map whose groups address the slot cache by group index (needs groups << shift to fit 32 bits).
 inline SlotKeys slot_keys(const session::RowSlotMap& m, unsigned shift) {
     SlotKeys k{};
     for (unsigned r = 0; r < m.rows; ++r) {

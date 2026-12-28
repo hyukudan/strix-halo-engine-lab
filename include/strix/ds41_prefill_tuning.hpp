@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/env_flags.hpp"
+
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -7,7 +9,7 @@
 namespace strix::ds41::prefill_tuning {
 
 inline bool enabled(const char* name) {
-    const char* value = std::getenv(name);
+    const char* value = ::strix::envcfg::lookup_unrecorded(name);
     return value && std::strcmp(value, "1") == 0;
 }
 

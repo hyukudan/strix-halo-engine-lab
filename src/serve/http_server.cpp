@@ -54,11 +54,14 @@ std::string_view http_status_text(int status) {
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
     case 408: return "Request Timeout";
+    case 409: return "Conflict";
     case 413: return "Payload Too Large";
+    case 422: return "Unprocessable Entity";
     case 429: return "Too Many Requests";
     case 431: return "Request Header Fields Too Large";
     case 500: return "Internal Server Error";
     case 501: return "Not Implemented";
+    case 502: return "Bad Gateway";
     case 503: return "Service Unavailable";
     default: return "Status";
     }
@@ -164,6 +167,16 @@ std::string trim(std::string_view text) {
     return std::string(text.substr(a, b - a));
 }
 
+void send_503_busy(Socket fd, bool cors, std::string_view message) {
+    std::string body = R"({"error":{"type":"server_error","message":")";
+    body += message;
+    body += R"("}})";
+    std::string out = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\n";
+    if (cors) out += "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *, Authorization\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n";
+    out += "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    (void)::send(fd, out.data(), static_cast<IoSize>(out.size()), MSG_NOSIGNAL);
+}
+
 class Connection final : public HttpResponseWriter {
 public:
     Connection(Socket fd, bool cors, const std::atomic<bool>& stopping, int write_seconds)
@@ -191,7 +204,7 @@ public:
     std::string head(int status, std::string_view content_type, const std::vector<std::pair<std::string, std::string>>& headers) const {
         std::string out = "HTTP/1.1 " + std::to_string(status) + " " + std::string(http_status_text(status)) + "\r\n";
         if (!content_type.empty()) out += "Content-Type: " + std::string(content_type) + "\r\n";
-        if (cors_) out += "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+        if (cors_) out += "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *, Authorization\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n";
         for (const auto& [name, value] : headers) out += name + ": " + value + "\r\n";
         for (const auto& [name, value] : extra_) out += name + ": " + value + "\r\n";
         out += keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
@@ -203,51 +216,65 @@ public:
         responded_ = true;
         auto out = head(status, content_type, headers);
         out += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
-        out += body;
+        if (!head_only) out += body;
         send_all(out);
     }
     bool begin_stream(int status, std::string_view content_type, const std::vector<std::pair<std::string, std::string>>& headers = {}) override {
         if (responded_) return false;
         responded_ = streaming_ = true;
+        if (http_10) keep_alive = false;
         auto out = head(status, content_type, headers);
-        out += "Transfer-Encoding: chunked\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n\r\n";
+        if (!http_10 && !head_only) out += "Transfer-Encoding: chunked\r\n";
+        out += "Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\n\r\n";
         return send_all(out);
     }
     bool write(std::string_view data) override {
         if (!streaming_ || gone_) return false;
+        if (head_only) return !peer_closed();
         if (data.empty()) return !peer_closed();
+        if (http_10) return send_all(data);
         char size[32];
-        const auto n = std::snprintf(size, sizeof(size), "%zx\r\n", data.size());
-        std::string chunk(size, static_cast<std::size_t>(n));
-        chunk.append(data);
-        chunk += "\r\n";
-        return send_all(chunk) && !peer_closed();
+        const auto [ptr, ec] = std::to_chars(size, size + sizeof(size) - 2U, data.size(), 16);
+        (void)ec;
+        ptr[0] = '\r';
+        ptr[1] = '\n';
+        const auto head_len = static_cast<std::size_t>(ptr - size) + 2U;
+        chunk_buf_.clear();
+        chunk_buf_.reserve(head_len + data.size() + 2U);
+        chunk_buf_.append(size, head_len);
+        chunk_buf_.append(data);
+        chunk_buf_.append("\r\n", 2U);
+        return send_all(chunk_buf_);
     }
     void end_stream() override {
         if (!streaming_) return;
         streaming_ = false;
-        send_all("0\r\n\r\n");
+        if (!http_10 && !head_only) send_all("0\r\n\r\n");
     }
     bool client_gone() const override { return gone_ || const_cast<Connection*>(this)->peer_closed(); }
-    // A readable socket with no data pending (orderly shutdown) or an error means the client left.
+    // A single non-blocking peek detects orderly shutdown (0) or socket errors without a separate poll() syscall.
+    // Accepted sockets are already non-blocking (FIONBIO on Winsock, O_NONBLOCK on POSIX).
     bool peer_closed() {
         if (gone_) return true;
-        pollfd p{fd_, kPeerData, 0};
-        if (::poll(&p, 1, 0) > 0) {
-            if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) { gone_ = true; return true; }
-            char probe;
-            const auto n = ::recv(fd_, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
-            if (n == 0) { gone_ = true; return true; }
-        }
-        return false;
+        char probe;
+        const auto n = ::recv(fd_, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n > 0) return false;
+        if (n == 0) { gone_ = true; return true; }
+        if (interrupted() || timed_out()) return false;
+        gone_ = true;
+        return true;
     }
     void add_response_header(std::string name, std::string value) override { extra_.emplace_back(std::move(name), std::move(value)); }
     void reset() {
-        responded_ = streaming_ = false;
+        responded_ = streaming_ = head_only = http_10 = false;
         extra_.clear();
+        chunk_buf_.clear();
+        if (chunk_buf_.capacity() > 65536U) chunk_buf_.shrink_to_fit();
     }
     bool responded() const { return responded_; }
     bool keep_alive = true;
+    bool head_only = false;
+    bool http_10 = false;
 private:
     Socket fd_;
     bool cors_;
@@ -255,6 +282,7 @@ private:
     int write_seconds_;
     bool responded_ = false, streaming_ = false, gone_ = false;
     std::vector<std::pair<std::string, std::string>> extra_;  // add_response_header() of the current request
+    std::string chunk_buf_;
 };
 }  // namespace
 
@@ -271,7 +299,7 @@ struct HttpServer::Impl {
     std::condition_variable idle;
     std::set<Socket> open_fds; // under mutex; stop() shuts them down so blocked reads return
 
-    void handle(Socket fd, std::string peer) {
+    void handle(Socket fd, std::string peer, bool reserved_slot = false) {
         const int one = 1;
         set_option(fd, IPPROTO_TCP, TCP_NODELAY, one);
         if (config.write_timeout_seconds > 0) {
@@ -316,8 +344,10 @@ struct HttpServer::Impl {
             }
         };
         const auto start_request = [&] {
-            if (!deadline && config.request_timeout_seconds > 0)
-                deadline = Clock::now() + std::chrono::seconds(config.request_timeout_seconds);
+            if (!deadline && config.request_timeout_seconds > 0) {
+                const int secs = reserved_slot ? std::min(config.request_timeout_seconds, 5) : config.request_timeout_seconds;
+                deadline = Clock::now() + std::chrono::seconds(secs);
+            }
         };
         const auto too_late = [&] {
             connection.keep_alive = false;
@@ -326,7 +356,12 @@ struct HttpServer::Impl {
         while (!stopping.load()) {
             connection.reset();  // a refusal of this request (408/431/413/501) is its first response
             deadline.reset();
-            if (!buffer.empty()) start_request();  // a pipelined request is already arriving
+            if (reserved_slot) {
+                const int secs = config.request_timeout_seconds > 0 ? std::min(config.request_timeout_seconds, 5) : 5;
+                deadline = Clock::now() + std::chrono::seconds(secs);
+            } else if (!buffer.empty()) {
+                start_request();  // a pipelined request is already arriving
+            }
             // Header.
             std::size_t end = std::string::npos;
             while ((end = buffer.find("\r\n\r\n")) == std::string::npos) {
@@ -375,6 +410,20 @@ struct HttpServer::Impl {
             const auto q = request.target.find('?');
             request.path = request.target.substr(0, q);
             if (q != std::string::npos) request.query = request.target.substr(q + 1U);
+            if (reserved_slot) {
+                if (config.reserved_route_prefix.empty() || !request.path.starts_with(config.reserved_route_prefix)) {
+                    connection.keep_alive = false;
+                    connection.add_response_header("Retry-After", "1");
+                    connection.send(503, "application/json",
+                        R"({"error":{"message":"max connections reached","type":"server_error"}})");
+                    return;
+                }
+                // Approved reserved-route request: switch to the normal request deadline for body transfer.
+                if (config.request_timeout_seconds > 0)
+                    deadline = Clock::now() + std::chrono::seconds(config.request_timeout_seconds);
+                else
+                    deadline.reset();
+            }
             for (std::size_t at = line_end == std::string_view::npos ? head.size() : line_end + 2U; at < head.size();) {
                 auto next = head.find("\r\n", at);
                 if (next == std::string_view::npos) next = head.size();
@@ -453,6 +502,8 @@ struct HttpServer::Impl {
             const auto connection_header = lower(request.header("connection"));
             connection.keep_alive = request.version == "HTTP/1.1" ? connection_header != "close" : connection_header == "keep-alive";
             connection.reset();
+            connection.head_only = (request.method == "HEAD");
+            connection.http_10 = (request.version == "HTTP/1.0");
             if (request.method == "OPTIONS" && config.cors) connection.send(204, "", "");
             else {
                 try { handler(request, connection); }
@@ -547,6 +598,7 @@ void HttpServer::serve() {
         socklen_t size = sizeof(peer);
         Socket fd = kNoSocket;
         bool admitted = false;
+        bool reserved_slot = false;
         Socket listener = kNoSocket;
         {
             const std::lock_guard lock(impl.mutex);
@@ -567,11 +619,14 @@ void HttpServer::serve() {
             fd = ::accept(listener, reinterpret_cast<sockaddr*>(&peer), &size);
             if (fd == kNoSocket) continue;
             if (!nonblocking(fd)) { ::close(fd); continue; }
-            if (impl.connections.load() < impl.config.max_connections) {
+            const unsigned cur = impl.connections.load();
+            const unsigned total_cap = impl.config.max_connections + impl.config.reserved_connections;
+            if (cur < total_cap) {
                 // Admission is atomic with stop, before a handler can start.
                 try { impl.open_fds.insert(fd); }
                 catch (...) { ::close(fd); continue; }
                 ++impl.connections;
+                reserved_slot = (cur >= impl.config.max_connections);
                 admitted = true;
             }
         }
@@ -579,8 +634,7 @@ void HttpServer::serve() {
         ::getnameinfo(reinterpret_cast<sockaddr*>(&peer), size, host, sizeof(host), nullptr, 0, NI_NUMERICHOST);
         if (!admitted) {
             // Closed at once, not drained: the accept loop never waits on one client (the 503 is best effort).
-            const char* busy = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            (void)::send(fd, busy, static_cast<IoSize>(std::strlen(busy)), MSG_NOSIGNAL);
+            send_503_busy(fd, impl.config.cors, "max connections reached");
             ::close(fd);
             continue;
         }
@@ -596,16 +650,15 @@ void HttpServer::serve() {
             shared.idle.notify_all();
         };
         try {
-            std::thread([shared = impl_, fd, peer_name = std::string(host), retire] {
+            std::thread([shared = impl_, fd, peer_name = std::string(host), reserved_slot, retire] {
                 // A failure inside one connection ends that connection only.
-                try { shared->handle(fd, peer_name); } catch (...) {}
+                try { shared->handle(fd, peer_name, reserved_slot); } catch (...) {}
                 close_gracefully(fd, shared->stopping);
                 retire(*shared);
             }).detach();
         } catch (...) {
             // No thread for this connection (e.g. EAGAIN): refuse it like a full server and keep serving.
-            const char* busy = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            (void)::send(fd, busy, static_cast<IoSize>(std::strlen(busy)), MSG_NOSIGNAL);
+            send_503_busy(fd, impl.config.cors, "server busy");
             retire(impl);
         }
     }

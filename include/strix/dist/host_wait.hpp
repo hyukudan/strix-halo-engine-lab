@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/env_flags.hpp"
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -22,17 +23,8 @@ bool wait_host_until(std::chrono::steady_clock::time_point deadline, Pending&& p
 }
 
 inline std::string staging_env(const char* name) {
-#ifdef _MSC_VER
-    char* value = nullptr;
-    std::size_t size = 0;
-    if (_dupenv_s(&value, &size, name) != 0) throw std::runtime_error("xport: environment read failed");
-    const std::string result = value ? value : "";
-    std::free(value);
-    return result;
-#else
-    const char* value = std::getenv(name);
+    const char* value = ::strix::envcfg::lookup_unrecorded(name);
     return value ? value : "";
-#endif
 }
 inline bool host_wait_enabled() { return staging_env("STRIX_XPORT_TIMED_WAIT") == "1"; }
 

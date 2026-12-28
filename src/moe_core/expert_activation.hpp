@@ -50,9 +50,19 @@ inline device::LaunchGeometry launch_geometry(std::size_t width, std::size_t row
 }
 
 inline bool fits_form(Form form, float gate_cap, float up_cap) {
-    if (form == Form::gelu_tanh) return true;
+    if (form == Form::gelu_tanh || form == Form::relu2) return true;
     return form == Form::softcapped_swiglu &&
            std::isfinite(gate_cap) && gate_cap > 0.0F && std::isfinite(up_cap) && up_cap > 0.0F;
+}
+
+// Unary activation encode (e.g. ExpertActivation::relu2): single up operand, no gate_proj half.
+template <Form Activation, bool Weighted = false>
+STRIX_EXPERT_ACT_HD inline std::uint16_t encode_unary(float up, float gamma = 1.0F) {
+    static_assert(moe::is_unary(Activation), "encode_unary requires a unary ExpertActivation");
+    using namespace weight::scalar_float;
+    const float value = moe::Relu2{}(up);
+    if constexpr (Weighted) return bf16_encode(value * gamma);
+    return bf16_encode(value);
 }
 
 // Fixed storage contract of the microscaled BF16 down path.
@@ -63,6 +73,8 @@ STRIX_EXPERT_ACT_HD inline std::uint16_t encode(float gate, float up, float gate
     const auto value = [&] {
         if constexpr (Activation == Form::gelu_tanh)
             return moe::GeluTanh<Math>{}(gate, up);
+        else if constexpr (Activation == Form::relu2)
+            return moe::Relu2{}(up);
         else
             return moe::SoftcappedSwiglu<Math>{gate_cap, up_cap}(bf16_round(gate), bf16_round(up));
     }();
@@ -74,8 +86,9 @@ inline bool fits(const Args& args, float gate_cap, float up_cap) {
     if (args.rows == 0) return true;
     constexpr auto max_input = std::numeric_limits<std::size_t>::max() / sizeof(float);
     constexpr auto max_output = std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t);
-    return args.gate_up && args.output && args.width != 0 && args.width <= max_input / 2U &&
-           args.gate_up_row >= 2U * args.width && args.output_row >= args.width &&
+    const std::size_t input_halves = moe::is_unary(args.form) ? 1U : 2U;
+    return args.gate_up && args.output && args.width != 0 && args.width <= max_input / input_halves &&
+           args.gate_up_row >= input_halves * args.width && args.output_row >= args.width &&
            args.rows <= max_input / args.gate_up_row && args.rows <= max_output / args.output_row &&
            fits_form(args.form, gate_cap, up_cap);
 }
@@ -124,11 +137,18 @@ static __global__ void activate(const Args args, float gate_cap, float up_cap) {
     const auto first = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
     const auto step = std::size_t{gridDim.x} * blockDim.x;
     for (std::size_t row = blockIdx.y; row < args.rows; row += gridDim.y) {
-        const auto* gate = args.gate_up + row * args.gate_up_row;
-        const auto* up = gate + args.width;
-        auto* out = args.output + row * args.output_row;
-        for (std::size_t col = first; col < args.width; col += step)
-            out[col] = encode<Activation, DeviceMath>(gate[col], up[col], gate_cap, up_cap);
+        if constexpr (moe::is_unary(Activation)) {
+            const auto* up = args.gate_up + row * args.gate_up_row;
+            auto* out = args.output + row * args.output_row;
+            for (std::size_t col = first; col < args.width; col += step)
+                out[col] = encode_unary<Activation>(up[col]);
+        } else {
+            const auto* gate = args.gate_up + row * args.gate_up_row;
+            const auto* up = gate + args.width;
+            auto* out = args.output + row * args.output_row;
+            for (std::size_t col = first; col < args.width; col += step)
+                out[col] = encode<Activation, DeviceMath>(gate[col], up[col], gate_cap, up_cap);
+        }
     }
 }
 
@@ -153,6 +173,8 @@ inline cudaError_t launch(const Args& args, float gate_cap, float up_cap, cudaSt
     if (args.release_dependents) {
         if (args.form == Form::gelu_tanh)
             detail::activate<Form::gelu_tanh, true><<<grid, block, 0, stream>>>(args, gate_cap, up_cap);
+        else if (args.form == Form::relu2)
+            detail::activate<Form::relu2, true><<<grid, block, 0, stream>>>(args, gate_cap, up_cap);
         else
             detail::activate<Form::softcapped_swiglu, true><<<grid, block, 0, stream>>>(args, gate_cap, up_cap);
         return cudaGetLastError();
@@ -160,6 +182,8 @@ inline cudaError_t launch(const Args& args, float gate_cap, float up_cap, cudaSt
 #endif
     if (args.form == Form::gelu_tanh)
         detail::activate<Form::gelu_tanh><<<grid, block, 0, stream>>>(args, gate_cap, up_cap);
+    else if (args.form == Form::relu2)
+        detail::activate<Form::relu2><<<grid, block, 0, stream>>>(args, gate_cap, up_cap);
     else
         detail::activate<Form::softcapped_swiglu><<<grid, block, 0, stream>>>(args, gate_cap, up_cap);
 #if defined(__HIPCC__)

@@ -63,6 +63,29 @@ struct Recorder {
     }
 };
 
+struct HookRecorder {
+    std::vector<std::string> events;
+    void save_core_entry() { events.push_back("save"); }
+    void capture_previous_pass(unsigned pass) { events.push_back("capture" + std::to_string(pass)); }
+    void restore_core_entry() { events.push_back("restore"); }
+    void on_pass_end(unsigned pass) { events.push_back("pass_end" + std::to_string(pass)); }
+    void on_before_coda() { events.push_back("before_coda"); }
+    void run_layer(strix::core::LayerVisit v) {
+        events.push_back("v" + std::to_string(v.logical_layer) + ":" + std::to_string(v.physical_layer) + "/" +
+                         std::to_string(v.pass));
+    }
+};
+
+struct DampGateRecorder {
+    std::vector<std::string> events;
+    void on_pass_end(unsigned pass) { events.push_back("pass_end" + std::to_string(pass)); }
+    void on_before_coda() { events.push_back("before_coda"); }
+    void run_layer(strix::core::LayerVisit v) {
+        events.push_back("v" + std::to_string(v.logical_layer) + ":" + std::to_string(v.physical_layer) + "/" +
+                         std::to_string(v.pass));
+    }
+};
+
 void looped_ranges_compose() {
     using Loop = strix::core::LoopedLayers<8, 2, 5, 3>;
     Recorder whole;
@@ -77,6 +100,61 @@ void looped_ranges_compose() {
     bool threw = false;
     try { Recorder r; Loop::run(r, 3U, Loop::visits + 1U); } catch (const std::out_of_range&) { threw = true; }
     check(threw, "range past the last visit accepted");
+
+    // LoopedLayers::run with optional on_pass_end / on_before_coda hooks.
+    HookRecorder ct_whole;
+    Loop::run(ct_whole);
+    // 14 visits + save + 2 x (capture, restore) + 3 x pass_end + 1 x before_coda = 23 events.
+    check(ct_whole.events.size() == Loop::visits + 5U + 3U + 1U, "compile-time optional hook count");
+    for (unsigned k = 0; k <= Loop::visits; ++k) {
+        HookRecorder split;
+        Loop::run(split, 0U, k);
+        Loop::run(split, k, Loop::visits);
+        check(split.events == ct_whole.events, "compile-time optional hooks do not compose across cut");
+    }
+
+    // Runtime run_loop_plan with restore_entry (per_pass and shared_first).
+    for (const auto kv : {strix::core::LoopKv::per_pass, strix::core::LoopKv::shared_first}) {
+        const strix::core::LoopPlan rt{8, 2, 5, 3, kv};
+        HookRecorder rt_whole;
+        strix::core::run_loop_plan(rt, rt_whole);
+        check(rt_whole.events == ct_whole.events, "run_loop_plan matches LoopedLayers::run");
+        for (unsigned k = 0; k <= rt.visits(); ++k) {
+            HookRecorder split;
+            strix::core::run_loop_plan(rt, split, 0U, k);
+            strix::core::run_loop_plan(rt, split, k, rt.visits());
+            check(split.events == rt_whole.events, "run_loop_plan ranges do not compose across cut");
+        }
+    }
+
+    // Runtime run_loop_plan with prefix_window + damp_gate (no save/capture/restore hooks required).
+    strix::core::LoopPlan damp{8, 2, 5, 2, strix::core::LoopKv::prefix_window};
+    damp.kv_window = 128U;
+    damp.mix = strix::core::LoopMix::damp_gate;
+    DampGateRecorder d_whole;
+    strix::core::run_loop_plan(damp, d_whole);
+    const std::vector<std::string> expected_damp{
+        "v0:0/0", "v1:1/0",
+        "v2:2/0", "v3:3/0", "v4:4/0", "pass_end0",
+        "v5:2/1", "v6:3/1", "v7:4/1", "pass_end1",
+        "before_coda", "v8:5/0", "v9:6/0", "v10:7/0",
+    };
+    check(d_whole.events == expected_damp, "damp_gate event sequence");
+    for (unsigned k = 0; k <= damp.visits(); ++k) {
+        DampGateRecorder split;
+        strix::core::run_loop_plan(damp, split, 0U, k);
+        strix::core::run_loop_plan(damp, split, k, damp.visits());
+        check(split.events == d_whole.events, "damp_gate ranges do not compose across cut");
+    }
+
+    threw = false;
+    try { DampGateRecorder r; strix::core::run_loop_plan(strix::core::LoopPlan{4, 2, 5, 2}, r); }
+    catch (const std::invalid_argument&) { threw = true; }
+    check(threw, "run_loop_plan rejects invalid plan");
+    threw = false;
+    try { DampGateRecorder r; strix::core::run_loop_plan(damp, r, 0U, damp.visits() + 1U); }
+    catch (const std::out_of_range&) { threw = true; }
+    check(threw, "run_loop_plan rejects range past last visit");
 }
 
 struct Traits {

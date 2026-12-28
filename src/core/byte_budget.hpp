@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/env_flags.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -126,14 +127,7 @@ void governed_slices(ByteBudget& budget, std::uint64_t total, std::uint64_t slic
 }
 
 inline const char* host_environment(const char* name) {
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996) // read-only lookup
-#endif
-    return std::getenv(name);
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
+    return ::strix::envcfg::lookup_unrecorded(name);
 }
 
 // STRIX_HOST_BYTE_CAP_GBPS: background ceiling in GB/s while a session decodes (default 10; 0 = never capped).

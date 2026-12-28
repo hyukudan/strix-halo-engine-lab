@@ -27,6 +27,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <cerrno>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -59,17 +60,56 @@ inline bool wire_wait_readable(WireSocket s, int timeout_ms) {
     return rc > 0;
 }
 
-// One receive with a limit. Returns n > 0 bytes, 0 when the peer closed, -1 on an error and -2 when `timeout_ms`
-// passed without data. timeout_ms < 0 does a plain recv() (the socket's own receive timeout applies).
+// One receive with a limit. Returns:
+//   n > 0 : bytes received
+//       0 : clean EOF (peer closed the connection)
+//      -1 : other socket error
+//      -2 : timed out (either `timeout_ms` elapsed without readability or socket SO_RCVTIMEO fired)
+//      -3 : connection reset / aborted by peer (ECONNRESET/ECONNABORTED/EPIPE or WSAECONNRESET/WSAECONNABORTED)
+// timeout_ms < 0 skips poll() and does a plain recv() (the socket's own SO_RCVTIMEO applies).
 inline long wire_recv(WireSocket s, char* p, std::size_t n, int timeout_ms) {
-    if (timeout_ms >= 0 && !wire_wait_readable(s, timeout_ms)) return -2;
+    if (timeout_ms >= 0) {
+#ifdef _WIN32
+        WSAPOLLFD pf{};
+        pf.fd = s;
+        pf.events = POLLRDNORM;
+        const int rc = WSAPoll(&pf, 1, timeout_ms);
+        if (rc == 0) return -2;
+        if (rc < 0) return -1;
+#else
+        for (;;) {
+            pollfd pf{};
+            pf.fd = s;
+            pf.events = POLLIN;
+            const int rc = ::poll(&pf, 1, timeout_ms);
+            if (rc == 0) return -2;
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                return -1;
+            }
+            break;
+        }
+#endif
+    }
     const std::size_t piece = std::min<std::size_t>(n, std::size_t{1} << 20U);
 #ifdef _WIN32
     const int k = ::recv(s, p, static_cast<int>(piece), 0);
+    if (k >= 0) return static_cast<long>(k);
+    const int err = WSAGetLastError();
+    if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK) return -2;
+    if (err == WSAECONNRESET || err == WSAECONNABORTED) return -3;
+    return -1;
 #else
-    const auto k = ::recv(s, p, piece, 0);
+    for (;;) {
+        const auto k = ::recv(s, p, piece, 0);
+        if (k >= 0) return static_cast<long>(k);
+        const int err = errno;
+        if (err == EINTR) continue;
+        if (err == EAGAIN || err == EWOULDBLOCK) return -2;
+        if (err == ECONNRESET || err == ECONNABORTED || err == EPIPE) return -3;
+        return -1;
+    }
 #endif
-    return static_cast<long>(k);
 }
 
 struct HttpWireLimits {
@@ -104,6 +144,9 @@ struct HttpWireMessage {
 inline constexpr std::string_view kHttpWireTimedOut = "request timed out";
 inline constexpr std::string_view kHttpWireBodyTooLarge = "body too large";
 inline constexpr std::string_view kHttpWireHeadersTooLarge = "headers too large";
+inline constexpr std::string_view kHttpWireConnectionClosed = "connection closed";
+inline constexpr std::string_view kHttpWireConnectionReset = "connection reset";
+inline constexpr std::string_view kHttpWireRecvError = "receive error";
 [[nodiscard]] inline int http_wire_error_status(std::string_view error) {
     if (error == kHttpWireTimedOut) return 408;
     if (error == kHttpWireBodyTooLarge) return 413;
@@ -214,7 +257,7 @@ template <class Recv>
     carry.clear();
     std::optional<Clock::time_point> deadline;
     if (limits.request_timeout_ms > 0) deadline = Clock::now() + std::chrono::milliseconds(limits.request_timeout_ms);
-    enum class Got { data, closed, late };
+    enum class Got { data, eof, reset, error, late };
     char tmp[65536];
     const auto receive = [&](std::size_t want) {
         int wait_ms = -1;
@@ -225,7 +268,9 @@ template <class Recv>
         }
         const long k = recv(tmp, std::min(sizeof(tmp), want), wait_ms);
         if (k == -2) return Got::late;
-        if (k <= 0) return Got::closed;
+        if (k == -3) return Got::reset;
+        if (k < 0) return Got::error;
+        if (k == 0) return Got::eof;
         buf.append(tmp, static_cast<std::size_t>(k));
         return Got::data;
     };
@@ -235,7 +280,9 @@ template <class Recv>
         if (buf.size() > limits.max_header_bytes + 3U) return std::string(kHttpWireHeadersTooLarge);
         const auto got = receive(sizeof(tmp));
         if (got == Got::late) return std::string(kHttpWireTimedOut);
-        if (got == Got::closed) return buf.empty() ? "connection closed" : "truncated headers";
+        if (got == Got::eof) return buf.empty() ? std::string(kHttpWireConnectionClosed) : "truncated headers";
+        if (got == Got::reset) return buf.empty() ? std::string(kHttpWireConnectionReset) : "truncated headers";
+        if (got == Got::error) return buf.empty() ? std::string(kHttpWireRecvError) : "truncated headers";
     }
     if (head_end > limits.max_header_bytes) return std::string(kHttpWireHeadersTooLarge);
     if (const auto err = parse_http_head(std::string_view(buf).substr(0, head_end), m, limits); !err.empty()) return err;
@@ -247,7 +294,8 @@ template <class Recv>
         for (;;) {
             const auto got = receive(sizeof(tmp));
             if (got == Got::late) return std::string(kHttpWireTimedOut);
-            if (got == Got::closed) break;
+            if (got == Got::eof) break;
+            if (got == Got::reset || got == Got::error) return "truncated body";
             m.body.append(buf);
             buf.clear();
             if (m.body.size() > limits.max_body_bytes) return std::string(kHttpWireBodyTooLarge);
@@ -262,7 +310,7 @@ template <class Recv>
     while (m.body.size() < want) {
         const auto got = receive(want - m.body.size());
         if (got == Got::late) return std::string(kHttpWireTimedOut);
-        if (got == Got::closed) return "truncated body";
+        if (got == Got::eof || got == Got::reset || got == Got::error) return "truncated body";
         m.body.append(buf);
         buf.clear();
     }

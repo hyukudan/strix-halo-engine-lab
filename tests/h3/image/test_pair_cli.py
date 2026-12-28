@@ -45,11 +45,12 @@ def run(binary):
     invoke("--pair-staging", "coherent", valid=False)
     invoke("--world", "2", "--pair-staging", "unknown", valid=False)
     invoke("--world", "2", "--pair-crc", "off", valid=False)
-    assert pair["vae_parallel"] and pair["pair_fc1"] == "plain"
-    assert invoke("--world", "2", "--pair-fc1", "fused")["pair_fc1"] == "fused-if-int8"
-    assert invoke("--dist", "--pair-fc1", "fused")["pair_fc1"] == "fused-if-int8"
-    invoke("--pair-fc1", "fused", valid=False)
+    assert pair["vae_parallel"] and pair["pair_fc1"] == "fused"
+    assert invoke("--world", "2", "--pair-fc1", "plain")["pair_fc1"] == "plain"
+    assert invoke("--world", "2", "--pair-fc1", "fused")["pair_fc1"] == "fused"
+    assert invoke("--dist", "--pair-fc1", "fused")["pair_fc1"] == "fused"
     invoke("--world", "2", "--pair-fc1", "unknown", valid=False)
+    assert invoke("--world", "2", "--fast-sparse")["attention"] == "FAST-h3-attn-sparse-thr-v1"
     assert invoke("--world", "2", "--transport", "usb4auto")["transport"] == "usb4auto"
     assert invoke("--world", "2", "--transport", "usb4-host")["transport"] == "usb4-host"
     batch = invoke("--world", "2", "--rank", "1", "--requests", "5")
@@ -60,7 +61,7 @@ def run(binary):
     assert not invoke("--world", "2", "--latent-only")["vae_parallel"]
     for args in [("--parallel", "cfg"), ("--parallel", "sequence"), ("--requests", "0"),
                  ("--requests", "4097"), ("--seed", "4294967295", "--requests", "2"),
-                 ("--world", "3"), ("--rank", "1"), ("--world", "2", "--fast-sparse"),
+                 ("--world", "3"), ("--rank", "1"),
                  ("--world", "2", "--requests", "2", "--dist"), ("--transport", "private"),
                  ("--vae-parallel", "on"), ("--requests", "2", "--decode-latent", "x")]:
         invoke(*args, valid=False)

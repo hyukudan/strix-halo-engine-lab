@@ -9,6 +9,7 @@
 #include "strix/spec/lookup/history_copy.hpp"
 #include "strix/spec/lookup/paged_lookup_draft.hpp"
 #include "strix/spec/dflash/burst_depth.hpp"
+#include "strix/spec/cost/miss_budget_controller.hpp"
 namespace strix {
 class HipMtpWindowVerifier;
 class HipKnownPrefixWindow;
@@ -74,12 +75,13 @@ public:
     void enable_frame_draft(std::span<const std::uint32_t> prompt,MtpFrameDraftConfig config);
     [[nodiscard]] const MtpFrameDraftStats* frame_stats() const noexcept;
     [[nodiscard]] bool enable_history_copy(std::span<const std::uint32_t> prompt);
-    // External block proposals (strix/spec/verify/block_proposer.hpp): before each greedy cycle with the window
+    // External block proposals (strix/spec/verify/block_proposer.hpp): before each eligible cycle with the window
     // verifier, `proposer` may supply the candidates (up to the cycle's draft depth). A non-empty proposal replaces
     // the cycle's predictor chain and context sources, as a gated context span does (no predictor forward; the
     // predictor reconciles from the committed rows); the window verifies every row, so each emitted id is the
     // target's selection. The proposer hears every committed cycle and every failed one. Null unbinds; idle only.
-    void set_block_proposer(std::shared_ptr<spec::BlockProposer> proposer);
+    void set_block_proposer(std::shared_ptr<spec::BlockProposer> proposer,
+                            std::span<const std::uint32_t> prompt={},bool exact=true);
     // The open (or last) cycle's candidates came from the block proposer.
     [[nodiscard]] bool block_proposed_cycle() const noexcept;
     [[nodiscard]] const lookup::HistoryCopyStats* history_copy_stats() const noexcept;
@@ -109,6 +111,11 @@ public:
     // Score reached predictor rows on the solo route. A lookup or other external suffix supplies no labels.
     [[nodiscard]] bool enable_burst_depth(const spec::dflash::BurstDepthPolicy& policy, bool survival_feedback);
     [[nodiscard]] const spec::dflash::BurstDepthSelector* burst_depth() const noexcept;
+    // Opt-in cache-miss row budget controller (strix/spec/cost/miss_budget_controller.hpp).
+    // Disabled by default so existing Qwen3.8/Qwen4 routes and defaults remain unchanged.
+    void enable_miss_budget(bool enabled) noexcept;
+    void observe_miss_budget(spec::MissSample sample, unsigned rows, unsigned accepted, double plain_ms) noexcept;
+    [[nodiscard]] const spec::MissBudgetController* miss_budget() const noexcept;
     // Prime source positions in order with actual next prompt tokens. The last
     // prompt row is reserved for begin/cycle with its actual target prediction.
     void prime_prompt(std::span<const HipMtpReplayRow>);

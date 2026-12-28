@@ -1,5 +1,8 @@
 #pragma once
 
+#if defined(__HIPCC__)
+#include <hip/hip_runtime.h>
+#endif
 #include "strix/moe_route_bf16.hpp"
 
 #include "strix/device/launch_geometry.hpp"
@@ -23,6 +26,7 @@
 #include "core/hip_block_arrival.hpp"
 #include "moe_core/grouped_microscaled_rows.hpp"
 #include "moe_core/route_wave_grid.hpp"
+#include "ops/a8/a8_quant_device.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/hip_wave32_dpp.hpp"
@@ -612,11 +616,12 @@ __device__ __forceinline__ float combine_bf16(float x) {
 // (fma_f32: required; bf16_steps: may be null); y: [rows][Width]. Grid: (ceil(Width / 256), rows) x 256 threads.
 // RoundEo: each eo operand is read as its bfloat16 rounding (combine_bf16 == ds41::round_to_bf16 bits), i.e. the
 // value a separate glu::epilogue<bf16> launch over eo would have stored: that launch folds into the combine.
-template <moe::CombineForm Form, unsigned TopK, unsigned Width, bool RoundEo, bool Compact = false>
+template <moe::CombineForm Form, unsigned TopK, unsigned Width, bool RoundEo, bool Compact = false, bool EmitA8 = false>
 __device__ __forceinline__ void combine_body(
     const float* w, const std::conditional_t<Compact, std::uint16_t, float>* eo, const float* shared, float* y,
-    unsigned top_k = TopK, unsigned width = Width) {
+    unsigned top_k = TopK, unsigned width = Width, [[maybe_unused]] ops::a8::Rows a8_out = {}) {
     static_assert(!Compact || (Form == moe::CombineForm::bf16_steps && !RoundEo));
+    static_assert(!EmitA8 || Form == moe::CombineForm::bf16_steps, "moe combine: EmitA8 is bound for bf16_steps only");
     const unsigned r = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
     if (d >= width) return;
     if constexpr (Form == moe::CombineForm::fma_f32) {
@@ -647,7 +652,14 @@ __device__ __forceinline__ void combine_body(
             acc = combine_bf16(acc + term);
         }
         const std::size_t at = static_cast<std::size_t>(r) * width + d;
-        y[at] = shared == nullptr ? acc : combine_bf16(acc + shared[at]);
+        float out = shared == nullptr ? acc : combine_bf16(acc + shared[at]);
+        if constexpr (EmitA8) {
+            if (y != nullptr) y[at] = out;
+            asm volatile("" : "+v"(out));
+            ops::a8::store_group(a8_out, r, d, out);
+        } else {
+            y[at] = out;
+        }
     }
 }
 template <moe::CombineForm Form, unsigned TopK, unsigned Width>
@@ -664,11 +676,36 @@ static __global__ void combine_compact_bf16_kernel(const float* w, const std::ui
     combine_body<moe::CombineForm::bf16_steps, 0U, 0U, false, true>(w, eo, nullptr, y, top_k, width);
 }
 
+static __global__ __launch_bounds__(256) void combine_compact_bf16_a8_kernel(
+    const float* w, const std::uint16_t* eo, const float* shared, float* y,
+    ops::a8::Rows a8_out, unsigned top_k, unsigned width) {
+    combine_body<moe::CombineForm::bf16_steps, 0U, 0U, false, true, true>(w, eo, shared, y, top_k, width, a8_out);
+}
+
 inline void enqueue_combine_compact_bf16(const float* w, const std::uint16_t* eo, float* y,
                                          unsigned rows, unsigned top_k, unsigned width, hipStream_t stream) {
     if (rows == 0U) return;
     hipLaunchKernelGGL(combine_compact_bf16_kernel, dim3((width + 255U) / 256U, rows), dim3(256), 0, stream,
                        w, eo, y, top_k, width);
+}
+
+// Optional A8 epilogue variant of enqueue_combine_compact_bf16: computes the exact same BF16 combine output and
+// quantizes each 32-value group in wave32 registers (ops::a8::store_group), bitwise identical to
+// enqueue_combine_compact_bf16 + ds41::enqueue_quantize_a8. `y` may be null for A8-only output; `w` may be null
+// for unit weights; `shared` is an optional [rows][width] base added before rounding and A8 emission.
+inline hipError_t enqueue_combine_compact_bf16_a8(const float* w, const std::uint16_t* eo, float* y,
+                                                  const ops::a8::Rows& a8_out, unsigned rows, unsigned top_k,
+                                                  unsigned width, hipStream_t stream,
+                                                  const float* shared = nullptr) {
+    if (rows == 0U) return hipSuccess;
+    if (!eo || top_k == 0U || width == 0U || width > 0xFFFFFF00U || (width % 32U) != 0U || rows > 65535U ||
+        !a8_out.codes || !a8_out.deltas || !a8_out.sums ||
+        a8_out.pitch < width || (a8_out.pitch % 32U) != 0U) {
+        return hipErrorInvalidValue;
+    }
+    hipLaunchKernelGGL(combine_compact_bf16_a8_kernel, dim3((width + 255U) / 256U, rows), dim3(256U), 0, stream,
+                       w, eo, shared, y, a8_out, top_k, width);
+    return hipGetLastError();
 }
 
 // Host entries (instantiate in the binding TU; the policy / form / shape are template arguments).

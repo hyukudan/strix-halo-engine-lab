@@ -44,6 +44,14 @@ int main() {
     auto found = resolve_drafter_file({.speculating = true}, checkpoint, "mtp.safetensors");
     check(found.enabled() && found.source == DrafterSource::beside_model && fs::path(found.path) == beside,
           "speculation: the sidecar beside the checkpoint");
+    auto found_in_dir = resolve_drafter_file({.speculating = true}, dir, "mtp.safetensors");
+    check(found_in_dir.enabled() && found_in_dir.source == DrafterSource::beside_model &&
+              fs::path(found_in_dir.path) == beside,
+          "speculation: the sidecar inside a directory checkpoint (HF layout)");
+    auto found_in_dir_slash = resolve_drafter_file({.speculating = true}, dir / "", "mtp.safetensors");
+    check(found_in_dir_slash.enabled() && found_in_dir_slash.source == DrafterSource::beside_model &&
+              fs::path(found_in_dir_slash.path) == beside,
+          "speculation: the sidecar inside a directory checkpoint with trailing slash");
     check(drafter_receipt("resident", found) ==
               "strix-speculation-drafter/v1 route=resident source=beside-model file=mtp.safetensors",
           "beside-model receipt");

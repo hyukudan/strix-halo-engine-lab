@@ -70,6 +70,14 @@ struct CommitInjection {
         return rows && rows == padded && !window && !tiered && !bf16_slots && !observed;
     }
 
+    // Opt-in decode window admission: requires full routed pass (rows == padded), non-tiered, FP32 route slots,
+    // BF16 residual (not FP32), and unobserved. Caller must synchronize any side stream producing `shared` before
+    // commit_inject_kernel launches (e.g., via cudaStreamWaitEvent on the main stream).
+    static constexpr bool admits_window(unsigned rows, unsigned padded, bool tiered, bool bf16_slots, bool f32_residual,
+                                        bool observed) {
+        return rows && rows == padded && !tiered && !bf16_slots && !f32_residual && !observed;
+    }
+
     template<unsigned Hidden, unsigned Streams>
     STRIX_ORDERED_HD void inject(unsigned row, unsigned feature, std::uint16_t routed) const {
         using numeric::bf16_bits::bf16_to_float;

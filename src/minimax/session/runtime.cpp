@@ -1,5 +1,6 @@
 #include "minimax/session/runtime.hpp"
 #include "minimax/engine/mm_defaults.hpp"
+#include "strix/env_flags.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <bit>
@@ -62,7 +63,7 @@ Runtime::Runtime(engine::Engine &e, dspark::DeviceDrafter *d,
   // environment hashing still govern complete cache compatibility, including bundle versus explicit selection.
   // A packed decode wire adds "decode-wire": the profile word that selects it is not in the hashed environment.
   for (auto &[key, value] : strix::minimax::defaults::session_cache_identity_fields(
-           [](const char* name) -> const char* { return std::getenv(name); }))
+           [](const char* name) -> const char* { return ::strix::envcfg::lookup_unrecorded(name); }))
     fields[key] = std::move(value);
   // Capture architecture + loaded runtime version through the drafter's
   // HIP-free query.

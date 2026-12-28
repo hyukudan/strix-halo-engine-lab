@@ -23,7 +23,7 @@ Con `--description models/<nombre>.toml` el router resuelve antes la sección `[
 resolver que `strix run|serve --device-count N`: solo arranca si el modelo admite la forma `replica` para ese número de
 endpoints, e imprime `effective-multi-device {...}` (forma, rangos, cable, regla, motivo). Un modelo sin la sección, o
 un solo endpoint, se rechaza con el motivo. `--profile exact|fast|turbo` fija el tier de esa comprobación.
-Declaran la forma los modelos cuyo motor entero cabe en un nodo: `inkling2-mini`, `qwen3.8-flash-next` y
+Declaran la forma los modelos cuyo motor entero cabe en un nodo: `inkling2-mini`, `qwen3.8-flash-next`, `qwen3.8-27b` y
 `nemotron-3.5-bolt-e4b` (single + replica), y `hy4-flash` junto a sus formas de par, donde sólo `--placement replica`
 la elige.
 La admisión por política resuelve cada endpoint, rechaza las direcciones que coinciden (incluidos el ámbito y

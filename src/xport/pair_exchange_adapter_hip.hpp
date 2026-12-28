@@ -89,6 +89,7 @@ public:
     [[nodiscard]] ExchangeFormat format() const noexcept { return format_; }
     [[nodiscard]] bool packed() const noexcept { return format_ != ExchangeFormat::f32; }
     [[nodiscard]] const PackedInvalidGate& gate() const noexcept { return gate_; }
+    [[nodiscard]] unsigned* invalid_device() const noexcept { return counter_.device(); }
 
     template<class ChannelType>
     [[nodiscard]] PairJoinPlan plan(const ChannelType& x, std::size_t rows, std::size_t width) const {
@@ -99,7 +100,8 @@ public:
     // `fold`: the binding's row-fold switch admits this message; the progress thread then sums the two payloads into
     // the FP32 fold slot (the same rank-order sum) when the channel has fold slots for it.
     template<class ChannelType, class Tag>
-    void send(ChannelType& x, const PairJoinPlan& plan, const float* local, const Tag& tag, bool fold) {
+    void send(ChannelType& x, const PairJoinPlan& plan, const float* local, const Tag& tag, bool fold,
+              std::size_t split_rows = 0) {
         if (fold) {
             const RowFold op = pair_join_fold(plan);
             if (plan.packed()) {
@@ -108,7 +110,21 @@ public:
                 x.fold_next(op);
             }
         }
-        send_packed(x, plan.format, local, plan.elems, tag, counter_.device());
+        send_packed(x, plan.format, local, plan.elems, tag, counter_.device(), packed_row_head(plan, split_rows));
+    }
+
+    // Producer already packed into the channel's TX slot and published it (Publish::producer); skips enqueue_pack.
+    template<class ChannelType, class Tag>
+    void send_produced(ChannelType& x, const PairJoinPlan& plan, const Tag& tag, bool fold) {
+        if (fold) {
+            const RowFold op = pair_join_fold(plan);
+            if (plan.packed()) {
+                if (x.can_fold(plan.bytes, plan.elems, op)) x.fold_next(op, plan.elems);
+            } else if (x.can_fold(plan.bytes)) {
+                x.fold_next(op);
+            }
+        }
+        x.send(plan.bytes, tag, Publish::producer);
     }
 
     // `in_kernel`: the consumer waits for the RX flag itself (recv_view); otherwise the stream waits (recv).

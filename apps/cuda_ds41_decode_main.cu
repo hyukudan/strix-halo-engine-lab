@@ -450,7 +450,7 @@ int main(int argc, char** argv) {
         if (!tail_in) usage("cannot read the boundary file");
     }
     std::filesystem::path k2_pack;
-    try { k2_pack = strix::ds41::cuda::k2_pack_from(k2_arg); } catch (const std::exception& e) { usage(e.what()); }
+    try { k2_pack = strix::ds41::cuda::k2_pack_from(k2_arg, model); } catch (const std::exception& e) { usage(e.what()); }
     if (k2_mma && k2_pack.empty()) usage("--k2-mma requires a K2 expert pack");
     if (!k2_pack.empty() && (split || o.expert_tp || !o.weights_overlay.empty() || !o.trellis_shexp.empty()))
         usage("--k2-experts: one object, without --split / --expert-tp / --overlay / --trellis-shexp");

@@ -74,6 +74,7 @@ void catalogue() {
     const auto* p5090 = device::find_profile("rtx-5090-32");
     require(p5090->units == 170 && p5090->arch == "sm_120" && p5090->memory_bytes == 32607ULL * 1048576ULL, "5090 entry");
     require(device::find_profile("rtx-pro-6000-blackwell-96")->memory_bytes == kProBytes, "PRO memory is the measured total");
+    require(device::find_profile("strix-halo-128")->peaks.int4 == 118.8, "Strix Halo IU4 WMMA peak is 118.8 TOPS");
     const auto* gorgon = device::find_profile("gorgon-halo-192");
     require(gorgon && gorgon->unified && gorgon->unmeasured && gorgon->arch.empty() && gorgon->units == 0 &&
                 gorgon->memory_bytes == 192 * GiB && gorgon->memory_source == "specified",
@@ -89,7 +90,7 @@ void catalogue() {
             require(p.measured.empty() && p.memory_gbytes_ps == 0 && p.lowbit_rows.small_rows == 0,
                     "unmeasured catalogue row has no measurements, bandwidth or schedule");
             require(p.peaks.fp32 == 0.0 && p.peaks.fp16 == 0.0 && p.peaks.bf16 == 0.0 &&
-                        p.peaks.fp8 == 0.0 && p.peaks.fp4 == 0.0 && p.peaks.int8 == 0.0,
+                        p.peaks.fp8 == 0.0 && p.peaks.fp4 == 0.0 && p.peaks.int8 == 0.0 && p.peaks.int4 == 0.0,
                     "unmeasured catalogue row cannot carry peak arithmetic rates");
         } else if (p.name != "custom") {
             require(p.memory_bytes > 0 && p.memory_gbytes_ps > 0 && p.units > 0, "every sized profile retains its facts");

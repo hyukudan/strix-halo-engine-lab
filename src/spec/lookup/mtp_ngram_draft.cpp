@@ -1,10 +1,12 @@
 #include "strix/spec/lookup/mtp_ngram_draft.hpp"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 
 namespace strix {
 namespace {
+constexpr std::uint32_t kMaxSuffix = 8;
 constexpr std::size_t kSuffixCells = 3;  // suffix 2, 3, 4+
 constexpr std::size_t kRowCells = 3;     // row 0, 1-2, 3+
 constexpr std::size_t kPeerFirst = kSuffixCells * 2 * kRowCells; // then one row-bucketed group for peer proposals
@@ -21,7 +23,7 @@ std::uint32_t common_suffix(const std::vector<std::uint32_t>& context, std::size
 
 MtpNgramDraft::MtpNgramDraft(MtpNgramDraftConfig config)
     : config_(config), index_(std::max<std::uint32_t>(config.min_suffix, 1U)) {
-    if (config_.min_suffix < 1 || config_.max_suffix < config_.min_suffix || config_.max_suffix > 8 ||
+    if (config_.min_suffix < 1 || config_.max_suffix < config_.min_suffix || config_.max_suffix > kMaxSuffix ||
         !config_.max_rows || config_.prior <= 0.0 || config_.prior >= 1.0 || config_.prior_weight <= 0.0)
         throw std::invalid_argument("MTP n-gram draft configuration is out of range");
     reset({});
@@ -68,7 +70,7 @@ std::size_t MtpNgramDraft::shadow_cell(std::size_t row) const noexcept {
 std::vector<std::uint32_t> MtpNgramDraft::peer_lookup(std::span<const std::uint32_t> extra, std::size_t length) const {
     const auto total = context_.size() + extra.size();
     const auto at = [&](std::size_t i) { return i < context_.size() ? context_[i] : extra[i - context_.size()]; };
-    std::vector<std::uint32_t> key;
+    std::array<std::uint32_t, kMaxSuffix> key_buf{};
     const auto lowest = std::max(config_.peer_min_suffix, config_.min_suffix);
     for (std::uint32_t n = config_.max_suffix; n >= lowest; --n) {
         if (total < n) continue;
@@ -76,8 +78,9 @@ std::vector<std::uint32_t> MtpNgramDraft::peer_lookup(std::span<const std::uint3
             if (!peer || peer == this || peer->config_.min_suffix > n || peer->config_.max_suffix < n) continue;
             // The peer's most recent end of an exact n-token match with a continuation: its key candidates, measured.
             const auto& pc = peer->context_;
-            key.assign(peer->config_.min_suffix, 0U);
-            for (std::size_t i = 0; i < key.size(); ++i) key[i] = at(total - key.size() + i);
+            const std::uint32_t key_len = peer->config_.min_suffix;
+            for (std::uint32_t i = 0; i < key_len; ++i) key_buf[i] = at(total - key_len + i);
+            const std::span<const std::uint32_t> key(key_buf.data(), key_len);
             std::size_t chosen = SIZE_MAX;
             peer->index_.for_each(key, [&](std::size_t end) {
                 if (end + 1 >= pc.size()) return true;  // no continuation yet
@@ -87,6 +90,7 @@ std::vector<std::uint32_t> MtpNgramDraft::peer_lookup(std::span<const std::uint3
             });
             if (chosen == SIZE_MAX) continue;
             std::vector<std::uint32_t> out;
+            out.reserve(std::min(length, pc.size() - (chosen + 1)));
             for (std::size_t i = chosen + 1; i < pc.size() && out.size() < length; ++i) out.push_back(pc[i]);
             return out;
         }
@@ -101,29 +105,34 @@ std::vector<std::uint32_t> MtpNgramDraft::lookup(std::span<const std::uint32_t> 
     const auto at = [&](std::size_t i) { return i < context_.size() ? context_[i] : extra[i - context_.size()]; };
     const std::uint32_t min_n = config_.min_suffix;
     if (total < min_n) return {};
-    std::vector<std::uint32_t> key(min_n);
-    for (std::size_t i = 0; i < min_n; ++i) key[i] = at(total - min_n + i);
+    std::array<std::uint32_t, kMaxSuffix> key_buf{};
+    for (std::uint32_t i = 0; i < min_n; ++i) key_buf[i] = at(total - min_n + i);
+    const std::span<const std::uint32_t> key(key_buf.data(), min_n);
     // The longest exact suffix n (min_suffix..max_suffix) with an earlier occurrence that is not the suffix itself:
-    // the candidates of its min_suffix-token key (most recent first), each measured.
-    std::vector<std::pair<std::size_t, std::uint32_t>> found;  // (end, exact common suffix)
+    // the candidates of its min_suffix-token key (most recent first), accumulated in a single pass.
+    // Its most recent occurrence supplies the continuation; support counts the occurrences continuing alike.
     std::uint32_t n = 0;
+    std::size_t chosen = SIZE_MAX;
+    std::uint32_t first = 0;
+    std::uint32_t count = 0;
     index_.for_each(key, [&](std::size_t end) {
         if (end + 1 >= total) return true;
         const auto m = common_suffix(context_, end, at, total, config_.max_suffix);
-        if (m >= min_n) { found.emplace_back(end, m); n = std::max(n, m); }
+        if (m < min_n || m < n) return true;
+        const auto next = at(end + 1);
+        if (m > n) {
+            n = m;
+            chosen = end;
+            first = next;
+            count = 1;
+        } else if (next == first) {
+            ++count;
+        }
         return true;
     });
-    // Its most recent occurrence supplies the continuation; support counts the occurrences continuing alike.
-    std::size_t chosen = SIZE_MAX;
-    std::uint32_t count = 0;
-    std::uint32_t first = 0;
-    for (const auto& [end, m] : found) {
-        if (m < n) continue;
-        if (chosen == SIZE_MAX) { chosen = end; first = at(end + 1); }
-        if (at(end + 1) == first) ++count;
-    }
     if (chosen == SIZE_MAX) return {};
     std::vector<std::uint32_t> out;
+    out.reserve(std::min(length, total - (chosen + 1)));
     for (std::size_t i = chosen + 1; i < total && out.size() < length; ++i) out.push_back(at(i));
     suffix = n; support = count;
     return out;

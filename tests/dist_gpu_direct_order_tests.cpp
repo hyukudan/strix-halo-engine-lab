@@ -25,14 +25,19 @@ struct Script {
     std::vector<std::uint64_t> retired_at;
     unsigned delay = 0, retries = 0, stopped = 0, heads = 0, early_preposts = 0;
     unsigned tx_submits = 0, rx_retires = 0;
+    unsigned step_ioctls = 0, step_sub_ops = 0, total_hot_ioctls = 0;
+    bool support_batch_step = false;
+    unsigned step_submit_eagain = 0;
     std::atomic<unsigned> queries{0}, caller_queries{0};
     std::atomic<bool> witnessed{false}, hold{false}, unexpected_query{false};
-    bool tx_first = true, on_receive = false, fault = false, stall = false;
+    bool tx_first = true, on_receive = false, fault = false, stall = false, complete_tx = true;
     bool hold_first_scatter = false;
     std::uint64_t* produced = nullptr;
     unsigned depth = 2, recorded = 0, epoch_loads = 0;
+    unsigned fused_blocks_per_mp = 4, last_fused_limit = 0;
     bool coherent = false;
     bool unsafe_tx = false;
+    std::array<std::weak_ptr<void>, 3> pool_lifetimes;
     std::array<std::vector<std::byte>, 6> arenas;
     GpuDirectOptions options{1, 2};
     std::uint64_t flag() const {
@@ -41,6 +46,9 @@ struct Script {
 
     strix::transport::GpuQueueSyscall ioctl(unsigned ring, unsigned long command, void* arg) {
         auto& side = endpoints[ring].side;
+        if (command == SGU_IOC_PREPARE_SLOT || command == SGU_IOC_SUBMIT || command == SGU_IOC_RETIRE ||
+            command == SGU_IOC_STEP)
+            ++total_hot_ioctls;
         if (command == SGU_IOC_EVENT) {
             polls.push_back(ring);
             if (ring == 1 && delay) { --delay; return {-1, EAGAIN}; }
@@ -51,6 +59,41 @@ struct Script {
         } else if (command == SGU_IOC_STOP) ++stopped;
         else if (command == SGU_IOC_SUBMIT && retries) { --retries; return {-1, EAGAIN}; }
         const auto result = side.ioctl(command, arg);
+        if (command == SGU_IOC_STEP) {
+            ++step_ioctls;
+            const auto& step = *static_cast<sgu_step*>(arg);
+            step_sub_ops += step.completed;
+            for (std::uint32_t k = 0; k < step.completed; ++k) {
+                const auto& e = step.ops[k];
+                if (e.op == SGU_STEP_OP_RETIRE) {
+                    if (e.direction == SGU_DIRECTION_TX) retired_at.push_back(flag());
+                    else ++rx_retires;
+                } else if (e.op == SGU_STEP_OP_SUBMIT) {
+                    auto& op = side.ops.at(e.handle);
+                    if (e.direction == SGU_DIRECTION_RX) {
+                        if (e.sequence == 2 && !tx_submits) {
+                            ++heads;
+                            if (!witnessed.load()) ++early_preposts;
+                            if (hold_first_scatter && heads == 2) __atomic_store_n(produced, std::uint64_t{1}, __ATOMIC_RELEASE);
+                        }
+                        if (on_receive) side.complete(op, false);
+                    } else {
+                        ++tx_submits;
+                        tx_bytes[ring] = op.prep.operation.payload_bytes;
+                        unsafe_tx |= !witnessed.load();
+                        if (tx_first && complete_tx) side.complete(op, false);
+                        if (!stall && !on_receive) {
+                            for (auto& [key, rx] : side.ops) {
+                                if (rx.prep.operation.direction == SGU_DIRECTION_RX && rx.prep.operation.sequence == e.sequence)
+                                    side.complete(rx, fault);
+                            }
+                        }
+                        if (!tx_first && complete_tx) side.complete(op, false);
+                    }
+                }
+            }
+            return result;
+        }
         if (command != SGU_IOC_SUBMIT || result.result) return result;
         const auto& action = *static_cast<sgu_action*>(arg);
         auto& op = side.ops.at(action.handle);
@@ -65,14 +108,14 @@ struct Script {
             ++tx_submits;
             tx_bytes[ring] = op.prep.operation.payload_bytes;
             unsafe_tx |= !witnessed.load();
-            if (tx_first) side.complete(op, false);
+            if (tx_first && complete_tx) side.complete(op, false);
             if (!stall && !on_receive) {
                 for (auto& [key, rx] : side.ops) {
                     if (rx.prep.operation.direction == SGU_DIRECTION_RX && rx.prep.operation.sequence == action.sequence)
                         side.complete(rx, fault);
                 }
             }
-            if (!tx_first) side.complete(op, false);
+            if (!tx_first && complete_tx) side.complete(op, false);
         }
         return result;
     }
@@ -104,6 +147,8 @@ std::unique_ptr<GpuDirectLinks> Script::open(unsigned rings, std::chrono::millis
     std::vector<GpuDirectLink> links;
     for (unsigned j = 0; j < rings; ++j) {
         auto& endpoint = endpoints[j];
+        endpoint.side.support_batch_step = support_batch_step;
+        endpoint.side.step_submit_eagain = step_submit_eagain;
         endpoint.io.ioctl_call = [this, j](auto cmd, auto* arg) { return ioctl(j, cmd, arg); };
         endpoint.io.ioctl_owned = endpoint.io.ioctl_call;
         auto& tx = arenas[j * 2U];
@@ -111,7 +156,9 @@ std::unique_ptr<GpuDirectLinks> Script::open(unsigned rings, std::chrono::millis
         tx.resize(ring_frames * SGU_FRAME_BYTES);
         rx.resize(tx.size());
         endpoint.expected.depth = depth;
-        links.push_back({std::to_string(j), endpoint.io, endpoint.expected, {tx.data(), rx.data(), Endpoint::pool(), coherent}});
+        auto pool = Endpoint::pool();
+        pool_lifetimes[j] = pool.lifetime;
+        links.push_back({std::to_string(j), endpoint.io, endpoint.expected, {tx.data(), rx.data(), std::move(pool), coherent}});
         links.back().cable = j % 2U + 1U;
     }
     options.timeout = timeout;
@@ -329,6 +376,7 @@ void failures() {
 void replay() {
     ::setenv("STRIX_DIST_GPU_LAZY_TX", "1", 1);
     ::setenv("STRIX_DIST_GPU_GAP_PREPOST", "0", 1);
+    ::setenv("STRIX_DIST_GPU_FUSED_PAIR", "0", 1);
     StubStream stream;
     {
         Script cached;
@@ -389,15 +437,215 @@ void replay() {
     direct->quiesce(nullptr);
     require(script.queries == 2 && direct->stats().exchanges == 18 && script.flag() == 18, "eager after replay");
     require(!graph->prepare_replay(round, messages), "a recording was replayed on another ring phase");
+    require(script.last_fused_limit == 0U, "fused pair off passed nonzero limit");
+    ::unsetenv("STRIX_DIST_GPU_FUSED_PAIR");
+}
+
+void fused_limit_occupancy() {
+    StubStream stream;
+    static std::uint64_t data[1024];
+    ::unsetenv("STRIX_DIST_GPU_FUSED_PAIR");
+    for (const unsigned per_mp : {8U, 0U}) {
+        Script script;
+        script.depth = 4;
+        script.coherent = true;
+        script.fused_blocks_per_mp = per_mp;
+        auto direct = script.open(1);
+        auto* graph = direct->replay(&stream);
+        require(graph != nullptr, "replay binding for fused limit");
+        DeviceReplay::Round round;
+        graph->begin_replay(round, 1U);
+        graph->record_exchange(round, data, data, sizeof data, 1U, {1, 0, 2, 0}, {});
+        // Default-on fused pair multiplies stub hipDeviceAttributeMultiprocessorCount (40) by active blocks.
+        require(script.last_fused_limit == 40U * per_mp, "fused limit did not multiply multiprocessors by active blocks");
+    }
+    ::setenv("STRIX_DIST_GPU_FUSED_PAIR", "0", 1);
+    {
+        Script script;
+        script.depth = 4;
+        script.coherent = true;
+        script.fused_blocks_per_mp = 8U;
+        auto direct = script.open(1);
+        auto* graph = direct->replay(&stream);
+        require(graph != nullptr, "replay binding for fused limit off");
+        DeviceReplay::Round round;
+        graph->begin_replay(round, 1U);
+        graph->record_exchange(round, data, data, sizeof data, 1U, {1, 0, 2, 0}, {});
+        require(script.last_fused_limit == 0U, "explicit STRIX_DIST_GPU_FUSED_PAIR=0 did not disable fusion");
+    }
+    ::unsetenv("STRIX_DIST_GPU_FUSED_PAIR");
+}
+
+void dummy_failure_does_not_leak_dmabuf() {
+    ::setenv("STRIX_DIST_GPU_LAZY_TX", "1", 1);
+    ::setenv("STRIX_DIST_GPU_GAP_PREPOST", "0", 1);
+    ::setenv("STRIX_DIST_GPU_FUSED_PAIR", "0", 1);
+    Script script;
+    {
+        auto direct = script.open(1, 50ms);
+        // Leave lazy TX pending in slot 0 while RX completes; exchange 1 uses slot 1 and preposts exchange 2 (slot 0).
+        script.on_receive = true;
+        script.complete_tx = false;
+        direct->expect_next(128, 1);
+        exchange(*direct, 128);
+        direct->expect_next(128, 1);
+        exchange(*direct, 128);
+        // quiesce() invokes dummy() for preposted exchange 2 (slot 0); begin()->drain_tx(0) throws after hipMemsetAsync.
+        bool threw = false;
+        try {
+            direct->quiesce(nullptr);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        require(threw, "dummy begin() drain_tx failure did not throw");
+    }
+    // Teardown must NOT falsely quarantine the DMA-BUF pool when dummy() threw before scatter.
+    require(script.pool_lifetimes[0].expired(), "dummy() failure leaked DMA-BUF pool / queue");
+}
+
+void warmup_collective() {
+    ::setenv("STRIX_DIST_GPU_LAZY_TX", "1", 1);
+    ::setenv("STRIX_DIST_GPU_GAP_PREPOST", "0", 1);
+    ::setenv("STRIX_DIST_GPU_FUSED_PAIR", "0", 1);
+    Script script;
+    auto direct = script.open(2);
+    direct->warmup();
+    // Warmup exercised both rings, retired RX/TX, and left sequence/stats/flag pristine for steady state.
+    require(script.tx_submits == 2U && script.rx_retires == 2U && script.retired_at.size() == 2U, "warmup did not exercise all rings");
+    require(script.flag() == 0U && direct->stats().exchanges == 0U && direct->stats().bytes == 0U, "warmup leaked flag or stats");
+    // Trace attachment must still be accepted after setup warmup (next_ remains 0).
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> trace(std::tmpfile(), &std::fclose);
+    require(trace != nullptr, "trace file");
+    direct->set_trace(trace.get());
+    const unsigned creations_after_setup = script.creations;
+    direct->expect_next(8192, 2);
+    exchange(*direct, 8192);
+    // Trigger a prepost miss: dummy() must reuse buffers preallocated by warmup() without lazy event creation.
+    exchange(*direct, 128);
+    direct->quiesce(nullptr);
+    require(script.creations == creations_after_setup, "post-warmup prepost miss lazily allocated dummy resources");
+    require(direct->stats().prepost_misses == 1U && direct->stats().exchanges == 3U && !script.unsafe_tx,
+            "post-warmup exchange and prepost-miss recovery failed");
+    bool rejected = false;
+    try { direct->warmup(); } catch (const std::logic_error&) { rejected = true; }
+    require(rejected, "warmup must refuse after the first exchange");
+}
+
+void batch_step_coalescing() {
+    ::setenv("STRIX_DIST_GPU_LAZY_TX", "1", 1);
+    ::setenv("STRIX_DIST_GPU_GAP_PREPOST", "0", 1);
+    ::unsetenv("STRIX_DIST_GPU_BATCH_STEP");
+
+    // 1. Legacy driver without SGU_CAP_BATCH_STEP: zero SGU_IOC_STEP calls, exact fallback.
+    unsigned legacy_hot = 0;
+    {
+        Script script;
+        script.support_batch_step = false;
+        auto direct = script.open(2);
+        direct->expect_next(8192, 2);
+        exchange(*direct, 8192);
+        direct->expect_next(128, 1);
+        exchange(*direct, 8192);
+        exchange(*direct, 128);
+        direct->quiesce(nullptr);
+        require(script.step_ioctls == 0U && direct->stats().batched_steps == 0U, "legacy driver must not issue SGU_IOC_STEP");
+        require(script.rx_retires == 2U && !script.unsafe_tx, "legacy fallback lost RX retire or witness");
+        legacy_hot = script.total_hot_ioctls;
+    }
+
+    // 2. Driver advertising SGU_CAP_BATCH_STEP: coalesces RETIRE + PREPARE_SLOT + SUBMIT into SGU_IOC_STEP,
+    //    cutting hot submit/retire ioctls by >2x while preserving exact witness, narrowing and partial-EAGAIN retry.
+    {
+        Script script;
+        script.support_batch_step = true;
+        script.step_submit_eagain = 2; // inject EAGAIN mid-batch on both rings
+        auto direct = script.open(2);
+        require(direct->hello({"ok", "ok"}, 1s) == std::vector<std::string>{"", ""}, "batched bootstrap HELLO failed");
+        require(script.step_ioctls >= 2U && script.rx_retires == 2U, "batched bootstrap HELLO did not use SGU_IOC_STEP or retire RX");
+        // Reset bootstrap counters before steady-state exchanges (bootstrap uses hipMemcpyAsync, not producer events).
+        script.rx_retires = 0;
+        script.unsafe_tx = false;
+        direct->expect_next(8192, 2);
+        exchange(*direct, 8192);
+        direct->expect_next(128, 1);
+        exchange(*direct, 8192);
+        exchange(*direct, 128);
+        direct->quiesce(nullptr);
+        const auto st = direct->stats();
+        require(script.step_ioctls > 0U && st.batched_steps > 0U, "SGU_IOC_STEP not used when advertised");
+        require(st.eagain_retries == 4U, "mid-batch EAGAIN retries were not counted or retried cleanly");
+        require(script.rx_retires == 2U && !script.unsafe_tx && st.preposted == 2U && !st.prepost_misses,
+                "batched step broke prepost narrowing, RX retire, or producer witness");
+        require(script.step_sub_ops > script.step_ioctls, "batched steps did not coalesce multiple sub-ops");
+    }
+
+    // 3. Steady-state hot-path syscall count comparison (no injected retries): batched must use strictly fewer ioctls.
+    {
+        Script script;
+        script.support_batch_step = true;
+        auto direct = script.open(2);
+        direct->expect_next(8192, 2);
+        exchange(*direct, 8192);
+        direct->expect_next(128, 1);
+        exchange(*direct, 8192);
+        exchange(*direct, 128);
+        direct->quiesce(nullptr);
+        require(script.total_hot_ioctls * 2U <= legacy_hot,
+                "SGU_IOC_STEP did not cut hot prepare/submit/retire ioctl count by at least 2x");
+    }
+
+    // 4. Rollback flag STRIX_DIST_GPU_BATCH_STEP=0 forces legacy individual ioctls even when driver advertises SGU_CAP_BATCH_STEP.
+    ::setenv("STRIX_DIST_GPU_BATCH_STEP", "0", 1);
+    {
+        Script script;
+        script.support_batch_step = true;
+        auto direct = script.open(2);
+        direct->expect_next(8192, 2);
+        exchange(*direct, 8192);
+        exchange(*direct, 8192);
+        direct->quiesce(nullptr);
+        require(script.step_ioctls == 0U && direct->stats().batched_steps == 0U,
+                "STRIX_DIST_GPU_BATCH_STEP=0 did not disable SGU_IOC_STEP");
+    }
+    ::unsetenv("STRIX_DIST_GPU_BATCH_STEP");
+
+    // 5. Replay path with SGU_CAP_BATCH_STEP coalesces early prepost + TX prepare/submit cleanly.
+    {
+        StubStream stream;
+        static std::uint64_t data[1024];
+        Script script;
+        script.depth = 4;
+        script.coherent = true;
+        script.support_batch_step = true;
+        auto direct = script.open(1);
+        auto* graph = direct->replay(&stream);
+        require(graph != nullptr, "replay binding under batch_step");
+        DeviceReplay::Round round;
+        graph->begin_replay(round, 4U);
+        for (std::uint32_t i = 0; i < 4U; ++i) graph->record_exchange(round, data, data, sizeof data, 1U, {1, 0, 2, i}, {});
+        require(graph->prepare_replay(round, 4U), "replay prepare under batch_step");
+        graph->submit_replay(round);
+        for (std::uint64_t seq = 1; seq <= 4U; ++seq) {
+            __atomic_store_n(script.produced, seq, __ATOMIC_RELEASE);
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (script.flag() < seq && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+            require(script.flag() == seq, "batched replay message not published in order");
+        }
+        direct->quiesce(&stream);
+        require(direct->stats().batched_steps >= 8U && script.rx_retires == 4U && script.retired_at.size() == 4U,
+                "batched replay missed step coalescing or operation retirement");
+    }
 }
 } // namespace
 
 namespace strix::dist {
 void enqueue_direct_epoch(std::uint64_t*, const std::uint64_t*, hipStream_t) { ++::test->epoch_loads; }
+unsigned direct_replay_fused_blocks_per_mp() noexcept { return ::test ? ::test->fused_blocks_per_mp : 0U; }
 void enqueue_direct_pair(const GpuDirectParts&, const GpuDirectParts&, const void*, void*, GpuDirectIdentity, GpuDirectScratch*,
                          std::uint64_t* produced, const std::uint64_t*, GpuDirectError*, GpuReplayView, hipStream_t,
-                         const std::function<void()>& independent, unsigned int) {
+                         const std::function<void()>& independent, unsigned int fused_limit) {
     ::test->produced = produced;
+    ::test->last_fused_limit = fused_limit;
     ++::test->recorded;
     if (independent) independent();
 }
@@ -427,4 +675,8 @@ int main() {
     bootstrap_and_diagnose();
     failures();
     replay();
+    fused_limit_occupancy();
+    dummy_failure_does_not_leak_dmabuf();
+    warmup_collective();
+    batch_step_coalescing();
 }

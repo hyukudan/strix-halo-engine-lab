@@ -24,7 +24,8 @@ struct SerialPrefixSnapshot {
 [[nodiscard]] SerialPrefixSnapshot make_serial_prefix_snapshot(
     std::span<const std::uint32_t> prefix_tokens,
     const SerialSessionSnapshotPlan& snapshot,
-    const ArithmeticLineage& arithmetic_lineage);
+    const ArithmeticLineage& arithmetic_lineage,
+    bool allow_occupied_kv = false);
 
 [[nodiscard]] bool serial_prefix_snapshot_matches(
     const SerialPrefixSnapshot& prefix,
@@ -50,7 +51,8 @@ void capture_serial_prefix_snapshot(
     const SerialSessionStateLayout& state_layout,
     const SessionStateMemoryBinding& state_memory,
     const SessionSnapshotMemoryBinding& snapshot_memory,
-    SessionSnapshotTransferBackend& backend);
+    SessionSnapshotTransferBackend& backend,
+    const ModelContract* compact_model = nullptr);
 
 void restore_serial_prefix_snapshot(
     SerialSessionContext& session,

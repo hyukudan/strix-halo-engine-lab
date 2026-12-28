@@ -263,6 +263,9 @@ class PairSetupTests(unittest.TestCase):
         for path in paths:
             self.assertEqual((source / path).read_text(), path)
         self.assertTrue((source / 'dkms.conf').is_file())
+        self.assertTrue((source / 'sgu_step.h').is_file())
+        self.assertTrue((source / 'patches/0001-sgu-batch-step-ioctl.patch').is_file())
+        self.assertIn('SGU_IOC_STEP', (source / 'build.sh').read_text())
         self.assertFalse((source / 'drivers/thunderbolt/thunderbolt.mod.c').exists())
         self.assertFalse((source / 'drivers/thunderbolt/thunderbolt.ko').exists())
 
@@ -320,11 +323,15 @@ class PairSetupTests(unittest.TestCase):
 
 
 class StreamSetupTests(unittest.TestCase):
-    def test_stock_and_patched_channels_publish_layout(self):
+    def _load(self):
         loader = importlib.machinery.SourceFileLoader('stream_setup', str(SCRIPT.with_name('setup-usb4stream-lab')))
         spec = importlib.util.spec_from_loader('stream_setup', loader)
         setup = importlib.util.module_from_spec(spec)
         loader.exec_module(setup)
+        return setup
+
+    def test_stock_and_patched_channels_publish_layout(self):
+        setup = self._load()
         for supported in (False, True):
             with self.subTest(gpu_direct=supported), tempfile.TemporaryDirectory() as tmp:
                 setup.ROOT = Path(tmp) / 'configfs'
@@ -353,6 +360,137 @@ class StreamSetupTests(unittest.TestCase):
                     else:
                         self.assertFalse(attr.exists())
                 self.assertEqual('using host USB4 streams' in warning.getvalue(), not supported)
+
+    def test_mixed_profile_sets_gpu_poll_only_on_direct(self):
+        setup = self._load()
+        with tempfile.TemporaryDirectory() as tmp:
+            setup.ROOT = Path(tmp) / 'configfs'
+            setup.LAYOUT = Path(tmp) / 'usb4stream-layout.json'
+            idx = 0
+            for name in ('data0', 'data1'):
+                for service in setup.SERVICES:
+                    key = f'{service}/{name}'
+                    put(setup.ROOT, f'{key}/index', str(idx))
+                    idx += 1
+                    put(setup.ROOT, f'{key}/in_hopid', '-1\n')
+                    put(setup.ROOT, f'{key}/out_hopid', '-1\n')
+                    put(setup.ROOT, f'{key}/gpu_direct', '0\n')
+                    put(setup.ROOT, f'{key}/gpu_poll', '0\n')
+                    put(setup.ROOT, f'{key}/ring_size', '512\n')
+            stderr = io.StringIO()
+            with (mock.patch.dict(os.environ, {'USB4STREAM_PROFILE': 'mixed'}, clear=False),
+                  mock.patch.object(setup.subprocess, 'run'),
+                  mock.patch.object(setup, 'find_describe', return_value=None),
+                  contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr)):
+                self.assertEqual(setup.main(), 0)
+            for service in setup.SERVICES:
+                self.assertEqual((setup.ROOT / service / 'data0/gpu_direct').read_text().strip(), '0')
+                self.assertEqual((setup.ROOT / service / 'data0/gpu_poll').read_text().strip(), '0')
+                self.assertEqual((setup.ROOT / service / 'data1/gpu_direct').read_text().strip(), '1')
+                self.assertEqual((setup.ROOT / service / 'data1/gpu_poll').read_text().strip(), '1')
+
+    def test_tri_profile_removes_stale_stream_and_prints_readback(self):
+        setup = self._load()
+        with tempfile.TemporaryDirectory() as tmp:
+            setup.ROOT = Path(tmp) / 'configfs'
+            setup.LAYOUT = Path(tmp) / 'usb4stream-layout.json'
+            idx = 0
+            for name in ('data0', 'data1', 'data2'):
+                for service in setup.SERVICES:
+                    key = f'{service}/{name}'
+                    put(setup.ROOT, f'{key}/index', str(idx))
+                    idx += 1
+                    put(setup.ROOT, f'{key}/in_hopid', '-1\n')
+                    put(setup.ROOT, f'{key}/out_hopid', '-1\n')
+                    put(setup.ROOT, f'{key}/gpu_direct', '0\n')
+                    put(setup.ROOT, f'{key}/gpu_poll', '0\n')
+                    put(setup.ROOT, f'{key}/ring_size', '512\n')
+            for service in setup.SERVICES:
+                (setup.ROOT / service / 'data3').mkdir(parents=True, exist_ok=True)
+            stderr = io.StringIO()
+            with (mock.patch.dict(os.environ, {'USB4STREAM_PROFILE': 'tri', 'USB4STREAM_RING_SIZE': '2048'}, clear=False),
+                  mock.patch.object(setup.subprocess, 'run'),
+                  mock.patch.object(setup, 'find_describe', return_value=None),
+                  contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr)):
+                self.assertEqual(setup.main(), 0)
+            layout = json.loads(setup.LAYOUT.read_text())
+            self.assertEqual(len(layout), 6)
+            for service in setup.SERVICES:
+                self.assertFalse((setup.ROOT / service / 'data3').exists())
+                self.assertEqual((setup.ROOT / service / 'data0/gpu_direct').read_text().strip(), '0')
+                self.assertEqual((setup.ROOT / service / 'data0/gpu_poll').read_text().strip(), '0')
+                self.assertEqual((setup.ROOT / service / 'data2/gpu_direct').read_text().strip(), '1')
+                self.assertEqual((setup.ROOT / service / 'data2/gpu_poll').read_text().strip(), '1')
+                self.assertEqual((setup.ROOT / service / 'data2/ring_size').read_text().strip(), '2048')
+            self.assertIn('gpu_direct=1 gpu_poll=1 ring_size=2048', stderr.getvalue())
+
+    def test_ebusy_probe_refuses_before_any_mutation(self):
+        import errno as _errno
+        setup = self._load()
+        with tempfile.TemporaryDirectory() as tmp:
+            setup.ROOT = Path(tmp) / 'configfs'
+            setup.LAYOUT = Path(tmp) / 'usb4stream-layout.json'
+            setup.LAYOUT.write_text('{"old": true}')
+            put(setup.ROOT, '0-2.0/data0/ring_size', '1024\n')
+            (setup.ROOT / '0-2.0/data3').mkdir(parents=True, exist_ok=True)
+            real_write_text = Path.write_text
+
+            def fail_busy(self_path, data, *args, **kwargs):
+                if self_path.name == 'ring_size' and '0-2.0' in str(self_path):
+                    raise OSError(_errno.EBUSY, 'Device or resource busy')
+                return real_write_text(self_path, data, *args, **kwargs)
+
+            stderr = io.StringIO()
+            with (mock.patch.dict(os.environ, {'USB4STREAM_PROFILE': 'host'}, clear=False),
+                  mock.patch.object(setup.subprocess, 'run'),
+                  mock.patch.object(Path, 'write_text', fail_busy),
+                  contextlib.redirect_stderr(stderr)):
+                self.assertEqual(setup.main(), 1)
+            self.assertIn('EBUSY', stderr.getvalue())
+            self.assertTrue((setup.ROOT / '0-2.0/data3').exists())
+            self.assertTrue(setup.LAYOUT.exists())
+
+    def test_missing_gpu_direct_rolls_back_created_dirs_and_keeps_layout(self):
+        setup = self._load()
+        with tempfile.TemporaryDirectory() as tmp:
+            setup.ROOT = Path(tmp) / 'configfs'
+            setup.LAYOUT = Path(tmp) / 'usb4stream-layout.json'
+            setup.LAYOUT.write_text('{"old": true}')
+            for service in setup.SERVICES:
+                for name in ('data0', 'data1'):
+                    put(setup.ROOT, f'{service}/{name}/index', '0')
+                    put(setup.ROOT, f'{service}/{name}/gpu_direct', '0\n')
+                    put(setup.ROOT, f'{service}/{name}/ring_size', '1024\n')
+            stderr = io.StringIO()
+            with (mock.patch.dict(os.environ, {'USB4STREAM_PROFILE': 'tri'}, clear=False),
+                  mock.patch.object(setup.subprocess, 'run'),
+                  contextlib.redirect_stderr(stderr)):
+                self.assertEqual(setup.main(), 1)
+            self.assertIn('requires gpu_direct=1', stderr.getvalue())
+            for service in setup.SERVICES:
+                self.assertFalse((setup.ROOT / service / 'data2').exists())
+                self.assertTrue((setup.ROOT / service / 'data0').exists())
+            self.assertEqual(setup.LAYOUT.read_text(), '{"old": true}')
+
+    def test_ring_size_below_32_rejected_for_direct_profiles(self):
+        setup = self._load()
+        for profile in ('mixed', 'tri'):
+            stderr = io.StringIO()
+            with (mock.patch.dict(os.environ, {'USB4STREAM_PROFILE': profile, 'USB4STREAM_RING_SIZE': '16'}, clear=False),
+                  mock.patch.object(setup.subprocess, 'run'),
+                  contextlib.redirect_stderr(stderr)):
+                self.assertEqual(setup.main(), 2)
+            self.assertIn('32..4096', stderr.getvalue())
+
+    def test_service_unit_includes_environment_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pair = load(tmp)
+            staged = Path(tmp)
+            with mock.patch.object(pair, 'out', return_value='render'):
+                steps = pair.pair_service_steps(staged / 'driver', staged, [])
+            unit = (staged / 'usb4stream-pair.service').read_text()
+            self.assertIn('EnvironmentFile=-/etc/default/usb4stream-pair', unit)
+            self.assertTrue(any('usb4stream-pair.service' in ' '.join(map(str, s)) for s in steps))
 
 
 if __name__ == '__main__':

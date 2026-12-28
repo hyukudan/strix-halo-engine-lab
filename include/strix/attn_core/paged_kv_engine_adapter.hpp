@@ -48,6 +48,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -129,9 +130,49 @@ struct Rewind {
     bool below_committed = false;             // false: a rollback of tentative rows (no page changed)
 };
 
+// Backend half of copy-on-write: copies a shared partial page image (including trailers) from old_page to fresh_page.
+using CopyPage = pkv::PagedKvIndexPool::CopyPage;
+
 class PagedKvEngineAdapter {
 public:
-    explicit PagedKvEngineAdapter(const Config& config) : config_(config) {
+    class PrefixSnapshot {
+    public:
+        PrefixSnapshot() = default;
+        ~PrefixSnapshot() {
+            if (auto pool = pool_.lock()) pool->release_prefix(prefix_.table);
+        }
+        PrefixSnapshot(const PrefixSnapshot&) = delete;
+        PrefixSnapshot& operator=(const PrefixSnapshot&) = delete;
+        PrefixSnapshot(PrefixSnapshot&& other) noexcept
+            : pool_(std::move(other.pool_)), prefix_(std::move(other.prefix_)) {
+            other.pool_.reset();
+            other.prefix_ = {};
+        }
+        PrefixSnapshot& operator=(PrefixSnapshot&& other) noexcept {
+            if (this != &other) {
+                if (auto pool = pool_.lock()) pool->release_prefix(prefix_.table);
+                pool_ = std::move(other.pool_);
+                prefix_ = std::move(other.prefix_);
+                other.pool_.reset();
+                other.prefix_ = {};
+            }
+            return *this;
+        }
+
+        [[nodiscard]] std::uint32_t length() const noexcept { return prefix_.length; }
+        [[nodiscard]] std::uint32_t sealed_blocks() const noexcept { return prefix_.sealed; }
+        [[nodiscard]] std::span<const std::uint32_t> page_table() const noexcept { return prefix_.table; }
+
+    private:
+        PrefixSnapshot(std::weak_ptr<pkv::PagedKvIndexPool> pool, pkv::PagedKvIndexPool::PrefixPages prefix)
+            : pool_(std::move(pool)), prefix_(std::move(prefix)) {}
+        std::weak_ptr<pkv::PagedKvIndexPool> pool_;
+        pkv::PagedKvIndexPool::PrefixPages prefix_;
+        friend class PagedKvEngineAdapter;
+    };
+
+    explicit PagedKvEngineAdapter(const Config& config, CopyPage copy_page = {})
+        : config_(config), copy_page_(std::move(copy_page)) {
         const Provision plan = provision(config);  // throws for an unbound mode
         const auto capacity = [](std::uint32_t explicit_pages, std::uint64_t planned) {
             if (explicit_pages != 0U) return explicit_pages;
@@ -143,10 +184,16 @@ public:
                 capacity(config.primary_capacity_pages, plan.primary_pages),
                 capacity(config.middle_capacity_pages, plan.middle_pages), config.slots, config.max_slot_tokens});
         } else {
-            uniform_.emplace(pkv::PoolConfig{pkv::make_layout(pkv::uniform_kind(config.policy.mode), config.geometry),
-                capacity(config.primary_capacity_pages, plan.primary_pages), config.slots, config.max_slot_tokens});
+            uniform_ = std::make_shared<pkv::PagedKvIndexPool>(
+                pkv::PoolConfig{pkv::make_layout(pkv::uniform_kind(config.policy.mode), config.geometry),
+                    capacity(config.primary_capacity_pages, plan.primary_pages), config.slots, config.max_slot_tokens});
             committed_.assign(config.slots, 0U);
         }
+    }
+
+    void set_copy_page(CopyPage copy_page) { copy_page_ = std::move(copy_page); }
+    [[nodiscard]] bool copy_on_write_supported() const noexcept {
+        return uniform_ != nullptr && static_cast<bool>(copy_page_);
     }
 
     [[nodiscard]] const Config& config() const noexcept { return config_; }
@@ -197,11 +244,49 @@ public:
         return uniform_ ? uniform_->reserve(slot, tokens) : false;
     }
 
+    // Share a quiescent uniform slot's committed pages into a closed or freshly opened slot (zero page copies).
+    // Requires a CopyPage hook so subsequent appends detach shared partial tail pages on write.
+    [[nodiscard]] bool fork_prefix(std::uint32_t src, std::uint32_t dst) {
+        if (!copy_on_write_supported()) return false;
+        if (length(src) != committed_[src]) return false;
+        if (!uniform_->fork_prefix(src, dst)) return false;
+        committed_[dst] = committed_[src];
+        return true;
+    }
+
+    // Freeze a quiescent uniform slot's live pages into a refcounted PrefixSnapshot (zero page copies).
+    [[nodiscard]] PrefixSnapshot capture_prefix(std::uint32_t slot) {
+        if (!copy_on_write_supported())
+            throw std::logic_error("paged KV binding: copy-on-write is not enabled");
+        if (length(slot) != committed_[slot])
+            throw std::logic_error("paged KV binding: cannot capture uncommitted tentative rows");
+        auto prefix = uniform_->retain_prefix(slot);
+        if (!prefix)
+            throw std::logic_error("paged KV binding: cannot capture unsealed complete blocks");
+        return PrefixSnapshot(uniform_, std::move(*prefix));
+    }
+
+    // Install a captured PrefixSnapshot into `slot`, sharing its physical pages (zero page copies).
+    void install_prefix(std::uint32_t slot, const PrefixSnapshot& snapshot) {
+        if (!copy_on_write_supported())
+            throw std::logic_error("paged KV binding: copy-on-write is not enabled");
+        const auto owner = snapshot.pool_.lock();
+        if (!owner || owner.get() != uniform_.get())
+            throw std::invalid_argument("paged KV binding: prefix snapshot belongs to another pool");
+        uniform_->install_prefix(slot, snapshot.prefix_);
+        committed_[slot] = snapshot.prefix_.length;
+    }
+
     // The next `rows` tentative rows of the slot. No value, with nothing changed, when the pool cannot supply the
     // pages or the slot bound is exceeded.
-    [[nodiscard]] std::optional<Rows> append(std::uint32_t slot, std::uint32_t rows) {
+    [[nodiscard]] std::optional<Rows> append(std::uint32_t slot, std::uint32_t rows, const CopyPage& copy = {}) {
         const std::uint32_t first = length(slot);
-        if (!(hybrid_ ? hybrid_->append(slot, rows) : uniform_->append(slot, rows))) return std::nullopt;
+        if (hybrid_) {
+            if (!hybrid_->append(slot, rows)) return std::nullopt;
+        } else {
+            const auto& effective_copy = copy ? copy : copy_page_;
+            if (!uniform_->append(slot, rows, effective_copy)) return std::nullopt;
+        }
         return Rows{first, rows};
     }
 
@@ -293,12 +378,13 @@ public:
     [[nodiscard]] bool contiguous(std::uint32_t slot) const {
         return hybrid_ ? hybrid_->middle_contiguous(slot) : uniform_->contiguous(slot);
     }
-    [[nodiscard]] const pkv::PagedKvIndexPool* uniform_pool() const noexcept { return uniform_ ? &*uniform_ : nullptr; }
+    [[nodiscard]] const pkv::PagedKvIndexPool* uniform_pool() const noexcept { return uniform_.get(); }
     [[nodiscard]] const pkv::HybridPagedKvPool* hybrid_pool() const noexcept { return hybrid_ ? &*hybrid_ : nullptr; }
 
 private:
     Config config_;
-    std::optional<pkv::PagedKvIndexPool> uniform_;
+    CopyPage copy_page_;
+    std::shared_ptr<pkv::PagedKvIndexPool> uniform_;
     std::optional<pkv::HybridPagedKvPool> hybrid_;
     std::vector<std::uint32_t> committed_;  // uniform pool: the pool itself has no committed length
 };
@@ -308,9 +394,12 @@ using RewindSink = std::function<void(std::uint32_t slot, const Rewind& rewind)>
 
 // Chain the adapter's slot lifecycle onto `hooks` for rank `rank` of the store: what the engine already does in each
 // hook still runs (first for initialize / reset / truncate, last for release). The adapter and the sink must outlive
-// the hooks. A truncate past 2^32 - 1 positions is refused before any work.
+// the hooks. A truncate past 2^32 - 1 positions is refused before any work. When a CopyPage hook is supplied (either
+// on `adapter` or via `copy_page`) for a uniform pool, enables real prefix KV copy-on-write (`copy_on_write_supported`
+// and `fork_rank`) without eager prefix duplication.
 inline void install_session_hooks(session::Hooks& hooks, PagedKvEngineAdapter& adapter, std::uint32_t rank,
-    RewindSink sink = {}) {
+    RewindSink sink = {}, CopyPage copy_page = {}) {
+    if (copy_page) adapter.set_copy_page(std::move(copy_page));
     hooks.initialize = [&adapter, prior = std::move(hooks.initialize)](session::KvHandle handle) {
         if (prior) prior(handle);
         adapter.open(handle.slot);
@@ -331,6 +420,57 @@ inline void install_session_hooks(session::Hooks& hooks, PagedKvEngineAdapter& a
         if (hook_rank != rank) return;
         const Rewind rewind = adapter.truncate(handle.slot, static_cast<std::uint32_t>(length));
         if (sink) sink(handle.slot, rewind);
+    };
+    if (!adapter.copy_on_write_supported()) return;
+
+    struct PagedCowRankState {
+        session::RankState inner;
+        PagedKvEngineAdapter::PrefixSnapshot kv;
+    };
+
+    hooks.copy_on_write_supported = true;
+    hooks.capture = [&adapter, rank, prior = std::move(hooks.capture)](
+                        session::KvHandle handle, std::uint32_t hook_rank) -> session::RankState {
+        session::RankState inner = prior ? prior(handle, hook_rank) : session::RankState{};
+        if (hook_rank != rank) return inner;
+        auto wrapped = std::make_shared<PagedCowRankState>(
+            PagedCowRankState{std::move(inner), adapter.capture_prefix(handle.slot)});
+        const std::uint64_t kv_bytes =
+            static_cast<std::uint64_t>(wrapped->kv.page_table().size()) * adapter.primary_layout().page_bytes;
+        if (wrapped->inner.bytes > UINT64_MAX - kv_bytes)
+            throw std::overflow_error("paged KV binding: captured byte count overflow");
+        const std::uint64_t total_bytes = wrapped->inner.bytes + kv_bytes;
+        return session::RankState{std::move(wrapped), total_bytes};
+    };
+
+    auto shared_prior_restore = hooks.restore
+        ? std::make_shared<std::function<void(session::KvHandle, std::uint32_t, const session::RankState&)>>(
+              std::move(hooks.restore))
+        : nullptr;
+    hooks.restore = [&adapter, rank, prior = shared_prior_restore](
+                        session::KvHandle handle, std::uint32_t hook_rank, const session::RankState& state) {
+        if (hook_rank != rank) {
+            if (prior) (*prior)(handle, hook_rank, state);
+            return;
+        }
+        const auto* wrapped = static_cast<const PagedCowRankState*>(state.owner.get());
+        if (!wrapped) throw std::invalid_argument("paged KV binding: null snapshot rank state");
+        if (prior) (*prior)(handle, hook_rank, wrapped->inner);
+        adapter.install_prefix(handle.slot, wrapped->kv);
+    };
+    hooks.fork_rank = [&adapter, rank, prior_fork = std::move(hooks.fork_rank),
+                       prior_restore = std::move(shared_prior_restore)](
+                          session::KvHandle handle, std::uint32_t hook_rank, const session::RankState& state) {
+        if (hook_rank != rank) {
+            if (prior_fork) prior_fork(handle, hook_rank, state);
+            else if (prior_restore) (*prior_restore)(handle, hook_rank, state);
+            return;
+        }
+        const auto* wrapped = static_cast<const PagedCowRankState*>(state.owner.get());
+        if (!wrapped) throw std::invalid_argument("paged KV binding: null snapshot rank state");
+        if (prior_fork) prior_fork(handle, hook_rank, wrapped->inner);
+        else if (prior_restore) (*prior_restore)(handle, hook_rank, wrapped->inner);
+        adapter.install_prefix(handle.slot, wrapped->kv);
     };
 }
 

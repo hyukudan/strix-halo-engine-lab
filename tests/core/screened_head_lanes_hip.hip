@@ -216,7 +216,7 @@ void bench(std::mt19937& rng) {
 int main() {
     std::mt19937 rng(4321U);
     for (const unsigned width : {2304U, 512U})
-        for (const unsigned bits : {8U, 4U})
+        for (const unsigned bits : {8U, 6U, 4U})
             for (const unsigned lanes : {1U, 2U, 3U, 4U, 5U, 8U}) run(width, bits, 6000U, false, lanes, rng);
     for (const unsigned lanes : {2U, 4U}) run(2304U, 8U, 20000U, true, lanes, rng);
     for (const unsigned lanes : {16U, 32U, 33U, 64U}) run(2304U, 8U, 6000U, false, lanes, rng);

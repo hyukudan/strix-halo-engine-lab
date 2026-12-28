@@ -20,8 +20,9 @@
 namespace strix::cuda::quant {
 
 enum : std::uint32_t {
-    t_f32 = 0, t_f16 = 1, t_q4_0 = 2, t_q5_0 = 6, t_q5_1 = 7, t_q8_0 = 8, t_q4_k = 12, t_q5_k = 13, t_q6_k = 14,
-    t_iq3_xxs = 18, t_iq4_nl = 20, t_iq3_s = 21, t_iq2_s = 22, t_iq4_xs = 23, t_bf16 = 30, t_q2_0 = 42,
+    t_f32 = 0, t_f16 = 1, t_q4_0 = 2, t_q5_0 = 6, t_q5_1 = 7, t_q8_0 = 8, t_q2_k = 10, t_q3_k = 11, t_q4_k = 12,
+    t_q5_k = 13, t_q6_k = 14, t_iq2_xxs = 16, t_iq3_xxs = 18, t_iq4_nl = 20, t_iq3_s = 21, t_iq2_s = 22,
+    t_iq4_xs = 23, t_bf16 = 30, t_q2_0 = 42,
 };
 
 struct Geometry { std::uint32_t block_elements, block_bytes; };
@@ -35,9 +36,12 @@ QQ_HD Geometry geometry(std::uint32_t t) {
     case t_q5_1: return {32, 24};
     case t_q8_0: return {32, 34};
     case t_q2_0: return {64, 18};
+    case t_q2_k: return {256, 84};
+    case t_q3_k: return {256, 110};
     case t_q4_k: return {256, 144};
     case t_q5_k: return {256, 176};
     case t_q6_k: return {256, 210};
+    case t_iq2_xxs: return {256, 66};
     case t_iq4_xs: return {256, 136};
     case t_iq2_s: return {256, 82};
     case t_iq3_xxs: return {256, 98};
@@ -48,6 +52,9 @@ QQ_HD Geometry geometry(std::uint32_t t) {
 
 namespace detail {
 
+static constexpr std::uint64_t iq2xxs_grid_h[256] = {
+#include "strix/ggml_iq2_xxs_grid.inc"
+};
 static constexpr std::uint64_t iq2s_grid_h[1024] = {
 #include "strix/ggml_iq2_s_grid.inc"
 };
@@ -59,6 +66,9 @@ static constexpr std::uint32_t iq3s_grid_h[512] = {
 };
 static constexpr std::int8_t kvalues_iq4nl_h[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 #ifdef __CUDACC__
+static __device__ const std::uint64_t iq2xxs_grid_d[256] = {
+#include "strix/ggml_iq2_xxs_grid.inc"
+};
 static __device__ const std::uint64_t iq2s_grid_d[1024] = {
 #include "strix/ggml_iq2_s_grid.inc"
 };
@@ -72,6 +82,13 @@ static __device__ const std::int8_t kvalues_iq4nl_d[16] = {-127, -104, -83, -65,
 #endif
 
 
+QQ_HD std::uint64_t iq2xxs_grid(unsigned i) {
+#ifdef __CUDA_ARCH__
+    return iq2xxs_grid_d[i];
+#else
+    return iq2xxs_grid_h[i];
+#endif
+}
 QQ_HD std::uint64_t iq2s_grid(unsigned i) {
 #ifdef __CUDA_ARCH__
     return iq2s_grid_d[i];
@@ -207,6 +224,43 @@ QQ_HD void decode_group(std::uint32_t t, const std::uint8_t* x, unsigned sub, fl
         }
         return;
     }
+    case t_q2_k: {
+        const float d = fp16(u16(x + 80)), dmin = fp16(u16(x + 82));
+        const unsigned half = sub / 4, shift = 2 * (sub % 4);
+        const std::uint8_t* q = x + 16 + 32 * half;
+        const std::uint8_t sc0 = x[8 * half + 2 * (sub % 4)], sc1 = x[8 * half + 2 * (sub % 4) + 1];
+        const float dl0 = d * static_cast<float>(sc0 & 15U), ml0 = dmin * static_cast<float>(sc0 >> 4U);
+        const float dl1 = d * static_cast<float>(sc1 & 15U), ml1 = dmin * static_cast<float>(sc1 >> 4U);
+        for (int l = 0; l < 16; ++l) {
+            const float p0 = dl0 * static_cast<float>((q[l] >> shift) & 3U);
+            const float p1 = dl1 * static_cast<float>((q[16 + l] >> shift) & 3U);
+            y[l] = p0 - ml0;
+            y[16 + l] = p1 - ml1;
+        }
+        return;
+    }
+    case t_q3_k: {
+        const float d_all = fp16(u16(x + 108));
+        const unsigned half = sub / 4, shift = 2 * (sub % 4);
+        const std::uint8_t m = static_cast<std::uint8_t>(1U << sub);
+        const std::uint8_t* q = x + 32 + 32 * half;
+        const std::uint8_t* hm = x;
+        const std::uint8_t* sc = x + 96;
+        const unsigned is0 = 2 * sub, is1 = is0 + 1;
+        const unsigned lo0 = is0 < 8 ? (sc[is0] & 0x0FU) : (sc[is0 - 8] >> 4U);
+        const unsigned hi0 = (sc[8 + (is0 & 3U)] >> (2U * (is0 >> 2U))) & 3U;
+        const unsigned lo1 = is1 < 8 ? (sc[is1] & 0x0FU) : (sc[is1 - 8] >> 4U);
+        const unsigned hi1 = (sc[8 + (is1 & 3U)] >> (2U * (is1 >> 2U))) & 3U;
+        const float dl0 = d_all * static_cast<float>(static_cast<int>(lo0 | (hi0 << 4U)) - 32);
+        const float dl1 = d_all * static_cast<float>(static_cast<int>(lo1 | (hi1 << 4U)) - 32);
+        for (int l = 0; l < 16; ++l) {
+            const int q0 = static_cast<int>((q[l] >> shift) & 3U) - ((hm[l] & m) ? 0 : 4);
+            const int q1 = static_cast<int>((q[16 + l] >> shift) & 3U) - ((hm[16 + l] & m) ? 0 : 4);
+            y[l] = dl0 * static_cast<float>(q0);
+            y[16 + l] = dl1 * static_cast<float>(q1);
+        }
+        return;
+    }
     case t_q4_k: {
         const std::uint8_t* q = x + 16 + 32 * (sub / 2);
         const float d = fp16(u16(x)), min = fp16(u16(x + 2));
@@ -250,6 +304,21 @@ QQ_HD void decode_group(std::uint32_t t, const std::uint8_t* x, unsigned sub, fl
         const int ls = ((scales_l[sub / 2] >> 4 * (sub % 2)) & 0xf) | (((scales_h >> 2 * sub) & 3) << 4);
         const float dl = d * static_cast<float>(ls - 32);
         for (int j = 0; j < 16; ++j) { y[j] = dl * static_cast<float>(kvalue(qs[j] & 0xf)); y[j + 16] = dl * static_cast<float>(kvalue(qs[j] >> 4)); }
+        return;
+    }
+    case t_iq2_xxs: {
+        const float d = fp16(u16(x));
+        const std::uint8_t* qs = x + 2 + 8 * sub;
+        const std::uint32_t aux1 = u32(qs + 4);
+        const float db = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
+        for (int l = 0; l < 4; ++l) {
+            const std::uint8_t signs = ksigns((aux1 >> (7 * l)) & 127);
+            const std::uint64_t g = iq2xxs_grid(qs[l]);
+            for (int j = 0; j < 8; ++j) {
+                const float p = db * static_cast<float>(grid_byte(g, j));
+                y[8 * l + j] = p * (signs & (1U << j) ? -1.f : 1.f);
+            }
+        }
         return;
     }
     case t_iq2_s: {
@@ -353,8 +422,9 @@ template <std::uint32_t Type, class Arch, class Arithmetic>
 struct OperandSource<GgmlTag<Type>, NativeScalarTag, Arch, Arithmetic> {
     static_assert(Type == quant::t_f32 || Type == quant::t_f16 || Type == quant::t_bf16 ||
                   Type == quant::t_q4_0 || Type == quant::t_q5_0 || Type == quant::t_q5_1 || Type == quant::t_q8_0 ||
-                  Type == quant::t_q4_k || Type == quant::t_q5_k || Type == quant::t_q6_k || Type == quant::t_iq4_nl ||
-                  Type == quant::t_q2_0 || Type == quant::t_iq4_xs || Type == quant::t_iq2_s || Type == quant::t_iq3_xxs ||
+                  Type == quant::t_q2_k || Type == quant::t_q3_k || Type == quant::t_q4_k || Type == quant::t_q5_k ||
+                  Type == quant::t_q6_k || Type == quant::t_iq2_xxs || Type == quant::t_iq4_nl || Type == quant::t_q2_0 ||
+                  Type == quant::t_iq4_xs || Type == quant::t_iq2_s || Type == quant::t_iq3_xxs ||
                   Type == quant::t_iq3_s, "No CUDA semantic scalar source for this storage");
     using View = GgmlView;
     static constexpr unsigned group_k = 32, alignment = Type == 0 ? 4 : 2, shared_bytes = 0;
