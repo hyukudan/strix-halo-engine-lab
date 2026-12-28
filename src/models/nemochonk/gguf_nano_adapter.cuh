@@ -5110,6 +5110,210 @@ __global__ void moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel(const Byte *__restr
         }
     }
 }
+
+// 256-bit mask active-expert deduplicated planar MXFP4_SOA UP for C=16 (chunked TILE_T=8, zero dropped tokens).
+template <int RPB = 64, int MAX_T = 8>
+__global__ void moe_mxfp4_soa_up_sub4_dedup256_ih2_kernel(const Byte *__restrict__ up_exps,
+                                                          const unsigned *__restrict__ d_uniq_eid,
+                                                          const std::uint64_t *__restrict__ d_uniq_mask,
+                                                          const unsigned *__restrict__ d_uniq_count,
+                                                          const float *__restrict__ z_b,
+                                                          float *__restrict__ d_act_orig,
+                                                          unsigned experts, unsigned latent, unsigned inter,
+                                                          unsigned top_k, float clamp) {
+    const unsigned u = blockIdx.y;
+    if (u >= *d_uniq_count) return;
+    __shared__ __half2 sz2[MAX_T][24 * 17];
+    const unsigned sub = threadIdx.x >> 2, lane = threadIdx.x & 3U;
+    const unsigned r = blockIdx.x * RPB + sub;
+    const size_t row_blk = (size_t(d_uniq_eid[u]) * inter + r) * 24U;
+    const uint4 *codes = reinterpret_cast<const uint4 *>(up_exps) + row_blk;
+    const Byte *scales = up_exps + size_t(experts) * inter * 24U * 16U + row_blk;
+    int word = 0;
+    std::uint64_t cur_mask = d_uniq_mask[u * 4U + 0U];
+    while (true) {
+        unsigned slots[MAX_T];
+        unsigned toks[MAX_T];
+        int ns = 0;
+        while (ns < MAX_T) {
+            while (cur_mask == 0ULL) {
+                ++word;
+                if (word >= 4) break;
+                cur_mask = d_uniq_mask[u * 4U + unsigned(word)];
+            }
+            if (word >= 4) break;
+            const int bit = __ffsll(static_cast<long long>(cur_mask)) - 1;
+            const unsigned s = unsigned(word * 64 + bit);
+            slots[ns] = s;
+            toks[ns] = s / top_k;
+            ++ns;
+            cur_mask &= (cur_mask - 1ULL);
+        }
+        if (ns == 0) break;
+        for (int t = 0; t < ns; ++t) {
+            const float *in = z_b + size_t(toks[t]) * latent;
+            for (unsigned idx = threadIdx.x; idx < 24U * 16U; idx += blockDim.x) {
+                const unsigned b = idx >> 4U;
+                const unsigned i = idx & 15U;
+                sz2[t][b * 17U + i] = __float22half2_rn(make_float2(__ldg(in + b * 32U + i), __ldg(in + b * 32U + 16U + i)));
+            }
+        }
+        __syncthreads();
+        if (r < inter) {
+            float sums[MAX_T]{};
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#pragma unroll
+            for (unsigned b = lane; b < 24U; b += 4U) {
+                const uint4 v = __ldg(codes + b);
+                const float scale = sf::e8m0(__ldg(scales + b));
+                unsigned h[16];
+                const std::uint32_t d[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    asm("{ .reg .b8 b0, b1, b2, b3;\n"
+                        "  mov.b32 {b0, b1, b2, b3}, %4;\n"
+                        "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+                        "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+                        "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+                        "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
+                        : "=r"(h[i * 4 + 0]), "=r"(h[i * 4 + 1]), "=r"(h[i * 4 + 2]), "=r"(h[i * 4 + 3]) : "r"(d[i]));
+                }
+                const __half2 *wh2 = reinterpret_cast<const __half2 *>(h);
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (t < ns) {
+                        const __half2 *x2 = sz2[t] + b * 17U;
+                        __half2 acc0 = __float2half2_rn(0.f);
+                        __half2 acc1 = __float2half2_rn(0.f);
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            acc0 = __hfma2(wh2[i * 4 + 0], x2[i * 4 + 0], acc0);
+                            acc1 = __hfma2(wh2[i * 4 + 1], x2[i * 4 + 1], acc1);
+                            acc0 = __hfma2(wh2[i * 4 + 2], x2[i * 4 + 2], acc0);
+                            acc1 = __hfma2(wh2[i * 4 + 3], x2[i * 4 + 3], acc1);
+                        }
+                        const float2 af = __half22float2(__hadd2(acc0, acc1));
+                        sums[t] = fmaf(af.x + af.y, scale, sums[t]);
+                    }
+                }
+            }
+#endif
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (t < ns) {
+                    float s = sums[t];
+                    s += __shfl_xor_sync(0xffffffffU, s, 2);
+                    s += __shfl_xor_sync(0xffffffffU, s, 1);
+                    if (lane == 0) d_act_orig[size_t(slots[t]) * inter + r] = apply_sq_clamp(s, clamp);
+                }
+            }
+        }
+        if (word >= 4 && cur_mask == 0ULL) break;
+        __syncthreads();
+    }
+}
+
+// 256-bit mask active-expert deduplicated planar MXFP4_SOA DOWN for C=16 (chunked TILE_T=8, dynamic smem 69,632 B).
+template <int RPB = 64, int MAX_T = 8>
+__global__ void moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel(const Byte *__restrict__ dn_exps,
+                                                             const unsigned *__restrict__ d_uniq_eid,
+                                                             const std::uint64_t *__restrict__ d_uniq_mask,
+                                                             const unsigned *__restrict__ d_uniq_count,
+                                                             const float *__restrict__ d_act_orig,
+                                                             float *__restrict__ d_slots_orig,
+                                                             unsigned experts, unsigned inter, unsigned latent) {
+    const unsigned u = blockIdx.y;
+    if (u >= *d_uniq_count) return;
+    extern __shared__ __half2 sa2_dyn[];
+    constexpr unsigned kStride = 128U * 17U;
+    const unsigned sub = threadIdx.x >> 4, lane = threadIdx.x & 15U;
+    const unsigned r = blockIdx.x * RPB + sub;
+    const size_t row_blk = (size_t(d_uniq_eid[u]) * latent + r) * 128U;
+    const uint4 *codes = reinterpret_cast<const uint4 *>(dn_exps) + row_blk;
+    const Byte *scales = dn_exps + size_t(experts) * latent * 128U * 16U + row_blk;
+    int word = 0;
+    std::uint64_t cur_mask = d_uniq_mask[u * 4U + 0U];
+    while (true) {
+        unsigned slots[MAX_T];
+        int ns = 0;
+        while (ns < MAX_T) {
+            while (cur_mask == 0ULL) {
+                ++word;
+                if (word >= 4) break;
+                cur_mask = d_uniq_mask[u * 4U + unsigned(word)];
+            }
+            if (word >= 4) break;
+            const int bit = __ffsll(static_cast<long long>(cur_mask)) - 1;
+            slots[ns] = unsigned(word * 64 + bit);
+            ++ns;
+            cur_mask &= (cur_mask - 1ULL);
+        }
+        if (ns == 0) break;
+        for (int t = 0; t < ns; ++t) {
+            const float *in = d_act_orig + size_t(slots[t]) * inter;
+            __half2 *dst = sa2_dyn + size_t(t) * kStride;
+            for (unsigned idx = threadIdx.x; idx < 128U * 16U; idx += blockDim.x) {
+                const unsigned b = idx >> 4U;
+                const unsigned i = idx & 15U;
+                dst[b * 17U + i] = __float22half2_rn(make_float2(__ldg(in + b * 32U + i), __ldg(in + b * 32U + 16U + i)));
+            }
+        }
+        __syncthreads();
+        if (r < latent) {
+            float sums[MAX_T]{};
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#pragma unroll
+            for (unsigned b = lane; b < 128U; b += 16U) {
+                const uint4 v = __ldg(codes + b);
+                const float scale = sf::e8m0(__ldg(scales + b));
+                unsigned h[16];
+                const std::uint32_t d[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    asm("{ .reg .b8 b0, b1, b2, b3;\n"
+                        "  mov.b32 {b0, b1, b2, b3}, %4;\n"
+                        "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+                        "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+                        "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+                        "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
+                        : "=r"(h[i * 4 + 0]), "=r"(h[i * 4 + 1]), "=r"(h[i * 4 + 2]), "=r"(h[i * 4 + 3]) : "r"(d[i]));
+                }
+                const __half2 *wh2 = reinterpret_cast<const __half2 *>(h);
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (t < ns) {
+                        const __half2 *x2 = sa2_dyn + size_t(t) * kStride + b * 17U;
+                        __half2 acc0 = __float2half2_rn(0.f);
+                        __half2 acc1 = __float2half2_rn(0.f);
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            acc0 = __hfma2(wh2[i * 4 + 0], x2[i * 4 + 0], acc0);
+                            acc1 = __hfma2(wh2[i * 4 + 1], x2[i * 4 + 1], acc1);
+                            acc0 = __hfma2(wh2[i * 4 + 2], x2[i * 4 + 2], acc0);
+                            acc1 = __hfma2(wh2[i * 4 + 3], x2[i * 4 + 3], acc1);
+                        }
+                        const float2 af = __half22float2(__hadd2(acc0, acc1));
+                        sums[t] = fmaf(af.x + af.y, scale, sums[t]);
+                    }
+                }
+            }
+#endif
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (t < ns) {
+                    float s = sums[t];
+                    s += __shfl_xor_sync(0xffffffffU, s, 8);
+                    s += __shfl_xor_sync(0xffffffffU, s, 4);
+                    s += __shfl_xor_sync(0xffffffffU, s, 2);
+                    s += __shfl_xor_sync(0xffffffffU, s, 1);
+                    if (lane == 0) d_slots_orig[size_t(slots[t]) * latent + r] = s;
+                }
+            }
+        }
+        if (word >= 4 && cur_mask == 0ULL) break;
+        __syncthreads();
+    }
+}
 #endif
 
 // Coalesced 16-byte aligned uint4 staging of W into shared memory (up<8>, dn<4>)
@@ -6766,6 +6970,45 @@ __global__ void route_dedup_fast_batch128_kernel(float *__restrict__ logits_b, c
             d_uniq_eid[ucount] = e;
             d_uniq_mask[ucount * 2U + 0U] = std::uint64_t(m0) | (std::uint64_t(m1) << 32U);
             d_uniq_mask[ucount * 2U + 1U] = std::uint64_t(m2) | (std::uint64_t(m3) << 32U);
+        }
+        ++ucount;
+    }
+    if (lane == 0U) *d_uniq_count = ucount;
+}
+
+__global__ void moe_build_uniq256_kernel(const unsigned *__restrict__ d_ids,
+                                         unsigned total_slots,
+                                         unsigned *__restrict__ d_uniq_eid,
+                                         std::uint64_t *__restrict__ d_uniq_mask,
+                                         unsigned *__restrict__ d_uniq_count) {
+    __shared__ unsigned s_ids[256];
+    const unsigned lane = threadIdx.x & 31U;
+#pragma unroll
+    for (unsigned c = 0U; c < 8U; ++c) {
+        const unsigned idx = lane + c * 32U;
+        s_ids[idx] = (idx < total_slots) ? d_ids[idx] : 0xffffffffU;
+    }
+    __syncwarp();
+    unsigned e_reg[8];
+    unsigned done[8] = {};
+#pragma unroll
+    for (unsigned c = 0U; c < 8U; ++c) e_reg[c] = s_ids[lane + c * 32U];
+    unsigned ucount = 0U;
+    for (unsigned s0 = 0U; s0 < total_slots; ++s0) {
+        if ((done[s0 >> 5U] >> (s0 & 31U)) & 1U) continue;
+        const unsigned e = s_ids[s0];
+        unsigned m[8];
+#pragma unroll
+        for (unsigned c = 0U; c < 8U; ++c) {
+            m[c] = (total_slots > c * 32U) ? __ballot_sync(0xffffffffU, e_reg[c] == e) : 0U;
+            done[c] |= m[c];
+        }
+        if (lane == 0U) {
+            d_uniq_eid[ucount] = e;
+            d_uniq_mask[ucount * 4U + 0U] = std::uint64_t(m[0]) | (std::uint64_t(m[1]) << 32U);
+            d_uniq_mask[ucount * 4U + 1U] = std::uint64_t(m[2]) | (std::uint64_t(m[3]) << 32U);
+            d_uniq_mask[ucount * 4U + 2U] = std::uint64_t(m[4]) | (std::uint64_t(m[5]) << 32U);
+            d_uniq_mask[ucount * 4U + 3U] = std::uint64_t(m[6]) | (std::uint64_t(m[7]) << 32U);
         }
         ++ucount;
     }
@@ -11093,8 +11336,8 @@ struct NanoRunner {
         pf.sorted_tok = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
         pf.orig_to_sorted = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
         pf.d_group_eids = std::make_unique<gpu::Buffer<unsigned>>(kMoeGroup);
-        pf.d_uniq_eid = std::make_unique<gpu::Buffer<unsigned>>(128);
-        pf.d_uniq_mask = std::make_unique<gpu::Buffer<std::uint64_t>>(256);
+        pf.d_uniq_eid = std::make_unique<gpu::Buffer<unsigned>>(256);
+        pf.d_uniq_mask = std::make_unique<gpu::Buffer<std::uint64_t>>(1024);
         pf.d_uniq_count = std::make_unique<gpu::Buffer<unsigned>>(1);
         if (max_t > 8) {
             pf.moe_w_bf16 = std::make_unique<gpu::Buffer<std::uint16_t>>(size_t(kMoeGroup) * 4096 * cfg.latent);
@@ -11366,6 +11609,7 @@ struct NanoRunner {
         ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, 8>, 52224U);
         ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<32, 8>, 69632U);
         ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8>, 69632U);
+        ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8>, 69632U);
     }
 #endif
 
@@ -13426,7 +13670,23 @@ struct NanoRunner {
 #endif
 
 #ifdef STRIX_NANO_HAS_BLAS
-        if (T > 8) {
+        const bool hip_ms_moe_q8_1_t16 =
+#ifdef __HIPCC__
+            (multislot && T == 16U && moe_q8_1_enabled() &&
+             (cfg.latent & 63U) == 0U && (4096U & 63U) == 0U && (8U * cfg.top_k) <= 128U);
+#else
+            false;
+#endif
+        const bool cuda_ms_dedup256 =
+#ifndef __HIPCC__
+            (multislot && T > 8U && T <= 16U && (T * cfg.top_k) <= 256U && cfg.experts <= 512U &&
+             store.req(p + "ffn_up_exps.weight").dtype == GgmlType::MXFP4_SOA &&
+             store.req(p + "ffn_down_exps.weight").dtype == GgmlType::MXFP4_SOA &&
+             cfg.latent == 768U);
+#else
+            false;
+#endif
+        if (T > 8 && !hip_ms_moe_q8_1_t16 && !cuda_ms_dedup256) {
             const unsigned total_slots = T * cfg.top_k;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
             if (!local_full_width && ep_world > 1U) {
@@ -13965,6 +14225,9 @@ struct NanoRunner {
                                        (moe_pair_bf16 ||
                                         store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::IU4_G64_SOA ||
                                         store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::Q8_0_SOA));
+            const bool use_dedup256 = (T > 8U && T <= 16U && total_slots <= 256U && cfg.experts <= 512U &&
+                                       up_exps.dtype == GgmlType::MXFP4_SOA && dn_exps.dtype == GgmlType::MXFP4_SOA &&
+                                       cfg.latent == 768U && INTER == 4096U);
             if (rot_lut_loaded && T <= 4U && l < rot_lut_layers.size() && rot_lut_layers[l].ready) {
                 namespace hrl = strix::cuda::core::hybrid_rot_lut;
                 const auto &rl = rot_lut_layers[l];
@@ -14011,6 +14274,20 @@ struct NanoRunner {
                 const unsigned dn_smem = 8U * 128U * 17U * unsigned(sizeof(__half2));
                 ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8>, dn_smem);
                 moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8><<<dim3((cfg.latent + 63) / 64, total_slots), 1024, dn_smem, stream>>>(
+                    dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                    pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                prof_dec_mark(&dec_prof.moe_b17_dn_ms);
+            } else if (use_dedup256) {
+                moe_build_uniq256_kernel<<<1, 32, 0, stream>>>(
+                    pf.moe_ids->p, total_slots,
+                    pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                moe_mxfp4_soa_up_sub4_dedup256_ih2_kernel<64, 8><<<dim3((INTER + 63) / 64, total_slots), 256, 0, stream>>>(
+                    up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                    pf.moe_z->p, pf.moe_act->p, cfg.experts, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
+                prof_dec_mark(&dec_prof.moe_b17_up_ms);
+                const unsigned dn_smem = 8U * 128U * 17U * unsigned(sizeof(__half2));
+                ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8>, dn_smem);
+                moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8><<<dim3((cfg.latent + 63) / 64, total_slots), 1024, dn_smem, stream>>>(
                     dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                     pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                 prof_dec_mark(&dec_prof.moe_b17_dn_ms);
