@@ -285,6 +285,20 @@ NATIVE_HEADERS = {
     "src/core/packed_f16_prefill.hpp",  # HIP launch of the packed FP16 prompt weight staging (cx-pf-ink).
     "src/core/mxfp8_quant_hip.hpp",  # HIP expansion of MXFP8 rows (contract: mxfp8_quant.hpp).
     "src/xport/bf16_exchange_hip.hpp",  # HIP stream-ordered BF16 wire conversion.
+    # Native HIP/CUDA/device headers and guarded launch bodies.
+    "include/strix/core/steering_hook.hpp",  # __HIPCC__/__CUDACC__-guarded steering kernel launch (dim3).
+    "include/strix/dist/mapped_reduction_hip.hpp",  # HIP mapped reduction kernels and stream/event helpers.
+    "include/strix/exec/cuda_prompt_graph.hpp",  # CUDA graph capture/exec helpers for prompts.
+    "include/strix/exec/dense_step_device.hpp",  # Device __half dense step helpers.
+    "include/strix/exec/gqa_step_device.hpp",  # Device __half GQA step helpers.
+    "include/strix/weight/formats/fractional_wmma.hpp",  # HIP WMMA fractional format kernels and launches.
+    "include/strix/weight/formats/packed_four_device.hpp",  # HIP/CUDA packed-four device codecs.
+    "include/strix/weight/formats/packed_four_tile.hpp",  # CUDA BF16/FP8 packed-four tile helpers.
+    "src/core/streaming_weight_load.hpp",  # HIP runtime streaming weight load helper.
+    "src/moe_core/hip_e2m1.hpp",  # HIP E2M1 MoE helper.
+    "src/moe_core/hip_moe_int4_g128_w4a4.hpp",  # HIP INT4 g128 W4A4 MoE kernels and launches.
+    "src/moe_core/hip_router_bf16_hilo_wmma.hpp",  # HIP BF16 hi/lo WMMA router kernels and launches.
+    "src/xport/prefill_join_hip.hpp",  # HIP prefill join runtime helpers.
 }
 COMMENT_OR_LITERAL = re.compile(
     r"""(?P<comment>//[^\r\n]*|/\*[\s\S]*?\*/)|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'"""

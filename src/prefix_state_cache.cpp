@@ -585,10 +585,11 @@ std::size_t PrefixStateCache::remove(std::uint64_t scope, const EntryPredicate& 
     std::size_t removed = 0;
     for (auto i = entries_.begin(); i != entries_.end();) {
         const auto current = i++;
-        const auto c = current->second.checkpoint;
+        const auto& c = current->second.checkpoint;
         if (c->retention.scope == scope && (!unleased_only || c.use_count() == 1) && predicate(*c)) {
+            auto victim = notify ? c : std::shared_ptr<PrefixCacheCheckpoint>{};
             erase_locked(current->first);
-            if (notify) record_scope_eviction_locked(c, true);
+            if (notify) record_scope_eviction_locked(victim, true);
             ++removed;
         }
     }

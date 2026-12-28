@@ -1103,7 +1103,7 @@ void test_p0_sampling_thinking_tools_and_penalties() {
     engine.next({{5, kEos}});
     Writer w_pen;
     api.handle(post("/v1/chat/completions",
-                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":32,"repetition_penalty":1.15,"presence_penalty":0.5,"frequency_penalty":0.25,"thinking_budget":8})"),
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":32,"temperature":0,"repetition_penalty":1.15,"presence_penalty":0.5,"frequency_penalty":0.25,"thinking_budget":8})"),
                w_pen);
     check(w_pen.status == 200 && engine.constraint() != nullptr &&
               engine.constraint()->transform.repetition == 1.15 &&

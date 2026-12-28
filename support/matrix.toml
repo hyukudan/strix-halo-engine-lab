@@ -854,3 +854,36 @@ state = "implemented"
 sources = ["apps/hy4_ref_main.cpp", "src/hy4/ref/hy4_host_ref.cpp", "src/intel/core/reference_sycl.cpp", "src/intel/core/xmx_sycl.hpp"]
 entrypoint = "strix-hy4-ref PART1.gguf PART2.gguf --backend intel --ids-file PROMPT.ids --gen N"
 note = "PENDING-HARDWARE: compile-only hybrid reference with FP32 projections and MoE selection on device. The default is scalar reference. The explicit xmx_fp16_f32_v1 draft FAST policy narrows operands to FP16 and accumulates in FP32 when the queried tile and subgroup match. Native execution, exactness, quality and workload gain are pending."
+
+[[support]]
+family = "glm_loop"
+format = "unspecified"
+backend = "cpu"
+arch = "x86_64"
+os = "linux"
+function = "inventory"
+state = "implemented"
+sources = ["include/strix/glm/glm_loop_config.hpp", "src/glm/glm_loop_config.cpp", "tests/glm_loop_config_tests.cpp"]
+note = "Pre-quant descriptive specification for GLM-5.4 (glm_loop). Inspection-only until checkpoint and engine land."
+
+[[support]]
+family = "muse_glimmer"
+format = "safetensors-fractional-q4-nvfp4"
+backend = "cuda"
+arch = "120"
+os = "windows"
+function = "decode"
+state = "implemented"
+sources = ["src/models/muse_glimmer/serve.cpp", "src/models/muse_glimmer/plan.cpp", "src/models/muse_glimmer/checkpoint.cpp", "src/models/muse_glimmer/reference.cu"]
+note = "Dedicated reference executable for muse-glimmer-1.5-30b. Qualification receipts are pending."
+
+[[support]]
+family = "nemotron_cascade3"
+format = "unspecified"
+backend = "cpu"
+arch = "x86_64"
+os = "linux"
+function = "inventory"
+state = "implemented"
+sources = ["include/strix/nemotron_cascade3/config.hpp", "src/nemotron_cascade3/config.cpp", "src/nemotron_cascade3/family.cpp", "src/nemotron_cascade3/reference_cpu.cpp"]
+note = "CPU reference and config validation for nemotron-labs-cascade-3-30b-a3b. Native GPU execution and qualification are pending."
