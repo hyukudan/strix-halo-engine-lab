@@ -132,6 +132,8 @@ if(NOT MINIMAX_SESSION_BASELINE)
         "${REPO_ROOT}/src/spec/cost/cost_table_cache.cpp"
         "${REPO_ROOT}/src/serve/skeleton_orchestrator.cpp"
         "${REPO_ROOT}/src/serve/skeleton_plan.cpp"
+        "${REPO_ROOT}/src/serve/remote_planner.cpp"
+        "${REPO_ROOT}/src/serve/http_client.cpp"
         "${REPO_ROOT}/src/serve/api.cpp"
         "${REPO_ROOT}/src/serve/chat_template_kit.cpp"
         "${REPO_ROOT}/src/model_description.cpp"
