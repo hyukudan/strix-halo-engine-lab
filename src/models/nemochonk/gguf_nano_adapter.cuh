@@ -15201,6 +15201,35 @@ inline std::vector<std::string> discover_gguf_shards(const std::string &dir) {
     return out;
 }
 
+inline std::string discover_mtp_sidecar(const std::string &model_dir) {
+    if (model_dir.empty()) return {};
+    const std::filesystem::path raw(model_dir);
+    const std::filesystem::path base = (!raw.filename().empty() || raw.parent_path().empty())
+        ? raw : raw.parent_path();
+    const std::array<std::filesystem::path, 3> candidates = {
+        base / "mtp",
+        base.parent_path().empty() ? (base / ".." / "mtp") : (base.parent_path() / "mtp"),
+        base,
+    };
+    for (const auto &dir : candidates) {
+        std::error_code ec;
+        if (dir.empty() || !std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec)) continue;
+        std::vector<std::string> matches;
+        for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (ec) break;
+            if (!entry.is_regular_file(ec)) continue;
+            const auto fname = entry.path().filename().string();
+            if (entry.path().extension() == ".gguf" && fname.rfind("mtp-", 0) == 0)
+                matches.push_back(entry.path().string());
+        }
+        if (!matches.empty()) {
+            std::sort(matches.begin(), matches.end());
+            return matches.front();
+        }
+    }
+    return {};
+}
+
 inline bool is_gguf_invocation(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -15466,7 +15495,7 @@ inline int run_main(int argc, char **argv) {
     bool draft_shortlist_k_set = false;
     std::string profile = "turbo";
     bool dense_fmt_set = false, draft_fmt_set = false, head_fmt_set = false, draft_head_fmt_set = false;
-    bool screened_bits_set = false, mtp_draft_set = false, prefill_chunk_set = false;
+    bool screened_bits_set = false, mtp_draft_set = false, prefill_chunk_set = false, no_mtp = false;
     bool use_graph = true, profile_prefill = false, profile_decode = false, mtp_h_first = false, mtp_pre_norm = false, mtp_adaptive = false;
     int device = 0;
     [[maybe_unused]] int ep2_rank = -1;
@@ -15516,6 +15545,7 @@ inline int run_main(int argc, char **argv) {
         else if (a == "--draft-shortlist-k") { draft_shortlist_k = unsigned(std::stoul(next())); draft_shortlist_k_set = true; }
         else if (a == "--draft-shortlist-file") { draft_shortlist_file = next(); }
         else if (a == "--target-only") { mtp_draft = 0; mtp_draft_set = true; }
+        else if (a == "--no-mtp") { no_mtp = true; mtp_draft = 0; mtp_draft_set = true; }
         else if (a == "--ep2-rank") {
             const std::string v = next();
             if (v != "0" && v != "1") throw std::invalid_argument("--ep2-rank must be 0 or 1");
@@ -15559,6 +15589,16 @@ inline int run_main(int argc, char **argv) {
                       << "  --ep2-timeout <sec>        EP2 connect timeout (default: 180)\n"
                       << "  --device <idx>             GPU index (default: 0)\n";
             return 0;
+        }
+    }
+
+    // Auto-discover sibling MTP sidecar under fast/turbo unless explicitly disabled.
+    if (mtp_path.empty() && !model_dir.empty() && !no_mtp && !(mtp_draft_set && mtp_draft == 0U) &&
+        (profile == "fast" || profile == "turbo")) {
+        const std::string found_mtp = discover_mtp_sidecar(model_dir);
+        if (!found_mtp.empty()) {
+            mtp_path = found_mtp;
+            std::cout << "[mtp] auto-discovered " << mtp_path << "\n";
         }
     }
 
