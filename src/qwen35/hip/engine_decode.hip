@@ -49,8 +49,10 @@ using core::tp_join::tp_join_kernel;
 using core::tp_join::tp_join16_kernel;
 using core::tp_join::tp_draft_map_kernel;
 using core::tp_join::tp_select_kernel;
+using core::tp_join::tp_select2_kernel;
 using core::tp_join::tp_pick_kernel;
 using core::tp_join::tp_pick_join_kernel;
+using core::tp_join::tp_pick_join_draft_map_kernel;
 
 void HipEngine::Impl::save_gdn_projections(GdnProjections projection, std::size_t layer,
                           unsigned qkv_elements, unsigned scalar_elements) const {
@@ -259,8 +261,7 @@ void HipEngine::Impl::tp_layer(Layer& y, unsigned gi, unsigned n, unsigned pos, 
         linear(y.beta, xn, tp.bfull, n, stream, wide, iu4);
         linear(y.alpha, xn, tp.afull, n, stream, wide, iu4);
         loop_lora_inputs(ad, true, fold, xn, {operands.qkv, tp.bfull, tp.afull}, n);
-        STRIX_HIP_LAUNCH(Rdna3Layout, tp_select_kernel<<<1, 256, 0, stream>>>(tp.bfull, tp.sel_vh, GH, tp.gh, n, operands.beta));
-        STRIX_HIP_LAUNCH(Rdna3Layout, tp_select_kernel<<<1, 256, 0, stream>>>(tp.afull, tp.sel_vh, GH, tp.gh, n, operands.gate));
+        STRIX_HIP_LAUNCH(Rdna3Layout, tp_select2_kernel<<<1, 256, 0, stream>>>(tp.bfull, tp.afull, tp.sel_vh, GH, tp.gh, n, operands.beta, operands.gate));
         auto g = gdn_step(y, n);
         g.qkv = operands.qkv; g.beta = operands.beta; g.gate = operands.gate; g.core = slot;
         tp_dims(y, g);
@@ -1332,8 +1333,7 @@ HipMtpOut HipEngine::Impl::mtp_run_tp(const int* ids, const float* hidden_dev, u
             tp_cols(w, mtp.mxn, c0, cn, slot, cn, n);
             STRIX_HIP_LAUNCH(Rdna3Layout, tp_pick_kernel<<<n, 1024, 0, stream>>>(slot, live > c0 ? std::min(cn, live - c0) : 0U, cn, int(c0), mine));
             tp_gather(tp.picks, tp.pick_floats, std::size_t(n) * 8U);
-            STRIX_HIP_LAUNCH(Rdna3Layout, tp_pick_join_kernel<<<1, 32, 0, stream>>>(tp.picks, tp.ranks, tp.pick_floats, n, tp.didx));
-            STRIX_HIP_LAUNCH(Rdna3Layout, tp_draft_map_kernel<<<1, 32, 0, stream>>>(tp.didx, live, d_dmap, kIu4DraftGroup, n, top));
+            STRIX_HIP_LAUNCH(Rdna3Layout, tp_pick_join_draft_map_kernel<<<1, 32, 0, stream>>>(tp.picks, tp.ranks, tp.pick_floats, live, d_dmap, kIu4DraftGroup, n, top));
         } else if (!tp.head_split) {  // full head not splittable (non-IU4 or V % 64 != 0): the one-rank head on every
             // rank, as the target does (a split share would cover one 64-column unit only)
             if (!try_screen_head(mtp.mxn, n, top, pick.dev)) {

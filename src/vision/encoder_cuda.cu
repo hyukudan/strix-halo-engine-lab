@@ -68,7 +68,7 @@ struct Panel {
     cudaDataType type;
     unsigned n = 0, k = 0;
 };
-Panel make_panel(const Tensor& w, const Tensor& bias) {
+Panel make_panel(const Tensor& w, const Tensor& bias, bool sync = true) {
     if (!w) throw std::invalid_argument("vision cuda: missing weight");
     if (bias && bias.size() != w.rows) throw std::invalid_argument("vision cuda: bias shape");
     const auto type = w.type == Tensor::Type::bf16 ? CUDA_R_16BF : w.type == Tensor::Type::f16 ? CUDA_R_16F : CUDA_R_32F;
@@ -76,7 +76,7 @@ Panel make_panel(const Tensor& w, const Tensor& bias) {
     ck(cudaMemcpy(matrix.p, w.data, matrix.n, cudaMemcpyHostToDevice), "matrix upload");
     Panel panel{std::move(matrix), upload(bias), type, static_cast<unsigned>(w.rows), static_cast<unsigned>(w.cols)};
     // Pageable H2D copies may return after staging. Publish only after the load stream has finished.
-    ck(cudaStreamSynchronize(nullptr), "panel upload");
+    if (sync) ck(cudaStreamSynchronize(nullptr), "panel upload");
     return panel;
 }
 
@@ -197,7 +197,10 @@ struct CudaEncoder::Impl {
         ck(cv::activate_rows(mid, act, nr, cfg.mlp_width, kind, cfg.swiglu_limit, cfg.swiglu_gate_first, stream), "activation");
         gemm(b.mlp2, act, nr, x + std::size_t{r0} * cfg.width, cfg.width, true);
     }
-    void tap(unsigned, std::vector<std::vector<float>>& taps) { taps.push_back(download(x)); }
+    void tap(unsigned, std::vector<std::vector<float>>& taps) {
+        taps.emplace_back(std::size_t{N} * cfg.width);
+        ck(cudaMemcpyAsync(taps.back().data(), x, taps.back().size() * 4U, cudaMemcpyDeviceToHost, stream), "tap download");
+    }
     void final_norm() {
         norm(x, nrm, fnw, fnb);
         hidden = nrm;
@@ -227,16 +230,16 @@ void CudaEncoder::load(const EncoderWeights& w) {
     validate(im.cfg, w);
     // Build the whole replacement before touching live state: a failed upload throws here and leaves the previous
     // load (or the unloaded state) exactly as it was, never a half-filled block vector marked loaded.
-    Panel patch = make_panel(w.patch_w, im.cfg.patch_bias ? w.patch_b : Tensor{});
+    Panel patch = make_panel(w.patch_w, im.cfg.patch_bias ? w.patch_b : Tensor{}, false);
     Dev enw = upload(w.embed_norm_w), enb = upload(w.embed_norm_b), fnw = upload(w.final_norm_w), fnb = upload(w.final_norm_b);
     std::vector<Block> blocks;
     blocks.reserve(w.blocks.size());
     for (const auto& b : w.blocks) {
         Block d;
-        d.qkv = make_panel(b.qkv_w, b.qkv_b);
-        d.out = make_panel(b.out_w, b.out_b);
-        d.mlp1 = make_panel(b.mlp1_w, b.mlp1_b);
-        d.mlp2 = make_panel(b.mlp2_w, b.mlp2_b);
+        d.qkv = make_panel(b.qkv_w, b.qkv_b, false);
+        d.out = make_panel(b.out_w, b.out_b, false);
+        d.mlp1 = make_panel(b.mlp1_w, b.mlp1_b, false);
+        d.mlp2 = make_panel(b.mlp2_w, b.mlp2_b, false);
         d.n1w = upload(b.norm1_w);
         d.n1b = upload(b.norm1_b);
         d.n2w = upload(b.norm2_w);

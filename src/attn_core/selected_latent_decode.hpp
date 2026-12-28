@@ -68,6 +68,24 @@ static __global__ void idx_score_kernel(const float* pooled, unsigned P, const f
     score[p] = acc;
     keys[p] = moe::route_ordered_key(acc);
 }
+template <class Policy>
+static __global__ void idx_score_scaled_kernel(const float* pooled, unsigned P, const float* qI, const float* wh,
+                                               float wh_scale, float* score, std::uint32_t* keys) {
+    constexpr unsigned kIdxDim = Policy::index_dim;
+    constexpr unsigned kIdxHeads = Policy::index_heads;
+    __shared__ float wh_s[kIdxHeads];
+    for (unsigned h = threadIdx.x; h < kIdxHeads; h += blockDim.x) wh_s[h] = wh[h] * wh_scale;
+    __syncthreads();
+    const unsigned p = blockIdx.x * 256 + threadIdx.x;
+    if (p >= P) return;
+    const float* K = pooled + static_cast<std::size_t>(p) * kIdxDim;
+    namespace gi = attn::group_indexer;
+    constexpr gi::Shape shape{Policy::pool, kIdxHeads, kIdxDim, Policy::max_pools,
+                              gi::Pooling::GatedSoftmax, gi::OwnGroup::CompleteOnly, gi::ScoreScale::InsideRelu};
+    const float acc = attn::group_indexer::score_group(shape, qI, K, wh_s, Policy::score_scale);
+    score[p] = acc;
+    keys[p] = moe::route_ordered_key(acc);
+}
 
 // ---------------------------------------------------------------- exact top-k (R5) + canonical token list (section 1.4)
 // One block of 1024 threads. Radix select on the 32-bit ordered keys finds the k-th largest key K*; selected = key > K*

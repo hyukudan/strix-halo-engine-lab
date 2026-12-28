@@ -1326,34 +1326,86 @@ __global__ void gpu_group_experts_kernel(const unsigned *__restrict__ routed_ids
                                          unsigned expert_count,
                                          ragged_bank::MoeExpertGroup *__restrict__ groups,
                                          unsigned *__restrict__ n_groups) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    unsigned ng = 0U;
+    const unsigned tid = threadIdx.x;
     const unsigned total = bm * top_k;
-    for (unsigned s = 0; s < total; ++s) {
-        const unsigned gid = routed_ids[s];
-        if (gid < first_expert || gid >= first_expert + expert_count) continue;
-        const unsigned lid = gid - first_expert;
-        const unsigned tok = s / top_k;
-        bool placed = false;
-        for (unsigned g = 0; g < ng; ++g) {
-            if (groups[g].lid == lid && groups[g].cnt < 8U) {
-                const unsigned c = groups[g].cnt;
-                groups[g].tok[c] = tok;
-                groups[g].slot[c] = s;
-                groups[g].cnt = c + 1U;
-                placed = true;
-                break;
+    if (blockIdx.x != 0 || total == 0U) {
+        if (blockIdx.x == 0 && tid == 0U) *n_groups = 0U;
+        return;
+    }
+    __shared__ unsigned s_lid[kMaxVerSlots];
+    __shared__ unsigned s_rank[kMaxVerSlots];
+    __shared__ unsigned s_grp_id[kMaxVerSlots];
+    __shared__ unsigned s_grp_prefix[kMaxVerSlots];
+
+    // 1. Parallel load & validity check
+    if (tid < total) {
+        const unsigned gid = routed_ids[tid];
+        s_lid[tid] = (gid >= first_expert && gid < first_expert + expert_count)
+                         ? (gid - first_expert)
+                         : 0xFFFFFFFFU;
+    }
+    __syncthreads();
+
+    // 2. Parallel rank computation within each expert (deterministic ascending slot order)
+    unsigned my_lid = 0xFFFFFFFFU;
+    unsigned my_rank = 0U;
+    unsigned is_group_head = 0U;
+    if (tid < total) {
+        my_lid = s_lid[tid];
+        if (my_lid != 0xFFFFFFFFU) {
+            for (unsigned j = 0U; j < tid; ++j) {
+                if (s_lid[j] == my_lid) ++my_rank;
+            }
+            s_rank[tid] = my_rank;
+            is_group_head = ((my_rank & 7U) == 0U) ? 1U : 0U;
+        } else {
+            s_rank[tid] = 0U;
+        }
+        s_grp_id[tid] = is_group_head;
+    }
+    __syncthreads();
+
+    // 3. Parallel prefix sum (Hillis-Steele) over group heads
+    for (unsigned offset = 1U; offset < total; offset <<= 1U) {
+        unsigned add = (tid < total && tid >= offset) ? s_grp_id[tid - offset] : 0U;
+        __syncthreads();
+        if (tid < total) {
+            s_grp_id[tid] += add;
+        }
+        __syncthreads();
+    }
+    if (tid < total) {
+        s_grp_prefix[tid] = s_grp_id[tid] - is_group_head;
+    }
+    if (tid == 0U) {
+        *n_groups = s_grp_id[total - 1U];
+    }
+    __syncthreads();
+
+    // 4. Parallel scatter into expert groups (capped at 8 slots per group)
+    if (tid < total && my_lid != 0xFFFFFFFFU) {
+        const unsigned head_rank = my_rank & ~7U;
+        const unsigned c = my_rank & 7U;
+        unsigned g = 0U;
+        if (c == 0U) {
+            g = s_grp_prefix[tid];
+            groups[g].lid = my_lid;
+            unsigned cnt = 1U;
+            for (unsigned j = tid + 1U; j < total; ++j) {
+                if (s_lid[j] == my_lid && (s_rank[j] & ~7U) == head_rank) ++cnt;
+            }
+            groups[g].cnt = cnt;
+        } else {
+            for (unsigned j = 0U; j < tid; ++j) {
+                if (s_lid[j] == my_lid && s_rank[j] == head_rank) {
+                    g = s_grp_prefix[j];
+                    break;
+                }
             }
         }
-        if (!placed) {
-            groups[ng].lid = lid;
-            groups[ng].cnt = 1U;
-            groups[ng].tok[0] = tok;
-            groups[ng].slot[0] = s;
-            ++ng;
-        }
+        groups[g].tok[c] = tid / top_k;
+        groups[g].slot[c] = tid;
     }
-    *n_groups = ng;
 }
 
 template <int CNT, bool FusedAccum>
@@ -6023,7 +6075,7 @@ private:
                 }
                 gguf_nano::route_fast_batch_kernel<<<BM, 32, 0, stream_>>>(
                     d_ver_logits_, m.router_biases->p, kExperts, kTopK, d_ver_ids_, d_ver_wts_);
-                gpu_group_experts_kernel<<<1, 1, 0, stream_>>>(
+                gpu_group_experts_kernel<<<1, 256, 0, stream_>>>(
                     d_ver_ids_, BM, kTopK, first_expert_, expert_count_, d_ver_groups_, d_ver_grp_n_);
                 if (slot < n_compact_) {
                     compact_slots_[slot]->run_grouped_slots(
@@ -6306,7 +6358,7 @@ private:
                                 gguf_nano::route_fast_batch_kernel<<<BM, 32, 0, stream_>>>(
                                     d_ver_logits_, m.router_biases->p, kExperts, kTopK, d_ver_ids_, d_ver_wts_);
                             }
-                            gpu_group_experts_kernel<<<1, 1, 0, stream_>>>(
+                            gpu_group_experts_kernel<<<1, 256, 0, stream_>>>(
                                 d_ver_ids_, BM, kTopK, first_expert_, expert_count_, d_ver_groups_, d_ver_grp_n_);
                             if (slot < n_compact_) {
                                 compact_slots_[slot]->run_grouped_slots(
@@ -6823,7 +6875,7 @@ private:
         bm_gemv(m.gate, d_ver_x_norm_, d_ver_logits_, C);
         gguf_nano::route_fast_batch_kernel<<<C, 32, 0, stream_>>>(
             d_ver_logits_, m.router_biases->p, kExperts, kTopK, d_ver_ids_, d_ver_wts_);
-        gpu_group_experts_kernel<<<1, 1, 0, stream_>>>(
+        gpu_group_experts_kernel<<<1, 256, 0, stream_>>>(
             d_ver_ids_, C, kTopK, first_expert_, expert_count_, d_ver_groups_, d_ver_grp_n_);
         k_planar_w1_grouped_kernel<4><<<dim3((kHidden + 3U) / 4U, max_groups), 128, 0, stream_>>>(
             pl.bytes->p, pl.stride, d_ver_groups_, d_ver_grp_n_,
@@ -7096,7 +7148,7 @@ private:
                         }
                         gguf_nano::route_fast_batch_kernel<<<BM, 32, 0, stream_>>>(
                             d_ver_logits_, m.router_biases->p, kExperts, kTopK, d_ver_ids_, d_ver_wts_);
-                        gpu_group_experts_kernel<<<1, 1, 0, stream_>>>(
+                        gpu_group_experts_kernel<<<1, 256, 0, stream_>>>(
                             d_ver_ids_, BM, kTopK, first_expert_, expert_count_, d_ver_groups_, d_ver_grp_n_);
                         if (slot < n_compact_) {
                             compact_slots_[slot]->run_grouped_slots(

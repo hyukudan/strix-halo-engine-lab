@@ -165,6 +165,15 @@ __global__ void tp_select_kernel(const float* src, const int* map, unsigned src_
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < rows * cols; i += gridDim.x * blockDim.x)
         out[i] = src[std::size_t(i / cols) * src_stride + unsigned(map[i % cols])];
 }
+// Two independent replicated full rows -> this rank's local order in one launch.
+__global__ void tp_select2_kernel(const float* src0, const float* src1, const int* map, unsigned src_stride,
+                                  unsigned cols, unsigned rows, float* out0, float* out1) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < rows * cols; i += gridDim.x * blockDim.x) {
+        const std::size_t off = std::size_t(i / cols) * src_stride + unsigned(map[i % cols]);
+        out0[i] = src0[off];
+        out1[i] = src1[off];
+    }
+}
 // argmax_kernel over this rank's vocab share (row stride `stride`), reporting (value, global index) per row.
 __global__ void tp_pick_kernel(const float* logits, unsigned count, unsigned stride, int index0, float* pick) {
     __shared__ float bv[1024];
@@ -199,6 +208,21 @@ __global__ void tp_pick_join_kernel(const float* picks, unsigned ranks, unsigned
         if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
     }
     out[r] = bi;
+}
+// Fold of the ranks' picks followed immediately by the draft-row group map (no intermediate global round-trip).
+__global__ void tp_pick_join_draft_map_kernel(const float* picks, unsigned ranks, unsigned stride, unsigned count,
+                                              const std::uint32_t* map, unsigned group, unsigned rows, int* out) {
+    const unsigned r = threadIdx.x;
+    if (r >= rows) return;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (unsigned q = 0; q < ranks; ++q) {
+        const float v = picks[std::size_t(q) * stride + 2U * r];
+        const int i = __float_as_int(picks[std::size_t(q) * stride + 2U * r + 1U]);
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    }
+    const unsigned c = unsigned(bi);
+    out[r] = c < count ? int(map[c / group] * group + c % group) : bi;
 }
 
 // Shared 1024-thread block reduction for finite-checked split argmax of one row slice [0, count).

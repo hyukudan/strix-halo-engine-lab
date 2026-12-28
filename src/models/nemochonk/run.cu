@@ -844,7 +844,7 @@ int main(int argc, char **argv) try {
     bool depth_set = false;
     // Every schedule below keeps the tokens of the serial full-head path, so
     // each tier admits all of them. The tier only chooses the defaults.
-    auto tier = profile::Name::standard;
+    auto tier = profile::Name::turbo;
     bool serial = false, digest = false, stats = false, target_only = false;
     int screened = -1, dynamic = -1, ahead = -1;
     auto number = [](const std::string &value, unsigned long long low, unsigned long long high) {

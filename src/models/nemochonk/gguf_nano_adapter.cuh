@@ -15242,7 +15242,7 @@ inline int run_main(int argc, char **argv) {
     unsigned draft_shortlist_k = 0;
     std::string draft_shortlist_file;
     bool draft_shortlist_k_set = false;
-    std::string profile = "fast";
+    std::string profile = "turbo";
     bool dense_fmt_set = false, draft_fmt_set = false, head_fmt_set = false, draft_head_fmt_set = false;
     bool screened_bits_set = false, mtp_draft_set = false, prefill_chunk_set = false;
     bool use_graph = true, profile_prefill = false, profile_decode = false, mtp_h_first = false, mtp_pre_norm = false, mtp_adaptive = false;

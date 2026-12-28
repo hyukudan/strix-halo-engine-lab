@@ -2755,7 +2755,8 @@ class FlashFastCudaRunner {
     }
 
     // Linear projection: Y[T, rows] = X[T, cols] @ W[rows, cols]^T
-    void linear_proj(const Bf16Mat &W, const float *X, float *Y, unsigned T, float clamp = -1.0f) {
+    void linear_proj(const Bf16Mat &W, const float *X, float *Y, unsigned T, float clamp = -1.0f,
+                     bool x_already_bf16 = false) {
         if (T == 1U) {
             const unsigned blocks = (W.rows + 3U) / 4U;
             if (W.is_iu4) {
@@ -2781,8 +2782,10 @@ class FlashFastCudaRunner {
             return;
         }
         const std::size_t x_n = std::size_t(T) * W.cols;
-        d_x_bf16_.ensure(x_n);
-        f32_to_bf16_kernel<<<(x_n + 255U) / 256U, 256, 0, stream_>>>(X, d_x_bf16_.ptr, x_n);
+        if (!x_already_bf16) {
+            d_x_bf16_.ensure(x_n);
+            f32_to_bf16_kernel<<<(x_n + 255U) / 256U, 256, 0, stream_>>>(X, d_x_bf16_.ptr, x_n);
+        }
         const __nv_bfloat16 *w_bf16_ptr = reinterpret_cast<const __nv_bfloat16 *>(W.w.ptr);
         if (W.is_iu4) {
             const std::size_t w_n = std::size_t(W.rows) * W.cols;
@@ -2891,14 +2894,14 @@ class FlashFastCudaRunner {
 
     void run_gdp(CudaGDP &g, unsigned T, bool save_snaps) {
         linear_proj(g.wq, d_x_.ptr, d_q_.ptr, T);
-        linear_proj(g.wk, d_x_.ptr, d_k_.ptr, T);
-        linear_proj(g.wv, d_x_.ptr, d_v_.ptr, T);
+        linear_proj(g.wk, d_x_.ptr, d_k_.ptr, T, -1.0f, true);
+        linear_proj(g.wv, d_x_.ptr, d_v_.ptr, T, -1.0f, true);
         const std::size_t n_qkv = std::size_t(T) * kGdpHeads * kGdpW;
         gdp_pack_qkv_batch_kernel<<<(n_qkv + 255U) / 256U, 256, 0, stream_>>>(
             d_q_.ptr, d_k_.ptr, d_v_.ptr, d_qkv_.ptr, T);
-        linear_proj(g.w_beta, d_x_.ptr, d_beta_.ptr, T);
-        linear_proj(g.w_decay, d_x_.ptr, d_decay_.ptr, T);
-        linear_proj(g.wo_gate, d_x_.ptr, d_ogate_.ptr, T);
+        linear_proj(g.w_beta, d_x_.ptr, d_beta_.ptr, T, -1.0f, true);
+        linear_proj(g.w_decay, d_x_.ptr, d_decay_.ptr, T, -1.0f, true);
+        linear_proj(g.wo_gate, d_x_.ptr, d_ogate_.ptr, T, -1.0f, true);
         if (T > 1U && !save_snaps) {
             constexpr unsigned kTile = 256U;
             const unsigned tile_n = std::min(T, kTile);
@@ -2934,10 +2937,10 @@ class FlashFastCudaRunner {
         if (d.used + T > cap_)
             throw std::runtime_error("DSA KV cache capacity exceeded");
         linear_proj(d.wq, d_x_.ptr, d_q_.ptr, T);
-        linear_proj(d.wk, d_x_.ptr, d_k_.ptr, T);
-        linear_proj(d.wv, d_x_.ptr, d_v_.ptr, T);
+        linear_proj(d.wk, d_x_.ptr, d_k_.ptr, T, -1.0f, true);
+        linear_proj(d.wv, d_x_.ptr, d_v_.ptr, T, -1.0f, true);
         if (d.plain.count == 0) {
-            linear_proj(d.idx_wk, d_x_.ptr, d_ik_.ptr, T);
+            linear_proj(d.idx_wk, d_x_.ptr, d_ik_.ptr, T, -1.0f, true);
             do_norm(d_ik_.ptr, d_ik_.ptr, d.idx_k_norm_w, &d.idx_k_norm_b, kDsaIdxDim, T, 1e-6f);
             dsa_append_kv_e4m3_kernel<<<T, 32, 0, stream_>>>(
                 d_k_.ptr, d_v_.ptr, d_ik_.ptr,
