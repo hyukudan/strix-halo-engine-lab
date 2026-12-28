@@ -188,7 +188,7 @@ __global__ __launch_bounds__(128) void quantize_f32_to_q8_1_g64_kernel(
     quantize_f32_to_q8_1_g64_group(X, Q, S, warp_id, lane);
 }
 
-// Four warps per block, covering all 16 physical token rows. Never read
+// Four warps per block, covering 8 or 16 physical token rows. Never read
 // beyond compact X, even when the previous batch left nonfinite values.
 __global__ __launch_bounds__(128) void quantize_f32_to_q8_1_g64_masked_kernel(
     const float *__restrict__ X, std::int8_t *__restrict__ Q, float *__restrict__ S,
@@ -207,12 +207,12 @@ __global__ __launch_bounds__(128) void quantize_f32_to_q8_1_g64_masked_kernel(
 
 // Wave32 T=8 matmat reading IU4_G64_SOA weights and Q8_1 (g64) activations using integer dot4.
 // Each weight uint4 is loaded ONCE and reused across all 8 tokens.
-__device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_t8_row(
+__device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_t8_row_impl(
     const std::uint8_t *__restrict__ W,
     const std::int8_t *__restrict__ QX,
     const float *__restrict__ SX,
     float *__restrict__ Y,
-    unsigned k, unsigned rows, float clamp, unsigned r, unsigned lane) {
+    unsigned k, unsigned rows, float clamp, unsigned r, unsigned lane, unsigned valid_rows) {
     const unsigned n_groups = k >> 6;
     const unsigned n32 = k >> 5;
     const size_t packed_total = size_t(rows) * (k >> 1U);
@@ -253,14 +253,30 @@ __device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_t8_row(
 #pragma unroll
     for (int m = 0; m < 8; ++m) {
         const float v = warp_sum32(sum[m]);
-        if (lane == 0U) {
+        if (lane == 0U && unsigned(m) < valid_rows) {
             Y[size_t(m) * rows + r] = apply_sq_clamp(v, clamp);
         }
     }
 }
 
+__device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_t8_row(
+    const std::uint8_t *__restrict__ W,
+    const std::int8_t *__restrict__ QX,
+    const float *__restrict__ SX,
+    float *__restrict__ Y,
+    unsigned k, unsigned rows, float clamp, unsigned r, unsigned lane) {
+    matmat_iu4_g64_soa_q8_1_t8_row_impl(W, QX, SX, Y, k, rows, clamp, r, lane, 8U);
+}
+
+// On sm_120, target four 256-thread blocks to keep the unrolled tile in registers.
 template <int RPB = 8>
-__global__ __launch_bounds__(RPB * 32) void matmat_iu4_g64_soa_q8_1_t8_kernel(
+__global__
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+__launch_bounds__(RPB * 32, RPB == 8 ? 4 : 1)
+#else
+__launch_bounds__(RPB * 32)
+#endif
+void matmat_iu4_g64_soa_q8_1_t8_kernel(
     const std::uint8_t *__restrict__ W,
     const std::int8_t *__restrict__ QX,
     const float *__restrict__ SX,
@@ -470,6 +486,34 @@ inline void dispatch_matmat_iu4_g64_soa_q8_1_multi(
     }
     matmat_iu4_g64_soa_q8_1_multi_kernel<RPB, BM, N_MATS>
         <<<1U + (rows - 1U) / RPB, RPB * 32, 0, stream>>>(outputs, q_buf, s_buf, k);
+}
+
+template <int RPB = 8>
+__global__ __launch_bounds__(RPB * 32) void matmat_iu4_g64_soa_q8_1_t8_masked_kernel(
+    const std::uint8_t *__restrict__ W, const std::int8_t *__restrict__ QX,
+    const float *__restrict__ SX, float *__restrict__ Y,
+    unsigned k, unsigned rows, float clamp, unsigned valid_rows) {
+    const unsigned r = blockIdx.x * RPB + (threadIdx.x >> 5);
+    if (r >= rows) return;
+    matmat_iu4_g64_soa_q8_1_t8_row_impl(
+        W, QX, SX, Y, k, rows, clamp, r, threadIdx.x & 31U, valid_rows);
+}
+
+// Accepts compact X and Y. Scratch must hold
+// [8,k] codes and [8,k/64] scales. Reuse only a zero-padded tile
+// quantized for the same input, k and valid_rows.
+inline void dispatch_matmat_iu4_g64_soa_q8_1_t8_masked(
+    const std::uint8_t *W, const float *X, float *Y,
+    std::int8_t *q_buf, float *s_buf,
+    unsigned k, unsigned rows, float clamp, unsigned valid_rows, stream_t stream,
+    bool skip_quant = false) {
+    if (!rows || !valid_rows || valid_rows > 8U || !k || k % kGroupSize) return;
+    if (!skip_quant) {
+        quantize_f32_to_q8_1_g64_masked_kernel<<<2U * (k >> 6), 128, 0, stream>>>(
+            X, q_buf, s_buf, valid_rows, k);
+    }
+    matmat_iu4_g64_soa_q8_1_t8_masked_kernel<8><<<1U + (rows - 1U) / 8U, 256, 0, stream>>>(
+        W, q_buf, s_buf, Y, k, rows, clamp, valid_rows);
 }
 
 template <int RPB = 4>
