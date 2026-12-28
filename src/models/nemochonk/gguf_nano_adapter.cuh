@@ -16051,7 +16051,7 @@ inline int run_main(int argc, char **argv, Ep2Factory ep2_factory = {}) {
 inline int run_main(int argc, char **argv) {
 #endif
     std::vector<std::string> shard_paths;
-    std::string model_dir, mtp_path, prompt_ids_str = "1", prompt_ids_file;
+    std::string model_dir, mtp_path, prompt_ids_str = "1", prompt_ids_file, distinct_prompt_files;
     std::string vision_path, stream_out_path, rot_lut_dir;
     std::vector<std::string> image_paths;
     bool prompt_ids_set = false, stream_tokens = false, serve_stdin = false;
@@ -16093,6 +16093,7 @@ inline int run_main(int argc, char **argv) {
         else if (a == "--shard") shard_paths.push_back(next());
         else if (a == "--prompt-ids") { prompt_ids_str = next(); prompt_ids_set = true; }
         else if (a == "--prompt-ids-file") { prompt_ids_file = next(); prompt_ids_set = true; }
+        else if (a == "--distinct-prompt-files") { distinct_prompt_files = next(); distinct_prompts = true; }
         else if (a == "--prompt-fill") prompt_fill = unsigned(std::stoul(next()));
         else if (a == "--max-tokens" || a == "--tokens") max_tokens = unsigned(std::stoul(next()));
         else if (a == "--ctx") ctx = unsigned(std::stoul(next()));
@@ -16534,6 +16535,26 @@ inline int run_main(int argc, char **argv) {
     size_t max_prompt_len = prompt.size();
     if (distinct_prompts && concurrency > 1U) {
         distinct_slot_prompts = build_distinct_prompts(set, concurrency, prompt, prompt_ids_set || prompt_fill > 0);
+        if (!distinct_prompt_files.empty()) {
+            std::vector<std::vector<unsigned>> pool;
+            std::stringstream fs(distinct_prompt_files);
+            std::string fpath;
+            while (std::getline(fs, fpath, ',')) {
+                if (fpath.empty()) continue;
+                std::ifstream pif(fpath);
+                if (!pif) throw std::runtime_error("cannot open --distinct-prompt-files entry " + fpath);
+                std::string s((std::istreambuf_iterator<char>(pif)), {});
+                pool.push_back(parse_ids(s));
+            }
+            if (pool.empty()) throw std::invalid_argument("--distinct-prompt-files is empty");
+            for (unsigned c = 0U; c < concurrency; ++c) {
+                const auto &base = pool[c % pool.size()];
+                const unsigned round = c / unsigned(pool.size());
+                // Later rounds drop a per-slot head offset so repeated files do not share an identical prefix.
+                const size_t drop = std::min<size_t>(size_t(round) * 37U + (round ? c : 0U), base.size() > 64U ? base.size() - 64U : 0U);
+                distinct_slot_prompts[c].assign(base.begin() + std::ptrdiff_t(drop), base.end());
+            }
+        }
         prompt = distinct_slot_prompts[0];
         max_prompt_len = 0;
         for (const auto &dp : distinct_slot_prompts) {
