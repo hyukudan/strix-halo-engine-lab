@@ -16884,9 +16884,23 @@ inline int run_main(int argc, char **argv) {
             std::cout << "  [chunk off=" << off << " t=" << t << "] " << std::fixed << std::setprecision(2)
                       << (chunk_dt * 1000.0) << " ms (" << (double(t) / std::max(chunk_dt, 1e-9)) << " tok/s)\n";
         }
-        if (use_mtp && t > 1U) {
+        if (use_mtp) {
             const float *h_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
-            runner.warm_mtp_kv_batch(t - 1U, runner.pf.d_tok_ids->p + 1U, h_src, runner.d_pos.p, mtp_h_first);
+            if (off > 0U) {
+                const unsigned prev_pos_host = pos - 1U;
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_mtp_pos[0].p, &prev_pos_host, sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                runner.warm_mtp_kv_batch(1U, runner.pf.d_tok_ids->p, runner.mtp_prev_h.p,
+                                         runner.d_mtp_pos[0].p, mtp_h_first);
+            }
+            if (t > 1U) {
+                runner.warm_mtp_kv_batch(t - 1U, runner.pf.d_tok_ids->p + 1U, h_src, runner.d_pos.p, mtp_h_first);
+            }
+            if (off + t < prompt.size()) {
+                gpu::check(STRIX_GN_API(MemcpyAsync)(
+                    runner.mtp_prev_h.p, h_src + size_t(t - 1U) * set.cfg.hidden,
+                    set.cfg.hidden * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
+            }
         }
         pos += t;
     }
