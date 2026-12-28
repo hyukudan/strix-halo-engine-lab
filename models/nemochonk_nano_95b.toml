@@ -30,7 +30,7 @@ reasoning_effort = "high"
 [drafter]
 kind = "block"
 layers = 1
-depth = 3
+block = 3
 
 [drafter.policy]
 default_rows = 3

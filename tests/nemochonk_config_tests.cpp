@@ -78,7 +78,7 @@ void validate(const md::ModelDescription &spec, const Json &params, const Json &
     require(contract.dim == 5632 && contract.latent == 1536 && contract.hidden == 7168 &&
                 contract.experts == 512 && contract.top_k == 10 && contract.scale == 3.16f,
             "latent MoE");
-    for (auto key : {"drafter.depth", "drafter.policy.default_rows", "drafter.policy.window_rows"}) {
+    for (auto key : {"drafter.block", "drafter.policy.default_rows", "drafter.policy.window_rows"}) {
         auto v = spec.find(key);
         require(v && std::get<std::int64_t>(v->data) == 3, key);
     }

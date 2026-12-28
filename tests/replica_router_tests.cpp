@@ -1634,7 +1634,8 @@ void n_node_prefix_stickiness_and_heterogeneous_cluster() {
     std::vector<ReplicaState> mixed = idle4;
     mixed[0].capacity.slots_busy = 3;
     mixed[2].capacity.slots_busy = 2;
-    auto followup = request(prompt('P', 6, 'b', 8));
+    const auto followup_prompt = prompt('P', 6, 'b', 8);
+    auto followup = request(followup_prompt);
     followup.prompt_tokens = 2048;
     followup.estimated_tokens = 2100;
     const auto chosen = router.place(followup, mixed);

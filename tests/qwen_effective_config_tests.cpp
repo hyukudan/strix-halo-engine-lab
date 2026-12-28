@@ -1920,7 +1920,11 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     expect(qwen_prefill_external_memory(small_owners,model).host<with_tails.host,
         "smaller T reduces actual owner storage");
     SerialSessionStateLayoutRequest layout_request; layout_request.context_tokens=owners.context_tokens;
-    const auto layout=build_serial_session_state_layout(model,layout_request);
+    layout_request.recurrent_storage=owners.gdn_recurrent_storage;
+    auto staging_model=model;
+    staging_model.recurrent_state=startup.recurrent_state;
+    staging_model.recurrent_state_cadence=startup.recurrent_state_cadence;
+    const auto layout=build_serial_session_state_layout(staging_model,layout_request);
     auto cert=owners; cert.prefix_batch_cert=2; cert.prefix_cache=true; cert.prefix_cache_host_bytes=gib_bytes;
     cert.prefix_cache_staging_bytes=0;
     std::uint64_t registry_row=0,registry_fixed=0;

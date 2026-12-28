@@ -2563,7 +2563,7 @@ void skeleton_cluster_fanout_http() {
         request.stop_tokens = {0};
 
         SkeletonOrchestrator runner{local_queue, tokenizer, 8192, 4, ""};
-        runner.branch_dispatch = proxy.make_skeleton_branch_dispatch(tokenizer, &local_queue);
+        runner.branch_dispatch = proxy.make_skeleton_branch_dispatch(tokenizer);
 
         std::jthread orchestrator([&] { runner.run(request, parent, "http-dp2-409-failover"); });
         auto plan = local_queue.take(true).value();
@@ -2627,7 +2627,7 @@ void skeleton_cluster_fanout_http() {
         request.stop_tokens = {0};
 
         SkeletonOrchestrator runner{local_queue, tokenizer, 8192, 4, ""};
-        runner.branch_dispatch = proxy.make_skeleton_branch_dispatch(tokenizer, &local_queue);
+        runner.branch_dispatch = proxy.make_skeleton_branch_dispatch(tokenizer);
 
         std::jthread orchestrator([&] { runner.run(request, parent, "http-dp2-connect-failover"); });
         auto plan = local_queue.take(true).value();
