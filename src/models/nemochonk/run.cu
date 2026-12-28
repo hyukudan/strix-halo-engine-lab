@@ -830,7 +830,9 @@ int main(int argc, char **argv) try {
     std::string pair_peer;
     [[maybe_unused]] unsigned pair_wait = 180;
     std::string root, experts, prompt, probe, reasoning_effort = "high";
-    std::string image_path;
+    std::vector<std::string> image_paths;
+    std::string stream_out_path;
+    bool stream_tokens = false;
     bool mtp_probe = false, chat = false, probability = false;
     bool use_ragged = false, no_ragged = false;
     unsigned ragged_layers = 16;
@@ -880,8 +882,19 @@ int main(int argc, char **argv) try {
         if (arg == "--reasoning-effort") {
             if (i + 1 >= argc) throw std::invalid_argument("missing value for --reasoning-effort");
             reasoning_effort = argv[++i];
-            if (reasoning_effort != "low" && reasoning_effort != "high" && reasoning_effort != "max")
-                throw std::invalid_argument("--reasoning-effort must be low, high, or max");
+            if (reasoning_effort != "low" && reasoning_effort != "medium" &&
+                reasoning_effort != "high" && reasoning_effort != "max")
+                throw std::invalid_argument("--reasoning-effort must be low, medium, high, or max");
+            continue;
+        }
+        if (arg == "--stream") {
+            stream_tokens = true;
+            continue;
+        }
+        if (arg == "--stream-out") {
+            if (i + 1 >= argc) throw std::invalid_argument("missing value for --stream-out");
+            stream_out_path = argv[++i];
+            stream_tokens = true;
             continue;
         }
         if (arg == "--target-only") {
@@ -1022,7 +1035,7 @@ int main(int argc, char **argv) try {
         else if (arg == "--prompt")
             prompt = value;
         else if (arg == "--image")
-            image_path = value;
+            image_paths.push_back(value);
         else if (arg == "--probe" || arg == "--mtp-probe") {
             mtp_probe = arg == "--mtp-probe";
             probe = value;
@@ -1097,13 +1110,13 @@ int main(int argc, char **argv) try {
     }
     size_t max_prompt_len = ids.size();
 #ifdef STRIX_NEMOCHONK_VISION
-    if (!image_path.empty()) {
+    if (!image_paths.empty()) {
         std::ifstream pf(root + "/params.json");
         if (!pf) throw std::runtime_error("vision: cannot open params.json");
         const VisionConfig vcfg = parse_vision_config(std::string(std::istreambuf_iterator<char>(pf), {}));
         const size_t max_side_cells = std::size_t{vcfg.max_image_size / vcfg.cell()};
         // Reserve room for every merged image token plus one break/end token per row.
-        max_prompt_len += vcfg.max_grid_tokens() + max_side_cells;
+        max_prompt_len += image_paths.size() * (vcfg.max_grid_tokens() + max_side_cells);
     }
 #endif
     if (distinct_prompts && concurrency > 1U) {
@@ -1302,7 +1315,10 @@ int main(int argc, char **argv) try {
         // broadcasts the projected BF16 rows + merged grid to rank 1 so both ranks splice identical
         // tokens and rows without rank mismatch.
         std::vector<std::uint16_t> vision_rows_bf16;
-        if (!image_path.empty()) {
+        if (!image_paths.empty()) {
+            if (image_paths.size() > 1U)
+                throw std::invalid_argument("HIP path currently supports 1 --image (multi-image is wired on CUDA)");
+            const std::string &image_path = image_paths.front();
 #ifdef STRIX_NEMOCHONK_VISION
             std::array<std::uint32_t, 4> vis_hdr{};  // {rows, width, grid_h, grid_w}
             VisionConfig vcfg;
@@ -1719,7 +1735,10 @@ int main(int argc, char **argv) try {
         for (auto id : output)
             std::cerr << id << " ";
         std::cerr << "\n";
-        std::cout << tok.decode(output) << "\n";
+        if (stream_tokens)
+            std::cout << "\n--- STREAM END ---\n" << std::flush;
+        else
+            std::cout << tok.decode(output) << "\n";
         return 0;
     }
 #elif defined(STRIX_ROW_TIERSTREAM) && defined(STRIX_NANO_USE_CUBLAS)
@@ -1873,7 +1892,7 @@ int main(int argc, char **argv) try {
         // and splice BF16 projected rows into the prompt at the image token positions (supports
         // full HD max_image_size=1540 -> up to 55x55=3025 tokens across prefill_chunk boundaries).
         std::vector<std::uint16_t> vision_rows_bf16;
-        if (!image_path.empty()) {
+        if (!image_paths.empty()) {
 #ifdef STRIX_NEMOCHONK_VISION
 #ifdef STRIX_NEMOCHONK_VISION_CUDA
             VisionConfig vcfg;
@@ -1882,54 +1901,13 @@ int main(int argc, char **argv) try {
                 if (!pf) throw std::runtime_error("vision: cannot open params.json");
                 vcfg = parse_vision_config(std::string(std::istreambuf_iterator<char>(pf), {}));
             }
-            std::ifstream imf(image_path, std::ios::binary);
-            if (!imf) throw std::runtime_error("vision: cannot open --image " + image_path);
-            std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(imf)), {});
-            const auto img = vision::decode(bytes);
-
             weight::TensorLookup lookup;
             const auto st = open_vision_lookup(root, vcfg, lookup);
             if (!st) throw std::runtime_error("vision: " + st.detail);
             vision::LookupWeights wsrc(lookup);
 
-            const std::string digest = core::sha256_hex(bytes.data(), bytes.size());
-            VisionAdapter adapter(vcfg, digest);
-            vision::EncoderWeights ew;
-            adapter.bind(wsrc, ew);
-            const vision::PatchGrid grid = adapter.patches(img);
-            const vision::EncoderConfig ecfg = adapter.config();
-            const vision::PositionInputs pos = adapter.positions(ecfg, ew, grid);
-
-            std::string why;
-            if (!vision::cuda_supported(ecfg, &why))
-                throw std::runtime_error("vision: CUDA encoder does not support tower config: " + why);
-            const auto vis_t0 = FastClock::now();
-            vision::CudaEncoderOptions cuda_opt;
-            cuda_opt.tensor_cores = true;
-            vision::CudaEncoder enc(ecfg, cuda_opt);
-            enc.load(ew);
-            const auto vis_t1 = FastClock::now();
-            vision::EncoderOutput hidden = enc.encode(grid, pos);
-            const auto vis_t2 = FastClock::now();
-            vision::ProjectedRows proj;
-            adapter.project(hidden, grid, enc, proj);
-            const auto vis_t3 = FastClock::now();
-            const double vis_load_ms = std::chrono::duration<double, std::milli>(vis_t1 - vis_t0).count();
-            const double vis_enc_ms = std::chrono::duration<double, std::milli>(vis_t2 - vis_t1).count();
-            const double vis_proj_ms = std::chrono::duration<double, std::milli>(vis_t3 - vis_t2).count();
-            std::cerr << "vision: CUDA load " << vis_load_ms << " ms, encode " << vis_enc_ms
-                      << " ms, project " << vis_proj_ms << " ms (total "
-                      << (vis_load_ms + vis_enc_ms + vis_proj_ms) << " ms)\n";
-
-            const vision::SpanLayout lay = adapter.layout(grid);
-            if (proj.width != flash_fast_cuda::kD)
-                throw std::runtime_error("vision: projected row width mismatch");
-            vision_rows_bf16 = std::move(proj.bf16);
-            std::cerr << "vision: encoded " << image_path << " -> grid " << lay.grid_h << "x" << lay.grid_w
-                      << " (" << proj.rows << " rows x " << proj.width << " BF16, max_image_size="
-                      << vcfg.max_image_size << ", identity=" << adapter.identity() << ")\n";
-
-            const auto img_tokens = build_image_prompt_tokens(lay.grid_h, lay.grid_w, vcfg);
+            std::unique_ptr<vision::CudaEncoder> enc;
+            double vis_load_ms = 0.0, vis_enc_ms = 0.0, vis_proj_ms = 0.0;
             std::size_t insert_at = (!ids.empty() && ids[0] == tok.special("<s>")) ? 1U : 0U;
             if (chat) {
                 const unsigned inst_tok = tok.special("[INST]");
@@ -1937,15 +1915,76 @@ int main(int argc, char **argv) try {
                 if (it != ids.end())
                     insert_at = static_cast<std::size_t>(it - ids.begin()) + 1U;
             }
-            ids.insert(ids.begin() + static_cast<std::ptrdiff_t>(insert_at), img_tokens.begin(), img_tokens.end());
-
             std::vector<flash_fast_cuda::FlashFastCudaRunner::EmbedOverride> ovs;
-            std::size_t row_cursor = 0;
-            for (unsigned y = 0; y < lay.grid_h; ++y) {
-                const std::size_t pos_tok = insert_at + std::size_t{y} * (std::size_t{lay.grid_w} + 1U);
-                ovs.push_back({pos_tok, lay.grid_w, vision_rows_bf16.data() + row_cursor * flash_fast_cuda::kD});
-                row_cursor += lay.grid_w;
+            std::size_t total_img_rows = 0;
+
+            for (std::size_t idx = 0; idx < image_paths.size(); ++idx) {
+                const std::string &image_path = image_paths[idx];
+                std::ifstream imf(image_path, std::ios::binary);
+                if (!imf) throw std::runtime_error("vision: cannot open --image " + image_path);
+                std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(imf)), {});
+                const auto img = vision::decode(bytes);
+
+                const std::string digest = core::sha256_hex(bytes.data(), bytes.size());
+                VisionAdapter adapter(vcfg, digest);
+                vision::EncoderWeights ew;
+                adapter.bind(wsrc, ew);
+                const vision::PatchGrid grid = adapter.patches(img);
+                const vision::EncoderConfig ecfg = adapter.config();
+                const vision::PositionInputs pos = adapter.positions(ecfg, ew, grid);
+
+                if (!enc) {
+                    std::string why;
+                    if (!vision::cuda_supported(ecfg, &why))
+                        throw std::runtime_error("vision: CUDA encoder does not support tower config: " + why);
+                    const auto vis_t0 = FastClock::now();
+                    vision::CudaEncoderOptions cuda_opt;
+                    cuda_opt.tensor_cores = true;
+                    enc = std::make_unique<vision::CudaEncoder>(ecfg, cuda_opt);
+                    enc->load(ew);
+                    vis_load_ms = std::chrono::duration<double, std::milli>(FastClock::now() - vis_t0).count();
+                }
+                const auto vis_t1 = FastClock::now();
+                vision::EncoderOutput hidden = enc->encode(grid, pos);
+                const auto vis_t2 = FastClock::now();
+                vision::ProjectedRows proj;
+                adapter.project(hidden, grid, *enc, proj);
+                const auto vis_t3 = FastClock::now();
+                vis_enc_ms += std::chrono::duration<double, std::milli>(vis_t2 - vis_t1).count();
+                vis_proj_ms += std::chrono::duration<double, std::milli>(vis_t3 - vis_t2).count();
+
+                const vision::SpanLayout lay = adapter.layout(grid);
+                if (proj.width != flash_fast_cuda::kD)
+                    throw std::runtime_error("vision: projected row width mismatch");
+                const std::size_t base_row = vision_rows_bf16.size() / flash_fast_cuda::kD;
+                vision_rows_bf16.insert(vision_rows_bf16.end(), proj.bf16.begin(), proj.bf16.end());
+
+                const auto img_tokens = build_image_prompt_tokens(lay.grid_h, lay.grid_w, vcfg);
+                ids.insert(ids.begin() + static_cast<std::ptrdiff_t>(insert_at), img_tokens.begin(), img_tokens.end());
+
+                std::size_t row_cursor = 0;
+                for (unsigned y = 0; y < lay.grid_h; ++y) {
+                    const std::size_t pos_tok = insert_at + std::size_t{y} * (std::size_t{lay.grid_w} + 1U);
+                    ovs.push_back({pos_tok, lay.grid_w, reinterpret_cast<const std::uint16_t *>(base_row + row_cursor)});
+                    row_cursor += lay.grid_w;
+                }
+                insert_at += img_tokens.size();
+                total_img_rows += proj.rows;
+                std::cerr << "vision [" << idx << "]: encoded " << image_path << " (" << img.width << "x" << img.height
+                          << ") -> grid " << lay.grid_h << "x" << lay.grid_w
+                          << " (" << proj.rows << " rows, " << img_tokens.size() << " tokens)\n";
             }
+            // Release CUDA vision tower VRAM before prefill!
+            enc.reset();
+            // Fix up pointers after vector reallocations.
+            for (auto &ov : ovs) {
+                const std::size_t row_off = reinterpret_cast<std::size_t>(ov.bf16);
+                ov.bf16 = vision_rows_bf16.data() + row_off * flash_fast_cuda::kD;
+            }
+            std::cerr << "vision: CUDA total " << image_paths.size() << " image(s), " << total_img_rows
+                      << " rows, max_image_size=" << vcfg.max_image_size
+                      << ", load " << vis_load_ms << " ms, encode " << vis_enc_ms
+                      << " ms, project " << vis_proj_ms << " ms\n";
             fast_model.set_embed_override(std::move(ovs));
             fast_model.reset_embed_cursor();
 #else
@@ -1975,6 +2014,43 @@ int main(int argc, char **argv) try {
         const auto dec_t0 = FastClock::now();
         unsigned next = fast_model.select_next();
         output.push_back(next);
+        std::ofstream stream_file;
+        if (!stream_out_path.empty()) {
+            stream_file.open(stream_out_path, std::ios::binary | std::ios::trunc);
+            if (!stream_file) throw std::runtime_error("cannot open --stream-out " + stream_out_path);
+        }
+        auto emit_tok = [&](unsigned tid) {
+            if (!stream_tokens) return;
+            const std::string piece = tok.decode(std::span<const unsigned>(&tid, 1));
+            if (!stream_out_path.empty()) {
+                stream_file.write(piece.data(), static_cast<std::streamsize>(piece.size()));
+                stream_file.flush();
+            }
+            std::cout.write(piece.data(), static_cast<std::streamsize>(piece.size()));
+            std::cout.flush();
+        };
+        if (stream_tokens) {
+            std::cout << "--- STREAM BEGIN ---\n" << std::flush;
+            emit_tok(next);
+        }
+        auto last_progress_tp = FastClock::now();
+        std::size_t last_progress_gen = 1U;
+        auto maybe_progress = [&]() {
+            if (!stream_tokens) return;
+            const auto now = FastClock::now();
+            if (output.size() - last_progress_gen >= 128U ||
+                std::chrono::duration<double>(now - last_progress_tp).count() >= 5.0) {
+                const double el = std::chrono::duration<double>(now - dec_t0).count();
+                const double rate = double(output.size() > 1 ? output.size() - 1 : 0) / std::max(el, 1e-9);
+                std::cerr << "[progress] tok=" << output.size() << "/" << count
+                          << " rate=" << rate << " tok/s";
+                if (mtp_drafted > 0)
+                    std::cerr << " mtp_acc=" << (100.0 * double(mtp_accepted) / double(mtp_drafted)) << "%";
+                std::cerr << "\n" << std::flush;
+                last_progress_tp = now;
+                last_progress_gen = output.size();
+            }
+        };
         if (mtp_k == 0 || !fast_model.has_mtp()) {
             for (unsigned step = 1; step < count; ++step) {
                 if (next == stop) break;
@@ -1985,6 +2061,8 @@ int main(int argc, char **argv) try {
                     next = fast_model.select_next();
                 }
                 output.push_back(next);
+                emit_tok(next);
+                maybe_progress();
             }
         } else {
             while (output.size() < count && next != stop) {
@@ -2021,10 +2099,15 @@ int main(int argc, char **argv) try {
                 mtp_rounds++;
                 mtp_drafted += n_guess;
                 mtp_accepted += accepted;
-                for (unsigned i = 0; i < accepted && output.size() < count; ++i)
+                for (unsigned i = 0; i < accepted && output.size() < count; ++i) {
                     output.push_back(guesses[i]);
-                if (output.size() < count)
+                    emit_tok(guesses[i]);
+                }
+                if (output.size() < count) {
                     output.push_back(bonus);
+                    emit_tok(bonus);
+                }
+                maybe_progress();
                 next = bonus;
             }
         }
@@ -2076,7 +2159,10 @@ int main(int argc, char **argv) try {
         for (auto id : output)
             std::cerr << id << " ";
         std::cerr << "\n";
-        std::cout << tok.decode(output) << "\n";
+        if (stream_tokens)
+            std::cout << "\n--- STREAM END ---\n" << std::flush;
+        else
+            std::cout << tok.decode(output) << "\n";
         return 0;
     }
 #endif

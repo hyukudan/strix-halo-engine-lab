@@ -221,6 +221,8 @@ inline ts_status plan_bank(const ts_desc *d, const tierstream::ResidencySeed &se
     (void)local;
     status = recipe::plan(d, device, host, hot, b, o, p, options.rows, nullptr, limits);
 #endif
+    if (status == TS_OK && options.unit_bytes != 0)
+        o.direct_io = 0; // NCRTLT01 has a 64B header (unaligned for Windows FILE_FLAG_NO_BUFFERING)
     if (status == TS_OK && options.policy) {
         tier::apply(*options.policy, o);
         if (options.policy->evict == tier::Evict::lru)

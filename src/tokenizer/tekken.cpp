@@ -134,7 +134,7 @@ std::string Tekken::decode(std::span<const Id> tokens, bool keep) const {
     return text;
 }
 Tekken::Tokens Tekken::chat(std::string_view user, std::string_view effort, std::string_view tools) const {
-    if (effort != "low" && effort != "high" && effort != "max")
+    if (effort != "low" && effort != "medium" && effort != "high" && effort != "max")
         throw std::invalid_argument("reasoning effort");
     Tokens ids{special("<s>")};
     auto append = [&](std::string_view text) {
