@@ -17381,6 +17381,8 @@ inline int run_main(int argc, char **argv) {
             for (unsigned c = 0; c < concurrency; ++c) runner.copy_single_state_to_slot(c);
         }
         std::vector<std::vector<unsigned>> slot_gen(concurrency);
+        std::vector<char> slot_done(concurrency, 0);
+        unsigned slots_done_count = 0;
         std::vector<unsigned> slot_tok(concurrency, next_id);
         std::vector<unsigned> slot_pos(concurrency, pos);
         for (unsigned c = 0; c < concurrency; ++c) {
@@ -17490,6 +17492,8 @@ inline int run_main(int argc, char **argv) {
             for (unsigned c = 0; c < concurrency; ++c) runner.copy_single_state_to_slot(c);
         }
         std::vector<std::vector<unsigned>> slot_gen(concurrency);
+        std::vector<char> slot_done(concurrency, 0);
+        unsigned slots_done_count = 0;
         std::vector<unsigned> slot_tok(concurrency, next_id);
         std::vector<unsigned> slot_pos(concurrency, pos);
         for (unsigned c = 0; c < concurrency; ++c) {
@@ -17541,13 +17545,24 @@ inline int run_main(int argc, char **argv) {
             }
             if (bad) throw std::runtime_error("non-finite logits at multislot decode step " + std::to_string(step));
             for (unsigned c = 0; c < concurrency; ++c) {
+                if (slot_done[c]) continue;
                 slot_gen[c].push_back(slot_tok[c]);
                 slot_pos[c] += 1U;
+                if (distinct_prompts && slot_tok[c] == set.cfg.eos_id) {
+                    slot_done[c] = 1;
+                    ++slots_done_count;
+                }
             }
+            if (distinct_prompts && slots_done_count == concurrency) break;
         }
         generated = slot_gen[0];
         all_slot_gen = slot_gen;
         multislot_total_gen = size_t(concurrency) * (generated.size() > 0 ? generated.size() - 1 : 0);
+        if (distinct_prompts) {
+            multislot_total_gen = 0;
+            for (unsigned c = 0; c < concurrency; ++c)
+                if (slot_gen[c].size() > 1) multislot_total_gen += slot_gen[c].size() - 1;
+        }
         if (!distinct_prompts) {
             for (unsigned c = 1; c < concurrency; ++c) {
                 if (slot_gen[c] != slot_gen[0]) multislot_parity_ok = false;
