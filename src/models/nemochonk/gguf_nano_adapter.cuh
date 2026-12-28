@@ -14708,17 +14708,7 @@ struct NanoRunner {
                 else if (M == 3) launch(std::true_type{}, std::integral_constant<int, 3>{});
                 else if (M == 4) launch(std::true_type{}, std::integral_constant<int, 4>{});
                 else if (M == 8) launch(std::true_type{}, std::integral_constant<int, 8>{});
-                else if (M >= 16U && (M % 16U) == 0U) {
-                    const unsigned s16 = iu4_h2_smem_bytes(16U, cfg.hidden);
-                    if (s16) ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, 16>, s16);
-                    for (unsigned off = 0U; off < M; off += 16U) {
-                        argmax_soa_batch_partial_cuda_kernel<true, 8, 16><<<soa_argmax_blocks, 256, s16, stream>>>(
-                            out_w.dev->p, h_batch + size_t(off) * cfg.hidden,
-                            d_batch_part_val.p + size_t(off) * soa_argmax_blocks,
-                            d_batch_part_id.p + size_t(off) * soa_argmax_blocks,
-                            bad_flag.p, cfg.hidden, cfg.vocab);
-                    }
-                } else if (M >= 16U && (M % 8U) == 0U) {
+                else if (M >= 16U && (M % 8U) == 0U) {
                     const unsigned s8 = iu4_h2_smem_bytes(8U, cfg.hidden);
                     ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, 8>, s8);
                     for (unsigned off = 0U; off < M; off += 8U) {
@@ -14742,15 +14732,7 @@ struct NanoRunner {
                 else if (M == 3) launch(std::false_type{}, std::integral_constant<int, 3>{});
                 else if (M == 4) launch(std::false_type{}, std::integral_constant<int, 4>{});
                 else if (M == 8) launch(std::false_type{}, std::integral_constant<int, 8>{});
-                else if (M >= 16U && (M % 16U) == 0U) {
-                    for (unsigned off = 0U; off < M; off += 16U) {
-                        argmax_soa_batch_partial_cuda_kernel<false, 8, 16><<<soa_argmax_blocks, 256, 0, stream>>>(
-                            out_w.dev->p, h_batch + size_t(off) * cfg.hidden,
-                            d_batch_part_val.p + size_t(off) * soa_argmax_blocks,
-                            d_batch_part_id.p + size_t(off) * soa_argmax_blocks,
-                            bad_flag.p, cfg.hidden, cfg.vocab);
-                    }
-                } else if (M >= 16U && (M % 8U) == 0U) {
+                else if (M >= 16U && (M % 8U) == 0U) {
                     for (unsigned off = 0U; off < M; off += 8U) {
                         argmax_soa_batch_partial_cuda_kernel<false, 8, 8><<<soa_argmax_blocks, 256, 0, stream>>>(
                             out_w.dev->p, h_batch + size_t(off) * cfg.hidden,
