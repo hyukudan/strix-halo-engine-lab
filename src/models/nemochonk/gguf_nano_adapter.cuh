@@ -15833,15 +15833,19 @@ inline int run_main(int argc, char **argv) {
         }
     }
     (void)draft_shortlist_k_set;
+    if (screened_bits > 0 && (dense_fmt == DenseFmt::BF16 || screened_bits_set)) {
+        const auto &out_w = runner.store.req("output.weight");
+        if (out_w.dtype == GgmlType::BF16) {
+            auto sh_ptr = std::make_unique<ExactScreenedHead>();
+            if (sh_ptr->init(reinterpret_cast<const std::uint16_t *>(out_w.dev->p),
+                             set.cfg.vocab, set.cfg.hidden, screened_bits, runner.stream))
+                runner.screened_head = std::move(sh_ptr);
+        }
+    }
     if (dense_fmt != DenseFmt::BF16) {
         runner.store.quantize_all_dense(dense_fmt, runner.stream, "Main");
-        runner.store.quantize_output_head_soa(dense_fmt, runner.stream);
-    } else if (screened_bits > 0) {
-        const auto &out_w = runner.store.req("output.weight");
-        auto sh_ptr = std::make_unique<ExactScreenedHead>();
-        if (sh_ptr->init(reinterpret_cast<const std::uint16_t *>(out_w.dev->p),
-                         set.cfg.vocab, set.cfg.hidden, screened_bits, runner.stream))
-            runner.screened_head = std::move(sh_ptr);
+        if (!runner.screened_head)
+            runner.store.quantize_output_head_soa(dense_fmt, runner.stream);
     }
 #endif
 #ifndef __HIPCC__
