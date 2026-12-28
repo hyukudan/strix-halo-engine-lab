@@ -65,6 +65,7 @@
 #include "strix/weight/lowbit_pack.hpp"
 #include "strix/deploy/device.hpp"
 #include "strix/env_flags.hpp"
+#include "hip/core/hw_queue_probe.hpp"
 #include "strix/route_receipt.hpp"
 
 #include "strix/core/trellis_sdk.hpp"

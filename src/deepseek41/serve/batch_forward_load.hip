@@ -6,6 +6,7 @@
 #include "xport/decode_eager.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/weight/hybrid_rot_lut_overlay.hpp"
+#include "hip/core/hw_queue_probe.hpp"
 #include <iostream>
 
 namespace strix::deepseek41 {
@@ -1307,6 +1308,14 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             m.shared_stream_trellis = false;
             m.shared_stream_bytes = 0;
         }
+    }
+    if (const char* pq = ::strix::envcfg::lookup_unrecorded("STRIX_DS41_PROBE_HW_QUEUES"); pq != nullptr && *pq == '1') {
+        hipStream_t probe_streams[3]{m.stream, nullptr, nullptr};
+        std::size_t n_probe_streams = 1U;
+        if (m.shared_stream != nullptr) probe_streams[n_probe_streams++] = m.shared_stream;
+        if (m.prefetch_stream != nullptr) probe_streams[n_probe_streams++] = m.prefetch_stream;
+        const auto rep = strix::hip::core::probe_streams_concurrent(probe_streams, n_probe_streams);
+        std::fprintf(stderr, "%s\n", rep.summary().c_str());
     }
     // also STRIX_DS41_BATCH_ENGRAM_ASYNC=1 (ds41/batch-perf cd5e640, the same per-layer reads on a host thread)
     const bool engram_async = strix::envcfg::flag("STRIX_DS41_ENGRAM_ASYNC", true);
