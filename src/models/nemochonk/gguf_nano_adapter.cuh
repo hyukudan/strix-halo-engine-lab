@@ -4284,26 +4284,51 @@ __global__ void moe_dedup_slots_kernel(const unsigned *__restrict__ d_ids, unsig
                                        unsigned *__restrict__ d_uniq_eid,
                                        std::uint64_t *__restrict__ d_uniq_mask,
                                        unsigned *__restrict__ d_uniq_count) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    unsigned ucount = 0;
-    for (unsigned s = 0; s < total_slots; ++s) {
-        const unsigned e = d_ids[s];
-        const std::uint64_t bit = std::uint64_t(1) << s;
-        bool found = false;
-        for (unsigned u = 0; u < ucount; ++u) {
-            if (d_uniq_eid[u] == e) {
-                d_uniq_mask[u] |= bit;
-                found = true;
+    if (blockIdx.x != 0) return;
+    __shared__ unsigned s_ids[64];
+    __shared__ unsigned s_is_first[64];
+    __shared__ std::uint64_t s_mask[64];
+    const unsigned s = threadIdx.x;
+    if (s < 64U) {
+        s_ids[s] = (s < total_slots) ? d_ids[s] : 0xFFFFFFFFU;
+        s_is_first[s] = 0U;
+        s_mask[s] = 0ULL;
+    }
+    __syncthreads();
+    if (s < total_slots && s < 64U) {
+        const unsigned e = s_ids[s];
+        bool first = true;
+        for (unsigned j = 0; j < s; ++j) {
+            if (s_ids[j] == e) {
+                first = false;
                 break;
             }
         }
-        if (!found) {
-            d_uniq_eid[ucount] = e;
-            d_uniq_mask[ucount] = bit;
-            ++ucount;
+        if (first) {
+            std::uint64_t mask = 0ULL;
+            for (unsigned j = s; j < total_slots; ++j) {
+                if (s_ids[j] == e) mask |= (std::uint64_t(1) << j);
+            }
+            s_is_first[s] = 1U;
+            s_mask[s] = mask;
         }
     }
-    *d_uniq_count = ucount;
+    __syncthreads();
+    if (total_slots == 0U) {
+        if (s == 0U) *d_uniq_count = 0U;
+        return;
+    }
+    if (s < total_slots && s < 64U) {
+        unsigned pos = 0U;
+        for (unsigned j = 0; j < s; ++j) pos += s_is_first[j];
+        if (s_is_first[s]) {
+            d_uniq_eid[pos] = s_ids[s];
+            d_uniq_mask[pos] = s_mask[s];
+        }
+        if (s + 1U == total_slots) {
+            *d_uniq_count = pos + s_is_first[s];
+        }
+    }
 }
 
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
@@ -4311,27 +4336,53 @@ __global__ void moe_dedup_slots_ep_kernel(const unsigned *__restrict__ d_ids, un
                                           unsigned *__restrict__ d_uniq_eid,
                                           std::uint64_t *__restrict__ d_uniq_mask,
                                           unsigned *__restrict__ d_uniq_count) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    unsigned ucount = 0;
-    for (unsigned s = 0; s < total_slots; ++s) {
-        const unsigned e = d_ids[s];
-        if (e == 0xFFFFFFFFU) continue;
-        const std::uint64_t bit = std::uint64_t(1) << s;
-        bool found = false;
-        for (unsigned u = 0; u < ucount; ++u) {
-            if (d_uniq_eid[u] == e) {
-                d_uniq_mask[u] |= bit;
-                found = true;
-                break;
+    if (blockIdx.x != 0) return;
+    __shared__ unsigned s_ids[64];
+    __shared__ unsigned s_is_first[64];
+    __shared__ std::uint64_t s_mask[64];
+    const unsigned s = threadIdx.x;
+    if (s < 64U) {
+        s_ids[s] = (s < total_slots) ? d_ids[s] : 0xFFFFFFFFU;
+        s_is_first[s] = 0U;
+        s_mask[s] = 0ULL;
+    }
+    __syncthreads();
+    if (s < total_slots && s < 64U) {
+        const unsigned e = s_ids[s];
+        if (e != 0xFFFFFFFFU) {
+            bool first = true;
+            for (unsigned j = 0; j < s; ++j) {
+                if (s_ids[j] == e) {
+                    first = false;
+                    break;
+                }
+            }
+            if (first) {
+                std::uint64_t mask = 0ULL;
+                for (unsigned j = s; j < total_slots; ++j) {
+                    if (s_ids[j] == e) mask |= (std::uint64_t(1) << j);
+                }
+                s_is_first[s] = 1U;
+                s_mask[s] = mask;
             }
         }
-        if (!found) {
-            d_uniq_eid[ucount] = e;
-            d_uniq_mask[ucount] = bit;
-            ++ucount;
+    }
+    __syncthreads();
+    if (total_slots == 0U) {
+        if (s == 0U) *d_uniq_count = 0U;
+        return;
+    }
+    if (s < total_slots && s < 64U) {
+        unsigned pos = 0U;
+        for (unsigned j = 0; j < s; ++j) pos += s_is_first[j];
+        if (s_is_first[s]) {
+            d_uniq_eid[pos] = s_ids[s];
+            d_uniq_mask[pos] = s_mask[s];
+        }
+        if (s + 1U == total_slots) {
+            *d_uniq_count = pos + s_is_first[s];
         }
     }
-    *d_uniq_count = ucount;
 }
 #endif
 
@@ -5617,7 +5668,9 @@ __global__ void ep_add_offset_kernel(unsigned *__restrict__ ids, unsigned n, uns
 // Norms, HC, Embed, Routing
 // ---------------------------------------------------------------------------
 __global__ void rmsnorm_fast_kernel(const float *__restrict__ src, float *__restrict__ dst,
-                                    const float *__restrict__ gain, unsigned n, float eps) {
+                                    const float *__restrict__ gain, unsigned n, float eps,
+                                    float *__restrict__ dst1 = nullptr,
+                                    const float *__restrict__ gain1 = nullptr) {
     __shared__ float smem[32];
     float ss = 0.f;
     for (unsigned j = threadIdx.x; j < n; j += blockDim.x) {
@@ -5625,8 +5678,16 @@ __global__ void rmsnorm_fast_kernel(const float *__restrict__ src, float *__rest
         ss += v * v;
     }
     const float inv = rsqrtf(block_sum(ss, smem) / float(n) + eps);
-    for (unsigned j = threadIdx.x; j < n; j += blockDim.x)
-        dst[j] = src[j] * gain[j] * inv;
+    if (dst1 != nullptr) {
+        for (unsigned j = threadIdx.x; j < n; j += blockDim.x) {
+            const float v = src[j];
+            dst[j] = v * gain[j] * inv;
+            dst1[j] = v * gain1[j] * inv;
+        }
+    } else {
+        for (unsigned j = threadIdx.x; j < n; j += blockDim.x)
+            dst[j] = src[j] * gain[j] * inv;
+    }
 }
 
 __global__ void layernorm_fast_kernel(const float *__restrict__ src, float *__restrict__ dst,
@@ -9698,9 +9759,8 @@ struct MtpDrafter {
         matvec(p + "attn_output.weight", attn_out.p, y_buf.p, cfg.attn_heads * cfg.head_dim, H, -1.f, stream);
         mtp_add2_kernel<<<(H + 255) / 256, 256, 0, stream>>>(h_buf.p, y_buf.p, nullptr, H);
         rmsnorm_fast_kernel<<<1, 256, 0, stream>>>(h_buf.p, shortcut_buf.p,
-                                                   store.f32(p + "ffn_pre_exp_norm.weight"), H, cfg.rms_eps);
-        rmsnorm_fast_kernel<<<1, 256, 0, stream>>>(h_buf.p, x_buf.p, store.f32(p + "ffn_norm.weight"), H,
-                                                   cfg.rms_eps);
+                                                   store.f32(p + "ffn_pre_exp_norm.weight"), H, cfg.rms_eps,
+                                                   x_buf.p, store.f32(p + "ffn_norm.weight"));
         matvec(p + "ffn_gate_inp.weight", shortcut_buf.p, moe_logits.p, H, cfg.experts, -1.f, stream);
         route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
                                                       cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
@@ -9835,9 +9895,8 @@ struct MtpDrafter {
         mtp_add2_kernel<<<(H + 255) / 256, 256, 0, stream>>>(h_buf.p, y_buf.p, nullptr, H);
 
         rmsnorm_fast_kernel<<<1, 256, 0, stream>>>(h_buf.p, shortcut_buf.p,
-                                                   store.f32(p + "ffn_pre_exp_norm.weight"), H, cfg.rms_eps);
-        rmsnorm_fast_kernel<<<1, 256, 0, stream>>>(h_buf.p, x_buf.p, store.f32(p + "ffn_norm.weight"), H,
-                                                   cfg.rms_eps);
+                                                   store.f32(p + "ffn_pre_exp_norm.weight"), H, cfg.rms_eps,
+                                                   x_buf.p, store.f32(p + "ffn_norm.weight"));
         if (mark_other) mark_other();
 #ifndef __HIPCC__
         {
@@ -13445,7 +13504,7 @@ struct NanoRunner {
                         pf.moe_ids->p, pf.ep_local_ids->p, total_slots, ep_exp_start, ep_exp_count);
                 }
                 if (T >= 2 && T <= 4 && total_slots <= 64U) {
-                    moe_dedup_slots_ep_kernel<<<1, 1, 0, stream>>>(
+                    moe_dedup_slots_ep_kernel<<<1, 64, 0, stream>>>(
                         ids_ptr, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
                     moe_b17_up_compact_dedup_kernel<4, 4><<<dim3((MINTER + 3) / 4, total_slots), 128, 0, stream>>>(
                         up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
@@ -13487,7 +13546,7 @@ struct NanoRunner {
             {
 #ifdef __HIPCC__
             if (T >= 2 && T <= 4 && total_slots <= 64U) {
-                moe_dedup_slots_kernel<<<1, 1, 0, stream>>>(
+                moe_dedup_slots_kernel<<<1, 64, 0, stream>>>(
                     pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
                 if (up_exps.dtype == GgmlType::MXFP4_SOA) {
                     moe_mxfp4_soa_up_compact_dedup_kernel<4, 4><<<dim3((INTER + 3) / 4, total_slots), 128, 0, stream>>>(
