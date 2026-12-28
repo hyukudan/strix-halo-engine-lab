@@ -1315,9 +1315,10 @@ __global__ void reduce_routed_slots_kernel(const float *__restrict__ y_slots,
 }
 
 // ---------------------------------------------------------------------------
-// Zero-sync GPU-grouped multi-token MoE dispatch (BM <= 8, kTopK = 10)
+// Zero-sync GPU-grouped multi-token MoE dispatch (BM <= 16, kTopK = 10)
+// Experts with >8 routed slots are split into multiple groups of <= 8.
 // ---------------------------------------------------------------------------
-static constexpr unsigned kMaxVerSlots = 8U * kTopK; // 80
+static constexpr unsigned kMaxVerSlots = 16U * kTopK; // 160 (fits in 256-thread block)
 
 __global__ void gpu_group_experts_kernel(const unsigned *__restrict__ routed_ids,
                                          unsigned bm,
@@ -2793,15 +2794,11 @@ private:
     std::array<std::array<hipGraphExec_t, 92>, 5> g_ms_attn_{};     // BM=2,3,4,6,8
     std::array<std::array<hipGraphExec_t, 36>, 5> g_ms_moe_pre_{};  // BM=2,3,4,6,8
     std::array<std::array<hipGraphExec_t, 36>, 5> g_ms_moe_post_{}; // BM=2,3,4,6,8
-    // TODO(F422 BM>8): Keep max_supported_bm() at 8U until all remaining planar/graph sites
-    // cleanly support BM=16/32 without dropping tokens:
-    //   - gpu_group_experts_kernel (line 1306): caps groups[g].cnt < 8U
-    //   - k_planar_w1_grouped_kernel / k_planar_w2_grouped_kernel (lines 1393/1426):
-    //     switch only handles planar_group_body<1..8>
-    //   - ms_bm_slot() / g_ms_*_ arrays: only sized for BM in {2,3,4,6,8}
-    //   - matmat_iu4_g64_soa_{gdp6,pair,attn4} and lm_head_argmax_iu4_g64_soa_batch: BM<=8
+    // BM<=8 uses fused/HIP-graph fast paths via ms_bm_slot() and g_ms_*_.
+    // BM=16 runs safely via bm_gemv chunking, per-token lm_head fallback, and
+    // gpu_group_experts_kernel splitting experts into groups of <= 8 slots.
 public:
-    static constexpr unsigned max_supported_bm() noexcept { return 8U; }
+    static constexpr unsigned max_supported_bm() noexcept { return 16U; }
 private:
     static int ms_bm_slot(unsigned BM) {
         switch (BM) {
@@ -2919,8 +2916,8 @@ private:
     float *d_slot_mtp_fused_ = nullptr;       // [C, kD]
     float *d_slot_mtp_h_[2]{};                // [2][C, kD]
     std::array<unsigned, 92> saved_dsa_used_{};
-    std::array<std::array<unsigned, 8>, 92> saved_slot_dsa_used_{};
-    std::array<unsigned, 8> saved_slot_mtp_dsa_used_{};
+    std::array<std::array<unsigned, 16>, 92> saved_slot_dsa_used_{};
+    std::array<unsigned, 16> saved_slot_mtp_dsa_used_{};
     bool has_pf_last_h_ = false;
     std::uint16_t *d_ver_emb_bf16_ = nullptr; // [4, kD]
     float *d_ver_lanes_ = nullptr;            // [4, 3*kD]
@@ -6632,11 +6629,12 @@ private:
     }
 
     void init_multislot(unsigned C, unsigned per_slot_bm, bool with_mtp) {
-        if (C != 2U && C != 4U && C != 8U)
-            throw std::invalid_argument("init_multislot: C must be 2, 4, or 8");
+        if (C != 2U && C != 4U && C != 8U && C != 16U)
+            throw std::invalid_argument("init_multislot: C must be 2, 4, 8, or 16");
         const unsigned max_bm = C * per_slot_bm;
-        if (max_bm > 8U)
-            throw std::invalid_argument("init_multislot: C * per_slot_bm must be <= 8");
+        if (max_bm > max_supported_bm())
+            throw std::invalid_argument("init_multislot: C * per_slot_bm must be <= " +
+                                        std::to_string(max_supported_bm()));
         multislot_c_ = C;
         ensure_ver_scratch(max_bm);
         if (!d_slot_hidden_) gpu::check(hipMalloc(&d_slot_hidden_, std::size_t(C) * kD * sizeof(float)));
@@ -6770,7 +6768,7 @@ private:
                     output_head_.ptr, hidden_ptr, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
             argmax_reduce_final_batch_kernel<<<BM, 256, 0, stream_>>>(
                 d_ver_lm_val_, d_ver_lm_idx_, lm_blocks, d_ver_best_ids_, d_ver_best_vals_, head_row_off_);
-            std::array<float, 8> tvals{};
+            std::array<float, 16> tvals{};
             gpu::check(hipMemcpyAsync(out_ids, d_ver_best_ids_, BM * sizeof(unsigned),
                                       hipMemcpyDeviceToHost, stream_));
             if (world_ > 1 && argmax_reduce_fn_)
@@ -6941,7 +6939,7 @@ private:
     }
 
     template <class ExchangeBatchFn>
-    std::array<unsigned, 8> forward_slots_batch(unsigned C, unsigned per_slot_bm,
+    std::array<unsigned, 16> forward_slots_batch(unsigned C, unsigned per_slot_bm,
                                                 std::span<const unsigned> tokens,
                                                 ExchangeBatchFn &&exchange_batch) {
         const unsigned BM = C * per_slot_bm;
@@ -7268,7 +7266,7 @@ private:
         const auto tl0 = prof_en_ ? mclk() : std::chrono::steady_clock::time_point{};
         wide_read_rms_norm_batch_kernel<<<BM, 256, 0, stream_>>>(
             d_ver_lanes_, final_read_, final_norm_->p, d_ver_hidden_, kD, 1e-5f);
-        std::array<unsigned, 8> truth{};
+        std::array<unsigned, 16> truth{};
         launch_lm_head_batch(d_ver_hidden_, BM, truth.data());
         if (prof_en_) {
             t_lm = mdiff(tl0, mclk());

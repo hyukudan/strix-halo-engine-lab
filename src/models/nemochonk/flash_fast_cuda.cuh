@@ -2590,7 +2590,7 @@ class FlashFastCudaRunner {
     DevBuf<unsigned> d_idx_ids_;
     DevBuf<float> d_arg_val_;
     DevBuf<unsigned> d_arg_idx_, d_arg_out_;
-    // Full-step T=1 AR decode CUDA Graph state (opt-in via STRIX_F422_CUDA_GRAPHS=1)
+    // Full-step T=1 AR decode CUDA Graph state (default ON when eligible under non-compacted TS 1-pass; disable via STRIX_F422_CUDA_GRAPHS=0)
     bool cuda_graphs_enabled_ = false;
     bool graph_warmup_done_ = false;
     bool graph_inelig_logged_ = false;
@@ -3911,7 +3911,7 @@ class FlashFastCudaRunner {
         ts_1pass_enabled_ = strix::envcfg::strict_flag("STRIX_F422_TS_1PASS", true);
         ts_t1_overlap_enabled_ = strix::envcfg::strict_flag("STRIX_F422_TS_T1_OVERLAP", true);
 #endif
-        cuda_graphs_enabled_ = strix::envcfg::strict_flag("STRIX_F422_CUDA_GRAPHS", false);
+        cuda_graphs_enabled_ = strix::envcfg::strict_flag("STRIX_F422_CUDA_GRAPHS", true);
         emb_tensor_ = &w_.require("tok_embeddings.weight", {kVocab, kD}, "BF16");
         if (emb_tensor_->payload.source) {
             const auto ms = emb_tensor_->payload.source->map(emb_tensor_->payload.range, emb_map_);
