@@ -131,6 +131,9 @@ jobs:
     steps:
       - name: Install build tools
         run: |
+          # Only Ubuntu indexes are needed for the build tools.
+          find /etc/apt/sources.list.d -maxdepth 1 \( -name '*.list' -o -name '*.sources' \) \
+            -exec grep -qF 'apt.repos.intel.com' {} \; -delete
           # Use HTTPS for Ubuntu package indexes in the build container.
           for source in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$source" ] || continue
