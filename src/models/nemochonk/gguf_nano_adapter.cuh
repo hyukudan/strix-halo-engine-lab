@@ -11547,6 +11547,71 @@ struct NanoRunner {
         }
     }
 
+    void copy_slot_to_slot(unsigned dst, unsigned src) {
+        if (dst == src) return;
+        for (const auto &[l, st] : gdp_state) {
+            auto &ms = *gdp_mem_slots.at(l);
+            auto &hs = *gdp_hist_slots.at(l);
+            gpu::check(STRIX_GN_API(MemcpyAsync)(ms.p + size_t(dst) * st->memory.n,
+                                                 ms.p + size_t(src) * st->memory.n,
+                                                 st->memory.n * sizeof(float),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(hs.p + size_t(dst) * st->history.n,
+                                                 hs.p + size_t(src) * st->history.n,
+                                                 st->history.n * sizeof(float),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+        }
+        for (const auto &[l, ac] : attn_cache) {
+            (void)ac;
+            auto &as = *attn_cache_slots.at(l);
+            gpu::check(STRIX_GN_API(MemcpyAsync)(as.kv.p + size_t(dst) * as.kv_stride,
+                                                 as.kv.p + size_t(src) * as.kv_stride,
+                                                 as.kv_stride * sizeof(Byte),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(as.kv_scales.p + size_t(dst) * as.kv_sc_stride,
+                                                 as.kv_scales.p + size_t(src) * as.kv_sc_stride,
+                                                 as.kv_sc_stride * sizeof(float),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            if (as.m > 0U) {
+                gpu::check(STRIX_GN_API(MemcpyAsync)(as.index.p + size_t(dst) * as.idx_stride,
+                                                     as.index.p + size_t(src) * as.idx_stride,
+                                                     as.idx_stride * sizeof(Byte),
+                                                     STRIX_GN_API(MemcpyDeviceToDevice), stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(as.index_scales.p + size_t(dst) * as.idx_sc_stride,
+                                                     as.index_scales.p + size_t(src) * as.idx_sc_stride,
+                                                     as.idx_sc_stride * sizeof(float),
+                                                     STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            }
+        }
+        if (mtp_drafter && mtp_drafter->attn_cache_slots) {
+            auto &as = *mtp_drafter->attn_cache_slots;
+            gpu::check(STRIX_GN_API(MemcpyAsync)(as.kv.p + size_t(dst) * as.kv_stride,
+                                                 as.kv.p + size_t(src) * as.kv_stride,
+                                                 as.kv_stride * sizeof(Byte),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(as.kv_scales.p + size_t(dst) * as.kv_sc_stride,
+                                                 as.kv_scales.p + size_t(src) * as.kv_sc_stride,
+                                                 as.kv_sc_stride * sizeof(float),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            if (as.m > 0U) {
+                gpu::check(STRIX_GN_API(MemcpyAsync)(as.index.p + size_t(dst) * as.idx_stride,
+                                                     as.index.p + size_t(src) * as.idx_stride,
+                                                     as.idx_stride * sizeof(Byte),
+                                                     STRIX_GN_API(MemcpyDeviceToDevice), stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(as.index_scales.p + size_t(dst) * as.idx_sc_stride,
+                                                     as.index_scales.p + size_t(src) * as.idx_sc_stride,
+                                                     as.idx_sc_stride * sizeof(float),
+                                                     STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            }
+        }
+        if (mtp_prev_h_slots) {
+            gpu::check(STRIX_GN_API(MemcpyAsync)(mtp_prev_h_slots->p + size_t(dst) * cfg.hidden,
+                                                 mtp_prev_h_slots->p + size_t(src) * cfg.hidden,
+                                                 cfg.hidden * sizeof(float),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+        }
+    }
+
     void reset_single_gdp() {
         for (auto &[l, st] : gdp_state) {
             gpu::check(STRIX_GN_API(MemsetAsync)(st->memory.p, 0, st->memory.n * sizeof(float), stream));
@@ -17403,7 +17468,7 @@ inline int run_main(int argc, char **argv) {
         while (true) {
             bool all_done = true;
             for (unsigned c = 0; c < concurrency; ++c) {
-                if (slot_gen[c].size() < max_tokens) all_done = false;
+                if (!slot_done[c] && slot_gen[c].size() < max_tokens) all_done = false;
             }
             if (all_done) break;
             ++mtp_round_idx;
@@ -17440,7 +17505,7 @@ inline int run_main(int argc, char **argv) {
             bool any_reject = false;
             size_t round_emitted = 0;
             for (unsigned c = 0; c < concurrency; ++c) {
-                if (slot_gen[c].size() >= max_tokens) {
+                if (slot_done[c] || slot_gen[c].size() >= max_tokens) {
                     h_accept[c] = 0U;
                     continue;
                 }
@@ -17452,19 +17517,35 @@ inline int run_main(int argc, char **argv) {
                 if (acc) {
                     ++mtp_accepted;
                     slot_gen[c].push_back(h_draft[c]);
-                    slot_tok[c] = h_target[c * 2U + 1U];
-                    slot_gen[c].push_back(slot_tok[c]);
-                    slot_pos[c] += 2U;
-                    round_emitted += 2U;
+                    if (distinct_prompts && h_draft[c] == set.cfg.eos_id) {
+                        slot_done[c] = 1;
+                        ++slots_done_count;
+                        slot_pos[c] += 1U;
+                        round_emitted += 1U;
+                    } else {
+                        slot_tok[c] = h_target[c * 2U + 1U];
+                        slot_gen[c].push_back(slot_tok[c]);
+                        if (distinct_prompts && slot_tok[c] == set.cfg.eos_id) {
+                            slot_done[c] = 1;
+                            ++slots_done_count;
+                        }
+                        slot_pos[c] += 2U;
+                        round_emitted += 2U;
+                    }
                 } else {
                     if (slot_gen[c].size() < max_tokens) {
                         slot_tok[c] = h_target[c * 2U];
                         slot_gen[c].push_back(slot_tok[c]);
                         round_emitted += 1U;
+                        if (distinct_prompts && slot_tok[c] == set.cfg.eos_id) {
+                            slot_done[c] = 1;
+                            ++slots_done_count;
+                        }
                     }
                     slot_pos[c] += 1U;
                 }
             }
+            if (distinct_prompts && slots_done_count == concurrency) break;
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_slot_accept->p, h_accept.data(),
                                                  concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
             if (any_reject) runner.restore_gdp_slot_snaps(concurrency, runner.d_slot_accept->p);
@@ -17496,34 +17577,35 @@ inline int run_main(int argc, char **argv) {
             for (unsigned c = 0; c < concurrency; ++c) runner.copy_single_state_to_slot(c);
         }
         std::vector<std::vector<unsigned>> slot_gen(concurrency);
-        std::vector<char> slot_done(concurrency, 0);
-        unsigned slots_done_count = 0;
+        std::vector<unsigned> slot_orig(concurrency);
+        unsigned active_c = concurrency;
         std::vector<unsigned> slot_tok(concurrency, next_id);
         std::vector<unsigned> slot_pos(concurrency, pos);
         for (unsigned c = 0; c < concurrency; ++c) {
+            slot_orig[c] = c;
             if (distinct_prompts) {
                 slot_tok[c] = distinct_init_tok[c];
                 slot_pos[c] = distinct_init_pos[c];
             }
             slot_gen[c].push_back(slot_tok[c]);
         }
-        for (unsigned step = 1; step < max_tokens; ++step) {
+        for (unsigned step = 1; step < max_tokens && active_c > 0U; ++step) {
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, slot_tok.data(),
-                                                 concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                                                 active_c * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos_slots->p, slot_pos.data(),
-                                                 concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                                                 active_c * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
             const bool do_stats_step = want_expert_stats && step == 1U;
             if (do_stats_step) {
                 runner.capture_expert_stats = true;
                 runner.reset_expert_stats();
-                runner.forward_multislot_device(concurrency, runner.d_pos_slots->p);
-                runner.argmax_batch_device(runner.pf.h_all->p, concurrency);
+                runner.forward_multislot_device(active_c, runner.d_pos_slots->p);
+                runner.argmax_batch_device(runner.pf.h_all->p, active_c);
             } else if (profile_decode && step >= 3 && step < 19) {
                 runner.prof_begin_decode_step();
-                runner.forward_multislot_device(concurrency, runner.d_pos_slots->p);
-                runner.argmax_batch_device(runner.pf.h_all->p, concurrency);
+                runner.forward_multislot_device(active_c, runner.d_pos_slots->p);
+                runner.argmax_batch_device(runner.pf.h_all->p, active_c);
                 runner.prof_end_decode_step();
-            } else if (use_graph && multislot_graph_ok) {
+            } else if (use_graph && multislot_graph_ok && active_c == concurrency) {
                 // On HIP, init_multislot() pre-allocates pf.hip_x16_tmp / pf.hip_x16_act
                 // for batch width max_m so stream capture succeeds for concurrency > 8 as well.
                 runner.multislot_decode_graph.launch(runner.stream, [&]() {
@@ -17531,33 +17613,41 @@ inline int run_main(int argc, char **argv) {
                     runner.argmax_batch_device(runner.pf.h_all->p, concurrency);
                 });
             } else {
-                runner.forward_multislot_device(concurrency, runner.d_pos_slots->p);
-                runner.argmax_batch_device(runner.pf.h_all->p, concurrency);
+                runner.forward_multislot_device(active_c, runner.d_pos_slots->p);
+                runner.argmax_batch_device(runner.pf.h_all->p, active_c);
             }
             gpu::check(STRIX_GN_API(MemcpyAsync)(slot_tok.data(), runner.d_batch_best_id.p,
-                                                 concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                                                 active_c * sizeof(unsigned), STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
             if (do_stats_step) {
                 expert_stats_summary = runner.summarize_expert_stats();
                 expert_stats_step = step;
-                expert_stats_rows = concurrency;
+                expert_stats_rows = active_c;
                 runner.capture_expert_stats = false;
-                stats_step_gen = concurrency;
+                stats_step_gen = active_c;
                 d0 = Clock::now();
             }
             if (bad) throw std::runtime_error("non-finite logits at multislot decode step " + std::to_string(step));
-            for (unsigned c = 0; c < concurrency; ++c) {
-                if (slot_done[c]) continue;
-                slot_gen[c].push_back(slot_tok[c]);
+            for (unsigned c = 0; c < active_c; ++c) {
+                slot_gen[slot_orig[c]].push_back(slot_tok[c]);
                 slot_pos[c] += 1U;
-                if (distinct_prompts && slot_tok[c] == set.cfg.eos_id) {
-                    slot_done[c] = 1;
-                    ++slots_done_count;
-                }
             }
-            if (distinct_prompts && slots_done_count == concurrency) break;
+            if (distinct_prompts) {
+                for (unsigned c = active_c; c-- > 0U;) {
+                    if (slot_tok[c] == set.cfg.eos_id) {
+                        --active_c;
+                        if (c != active_c) {
+                            runner.copy_slot_to_slot(c, active_c);
+                            slot_orig[c] = slot_orig[active_c];
+                            slot_tok[c] = slot_tok[active_c];
+                            slot_pos[c] = slot_pos[active_c];
+                        }
+                    }
+                }
+                if (active_c == 0U) break;
+            }
         }
         generated = slot_gen[0];
         all_slot_gen = slot_gen;
