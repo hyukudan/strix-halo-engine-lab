@@ -10146,6 +10146,24 @@ inline bool &t8_q8_1_turbo_default() {
     return enabled;
 }
 
+inline bool &t16_fp8_turbo_default() {
+    static bool enabled = false;
+    return enabled;
+}
+
+inline bool t16_fp8_enabled() {
+    static const int env_override = []() {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_T16_FP8");
+        return v == nullptr ? -1 : (v[0] == '1' ? 1 : 0);
+    }();
+    if (env_override >= 0) return env_override != 0;
+#ifndef __HIPCC__
+    return t16_fp8_turbo_default();
+#else
+    return false;
+#endif
+}
+
 inline bool t8_q8_1_enabled() {
     static const int env_override = []() {
         const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_T8_Q8_1");
@@ -11455,7 +11473,7 @@ struct NanoRunner {
 #endif
 #ifdef STRIX_NANO_HAS_BLAS
 #ifndef __HIPCC__
-        static const bool t16_fp8 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_T16_FP8") != nullptr);
+        const bool t16_fp8 = t16_fp8_enabled();
 #endif
         if (T > 8
 #ifndef __HIPCC__
@@ -13236,6 +13254,26 @@ struct NanoRunner {
         const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
         constexpr unsigned INTER = 4096;
         bool shexp_done_pre_ep = false;
+        bool shexp_async_on_moe0 = false;
+#if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
+        if (T <= 8U && !shexp_done_pre_ep) {
+            const auto &su_t = store.req(p + "ffn_up_shexp.weight");
+            const auto &sd_t = store.req(p + "ffn_down_shexp.weight");
+            const bool shexp_custom =
+                (su_t.dtype == GgmlType::IU4_G64_SOA || su_t.dtype == GgmlType::Q8_0_SOA) &&
+                (sd_t.dtype == GgmlType::IU4_G64_SOA || sd_t.dtype == GgmlType::Q8_0_SOA);
+            if (shexp_custom) {
+                gpu::check(cudaEventRecord(cublas.moe_fork_ev, stream));
+                gpu::check(cudaStreamWaitEvent(cublas.moe_streams[0], cublas.moe_fork_ev, 0));
+                const cudaStream_t saved_s = stream;
+                stream = cublas.moe_streams[0];
+                launch_matmat(p + "ffn_up_shexp.weight", pf.x->p, pf.shexp_act->p, T, cfg.hidden, local_shexp_inter, cfg.expert_clamp);
+                launch_matmat(p + "ffn_down_shexp.weight", pf.shexp_act->p, pf.shexp_out->p, T, local_shexp_inter, cfg.hidden);
+                stream = saved_s;
+                shexp_async_on_moe0 = true;
+            }
+        }
+#endif
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         auto run_shexp_local = [&]() {
             static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
@@ -13892,7 +13930,12 @@ struct NanoRunner {
         prof_start();
         launch_matmat(p + "ffn_latent_up.weight", pf.moe_mixed->p, pf.moe_up->p, T, cfg.latent, cfg.hidden);
         prof_dec_mark(&dec_prof.moe_lat_up_ms);
-        if (!shexp_done_pre_ep) {
+        if (shexp_async_on_moe0) {
+#if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
+            gpu::check(cudaEventRecord(cublas.moe_join_ev[0], cublas.moe_streams[0]));
+            gpu::check(cudaStreamWaitEvent(stream, cublas.moe_join_ev[0], 0));
+#endif
+        } else if (!shexp_done_pre_ep) {
 #ifdef __HIPCC__
         static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
         static const bool use_dense_a4w4 = dense_iu4a4_enabled();
@@ -14665,7 +14708,17 @@ struct NanoRunner {
                 else if (M == 3) launch(std::true_type{}, std::integral_constant<int, 3>{});
                 else if (M == 4) launch(std::true_type{}, std::integral_constant<int, 4>{});
                 else if (M == 8) launch(std::true_type{}, std::integral_constant<int, 8>{});
-                else if (M >= 16U && (M % 8U) == 0U) {
+                else if (M >= 16U && (M % 16U) == 0U) {
+                    const unsigned s16 = iu4_h2_smem_bytes(16U, cfg.hidden);
+                    if (s16) ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, 16>, s16);
+                    for (unsigned off = 0U; off < M; off += 16U) {
+                        argmax_soa_batch_partial_cuda_kernel<true, 8, 16><<<soa_argmax_blocks, 256, s16, stream>>>(
+                            out_w.dev->p, h_batch + size_t(off) * cfg.hidden,
+                            d_batch_part_val.p + size_t(off) * soa_argmax_blocks,
+                            d_batch_part_id.p + size_t(off) * soa_argmax_blocks,
+                            bad_flag.p, cfg.hidden, cfg.vocab);
+                    }
+                } else if (M >= 16U && (M % 8U) == 0U) {
                     const unsigned s8 = iu4_h2_smem_bytes(8U, cfg.hidden);
                     ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, 8>, s8);
                     for (unsigned off = 0U; off < M; off += 8U) {
@@ -14689,7 +14742,15 @@ struct NanoRunner {
                 else if (M == 3) launch(std::false_type{}, std::integral_constant<int, 3>{});
                 else if (M == 4) launch(std::false_type{}, std::integral_constant<int, 4>{});
                 else if (M == 8) launch(std::false_type{}, std::integral_constant<int, 8>{});
-                else if (M >= 16U && (M % 8U) == 0U) {
+                else if (M >= 16U && (M % 16U) == 0U) {
+                    for (unsigned off = 0U; off < M; off += 16U) {
+                        argmax_soa_batch_partial_cuda_kernel<false, 8, 16><<<soa_argmax_blocks, 256, 0, stream>>>(
+                            out_w.dev->p, h_batch + size_t(off) * cfg.hidden,
+                            d_batch_part_val.p + size_t(off) * soa_argmax_blocks,
+                            d_batch_part_id.p + size_t(off) * soa_argmax_blocks,
+                            bad_flag.p, cfg.hidden, cfg.vocab);
+                    }
+                } else if (M >= 16U && (M % 8U) == 0U) {
                     for (unsigned off = 0U; off < M; off += 8U) {
                         argmax_soa_batch_partial_cuda_kernel<false, 8, 8><<<soa_argmax_blocks, 256, 0, stream>>>(
                             out_w.dev->p, h_batch + size_t(off) * cfg.hidden,
@@ -15549,6 +15610,7 @@ inline int run_main(int argc, char **argv) {
         if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1; // 65.80 Paris / 80.65 fib K=1 on 1x Strix Halo
         if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head (51 MiB), 128/128 exact
 #else
+        t16_fp8_turbo_default() = true;
         if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
         if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1;
         if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head
