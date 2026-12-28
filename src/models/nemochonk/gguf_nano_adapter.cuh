@@ -9117,14 +9117,11 @@ __global__ void argmax_iu4_g64_soa_batch_q8_1_partial_kernel(const std::uint8_t 
             const unsigned grp = jj >> 1U;
             const float d_w = strix::core::act_q8_1::f16_bits_to_f32(__ldg(sc + grp));
 
-            const std::int32_t wq0 = strix::core::act_q8_1::unpack_i4x4_to_i8x4(wv.x);
-            const std::int32_t wq1 = strix::core::act_q8_1::unpack_i4x4_to_i8x4(wv.x >> 16);
-            const std::int32_t wq2 = strix::core::act_q8_1::unpack_i4x4_to_i8x4(wv.y);
-            const std::int32_t wq3 = strix::core::act_q8_1::unpack_i4x4_to_i8x4(wv.y >> 16);
-            const std::int32_t wq4 = strix::core::act_q8_1::unpack_i4x4_to_i8x4(wv.z);
-            const std::int32_t wq5 = strix::core::act_q8_1::unpack_i4x4_to_i8x4(wv.z >> 16);
-            const std::int32_t wq6 = strix::core::act_q8_1::unpack_i4x4_to_i8x4(wv.w);
-            const std::int32_t wq7 = strix::core::act_q8_1::unpack_i4x4_to_i8x4(wv.w >> 16);
+            std::int32_t wq0, wq1, wq2, wq3, wq4, wq5, wq6, wq7;
+            strix::core::act_q8_1::unpack_i4x8_to_i8x4_pair(wv.x, wq0, wq1);
+            strix::core::act_q8_1::unpack_i4x8_to_i8x4_pair(wv.y, wq2, wq3);
+            strix::core::act_q8_1::unpack_i4x8_to_i8x4_pair(wv.z, wq4, wq5);
+            strix::core::act_q8_1::unpack_i4x8_to_i8x4_pair(wv.w, wq6, wq7);
 
             const unsigned x4_off = jj << 1U;
 #pragma unroll
@@ -9132,17 +9129,16 @@ __global__ void argmax_iu4_g64_soa_batch_q8_1_partial_kernel(const std::uint8_t 
                 const uint4 *x4 = reinterpret_cast<const uint4 *>(QX + size_t(m) * k);
                 const uint4 x0 = __ldg(x4 + x4_off);
                 const uint4 x1 = __ldg(x4 + x4_off + 1U);
-                std::int32_t acc = 0;
-                acc = strix::core::act_q8_1::dot4_i8(wq0, static_cast<std::int32_t>(x0.x), acc);
-                acc = strix::core::act_q8_1::dot4_i8(wq1, static_cast<std::int32_t>(x0.y), acc);
-                acc = strix::core::act_q8_1::dot4_i8(wq2, static_cast<std::int32_t>(x0.z), acc);
-                acc = strix::core::act_q8_1::dot4_i8(wq3, static_cast<std::int32_t>(x0.w), acc);
-                acc = strix::core::act_q8_1::dot4_i8(wq4, static_cast<std::int32_t>(x1.x), acc);
-                acc = strix::core::act_q8_1::dot4_i8(wq5, static_cast<std::int32_t>(x1.y), acc);
-                acc = strix::core::act_q8_1::dot4_i8(wq6, static_cast<std::int32_t>(x1.z), acc);
-                acc = strix::core::act_q8_1::dot4_i8(wq7, static_cast<std::int32_t>(x1.w), acc);
+                std::int32_t a0 = strix::core::act_q8_1::dot4_i8(wq0, static_cast<std::int32_t>(x0.x), 0);
+                std::int32_t a1 = strix::core::act_q8_1::dot4_i8(wq1, static_cast<std::int32_t>(x0.y), 0);
+                a0 = strix::core::act_q8_1::dot4_i8(wq2, static_cast<std::int32_t>(x0.z), a0);
+                a1 = strix::core::act_q8_1::dot4_i8(wq3, static_cast<std::int32_t>(x0.w), a1);
+                a0 = strix::core::act_q8_1::dot4_i8(wq4, static_cast<std::int32_t>(x1.x), a0);
+                a1 = strix::core::act_q8_1::dot4_i8(wq5, static_cast<std::int32_t>(x1.y), a1);
+                a0 = strix::core::act_q8_1::dot4_i8(wq6, static_cast<std::int32_t>(x1.z), a0);
+                a1 = strix::core::act_q8_1::dot4_i8(wq7, static_cast<std::int32_t>(x1.w), a1);
                 const float d_x = __ldg(SX + size_t(m) * n_groups + grp);
-                sum[m] = fmaf(d_w * d_x, static_cast<float>(acc), sum[m]);
+                sum[m] = fmaf(d_w * d_x, static_cast<float>(a0 + a1), sum[m]);
             }
         }
 #pragma unroll

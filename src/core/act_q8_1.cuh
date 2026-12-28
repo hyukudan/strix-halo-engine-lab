@@ -99,6 +99,25 @@ __device__ __forceinline__ std::int32_t unpack_i4x4_to_i8x4(std::uint32_t w) {
     return (n0 & 0xFF) | ((n1 & 0xFF) << 8) | ((n2 & 0xFF) << 16) | ((n3 & 0xFF) << 24);
 }
 
+// Fast branchless unpack of 8 signed int4 nibbles in a uint32_t into two
+// contiguous signed int8x4 words (lo=[n3,n2,n1,n0], hi=[n7,n6,n5,n4]).
+// On RDNA3/3.5 this uses carry-free bytewise sign-extension + v_perm_b32.
+__device__ __forceinline__ void unpack_i4x8_to_i8x4_pair(
+    std::uint32_t w, std::int32_t &lo, std::int32_t &hi) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    std::uint32_t ev = w & 0x0F0F0F0Fu;
+    std::uint32_t od = (w >> 4) & 0x0F0F0F0Fu;
+    ev |= (ev & 0x08080808u) * 0x1Eu;
+    od |= (od & 0x08080808u) * 0x1Eu;
+    lo = static_cast<std::int32_t>(__builtin_amdgcn_perm(od, ev, 0x05010400u));
+    hi = static_cast<std::int32_t>(__builtin_amdgcn_perm(od, ev, 0x07030602u));
+#else
+    lo = unpack_i4x4_to_i8x4(w);
+    hi = unpack_i4x4_to_i8x4(w >> 16);
+#endif
+}
+
 __device__ __forceinline__ std::int32_t dot4_i8(std::int32_t a, std::int32_t b, std::int32_t acc) {
 #if defined(__CUDACC__)
     return __dp4a(a, b, acc);
@@ -150,7 +169,7 @@ __global__ void quantize_f32_to_q8_1_g64_kernel(
 
 // Wave32 T=8 matmat reading IU4_G64_SOA weights and Q8_1 (g64) activations using integer dot4.
 // Each weight uint4 is loaded ONCE and reused across all 8 tokens.
-template <int RPB = 4>
+template <int RPB = 8>
 __global__ void matmat_iu4_g64_soa_q8_1_t8_kernel(
     const std::uint8_t *__restrict__ W,
     const std::int8_t *__restrict__ QX,
@@ -174,14 +193,11 @@ __global__ void matmat_iu4_g64_soa_q8_1_t8_kernel(
         const unsigned grp = jj >> 1U;
         const float d_w = f16_bits_to_f32(__ldg(sc + grp));
 
-        const std::int32_t wq0 = unpack_i4x4_to_i8x4(wv.x);
-        const std::int32_t wq1 = unpack_i4x4_to_i8x4(wv.x >> 16);
-        const std::int32_t wq2 = unpack_i4x4_to_i8x4(wv.y);
-        const std::int32_t wq3 = unpack_i4x4_to_i8x4(wv.y >> 16);
-        const std::int32_t wq4 = unpack_i4x4_to_i8x4(wv.z);
-        const std::int32_t wq5 = unpack_i4x4_to_i8x4(wv.z >> 16);
-        const std::int32_t wq6 = unpack_i4x4_to_i8x4(wv.w);
-        const std::int32_t wq7 = unpack_i4x4_to_i8x4(wv.w >> 16);
+        std::int32_t wq0, wq1, wq2, wq3, wq4, wq5, wq6, wq7;
+        unpack_i4x8_to_i8x4_pair(wv.x, wq0, wq1);
+        unpack_i4x8_to_i8x4_pair(wv.y, wq2, wq3);
+        unpack_i4x8_to_i8x4_pair(wv.z, wq4, wq5);
+        unpack_i4x8_to_i8x4_pair(wv.w, wq6, wq7);
 
         const unsigned x4_off = jj << 1U;
 #pragma unroll
@@ -189,17 +205,16 @@ __global__ void matmat_iu4_g64_soa_q8_1_t8_kernel(
             const uint4 *x4 = reinterpret_cast<const uint4 *>(QX + size_t(m) * k);
             const uint4 x0 = __ldg(x4 + x4_off);
             const uint4 x1 = __ldg(x4 + x4_off + 1U);
-            std::int32_t acc = 0;
-            acc = dot4_i8(wq0, static_cast<std::int32_t>(x0.x), acc);
-            acc = dot4_i8(wq1, static_cast<std::int32_t>(x0.y), acc);
-            acc = dot4_i8(wq2, static_cast<std::int32_t>(x0.z), acc);
-            acc = dot4_i8(wq3, static_cast<std::int32_t>(x0.w), acc);
-            acc = dot4_i8(wq4, static_cast<std::int32_t>(x1.x), acc);
-            acc = dot4_i8(wq5, static_cast<std::int32_t>(x1.y), acc);
-            acc = dot4_i8(wq6, static_cast<std::int32_t>(x1.z), acc);
-            acc = dot4_i8(wq7, static_cast<std::int32_t>(x1.w), acc);
+            std::int32_t a0 = dot4_i8(wq0, static_cast<std::int32_t>(x0.x), 0);
+            std::int32_t a1 = dot4_i8(wq1, static_cast<std::int32_t>(x0.y), 0);
+            a0 = dot4_i8(wq2, static_cast<std::int32_t>(x0.z), a0);
+            a1 = dot4_i8(wq3, static_cast<std::int32_t>(x0.w), a1);
+            a0 = dot4_i8(wq4, static_cast<std::int32_t>(x1.x), a0);
+            a1 = dot4_i8(wq5, static_cast<std::int32_t>(x1.y), a1);
+            a0 = dot4_i8(wq6, static_cast<std::int32_t>(x1.z), a0);
+            a1 = dot4_i8(wq7, static_cast<std::int32_t>(x1.w), a1);
             const float d_x = __ldg(SX + size_t(m) * n_groups + grp);
-            sum[m] = fmaf(d_w * d_x, static_cast<float>(acc), sum[m]);
+            sum[m] = fmaf(d_w * d_x, static_cast<float>(a0 + a1), sum[m]);
         }
     }
 
@@ -223,7 +238,7 @@ inline void dispatch_matmat_iu4_g64_soa_q8_1_t8(
         quantize_f32_to_q8_1_g64_kernel<<<(total_groups + 3U) / 4U, 128, 0, stream>>>(
             X, q_buf, s_buf, 8U, k);
     }
-    matmat_iu4_g64_soa_q8_1_t8_kernel<4><<<(rows + 3U) / 4U, 128, 0, stream>>>(
+    matmat_iu4_g64_soa_q8_1_t8_kernel<8><<<(rows + 7U) / 8U, 256, 0, stream>>>(
         W, q_buf, s_buf, Y, k, rows, clamp);
 }
 

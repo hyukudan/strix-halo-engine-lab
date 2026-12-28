@@ -290,17 +290,16 @@ __global__ void moe_mxfp4_soa_up_dedup128_q8_1_kernel(
                 const uint4 *x4 = reinterpret_cast<const uint4 *>(qz_b + size_t(toks[t]) * latent);
                 const uint4 x0 = __ldg(x4 + x4_off);
                 const uint4 x1 = __ldg(x4 + x4_off + 1U);
-                std::int32_t acc = 0;
-                acc = dot4_i8(wq0, static_cast<std::int32_t>(x0.x), acc);
-                acc = dot4_i8(wq1, static_cast<std::int32_t>(x0.y), acc);
-                acc = dot4_i8(wq2, static_cast<std::int32_t>(x0.z), acc);
-                acc = dot4_i8(wq3, static_cast<std::int32_t>(x0.w), acc);
-                acc = dot4_i8(wq4, static_cast<std::int32_t>(x1.x), acc);
-                acc = dot4_i8(wq5, static_cast<std::int32_t>(x1.y), acc);
-                acc = dot4_i8(wq6, static_cast<std::int32_t>(x1.z), acc);
-                acc = dot4_i8(wq7, static_cast<std::int32_t>(x1.w), acc);
+                std::int32_t a0 = dot4_i8(wq0, static_cast<std::int32_t>(x0.x), 0);
+                std::int32_t a1 = dot4_i8(wq1, static_cast<std::int32_t>(x0.y), 0);
+                a0 = dot4_i8(wq2, static_cast<std::int32_t>(x0.z), a0);
+                a1 = dot4_i8(wq3, static_cast<std::int32_t>(x0.w), a1);
+                a0 = dot4_i8(wq4, static_cast<std::int32_t>(x1.x), a0);
+                a1 = dot4_i8(wq5, static_cast<std::int32_t>(x1.y), a1);
+                a0 = dot4_i8(wq6, static_cast<std::int32_t>(x1.z), a0);
+                a1 = dot4_i8(wq7, static_cast<std::int32_t>(x1.w), a1);
                 const float d_x = __ldg(sz_b + size_t(toks[t]) * n_groups_64 + grp64);
-                sums[t] = fmaf(d_w * d_x, static_cast<float>(acc), sums[t]);
+                sums[t] = fmaf(d_w * d_x, static_cast<float>(a0 + a1), sums[t]);
             }
         }
         for (int t = 0; t < ns; ++t) {
@@ -376,17 +375,16 @@ __global__ void moe_mxfp4_soa_down_dedup128_q8_1_kernel(
                 const uint4 *x4 = reinterpret_cast<const uint4 *>(qact_orig + size_t(slots[t]) * inter);
                 const uint4 x0 = __ldg(x4 + x4_off);
                 const uint4 x1 = __ldg(x4 + x4_off + 1U);
-                std::int32_t acc = 0;
-                acc = dot4_i8(wq0, static_cast<std::int32_t>(x0.x), acc);
-                acc = dot4_i8(wq1, static_cast<std::int32_t>(x0.y), acc);
-                acc = dot4_i8(wq2, static_cast<std::int32_t>(x0.z), acc);
-                acc = dot4_i8(wq3, static_cast<std::int32_t>(x0.w), acc);
-                acc = dot4_i8(wq4, static_cast<std::int32_t>(x1.x), acc);
-                acc = dot4_i8(wq5, static_cast<std::int32_t>(x1.y), acc);
-                acc = dot4_i8(wq6, static_cast<std::int32_t>(x1.z), acc);
-                acc = dot4_i8(wq7, static_cast<std::int32_t>(x1.w), acc);
+                std::int32_t a0 = dot4_i8(wq0, static_cast<std::int32_t>(x0.x), 0);
+                std::int32_t a1 = dot4_i8(wq1, static_cast<std::int32_t>(x0.y), 0);
+                a0 = dot4_i8(wq2, static_cast<std::int32_t>(x0.z), a0);
+                a1 = dot4_i8(wq3, static_cast<std::int32_t>(x0.w), a1);
+                a0 = dot4_i8(wq4, static_cast<std::int32_t>(x1.x), a0);
+                a1 = dot4_i8(wq5, static_cast<std::int32_t>(x1.y), a1);
+                a0 = dot4_i8(wq6, static_cast<std::int32_t>(x1.z), a0);
+                a1 = dot4_i8(wq7, static_cast<std::int32_t>(x1.w), a1);
                 const float d_x = __ldg(sact_orig + size_t(slots[t]) * n_groups_64 + grp64);
-                sums[t] = fmaf(d_w * d_x, static_cast<float>(acc), sums[t]);
+                sums[t] = fmaf(d_w * d_x, static_cast<float>(a0 + a1), sums[t]);
             }
         }
         for (int t = 0; t < ns; ++t) {
@@ -443,6 +441,64 @@ __device__ __forceinline__ std::uint32_t load_u32_unaligned(const std::uint8_t *
            (std::uint32_t(p[2]) << 16) | (std::uint32_t(p[3]) << 24);
 }
 
+__device__ __forceinline__ void load_b17_u32x4(
+    const std::uint8_t *blk, bool safe_tail,
+    std::uint32_t &w0, std::uint32_t &w1, std::uint32_t &w2, std::uint32_t &w3) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    if (safe_tail) {
+        const std::uint8_t *p = blk + 1;
+        const unsigned mis = static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(p) & 3U);
+        const auto *ap = reinterpret_cast<const std::uint32_t *>(p - mis);
+        if (mis == 0U) {
+            w0 = __ldg(ap + 0);
+            w1 = __ldg(ap + 1);
+            w2 = __ldg(ap + 2);
+            w3 = __ldg(ap + 3);
+        } else {
+            const std::uint32_t a0 = __ldg(ap + 0);
+            const std::uint32_t a1 = __ldg(ap + 1);
+            const std::uint32_t a2 = __ldg(ap + 2);
+            const std::uint32_t a3 = __ldg(ap + 3);
+            const std::uint32_t a4 = __ldg(ap + 4);
+            w0 = __builtin_amdgcn_alignbyte(a1, a0, mis);
+            w1 = __builtin_amdgcn_alignbyte(a2, a1, mis);
+            w2 = __builtin_amdgcn_alignbyte(a3, a2, mis);
+            w3 = __builtin_amdgcn_alignbyte(a4, a3, mis);
+        }
+        return;
+    }
+#endif
+    w0 = load_u32_unaligned(blk + 1);
+    w1 = load_u32_unaligned(blk + 5);
+    w2 = load_u32_unaligned(blk + 9);
+    w3 = load_u32_unaligned(blk + 13);
+}
+
+__device__ __forceinline__ void unpack_e2m1x8_to_i8x4_pair(
+    std::uint32_t w, std::int32_t &lo, std::int32_t &hi) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    const std::uint32_t ev = w & 0x0F0F0F0Fu;
+    const std::uint32_t od = (w >> 4) & 0x0F0F0F0Fu;
+    const std::uint32_t ev_m = ev & 0x07070707u;
+    const std::uint32_t od_m = od & 0x07070707u;
+    const std::uint32_t ev_p = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, ev_m);
+    const std::uint32_t ev_n = __builtin_amdgcn_perm(0xF4F8FAFCu, 0xFDFEFF00u, ev_m);
+    const std::uint32_t od_p = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, od_m);
+    const std::uint32_t od_n = __builtin_amdgcn_perm(0xF4F8FAFCu, 0xFDFEFF00u, od_m);
+    const std::uint32_t ev_s = ((ev >> 3) & 0x01010101u) * 0xFFu;
+    const std::uint32_t od_s = ((od >> 3) & 0x01010101u) * 0xFFu;
+    const std::uint32_t ev_i = (ev_p & ~ev_s) | (ev_n & ev_s);
+    const std::uint32_t od_i = (od_p & ~od_s) | (od_n & od_s);
+    lo = static_cast<std::int32_t>(__builtin_amdgcn_perm(od_i, ev_i, 0x05010400u));
+    hi = static_cast<std::int32_t>(__builtin_amdgcn_perm(od_i, ev_i, 0x07030602u));
+#else
+    lo = unpack_e2m1x4_to_i8x4_x2(w);
+    hi = unpack_e2m1x4_to_i8x4_x2(w >> 16);
+#endif
+}
+
 template <int RPB = 16, int MAX_T = 8>
 __global__ void moe_b17_up_dedup128_q8_1_kernel(
     const std::uint8_t *__restrict__ up_exps,
@@ -491,18 +547,13 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
             const std::uint8_t *blk = wrow + b * 17U;
             const unsigned grp64 = b >> 1U;
             const float d_w = e8m0_to_f32(__ldg(blk)) * 0.5f;
-            const std::uint32_t w0 = load_u32_unaligned(blk + 1);
-            const std::uint32_t w1 = load_u32_unaligned(blk + 5);
-            const std::uint32_t w2 = load_u32_unaligned(blk + 9);
-            const std::uint32_t w3 = load_u32_unaligned(blk + 13);
-            const std::int32_t wq0 = unpack_e2m1x4_to_i8x4_x2(w0);
-            const std::int32_t wq1 = unpack_e2m1x4_to_i8x4_x2(w0 >> 16);
-            const std::int32_t wq2 = unpack_e2m1x4_to_i8x4_x2(w1);
-            const std::int32_t wq3 = unpack_e2m1x4_to_i8x4_x2(w1 >> 16);
-            const std::int32_t wq4 = unpack_e2m1x4_to_i8x4_x2(w2);
-            const std::int32_t wq5 = unpack_e2m1x4_to_i8x4_x2(w2 >> 16);
-            const std::int32_t wq6 = unpack_e2m1x4_to_i8x4_x2(w3);
-            const std::int32_t wq7 = unpack_e2m1x4_to_i8x4_x2(w3 >> 16);
+            std::uint32_t w0, w1, w2, w3;
+            load_b17_u32x4(blk, (b + 1U) < nblocks, w0, w1, w2, w3);
+            std::int32_t wq0, wq1, wq2, wq3, wq4, wq5, wq6, wq7;
+            unpack_e2m1x8_to_i8x4_pair(w0, wq0, wq1);
+            unpack_e2m1x8_to_i8x4_pair(w1, wq2, wq3);
+            unpack_e2m1x8_to_i8x4_pair(w2, wq4, wq5);
+            unpack_e2m1x8_to_i8x4_pair(w3, wq6, wq7);
             const unsigned x4_off = b << 1U;
 #pragma unroll
             for (int t = 0; t < MAX_T; ++t) {
@@ -510,17 +561,16 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
                 const uint4 *x4 = reinterpret_cast<const uint4 *>(qz_b + size_t(toks[t]) * latent);
                 const uint4 x0 = __ldg(x4 + x4_off);
                 const uint4 x1 = __ldg(x4 + x4_off + 1U);
-                std::int32_t acc = 0;
-                acc = dot4_i8(wq0, static_cast<std::int32_t>(x0.x), acc);
-                acc = dot4_i8(wq1, static_cast<std::int32_t>(x0.y), acc);
-                acc = dot4_i8(wq2, static_cast<std::int32_t>(x0.z), acc);
-                acc = dot4_i8(wq3, static_cast<std::int32_t>(x0.w), acc);
-                acc = dot4_i8(wq4, static_cast<std::int32_t>(x1.x), acc);
-                acc = dot4_i8(wq5, static_cast<std::int32_t>(x1.y), acc);
-                acc = dot4_i8(wq6, static_cast<std::int32_t>(x1.z), acc);
-                acc = dot4_i8(wq7, static_cast<std::int32_t>(x1.w), acc);
+                std::int32_t a0 = dot4_i8(wq0, static_cast<std::int32_t>(x0.x), 0);
+                std::int32_t a1 = dot4_i8(wq1, static_cast<std::int32_t>(x0.y), 0);
+                a0 = dot4_i8(wq2, static_cast<std::int32_t>(x0.z), a0);
+                a1 = dot4_i8(wq3, static_cast<std::int32_t>(x0.w), a1);
+                a0 = dot4_i8(wq4, static_cast<std::int32_t>(x1.x), a0);
+                a1 = dot4_i8(wq5, static_cast<std::int32_t>(x1.y), a1);
+                a0 = dot4_i8(wq6, static_cast<std::int32_t>(x1.z), a0);
+                a1 = dot4_i8(wq7, static_cast<std::int32_t>(x1.w), a1);
                 const float d_x = __ldg(sz_b + size_t(toks[t]) * n_groups_64 + grp64);
-                sums[t] = fmaf(d_w * d_x, static_cast<float>(acc), sums[t]);
+                sums[t] = fmaf(d_w * d_x, static_cast<float>(a0 + a1), sums[t]);
             }
         }
         for (int t = 0; t < ns; ++t) {
@@ -576,18 +626,13 @@ __global__ void moe_b17_down_dedup128_q8_1_kernel(
             const std::uint8_t *blk = wrow + b * 17U;
             const unsigned grp64 = b >> 1U;
             const float d_w = e8m0_to_f32(__ldg(blk)) * 0.5f;
-            const std::uint32_t w0 = load_u32_unaligned(blk + 1);
-            const std::uint32_t w1 = load_u32_unaligned(blk + 5);
-            const std::uint32_t w2 = load_u32_unaligned(blk + 9);
-            const std::uint32_t w3 = load_u32_unaligned(blk + 13);
-            const std::int32_t wq0 = unpack_e2m1x4_to_i8x4_x2(w0);
-            const std::int32_t wq1 = unpack_e2m1x4_to_i8x4_x2(w0 >> 16);
-            const std::int32_t wq2 = unpack_e2m1x4_to_i8x4_x2(w1);
-            const std::int32_t wq3 = unpack_e2m1x4_to_i8x4_x2(w1 >> 16);
-            const std::int32_t wq4 = unpack_e2m1x4_to_i8x4_x2(w2);
-            const std::int32_t wq5 = unpack_e2m1x4_to_i8x4_x2(w2 >> 16);
-            const std::int32_t wq6 = unpack_e2m1x4_to_i8x4_x2(w3);
-            const std::int32_t wq7 = unpack_e2m1x4_to_i8x4_x2(w3 >> 16);
+            std::uint32_t w0, w1, w2, w3;
+            load_b17_u32x4(blk, (b + 1U) < nblocks, w0, w1, w2, w3);
+            std::int32_t wq0, wq1, wq2, wq3, wq4, wq5, wq6, wq7;
+            unpack_e2m1x8_to_i8x4_pair(w0, wq0, wq1);
+            unpack_e2m1x8_to_i8x4_pair(w1, wq2, wq3);
+            unpack_e2m1x8_to_i8x4_pair(w2, wq4, wq5);
+            unpack_e2m1x8_to_i8x4_pair(w3, wq6, wq7);
             const unsigned x4_off = b << 1U;
 #pragma unroll
             for (int t = 0; t < MAX_T; ++t) {
@@ -595,17 +640,16 @@ __global__ void moe_b17_down_dedup128_q8_1_kernel(
                 const uint4 *x4 = reinterpret_cast<const uint4 *>(qact_orig + size_t(slots[t]) * inter);
                 const uint4 x0 = __ldg(x4 + x4_off);
                 const uint4 x1 = __ldg(x4 + x4_off + 1U);
-                std::int32_t acc = 0;
-                acc = dot4_i8(wq0, static_cast<std::int32_t>(x0.x), acc);
-                acc = dot4_i8(wq1, static_cast<std::int32_t>(x0.y), acc);
-                acc = dot4_i8(wq2, static_cast<std::int32_t>(x0.z), acc);
-                acc = dot4_i8(wq3, static_cast<std::int32_t>(x0.w), acc);
-                acc = dot4_i8(wq4, static_cast<std::int32_t>(x1.x), acc);
-                acc = dot4_i8(wq5, static_cast<std::int32_t>(x1.y), acc);
-                acc = dot4_i8(wq6, static_cast<std::int32_t>(x1.z), acc);
-                acc = dot4_i8(wq7, static_cast<std::int32_t>(x1.w), acc);
+                std::int32_t a0 = dot4_i8(wq0, static_cast<std::int32_t>(x0.x), 0);
+                std::int32_t a1 = dot4_i8(wq1, static_cast<std::int32_t>(x0.y), 0);
+                a0 = dot4_i8(wq2, static_cast<std::int32_t>(x0.z), a0);
+                a1 = dot4_i8(wq3, static_cast<std::int32_t>(x0.w), a1);
+                a0 = dot4_i8(wq4, static_cast<std::int32_t>(x1.x), a0);
+                a1 = dot4_i8(wq5, static_cast<std::int32_t>(x1.y), a1);
+                a0 = dot4_i8(wq6, static_cast<std::int32_t>(x1.z), a0);
+                a1 = dot4_i8(wq7, static_cast<std::int32_t>(x1.w), a1);
                 const float d_x = __ldg(sact_orig + size_t(slots[t]) * n_groups_64 + grp64);
-                sums[t] = fmaf(d_w * d_x, static_cast<float>(acc), sums[t]);
+                sums[t] = fmaf(d_w * d_x, static_cast<float>(a0 + a1), sums[t]);
             }
         }
         for (int t = 0; t < ns; ++t) {
