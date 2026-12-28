@@ -15496,6 +15496,43 @@ struct NanoRunner {
         argmax_single_device(h, out_id);
     }
 
+#ifndef __HIPCC__
+    void argmax_soa_batch_device(const Byte *weights, bool is_iu4, const float *h_batch, unsigned M,
+                                 unsigned rows, unsigned blocks, unsigned *out_ids) {
+        if (M == 0U || M > argmax_batch_cap)
+            throw std::invalid_argument("argmax_soa_batch_device: unsupported batch width M=" + std::to_string(M));
+        gpu::check(cudaMemsetAsync(bad_flag.p, 0, sizeof(unsigned), stream));
+        auto dispatch = [&](auto iu4_tag) {
+            constexpr bool IU4 = decltype(iu4_tag)::value;
+            unsigned off = 0U;
+            // Each specialization reads exactly BM rows. Split tails of 5..7 into 4 + 1..3.
+            auto launch = [&](auto bm_tag) {
+                constexpr int BM = decltype(bm_tag)::value;
+                if (M - off < BM) return;
+                const unsigned smem = IU4 ? iu4_h2_smem_bytes(BM, cfg.hidden) : 0U;
+                if constexpr (IU4)
+                    ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, BM>, smem);
+                do {
+                    const size_t part = size_t(off) * blocks;
+                    argmax_soa_batch_partial_cuda_kernel<IU4, 8, BM><<<blocks, 256, smem, stream>>>(
+                        weights, h_batch + size_t(off) * cfg.hidden, d_batch_part_val.p + part,
+                        d_batch_part_id.p + part, bad_flag.p, cfg.hidden, rows);
+                    off += BM;
+                } while (M - off >= BM);
+            };
+            launch(std::integral_constant<int, 8>{});
+            launch(std::integral_constant<int, 4>{});
+            launch(std::integral_constant<int, 3>{});
+            launch(std::integral_constant<int, 2>{});
+            launch(std::integral_constant<int, 1>{});
+        };
+        if (is_iu4) dispatch(std::true_type{});
+        else dispatch(std::false_type{});
+        argmax_batch_final_kernel<<<M, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p, blocks,
+                                                         out_ids, d_batch_best_val.p);
+    }
+#endif
+
     void argmax_batch_device(const float *h_batch, unsigned M) {
         if (M == 0U || M > argmax_batch_cap) {
             throw std::invalid_argument("argmax_batch_device: unsupported batch width M=" + std::to_string(M) +
@@ -15567,64 +15604,8 @@ struct NanoRunner {
         const auto &out_w = store.req("output.weight");
 #ifndef __HIPCC__
         if (out_w.dtype == GgmlType::IU4_G64_SOA || out_w.dtype == GgmlType::Q8_0_SOA) {
-            gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
-            const bool is_iu4 = (out_w.dtype == GgmlType::IU4_G64_SOA);
-            auto launch = [&](auto iu4_tag, auto bm_tag) {
-                const unsigned h2_smem = decltype(iu4_tag)::value ? iu4_h2_smem_bytes(M, cfg.hidden) : 0U;
-                if constexpr (decltype(iu4_tag)::value)
-                    ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, decltype(bm_tag)::value>, h2_smem);
-                argmax_soa_batch_partial_cuda_kernel<decltype(iu4_tag)::value, 8, decltype(bm_tag)::value><<<soa_argmax_blocks, 256, h2_smem, stream>>>(
-                    out_w.dev->p, h_batch, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, cfg.vocab);
-            };
-            if (is_iu4) {
-                if (M == 1) launch(std::true_type{}, std::integral_constant<int, 1>{});
-                else if (M == 2) launch(std::true_type{}, std::integral_constant<int, 2>{});
-                else if (M == 3) launch(std::true_type{}, std::integral_constant<int, 3>{});
-                else if (M == 4) launch(std::true_type{}, std::integral_constant<int, 4>{});
-                else if (M == 8) launch(std::true_type{}, std::integral_constant<int, 8>{});
-                else if (M >= 16U && (M % 8U) == 0U) {
-                    const unsigned s8 = iu4_h2_smem_bytes(8U, cfg.hidden);
-                    ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, 8>, s8);
-                    for (unsigned off = 0U; off < M; off += 8U) {
-                        argmax_soa_batch_partial_cuda_kernel<true, 8, 8><<<soa_argmax_blocks, 256, s8, stream>>>(
-                            out_w.dev->p, h_batch + size_t(off) * cfg.hidden,
-                            d_batch_part_val.p + size_t(off) * soa_argmax_blocks,
-                            d_batch_part_id.p + size_t(off) * soa_argmax_blocks,
-                            bad_flag.p, cfg.hidden, cfg.vocab);
-                    }
-                } else {
-                    for (unsigned m = 0; m < M; ++m)
-                        argmax_soa_batch_partial_cuda_kernel<true, 8, 1><<<soa_argmax_blocks, 256, iu4_h2_smem_bytes(1U, cfg.hidden), stream>>>(
-                            out_w.dev->p, h_batch + size_t(m) * cfg.hidden,
-                            d_batch_part_val.p + size_t(m) * soa_argmax_blocks,
-                            d_batch_part_id.p + size_t(m) * soa_argmax_blocks,
-                            bad_flag.p, cfg.hidden, cfg.vocab);
-                }
-            } else {
-                if (M == 1) launch(std::false_type{}, std::integral_constant<int, 1>{});
-                else if (M == 2) launch(std::false_type{}, std::integral_constant<int, 2>{});
-                else if (M == 3) launch(std::false_type{}, std::integral_constant<int, 3>{});
-                else if (M == 4) launch(std::false_type{}, std::integral_constant<int, 4>{});
-                else if (M == 8) launch(std::false_type{}, std::integral_constant<int, 8>{});
-                else if (M >= 16U && (M % 8U) == 0U) {
-                    for (unsigned off = 0U; off < M; off += 8U) {
-                        argmax_soa_batch_partial_cuda_kernel<false, 8, 8><<<soa_argmax_blocks, 256, 0, stream>>>(
-                            out_w.dev->p, h_batch + size_t(off) * cfg.hidden,
-                            d_batch_part_val.p + size_t(off) * soa_argmax_blocks,
-                            d_batch_part_id.p + size_t(off) * soa_argmax_blocks,
-                            bad_flag.p, cfg.hidden, cfg.vocab);
-                    }
-                } else {
-                    for (unsigned m = 0; m < M; ++m)
-                        argmax_soa_batch_partial_cuda_kernel<false, 8, 1><<<soa_argmax_blocks, 256, 0, stream>>>(
-                            out_w.dev->p, h_batch + size_t(m) * cfg.hidden,
-                            d_batch_part_val.p + size_t(m) * soa_argmax_blocks,
-                            d_batch_part_id.p + size_t(m) * soa_argmax_blocks,
-                            bad_flag.p, cfg.hidden, cfg.vocab);
-                }
-            }
-            argmax_batch_final_kernel<<<M, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p, soa_argmax_blocks,
-                                                             d_batch_best_id.p, d_batch_best_val.p);
+            argmax_soa_batch_device(out_w.dev->p, out_w.dtype == GgmlType::IU4_G64_SOA, h_batch, M,
+                                    cfg.vocab, soa_argmax_blocks, d_batch_best_id.p);
             return;
         }
         if (screened_head && M <= 4U) {
@@ -15862,39 +15843,7 @@ struct NanoRunner {
         const unsigned blocks = use_sl ? draft_shortlist_blocks : soa_argmax_blocks;
         const bool is_iu4 = use_sl || (draft_head_iu4 != nullptr) ||
                             (store.req("output.weight").dtype == GgmlType::IU4_G64_SOA);
-        gpu::check(cudaMemsetAsync(bad_flag.p, 0, sizeof(unsigned), stream));
-        auto launch = [&](auto iu4_tag, auto bm_tag) {
-            const unsigned h2_smem = decltype(iu4_tag)::value ? iu4_h2_smem_bytes(M, cfg.hidden) : 0U;
-            if constexpr (decltype(iu4_tag)::value)
-                ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, decltype(bm_tag)::value>, h2_smem);
-            argmax_soa_batch_partial_cuda_kernel<decltype(iu4_tag)::value, 8, decltype(bm_tag)::value><<<blocks, 256, h2_smem, stream>>>(
-                w_ptr, h_batch, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, rows);
-        };
-        if (is_iu4) {
-            if (M == 2) launch(std::true_type{}, std::integral_constant<int, 2>{});
-            else if (M == 4) launch(std::true_type{}, std::integral_constant<int, 4>{});
-            else if (M == 8) launch(std::true_type{}, std::integral_constant<int, 8>{});
-            else {
-                for (unsigned m = 0; m < M; ++m)
-                    argmax_soa_batch_partial_cuda_kernel<true, 8, 1><<<blocks, 256, iu4_h2_smem_bytes(1U, cfg.hidden), stream>>>(
-                        w_ptr, h_batch + size_t(m) * cfg.hidden,
-                        d_batch_part_val.p + size_t(m) * blocks, d_batch_part_id.p + size_t(m) * blocks,
-                        bad_flag.p, cfg.hidden, rows);
-            }
-        } else {
-            if (M == 2) launch(std::false_type{}, std::integral_constant<int, 2>{});
-            else if (M == 4) launch(std::false_type{}, std::integral_constant<int, 4>{});
-            else if (M == 8) launch(std::false_type{}, std::integral_constant<int, 8>{});
-            else {
-                for (unsigned m = 0; m < M; ++m)
-                    argmax_soa_batch_partial_cuda_kernel<false, 8, 1><<<blocks, 256, 0, stream>>>(
-                        w_ptr, h_batch + size_t(m) * cfg.hidden,
-                        d_batch_part_val.p + size_t(m) * blocks, d_batch_part_id.p + size_t(m) * blocks,
-                        bad_flag.p, cfg.hidden, rows);
-            }
-        }
-        argmax_batch_final_kernel<<<M, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p, blocks,
-                                                         out_ids, d_batch_best_val.p);
+        argmax_soa_batch_device(w_ptr, is_iu4, h_batch, M, rows, blocks, out_ids);
         if (use_sl)
             map_shortlist_ids_batch_kernel<<<1, M, 0, stream>>>(out_ids, draft_shortlist_to_vocab->p, M);
 #endif
