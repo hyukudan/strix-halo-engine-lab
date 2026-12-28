@@ -16228,10 +16228,9 @@ inline int run_main(int argc, char **argv) {
                                     (mtp_verify_extra ? ") + 1 (MTP verify" : "") +
                                     ") exceeds --ctx (" + std::to_string(ctx) + ")");
     }
-    const bool force_indexer = (strix::envcfg::lookup_unrecorded("STRIX_NANO_INDEXER_FORCE") != nullptr);
-    const unsigned max_seq_est = unsigned(max_prompt_len) + max_tokens + unsigned(mtp_verify_extra);
-    runner.skip_indexer = !force_indexer && (serve_stdin ? (ctx <= set.cfg.idx_top_k)
-                                                         : (ctx <= set.cfg.idx_top_k || max_seq_est <= set.cfg.idx_top_k));
+    const bool keep_dead_indexer = (strix::envcfg::lookup_unrecorded("STRIX_NANO_KEEP_DEAD_INDEXER") != nullptr) ||
+                                   (strix::envcfg::lookup_unrecorded("STRIX_NANO_INDEXER_FORCE") != nullptr);
+    runner.skip_indexer = !keep_dead_indexer;
     auto t0 = Clock::now();
     const unsigned load_ep_world = runner.window_ring_mode ? 1U : eff_ep_world;
     for (size_t i = 0; i < set.shards.size(); ++i)
@@ -16439,7 +16438,7 @@ inline int run_main(int argc, char **argv) {
               << " graph=" << (!use_graph ? "off" : (!multislot_graph_ok ? "off(c>8)" : "on"))
               << " concurrency=" << concurrency
               << " mtp=" << (runner.mtp_drafter ? "loaded" : "off")
-              << " indexer=" << (runner.skip_indexer ? "skip(ctx<=2048)" : "append")
+              << " indexer=" << (runner.skip_indexer ? "skip(dead)" : "append")
               << " | VRAM=" << (double(total_b - free_b) / double(1ULL << 30)) << " / "
               << (double(total_b) / double(1ULL << 30)) << " GiB\n";
 
