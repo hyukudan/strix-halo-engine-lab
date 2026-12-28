@@ -13672,14 +13672,14 @@ struct NanoRunner {
 #ifdef STRIX_NANO_HAS_BLAS
         const bool hip_ms_moe_q8_1_t16 =
 #ifdef __HIPCC__
-            (multislot && T == 16U && moe_q8_1_enabled() &&
+            (multislot && T >= 16U && (T & 7U) == 0U && moe_q8_1_enabled() &&
              (cfg.latent & 63U) == 0U && (4096U & 63U) == 0U && (8U * cfg.top_k) <= 128U);
 #else
             false;
 #endif
         const bool cuda_ms_dedup256 =
 #ifndef __HIPCC__
-            (multislot && T > 8U && T <= 16U && (T * cfg.top_k) <= 256U && cfg.experts <= 512U &&
+            (multislot && T > 8U && (T % 16U == 0U || T <= 16U) && cfg.experts <= 512U &&
              store.req(p + "ffn_up_exps.weight").dtype == GgmlType::MXFP4_SOA &&
              store.req(p + "ffn_down_exps.weight").dtype == GgmlType::MXFP4_SOA &&
              cfg.latent == 768U);
@@ -14225,7 +14225,7 @@ struct NanoRunner {
                                        (moe_pair_bf16 ||
                                         store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::IU4_G64_SOA ||
                                         store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::Q8_0_SOA));
-            const bool use_dedup256 = (T > 8U && T <= 16U && total_slots <= 256U && cfg.experts <= 512U &&
+            const bool use_dedup256 = (T > 8U && (T <= 16U || (T % 16U) == 0U) && cfg.experts <= 512U &&
                                        up_exps.dtype == GgmlType::MXFP4_SOA && dn_exps.dtype == GgmlType::MXFP4_SOA &&
                                        cfg.latent == 768U && INTER == 4096U);
             if (rot_lut_loaded && T <= 4U && l < rot_lut_layers.size() && rot_lut_layers[l].ready) {
@@ -14278,19 +14278,24 @@ struct NanoRunner {
                     pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                 prof_dec_mark(&dec_prof.moe_b17_dn_ms);
             } else if (use_dedup256) {
-                moe_build_uniq256_kernel<<<1, 32, 0, stream>>>(
-                    pf.moe_ids->p, total_slots,
-                    pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
-                moe_mxfp4_soa_up_sub4_dedup256_ih2_kernel<64, 8><<<dim3((INTER + 63) / 64, total_slots), 256, 0, stream>>>(
-                    up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
-                    pf.moe_z->p, pf.moe_act->p, cfg.experts, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
-                prof_dec_mark(&dec_prof.moe_b17_up_ms);
                 const unsigned dn_smem = 8U * 128U * 17U * unsigned(sizeof(__half2));
                 ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8>, dn_smem);
-                moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8><<<dim3((cfg.latent + 63) / 64, total_slots), 1024, dn_smem, stream>>>(
-                    dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
-                    pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
-                prof_dec_mark(&dec_prof.moe_b17_dn_ms);
+                for (unsigned off = 0U; off < T; off += 16U) {
+                    const unsigned tc = std::min(16U, T - off);
+                    const unsigned cs = tc * cfg.top_k;
+                    moe_build_uniq256_kernel<<<1, 32, 0, stream>>>(
+                        pf.moe_ids->p + size_t(off) * cfg.top_k, cs,
+                        pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                    moe_mxfp4_soa_up_sub4_dedup256_ih2_kernel<64, 8><<<dim3((INTER + 63) / 64, cs), 256, 0, stream>>>(
+                        up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        pf.moe_z->p + size_t(off) * cfg.latent, pf.moe_act->p + size_t(off) * cfg.top_k * INTER,
+                        cfg.experts, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
+                    moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8><<<dim3((cfg.latent + 63) / 64, cs), 1024, dn_smem, stream>>>(
+                        dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        pf.moe_act->p + size_t(off) * cfg.top_k * INTER, pf.moe_slots->p + size_t(off) * cfg.top_k * cfg.latent,
+                        cfg.experts, INTER, cfg.latent);
+                }
+                prof_dec_mark(&dec_prof.moe_b17_up_ms);
             } else {
                 if (up_exps.dtype == GgmlType::MXFP4_SOA && cfg.latent == 768U) {
                     moe_mxfp4_soa_up_sub4_ih2_kernel<64><<<dim3((INTER + 63) / 64, total_slots), 256, 0, stream>>>(
