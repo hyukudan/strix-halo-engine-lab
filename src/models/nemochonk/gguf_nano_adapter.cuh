@@ -9103,8 +9103,6 @@ __global__ void argmax_iu4_g64_soa_batch_q8_1_partial_kernel(const std::uint8_t 
     __shared__ unsigned s_id[RPB];
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
     float v[BM];
-#pragma unroll
-    for (int m = 0; m < BM; ++m) v[m] = -sf::u2f(0x7f800000U);
     if (r < vocab) {
         const unsigned n_groups = k >> 6;
         const unsigned n32 = k >> 5;
@@ -9146,6 +9144,9 @@ __global__ void argmax_iu4_g64_soa_batch_q8_1_partial_kernel(const std::uint8_t 
             v[m] = warp_sum32(sum[m]);
             if (lane == 0 && !isfinite(v[m])) atomicExch(bad_flag, 1U);
         }
+    } else {
+#pragma unroll
+        for (int m = 0; m < BM; ++m) v[m] = -sf::u2f(0x7f800000U);
     }
     if (lane == 0) {
         s_id[wid] = r;
@@ -11629,6 +11630,25 @@ struct NanoRunner {
         }
         if (type == GgmlType::IU4_G64_SOA) {
             const bool use_t8_q8_1 = t8_q8_1_enabled();
+            if (use_t8_q8_1 && T >= 16U && (T & 15U) == 0U && (k & 63U) == 0U) {
+                const size_t q_bytes = size_t(16U) * k;
+                const size_t s_elems = size_t(16U) * (k >> 6);
+                const size_t need_bytes = q_bytes + s_elems * sizeof(float);
+                if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need_bytes) {
+                    pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>((need_bytes + 1U) / 2U);
+                }
+                auto *q_buf = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
+                auto *s_buf = reinterpret_cast<float *>(q_buf + q_bytes);
+                for (unsigned off = 0U; off < T; off += 16U) {
+                    strix::core::act_q8_1::dispatch_matmat_iu4_g64_soa_q8_1_t16(
+                        static_cast<const std::uint8_t *>(w),
+                        X + size_t(off) * k,
+                        Y + size_t(off) * rows,
+                        q_buf, s_buf, k, rows, clamp, stream,
+                        reuse_x_q8 && T == 16U);
+                }
+                return;
+            }
             if (use_t8_q8_1 && T >= 8U && (T & 7U) == 0U && (k & 63U) == 0U) {
                 const size_t q_bytes = size_t(8U) * k;
                 const size_t s_elems = size_t(8U) * (k >> 6);
@@ -14537,7 +14557,23 @@ struct NanoRunner {
             const float *ho = h_batch + size_t(off) * cfg.hidden;
             float *pvo = d_batch_part_val.p + size_t(off) * gb;
             unsigned *pio = d_batch_part_id.p + size_t(off) * gb;
-            if (rem >= 8U) {
+            if (rem >= 16U && t8_q8_1_enabled() && (cfg.hidden & 63U) == 0U) {
+                const unsigned n_groups = cfg.hidden >> 6;
+                const size_t q_bytes = size_t(16U) * cfg.hidden;
+                const size_t s_elems = size_t(16U) * n_groups;
+                const size_t need_bytes = q_bytes + s_elems * sizeof(float);
+                if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need_bytes) {
+                    pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>((need_bytes + 1U) / 2U);
+                }
+                auto *q_buf = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
+                auto *s_buf = reinterpret_cast<float *>(q_buf + q_bytes);
+                const unsigned total_groups = 16U * n_groups;
+                strix::core::act_q8_1::quantize_f32_to_q8_1_g64_kernel<<<(total_groups + 3U) / 4U, 128, 0, stream>>>(
+                    ho, q_buf, s_buf, 16U, cfg.hidden);
+                argmax_iu4_g64_soa_batch_q8_1_partial_kernel<8, 16><<<gb, 256, 0, stream>>>(
+                    w_iu4, q_buf, s_buf, pvo, pio, bad_flag.p, cfg.hidden, vn);
+                off += 16U;
+            } else if (rem >= 8U) {
                 const bool use_t8_q8_1 = t8_q8_1_enabled();
                 if (use_t8_q8_1 && (cfg.hidden & 63U) == 0U) {
                     const unsigned n_groups = cfg.hidden >> 6;
