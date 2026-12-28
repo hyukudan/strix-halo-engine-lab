@@ -6490,6 +6490,9 @@ __global__ void route_fast_batch_kernel(float *__restrict__ logits_b, const floa
 // In-router fused warp-ballot active-expert deduplication for BM=2..4 (total_slots <= 64).
 // 1 CTA with T warps runs top-k in parallel, then warp 0 runs __ballot_sync dedup in registers
 // (zero extra kernel launch, 100% CUDA-Graph safe).
+// Note: Keeping 1 CTA intentionally avoids unsafe cross-CTA spin barriers or adding a second
+// dedup launch; multi-CTA top-k (2-4 blocks) would require either a PDL-chained dedup kernel
+// or an atomic last-CTA barrier validated on GPU for CUDA-Graph safety and bit-exactness.
 __global__ void route_dedup_fast_batch_kernel(float *__restrict__ logits_b, const float *__restrict__ bias,
                                               unsigned n, unsigned k, unsigned T,
                                               unsigned *__restrict__ ids_b, float *__restrict__ weights_b,
@@ -12806,11 +12809,7 @@ struct NanoRunner {
                 pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, pf.moe_ids->p,
                 pf.moe_weights->p);
             prof_dec_mark(&dec_prof.moe_topk_ms);
-        } else if (((T >= 2 && T <= 4)
-#ifndef __HIPCC__
-                    || T == 8
-#endif
-                    ) && (moe_pair_bf16 ||
+        } else if (((T >= 2 && T <= 4) || T == 8) && (moe_pair_bf16 ||
 #ifndef __HIPCC__
                    (moe_pair_same &&
                     (store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::IU4_G64_SOA ||
@@ -12822,10 +12821,12 @@ struct NanoRunner {
             if (tg.dtype == GgmlType::IU4_G64_SOA || tg.dtype == GgmlType::Q8_0_SOA) {
                 const bool is_iu4 = (tg.dtype == GgmlType::IU4_G64_SOA);
                 auto launch = [&](auto iu4_tag, auto bm_tag) {
+                    constexpr int kRpb = (decltype(bm_tag)::value == 2) ? 8 : 4;
+                    const unsigned rows_tot = cfg.experts + cfg.latent;
                     const unsigned h2_smem = decltype(iu4_tag)::value ? iu4_h2_smem_bytes(T, cfg.hidden) : 0U;
                     if constexpr (decltype(iu4_tag)::value)
-                        ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, 4, decltype(bm_tag)::value>, h2_smem);
-                    matmat_soa_pair_cuda_kernel<decltype(iu4_tag)::value, 4, decltype(bm_tag)::value><<<(cfg.experts + cfg.latent + 3) / 4, 128, h2_smem, stream>>>(
+                        ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, kRpb, decltype(bm_tag)::value>, h2_smem);
+                    matmat_soa_pair_cuda_kernel<decltype(iu4_tag)::value, kRpb, decltype(bm_tag)::value><<<(rows_tot + kRpb - 1U) / kRpb, 32U * kRpb, h2_smem, stream>>>(
                         tg.dev->p, pf.moe_logits->p, cfg.experts,
                         store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
                         pf.shortcut->p, cfg.hidden);
@@ -12858,14 +12859,23 @@ struct NanoRunner {
                 };
                 if (T == 2) launch(std::integral_constant<int, 2>{});
                 else if (T == 3) launch(std::integral_constant<int, 3>{});
-                else launch(std::integral_constant<int, 4>{});
+                else if (T == 4) launch(std::integral_constant<int, 4>{});
+                else launch(std::integral_constant<int, 8>{});
             } else
 #endif
-            matmat_bf16_pair_small_kernel<8, 4><<<(cfg.experts + cfg.latent + 7) / 8, 256, 0, stream>>>(
-                reinterpret_cast<const std::uint16_t *>(tg.dev->p),
-                pf.moe_logits->p, cfg.experts,
-                reinterpret_cast<const std::uint16_t *>(store.req(p + "ffn_latent_down.weight").dev->p),
-                pf.moe_z->p, cfg.latent, pf.shortcut->p, T, cfg.hidden);
+            if (T > 4U) {
+                matmat_bf16_pair_small_kernel<8, 8><<<(cfg.experts + cfg.latent + 7) / 8, 256, 0, stream>>>(
+                    reinterpret_cast<const std::uint16_t *>(tg.dev->p),
+                    pf.moe_logits->p, cfg.experts,
+                    reinterpret_cast<const std::uint16_t *>(store.req(p + "ffn_latent_down.weight").dev->p),
+                    pf.moe_z->p, cfg.latent, pf.shortcut->p, T, cfg.hidden);
+            } else {
+                matmat_bf16_pair_small_kernel<8, 4><<<(cfg.experts + cfg.latent + 7) / 8, 256, 0, stream>>>(
+                    reinterpret_cast<const std::uint16_t *>(tg.dev->p),
+                    pf.moe_logits->p, cfg.experts,
+                    reinterpret_cast<const std::uint16_t *>(store.req(p + "ffn_latent_down.weight").dev->p),
+                    pf.moe_z->p, cfg.latent, pf.shortcut->p, T, cfg.hidden);
+            }
             prof_dec_mark(&dec_prof.moe_gate_ms);
 #ifndef __HIPCC__
             if (cfg.experts <= 512U && T * cfg.top_k <= 64U) {
@@ -13443,20 +13453,20 @@ struct NanoRunner {
                 strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
                     pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
                 if (up_exps.dtype == GgmlType::MXFP4_SOA) {
-                    strix::hip::core::nano_slot::moe_mxfp4_soa_up_compact_dedup128_kernel<4, 8><<<dim3((INTER + 3) / 4, dedup_grid_y), 128, 0, stream>>>(
+                    strix::hip::core::nano_slot::moe_mxfp4_soa_up_compact_dedup128_kernel<16, 8><<<dim3((INTER + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
                         up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_z->p, pf.moe_act->p, cfg.experts, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
                 } else {
-                    strix::hip::core::nano_slot::moe_b17_up_compact_dedup128_kernel<4, 8><<<dim3((INTER + 3) / 4, dedup_grid_y), 128, 0, stream>>>(
+                    strix::hip::core::nano_slot::moe_b17_up_compact_dedup128_kernel<16, 8><<<dim3((INTER + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
                         up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
                 }
                 if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
-                    strix::hip::core::nano_slot::moe_mxfp4_soa_down_compact_dedup128_kernel<4, 8><<<dim3((cfg.latent + 3) / 4, dedup_grid_y), 128, 0, stream>>>(
+                    strix::hip::core::nano_slot::moe_mxfp4_soa_down_compact_dedup128_kernel<16, 8><<<dim3((cfg.latent + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
                         dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                 } else {
-                    strix::hip::core::nano_slot::moe_b17_down_compact_dedup128_kernel<4, 8><<<dim3((cfg.latent + 3) / 4, dedup_grid_y), 128, 0, stream>>>(
+                    strix::hip::core::nano_slot::moe_b17_down_compact_dedup128_kernel<16, 8><<<dim3((cfg.latent + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
                         dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
                 }
@@ -13560,7 +13570,7 @@ struct NanoRunner {
         const auto &su_t = store.req(p + "ffn_up_shexp.weight");
         const auto &sd_t = store.req(p + "ffn_down_shexp.weight");
         const unsigned SINTER = local_shexp_inter;
-        if (!force_dense_bf16 && !use_dense_a4w4 && T >= 16U && (cfg.hidden % 128U) == 0U &&
+        if (!force_dense_bf16 && !use_dense_a4w4 && T >= 8U && (cfg.hidden % 128U) == 0U &&
             (SINTER % 128U) == 0U &&
             su_t.dtype == GgmlType::IU4_G64_SOA && sd_t.dtype == GgmlType::IU4_G64_SOA) {
             const size_t x_need = size_t(T) * cfg.hidden;
