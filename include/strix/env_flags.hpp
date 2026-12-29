@@ -215,7 +215,15 @@ inline bool attn_split_merge_share() {
 }
 
 inline bool nano_ep2_graph_t8() {
-    return flag("STRIX_NANO_EP2_GRAPH_T8", false);
+    return flag("STRIX_NANO_EP2_GRAPH_T8", true);
+}
+
+inline bool nano_copy_ngram() {
+    return flag("STRIX_NANO_COPY_NGRAM", true);
+}
+
+inline bool nano_gdp_fuse_verify() {
+    return flag("STRIX_NANO_GDP_FUSE_VERIFY", true);
 }
 
 inline bool nano_ep2_route_filter() {

@@ -40,7 +40,7 @@ inline bool split_kv(std::string_view profile, const char* raw, bool wmma_decode
     return split;
 }
 
-// Discovery and implicit K=1 are single-request defaults on all three tiers.
+// K=1 verifies two rows per slot. Exact admits at most eight rows.
 struct MtpDefaults {
     bool discover;
     unsigned depth_if_loaded;
@@ -48,9 +48,9 @@ struct MtpDefaults {
 
 constexpr MtpDefaults mtp_defaults(std::string_view profile, unsigned slots, bool disabled,
                                    bool depth_set, unsigned depth) {
-    const bool eligible = !disabled && slots == 1 && (!depth_set || depth != 0) &&
+    const bool eligible = !disabled && slots > 0 && (profile != "exact" || slots <= 4) && (!depth_set || depth != 0) &&
                           (profile == "exact" || profile == "fast" || profile == "turbo");
-    return {eligible, eligible && !depth_set ? 1U : depth};
+    return {eligible, disabled ? 0U : (eligible && !depth_set ? 1U : depth)};
 }
 
 inline void validate_drafts(std::string_view profile, unsigned slots, unsigned depth) {
