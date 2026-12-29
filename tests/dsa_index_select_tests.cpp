@@ -40,6 +40,10 @@ static void compare(const std::vector<float> &scores, unsigned n) {
     ref.resize(2048);
     std::sort(ref.begin(), ref.end());
     check(dsa::select_cpu(scores.data(), n, ids.data()) == 2048 && ids == ref);
+    if (dsa::cached_select_rows(n - 1, 1, unsigned(scores.size()))) {
+        std::fill(ids.begin(), ids.end(), ~0U);
+        check(dsa::rows::select_cpu(scores.data(), n, ids.data()) == dsa::top && ids == ref);
+    }
 }
 
 struct Store {
@@ -63,6 +67,16 @@ int main() {
     static_assert(dsa::score_rows(8192, 131072) == 512);
     static_assert(dsa::score_elements(8192, 131072) * sizeof(float) == 256U * 1024 * 1024);
     static_assert(dsa::score_elements(13, 100000) == 1300000);
+    constexpr unsigned floats = dsa::score_budget / sizeof(float);
+    static_assert(dsa::score_elements(~0U, floats) == floats);
+    static_assert(dsa::score_elements(~0U, ~0U) == 0);
+    static_assert(dsa::score_elements(0, 4096) == 0);
+    static_assert(dsa::cached_select_rows(2047, 1, 4096) == 0);
+    static_assert(dsa::cached_select_rows(2048, 14336, 16384) == 14336);
+    static_assert(dsa::cached_select_rows(16383, 2, 16385) == 1);
+    static_assert(dsa::cached_select_rows(16384, 1, 16385) == 0);
+    static_assert(dsa::cached_select_rows(2048, ~0U, 4096) == 0);
+    static_assert(dsa::cached_select_rows(2048, 1, 1024) == 0);
     static_assert(dsa::score_rows(1, 0) == 0 && dsa::score_rows(1, 67108865) == 0);
     scoring<4>();
     scoring<8>();

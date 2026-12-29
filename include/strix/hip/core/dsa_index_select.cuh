@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include "strix/hip/arch.hpp"
+#include "strix/hip/core/dsa_select_rows.cuh"
 #if defined(__HIPCC__)
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/core/index_score_fragment.cuh"
@@ -15,6 +16,14 @@
 namespace strix::hip::core::dsa {
 namespace sf = strix::weight::scalar_float;
 inline constexpr unsigned dim = 128, top = 2048;
+static_assert(top == rows::k);
+
+// Only the sparse prefix fitting the single-pass selector's register cache.
+constexpr unsigned cached_select_rows(unsigned base, unsigned count, unsigned ld) {
+    if (base < top || base >= rows::limit || base > ld || count > ld - base) return 0;
+    const unsigned room = rows::limit - base;
+    return count < room ? count : room;
+}
 
 inline constexpr unsigned score_budget = 256U * 1024 * 1024;
 constexpr unsigned score_rows(unsigned rows, unsigned ld) {
@@ -264,9 +273,18 @@ inline hipError_t launch(arch::Target target, const float *q, const float *weigh
         score_kernel<H><<<grid, 128, 0, stream>>>(q + size_t(offset) * H * dim, weights + size_t(offset) * H,
             keys, scales, scores, base + offset, batch, ld);
         if (const auto status = hipGetLastError(); status != hipSuccess) return status;
-        select_kernel<<<batch, 256, 0, stream>>>(scores, ld, base + offset,
-            ids + size_t(offset) * top, counts + offset);
-        if (const auto status = hipGetLastError(); status != hipSuccess) return status;
+        const unsigned cached = cached_select_rows(base + offset, batch, ld);
+        if (cached) {
+            rows::select_kernel<<<cached, rows::threads, 0, stream>>>(scores, ld, base + offset,
+                ids + size_t(offset) * top, counts + offset);
+            if (const auto status = hipGetLastError(); status != hipSuccess) return status;
+        }
+        if (cached < batch) {
+            const unsigned first = offset + cached;
+            select_kernel<<<batch - cached, 256, 0, stream>>>(scores + size_t(cached) * ld,
+                ld, base + first, ids + size_t(first) * top, counts + first);
+            if (const auto status = hipGetLastError(); status != hipSuccess) return status;
+        }
         offset += batch;
     }
     return hipSuccess;

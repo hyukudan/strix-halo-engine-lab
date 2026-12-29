@@ -12089,6 +12089,11 @@ struct NanoRunner {
 
     void ensure_prefill_scratch(unsigned max_t) {
         if (pf.cap >= max_t) return;
+#ifdef __HIPCC__
+        const size_t score_count = dsa_topk ? dsa::score_elements(max_t, capacity) : 0;
+        if (dsa_topk && !score_count)
+            throw std::invalid_argument("Nano DSA requires a nonempty score row within 256 MiB");
+#endif
         shortcut_runner.reset();
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         ++ep_buffer_epoch;
@@ -12210,7 +12215,7 @@ struct NanoRunner {
             pf.dsa_xq = std::make_unique<gpu::Buffer<float>>(T * H);
             pf.dsa_q = std::make_unique<gpu::Buffer<float>>(T * 512U);
             pf.dsa_weights = std::make_unique<gpu::Buffer<float>>(T * 4U);
-            pf.dsa_scores = std::make_unique<gpu::Buffer<float>>(T * capacity);
+            pf.dsa_scores = std::make_unique<gpu::Buffer<float>>(score_count);
             pf.dsa_ids = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.idx_top_k);
             pf.dsa_counts = std::make_unique<gpu::Buffer<unsigned>>(T);
         }
