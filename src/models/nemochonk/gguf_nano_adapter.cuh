@@ -14097,7 +14097,7 @@ struct NanoRunner {
         const bool direct_pf = hip_use_wy && gdp_direct_pf_enabled() && !gdp_fp16_enabled() &&
                                (GH == 12U || GH == 24U) && cfg.gdp_k == 128U && cfg.gdp_v == 64U &&
                                cfg.gdp_r == 3U && cfg.gdp_t == 4U;
-        // K storage becomes available for G1 tile edges after packing on this stream.
+        // G1 retains the legacy edge capacity check. Single-pass panels never write K.
         namespace g1 = strix::hip::core::gdp6;
         static const bool request_g1 = strix::envcfg::nano_gdp6_epilogue();
         const g1::View epilogue{pf.gdp_taps->p, st.history.p, pf.gdp_hist_tmp->p,
@@ -14107,20 +14107,20 @@ struct NanoRunner {
                          cfg.gdp_r, cfg.gdp_t, is_gfx1151_wave32());
 #endif
         if (!hip_did_fused_gdp6 && !cuda_prepared_gdp) {
-            auto launch_pack = [&](auto width) {
-                constexpr unsigned lanes = decltype(width)::value;
-                pack_gdp_qkv_batch_kernel<lanes><<<dim3(GH, T), lanes == 4 ? 192 : 256, 0, stream>>>(
+#ifdef __HIPCC__
+            if (use_g1) {
+                nano_hip_pf::pack_gdp_taps_only_kernel<<<GH, 256, 0, stream>>>(
+                    store.f32(p + "ssm_conv1d.weight"), pf.gdp_taps->p, GH);
+                const unsigned count = T * GH * 3;
+                g1::pack_beta<<<(count + 255) / 256, 256, 0, stream>>>(
+                    pf.gdp_beta->p, pf.gdp_beta_hr->p, GH, count);
+            } else
+#endif
+            {
+                pack_gdp_qkv_batch_kernel<1><<<dim3(GH, T), 256, 0, stream>>>(
                     pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"), pf.gdp_beta->p,
                     pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_beta_hr->p, GH);
-            };
-#ifdef __HIPCC__
-            // G1 admission already checks K (edge scratch) and the packed destination.
-            if (use_g1 && ((reinterpret_cast<std::uintptr_t>(pf.gdp_q->p) |
-                            reinterpret_cast<std::uintptr_t>(pf.gdp_v->p)) & 15U) == 0)
-                launch_pack(std::integral_constant<unsigned, 4>{});
-            else
-#endif
-                launch_pack(std::integral_constant<unsigned, 1>{});
+            }
             pf_prof.gdp_pack_ms += prof_mark();
         }
 #ifdef __HIPCC__
@@ -14190,7 +14190,12 @@ struct NanoRunner {
             if (use_g1) {
                 constexpr unsigned tile = g1::packed_tile_rows;
                 const dim3 grid(7U * GH, 1U + (T - 1U) / tile);
-                g1::packed_panel<tile><<<grid, 32, 0, stream>>>(epilogue, pf.gdp_qkv->p, T);
+                if (hip_did_fused_gdp6) {
+                    g1::packed_panel<tile><<<grid, 32, 0, stream>>>(epilogue, pf.gdp_qkv->p, T);
+                } else {
+                    const g1::Projections inputs{pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p};
+                    g1::packed_panel<tile><<<grid, 32, 0, stream>>>(epilogue, inputs, T);
+                }
                 gpu::check(hipMemcpyAsync(st.history.p, epilogue.next, 4 * epilogue.stride * sizeof(float),
                                           hipMemcpyDeviceToDevice, stream));
             } else

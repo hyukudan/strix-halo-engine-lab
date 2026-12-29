@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #ifdef __HIPCC__
 #include "core/act_q8_1.cuh"
 #include <hip/hip_runtime.h>
@@ -37,6 +38,30 @@ inline bool eligible(View v, const float *input, std::size_t edge_floats, unsign
            v.stride && v.stride % 704 == 0 && aligned(input) && aligned(v.taps) && aligned(v.previous) &&
            aligned(v.next) && aligned(v.edges) && aligned(v.out) &&
            edge_floats / 4 / v.stride >= (rows - 1) / packed_tile_rows;
+}
+
+// The panel reads contiguous channels within a row. Its input pitch can
+// differ from the packed output pitch, including for the three halo rows.
+struct PanelSource {
+    const float *data;
+    std::size_t pitch;
+};
+
+struct Projections {
+    const float *q, *k, *v;
+
+    STRIX_GDP6_HD PanelSource source(unsigned h, unsigned p, unsigned heads) const {
+        if (p == 0)
+            return {q + h * 128, heads * 128};
+        if (p < 4)
+            return {k + ((p - 1) * heads + h) * 128, heads * 384};
+        return {v + ((p - 4) * heads + h) * 64, heads * 192};
+    }
+};
+
+STRIX_GDP6_HD unsigned beta_source(unsigned i, unsigned heads) {
+    const unsigned head = i / 3;
+    return (head / heads * 3 + i % 3) * heads + head % heads;
 }
 
 struct alignas(16) Four {
@@ -92,11 +117,11 @@ template <unsigned TileRows> struct Tile {
     }
     // Packed input is immutable. The first push drops x, so only three
     // preceding rows are needed, even for a one-row final tile.
-    STRIX_GDP6_HD Four packed_history(const float *input, std::size_t c) const {
+    STRIX_GDP6_HD Four packed_history(PanelSource input, std::size_t c, unsigned d) const {
         if (!first)
             return load(v.previous + 4 * c);
-        const float *prev = input + (first - 3) * v.stride + c;
-        return {0.f, prev[0], prev[v.stride], prev[2 * v.stride]};
+        const float *prev = input.data + (first - 3) * input.pitch + d;
+        return {0.f, prev[0], prev[input.pitch], prev[2 * input.pitch]};
     }
     template <bool Fix, bool Packed = false> STRIX_GDP6_HD void finish(std::size_t c, Four s) const {
         if constexpr (!Fix && !Packed) {
@@ -120,7 +145,7 @@ STRIX_GDP6_HD float push(Four &s, float raw, Four taps, bool ready) {
 // Run Fix=false in the producer, then launch fix_prefix<TileRows, false>
 // with the same tiles. Fix reads the raw prefix in out, ignoring raw.
 template <bool Fix, bool QK, bool Packed = false, unsigned TileRows, class Raw>
-__device__ __forceinline__ void panel(Tile<TileRows> tile, std::size_t base, Raw raw, const float *input = nullptr) {
+__device__ __forceinline__ void panel(Tile<TileRows> tile, std::size_t base, Raw raw, PanelSource input = {}) {
     static_assert(!(Fix && Packed));
     constexpr unsigned n = QK ? 4 : 2;
     const unsigned lane = threadIdx.x & 31U;
@@ -130,7 +155,7 @@ __device__ __forceinline__ void panel(Tile<TileRows> tile, std::size_t base, Raw
         const auto c = base + lane + 32 * j;
         t[j] = load(tile.v.taps + 4 * c);
         if constexpr (Packed)
-            s[j] = tile.packed_history(input, c);
+            s[j] = tile.packed_history(input, c, lane + 32 * j);
         else if constexpr (Fix)
             s[j] = tile.incoming(c);
     }
@@ -165,18 +190,31 @@ __device__ __forceinline__ void panel(Tile<TileRows> tile, std::size_t base, Raw
         tile.template finish<Fix, Packed>(base + lane + 32 * j, s[j]);
 }
 
-// Adapter for producers that already materialize head-packed QKV.
-template <unsigned TileRows> __global__ void packed_panel(View v, const float *input, std::size_t rows) {
+// Flatten [token, head, reflection] so adjacent threads write adjacent beta values.
+static __global__ void pack_beta(const float *input, float *out, unsigned heads, unsigned count) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count)
+        out[i] = input[beta_source(i, heads)];
+}
+
+// Fused producers already emit head-packed QKV. Separate projections can
+// feed the same wave directly without materializing a packed intermediate.
+template <unsigned TileRows, class Input> __global__ void packed_panel(View v, Input input, std::size_t rows) {
     const std::size_t first = std::size_t(blockIdx.y) * TileRows;
     const bool last = rows - first <= TileRows;
     const Tile<TileRows> tile{v, first, last ? unsigned(rows - first) : TileRows, last};
     const unsigned p = blockIdx.x % 7;
     const std::size_t base = std::size_t(blockIdx.x / 7) * 704 + (p < 4 ? p * 128 : 512 + (p - 4) * 64);
-    const auto raw = [=] __device__(unsigned r, unsigned d) { return input[(first + r) * v.stride + base + d]; };
-    if (p < 4)
-        panel<false, true, true>(tile, base, raw, input);
+    PanelSource src;
+    if constexpr (std::is_same_v<Input, Projections>)
+        src = input.source(blockIdx.x / 7, p, unsigned(v.stride / 704));
     else
-        panel<false, false, true>(tile, base, raw, input);
+        src = {input + base, v.stride};
+    const auto raw = [=] __device__(unsigned r, unsigned d) { return src.data[(first + r) * src.pitch + d]; };
+    if (p < 4)
+        panel<false, true, true>(tile, base, raw, src);
+    else
+        panel<false, false, true>(tile, base, raw, src);
 }
 
 // Launch after the producer on the same stream. Grid (7 * heads,
@@ -214,7 +252,7 @@ template <unsigned TileRows, bool Packed = false> inline void reference(View v, 
             Tile<TileRows> tile{v, start, last ? unsigned(rows - start) : TileRows, last};
             const unsigned count = Fix && tile.count > 3 ? 3 : tile.count;
             for (std::size_t c = 0; c < v.stride; ++c) {
-                Four s = Packed ? tile.packed_history(input, c) : Fix ? tile.incoming(c) : Four{};
+                Four s = Packed ? tile.packed_history({input + c, v.stride}, c, 0) : Fix ? tile.incoming(c) : Four{};
                 const Four taps = load(v.taps + 4 * c);
                 for (unsigned r = 0; r < count; ++r) {
                     float &x = tile.row(r)[c];
