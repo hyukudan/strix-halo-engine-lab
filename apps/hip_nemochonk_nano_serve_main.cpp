@@ -342,6 +342,7 @@ ServeOptions parse_args(int argc, char** argv) {
 
     // Apply verified tier defaults matching strix-nemochonk-run (explicit flags always win).
     if (opts.profile == "exact") {
+        gn::validate_exact_gdp();
         if (!opts.dense_fmt_set) opts.dense_fmt = gn::DenseFmt::BF16;
         if (!opts.head_fmt_set) opts.head_fmt = gn::HeadFmt::BF16;
         if (!opts.screen_bits_set) opts.screen_bits = 8U;
@@ -433,6 +434,11 @@ int run(int argc, char** argv) {
 
     gn::NanoRunner runner(set.cfg, opts.ctx, opts.use_graph, /*max_batch=*/std::max(16U, opts.slots));
     runner.prefill_chunk = std::max(1U, opts.prefill_chunk);
+#ifdef __HIPCC__
+    hipDeviceProp_t prop{};
+    gpu::check(STRIX_NANO_SERVE_API(GetDeviceProperties)(&prop, opts.device));
+    runner.init_q8_fast(opts.profile, opts.dense_fmt, prop);
+#endif
 
     const bool split_kv_default = (opts.profile == "fast" || opts.profile == "turbo");
     runner.split_kv_enabled = parse_strict_flag("STRIX_NANO_SPLIT_KV", split_kv_default);

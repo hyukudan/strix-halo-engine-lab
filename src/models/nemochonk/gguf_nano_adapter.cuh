@@ -7473,6 +7473,11 @@ inline bool gdp_fp16_enabled() {
     return enabled;
 }
 
+inline void validate_exact_gdp() {
+    if (gdp_fp16_enabled())
+        throw std::invalid_argument("STRIX_NANO_GDP_FP16=1 is incompatible with --profile exact");
+}
+
 inline size_t gdp_mem_elem_bytes() { return gdp_fp16_enabled() ? 2U : sizeof(float); }
 
 #ifdef __HIPCC__
@@ -11351,6 +11356,11 @@ struct NanoRunner {
     bool q8_fast_profile = false;
     bool q8_fast_capable = false;
     strix::core::Q8_1ReuseGuard q8_fast_reuse;
+
+    void init_q8_fast(const std::string& profile, DenseFmt dense_fmt, const hipDeviceProp_t& prop) {
+        q8_fast_profile = profile == "fast" && dense_fmt == DenseFmt::Q8_0;
+        q8_fast_capable = prop.warpSize == 32;
+    }
 
     std::pair<std::int8_t *, float *> q8_scratch(unsigned bm, unsigned k) {
         const size_t bytes = size_t(bm) * k;
@@ -17006,8 +17016,7 @@ inline int run_main(int argc, char **argv) {
 
     // Apply verified tier defaults (explicit flags always win).
     if (profile == "exact") {
-        if (gdp_fp16_enabled())
-            throw std::invalid_argument("STRIX_NANO_GDP_FP16=1 is incompatible with --profile exact");
+        validate_exact_gdp();
         if (!dense_fmt_set) dense_fmt = DenseFmt::BF16;
         if (!head_fmt_set) head_fmt = HeadFmt::BF16;
 #ifdef __HIPCC__
@@ -17186,8 +17195,7 @@ inline int run_main(int argc, char **argv) {
     }
 #endif
 #ifdef __HIPCC__
-    runner.q8_fast_profile = profile == "fast" && dense_fmt == DenseFmt::Q8_0;
-    runner.q8_fast_capable = prop.warpSize == 32;
+    runner.init_q8_fast(profile, dense_fmt, prop);
 #endif
     {
         const bool split_kv_default = (profile == "fast" || profile == "turbo");
