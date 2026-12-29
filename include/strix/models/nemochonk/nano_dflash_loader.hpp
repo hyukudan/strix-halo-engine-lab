@@ -16,6 +16,8 @@ using nano_draft_v2::Format;
 using nano_draft_v2::Tensor;
 
 struct Header {
+    // v13 uses an anchor pass. Before admitting v14 (live_align=True), require a
+    // distinct bundle identity and verify the first proposal on CPU, CUDA and HIP.
     static constexpr std::string_view arch_id = "DFlashBlockDrafter";
     static constexpr unsigned heads = 8;
     Format format;

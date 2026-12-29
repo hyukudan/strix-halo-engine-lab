@@ -10732,7 +10732,6 @@ struct FactorizedGru {
 
 namespace df = strix::models::nemochonk::nano_dflash;
 struct EagleDraft {
-    std::unique_ptr<df::cuda_block::Draft> flash;
     std::unique_ptr<FactorizedGru> factorized;
     gpu::Buffer<int> d_prev_token{1};
     gpu::Buffer<float> seed{gru::taps}, rows{5 * gru::taps};
@@ -10740,6 +10739,7 @@ struct EagleDraft {
 #ifdef __HIPCC__
     std::unique_ptr<strix::models::nemochonk::nano_dflash::ResidentK4<gpu::Buffer>> device_block;
 #else
+    std::unique_ptr<df::cuda_block::Draft> flash;
     std::unique_ptr<strix::models::nemochonk::NanoHostDraft> host;
     std::vector<float> taps;
 #endif
@@ -19076,8 +19076,13 @@ inline int run_main(int argc, char **argv) {
                     runner.mtp_round_body(K, mtp_h_first);
                 }
             }
+            unsigned draft_count = K;
+#ifndef __HIPCC__
+            // Only CUDA stages the anchor in slot K. HIP already copied it to h_target[0].
+            draft_count += unsigned(use_dflash);
+#endif
             gpu::check(STRIX_GN_API(MemcpyAsync)(h_draft, runner.d_draft_ids.p,
-                                                 (K + unsigned(use_dflash)) * sizeof(unsigned),
+                                                 draft_count * sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(h_target + unsigned(use_dflash), runner.d_batch_best_id.p,
                                                  (K + 1 - unsigned(use_dflash)) * sizeof(unsigned),
@@ -19085,7 +19090,9 @@ inline int run_main(int argc, char **argv) {
             gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+#ifndef __HIPCC__
             if (use_dflash) h_target[0] = h_draft[K];
+#endif
             if (bad) throw std::runtime_error("non-finite logits during MTP verify");
 
 #ifndef __HIPCC__
