@@ -9,6 +9,11 @@ using namespace strix::nemochonk::nano_launch;
 
 static_assert([] {
     constexpr std::size_t bytes = 16U * (128U + 2U * sizeof(float));
+    for (unsigned t = 0; t <= 32U; ++t) {
+        if (dense_t16_q8_1(t, 128, 16, true, bytes) != (t >= 9U && t <= 16U) ||
+            dense_t16_q8_1(t, 128, 16, false, bytes) ||
+            dense_t16_q8_1(t, 128, 16, true, bytes - 1)) return false;
+    }
     return dense_t16_q8_1(16, 128, 16, true, bytes) &&
            !dense_t16_q8_1(16, 128, 16, true, bytes - 1) &&
            !dense_t16_q8_1(16, 128, 16, false, bytes) &&
