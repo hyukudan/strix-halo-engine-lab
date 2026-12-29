@@ -6,6 +6,7 @@
 #include "../src/models/nemochonk/gguf_nano_adapter.cuh"
 #include "../src/models/nemochonk/nano_cohort_backend.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/models/nemochonk/nano_launch_defaults.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/cohort_session.hpp"
@@ -60,14 +61,6 @@ std::atomic<bool> g_stop_requested{false};
 
 extern "C" void handle_stop_signal(int) {
     g_stop_requested.store(true, std::memory_order_release);
-}
-
-bool parse_strict_flag(const char* name, bool default_value) {
-    const char* raw = strix::envcfg::lookup_unrecorded(name);
-    if (raw == nullptr || raw[0] == '\0') return default_value;
-    if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 || std::strcmp(raw, "on") == 0) return true;
-    if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "false") == 0 || std::strcmp(raw, "off") == 0) return false;
-    throw std::invalid_argument(std::string(name) + "=" + raw + ": expected 0|1|false|true|off|on");
 }
 
 std::string read_api_key(const std::string& path) {
@@ -261,7 +254,7 @@ struct ServeOptions {
     std::string api_key_file;
     unsigned ctx = 8192;
     unsigned slots = 1;
-    unsigned prefill_chunk = 2048;
+    unsigned prefill_chunk = nano_launch::base_chunk;
     unsigned default_max_tokens = 256;
     unsigned max_queue = 64;
     unsigned screen_bits = 0;
@@ -356,9 +349,7 @@ ServeOptions parse_args(int argc, char** argv) {
     } else {
         throw std::invalid_argument("invalid --profile (expected exact|fast|turbo): " + opts.profile);
     }
-    if (opts.profile == "exact" && opts.slots > 8U) {
-        throw std::invalid_argument("--slots > 8 is disallowed under --profile exact (matching CLI T > 8 guard)");
-    }
+    nano_launch::validate_drafts(opts.profile, opts.slots, /*target-only*/ 0U);
 
     if (!opts.model_dir.empty()) {
         auto found = gn::discover_gguf_shards(opts.model_dir);
@@ -378,25 +369,20 @@ ServeOptions parse_args(int argc, char** argv) {
 }
 
 void apply_default_prefill_chunk(gn::NanoRunner& runner, unsigned ctx, bool prefill_chunk_set) {
-    if (prefill_chunk_set || runner.ep_world != 1U) return;
-    // DP2/adaptive deployments should pin --prefill-chunk explicitly so replica identities don't depend on free VRAM.
-    // Match CLI admission in gguf_nano_adapter.cuh (ep_world == 1) with a 5 GiB threshold to cover
-    // the screened head (~0.55 GiB) allocated after this check and first-prefill buffers (~0.3 GiB).
-    constexpr std::size_t kChunk4096MinFreeBytes = 5ULL << 30;
+#ifdef __HIPCC__
+    constexpr auto backend = nano_launch::Backend::hip;
+#else
+    constexpr auto backend = nano_launch::Backend::cuda;
+#endif
     std::size_t free_b = 0, total_b = 0;
-    gpu::check(STRIX_NANO_SERVE_API(MemGetInfo)(&free_b, &total_b));
-    const unsigned ctx_cap = std::max(1U, ctx);
-    if (free_b >= kChunk4096MinFreeBytes) {
-        runner.prefill_chunk = std::min(4096U, ctx_cap);
-    } else {
-        runner.prefill_chunk = std::min(2048U, ctx_cap);
-        if (ctx_cap > 2048U) {
-            std::cerr << "strix serve: nemochonk nano prefill_chunk falling back to " << runner.prefill_chunk
-                      << " (free_vram=" << (free_b >> 20) << " MiB < "
-                      << (kChunk4096MinFreeBytes >> 20) << " MiB headroom required for 4096)"
-                      << std::endl;
-        }
-    }
+    if (!prefill_chunk_set && runner.ep_world == 1U)
+        gpu::check(STRIX_NANO_SERVE_API(MemGetInfo)(&free_b, &total_b));
+    runner.prefill_chunk = nano_launch::prefill_chunk(
+        backend, runner.ep_world, ctx, free_b, prefill_chunk_set, runner.prefill_chunk);
+    if (!prefill_chunk_set && runner.ep_world == 1U && ctx > runner.prefill_chunk &&
+        runner.prefill_chunk == nano_launch::base_chunk)
+        std::cerr << "strix serve: nemochonk nano prefill_chunk falling back to " << runner.prefill_chunk
+                  << " (free_vram=" << (free_b >> 20) << " MiB)" << std::endl;
 }
 
 std::string compute_weights_identity(const std::vector<std::string>& shards) {
@@ -440,14 +426,9 @@ int run(int argc, char** argv) {
     runner.init_q8_fast(opts.profile, opts.dense_fmt, prop);
 #endif
 
-    const bool split_kv_default = (opts.profile == "fast" || opts.profile == "turbo");
-    runner.split_kv_enabled = parse_strict_flag("STRIX_NANO_SPLIT_KV", split_kv_default);
-    if (opts.profile == "exact" && runner.split_kv_enabled) {
-        throw std::invalid_argument("STRIX_NANO_SPLIT_KV=1 is disallowed under --profile exact");
-    }
-    if (opts.profile == "exact" && gn::wmma_decode_enabled()) {
-        throw std::invalid_argument("STRIX_NANO_WMMA_DECODE=1 is disallowed under --profile exact");
-    }
+    runner.split_kv_enabled = nano_launch::split_kv(
+        opts.profile, strix::envcfg::lookup_unrecorded("STRIX_NANO_SPLIT_KV"),
+        opts.profile == "exact" && gn::wmma_decode_enabled());
     if (gn::dense_iu4a4_enabled()) {
         throw std::invalid_argument(
             "STRIX_NANO_DENSE_IU4A4 is not supported by hip_nemochonk_nano_serve "
