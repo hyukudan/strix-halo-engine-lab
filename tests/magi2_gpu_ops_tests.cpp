@@ -50,6 +50,12 @@ struct Trace final : gpu::Backend {
     struct Session final : gpu::DitSession {
         Trace& t;
         gpu::Partition p;
+        std::array<bool, moe_layers> loaded{};
+        strix::exec::LayerSweep stream{moe_layers, [this](Bytes l, Bytes bank, std::stop_token) {
+            assert(bank == l % 2);
+            loaded[l] = true;
+        }};
+        strix::exec::LayerSweep* sweep() override { return &stream; }
         Bytes prepared = uma::heads;
         sharding::Phase pending{};
         alignas(16) std::array<std::uint8_t, 8192> codes{};
@@ -70,6 +76,7 @@ struct Trace final : gpu::Backend {
             return rows;
         }
         void residency(Bytes layer, Bytes head, const uma::Counts& rows) override {
+            assert(loaded.at(layer));
             assert(layer + dit::first_moe == t.blocks && rows.back() == 3);
             prepared = head;
             ++t.heads;

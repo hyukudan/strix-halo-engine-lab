@@ -55,9 +55,9 @@ class Readiness(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix" and CLI, "requires POSIX and strix-magi2-cli")
     def test_plan_matrix(self):
         script = Path(validate.__file__).parent / "bench/magi2_strix_plan_matrix.sh"
-        for options, estimates in [([], [63988, 127976, 134378, 134378]),
-                                   (["--reserve-gib", "10"], [65202, 130404, 136806, 136806]),
-                                   (["--reserve-gib", "15"], [62168, 124336, 130738, 130738])]:
+        for options, estimates in [([], [60469, 120938, 126888, 127340]),
+                                   (["--reserve-gib", "10"], [58648, 117296, 123246, 123698]),
+                                   (["--reserve-gib", "15"], [55614, 111228, 117178, 117630])]:
             output = subprocess.check_output(["sh", script, *options], text=True)
             rows = [line.split() for line in output.splitlines()[2:]]
             self.assertEqual([(r[0], r[1], int(r[2]), int(r[3]), r[-1]) for r in rows],
@@ -69,12 +69,12 @@ class Readiness(unittest.TestCase):
         for name, ranks, payload in (("1x", 1, 0), ("ep2-rep", 2, 4831838208),
                                      ("ep2-hybrid", 2, 16106127360), ("pp2", 2, 402653184)):
             split = name in ("ep2-hybrid", "pp2")
-            slots = 67189 if split else 63988
-            fixed = 5663872584 if split else 11327745168
+            slots = 63444 if name == "ep2-hybrid" else 63670 if split else 60469
+            fixed = 6063872584 if name == "ep2-hybrid" else 5663872584 if split else 11327745168
             plan = dict(dry_run=True, mode="t2v", topology=name, tokens=8192,
                         paths=self.data, usb4_payload_bytes_per_step=payload,
-                        residency=dict(ranks=ranks, reserve_gib_per_rank=12,
-                                       usable_bytes_per_rank=124554051584,
+                        residency=dict(ranks=ranks, reserve_gib_per_rank=7,
+                                       usable_bytes_per_rank=118326349004,
                                        fixed_bytes_per_rank=fixed, slots_per_rank=slots,
                                        resident_slots=ranks * slots, total_slots=147456,
                                        overflow_bytes=(147456 - ranks * slots) * 1769472),

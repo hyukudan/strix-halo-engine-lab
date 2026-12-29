@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory() as directory:
                                  "weight_map": {"w": "part.safetensors"}}))
     result = graph(str(index))
     assert result["indexed_tensors"] == 1
-    assert result["plan"]["requests_per_step"] == 288
+    assert result["plan"]["requests_per_step"] == 147456
     lib = nodes.bind(nodes.DLL)
     assert not lib.magi2_create(str(index.with_suffix(".missing")))
     stream = lib.magi2_create(None)

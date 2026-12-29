@@ -17,13 +17,13 @@ using std::string_view;
 constexpr auto usage = R"(MAGI-2 CPU planner (no inference)
   --print-plan | --dry-run (or both)
   [--mode t2i|i2i|t2v|i2v|r2v] [--topology 1x|pp2|ep2-rep|ep2-hybrid]
-  [--reserve-gib N] [--tokens N] [--config FILE]
+  [--reserve-gib N] [--gtt-bytes N] [--replicated-bytes N] [--tokens N] [--config FILE]
   [--magi2-dir DIR] [--text-encoder PATH] [--turbo-vaed PATH]
   [--ear-vae PATH] [--wan22-vae PATH]
   [--steps N] [--seed N] [--width N] [--height N]
   i2i requires --input-image PATH --strength S (0 < S <= 1).
   Steps and dimensions must be positive. Seed is an unsigned 64-bit integer.
-Defaults: t2v, 1x, 12 GiB reserved per 128 GiB rank, 8192 padded rows.
+Defaults: t2v, 1x, 7 GiB reserved per 117.2 GiB rank, 8192 padded rows.
 Paths: CLI overrides flat JSON, then STRIX_MAGI2_* environment values.
 t2i omits wan22_vae, t2v makes it optional. Model and image files are not opened.
 )";
@@ -31,7 +31,9 @@ t2i omits wan22_vae, t2v makes it optional. Model and image files are not opened
 struct Options {
     ModelPaths paths;
     string_view mode = "t2v", topology = "1x";
-    Bytes reserve = 12;
+    Bytes reserve = 7;
+    Bytes gtt = uma::default_gtt;
+    Bytes replicated = uma::replicated_estimate;
     std::uint32_t tokens = 8192;
     std::filesystem::path input_image;
     std::optional<double> strength;
@@ -80,6 +82,8 @@ Options parse(int argc, char** argv) {
         else if (flag == "--height") o.height = positive(flag, value);
         else if (flag == "--seed") o.seed = number<std::uint64_t>(flag, value);
         else if (flag == "--topology") o.topology = value;
+        else if (flag == "--replicated-bytes") o.replicated = number<Bytes>(flag, value);
+        else if (flag == "--gtt-bytes") o.gtt = number<Bytes>(flag, value);
         else if (flag == "--reserve-gib") o.reserve = number<Bytes>(flag, value);
         else if (flag == "--tokens") o.tokens = number<std::uint32_t>(flag, value);
         else if (flag == "--config") o.paths.config_json = value;
@@ -112,7 +116,7 @@ struct Placement {
 Placement placement(const Options& o) {
     using enum uma::Layout;
     if (o.topology == "1x") return {single, 0};
-    if (o.topology == "pp2") return {split, sharding::pp2_bytes(o.tokens)};
+    if (o.topology == "pp2") return {pipeline, sharding::pp2_bytes(o.tokens)};
     if (o.topology == "ep2-rep") return {replicated, sharding::replicated_ep2_bytes(o.tokens)};
     if (o.topology == "ep2-hybrid") return {split, sharding::hybrid_ep2_bytes(o.tokens)};
     throw std::invalid_argument("Invalid --topology");
@@ -145,7 +149,9 @@ void print_plan(const Options& o) {
     }
     const auto [layout, payload] = placement(o);
     const auto p = resolve_model_paths(mode, o.paths);
-    const auto budget = uma::plan(layout, o.reserve);
+    if (o.reserve > o.gtt / uma::gib) throw std::invalid_argument("reserve exceeds GTT");
+    const auto budget = uma::plan_bytes(layout, o.reserve * uma::gib, o.gtt, o.replicated);
+    const Bytes local_payload = expert_instances / budget.ranks * slot_bytes;
     const Bytes dit = budget.fixed_per_rank + budget.slots_per_rank * slot_bytes;
 
     // Only DiT weights have known sizes. Check the full order without
@@ -189,6 +195,9 @@ void print_plan(const Options& o) {
         << ",\n    \"ear_vae\": " << json_path(p.ear_vae)
         << ",\n    \"wan22_vae\": " << json_path(p.wan22_vae)
         << "\n  },\n  \"residency\": {\n    \"ranks\": " << budget.ranks
+        << ", \"gtt_bytes_per_rank\": " << o.gtt
+        << ", \"expert_bytes_per_rank\": " << local_payload
+        << ", \"storage_bytes_per_rank\": " << local_payload + budget.fixed_per_rank
         << ", \"reserve_gib_per_rank\": " << o.reserve
         << ",\n    \"usable_bytes_per_rank\": " << budget.usable_per_rank
         << ", \"fixed_bytes_per_rank\": " << budget.fixed_per_rank

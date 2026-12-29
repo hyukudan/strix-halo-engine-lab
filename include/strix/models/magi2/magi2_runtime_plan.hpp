@@ -71,7 +71,7 @@ using DenseShapes = std::array<ProjectionShape, dense_projections>;
 class RuntimePlan {
 public:
     // The loader supplies logical [out, in] dimensions. Byte counts alone
-    // cannot distinguish transposes. One step routes one token per layer.
+    // cannot distinguish transposes. Budget one distinct read per expert in a saturated sweep.
     RuntimePlan(RuntimeBudget budget, Bytes top_k, ProjectionShape gate,
                 ProjectionShape down, const DenseShapes& dense)
         : device_(device_slots(budget.free_vram, budget.workspace)),
@@ -111,7 +111,7 @@ public:
     Bytes coverage() const {
         return (std::min)(expert_instances, device_ + host_.cache_slots);
     }
-    Bytes requests() const { return moe_layers * top_k_; }
+    Bytes requests() const { return expert_instances; }
     Bytes ssd_bytes(Bytes misses) const {
         if (misses > requests()) throw std::out_of_range("MAGI-2 step misses");
         return misses * slot_bytes;

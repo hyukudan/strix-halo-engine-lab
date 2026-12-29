@@ -13,7 +13,7 @@ inline constexpr Bytes gib = 1ULL << 30;
 inline constexpr Bytes heads = 16;
 inline constexpr Bytes width = experts_per_layer / heads;
 
-enum class Layout { single, split, replicated };
+enum class Layout { single, split, replicated, pipeline };
 
 struct Plan {
     Bytes ranks, usable_per_rank, fixed_per_rank, slots_per_rank;
@@ -38,15 +38,26 @@ struct Plan {
 };
 
 // Reserve includes staging. There is no additional host cache on UMA.
-constexpr Plan plan(Layout layout, Bytes reserve_gib, Bytes memory_gib = 128) {
+// Dry-run estimates. Supply measured available GTT and the manifest's
+// replicated subset (mHC, norms, embeddings) for actual admission.
+inline constexpr Bytes default_gtt = 1172 * gib / 10;
+inline constexpr Bytes replicated_estimate = 800000000;
+constexpr Plan plan_bytes(Layout layout, Bytes reserve, Bytes memory,
+                          Bytes replicated = replicated_estimate) {
     const Bytes ranks = layout == Layout::single ? 1 : 2;
-    const Bytes fixed = layout == Layout::split ? fixed_bytes / 2 : fixed_bytes;
-    static_assert(fixed_bytes % 2 == 0);
-    if (memory_gib > UINT64_MAX / gib || reserve_gib > memory_gib ||
-        (memory_gib - reserve_gib) * gib < fixed)
+    if (replicated > fixed_bytes) throw std::invalid_argument("invalid replicated bytes");
+    const Bytes fixed = layout == Layout::split ? fixed_bytes - (fixed_bytes - replicated) / 2 :
+                        layout == Layout::pipeline ? fixed_bytes / 2 : fixed_bytes;
+    if (reserve > memory || memory - reserve < fixed)
         throw std::invalid_argument("UMA cannot admit fixed weights and reserve");
-    const Bytes usable = (memory_gib - reserve_gib) * gib;
+    const Bytes usable = memory - reserve;
     return {ranks, usable, fixed, (std::min)(expert_instances / ranks, (usable - fixed) / slot_bytes)};
+}
+
+constexpr Plan plan(Layout layout, Bytes reserve_gib = 7, double memory_gib = 117.2) {
+    if (!(memory_gib >= 0 && memory_gib < double(UINT64_MAX / gib)) || reserve_gib > UINT64_MAX / gib)
+        throw std::invalid_argument("invalid UMA capacity");
+    return plan_bytes(layout, reserve_gib * gib, static_cast<Bytes>(memory_gib * gib));
 }
 
 using Set = std::bitset<width>;
