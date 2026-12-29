@@ -66,9 +66,16 @@ __device__ void fma_tile(Mxfp4Routes v, Plane w, unsigned first, unsigned end, u
         for (unsigned t = 0; t < N; ++t) {
             if (first + t >= end) continue;
             const float* x = Single ? (Gate ? v.input : v.act) : Gate ? v.input + v.rows[first+t] * k : v.act + act_row(v, first+t) * k;
+            const float* pair = x + i;
+            const bool full = i + 1U < k;
+            const float2 activation = full && reinterpret_cast<uintptr_t>(pair) % alignof(float2) == 0U
+                ? *reinterpret_cast<const float2*>(pair)
+                : make_float2(pair[0], full ? pair[1] : 0.f);
 #pragma unroll
-            for (unsigned p = 0; p < (Gate && !Single ? 2 : 1); ++p)
-                sum[p][t] = fmaf(weight[p].y, x[i+1], fmaf(weight[p].x, x[i], sum[p][t]));
+            for (unsigned p = 0; p < (Gate && !Single ? 2 : 1); ++p) {
+                const float lo = fmaf(weight[p].x, activation.x, sum[p][t]);
+                sum[p][t] = full ? fmaf(weight[p].y, activation.y, lo) : lo;
+            }
         }
     }
 #pragma unroll

@@ -516,7 +516,8 @@ int cost(cudaStream_t stream) {
         const auto start = Clock::now();
         for (unsigned replay = 0; replay < 8U; ++replay) {
             check(cudaMemsetAsync(words.data(), 0, barrier::word_count(kBarriers) * sizeof(unsigned), stream), "clear");
-            barrier_kernel<<<kBlocks, kThreads, 0, stream>>>(bound, crossings);
+            check(barrier::launch_cooperative(words.data(), barrier_kernel, dim3(kBlocks), dim3(kThreads),
+                                              stream, bound, crossings), "cooperative barrier launch");
         }
         check(cudaGetLastError(), "barrier launch");
         check(cudaStreamSynchronize(stream), "synchronize");
@@ -524,6 +525,7 @@ int cost(cudaStream_t stream) {
     };
     (void)run(kBarriers);
     const double with = run(kBarriers), without = run(0U);
+    barrier::release(words.data());
     const double barrier_us = (with - without) / kBarriers;
     std::printf("strix-visit-cost/v1 nodes=%u replays=%u launch_us=%.3f barriers=%u blocks=%u barrier_us=%.3f "
                 "persistent=%s\n", kNodes, kReplays, launch_us, kBarriers, kBlocks, barrier_us,
