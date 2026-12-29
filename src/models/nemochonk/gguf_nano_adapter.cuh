@@ -9059,6 +9059,10 @@ __global__ void attn_prefill_dense_batch_dev_kernel(const Byte *__restrict__ kv,
     if (tid < d) out[tid] = o_acc / l_sum;
 }
 
+struct SplitScratch {
+    float *m, *l, *o;
+};
+
 struct DeviceAttnCache {
     unsigned capacity, d, m, top;
     gpu::Buffer<Byte> kv, index;
@@ -9068,13 +9072,39 @@ struct DeviceAttnCache {
           kv(size_t(cap) * 2 * dim), index(idx_dim ? size_t(cap) * idx_dim : 1),
           kv_scales(size_t(cap) * 2 * ((dim + 127U) >> 7)),
           index_scales(idx_dim ? size_t(cap) * ((idx_dim + 127U) >> 7) : 1) {}
+    void launch_split(const float *q, float *out, const unsigned *pos, unsigned AH, unsigned T,
+                      STRIX_GN_API(Stream_t) stream, SplitScratch scratch) const {
+#ifdef __HIPCC__
+        namespace sk = strix::hip::core::attn_splitkv;
+#else
+        namespace sk = strix::cuda::core::attn_splitkv;
+#endif
+        // Only the shared launcher honors explicit attention overrides, including zero.
+        static const bool shared_override =
+            strix::envcfg::lookup_unrecorded("STRIX_ATTN_ALPHA_SKIP") != nullptr ||
+            strix::envcfg::lookup_unrecorded("STRIX_ATTN_SPLIT_MERGE_SHARE") != nullptr;
+        if (shared_override) {
+            strix::attn_core::split_decode::launch_splitkv_d256(
+                kv.p, kv_scales.p, q, out,
+                scratch.m, scratch.l, scratch.o,
+                pos, AH, T, strix::attn_core::split_decode::kDefaultSplits, stream);
+        } else {
+            sk::launch_splitkv_d256(
+                kv.p, kv_scales.p, q, out,
+                scratch.m, scratch.l, scratch.o,
+                pos, AH, T, sk::kDefaultSplits, stream);
+        }
+    }
+
     void step_device(const float *q, const float *k, const float *v, const float *idx_k, float *out,
                      unsigned attn_heads, const unsigned *d_pos, STRIX_GN_API(Stream_t) stream,
-                     unsigned idx_m = 0xffffffffU) {
+                     unsigned idx_m = 0xffffffffU, SplitScratch scratch = {}) {
         const unsigned eff_m = (idx_m == 0xffffffffU) ? m : idx_m;
         attn_cache_append_batch_dev_kernel<<<1, 96, 0, stream>>>(kv.p, kv_scales.p, index.p, index_scales.p,
                                                                  k, v, idx_k, d_pos, d, eff_m);
-        if (strix::envcfg::attn_alpha_skip()) {
+        if (scratch.m) {
+            launch_split(q, out, d_pos, attn_heads, 1U, stream, scratch);
+        } else if (strix::envcfg::attn_alpha_skip()) {
             attn_prefill_dense_batch_dev_kernel<true><<<dim3(attn_heads, 1), 256, d * sizeof(float), stream>>>(
                 kv.p, kv_scales.p, q, out, d_pos, attn_heads, d);
         } else {
@@ -10244,7 +10274,7 @@ struct MtpDrafter {
 #ifdef __HIPCC__
     void draft_step_ep2_pre(const float *emb, const float *prev_hidden, const unsigned *d_pos,
                             STRIX_GN_API(Stream_t) stream, bool h_first = false,
-                            bool skip_indexer = false) {
+                            bool skip_indexer = false, SplitScratch scratch = {}) {
 #if defined(STRIX_ROW_EP2)
         const std::string p = "blk." + std::to_string(layer_idx) + ".";
         const unsigned H = cfg.hidden;
@@ -10264,7 +10294,7 @@ struct MtpDrafter {
                                                          cfg.ln_eps);
         }
         attn_cache->step_device(attn_q.p, attn_k.p, attn_v.p, idx_k.p, attn_out.p, cfg.attn_heads, d_pos,
-                                stream, skip_indexer ? 0U : cfg.idx_dim);
+                                stream, skip_indexer ? 0U : cfg.idx_dim, scratch);
         matvec(p + "attn_output.weight", attn_out.p, y_buf.p, cfg.attn_heads * cfg.head_dim, H, -1.f, stream);
         mtp_add2_kernel<<<(H + 255) / 256, 256, 0, stream>>>(h_buf.p, y_buf.p, nullptr, H);
         rmsnorm_fast_kernel<<<1, 256, 0, stream>>>(h_buf.p, shortcut_buf.p,
@@ -10298,7 +10328,7 @@ struct MtpDrafter {
                 cfg.latent, cfg.top_k, cfg.expert_scale);
         }
 #else
-        (void)emb; (void)prev_hidden; (void)d_pos; (void)stream; (void)h_first; (void)skip_indexer;
+        (void)emb; (void)prev_hidden; (void)d_pos; (void)stream; (void)h_first; (void)skip_indexer; (void)scratch;
 #endif
     }
 
@@ -10326,7 +10356,7 @@ struct MtpDrafter {
                     const std::function<void()> &mark_dense = {},
                     const std::function<void()> &mark_moe = {},
                     const std::function<void()> &mark_other = {},
-                    bool skip_indexer = false) {
+                    bool skip_indexer = false, SplitScratch scratch = {}) {
         const std::string p = "blk." + std::to_string(layer_idx) + ".";
         const unsigned H = cfg.hidden;
         mtp_concat_norm_kernel<<<1, 256, 0, stream>>>(emb, prev_hidden, store.f32(p + "nextn.enorm.weight"),
@@ -10397,7 +10427,7 @@ struct MtpDrafter {
                                                          store.f32(p + "indexer.k_norm.bias"), cfg.idx_dim,
                                                          cfg.ln_eps);
         attn_cache->step_device(attn_q.p, attn_k.p, attn_v.p, idx_k.p, attn_out.p, cfg.attn_heads, d_pos,
-                                stream, skip_indexer ? 0U : cfg.idx_dim);
+                                stream, skip_indexer ? 0U : cfg.idx_dim, scratch);
         if (mark_other) mark_other();
         matvec(p + "attn_output.weight", attn_out.p, y_buf.p, cfg.attn_heads * cfg.head_dim, H, -1.f, stream);
         if (mark_dense) mark_dense();
@@ -10583,7 +10613,7 @@ inline bool &t16_fp8_turbo_default() {
 inline bool t16_fp8_enabled() {
     static const int env_override = []() {
         const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_T16_FP8");
-        return v == nullptr ? -1 : (v[0] == '1' ? 1 : 0);
+        return !v || !*v ? -1 : int(nano_launch::strict_flag("STRIX_NANO_T16_FP8", v, false));
     }();
     if (env_override >= 0) return env_override != 0;
 #ifndef __HIPCC__
@@ -10596,7 +10626,7 @@ inline bool t16_fp8_enabled() {
 inline bool t8_q8_1_enabled() {
     static const int env_override = []() {
         const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_T8_Q8_1");
-        return v == nullptr ? -1 : (v[0] == '1' ? 1 : 0);
+        return !v || !*v ? -1 : int(nano_launch::strict_flag("STRIX_NANO_T8_Q8_1", v, false));
     }();
     if (env_override >= 0) return env_override != 0;
 #ifdef __HIPCC__
@@ -10631,7 +10661,7 @@ inline unsigned masked_width(unsigned rows) {
 inline bool moe_q8_1_enabled() {
     static const int env_override = []() {
         const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_Q8_1");
-        return v == nullptr ? -1 : (v[0] == '1' ? 1 : 0);
+        return !v || !*v ? -1 : int(nano_launch::strict_flag("STRIX_NANO_MOE_Q8_1", v, false));
     }();
     if (env_override >= 0) return env_override != 0;
 #ifdef __HIPCC__
@@ -10642,23 +10672,7 @@ inline bool moe_q8_1_enabled() {
 }
 
 inline bool dense_iu4a4_enabled() {
-    static const bool enabled = []() -> bool {
-        const char *raw = strix::envcfg::text("STRIX_NANO_DENSE_IU4A4");
-        if (raw == nullptr || raw[0] == '\0') {
-            strix::envcfg::record("STRIX_NANO_DENSE_IU4A4", raw, "0");
-            return false;
-        }
-        bool on = false;
-        if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 || std::strcmp(raw, "on") == 0) {
-            on = true;
-        } else if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "false") == 0 || std::strcmp(raw, "off") == 0) {
-            on = false;
-        } else {
-            throw std::invalid_argument(std::string("STRIX_NANO_DENSE_IU4A4=") + raw + ": expected 0|1|false|true|off|on");
-        }
-        strix::envcfg::record("STRIX_NANO_DENSE_IU4A4", raw, on ? "1" : "0");
-        return on;
-    }();
+    static const bool enabled = strix::envcfg::strict_flag("STRIX_NANO_DENSE_IU4A4", false);
     return enabled;
 }
 
@@ -11537,6 +11551,15 @@ struct NanoRunner {
         return ready;
     }
 
+    SplitScratch split_scratch() const {
+        return {pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p};
+    }
+
+    // Draft and trunk attention run sequentially on the runner stream.
+    SplitScratch draft_scratch() const {
+        return split_kv_ready(cfg.head_dim, 1U) ? split_scratch() : SplitScratch{};
+    }
+
 #ifndef __HIPCC__
     bool fuse_verify = false;
     bool verifying_iu4 = false;
@@ -11606,10 +11629,10 @@ struct NanoRunner {
 #endif
     gpu::Buffer<float> d_batch_part_val, d_batch_best_val;
     gpu::Buffer<unsigned> d_token_id, d_pos, d_mtp_pos[6], d_batch_part_id, d_batch_best_id, d_draft_ids;
-    // The final word follows the entire ID capacity so captured flag addresses
-    // stay stable across decode widths. d_batch_best_id owns both regions.
+    // IDs and both error words have stable addresses across graph replays.
     struct FlagView { unsigned *p; };
     FlagView bad_flag{d_batch_best_id.p + argmax_batch_cap};
+    FlagView anchor_bad{bad_flag.p + 1U};
 
     NanoRunner(const ModelConfig &c, unsigned cap, bool graph = true, unsigned max_batch = 16U)
         : cfg(c), capacity(cap), use_graph(graph),
@@ -11624,7 +11647,7 @@ struct NanoRunner {
           d_token_id(1), d_pos(1),
           d_mtp_pos{gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1),
                     gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1)},
-          d_batch_part_id(size_t(argmax_batch_cap) * ((c.vocab + 7U) / 8U)), d_batch_best_id(size_t(argmax_batch_cap) + 1U), d_draft_ids(16) {
+          d_batch_part_id(size_t(argmax_batch_cap) * ((c.vocab + 7U) / 8U)), d_batch_best_id(size_t(argmax_batch_cap) + 2U), d_draft_ids(16) {
         gpu::check(STRIX_GN_API(StreamCreateWithFlags)(&stream, STRIX_GN_API(StreamNonBlocking)));
         gpu::check(STRIX_GN_API(EventCreate)(&pe0));
         gpu::check(STRIX_GN_API(EventCreate)(&pe1));
@@ -11806,7 +11829,8 @@ struct NanoRunner {
 #else
             constexpr unsigned max_splits = strix::cuda::core::attn_splitkv::kMaxSplits;
 #endif
-            const size_t n_ml = size_t(t_sk) * local_attn_heads * max_splits;
+            // EP2 shards trunk heads, but the one-row drafter uses all heads.
+            const size_t n_ml = std::max(size_t(t_sk) * local_attn_heads, size_t(cfg.attn_heads)) * max_splits;
             pf.attn_splitkv_m = std::make_unique<gpu::Buffer<float>>(n_ml);
             pf.attn_splitkv_l = std::make_unique<gpu::Buffer<float>>(n_ml);
             pf.attn_splitkv_o = std::make_unique<gpu::Buffer<float>>(
@@ -12290,7 +12314,7 @@ struct NanoRunner {
     strix::cuda::core::nvfp4::sm120::FourLtFp8Soa *get_fp8_soa(unsigned T) {
         if (T == 0U || (T % 16U) != 0U) return nullptr;
         const unsigned max_k = std::max<unsigned>(12288U, cfg.hidden);
-        static const bool fp8_fa = (strix::envcfg::lookup_unrecorded("STRIX_NANO_FP8_FAST_ACCUM") != nullptr);
+        static const bool fp8_fa = strix::envcfg::strict_flag("STRIX_NANO_FP8_FAST_ACCUM", false);
         auto &slot = fp8_soa_cache[T];
         if (!slot || slot->max_k_dim() < max_k) {
             // Timing-based Lt selection can change FP8 accumulation order between loads.
@@ -14002,26 +14026,7 @@ struct NanoRunner {
             gpu::check(STRIX_GN_API(GetLastError)());
         } else {
             if (!multislot && split_kv_ready(ac.d, T)) {
-#ifdef __HIPCC__
-                namespace sk = strix::hip::core::attn_splitkv;
-#else
-                namespace sk = strix::cuda::core::attn_splitkv;
-#endif
-                // Only the shared launcher honors explicit attention overrides, including zero.
-                static const bool shared_override =
-                    strix::envcfg::lookup_unrecorded("STRIX_ATTN_ALPHA_SKIP") != nullptr ||
-                    strix::envcfg::lookup_unrecorded("STRIX_ATTN_SPLIT_MERGE_SHARE") != nullptr;
-                if (shared_override) {
-                    strix::attn_core::split_decode::launch_splitkv_d256(
-                        ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
-                        pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
-                        d_pos0, AH, T, strix::attn_core::split_decode::kDefaultSplits, stream);
-                } else {
-                    sk::launch_splitkv_d256(
-                        ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
-                        pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
-                        d_pos0, AH, T, sk::kDefaultSplits, stream);
-                }
+                ac.launch_split(pf.attn_q->p, pf.attn_out->p, d_pos0, AH, T, stream, split_scratch());
             } else if (strix::envcfg::attn_alpha_skip()) {
                 attn_prefill_dense_batch_dev_kernel<true><<<dim3(AH, T), 256, ac.d * sizeof(float), stream>>>(
                     ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, AH, ac.d);
@@ -16585,7 +16590,7 @@ struct NanoRunner {
                     embed_replicate_device_kernel<<<(cfg.hidden + 255) / 256, 256, 0, stream>>>(
                         emb_p, tok_ptr, mtp_emb_buf.p, nullptr, cfg.hidden, 0);
                     mtp_drafter->draft_step_ep2_pre(mtp_emb_buf.p, prev_h_ptr, d_mtp_pos[k].p, stream,
-                                                    h_first, skip_indexer);
+                                                    h_first, skip_indexer, draft_scratch());
                 };
                 if (use_mg) mg.pre_graph.launch(stream, emit_pre);
                 else emit_pre();
@@ -16639,7 +16644,7 @@ struct NanoRunner {
                                     dec_prof_active ? [&]() { prof_dec_mark(&dec_prof.draft_dense_ms); } : std::function<void()>{},
                                     dec_prof_active ? [&]() { prof_dec_mark(&dec_prof.draft_moe_ms); } : std::function<void()>{},
                                     dec_prof_active ? [&]() { prof_dec_mark(&dec_prof.draft_other_ms); } : std::function<void()>{},
-                                    skip_indexer);
+                                    skip_indexer, draft_scratch());
             argmax_draft_device(mtp_h_out.p, d_draft_ids.p + k);
             prof_dec_mark(&dec_prof.draft_head_ms);
             prev_h_ptr = mtp_h_out.p;
@@ -17068,6 +17073,74 @@ struct NanoRunner {
         argmax_batch_device(pf.h_all->p, C * 2U);
     }
 };
+
+inline constexpr unsigned kDraftShortlist = 32768U;
+
+inline bool compact_mtp_drafter(std::string_view profile) {
+#ifdef __HIPCC__
+    return profile == "turbo";
+#else
+    return profile == "turbo" || profile == "fast";
+#endif
+}
+
+inline void setup_mtp_drafter(NanoRunner &runner, const GgufSet &set, DenseFmt draft_fmt,
+                              unsigned draft_shortlist_k, const std::string &draft_shortlist_file) {
+    if (!runner.mtp_drafter) return;
+    if (draft_fmt != DenseFmt::BF16)
+        runner.mtp_drafter->store.quantize_all_dense(draft_fmt, runner.stream, "MTP");
+    if (draft_shortlist_k > 0U && draft_shortlist_k < set.cfg.vocab) {
+        strix::spec::DraftShortlist sl;
+        if (!draft_shortlist_file.empty()) {
+            std::ifstream f(draft_shortlist_file);
+            if (!f) throw std::runtime_error("cannot open --draft-shortlist-file: " + draft_shortlist_file);
+            std::vector<std::uint32_t> ranked;
+            std::uint32_t vid = 0;
+            while (f >> vid && ranked.size() < draft_shortlist_k) ranked.push_back(vid);
+            sl = strix::spec::build_draft_shortlist_from_ranked_ids(ranked, set.cfg.vocab);
+        } else {
+            std::vector<std::uint64_t> freqs(set.cfg.vocab);
+            for (std::size_t i = 0; i < freqs.size(); ++i) freqs[i] = static_cast<std::uint64_t>(set.cfg.vocab - i);
+            sl = strix::spec::build_draft_shortlist_from_frequencies(freqs, draft_shortlist_k);
+        }
+#ifdef __HIPCC__
+        const unsigned eff_ep_world = runner.ep_world;
+        unsigned local_k = 0U;
+        const bool shard_sl = (eff_ep_world > 1U) && (strix::envcfg::lookup_unrecorded("STRIX_NANO_DRAFT_SL_SHARD") != nullptr);
+        if (eff_ep_world > 1U && !shard_sl &&
+            runner.store.build_draft_shortlist_iu4_hip_from_gguf(set, sl, runner.stream,
+                                                                 runner.draft_head_shortlist_iu4,
+                                                                 runner.draft_shortlist_to_vocab,
+                                                                 &local_k)) {
+            runner.draft_shortlist_enabled = true;
+            runner.draft_shortlist_replicated = true;
+            runner.draft_shortlist_k = local_k;
+            runner.draft_shortlist_blocks = std::min<unsigned>((local_k + 7U) / 8U, runner.argmax_blocks);
+        } else if (runner.store.build_draft_shortlist_iu4_hip(sl, runner.stream,
+                                                              runner.draft_head_shortlist_iu4,
+                                                              runner.draft_shortlist_to_vocab,
+                                                              eff_ep_world > 1U ? runner.ep_vocab_start : 0U,
+                                                              eff_ep_world > 1U ? runner.ep_vocab_count : 0U,
+                                                              &local_k)) {
+            runner.draft_shortlist_enabled = true;
+            runner.draft_shortlist_replicated = false;
+            runner.draft_shortlist_k = local_k;
+            runner.draft_shortlist_blocks = (local_k > 0U)
+                ? std::min<unsigned>((local_k + 7U) / 8U,
+                                     eff_ep_world > 1U ? runner.ep_argmax_blocks : runner.argmax_blocks)
+                : 0U;
+        }
+#else
+        if (runner.store.build_draft_shortlist_iu4_cuda(sl, runner.stream,
+                                                        runner.draft_head_shortlist_iu4,
+                                                        runner.draft_shortlist_to_vocab)) {
+            runner.draft_shortlist_k = unsigned(sl.top_k);
+            runner.draft_shortlist_blocks = std::min<unsigned>((runner.draft_shortlist_k + 7U) / 8U,
+                                                               runner.soa_argmax_blocks);
+        }
+#endif
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Helpers & CLI entry point invoked from src/models/nemochonk/run.cu
@@ -17633,10 +17706,14 @@ inline int run_main(int argc, char **argv) {
         mtp_path.clear();
         mtp_draft = 0;
     }
+    const bool pf_window_ring = nano_launch::strict_flag("STRIX_NANO_PF_WINDOW_RING",
+        strix::envcfg::lookup_unrecorded("STRIX_NANO_PF_WINDOW_RING"), false);
     const auto mtp = nano_launch::mtp_defaults(profile, concurrency, no_mtp, mtp_draft_set, mtp_draft);
-    if (mtp.discover && mtp_path.empty())
+    if (mtp.discover && !pf_window_ring && mtp_path.empty())
         mtp_path = discover_mtp_for_model(model_dir, shard_paths);
     if (!mtp_path.empty()) mtp_draft = mtp.depth_if_loaded;
+    if (!use_external)
+        nano_launch::validate_mtp_path(profile, concurrency, mtp_draft, !mtp_path.empty());
 
     // Apply verified tier defaults (explicit flags always win).
     if (profile == "exact") {
@@ -17656,8 +17733,6 @@ inline int run_main(int argc, char **argv) {
         if (!screen_bits_set) screen_bits = 6; // 128/128 bit-exact vs bf16
 #else
         if (!screened_bits_set) screened_bits = 8;
-        if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
-        if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head
 #endif
     } else if (profile == "turbo") {
         if (!dense_fmt_set) dense_fmt = DenseFmt::IU4;
@@ -17665,15 +17740,15 @@ inline int run_main(int argc, char **argv) {
 #ifdef __HIPCC__
         t8_q8_1_turbo_default() = true;
         moe_q8_1_turbo_default() = true;
-        if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4;
-        if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head (51 MiB), 128/128 exact
 #else
         t16_fp8_turbo_default() = true;
-        if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
-        if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head
 #endif
     } else {
         throw std::invalid_argument("invalid --profile (expected exact|fast|turbo): " + profile);
+    }
+    if (!mtp_path.empty() && compact_mtp_drafter(profile)) {
+        if (!draft_fmt_set) draft_fmt = DenseFmt::IU4;
+        if (!draft_shortlist_k_set) draft_shortlist_k = kDraftShortlist;
     }
     nano_launch::validate_exact(profile, dense_fmt_name(dense_fmt), head_fmt_name(head_fmt));
     std::cout << "Profile: " << profile << " (dense_fmt=" << dense_fmt_name(dense_fmt)
@@ -17733,8 +17808,6 @@ inline int run_main(int argc, char **argv) {
         set.parse_shard(shard_paths[i], i == 0, false);
     if (!set.all_intact()) throw std::runtime_error("GGUF shard bounds check failed");
 
-    const bool pf_window_ring = nano_launch::strict_flag("STRIX_NANO_PF_WINDOW_RING",
-        strix::envcfg::lookup_unrecorded("STRIX_NANO_PF_WINDOW_RING"), false);
     const bool want_expert_stats = distinct_prompts || strix::envcfg::flag("STRIX_NANO_EXPERT_STATS", false);
     if (distinct_prompts && pf_window_ring) {
         throw std::invalid_argument("--distinct-prompts is not supported with STRIX_NANO_PF_WINDOW_RING=1");
@@ -18063,9 +18136,6 @@ inline int run_main(int argc, char **argv) {
             runner.mtp_drafter->store.split_all_mxfp4_to_soa(runner.stream, "MTP");
         }
     }
-    if (runner.mtp_drafter && draft_fmt != DenseFmt::BF16) {
-        runner.mtp_drafter->store.quantize_all_dense(draft_fmt, runner.stream, "MTP");
-    }
     if (dense_fmt != DenseFmt::BF16) {
         runner.store.quantize_all_dense(dense_fmt, runner.stream, "Main");
         if (dense_iu4a4_enabled() && dense_fmt == DenseFmt::IU4) {
@@ -18093,55 +18163,13 @@ inline int run_main(int argc, char **argv) {
             if (!screen_bits_set) screen_bits = 6U;
         }
     }
-    if (runner.mtp_drafter && draft_shortlist_k > 0U && draft_shortlist_k < set.cfg.vocab) {
-        strix::spec::DraftShortlist sl;
-        if (!draft_shortlist_file.empty()) {
-            std::ifstream f(draft_shortlist_file);
-            if (!f) throw std::runtime_error("cannot open --draft-shortlist-file: " + draft_shortlist_file);
-            std::vector<std::uint32_t> ranked;
-            std::uint32_t vid = 0;
-            while (f >> vid && ranked.size() < draft_shortlist_k) ranked.push_back(vid);
-            sl = strix::spec::build_draft_shortlist_from_ranked_ids(ranked, set.cfg.vocab);
-        } else {
-            std::vector<std::uint64_t> freqs(set.cfg.vocab);
-            for (std::size_t i = 0; i < freqs.size(); ++i) freqs[i] = static_cast<std::uint64_t>(set.cfg.vocab - i);
-            sl = strix::spec::build_draft_shortlist_from_frequencies(freqs, draft_shortlist_k);
-        }
-        unsigned local_k = 0U;
-        const bool shard_sl = (eff_ep_world > 1U) && (strix::envcfg::lookup_unrecorded("STRIX_NANO_DRAFT_SL_SHARD") != nullptr);
-        if (eff_ep_world > 1U && !shard_sl &&
-            runner.store.build_draft_shortlist_iu4_hip_from_gguf(set, sl, runner.stream,
-                                                                 runner.draft_head_shortlist_iu4,
-                                                                 runner.draft_shortlist_to_vocab,
-                                                                 &local_k)) {
-            runner.draft_shortlist_enabled = true;
-            runner.draft_shortlist_replicated = true;
-            runner.draft_shortlist_k = local_k;
-            runner.draft_shortlist_blocks = std::min<unsigned>((local_k + 7U) / 8U, runner.argmax_blocks);
-        } else if (runner.store.build_draft_shortlist_iu4_hip(sl, runner.stream,
-                                                              runner.draft_head_shortlist_iu4,
-                                                              runner.draft_shortlist_to_vocab,
-                                                              eff_ep_world > 1U ? runner.ep_vocab_start : 0U,
-                                                              eff_ep_world > 1U ? runner.ep_vocab_count : 0U,
-                                                              &local_k)) {
-            runner.draft_shortlist_enabled = true;
-            runner.draft_shortlist_replicated = false;
-            runner.draft_shortlist_k = local_k;
-            runner.draft_shortlist_blocks = (local_k > 0U)
-                ? std::min<unsigned>((local_k + 7U) / 8U,
-                                     eff_ep_world > 1U ? runner.ep_argmax_blocks : runner.argmax_blocks)
-                : 0U;
-        }
-    }
+    setup_mtp_drafter(runner, set, draft_fmt, draft_shortlist_k, draft_shortlist_file);
 #else
     if (!strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_B17")) {
         runner.store.split_all_mxfp4_to_soa(runner.stream, "Main");
         if (runner.mtp_drafter) {
             runner.mtp_drafter->store.split_all_mxfp4_to_soa(runner.stream, "MTP");
         }
-    }
-    if (runner.mtp_drafter && draft_fmt != DenseFmt::BF16) {
-        runner.mtp_drafter->store.quantize_all_dense(draft_fmt, runner.stream, "MTP");
     }
     if (draft_head_fmt == HeadFmt::IU4 && dense_fmt != DenseFmt::IU4) {
         auto it_out = runner.store.map.find("output.weight");
@@ -18152,29 +18180,7 @@ inline int run_main(int argc, char **argv) {
                 runner.stream);
         }
     }
-    if (runner.mtp_drafter && draft_shortlist_k > 0U && draft_shortlist_k < set.cfg.vocab) {
-        strix::spec::DraftShortlist sl;
-        if (!draft_shortlist_file.empty()) {
-            std::ifstream f(draft_shortlist_file);
-            if (!f) throw std::runtime_error("cannot open --draft-shortlist-file: " + draft_shortlist_file);
-            std::vector<std::uint32_t> ranked;
-            std::uint32_t vid = 0;
-            while (f >> vid && ranked.size() < draft_shortlist_k) ranked.push_back(vid);
-            sl = strix::spec::build_draft_shortlist_from_ranked_ids(ranked, set.cfg.vocab);
-        } else {
-            // Deterministic frequency proxy: ascending token id (special + most frequent BPE merges).
-            std::vector<std::uint64_t> freqs(set.cfg.vocab);
-            for (std::size_t i = 0; i < freqs.size(); ++i) freqs[i] = static_cast<std::uint64_t>(set.cfg.vocab - i);
-            sl = strix::spec::build_draft_shortlist_from_frequencies(freqs, draft_shortlist_k);
-        }
-        if (runner.store.build_draft_shortlist_iu4_cuda(sl, runner.stream,
-                                                        runner.draft_head_shortlist_iu4,
-                                                        runner.draft_shortlist_to_vocab)) {
-            runner.draft_shortlist_k = unsigned(sl.top_k);
-            runner.draft_shortlist_blocks = std::min<unsigned>((runner.draft_shortlist_k + 7U) / 8U,
-                                                               runner.soa_argmax_blocks);
-        }
-    }
+    setup_mtp_drafter(runner, set, draft_fmt, draft_shortlist_k, draft_shortlist_file);
     (void)draft_shortlist_k_set;
     if (screened_bits > 0 && (dense_fmt == DenseFmt::BF16 || screened_bits_set)) {
         const auto &out_w = runner.store.req("output.weight");
@@ -19095,7 +19101,7 @@ inline int run_main(int argc, char **argv) {
     if (use_mtp || use_external) {
         runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, mtp_draft + 1));
         runner.ensure_gdp_snaps(mtp_draft + 1);
-        unsigned h_draft[5]{}, h_target[6]{};
+        unsigned h_draft[6]{}, h_target[6]{};
         strix::spec::Eagle3VerifyState overlay(generated.size(), max_tokens, set.cfg.eos_id);
         const bool separate_anchor = use_external && runner.eagle->needs_anchor();
         if (use_external && !separate_anchor)
@@ -19137,16 +19143,18 @@ inline int run_main(int argc, char **argv) {
                                                  STRIX_GN_API(MemcpyHostToDevice), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos_m1, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-#ifdef __HIPCC__
             if (separate_anchor) {
+#ifndef __HIPCC__
+                if (spec_timing) runner.spec_timing->mark(3, runner.stream);
+#endif
                 runner.dflash_anchor();
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.anchor_bad.p, runner.bad_flag.p, sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
+#ifdef __HIPCC__
                 gpu::check(hipMemcpyAsync(h_target, runner.d_batch_best_id.p, sizeof(unsigned),
                                           hipMemcpyDeviceToHost, runner.stream));
             }
 #else
-            if (separate_anchor) {
-                if (spec_timing) runner.spec_timing->mark(3, runner.stream);
-                runner.dflash_anchor();
                 // Preserve the anchor before verification reuses the argmax buffer.
                 // Return it with the proposals after replay, avoiding a pageable host sync.
                 gpu::check(cudaMemcpyAsync(runner.d_draft_ids.p + K, runner.d_batch_best_id.p,
@@ -19202,13 +19210,17 @@ inline int run_main(int argc, char **argv) {
             gpu::check(STRIX_GN_API(MemcpyAsync)(h_target + unsigned(separate_anchor), runner.d_batch_best_id.p,
                                                  (K + 1 - unsigned(separate_anchor)) * sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+            unsigned anchor_bad = 0;
+            if (separate_anchor)
+                gpu::check(STRIX_GN_API(MemcpyAsync)(&anchor_bad, runner.anchor_bad.p, sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
 #ifndef __HIPCC__
             if (separate_anchor) h_target[0] = h_draft[K];
 #endif
-            if (bad) throw std::runtime_error("non-finite logits during MTP verify");
+            if (bad || anchor_bad) throw std::runtime_error("non-finite logits during MTP verify");
 
 #ifndef __HIPCC__
             if (spec_timing) runner.spec_timing->collect(separate_anchor);

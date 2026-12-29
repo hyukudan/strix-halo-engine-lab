@@ -75,11 +75,7 @@ constexpr unsigned prefill_chunk(Backend backend, unsigned world, unsigned ctx,
 }
 
 inline bool strict_flag(const char* name, const char* raw, bool fallback) {
-    if (!raw || !*raw) return fallback;
-    const std::string_view value(raw);
-    if (value == "1" || value == "true" || value == "on") return true;
-    if (value == "0" || value == "false" || value == "off") return false;
-    throw std::invalid_argument(std::string(name) + "=" + raw + ": expected 0|1|false|true|off|on");
+    return envcfg::parse_strict_flag(name, raw, fallback);
 }
 
 inline void validate_exact(std::string_view profile, std::string_view dense = "bf16",
@@ -90,14 +86,10 @@ inline void validate_exact(std::string_view profile, std::string_view dense = "b
     if (head != "bf16")
         throw std::invalid_argument("--head-fmt must be bf16 under --profile exact");
 
-    // CUDA checks presence, so even "0" enables fast accumulation.
-    if (envcfg::lookup_unrecorded("STRIX_NANO_FP8_FAST_ACCUM"))
-        throw std::invalid_argument("unset STRIX_NANO_FP8_FAST_ACCUM under --profile exact");
-
     // Reject explicit requests even if the current backend or row count would mask them.
     for (const char* name : {"STRIX_NANO_MOE_Q8_1", "STRIX_NANO_T8_Q8_1", "STRIX_NANO_T16_Q8_1",
                              "STRIX_NANO_MULTI_Q8_1", "STRIX_NANO_Q8_FAST", "STRIX_NANO_T16_FP8",
-                             "STRIX_NANO_DENSE_IU4A4"}) {
+                             "STRIX_NANO_DENSE_IU4A4", "STRIX_NANO_FP8_FAST_ACCUM"}) {
         const char* raw = envcfg::lookup_unrecorded(name);
         if (strict_flag(name, raw, false))
             throw std::invalid_argument(std::string(name) + "=" + raw + " is disallowed under --profile exact");
@@ -133,6 +125,12 @@ constexpr MtpDefaults mtp_defaults(std::string_view profile, unsigned slots, boo
 constexpr bool http_mtp_eligible(std::string_view profile, unsigned slots, bool disabled, bool multislot_k1) {
     // STRIX_NANO_HTTP_K1=1 explicitly requests K=1 like CLI --mtp-draft 1.
     return slots <= 8U && mtp_defaults(profile, slots, disabled, multislot_k1, 1U).discover;
+}
+
+inline void validate_mtp_path(std::string_view profile, unsigned slots, unsigned depth, bool loaded) {
+    if (depth && !loaded) throw std::invalid_argument("--mtp-draft requires an MTP sidecar");
+    if (loaded && profile == "exact" && slots > 4U)
+        throw std::invalid_argument("--mtp requires at most 4 exact slots");
 }
 
 inline void validate_drafts(std::string_view profile, unsigned slots, unsigned depth) {

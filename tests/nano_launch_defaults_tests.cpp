@@ -57,9 +57,11 @@ int main() {
     constexpr const char* quantized[] = {
         "STRIX_NANO_MOE_Q8_1", "STRIX_NANO_T8_Q8_1", "STRIX_NANO_T16_Q8_1",
         "STRIX_NANO_MULTI_Q8_1", "STRIX_NANO_Q8_FAST", "STRIX_NANO_T16_FP8",
-        "STRIX_NANO_DENSE_IU4A4"};
-    constexpr auto accum = "STRIX_NANO_FP8_FAST_ACCUM";
-    set_switch(accum, "");
+        "STRIX_NANO_DENSE_IU4A4", "STRIX_NANO_FP8_FAST_ACCUM"};
+    rejects([] { validate_mtp_path("turbo", 1, 1, false); }, "sidecar");
+    rejects([] { validate_mtp_path("exact", 5, 0, true); }, "--mtp");
+    validate_mtp_path("exact", 4, 1, true);
+    validate_mtp_path("exact", 8, 0, false);
     for (auto name : quantized) set_switch(name, "");
     validate_exact("exact");
     for (auto name : quantized) {
@@ -75,13 +77,6 @@ int main() {
         }
         set_switch(name, "");
     }
-    for (auto value : {"0", "1"}) {
-        set_switch(accum, value);
-        rejects([] { validate_exact("exact"); }, accum);
-        validate_exact("fast");
-        validate_exact("turbo");
-    }
-    set_switch(accum, "");
     for (auto fmt : {"iu4", "q8_0"}) {
         rejects([=] { validate_exact("exact", fmt, "bf16"); });
         rejects([=] { validate_exact("exact", "bf16", fmt); });
@@ -90,9 +85,10 @@ int main() {
     }
 
     static_assert(std::string_view(default_profile) == "turbo");
-    for (auto dense : {"", "0", "1"}) {
+    constexpr const char* flags[] = {"", "0", "1", "off", "on", "false", "true"};
+    for (auto dense : flags) {
         set_switch("STRIX_NANO_T16_Q8_1", dense);
-        for (auto multi : {"", "0", "1"}) {
+        for (auto multi : flags) {
             set_switch("STRIX_NANO_MULTI_Q8_1", multi);
             for (std::string_view profile : {"exact", "fast", "turbo"}) {
                 for (bool wave32 : {false, true}) {
@@ -100,8 +96,8 @@ int main() {
                         const auto policy = hip_q8_policy(profile, wave32, gfx);
                         const bool eligible = profile == "turbo" && wave32;
                         const bool automatic = eligible && gfx;
-                        if (policy.dense_t16 != (*dense ? eligible && *dense == '1' : automatic) ||
-                            policy.multi != (*multi ? *multi == '1' : automatic))
+                        if (policy.dense_t16 != (eligible && strict_flag("dense", dense, automatic)) ||
+                            policy.multi != strict_flag("multi", multi, automatic))
                             throw std::runtime_error("HIP Q8_1 defaults or independent overrides");
                     }
                 }
@@ -202,5 +198,6 @@ int main() {
     for (auto flag : {"off", "0", "false"}) assert(!split_kv("fast", flag, false));
     for (auto flag : {"on", "1", "true"}) rejects([=] { split_kv("exact", flag, false); });
     rejects([] { split_kv("exact", "off", true); });
-    rejects([] { split_kv("fast", "yes", false); });
+    assert(split_kv("fast", "yes", false));
+    rejects([] { split_kv("fast", "invalid", false); });
 }
