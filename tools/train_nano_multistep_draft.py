@@ -19,6 +19,13 @@ The first EOS or pad ends a row, with the terminator itself excluded.
 Sampling mixes tagged sequences with replacement, then draws distinct anchors
 per sequence. Keep captures and settings fixed across resumes.
 
+Steps, warmup and intervals count optimizer updates, each sampling batch *
+grad_accum rows. Keep total steps fixed for a reproducible cosine schedule.
+With --save-ema, model contains EMA weights for evaluation/export and
+raw_model holds the optimizer's weights for resume. Otherwise model stays raw.
+Interval agreement measures the teacher winner in the draft's top 1/3
+across all teacher-forced positions. Depth losses exclude depth weights.
+
 The output is an FP32 training checkpoint. The size guard estimates packed
 matrix payload only (plus FP32 vectors), not training memory or a quantized
 export. Deployment still requires conversion and separate qualification.
@@ -34,7 +41,9 @@ from torch.nn import functional as F
 
 
 TAPS = (2, 20, 39)
-LEGACY_DEFAULTS = dict(live_align=False, min_anchor=0, max_anchor=None)
+LEGACY_DEFAULTS = dict(live_align=False, min_anchor=0, max_anchor=None,
+                       grad_accum=1, lr_schedule="constant", warmup_steps=0,
+                       min_lr_ratio=0., ema_decay=0., kl_temp=1., scheduled_noise=0.)
 
 
 class Draft(nn.Module):
@@ -70,15 +79,19 @@ def packed_bytes(model, fmt):
     return total
 
 
-def objective(logits, ids, scores, targets, boost=1.5, margin_weight=0.0):
+def objective(logits, ids, scores, targets, boost=1.5, margin_weight=0.0,
+              kl_temp=1., metrics=None):
     """Weighted mean over positions, then over anchors. All reductions FP32."""
     logits = logits.float()
     ids = ids.reshape(*logits.shape[:-1], -1)
     scores = scores.reshape_as(ids).float()
     targets = targets.reshape(*logits.shape[:-1], 1)
-    log_q = F.log_softmax(scores, dim=-1)
+    log_q = F.log_softmax(scores if kl_temp == 1 else scores / kl_temp, dim=-1)
     log_p = F.log_softmax(logits, dim=-1)
-    kl = (log_q.exp() * (log_q - log_p.gather(-1, ids))).sum(-1)
+    soft_p = log_p if kl_temp == 1 else F.log_softmax(logits / kl_temp, dim=-1)
+    kl = (log_q.exp() * (log_q - soft_p.gather(-1, ids))).sum(-1)
+    if kl_temp != 1:
+        kl = kl * kl_temp**2
     gold = log_p.gather(-1, targets)
     loss = 0.70 * kl - 0.30 * gold.squeeze(-1)
     if margin_weight:
@@ -87,7 +100,16 @@ def objective(logits, ids, scores, targets, boost=1.5, margin_weight=0.0):
         loss = loss + margin_weight * F.relu(1 + rival - logits.gather(-1, targets)).squeeze(-1)
     weights = 0.85 ** torch.arange(logits.size(1), device=logits.device, dtype=torch.float32)
     weights[0] *= boost
-    return (loss * weights).sum(-1).mean() / weights.sum()
+    mean = (loss * weights).sum(-1).mean() / weights.sum()
+    if metrics is not None:
+        with torch.no_grad():
+            best = logits.topk(min(3, logits.size(-1)), dim=-1).indices
+            hits = best == ids[..., :1]
+            metrics[0] += mean
+            metrics[1:-2] += loss.mean(0)
+            metrics[-2] += hits[..., 0].float().mean()
+            metrics[-1] += hits.any(-1).float().mean()
+    return mean
 
 
 def anchor_counts(tokens, depth, eos, pad):
@@ -150,6 +172,17 @@ class Captures:
         return batch
 
 
+def learning_rate(a, step):
+    if step <= a.warmup_steps:
+        return a.lr * step / a.warmup_steps
+    if a.lr_schedule == "constant" or a.steps == 1:
+        return a.lr
+    peak = max(1, a.warmup_steps)
+    progress = (step - peak) / (a.steps - peak)
+    cosine = .5 * (1 + math.cos(math.pi * progress))
+    return a.lr * (a.min_lr_ratio + (1 - a.min_lr_ratio) * cosine)
+
+
 def train(a):
     paths = sorted(a.data.glob("*.pt")) if a.data.is_dir() else [a.data]
     if a.out.resolve() in {p.resolve() for p in paths} or (
@@ -172,33 +205,75 @@ def train(a):
     model = Draft(a.teacher_dim, a.width, a.vocab, a.layers).to(a.device)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr)
     config = {k: v for k, v in vars(a).items()
-              if k not in ("data", "out", "resume", "steps", "device", "save_every", "smoke")}
+              if k not in ("data", "out", "resume", "steps", "device", "save_every",
+                           "smoke", "log_every", "save_ema")}
     config["taps"] = TAPS
+    noise = torch.Generator().manual_seed(a.seed) if a.scheduled_noise else None
+    ema = None
     start = 0
     if a.resume:
         ck = torch.load(a.out, map_location="cpu", weights_only=True)
         if {**LEGACY_DEFAULTS, **ck["config"]} != config:
             raise ValueError("checkpoint configuration mismatch")
-        model.load_state_dict(ck["model"])
+        model.load_state_dict(ck.get("raw_model", ck["model"]))
+        if a.ema_decay:
+            saved = ck["model"] if "raw_model" in ck else ck["ema"]
+            ema = {k: v.to(a.device) for k, v in saved.items()}
+            del saved
+        if noise is not None:
+            noise.set_state(ck["noise_rng"])
         opt.load_state_dict(ck["optimizer"])
         rng.setstate(ck["rng"])
         start = ck["step"]
         del ck
+    if a.ema_decay and ema is None:
+        ema = {k: v.clone() for k, v in model.state_dict().items()}
+    metrics = torch.zeros(a.depth + 3, device=a.device) if a.log_every else None
+    count = 0
     a.out.parent.mkdir(parents=True, exist_ok=True)
     for step in range(start + 1, a.steps + 1):
-        taps, inputs, ids, scores, targets = (x.to(a.device) for x in data.batch(rng))
+        lr = learning_rate(a, step)
+        opt.param_groups[0]["lr"] = lr
         opt.zero_grad(set_to_none=True)
-        logits = model(taps, inputs, live_align=a.live_align)
-        loss = objective(logits, ids, scores, targets, a.boost, a.margin_weight)
-        loss.backward()
+        step_loss = 0.
+        for _ in range(a.grad_accum):
+            taps, inputs, ids, scores, targets = data.batch(rng)
+            if noise is not None:
+                taps.add_(torch.randn(taps.shape, generator=noise), alpha=a.scheduled_noise)
+            logits = model(taps.to(a.device), inputs.to(a.device), live_align=a.live_align)
+            loss = objective(logits, ids.to(a.device), scores.to(a.device), targets.to(a.device),
+                             a.boost, a.margin_weight, a.kl_temp, metrics)
+            (loss if a.grad_accum == 1 else loss / a.grad_accum).backward()
+            if metrics is None:
+                step_loss = step_loss + loss.detach()
+            del logits
+            count += 1
         nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
         opt.step()
-        if step == start + 1 or step % 100 == 0 or step == a.steps:
-            print(f"step={step} loss={loss.detach().item():.6f}", flush=True)
+        if ema is not None:
+            for name, value in model.state_dict().items():
+                ema[name].lerp_(value, 1 - a.ema_decay)
+        if metrics is not None:
+            if step % a.log_every == 0 or step == a.steps:
+                mean, *depths, top1, top3 = (metrics / count).tolist()
+                detail = " ".join(f"d{i}={v:.6f}" for i, v in enumerate(depths, 1))
+                print(f"step={step} lr={lr:.6g} mean_loss={mean:.6f} {detail} "
+                      f"top1={top1:.2%} top3={top3:.2%}", flush=True)
+                metrics.zero_()
+                count = 0
+        elif step == start + 1 or step % 100 == 0 or step == a.steps:
+            print(f"step={step} loss={step_loss.item() / a.grad_accum:.6f}", flush=True)
         if step % a.save_every == 0 or step == a.steps:
             tmp = a.out.with_name(a.out.name + ".tmp")
-            torch.save(dict(model=model.state_dict(), optimizer=opt.state_dict(),
-                            step=step, config=config, rng=rng.getstate()), tmp)
+            checkpoint = dict(model=model.state_dict(), optimizer=opt.state_dict(),
+                              step=step, config=config, rng=rng.getstate())
+            if noise is not None:
+                checkpoint["noise_rng"] = noise.get_state()
+            if a.save_ema:
+                checkpoint["raw_model"], checkpoint["model"] = checkpoint["model"], ema
+            elif ema is not None:
+                checkpoint["ema"] = ema
+            torch.save(checkpoint, tmp)
             tmp.replace(a.out)
 
 
@@ -271,7 +346,8 @@ def smoke():
         a.data, a.out = Path(tmp) / "data.pt", Path(tmp) / "draft.pt"
         torch.save(d, a.data)
         vars(a).update(width=8, layers=2, seed=7, format="mxfp4", device="cpu",
-                       lr=2e-4, boost=1.5, margin_weight=0., save_every=1, steps=1, resume=False)
+                       lr=2e-4, boost=1.5, margin_weight=0., save_every=1, steps=1, resume=False,
+                       log_every=0, save_ema=False)
         train(a)
         a.resume, a.steps = True, 2
         train(a)
@@ -294,6 +370,33 @@ def smoke():
         a.resume, a.steps = True, 2
         train(a)
         assert torch.load(a.out, map_location="cpu", weights_only=True)["step"] == 2
+        vars(a).update(steps=5, warmup_steps=2, lr_schedule="cosine", min_lr_ratio=.1,
+                       grad_accum=2, ema_decay=.9, save_ema=True, scheduled_noise=.01,
+                       kl_temp=1.5, log_every=2, resume=False, out=Path(tmp) / "ema.pt")
+        rates = [learning_rate(a, step) / a.lr for step in range(1, 6)]
+        torch.testing.assert_close(rates, [.5, 1., .775, .325, .1])
+        train(a)
+        full = torch.load(a.out, weights_only=True)
+        assert all(torch.isfinite(v).all() for v in full["model"].values())
+        # Stop during warmup so the first two updates have the same LR in both runs.
+        a.steps = 2
+        a.out = Path(tmp) / "split.pt"
+        train(a)
+        split = torch.load(a.out, weights_only=True)
+        a.steps, a.resume, a.save_ema = 3, True, False
+        train(a)
+        third = torch.load(a.out, weights_only=True)
+        for key, raw in third["model"].items():
+            torch.testing.assert_close(third["ema"][key], split["model"][key].lerp(raw, .1))
+        # Replay from the warmup boundary with the original cosine horizon.
+        torch.save(split, a.out)
+        a.steps = 5
+        train(a)
+        resumed = torch.load(a.out, weights_only=True)
+        for key, raw in resumed["model"].items():
+            assert torch.equal(raw, full["raw_model"][key])
+            assert torch.equal(resumed["ema"][key], full["model"][key])
+    print("PASS CPU: accumulation, cosine, warmup, EMA, temperature, noise and exact resume")
     print("PASS CPU: inclusive anchor range, aligned and legacy resume, mismatch rejection")
 
 
@@ -319,6 +422,15 @@ def main():
     p.add_argument("--boost", type=float, default=1.5)
     p.add_argument("--margin-weight", type=float, default=0.)
     p.add_argument("--on-policy", type=float, default=.35)
+    p.add_argument("--grad-accum", type=int, default=1, help="microbatches per update")
+    p.add_argument("--lr-schedule", choices=("constant", "cosine"), default="constant")
+    p.add_argument("--warmup-steps", type=int, default=0, help="linear ramp to --lr")
+    p.add_argument("--min-lr-ratio", type=float, default=0., help="final cosine LR / peak LR")
+    p.add_argument("--ema-decay", type=float, default=0., help="EMA retention per update, 0 disables")
+    p.add_argument("--save-ema", action="store_true", help="use EMA as checkpoint model")
+    p.add_argument("--kl-temp", type=float, default=1., help="KL temperature with T squared scaling")
+    p.add_argument("--scheduled-noise", type=float, default=0., help="Gaussian std on anchor taps")
+    p.add_argument("--log-every", type=int, default=0, help="interval metrics, 0 keeps legacy logging")
     a = p.parse_args()
     if a.smoke:
         smoke()
@@ -331,6 +443,12 @@ def main():
             or not 0 < a.lr < math.inf or not 1 <= a.boost < math.inf
             or not 0 <= a.margin_weight < math.inf):
         p.error("invalid vocabulary, shortlist, sampling probability or loss settings")
+    if (a.grad_accum < 1 or a.log_every < 0 or not 0 <= a.warmup_steps <= a.steps
+            or not 0 <= a.min_lr_ratio <= 1 or not 0 <= a.ema_decay < 1
+            or not 0 < a.kl_temp < math.inf or not 0 <= a.scheduled_noise < math.inf):
+        p.error("invalid accumulation, logging, schedule, EMA, temperature or noise setting")
+    if a.save_ema and not a.ema_decay:
+        p.error("--save-ema requires a positive --ema-decay")
     train(a)
 
 
