@@ -442,19 +442,11 @@ F32Linear pdd_head(const F32Linear& head, std::uint32_t n, std::uint32_t start, 
 bool select_heads(const GlobalWeights& g, const ForwardPlan& p, const PddContext* pdd, F32Linear& vh, F32Linear& ah) {
     const std::uint32_t n = g.pdd_steps;
     if (n <= 1) return false;
-    if (!pdd || pdd->sample_sigmas.empty()) throw std::runtime_error("final layer: PDD heads need the sampler schedule");
+    const auto i = pdd_index(pdd, p.sigma_v, g.pdd_fused ? n : 0U);
     const auto& ss = pdd->sample_sigmas;
     const float sigma = p.sigma_v;
-    std::size_t i = 0;
-    float best = std::fabs(ss[0] - sigma);
-    for (std::size_t j = 1; j < ss.size(); ++j)
-        if (std::fabs(ss[j] - sigma) < best) {
-            best = std::fabs(ss[j] - sigma);
-            i = j;
-        }
     const float sn = ss[std::min(i + 1, ss.size() - 1)];
     if (g.pdd_fused) {
-        if (ss.size() != n + 1 || i >= n) throw std::runtime_error("final layer: fused head schedule mismatch");
         const auto& src = g.video_out;
         vh.n = src.n / n; vh.k = src.k;
         const auto off = static_cast<std::size_t>(i) * vh.n;

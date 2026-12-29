@@ -3,6 +3,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include "h3/block/host_ref.hpp"
 #include "h3/block/sampler.hpp"
 
@@ -153,6 +154,26 @@ private:
     LoadPolicy policy_;
     std::vector<float> times_, embeds_;
 };
+
+inline std::uint32_t image_warmup_count(bool synthetic_benchmark, std::optional<std::uint32_t> requested) {
+    return requested.value_or(synthetic_benchmark ? 1U : 0U);
+}
+
+// Each warmup starts a fresh step zero. Discard its carry before sampling.
+template<class Forward>
+void warmup_image_step(const ImageConfig& c, const std::vector<float>& noise, const StreamInputs& in,
+                       bool resident, Forward forward) {
+    const float sigma = c.sigmas.at(0);
+    const auto x = initial_state(sigma, noise, {});
+    if (!resident) {
+        forward(x, sigma, nullptr);
+        return;
+    }
+    ImageEulerStep step;
+    step.rows = patchify_video(x.video.data(), 1, in.H, in.W);
+    step.dt = c.sigmas.at(1) - sigma;
+    forward(AvState{}, sigma, &step);
+}
 
 // Six no-CFG model evaluations; sampler carry and FP32 Euler operation order are shared with video.
 inline AvState sample_image(const ImageConfig& c, const std::vector<float>& noise, const AvModelFn& model) {

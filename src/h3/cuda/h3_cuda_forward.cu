@@ -665,16 +665,7 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
     const float* head_w = I.vout_w.as<float>();
     const float* head_b = I.vout_b.as<float>();
     if (I.g.pdd_fused && I.g.pdd_steps > 1) {
-        if (!pdd || pdd->sample_sigmas.size() != I.g.pdd_steps + 1) {
-            throw std::runtime_error("h3 cuda: fused PDD head schedule mismatch");
-        }
-        const auto& ss = pdd->sample_sigmas;
-        std::size_t idx = 0;
-        float best = std::fabs(ss[0] - p.sigma_v);
-        for (std::size_t j = 1; j < ss.size(); ++j) {
-            const float d = std::fabs(ss[j] - p.sigma_v);
-            if (d < best) { best = d; idx = j; }
-        }
+        const auto idx = block::pdd_index(pdd, p.sigma_v, I.g.pdd_steps);
         if (idx >= I.pdd_w.size()) throw std::runtime_error("h3 cuda: PDD head index out of range");
         head_w = I.pdd_w[idx].as<float>();
         head_b = I.pdd_b[idx].as<float>();
