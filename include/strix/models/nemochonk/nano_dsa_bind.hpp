@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/weight/tensor_rank.hpp"
+
 #include <stdexcept>
 #include <string>
 
@@ -35,7 +37,8 @@ Binding bind(const Store &store, const std::string &prefix, const Config &cfg) {
     const auto name = prefix + "indexer.";
     const auto check = [&](const std::string &key, unsigned width, unsigned height) {
         const auto &t = store.req(key);
-        if (!t.info || !t.dev || !t.dev->p || t.info->dims.size() != (height ? 2U : 1U) ||
+        if (!t.info || !t.dev || !t.dev->p ||
+            !strix::weight::rank_at_most(t.info->dims, height ? 2U : 1U) ||
             t.info->dims[0] != width || (height && t.info->dims[1] != height))
             throw std::invalid_argument("Nano DSA invalid tensor " + key);
         return key;

@@ -83,6 +83,7 @@
 #include "models/nemochonk/flash_w4a16.cuh"
 #include "strix/hip/core/iu4_regw_pf.cuh"
 #include "models/nemochonk/nano_hip_pf.cuh"
+#include "strix/weight/tensor_rank.hpp"
 #include "strix/weight/formats/bf16_exponent_band.hpp"
 #ifdef STRIX_NANO_USE_HIPBLAS
 #include <hipblas/hipblas.h>
@@ -2362,7 +2363,7 @@ struct ResidentStore {
         unsigned count = 0;
         size_t total_b = 0;
         for (const auto &[nm, rt] : map) {
-            if (rt.dtype != GgmlType::IU4_G64_SOA || !rt.info || rt.info->dims.size() != 2) continue;
+            if (rt.dtype != GgmlType::IU4_G64_SOA || !rt.info || !strix::weight::rank_at_most(rt.info->dims, 2)) continue;
             const unsigned k = unsigned(rt.info->dims[0]);
             const unsigned rows = unsigned(rt.info->dims[1]);
             if (!iu4d::supported(k, rows)) continue;
@@ -2382,12 +2383,12 @@ struct ResidentStore {
             ++count;
         }
         gpu::check(hipStreamSynchronize(stream));
-        if (count > 0) {
-            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            std::cout << label << " A4W4 (iu4a4_dense 118.8 TOPS) load-time requant: " << count
-                      << " tensors, " << std::fixed << std::setprecision(2)
-                      << (double(total_b) / double(1ULL << 30)) << " GiB in " << ms << " ms\n";
-        }
+        if (count == 0)
+            throw std::runtime_error("STRIX_NANO_DENSE_IU4A4=1 built zero dense images");
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        std::cout << label << " A4W4 (iu4a4_dense 118.8 TOPS) load-time requant: " << count
+                  << " tensors, " << std::fixed << std::setprecision(2)
+                  << (double(total_b) / double(1ULL << 30)) << " GiB in " << ms << " ms\n";
     }
     void tp2_slice_bf16_rows(const std::string &name, size_t row0, size_t row_count,
                              STRIX_GN_API(Stream_t) stream) {
@@ -11849,7 +11850,7 @@ struct NanoRunner {
         for (const auto &[name, tensor] : store.map) {
             if (!name.ends_with(".ffn_down_shexp.weight")) continue;
             if (tensor.dtype != GgmlType::IU4_G64_SOA || !tensor.dev || !tensor.info ||
-                tensor.info->dims.size() != 2 || tensor.info->dims[0] != col::K ||
+                !strix::weight::rank_at_most(tensor.info->dims, 2) || tensor.info->dims[0] != col::K ||
                 tensor.info->dims[1] != cfg.hidden)
                 throw std::runtime_error("shared down column layout requires IU4 G64 [4096, hidden]");
             auto buf = std::make_unique<gpu::Buffer<Byte>>(col::bytes(cfg.hidden));
@@ -18697,7 +18698,7 @@ inline int run_main(int argc, char **argv) {
             throw std::invalid_argument("STRIX_NANO_BF16_BAND128=1 is disallowed under --profile exact (enqueue_tight_rows changes FP32 reduction order vs raw BF16)");
         }
         if (dense_iu4a4_enabled() && dense_fmt != DenseFmt::IU4) {
-            std::cerr << "WARNING: STRIX_NANO_DENSE_IU4A4 is enabled but --dense-fmt is not iu4; A4W4 dense tables will not be built\n";
+            throw std::runtime_error("STRIX_NANO_DENSE_IU4A4=1 requires --dense-fmt iu4");
         }
 #ifdef __HIPCC__
         const bool band128_active = band128_req && (dense_fmt == DenseFmt::BF16);
