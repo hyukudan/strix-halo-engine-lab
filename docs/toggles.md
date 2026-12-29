@@ -314,10 +314,17 @@ rows surviving trigger exhaustive scoring. Device parity and speed are pending.
 HIP builds with BLAS overlap the shared FFN with routed expert work by default
 for eligible single-rank, four-row multislot batches with IU4_G64_SOA shared
 projections. Set `STRIX_NANO_SHARED_FFN_OVERLAP=0` before startup to disable it.
-With overlap enabled, opt in to rows 1, 8 and 16 with
-`STRIX_NANO_SHARED_FFN_OVERLAP_ALL=1` (default off). Masked decode and
-two-row verification stay serial. The experiment uses scratch-free IU4
-projections and can change arithmetic at wider widths. Bitwise parity is unverified.
+On gfx1151 wave32, eligible 16-row batches also overlap by default.
+`STRIX_NANO_SHARED_FFN_OVERLAP_ALL=0` keeps only four rows and
+`STRIX_NANO_SHARED_FFN_OVERLAP_ALL=1` admits 1, 4, 8 and 16 rows when the
+master switch is on. Masked decode and two-row verification stay serial.
+Wider projections can change arithmetic. Target-only token parity does
+not establish bitwise logit identity.
+
+On gfx1151 wave32, `STRIX_NANO_IU4_GDP6_RETILE` and
+`STRIX_NANO_IU4_DENSE_RETILE` default on only for BM=4. Set either to
+`0` to disable that retile or `1` to include BM=1. Existing operand and
+device checks still apply. CUDA defaults remain off.
 
 Set `STRIX_NANO_GRAPH_DEVICE_POS=1` to try device-side token and position
 updates during single-rank, multislot target-only CLI graph replay. The default

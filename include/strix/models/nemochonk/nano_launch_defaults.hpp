@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/env_flags.hpp"
+
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -7,10 +9,32 @@
 
 namespace strix::nemochonk::nano_launch {
 
+// Cache the override, never the first launch's width or current HIP device.
+struct WidthPolicy {
+    bool automatic;
+    bool enabled;
+
+    constexpr bool retile(unsigned bm, bool gfx1151) const {
+        return gfx1151 && (bm == 1U || bm == 4U) && (automatic ? bm == 4U : enabled);
+    }
+
+    constexpr bool extra_overlap(unsigned rows, bool gfx1151) const {
+        return automatic ? gfx1151 && rows == 16U : enabled;
+    }
+};
+
+inline WidthPolicy width_policy(const char* name) {
+    const char* raw = envcfg::lookup_unrecorded(name);
+    const bool automatic = !raw || !*raw;
+    const bool enabled = envcfg::parse_flag(raw, false);
+    envcfg::record(name, raw, automatic ? "auto" : (enabled ? "1" : "0"));
+    return {automatic, enabled};
+}
+
 constexpr bool shared_ffn_overlap(unsigned rows, bool multislot, bool verify2, unsigned world,
-                                  unsigned masked_width, bool enabled, bool all_widths) {
+                                  unsigned masked_width, bool enabled, bool extra_width) {
     return enabled && multislot && !verify2 && world == 1U && masked_width == 0U &&
-           (rows == 4U || (all_widths && (rows == 1U || rows == 8U || rows == 16U)));
+           (rows == 4U || (extra_width && (rows == 1U || rows == 8U || rows == 16U)));
 }
 
 enum class Backend { hip, cuda };
