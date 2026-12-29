@@ -481,6 +481,10 @@ bool requested_split() {
     const char* sp = ::strix::levers::raw("STRIX_H3_TE_SPLIT");
     return !sp || sp[0] != '0';
 }
+bool requested_vision_split() {
+    const char* sp = ::strix::levers::raw("STRIX_H3_TE_VSPLIT");
+    return !sp || sp[0] != '0';
+}
 const char* text_identity(bool split) {
     return split ? "h3-te-lm-dense-split-v1" : "h3-te-lm-fast-f16-v1";
 }
@@ -1053,6 +1057,10 @@ struct VisionTower::Impl {
     }
 };
 
+const char* VisionTower::requested_identity() {
+    return requested_vision_split() ? "h3-te-vision-split-v1" : "h3-te-vision-f16-v1";
+}
+
 VisionTower::VisionTower() : impl_(std::make_unique<Impl>()) {}
 VisionTower::~VisionTower() {
     if (impl_ && impl_->stream) (void)hipStreamDestroy(impl_->stream);
@@ -1066,7 +1074,7 @@ std::unique_ptr<VisionTower> VisionTower::load(const std::string& dir) {
     auto& im = *vt->impl_;
     ck(hipStreamCreateWithFlags(&im.stream, hipStreamNonBlocking), "stream");
     im.query_group = strix::envcfg::flag("STRIX_H3_TE_VISION_GROUP", true);
-    if (const char* sp = ::strix::levers::raw("STRIX_H3_TE_VSPLIT"); sp && sp[0] == '0') im.split = false;
+    im.split = requested_vision_split();
     SafetensorsFile f(comfy ? dir : (dir + "/te-vision.safetensors"));
     const auto vkey = [&](const std::string& k) { return comfy ? comfy_vision_name(k) : k; };
     if (comfy && !f.has(vkey("v.patch_embed.proj.weight")))

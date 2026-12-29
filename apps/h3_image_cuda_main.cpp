@@ -55,6 +55,7 @@ std::uint32_t parse_u32(const std::string& s) {
 
 Args parse_args(int argc, char** argv) {
     Args a;
+    bool sparse_tuning = false;
     for (int i = 1; i < argc; ++i) {
         const std::string k = argv[i];
         auto val = [&]() {
@@ -70,26 +71,31 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--synthetic-benchmark") a.synthetic = true;
         else if (k == "--text-len") { a.explicit_length = true; a.text_len = parse_u32(val()); }
         else if (k == "--prompt" || k == "--te-pack")
-            throw std::invalid_argument("use strix-h3-image --te-pack PACK --prompt TEXT and replay its text-only --te-cache FILE.h3te here");
+            throw std::invalid_argument("run strix-h3-image --te-pack PACK --prompt TEXT without references, then pass its automatically cached .h3te file here with --te-cache FILE.h3te");
         else if (k == "--seed") a.seed = parse_u32(val());
         else if (k == "--warmup") a.warmup = parse_u32(val());
         else if (k == "--no-vae") a.no_vae = true;
         else if (k == "--no-png") a.no_png = true;
         else if (k == "--fast-sparse") a.fast_sparse = true;
-        else if (k == "--sparse-tau") a.sparse_tau = std::stof(val());
-        else if (k == "--sparse-dense-calls") a.sparse_dense_calls = parse_u32(val());
+        else if (k == "--sparse-tau") { a.sparse_tau = std::stof(val()); sparse_tuning = true; }
+        else if (k == "--sparse-dense-calls") { a.sparse_dense_calls = parse_u32(val()); sparse_tuning = true; }
         else if (k == "--save-latent") a.save_latent = val();
         else if (k == "--help") {
             std::cout << "strix-h3-image-cuda --dit DIT.safetensors [--vae VAE.safetensors] "
                          "[--width W] [--height H] (--te-cache FILE.h3te | --synthetic-benchmark [--text-len L]) [--seed N] [--warmup K] "
                          "[--output PNG] [--save-latent PATH] [--no-vae] [--no-png] "
-                         "[--fast-sparse] [--sparse-tau F] [--sparse-dense-calls N]\n";
+                         "[--fast-sparse [--sparse-tau F] [--sparse-dense-calls N]]\n"
+                         "HIP strix-h3-image automatically writes .h3te files when caching is available.\n"
+                         "Set STRIX_H3_TE_CACHE_DIR to choose the directory. Replay a text-only file here with --te-cache.\n";
             std::exit(0);
         } else {
             throw std::invalid_argument("unknown option: " + k);
         }
     }
     if (a.dit.empty()) throw std::invalid_argument("--dit is required");
+    const char* tau_env = strix::envcfg::lookup_unrecorded("STRIX_H3_CUDA_SPARSE_TAU");
+    if (!a.fast_sparse && (sparse_tuning || (tau_env && *tau_env)))
+        std::cerr << "warning: ignoring sparse tuning without --fast-sparse\n";
     return a;
 }
 
