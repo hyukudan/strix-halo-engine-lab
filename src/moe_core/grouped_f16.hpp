@@ -96,7 +96,6 @@ static __device__ __forceinline__ FragmentFloat8 f16_wmma(FragmentWord8 a,Fragme
 // mul1_pair, hadamard128, uniform, uni), Fold (stage width), CP (output tiles per wave), Input (kFused, stage, offset),
 // Output (store of a finished row). Engines bind the traits; the device body lives here once.
 #include <cstddef>
-#include <cstdint>
 namespace strix::moe_core::folded_f16 {
 using Half16 = _Float16 __attribute__((ext_vector_type(16)));
 using Float8 = float __attribute__((ext_vector_type(8)));

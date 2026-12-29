@@ -199,8 +199,6 @@ struct TightGroupSweep {
 #include "strix/weight/formats/scalar_float.hpp"
 #include "weight_decode.hpp"
 
-#include <cstdio>
-
 namespace strix::core::dense_linear {
 
 enum class Epilogue : std::uint8_t { store, silu_mul, store_tight_rows, store_tight_rows_bf16, store_mapped, store_gathered,
