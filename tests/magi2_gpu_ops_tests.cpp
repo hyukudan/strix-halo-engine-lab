@@ -2,6 +2,7 @@
 #include "magi2_pipeline_fixture.hpp"
 
 #include <cassert>
+#include <optional>
 
 namespace {
 using namespace strix::magi2;
@@ -55,6 +56,9 @@ struct Trace final : gpu::Backend {
     struct Session final : gpu::DitSession {
         Trace& t;
         gpu::Partition p;
+        std::array<bool, moe_layers> loaded{};
+        std::optional<strix::exec::LayerSweep> stream;
+        strix::exec::LayerSweep* sweep() override { return &stream.value(); }
         Bytes prepared = uma::heads;
         sharding::Phase pending{};
         alignas(16) std::array<std::uint8_t, 8192> codes{};
@@ -64,6 +68,11 @@ struct Trace final : gpu::Backend {
         Session(Trace& trace, gpu::Partition part) : t(trace), p(part) {}
         ~Session() override { t.events += 'd'; }
         std::vector<float> embed(const dit::Evaluation& in) override {
+            stream.emplace(moe_layers, [this](Bytes l, Bytes bank, std::stop_token) {
+                assert(bank == l % 2);
+                loaded[l] = true;
+            });
+            loaded.fill(false);
             assert(in.mode == dit_mode(t.mode));
             assert(in.video.front() == (t.mode == I2V ? 6 : t.mode == I2I ? 4 : 2));
             if (t.mode == R2V) {
@@ -80,6 +89,7 @@ struct Trace final : gpu::Backend {
             return rows;
         }
         void residency(Bytes layer, Bytes head, const uma::Counts& rows) override {
+            assert(loaded.at(layer));
             assert(layer + dit::first_moe == t.blocks && rows.back() == 3);
             prepared = head;
             ++t.heads;

@@ -24,6 +24,7 @@
 #include "strix/model_data/qwen3_8_27b.hpp"
 #include "strix/cuda_core/operand_cache_plan.hpp"
 #include "strix/qwen35/config.hpp"
+#include "strix/qwen35/layer_capture.hpp"
 #include "strix/qwen35/cuda_weight_source.hpp"
 #include "strix/split_k_policy.hpp"
 #include "strix/qwen35/engine_types.hpp"
@@ -157,6 +158,7 @@ struct EngineOptions {
     // Per-engine plan bound to the weights at init. The "-skf1" suffix names the request; on a device without FAST rows the bits
     // are EXACT (print_split_policy reports the effective policy and the device key).
     split_k::Profile nvfp4_split = split_k::Profile::exact;
+    int capture_layer_index = no_capture;  // zero-based decoder output, before the next or final norm
 };
 
 // Named identity of the arithmetic + weight source; also the prefix-cache key (caches never mix identities).
@@ -363,6 +365,10 @@ public:
     // Host copies (synchronize the stream).
     void read_logits(const RowsOut& o, std::uint32_t row, float* host_vocab) const;
     void read_top(const RowsOut& o, std::uint32_t rows, std::uint32_t* host, std::uint32_t row0 = 0) const;
+    // Device [rows][hidden] float residual after the selected block, null when disabled.
+    // All n prompt rows for prefill, otherwise the last trunk window in batch order.
+    // Same stream and lifetime as hidden_pre. Independent of commit and LogitRows.
+    [[nodiscard]] const float* captured_hidden() const;
     void read_hidden(const float* dev, std::uint32_t rows, float* host) const;
     void sync() const;
 

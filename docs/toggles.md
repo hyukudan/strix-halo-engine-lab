@@ -300,6 +300,11 @@ Restart after changing either switch. Set both to `0` to disable both paths.
 retain the mask path. Default off pending device identity and timing checks.
 Set to `0` and restart to restore the incumbent.
 
+`STRIX_NANO_MOE_MASK6_TILE16=1` selects 16 hits per tile for both HIP Q8_1
+decode projections with six-word masks (257–384 routed slots). Four- and
+ten-word masks are unchanged. The default stays at eight hits pending
+register, spill, identity and timing checks. Set to `0` and restart to restore it.
+
 `STRIX_NANO_B17_WAVE32=1` opts into four rows per wave for compact interleaved
 B17 up projections on HIP gfx1151 with latent width 768 and intermediate
 width 4096. Down always uses one row per wave, as does up by default (`0`). This schedule retains the

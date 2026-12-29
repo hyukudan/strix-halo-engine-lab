@@ -6,7 +6,7 @@
 
 #include <chrono>
 #include <functional>
-#include <future>
+#include <cmath>
 #include <iomanip>
 #include <numeric>
 
@@ -106,9 +106,8 @@ class MoeStep {
     void load(Bytes key, Cache::Ticket ticket) {
         auto& slot = slots_.at(ticket.slot);
         slot.resize(slot_bytes);
-        // Futures join on unwinding too, before any failed slot is retired.
-        std::array<std::future<void>, prefetch_queue_depth> batch;
-        for (std::size_t p = 0; p < batch.size(); ++p) {
+        // Synchronous single-row CPU probe. Streaming sessions use SweepScheduler.
+        for (std::size_t p = 0; p < span_bytes.size(); ++p) {
             const auto plane = resolve_(key, p);
             const auto& h = plane.shard;
             const auto& t = h.tensors.at(plane.name);
@@ -116,11 +115,10 @@ class MoeStep {
                 plane.displacement > t.end - t.begin ||
                 span_bytes[p] > t.end - t.begin - plane.displacement)
                 throw std::out_of_range("MAGI-2 plane outside indexed tensor");
-            batch[p] = std::async(std::launch::async, std::cref(read_), std::cref(h),
+            read_(h,
                 h.base + t.begin + plane.displacement,
                 std::span(slot).subspan(slot_offsets[p], span_bytes[p]));
         }
-        for (auto& f : batch) f.get();
     }
 
     // CPU probe convention: gate rows, then up rows, SwiGLU, down.

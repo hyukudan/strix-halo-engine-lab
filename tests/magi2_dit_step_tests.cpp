@@ -7,6 +7,18 @@ namespace {
 using namespace strix::magi2;
 using namespace strix::magi2::dit;
 
+struct DeviceProbe {
+    struct State { bool ran = false; };
+    int evaluations = 0;
+    State embed(const Evaluation&) { return {}; }
+    friend void stack(State& state, DeviceProbe&) { state.ran = true; }
+    Latents denoise_device(const Evaluation& eval, State& state) {
+        assert(state.ran);
+        ++evaluations;
+        return {std::vector<float>(eval.video.size(), 1), std::vector<float>(eval.audio.size(), 2)};
+    }
+};
+
 struct Probe {
     alignas(16) std::array<std::uint8_t, 8192> codes{};
     alignas(16) std::array<std::uint8_t, 1024> scales{};
@@ -104,6 +116,10 @@ void rejects(auto fn) {
 int main() {
     std::vector<float> noise(48, 1), image(48, 0), audio(64, 2);
     const Noise still{noise, 1}, movie{noise, 1, audio};
+    DeviceProbe device;
+    const auto result = denoise({Mode::t2v, movie}, device, {.steps = 2});
+    assert(device.evaluations == 2);
+    assert(result.video == std::vector<float>(48, 0) && result.audio == std::vector<float>(64, 0));
     const std::array refs{ReferenceRow{}};
     for (Mode mode : {Mode::t2i, Mode::t2v, Mode::i2i, Mode::i2v, Mode::r2v}) {
         Input in{mode, mode == Mode::t2i || mode == Mode::i2i ? still : movie};

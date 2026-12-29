@@ -235,7 +235,9 @@ __global__ void attn_cache_append_multislot_dev_kernel(std::uint8_t *__restrict_
                                                        const unsigned *__restrict__ d_pos_slots,
                                                        unsigned d, unsigned m,
                                                        size_t kv_stride, size_t kv_sc_stride,
-                                                       size_t idx_stride, size_t idx_sc_stride) {
+                                                       size_t idx_stride, size_t idx_sc_stride,
+                                                       const unsigned *accept = nullptr) {
+    if (accept && !accept[blockIdx.x]) return;
     const unsigned slot = blockIdx.x, pos = d_pos_slots[slot];
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
     const unsigned d_groups = (d + 127U) >> 7, m_groups = (m + 127U) >> 7;

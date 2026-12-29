@@ -2,7 +2,9 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#ifdef MAGI2_BUILD_DLL
+#ifndef _WIN32
+#define MAGI2_API
+#elif defined(MAGI2_BUILD_DLL)
 #define MAGI2_API __declspec(dllexport)
 #else
 #define MAGI2_API __declspec(dllimport)

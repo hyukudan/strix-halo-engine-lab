@@ -250,6 +250,17 @@ inline void euler(std::span<float> x, std::span<const float> velocity, float dt)
 }
 
 template<class Adapter>
+Latents evaluate(const Evaluation& eval, Adapter& a) {
+    auto hidden = a.embed(eval);
+    // DeviceState supplies stack through ADL and stays on device through the head.
+    stack(hidden, a);
+    if constexpr (requires { a.denoise_device(eval, hidden); })
+        return a.denoise_device(eval, hidden);
+    else
+        return a.velocity(eval, std::span<const float>(hidden));
+}
+
+template<class Adapter>
 Latents denoise(const Input& in, Adapter& a, const ModelConfig& cfg) {
     cfg.validate();
     auto x = initialize(in);
@@ -259,9 +270,7 @@ Latents denoise(const Input& in, Adapter& a, const ModelConfig& cfg) {
         std::fill(times.begin(), times.end(), vt);
         if (in.mode == Mode::i2v) times.front() = 0;
         const Evaluation eval{in.mode, x.video, times, x.audio, at, in.references};
-        auto hidden = a.embed(eval);
-        stack(hidden, a);
-        const auto velocity = a.velocity(eval, std::span<const float>(hidden));
+        const auto velocity = evaluate(eval, a);
         const float next = float(cfg.steps - i - 1) / float(cfg.steps);
         const float next_v = shifted(next, cfg.shift), next_a = shifted(next, cfg.audio_shift);
         euler(x.video, velocity.video, vt - next_v);

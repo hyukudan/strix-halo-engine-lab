@@ -80,9 +80,11 @@ void exercise() {
         return std::pair{std::span(logits), std::span(bias)};
     };
     MoeStep small(8, gate, down, resolve, read);
-    try { small.run(input, router); check(false); }
-    catch (const std::ios_base::failure&) {}
-    check(calls == 4);
+    try {
+        small.run(input, router);
+        check(false);
+    } catch (const std::ios_base::failure&) {}
+    check(calls == 2);
     calls = 0;
     const auto result = small.run(input, router);
     check(result.hits == 0 && result.misses == 4608 && calls == 4608 * 4);

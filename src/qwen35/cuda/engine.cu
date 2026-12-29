@@ -269,6 +269,8 @@ void CudaEngine::Impl::init() {
         m_eh = W.dense(nm(c.layers, "nextn.eh_proj.weight"));
     }
     const std::uint32_t H = c.hidden;
+    capture = allocate_capture(opt.capture_layer_index, c.layers, RM, opt.max_positions,
+                               [&](std::uint32_t rows) { return alloc<float>(core::checked_product({rows, H})); });
     x = alloc<float>(RM * H);
     xn = alloc<float>(RM * H);
     z = alloc<float>(RM * gd.v_width());

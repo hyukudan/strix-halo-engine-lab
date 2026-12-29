@@ -22,7 +22,7 @@ static void test_groups() {
     std::uint8_t pairs[8];
     float out[16];
     for (unsigned b = 0; b <= 126; ++b) {
-        const float scale = b < 8 ? float(b) / 512.f : std::ldexp(1.f + float(b % 8) / 8.f, int(b / 8) - 7);
+        const float scale = b < 8 ? static_cast<float>(b) / 512.f : std::ldexp(1.f + static_cast<float>(b % 8) / 8.f, int(b / 8) - 7);
         for (unsigned p = 0; p < 256; ++p) {
             std::fill_n(pairs, 8, static_cast<std::uint8_t>(p));
             for (float s : {1.f, 0.1234567f}) {

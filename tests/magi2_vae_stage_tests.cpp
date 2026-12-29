@@ -95,6 +95,17 @@ int main() {
     rejects([&] { run(T2V, true); });
     assert(r.log.empty());
     assert(run(T2V) == "DTd-");
+    // Keep payload, dtype, count and input shape intact but corrupt a role.
+    {
+        std::fstream f(model, std::ios::binary | std::ios::in | std::ios::out);
+        std::string header(20000, ' ');
+        f.read(header.data(), 20000);
+        const auto pos = header.find("decoder.conv_out.conv.bias");
+        assert(pos != std::string::npos);
+        f.seekp(static_cast<std::streamoff>(pos + 15));
+        f.put('x');
+    }
+    rejects([&] { run(T2V); });
     fs::resize_file(model, 12);
     rejects([&] { run(T2I); });
     tensors(model, "{}", 0);

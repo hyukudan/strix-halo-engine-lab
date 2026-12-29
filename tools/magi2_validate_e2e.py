@@ -45,7 +45,7 @@ def resolve(config, mode, env):
     return paths
 
 
-def check_plan(plan, topology, paths, mode, reserve_gib=12):
+def check_plan(plan, topology, paths, mode, reserve_gib=7):
     def expect(section, fields):
         for key, value in fields.items():
             if (not isinstance(section, dict) or type(section.get(key)) is not type(value)
@@ -65,7 +65,9 @@ def check_plan(plan, topology, paths, mode, reserve_gib=12):
     fixed = 272247008400 - total * slot
     if topology in ("pp2", "ep2-hybrid"):
         fixed //= 2
-    usable = (128 - reserve_gib) << 30
+    if topology == "ep2-hybrid":
+        fixed += 400_000_000
+    usable = (1172 << 30) // 10 - (reserve_gib << 30)
     slots = min(total // ranks, (usable - fixed) // slot)
     expect(plan.get("residency"), dict(
         ranks=ranks, reserve_gib_per_rank=reserve_gib, usable_bytes_per_rank=usable,

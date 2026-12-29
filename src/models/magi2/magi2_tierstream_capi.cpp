@@ -2,14 +2,12 @@
 #include "strix/models/magi2/magi2_tierstream_capi.h"
 #include "strix/models/magi2/magi2_runtime_plan.hpp"
 #include "strix/models/magi2/magi2_st_index.hpp"
-#include "strix/models/magi2/magi2_win_async_reader.hpp"
 
 #include <memory>
 
 namespace m = strix::magi2;
 
 namespace {
-using Cache = strix::exec::ExpertTierCache;
 
 m::DenseShapes fixture_shapes() {
     m::DenseShapes shapes{};
@@ -19,15 +17,11 @@ m::DenseShapes fixture_shapes() {
 
 struct Planned {
     m::RuntimePlan plan;
-    Cache device, ram;
-    m::WinAsyncReader reader;
     std::string stats;
 
     Planned(const magi2_budget& b, size_t tensors)
         : plan({b.free_vram, b.free_ram, b.workspace, b.host_reserve, b.pinned_limit},
                b.top_k, {4096, 512}, {512, 2048}, fixture_shapes()),
-          device(plan.make_cache(Cache::Tier::device)),
-          ram(plan.make_cache(Cache::Tier::ram)),
           stats(R"({"mode":"cpu_plan","synthetic_shapes":true,"indexed_tensors":)" +
                 std::to_string(tensors) + R"(,"plan":)" + plan.summary_json(b.ssd_misses) + "}") {}
 };

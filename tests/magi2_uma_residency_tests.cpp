@@ -21,7 +21,7 @@ void capacity_tests() {
         {Layout::replicated, 15, 124336, 8432, 4091},
     };
     for (auto r : rows) {
-        const auto p = plan(r.layout, r.reserve);
+        const auto p = plan_bytes(r.layout, r.reserve * gib, 128 * gib, 0);
         assert(p.slots() == r.slots);
         assert(std::lround(10000 * p.coverage()) == r.percent100);
         assert(std::lround(static_cast<double>(p.overflow_bytes()) / 1e7) == r.gb100);

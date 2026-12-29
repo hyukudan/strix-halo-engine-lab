@@ -1664,6 +1664,7 @@
 {"STRIX_NANO_MOE_BF16", "text", "site", "unclassified", ""},
 {"STRIX_NANO_MOE_BK64", "text", "site", "unclassified", ""},
 {"STRIX_NANO_MOE_BM32", "text", "site", "unclassified", ""},
+{"STRIX_NANO_MOE_MASK6_TILE16", "flag", "off", "exact", "docs/toggles.md"},
 {"STRIX_NANO_MOE_SOA", "text", "site", "unclassified", ""},
 {"STRIX_NANO_MOE_TILE_M", "text", "site", "unclassified", ""},
 {"STRIX_NANO_MTP_RPB16", "text", "site", "unclassified", ""},

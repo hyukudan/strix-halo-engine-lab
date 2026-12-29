@@ -9212,7 +9212,9 @@ __global__ void attn_cache_append_multislot_dev_kernel(Byte *__restrict__ kv_all
                                                        const unsigned *__restrict__ d_pos_slots,
                                                        unsigned d, unsigned m,
                                                        size_t kv_stride, size_t kv_sc_stride,
-                                                       size_t idx_stride, size_t idx_sc_stride) {
+                                                       size_t idx_stride, size_t idx_sc_stride,
+                                                       const unsigned *accept = nullptr) {
+    if (accept && !accept[blockIdx.x]) return;
     const unsigned slot = blockIdx.x, pos = d_pos_slots[slot];
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
     const unsigned d_groups = (d + 127U) >> 7, m_groups = (m + 127U) >> 7;
@@ -10732,7 +10734,6 @@ struct FactorizedGru {
 
 namespace df = strix::models::nemochonk::nano_dflash;
 struct EagleDraft {
-    std::unique_ptr<df::cuda_block::Draft> flash;
     std::unique_ptr<FactorizedGru> factorized;
     gpu::Buffer<int> d_prev_token{1};
     gpu::Buffer<float> seed{gru::taps}, rows{5 * gru::taps};
@@ -10740,6 +10741,7 @@ struct EagleDraft {
 #ifdef __HIPCC__
     std::unique_ptr<strix::models::nemochonk::nano_dflash::ResidentK4<gpu::Buffer>> device_block;
 #else
+    std::unique_ptr<df::cuda_block::Draft> flash;
     std::unique_ptr<strix::models::nemochonk::NanoHostDraft> host;
     std::vector<float> taps;
 #endif
@@ -14988,8 +14990,9 @@ struct NanoRunner {
                     auto *q_buf = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
                     auto *sz_buf = reinterpret_cast<float *>(q_buf + qz_bytes);
                     auto *sact_buf = reinterpret_cast<float *>(q_buf + qact_bytes);
-                    auto launch = [&](auto words, unsigned off, unsigned tc) {
+                    auto launch = [&](auto words, unsigned off, unsigned tc, auto wide_tile) {
                         constexpr int MW = decltype(words)::value;
+                        constexpr int tile = decltype(wide_tile)::value ? 16 : q8::decode_tile_tokens<MW>;
                         const unsigned slot_count = tc * cfg.top_k;
                         const unsigned dedup_grid_y = std::min(slot_count, 16U);
                         const unsigned *ids_p = pf.moe_ids->p + size_t(off) * cfg.top_k;
@@ -15019,7 +15022,7 @@ struct NanoRunner {
                         if (up_exps.dtype == GgmlType::MXFP4_SOA) {
                             const auto project = narrow
                                 ? q8::launch_moe_mxfp4_soa_up_dedup128_q8_1<16, 8>
-                                : q8::launch_moe_mxfp4_soa_up_dedup256_q8_1_nolocal<8, q8::decode_tile_tokens<MW>, MW>;
+                                : q8::launch_moe_mxfp4_soa_up_dedup256_q8_1_nolocal<8, tile, MW>;
                             project(
                                 up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sz_buf, act_p, cfg.experts, cfg.latent, INTER, cfg.top_k,
@@ -15028,7 +15031,7 @@ struct NanoRunner {
                             const auto project = narrow
                                 ? q8::launch_moe_b17_up_dedup128_q8_1<16, 8>
                                 : full16 ? q8::launch_moe_b17_up_dedup256_q8_1_nolocal<8, 16, 4, true>
-                                : q8::launch_moe_b17_up_dedup256_q8_1_nolocal<8, q8::decode_tile_tokens<MW>, MW>;
+                                : q8::launch_moe_b17_up_dedup256_q8_1_nolocal<8, tile, MW>;
                             project(
                                 up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sz_buf, act_p, cfg.latent, INTER, cfg.top_k,
@@ -15039,7 +15042,7 @@ struct NanoRunner {
                         if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                             const auto project = narrow
                                 ? q8::launch_moe_mxfp4_soa_down_dedup128_q8_1<16, 8>
-                                : q8::launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal<8, q8::decode_tile_tokens<MW>, MW>;
+                                : q8::launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal<8, tile, MW>;
                             project(
                                 dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sact_buf, slots_p, cfg.experts, INTER, cfg.latent,
@@ -15048,7 +15051,7 @@ struct NanoRunner {
                             const auto project = narrow
                                 ? q8::launch_moe_b17_down_dedup128_q8_1<16, 8>
                                 : full16 ? q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, 16, 4, true>
-                                : q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, q8::decode_tile_tokens<MW>, MW>;
+                                : q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, tile, MW>;
                             project(
                                 dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sact_buf, slots_p, INTER, cfg.latent,
@@ -15056,12 +15059,16 @@ struct NanoRunner {
                         }
                     };
                     if (full_batch) {
-                        if (total_slots <= 256U) launch(std::integral_constant<int, 4>{}, 0U, T);
-                        else if (total_slots <= 384U) launch(std::integral_constant<int, 6>{}, 0U, T);
-                        else launch(std::integral_constant<int, 10>{}, 0U, T);
+                        if (total_slots <= 256U) launch(std::integral_constant<int, 4>{}, 0U, T, std::false_type{});
+                        else if (total_slots <= 384U) {
+                            static const bool tile16 = strix::envcfg::flag("STRIX_NANO_MOE_MASK6_TILE16", false);
+                            if (tile16) launch(std::integral_constant<int, 6>{}, 0U, T, std::true_type{});
+                            else launch(std::integral_constant<int, 6>{}, 0U, T, std::false_type{});
+                        }
+                        else launch(std::integral_constant<int, 10>{}, 0U, T, std::false_type{});
                     } else {
                         for (unsigned off = 0U; off < T; off += 16U)
-                            launch(std::integral_constant<int, 4>{}, off, std::min(16U, T - off));
+                            launch(std::integral_constant<int, 4>{}, off, std::min(16U, T - off), std::false_type{});
                     }
                 } else {
                     const unsigned dedup_grid_y = (total_slots < 16U) ? total_slots : 16U;
@@ -16649,7 +16656,8 @@ struct NanoRunner {
     }
 
     void draft_step_multislot(unsigned C, const float *emb_b, const float *prev_h_b,
-                              const unsigned *d_mtp_pos_per_slot, float *out_h_b, bool h_first) {
+                              const unsigned *d_mtp_pos_per_slot, float *out_h_b, bool h_first,
+                              const unsigned *warm_accept = nullptr) {
         const std::string p = "blk." + std::to_string(mtp_drafter->layer_idx) + ".";
         auto &ms = mtp_drafter->store;
         auto &mc = mtp_drafter->cfg;
@@ -16663,7 +16671,7 @@ struct NanoRunner {
             pf.h_all->p, pf.x->p, ms.f32(p + "attn_norm.weight"), H, mc.rms_eps);
         const unsigned rq = mc.attn_heads * mc.head_dim, rk = mc.head_dim, rv = mc.head_dim;
         const unsigned ri = skip_indexer ? 0U : mc.idx_dim;
-        launch_matmat_from(ms, p + "attn_q.weight", pf.x->p, pf.attn_q->p, C, H, rq);
+        if (!warm_accept) launch_matmat_from(ms, p + "attn_q.weight", pf.x->p, pf.attn_q->p, C, H, rq);
         launch_matmat_from(ms, p + "attn_k.weight", pf.x->p, pf.attn_k->p, C, H, rk, -1.f, false, false, true);
         launch_matmat_from(ms, p + "attn_v.weight", pf.x->p, pf.attn_v->p, C, H, rv, -1.f, false, false, true);
         if (!skip_indexer) launch_matmat_from(ms, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, C, H, ri, -1.f, false, false, true);
@@ -16675,7 +16683,8 @@ struct NanoRunner {
             as.kv.p, as.kv_scales.p, as.index.p, as.index_scales.p,
             pf.attn_k->p, pf.attn_v->p, pf.idx_k->p, d_mtp_pos_per_slot, as.d,
             skip_indexer ? 0U : as.m,
-            as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride);
+            as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride, warm_accept);
+        if (warm_accept) return;
         strix::hip::core::nano_slot::attn_decode_mqa_multislot_dev_kernel<<<dim3(mc.attn_heads, C), 256, as.d * sizeof(float), stream>>>(
             as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_mtp_pos_per_slot, mc.attn_heads, as.d,
             as.kv_stride, as.kv_sc_stride);
@@ -16693,12 +16702,20 @@ struct NanoRunner {
         route_fast_batch_kernel<<<C, 32, 0, stream>>>(
             pf.moe_logits->p, ms.f32(p + "exp_probs_b.bias"), mc.experts, mc.top_k,
             pf.moe_ids->p, pf.moe_weights->p);
-        if (C >= 2U && C <= 8U && total_slots <= 128U) {
-            const unsigned dedup_grid_y = (total_slots < 16U) ? total_slots : 16U;
-            strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
-                pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
-            const bool use_moe_q8_1 = moe_q8_1_enabled();
-            if (use_moe_q8_1 && (mc.latent & 63U) == 0U) {
+        const bool narrow = C >= 2U && C <= 8U && total_slots <= 128U;
+        const bool use_q8 = (mc.latent & 63U) == 0U && moe_q8_1_enabled();
+        const bool wide = C > 8U && C <= 16U && mc.top_k <= 16U && total_slots <= 160U && use_q8;
+        if (narrow || wide) {
+            namespace q8 = strix::moe_core::q8_1;
+            const unsigned dedup_grid_y = std::min(total_slots, 16U);
+            if (wide) {
+                q8::launch_moe_dedup_slots256_q8_1<4>(
+                    pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p, stream);
+            } else {
+                strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
+                    pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+            }
+            if (use_q8) {
                 const size_t qz_bytes = size_t(C) * mc.latent;
                 const size_t sz_bytes = size_t(C) * (mc.latent >> 6) * sizeof(float);
                 const size_t qact_bytes = size_t(total_slots) * 4096U;
@@ -16713,28 +16730,40 @@ struct NanoRunner {
                 strix::moe_core::q8_1::launch_quantize_moe_act_q8_1_g64(
                     pf.moe_z->p, q_buf, sz_buf, C, mc.latent, stream);
                 if (up_exps.dtype == GgmlType::MXFP4_SOA) {
-                    strix::moe_core::q8_1::launch_moe_mxfp4_soa_up_dedup128_q8_1<16, 8>(
+                    const auto project = wide
+                        ? q8::launch_moe_mxfp4_soa_up_dedup256_q8_1_nolocal<8, 16, 4>
+                        : q8::launch_moe_mxfp4_soa_up_dedup128_q8_1<16, 8>;
+                    project(
                         up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         q_buf, sz_buf, pf.moe_act->p, mc.experts, mc.latent, 4096U, mc.top_k,
                         mc.expert_clamp, dedup_grid_y, stream);
                 } else {
-                    strix::moe_core::q8_1::launch_moe_b17_up_dedup128_q8_1<16, 8>(
+                    const auto project = wide
+                        ? q8::launch_moe_b17_up_dedup256_q8_1_nolocal<8, 16, 4>
+                        : q8::launch_moe_b17_up_dedup128_q8_1<16, 8>;
+                    project(
                         up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         q_buf, sz_buf, pf.moe_act->p, mc.latent, 4096U, mc.top_k,
-                        mc.expert_clamp, dedup_grid_y, stream);
+                        mc.expert_clamp, dedup_grid_y, stream, wide ? mc.experts : 0U);
                 }
                 strix::moe_core::q8_1::launch_quantize_moe_act_q8_1_g64(
                     pf.moe_act->p, q_buf, sact_buf, total_slots, 4096U, stream);
                 if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
-                    strix::moe_core::q8_1::launch_moe_mxfp4_soa_down_dedup128_q8_1<16, 8>(
+                    const auto project = wide
+                        ? q8::launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal<8, 16, 4>
+                        : q8::launch_moe_mxfp4_soa_down_dedup128_q8_1<16, 8>;
+                    project(
                         dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         q_buf, sact_buf, pf.moe_slots->p, mc.experts, 4096U, mc.latent,
                         dedup_grid_y, stream);
                 } else {
-                    strix::moe_core::q8_1::launch_moe_b17_down_dedup128_q8_1<16, 8>(
+                    const auto project = wide
+                        ? q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, 16, 4>
+                        : q8::launch_moe_b17_down_dedup128_q8_1<16, 8>;
+                    project(
                         dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         q_buf, sact_buf, pf.moe_slots->p, 4096U, mc.latent,
-                        dedup_grid_y, stream);
+                        dedup_grid_y, stream, wide ? mc.experts : 0U);
                 }
             } else {
                 if (up_exps.dtype == GgmlType::MXFP4_SOA) {
@@ -16826,7 +16855,7 @@ struct NanoRunner {
                 }
             }
         } else {
-            launch_matmat_from(ms, p + "attn_q.weight", pf.x->p, pf.attn_q->p, C, H, rq);
+            if (!warm_accept) launch_matmat_from(ms, p + "attn_q.weight", pf.x->p, pf.attn_q->p, C, H, rq);
             launch_matmat_from(ms, p + "attn_k.weight", pf.x->p, pf.attn_k->p, C, H, rk, -1.f, false, false, true);
             launch_matmat_from(ms, p + "attn_v.weight", pf.x->p, pf.attn_v->p, C, H, rv, -1.f, false, false, true);
             if (!skip_indexer) launch_matmat_from(ms, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, C, H, ri, -1.f, false, false, true);
@@ -16839,7 +16868,8 @@ struct NanoRunner {
             as.kv.p, as.kv_scales.p, as.index.p, as.index_scales.p,
             pf.attn_k->p, pf.attn_v->p, pf.idx_k->p, d_mtp_pos_per_slot, as.d,
             skip_indexer ? 0U : as.m,
-            as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride);
+            as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride, warm_accept);
+        if (warm_accept) return;
         attn_decode_mqa_multislot_dev_kernel<<<dim3(mc.attn_heads, C), 256, as.d * sizeof(float), stream>>>(
             as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_mtp_pos_per_slot, mc.attn_heads, as.d,
             as.kv_stride, as.kv_sc_stride);
@@ -16942,6 +16972,20 @@ struct NanoRunner {
         rmsnorm_batch_kernel<<<C, 256, 0, stream>>>(
             pf.h_all->p, out_h_b, ms.f32(p + "nextn.shared_head_norm.weight"), H, mc.rms_eps);
 #endif
+    }
+
+    // Verify row 0 predicts the draft. Pair it with that token at the original
+    // target position, before the next draft appends at the advanced pos - 1.
+    void warm_mtp_multislot(unsigned C, const float *verify_h, bool h_first) {
+        const size_t row = size_t(cfg.hidden) * sizeof(float);
+        gpu::check(STRIX_GN_API(Memcpy2DAsync)(
+            mtp_h_out_slots->p, row, verify_h, 2U * row, row, C,
+            STRIX_GN_API(MemcpyDeviceToDevice), stream));
+        const auto *emb = reinterpret_cast<const std::uint16_t *>(store.req("token_embd.weight").dev->p);
+        embed_replicate_batch_kernel<<<C, 256, 0, stream>>>(
+            emb, d_slot_draft_ids->p, mtp_emb_slots->p, C, cfg.hidden, 1U);
+        draft_step_multislot(C, mtp_emb_slots->p, mtp_h_out_slots->p, d_pos_slots->p,
+                             nullptr, h_first, d_slot_accept->p);
     }
 
     void multislot_mtp_round_body(unsigned C, bool h_first) {
@@ -18793,7 +18837,7 @@ inline int run_main(int argc, char **argv) {
                 runner.capture_expert_stats = false;
             }
             if (bad) throw std::runtime_error("non-finite logits during multislot MTP verify");
-            bool any_reject = false;
+            bool any_reject = false, any_accept = false;
             size_t round_emitted = 0;
             for (unsigned c = 0; c < concurrency; ++c) {
                 if (slot_done[c] || slot_gen[c].size() >= max_tokens) {
@@ -18802,7 +18846,8 @@ inline int run_main(int argc, char **argv) {
                 }
                 const bool acc = (h_target[c * 2U] == h_draft[c]) && (slot_gen[c].size() + 1U < max_tokens);
                 h_accept[c] = acc ? 1U : 0U;
-                if (!acc) any_reject = true;
+                if (acc) any_accept = true;
+                else any_reject = true;
                 ++mtp_rounds;
                 ++mtp_drafted;
                 if (acc) {
@@ -18848,6 +18893,8 @@ inline int run_main(int argc, char **argv) {
             mtp_copy_prev_h_slots_kernel<<<dim3((set.cfg.hidden + 255U) / 256U, concurrency), 256, 0, runner.stream>>>(
                 runner.mtp_prev_h_slots->p, hv_src, runner.d_slot_accept->p, set.cfg.hidden);
 #endif
+            // Warming reuses pf.h_all, so preserve the continuation rows first.
+            if (any_accept) runner.warm_mtp_multislot(concurrency, hv_src, mtp_h_first);
             if (do_stats_round) {
                 gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
                 stats_step_gen = round_emitted;
@@ -19076,8 +19123,13 @@ inline int run_main(int argc, char **argv) {
                     runner.mtp_round_body(K, mtp_h_first);
                 }
             }
+            unsigned draft_count = K;
+#ifndef __HIPCC__
+            // Only CUDA stages the anchor in slot K. HIP already copied it to h_target[0].
+            draft_count += unsigned(use_dflash);
+#endif
             gpu::check(STRIX_GN_API(MemcpyAsync)(h_draft, runner.d_draft_ids.p,
-                                                 (K + unsigned(use_dflash)) * sizeof(unsigned),
+                                                 draft_count * sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(h_target + unsigned(use_dflash), runner.d_batch_best_id.p,
                                                  (K + 1 - unsigned(use_dflash)) * sizeof(unsigned),
@@ -19085,7 +19137,9 @@ inline int run_main(int argc, char **argv) {
             gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+#ifndef __HIPCC__
             if (use_dflash) h_target[0] = h_draft[K];
+#endif
             if (bad) throw std::runtime_error("non-finite logits during MTP verify");
 
 #ifndef __HIPCC__
