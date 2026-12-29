@@ -6,13 +6,20 @@
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "failed line %d: %s\n", __LINE__, #x); return 1; } } while (false)
 
-int main() {
+namespace gdp = strix::core::iu4a4_gdp6;
+
+const auto value = [](unsigned p, unsigned r, unsigned i) {
+    const unsigned x = ((p + 1U) * 65537U + r * 257U + i) * 2654435761U;
+    return static_cast<float>(static_cast<int>(x >> 20) - 2048);
+};
+
+template<class Image>
+int check_image(const unsigned (&offsets)[7]) {
     namespace rot = strix::core::iu4a4_rot;
-    using Image = strix::core::iu4a4_gdp6::T2;
-    static_assert(Image::rows == 18528 && Image::tiles == 1158);
-    constexpr unsigned offsets[] = {0, 3072, 12288, 16896, 16968, 16992, 18528};
     constexpr unsigned in = 256, blocks = in / 128;
     constexpr auto layout = Image::physical(in);
+    CHECK(Image::rows == offsets[6]);
+    static_assert(layout.in == in && layout.in != Image::slice(gdp::q).size);
     static_assert(layout.count == 1 && layout.outputs(0) == Image::rows);
     static_assert(!Image::physical(192).admitted());
     alignas(16) static float result[2 * Image::rows + 1];
@@ -21,11 +28,7 @@ int main() {
     CHECK(!Image::fits_output(std::span(result).subspan(1), 2));
     CHECK(!Image::fits_output(std::span(result).first(2 * Image::rows - 1), 2));
     CHECK(!Image::output(result, 6).data);
-    const auto value = [](unsigned p, unsigned r, unsigned i) {
-        const unsigned x = ((p + 1U) * 65537U + r * 257U + i) * 2654435761U;
-        return static_cast<float>(static_cast<int>(x >> 20) - 2048);
-    };
-    const Image::Source<decltype(value)> src{value};
+    const typename Image::template Source<decltype(value)> src{value};
     alignas(16) static std::uint8_t storage[Image::rows * in / 2 + 32];
     alignas(16) static float scales[Image::rows * blocks + 8];
     auto codes = std::span(storage).subspan(16, Image::rows * in / 2);
@@ -36,6 +39,7 @@ int main() {
     CHECK(!Image::pack(src, in, codes, steps.first(steps.size() - 1)));
     CHECK(!Image::pack(src, in, std::span(storage).subspan(1), steps));
     CHECK(!Image::pack(src, in, codes, std::span(scales).subspan(1)));
+    CHECK(!Image::fits(in, codes, std::span(reinterpret_cast<float*>(codes.data()), steps.size())));
     CHECK(Image::pack(src, in, codes, steps));
     CHECK(storage[15] == 0 && storage[16 + codes.size()] == 0);
     CHECK(scales[3] == 0 && scales[4 + steps.size()] == 0);
@@ -43,11 +47,13 @@ int main() {
     for (unsigned p = 0; p < 6; ++p) {
         const auto s = Image::slice(p);
         CHECK(s.first == offsets[p] && s.first + s.size == offsets[p + 1]);
-        CHECK(s.code_byte(0, 0) % 16 == 0 && s.step(0, 0) % 4 == 0);
+        CHECK(s.code_byte(0, 0) % 16 == 0);
+        CHECK(s.aligned_start() == (offsets[p] % 8U == 0));
+        CHECK(s.aligned_start() == (s.step(0, 0) % 4U == 0));
         const auto view = Image::output(result, p);
-        CHECK(view.data == result + offsets[p] && view.width == s.size && view.stride == 18528);
+        CHECK(view.data == result + offsets[p] && view.width == s.size && view.stride == offsets[6]);
         CHECK(reinterpret_cast<std::uintptr_t>(view.data) % 16 == 0);
-        CHECK(view.data + view.stride + view.width == result + 18528 + offsets[p + 1]);
+        CHECK(view.data + view.stride + view.width == result + offsets[6] + offsets[p + 1]);
         const unsigned padded = (s.size + 15U) & ~15U;
         std::vector<std::uint8_t> ref(padded * in / 2);
         for (unsigned r = 0; r < s.size; ++r) {
@@ -60,10 +66,36 @@ int main() {
                 CHECK(s.step(r, b) == index && std::bit_cast<unsigned>(steps[index]) == std::bit_cast<unsigned>(step));
             }
             for (unsigned i = 0; i < in; i += 2) {
-                CHECK(s.code_byte(r, i) == ((i / 16) * 18528 + offsets[p] + r) * 8 + (i % 16) / 2);
+                CHECK(s.code_byte(r, i) == ((i / 16) * offsets[6] + offsets[p] + r) * 8 + (i % 16) / 2);
                 CHECK(codes[s.code_byte(r, i)] == ref[rot::pack_byte(i, r, padded)]);
             }
         }
     }
+    return 0;
+}
+
+int main() {
+    using gdp::Layout;
+    static_assert(gdp::T2::rows == 18528 && gdp::T2::tiles == 1158);
+    static_assert(!Layout<0>::physical(256).admitted());
+    CHECK(!Layout<0>::fits_output({}, 1));
+    static_assert(!Layout<16>::physical(256).admitted());
+    static_assert(!Layout<25>::physical(256).admitted());
+    static_assert(!Layout<12, 129>::supported());
+    static_assert(!Layout<20, 128, 65>::supported());
+    static_assert(!Layout<24, 128, 64, 2>::supported());
+    static_assert(!Layout<40, 0xffffffffU, 64, 0xffffffffU>::supported());
+    static_assert(!Layout<40>::physical(131200).admitted());
+    static_assert(Layout<12>::physical(4096).weight_step_bytes() == 9264U * 32U * sizeof(float));
+    static_assert(Layout<20>::physical(4096).weight_code_bytes() == 15440U * 2048U);
+    static_assert(!Layout<12>::slice(gdp::alpha).aligned_start());
+    static_assert(!Layout<20>::slice(gdp::alpha).aligned_start());
+    static_assert(Layout<40>::slice(gdp::alpha).aligned_start());
+    CHECK(check_image<Layout<12>>({0, 1536, 6144, 8448, 8484, 8496, 9264}) == 0);
+    CHECK(check_image<Layout<20>>({0, 2560, 10240, 14080, 14140, 14160, 15440}) == 0);
+    CHECK(check_image<gdp::T2>({0, 3072, 12288, 16896, 16968, 16992, 18528}) == 0);
+    CHECK(check_image<Layout<40>>({0, 5120, 20480, 28160, 28280, 28320, 30880}) == 0);
+    using Single = Layout<24, 64, 32, 1>;
+    CHECK(check_image<Single>({0, 1536, 3072, 3840, 3864, 3888, 4656}) == 0);
     return 0;
 }
