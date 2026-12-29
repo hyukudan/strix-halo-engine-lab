@@ -8,6 +8,37 @@
 using namespace strix::nemochonk::nano_launch;
 
 static_assert([] {
+    for (unsigned t = 4; t <= 8; ++t) {
+        const unsigned slots = t * 16U;
+        if (hip_dense_bm8(t) != (t == 5 || t == 7 || t == 8)) return false;
+        if (hip_single_dedup128(t, 10, 512, true, t, t * 10, 640, 6400) != (t >= 5)) return false;
+        if (hip_single_dedup128(t, 16, 256, true, t, slots, slots, 2 * slots) != (t >= 5)) return false;
+        if (t == 4) continue; // Existing one-word path.
+        if (hip_single_dedup128(t, 16, 256, true, t - 1, slots, slots, 2 * slots) ||
+            hip_single_dedup128(t, 16, 256, true, t, slots - 1, slots, 2 * slots) ||
+            hip_single_dedup128(t, 16, 256, true, t, slots, slots - 1, 2 * slots) ||
+            hip_single_dedup128(t, 16, 256, true, t, slots, slots, 2 * slots - 1)) return false;
+
+        // Every row picks the same expert last. At T=8 this reaches bit 127.
+        std::uint64_t mask[2]{};
+        for (unsigned slot = 15; slot < slots; slot += 16)
+            mask[slot / 64] |= std::uint64_t{1} << (slot % 64);
+        unsigned hits = 0;
+        for (auto word : mask)
+            while (word && hits < dedup128_rows) {
+                word &= word - 1;
+                ++hits;
+            }
+        if (hits != t) return false;
+    }
+    return !hip_single_dedup128(9, 8, 256, true, 9, 128, 128, 256) &&
+           !hip_single_dedup128(8, 17, 256, true, 8, 640, 640, 6400) &&
+           !hip_single_dedup128(8, 16, 256, false, 8, 128, 128, 256) &&
+           !hip_single_dedup128(5, 0, 256, true, 5, 128, 128, 256) &&
+           !hip_single_dedup128(5, 16, 15, true, 5, 128, 128, 256);
+}());
+
+static_assert([] {
     constexpr std::size_t bytes = 16U * (128U + 2U * sizeof(float));
     for (unsigned t = 0; t <= 32U; ++t) {
         if (dense_t16_q8_1(t, 128, 16, true, bytes) != (t >= 9U && t <= 16U) ||

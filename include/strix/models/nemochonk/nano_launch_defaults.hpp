@@ -45,6 +45,23 @@ inline HipQ8Policy hip_q8_policy(std::string_view profile, bool wave32, bool gfx
             envcfg::flag("STRIX_NANO_MULTI_Q8_1", automatic)};
 }
 
+// The router removes each winner before the next pick. A single expert
+// therefore has at most one hit per row, even across both mask words.
+constexpr unsigned dedup128_rows = 8U;
+constexpr bool hip_single_dedup128(unsigned rows, unsigned top_k, unsigned experts, bool wave32,
+                                   std::size_t row_capacity, std::size_t router_slots,
+                                   std::size_t unique_ids, std::size_t mask_words) {
+    if (!wave32 || rows < 5U || rows > dedup128_rows || rows > row_capacity ||
+        !top_k || top_k > experts || top_k > 128U / rows) return false;
+    const unsigned slots = rows * top_k;
+    return slots <= router_slots && slots <= unique_ids && 2U * slots <= mask_words;
+}
+
+// Six has its own tile. Five and seven use compact X/Y with masked BM8.
+constexpr bool hip_dense_bm8(unsigned remaining) {
+    return remaining >= 8U || remaining == 5U || remaining == 7U;
+}
+
 constexpr bool dense_t16_q8_1(unsigned tokens, unsigned k, unsigned rows, bool ordinary_decode,
                               std::size_t capacity) {
     return ordinary_decode && tokens > 8U && tokens <= 16U && k != 0U && k % 128U == 0U && rows >= 16U &&
