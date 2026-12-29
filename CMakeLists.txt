@@ -3535,6 +3535,16 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-filtered-sampling-tests)
     add_test(NAME strix-filtered-sampling-tests COMMAND strix-filtered-sampling-tests)
 
+    add_executable(nano_filtered_sampling_bind_tests tests/nano_filtered_sampling_bind_tests.cpp)
+    target_link_libraries(nano_filtered_sampling_bind_tests PRIVATE strix_token_sampling)
+    strix_target_warnings(nano_filtered_sampling_bind_tests)
+    add_test(NAME nano_filtered_sampling_bind_tests COMMAND nano_filtered_sampling_bind_tests)
+    set_tests_properties(nano_filtered_sampling_bind_tests PROPERTIES LABELS "cpu"
+        ENVIRONMENT_MODIFICATION "STRIX_NANO_FILTERED_SAMPLING=unset:")
+    add_test(NAME nano_filtered_sampling_enabled COMMAND nano_filtered_sampling_bind_tests enabled)
+    set_tests_properties(nano_filtered_sampling_enabled PROPERTIES LABELS "cpu"
+        ENVIRONMENT "STRIX_NANO_FILTERED_SAMPLING=1")
+
     add_executable(strix-spec-exact-q-tests tests/spec_exact_q_tests.cpp)
     target_link_libraries(strix-spec-exact-q-tests PRIVATE strix_spec)
     strix_target_warnings(strix-spec-exact-q-tests)
