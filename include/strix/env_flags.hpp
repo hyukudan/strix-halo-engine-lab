@@ -204,6 +204,16 @@ inline bool flag(const char* name, bool default_on, EnvFlagMatch match = EnvFlag
     return on;
 }
 
+inline bool attn_alpha_skip() {
+    static const bool enabled = flag("STRIX_ATTN_ALPHA_SKIP", false);
+    return enabled;
+}
+
+inline bool attn_split_merge_share() {
+    static const bool enabled = flag("STRIX_ATTN_SPLIT_MERGE_SHARE", false);
+    return enabled;
+}
+
 // Strict boolean switch: parses 1/true/on/yes and 0/false/off/no (ASCII case-insensitive),
 // returns `default_value` when unset or empty, and throws std::invalid_argument on unknown values.
 inline bool parse_strict_flag(const char* name, const char* raw, bool default_value) {
