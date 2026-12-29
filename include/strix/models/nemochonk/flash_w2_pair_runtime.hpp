@@ -68,56 +68,97 @@ class Runtime {
     std::unique_ptr<std::uint8_t, Release> storage_;
     unsigned expert_ = E;
 
-public:
-    void free() noexcept {
-        storage_.reset();
-        expert_ = E;
-    }
+    unsigned count_ = 0;
 
-    [[nodiscard]] bool prepare(unsigned expert, std::span<const std::uint8_t> planar) {
-        free();
-        if (!envcfg::flash_w2_pair_sparse() || expert >= E) return false;
+    // Read one local W2 at a time so temporary host storage is independent of shard size.
+    template<class Read>
+    bool upload(unsigned first, unsigned count, Read read) {
         try {
-            auto planes = pack_planar(planar);
-            if (planes.codes.empty()) return false;
+            const auto bytes = count * Binding::expert_bytes;
             std::uint8_t* p = nullptr;
 #if defined(__HIPCC__)
-            if (hipMalloc(reinterpret_cast<void**>(&p), Binding::expert_bytes) != hipSuccess)
-                return false;
-            storage_.reset(p);
-            if (hipMemcpy(p, planes.codes.data(), Binding::code_bytes, hipMemcpyHostToDevice) != hipSuccess ||
-                hipMemcpy(p + Binding::code_bytes, planes.exponents.data(), Binding::exponent_bytes,
-                          hipMemcpyHostToDevice) != hipSuccess) {
-                free();
+            if (hipMalloc(reinterpret_cast<void**>(&p), bytes) != hipSuccess) {
+                (void)hipGetLastError();
                 return false;
             }
 #elif defined(__CUDACC__)
-            if (cudaMalloc(reinterpret_cast<void**>(&p), Binding::expert_bytes) != cudaSuccess)
-                return false;
-            storage_.reset(p);
-            if (cudaMemcpy(p, planes.codes.data(), Binding::code_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
-                cudaMemcpy(p + Binding::code_bytes, planes.exponents.data(), Binding::exponent_bytes,
-                           cudaMemcpyHostToDevice) != cudaSuccess) {
-                free();
+            if (cudaMalloc(reinterpret_cast<void**>(&p), bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
                 return false;
             }
 #else
-            p = new std::uint8_t[Binding::expert_bytes];
-            storage_.reset(p);
-            std::copy(planes.codes.begin(), planes.codes.end(), p);
-            std::copy(planes.exponents.begin(), planes.exponents.end(), p + Binding::code_bytes);
+            p = new std::uint8_t[bytes];
 #endif
-            expert_ = expert;
+            decltype(storage_) pending(p);
+            for (unsigned i = 0; i < count; ++i) {
+                const auto planes = pack_planar(read(i));
+                if (planes.codes.empty()) return false;
+                auto* codes = p + i * Binding::code_bytes;
+                auto* exps = p + count * Binding::code_bytes + i * Binding::exponent_bytes;
+#if defined(__HIPCC__)
+                if (hipMemcpy(codes, planes.codes.data(), Binding::code_bytes, hipMemcpyHostToDevice) != hipSuccess ||
+                    hipMemcpy(exps, planes.exponents.data(), Binding::exponent_bytes, hipMemcpyHostToDevice) != hipSuccess)
+                    return false;
+#elif defined(__CUDACC__)
+                if (cudaMemcpy(codes, planes.codes.data(), Binding::code_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+                    cudaMemcpy(exps, planes.exponents.data(), Binding::exponent_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                    return false;
+#else
+                std::copy(planes.codes.begin(), planes.codes.end(), codes);
+                std::copy(planes.exponents.begin(), planes.exponents.end(), exps);
+#endif
+            }
+            storage_ = std::move(pending);
+            expert_ = first;
+            count_ = count;
             return true;
         } catch (const std::bad_alloc&) {
             return false;
         }
     }
 
-    [[nodiscard]] Binding::LayerView view(unsigned rows, unsigned expert) const {
-        if (rows != 1 || !storage_ || expert != expert_ || !envcfg::flash_w2_pair_sparse())
+public:
+    void free() noexcept {
+        storage_.reset();
+        expert_ = E;
+        count_ = 0;
+    }
+
+    [[nodiscard]] bool prepare(unsigned expert, std::span<const std::uint8_t> planar) {
+        free();
+        return envcfg::flash_w2_pair_sparse() && expert < E && planar.size() == Binding::expert_bytes &&
+               upload(expert, 1, [planar](unsigned) { return planar; });
+    }
+
+    // Resident planar experts contain W1 then W2, both with the same byte count.
+    [[nodiscard]] bool prepare_shard(unsigned first, unsigned count, std::size_t stride,
+                                     const std::uint8_t* resident) {
+        free();
+        if (!envcfg::flash_w2_pair_sparse() || !resident || first >= E || !count ||
+            count > E - first || stride != 2 * Binding::expert_bytes) return false;
+#if defined(__HIPCC__) || defined(__CUDACC__)
+        std::vector<std::uint8_t> staging;
+#endif
+        return upload(first, count, [&](unsigned i) -> std::span<const std::uint8_t> {
+            const auto* src = resident + i * stride + Binding::expert_bytes;
+#if defined(__HIPCC__) || defined(__CUDACC__)
+            staging.resize(Binding::expert_bytes);
+#if defined(__HIPCC__)
+            if (hipMemcpy(staging.data(), src, staging.size(), hipMemcpyDeviceToHost) != hipSuccess) return {};
+#else
+            if (cudaMemcpy(staging.data(), src, staging.size(), cudaMemcpyDeviceToHost) != cudaSuccess) return {};
+#endif
+            return staging;
+#else
+            return {src, Binding::expert_bytes};
+#endif
+        });
+    }
+
+    [[nodiscard]] Binding::LayerView view(unsigned rows, unsigned first) const {
+        if (rows != 1 || !storage_ || first != expert_ || !envcfg::flash_w2_pair_sparse())
             return {};
-        return {storage_.get(), storage_.get() + Binding::code_bytes, 1};
+        return {storage_.get(), storage_.get() + count_ * Binding::code_bytes, count_};
     }
 
     // Only host-selected experts with unweighted output. The shared routed
@@ -127,7 +168,7 @@ public:
     [[nodiscard]] bool try_launch(unsigned rows, unsigned expert, const float* x, float* y,
                                   Stream stream, Status& status) const {
         const auto p = view(rows, expert);
-        if (!p.codes || !x || !y) return false;
+        if (p.experts != 1 || !p.codes || !x || !y) return false;
         constexpr unsigned threads = 128;
         constexpr unsigned grid = (D + threads - 1) / threads;
 #if defined(__HIPCC__)
