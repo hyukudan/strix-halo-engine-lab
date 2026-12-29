@@ -1,3 +1,11 @@
+if(BUILD_TESTING)
+    add_executable(strix-h3-cuda-operator-host-tests tests/h3/cuda/operator_host_tests.cpp)
+    target_link_libraries(strix-h3-cuda-operator-host-tests PRIVATE strix_h3_attn_ref strix_h3_vae_host)
+    strix_target_warnings(strix-h3-cuda-operator-host-tests)
+    add_test(NAME strix-h3-cuda-operator-host-tests COMMAND strix-h3-cuda-operator-host-tests)
+    set_tests_properties(strix-h3-cuda-operator-host-tests PROPERTIES LABELS "h3")
+endif()
+
 # MiniMax H3 Image native CUDA sm_120a backend (strictly opt-in; HIP builds untouched).
 if(STRIX_ENABLE_CUDA_RUNTIME)
     add_library(strix_h3_cuda STATIC

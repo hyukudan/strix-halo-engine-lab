@@ -133,3 +133,10 @@ made resident (block k + 1 read ahead while block k uploads), and rank 0's video
 memory holds the text encoder and the DiT together. Measured on the all-on configuration at 1344x768, 22 frames (warm
 cache, outputs byte-identical): two nodes 73.2 -> 60.0 s, one node 100.9 -> 86.1 s; the full 124-frame clip on one
 node 667.9 -> 651.3 s.
+
+### Image CUDA VAE experiment
+
+`STRIX_H3_CUDA_VAE_RESIDUAL_RMS=1` combines the attention residual update and
+the next RMSNorm in each decoder block. The residual still rounds to FP16
+before normalization. The default (`0`) keeps separate launches. Device
+bitwise identity and end-to-end performance remain unqualified.
