@@ -3,6 +3,10 @@
 #include "strix/models/magi2/magi2_turbovaed.cuh"
 #include "strix/models/magi2/magi2_video_writer.hpp"
 #include "strix/cuda/core/staged_upload.hpp"
+#include "strix/cuda/core/bank_read.hpp"
+#include "strix/exec/static_bank.hpp"
+#include <chrono>
+#include <cstdio>
 #include <random>
 #include <functional>
 
@@ -50,6 +54,51 @@ struct Runner final : DeviceState::Binding {
     unsigned char *slots;
     float2 *scales;
     DeviceState state;
+    using Cache = exec::StaticBank;
+    using Clock = std::chrono::steady_clock;
+    static constexpr Bytes heads = moe_layers * router_heads, bytes = experts_per_head * slot_bytes;
+    static constexpr Bytes gib = 1ULL << 30;
+    struct Release {
+        void operator()(unsigned char *p) const {
+            ::operator delete(p, std::align_val_t{File::kAlign});
+        }
+    };
+    using Buffer = std::unique_ptr<unsigned char, Release>;
+    Cache cache{heads, bytes, 0, 0};
+    std::vector<unsigned char *> device;
+    std::vector<Buffer> host;
+    Buffer staging;
+    File pack;
+    Clock::time_point start;
+    unsigned step = 0;
+    Bytes hits[3]{};
+    // Destroy futures before files and buffers, including on failure.
+    std::vector<std::future<void>> pending;
+
+    unsigned char *buffer(Bytes i) {
+        auto &buf = cache.tier(i) == Cache::Tier::host ? host.at(i - cache.device_count) : staging;
+        if (!buf) buf.reset(static_cast<unsigned char *>(::operator new(bytes, std::align_val_t{File::kAlign})));
+        return buf.get();
+    }
+
+    void prefetch(Bytes i) {
+        if (i >= heads || cache.source(i, step != 0) != Cache::Tier::disk) return;
+        auto l = i / router_heads, h = i % router_heads;
+        auto key = sweep.cold(l)[h * experts_per_head];
+        std::vector<cuda::core::BankPlane> planes;
+        if (pack.is_open()) {
+            planes.push_back({&pack, key * slot_bytes, slot_bytes, 0});
+        } else {
+            auto p = prefix(l + dit::first_moe) + "mlp.moe_mlp.";
+            auto &gate = cp.projections.at(p + "W_gate_up.weight");
+            auto &down = cp.projections.at(p + "W_down.weight");
+            const Tensor *t[] = {&gate.codes, &gate.scales, &down.codes, &down.scales};
+            for (size_t j = 0; j < 4; ++j)
+                planes.push_back({&file(*t[j]), t[j]->offset + key % experts_per_layer * span_bytes[j],
+                                  span_bytes[j], slot_offsets[j]});
+        }
+        pending = cuda::core::read_bank(std::move(planes), buffer(i), slot_bytes, experts_per_head, job.io_threads);
+    }
 
     Runner(const Job &j, const safetensors::Checkpoint &checkpoint, const SweepScheduler &plan)
         : job(j), cp(checkpoint), sweep(plan), seq(j.sequence()), s(ring.stream()), mem(s), n(seq.size()),
@@ -71,9 +120,30 @@ struct Runner final : DeviceState::Binding {
         }
         ring.upload_from_host(mods, m.data(), n * sizeof(unsigned));
         ring.upload_from_host(angles, r.data(), r.size() * sizeof(float));
+        ring.drain();
+        // This binding consumes complete, naturally ordered heads.
+        if (!sweep.pinned().empty()) throw std::invalid_argument("expected complete MAGI-2 sweep");
+        size_t available, total;
+        checked(cudaMemGetInfo(&available, &total));
+        // Leave space for transient projections and sequence-dependent work.
+        const Bytes reserve = 2 * gib + n * wide * sizeof(float) * 4;
+        const Bytes budget = available > reserve ? available - reserve : 0;
+        cache = Cache(heads, bytes, j.cache_vram_gib < 0 ? budget : j.cache_vram_gib * gib,
+                      j.cache_ram_gib < 0 ? exec::free_physical_bytes() / 2 : j.cache_ram_gib * gib);
+        for (size_t i = 0; i < cache.device_count; ++i)
+            device.push_back(mem.alloc<unsigned char>(bytes));
+        host.resize(cache.host_count);
+        if (!j.rank_pack_dir.empty()) pack.open(j.rank_pack_dir / "experts.bin", j.io_unbuffered);
+        if (j.stats)
+            std::fprintf(stderr, "expert banks VRAM=%zu RAM=%zu bytes/bank=%zu threads=%d direct_requested=%d\n",
+                         device.size(), host.size(), size_t(bytes), j.io_threads, int(j.io_unbuffered));
     }
     cudaStream_t stream() const { return s; }
-    File &file(const Tensor &t) { return files.try_emplace(t.file, t.file).first->second; }
+    File &file(const Tensor &t) {
+        auto &f = files[t.file];
+        if (!f.is_open()) f.open(t.file, job.io_unbuffered);
+        return f;
+    }
     float *fp(Pool &pool, const std::string &key) {
         auto &t = cp.tensors.at(key);
         auto dst = pool.alloc(t.size / 4);
@@ -85,6 +155,9 @@ struct Runner final : DeviceState::Binding {
         return {0, seq.video_rows(), seq.video_rows() + seq.audio_len(), n};
     }
     DeviceState embed(const dit::Evaluation &e) {
+        start = Clock::now();
+        std::fill_n(hits, 3, 0);
+        prefetch(0);
         Pool tmp(s);
         auto ends = boundaries();
         std::vector<float> video(e.video.size());
@@ -123,6 +196,15 @@ struct Runner final : DeviceState::Binding {
         std::vector<float> host((seq.video_rows() + seq.audio_len()) * 64);
         checked(cudaMemcpyAsync(host.data(), out, host.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
         ring.drain();
+        ++step;
+        if (job.stats) {
+            double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            auto read = hits[2] * bytes;
+            std::fprintf(stderr, "step=%u experts VRAM=%.2f%% RAM=%.2f%% SSD=%.2f%% bytes_read=%llu "
+                                 "effective_GB/s=%.3f ms=%.2f\n",
+                         step, 100.0 * hits[0] / heads, 100.0 * hits[1] / heads, 100.0 * hits[2] / heads,
+                         static_cast<unsigned long long>(read), double(read) / (ms * 1e6), ms);
+        }
         dit::Latents v;
         v.video.resize(e.video.size());
         for (size_t t = 0; t < seq.video_rows(); ++t)
@@ -239,19 +321,18 @@ struct Runner final : DeviceState::Binding {
         auto src = split_rows, dst = head_input;
         Device{state, s}.apply(
             n * 512, [=] __device__(size_t i) { dst[i] = src[(i / 512 * 16 + h) * 512 + i % 512]; });
-        // Stream one contiguous head of the all-cold sweep at a time.
-        auto keys = sweep.cold(b - dit::first_moe).subspan(h * 256, 256);
+        const Bytes index = (b - dit::first_moe) * router_heads + h;
+        const auto source = cache.source(index, step != 0);
+        ++hits[static_cast<unsigned>(source)];
+        auto bank = cache.tier(index) == Cache::Tier::device ? device.at(index) : slots;
+        for (auto &read : pending) read.get();
+        pending.clear();
+        // upload_from_host copies into owned pinned slots before returning.
+        if (source != Cache::Tier::device) ring.upload_from_host(bank, buffer(index), bytes);
+        prefetch(index + 1);
         auto p = prefix(b) + "mlp.moe_mlp.";
         auto &gate = cp.projections.at(p + "W_gate_up.weight");
         auto &down = cp.projections.at(p + "W_down.weight");
-        const Tensor *planes[] = {&gate.codes, &gate.scales, &down.codes, &down.scales};
-        std::vector<Ring::FileRange> ranges;
-        for (size_t i = 0; i < keys.size(); ++i)
-            for (size_t j = 0; j < 4; ++j) {
-                auto &t = *planes[j];
-                ranges.push_back({&file(t), t.offset + (keys[i] % experts_per_layer) * span_bytes[j],
-                                  slots + i * slot_bytes + slot_offsets[j], span_bytes[j]});
-            }
         float g[256], v[256];
         float2 pairs[256];
         file(gate.secondary).read_exact(gate.secondary.offset + h * sizeof(g), sizeof(g), g);
@@ -259,8 +340,7 @@ struct Runner final : DeviceState::Binding {
         for (int i = 0; i < 256; ++i)
             pairs[i] = make_float2(g[i], v[i]);
         ring.upload_from_host(scales, pairs, sizeof(pairs));
-        ring.upload_file_ranges(ranges);
-        return {{slots, scales},
+        return {{bank, scales},
                 {unsigned(n), 8, 256, ids + h * n * 8, probs + h * n * 8, cursor, offset, order},
                 scratch,
                 head_input,
@@ -292,9 +372,13 @@ void generate(const Job &j, const safetensors::Checkpoint &cp, const SweepSchedu
         writer.finish();
     };
     auto ext = j.out.extension();
-    if (ext == ".mp4")
+    if (ext == ".mp4") {
+#ifdef __linux__
         write(VideoWriter(j.width, j.height, j.ffmpeg, fs::absolute(j.out), 25));
-    else if (ext == ".rgb" || ext == ".raw") {
+#else
+        throw std::invalid_argument("MP4 requires Linux");
+#endif
+    } else if (ext == ".rgb" || ext == ".raw") {
         std::ofstream out(j.out, std::ios::binary);
         out.exceptions(std::ios::failbit | std::ios::badbit);
         write(VideoWriter(j.width, j.height, out));

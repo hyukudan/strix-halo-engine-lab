@@ -15,10 +15,16 @@ int main(int argc, char **argv) try {
         if (flag == "--help") {
             std::cout << "strix-magi2-t2v --model-dir DIR --prompt-features F32 --out DIR|FILE.rgb|FILE.mp4\n"
                          "  [--width 512 --height 512 --frames 17 --steps N] [--dry-run] [--device N]\n"
+                         "  [--cache-vram-gib auto|N] [--cache-ram-gib auto|N] [--rank-pack-dir DIR]\n"
+                         "  [--io-threads 8] [--io-unbuffered on|off] [--stats]\n"
                          "  Prompt is raw finite float32 [rows,5120]. Video is 25 fps, seed 0.\n"
                          "  [--turbo-vaed FILE] defaults to DIR/turbovaed.safetensors. MP4 requires --ffmpeg "
                          "ABSOLUTE_PATH.\n";
             return 0;
+        }
+        if (flag == "--stats") {
+            job.stats = true;
+            continue;
         }
         if (flag == "--dry-run") {
             dry = true;
@@ -30,11 +36,23 @@ int main(int argc, char **argv) try {
         auto number = [&] {
             int n = 0;
             auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
-            if (ec != std::errc{} || end != v.data() + v.size() || n < (flag == "--device" ? 0 : 1))
+            if (ec != std::errc{} || end != v.data() + v.size() || n < (flag == "--device" || flag.starts_with("--cache-") ? 0 : 1))
                 throw std::invalid_argument("invalid " + flag);
             return n;
         };
-        if (flag == "--model-dir")
+        if (flag == "--cache-vram-gib")
+            job.cache_vram_gib = v == "auto" ? -1 : number();
+        else if (flag == "--cache-ram-gib")
+            job.cache_ram_gib = v == "auto" ? -1 : number();
+        else if (flag == "--rank-pack-dir")
+            job.rank_pack_dir = v;
+        else if (flag == "--io-threads")
+            job.io_threads = number();
+        else if (flag == "--io-unbuffered") {
+            if (v != "on" && v != "off" && v != "1" && v != "0")
+                throw std::invalid_argument("invalid " + flag);
+            job.io_unbuffered = v == "on" || v == "1";
+        } else if (flag == "--model-dir")
             job.model = v;
         else if (flag == "--prompt-features")
             job.prompt = v;
@@ -102,6 +120,10 @@ int main(int argc, char **argv) try {
     life.transition(Stage::LoadDiT, bytes, cp.payload);
     const auto vae = turbo_detail::admit(job.vae);
     SweepScheduler sweep(uma::Plan{1, fixed_bytes, fixed_bytes, 0}, 0);
+    if (!job.rank_pack_dir.empty())
+        admit_shard(uma::Plan{1, fixed_bytes, fixed_bytes, 0}, 0, 0, router_heads,
+                    fs::file_size(job.rank_pack_dir / "experts.bin"),
+                    fs::file_size(job.rank_pack_dir / "fixed.bin"), UINT64_MAX);
     if (dry) {
         const Bytes video = seq.video_rows() * 48;
         life.transition(Stage::Denoise, bytes + cp.payload, (video + seq.audio_len() * 64) * sizeof(float));
