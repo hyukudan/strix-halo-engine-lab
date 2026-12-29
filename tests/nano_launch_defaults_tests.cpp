@@ -48,7 +48,7 @@ int main() {
         const auto extra = width_policy("STRIX_NANO_SHARED_FFN_OVERLAP_ALL");
         for (bool gfx : {false, true}) {
             for (unsigned rows : {0U, 1U, 2U, 4U, 8U, 16U, 32U}) {
-                const bool expected = rows == 4U || (automatic && gfx && rows == 16U) ||
+                const bool expected = rows == 4U || (automatic && gfx && (rows == 8U || rows == 16U)) ||
                                       (forced && (rows == 1U || rows == 8U || rows == 16U));
                 if (shared_ffn_overlap(rows, true, false, 1, 0, true, extra.extra_overlap(rows, gfx)) != expected)
                     throw std::runtime_error("shared FFN width");
