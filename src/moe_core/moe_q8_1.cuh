@@ -351,6 +351,15 @@ __device__ __forceinline__ void load_b17_e8m0_u32x4(
         w1 = __funnelshift_rc(a1, a2, sh);
         w2 = __funnelshift_rc(a2, a3, sh);
         w3 = __funnelshift_rc(a3, a4, sh);
+#elif defined(__gfx1151__) && defined(STRIX_MOE_B17_PERMUTE) && STRIX_MOE_B17_PERMUTE
+        // The 17-byte stride cycles through all four alignments per wave.
+        // Skip the scale and select bytes [mis+1, mis+4] from each pair.
+        // At mis=3 selectors 4..7 take the entire upper word without a split.
+        const unsigned sel = 0x04030201U + mis * 0x01010101U;
+        w0 = __builtin_amdgcn_perm(a1, a0, sel);
+        w1 = __builtin_amdgcn_perm(a2, a1, sel);
+        w2 = __builtin_amdgcn_perm(a3, a2, sel);
+        w3 = __builtin_amdgcn_perm(a4, a3, sel);
 #else
         if (mis == 3U) {
             w0 = a1;
