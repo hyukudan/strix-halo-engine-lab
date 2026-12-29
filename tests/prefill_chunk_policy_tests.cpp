@@ -9,6 +9,11 @@ using Error = PrefillRefusal;
 constexpr std::uint64_t MiB = 1ULL << 20;
 constexpr auto GiB = 1024 * MiB;
 
+static_assert(pair_prefill_tier(Route::halo_tp2, 8192, 12*GiB, 12*GiB, MiB, 4*GiB) == 8192);
+static_assert(pair_prefill_tier(Route::halo_ep2, 8192, 11*GiB, 12*GiB, MiB, 4*GiB) == 4096);
+static_assert(pair_prefill_tier(Route::halo_tp2, 4096, 12*GiB, 3*GiB, MiB, 4*GiB) == 2048);
+static_assert(pair_prefill_tier(Route::halo_ep2, 4096, GiB, 12*GiB, MiB, 4*GiB) == 0);
+
 // Synthetic post-load free memory, independent of physical capacity.
 constexpr PrefillChunkRequest rtx96{Route::cuda_single, 8192, 72 * GiB, 4 * GiB, MiB};
 constexpr PrefillChunkRequest rtx4090_24{Route::cuda_single, 8192, 5 * GiB, 2 * GiB, MiB};

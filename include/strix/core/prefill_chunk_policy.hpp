@@ -97,6 +97,21 @@ struct PairPrefillDecision {
     return {PrefillRefusal::none, rows, {rows * a.bytes_per_row, rows * b.bytes_per_row}};
 }
 
+// Select a complete startup tier before either rank allocates scratch.
+[[nodiscard]] constexpr unsigned pair_prefill_tier(PrefillRoute route, unsigned ceiling,
+    std::uint64_t left, std::uint64_t right, std::uint64_t row_bytes,
+    std::uint64_t large_reserve) noexcept {
+    if (ceiling != 2048U && ceiling != 4096U && ceiling != 8192U) return 0;
+    for (unsigned rows = ceiling; rows >= 2048U; rows /= 2U) {
+        const auto reserve = rows == 8192U ? large_reserve : 0ULL;
+        const auto plan = select_pair_prefill_chunk(
+            {route, rows, left, reserve, row_bytes, 0, 128, rows},
+            {route, rows, right, reserve, row_bytes, 0, 128, rows});
+        if (plan.reason == PrefillRefusal::none && plan.rows == rows) return rows;
+    }
+    return 0;
+}
+
 } // namespace strix::core
 
 #undef STRIX_CHUNK_POLICY_HD
