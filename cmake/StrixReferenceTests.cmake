@@ -17,6 +17,8 @@ function(strix_reference_test name)
     add_test(NAME ${name} COMMAND ${name} ${ARGN})
 endfunction()
 
+strix_reference_test(magi2_rank_pack_tests)
+target_compile_options(magi2_rank_pack_tests PRIVATE -UNDEBUG)
 strix_reference_test(magi2_turbovaed_tests)
 strix_reference_test(magi2_video_writer_tests)
 strix_reference_test(magi2_sequence_builder_tests)

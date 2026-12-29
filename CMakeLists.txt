@@ -58,6 +58,11 @@ endfunction()
 
 set(strix_hip_rot_lut_a8_sources
     src/hip_rot_lut325_launcher.hip src/hip_rot_lut275_launcher.hip src/hip_rot_lut225_launcher.hip)
+add_executable(magi2_build_rank_pack tools/magi2_build_rank_pack.cpp)
+target_include_directories(magi2_build_rank_pack PRIVATE include)
+target_compile_features(magi2_build_rank_pack PRIVATE cxx_std_20)
+strix_apply_target_warnings(magi2_build_rank_pack)
+
 if(STRIX_REFERENCE_TESTS_ONLY)
     include(cmake/StrixReferenceTests.cmake)
     # The isolated runner returns before the full strix_hip_rot_lut library is defined.
