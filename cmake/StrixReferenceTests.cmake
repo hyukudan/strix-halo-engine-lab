@@ -42,6 +42,10 @@ strix_apply_target_warnings(adaptive_mtp_planner_test)
 add_test(NAME adaptive_mtp_planner_test COMMAND adaptive_mtp_planner_test)
 set_tests_properties(adaptive_mtp_planner_test PROPERTIES LABELS "cpu;spec")
 
+strix_reference_test(round_rate_planner_tests)
+target_include_directories(round_rate_planner_tests PRIVATE src)
+set_tests_properties(round_rate_planner_tests PROPERTIES LABELS "cpu;spec")
+
 set(STRIX_NEMOCHONK_PARAMS "" CACHE FILEPATH "Checkpoint params.json for host validation")
 set(STRIX_NEMOCHONK_INDEX "" CACHE FILEPATH "Checkpoint consolidated safetensors index")
 if(STRIX_NEMOCHONK_PARAMS OR STRIX_NEMOCHONK_INDEX)
