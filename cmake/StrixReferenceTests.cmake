@@ -49,6 +49,12 @@ strix_reference_test(w2_nz_end_to_end_bench)
 set_tests_properties(w2_nz_end_to_end_bench PROPERTIES LABELS "cpu;moe")
 strix_reference_test(w2_pair_sparse_tests)
 set_tests_properties(w2_pair_sparse_tests PROPERTIES LABELS "cpu;moe")
+strix_reference_test(nano_w2_pair_sparse_bind_tests)
+set_tests_properties(nano_w2_pair_sparse_bind_tests PROPERTIES LABELS "cpu;moe"
+    ENVIRONMENT "STRIX_NANO_W2_PAIR_SPARSE=1")
+add_test(NAME nano_w2_pair_sparse_disabled COMMAND nano_w2_pair_sparse_bind_tests off)
+set_tests_properties(nano_w2_pair_sparse_disabled PROPERTIES LABELS "cpu;moe"
+    ENVIRONMENT "STRIX_NANO_W2_PAIR_SPARSE=0")
 strix_reference_test(w2_lossless_col_tests)
 set_tests_properties(w2_lossless_col_tests PROPERTIES LABELS "cpu;moe")
 strix_reference_test(dosa_page_bounds_tests)
