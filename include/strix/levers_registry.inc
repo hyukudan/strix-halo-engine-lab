@@ -995,6 +995,7 @@
 {"STRIX_H3_CUDA_SPARSE_TAU", "number", "site", "unclassified", ""},
 {"STRIX_H3_CUDA_VAE_RESIDUAL_RMS", "flag", "off", "unclassified", "docs/models/minimax-h3/README.md"},
 {"STRIX_H3_DEVICE_EULER", "flag", "off", "unclassified", "docs/models/minimax-h3/decoder-schedules.md"},
+{"STRIX_H3_DIRECT_VT", "flag", "off", "unclassified", "docs/models/minimax-h3/decoder-schedules.md"},
 {"STRIX_H3_GEMM_BN", "choice", "site", "unclassified", ""},
 {"STRIX_H3_GEMM_QUANT_FAST", "text", "site", "unclassified", "docs/models/minimax-h3/README.md"},
 {"STRIX_H3_GEMM_RASTER_M", "text", "site", "unclassified", ""},

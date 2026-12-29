@@ -368,6 +368,10 @@ inline bool h3_device_euler() {
     static const bool enabled = envcfg::flag("STRIX_H3_DEVICE_EULER", false);
     return enabled;
 }
+inline bool h3_direct_vt() {
+    static const bool enabled = envcfg::flag("STRIX_H3_DIRECT_VT", false);
+    return enabled;
+}
 inline bool h3_v_tile64() {
     static const bool enabled = envcfg::flag("STRIX_H3_V_TILE64", false);
     return enabled;

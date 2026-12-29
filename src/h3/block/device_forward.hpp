@@ -38,6 +38,10 @@ struct DeviceLinearOp {
     virtual void prepare(const std::shared_ptr<const BlockWeights>& b) = 0;
     virtual bool prepared(std::uint32_t block) const = 0;
     virtual void run(std::uint32_t block, LinearKind kind, const std::uint16_t* d_x, std::uint32_t m, std::uint16_t* d_y, void* stream) = 0;
+    // True queues Q/K at packed offsets and V only in the separate zero-padded buffer.
+    // False queues nothing. Packed consumers always call run().
+    virtual bool try_qkv_vt(std::uint32_t, const std::uint16_t*, std::uint32_t, std::uint16_t*,
+                            std::uint16_t*, std::uint64_t, void*) { return false; }
     // true: fc1 returns SwiGLU(fc1) [m][14336] directly (the driver skips K5); false: [m][28672] and the driver runs K5.
     virtual bool fused_swiglu() const { return false; }
     // Rotation groups outside the exact window since the last reset, read in the order of the producer stream
@@ -114,6 +118,8 @@ public:
     void prepare(const std::shared_ptr<const BlockWeights>& b) override;
     bool prepared(std::uint32_t block) const override;
     void run(std::uint32_t block, LinearKind kind, const std::uint16_t* d_x, std::uint32_t m, std::uint16_t* d_y, void* stream) override;
+    bool try_qkv_vt(std::uint32_t block, const std::uint16_t* x, std::uint32_t rows, std::uint16_t* qkv,
+                    std::uint16_t* vt, std::uint64_t pitch, void* stream) override;
     bool fused_swiglu() const override { return fused_; }
     std::uint64_t flush_count(void* stream) override;
     void reset_flush_count(void* stream) override;
