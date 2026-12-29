@@ -14,7 +14,7 @@ using Bytes = std::uint64_t;
 struct Request {
     int width{}, height{}, frames{};
     int max_chunk{};  // zero selects the largest affordable chunk
-    int window{};     // causal, including self. Zero means full prefix
+    int window{};     // only zero (full attention) is supported
     int kernel{3}, dilation{1};
     bool causal_conv{};
     int fps{24}, sample_rate{32000};  // stereo, per-channel sample clock
@@ -22,8 +22,10 @@ struct Request {
     // Caller supplies live workspace bounds for the proposed implementation.
     // Includes scratch beyond the explicit buffers charged below.
     Bytes activation_per_pixel{};  // per owned frame
-    Bytes kv_per_pixel{};          // K and V together per readable frame
-    Bytes vae_scratch{}, audio_scratch{};
+    std::uint32_t packed_tokens{};  // text + conditioning + audio + video
+    // Peak live allocations for the selected schedule, including expanded
+    // shard planes, metadata and finalization in the FAST24 bound.
+    Bytes fast24_bytes{}, audio_scratch{}, transfer_bytes{};
 };
 
 struct Span {
@@ -37,7 +39,7 @@ struct Tile {
 };
 
 struct Budget {
-    Bytes weights{}, activations{}, vae_tile{}, audio_stream{}, total{};
+    Bytes weights{}, activations{}, packed_kv{}, dit_workspace{}, sparse{}, fast24{}, audio_stream{}, transfers{}, total{};
 };
 
 struct Plan {
@@ -48,10 +50,11 @@ struct Plan {
     explicit operator bool() const { return chunk > 0; }
     int count() const { return chunk ? 1 + (request.frames - 1) / chunk : 0; }
 
-    // Apply this mask per query even when several queries share a key tile.
+    // Frame projection of full DiT visibility. Packed rows include every modality.
+    Span packed_keys() const { return {0, chunk ? request.packed_tokens : 0}; }
     Span keys_for(int frame) const {
         if (!chunk || frame < 0 || frame >= request.frames) return {};
-        return {request.window ? std::max(0, frame - request.window + 1) : 0, frame + 1};
+        return {0, request.frames};
     }
 
     // Same-size stride-one Conv3D. Crop to output after computing with the
@@ -67,28 +70,30 @@ struct Plan {
         const int before = std::min(first, left);
         const int after = std::min(r.frames - last, right);
         const auto sample = [&](int f) { return std::int64_t(f) * r.sample_rate / r.fps; };
-        return {{first, last}, {keys_for(first).begin, last}, {first - before, last + after},
+        return {{first, last}, keys_for(first), {first - before, last + after},
                 {sample(first), sample(last)}, left - before, right - after};
     }
 };
 
 inline Plan make_plan(const Request& r) {
     const auto refuse = [&](std::string_view why) { return Plan{r, 0, {}, why}; };
-    if (r.width <= 0 || r.height <= 0 || r.frames <= 0 || r.max_chunk < 0 || r.window < 0)
+    if (r.width <= 0 || r.height <= 0 || r.frames <= 0 || r.max_chunk < 0 || r.window != 0)
         return refuse("invalid video shape, chunk or attention window");
     if (r.fps <= 0 || r.sample_rate <= 0) return refuse("invalid audio/video clock");
     if (r.kernel <= 0 || r.dilation <= 0 || (!r.causal_conv && r.kernel % 2 == 0) ||
         (r.kernel - 1) > (std::numeric_limits<int>::max)() / r.dilation)
         return refuse("invalid Conv3D extent or asymmetric centered kernel");
-    if (!r.weights || !r.activation_per_pixel || !r.kv_per_pixel)
-        return refuse("missing resident weight or activation estimates");
+    if (!r.weights || !r.activation_per_pixel || !r.packed_tokens || !r.fast24_bytes ||
+        !r.audio_scratch || !r.transfer_bytes)
+        return refuse("missing packed length or live buffer bounds");
     if (r.available <= r.reserve || r.weights > r.available - r.reserve)
         return refuse("weights and reserve exceed available VRAM");
 
     const Bytes limit = r.available - r.reserve;
     const Bytes pixels = Bytes(r.width) * Bytes(r.height);
     const auto fits = [&](int n, Budget& b) {
-        b = {r.weights, 0, 0, 0, r.weights};
+        b = {};
+        b.weights = b.total = r.weights;
         // Check each product against remaining capacity before multiplying.
         const auto charge = [&](Bytes& bucket, Bytes count, Bytes stride) {
             if (count && stride > (limit - b.total) / count) return false;
@@ -96,19 +101,28 @@ inline Plan make_plan(const Request& r) {
             b.total += count * stride;
             return true;
         };
-        const Bytes keys = r.window ? std::min(Bytes(r.frames), Bytes(n) + Bytes(r.window - 1))
-                                    : Bytes(r.frames);
+        // CUDA SparseWorkspace::ensure, including worst-case int32 tile
+        // lists and counts. Query chunking cannot shrink resident packed KV.
+        constexpr Bytes heads = 56, inner = heads * 128;
+        const Bytes tokens = r.packed_tokens;
+        const Bytes kt = (tokens + 63) / 64, qt = (tokens + 127) / 128;
+        // Remaining sequence-sized buffers in CudaDitEngine::ensure_workspace:
+        // x/h/o, four inner planes beyond KV, SwiGLU, quantized input,
+        // scales, modulation map and both RoPE tables.
+        constexpr Bytes row_bytes = 3 * 5376 * 2 + 4 * inner * 2 + 14336 * 3 + 8 + 2 * 48 * 2;
+        if (!charge(b.dit_workspace, tokens, row_bytes) || !charge(b.dit_workspace, 1, 4) ||
+            !charge(b.packed_kv, tokens, 2 * inner * 2) ||
+            !charge(b.sparse, qt * heads, (kt + 1) * 4) ||
+            !charge(b.sparse, kt, inner * 6 + heads * 4) ||
+            !charge(b.sparse, 2, inner * 4)) return false;
         const Bytes planes = Bytes(n) + Bytes((r.kernel - 1) * r.dilation);
-        // Full padded RGB FP16 input, output scratch and resident attention.
+        // Full padded RGB FP16 input, output scratch.
         constexpr Bytes rgb = 3 * 2;
         if (planes > limit / pixels || !charge(b.activations, planes * pixels, rgb) ||
-            !charge(b.activations, Bytes(n) * pixels, r.activation_per_pixel) ||
-            keys > limit / pixels || !charge(b.activations, keys * pixels, r.kv_per_pixel))
+            !charge(b.activations, Bytes(n) * pixels, r.activation_per_pixel))
             return false;
-        // One serial VAE call, [24,7,16,16] -> [3,28,256,256] FP16.
-        constexpr Bytes call = 2 * (24 * 7 * 16 * 16 + 3 * 28 * 256 * 256);
         const Bytes samples = (Bytes(n) * Bytes(r.sample_rate) + Bytes(r.fps - 1)) / Bytes(r.fps);
-        return charge(b.vae_tile, 1, call) && charge(b.vae_tile, 1, r.vae_scratch) &&
+        return charge(b.fast24, 1, r.fast24_bytes) && charge(b.transfers, 1, r.transfer_bytes) &&
                charge(b.audio_stream, samples, 2 * sizeof(float)) &&
                charge(b.audio_stream, 1, r.audio_scratch);
     };
@@ -124,7 +138,7 @@ inline Plan make_plan(const Request& r) {
             high = mid - 1;
         }
     }
-    if (!p) return refuse("VRAM cannot fit one frame with KV, Conv3D halo, VAE and audio");
+    if (!p) return refuse("VRAM cannot fit one frame with packed KV, LUT, halo, FAST24, audio and transfers");
     return p;
 }
 
