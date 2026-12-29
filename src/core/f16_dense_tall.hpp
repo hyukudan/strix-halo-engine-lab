@@ -806,6 +806,19 @@ template <class Q = TileRne> inline void enqueue_x16_tiles(const float* x, _Floa
     const std::size_t n = static_cast<std::size_t>(rows) * (in / 8U);
     if (n) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, x16_tiles_kernel<Q>, dim3(static_cast<unsigned>((n + 255U) / 256U)), dim3(256), 0, s, x, xt, rows, in);
 }
+
+template<class Q> __global__ __launch_bounds__(256) void gather_x16_tiles_kernel(
+    const float* x, const unsigned* indices, _Float16* xt, unsigned rows, unsigned in) {
+    Q::apply_tile(x, xt, rows, in, indices);
+}
+
+inline void enqueue_gather_x16_tiles(const float* x, const unsigned* indices, _Float16* xt,
+                                     unsigned rows, unsigned in, hipStream_t s) {
+    if (rows && in >= 64U)
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gather_x16_tiles_kernel<TileRne4>, dim3((rows - 1U) / 16U + 1U, in / 64U),
+                             dim3(256), 0, s, x, indices, xt, rows, in);
+}
+
 // x16 tiles of an elementwise producer: element (r, k) = fp16_rne(F::apply(a[r][k], b[r][k])) (e.g. a gated linear unit's
 // SiLU(g) * u, F supplied by the engine). Same bits as storing the FP32 values and running x16_tiles_kernel: the FP32
 // result is pinned in a register (asm) so the compiler cannot fold its last multiply into the FP16 conversion
