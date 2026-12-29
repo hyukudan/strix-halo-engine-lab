@@ -1078,6 +1078,8 @@ int main(int argc, char **argv) try {
     if (screened < 0)
         screened = quick;
 #endif
+    // Flash CUDA requires explicit --mtp-dynamic even under a quick profile.
+    [[maybe_unused]] const bool flash_adaptive = dynamic > 0 && !serial;
     if (dynamic < 0)
         dynamic = quick;
     if (ahead < 0)
@@ -1854,6 +1856,8 @@ int main(int argc, char **argv) try {
                                                         fast_ragged.get(), ts_slot_offset,
                                                         dense_fmt_str, head_fmt_str);
 
+        fast_model.set_adaptive_mtp(flash_adaptive && mtp_k > 0 && fast_model.has_mtp());
+
         // Open TierStream for remaining uncompacted layers [ts_slot_offset, total_layers)
         std::unique_ptr<gpu::GatedBank> ts_bank;
         std::string temp_desc_path;
@@ -2142,7 +2146,11 @@ int main(int argc, char **argv) try {
             }
         } else {
             while (output.size() < count && next != stop) {
-                const unsigned k_draft = std::min<unsigned>(mtp_k, unsigned(count - output.size()));
+                // Reserve the bonus in both modes. K=0 uses verify_batch's
+                // single-token AR path and leaves the draft cursor unchanged.
+                const unsigned k_draft = fast_model.suggest_mtp_k(unsigned(count - output.size()), 3U);
+                const bool adaptive = fast_model.adaptive_mtp_enabled();
+                const auto draft_start = adaptive ? FastClock::now() : FastClock::time_point{};
                 const unsigned mtp_start = fast_model.mtp_used();
                 std::array<unsigned, 4> guesses{};
                 unsigned n_guess = 0;
@@ -2159,14 +2167,21 @@ int main(int argc, char **argv) try {
                 v_ids[0] = next;
                 for (unsigned i = 0; i < n_guess; ++i) v_ids[i + 1U] = guesses[i];
                 const unsigned BM = 1U + n_guess;
+                const auto verify_start = adaptive ? FastClock::now() : FastClock::time_point{};
                 const auto truth = fast_model.verify_batch(std::span<const unsigned>(v_ids.data(), BM));
+                const auto verify_end = adaptive ? FastClock::now() : FastClock::time_point{};
                 unsigned accepted = 0;
                 while (accepted < n_guess && truth[accepted] == guesses[accepted] && truth[accepted] != stop)
                     ++accepted;
                 const unsigned bonus = truth[accepted];
+                if (adaptive) {
+                    using Millis = std::chrono::duration<double, std::milli>;
+                    fast_model.observe_mtp_round(n_guess, accepted, Millis(verify_start - draft_start).count(),
+                                                 Millis(verify_end - verify_start).count());
+                }
                 fast_model.rollback_verify(accepted + 1U, BM);
                 if (n_guess > 0U && accepted == n_guess && bonus != stop && output.size() + accepted + 1U < count) {
-                    fast_model.warm_mtp_kv_from_ver_hidden(n_guess - 1U, v_ids[n_guess], mtp_start + n_guess);
+                    fast_model.warm_mtp_kv_from_ver_hidden(n_guess - 1U, mtp_start + n_guess);
                     fast_model.set_mtp_used(mtp_start + n_guess + 1U);
                 } else {
                     fast_model.set_mtp_used(mtp_start + std::min<unsigned>(n_guess, accepted + 1U));
