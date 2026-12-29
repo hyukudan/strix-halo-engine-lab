@@ -1677,6 +1677,7 @@
 {"STRIX_NANO_NO_TP2_GDP", "text", "site", "unclassified", ""},
 {"STRIX_NANO_NO_TP2_MOE", "text", "site", "unclassified", ""},
 {"STRIX_NANO_NO_TP2_SHEXP", "text", "site", "unclassified", ""},
+{"STRIX_NANO_PACKED_PREFILL", "flag", "off", "unclassified", "docs/engine/prefill/nano-packed.md"},
 {"STRIX_NANO_PF_FFN_OVERLAP", "text", "site", "unclassified", ""},
 {"STRIX_NANO_PIPELINE_PIECES", "text", "site", "unclassified", ""},
 {"STRIX_NANO_T16_FP8", "text", "site", "unclassified", ""},
