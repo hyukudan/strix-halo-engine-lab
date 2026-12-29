@@ -634,13 +634,19 @@ __host__ __device__ constexpr unsigned dedup256_q8_1_lds_bytes() {
            unsigned(TILE_T) * 16U * unsigned(sizeof(float));
 }
 
-__host__ __device__ constexpr int dedup256_q8_1_min_blocks(int rpb, bool use_lds) {
+// A 16-lane decode chunk fits four mask words at top_k <= 16.
+// Keep all hits of a shared expert in one weight traversal for that shape.
+template <int MASK_WORDS>
+inline constexpr int decode_tile_tokens = MASK_WORDS == 4 ? 16 : 8;
+
+__host__ __device__ constexpr int dedup256_q8_1_min_blocks(int rpb, bool use_lds, int tile_t = 8) {
     if (use_lds || rpb > 8) return 1;
 #if defined(__CUDACC__)
     return 32 / rpb; // 4 blocks/SM (1024 threads/SM) for RPB=8; safe on sm_80..sm_120a
 #elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-    return 64 / rpb; // 8 WGs/WGP (16 waves/SIMD) for RPB=8 on RDNA3/3.5
+    // Leave register room for the extra live slots and accumulators.
+    return (tile_t > 8 ? 32 : 64) / rpb;
 #else
     return 1;
 #endif
@@ -870,7 +876,7 @@ __device__ __forceinline__ void accum_q8_1_e2m1_block_ldg(
 }
 
 template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4>
-__global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) void moe_mxfp4_soa_up_dedup256_q8_1_kernel(
+__global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TILE_T)) void moe_mxfp4_soa_up_dedup256_q8_1_kernel(
     const std::uint8_t *__restrict__ up_exps,
     const unsigned *__restrict__ d_uniq_eid,
     const std::uint64_t *__restrict__ d_uniq_mask,
@@ -1004,7 +1010,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
 }
 
 template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4>
-__global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) void moe_mxfp4_soa_down_dedup256_q8_1_kernel(
+__global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TILE_T)) void moe_mxfp4_soa_down_dedup256_q8_1_kernel(
     const std::uint8_t *__restrict__ dn_exps,
     const unsigned *__restrict__ d_uniq_eid,
     const std::uint64_t *__restrict__ d_uniq_mask,
@@ -1136,7 +1142,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
 }
 
 template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4>
-__global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) void moe_b17_up_dedup256_q8_1_kernel(
+__global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TILE_T)) void moe_b17_up_dedup256_q8_1_kernel(
     const std::uint8_t *__restrict__ up_exps,
     const unsigned *__restrict__ d_uniq_eid,
     const std::uint64_t *__restrict__ d_uniq_mask,
@@ -1278,7 +1284,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) v
 }
 
 template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4>
-__global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS)) void moe_b17_down_dedup256_q8_1_kernel(
+__global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TILE_T)) void moe_b17_down_dedup256_q8_1_kernel(
     const std::uint8_t *__restrict__ dn_exps,
     const unsigned *__restrict__ d_uniq_eid,
     const std::uint64_t *__restrict__ d_uniq_mask,

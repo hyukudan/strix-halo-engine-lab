@@ -14688,7 +14688,7 @@ struct NanoRunner {
                         if (up_exps.dtype == GgmlType::MXFP4_SOA) {
                             const auto project = narrow
                                 ? q8::launch_moe_mxfp4_soa_up_dedup128_q8_1<16, 8>
-                                : q8::launch_moe_mxfp4_soa_up_dedup256_q8_1_nolocal<8, 8, MW>;
+                                : q8::launch_moe_mxfp4_soa_up_dedup256_q8_1_nolocal<8, q8::decode_tile_tokens<MW>, MW>;
                             project(
                                 up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sz_buf, act_p, cfg.experts, cfg.latent, INTER, cfg.top_k,
@@ -14696,7 +14696,7 @@ struct NanoRunner {
                         } else {
                             const auto project = narrow
                                 ? q8::launch_moe_b17_up_dedup128_q8_1<16, 8>
-                                : q8::launch_moe_b17_up_dedup256_q8_1_nolocal<8, 8, MW>;
+                                : q8::launch_moe_b17_up_dedup256_q8_1_nolocal<8, q8::decode_tile_tokens<MW>, MW>;
                             project(
                                 up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sz_buf, act_p, cfg.latent, INTER, cfg.top_k,
@@ -14707,7 +14707,7 @@ struct NanoRunner {
                         if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                             const auto project = narrow
                                 ? q8::launch_moe_mxfp4_soa_down_dedup128_q8_1<16, 8>
-                                : q8::launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal<8, 8, MW>;
+                                : q8::launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal<8, q8::decode_tile_tokens<MW>, MW>;
                             project(
                                 dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sact_buf, slots_p, cfg.experts, INTER, cfg.latent,
@@ -14715,7 +14715,7 @@ struct NanoRunner {
                         } else {
                             const auto project = narrow
                                 ? q8::launch_moe_b17_down_dedup128_q8_1<16, 8>
-                                : q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, 8, MW>;
+                                : q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, q8::decode_tile_tokens<MW>, MW>;
                             project(
                                 dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sact_buf, slots_p, INTER, cfg.latent,
