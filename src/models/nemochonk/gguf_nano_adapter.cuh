@@ -9111,6 +9111,7 @@ struct SplitScratch {
 };
 
 struct DeviceAttnCache {
+    bool adaptive_splits = false;
     unsigned capacity, d, m, top;
     gpu::Buffer<Byte> kv, index;
     gpu::Buffer<float> kv_scales, index_scales;
@@ -9139,7 +9140,11 @@ struct DeviceAttnCache {
             sk::launch_splitkv_d256(
                 kv.p, kv_scales.p, q, out,
                 scratch.m, scratch.l, scratch.o,
-                pos, AH, T, sk::kDefaultSplits, stream);
+                pos, AH, T, sk::kDefaultSplits, stream
+#ifdef __HIPCC__
+                , adaptive_splits
+#endif
+            );
         }
     }
 
@@ -9147,7 +9152,7 @@ struct DeviceAttnCache {
                      unsigned attn_heads, const unsigned *d_pos, STRIX_GN_API(Stream_t) stream,
                      unsigned idx_m = 0xffffffffU, SplitScratch scratch = {}) {
         const unsigned eff_m = (idx_m == 0xffffffffU) ? m : idx_m;
-        attn_cache_append_batch_dev_kernel<<<1, 96, 0, stream>>>(kv.p, kv_scales.p, index.p, index_scales.p,
+        attn_cache_append_batch_dev_kernel<<<1, strix::attn::append_threads(eff_m), 0, stream>>>(kv.p, kv_scales.p, index.p, index_scales.p,
                                                                  k, v, idx_k, d_pos, d, eff_m);
         if (scratch.m) {
             launch_split(q, out, d_pos, attn_heads, 1U, stream, scratch);
@@ -14110,7 +14115,7 @@ struct NanoRunner {
             const size_t idx_off = skip_indexer ? 0U : size_t(offset) * idx_dim;
             const auto *queries = pf.attn_q->p + kv_off * AH;
             auto *output = pf.attn_out->p + kv_off * AH;
-            attn_cache_append_batch_dev_kernel<<<rows, 96, 0, stream>>>(
+            attn_cache_append_batch_dev_kernel<<<rows, strix::attn::append_threads(skip_indexer ? 0U : idx_dim), 0, stream>>>(
                 kv, scales, index_data, index_scales, pf.attn_k->p + kv_off, pf.attn_v->p + kv_off, pf.idx_k->p + idx_off,
                 base, dim, skip_indexer ? 0U : idx_dim);
             pf_prof.attn_kv_ms += prof_mark();
@@ -15542,7 +15547,7 @@ struct NanoRunner {
                 cfg.idx_dim, cfg.ln_eps);
         }
         auto &ac = *mtp_drafter->attn_cache;
-        attn_cache_append_batch_dev_kernel<<<t_warm, 96, 0, stream>>>(
+        attn_cache_append_batch_dev_kernel<<<t_warm, strix::attn::append_threads(skip_indexer ? 0U : ac.m), 0, stream>>>(
             ac.kv.p, ac.kv_scales.p, ac.index.p, ac.index_scales.p,
             pf.attn_k->p, pf.attn_v->p, pf.idx_k->p, d_pos0, ac.d,
             skip_indexer ? 0U : ac.m);
@@ -17766,6 +17771,9 @@ inline int run_main(int argc, char **argv) {
     std::string profile = nano_launch::default_profile;
     bool dense_fmt_set = false, draft_fmt_set = false, head_fmt_set = false, draft_head_fmt_set = false;
     bool screened_bits_set = false, mtp_draft_set = false, prefill_chunk_set = false, no_mtp = false;
+#ifdef __HIPCC__
+    bool adaptive_splits = false;
+#endif
     bool use_graph = true, profile_prefill = false, profile_decode = false, mtp_h_first = false, mtp_pre_norm = false, mtp_adaptive = false;
     int device = 0;
     [[maybe_unused]] int ep2_rank = -1;
@@ -17833,6 +17841,9 @@ inline int run_main(int argc, char **argv) {
         else if (a == "--mtp-pre-norm") mtp_pre_norm = true;
         else if (a == "--no-graph" || a == "--no-hip-graphs") use_graph = false;
         else if (a == "--profile") profile = next();
+#ifdef __HIPCC__
+        else if (a == "--adaptive-splits") adaptive_splits = true;
+#endif
         else if (a == "--profile-prefill") profile_prefill = true;
         else if (a == "--profile-decode") profile_decode = true;
         else if (a == "--screened-bits") { screened_bits = unsigned(std::stoul(next())); screened_bits_set = true; }
@@ -17893,6 +17904,9 @@ inline int run_main(int argc, char **argv) {
                       << "  --no-mtp, --target-only    Disable MTP loading and drafting\n"
                       << "  --mtp-adaptive             Adapt MTP draft depth K in [0, --mtp-draft] online\n"
                       << "  --no-graph/--no-hip-graphs Disable CUDA/HIP Graphs\n"
+#ifdef __HIPCC__
+                      << "  --adaptive-splits          Experimental gfx1151 C=1 split-KV schedule (fast/turbo)\n"
+#endif
                       << "  --profile-prefill          Print event-based prefill profile\n"
                       << "  --ep2-rank <0|1>           EP2 rank (with --ep2-peer)\n"
                       << "  --ep2-peer <spec>          EP2 transport (usb4auto|HOST:PORT|...)\n"
@@ -18348,6 +18362,16 @@ inline int run_main(int argc, char **argv) {
     for (size_t i = 0; i < set.shards.size(); ++i)
         runner.store.load_shard_fast(set, i, eff_ep_rank, load_ep_world, runner.tp2_moe);
     runner.init_layers(set);
+#ifdef __HIPCC__
+    if (adaptive_splits) {
+        if (!runner.split_kv_enabled || concurrency != 1U || !is_gfx1151_wave32() ||
+            strix::envcfg::lookup_unrecorded("STRIX_ATTN_ALPHA_SKIP") ||
+            strix::envcfg::lookup_unrecorded("STRIX_ATTN_SPLIT_MERGE_SHARE"))
+            throw std::invalid_argument("--adaptive-splits needs gfx1151 C=1 split-KV without attention overrides");
+        for (auto &entry : runner.attn_cache) entry.second->adaptive_splits = true;
+        std::cerr << "HIP single-row MQA split-KV: adaptive 4/8/16/32\n";
+    }
+#endif
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     if (eff_ep_world > 1U) {
         if (!ep2_factory)

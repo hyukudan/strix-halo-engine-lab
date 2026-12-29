@@ -1,6 +1,8 @@
 #pragma once
 #include "attn_core/alpha_skip_pv_share.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/attn/splitkv_schedule.hpp"
+#include <type_traits>
 #include "strix/weight/formats/scalar_float.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -491,7 +493,7 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_d256_kernel(
 // Stage 1 (MQA-G4): 4 query heads share 1 CTA and 1 K/V load (4x fewer KV loads).
 // Grid:  dim3(attn_heads / 4, num_splits, T)
 // Block: 256 threads (8 warps of 32 lanes; each lane owns 8 contiguous dims: lane*8 + 0..7)
-template <int = 0, bool PerSlotPos = false, bool Verify2 = false>
+template <int = 0, bool PerSlotPos = false, bool Verify2 = false, bool Adaptive = false>
 __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_mqa_g4_d256_kernel(
     const std::uint8_t* __restrict__ kv,
     const float* __restrict__ kv_scales,
@@ -529,6 +531,11 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_mqa_g4_d256_ker
     }
     const std::uint8_t* kv_slot = kv + size_t(slot) * kv_stride;
     const float* kv_sc_slot = kv_scales + size_t(slot) * kv_sc_stride;
+    if constexpr (Adaptive) {
+        static_assert(!PerSlotPos);
+        num_splits = attn::decode_splits(n);
+        if (s >= num_splits) return;
+    }
     const unsigned chunk = (n + num_splits - 1U) / num_splits;
     const unsigned t_begin = s * chunk;
     const unsigned t_end = (t_begin + chunk < n) ? (t_begin + chunk) : n;
@@ -677,14 +684,19 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_mqa_g4_d256_ker
 // Stage 2: Deterministic ascending split merge (s = 0..num_splits-1) with LDS/SMEM staging.
 // Grid:  dim3(attn_heads, T)
 // Block: 256 threads (1 thread per head dimension col = threadIdx.x)
-template <unsigned MaxSplits>
+template <unsigned MaxSplits, typename SplitCount>
 __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_merge_d256_kernel(
     const float* __restrict__ partial_m,
     const float* __restrict__ partial_l,
     const float* __restrict__ partial_o,
     float* __restrict__ out_b,
     unsigned attn_heads,
-    unsigned num_splits) {
+    SplitCount count) {
+    unsigned num_splits;
+    if constexpr (std::is_pointer_v<SplitCount>)
+        num_splits = attn::decode_splits(*count + 1U);
+    else
+        num_splits = count;
     namespace sf = ::strix::weight::scalar_float;
 
     __shared__ float sm[MaxSplits];
