@@ -57,6 +57,51 @@ STRIX_HC_X16_HD void write_x16_chunk(X16* x16, float* fp32, unsigned rows, unsig
     }
 }
 
+// Opt-in NormStore for collapse_rms_norm_row. Each group of eight adjacent
+// lanes emits one chunk. The leader only consumes live shuffle sources.
+// The row binding takes the launcher's output as the optional FP32 mirror.
+template<bool WriteFP32, class X16, class Convert>
+struct X16NormStore {
+    static constexpr bool kReplacesRow = true;
+    X16* x16;
+    unsigned rows;
+    Convert convert;
+
+    template<unsigned Width>
+    struct Row {
+        static constexpr bool kReplacesRow = true;
+        X16* x16;
+        float* output;
+        unsigned rows, row;
+        Convert convert;
+
+        template<class Gather>
+        STRIX_HC_X16_HD void emit(unsigned k, Gather gather) const {
+            float values[8];
+            const unsigned start = k & ~7U;
+#if defined(__HIPCC__)
+#pragma unroll
+#endif
+            for (unsigned i = 0; i < 8U; ++i)
+                if (start + i < Width) values[i] = gather(i);
+            if (k == start)
+                write_x16_chunk<WriteFP32>(x16, output, rows, row, Width, start / 8U, values, convert);
+        }
+
+#if defined(__HIPCC__)
+        __device__ __forceinline__ void operator()(std::size_t index, float value) const {
+            const unsigned k = static_cast<unsigned>(index - std::size_t(row) * Width);
+            emit(k, [=](unsigned i) { return __shfl(value, static_cast<int>(i), 8); });
+        }
+#endif
+    };
+
+    template<unsigned Width>
+    STRIX_HC_X16_HD Row<Width> bind_hc_row(unsigned row, float* output) const {
+        return {x16, WriteFP32 ? output : nullptr, rows, row, convert};
+    }
+};
+
 } // namespace strix::hip::core::hc
 
 #undef STRIX_HC_X16_HD

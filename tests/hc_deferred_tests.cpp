@@ -57,10 +57,11 @@ void run(unsigned h) {
         };
         const auto before = state;
         std::vector<float> pending(h), next(h);
+        const HcDeferredRow<N, Fused> row{state.data(), h, mix[0], write[0], pending.data()};
         for (unsigned j = 0; j < h; ++j) {
             pending[j] = sample();
             update(j, 0, pending[j]);
-            const HcWriteReadDeferred<N, Fused> first(state.data() + j, h, {mix[0], write[0], pending[j]});
+            const auto first = row.preview(j);
             check(first.read(weights[0]), read(j, weights[0]));
             check(first.read(weights[1]), read(j, weights[1]));
             next[j] = sample() + sample();
@@ -68,8 +69,7 @@ void run(unsigned h) {
         for (unsigned i = 0; i < N * h; ++i) check(state[i], before[i]);
         for (unsigned j = 0; j < h; ++j) {
             update(j, 1, next[j]);
-            const HcWrite2Read<N, Fused> second(state.data() + j, h, {mix[0], write[0], pending[j]},
-                                               {mix[1], write[1], next[j]});
+            const auto second = row.commit(j, {mix[1], write[1], next[j]});
             check(second.read(weights[2]), read(j, weights[2]));
         }
         for (unsigned i = 0; i < N * h; ++i) check(state[i], eager[i]);
