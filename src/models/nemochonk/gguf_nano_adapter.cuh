@@ -88,6 +88,7 @@
 #include "strix/hip/core/iu4_regw_pf.cuh"
 #include "strix/hip/core/dsa_index_select.cuh"
 #include "strix/hip/core/dsa_selected_pf.cuh"
+#include "strix/core/bitwise_compare.hpp"
 #include "strix/hip/core/moe_regw_pf.cuh"
 #include "strix/models/nemochonk/nano_dsa_bind.hpp"
 #include "models/nemochonk/nano_hip_pf.cuh"
@@ -11644,6 +11645,7 @@ struct NanoRunner {
     bool skip_indexer = false;
 #ifdef __HIPCC__
     bool dsa_topk = false, moe_regw = false;
+    int moe_dump_layer = -1;
     std::unordered_map<unsigned, nano_dsa::Binding> dsa_layers;
 #endif
 
@@ -15556,6 +15558,35 @@ struct NanoRunner {
                         cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream, gfx1151_wave32()));
                     gpu::check(rw::launch<false, Ops>(pf.regw, nullptr, dn_exps.original_down(), act16,
                         pf.moe_slots->p, cfg.experts, total_slots, INTER, cfg.latent, -1.f, stream, gfx1151_wave32()));
+                    if (moe_dump_layer >= 0 && l == unsigned(moe_dump_layer)) {
+                        hipStreamCaptureStatus capture{};
+                        gpu::check(hipStreamIsCapturing(stream, &capture));
+                        if (capture != hipStreamCaptureStatusNone)
+                            throw std::runtime_error("REGW layer dump requires uncaptured prefill");
+
+                        // Replay the same permutation. Down only reads act16, so both outputs
+                        // remain live before combine. Keep the production buffers intact.
+                        const size_t rows = total_slots;
+                        gpu::Buffer<std::uint16_t> ref_z(rows * cfg.latent), ref_act(rows * INTER);
+                        gpu::Buffer<float> ref_slots(rows * cfg.latent);
+                        nano_hip_pf::launch_moe_b17_w4a16_wmma(
+                            up_exps.dev->p, dn_exps.original_down(), pf.offsets->p, pf.sorted_tok->p,
+                            pf.moe_z->p, ref_z.p, ref_act.p, ref_slots.p, cfg.experts, total_slots,
+                            cfg.latent, INTER, cfg.expert_clamp, stream, pf.var16);
+                        gpu::check(hipStreamSynchronize(stream));
+                        const auto dump = [&](const char *stage, const auto &actual, const auto &ref) {
+                            const auto a = actual.get(ref.n);
+                            const auto b = ref.get();
+                            const auto diff = strix::core::compare_bytes(a.data(), b.data(), ref.n * sizeof(a[0]));
+                            std::fprintf(stderr, "nano-moe layer=%u T=%u slots=%u stage=%s "
+                                "REGW=%016llx B17=%016llx first_byte=%lld\n", l, T, total_slots, stage,
+                                static_cast<unsigned long long>(diff.left),
+                                static_cast<unsigned long long>(diff.right),
+                                diff.first == diff.size ? -1LL : static_cast<long long>(diff.first));
+                        };
+                        dump("up.act16", *pf.moe_act_bf16, ref_act);
+                        dump("down.moe_slots", *pf.moe_slots, ref_slots);
+                    }
                 } else {
                     nano_hip_pf::launch_moe_b17_w4a16_wmma(
                         up_exps.dev->p, dn_exps.original_down(), pf.offsets->p, pf.sorted_tok->p,
@@ -19262,6 +19293,8 @@ inline int run_main(int argc, char **argv) {
             throw std::invalid_argument("STRIX_NANO_DSA_TOPK requires non-exact single-stream, single-rank gfx1151 wave32 WMMA 16x256 prefill");
     }
     runner.moe_regw = strix::envcfg::flag("STRIX_NANO_MOE_REGW", false, strix::EnvFlagMatch::exact);
+    runner.moe_dump_layer = strix::envcfg::number("STRIX_NANO_MOE_DUMP_LAYER", -1, -1,
+                                                 static_cast<int>(runner.cfg.n_layers) - 1);
     if (runner.moe_regw && profile == "exact")
         throw std::invalid_argument("STRIX_NANO_MOE_REGW is unqualified for --profile exact");
 #endif
