@@ -11,8 +11,7 @@
 using namespace strix::core::screen_head_rot;
 using Vec = std::array<float, width>;
 
-static void set_sigma(const char *value) {
-    constexpr auto key = "STRIX_NANO_SCREEN_HEAD_ROT_SIGMA";
+static void set_option(const char *key, const char *value) {
 #ifdef _WIN32
     if (_putenv_s(key, value)) std::abort();
 #else
@@ -50,27 +49,53 @@ static bool check_rescore(unsigned kept, bool invalid) {
            result.score == (dense ? 2.f : 1.f);
 }
 
+template<unsigned prefix>
+static int check_split(float baseline, float tighter);
+
 int main() {
+    constexpr auto prefix_key = "STRIX_NANO_SCREEN_HEAD_ROT_PREFIX";
+    constexpr auto sigma_key = "STRIX_NANO_SCREEN_HEAD_ROT_SIGMA";
+    set_option(prefix_key, "");
+    if (configured_prefix() != 2048) return 1;
+    for (const char *value : {"1536", "2048"}) {
+        set_option(prefix_key, value);
+        if (configured_prefix() != std::strtoul(value, nullptr, 10)) return 1;
+    }
+    for (const char *bad : {"1024", "1792", "1536x", "3072"}) {
+        set_option(prefix_key, bad);
+        try {
+            (void)configured_prefix();
+            return 1;
+        } catch (const std::invalid_argument &) {}
+    }
+    set_option(prefix_key, "");
     static_assert(partials == 8192 && partials * waves == limit && rows == 4 * limit);
     if (!check_rescore(limit, false) || !check_rescore(limit + 1, false) ||
         !check_rescore(0, true)) return 1;
     static_assert(!fallback(39296) && fallback(157665) && fallback(0, true));
-    set_sigma("");
+    set_option(sigma_key, "");
     const float baseline = configured_sigma();
-    set_sigma("8.33");
+    set_option(sigma_key, "8.33");
     const float tighter = configured_sigma();
     if (baseline != 9.42f || tighter != 8.33f) return 1;
-    set_sigma("9.42");
+    set_option(sigma_key, "9.42");
     if (configured_sigma() != baseline) return 1;
     for (const char *bad : {"8.32", "9.43", "nan", "inf", "8.33x", "0"}) {
-        set_sigma(bad);
+        set_option(sigma_key, bad);
         try {
             (void)configured_sigma();
             return 1;
         } catch (const std::invalid_argument &) {}
     }
-    set_sigma("");
+    set_option(sigma_key, "");
     static_assert(!fallback(limit) && fallback(limit + 1));
+    return check_split<2048>(baseline, tighter) || check_split<1536>(baseline, tighter);
+}
+
+template<unsigned prefix>
+static int check_split(float baseline, float tighter) {
+    using Layout = Split<prefix>;
+    constexpr unsigned first = Layout::first, last = Layout::last;
     constexpr unsigned n = 8192;
     std::mt19937 rng(43);
     std::normal_distribution<float> gaussian;
@@ -92,7 +117,7 @@ int main() {
 
     struct Row { float score, f[2], dot[2], upper[2]; };
     std::vector<Row> data(n);
-    std::vector<unsigned> tail(n * 32);
+    std::vector<unsigned> tail(n * last);
     std::vector<int> tail_dot(n);
     Envelope env[2]{};
     float residual_sum = 0;
@@ -119,12 +144,16 @@ int main() {
                 l1 += std::abs(v);
                 bits |= unsigned(v >= 0) << b;
             }
-            if (j >= 64) tail[offset(r,j-64,32)] = bits;
+            if (j >= first) {
+                tail[Layout::tail_offset(r,j-first) - rows*first] = bits;
+            } else if (Layout::scan_offset(r,j) != (r - r%tile)*first + j*tile + r%tile) {
+                return 1;
+            }
             for (unsigned p = 0; p < 5; ++p) {
                 unsigned q = planes[j][p];
                 dot += plane_weight(p) * (2 * std::popcount(bits & q) - std::popcount(q));
             }
-            if (j != 63 && j != 95) continue;
+            if (j + 1 != first && j != 95) continue;
             const unsigned k = unsigned(j == 95);
             tail_dot[r] = k ? dot - tail_dot[r] : dot;
             const Envelope e = residual(sq,l1,k ? width : prefix);
@@ -138,18 +167,18 @@ int main() {
     // Read each contiguous row independently of the encoder's offset helper.
     for (unsigned r = n; r-- > 0;) {
         int dot = 0;
-        for (unsigned j = 0; j < 32; ++j) {
-            if (offset(r,j,32) != r*32+j) return 1;
-            const unsigned bits = tail[r*32+j];
+        for (unsigned j = 0; j < last; ++j) {
+            if (Layout::tail_offset(r,j) != rows*first + r*last+j) return 1;
+            const unsigned bits = tail[r*last+j];
             for (unsigned p = 0; p < 5; ++p) {
-                const unsigned q = planes[64+j][p];
+                const unsigned q = planes[first+j][p];
                 dot += plane_weight(p) * (2 * std::popcount(bits & q) - std::popcount(q));
             }
         }
         if (dot != tail_dot[r]) return 1;
     }
     if (!(env[0].allowance(norm,step,tighter) < env[0].allowance(norm,step,baseline))) return 1;
-    unsigned previous = n;
+    unsigned previous = n, previous_candidates = n;
     for (float sigma : {baseline, tighter}) {
         unsigned reference = 0;
         Winner selected{-INFINITY, 0};
@@ -166,18 +195,24 @@ int main() {
             selected = best(selected, {data[probe].score, probe});
             cut = selected.score;
         }
-        unsigned kept = 0;
+        unsigned scanned_in = 0, kept = 0;
         for (unsigned r = n; r-- > 0;) {
-            if (data[r].upper[0] < cut || data[r].upper[1] < cut) continue;
+            if (data[r].upper[0] < cut) continue;
+            ++scanned_in;
+            if (data[r].upper[1] < cut) continue;
             selected = best(selected, {data[r].score, r});
             ++kept;
         }
         const float sw = residual_sum / n;
-        std::printf("sigma=%.2f s_w=%.4f kept=%u/%u full=%u screened=%u\n",sigma,sw,kept,n,reference,selected.id);
+        std::printf("prefix=%u candidates=%u sigma=%.2f s_w=%.4f kept=%u/%u full=%u screened=%u\n",
+                    prefix,scanned_in,sigma,sw,kept,n,reference,selected.id);
+        if (scanned_in >= previous_candidates || scanned_in < kept) return 1;
+        previous_candidates = scanned_in;
         if (std::abs(sw - 0.61f) >= 0.02f || kept < 2 || kept*100 >= n ||
             kept > previous || selected.id != reference || reference != 43 ||
             std::bit_cast<unsigned>(selected.score) != std::bit_cast<unsigned>(data[reference].score))
             return 1;
         previous = kept;
     }
+    return 0;
 }
