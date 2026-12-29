@@ -14562,7 +14562,7 @@ struct NanoRunner {
             );
 #ifndef __HIPCC__
         // Up to seven rows can all select one expert. The single-word consumers cap at four.
-        const bool dedup_t5_to_7 = T >= 5U && T <= 7U && cfg.top_k <= 64U / T && cfg.experts <= 512U;
+        const bool dedup_t5_to_7 = T >= 5U && T <= 7U && cfg.top_k <= 128U / T && cfg.experts <= 512U;
 #endif
         if (moe_pair_bf16 && T == 1) {
             single_row_router(stream, p, pf.shortcut->p, pf.moe_logits->p, pf.moe_z->p);
