@@ -5,6 +5,7 @@
 #include "strix/hip/arch.hpp"
 #if defined(__HIPCC__)
 #include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/core/index_score_fragment.cuh"
 #define STRIX_DSA_HD __host__ __device__
 #else
 #define STRIX_DSA_HD
@@ -14,6 +15,17 @@
 namespace strix::hip::core::dsa {
 namespace sf = strix::weight::scalar_float;
 inline constexpr unsigned dim = 128, top = 2048;
+
+inline constexpr unsigned score_budget = 256U * 1024 * 1024;
+constexpr unsigned score_rows(unsigned rows, unsigned ld) {
+    const unsigned limit = ld ? score_budget / sizeof(float) / ld : 0;
+    return rows < limit ? rows : limit;
+}
+
+// Allocation in floats for a chunk of at most rows queries.
+constexpr size_t score_elements(unsigned rows, unsigned ld) {
+    return size_t(score_rows(rows, ld)) * ld;
+}
 
 constexpr unsigned dense_rows(unsigned base, unsigned rows) {
     return base >= top ? 0 : (rows < top - base ? rows : top - base);
@@ -149,43 +161,73 @@ inline unsigned select_cpu(const float *scores, unsigned n, unsigned *ids) {
 }
 
 #if defined(__HIPCC__)
-// One wave computes 16 rows x 16 keys. A is query, B is transposed
-// index cache. The positive per-key scale factors out of every head's ReLU.
+// Four waves partition 512 keys. Each wave scores both 16-row fragments
+// against the same decoded key, preserving the original head and dot order.
 template<unsigned H>
 __global__ void score_kernel(const float *q, const float *weights, const std::uint8_t *keys,
                              const float *scales, float *scores, unsigned base, unsigned rows, unsigned ld) {
 #if STRIX_HAS_WMMA_F16_W32
     using Half16 = _Float16 __attribute__((ext_vector_type(16)));
     using Float8 = float __attribute__((ext_vector_type(8)));
-    const unsigned lane = threadIdx.x % 16, parity = (threadIdx.x / 16) % 2;
-    const unsigned r0 = blockIdx.y * 16, r = r0 + lane;
-    const unsigned k0 = blockIdx.x * 64 + (threadIdx.x / 32) * 16, k = k0 + lane;
-    if (k0 >= base + rows || k0 >= base + r0 + 16) return;
-    Half16 b[8];
-#pragma unroll
-    for (unsigned j = 0; j < dim; ++j)
-        b[j / 16][j % 16] = k < base + rows ? (_Float16)sf::e4m3(keys[size_t(k) * dim + j]) : 0;
-    Float8 sum{};
-    for (unsigned h = 0; h < H; ++h) {
-        Float8 dot{};
-#pragma unroll
-        for (unsigned t = 0; t < 8; ++t) {
-            Half16 a{};
+    using Bytes = std::uint8_t __attribute__((ext_vector_type(16)));
+    static_assert(H == 4 || H == 8);
+    constexpr unsigned steps = dim / 16;
+    __shared__ Half16 staged[H][steps][32]; // 32 or 64 KiB, contiguous rows per step
+    const unsigned first = blockIdx.y * 32, start = blockIdx.x * 512;
+    const unsigned end = base + (first + 32 < rows ? first + 32 : rows);
+    if (start >= end) return;
+
+    for (unsigned i = threadIdx.x; i < 32 * H * steps; i += blockDim.x) {
+        const unsigned row = i / (H * steps), h = (i / steps) % H, t = i % steps;
+        Half16 a{};
+        if (first + row < rows) {
 #pragma unroll
             for (unsigned j = 0; j < 16; ++j)
-                if (r < rows) a[j] = (_Float16)q[(size_t(r) * H + h) * dim + t * 16 + j];
-            dot = STRIX_HIP_WMMA_F16(a, b[t], dot);
+                a[j] = (_Float16)q[size_t(first) * H * dim + i * 16 + j];
         }
-#pragma unroll
-        for (unsigned j = 0; j < 8; ++j) {
-            const unsigned row = r0 + 2 * j + parity;
-            if (row < rows) sum[j] = accumulate<H>(sum[j], dot[j], weights[size_t(row) * H + h]);
-        }
+        staged[h][t][row] = a;
     }
+    __syncthreads();
+
+    const unsigned lane = threadIdx.x % 16, parity = (threadIdx.x / 16) % 2;
+    for (unsigned tile = start + (threadIdx.x / 32) * 16; tile < start + 512 && tile < end; tile += 64) {
+        const unsigned k = tile + lane;
+        Half16 b[steps]{};
+        if (k < end) {
 #pragma unroll
-    for (unsigned j = 0; j < 8; ++j) {
-        const unsigned row = r0 + 2 * j + parity;
-        if (row < rows && k <= base + row) scores[size_t(row) * ld + k] = sum[j] * scales[k];
+            for (unsigned t = 0; t < steps; ++t) {
+                const Bytes bytes = *reinterpret_cast<const Bytes *>(keys + size_t(k) * dim + t * 16);
+#pragma unroll
+                for (unsigned j = 0; j < 16; ++j)
+                    b[t][j] = (_Float16)sf::e4m3(bytes[j]);
+            }
+        }
+        Float8 sum[2]{};
+#pragma unroll 1
+        for (unsigned h = 0; h < H; ++h) {
+            Float8 dot[2]{};
+            strix::attn_core::idx::score_fragment(dot,
+                [&](unsigned f, unsigned t) { return staged[h][t][16 * f + lane]; },
+                [&](unsigned t) { return b[t]; },
+                [](Half16 x, Half16 y, Float8 z) { return STRIX_HIP_WMMA_F16(x, y, z); });
+#pragma unroll
+            for (unsigned f = 0; f < 2; ++f) {
+#pragma unroll
+                for (unsigned j = 0; j < 8; ++j) {
+                    const unsigned row = first + 16 * f + 2 * j + parity;
+                    if (row < rows)
+                        sum[f][j] = accumulate<H>(sum[f][j], dot[f][j], weights[size_t(row) * H + h]);
+                }
+            }
+        }
+#pragma unroll
+        for (unsigned f = 0; f < 2; ++f) {
+#pragma unroll
+            for (unsigned j = 0; j < 8; ++j) {
+                const unsigned row = first + 16 * f + 2 * j + parity;
+                if (row < rows && k <= base + row) scores[size_t(row) * ld + k] = sum[f][j] * scales[k];
+            }
+        }
     }
 #else
     __builtin_trap();
@@ -202,7 +244,8 @@ static __global__ void select_kernel(const float *scores, unsigned ld, unsigned 
 
 // Pass the admitted image target and a bounded chunk. All buffers are row-major
 // for the full chunk, including the dense prefix whose outputs remain untouched.
-// q[rows,H,128], weights[rows,H], keys[ld,128], scales[ld], scores[rows,ld],
+// q[rows,H,128], weights[rows,H], keys[ld,128] (16-byte aligned), scales[ld],
+// scores[score_elements(rows, ld)] (reused on stream),
 // ids[rows,2048], counts[rows]. Decode is rows=1. base is the first absolute position.
 template<unsigned H>
 inline hipError_t launch(arch::Target target, const float *q, const float *weights,
@@ -213,16 +256,20 @@ inline hipError_t launch(arch::Target target, const float *q, const float *weigh
     if (skip == rows) return hipSuccess;
     if (target != arch::Target::Gfx1151) return hipErrorNotSupported;
     if (!q || !weights || !keys || !scales || !scores || !ids || !counts ||
-        ld > 0x7fffffffU || base > ld || rows > ld - base || rows > 65535U * 16)
+        (reinterpret_cast<std::uintptr_t>(keys) & 15U) || !score_rows(rows, ld) || base > ld || rows > ld - base || rows > 65535U * 16)
         return hipErrorInvalidValue;
-    const dim3 grid((base + rows + 63) / 64, (rows - skip + 15) / 16);
-    score_kernel<H><<<grid, 128, 0, stream>>>(q + size_t(skip) * H * dim, weights + size_t(skip) * H,
-        keys, scales, scores + size_t(skip) * ld, base + skip, rows - skip, ld);
-    const auto status = hipGetLastError();
-    if (status != hipSuccess) return status;
-    select_kernel<<<rows - skip, 256, 0, stream>>>(scores + size_t(skip) * ld, ld, base + skip,
-        ids + size_t(skip) * top, counts + skip);
-    return hipGetLastError();
+    for (unsigned offset = skip; offset < rows;) {
+        const unsigned batch = score_rows(rows - offset, ld);
+        const dim3 grid((base + offset + batch + 511) / 512, (batch + 31) / 32);
+        score_kernel<H><<<grid, 128, 0, stream>>>(q + size_t(offset) * H * dim, weights + size_t(offset) * H,
+            keys, scales, scores, base + offset, batch, ld);
+        if (const auto status = hipGetLastError(); status != hipSuccess) return status;
+        select_kernel<<<batch, 256, 0, stream>>>(scores, ld, base + offset,
+            ids + size_t(offset) * top, counts + offset);
+        if (const auto status = hipGetLastError(); status != hipSuccess) return status;
+        offset += batch;
+    }
+    return hipSuccess;
 }
 #endif
 } // namespace strix::hip::core::dsa
