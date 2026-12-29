@@ -57,7 +57,39 @@ static void check(unsigned k, unsigned remaining, unsigned seed) {
     }
 }
 
+template <unsigned K, bool Up>
+static void check_compact(float clamp) {
+    constexpr unsigned rows = 7, blocks = K / 32, top_k = 2;
+    constexpr unsigned ids[] = {1, 0, 0, 1};
+    std::vector<Byte> packed(2 * rows * blocks * 17), codes(16 * blocks), scales(blocks);
+    std::vector<float> x(4 * K), out(4 * rows);
+    std::mt19937 rng(K);
+    for (auto &v : x) v = static_cast<float>(int(rng() % 200001) - 100000) / 100000.f;
+    for (unsigned i = 0; i < packed.size(); ++i)
+        packed[i] = static_cast<Byte>(i % 17 ? rng() : 115 + rng() % 14);
+    for (unsigned slot = 0; slot < 4; ++slot) {
+        for (unsigned first = 0; first < rows; first += 4)
+            compact_tile<K, Up>(packed.data(), ids, x.data(), out.data(), rows, slot, first, 0, top_k, clamp);
+        for (unsigned r = 0; r < rows; ++r) {
+            for (unsigned b = 0; b < blocks; ++b) {
+                const auto offset = ((ids[slot] * rows + r) * blocks + b) * 17;
+                scales[b] = packed[offset];
+                for (unsigned j = 0; j < 16; ++j) codes[b * 16 + j] = packed[offset + 1 + j];
+            }
+            float v = reference(codes.data(), scales.data(), x.data() + (Up ? slot / top_k : slot) * K, blocks);
+            if (Up && clamp >= 0.f) {
+                v = std::fmax(v, 0.f);
+                if (clamp > 0.f) v = clamp * std::tanh(v / clamp);
+                v *= v;
+            }
+            assert(std::bit_cast<unsigned>(v) == std::bit_cast<unsigned>(out[slot * rows + r]));
+        }
+    }
+}
+
 int main() {
+    for (float clamp : {-1.f, 0.f, 7.f}) check_compact<768, true>(clamp);
+    check_compact<4096, false>(7.f);
     for (unsigned k : {0u, 31u, 769u})
         assert(!gemv(nullptr, nullptr, nullptr, nullptr, k, 4, 0));
     assert(!gemv(nullptr, nullptr, nullptr, nullptr, 768, 0, 0));
