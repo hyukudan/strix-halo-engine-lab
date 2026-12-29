@@ -207,6 +207,70 @@ STRIX_HC_HD inline float projection_fma(float a, float b, float c) {
 #endif
 }
 
+// Static row-major HC mix [destination][source], FP32 streams [stream][hidden].
+// One invocation owns one column. The caller retains the first update and its
+// weights until commit, and supplies a + b as value for a split update.
+// Keep RMS reduction and gain in the caller, including its vector grouping.
+struct HcUpdate {
+    const float* mix;
+    const float* write;
+    float value;
+};
+
+// Match the scalar FMA chain or the vector expression under contract-off.
+// Never compose the two matrices: the intermediate FP32 rounding is observable.
+template <unsigned N, bool Fused = false>
+struct HcWriteReadDeferred {
+    static_assert(N > 0);
+    float lanes[N];
+
+    STRIX_HC_HD static float add_product(float a, float b, float sum) {
+        if constexpr (Fused) return projection_fma(a, b, sum);
+        return sum + a * b;
+    }
+
+    STRIX_HC_HD static void apply(float (&out)[N], const float (&in)[N], HcUpdate update) {
+        for (unsigned r = 0; r < N; ++r) {
+            float acc = update.write[r] * update.value;
+            for (unsigned c = 0; c < N; ++c)
+                acc = add_product(update.mix[r * N + c], in[c], acc);
+            out[r] = acc;
+        }
+    }
+
+    // column points to stream zero at the selected hidden index.
+    STRIX_HC_HD HcWriteReadDeferred(const float* column, std::size_t stride, HcUpdate pending) {
+        float old[N];
+        for (unsigned r = 0; r < N; ++r) old[r] = column[r * stride];
+        apply(lanes, old, pending);
+    }
+
+    // May be called twice with distinct weights for paired FFN inputs.
+    STRIX_HC_HD float read(const float* weights) const {
+        float acc = Fused ? 0.0F : weights[0] * lanes[0];
+        for (unsigned r = Fused ? 0U : 1U; r < N; ++r)
+            acc = add_product(weights[r], lanes[r], acc);
+        return acc;
+    }
+};
+
+// Replay from the unchanged streams, then commit only the second state.
+// Inherit read() so the next collapse needs no global readback.
+template <unsigned N, bool Fused = false>
+struct HcWrite2Read : HcWriteReadDeferred<N, Fused> {
+    using Base = HcWriteReadDeferred<N, Fused>;
+
+    STRIX_HC_HD HcWrite2Read(float* column, std::size_t stride, HcUpdate pending, HcUpdate next)
+        : Base(column, stride, pending) {
+        float result[N];
+        Base::apply(result, this->lanes, next);
+        for (unsigned r = 0; r < N; ++r) {
+            this->lanes[r] = result[r];
+            column[r * stride] = result[r];
+        }
+    }
+};
+
 template <unsigned Lanes, unsigned Block, unsigned Blocks>
 struct NormalizedProjection {
     static constexpr unsigned lanes = Lanes, block = Block, blocks = Blocks, columns = Block * Blocks;
