@@ -22,6 +22,7 @@ if(BUILD_TESTING)
 
     strix_add_cpu_contract_test(magi2_nvfp4_hip_tests)
     strix_add_cpu_contract_test(magi2_uma_residency_tests)
+    strix_add_cpu_contract_test(magi2_dit_step_tests)
     strix_add_cpu_contract_test(magi2_strix_sharding_tests)
     strix_add_cpu_contract_test(magi2_paths_lifecycle_tests)
     if(UNIX)
