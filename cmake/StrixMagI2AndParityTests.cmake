@@ -21,6 +21,8 @@ if(BUILD_TESTING)
         set_tests_properties(${name} PROPERTIES LABELS cpu)
     endfunction()
 
+    strix_add_cpu_contract_test(magi2_rank_pack_tests)
+    target_compile_options(magi2_rank_pack_tests PRIVATE -UNDEBUG)
     strix_add_cpu_contract_test(magi2_turbovaed_tests)
     strix_add_cpu_contract_test(magi2_video_writer_tests)
     strix_add_cpu_contract_test(nvfp4_gemv_tests)
