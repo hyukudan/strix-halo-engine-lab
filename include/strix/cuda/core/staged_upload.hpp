@@ -65,7 +65,7 @@ public:
         return *this;
     }
 
-    void open(const std::filesystem::path& path) {
+    void open(const std::filesystem::path& path, bool unbuffered = true) {
         close();
 #ifdef _WIN32
         overlapped_ = CreateFileW(path.c_str(), GENERIC_READ,
@@ -74,6 +74,7 @@ public:
         if (overlapped_ == INVALID_HANDLE_VALUE) {
             throw std::runtime_error("staged upload: cannot open " + path.string());
         }
+        if (!unbuffered) return;
         std::uint64_t align = kAlign;
         FILE_STORAGE_INFO storage{};
         if (GetFileInformationByHandleEx(overlapped_, FileStorageInfo, &storage, sizeof storage)) {
@@ -92,6 +93,7 @@ public:
         if (fd_ < 0) {
             throw std::runtime_error("staged upload: cannot open " + path.string() + ": " + std::strerror(errno));
         }
+        if (!unbuffered) return;
 #if defined(__linux__)
         direct_fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
         direct_align_ = direct_fd_ >= 0 ? ::strix::weight::direct_alignment(direct_fd_) : kAlign;
