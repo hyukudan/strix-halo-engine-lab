@@ -82,6 +82,28 @@ inline bool strict_flag(const char* name, const char* raw, bool fallback) {
     throw std::invalid_argument(std::string(name) + "=" + raw + ": expected 0|1|false|true|off|on");
 }
 
+inline void validate_exact(std::string_view profile, std::string_view dense = "bf16",
+                           std::string_view head = "bf16") {
+    if (profile != "exact") return;
+    if (dense != "bf16")
+        throw std::invalid_argument("--dense-fmt must be bf16 under --profile exact");
+    if (head != "bf16")
+        throw std::invalid_argument("--head-fmt must be bf16 under --profile exact");
+
+    // CUDA checks presence, so even "0" enables fast accumulation.
+    if (envcfg::lookup_unrecorded("STRIX_NANO_FP8_FAST_ACCUM"))
+        throw std::invalid_argument("unset STRIX_NANO_FP8_FAST_ACCUM under --profile exact");
+
+    // Reject explicit requests even if the current backend or row count would mask them.
+    for (const char* name : {"STRIX_NANO_MOE_Q8_1", "STRIX_NANO_T8_Q8_1", "STRIX_NANO_T16_Q8_1",
+                             "STRIX_NANO_MULTI_Q8_1", "STRIX_NANO_Q8_FAST", "STRIX_NANO_T16_FP8",
+                             "STRIX_NANO_DENSE_IU4A4"}) {
+        const char* raw = envcfg::lookup_unrecorded(name);
+        if (strict_flag(name, raw, false))
+            throw std::invalid_argument(std::string(name) + "=" + raw + " is disallowed under --profile exact");
+    }
+}
+
 inline bool split_kv(std::string_view profile, const char* raw, bool wmma_decode) {
     const bool split = strict_flag("STRIX_NANO_SPLIT_KV", raw, profile == "fast" || profile == "turbo");
     if (profile == "exact" && split)

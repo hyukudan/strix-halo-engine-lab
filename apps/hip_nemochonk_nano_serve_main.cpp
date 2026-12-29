@@ -385,7 +385,7 @@ ServeOptions parse_args(int argc, char** argv) {
     if (opts.profile == "exact") {
         gn::validate_exact_gdp();
         if (!opts.dense_fmt_set) opts.dense_fmt = gn::DenseFmt::BF16;
-        if (!opts.head_fmt_set) opts.head_fmt = gn::HeadFmt::BF16;
+        if (!opts.head_fmt_set || opts.head_fmt == gn::HeadFmt::Auto) opts.head_fmt = gn::HeadFmt::BF16;
         if (!opts.screen_bits_set) opts.screen_bits = 8U;
     } else if (opts.profile == "fast") {
         if (!opts.dense_fmt_set) opts.dense_fmt = gn::DenseFmt::Q8_0;
@@ -397,6 +397,7 @@ ServeOptions parse_args(int argc, char** argv) {
     } else {
         throw std::invalid_argument("invalid --profile (expected exact|fast|turbo): " + opts.profile);
     }
+    nano_launch::validate_exact(opts.profile, gn::dense_fmt_name(opts.dense_fmt), gn::head_fmt_name(opts.head_fmt));
     const bool allow_k1 = opts.slots > 1U && !opts.no_mtp && strix::envcfg::nano_http_k1();
     if (opts.no_mtp) opts.mtp_path.clear();
     if (opts.slots > 1U && !allow_k1 && !opts.mtp_path.empty())
