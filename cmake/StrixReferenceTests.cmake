@@ -18,6 +18,7 @@ function(strix_reference_test name)
 endfunction()
 
 strix_reference_test(magi2_turbovaed_tests)
+strix_reference_test(magi2_turbovaed_weights_tests)
 strix_reference_test(magi2_video_writer_tests)
 strix_reference_test(magi2_sequence_builder_tests)
 target_compile_options(magi2_sequence_builder_tests PRIVATE -UNDEBUG)

@@ -1,98 +1,8 @@
 #pragma once
-#include "strix/exec/video_volume.hpp"
-#include "strix/weight/safetensors_index.hpp"
-#include <array>
+#include "strix/models/magi2/magi2_turbovaed_weights.hpp"
 #include <limits>
 
 namespace strix::magi2::turbo_detail {
-using namespace exec::volume;
-using weight::st_index::require;
-using weight::st_index::U;
-using Schema = std::map<std::string, std::vector<U>>;
-using Weights = std::map<std::string, Buffer>;
-
-// Fixed TurboVAED export. Record shapes and execute from the same graph.
-// Despite the causal class name, this export replicates BOTH temporal edges.
-template <class Backend> struct Graph {
-    Schema *schema;
-    const Weights *weights;
-    struct Value {
-        Shape shape;
-        Buffer data;
-    };
-    Value conv(Value x, const std::string &name, int channels, int kt = 3, int k = 3, int scale = 1) const {
-        auto [c, t, h, w] = x.shape;
-        Shape out{channels, t, h * scale, w * scale};
-        if (schema) {
-            std::vector<U> dims{U(channels), U(c)};
-            if (scale == 1)
-                dims.push_back(U(kt));
-            dims.insert(dims.end(), {U(k), U(k)});
-            schema->emplace(name + ".weight", dims);
-            schema->emplace(name + ".bias", std::vector<U>{U(channels)});
-            return {out, {}};
-        }
-        Conv op{
-            x.shape, x.data.get(), weights->at(name + ".weight").get(), weights->at(name + ".bias").get(), kt,
-            k,       scale};
-        return {out, Backend::run(out.count(), op)};
-    }
-    Value norm(Value x, Activation act, float eps = 1e-8f) const {
-        if (schema)
-            return x;
-        return {x.shape,
-                Backend::run(x.shape.sites(), Norm{x.shape, x.data.get(), eps, act}, size_t(x.shape.c))};
-    }
-    Value block(Value x, const std::string &name, int channels, bool relu) const {
-        auto y = conv(norm(x, relu ? Activation::relu : Activation::silu), name + ".conv1.conv", channels);
-        y = conv(norm(y, Activation::silu), name + ".conv2.conv", channels);
-        if (channels != x.shape.c)
-            x = conv(norm(x, Activation::none, 1e-6f), name + ".conv_shortcut.conv", channels, 1, 1);
-        if (!schema)
-            y.data = Backend::run(y.shape.count(), Add{x.data.get(), y.data.get()});
-        return y;
-    }
-    Value window(Value x, bool first, std::array<int, 4> widths = {512, 256, 128, 64}) const {
-        x = conv(x, "decoder.conv_in.conv", widths[0]);
-        for (int i = 0; i < 3; ++i)
-            x = block(x, "decoder.mid_block.resnets." + std::to_string(i), widths[0], false);
-        for (int i = 0; i < 4; ++i) {
-            const auto base = "decoder.up_blocks." + std::to_string(i) + ".";
-            const int c = widths[size_t(i)];
-            if (i)
-                x = block(x, base + "conv_in", c, false);
-            if (i < 2) {
-                x = conv(x, base + "upsamplers.0.time_conv.conv", 2 * c, 3, 1);
-                Shape out{c, 2 * x.shape.t - int(first), x.shape.h, x.shape.w};
-                if (!schema)
-                    x.data = Backend::run(out.count(), TimeShuffle{out, x.data.get(), first});
-                x.shape = out;
-            }
-            if (i < 3)
-                x = conv(x, base + "upsamplers.0.resample.1", c, 1, 3, 2);
-            for (int j = 0; j < (i == 0 ? 3 : 2); ++j)
-                x = block(x, base + "resnets." + std::to_string(j), c, i < 3);
-        }
-        return conv(norm(x, Activation::silu), "decoder.conv_out.conv", 12);
-    }
-};
-inline Schema layout() {
-    Schema s;
-    Graph<Cpu>{&s, nullptr}.window({{48, 7, 1, 1}, {}}, true);
-    return s;
-}
-inline auto admit(const std::filesystem::path &path) {
-    auto h = weight::st_index::header(path);
-    auto expected = layout();
-    require(h.tensors.size() == expected.size(), "wrong TurboVAED tensor count");
-    for (const auto &[key, dims] : expected) {
-        auto it = h.tensors.find(key);
-        require(it != h.tensors.end() && it->second.dtype == "F32" && it->second.shape == dims,
-                "invalid TurboVAED " + key);
-    }
-    return h;
-}
-
 // Wan 2.2 latent statistics as specified by SandAI's TurboVAED export.
 inline constexpr float mean[48] = {
     -0.2289f, -0.0052f, -0.1323f, -0.2339f, -0.2799f, 0.0174f,  0.1838f,  0.1557f,  -0.1382f, 0.0542f,
@@ -169,14 +79,9 @@ template <class Backend> class Decoder {
 
   public:
     explicit Decoder(const std::filesystem::path &path) {
-        const auto h = admit(path);
-        std::ifstream in(path, std::ios::binary);
-        for (const auto &[key, tensor] : h.tensors) {
-            const U bytes = tensor.end - tensor.begin;
-            std::vector<float> raw(size_t(bytes / 4));
-            in.seekg(std::streamoff(h.base + tensor.begin));
-            require(bool(in.read(reinterpret_cast<char *>(raw.data()), std::streamsize(bytes))),
-                    "short TurboVAED read");
+        TurboVAEDWeights source(path);
+        for (const auto &[key, tensor] : source.header().tensors) {
+            const auto raw = source.read(key);
             std::vector<B> bits(raw.size());
             std::transform(raw.begin(), raw.end(), bits.begin(), float_to_bf16);
             weights.emplace(key, Backend::upload(bits));

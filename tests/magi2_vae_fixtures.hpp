@@ -8,7 +8,7 @@
 namespace magi2_fixtures {
 namespace fs = std::filesystem;
 // Sparse fixtures exercise the export sizes without writing model payloads.
-static void archive(const fs::path& path, const std::string& entry, std::uintmax_t bytes) {
+inline void archive(const fs::path& path, const std::string& entry, std::uintmax_t bytes) {
     std::string h(30, 0);
     h.replace(0, 4, "PK\x03\x04");
     h[26] = static_cast<char>(entry.size());
@@ -25,14 +25,17 @@ static void tensors(const fs::path& path, const std::string& json, std::uintmax_
     fs::resize_file(path, 8 + json.size() + bytes);
 }
 
-static void turbo(const fs::path& path) {
+inline void turbo(const fs::path& path, std::string dtype = "F32", bool swap_channels = false) {
     std::string json = "{";
     std::uint64_t start = 0;
     for (const auto& [key, dims] : strix::magi2::turbo_detail::layout()) {
         if (start) json += ",";
-        json += "\"" + key + "\":{\"dtype\":\"F32\",\"shape\":[";
+        json += "\"" + key + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
         std::uint64_t bytes = 4;
-        for (auto dim : dims) {
+        auto shape = dims;
+        if (swap_channels && key == "decoder.conv_in.conv.weight")
+            std::swap(shape[0], shape[1]);
+        for (auto dim : shape) {
             bytes *= dim;
             json += std::to_string(dim) + ",";
         }
