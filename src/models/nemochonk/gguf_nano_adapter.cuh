@@ -12220,7 +12220,7 @@ struct NanoRunner {
             pf.dsa_counts = std::make_unique<gpu::Buffer<unsigned>>(T);
         }
         if (moe_regw && max_t > 8U && ep_world == 1U && cfg.latent % 256U == 0U && gfx1151_wave32()) {
-            const auto entries = rw::capacity(cfg.experts, unsigned(std::min<size_t>(T * cfg.top_k, 65535U)));
+            const auto entries = rw::capacity(cfg.experts, unsigned(std::min<size_t>(T * cfg.top_k, rw::max_slots)));
             pf.regw_counts = std::make_unique<gpu::Buffer<rw::Counts>>(1);
             pf.regw_tiles = std::make_unique<gpu::Buffer<rw::Tile>>(entries);
             pf.regw = {pf.regw_counts->p, pf.regw_tiles->p, entries};
@@ -15358,12 +15358,12 @@ struct NanoRunner {
                         up_exps.dev->p, dn_exps.original_down(), pf.offsets->p, pf.sorted_tok->p,
                         pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
                         cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream);
-                } else if (pf.regw.counts && INTER % 256U == 0U && total_slots <= 65535U &&
+                } else if (pf.regw.counts && INTER % 256U == 0U && rw::admitted(cfg.experts, total_slots) &&
                            up_exps.dtype == GgmlType::MXFP4 && dn_exps.dtype == GgmlType::MXFP4) {
                     using Ops = nano_hip_pf::B17Ops;
                     auto *z16 = pf.moe_z_bf16->p;
                     auto *act16 = pf.moe_act_bf16->p;
-                    nano_hip_pf::gather_f32_to_f16_kernel<<<dim3(1, total_slots), 128, 0, stream>>>(
+                    nano_hip_pf::gather_f32_to_f16_kernel<<<total_slots, 128, 0, stream>>>(
                         pf.moe_z->p, pf.sorted_tok->p, reinterpret_cast<_Float16 *>(z16), total_slots, cfg.latent);
                     gpu::check(hipGetLastError());
                     gpu::check(rw::launch<true, Ops>(pf.regw, pf.offsets->p, up_exps.dev->p, z16, act16,

@@ -120,7 +120,8 @@ __global__ void gather_f32_to_f16_kernel(const float *__restrict__ x,
                                          const unsigned *__restrict__ sorted_tok,
                                          _Float16 *__restrict__ dst,
                                          unsigned total_slots, unsigned k) {
-    const unsigned slot = blockIdx.y;
+    // REGW uses a flat X grid for large slot counts. Legacy grids are (1, slots).
+    const unsigned slot = blockIdx.y * gridDim.x + blockIdx.x;
     if (slot >= total_slots) return;
     const unsigned tok = sorted_tok[slot];
     const float *src = x + std::size_t(tok) * k;
