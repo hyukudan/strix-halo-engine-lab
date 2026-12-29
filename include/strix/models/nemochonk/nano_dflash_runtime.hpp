@@ -20,6 +20,13 @@ struct DFlashView {
     std::size_t k, taps, d, rank, depth, vocab;
     std::size_t slots, fuse_norm, fuse, target_norm, embedding, up, anchor_norm, final_norm;
 
+    bool live_align = false;
+
+    bool needs_anchor() const noexcept { return !live_align; }
+    const float* proposal_taps(const float* seed, const float* rows) const noexcept {
+        return live_align ? seed : rows;
+    }
+
     std::size_t scratch_floats() const noexcept {
         // target, anchor, slots, queries, K/V for two context rows + slots,
         // normalized row, attention output, FF expansion and shared temporary.
@@ -53,7 +60,8 @@ class DFlashRuntime {
                    h_.hidden, h_.rank, h_.n_layers, h_.vocab,
                    bind("slots"), bind("fuse.0.weight"), bind("fuse.1.weight"),
                    bind("fuse.2.weight"), bind("embedding.weight"),
-                   h_.rank ? bind("up.weight") : 0, bind("anchor_norm.weight"), bind("norm.weight")};
+                   h_.rank ? bind("up.weight") : 0, bind("anchor_norm.weight"), bind("norm.weight"),
+                   h_.live_align};
         for (unsigned i = 0; i < h_.n_layers; ++i) {
             const auto p = "layers." + std::to_string(i) + ".";
             layers_.push_back({bind(p + "norm.weight"), bind(p + "attn.in_proj_weight"),
