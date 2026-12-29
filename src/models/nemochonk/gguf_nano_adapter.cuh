@@ -13921,7 +13921,7 @@ struct NanoRunner {
 #if defined(__HIPCC__) && defined(STRIX_NANO_HAS_BLAS)
         // At four rows both IU4 projections use the scratch-free dispatcher.
         // The grouped BLAS path owns these events only above eight rows.
-        static const bool overlap = strix::envcfg::flag("STRIX_NANO_SHARED_FFN_OVERLAP", false);
+        static const bool overlap = strix::envcfg::flag("STRIX_NANO_SHARED_FFN_OVERLAP", true);
         if (overlap && multislot && !multislot_verify2 && T == 4U && ep_world == 1U && !masked_decode_bm) {
             const auto &su = store.req(p + "ffn_up_shexp.weight");
             const auto &sd = store.req(p + "ffn_down_shexp.weight");
