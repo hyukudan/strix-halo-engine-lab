@@ -1,4 +1,5 @@
 #include "strix/hip_ds41_dense_fp16.hpp"
+#include "core/dense_group_stride.hpp"
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <hipblaslt/hipblaslt.h>
@@ -280,9 +281,14 @@ void DenseFp16Cache::enqueue(const Q8A8DensePrefillView& v,const float* x,void* 
 }
 void DenseFp16Cache::enqueue_fast(const Q8A8DensePrefillView* views,unsigned count,std::uint32_t rows,const std::uint16_t* x16,
                                   std::uint32_t x16_stride,const float* x,void* stream,unsigned groups,bool split){
-    if(!groups||(groups>1&&(count!=1||views[0].x_stride<views[0].width*groups||views[0].out_stride<views[0].count*groups||views[0].row_width)))
+    if(!views||!count||count>max_views||!rows||(!x16&&!x))throw std::invalid_argument("dense FP16 output form");
+    const auto& first = views[0];
+    if (!groups || (groups > 1 && (count != 1 || first.row_width ||
+        !core::dense_group_stride_fits(first.x_stride, first.width, groups) ||
+        !core::dense_group_stride_fits(first.out_stride, first.count, groups))))
         throw std::invalid_argument("dense FP16 grouped form");
-    if(!views||!count||count>max_views||!rows||(!x16&&!x)||(x16&&x16_stride<views[0].width))throw std::invalid_argument("dense FP16 output form");
+    if (x16 && !core::dense_group_stride_fits(x16_stride, first.width, groups))
+        throw std::invalid_argument("dense FP16 input stride");
     for(unsigned j=0;j<count;++j){const auto& v=views[j];
         if(!v.weight||!v.out||!v.count||!v.width||v.width%32||v.x_stride<v.width||v.out_stride<v.count||
            (v.row_width&&(v.k_offset%32||v.k_offset+v.width>v.row_width)))throw std::invalid_argument("dense FP16 view");}
