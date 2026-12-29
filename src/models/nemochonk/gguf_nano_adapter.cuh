@@ -121,11 +121,15 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #endif
 
 #include "strix/spec/eagle3_verify_state.hpp"
-#ifndef __HIPCC__
+#ifdef __HIPCC__
+#include "strix/spec/eagle3_gru_draft_hip.cuh"
+#include "strix/models/nemochonk/nano_dflash_resident.cuh"
+#include "strix/models/nemochonk/nano_draft_v2_device.hpp"
+#else
 #include "strix/spec/eagle3_gru_draft_cuda.cuh"
 #include "nano_host_draft.hpp"
-#include "strix/spec/eagle3_gru_factorized.cuh"
 #endif
+#include "strix/spec/eagle3_gru_factorized.cuh"
 
 namespace strix::nemochonk::gguf_nano {
 namespace gpu = exec::gpu_rows;
@@ -10663,7 +10667,6 @@ inline bool dense_iu4a4_enabled() {
 // ---------------------------------------------------------------------------
 // Unified Resident Nano Runner (Blackwell BF16 TC MoE + reg GDP + MTP Graphs)
 // ---------------------------------------------------------------------------
-#ifndef __HIPCC__
 namespace gru = strix::spec::eagle3_gru;
 
 struct LegacyGru {
@@ -10692,24 +10695,29 @@ struct LegacyGru {
 namespace v2 = strix::models::nemochonk::nano_draft_v2;
 struct FactorizedGru {
     using Kernel = gru::Factorized<v2::Header::width, v2::Header::rank>;
-    gpu::Buffer<char> file;
+    std::unique_ptr<gpu::Buffer<char>> file;
     gpu::Buffer<Kernel::State> state{1};
     Kernel::View weights{};
 
-    explicit FactorizedGru(const std::filesystem::path& path) : file(std::filesystem::file_size(path)) {
+    explicit FactorizedGru(const std::filesystem::path& path) {
         std::ifstream in(path, std::ios::binary);
-        std::vector<char> bytes(file.n);
+        std::vector<char> bytes(std::filesystem::file_size(path));
         if (!in.read(bytes.data(), std::streamsize(bytes.size())))
             throw std::runtime_error("short GRU V2 bundle");
-        const auto h = v2::load(bytes);
+        auto h = v2::load(bytes);
+#ifdef __HIPCC__
+        if (h.teacher_dim == gru::taps / 3 && h.vocab == gru::vocab && h.format == v2::Format::mxfp4) {
+            v2::expand_device_matrices(h, bytes);
+        }
+#endif
         if (h.teacher_dim != gru::taps / 3 || h.vocab != gru::vocab || h.format != v2::Format::fp16)
             throw std::invalid_argument("expected Nano FP16 GRU V2 bundle");
-        file.put(bytes);
+        file = std::make_unique<gpu::Buffer<char>>(std::span<const char>(bytes));
         auto matrix = [&](const std::string& name) {
-            return reinterpret_cast<const __half*>(file.p + h.tensors.at(name).offset);
+            return reinterpret_cast<const __half*>(file->p + h.tensors.at(name).offset);
         };
         auto scale = [&](const std::string& name) {
-            return reinterpret_cast<const float*>(file.p + h.tensors.at(name).offset);
+            return reinterpret_cast<const float*>(file->p + h.tensors.at(name).offset);
         };
         for (unsigned j = 0; j < 3; ++j) weights.gain[j] = float(h.tap_mix[j]);
         weights.pre = scale("fuse.0.weight");
@@ -10731,13 +10739,30 @@ struct EagleDraft {
     gpu::Buffer<int> d_prev_token{1};
     gpu::Buffer<float> seed{gru::taps}, rows{5 * gru::taps};
     std::unique_ptr<LegacyGru> legacy;
+#ifdef __HIPCC__
+    std::unique_ptr<strix::models::nemochonk::nano_dflash::ResidentK4<gpu::Buffer>> device_block;
+#else
     std::unique_ptr<strix::models::nemochonk::NanoHostDraft> host;
     std::vector<float> taps;
+#endif
     bool block = false;
     bool verifying_block = false;
     DecodeGraph anchor_graph;
 
     EagleDraft(const std::filesystem::path& path, bool dflash) : block(dflash) {
+#ifdef __HIPCC__
+        namespace df = strix::models::nemochonk::nano_dflash;
+        if (dflash) {
+            device_block = std::make_unique<df::ResidentK4<gpu::Buffer>>(df::DFlashRuntime::open(path));
+            return;
+        }
+        char prefix[12]{};
+        std::ifstream in(path, std::ios::binary);
+        if (in.read(prefix, sizeof(prefix)) && std::memcmp(prefix, "NANODRFT\x02\0\0\0", 12) == 0) {
+            factorized = std::make_unique<FactorizedGru>(path);
+            return;
+        }
+#else
         using Host = strix::models::nemochonk::NanoHostDraft;
         const bool version2 = !dflash && Host::is_v2(path);
         if (version2) {
@@ -10752,12 +10777,14 @@ struct EagleDraft {
         if (dflash || version2) {
             taps.resize(gru::taps);
             host = std::make_unique<Host>(path, dflash, gru::taps / 3, gru::vocab);
-        } else {
-            legacy = std::make_unique<LegacyGru>(path);
+            return;
         }
+#endif
+        legacy = std::make_unique<LegacyGru>(path);
     }
 };
 
+#ifndef __HIPCC__
 struct SpecTiming {
     cudaEvent_t events[4]{};
     double draft_ms = 0, verify_ms = 0;
@@ -10786,8 +10813,8 @@ struct SpecTiming {
 #endif
 
 struct NanoRunner {
-#ifndef __HIPCC__
     std::unique_ptr<EagleDraft> eagle;
+#ifndef __HIPCC__
     std::unique_ptr<SpecTiming> spec_timing;
 #endif
     ModelConfig cfg;
@@ -13393,10 +13420,8 @@ struct NanoRunner {
         if (save_snaps) {
             auto &sn = gdp_snaps.at(l);
             sm = sn.mem->p; sh = sn.hist->p; ssm = sn.stride_mem; ssh = sn.stride_hist;
-#ifndef __HIPCC__
             // Row zero holds the separately consumed DFlash anchor.
             if (eagle && eagle->verifying_block) { sm += ssm; sh += ssh; }
-#endif
         }
         bool cuda_prepared_gdp = false;
 #ifndef __HIPCC__
@@ -15827,7 +15852,6 @@ struct NanoRunner {
 #endif
     }
 
-#ifndef __HIPCC__
     // Same post-layer HC readout as dump_draft_captures. Prefill only
     // needs its final row. Verification retains every possible rollback row.
     void forward_eagle(unsigned T, const unsigned *base, bool verify) {
@@ -15844,21 +15868,21 @@ struct NanoRunner {
 
     // DFlash was trained on taps[t] and token[t] predicting t+1..t+4.
     // Consume pending once and keep its target ID and rollback row before
-    // running the host block. GRU instead uses taps[t-1] and both tokens.
+    // running the block. GRU instead uses taps[t-1] and both tokens.
     void dflash_anchor() {
         auto body = [&]() {
-            gpu::check(cudaMemcpyAsync(pf.d_tok_ids->p, d_token_id.p, sizeof(unsigned),
-                                       cudaMemcpyDeviceToDevice, stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(pf.d_tok_ids->p, d_token_id.p, sizeof(unsigned),
+                                       STRIX_GN_API(MemcpyDeviceToDevice), stream));
             mtp_inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.p, d_mtp_pos[5].p, 1U);
             forward_eagle(1, d_mtp_pos[5].p, true);
             // GDP only snapshots non-final rows. The single anchor is final
             // here but is the rollback point for a rejected first proposal.
             for (const auto& [l, st] : gdp_state) {
                 const auto& sn = gdp_snaps.at(l);
-                gpu::check(cudaMemcpyAsync(sn.mem->p, st->memory.p, st->memory.n * sizeof(float),
-                                           cudaMemcpyDeviceToDevice, stream));
-                gpu::check(cudaMemcpyAsync(sn.hist->p, st->history.p, st->history.n * sizeof(float),
-                                           cudaMemcpyDeviceToDevice, stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(sn.mem->p, st->memory.p, st->memory.n * sizeof(float),
+                                           STRIX_GN_API(MemcpyDeviceToDevice), stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(sn.hist->p, st->history.p, st->history.n * sizeof(float),
+                                           STRIX_GN_API(MemcpyDeviceToDevice), stream));
             }
             argmax_single_device(x_buf.p, d_batch_best_id.p);
         };
@@ -15866,6 +15890,7 @@ struct NanoRunner {
         else body();
     }
 
+#ifndef __HIPCC__
     void reset_capture_state() {
         // Single-slot forward reads these caches and GDP memory/history only.
         // All clears precede position zero on the same stream.
@@ -16440,42 +16465,43 @@ struct NanoRunner {
     void mtp_round_body(unsigned K, bool h_first) {
         const auto *emb_p = reinterpret_cast<const std::uint16_t *>(store.req("token_embd.weight").dev->p);
         const float *prev_h_ptr = mtp_prev_h.p;
-#ifndef __HIPCC__
+#ifdef __HIPCC__
+        if (eagle && eagle->block) {
+            eagle->device_block->propose(eagle->rows.p, d_token_id.p, d_draft_ids.p, stream);
+#else
         // Host proposals are uploaded before graph capture/replay.
         if (eagle && eagle->host) {
             if (spec_timing) spec_timing->mark(1, stream);
+#endif
             if (eagle->block) {
-                gpu::check(cudaMemcpyAsync(pf.d_tok_ids->p, d_draft_ids.p, K * sizeof(unsigned),
-                                           cudaMemcpyDeviceToDevice, stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(pf.d_tok_ids->p, d_draft_ids.p, K * sizeof(unsigned),
+                                           STRIX_GN_API(MemcpyDeviceToDevice), stream));
                 mtp_inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.p, d_mtp_pos[5].p, 2U);
                 eagle->verifying_block = true;
                 forward_batch_device(K, d_mtp_pos[5].p, true);
                 eagle->verifying_block = false;
                 argmax_batch_device(pf.h_all->p, K);
+#ifndef __HIPCC__
                 if (spec_timing) spec_timing->mark(2, stream);
+#endif
             } else {
                 verify_draft(K);
             }
             return;
         }
+#ifndef __HIPCC__
         if (spec_timing) spec_timing->mark(0, stream);
+#endif
         if (eagle && eagle->factorized) {
             auto& draft = *eagle->factorized;
             FactorizedGru::Kernel::draft(draft.weights, draft.state.p, eagle->seed.p, eagle->d_prev_token.p,
                                          reinterpret_cast<const int*>(d_token_id.p),
                                          reinterpret_cast<int*>(d_draft_ids.p), K, stream);
         } else if (eagle) {
-            gru::fuse_3taps(eagle->legacy->weights, eagle->legacy->workspace.p, eagle->seed.p, stream);
-            // Advance from hidden[t] with token[t] before drafting from the pending token.
-            gru::gru_step(eagle->legacy->weights, eagle->legacy->workspace.p, eagle->d_prev_token.p, stream);
-            const int *input = reinterpret_cast<const int *>(d_token_id.p);
-            for (unsigned k = 0; k < K; ++k) {
-                auto *output = reinterpret_cast<int *>(d_draft_ids.p + k);
-                gru::draft_step(eagle->legacy->weights, eagle->legacy->workspace.p, input, output, stream);
-                input = output;
-            }
+            gru::draft_round(eagle->legacy->weights, eagle->legacy->workspace.p, eagle->seed.p,
+                             eagle->d_prev_token.p, reinterpret_cast<const int*>(d_token_id.p),
+                             reinterpret_cast<int*>(d_draft_ids.p), K, stream);
         } else
-#endif
         for (unsigned k = 0; k < K; ++k) {
             const unsigned *tok_ptr = (k == 0) ? d_token_id.p : (d_draft_ids.p + (k - 1));
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
@@ -16574,10 +16600,8 @@ struct NanoRunner {
         mtp_build_verify_ids_kernel<<<1, K + 1, 0, stream>>>(d_token_id.p, d_draft_ids.p, pf.d_tok_ids->p, K);
         mtp_inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.p, d_mtp_pos[5].p, 1U);
         prof_dec_mark(&dec_prof.draft_other_ms);
-#ifndef __HIPCC__
         if (eagle) forward_eagle(K + 1, d_mtp_pos[5].p, true);
         else
-#endif
             forward_batch_device(K + 1, d_mtp_pos[5].p, true);
         argmax_batch_device(pf.h_all->p, K + 1);
 #ifndef __HIPCC__
@@ -17427,12 +17451,12 @@ inline int run_main(int argc, char **argv) {
                       << "  --distinct-prompts         Populate each concurrent slot with a distinct prompt (and print expert stats)\n"
                       << "  --prefill-chunk <N>        Prefill chunk size (default: HIP 4096 (2048 if <5 GiB free), HIP EP2 2048, CUDA 8192 (2048 if <12 GiB free); auto capped at --ctx; 1=ref)\n"
                       << "  --mtp <path>               MTP BF16 GGUF (blk.40.* only)\n"
-#ifndef __HIPCC__
-                      << "  --eagle3-draft <bin>       CUDA C=1 GRU V1 (+ .json) or V2 FP16/MXFP4\n"
+                      << "  --eagle3-draft <bin>       C=1 GRU V1 (+ .json) or V2 FP16/MXFP4\n"
                       << "  --eagle3-k <1..4>          EAGLE-3 draft length (default 1)\n"
+#ifndef __HIPCC__
                       << "  --spec-timing              CUDA C=1 draft and verify event timings\n"
 #endif
-                      << "  --dflash-draft <path>      CUDA C=1 DFlash K4 FP16/MXFP4\n"
+                      << "  --dflash-draft <path>      C=1 DFlash K4 FP16/MXFP4\n"
                       << "  --dflash-k <1..4>          DFlash prefix length (default 4)\n"
                       << "  --vision <mmproj.gguf>     Pixtral vision tower GGUF (BF16/F32)\n"
                       << "  --rot-lut-dir <dir>        Resident rot-lut275 MoE expert directory (moe-XX.rotlut)\n"
@@ -17480,8 +17504,8 @@ inline int run_main(int argc, char **argv) {
     if (eagle_k && !use_external) throw std::invalid_argument("--eagle3-k requires --eagle3-draft");
     if (use_external || spec_timing) {
 #ifdef __HIPCC__
-        throw std::invalid_argument("External drafts and --spec-timing require CUDA");
-#else
+        if (spec_timing) throw std::invalid_argument("--spec-timing requires CUDA");
+#endif
         if (serve_stdin || concurrency != 1 || distinct_prompts || !capture_dir.empty() || !capture_manifest.empty())
             throw std::invalid_argument("External drafts and --spec-timing require single-request CLI decode");
         if (use_external) {
@@ -17490,7 +17514,6 @@ inline int run_main(int argc, char **argv) {
             no_mtp = true;
             mtp_draft = use_dflash ? (dflash_k ? dflash_k : 4U) : (eagle_k ? eagle_k : 1U);
         }
-#endif
     }
 
     if (!use_external && (no_mtp || (mtp_draft_set && !mtp_draft))) {
@@ -18120,14 +18143,20 @@ inline int run_main(int argc, char **argv) {
         runner.iu4_sums = std::make_unique<gpu::Buffer<double>>(set.cfg.hidden / 64U);
         runner.iu4_mask = std::make_unique<gpu::Buffer<unsigned>>(size_t(set.cfg.vocab) + 2U);
     }
-#ifndef __HIPCC__
     if (use_external) {
         if (set.cfg.n_layers != 40 || set.cfg.hidden != 3072 || set.cfg.vocab != gru::vocab)
             throw std::invalid_argument("External drafting requires Nano 40x3072");
+#ifdef __HIPCC__
+        if (eff_ep_world != 1 || !is_gfx1151_wave32())
+            throw std::invalid_argument("External HIP drafts require single-device gfx1151 wave32");
+#endif
         runner.eagle = std::make_unique<EagleDraft>(use_dflash ? dflash_path : eagle_path, use_dflash);
+#ifndef __HIPCC__
         if (runner.eagle->host)
             std::cout << "Host draft, CUDA target verification (draft timing includes transfers)\n";
+#endif
     }
+#ifndef __HIPCC__
     // The symmetric sweep also passes --spec-timing to its target-only baseline.
     if (spec_timing && (use_external || use_mtp)) {
         runner.spec_timing = std::make_unique<SpecTiming>();
@@ -18598,10 +18627,8 @@ inline int run_main(int argc, char **argv) {
         const double chunk_t0 = profile_prefill ? std::chrono::duration<double>(Clock::now() - p0).count() : 0.0;
         runner.override_active = !runner.embed_overrides.empty();
         runner.active_override_pos0 = pos;
-#ifndef __HIPCC__
         if (use_external && !use_dflash && off + t == prompt.size()) runner.forward_eagle(t, runner.d_pos.p, false);
         else
-#endif
             runner.forward_batch_device(t, runner.d_pos.p, false);
         runner.override_active = false;
         if (profile_prefill) {
@@ -18952,11 +18979,9 @@ inline int run_main(int argc, char **argv) {
         runner.ensure_gdp_snaps(mtp_draft + 1);
         unsigned h_draft[5]{}, h_target[6]{};
         strix::spec::Eagle3VerifyState overlay(generated.size(), max_tokens, set.cfg.eos_id);
-#ifndef __HIPCC__
         if (use_external && !use_dflash)
-            gpu::check(cudaMemcpyAsync(runner.eagle->d_prev_token.p, &prompt.back(), sizeof(unsigned),
-                                       cudaMemcpyHostToDevice, runner.stream));
-#endif
+            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.eagle->d_prev_token.p, &prompt.back(), sizeof(unsigned),
+                                       STRIX_GN_API(MemcpyHostToDevice), runner.stream));
         strix::spec::AdaptiveMtpConfig ap_cfg;
         ap_cfg.max_k = mtp_draft;
         strix::spec::AdaptiveMtpPlanner mtp_planner(ap_cfg);
@@ -18993,7 +19018,13 @@ inline int run_main(int argc, char **argv) {
                                                  STRIX_GN_API(MemcpyHostToDevice), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos_m1, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-#ifndef __HIPCC__
+#ifdef __HIPCC__
+            if (use_dflash) {
+                runner.dflash_anchor();
+                gpu::check(hipMemcpyAsync(h_target, runner.d_batch_best_id.p, sizeof(unsigned),
+                                          hipMemcpyDeviceToHost, runner.stream));
+            }
+#else
             if (use_external && runner.eagle->host) {
                 auto& draft = *runner.eagle;
                 unsigned previous{};
@@ -19089,7 +19120,6 @@ inline int run_main(int argc, char **argv) {
                 last_progress_gen = generated.size();
             }
             if (accepted < K) runner.restore_gdp_snap(accepted);
-#ifndef __HIPCC__
             if (use_dflash) {
                 pos += accepted + 1;
                 continue;
@@ -19097,15 +19127,14 @@ inline int run_main(int argc, char **argv) {
             if (use_external) {
                 // Row zero consumed the pending token. The next forward
                 // overwrites rejected KV starting at the new position.
-                gpu::check(cudaMemcpyAsync(runner.eagle->seed.p, runner.eagle->rows.p + accepted * gru::taps,
-                                           gru::taps * sizeof(float), cudaMemcpyDeviceToDevice, runner.stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.eagle->seed.p, runner.eagle->rows.p + accepted * gru::taps,
+                                           gru::taps * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
                 const unsigned *consumed = accepted == 0 ? runner.d_token_id.p : runner.d_draft_ids.p + (accepted - 1);
-                gpu::check(cudaMemcpyAsync(runner.eagle->d_prev_token.p, consumed, sizeof(unsigned),
-                                           cudaMemcpyDeviceToDevice, runner.stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.eagle->d_prev_token.p, consumed, sizeof(unsigned),
+                                           STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
                 pos += accepted + 1;
                 continue;
             }
-#endif
             const float *hv_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.mtp_prev_h.p, hv_src + size_t(accepted) * set.cfg.hidden,
                                                  set.cfg.hidden * sizeof(float),
