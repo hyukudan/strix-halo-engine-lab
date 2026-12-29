@@ -2402,7 +2402,10 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 (!hybrid_head || m.segment_graphs) && ::strix::serve::capture_eligible({
                 .profiling = m.options.layer_timing, .tracing = static_cast<bool>(tr), .layer_dump = capture_at >= 0})
                 ? m.head_graphs.programs(key) : nullptr;
-            m.head_graphs.run(programs, 0U, st, enqueue_head);
+            // Keep the after-submit continuation even on the eager plan-building hit.
+            const bool warm_head = programs && !m.trellis_head.empty() && !programs->metadata.warmed;
+            m.head_graphs.run(warm_head ? nullptr : programs, 0U, st, enqueue_head);
+            if (warm_head) programs->metadata.warmed = true;
             if (fuse_hc && post.on) stored_post();
             if (m.options.gather_logits) {  // gate runs: every row's slices exchanged so both ranks hold every logit
                 const auto other = ds41::vocab_slice(c.vocab_size, 2U, 1U - m.options.rank);
@@ -2529,6 +2532,14 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             }
             return recent;
         };
+        const auto report_refusal = [&](std::size_t stage) {
+            const auto& refusal = m.segment_graphs->capture_refusal();
+            if (refusal.count == 1U && !m.segment_refusal_reported) {
+                m.segment_refusal_reported = true;
+                std::fprintf(stderr, "deepseek41 batch graphs: stage %zu declined (%s %s), running eagerly\n",
+                             stage, refusal.cause, refusal.detail.c_str());
+            }
+        };
         if (capture && m.graph_spans) {
             // STRIX_DS41_BATCH_GRAPH_SPANS: every maximal run of at least two device-only steps is one graph (stage = its
             // first step). Their launches read fixed buffers, the weights and the step's device inputs (tokens, positions,
@@ -2612,12 +2623,21 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                                      "such spans run eagerly\n", first);
                     return eager(first, end);
                 }
+                // Trellis plans bind site, buffers and row count. The first real submission
+                // warms every plan in this span outside capture, including grouped o_a.
+                // Keep the entry guard active between warm-up and recording as well.
+                if (m.trellis && !rec.recorded) {
+                    eager(first, end);
+                    rec = Impl::SpanRecord{true, end, entry, host_state()};
+                    return;
+                }
                 bool ran = false;
                 m.segment_graphs->run(programs, first, st, [&] {
                     set_host_state(entry);  // a declined recording runs the span again, eagerly, from the same state
                     ran = true;
                     eager(first, end);
                 });
+                report_refusal(first);
                 if (ran) rec = Impl::SpanRecord{true, end, entry, host_state()};
                 else set_host_state(rec.exit);
             };
@@ -2655,6 +2675,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     q_a8 = false;
                     for (auto j = i; j <= i + 3U; ++j) (void)enqueue_op(j);
                 });
+                report_refusal(stage);
                 i += 3U;
                 continue;
             }
@@ -2666,9 +2687,20 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     steps[last].layer == layer && steps[i + 1].op == Op::shared_expert &&
                     steps[i + 1].layer == layer) {
                     auto* programs = segment_programs(x_a8);
-                    m.segment_graphs->run(programs, static_cast<std::size_t>(layer), st, [&] {
+                    const auto stage = static_cast<std::size_t>(layer);
+                    // Fixed segments bypass run_span. A trellis shared expert can also
+                    // build plans on the overlap stream during this first submission.
+                    auto* candidate = programs;
+                    if (programs && m.trellis) {
+                        auto& warmed = programs->metadata.ffn_warmed;
+                        if (warmed.size() <= stage) warmed.resize(stage + 1U);
+                        if (!warmed[stage]) candidate = nullptr;
+                    }
+                    m.segment_graphs->run(candidate, stage, st, [&] {
                         for (auto j = i; j <= last; ++j) (void)enqueue_op(j);
                     });
+                    if (programs && !candidate) programs->metadata.ffn_warmed[stage] = 1U;
+                    report_refusal(stage);
                     // Replay skips the host assignment in Op::shared_expert.
                     if (m.shared_mode == 1 && !m.shexp_tp) deferred_shared = &steps[i + 1];
                     i = last;
@@ -2700,6 +2732,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             m.native->enqueue_end(st);
         };
         bool launched = false;
+        Impl::PassRecord* warming = nullptr;
         if (whole_graph) {
             auto& layers = m.slots[segment.slot].layers;
             const auto snapshot = [&] {
@@ -2715,16 +2748,17 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             };
             const auto entry = snapshot();
             auto* program = m.warm_pass.programs({R, segment.slot, pass_grid, m.slots[segment.slot].pool_begin, entry, dual_half_sum});
-            if (program) {
+            // Whole-pass capture bypasses the segment and head caches.
+            if (program && (!m.trellis || program->metadata.warmed)) {
                 launched = m.warm_pass.try_launch(*program, 0, st, [&] {
                     pass();
-                    program->metadata = snapshot();
+                    program->metadata.exit = snapshot();
                 }, [&] {
                     // Capture itself never opens a token.
                     m.native->begin_pass();
                     return true;
                 });
-                apply(launched ? program->metadata : entry);
+                apply(launched ? program->metadata.exit : entry);
                 if (!launched) {
                     post = {};
                     pending_sum = {};
@@ -2732,11 +2766,14 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     capture_at = -1;
                     shared_forked = x_a8 = q_a8 = kv_done = routes_ready = false;
                 }
+            } else if (program) {
+                warming = &program->metadata;
             }
         }
         if (!launched) {
             m.native->begin_pass();
             pass();
+            if (warming) warming->warmed = true;
         }
         m.native->retire_pass(R, launched);
         pass_lock.unlock();
