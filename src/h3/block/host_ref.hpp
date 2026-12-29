@@ -3,6 +3,7 @@
 // refiner, final layer and the model-level velocity conversion (audio carry). The device driver uses the same
 // interfaces with its own ops.
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -149,6 +150,22 @@ struct PddContext {
     float shift_video = 12.0F, shift_audio = 3.0F;
     ImageEulerStep* euler = nullptr;
 };
+// Strict improvement keeps the first schedule entry on ties. The terminal
+// sigma participates in the search but has no corresponding fused head.
+inline std::size_t pdd_index(const PddContext* pdd, float sigma, std::uint32_t fused_steps) {
+    if (!pdd || pdd->sample_sigmas.empty()) throw std::runtime_error("final layer: PDD heads need the sampler schedule");
+    const auto& ss = pdd->sample_sigmas;
+    std::size_t i = 0;
+    float best = std::fabs(ss[0] - sigma);
+    for (std::size_t j = 1; j < ss.size(); ++j) {
+        const float d = std::fabs(ss[j] - sigma);
+        if (d < best) { best = d; i = j; }
+    }
+    if (fused_steps && (ss.size() - 1 != fused_steps || i >= fused_steps))
+        throw std::runtime_error("final layer: fused head schedule mismatch");
+    return i;
+}
+
 struct FinalRows {
     std::vector<float> video;  // [n_video][96] fp32
     std::vector<float> audio;  // [n_audio][32] fp32

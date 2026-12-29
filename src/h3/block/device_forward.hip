@@ -694,7 +694,9 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
     // ---- final layer
     const auto tfin = std::chrono::steady_clock::now();
     F32Linear vbank, abank;
-    const bool bank = select_heads(g, p, pdd, vbank, abank);
+    const bool fused = g.pdd_fused && g.pdd_steps > 1;
+    const auto video_row = fused ? pdd_index(pdd, p.sigma_v, g.pdd_steps) * kVideoPatch : 0U;
+    const bool bank = !fused && select_heads(g, p, pdd, vbank, abank);
     if (bank) {
         up_into(I.w_vbw, vbank.w.data(), vbank.w.size() * 4);
         up_into(I.w_vbb, vbank.b.data(), vbank.b.size() * 4);
@@ -707,7 +709,7 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
         d_fada.as<float>(), sv);
     if (turbo && turbo->has_adaln()) launch_add_f32(d_fada.as<float>(), I.w_fdelta.as<float>(), static_cast<std::uint64_t>(nt) * 2U * kHidden, s);
     FinalRows fr;
-    auto head = [&](SegKind kind, std::uint32_t trow, const DevBuf& w, const DevBuf& bb, std::uint32_t nout, std::vector<float>& out) {
+    auto head = [&](SegKind kind, std::uint32_t trow, const DevBuf& w, const DevBuf& bb, std::size_t row, std::uint32_t nout, std::vector<float>& out) {
         const Segment& seg = L.find(kind);
         const std::uint32_t m = seg.stop - seg.start;
         I.w_f.alloc(static_cast<std::size_t>(m) * kHidden * 4U);
@@ -715,7 +717,7 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
         DevBuf &d_f = I.w_f, &d_rows = I.w_rows;
         const float* sh = d_fada.as<float>() + static_cast<std::size_t>(trow) * 2U * kHidden;
         gpu::launch_final_mod(x, seg.start, m, I.final_norm.as<std::uint16_t>(), sh, sh + kHidden, kNormEps, d_f.as<float>(), sv);
-        gpu::launch_linear_f64(d_f.as<float>(), kHidden, m, w.as<float>(), bb.as<float>(), nout, kHidden, d_rows.as<float>(), sv);
+        gpu::launch_linear_f64(d_f.as<float>(), kHidden, m, w.as<float>() + row * kHidden, bb.as<float>() + row, nout, kHidden, d_rows.as<float>(), sv);
         if (euler) {
             const bool last = euler->index == 5;
             hip_check(core::pointwise::elements(euler->rows.size(), block::ImageEuler{
@@ -727,14 +729,14 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
             }
         } else out = download<float>(d_rows.as<void>(), static_cast<std::size_t>(m) * nout, s);
     };
-    head(SegKind::video, p.video_t_row, bank ? I.w_vbw : I.vout_w, bank ? I.w_vbb : I.vout_b, kVideoPatch, fr.video);
+    head(SegKind::video, p.video_t_row, bank ? I.w_vbw : I.vout_w, bank ? I.w_vbb : I.vout_b, video_row, kVideoPatch, fr.video);
     if (euler) {
-        // Preserve the host head-bank lifetime and per-step timing boundary.
+        // Preserve the per-step timing boundary.
         if (!euler->complete) hip_check(hipStreamSynchronize(s), "Euler step");
         I.euler_cursor.commit(*euler);
         return {};
     }
-    if (g.audio_enabled) head(SegKind::audio, p.audio_t_row, bank ? I.w_abw : I.aout_w, bank ? I.w_abb : I.aout_b, kAudioDim, fr.audio);
+    if (g.audio_enabled) head(SegKind::audio, p.audio_t_row, bank ? I.w_abw : I.aout_w, bank ? I.w_abb : I.aout_b, 0, kAudioDim, fr.audio);
     StreamOutputs so;
     const std::vector<float> v = unpatchify_video(fr.video.data(), L.latent_t, L.latent_h, L.latent_w);
     const std::vector<float> a = unpack_audio(fr.audio.data(), L.audio_t);

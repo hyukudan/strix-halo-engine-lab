@@ -20,6 +20,7 @@
 #include <exception>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -41,7 +42,7 @@ struct Args {
     std::uint32_t height = 1024;
     std::uint32_t text_len = 256;
     std::uint32_t seed = 42;
-    std::uint32_t warmup = 1;
+    std::optional<std::uint32_t> warmup;
     bool no_vae = false;
     bool no_png = false;
     bool fast_sparse = false;
@@ -82,7 +83,7 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--save-latent") a.save_latent = val();
         else if (k == "--help") {
             std::cout << "strix-h3-image-cuda --dit DIT.safetensors [--vae VAE.safetensors] "
-                         "[--width W] [--height H] (--te-cache FILE.h3te | --synthetic-benchmark [--text-len L]) [--seed N] [--warmup K] "
+                         "[--width W] [--height H] (--te-cache FILE.h3te | --synthetic-benchmark [--text-len L]) [--seed N] [--warmup K] (step-zero repeats, default generation 0 / synthetic benchmark 1, positive also warms VAE once) "
                          "[--output PNG] [--save-latent PATH] [--no-vae] [--no-png] "
                          "[--fast-sparse [--sparse-tau F] [--sparse-dense-calls N]]\n"
                          "HIP strix-h3-image automatically writes .h3te files when caching is available.\n"
@@ -136,8 +137,10 @@ bool all_finite(const std::vector<float>& x) {
 }  // namespace
 
 int main(int argc, char** argv) try {
+    const auto wall_start = std::chrono::steady_clock::now();
     std::cout << std::unitbuf;
     Args a = parse_args(argc, argv);
+    const auto warmup = b::image_warmup_count(a.synthetic, a.warmup);
     if (a.explicit_length && !a.synthetic)
         throw std::invalid_argument("--text-len is only for --synthetic-benchmark");
     const bool decode = !a.no_vae && !a.vae.empty();
@@ -220,17 +223,21 @@ int main(int argc, char** argv) try {
     in.W = lat_w;
     in.text = refined_text;
 
-    // Optional warmup forward step (compile/cache/clock ramp)
-    if (a.warmup > 0) {
-        for (std::uint32_t w = 0; w < a.warmup; ++w) {
-            in.video_x = narrow(noise);
-            const auto plan = b::ForwardPlan::build(L, cfg.sigmas[0], tags, b::ImageConfig::plan_policy());
-            const b::PddContext pc{cfg.sigmas, cfg.sigmas[0], 1, 1};
-            c::DitTimings tm{};
-            (void)dit.forward_step(L, plan, in, &pc, &tm, sp_opts.enabled ? sp_opts.dense_calls : 0U);
-            std::cout << "{\"stage\":\"warmup\",\"iter\":" << w << ",\"step_ms\":" << tm.step_ms
-                      << ",\"flushed_groups\":" << tm.flushed_groups << "}\n";
-        }
+    auto forward = [&](const b::AvState& x, float sigma, b::ImageEulerStep* euler,
+                       std::uint32_t step_index, c::DitTimings& tm) {
+        if (!euler) in.video_x = narrow(x.video);
+        const auto plan = b::ForwardPlan::build(L, sigma, tags, b::ImageConfig::plan_policy());
+        const b::PddContext pc{cfg.sigmas, sigma, 1, 1, euler};
+        return dit.forward_step(L, plan, in, &pc, &tm, step_index);
+    };
+    for (std::uint32_t w = 0; w < warmup; ++w) {
+        c::DitTimings tm{};
+        b::warmup_image_step(cfg, noise, in, route.device_euler,
+            [&](const b::AvState& x, float sigma, b::ImageEulerStep* euler) {
+                (void)forward(x, sigma, euler, 0U, tm);
+            });
+        std::cout << "{\"stage\":\"warmup\",\"iter\":" << w << ",\"step_ms\":" << tm.step_ms
+                  << ",\"flushed_groups\":" << tm.flushed_groups << "}\n";
     }
 
     // 4. Timed 6-step PDD Euler sampling loop
@@ -239,11 +246,8 @@ int main(int argc, char** argv) try {
     const auto t_sample0 = std::chrono::steady_clock::now();
     const auto result = b::sample_image_steps(cfg, noise, in, route.device_euler,
         [&](const b::AvState& x, float sigma, b::ImageEulerStep* euler) {
-        if (!euler) in.video_x = narrow(x.video);
-        const auto plan = b::ForwardPlan::build(L, sigma, tags, b::ImageConfig::plan_policy());
-        const b::PddContext pc{cfg.sigmas, sigma, 1, 1, euler};
         c::DitTimings tm{};
-        const auto out = dit.forward_step(L, plan, in, &pc, &tm, static_cast<std::uint32_t>(step));
+        const auto out = forward(x, sigma, euler, static_cast<std::uint32_t>(step), tm);
         const auto vel = widen(out.video_neg_v);
         step_times_ms.push_back(tm.step_ms);
         std::cout << "{\"image_step\":" << step << ",\"sigma\":" << sigma
@@ -348,14 +352,14 @@ int main(int argc, char** argv) try {
         };
 
         // Warmup 1 decode
-        if (a.warmup > 0) {
+        if (warmup > 0) {
             (void)decode_batched(result.video, static_cast<int>(a.height), static_cast<int>(a.width));
         }
 
         const auto t_vdec0 = std::chrono::steady_clock::now();
         const auto pixels = decode_batched(result.video, static_cast<int>(a.height), static_cast<int>(a.width));
         const double vae_decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vdec0).count();
-        std::cout << "{\"stage\":\"vae_decode_warm\",\"ms\":" << vae_decode_ms
+        std::cout << "{\"stage\":\"vae_decode_" << (warmup ? "warm" : "cold") << "\",\"ms\":" << vae_decode_ms
                   << ",\"pixels_finite\":" << (all_finite(pixels) ? "true" : "false")
                   << ",\"pixels_hash\":" << fnv1a_f32(pixels) << "}\n";
 
@@ -370,7 +374,9 @@ int main(int argc, char** argv) try {
         }
     }
 
-    std::cout << "{\"h3_cuda_complete\":true}\n";
+    const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_start).count();
+    std::cout << "{\"h3_cuda_complete\":true,\"warmup_steps\":" << warmup
+              << (warmup ? ",\"wall_including_warmup_ms\":" : ",\"cold_wall_ms\":") << wall_ms << "}\n";
     return 0;
 } catch (const std::exception& e) {
     std::cerr << "h3-cuda error: " << e.what() << '\n';
