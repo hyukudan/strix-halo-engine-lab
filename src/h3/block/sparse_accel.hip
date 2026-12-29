@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include "h3/block/device_forward.hpp"
+#include "h3/block/block_telemetry.hpp"
 
 #include <stdexcept>
 
@@ -23,7 +24,7 @@ struct SparseOp final : DeviceAttentionOp {
         if (split) sa->run(d_q, d_k, d_vt, vt_pitch, rows, keys, d_out, static_cast<hipStream_t>(stream), dense.bound_counter(stream));
         else dense.run(d_q, d_k, d_vt, vt_pitch, rows, keys, split, d_out, stream);
     }
-    // LUT errors have a separate end_forward check. Score violations from either path accumulate here.
+    const unsigned* bound_source() const override { return dense.bound_source(); }
     std::uint64_t bound_rows(void* stream) override { return dense.bound_rows(stream); }
     void reset_bound_rows(void* stream) override { dense.reset_bound_rows(stream); }
 };
@@ -47,7 +48,12 @@ SparseAccel::~SparseAccel() = default;
 void SparseAccel::begin_run() { impl_->sa.begin_run(); }
 DeviceAttentionOp& SparseAccel::op() { return impl_->op; }
 void SparseAccel::begin_forward(std::uint32_t prefix_rows) { impl_->sa.begin_forward(prefix_rows); }
-void SparseAccel::end_forward(void* stream, bool reused) { impl_->sa.end_forward(static_cast<hipStream_t>(stream), reused); }
+void SparseAccel::queue_reports(detail::BlockTelemetry& record, void* stream) {
+    impl_->sa.queue_reports(record.reports, kNumBlocks, &record.errors, static_cast<hipStream_t>(stream));
+}
+void SparseAccel::finish_reports(const detail::BlockTelemetry& record, bool reused) {
+    impl_->sa.finish_reports(record.reports, record.errors, reused);
+}
 SparseAccel::Info SparseAccel::info() const {
     const sp::SparseTelemetry& t = impl_->sa.telemetry();
     Info i;

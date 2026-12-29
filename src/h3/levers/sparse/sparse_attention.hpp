@@ -66,26 +66,34 @@ public:
         tele_.layer_density.clear();
         pending_.clear();
     }
+    void queue_reports(LutReport* dst, std::size_t capacity, unsigned* errors, hipStream_t s) {
+        if (pending_.size() > capacity) throw std::length_error("h3 sparse: report capacity");
+        for (std::size_t i = 0; i < pending_.size(); i += kPage) {
+            const auto bytes = std::min(kPage, pending_.size() - i) * sizeof(LutReport);
+            dev::check(hipMemcpyAsync(dst + i, reports_[i / kPage].as<void>(), bytes, hipMemcpyDeviceToHost, s), "reports");
+        }
+        dev::check(hipMemcpyAsync(errors, lut_errors_.as<void>(), sizeof(*errors), hipMemcpyDeviceToHost, s), "copy");
+    }
+    void finish_reports(const LutReport* reports, unsigned errors, bool reused) {
+        state_.end_forward(reused, !pending_.empty(), [&] { validate_reports(reports, errors); });
+    }
+    // Standalone callers have no block-stack record.
     void end_forward(hipStream_t s, bool reused = false) {
-        state_.end_forward(reused, !pending_.empty(), [&] { validate_reports(s); });
+        state_.end_forward(reused, !pending_.empty(), [&] {
+            host_.resize(pending_.size());
+            unsigned errors = 0;
+            queue_reports(host_.data(), host_.size(), &errors, s);
+            dev::check(hipStreamSynchronize(s), "sync");
+            validate_reports(host_.data(), errors);
+        });
     }
     std::uint32_t model_call() const { return state_.model_call(); }
 
 private:
-    void validate_reports(hipStream_t s) {
-        // Each report pair is written by the scan(s). Copy the pages
-        // once per forward alongside the existing LUT violation check.
-        host_.resize(pending_.size());
-        for (std::size_t i = 0; i < pending_.size(); i += kPage) {
-            const auto bytes = std::min(kPage, pending_.size() - i) * sizeof(LutReport);
-            dev::check(hipMemcpyAsync(host_.data() + i, reports_[i / kPage].as<void>(), bytes, hipMemcpyDeviceToHost, s), "reports");
-        }
-        unsigned errs = 0;
-        dev::check(hipMemcpyAsync(&errs, lut_errors_.as<void>(), sizeof(errs), hipMemcpyDeviceToHost, s), "copy");
-        dev::check(hipStreamSynchronize(s), "sync");
-        if (errs) throw std::runtime_error("h3 sparse: " + std::to_string(errs) + " LUT contract violations");
+    void validate_reports(const LutReport* reports, unsigned errors) {
+        check_lut_errors(errors);
         for (std::size_t i = 0; i < pending_.size(); ++i) {
-            const auto& r = host_[i];
+            const auto& r = reports[i];
             const double density = static_cast<double>(r.entries) / pending_[i].slots;
             ++tele_.sparse_calls;
             tele_.density_sum += density;

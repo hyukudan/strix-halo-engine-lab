@@ -6,6 +6,8 @@
 
 #include "h3/block/device_forward.hpp"
 #include "h3/block/accel_run.hpp"
+#include "h3/block/block_telemetry.hpp"
+#include <new>
 
 #include <algorithm>
 #include <chrono>
@@ -282,6 +284,7 @@ void GemmDeviceLinear::run(std::uint32_t block, LinearKind kind, const std::uint
     }
 }
 std::uint64_t GemmDeviceLinear::flush_count(void* stream) { return impl_->ws.flush_count(static_cast<hipStream_t>(stream)); }
+const unsigned* GemmDeviceLinear::flush_source() const { return impl_->ws.flush(); }
 void GemmDeviceLinear::reset_flush_count(void* stream) { impl_->ws.reset_flush_count(static_cast<hipStream_t>(stream)); }
 std::uint64_t GemmDeviceLinear::resident_bytes() const { return impl_->bytes; }
 
@@ -335,6 +338,7 @@ std::uint64_t FlashDeviceAttention::bound_rows(void* stream) {
     hip_check(hipStreamSynchronize(static_cast<hipStream_t>(stream)), "sync");
     return v;
 }
+const unsigned* FlashDeviceAttention::bound_source() const { return impl_->counter.as<unsigned>(); }
 void FlashDeviceAttention::reset_bound_rows(void* stream) {
     if (impl_->counter.as<void>())
         hip_check(hipMemsetAsync(impl_->counter.as<void>(), 0, 16, static_cast<hipStream_t>(stream)), "bound_rows");
@@ -355,6 +359,10 @@ struct DeviceForward::Impl {
     DevBuf w_x, w_h, w_o, w_qkv, w_q, w_k, w_vt, w_ao, w_sw, w_f1, w_ada, w_mod[6], w_vrows, w_arows, w_vdst, w_adst, w_temb, w_mrow;
     DevBuf w_fada, w_f, w_rows, w_vbw, w_vbb, w_abw, w_abb;  // hoisted final-layer & PDD bank buffers (no per-step hipMalloc/hipFree)
     std::uint64_t vt_bytes_zeroed = 0;
+    struct FreePinned {
+        void operator()(detail::BlockTelemetry* ptr) const { static_cast<void>(hipHostFree(ptr)); }
+    };
+    std::unique_ptr<detail::BlockTelemetry, FreePinned> telemetry;
     DevBuf w_nmax;  // [blocks][112] per-head max ||q||^2 / ||k||^2 (float bits), the attention contract check
     // rope table per layout (positions are fixed for a sampling run)
     std::vector<double> rope_pos;
@@ -366,6 +374,9 @@ struct DeviceForward::Impl {
     std::unique_ptr<fbcv::FirstBlockCacheDevice> fbc;  // bound to `stream` (the only stream of this driver)
     DevBuf w_adelta, w_fdelta;
     explicit Impl(const GlobalWeights& gw) : g(gw) {
+        void* storage = nullptr;
+        hip_check(hipHostMalloc(&storage, sizeof(detail::BlockTelemetry), hipHostMallocDefault), "block telemetry");
+        telemetry.reset(::new (storage) detail::BlockTelemetry{});
         hip_check(hipStreamCreate(&stream), "stream");
         final_norm = upload(g.final_norm, stream);
         final_ada_w = upload(g.final_adaln.w, stream);
@@ -660,34 +671,21 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
             hip_check(hipStreamSynchronize(s), "sync");
         }
     }
-    detail::finish_accel_forward(sparse, I.acc.fbc ? I.fbc.get() : nullptr, fbc_action, x, S, s);
-    const std::uint64_t fl = lin.flush_count(sv);
-    if (taps) taps->flushed_groups = fl;
-    if (fl && I.strict_flush) throw std::runtime_error("device forward: " + std::to_string(fl) + " flushed rotation groups");
-    {
-        const std::vector<float> nm = download<float>(I.w_nmax.as<float>(), static_cast<std::size_t>(nblk) * 2U * kHeads, s);
-        double worst = 0.0;
-        std::uint32_t wb = 0;
-        for (std::uint32_t i = 0; i < nblk; ++i)
-            for (std::uint32_t hd = 0; hd < kHeads; ++hd) {
-                const double v = attn_score_from_sumsq(nm[(static_cast<std::size_t>(i) * 2U) * kHeads + hd],
-                    nm[(static_cast<std::size_t>(i) * 2U + 1U) * kHeads + hd]);
-                if (!(v <= worst)) {
-                    worst = v;
-                    wb = i;
-                }
-            }
-        if (taps) {
-            taps->attn_score_max = worst;
-            taps->attn_score_block = wb;
-        }
-        if (!(worst <= I.attn_score_limit))
-            throw std::runtime_error("device forward: attention input contract violated in block " + std::to_string(wb) +
-                                     ": max||q|| max||k|| log2(e)/sqrt(128) = " + std::to_string(worst) + " > limit " + std::to_string(I.attn_score_limit));
-        const std::uint64_t br = datt.bound_rows(sv);
-        if (taps) taps->attn_bound_rows = br;
-        if (br != 0) throw std::runtime_error("device forward: attention bound_rows telemetry " + std::to_string(br) + " (must be 0)");
-    }
+    const auto* flush = lin.flush_source();
+    const auto* bound = datt.bound_source();
+    auto& record = *I.telemetry;
+    detail::finish_accel_forward([&](bool reused) {
+        detail::collect_telemetry(record, nblk, flush, I.w_nmax.as<float>(), bound,
+            [&](void* dst, const void* src, std::size_t bytes) {
+                hip_check(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToHost, s), "block telemetry");
+            },
+            [&](auto& r) { if (sparse) sparse->queue_reports(r, sv); },
+            [&] { hip_check(hipStreamSynchronize(s), "block telemetry"); },
+            [&](const auto& r) { if (sparse) sparse->finish_reports(r, reused); });
+        // Reference ops can supply host counters wider than the device words.
+        detail::validate_telemetry(record, nblk, flush ? record.flushed : lin.flush_count(sv),
+            bound ? record.bound : datt.bound_rows(sv), I.strict_flush, I.attn_score_limit, taps);
+    }, I.acc.fbc ? I.fbc.get() : nullptr, fbc_action, x, S, s);
     if (nblk < nall) return {};
     // ---- final layer
     const auto tfin = std::chrono::steady_clock::now();

@@ -5,12 +5,12 @@
 namespace strix::h3::block::detail {
 
 // Even a reuse decision depends on block 0. Reject a bad LUT before publishing a new anchor.
-template<class Sparse, class Cache, class Stream>
-void finish_accel_forward(Sparse* sparse, Cache* cache, levers::fbc::Action action,
+template<class Validate, class Cache, class Stream>
+void finish_accel_forward(Validate validate, Cache* cache, levers::fbc::Action action,
                           const std::uint16_t* x, std::uint32_t rows, Stream stream) {
     using levers::fbc::Action;
     try {
-        if (sparse) sparse->end_forward(stream, action == Action::kReuse);
+        validate(action == Action::kReuse);
         if (cache && action == Action::kFullCommit) cache->commit(x, rows, stream);
     } catch (...) {
         if (cache) cache->reset();

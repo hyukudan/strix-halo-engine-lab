@@ -20,13 +20,9 @@
 #include <vector>
 
 #include "h3/levers/sparse/router_ref.hpp"
+#include "h3/levers/sparse/lut_report.hpp"
 
 namespace strix::h3::levers::sparse {
-
-struct LutReport {
-    std::uint32_t entries, dense_tiles;
-    unsigned long long union_sum, parts_sum;
-};
 
 namespace dev {
 // kc (bf16) or qbar (fp32) of tiles j0 .. j0 + gridDim.x - 1. One work-group per tile covering all 56 x 128 elements
