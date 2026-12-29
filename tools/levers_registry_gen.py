@@ -279,6 +279,7 @@ SITE_TIERS = {
     # Single-ioctl SGU_IOC_STEP batching and 1D ring collective routing: bit-exact transport scheduling.
     "STRIX_DIST_GPU_BATCH_STEP": "exact",
     "STRIX_DIST_COLLECTIVE_TOPOLOGY": "exact",
+    "STRIX_NANO_B17_FULLHIT16": "exact",
     "STRIX_NANO_B17_WAVE32": "exact",
     # CUDA screened head stage PDL and single-group streaming weight loads: bit-exact schedule/cache-policy flags.
     "STRIX_CUDA_SCREENED_HEAD_PDL": "exact",

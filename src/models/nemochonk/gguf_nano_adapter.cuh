@@ -14942,7 +14942,16 @@ struct NanoRunner {
                         float *slots_p = pf.moe_slots->p + size_t(off) * cfg.top_k * cfg.latent;
                         // Select the mask producer and all consumers together, before chunking.
                         const bool narrow = T <= 8U && total_slots <= 128U;
-                        if (narrow) {
+                        // Both projections are multiples of 64, so every eight-row
+                        // block participates in the full-hit transpose barriers.
+                        static const bool enable_full16 = strix::envcfg::flag("STRIX_NANO_B17_FULLHIT16", false);
+                        const bool full16 = enable_full16 && MW == 4 && T == 16U && tc == 16U &&
+                            cfg.top_k > 0U && cfg.top_k <= 16U &&
+                            up_exps.dtype == GgmlType::MXFP4 && dn_exps.dtype == GgmlType::MXFP4;
+                        if (full16) {
+                            q8::launch_moe_dedup_slots256_q8_1<4, true>(
+                                ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p, stream);
+                        } else if (narrow) {
                             strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
                                 ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
                         } else {
@@ -14962,6 +14971,7 @@ struct NanoRunner {
                         } else {
                             const auto project = narrow
                                 ? q8::launch_moe_b17_up_dedup128_q8_1<16, 8>
+                                : full16 ? q8::launch_moe_b17_up_dedup256_q8_1_nolocal<8, 16, 4, true>
                                 : q8::launch_moe_b17_up_dedup256_q8_1_nolocal<8, q8::decode_tile_tokens<MW>, MW>;
                             project(
                                 up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
@@ -14981,6 +14991,7 @@ struct NanoRunner {
                         } else {
                             const auto project = narrow
                                 ? q8::launch_moe_b17_down_dedup128_q8_1<16, 8>
+                                : full16 ? q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, 16, 4, true>
                                 : q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, q8::decode_tile_tokens<MW>, MW>;
                             project(
                                 dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,

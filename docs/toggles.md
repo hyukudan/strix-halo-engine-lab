@@ -284,6 +284,11 @@ Environment variables whose names contain `TRACE`, `DUMP`, `DEBUG`, `LOG`, `PROB
 
 ## NemoChonk Nano GGUF
 
+`STRIX_NANO_B17_FULLHIT16=1` opts into packed HIP Q8_1 B17 projections for
+16-token decode when an expert occurs exactly once per token. Other experts
+retain the mask path. Default off pending device identity and timing checks.
+Set to `0` and restart to restore the incumbent.
+
 `STRIX_NANO_B17_WAVE32=1` opts into four rows per wave for compact interleaved
 B17 up projections on HIP gfx1151 with latent width 768 and intermediate
 width 4096. Down always uses one row per wave, as does up by default (`0`). This schedule retains the
