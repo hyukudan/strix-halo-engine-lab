@@ -271,6 +271,26 @@ struct HcWrite2Read : HcWriteReadDeferred<N, Fused> {
     }
 };
 
+// Static-mix prefill boundary. Bind a single [N, hidden] row and retain
+// the pending sublayer row until commit. No intervening reader may require
+// materialized streams. Each column has one owner; RMS stays with the caller.
+template <unsigned N, bool Fused = false>
+struct HcDeferredRow {
+    float* streams;
+    std::size_t hidden;
+    const float* mix;
+    const float* write;
+    const float* pending;
+
+    STRIX_HC_HD HcWriteReadDeferred<N, Fused> preview(unsigned i) const {
+        return {streams + i, hidden, {mix, write, pending[i]}};
+    }
+
+    STRIX_HC_HD HcWrite2Read<N, Fused> commit(unsigned i, HcUpdate next) const {
+        return {streams + i, hidden, {mix, write, pending[i]}, next};
+    }
+};
+
 template <unsigned Lanes, unsigned Block, unsigned Blocks>
 struct NormalizedProjection {
     static constexpr unsigned lanes = Lanes, block = Block, blocks = Blocks, columns = Block * Blocks;
