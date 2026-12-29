@@ -117,6 +117,14 @@ StreamSocket::StreamSocket(std::intptr_t fd, std::chrono::milliseconds timeout, 
     peer_ = peer_name(s);
 }
 
+void StreamSocket::shutdown() noexcept {
+#if defined(_WIN32)
+    ::shutdown(static_cast<sock_t>(fd_), SD_BOTH);
+#else
+    ::shutdown(static_cast<sock_t>(fd_), SHUT_RDWR);
+#endif
+}
+
 StreamSocket::~StreamSocket() {
     if (fd_ != -1) close_socket(fd_);
 }
