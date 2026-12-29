@@ -1,6 +1,6 @@
 // MiniMax-H3-Image CUDA sm_120a DiT Forward Engine.
 // Keeps all 50 INT8 ConvRot blocks + refiner + norms + adaLN + persistent workspace in VRAM.
-// Zero per-step cudaMalloc/cudaFree. Fused fc1+SwiGLU epilogue. Fused single-pass Flash Attention.
+// One arena allocation per admitted modulation key. Fused fc1+SwiGLU epilogue. Fused single-pass Flash Attention.
 
 #include "h3_cuda_backend.hpp"
 #include "h3_cuda_common.cuh"
@@ -8,6 +8,7 @@
 #include "h3/block/image_euler.hpp"
 #include "core/pointwise.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/exec/modulation_cache.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -15,7 +16,6 @@
 #include <future>
 #include <iostream>
 #include <stdexcept>
-#include <unordered_map>
 #include <vector>
 
 namespace strix::h3::cuda {
@@ -31,49 +31,6 @@ bool prof_enabled() {
     }();
     return on;
 }
-
-struct AdaCacheKey {
-    std::uint32_t nt = 0;
-    std::uint32_t mrows = 0;
-    std::vector<std::uint32_t> t_bits;
-
-    bool operator==(const AdaCacheKey& o) const noexcept {
-        return nt == o.nt && mrows == o.mrows && t_bits == o.t_bits;
-    }
-};
-
-struct AdaCacheKeyHash {
-    std::size_t operator()(const AdaCacheKey& k) const noexcept {
-        std::uint64_t h = 14695981039346656037ULL;
-        auto mix = [&](const void* p, std::size_t n) {
-            const auto* b = static_cast<const unsigned char*>(p);
-            for (std::size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ULL;
-        };
-        mix(&k.nt, sizeof(k.nt));
-        mix(&k.mrows, sizeof(k.mrows));
-        mix(k.t_bits.data(), k.t_bits.size() * sizeof(std::uint32_t));
-        return static_cast<std::size_t>(h);
-    }
-};
-
-AdaCacheKey make_adaln_key(std::uint32_t nt, std::uint32_t mrows, const std::vector<float>& t_vals) {
-    AdaCacheKey key;
-    key.nt = nt;
-    key.mrows = mrows;
-    key.t_bits.resize(t_vals.size());
-    std::memcpy(key.t_bits.data(), t_vals.data(), t_vals.size() * sizeof(float));
-    return key;
-}
-
-struct BlockModCache {
-    DevBuf mod[6];
-};
-
-struct AdaCacheEntry {
-    std::vector<BlockModCache> blocks;
-    std::uint64_t bytes = 0;
-    bool ready = false;
-};
 
 struct ProfSlot {
     cudaEvent_t a = nullptr;
@@ -183,8 +140,8 @@ struct CudaDitEngine::Impl {
     DevBuf d_rx, d_rh, d_ro, d_rqkv, d_rq, d_rk, d_rao, d_rf1, d_rsw;
 
     // R10: adaLN cache keyed by exact (nt, mrows, t_vals bits)
-    std::unordered_map<AdaCacheKey, AdaCacheEntry, AdaCacheKeyHash> ada_cache;
-    std::uint64_t ada_cache_bytes = 0;
+    strix::exec::ModulationCache<DevBuf, 6, 16> ada_cache;
+
 
     // P0.1: opt-in CUDA event stage profiling (STRIX_H3_CUDA_PROF=1)
     bool prof = false;
@@ -351,7 +308,7 @@ struct CudaDitEngine::Impl {
 CudaDitEngine::CudaDitEngine(const GlobalWeights& g) : impl_(std::make_unique<Impl>(g)) {}
 CudaDitEngine::~CudaDitEngine() = default;
 
-std::uint64_t CudaDitEngine::resident_bytes() const { return impl_->resident + impl_->sparse_ws.bytes + impl_->ada_cache_bytes; }
+std::uint64_t CudaDitEngine::resident_bytes() const { return impl_->resident + impl_->sparse_ws.bytes + impl_->ada_cache.capacity_bytes(); }
 
 void CudaDitEngine::set_sparse_options(const SparseOptions& opts) {
     impl_->sparse_opts = opts;
@@ -363,7 +320,6 @@ void CudaDitEngine::set_sparse_options(const SparseOptions& opts) {
 void CudaDitEngine::load_blocks(BlockSource& source, std::uint32_t max_rows) {
     auto& I = *impl_;
     I.ada_cache.clear();
-    I.ada_cache_bytes = 0;
     const std::uint32_t nblk = source.num_blocks();
     I.blocks.resize(nblk);
 
@@ -572,30 +528,8 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
     auto* o = I.d_o.as<std::uint16_t>();
     auto* mr = I.d_mod_row.as<std::uint32_t>();
 
-    // R10: look up or populate cached adaLN modulation vectors for exact (nt, mrows, t_vals).
-    const AdaCacheKey ada_key = make_adaln_key(nt, mrows, p.t_vals);
-    AdaCacheEntry* ada_entry = nullptr;
-    bool ada_hit = false;
-    {
-        auto it = I.ada_cache.find(ada_key);
-        if (it != I.ada_cache.end() && it->second.blocks.size() == I.blocks.size()) {
-            ada_entry = &it->second;
-            ada_hit = it->second.ready;
-        } else if (I.ada_cache.size() < 16U) {
-            AdaCacheEntry entry;
-            entry.blocks.resize(I.blocks.size());
-            const std::size_t mod_bytes = static_cast<std::size_t>(mrows) * kHidden * 2;
-            for (auto& bm : entry.blocks) {
-                for (int j = 0; j < 6; ++j) {
-                    bm.mod[j].alloc(mod_bytes);
-                    entry.bytes += mod_bytes;
-                }
-            }
-            I.ada_cache_bytes += entry.bytes;
-            auto [ins_it, _] = I.ada_cache.emplace(ada_key, std::move(entry));
-            ada_entry = &ins_it->second;
-        }
-    }
+    auto* ada_entry = I.ada_cache.acquire(nt, p.t_vals, I.blocks.size(), mrows, kHidden);
+    const bool ada_hit = ada_entry && ada_entry->ready;
 
     if (I.prof) {
         I.prof_reset();
@@ -606,7 +540,7 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
     for (std::size_t i = 0; i < I.blocks.size(); ++i) {
         const auto& bd = I.blocks[i];
         if (ada_entry) {
-            for (int j = 0; j < 6; ++j) mod_ptr[j] = ada_entry->blocks[i].mod[j].as<std::uint16_t>();
+            for (std::size_t j = 0; j < 6; ++j) mod_ptr[j] = ada_entry->plane(i, j);
         }
         if (!ada_hit) {
             if (I.prof) {
@@ -794,7 +728,7 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
     if (timings) {
         timings->step_ms = step_ms;
         timings->flushed_groups = fl_vec[0];
-        timings->resident_gb = static_cast<double>(I.resident + I.ada_cache_bytes) / (1024.0 * 1024.0 * 1024.0);
+        timings->resident_gb = static_cast<double>(I.resident + I.ada_cache.capacity_bytes()) / (1024.0 * 1024.0 * 1024.0);
     }
 
     if (euler) {
