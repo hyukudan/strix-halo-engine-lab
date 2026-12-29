@@ -616,6 +616,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_COMPRESS_AHEAD` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_COMPRESS_FAST` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_COMPRESS_RING` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_COPY15` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_DS41_COPY_ROWS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_CUDA_ATTN_FP16_RESIDUAL` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_DS41_CUDA_COMMIT_NEGATIVE_CONTROL` | text | site | unclassified | **UNDOCUMENTED** |

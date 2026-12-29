@@ -31,6 +31,26 @@ struct CohortCopyResult {
     std::optional<std::uint32_t> pending;
 };
 
+[[nodiscard]] inline UncoupledCopyProposal cohort_copy15_propose(
+    UncoupledCopy& copy, std::uint32_t pending, std::size_t room, std::span<const std::uint32_t> stops) {
+    return copy.propose(pending, static_cast<std::uint32_t>(std::min<std::size_t>(room, 15U)), stops);
+}
+
+// Split-phase cohorts already compact misses and verify the whole batch.
+// Mirror only their committed stream (including pending at the tail), so
+// trimmed grants, cancelled windows and rejected suffixes need no undo.
+inline void cohort_copy15_probe(std::shared_ptr<UncoupledCopy>& history,
+                                std::span<const std::uint32_t> stream, std::size_t room,
+                                std::span<const std::uint32_t> stops, std::vector<std::uint32_t>& out) {
+    // A copied context drafter must rebuild its own index before diverging.
+    if (history.use_count() != 1) history = std::make_shared<UncoupledCopy>();
+    const auto committed = stream.first(stream.size() - 1U);
+    history->append(committed.subspan(static_cast<std::size_t>(history->history().tokens())));
+    const auto hit = cohort_copy15_propose(*history, stream.back(), room, stops);
+    history->rollback();
+    out.assign(hit.tokens.begin(), hit.tokens.begin() + hit.count);
+}
+
 // draft fills candidates and count in one compact batch (original slot
 // indices). verify writes one target selection per row. restore(i, k)
 // selects the snapshot after row k (pending is row zero). On callback
@@ -55,7 +75,7 @@ template<class Draft, class Verify, class Restore>
             ++out.next_position;
             const auto room = std::min({15U, slot.context_end - out.next_position, slot.remaining});
             if (!room) continue; // Target alone consumes the last context row.
-            const auto hit = slot.copy.propose(slot.pending, room, slot.stops);
+            const auto hit = cohort_copy15_propose(slot.copy, slot.pending, room, slot.stops);
             out.copied = hit.skip_drafter;
             if (out.copied) {
                 out.proposed = hit.count;
