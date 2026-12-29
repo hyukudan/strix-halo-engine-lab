@@ -2345,6 +2345,7 @@ Removal candidates, not proven dead.
 | `STRIX_QRTX_QSA_SCORE_TREE` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_QRTX_REPLY_CACHE` | text | site | unclassified | `docs/models/qwen3.8/rtx-serve.md` |
 | `STRIX_QRTX_ROUTE_PIPE` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_QRTX_ROUTE_SBGEMM` | flag | off | unclassified | `docs/models/qwen4-35b-a3b.md` |
 | `STRIX_QRTX_ROUTE_SPLIT` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QRTX_ROWS_CP` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QRTX_ROWS_CP_MB` | text | site | unclassified | **UNDOCUMENTED** |

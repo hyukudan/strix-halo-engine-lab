@@ -2033,6 +2033,7 @@
 {"STRIX_QRTX_QSA_SCORE_TREE", "text", "site", "profile", ""},
 {"STRIX_QRTX_REPLY_CACHE", "text", "site", "unclassified", "docs/models/qwen3.8/rtx-serve.md"},
 {"STRIX_QRTX_ROUTE_PIPE", "flag", "on", "unclassified", ""},
+{"STRIX_QRTX_ROUTE_SBGEMM", "flag", "off", "unclassified", "docs/models/qwen4-35b-a3b.md"},
 {"STRIX_QRTX_ROUTE_SPLIT", "flag", "on", "unclassified", ""},
 {"STRIX_QRTX_ROWS_CP", "text", "site", "unclassified", ""},
 {"STRIX_QRTX_ROWS_CP_MB", "text", "site", "unclassified", ""},
