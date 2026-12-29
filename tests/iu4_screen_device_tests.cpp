@@ -27,6 +27,48 @@ ScreenedArgmax compare(const Head& h, std::size_t seed, std::size_t capacity,
 
 int main() {
     Head h(8, 64);
+    namespace dev = iu4_screen::device;
+    require(dev::activation_bound(h.x.data(), false) == 512);
+    require(dev::activation_bound(h.x.data(), true) > 512);
+    h.x[0] = 65504;
+    require(dev::activation_bound(h.x.data(), true) < 0);
+    h.x[0] = 1;
+    require(dev::survives(1, 1));
+    require(dev::survives(std::nextafter(1.f, 0.f), 1));
+    require(!dev::survives(0, 1));
+    unsigned mask[]{2, 0, 1, 0, 1};
+    require(dev::score_row(mask, 0, 2) && !dev::score_row(mask, 1, 2));
+    require(dev::score_row(mask, 1, 1));
+    mask[1] = 1;
+    require(dev::score_row(mask, 1, 2));
+    // Mirror the parallel screen with a winner outside the sample, then
+    // force a tie across the sample boundary and a capacity overflow.
+    Head rows(16, 64);
+    rows.scales[5] = 0x3800;
+    rows.scales[12] = 0x3c00;
+    for (unsigned count : {2U, 3U, 5U}) {
+        if (count >= 3) rows.scales[1] = rows.scales[5] = 0x3c00;
+        if (count == 5) rows.scales[9] = rows.scales[14] = 0x3c00;
+        unsigned flags[18]{};
+        const double magnitude = dev::activation_bound(rows.x.data(), false);
+        float floor = -iu4_screen::infinity;
+        for (unsigned i = 0; i < 8; ++i) floor = std::max(floor, rows.score(i));
+        ArgmaxPick reference, screened;
+        for (unsigned i = 0; i < 16; ++i) {
+            const auto upper = iu4_screen::row_bounds(&magnitude, 1, &rows.scales[i]).upper;
+            flags[i + 2] = dev::survives(upper, floor);
+            flags[0] += flags[i + 2];
+            reference = merge_argmax(reference, {i, rows.score(i), 0});
+        }
+        unsigned evaluated = 0;
+        for (unsigned i = 0; i < 16; ++i) {
+            if (!dev::score_row(flags, i, 4)) continue;
+            screened = merge_argmax(screened, {i, rows.score(i), 0});
+            ++evaluated;
+        }
+        require(evaluated == (count > 4 ? 16U : count));
+        require(reference.token == screened.token && reference.value == screened.value);
+    }
     h.scales[6] = 0x3c00;
     require(compare(h, 6, 1, 1).fallback == ScreenFallback::none);
     h.scales[1] = 0x3c00;

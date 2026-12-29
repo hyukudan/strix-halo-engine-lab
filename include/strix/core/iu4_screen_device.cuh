@@ -10,6 +10,50 @@
 
 namespace strix::core::iu4_screen::device {
 
+// A half2 scorer rounds each activation and performs 16 half FMAs per
+// component. 1.02 exceeds (1 - 2^-11)^-17. Charge a full half normal
+// for each conversion (amplified by 8) and FMA, including possible FTZ.
+// Reject groups without ample headroom for every half partial.
+STRIX_IU4_DEVICE_HD inline double activation_bound(const float* x, bool half2) {
+    const double sum = group_bound(x);
+    if (!half2) return sum;
+    const double padded = (sum + group * 9.0 / 16384.0) * 1.02;
+    return padded <= 32752.0 ? padded : -1.0;
+}
+
+// mask[0] counts survivors, mask[1] requests exhaustive scoring.
+// Keep row indices intact for the incumbent warp and tie reduction.
+STRIX_IU4_DEVICE_HD inline bool score_row(const unsigned* mask, unsigned row, unsigned capacity) {
+    return mask[1] || mask[0] > capacity || mask[2 + row];
+}
+
+STRIX_IU4_DEVICE_HD inline bool survives(float upper, float floor) {
+    return upper >= static_cast<double>(floor) - screen_detail::tie_margin(floor);
+}
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+static __global__ void prepare(const float* x, unsigned groups, bool half2,
+                               double* sums, unsigned* mask) {
+    const unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (!g) mask[0] = mask[1] = 0;
+    if (g < groups) sums[g] = activation_bound(x + g * group, half2);
+}
+
+// The preceding exact sample supplies a lower bound on the maximum.
+// The next launch sees the complete count even during graph replay.
+static __global__ void screen(const double* sums, unsigned groups, const std::uint16_t* scales,
+                              unsigned rows, const float* sample, unsigned* mask) {
+    const unsigned r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const float upper = row_bounds(sums, groups, scales + std::size_t(r) * groups).upper;
+    if (!screen_detail::finite(upper) || !screen_detail::finite(*sample))
+        atomicExch(mask + 1, 1U);
+    const bool keep = survives(upper, *sample);
+    mask[2 + r] = keep;
+    if (keep) atomicAdd(mask, 1U);
+}
+#endif
+
 // C=1 FP32 AR. One caller owns the scan and both scratch planes (K/64
 // doubles and rows intervals). For parallel preparation, group_bound and
 // row_bounds are independently callable per group and per row. No barriers.
