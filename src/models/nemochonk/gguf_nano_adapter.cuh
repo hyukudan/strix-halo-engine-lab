@@ -10734,7 +10734,13 @@ struct SpecTiming {
     double draft_ms = 0, verify_ms = 0;
     ~SpecTiming() { for (auto e : events) if (e) cudaEventDestroy(e); }
     void mark(unsigned i, cudaStream_t stream) {
-        gpu::check(cudaEventRecordWithFlags(events[i], stream, cudaEventRecordExternal));
+        // Only captured marks need an external event node for replay.
+        cudaStreamCaptureStatus status{};
+        gpu::check(cudaStreamIsCapturing(stream, &status));
+        if (status == cudaStreamCaptureStatusActive)
+            gpu::check(cudaEventRecordWithFlags(events[i], stream, cudaEventRecordExternal));
+        else
+            gpu::check(cudaEventRecord(events[i], stream));
     }
     void collect(bool block) {
         float d{}, v{};
@@ -17975,7 +17981,7 @@ inline int run_main(int argc, char **argv) {
     }
 #endif
     const bool use_mtp = (mtp_draft > 0 && runner.mtp_drafter != nullptr);
-    if (concurrency == 1U && !use_mtp && !use_eagle && eff_ep_world == 1U &&
+    if (concurrency == 1U && !use_mtp && !use_external && eff_ep_world == 1U &&
         set.cfg.hidden && set.cfg.hidden % 64U == 0U &&
         runner.store.req("output.weight").dtype == GgmlType::IU4_G64_SOA &&
         strix::envcfg::flag("STRIX_NANO_IU4_HEAD_SCREEN", false)) {
