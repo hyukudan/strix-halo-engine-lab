@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -12,6 +13,7 @@ struct BatchVerifyLane {
     double acceptance_ewma = 0.0;
     double token_value = 1.0;
     bool fresh = false;  // Caller has observations within its freshness window.
+    std::size_t room = std::numeric_limits<std::size_t>::max();
 };
 
 struct BatchVerifyCosts {
@@ -66,7 +68,7 @@ struct BatchVerifyPlanner {
             std::size_t next = count;
             double gain = 0.0;
             for (std::size_t i = 0; i < count; ++i) {
-                if (depths[i] < k_max && gains[i] > gain) {
+                if (depths[i] < k_max && depths[i] < lanes[i].room && gains[i] > gain) {
                     next = i;  // Equal gains favor the lower lane index.
                     gain = gains[i];
                 }

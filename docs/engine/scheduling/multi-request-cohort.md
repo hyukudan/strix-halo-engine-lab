@@ -2,6 +2,13 @@
 
 ## Shared serving decoder
 
+DeepSeek 4.1 can opt into experimental greedy dynamic verification with
+`STRIX_COHORT_RAGGED_VERIFY=1` (default off). At 8 or 16 lanes the planner
+uses lane acceptance history and the current row prices to allocate spare
+rows within each admitted window. Cold lanes retain the existing probing
+policy. Uniform windows, fixed depth and exact schedules keep their usual
+planner. This option has no device qualification yet.
+
 The shared cohort decoder owns admission, round scheduling, per-lane verification and
 token publication for several independent requests. A backend binds prompt completion,
 target forward and state commit hooks. Where the binding supports mixed rounds, prompt

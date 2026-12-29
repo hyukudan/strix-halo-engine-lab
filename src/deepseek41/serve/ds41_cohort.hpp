@@ -744,6 +744,8 @@ inline void bind_ds41_copy15(::strix::serve::CohortConfig& config, std::uint32_t
     config.max_draft = c.max_draft;
     config.sampled_drafts = c.max_draft != 0U && dspark::sampled_enabled();
     config.price_mixed_rows = c.price_mixed_rows;
+    config.ragged_verify = c.draft_ranks != 0U && c.max_draft != 0U &&
+        ::strix::env_flag_default_off("STRIX_COHORT_RAGGED_VERIFY");
     // Let the drafts arm measure an actual depth-one pass. The round selector
     // can then choose plain or lookup-only when DSpark costs more than it saves.
     config.verify_first_device_draft = c.price_mixed_rows;
