@@ -172,9 +172,13 @@ inline unsigned select_cpu(const float *scores, unsigned n, unsigned *ids) {
 #if defined(__HIPCC__)
 // Four waves partition 512 keys. Each wave scores both 16-row fragments
 // against the same decoded key, preserving the original head and dot order.
+// Tell the allocator the actual block size. Budgeting for a larger block
+// can cause spills even though LDS already limits residency.
+inline constexpr unsigned score_threads = 4 * 32;
 template<unsigned H>
-__global__ void score_kernel(const float *q, const float *weights, const std::uint8_t *keys,
-                             const float *scales, float *scores, unsigned base, unsigned rows, unsigned ld) {
+__global__ __attribute__((amdgpu_flat_work_group_size(score_threads, score_threads)))
+void score_kernel(const float *q, const float *weights, const std::uint8_t *keys,
+                  const float *scales, float *scores, unsigned base, unsigned rows, unsigned ld) {
 #if STRIX_HAS_WMMA_F16_W32
     using Half16 = _Float16 __attribute__((ext_vector_type(16)));
     using Float8 = float __attribute__((ext_vector_type(8)));
@@ -270,7 +274,7 @@ inline hipError_t launch(arch::Target target, const float *q, const float *weigh
     for (unsigned offset = skip; offset < rows;) {
         const unsigned batch = score_rows(rows - offset, ld);
         const dim3 grid((base + offset + batch + 511) / 512, (batch + 31) / 32);
-        score_kernel<H><<<grid, 128, 0, stream>>>(q + size_t(offset) * H * dim, weights + size_t(offset) * H,
+        score_kernel<H><<<grid, score_threads, 0, stream>>>(q + size_t(offset) * H * dim, weights + size_t(offset) * H,
             keys, scales, scores, base + offset, batch, ld);
         if (const auto status = hipGetLastError(); status != hipSuccess) return status;
         const unsigned cached = cached_select_rows(base + offset, batch, ld);
