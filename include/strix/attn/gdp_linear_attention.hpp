@@ -1,8 +1,10 @@
 #pragma once
+#include "strix/attn/checked_size.hpp"
 #include <algorithm>
 #include <cmath>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 namespace strix::attn {
 namespace gdp {
@@ -15,32 +17,87 @@ struct Geometry {
     bool separate_reflections = false;
     float qk_eps = 1e-6f;
 };
+enum class StateDtype { fp32, bf16, fp16 };
+struct Capabilities {
+    unsigned heads, key, value, taps, reflections, width_multiple;
+    bool separate_reflections;
+    StateDtype state_dtype;
+    std::size_t workspace_limit;
+};
+struct Plan {
+    std::string_view refusal{};
+    std::size_t channels_per_head{}, recurrent_bytes{}, history_bytes{}, workspace_bytes{};
+    constexpr bool supported() const { return refusal.empty(); }
+};
+
+constexpr bool valid_geometry(Geometry g) {
+    return g.heads && g.key && g.value && g.taps && g.reflections && g.eps > 0 &&
+           g.qk_eps > 0 && g.decay_floor <= 0;
+}
+
+// Per sequence and layer, [head,value,key] memory plus oldest-first
+// channel-major FP32 history. StateDtype applies only to recurrent memory.
+constexpr Plan state_sizes(Geometry g, StateDtype dtype) {
+    if (!valid_geometry(g))
+        return {"invalid GDP geometry"};
+    if (dtype != StateDtype::fp32 && dtype != StateDtype::bf16 && dtype != StateDtype::fp16)
+        return {"unknown recurrent state dtype"};
+    std::size_t width = g.key, memory = g.heads, history = g.heads;
+    if (!detail::add(width, g.value) ||
+        !detail::multiply(width, g.separate_reflections ? g.reflections : 1U) ||
+        !detail::add(width, g.key) || !detail::multiply(memory, g.key) ||
+        !detail::multiply(memory, g.value) ||
+        !detail::multiply(memory, dtype == StateDtype::fp32 ? 4U : 2U) ||
+        !detail::multiply(history, width) || !detail::multiply(history, g.taps) ||
+        !detail::multiply(history, sizeof(float)))
+        return {"GDP state size overflow"};
+    auto total = memory;
+    if (!detail::add(total, history))
+        return {"GDP workspace overflow"};
+    return {{}, width, memory, history, total};
+}
+
+constexpr Plan plan(Geometry g, StateDtype dtype, const Capabilities &cap) {
+    const auto sizes = state_sizes(g, dtype);
+    if (!sizes.supported())
+        return sizes;
+    if (!cap.width_multiple || g.key % cap.width_multiple || g.value % cap.width_multiple)
+        return {"unaligned GDP width"};
+    if (g.heads != cap.heads || g.key != cap.key || g.value != cap.value || g.taps != cap.taps ||
+        g.reflections != cap.reflections || g.separate_reflections != cap.separate_reflections)
+        return {"unsupported GDP dimensions or reflection layout"};
+    if (dtype != cap.state_dtype)
+        return {"unsupported recurrent state dtype"};
+    if (sizes.workspace_bytes > cap.workspace_limit)
+        return {"GDP workspace limit exceeded"};
+    return sizes;
+}
+
 // One state per layer and sequence. Convolution history is channel-major, oldest first.
 class State {
     Geometry g;
     std::vector<float> memory, history;
 
-    std::size_t channels() const {
-        return g.key + (std::size_t(g.key) + g.value) * (g.separate_reflections ? g.reflections : 1U);
-    }
-
   public:
     explicit State(Geometry dims) : g(dims) {
-        if (!g.heads || !g.key || !g.value || !g.taps || !g.reflections || !(g.eps > 0) || !(g.qk_eps > 0) ||
-            !(g.decay_floor <= 0))
-            throw std::invalid_argument("GDP geometry");
-        if (memory.max_size() / g.heads / g.key < g.value ||
-            history.max_size() / g.heads / g.taps < channels())
+        const auto sizes = state_sizes(g, StateDtype::fp32);
+        if (!sizes.supported()) {
+            if (!valid_geometry(g))
+                throw std::invalid_argument("GDP geometry");
             throw std::length_error("GDP state size");
-        memory.resize(std::size_t(g.heads) * g.key * g.value);
-        history.resize(std::size_t(g.heads) * channels() * g.taps);
+        }
+        if (sizes.recurrent_bytes / sizeof(float) > memory.max_size() ||
+            sizes.history_bytes / sizeof(float) > history.max_size())
+            throw std::length_error("GDP state size");
+        memory.resize(sizes.recurrent_bytes / sizeof(float));
+        history.resize(sizes.history_bytes / sizeof(float));
     }
     Row recurrent() const { return memory; }
     // Projected Q,K,V per head, depthwise kernel per channel. Draft convention:
     // per head [Q, K..., V...], optional distinct K/V and per-head norm gains.
     std::vector<float> step(Row qkv, Row kernel, Row beta, Row decay, Row a_log, Row dt_bias, Row gate,
                             Row norm) {
-        const std::size_t k = g.key, v = g.value, h = g.heads, t = g.taps, width = channels();
+        const std::size_t k = g.key, v = g.value, h = g.heads, t = g.taps, width = history.size() / h / t;
         const auto copies = g.separate_reflections ? g.reflections : 1U;
         if (qkv.size() != h * width || kernel.size() != history.size() || beta.size() != h * g.reflections ||
             decay.size() != h || a_log.size() != h || dt_bias.size() != h || gate.size() != h * v ||
