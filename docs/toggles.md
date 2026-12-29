@@ -372,6 +372,12 @@ master switch is on. Masked decode and two-row verification stay serial.
 Wider projections can change arithmetic. Target-only token parity does
 not establish bitwise logit identity.
 
+Set `STRIX_NANO_DENSE_REGW=1` before startup to try register-resident IU4 G64
+SoA weights on the gfx1151 wave32 TURBO dense x16 prefill path. The default
+is `0`. This experiment requires positive multiples of 16 for tokens and
+outputs and a positive multiple of 128 for input width. Other shapes retain
+their existing dispatch. Native identity and performance remain unqualified.
+
 On gfx1151 wave32, `STRIX_NANO_IU4_GDP6_RETILE` and
 `STRIX_NANO_IU4_DENSE_RETILE` default on only for BM=4. Set either to
 `0` to disable that retile or `1` to include BM=1. Existing operand and

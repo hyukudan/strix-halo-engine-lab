@@ -79,6 +79,7 @@
 #include "strix/core/q8_1_reuse_key.hpp"
 #include "moe_core/moe_q8_1.cuh"
 #include "models/nemochonk/flash_w4a16.cuh"
+#include "strix/hip/core/iu4_regw_pf.cuh"
 #include "models/nemochonk/nano_hip_pf.cuh"
 #include "strix/weight/formats/bf16_exponent_band.hpp"
 #ifdef STRIX_NANO_USE_HIPBLAS
@@ -11804,6 +11805,14 @@ struct NanoRunner {
     DownMode shared_down_mode = DownMode::off;
     unsigned masked_decode_bm = 0U;
     bool dense_t16_decode = false;
+    bool dense_regw = false;
+
+    void enqueue_dense_x16(flash_w4a16::RmIu4View v, const _Float16* x, hipStream_t queue, float clamp) {
+        namespace regw = strix::core::f16_dense_tall::iu4a16::regw;
+        if (dense_regw && regw::try_enqueue(v, x, queue, clamp)) return;
+        flash_w4a16::enqueue_rm_iu4_x16(v, x, queue, clamp);
+    }
+
     bool enable_dense_t16_q8 = false;
     bool enable_multi_q8 = false;
     std::unique_ptr<gpu::Buffer<std::int8_t>> dense_t16_q8;
@@ -12766,7 +12775,7 @@ struct NanoRunner {
                     bytes,
                     reinterpret_cast<const std::uint16_t *>(bytes + (size_t(rows) * k) / 2U),
                     nullptr, Y, k, rows, rows, T, rows, 0U, 0U};
-                flash_w4a16::enqueue_rm_iu4_x16(v, pf.hip_x16_tmp->p, stream, clamp);
+                enqueue_dense_x16(v, pf.hip_x16_tmp->p, stream, clamp);
                 return;
             }
 #endif
@@ -14494,7 +14503,7 @@ struct NanoRunner {
             flash_w4a16::RmIu4View v_dn{
                 dn_b, reinterpret_cast<const std::uint16_t *>(dn_b + (size_t(cfg.hidden) * DINTER) / 2U),
                 nullptr, pf.y->p, DINTER, cfg.hidden, cfg.hidden, T, cfg.hidden, 0U, 0U};
-            flash_w4a16::enqueue_rm_iu4_x16(v_dn, pf.hip_x16_act->p, stream, -1.0f);
+            enqueue_dense_x16(v_dn, pf.hip_x16_act->p, stream, -1.0f);
         } else
 #endif
         {
@@ -14932,7 +14941,7 @@ struct NanoRunner {
                 flash_w4a16::RmIu4View v_sd{
                     sd_b, reinterpret_cast<const std::uint16_t *>(sd_b + (size_t(cfg.hidden) * SINTER) / 2U),
                     nullptr, pf.shexp_out->p, SINTER, cfg.hidden, cfg.hidden, T, cfg.hidden, 0U, 0U};
-                flash_w4a16::enqueue_rm_iu4_x16(v_sd, pf.hip_x16_act->p, stream, -1.0f);
+                enqueue_dense_x16(v_sd, pf.hip_x16_act->p, stream, -1.0f);
             } else {
                 launch_matmat(p + "ffn_up_shexp.weight", pf.x->p, pf.shexp_act->p, T, cfg.hidden, SINTER, cfg.expert_clamp);
                 launch_matmat(p + "ffn_down_shexp.weight", pf.shexp_act->p, pf.shexp_out->p, T, SINTER, cfg.hidden);
@@ -15748,7 +15757,7 @@ struct NanoRunner {
             flash_w4a16::RmIu4View v_sd{
                 sd_b, reinterpret_cast<const std::uint16_t *>(sd_b + (size_t(cfg.hidden) * SINTER) / 2U),
                 nullptr, pf.shexp_out->p, SINTER, cfg.hidden, cfg.hidden, T, cfg.hidden, 0U, 0U};
-            flash_w4a16::enqueue_rm_iu4_x16(v_sd, pf.hip_x16_act->p, stream, -1.0f);
+            enqueue_dense_x16(v_sd, pf.hip_x16_act->p, stream, -1.0f);
         } else
 #endif
         {
@@ -18587,6 +18596,9 @@ inline int run_main(int argc, char **argv) {
 #endif
 #ifdef __HIPCC__
     runner.init_q8_fast(profile, dense_fmt, prop);
+    runner.dense_regw = profile == "turbo" && strix::envcfg::flag("STRIX_NANO_DENSE_REGW", false) &&
+                        is_gfx1151_wave32() &&
+                        strix::core::f16_dense_tall::iu4a16::regw::image_available<flash_w4a16::RmIu4View>();
     if (profile == "turbo") {
         // Resolve once before capture. 1 selects the two-wave trial, 8 the wider CTA.
         const int mode = strix::envcfg::choice("STRIX_NANO_SHARED_DOWN_FAST", {"0", "1", "2", "8"}, 0);
