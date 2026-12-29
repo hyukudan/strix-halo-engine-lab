@@ -75,6 +75,45 @@ template <unsigned Tile> bool check(const Buffer &x, const Buffer &taps, const B
     return check_schedule<Tile, false>(x, taps, initial) && check_schedule<Tile, true>(x, taps, initial);
 }
 
+bool projections(unsigned heads) {
+    namespace g1 = strix::hip::core::gdp6;
+    constexpr unsigned count = 33;
+    const unsigned stride = heads * 704;
+    Buffer x(count * stride);
+    for (unsigned i = 0; i < x.size(); ++i)
+        x[i] = float(i);
+    const g1::Projections inputs{x.data(), x.data() + count * heads * 128, x.data() + count * heads * 512};
+    for (unsigned h = 0; h < heads; ++h) {
+        for (unsigned r = 0; r < count; ++r)
+            for (unsigned j = 0; j < 3; ++j)
+                if (g1::beta_source((r * heads + h) * 3 + j, heads) != (r * 3 + j) * heads + h)
+                    return false;
+        for (unsigned i = 0; i < 704; ++i) {
+            const unsigned p = i < 512 ? i / 128 : 4 + (i - 512) / 64;
+            const unsigned d = i < 512 ? i % 128 : i % 64;
+            const auto src = inputs.source(h, p, heads);
+            auto expected = [&](unsigned r) {
+                if (i < 128)
+                    return inputs.q[(r * heads + h) * 128 + i];
+                if (i < 512)
+                    return inputs.k[((r * 3 + (i - 128) / 128) * heads + h) * 128 + d];
+                return inputs.v[((r * 3 + (i - 512) / 64) * heads + h) * 64 + d];
+            };
+            for (unsigned r = 0; r < count; ++r)
+                if (src.data[r * src.pitch + d] != expected(r))
+                    return false;
+            for (unsigned first : {16U, 32U}) {
+                g1::Tile<16> tile{{nullptr, nullptr, nullptr, nullptr, nullptr, stride}, first,
+                                  first == 16 ? 16U : 1U, first == 32};
+                const auto s = tile.packed_history(src, h * 704 + i, d);
+                if (s.y != expected(first - 3) || s.z != expected(first - 2) || s.w != expected(first - 1))
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool admission() {
     namespace g1 = strix::hip::core::gdp6;
     alignas(16) float buffers[6][8]{};
@@ -93,6 +132,10 @@ bool admission() {
 } // namespace
 
 int main() {
+    if (!projections(12) || !projections(24)) {
+        std::fputs("GDP6 projection layout mismatch\n", stderr);
+        return 1;
+    }
     if (!admission()) {
         std::fputs("GDP6 admission mismatch\n", stderr);
         return 1;
