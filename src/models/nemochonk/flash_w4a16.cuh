@@ -1152,7 +1152,7 @@ __global__ __launch_bounds__(32 * Waves) void compact_w2_x16_kernel(
     static_assert(sizeof(f16t::Storage<TC>) + kMaxAliveLds + kMaxW2ScalesLds <= ((TC <= 4U) ? 32768U : 65536U),
                   "compact_w2_x16_kernel LDS budget exceeded");
     __shared__ f16t::Storage<TC> lds;
-    __shared__ alignas(16) std::uint8_t s_alive_grp[kMaxAliveLds];
+    alignas(16) __shared__ std::uint8_t s_alive_grp[kMaxAliveLds];
     __shared__ std::uint8_t s_w2_s[kMaxW2ScalesLds];
 
     const rc::ExpertMeta m = view.meta[expert_id];

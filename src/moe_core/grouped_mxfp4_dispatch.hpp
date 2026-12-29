@@ -670,7 +670,7 @@ __global__ __launch_bounds__(32 * Waves) void compact_w2_grouped_kernel(
     static_assert(sizeof(detail::f16t::Storage<TC>) + kMaxCompactAliveLds + kMaxW2ScalesLds <= 32768U,
                   "compact_w2_grouped_kernel LDS budget exceeded");
     __shared__ detail::f16t::Storage<TC> lds;
-    __shared__ alignas(16) std::uint8_t s_alive_grp[kMaxCompactAliveLds];
+    alignas(16) __shared__ std::uint8_t s_alive_grp[kMaxCompactAliveLds];
     __shared__ std::uint8_t s_w2_s[kMaxW2ScalesLds];
 
     device_plan::run_items(queue, [&](const WorkItem& it, unsigned cblock, unsigned, unsigned) {
