@@ -35,16 +35,17 @@ public:
     }
 
     [[nodiscard]] bool init(Stream main, ShortcutScratch mixer, ShortcutScratch main_x16,
-                            typename Backend::Options options = {}) {
+                            typename Backend::Options options = {},
+                            std::size_t arena_bytes = sizeof(SideArena)) {
         reset();
         probe_ = {};
-        if (!main || !mixer.valid() || !main_x16.valid()) return false;
+        if (arena_bytes < sizeof(SideArena) || !main || !mixer.valid() || !main_x16.valid()) return false;
         q_.main = main;
         q_.mixer = mixer;
-        q_.routed.bytes = sizeof(SideArena);
+        q_.routed.bytes = arena_bytes;
         try {
             if (Backend::create_stream(q_.side, options) && q_.side && q_.side != main &&
-                Backend::allocate(q_.routed.data, sizeof(SideArena)) &&
+                Backend::allocate(q_.routed.data, arena_bytes) &&
                 q_.routed.isolated_from(mixer) && q_.routed.isolated_from(main_x16) &&
                 reinterpret_cast<std::uintptr_t>(q_.routed.data) % alignof(SideArena) == 0 &&
                 Backend::create_event(q_.shortcut_ready) && Backend::create_event(q_.routed_done)) {

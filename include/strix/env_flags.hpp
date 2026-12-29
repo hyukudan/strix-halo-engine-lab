@@ -244,6 +244,15 @@ inline bool flash_shortcut_overlap() {
     return flag("STRIX_FLASH_SHORTCUT_OVERLAP", false, EnvFlagMatch::exact);
 }
 
+inline bool nano_pf_side_overlap() {
+    constexpr auto name = "STRIX_NANO_PF_SIDE_OVERLAP";
+    const char* raw = lookup_unrecorded(name);
+    const bool on = detail::env_flag_matches(raw, "1", EnvFlagMatch::exact);
+    // Avoid allocating a registry entry on the disabled path.
+    if (on) record(name, raw, "1");
+    return on;
+}
+
 inline bool nano_shortcut_overlap() {
     constexpr auto name = "STRIX_NANO_SHORTCUT_OVERLAP";
     const char* raw = lookup_unrecorded(name);
