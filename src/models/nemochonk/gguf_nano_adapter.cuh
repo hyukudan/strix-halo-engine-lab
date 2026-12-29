@@ -16,6 +16,9 @@
 #include "strix/env_flags.hpp"
 #include "strix/moe/mxfp4_soa.hpp"
 #include "core/act_q8_1.cuh"
+#ifndef __HIPCC__
+#include "cuda/core/gdp_prepare.cuh"
+#endif
 #include "core/screened_head.hpp"
 #ifdef __HIPCC__
 #include "strix/core/lm_head_masked_argmax.cuh"
@@ -7256,150 +7259,6 @@ __global__ void pack_gdp_qkv_batch_kernel(const float *__restrict__ q_b, const f
     }
 }
 
-// Fused prefill GDP pack + conv1d+SiLU + Q/K L2 norm + gate precompute (CUDA, !save_snaps, T > 8).
-// Eliminates gdp_qkv intermediate write/read (~35 GB HBM @ PF 8K), gdp_taps copy, and xconv L2-norm round-trip (~27 GB HBM).
-// Zero shared memory, zero __syncthreads(): warps 0..3 own Q,K0..K2 (4 ch/lane), warps 4..6 own V0..V2 (2 ch/lane),
-// warp 7 computes retain/beta for all BT tokens in parallel. Each thread slides a 4-tap window in registers.
-template <int K, int V, int R, int TCONV, int BT = 16>
-__global__ void __launch_bounds__(256)
-gdp_pack_conv_l2_gates_prefill_kernel(
-    const float *__restrict__ q_in, const float *__restrict__ k_in, const float *__restrict__ v_in,
-    const float *__restrict__ tc, const float *__restrict__ beta_rh, float *__restrict__ decay_io,
-    const float *__restrict__ log_a, const float *__restrict__ dt_bias,
-    const float *__restrict__ prev_hist, float *__restrict__ out_hist,
-    float *__restrict__ out_xconv, float *__restrict__ out_beta,
-    unsigned heads, unsigned n_tok, float qk_eps, float floor_val) {
-    constexpr int QW = K, KW = K * R, W = K + (K + V) * R;
-    const unsigned h = blockIdx.x;
-    const unsigned tok0 = blockIdx.y * BT;
-    if (h >= heads || tok0 >= n_tok) return;
-    const unsigned t_end = min(tok0 + unsigned(BT), n_tok);
-    const unsigned wid = threadIdx.x >> 5;
-    const unsigned lane = threadIdx.x & 31U;
-
-    // Warp 7: precompute retain[tok, h] and beta[tok, h, 0..R-1] for the BT tokens in parallel.
-    if (wid == 7U) {
-        const float la_exp = expf(__ldg(log_a + h));
-        const float bias_h = __ldg(dt_bias + h);
-        for (unsigned ti = lane; ti < (t_end - tok0); ti += 32U) {
-            const unsigned tok = tok0 + ti;
-            const float dt = __ldg(decay_io + size_t(tok) * heads + h) + bias_h;
-            decay_io[size_t(tok) * heads + h] =
-                expf(fmaxf(floor_val, -la_exp * (fmaxf(dt, 0.f) + log1pf(expf(-fabsf(dt))))));
-            const float *bin = beta_rh + size_t(tok) * (size_t(R) * heads) + h;
-            float *bout = out_beta + (size_t(tok) * heads + h) * R;
-#pragma unroll
-            for (int r = 0; r < R; ++r)
-                bout[r] = 1.f / (1.f + expf(-__ldg(bin + size_t(r) * heads)));
-        }
-        return;
-    }
-
-    const bool is_qk = (wid <= unsigned(R));
-    const unsigned n_per_lane = is_qk ? (K / 32) : (V / 32);  // 4 for Q/K, 2 for V
-    const unsigned ch_base_in_head = is_qk ? (wid * K) : (QW + KW + (wid - unsigned(R + 1)) * V);
-
-    // Input base pointer and token stride for this warp's segment (Q, K_r, or V_r).
-    const float *in_base;
-    size_t in_tok_stride;
-    unsigned src_base;
-    if (wid == 0U) {
-        in_base = q_in + h * QW;
-        in_tok_stride = size_t(heads) * QW;
-        src_base = h * QW;
-    } else if (is_qk) {
-        const unsigned r = wid - 1U;
-        const unsigned koff = (r * heads + h) * K;
-        in_base = k_in + koff;
-        in_tok_stride = size_t(heads) * KW;
-        src_base = heads * QW + koff;
-    } else {
-        const unsigned r = wid - unsigned(R + 1);
-        const unsigned voff = (r * heads + h) * V;
-        in_base = v_in + voff;
-        in_tok_stride = size_t(heads) * (size_t(R) * V);
-        src_base = heads * (QW + KW) + voff;
-    }
-
-    // Load 4-tap conv weights and seed sliding window [tok0-3 .. tok0-1] once per tile.
-    float w[4][TCONV];
-    float p[4][TCONV - 1];
-    const unsigned hc_base = h * W + ch_base_in_head;
-#pragma unroll
-    for (unsigned j = 0; j < 4U; ++j) {
-        if (j < n_per_lane) {
-            const unsigned d = lane + 32U * j;
-            const unsigned src = src_base + d;
-            const unsigned c = hc_base + d;
-#pragma unroll
-            for (int t = 0; t < TCONV; ++t) w[j][t] = __ldg(tc + size_t(src) * TCONV + t);
-#pragma unroll
-            for (int t = 0; t < TCONV - 1; ++t) {
-                const int st = int(tok0) + t - (TCONV - 1);
-                p[j][t] = (st < 0) ? __ldg(prev_hist + size_t(c) * TCONV + (st + TCONV))
-                                   : __ldg(in_base + size_t(st) * in_tok_stride + d);
-            }
-        }
-    }
-
-    const size_t out_tok_stride = size_t(heads) * W;
-    for (unsigned tok = tok0; tok < t_end; ++tok) {
-        float y[4];
-        float ss = 0.f;
-#pragma unroll
-        for (unsigned j = 0; j < 4U; ++j) {
-            if (j < n_per_lane) {
-                const unsigned d = lane + 32U * j;
-                const float cur = __ldg(in_base + size_t(tok) * in_tok_stride + d);
-                float a = 0.f;
-#pragma unroll
-                for (int t = 0; t < TCONV - 1; ++t) a = fmaf(p[j][t], w[j][t], a);
-                a = fmaf(cur, w[j][TCONV - 1], a);
-                // Shift sliding window in registers.
-#pragma unroll
-                for (int t = 0; t < TCONV - 2; ++t) p[j][t] = p[j][t + 1];
-                p[j][TCONV - 2] = cur;
-                const float v = a / (1.f + __expf(-a));
-                y[j] = v;
-                if (is_qk) ss = fmaf(v, v, ss);
-            }
-        }
-        float *out_ptr = out_xconv + size_t(tok) * out_tok_stride + hc_base;
-        if (is_qk) {
-            ss = warp_bcast32(warp_sum32(ss), 0) + qk_eps;
-            const float inv = rsqrtf(ss);
-#pragma unroll
-            for (unsigned j = 0; j < 4U; ++j) {
-                if (j < n_per_lane) out_ptr[lane + 32U * j] = y[j] * inv;
-            }
-        } else {
-#pragma unroll
-            for (unsigned j = 0; j < 4U; ++j) {
-                if (j < n_per_lane) out_ptr[lane + 32U * j] = y[j];
-            }
-        }
-    }
-
-    // Last tile saves final 4-tap history window directly (eliminates gdp_hist_tmp copy!).
-    if (t_end == n_tok) {
-#pragma unroll
-        for (unsigned j = 0; j < 4U; ++j) {
-            if (j < n_per_lane) {
-                const unsigned d = lane + 32U * j;
-                const unsigned c = hc_base + d;
-                // p[j][0..2] holds tokens [n_tok-3 .. n_tok-1]; slot 0 holds n_tok-4 (matches gdp_conv_silu_parallel_kernel).
-                const int st0 = int(n_tok) - TCONV;
-                out_hist[size_t(c) * TCONV + 0] = (st0 < 0)
-                    ? __ldg(prev_hist + size_t(c) * TCONV + (st0 + TCONV))
-                    : __ldg(in_base + size_t(st0) * in_tok_stride + d);
-#pragma unroll
-                for (int t = 1; t < TCONV; ++t)
-                    out_hist[size_t(c) * TCONV + t] = p[j][t - 1];
-            }
-        }
-    }
-}
-
 // Fused single-token GDP pack + conv1d+SiLU + Q/K L2 norm + gate precompute (4 launches -> 1 launch!)
 // Grid: (gdp_heads = 24), Block: 256. Zero intermediate global round-trips!
 template <int K, int V, int R, int TCONV>
@@ -11433,6 +11292,12 @@ struct NanoRunner {
 #endif
     } pf;
 
+#ifndef __HIPCC__
+    bool fuse_verify = false;
+    bool verifying_iu4 = false;
+    std::unique_ptr<gpu::Buffer<std::int8_t>> verify_q8;
+#endif
+
 #ifdef __HIPCC__
     unsigned masked_decode_bm = 0U;
     bool q8_fast_profile = false;
@@ -12531,6 +12396,17 @@ struct NanoRunner {
             return;
         }
         if (type == GgmlType::IU4_G64_SOA) {
+            namespace act = strix::core::act_q8_1;
+            const size_t bytes = size_t(T) * k;
+            if (verifying_iu4 && (T == 3U || T == 4U) && k % act::kGroupSize == 0U &&
+                bytes + bytes / act::kGroupSize * sizeof(float) <= verify_q8->n) {
+                auto *q = verify_q8->p;
+                const auto dispatch = T == 3U ? act::dispatch_matmat_iu4_g64_soa_q8_1_t3
+                                              : act::dispatch_matmat_iu4_g64_soa_q8_1_t4;
+                dispatch(static_cast<const std::uint8_t *>(w), X, Y, q,
+                         reinterpret_cast<float *>(q + bytes), k, rows, clamp, stream, false);
+                return;
+            }
             auto smem_for = [&](unsigned bm) {
                 return iu4_h2_smem_bytes(bm, k);
             };
@@ -13227,12 +13103,28 @@ struct NanoRunner {
             }
 #endif
         }
-        bool cuda_did_fused_gdp_pf = false;
+        float *sm = nullptr, *sh = nullptr;
+        unsigned ssm = 0, ssh = 0;
+        if (save_snaps) {
+            auto &sn = gdp_snaps.at(l);
+            sm = sn.mem->p; sh = sn.hist->p; ssm = sn.stride_mem; ssh = sn.stride_hist;
+        }
+        bool cuda_prepared_gdp = false;
 #ifndef __HIPCC__
         static const bool gdp_fuse_pf = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_GDP_FUSE_PF") == nullptr);
-        if (!multislot && !hip_did_fused_gdp6 && gdp_fuse_pf && !save_snaps && T > 8U) {
+        if (fuse_verify && save_snaps && !multislot && T >= 2U && T <= 4U &&
+            (GH == 12U || GH == 24U)) {
+            strix::cuda::core::gdp_pack_conv_l2_gates_kernel<128, 64, 3, 4, 4, true>
+                <<<GH, 256, 0, stream>>>(
+                    pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"),
+                    pf.gdp_beta->p, pf.gdp_decay->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
+                    nullptr, st.history.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p,
+                    GH, T, 1e-6f, -20.f, sh, ssh);
+            pf_prof.gdp_pack_ms += prof_mark();
+            cuda_prepared_gdp = true;
+        } else if (!multislot && !hip_did_fused_gdp6 && gdp_fuse_pf && !save_snaps && T > 8U) {
             constexpr unsigned kBT = 16U;
-            gdp_pack_conv_l2_gates_prefill_kernel<128, 64, 3, 4, kBT>
+            strix::cuda::core::gdp_pack_conv_l2_gates_kernel<128, 64, 3, 4, kBT>
                 <<<dim3(cfg.gdp_heads, (T + kBT - 1U) / kBT), 256, 0, stream>>>(
                     pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"),
                     pf.gdp_beta->p, pf.gdp_decay->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
@@ -13242,22 +13134,16 @@ struct NanoRunner {
                                                  size_t(cfg.gdp_heads) * 704 * 4 * sizeof(float),
                                                  STRIX_GN_API(MemcpyDeviceToDevice), stream));
             double mpf = prof_mark(); pf_prof.gdp_pack_ms += mpf;
-            cuda_did_fused_gdp_pf = true;
+            cuda_prepared_gdp = true;
         }
 #endif
-        if (!hip_did_fused_gdp6 && !cuda_did_fused_gdp_pf) {
+        if (!hip_did_fused_gdp6 && !cuda_prepared_gdp) {
             pack_gdp_qkv_batch_kernel<<<dim3(GH, T), 256, 0, stream>>>(
                 pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"), pf.gdp_beta->p,
                 pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_beta_hr->p, GH);
             double mpk = prof_mark(); pf_prof.gdp_pack_ms += mpk;
         }
 
-        float *sm = nullptr, *sh = nullptr;
-        unsigned ssm = 0, ssh = 0;
-        if (save_snaps) {
-            auto &sn = gdp_snaps.at(l);
-            sm = sn.mem->p; sh = sn.hist->p; ssm = sn.stride_mem; ssh = sn.stride_hist;
-        }
 #ifdef __HIPCC__
         static const bool hip_gdp_serial = (strix::envcfg::lookup_unrecorded("STRIX_NANO_GDP_SERIAL") != nullptr);
         const bool hip_use_wy = (!multislot && !save_snaps && T >= 16U && !hip_gdp_serial);
@@ -13308,7 +13194,7 @@ struct NanoRunner {
             pf_prof.gdp_recur_ms += (wy_p_ms + wy_s_ms);
         } else {
 #endif
-        if (!cuda_did_fused_gdp_pf) {
+        if (!cuda_prepared_gdp) {
 #ifndef __HIPCC__
             if (multislot_verify2) {
                 gdp_conv_silu_multislot_verify2_kernel<128, 64, 3, 4>
@@ -15517,6 +15403,9 @@ struct NanoRunner {
             gpu::check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
         }
 #endif
+#ifndef __HIPCC__
+        verifying_iu4 = verify_q8 && save_gdp_snaps && !multislot && (T == 3U || T == 4U);
+#endif
         embed_batch_device(T);
         bool skip_next_layer_hc = false;
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
@@ -15527,6 +15416,9 @@ struct NanoRunner {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         if (T > 8U && ep_world > 1U && !window_ring_mode && ep_hooks.has_direct && ep_hooks.direct_quiesce)
             ep_hooks.direct_quiesce(stream);
+#endif
+#ifndef __HIPCC__
+        verifying_iu4 = false;
 #endif
         head_norm_batch_device(T);
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
@@ -17229,6 +17121,16 @@ inline int run_main(int argc, char **argv) {
     runner.prefill_chunk = std::max(1U, prefill_chunk);
     runner.profile_prefill = profile_prefill;
     runner.profile_decode = profile_decode;
+#ifndef __HIPCC__
+    if (profile == "turbo" && concurrency == 1U) {
+        runner.fuse_verify = strix::envcfg::flag("STRIX_NANO_GDP_FUSE_VERIFY", false);
+        if (strix::envcfg::flag("STRIX_NANO_IU4_T3T4", false)) {
+            // Reserve before graph capture. Keep BF16 reuse and draft scratch independent.
+            const size_t n = 4ULL * std::max(runner.local_dinter, set.cfg.hidden);
+            runner.verify_q8 = std::make_unique<gpu::Buffer<std::int8_t>>(n + n / 64U * sizeof(float));
+        }
+    }
+#endif
 #ifdef __HIPCC__
     runner.q8_fast_profile = profile == "fast" && dense_fmt == DenseFmt::Q8_0;
     runner.q8_fast_capable = prop.warpSize == 32;
