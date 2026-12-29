@@ -8,6 +8,7 @@
 #include "failure_log.hpp"
 #include "stream_retirement.hpp"
 #include "zero_copy_grant.hpp"
+#include "strix/xport/irq_cpu_avoid.hpp"
 #include "../dist/worker_affinity.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hip/arch.hpp"
@@ -358,6 +359,18 @@ void Channel<Traits>::init() {
     if (options_.progress_cpu < -1 || options_.progress_cpu >= CPU_SETSIZE ||
         options_.crc_cpu < -1 || options_.crc_cpu >= CPU_SETSIZE)
         throw std::invalid_argument("xport: invalid worker CPU");
+    if (envcfg::flag("STRIX_DIST_IRQ_AVOID", false)) {
+        auto requested = [](const char* suffix, int cpu) -> std::optional<int> {
+            const auto key = std::string(Traits::kEnvironment) + suffix;
+            const char* value = envcfg::lookup_unrecorded(key.c_str());
+            if (cpu >= 0 || (value && *value)) return cpu;
+            return std::nullopt;
+        };
+        const auto placement = irq_worker_placement(requested("PROGRESS_CPU", options_.progress_cpu),
+                                                    requested("CRC_CPU", options_.crc_cpu));
+        options_.progress_cpu = placement.progress;
+        options_.crc_cpu = placement.crc;
+    }
     busy_link_ = BusyLink(options_.busy_telemetry);
     // A deferred CRC releases the RX flag before the payload is checked: allowed only when the transport verified the
     // bytes already (USB4 integrity links, in-process). Over a raw stream every payload is checked before publication.

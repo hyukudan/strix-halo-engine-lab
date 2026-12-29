@@ -10,6 +10,7 @@
 #include "dist_crc32c_parallel.hpp"
 #include "dist_pairing_rules.hpp"
 #include "dist/usb4_sysfs.hpp"
+#include "strix/xport/irq_cpu_avoid.hpp"
 #include "dist/worker_affinity.hpp"
 #include "dist_crc32c_vector.hpp"
 #if defined(__aarch64__) && !defined(__HIP_DEVICE_COMPILE__)
@@ -228,6 +229,7 @@ std::uint64_t wall_ns() {
 class Communicator::Progress {
 public:
     Worker worker;
+    xport::WorkerPlacement placement;
     // STRIX_DIST_CRC_DEFER: sequence + 1 of the last message whose job handed it to finish() (trailer identity
     // checked) before its deferred CRC work; the job keeps running that work afterwards.
     std::atomic<std::uint64_t> delivered{0};
@@ -291,7 +293,8 @@ public:
         if (failed.load(std::memory_order_acquire)) throw std::runtime_error("dist pipeline: a stage failed");
     }
     bool crc_overlap_default = true;
-    Pipeline(std::size_t bytes, std::size_t size, bool overlap_default, Transport* transport)
+    Pipeline(std::size_t bytes, std::size_t size, bool overlap_default, Transport* transport,
+             xport::WorkerPlacement placement)
         : chunk(size), capacity(bytes), crc_overlap_default(overlap_default) {
         if (transport && transport->verifies_delivery()) links = dynamic_cast<link::VerifiedExchange*>(transport);
         single_crc = links && single_crc_wanted();
@@ -309,6 +312,8 @@ public:
             for (auto& e : ready) check(hipEventCreateWithFlags(&e, hipEventDisableTiming), "pipeline ready");
             if (const char* v = strix::envcfg::text("STRIX_DIST_HOST_CRC_OVERLAP"); overlap_default ? (!v || std::string(v) != "0") : (v && std::string(v) == "1")) {
                 crc_send = std::make_unique<Worker>(); crc_receive = std::make_unique<Worker>();
+                if (placement.crc >= 0) crc_send->pin(placement.crc);
+                if (placement.receive_crc >= 0) crc_receive->pin(placement.receive_crc);
                 crc_send->name("u4-crctx"); crc_receive->name("u4-crcrx");
             }
         } catch (...) { cleanup(); throw; }
@@ -334,8 +339,16 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
     : group_(group), transport_(std::move(transport)), max_bytes_(max_bytes), progress_(std::make_unique<Progress>()) {
     if (!group_.valid_link() || !transport_ || max_bytes_ == 0U)
         throw std::invalid_argument("dist communicator needs a valid peer, a transport and a size bound");
+    std::optional<int> progress_cpu;
     if (const char* c = strix::envcfg::text("STRIX_DIST_PROGRESS_CPU"); c && *c) {
-        progress_->worker.pin(envcfg::number<int>("STRIX_DIST_PROGRESS_CPU", -1, 0, CPU_SETSIZE - 1));
+        progress_cpu = envcfg::number<int>("STRIX_DIST_PROGRESS_CPU", -1, 0, CPU_SETSIZE - 1);
+    }
+    if (envcfg::flag("STRIX_DIST_IRQ_AVOID", false))
+        progress_->placement = xport::irq_worker_placement(progress_cpu);
+    else
+        progress_->placement.progress = progress_cpu.value_or(-1);
+    if (progress_->placement.progress >= 0) {
+        progress_->worker.pin(progress_->placement.progress);
         progress_->worker.name("u4-progress");
     }
     if (latency::enabled()) progress_->worker.name("u4-progress");
@@ -418,7 +431,7 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
         const auto chunk = v && *v ? static_cast<std::size_t>(std::stoull(v)) : (transport_has(group_.transport_capabilities, host_chunk_default) ? std::size_t{4194304} : std::size_t{0});
         if (chunk && (chunk < 65536U || chunk > (16U << 20U) || chunk % 64U))
             throw std::invalid_argument("STRIX_DIST_HOST_CHUNK_BYTES: 0 or a multiple of 64 in [65536,16777216]");
-        if (chunk && max_bytes_ > chunk) pipeline_ = std::make_unique<Pipeline>(max_bytes_, chunk, transport_has(group_.transport_capabilities, host_crc_overlap_default), transport_.get());
+        if (chunk && max_bytes_ > chunk) pipeline_ = std::make_unique<Pipeline>(max_bytes_, chunk, transport_has(group_.transport_capabilities, host_crc_overlap_default), transport_.get(), progress_->placement);
     }
     if (const char* t = strix::envcfg::text("STRIX_DIST_TRACE"); t && *t) {
         auto path = std::string(t) + ".r" + std::to_string(group_.rank);
@@ -485,7 +498,7 @@ void Communicator::resize_bytes(std::size_t bytes, bool grow_pipeline) {
     check(staging_alloc(reinterpret_cast<void**>(&send_host_), bytes + sizeof(Trailer), flags), "grow pinned send buffer");
     check(staging_alloc(reinterpret_cast<void**>(&receive_host_), bytes + sizeof(Trailer), flags), "grow pinned receive buffer");
     if (d2h_kernel_bytes_) check(hipHostGetDevicePointer(&send_device_alias_, send_host_, 0), "grow send alias");
-    if (chunk && grow_pipeline) pipeline_ = std::make_unique<Pipeline>(bytes, chunk, overlap_default, transport_.get());
+    if (chunk && grow_pipeline) pipeline_ = std::make_unique<Pipeline>(bytes, chunk, overlap_default, transport_.get(), progress_->placement);
     max_bytes_ = bytes;
     for (auto& r : routes_) if (!r.direct && r.up_to == old_bytes) r.up_to = bytes;
 }
