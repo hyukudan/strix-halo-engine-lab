@@ -11455,6 +11455,12 @@ struct NanoRunner {
 #endif
     } pf;
 
+    bool split_kv_ready(unsigned head_dim, unsigned rows) const {
+        return split_kv_enabled && head_dim == strix::attn_core::split_decode::kHeadDim &&
+               rows <= pf.attn_splitkv_cap_t && pf.attn_splitkv_m && pf.attn_splitkv_m->p &&
+               pf.attn_splitkv_l && pf.attn_splitkv_l->p && pf.attn_splitkv_o && pf.attn_splitkv_o->p;
+    }
+
 #ifndef __HIPCC__
     bool fuse_verify = false;
     bool verifying_iu4 = false;
@@ -11709,14 +11715,8 @@ struct NanoRunner {
             pf.hip_a4_cache.invalidate();
         }
 #endif
-        // Preserve the recorded policy. CUDA previously used whole rows even
-        // when the HIP split policy defaulted on. Require explicit admission.
-        bool allocate_splits = split_kv_enabled;
-#ifndef __HIPCC__
-        const char* requested = strix::envcfg::lookup_unrecorded("STRIX_NANO_SPLIT_KV");
-        allocate_splits = allocate_splits && requested && *requested && strix::envcfg::attn_split_merge_share();
-#endif
-        if (allocate_splits && cfg.head_dim == strix::attn_core::split_decode::kHeadDim) {
+        // Merge coefficient sharing is independent of split-KV admission.
+        if (split_kv_enabled && cfg.head_dim == strix::attn_core::split_decode::kHeadDim) {
             const unsigned t_sk = std::min<unsigned>(max_t, 16U);
 #ifdef __HIPCC__
             constexpr unsigned max_splits = strix::hip::core::attn_splitkv::kMaxSplits;
@@ -11729,6 +11729,8 @@ struct NanoRunner {
             pf.attn_splitkv_o = std::make_unique<gpu::Buffer<float>>(
                 n_ml * strix::attn_core::split_decode::kHeadDim);
             pf.attn_splitkv_cap_t = t_sk;
+            if (!split_kv_ready(cfg.head_dim, 1U))
+                throw std::runtime_error("split-KV enabled but decode scratch is unavailable");
         }
         pf.moe_z = std::make_unique<gpu::Buffer<float>>(T * cfg.latent);
         pf.moe_mixed = std::make_unique<gpu::Buffer<float>>(T * cfg.latent);
@@ -13793,8 +13795,7 @@ struct NanoRunner {
                 as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride);
             pf_prof.attn_kv_ms += prof_mark();
             prof_dec_mark(&dec_prof.attn_kv_ms);
-            if (split_kv_enabled && as.d == strix::hip::core::attn_splitkv::kHeadDim &&
-                T <= pf.attn_splitkv_cap_t && pf.attn_splitkv_m && pf.attn_splitkv_l && pf.attn_splitkv_o) {
+            if (split_kv_ready(as.d, T)) {
                 strix::hip::core::attn_splitkv::launch_splitkv_multislot_d256<true>(
                     as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
                     pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
@@ -13814,8 +13815,7 @@ struct NanoRunner {
                 as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride);
             pf_prof.attn_kv_ms += prof_mark();
             prof_dec_mark(&dec_prof.attn_kv_ms);
-            if (split_kv_enabled && as.d == strix::hip::core::attn_splitkv::kHeadDim &&
-                T <= pf.attn_splitkv_cap_t && pf.attn_splitkv_m && pf.attn_splitkv_l && pf.attn_splitkv_o) {
+            if (split_kv_ready(as.d, T)) {
                 strix::hip::core::attn_splitkv::launch_splitkv_multislot_d256<false>(
                     as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
                     pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
@@ -13837,8 +13837,7 @@ struct NanoRunner {
                 as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride);
             pf_prof.attn_kv_ms += prof_mark();
             prof_dec_mark(&dec_prof.attn_kv_ms);
-            if (split_kv_enabled && as.d == strix::cuda::core::attn_splitkv::kHeadDim &&
-                T <= pf.attn_splitkv_cap_t && pf.attn_splitkv_m && pf.attn_splitkv_l && pf.attn_splitkv_o) {
+            if (split_kv_ready(as.d, T)) {
                 strix::cuda::core::attn_splitkv::launch_splitkv_multislot_d256<true>(
                     as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
                     pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
@@ -13858,8 +13857,7 @@ struct NanoRunner {
                 as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride);
             pf_prof.attn_kv_ms += prof_mark();
             prof_dec_mark(&dec_prof.attn_kv_ms);
-            if (split_kv_enabled && as.d == strix::cuda::core::attn_splitkv::kHeadDim &&
-                T <= pf.attn_splitkv_cap_t && pf.attn_splitkv_m && pf.attn_splitkv_l && pf.attn_splitkv_o) {
+            if (split_kv_ready(as.d, T)) {
                 strix::cuda::core::attn_splitkv::launch_splitkv_multislot_d256<false>(
                     as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
                     pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
@@ -13903,8 +13901,7 @@ struct NanoRunner {
                 ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, T, AH);
             gpu::check(STRIX_GN_API(GetLastError)());
         } else {
-            if (!multislot && split_kv_enabled && ac.d == strix::attn_core::split_decode::kHeadDim &&
-                T <= pf.attn_splitkv_cap_t && pf.attn_splitkv_m && pf.attn_splitkv_l && pf.attn_splitkv_o) {
+            if (!multislot && split_kv_ready(ac.d, T)) {
                 strix::attn_core::split_decode::launch_splitkv_d256(
                     ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
                     pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
@@ -17582,7 +17579,6 @@ inline int run_main(int argc, char **argv) {
 #endif
         std::cout << "Nano levers (rank " << eff_ep_rank << "): mixer_overlap=" << (mixer_ovl ? "on" : "off")
                   << " mapped_decode_join=" << (mapped_join ? "on" : "off")
-                  << " split_kv=" << (runner.split_kv_enabled ? "on" : "off")
                   << " wmma_decode=" << (wmma_decode_enabled() ? "on" : "off")
                   << " gdp_fp16=" << (gdp_fp16_enabled() ? "on" : "off")
                   << " hc_f16_out=" << (hc_f16_out ? "on" : "off")
@@ -17965,6 +17961,7 @@ inline int run_main(int argc, char **argv) {
     std::cout << std::fixed << std::setprecision(2) << "Loaded "
               << (double(runner.store.total_bytes) / double(1ULL << 30)) << " GiB in " << load_s
               << " s | chunk=" << runner.prefill_chunk
+              << " split_kv=" << (runner.split_kv_ready(runner.cfg.head_dim, 1U) ? "on" : "off")
               << " graph=" << (!use_graph ? "off" :
                   (concurrency > 1U && !multislot_graph_ok ? "off(paired-multislot)" : "on"))
               << " concurrency=" << concurrency
@@ -18445,7 +18442,7 @@ inline int run_main(int argc, char **argv) {
                                       "|prof=" + profile +
                                       "|dfmt=" + dense_fmt_name(dense_fmt) +
                                       "|hfmt=" + head_fmt_name(head_fmt) +
-                                      "|split_kv=" + std::to_string(runner.split_kv_enabled ? 1 : 0) +
+                                      "|split_kv=" + std::to_string(runner.split_kv_ready(runner.cfg.head_dim, 1U) ? 1 : 0) +
                                       "|skip_idx=" + std::to_string(runner.skip_indexer ? 1 : 0) +
                                       "|W=" + std::to_string(chunk) +
                                       "|P=" + std::to_string(prompt.size());
