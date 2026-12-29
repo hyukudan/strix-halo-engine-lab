@@ -210,7 +210,8 @@ inline cudaError_t admit(const lp::Resolution<lp::KvQReadContract>& resolution, 
 inline cudaError_t admit_kernel(auto kernel, lp::Format format, const cudaDeviceProp& prop, std::size_t bytes) {
     cudaFuncAttributes attributes{};
     if (const auto err = cudaFuncGetAttributes(&attributes, kernel); err != cudaSuccess) return err;
-    if ((format == lp::Format::fp8_e4m3 && attributes.binaryVersion < 89) ||
+    // JIT can raise binaryVersion without replacing the pre-sm89 FP8 trap.
+    if ((format == lp::Format::fp8_e4m3 && (attributes.binaryVersion < 89 || attributes.ptxVersion < 89)) ||
         (format == lp::Format::nvfp4 && attributes.binaryVersion < 120) ||
         ((format == lp::Format::int8 || format == lp::Format::fp16) && attributes.binaryVersion < 80)) return cudaErrorNotSupported;
     if (attributes.sharedSizeBytes > prop.sharedMemPerBlock ||

@@ -22,6 +22,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -368,14 +369,18 @@ inline cudaError_t prepare_gqa_fa_wide_cfg() {
     constexpr unsigned Stride = 136U;
     constexpr std::size_t SmemBytes = 2ULL * 2ULL * Bc * Stride * sizeof(__half);
     if constexpr (SmemBytes > 48ULL * 1024ULL) {
-        static bool configured = false;
-        if (!configured) {
+        static std::atomic<std::uint64_t> configured_mask{0};
+        int device = 0;
+        if (const auto err = cudaGetDevice(&device); err != cudaSuccess) return err;
+        // Ordinals outside the mask opt in on every call.
+        const auto bit = device >= 0 && device < 64 ? (1ULL << static_cast<unsigned>(device)) : 0ULL;
+        if ((configured_mask.load(std::memory_order_acquire) & bit) == 0ULL) {
             cudaError_t err = cudaFuncSetAttribute(
                 gqa_fa_wide_kernel<GroupH, QRows, Bc>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize,
                 static_cast<int>(SmemBytes));
             if (err != cudaSuccess) return err;
-            configured = true;
+            if (bit != 0ULL) configured_mask.fetch_or(bit, std::memory_order_release);
         }
     }
     return cudaSuccess;
@@ -396,9 +401,15 @@ inline cudaError_t launch_gqa_fa_wide_cfg(float* q, const float* gate, const __h
     constexpr unsigned Stride = 136U;
     constexpr std::size_t SmemBytes = 2ULL * 2ULL * Bc * Stride * sizeof(__half);
 
+    if (!q || !cache || !start || capacity == 0U || rows == 0U ||
+        heads == 0U || kv == 0U || heads % kv != 0U || (heads / kv) % GroupH != 0U ||
+        reinterpret_cast<std::uintptr_t>(cache) % 16U != 0U) return cudaErrorInvalidValue;
+    const unsigned grid_y = 1U + (rows - 1U) / QRows;
+    if (grid_y > 65535U || heads / GroupH > 0x7fffffffU) return cudaErrorInvalidConfiguration;
+
     cudaError_t err = prepare_gqa_fa_wide_cfg<GroupH, QRows, Bc>();
     if (err != cudaSuccess) return err;
-    const dim3 grid(heads / GroupH, (rows + QRows - 1U) / QRows);
+    const dim3 grid(heads / GroupH, grid_y);
     gqa_fa_wide_kernel<GroupH, QRows, Bc><<<grid, Threads, SmemBytes, stream>>>(
         q, gate, cache, start, capacity, window, heads, kv, rows);
     return cudaGetLastError();
@@ -412,7 +423,8 @@ inline cudaError_t launch_gqa_fa_wide(float* q, const float* gate, const __half*
                                       const unsigned* start, unsigned capacity, unsigned window,
                                       unsigned heads, unsigned kv, unsigned rows,
                                       cudaStream_t stream) {
-    const unsigned gqa = (kv > 0U && heads >= kv) ? (heads / kv) : 1U;
+    if (kv == 0U || heads == 0U || heads % kv != 0U) return cudaErrorInvalidValue;
+    const unsigned gqa = heads / kv;
     if (gqa % 4U == 0U && rows >= 16U) {
         if (gqa % 8U == 0U && rows <= 512U) {
             return launch_gqa_fa_wide_cfg<8U, 16U, 64U>(
