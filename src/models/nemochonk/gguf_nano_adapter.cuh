@@ -26,6 +26,7 @@
 #include "cuda/core/gdp_prepare.cuh"
 #endif
 #include "core/screened_head.hpp"
+#include "strix/core/iu4_screen_device.cuh"
 #ifdef __HIPCC__
 #include "strix/core/lm_head_masked_argmax.cuh"
 #include "strix/core/moe_wave32_gemv.cuh"
@@ -124,6 +125,7 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 
 namespace strix::nemochonk::gguf_nano {
 namespace gpu = exec::gpu_rows;
+namespace iu4_screen = strix::core::iu4_screen::device;
 namespace sf = weight::scalar_float;
 using Byte = std::uint8_t;
 using Clock = std::chrono::steady_clock;
@@ -1530,11 +1532,12 @@ __global__ void matmat_soa_pair_cuda_kernel(
 }
 
 // Fast single-pass SoA LM head argmax (Q8_0_SOA: 0.80 GiB; IU4_G64_SOA: 0.40 GiB!)
-template <bool IsIU4, int RPB = 8, int BM = 1, bool Raw = false>
+template <bool IsIU4, int RPB = 8, int BM = 1, bool Raw = false, bool Sample = false, bool Screen = false>
 __global__ void argmax_soa_batch_partial_cuda_kernel(
     const std::uint8_t *__restrict__ W, const float *__restrict__ X,
     float *__restrict__ part_val, unsigned *__restrict__ part_id,
-    unsigned *__restrict__ bad_flag, unsigned k, unsigned vocab, unsigned valid_m = BM) {
+    unsigned *__restrict__ bad_flag, unsigned k, unsigned vocab, unsigned valid_m = BM,
+    const unsigned *mask = nullptr) {
     extern __shared__ __half s_xh[];
     __shared__ float s_val[BM][RPB];
     __shared__ unsigned s_id[BM][RPB];
@@ -1552,6 +1555,8 @@ __global__ void argmax_soa_batch_partial_cuda_kernel(
     }
     const unsigned stride = gridDim.x * RPB;
     for (unsigned r = blockIdx.x * RPB + wid; r < vocab; r += stride) {
+        if constexpr (Sample) if (r >= RPB) break;
+        if constexpr (Screen) if (!iu4_screen::score_row(mask, r, vocab / 4U)) continue;
         float sum[BM]{};
         if constexpr (IsIU4) {
             if (use_h2) iu4_g64_soa_row_dot_h2<BM>(W, s_xh, r, vocab, k, lane, sum);
@@ -9444,21 +9449,20 @@ __global__ void argmax_bf16_batch_partial_kernel(const std::uint16_t *__restrict
 // Fast Wave32 NT SoA IU4 g64 fused vocab projection + partial argmax (BM in {1, 2, 3, 4, 6, 8}).
 // Reads 32 int4 weights per uint4 NT load (408 MiB total for 262144 x 3072!).
 // Streams one uint32_t (8 nibbles = 2 float4s) at a time for minimal VGPR pressure.
-// 100% HIP Graph capturable, zero screening, zero fallback!
-template <int RPB = 8, int BM = 1>
+template <int RPB = 8, int BM = 1, bool Screen = false>
 __global__ void argmax_iu4_g64_soa_batch_partial_kernel(const std::uint8_t *__restrict__ W,
                                                         const float *__restrict__ X,
                                                         float *__restrict__ part_val,
                                                         unsigned *__restrict__ part_id,
                                                         unsigned *__restrict__ bad_flag,
-                                                        unsigned k, unsigned vocab) {
+                                                        unsigned k, unsigned vocab, const unsigned *mask = nullptr) {
     __shared__ float s_val[BM][RPB];
     __shared__ unsigned s_id[RPB];
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
     float v[BM];
 #pragma unroll
     for (int m = 0; m < BM; ++m) v[m] = -sf::u2f(0x7f800000U);
-    if (r < vocab) {
+    if (r < vocab && (!Screen || iu4_screen::score_row(mask, r, vocab / 4U))) {
         const unsigned n_groups = k >> 6;
         const unsigned n32 = k >> 5;
         const size_t packed_total = size_t(vocab) * (k >> 1U);
@@ -16034,7 +16038,47 @@ struct NanoRunner {
                                                          d_batch_best_id.p, d_batch_best_val.p);
     }
 
+    std::unique_ptr<gpu::Buffer<double>> iu4_sums;
+    std::unique_ptr<gpu::Buffer<unsigned>> iu4_mask;
+
     void argmax_single_device(const float *h, unsigned *out_id) {
+        if (iu4_mask) {
+            const auto &head = store.req("output.weight");
+            const auto *w = head.dev->p;
+            const unsigned k = cfg.hidden, rows = cfg.vocab, groups = k / 64U;
+            const auto *scales = reinterpret_cast<const std::uint16_t *>(w + size_t(rows) * (k / 2U));
+            auto *mask = iu4_mask->p;
+            auto *values = d_batch_part_val.p;
+            auto *ids = d_batch_part_id.p;
+            gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
+            // Sample the first eight rows with the same arithmetic and full scale offset.
+#ifdef __HIPCC__
+            const unsigned blocks = argmax_blocks;
+            const bool half_acc = false;
+            argmax_iu4_g64_soa_batch_partial_kernel<8, 1><<<1, 256, 0, stream>>>(
+                w, h, values, ids, bad_flag.p, k, rows);
+#else
+            const unsigned blocks = soa_argmax_blocks, smem = iu4_h2_smem_bytes(1U, k);
+            const bool half_acc = smem != 0;
+            argmax_soa_batch_partial_cuda_kernel<true, 8, 1, false, true><<<1, 256, smem, stream>>>(
+                w, h, values, ids, bad_flag.p, k, rows);
+#endif
+            iu4_screen::prepare<<<(groups + 127U) / 128U, 128, 0, stream>>>(
+                h, groups, half_acc, iu4_sums->p, mask);
+            iu4_screen::screen<<<(rows + 127U) / 128U, 128, 0, stream>>>(
+                iu4_sums->p, groups, scales, rows, values, mask);
+#ifdef __HIPCC__
+            argmax_iu4_g64_soa_batch_partial_kernel<8, 1, true><<<blocks, 256, 0, stream>>>(
+                w, h, values, ids, bad_flag.p, k, rows, mask);
+#else
+            argmax_soa_batch_partial_cuda_kernel<true, 8, 1, false, false, true><<<blocks, 256, smem, stream>>>(
+                w, h, values, ids, bad_flag.p, k, rows, 1U, mask);
+#endif
+            argmax_batch_final_kernel<<<1, 256, 0, stream>>>(values, ids, blocks, out_id, d_batch_best_val.p);
+            prof_dec_mark(&dec_prof.output_head_ms);
+            if (dec_prof_active) dec_prof.output_head_bytes += head.dev->n;
+            return;
+        }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         if (ep_world > 1U && !window_ring_mode) {
             const auto &out_w = store.req("output.weight");
@@ -17789,6 +17833,13 @@ inline int run_main(int argc, char **argv) {
     }
 #endif
     const bool use_mtp = (mtp_draft > 0 && runner.mtp_drafter != nullptr);
+    if (concurrency == 1U && !use_mtp && !use_eagle && eff_ep_world == 1U &&
+        set.cfg.hidden && set.cfg.hidden % 64U == 0U &&
+        runner.store.req("output.weight").dtype == GgmlType::IU4_G64_SOA &&
+        strix::envcfg::flag("STRIX_NANO_IU4_HEAD_SCREEN", false)) {
+        runner.iu4_sums = std::make_unique<gpu::Buffer<double>>(set.cfg.hidden / 64U);
+        runner.iu4_mask = std::make_unique<gpu::Buffer<unsigned>>(size_t(set.cfg.vocab) + 2U);
+    }
 #ifndef __HIPCC__
     if (use_eagle) {
         if (set.cfg.n_layers != 40 || set.cfg.hidden != 3072 || set.cfg.vocab != gru::vocab)

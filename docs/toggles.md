@@ -306,6 +306,11 @@ forbids it because it changes reduction order. Single-request CUDA turbo enables
 fused GDP verification (`STRIX_NANO_GDP_FUSE_VERIFY=0`). The token-changing
 `STRIX_NANO_IU4_T3T4=1` experiment remains opt-in.
 
+`STRIX_NANO_IU4_HEAD_SCREEN=1` enables experimental IU4 G64 head screening
+for single-rank, single-request Nano target-only generation. The default is off.
+The first eight rows set a score floor. Invalid bounds or more than 25% of
+rows surviving trigger exhaustive scoring. Device parity and speed are pending.
+
 HIP builds with BLAS overlap the shared FFN with routed expert work by default
 for eligible single-rank, four-row multislot batches with IU4_G64_SOA shared
 projections. Set `STRIX_NANO_SHARED_FFN_OVERLAP=0` before startup to disable it.
