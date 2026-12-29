@@ -39,7 +39,7 @@ def resolve(config, mode, env):
     return paths
 
 
-def check_plan(plan, topology, paths, mode):
+def check_plan(plan, topology, paths, mode, reserve_gib=12):
     def expect(section, fields):
         for key, value in fields.items():
             if (not isinstance(section, dict) or type(section.get(key)) is not type(value)
@@ -53,21 +53,22 @@ def check_plan(plan, topology, paths, mode):
         expect(plan, dict(additional_return_bytes_per_video_row=96,
                           additional_return_bytes_per_audio_row=128))
 
-    # MAGI-2 geometry and default UMA budget in the CPU planner.
+    # MAGI-2 geometry and whole-slot UMA capacity estimate.
     total, slot = 36 * 4096, 1769472
     ranks = 1 if topology == "1x" else 2
     fixed = 272247008400 - total * slot
     if topology in ("pp2", "ep2-hybrid"):
         fixed //= 2
-    usable = (128 - 12) << 30
+    usable = (128 - reserve_gib) << 30
     slots = min(total // ranks, (usable - fixed) // slot)
     expect(plan.get("residency"), dict(
-        ranks=ranks, reserve_gib_per_rank=12, usable_bytes_per_rank=usable,
+        ranks=ranks, reserve_gib_per_rank=reserve_gib, usable_bytes_per_rank=usable,
         fixed_bytes_per_rank=fixed, slots_per_rank=slots, resident_slots=ranks * slots,
         total_slots=total, overflow_bytes=(total - ranks * slots) * slot))
     expect(plan.get("lifecycle"), dict(
         order_and_dit_budget_ok=True, reference_enabled=mode != "t2v",
         peak_dit_bytes_per_rank=fixed + slots * slot, stages=STAGES))
+    return ranks * slots
 
 
 def main(argv=None):
