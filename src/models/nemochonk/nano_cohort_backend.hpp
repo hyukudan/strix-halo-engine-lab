@@ -26,7 +26,11 @@
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/session/kv.hpp"
 
+#include "strix/env_flags.hpp"
+
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -64,8 +68,7 @@ public:
           has_prefill_top_(slots, false),
           slot_tok_(slots, 0U),
           slot_pos_(slots, 0U),
-          slot_active_(slots, 0U),
-          best_ids_(slots, 0U) {
+          slot_active_(slots, 0U) {
         static_assert(sizeof(unsigned) == sizeof(std::uint32_t), "NanoRunner expects 32-bit token ids");
         if (slots_ < kMinSlots || slots_ > kMaxSlots) {
             throw std::invalid_argument("NanoCohortBackend: --slots must be in 2..64");
@@ -76,6 +79,14 @@ public:
         if (runner_.gdp_mem_slots.empty() || runner_.attn_cache_slots.empty() || !runner_.d_pos_slots) {
             throw std::logic_error("NanoCohortBackend: runner.init_multislot(slots, false) must run first");
         }
+        void* host = nullptr;
+        const auto bytes = runner_.d_batch_best_id.n * sizeof(unsigned);
+#ifdef __HIPCC__
+        gpu::check(hipHostMalloc(&host, bytes, 0));
+#else
+        gpu::check(cudaMallocHost(&host, bytes));
+#endif
+        readback_.reset(static_cast<unsigned*>(host));
     }
 
     [[nodiscard]] std::uint32_t lanes() const override { return slots_; }
@@ -672,12 +683,51 @@ private:
         pos_[lane] = pos;
     }
 
+    struct FreePinned {
+        void operator()(unsigned* ptr) const noexcept {
+#ifdef __HIPCC__
+            (void)hipHostFree(ptr);
+#else
+            (void)cudaFreeHost(ptr);
+#endif
+        }
+    };
+
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point stamp() const {
+        return timing_ ? Clock::now() : Clock::time_point{};
+    }
+
+    unsigned read_decode(unsigned active, unsigned width, Clock::time_point start,
+                         Clock::time_point staged) {
+        const auto& packed = runner_.d_batch_best_id;
+        gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
+            readback_.get(), packed.p, packed.n * sizeof(unsigned),
+            STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
+        const auto submitted = stamp();
+        gpu::check(STRIX_NANO_COHORT_API(StreamSynchronize)(runner_.stream));
+        if (timing_) {
+            const auto done = Clock::now();
+            const auto us = [](Clock::duration d) {
+                return std::chrono::duration<double, std::micro>(d).count();
+            };
+            // Host intervals only. The fence includes outstanding stream work.
+            const double gap = last_fence_ == Clock::time_point{} ? 0.0 : us(start - last_fence_);
+            last_fence_ = done;
+            std::fprintf(stderr, "nano-cohort-step active=%u width=%u staging_us=%.3f "
+                         "submit_us=%.3f fence_us=%.3f host_gap_us=%.3f\n",
+                         active, width, us(staged - start), us(submitted - staged),
+                         us(done - submitted), gap);
+        }
+        return readback_[runner_.argmax_batch_cap];
+    }
+
     void verify_single(std::uint32_t lane, std::uint32_t tok, std::uint32_t& out_top) {
+        const auto start = stamp();
         const unsigned u_pos = pos_[lane];
         copy_slot_to_single_state(lane, u_pos);
         slot_tok_[0] = tok;
         slot_pos_[0] = u_pos;
-        unsigned next_id = 0U;
         unsigned bad = 0U;
         try {
             gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
@@ -686,6 +736,7 @@ private:
             gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
                 runner_.d_pos.p, &slot_pos_[0],
                 sizeof(unsigned), STRIX_NANO_COHORT_API(MemcpyHostToDevice), runner_.stream));
+            const auto staged = stamp();
             if (runner_.use_graph) {
                 const exec::GraphRouteScope route(exec::GraphRoute::plain);
                 const auto snap = snapshot_graph_buffers();
@@ -704,13 +755,7 @@ private:
                 runner_.forward_batch_device(1U, runner_.d_pos.p, false);
                 runner_.argmax_single_device(runner_.x_buf.p, runner_.d_batch_best_id.p);
             }
-            gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
-                &next_id, runner_.d_batch_best_id.p,
-                sizeof(unsigned), STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
-            gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
-                &bad, runner_.bad_flag.p,
-                sizeof(unsigned), STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
-            gpu::check(STRIX_NANO_COHORT_API(StreamSynchronize)(runner_.stream));
+            bad = read_decode(1U, 1U, start, staged);
         } catch (...) {
             (void)STRIX_NANO_COHORT_API(StreamSynchronize)(runner_.stream);
             throw;
@@ -722,12 +767,13 @@ private:
         pos_[lane] = u_pos + 1U;
         prefill_top_[lane] = 0U;
         has_prefill_top_[lane] = false;
-        out_top = next_id;
+        out_top = readback_[0];
     }
 
     void verify_multislot(std::span<const sv::CohortGroup> groups,
                           std::span<const std::uint32_t> tokens,
                           std::span<std::uint32_t> top) {
+        const auto start = stamp();
         std::uint32_t max_lane = 0U;
         for (const auto& g : groups) {
             if (g.lane > max_lane) max_lane = g.lane;
@@ -758,6 +804,7 @@ private:
             gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
                 runner_.d_pos_slots->p, slot_pos_.data(),
                 width * sizeof(unsigned), STRIX_NANO_COHORT_API(MemcpyHostToDevice), runner_.stream));
+            const auto staged = stamp();
 
             // Replay multislot_decode_graph for any full-width batch (slots_ in 2..64).
             // For slots_ > 8U, run one uncaptured warmup step before capture so lazy scratch
@@ -804,13 +851,7 @@ private:
                 runner_.argmax_batch_device(runner_.pf.h_all->p, width);
             }
 
-            gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
-                best_ids_.data(), runner_.d_batch_best_id.p,
-                width * sizeof(unsigned), STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
-            gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
-                &bad, runner_.bad_flag.p,
-                sizeof(unsigned), STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
-            gpu::check(STRIX_NANO_COHORT_API(StreamSynchronize)(runner_.stream));
+            bad = read_decode(static_cast<unsigned>(groups.size()), width, start, staged);
         } catch (...) {
             (void)STRIX_NANO_COHORT_API(StreamSynchronize)(runner_.stream);
             throw;
@@ -821,7 +862,7 @@ private:
 
         for (std::size_t i = 0; i < groups.size(); ++i) {
             const std::uint32_t lane = groups[i].lane;
-            top[i] = best_ids_[lane];
+            top[i] = readback_[lane];
             pos_[lane] += 1U;
             prefill_top_[lane] = 0U;
             has_prefill_top_[lane] = false;
@@ -838,7 +879,9 @@ private:
     std::vector<unsigned> slot_tok_;
     std::vector<unsigned> slot_pos_;
     std::vector<std::uint8_t> slot_active_;
-    std::vector<unsigned> best_ids_;
+    std::unique_ptr<unsigned[], FreePinned> readback_;
+    const bool timing_ = strix::envcfg::flag("STRIX_NANO_COHORT_TIMING", false);
+    Clock::time_point last_fence_{};
     unsigned evicted_width_ = 0U;
     GraphBufferSnapshot decode_graph_ptrs_{};
     bool decode_graph_ptrs_valid_ = false;

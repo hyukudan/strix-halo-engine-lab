@@ -11411,7 +11411,11 @@ struct NanoRunner {
     gpu::Buffer<float> d_argmax_tail;
 #endif
     gpu::Buffer<float> d_batch_part_val, d_batch_best_val;
-    gpu::Buffer<unsigned> d_token_id, d_pos, d_mtp_pos[6], d_batch_part_id, d_batch_best_id, d_draft_ids, bad_flag;
+    gpu::Buffer<unsigned> d_token_id, d_pos, d_mtp_pos[6], d_batch_part_id, d_batch_best_id, d_draft_ids;
+    // The final word follows the entire ID capacity so captured flag addresses
+    // stay stable across decode widths. d_batch_best_id owns both regions.
+    struct FlagView { unsigned *p; };
+    FlagView bad_flag{d_batch_best_id.p + argmax_batch_cap};
 
     NanoRunner(const ModelConfig &c, unsigned cap, bool graph = true, unsigned max_batch = 16U)
         : cfg(c), capacity(cap), use_graph(graph),
@@ -11426,7 +11430,7 @@ struct NanoRunner {
           d_token_id(1), d_pos(1),
           d_mtp_pos{gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1),
                     gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1)},
-          d_batch_part_id(size_t(argmax_batch_cap) * ((c.vocab + 7U) / 8U)), d_batch_best_id(argmax_batch_cap), d_draft_ids(16), bad_flag(1) {
+          d_batch_part_id(size_t(argmax_batch_cap) * ((c.vocab + 7U) / 8U)), d_batch_best_id(size_t(argmax_batch_cap) + 1U), d_draft_ids(16) {
         gpu::check(STRIX_GN_API(StreamCreateWithFlags)(&stream, STRIX_GN_API(StreamNonBlocking)));
         gpu::check(STRIX_GN_API(EventCreate)(&pe0));
         gpu::check(STRIX_GN_API(EventCreate)(&pe1));
