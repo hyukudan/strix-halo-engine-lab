@@ -38,19 +38,30 @@ __device__ __forceinline__ float shfl_xor_dpp_rdna3(float v, int offset) {
 }
 #endif
 
+__device__ __forceinline__ float warp_xor32(float v, int offset) {
+#if defined(__CUDACC__)
+    return __shfl_xor_sync(0xffffffffu, v, offset, 32);
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    return shfl_xor_dpp_rdna3(v, offset);
+#else
+    return __shfl_xor(v, offset, 32);
+#endif
+}
+
 __device__ __forceinline__ float warp_sum32(float v) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-#if defined(__CUDACC__)
-        v += __shfl_xor_sync(0xffffffffu, v, offset, 32);
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-        v += shfl_xor_dpp_rdna3(v, offset);
-#else
-        v += __shfl_xor(v, offset, 32);
-#endif
+        v += warp_xor32(v, offset);
     }
     return v;
+}
+
+template <int Offset>
+__device__ __forceinline__ float packed_token_pair(float lo, float hi, unsigned lane) {
+    const bool upper = (lane & Offset) != 0U;
+    const float peer = warp_xor32(upper ? lo : hi, Offset);
+    return upper ? peer + hi : lo + peer;
 }
 
 __device__ __forceinline__ float warp_max32(float v) {
@@ -430,19 +441,25 @@ __device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_t16_row_impl(
         }
     }
 
+    // Each XOR step assigns one token bit to the corresponding lane bit.
+    // Send the other token and add lower lane first, as in lane 0 of warp_sum32.
 #pragma unroll
     for (int m = 0; m < 8; ++m) {
-        const float v = warp_sum32(sum0[m]);
-        if (lane == 0U && unsigned(m) < valid_rows) {
-            Y[size_t(m) * rows + r] = apply_sq_clamp(v, clamp);
-        }
+        sum0[m] = packed_token_pair<16>(sum0[m], sum1[m], lane);
     }
 #pragma unroll
-    for (int m = 0; m < 8; ++m) {
-        const float v = warp_sum32(sum1[m]);
-        if (lane == 0U && unsigned(m) + 8U < valid_rows) {
-            Y[size_t(m + 8) * rows + r] = apply_sq_clamp(v, clamp);
-        }
+    for (int m = 0; m < 4; ++m) {
+        sum0[m] = packed_token_pair<8>(sum0[m], sum0[m + 4], lane);
+    }
+#pragma unroll
+    for (int m = 0; m < 2; ++m) {
+        sum0[m] = packed_token_pair<4>(sum0[m], sum0[m + 2], lane);
+    }
+    const float pair = packed_token_pair<2>(sum0[0], sum0[1], lane);
+    const float v = pair + warp_xor32(pair, 1);
+    const unsigned tok = lane >> 1;
+    if ((lane & 1U) == 0U && tok < valid_rows) {
+        Y[size_t(tok) * rows + r] = apply_sq_clamp(v, clamp);
     }
 }
 
