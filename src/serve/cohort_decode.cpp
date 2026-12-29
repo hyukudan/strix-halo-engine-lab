@@ -5826,7 +5826,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             }
             auto& temp = round.decode[k];
             const auto copy = l.drafter->begin_copy_cycle_view(l.pending, room, temp.copy_acc, config_.min_p,
-                                                               mtp_expected);
+                                                               mtp_expected, l.request.stop);
             if (!copy.empty()) {
                 temp.copy_first = true;
                 temp.drafts.assign(copy.begin(), copy.end());

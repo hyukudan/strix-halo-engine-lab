@@ -5,8 +5,10 @@
 // proposals after any confident prefix (including none), and copy-first chains that skip predictor
 // forwards. Every candidate still passes the exact target verifier.
 #include "strix/context_key_index.hpp"
+#include "strix/spec/lookup/uncoupled_copy.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -34,6 +36,9 @@ struct MtpContextDraftConfig {
     // Copy-first skips the predictor (~9.5 ms of a ~88 ms R8 cycle) and pays every rejected copy row, so it needs a
     // learned chain row acceptance of at least this (t36: rewrite-py-es 203/203 rows -2.4 %, json 621/701 +1.2 %).
     double chain_first_accept = 0.95;
+    // Optional replacement for the initial copy probe only. The verifier owns publication.
+    void (*copy_probe)(std::shared_ptr<lookup::UncoupledCopy>&, std::span<const std::uint32_t>,
+                       std::size_t, std::span<const std::uint32_t>, std::vector<std::uint32_t>&) = nullptr;
 };
 // An observe-only drafter (the source of wide copy proposals: propose_wide needs a unanimous anchor of at least
 // copy_anchor tokens, and its learned cells and edited transitions come only from such anchors) never reads what a
@@ -82,7 +87,8 @@ public:
         std::vector<double>& acceptance, double min_probability, double mtp_expected = -1.0);
     // Borrow the selected copy-first rows until the next drafter mutation (zero allocation).
     std::span<const std::uint32_t> begin_copy_cycle_view(std::uint32_t pending, std::size_t room,
-        std::vector<double>& acceptance, double min_probability, double mtp_expected = -1.0);
+        std::vector<double>& acceptance, double min_probability, double mtp_expected = -1.0,
+        std::span<const std::uint32_t> stops = {});
     // room is the total bounded candidate capacity, including any kept MTP prefix.
     // Also probes from pending alone, so a rejected MTP prefix cannot prevent learning.
     // copy/edit replaces the confident MTP prefix with a longer context span only when the span's expected
@@ -161,6 +167,8 @@ private:
     void push(std::uint32_t token);
     [[nodiscard]] static std::size_t cell(std::uint32_t suffix, bool unanimous, std::size_t row) noexcept;
     MtpContextDraftConfig config_;
+    bool copy_edit_first_;
+    std::shared_ptr<lookup::UncoupledCopy> copy_history_;
     std::vector<std::uint32_t> context_;
     // Ends of every min_suffix-token key in context_; longer suffixes are measured on its candidates.
     ContextKeyIndex index_;

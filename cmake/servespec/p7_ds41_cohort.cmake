@@ -16,3 +16,10 @@ if(TARGET strix-deepseek41-cohort-tests AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_include_directories(strix-deepseek41-cohort-tests PRIVATE tests/stubs/dist_communicator src)
     target_compile_definitions(strix-deepseek41-cohort-tests PRIVATE STRIX_DS41_TEST_PAIR)
 endif()
+
+strix_servespec_host_test(NAME strix-deepseek41-copy15-tests
+    SOURCES tests/deepseek41_copy15_tests.cpp
+    LIBS strix_spec)
+if(TARGET strix-deepseek41-copy15-tests)
+    target_include_directories(strix-deepseek41-copy15-tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
+endif()

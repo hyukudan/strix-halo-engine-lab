@@ -10,7 +10,8 @@ constexpr std::size_t kSuffixCells = 4; // suffix 2, 3, 4-7, 8+
 constexpr std::size_t kRowCells = 3;    // row 0, 1-2, 3+
 }
 MtpContextDraft::MtpContextDraft(MtpContextDraftConfig config)
-    : config_(config), index_(std::max<std::uint32_t>(config.min_suffix, 1U)) {
+    : config_(config), copy_edit_first_(config.copy_edit && !config.copy_probe),
+      index_(std::max<std::uint32_t>(config.min_suffix, 1U)) {
     if (config_.min_suffix < 1 || config_.max_suffix < config_.min_suffix || config_.max_suffix > 32 ||
         !config_.max_rows || config_.max_rows > 31U || !std::isfinite(config_.prior) ||
         !(config_.prior > 0.0 && config_.prior < 1.0) || !std::isfinite(config_.prior_weight) ||
@@ -26,6 +27,7 @@ std::size_t MtpContextDraft::cell(std::uint32_t suffix, bool unanimous, std::siz
     return (s * 2 + (unanimous ? 1 : 0)) * kRowCells + r;
 }
 void MtpContextDraft::reset(std::span<const std::uint32_t> prompt) {
+    copy_history_.reset();
     context_.clear(); index_.clear();
     right_.assign(kSuffixCells * 2 * kRowCells, config_.prior * config_.prior_weight);
     tried_.assign(kSuffixCells * 2 * kRowCells, config_.prior_weight);
@@ -130,9 +132,16 @@ void MtpContextDraft::lookup_into(std::span<const std::uint32_t> extra, std::siz
     suffix = n;
 }
 std::span<const std::uint32_t> MtpContextDraft::begin_copy_cycle_view(std::uint32_t pending, std::size_t room,
-    std::vector<double>& acceptance_out, double min_probability, double mtp_expected) {
+    std::vector<double>& acceptance_out, double min_probability, double mtp_expected,
+    std::span<const std::uint32_t> stops) {
     acceptance_out.clear();
-    if (!config_.copy_edit || !room) return {};
+    if (!copy_edit_first_ || !room) {
+        if (!room || !config_.copy_probe) return {};
+        if (!started_) { push(pending); started_ = true; }
+        config_.copy_probe(copy_history_, context_, room, stops, anchor_row_scratch_);
+        acceptance_out.assign(anchor_row_scratch_.size(), config_.prior);
+        return anchor_row_scratch_;
+    }
     if (!std::isfinite(min_probability) || min_probability < 0.0 || min_probability > 1.0)
         throw std::invalid_argument("MTP n-gram minimum probability is out of range");
     if (!started_) { push(pending); started_ = true; }

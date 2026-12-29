@@ -163,6 +163,7 @@ The tables below list the curated flags. The full list of environment variables 
 | `--no-prefix-cache`, `--no-prefix-disk`, `--prefix-cache-mb`, `--prefix-cache-dir` | deepseek serve | on | Prefix cache in RAM and on disk. | Smaller `--prefix-cache-mb` with less memory; move `--prefix-cache-dir` to fast storage. |
 | `--prefix-cache-ceiling-mb` | deepseek serve | 1024 MiB or `--prefix-cache-mb` | Host cache all servers of one user on a host may reserve; a request that does not fit fails at startup. | Raise it when two ranks share one host (at least twice `--prefix-cache-mb`). |
 | `--capacity`, `--slots` | minimax / deepseek serve | per model | Context per slot and number of slots. | Fewer slots or less capacity with less memory. |
+| `STRIX_DS41_COPY15=1` | DeepSeek V4.1 cohort | off | Try up to 15 history tokens before DSpark in eligible greedy context-draft rounds. The target verifies every proposal. | Unset or set to `0` to restore the usual copy selector. |
 | `--prefill-rows auto\|N` | deepseek serve | `auto` | Prefill piece size that fits both ranks after weights and drafter. | Set `N` when auto refuses, or to trade memory for prefill speed. |
 
 ### Prefill

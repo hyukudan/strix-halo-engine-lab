@@ -35,6 +35,7 @@
 #include "strix/spec/cost/acceptance_calibration.hpp"
 #include "strix/deepseek41/dspark/ds41_sampled.hpp"
 #include "strix/spec/lane/lane_speculation.hpp"
+#include "strix/spec/lookup/cohort_copy15_policy.hpp"
 #include "strix/spec/verify/pair_round.hpp"
 
 #include <algorithm>
@@ -718,6 +719,12 @@ private:
     dspark::Draft draft_{};
 };
 
+inline void bind_ds41_copy15(::strix::serve::CohortConfig& config, std::uint32_t draft_ranks) {
+    if (config.context_draft && draft_ranks != 0U && ::strix::env_flag_default_off("STRIX_DS41_COPY15")) {
+        config.draft.copy_probe = &lookup::cohort_copy15_probe;
+    }
+}
+
 // The shared decoder's scheduling data for DeepSeek: context drafts (the lane's own n-gram copies, the prompt-lookup
 // mechanism of the private lead) of at most max_draft per window; one prompt call reads the whole prompt (the device
 // prefill pieces it inside the call).
@@ -733,6 +740,7 @@ private:
     if (c.decode_route == ::strix::serve::DecodeRoute::automatic && c.draft_ranks != 0U && c.max_draft != 0U)
         config.make_native_draft_policy = [c] { return std::make_unique<Ds41NativeDraftPolicy>(c); };
     config.context_draft = c.context_draft && c.max_draft != 0U;
+    bind_ds41_copy15(config, c.draft_ranks);
     config.max_draft = c.max_draft;
     config.sampled_drafts = c.max_draft != 0U && dspark::sampled_enabled();
     config.price_mixed_rows = c.price_mixed_rows;
