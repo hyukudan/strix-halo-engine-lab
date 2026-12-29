@@ -54,6 +54,8 @@
 #include "hip/core/q8_soa_to_bf16.cuh"
 #include "hip/core/attn_splitkv_hip.cuh"
 #include "hip/core/nano_slot_kernels_hip.cuh"
+#include "strix/core/q8_fast_admission.hpp"
+#include "strix/core/q8_1_reuse_key.hpp"
 #include "core/act_q8_1.cuh"
 #include "moe_core/moe_q8_1.cuh"
 #include "models/nemochonk/flash_w4a16.cuh"
@@ -10775,6 +10777,11 @@ inline bool &moe_q8_1_turbo_default() {
 }
 
 #ifdef __HIPCC__
+inline bool q8_fast_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_Q8_FAST", false);
+    return enabled;
+}
+
 inline bool masked_t16_enabled() {
     static const bool enabled = strix::envcfg::flag("STRIX_NANO_MASKED_T16", false);
     return enabled;
@@ -11490,6 +11497,9 @@ struct NanoRunner {
 
 #ifdef __HIPCC__
     unsigned masked_decode_bm = 0U;
+    bool q8_fast_profile = false;
+    bool q8_fast_capable = false;
+    strix::core::Q8_1ReuseGuard q8_fast_reuse;
 
     std::pair<std::int8_t *, float *> q8_scratch(unsigned bm, unsigned k) {
         const size_t bytes = size_t(bm) * k;
@@ -12258,6 +12268,26 @@ struct NanoRunner {
         GgmlType type{};
         const void *w = st.mat_ptr(name, type);
 #ifdef __HIPCC__
+        // T=16 must be considered before the BLAS path. Never resize captured scratch.
+        if (type == GgmlType::Q8_0_SOA && q8_fast_profile && q8_fast_enabled()) {
+            namespace fast = strix::core::q8_fast;
+            namespace act = strix::core::act_q8_1;
+            static const bool force_bf16 = strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr;
+            const size_t capacity = pf.hip_x16_tmp ? pf.hip_x16_tmp->n * sizeof(_Float16) : 0U;
+            const size_t q_bytes = std::min(capacity, size_t(T) * k);
+            const fast::Request request{T, k, q_bytes, capacity - q_bytes, q8_fast_profile,
+                                        q8_fast_capable, true, false, force_bf16, false};
+            if (fast::admit(request) == fast::AdmissionReason::admitted) {
+                auto [q, scales] = q8_scratch(T, k);
+                // Scratch aliases other projections. No generation is published for reuse.
+                q8_fast_reuse.invalidate();
+                const auto dispatch = T == 8U ? act::dispatch_matmat_q8_0_soa_q8_1_t8
+                                              : act::dispatch_matmat_q8_0_soa_q8_1_t16;
+                dispatch(static_cast<const std::uint8_t *>(w), X, Y, q, scales, k, rows, clamp, stream,
+                         /*skip_quant=*/false);
+                return;
+            }
+        }
         if (masked_decode_bm && type == GgmlType::IU4_G64_SOA && k % 64U == 0U) {
             namespace act = strix::core::act_q8_1;
             auto [q, scales] = q8_scratch(masked_decode_bm, k);
@@ -17184,6 +17214,10 @@ inline int run_main(int argc, char **argv) {
     runner.prefill_chunk = std::max(1U, prefill_chunk);
     runner.profile_prefill = profile_prefill;
     runner.profile_decode = profile_decode;
+#ifdef __HIPCC__
+    runner.q8_fast_profile = profile == "fast" && dense_fmt == DenseFmt::Q8_0;
+    runner.q8_fast_capable = prop.warpSize == 32;
+#endif
     {
         const bool split_kv_default = (profile == "fast" || profile == "turbo");
         runner.split_kv_enabled = parse_strict_flag("STRIX_NANO_SPLIT_KV", split_kv_default);
