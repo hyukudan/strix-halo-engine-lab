@@ -746,10 +746,14 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
                 const ColumnTile ct = cols.tile(tile);
                 if (!detail::uni(ct.live ? 1U : 0U)) continue;
                 const auto st = s.open(tile, ct, c);
+                if constexpr (requires { s.put_fragment(st, row0, lane, nr, acc[t]); }) {
+                    s.put_fragment(st, row0, lane, nr, acc[t]);
+                } else {
 #pragma unroll
-                for (unsigned j = 0; j < 8U; ++j) {
-                    const unsigned r = row0 + 2U * j + (lane >> 4U);
-                    if (r < nr) s.put(st, r, acc[t][j]);
+                    for (unsigned j = 0; j < 8U; ++j) {
+                        const unsigned r = row0 + 2U * j + (lane >> 4U);
+                        if (r < nr) s.put(st, r, acc[t][j]);
+                    }
                 }
             }
         }
