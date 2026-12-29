@@ -1,4 +1,6 @@
 #pragma once
+#include "attn_core/alpha_skip_pv_share.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -7,7 +9,7 @@ namespace strix::attn_core::split_decode {
 // One 256-thread block per local query head. Interleaved K,V rows have
 // two scales each. The contiguous split schedule uses XOR and exports
 // unnormalized partials. The whole-row schedule uses down + broadcast.
-template<bool Partial>
+template<bool Partial, bool AlphaSkip = false>
 __device__ __forceinline__ void online_e4m3_256(
     const std::uint8_t* kv, const float* kv_scales, const float* q, float* out,
     unsigned begin, unsigned end, float inv_sqrt_d,
@@ -44,7 +46,15 @@ __device__ __forceinline__ void online_e4m3_256(
         const float score = __shfl_sync(0xffffffffU, dot, 0) * inv_sqrt_d;
 #endif
         const float new_max = fmaxf(m_max, score);
-        const float alpha = expf(m_max - new_max);
+        // The broadcast score makes this uniform. Keep the original max (including
+        // signed zero) and arithmetic for exceptional scores and empty prefixes.
+        float alpha;
+        if constexpr (AlphaSkip) {
+            const bool skip = alpha_skip_pv::can_skip_alpha(m_max, score);
+            alpha = skip ? 1.f : expf(m_max - new_max);
+        } else {
+            alpha = expf(m_max - new_max);
+        }
         const float beta = expf(score - new_max);
         const std::uint8_t *v_row = kv + (size_t(t) * 2U + 1U) * 256U;
         const float *v_sc = kv_scales + (size_t(t) * 2U + 1U) * 2U;
@@ -87,12 +97,147 @@ __device__ __forceinline__ void online_e4m3_256(
     }
 }
 
-template<bool Partial>
+template<bool Partial, bool AlphaSkip = false>
 __device__ __forceinline__ void online_e4m3_256(
     const std::uint8_t* kv, const float* kv_scales, const float* q, float* out,
     unsigned begin, unsigned end, float inv_sqrt_d, float* maximum = nullptr, float* mass = nullptr) {
     __shared__ float s_m[8], s_l[8], s_o[8][256];
-    online_e4m3_256<Partial>(kv, kv_scales, q, out, begin, end, inv_sqrt_d, s_m, s_l, s_o, maximum, mass);
+    online_e4m3_256<Partial, AlphaSkip>(kv, kv_scales, q, out, begin, end, inv_sqrt_d, s_m, s_l, s_o, maximum, mass);
+}
+
+inline constexpr unsigned kHeadDim = 256U;
+inline constexpr unsigned kWarpsPerBlock = 8U;
+inline constexpr unsigned kThreadsPerBlock = 256U;
+inline constexpr unsigned kDefaultSplits = 16U;
+inline constexpr unsigned kMaxSplits = 32U;
+
+// Stage 1: Compute per-split online softmax state (m, l, o[256]) for one (head, split, token).
+// Grid:  dim3(attn_heads, num_splits, T)
+// Block: 256 threads (8 warps of 32 lanes; each lane owns 8 dims: lane + 32*k, k=0..7)
+template <bool AlphaSkip>
+__global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_d256_kernel(
+    const std::uint8_t* __restrict__ kv,
+    const float* __restrict__ kv_scales,
+    const float* __restrict__ q_b,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    float* __restrict__ partial_o,
+    const unsigned* __restrict__ d_pos0,
+    unsigned attn_heads,
+    unsigned num_splits) {
+    namespace sf = ::strix::weight::scalar_float;
+
+    const unsigned h = blockIdx.x;
+    const unsigned s = blockIdx.y;
+    const unsigned tok = blockIdx.z;
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31U;
+
+    const unsigned n = *d_pos0 + tok + 1U;
+    const unsigned chunk = (n + num_splits - 1U) / num_splits;
+    const unsigned t_begin = s * chunk;
+    const unsigned t_end = (t_begin + chunk < n) ? (t_begin + chunk) : n;
+
+    const size_t ml_idx = (size_t(tok) * attn_heads + h) * num_splits + s;
+    const size_t o_base = ml_idx * kHeadDim;
+
+    if (t_begin >= t_end) {
+        if (tid == 0U) {
+            partial_m[ml_idx] = -sf::u2f(0x7f800000U);
+            partial_l[ml_idx] = 0.0f;
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) partial_o[o_base + lane + k * 32U] = 0.0f;
+        return;
+    }
+
+    static_assert(kThreadsPerBlock == 256 && kWarpsPerBlock == 8 && kHeadDim == 256);
+    const float* q = q_b + size_t(tok) * attn_heads * kHeadDim + h * kHeadDim;
+    strix::attn_core::split_decode::online_e4m3_256<true, AlphaSkip>(
+        kv, kv_scales, q, partial_o + o_base, t_begin, t_end, 0.0625f,
+        partial_m + ml_idx, partial_l + ml_idx);
+}
+
+// Stage 2: Deterministic ascending split merge (s = 0..num_splits-1) for online softmax.
+// Grid:  dim3(attn_heads, T)
+// Block: 256 threads (1 thread per head dimension col = threadIdx.x)
+template <unsigned MaxSplits, bool Share>
+__global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_merge_d256_kernel(
+    const float* __restrict__ partial_m,
+    const float* __restrict__ partial_l,
+    const float* __restrict__ partial_o,
+    float* __restrict__ out_b,
+    unsigned attn_heads,
+    unsigned num_splits) {
+    namespace sf = ::strix::weight::scalar_float;
+
+    const unsigned h = blockIdx.x;
+    const unsigned tok = blockIdx.y;
+    const unsigned col = threadIdx.x;
+
+    const size_t ml_base = (size_t(tok) * attn_heads + h) * num_splits;
+    const size_t o_base = ml_base * kHeadDim;
+
+    float gm = -sf::u2f(0x7f800000U);
+    for (unsigned s = 0U; s < num_splits; ++s) {
+        if (partial_l[ml_base + s] > 0.0f) gm = fmaxf(gm, partial_m[ml_base + s]);
+    }
+
+    // One producer per split. Share only the coefficient so each column
+    // retains its ascending FP32 mass and numerator accumulation.
+    __shared__ float coeff[MaxSplits];
+    if constexpr (Share) {
+        static_assert(MaxSplits <= kThreadsPerBlock);
+        if (col < num_splits && partial_l[ml_base + col] > 0.0f)
+            coeff[col] = expf(partial_m[ml_base + col] - gm);
+        __syncthreads();
+    }
+
+    float gl = 0.0f;
+    float go = 0.0f;
+    for (unsigned s = 0U; s < num_splits; ++s) {
+        const float ls = partial_l[ml_base + s];
+        if (ls > 0.0f) {
+            const float sc = Share ? coeff[s] : expf(partial_m[ml_base + s] - gm);
+            gl += ls * sc;
+            go = fmaf(partial_o[o_base + size_t(s) * kHeadDim + col], sc, go);
+        }
+    }
+
+    float* out = out_b + size_t(tok) * attn_heads * kHeadDim + h * kHeadDim;
+    out[col] = go / gl;
+}
+
+template <typename Stream>
+inline void launch_splitkv_d256(
+    const std::uint8_t* kv,
+    const float* kv_scales,
+    const float* q_b,
+    float* out_b,
+    float* partial_m,
+    float* partial_l,
+    float* partial_o,
+    const unsigned* d_pos0,
+    unsigned attn_heads,
+    unsigned T,
+    unsigned num_splits,
+    Stream stream) {
+    if (num_splits == 0U) num_splits = kDefaultSplits;
+    if (num_splits > kMaxSplits) num_splits = kMaxSplits;
+    if (envcfg::attn_alpha_skip()) {
+        attn_splitkv_d256_kernel<true><<<dim3(attn_heads, num_splits, T), kThreadsPerBlock, 0, stream>>>(
+            kv, kv_scales, q_b, partial_m, partial_l, partial_o, d_pos0, attn_heads, num_splits);
+    } else {
+        attn_splitkv_d256_kernel<false><<<dim3(attn_heads, num_splits, T), kThreadsPerBlock, 0, stream>>>(
+            kv, kv_scales, q_b, partial_m, partial_l, partial_o, d_pos0, attn_heads, num_splits);
+    }
+    if (envcfg::attn_split_merge_share()) {
+        attn_splitkv_merge_d256_kernel<kMaxSplits, true><<<dim3(attn_heads, T), kThreadsPerBlock, 0, stream>>>(
+            partial_m, partial_l, partial_o, out_b, attn_heads, num_splits);
+    } else {
+        attn_splitkv_merge_d256_kernel<kMaxSplits, false><<<dim3(attn_heads, T), kThreadsPerBlock, 0, stream>>>(
+            partial_m, partial_l, partial_o, out_b, attn_heads, num_splits);
+    }
 }
 
 }  // namespace strix::attn_core::split_decode

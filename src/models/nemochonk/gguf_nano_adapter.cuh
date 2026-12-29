@@ -8480,6 +8480,7 @@ inline void launch_mqa_fa_sm120(const Byte *kv, const float *kv_scales, const fl
 // Warp-parallel online-softmax attention: 8 warps process 8 KV tokens simultaneously with ZERO
 // inner-loop __syncthreads(), then merge (m, l, o) across warps ONCE at the end!
 // Specialized fast path for d == 256 (8 floats per lane).
+template<bool AlphaSkip>
 __global__ void attn_prefill_dense_batch_dev_kernel(const Byte *__restrict__ kv, const float *__restrict__ kv_scales,
                                                     const float *__restrict__ q_b, float *__restrict__ out_b,
                                                     const unsigned *__restrict__ d_pos0, unsigned attn_heads,
@@ -8493,7 +8494,7 @@ __global__ void attn_prefill_dense_batch_dev_kernel(const Byte *__restrict__ kv,
     float *out = out_b + size_t(tok) * attn_heads * d + h * d;
 
     if (d == 256U) {
-        strix::attn_core::split_decode::online_e4m3_256<false>(kv, kv_scales, q, out, 0U, n, inv_sqrt_d);
+        strix::attn_core::split_decode::online_e4m3_256<false, AlphaSkip>(kv, kv_scales, q, out, 0U, n, inv_sqrt_d);
         return;
     }
 
@@ -8549,8 +8550,13 @@ struct DeviceAttnCache {
         const unsigned eff_m = (idx_m == 0xffffffffU) ? m : idx_m;
         attn_cache_append_batch_dev_kernel<<<1, 96, 0, stream>>>(kv.p, kv_scales.p, index.p, index_scales.p,
                                                                  k, v, idx_k, d_pos, d, eff_m);
-        attn_prefill_dense_batch_dev_kernel<<<dim3(attn_heads, 1), 256, d * sizeof(float), stream>>>(
-            kv.p, kv_scales.p, q, out, d_pos, attn_heads, d);
+        if (strix::envcfg::attn_alpha_skip()) {
+            attn_prefill_dense_batch_dev_kernel<true><<<dim3(attn_heads, 1), 256, d * sizeof(float), stream>>>(
+                kv.p, kv_scales.p, q, out, d_pos, attn_heads, d);
+        } else {
+            attn_prefill_dense_batch_dev_kernel<false><<<dim3(attn_heads, 1), 256, d * sizeof(float), stream>>>(
+                kv.p, kv_scales.p, q, out, d_pos, attn_heads, d);
+        }
     }
 };
 
@@ -10481,10 +10487,8 @@ struct NanoRunner {
 #endif
         std::unique_ptr<gpu::Buffer<float>> dense_act;
         std::unique_ptr<gpu::Buffer<float>> attn_q, attn_k, attn_v, attn_out, idx_k;
-#ifdef __HIPCC__
         std::unique_ptr<gpu::Buffer<float>> attn_splitkv_m, attn_splitkv_l, attn_splitkv_o;
         unsigned attn_splitkv_cap_t = 0;
-#endif
         std::unique_ptr<gpu::Buffer<float>> moe_z, moe_mixed, moe_up, moe_logits, moe_weights, moe_act, moe_slots;
         std::unique_ptr<gpu::Buffer<float>> shexp_act, shexp_out;
         std::unique_ptr<gpu::Buffer<unsigned>> d_tok_ids, moe_ids, counts, offsets, cursors,
@@ -10686,16 +10690,23 @@ struct NanoRunner {
                 pf.hip_a4_base = std::make_unique<gpu::Buffer<float>>(bb);
             pf.hip_a4_cache.invalidate();
         }
-        if (split_kv_enabled && cfg.head_dim == strix::hip::core::attn_splitkv::kHeadDim) {
+#endif
+        // Preserve the recorded policy. CUDA previously used whole rows even
+        // when the HIP split policy defaulted on. Require explicit admission.
+        bool allocate_splits = split_kv_enabled;
+#ifndef __HIPCC__
+        const char* requested = strix::envcfg::lookup_unrecorded("STRIX_NANO_SPLIT_KV");
+        allocate_splits = allocate_splits && requested && *requested && strix::envcfg::attn_split_merge_share();
+#endif
+        if (allocate_splits && cfg.head_dim == strix::attn_core::split_decode::kHeadDim) {
             const unsigned t_sk = std::min<unsigned>(max_t, 16U);
-            const size_t n_ml = size_t(t_sk) * local_attn_heads * strix::hip::core::attn_splitkv::kDefaultSplits;
+            const size_t n_ml = size_t(t_sk) * local_attn_heads * strix::attn_core::split_decode::kDefaultSplits;
             pf.attn_splitkv_m = std::make_unique<gpu::Buffer<float>>(n_ml);
             pf.attn_splitkv_l = std::make_unique<gpu::Buffer<float>>(n_ml);
             pf.attn_splitkv_o = std::make_unique<gpu::Buffer<float>>(
-                n_ml * strix::hip::core::attn_splitkv::kHeadDim);
+                n_ml * strix::attn_core::split_decode::kHeadDim);
             pf.attn_splitkv_cap_t = t_sk;
         }
-#endif
         pf.moe_z = std::make_unique<gpu::Buffer<float>>(T * cfg.latent);
         pf.moe_mixed = std::make_unique<gpu::Buffer<float>>(T * cfg.latent);
         pf.moe_up = std::make_unique<gpu::Buffer<float>>(T * H);
@@ -12469,17 +12480,19 @@ struct NanoRunner {
                 ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, T, AH);
             gpu::check(STRIX_GN_API(GetLastError)());
         } else {
-#ifdef __HIPCC__
-            if (!multislot && split_kv_enabled && ac.d == strix::hip::core::attn_splitkv::kHeadDim &&
+            if (!multislot && split_kv_enabled && ac.d == strix::attn_core::split_decode::kHeadDim &&
                 T <= pf.attn_splitkv_cap_t && pf.attn_splitkv_m && pf.attn_splitkv_l && pf.attn_splitkv_o) {
-                strix::hip::core::attn_splitkv::launch_splitkv_d256(
+                strix::attn_core::split_decode::launch_splitkv_d256(
                     ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
                     pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
-                    d_pos0, AH, T, strix::hip::core::attn_splitkv::kDefaultSplits, stream);
-            } else
-#endif
-            attn_prefill_dense_batch_dev_kernel<<<dim3(AH, T), 256, ac.d * sizeof(float), stream>>>(
-                ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, AH, ac.d);
+                    d_pos0, AH, T, strix::attn_core::split_decode::kDefaultSplits, stream);
+            } else if (strix::envcfg::attn_alpha_skip()) {
+                attn_prefill_dense_batch_dev_kernel<true><<<dim3(AH, T), 256, ac.d * sizeof(float), stream>>>(
+                    ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, AH, ac.d);
+            } else {
+                attn_prefill_dense_batch_dev_kernel<false><<<dim3(AH, T), 256, ac.d * sizeof(float), stream>>>(
+                    ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, AH, ac.d);
+            }
         }
         }
         pf_prof.attn_dense_ms += prof_mark();
