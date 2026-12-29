@@ -4667,16 +4667,16 @@ class FlashFastCudaRunner {
         if (!adaptive_mtp_enabled_) return;
         adaptive_mtp_planner_.observe_round(drafted_k, accepted, total_draft_ms, verify_ms, rollback_ms);
     }
-    void warm_mtp_kv_from_ver_hidden(unsigned ver_row, unsigned token_id, unsigned pos) {
+    void warm_mtp_kv_from_ver_hidden(unsigned ver_row, unsigned pos) {
         if (!mtp_ || !mtp_->dsa) return;
         auto &d = *mtp_->dsa;
         if (pos >= cap_)
             throw std::runtime_error("MTP KV cache capacity exceeded");
-        ensure_scratch(1U);
-        load_emb_t1_to_host(token_id);
-        d_emb_bf16_.upload(h_emb_bf16_pin_.ptr, kD, stream_);
+        // Immediately after full acceptance, eager and graph verify both retain
+        // the next token's BF16 row. The next draft overwrites it on stream_.
+        const auto *accepted_emb = d_emb_bf16_.ptr + std::size_t(ver_row + 1U) * kD;
         init_lanes_bf16_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
-            d_emb_bf16_.ptr, d_lanes_.ptr, kD, 1U);
+            accepted_emb, d_lanes_.ptr, kD, 1U);
         do_norm(d_lanes_.ptr, d_eh_e_.ptr, mtp_->norm_e, nullptr, kD, 1U, 1e-5f);
         do_norm(hidden_ptr(ver_row), d_eh_h_.ptr, mtp_->norm_h, nullptr, kD, 1U, 1e-5f);
         concat_eh_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
@@ -5143,7 +5143,7 @@ class FlashFastCudaRunner {
             if (L.dsa)
                 L.dsa->used -= (total - kept);
         }
-        gpu::check(cudaStreamSynchronize(stream_));
+        // Subsequent state reads are ordered on stream_ (including digest copies).
         last_row_ = kept - 1U;
     }
 
