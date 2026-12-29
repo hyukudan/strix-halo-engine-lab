@@ -476,6 +476,10 @@ int run(int argc, char** argv) {
     gn::NanoRunner runner(set.cfg, opts.ctx, opts.use_graph, /*max_batch=*/std::max(16U, opts.slots));
     runner.prefill_chunk = std::max(1U, opts.prefill_chunk);
 #ifdef __HIPCC__
+    // Match HIP CLI dispatch before scratch sizing and graph capture.
+    // The enabled() helpers still honor explicit environment overrides.
+    gn::t8_q8_1_turbo_default() = opts.profile == "turbo";
+    gn::moe_q8_1_turbo_default() = opts.profile == "turbo";
     hipDeviceProp_t prop{};
     gpu::check(STRIX_NANO_SERVE_API(GetDeviceProperties)(&prop, opts.device));
     runner.init_q8_fast(opts.profile, opts.dense_fmt, prop);
@@ -613,6 +617,8 @@ int run(int argc, char** argv) {
            << ",split_kv=" << (runner.split_kv_enabled ? 1 : 0)
            << ",skip_idx=" << (runner.skip_indexer ? 1 : 0)
            << ",hc_f16_out=" << (hc_f16_out ? 1 : 0)
+           << ",t8_q8_1=" << gn::t8_q8_1_enabled()
+           << ",moe_q8_1=" << gn::moe_q8_1_enabled()
            << ",wmma_decode=" << (gn::wmma_decode_enabled() ? 1 : 0)
            << ",bf16_band128=" << (gn::bf16_band128_enabled() ? 1 : 0)
            << ",prefill_chunk=" << runner.prefill_chunk
@@ -651,6 +657,8 @@ int run(int argc, char** argv) {
         status.set("split_kv", sv::Json(runner.split_kv_enabled));
         status.set("skip_indexer", sv::Json(runner.skip_indexer));
         status.set("hc_f16_out", sv::Json(hc_f16_out));
+        status.set("t8_q8_1", sv::Json(gn::t8_q8_1_enabled()));
+        status.set("moe_q8_1", sv::Json(gn::moe_q8_1_enabled()));
         status.set("wmma_decode", sv::Json(gn::wmma_decode_enabled()));
         status.set("bf16_band128", sv::Json(gn::bf16_band128_enabled()));
         status.set("hipblas", sv::Json(use_hipblas));

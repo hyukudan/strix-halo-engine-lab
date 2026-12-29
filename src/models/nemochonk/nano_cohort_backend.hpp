@@ -14,7 +14,7 @@
 //      * 1 active lane  -> copy slot -> single state, forward_batch_device(1)
 //                          (reuses decode_graph), argmax_single_device, copy back.
 //      * 2+ active lanes -> forward_multislot_device(width = max_lane + 1)
-//                          (reuses multislot_decode_graph when width == slots),
+//                          (graphs full width and stable small HIP batches),
 //                          argmax_batch_device(width). Free gap slots < width
 //                          receive dummy (tok=0, pos=0) and are reset on their
 //                          next prefill(..., first=true). If any inactive gap
@@ -482,7 +482,6 @@ private:
     struct GraphBufferSnapshot {
         const void* pf_lanes = nullptr;
         const void* pf_w_bf16_tmp = nullptr;
-        const void* pf_y_cat = nullptr;
 #ifdef __HIPCC__
         const void* hip_x16_tmp = nullptr;
         const void* hip_x16_act = nullptr;
@@ -494,6 +493,7 @@ private:
         std::array<const void*, gn::CublasCtx::kMoeStreams> cublas_moe_c_bf16{};
 #endif
 #else
+        const void* pf_y_cat = nullptr;
         const void* gdp_wy_w = nullptr;
 #endif
         bool operator==(const GraphBufferSnapshot&) const = default;
@@ -503,7 +503,6 @@ private:
         GraphBufferSnapshot s{};
         s.pf_lanes = runner_.pf.lanes ? runner_.pf.lanes->p : nullptr;
         s.pf_w_bf16_tmp = runner_.pf.w_bf16_tmp ? runner_.pf.w_bf16_tmp->p : nullptr;
-        s.pf_y_cat = runner_.pf_y_cat ? runner_.pf_y_cat->p : nullptr;
 #ifdef __HIPCC__
         s.hip_x16_tmp = runner_.pf.hip_x16_tmp ? runner_.pf.hip_x16_tmp->p : nullptr;
         s.hip_x16_act = runner_.pf.hip_x16_act ? runner_.pf.hip_x16_act->p : nullptr;
@@ -517,6 +516,7 @@ private:
         }
 #endif
 #else
+        s.pf_y_cat = runner_.pf_y_cat ? runner_.pf_y_cat->p : nullptr;
         s.gdp_wy_w = runner_.pf.gdp_wy_W ? runner_.pf.gdp_wy_W->p : nullptr;
 #endif
         return s;
@@ -762,24 +762,30 @@ private:
             // buffers (pf.w_bf16_tmp, pf_y_cat, fp8_soa_cache, hip_x16_tmp/act, cublas.c_bf16)
             // are allocated outside stream capture; invalidate and re-capture if a subsequent
             // prefill reallocates any tracked scratch buffer.
-            if (runner_.use_graph && width == slots_) {
-                if (slots_ > 8U && !multislot_graph_warmed_) {
+            bool graph_width = width == slots_;
+#ifdef __HIPCC__
+            // Avoid evicting the full graph for a single admission/tail step.
+            // Keep the actual width so trailing live lanes are never touched.
+            graph_width |= width <= 8U && width == previous_width_;
+            previous_width_ = width;
+#endif
+            if (runner_.use_graph && graph_width) {
+                if (width > 8U && !multislot_graph_warmed_) {
                     runner_.forward_multislot_device(width, runner_.d_pos_slots->p);
                     runner_.argmax_batch_device(runner_.pf.h_all->p, width);
                     multislot_graph_warmed_ = true;
                 } else {
                     const auto snap = snapshot_graph_buffers();
                     if (runner_.multislot_decode_graph.captured &&
-                        (!multislot_graph_ptrs_valid_ || snap != multislot_graph_ptrs_)) {
+                        (multislot_graph_width_ != width || snap != multislot_graph_ptrs_)) {
                         runner_.multislot_decode_graph.reset();
-                        multislot_graph_ptrs_valid_ = false;
                     }
                     runner_.multislot_decode_graph.launch(runner_.stream, [&]() {
                         runner_.forward_multislot_device(width, runner_.d_pos_slots->p);
                         runner_.argmax_batch_device(runner_.pf.h_all->p, width);
                     });
                     multislot_graph_ptrs_ = snapshot_graph_buffers();
-                    multislot_graph_ptrs_valid_ = true;
+                    multislot_graph_width_ = width;
                 }
             } else {
                 runner_.forward_multislot_device(width, runner_.d_pos_slots->p);
@@ -824,7 +830,10 @@ private:
     GraphBufferSnapshot decode_graph_ptrs_{};
     bool decode_graph_ptrs_valid_ = false;
     GraphBufferSnapshot multislot_graph_ptrs_{};
-    bool multislot_graph_ptrs_valid_ = false;
+    unsigned multislot_graph_width_ = 0U;
+#ifdef __HIPCC__
+    unsigned previous_width_ = 0U;
+#endif
     bool multislot_graph_warmed_ = false;
     std::size_t last_group_count_ = 0U;
 };
