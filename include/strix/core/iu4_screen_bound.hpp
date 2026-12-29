@@ -5,10 +5,23 @@
 
 #include <vector>
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define STRIX_IU4_SCREEN_HD __host__ __device__
+#else
+#define STRIX_IU4_SCREEN_HD
+#endif
+
 namespace strix::core::iu4_screen {
 
 inline constexpr std::size_t group = 64;
 inline constexpr float infinity = std::numeric_limits<float>::infinity();
+
+STRIX_IU4_SCREEN_HD inline double group_bound(const float* x) {
+    double sum = 0;
+    for (std::size_t i = 0; i < group; ++i)
+        sum += 8.0 * ::fabs(static_cast<double>(x[i]));
+    return sum;
+}
 
 // Host screen for the FP32 activation route only. Each signed nibble has
 // magnitude <= 8. Bound the unscaled dot too: even a zero scale cannot
@@ -17,8 +30,8 @@ inline std::vector<double> group_bounds(std::span<const float> x) {
     if (x.empty() || x.size() % group)
         throw std::invalid_argument("IU4 requires complete G64 groups");
     std::vector<double> sums(x.size() / group);
-    for (std::size_t i = 0; i < x.size(); ++i)
-        sums[i / group] += 8.0 * std::abs(static_cast<double>(x[i]));
+    for (std::size_t i = 0; i < sums.size(); ++i)
+        sums[i] = group_bound(x.data() + i * group);
     return sums;
 }
 
@@ -26,23 +39,31 @@ inline std::vector<double> group_bounds(std::span<const float> x) {
 // reduction). 8K*u dominates gamma(4K), including FP64 summation error.
 // Allow FTZ of inputs and intermediates: charge 8 * max_half * min_normal
 // per operation, doubled for subsequent rounding. Keep 2x overflow headroom.
-inline LogitBounds row_bounds(std::span<const double> sums,
-                              std::span<const std::uint16_t> scales) {
+inline constexpr double limit = std::numeric_limits<float>::max() / 2.0;
+inline constexpr double min_normal = std::numeric_limits<float>::min();
+
+STRIX_IU4_SCREEN_HD inline LogitBounds row_bounds(const double* sums, std::size_t groups,
+                                                 const std::uint16_t* scales) {
     constexpr LogitBounds invalid{-infinity, infinity};
-    constexpr double limit = std::numeric_limits<float>::max() / 2.0;
-    if (sums.empty() || sums.size() > 1024 || scales.size() != sums.size()) return invalid;
+    if (!groups || groups > 1024) return invalid;
     double magnitude = 0;
-    for (std::size_t i = 0; i < sums.size(); ++i) {
+    for (std::size_t i = 0; i < groups; ++i) {
         if (!(sums[i] >= 0 && sums[i] <= limit)) return invalid;
         const float scale = numeric::f16_bits::f16_bits_to_f32(scales[i]);
-        magnitude += sums[i] * std::abs(scale);
+        magnitude += sums[i] * ::fabsf(scale);
     }
     if (!(magnitude <= limit)) return invalid;
-    const double operations = static_cast<double>(4 * group * sums.size());
-    const double bound = magnitude * (1 + operations * std::numeric_limits<float>::epsilon())
-                       + operations * 16 * 65504 * std::numeric_limits<float>::min();
-    const float upper = std::nextafter(static_cast<float>(bound), infinity);
+    const double operations = static_cast<double>(4 * group * groups);
+    const double bound = magnitude * (1 + operations * screen_detail::eps)
+                       + operations * 16 * 65504 * min_normal;
+    const float upper = ::nextafterf(static_cast<float>(bound), infinity);
     return {-upper, upper};
+}
+
+inline LogitBounds row_bounds(std::span<const double> sums,
+                              std::span<const std::uint16_t> scales) {
+    if (scales.size() != sums.size()) return {-infinity, infinity};
+    return row_bounds(sums.data(), sums.size(), scales.data());
 }
 
 // Row-major SOA scale tail, one binary16 per group. Supply the incumbent
@@ -69,3 +90,5 @@ ScreenedArgmax top1(std::span<const float> x, std::span<const std::uint16_t> sca
 }
 
 } // namespace strix::core::iu4_screen
+
+#undef STRIX_IU4_SCREEN_HD
