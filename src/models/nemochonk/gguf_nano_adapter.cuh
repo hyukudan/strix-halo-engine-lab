@@ -7494,7 +7494,7 @@ __global__ void gdp_conv_silu_batch_kernel(float *__restrict__ history, const fl
             p[TCONV - 1] = inp;
 #pragma unroll
             for (int t = 0; t < TCONV; ++t) a = fmaf(p[t], w[t], a);
-            x_conv_b[size_t(first + trow) * heads * W + c] = a / (1.f + expf(-a));
+            x_conv_b[size_t(first + trow) * heads * W + c] = a / (1.f + __expf(-a));
             // Full acceptance keeps live history. Only partial prefixes roll back.
             if (snap_hist && tok + 1U < n_tok) {
                 float *dh = snap_hist + size_t(tok) * snap_stride_hist + c * TCONV;
