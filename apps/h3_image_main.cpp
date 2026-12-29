@@ -692,7 +692,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         if(a.attn_2p15) forward.set_attn_score_limit(b::kAttnScoreLimitExtended);
         text=forward.refine_text(text.data(),text_len,attention);
         std::unique_ptr<b::SparseAccel> sparse;
-        if(a.fast_sparse) { sparse=std::make_unique<b::SparseAccel>(0.75F,1,2,"39-42"); b::AccelOptions opt; opt.sparse=sparse.get();forward.set_accel(opt);forward.reset_accel_run(); }
+        if(a.fast_sparse) { sparse=std::make_unique<b::SparseAccel>(0.75F,1,2,"39-42"); b::AccelOptions opt; opt.sparse=sparse.get();forward.set_accel(opt); }
         // fused fc1+SwiGLU where the operand allows (int8_convrot), else fc1+K5
         if(linear_owner) linear_owner->set_max_rows(L.seq_len); else linear_owner=std::make_unique<b::GemmDeviceLinear>(L.seq_len);
         auto& linear=*linear_owner;

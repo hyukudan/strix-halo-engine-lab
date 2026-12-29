@@ -5,6 +5,7 @@
 #include <hip/hip_runtime.h>  // first: the device builtins used by the gemm reference header
 
 #include "h3/block/device_forward.hpp"
+#include "h3/block/accel_run.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -422,7 +423,7 @@ void DeviceForward::set_accel(const AccelOptions& o) {
     if (!o.fbc) impl_->fbc.reset();
 }
 void DeviceForward::reset_accel_run() {
-    if (impl_->fbc) impl_->fbc->reset();
+    detail::reset_accel_run(*impl_);
 }
 
 StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, const ForwardPlan& p, const StreamInputs& in,
