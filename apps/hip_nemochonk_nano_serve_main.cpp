@@ -520,6 +520,9 @@ int run(int argc, char** argv) {
     const bool http_k1 = opts.slots > 1U && runner.mtp_drafter != nullptr;
     const unsigned verify_rows = runner.mtp_drafter ? 2U * opts.slots : 1U;
 
+    const bool compact = runner.mtp_drafter && gn::compact_mtp_drafter(opts.profile);
+    const auto draft_fmt = compact ? gn::DenseFmt::IU4 : gn::DenseFmt::BF16;
+    const unsigned shortlist_k = compact ? gn::kDraftShortlist : 0U;
 #ifdef __HIPCC__
     if (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_SOA")) {
         runner.store.split_all_mxfp4_to_soa(runner.stream, "Main");
@@ -540,6 +543,7 @@ int run(int argc, char** argv) {
         runner.store.quantize_output_head_q8(runner.stream, set.cfg.vocab);
         if (!opts.screen_bits_set) eff_screen_bits = 6U;
     }
+    gn::setup_mtp_drafter(runner, set, draft_fmt, shortlist_k, {});
     apply_default_prefill_chunk(runner, opts.ctx, opts.prefill_chunk_set);
     runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, verify_rows));
     if (opts.slots >= 2U) {
@@ -553,6 +557,7 @@ int run(int argc, char** argv) {
 #else
     const gn::HeadFmt eff_head_fmt = opts.head_fmt;
     const unsigned eff_screen_bits = opts.screen_bits;
+    gn::setup_mtp_drafter(runner, set, draft_fmt, shortlist_k, {});
     apply_default_prefill_chunk(runner, opts.ctx, opts.prefill_chunk_set);
     runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, verify_rows));
     if (opts.slots >= 2U) {
@@ -622,6 +627,8 @@ int run(int argc, char** argv) {
            << ",hfmt=" << gn::head_fmt_name(eff_head_fmt)
            << ",screen_bits=" << eff_screen_bits
            << ",mtp=" << (runner.mtp_drafter ? 1 : 0)
+           << ",draft_fmt=" << (runner.mtp_drafter ? gn::dense_fmt_name(draft_fmt) : "off")
+           << ",draft_shortlist_k=" << runner.draft_shortlist_k
            << ",split_kv=" << (runner.split_kv_enabled ? 1 : 0)
            << ",skip_idx=" << (runner.skip_indexer ? 1 : 0)
            << ",hc_f16_out=" << (hc_f16_out ? 1 : 0)
@@ -658,7 +665,7 @@ int run(int argc, char** argv) {
         if (runner.mtp_drafter) mem.weights_bytes += runner.mtp_drafter->store.total_bytes;
         return std::optional<sv::DeviceMemoryStatus>(mem);
     };
-    config.status_extra = [&runner, &opts, eff_head_fmt, eff_screen_bits, hc_f16_out, use_hipblas](sv::Json& status) {
+    config.status_extra = [&runner, &opts, draft_fmt, eff_head_fmt, eff_screen_bits, hc_f16_out, use_hipblas](sv::Json& status) {
         status.set("model_family", sv::Json("nemochonk"));
         status.set("ctx", sv::Json(static_cast<std::uint64_t>(opts.ctx)));
         status.set("prefill_chunk", sv::Json(static_cast<std::uint64_t>(runner.prefill_chunk)));
@@ -674,6 +681,8 @@ int run(int argc, char** argv) {
         status.set("head_fmt", sv::Json(std::string(gn::head_fmt_name(eff_head_fmt))));
         status.set("screen_bits", sv::Json(static_cast<std::uint64_t>(eff_screen_bits)));
         status.set("mtp", sv::Json(runner.mtp_drafter != nullptr));
+        status.set("draft_fmt", sv::Json(std::string(runner.mtp_drafter ? gn::dense_fmt_name(draft_fmt) : "off")));
+        status.set("draft_shortlist_k", sv::Json(static_cast<std::uint64_t>(runner.draft_shortlist_k)));
         status.set("use_graph", sv::Json(runner.use_graph));
         if (opts.slots >= 2U) {
             status.set("slots", sv::Json(static_cast<std::uint64_t>(opts.slots)));

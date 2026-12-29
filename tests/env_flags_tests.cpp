@@ -178,6 +178,8 @@ int main() {
         for (const char* v : {"1", "true", "TRUE", "True", "tRuE", "on", "ON", "On", "yes", "YES", "Yes"}) {
             if (put_strict(v) != 0) return 2;
             check(strix::envcfg::strict_flag(strict_key, false) == true);
+            check(strix::envcfg::flag(strict_key, false) == true);
+            check(strix::envcfg::flag(strict_key, false, strix::EnvFlagMatch::exact) == true);
             check(strix::envcfg::strict_flag(strict_key, true) == true);
             const auto* e = find_strict();
             check(e && e->set && e->value == "1");
@@ -186,6 +188,8 @@ int main() {
         for (const char* v : {"0", "false", "FALSE", "False", "fAlSe", "off", "OFF", "Off", "no", "NO", "No"}) {
             if (put_strict(v) != 0) return 2;
             check(strix::envcfg::strict_flag(strict_key, true) == false);
+            check(strix::envcfg::flag(strict_key, true) == false);
+            check(strix::envcfg::flag(strict_key, true, strix::EnvFlagMatch::exact) == false);
             check(strix::envcfg::strict_flag(strict_key, false) == false);
             const auto* e = find_strict();
             check(e && e->set && e->value == "0");
