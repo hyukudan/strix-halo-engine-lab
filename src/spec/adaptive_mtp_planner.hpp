@@ -51,6 +51,14 @@ struct AdaptiveMtpConfig {
     unsigned probe_interval = 0U;
 };
 
+// For callers that maintain draft state even during target-only rounds.
+inline AdaptiveMtpConfig probing_mtp_config(unsigned max_k) {
+    AdaptiveMtpConfig cfg;
+    cfg.max_k = max_k;
+    cfg.probe_interval = 32U;
+    return cfg;
+}
+
 struct AdaptiveMtpEstimate {
     unsigned k = 0U;
     double expected_accepted = 0.0;
