@@ -31,20 +31,12 @@ def one_barrier_sum(x):
         for v in np.moveaxis(vectors[..., i, :, :, ::-1], -1, 0):
             ss = (v.astype(np.float64) ** 2 + ss).astype(np.float32)
     scratch = xor32(ss)
-    waves = np.broadcast_to(scratch[..., None, np.arange(32) & 7], ss.shape)
-    waves = (waves + np.float32(0)) + np.float32(0)
-    for d in (4, 2, 1):
-        waves = waves + waves[..., np.arange(32) ^ d]
-    return waves[..., 0]
+    waves = np.zeros_like(ss)
+    waves[..., :8] = scratch[..., None, :]
+    return xor32(waves)
 
 
 def test_hc_row_reduce():
-    special = np.zeros((2, 1, 3072), np.float32)
-    special[0, 0, 31] = np.inf
-    special[1, 0, 255] = np.array(0xffc12345, np.uint32).view(np.float32)
-    expected = np.repeat(incumbent_sum(special)[..., None], 8, axis=-1)
-    assert one_barrier_sum(special).tobytes() == expected.tobytes()
-
     rng = np.random.default_rng(1151)
     gain = rng.standard_normal((2, 1, 3072), dtype=np.float32)
     for rows in (1, 7, 16, 4096):

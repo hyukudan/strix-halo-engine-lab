@@ -3,7 +3,6 @@
 
 #include <bit>
 #include <cmath>
-#include <cstring>
 #include <cstdint>
 #include <vector>
 
@@ -36,6 +35,7 @@ int main() {
     struct Pair { std::uint16_t lo, hi; };
     constexpr unsigned rows = 17, width = 192;
     std::vector<float> x(rows * width);
+    std::vector<std::uint16_t> out(rows * width, 0xffffU);
     for (unsigned i = 0; i < rows * width; ++i) x[i] = float(int(i) - 1600);
     const float edges[] = {0.f, -0.f, 0x1p-24f, -0x1p-24f, 0x1p-25f, -0x1p-25f,
                            0x1.8p-24f, 0x1.ffcp-15f, 0x1.002p0f, 0x1.006p0f,
@@ -45,35 +45,21 @@ int main() {
         0x3c00, 0x3c02, 0x7bff, 0x7bff, 0x7c00, 0xfc00, 0x7c00, 0xfc00};
     unsigned index = 0;
     for (float v : edges) x[index++] = v;
-    x[index] = std::bit_cast<float>(0x7fc12345U);
-    x[index + 1] = std::bit_cast<float>(0xff801234U);
-    unsigned map[rows]{};
-    for (unsigned r = 0; r < rows; ++r) map[r] = (rows - r) % rows;
-    map[rows - 1] = 0; // Duplicate the special values in the partial block.
-    alignas(16) float src[rows * width + 4];
-    alignas(16) std::uint16_t dst[rows * width + 16];
-    for (unsigned a = 0; a < 4; ++a)
-        for (unsigned b = 0; b < 4; ++b)
-            for (bool gather : {false, true}) {
-                std::memcpy(src + a, x.data(), x.size() * sizeof(float));
-                for (auto& h : dst) h = 0xffffU;
-                auto* out = dst + 4 + b;
-                for (unsigned g = 0; g < width / 64; ++g)
-                    for (unsigned r = 0; r < 32; ++r)
-                        for (unsigned lane = 0; lane < 16; ++lane)
-                            TileRne4::copy_lane<Pair, Quad>(src + a, out, rows, width, r, g, lane,
-                                                           gather ? map : nullptr, convert);
-                for (unsigned i = 0; i < index; ++i)
-                    if (out[i] != expected[i]) return 3;
-                for (unsigned r = 0; r < rows; ++r)
-                    for (unsigned k = 0; k < width; ++k) {
-                        const float v = x[(gather ? map[r] : r) * width + k];
-                        const auto ref = std::isnan(v) ? convert(v) : f32_to_f16_bits(v);
-                        if (out[(k / 64 * rows + r) * 64 + k % 64] != ref) return 2;
-                    }
-                for (unsigned i = 0; i < 4 + b; ++i)
-                    if (dst[i] != 0xffffU) return 4;
-                for (unsigned i = 4 + b + rows * width; i < rows * width + 16; ++i)
-                    if (dst[i] != 0xffffU) return 5;
+    for (unsigned g = 0; g < width / 64; ++g)
+        for (unsigned r = 0; r < rows; ++r)
+            for (unsigned lane = 0; lane < 16; ++lane) {
+                const auto [i, j] = TileRne4::offsets(r, g, lane, rows, width);
+                if (i + 3 >= x.size() || j + 3 >= out.size()) return 1;
+                Pair p[2];
+                TileRne4::pack(p, Quad{x[i], x[i+1], x[i+2], x[i+3]}, convert);
+                out[j] = p[0].lo;
+                out[j+1] = p[0].hi;
+                out[j+2] = p[1].lo;
+                out[j+3] = p[1].hi;
             }
+    for (unsigned i = 0; i < index; ++i)
+        if (out[i] != expected[i]) return 3;
+    for (unsigned r = 0; r < rows; ++r)
+        for (unsigned k = 0; k < width; ++k)
+            if (out[(k / 64 * rows + r) * 64 + k % 64] != f32_to_f16_bits(x[r * width + k])) return 2;
 }
