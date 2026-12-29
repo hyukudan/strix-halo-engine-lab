@@ -13905,7 +13905,7 @@ struct NanoRunner {
                        , bool local_full_width = false,
                        bool multislot = false
 #endif
-                       ) {
+                       , [[maybe_unused]] bool multislot_verify2 = false) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -13916,6 +13916,26 @@ struct NanoRunner {
             prof_dec_mark(&dec_prof.hc_read_ms);
         }
 
+        bool shexp_async_on_moe0 = false;
+#if defined(__HIPCC__) && defined(STRIX_NANO_HAS_BLAS)
+        // At four rows both IU4 projections use the scratch-free dispatcher.
+        // The grouped BLAS path owns these events only above eight rows.
+        static const bool overlap = strix::envcfg::flag("STRIX_NANO_SHARED_FFN_OVERLAP", false);
+        if (overlap && multislot && !multislot_verify2 && T == 4U && ep_world == 1U && !masked_decode_bm) {
+            const auto &su = store.req(p + "ffn_up_shexp.weight");
+            const auto &sd = store.req(p + "ffn_down_shexp.weight");
+            if (su.dtype == GgmlType::IU4_G64_SOA && sd.dtype == GgmlType::IU4_G64_SOA) {
+                const auto side = cublas.moe_streams[0];
+                gpu::check(hipEventRecord(cublas.moe_fork_ev, stream));
+                gpu::check(hipStreamWaitEvent(side, cublas.moe_fork_ev, 0));
+                dispatch_matmat_iu4_g64_soa_hip(static_cast<const std::uint8_t *>(su.dev->p),
+                    pf.x->p, pf.shexp_act->p, T, cfg.hidden, local_shexp_inter, cfg.expert_clamp, side);
+                dispatch_matmat_iu4_g64_soa_hip(static_cast<const std::uint8_t *>(sd.dev->p),
+                    pf.shexp_act->p, pf.shexp_out->p, T, local_shexp_inter, cfg.hidden, -1.f, side);
+                shexp_async_on_moe0 = true;
+            }
+        }
+#endif
         const auto moe_pair_dt = store.req(p + "ffn_gate_inp.weight").dtype;
         const bool moe_pair_same =
             store.req(p + "ffn_latent_down.weight").dtype == moe_pair_dt;
@@ -14147,7 +14167,6 @@ struct NanoRunner {
         const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
         constexpr unsigned INTER = 4096;
         bool shexp_done_pre_ep = false;
-        bool shexp_async_on_moe0 = false;
 #if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
         if (T <= 8U && !shexp_done_pre_ep) {
             const auto &su_t = store.req(p + "ffn_up_shexp.weight");
@@ -14936,9 +14955,9 @@ struct NanoRunner {
         launch_matmat(p + "ffn_latent_up.weight", pf.moe_mixed->p, pf.moe_up->p, T, cfg.latent, cfg.hidden);
         prof_dec_mark(&dec_prof.moe_lat_up_ms);
         if (shexp_async_on_moe0) {
-#if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
-            gpu::check(cudaEventRecord(cublas.moe_join_ev[0], cublas.moe_streams[0]));
-            gpu::check(cudaStreamWaitEvent(stream, cublas.moe_join_ev[0], 0));
+#ifdef STRIX_NANO_HAS_BLAS
+            gpu::check(STRIX_GN_API(EventRecord)(cublas.moe_join_ev[0], cublas.moe_streams[0]));
+            gpu::check(STRIX_GN_API(StreamWaitEvent)(stream, cublas.moe_join_ev[0], 0));
 #endif
         } else if (!shexp_done_pre_ep) {
 #ifdef __HIPCC__
@@ -15216,13 +15235,13 @@ struct NanoRunner {
         if (has_dense_ffn) dense_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width);
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         else if (has_moe && mixer_split) {
-            moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, &mixer_split, &finish_mixer_cb, local_full_width, multislot);
+            moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, &mixer_split, &finish_mixer_cb, local_full_width, multislot, multislot_verify2);
             if (!mixer_split.is_done || !mixer_split.is_done())
                 throw std::logic_error("split_allreduce: mixer split exchange did not finish inside moe_ffn_batch");
         }
-        else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, nullptr, nullptr, local_full_width, multislot);
+        else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, nullptr, nullptr, local_full_width, multislot, multislot_verify2);
 #else
-        else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width, multislot);
+        else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width, multislot, multislot_verify2);
 #endif
     }
 
