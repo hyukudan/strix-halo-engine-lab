@@ -1,19 +1,30 @@
 #pragma once
 
+#include "strix/env_flags.hpp"
 #include <cmath>
 #include <cstdint>
 
 // Statistical exclusion only. The spherical residual model is not an EXACT certificate.
 namespace strix::core::screen_head_rot {
-inline constexpr unsigned width = 3072, prefix = 2048, rows = 262144, limit = 16384;
+inline constexpr unsigned width = 3072, prefix = 2048, rows = 262144, limit = 65536;
 inline constexpr unsigned tile = 256, shards = rows / 1024;
-inline constexpr float sigma = 9.42f, damping = 0.3f;
+inline constexpr unsigned waves = tile / 32, partials = rows / waves;
+inline constexpr float damping = 0.3f;
+
+inline float configured_sigma() {
+    return static_cast<float>(envcfg::number("STRIX_NANO_SCREEN_HEAD_ROT_SIGMA", 9.42L, 8.33L, 9.42L));
+}
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_ROT_HD __host__ __device__
 #else
 #define STRIX_ROT_HD
 #endif
+
+struct Winner { float score; unsigned id; };
+STRIX_ROT_HD constexpr Winner best(Winner a, Winner b) {
+    return b.score > a.score || (b.score == a.score && b.id < a.id) ? b : a;
+}
 
 STRIX_ROT_HD constexpr unsigned mix(unsigned x) {
     x ^= x >> 16;
@@ -48,7 +59,7 @@ STRIX_ROT_HD inline void rotate(float *v, float *tmp, unsigned lane, unsigned st
 
 struct Envelope {
     float a, b;
-    STRIX_ROT_HD float allowance(float norm, float step) const {
+    STRIX_ROT_HD float allowance(float norm, float step, float sigma) const {
         const float t = a * norm;
         return sigma * sqrtf(t * t / (width - 1) + step * step * (a*a + b*b) * 0.25f)
                + 2e-5f * b * norm;
@@ -74,6 +85,8 @@ STRIX_ROT_HD constexpr int plane_weight(unsigned p) {
     return p == 4 ? -16 : 1 << p;
 }
 
-STRIX_ROT_HD constexpr bool fallback(unsigned count) { return count > limit; }
+STRIX_ROT_HD constexpr bool fallback(unsigned count, bool invalid = false) {
+    return invalid || count > limit;
+}
 #undef STRIX_ROT_HD
 } // namespace strix::core::screen_head_rot

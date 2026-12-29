@@ -11,7 +11,33 @@
 using namespace strix::core::screen_head_rot;
 using Vec = std::array<float, width>;
 
+static void set_sigma(const char *value) {
+    constexpr auto key = "STRIX_NANO_SCREEN_HEAD_ROT_SIGMA";
+#ifdef _WIN32
+    if (_putenv_s(key, value)) std::abort();
+#else
+    if (*value ? setenv(key, value, 1) : unsetenv(key)) std::abort();
+#endif
+}
+
 int main() {
+    static_assert(limit == 65536 && partials * waves == rows);
+    static_assert(!fallback(39296) && fallback(157665) && fallback(0, true));
+    set_sigma("");
+    const float baseline = configured_sigma();
+    set_sigma("8.33");
+    const float tighter = configured_sigma();
+    if (baseline != 9.42f || tighter != 8.33f) return 1;
+    set_sigma("9.42");
+    if (configured_sigma() != baseline) return 1;
+    for (const char *bad : {"8.32", "9.43", "nan", "inf", "8.33x", "0"}) {
+        set_sigma(bad);
+        try {
+            (void)configured_sigma();
+            return 1;
+        } catch (const std::invalid_argument &) {}
+    }
+    set_sigma("");
     static_assert(!fallback(limit) && fallback(limit + 1));
     constexpr unsigned n = 8192;
     std::mt19937 rng(43);
@@ -73,27 +99,36 @@ int main() {
             if (k) residual_sum += e.a / std::sqrt(float(width));
         }
     }
-    unsigned reference = 0, selected = 0;
-    float cut = -INFINITY;
-    for (unsigned base = 0; base < n; base += 1024) {
-        unsigned probe = base;
-        for (unsigned r = base; r < base + 1024; ++r) {
-            Row &row = data[r];
-            for (unsigned k = 0; k < 2; ++k)
-                row.upper[k] = row.f[k] * (row.dot[k] + env[k].allowance(norm,step));
-            if (row.upper[0] > data[probe].upper[0]) probe = r;
-            if (row.score > data[reference].score) reference = r;
+    if (!(env[0].allowance(norm,step,tighter) < env[0].allowance(norm,step,baseline))) return 1;
+    unsigned previous = n;
+    for (float sigma : {baseline, tighter}) {
+        unsigned reference = 0;
+        Winner selected{-INFINITY, 0};
+        float cut = -INFINITY;
+        for (unsigned base = 0; base < n; base += 1024) {
+            unsigned probe = base;
+            for (unsigned r = base; r < base + 1024; ++r) {
+                Row &row = data[r];
+                for (unsigned k = 0; k < 2; ++k)
+                    row.upper[k] = row.f[k] * (row.dot[k] + env[k].allowance(norm,step,sigma));
+                if (row.upper[0] > data[probe].upper[0]) probe = r;
+                if (row.score > data[reference].score) reference = r;
+            }
+            selected = best(selected, {data[probe].score, probe});
+            cut = selected.score;
         }
-        cut = std::max(cut,data[probe].score);
+        unsigned kept = 0;
+        for (unsigned r = n; r-- > 0;) {
+            if (data[r].upper[0] < cut || data[r].upper[1] < cut) continue;
+            selected = best(selected, {data[r].score, r});
+            ++kept;
+        }
+        const float sw = residual_sum / n;
+        std::printf("sigma=%.2f s_w=%.4f kept=%u/%u full=%u screened=%u\n",sigma,sw,kept,n,reference,selected.id);
+        if (std::abs(sw - 0.61f) >= 0.02f || kept < 2 || kept*100 >= n ||
+            kept > previous || selected.id != reference || reference != 43 ||
+            std::bit_cast<unsigned>(selected.score) != std::bit_cast<unsigned>(data[reference].score))
+            return 1;
+        previous = kept;
     }
-    unsigned kept = 0;
-    for (unsigned r = n; r-- > 0;) {
-        if (data[r].upper[0] < cut || data[r].upper[1] < cut) continue;
-        if (!kept || data[r].score >= data[selected].score) selected = r;
-        ++kept;
-    }
-    const float sw = residual_sum / n;
-    std::printf("s_w=%.4f kept=%u/%u full=%u screened=%u\n",sw,kept,n,reference,selected);
-    return !(std::abs(sw - 0.61f) < 0.02f && kept >= 2 && kept*100 < n &&
-             selected == reference && reference == 43);
 }

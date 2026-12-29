@@ -12,7 +12,6 @@ struct Index {
     unsigned invalid;
 };
 struct Candidate { unsigned id; float dot; };
-struct Winner { float score; unsigned id; };
 struct Workspace {
     float upper[rows];
     Candidate candidates[rows];
@@ -125,7 +124,7 @@ __global__ void encode(Index *idx, Head head) {
     }
 }
 
-static __global__ void prepare(const Index *idx, Workspace *s, const float *x, unsigned *bad) {
+static __global__ void prepare(const Index *idx, Workspace *s, const float *x, unsigned *bad, float sigma) {
     __shared__ float v[width], tmp[width];
     const unsigned t = threadIdx.x;
     for (unsigned i = t; i < width; i += tile) v[i] = x[i];
@@ -142,7 +141,7 @@ static __global__ void prepare(const Index *idx, Workspace *s, const float *x, u
         s->invalid = idx->invalid || !isfinite(norm) || !(step > 0);
         s->count = s->kept = 0;
         s->step = step;
-        for (unsigned k = 0; k < 2; ++k) s->add[k] = idx->env[k].allowance(norm, step);
+        for (unsigned k = 0; k < 2; ++k) s->add[k] = idx->env[k].allowance(norm, step, sigma);
     }
     int qsum = 0;
     if (t < 96) {
@@ -182,10 +181,6 @@ static __global__ void scan(const Index *idx, Workspace *s) {
     const float upper = idx->scale[0][r] * (sketch<0,64>(idx->signs,s,r) + s->add[0]);
     if (!isfinite(upper)) atomicExch(&s->invalid, 1U);
     s->upper[r] = upper;
-}
-
-__device__ inline Winner best(Winner a, Winner b) {
-    return b.score > a.score || (b.score == a.score && b.id < a.id) ? b : a;
 }
 
 template<class Head>
@@ -240,18 +235,33 @@ static __global__ void refine(const Index *idx, Workspace *s, float margin) {
 template<class Head>
 __global__ void rescore(Workspace *s, Head head, const float *x, unsigned *bad,
                         float *values, unsigned *ids) {
-    __shared__ Winner buf[8];
+    __shared__ Winner buf[waves];
     const unsigned t = threadIdx.x, warp = t / 32;
-    const bool full = s->invalid || fallback(s->kept);
-    Winner w = full ? Winner{-INFINITY, 0} : s->probes[blockIdx.x];
-    for (unsigned i = blockIdx.x * 8 + warp; i < (full ? rows : s->kept); i += shards * 8) {
-        const unsigned id = full ? i : s->ids[i];
-        w = best(w, {head.score(x,id,bad), id});
+    const unsigned block = blockIdx.x, i = block * waves + warp;
+    const unsigned kept = s->kept;
+    Winner w{-INFINITY, 0};
+    if (fallback(kept, s->invalid != 0)) {
+        // Match dense IU4 geometry: one contiguous row per wave, no survivor lookup.
+        w = {head.score(x,i,bad), i};
+    } else {
+        // Replay reuses partials. Clear inactive blocks before the fixed-size final.
+        if (block >= shards && block * waves >= kept) {
+            if (!t) {
+                values[block] = w.score;
+                ids[block] = w.id;
+            }
+            return;
+        }
+        if (block < shards) w = s->probes[block];
+        if (i < kept) {
+            const unsigned id = s->ids[i];
+            w = best(w, {head.score(x,id,bad), id});
+        }
     }
     if (!(t % 32)) buf[warp] = w;
     __syncthreads();
     if (!t) {
-        for (unsigned i = 1; i < 8; ++i) w = best(w, buf[i]);
+        for (unsigned j = 1; j < waves; ++j) w = best(w, buf[j]);
         values[blockIdx.x] = w.score;
         ids[blockIdx.x] = w.id;
     }
@@ -267,14 +277,14 @@ hipError_t build(Index *idx, Head head, hipStream_t stream) {
 
 template<class Head>
 hipError_t launch(const Index *idx, Workspace *s, Head head, const float *x, unsigned *bad,
-                  float *values, unsigned *ids, hipStream_t stream) {
+                  float *values, unsigned *ids, float sigma, hipStream_t stream) {
     constexpr float margin = 0.f; // greedy only
-    prepare<<<1,tile,0,stream>>>(idx,s,x,bad);
+    prepare<<<1,tile,0,stream>>>(idx,s,x,bad,sigma);
     scan<<<rows/tile,tile,0,stream>>>(idx,s);
     threshold<<<shards,tile,0,stream>>>(s,head,x,bad);
     compact<<<rows/tile,tile,0,stream>>>(idx,s,margin);
     refine<<<64,tile,0,stream>>>(idx,s,margin);
-    rescore<<<shards,tile,0,stream>>>(s,head,x,bad,values,ids);
+    rescore<<<partials,tile,0,stream>>>(s,head,x,bad,values,ids);
     return hipGetLastError();
 }
 } // namespace strix::core::screen_head_rot

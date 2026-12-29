@@ -11028,6 +11028,7 @@ struct NanoRunner {
     std::unique_ptr<Iu4GreedyHead> iu4_greedy;
 #ifdef __HIPCC__
     struct RotatedHead {
+        float sigma = rot::configured_sigma();
         gpu::Buffer<rot::Index> index{1};
         gpu::Buffer<rot::Workspace> scratch{1};
         NanoRotHead head{};
@@ -11041,7 +11042,8 @@ struct NanoRunner {
         rotated = std::make_unique<RotatedHead>();
         rotated->head.w = head.dev->p;
         gpu::check(rot::build(rotated->index.p, rotated->head, stream));
-        std::cerr << "Nano head: rotated-sign-v1 TURBO statistical 9.42 sigma, fallback above 16384 rows\n";
+        std::cerr << "Nano head: rotated-sign-v1 TURBO statistical " << rotated->sigma
+                  << " sigma, fallback above " << rot::limit << " rows\n";
     }
 #endif
 
@@ -17032,9 +17034,9 @@ struct NanoRunner {
 #ifdef __HIPCC__
         if (rotated) {
             gpu::check(rot::launch(rotated->index.p, rotated->scratch.p, rotated->head, h, bad_flag.p,
-                                   d_batch_part_val.p, d_batch_part_id.p, stream));
+                                   d_batch_part_val.p, d_batch_part_id.p, rotated->sigma, stream));
             argmax_batch_final_kernel<<<1, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p,
-                                                             rot::shards, out_id, d_batch_best_val.p);
+                                                             rot::partials, out_id, d_batch_best_val.p);
             prof_dec_mark(&dec_prof.output_head_ms);
             return;
         }
