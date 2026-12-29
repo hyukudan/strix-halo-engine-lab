@@ -29,6 +29,7 @@
 #include "strix/core/iu4_retile.cuh"
 #include "core/screened_head.hpp"
 #include "strix/core/iu4_screen_device.cuh"
+#include "strix/core/screen_head_iu4_device.cuh"
 #ifdef __HIPCC__
 #include "strix/core/lm_head_masked_argmax.cuh"
 #include "strix/core/moe_wave32_gemv.cuh"
@@ -10931,7 +10932,42 @@ struct SpecTiming {
 };
 #endif
 
+namespace iu4_device = strix::core::screen_head_iu4::device;
+
 struct NanoRunner {
+    // One workspace per runner, serialized on its decode stream.
+    struct Iu4GreedyHead {
+        gpu::Buffer<iu4_device::Index<3072>> index{1};
+        gpu::Buffer<iu4_device::Workspace<3072>> scratch{1};
+        gpu::Buffer<iu4_device::Winner> winners{strix::core::screen_head_iu4::max_rows};
+    };
+    std::unique_ptr<Iu4GreedyHead> iu4_greedy;
+
+    void init_iu4_greedy(std::string_view profile) {
+        if (profile == "exact" || ep_world != 1U || cfg.hidden != 3072U ||
+            cfg.vocab != iu4_device::vocab || !strix::envcfg::flag("STRIX_NANO_SCREEN_HEAD_IU4", false))
+            return;
+        const auto &head = store.req("output.weight");
+        if (head.dtype != GgmlType::IU4_G64_SOA) return;
+        constexpr size_t codes = size_t(iu4_device::vocab) * (3072U / 2U);
+        constexpr size_t scales = size_t(iu4_device::vocab) * (3072U / 64U);
+        if (head.dev->n != codes + scales * sizeof(std::uint16_t)) return;
+        iu4_greedy = std::make_unique<Iu4GreedyHead>();
+        const auto *w = head.dev->p;
+        gpu::check(iu4_device::build_index<3072>(iu4_greedy->index.p,
+            {w, reinterpret_cast<const std::uint16_t *>(w + codes)}, codes, scales, stream));
+    }
+
+    bool try_iu4_greedy(const float *hidden, unsigned rows, unsigned *ids) {
+        if (!iu4_greedy || rows > strix::core::screen_head_iu4::max_rows) return false;
+        auto &head = *iu4_greedy;
+        gpu::check(iu4_device::launch<3072>(head.index.p, head.scratch.p, hidden, rows, head.winners.p, stream));
+        // Unsharded greedy consumes only IDs. Gather the strided fields on device.
+        gpu::check(STRIX_GN_API(Memcpy2DAsync)(ids, sizeof(unsigned), &head.winners.p->id,
+            sizeof(iu4_device::Winner), sizeof(unsigned), rows, STRIX_GN_API(MemcpyDeviceToDevice), stream));
+        return true;
+    }
+
     std::unique_ptr<EagleDraft> eagle;
 #ifndef __HIPCC__
     std::unique_ptr<SpecTiming> spec_timing;
@@ -16613,6 +16649,7 @@ struct NanoRunner {
             throw std::invalid_argument("argmax_batch_device: unsupported batch width M=" + std::to_string(M) +
                                         " (expected 1.." + std::to_string(argmax_batch_cap) + ")");
         }
+        if (try_iu4_greedy(h_batch, M, d_batch_best_id.p)) return;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         if (ep_world > 1U && !window_ring_mode) {
             const auto &out_w = store.req("output.weight");
@@ -16717,6 +16754,7 @@ struct NanoRunner {
     std::unique_ptr<gpu::Buffer<unsigned>> iu4_mask;
 
     void argmax_single_device(const float *h, unsigned *out_id) {
+        if (try_iu4_greedy(h, 1U, out_id)) return;
         if (iu4_mask) {
             const auto &head = store.req("output.weight");
             const auto *w = head.dev->p;
@@ -18660,7 +18698,8 @@ inline int run_main(int argc, char **argv) {
     }
 #endif
     const bool use_mtp = (mtp_draft > 0 && runner.mtp_drafter != nullptr);
-    if (concurrency == 1U && !use_mtp && !use_external && eff_ep_world == 1U &&
+    runner.init_iu4_greedy(profile);
+    if (!runner.iu4_greedy && concurrency == 1U && !use_mtp && !use_external && eff_ep_world == 1U &&
         set.cfg.hidden && set.cfg.hidden % 64U == 0U &&
         runner.store.req("output.weight").dtype == GgmlType::IU4_G64_SOA &&
         strix::envcfg::flag("STRIX_NANO_IU4_HEAD_SCREEN", false)) {
