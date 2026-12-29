@@ -234,6 +234,13 @@ const strix::profile::Engine& profile_engine() {
 }
 
 namespace {
+bool pending_d1(const strix::profile::Resolution& startup, const PrefillOptions& o, std::uint64_t tokens) {
+    if (!startup.allow_pending || (startup.profile != strix::profile::Name::fast && !startup.is_turbo())) return false;
+    for (const auto& band : pending_d1_r512)
+        if (o.world == band.world && tokens >= band.first && tokens <= band.last) return true;
+    return false;
+}
+
 std::string& profile_json_storage() {
     static std::string json;
     return json;
@@ -296,7 +303,8 @@ PrefillExecutions prefill_executions(const PrefillOptions& o, std::uint64_t prom
                                     std::string_view device_product) {
     namespace p = strix::profile;
     // The settings carry no pack / route / ranks: the promotion key spells those from the run's scope.
-    const std::string settings = "ds41-1017-q2,usb4-host-pair,ep,tp-attention," + std::string(o.row_split ? "row-split," : "no-row-split,") +
+    const std::string settings = (o.world == 1U ? "single," : "ds41-1017-q2,usb4-host-pair,ep,tp-attention,") +
+            std::string(o.world == 2U && o.row_split ? "row-split," : "no-row-split,") +
             (o.cone ? "cone," : "no-cone,") + "head" + std::to_string(o.quality_head_rows) +
             ",window8,attention-lanes4," + (o.moe_chunk_rows == 0U ? "moe-chunk-auto" : "moe-chunk-auto4096");
     const p::JointWorkload workload{prompt_tokens, o.max_positions, lanes, o.chunk_rows,
@@ -321,7 +329,8 @@ std::string prefill_profile_decline(const strix::profile::Resolution& startup, c
     const std::pair<bool, const char*> terms[] = {
         {!measured_reference, "outside the measured execution route"},
         {!device::hip_receipt_profile_matches("strix-halo-128", device_product), "device product"},
-        {o.world != 2U, "world"}, {!o.tp_attention, "tp-attention off"},
+        {o.world != 2U && !(o.world == 1U && o.rank == 0U && pending_d1(startup, o, prompt_tokens)), "world"},
+        {o.world == 2U && !o.tp_attention, "tp-attention off"},
         {o.stream_experts, "stream-experts"}, {o.first_layer != 0U || o.layers != 40U, "layers"},
         {prompt_tokens > o.max_positions, "prompt above max_positions"},
         {o.chunk_rows != 1024U, "chunk_rows != 1024"}, {o.window_rows != 8U, "window_rows != 8"},
@@ -347,6 +356,7 @@ std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::p
     namespace p = strix::profile;
     if (!prefill_profile_decline(startup, o, prompt_tokens, device_product, measured_reference).empty()) return std::nullopt;
 
+    if (o.world == 1U && lanes != 1U) return std::nullopt;
     const auto [execution, promotion] = prefill_executions(o, prompt_tokens, lanes, device_product);
     p::Inputs inputs;
     inputs.profile = startup.profile;
@@ -356,7 +366,7 @@ std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::p
     inputs.allow_pending = startup.allow_pending;
     inputs.regime = {p::Phase::prefill, prompt_tokens, lanes, "gfx1151", execution};
     inputs.regime.promotion_execution = promotion;
-    // Only the routed overlay benchmark may run these FAST cells outside
+    // Only explicit benchmark bands may run these FAST cells outside
     // their receipts. Keep entries alive for the lifetime of the resolution.
     static constexpr auto routed_trial = [] {
         auto table = profile_table;
@@ -371,10 +381,19 @@ std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::p
         engine.table = routed_trial;
         return engine;
     }();
-    const bool trial = startup.allow_pending && (startup.profile == p::Name::fast || startup.is_turbo()) && prompt_tokens >= 2048U &&
-        prompt_tokens <= 12288U && lanes == 1U &&
+    // Never use pair evidence for a single rank, even at the pair's measured lengths.
+    static const auto single_trial = [] {
+        auto engine = trial_engine;
+        engine.tag = "deepseek41-single";
+        engine.ladder = {};
+        return engine;
+    }();
+    const bool overlay_trial = startup.allow_pending && (startup.profile == p::Name::fast || startup.is_turbo()) &&
+        prompt_tokens >= 2048U && prompt_tokens <= 12288U &&
         std::any_of(o.hybrid_layers.begin(), o.hybrid_layers.end(), [](bool on) { return on; });
-    auto out = p::resolve(trial ? trial_engine : profile_engine(), inputs);
+    const bool trial = lanes == 1U && (pending_d1(startup, o, prompt_tokens) || overlay_trial);
+    const auto& engine = o.world == 1U ? single_trial : (trial ? trial_engine : profile_engine());
+    auto out = p::resolve(engine, inputs);
     // A drafter seed rides on the bounded replay when the band sets one (its rows above the cut, seed <= R). Without a
     // replay row the seed widens the exact cone by its rows in the captured last layers: D1 keeps its composition and
     // the request keeps D1 (declining it ran the whole prompt on the exact route, served FAST = EXACT at 32K).

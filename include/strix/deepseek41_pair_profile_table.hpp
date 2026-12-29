@@ -102,6 +102,17 @@ inline constexpr std::string_view kFastGateD1R512 =
 inline constexpr strix::profile::FastGate fast_gates[] = {{"d1_prefill", "1", kFastGateD1},
                                                           {"decoder_replay", "512", kFastGateD1R512}};
 
+// Benchmark eligibility only. No timing or quality evidence is implied.
+// On the pair D1 already has a receipt from 4096, only replay needs the trial there.
+struct PendingPrefillBand {
+    unsigned world, first, last;
+};
+inline constexpr PendingPrefillBand pending_d1_r512[] = {
+    {2, 1024, 4095},
+    {2, 4096, 8127},
+    {1, 1024, 8192},
+};
+
 inline constexpr strix::profile::LadderRow ladder_rows[] = {
     // Band receipts (bind_band_receipts per request): the complete D1 composition (FAST) and, on top of it, the bounded
     // decoder replay R=512 (FAST, 8,128..8,192; TURBO nests it). Timed on the pair CLI (gfx1151, one request) at 8,192 and

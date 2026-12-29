@@ -270,7 +270,7 @@ struct PrefillResult {
     // run_full_prompt only: the band route this request took ("d1", "d1+r<R>") or "previous: <first failing term>";
     // empty for run / extend (no band admission was asked). The served receipt prints it.
     std::string profile_route;
-    bool d1_admitted = false;  // run_full_prompt only, after both ranks voted
+    bool d1_admitted = false;  // run_full_prompt only, after local admission or a successful pair vote
     [[nodiscard]] bool reusable_d1() const noexcept {
         return d1_admitted && decoder_replay_rows == 0U && w4a4_mask == 0U;
     }

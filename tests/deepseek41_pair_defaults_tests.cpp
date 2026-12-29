@@ -764,8 +764,8 @@ void test_d1_request_profile() {
                     check(regular.find("d1_prefill")->value == (expect_d1 && n >= 4096U ? "1" : "0"),
                           "ordinary routed overlay keeps D1 prompt floor and EXACT bypass");
                 }
-                for (const auto n : {2047U, 2048U, 2900U, 6000U, 8127U, 8193U, 11900U, 12288U, 12289U}) {
-                    const bool active = expect_d1 && n >= 2048U && n <= 12288U;
+                for (const auto n : {1023U, 1024U, 2047U, 2048U, 2900U, 6000U, 8127U, 8193U, 11900U, 12288U, 12289U}) {
+                    const bool active = expect_d1 && n >= 1024U && n <= 12288U;
                     const auto r = pd::resolve_prefill_profile(*bench.profile, overlay, n, 1U, device, true);
                     check(r && !r->json().empty() && r->find("d1_prefill")->value == (active || (expect_d1 && n >= 4096U) ? "1" : "0") &&
                               r->find("decoder_replay")->value == (active ? "512" : "0") &&
@@ -774,9 +774,31 @@ void test_d1_request_profile() {
                     check(resolve(n, overlay).find("decoder_replay")->value == "0",
                           "routed replay outside the band needs explicit opt-in");
                 }
-                const auto plain = pd::resolve_prefill_profile(*bench.profile, measured, 2900U, 1U, device, true);
-                check(plain && plain->find("d1_prefill")->value == "0" && plain->find("decoder_replay")->value == "0",
-                      "pending trial does not extend plain D1");
+                auto solo = measured;
+                solo.world = 1U;
+                solo.tp_attention = false;
+                solo.max_positions = 32768U;
+                for (const auto n : {1023U, 1024U, 2048U, 4095U, 4096U, 8127U, 8128U, 8192U, 8193U}) {
+                    const auto pair = pd::resolve_prefill_profile(*bench.profile, measured, n, 1U, device, true);
+                    if (n <= 8127U) {
+                        const bool on = expect_d1 && n >= 1024U;
+                        check(pair && pair->find("d1_prefill")->value == (on ? "1" : "0") &&
+                              pair->find("decoder_replay")->value == (on ? "512" : "0") &&
+                              (!on || pair->find("decoder_replay")->status == pr::Status::unqualified) &&
+                              (!on || n >= 4096U || pair->find("d1_prefill")->status == pr::Status::unqualified),
+                              "pending pair short D1 and replay");
+                    }
+                    const auto single = pd::resolve_prefill_profile(*bench.profile, solo, n, 1U, device, true);
+                    const bool active = expect_d1 && n >= 1024U && n <= 8192U;
+                    check(!pd::resolve_prefill_profile(*startup.profile, solo, n, 1U, device, true) &&
+                          single.has_value() == active && (!active ||
+                          (single->find("d1_prefill")->value == "1" && single->find("decoder_replay")->value == "512" &&
+                           single->find("d1_prefill")->status == pr::Status::unqualified &&
+                           single->find("decoder_replay")->status == pr::Status::unqualified)),
+                          "single pending only, never inherits pair evidence");
+                }
+                check(!pd::resolve_prefill_profile(*bench.profile, solo, 2048U, 2U, device, true),
+                      "single trial excludes multiple lanes");
             }
             // The R512 timing floor is 8,128 and TURBO nests FAST. D1 runs without replay on either side.
             const auto expect_replay = [&](std::uint64_t prompt) -> std::string_view {

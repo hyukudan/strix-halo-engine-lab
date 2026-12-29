@@ -326,7 +326,7 @@ strix::deepseek41::PrefillResult ttft_runs(const Args& a, strix::deepseek41::Dev
     for (std::uint32_t k = 0; k < a.repeat; ++k) {
         char label[32];
         std::snprintf(label, sizeof(label), "run %u", k);
-        one(prompt, k, label, comm != nullptr && a.ttft_decode == 0U && a.extend_check == 0U);
+        one(prompt, k, label, a.ttft_decode == 0U && a.extend_check == 0U);
         repeats.add(repeat_run(k, {}, r));
         if (print) print_result(comm == nullptr ? "prefill" : "rank prefill", r, prompt.size(), a.timing, loads_out);
     }
@@ -890,7 +890,8 @@ int run_world1(const Args& a, const std::vector<std::uint32_t>& prompt) {
     strix::deepseek41::PrefillResult r;
     strix::RepeatDigests repeats;
     for (std::uint32_t k = 0; k < a.repeat; ++k) {
-        r = pre.run(prompt);
+        const bool whole = !a.reference && !a.embed_identity && a.task_levels.empty() && a.extend_check == 0U;
+        r = whole ? pre.run_full_prompt(prompt) : pre.run(prompt);
         print_result("prefill", r, prompt.size(), a.timing, a.loads_out);
         repeats.add(repeat_run(k, {}, r));
     }
