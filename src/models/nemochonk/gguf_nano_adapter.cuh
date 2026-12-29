@@ -15931,8 +15931,8 @@ struct NanoRunner {
 
     // One offline sequence. Each row predicts t+1, including the last prefix row.
     void dump_draft_captures(const std::filesystem::path &dir, std::vector<unsigned> ids,
-                             bool on_policy = false, unsigned continuation = 0) {
-        if (ids.size() > capacity || continuation > capacity - ids.size() ||
+                             bool on_policy = false, unsigned continuation = 0, bool fast = false) {
+        if (ids.empty() || ids.size() > capacity || continuation > capacity - ids.size() ||
             cfg.n_layers != 40 || cfg.hidden != 3072 || cfg.vocab != 262144)
             throw std::invalid_argument("draft capture requires Nano and a prompt fitting --ctx");
         for (unsigned id : ids)
@@ -15944,31 +15944,77 @@ struct NanoRunner {
             out.exceptions(std::ios::badbit | std::ios::failbit);
             return out;
         };
-        auto hidden = open_bin("hidden.bin"), top = open_bin("top_ids.bin"), scores = open_bin("top_logits.bin");
+        auto hidden = open_bin("hidden.bin");
+        std::ofstream top, scores, greedy;
+        if (fast) greedy = open_bin("greedy_ids.bin");
+        else {
+            top = open_bin("top_ids.bin");
+            scores = open_bin("top_logits.bin");
+        }
         const auto &w = store.req("output.weight");
-        gpu::Buffer<float> raw(cfg.vocab);
-        std::vector<float> logits(cfg.vocab), h(cfg.hidden);
+        const unsigned logit_count = fast ? 0U : cfg.vocab;
+        gpu::Buffer<float> raw(fast ? 3U * cfg.hidden : cfg.vocab);
+        std::vector<float> logits(logit_count), h(fast ? 3U * cfg.hidden : cfg.hidden);
         std::vector<__half> half_h(cfg.hidden);
-        std::vector<int32_t> order(cfg.vocab);
-        for (unsigned i = 0; i < cfg.vocab; ++i) order[i] = int32_t(i);
+        std::vector<int32_t> order(logit_count);
+        for (unsigned i = 0; i < logit_count; ++i) order[i] = int32_t(i);
         auto read = [&](std::vector<float> &dst, const float *src) {
             gpu::check(cudaMemcpyAsync(dst.data(), src, dst.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
             gpu::check(cudaStreamSynchronize(stream));
         };
         const size_t prefix = ids.size();
         ids.resize(prefix + continuation);
-        for (unsigned pos = 0; pos < ids.size(); ++pos) {
+        // Only generated rows discard prompt taps. Keep the final prompt
+        // token as the anchor and preserve every teacher-forced position.
+        const unsigned start = fast && on_policy ? unsigned(prefix - 1) : 0U;
+        unsigned pos = 0;
+        while (pos < start) {
+            const unsigned t = std::min(prefill_chunk, start - pos);
+            gpu::check(cudaMemcpyAsync(pf.d_tok_ids->p, ids.data() + pos, t * sizeof(unsigned),
+                                       cudaMemcpyHostToDevice, stream));
+            gpu::check(cudaMemcpyAsync(d_pos.p, &pos, sizeof(unsigned), cudaMemcpyHostToDevice, stream));
+            forward_batch_device(t, d_pos.p, false);
+            pos += t;
+        }
+        for (; pos < ids.size(); ++pos) {
             gpu::check(cudaMemcpyAsync(pf.d_tok_ids->p, &ids[pos], sizeof(unsigned), cudaMemcpyHostToDevice, stream));
             gpu::check(cudaMemcpyAsync(d_pos.p, &pos, sizeof(unsigned), cudaMemcpyHostToDevice, stream));
             forward_batch_device_impl(1, d_pos.p, false, false, false, [&](unsigned l) {
                 if (l != 2 && l != 20 && l != 39) return;
                 // Collapse post-layer HC lanes with the model's pre-norm head readout.
+                const unsigned tap = l == 2 ? 0U : l == 20 ? 1U : 2U;
+                float *dst = fast ? raw.p + tap * cfg.hidden : pf.h_raw_all->p;
                 hc_read_batch_kernel<<<(cfg.hidden + 255) / 256, 256, 0, stream>>>(
-                    pf.lanes->p, store.f32("hc_head_read.weight"), pf.h_raw_all->p, cfg.hidden, cfg.hc_count);
+                    pf.lanes->p, store.f32("hc_head_read.weight"), dst, cfg.hidden, cfg.hc_count);
+                if (fast) return;
                 read(h, pf.h_raw_all->p);
                 for (unsigned j = 0; j < cfg.hidden; ++j) half_h[j] = __float2half_rn(h[j]);
                 hidden.write(reinterpret_cast<const char *>(half_h.data()), cfg.hidden * sizeof(__half));
             });
+            if (fast) {
+                const bool generate = pos + 1U >= prefix && pos + 1U < ids.size();
+                unsigned bad = 0;
+                if (generate) {
+                    argmax_single_device(x_buf.p, d_batch_best_id.p);
+                    gpu::check(cudaMemcpyAsync(&ids[pos + 1U], d_batch_best_id.p, sizeof(unsigned),
+                                               cudaMemcpyDeviceToHost, stream));
+                    gpu::check(cudaMemcpyAsync(&bad, bad_flag.p, sizeof(unsigned), cudaMemcpyDeviceToHost, stream));
+                }
+                read(h, raw.p); // Fence taps and the optional greedy result together.
+                if (generate) {
+                    if (bad || ids[pos + 1U] >= cfg.vocab) throw std::runtime_error("invalid teacher prediction");
+                    greedy.write(reinterpret_cast<const char *>(&ids[pos + 1U]), sizeof(unsigned));
+                }
+                for (unsigned tap = 0; tap < 3; ++tap) {
+                    for (unsigned j = 0; j < cfg.hidden; ++j) {
+                        const float v = h[tap * cfg.hidden + j];
+                        if (!(std::abs(v) <= 65504.f)) throw std::runtime_error("invalid draft tap");
+                        half_h[j] = __float2half_rn(v);
+                    }
+                    hidden.write(reinterpret_cast<const char *>(half_h.data()), cfg.hidden * sizeof(__half));
+                }
+                continue;
+            }
             gpu::check(cudaMemsetAsync(bad_flag.p, 0, sizeof(unsigned), stream));
             if (w.dtype == GgmlType::BF16)
                 argmax_bf16_batch_partial_kernel<8, 1, true><<<argmax_blocks, 256, 0, stream>>>(
@@ -15995,8 +16041,11 @@ struct NanoRunner {
                 scores.write(reinterpret_cast<const char *>(&logits[order[i]]), sizeof(float));
         }
         hidden.close();
-        top.close();
-        scores.close();
+        if (fast) greedy.close();
+        else {
+            top.close();
+            scores.close();
+        }
         static_assert(sizeof(unsigned) == sizeof(int32_t));
         auto tokens = open_bin("tokens.bin");
         tokens.write(reinterpret_cast<const char *>(ids.data()), ids.size() * sizeof(unsigned));
@@ -17374,6 +17423,7 @@ inline int run_main(int argc, char **argv) {
 #endif
     std::vector<std::string> shard_paths;
     std::string model_dir, mtp_path, prompt_ids_str = "1", prompt_ids_file, distinct_prompt_files, slots_out_prefix;
+    bool fast_capture = false;
     std::string vision_path, stream_out_path, rot_lut_dir, capture_dir, capture_manifest;
     std::vector<std::string> image_paths;
     bool prompt_ids_set = false, stream_tokens = false, serve_stdin = false;
@@ -17418,6 +17468,7 @@ inline int run_main(int argc, char **argv) {
         };
         if (a == "--model" || a == "--model-dir") model_dir = next();
         else if (a == "--shard") shard_paths.push_back(next());
+        else if (a == "--fast-capture") fast_capture = true;
         else if (a == "--dump-draft-captures-manifest") {
             capture_manifest = next();
             if (capture_manifest.empty()) throw std::invalid_argument("missing capture manifest");
@@ -17545,6 +17596,8 @@ inline int run_main(int argc, char **argv) {
             throw std::invalid_argument("--dflash-draft conflicts with EAGLE-3, explicit MTP or target-only options");
     }
 
+    if (fast_capture && capture_dir.empty() && capture_manifest.empty())
+        throw std::invalid_argument("--fast-capture requires draft capture output");
     if (!capture_dir.empty() || !capture_manifest.empty()) {
 #ifdef __HIPCC__
         throw std::invalid_argument("draft capture requires CUDA");
@@ -18187,13 +18240,13 @@ inline int run_main(int argc, char **argv) {
     if (!captures.empty()) {
         for (auto &row : captures) {
             runner.reset_capture_state();
-            runner.dump_draft_captures(row.dir, std::move(row.ids), row.on_policy, row.on_policy ? max_tokens : 0U);
+            runner.dump_draft_captures(row.dir, std::move(row.ids), row.on_policy, row.on_policy ? max_tokens : 0U, fast_capture);
             std::cout << "[capture] wrote " << row.dir << std::endl;
         }
         return 0;
     }
     if (!capture_dir.empty()) {
-        runner.dump_draft_captures(capture_dir, prompt);
+        runner.dump_draft_captures(capture_dir, prompt, false, 0U, fast_capture);
         return 0;
     }
 #endif
