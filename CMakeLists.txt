@@ -654,6 +654,12 @@ if(BUILD_TESTING AND CMAKE_EXPORT_COMPILE_COMMANDS AND CMAKE_GENERATOR MATCHES "
 endif()
 if(BUILD_TESTING)
     add_compile_definitions("$<$<COMPILE_LANGUAGE:CUDA,HIP>:STRIX_STRICT_GRAPH_CAPTURE=1>")
+    add_executable(strix-norm-q8-1-pack-tests tests/norm_q8_1_pack_tests.cpp)
+    target_include_directories(strix-norm-q8-1-pack-tests PRIVATE include)
+    target_compile_features(strix-norm-q8-1-pack-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-norm-q8-1-pack-tests)
+    add_test(NAME strix-norm-q8-1-pack-tests COMMAND strix-norm-q8-1-pack-tests)
+
     add_executable(strix-ieee-half-tests tests/ieee_half_tests.cpp)
     target_include_directories(strix-ieee-half-tests PRIVATE include)
     target_compile_features(strix-ieee-half-tests PRIVATE cxx_std_20)
