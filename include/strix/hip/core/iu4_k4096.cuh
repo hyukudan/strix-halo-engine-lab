@@ -1,0 +1,56 @@
+#pragma once
+
+#ifdef __HIPCC__
+#include "strix/core/iu4_retile.cuh"
+
+namespace strix::core::iu4_retile {
+
+// Unclamped BM=1, one Wave32 per output row. Each lane loads two of the
+// row's 64 scales. Adjacent consumers read the same source lane per step.
+template<unsigned Waves>
+__global__ void direct_k4096(Projection p, const float *__restrict__ x) {
+    static_assert(Waves == 2 || Waves == 8);
+    const unsigned row = blockIdx.x * Waves + threadIdx.x / 32U;
+    if (row >= p.rows) return;
+    const unsigned lane = threadIdx.x & 31U;
+    const auto *packed = reinterpret_cast<const uint4 *>(p.weights);
+    const auto *codes = packed + size_t(row) * 128U + lane;
+    const auto *scales = reinterpret_cast<const std::uint16_t *>(packed + size_t(p.rows) * 128U)
+                       + size_t(row) * 64U + lane;
+    uint4 current = iu4_gdp6::load_codes<true>(codes);
+    const float lo = numeric::f16_bits::f16_bits_to_f32(__ldg(scales));
+    const float hi = numeric::f16_bits::f16_bits_to_f32(__ldg(scales + 32U));
+    float sum = 0.f;
+#pragma unroll
+    for (unsigned step = 0; step < 4U; ++step) {
+        const uint4 w = current;
+        if (step < 3U) current = iu4_gdp6::load_codes<true>(codes + (step + 1U) * 32U);
+        const int src = int((lane >> 1U) + (step & 1U) * 16U);
+        const float d = __shfl(step < 2U ? lo : hi, src, 32);
+        const auto *a = reinterpret_cast<const float4 *>(x) + (lane + step * 32U) * 8U;
+        float g = 0.f;
+        auto word = [&](std::uint32_t bits, unsigned offset) {
+            float4 wa, wb;
+            iu4_gdp6::decode_i4x8(bits, wa, wb);
+            g += iu4_gdp6::dot_f4_f4(wa, __ldg(a + offset))
+               + iu4_gdp6::dot_f4_f4(wb, __ldg(a + offset + 1U));
+        };
+        word(w.x, 0U);
+        word(w.y, 2U);
+        word(w.z, 4U);
+        word(w.w, 6U);
+        sum = fmaf(d, g, sum);
+    }
+    const float v = act_q8_1::warp_sum32(sum);
+    if (lane == 0) p.output[row] = v;
+}
+
+inline void launch_direct_k4096(hipStream_t stream, const float *x, Projection p, unsigned waves) {
+    if (waves == 8U)
+        direct_k4096<8><<<(p.rows + 7U) / 8U, 256, 0, stream>>>(p, x);
+    else
+        direct_k4096<2><<<(p.rows + 1U) / 2U, 64, 0, stream>>>(p, x);
+}
+
+} // namespace strix::core::iu4_retile
+#endif

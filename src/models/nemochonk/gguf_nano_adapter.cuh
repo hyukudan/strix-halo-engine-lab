@@ -28,6 +28,7 @@
 #include "core/gdp_prepare.cuh"
 #include "strix/core/iu4_gdp6.cuh"
 #include "strix/core/iu4_retile.cuh"
+#include "strix/hip/core/iu4_k4096.cuh"
 #include "core/screened_head.hpp"
 #include "strix/core/iu4_screen_device.cuh"
 #include "strix/core/screen_head_iu4_device.cuh"
@@ -11720,6 +11721,7 @@ struct NanoRunner {
 #endif
 
 #ifdef __HIPCC__
+    unsigned shared_down_waves = 0U;
     unsigned masked_decode_bm = 0U;
     bool dense_t16_decode = false;
     bool enable_dense_t16_q8 = false;
@@ -12828,6 +12830,12 @@ struct NanoRunner {
                         q_buf, s_buf, k, rows, clamp, stream,
                         reuse_x_q8 && T == 8U);
                 }
+                return;
+            }
+            if (shared_down_waves && T == 1U && k == 4096U && clamp < 0.f &&
+                &st == &store && name.ends_with(".ffn_down_shexp.weight")) {
+                strix::core::iu4_retile::launch_direct_k4096(
+                    stream, X, {static_cast<const std::uint8_t *>(w), Y, rows}, shared_down_waves);
                 return;
             }
             dispatch_matmat_iu4_g64_soa_hip(
@@ -14541,8 +14549,13 @@ struct NanoRunner {
                 } else {
                     dispatch_matmat_iu4_g64_soa_hip(static_cast<const std::uint8_t *>(su.dev->p),
                         pf.x->p, pf.shexp_act->p, T, cfg.hidden, local_shexp_inter, cfg.expert_clamp, side);
-                    dispatch_matmat_iu4_g64_soa_hip(static_cast<const std::uint8_t *>(sd.dev->p),
-                        pf.shexp_act->p, pf.shexp_out->p, T, local_shexp_inter, cfg.hidden, -1.f, side);
+                    const auto *down = static_cast<const std::uint8_t *>(sd.dev->p);
+                    if (shared_down_waves && T == 1U && local_shexp_inter == 4096U)
+                        strix::core::iu4_retile::launch_direct_k4096(
+                            side, pf.shexp_act->p, {down, pf.shexp_out->p, cfg.hidden}, shared_down_waves);
+                    else
+                        dispatch_matmat_iu4_g64_soa_hip(down, pf.shexp_act->p, pf.shexp_out->p,
+                            T, local_shexp_inter, cfg.hidden, -1.f, side);
                 }
                 gpu::check(hipEventRecord(T == 4U ? cublas.moe_join_ev[0] : cublas.shexp_join, side));
                 shexp_async = true;
@@ -18463,6 +18476,11 @@ inline int run_main(int argc, char **argv) {
 #endif
 #ifdef __HIPCC__
     runner.init_q8_fast(profile, dense_fmt, prop);
+    if (profile == "turbo") {
+        // Resolve once before capture. 1 selects the two-wave trial, 8 the wider CTA.
+        const int mode = strix::envcfg::choice("STRIX_NANO_SHARED_DOWN_FAST", {"0", "1", "2", "8"}, 0);
+        if (mode && is_gfx1151_wave32()) runner.shared_down_waves = mode == 3 ? 8U : 2U;
+    }
 #endif
     {
         runner.split_kv_enabled = nano_launch::split_kv(
