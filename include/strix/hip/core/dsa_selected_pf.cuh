@@ -70,27 +70,7 @@ __device__ __forceinline__ Fragment load(const _Float16 *p) {
     return x;
 }
 
-// RDNA3 WMMA needs identical K fragments in both half-waves. Fetch
-// disjoint halves and exchange packed pairs without changing their bits.
-__device__ __forceinline__ Fragment load_key(const _Float16 *k, unsigned parity) {
-    unsigned local[4], packed[8];
-    __builtin_memcpy(local, k + parity * 8, sizeof(local));
-#pragma unroll
-    for (unsigned i = 0; i < 4; ++i) {
-        const unsigned peer = hip_wave32_dpp::xor32<16, hip_wave32_dpp::DppExchange>(local[i]);
-        packed[i] = parity ? peer : local[i];
-        packed[i + 4] = parity ? local[i] : peer;
-    }
-    Fragment fragment;
-    __builtin_memcpy(&fragment, packed, sizeof(fragment));
-    return fragment;
-}
-
-// One wave per softmax head and per 16-column output fragment.
-inline constexpr unsigned waves = heads, threads = waves * 32, qk_waves = tile / 16;
-static_assert(waves * 16 == width && waves > qk_waves);
-
-static __global__ __launch_bounds__(threads) void attention(
+static __global__ __launch_bounds__(128) void attention(
     const _Float16 *buffer, const unsigned *ids, const unsigned *counts,
     const float *q, float *out, unsigned stride, unsigned base) {
 #if defined(__HIP_DEVICE_COMPILE__) && (!defined(__gfx1151__) || !STRIX_HAS_WMMA_F16_W32)
@@ -99,69 +79,69 @@ static __global__ __launch_bounds__(threads) void attention(
     __shared__ _Float16 query[heads][width], value[tile][width + 8], p[heads][tile];
     __shared__ float score[heads][tile], alpha[heads], denom[heads];
     const unsigned row = blockIdx.x, t = threadIdx.x, wave = t / 32, lane = t % 32;
-    const unsigned col = lane % 16, parity = lane / 16;
+    const unsigned col = lane % 16, parity = lane / 16, slot = wave * 16 + col;
     const unsigned limit = base + row + 1;
     const auto keys = attn::selected_keys(ids, counts, row, stride);
     const auto offset = std::size_t(row) * heads * width;
-    for (unsigned i = t; i < heads * width; i += threads)
+    for (unsigned i = t; i < heads * width; i += 128)
         query[i / width][i % width] = static_cast<_Float16>(q[offset + i]);
-    Acc result = {};
-    Online state;
+    Acc result[4] = {};
+    Online state[4];
+    unsigned id = lookup(keys, slot, limit);
+    Fragment first = id < limit ? load(buffer + std::size_t(id) * 512) : Fragment{};
     __syncthreads();
 
     for (std::size_t start = 0; start < keys.size; start += tile) {
-        // Four waves compute scores. The other waves stage V in contiguous
-        // half-wave strips, with one 16-half fragment per lane.
-        if (wave < qk_waves) {
-            const unsigned slot = wave * 16 + col;
-            const unsigned id = lookup(keys, start + slot, limit);
-            const auto k = buffer + std::size_t(id < limit ? id : 0) * 512;
-            Acc dots = {};
+        // Each wave computes 16 keys against all heads. Mask before addressing KV.
+        const auto k = buffer + std::size_t(id < limit ? id : 0) * 512;
+        Acc dots = {};
 #pragma unroll 4
-            for (unsigned d = 0; d < width; d += 16) {
-                const Fragment b = id < limit ? load_key(k + d, parity) : Fragment{};
-                dots = STRIX_HIP_WMMA_F16(load(query[col] + d), b, dots);
-            }
-#pragma unroll
-            for (unsigned e = 0; e < 8; ++e)
-                score[2 * e + parity][slot] = id < limit ? dots[e] * 0.0625f : -INFINITY;
-        } else {
-            for (unsigned slot = (wave - qk_waves) * 2 + parity; slot < tile;
-                 slot += (waves - qk_waves) * 2) {
-                const unsigned id = lookup(keys, start + slot, limit);
-                const unsigned d = col * 16;
-                const Fragment v = id < limit ? load(buffer + std::size_t(id) * 512 + width + d)
-                                              : Fragment{};
-                __builtin_memcpy(value[slot] + d, &v, sizeof(v));
-            }
+        for (unsigned d = 0; d < width; d += 16) {
+            const Fragment b = d == 0 ? first : load(k + d);
+            dots = STRIX_HIP_WMMA_F16(load(query[col] + d), b, dots);
         }
+#pragma unroll
+        for (unsigned e = 0; e < 8; ++e)
+            score[2 * e + parity][slot] = id < limit ? dots[e] * 0.0625f : -INFINITY;
+
+        // Two lanes per key stage V. Prefetch the next K fragment across softmax/PV.
+#pragma unroll
+        for (unsigned d = 0; d < width; d += 32) {
+            const unsigned j = d + parity * 16;
+            const Fragment v = id < limit ? load(k + width + j) : Fragment{};
+            __builtin_memcpy(value[slot] + j, &v, sizeof(v));
+        }
+        id = lookup(keys, start + tile + slot, limit);
+        first = id < limit ? load(buffer + std::size_t(id) * 512) : Fragment{};
         __syncthreads();
 
-        {
-            const unsigned h = wave;
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned h = wave * 4 + i;
             const float a = score[h][lane], b = score[h][lane + 32];
-            const float factor = state.advance(reduce<true>(fmaxf(a, b)));
-            const float x = state.probability(a), y = state.probability(b);
-            state.sum = state.sum * factor + reduce<false>(x + y);
+            const float factor = state[i].advance(reduce<true>(fmaxf(a, b)));
+            const float x = state[i].probability(a), y = state[i].probability(b);
+            state[i].sum = state[i].sum * factor + reduce<false>(x + y);
             p[h][lane] = static_cast<_Float16>(x);
             p[h][lane + 32] = static_cast<_Float16>(y);
             if (!lane) {
                 alpha[h] = factor;
-                denom[h] = state.sum;
+                denom[h] = state[i].sum;
             }
         }
         __syncthreads();
-        {
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
 #pragma unroll
             for (unsigned e = 0; e < 8; ++e)
-                result[e] *= alpha[2 * e + parity];
-            const unsigned d = wave * 16 + col;
+                result[j][e] *= alpha[2 * e + parity];
+            const unsigned d = wave * 64 + j * 16 + col;
 #pragma unroll 1
             for (unsigned s = 0; s < tile; s += 16) {
                 Fragment v;
 #pragma unroll
                 for (unsigned i = 0; i < 16; ++i) v[i] = value[s + i][d];
-                result = STRIX_HIP_WMMA_F16(load(p[col] + s), v, result);
+                result[j] = STRIX_HIP_WMMA_F16(load(p[col] + s), v, result[j]);
             }
         }
         __syncthreads();
@@ -170,7 +150,10 @@ static __global__ __launch_bounds__(threads) void attention(
     for (unsigned e = 0; e < 8; ++e) {
         const unsigned h = 2 * e + parity;
         const float sum = keys.size ? denom[h] : 0.0f;
-        out[offset + h * width + wave * 16 + col] = sum != 0.0f ? result[e] / sum : 0.0f;
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j)
+            out[offset + h * width + wave * 64 + j * 16 + col] =
+                sum != 0.0f ? result[j][e] / sum : 0.0f;
     }
 #endif
 }
@@ -189,7 +172,7 @@ inline hipError_t enqueue(arch::Target target, const std::uint8_t *kv, const flo
     detail::unpack<<<base + rows, 256, 0, stream>>>(kv, scales, buffer);
     const auto status = hipGetLastError();
     if (status != hipSuccess) return status;
-    detail::attention<<<rows, detail::threads, 0, stream>>>(buffer, ids, counts, q, out, stride, base);
+    detail::attention<<<rows, 128, 0, stream>>>(buffer, ids, counts, q, out, stride, base);
     return hipGetLastError();
 }
 #endif
