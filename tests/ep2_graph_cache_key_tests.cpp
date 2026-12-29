@@ -7,6 +7,9 @@ namespace {
 using Key = strix::core::Ep2GraphCacheKey;
 using strix::core::Ep2GraphCacheTable;
 static_assert(strix::core::kEpMaxGraphT == 8U);
+static_assert(strix::core::can_capture_multislot_round(1U));
+static_assert(!strix::core::can_capture_multislot_round(2U));
+static_assert(!strix::core::can_capture_multislot_round(0U));
 static_assert(std::is_trivially_copyable_v<Key>);
 
 constexpr int check(unsigned mode) {

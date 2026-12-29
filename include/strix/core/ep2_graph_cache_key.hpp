@@ -13,6 +13,12 @@ namespace strix::core {
 
 inline constexpr unsigned kEpMaxGraphT = 8U;
 
+// Whole-round capture includes argmax. A sharded head synchronizes the stream
+// and exchanges winners on the host, so it needs a separate graph boundary.
+[[nodiscard]] constexpr bool can_capture_multislot_round(unsigned world) noexcept {
+    return world == 1U;
+}
+
 struct Ep2GraphCacheKey {
     unsigned t;
     unsigned rank;
