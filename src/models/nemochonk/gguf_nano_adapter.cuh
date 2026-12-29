@@ -13778,6 +13778,9 @@ struct NanoRunner {
         if (hip_use_wy) {
             static const bool hip_wy_mall_chunk =
                 strix::envcfg::flag("STRIX_NANO_WY_MALL_CHUNK", false);
+            static const bool hip_wy_split2 = strix::envcfg::flag("STRIX_NANO_WY_SPLIT2", false);
+            const bool split2 = hip_wy_split2 && GH == 24U && cfg.gdp_k == 128U &&
+                                cfg.gdp_v == 64U && cfg.gdp_r == 3U && cfg.gdp_t == 4U;
             // Sub-chunk WY prep->scan to keep workspace inside the 32 MiB MALL on gfx1151
             // (~27.9 MB for H=24 at 512 tokens vs ~223 MB at T=4096). 512 % 16 == 0 preserves
             // exact 16-token inner chunk boundaries; memory & history thread bit-exact across calls.
@@ -13811,6 +13814,15 @@ struct NanoRunner {
                 wy_p_ms += prof_mark();
                 dispatch_gdp_state([&](auto *tag) {
                     using StateT = std::remove_pointer_t<decltype(tag)>;
+                    if constexpr (std::is_same_v<StateT, float>) {
+                        if (split2) {
+                            flash_wy_fa::enqueue_gdp_wy_scan_split2(
+                                reinterpret_cast<StateT *>(st.memory.p), st.history.p, pf.gdp_qkv->p + qkv_off,
+                                pf.gdp_gate->p + gv_off, store.f32(p + "ssm_norm.weight"), pf.gdp_out->p + gv_off,
+                                GH, sub_t, sub_chunks, cfg.rms_eps, ws, stream);
+                            return;
+                        }
+                    }
                     flash_wy_fa::gdp_wy_scan_kernel<<<GH, 256, 0, stream>>>(
                         reinterpret_cast<StateT *>(st.memory.p), st.history.p, pf.gdp_qkv->p + qkv_off, pf.gdp_gate->p + gv_off,
                         store.f32(p + "ssm_norm.weight"), pf.gdp_out->p + gv_off, sub_t, sub_chunks, cfg.rms_eps, ws);
