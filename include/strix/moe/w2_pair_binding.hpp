@@ -20,13 +20,13 @@ struct W2PairBinding {
         return layers * experts * expert_bytes;
     }
 
-    [[nodiscard]] static bool enabled() { return moe::use_w2_pair_sparse(); }
+    [[nodiscard]] static constexpr bool enabled(W2PairPolicy policy) { return policy.enabled; }
 
     // Expert-major B17 in, two contiguous expert-major planes out. Pass an explicit
     // expert count for a shard. Disabled bindings retain the incumbent without packing.
     [[nodiscard]] static moe::W2PairPlanes pack_layer_w2_pair_sparse(
-        std::span<const std::uint8_t> b17, unsigned experts = Experts) {
-        if (!enabled()) return {};
+        W2PairPolicy policy, std::span<const std::uint8_t> b17, unsigned experts = Experts) {
+        if (!enabled(policy)) return {};
         if (!experts || b17.size() != memory_budget_bytes(1, experts))
             throw std::invalid_argument("W2 layer B17 size mismatch");
         moe::W2PairPlanes layer;
@@ -55,10 +55,10 @@ struct W2PairBinding {
 #if defined(__HIPCC__)
     // False allows fallback. After submission the caller must check status.
     template<unsigned M>
-    static bool try_launch(LayerView device, unsigned index, const float* x, float* y,
+    static bool try_launch(W2PairPolicy policy, LayerView device, unsigned index, const float* x, float* y,
                            std::size_t available_lds, hipStream_t stream, hipError_t& status) {
         const auto p = device.expert(index);
-        return moe::try_launch_w2_pair_sparse<M>(p.codes, p.exponents, x, y, Mid, Width,
+        return moe::try_launch_w2_pair_sparse<M>(policy, p.codes, p.exponents, x, y, Mid, Width,
                                                  available_lds, stream, status);
     }
 #endif

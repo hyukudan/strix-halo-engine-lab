@@ -39,17 +39,17 @@ __global__ void w2_pair_sparse_kernel(const std::uint8_t* codes, const std::uint
 // False means the caller should retain the incumbent route. A submitted
 // launch reports its HIP status separately and must never be replayed on error.
 template<unsigned M, bool Routed = false, class... Route>
-inline bool try_launch_w2_pair_sparse(const std::uint8_t* codes, const std::uint8_t* exps,
+inline bool try_launch_w2_pair_sparse(W2PairPolicy policy, const std::uint8_t* codes, const std::uint8_t* exps,
                                       const float* x, float* y, unsigned mid, unsigned width,
                                       std::size_t available_lds, hipStream_t stream,
                                       hipError_t& status, unsigned cutoff = 12,
                                       const unsigned* ids = nullptr, unsigned slots = 1,
                                       Route... route) {
-    // The shard caller owns its opt-in. The original form keeps the Nano gate.
+    if (!policy.enabled) return false;
     if constexpr (sizeof...(Route)) {
         static_assert(Routed && sizeof...(Route) == 1);
         if (!(route.count && ...)) return false;
-    } else if (!use_w2_pair_sparse()) return false;
+    }
     constexpr unsigned threads = Routed ? 32 * w2_pair_detail::waves : 128;
     const auto scratch = Routed ? 0U : (mid / 32U) * sizeof(unsigned);
     if (!codes || !exps || !x || !y || !mid || mid % 32U ||

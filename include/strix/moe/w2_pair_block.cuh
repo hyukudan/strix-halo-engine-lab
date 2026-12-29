@@ -6,12 +6,11 @@
 #include <cuda_runtime.h>
 #endif
 #include <strix/moe/w2_pair_sparse.hpp>
-#include <strix/env_flags.hpp>
 
 namespace strix::moe {
 
 // Bind only after packing. Rows are compacted by expert, x[M][mid], y[M][width].
-inline bool use_w2_pair_sparse() { return envcfg::nano_w2_pair_sparse(); }
+struct W2PairPolicy { bool enabled; };
 
 namespace w2_pair_detail {
 #if defined(__HIPCC__) || defined(__CUDACC__)

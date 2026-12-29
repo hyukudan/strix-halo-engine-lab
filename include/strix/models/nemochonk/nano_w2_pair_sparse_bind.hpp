@@ -1,5 +1,6 @@
 #pragma once
 
+#include <strix/env_flags.hpp>
 #include <strix/moe/w2_pair_binding.hpp>
 #include <strix/moe/w2_pair_reader.hpp>
 #include <strix/models/nemochonk/nano_launch_defaults.hpp>
@@ -23,11 +24,12 @@ inline constexpr auto expert_bytes = Binding::expert_bytes;
     return Binding::memory_budget_bytes(layers, experts);
 }
 
-[[nodiscard]] inline bool enabled() { return Binding::enabled(); }
+[[nodiscard]] inline moe::W2PairPolicy policy() { return {envcfg::nano_w2_pair_sparse()}; }
+[[nodiscard]] inline bool enabled() { return Binding::enabled(policy()); }
 
 [[nodiscard]] inline moe::W2PairPlanes pack_layer_w2_pair_sparse(
     std::span<const std::uint8_t> b17, unsigned experts = E) {
-    return Binding::pack_layer_w2_pair_sparse(b17, experts);
+    return Binding::pack_layer_w2_pair_sparse(policy(), b17, experts);
 }
 
 constexpr bool single_row(unsigned rows, unsigned routes) { return rows == 1 && routes == top_k; }
@@ -152,10 +154,10 @@ inline bool try_launch_routed(const std::uint8_t* weights, unsigned experts,
     if (!weights || !experts || experts > E) return false;
     const auto* scales = weights + experts * code_bytes;
 #if defined(__HIPCC__)
-    return moe::try_launch_w2_pair_sparse<1, true>(weights, scales, x, y, H, D, 0,
+    return moe::try_launch_w2_pair_sparse<1, true>(policy(), weights, scales, x, y, H, D, 0,
                                                    stream, status, 12, ids, slots);
 #else
-    return moe::cuda::try_launch_w2_pair_sparse<1, true>(weights, scales, x, y, H, D,
+    return moe::cuda::try_launch_w2_pair_sparse<1, true>(policy(), weights, scales, x, y, H, D,
                                                          stream, status, 12, ids, slots);
 #endif
 }
@@ -165,7 +167,7 @@ inline bool try_launch_routed(const std::uint8_t* weights, unsigned experts,
 template<unsigned M>
 inline bool try_launch(LayerView device, unsigned index, const float* x, float* y,
                        std::size_t available_lds, hipStream_t stream, hipError_t& status) {
-    return Binding::try_launch<M>(device, index, x, y, available_lds, stream, status);
+    return Binding::try_launch<M>(policy(), device, index, x, y, available_lds, stream, status);
 }
 #endif
 

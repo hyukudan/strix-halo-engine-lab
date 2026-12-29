@@ -68,22 +68,24 @@ static void compare(W2::LayerView p, const std::uint8_t* src, unsigned dead) {
 }
 
 int main(int argc, char**) {
+    // CTest sets the Nano switch opposite to this explicit policy.
+    const moe::W2PairPolicy policy{argc == 1};
     if (argc > 1) {
-        check(!W2::enabled());
-        const auto empty = W2::pack_layer_w2_pair_sparse({});
+        check(!W2::enabled(policy));
+        const auto empty = W2::pack_layer_w2_pair_sparse(policy, {});
         check(empty.codes.empty() && empty.exponents.empty());
         return 0;
     }
-    check(W2::enabled());
+    check(W2::enabled(policy));
     std::vector<std::uint8_t> raw(W2::memory_budget_bytes(1,2));
     std::mt19937 rng(58);
     for (std::size_t i = 0; i < raw.size(); ++i)
         raw[i] = std::uint8_t(i%17 ? rng() : 115+rng()%25);
     try {
-        (void)W2::pack_layer_w2_pair_sparse(raw);
+        (void)W2::pack_layer_w2_pair_sparse(policy, raw);
         return 1;
     } catch (const std::invalid_argument&) {}
-    const auto layer = W2::pack_layer_w2_pair_sparse(raw,2);
+    const auto layer = W2::pack_layer_w2_pair_sparse(policy, raw,2);
     check(layer.codes.size() == 2*W2::code_bytes);
     check(layer.exponents.size() == 2*W2::exponent_bytes);
     const W2::LayerView view{layer.codes.data(), layer.exponents.data(), 2};

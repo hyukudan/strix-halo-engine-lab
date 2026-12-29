@@ -1,5 +1,6 @@
 #pragma once
 
+#include <strix/env_flags.hpp>
 #include <strix/models/nemochonk/flash_w2_pair_sparse_bind.hpp>
 #if defined(__CUDACC__) && !defined(__HIPCC__)
 #include <strix/cuda/core/moe_w2_pair_sparse.cuh>
@@ -42,10 +43,10 @@ template<class Stream, class Status>
     if (!admit_shard(p, first, slots)) return false;
     const moe::W2PairShard shard{first, p.experts, weights, accum_scale};
 #if defined(__HIPCC__)
-    return moe::try_launch_w2_pair_sparse<1, true>(p.codes, p.exponents, x, y, H, D, 0,
+    return moe::try_launch_w2_pair_sparse<1, true>({true}, p.codes, p.exponents, x, y, H, D, 0,
                                                    stream, status, 12, ids, slots, shard);
 #else
-    return moe::cuda::try_launch_w2_pair_sparse<1, true>(p.codes, p.exponents, x, y, H, D,
+    return moe::cuda::try_launch_w2_pair_sparse<1, true>({true}, p.codes, p.exponents, x, y, H, D,
                                                          stream, status, 12, ids, slots, shard);
 #endif
 }

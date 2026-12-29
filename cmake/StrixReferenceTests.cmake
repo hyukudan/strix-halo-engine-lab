@@ -89,10 +89,10 @@ set_tests_properties(flash_w2_pair_runtime_off PROPERTIES LABELS "cpu;moe"
     ENVIRONMENT "STRIX_FLASH_W2_PAIR_SPARSE=0;STRIX_NANO_W2_PAIR_SPARSE=1")
 strix_reference_test(flash_w2_pair_sparse_bind_tests)
 set_tests_properties(flash_w2_pair_sparse_bind_tests PROPERTIES LABELS "cpu;moe;exactness"
-    ENVIRONMENT "STRIX_NANO_W2_PAIR_SPARSE=1")
+    ENVIRONMENT "STRIX_NANO_W2_PAIR_SPARSE=0")
 add_test(NAME flash_w2_pair_sparse_disabled COMMAND flash_w2_pair_sparse_bind_tests off)
 set_tests_properties(flash_w2_pair_sparse_disabled PROPERTIES LABELS "cpu;moe;exactness"
-    ENVIRONMENT "STRIX_NANO_W2_PAIR_SPARSE=0")
+    ENVIRONMENT "STRIX_NANO_W2_PAIR_SPARSE=1")
 strix_reference_test(w2_pair_sparse_cuda_contract_tests)
 set_tests_properties(w2_pair_sparse_cuda_contract_tests PROPERTIES LABELS "cpu;moe;exactness")
 strix_reference_test(moe_launch_validation_tests)
