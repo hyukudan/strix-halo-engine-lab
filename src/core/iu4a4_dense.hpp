@@ -59,6 +59,16 @@ __host__ __device__ inline std::size_t step_index(unsigned b, unsigned n, unsign
     return ((std::size_t(b) * (outputs / 16U) + n / 16U) * 2U + (n % 2U)) * 8U + (n % 16U) / 2U;
 }
 
+// Row-major signed IU4 G64 input. The rotated destination remains tiled.
+struct RowMajorG64Source {
+    const std::uint8_t* codes;
+    const std::uint16_t* scales;
+    unsigned in;
+    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t* dst) const {
+        return rot::requantise_row_major_g64(codes, scales, in, n, col, b, dst);
+    }
+};
+
 struct Weights {
     const std::uint8_t* codes;  // rotated pack, tile layout [in/16][n/16][16][8]
     const float* step;          // step_index order

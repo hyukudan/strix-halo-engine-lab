@@ -251,6 +251,16 @@ STRIX_ROT_HD inline float requantise_values(const Value& value, unsigned b, unsi
     for (unsigned i = 0; i < kBlock; ++i) put_code(dst, b * kBlock + i, n, outputs, weight_code(v[i], step, rule));
     return step;
 }
+STRIX_ROT_HD inline float requantise_row_major_g64(const std::uint8_t* codes, const std::uint16_t* scales, unsigned in,
+                                                  unsigned outputs, unsigned col, unsigned b, std::uint8_t* dst) {
+    const auto value = [&](unsigned i) {
+        const std::size_t k = std::size_t(col) * in + b * kBlock + i;
+        const unsigned v = (codes[k / 2U] >> (4U * (k & 1U))) & 15U;
+        const int q = v < 8U ? int(v) : int(v) - 16;
+        return static_cast<float>(q) * onfly::f16_bits_to_f32(scales[k / 64U]);
+    };
+    return requantise_values(value, b, col, outputs, dst);
+}
 STRIX_ROT_HD inline float requantise_codes(const std::uint8_t* src, const std::uint16_t* src_scales, unsigned in, unsigned outputs,
                                           unsigned n, unsigned b, std::uint8_t* dst, WeightRule rule = WeightRule::amax) {
     const auto value = [&](unsigned i) {

@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <string_view>
 #include <vector>
@@ -44,9 +45,44 @@ std::vector<float> gaussian_row(std::mt19937& g, unsigned in, bool outliers) {
     return r;
 }
 std::uint16_t f16_bits(float v) { return strix::core::onfly::f32_to_f16_bits(v); }
+
+void check_row_major_g64() {
+    constexpr unsigned in = 256, outputs = 32, blocks = in / rot::kBlock;
+    std::mt19937 gen(6404U);
+    std::vector<std::uint8_t> rows(outputs * in / 2), tiled(rows.size());
+    std::vector<std::uint16_t> scales(outputs * in / 64);
+    for (unsigned i = 0; i < scales.size(); ++i) scales[i] = f16_bits(float(i + 1U) / 4096.0f);
+    for (unsigned n = 0; n < outputs; ++n)
+        for (unsigned k = 0; k < in; ++k) {
+            const int q = int(gen() % 16U) - 8;
+            rows[n * (in / 2) + k / 2] |= std::uint8_t((unsigned(q) & 15U) << (4U * (k % 2U)));
+            rot::put_code(tiled.data(), k, n, outputs, q);
+        }
+    std::vector<std::uint8_t> got(rows.size()), ref(rows.size());
+    float steps[outputs * blocks], oracle[outputs * blocks];
+    for (unsigned n = 0; n < outputs; ++n)
+        for (unsigned b = 0; b < blocks; ++b) {
+            steps[n * blocks + b] = rot::requantise_row_major_g64(rows.data(), scales.data(), in, outputs, n, b, got.data());
+            rot::requantise_block(tiled.data(), scales.data(), in, outputs, n, b, ref.data(), oracle);
+        }
+    check(got == ref, "row-major G64: rotated tiled codes");
+    check(std::memcmp(steps, oracle, sizeof steps) == 0, "row-major G64: FP32 step bits");
+    for (unsigned m = 0; m < 5; ++m) {
+        auto x = gaussian_row(gen, in, m == 0);
+        std::int8_t a[in];
+        std::uint8_t u[in / rot::kGroupA];
+        const float base = rot::quantise_row(x.data(), in, a, u);
+        for (unsigned n = 0; n < outputs; ++n) {
+            const float y = rot::dot(a, u, base, got.data(), steps, in, outputs, n);
+            const float expected = rot::dot(a, u, base, ref.data(), oracle, in, outputs, n);
+            check(std::memcmp(&y, &expected, sizeof y) == 0, "row-major G64: GEMM output bits");
+        }
+    }
+}
 }  // namespace
 
 int main() {
+    check_row_major_g64();
     constexpr unsigned in = 1024, outputs = 32;
     std::mt19937 gen(12345U);
     {  // 1

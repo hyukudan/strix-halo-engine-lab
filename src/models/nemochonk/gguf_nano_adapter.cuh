@@ -2362,7 +2362,7 @@ struct ResidentStore {
         unsigned count = 0;
         size_t total_b = 0;
         for (const auto &[nm, rt] : map) {
-            if (rt.dtype != GgmlType::IU4_G64_SOA || !rt.info || rt.info->dims.size() < 2) continue;
+            if (rt.dtype != GgmlType::IU4_G64_SOA || !rt.info || rt.info->dims.size() != 2) continue;
             const unsigned k = unsigned(rt.info->dims[0]);
             const unsigned rows = unsigned(rt.info->dims[1]);
             if (!iu4d::supported(k, rows)) continue;
@@ -2375,7 +2375,8 @@ struct ResidentStore {
             aw.steps = std::make_unique<gpu::Buffer<float>>(sb / sizeof(float));
             const auto *bytes = static_cast<const std::uint8_t *>(rt.dev->p);
             const auto *scales = reinterpret_cast<const std::uint16_t *>(bytes + (size_t(rows) * k) / 2U);
-            iu4d::enqueue_requantise(bytes, scales, k, rows, aw.codes->p, aw.steps->p, stream);
+            iu4d::enqueue_requantise_source(iu4d::RowMajorG64Source{bytes, scales, k},
+                                            k, rows, aw.codes->p, aw.steps->p, stream);
             a4_map.emplace(nm, std::move(aw));
             total_b += cb + sb;
             ++count;
@@ -12782,7 +12783,7 @@ struct NanoRunner {
             static const bool use_dense_a4w4 = dense_iu4a4_enabled();
             if (use_dense_a4w4 && T >= 16U) {
                 auto it_a4 = st.a4_map.find(name);
-                if (it_a4 != st.a4_map.end()) {
+                if (it_a4 != st.a4_map.end() && it_a4->second.in == k && it_a4->second.n == rows) {
                     namespace iu4d = strix::core::iu4a4_dense;
                     const auto &aw = it_a4->second;
                     const size_t cb = iu4d::act_code_bytes(T, k);
