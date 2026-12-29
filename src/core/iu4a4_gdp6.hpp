@@ -15,21 +15,35 @@
 
 namespace strix::core::iu4a4_gdp6 {
 
-// GDP with three reflections, K=128 and V=64 per head. The six weights
-// share one dense Act. Only the combined beta/alpha range must tile evenly.
+// Projection-major rows. Input width is a property of the physical image,
+// independent of the number of local query channels.
 enum Projection : unsigned { q, k, v, beta, alpha, gate, count };
 
-template<unsigned Heads>
+template<unsigned Heads, unsigned K = 128, unsigned V = 64, unsigned R = 3>
 struct Layout {
-    static_assert(Heads > 0 && Heads <= 0xffffffffU / 772U && Heads % 8U == 0);
-    static constexpr unsigned rows = Heads * 772U;
+    static constexpr unsigned heads = Heads, key_width = K, value_width = V, reflections = R;
+
+    static constexpr bool supported() {
+        if constexpr ((Heads != 12 && Heads != 20 && Heads != 24 && Heads != 40) || !K || !V || !R)
+            return false;
+        // Bound each factor before multiplying. Only beta/alpha may share a tile.
+        constexpr auto channels = std::uint64_t{K} + V + 1U;
+        constexpr auto copies = std::uint64_t{R} + 1U;
+        return channels <= 0xffffffffU / (Heads ? Heads : 1U) / copies &&
+               Heads * K % 16U == 0 && Heads * V % 16U == 0 && Heads * copies % 16U == 0;
+    }
+    static constexpr unsigned rows = supported() ? Heads * (K + V + 1U) * (R + 1U) : 0U;
     static constexpr unsigned tiles = rows / 16U;
 
     struct Slice {
         unsigned first, size;
 
-        // Both planes retain the parent stride. In particular alpha starts
-        // halfway through a tile for 24 heads, including its swizzled steps.
+        // Both planes retain the parent stride. A vector load at the first
+        // step requires this additional check. Alpha at lane 4 or 12 (12/20
+        // heads) is scalar-addressable but only the parent tile is loaded.
+        STRIX_GDP6_A4_HD constexpr bool aligned_start() const {
+            return size && first % 4U == 0 && step(0, 0) % 4U == 0;
+        }
         STRIX_GDP6_A4_HD std::size_t code_byte(unsigned local, unsigned input) const {
             return iu4a4_rot::pack_byte(input, first + local, rows);
         }
@@ -39,7 +53,10 @@ struct Layout {
     };
 
     STRIX_GDP6_A4_HD static constexpr Slice slice(unsigned p) {
-        constexpr unsigned offsets[] = {0, 128, 512, 704, 707, 708, 772};
+        if constexpr (!rows) return {};
+        constexpr unsigned keys = K + R * K;
+        constexpr unsigned values = keys + R * V;
+        constexpr unsigned offsets[] = {0, K, keys, values, values + R, values + R + 1U, values + R + 1U + V};
         return p < count ? Slice{Heads * offsets[p], Heads * (offsets[p + 1] - offsets[p])}
                          : Slice{rows, 0};
     }
@@ -67,14 +84,17 @@ struct Layout {
     };
 
     static bool fits(unsigned in, std::span<std::uint8_t> codes, std::span<float> steps) {
-        return iu4a4_rot::dense_shape(in, rows) && codes.data() && steps.data() &&
-               codes.size() / rows >= in / 2U && steps.size() / rows >= in / iu4a4_rot::kBlock &&
-               reinterpret_cast<std::uintptr_t>(codes.data()) % 16U == 0 &&
-               reinterpret_cast<std::uintptr_t>(steps.data()) % 16U == 0;
+        const auto image = physical(in);
+        if (!image.admitted() || !codes.data() || !steps.data() ||
+            codes.size() < image.weight_code_bytes() || steps.size_bytes() < image.weight_step_bytes())
+            return false;
+        const auto c = reinterpret_cast<std::uintptr_t>(codes.data());
+        const auto t = reinterpret_cast<std::uintptr_t>(steps.data());
+        if (c % 16U || t % 16U) return false;
+        return c < t ? t - c >= image.weight_code_bytes() : c - t >= image.weight_step_bytes();
     }
 
-    // Host pack into caller-owned disjoint planes. All slice code starts
-    // are 16-byte aligned, as are the first steps (multiples of four floats).
+    // Pack full parent tiles, never a rebased beta or alpha plane.
     template<class Value>
     static bool pack(const Source<Value>& src, unsigned in, std::span<std::uint8_t> codes, std::span<float> steps) {
         if (!fits(in, codes, steps)) return false;
@@ -83,14 +103,15 @@ struct Layout {
                 steps[iu4a4_dense::step_index(b, r, rows)] = src.requantise(r, b, rows, codes.data());
         return true;
     }
-};
 
-// One physical GEMM segment: beta and alpha share a tile. Consumers use
-// slice(p) for packed weights and output(p) for the strided FP32 result.
-struct T2 : Layout<24> {
+    // One segment, including the tile shared by beta and alpha.
     static constexpr iu4a4_projections::Layout physical(unsigned in) {
         constexpr unsigned widths[] = {rows};
-        return iu4a4_projections::make_layout(in, widths);
+        const auto image = iu4a4_projections::make_layout(in, widths);
+        if (!image.admitted() || rows > SIZE_MAX / image.in ||
+            std::uint64_t{rows} * (image.in / iu4a4_rot::kBlock) > 0xffffffffULL * 256U)
+            return {};
+        return image;
     }
 
     struct View {
@@ -99,7 +120,7 @@ struct T2 : Layout<24> {
     };
 
     static bool fits_output(std::span<float> y, unsigned tokens) {
-        return tokens && y.data() && y.size() / rows >= tokens &&
+        return tokens && tokens <= 0xfffffff0U && y.data() && rows && y.size() / tokens >= rows &&
                reinterpret_cast<std::uintptr_t>(y.data()) % 16U == 0;
     }
 
@@ -109,6 +130,8 @@ struct T2 : Layout<24> {
         return y && s.size ? View{y + s.first, s.size, rows} : View{};
     }
 };
+
+using T2 = Layout<24>;
 
 }  // namespace strix::core::iu4a4_gdp6
 
