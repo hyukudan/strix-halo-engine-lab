@@ -7422,6 +7422,7 @@ __global__ void moe_build_uniq_kernel(const unsigned *__restrict__ d_ids, unsign
 // ---------------------------------------------------------------------------
 // 3-Stage Register-Resident Parallel GDP Prefill (1536 CTAs on 188 SMs!)
 // ---------------------------------------------------------------------------
+template <unsigned Width>
 __global__ void pack_gdp_qkv_batch_kernel(const float *__restrict__ q_b, const float *__restrict__ k_b,
                                           const float *__restrict__ v_b, const float *__restrict__ tc,
                                           const float *__restrict__ beta_rh_b, float *__restrict__ out_qkv_b,
@@ -7437,23 +7438,28 @@ __global__ void pack_gdp_qkv_batch_kernel(const float *__restrict__ q_b, const f
     float *out_qkv = out_qkv_b + size_t(tok) * heads * W;
     float *out_beta = out_beta_b + size_t(tok) * heads * R;
     if (threadIdx.x < R) out_beta[h * R + threadIdx.x] = beta_rh[threadIdx.x * heads + h];
-    for (unsigned i = threadIdx.x; i < W; i += blockDim.x) {
+    // Each reflection and token pitch is a multiple of four floats.
+    static_assert((Width == 1 || Width == 4) && KD % Width == 0 && VD % Width == 0 && QW % Width == 0);
+    for (unsigned i = threadIdx.x * Width; i < W; i += blockDim.x * Width) {
         const unsigned dst = h * W + i;
-        float val;
+        const float *in;
         unsigned src;
-        if (i < QW) { src = h * QW + i; val = q[src]; }
+        if (i < QW) { src = h * QW + i; in = q + src; }
         else if (i < QW + KW) {
             const unsigned ki = i - QW, r = ki / KD, d = ki % KD;
             const unsigned koff = (r * heads + h) * KD + d;
-            src = heads * QW + koff; val = k[koff];
+            src = heads * QW + koff; in = k + koff;
         } else {
             const unsigned vi = i - QW - KW, r = vi / VD, d = vi % VD;
             const unsigned voff = (r * heads + h) * VD + d;
-            src = heads * (QW + KW) + voff; val = v[voff];
+            src = heads * (QW + KW) + voff; in = v + voff;
         }
-        out_qkv[dst] = val;
+        if constexpr (Width == 4)
+            *reinterpret_cast<float4 *>(out_qkv + dst) = *reinterpret_cast<const float4 *>(in);
+        else
+            out_qkv[dst] = *in;
         if (tok == 0) {
-            for (unsigned t = 0; t < TCONV; ++t) out_taps[dst * TCONV + t] = tc[src * TCONV + t];
+            for (unsigned t = 0; t < Width * TCONV; ++t) out_taps[dst * TCONV + t] = tc[src * TCONV + t];
         }
     }
 }
@@ -14083,20 +14089,13 @@ struct NanoRunner {
             cuda_prepared_gdp = true;
         }
 #endif
-        if (!hip_did_fused_gdp6 && !cuda_prepared_gdp) {
-            pack_gdp_qkv_batch_kernel<<<dim3(GH, T), 256, 0, stream>>>(
-                pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"), pf.gdp_beta->p,
-                pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_beta_hr->p, GH);
-            double mpk = prof_mark(); pf_prof.gdp_pack_ms += mpk;
-        }
-
 #ifdef __HIPCC__
         static const bool hip_gdp_serial = strix::envcfg::flag("STRIX_NANO_GDP_SERIAL", false);
         const bool hip_use_wy = (!pack && !multislot && !save_snaps && T >= 16U && !hip_gdp_serial);
         const bool direct_pf = hip_use_wy && gdp_direct_pf_enabled() && !gdp_fp16_enabled() &&
                                (GH == 12U || GH == 24U) && cfg.gdp_k == 128U && cfg.gdp_v == 64U &&
                                cfg.gdp_r == 3U && cfg.gdp_t == 4U;
-        // Packing has consumed K on this stream. Reuse its storage for G1 tile edges.
+        // K storage becomes available for G1 tile edges after packing on this stream.
         namespace g1 = strix::hip::core::gdp6;
         static const bool request_g1 = strix::envcfg::nano_gdp6_epilogue();
         const g1::View epilogue{pf.gdp_taps->p, st.history.p, pf.gdp_hist_tmp->p,
@@ -14104,6 +14103,25 @@ struct NanoRunner {
         const bool use_g1 = request_g1 && !pack && !multislot && !save_snaps &&
             g1::eligible(epilogue, pf.gdp_qkv->p, pf.gdp_k->n, T, cfg.gdp_k, cfg.gdp_v,
                          cfg.gdp_r, cfg.gdp_t, is_gfx1151_wave32());
+#endif
+        if (!hip_did_fused_gdp6 && !cuda_prepared_gdp) {
+            auto launch_pack = [&](auto width) {
+                constexpr unsigned lanes = decltype(width)::value;
+                pack_gdp_qkv_batch_kernel<lanes><<<dim3(GH, T), lanes == 4 ? 192 : 256, 0, stream>>>(
+                    pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"), pf.gdp_beta->p,
+                    pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_beta_hr->p, GH);
+            };
+#ifdef __HIPCC__
+            // G1 admission already checks K (edge scratch) and the packed destination.
+            if (use_g1 && ((reinterpret_cast<std::uintptr_t>(pf.gdp_q->p) |
+                            reinterpret_cast<std::uintptr_t>(pf.gdp_v->p)) & 15U) == 0)
+                launch_pack(std::integral_constant<unsigned, 4>{});
+            else
+#endif
+                launch_pack(std::integral_constant<unsigned, 1>{});
+            pf_prof.gdp_pack_ms += prof_mark();
+        }
+#ifdef __HIPCC__
         // WY prep owns its own convolution. Explicit G1 uses the standalone path
         // (including its separate conv + L2 fallback) and keeps gate preparation.
         if (hip_use_wy && !direct_pf && !request_g1) {
@@ -14171,7 +14189,6 @@ struct NanoRunner {
                 constexpr unsigned tile = g1::packed_tile_rows;
                 const dim3 grid(7U * GH, 1U + (T - 1U) / tile);
                 g1::packed_panel<tile><<<grid, 32, 0, stream>>>(epilogue, pf.gdp_qkv->p, T);
-                g1::fix_prefix<tile><<<grid, 32, 0, stream>>>(epilogue, T);
                 gpu::check(hipMemcpyAsync(st.history.p, epilogue.next, 4 * epilogue.stride * sizeof(float),
                                           hipMemcpyDeviceToDevice, stream));
             } else

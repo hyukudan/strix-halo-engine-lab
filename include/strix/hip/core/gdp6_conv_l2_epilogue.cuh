@@ -181,8 +181,7 @@ template <unsigned TileRows> __global__ void packed_panel(View v, const float *i
 
 // Launch after the producer on the same stream. Grid (7 * heads,
 // ceil(rows / TileRows)), block (32). One wave owns each prefix.
-// The packed binding still issues this launch. Its panel already wrote
-// every row and the final history, so only register producers need repair.
+// Only register producers need repair. Packed panels finish inline.
 template <unsigned TileRows, bool Packed = true> __global__ void fix_prefix(View v, std::size_t rows) {
     if constexpr (Packed)
         return;
