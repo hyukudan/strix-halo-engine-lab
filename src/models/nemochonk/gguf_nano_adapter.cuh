@@ -17934,6 +17934,7 @@ inline int run_main(int argc, char **argv) {
                       << "      default 128 including any EOS, 0 for already on-policy input)\n"
                       << "  --prompt-ids <csv>         Comma-separated prompt token IDs\n"
                       << "  --tokens/--max-tokens <N>  Tokens to generate (default: 128)\n"
+                      << "  --temp 0                   Greedy only (default for all slot counts)\n"
                       << "  --ctx <N>                  KV cache capacity (default: 8192)\n"
                       << "  --concurrency <C>          Concurrent decode slots: 1|2|4|8|16|32|64 (HIP: 1x only; default: 1)\n"
                       << "  --distinct-prompts         Populate each concurrent slot with a distinct prompt (and print expert stats)\n"
@@ -17966,7 +17967,7 @@ inline int run_main(int argc, char **argv) {
                       << "  --ep2-timeout <sec>        EP2 connect timeout (default: 180)\n"
                       << "  --device <idx>             GPU index (default: 0)\n";
             return 0;
-        }
+        } else nano_launch::check_greedy_option(a, argc, argv, i);
     }
 
     if (dflash_k && dflash_path.empty())

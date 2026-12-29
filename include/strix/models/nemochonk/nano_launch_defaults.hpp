@@ -2,6 +2,7 @@
 
 #include "strix/env_flags.hpp"
 
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -11,6 +12,26 @@
 namespace strix::nemochonk::nano_launch {
 
 inline constexpr char default_profile[] = "turbo";
+
+// All GGUF Nano decode routes select argmax, including the first prefill pick.
+inline void check_greedy_option(std::string_view arg, int argc, const char* const* argv, int& i) {
+    const auto eq = arg.find('=');
+    const auto key = arg.substr(0, eq);
+    if (key == "--top-p" || key == "--top-k" || key == "--seed" || key == "--min-p")
+        throw std::invalid_argument("GGUF Nano is greedy-only and does not support " + std::string(key));
+    if (key != "--temp" && key != "--temperature") return;
+    std::string_view value;
+    if (eq != arg.npos) value = arg.substr(eq + 1);
+    else if (i + 1 < argc) value = argv[++i];
+    if (!value.empty()) {
+        double temp{};
+        const auto end = value.data() + value.size();
+        const auto parsed = std::from_chars(value.data(), end, temp);
+        if (parsed.ec == std::errc{} && parsed.ptr == end && temp == 0.0) return;
+    }
+    throw std::invalid_argument("GGUF Nano is greedy-only for all slot counts. Use --temp 0 or omit " +
+                                std::string(key));
+}
 
 struct HipQ8Policy {
     bool dense_t16;

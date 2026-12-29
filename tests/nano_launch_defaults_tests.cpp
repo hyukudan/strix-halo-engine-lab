@@ -59,6 +59,23 @@ void set_switch(const char* name, const char* value) {
 }
 
 int main() {
+    const char* args[] = {"run", "--concurrency", "8", "--temp", "0", "--tokens"};
+    int index = 3;
+    check_greedy_option(args[index], 6, args, index);
+    if (index != 4) return 1;
+    check_greedy_option("--temperature=0.0", 6, args, index);
+    if (index != 4) return 1;
+    args[4] = "0.6";
+    for (const char* option : {"--temp", "--temp=0.6", "--temperature", "--temp=nan",
+                               "--temp=0junk", "--temp=-1", "--top-p", "--top-k=5", "--seed", "--min-p"}) {
+        index = 3;
+        try {
+            check_greedy_option(option, 6, args, index);
+            return 1;
+        } catch (const std::invalid_argument& e) {
+            if (std::string_view(e.what()).find("greedy-only") == std::string_view::npos) return 1;
+        }
+    }
     constexpr const char* quantized[] = {
         "STRIX_NANO_MOE_Q8_1", "STRIX_NANO_T8_Q8_1", "STRIX_NANO_T16_Q8_1",
         "STRIX_NANO_MULTI_Q8_1", "STRIX_NANO_Q8_FAST", "STRIX_NANO_T16_FP8",
