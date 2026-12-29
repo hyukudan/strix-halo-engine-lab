@@ -115,6 +115,34 @@ void probes() {
         CHECK(p.choose(other, arms, 128) == ar);
     }
 }
+
+void mtp_rounds() {
+    MtpRoundRate rate;
+    rate.begin_request(1, true);
+    std::size_t emitted = 1;
+    unsigned captures = 0;
+    auto run = [&](unsigned expected, unsigned accepted, unsigned count, bool capture = false) {
+        CHECK(rate.choose(128, 10, emitted, captures) == expected);
+        const auto start = std::chrono::steady_clock::time_point{};
+        rate.start(start);
+        emitted += count;
+        captures += unsigned(capture);
+        rate.finish(start + std::chrono::microseconds(100), accepted, emitted, captures);
+    };
+    run(0, 0, 1, true);
+    run(0, 0, 1);
+    run(0, 0, 1);
+    run(1, 1, 2); // switch
+    run(1, 1, 2, true);
+    run(1, 1, 1); // EOS truncates the bonus
+    run(1, 1, 2);
+    run(1, 1, 2);
+    run(0, 0, 1); // first challenge holds AR
+    rate.begin_request(1, true);
+    CHECK(rate.choose(16, 10, emitted, captures) == 1);
+    CHECK(rate.choose(1, 10, emitted, captures) == 0);
+    CHECK(rate.choose(16, 8192, emitted, captures) == 0);
+}
 } // namespace
 
 int main() {
@@ -123,4 +151,5 @@ int main() {
     hysteresis();
     tails();
     probes();
+    mtp_rounds();
 }

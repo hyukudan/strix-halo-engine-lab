@@ -353,6 +353,11 @@ On gfx1151 wave32, `STRIX_NANO_IU4_GDP6_RETILE` and
 `0` to disable that retile or `1` to include BM=1. Existing operand and
 device checks still apply. CUDA defaults remain off.
 
+Set `STRIX_NANO_ROUND_RATE_PLANNER=1` with `--mtp-adaptive` to choose between
+AR and MTP depths by emitted tokens per synchronized round time. This experiment
+is off by default and applies to single-slot, single-rank Nano CLI and stdin
+requests. AR maintains draft state for later probes. Fixed depth is unchanged.
+
 Set `STRIX_NANO_GRAPH_DEVICE_POS=1` to try device-side token and position
 updates during single-rank, multislot target-only CLI graph replay. The default
 is off (`0`). Decode profiling retains host uploads. The host checks results

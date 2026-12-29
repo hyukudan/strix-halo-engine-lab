@@ -1,6 +1,8 @@
 #pragma once
 
+#include <chrono>
 #include <cmath>
+#include <vector>
 #include <compare>
 #include <cstdint>
 #include <map>
@@ -147,6 +149,53 @@ public:
         h.bin.us = 0.9 * h.bin.us + obs.elapsed_us;
         ++h.bin.samples;
         h.last = ++state.rounds;
+    }
+};
+
+// Single-slot MTP calibration for one runner. The caller supplies synchronized
+// timestamps and cumulative output counts, including any EOS actually emitted.
+class MtpRoundRate {
+    using Time = std::chrono::steady_clock::time_point;
+    RoundRatePlanner planner_;
+    std::vector<Arm> legal_;
+    Regime regime_{};
+    Arm arm_{};
+    Time start_{};
+    std::size_t before_ = 0;
+    unsigned captures_ = 0;
+    bool switched_ = false;
+
+public:
+    void begin_request(unsigned depth, bool graph) {
+        planner_.begin_request();
+        regime_.plan = depth;
+        regime_.graph_state = unsigned(graph);
+        arm_ = {};
+        switched_ = false;
+        legal_.clear();
+        for (unsigned k = 1; k <= depth; ++k) legal_.push_back({Family::MTP, k});
+    }
+
+    unsigned choose(unsigned remaining, unsigned pos, std::size_t emitted, unsigned captures) {
+        regime_.context_band = pos / 4096U;
+        before_ = emitted;
+        captures_ = captures;
+        // Repeat a switched probe once so stale-arm exploration yields a usable sample.
+        const Arm next = switched_ && remaining > 32U && arm_.k < remaining
+            ? arm_ : planner_.choose(regime_, legal_, remaining);
+        switched_ = next != arm_;
+        arm_ = next;
+        return arm_.k;
+    }
+
+    void start(Time now) { start_ = now; }
+
+    void finish(Time now, unsigned accepted, std::size_t emitted, unsigned captures) {
+        if (switched_ || emitted <= before_) return;
+        const double us = std::chrono::duration<double, std::micro>(now - start_).count();
+        const auto committed = emitted - before_;
+        planner_.observe(regime_, {arm_, arm_.k, accepted, unsigned(committed), us,
+                                   false, committed != accepted + 1U, captures != captures_});
     }
 };
 

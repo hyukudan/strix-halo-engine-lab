@@ -1680,6 +1680,7 @@
 {"STRIX_NANO_PACKED_PREFILL", "flag", "off", "unclassified", "docs/engine/prefill/nano-packed.md"},
 {"STRIX_NANO_PF_FFN_OVERLAP", "text", "site", "unclassified", ""},
 {"STRIX_NANO_PIPELINE_PIECES", "text", "site", "unclassified", ""},
+{"STRIX_NANO_ROUND_RATE_PLANNER", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_T16_FP8", "text", "site", "unclassified", ""},
 {"STRIX_NANO_WMMA_DECODE", "flag", "off", "unclassified", ""},
 {"STRIX_NANO_WY_MALL_CHUNK", "flag", "off", "unclassified", ""},
