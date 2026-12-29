@@ -29,6 +29,17 @@ inline float configured_sigma() {
 #define STRIX_ROT_HD
 #endif
 
+// Packed partials feed one batched final reduction. The workspace itself
+// can be reused after each row's rescore on the same stream.
+struct Row {
+    const float *hidden;
+    float *values;
+    unsigned *ids;
+};
+inline Row row_at(unsigned i, const float *hidden, float *values, unsigned *ids) {
+    return {hidden + i * width, values + i * partials, ids + i * partials};
+}
+
 struct Winner { float score; unsigned id; };
 STRIX_ROT_HD constexpr Winner best(Winner a, Winner b) {
     return b.score > a.score || (b.score == a.score && b.id < a.id) ? b : a;

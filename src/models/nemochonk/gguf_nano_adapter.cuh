@@ -17537,7 +17537,16 @@ struct NanoRunner {
         if (eagle) forward_eagle(K + 1, d_mtp_pos[5].p, true);
         else
             forward_batch_device(K + 1, d_mtp_pos[5].p, true);
-        argmax_batch_device(pf.h_all->p, K + 1);
+#ifdef __HIPCC__
+        // Only native K=1 greedy verification uses the packed pair.
+        if (rotated && K == 1U) {
+            gpu::check(rot::launch_pair(rotated->index.p, rotated->scratch.p, rotated->head, pf.h_all->p,
+                                        bad_flag.p, d_batch_part_val.p, d_batch_part_id.p, rotated->sigma, stream));
+            argmax_batch_final_kernel<<<2, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p,
+                                                             rot::partials, d_batch_best_id.p, d_batch_best_val.p);
+        } else
+#endif
+            argmax_batch_device(pf.h_all->p, K + 1);
 #ifndef __HIPCC__
         if (spec_timing) spec_timing->mark(2, stream);
 #endif
@@ -18634,8 +18643,8 @@ inline int run_main(int argc, char **argv) {
 #ifndef __HIPCC__
         throw std::invalid_argument("Rotated head requires HIP");
 #endif
-        if (!NanoScreenHead::admits_rotation(profile, concurrency, head_fmt == HeadFmt::IU4, use_external))
-            throw std::invalid_argument("Rotated head requires TURBO single-request IU4 pure AR");
+        if (!NanoScreenHead::admits_rotation(profile, concurrency, head_fmt == HeadFmt::IU4, use_external, mtp_draft))
+            throw std::invalid_argument("Rotated head requires TURBO single-request IU4 AR or native MTP K=1");
     }
     nano_launch::validate_exact(profile, dense_fmt_name(dense_fmt), head_fmt_name(head_fmt));
     std::cout << "Profile: " << profile << " (dense_fmt=" << dense_fmt_name(dense_fmt)
@@ -19228,8 +19237,8 @@ inline int run_main(int argc, char **argv) {
     const bool use_mtp = (mtp_draft > 0 && runner.mtp_drafter != nullptr);
 #ifdef __HIPCC__
     if (rotate_head) {
-        if (use_mtp || eff_ep_world != 1U)
-            throw std::invalid_argument("Rotated head requires single-device pure AR (--no-mtp)");
+        if (eff_ep_world != 1U)
+            throw std::invalid_argument("Rotated head requires a single device");
         runner.init_rotated();
     }
 #endif
