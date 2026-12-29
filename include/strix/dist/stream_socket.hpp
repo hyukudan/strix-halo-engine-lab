@@ -41,6 +41,8 @@ public:
     // Takes ownership of a connected socket: TCP_NODELAY, buffers and timeouts per `tuning`.
     StreamSocket(std::intptr_t fd, std::chrono::milliseconds timeout, StreamTuning tuning);
     ~StreamSocket();
+    // Interrupt blocking I/O from a cancellation callback. Ownership stays here.
+    void shutdown() noexcept;
     StreamSocket(const StreamSocket&) = delete;
     StreamSocket& operator=(const StreamSocket&) = delete;
     // Every byte of every part, in order (one gathered system call per round, at most 16 parts each).

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "strix/models/magi2/magi2_pipeline.hpp"
-#include "strix/models/magi2/magi2_strix_sharding.hpp"
+#include "strix/models/magi2/magi2_ep2_transport.hpp"
 
 #include "strix/exec/layer_sweep.hpp"
 
@@ -27,6 +27,8 @@ struct Partition {
 struct Conditioning {
     virtual ~Conditioning() = default;
     std::size_t text_rows{};
+    // EP2 providers populate and consume the same packed BF16 features.
+    std::vector<std::uint16_t> features;
 };
 
 struct TextEncoder {
@@ -47,7 +49,14 @@ struct DitSession {
     virtual exec::LayerSweep* sweep() = 0;
     virtual void residency(Bytes routed_layer, Bytes head, const uma::Counts&) = 0;
     virtual void execute(Bytes block, dit::Op, std::span<float>, const dit::Weights&, Bytes expert) = 0;
-    virtual void reduce(Bytes block, sharding::Phase) = 0;
+    // Expose synchronized host scratch consumed by the following post op.
+    virtual std::span<std::uint16_t> partials(Bytes, sharding::Phase) {
+        throw std::logic_error("EP2 scratch unavailable");
+    }
+    void reduce(sharding::Ep2Transport& link, std::uint32_t step, Bytes block, sharding::Phase phase) {
+        if (block >= 40) throw std::out_of_range("EP2 block");
+        link.reduce(step, static_cast<std::uint32_t>(block), phase, partials(block, phase));
+    }
     virtual dit::Latents velocity(const dit::Evaluation&, std::span<const float>) = 0;
 };
 
@@ -69,6 +78,7 @@ struct Backend {
 class GpuOps {
     Backend& backend_;
     Partition partition_;
+    sharding::Ep2Transport* link_;
     VaeCodec codec_{};
     std::vector<float> image_;
     dit::Latents latent_;
@@ -85,6 +95,8 @@ class GpuOps {
     struct Adapter {
         std::unique_ptr<DitSession> session;
         Partition partition;
+        sharding::Ep2Transport* link;
+        std::uint32_t step{};
 
         bool local(Bytes head) const {
             return head < uma::heads && partition.heads().owns(static_cast<unsigned>(head));
@@ -103,8 +115,8 @@ class GpuOps {
         }
         void execute(Bytes block, dit::Op op, std::span<float> x, const dit::Weights& weights, Bytes expert) {
             if (partition.ranks == 2) {
-                if (op == dit::Op::mhc_attn_post) session->reduce(block, sharding::Phase::attention);
-                if (op == dit::Op::mhc_mlp_post) session->reduce(block, sharding::Phase::ffn);
+                if (op == dit::Op::mhc_attn_post) session->reduce(*link, step, block, sharding::Phase::attention);
+                if (op == dit::Op::mhc_mlp_post) session->reduce(*link, step, block, sharding::Phase::ffn);
             }
             if (op == dit::Op::mhc_attn_pre) {
                 if (auto* sweep = session->sweep()) {
@@ -116,14 +128,78 @@ class GpuOps {
             session->execute(block, op, x, weights, expert);
         }
         dit::Latents velocity(const dit::Evaluation& in, std::span<const float> hidden) {
+            ++step;
             return session->velocity(in, hidden);
         }
     };
 
 public:
-    explicit GpuOps(Backend& backend, Partition partition = {})
-        : backend_(backend), partition_(partition) {
+    explicit GpuOps(Backend& backend, Partition partition = {}, sharding::Ep2Transport* link = nullptr)
+        : backend_(backend), partition_(partition), link_(link) {
         partition_.heads();
+        if ((partition.ranks == 2) != (link != nullptr) || (link && link->rank() != partition.rank))
+            throw std::invalid_argument("MAGI-2 partition/transport mismatch");
+    }
+    bool worker() const { return partition_.rank == 1; }
+    void abort_peer() noexcept { if (link_) link_->abort(); }
+
+    // Fixed-width fields only. Never transfer polymorphic objects or bool padding.
+    void conditions(Conditioning& text, std::vector<dit::ReferenceRow>& rows, Bytes budget) {
+        if (!link_) return;
+        auto transfer = [&](std::uint32_t chunk, auto& data) {
+            link_->broadcast(chunk, {reinterpret_cast<std::uint8_t*>(data.data()),
+                                     data.size() * sizeof(data[0])});
+        };
+        std::array<Bytes, 4> shape{text.text_rows, text.features.size(), image_.size(), rows.size()};
+        transfer(0, shape);
+        auto reserve = [&](Bytes count, Bytes width) {
+            if (count > budget / width) throw std::runtime_error("EP2 conditions exceed budget");
+            budget -= count * width;
+        };
+        reserve(shape[1], sizeof(std::uint16_t));
+        reserve(shape[2], sizeof(float));
+        reserve(shape[3], sizeof(dit::ReferenceRow));
+        if (!shape[0] || !shape[1] || shape[1] % shape[0])
+            throw std::invalid_argument("invalid EP2 feature shape");
+        text.text_rows = shape[0];
+        text.features.resize(shape[1]);
+        image_.resize(shape[2]);
+        rows.resize(shape[3]);
+        transfer(1, text.features);
+        transfer(2, image_);
+        // Bound staging space and amortize the header handshake over rows.
+        struct WireRow {
+            std::uint32_t audio;
+            std::array<float, 64> values;
+            std::array<float, 10> coords;
+        };
+        static_assert(sizeof(WireRow) == 300);
+        constexpr std::size_t batch = 256;
+        reserve(std::min(batch, rows.size()), sizeof(WireRow));
+        std::vector<WireRow> wire;
+        std::uint32_t chunk = 3;
+        for (std::size_t first = 0; first < rows.size(); first += batch) {
+            wire.resize(std::min(batch, rows.size() - first));
+            if (!worker()) {
+                for (std::size_t i = 0; i < wire.size(); ++i) {
+                    const auto& row = rows[first + i];
+                    wire[i] = {row.audio, row.values, row.coords};
+                }
+            }
+            transfer(chunk++, wire);
+            if (worker()) {
+                for (std::size_t i = 0; i < wire.size(); ++i) {
+                    const auto& row = wire[i];
+                    if (row.audio > 1) throw std::invalid_argument("invalid EP2 reference modality");
+                    rows[first + i] = {row.audio != 0, row.values, row.coords};
+                }
+            }
+        }
+    }
+    auto receive_conditions(std::vector<dit::ReferenceRow>& rows, Bytes budget) {
+        auto result = std::make_unique<Conditioning>();
+        conditions(*result, rows, budget);
+        return result;
     }
     auto stage_bytes(Stage stage) { return backend_.stage_bytes(stage, partition_); }
     Encoder load_text(const std::filesystem::path& path, const gguf::FileInfo& header) {
@@ -136,7 +212,7 @@ public:
         if (!conditioning) throw std::invalid_argument("null MAGI-2 conditioning");
         auto session = backend_.load_nvfp4(checkpoint, *conditioning, partition_, cfg);
         if (!session) throw std::runtime_error("missing MAGI-2 NVFP4 session");
-        return {std::move(session), partition_};
+        return {std::move(session), partition_, link_};
     }
     void load(const VaeAsset& asset) {
         codec_ = asset.codec;
