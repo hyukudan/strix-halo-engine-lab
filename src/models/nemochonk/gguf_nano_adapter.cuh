@@ -2034,6 +2034,7 @@ struct ResidentTensor {
     GgmlType dtype = GgmlType::F32;
     std::unique_ptr<gpu::Buffer<Byte>> dev;
     std::unique_ptr<TensorInfo> owned_info;
+    std::unique_ptr<gpu::Buffer<Byte>> pair_planes;
 };
 
 struct ResidentStore {
@@ -5931,13 +5932,7 @@ __global__ void moe_mxfp4_soa_down_compact_dedup_kernel(const Byte *__restrict__
 }
 #endif
 
-inline bool launch_pair_down(STRIX_GN_API(Stream_t) stream, GgmlType type, const Byte* weights,
-                             unsigned experts, unsigned latent, const unsigned* ids, unsigned slots,
-                             const float* act, float* out) {
-    namespace pair = nano_w2_pair_sparse;
-    static const bool enabled = pair::enabled();
-    if (!enabled || latent != pair::D || (type != GgmlType::MXFP4 && type != GgmlType::MXFP4_SOA))
-        return false;
+inline bool pair_device_admitted() {
 #ifdef __HIPCC__
     if (!gfx1151_wave32()) return false;
 #else
@@ -5953,8 +5948,35 @@ inline bool launch_pair_down(STRIX_GN_API(Stream_t) stream, GgmlType type, const
     }
     if (!admitted) return false;
 #endif
+    return true;
+}
+
+// Keep B17 available for prefill, batched decode and optional SoA conversion.
+inline void prepare_pair_down(ResidentStore& store, unsigned experts, STRIX_GN_API(Stream_t) stream) {
+    namespace pair = nano_w2_pair_sparse;
+    if (!pair::enabled() || !experts || experts > pair::E || !pair_device_admitted()) return;
+    const auto bytes = pair::memory_budget_bytes(1, experts);
+    const auto count = bytes / 17;
+    for (auto& [name, t] : store.map) {
+        if (!name.ends_with("ffn_down_exps.weight") || t.dtype != GgmlType::MXFP4 ||
+            t.info->dims.size() != 3 || t.info->dims[0] != pair::H || t.info->dims[1] != pair::D ||
+            t.info->dims[2] != experts || t.info->nbytes != bytes) continue;
+        t.pair_planes = std::make_unique<gpu::Buffer<Byte>>(bytes);
+        moe::w2_pair_detail::pack_planes<<<unsigned((count + 255) / 256), 256, 0, stream>>>(
+            t.dev->p, t.pair_planes->p, count, pair::H / 32, pair::D);
+        gpu::check(STRIX_GN_API(GetLastError)());
+        store.total_bytes += bytes;
+    }
+    gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+}
+
+inline bool launch_pair_down(STRIX_GN_API(Stream_t) stream, const ResidentTensor& down, unsigned rows,
+                             unsigned experts, unsigned latent, const unsigned* ids, unsigned slots,
+                             const float* act, float* out) {
+    namespace pair = nano_w2_pair_sparse;
+    if (!down.pair_planes || !pair::single_row(rows, slots) || latent != pair::D) return false;
     STRIX_GN_API(Error_t) status{};
-    if (!pair::try_launch_routed(weights, type == GgmlType::MXFP4_SOA, experts, ids, slots,
+    if (!pair::try_launch_routed(down.pair_planes->p, experts, ids, slots,
                                  act, out, stream, status)) return false;
     gpu::check(status);
     return true;
@@ -10566,7 +10588,7 @@ struct MtpDrafter {
             launch_b17_up_compact(stream, cfg.top_k,
                 up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.top_k, cfg.expert_clamp);
         }
-        if (!launch_pair_down(stream, dn_exps.dtype, dn_exps.dev->p, cfg.experts, cfg.latent,
+        if (!launch_pair_down(stream, dn_exps, 1, cfg.experts, cfg.latent,
                               moe_ids.p, cfg.top_k, moe_act.p, moe_slots.p)) {
             if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                 moe_mxfp4_soa_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, cfg.top_k), 128, 0, stream>>>(
@@ -10587,7 +10609,7 @@ struct MtpDrafter {
             moe_b17_up_fast_kernel<8><<<dim3((4096 + 7) / 8, cfg.top_k), 256, 0, stream>>>(
                 up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.expert_clamp, 0U);
         }
-        if (!launch_pair_down(stream, dn_exps.dtype, dn_exps.dev->p, cfg.experts, cfg.latent,
+        if (!launch_pair_down(stream, dn_exps, 1, cfg.experts, cfg.latent,
                               moe_ids.p, cfg.top_k, moe_act.p, moe_slots.p)) {
             if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                 moe_mxfp4_soa_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, cfg.top_k), 256, 0, stream>>>(
@@ -15170,7 +15192,7 @@ struct NanoRunner {
 #endif
             {
             const auto pair_down = [&](unsigned first, unsigned count) {
-                return launch_pair_down(stream, dn_exps.dtype, dn_exps.dev->p, cfg.experts, cfg.latent,
+                return launch_pair_down(stream, dn_exps, T, cfg.experts, cfg.latent,
                                         pf.moe_ids->p + first, count, pf.moe_act->p + size_t(first) * INTER,
                                         pf.moe_slots->p + size_t(first) * cfg.latent);
             };
@@ -15268,7 +15290,6 @@ struct NanoRunner {
                                 q_buf, sz_buf, act_p, cfg.latent, INTER, cfg.top_k,
                                 cfg.expert_clamp, dedup_grid_y, stream, cfg.experts);
                         }
-                        if (pair_down(off * cfg.top_k, slot_count)) return;
                         q8::launch_quantize_moe_act_q8_1_g64(
                             act_p, q_buf, sact_buf, slot_count, INTER, stream);
                         if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
@@ -18487,6 +18508,11 @@ inline int run_main(int argc, char **argv) {
         runner.load_mtp(mtp_path);
         // Batched draft argmax needs a packed head even with a BF16 target.
         if (concurrency > 1U && !draft_head_fmt_set) draft_head_fmt = HeadFmt::IU4;
+    }
+    if (concurrency == 1U && eff_ep_world == 1U && !runner.tp2_moe) {
+        prepare_pair_down(runner.store, set.cfg.experts, runner.stream);
+        if (runner.mtp_drafter)
+            prepare_pair_down(runner.mtp_drafter->store, runner.mtp_drafter->cfg.experts, runner.stream);
     }
 #ifdef __HIPCC__
     if (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_SOA")) {

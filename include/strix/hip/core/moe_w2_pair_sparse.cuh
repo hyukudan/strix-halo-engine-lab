@@ -1,6 +1,6 @@
 #pragma once
 
-#include <strix/moe/w2_pair_block.cuh>
+#include <strix/hip/core/moe_w2_pair_packed.cuh>
 #include <strix/core/moe_wave32_gemv.cuh>
 
 namespace strix::moe {
@@ -13,32 +13,7 @@ __global__ void w2_pair_sparse_kernel(const std::uint8_t* codes, const std::uint
                                      std::size_t width, unsigned cutoff = 12,
                                      const unsigned* ids = nullptr) {
     if constexpr (Routed) {
-        // Device-selected expert per slot. Keep the compact path's reduction tree.
-        constexpr unsigned lanes = 32;
-        const unsigned slot = blockIdx.y;
-        x += std::size_t(slot) * mid;
-        __shared__ unsigned live_pairs[128];
-        const unsigned blocks = unsigned(mid / 32);
-        for (unsigned b = threadIdx.x; b < blocks; b += blockDim.x) {
-            const unsigned mask = w2_pair_mask<1>(x + b*32, mid);
-            live_pairs[b] = __popc(mask) > int(cutoff) ? 0xffffU : mask;
-        }
-        __syncthreads();
-        const unsigned lane_id = threadIdx.x % lanes;
-        const auto row = (std::size_t(blockIdx.x)*blockDim.x + threadIdx.x) / lanes;
-        if (row >= width) return;
-        const auto base = (std::size_t(ids[slot])*width + row)*blocks;
-        float acc = 0.f;
-        for (unsigned b = lane_id; b < blocks; b += lanes) {
-            const unsigned mask = live_pairs[b];
-            if (!mask) continue;
-            std::uint8_t block[17];
-            block[0] = w2_pair_detail::load_pairs(block+1, codes, exps, base+b, mask);
-            acc += ::strix::core::moe_wave32::b17_dot32(block, x + b*32);
-        }
-        for (unsigned offset = lanes/2; offset; offset >>= 1)
-            acc += __shfl_xor(acc, int(offset), 32);
-        if (!lane_id) y[std::size_t(slot)*width + row] = acc;
+        packed_down(codes, exps, x, y, unsigned(mid), unsigned(width), ids);
         return;
     }
     extern __shared__ unsigned masks[];
@@ -70,13 +45,13 @@ inline bool try_launch_w2_pair_sparse(const std::uint8_t* codes, const std::uint
                                       std::size_t available_lds, hipStream_t stream,
                                       hipError_t& status, unsigned cutoff = 12,
                                       const unsigned* ids = nullptr, unsigned slots = 1) {
-    constexpr unsigned threads = 128;
+    constexpr unsigned threads = Routed ? 32 * 32 : 128;
     const auto scratch = Routed ? 0U : (mid / 32U) * sizeof(unsigned);
-    if (!use_w2_pair_sparse() || !codes || (!Routed && !exps) || !x || !y || !mid || mid % 32U ||
+    if (!use_w2_pair_sparse() || !codes || !exps || !x || !y || !mid || mid % 32U ||
         !width || cutoff > 16 || scratch > available_lds)
         return false;
     if (Routed && (M != 1 || !ids || mid > 4096 || width % 32 || !slots || slots > 65535)) return false;
-    constexpr unsigned rows = Routed ? threads / 32 : threads;
+    constexpr unsigned rows = Routed ? 32 : threads;
     const unsigned tiles = 1U + (width - 1U) / rows;
     w2_pair_sparse_kernel<M, Routed><<<dim3(tiles, Routed ? slots : 1), threads, scratch, stream>>>(
         codes, exps, x, y, mid, width, cutoff, ids);
