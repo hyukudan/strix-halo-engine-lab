@@ -3530,6 +3530,11 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-spec-calibration-tests)
     add_test(NAME strix-spec-calibration-tests COMMAND strix-spec-calibration-tests)
 
+    add_executable(strix-filtered-sampling-tests tests/filtered_sampling_tests.cpp)
+    target_link_libraries(strix-filtered-sampling-tests PRIVATE strix_token_sampling)
+    strix_target_warnings(strix-filtered-sampling-tests)
+    add_test(NAME strix-filtered-sampling-tests COMMAND strix-filtered-sampling-tests)
+
     add_executable(strix-spec-exact-q-tests tests/spec_exact_q_tests.cpp)
     target_link_libraries(strix-spec-exact-q-tests PRIVATE strix_spec)
     strix_target_warnings(strix-spec-exact-q-tests)
