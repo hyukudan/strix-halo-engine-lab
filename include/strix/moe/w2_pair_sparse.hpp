@@ -38,6 +38,11 @@ inline W2PairPlanes pack_w2_pairs(std::span<const std::uint8_t> b17,
 #define STRIX_W2_HD
 #endif
 
+template<unsigned M>
+STRIX_W2_HD inline bool w2_pair_dense(unsigned count, unsigned cutoff) {
+    return M > 1 && count > cutoff;
+}
+
 // Cutoff in live bytes per MX block. Single-row decode always skips dead pairs.
 template<unsigned M>
 STRIX_W2_HD inline unsigned w2_pair_mask(const float* x, std::size_t mid,
@@ -52,7 +57,7 @@ STRIX_W2_HD inline unsigned w2_pair_mask(const float* x, std::size_t mid,
         }
         mask |= unsigned(live) << j;
         count += unsigned(live);
-        if (M > 1 && count > cutoff) return 0xffffU;
+        if (w2_pair_dense<M>(count, cutoff)) return 0xffffU;
     }
     return mask;
 }
