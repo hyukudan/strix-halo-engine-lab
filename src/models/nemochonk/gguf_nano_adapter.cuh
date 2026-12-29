@@ -5958,8 +5958,10 @@ inline void prepare_pair_down(ResidentStore& store, unsigned experts, STRIX_GN_A
     const auto bytes = pair::memory_budget_bytes(1, experts);
     const auto count = bytes / 17;
     for (auto& [name, t] : store.map) {
+        const bool rank_ok = t.info->dims.size() == 3 ||
+                             (t.info->dims.size() == 4 && t.info->dims[3] == 1);
         if (!name.ends_with("ffn_down_exps.weight") || t.dtype != GgmlType::MXFP4 ||
-            t.info->dims.size() != 3 || t.info->dims[0] != pair::H || t.info->dims[1] != pair::D ||
+            !rank_ok || t.info->dims[0] != pair::H || t.info->dims[1] != pair::D ||
             t.info->dims[2] != experts || t.info->nbytes != bytes) continue;
         t.pair_planes = std::make_unique<gpu::Buffer<Byte>>(bytes);
         moe::w2_pair_detail::pack_planes<<<unsigned((count + 255) / 256), 256, 0, stream>>>(
