@@ -7,6 +7,11 @@
 namespace strix::magi2 {
 using Bytes = std::uint64_t;
 inline constexpr Bytes moe_layers = 36;
+namespace dit {
+inline constexpr Bytes first_moe = 2;
+inline constexpr Bytes layers = first_moe + moe_layers + 2;
+static_assert(layers == 40);
+} // namespace dit
 inline constexpr Bytes router_heads = 16;
 inline constexpr Bytes experts_per_head = 256;
 inline constexpr Bytes experts_per_layer = router_heads * experts_per_head;

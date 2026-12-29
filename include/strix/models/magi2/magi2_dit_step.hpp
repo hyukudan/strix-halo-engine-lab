@@ -11,10 +11,6 @@
 #include <vector>
 
 namespace strix::magi2::dit {
-inline constexpr Bytes first_moe = 2;
-inline constexpr Bytes layers = first_moe + moe_layers + 2;
-static_assert(layers == 40);
-
 enum class Mode { t2i, t2v, i2i, i2v, r2v };
 struct Noise {
     std::span<const float> video; // [48,T,H,W]
