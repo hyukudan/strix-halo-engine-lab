@@ -140,9 +140,25 @@ __host__ __device__ inline void lane_dot_fp32(Projection v, unsigned row, unsign
     const auto *scales = reinterpret_cast<const std::uint16_t *>(v.weights + size_t(v.rows) * (k / 2))
                        + size_t(row) * (k / 64);
     for (unsigned j = lane; j < blocks; j += 32) {
-        const uint4 a = codes[j], b = codes[blocks + j];
-        const float da = numeric::f16_bits::f16_bits_to_f32(scales[j / 2]);
-        const float db = numeric::f16_bits::f16_bits_to_f32(scales[k / 64 + j / 2]);
+        auto load_code = [](const uint4 *p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+            if constexpr (BM == 1) {
+                using U32x4 = std::uint32_t __attribute__((ext_vector_type(4)));
+                const auto v4 = __builtin_nontemporal_load(reinterpret_cast<const U32x4 *>(p));
+                return make_uint4(v4[0], v4[1], v4[2], v4[3]);
+            }
+#endif
+            return *p;
+        };
+        auto load_scale = [](const std::uint16_t *p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+            if constexpr (BM == 1) return __ldg(p);
+#endif
+            return *p;
+        };
+        const uint4 a = load_code(codes + j), b = load_code(codes + blocks + j);
+        const float da = numeric::f16_bits::f16_bits_to_f32(load_scale(scales + j / 2));
+        const float db = numeric::f16_bits::f16_bits_to_f32(load_scale(scales + k / 64 + j / 2));
         float g[2][BM]{};
         auto word = [&](unsigned u, unsigned w, unsigned off) {
             float4 al, ah, bl, bh;
