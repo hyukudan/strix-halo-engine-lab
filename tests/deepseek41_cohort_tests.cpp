@@ -2454,16 +2454,16 @@ void test_ragged_binding() {
 }
 
 void test_ragged_verify() {
-    for (const auto n : {8U, 16U}) {
+    for (const auto n : {2U, 7U, 8U, 15U, 16U}) {
         const double tried[]{10.0}, kept[]{9.0};
         std::vector<sv::ProposalDepthLane> lanes(n, {tried, kept, 1U});
         Rows rooms(n, 5U);
         sv::CycleCost cost{100.0, 0.0};
-        check(sv::plan_ragged_verify(rooms, lanes, 2U * n, cost, 0.0, 0.8, 1.0) &&
+        check(sv::plan_ragged_verify(rooms, lanes, 2U * n, cost, 0.0, 0.8, 1.0, 1U) &&
               rooms == Rows(n, 2U), "equal lanes share a uniform grant");
         for (unsigned i = 0; i < n; ++i) rooms[i] = i % 6U;
         const auto bounds = rooms;
-        check(sv::plan_ragged_verify(rooms, lanes, 5U * n, cost, 0.0, 0.8, 1.0) &&
+        check(sv::plan_ragged_verify(rooms, lanes, 5U * n, cost, 0.0, 0.8, 1.0, 1U) &&
               rooms == bounds, "ragged grants honor K=0..5 including gated and terminal lanes");
         // Each probability crosses 0.5 after exactly the indicated number of gains.
         const double attempts[]{99.0};
@@ -2474,16 +2474,29 @@ void test_ragged_verify() {
             spare += bounds[i];
         }
         rooms.assign(n, 5U);
-        check(sv::plan_ragged_verify(rooms, lanes, spare, cost, 0.0, 0.0, 1.0) &&
+        check(sv::plan_ragged_verify(rooms, lanes, spare, cost, 0.0, 0.0, 1.0, 1U) &&
               rooms == bounds, "acceptance alone selects K=0..5 under one shared row cap");
         std::vector<double> walls(2U * n, 1000.0);
         walls[n - 1U] = 1.0;
         cost.measured_verify_ms = walls;
-        check(sv::plan_ragged_verify(rooms, lanes, n, cost, 0.0, 0.8, 1.0) &&
+        check(sv::plan_ragged_verify(rooms, lanes, n, cost, 0.0, 0.8, 1.0, 1U) &&
               rooms == Rows(n, 0U), "measured plain wall wins and preserves every anchor");
         rooms = bounds;
+        const auto cadence = 16U / n;
+        for (unsigned i = 0; i < n; ++i) {
+            lanes[i].last_depth = 0U;
+            rooms.assign(n, 2U);
+            check(sv::plan_ragged_verify(rooms, lanes, 1U, cost, 0.0, 0.8, 1.0, i * cadence) &&
+                  rooms[i] == 1U && std::ranges::count(rooms, 1U) == 1,
+                  "retry rotates through idle lanes even when plain wins");
+        }
+        cost.measured_verify_ms = {};
+        rooms.assign(n, 1U);
+        check(sv::plan_ragged_verify(rooms, lanes, 1U, cost, 0.0, 0.8, 1.0, 0U) &&
+              rooms[0] == 1U && std::ranges::count(rooms, 1U) == 1, "retry respects a full row budget");
+        rooms = bounds;
         lanes[1] = {};
-        check(!sv::plan_ragged_verify(rooms, lanes, n, cost, 0.0, 0.8, 1.0) &&
+        check(!sv::plan_ragged_verify(rooms, lanes, n, cost, 0.0, 0.8, 1.0, 1U) &&
               rooms == bounds, "cold lanes leave incumbent grants untouched");
     }
 }
@@ -2675,8 +2688,12 @@ void test_dynamic_slot_draft_gate() {
     };
 
     // DraftOps checks each committed prefix against the rolled-back target before the next draft.
-    const auto baseline = run_c8(0x0FU, false, false);
-    check(run_c8(0x0FU, false, false, true) != baseline, "ragged allocation changes mixed C8 work");
+    // With only one draft per lane both planners can buy identical work.
+    // Check that every rejected lane gets another chance after its first miss.
+    const auto ragged_calls = std::get<0>(run_c8(0x0FU, false, false, true));
+    for (std::size_t i = 4U; i < ragged_calls.size(); ++i)
+        check(ragged_calls[i] > 1U && ragged_calls[i] < ragged_calls[i - 4U],
+              "ragged C8 retries low-acceptance lanes less often than productive lanes");
     check(run_c8(0x0FU, false, true, true) == run_c8(0x0FU, false, true),
           "exact schedule bypasses ragged allocation");
 

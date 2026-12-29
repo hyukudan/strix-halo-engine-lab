@@ -238,7 +238,7 @@ std::uint64_t base_workspace_bytes_for(const TargetModel& model, const BatchForw
 // Resident bytes of the opt-in screened greedy LM head (STRIX_DS41_SCREENED_LM_HEAD=1; Q8_0 x FP32 plane + scratch).
 std::uint64_t screened_head_bytes_for(const TargetModel& model, const BatchForwardOptions& options,
                                       bool hybrid_head, bool trellis_head, bool packed_head) {
-    if (options.world != 1U || options.sampling || options.gather_logits || options.slice_logits ||
+    if (options.world != 1U || options.gather_logits || options.slice_logits ||
         hybrid_head || trellis_head || packed_head)
         return 0U;
     if (!strix::envcfg::flag("STRIX_DS41_SCREENED_LM_HEAD", false) || !core::screened_head_plan::enabled())
@@ -1357,8 +1357,8 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         m.logits_host.assign(std::size_t{W} * (options.gather_logits ? c.vocab_size : m.head_slice.count), 0.0F);
     check(hipStreamSynchronize(m.stream), "setup");
     // Opt-in screened greedy LM head (Q8_0 x FP32, not bit-exact with incumbent Q8_0 x A8).
-    // Disabled when sampling or host logit reads are enabled because the screened path does not populate m.logits.
-    if (!m.distributed() && !options.sampling && !options.gather_logits && !options.slice_logits &&
+    // Sampling capacity can coexist with screening. Each forward checks actual logit demand.
+    if (!m.distributed() && !options.gather_logits && !options.slice_logits &&
         m.hybrid_head.empty() && m.trellis_head.empty() &&
         m.head_slice.first == 0U && m.head_slice.count == c.vocab_size &&
         strix::envcfg::flag("STRIX_DS41_SCREENED_LM_HEAD", false) &&
@@ -1388,6 +1388,13 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                              static_cast<double>(m.screened_head->device_bytes()) / 1048576.0);
             }
         }
+    }
+    if (!m.screened_head && strix::envcfg::flag("STRIX_DS41_SCREENED_LM_HEAD", false)) {
+        const char* reason = m.distributed() ? "requires single rank"
+            : options.gather_logits || options.slice_logits ? "host logit reads enabled"
+            : "requires an enabled, supported resident Q8_0 output head";
+        profile::record_decline({"ds41-screened-lm-head", "screened", "dense",
+                                 profile::DeclineOrigin::load, "", reason}, std::cerr);
     }
     const auto expected_trellis = trellis_bytes_for(m.model, m.plan, options);
     const auto expected_hybrid = hybrid_bytes_for(m.model, options, expected_trellis.head_rows != 0U, hybrid_overlay, &routed_plan);

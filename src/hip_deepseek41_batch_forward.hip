@@ -4,6 +4,9 @@
 #include "strix/ds41_pipeline_export.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
+#include "strix/profile/decline.hpp"
+
+#include <iostream>
 
 // The step mirrors DeviceForward::step_window op by op (same kernels, same views, same declared orders); what
 // differs is where each row's state lives: per request (slot) instead of one sequence. See the header.
@@ -609,10 +612,15 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                      : caller == GraphRoute::untracked ? GraphRoute::plain : caller;
     const exec::GraphRouteScope target_route(route);
     const bool run_ahead_step = channel_step && m.run_ahead && !tr && !m.options.layer_timing && sampled_rows == 0U;
+    const bool want_logits = sampled_rows != 0U || score_slots_ != 0U ||
+                             m.options.gather_logits || m.options.slice_logits;
     const bool use_screened_head = m.screened_head && m.screened_head->usable() && !m.distributed() &&
-                                   !m.options.sampling && sampled_rows == 0U && score_slots_ == 0U &&
-                                   !m.options.gather_logits && !m.options.slice_logits &&
-                                   R <= m.screened_head->max_lanes();
+                                   !want_logits && R <= m.screened_head->max_lanes();
+    if (m.screened_head && !use_screened_head)
+        profile::record_decline({"ds41-screened-lm-head", "screened", "dense",
+            profile::DeclineOrigin::request, "",
+            want_logits ? "sampling, scores or logits requested" : "screened head unavailable for this width"},
+            std::cerr);
     auto* const logit_reply = run_ahead_step ? m.run_ahead_logits.p : m.logits_host.data();
     if (tr) tr->begin(R);
     const auto comm_at_start = m.distributed() ? m.options.communicator->stats() : dist::CommunicatorStats{};
