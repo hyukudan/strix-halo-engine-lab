@@ -8,6 +8,7 @@
 #include "h3/dist/pair_options.hpp"
 #include "h3/common/alongside.hpp"
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +22,7 @@
 #endif
 #ifdef STRIX_H3_IMAGE_HIP
 #include "core/sha256.hpp"
+#include "h3/dist/image_execution.hpp"
 #include "h3/block/device_forward.hpp"
 #include "h3/dist/accel.hpp"
 #include "h3/dist/device_dist.hpp"
@@ -474,6 +476,54 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     }();
     const std::uint64_t kv_setup_word = static_cast<std::uint64_t>(a.pair.kv_fmt) |
         (allow_i4_split ? (1ULL << 8) : 0ULL) | (allow_i4_prune ? (1ULL << 9) : 0ULL);
+    const bool prune_sparse_kv=a.work.sequence && a.fast_sparse &&
+        (a.pair.kv_fmt==d::KvFmt::bf16 || (allow_i4_prune && a.pair.kv_fmt==d::KvFmt::i4));
+    strix::h3::levers::sparse::Params sp_params;
+    sp_params.tau=0.75F; sp_params.dense_calls=1U; sp_params.dense_layers=2U;
+    sp_params.dense_layer_mask=strix::h3::levers::sparse::layer_mask("39-42");
+    d::PairLink paired;
+    d::ImageExecution execution{};
+    auto control=[&](std::span<const std::byte> out,std::span<std::byte> in) {
+        if(comm) comm->exchange_host(out,in,
+            strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control),0x48U,control_sequence++});
+        else paired.transport->exchange(out,in);
+    };
+    if(a.work.sequence) {
+        execution={{},a.daemon,a.fast_sparse,prune_sparse_kv,a.dump_receipts,a.split_tail,kv_setup_word,
+            hash(cfg.sigmas),0,d::image_asset_digest(a.dit),d::image_asset_digest(a.pdd),
+            image ? d::image_asset_digest(a.vae) : d::ImageDigest{}};
+        const auto link_start=std::chrono::steady_clock::now();
+        paired=std::move(link.get().value);
+        stage("pair_link_wait",link_start);
+        // Match the old pair preamble size so older peers fail before a daemon reads stdin.
+        d::image_agree(std::array<std::uint64_t,10>{d::ImageExecution::version,a.daemon},control);
+        d::image_agree(execution.words({a.width,a.height,a.requests}),control);
+    }
+    auto fused_mask=[](const d::DeviceModel& model) {
+        std::uint64_t mask=0;
+        for(std::uint32_t i=0;i<model.num_blocks();++i)
+            if(model.fc1_fused(i)) mask|=std::uint64_t{1}<<i;
+        return mask;
+    };
+    auto open_sequence=[&](const auto& layout,d::Split split,std::uint32_t tail,
+                           std::uint32_t seed,std::uint64_t fused_blocks) {
+        execution.split=split;
+        execution.split_tail=tail;
+        execution.fused_blocks=fused_blocks;
+        const auto setup=execution.words({a.width,a.height,seed,hash(text),hash(conditions),
+            std::uint64_t(a.decoder),a.attn_2p15,a.requests,a.vae_parallel,a.latent_only,hash(g.inv_freq),
+            hash(g.video_out.w),hash(g.video_out.b),hash(layout.position_ids),hash(tags),
+            a.transport!="usb4-host",sizeof(float),a.pair_fc1_fused,a.pair_timing,a.pair.coherent,
+            sp_params.dense_calls,sp_params.dense_layers,sp_params.dense_layer_mask,std::bit_cast<std::uint32_t>(sp_params.tau)});
+        const auto ty=v::split_tiles(int(a.height)),tx=v::split_tiles(int(a.width));
+        std::vector<std::size_t> sizes;
+        for(auto h:ty.len) for(auto w:tx.len) sizes.push_back(std::size_t(3)*std::size_t(h)*std::size_t(w));
+        const auto vae_bytes=d::ImageTileExchange(sizes).elements()*sizeof(float);
+        std::string receipt;
+        comm=d::open_pair(paired,link_opt,strix::dist::Group{a.rank,2,0x483349U,0x4833494d47ULL},
+            std::max({split.message_bytes(),vae_bytes,std::size_t(1024)}),a.transport!="usb4-host",a.pair,setup,receipt);
+        std::cerr<<"image transport: "<<receipt<<"\nimage effective transport: "<<comm->transport_name()<<'\n';
+    };
     auto json_escape = [](const std::string& in) {
         std::string out;
         out.reserve(in.size());
@@ -522,14 +572,11 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         run_options.hashes=false;
         run_options.score_bound=a.attn_2p15?d::kScoreBoundExtended:d::kScoreBound;
         run_options.timing=a.work.sequence && a.pair_timing;
-        run_options.prune_sparse_kv=a.work.sequence && a.fast_sparse && (a.pair.kv_fmt==d::KvFmt::bf16 || (allow_i4_prune && a.pair.kv_fmt==d::KvFmt::i4));
+        run_options.prune_sparse_kv=prune_sparse_kv;
         if(a.work.sequence || a.dist) {
             model=early_model?std::move(early_model):std::make_unique<d::DeviceModel>(g,source,50,!a.pair_fc1_fused);
             if(a.fast_sparse) {
                 dist_accel=std::make_unique<d::DistAccel>(nullptr,false);
-                strix::h3::levers::sparse::Params sp_params;
-                sp_params.tau=0.75F; sp_params.dense_calls=1U; sp_params.dense_layers=2U;
-                sp_params.dense_layer_mask=strix::h3::levers::sparse::layer_mask("39-42");
                 dist_accel->set_sparse(sp_params);
             }
         } else if(a.eager_prepare) {
@@ -541,7 +588,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
                  <<",\"width\":"<<a.width<<",\"height\":"<<a.height<<"}"<<std::endl;
         std::string line;
         std::uint64_t req_idx=0;
-        while(std::getline(std::cin,line)) {
+        while(a.work.sequence ? d::image_command(std::cin,line,a.rank,control) : bool(std::getline(std::cin,line))) {
             if(!line.empty() && line.back()=='\r') line.pop_back();
             if(line.empty()) continue;
             if(line=="QUIT") break;
@@ -567,34 +614,19 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             run_te();
             const auto text_len=static_cast<std::uint32_t>(text.size()/5120);
             const auto L=b::ImageConfig::layout(text_len,a.width,a.height,shapes);
+            const bool rows_ok=a.work.sequence ? d::image_rows_match(L.seq_len,resident_seq_len,control)
+                                               : !rank || L.seq_len==resident_seq_len;
+            if(!rows_ok) {
+                std::cout<<"{\"image_daemon_error\":\"seq_len_mismatch\",\"expected\":"<<resident_seq_len<<",\"got\":"<<L.seq_len<<"}"<<std::endl;
+                continue;
+            }
             run_options.pair_split_tail_pct=a.work.sequence?split_tail_for(a.split_tail,L.seq_len):0U;
             if(a.work.sequence || a.dist) {
                 if(!rank) {
                     resident_seq_len=L.seq_len;
                     const auto split=a.fast_sparse ? d::Split::sparse(L.seq_len) : d::Split::of(L.seq_len);
-                    if(a.work.sequence) {
-                        const auto link_start=std::chrono::steady_clock::now();
-                        auto paired=std::move(link.get().value);
-                        stage("pair_link_wait",link_start);
-                        const std::array<std::uint64_t,24> setup={0x4833495331370004ULL,run_options.pair_split_tail_pct,a.width,a.height,0,L.seq_len,
-                            hash(text),hash(conditions),hash(cfg.sigmas),std::uint64_t(a.decoder),std::uint64_t(a.attn_2p15),
-                            1,std::uint64_t(a.vae_parallel),std::uint64_t(a.latent_only),hash(g.inv_freq),
-                            hash(g.video_out.w),hash(g.video_out.b),hash(L.position_ids),hash(tags),
-                            std::uint64_t(a.transport!="usb4-host"),sizeof(float),std::uint64_t(a.pair_fc1_fused),0ULL,
-                            kv_setup_word};
-                        const auto ty=v::split_tiles(int(a.height)),tx=v::split_tiles(int(a.width));
-                        std::vector<std::size_t> sizes;
-                        for(auto hh:ty.len) for(auto ww:tx.len) sizes.push_back(std::size_t(3)*std::size_t(hh)*std::size_t(ww));
-                        const auto vae_bytes=d::ImageTileExchange(sizes).elements()*sizeof(float);
-                        std::string receipt;
-                        comm=d::open_pair(paired,link_opt,strix::dist::Group{a.rank,2,0x483349U,0x4833494d47ULL},
-                            std::max({split.message_bytes(),vae_bytes,std::size_t(1024)}),a.transport!="usb4-host",a.pair,setup,receipt);
-                        std::cerr<<"image daemon transport: "<<receipt<<"\nimage effective transport: "<<comm->transport_name()<<'\n';
-                    }
+                    if(a.work.sequence) open_sequence(L,split,run_options.pair_split_tail_pct,req_seed,fused_mask(*model));
                     rank=std::make_unique<d::DeviceDistRank>(*model,split,d::Role{a.work.sequence?a.rank:0U,a.work.sequence?2U:1U,false},comm.get());
-                } else if(L.seq_len!=resident_seq_len) {
-                    std::cout<<"{\"image_daemon_error\":\"seq_len_mismatch\",\"expected\":"<<resident_seq_len<<",\"got\":"<<L.seq_len<<"}"<<std::endl;
-                    continue;
                 }
             } else {
                 if(!linear_owner) linear_owner=std::make_unique<b::GemmDeviceLinear>(L.seq_len);
@@ -606,7 +638,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             b::StreamInputs input; input.T=1; input.H=a.height/16; input.W=a.width/16; input.text=text; input.cond_video=conditions;
             b::TorchCpuGenerator rng(req_seed);
             const auto noise=rng.randn(std::size_t(24)*input.H*input.W);
-            agree(std::array<std::uint64_t,5>{req_idx,req_seed,hash(noise),hash(text),hash(tags)},0x4AU);
+            agree(std::array<std::uint64_t,6>{req_idx,req_seed,hash(noise),hash(text),hash(tags),hash(L.position_ids)},0x4AU);
             const bool resident=!rank && !a.dump_receipts && conditions.empty() && strix::envcfg::h3_device_euler();
             const auto result=b::sample_image_steps(cfg,noise,input,resident,
                 [&](const b::AvState& x,float sigma,b::ImageEulerStep* euler) {
@@ -671,41 +703,13 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             const auto split=a.fast_sparse ? d::Split::sparse(L.seq_len) : d::Split::of(L.seq_len);
             if(a.fast_sparse) {
                 dist_accel=std::make_unique<d::DistAccel>(nullptr,false);
-                strix::h3::levers::sparse::Params sp_params;
-                sp_params.tau=0.75F; sp_params.dense_calls=1U; sp_params.dense_layers=2U;
-                sp_params.dense_layer_mask=strix::h3::levers::sparse::layer_mask("39-42");
                 dist_accel->set_sparse(sp_params);
             }
             // Residency before the pair agreement (the pairing itself started at entry, on its own thread).
             model=early_model?std::move(early_model):std::make_unique<d::DeviceModel>(g,source,50,!a.pair_fc1_fused);
-            std::uint64_t fused_blocks=0;
-            for(std::uint32_t i=0;i<model->num_blocks();++i)
-                if(model->fc1_fused(i)) fused_blocks|=std::uint64_t{1}<<i;
+            const auto fused_blocks=fused_mask(*model);
             std::cerr<<"image pair fc1 requested "<<(a.pair_fc1_fused?"fused":"plain")<<", fused block mask "<<fused_blocks<<'\n';
-            if(a.work.sequence) {
-                const auto link_start=std::chrono::steady_clock::now();
-                auto paired=std::move(link.get().value);
-                stage("pair_link_wait",link_start);
-                // Agree BEFORE direct setup or size-dependent collectives. usb4auto is the
-                // GPU-preferred alias; usb4-host is an explicit diagnostic off switch.
-                const std::array<std::uint64_t,24> setup={0x4833495331370004ULL,split_tail,a.width,a.height,a.seed,L.seq_len,
-                    hash(text),hash(conditions),hash(cfg.sigmas),std::uint64_t(a.decoder),std::uint64_t(a.attn_2p15),
-                    a.requests,std::uint64_t(a.vae_parallel),std::uint64_t(a.latent_only),hash(g.inv_freq),
-                    hash(g.video_out.w),hash(g.video_out.b),hash(L.position_ids),hash(tags),
-                    std::uint64_t(a.transport!="usb4-host"),sizeof(float),std::uint64_t(a.pair_fc1_fused),fused_blocks,
-                    kv_setup_word};
-                const auto ty=v::split_tiles(int(a.height)),tx=v::split_tiles(int(a.width));
-                std::vector<std::size_t> sizes;
-                for(auto h:ty.len) for(auto w:tx.len) sizes.push_back(std::size_t(3)*std::size_t(h)*std::size_t(w));
-                const auto vae_bytes=d::ImageTileExchange(sizes).elements()*sizeof(float);
-                std::string receipt;
-                comm=d::open_pair(paired,link_opt,strix::dist::Group{a.rank,2,0x483349U,0x4833494d47ULL},
-                    std::max({split.message_bytes(),vae_bytes,std::size_t(1024)}),a.transport!="usb4-host",a.pair,setup,receipt);
-                std::cerr<<"image transport: "<<receipt<<"\nimage effective transport: "<<comm->transport_name()<<'\n';
-                agree(std::array<std::uint64_t,17>{a.width,a.height,a.seed,L.seq_len,hash(text),hash(conditions),hash(cfg.sigmas),
-                    std::uint64_t(a.decoder),std::uint64_t(a.attn_2p15),a.requests,std::uint64_t(a.vae_parallel),std::uint64_t(a.latent_only),
-                    hash(g.inv_freq),hash(g.video_out.w),hash(g.video_out.b),hash(L.position_ids),hash(tags)},0x49U);
-            }
+            if(a.work.sequence) open_sequence(L,split,split_tail,a.seed,fused_blocks);
             rank=std::make_unique<d::DeviceDistRank>(*model,split,d::Role{a.work.sequence?a.rank:0U,a.work.sequence?2U:1U,false},comm.get());
         } else if(a.eager_prepare) {
             forward.prepare(source,linear); // no-op for blocks already made resident alongside the TE
@@ -719,7 +723,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         run_options.score_bound=a.attn_2p15?d::kScoreBoundExtended:d::kScoreBound;
         run_options.pair_split_tail_pct=a.work.sequence?split_tail:0U; // handshaken in the pair setup above
         run_options.timing=a.work.sequence && a.pair_timing;
-        run_options.prune_sparse_kv=a.work.sequence && a.fast_sparse && (a.pair.kv_fmt==d::KvFmt::bf16 || (allow_i4_prune && a.pair.kv_fmt==d::KvFmt::i4));
+        run_options.prune_sparse_kv=prune_sparse_kv;
         b::StreamInputs input;input.T=1;input.H=a.height/16;input.W=a.width/16;input.text=text;input.cond_video=conditions;
         std::cout<<"{\"image_parallel\":\""<<(a.work.sequence?"sequence":"request")<<"\",\"rank\":"<<a.rank
                  <<",\"packed_tokens\":"<<L.seq_len<<",\"local_requests\":"<<a.work.requests.size()<<"}\n";
