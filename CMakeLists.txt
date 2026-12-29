@@ -3785,6 +3785,10 @@ if(BUILD_TESTING)
                  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/rot_lut_pack_build_cone_cache_test.py"
                          $<TARGET_FILE:strix-rot-lut-pack-build>)
         set_tests_properties(strix-rot-lut-pack-build-cone-cache-test PROPERTIES LABELS "cpu")
+        add_test(NAME strix-rot-lut-sensitivity-pack-test
+                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/rot_lut_sensitivity_pack_test.py"
+                         $<TARGET_FILE:strix-nemochonk-rot-lut-pack>)
+        set_tests_properties(strix-rot-lut-sensitivity-pack-test PROPERTIES LABELS "cpu")
     endif()
     # rot-lut pack binding: tier admission, entry-to-matrix plan (banks, routed groups, refusals), receipt, the
     # manifest plan of a GGUF family (Qwen sites) on a pack written here, and the switch spellings.
