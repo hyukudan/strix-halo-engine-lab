@@ -280,6 +280,10 @@ inline bool nano_gdp_fuse_verify() {
     return flag("STRIX_NANO_GDP_FUSE_VERIFY", true);
 }
 
+inline bool flash_w2_pair_sparse() {
+    return flag("STRIX_FLASH_W2_PAIR_SPARSE", false);
+}
+
 inline bool nano_w2_pair_sparse() {
     return flag("STRIX_NANO_W2_PAIR_SPARSE", false);
 }
