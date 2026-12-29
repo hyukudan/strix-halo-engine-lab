@@ -1,6 +1,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include "models/nemochonk/flash_projection_tiles.hpp"
 #include "models/nemochonk/nano_multislot_mtp.hpp"
 
 #include <cassert>
@@ -8,7 +9,36 @@
 
 using namespace strix::nemochonk::nano_serve::k1;
 
+static void test_flash_projection_tiles() {
+    using namespace strix::nemochonk::flash_fast;
+    static_assert(batch_q8_projection(16, 4096, 3));
+    static_assert(!batch_q8_projection(1, 4096, 3));
+    static_assert(!batch_q8_projection(16, 4095, 3));
+    static_assert(!batch_q8_projection(16, 4096, 0));
+
+    for (unsigned batch = 0; batch <= 17; ++batch) {
+        const bool supported = batch == 2 || batch == 3 || batch == 4 ||
+                               batch == 6 || batch == 8 || batch == 16;
+        unsigned visits[16]{};
+        unsigned launches = 0;
+        float buffer[16 * 128]{};
+        const bool fused = dispatch_flash_tiles(batch, [&]<int N>(ProjectionTile tile) {
+            assert(tile.first + N <= batch);
+            assert(unsigned(N) == (batch == 16 ? 8U : batch));
+            assert(tile.at(buffer, 3) == buffer + tile.first * 3);
+            assert(tile.at(buffer, 128) == buffer + tile.first * 128);
+            ++launches;
+            for (unsigned i = 0; i < N; ++i) ++visits[tile.first + i];
+        });
+        assert(fused == supported);
+        assert(launches == (batch == 16 ? 2U : unsigned(supported)));
+        for (unsigned i = 0; i < 16; ++i)
+            assert(visits[i] == unsigned(supported && i < batch));
+    }
+}
+
 int main() {
+    test_flash_projection_tiles();
     constexpr Id eos = 99;
     constexpr Lane live{Status::running, 10, 7, 5};
     constexpr Lane hole{Status::inactive, 13, 8, 4};

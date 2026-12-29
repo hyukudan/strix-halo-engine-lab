@@ -15,6 +15,7 @@
 
 #include "gguf_nano_adapter.cuh"
 #include "flash_w4a16.cuh"
+#include "flash_projection_tiles.hpp"
 #include "rot_lut_layer.cuh"
 #include "moe_core/grouped_mxfp4_dispatch.hpp"
 #include "nemochonk/reference.hpp"
@@ -2759,7 +2760,7 @@ private:
     std::array<std::array<hipGraphExec_t, 36>, 5> g_ms_moe_pre_{};  // BM=2,3,4,6,8
     std::array<std::array<hipGraphExec_t, 36>, 5> g_ms_moe_post_{}; // BM=2,3,4,6,8
     // BM<=8 uses fused/HIP-graph fast paths via ms_bm_slot() and g_ms_*_.
-    // BM=16 runs safely via bm_gemv chunking, per-token lm_head fallback, and
+    // BM=16 uses tiled projections, per-token lm_head fallback, and
     // gpu_group_experts_kernel splitting experts into groups of <= 8 slots.
 public:
     static constexpr unsigned max_supported_bm() noexcept { return 16U; }
@@ -5925,6 +5926,10 @@ private:
             gguf_nano::dispatch_matmat_iu4_g64_soa_hip(m.ptr, x, y, BM, m.cols, m.rows, clamp, s);
             return;
         }
+        if (m.fmt == DenseFormat::Q8_0 && batch_q8_projection(BM, m.cols, m.rows)) {
+            gguf_nano::dispatch_matmat_q8_0_soa_hip(m.ptr, x, y, BM, m.cols, m.rows, clamp, s);
+            return;
+        }
         for (unsigned r = 0; r < BM; ++r)
             gemv(m, x + size_t(r) * m.cols, y + size_t(r) * m.rows, clamp, s);
     }
@@ -7094,40 +7099,19 @@ private:
                         }
                         wide_read_rms_norm_batch_kernel<<<BM, 256, 0, stream_>>>(
                             d_ver_lanes_, fl.attn_read, fl.attn_norm->p, d_ver_x_norm_, kD, 1e-5f);
-                        if (dense_fmt_ == DenseFormat::IU4 && bms >= 0) {
-                            const unsigned tot_r = gdp_heads_ * 772U;
-                            const unsigned grid = (tot_r + 7U) / 8U;
-                            if (BM == 2U)
-                                gguf_nano::matmat_iu4_g64_soa_gdp6_hip_kernel<8, 2><<<grid, 256, 0, stream_>>>(
-                                    g.wq.ptr, d_ver_q_, gdp_heads_ * 128U, g.wk.ptr, d_ver_k_, gdp_heads_ * 384U,
-                                    g.wv.ptr, d_ver_v_, gdp_heads_ * 192U, g.w_beta.ptr, d_ver_beta_, gdp_heads_ * 3U,
-                                    g.w_decay.ptr, d_ver_decay_, gdp_heads_, g.wo_gate.ptr, d_ver_gate_, gdp_g_dim_,
-                                    d_ver_x_norm_, kD);
-                            else if (BM == 3U)
-                                gguf_nano::matmat_iu4_g64_soa_gdp6_hip_kernel<8, 3><<<grid, 256, 0, stream_>>>(
-                                    g.wq.ptr, d_ver_q_, gdp_heads_ * 128U, g.wk.ptr, d_ver_k_, gdp_heads_ * 384U,
-                                    g.wv.ptr, d_ver_v_, gdp_heads_ * 192U, g.w_beta.ptr, d_ver_beta_, gdp_heads_ * 3U,
-                                    g.w_decay.ptr, d_ver_decay_, gdp_heads_, g.wo_gate.ptr, d_ver_gate_, gdp_g_dim_,
-                                    d_ver_x_norm_, kD);
-                            else if (BM == 4U)
-                                gguf_nano::matmat_iu4_g64_soa_gdp6_hip_kernel<8, 4><<<grid, 256, 0, stream_>>>(
-                                    g.wq.ptr, d_ver_q_, gdp_heads_ * 128U, g.wk.ptr, d_ver_k_, gdp_heads_ * 384U,
-                                    g.wv.ptr, d_ver_v_, gdp_heads_ * 192U, g.w_beta.ptr, d_ver_beta_, gdp_heads_ * 3U,
-                                    g.w_decay.ptr, d_ver_decay_, gdp_heads_, g.wo_gate.ptr, d_ver_gate_, gdp_g_dim_,
-                                    d_ver_x_norm_, kD);
-                            else if (BM == 6U)
-                                gguf_nano::matmat_iu4_g64_soa_gdp6_hip_kernel<8, 6><<<grid, 256, 0, stream_>>>(
-                                    g.wq.ptr, d_ver_q_, gdp_heads_ * 128U, g.wk.ptr, d_ver_k_, gdp_heads_ * 384U,
-                                    g.wv.ptr, d_ver_v_, gdp_heads_ * 192U, g.w_beta.ptr, d_ver_beta_, gdp_heads_ * 3U,
-                                    g.w_decay.ptr, d_ver_decay_, gdp_heads_, g.wo_gate.ptr, d_ver_gate_, gdp_g_dim_,
-                                    d_ver_x_norm_, kD);
-                            else
-                                gguf_nano::matmat_iu4_g64_soa_gdp6_hip_kernel<8, 8><<<grid, 256, 0, stream_>>>(
-                                    g.wq.ptr, d_ver_q_, gdp_heads_ * 128U, g.wk.ptr, d_ver_k_, gdp_heads_ * 384U,
-                                    g.wv.ptr, d_ver_v_, gdp_heads_ * 192U, g.w_beta.ptr, d_ver_beta_, gdp_heads_ * 3U,
-                                    g.w_decay.ptr, d_ver_decay_, gdp_heads_, g.wo_gate.ptr, d_ver_gate_, gdp_g_dim_,
-                                    d_ver_x_norm_, kD);
-                        } else {
+                        const bool fused = dense_fmt_ == DenseFormat::IU4 &&
+                            dispatch_flash_tiles(BM, [&]<int N>(ProjectionTile tile) {
+                                const unsigned grid = (gdp_heads_ * 772U + 7U) / 8U;
+                                gguf_nano::matmat_iu4_g64_soa_gdp6_hip_kernel<8, N><<<grid, 256, 0, stream_>>>(
+                                    g.wq.ptr, tile.at(d_ver_q_, g.wq.rows), g.wq.rows,
+                                    g.wk.ptr, tile.at(d_ver_k_, g.wk.rows), g.wk.rows,
+                                    g.wv.ptr, tile.at(d_ver_v_, g.wv.rows), g.wv.rows,
+                                    g.w_beta.ptr, tile.at(d_ver_beta_, g.w_beta.rows), g.w_beta.rows,
+                                    g.w_decay.ptr, tile.at(d_ver_decay_, g.w_decay.rows), g.w_decay.rows,
+                                    g.wo_gate.ptr, tile.at(d_ver_gate_, g.wo_gate.rows), g.wo_gate.rows,
+                                    tile.at(d_ver_x_norm_, kD), kD);
+                            });
+                        if (!fused) {
                             bm_gemv(g.wq, d_ver_x_norm_, d_ver_q_, BM);
                             bm_gemv(g.wk, d_ver_x_norm_, d_ver_k_, BM);
                             bm_gemv(g.wv, d_ver_x_norm_, d_ver_v_, BM);
@@ -7159,12 +7143,24 @@ private:
                     }
                     wide_read_rms_norm_batch_kernel<<<BM, 256, 0, stream_>>>(
                         d_ver_lanes_, fl.attn_read, fl.attn_norm->p, d_ver_x_norm_, kD, 1e-5f);
-                    bm_gemv(d.idx_wk, d_ver_x_norm_, d_ver_idx_k_, BM);
+                    const bool fused = dense_fmt_ == DenseFormat::IU4 &&
+                        dispatch_flash_tiles(BM, [&]<int N>(ProjectionTile tile) {
+                            const unsigned grid = (128U + dsa_q_dim_ + 512U + 7U) / 8U;
+                            gguf_nano::matmat_iu4_g64_soa_attn4_hip_kernel<8, N><<<grid, 256, 0, stream_>>>(
+                                d.idx_wk.ptr, tile.at(d_ver_idx_k_, d.idx_wk.rows), d.idx_wk.rows,
+                                d.wq.ptr, tile.at(d_ver_q_, d.wq.rows), d.wq.rows,
+                                d.wk.ptr, tile.at(d_ver_k_, d.wk.rows), d.wk.rows,
+                                d.wv.ptr, tile.at(d_ver_v_, d.wv.rows), d.wv.rows,
+                                tile.at(d_ver_x_norm_, kD), kD);
+                        });
+                    if (!fused) {
+                        bm_gemv(d.idx_wk, d_ver_x_norm_, d_ver_idx_k_, BM);
+                        bm_gemv(d.wq, d_ver_x_norm_, d_ver_q_, BM);
+                        bm_gemv(d.wk, d_ver_x_norm_, d_ver_k_, BM);
+                        bm_gemv(d.wv, d_ver_x_norm_, d_ver_v_, BM);
+                    }
                     rms_norm_out_batch_kernel<<<BM, 256, 0, stream_>>>(
                         d_ver_idx_k_, d.idx_k_norm_w->p, d.idx_k_norm_b->p, d_ver_idx_k_, 128U, 1e-6f);
-                    bm_gemv(d.wq, d_ver_x_norm_, d_ver_q_, BM);
-                    bm_gemv(d.wk, d_ver_x_norm_, d_ver_k_, BM);
-                    bm_gemv(d.wv, d_ver_x_norm_, d_ver_v_, BM);
                     for (unsigned c = 0; c < C; ++c) {
                         auto &skv = d.slots[c];
                         if (skv.used + per_slot_bm > cap_)
