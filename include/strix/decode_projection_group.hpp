@@ -46,6 +46,14 @@ STRIX_DECODE_HD inline constexpr unsigned paired_output_lane_delta(unsigned lane
     return rows * (lanes / roots);
 }
 
+// A compact column share reads the original matrix at an offset and stores from column zero.
+struct ColumnShare {
+    unsigned first, count;
+    constexpr bool valid(unsigned outputs, unsigned tile) const {
+        return tile && count && first <= outputs && count <= outputs - first && first % tile == 0U && count % tile == 0U;
+    }
+};
+
 // Host builder of the prefix table: first[m + 1] = first[m] + units of member m.
 template <unsigned Max> struct GroupIndex {
     std::uint32_t first[Max + 1U] = {};

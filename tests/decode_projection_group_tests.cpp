@@ -94,6 +94,12 @@ void check_pair(std::uint32_t plain, std::uint32_t half, unsigned outs, const ch
 }  // namespace
 
 int main() {
+    using strix::decode::ColumnShare;
+    static_assert(ColumnShare{128, 64}.valid(192, 64));
+    static_assert(!ColumnShare{128, 128}.valid(192, 64));
+    static_assert(!ColumnShare{1, 64}.valid(192, 64));
+    static_assert(!ColumnShare{0, 0}.valid(192, 64));
+    static_assert(!ColumnShare{64, ~0U}.valid(192, 64));
     // Paired GLU members: Hy4 MoE layer (latent down 1536 + shared gate / up 1536), Hy4 dense layer (gate / up 13824).
     check_pair(1536U, 1536U, 4U, "hy4 ffn input group");
     check_pair(0U, 13824U, 4U, "hy4 dense gate+up");
