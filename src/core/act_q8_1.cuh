@@ -205,9 +205,9 @@ __global__ __launch_bounds__(128) void quantize_f32_to_q8_1_g64_masked_kernel(
     quantize_f32_to_q8_1_g64_group(X, Q, S, warp_id, lane);
 }
 
-// Wave32 T=8 matmat reading IU4_G64_SOA weights and Q8_1 (g64) activations using integer dot4.
-// Each weight uint4 is loaded ONCE and reused across all 8 tokens.
-__device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_t8_row_impl(
+// Load and unpack each weight vector once for all T activation rows.
+template <int T>
+__device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_tile_row_impl(
     const std::uint8_t *__restrict__ W,
     const std::int8_t *__restrict__ QX,
     const float *__restrict__ SX,
@@ -219,7 +219,7 @@ __device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_t8_row_impl(
     const uint4 *w4 = reinterpret_cast<const uint4 *>(W + size_t(r) * (k >> 1U));
     const std::uint16_t *sc = reinterpret_cast<const std::uint16_t *>(W + packed_total) + size_t(r) * n_groups;
 
-    float sum[8]{};
+    float sum[T]{};
     for (unsigned jj = lane; jj < n32; jj += 32U) {
         const uint4 wv = load_nt_u4(w4 + jj);
         const unsigned grp = jj >> 1U;
@@ -233,7 +233,7 @@ __device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_t8_row_impl(
 
         const unsigned x4_off = jj << 1U;
 #pragma unroll
-        for (int m = 0; m < 8; ++m) {
+        for (int m = 0; m < T; ++m) {
             const uint4 *x4 = reinterpret_cast<const uint4 *>(QX + size_t(m) * k);
             const uint4 x0 = __ldg(x4 + x4_off);
             const uint4 x1 = __ldg(x4 + x4_off + 1U);
@@ -251,12 +251,74 @@ __device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_t8_row_impl(
     }
 
 #pragma unroll
-    for (int m = 0; m < 8; ++m) {
+    for (int m = 0; m < T; ++m) {
         const float v = warp_sum32(sum[m]);
         if (lane == 0U && unsigned(m) < valid_rows) {
             Y[size_t(m) * rows + r] = apply_sq_clamp(v, clamp);
         }
     }
+}
+
+__device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_t8_row_impl(
+    const std::uint8_t *__restrict__ W,
+    const std::int8_t *__restrict__ QX,
+    const float *__restrict__ SX,
+    float *__restrict__ Y,
+    unsigned k, unsigned rows, float clamp, unsigned r, unsigned lane, unsigned valid_rows) {
+    matmat_iu4_g64_soa_q8_1_tile_row_impl<8>(W, QX, SX, Y, k, rows, clamp, r, lane, valid_rows);
+}
+
+// Compact verify tiles use [T,k] codes and [T,k/64] scales, with no padding.
+template <int RPB = 8>
+__global__ __launch_bounds__(RPB * 32) void matmat_iu4_g64_soa_q8_1_t3_kernel(
+    const std::uint8_t *__restrict__ W, const std::int8_t *__restrict__ QX,
+    const float *__restrict__ SX, float *__restrict__ Y,
+    unsigned k, unsigned rows, float clamp) {
+    const unsigned r = blockIdx.x * RPB + (threadIdx.x >> 5);
+    if (r >= rows) return;
+    matmat_iu4_g64_soa_q8_1_tile_row_impl<3>(
+        W, QX, SX, Y, k, rows, clamp, r, threadIdx.x & 31U, 3U);
+}
+
+inline void dispatch_matmat_iu4_g64_soa_q8_1_t3(
+    const std::uint8_t *W, const float *X, float *Y,
+    std::int8_t *q_buf, float *s_buf,
+    unsigned k, unsigned rows, float clamp, stream_t stream,
+    bool skip_quant = false) {
+    if (!rows || !k || k % kGroupSize) return;
+    if (!skip_quant) {
+        const unsigned total_groups = 3U * (k >> 6);
+        quantize_f32_to_q8_1_g64_kernel<<<(total_groups + 3U) / 4U, 128, 0, stream>>>(
+            X, q_buf, s_buf, 3U, k);
+    }
+    matmat_iu4_g64_soa_q8_1_t3_kernel<8><<<1U + (rows - 1U) / 8U, 256, 0, stream>>>(
+        W, q_buf, s_buf, Y, k, rows, clamp);
+}
+
+template <int RPB = 8>
+__global__ __launch_bounds__(RPB * 32) void matmat_iu4_g64_soa_q8_1_t4_kernel(
+    const std::uint8_t *__restrict__ W, const std::int8_t *__restrict__ QX,
+    const float *__restrict__ SX, float *__restrict__ Y,
+    unsigned k, unsigned rows, float clamp) {
+    const unsigned r = blockIdx.x * RPB + (threadIdx.x >> 5);
+    if (r >= rows) return;
+    matmat_iu4_g64_soa_q8_1_tile_row_impl<4>(
+        W, QX, SX, Y, k, rows, clamp, r, threadIdx.x & 31U, 4U);
+}
+
+inline void dispatch_matmat_iu4_g64_soa_q8_1_t4(
+    const std::uint8_t *W, const float *X, float *Y,
+    std::int8_t *q_buf, float *s_buf,
+    unsigned k, unsigned rows, float clamp, stream_t stream,
+    bool skip_quant = false) {
+    if (!rows || !k || k % kGroupSize) return;
+    if (!skip_quant) {
+        const unsigned total_groups = 4U * (k >> 6);
+        quantize_f32_to_q8_1_g64_kernel<<<(total_groups + 3U) / 4U, 128, 0, stream>>>(
+            X, q_buf, s_buf, 4U, k);
+    }
+    matmat_iu4_g64_soa_q8_1_t4_kernel<8><<<1U + (rows - 1U) / 8U, 256, 0, stream>>>(
+        W, q_buf, s_buf, Y, k, rows, clamp);
 }
 
 __device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_t8_row(
