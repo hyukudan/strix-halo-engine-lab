@@ -1,5 +1,6 @@
 #include "strix/hip/core/moe_regw_pf.cuh"
 
+#include "strix/numeric/f16_bits.hpp"
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -11,6 +12,46 @@ constexpr unsigned k = 128, n = 512;
 
 void check(bool ok) {
     if (!ok) std::abort();
+}
+
+void verify_b17_lds() {
+    namespace b17 = strix::hip::core::b17;
+    using strix::numeric::f16_bits::f32_to_f16_bits;
+    constexpr int mag2[] = {0, 1, 2, 3, 4, 6, 8, 12};
+    for (unsigned e = 0; e < 256; ++e) {
+        const bool fast = e >= 115 && e <= 139;
+        check(b17::lds_table_range(e) == fast);
+        const unsigned exponent = e << 23;
+        float scale;
+        std::memcpy(&scale, &exponent, sizeof(scale));
+        scale *= 0.5f;
+        for (unsigned b = 0; b < 256; ++b) {
+            std::uint16_t out[32]{};
+            for (unsigned j = 0; j < 16; j += 4) {
+                unsigned word = 0;
+                for (unsigned i = 0; i < 4; ++i)
+                    word |= ((b + 37 * (j + i)) & 255) << (8 * i);
+                if (b17::lds_table_range(e)) {
+                    b17::store_word(word, e, out + j);
+                } else {
+                    // Host mirror of the unchanged scalar fallback.
+                    for (unsigned i = 0; i < 4; ++i)
+                        for (unsigned h = 0; h < 2; ++h)
+                            out[j + i + 16 * h] = f32_to_f16_bits(
+                                float(b17::twice(word >> (8 * i), h)) * scale);
+                }
+            }
+            for (unsigned i = 0; i < 32; ++i) {
+                const unsigned byte = (b + 37 * (i % 16)) & 255;
+                const unsigned code = (byte >> (4 * (i / 16))) & 15;
+                const int m = mag2[code & 7];
+                // Original Half2 multiply preserves -0. Integer negation loses it.
+                const float v = fast ? std::ldexp(float(m), int(e) - 128) : float(m);
+                const float ref = fast ? (code & 8 ? -v : v) : float(code & 8 ? -m : m) * scale;
+                check(out[i] == f32_to_f16_bits(ref));
+            }
+        }
+    }
 }
 
 void verify_decode() {
@@ -102,6 +143,7 @@ void verify(unsigned rows) {
 } // namespace
 
 int main() {
+    verify_b17_lds();
     verify_decode();
     for (unsigned t : {1U, 16U, 32U, 48U, 64U, 80U, 96U, 112U, 225U}) verify(t);
 }

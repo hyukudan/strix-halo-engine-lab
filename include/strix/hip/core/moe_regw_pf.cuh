@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/hip/core/b17_decode.cuh"
 #include "strix/moe/var16_tile_plan.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -42,46 +43,9 @@ STRIX_REGW_HD constexpr unsigned row(unsigned f, unsigned tid, unsigned i) {
     return 16 * f + 2 * i + ((tid >> 4) & 1);
 }
 
-// Twice E2M1 for one K16 slice of a B17 block. The slow exponent range
-// follows the scalar B17 contract, including zero and signed-zero handling.
-STRIX_REGW_HD constexpr int twice(unsigned byte, unsigned half_index) {
-    const unsigned code = byte >> (4 * half_index);
-    const int mag = int((0x0c08060403020100ULL >> (8 * (code & 7))) & 255);
-    return code & 8 ? -mag : mag;
-}
-
-STRIX_REGW_HD constexpr bool table_range(unsigned e) {
-    return e >= 114 && e <= 140;
-}
-
-// Host emulation covers the byte indices and zero selector used below.
-STRIX_REGW_HD inline unsigned perm_bytes(unsigned hi, unsigned lo, unsigned selectors) {
-#if defined(__HIP_DEVICE_COMPILE__) && STRIX_HAS_WMMA_F16_W32
-    return __builtin_amdgcn_perm(hi, lo, selectors);
-#else
-    const auto bytes = (std::uint64_t(hi) << 32) | lo;
-    unsigned result = 0;
-    for (unsigned shift = 0; shift < 32; shift += 8) {
-        const unsigned index = (selectors >> shift) & 255;
-        if (index < 8) result |= unsigned((bytes >> (8 * index)) & 255) << shift;
-    }
-    return result;
-#endif
-}
-
-struct HalfPairs { unsigned first, second; };
-
-// Within table_range all nonzero halves are normal with zero low byte.
-// Add the exponent bias to each high byte except magnitude zero.
-template<unsigned Half>
-STRIX_REGW_HD inline HalfPairs decode_word(unsigned w, unsigned e) {
-    const unsigned d = (e - 128U) * 4U;
-    const unsigned lo = 0x42403c00U + d * 0x01010100U;
-    const unsigned hi = 0x4a484644U + d * 0x01010101U;
-    const unsigned mag = perm_bytes(hi, lo, (w >> (4 * Half)) & 0x07070707U);
-    const unsigned m = mag | ((Half ? w : w << 4) & 0x80808080U);
-    return {perm_bytes(0, m, 0x010c000cU), perm_bytes(0, m, 0x030c020cU)};
-}
+using b17::decode_word;
+using b17::table_range;
+using b17::twice;
 
 #ifdef __HIPCC__
 struct Work {
