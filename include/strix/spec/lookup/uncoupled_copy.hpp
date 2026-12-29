@@ -8,6 +8,7 @@ struct UncoupledCopyConfig {
     std::uint32_t min_match = 4;
     std::uint32_t max_len = 15;
     std::uint32_t capacity = IndexConfig{}.capacity;
+    std::uint32_t short_max_len = max_draft;
 };
 
 struct UncoupledCopyProposal {
@@ -53,7 +54,7 @@ public:
 
         // Keep the entire source and its continuation before the query.
         if (match.distance <= match.length) return {};
-        room = std::min(room, match.length >= 16 ? 15U : max_draft);
+        room = std::min(room, match.length >= 16 ? 15U : std::min(max_draft, config_.short_max_len));
         const auto limit = std::min<std::uint64_t>(room, match.distance - match.length);
         UncoupledCopyProposal out;
         out.matched = match.length;
