@@ -687,8 +687,10 @@ private:
                 runner_.d_pos.p, &slot_pos_[0],
                 sizeof(unsigned), STRIX_NANO_COHORT_API(MemcpyHostToDevice), runner_.stream));
             if (runner_.use_graph) {
+                const exec::GraphRouteScope route(exec::GraphRoute::plain);
                 const auto snap = snapshot_graph_buffers();
                 if (runner_.decode_graph.captured && (!decode_graph_ptrs_valid_ || snap != decode_graph_ptrs_)) {
+                    exec::record_graph_pointer_reset();
                     runner_.decode_graph.reset();
                     decode_graph_ptrs_valid_ = false;
                 }
@@ -775,10 +777,20 @@ private:
                     runner_.argmax_batch_device(runner_.pf.h_all->p, width);
                     multislot_graph_warmed_ = true;
                 } else {
+                    const exec::GraphRouteScope route(exec::GraphRoute::cohort);
                     const auto snap = snapshot_graph_buffers();
-                    if (runner_.multislot_decode_graph.captured &&
-                        (multislot_graph_width_ != width || snap != multislot_graph_ptrs_)) {
-                        runner_.multislot_decode_graph.reset();
+                    if (runner_.multislot_decode_graph.captured) {
+                        if (snap != multislot_graph_ptrs_) {
+                            exec::record_graph_pointer_reset();
+                            evicted_width_ = 0U;
+                            runner_.multislot_decode_graph.reset();
+                        } else if (multislot_graph_width_ != width) {
+                            // Match WidthGraphLru with capacity one.
+                            exec::record_graph_eviction();
+                            if (width == evicted_width_) exec::record_graph_recapture();
+                            evicted_width_ = multislot_graph_width_;
+                            runner_.multislot_decode_graph.reset();
+                        }
                     }
                     runner_.multislot_decode_graph.launch(runner_.stream, [&]() {
                         runner_.forward_multislot_device(width, runner_.d_pos_slots->p);
@@ -827,6 +839,7 @@ private:
     std::vector<unsigned> slot_pos_;
     std::vector<std::uint8_t> slot_active_;
     std::vector<unsigned> best_ids_;
+    unsigned evicted_width_ = 0U;
     GraphBufferSnapshot decode_graph_ptrs_{};
     bool decode_graph_ptrs_valid_ = false;
     GraphBufferSnapshot multislot_graph_ptrs_{};
