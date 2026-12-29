@@ -1,6 +1,5 @@
 #pragma once
 
-#include "strix/env_flags.hpp"
 #include "strix/exec/shortcut_side_queue.hpp"
 #include "strix/hip/wgp_stream_mask_policy.hpp"
 #include "strix/model_data/nemochonk_flash_422b.hpp"
@@ -27,7 +26,7 @@ using SideArena = ShortcutArena<params::dim, params::moe::num_experts,
                                 params::moe::expert_latent_dim>;
 
 struct Binding {
-    bool enabled = envcfg::flash_shortcut_overlap();
+    bool enabled = false;
 
     // Create the side stream with this logical mask before probing the pair.
     hip::WgpStreamMask mask(std::string_view arch, unsigned reported) const {
