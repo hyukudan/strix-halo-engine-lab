@@ -80,6 +80,7 @@ struct DeviceRunOptions {
     std::uint32_t pair_split_tail_pct = 0;
     bool coherent_kv = false;  // opt in on both ranks, one message, mapped host routes only
     bool prune_sparse_kv = false;  // exchange centroids and request only the peer tiles this rank will read
+    bool split_bf16_only = false;
     KvFmt kv_fmt = KvFmt::bf16;    // opt-in quantized K/V wire format (default bf16 for exact parity)
 };
 
@@ -98,6 +99,7 @@ struct DeviceBlockTiming {
 };
 
 struct DeviceRunResult {
+    SplitTail split_tail;
     bool coherent_kv = false;  // admitted by both ranks
     // Per-rank payload counts. Include centroid, prefix, request and padding
     // bytes in sparse_wire_bytes. Neither byte count includes transport trailers.
