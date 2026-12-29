@@ -21,6 +21,7 @@
 #include "nemochonk/reference.hpp"
 #include "ragged_bank.cuh"
 #include "strix/exec/gpu_rows.cuh"
+#include "strix/exec/verify_state.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/core/screen_head_iu4_device.cuh"
 #include "strix/models/nemochonk/flash_screen_head_bind.hpp"
@@ -1695,7 +1696,8 @@ __global__ void recurrence_batch_kernel(float *__restrict__ memory,
                                         unsigned n_tok,
                                         float floor_val, float eps, float qk_eps,
                                         float *__restrict__ snap_mem = nullptr,
-                                        float *__restrict__ snap_hist = nullptr) {
+                                        float *__restrict__ snap_hist = nullptr,
+                                        exec::VerifyState banks = {~0U}) {
     constexpr int W = K + (K + V) * R;
     static_assert(K == 128 && V == 64, "register-tiled recurrence_batch_kernel expects K=128, V=64");
     constexpr int KL = K / 4; // 32 floats per lane
@@ -1825,12 +1827,14 @@ __global__ void recurrence_batch_kernel(float *__restrict__ memory,
             out_t[j] = y[j] * gain[h * V + j] * norm_inv;
         }
         if (snap_mem && tok + 1U < n_tok) {
-            float *sm_row = snap_mem + size_t(tok) * (size_t(gridDim.x) * V * K) + (h * V + v_row) * K + k_base;
+            // Multi-slot callers use the default sentinel (contiguous snapshots).
+            const unsigned bank = banks.snapshot(tok);
+            float *sm_row = snap_mem + size_t(bank) * (size_t(gridDim.x) * V * K) + (h * V + v_row) * K + k_base;
 #pragma unroll
             for (int i = 0; i < KL; ++i)
                 sm_row[i] = s_reg[i];
             if (snap_hist) {
-                float *sh_base = snap_hist + size_t(tok) * (size_t(gridDim.x) * W * HIST);
+                float *sh_base = snap_hist + size_t(bank) * (size_t(gridDim.x) * W * HIST);
                 for (int i = j; i < W; i += blockDim.x) {
                     const int c = h * W + i;
                     float *hp = sh_base + c * HIST;
@@ -2610,8 +2614,10 @@ struct FastGDP {
     DenseMat wq, wk, wv, w_beta, w_decay, wo_gate, wo;
     std::unique_ptr<gpu::Buffer<float>> taps, a_log, dt_bias, o_norm;
     std::unique_ptr<gpu::Buffer<float>> memory, history;
-    // Speculative verify snapshots [max_bm, ...] (allocated only when MTP is enabled)
-    std::unique_ptr<gpu::Buffer<float>> snap_mem, snap_hist;
+    // Contiguous banks share a single live index across all GDP layers.
+    std::size_t mem_stride = 0, hist_stride = 0;
+    float *live_memory(exec::VerifyState state) const { return state.current(memory->p, mem_stride); }
+    float *live_history(exec::VerifyState state) const { return state.current(history->p, hist_stride); }
     // Multi-slot contiguous buffers [C, ...] (allocated only when concurrency > 1)
     std::unique_ptr<gpu::Buffer<float>> slot_mem, slot_hist;
     std::unique_ptr<gpu::Buffer<float>> slot_snap_mem, slot_snap_hist;
@@ -2759,10 +2765,13 @@ private:
     bool use_hip_graphs_ = false;
     strix::hip::core::nano_mapped_join::MappedJoinFrame mapped_join_;
     std::function<void(std::span<const unsigned>, const std::uint16_t *, std::uint16_t *, std::size_t)> bf16_exchange_fn_;
-    std::array<hipGraphExec_t, 92> g_layer_pre_{};
+    // Graphs embed live and snapshot addresses. Cache each bank separately.
+    exec::VerifyState gdp_state_{};
+    using LayerGraphs = std::array<hipGraphExec_t, 92>;
+    std::array<LayerGraphs, 4> g_layer_pre_{};
     std::array<hipGraphExec_t, 36> g_moe_pre_{};
     std::array<hipGraphExec_t, 36> g_moe_post_{};
-    std::array<std::array<hipGraphExec_t, 92>, 3> g_ver_pre_{};         // BM=2,3,4
+    std::array<std::array<LayerGraphs, 3>, 4> g_ver_pre_{};         // BM=2,3,4
     std::array<std::array<hipGraphExec_t, 92>, 3> g_ver_gdp_post_ar_{}; // BM=2,3,4 (world > 1)
     std::array<std::array<hipGraphExec_t, 92>, 3> g_ver_sh_{}; // BM=2,3,4
     std::array<std::array<hipGraphExec_t, 36>, 3> g_ver_moe_pre_{};     // BM=2,3,4
@@ -3015,7 +3024,6 @@ private:
     unsigned *d_ver_lm_idx_ = nullptr;        // [4 * kVocab/4]
     unsigned *d_ver_best_ids_ = nullptr;      // [4]
     float *d_ver_best_vals_ = nullptr;        // [4]
-    std::array<hipGraphExec_t, 3> g_rollback_{};
     float *d_ver_moe_mixed_ = nullptr;        // [4, kLatent + kD] mapped (fused [moe_mixed | sh_out] when world > 1)
     float *h_ver_moe_mixed_ = nullptr;
     float *d_ver_tp_tmp_ = nullptr;           // [4, kD] mapped
@@ -3529,8 +3537,11 @@ private:
                 }
                 g->wo_gate = upload_mat(a + "wo_gate", 2560U, kD, dense_fmt_, false, gdp_h_off_ * 64U, gdp_g_dim_);
                 g->wo = upload_mat_cols(a + "wo", kD, 2560U, gdp_h_off_ * 64U, gdp_g_dim_);
-                g->memory = std::make_unique<gpu::Buffer<float>>(size_t(gdp_heads_) * 128U * 64U);
-                g->history = std::make_unique<gpu::Buffer<float>>(size_t(gdp_heads_) * 704U * 4U);
+                const unsigned banks = std::min(mtp_drafts, 3U) + 1U;
+                g->mem_stride = size_t(gdp_heads_) * 128U * 64U;
+                g->hist_stride = size_t(gdp_heads_) * 704U * 4U;
+                g->memory = std::make_unique<gpu::Buffer<float>>(banks * g->mem_stride);
+                g->history = std::make_unique<gpu::Buffer<float>>(banks * g->hist_stride);
                 g->memory->zero();
                 g->history->zero();
                 fl.gdp = std::move(g);
@@ -3688,6 +3699,23 @@ private:
             d_moe_act_, d_moe_slots_, kHidden, kLatent, kRoutedScale, d_moe_wts_);
     }
 
+    void verify_planar_w2(const PlanarResidentLayer &pl, unsigned rows, unsigned max_groups) {
+        if (rows == 2U) {
+            const auto view = pl.pairs.view(rows, first_expert_);
+            hipError_t status = hipSuccess;
+            if (view.experts == expert_count_ &&
+                w2_pair::try_launch_routed<2>(view, first_expert_, d_ver_ids_, kTopK,
+                                              d_ver_moe_act_slots_, d_ver_moe_y_slots_, d_ver_wts_,
+                                              kRoutedScale, stream_, status)) {
+                gpu::check(status);
+                return;
+            }
+        }
+        k_planar_w2_grouped_kernel<4><<<dim3((kLatent + 3U) / 4U, max_groups), 128, 0, stream_>>>(
+            pl.bytes->p, pl.stride, d_ver_groups_, d_ver_grp_n_,
+            d_ver_moe_act_slots_, d_ver_moe_y_slots_, kHidden, kLatent, kRoutedScale, d_ver_wts_);
+    }
+
     void init_mtp(const std::string &moe36_path, unsigned max_bm, const rc::Geometry &full_geom) {
         const auto t0 = std::chrono::steady_clock::now();
         const std::uint64_t dense_before = dense_bytes_;
@@ -3755,7 +3783,7 @@ private:
             gpu::check(hipMalloc(&mtp->d_h_out[i], kD * sizeof(float)));
         mtp_ = std::move(mtp);
 
-        // Allocate BM<=max_bm verify scratch + GDP snapshots
+        // Allocate BM<=max_bm verify scratch (GDP banks are resident)
         single_verify_bm_ = max_bm;
         ver_max_bm_ = max_bm;
         const std::size_t B = max_bm;
@@ -3811,14 +3839,6 @@ private:
         gpu::check(hipHostMalloc(&h_ver_ids_, B * kTopK * sizeof(unsigned), hipHostMallocMapped | hipHostMallocCoherent));
         gpu::check(hipHostMalloc(&h_ver_wts_, B * kTopK * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
 
-        for (unsigned l = 0; l < 92; ++l) {
-            if (layers_[l].kind == 'M' && layers_[l].gdp) {
-                layers_[l].gdp->snap_mem =
-                    std::make_unique<gpu::Buffer<float>>(B * size_t(gdp_heads_) * 128U * 64U);
-                layers_[l].gdp->snap_hist =
-                    std::make_unique<gpu::Buffer<float>>(B * size_t(gdp_heads_) * 704U * 4U);
-            }
-        }
         const double gib = 1024.0 * 1024.0 * 1024.0;
         const double mtp_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr,
@@ -3853,10 +3873,10 @@ private:
     }
 
     ~FlashFastRunner() {
-        for (auto &g : g_layer_pre_) if (g) (void)hipGraphExecDestroy(g);
+        for (auto &bank : g_layer_pre_) for (auto &g : bank) if (g) (void)hipGraphExecDestroy(g);
         for (auto &g : g_moe_pre_) if (g) (void)hipGraphExecDestroy(g);
         for (auto &g : g_moe_post_) if (g) (void)hipGraphExecDestroy(g);
-        for (auto &arr : g_ver_pre_) for (auto &g : arr) if (g) (void)hipGraphExecDestroy(g);
+        for (auto &bank : g_ver_pre_) for (auto &arr : bank) for (auto &g : arr) if (g) (void)hipGraphExecDestroy(g);
         for (auto &arr : g_ver_gdp_post_ar_) for (auto &g : arr) if (g) (void)hipGraphExecDestroy(g);
         for (auto &arr : g_ver_sh_) for (auto &g : arr) if (g) (void)hipGraphExecDestroy(g);
         for (auto &arr : g_ver_moe_pre_) for (auto &g : arr) if (g) (void)hipGraphExecDestroy(g);
@@ -3867,7 +3887,6 @@ private:
         if (g_mtp_pre_) (void)hipGraphExecDestroy(g_mtp_pre_);
         if (g_mtp_post_) (void)hipGraphExecDestroy(g_mtp_post_);
         for (auto &g : g_mtp_lm_) if (g) (void)hipGraphExecDestroy(g);
-        for (auto &g : g_rollback_) if (g) (void)hipGraphExecDestroy(g);
         free_prefill_scratch();
 #ifdef STRIX_NANO_USE_HIPBLAS
         if (blas_) (void)hipblasDestroy(blas_);
@@ -4619,20 +4638,20 @@ private:
                     if (wy_en_ && T >= 16U) {
                         const unsigned n_chunks = (T + 15U) / 16U;
                         flash_wy_fa::gdp_wy_prep_kernel<<<dim3(gdp_heads_, n_chunks), 256, 0, stream_>>>(
-                            g.history->p, d_pf_qkv_, g.taps->p, d_pf_beta_, d_pf_decay_,
+                            g.live_history(gdp_state_), d_pf_qkv_, g.taps->p, d_pf_beta_, d_pf_decay_,
                             g.a_log->p, g.dt_bias->p, T, -20.0f, 1e-6f, wy_ws_);
                         if (gdp_split2_en_) {
                             flash_wy_fa::enqueue_gdp_wy_scan_split2(
-                                g.memory->p, g.history->p, d_pf_qkv_, d_pf_gate_, g.o_norm->p, d_pf_y_,
+                                g.live_memory(gdp_state_), g.live_history(gdp_state_), d_pf_qkv_, d_pf_gate_, g.o_norm->p, d_pf_y_,
                                 gdp_heads_, T, n_chunks, 1e-5f, wy_ws_, stream_);
                         } else {
                             flash_wy_fa::gdp_wy_scan_kernel<<<gdp_heads_, 256, 0, stream_>>>(
-                                g.memory->p, g.history->p, d_pf_qkv_, d_pf_gate_, g.o_norm->p, d_pf_y_,
+                                g.live_memory(gdp_state_), g.live_history(gdp_state_), d_pf_qkv_, d_pf_gate_, g.o_norm->p, d_pf_y_,
                                 T, n_chunks, 1e-5f, wy_ws_);
                         }
                     } else {
                         recurrence_batch_kernel<128, 64, 3, 4><<<gdp_heads_, 256, 0, stream_>>>(
-                            g.memory->p, g.history->p, d_pf_qkv_, g.taps->p, d_pf_beta_, d_pf_decay_,
+                            g.live_memory(gdp_state_), g.live_history(gdp_state_), d_pf_qkv_, g.taps->p, d_pf_beta_, d_pf_decay_,
                             g.a_log->p, g.dt_bias->p, d_pf_gate_, g.o_norm->p, d_pf_y_, T,
                             -20.0f, 1e-5f, 1e-6f);
                     }
@@ -5580,7 +5599,7 @@ private:
                     gemv(g.wo_gate, d_x_norm_, d_gate_);
                 }
                 recurrence_batch_kernel<128, 64, 3, 4><<<gdp_heads_, 256, 0, stream_>>>(
-                    g.memory->p, g.history->p, d_qkv_, g.taps->p, d_beta_, d_decay_,
+                    g.live_memory(gdp_state_), g.live_history(gdp_state_), d_qkv_, g.taps->p, d_beta_, d_decay_,
                     g.a_log->p, g.dt_bias->p, d_gate_, g.o_norm->p, d_y_, 1U, -20.0f, 1e-5f, 1e-6f);
                 gemv(g.wo, d_y_, world_ > 1 ? d_tp_tmp_ : d_tmp_);
                 if (world_ <= 1) {
@@ -5639,7 +5658,7 @@ private:
             }; // end emit_attn
 
             if (fl.kind == 'M') {
-                capture_and_launch(g_layer_pre_[l], [&]() { emit_attn(); });
+                capture_and_launch(g_layer_pre_[gdp_state_.live][l], [&]() { emit_attn(); });
             } else {
                 emit_attn();
             }
@@ -5770,7 +5789,7 @@ private:
             } else {
                 const auto pf0 = prof_en_ ? pnow() : PClk::time_point{};
                 auto &ff = *fl.dense_ffn;
-                capture_and_launch(g_layer_pre_[l], [&]() {
+                capture_and_launch(g_layer_pre_[0][l], [&]() {
                     wide_read_rms_norm_kernel<<<1, 256, 0, stream_>>>(
                         d_lanes_, fl.ffn_read, fl.ffn_norm->p, d_x_norm_, kD, 1e-5f);
                     gemv(ff.w1, d_x_norm_, d_y_, kClamp);
@@ -5941,8 +5960,8 @@ private:
         for (unsigned l = 0; l < 92; ++l) {
             auto &fl = layers_[l];
             if (fl.kind == 'M' && fl.gdp) {
-                gpu::check(hipMemsetAsync(fl.gdp->memory->p, 0, mem_n * sizeof(float), stream_));
-                gpu::check(hipMemsetAsync(fl.gdp->history->p, 0, hist_n * sizeof(float), stream_));
+                gpu::check(hipMemsetAsync(fl.gdp->live_memory(gdp_state_), 0, mem_n * sizeof(float), stream_));
+                gpu::check(hipMemsetAsync(fl.gdp->live_history(gdp_state_), 0, hist_n * sizeof(float), stream_));
             } else if (fl.kind == '*' && fl.dsa) {
                 fl.dsa->used = 0U;
             }
@@ -6230,9 +6249,7 @@ private:
                     k_planar_w1_grouped_kernel<4><<<dim3((kHidden + 3U) / 4U, max_groups), 128, 0, stream_>>>(
                         pl.bytes->p, pl.stride, d_ver_groups_, d_ver_grp_n_,
                         d_ver_z_, d_ver_moe_act_slots_, kLatent, kHidden, kClamp);
-                    k_planar_w2_grouped_kernel<4><<<dim3((kLatent + 3U) / 4U, max_groups), 128, 0, stream_>>>(
-                        pl.bytes->p, pl.stride, d_ver_groups_, d_ver_grp_n_,
-                        d_ver_moe_act_slots_, d_ver_moe_y_slots_, kHidden, kLatent, kRoutedScale, d_ver_wts_);
+                    verify_planar_w2(pl, BM, max_groups);
                 }
                 reduce_routed_slots_batch_kernel<<<dim3((kLatent + 255U) / 256U, BM), 256, 0, stream_>>>(
                     d_ver_moe_y_slots_, d_ver_ids_, first_expert_, expert_count_, kTopK, d_ver_moe_mixed_, kLatent);
@@ -6289,10 +6306,10 @@ private:
                         scatter_qkv_batch_kernel<<<dim3((gdp_heads_ * 704U + 255U) / 256U, BM), 256, 0, stream_>>>(
                             d_ver_q_, d_ver_k_, d_ver_v_, d_ver_qkv_, BM, gdp_heads_);
                         recurrence_batch_kernel<128, 64, 3, 4><<<gdp_heads_, 256, 0, stream_>>>(
-                            g.memory->p, g.history->p, d_ver_qkv_, g.taps->p,
+                            g.live_memory(gdp_state_), g.live_history(gdp_state_), d_ver_qkv_, g.taps->p,
                             d_ver_beta_, d_ver_decay_, g.a_log->p, g.dt_bias->p,
                             d_ver_gate_, g.o_norm->p, d_ver_y_, BM, -20.0f, 1e-5f, 1e-6f,
-                            g.snap_mem->p, g.snap_hist->p);
+                            g.memory->p, g.history->p, gdp_state_);
                         bm_gemv(g.wo, d_ver_y_, world_ > 1 ? d_ver_tp_tmp_ : d_ver_tmp_, BM);
                         if (world_ <= 1) {
                             wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, BM), 256, 0, stream_>>>(
@@ -6309,7 +6326,7 @@ private:
                         }
                     };
                     if (BM >= 2U && BM <= 4U)
-                        capture_and_launch(g_ver_pre_[BM - 2U][l], emit_ver_gdp);
+                        capture_and_launch(g_ver_pre_[gdp_state_.live][BM - 2U][l], emit_ver_gdp);
                     else
                         emit_ver_gdp();
                     if (world_ > 1) {
@@ -6513,9 +6530,7 @@ private:
                                 k_planar_w1_grouped_kernel<4><<<dim3((kHidden + 3U) / 4U, max_groups), 128, 0, stream_>>>(
                                     pl.bytes->p, pl.stride, d_ver_groups_, d_ver_grp_n_,
                                     d_ver_z_, d_ver_moe_act_slots_, kLatent, kHidden, kClamp);
-                                k_planar_w2_grouped_kernel<4><<<dim3((kLatent + 3U) / 4U, max_groups), 128, 0, stream_>>>(
-                                    pl.bytes->p, pl.stride, d_ver_groups_, d_ver_grp_n_,
-                                    d_ver_moe_act_slots_, d_ver_moe_y_slots_, kHidden, kLatent, kRoutedScale, d_ver_wts_);
+                                verify_planar_w2(pl, BM, max_groups);
                             }
                             reduce_routed_slots_batch_kernel<<<dim3((kLatent + 255U) / 256U, BM), 256, 0, stream_>>>(
                                 d_ver_moe_y_slots_, d_ver_ids_, first_expert_, expert_count_, kTopK, d_ver_moe_mixed_, kLatent);
@@ -6597,7 +6612,7 @@ private:
                         }
                     };
                     if (BM >= 2U && BM <= 4U)
-                        capture_and_launch(g_ver_pre_[BM - 2U][l], emit_ver_ffn);
+                        capture_and_launch(g_ver_pre_[0][BM - 2U][l], emit_ver_ffn);
                     else
                         emit_ver_ffn();
                     if (world_ > 1) {
@@ -6634,25 +6649,9 @@ private:
         gpu::check(hipMemcpyAsync(d_hidden_, d_ver_hidden_ + size_t(accepted_idx) * kD,
                                   kD * sizeof(float), hipMemcpyDeviceToDevice, stream_));
         if (kept < total) {
-            const std::size_t mem_n = std::size_t(gdp_heads_) * 128U * 64U;
-            const std::size_t hist_n = std::size_t(gdp_heads_) * 704U * 4U;
-            auto emit_rb = [&]() {
-                for (unsigned l = 0; l < 92; ++l) {
-                    auto &fl = layers_[l];
-                    if (fl.kind == 'M' && fl.gdp) {
-                        gpu::check(hipMemcpyAsync(fl.gdp->memory->p,
-                                                  fl.gdp->snap_mem->p + size_t(kept - 1U) * mem_n,
-                                                  mem_n * sizeof(float), hipMemcpyDeviceToDevice, stream_));
-                        gpu::check(hipMemcpyAsync(fl.gdp->history->p,
-                                                  fl.gdp->snap_hist->p + size_t(kept - 1U) * hist_n,
-                                                  hist_n * sizeof(float), hipMemcpyDeviceToDevice, stream_));
-                    }
-                }
-            };
-            if (kept >= 1U && kept <= 3U)
-                capture_and_launch(g_rollback_[kept - 1U], emit_rb);
-            else
-                emit_rb();
+            // All GDP layers change memory and history together. Hidden row
+            // selection above is independent of the retained recurrent prefix.
+            gdp_state_.commit(kept, total);
             for (unsigned l = 0; l < 92; ++l) {
                 auto &fl = layers_[l];
                 if (fl.kind == '*' && fl.dsa)
@@ -6715,7 +6714,7 @@ private:
             if (h_ver_tp_tmp_) { (void)hipHostFree(h_ver_tp_tmp_); h_ver_tp_tmp_ = nullptr; d_ver_tp_tmp_ = nullptr; }
             if (h_ver_ids_) { (void)hipHostFree(h_ver_ids_); h_ver_ids_ = nullptr; }
             if (h_ver_wts_) { (void)hipHostFree(h_ver_wts_); h_ver_wts_ = nullptr; }
-            for (auto &arr : g_ver_pre_) for (auto &g : arr) if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
+            for (auto &bank : g_ver_pre_) for (auto &arr : bank) for (auto &g : arr) if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
             for (auto &arr : g_ver_gdp_post_ar_) for (auto &g : arr) if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
             for (auto &arr : g_ver_sh_) for (auto &g : arr) if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
             for (auto &arr : g_ver_moe_pre_) for (auto &g : arr) if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
@@ -6858,9 +6857,9 @@ private:
         for (unsigned l = 0; l < 92; ++l) {
             auto &fl = layers_[l];
             if (fl.kind == 'M' && fl.gdp) {
-                gpu::check(hipMemcpyAsync(fl.gdp->slot_mem->p + std::size_t(c) * mem_n, fl.gdp->memory->p,
+                gpu::check(hipMemcpyAsync(fl.gdp->slot_mem->p + std::size_t(c) * mem_n, fl.gdp->live_memory(gdp_state_),
                                           mem_n * sizeof(float), hipMemcpyDeviceToDevice, stream_));
-                gpu::check(hipMemcpyAsync(fl.gdp->slot_hist->p + std::size_t(c) * hist_n, fl.gdp->history->p,
+                gpu::check(hipMemcpyAsync(fl.gdp->slot_hist->p + std::size_t(c) * hist_n, fl.gdp->live_history(gdp_state_),
                                           hist_n * sizeof(float), hipMemcpyDeviceToDevice, stream_));
             } else if (fl.kind == '*' && fl.dsa) {
                 const unsigned u = fl.dsa->used;

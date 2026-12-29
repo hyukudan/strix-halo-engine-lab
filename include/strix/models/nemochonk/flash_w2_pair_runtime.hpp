@@ -27,7 +27,7 @@ inline moe::W2PairPlanes pack_planar(std::span<const std::uint8_t> w2) {
     return moe::pack_w2_pairs(b17, D, H);
 }
 
-// One token, device-selected global IDs. The view holds contiguous local
+// Token-major, device-selected global IDs. The view holds contiguous local
 // experts in each plane. Downstream reduction consumes already weighted slots.
 inline bool admit_shard(Binding::LayerView p, unsigned first, unsigned slots) {
     return envcfg::flash_w2_pair_sparse() && slots == top_k && first < E &&
@@ -35,17 +35,18 @@ inline bool admit_shard(Binding::LayerView p, unsigned first, unsigned slots) {
 }
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
-template<class Stream, class Status>
+template<unsigned Rows = 1, class Stream, class Status>
 [[nodiscard]] inline bool try_launch_routed(Binding::LayerView p, unsigned first,
                                             const unsigned* ids, unsigned slots,
                                             const float* x, float* y, const float* weights,
                                             float accum_scale, Stream stream, Status& status) {
-    if (!admit_shard(p, first, slots)) return false;
+    if (!moe::w2_pair_slots(Rows, slots) || !admit_shard(p, first, slots)) return false;
     const moe::W2PairShard shard{first, p.experts, weights, accum_scale};
 #if defined(__HIPCC__)
-    return moe::try_launch_w2_pair_sparse<1, true>({true}, p.codes, p.exponents, x, y, H, D, 0,
+    return moe::try_launch_w2_pair_sparse<Rows, true>({true}, p.codes, p.exponents, x, y, H, D, 0,
                                                    stream, status, 12, ids, slots, shard);
 #else
+    if constexpr (Rows != 1) return false;
     return moe::cuda::try_launch_w2_pair_sparse<1, true>({true}, p.codes, p.exponents, x, y, H, D,
                                                          stream, status, 12, ids, slots, shard);
 #endif
@@ -157,7 +158,7 @@ public:
     }
 
     [[nodiscard]] Binding::LayerView view(unsigned rows, unsigned first) const {
-        if (rows != 1 || !storage_ || first != expert_ || !envcfg::flash_w2_pair_sparse())
+        if (!moe::w2_pair_slots(rows, top_k) || !storage_ || first != expert_ || !envcfg::flash_w2_pair_sparse())
             return {};
         return {storage_.get(), storage_.get() + count_ * Binding::code_bytes, count_};
     }
@@ -169,7 +170,7 @@ public:
     [[nodiscard]] bool try_launch(unsigned rows, unsigned expert, const float* x, float* y,
                                   Stream stream, Status& status) const {
         const auto p = view(rows, expert);
-        if (p.experts != 1 || !p.codes || !x || !y) return false;
+        if (rows != 1 || p.experts != 1 || !p.codes || !x || !y) return false;
         constexpr unsigned threads = 128;
         constexpr unsigned grid = (D + threads - 1) / threads;
 #if defined(__HIPCC__)

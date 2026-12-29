@@ -39,7 +39,32 @@ static void routed_contract(bool enabled) {
     check(strix::moe::W2PairShard{0, 1}.project(0, 8.f) == 8.f);
 }
 
+static void bm2_contract() {
+    using strix::moe::w2_pair_slots;
+    constexpr unsigned k = flash::top_k;
+    static_assert(w2_pair_slots(2, k) == 2 * k && w2_pair_slots(1, k) == k);
+    static_assert(!w2_pair_slots(0, k) && !w2_pair_slots(3, k) && !w2_pair_slots(2, 32768));
+    float weights[2 * k]{};
+    unsigned ids[2 * k]{};
+    for (unsigned i = 0; i < 2 * k; ++i) {
+        weights[i] = float(i + 1) / 16.f;
+        ids[i] = 6 + (i + i / k) % 4;
+    }
+    const strix::moe::W2PairShard batch{7, 2, weights, 3.f};
+    for (unsigned i = 0; i < w2_pair_slots(2, k); ++i) {
+        const unsigned base = (i / k) * k;
+        const strix::moe::W2PairShard single{7, 2, weights + base, 3.f};
+        unsigned local = 0;
+        const float dot = float(i + 5);
+        const float actual = batch.local(ids[i], local) ? batch.project(i, dot * float(local + 1)) : 0.f;
+        const unsigned id = ids[base + i % k];
+        const float expected = id == 7 || id == 8 ? single.project(i % k, dot * float(id - 6)) : 0.f;
+        check(actual == expected);
+    }
+}
+
 int main(int argc, char**) {
+    bm2_contract();
     routed_contract(argc == 1);
     flash::Runtime runtime;
     std::vector<std::uint8_t> src(W2::expert_bytes);
@@ -56,7 +81,7 @@ int main(int argc, char**) {
         return 0;
     }
     check(ready);
-    check(!runtime.view(0, 7).codes && !runtime.view(2, 7).codes && !runtime.view(1, 8).codes);
+    check(!runtime.view(0, 7).codes && !runtime.view(3, 7).codes && !runtime.view(1, 8).codes);
     const auto p = runtime.view(1, 7);
     check(p.experts == 1 && p.codes && p.exponents == p.codes + W2::code_bytes);
     for (unsigned r = 0; r < flash::D; ++r) {
@@ -75,7 +100,8 @@ int main(int argc, char**) {
     std::fill(resident.begin() + stride + W2::expert_bytes, resident.end(), 42);
     check(runtime.prepare_shard(7, 2, stride, resident.data()));
     const auto shard = runtime.view(1, 7);
-    check(shard.experts == 2 && !runtime.view(2, 7).codes && !runtime.view(1, 8).codes);
+    check(shard.experts == 2 && !runtime.view(3, 7).codes && !runtime.view(1, 8).codes);
+    check(runtime.view(2, 7).codes == shard.codes && runtime.view(2, 7).exponents == shard.exponents);
     check(shard.exponents == shard.codes + 2 * W2::code_bytes);
     check(shard.codes[0] == (src[0] % 16 + (src[8] % 16) * 16));
     check(shard.exponents[0] == src[W2::code_bytes]);
