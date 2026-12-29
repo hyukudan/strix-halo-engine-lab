@@ -230,6 +230,8 @@ STRIX_ROWS_HD void select(const float *p, unsigned n, unsigned *ids, Scratch &s,
 inline unsigned select_cpu(const float *scores, unsigned n, unsigned *ids) {
     if (n <= k) return 0;
     impl::Scratch s;
+    s.prefix = 0;
+    s.need = 0;
     if (n <= limit) impl::select<true>(scores, n, ids, s, 0);
     else impl::select<false>(scores, n, ids, s, 0);
     return k;

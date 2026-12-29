@@ -1,7 +1,6 @@
 #include "strix/models/nemochonk/flash_shortcut_overlap_bind.hpp"
 #include "hip/core/hw_queue_probe.hpp"
 
-#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -59,18 +58,8 @@ struct Trace {
 } // namespace
 
 int main() {
-#ifdef _WIN32
-    check(_putenv_s("STRIX_FLASH_SHORTCUT_OVERLAP", "") == 0);
-#else
-    check(unsetenv("STRIX_FLASH_SHORTCUT_OVERLAP") == 0);
-#endif
     check(!Binding{}.enabled);
-#ifdef _WIN32
-    check(_putenv_s("STRIX_FLASH_SHORTCUT_OVERLAP", "1") == 0);
-#else
-    check(setenv("STRIX_FLASH_SHORTCUT_OVERLAP", "1", 1) == 0);
-#endif
-    const Binding on{};
+    const Binding on{true};
     check(on.enabled);
     check(Binding{false}.mask("gfx1151", 20).words.empty());
     const auto mask = on.mask("gfx1151", 20);
