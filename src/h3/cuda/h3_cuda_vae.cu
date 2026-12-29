@@ -231,7 +231,7 @@ std::vector<std::vector<float>> CudaVaeDecoder::decode_tiles_batch(
         B, np, L, I.d_x.as<std::uint16_t>());
 
     // 2. Run 24 ViT blocks batched across all B tiles simultaneously
-    const bool fuse_residual = strix::envcfg::flag("STRIX_H3_CUDA_VAE_RESIDUAL_RMS", false);
+    const bool fuse_residual = strix::envcfg::h3_cuda_vae_residual_rms();
     for (const auto& l : I.layers) {
         vae_rmsnorm_f16_kernel<<<div_up(total_rows, 8), 256, 0, I.stream>>>(
             I.d_x.as<std::uint16_t>(), l.norm1.as<std::uint16_t>(), total_rows, kVaeDim, kVaeEps, I.d_h.as<std::uint16_t>());
