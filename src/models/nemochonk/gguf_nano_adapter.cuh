@@ -24,6 +24,7 @@
 #include "core/act_q8_1.cuh"
 #ifndef __HIPCC__
 #include "cuda/core/gdp_prepare.cuh"
+#include "strix/core/iu4_gdp6.cuh"
 #endif
 #include "core/screened_head.hpp"
 #ifdef __HIPCC__
@@ -1149,26 +1150,11 @@ inline void ensure_cuda_dyn_smem(KernelFn fn, unsigned bytes) {
     tls[key] = configured;
 }
 
-template <int BM>
-__device__ __forceinline__ void cuda_load_x_to_half_smem(const float *__restrict__ X,
-                                                         __half *__restrict__ s_xh,
-                                                         unsigned k) {
-    const unsigned n32 = k >> 5U;
-    const unsigned k2p = n32 * 17U;
-    const unsigned row_pairs = n32 << 4U;
-    __half2 *s2 = reinterpret_cast<__half2 *>(s_xh);
-#pragma unroll
-    for (unsigned m = 0; m < BM; ++m) {
-        const float *Xm = X + size_t(m) * k;
-        __half2 *sm = s2 + size_t(m) * k2p;
-        for (unsigned rem = threadIdx.x; rem < row_pairs; rem += blockDim.x) {
-            const unsigned j = rem >> 4U;
-            const unsigned t = rem & 15U;
-            const float2 v = __ldg(reinterpret_cast<const float2 *>(Xm + (j << 5U) + (t << 1U)));
-            sm[j * 17U + t] = __float22half2_rn(v);
-        }
-    }
-    __syncthreads();
+using ::strix::core::iu4_gdp6::cuda_load_x_to_half_smem;
+
+inline bool iu4_gdp6_retile_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_IU4_GDP6_RETILE", false);
+    return enabled;
 }
 
 // Fast IU4_G64_SOA dot product using LOP3 + HFMA2 (1,609.8 GB/s on sm_120a, 93.9% of HW read ceiling!)
@@ -11991,6 +11977,8 @@ struct NanoRunner {
         ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, 2>, 52224U);
         ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, 4>, 52224U);
         ensure_cuda_dyn_smem(matmat_soa_gdp6_cuda_kernel<true, 16, 4>, 52224U);
+        if (iu4_gdp6_retile_enabled())
+            ensure_cuda_dyn_smem(strix::core::iu4_gdp6::paired<4>, 52224U);
         ensure_cuda_dyn_smem(matmat_soa_attn4_cuda_kernel<true, 16, 4>, 52224U);
         ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, 4, 4>, 52224U);
         ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, 8, 4>, 52224U);
@@ -12862,6 +12850,28 @@ struct NanoRunner {
             store.req(p + "attn_gate.weight").dtype == gdp_dt;
         const bool gdp_bf16 = gdp_all_same && (gdp_dt == GgmlType::BF16);
         const bool gdp_iu4 = gdp_all_same && (gdp_dt == GgmlType::IU4_G64_SOA);
+#ifndef __HIPCC__
+        auto try_paired = [&](auto bm_tag, unsigned bytes) {
+            // Even GH keeps every projection boundary on a row pair.
+            if (!gdp_iu4 || !bytes || (GH & 1U) || (cfg.hidden & 63U) || !iu4_gdp6_retile_enabled())
+                return false;
+            constexpr int bm = decltype(bm_tag)::value;
+            const strix::core::iu4_gdp6::Views views{{
+                {store.req(p + "attn_q.weight").dev->p, pf.gdp_q->p, GH * 128},
+                {store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, GH * 384},
+                {store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, GH * 192},
+                {store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p, GH * 3},
+                {store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, GH},
+                {store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, GH * 64}
+            }};
+            unsigned rows = 0;
+            for (const auto &v : views.proj) rows += v.rows;
+            ensure_cuda_dyn_smem(strix::core::iu4_gdp6::paired<bm>, bytes);
+            strix::core::iu4_gdp6::paired<bm><<<(rows + 15) / 16, 256, bytes, stream>>>(
+                views, pf.x->p, cfg.hidden);
+            return true;
+        };
+#endif
         if (T == 1 && !save_snaps) {
             const unsigned rq = GH * 128, rk = GH * 384, rv = GH * 192;
             const unsigned rb = GH * 3, ra = GH, rg = GH * 64;
@@ -12888,14 +12898,16 @@ struct NanoRunner {
                     pf.x->p, cfg.hidden);
 #else
                 const unsigned h2_smem = iu4_h2_smem_bytes(1U, cfg.hidden);
-                matmat_soa_gdp6_cuda_kernel<true, 16, 1><<<(tot_r + 15) / 16, 512, h2_smem, stream>>>(
-                    tq.dev->p, pf.gdp_q->p, rq,
-                    store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
-                    store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
-                    store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p, rb,
-                    store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, ra,
-                    store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, rg,
-                    pf.x->p, cfg.hidden);
+                if (!try_paired(std::integral_constant<int, 1>{}, h2_smem)) {
+                    matmat_soa_gdp6_cuda_kernel<true, 16, 1><<<(tot_r + 15) / 16, 512, h2_smem, stream>>>(
+                        tq.dev->p, pf.gdp_q->p, rq,
+                        store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
+                        store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
+                        store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p, rb,
+                        store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, ra,
+                        store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, rg,
+                        pf.x->p, cfg.hidden);
+                }
 #endif
             }
 #ifndef __HIPCC__
@@ -12983,6 +12995,9 @@ struct NanoRunner {
                 const bool is_iu4 = (tq.dtype == GgmlType::IU4_G64_SOA);
                 auto launch = [&](auto iu4_tag, auto bm_tag) {
                     const unsigned h2_smem = decltype(iu4_tag)::value ? iu4_h2_smem_bytes(T, cfg.hidden) : 0U;
+                    if constexpr (decltype(iu4_tag)::value && decltype(bm_tag)::value == 4) {
+                        if (try_paired(bm_tag, h2_smem)) return;
+                    }
                     constexpr int kRpb = decltype(iu4_tag)::value ? 16 : 8;
                     if constexpr (decltype(iu4_tag)::value)
                         ensure_cuda_dyn_smem(matmat_soa_gdp6_cuda_kernel<true, kRpb, decltype(bm_tag)::value>, h2_smem);
