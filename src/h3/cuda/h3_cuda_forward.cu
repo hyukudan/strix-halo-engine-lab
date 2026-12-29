@@ -3,6 +3,7 @@
 // One arena allocation per admitted modulation key. Fused fc1+SwiGLU epilogue. Fused single-pass Flash Attention.
 
 #include "h3_cuda_backend.hpp"
+#include "h3_cuda_input.hpp"
 #include "h3_cuda_common.cuh"
 #include "h3/gemm/ref.hpp"
 #include "h3/block/image_euler.hpp"
@@ -466,6 +467,8 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
                                           const PddContext* pdd,
                                           DitTimings* timings,
                                           std::uint32_t model_call) {
+    auto* euler = pdd ? pdd->euler : nullptr;
+    validate_image_input(L, p, in, euler);
     auto& I = *impl_;
     const std::uint32_t S = L.seq_len;
     const std::uint32_t nt = p.n_t();
@@ -486,10 +489,8 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
     const auto t0 = std::chrono::steady_clock::now();
 
     // 1. Prepare host-side small inputs (patchify, rope table, t_emb, mod_row)
-    auto* euler = pdd ? pdd->euler : nullptr;
     I.euler_cursor.begin(euler);
     if (euler) {
-        euler->validate(L, in);
         if (euler->index == 0) {
             const auto bytes = euler->rows.size() * sizeof(float);
             I.euler_state.alloc(bytes);
