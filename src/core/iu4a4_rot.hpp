@@ -47,7 +47,7 @@
 
 namespace strix::core::iu4a4_rot {
 inline constexpr const char* kIdentity = "dense-iu4a4-rot-v1";
-// Weight image rule (see the contract above): `amax` = v1 (the default of every binder), `mse_clip` = v2.
+// Weight image rule: amax = v1 (default), mse_clip = v2, mse_s16 = v3.
 enum class WeightRule : std::uint8_t { amax = 1, mse_clip = 2, mse_s16 = 3 };
 inline constexpr const char* identity(WeightRule rule) {
     return rule == WeightRule::mse_s16 ? "dense-iu4a4-rot-v3" : rule == WeightRule::mse_clip ? "dense-iu4a4-rot-v2" : kIdentity;
@@ -215,7 +215,7 @@ STRIX_ROT_HD inline float pick_step(float amax, const float* err, WeightRule rul
     return step;
 }
 // The step of one rotated block under `rule` (contract above): amax / 7, or the least-error clip candidate.
-STRIX_ROT_HD inline float weight_step(const float (&v)[kBlock], WeightRule rule) {
+STRIX_ROT_HD inline float weight_step_scaled(const float (&v)[kBlock], WeightRule rule, int exponent) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -225,7 +225,14 @@ STRIX_ROT_HD inline float weight_step(const float (&v)[kBlock], WeightRule rule)
     if (rule == WeightRule::amax) return step;
     float best = 0.0f;
     for (unsigned c = 0; c < weight_candidates(rule); ++c) {
-        const float s = weight_candidate(amax, c, rule);
+        float s = weight_candidate(amax, c, rule);
+        // Score the step that can actually be stored, in the scaled block's units.
+        if (exponent < 0) {
+            s = ::scalbnf(::scalbnf(s, exponent), -exponent);
+        } else if (exponent > 0) {
+            const float limit = ::scalbnf(0x1.fffffep127f, -exponent);
+            if (a4_tiles::fabs_(s) > limit) s = ::copysignf(limit, s);
+        }
         float err = 0.0f;
         for (unsigned i = 0; i < kBlock; ++i) {
             const float d = v[i] - s * static_cast<float>(weight_code(v[i], s, rule));
@@ -238,18 +245,42 @@ STRIX_ROT_HD inline float weight_step(const float (&v)[kBlock], WeightRule rule)
     }
     return step;
 }
+STRIX_ROT_HD inline float weight_step(const float (&v)[kBlock], WeightRule rule) {
+    return weight_step_scaled(v, rule, 0);
+}
 template <class Value>
 STRIX_ROT_HD inline float requantise_values(const Value& value, unsigned b, unsigned n, unsigned outputs, std::uint8_t* dst,
-                                            WeightRule rule = WeightRule::amax) {
+                                            WeightRule rule = WeightRule::amax, int exponent = 0) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
     float v[kBlock];
     for (unsigned i = 0; i < kBlock; ++i) v[i] = value(i);
     a4_tiles::fwht128(v);
-    const float step = weight_step(v, rule);
+    const float step = weight_step_scaled(v, rule, exponent);
     for (unsigned i = 0; i < kBlock; ++i) put_code(dst, b * kBlock + i, n, outputs, weight_code(v[i], step, rule));
-    return step;
+    return exponent == 0 ? step : ::scalbnf(step, exponent);
+}
+// src points at one BF16 block, b and n address its destination. Bypass the lossy g64 image.
+// For v3 only, move extreme blocks by an exact power of two before the butterfly and error
+// sum. Restore the exponent on the winning step, saturating if even the step exceeds FP32.
+STRIX_ROT_HD inline float requantise_bf16(const std::uint16_t* src, unsigned b, unsigned n, unsigned outputs,
+                                         std::uint8_t* dst, WeightRule rule = WeightRule::amax) {
+    const auto value = [src](unsigned i) { return onfly::bf16_bits_to_f32(src[i]); };
+    if (rule != WeightRule::mse_s16) return requantise_values(value, b, n, outputs, dst, rule);
+
+    unsigned peak = 0;
+    for (unsigned i = 0; i < kBlock; ++i) {
+        const unsigned mag = src[i] & 0x7fffU;
+        if (mag > peak) peak = mag;
+    }
+    // Keep zero (unit step), ordinary blocks and the existing nonfinite policy unchanged.
+    const int exponent = static_cast<int>(peak >> 7U) - 127;
+    if (peak == 0U || exponent == 128 || (exponent >= -48 && exponent <= 48))
+        return requantise_values(value, b, n, outputs, dst, rule);
+
+    const auto scaled = [&](unsigned i) { return ::scalbnf(value(i), -exponent); };
+    return requantise_values(scaled, b, n, outputs, dst, rule, exponent);
 }
 STRIX_ROT_HD inline float requantise_row_major_g64(const std::uint8_t* codes, const std::uint16_t* scales, unsigned in,
                                                   unsigned outputs, unsigned col, unsigned b, std::uint8_t* dst) {
