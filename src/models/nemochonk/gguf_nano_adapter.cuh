@@ -7575,6 +7575,8 @@ inline bool gdp_fp16_enabled() {
 }
 
 inline void validate_exact_gdp() {
+    if (strix::envcfg::flag("STRIX_NANO_GDP_SERIAL", false))
+        throw std::invalid_argument("STRIX_NANO_GDP_SERIAL=1 is incompatible with --profile exact");
     if (gdp_fp16_enabled())
         throw std::invalid_argument("STRIX_NANO_GDP_FP16=1 is incompatible with --profile exact");
 }
@@ -13681,7 +13683,7 @@ struct NanoRunner {
         }
 
 #ifdef __HIPCC__
-        static const bool hip_gdp_serial = (strix::envcfg::lookup_unrecorded("STRIX_NANO_GDP_SERIAL") != nullptr);
+        static const bool hip_gdp_serial = strix::envcfg::flag("STRIX_NANO_GDP_SERIAL", false);
         const bool hip_use_wy = (!pack && !multislot && !save_snaps && T >= 16U && !hip_gdp_serial);
         if (hip_use_wy) {
             static const bool hip_wy_mall_chunk =
@@ -13784,7 +13786,7 @@ struct NanoRunner {
         }
 
 #ifndef __HIPCC__
-        static const bool gdp_serial = (strix::envcfg::lookup_unrecorded("STRIX_NANO_GDP_SERIAL") != nullptr);
+        static const bool gdp_serial = strix::envcfg::flag("STRIX_NANO_GDP_SERIAL", false);
         const bool use_wy = (!pack && !multislot && !save_snaps && T >= 16U && !gdp_serial);
         if (use_wy) {
             const unsigned num_chunks = (T + unsigned(gdp_wy::kC) - 1U) / unsigned(gdp_wy::kC);

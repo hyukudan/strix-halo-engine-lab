@@ -508,6 +508,16 @@ int run(int argc, char** argv) {
         runner.store.load_shard_fast(set, i, /*ep_rank=*/0U, /*ep_world=*/1U, /*tp2_moe=*/false);
     }
     runner.init_layers(set);
+#ifdef __HIPCC__
+    const bool adaptive_splits = nano_launch::hip_adaptive_splits(
+        opts.profile, opts.slots, gn::is_gfx1151_wave32(), runner.split_kv_enabled,
+        strix::envcfg::lookup_unrecorded("STRIX_ATTN_ALPHA_SKIP") ||
+            strix::envcfg::lookup_unrecorded("STRIX_ATTN_SPLIT_MERGE_SHARE"),
+        nano_launch::AdaptiveSplits::automatic);
+    for (auto &entry : runner.attn_cache) entry.second->adaptive_splits = adaptive_splits;
+#else
+    const bool adaptive_splits = false;
+#endif
     if (!opts.mtp_path.empty()) {
         runner.load_mtp(opts.mtp_path);
         if (!runner.mtp_drafter) throw std::runtime_error("MTP sidecar did not load");
@@ -629,6 +639,7 @@ int run(int argc, char** argv) {
            << ",draft_fmt=" << (runner.mtp_drafter ? gn::dense_fmt_name(draft_fmt) : "off")
            << ",draft_shortlist_k=" << runner.draft_shortlist_k
            << ",split_kv=" << (runner.split_kv_enabled ? 1 : 0)
+           << ",adaptive_splits=" << (adaptive_splits ? 1 : 0)
            << ",skip_idx=" << (runner.skip_indexer ? 1 : 0)
            << ",hc_f16_out=" << (hc_f16_out ? 1 : 0)
            << ",t8_q8_1=" << gn::t8_q8_1_enabled()
@@ -664,11 +675,13 @@ int run(int argc, char** argv) {
         if (runner.mtp_drafter) mem.weights_bytes += runner.mtp_drafter->store.total_bytes;
         return std::optional<sv::DeviceMemoryStatus>(mem);
     };
-    config.status_extra = [&runner, &opts, draft_fmt, eff_head_fmt, eff_screen_bits, hc_f16_out, use_hipblas](sv::Json& status) {
+    config.status_extra = [&runner, &opts, draft_fmt, eff_head_fmt, eff_screen_bits, hc_f16_out, use_hipblas,
+                           adaptive_splits](sv::Json& status) {
         status.set("model_family", sv::Json("nemochonk"));
         status.set("ctx", sv::Json(static_cast<std::uint64_t>(opts.ctx)));
         status.set("prefill_chunk", sv::Json(static_cast<std::uint64_t>(runner.prefill_chunk)));
         status.set("split_kv", sv::Json(runner.split_kv_enabled));
+        status.set("adaptive_splits", sv::Json(adaptive_splits));
         status.set("skip_indexer", sv::Json(runner.skip_indexer));
         status.set("hc_f16_out", sv::Json(hc_f16_out));
         status.set("t8_q8_1", sv::Json(gn::t8_q8_1_enabled()));
