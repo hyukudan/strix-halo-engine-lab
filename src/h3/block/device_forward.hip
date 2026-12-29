@@ -18,6 +18,7 @@
 #include "h3/gemm/api.hpp"
 #include "core/bf16_wmma_rows.hpp"
 #include "h3/gemm/ref.hpp"
+#include "h3/block/image_euler.hpp"
 #include "h3/levers/fbc/fbc.hpp"
 #include "h3/levers/lora/turbo.hpp"
 
@@ -327,6 +328,8 @@ struct DeviceForward::Impl {
     bool strict_flush = false;
     double attn_score_limit = kAttnScoreLimit;
     // per-forward work buffers (grown on demand, reused across forwards)
+    DevBuf euler_state;
+    block::ImageEulerCursor euler_cursor;
     DevBuf w_x, w_h, w_o, w_qkv, w_q, w_k, w_vt, w_ao, w_sw, w_f1, w_ada, w_mod[6], w_vrows, w_arows, w_vdst, w_adst, w_temb, w_mrow;
     DevBuf w_fada, w_f, w_rows, w_vbw, w_vbb, w_abw, w_abb;  // hoisted final-layer & PDD bank buffers (no per-step hipMalloc/hipFree)
     std::uint64_t vt_bytes_zeroed = 0;
@@ -433,7 +436,20 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
     // ---- embedding (patchify on the host, projections on the device)
     const auto tprep = std::chrono::steady_clock::now();
     std::vector<float> all_v, all_a;
-    embed_rows(L, in, all_v, all_a);
+    auto* euler = pdd ? pdd->euler : nullptr;
+    I.euler_cursor.begin(euler);
+    if (euler) {
+        if (g.audio_enabled || taps) throw std::invalid_argument("device Euler: audio or taps");
+        euler->validate(L, in);
+        if (euler->index == 0) {
+            const auto bytes = euler->rows.size() * sizeof(float);
+            I.euler_state.alloc(bytes);
+            I.w_vrows.alloc(bytes);
+            hip_check(hipMemcpyAsync(I.euler_state.as<float>(), euler->rows.data(), bytes, hipMemcpyHostToDevice, s), "Euler state");
+            hip_check(core::pointwise::elements(euler->rows.size(), block::ImageEuler{
+                I.euler_state.as<float>(), I.w_vrows.as<float>(), nullptr, 0, 0}, s), "Euler input");
+        }
+    } else embed_rows(L, in, all_v, all_a);
     std::vector<std::int32_t> vdst, adst;
     for (auto r : L.img_pos) vdst.push_back(static_cast<std::int32_t>(r));
     for (auto r : L.audio_pos) adst.push_back(static_cast<std::int32_t>(r));
@@ -445,7 +461,7 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
         b.alloc(bytes);
         if (bytes) hip_check(hipMemcpyAsync(b.as<void>(), src, bytes, hipMemcpyHostToDevice, s), "upload");
     };
-    up_into(I.w_vrows, all_v.data(), all_v.size() * 4);
+    if (!euler) up_into(I.w_vrows, all_v.data(), all_v.size() * 4);
     up_into(I.w_arows, all_a.data(), all_a.size() * 4);
     up_into(I.w_vdst, vdst.data(), vdst.size() * 4);
     up_into(I.w_adst, adst.data(), adst.size() * 4);
@@ -672,9 +688,24 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
         const float* sh = d_fada.as<float>() + static_cast<std::size_t>(trow) * 2U * kHidden;
         gpu::launch_final_mod(x, seg.start, m, I.final_norm.as<std::uint16_t>(), sh, sh + kHidden, kNormEps, d_f.as<float>(), sv);
         gpu::launch_linear_f64(d_f.as<float>(), kHidden, m, w.as<float>(), bb.as<float>(), nout, kHidden, d_rows.as<float>(), sv);
-        out = download<float>(d_rows.as<void>(), static_cast<std::size_t>(m) * nout, s);
+        if (euler) {
+            const bool last = euler->index == 5;
+            hip_check(core::pointwise::elements(euler->rows.size(), block::ImageEuler{
+                I.euler_state.as<float>(), last ? nullptr : I.w_vrows.as<float>(), d_rows.as<float>(),
+                pdd->sigma, euler->dt}, s), "Euler update");
+            if (last) {
+                euler->rows = download<float>(I.euler_state.as<float>(), euler->rows.size(), s);
+                euler->complete = true;
+            }
+        } else out = download<float>(d_rows.as<void>(), static_cast<std::size_t>(m) * nout, s);
     };
     head(SegKind::video, p.video_t_row, bank ? I.w_vbw : I.vout_w, bank ? I.w_vbb : I.vout_b, kVideoPatch, fr.video);
+    if (euler) {
+        // Preserve the host head-bank lifetime and per-step timing boundary.
+        if (!euler->complete) hip_check(hipStreamSynchronize(s), "Euler step");
+        I.euler_cursor.commit(*euler);
+        return {};
+    }
     if (g.audio_enabled) head(SegKind::audio, p.audio_t_row, bank ? I.w_abw : I.aout_w, bank ? I.w_abb : I.aout_b, kAudioDim, fr.audio);
     StreamOutputs so;
     const std::vector<float> v = unpatchify_video(fr.video.data(), L.latent_t, L.latent_h, L.latent_w);

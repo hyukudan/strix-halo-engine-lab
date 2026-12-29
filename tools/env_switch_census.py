@@ -105,8 +105,6 @@ def scan(root: Path):
     for path in source_files(root):
         rel = path.relative_to(root).as_posix()
         inspected += 1
-        if rel == HELPER_FILE:
-            continue
         text = path.read_text(encoding="utf-8", errors="ignore")
         if "STRIX_" not in text:
             continue
@@ -114,8 +112,10 @@ def scan(root: Path):
             file_raw, file_governed, file_defaults = scan_text(text)
         except ValueError as error:
             raise ValueError(f"{rel}: {error}") from error
-        for name, count in file_raw.items():
-            raw[name][rel] += count
+        # The helper owns raw access. Still inventory its governed reads and defaults.
+        if rel != HELPER_FILE:
+            for name, count in file_raw.items():
+                raw[name][rel] += count
         for name in file_governed:
             governed[name].add(rel)
         for name, default in file_defaults:

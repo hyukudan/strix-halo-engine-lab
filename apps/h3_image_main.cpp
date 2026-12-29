@@ -603,10 +603,12 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             b::TorchCpuGenerator rng(req_seed);
             const auto noise=rng.randn(std::size_t(24)*input.H*input.W);
             agree(std::array<std::uint64_t,5>{req_idx,req_seed,hash(noise),hash(text),hash(tags)},0x4AU);
-            const auto result=b::sample_image(cfg,noise,[&](const b::AvState& x,float sigma) {
-                input.video_x=narrow(x.video);
+            const bool resident=!rank && !a.dump_receipts && conditions.empty() && strix::envcfg::h3_device_euler();
+            const auto result=b::sample_image_steps(cfg,noise,input,resident,
+                [&](const b::AvState& x,float sigma,b::ImageEulerStep* euler) {
+                if(!euler) input.video_x=narrow(x.video);
                 const auto plan=b::ForwardPlan::build(L,sigma,tags,b::ImageConfig::plan_policy());
-                const b::PddContext pc{cfg.sigmas,sigma,1,1}; b::StreamOutputs out;
+                const b::PddContext pc{cfg.sigmas,sigma,1,1,euler}; b::StreamOutputs out;
                 if(rank) {
                     tables.update(g,L,plan);
                     auto f=rank->forward(L,plan,input,tables,50,run_options,dist_accel.get(),&pc);
@@ -727,11 +729,13 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             agree(std::array<std::uint64_t,2>{request,hash(noise)},0x4AU); // also wake the link before embedding/QKV
             if(a.dump_receipts) write_f32(output+".noise.f32",noise);
             int step=0;
-            const auto result=b::sample_image(cfg,noise,[&](const b::AvState& x,float sigma) {
-                const auto begin=std::chrono::steady_clock::now();input.video_x=narrow(x.video);
+            const bool resident=!rank && !a.dump_receipts && conditions.empty() && strix::envcfg::h3_device_euler();
+            const auto result=b::sample_image_steps(cfg,noise,input,resident,
+                [&](const b::AvState& x,float sigma,b::ImageEulerStep* euler) {
+                const auto begin=std::chrono::steady_clock::now();if(!euler) input.video_x=narrow(x.video);
                 if(a.dump_receipts) write_f32(output+".state"+std::to_string(step)+".f32",x.video);
                 const auto plan=b::ForwardPlan::build(L,sigma,tags,b::ImageConfig::plan_policy());
-                const b::PddContext pc{cfg.sigmas,sigma,1,1};b::StreamOutputs out;
+                const b::PddContext pc{cfg.sigmas,sigma,1,1,euler};b::StreamOutputs out;
                 if(rank) {
                     tables.update(g,L,plan);
                     auto f=rank->forward(L,plan,input,tables,50,run_options,dist_accel.get(),&pc);
@@ -750,12 +754,15 @@ int run(const Args& a,const b::ImageConfig& cfg) {
                     agree(std::array<std::uint64_t,4>{request,std::uint64_t(step),hash(x.video),hash(velocity)},0x4BU);
                     write_f32(output+".step"+std::to_string(step)+".f32",velocity);
                 }
-                std::cout<<"{\"image_step\":"<<step<<",\"request\":"<<request<<",\"rank\":"<<a.rank<<",\"sigma\":"<<sigma
-                         <<",\"state_hash\":"<<hash(x.video)<<",\"velocity_hash\":"<<hash(velocity)
-                         <<",\"seconds\":"<<std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count()<<"}\n";
+                std::cout<<"{\"image_step\":"<<step<<",\"request\":"<<request<<",\"rank\":"<<a.rank<<",\"sigma\":"<<sigma;
+                if(euler) std::cout<<",\"device_euler\":true";
+                else std::cout<<",\"state_hash\":"<<hash(x.video)<<",\"velocity_hash\":"<<hash(velocity);
+                std::cout<<",\"seconds\":"<<std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count()<<"}\n";
                 ++step;return b::AvState{velocity,{}};
             });
             agree(std::array<std::uint64_t,2>{request,hash(result.video)},0x4CU);
+            if(!rank && strix::envcfg::h3_device_euler())
+                std::cout<<"{\"device_euler\":"<<(resident?"true":"false")<<",\"latent_hash\":"<<hash(result.video)<<"}\n";
             if(a.dump_receipts) write_f32(output+".latent.f32",result.video);
             if(!a.latent_only) latents.push_back(result.video);
         }

@@ -5,6 +5,8 @@
 #include "h3_cuda_backend.hpp"
 #include "h3_cuda_common.cuh"
 #include "h3/gemm/ref.hpp"
+#include "h3/block/image_euler.hpp"
+#include "core/pointwise.hpp"
 #include "strix/env_flags.hpp"
 
 #include <chrono>
@@ -173,6 +175,8 @@ struct CudaDitEngine::Impl {
     DevBuf d_temb, d_mod_row, d_rc, d_rs;
     std::uint32_t cached_rope_s = 0;
     std::uint64_t cached_rope_hash = 0;
+    DevBuf euler_state;
+    block::ImageEulerCursor euler_cursor;
     DevBuf d_vrows, d_vdst;
     DevBuf d_fada, d_f, d_out_rows;
     // Refiner scratch
@@ -505,9 +509,22 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
     const auto t0 = std::chrono::steady_clock::now();
 
     // 1. Prepare host-side small inputs (patchify, rope table, t_emb, mod_row)
-    std::vector<float> vx_f32(in.video_x.size());
+    auto* euler = pdd ? pdd->euler : nullptr;
+    I.euler_cursor.begin(euler);
+    if (euler) {
+        euler->validate(L, in);
+        if (euler->index == 0) {
+            const auto bytes = euler->rows.size() * sizeof(float);
+            I.euler_state.alloc(bytes);
+            I.d_vrows.alloc(bytes);
+            cuda_check(cudaMemcpyAsync(I.euler_state.as<float>(), euler->rows.data(), bytes, cudaMemcpyHostToDevice, I.stream), "Euler state");
+            cuda_check(core::pointwise::elements(euler->rows.size(), block::ImageEuler{
+                I.euler_state.as<float>(), I.d_vrows.as<float>(), nullptr, 0, 0}, I.stream), "Euler input");
+        }
+    }
+    std::vector<float> vx_f32(euler ? 0 : in.video_x.size());
     for (std::size_t i = 0; i < vx_f32.size(); ++i) vx_f32[i] = gemm::bf16_to_f32(in.video_x[i]);
-    std::vector<float> vrows = patchify_video(vx_f32.data(), in.T, in.H, in.W);
+    std::vector<float> vrows = euler ? std::vector<float>{} : patchify_video(vx_f32.data(), in.T, in.H, in.W);
     std::vector<std::int32_t> vdst(mv);
     for (std::uint32_t i = 0; i < mv; ++i) vdst[i] = static_cast<std::int32_t>(vseg.start + i);
 
@@ -542,7 +559,7 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
                                    in.text.data(), static_cast<std::size_t>(mt) * kHidden * 2,
                                    cudaMemcpyHostToDevice, I.stream), "text copy");
     }
-    cuda_check(cudaMemcpyAsync(I.d_vrows.p, vrows.data(), vrows.size() * 4, cudaMemcpyHostToDevice, I.stream), "vrows");
+    if (!euler) cuda_check(cudaMemcpyAsync(I.d_vrows.p, vrows.data(), vrows.size() * 4, cudaMemcpyHostToDevice, I.stream), "vrows");
     cuda_check(cudaMemcpyAsync(I.d_vdst.p, vdst.data(), vdst.size() * 4, cudaMemcpyHostToDevice, I.stream), "vdst");
     launch_patch_proj(I.d_vrows.as<float>(), mv, kVideoPatch,
                       I.vproj_w.as<float>(), I.vproj_b.as<float>(),
@@ -740,7 +757,17 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
         cudaEventRecord(I.prof_step_end, I.stream);
     }
 
-    const auto out_rows = download_vec<float>(I.d_out_rows.p, static_cast<std::size_t>(mv) * kVideoPatch, I.stream);
+    if (euler) {
+        const bool last = euler->index == 5;
+        cuda_check(core::pointwise::elements(euler->rows.size(), block::ImageEuler{
+            I.euler_state.as<float>(), last ? nullptr : I.d_vrows.as<float>(), I.d_out_rows.as<float>(),
+            pdd->sigma, euler->dt}, I.stream), "Euler update");
+        if (last) {
+            euler->rows = download_vec<float>(I.euler_state.as<float>(), euler->rows.size(), I.stream);
+            euler->complete = true;
+        }
+    }
+    const auto out_rows = euler ? std::vector<float>{} : download_vec<float>(I.d_out_rows.p, static_cast<std::size_t>(mv) * kVideoPatch, I.stream);
     const auto fl_vec = download_vec<unsigned>(I.d_flushed.p, 1, I.stream);
 
     const double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -770,6 +797,10 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
         timings->resident_gb = static_cast<double>(I.resident + I.ada_cache_bytes) / (1024.0 * 1024.0 * 1024.0);
     }
 
+    if (euler) {
+        I.euler_cursor.commit(*euler);
+        return {};
+    }
     StreamOutputs so;
     const std::vector<float> v = unpatchify_video(out_rows.data(), L.latent_t, L.latent_h, L.latent_w);
     so.video_neg_v.resize(v.size());

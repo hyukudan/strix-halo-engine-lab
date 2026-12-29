@@ -414,13 +414,19 @@ struct TextEncoder::Impl {
                                l.codes, l.bscale, l.n, l.k, dst);
         launched("expand");
     }
-    void expand_layer(const Layer& L) const {
+    void expand_qkv(const Layer& L) const {
         expand(L.q, w_qkv.as<_Float16>());
         expand(L.k, w_qkv.as<_Float16>() + std::size_t(L.q.n) * kHidden);
         expand(L.v, w_qkv.as<_Float16>() + std::size_t(L.q.n + L.k.n) * kHidden);
-        expand(L.o, w_o.as<_Float16>());
+    }
+    void expand_gu(const Layer& L) const {
         expand(L.gate, w_gu.as<_Float16>());
         expand(L.up, w_gu.as<_Float16>() + std::size_t(kFfn) * kHidden);
+    }
+    void expand_layer(const Layer& L) const {
+        expand_qkv(L);
+        expand(L.o, w_o.as<_Float16>());
+        expand_gu(L);
         expand(L.down, w_down.as<_Float16>());
     }
     bool split = true;  // hi + lo FP16 activations (GEMM inputs, Q/K/V, P)
@@ -725,16 +731,18 @@ std::vector<float> TextEncoder::encode(const EncodeInput& in, EncodeTimings* tim
         ck(hipMemcpy(row.data(), dx.as<float>() + std::size_t(im.tap_row) * kHidden, kHidden * 4, hipMemcpyDeviceToHost), "tap");
         im.taps.insert(im.taps.end(), row.begin(), row.end());
     };
+    const bool jit = strix::envcfg::h3_te_expand_jit();
     for (const auto& L : im.layers) {
         const int lidx = int(&L - im.layers.data());
         if (lidx < im.replay_first) continue;
         const bool dbg = lidx == im.debug_layer;
-        im.expand_layer(L);
+        if (!jit) im.expand_layer(L);
         if (!(im.replay_ffn && lidx == im.replay_first)) {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rmsnorm_panels, dim3(S), dim3(256), 0, im.stream, dx.as<float>(), L.attn_norm, S, xa, plane(kHidden));
             launched("rmsnorm");
             if (sub) tap_panel(kHidden);  // attention norm output (qkv GEMM input)
             if (dbg && im.debug_stage == 1) return panels_rows(kHidden);
+            if (jit) im.expand_qkv(L);
             im.gemm<false>(im.w_qkv.as<_Float16>(), xa, S, kQkv, kHidden, L.scale_qkv, qkv.as<float>());
             if (dbg && im.debug_stage == 2) return f32_rows(qkv, std::size_t(S) * kQkv);
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qk_norm_rope, dim3(S, kHeads + 2 * kKvHeads), dim3(kHeadDim), 0, im.stream, qkv.as<float>(),
@@ -765,6 +773,7 @@ std::vector<float> TextEncoder::encode(const EncodeInput& in, EncodeTimings* tim
             launched("attention");
             if (dbg && im.debug_stage == 4) return panels_rows(kAttn);
             if (sub) tap_panel(kAttn);  // o_proj input (attention output x pre-scale)
+            if (jit) im.expand(L.o, im.w_o.as<_Float16>());
             im.gemm<true>(im.w_o.as<_Float16>(), xa, S, kHidden, kAttn, L.scale_o, dx.as<float>());
             if (sub) tap_x();  // residual after the attention block
             if (dbg && im.debug_stage == 5) return f32_rows(dx, std::size_t(S) * kHidden);
@@ -772,12 +781,14 @@ std::vector<float> TextEncoder::encode(const EncodeInput& in, EncodeTimings* tim
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rmsnorm_panels, dim3(S), dim3(256), 0, im.stream, dx.as<float>(), L.ffn_norm, S, xa, plane(kHidden));
         launched("rmsnorm");
         if (sub) tap_panel(kHidden);  // FFN norm output (gate/up GEMM input)
+        if (jit) im.expand_gu(L);
         im.gemm<false>(im.w_gu.as<_Float16>(), xa, S, 2 * kFfn, kHidden, L.scale_gu, gu.as<float>());
         const std::size_t n = std::size_t(S) * kFfn;
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, swiglu_panels, dim3(unsigned((n + 255) / 256)), dim3(256), 0, im.stream, gu.as<float>(),
                            L.down_prescale, S, xa, plane(kFfn));
         launched("swiglu");
         if (sub) tap_panel(kFfn);  // down_proj input (SwiGLU x pre-scale)
+        if (jit) im.expand(L.down, im.w_down.as<_Float16>());
         im.gemm<true>(im.w_down.as<_Float16>(), xa, S, kHidden, kFfn, L.scale_down, dx.as<float>());
         const std::size_t li = std::size_t(&L - im.layers.data());
         if (li < deep.size()) {

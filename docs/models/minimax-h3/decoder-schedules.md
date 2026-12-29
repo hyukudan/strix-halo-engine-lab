@@ -72,3 +72,17 @@ cmp host.png gpu.png
 Exercise both decoder widths and rectangular overlapping tiles. On full
 generation and edits, also compare normalized latent bytes. Qualify the FAST
 image path independently against its own rollback before any fidelity study.
+
+## Experimental image schedules
+
+Each switch defaults to 0. Set one to 1 before startup and restart with 0 to restore the incumbent.
+These are candidates for bitwise comparison. Device identity and performance remain unqualified.
+
+- `STRIX_H3_DEVICE_EULER` keeps the six-step FP32 image carry in patch order on HIP and CUDA.
+  The single-device text-to-image path reports `device_euler` instead of intermediate host hashes.
+  HIP reference images, distributed forwards and receipt dumps retain host sampling.
+  The DiT still performs its existing admission and telemetry synchronizations.
+- `STRIX_H3_V_TILE64` transposes packed HIP V in 64-row tiles instead of 128, preserving the
+  pitched output and caller-owned zero padding. This also applies to the text refiner.
+- `STRIX_H3_TE_EXPAND_JIT` expands HIP text weights on the compute stream immediately before
+  QKV, output, gate/up and down GEMMs. The expansion-only benchmark retains layer order.
