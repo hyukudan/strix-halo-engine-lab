@@ -301,6 +301,11 @@ Restart after changing either switch. Set both to `0` to disable both paths.
 retain the mask path. Default off pending device identity and timing checks.
 Set to `0` and restart to restore the incumbent.
 
+`STRIX_NANO_MOE_VAR16=1` selects experimental HIP B17 routed prefill with
+16–112 rows per tile. Up and down share sorted slots and a tile list.
+This overrides BM32 and BK64 on that path. Default off pending device
+identity and timing checks. Set to `0` and restart to restore prior selection.
+
 `STRIX_NANO_MOE_MASK6_TILE16=1` selects 16 hits per tile for both HIP Q8_1
 decode projections with six-word masks (257–384 routed slots). Four- and
 ten-word masks are unchanged. The default stays at eight hits pending
