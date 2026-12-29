@@ -33,6 +33,7 @@
 #include "strix/weight/formats/packed_four.hpp"
 #include "strix/env_flags.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include <cstddef>
 #include <cstdint>
