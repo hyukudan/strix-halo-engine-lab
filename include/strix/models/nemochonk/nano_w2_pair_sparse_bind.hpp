@@ -1,6 +1,10 @@
 #pragma once
 
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+#include <strix/cuda/core/moe_w2_pair_sparse.cuh>
+#else
 #include <strix/hip/core/moe_w2_pair_sparse.cuh>
+#endif
 
 namespace strix::nemochonk::nano_w2_pair_sparse {
 
@@ -37,6 +41,25 @@ inline constexpr auto expert_bytes = code_bytes + exponent_bytes;
     }
     return layer;
 }
+
+// GGUF down consumes H activations and emits D latent values. The resident
+// layout is [expert][D][H/32], unlike the prepacked single-expert view below.
+#if defined(__HIPCC__) || defined(__CUDACC__)
+template<class Stream, class Status>
+inline bool try_launch_routed(const std::uint8_t* weights, bool soa, unsigned experts,
+                              const unsigned* ids, unsigned slots, const float* x, float* y,
+                              Stream stream, Status& status) {
+    if (!weights || !experts || experts > E) return false;
+    const auto* scales = soa ? weights + experts * code_bytes : nullptr;
+#if defined(__HIPCC__)
+    return moe::try_launch_w2_pair_sparse<1, true>(weights, scales, x, y, H, D, 0,
+                                                   stream, status, 12, ids, slots);
+#else
+    return moe::cuda::try_launch_w2_pair_sparse<1, true>(weights, scales, x, y, H, D,
+                                                         stream, status, 12, ids, slots);
+#endif
+}
+#endif
 
 // Host or device plane bases. Expert indices are local to the packed shard.
 struct LayerView {

@@ -1,3 +1,4 @@
+#include <strix/core/moe_wave32_gemv.cuh>
 #include <strix/models/nemochonk/nano_w2_pair_sparse_bind.hpp>
 #include <bit>
 #include <random>
@@ -58,6 +59,36 @@ static void compare(nano::LayerView p, const std::uint8_t* src, unsigned dead) {
     }
 }
 
+// Exercise the GGUF down orientation, including the final block of expert 1.
+static void check_routed(const std::vector<std::uint8_t>& raw) {
+    constexpr auto blocks = nano::H / 32;
+    constexpr auto count = 2 * nano::D * blocks;
+    std::vector<std::uint8_t> soa(raw.size());
+    auto* scales = soa.data() + count * 16;
+    for (std::size_t i = 0; i < count; ++i) {
+        scales[i] = raw[i*17];
+        for (unsigned j = 0; j < 16; ++j) soa[i*16+j] = raw[i*17+1+j];
+    }
+    for (unsigned live : {0U, 1U, 12U, 13U, 16U}) {
+        float x[32] = {};
+        for (unsigned j = 0; j < live; ++j) x[j + (j%2)*16] = float(j+1);
+        const auto mask = live > 12 ? 0xffffU : moe::w2_pair_mask<1>(x, 32);
+        for (std::size_t i = count/2; i < count; ++i) {
+            const auto* src = raw.data() + i*17;
+            const auto ref = strix::core::moe_wave32::b17_dot32(src, x);
+            for (bool planar : {false, true}) {
+                std::uint8_t block[17];
+                block[0] = moe::w2_pair_detail::load_pairs(
+                    block+1, planar ? soa.data() : raw.data(), planar ? scales : nullptr, i, mask);
+                const auto got = strix::core::moe_wave32::b17_dot32(block, x);
+                check(std::bit_cast<unsigned>(got) == std::bit_cast<unsigned>(ref));
+                for (unsigned j = 0; j < 16; ++j)
+                    check(block[1+j] == ((mask & (1U << j)) ? src[1+j] : 0));
+            }
+        }
+    }
+}
+
 int main(int argc, char**) {
     if (argc > 1) {
         check(!nano::enabled());
@@ -74,6 +105,7 @@ int main(int argc, char**) {
         (void)nano::pack_layer_w2_pair_sparse(raw);
         return 1;
     } catch (const std::invalid_argument&) {}
+    check_routed(raw);
     const auto layer = nano::pack_layer_w2_pair_sparse(raw,2);
     check(layer.codes.size() == 2*nano::code_bytes);
     check(layer.exponents.size() == 2*nano::exponent_bytes);
