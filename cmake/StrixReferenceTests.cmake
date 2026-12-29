@@ -19,6 +19,7 @@ endfunction()
 
 strix_reference_test(screen_head_iu4_tests)
 strix_reference_test(screen_head_iu4_bind_tests)
+strix_reference_test(nano_screen_head_bind_tests)
 add_executable(screen_head_iu4_recall_check tools/screen_head_iu4_recall_check.cpp)
 target_compile_features(screen_head_iu4_recall_check PRIVATE cxx_std_20)
 target_include_directories(screen_head_iu4_recall_check PRIVATE include)
