@@ -255,7 +255,7 @@ private:
         };
         upload(r.d_token_id.p, token);
         upload(r.d_pos.p, prev);
-        if (!history || !r.try_history_copy(*history, token, false)) {
+        if (!history || !r.try_history_copy(*history, token, 1U, false)) {
             auto round = [&]() { r.mtp_round_body(1U, false); };
             if (r.use_graph) r.mtp_graphs[1].launch(r.stream, round);
             else round();

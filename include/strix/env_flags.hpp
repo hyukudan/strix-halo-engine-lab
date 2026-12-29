@@ -248,8 +248,8 @@ inline bool nano_http_k1() {
     return flag("STRIX_NANO_HTTP_K1", false, EnvFlagMatch::exact);
 }
 
-inline bool nano_copy_ngram() {
-    return flag("STRIX_NANO_COPY_NGRAM", true);
+inline bool nano_copy_ngram(unsigned depth = 1U) {
+    return flag("STRIX_NANO_COPY_NGRAM", depth == 1U);
 }
 
 inline bool nano_gdp_fuse_verify() {

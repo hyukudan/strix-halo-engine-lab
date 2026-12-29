@@ -326,9 +326,11 @@ one row per lane. `/status` reports `multislot_k1_supported=false`.
 `STRIX_NANO_HTTP_K1=1` enables multislot sidecar discovery only. Selecting a
 sidecar explicitly or through discovery fails before model loading on that route.
 
-Single-device K=1 requests try an eight-token history match before the learned
-predictor. Both routes run target verification. Set `STRIX_NANO_COPY_NGRAM=0`
-to skip lookup. CLI decode profiling and speculative timing use the learned predictor.
+Single-device, single-request MTP tries an eight-token history match by default
+at K=1. Set `STRIX_NANO_COPY_NGRAM=1` to opt in at K=2–5 or `0` to skip lookup.
+The learned predictor fills any remaining positions after the agreed history
+prefix. The target verifies the entire window. CLI decode profiling and
+speculative timing use the learned predictor.
 Decode graphs default on (`--no-graph`), including eligible EP2 batches through
 eight rows (`STRIX_NANO_EP2_GRAPH_T8=0` restores the four-row limit).
 Split KV defaults on in fast and turbo (`STRIX_NANO_SPLIT_KV=0`). Exact mode
