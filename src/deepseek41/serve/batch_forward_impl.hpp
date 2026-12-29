@@ -199,6 +199,7 @@ struct PassKey {
     unsigned rows, slot, grid;
     std::uint64_t pool_begin;
     PassState entry;
+    bool dual_half_sum;
     bool operator==(const PassKey&) const = default;
 };
 #endif
@@ -278,6 +279,7 @@ struct BatchForward::Impl {
     struct SegmentBinding {
         unsigned rows;
         bool input_ready;
+        bool dual_half_sum;
         bool operator==(const SegmentBinding&) const = default;
     };
     // The host bookkeeping of the step loop that a captured span reads and changes (run_step's enqueue_op). A replay
@@ -311,7 +313,7 @@ struct BatchForward::Impl {
     struct SpanRecords {
         std::vector<SpanRecord> spans;
     };
-    // Two input states per cohort width. After a cache worth of recaptures, stay eager.
+    // Two input states per cohort width and half-sum policy. After a cache worth of recaptures, stay eager.
     static constexpr std::size_t graph_capacity = 64U;
     using SegmentGraphs = ::strix::serve::ForwardGraphs<SegmentBinding, graph_capacity, SpanRecords>;
     std::unique_ptr<SegmentGraphs> segment_graphs;
