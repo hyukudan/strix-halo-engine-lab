@@ -214,6 +214,17 @@ STRIX_ROT_HD inline float pick_step(float amax, const float* err, WeightRule rul
     }
     return step;
 }
+STRIX_ROT_HD inline float scaled_candidate(float amax, unsigned c, WeightRule rule, int exponent) {
+    float s = weight_candidate(amax, c, rule);
+    // Score the step that can actually be stored, in the scaled block's units.
+    if (exponent < 0) {
+        s = ::scalbnf(::scalbnf(s, exponent), -exponent);
+    } else if (exponent > 0) {
+        const float limit = ::scalbnf(0x1.fffffep127f, -exponent);
+        if (a4_tiles::fabs_(s) > limit) s = ::copysignf(limit, s);
+    }
+    return s;
+}
 // The step of one rotated block under `rule` (contract above): amax / 7, or the least-error clip candidate.
 STRIX_ROT_HD inline float weight_step_scaled(const float (&v)[kBlock], WeightRule rule, int exponent) {
 #if defined(__clang__)
@@ -225,14 +236,7 @@ STRIX_ROT_HD inline float weight_step_scaled(const float (&v)[kBlock], WeightRul
     if (rule == WeightRule::amax) return step;
     float best = 0.0f;
     for (unsigned c = 0; c < weight_candidates(rule); ++c) {
-        float s = weight_candidate(amax, c, rule);
-        // Score the step that can actually be stored, in the scaled block's units.
-        if (exponent < 0) {
-            s = ::scalbnf(::scalbnf(s, exponent), -exponent);
-        } else if (exponent > 0) {
-            const float limit = ::scalbnf(0x1.fffffep127f, -exponent);
-            if (a4_tiles::fabs_(s) > limit) s = ::copysignf(limit, s);
-        }
+        const float s = scaled_candidate(amax, c, rule, exponent);
         float err = 0.0f;
         for (unsigned i = 0; i < kBlock; ++i) {
             const float d = v[i] - s * static_cast<float>(weight_code(v[i], s, rule));
@@ -261,11 +265,78 @@ STRIX_ROT_HD inline float requantise_values(const Value& value, unsigned b, unsi
     for (unsigned i = 0; i < kBlock; ++i) put_code(dst, b * kBlock + i, n, outputs, weight_code(v[i], step, rule));
     return exponent == 0 ? step : ::scalbnf(step, exponent);
 }
+#if defined(__HIPCC__)
+// Explicit destination for a complete 16-lane group. Pointer destinations retain
+// the scalar contract, including callers outside the dense launch.
+struct WavePack {
+    std::uint8_t* codes;
+    static constexpr unsigned lanes = 16;
+};
+
+template <class Value>
+__device__ inline float requantise_values(const Value& value, unsigned b, unsigned n, unsigned outputs, WavePack dst,
+                                          WeightRule rule = WeightRule::amax, int exponent = 0) {
+#pragma clang fp contract(off)
+    constexpr unsigned lanes = WavePack::lanes;
+    const unsigned lane = threadIdx.x % lanes;
+    float v[8];
+#pragma unroll
+    for (unsigned j = 0; j < 8; ++j) v[j] = value(lane * 8 + j);
+    a4_tiles::Emu<32U, true>::fwht(v);
+    float peak = 0.0f;
+#pragma unroll
+    for (float x : v) {
+        const float mag = a4_tiles::fabs_(x);
+        if (mag > peak) peak = mag;
+    }
+#pragma unroll
+    for (int d = 1; d < 16; d *= 2) {
+        const float other = __shfl_xor(peak, d, 16);
+        if (other > peak) peak = other;
+    }
+    float step = integer_math::a4_step_f(peak);
+    if (rule != WeightRule::amax) {
+        // Parallelise candidates, never the ordered FP32 error sum. All lanes
+        // participate in broadcasts even in the final partial candidate batch.
+        const unsigned count = weight_candidates(rule);
+        float best = 0.0f;
+        for (unsigned base = 0; base < count; base += lanes) {
+            const unsigned c = base + lane;
+            const float s = scaled_candidate(peak, c < count ? c : 0U, rule, exponent);
+            float err = 0.0f;
+            for (int owner = 0; owner < 16; ++owner) {
+#pragma unroll
+                for (float x : v) {
+                    const float y = __shfl(x, owner, 16);
+                    const float delta = y - s * static_cast<float>(weight_code(y, s, rule));
+                    err += delta * delta;
+                }
+            }
+            for (unsigned j = 0; j < lanes && base + j < count; ++j) {
+                const float score = __shfl(err, static_cast<int>(j), 16);
+                const float candidate = __shfl(s, static_cast<int>(j), 16);
+                if (base + j == 0 || score < best) {
+                    best = score;
+                    step = candidate;
+                }
+            }
+        }
+    }
+    auto* out = dst.codes + pack_byte(b * kBlock + lane * 8, n, outputs);
+#pragma unroll
+    for (unsigned j = 0; j < 8; j += 2) {
+        const unsigned lo = static_cast<unsigned>(weight_code(v[j], step, rule)) & 15U;
+        const unsigned hi = static_cast<unsigned>(weight_code(v[j + 1], step, rule)) & 15U;
+        out[j / 2] = static_cast<std::uint8_t>(lo | (hi << 4));
+    }
+    return exponent == 0 ? step : ::scalbnf(step, exponent);
+}
+#endif
 // src points at one BF16 block, b and n address its destination. Bypass the lossy g64 image.
 // For v3 only, move extreme blocks by an exact power of two before the butterfly and error
 // sum. Restore the exponent on the winning step, saturating if even the step exceeds FP32.
 STRIX_ROT_HD inline float requantise_bf16(const std::uint16_t* src, unsigned b, unsigned n, unsigned outputs,
-                                         std::uint8_t* dst, WeightRule rule = WeightRule::amax) {
+                                         auto dst, WeightRule rule = WeightRule::amax) {
     const auto value = [src](unsigned i) { return onfly::bf16_bits_to_f32(src[i]); };
     if (rule != WeightRule::mse_s16) return requantise_values(value, b, n, outputs, dst, rule);
 
@@ -289,14 +360,14 @@ STRIX_ROT_HD inline float row_major_g64_value(const std::uint8_t* codes, const s
     return static_cast<float>(q) * onfly::f16_bits_to_f32(scales[k / 64U]);
 }
 STRIX_ROT_HD inline float requantise_row_major_g64(const std::uint8_t* codes, const std::uint16_t* scales, unsigned in,
-                                                  unsigned outputs, unsigned col, unsigned b, std::uint8_t* dst) {
+                                                  unsigned outputs, unsigned col, unsigned b, auto dst) {
     const auto value = [&](unsigned i) {
         return row_major_g64_value(codes, scales, std::size_t(col) * in + b * kBlock + i);
     };
     return requantise_values(value, b, col, outputs, dst);
 }
 STRIX_ROT_HD inline float requantise_codes(const std::uint8_t* src, const std::uint16_t* src_scales, unsigned in, unsigned outputs,
-                                          unsigned n, unsigned b, std::uint8_t* dst, WeightRule rule = WeightRule::amax) {
+                                          unsigned n, unsigned b, auto dst, WeightRule rule = WeightRule::amax) {
     const auto value = [&](unsigned i) {
         const unsigned k = b * kBlock + i;
         const float s = onfly::f16_bits_to_f32(src_scales[std::size_t(n) * (in / 64U) + k / 64U]);

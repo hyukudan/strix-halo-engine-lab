@@ -873,7 +873,7 @@ struct PlanarMxfp4RotSource {
     const std::uint8_t *weight; // [n][in/2] MXFP4 nibbles (lo = even k, hi = odd k)
     const std::uint8_t *scale;  // [n][in/32] E8M0 bytes
     unsigned in;
-    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t *dst) const {
+    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, auto dst) const {
         const unsigned k0 = b * iu4r::kBlock;
         const std::uint8_t *w_row = weight + std::size_t(col) * (in >> 1) + (k0 >> 1);
         const std::uint8_t *s_row = scale + std::size_t(col) * (in >> 5) + (k0 >> 5);

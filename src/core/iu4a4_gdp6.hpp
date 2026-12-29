@@ -75,7 +75,7 @@ struct Layout {
         Value value;
         iu4a4_rot::WeightRule rule = iu4a4_rot::WeightRule::amax;
 
-        STRIX_GDP6_A4_HD float requantise(unsigned row, unsigned block, unsigned n, std::uint8_t* dst) const {
+        STRIX_GDP6_A4_HD float requantise(unsigned row, unsigned block, unsigned n, auto dst) const {
             const unsigned p = projection(row);
             const unsigned local = row - slice(p).first;
             const auto read = [&](unsigned i) { return value(p, local, block * iu4a4_rot::kBlock + i); };
