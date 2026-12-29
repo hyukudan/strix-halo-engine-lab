@@ -3,6 +3,7 @@
 #include <strix/weight/formats/ieee_half.hpp>
 #include <bit>
 #include <random>
+#include <map>
 
 namespace nano = strix::nemochonk::nano_w2_pair_sparse;
 namespace moe = strix::moe;
@@ -28,6 +29,118 @@ static_assert(!Route{1, 1, true, false, false, false, true}.eligible());
 static void check(bool ok) {
     if (!ok) throw std::runtime_error("Nano W2 binding mismatch");
 }
+
+namespace fixture {
+struct Buffer { std::size_t n; };
+struct Info { std::vector<unsigned> dims; };
+struct Tensor { Info* info; unsigned dtype; Buffer* dev; bool pair_planes; };
+bool pair_down_shape(const Tensor& w, unsigned experts) {
+    return w.dtype == 1 && w.info->dims == std::vector<unsigned>{4096, 768, experts};
+}
+struct Store { std::map<std::string, Tensor> map; };
+struct Draft {
+    bool loaded = true;
+    unsigned layer_idx = 40;
+    struct { unsigned top_k = 10, experts = 512, latent = 768; } cfg;
+    Store store;
+};
+struct Graph { bool captured = false; };
+struct Runner {
+    Draft* mtp_drafter;
+    Store store;
+    bool q8_fast_capable = true;
+    Graph mtp_ar_graph, mtp_graphs[6], mtp_copy_graphs[6][6];
+    struct {
+        unsigned cap = 6;
+        Buffer *moe_ids, *d_uniq_eid, *d_uniq_mask, *moe_act, *moe_slots, *hip_x16_tmp;
+    } pf;
+};
+
+void test_mtp(bool requested) {
+    using Mtp = nano::MtpReplacementRoute;
+    constexpr Route base{1, 1, true, false, false, true, false};
+    Mtp route{base, 5, 40, true, true, false, false, true, true};
+    for (unsigned k = 0; k <= 6; ++k) {
+        route.depth = k;
+        const bool valid = k >= 1 && k <= 5;
+        check(route.eligible() == valid);
+        const unsigned n = (k + 1) * 10, masks = k >= 4 ? 2 * n : n;
+        check(Mtp::capacity(k, k + 1, n, n, masks) == valid);
+        check(!Mtp::capacity(k, k, n, n, masks));
+        check(!Mtp::capacity(k, k + 1, n - 1, n, masks));
+        check(!Mtp::capacity(k, k + 1, n, n - 1, masks));
+        check(!Mtp::capacity(k, k + 1, n, n, masks - 1));
+        check(nano::verify_shape(k + 1, 10, 512, 768, true) == (k <= 5));
+        check(nano::verify_shape(k + 1, 10, 512, 768, false) == (k == 0));
+        check(nano::routed_slots(k + 1, n, true) == (k <= 5));
+        check(!nano::routed_slots(k + 1, n - 1, true));
+        check(nano::routed_slots(k + 1, n, false) == (k == 0));
+    }
+    route.depth = 5;
+    for (bool* field : {&route.opt_in, &route.internal, &route.external, &route.copy15,
+                        &route.wave32, &route.draft_ready, &route.route.soa, &route.route.serving}) {
+        *field = !*field;
+        check(!route.eligible());
+        *field = !*field;
+    }
+    route.route.concurrency = 2;
+    check(!route.eligible());
+
+    struct Source {
+        const std::uint8_t* dev;
+        struct Plane { const std::uint8_t* p; } *pair_planes;
+        const std::uint8_t* original_down() const {
+            if (!dev) throw std::logic_error("B17 unavailable");
+            return dev;
+        }
+    };
+    const std::uint8_t original = 0, packed = 1;
+    Source::Plane plane{&packed};
+    Source source{&original, &plane};
+    check(nano::down_source(source, true) == &original);
+    source.dev = nullptr;
+    check(nano::down_source(source, true) == &packed);
+    try {
+        (void)nano::down_source(source, false);
+        check(false);
+    } catch (const std::logic_error&) {}
+
+    Buffer layer{nano::memory_budget_bytes(1)}, ids{60}, masks{120}, act{60*4096},
+           slots{60*768}, tmp{60*4096*17/32};
+    Info up{{768,4096,512}}, down{{4096,768,512}};
+    Draft d;
+    Runner r{};
+    r.mtp_drafter = &d;
+    r.pf = {6, &ids, &ids, &masks, &act, &slots, &tmp};
+    d.store.map["blk.40.ffn_up_exps.weight"] = {&up, 1, &layer, false};
+    check(!nano::draft_ready(d));
+    auto& w = d.store.map["blk.40.ffn_down_exps.weight"];
+    w = {&down, 1, &layer, false};
+    check(nano::draft_ready(d));
+    check(nano::admit_mtp(r, base, 5, false, false) == requested);
+    check(!nano::admit_mtp(r, base, 5, false, true));
+    check(nano::draft_for_rotation(r, 5, false, true) == &d.store);
+    auto refused = [&] {
+        try { (void)nano::draft_for_rotation(r, 5, false, true); }
+        catch (const std::logic_error&) { return true; }
+        return false;
+    };
+    for (bool* flag : {&r.mtp_ar_graph.captured, &r.mtp_graphs[5].captured,
+                       &r.mtp_copy_graphs[4][3].captured, &w.pair_planes}) {
+        *flag = true;
+        check(refused());
+        *flag = false;
+    }
+    --tmp.n;
+    check(refused());
+    check(nano::draft_for_rotation(r, 5, false, false) == &d.store);
+    d.layer_idx = 0;
+    check(!nano::draft_ready(d));
+    d.layer_idx = 40;
+    --layer.n;
+    check(!nano::draft_ready(d));
+}
+} // namespace fixture
 
 template<unsigned M>
 static void compare(nano::LayerView p, const std::uint8_t* src, unsigned dead) {
@@ -116,7 +229,7 @@ struct FourRows {
         const auto& a = sums[i];
         if constexpr (Half)
             return rounded_half(a[0][0]+a[1][0]) + rounded_half(a[0][1]+a[1][1]);
-        return a[0][0];
+        else return a[0][0];
     }
 };
 
@@ -190,8 +303,10 @@ static void check_routed(const std::vector<std::uint8_t>& raw) {
     }
 }
 
-int main(int argc, char**) {
-    if (argc > 1) {
+int main(int argc, char** argv) {
+    const bool mtp = argc > 1 && std::string_view(argv[1]) == "mtp";
+    fixture::test_mtp(mtp);
+    if (argc > 1 && !mtp) {
         check(!nano::enabled());
         const auto empty = nano::pack_layer_w2_pair_sparse({});
         check(empty.codes.empty() && empty.exponents.empty());
