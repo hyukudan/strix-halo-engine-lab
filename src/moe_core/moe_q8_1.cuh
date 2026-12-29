@@ -1,6 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#if defined(STRIX_MOE_HIT_BUCKETS) && STRIX_MOE_HIT_BUCKETS
+#include "strix/core/moe_hit_tiles.hpp"
+#endif
 #include "../core/act_q8_1.cuh"
 
 namespace strix::moe_core::q8_1 {
@@ -776,6 +779,42 @@ __device__ __forceinline__ int extract_dedup256_chunk(
     return ns;
 }
 
+// Non-LDS decode only. Keep one ascending cursor per expert across all
+// full tiles and the final bucket. The callback owns width-sized accumulators.
+template <int TILE_T, bool WITH_TOKS, int MASK_WORDS, class Visit>
+__device__ __forceinline__ void visit_decode_hits(
+    const std::uint64_t *mask_u, unsigned top_k, Visit visit) {
+    int word = 0;
+    std::uint64_t cur_mask = mask_u[0];
+#if defined(STRIX_MOE_HIT_BUCKETS) && STRIX_MOE_HIT_BUCKETS
+    if constexpr (TILE_T == 16) {
+        unsigned hits = 0;
+#pragma unroll
+        for (int w = 0; w < MASK_WORDS; ++w) {
+            hits += static_cast<unsigned>(__popcll(mask_u[w]));
+        }
+        strix::core::dispatch_moe_hit_tiles(hits, [&]<int Width>(unsigned, unsigned live) {
+            unsigned slots[Width];
+            unsigned toks[Width];
+            extract_dedup256_chunk<Width, WITH_TOKS, MASK_WORDS>(
+                mask_u, word, cur_mask, top_k, slots, toks);
+            visit(slots, toks, static_cast<int>(live));
+        });
+    } else
+#endif
+    {
+        while (true) {
+            unsigned slots[TILE_T];
+            unsigned toks[TILE_T];
+            const int ns = extract_dedup256_chunk<TILE_T, WITH_TOKS, MASK_WORDS>(
+                mask_u, word, cur_mask, top_k, slots, toks);
+            if (ns == 0) break;
+            visit(slots, toks, ns);
+            if (word >= MASK_WORDS || (word == MASK_WORDS - 1 && cur_mask == 0ULL)) break;
+        }
+    }
+}
+
 template <int RPB, int TILE_T>
 __device__ __forceinline__ void stage_q8_1_ktile_lds(
     const std::int8_t *__restrict__ qx_base,
@@ -924,16 +963,9 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
             const uint4 *codes = reinterpret_cast<const uint4 *>(up_exps) + row_blk;
             const std::uint8_t *scales = scales_base + row_blk;
 
-            int word = 0;
-            std::uint64_t cur_mask = mask_u[0];
-            while (true) {
-                unsigned slots[TILE_T];
-                unsigned toks[TILE_T];
-                const int ns = extract_dedup256_chunk<TILE_T, true, MASK_WORDS>(
-                    mask_u, word, cur_mask, top_k, slots, toks);
-                if (ns == 0) break;
-
-                float sums[TILE_T]{};
+            visit_decode_hits<TILE_T, true, MASK_WORDS>(mask_u, top_k,
+                [&]<int Width>(const unsigned (&slots)[Width], const unsigned (&toks)[Width], int ns) {
+                float sums[Width]{};
                 for (unsigned b = lane; b < nblocks; b += 32U) {
                     const uint4 wv = load_nt_u4(codes + b);
                     const float d_w = e8m0_to_f32(__ldg(scales + b)) * 0.5f;
@@ -942,21 +974,20 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
                     unpack_e2m1x8_to_i8x4_pair(wv.y, wl1, wh1);
                     unpack_e2m1x8_to_i8x4_pair(wv.z, wl2, wh2);
                     unpack_e2m1x8_to_i8x4_pair(wv.w, wl3, wh3);
-                    accum_q8_1_e2m1_block_ldg<TILE_T>(
+                    accum_q8_1_e2m1_block_ldg<Width>(
                         qz_b, sz_b, toks, latent, n_groups_64, b, ns, d_w,
                         wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3, sums);
                 }
 
 #pragma unroll
-                for (int t = 0; t < TILE_T; ++t) {
+                for (int t = 0; t < Width; ++t) {
                     if (t >= ns) break;
                     const float v = warp_sum32(sums[t]);
                     if (lane == 0U) {
                         d_act_orig[size_t(slots[t]) * inter + r] = apply_sq_clamp_q8_1(v, clamp);
                     }
                 }
-                if (word >= MASK_WORDS || (word == MASK_WORDS - 1 && cur_mask == 0ULL)) break;
-            }
+            });
         }
     } else {
         __shared__ uint4 s_qx[TILE_T * 64 + 4];
@@ -1056,16 +1087,9 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
             const uint4 *codes = reinterpret_cast<const uint4 *>(dn_exps) + row_blk;
             const std::uint8_t *scales = scales_base + row_blk;
 
-            int word = 0;
-            std::uint64_t cur_mask = mask_u[0];
-            while (true) {
-                unsigned slots[TILE_T];
-                unsigned unused_toks[TILE_T];
-                const int ns = extract_dedup256_chunk<TILE_T, false, MASK_WORDS>(
-                    mask_u, word, cur_mask, 1U, slots, unused_toks);
-                if (ns == 0) break;
-
-                float sums[TILE_T]{};
+            visit_decode_hits<TILE_T, false, MASK_WORDS>(mask_u, 1U,
+                [&]<int Width>(const unsigned (&slots)[Width], const unsigned (&)[Width], int ns) {
+                float sums[Width]{};
                 for (unsigned b = lane; b < nblocks; b += 32U) {
                     const uint4 wv = load_nt_u4(codes + b);
                     const float d_w = e8m0_to_f32(__ldg(scales + b)) * 0.5f;
@@ -1074,21 +1098,20 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
                     unpack_e2m1x8_to_i8x4_pair(wv.y, wl1, wh1);
                     unpack_e2m1x8_to_i8x4_pair(wv.z, wl2, wh2);
                     unpack_e2m1x8_to_i8x4_pair(wv.w, wl3, wh3);
-                    accum_q8_1_e2m1_block_ldg<TILE_T>(
+                    accum_q8_1_e2m1_block_ldg<Width>(
                         qact_orig, sact_orig, slots, inter, n_groups_64, b, ns, d_w,
                         wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3, sums);
                 }
 
 #pragma unroll
-                for (int t = 0; t < TILE_T; ++t) {
+                for (int t = 0; t < Width; ++t) {
                     if (t >= ns) break;
                     const float v = warp_sum32(sums[t]);
                     if (lane == 0U) {
                         d_slots_orig[size_t(slots[t]) * latent + r] = v;
                     }
                 }
-                if (word >= MASK_WORDS || (word == MASK_WORDS - 1 && cur_mask == 0ULL)) break;
-            }
+            });
         }
     } else {
         __shared__ uint4 s_qx[TILE_T * 64 + 4];
@@ -1190,16 +1213,9 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
                 : ((r + 1U) < inter);
             const std::uint8_t *wrow = up_exps + row_idx * nblocks * 17U;
 
-            int word = 0;
-            std::uint64_t cur_mask = mask_u[0];
-            while (true) {
-                unsigned slots[TILE_T];
-                unsigned toks[TILE_T];
-                const int ns = extract_dedup256_chunk<TILE_T, true, MASK_WORDS>(
-                    mask_u, word, cur_mask, top_k, slots, toks);
-                if (ns == 0) break;
-
-                float sums[TILE_T]{};
+            visit_decode_hits<TILE_T, true, MASK_WORDS>(mask_u, top_k,
+                [&]<int Width>(const unsigned (&slots)[Width], const unsigned (&toks)[Width], int ns) {
+                float sums[Width]{};
                 for (unsigned b = lane; b < nblocks; b += 32U) {
                     const std::uint8_t *blk = wrow + b * 17U;
                     std::uint8_t e8m0;
@@ -1211,21 +1227,20 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
                     unpack_e2m1x8_to_i8x4_pair(w1, wl1, wh1);
                     unpack_e2m1x8_to_i8x4_pair(w2, wl2, wh2);
                     unpack_e2m1x8_to_i8x4_pair(w3, wl3, wh3);
-                    accum_q8_1_e2m1_block_ldg<TILE_T>(
+                    accum_q8_1_e2m1_block_ldg<Width>(
                         qz_b, sz_b, toks, latent, n_groups_64, b, ns, d_w,
                         wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3, sums);
                 }
 
 #pragma unroll
-                for (int t = 0; t < TILE_T; ++t) {
+                for (int t = 0; t < Width; ++t) {
                     if (t >= ns) break;
                     const float v = warp_sum32(sums[t]);
                     if (lane == 0U) {
                         d_act_orig[size_t(slots[t]) * inter + r] = apply_sq_clamp_q8_1(v, clamp);
                     }
                 }
-                if (word >= MASK_WORDS || (word == MASK_WORDS - 1 && cur_mask == 0ULL)) break;
-            }
+            });
         }
     } else {
         __shared__ uint4 s_qx[TILE_T * 64 + 4];
@@ -1330,16 +1345,9 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
                 : ((r + 1U) < latent);
             const std::uint8_t *wrow = dn_exps + row_idx * nblocks * 17U;
 
-            int word = 0;
-            std::uint64_t cur_mask = mask_u[0];
-            while (true) {
-                unsigned slots[TILE_T];
-                unsigned unused_toks[TILE_T];
-                const int ns = extract_dedup256_chunk<TILE_T, false, MASK_WORDS>(
-                    mask_u, word, cur_mask, 1U, slots, unused_toks);
-                if (ns == 0) break;
-
-                float sums[TILE_T]{};
+            visit_decode_hits<TILE_T, false, MASK_WORDS>(mask_u, 1U,
+                [&]<int Width>(const unsigned (&slots)[Width], const unsigned (&)[Width], int ns) {
+                float sums[Width]{};
                 for (unsigned b = lane; b < nblocks; b += 32U) {
                     const std::uint8_t *blk = wrow + b * 17U;
                     std::uint8_t e8m0;
@@ -1351,21 +1359,20 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
                     unpack_e2m1x8_to_i8x4_pair(w1, wl1, wh1);
                     unpack_e2m1x8_to_i8x4_pair(w2, wl2, wh2);
                     unpack_e2m1x8_to_i8x4_pair(w3, wl3, wh3);
-                    accum_q8_1_e2m1_block_ldg<TILE_T>(
+                    accum_q8_1_e2m1_block_ldg<Width>(
                         qact_orig, sact_orig, slots, inter, n_groups_64, b, ns, d_w,
                         wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3, sums);
                 }
 
 #pragma unroll
-                for (int t = 0; t < TILE_T; ++t) {
+                for (int t = 0; t < Width; ++t) {
                     if (t >= ns) break;
                     const float v = warp_sum32(sums[t]);
                     if (lane == 0U) {
                         d_slots_orig[size_t(slots[t]) * latent + r] = v;
                     }
                 }
-                if (word >= MASK_WORDS || (word == MASK_WORDS - 1 && cur_mask == 0ULL)) break;
-            }
+            });
         }
     } else {
         __shared__ uint4 s_qx[TILE_T * 64 + 4];
