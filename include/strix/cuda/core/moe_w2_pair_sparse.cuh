@@ -30,7 +30,7 @@ STRIX_PAIR_INLINE unsigned pair_mask(unsigned votes, unsigned cutoff = 12) {
 #undef STRIX_PAIR_INLINE
 
 #if defined(__CUDACC__)
-// One expert, packed with pack_w2_pairs. Each warp owns 32 adjacent outputs.
+// Non-routed only. One expert, packed with pack_w2_pairs. Each warp owns 32 adjacent outputs.
 // Even tail lanes must participate in every ballot. No dynamic shared memory.
 template<unsigned M, bool Routed = false>
 __global__ void w2_pair_sparse_kernel(const std::uint8_t* codes, const std::uint8_t* exps,
@@ -69,11 +69,12 @@ inline bool try_launch_w2_pair_sparse(const std::uint8_t* codes, const std::uint
                                       const float* x, float* y, unsigned mid, unsigned width,
                                       cudaStream_t stream, cudaError_t& status, unsigned cutoff = 12,
                                       const unsigned* ids = nullptr, unsigned slots = 1) {
-    constexpr unsigned threads = Routed ? 32 * 16 : 128;
+    constexpr unsigned threads = Routed ? 32 * w2_pair_detail::waves : 128;
     if (!use_w2_pair_sparse() || !codes || !exps || !x || !y || !mid || mid % 32U ||
         !width || cutoff > 16) return false;
-    if (Routed && (M != 1 || !ids || mid > 4096 || width % 32 || !slots || slots > 65535)) return false;
-    constexpr unsigned rows = Routed ? 32 : threads;
+    if (Routed && (M != 1 || !ids || mid > 4096 ||
+                   !w2_pair_detail::aligned_tile(codes, exps, width) || !slots || slots > 65535)) return false;
+    constexpr unsigned rows = Routed ? w2_pair_detail::tile_rows : threads;
     const unsigned tiles = 1U + (width - 1U) / rows;
     w2_pair_sparse_kernel<M, Routed><<<dim3(tiles, Routed ? slots : 1), threads, 0, stream>>>(codes, exps, x, y, mid, width, cutoff, ids);
     status = cudaGetLastError();

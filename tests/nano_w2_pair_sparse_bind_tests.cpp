@@ -60,7 +60,7 @@ static void compare(nano::LayerView p, const std::uint8_t* src, unsigned dead) {
     }
 }
 
-// Host model of the two interleaved half2 accumulators in pair_dot_ih2.
+// Host model of the two interleaved half2 accumulators in the dense CUDA reference.
 static float rounded_half(float v) {
     std::uint16_t h{};
     check(strix::weight::ieee_half::encode_finite(v, h));
@@ -79,6 +79,33 @@ static float dot_ih2(const std::uint8_t* src, const float* x) {
            moe::e8m0_to_fp32(src[0]);
 }
 
+// Emulate the two device broadcasts and arithmetic policies on the same
+// four-row load and scalar visitation path used by the routed kernels.
+template<bool Half>
+struct FourRows {
+    const float* x;
+    float sums[4][2][2]{};
+    unsigned visited{};
+
+    void add(unsigned t, unsigned codes) {
+        check(x[t] != 0.f && !(visited & (1U << t)));
+        visited |= 1U << t;
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto code = std::uint8_t((codes >> (8*i)) & 15U);
+            auto& v = sums[i][Half ? t%2 : 0][Half ? t/16 : 0];
+            v = std::fma(moe::e2m1_nibble_to_fp32(code), x[t], v);
+            if constexpr (Half) v = rounded_half(v);
+        }
+    }
+
+    float result(unsigned i) const {
+        const auto& a = sums[i];
+        if constexpr (Half)
+            return rounded_half(a[0][0]+a[1][0]) + rounded_half(a[0][1]+a[1][1]);
+        return a[0][0];
+    }
+};
+
 // Exercise the GGUF down orientation, including the final block of expert 1.
 static void check_routed(const std::vector<std::uint8_t>& raw) {
     constexpr auto blocks = nano::H / 32;
@@ -89,42 +116,57 @@ static void check_routed(const std::vector<std::uint8_t>& raw) {
     for (unsigned i = 0; i < count; ++i)
         moe::w2_pair_detail::pack_block(raw.data(), planes.data(), count, blocks, nano::D, i);
 
+    namespace detail = moe::w2_pair_detail;
+    check(detail::aligned_tile(planes.data(), planes.data()+count*16, nano::D));
+    check(!detail::aligned_tile(planes.data()+1, planes.data(), nano::D));
+    check(!detail::aligned_tile(planes.data(), planes.data()+1, nano::D));
+    check(!detail::aligned_tile(planes.data(), planes.data(), 96));
+    static_assert(nano::D / detail::tile_rows * nano::top_k * detail::waves == 960);
+
     // Five vectors give exactly 10,240 pairs, including an integral 70% dead.
     for (unsigned dead : {0U, 25U, 50U, 70U, 100U}) {
         for (unsigned sample = 0; sample < 5; ++sample) {
             float x[nano::H]{};
-            unsigned masks[blocks]{};
+            unsigned votes[blocks]{};
             for (unsigned b = 0; b < blocks; ++b) {
                 for (unsigned j = 0; j < 16; ++j) {
                     const unsigned k = (sample * blocks + b) * 16 + j;
-                    if ((k * 37) % 20 < dead / 5) continue;
+                    if ((k * 37) % 20 < dead / 5) {
+                        x[b*32+j] = -0.f;
+                        continue;
+                    }
                     if (k % 3 != 1) x[b*32+j] = float(k+1)/113.f;
                     if (k % 3 != 0) x[b*32+j+16] = -float(k+1)/997.f;
                 }
-                masks[b] = moe::w2_pair_mask<1>(x + b*32, nano::H);
+                for (unsigned t = 0; t < 32; ++t)
+                    if (x[b*32+t] != 0.f) votes[b] |= 1U << t;
             }
             const auto compare_rows = [&]<unsigned lanes>(auto dot) {
-                for (unsigned r = 0; r < nano::D; ++r) {
-                    float ref[lanes]{}, got[lanes]{};
+                for (unsigned r = 0; r < nano::D; r += 4) {
+                    float ref[4][lanes]{}, got[4][lanes]{};
                     for (unsigned b = 0; b < blocks; ++b) {
                         const auto* src = raw.data() + ((nano::D+r)*blocks+b)*17;
-                        ref[b%lanes] += dot(src, x+b*32);
-                        if (!masks[b]) continue;
+                        for (unsigned i = 0; i < 4; ++i)
+                            ref[i][b%lanes] += dot(src+i*blocks*17, x+b*32);
+                        if (!votes[b]) continue;
                         const auto idx = (blocks+b)*nano::D+r;
-                        std::uint8_t block[17];
-                        block[0] = planes[count*16+idx];
+                        const auto scales = detail::load_four(planes.data()+count*16+idx);
                         const auto* row = planes.data() + (blocks+b)*16*nano::D+r;
-                        moe::w2_pair_detail::load_pairs(block+1, row, nano::D, masks[b]);
-                        got[b%lanes] += dot(block, x+b*32);
-                        for (unsigned j = 0; j < 16; ++j)
-                            check(block[1+j] == ((masks[b] & (1U << j)) ? src[1+j] : 0));
+                        FourRows<lanes == 16> sparse{x+b*32};
+                        detail::visit_four(row, nano::D, votes[b], sparse);
+                        check(sparse.visited == votes[b]);
+                        for (unsigned i = 0; i < 4; ++i)
+                            got[i][b%lanes] += sparse.result(i) *
+                                moe::e8m0_to_fp32(std::uint8_t(scales >> (8*i)));
                     }
-                    for (unsigned step = lanes/2; step; step /= 2)
-                        for (unsigned j = 0; j < step; ++j) {
-                            ref[j] += ref[j+step];
-                            got[j] += got[j+step];
-                        }
-                    check(std::bit_cast<unsigned>(got[0]) == std::bit_cast<unsigned>(ref[0]));
+                    for (unsigned i = 0; i < 4; ++i) {
+                        for (unsigned step = lanes/2; step; step /= 2)
+                            for (unsigned j = 0; j < step; ++j) {
+                                ref[i][j] += ref[i][j+step];
+                                got[i][j] += got[i][j+step];
+                            }
+                        check(std::bit_cast<unsigned>(got[i][0]) == std::bit_cast<unsigned>(ref[i][0]));
+                    }
                 }
             };
             compare_rows.template operator()<32>(strix::core::moe_wave32::b17_dot32);
