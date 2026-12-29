@@ -16892,6 +16892,8 @@ inline int run_main(int argc, char **argv) {
     bool distinct_prompts = false;
     std::string eagle_path;
     unsigned eagle_k = 0;
+    std::string dflash_path;
+    unsigned dflash_k = 0;
     bool spec_timing = false;
 #ifdef __HIPCC__
     unsigned screen_bits = 8;
@@ -16952,6 +16954,17 @@ inline int run_main(int argc, char **argv) {
             const std::string k = next();
             if (k != "1" && k != "2" && k != "3") throw std::invalid_argument("--eagle3-k requires 1..3");
             eagle_k = unsigned(k[0] - '0');
+        } else if (a == "--dflash-draft") {
+            if (!dflash_path.empty()) throw std::invalid_argument("duplicate --dflash-draft");
+            dflash_path = next();
+            if (dflash_path.empty() || dflash_path.front() == '-')
+                throw std::invalid_argument("--dflash-draft requires a path");
+        } else if (a == "--dflash-k") {
+            if (dflash_k) throw std::invalid_argument("duplicate --dflash-k");
+            const std::string k = next();
+            if (k.size() != 1 || k[0] < '1' || k[0] > '4')
+                throw std::invalid_argument("--dflash-k requires 1..4");
+            dflash_k = unsigned(k[0] - '0');
         } else if (a == "--spec-timing") spec_timing = true;
         else if (a == "--vision") vision_path = next();
         else if (a == "--rot-lut-dir") rot_lut_dir = next();
@@ -17013,6 +17026,8 @@ inline int run_main(int argc, char **argv) {
                       << "  --eagle3-k <1..3>          EAGLE-3 draft length (default 1)\n"
                       << "  --spec-timing              CUDA C=1 draft and verify event timings\n"
 #endif
+                      << "  --dflash-draft <path>      DFlash bundle (runtime unavailable)\n"
+                      << "  --dflash-k <1..4>          Draft length for --dflash-draft\n"
                       << "  --vision <mmproj.gguf>     Pixtral vision tower GGUF (BF16/F32)\n"
                       << "  --rot-lut-dir <dir>        Resident rot-lut275 MoE expert directory (moe-XX.rotlut)\n"
                       << "  --image <path>             Input image (PNG/JPEG, repeatable for multi-image)\n"
@@ -17031,6 +17046,14 @@ inline int run_main(int argc, char **argv) {
                       << "  --device <idx>             GPU index (default: 0)\n";
             return 0;
         }
+    }
+
+    if (dflash_k && dflash_path.empty())
+        throw std::invalid_argument("--dflash-k requires --dflash-draft");
+    if (!dflash_path.empty()) {
+        if (!eagle_path.empty() || eagle_k || !mtp_path.empty() || mtp_draft_set || mtp_adaptive)
+            throw std::invalid_argument("--dflash-draft conflicts with EAGLE-3, explicit MTP or target-only options");
+        throw std::runtime_error("--dflash-draft requested but the DFlash runtime is unavailable in this build");
     }
 
     if (!capture_dir.empty() || !capture_manifest.empty()) {
