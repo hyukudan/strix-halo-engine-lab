@@ -390,6 +390,41 @@ __device__ __forceinline__ void load_b17_e8m0_u32x4(
     w3 = load_u32_unaligned(blk + 13);
 }
 
+// Experimental gfx1151 schedule. Keep the incumbent reader on other builds.
+struct B17LaneReader {
+    struct Block {
+        std::uint8_t scale;
+        std::uint32_t w0, w1, w2, w3;
+    };
+
+    const std::uint8_t *row;
+    unsigned count;
+    bool following_row;
+    bool aligned_origin;
+#if defined(__gfx1151__) && defined(STRIX_MOE_B17_PREFETCH) && STRIX_MOE_B17_PREFETCH
+    Block pending{};
+#endif
+
+    __device__ __forceinline__ Block read(unsigned b) const {
+        Block v;
+        // An unaligned allocation cannot supply bytes before its first block.
+        const bool safe = (aligned_origin || b != 0U) && (following_row || b + 1U < count);
+        load_b17_e8m0_u32x4(row + size_t(b) * 17U, safe, v.scale, v.w0, v.w1, v.w2, v.w3);
+        return v;
+    }
+
+    // Called in lane order b = lane, lane + 32, ... once per token chunk.
+    __device__ __forceinline__ Block take(unsigned b) {
+#if defined(__gfx1151__) && defined(STRIX_MOE_B17_PREFETCH) && STRIX_MOE_B17_PREFETCH
+        const Block current = b < 32U ? read(b) : pending;
+        if (count - b > 32U) pending = read(b + 32U);
+        return current;
+#else
+        return read(b);
+#endif
+    }
+};
+
 __device__ __forceinline__ void load_b17_u32x4(
     const std::uint8_t *blk, bool safe_tail,
     std::uint32_t &w0, std::uint32_t &w1, std::uint32_t &w2, std::uint32_t &w3) {
@@ -446,12 +481,10 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
             : ((r + 1U) < inter);
         const std::uint8_t *wrow = up_exps + row_idx * nblocks * 17U;
 
+        B17LaneReader reader{wrow, nblocks, row_safe, (reinterpret_cast<std::uintptr_t>(up_exps) & 3U) == 0U};
         for (unsigned b = lane; b < nblocks; b += 32U) {
-            const std::uint8_t *blk = wrow + b * 17U;
             const unsigned grp64 = b >> 1U;
-            std::uint8_t e8m0;
-            std::uint32_t w0, w1, w2, w3;
-            load_b17_e8m0_u32x4(blk, row_safe || ((b + 1U) < nblocks), e8m0, w0, w1, w2, w3);
+            const auto [e8m0, w0, w1, w2, w3] = reader.take(b);
             const float d_w = e8m0_to_f32(e8m0) * 0.5f;
             std::int32_t wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3;
             unpack_e2m1x8_to_i8x4_pair(w0, wl0, wh0);
@@ -533,12 +566,10 @@ __global__ void moe_b17_down_dedup128_q8_1_kernel(
             : ((r + 1U) < latent);
         const std::uint8_t *wrow = dn_exps + row_idx * nblocks * 17U;
 
+        B17LaneReader reader{wrow, nblocks, row_safe, (reinterpret_cast<std::uintptr_t>(dn_exps) & 3U) == 0U};
         for (unsigned b = lane; b < nblocks; b += 32U) {
-            const std::uint8_t *blk = wrow + b * 17U;
             const unsigned grp64 = b >> 1U;
-            std::uint8_t e8m0;
-            std::uint32_t w0, w1, w2, w3;
-            load_b17_e8m0_u32x4(blk, row_safe || ((b + 1U) < nblocks), e8m0, w0, w1, w2, w3);
+            const auto [e8m0, w0, w1, w2, w3] = reader.take(b);
             const float d_w = e8m0_to_f32(e8m0) * 0.5f;
             std::int32_t wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3;
             unpack_e2m1x8_to_i8x4_pair(w0, wl0, wh0);
@@ -1286,11 +1317,9 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
 
             const auto project = [&]<int Width, bool Packed = false>(const unsigned (&slots)[Width], const unsigned (&toks)[Width], int ns) {
                 float sums[Width]{};
+                B17LaneReader reader{wrow, nblocks, row_safe, (reinterpret_cast<std::uintptr_t>(up_exps) & 3U) == 0U};
                 for (unsigned b = lane; b < nblocks; b += 32U) {
-                    const std::uint8_t *blk = wrow + b * 17U;
-                    std::uint8_t e8m0;
-                    std::uint32_t w0, w1, w2, w3;
-                    load_b17_e8m0_u32x4(blk, row_safe || ((b + 1U) < nblocks), e8m0, w0, w1, w2, w3);
+                    const auto [e8m0, w0, w1, w2, w3] = reader.take(b);
                     const float d_w = e8m0_to_f32(e8m0) * 0.5f;
                     std::int32_t wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3;
                     unpack_e2m1x8_to_i8x4_pair(w0, wl0, wh0);
@@ -1354,6 +1383,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
                 if (ns == 0) break;
 
                 float sums[TILE_T]{};
+                B17LaneReader reader{wrow, nblocks, row_safe, (reinterpret_cast<std::uintptr_t>(up_exps) & 3U) == 0U};
                 for (unsigned kb = 0U; kb < nblocks; kb += 32U) {
                     const unsigned tile_blks = min(32U, nblocks - kb);
                     if (lds_dirty) __syncthreads();
@@ -1365,10 +1395,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
 
                     const unsigned b = kb + lane;
                     if (row_valid && b < nblocks) {
-                        const std::uint8_t *blk = wrow + b * 17U;
-                        std::uint8_t e8m0;
-                        std::uint32_t w0, w1, w2, w3;
-                        load_b17_e8m0_u32x4(blk, row_safe || ((b + 1U) < nblocks), e8m0, w0, w1, w2, w3);
+                        const auto [e8m0, w0, w1, w2, w3] = reader.take(b);
                         const float d_w = e8m0_to_f32(e8m0) * 0.5f;
                         std::int32_t wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3;
                         unpack_e2m1x8_to_i8x4_pair(w0, wl0, wh0);
@@ -1435,11 +1462,9 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
 
             const auto project = [&]<int Width, bool Packed = false>(const unsigned (&slots)[Width], const unsigned (&)[Width], int ns) {
                 float sums[Width]{};
+                B17LaneReader reader{wrow, nblocks, row_safe, (reinterpret_cast<std::uintptr_t>(dn_exps) & 3U) == 0U};
                 for (unsigned b = lane; b < nblocks; b += 32U) {
-                    const std::uint8_t *blk = wrow + b * 17U;
-                    std::uint8_t e8m0;
-                    std::uint32_t w0, w1, w2, w3;
-                    load_b17_e8m0_u32x4(blk, row_safe || ((b + 1U) < nblocks), e8m0, w0, w1, w2, w3);
+                    const auto [e8m0, w0, w1, w2, w3] = reader.take(b);
                     const float d_w = e8m0_to_f32(e8m0) * 0.5f;
                     std::int32_t wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3;
                     unpack_e2m1x8_to_i8x4_pair(w0, wl0, wh0);
@@ -1503,6 +1528,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
                 if (ns == 0) break;
 
                 float sums[TILE_T]{};
+                B17LaneReader reader{wrow, nblocks, row_safe, (reinterpret_cast<std::uintptr_t>(dn_exps) & 3U) == 0U};
                 for (unsigned kb = 0U; kb < nblocks; kb += 32U) {
                     const unsigned tile_blks = min(32U, nblocks - kb);
                     if (lds_dirty) __syncthreads();
@@ -1514,10 +1540,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
 
                     const unsigned b = kb + lane;
                     if (row_valid && b < nblocks) {
-                        const std::uint8_t *blk = wrow + b * 17U;
-                        std::uint8_t e8m0;
-                        std::uint32_t w0, w1, w2, w3;
-                        load_b17_e8m0_u32x4(blk, row_safe || ((b + 1U) < nblocks), e8m0, w0, w1, w2, w3);
+                        const auto [e8m0, w0, w1, w2, w3] = reader.take(b);
                         const float d_w = e8m0_to_f32(e8m0) * 0.5f;
                         std::int32_t wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3;
                         unpack_e2m1x8_to_i8x4_pair(w0, wl0, wh0);
