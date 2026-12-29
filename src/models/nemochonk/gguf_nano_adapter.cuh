@@ -14,6 +14,7 @@
 
 #include "strix/exec/gpu_rows.cuh"
 #include "strix/env_flags.hpp"
+#include "strix/models/nemochonk/nano_launch_defaults.hpp"
 #include "strix/core/ep2_graph_cache_key.hpp"
 #include "strix/core/prefill_chunk_policy.hpp"
 #include "strix/moe/ep2_route_filter.hpp"
@@ -10662,7 +10663,7 @@ struct NanoRunner {
     bool override_active = false;
     unsigned active_override_pos0 = 0U;
     unsigned capacity = 4096;
-    unsigned prefill_chunk = 2048;
+    unsigned prefill_chunk = nano_launch::base_chunk;
     bool use_graph = true;
     bool profile_prefill = false;
     bool profile_decode = false;
@@ -16815,7 +16816,7 @@ inline int run_main(int argc, char **argv) {
     std::string vision_path, stream_out_path, rot_lut_dir, capture_dir, capture_manifest;
     std::vector<std::string> image_paths;
     bool prompt_ids_set = false, stream_tokens = false, serve_stdin = false;
-    unsigned max_tokens = 128, ctx = 8192, prefill_chunk = 2048, mtp_draft = 0, prompt_fill = 0, screened_bits = 0;
+    unsigned max_tokens = 128, ctx = 8192, prefill_chunk = nano_launch::base_chunk, mtp_draft = 0, prompt_fill = 0, screened_bits = 0;
     unsigned concurrency = 1U;
     bool distinct_prompts = false;
     std::string eagle_path;
@@ -16935,7 +16936,7 @@ inline int run_main(int argc, char **argv) {
                       << "  --ctx <N>                  KV cache capacity (default: 8192)\n"
                       << "  --concurrency <C>          Concurrent decode slots: 1|2|4|8|16|32|64 (HIP: 1x only; default: 1)\n"
                       << "  --distinct-prompts         Populate each concurrent slot with a distinct prompt (and print expert stats)\n"
-                      << "  --prefill-chunk <N>        Prefill chunk size (default: HIP 4096 (2048 if <4 GiB free), HIP EP2 2048, CUDA 8192 (2048 if <12 GiB free); 1=ref)\n"
+                      << "  --prefill-chunk <N>        Prefill chunk size (default: HIP 4096 (2048 if <5 GiB free), HIP EP2 2048, CUDA 8192 (2048 if <12 GiB free); auto capped at --ctx; 1=ref)\n"
                       << "  --mtp <path>               MTP BF16 GGUF (blk.40.* only)\n"
 #ifndef __HIPCC__
                       << "  --eagle3-draft <bin>       CUDA C=1 GRU bundle with adjacent .json\n"
@@ -16994,15 +16995,16 @@ inline int run_main(int argc, char **argv) {
 
     // Auto-discover sibling MTP sidecar under exact/fast/turbo for C=1 unless explicitly disabled.
     // On real multi-user C>=2 traffic, mtp=off beats MTP K=1 on both RTX and Strix Halo.
-    const bool exact_mtp_ok = (profile == "exact" && concurrency == 1U);
-    if (mtp_path.empty() && !model_dir.empty() && !no_mtp && !(mtp_draft_set && mtp_draft == 0U) &&
-        concurrency == 1U && (exact_mtp_ok || profile == "fast" || profile == "turbo")) {
+    const auto mtp = nano_launch::mtp_defaults(profile, concurrency, no_mtp, mtp_draft_set, mtp_draft);
+    if (mtp.discover && mtp_path.empty() && !model_dir.empty()) {
         const std::string found_mtp = discover_mtp_sidecar(model_dir);
         if (!found_mtp.empty()) {
             mtp_path = found_mtp;
             std::cout << "[mtp] auto-discovered " << mtp_path << "\n";
         }
     }
+
+    if (!mtp_path.empty()) mtp_draft = mtp.depth_if_loaded;
 
     // Apply verified tier defaults (explicit flags always win).
     if (profile == "exact") {
@@ -17015,7 +17017,6 @@ inline int run_main(int argc, char **argv) {
 #else
         if (!screened_bits_set) screened_bits = 8;
 #endif
-        if (!mtp_draft_set && !mtp_path.empty() && concurrency == 1U) mtp_draft = 1;
     } else if (profile == "fast") {
         if (!dense_fmt_set) dense_fmt = DenseFmt::Q8_0;
         if (!head_fmt_set) head_fmt = HeadFmt::Q8_0;
@@ -17026,7 +17027,6 @@ inline int run_main(int argc, char **argv) {
         if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
         if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head
 #endif
-        if (!mtp_draft_set && !mtp_path.empty() && concurrency == 1U) mtp_draft = 1;
     } else if (profile == "turbo") {
         if (!dense_fmt_set) dense_fmt = DenseFmt::IU4;
         if (!head_fmt_set) head_fmt = HeadFmt::IU4;
@@ -17034,12 +17034,10 @@ inline int run_main(int argc, char **argv) {
         t8_q8_1_turbo_default() = true;
         moe_q8_1_turbo_default() = true;
         if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4;
-        if (!mtp_draft_set && !mtp_path.empty() && concurrency == 1U) mtp_draft = 1; // 65.80 Paris / 80.65 fib K=1 on 1x Strix Halo
         if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head (51 MiB), 128/128 exact
 #else
         t16_fp8_turbo_default() = true;
         if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
-        if (!mtp_draft_set && !mtp_path.empty() && concurrency == 1U) mtp_draft = 1;
         if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head
 #endif
     } else {
@@ -17054,20 +17052,14 @@ inline int run_main(int argc, char **argv) {
 #endif
               << ", mtp_draft=" << mtp_draft << ")\n";
 
-    if (mtp_draft > 5) throw std::invalid_argument("--mtp-draft must be in [0, 5]");
+    nano_launch::validate_drafts(profile, concurrency, mtp_draft);
     if (concurrency != 1U && concurrency != 2U && concurrency != 4U && concurrency != 8U &&
         concurrency != 16U && concurrency != 32U && concurrency != 64U)
         throw std::invalid_argument("--concurrency must be 1, 2, 4, 8, 16, 32, or 64");
-    if (profile == "exact" && concurrency > 1U && concurrency * (mtp_draft > 0U ? 2U : 1U) > 8U)
-        throw std::invalid_argument("--profile exact requires concurrent batch rows <= 8 (C * (mtp_draft>0?2:1) > 8 uses the prefill MoE path)");
-    if (concurrency > 1U) {
 #ifdef __HIPCC__
-        if (ep2_world > 1U || ep2_rank >= 0 || !ep2_peer.empty())
-            throw std::invalid_argument("--concurrency > 1 is not supported with EP2/TP2 on HIP");
+    if (concurrency > 1U && (ep2_world > 1U || ep2_rank >= 0 || !ep2_peer.empty()))
+        throw std::invalid_argument("--concurrency > 1 is not supported with EP2/TP2 on HIP");
 #endif
-        if (mtp_draft > 1U)
-            throw std::invalid_argument("--concurrency > 1 currently supports --mtp-draft 0 or 1");
-    }
     const bool ep2_paired = (ep2_rank >= 0) || !ep2_peer.empty();
     if (ep2_paired) {
         if (ep2_rank < 0 || ep2_peer.empty())
@@ -17108,14 +17100,8 @@ inline int run_main(int argc, char **argv) {
         set.parse_shard(shard_paths[i], i == 0, false);
     if (!set.all_intact()) throw std::runtime_error("GGUF shard bounds check failed");
 
-    auto parse_strict_flag = [](const char *name, bool default_value) -> bool {
-        const char *raw = strix::envcfg::lookup_unrecorded(name);
-        if (raw == nullptr || raw[0] == '\0') return default_value;
-        if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 || std::strcmp(raw, "on") == 0) return true;
-        if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "false") == 0 || std::strcmp(raw, "off") == 0) return false;
-        throw std::invalid_argument(std::string(name) + "=" + raw + ": expected 0|1|false|true|off|on");
-    };
-    const bool pf_window_ring = parse_strict_flag("STRIX_NANO_PF_WINDOW_RING", false);
+    const bool pf_window_ring = nano_launch::strict_flag("STRIX_NANO_PF_WINDOW_RING",
+        strix::envcfg::lookup_unrecorded("STRIX_NANO_PF_WINDOW_RING"), false);
     const bool want_expert_stats = distinct_prompts || strix::envcfg::flag("STRIX_NANO_EXPERT_STATS", false);
     if (distinct_prompts && pf_window_ring) {
         throw std::invalid_argument("--distinct-prompts is not supported with STRIX_NANO_PF_WINDOW_RING=1");
@@ -17190,14 +17176,9 @@ inline int run_main(int argc, char **argv) {
     runner.q8_fast_capable = prop.warpSize == 32;
 #endif
     {
-        const bool split_kv_default = (profile == "fast" || profile == "turbo");
-        runner.split_kv_enabled = parse_strict_flag("STRIX_NANO_SPLIT_KV", split_kv_default);
-        if (profile == "exact" && runner.split_kv_enabled) {
-            throw std::invalid_argument("STRIX_NANO_SPLIT_KV=1 is disallowed under --profile exact (changes FP reduction order)");
-        }
-        if (profile == "exact" && wmma_decode_enabled()) {
-            throw std::invalid_argument("STRIX_NANO_WMMA_DECODE=1 is disallowed under --profile exact (FP16 activation rounding)");
-        }
+        runner.split_kv_enabled = nano_launch::split_kv(
+            profile, strix::envcfg::lookup_unrecorded("STRIX_NANO_SPLIT_KV"),
+            profile == "exact" && wmma_decode_enabled());
         const bool band128_req = bf16_band128_enabled();
         if (profile == "exact" && band128_req) {
             throw std::invalid_argument("STRIX_NANO_BF16_BAND128=1 is disallowed under --profile exact (enqueue_tight_rows changes FP32 reduction order vs raw BF16)");
@@ -17582,19 +17563,16 @@ inline int run_main(int argc, char **argv) {
             runner.store.quantize_output_head_soa(dense_fmt, runner.stream);
     }
 #endif
-#ifndef __HIPCC__
-    if (!prefill_chunk_set) {
-        size_t fb = 0, tb = 0;
-        gpu::check(STRIX_GN_API(MemGetInfo)(&fb, &tb));
-        if (fb >= (12ULL << 30)) runner.prefill_chunk = 8192U;
-    }
+#ifdef __HIPCC__
+    constexpr auto backend = nano_launch::Backend::hip;
 #else
-    if (!prefill_chunk_set && eff_ep_world == 1U) {
-        size_t fb = 0, tb = 0;
-        gpu::check(STRIX_GN_API(MemGetInfo)(&fb, &tb));
-        if (fb >= (4ULL << 30)) runner.prefill_chunk = 4096U;
-    }
+    constexpr auto backend = nano_launch::Backend::cuda;
 #endif
+    size_t free_bytes = 0, total_bytes = 0;
+    if (!prefill_chunk_set && eff_ep_world == 1U)
+        gpu::check(STRIX_GN_API(MemGetInfo)(&free_bytes, &total_bytes));
+    runner.prefill_chunk = nano_launch::prefill_chunk(
+        backend, eff_ep_world, ctx, free_bytes, prefill_chunk_set, prefill_chunk);
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     if (eff_ep_world > 1U) {
         runner.agree_ep_policy(runner.mtp_drafter ? mtp_draft : 0U, profile, concurrency);

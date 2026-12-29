@@ -1,0 +1,64 @@
+#pragma once
+
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace strix::nemochonk::nano_launch {
+
+enum class Backend { hip, cuda };
+inline constexpr unsigned base_chunk = 2048;
+// Leave room for the screened head and first-prefill buffers.
+inline constexpr std::uint64_t hip_headroom = 5ULL << 30;
+
+constexpr unsigned prefill_chunk(Backend backend, unsigned world, unsigned ctx,
+                                 std::uint64_t free_bytes, bool pinned, unsigned requested) {
+    if (pinned) return requested ? requested : 1U;
+    unsigned chunk = base_chunk;
+    if (world == 1) {
+        if (backend == Backend::hip && free_bytes >= hip_headroom) chunk = 4096;
+        if (backend == Backend::cuda && free_bytes >= (12ULL << 30)) chunk = 8192;
+    }
+    return ctx == 0 ? 1U : (ctx < chunk ? ctx : chunk);
+}
+
+inline bool strict_flag(const char* name, const char* raw, bool fallback) {
+    if (!raw || !*raw) return fallback;
+    const std::string_view value(raw);
+    if (value == "1" || value == "true" || value == "on") return true;
+    if (value == "0" || value == "false" || value == "off") return false;
+    throw std::invalid_argument(std::string(name) + "=" + raw + ": expected 0|1|false|true|off|on");
+}
+
+inline bool split_kv(std::string_view profile, const char* raw, bool wmma_decode) {
+    const bool split = strict_flag("STRIX_NANO_SPLIT_KV", raw, profile == "fast" || profile == "turbo");
+    if (profile == "exact" && split)
+        throw std::invalid_argument("STRIX_NANO_SPLIT_KV=1 is disallowed under --profile exact (changes FP reduction order)");
+    if (profile == "exact" && wmma_decode)
+        throw std::invalid_argument("STRIX_NANO_WMMA_DECODE=1 is disallowed under --profile exact (FP16 activation rounding)");
+    return split;
+}
+
+// Discovery and implicit K=1 are single-request defaults on all three tiers.
+struct MtpDefaults {
+    bool discover;
+    unsigned depth_if_loaded;
+};
+
+constexpr MtpDefaults mtp_defaults(std::string_view profile, unsigned slots, bool disabled,
+                                   bool depth_set, unsigned depth) {
+    const bool eligible = !disabled && slots == 1 && (!depth_set || depth != 0) &&
+                          (profile == "exact" || profile == "fast" || profile == "turbo");
+    return {eligible, eligible && !depth_set ? 1U : depth};
+}
+
+inline void validate_drafts(std::string_view profile, unsigned slots, unsigned depth) {
+    if (depth > 5) throw std::invalid_argument("--mtp-draft must be in [0, 5]");
+    if (slots > 1 && depth > 1)
+        throw std::invalid_argument("multiple requests support --mtp-draft 0 or 1");
+    if (profile == "exact" && slots > (depth ? 4U : 8U))
+        throw std::invalid_argument("--profile exact requires concurrent batch rows <= 8");
+}
+
+} // namespace strix::nemochonk::nano_launch
