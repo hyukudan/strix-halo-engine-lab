@@ -19,6 +19,8 @@ endfunction()
 
 strix_reference_test(screen_head_iu4_tests)
 strix_reference_test(route_lane_tests)
+strix_reference_test(shortcut_side_queue_tests)
+target_include_directories(shortcut_side_queue_tests PRIVATE src)
 strix_reference_test(batch_verify_planner_tests)
 strix_reference_test(union_cap_tests)
 strix_reference_test(union_cap_policy_sweep)
