@@ -1304,65 +1304,71 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             v.out = m.ekv.p;
             // ds41::engram_tp(): this rank's half of the output rows (the same per-row arithmetic), the peer's by exchange
             if (const std::uint32_t n = v.count, half = n / 2U;
-                m.distributed() && ds41::engram_tp(R) && v.weight_f8 && R <= 8U && n % 2U == 0U) {
+                m.distributed() && ds41::engram_tp(R) && v.weight_f8 && n % 2U == 0U) {
                 v.first = m.options.rank * half;
                 v.count = half;
                 v.out = m.ekv.p + v.first;
                 v.out_stride = n;
-                // STRIX_DS41_ENGRAM_READY (default on, =0 off): the halves through the ready views, in chunks of token rows that
-                // fit one view. Each chunk's product runs while the chunk before it is on the wire; no device copies or events.
-                // Same per-row products, plain copies: the same bits.
-                static const bool engram_views = strix::ds41::engram_ready_default();
-                const std::uint32_t chunk = engram_views ? wire.staged_ready_chunk_rows(R, std::size_t{half} * 4U) : 0U;
-                bool exchanged = false;
-                if (chunk != 0U) {
-                    const std::uint32_t other = (1U - m.options.rank) * half;
-                    const auto product = [&](std::uint32_t r0, std::uint32_t rn) {
-                        ds41::F16RowsView part = v;
-                        part.x = v.x + std::size_t{r0} * v.x_stride;
-                        part.out = v.out + std::size_t{r0} * n;
-                        part.rows = rn;
-                        ds41::enqueue_f16_rows(part, st);
-                    };
-                    product(0U, chunk);
-                    exchanged = true;
-                    for (std::uint32_t r0 = 0, ci = 0; r0 < R; r0 += chunk, ++ci) {
-                        const std::uint32_t rn = std::min(chunk, R - r0);
-                        const std::size_t bytes = std::size_t{rn} * half * 4U;
-                        const auto stage = wire.prepare_staged_ready(st, bytes);
-                        if (!stage.data) {  // retain the full-payload fallback even after a completed chunk
-                            exchanged = false;
-                            if (r0 + rn < R) product(r0 + rn, R - r0 - rn);
-                            break;
+                // The pack buffers hold eight token rows. Bound both paths, including a failed ready view.
+                std::uint32_t ci = 0;
+                for (std::uint32_t base = 0; base < R; base += ds41::engram_chunk_rows(R - base)) {
+                    const auto rows = ds41::engram_chunk_rows(R - base);
+                    auto* output = m.ekv.p + std::size_t{base} * n;
+                    auto part_view = v;
+                    part_view.rows = rows;
+                    part_view.x += std::size_t{base} * v.x_stride;
+                    part_view.out = output + v.first;
+                    // STRIX_DS41_ENGRAM_READY (default on, =0 off): the halves through the ready views, in chunks of token rows that
+                    // fit one view. Each chunk's product runs while the chunk before it is on the wire; no device copies or events.
+                    // Same per-row products, plain copies: the same bits.
+                    static const bool engram_views = strix::ds41::engram_ready_default();
+                    const std::uint32_t chunk = engram_views ? wire.staged_ready_chunk_rows(rows, std::size_t{half} * 4U) : 0U;
+                    bool exchanged = false;
+                    if (chunk != 0U) {
+                        const std::uint32_t other = (1U - m.options.rank) * half;
+                        const auto product = [&](std::uint32_t r0, std::uint32_t rn) {
+                            ds41::F16RowsView part = part_view;
+                            part.x = part_view.x + std::size_t{r0} * v.x_stride;
+                            part.out = part_view.out + std::size_t{r0} * n;
+                            part.rows = rn;
+                            ds41::enqueue_f16_rows(part, st);
+                        };
+                        product(0U, chunk);
+                        exchanged = true;
+                        for (std::uint32_t r0 = 0; r0 < rows; r0 += chunk) {
+                            const std::uint32_t rn = std::min(chunk, rows - r0);
+                            const std::size_t bytes = std::size_t{rn} * half * 4U;
+                            const auto stage = wire.prepare_staged_ready(st, bytes);
+                            if (!stage.data) {  // retain the current part fallback even after a completed chunk
+                                exchanged = false;
+                                if (r0 + rn < rows) product(r0 + rn, rows - r0 - rn);
+                                break;
+                            }
+                            ready_detail::gather_publish(output + std::size_t{r0} * n, rn, n, half, v.first, stage, st);
+                            xport::ds41_exchange_raw_slots_staged<true>(
+                                wire, st, stage.data, bytes,
+                                dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), 0x10000U | static_cast<std::uint32_t>(layer), ci++},
+                                [&] {
+                                    if (r0 + chunk < rows) product(r0 + chunk, std::min(chunk, rows - r0 - chunk));
+                                },
+                                [&](const auto& peer_view) { ready_detail::scatter(peer_view, output + std::size_t{r0} * n, rn, n, half, other, st); });
                         }
-                        ready_detail::gather_publish(m.ekv.p + std::size_t{r0} * n, rn, n, half, v.first, stage, st);
-                        xport::ds41_exchange_raw_slots_staged<true>(
-                            wire, st, stage.data, bytes,
-                            dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), 0x10000U | static_cast<std::uint32_t>(layer), ci},
-                            [&] {
-                                if (r0 + chunk < R) product(r0 + chunk, std::min(chunk, R - r0 - chunk));
-                            },
-                            [&](const auto& peer_view) { ready_detail::scatter(peer_view, m.ekv.p + std::size_t{r0} * n, rn, n, half, other, st); });
+                    } else {
+                        ds41::enqueue_f16_step_rows(part_view, st);
                     }
-                } else {
-                    ds41::enqueue_f16_step_rows(v, st);
+                    if (exchanged) continue;
+                    const std::uint32_t total = rows * half, blocks = (total + 255U) / 256U;
+                    // Engram output-row TP: this rank's rows [first, first + half) of every token row packed for the
+                    // exchange, the peer's half placed back (shared pack / place copies, the same bits).
+                    core::tp_join::tp_pack_kernel<<<blocks, 256, 0, st>>>(output, m.ekv_tx.p, core::tp_join::Columns{rows, half, v.first, n});
+                    check(hipGetLastError(), "engram_pack");
+                    xport::ds41_exchange_raw_slots(
+                        wire, st, m.ekv_tx.p, m.ekv_rx.p, std::size_t{total} * 4U,
+                        dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), 0x10000U | static_cast<std::uint32_t>(layer), ci++}, [] {});
+                    core::tp_join::tp_place_kernel<<<blocks, 256, 0, st>>>(m.ekv_rx.p, output,
+                                                                            core::tp_join::Columns{rows, half, (1U - m.options.rank) * half, n});
+                    check(hipGetLastError(), "engram_scatter");
                 }
-                if (exchanged) {
-                    ds41::enqueue_engram_inject(stream_now(), m.ekv.p, m.devf(p + "engram_q_norm.weight"), m.devf(p + "engram_k_norm.weight"), R, H,
-                                                1e-20F, st);
-                    break;
-                }
-                const std::uint32_t total = R * half, blocks = (total + 255U) / 256U;
-                // Engram output-row TP: this rank's rows [first, first + half) of every token row packed for the
-                // exchange, the peer's half placed back (shared pack / place copies, the same bits).
-                core::tp_join::tp_pack_kernel<<<blocks, 256, 0, st>>>(m.ekv.p, m.ekv_tx.p, core::tp_join::Columns{R, half, v.first, n});
-                check(hipGetLastError(), "engram_pack");
-                xport::ds41_exchange_raw_slots(
-                    wire, st, m.ekv_tx.p, m.ekv_rx.p, std::size_t{total} * 4U,
-                    dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), 0x10000U | static_cast<std::uint32_t>(layer), 0U}, [] {});
-                core::tp_join::tp_place_kernel<<<blocks, 256, 0, st>>>(m.ekv_rx.p, m.ekv.p,
-                                                                        core::tp_join::Columns{R, half, (1U - m.options.rank) * half, n});
-                check(hipGetLastError(), "engram_scatter");
             } else {
                 ds41::enqueue_f16_step_rows(v, st);
             }

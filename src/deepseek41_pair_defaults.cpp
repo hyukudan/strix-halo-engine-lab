@@ -668,6 +668,9 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
             notice("explicit 4.5 bpw overlay " + file + " tier=" + std::string(strix::profile::name(r.profile->profile)) +
                    " unqualified (gate_v2 pending)");
     }
+    bool packed_dense = (set(overlay_env) && !zero(overlay_env)) ||
+                        (want_trellis && set(trellis_env) && !zero(trellis_env));
+    bool revision_mismatch = false;
     if (!zero(packs_env)) {
         const bool overlay_auto = !set(overlay_env);
         const bool trellis_auto = want_trellis && !set(trellis_env) && build.trellis_dense_r1;
@@ -709,6 +712,8 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
                 notice("optional trellis packs declined (" + trellis_declined + " do not match model checkpoint revision)");
             }
         }
+        packed_dense = packed_dense || !overlay.empty() || (!k4.empty() && !k5.empty());
+        revision_mismatch = !overlay_declined.empty() || !trellis_declined.empty();
         std::string missing;
         if (overlay_auto && overlay.empty() && overlay_declined.empty()) missing += " c-u6.gguf";
         if (trellis_auto && k4.empty() && trellis_declined.empty()) missing += " ours-K4/";
@@ -757,6 +762,22 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
                                  (k4.empty() ? " ours-K4/" : "") + (k5.empty() ? " ours-K5/" : "") + "; " + where);
     } else {
         r.packs = {"overlay source=off reason=STRIX_DS41_PACKS=0", "trellis source=off reason=STRIX_DS41_PACKS=0"};
+    }
+    if (!packed_dense && !model.empty() && (r.profile->profile == strix::profile::Name::fast || r.profile->is_turbo())) {
+        const char* u6 = env("STRIX_DS41_DENSE_U6");
+        std::string_view mode = u6 ? u6 : "";
+        if (app == App::serve) {
+            for (std::string_view arg : user) {
+                if (arg == "--dense-u6-onfly") mode = "1";
+                else if (arg.starts_with("--dense-u6-onfly=")) mode = arg.substr(17);
+            }
+        }
+        if (mode.empty() || mode == "0" || mode == "off") {
+            r.profile->add_decline({"dense_format", want_trellis ? "U6/trellis" : "U6", "Q8_0",
+                                    strix::profile::DeclineOrigin::load, {},
+                                    revision_mismatch ? "no compatible dense pack (checkpoint revision mismatch)"
+                                                      : "dense packs unavailable or disabled"});
+        }
     }
     if (app == App::prefill) put("STRIX_DS41_EXPERT_TP", "0");
     // Turbo prefill default only. Decode packing always requires explicit selection.
@@ -979,6 +1000,7 @@ Effective::Effective(App app, int& argc, char**& argv, const Build& build) {
         std::exit(0);
     }
     for (const auto& n : r.notices) std::cerr << n << '\n';
+    for (const auto& d : r.profile->adapter_declines) (void)strix::profile::record_decline(d, std::cerr);
     for (const auto& d : r.declines) (void)strix::profile::record_decline(d, std::cerr);
     // Receipt line on stderr (stdout stays the app's own, e.g. --describe-json); the serve also reports it in its
     // capabilities.
