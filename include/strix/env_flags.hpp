@@ -191,9 +191,27 @@ inline std::string describe() {
     return out;
 }
 
-// Boolean switch. default_on=true: unset/empty is ON and only "0" disables;
-// default_on=false: only "1" enables. `match` keeps legacy byte-0 readers.
+inline int boolean_value(const char* raw) {
+    if (!raw || !*raw) return -1;
+    const auto ieq = [](const char* a, const char* b) noexcept {
+        while (*a != '\0' && *b != '\0') {
+            unsigned char ca = static_cast<unsigned char>(*a);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+            if (ca != static_cast<unsigned char>(*b)) return false;
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (ieq(raw, "1") || ieq(raw, "true") || ieq(raw, "on") || ieq(raw, "yes")) return true;
+    if (ieq(raw, "0") || ieq(raw, "false") || ieq(raw, "off") || ieq(raw, "no")) return false;
+    return -1;
+}
+
+// Preserve numeric prefix matching and legacy fallback for unrecognized values.
 inline bool parse_flag(const char* raw, bool default_on, EnvFlagMatch match = EnvFlagMatch::first_character) {
+    const int value = boolean_value(raw);
+    if (value >= 0) return value != 0;
     return default_on ? !detail::env_flag_matches(raw, "0", match) : detail::env_flag_matches(raw, "1", match);
 }
 
@@ -242,18 +260,8 @@ inline bool nano_ep2_route_filter() {
 // returns `default_value` when unset or empty, and throws std::invalid_argument on unknown values.
 inline bool parse_strict_flag(const char* name, const char* raw, bool default_value) {
     if (raw == nullptr || raw[0] == '\0') return default_value;
-    const auto ieq = [](const char* a, const char* b) noexcept {
-        while (*a != '\0' && *b != '\0') {
-            unsigned char ca = static_cast<unsigned char>(*a);
-            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
-            if (ca != static_cast<unsigned char>(*b)) return false;
-            ++a;
-            ++b;
-        }
-        return *a == '\0' && *b == '\0';
-    };
-    if (ieq(raw, "1") || ieq(raw, "true") || ieq(raw, "on") || ieq(raw, "yes")) return true;
-    if (ieq(raw, "0") || ieq(raw, "false") || ieq(raw, "off") || ieq(raw, "no")) return false;
+    const int value = boolean_value(raw);
+    if (value >= 0) return value != 0;
     detail::env_reject(name, raw, "expected boolean (1/0/true/false/on/off/yes/no)");
 }
 
