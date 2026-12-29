@@ -14,6 +14,13 @@ namespace strix::h3::dist {
 
 enum class KvFmt : std::uint32_t { bf16 = 0, i8 = 1, i4 = 2 };
 
+// Full sparse visits exchange stats (including a trailer) through the same
+// send slab after K/V production. Keep both BF16 and packed producers in
+// private storage until that exchange finishes. Pruned frames stage separately.
+inline constexpr bool stage_full_kv(bool coherent, bool sparse_visit) {
+    return coherent && !sparse_visit;
+}
+
 struct PairOptions {
     bool coherent = true;
     bool defer_crc = true;
