@@ -53,11 +53,13 @@ static void paths() {
     assert(p.turbo_vaed == "video" && p.ear_vae == "ear" && p.wan22_vae.empty());
     env("STRIX_MAGI2_CONFIG_JSON", file.string());
     assert(resolve_model_paths(T2V).magi2_dir == "json");
-    for (auto mode : {I2V, R2V}) {
+    for (auto mode : {I2V, R2V, I2I}) {
         auto error = rejects<std::runtime_error>([&] { resolve_model_paths(mode); });
         assert(error.find("wan22_vae") != std::string::npos);
     }
     env("STRIX_MAGI2_WAN22_VAE", "wan");
+    assert(resolve_model_paths(T2I).wan22_vae.empty());
+    assert(resolve_model_paths(I2I).wan22_vae == "wan");
     assert(resolve_model_paths(I2V).wan22_vae == "wan");
     assert(resolve_model_paths(R2V).wan22_vae == "wan");
     std::ofstream(file) << "{";

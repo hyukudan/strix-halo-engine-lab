@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, sys.argv.pop(1))
-from magi2_validate_e2e import KEYS, PAYLOAD, check_plan
+from magi2_validate_e2e import KEYS, MODES, PAYLOAD, check_plan
 
 parser = argparse.ArgumentParser(prog="magi2_strix_plan_matrix.sh")
 parser.add_argument("--cli", default="strix-magi2-cli")
@@ -24,12 +24,16 @@ for key, value in paths.items():
 
 print(f"CPU plan, {reserve} GiB reserved/rank | DESIGN.md whole-slot estimates")
 print("mode topology     slots  design  coverage  overflow GB  lifecycle")
-for mode in ("t2v", "i2v", "r2v"):
+for mode in MODES:
+    extra = ["--input-image", "placeholder.png", "--strength", "0.5"] if mode == "i2i" else []
+    expected = dict(paths, config_json=None)
+    if mode == "t2i":
+        expected["wan22_vae"] = None
     for topology in PAYLOAD:
         try:
-            output = subprocess.check_output(cmd + ["--mode", mode, "--topology", topology])
+            output = subprocess.check_output(cmd + extra + ["--mode", mode, "--topology", topology])
             plan = json.loads(output)
-            design = check_plan(plan, topology, dict(paths, config_json=None), mode, reserve)
+            design = check_plan(plan, topology, expected, mode, reserve)
         except (OSError, subprocess.CalledProcessError, ValueError) as error:
             sys.exit(f"{mode} {topology}: {error}")
         r = plan["residency"]

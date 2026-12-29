@@ -40,7 +40,8 @@ class Readiness(unittest.TestCase):
         paths = validate.resolve(self.config, "t2v", env)
         self.assertIsNone(paths["wan22_vae"])
         self.assertEqual(paths["magi2_dir"], "fallback")
-        for mode in ("i2v", "r2v"):
+        self.assertIsNone(validate.resolve(self.config, "t2i", env)["wan22_vae"])
+        for mode in ("i2i", "i2v", "r2v"):
             with self.assertRaisesRegex(ValueError, "wan22_vae"):
                 validate.resolve(self.config, mode, env)
 
@@ -61,7 +62,7 @@ class Readiness(unittest.TestCase):
             rows = [line.split() for line in output.splitlines()[2:]]
             self.assertEqual([(r[0], r[1], int(r[2]), int(r[3]), r[-1]) for r in rows],
                              [(mode, name, slots, slots, "PASS")
-                              for mode in ("t2v", "i2v", "r2v")
+                              for mode in ("t2i", "i2i", "t2v", "i2v", "r2v")
                               for name, slots in zip(validate.PAYLOAD, estimates)])
 
     def test_topologies(self):
@@ -104,6 +105,48 @@ class Readiness(unittest.TestCase):
             run.side_effect = [run.return_value] * 4 + [subprocess.CalledProcessError(1, cmd)]
             self.assertEqual(validate.main(args + ["--verify-shards"]), 1)
             self.assertEqual(run.call_args.args[0][1:], [self.data["magi2_dir"]])
+
+    @unittest.skipUnless(CLI, "put strix-magi2-cli on PATH")
+    def test_image_modes(self):
+        del self.data["wan22_vae"]
+        self.save(self.data)
+        args = ["--config", str(self.config), "--steps", "25", "--width", "768",
+                "--height", "512", "--seed", str(2**64 - 1)]
+        image = ["--input-image", 'source "one".png', "--strength", "1"]
+        with patch.dict(os.environ, STRIX_MAGI2_WAN22_VAE=""):
+            plan = json.loads(subprocess.check_output([CLI, "--dry-run", "--mode", "t2i", *args]))
+            self.assertIsNone(plan["paths"]["wan22_vae"])
+            self.assertFalse(plan["lifecycle"]["reference_enabled"])
+            for key, value in dict(steps=25, width=768, height=512, seed=2**64 - 1).items():
+                self.assertEqual(plan[key], value)
+            bad = subprocess.run([CLI, "--dry-run", "--mode", "i2i", *args, *image],
+                                 capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("wan22_vae", bad.stderr)
+        with patch.dict(os.environ, STRIX_MAGI2_WAN22_VAE="wan"):
+            plan = json.loads(subprocess.check_output([CLI, "--print-plan", "--mode", "i2i",
+                                                       *args, *image]))
+            self.assertEqual(plan["input_image"], image[1])
+            self.assertEqual(plan["strength"], 1)
+            self.assertTrue(plan["lifecycle"]["reference_enabled"])
+            self.assertEqual(validate.main(["--bin-dir", str(Path(CLI).parent), "--mode", "i2i",
+                                            *args, *image]), 0)
+
+    @unittest.skipUnless(CLI, "put strix-magi2-cli on PATH")
+    def test_rejections(self):
+        cases = [["--mode", "unknown"], ["--input-image", "img"], ["--mode", "t2i", "--strength", "1"],
+                 ["--mode", "i2i", "--strength", "1"], ["--mode", "i2i", "--input-image", "img"]]
+        for flag in ("--steps", "--width", "--height"):
+            cases.extend([flag, n] for n in ("0", "-1", "1.5", str(2**31)))
+        cases.extend(["--seed", n] for n in ("-1", "1x", str(2**64)))
+        cases.extend(["--mode", "i2i", "--input-image", "img", "--strength", n]
+                     for n in ("0", "-0.1", "1.01", "nan", "inf", "0.6x"))
+        for args in cases:
+            with self.subTest(args=args):
+                result = subprocess.run([CLI, "--dry-run", "--config", self.config, *args],
+                                        capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(result.stdout)
 
     @unittest.skipUnless(CLI, "put strix-magi2-cli on PATH")
     def test_native(self):
