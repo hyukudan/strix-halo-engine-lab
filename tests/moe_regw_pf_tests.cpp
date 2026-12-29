@@ -1,0 +1,81 @@
+#include "strix/hip/core/moe_regw_pf.cuh"
+
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace {
+using namespace strix::hip::core::regw;
+constexpr unsigned k = 128, n = 512;
+
+void check(bool ok) {
+    if (!ok) std::abort();
+}
+
+void verify(unsigned rows) {
+    // All products and partial sums are exact binary fractions in FP32.
+    std::vector<float> x(rows * k), ref(rows * n), got(rows * n);
+    std::vector<unsigned> visits(rows * n);
+    std::vector<std::uint8_t> weights(n * (k / 32) * 17);
+    unsigned seed = 42;
+    auto random_byte = [&]() {
+        seed = 1664525U * seed + 1013904223U;
+        return seed >> 24;
+    };
+    for (auto &v : x) v = float(int(random_byte() % 17) - 8);
+    for (unsigned i = 0; i < weights.size(); ++i)
+        weights[i] = static_cast<std::uint8_t>(i % 17 ? random_byte() : 125 + random_byte() % 5);
+
+    constexpr float table[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
+    for (unsigned c = 0; c < n; ++c) {
+        for (unsigned p = 0; p < k; ++p) {
+            const auto *bp = weights.data() + (c * (k / 32) + p / 32) * 17;
+            const unsigned b = bp[1 + p % 16];
+            const unsigned code = p % 32 < 16 ? b & 15 : b >> 4;
+            const float w = std::ldexp(table[code % 8], int(*bp) - 127) * (code < 8 ? 1.f : -1.f);
+            for (unsigned r = 0; r < rows; ++r)
+                ref[r * n + c] += x[r * k + p] * w;
+        }
+    }
+
+    for (unsigned first = 0; first < rows;) {
+        const Tile tile = strix::moe::var16::next(0, first, rows);
+        const unsigned nf = tile.fragments();
+        check(nf >= 1 && nf <= buckets && limit(nf, 1, rows) > 0);
+        for (unsigned base = 0; base < n; base += 256) {
+            for (unsigned tid = 0; tid < 256; ++tid) {
+                for (unsigned j = 0; j < 2; ++j) {
+                    const unsigned c = base + column(tid & ~16U, j);
+                    check(c == base + ((tid >> 4 & 1) == j ? tid : (tid ^ 16)));
+                    const auto *w = weights.data() + c * (k / 32) * 17;
+                    for (unsigned f = 0; f < nf; ++f) {
+                        for (unsigned i = 0; i < 8; ++i) {
+                            const unsigned r = row(f, tid, i);
+                            if (r >= tile.rows) continue;
+                            const unsigned dst = (first + r) * n + c;
+                            check(++visits[dst] == 1);
+                            for (unsigned p = 0; p < k; p += 64)
+                                for (unsigned b = 0; b < 2; ++b) {
+                                    const auto *bp = w + (p / 32 + b) * 17;
+                                    const float scale = std::ldexp(.5f, int(*bp) - 127);
+                                    for (unsigned h = 0; h < 2; ++h)
+                                        for (unsigned q = 0; q < 16; ++q)
+                                            got[dst] += x[(first + r) * k + p + b * 32 + h * 16 + q] *
+                                                (float(twice(bp[q + 1], h)) * scale);
+                                }
+                        }
+                    }
+                }
+            }
+        }
+        first += tile.rows;
+    }
+    for (unsigned v : visits) check(v == 1);
+    check(std::memcmp(ref.data(), got.data(), got.size() * sizeof(float)) == 0);
+}
+} // namespace
+
+int main() {
+    for (unsigned t : {1U, 16U, 32U, 48U, 64U, 80U, 96U, 112U, 225U}) verify(t);
+}
