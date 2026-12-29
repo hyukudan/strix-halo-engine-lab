@@ -17535,7 +17535,8 @@ inline int run_main(int argc, char **argv) {
     if (profile == "exact") {
         validate_exact_gdp();
         if (!dense_fmt_set) dense_fmt = DenseFmt::BF16;
-        if (!head_fmt_set) head_fmt = HeadFmt::BF16;
+        // Auto can otherwise select IU4 on paired ranks.
+        if (!head_fmt_set || head_fmt == HeadFmt::Auto) head_fmt = HeadFmt::BF16;
 #ifdef __HIPCC__
         if (!screen_bits_set) screen_bits = 8;
 #else
@@ -17567,6 +17568,7 @@ inline int run_main(int argc, char **argv) {
     } else {
         throw std::invalid_argument("invalid --profile (expected exact|fast|turbo): " + profile);
     }
+    nano_launch::validate_exact(profile, dense_fmt_name(dense_fmt), head_fmt_name(head_fmt));
     std::cout << "Profile: " << profile << " (dense_fmt=" << dense_fmt_name(dense_fmt)
               << ", head_fmt=" << head_fmt_name(head_fmt)
 #ifdef __HIPCC__

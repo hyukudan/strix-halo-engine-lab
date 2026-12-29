@@ -34,10 +34,12 @@ static_assert([] {
 }());
 
 template<class F>
-void rejects(F fn) {
+void rejects(F fn, std::string_view expected = {}) {
     try {
         fn();
-    } catch (const std::invalid_argument&) {
+    } catch (const std::invalid_argument& error) {
+        if (std::string_view(error.what()).find(expected) == std::string_view::npos)
+            throw std::logic_error("missing override name");
         return;
     }
     throw std::logic_error("expected invalid_argument");
@@ -52,6 +54,41 @@ void set_switch(const char* name, const char* value) {
 }
 
 int main() {
+    constexpr const char* quantized[] = {
+        "STRIX_NANO_MOE_Q8_1", "STRIX_NANO_T8_Q8_1", "STRIX_NANO_T16_Q8_1",
+        "STRIX_NANO_MULTI_Q8_1", "STRIX_NANO_Q8_FAST", "STRIX_NANO_T16_FP8",
+        "STRIX_NANO_DENSE_IU4A4"};
+    constexpr auto accum = "STRIX_NANO_FP8_FAST_ACCUM";
+    set_switch(accum, "");
+    for (auto name : quantized) set_switch(name, "");
+    validate_exact("exact");
+    for (auto name : quantized) {
+        for (auto value : {"0", "false", "off"}) {
+            set_switch(name, value);
+            validate_exact("exact");
+        }
+        for (auto value : {"1", "true", "on", "1junk"}) {
+            set_switch(name, value);
+            rejects([] { validate_exact("exact"); }, name);
+            validate_exact("fast");
+            validate_exact("turbo");
+        }
+        set_switch(name, "");
+    }
+    for (auto value : {"0", "1"}) {
+        set_switch(accum, value);
+        rejects([] { validate_exact("exact"); }, accum);
+        validate_exact("fast");
+        validate_exact("turbo");
+    }
+    set_switch(accum, "");
+    for (auto fmt : {"iu4", "q8_0"}) {
+        rejects([=] { validate_exact("exact", fmt, "bf16"); });
+        rejects([=] { validate_exact("exact", "bf16", fmt); });
+        validate_exact("fast", fmt, fmt);
+        validate_exact("turbo", fmt, fmt);
+    }
+
     static_assert(std::string_view(default_profile) == "turbo");
     for (auto dense : {"", "0", "1"}) {
         set_switch("STRIX_NANO_T16_Q8_1", dense);
