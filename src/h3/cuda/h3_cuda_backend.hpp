@@ -10,6 +10,7 @@
 
 #include "h3/block/host_ref.hpp"
 #include "h3/block/image_policy.hpp"
+#include "h3/cuda/sparse_tau.hpp"
 #include "strix/env_flags.hpp"
 
 namespace strix::h3::cuda {
@@ -50,7 +51,7 @@ inline float default_sparse_tau() {
     // Note: callers such as apps/h3_image_cuda_main.cpp:42 should initialize their default
     // from default_sparse_tau() rather than a hardcoded 0.90F literal so the env override takes effect.
     constexpr float kDefaultTau = 0.90F;
-    return strix::envcfg::number<float>("STRIX_H3_CUDA_SPARSE_TAU", kDefaultTau, 0.0F, 1.0F);
+    return strix::envcfg::number<float>("STRIX_H3_CUDA_SPARSE_TAU", kDefaultTau, kSparseTauMin, kSparseTauMax);
 }
 
 struct SparseOptions {
