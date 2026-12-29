@@ -1953,6 +1953,7 @@ int main(int argc, char **argv) try {
             if (!rot_lut_widths.empty())
                 fast_model.set_rot_lut_ts_widths(rot_lut_widths);
         }
+        fast_model.configure_pf_mxf8();
 
         std::unique_ptr<strix::tier::HintPriorRecorder> hint_recorder;
         if (!capture_hint_prior_path.empty() && !ts_bank) {

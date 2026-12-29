@@ -24,6 +24,7 @@
 #include "core/rot_lut225_device.hpp"
 #include "core/rot_lut275_device.hpp"
 #include "cuda/core/hybrid_rot_lut_cuda.cuh"
+#include "flash_mxf8.hpp"
 #include "nemochonk/reference.hpp"
 #include "ragged_bank.cuh"
 #include "spec/adaptive_mtp_planner.hpp"
@@ -2617,6 +2618,13 @@ inline void launch_mxfp4_multi_ts_pair(ts_dg_device_view view,
 // Native Blackwell sm_120a mxf8f6f4 (FP4xFP8) prefill path for Flash-422B
 // 2-matrix clamped ReLU(x)^2 experts. Opt-in via STRIX_F422_PF_MXF8=1.
 // ---------------------------------------------------------------------------
+// Read once at binding, from the same device image as the two kernel bodies.
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+static __device__ __constant__ int mxf8_native_image = 1;
+#else
+static __device__ __constant__ int mxf8_native_image = 0;
+#endif
+
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
 __device__ __forceinline__ unsigned mxf8_expand4(unsigned short value) {
     unsigned x = value;
@@ -2877,7 +2885,6 @@ class FlashFastCudaRunner {
     };
     gpu::GatedBank *ts_bank_ = nullptr;
     tier::HintPriorRecorder *hint_prior_recorder_ = nullptr;
-    std::vector<unsigned> h_capture_routes_;
     ts_dg_device_view ts_view_{};
     unsigned rot_lut_ts_bits_ = 0;
     TsExpertLayout ts_layout_{};
@@ -3410,21 +3417,7 @@ class FlashFastCudaRunner {
         }();
         return mode;
     }
-    static bool pf_mxf8_enabled() {
-        static const bool enabled = [] {
-            const char *v = strix::envcfg::lookup_unrecorded("STRIX_F422_PF_MXF8");
-            bool res = false;
-            if (v && *v && std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0) {
-                int dev = 0, major = 0;
-                if (cudaGetDevice(&dev) == cudaSuccess &&
-                    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess)
-                    res = (major >= 12);
-            }
-            strix::envcfg::record("STRIX_F422_PF_MXF8", v, res ? "1" : "0");
-            return res;
-        }();
-        return enabled;
-    }
+    bool pf_mxf8_enabled_ = false;
     // Opt-in prefill imma_walk gate for rot-lut275/325 (n_rows >= 8).
     // Default OFF so the existing MXFP4 prefill path is completely unchanged.
     static bool rotlut_imma_enabled() {
@@ -3450,6 +3443,8 @@ class FlashFastCudaRunner {
     }
     void launch_ts_expert(int g, unsigned eid, std::size_t w1_bytes, std::size_t w2_bytes, unsigned T = 1U) {
         const unsigned n_rows = exp_cnt_[eid];
+        if (!n_rows || n_rows > T)
+            throw std::runtime_error("flash_fast_cuda: invalid routed expert row count");
         const unsigned off = exp_off_[eid];
         const unsigned *toks_p = d_row_idx_.ptr + off;
         const unsigned *slots_p = d_slot_idx_.ptr + off;
@@ -3503,10 +3498,11 @@ class FlashFastCudaRunner {
                 case 7U: launch_mxfp4_multi_ts_pair<7U>(ts_view_, g, eid, d_z_.ptr, toks_p, slots_p, d_act_slots_.ptr, d_y_slots_.ptr, kClamp, stream_); break;
                 default: launch_mxfp4_multi_ts_pair<8U>(ts_view_, g, eid, d_z_.ptr, toks_p, slots_p, d_act_slots_.ptr, d_y_slots_.ptr, kClamp, stream_); break;
             }
-        } else if (n_rows > 8U && pf_mxf8_enabled()) {
+        } else if (mxf8::eligible(pf_mxf8_enabled_, n_rows)) {
             // Native sm_120a mxf8f6f4 (FP4xFP8) prefill path: zero BF16 weight expansion!
-            constexpr unsigned kMxf8Tiles = 4U;
-            constexpr unsigned kMxf8RowsPerBlk = 8U * kMxf8Tiles;
+            static_assert(kHidden >= kLatent && kHidden % 128U == 0 && kLatent % 128U == 0);
+            constexpr unsigned kMxf8Tiles = mxf8::tiles;
+            constexpr unsigned kMxf8RowsPerBlk = mxf8::rows_per_block;
             d_exp_x_q_.ensure(std::size_t(n_rows) * kHidden);
             d_exp_x_s_.ensure(std::size_t(n_rows) * (kHidden >> 5));
             d_exp_y_f32_.ensure(std::size_t(n_rows) * kHidden);
@@ -3584,7 +3580,20 @@ class FlashFastCudaRunner {
 
     // Prepare routing, counting-sort buckets, residency hit/miss split, and landing prefetch
     // for batched TierStream MoE (T > 1). Assumes route_batch_kernel has already been enqueued.
-    void prepare_ts_route_and_prefetch(unsigned ts_slot, int g, unsigned T) {
+    void record_ts_routes(unsigned ts_slot, unsigned T, const unsigned *ids, bool downloaded) {
+        if (!hint_prior_recorder_ || !ids || ts_slot >= hint_prior_recorder_->prior_layers()) return;
+        // Batched miss planning already downloaded the routes alongside the residency mask.
+        if (!downloaded) {
+            gpu::check(cudaMemcpyAsync(h_route_ids_.data(), d_route_ids_.ptr,
+                                       std::size_t(T) * kTopK * sizeof(unsigned), cudaMemcpyDeviceToHost, stream_));
+            gpu::check(cudaStreamSynchronize(stream_));
+        }
+        for (unsigned t = 0; t < T; ++t)
+            hint_prior_recorder_->record(static_cast<std::int32_t>(ids[t]), ts_slot,
+                std::span<const std::uint32_t>(h_route_ids_.data() + std::size_t(t) * kTopK, kTopK));
+    }
+
+    void prepare_ts_route_and_prefetch(unsigned ts_slot, int g, unsigned T, const unsigned *ids) {
         const auto th0 = std::chrono::steady_clock::now();
         const std::size_t total_routes = std::size_t(T) * kTopK;
         const unsigned first_u = ts_bank_->first_unit();
@@ -3599,6 +3608,8 @@ class FlashFastCudaRunner {
         gpu::check(cudaStreamSynchronize(stream_));
         const auto th_sync = std::chrono::steady_clock::now();
         prof_mh_sync_s_ += std::chrono::duration<double>(th_sync - th0).count();
+
+        record_ts_routes(ts_slot, T, ids, true);
 
         // Build unique sorted expert list & flat contiguous assignment arrays
         // via zero-alloc counting sort (1 H2D upload each instead of 512 tiny uploads!)
@@ -3910,20 +3921,8 @@ class FlashFastCudaRunner {
         else if (ts_bank_ && m.slot >= ts_slot_offset_) {
             const unsigned ts_slot = m.slot - ts_slot_offset_;
             const int g = ts_bank_->gated_layer(ts_slot);
-            if (hint_prior_recorder_ && token_ids && ts_slot < hint_prior_recorder_->prior_layers()) {
-                const std::size_t n_routes = std::size_t(T) * kTopK;
-                h_capture_routes_.resize(n_routes);
-                gpu::check(cudaMemcpyAsync(h_capture_routes_.data(), d_route_ids_.ptr,
-                                           n_routes * sizeof(unsigned), cudaMemcpyDeviceToHost, stream_));
-                gpu::check(cudaStreamSynchronize(stream_));
-                for (unsigned t = 0; t < T; ++t) {
-                    hint_prior_recorder_->record(
-                        static_cast<std::int32_t>(token_ids[t]), ts_slot,
-                        std::span<const std::uint32_t>(h_capture_routes_.data() + std::size_t(t) * kTopK,
-                                                       kTopK));
-                }
-            }
             if (T == 1U) {
+                record_ts_routes(ts_slot, T, token_ids, false);
                 if (ts_1pass_open_) {
                     ts_bank_->export_wait_layer(
                         ts_slot, reinterpret_cast<const int32_t *>(d_route_ids_.ptr), int(kTopK), stream_);
@@ -3951,7 +3950,7 @@ class FlashFastCudaRunner {
             } else {
                 // Batched prefill / MTP verify: route + residency hit/miss split + landing prefetch,
                 // then hit-first execution before holding only Host/File misses.
-                prepare_ts_route_and_prefetch(ts_slot, g, T);
+                prepare_ts_route_and_prefetch(ts_slot, g, T, token_ids);
                 run_ts_hits_then_misses(ts_slot, g, T);
             }
         }
@@ -4292,24 +4291,12 @@ class FlashFastCudaRunner {
                     route_batch_kernel<<<T, 32, 0, stream_>>>(
                         d_logits_.ptr, L.moe->router_biases.ptr, d_route_ids_.ptr, d_wts_.ptr, T);
                     prof_moe_proj_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
-                    if (hint_prior_recorder_ && ts_slot < hint_prior_recorder_->prior_layers()) {
-                        const std::size_t n_routes = std::size_t(T) * kTopK;
-                        h_capture_routes_.resize(n_routes);
-                        gpu::check(cudaMemcpyAsync(h_capture_routes_.data(), d_route_ids_.ptr,
-                                                   n_routes * sizeof(unsigned), cudaMemcpyDeviceToHost, stream_));
-                        gpu::check(cudaStreamSynchronize(stream_));
-                        for (unsigned t = 0; t < T; ++t) {
-                            hint_prior_recorder_->record(
-                                static_cast<std::int32_t>(ids[t]), ts_slot,
-                                std::span<const std::uint32_t>(h_capture_routes_.data() + std::size_t(t) * kTopK,
-                                                               kTopK));
-                        }
-                    }
                     if (ts_1pass_open_) {
+                        record_ts_routes(ts_slot, T, ids.data(), false);
                         ts_bank_->export_layer(
                             ts_slot, reinterpret_cast<const int32_t *>(d_route_ids_.ptr), int(T * kTopK), stream_);
                     } else {
-                        prepare_ts_route_and_prefetch(ts_slot, g, T);
+                        prepare_ts_route_and_prefetch(ts_slot, g, T, ids.data());
                     }
 
                     // Attention + FFN norm + shared_expert (queued on stream_, overlapping with TierStream fetch).
@@ -4602,6 +4589,32 @@ class FlashFastCudaRunner {
                 }
             }
         }
+    }
+    void configure_pf_mxf8() {
+        pf_mxf8_enabled_ = false;
+        if (!strix::envcfg::strict_flag("STRIX_F422_PF_MXF8", false)) return;
+        const bool planar = ts_bank_ && !rot_lut_ts_bits_;
+        int device = 0, major = 0, minor = 0, native = 0;
+        if (planar) {
+            // The incumbent planar kernels also address both matrices through part zero.
+            if (ts_view_.n_parts != 1U || !ts_view_.parts[0].base ||
+                reinterpret_cast<std::uintptr_t>(ts_view_.parts[0].base) % 16U ||
+                ts_view_.parts[0].stride < kExpertBytes || ts_view_.parts[0].stride % 16U)
+                throw std::runtime_error("STRIX_F422_PF_MXF8: invalid planar expert slot");
+            gpu::check(cudaGetDevice(&device));
+            gpu::check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+            gpu::check(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
+            if (major == 12 && minor == 0)
+                gpu::check(cudaMemcpyFromSymbol(&native, mxf8_native_image, sizeof(native)));
+        }
+        if (const char *why = mxf8::fallback(planar, major, minor, native != 0)) {
+            std::cerr << "flash_fast_cuda: STRIX_F422_PF_MXF8=1 effective=0 fallback=incumbent reason="
+                      << why << "\n";
+            return;
+        }
+        pf_mxf8_enabled_ = true;
+        std::cerr << "flash_fast_cuda: STRIX_F422_PF_MXF8=1 effective=1 experimental sm_120a"
+                     " expert_rows=9.." << mxf8::max_rows << " otherwise=incumbent\n";
     }
     void set_hint_prior_recorder(tier::HintPriorRecorder *recorder) noexcept {
         hint_prior_recorder_ = recorder;

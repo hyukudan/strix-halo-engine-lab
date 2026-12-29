@@ -700,6 +700,12 @@ if(BUILD_TESTING)
         add_test(NAME iu4_gdp6_tests COMMAND iu4_gdp6_tests)
     endif()
 
+    add_executable(flash_mxf8_tests tests/flash_mxf8_tests.cpp)
+    target_include_directories(flash_mxf8_tests PRIVATE include src)
+    target_compile_features(flash_mxf8_tests PRIVATE cxx_std_20)
+    strix_target_warnings(flash_mxf8_tests)
+    add_test(NAME flash_mxf8_tests COMMAND flash_mxf8_tests)
+
     add_executable(nemochonk_nano_prefill_tests tests/nemochonk_nano_prefill_tests.cpp)
     target_include_directories(nemochonk_nano_prefill_tests PRIVATE include src)
     target_compile_features(nemochonk_nano_prefill_tests PRIVATE cxx_std_20)

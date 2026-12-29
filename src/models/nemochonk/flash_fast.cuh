@@ -3463,6 +3463,15 @@ private:
         gdp_h_off_ = rank_ * gdp_heads_;
         gdp_g_dim_ = gdp_heads_ * 64U;
         dsa_q_heads_ = 32U / world_;
+        // Keep the published WMMA override explicit pending default qualification.
+        if (dsa_sel_wmma_en_ && dsa_q_heads_ != 16U && dsa_q_heads_ != 32U) {
+            std::cerr << "STRIX_F422_DSA_SEL_WMMA=1 effective=0 fallback=selected_fast"
+                         " requires 16 or 32 local heads, got " << dsa_q_heads_ << "\n";
+            dsa_sel_wmma_en_ = false;
+        } else if (dsa_sel_wmma_en_) {
+            std::cerr << "STRIX_F422_DSA_SEL_WMMA=1 effective=1 local_heads=" << dsa_q_heads_
+                      << " min_selected=64\n";
+        }
         dsa_q_h_off_ = rank_ * dsa_q_heads_;
         dsa_q_dim_ = dsa_q_heads_ * 256U;
         tp_dense_dim_ = 22528U / world_;
