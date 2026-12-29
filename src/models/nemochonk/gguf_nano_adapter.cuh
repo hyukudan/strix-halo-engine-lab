@@ -10846,6 +10846,7 @@ namespace gru = strix::spec::eagle3_gru;
 struct EagleDraft {
     gpu::Buffer<char> file{gru::bundle_bytes};
     gpu::Buffer<gru::Workspace> workspace{1};
+    gpu::Buffer<int> d_prev_token{1};
     gpu::Buffer<float> seed{gru::taps}, rows{4 * gru::taps};
     gru::Weights weights{};
 
@@ -16193,6 +16194,8 @@ struct NanoRunner {
         if (spec_timing) spec_timing->mark(0, stream);
         if (eagle) {
             gru::fuse_3taps(eagle->weights, eagle->workspace.p, eagle->seed.p, stream);
+            // Advance from hidden[t] with token[t] before drafting from the pending token.
+            gru::gru_step(eagle->weights, eagle->workspace.p, eagle->d_prev_token.p, stream);
             const int *input = reinterpret_cast<const int *>(d_token_id.p);
             for (unsigned k = 0; k < K; ++k) {
                 auto *output = reinterpret_cast<int *>(d_draft_ids.p + k);
@@ -18650,6 +18653,11 @@ inline int run_main(int argc, char **argv) {
         runner.ensure_gdp_snaps(mtp_draft + 1);
         unsigned h_draft[5]{}, h_target[6]{};
         strix::spec::Eagle3VerifyState overlay(generated.size(), max_tokens, set.cfg.eos_id);
+#ifndef __HIPCC__
+        if (use_eagle)
+            gpu::check(cudaMemcpyAsync(runner.eagle->d_prev_token.p, &prompt.back(), sizeof(unsigned),
+                                       cudaMemcpyHostToDevice, runner.stream));
+#endif
         strix::spec::AdaptiveMtpConfig ap_cfg;
         ap_cfg.max_k = mtp_draft;
         strix::spec::AdaptiveMtpPlanner mtp_planner(ap_cfg);
@@ -18757,6 +18765,9 @@ inline int run_main(int argc, char **argv) {
                 // overwrites rejected KV starting at the new position.
                 gpu::check(cudaMemcpyAsync(runner.eagle->seed.p, runner.eagle->rows.p + accepted * gru::taps,
                                            gru::taps * sizeof(float), cudaMemcpyDeviceToDevice, runner.stream));
+                const unsigned *consumed = accepted == 0 ? runner.d_token_id.p : runner.d_draft_ids.p + (accepted - 1);
+                gpu::check(cudaMemcpyAsync(runner.eagle->d_prev_token.p, consumed, sizeof(unsigned),
+                                           cudaMemcpyDeviceToDevice, runner.stream));
                 pos += accepted + 1;
                 continue;
             }
