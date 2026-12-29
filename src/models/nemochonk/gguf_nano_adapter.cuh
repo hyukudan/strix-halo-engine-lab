@@ -76,6 +76,7 @@
 #include "hip/core/attn_splitkv_hip.cuh"
 #include "hip/core/nano_slot_kernels_hip.cuh"
 #include "strix/hip/core/gdp_direct_pf.cuh"
+#include "strix/hip/core/hc_row_reduce.cuh"
 #include "strix/core/q8_fast_admission.hpp"
 #include "strix/core/q8_1_reuse_key.hpp"
 #include "moe_core/moe_q8_1.cuh"
@@ -6491,7 +6492,7 @@ __global__ void hc_write_add_read_rmsnorm_pair_batch_kernel(
     const float *__restrict__ a_b, const float *__restrict__ b_b,
     const float *__restrict__ w_read0, const float *__restrict__ gain0, float *__restrict__ dst0_b,
     const float *__restrict__ w_read1, const float *__restrict__ gain1, float *__restrict__ dst1_b,
-    unsigned H, unsigned n_lanes, float eps) {
+    unsigned H, unsigned n_lanes, float eps, [[maybe_unused]] bool one_barrier = false) {
     __shared__ float smem0[32];
     __shared__ float smem1[32];
     const unsigned t = blockIdx.x;
@@ -6551,8 +6552,20 @@ __global__ void hc_write_add_read_rmsnorm_pair_batch_kernel(
                 ss1 = fmaf(v1[i].x, v1[i].x, fmaf(v1[i].y, v1[i].y, fmaf(v1[i].z, v1[i].z, fmaf(v1[i].w, v1[i].w, ss1))));
             }
         }
-        const float inv0 = rsqrtf(block_sum(ss0, smem0) / 3072.f + eps);
-        const float inv1 = w_read1 ? rsqrtf(block_sum(ss1, smem1) / 3072.f + eps) : 0.f;
+#ifdef __HIPCC__
+        if (one_barrier) {
+            if (w_read1)
+                strix::hip::core::hc::reduce_row256<true>(ss0, ss1, smem0, smem1);
+            else
+                strix::hip::core::hc::reduce_row256<false>(ss0, ss1, smem0, nullptr);
+        } else
+#endif
+        {
+            ss0 = block_sum(ss0, smem0);
+            if (w_read1) ss1 = block_sum(ss1, smem1);
+        }
+        const float inv0 = rsqrtf(ss0 / 3072.f + eps);
+        const float inv1 = w_read1 ? rsqrtf(ss1 / 3072.f + eps) : 0.f;
         const float4 *g0 = reinterpret_cast<const float4 *>(gain0);
         const float4 *g1 = gain1 ? reinterpret_cast<const float4 *>(gain1) : nullptr;
         float4 *d0 = reinterpret_cast<float4 *>(dst0);
@@ -6611,7 +6624,8 @@ __global__ void hc_write_add_read_rmsnorm_batch_kernel(float *__restrict__ lanes
                                                        float *__restrict__ dst_b,
                                                        unsigned H, unsigned n_lanes, float eps
 #ifdef __HIPCC__
-                                                       , _Float16 *__restrict__ fp16_out = nullptr
+                                                       , _Float16 *__restrict__ fp16_out = nullptr,
+                                                       bool one_barrier = false
 #endif
                                                        ) {
     __shared__ float smem[32];
@@ -6658,7 +6672,14 @@ __global__ void hc_write_add_read_rmsnorm_batch_kernel(float *__restrict__ lanes
                                wr0 * n0.w + wr1 * n1.w + wr2 * n2.w);
             ss = fmaf(v[i].x, v[i].x, fmaf(v[i].y, v[i].y, fmaf(v[i].z, v[i].z, fmaf(v[i].w, v[i].w, ss))));
         }
-        const float inv = rsqrtf(block_sum(ss, smem) / 3072.f + eps);
+#ifdef __HIPCC__
+        if (one_barrier) {
+            float unused = 0.f;
+            strix::hip::core::hc::reduce_row256<false>(ss, unused, smem, nullptr);
+        } else
+#endif
+            ss = block_sum(ss, smem);
+        const float inv = rsqrtf(ss / 3072.f + eps);
 #pragma unroll
         for (int i = 0; i < 3; ++i) {
             const unsigned idx = threadIdx.x + unsigned(i) * 256U;
@@ -11101,6 +11122,7 @@ struct NanoRunner {
     bool tp2_gdp = false;
     bool tp2_attn = false;
     bool tp2_moe = false;
+    bool hc_one_barrier = false;
     bool window_ring_mode = false;
     unsigned local_gdp_heads = 24U;
     unsigned local_attn_heads = 16U;
@@ -14097,7 +14119,7 @@ struct NanoRunner {
             }
             hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
-                pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst);
+                pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst, hc_one_barrier);
 #else
             hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
@@ -14464,7 +14486,7 @@ struct NanoRunner {
             }
             hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
-                pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst);
+                pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst, hc_one_barrier);
 #else
             hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
@@ -14552,7 +14574,7 @@ struct NanoRunner {
             hc_write_add_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
                 pf.y->p, nullptr, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
-                cfg.hidden, cfg.hc_count, cfg.rms_eps);
+                cfg.hidden, cfg.hc_count, cfg.rms_eps, hc_one_barrier);
         } else {
             hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"), pf.y->p,
@@ -14607,7 +14629,7 @@ struct NanoRunner {
             hc_write_add_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
                 up, pf.shexp_out->p, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
-                cfg.hidden, cfg.hc_count, cfg.rms_eps);
+                cfg.hidden, cfg.hc_count, cfg.rms_eps, hc_one_barrier);
         } else {
             hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
@@ -16191,7 +16213,7 @@ struct NanoRunner {
                                              : nullptr;
                     hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                         pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
-                        pf.y->p, next_wr, next_gn, next_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst);
+                        pf.y->p, next_wr, next_gn, next_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst, hc_one_barrier);
                     if (is_gdp_l) pf_prof.gdp_out_ms += prof_mark();
                     else pf_prof.attn_out_ms += prof_mark();
                 };
@@ -16199,7 +16221,7 @@ struct NanoRunner {
                 ep2_exchange_i8_prefill(pf.y->p, n_ep_mix, mix_tag, next_ep_bytes(l, T, 0));
                 hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                     pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
-                    pf.y->p, next_wr, next_gn, next_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps);
+                    pf.y->p, next_wr, next_gn, next_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, nullptr, hc_one_barrier);
                 if (is_gdp_l) pf_prof.gdp_out_ms += prof_mark();
                 else pf_prof.attn_out_ms += prof_mark();
             }
@@ -18620,6 +18642,8 @@ inline int run_main(int argc, char **argv) {
 #endif
 #ifdef __HIPCC__
     runner.init_q8_fast(profile, dense_fmt, prop);
+    runner.hc_one_barrier = profile == "turbo" && set.cfg.hidden == 3072U && set.cfg.hc_count == 3U &&
+                            strix::envcfg::flag("STRIX_NANO_HC_ONE_BARRIER", false) && is_gfx1151_wave32();
     runner.dense_regw = profile == "turbo" && strix::envcfg::flag("STRIX_NANO_DENSE_REGW", false) &&
                         is_gfx1151_wave32() &&
                         strix::core::f16_dense_tall::iu4a16::regw::image_available<flash_w4a16::RmIu4View>();
@@ -18671,6 +18695,7 @@ inline int run_main(int argc, char **argv) {
                   << " mapped_decode_join=" << (mapped_join ? "on" : "off")
                   << " wmma_decode=" << (wmma_decode_enabled() ? "on" : "off")
                   << " gdp_fp16=" << (gdp_fp16_enabled() ? "on" : "off")
+                  << " hc_one_barrier=" << (runner.hc_one_barrier ? "on" : "off")
                   << " hc_f16_out=" << (hc_f16_out ? "on" : "off")
                   << " window_ring=" << (runner.window_ring_mode ? "on" : "off")
                   << " bf16_band128=" << (band128_active ? "on" : "off") << "\n";
