@@ -24,7 +24,7 @@ void capacity_tests() {
         const auto p = plan(r.layout, r.reserve);
         assert(p.slots() == r.slots);
         assert(std::lround(10000 * p.coverage()) == r.percent100);
-        assert(std::lround(p.overflow_bytes() / 1e7) == r.gb100);
+        assert(std::lround(static_cast<double>(p.overflow_bytes()) / 1e7) == r.gb100);
         Bytes totals[2]{};
         for (Bytes l = 0; l < moe_layers; ++l)
             for (Bytes h = 0; h < heads; ++h) {
