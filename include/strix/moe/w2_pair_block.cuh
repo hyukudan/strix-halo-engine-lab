@@ -20,19 +20,6 @@ namespace w2_pair_detail {
 #define STRIX_W2_INLINE inline
 #endif
 
-// Resident row-major B17 and SoA both store split-half pairs contiguously.
-STRIX_W2_INLINE std::uint8_t load_pairs(std::uint8_t* dst, const std::uint8_t* codes,
-                                        const std::uint8_t* exps, std::size_t idx, unsigned mask) {
-    const auto* src = codes + (exps ? idx*16 : idx*17 + 1);
-    if (mask == 0xffffU) {
-        for (unsigned j = 0; j < 16; ++j) dst[j] = src[j];
-    } else {
-        for (unsigned j = 0; j < 16; ++j)
-            dst[j] = (mask & (1U << j)) ? src[j] : 0;
-    }
-    return exps ? exps[idx] : src[-1];
-}
-
 STRIX_W2_INLINE float value(std::uint8_t code) {
 #if defined(__HIPCC__)
     return sparse_w2_hip_detail::decode_e2m1(code);
