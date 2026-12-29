@@ -53,6 +53,12 @@ constexpr MtpDefaults mtp_defaults(std::string_view profile, unsigned slots, boo
     return {eligible, disabled ? 0U : (eligible && !depth_set ? 1U : depth)};
 }
 
+// Limit the experimental HTTP route to the widths covered by the host fixture.
+constexpr bool http_mtp_eligible(std::string_view profile, unsigned slots, bool disabled, bool multislot_k1) {
+    return mtp_defaults(profile, slots, disabled, false, 0U).discover &&
+           (slots == 1U || (multislot_k1 && slots <= 8U));
+}
+
 inline void validate_drafts(std::string_view profile, unsigned slots, unsigned depth) {
     if (depth > 5) throw std::invalid_argument("--mtp-draft must be in [0, 5]");
     if (slots > 1 && depth > 1)
