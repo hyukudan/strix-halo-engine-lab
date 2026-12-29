@@ -19,6 +19,7 @@
 #include "strix/ds41_k2_slim.hpp"
 #include "strix/hip_ds41_k2_experts.hpp"
 #include "deepseek41/serve/ds41_strix.hpp"
+#include "deepseek41/window_drain.hpp"
 #include "strix/hip_rot_lut_launcher.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "device/hip_cost_identity.hpp"
@@ -537,10 +538,6 @@ std::uint32_t k2_prefill_rows(const PrefillOptions& o) {
 // are independent in the MoE: the same bits; fewer expert reads per pass above 4,096 rows).
 // STRIX_DS41_PREFILL_JOINT_LAYER (default 1; 0 off): the joint expert pass when the LAYER's rows are at most
 // STRIX_DS41_PREFILL_JOINT_LAYER_ROWS (default 1024; ds41::moe_joint_layer), besides the prompt rule T <= joint_max_rows.
-// STRIX_DS41_PREFILL_WINDOW_DRAIN (default 0 on main-stream slabs, 1 on lanes).
-// Bit 1 drains the main stream and the lanes before a chunk's windows,
-// bit 2 after them. With
-// the main stream drained, the lanes' wait on chunk_ready is already satisfied when their window launches are queued.
 std::uint32_t split_threshold(const PrefillOptions& options) {
     if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_SPLIT_MIN_ROWS"); v != nullptr && *v != 0)
         return static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
@@ -600,7 +597,6 @@ std::uint32_t prefill_joint_layer_rows() { return strix::envcfg::number<std::uin
 // The bounded run therefore keeps every decoder row from the cut.
 std::uint32_t prefill_decoder_replay_rows() { return strix::envcfg::number<std::uint32_t>("STRIX_DS41_DECODER_REPLAY", 0U, 0U, 65536U); }
 bool prefill_decoder_replay_oracle() { return strix::envcfg::flag("STRIX_DS41_DECODER_REPLAY_ORACLE", false, strix::EnvFlagMatch::exact); }
-unsigned prefill_window_drain(bool slab) { return strix::envcfg::number<unsigned>("STRIX_DS41_PREFILL_WINDOW_DRAIN", slab ? 0U : 1U, 0U, 3U); }
 // STRIX_DS41_PREFILL_KV16_REUSE (read per call; default on, =0 off): a sequence's BF16 mirror of the compressed KV
 // entries is converted once per (KV source layer, entries) and reused by the layers that read that source, instead of
 // once per reading layer (strix/ds41_kv16_mirror.hpp; launches only, the same mirror bytes)
@@ -4478,10 +4474,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     t_part = std::chrono::steady_clock::now();
                 };
                 // window drain (bitwise, schedule only): the --timing synchronisation at the window loop's edges
-                const bool slab_stream = W >= 64U;
-                const unsigned window_drain = m.options.timing ? 0U : prefill_window_drain(slab_stream);
+                const auto windows = window_policy(W, m.options.timing);
+                const bool slab_stream = windows.slab_stream;
                 const auto drain_windows = [&](unsigned bit) {
-                    if ((window_drain & bit) == 0U) return;
+                    if ((windows.drain_mask & bit) == 0U) return;
                     check(hipStreamSynchronize(st), "window drain");
                     for (auto& ln : m.lanes) check(hipStreamSynchronize(ln.stream), "window drain");
                 };
