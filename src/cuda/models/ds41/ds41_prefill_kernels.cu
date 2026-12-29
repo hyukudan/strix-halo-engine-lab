@@ -37,9 +37,6 @@ void enqueue_lane_dot_impl(const LaneDotView& v, cudaStream_t stream, bool pdl) 
                     (reinterpret_cast<std::uintptr_t>(job.weight) & 15U) == 0 && (reinterpret_cast<std::uintptr_t>(job.x) & 15U) == 0,
                 "lane dot: width % 128, 16-byte aligned weight and x rows");
     }
-    std::uint64_t tiles = 0;
-    for (std::uint32_t j = 0; j < v.job_count; ++j) tiles += (v.jobs[j].count + 31U) / 32U;
-    require(tiles <= 65535U, "lane dot: output tiles");
     const bool rs = v.epilogue == Epilogue::router_score;
     if (v.type == WeightType::f16) {
         if (rs) STRIX_CUDA_CHECK((dense::launch_lane_dot<std::uint16_t, RouterScore>(v.jobs, v.job_count, v.rows, stream)));
