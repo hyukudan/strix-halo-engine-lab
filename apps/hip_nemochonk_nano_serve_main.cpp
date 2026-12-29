@@ -323,7 +323,7 @@ void print_usage(std::ostream& out) {
         << "  --profile <exact|fast|turbo> Profile tier (default: " << nano_launch::default_profile << ")\n"
         << "  --ctx <tokens>            Context capacity (default: 8192)\n"
         << "  --slots <n>               Concurrent HTTP decode slots, 1..64 (default: 1 = serial)\n"
-        << "  --prefill-chunk <tokens>  Prefill chunk size (default: 4096 if >=5 GiB free VRAM, else 2048, capped at --ctx)\n"
+        << "  --prefill-chunk <tokens>  Prefill chunk size (default: 8192 on gfx1151 with ctx >=8192 and >=16 GiB free, else 4096 if >=5 GiB free, else 2048, capped at --ctx)\n"
         << "  --max-tokens <tokens>     Default max_tokens (default: 256)\n"
         << "  --max-queue <n>           Queue depth cap (default: 64)\n"
         << "  --dense-fmt <fmt>         Dense weight format override\n"
@@ -428,14 +428,16 @@ ServeOptions parse_args(int argc, char** argv) {
 void apply_default_prefill_chunk(gn::NanoRunner& runner, unsigned ctx, bool prefill_chunk_set) {
 #ifdef __HIPCC__
     constexpr auto backend = nano_launch::Backend::hip;
+    const bool large_chunk_target = !prefill_chunk_set && gn::is_gfx1151_wave32();
 #else
     constexpr auto backend = nano_launch::Backend::cuda;
+    constexpr bool large_chunk_target = false;
 #endif
     std::size_t free_b = 0, total_b = 0;
     if (!prefill_chunk_set && runner.ep_world == 1U)
         gpu::check(STRIX_NANO_SERVE_API(MemGetInfo)(&free_b, &total_b));
     runner.prefill_chunk = nano_launch::prefill_chunk(
-        backend, runner.ep_world, ctx, free_b, prefill_chunk_set, runner.prefill_chunk);
+        backend, runner.ep_world, ctx, free_b, prefill_chunk_set, runner.prefill_chunk, large_chunk_target);
     if (!prefill_chunk_set && runner.ep_world == 1U && ctx > runner.prefill_chunk &&
         runner.prefill_chunk == nano_launch::base_chunk)
         std::cerr << "strix serve: nemochonk nano prefill_chunk falling back to " << runner.prefill_chunk

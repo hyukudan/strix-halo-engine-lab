@@ -78,27 +78,6 @@ __device__ __forceinline__ std::uint32_t w4_mxfp4_pair_f16(std::uint32_t word, u
 // Helper: F32 -> x16_tiles conversion (matches f16_dense_tall::X16Cols contract)
 // x16 layout: (k / 64 * rows + r) * 64 + k % 64
 // ============================================================================
-__global__ void f32_to_x16_tiles_kernel(const float *__restrict__ x,
-                                        _Float16 *__restrict__ xt,
-                                        unsigned rows, unsigned in) {
-    const unsigned groups = in >> 6; // in / 64
-    const unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const unsigned total = rows * groups;
-    if (idx >= total) return;
-    const unsigned r = idx / groups;
-    const unsigned g = idx - r * groups;
-    const float *src = x + std::size_t(r) * in + (g << 6);
-    _Float16 *dst = xt + (std::size_t(g) * rows + r) * 64U;
-#pragma unroll
-    for (unsigned i = 0; i < 64U; i += 4U) {
-        const float4 v = *reinterpret_cast<const float4 *>(src + i);
-        dst[i + 0U] = static_cast<_Float16>(v.x);
-        dst[i + 1U] = static_cast<_Float16>(v.y);
-        dst[i + 2U] = static_cast<_Float16>(v.z);
-        dst[i + 3U] = static_cast<_Float16>(v.w);
-    }
-}
-
 __global__ void gather_f32_to_x16_tiles_kernel(const float *__restrict__ x,
                                                const unsigned *__restrict__ tok_idx,
                                                _Float16 *__restrict__ xt,
@@ -142,8 +121,7 @@ __global__ void f16_rm_to_x16_tiles_kernel(const _Float16 *__restrict__ x,
 }
 
 inline void enqueue_f32_to_x16(const float *x, _Float16 *xt, unsigned rows, unsigned in, hipStream_t stream) {
-    const unsigned total = rows * (in >> 6);
-    f32_to_x16_tiles_kernel<<<(total + 255U) / 256U, 256, 0, stream>>>(x, xt, rows, in);
+    f16t::enqueue_x16_tiles<f16t::TileRne4>(x, xt, rows, in, stream);
 }
 
 inline void enqueue_gather_f32_to_x16(const float *x, const unsigned *tok_idx, _Float16 *xt,
