@@ -92,6 +92,9 @@ inline std::array<float, 128> rope(sequence::Row row) {
 struct Job {
     fs::path model, prompt, vae, out, ffmpeg;
     int width = 512, height = 512, frames = 17, device = 0;
+    fs::path rank_pack_dir;
+    int cache_vram_gib = -1, cache_ram_gib = -1, io_threads = 8;
+    bool io_unbuffered = true, stats = false;
     ModelConfig config;
     std::vector<float> text;
     sequence::Builder sequence() const {
