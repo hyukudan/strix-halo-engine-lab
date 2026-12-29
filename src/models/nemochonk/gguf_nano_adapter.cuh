@@ -11481,9 +11481,19 @@ struct NanoRunner {
     } pf;
 
     bool split_kv_ready(unsigned head_dim, unsigned rows) const {
-        return split_kv_enabled && head_dim == strix::attn_core::split_decode::kHeadDim &&
+        if (!split_kv_enabled) return false;
+        const bool ready = head_dim == strix::attn_core::split_decode::kHeadDim &&
                rows <= pf.attn_splitkv_cap_t && pf.attn_splitkv_m && pf.attn_splitkv_m->p &&
                pf.attn_splitkv_l && pf.attn_splitkv_l->p && pf.attn_splitkv_o && pf.attn_splitkv_o->p;
+        if (!ready) {
+            static std::once_flag warned;
+            std::call_once(warned, [&] {
+                std::cerr << "warning: split-KV unavailable for " << rows
+                          << " rows (capacity " << pf.attn_splitkv_cap_t
+                          << ", head_dim " << head_dim << "), using whole-row attention\n";
+            });
+        }
+        return ready;
     }
 
 #ifndef __HIPCC__
@@ -11746,7 +11756,7 @@ struct NanoRunner {
 #endif
         // Merge coefficient sharing is independent of split-KV admission.
         if (split_kv_enabled && cfg.head_dim == strix::attn_core::split_decode::kHeadDim) {
-            const unsigned t_sk = std::min<unsigned>(max_t, 16U);
+            const unsigned t_sk = std::min<unsigned>(max_t, 64U);
 #ifdef __HIPCC__
             constexpr unsigned max_splits = strix::hip::core::attn_splitkv::kMaxSplits;
 #else
@@ -13950,10 +13960,26 @@ struct NanoRunner {
             gpu::check(STRIX_GN_API(GetLastError)());
         } else {
             if (!multislot && split_kv_ready(ac.d, T)) {
-                strix::attn_core::split_decode::launch_splitkv_d256(
-                    ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
-                    pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
-                    d_pos0, AH, T, strix::attn_core::split_decode::kDefaultSplits, stream);
+#ifdef __HIPCC__
+                namespace sk = strix::hip::core::attn_splitkv;
+#else
+                namespace sk = strix::cuda::core::attn_splitkv;
+#endif
+                // Only the shared launcher honors explicit attention overrides, including zero.
+                static const bool shared_override =
+                    strix::envcfg::lookup_unrecorded("STRIX_ATTN_ALPHA_SKIP") != nullptr ||
+                    strix::envcfg::lookup_unrecorded("STRIX_ATTN_SPLIT_MERGE_SHARE") != nullptr;
+                if (shared_override) {
+                    strix::attn_core::split_decode::launch_splitkv_d256(
+                        ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
+                        pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
+                        d_pos0, AH, T, strix::attn_core::split_decode::kDefaultSplits, stream);
+                } else {
+                    sk::launch_splitkv_d256(
+                        ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
+                        pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
+                        d_pos0, AH, T, sk::kDefaultSplits, stream);
+                }
             } else if (strix::envcfg::attn_alpha_skip()) {
                 attn_prefill_dense_batch_dev_kernel<true><<<dim3(AH, T), 256, ac.d * sizeof(float), stream>>>(
                     ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, AH, ac.d);
@@ -15202,9 +15228,7 @@ struct NanoRunner {
             }
         }
 
-        prof_start();
-        launch_matmat(p + "ffn_latent_up.weight", pf.moe_mixed->p, pf.moe_up->p, T, cfg.latent, cfg.hidden);
-        prof_dec_mark(&dec_prof.moe_lat_up_ms);
+        // Join before latent-up can reuse the shared FFN's verify_q8 scratch.
         if (shexp_async) {
 #if defined(__HIPCC__) && defined(STRIX_NANO_HAS_BLAS)
             const auto done = T == 4U ? cublas.moe_join_ev[0] : cublas.shexp_join;
@@ -15213,7 +15237,11 @@ struct NanoRunner {
             gpu::check(STRIX_GN_API(EventRecord)(cublas.moe_join_ev[0], cublas.moe_streams[0]));
             gpu::check(STRIX_GN_API(StreamWaitEvent)(stream, cublas.moe_join_ev[0], 0));
 #endif
-        } else if (!shexp_done_pre_ep) {
+        }
+        prof_start();
+        launch_matmat(p + "ffn_latent_up.weight", pf.moe_mixed->p, pf.moe_up->p, T, cfg.latent, cfg.hidden);
+        prof_dec_mark(&dec_prof.moe_lat_up_ms);
+        if (!shexp_async && !shexp_done_pre_ep) {
 #ifdef __HIPCC__
         static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
         static const bool use_dense_a4w4 = dense_iu4a4_enabled();
@@ -18041,7 +18069,9 @@ inline int run_main(int argc, char **argv) {
         runner.plan_ep_prefill();
     }
 #endif
-    runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, std::max(mtp_draft + 1, concurrency * (mtp_draft > 0U ? 2U : 1U))));
+    const unsigned max_verify_rows = std::max(mtp_draft + 1U, concurrency * (mtp_draft > 0U ? 2U : 1U));
+    runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, max_verify_rows));
+    const bool verify_split_kv = runner.split_kv_ready(runner.cfg.head_dim, max_verify_rows);
     if (concurrency > 1U) runner.init_multislot(concurrency, mtp_draft > 0U && runner.mtp_drafter != nullptr);
 #ifndef __HIPCC__
     runner.preconfigure_cuda_dyn_smem();
@@ -18059,7 +18089,7 @@ inline int run_main(int argc, char **argv) {
     std::cout << std::fixed << std::setprecision(2) << "Loaded "
               << (double(runner.store.total_bytes) / double(1ULL << 30)) << " GiB in " << load_s
               << " s | chunk=" << runner.prefill_chunk
-              << " split_kv=" << (runner.split_kv_ready(runner.cfg.head_dim, 1U) ? "on" : "off")
+              << " split_kv=" << (verify_split_kv ? "on" : "off")
               << " graph=" << (!use_graph ? "off" :
                   (concurrency > 1U && !multislot_graph_ok ? "off(paired-multislot)" : "on"))
               << " concurrency=" << concurrency
@@ -18540,7 +18570,7 @@ inline int run_main(int argc, char **argv) {
                                       "|prof=" + profile +
                                       "|dfmt=" + dense_fmt_name(dense_fmt) +
                                       "|hfmt=" + head_fmt_name(head_fmt) +
-                                      "|split_kv=" + std::to_string(runner.split_kv_ready(runner.cfg.head_dim, 1U) ? 1 : 0) +
+                                      "|split_kv=" + std::to_string(verify_split_kv ? 1 : 0) +
                                       "|skip_idx=" + std::to_string(runner.skip_indexer ? 1 : 0) +
                                       "|W=" + std::to_string(chunk) +
                                       "|P=" + std::to_string(prompt.size());
@@ -18950,7 +18980,7 @@ inline int run_main(int argc, char **argv) {
                                                      STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
                 gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
                 generated.push_back(next_id);
-                if (use_external) emit_tok(next_id);
+                emit_tok(next_id);
                 if (mtp_adaptive) {
                     mtp_planner.observe_acceptance(0U, 0U);
                     ++pos;
