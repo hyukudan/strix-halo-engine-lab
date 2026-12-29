@@ -1508,12 +1508,10 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             if (m.decode_wire_fmt != xport::ExchangeFormat::f32)
                 m.decode_pair_join = xport::hip::PackedPairJoin("ds41", m.decode_wire_fmt);
         }
+        const auto requested_chunks = ::strix::envcfg::number<std::uint32_t>(
+            "STRIX_DS41_HALF_SUM_CHUNKS", 1U, 1U, Impl::max_half_sum_chunks);
         if (m.decode_xport) {
-            // STRIX_DS41_HALF_SUM_CHUNKS: the same chunk count on both ranks (each chunk is a message of the pair's
-            // sequence), else one message as before. At most the Channel's depth (four slots) is ever outstanding.
-            // Packed wire (e.g. bf16) sends a single frame and ignores HALF_SUM_CHUNKS.
-            const auto requested_chunks = ::strix::envcfg::number<std::uint32_t>("STRIX_DS41_HALF_SUM_CHUNKS", 1U, 1U,
-                                                                                  Impl::max_half_sum_chunks);
+            // Each chunk consumes a Channel slot and a message in the pair's sequence.
             const std::byte local_chunks{static_cast<unsigned char>(requested_chunks)};
             std::byte peer_chunks{};
             options.communicator->exchange_host({&local_chunks, 1U}, {&peer_chunks, 1U},
@@ -1526,10 +1524,16 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                                  requested_chunks, xport::exchange_format_name(m.decode_wire_fmt));
             } else {
                 m.half_sum_chunks = local_chunks == peer_chunks ? requested_chunks : 1U;
-                if (requested_chunks != 1U || m.half_sum_chunks != 1U)
+                if (local_chunks != peer_chunks)
+                    std::fprintf(stderr, "ds41 decode half-sum chunks: requested=%u effective=1 (peer requested=%u)\n",
+                                 requested_chunks, static_cast<unsigned>(peer_chunks));
+                else if (requested_chunks != 1U)
                     std::fprintf(stderr, "ds41 decode half-sum chunks: requested=%u effective=%u\n", requested_chunks,
                                  m.half_sum_chunks);
             }
+        } else if (requested_chunks != 1U) {
+            std::fprintf(stderr, "ds41 decode half-sum chunks: requested=%u effective=1 (requires decode Channel)\n",
+                         requested_chunks);
         }
         if (requested_channel || m.decode_xport || m.decode_wire_fmt != xport::ExchangeFormat::f32)
             std::fprintf(stderr, "ds41 decode xport: requested=%s effective=%s eager=%s wire=%s cap=%zu\n",

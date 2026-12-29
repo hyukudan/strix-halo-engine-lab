@@ -271,6 +271,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_TOUCH_BATCH", PrefillLeverClass::cached},
     {"STRIX_DS41_TP_DOWN", PrefillLeverClass::reload},
     {"STRIX_DS41_TP_DOWN_FORM", PrefillLeverClass::reload},
+    {"STRIX_DS41_TP_DOWN_MAX_ROWS", PrefillLeverClass::reload},
     {"STRIX_DS41_TRELLIS", PrefillLeverClass::reload},
     {"STRIX_DS41_TRELLIS_DENSE_FULL", PrefillLeverClass::reload},  // selects the dense plan at load
     {"STRIX_DS41_TRELLIS_HEADOUT", PrefillLeverClass::reload},  // baked into the plan at load (m.headout)

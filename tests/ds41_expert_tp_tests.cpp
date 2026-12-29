@@ -203,6 +203,15 @@ void test_product(std::mt19937& rng) {
 }  // namespace
 
 int main() {
+    for (const auto rows : {1U, 6U, 8U, 16U, 64U})
+        expect(tp::admit_tp_down(1, tp::half, rows, 0U), "uncapped TP down");
+    expect(tp::admit_tp_down(1, tp::half, 5U, 6U), "below row cap");
+    expect(tp::admit_tp_down(1, tp::half, 6U, 6U), "inclusive row cap");
+    for (const auto rows : {7U, 8U, 16U})
+        expect(!tp::admit_tp_down(1, tp::half, rows, 6U), "above row cap");
+    expect(!tp::admit_tp_down(0, tp::half, 6U, 6U), "master off wins");
+    expect(!tp::admit_tp_down(1, tp::inter, 6U, 6U), "full width refused");
+    expect(!tp::admit_tp_down(1, tp::half, 0U, 0U), "empty launch refused");
     std::mt19937 rng(1152);
     test_shard_borrow();
     test_orders();

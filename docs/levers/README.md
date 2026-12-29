@@ -870,6 +870,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_TIER_HITS_FIRST` | flag | off | exact | `docs/engine/cuda-backend.md` |
 | `STRIX_DS41_TIER_REVERT_UNUSED` | flag | off | exact | `docs/models/deepseek-v4.1/rtx-standalone.md` |
 | `STRIX_DS41_TOUCH_BATCH` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
+| `STRIX_DS41_TP_DOWN_MAX_ROWS` | number | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_TRELLIS` | text | site | unclassified | `docs/deployment.es.md` |
 | `STRIX_DS41_TRELLIS_DENSE_FULL` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_TRELLIS_HEADOUT` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |

@@ -57,6 +57,7 @@ struct MoeKernelTuning {
     // shape.
     int tp_down = 1;
     int tp_down_form = -1;
+    std::uint32_t tp_down_max_rows = 0;
 };
 MoeKernelTuning& moe_kernel_tuning();
 
