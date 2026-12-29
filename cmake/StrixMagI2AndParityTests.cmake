@@ -30,6 +30,13 @@ if(BUILD_TESTING)
     endif()
 
     strix_add_cpu_contract_test(magi2_shard_verify_tests)
+    strix_add_cpu_contract_test(magi2_safetensors_loader_tests)
+    set(STRIX_MAGI2_CHECKPOINT_DIR "" CACHE PATH "Optional MAGI-2 header scan directory")
+    if(STRIX_MAGI2_CHECKPOINT_DIR)
+        add_test(NAME magi2_safetensors_header_scan
+                 COMMAND magi2_safetensors_loader_tests "${STRIX_MAGI2_CHECKPOINT_DIR}")
+        set_tests_properties(magi2_safetensors_header_scan PROPERTIES LABELS cpu)
+    endif()
     strix_add_cpu_contract_test(nano_draft_v2_loader_tests)
     # The loader uses interop fixtures, while the runtime reads exported weights.
     set(STRIX_NANO_DFLASH_FIXTURE_DIR "" CACHE PATH "Nano DFlash loader interop fixtures")
