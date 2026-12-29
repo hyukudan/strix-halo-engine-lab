@@ -13,7 +13,7 @@ from magi2_validate_e2e import KEYS, MODES, PAYLOAD, check_plan
 
 parser = argparse.ArgumentParser(prog="magi2_strix_plan_matrix.sh")
 parser.add_argument("--cli", default="strix-magi2-cli")
-parser.add_argument("--reserve-gib", type=int, default=12)
+parser.add_argument("--reserve-gib", type=int, default=7)
 args = parser.parse_args()
 reserve = args.reserve_gib
 os.environ.pop("STRIX_MAGI2_CONFIG_JSON", None)
@@ -22,7 +22,7 @@ cmd = [args.cli, "--print-plan", "--dry-run", "--reserve-gib", str(reserve)]
 for key, value in paths.items():
     cmd.extend(["--" + key.replace("_", "-"), value])
 
-print(f"CPU plan, {reserve} GiB reserved/rank | DESIGN.md whole-slot estimates")
+print(f"CPU plan, {reserve} GiB reserved/rank | GTT whole-slot estimates")
 print("mode topology     slots  design  coverage  overflow GB  lifecycle")
 for mode in MODES:
     extra = ["--input-image", "placeholder.png", "--strength", "0.5"] if mode == "i2i" else []

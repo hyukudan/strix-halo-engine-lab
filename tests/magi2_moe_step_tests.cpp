@@ -92,7 +92,7 @@ void exercise() {
         small.run(input, router);
         check(false);
     } catch (const std::ios_base::failure&) {}
-    check(calls == 4);
+    check(calls == 2);
     calls = 0;
     const auto pressure = small.run(input, router);
     verify(pressure, 0);

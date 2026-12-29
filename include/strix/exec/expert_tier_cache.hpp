@@ -91,7 +91,8 @@ public:
         // A repeat use buys one extra access of protection, capped so old
         // hot experts eventually age out. Equal scores prefer the older use.
         s.bonus = (std::min)(s.bonus + 1, slots_.size());
-        s.score = {++clock_ + s.bonus, clock_};
+        ++clock_;
+        s.score = {clock_ + s.bonus, clock_};
         return true;
     }
 

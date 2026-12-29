@@ -3,6 +3,8 @@
 #include "strix/models/magi2/magi2_pipeline.hpp"
 #include "strix/models/magi2/magi2_strix_sharding.hpp"
 
+#include "strix/exec/layer_sweep.hpp"
+
 #include <memory>
 #include <utility>
 
@@ -40,6 +42,8 @@ struct DitSession {
     virtual std::vector<float> embed(dit::Input, std::span<const float>) = 0;
     virtual dit::Weights bind(Bytes block, dit::Op, Bytes expert) = 0;
     virtual uma::Counts assignments(Bytes head) = 0;
+    // Streaming sessions own one run per evaluation. Destroy it before its banks.
+    virtual exec::LayerSweep* sweep() = 0;
     virtual void residency(Bytes routed_layer, Bytes head, const uma::Counts&) = 0;
     virtual void execute(Bytes block, dit::Op, std::span<float>, const dit::Weights&, Bytes expert) = 0;
     virtual void reduce(Bytes block, sharding::Phase) = 0;
@@ -98,6 +102,13 @@ class GpuOps {
             if (partition.ranks == 2) {
                 if (op == dit::Op::mhc_attn_post) session->reduce(block, sharding::Phase::attention);
                 if (op == dit::Op::mhc_mlp_post) session->reduce(block, sharding::Phase::ffn);
+            }
+            if (op == dit::Op::mhc_attn_pre) {
+                if (auto* sweep = session->sweep()) {
+                    if (!block) sweep->start();
+                    if (block >= dit::first_moe && block < dit::first_moe + moe_layers)
+                        sweep->acquire(block - dit::first_moe);
+                }
             }
             session->execute(block, op, x, weights, expert);
         }
