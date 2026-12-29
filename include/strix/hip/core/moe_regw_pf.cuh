@@ -31,6 +31,12 @@ constexpr bool admitted(unsigned experts, std::size_t slots) {
     return experts && experts <= 65535 && slots && slots <= max_slots;
 }
 
+// F6/F7 hold 96/112 FP32 accumulators per lane. Relax the wave floor
+// only where Clang 24 spilled, keeping the full tile and one weight pass.
+STRIX_REGW_HD constexpr unsigned wave_floor(unsigned bucket, bool relax) {
+    return relax && (bucket == 6 || bucket == 7) ? 6U : 8U;
+}
+
 // Each CTA owns the entire tile and reads its weights once.
 STRIX_REGW_HD constexpr unsigned parts(unsigned) { return 1; }
 
@@ -179,8 +185,14 @@ __device__ __forceinline__ Chunk load_chunk(const std::uint8_t *w) {
     return chunk;
 }
 
+#if defined(__gfx1151__) && __clang_major__ == 24
+inline constexpr bool relax_large_tiles = true;
+#else
+inline constexpr bool relax_large_tiles = false;
+#endif
+
 template<unsigned Bucket, bool Up, class Ops>
-__global__ __launch_bounds__(256, 8) void gemm(
+__global__ __launch_bounds__(256, wave_floor(Bucket, relax_large_tiles)) void gemm(
     const Counts *counts, const Tile *tiles, const std::uint8_t *weights,
     const _Float16 *x, void *out, unsigned k, unsigned n, float clamp) {
 #if STRIX_HAS_WMMA_F16_W32
