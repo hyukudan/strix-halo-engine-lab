@@ -33,7 +33,9 @@ static void calibration() {
 
 static void guards() {
     const float x[]{1}, zero[]{0}, bad[]{std::numeric_limits<float>::quiet_NaN()};
-    for (auto policy : {TemporalReusePolicy{false, 1, 2}, TemporalReusePolicy{true, 0, 2},
+    check(!TemporalReusePolicy{}.enabled, "reuse requires opt-in");
+    for (auto policy : {TemporalReusePolicy{}, TemporalReusePolicy{false, 1, 2},
+                        TemporalReusePolicy{true, 0, 2},
                         TemporalReusePolicy{true, 1, 0}, TemporalReusePolicy{true, bad[0], 2}}) {
         TemporalReuseGate off(policy, 3);
         check(off.decide(0, x, true) == compute && off.decide(1, x, true) == compute,

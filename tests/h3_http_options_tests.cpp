@@ -1,5 +1,8 @@
 #include "strix/serve/media_http_options.hpp"
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cstdio>
 
@@ -66,7 +69,46 @@ static void worker_dispatch() {
     assert(send(videos, cuda_clip).as_string() == "cuda clip" && calls == 4);
 }
 
+static void hip_worker_policy() {
+    MediaWorkerHooks worker;
+    Options received;
+    int calls = 0;
+    worker.generate = [&](const Options& options) {
+        ++calls;
+        received = options;
+        return strix::serve::Json("ok");
+    };
+    const auto send = [&](std::string_view path, std::string_view body) {
+        worker.dispatch(path, strix::serve::parse_json_unique(body));
+    };
+    send(images, R"({"serial_te":true,"serial_vae":true,"te_cache":false,
+                     "eager_prepare":false,"vae_parallel":false})");
+    assert(received.serial_te && received.serial_vae && !received.te_cache &&
+           !received.eager_prepare && !received.vae_parallel);
+    send(images, "{}");
+    assert(!received.serial_te && !received.serial_vae && received.te_cache &&
+           received.eager_prepare && received.vae_parallel);
+
+    send(videos, R"({"fbc":true,"fbc_threshold":0})");
+    assert(received.fbc && !received.fbc_observe && received.fbc_threshold == 0);
+    send(videos, R"({"fbc_observe":true})");
+    assert(received.fbc && received.fbc_observe && received.fbc_threshold == 0.08);
+    for (auto body : {"{}", R"({"fbc":false,"fbc_observe":false})"}) {
+        send(videos, body);
+        assert(!received.fbc && !received.fbc_observe && !received.fast_vae &&
+               !received.serial_te && !received.serial_vae);
+    }
+    try {
+        send(videos, R"({"fbc":false,"fbc_observe":true})");
+        assert(false);
+    } catch (const Error& e) {
+        assert(e.status == 400 && e.param == "fbc_observe");
+    }
+    assert(calls == 6);
+}
+
 int main() {
+    hip_worker_policy();
     worker_dispatch();
     const auto hip = request(images, "{}");
     assert(!hip.video && !hip.cuda && hip.width == 1024 && hip.height == 1024 && hip.seed == 42);
@@ -101,6 +143,12 @@ int main() {
     rejected(images, R"({"width":1.5})", "width");
     rejected(images, R"({"te_cache":null})", "te_cache");
     rejected(videos, R"({"te_cache":false})", "te_cache");
+    rejected(images, R"({"fbc":false})", "fbc");
+    rejected(images, R"({"vae_parallel":0})", "vae_parallel");
+    rejected(images, R"({"eager_prepare":"false"})", "eager_prepare");
+    rejected(videos, R"({"fbc":0})", "fbc");
+    rejected(videos, R"({"fbc":false,"fbc_threshold":0})", "fbc_threshold");
+    rejected(videos, R"({"fbc":true,"fbc_threshold":-1})", "fbc_threshold");
     rejected(videos, R"({"fast_sparse":true,"sparse_kv":"pruned"})", "sparse_kv");
     rejected(videos, R"({"out":"clip-out"})", "out");
     rejected(images, R"({"output_id":"../image"})", "output_id");
