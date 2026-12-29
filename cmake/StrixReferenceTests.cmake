@@ -18,6 +18,7 @@ function(strix_reference_test name)
 endfunction()
 
 strix_reference_test(route_lane_tests)
+strix_reference_test(batch_verify_planner_tests)
 strix_reference_test(union_cap_tests)
 strix_reference_test(union_cap_policy_sweep)
 strix_reference_test(magi2_rank_pack_tests)
