@@ -235,6 +235,7 @@ std::vector<float> widen(const std::vector<std::uint16_t>& x) {
     std::vector<float> y(x.size());for(std::size_t i=0;i<x.size();++i)y[i]=b::bf(x[i]);return y;
 }
 int run(const Args& a,const b::ImageConfig& cfg) {
+    const bool write_receipts=a.dump_receipts && a.work.writes_output;
     if(a.work.requests.empty()) { std::cout<<"{\"image_rank_idle\":true}\n"; return 0; }
     if(a.te_pack.empty() || (!a.daemon && a.prompt.empty())) throw std::invalid_argument("execution needs --te-pack and --prompt");
     std::string active_prompt = a.prompt;
@@ -626,7 +627,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             if(!a.latent_only) {
                 const auto pixels=image->vae.decode(result.video,int(a.height),int(a.width),fn,dispatch);
                 agree(std::array<std::uint64_t,2>{req_idx,hash(pixels)},0x4DU);
-                if(a.rank==0) {
+                if(a.work.writes_output) {
                     std::vector<std::uint8_t> rgb(pixels.size()); const auto plane=std::size_t(a.height)*a.width;
                     for(std::size_t i=0;i<rgb.size();++i) rgb[i]=static_cast<std::uint8_t>(std::clamp(std::nearbyint(pixels[(i%3)*plane+i/3]*255),0.0F,255.0F));
                     strix::h3::io::write_png(req_output,rgb.data(),int(a.width),int(a.height));
@@ -731,13 +732,13 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             b::TorchCpuGenerator rng(a.seed+request);
             const auto noise=rng.randn(std::size_t(24)*input.H*input.W);
             agree(std::array<std::uint64_t,2>{request,hash(noise)},0x4AU); // also wake the link before embedding/QKV
-            if(a.dump_receipts) write_f32(output+".noise.f32",noise);
+            if(write_receipts) write_f32(output+".noise.f32",noise);
             int step=0;
             const bool resident=!rank && !a.dump_receipts && conditions.empty() && strix::envcfg::h3_device_euler();
             const auto result=b::sample_image_steps(cfg,noise,input,resident,
                 [&](const b::AvState& x,float sigma,b::ImageEulerStep* euler) {
                 const auto begin=std::chrono::steady_clock::now();if(!euler) input.video_x=narrow(x.video);
-                if(a.dump_receipts) write_f32(output+".state"+std::to_string(step)+".f32",x.video);
+                if(write_receipts) write_f32(output+".state"+std::to_string(step)+".f32",x.video);
                 const auto plan=b::ForwardPlan::build(L,sigma,tags,b::ImageConfig::plan_policy());
                 const b::PddContext pc{cfg.sigmas,sigma,1,1,euler};b::StreamOutputs out;
                 if(rank) {
@@ -756,7 +757,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
                 const auto velocity=widen(out.video_neg_v);
                 if(a.dump_receipts) {
                     agree(std::array<std::uint64_t,4>{request,std::uint64_t(step),hash(x.video),hash(velocity)},0x4BU);
-                    write_f32(output+".step"+std::to_string(step)+".f32",velocity);
+                    if(write_receipts) write_f32(output+".step"+std::to_string(step)+".f32",velocity);
                 }
                 std::cout<<"{\"image_step\":"<<step<<",\"request\":"<<request<<",\"rank\":"<<a.rank<<",\"sigma\":"<<sigma;
                 if(euler) std::cout<<",\"device_euler\":true";
@@ -767,7 +768,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             agree(std::array<std::uint64_t,2>{request,hash(result.video)},0x4CU);
             if(!rank && strix::envcfg::h3_device_euler())
                 std::cout<<"{\"device_euler\":"<<(resident?"true":"false")<<",\"latent_hash\":"<<hash(result.video)<<"}\n";
-            if(a.dump_receipts) write_f32(output+".latent.f32",result.video);
+            if(write_receipts) write_f32(output+".latent.f32",result.video);
             if(!a.latent_only) latents.push_back(result.video);
         }
     }
@@ -796,8 +797,8 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         const auto request=a.work.requests[j];const auto output=request_output(a,request);
         const auto pixels=vae.decode(latents[j],int(a.height),int(a.width),fn,dispatch);
         agree(std::array<std::uint64_t,2>{request,hash(pixels)},0x4DU);
-        if(a.dump_receipts) write_f32(output+".rgb.f32",pixels);
-        if(a.rank==0) {
+        if(write_receipts) write_f32(output+".rgb.f32",pixels);
+        if(a.work.writes_output) {
             std::vector<std::uint8_t> rgb(pixels.size());const auto plane=std::size_t(a.height)*a.width;
             for(std::size_t i=0;i<rgb.size();++i) rgb[i]=static_cast<std::uint8_t>(std::clamp(std::nearbyint(pixels[(i%3)*plane+i/3]*255),0.0F,255.0F));
             strix::h3::io::write_png(output,rgb.data(),int(a.width),int(a.height));

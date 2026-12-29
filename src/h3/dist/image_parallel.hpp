@@ -18,6 +18,7 @@ inline ImageParallel image_parallel(const std::string& name) {
 }
 struct ImageWork {
     bool sequence = false;
+    bool writes_output = false;  // PNG and receipts for locally scheduled requests.
     std::vector<std::uint32_t> requests;
 };
 inline ImageWork image_work(ImageParallel policy, std::uint32_t count, std::uint32_t seed,
@@ -32,6 +33,7 @@ inline ImageWork image_work(ImageParallel policy, std::uint32_t count, std::uint
         (policy == ImageParallel::automatic && count == 1));
     for (std::uint32_t i = 0; i < count; ++i)
         if (w.sequence || i % world == rank) w.requests.push_back(i);
+    w.writes_output = !w.requests.empty() && (!w.sequence || rank == 0);
     return w;
 }
 
