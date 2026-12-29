@@ -1150,7 +1150,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                     w = std::make_unique<SparseWire>(sp, geo.P, role.block());
                 prune = w.get();
             }
-            const bool staged = res.coherent_kv && !prune;
+            const bool staged = stage_full_kv(res.coherent_kv, sl);
             const bool quant_kv = use_quant_kv && !prune;
             std::uint16_t* kdst;
             std::uint16_t* vtdst;
@@ -1240,9 +1240,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                 if (staged) {
                     I.in_flight = true;
                     I.last_started = i;
-                    const auto msg_tag = sl ? strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::raw_slots), 0xACU,
-                        sparse_id} : I.tag(i);
-                    I.comm->start_staged(s, kv_bytes_wire, msg_tag);
+                    I.comm->start_staged(s, kv_bytes_wire, I.tag(i));
                 } else if (!prune) {
                     I.start(par, i, i + 1U < nblocks ? kv_bytes_wire : 0U, kv_bytes_wire);
                 }

@@ -3,6 +3,12 @@
 add_library(strix_h3_dist_ref STATIC src/h3/dist/host_dist.cpp src/h3/dist/kv_exchange.cpp)
 target_link_libraries(strix_h3_dist_ref PUBLIC strix_h3_block_ref strix_h3_attn_ref)
 if(BUILD_TESTING)
+    add_executable(strix-h3-kv-staging-test tests/h3/dist/kv_staging_test.cpp)
+    target_link_libraries(strix-h3-kv-staging-test PRIVATE strix_h3_dist_ref)
+    strix_target_warnings(strix-h3-kv-staging-test)
+    add_test(NAME strix-h3-kv-staging-test COMMAND strix-h3-kv-staging-test)
+    set_tests_properties(strix-h3-kv-staging-test PROPERTIES LABELS "h3")
+
     # CPU tests: "unit" needs no checkpoint; "forward" / "mid" read H3_FIXTURES and H3_CKPT.
     add_executable(strix-h3-dist-host-tests tests/h3/dist/dist_host_tests.cpp)
     target_link_libraries(strix-h3-dist-host-tests PRIVATE strix_h3_dist_ref)
