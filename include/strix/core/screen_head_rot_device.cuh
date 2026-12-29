@@ -241,8 +241,9 @@ __global__ void rescore(Workspace *s, Head head, const float *x, unsigned *bad,
     const unsigned kept = s->kept;
     Winner w{-INFINITY, 0};
     if (fallback(kept, s->invalid != 0)) {
-        // Match dense IU4 geometry: one contiguous row per wave, no survivor lookup.
-        w = {head.score(x,i,bad), i};
+        // Each pass covers a contiguous band, with one row per wave.
+        for (unsigned r = i; r < rows; r += partials * waves)
+            w = best(w, {head.score(x,r,bad), r});
     } else {
         // Replay reuses partials. Clear inactive blocks before the fixed-size final.
         if (block >= shards && block * waves >= kept) {

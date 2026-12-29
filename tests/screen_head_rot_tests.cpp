@@ -20,8 +20,40 @@ static void set_sigma(const char *value) {
 #endif
 }
 
+static bool check_rescore(unsigned kept, bool invalid) {
+    // Reverse survivor order and tie the last row with an earlier fallback pass.
+    const auto score = [](unsigned r) {
+        if (r == 2 * limit - 1 || r == rows - 1) return 2.f;
+        return r == 17 || r == limit - 1 ? 1.f : -1.f;
+    };
+    Winner result{-INFINITY, 0};
+    unsigned visited = 0;
+    for (unsigned block = 0; block < partials; ++block) {
+        Winner group{-INFINITY, 0};
+        for (unsigned wave = 0; wave < waves; ++wave) {
+            const unsigned i = block * waves + wave;
+            if (fallback(kept, invalid)) {
+                for (unsigned r = i; r < rows; r += partials * waves) {
+                    group = best(group, {score(r), r});
+                    ++visited;
+                }
+            } else if (i < kept) {
+                const unsigned r = kept - 1 - i;
+                group = best(group, {score(r), r});
+                ++visited;
+            }
+        }
+        result = best(result, group);
+    }
+    const bool dense = invalid || kept > limit;
+    return visited == (dense ? rows : kept) && result.id == (dense ? 2 * limit - 1 : 17U) &&
+           result.score == (dense ? 2.f : 1.f);
+}
+
 int main() {
-    static_assert(limit == 65536 && partials * waves == rows);
+    static_assert(partials == 8192 && partials * waves == limit && rows == 4 * limit);
+    if (!check_rescore(limit, false) || !check_rescore(limit + 1, false) ||
+        !check_rescore(0, true)) return 1;
     static_assert(!fallback(39296) && fallback(157665) && fallback(0, true));
     set_sigma("");
     const float baseline = configured_sigma();
@@ -60,6 +92,8 @@ int main() {
 
     struct Row { float score, f[2], dot[2], upper[2]; };
     std::vector<Row> data(n);
+    std::vector<unsigned> tail(n * 32);
+    std::vector<int> tail_dot(n);
     Envelope env[2]{};
     float residual_sum = 0;
     // Equalized, zero-mean population. Plant a strong winner and a duplicate
@@ -85,12 +119,14 @@ int main() {
                 l1 += std::abs(v);
                 bits |= unsigned(v >= 0) << b;
             }
+            if (j >= 64) tail[offset(r,j-64,32)] = bits;
             for (unsigned p = 0; p < 5; ++p) {
                 unsigned q = planes[j][p];
                 dot += plane_weight(p) * (2 * std::popcount(bits & q) - std::popcount(q));
             }
             if (j != 63 && j != 95) continue;
             const unsigned k = unsigned(j == 95);
+            tail_dot[r] = k ? dot - tail_dot[r] : dot;
             const Envelope e = residual(sq,l1,k ? width : prefix);
             env[k].a = std::max(env[k].a,e.a);
             env[k].b = std::max(env[k].b,e.b);
@@ -98,6 +134,19 @@ int main() {
             row.dot[k] = float(dot) * step;
             if (k) residual_sum += e.a / std::sqrt(float(width));
         }
+    }
+    // Read each contiguous row independently of the encoder's offset helper.
+    for (unsigned r = n; r-- > 0;) {
+        int dot = 0;
+        for (unsigned j = 0; j < 32; ++j) {
+            if (offset(r,j,32) != r*32+j) return 1;
+            const unsigned bits = tail[r*32+j];
+            for (unsigned p = 0; p < 5; ++p) {
+                const unsigned q = planes[64+j][p];
+                dot += plane_weight(p) * (2 * std::popcount(bits & q) - std::popcount(q));
+            }
+        }
+        if (dot != tail_dot[r]) return 1;
     }
     if (!(env[0].allowance(norm,step,tighter) < env[0].allowance(norm,step,baseline))) return 1;
     unsigned previous = n;

@@ -8,7 +8,8 @@
 namespace strix::core::screen_head_rot {
 inline constexpr unsigned width = 3072, prefix = 2048, rows = 262144, limit = 65536;
 inline constexpr unsigned tile = 256, shards = rows / 1024;
-inline constexpr unsigned waves = tile / 32, partials = rows / waves;
+inline constexpr unsigned waves = tile / 32, partials = limit / waves;
+static_assert(partials * waves == limit && rows % limit == 0 && shards <= partials);
 inline constexpr float damping = 0.3f;
 
 inline float configured_sigma() {
@@ -73,6 +74,8 @@ STRIX_ROT_HD inline Envelope residual(float norm2, float l1, unsigned n) {
 }
 
 STRIX_ROT_HD constexpr unsigned offset(unsigned r, unsigned word, unsigned words) {
+    // Sparse refinement reads one contiguous tail. Dense scan stays tiled.
+    if (words == (width - prefix) / 32) return r * words + word;
     return (r / tile * words + word) * tile + r % tile;
 }
 
