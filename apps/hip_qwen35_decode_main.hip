@@ -117,6 +117,8 @@ int main(int argc, char** argv) try {
     bool inspect = false;
     std::string model, dump, ids_arg = "1";
     HipDenseSpecArgs spec_args;  // the family's shared speculation flags (hip_dense_spec_costs.hpp)
+    bool duplex_state = false;
+    std::vector<strix::pair::layers::WindowCost> split_costs;
     PrefillFlags pf;  // prompt windows: engine defaults unless a width / row path is asked (prefill_windows.hpp)
     unsigned gen = 16, maxpos = 0, repeat = 1;
     // Stop ids (one sorted set): --stop-token ID[,ID...] (may repeat) or --stop-on-eos (the tokenizer EOS plus the
@@ -145,6 +147,16 @@ int main(int argc, char** argv) try {
         if (generation.read(a, next) || stop_options.read(a, next) || sampling.read(a, next)) continue;
         if (hip_profile::take_window_flag(hip_profile::App::decode, a, [&] { return strix::core::parse_u32(next()); }, pf)) {}
         else if (hip_profile::take_kv_flag(a, next, kv_flags)) {}
+        else if (a == "--tp-duplex-state") duplex_state = true;
+        else if (a == "--tp-window-us") {
+            const std::string_view times = next();
+            const auto comma = times.find(',');
+            if (comma == times.npos) throw std::invalid_argument("--tp-window-us expects US512,US256");
+            const auto wide_us = strix::core::parse_u32(times.substr(0, comma));
+            const auto narrow_us = strix::core::parse_u32(times.substr(comma + 1U));
+            if (!wide_us || !narrow_us) throw std::invalid_argument("--tp-window-us needs positive stage times");
+            split_costs = {{512U, wide_us / 1000.0}, {256U, narrow_us / 1000.0}};
+        }
         else if (a == "--dump-logits") { dump = next(); pf.dump = true; }
         else if (a == "--dump-window") pf.dump_window = true;  // wide path with --dump-logits: every row of the last wide window
         else if (a == "--tf-rows") pf.tf_rows = strix::core::parse_u32(next());  // wide path: the last N prompt tokens as <= 16-row windows (row path)
@@ -223,6 +235,10 @@ int main(int argc, char** argv) try {
     const bool looped = loop_setup.looped();
     const bool report_loop = loop_setup.reported();
     if (tp_rank > 1) throw std::invalid_argument("tensor pair requires rank 0 or 1");
+    if ((duplex_state || !split_costs.empty()) && (looped || tp_rank < 0))
+        throw std::invalid_argument("--tp-duplex-state and --tp-window-us require a native tensor pair");
+    if (!split_costs.empty() && (pf.width || pf.rows))
+        throw std::invalid_argument("--tp-window-us requires automatic prefill width");
     const bool loop_pair = looped && tp_rank >= 0;
     if (loop_pair && strix::core::dense_iu4::reference_flag())
         throw std::invalid_argument("--loop --tp-pair requires the IU4 column kernels, incompatible with --iu4-reference");
@@ -307,7 +323,7 @@ int main(int argc, char** argv) try {
                                     "[--presence-penalty X] [--frequency-penalty X] [--repetition-penalty X] "
                                     "[--loop off|N|auto] [--loop-spec MODEL.toml] [--loop-adapter FILE] [--loop-think OPEN,CLOSE|off] "
                                     "[--tp-pair --rank 0|1 --tp-rates G0,G1 [--transport usb4auto|tcp --peer HOST --pair-port N]] "
-                                    "[--rows 1..16 (row-path diagnostic)] [--dump-logits FILE] [--iu4-reference] [--mtp auto|off|F] [--draft-rows on|off] [--draft-pack F1,F2] [--spec-costs calibrated|table|learned] [--wide N | --wide-exact N] [--tf-rows N] [--dump-window] [--kv native|bf16|int8|int4|nvfp4|k8v4] [--kv-bf16-tail N] [--max-pos N] [--repeat N]; --prompt-ids @FILE reads the list from FILE");
+                                    "[--rows 1..16 (row-path diagnostic)] [--dump-logits FILE] [--iu4-reference] [--mtp auto|off|F] [--draft-rows on|off] [--draft-pack F1,F2] [--spec-costs calibrated|table|learned] [--wide N | --wide-exact N | --tp-window-us US512,US256] [--tp-duplex-state] [--tf-rows N] [--dump-window] [--kv native|bf16|int8|int4|nvfp4|k8v4] [--kv-bf16-tail N] [--max-pos N] [--repeat N]; --prompt-ids @FILE reads the list from FILE");
     if (prompt.empty()) throw std::invalid_argument("empty prompt");
     strix::core::require_capacity(prompt.size(), gen, 0xFFFFFFFFULL);
     const auto required = prompt.size() + gen;
@@ -364,6 +380,10 @@ int main(int argc, char** argv) try {
     }
     std::vector<std::uint32_t> uprompt(prompt.begin(), prompt.end());
     std::unique_ptr<strix::xport::tp_gather::HipPairGather> tpg;
+    // Experimental split-only schedule. Costs are measured stage times on this deployment.
+    auto split_width = E->prefill_rows();
+    if (split_width == 512U && !split_costs.empty())
+        split_width = strix::pair::layers::two_stage_window_rows(uprompt.size(), split_costs);
     std::optional<strix::dist::OpenedTransport> tp_opened;
     std::optional<strix::dist::PairAbortOnUnwind> tp_abort;
     const bool channel = tp_rank >= 0 && strix::envcfg::flag("STRIX_TP_CHANNEL", true);
@@ -387,6 +407,9 @@ int main(int argc, char** argv) try {
                                           tp_force, tp_trip_us, tp_gap_us, loop_spec.costs});
         } else {
             hello.profile = profile.fingerprint();
+            if (duplex_state || !split_costs.empty())
+                hello.profile = strix::pair::layers::fnv(hello.profile, "split-v1|" + std::to_string(split_width) +
+                                                         (duplex_state ? "|duplex" : "|serial"));
             hello.model_sha256 = strix::sha256_file_content(model).bytes;
         }
         (void)strix::pair::exchange_hello(hello, [&](auto out, auto in) { link.exchange(out, in); });
@@ -619,7 +642,7 @@ int main(int argc, char** argv) try {
     }
     if (split_prefill) {
         namespace layers = strix::pair::layers;
-        const std::uint32_t L = E->config().layers, width = E->prefill_rows();
+        const std::uint32_t L = E->config().layers, width = split_width;
         const auto place = layers::pair_placement(L, std::uint32_t(tp_rank), strix::plan::uniform_rank_cut(L), tp_devices);
         const auto wins = layers::windows(uprompt.size(), width);
         const std::size_t row_bytes = E->hidden_row_bytes();
@@ -696,7 +719,13 @@ int main(int argc, char** argv) try {
             E->import_state(layer, layer + 1U, E->committed(), img.data());
         };
         rops.checksum = [](std::span<const std::byte> img) { return strix::dist::crc32c(img); };
-        const auto rs = layers::share_state(place, first_top, up, down, rops);
+        std::printf("prefill split state: %s, window %u rows\n", duplex_state ? "duplex" : "serial", width);
+        const auto rs = [&] {
+            if (!duplex_state) return layers::share_state(place, first_top, up, down, rops);
+            const strix::dist::PairAbortOnUnwind abort(host, place.stage);
+            return layers::share_state_duplex(place, first_top, peer, rops,
+                [host](auto tx, auto rx) { host->exchange(tx, rx); });
+        }();
         first_top = rs.token;
         const double handoff_at = ms_since_pf();
         std::uint64_t tail_bytes = 0;
