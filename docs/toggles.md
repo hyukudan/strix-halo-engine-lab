@@ -372,6 +372,12 @@ master switch is on. Masked decode and two-row verification stay serial.
 Wider projections can change arithmetic. Target-only token parity does
 not establish bitwise logit identity.
 
+Set `STRIX_NANO_HC_ONE_BARRIER=1` before startup to try a single block
+barrier for the fused float4 HC prefill reductions on gfx1151 wave32
+(TURBO, width 3072, three lanes). Each wave repeats the final sum.
+Unset or `0` keeps the incumbent pending device identity and timing checks.
+The startup lever line reports `hc_one_barrier`.
+
 Set `STRIX_NANO_DENSE_REGW=1` before startup to try register-resident IU4 G64
 SoA weights on the gfx1151 wave32 TURBO dense x16 prefill path. The default
 is `0`. This experiment requires positive multiples of 16 for tokens and
