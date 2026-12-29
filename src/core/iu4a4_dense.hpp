@@ -55,9 +55,6 @@ inline std::size_t act_base_bytes(unsigned rows) { return std::size_t(padded_row
 // Rotated weights: codes in the pack tile layout (n * in / 2 bytes), steps [in/128][n/16][2][8] (n = 16 t + 2 e + h).
 inline std::size_t weight_code_bytes(unsigned in, unsigned n) { return std::size_t(n) * in / 2U; }
 inline std::size_t weight_step_bytes(unsigned in, unsigned n) { return std::size_t(n) * (in / rot::kBlock) * 4U; }
-__host__ __device__ inline std::size_t step_index(unsigned b, unsigned n, unsigned outputs) {
-    return ((std::size_t(b) * (outputs / 16U) + n / 16U) * 2U + (n % 2U)) * 8U + (n % 16U) / 2U;
-}
 
 // Row-major signed IU4 G64 input. The rotated destination remains tiled.
 struct RowMajorG64Source {
