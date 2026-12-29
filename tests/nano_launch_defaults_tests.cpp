@@ -7,6 +7,21 @@
 
 using namespace strix::nemochonk::nano_launch;
 
+static_assert([] {
+    for (unsigned rows : {1U, 4U, 8U, 16U}) {
+        if (shared_ffn_overlap(rows, true, false, 1, 0, true, false) != (rows == 4U) ||
+            !shared_ffn_overlap(rows, true, false, 1, 0, true, true) ||
+            shared_ffn_overlap(rows, true, false, 1, 0, false, true) ||
+            shared_ffn_overlap(rows, false, false, 1, 0, true, true) ||
+            shared_ffn_overlap(rows, true, true, 1, 0, true, true) ||
+            shared_ffn_overlap(rows, true, false, 2, 0, true, true) ||
+            shared_ffn_overlap(rows, true, false, 1, 16, true, true)) return false;
+    }
+    for (unsigned rows : {0U, 2U, 3U, 6U, 12U, 32U})
+        if (shared_ffn_overlap(rows, true, false, 1, 0, true, true)) return false;
+    return true;
+}());
+
 template<class F>
 void rejects(F fn) {
     try {

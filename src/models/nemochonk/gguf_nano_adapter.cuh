@@ -2913,6 +2913,9 @@ struct CublasCtx {
     hipblasHandle_t handle = nullptr;
     hipblasHandle_t moe_handles[kMoeStreams]{};
     hipStream_t moe_streams[kMoeStreams]{};
+    // Grouped BLAS can fork independently at 16 rows, including during capture.
+    hipStream_t shexp_stream{};
+    hipEvent_t shexp_fork{}, shexp_join{};
     hipEvent_t moe_fork_ev{}, moe_join_ev[kMoeStreams]{};
     // gfx1151 WMMA fast path: hipblasGemmEx(BF16, BF16 -> BF16, COMPUTE_32F) is ~10x faster than BF16 -> F32!
     mutable std::uint16_t *c_bf16 = nullptr;
@@ -2938,6 +2941,11 @@ struct CublasCtx {
             gpu::check(hipEventCreateWithFlags(&moe_join_ev[i], hipEventDisableTiming));
         }
         gpu::check(hipEventCreateWithFlags(&moe_fork_ev, hipEventDisableTiming));
+        if (strix::envcfg::flag("STRIX_NANO_SHARED_FFN_OVERLAP_ALL", false)) {
+            gpu::check(hipStreamCreateWithFlags(&shexp_stream, hipStreamNonBlocking));
+            gpu::check(hipEventCreateWithFlags(&shexp_fork, hipEventDisableTiming));
+            gpu::check(hipEventCreateWithFlags(&shexp_join, hipEventDisableTiming));
+        }
         if (const char *pq = strix::envcfg::lookup_unrecorded("STRIX_NANO_PROBE_HW_QUEUES");
             pq != nullptr && pq[0] == '1') {
             const auto rep = strix::hip::core::probe_streams_concurrent(moe_streams, kMoeStreams);
@@ -2952,6 +2960,9 @@ struct CublasCtx {
             if (moe_handles[i]) (void)hipblasDestroy(moe_handles[i]);
             if (moe_streams[i]) (void)hipStreamDestroy(moe_streams[i]);
         }
+        if (shexp_join) (void)hipEventDestroy(shexp_join);
+        if (shexp_fork) (void)hipEventDestroy(shexp_fork);
+        if (shexp_stream) (void)hipStreamDestroy(shexp_stream);
         (void)hipEventDestroy(moe_fork_ev);
         if (handle) (void)hipblasDestroy(handle);
     }
@@ -13917,23 +13928,25 @@ struct NanoRunner {
             prof_dec_mark(&dec_prof.hc_read_ms);
         }
 
-        bool shexp_async_on_moe0 = false;
+        bool shexp_async = false;
 #if defined(__HIPCC__) && defined(STRIX_NANO_HAS_BLAS)
-        // At four rows both IU4 projections use the scratch-free dispatcher.
-        // The grouped BLAS path owns these events only above eight rows.
         static const bool overlap = strix::envcfg::flag("STRIX_NANO_SHARED_FFN_OVERLAP", true);
-        if (overlap && multislot && !multislot_verify2 && T == 4U && ep_world == 1U && !masked_decode_bm) {
+        if (strix::nemochonk::nano_launch::shared_ffn_overlap(
+                T, multislot, multislot_verify2, ep_world, masked_decode_bm, overlap, cublas.shexp_stream != nullptr)) {
             const auto &su = store.req(p + "ffn_up_shexp.weight");
             const auto &sd = store.req(p + "ffn_down_shexp.weight");
             if (su.dtype == GgmlType::IU4_G64_SOA && sd.dtype == GgmlType::IU4_G64_SOA) {
-                const auto side = cublas.moe_streams[0];
-                gpu::check(hipEventRecord(cublas.moe_fork_ev, stream));
-                gpu::check(hipStreamWaitEvent(side, cublas.moe_fork_ev, 0));
+                // Keep the four-row schedule. Other widths use private events and
+                // scratch-free projections so routed work can reuse its own buffers.
+                const auto side = T == 4U ? cublas.moe_streams[0] : cublas.shexp_stream;
+                const auto ready = T == 4U ? cublas.moe_fork_ev : cublas.shexp_fork;
+                gpu::check(hipEventRecord(ready, stream));
+                gpu::check(hipStreamWaitEvent(side, ready, 0));
                 dispatch_matmat_iu4_g64_soa_hip(static_cast<const std::uint8_t *>(su.dev->p),
                     pf.x->p, pf.shexp_act->p, T, cfg.hidden, local_shexp_inter, cfg.expert_clamp, side);
                 dispatch_matmat_iu4_g64_soa_hip(static_cast<const std::uint8_t *>(sd.dev->p),
                     pf.shexp_act->p, pf.shexp_out->p, T, local_shexp_inter, cfg.hidden, -1.f, side);
-                shexp_async_on_moe0 = true;
+                shexp_async = true;
             }
         }
 #endif
@@ -14183,7 +14196,7 @@ struct NanoRunner {
                 launch_matmat(p + "ffn_up_shexp.weight", pf.x->p, pf.shexp_act->p, T, cfg.hidden, local_shexp_inter, cfg.expert_clamp);
                 launch_matmat(p + "ffn_down_shexp.weight", pf.shexp_act->p, pf.shexp_out->p, T, local_shexp_inter, cfg.hidden);
                 stream = saved_s;
-                shexp_async_on_moe0 = true;
+                shexp_async = true;
             }
         }
 #endif
@@ -14955,8 +14968,13 @@ struct NanoRunner {
         prof_start();
         launch_matmat(p + "ffn_latent_up.weight", pf.moe_mixed->p, pf.moe_up->p, T, cfg.latent, cfg.hidden);
         prof_dec_mark(&dec_prof.moe_lat_up_ms);
-        if (shexp_async_on_moe0) {
-#ifdef STRIX_NANO_HAS_BLAS
+        if (shexp_async) {
+#if defined(__HIPCC__) && defined(STRIX_NANO_HAS_BLAS)
+            const auto side = T == 4U ? cublas.moe_streams[0] : cublas.shexp_stream;
+            const auto done = T == 4U ? cublas.moe_join_ev[0] : cublas.shexp_join;
+            gpu::check(hipEventRecord(done, side));
+            gpu::check(hipStreamWaitEvent(stream, done, 0));
+#elif defined(STRIX_NANO_HAS_BLAS)
             gpu::check(STRIX_GN_API(EventRecord)(cublas.moe_join_ev[0], cublas.moe_streams[0]));
             gpu::check(STRIX_GN_API(StreamWaitEvent)(stream, cublas.moe_join_ev[0], 0));
 #endif

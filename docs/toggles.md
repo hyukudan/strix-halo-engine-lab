@@ -304,6 +304,10 @@ fused GDP verification (`STRIX_NANO_GDP_FUSE_VERIFY=0`). The token-changing
 HIP builds with BLAS overlap the shared FFN with routed expert work by default
 for eligible single-rank, four-row multislot batches with IU4_G64_SOA shared
 projections. Set `STRIX_NANO_SHARED_FFN_OVERLAP=0` before startup to disable it.
+With overlap enabled, opt in to rows 1, 8 and 16 with
+`STRIX_NANO_SHARED_FFN_OVERLAP_ALL=1` (default off). Masked decode and
+two-row verification stay serial. The experiment uses scratch-free IU4
+projections and can change arithmetic at wider widths. Bitwise parity is unverified.
 
 Set `STRIX_NANO_GRAPH_DEVICE_POS=1` to try device-side token and position
 updates during single-rank, multislot target-only CLI graph replay. The default
