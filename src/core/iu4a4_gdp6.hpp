@@ -3,6 +3,8 @@
 #include "iu4a4_dense_types.hpp"
 #include "iu4a4_rot.hpp"
 
+#include "iu4a4_projection_layout.hpp"
+
 #include <span>
 
 #if defined(__HIPCC__)
@@ -64,18 +66,47 @@ struct Layout {
         }
     };
 
+    static bool fits(unsigned in, std::span<std::uint8_t> codes, std::span<float> steps) {
+        return iu4a4_rot::dense_shape(in, rows) && codes.data() && steps.data() &&
+               codes.size() / rows >= in / 2U && steps.size() / rows >= in / iu4a4_rot::kBlock &&
+               reinterpret_cast<std::uintptr_t>(codes.data()) % 16U == 0 &&
+               reinterpret_cast<std::uintptr_t>(steps.data()) % 16U == 0;
+    }
+
     // Host pack into caller-owned disjoint planes. All slice code starts
     // are 16-byte aligned, as are the first steps (multiples of four floats).
     template<class Value>
     static bool pack(const Source<Value>& src, unsigned in, std::span<std::uint8_t> codes, std::span<float> steps) {
-        if (!iu4a4_rot::dense_shape(in, rows) || codes.size() / rows < in / 2U ||
-            steps.size() / rows < in / iu4a4_rot::kBlock ||
-            reinterpret_cast<std::uintptr_t>(codes.data()) % 16U ||
-            reinterpret_cast<std::uintptr_t>(steps.data()) % 16U) return false;
+        if (!fits(in, codes, steps)) return false;
         for (unsigned b = 0; b < in / iu4a4_rot::kBlock; ++b)
             for (unsigned r = 0; r < rows; ++r)
                 steps[iu4a4_dense::step_index(b, r, rows)] = src.requantise(r, b, rows, codes.data());
         return true;
+    }
+};
+
+// One physical GEMM segment: beta and alpha share a tile. Consumers use
+// slice(p) for packed weights and output(p) for the strided FP32 result.
+struct T2 : Layout<24> {
+    static constexpr iu4a4_projections::Layout physical(unsigned in) {
+        constexpr unsigned widths[] = {rows};
+        return iu4a4_projections::make_layout(in, widths);
+    }
+
+    struct View {
+        float* data;
+        unsigned width, stride;
+    };
+
+    static bool fits_output(std::span<float> y, unsigned tokens) {
+        return tokens && y.data() && y.size() / rows >= tokens &&
+               reinterpret_cast<std::uintptr_t>(y.data()) % 16U == 0;
+    }
+
+    // y is the base of a validated [tokens][rows] output.
+    STRIX_GDP6_A4_HD static constexpr View output(float* y, unsigned p) {
+        const auto s = slice(p);
+        return y && s.size ? View{y + s.first, s.size, rows} : View{};
     }
 };
 
