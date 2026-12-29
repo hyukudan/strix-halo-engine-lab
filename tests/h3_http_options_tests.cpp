@@ -1,4 +1,4 @@
-#include "strix/h3/h3_http_options.hpp"
+#include "strix/serve/media_http_options.hpp"
 
 #include <cassert>
 #include <cstdio>

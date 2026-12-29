@@ -1,6 +1,6 @@
 #include "thinking_loop_guard.hpp"
 #include "strix/serve/api.hpp"
-#include "strix/h3/h3_http_options.hpp"
+#include "strix/serve/media_http_options.hpp"
 #include "strix/serve/dashboard_html.hpp"
 #include "strix/serve/dashboard_bench_js.hpp"
 #include "strix/serve/remote_planner.hpp"
