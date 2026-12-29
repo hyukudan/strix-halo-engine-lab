@@ -30,6 +30,7 @@
 #include "core/screened_head.hpp"
 #include "strix/core/iu4_screen_device.cuh"
 #include "strix/core/screen_head_iu4_device.cuh"
+#include "strix/models/nemochonk/nano_screen_head_bind.hpp"
 #ifdef __HIPCC__
 #include "strix/core/lm_head_masked_argmax.cuh"
 #include "strix/core/moe_wave32_gemv.cuh"
@@ -10941,11 +10942,16 @@ struct NanoRunner {
     struct Iu4GreedyHead {
         gpu::Buffer<iu4_device::Index<3072>> index{1};
         gpu::Buffer<iu4_device::Workspace<3072>> scratch{1};
-        gpu::Buffer<iu4_device::Winner> winners{strix::core::screen_head_iu4::max_rows};
     };
     std::unique_ptr<Iu4GreedyHead> iu4_greedy;
 
-    void init_iu4_greedy(std::string_view profile) {
+    void init_iu4_greedy(std::string_view profile, unsigned concurrency) {
+#ifdef __HIPCC__
+        constexpr bool hip_backend = true;
+#else
+        constexpr bool hip_backend = false;
+#endif
+        if (!NanoScreenHead::admits_mask(concurrency, hip_backend)) return;
         if (profile == "exact" || ep_world != 1U || cfg.hidden != 3072U ||
             cfg.vocab != iu4_device::vocab || !strix::envcfg::flag("STRIX_NANO_SCREEN_HEAD_IU4", false))
             return;
@@ -10955,19 +10961,10 @@ struct NanoRunner {
         constexpr size_t scales = size_t(iu4_device::vocab) * (3072U / 64U);
         if (head.dev->n != codes + scales * sizeof(std::uint16_t)) return;
         iu4_greedy = std::make_unique<Iu4GreedyHead>();
+        iu4_mask = std::make_unique<gpu::Buffer<unsigned>>(size_t(cfg.vocab) + 2U);
         const auto *w = head.dev->p;
         gpu::check(iu4_device::build_index<3072>(iu4_greedy->index.p,
             {w, reinterpret_cast<const std::uint16_t *>(w + codes)}, codes, scales, stream));
-    }
-
-    bool try_iu4_greedy(const float *hidden, unsigned rows, unsigned *ids) {
-        if (!iu4_greedy || rows > strix::core::screen_head_iu4::max_rows) return false;
-        auto &head = *iu4_greedy;
-        gpu::check(iu4_device::launch<3072>(head.index.p, head.scratch.p, hidden, rows, head.winners.p, stream));
-        // Unsharded greedy consumes only IDs. Gather the strided fields on device.
-        gpu::check(STRIX_GN_API(Memcpy2DAsync)(ids, sizeof(unsigned), &head.winners.p->id,
-            sizeof(iu4_device::Winner), sizeof(unsigned), rows, STRIX_GN_API(MemcpyDeviceToDevice), stream));
-        return true;
     }
 
     std::unique_ptr<EagleDraft> eagle;
@@ -16656,7 +16653,7 @@ struct NanoRunner {
             throw std::invalid_argument("argmax_batch_device: unsupported batch width M=" + std::to_string(M) +
                                         " (expected 1.." + std::to_string(argmax_batch_cap) + ")");
         }
-        if (try_iu4_greedy(h_batch, M, d_batch_best_id.p)) return;
+        // Preserve the batch scorer, including TURBO T8 Q8_1 activation rounding.
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         if (ep_world > 1U && !window_ring_mode) {
             const auto &out_w = store.req("output.weight");
@@ -16761,7 +16758,6 @@ struct NanoRunner {
     std::unique_ptr<gpu::Buffer<unsigned>> iu4_mask;
 
     void argmax_single_device(const float *h, unsigned *out_id) {
-        if (try_iu4_greedy(h, 1U, out_id)) return;
         if (iu4_mask) {
             const auto &head = store.req("output.weight");
             const auto *w = head.dev->p;
@@ -16771,22 +16767,32 @@ struct NanoRunner {
             auto *values = d_batch_part_val.p;
             auto *ids = d_batch_part_id.p;
             gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
-            // Sample the first eight rows with the same arithmetic and full scale offset.
 #ifdef __HIPCC__
             const unsigned blocks = argmax_blocks;
             const bool half_acc = false;
-            argmax_iu4_g64_soa_batch_partial_kernel<8, 1><<<1, 256, 0, stream>>>(
-                w, h, values, ids, bad_flag.p, k, rows);
+            if (iu4_greedy) {
+                gpu::check(STRIX_GN_API(MemsetAsync)(mask, 0, (size_t(rows) + 2U) * sizeof(unsigned), stream));
+                gpu::check(iu4_device::launch<3072, true>(iu4_greedy->index.p, iu4_greedy->scratch.p,
+                    h, 1U, nullptr, stream, {}, true, mask));
+            }
 #else
             const unsigned blocks = soa_argmax_blocks, smem = iu4_h2_smem_bytes(1U, k);
             const bool half_acc = smem != 0;
-            argmax_soa_batch_partial_cuda_kernel<true, 8, 1, false, true><<<1, 256, smem, stream>>>(
-                w, h, values, ids, bad_flag.p, k, rows);
 #endif
-            iu4_screen::prepare<<<(groups + 127U) / 128U, 128, 0, stream>>>(
-                h, groups, half_acc, iu4_sums->p, mask);
-            iu4_screen::screen<<<(rows + 127U) / 128U, 128, 0, stream>>>(
-                iu4_sums->p, groups, scales, rows, values, mask);
+            if (!iu4_greedy) {
+                // Sample the first eight rows with the same arithmetic and full scale offset.
+#ifdef __HIPCC__
+                argmax_iu4_g64_soa_batch_partial_kernel<8, 1><<<1, 256, 0, stream>>>(
+                    w, h, values, ids, bad_flag.p, k, rows);
+#else
+                argmax_soa_batch_partial_cuda_kernel<true, 8, 1, false, true><<<1, 256, smem, stream>>>(
+                    w, h, values, ids, bad_flag.p, k, rows);
+#endif
+                iu4_screen::prepare<<<(groups + 127U) / 128U, 128, 0, stream>>>(
+                    h, groups, half_acc, iu4_sums->p, mask);
+                iu4_screen::screen<<<(rows + 127U) / 128U, 128, 0, stream>>>(
+                    iu4_sums->p, groups, scales, rows, values, mask);
+            }
 #ifdef __HIPCC__
             argmax_iu4_g64_soa_batch_partial_kernel<8, 1, true><<<blocks, 256, 0, stream>>>(
                 w, h, values, ids, bad_flag.p, k, rows, mask);
@@ -18705,7 +18711,7 @@ inline int run_main(int argc, char **argv) {
     }
 #endif
     const bool use_mtp = (mtp_draft > 0 && runner.mtp_drafter != nullptr);
-    runner.init_iu4_greedy(profile);
+    runner.init_iu4_greedy(profile, concurrency);
     if (!runner.iu4_greedy && concurrency == 1U && !use_mtp && !use_external && eff_ep_world == 1U &&
         set.cfg.hidden && set.cfg.hidden % 64U == 0U &&
         runner.store.req("output.weight").dtype == GgmlType::IU4_G64_SOA &&

@@ -17,7 +17,38 @@ void rejects(F action) {
     throw std::runtime_error("expected rejection");
 }
 
+static void batch_identity() {
+    static_assert(Head::admits_mask(1, true) && !Head::admits_mask(1, false));
+    // Two unit weights per slot in distinct G64 groups. A peak of 127
+    // gives Q8_1 scale one. Five raw winners become lower-ID ties.
+    constexpr unsigned m = 8;
+    std::vector<float> x(m * Head::width);
+    std::vector<std::uint8_t> codes(2 * m * Head::width / 2);
+    std::vector<std::uint16_t> scales(2 * m * Head::width / 64, 0x3c00);
+    for (unsigned t = 0; t < m; ++t) {
+        const unsigned j = t * 64;
+        codes[t * Head::width + j / 2] = 1;
+        codes[t * Head::width + (Head::width + j) / 2] = 0x10;
+        auto *row = x.data() + t * Head::width + j;
+        row[0] = 1.2f;
+        row[1] = t == 0 || t == 4 || t == 6 ? 0.8f : 1.4f;
+        row[2] = 127;
+    }
+    strix::core::screen_head_iu4::ScreenHead head(codes, scales);
+    const auto raw = head.run(x, {2, 1, 0, false});
+    for (auto &v : x) v = std::nearbyint(v);
+    const auto incumbent = head.run(x, {2, 1, 0, false});
+    const auto &selected = Head::admits_mask(m, true) ? raw : incumbent;
+    for (unsigned t = 0; t < m; ++t) {
+        const unsigned expected = 2 * t;
+        if (raw[t].id != expected + unsigned(t != 0 && t != 4 && t != 6) ||
+            selected[t].id != expected || selected[t].score != 1)
+            throw std::runtime_error("T8 activation identity");
+    }
+}
+
 int main() {
+    batch_identity();
     // A valid shared one-token vocabulary is not a Nano head.
     std::vector<std::uint8_t> codes(Head::width / 2);
     std::vector<std::uint16_t> scales(Head::width / 64, 0x3c00);

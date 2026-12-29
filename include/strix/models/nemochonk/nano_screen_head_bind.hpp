@@ -16,6 +16,12 @@ struct NanoScreenHead {
     static constexpr std::size_t prefix_bytes =
         vocab * sizeof(core::screen_head_iu4::Plane<core::screen_head_iu4::prefix>);
 
+    // The mask certifies the single-row HIP FP32 scorer only. Batched
+    // TURBO may quantize the query itself, and CUDA can use half2.
+    static constexpr bool admits_mask(unsigned concurrency, bool hip) {
+        return hip && concurrency == 1;
+    }
+
     // Borrow immutable host IU4_G64_SOA output.weight planes (signed low
     // nibble first, FP16 scale bits). Keep both alive across all T=1..8
     // calls on the returned index. Scores use the host binary64 reference.
