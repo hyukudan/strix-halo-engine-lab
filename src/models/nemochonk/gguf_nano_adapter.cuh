@@ -14,6 +14,9 @@
 
 #include "strix/exec/gpu_rows.cuh"
 #include "strix/env_flags.hpp"
+#include "strix/core/ep2_graph_cache_key.hpp"
+#include "strix/core/prefill_chunk_policy.hpp"
+#include "strix/moe/ep2_route_filter.hpp"
 #include "strix/moe/mxfp4_soa.hpp"
 #include "core/act_q8_1.cuh"
 #include "core/screened_head.hpp"
@@ -5984,10 +5987,17 @@ static constexpr unsigned kEpInvalidExpert = 0xFFFFFFFFU;
 
 __global__ void ep_remap_ids_kernel(const unsigned *__restrict__ global_ids,
                                     unsigned *__restrict__ local_ids,
-                                    unsigned n, unsigned ep_start, unsigned ep_count) {
+                                    unsigned n, unsigned ep_start, unsigned ep_count,
+                                    bool filter) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const unsigned id = global_ids[i];
+    if (filter) {
+        // Preserve token-major slot order for the existing scatter and combine passes.
+        const unsigned slot[]{id};
+        local_ids[i] = strix::moe::ep2_route_filter(slot, 1, ep_start, ep_count).local_ids[0];
+        return;
+    }
     local_ids[i] = (id >= ep_start && id < ep_start + ep_count) ? (id - ep_start) : kEpInvalidExpert;
 }
 
@@ -10091,6 +10101,7 @@ struct MtpDrafter {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     gpu::Buffer<unsigned> ep_local_ids;
 #endif
+    bool ep_route_filter = false;
     unsigned ep_rank = 0U, ep_world = 1U, ep_exp_start = 0U, ep_exp_count = 0U;
     bool tp2_moe = false;
     unsigned local_moe_inter = 4096U;
@@ -10116,6 +10127,7 @@ struct MtpDrafter {
         tp2_moe = (tp_split_moe && world == 2U);
         local_moe_inter = tp2_moe ? 2048U : 4096U;
         ep_exp_count = tp2_moe ? cfg.experts : (cfg.experts / world);
+        ep_route_filter = !tp2_moe && world == 2U && strix::envcfg::nano_ep2_route_filter();
         ep_exp_start = tp2_moe ? 0U : (rank * ep_exp_count);
         mtp_set = GgufSet{};
         mtp_set.parse_shard(path, false, true);
@@ -10348,7 +10360,7 @@ struct MtpDrafter {
                 cfg.latent, cfg.top_k, cfg.expert_scale);
         } else {
             ep_remap_ids_kernel<<<(cfg.top_k + 255) / 256, 256, 0, stream>>>(
-                moe_ids.p, ep_local_ids.p, cfg.top_k, ep_exp_start, ep_exp_count);
+                moe_ids.p, ep_local_ids.p, cfg.top_k, ep_exp_start, ep_exp_count, ep_route_filter);
             moe_b17_up_compact_ep_kernel<4><<<dim3((4096 + 3) / 4, cfg.top_k), 128, 0, stream>>>(
                 up_exps.dev->p, ep_local_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.top_k, cfg.expert_clamp);
             moe_b17_down_compact_ep_kernel<4><<<dim3((cfg.latent + 3) / 4, cfg.top_k), 128, 0, stream>>>(
@@ -10875,13 +10887,40 @@ struct NanoRunner {
     join::StreamJoin ep_mapped_join;
     wire::WireFormat decode_wire = wire::WireFormat::fp32;
 
+    bool negotiate_ep_chunk() const {
+        return !window_ring_mode && (prefill_chunk == 4096U || prefill_chunk == 8192U);
+    }
+
+    void plan_ep_prefill() {
+        if (!negotiate_ep_chunk()) return;
+        size_t free_bytes = 0, total_bytes = 0;
+        gpu::check(STRIX_GN_API(MemGetInfo)(&free_bytes, &total_bytes));
+        std::uint64_t budgets[2]{};
+        budgets[ep_rank] = free_bytes;
+        const auto tx = std::as_bytes(std::span(budgets + ep_rank, 1));
+        auto rx = std::as_writable_bytes(std::span(budgets + (ep_rank ^ 1U), 1));
+        if (ep_rank == 0U) ep_hooks.host_send(tx);
+        ep_hooks.host_receive(rx);
+        if (ep_rank == 1U) ep_hooks.host_send(tx);
+
+        // Use the HIP startup estimate (4 GiB per 4096 rows), reserving
+        // the additional 4 GiB of the 8192-row startup threshold.
+        using Route = strix::core::PrefillRoute;
+        const unsigned rows = strix::core::pair_prefill_tier(
+            tp2_moe ? Route::halo_tp2 : Route::halo_ep2, prefill_chunk,
+            budgets[0], budgets[1], 1ULL << 20, 4ULL << 30);
+        if (!rows) throw std::runtime_error("insufficient EP2 prefill scratch budget");
+        prefill_chunk = rows;
+    }
+
     void agree_ep_policy(unsigned draft, std::string_view tier, unsigned batch) {
         const auto requested = wire::decode_compact_wire_mode(wire::WireFormat::bf16);
         const bool mapped = join::mapped_decode_join_enabled() && !window_ring_mode;
         decode_wire = mapped ? requested : wire::WireFormat::fp32;
         const unsigned layout = unsigned(tp2_shexp) | (unsigned(tp2_dense) << 1U) |
             (unsigned(tp2_gdp) << 2U) | (unsigned(tp2_attn) << 3U) | (unsigned(tp2_moe) << 4U) |
-            (unsigned(window_ring_mode) << 5U);
+            (unsigned(window_ring_mode) << 5U) | (unsigned(ep_graph_t8) << 6U) |
+            (unsigned(ep_route_filter) << 7U) | (unsigned(negotiate_ep_chunk()) << 8U);
         const unsigned overlap = unsigned(pf_mixer_overlap_enabled()) | (unsigned(pf_ffn_overlap_enabled()) << 1U);
         ep_hooks.agree({0x45503201U, ep_rank, layout, wire::encode_decode_compact_wire(decode_wire),
                         unsigned(ep_hooks.has_direct), overlap, prefill_chunk, draft, batch,
@@ -10897,7 +10936,10 @@ struct NanoRunner {
     bool direct_decode() const {
         return decode_wire == wire::WireFormat::int8_g256 && ep_hooks.has_direct;
     }
-    static constexpr unsigned kEpMaxGraphT = 4U;
+    static constexpr unsigned kEpMaxGraphT = strix::core::kEpMaxGraphT;
+    bool ep_graph_t8 = false;
+    bool ep_route_filter = false;
+    std::uint64_t ep_buffer_epoch = 0;
     struct EpExchangePt {
         float *d_mixed = nullptr;
         unsigned *d_ids = nullptr;
@@ -10915,14 +10957,14 @@ struct NanoRunner {
     struct EpFwdGraphSeq {
         DecodeGraph pre_graph;
         std::vector<std::unique_ptr<EpExchangePt>> exchanges;
-        const unsigned *d_pos0 = nullptr;
+        strix::core::Ep2GraphCacheKey key{};
         bool captured = false;
         bool capturing = false;
         DecodeGraph *cur_graph = nullptr;
         void reset() {
             pre_graph.reset();
             exchanges.clear();
-            d_pos0 = nullptr;
+            key = {};
             captured = false;
             capturing = false;
             cur_graph = nullptr;
@@ -11604,6 +11646,9 @@ struct NanoRunner {
 
     void ensure_prefill_scratch(unsigned max_t) {
         if (pf.cap >= max_t) return;
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        ++ep_buffer_epoch;
+#endif
         pf.cap = max_t;
         const size_t H = cfg.hidden, L = cfg.hc_count, T = max_t;
         pf.lanes = std::make_unique<gpu::Buffer<float>>(T * L * H);
@@ -14284,7 +14329,7 @@ struct NanoRunner {
                         pf.sorted_orig_slot->p, pf.orig_to_sorted->p, total_slots);
                 } else {
                     ep_remap_ids_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
-                        pf.moe_ids->p, pf.ep_local_ids->p, total_slots, ep_exp_start, ep_exp_count);
+                        pf.moe_ids->p, pf.ep_local_ids->p, total_slots, ep_exp_start, ep_exp_count, ep_route_filter);
                     gpu::check(STRIX_GN_API(MemsetAsync)(pf.counts->p, 0, ep_exp_count * sizeof(unsigned), stream));
                     gpu::check(STRIX_GN_API(MemsetAsync)(pf.orig_to_sorted->p, 0xFF, total_slots * sizeof(unsigned), stream));
                     gpu::check(STRIX_GN_API(MemsetAsync)(pf.sorted_tok->p, 0, total_slots * sizeof(unsigned), stream));
@@ -14629,7 +14674,7 @@ struct NanoRunner {
                 const unsigned *ids_ptr = tp2_moe ? pf.moe_ids->p : pf.ep_local_ids->p;
                 if (!tp2_moe) {
                     ep_remap_ids_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
-                        pf.moe_ids->p, pf.ep_local_ids->p, total_slots, ep_exp_start, ep_exp_count);
+                        pf.moe_ids->p, pf.ep_local_ids->p, total_slots, ep_exp_start, ep_exp_count, ep_route_filter);
                 }
                 if (T >= 2 && T <= 4 && total_slots <= 64U) {
                     moe_dedup_slots_ep_kernel<<<1, 64, 0, stream>>>(
@@ -15496,11 +15541,17 @@ struct NanoRunner {
     void forward_batch_device_impl(unsigned T, const unsigned *d_pos0, bool save_gdp_snaps,
                                    bool multislot, bool multislot_verify2 = false, Tap tap = nullptr) {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        const bool use_ep_graph = (ep_world > 1U && !window_ring_mode && use_graph && T >= 1U && T <= kEpMaxGraphT &&
+        const bool use_ep_graph = (ep_world > 1U && !window_ring_mode && use_graph && T >= 1U && T <= (ep_graph_t8 ? kEpMaxGraphT : 4U) &&
                                    !multislot && !(profile_decode && dec_prof_active) && !capture_expert_stats);
         if (use_ep_graph) {
             auto &seq = ep_fwd_graphs[T][save_gdp_snaps ? 1 : 0];
-            if (seq.captured && seq.d_pos0 == d_pos0) {
+            // EP admits one active sequence and a fixed floating-point router.
+            const strix::core::Ep2GraphCacheKey key{
+                T, ep_rank, 1U, unsigned(tp2_moe) | (unsigned(ep_route_filter) << 1U),
+                gdp_fp16_enabled(), ep_buffer_epoch, false, unsigned(save_gdp_snaps),
+                reinterpret_cast<std::uintptr_t>(d_pos0)};
+            if (!key.valid()) throw std::logic_error("invalid EP2 graph binding");
+            if (seq.captured && seq.key == key) {
                 gpu::check(hipGraphLaunch(seq.pre_graph.exec, stream));
                 for (auto &ex : seq.exchanges) {
                     ep2_do_decode_join(ex->d_mixed, ex->n_floats, ex->d_ids, ex->n_ids,
@@ -15510,7 +15561,7 @@ struct NanoRunner {
                 return;
             }
             seq.reset();
-            seq.d_pos0 = d_pos0;
+            seq.key = key;
             seq.capturing = true;
             seq.cur_graph = &seq.pre_graph;
             ep_active_seq = &seq;
@@ -17204,6 +17255,8 @@ inline int run_main(int argc, char **argv) {
         runner.tp2_gdp = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_GDP") == nullptr);
         runner.tp2_attn = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_ATTN") == nullptr);
         runner.tp2_moe = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_MOE") == nullptr);
+        runner.ep_graph_t8 = strix::envcfg::nano_ep2_graph_t8();
+        runner.ep_route_filter = !runner.tp2_moe && strix::envcfg::nano_ep2_route_filter();
         if (runner.tp2_gdp) runner.local_gdp_heads = set.cfg.gdp_heads / 2U;
         if (runner.tp2_attn) runner.local_attn_heads = set.cfg.attn_heads / 2U;
         if (runner.tp2_dense) runner.local_dinter = 12288U / 2U;
@@ -17640,8 +17693,10 @@ inline int run_main(int argc, char **argv) {
     }
 #endif
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-    if (eff_ep_world > 1U)
+    if (eff_ep_world > 1U) {
         runner.agree_ep_policy(runner.mtp_drafter ? mtp_draft : 0U, profile, concurrency);
+        runner.plan_ep_prefill();
+    }
 #endif
     runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, std::max(mtp_draft + 1, concurrency * (mtp_draft > 0U ? 2U : 1U))));
     if (concurrency > 1U) runner.init_multislot(concurrency, mtp_draft > 0U && runner.mtp_drafter != nullptr);

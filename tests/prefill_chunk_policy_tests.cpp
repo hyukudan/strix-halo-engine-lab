@@ -9,6 +9,11 @@ using Error = PrefillRefusal;
 constexpr std::uint64_t MiB = 1ULL << 20;
 constexpr auto GiB = 1024 * MiB;
 
+static_assert(pair_prefill_tier(Route::halo_tp2, 8192, 12*GiB, 12*GiB, MiB, 4*GiB) == 8192);
+static_assert(pair_prefill_tier(Route::halo_ep2, 8192, 11*GiB, 12*GiB, MiB, 4*GiB) == 4096);
+static_assert(pair_prefill_tier(Route::halo_tp2, 4096, 12*GiB, 3*GiB, MiB, 4*GiB) == 2048);
+static_assert(pair_prefill_tier(Route::halo_ep2, 4096, GiB, 12*GiB, MiB, 4*GiB) == 0);
+
 // Synthetic post-load free memory, independent of physical capacity.
 constexpr PrefillChunkRequest rtx96{Route::cuda_single, 8192, 72 * GiB, 4 * GiB, MiB};
 constexpr PrefillChunkRequest rtx4090_24{Route::cuda_single, 8192, 5 * GiB, 2 * GiB, MiB};
@@ -57,9 +62,60 @@ void boundaries(PrefillChunkRequest q, unsigned ceiling, unsigned tile) {
     --q.free_bytes;
     check(q, 0, Error::headroom_exceeds_free);
 }
+constexpr bool schedules(Route route, unsigned limit) {
+    PrefillChunkRequest a{route, 16391, 9007, 7, 1, 0, 64, limit};
+    PrefillChunkRequest b{route, 16391, 24600, 24, 3, 0, 128, 8192};
+    while (a.remaining) {
+        const auto x = select_pair_prefill_chunk(a, b);
+        const auto y = select_pair_prefill_chunk(b, a);
+        const auto expected = a.remaining < limit ? a.remaining : limit;
+        if (x.reason != Error::none || y.reason != Error::none ||
+            x.rows != expected || y.rows != expected ||
+            x.workspace_bytes[0] != expected || x.workspace_bytes[1] != 3U * expected ||
+            y.workspace_bytes[0] != x.workspace_bytes[1] ||
+            y.workspace_bytes[1] != x.workspace_bytes[0]) return false;
+        a.remaining -= x.rows;
+        b.remaining -= y.rows;
+        a.pos0 += x.rows;
+        b.pos0 += y.rows;
+    }
+    return b.remaining == 0 && a.pos0 == 16391 && b.pos0 == a.pos0;
+}
+
+constexpr bool pair_limits(Route route) {
+    PrefillChunkRequest a{route, 9000, 200, 8, 1, 0, 64};
+    auto b = a;
+    b.free_bytes = 9000;
+    b.alignment = 128;
+    if (select_pair_prefill_chunk(a, b).rows != 128) return false;
+    a.free_bytes = 72;
+    if (select_pair_prefill_chunk(a, b).reason != Error::insufficient_memory) return false;
+    a.free_bytes = 9000;
+    b.bytes_per_row = 2;
+    if (select_pair_prefill_chunk(a, b).rows != 4096) return false;
+    b.max_rows = 3072;
+    if (select_pair_prefill_chunk(a, b).reason != Error::invalid_ceiling) return false;
+    b.max_rows = 0;
+    b.pos0 = 1;
+    if (select_pair_prefill_chunk(a, b).reason != Error::schedule_mismatch) return false;
+    b.pos0 = 0;
+    --b.remaining;
+    if (select_pair_prefill_chunk(a, b).reason != Error::schedule_mismatch) return false;
+    ++b.remaining;
+    b.free_bytes = 0;
+    return select_pair_prefill_chunk(a, b).reason == Error::headroom_exceeds_free;
+}
 } // namespace
 
 int main() {
+    constexpr Route routes[]{Route::halo_ep2, Route::halo_tp2};
+    for (auto route : routes) {
+        if (!pair_limits(route) || !schedules(route, 2048) ||
+            !schedules(route, 4096) || !schedules(route, 8192)) {
+            std::fprintf(stderr, "pair schedule failed for route %u\n", unsigned(route));
+            return 1;
+        }
+    }
     boundaries(rtx96, 2048, 64);
     boundaries(rtx4090_24, 2048, 64);
     boundaries(halo_uma, 2048, 64);

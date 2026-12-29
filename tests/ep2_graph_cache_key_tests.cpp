@@ -10,18 +10,18 @@ static_assert(strix::core::kEpMaxGraphT == 8U);
 static_assert(std::is_trivially_copyable_v<Key>);
 
 constexpr int check(unsigned mode) {
-    using Table = Ep2GraphCacheTable<4>;
+    using Table = Ep2GraphCacheTable<8>;
     Table table;
-    const Key base{1U, 0U, 1U, mode, false, 0U, false};
-    constexpr unsigned widths[]{1U, 2U, 4U, 8U};
-    for (std::size_t i = 0; i < 4; ++i) {
+    const Key base{3U, 0U, 1U, mode, false, 0U, false};
+    constexpr unsigned widths[]{3U, 1U, 2U, 4U, 5U, 6U, 7U, 8U};
+    for (std::size_t i = 0; i < 8; ++i) {
         auto key = base;
         key.t = widths[i];
         if (table.find(key) != Table::npos || table.insert(key) != i ||
             table.find(key) != i) return __LINE__;
     }
 
-    constexpr unsigned rejected[]{0U, 3U, 5U, 6U, 7U, 9U, 257U, ~0U};
+    constexpr unsigned rejected[]{0U, 9U, 257U, ~0U};
     for (unsigned t : rejected) {
         auto key = base;
         key.t = t;
@@ -35,13 +35,17 @@ constexpr int check(unsigned mode) {
     invalid.active_c = 0U;
     if (table.insert(invalid) != Table::npos) return __LINE__;
 
-    Key variants[]{base, base, base, base, base, base};
+    Key variants[]{base, base, base, base, base, base, base, base, base, base};
     variants[0].rank = 1U;
     variants[1].active_c = 2U;
     variants[2].mode ^= 1U;
     variants[3].fp16_state = true;
     variants[4].buffer_epoch = 1ULL << 40;
     variants[5].router_q8_flag = true;
+    variants[6].snapshot_mode = 1;
+    variants[7].snapshot_mode = 2;
+    variants[8].buffer_binding = 0x1000;
+    variants[9].buffer_binding = 0x2000;
     for (const auto& key : variants) {
         if (key == base || table.find(key) != Table::npos) return __LINE__;
         Ep2GraphCacheTable<1> single;
@@ -50,11 +54,11 @@ constexpr int check(unsigned mode) {
     }
 
     if (table.insert(base) != 0) return __LINE__;
-    for (std::size_t i = 0; i < 6; ++i) {
-        const auto slot = i % 4;
+    for (std::size_t i = 0; i < 10; ++i) {
+        const auto slot = i % 8;
         auto victim = base;
         victim.t = widths[slot];
-        if (i >= 4) victim = variants[i - 4];
+        if (i >= 8) victim = variants[i - 8];
         if (table.find(victim) != slot || table.insert(variants[i]) != slot ||
             table.find(victim) != Table::npos || table.find(variants[i]) != slot)
             return __LINE__;

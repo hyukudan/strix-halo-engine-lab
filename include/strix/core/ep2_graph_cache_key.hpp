@@ -17,13 +17,15 @@ struct Ep2GraphCacheKey {
     unsigned t;
     unsigned rank;
     unsigned active_c;
-    unsigned mode; // Caller encodes all capture variants, including snapshot policy.
+    unsigned mode; // Capture variant independent of snapshot policy.
     bool fp16_state;
     std::uint64_t buffer_epoch;
     bool router_q8_flag;
+    unsigned snapshot_mode = 0;
+    std::uintptr_t buffer_binding = 0; // Binding identity, paired with buffer_epoch.
 
     [[nodiscard]] STRIX_EP2_HD constexpr bool valid() const noexcept {
-        return (t == 1U || t == 2U || t == 4U || t == kEpMaxGraphT) &&
+        return t >= 1U && t <= kEpMaxGraphT &&
                rank < 2U && active_c != 0U;
     }
 
