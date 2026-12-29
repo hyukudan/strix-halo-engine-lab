@@ -19,6 +19,8 @@ endfunction()
 
 strix_reference_test(magi2_turbovaed_tests)
 strix_reference_test(magi2_video_writer_tests)
+strix_reference_test(magi2_sequence_builder_tests)
+target_compile_options(magi2_sequence_builder_tests PRIVATE -UNDEBUG)
 strix_reference_test(nvfp4_gemv_tests)
 strix_reference_test(iu4_screen_bound_tests)
 set_tests_properties(iu4_screen_bound_tests PROPERTIES LABELS "cpu;exactness")
