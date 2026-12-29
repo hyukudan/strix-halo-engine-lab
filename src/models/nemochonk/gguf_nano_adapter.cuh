@@ -508,7 +508,8 @@ using ::strix::core::iu4_gdp6::dot_f4_f4;
 // Streams one uint32_t (4 int8s) at a time to keep VGPR pressure tiny.
 template <int RPB = 4, int BM = 1>
 __global__ void matmat_q8_0_soa_hip_kernel(const std::uint8_t *__restrict__ W, const float *__restrict__ X,
-                                           float *__restrict__ Y, unsigned k, unsigned rows, float clamp) {
+                                           float *__restrict__ Y, unsigned k, unsigned rows, float clamp,
+                                           unsigned active = BM) {
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
     if (r >= rows) return;
     const unsigned n_blocks = k >> 5;
@@ -525,6 +526,7 @@ __global__ void matmat_q8_0_soa_hip_kernel(const std::uint8_t *__restrict__ W, c
             const float4 wa = decode_i8x4(word);
 #pragma unroll
             for (int m = 0; m < BM; ++m) {
+                if (BM == 8 && unsigned(m) >= active) continue;
                 const float4 *x4 = reinterpret_cast<const float4 *>(X + size_t(m) * k) + off;
                 g[m] += dot_f4_f4(wa, __ldg(x4));
             }
@@ -550,6 +552,7 @@ __global__ void matmat_q8_0_soa_hip_kernel(const std::uint8_t *__restrict__ W, c
     for (; j < n16; j += 32U) do_step(j);
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
+        if (BM == 8 && unsigned(m) >= active) continue;
         const float v = warp_sum32(sum[m]);
         if (lane == 0) Y[size_t(m) * rows + r] = apply_sq_clamp(v, clamp);
     }
@@ -564,8 +567,8 @@ inline void dispatch_matmat_q8_0_soa_hip(const std::uint8_t *w, const float *X, 
         const unsigned rem = T - off;
         const float *xo = X + size_t(off) * k;
         float *yo = Y + size_t(off) * rows;
-        if (rem >= 8U) {
-            matmat_q8_0_soa_hip_kernel<4, 8><<<grid, 128, 0, stream>>>(w, xo, yo, k, rows, clamp);
+        if (nano_launch::hip_dense_bm8(rem)) {
+            matmat_q8_0_soa_hip_kernel<4, 8><<<grid, 128, 0, stream>>>(w, xo, yo, k, rows, clamp, rem);
             off += 8U;
         } else if (rem >= 6U) {
             matmat_q8_0_soa_hip_kernel<4, 6><<<grid, 128, 0, stream>>>(w, xo, yo, k, rows, clamp);
@@ -591,7 +594,8 @@ inline void dispatch_matmat_q8_0_soa_hip(const std::uint8_t *w, const float *X, 
 // Multiplies FP16 group scale ONCE per uint4 per token.
 template <int RPB = 4, int BM = 1>
 __global__ void matmat_iu4_g64_soa_hip_kernel(const std::uint8_t *__restrict__ W, const float *__restrict__ X,
-                                              float *__restrict__ Y, unsigned k, unsigned rows, float clamp) {
+                                              float *__restrict__ Y, unsigned k, unsigned rows, float clamp,
+                                              unsigned active = BM) {
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
     if (r >= rows) return;
     const unsigned n_groups = k >> 6;
@@ -612,6 +616,7 @@ __global__ void matmat_iu4_g64_soa_hip_kernel(const std::uint8_t *__restrict__ W
             decode_i4x8(wv.w, wa[3], wb[3]);
 #pragma unroll
             for (int m = 0; m < BM; ++m) {
+                if (BM == 8 && unsigned(m) >= active) continue;
                 const float4 *x4 = reinterpret_cast<const float4 *>(X + size_t(m) * k);
                 float g = 0.0f;
 #pragma unroll
@@ -659,6 +664,7 @@ __global__ void matmat_iu4_g64_soa_hip_kernel(const std::uint8_t *__restrict__ W
     }
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
+        if (BM == 8 && unsigned(m) >= active) continue;
         const float v = warp_sum32(sum[m]);
         if (lane == 0) Y[size_t(m) * rows + r] = apply_sq_clamp(v, clamp);
     }
@@ -699,8 +705,8 @@ inline void dispatch_matmat_iu4_g64_soa_hip(const std::uint8_t *w, const float *
         const unsigned rem = T - off;
         const float *xo = X + size_t(off) * k;
         float *yo = Y + size_t(off) * rows;
-        if (rem >= 8U) {
-            matmat_iu4_g64_soa_hip_kernel<4, 8><<<grid, 128, 0, stream>>>(w, xo, yo, k, rows, clamp);
+        if (nano_launch::hip_dense_bm8(rem)) {
+            matmat_iu4_g64_soa_hip_kernel<4, 8><<<grid, 128, 0, stream>>>(w, xo, yo, k, rows, clamp, rem);
             off += 8U;
         } else if (rem >= 6U) {
             matmat_iu4_g64_soa_hip_kernel<4, 6><<<grid, 128, 0, stream>>>(w, xo, yo, k, rows, clamp);
@@ -11863,6 +11869,15 @@ struct NanoRunner {
         pf.attn_out = std::make_unique<gpu::Buffer<float>>(T * local_attn_heads * cfg.head_dim);
         pf.idx_k = std::make_unique<gpu::Buffer<float>>(T * cfg.idx_dim);
 #ifdef __HIPCC__
+        // Reserve both stream-ordered Q8_1 packs before single-slot graph capture.
+        if (max_t >= 5U && q8_fast_capable && moe_q8_1_enabled() && cfg.top_k &&
+            cfg.top_k <= 128U / 5U && cfg.latent % 64U == 0U) {
+            const size_t rows = std::min({max_t, nano_launch::dedup128_rows, 128U / cfg.top_k});
+            const size_t codes = rows * std::max<size_t>(cfg.latent, size_t(cfg.top_k) * 4096U);
+            const size_t need = (codes + codes / 64U * sizeof(float)) / sizeof(_Float16);
+            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < need)
+                pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(need);
+        }
         if (wmma_decode_enabled()) {
             const size_t max_k = std::max<size_t>({
                 H,
@@ -15176,6 +15191,9 @@ struct NanoRunner {
                         pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
                 }
             } else if ((multislot && T >= 2U && T <= 8U && total_slots <= 128U) ||
+                       (!multislot && nano_launch::hip_single_dedup128(
+                           T, cfg.top_k, cfg.experts, q8_fast_capable, pf.cap, pf.moe_ids->n,
+                           pf.d_uniq_eid->n, pf.d_uniq_mask->n)) ||
                        hip_ms_moe_q8_1) {
                 const bool use_moe_q8_1 = moe_q8_1_enabled();
                 if (use_moe_q8_1 &&
@@ -15226,7 +15244,7 @@ struct NanoRunner {
                             z_p, q_buf, sz_buf, tc, cfg.latent, stream);
                         if (up_exps.dtype == GgmlType::MXFP4_SOA) {
                             const auto project = narrow
-                                ? q8::launch_moe_mxfp4_soa_up_dedup128_q8_1<16, 8>
+                                ? q8::launch_moe_mxfp4_soa_up_dedup128_q8_1<16, nano_launch::dedup128_rows>
                                 : q8::launch_moe_mxfp4_soa_up_dedup256_q8_1_nolocal<8, tile, MW>;
                             project(
                                 up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
@@ -15234,7 +15252,7 @@ struct NanoRunner {
                                 cfg.expert_clamp, dedup_grid_y, stream);
                         } else {
                             const auto project = narrow
-                                ? q8::launch_moe_b17_up_dedup128_q8_1<16, 8>
+                                ? q8::launch_moe_b17_up_dedup128_q8_1<16, nano_launch::dedup128_rows>
                                 : full16 ? q8::launch_moe_b17_up_dedup256_q8_1_nolocal<8, 16, 4, true>
                                 : q8::launch_moe_b17_up_dedup256_q8_1_nolocal<8, tile, MW>;
                             project(
@@ -15246,7 +15264,7 @@ struct NanoRunner {
                             act_p, q_buf, sact_buf, slot_count, INTER, stream);
                         if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                             const auto project = narrow
-                                ? q8::launch_moe_mxfp4_soa_down_dedup128_q8_1<16, 8>
+                                ? q8::launch_moe_mxfp4_soa_down_dedup128_q8_1<16, nano_launch::dedup128_rows>
                                 : q8::launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal<8, tile, MW>;
                             project(
                                 dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
@@ -15254,7 +15272,7 @@ struct NanoRunner {
                                 dedup_grid_y, stream);
                         } else {
                             const auto project = narrow
-                                ? q8::launch_moe_b17_down_dedup128_q8_1<16, 8>
+                                ? q8::launch_moe_b17_down_dedup128_q8_1<16, nano_launch::dedup128_rows>
                                 : full16 ? q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, 16, 4, true>
                                 : q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, tile, MW>;
                             project(
@@ -15280,20 +15298,20 @@ struct NanoRunner {
                     strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
                         pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
                     if (up_exps.dtype == GgmlType::MXFP4_SOA) {
-                        strix::hip::core::nano_slot::moe_mxfp4_soa_up_compact_dedup128_kernel<16, 8><<<dim3((INTER + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
+                        strix::hip::core::nano_slot::moe_mxfp4_soa_up_compact_dedup128_kernel<16, nano_launch::dedup128_rows><<<dim3((INTER + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
                             up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                             pf.moe_z->p, pf.moe_act->p, cfg.experts, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
                     } else {
-                        strix::hip::core::nano_slot::moe_b17_up_compact_dedup128_kernel<16, 8><<<dim3((INTER + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
+                        strix::hip::core::nano_slot::moe_b17_up_compact_dedup128_kernel<16, nano_launch::dedup128_rows><<<dim3((INTER + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
                             up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                             pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
                     }
                     if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
-                        strix::hip::core::nano_slot::moe_mxfp4_soa_down_compact_dedup128_kernel<16, 8><<<dim3((cfg.latent + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
+                        strix::hip::core::nano_slot::moe_mxfp4_soa_down_compact_dedup128_kernel<16, nano_launch::dedup128_rows><<<dim3((cfg.latent + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
                             dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                             pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                     } else {
-                        strix::hip::core::nano_slot::moe_b17_down_compact_dedup128_kernel<16, 8><<<dim3((cfg.latent + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
+                        strix::hip::core::nano_slot::moe_b17_down_compact_dedup128_kernel<16, nano_launch::dedup128_rows><<<dim3((cfg.latent + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
                             dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                             pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
                     }
