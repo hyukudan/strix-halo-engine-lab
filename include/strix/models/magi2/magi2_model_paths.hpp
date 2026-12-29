@@ -1,12 +1,12 @@
 #pragma once
 
+#include "strix/env_flags.hpp"
 #include "strix/weight/safetensors_index.hpp"
 
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -24,18 +24,8 @@ struct ModelPaths {
 inline ModelPaths resolve_model_paths(GenerationMode mode, ModelPaths overrides = {}) {
     using Path = std::filesystem::path;
     auto environment = [](const char* name) -> Path {
-#ifdef _MSC_VER
-        wchar_t* buffer = nullptr;
-        std::size_t length = 0;
-        if (_wdupenv_s(&buffer, &length, Path(name).c_str()) != 0)
-            throw std::runtime_error(std::string("Cannot read ") + name);
-        std::unique_ptr<wchar_t, decltype(&std::free)> value(buffer, &std::free);
-        if (value)
-            return Path(value.get());
-#else
-        if (const char* value = std::getenv(name))
+        if (const char* value = envcfg::lookup_unrecorded(name))
             return Path(value);
-#endif
         return {};
     };
     if (overrides.config_json.empty())
