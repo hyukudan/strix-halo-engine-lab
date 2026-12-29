@@ -285,6 +285,10 @@ inline bool nano_gdp_decode_wave_norm() {
     return flag("STRIX_NANO_GDP_DECODE_WAVE_NORM", false);
 }
 
+inline bool nano_gdp6_epilogue() {
+    return envcfg::flag("STRIX_NANO_GDP6_EPILOGUE", false);
+}
+
 inline bool nano_gdp_fused() {
     return flag("STRIX_NANO_GDP_FUSED", false);
 }

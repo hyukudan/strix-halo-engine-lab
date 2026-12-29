@@ -77,6 +77,7 @@
 #include "hip/core/attn_splitkv_hip.cuh"
 #include "hip/core/nano_slot_kernels_hip.cuh"
 #include "strix/hip/core/gdp_direct_pf.cuh"
+#include "strix/hip/core/gdp6_conv_l2_epilogue.cuh"
 #include "strix/hip/core/hc_row_reduce.cuh"
 #include "strix/core/q8_fast_admission.hpp"
 #include "strix/core/q8_1_reuse_key.hpp"
@@ -7645,6 +7646,8 @@ inline bool gdp_direct_pf_enabled() {
 
 inline void validate_exact_gdp() {
 #ifdef __HIPCC__
+    if (strix::envcfg::nano_gdp6_epilogue())
+        throw std::invalid_argument("STRIX_NANO_GDP6_EPILOGUE=1 is incompatible with --profile exact");
     if (gdp_direct_pf_enabled())
         throw std::invalid_argument("STRIX_NANO_GDP_DIRECT_PF=1 is incompatible with --profile exact");
 #endif
@@ -13989,7 +13992,17 @@ struct NanoRunner {
         const bool direct_pf = hip_use_wy && gdp_direct_pf_enabled() && !gdp_fp16_enabled() &&
                                (GH == 12U || GH == 24U) && cfg.gdp_k == 128U && cfg.gdp_v == 64U &&
                                cfg.gdp_r == 3U && cfg.gdp_t == 4U;
-        if (hip_use_wy && !direct_pf) {
+        // Packing has consumed K on this stream. Reuse its storage for G1 tile edges.
+        namespace g1 = strix::hip::core::gdp6;
+        static const bool request_g1 = strix::envcfg::nano_gdp6_epilogue();
+        const g1::View epilogue{pf.gdp_taps->p, st.history.p, pf.gdp_hist_tmp->p,
+                                pf.gdp_k->p, pf.gdp_xconv->p, size_t(GH) * 704};
+        const bool use_g1 = request_g1 && !pack && !multislot && !save_snaps &&
+            g1::eligible(epilogue, pf.gdp_qkv->p, pf.gdp_k->n, T, cfg.gdp_k, cfg.gdp_v,
+                         cfg.gdp_r, cfg.gdp_t, is_gfx1151_wave32());
+        // WY prep owns its own convolution. Explicit G1 uses the standalone path
+        // (including its separate conv + L2 fallback) and keeps gate preparation.
+        if (hip_use_wy && !direct_pf && !request_g1) {
             static const bool hip_wy_mall_chunk =
                 strix::envcfg::flag("STRIX_NANO_WY_MALL_CHUNK", false);
             static const bool hip_wy_split2 = strix::envcfg::flag("STRIX_NANO_WY_SPLIT2", false);
@@ -14049,6 +14062,16 @@ struct NanoRunner {
         } else {
 #endif
         if (!cuda_prepared_gdp) {
+#ifdef __HIPCC__
+            if (use_g1) {
+                constexpr unsigned tile = g1::packed_tile_rows;
+                const dim3 grid(7U * GH, 1U + (T - 1U) / tile);
+                g1::packed_panel<tile><<<grid, 32, 0, stream>>>(epilogue, pf.gdp_qkv->p, T);
+                g1::fix_prefix<tile><<<grid, 32, 0, stream>>>(epilogue, T);
+                gpu::check(hipMemcpyAsync(st.history.p, epilogue.next, 4 * epilogue.stride * sizeof(float),
+                                          hipMemcpyDeviceToDevice, stream));
+            } else
+#endif
             if (pack) {
                 const unsigned segments = unsigned(pack->host.segments.size());
                 gdp_conv_silu_batch_kernel<128, 64, 3, 4, true>
@@ -14093,8 +14116,11 @@ struct NanoRunner {
                 gdp_conv_silu_batch_kernel<128, 64, 3, 4><<<dim3(GH, (704 + 127) / 128), 128, 0, stream>>>(
                     st.history.p, pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_xconv->p, GH, T, sh, ssh);
             }
-            gdp_qk_l2norm_batch_kernel<128, 64, 3><<<dim3(GH, T), 128, 0, stream>>>(
-                pf.gdp_xconv->p, GH, 1e-6f);
+#ifdef __HIPCC__
+            if (!use_g1)
+#endif
+                gdp_qk_l2norm_batch_kernel<128, 64, 3><<<dim3(GH, T), 128, 0, stream>>>(
+                    pf.gdp_xconv->p, GH, 1e-6f);
             gdp_precompute_gates_kernel<3><<<dim3(GH, (T + 255) / 256), 256, 0, stream>>>(
                 pf.gdp_decay->p, pf.gdp_beta_hr->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
                 GH, T, -20.f);

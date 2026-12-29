@@ -70,9 +70,29 @@ template <unsigned Tile> bool check(const Buffer &x, const Buffer &taps, const B
     }
     return true;
 }
+
+bool admission() {
+    namespace g1 = strix::hip::core::gdp6;
+    alignas(16) float buffers[6][8]{};
+    g1::View v{buffers[0], buffers[1], buffers[2], buffers[3], buffers[4], width};
+    auto admits = [&](unsigned count, unsigned capacity = 4 * width, unsigned qk = 128,
+                      unsigned value = 64, unsigned reflections = 3, unsigned history = 4, bool arch = true) {
+        return g1::eligible(v, buffers[5], capacity, count, qk, value, reflections, history, arch);
+    };
+    if (!admits(4, 0) || !admits(17) || admits(3) || admits(17, 4 * width - 1) ||
+        admits(4, 0, 64) || admits(4, 0, 128, 128) || admits(4, 0, 128, 64, 1) ||
+        admits(4, 0, 128, 64, 3, 3) || admits(4, 0, 128, 64, 3, 4, false))
+        return false;
+    ++v.edges;
+    return !admits(17);
+}
 } // namespace
 
 int main() {
+    if (!admission()) {
+        std::fputs("GDP6 admission mismatch\n", stderr);
+        return 1;
+    }
     Buffer x(rows * width), taps(width * 4), history(width * 4);
     std::mt19937 gen(102);
     auto sample = [&] { return float(int(gen() % 4097) - 2048) / 1024.f; };
