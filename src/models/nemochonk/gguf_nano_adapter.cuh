@@ -11433,6 +11433,7 @@ struct NanoRunner {
         std::unique_ptr<gpu::Buffer<_Float16>> hip_wy_q_dec, hip_wy_k_end, hip_wy_w_mat, hip_wy_a_mat, hip_wy_p_mat;
         std::unique_ptr<gpu::Buffer<float>> hip_wy_gamma_end;
         std::unique_ptr<gpu::Buffer<_Float16>> hip_x16_tmp;
+        std::unique_ptr<gpu::Buffer<std::int8_t>> hip_shexp_q8;
         std::unique_ptr<gpu::Buffer<_Float16>> hip_x16_act;
         std::unique_ptr<gpu::Buffer<Byte>> hip_a4_codes;
         std::unique_ptr<gpu::Buffer<std::uint32_t>> hip_a4_u;
@@ -11741,6 +11742,13 @@ struct NanoRunner {
         pf.moe_slots = std::make_unique<gpu::Buffer<float>>(T * cfg.top_k * cfg.latent);
         pf.shexp_act = std::make_unique<gpu::Buffer<float>>(T * local_shexp_inter);
         pf.shexp_out = std::make_unique<gpu::Buffer<float>>(T * H);
+#if defined(__HIPCC__) && defined(STRIX_NANO_HAS_BLAS)
+        if (max_t >= 8U && t8_q8_1_enabled()) {
+            // Up and down reuse one allocation in stream order. Routed work owns hip_x16_tmp.
+            const size_t codes = (max_t >= 16U ? 16U : 8U) * std::max<size_t>(H, local_shexp_inter);
+            pf.hip_shexp_q8 = std::make_unique<gpu::Buffer<std::int8_t>>(codes + codes / 64U * sizeof(float));
+        }
+#endif
         pf.d_tok_ids = std::make_unique<gpu::Buffer<unsigned>>(T);
         pf.moe_ids = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
         pf.counts = std::make_unique<gpu::Buffer<unsigned>>(cfg.experts);
@@ -14066,22 +14074,42 @@ struct NanoRunner {
         bool shexp_async = false;
 #if defined(__HIPCC__) && defined(STRIX_NANO_HAS_BLAS)
         static const bool overlap = strix::envcfg::flag("STRIX_NANO_SHARED_FFN_OVERLAP", true);
+        // Select the same pair before generic T=16 BLAS dispatch on either schedule.
+        const bool shexp_q8 = (T == 8U || T == 16U) && t8_q8_1_enabled() &&
+            cfg.hidden % 64U == 0U && local_shexp_inter % 64U == 0U &&
+            strix::nemochonk::nano_launch::shared_ffn_overlap(
+                T, multislot, multislot_verify2, ep_world, masked_decode_bm, true, true);
+        const auto launch_shexp_q8 = [&](const ResidentTensor &up, const ResidentTensor &down, hipStream_t target) {
+            namespace act = strix::core::act_q8_1;
+            const auto dispatch = T == 8U ? act::dispatch_matmat_iu4_g64_soa_q8_1_t8
+                                          : act::dispatch_matmat_iu4_g64_soa_q8_1_t16;
+            auto *q = pf.hip_shexp_q8->p;
+            dispatch(static_cast<const std::uint8_t *>(up.dev->p), pf.x->p, pf.shexp_act->p,
+                     q, reinterpret_cast<float *>(q + size_t(T) * cfg.hidden),
+                     cfg.hidden, local_shexp_inter, cfg.expert_clamp, target, false);
+            dispatch(static_cast<const std::uint8_t *>(down.dev->p), pf.shexp_act->p, pf.shexp_out->p,
+                     q, reinterpret_cast<float *>(q + size_t(T) * local_shexp_inter),
+                     local_shexp_inter, cfg.hidden, -1.f, target, false);
+        };
         if (strix::nemochonk::nano_launch::shared_ffn_overlap(
                 T, multislot, multislot_verify2, ep_world, masked_decode_bm, overlap,
                 cublas.shexp_policy.extra_overlap(T, cublas.shexp_gfx1151))) {
             const auto &su = store.req(p + "ffn_up_shexp.weight");
             const auto &sd = store.req(p + "ffn_down_shexp.weight");
             if (su.dtype == GgmlType::IU4_G64_SOA && sd.dtype == GgmlType::IU4_G64_SOA) {
-                // Keep the four-row schedule. Other widths use private events and
-                // scratch-free projections so routed work can reuse its own buffers.
                 const auto side = T == 4U ? cublas.moe_streams[0] : cublas.shexp_stream;
                 const auto ready = T == 4U ? cublas.moe_fork_ev : cublas.shexp_fork;
                 gpu::check(hipEventRecord(ready, stream));
                 gpu::check(hipStreamWaitEvent(side, ready, 0));
-                dispatch_matmat_iu4_g64_soa_hip(static_cast<const std::uint8_t *>(su.dev->p),
-                    pf.x->p, pf.shexp_act->p, T, cfg.hidden, local_shexp_inter, cfg.expert_clamp, side);
-                dispatch_matmat_iu4_g64_soa_hip(static_cast<const std::uint8_t *>(sd.dev->p),
-                    pf.shexp_act->p, pf.shexp_out->p, T, local_shexp_inter, cfg.hidden, -1.f, side);
+                if (shexp_q8) {
+                    launch_shexp_q8(su, sd, side);
+                } else {
+                    dispatch_matmat_iu4_g64_soa_hip(static_cast<const std::uint8_t *>(su.dev->p),
+                        pf.x->p, pf.shexp_act->p, T, cfg.hidden, local_shexp_inter, cfg.expert_clamp, side);
+                    dispatch_matmat_iu4_g64_soa_hip(static_cast<const std::uint8_t *>(sd.dev->p),
+                        pf.shexp_act->p, pf.shexp_out->p, T, local_shexp_inter, cfg.hidden, -1.f, side);
+                }
+                gpu::check(hipEventRecord(T == 4U ? cublas.moe_join_ev[0] : cublas.shexp_join, side));
                 shexp_async = true;
             }
         }
@@ -15128,9 +15156,7 @@ struct NanoRunner {
         prof_dec_mark(&dec_prof.moe_lat_up_ms);
         if (shexp_async) {
 #if defined(__HIPCC__) && defined(STRIX_NANO_HAS_BLAS)
-            const auto side = T == 4U ? cublas.moe_streams[0] : cublas.shexp_stream;
             const auto done = T == 4U ? cublas.moe_join_ev[0] : cublas.shexp_join;
-            gpu::check(hipEventRecord(done, side));
             gpu::check(hipStreamWaitEvent(stream, done, 0));
 #elif defined(STRIX_NANO_HAS_BLAS)
             gpu::check(STRIX_GN_API(EventRecord)(cublas.moe_join_ev[0], cublas.moe_streams[0]));
@@ -15144,6 +15170,11 @@ struct NanoRunner {
         const auto &su_t = store.req(p + "ffn_up_shexp.weight");
         const auto &sd_t = store.req(p + "ffn_down_shexp.weight");
         const unsigned SINTER = local_shexp_inter;
+#ifdef STRIX_NANO_HAS_BLAS
+        if (shexp_q8 && su_t.dtype == GgmlType::IU4_G64_SOA && sd_t.dtype == GgmlType::IU4_G64_SOA) {
+            launch_shexp_q8(su_t, sd_t, stream);
+        } else
+#endif
         if (!masked_decode_bm && !force_dense_bf16 && !use_dense_a4w4 && !(use_t8_q8_1 && T >= 8U && (T & 7U) == 0U) &&
             T >= 8U && (cfg.hidden % 128U) == 0U &&
             (SINTER % 128U) == 0U &&
