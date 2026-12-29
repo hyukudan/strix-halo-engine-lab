@@ -240,6 +240,10 @@ inline bool nano_t16_q8_1(bool default_on = false) {
     return flag("STRIX_NANO_T16_Q8_1", default_on, EnvFlagMatch::exact);
 }
 
+inline bool nano_shortcut_overlap() {
+    return flag("STRIX_NANO_SHORTCUT_OVERLAP", false, EnvFlagMatch::exact);
+}
+
 inline bool nano_w2_nz_list() {
     return flag("STRIX_NANO_W2_NZ_LIST", false, EnvFlagMatch::exact);
 }
