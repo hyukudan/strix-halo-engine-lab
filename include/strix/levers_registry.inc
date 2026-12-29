@@ -1013,6 +1013,7 @@
 {"STRIX_H3_GEMM_BN", "choice", "site", "unclassified", ""},
 {"STRIX_H3_GEMM_QUANT_FAST", "text", "site", "unclassified", "docs/models/minimax-h3/README.md"},
 {"STRIX_H3_GEMM_RASTER_M", "text", "site", "unclassified", ""},
+{"STRIX_H3_GRAPH_REPLAY", "flag", "off", "unclassified", "docs/models/minimax-h3/decoder-schedules.md"},
 {"STRIX_H3_I4_PRUNE", "text", "site", "unclassified", ""},
 {"STRIX_H3_I4_SPLIT_TAIL", "text", "site", "unclassified", ""},
 {"STRIX_H3_LORA_WMMA", "text", "site", "unclassified", ""},

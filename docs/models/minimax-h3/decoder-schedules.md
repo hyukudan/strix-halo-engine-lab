@@ -89,3 +89,11 @@ These are candidates for bitwise comparison. Device identity and performance rem
   pitched output and caller-owned zero padding. This also applies to the text refiner.
 - `STRIX_H3_TE_EXPAND_JIT` expands HIP text weights on the compute stream immediately before
   QKV, output, gate/up and down GEMMs. The expansion-only benchmark retains layer order.
+
+## Experimental HIP image graph replay
+
+`STRIX_H3_GRAPH_REPLAY=1` opts into capture of a prepared dense image DiT stack
+with resident GEMM and flash attention. The default is off. Mutable inputs are
+uploaded before the stack and telemetry is read afterwards. Sparse routing,
+FBC, Turbo, taps and host fallback operators stay eager. A changed allocation
+or stack signature requires fresh capture. Native identity and timing are pending.

@@ -381,6 +381,10 @@ inline bool h3_device_euler() {
     static const bool enabled = envcfg::flag("STRIX_H3_DEVICE_EULER", false);
     return enabled;
 }
+inline bool h3_graph_replay() {
+    static const bool enabled = envcfg::flag("STRIX_H3_GRAPH_REPLAY", false);
+    return enabled;
+}
 inline bool h3_direct_vt() {
     static const bool enabled = envcfg::flag("STRIX_H3_DIRECT_VT", false);
     return enabled;
