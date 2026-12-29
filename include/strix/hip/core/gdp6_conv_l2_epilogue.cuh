@@ -1,0 +1,205 @@
+#pragma once
+
+#include <cmath>
+#include <cstddef>
+#ifdef __HIPCC__
+#include "core/act_q8_1.cuh"
+#include <hip/hip_runtime.h>
+#define STRIX_GDP6_HD __host__ __device__ __forceinline__
+#else
+#define STRIX_GDP6_HD inline
+#endif
+
+namespace strix::hip::core::gdp6 {
+
+// Packed head order: Q128, K[3][128], V[3][64]. All rows have stride heads*704.
+// Four consecutive floats per channel, oldest first. Edges need one such vector
+// per channel per tile. Keep all buffers disjoint and vector bases 16-byte
+// aligned.
+struct View {
+    const float *taps;
+    const float *previous;
+    float *next;
+    float *edges;
+    float *out;
+    std::size_t stride;
+    float epsilon = 1e-6f;
+};
+
+struct alignas(16) Four {
+    float x, y, z, w;
+};
+
+STRIX_GDP6_HD Four load(const float *p) {
+    Four v;
+#ifdef __HIP_DEVICE_COMPILE__
+    __builtin_memcpy(&v, __builtin_assume_aligned(p, 16), sizeof(v));
+#else
+    v = {p[0], p[1], p[2], p[3]};
+#endif
+    return v;
+}
+
+STRIX_GDP6_HD void store(float *p, Four v) {
+#ifdef __HIP_DEVICE_COMPILE__
+    __builtin_memcpy(__builtin_assume_aligned(p, 16), &v, sizeof(v));
+#else
+    p[0] = v.x;
+    p[1] = v.y;
+    p[2] = v.z;
+    p[3] = v.w;
+#endif
+}
+
+STRIX_GDP6_HD float activate(Four s, Four t) {
+    float a = fmaf(s.x, t.x, 0.f);
+    a = fmaf(s.y, t.y, a);
+    a = fmaf(s.z, t.z, a);
+    a = fmaf(s.w, t.w, a);
+#ifdef __HIP_DEVICE_COMPILE__
+    return a / (1.f + __expf(-a));
+#else
+    return a / (1.f + expf(-a));
+#endif
+}
+
+// TileRows >= 4. Only the last tile may be short. Its missing history
+// is supplied by the fix pass. No wave reads another wave's live state.
+template <unsigned TileRows> struct Tile {
+    static_assert(TileRows >= 4);
+    View v;
+    std::size_t first; // multiple of TileRows
+    unsigned count;    // valid rows, 1..TileRows
+    bool last;
+
+    STRIX_GDP6_HD float *edge(std::size_t c) const { return v.edges + 4 * (first / TileRows * v.stride + c); }
+    STRIX_GDP6_HD float *row(unsigned r) const { return v.out + (first + r) * v.stride; }
+    STRIX_GDP6_HD Four incoming(std::size_t c) const {
+        return load(first ? edge(c) - 4 * v.stride : v.previous + 4 * c);
+    }
+    template <bool Fix> STRIX_GDP6_HD void finish(std::size_t c, Four s) const {
+        if constexpr (!Fix) {
+            if (!last)
+                store(edge(c), s);
+        }
+        if (last && (Fix == (count < 4)))
+            store(v.next + 4 * c, s);
+    }
+};
+
+STRIX_GDP6_HD float push(Four &s, float raw, Four taps, bool ready) {
+    s = {s.y, s.z, s.w, raw};
+    return ready ? activate(s, taps) : raw;
+}
+
+#ifdef __HIPCC__
+// One logical wave32 per packed panel. Channel base is the start of a
+// 128-wide Q/K or 64-wide V. Supply projected registers (or transposed LDS)
+// as raw(local_row, column_in_panel). No full raw projection is needed.
+// Run Fix=false in the producer, then Fix=true in a subsequent kernel
+// with the same tiles. Fix reads the raw prefix in out, ignoring raw.
+template <bool Fix, bool QK, unsigned TileRows, class Raw>
+__device__ __forceinline__ void panel(Tile<TileRows> tile, std::size_t base, Raw raw) {
+    constexpr unsigned n = QK ? 4 : 2;
+    const unsigned lane = threadIdx.x & 31U;
+    Four s[n]{}, t[n];
+#pragma unroll
+    for (unsigned j = 0; j < n; ++j) {
+        const auto c = base + lane + 32 * j;
+        t[j] = load(tile.v.taps + 4 * c);
+        if constexpr (Fix)
+            s[j] = tile.incoming(c);
+    }
+    const unsigned rows = Fix && tile.count > 3 ? 3 : tile.count;
+    for (unsigned r = 0; r < rows; ++r) {
+        float *dst = tile.row(r) + base;
+        const bool ready = Fix || r >= 3;
+        float value[n], ss = 0.f;
+#pragma unroll
+        for (unsigned j = 0; j < n; ++j) {
+            const unsigned d = lane + 32 * j;
+            const float x = Fix ? dst[d] : raw(r, d);
+            value[j] = push(s[j], x, t[j], ready);
+            if constexpr (QK)
+                ss = fmaf(value[j], value[j], ss);
+        }
+        if constexpr (QK) {
+            if (ready) {
+                using namespace ::strix::core::act_q8_1;
+                const float inv = 1.f / sqrtf(__shfl(warp_sum32(ss), 0, 32) + tile.v.epsilon);
+#pragma unroll
+                for (unsigned j = 0; j < n; ++j)
+                    value[j] *= inv;
+            }
+        }
+#pragma unroll
+        for (unsigned j = 0; j < n; ++j)
+            dst[lane + 32 * j] = value[j];
+    }
+#pragma unroll
+    for (unsigned j = 0; j < n; ++j)
+        tile.template finish<Fix>(base + lane + 32 * j, s[j]);
+}
+
+// Launch after the producer on the same stream. Grid (7 * heads,
+// ceil(rows / TileRows)), block (32). One wave owns each prefix.
+template <unsigned TileRows> __global__ void fix_prefix(View v, std::size_t rows) {
+    const std::size_t first = std::size_t(blockIdx.y) * TileRows;
+    if (first >= rows)
+        return;
+    const bool last = rows - first <= TileRows;
+    const Tile<TileRows> tile{v, first, last ? unsigned(rows - first) : TileRows, last};
+    const unsigned p = blockIdx.x % 7;
+    const std::size_t base = std::size_t(blockIdx.x / 7) * 704;
+    const auto unused = [] __device__(unsigned, unsigned) { return 0.f; };
+    if (p < 4)
+        panel<true, true>(tile, base + p * 128, unused);
+    else
+        panel<true, false>(tile, base + 512 + (p - 4) * 64, unused);
+}
+#endif
+
+// CPU emulation of the two passes, including lane-zero XOR reduction order.
+// For an empty chunk copy previous to next. Input is already head-packed.
+template <unsigned TileRows> inline void reference(View v, const float *input, std::size_t rows) {
+    if (!rows) {
+        for (std::size_t c = 0; c < v.stride; ++c)
+            store(v.next + 4 * c, load(v.previous + 4 * c));
+        return;
+    }
+    auto pass = [&]<bool Fix>() {
+        for (std::size_t start = 0; start < rows; start += TileRows) {
+            const bool last = rows - start <= TileRows;
+            Tile<TileRows> tile{v, start, last ? unsigned(rows - start) : TileRows, last};
+            const unsigned count = Fix && tile.count > 3 ? 3 : tile.count;
+            for (std::size_t c = 0; c < v.stride; ++c) {
+                Four s = Fix ? tile.incoming(c) : Four{};
+                const Four taps = load(v.taps + 4 * c);
+                for (unsigned r = 0; r < count; ++r) {
+                    float &x = tile.row(r)[c];
+                    x = push(s, Fix ? x : input[(start + r) * v.stride + c], taps, Fix || r >= 3);
+                }
+                tile.template finish<Fix>(c, s);
+            }
+            for (unsigned r = Fix ? 0 : 3; r < count; ++r)
+                for (std::size_t h = 0; h < v.stride; h += 704)
+                    for (unsigned p = 0; p < 512; p += 128) {
+                        float *x = tile.row(r) + h + p;
+                        float sums[32]{};
+                        for (unsigned d = 0; d < 128; ++d)
+                            sums[d % 32] = fmaf(x[d], x[d], sums[d % 32]);
+                        for (unsigned k = 16; k; k /= 2)
+                            for (unsigned i = 0; i < k; ++i)
+                                sums[i] += sums[i + k];
+                        const float inv = 1.f / sqrtf(sums[0] + v.epsilon);
+                        for (unsigned d = 0; d < 128; ++d)
+                            x[d] *= inv;
+                    }
+        }
+    };
+    pass.template operator()<false>();
+    pass.template operator()<true>();
+}
+
+} // namespace strix::hip::core::gdp6
+#undef STRIX_GDP6_HD
