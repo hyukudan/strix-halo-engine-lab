@@ -1537,7 +1537,7 @@ __global__ void matmat_soa_pair_cuda_kernel(
 }
 
 // Fast single-pass SoA LM head argmax (Q8_0_SOA: 0.80 GiB; IU4_G64_SOA: 0.40 GiB!)
-template <bool IsIU4, int RPB = 8, int BM = 1>
+template <bool IsIU4, int RPB = 8, int BM = 1, bool Raw = false>
 __global__ void argmax_soa_batch_partial_cuda_kernel(
     const std::uint8_t *__restrict__ W, const float *__restrict__ X,
     float *__restrict__ part_val, unsigned *__restrict__ part_id,
@@ -1568,11 +1568,13 @@ __global__ void argmax_soa_batch_partial_cuda_kernel(
         for (int m = 0; m < BM; ++m) {
             const float v = warp_sum32(sum[m]);
             if (lane == 0U && (BM != 8 || unsigned(m) < valid_m)) {
+                if constexpr (Raw) part_val[size_t(m) * vocab + r] = v;
                 if (!isfinite(v)) atomicExch(bad_flag, 1U);
                 else if (v > bv[m] || (v == bv[m] && r < bi[m])) { bv[m] = v; bi[m] = r; }
             }
         }
     }
+    if constexpr (Raw) return;
     if (lane == 0U) {
 #pragma unroll
         for (int m = 0; m < BM; ++m) {
@@ -9543,7 +9545,7 @@ struct MultiSlotAttnCache {
 // ---------------------------------------------------------------------------
 // Fused BF16 vocab projection + partial/final argmax (single & batched M<=4)
 // ---------------------------------------------------------------------------
-template <int RPB = 8, int BM = 4>
+template <int RPB = 8, int BM = 4, bool Raw = false>
 __global__ void argmax_bf16_batch_partial_kernel(const std::uint16_t *__restrict__ W,
                                                  const float *__restrict__ X,
                                                  float *__restrict__ part_val, unsigned *__restrict__ part_id,
@@ -9581,10 +9583,12 @@ __global__ void argmax_bf16_batch_partial_kernel(const std::uint16_t *__restrict
         for (unsigned m = 0; m < BM; ++m) {
             if (m < M) {
                 v[m] = warp_sum32(sum[m]);
+                if constexpr (Raw) { if (lane == 0) part_val[size_t(m) * vocab + r] = v[m]; }
                 if (lane == 0 && !isfinite(v[m])) atomicExch(bad_flag, 1U);
             }
         }
     }
+    if constexpr (Raw) return;
     if (lane == 0) {
         s_id[wid] = r;
 #pragma unroll
@@ -15513,8 +15517,9 @@ struct NanoRunner {
     }
 #endif
 
+    template <class Tap = std::nullptr_t>
     void forward_batch_device_impl(unsigned T, const unsigned *d_pos0, bool save_gdp_snaps,
-                                   bool multislot, bool multislot_verify2 = false) {
+                                   bool multislot, bool multislot_verify2 = false, Tap tap = nullptr) {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         const bool use_ep_graph = (ep_world > 1U && !window_ring_mode && use_graph && T >= 1U && T <= kEpMaxGraphT &&
                                    !multislot && !(profile_decode && dec_prof_active) && !capture_expert_stats);
@@ -15542,6 +15547,7 @@ struct NanoRunner {
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
             forward_layer_batch_device(l, T, d_pos0, save_gdp_snaps, multislot, multislot_verify2,
                                        skip_next_layer_hc, /*local_full_width=*/window_ring_mode);
+            if constexpr (!std::is_same_v<Tap, std::nullptr_t>) tap(l);
         }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         if (T > 8U && ep_world > 1U && !window_ring_mode && ep_hooks.has_direct && ep_hooks.direct_quiesce)
@@ -15562,6 +15568,79 @@ struct NanoRunner {
         }
 #endif
     }
+
+#ifndef __HIPCC__
+    // One offline sequence. Use serial teacher forcing so every row predicts t+1.
+    void dump_draft_captures(const std::filesystem::path &dir, const std::vector<unsigned> &ids) {
+        if (ids.size() > capacity || cfg.n_layers != 40 || cfg.hidden != 3072 || cfg.vocab != 262144)
+            throw std::invalid_argument("draft capture requires Nano and a prompt fitting --ctx");
+        for (unsigned id : ids)
+            if (id >= cfg.vocab) throw std::invalid_argument("draft capture token outside vocabulary");
+        if (!std::filesystem::create_directories(dir))
+            throw std::runtime_error("draft capture requires a new directory");
+        auto open_bin = [&](const char *name) {
+            std::ofstream out(dir / name, std::ios::binary);
+            out.exceptions(std::ios::badbit | std::ios::failbit);
+            return out;
+        };
+        auto hidden = open_bin("hidden.bin"), top = open_bin("top_ids.bin"), scores = open_bin("top_logits.bin");
+        const auto &w = store.req("output.weight");
+        gpu::Buffer<float> raw(cfg.vocab);
+        std::vector<float> logits(cfg.vocab), h(cfg.hidden);
+        std::vector<__half> half_h(cfg.hidden);
+        std::vector<int32_t> order(cfg.vocab);
+        for (unsigned i = 0; i < cfg.vocab; ++i) order[i] = int32_t(i);
+        auto read = [&](std::vector<float> &dst, const float *src) {
+            gpu::check(cudaMemcpyAsync(dst.data(), src, dst.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            gpu::check(cudaStreamSynchronize(stream));
+        };
+        for (unsigned pos = 0; pos < ids.size(); ++pos) {
+            gpu::check(cudaMemcpyAsync(pf.d_tok_ids->p, &ids[pos], sizeof(unsigned), cudaMemcpyHostToDevice, stream));
+            gpu::check(cudaMemcpyAsync(d_pos.p, &pos, sizeof(unsigned), cudaMemcpyHostToDevice, stream));
+            forward_batch_device_impl(1, d_pos.p, false, false, false, [&](unsigned l) {
+                if (l != 2 && l != 20 && l != 39) return;
+                // Collapse post-layer HC lanes with the model's pre-norm head readout.
+                hc_read_batch_kernel<<<(cfg.hidden + 255) / 256, 256, 0, stream>>>(
+                    pf.lanes->p, store.f32("hc_head_read.weight"), pf.h_raw_all->p, cfg.hidden, cfg.hc_count);
+                read(h, pf.h_raw_all->p);
+                for (unsigned j = 0; j < cfg.hidden; ++j) half_h[j] = __float2half_rn(h[j]);
+                hidden.write(reinterpret_cast<const char *>(half_h.data()), cfg.hidden * sizeof(__half));
+            });
+            gpu::check(cudaMemsetAsync(bad_flag.p, 0, sizeof(unsigned), stream));
+            if (w.dtype == GgmlType::BF16)
+                argmax_bf16_batch_partial_kernel<8, 1, true><<<argmax_blocks, 256, 0, stream>>>(
+                    reinterpret_cast<const std::uint16_t *>(w.dev->p), pf.h_all->p, raw.p, nullptr,
+                    bad_flag.p, 1, cfg.hidden, cfg.vocab);
+            else if (w.dtype == GgmlType::IU4_G64_SOA)
+                argmax_soa_batch_partial_cuda_kernel<true, 8, 1, true>
+                    <<<soa_argmax_blocks, 256, iu4_h2_smem_bytes(1, cfg.hidden), stream>>>(
+                        w.dev->p, pf.h_all->p, raw.p, nullptr, bad_flag.p, cfg.hidden, cfg.vocab);
+            else if (w.dtype == GgmlType::Q8_0_SOA)
+                argmax_soa_batch_partial_cuda_kernel<false, 8, 1, true><<<soa_argmax_blocks, 256, 0, stream>>>(
+                    w.dev->p, pf.h_all->p, raw.p, nullptr, bad_flag.p, cfg.hidden, cfg.vocab);
+            else throw std::runtime_error("unsupported draft capture head");
+            read(logits, raw.p);
+            for (float v : logits)
+                if (!std::isfinite(v)) throw std::runtime_error("nonfinite teacher logits");
+            std::partial_sort(order.begin(), order.begin() + 16, order.end(), [&](int a, int b) {
+                return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
+            });
+            top.write(reinterpret_cast<const char *>(order.data()), 16 * sizeof(int32_t));
+            for (unsigned i = 0; i < 16; ++i)
+                scores.write(reinterpret_cast<const char *>(&logits[order[i]]), sizeof(float));
+        }
+        hidden.close();
+        top.close();
+        scores.close();
+        static_assert(sizeof(unsigned) == sizeof(int32_t));
+        auto tokens = open_bin("tokens.bin");
+        tokens.write(reinterpret_cast<const char *>(ids.data()), ids.size() * sizeof(unsigned));
+        tokens.close();
+        auto policy = open_bin("on_policy.bin");
+        policy.put(0);
+        policy.close();
+    }
+#endif
 
     void argmax_iu4_device(const Byte *w_iu4, const float *h_batch, unsigned M, unsigned *out_ids,
                            unsigned vocab_n = 0U, unsigned grid_blocks = 0U) {
@@ -16704,7 +16783,7 @@ inline int run_main(int argc, char **argv) {
 #endif
     std::vector<std::string> shard_paths;
     std::string model_dir, mtp_path, prompt_ids_str = "1", prompt_ids_file, distinct_prompt_files, slots_out_prefix;
-    std::string vision_path, stream_out_path, rot_lut_dir;
+    std::string vision_path, stream_out_path, rot_lut_dir, capture_dir;
     std::vector<std::string> image_paths;
     bool prompt_ids_set = false, stream_tokens = false, serve_stdin = false;
     unsigned max_tokens = 128, ctx = 8192, prefill_chunk = 2048, mtp_draft = 0, prompt_fill = 0, screened_bits = 0;
@@ -16743,6 +16822,10 @@ inline int run_main(int argc, char **argv) {
         };
         if (a == "--model" || a == "--model-dir") model_dir = next();
         else if (a == "--shard") shard_paths.push_back(next());
+        else if (a == "--dump-draft-captures") {
+            capture_dir = next();
+            if (capture_dir.empty()) throw std::invalid_argument("missing capture directory");
+        }
         else if (a == "--prompt-ids") { prompt_ids_str = next(); prompt_ids_set = true; }
         else if (a == "--prompt-ids-file") { prompt_ids_file = next(); prompt_ids_set = true; }
         else if (a == "--distinct-prompt-files") { distinct_prompt_files = next(); distinct_prompts = true; }
@@ -16799,6 +16882,7 @@ inline int run_main(int argc, char **argv) {
                       << "  --profile <exact|fast|turbo> Tier preset (default: fast)\n"
                       << "  --model/--model-dir <dir>  GGUF shard directory\n"
                       << "  --shard <path>             Explicit GGUF shard (repeatable)\n"
+                      << "  --dump-draft-captures <dir> CUDA offline teacher capture (new directory), then exit\n"
                       << "  --prompt-ids <csv>         Comma-separated prompt token IDs\n"
                       << "  --tokens/--max-tokens <N>  Tokens to generate (default: 128)\n"
                       << "  --ctx <N>                  KV cache capacity (default: 8192)\n"
@@ -16823,6 +16907,17 @@ inline int run_main(int argc, char **argv) {
                       << "  --device <idx>             GPU index (default: 0)\n";
             return 0;
         }
+    }
+
+    if (!capture_dir.empty()) {
+#ifdef __HIPCC__
+        throw std::invalid_argument("draft capture requires CUDA");
+#else
+        if (serve_stdin || concurrency != 1 || distinct_prompts || !image_paths.empty() ||
+            !mtp_path.empty() || mtp_draft || (!prompt_ids_set && !prompt_fill))
+            throw std::invalid_argument("draft capture requires one text prompt and no MTP");
+        no_mtp = true;
+#endif
     }
 
     // Auto-discover sibling MTP sidecar under exact/fast/turbo for C=1 unless explicitly disabled.
@@ -17441,6 +17536,12 @@ inline int run_main(int argc, char **argv) {
               << " | VRAM=" << (double(total_b - free_b) / double(1ULL << 30)) << " / "
               << (double(total_b) / double(1ULL << 30)) << " GiB\n";
 
+#ifndef __HIPCC__
+    if (!capture_dir.empty()) {
+        runner.dump_draft_captures(capture_dir, prompt);
+        return 0;
+    }
+#endif
     const bool use_mtp = (mtp_draft > 0 && runner.mtp_drafter != nullptr);
 
 #if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
