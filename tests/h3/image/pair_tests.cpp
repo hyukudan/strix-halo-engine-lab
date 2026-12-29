@@ -19,16 +19,25 @@ template<class F> void rejects(F f) {
     require(threw);
 }
 void ownership() {
-    for (unsigned n : {1U, 2U, 3U, 8U}) {
-        std::vector<unsigned> seen(n);
-        for (unsigned rank = 0; rank < 2; ++rank) {
-            const auto w = d::image_work(d::ImageParallel::automatic, n, 42, 2, rank);
-            require(w.sequence == (n == 1));
-            for (auto i : w.requests) { ++seen.at(i); require(n == 1 || i % 2 == rank); }
+    using Mode = d::ImageParallel;
+    for (auto mode : {Mode::automatic, Mode::request, Mode::sequence}) {
+        for (unsigned n : {1U, 2U, 3U, 8U}) {
+            const bool sequence = mode == Mode::sequence || (mode == Mode::automatic && n == 1);
+            std::vector<unsigned> writes(n);
+            for (unsigned rank = 0; rank < 2; ++rank) {
+                const auto w = d::image_work(mode, n, 42, 2, rank);
+                require(w.sequence == sequence);
+                std::vector<std::uint32_t> expected;
+                for (unsigned i = 0; i < n; ++i)
+                    if (sequence || i % 2 == rank) expected.push_back(i);
+                require(w.requests == expected);
+                require(w.writes_output == (rank == 0 || (!sequence && n > 1)));
+                if (w.writes_output)
+                    for (auto i : w.requests) ++writes.at(i);
+            }
+            for (auto count : writes) require(count == 1);
         }
-        for (auto count : seen) require(count == (n == 1 ? 2U : 1U));
     }
-    require(d::image_work(d::ImageParallel::request, 1, 42, 2, 1).requests.empty());
     require(d::image_work(d::ImageParallel::automatic, 3, 42, 1, 0).requests.size() == 3);
     require(d::image_work(d::ImageParallel::sequence, 3, 42, 2, 1).requests.size() == 3);
     rejects([] { d::image_work(d::ImageParallel::sequence, 1, 42, 1, 0); });
