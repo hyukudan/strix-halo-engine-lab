@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/env_flags.hpp"
+#include "strix/moe/b17_tile.hpp"
 
 #include <charconv>
 #include <cstddef>
@@ -10,6 +11,11 @@
 #include <string_view>
 
 namespace strix::nemochonk::nano_launch {
+
+inline moe::B17TileOptions read_b17_tile_options() {
+    return {envcfg::flag("STRIX_NANO_MOE_BM32", false, EnvFlagMatch::exact),
+            envcfg::flag("STRIX_NANO_MOE_BK64", false, EnvFlagMatch::exact)};
+}
 
 inline constexpr char default_profile[] = "turbo";
 

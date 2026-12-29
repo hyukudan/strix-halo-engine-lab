@@ -12,7 +12,7 @@
 #include "models/nemochonk/flash_wy_fa.cuh"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include <hip/hip_runtime.h>
-#include "strix/env_flags.hpp"
+#include "strix/models/nemochonk/nano_launch_defaults.hpp"
 #include "moe_core/b17_var16.cuh"
 #include "strix/hip/core/b17_decode.cuh"
 #include <cmath>
@@ -567,22 +567,22 @@ inline void launch_moe_b17_w4a16_wmma_up(
     hipStream_t stream, Var16Work work) {
     auto *z_f16 = reinterpret_cast<_Float16 *>(moe_z_f16_buf);
     auto *act_f16 = reinterpret_cast<_Float16 *>(moe_act_f16_buf);
-    static const bool use_bm32 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BM32") != nullptr);
-    static const bool use_bk64 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BK64") != nullptr);
+    static const auto options = nano_launch::read_b17_tile_options();
+    const auto tile = options.select(work.queue != nullptr, latent, inter);
 
     gather_f32_to_f16_kernel<<<dim3(1U, total_slots), 128, 0, stream>>>(
         moe_z_f32, sorted_tok, z_f16, total_slots, latent);
 
-    if (work.queue) {
+    if (tile == moe::B17Tile::var16) {
         if (!latent || !inter || latent % 128 || inter % 128)
             throw std::runtime_error("B17 VAR16 requires latent and intermediate widths divisible by 128");
         moe::var16::build_queue<<<1, 256, 0, stream>>>(work.queue, work.tiles, offsets, experts);
         launch_var16<true>(work, up_exps, z_f16, act_f16, experts, total_slots, latent, inter, clamp_val, stream);
-    } else if (use_bm32) {
+    } else if (tile == moe::B17Tile::bm32) {
         const unsigned max_tiles = experts + ((total_slots + 31U) >> 5);
         moe_b17_w4a16_wmma_32x128_256_kernel<true><<<dim3(inter / 128U, max_tiles), 256, 0, stream>>>(
             up_exps, offsets, z_f16, act_f16, experts, latent, inter, clamp_val);
-    } else if (use_bk64 && ((latent & 63U) == 0U) && ((inter & 63U) == 0U)) {
+    } else if (tile == moe::B17Tile::bk64) {
         const unsigned max_tiles = experts + ((total_slots + 63U) >> 6);
         moe_b17_w4a16_wmma_64x128_512_bk64_kernel<true><<<dim3(inter / 128U, max_tiles), 512, 0, stream>>>(
             up_exps, offsets, z_f16, act_f16, experts, latent, inter, clamp_val);
@@ -602,16 +602,16 @@ inline void launch_moe_b17_w4a16_wmma_down(
     unsigned latent, unsigned inter,
     hipStream_t stream, Var16Work work) {
     auto *act_f16 = reinterpret_cast<_Float16 *>(moe_act_f16_buf);
-    static const bool use_bm32 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BM32") != nullptr);
-    static const bool use_bk64 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BK64") != nullptr);
+    static const auto options = nano_launch::read_b17_tile_options();
+    const auto tile = options.select(work.queue != nullptr, latent, inter);
 
-    if (work.queue) {
+    if (tile == moe::B17Tile::var16) {
         launch_var16<false>(work, dn_exps, act_f16, moe_slots_f32, experts, total_slots, inter, latent, -1.0f, stream);
-    } else if (use_bm32) {
+    } else if (tile == moe::B17Tile::bm32) {
         const unsigned max_tiles = experts + ((total_slots + 31U) >> 5);
         moe_b17_w4a16_wmma_32x128_256_kernel<false><<<dim3(latent / 128U, max_tiles), 256, 0, stream>>>(
             dn_exps, offsets, act_f16, moe_slots_f32, experts, inter, latent, -1.0f);
-    } else if (use_bk64 && ((latent & 63U) == 0U) && ((inter & 63U) == 0U)) {
+    } else if (tile == moe::B17Tile::bk64) {
         const unsigned max_tiles = experts + ((total_slots + 63U) >> 6);
         moe_b17_w4a16_wmma_64x128_512_bk64_kernel<false><<<dim3(latent / 128U, max_tiles), 512, 0, stream>>>(
             dn_exps, offsets, act_f16, moe_slots_f32, experts, inter, latent, -1.0f);
