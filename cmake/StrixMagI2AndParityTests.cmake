@@ -9,7 +9,14 @@ target_include_directories(magi2_shard_verify PRIVATE include src)
 target_compile_features(magi2_shard_verify PRIVATE cxx_std_20)
 strix_apply_target_warnings(magi2_shard_verify)
 
+add_executable(strix-magi2-ep2 apps/magi2_ep2_main.cpp)
+target_link_libraries(strix-magi2-ep2 PRIVATE strix_dist_stream Threads::Threads)
+strix_apply_target_warnings(strix-magi2-ep2)
+
 if(BUILD_TESTING)
+    add_test(NAME magi2_ep2_cli_loopback COMMAND strix-magi2-ep2 --self-test --steps 3)
+    set_tests_properties(magi2_ep2_cli_loopback PROPERTIES LABELS cpu TIMEOUT 30)
+
     function(strix_add_cpu_contract_test name)
         add_executable(${name} tests/${name}.cpp)
         target_include_directories(${name} PRIVATE include)
