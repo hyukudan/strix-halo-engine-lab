@@ -12147,8 +12147,9 @@ struct NanoRunner {
         static const bool fp8_fa = (strix::envcfg::lookup_unrecorded("STRIX_NANO_FP8_FAST_ACCUM") != nullptr);
         auto &slot = fp8_soa_cache[T];
         if (!slot || slot->max_k_dim() < max_k) {
+            // Timing-based Lt selection can change FP8 accumulation order between loads.
             slot = std::make_unique<strix::cuda::core::nvfp4::sm120::FourLtFp8Soa>(
-                T, max_k, 48ULL << 20, /*fast_accum=*/fp8_fa, /*autotune=*/true);
+                T, max_k, 48ULL << 20, /*fast_accum=*/fp8_fa, /*autotune=*/false);
         }
         return slot.get();
     }
