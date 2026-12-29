@@ -2115,31 +2115,6 @@ __global__ void selected_gathered_batch_kernel(const std::uint8_t *__restrict__ 
     }
 }
 
-__global__ void route_batch_kernel(float *__restrict__ logits,
-                                   const float *__restrict__ bias,
-                                   unsigned n, unsigned k,
-                                   unsigned *__restrict__ ids,
-                                   float *__restrict__ weights) {
-    const unsigned t = blockIdx.x;
-    float *l = logits + size_t(t) * n;
-    unsigned *id = ids + size_t(t) * k;
-    float *wt = weights + size_t(t) * k;
-    float sum = 0.0f, peak = -INFINITY;
-    for (unsigned j = 0; j < k; ++j) {
-        unsigned best = 0;
-        for (unsigned i = 1; i < n; ++i)
-            if (l[i] + bias[i] > l[best] + bias[best]) best = i;
-        id[j] = best;
-        float a = l[best];
-        l[best] = -INFINITY;
-        a = fminf(a, 0.0f) - log1pf(expf(-fabsf(a)));
-        wt[j] = a;
-        peak = fmaxf(peak, a);
-    }
-    for (unsigned j = 0; j < k; ++j) sum += wt[j] = expf(wt[j] - peak);
-    for (unsigned j = 0; j < k; ++j) wt[j] /= sum;
-}
-
 // Planar MXFP4+E8M0 -> BF16 dequant: 1 thread per uint32_t (8 nibbles -> 1 coalesced uint4 store).
 // Launch with grid = (n_groups * 4 + 255) / 256, block = 256.
 __global__ void dequant_planar_mxfp4_to_bf16_kernel(const std::uint8_t *__restrict__ W,
@@ -2890,7 +2865,6 @@ private:
     // Optional MTP drafter + BM<=8 verify/multi-slot buffers
     std::unique_ptr<FastMTP> mtp_;
     unsigned ver_max_bm_ = 0;
-    unsigned multislot_c_ = 0;
     float *d_slot_hidden_ = nullptr;          // [C, kD]
     float *d_slot_mtp_emb_ = nullptr;         // [C, kD]
     float *d_slot_mtp_eh_ = nullptr;          // [C, 2*kD]
@@ -2898,7 +2872,6 @@ private:
     float *d_slot_mtp_h_[2]{};                // [2][C, kD]
     std::array<unsigned, 92> saved_dsa_used_{};
     std::array<std::array<unsigned, 16>, 92> saved_slot_dsa_used_{};
-    std::array<unsigned, 16> saved_slot_mtp_dsa_used_{};
     bool has_pf_last_h_ = false;
     std::uint16_t *d_ver_emb_bf16_ = nullptr; // [4, kD]
     float *d_ver_lanes_ = nullptr;            // [4, 3*kD]
@@ -4437,8 +4410,6 @@ private:
         if (pf_prof_en_) pf_emb += pfdiff(pf_te0, pfnow());
 
         std::vector<std::vector<std::pair<unsigned, unsigned>>> exp_bins(expert_count_);
-        std::vector<unsigned> h_tok_idx;
-        std::vector<float> h_tok_wts;
 
         for (unsigned l = 0; l < 92; ++l) {
             if (pattern_[l] == 'E') continue;
@@ -6612,7 +6583,6 @@ private:
         if (max_bm > max_supported_bm())
             throw std::invalid_argument("init_multislot: C * per_slot_bm must be <= " +
                                         std::to_string(max_supported_bm()));
-        multislot_c_ = C;
         ensure_ver_scratch(max_bm);
         if (!d_slot_hidden_) gpu::check(hipMalloc(&d_slot_hidden_, std::size_t(C) * kD * sizeof(float)));
         if (with_mtp) {

@@ -56,7 +56,6 @@
 #include "hip/core/nano_slot_kernels_hip.cuh"
 #include "strix/core/q8_fast_admission.hpp"
 #include "strix/core/q8_1_reuse_key.hpp"
-#include "core/act_q8_1.cuh"
 #include "moe_core/moe_q8_1.cuh"
 #include "models/nemochonk/flash_w4a16.cuh"
 #include "models/nemochonk/nano_hip_pf.cuh"
@@ -70,7 +69,6 @@
 #include "strix/dist/int8_g256_wire_hip.hpp"
 #include "strix/pair/link_mux.hpp"
 #include "strix/pair/window_ring.hpp"
-#include <span>
 #endif
 #define STRIX_GN_API(x) hip##x
 using u32x4_nt = std::uint32_t __attribute__((ext_vector_type(4)));
@@ -85,7 +83,6 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #include "cuda/core/dense/q8_soa_to_bf16.cuh"
 #include "attn_core/split_decode_e4m3.cuh"
 #include "cuda/core/hybrid_rot_lut_cuda.cuh"
-#include "strix/moe/mxfp4_soa.hpp"
 #ifdef STRIX_NANO_USE_CUBLAS
 #include <cublas_v2.h>
 #include "cuda/core/arch/sm120/four_lt_fp8.cuh"
@@ -123,21 +120,6 @@ using Clock = std::chrono::steady_clock;
 // ---------------------------------------------------------------------------
 // Opt-in hooks for original SDK-free optimizations (default OFF for parity)
 // ---------------------------------------------------------------------------
-inline bool env_folded_kv8_enabled() noexcept {
-    static const bool enabled = strix::env_flag_default_off("STRIX_NANO_FOLDED_KV8");
-    return enabled;
-}
-
-inline bool env_alpha_skip_enabled() noexcept {
-    static const bool enabled = strix::env_flag_default_off("STRIX_NANO_ALPHA_SKIP");
-    return enabled;
-}
-
-inline bool env_gfold2_enabled() noexcept {
-    static const bool enabled = strix::env_flag_default_off("STRIX_NANO_GFOLD2");
-    return enabled;
-}
-
 inline bool env_w2_skip_zero_enabled() noexcept {
     static const bool enabled = strix::env_flag_default_off("STRIX_NANO_W2_SKIP_ZERO");
     return enabled;
@@ -500,14 +482,6 @@ __global__ void dequant_iu4_g64_soa_to_bf16_kernel(const std::uint8_t *__restric
     };
     const uint4 out = make_uint4(q2b(0U), q2b(8U), q2b(16U), q2b(24U));
     reinterpret_cast<uint4 *>(dst)[i] = out;
-}
-
-__device__ __forceinline__ float dot_i8x4_f4(std::uint32_t packed, float4 xv) {
-    const float w0 = float(static_cast<std::int8_t>(packed));
-    const float w1 = float(static_cast<std::int8_t>(packed >> 8U));
-    const float w2 = float(static_cast<std::int8_t>(packed >> 16U));
-    const float w3 = float(static_cast<std::int8_t>(packed >> 24U));
-    return fmaf(w0, xv.x, fmaf(w1, xv.y, fmaf(w2, xv.z, w3 * xv.w)));
 }
 
 // Decode 4 signed int8 weights once into float4 (fast register reuse across BM tokens)
@@ -2012,7 +1986,36 @@ inline size_t load_shard_pinned_async(const std::string &path, const TensorList 
     return uploaded;
 }
 
-__global__ void f32_to_bf16_kernel(const float *__restrict__ src, std::uint16_t *__restrict__ dst, size_t n);
+__global__ void bf16_to_f32_kernel(const std::uint16_t *__restrict__ src, float *__restrict__ dst, size_t n) {
+    const size_t idx4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride4 = size_t(gridDim.x) * blockDim.x;
+    const size_t n4 = n >> 2;
+    const uint2 *s2 = reinterpret_cast<const uint2 *>(src);
+    float4 *d4 = reinterpret_cast<float4 *>(dst);
+    for (size_t i = idx4; i < n4; i += stride4) {
+        const uint2 v = s2[i];
+        d4[i] = make_float4(bf16_to_f32(std::uint16_t(v.x)), bf16_to_f32(std::uint16_t(v.x >> 16)),
+                            bf16_to_f32(std::uint16_t(v.y)), bf16_to_f32(std::uint16_t(v.y >> 16)));
+    }
+    for (size_t idx = (n4 << 2) + idx4; idx < n; idx += stride4)
+        dst[idx] = bf16_to_f32(src[idx]);
+}
+
+__global__ void f32_to_bf16_kernel(const float *__restrict__ src, std::uint16_t *__restrict__ dst, size_t n) {
+    const size_t idx4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride4 = size_t(gridDim.x) * blockDim.x;
+    const size_t n4 = n >> 2;
+    const float4 *s4 = reinterpret_cast<const float4 *>(src);
+    uint2 *d2 = reinterpret_cast<uint2 *>(dst);
+    for (size_t i = idx4; i < n4; i += stride4) {
+        const float4 v = s4[i];
+        const unsigned b0 = f32_to_bf16_rne(v.x), b1 = f32_to_bf16_rne(v.y);
+        const unsigned b2 = f32_to_bf16_rne(v.z), b3 = f32_to_bf16_rne(v.w);
+        d2[i] = make_uint2(b0 | (b1 << 16U), b2 | (b3 << 16U));
+    }
+    for (size_t idx = (n4 << 2) + idx4; idx < n; idx += stride4)
+        dst[idx] = f32_to_bf16_rne(src[idx]);
+}
 
 struct ResidentTensor {
     const TensorInfo *info = nullptr;
@@ -2892,8 +2895,6 @@ struct DecodeGraph {
 // ---------------------------------------------------------------------------
 // cuBLAS / hipBLAS BF16 / F32 GEMM wrapper
 // ---------------------------------------------------------------------------
-__global__ void bf16_to_f32_kernel(const std::uint16_t *__restrict__ src, float *__restrict__ dst, size_t n);
-
 struct CublasCtx {
 #if defined(__HIPCC__) && defined(STRIX_NANO_USE_HIPBLAS)
     static constexpr int kMoeStreams = 4;
@@ -3091,37 +3092,6 @@ struct CublasCtx {
 // ---------------------------------------------------------------------------
 // Core device kernels (decode + batched prefill + Blackwell TC MoE + reg GDP)
 // ---------------------------------------------------------------------------
-__global__ void bf16_to_f32_kernel(const std::uint16_t *__restrict__ src, float *__restrict__ dst, size_t n) {
-    const size_t idx4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t stride4 = size_t(gridDim.x) * blockDim.x;
-    const size_t n4 = n >> 2;
-    const uint2 *s2 = reinterpret_cast<const uint2 *>(src);
-    float4 *d4 = reinterpret_cast<float4 *>(dst);
-    for (size_t i = idx4; i < n4; i += stride4) {
-        const uint2 v = s2[i];
-        d4[i] = make_float4(bf16_to_f32(std::uint16_t(v.x)), bf16_to_f32(std::uint16_t(v.x >> 16)),
-                            bf16_to_f32(std::uint16_t(v.y)), bf16_to_f32(std::uint16_t(v.y >> 16)));
-    }
-    for (size_t idx = (n4 << 2) + idx4; idx < n; idx += stride4)
-        dst[idx] = bf16_to_f32(src[idx]);
-}
-
-__global__ void f32_to_bf16_kernel(const float *__restrict__ src, std::uint16_t *__restrict__ dst, size_t n) {
-    const size_t idx4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t stride4 = size_t(gridDim.x) * blockDim.x;
-    const size_t n4 = n >> 2;
-    const float4 *s4 = reinterpret_cast<const float4 *>(src);
-    uint2 *d2 = reinterpret_cast<uint2 *>(dst);
-    for (size_t i = idx4; i < n4; i += stride4) {
-        const float4 v = s4[i];
-        const unsigned b0 = f32_to_bf16_rne(v.x), b1 = f32_to_bf16_rne(v.y);
-        const unsigned b2 = f32_to_bf16_rne(v.z), b3 = f32_to_bf16_rne(v.w);
-        d2[i] = make_uint2(b0 | (b1 << 16U), b2 | (b3 << 16U));
-    }
-    for (size_t idx = (n4 << 2) + idx4; idx < n; idx += stride4)
-        dst[idx] = f32_to_bf16_rne(src[idx]);
-}
-
 __global__ void apply_sq_clamp_f32_to_bf16_kernel(const float *__restrict__ src,
                                                   std::uint16_t *__restrict__ dst, size_t n, float clamp) {
     const size_t idx4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -4277,42 +4247,6 @@ __global__ void extract_screened_reply_batch_kernel(
     }
 }
 #endif
-
-// ---------------------------------------------------------------------------
-// MoE b17 device-indirect grouped (decode) & compact (MTP verify T<=8)
-// ---------------------------------------------------------------------------
-template <int RPB = 4>
-__global__ void moe_b17_up_grouped_kernel(const Byte *__restrict__ up_exps, const unsigned *__restrict__ d_ids,
-                                          const float *__restrict__ z, float *__restrict__ d_act,
-                                          unsigned latent, unsigned inter, float clamp) {
-    const unsigned slot = blockIdx.y, wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
-    const unsigned r = blockIdx.x * RPB + wid;
-    if (r >= inter) return;
-    const unsigned nblocks = latent >> 5;
-    const Byte *wrow = up_exps + (size_t(d_ids[slot]) * inter + r) * nblocks * 17U;
-    float sum = 0.f;
-    for (unsigned b = lane; b < nblocks; b += 32U)
-        sum += b17_dot32(wrow + b * 17U, z + b * 32U);
-    sum = warp_sum32(sum);
-    if (lane == 0) d_act[size_t(slot) * inter + r] = apply_sq_clamp(sum, clamp);
-}
-
-template <int RPB = 4>
-__global__ void moe_b17_down_grouped_kernel(const Byte *__restrict__ dn_exps, const unsigned *__restrict__ d_ids,
-                                            const float *__restrict__ d_act, float *__restrict__ d_slots,
-                                            unsigned inter, unsigned latent) {
-    const unsigned slot = blockIdx.y, wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
-    const unsigned r = blockIdx.x * RPB + wid;
-    if (r >= latent) return;
-    const unsigned nblocks = inter >> 5;
-    const Byte *wrow = dn_exps + (size_t(d_ids[slot]) * latent + r) * nblocks * 17U;
-    const float *act_row = d_act + size_t(slot) * inter;
-    float sum = 0.f;
-    for (unsigned b = lane; b < nblocks; b += 32U)
-        sum += b17_dot32(wrow + b * 17U, act_row + b * 32U);
-    sum = warp_sum32(sum);
-    if (lane == 0) d_slots[size_t(slot) * latent + r] = sum;
-}
 
 // On-device deduplication of active experts for MTP verify (T <= 8, total_slots <= 64).
 // Static launch grid + early exit when u >= *d_uniq_count => 100% HIP/CUDA Graph capturable!
@@ -6235,21 +6169,6 @@ __global__ void layernorm_batch_kernel(const float *__restrict__ src_b, float *_
         dst[j] = (src[j] - mean) * gain[j] * inv + (bias ? bias[j] : 0.f);
 }
 
-__global__ void hc_read_rmsnorm_fused_kernel(const float *__restrict__ lanes, const float *__restrict__ w,
-                                             const float *__restrict__ gain, float *__restrict__ dst,
-                                             unsigned H, unsigned n_lanes, float eps) {
-    __shared__ float smem[32];
-    float ss = 0.f;
-    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) {
-        float s = 0.f;
-        for (unsigned i = 0; i < n_lanes; ++i) s += w[i] * lanes[size_t(i) * H + j];
-        dst[j] = s;
-        ss += s * s;
-    }
-    const float inv = rsqrtf(block_sum(ss, smem) / float(H) + eps);
-    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) dst[j] = dst[j] * gain[j] * inv;
-}
-
 __global__ void hc_read_rmsnorm_batch_kernel(const float *__restrict__ lanes_b, const float *__restrict__ w,
                                              const float *__restrict__ gain, float *__restrict__ dst_b,
                                              unsigned H, unsigned n_lanes, float eps) {
@@ -6760,21 +6679,6 @@ __global__ void hc_read_batch_kernel(const float *__restrict__ lanes_b, const fl
     float s = 0.f;
     for (unsigned i = 0; i < n_lanes; ++i) s += w[i] * lanes[size_t(i) * H + j];
     out_b[size_t(t) * H + j] = s;
-}
-
-__global__ void hc_write_add_fused_kernel(float *__restrict__ lanes, const float *__restrict__ mix,
-                                          const float *__restrict__ w, const float *__restrict__ a,
-                                          const float *__restrict__ b, unsigned H, unsigned n_lanes) {
-    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= H) return;
-    const float y = a[j] + (b ? b[j] : 0.f);
-    float old[8];
-    for (unsigned i = 0; i < n_lanes; ++i) old[i] = lanes[size_t(i) * H + j];
-    for (unsigned i = 0; i < n_lanes; ++i) {
-        float acc = w[i] * y;
-        for (unsigned k = 0; k < n_lanes; ++k) acc += mix[i * n_lanes + k] * old[k];
-        lanes[size_t(i) * H + j] = acc;
-    }
 }
 
 inline unsigned hc_write_blocks(unsigned H, unsigned n_lanes) {
@@ -8063,28 +7967,6 @@ __global__ void mtp_concat_norm_batch_kernel(const float *__restrict__ emb_b,
         oe[i] = emb[i] * ie * enorm[i];
         oh[i] = prev_h[i] * ih * hnorm[i];
     }
-}
-
-__global__ void rmsnorm_rows_kernel(const float *__restrict__ src_b, float *__restrict__ dst_b,
-                                    const float *__restrict__ gain, unsigned n, float eps) {
-    __shared__ float smem[32];
-    const unsigned tok = blockIdx.x;
-    const float *src = src_b + size_t(tok) * n;
-    float *dst = dst_b + size_t(tok) * n;
-    float ss = 0.f;
-    for (unsigned j = threadIdx.x; j < n; j += blockDim.x) {
-        const float v = src[j];
-        ss += v * v;
-    }
-    const float inv = rsqrtf(block_sum(ss, smem) / float(n) + eps);
-    for (unsigned j = threadIdx.x; j < n; j += blockDim.x)
-        dst[j] = src[j] * gain[j] * inv;
-}
-
-__global__ void mtp_add2_batch_kernel(float *__restrict__ h_b, const float *__restrict__ a_b,
-                                      const float *__restrict__ b_b, unsigned n_total) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n_total) h_b[i] += a_b[i] + (b_b ? b_b[i] : 0.f);
 }
 
 __global__ void map_shortlist_ids_batch_kernel(unsigned *__restrict__ ids,
@@ -16465,7 +16347,7 @@ struct NanoRunner {
             emb_b, prev_h_b, ms.f32(p + "nextn.enorm.weight"), ms.f32(p + "nextn.hnorm.weight"),
             mtp_eh_cat_slots->p, H, mc.rms_eps, h_first);
         launch_matmat_from(ms, p + "nextn.eh_proj.weight", mtp_eh_cat_slots->p, pf.h_all->p, C, H * 2U, H);
-        rmsnorm_rows_kernel<<<C, 256, 0, stream>>>(
+        rmsnorm_batch_kernel<<<C, 256, 0, stream>>>(
             pf.h_all->p, pf.x->p, ms.f32(p + "attn_norm.weight"), H, mc.rms_eps);
         const unsigned rq = mc.attn_heads * mc.head_dim, rk = mc.head_dim, rv = mc.head_dim;
         const unsigned ri = skip_indexer ? 0U : mc.idx_dim;
@@ -16521,10 +16403,10 @@ struct NanoRunner {
             as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_mtp_pos_per_slot, mc.attn_heads, as.d,
             as.kv_stride, as.kv_sc_stride);
         launch_matmat_from(ms, p + "attn_output.weight", pf.attn_out->p, pf.y->p, C, rq, H);
-        mtp_add2_batch_kernel<<<(C * H + 255U) / 256U, 256, 0, stream>>>(pf.h_all->p, pf.y->p, nullptr, C * H);
-        rmsnorm_rows_kernel<<<C, 256, 0, stream>>>(
+        mtp_add2_kernel<<<(C * H + 255U) / 256U, 256, 0, stream>>>(pf.h_all->p, pf.y->p, nullptr, C * H);
+        rmsnorm_batch_kernel<<<C, 256, 0, stream>>>(
             pf.h_all->p, pf.shortcut->p, ms.f32(p + "ffn_pre_exp_norm.weight"), H, mc.rms_eps);
-        rmsnorm_rows_kernel<<<C, 256, 0, stream>>>(
+        rmsnorm_batch_kernel<<<C, 256, 0, stream>>>(
             pf.h_all->p, pf.x->p, ms.f32(p + "ffn_norm.weight"), H, mc.rms_eps);
         const auto &tg = ms.req(p + "ffn_gate_inp.weight");
         if ((tg.dtype == GgmlType::IU4_G64_SOA || tg.dtype == GgmlType::Q8_0_SOA) && (C == 2U || C == 4U || C == 8U)) {
@@ -16607,8 +16489,8 @@ struct NanoRunner {
         launch_matmat_from(ms, p + "ffn_latent_up.weight", pf.moe_mixed->p, pf.moe_up->p, C, mc.latent, H);
         launch_matmat_from(ms, p + "ffn_up_shexp.weight", pf.x->p, pf.shexp_act->p, C, H, 4096, mc.expert_clamp);
         launch_matmat_from(ms, p + "ffn_down_shexp.weight", pf.shexp_act->p, pf.shexp_out->p, C, 4096, H);
-        mtp_add2_batch_kernel<<<(C * H + 255U) / 256U, 256, 0, stream>>>(pf.h_all->p, pf.moe_up->p, pf.shexp_out->p, C * H);
-        rmsnorm_rows_kernel<<<C, 256, 0, stream>>>(
+        mtp_add2_kernel<<<(C * H + 255U) / 256U, 256, 0, stream>>>(pf.h_all->p, pf.moe_up->p, pf.shexp_out->p, C * H);
+        rmsnorm_batch_kernel<<<C, 256, 0, stream>>>(
             pf.h_all->p, out_h_b, ms.f32(p + "nextn.shared_head_norm.weight"), H, mc.rms_eps);
 #endif
     }

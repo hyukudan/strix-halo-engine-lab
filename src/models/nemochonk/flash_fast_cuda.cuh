@@ -2475,7 +2475,6 @@ class FlashFastCudaRunner {
     std::uint64_t graphs_captured_ = 0ULL;
     std::uint64_t graphs_replayed_ = 0ULL;
     DevBuf<unsigned> d_dsa_pos_;
-    std::vector<float> h_emb_buf_;
     const weight::RawTensor *emb_tensor_ = nullptr;
     weight::MappedBytes emb_map_{};
     bool emb_mapped_ = false;
@@ -2485,7 +2484,6 @@ class FlashFastCudaRunner {
     std::vector<unsigned> h_union_, h_hot_;
     std::array<unsigned, kExperts> exp_cnt_{}, exp_off_{}, exp_cur_{};
     std::vector<std::uint8_t> h_bf16_stage_;
-    std::vector<float> h_f32_stage_;
 
     DevBuf<std::uint16_t> d_stage_bf16_;
     DevBuf<__nv_bfloat16> d_dense_w_bf16_;
@@ -2606,7 +2604,6 @@ class FlashFastCudaRunner {
         d_y_slots_.ensure(std::size_t(T) * kTopK * kLatent);
         d_h_final_.ensure(std::size_t(T) * kD);
         d_x_bf16_.ensure(std::size_t(T) * 22528U);
-        h_emb_buf_.resize(std::size_t(T) * kD);
         h_route_ids_.resize(std::size_t(T) * kTopK);
         h_row_idx_.reserve(std::size_t(T) * kTopK);
         h_slot_idx_.reserve(std::size_t(T) * kTopK);
