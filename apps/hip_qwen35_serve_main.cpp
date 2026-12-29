@@ -26,6 +26,7 @@
 #include "strix/serve/pair_cohort_service.hpp"
 #include "strix/serve/run.hpp"
 #include "strix/serve/serial_slot.hpp"
+#include "strix/pair/layer_pipeline.hpp"
 #include "strix/serve/serial_tp.hpp"
 #include "strix/serve/slot_mtp_drafts.hpp"
 #include "hip_qwen35_serve_policy.hpp"
@@ -465,6 +466,8 @@ void serve_pair(const Options& options) {
 template <bool Committed>
 struct DenseSerialPhases {
     static constexpr bool committed_rows = Committed;
+    // SerialSlot consumes eager prompt pieces and compacts local state only.
+    static constexpr bool layer_state_handoff = false;
     sv::HipTpGather* gather;
     void begin_prompt(q::HipEngine& engine) const {
         if (gather) engine.begin_tp_prompt();
@@ -532,6 +535,11 @@ void serve_serial(const Options& options, const sv::LoopCliSetup& loop, const q:
             hello.contract[7] = strix::envcfg::flag("STRIX_DECODE_FUSE", true);
             hello.contract[8] = options.engine.prefill_liveness;
         }
+        const auto* refusal = pair::layers::tp_prefill_split_refusal(
+            strix::envcfg::flag("STRIX_TP_PREFILL_SPLIT", true), loop.looped(), engine->config().layers,
+            DenseSerialPhases<Committed>::layer_state_handoff);
+        if (!refusal) throw std::logic_error("serial TP split prefill requires a bound prompt executor");
+        std::cerr << "HTTP TP rank=" << rank << " prefill=replicated split_declined=" << refusal << std::endl;
         sv::agree_serial_tp(backend, link, hello);
         sv::require_faster_serial_tp(*gather, link, [&] { return q::hip_dense_measure_pass(*engine, 0U); },
             [&] { engine->enable_tp(rank, options.tp_rates, gather->callback(), false); }, std::cerr);

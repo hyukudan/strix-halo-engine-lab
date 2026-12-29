@@ -21,7 +21,6 @@
 #include "../../core/row_copy_device.hpp"
 #include "../../core/loop_adapter_device.hpp"
 #include "../../ops/glu/glu_device.hpp"
-#include "../../hip/core/screen_head_4bit.cuh"
 
 namespace strix::qwen35 {
 
@@ -343,19 +342,6 @@ const float* HipEngine::Impl::head_input(const HipRowsOut& out, unsigned first, 
 }
 
 bool HipEngine::Impl::try_screen_head(const float* normalized, unsigned rows, int* out, unsigned* status) const {
-    // Opt-in 4-bit screened head guard (STRIX_QWEN_SCREEN_HEAD_4BIT=1): validates width/format
-    // eligibility for strix::hip::core::screen_head_4bit while preserving the existing 2-bit
-    // ResidentScreen path and full-head fallback unchanged.
-    static const bool want_screen_4bit = []() {
-        const char* v = ::strix::envcfg::lookup_unrecorded("STRIX_QWEN_SCREEN_HEAD_4BIT");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
-    if (want_screen_4bit && rows == 1U &&
-        strix::hip::core::screen_head_4bit::width_supported(H) &&
-        (head.fmt == 0U || head.fmt == 1U)) {
-        // 4-bit plane upload / pass1+compact+pass2 dispatch requires resident plane buffers
-        // allocated at load time (validated on gfx1151); fall through to existing path for now.
-    }
     if (!screen || !screen->usable() || !screen_reply.dev || rows == 0U ||
         rows > screen->max_lanes() || rows > screen_reply.capacity)
         return false;

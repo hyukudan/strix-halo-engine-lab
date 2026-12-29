@@ -528,8 +528,10 @@ int main(int argc, char** argv) try {
     // times instead of W), then every layer's state is handed to the other rank and the head stage returns the final
     // trunk rows the MTP chain reads. Each layer range runs the same launches as the whole range, so the state, the first
     // token and the drafter feed are the replicated prefill's, bit for bit. STRIX_TP_PREFILL_SPLIT=0 keeps the replicated one.
-    const bool split_prefill = !ring_prefill && !looped && tp_opened && strix::envcfg::flag("STRIX_TP_PREFILL_SPLIT", true) && repeat == 1U && resumed == 0U &&
-                               state_out.empty() && dump.empty() && !pplan.row_path && pf.tf_rows == 0U && E->config().layers >= 2U &&
+    const bool split_prefill = !ring_prefill && tp_opened &&
+                               !strix::pair::layers::tp_prefill_split_refusal(strix::envcfg::flag("STRIX_TP_PREFILL_SPLIT", true),
+                                                                            looped, E->config().layers, true) &&
+                               repeat == 1U && resumed == 0U && state_out.empty() && dump.empty() && !pplan.row_path && pf.tf_rows == 0U &&
                                strix::pair::layers::pipeline_prefill_wins(pplan.windows.size()) &&
                                pplan.windows.size() == strix::pair::layers::windows(uprompt.size(), E->prefill_rows()).size();
     if (tp_opened && !ring_prefill && !split_prefill) make_tpg();

@@ -764,8 +764,17 @@ void HipEngine::Impl::load(const std::string& path) {
     pick.init();
     // Screened LM head: bit-exact (EXACT) Q8_0 identity-transform binding for greedy decode
     // (default-on; STRIX_QWEN_SCREENED_LM_HEAD=0 or STRIX_SCREENED_HEAD=0 disables).
-    if (own_end == cfg.layers && head.fmt == 8U && !tp.slots &&
-        strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD", true) && core::screened_head_plan::enabled()) {
+    if (own_end == cfg.layers) {
+        const auto* legacy = strix::envcfg::text("STRIX_QWEN_SCREEN_HEAD_4BIT");
+        if (legacy && std::string_view(legacy) == "1")
+            std::fprintf(stderr, "STRIX_QWEN_SCREEN_HEAD_4BIT=1 ignored: 4-bit plane dispatch is not bound in Qwen3.5 HIP\n");
+    }
+    const bool screen_requested = own_end == cfg.layers &&
+        strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD", true) && core::screened_head_plan::enabled();
+    if (screen_requested && head.fmt != 8U)
+        std::fprintf(stderr, "STRIX_QWEN_SCREENED_LM_HEAD declined: %s (fmt=%u) requires full head, only Q8_0 supported\n",
+                     head.fmt == kIu4Fmt ? "IU4" : "non-Q8_0", unsigned(head.fmt));
+    if (screen_requested && head.fmt == 8U && !tp.slots) {
         const unsigned lanes = std::min(std::max(kMaxRows, opt.packed_rows), core::screened_head_plan::kMaxLanes);
         screen.emplace(head.data, head.row_bytes, V, H, 0.0F, stream, core::screened_head_plan::kQ8PlaneBits, lanes);
         if (screen->usable()) {
