@@ -14026,8 +14026,12 @@ struct NanoRunner {
         const auto &up_t = store.req(p + "ffn_up.weight");
         const auto &dn_t = store.req(p + "ffn_down.weight");
         const unsigned DINTER = local_dinter;
+        // Keep the fused x16 path unless both projections can use the decode scratch.
+        const bool q8_pair = dense_t16_q8 &&
+            strix::nemochonk::nano_launch::dense_t16_q8_1(T, cfg.hidden, DINTER, ordinary_decode, dense_t16_q8->n) &&
+            strix::nemochonk::nano_launch::dense_t16_q8_1(T, DINTER, cfg.hidden, ordinary_decode, dense_t16_q8->n);
         if (!force_dense_bf16 && !use_dense_a4w4 && T >= 8U && (cfg.hidden % 128U) == 0U &&
-            !masked_decode_bm && !(t8_q8_1_enabled() && T == 8U) &&
+            !masked_decode_bm && !q8_pair && !(t8_q8_1_enabled() && T == 8U) &&
             (DINTER % 128U) == 0U &&
             up_t.dtype == GgmlType::IU4_G64_SOA && dn_t.dtype == GgmlType::IU4_G64_SOA) {
             const size_t x_need = size_t(T) * cfg.hidden;
