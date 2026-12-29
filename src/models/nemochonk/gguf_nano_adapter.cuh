@@ -24,6 +24,7 @@
 #include "strix/moe/ep2_route_filter.hpp"
 #include "strix/moe/route_lane.hpp"
 #ifdef __HIPCC__
+#include "core/iu4a4_gdp6_hip.hpp"
 #include "strix/hip/core/gdp_decode_fused.cuh"
 #include "strix/moe/route_combine_512.cuh"
 #endif
@@ -2387,13 +2388,50 @@ struct ResidentStore {
         unsigned in = 0, n = 0;
     };
     std::map<std::string, A4W4Weight> a4_map;
-    void build_all_a4w4_dense(STRIX_GN_API(Stream_t) stream, const char *label) {
+    struct GdpA4Weight : A4W4Weight {
+        strix::core::iu4a4_gdp6::T2Image<> image;
+    };
+    std::map<std::string, GdpA4Weight> gdp_a4_map;
+
+    size_t build_gdp_a4(const std::string &prefix, unsigned in, hipStream_t stream) {
+        namespace gdp = strix::core::iu4a4_gdp6;
+        using Shape = gdp::T2;
+        constexpr const char *names[] = {"attn_q.weight", "attn_k.weight", "attn_v.weight",
+                                         "ssm_beta.weight", "ssm_alpha.weight", "attn_gate.weight"};
+        Shape::Source<gdp::G64Values> src{};
+        src.value.in = in;
+        for (unsigned i = 0; i < gdp::count; ++i) {
+            const auto it = map.find(prefix + names[i]);
+            if (it == map.end()) return 0;
+            const auto &rt = it->second;
+            if (rt.dtype != GgmlType::IU4_G64_SOA || !rt.dev || !rt.dev->p || !rt.info ||
+                rt.info->dims.size() < 2 || !strix::weight::rank_at_most(rt.info->dims, 2) ||
+                rt.info->dims[0] != in || rt.info->dims[1] != Shape::slice(i).size ||
+                !src.value.bind(i, Shape::slice(i).size, {rt.dev->p, rt.dev->n})) return 0;
+        }
+        const auto layout = Shape::physical(in);
+        GdpA4Weight w;
+        w.in = in;
+        w.n = Shape::rows;
+        w.codes = std::make_unique<gpu::Buffer<Byte>>(layout.weight_code_bytes());
+        w.steps = std::make_unique<gpu::Buffer<float>>(layout.weight_step_bytes() / sizeof(float));
+        std::span<Byte> codes{w.codes->p, w.codes->n};
+        std::span<float> steps{w.steps->p, w.steps->n};
+        if (!Shape::fits(in, codes, steps)) return 0;
+        gpu::check(w.image.enqueue_build(src, in, codes, steps,
+                                         strix::core::iu4a4_projections::RoundPolicy::none, stream));
+        gdp_a4_map.emplace(prefix, std::move(w));
+        return codes.size_bytes() + steps.size_bytes();
+    }
+
+    void build_all_a4w4_dense(STRIX_GN_API(Stream_t) stream, const char *label, unsigned heads, unsigned in) {
         namespace iu4d = strix::core::iu4a4_dense;
         auto t0 = Clock::now();
         unsigned count = 0;
         size_t total_b = 0;
         for (const auto &[nm, rt] : map) {
-            if (rt.dtype != GgmlType::IU4_G64_SOA || !rt.info || !strix::weight::rank_at_most(rt.info->dims, 2)) continue;
+            if (rt.dtype != GgmlType::IU4_G64_SOA || !rt.info || rt.info->dims.size() < 2 ||
+                !strix::weight::rank_at_most(rt.info->dims, 2)) continue;
             const unsigned k = unsigned(rt.info->dims[0]);
             const unsigned rows = unsigned(rt.info->dims[1]);
             if (!iu4d::supported(k, rows)) continue;
@@ -2411,6 +2449,14 @@ struct ResidentStore {
             a4_map.emplace(nm, std::move(aw));
             total_b += cb + sb;
             ++count;
+        }
+        // Keep individual images for other callers and scratch/admission misses.
+        if (strix::envcfg::nano_gdp6_single_a4() && heads == strix::core::iu4a4_gdp6::T2::heads &&
+            in % 128U == 0 && strix::core::iu4a4_gdp6::T2::physical(in).admitted()) {
+            constexpr std::string_view suffix = "ssm_beta.weight";
+            for (const auto &entry : map)
+                if (entry.first.ends_with(suffix))
+                    total_b += build_gdp_a4(entry.first.substr(0, entry.first.size() - suffix.size()), in, stream);
         }
         gpu::check(hipStreamSynchronize(stream));
         if (count == 0)
@@ -11835,6 +11881,7 @@ struct NanoRunner {
         std::unique_ptr<gpu::Buffer<Byte>> hip_a4_codes;
         std::unique_ptr<gpu::Buffer<std::uint32_t>> hip_a4_u;
         std::unique_ptr<gpu::Buffer<float>> hip_a4_base;
+        std::unique_ptr<gpu::Buffer<float>> hip_gdp_a4_y;
         strix::core::iu4a4_dense::ActCacheKey hip_a4_cache{};
 #endif
         std::unique_ptr<gpu::Buffer<float>> dense_act;
@@ -12114,6 +12161,36 @@ struct NanoRunner {
         }
     }
 
+#ifdef __HIPCC__
+    bool try_gdp_single_a4(const std::string &prefix, unsigned tokens) {
+        using Shape = strix::core::iu4a4_gdp6::T2;
+        namespace proj = strix::core::iu4a4_projections;
+        const unsigned in = cfg.hidden;
+        if (masked_decode_bm || dense_t16_decode || local_gdp_heads != Shape::heads || in % 128U ||
+            tokens < 16U || tokens > pf.cap ||
+            !pf.hip_gdp_a4_y || !pf.hip_a4_codes || !pf.hip_a4_u || !pf.hip_a4_base) return false;
+        const auto it = store.gdp_a4_map.find(prefix);
+        if (it == store.gdp_a4_map.end() || it->second.in != in) return false;
+        std::span<float> y{pf.hip_gdp_a4_y->p, pf.hip_gdp_a4_y->n};
+        if (!Shape::fits_output(y, tokens) ||
+            pf.hip_a4_codes->n < proj::workspace_code_bytes(tokens, in) ||
+            pf.hip_a4_u->n * sizeof(std::uint32_t) < proj::workspace_u_bytes(tokens, in) ||
+            pf.hip_a4_base->n * sizeof(float) < proj::workspace_base_bytes(tokens)) return false;
+        const proj::Workspace ws{pf.hip_a4_codes->p, pf.hip_a4_u->p, pf.hip_a4_base->p, tokens, in};
+        pf.hip_a4_cache.invalidate();
+        gpu::check(it->second.image.enqueue_prefill(pf.x->p, in, tokens, y, ws, stream));
+        // GDP packing consumes tightly pitched rows, including beta and alpha.
+        float *dst[] = {pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, pf.gdp_beta->p, pf.gdp_decay->p, pf.gdp_gate->p};
+        for (unsigned i = 0; i < strix::core::iu4a4_gdp6::count; ++i) {
+            const auto view = Shape::output(y.data(), i);
+            const size_t bytes = view.width * sizeof(float);
+            gpu::check(hipMemcpy2DAsync(dst[i], bytes, view.data, view.stride * sizeof(float),
+                                        bytes, tokens, hipMemcpyDeviceToDevice, stream));
+        }
+        return true;
+    }
+#endif
+
     void ensure_prefill_scratch(unsigned max_t) {
         if (pf.cap >= max_t) return;
 #ifdef __HIPCC__
@@ -12178,6 +12255,8 @@ struct NanoRunner {
         }
         if (dense_iu4a4_enabled() && max_t >= 16U) {
             namespace iu4d = strix::core::iu4a4_dense;
+            if (!store.gdp_a4_map.empty())
+                pf.hip_gdp_a4_y = std::make_unique<gpu::Buffer<float>>(T * strix::core::iu4a4_gdp6::T2::rows);
             const size_t max_k = std::max<size_t>({
                 H,
                 size_t(local_dinter),
@@ -13858,7 +13937,9 @@ struct NanoRunner {
             static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
             static const bool use_dense_a4w4 = dense_iu4a4_enabled();
             const bool hip_fused_gdp6 = (!multislot && !force_dense_bf16 && !use_dense_a4w4 && gdp_iu4 && T >= 16U && (GH == 24U || GH == 12U) && (cfg.hidden % 128U) == 0U);
-            if (gdp_iu4 && use_multi_q8_1(T)) {
+            if (gdp_iu4 && use_dense_a4w4 && !force_dense_bf16 && try_gdp_single_a4(p, T)) {
+                pf_prof.gdp_proj_ms += prof_mark();
+            } else if (gdp_iu4 && use_multi_q8_1(T)) {
                 // Projection only. Leave hip_did_fused_gdp6 false for GDP packing.
                 project_multi_q8_1<6>(T, pf.x->p, {{
                     {store.req(p + "attn_q.weight").dev->p, pf.gdp_q->p, GH * 128U},
@@ -19260,7 +19341,7 @@ inline int run_main(int argc, char **argv) {
         runner.store.quantize_all_dense(dense_fmt, runner.stream, "Main");
         if (runner.shared_down_mode == NanoRunner::DownMode::column) runner.prepare_down_columns();
         if (dense_iu4a4_enabled() && dense_fmt == DenseFmt::IU4) {
-            runner.store.build_all_a4w4_dense(runner.stream, "Main");
+            runner.store.build_all_a4w4_dense(runner.stream, "Main", runner.local_gdp_heads, runner.cfg.hidden);
         }
     } else if (bf16_band128_enabled()) {
         runner.store.pack_all_dense_bf16_band128(runner.stream, "Main");

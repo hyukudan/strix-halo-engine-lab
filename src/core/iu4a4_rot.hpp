@@ -282,13 +282,16 @@ STRIX_ROT_HD inline float requantise_bf16(const std::uint16_t* src, unsigned b, 
     const auto scaled = [&](unsigned i) { return ::scalbnf(value(i), -exponent); };
     return requantise_values(scaled, b, n, outputs, dst, rule, exponent);
 }
+STRIX_ROT_HD inline float row_major_g64_value(const std::uint8_t* codes, const std::uint16_t* scales,
+                                               std::size_t k) {
+    const unsigned v = (codes[k / 2U] >> (4U * (k & 1U))) & 15U;
+    const int q = v < 8U ? int(v) : int(v) - 16;
+    return static_cast<float>(q) * onfly::f16_bits_to_f32(scales[k / 64U]);
+}
 STRIX_ROT_HD inline float requantise_row_major_g64(const std::uint8_t* codes, const std::uint16_t* scales, unsigned in,
                                                   unsigned outputs, unsigned col, unsigned b, std::uint8_t* dst) {
     const auto value = [&](unsigned i) {
-        const std::size_t k = std::size_t(col) * in + b * kBlock + i;
-        const unsigned v = (codes[k / 2U] >> (4U * (k & 1U))) & 15U;
-        const int q = v < 8U ? int(v) : int(v) - 16;
-        return static_cast<float>(q) * onfly::f16_bits_to_f32(scales[k / 64U]);
+        return row_major_g64_value(codes, scales, std::size_t(col) * in + b * kBlock + i);
     };
     return requantise_values(value, b, col, outputs, dst);
 }
