@@ -43,7 +43,7 @@ static void compare(const std::vector<float> &scores, unsigned n) {
 }
 
 struct Store {
-    struct Info { std::vector<unsigned> dims; };
+    struct Info { std::vector<std::uint64_t> dims; };
     struct Device { float value = 1; const float *p = &value; } device;
     struct Tensor { const Info *info; const Device *dev; };
     std::map<std::string, Info> map;
@@ -52,6 +52,13 @@ struct Store {
 };
 
 int main() {
+    using strix::weight::rank_at_most;
+    check(rank_at_most({3072, 1536}, 2));
+    check(rank_at_most({3072, 1536, 1, 1}, 2));
+    check(!rank_at_most({3072, 1536, 2, 1}, 2));
+    check(!rank_at_most({3072}, 2));
+    check(!rank_at_most({3072, 1, 1, 2}, 1));
+
     scoring<4>();
     scoring<8>();
     check(dsa::dense_rows(2046, 5) == 2 && dsa::dense_rows(2048, 1) == 0);
@@ -77,7 +84,8 @@ int main() {
     m["indexer.q_norm.weight"] = m["indexer.q_norm.bias"] = {{3072}};
     m["indexer.k_norm.weight"] = m["indexer.k_norm.bias"] = {{128}};
     check(nano::bind(store, "", cfg).attn_q == "indexer.attn_q_b.weight");
-    m["indexer.attn_q.weight"] = {{3072, 512}};
+    for (auto &entry : m) entry.second.dims.resize(4, 1);
+    m["indexer.attn_q.weight"] = {{3072, 512, 1, 1}};
     check(nano::bind(store, "", cfg).attn_q == "indexer.attn_q.weight");
     m["indexer.proj.weight"] = {{3072, 8}};
     try {
