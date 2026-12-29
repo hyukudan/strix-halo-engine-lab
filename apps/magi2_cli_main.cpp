@@ -4,7 +4,10 @@
 #include "strix/models/magi2/magi2_uma_residency.hpp"
 
 #include <charconv>
+#include <iomanip>
 #include <iostream>
+#include <limits>
+#include <optional>
 #include <string_view>
 
 namespace {
@@ -13,13 +16,16 @@ using std::string_view;
 
 constexpr auto usage = R"(MAGI-2 CPU planner (no inference)
   --print-plan | --dry-run (or both)
-  [--mode t2v|i2v|r2v] [--topology 1x|pp2|ep2-rep|ep2-hybrid]
+  [--mode t2i|i2i|t2v|i2v|r2v] [--topology 1x|pp2|ep2-rep|ep2-hybrid]
   [--reserve-gib N] [--tokens N] [--config FILE]
   [--magi2-dir DIR] [--text-encoder PATH] [--turbo-vaed PATH]
   [--ear-vae PATH] [--wan22-vae PATH]
+  [--steps N] [--seed N] [--width N] [--height N]
+  i2i requires --input-image PATH --strength S (0 < S <= 1).
+  Steps and dimensions must be positive. Seed is an unsigned 64-bit integer.
 Defaults: t2v, 1x, 12 GiB reserved per 128 GiB rank, 8192 padded rows.
 Paths: CLI overrides flat JSON, then STRIX_MAGI2_* environment values.
-Only t2v can omit wan22_vae. Model files are not opened.
+t2i omits wan22_vae, t2v makes it optional. Model and image files are not opened.
 )";
 
 struct Options {
@@ -27,6 +33,10 @@ struct Options {
     string_view mode = "t2v", topology = "1x";
     Bytes reserve = 12;
     std::uint32_t tokens = 8192;
+    std::filesystem::path input_image;
+    std::optional<double> strength;
+    std::optional<int> steps, width, height;
+    std::optional<std::uint64_t> seed;
     bool plan_requested = false;
 };
 
@@ -36,8 +46,14 @@ T number(string_view flag, string_view value) {
     const auto end = value.data() + value.size();
     const auto parsed = std::from_chars(value.data(), end, result);
     if (parsed.ec != std::errc{} || parsed.ptr != end)
-        throw std::invalid_argument("Invalid unsigned integer for " + std::string(flag));
+        throw std::invalid_argument("Invalid number for " + std::string(flag));
     return result;
+}
+
+int positive(string_view flag, string_view value) {
+    const int n = number<int>(flag, value);
+    if (n <= 0) throw std::invalid_argument(std::string(flag) + " must be positive");
+    return n;
 }
 
 Options parse(int argc, char** argv) {
@@ -52,6 +68,17 @@ Options parse(int argc, char** argv) {
             throw std::invalid_argument("Expected option and value: " + std::string(flag));
         const string_view value = argv[i];
         if (flag == "--mode") o.mode = value;
+        else if (flag == "--input-image") o.input_image = value;
+        else if (flag == "--strength") {
+            const double strength = number<double>(flag, value);
+            if (!(strength > 0 && strength <= 1))
+                throw std::invalid_argument("--strength must be in (0, 1]");
+            o.strength = strength;
+        }
+        else if (flag == "--steps") o.steps = positive(flag, value);
+        else if (flag == "--width") o.width = positive(flag, value);
+        else if (flag == "--height") o.height = positive(flag, value);
+        else if (flag == "--seed") o.seed = number<std::uint64_t>(flag, value);
         else if (flag == "--topology") o.topology = value;
         else if (flag == "--reserve-gib") o.reserve = number<Bytes>(flag, value);
         else if (flag == "--tokens") o.tokens = number<std::uint32_t>(flag, value);
@@ -69,6 +96,8 @@ Options parse(int argc, char** argv) {
 }
 
 GenerationMode generation_mode(string_view mode) {
+    if (mode == "t2i") return GenerationMode::T2I;
+    if (mode == "i2i") return GenerationMode::I2I;
     if (mode == "t2v") return GenerationMode::T2V;
     if (mode == "i2v") return GenerationMode::I2V;
     if (mode == "r2v") return GenerationMode::R2V;
@@ -108,6 +137,12 @@ std::string json_path(const std::filesystem::path& path) {
 
 void print_plan(const Options& o) {
     const auto mode = generation_mode(o.mode);
+    if (mode == GenerationMode::I2I) {
+        if (o.input_image.empty()) throw std::invalid_argument("i2i requires --input-image");
+        if (!o.strength) throw std::invalid_argument("i2i requires --strength");
+    } else if (!o.input_image.empty() || o.strength) {
+        throw std::invalid_argument("--input-image and --strength are only valid for i2i");
+    }
     const auto [layout, payload] = placement(o);
     const auto p = resolve_model_paths(mode, o.paths);
     const auto budget = uma::plan(layout, o.reserve);
@@ -138,8 +173,16 @@ void print_plan(const Options& o) {
 
     std::cout << std::boolalpha
         << "{\n  \"dry_run\": true, \"mode\": \"" << o.mode
-        << "\", \"topology\": \"" << o.topology << "\", \"tokens\": " << o.tokens
-        << ",\n  \"paths\": {\n    \"config_json\": " << json_path(p.config_json)
+        << "\", \"topology\": \"" << o.topology << "\", \"tokens\": " << o.tokens;
+    if (o.steps) std::cout << ",\n  \"steps\": " << *o.steps;
+    if (o.seed) std::cout << ",\n  \"seed\": " << *o.seed;
+    if (o.width) std::cout << ",\n  \"width\": " << *o.width;
+    if (o.height) std::cout << ",\n  \"height\": " << *o.height;
+    if (o.strength)
+        std::cout << ",\n  \"input_image\": " << json_path(o.input_image)
+                  << ",\n  \"strength\": " << std::setprecision(std::numeric_limits<double>::max_digits10)
+                  << *o.strength;
+    std::cout << ",\n  \"paths\": {\n    \"config_json\": " << json_path(p.config_json)
         << ",\n    \"magi2_dir\": " << json_path(p.magi2_dir)
         << ",\n    \"text_encoder\": " << json_path(p.text_encoder)
         << ",\n    \"turbo_vaed\": " << json_path(p.turbo_vaed)
@@ -157,7 +200,7 @@ void print_plan(const Options& o) {
         std::cout << ",\n  \"additional_return_bytes_per_video_row\": " << sharding::pp2_return_bytes(1, 0)
                   << ", \"additional_return_bytes_per_audio_row\": " << sharding::pp2_return_bytes(0, 1);
     std::cout << ",\n  \"lifecycle\": {\n    \"order_and_dit_budget_ok\": " << (run.stage() == Complete)
-        << ", \"reference_enabled\": " << (mode != GenerationMode::T2V)
+        << ", \"reference_enabled\": " << requires_reference(mode)
         << ",\n    \"peak_dit_bytes_per_rank\": " << run.peak_committed_bytes()
         << ",\n    \"stages\": [" << stages << "]\n  }\n}\n";
 }

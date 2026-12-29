@@ -12,6 +12,9 @@ from pathlib import Path
 import subprocess
 import sys
 
+MODES = ("t2i", "i2i", "t2v", "i2v", "r2v")
+TEXT_MODES = ("t2i", "t2v")
+OPTIONS = ("input_image", "strength", "steps", "seed", "width", "height")
 KEYS = ("magi2_dir", "text_encoder", "turbo_vaed", "ear_vae", "wan22_vae")
 # Default 8192 padded rows. Both EP2 placements are public CLI contracts.
 PAYLOAD = {"1x": 0, "ep2-rep": 4831838208, "ep2-hybrid": 16106127360, "pp2": 402653184}
@@ -28,6 +31,9 @@ def resolve(config, mode, env):
         raise ValueError(f"unknown config fields {sorted(unknown)}")
     paths = {"config_json": str(config)}
     for key in KEYS:
+        if key == "wan22_vae" and mode == "t2i":
+            paths[key] = None
+            continue
         value = data.get(key, "")
         if not isinstance(value, str) or "\0" in value:
             raise ValueError(f"invalid path for {key}")
@@ -66,7 +72,7 @@ def check_plan(plan, topology, paths, mode, reserve_gib=12):
         fixed_bytes_per_rank=fixed, slots_per_rank=slots, resident_slots=ranks * slots,
         total_slots=total, overflow_bytes=(total - ranks * slots) * slot))
     expect(plan.get("lifecycle"), dict(
-        order_and_dit_budget_ok=True, reference_enabled=mode != "t2v",
+        order_and_dit_budget_ok=True, reference_enabled=mode not in TEXT_MODES,
         peak_dit_bytes_per_rank=fixed + slots * slot, stages=STAGES))
     return ranks * slots
 
@@ -75,7 +81,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--bin-dir", type=Path, default=Path("build"))
-    parser.add_argument("--mode", choices=("t2v", "i2v", "r2v"), default="t2v")
+    parser.add_argument("--mode", choices=MODES, default="t2v")
+    # Preserve the exact spelling for the native parser, including overflow cases.
+    for key in OPTIONS:
+        parser.add_argument("--" + key.replace("_", "-"))
     parser.add_argument("--verify-shards", action="store_true")
     parser.add_argument("--sha256", action="store_true", help="implies --verify-shards")
     args = parser.parse_args(argv)
@@ -86,6 +95,10 @@ def main(argv=None):
         for topology in PAYLOAD:
             cmd = [binaries / ("strix-magi2-cli" + suffix), "--dry-run", "--config",
                    args.config, "--mode", args.mode, "--topology", topology]
+            for key in OPTIONS:
+                value = getattr(args, key)
+                if value is not None:
+                    cmd.extend(["--" + key.replace("_", "-"), value])
             result = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, encoding="utf-8")
             check_plan(json.loads(result.stdout), topology, paths, args.mode)
             print(f"PASS {topology} CPU plan", flush=True)

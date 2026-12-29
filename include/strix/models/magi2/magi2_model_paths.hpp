@@ -12,7 +12,11 @@
 
 namespace strix::magi2 {
 
-enum class GenerationMode { T2V, I2V, R2V };
+enum class GenerationMode { T2V, I2V, R2V, T2I, I2I };
+
+constexpr bool requires_reference(GenerationMode mode) {
+    return mode != GenerationMode::T2V && mode != GenerationMode::T2I;
+}
 
 struct ModelPaths {
     std::filesystem::path magi2_dir, text_encoder, turbo_vaed, ear_vae, wan22_vae;
@@ -66,7 +70,10 @@ inline ModelPaths resolve_model_paths(GenerationMode mode, ModelPaths overrides 
     resolve(overrides.text_encoder, "text_encoder", "STRIX_MAGI2_TEXT_ENCODER");
     resolve(overrides.turbo_vaed, "turbo_vaed", "STRIX_MAGI2_TURBO_VAED");
     resolve(overrides.ear_vae, "ear_vae", "STRIX_MAGI2_EAR_VAE");
-    resolve(overrides.wan22_vae, "wan22_vae", "STRIX_MAGI2_WAN22_VAE", mode != GenerationMode::T2V);
+    if (mode == GenerationMode::T2I)
+        overrides.wan22_vae.clear();
+    else
+        resolve(overrides.wan22_vae, "wan22_vae", "STRIX_MAGI2_WAN22_VAE", requires_reference(mode));
     if (!missing.empty())
         throw std::runtime_error("Missing required MAGI-2 paths: " + missing);
     return overrides;
