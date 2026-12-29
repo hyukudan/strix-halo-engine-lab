@@ -18,6 +18,14 @@ constexpr bool requires_reference(GenerationMode mode) {
     return mode != GenerationMode::T2V && mode != GenerationMode::T2I;
 }
 
+constexpr bool needs_reference(GenerationMode mode) {
+    return requires_reference(mode);
+}
+
+constexpr bool video_output(GenerationMode mode) {
+    return mode == GenerationMode::T2V || mode == GenerationMode::I2V || mode == GenerationMode::R2V;
+}
+
 struct ModelPaths {
     std::filesystem::path magi2_dir, text_encoder, turbo_vaed, ear_vae, wan22_vae;
     std::filesystem::path config_json;
@@ -25,7 +33,7 @@ struct ModelPaths {
 
 // Populate overrides from CLI flags. config_json selects the optional flat JSON
 // object. Resolve names only, leaving file access to the staged loaders.
-inline ModelPaths resolve_model_paths(GenerationMode mode, ModelPaths overrides = {}) {
+inline ModelPaths resolve_model_paths(GenerationMode mode, ModelPaths overrides = {}, bool audio = true) {
     using Path = std::filesystem::path;
     auto environment = [](const char* name) -> Path {
         if (const char* value = envcfg::lookup_unrecorded(name))
@@ -69,7 +77,8 @@ inline ModelPaths resolve_model_paths(GenerationMode mode, ModelPaths overrides 
     resolve(overrides.magi2_dir, "magi2_dir", "STRIX_MAGI2_DIR");
     resolve(overrides.text_encoder, "text_encoder", "STRIX_MAGI2_TEXT_ENCODER");
     resolve(overrides.turbo_vaed, "turbo_vaed", "STRIX_MAGI2_TURBO_VAED");
-    resolve(overrides.ear_vae, "ear_vae", "STRIX_MAGI2_EAR_VAE");
+    if (audio && video_output(mode))
+        resolve(overrides.ear_vae, "ear_vae", "STRIX_MAGI2_EAR_VAE");
     if (mode == GenerationMode::T2I)
         overrides.wan22_vae.clear();
     else
