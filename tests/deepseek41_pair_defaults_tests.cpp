@@ -1,6 +1,7 @@
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
+#include "strix/ds41_engram_tp.hpp"
 #include "strix/ds41_checkpoint_revision.hpp"
 #include "strix/ds41_decode_xport.hpp"
 #include "strix/ds41_rot_lut_routes.hpp"
@@ -1523,6 +1524,47 @@ void test_unbound_levers() {
     }
 }
 
+void test_engram_chunks() {
+    namespace ds = strix::ds41;
+    ds::set_engram_tp(1);
+    for (unsigned rows = 9; rows <= 16; ++rows) {
+        const auto first = ds::engram_chunk_rows(rows);
+        check(ds::engram_tp(rows) && first == 8 && ds::engram_chunk_rows(rows - first) == rows - 8,
+              "Engram TP splits every wide step into eight rows and its tail");
+    }
+    check(!ds::engram_tp(0) && ds::engram_tp(8) && !ds::engram_tp(17), "Engram TP boundaries");
+    ds::set_engram_tp(2);
+    check(ds::engram_tp(1) && !ds::engram_tp(9), "Engram r1 excludes wide steps");
+    ds::set_engram_tp(0);
+    check(!ds::engram_tp(1) && !ds::engram_tp(16), "Engram TP off");
+    ds::set_engram_tp(-1);
+}
+
+void test_dense_decline() {
+    World w;
+    const auto run = [&](const char* tier) { return w.run(pd::App::serve, {MODEL, "--profile", tier}); };
+    const auto declined = [](const pd::Resolved& r) { return contains(r.profile->declined_levers_json(), "dense_format"); };
+    w.files.erase(PACKS + "/c-u6.gguf");
+    check(!declined(run("fast")), "complete trellis pair prevents Q8 decline");
+    w.dirs.erase(PACKS + "/ours-K5");
+    for (const auto* tier : {"fast", "turbo"}) {
+        const auto r = run(tier);
+        check(declined(r) && contains(r.profile->json(), "Q8_0") &&
+                  contains(pd::describe(pd::App::serve, r), "lever=dense_format requested=U6/trellis effective=Q8_0 origin=load"),
+              "incomplete packs report Q8 in profile JSON and effective config");
+    }
+    check(!declined(run("exact")), "exact does not request packed dense");
+    w.env["STRIX_DS41_DENSE_U6"] = "1";
+    check(!declined(run("fast")), "onfly U6 prevents Q8 decline");
+    check(declined(w.run(pd::App::serve, {MODEL, "--profile", "fast", "--dense-u6-onfly=off"})),
+          "explicit onfly off restores Q8 reporting");
+    w.env.clear();
+    check(!declined(w.run(pd::App::serve, {MODEL, "--profile", "fast", "--dense-u6-onfly"})),
+          "serve onfly opt-in prevents Q8 decline");
+    w.files.insert(PACKS + "/c-u6.gguf");
+    check(!declined(run("turbo")), "overlay prevents Q8 decline");
+}
+
 void test_checkpoint_1214_guard() {
     const std::string model1214 = MD + "/DeepSeek-V4.1-Flash-1214-Q2.gguf";
     const std::string draft1214 = MD + "/DeepSeek-V4.1-Flash-1214-DSpark-MXFP4.gguf";
@@ -1532,6 +1574,8 @@ void test_checkpoint_1214_guard() {
         w.files.insert(model1214);
         const auto r = w.run(pd::App::serve, {model1214, "--rank", "0", "--transport", "usb4auto"});
         const auto e = env_of(r);
+        const auto fast = w.run(pd::App::serve, {model1214, "--profile", "fast"});
+        check(contains(fast.profile->declined_levers_json(), "checkpoint revision mismatch"), "stale packs report dense decline");
         check(!e.count("STRIX_DS41_OVERLAY") && !e.count("STRIX_DS41_CB4"), "1214 declines unversioned 1017 c-u6.gguf");
         check(!e.count("STRIX_DS41_TRELLIS") && !e.count("STRIX_DS41_TRELLIS_MIX"), "1214 declines unversioned 1017 ours-K4/K5");
         check(contains(packs_line(r, "overlay"), "overlay source=declined"), "1214 overlay provenance declined");
@@ -1694,6 +1738,8 @@ int main(int argc, char** argv) {
     test_rot_lut_routes();
     test_pending_weights_inspection();
     test_unbound_levers();
+    test_engram_chunks();
+    test_dense_decline();
     test_decode_xport();
     test_equivalence();
     test_serve_route();
