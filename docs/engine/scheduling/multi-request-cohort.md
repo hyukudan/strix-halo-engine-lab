@@ -386,8 +386,8 @@ rows per request, groups of four requests per 8-row window).
 
 The receipt (`mode` `native-mtp-cohort-tiled-prompt-target-verified-greedy|sampled`) has the fields of the serial
 cohort receipt plus each request's tiled prompt receipt, its prompt time and restored tokens; the replay errors are
-those of the shared calibration replay. `STRIX_BATCH_INTERLEAVE=1` interleaves the prompts with the decode cycles
-(then the cycle wall includes the prompts).
+those of the shared calibration replay. Lockstep runs interleave prompts with decode cycles by default outside baseline mode
+(the cycle wall includes the prompts). Set `STRIX_BATCH_INTERLEAVE=0` to admit whole prompts.
 
 ## Per-request state
 

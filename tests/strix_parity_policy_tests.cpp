@@ -133,6 +133,10 @@ int main() try {
     defaults("", true);
     defaults("0", false);
     defaults("1", true);
+    check(StrixParityOptions{}.draft, "drafts must default on");
+    check(batch_interleave(nullptr) && batch_interleave(""), "automatic interleave");
+    check(!batch_interleave(nullptr, false) && batch_interleave("1", false), "sequential override");
+    check(!batch_interleave("0"), "lockstep opt-out");
     interleave("1tail");
     rejects({}, "STRIX_BATCH_INTERLEAVE must be 0 or 1");
     defaults("", true);

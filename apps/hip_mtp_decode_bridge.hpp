@@ -1,5 +1,6 @@
 #include "strix/env_flags.hpp"
 #include "strix/spec/mtp/mtp_defer.hpp"
+#include "strix/serve/strix_parity_policy.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/startup_markers.hpp"
 #pragma once
@@ -1764,6 +1765,12 @@ struct MtpNativeCycleResult {
     if (wide && !transaction)
         if (auto result = wide->cycle(greedy, pending, budget, stops)) return {std::move(*result), true};
     return {greedy.cycle(pending, depth, budget, stops, transaction), false};
+}
+
+inline bool batch_interleave_enabled(const Options& options) {
+    const bool lockstep = !options.mtp.cohort.empty() && options.mtp.cohort_mode != "sequential";
+    return ::strix::serve::batch_interleave(::strix::levers::raw("STRIX_BATCH_INTERLEAVE"),
+        options.http_serve || (lockstep && !options.baseline));
 }
 
 class MtpBatchRunner {
