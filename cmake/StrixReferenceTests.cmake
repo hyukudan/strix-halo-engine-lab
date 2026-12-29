@@ -18,6 +18,7 @@ function(strix_reference_test name)
 endfunction()
 
 strix_reference_test(screen_head_iu4_tests)
+strix_reference_test(screen_head_rot_tests)
 strix_reference_test(screen_head_iu4_bind_tests)
 strix_reference_test(screen_head_iu4_device_contract_tests)
 strix_reference_test(nano_screen_head_bind_tests)

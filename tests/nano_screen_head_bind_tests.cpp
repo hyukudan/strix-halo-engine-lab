@@ -4,6 +4,12 @@
 #include <sstream>
 
 using Head = strix::nemochonk::NanoScreenHead;
+static_assert(Head::admits_rotation("turbo", 1, true, false));
+static_assert(!Head::admits_rotation("exact", 1, true, false));
+static_assert(!Head::admits_rotation("fast", 1, true, false));
+static_assert(!Head::admits_rotation("turbo", 2, true, false));
+static_assert(!Head::admits_rotation("turbo", 1, false, false));
+static_assert(!Head::admits_rotation("turbo", 1, true, true));
 static_assert(Head::prefix_bytes == 67108864 && Head::code_bytes == 402653184 &&
               Head::scale_count == 12582912);
 

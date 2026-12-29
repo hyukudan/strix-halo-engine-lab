@@ -4,6 +4,7 @@
 
 #include <bit>
 #include <ostream>
+#include <string_view>
 
 namespace strix::nemochonk {
 
@@ -20,6 +21,11 @@ struct NanoScreenHead {
     // TURBO may quantize the query itself, and CUDA can use half2.
     static constexpr bool admits_mask(unsigned concurrency, bool hip) {
         return hip && concurrency == 1;
+    }
+
+    static constexpr bool admits_rotation(std::string_view profile, unsigned concurrency,
+                                          bool iu4, bool external) {
+        return profile == "turbo" && concurrency == 1 && iu4 && !external;
     }
 
     // Borrow immutable host IU4_G64_SOA output.weight planes (signed low

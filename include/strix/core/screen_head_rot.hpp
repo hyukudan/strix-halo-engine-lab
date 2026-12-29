@@ -1,0 +1,79 @@
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+
+// Statistical exclusion only. The spherical residual model is not an EXACT certificate.
+namespace strix::core::screen_head_rot {
+inline constexpr unsigned width = 3072, prefix = 2048, rows = 262144, limit = 16384;
+inline constexpr unsigned tile = 256, shards = rows / 1024;
+inline constexpr float sigma = 9.42f, damping = 0.3f;
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define STRIX_ROT_HD __host__ __device__
+#else
+#define STRIX_ROT_HD
+#endif
+
+STRIX_ROT_HD constexpr unsigned mix(unsigned x) {
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    return x ^ (x >> 16);
+}
+
+// Each third is orthonormal. Transposing the three streams between rounds
+// prevents the prefix from ignoring a fixed third of the original coordinates.
+template<class Barrier>
+STRIX_ROT_HD inline void rotate(float *v, float *tmp, unsigned lane, unsigned stride, Barrier sync) {
+    for (unsigned round = 0; round < 2; ++round) {
+        float *src = round ? tmp : v;
+        float *dst = round ? v : tmp;
+        for (unsigned i = lane; i < width; i += stride)
+            dst[i] = src[(i % 1024U) * 3U + i / 1024U] *
+                     ((mix(i + round * width + 17U) & 1U) ? -0.03125f : 0.03125f);
+        sync();
+        for (unsigned h = 1; h < 1024; h *= 2) {
+            for (unsigned j = lane; j < width / 2; j += stride) {
+                const unsigned i = j + (j & ~(h - 1U));
+                const float a = dst[i], b = dst[i + h];
+                dst[i] = a + b;
+                dst[i + h] = a - b;
+            }
+            sync();
+        }
+    }
+}
+
+struct Envelope {
+    float a, b;
+    STRIX_ROT_HD float allowance(float norm, float step) const {
+        const float t = a * norm;
+        return sigma * sqrtf(t * t / (width - 1) + step * step * (a*a + b*b) * 0.25f)
+               + 2e-5f * b * norm;
+    }
+};
+
+// f = ||v||? / <c,v> makes fc-v orthogonal to v. b = ||v||/f.
+STRIX_ROT_HD inline Envelope residual(float norm2, float l1, unsigned n) {
+    const float b = l1 / sqrtf(norm2);
+    return {sqrtf(fmaxf(0.f, float(n) - b*b)), b};
+}
+
+STRIX_ROT_HD constexpr unsigned offset(unsigned r, unsigned word, unsigned words) {
+    return (r / tile * words + word) * tile + r % tile;
+}
+
+STRIX_ROT_HD inline int quantize(float x, float step, unsigned seed) {
+    const float u = float(mix(seed) >> 8) * 0x1p-24f;
+    return int(floorf(fmaxf(-15.f, fminf(15.f, x / step)) + u));
+}
+
+STRIX_ROT_HD constexpr int plane_weight(unsigned p) {
+    return p == 4 ? -16 : 1 << p;
+}
+
+STRIX_ROT_HD constexpr bool fallback(unsigned count) { return count > limit; }
+#undef STRIX_ROT_HD
+} // namespace strix::core::screen_head_rot
