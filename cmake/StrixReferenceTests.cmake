@@ -19,6 +19,7 @@ endfunction()
 
 strix_reference_test(screen_head_iu4_tests)
 strix_reference_test(screen_head_iu4_bind_tests)
+strix_reference_test(screen_head_iu4_device_contract_tests)
 strix_reference_test(nano_screen_head_bind_tests)
 strix_reference_test(flash_screen_head_bind_tests)
 add_executable(screen_head_iu4_recall_check tools/screen_head_iu4_recall_check.cpp)
