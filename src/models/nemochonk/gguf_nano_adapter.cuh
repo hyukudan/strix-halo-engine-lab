@@ -24,6 +24,7 @@
 #include "strix/moe/ep2_route_filter.hpp"
 #include "strix/moe/route_lane.hpp"
 #ifdef __HIPCC__
+#include "strix/hip/core/gdp_decode_fused.cuh"
 #include "strix/moe/route_combine_512.cuh"
 #endif
 #include "strix/moe/mxfp4_soa.hpp"
@@ -11902,6 +11903,7 @@ struct NanoRunner {
     std::unique_ptr<gpu::Buffer<std::int8_t>> dense_t16_q8;
     bool q8_fast_profile = false;
     bool q8_fast_capable = false;
+    bool gdp_fused = false;
     strix::core::Q8_1ReuseGuard q8_fast_reuse;
 
     void init_q8_fast(const std::string& profile, DenseFmt dense_fmt, const hipDeviceProp_t& prop) {
@@ -13625,35 +13627,49 @@ struct NanoRunner {
                                            mat_bytes_of(p + "attn_v.weight") + mat_bytes_of(p + "ssm_beta.weight") +
                                            mat_bytes_of(p + "ssm_alpha.weight") + mat_bytes_of(p + "attn_gate.weight");
             }
-            // Fused pack + conv1d+SiLU + Q/K L2 norm + gates (1 launch instead of 4!)
-            if (st.phase) {
-                strix::core::gdp::gdp_pack_conv_l2_gates_kernel<128, 64, 3, 4, 1, true, true>
-                    <<<GH, 256, 0, stream>>>(
+#ifdef __HIPCC__
+            if (gdp_fused) {
+                dispatch_gdp_state([&](auto *tag) {
+                    using Lane = GdpStateLane<std::remove_pointer_t<decltype(tag)>>;
+                    strix::hip::core::gdp_decode::Inputs args{pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p,
+                        store.f32(p + "ssm_conv1d.weight"), pf.gdp_beta->p, pf.gdp_decay->p, gdp_log_a.at(l)->p,
+                        store.f32(p + "ssm_dt.bias"), pf.gdp_gate->p, store.f32(p + "ssm_norm.weight"), GH, cfg.rms_eps};
+                    strix::hip::core::gdp_decode::fused<Lane><<<GH, 256, 0, stream>>>(
+                        args, st.history.p, st.phase ? st.phase->p : nullptr, st.memory.p, pf.gdp_out->p);
+                });
+            } else
+#endif
+            {
+                // Fused pack + conv1d+SiLU + Q/K L2 norm + gates (1 launch instead of 4!)
+                if (st.phase) {
+                    strix::core::gdp::gdp_pack_conv_l2_gates_kernel<128, 64, 3, 4, 1, true, true>
+                        <<<GH, 256, 0, stream>>>(
+                            pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"),
+                            pf.gdp_beta->p, pf.gdp_decay->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
+                            nullptr, st.history.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, GH, 1U, 1e-6f, -20.f,
+                            nullptr, 0U, st.phase->p);
+                } else {
+                    gdp_pack_conv_l2_gates_decode_kernel<128, 64, 3, 4><<<GH, 256, 0, stream>>>(
                         pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"),
                         pf.gdp_beta->p, pf.gdp_decay->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
-                        nullptr, st.history.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, GH, 1U, 1e-6f, -20.f,
-                        nullptr, 0U, st.phase->p);
-            } else {
-                gdp_pack_conv_l2_gates_decode_kernel<128, 64, 3, 4><<<GH, 256, 0, stream>>>(
-                    pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"),
-                    pf.gdp_beta->p, pf.gdp_decay->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
-                    st.history.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-                    GH, 1e-6f, -20.f);
-            }
-            prof_dec_mark(&dec_prof.gdp_pack_conv_ms);
+                        st.history.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                        GH, 1e-6f, -20.f);
+                }
+                prof_dec_mark(&dec_prof.gdp_pack_conv_ms);
 
-            dispatch_gdp_state([&](auto *tag) {
-                using StateT = std::remove_pointer_t<decltype(tag)>;
-                gdp_state_recur_reg_kernel<128, 64, 3, 8><<<dim3(GH, 64 / 8), 256, 0, stream>>>(
-                    reinterpret_cast<StateT *>(st.memory.p), pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-                    pf.gdp_gate->p, pf.gdp_yraw->p, GH, 1, static_cast<StateT *>(nullptr), 0);
-            });
-            if (strix::envcfg::nano_gdp_decode_wave_norm()) {
-                gdp_out_rmsnorm_batch_kernel<64, true><<<dim3(GH, 1), 32, 0, stream>>>(
-                    pf.gdp_yraw->p, store.f32(p + "ssm_norm.weight"), pf.gdp_out->p, GH, cfg.rms_eps);
-            } else {
-                gdp_out_rmsnorm_batch_kernel<64><<<dim3(GH, 1), 64, 0, stream>>>(
-                    pf.gdp_yraw->p, store.f32(p + "ssm_norm.weight"), pf.gdp_out->p, GH, cfg.rms_eps);
+                dispatch_gdp_state([&](auto *tag) {
+                    using StateT = std::remove_pointer_t<decltype(tag)>;
+                    gdp_state_recur_reg_kernel<128, 64, 3, 8><<<dim3(GH, 64 / 8), 256, 0, stream>>>(
+                        reinterpret_cast<StateT *>(st.memory.p), pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                        pf.gdp_gate->p, pf.gdp_yraw->p, GH, 1, static_cast<StateT *>(nullptr), 0);
+                });
+                if (strix::envcfg::nano_gdp_decode_wave_norm()) {
+                    gdp_out_rmsnorm_batch_kernel<64, true><<<dim3(GH, 1), 32, 0, stream>>>(
+                        pf.gdp_yraw->p, store.f32(p + "ssm_norm.weight"), pf.gdp_out->p, GH, cfg.rms_eps);
+                } else {
+                    gdp_out_rmsnorm_batch_kernel<64><<<dim3(GH, 1), 64, 0, stream>>>(
+                        pf.gdp_yraw->p, store.f32(p + "ssm_norm.weight"), pf.gdp_out->p, GH, cfg.rms_eps);
+                }
             }
             prof_dec_mark(&dec_prof.gdp_state_ms);
             if (dec_prof_active)
@@ -18747,6 +18763,7 @@ inline int run_main(int argc, char **argv) {
 #endif
 #ifdef __HIPCC__
     runner.init_q8_fast(profile, dense_fmt, prop);
+    runner.gdp_fused = prop.warpSize == 32 && strix::envcfg::nano_gdp_fused();
     runner.hc_one_barrier = profile == "turbo" && set.cfg.hidden == 3072U && set.cfg.hc_count == 3U &&
                             strix::envcfg::flag("STRIX_NANO_HC_ONE_BARRIER", false) && is_gfx1151_wave32();
     runner.dense_regw = profile == "turbo" && strix::envcfg::flag("STRIX_NANO_DENSE_REGW", false) &&
