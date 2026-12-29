@@ -147,6 +147,7 @@ void usage() {
         "              [--decode-only LATENT_DIR (1 node)]\n"
         "              [--dump-velocity] (per step: <out>/velocity/step_NN_{video,audio}_neg_v_bf16.bin + index.txt)\n"
         "              [--dit single|dist] [--world 1|2 --rank R --transport usb4auto|usb4gpu|usb4-host|emulate] [--vae-shift 1]\n"
+        "              [--pair-split-tail PCT (0..99, default 0, dense BF16 wire, copy staging)]\n"
         "              [--pair-staging copy|coherent] [--pair-crc inline|deferred] [--pair-kv-fmt bf16|i8|i4]\n"
         "              [--serial-te] [--serial-vae] [--prepare auto|eager|lazy] (preparation overlaps; same bits)\n"
         "asset paths: flags, or env H3_TOKENIZER_DIR, H3_TE_PACK, H3_CKPT, H3_VAE_WEIGHTS, H3_AUDIO_VAE_WEIGHTS, H3_TURBO_LORA,\n"
@@ -225,6 +226,7 @@ Args parse(int argc, char** argv) {
             staging_explicit = true;
         }
         else if (k == "--pair-crc") a.pair.crc(val());
+        else if (k == "--pair-split-tail") a.pair.split(val());
         else if (k == "--pair-kv-fmt") a.pair.kv(val());
         else if (k == "--vae-shift") a.vae_shift = std::stoi(val());
         else if (k == "--turbo") a.turbo = true;
@@ -517,7 +519,7 @@ std::string shared_assets(const Args& a) {
       << " threshold=" << hexf(a.fbc_threshold) << "\n";
     o << "pair staging=" << a.pair.coherent << " defer=" << a.pair.defer_crc
       << " kv_fmt=" << static_cast<std::uint32_t>(a.pair.kv_fmt)
-      << " prune=" << a.prune_sparse_kv << "\n";
+      << a.pair.split_hello() << " prune=" << a.prune_sparse_kv << "\n";
     if (a.fast_shard) o << "temporal=" << vae::fast::kIdentity << " " << content_id(a.fast_vae_weights) << "\n";
     if (a.sparse) o << "sparse tau=" << hexf(a.sparse_tau) << " dense_calls=" << a.sparse_dense_calls << " dense_layers=" << a.sparse_dense_layers << "\n";
     return o.str();
@@ -909,9 +911,26 @@ struct ModelSlot {
 // The two-node schedule (dist DeviceDistRank). world 1: comm == nullptr, both key blocks local. world 2 on rank 0:
 // sends STEP (sigma + stream inputs) to rank 1, both run the forward, then the per-step telemetry is exchanged and
 // checked (rank 1's attention contract rows, and the gathered velocity must hash the same on both ranks).
+dst::DeviceRunOptions clip_run_options(const Args& a) {
+    dst::DeviceRunOptions opt;
+    opt.coherent_kv = a.pair.coherent;
+    opt.kv_fmt = a.pair.kv_fmt;
+    opt.pair_split_tail_pct = a.pair.split_tail;
+    opt.split_bf16_only = true;  // never depend on a rank-local experimental i4 switch
+    opt.prune_sparse_kv = a.prune_sparse_kv;
+    opt.hashes = false;
+    opt.timing = false;
+    return opt;
+}
+
 // Capture the whole block and router identity for a later same-build
 // comparison. The distributed digest already exists on every forward.
 void report_wire(const Args& a, unsigned rank, unsigned step, const dst::DeviceRunResult& result, const dst::DistAccel* acc) {
+    if (step == 1U || a.pair.split_tail) {
+        const auto& split = result.split_tail;
+        std::printf("[wire] rank=%u step=%u split_tail_requested=%u split_tail_effective=%u head_rows=%u reason=%s\n",
+                    rank, step, a.pair.split_tail, split.effective, split.head_rows, split.reason);
+    }
     if (!result.pruned_visits && !a.dump_velocity) return;
     std::ostringstream line;
     line << "[wire] rank=" << rank << " step=" << step << " visits=" << result.pruned_visits
@@ -947,12 +966,7 @@ public:
         }
         ++step_;
         tables_.update(g_, L_, p);
-        dst::DeviceRunOptions opt;
-        opt.coherent_kv = args_.pair.coherent;
-        opt.kv_fmt = args_.pair.kv_fmt;
-        opt.prune_sparse_kv = args_.prune_sparse_kv;
-        opt.hashes = false;
-        opt.timing = false;
+        const auto opt = clip_run_options(args_);
         auto f = R_.forward(L_, p, in, tables_, m_->num_blocks(), opt, accel_);
         report_wire(args_, 0, step_, f.run, accel_);
         si.flushed = f.run.flushed_groups;
@@ -1100,7 +1114,7 @@ int serve_rank1(const Args& a, const std::function<sd::Communicator&()>& connect
             const auto peer = link.swap(mine);
             if (peer != mine) {
                 comm.cancel_pending("h3 clip rank 1: assets / binary / flags differ");
-                throw std::runtime_error("h3 clip rank 1: rank 0 runs a different binary, assets or accelerator flags (HELLO digest mismatch)");
+                throw std::runtime_error("h3 clip rank 1: rank 0 runs a different binary, assets or accelerator / pair flags including split_tail (HELLO digest mismatch)");
             }
             hello = true;
             say("HELLO ok (same binary, DiT / VAE / Turbo assets and flags as rank 0)");
@@ -1159,12 +1173,7 @@ int serve_rank1(const Args& a, const std::function<sd::Communicator&()>& connect
             in.audio_x.assign(buf.begin() + static_cast<std::ptrdiff_t>(nv), buf.end());
             in.text = text;
             tables.update(g, *lay, p);
-            dst::DeviceRunOptions opt;
-            opt.coherent_kv = a.pair.coherent;
-            opt.kv_fmt = a.pair.kv_fmt;
-            opt.prune_sparse_kv = a.prune_sparse_kv;
-            opt.hashes = false;
-            opt.timing = false;
+            const auto opt = clip_run_options(a);
             const auto f = R->forward(*lay, p, in, tables, model->num_blocks(), opt, acc.get());
             report_wire(a, 1, c.step + 1U, f.run, acc.get());
             PeerStep mine;
@@ -1387,7 +1396,7 @@ int run_rank0(const Args& a, RankCtx& ctx) {
             peer = l->swap(mine);
             if (peer != mine) {
                 l->comm().cancel_pending("h3 clip: assets / binary / flags differ between the ranks");
-                throw std::runtime_error("rank 1 runs a different binary, assets or accelerator flags (HELLO digest mismatch)");
+                throw std::runtime_error("rank 1 runs a different binary, assets or accelerator / pair flags including split_tail (HELLO digest mismatch)");
             }
             return l;
         };

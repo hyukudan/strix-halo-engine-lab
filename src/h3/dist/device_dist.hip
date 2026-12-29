@@ -924,8 +924,6 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
     // Message layout in TX / RX (bf16, ld kInner): [V rows 0..a) | K rows 0..max) | V rows a..max)]; the head message
     // is the first 2a rows (V_A, K_A), the tail message the rest (K_B, V_B), and K stays one contiguous key block.
     const std::uint32_t mx = sp.max_rows();
-    const std::uint32_t split_a = opt.pair_split_tail_pct > 0U && opt.pair_split_tail_pct < 100U
-        ? (mx * (100U - opt.pair_split_tail_pct) / 100U) / 64U * 64U : 0U;
     bool dense_all = true;
     for (std::uint32_t i = 0; i < nblocks; ++i) dense_all = dense_all && !M.blocks[i].dense_bf16;
     static const bool allow_i4_split = [] {
@@ -936,9 +934,11 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
         const char* raw = strix::envcfg::lookup_unrecorded("STRIX_H3_I4_PRUNE");
         return raw && raw[0] == '1' && raw[1] == '\0';
     }();
-    const bool split_kv_ok = opt.kv_fmt == KvFmt::bf16 || (allow_i4_split && opt.kv_fmt == KvFmt::i4);
-    const bool use_split = nblocks && role.world == 2U && split_a >= 64U && split_a + 64U <= std::min(sp.rows(0), sp.rows(1)) && dense_all &&
-        !sparse_fw && !fbc_on && !turbo && !opt.hashes && opt.inject == Inject::none && split_kv_ok;
+    const SplitConditions conditions{nblocks != 0U, role.world == 2U, !dense_all, sparse_fw, fbc_on, turbo,
+                                     opt.hashes, opt.inject != Inject::none, opt.kv_fmt, allow_i4_split && !opt.split_bf16_only};
+    res.split_tail = conditions.resolve(opt.pair_split_tail_pct, mx, std::min(sp.rows(0), sp.rows(1)));
+    const auto split_a = res.split_tail.head_rows;
+    const bool use_split = res.split_tail.effective != 0U;
     const bool split_i4 = use_split && opt.kv_fmt == KvFmt::i4;
     const bool i4_prune = role.world == 2U && !use_split && opt.prune_sparse_kv && allow_i4_prune && opt.kv_fmt == KvFmt::i4;
     const bool use_quant_kv = role.world == 2U && !use_split && opt.kv_fmt != KvFmt::bf16 && !opt.prune_sparse_kv;
