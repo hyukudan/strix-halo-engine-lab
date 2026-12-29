@@ -143,6 +143,17 @@ inline bool split_kv(std::string_view profile, const char* raw, bool wmma_decode
     return split;
 }
 
+enum class AdaptiveSplits { automatic, on, off };
+
+constexpr bool hip_adaptive_splits(std::string_view profile, unsigned concurrency, bool gfx1151_wave32,
+                                   bool split_enabled, bool attention_override, AdaptiveSplits mode) {
+    if (mode == AdaptiveSplits::off) return false;
+    const bool eligible = gfx1151_wave32 && concurrency == 1U && split_enabled && !attention_override;
+    if (mode == AdaptiveSplits::on && (!eligible || (profile != "fast" && profile != "turbo")))
+        throw std::invalid_argument("--adaptive-splits needs fast/turbo gfx1151 C=1 split-KV without attention overrides");
+    return eligible && (profile == "turbo" || mode == AdaptiveSplits::on);
+}
+
 // K=1 verifies two rows per slot. Exact admits at most eight rows.
 struct MtpDefaults {
     bool discover;
