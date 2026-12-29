@@ -13,6 +13,7 @@
 //  - Exact greedy parity between target-only, chunk=1, chunk=2048, and MTP K=1/K=2.
 
 #include "strix/exec/gpu_rows.cuh"
+#include "strix/exec/route_counters.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/models/nemochonk/nano_launch_defaults.hpp"
 #include "strix/core/ep2_graph_cache_key.hpp"
@@ -2877,6 +2878,7 @@ struct DecodeGraph {
     STRIX_GN_API(Graph_t) graph = nullptr;
     STRIX_GN_API(GraphExec_t) exec = nullptr;
     bool captured = false;
+    strix::exec::GraphRouteCounter counter;
     DecodeGraph() = default;
     DecodeGraph(const DecodeGraph &) = delete;
     DecodeGraph &operator=(const DecodeGraph &) = delete;
@@ -2887,16 +2889,17 @@ struct DecodeGraph {
         captured = false;
     }
     template <class Fn> void launch(STRIX_GN_API(Stream_t) stream, Fn &&fn) {
-        if (captured) {
-            gpu::check(STRIX_GN_API(GraphLaunch)(exec, stream));
-            return;
+        if (!captured) {
+            const strix::exec::GraphRecording recording;
+            gpu::check(STRIX_GN_API(StreamBeginCapture)(stream, STRIX_GN_API(StreamCaptureModeGlobal)));
+            fn();
+            gpu::check(STRIX_GN_API(StreamEndCapture)(stream, &graph));
+            gpu::check(STRIX_GN_API(GraphInstantiate)(&exec, graph, nullptr, nullptr, 0));
+            captured = true;
+            counter.installed(recording);
         }
-        gpu::check(STRIX_GN_API(StreamBeginCapture)(stream, STRIX_GN_API(StreamCaptureModeGlobal)));
-        fn();
-        gpu::check(STRIX_GN_API(StreamEndCapture)(stream, &graph));
-        gpu::check(STRIX_GN_API(GraphInstantiate)(&exec, graph, nullptr, nullptr, 0));
-        captured = true;
         gpu::check(STRIX_GN_API(GraphLaunch)(exec, stream));
+        counter.launched();
     }
 };
 
