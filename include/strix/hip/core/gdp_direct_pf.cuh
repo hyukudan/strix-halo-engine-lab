@@ -4,6 +4,7 @@
 #include <cstddef>
 #ifdef __HIPCC__
 #include <hip/hip_runtime.h>
+#include "strix/hip_wave32_dpp.hpp"
 #define STRIX_GDP_INLINE __device__ __forceinline__
 #else
 #define STRIX_GDP_INLINE inline
@@ -58,7 +59,13 @@ template <int Lanes> struct Row {
         }
 #ifdef __HIPCC__
         static_assert(Lanes == 1);
-        for (int d = 4; d; d >>= 1) sum[0] += __shfl_xor(sum[0], d, 8);
+        // Only the low three lane bits change, so xor32 stays within each
+        // eight-lane group. Preserve the FP32 butterfly order on every lane.
+        using hip_wave32_dpp::DppExchange;
+        using hip_wave32_dpp::xor32;
+        sum[0] += xor32<4, DppExchange>(sum[0]);
+        sum[0] += xor32<2, DppExchange>(sum[0]);
+        sum[0] += xor32<1, DppExchange>(sum[0]);
 #else
         static_assert(Lanes == 8);
         for (int d = 4; d; d >>= 1)
