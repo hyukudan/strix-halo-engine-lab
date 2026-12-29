@@ -5,7 +5,9 @@
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <cuda_fp16.h>
+#include <atomic>
 #include <cstddef>
+#include <iterator>
 #include <cstdint>
 
 namespace strix::cuda::core::dense {
@@ -149,36 +151,72 @@ __global__ void __launch_bounds__(WM * WN * 32) lane_dot_kernel(const Launch<Job
     }
 }
 
-}  // namespace
+template <class Job>
+bool lane_dot_stride_valid(const Job& job, std::uint32_t rows) {
+    return rows == 1 || !job.out_stride || job.out_stride >= job.count;
+}
 
-// Tile shapes: TM outputs x TN rows per warp, WM x WN warps per block, 3 stages.
-template <class WT, class Epilogue, bool Pdl = false, class Job>
-cudaError_t launch_lane_dot(const Job* jobs, std::uint32_t job_count, std::uint32_t rows, cudaStream_t stream) {
-    constexpr int TM = 8, TN = 16, WM = 4, WN = 2, STAGES = 3;
-    using S = Shape<WT, TM, TN, WM, WN, STAGES>;
-    Launch<Job> args{};
-    std::uint32_t tiles = 0;
+template <int BM, class Job>
+cudaError_t prepare_lane_dot(Launch<Job>& args, const Job* jobs, std::uint32_t job_count, std::uint32_t rows) {
+    if (!jobs || !rows || !job_count || job_count > std::size(args.jobs)) return cudaErrorInvalidValue;
+    std::uint64_t tiles = 0;
     for (std::uint32_t j = 0; j < job_count; ++j) {
-        args.jobs[j] = jobs[j];
-        tiles += (jobs[j].count + TM * WM - 1U) / (TM * WM);
-        args.tile_end[j] = tiles;
+        const auto& job = jobs[j];
+        if (!job.count || !lane_dot_stride_valid(job, rows)) return cudaErrorInvalidValue;
+        tiles += (std::uint64_t{job.count} + BM - 1U) / BM;
+        if (tiles > 65535U) return cudaErrorInvalidConfiguration;
+        args.tile_end[j] = static_cast<std::uint32_t>(tiles);
     }
-    if (tiles > 65535U) return cudaErrorInvalidConfiguration;
+    for (std::uint32_t j = 0; j < job_count; ++j) args.jobs[j] = jobs[j];
     args.job_count = job_count;
     args.rows = rows;
-    auto* kernel = &lane_dot_kernel<WT, TM, TN, WM, WN, STAGES, Epilogue, Job, Pdl>;
-    static bool configured = false;  // first launch after binding the device
-    if (!configured) {
-        const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(S::smem));
-        if (status != cudaSuccess) return status;
-        configured = true;
-    }
-    const dim3 grid((rows + S::BN - 1U) / S::BN, tiles);
+    return cudaSuccess;
+}
+
+template <auto Kernel, std::size_t Bytes>
+cudaError_t ensure_lane_dot_smem() {
+    if constexpr (Bytes <= 48U * 1024U) return cudaSuccess;
+    static std::atomic<std::uint64_t> configured{0};
+    int device = 0;
+    auto status = cudaGetDevice(&device);
+    if (status != cudaSuccess) return status;
+    // Uncached ordinals still go through both checks. Concurrent setters request the same size.
+    const auto bit = static_cast<unsigned>(device) < 64U ? (1ULL << device) : 0ULL;
+    if (configured.load(std::memory_order_acquire) & bit) return cudaSuccess;
+    int limit = 0;
+    status = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    if (status != cudaSuccess) return status;
+    if (limit < static_cast<int>(Bytes)) return cudaErrorInvalidConfiguration;
+    status = cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(Bytes));
+    if (status == cudaSuccess && bit) configured.fetch_or(bit, std::memory_order_release);
+    return status;
+}
+
+template <int TN, class WT, class Epilogue, bool Pdl, class Job>
+cudaError_t launch_lane_dot_tile(const Job* jobs, std::uint32_t job_count, std::uint32_t rows, cudaStream_t stream) {
+    constexpr int TM = 8, WM = 4, WN = 2, STAGES = 3;
+    using S = Shape<WT, TM, TN, WM, WN, STAGES>;
+    Launch<Job> args{};
+    auto status = prepare_lane_dot<S::BM>(args, jobs, job_count, rows);
+    if (status != cudaSuccess) return status;
+    constexpr auto kernel = &lane_dot_kernel<WT, TM, TN, WM, WN, STAGES, Epilogue, Job, Pdl>;
+    status = ensure_lane_dot_smem<kernel, S::smem>();
+    if (status != cudaSuccess) return status;
+    const dim3 grid(1U + (rows - 1U) / S::BN, args.tile_end[job_count - 1U]);
     if constexpr (Pdl) return ::strix::cuda_core::launch_pdl_smem(kernel, grid, S::threads, S::smem, stream, args);
     else {
         kernel<<<grid, S::threads, S::smem, stream>>>(args);
         return cudaGetLastError();
     }
+}
+
+}  // namespace
+
+// Both tiles cover 32 outputs and use the same K loop and five butterfly steps.
+template <class WT, class Epilogue, bool Pdl = false, class Job>
+cudaError_t launch_lane_dot(const Job* jobs, std::uint32_t job_count, std::uint32_t rows, cudaStream_t stream) {
+    if (rows <= 8U) return launch_lane_dot_tile<4, WT, Epilogue, Pdl>(jobs, job_count, rows, stream);
+    return launch_lane_dot_tile<16, WT, Epilogue, Pdl>(jobs, job_count, rows, stream);
 }
 
 // FAST tensor form for a single F16-weight matrix. Both operands narrow
@@ -269,7 +307,7 @@ __global__ __launch_bounds__(128) void lane_dot_bf16_tensor(Job job, unsigned ro
 template <class Job>
 bool lane_dot_bf16_tensor_supported(const Job& job, unsigned rows) {
     const unsigned stride = job.x_stride ? job.x_stride : job.width;
-    return rows && job.count && job.width && job.width % 32U == 0U && stride % 4U == 0U && job.weight && job.x && job.out &&
+    return rows && job.count && lane_dot_stride_valid(job, rows) && job.width && job.width % 32U == 0U && stride % 4U == 0U && job.weight && job.x && job.out &&
            (reinterpret_cast<std::uintptr_t>(job.x) & 15U) == 0U && (reinterpret_cast<std::uintptr_t>(job.weight) & 15U) == 0U;
 }
 template <class Job>
