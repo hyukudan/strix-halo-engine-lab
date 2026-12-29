@@ -87,6 +87,24 @@ STRIX_IU4_HD inline Winner decide(const Run &run, const double *buf, double limi
     return best;
 }
 
+// FP32 warp dot only. Half the rotated norm product bounds sum |w_j x_j|.
+// As in iu4_screen::row_bounds, allow 4W roundings, FTZ and 2x overflow
+// headroom, including the unscaled 32-element partial before scaling.
+template<unsigned W>
+STRIX_IU4_HD inline double fp32_error(Stats a, Stats b, Stats p, Stats q) {
+    const double magnitude = 0.5 * (a.norm * p.norm + b.norm * q.norm);
+    constexpr double limit = std::numeric_limits<float>::max() / 2.0;
+    if (!(magnitude <= limit && 8.0 * 32 * (p.norm + q.norm) <= limit)) return -empty;
+    return 4.0 * W * (magnitude * std::numeric_limits<float>::epsilon() +
+                      16.0 * 65504 * std::numeric_limits<float>::min());
+}
+
+// All shortlisted IDs are rescored by the incumbent, including ties.
+// Only the best lower bound versus omitted upper bounds matters here.
+STRIX_IU4_HD inline bool full_mask(double floor, double excluded) {
+    return !(floor > excluded && floor > empty && floor < -empty);
+}
+
 struct Hidden {
     const float *x;
     STRIX_IU4_HD double operator()(std::size_t i) const { return x[i]; }
@@ -180,7 +198,7 @@ __global__ void build(Index<W> *idx, MatrixFor<W> weights, bool guard) {
 }
 
 template<unsigned W>
-__global__ void validate(const Index<W> *idx, Workspace<W> *s, const float *x, Winner *out) {
+__global__ void validate(const Index<W> *idx, Workspace<W> *s, const float *x, Winner *out, unsigned *mask) {
     const unsigned t = blockIdx.x, i = threadIdx.x;
     bool bad = false;
     for (unsigned j = i; j < blocks; j += tile) bad |= !idx->valid_scales[j];
@@ -188,7 +206,8 @@ __global__ void validate(const Index<W> *idx, Workspace<W> *s, const float *x, W
     const bool reject = __syncthreads_or(bad);
     if (!i) {
         s->rejected[t] = reject;
-        if (reject) out[t] = {empty, vocab, true};
+        if (reject && mask) mask[1] = 1;
+        else if (reject) out[t] = {empty, vocab, true};
     }
 }
 
@@ -214,7 +233,7 @@ __global__ void prepare(Workspace<W> *s, const float *x, bool guard) {
 
 // Logical groups of 32 work on both wave sizes. Hold the two coalesced
 // prefix words per lane across every query in this launch.
-template<unsigned W>
+template<unsigned W, bool Mask>
 __global__ void screen(const Index<W> *idx, Workspace<W> *s, unsigned rows, bool guard) {
     const unsigned id = (blockIdx.x * tile + threadIdx.x) / 32, lane = threadIdx.x % 32;
     const auto lo = idx->first[id].bits[lane], hi = idx->first[id].bits[lane + 32];
@@ -232,7 +251,9 @@ __global__ void screen(const Index<W> *idx, Workspace<W> *s, unsigned rows, bool
         if (!lane) {
             const int dot = int(prefix) - 2 * n;
             const Stats a = idx->a[id], p = s->p[t].stats;
-            const double b = upper(dot, a, p);
+            double b = upper(dot, a, p);
+            if constexpr (Mask)
+                b += fp32_error<W>(a, idx->b[id], p, s->q[t].stats);
             s->pool[t][id] = {id, estimate(dot, a, p),
                               b + 0.500000001 * idx->b[id].norm * s->q[t].stats.norm, b};
         }
@@ -288,9 +309,9 @@ __global__ void select_runs(Workspace<W> *s, unsigned stride, bool guard) {
     base[i] = run[i];
 }
 
-template<unsigned W>
+template<unsigned W, bool Mask>
 __global__ void finish(const Index<W> *idx, Workspace<W> *s, const float *x,
-                       Options o, Winner *out, bool guard) {
+                       Options o, Winner *out, bool guard, unsigned *mask) {
     __shared__ Run run;
     __shared__ double buf[tile];
     const unsigned t = blockIdx.x, i = threadIdx.x;
@@ -314,7 +335,19 @@ __global__ void finish(const Index<W> *idx, Workspace<W> *s, const float *x,
     __syncthreads();
     buf[i] = i < o.candidates ? idx->weights.score(e.id, x + t * W) : empty;
     __syncthreads();
-    if (!i) out[t] = decide(run, buf, limit, o);
+    if constexpr (Mask) {
+        if (i < o.candidates) {
+            mask[2 + e.id] = 1;
+            buf[i] -= fp32_error<W>(idx->a[e.id], idx->b[e.id], s->p[t].stats, s->q[t].stats);
+        }
+        __syncthreads();
+        if (!i) {
+            double floor = empty;
+            for (unsigned j = 0; j < o.candidates; ++j) floor = maximum(floor, buf[j]);
+            mask[0] = o.candidates;
+            mask[1] = full_mask(floor, limit);
+        }
+    } else if (!i) out[t] = decide(run, buf, limit, o);
 }
 
 template<unsigned W, bool Final>
@@ -382,28 +415,34 @@ template<unsigned W>
 
 // One exclusive workspace per in-flight batch. Finite contiguous [rows,W]
 // input, [rows] raw greedy outputs. No allocation, host readback or sync.
-template<unsigned W>
+// Mask mode takes a zeroed [vocab+2] iu4_screen mask and leaves scoring
+// to the FP32 incumbent. Validation failure must force every row through.
+template<unsigned W, bool Mask = false>
 [[nodiscard]] Error launch(const Index<W> *idx, Workspace<W> *s, const float *x,
                            unsigned rows, Winner *out, Stream stream, Options o = {},
-                           bool guard = true) {
-    if (!idx || !s || !x || !out || !admits(rows, o)) return invalid;
+                           bool guard = true, unsigned *mask = nullptr) {
+    if (!idx || !s || !x || !admits(rows, o)) return invalid;
+    if constexpr (Mask) {
+        if (!mask || rows != 1 || !guard || !o.greedy || o.margin != 0) return invalid;
+    } else if (!out) return invalid;
     if (guard) {
-        detail::validate<<<rows, tile, 0, stream>>>(idx, s, x, out);
+        detail::validate<<<rows, tile, 0, stream>>>(idx, s, x, out, Mask ? mask : nullptr);
         if (auto err = launch_status(); err != success) return err;
     }
     if (o.greedy) {
         detail::prepare<<<dim3(rows, 2), tile, 0, stream>>>(s, x, guard);
         if (auto err = launch_status(); err != success) return err;
-        detail::screen<<<blocks * 32, tile, 0, stream>>>(idx, s, rows, guard);
+        detail::screen<W, Mask><<<blocks * 32, tile, 0, stream>>>(idx, s, rows, guard);
         if (auto err = launch_status(); err != success) return err;
         for (unsigned stride = 0; stride < blocks; stride = stride ? stride * 2 : 1) {
             const dim3 grid(stride ? blocks / (2 * stride) : blocks, rows);
             detail::select_runs<<<grid, tile, 0, stream>>>(s, stride, guard);
             if (auto err = launch_status(); err != success) return err;
         }
-        detail::finish<<<rows, tile, 0, stream>>>(idx, s, x, o, out, guard);
+        detail::finish<W, Mask><<<rows, tile, 0, stream>>>(idx, s, x, o, out, guard, mask);
         if (auto err = launch_status(); err != success) return err;
     }
+    if constexpr (Mask) return success;
     detail::scan<W, false><<<dim3(blocks, rows), tile, 0, stream>>>(idx, s, x, o.greedy, out, guard);
     if (auto err = launch_status(); err != success) return err;
     detail::scan<W, true><<<dim3(1, rows), tile, 0, stream>>>(idx, s, x, o.greedy, out, guard);
