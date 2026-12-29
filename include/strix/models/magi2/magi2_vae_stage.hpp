@@ -67,14 +67,13 @@ inline void validate(const VaeAsset& asset) {
                     h.tensors.at(key).shape == std::vector<U>{64}, "expected F32[64] audio statistic");
     }
 }
-} // namespace vae_detail
+struct Assets {
+    std::optional<VaeAsset> wan;
+    VaeAsset turbo;
+    std::optional<VaeAsset> ear;
+};
 
-// The binding owns inputs and outputs across calls. release must tolerate
-// partial loads. The denoise callback must release the DiT before returning.
-template<class Binding, class Denoise>
-void run_vae_stages(GenerationMode mode, const ModelPaths& paths, bool audio,
-                    Binding& binding, Denoise&& denoise) {
-    using namespace vae_detail;
+inline Assets preflight(GenerationMode mode, const ModelPaths& paths, bool audio) {
     if (!video_output(mode) && mode != GenerationMode::T2I && mode != GenerationMode::I2I)
         throw std::invalid_argument("Unknown MAGI-2 generation mode");
 
@@ -94,24 +93,37 @@ void run_vae_stages(GenerationMode mode, const ModelPaths& paths, bool audio,
         validate(*ear);
     }
 
-    auto execute = [&](const VaeAsset& asset) {
-        static_assert(noexcept(binding.release(asset.codec)));
-        struct Guard {
-            Binding& owner;
-            VaeCodec codec;
-            ~Guard() { owner.release(codec); }
-        } guard{binding, asset.codec};
-        binding.load(asset);
-        if (asset.codec == VaeCodec::Wan22)
-            binding.encode();
-        else
-            binding.decode();
-    };
+    return {wan, turbo, ear};
+}
 
-    if (wan) execute(*wan);
+template<class Binding>
+void execute(Binding& binding, const VaeAsset& asset) {
+    static_assert(noexcept(binding.release(asset.codec)));
+    struct Guard {
+        Binding& owner;
+        VaeCodec codec;
+        ~Guard() { owner.release(codec); }
+    } guard{binding, asset.codec};
+    binding.load(asset);
+    if (asset.codec == VaeCodec::Wan22)
+        binding.encode();
+    else
+        binding.decode();
+}
+
+} // namespace vae_detail
+
+// The binding owns inputs and outputs across calls. release must tolerate
+// partial loads. The denoise callback must release the DiT before returning.
+template<class Binding, class Denoise>
+void run_vae_stages(GenerationMode mode, const ModelPaths& paths, bool audio,
+                    Binding& binding, Denoise&& denoise) {
+    using namespace vae_detail;
+    const auto assets = preflight(mode, paths, audio);
+    if (assets.wan) execute(binding, *assets.wan);
     denoise();
-    execute(turbo);
-    if (ear) execute(*ear);
+    execute(binding, assets.turbo);
+    if (assets.ear) execute(binding, *assets.ear);
 }
 
 } // namespace strix::magi2

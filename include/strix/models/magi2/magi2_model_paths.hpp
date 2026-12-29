@@ -65,6 +65,10 @@ inline ModelPaths resolve_model_paths(GenerationMode mode, ModelPaths overrides 
             return;
         if (auto it = config.fields.find(key); it != config.fields.end()) {
             const auto& value = it->second;
+            // The flat reader groups null and boolean literals together.
+            // An optional, unused Wan slot with no path disables lookup.
+            if (!required && value.kind == 0)
+                return;
             if (value.kind != '"' || value.value.find('\0') != std::string::npos)
                 throw std::runtime_error(std::string("Invalid path in config_json: ") + key);
             path = Path(std::u8string(value.value.begin(), value.value.end()));
