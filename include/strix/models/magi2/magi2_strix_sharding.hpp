@@ -92,6 +92,7 @@ static_assert(sizeof(PacketHeader) == 32 && std::is_trivially_copyable_v<PacketH
     return false;
 }
 
+// Non-EXACT versus unsplit projections. EP2 requires an explicit quality gate.
 // Exchange rounded BF16 partials, widen for the local add and round once.
 inline void combine_partials(std::span<std::uint16_t> local,
                              std::span<const std::uint16_t> peer) {

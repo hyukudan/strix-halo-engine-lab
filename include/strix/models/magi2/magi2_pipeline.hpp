@@ -33,7 +33,7 @@ template<class Binding>
 StagedLifecycle run_pipeline(const ModelPaths& paths, const TextRequest& request,
                              dit::Noise noise, float strength,
                              Bytes budget, TextStageBytes text_bytes, Binding& binding,
-                             SamplingOptions options = {}) {
+                             SamplingOptions options = {}) try {
     request.validate();
     const auto mode = request.mode;
     dit::validate_noise(dit_mode(mode), noise);
@@ -46,7 +46,10 @@ StagedLifecycle run_pipeline(const ModelPaths& paths, const TextRequest& request
         throw std::invalid_argument("invalid MAGI-2 reference modalities");
     if (!(strength >= 0 && strength <= 1) || (mode != GenerationMode::I2I && strength != 1))
         throw std::invalid_argument("Invalid MAGI-2 noise strength");
-    const auto assets = vae_detail::preflight(mode, paths, video_output(mode), options.visual_reference);
+    bool worker = false;
+    if constexpr (requires { binding.worker(); }) worker = binding.worker();
+    const auto assets = worker ? vae_detail::Assets{} :
+        vae_detail::preflight(mode, paths, video_output(mode), options.visual_reference);
     const auto checkpoint = safetensors::load(paths.magi2_dir);
     StagedLifecycle life(budget);
     auto enter = [&](Stage stage) {
@@ -54,11 +57,22 @@ StagedLifecycle run_pipeline(const ModelPaths& paths, const TextRequest& request
         life.transition(stage, retained, additional);
     };
     {
-        auto conditioning = run_text_stage(life, paths, request, text_bytes,
-            [&](const auto& path, const auto& header) { return binding.load_text(path, header); });
-        enter(Stage::OptionalRefEncode);
         std::vector<dit::ReferenceRow> rows;
-        if (refs) {
+        auto conditioning = [&] {
+            if constexpr (requires { binding.receive_conditions(rows, budget); }) {
+                if (worker) {
+                    life.transition(Stage::TextEncode, 0, 0);
+                    life.transition(Stage::FreeTextEncoder, 0, 0);
+                    enter(Stage::OptionalRefEncode);
+                    return binding.receive_conditions(rows, budget);
+                }
+            }
+            auto result = run_text_stage(life, paths, request, text_bytes,
+                [&](const auto& path, const auto& header) { return binding.load_text(path, header); });
+            enter(Stage::OptionalRefEncode);
+            return result;
+        }();
+        if (!worker && refs) {
             dit::References encoded;
             auto append = [&](const VaeAsset& asset) {
                 vae_detail::with_codec(binding, asset, [&] { binding.encode_references(encoded); });
@@ -72,21 +86,32 @@ StagedLifecycle run_pipeline(const ModelPaths& paths, const TextRequest& request
         } else if (assets.wan) {
             vae_detail::execute(binding, *assets.wan);
         }
+        if constexpr (requires { binding.conditions(*conditioning, rows, budget); }) {
+            if (!worker) binding.conditions(*conditioning, rows, budget);
+        }
         enter(Stage::FreeRefEncoders);
         std::span<const float> image;
-        if (assets.wan && !refs) image = binding.image_latents();
+        if (mode == GenerationMode::I2I || mode == GenerationMode::I2V) image = binding.image_latents();
         enter(Stage::LoadDiT);
         auto adapter = binding.load_dit(checkpoint, conditioning, cfg);
         enter(Stage::Denoise);
         binding.set_latents(dit::denoise({dit_mode(mode), noise, image, strength, rows}, adapter, cfg));
     }
     enter(Stage::ReleaseDiTForDecode);
+    if (worker) {
+        for (auto stage : {Stage::DecodeVideo, Stage::DecodeAudio, Stage::Complete})
+            life.transition(stage, life.committed_bytes(), 0);
+        return life;
+    }
     enter(Stage::DecodeVideo);
     vae_detail::execute(binding, assets.turbo);
     enter(Stage::DecodeAudio);
     if (assets.ear) vae_detail::execute(binding, *assets.ear);
     enter(Stage::Complete);
     return life;
+} catch (...) {
+    if constexpr (requires { binding.abort_peer(); }) binding.abort_peer();
+    throw;
 }
 
 } // namespace strix::magi2
