@@ -46,6 +46,8 @@ public:
         info.metadata.reserve(to_size(metadata_count));
         for (std::uint64_t index = 0; index < metadata_count; ++index) {
             auto entry = read_metadata();
+            if (entry.key == "general.file_type" && entry.type == ValueType::uint32)
+                info.file_type_offset = position_ - 4;
             if (!metadata_keys_.insert(entry.key).second) {
                 fail("duplicate GGUF metadata key");
             }
