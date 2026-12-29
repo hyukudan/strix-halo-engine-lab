@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "models/nemochonk/flash_projection_tiles.hpp"
+#include "strix/exec/dsa_slot_plan.hpp"
 #include "models/nemochonk/nano_multislot_mtp.hpp"
 
 #include <cassert>
@@ -37,7 +38,44 @@ static void test_flash_projection_tiles() {
     }
 }
 
+static void test_dsa_slots() {
+    struct Cache { unsigned used; };
+    std::array<Cache, 16> caches{};
+    for (unsigned c = 0; c < 16; ++c) caches[c].used = 2048U + c;
+    auto make = [&](unsigned count, unsigned width, bool enabled = true) {
+        return strix::exec::plan_dsa_slots(std::span(caches).first(count), width,
+                                           4096U, 2048U, 4U, enabled);
+    };
+    for (unsigned count : {4U, 8U, 16U}) {
+        for (unsigned width : {1U, 2U}) {
+            const auto batch = make(count, width);
+            assert(batch.valid() && batch.projection_rows == count * width);
+            unsigned packed[32]{};
+            for (unsigned c = 0; c < count; ++c)
+                for (unsigned t = 0; t < width; ++t)
+                    packed[batch.row(c, t)] = 100U * c + t;
+            for (unsigned i = 0; i < batch.projection_rows; ++i) {
+                assert(packed[i] == 100U * (i / width) + i % width);
+                assert(batch.row(batch.slot_of(i), batch.token_of(i)) == i);
+            }
+        }
+    }
+    assert(make(2, 1).projection_rows == 0);
+    assert(make(8, 1, false).projection_rows == 0);
+    assert(!make(0, 1).valid() && !make(4, 0).valid());
+    caches[3].used = 2047;
+    const auto mixed = make(8, 2);
+    assert(mixed.valid() && mixed.projection_rows == 0);
+    assert(mixed.first_selected(2046) == 2 && mixed.first_selected(2047) == 1);
+    assert(mixed.first_selected(2048) == 0);
+    caches[7].used = 4095;
+    assert(make(8, 1).valid() && !make(8, 2).valid());
+    caches[7].used = ~0U;
+    assert(!make(8, 1, false).valid());
+}
+
 int main() {
+    test_dsa_slots();
     test_flash_projection_tiles();
     constexpr Id eos = 99;
     constexpr Lane live{Status::running, 10, 7, 5};

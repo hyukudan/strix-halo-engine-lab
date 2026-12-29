@@ -16,6 +16,7 @@
 #include "gguf_nano_adapter.cuh"
 #include "flash_w4a16.cuh"
 #include "flash_projection_tiles.hpp"
+#include "strix/exec/dsa_slot_plan.hpp"
 #include "rot_lut_layer.cuh"
 #include "moe_core/grouped_mxfp4_dispatch.hpp"
 #include "nemochonk/reference.hpp"
@@ -7227,11 +7228,16 @@ private:
                     }
                     rms_norm_out_batch_kernel<<<BM, 256, 0, stream_>>>(
                         d_ver_idx_k_, d.idx_k_norm_w->p, d.idx_k_norm_b->p, d_ver_idx_k_, 128U, 1e-6f);
+                    // Plan only. Keep the qualified per-slot projections until device parity.
+                    const auto slots = strix::exec::plan_dsa_slots(
+                        d.slots, per_slot_bm, cap_, 2048U, 4U, batch_idx_en_ &&
+                        (dsa_q_heads_ == 16U || dsa_q_heads_ == 32U));
+                    if (!slots.valid() || d.slots.size() != C)
+                        throw std::out_of_range("forward_slots_batch: invalid DSA slots or KV capacity exceeded");
                     for (unsigned c = 0; c < C; ++c) {
                         auto &skv = d.slots[c];
-                        if (skv.used + per_slot_bm > cap_)
-                            throw std::out_of_range("forward_slots_batch: DSA KV cache capacity exceeded");
-                        const unsigned base_row = c * per_slot_bm;
+                        const unsigned base_row = slots.row(c, 0U);
+                        const unsigned first_selected = slots.projection_rows ? 0U : slots.first_selected(skv.used);
                         append_e4m3_batch_kernel<<<dim3(1, per_slot_bm), 128, 0, stream_>>>(
                             d_ver_idx_k_ + std::size_t(base_row) * 128U,
                             skv.idx_keys->p, skv.idx_scales->p, 128U, skv.used, 1U);
@@ -7248,7 +7254,7 @@ private:
                             const unsigned *sel_ptr = nullptr;
                             unsigned k_sel = n;
                             const unsigned row = base_row + t;
-                            if (n > 2048U) {
+                            if (t >= first_selected) {
                                 const float *xn = d_ver_x_norm_ + std::size_t(row) * kD;
                                 rms_norm_out_kernel<<<1, 256, 0, stream_>>>(
                                     xn, d.idx_q_norm_w->p, d.idx_q_norm_b->p, d_tmp_, kD, 1e-6f);
