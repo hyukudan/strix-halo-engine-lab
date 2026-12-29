@@ -1070,6 +1070,7 @@ int main(int argc, char **argv) try {
     serial = serial || !trace_path.empty() || !probe.empty() || paired || hit_graphs;
     const bool quick = tier != profile::Name::standard;
 #ifdef __HIPCC__
+    const bool allow_iu4_screen = quick && screened != 0 && trace_path.empty() && probe.empty();
     if (screened > 0)
         throw std::invalid_argument("--screened-lm-head is bound on CUDA only");
     screened = 0;
@@ -1202,7 +1203,7 @@ int main(int argc, char **argv) try {
         using FastClock = std::chrono::steady_clock;
         const auto load_t0 = FastClock::now();
         flash_fast::FlashFastRunner fast_model(root, layer_paths, rl, dfmt, hfmt, fast_hip_graphs,
-                                               unsigned(cap), rank, world, pat, mtp_k);
+                                               unsigned(cap), rank, world, pat, mtp_k, allow_iu4_screen);
         if (!rot_lut_dir.empty()) {
             std::vector<std::string> rot_lut_paths;
             rot_lut_paths.reserve(36U);
