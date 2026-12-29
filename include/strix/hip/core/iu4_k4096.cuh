@@ -11,6 +11,21 @@ template<unsigned Waves>
 __global__ void direct_k4096(Projection p, const float *__restrict__ x) {
     static_assert(Waves == 2 || Waves == 8);
     const unsigned row = blockIdx.x * Waves + threadIdx.x / 32U;
+    __shared__ float tile[Waves == 8 ? 4 : 1][32][32];
+    if constexpr (Waves == 8) {
+        // All 256 threads produce one float4 per step, including inactive row waves.
+        const unsigned dst = threadIdx.x / 8U;
+        const unsigned c = (threadIdx.x % 8U) * 4U;
+#pragma unroll
+        for (unsigned step = 0; step < 4U; ++step) {
+            const float4 v = __ldg(reinterpret_cast<const float4 *>(x) + step * 256U + threadIdx.x);
+            tile[step][c][dst] = v.x;
+            tile[step][c + 1U][dst] = v.y;
+            tile[step][c + 2U][dst] = v.z;
+            tile[step][c + 3U][dst] = v.w;
+        }
+        __syncthreads();
+    }
     if (row >= p.rows) return;
     const unsigned lane = threadIdx.x & 31U;
     const auto *packed = reinterpret_cast<const uint4 *>(p.weights);
@@ -27,13 +42,21 @@ __global__ void direct_k4096(Projection p, const float *__restrict__ x) {
         if (step < 3U) current = iu4_gdp6::load_codes<true>(codes + (step + 1U) * 32U);
         const int src = int((lane >> 1U) + (step & 1U) * 16U);
         const float d = __shfl(step < 2U ? lo : hi, src, 32);
-        const auto *a = reinterpret_cast<const float4 *>(x) + (lane + step * 32U) * 8U;
+        auto activation = [&](unsigned offset) {
+            if constexpr (Waves == 8) {
+                const unsigned c = offset * 4U;
+                return float4{tile[step][c][lane], tile[step][c + 1U][lane],
+                              tile[step][c + 2U][lane], tile[step][c + 3U][lane]};
+            } else {
+                return __ldg(reinterpret_cast<const float4 *>(x) + (lane + step * 32U) * 8U + offset);
+            }
+        };
         float g = 0.f;
         auto word = [&](std::uint32_t bits, unsigned offset) {
             float4 wa, wb;
             iu4_gdp6::decode_i4x8(bits, wa, wb);
-            g += iu4_gdp6::dot_f4_f4(wa, __ldg(a + offset))
-               + iu4_gdp6::dot_f4_f4(wb, __ldg(a + offset + 1U));
+            g += iu4_gdp6::dot_f4_f4(wa, activation(offset))
+               + iu4_gdp6::dot_f4_f4(wb, activation(offset + 1U));
         };
         word(w.x, 0U);
         word(w.y, 2U);
