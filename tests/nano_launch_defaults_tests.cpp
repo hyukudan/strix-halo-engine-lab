@@ -249,6 +249,18 @@ int main() {
 
     assert(split_kv("fast", nullptr, false));
     assert(split_kv("turbo", "", true));
+    constexpr auto automatic = AdaptiveSplits::automatic;
+    static_assert(hip_adaptive_splits("turbo", 1, true, true, false, automatic));
+    static_assert(!hip_adaptive_splits("turbo", 1, true, true, false, AdaptiveSplits::off));
+    static_assert(!hip_adaptive_splits("fast", 1, true, true, false, automatic));
+    static_assert(hip_adaptive_splits("fast", 1, true, true, false, AdaptiveSplits::on));
+    static_assert(!hip_adaptive_splits("exact", 1, true, false, false, automatic));
+    static_assert(!hip_adaptive_splits("turbo", 2, true, true, false, automatic));
+    static_assert(!hip_adaptive_splits("turbo", 1, false, true, false, automatic));
+    static_assert(!hip_adaptive_splits("turbo", 1, true, false, false, automatic));
+    static_assert(!hip_adaptive_splits("turbo", 1, true, true, true, automatic));
+    rejects([] { hip_adaptive_splits("turbo", 2, true, true, false, AdaptiveSplits::on); });
+    rejects([] { hip_adaptive_splits("turbo", 1, true, true, true, AdaptiveSplits::on); });
     assert(!split_kv("exact", nullptr, false));
     for (auto flag : {"off", "0", "false"}) assert(!split_kv("fast", flag, false));
     for (auto flag : {"on", "1", "true"}) rejects([=] { split_kv("exact", flag, false); });

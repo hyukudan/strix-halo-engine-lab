@@ -50,6 +50,8 @@ void check(unsigned n, unsigned splits) {
 }  // namespace
 
 int main() {
+    static_assert(decode_splits(16384U) == 32U);
+    check(16384U, decode_splits(16384U));
     for (unsigned n : {1U, 7U, 183U, 256U, 257U, 512U, 513U, 1024U, 1025U, 4095U})
         for (unsigned splits : {4U, 8U, 16U, 32U}) check(n, splits);
 }
