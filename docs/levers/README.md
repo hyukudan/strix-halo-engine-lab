@@ -1995,6 +1995,7 @@ Removal candidates, not proven dead.
 | `STRIX_NANO_DENSE_IU4A4` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_DENSE_REGW` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_DRAFT_SL_SHARD` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_NANO_DSA_SELECTED_64` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_DSA_TOPK` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_EXPERT_STATS` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_NANO_FILTERED_SAMPLING` | flag | off | unclassified | **UNDOCUMENTED** |

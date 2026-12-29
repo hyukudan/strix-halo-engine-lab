@@ -84,6 +84,7 @@
 #include "models/nemochonk/flash_w4a16.cuh"
 #include "strix/hip/core/iu4_regw_pf.cuh"
 #include "strix/hip/core/dsa_index_select.cuh"
+#include "strix/hip/core/dsa_selected_pf.cuh"
 #include "strix/hip/core/moe_regw_pf.cuh"
 #include "strix/models/nemochonk/nano_dsa_bind.hpp"
 #include "models/nemochonk/nano_hip_pf.cuh"
@@ -155,6 +156,7 @@ namespace strix::nemochonk::gguf_nano {
 #ifdef __HIPCC__
 namespace nano_dsa = strix::models::nemochonk::nano_dsa;
 namespace dsa = strix::hip::core::dsa;
+namespace selected_pf = strix::hip::core::selected_pf;
 namespace rw = strix::hip::core::regw;
 #endif
 namespace gpu = exec::gpu_rows;
@@ -11812,6 +11814,11 @@ struct NanoRunner {
         nano_hip_pf::Var16Work var16;
         std::unique_ptr<gpu::Buffer<float>> dsa_xq, dsa_q, dsa_weights, dsa_scores;
         std::unique_ptr<gpu::Buffer<unsigned>> dsa_ids, dsa_counts;
+        struct FreeSelected {
+            void operator()(_Float16 *ptr) const { (void)hipFree(ptr); }
+        };
+        std::unique_ptr<_Float16, FreeSelected> selected_kv;
+        size_t selected_elements = 0;
         std::unique_ptr<gpu::Buffer<rw::Counts>> regw_counts;
         std::unique_ptr<gpu::Buffer<rw::Tile>> regw_tiles;
         rw::Work regw{};
@@ -12234,6 +12241,21 @@ struct NanoRunner {
             pf.dsa_scores = std::make_unique<gpu::Buffer<float>>(score_count);
             pf.dsa_ids = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.idx_top_k);
             pf.dsa_counts = std::make_unique<gpu::Buffer<unsigned>>(T);
+            // Reserve once for the largest visible prefix, shared across layers on stream.
+            if (strix::envcfg::nano_dsa_selected_64() && gfx1151_wave32() &&
+                local_attn_heads == selected_pf::heads && cfg.head_dim == selected_pf::width &&
+                capacity <= 0x7fffffffU) {
+                const size_t elements = selected_pf::workspace_elements(capacity);
+                _Float16 *scratch = nullptr;
+                const auto status = hipMalloc(reinterpret_cast<void **>(&scratch), elements * sizeof(_Float16));
+                if (status == hipErrorOutOfMemory) {
+                    (void)hipGetLastError();
+                } else {
+                    gpu::check(status);
+                    pf.selected_kv.reset(scratch);
+                    pf.selected_elements = elements;
+                }
+            }
         }
         if (moe_regw && max_t > 8U && ep_world == 1U && cfg.latent % 256U == 0U && gfx1151_wave32()) {
             const auto entries = rw::capacity(cfg.experts, unsigned(std::min<size_t>(T * cfg.top_k, rw::max_slots)));
@@ -14524,10 +14546,24 @@ struct NanoRunner {
                         pf.dsa_weights->p, index_data, index_scales, pf.dsa_scores->p, pf.dsa_ids->p,
                         pf.dsa_counts->p, *prefill_pos, rows, capacity, stream));
                     const size_t first = size_t(cut) * AH * dim;
-                    nano_hip_pf::enqueue_nano_dsa_selected(kv, scales,
-                        pf.dsa_ids->p + size_t(cut) * cfg.idx_top_k, pf.dsa_counts->p + cut,
-                        queries + first, output + first, rows - cut, cfg.idx_top_k, stream);
-                    gpu::check(hipGetLastError());
+                    const auto *ids = pf.dsa_ids->p + size_t(cut) * cfg.idx_top_k;
+                    const auto *counts = pf.dsa_counts->p + cut;
+                    // DeviceAttnCache stores [ctx,2,D] bytes and two scales per K/V at D=256.
+                    const auto *cache = pack ? nullptr : attn_cache.at(l).get();
+                    if (pf.selected_kv && cache && !multislot && AH == selected_pf::heads &&
+                        dim == selected_pf::width && cache->capacity == capacity &&
+                        cache->kv.n == size_t(capacity) * 2 * dim &&
+                        cache->kv_scales.n == size_t(capacity) * 4 &&
+                        rows <= capacity && *prefill_pos <= capacity - rows &&
+                        pf.selected_elements >= selected_pf::workspace_elements(*prefill_pos + rows)) {
+                        gpu::check(selected_pf::enqueue(strix::hip::arch::Target::Gfx1151, kv, scales,
+                            pf.selected_kv.get(), pf.selected_elements, ids, counts, queries + first,
+                            output + first, *prefill_pos + cut, rows - cut, cfg.idx_top_k, stream));
+                    } else {
+                        nano_hip_pf::enqueue_nano_dsa_selected(kv, scales, ids, counts,
+                            queries + first, output + first, rows - cut, cfg.idx_top_k, stream);
+                        gpu::check(hipGetLastError());
+                    }
                     if (!cut) return;
                     rows = cut; // Existing dense dispatch handles even a one-row prefix.
                 }

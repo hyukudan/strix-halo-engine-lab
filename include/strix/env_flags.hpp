@@ -232,6 +232,10 @@ inline bool attn_split_merge_share() {
     return enabled;
 }
 
+inline bool nano_dsa_selected_64() {
+    return envcfg::flag("STRIX_NANO_DSA_SELECTED_64", false, EnvFlagMatch::exact);
+}
+
 inline bool nano_ep2_graph_t8() {
     return flag("STRIX_NANO_EP2_GRAPH_T8", true);
 }
