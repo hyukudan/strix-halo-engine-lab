@@ -306,6 +306,12 @@ decode projections with six-word masks (257–384 routed slots). Four- and
 ten-word masks are unchanged. The default stays at eight hits pending
 register, spill, identity and timing checks. Set to `0` and restart to restore it.
 
+`STRIX_NANO_ROUTE_COMBINE_FAST=1` selects experimental multiwave routing and
+register-resident RMSNorm combine for single-row Nano target execution on
+gfx1151 wave32 under TURBO (512 experts, top 10, latent width 768).
+Unset or `0` keeps the incumbent kernels. Restart to change the setting.
+Device identity and speed remain unqualified.
+
 `STRIX_NANO_B17_WAVE32=1` opts into four rows per wave for compact interleaved
 B17 up projections on HIP gfx1151 with latent width 768 and intermediate
 width 4096. Down always uses one row per wave, as does up by default (`0`). This schedule retains the

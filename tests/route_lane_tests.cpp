@@ -1,4 +1,4 @@
-#include "strix/moe/route_lane.hpp"
+#include "strix/moe/route_combine_512.cuh"
 
 #include <algorithm>
 #include <array>
@@ -29,6 +29,83 @@ auto weights(const Row &logits, const Picks &ids, unsigned k) {
     }
     for (unsigned j = 0; j < k; ++j) w[j] /= sum;
     return w;
+}
+
+namespace rc = strix::moe::route512;
+
+// Simulate the simultaneous shuffle stages using snapshots of all lanes.
+bool multiwave(const Row &x, const Row &bias, const Picks &expected) {
+    std::array<rc::Pick, 512> lists{};
+    for (unsigned i = 0; i < 512; ++i) lists[i] = rc::candidate(x[i] + bias[i], i);
+    for (unsigned span = 2; span <= 32; span *= 2) {
+        for (unsigned d = span / 2; d; d >>= 1) {
+            const auto prior = lists;
+            for (unsigned i = 0; i < 512; ++i)
+                lists[i] = rc::exchange(prior[i], prior[i ^ d], i % 32, span, d);
+        }
+    }
+    unsigned cursor[16]{};
+    Picks ids{};
+    for (unsigned j = 0; j < 10; ++j) {
+        std::array<rc::Pick, 16> heads{};
+        for (unsigned g = 0; g < 16; ++g) heads[g] = lists[g * 32 + cursor[g]];
+        for (unsigned d = 8; d; d >>= 1) {
+            const auto prior = heads;
+            for (unsigned g = 0; g < 16; ++g)
+                if (rc::before(prior[g ^ d], prior[g])) heads[g] = prior[g ^ d];
+        }
+        ids[j] = heads[0].id;
+        ++cursor[ids[j] / 32];
+    }
+    std::array<float, 10> actual{};
+    for (unsigned j = 0; j < 10; ++j) actual[j] = rc::log_sigmoid(x[ids[j]]);
+    const auto read = [&](unsigned j) { return actual[j]; };
+    const float peak = rc::ordered_peak(read);
+    for (float &v : actual) v = std::exp(v - peak);
+    const float sum = rc::ordered_sum(read);
+    for (float &v : actual) v /= sum;
+    const auto ref = weights(x, expected, 10);
+    for (unsigned j = 0; j < 10; ++j)
+        if (std::bit_cast<unsigned>(actual[j]) != std::bit_cast<unsigned>(ref[j])) return false;
+    return ids == expected;
+}
+
+float block_sum(std::array<float, 256> values) {
+    const auto wave = [](float *v) {
+        for (unsigned d = 16; d; d >>= 1)
+            for (unsigned i = 0; i < d; ++i) v[i] += v[i + d];
+        return v[0];
+    };
+    float partial[32]{};
+    for (unsigned i = 0; i < 8; ++i) partial[i] = wave(values.data() + i * 32);
+    return wave(partial);
+}
+
+bool combine_parity(std::mt19937 &rng, const unsigned *map) {
+    std::uniform_real_distribution<float> sample(-4.f, 4.f);
+    float slots[7680], gain[768], w[10], ref[768]{}, out[768]{};
+    for (float &v : slots) v = sample(rng);
+    for (float &v : gain) v = sample(rng);
+    for (float &v : w) v = std::fabs(sample(rng)) / 20.f;
+    const float scale = sample(rng);
+    std::array<float, 256> ss{}, retained{};
+    rc::Triple acc[256];
+    for (unsigned t = 0; t < 256; ++t) {
+        for (unsigned j = t; j < 768; j += 256) {
+            for (unsigned i = 0; i < 10; ++i)
+                ref[j] += scale * w[i] * slots[(map ? map[i] : i) * 768 + j];
+            ss[t] += ref[j] * ref[j];
+        }
+        acc[t] = rc::combine(slots + t, map, w, scale);
+        retained[t] = acc[t].squares();
+        if (std::bit_cast<unsigned>(ss[t]) != std::bit_cast<unsigned>(retained[t])) return false;
+    }
+    const float inv = 1.f / std::sqrt(block_sum(ss) / 768.f + 1.e-6f);
+    const float actual = 1.f / std::sqrt(block_sum(retained) / 768.f + 1.e-6f);
+    for (unsigned t = 0; t < 256; ++t) acc[t].store(out + t, gain + t, actual);
+    for (unsigned j = 0; j < 768; ++j)
+        if (std::bit_cast<unsigned>(ref[j] * gain[j] * inv) != std::bit_cast<unsigned>(out[j])) return false;
+    return true;
 }
 
 bool check(const Row &logits, const Row &bias, unsigned n, unsigned k) {
@@ -74,7 +151,7 @@ bool check(const Row &logits, const Row &bias, unsigned n, unsigned k) {
     const auto b = weights(logits, expected, k);
     for (unsigned j = 0; j < k; ++j)
         if (std::bit_cast<unsigned>(a[j]) != std::bit_cast<unsigned>(b[j])) return false;
-    return actual == expected;
+    return actual == expected && (n != 512 || k != 10 || multiwave(logits, bias, expected));
 }
 } // namespace
 
@@ -95,6 +172,7 @@ int main() {
             case 4: if (i % 7 == 1) b[i] = std::numeric_limits<float>::quiet_NaN(); break;
             case 5: b[i] = empty; break;
             case 6: x[i] = b[i] = i % 2 ? -0.f : 0.f; break;
+            case 7: b[i] = i / 32 == (v / 16) % 16 ? 100.f : 0.f; break; // ten winners in one wave
             default: break;
             }
         }
@@ -103,5 +181,13 @@ int main() {
             return 1;
         }
     }
-    std::puts("4096 route vectors passed");
+    Picks map{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    for (unsigned i = 0; i < 128; ++i) {
+        std::shuffle(map.begin(), map.end(), rng);
+        if (!combine_parity(rng, nullptr) || !combine_parity(rng, map.data())) {
+            std::fprintf(stderr, "combine mismatch vector %u\n", i);
+            return 1;
+        }
+    }
+    std::puts("4096 route vectors and 256 combine vectors passed");
 }
