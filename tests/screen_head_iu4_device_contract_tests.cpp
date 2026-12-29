@@ -1,4 +1,5 @@
 #include "strix/core/screen_head_iu4_device.cuh"
+#include <type_traits>
 
 using namespace strix::core::screen_head_iu4;
 namespace dev = strix::core::screen_head_iu4::device;
@@ -23,6 +24,16 @@ static void projections() {
         const Stats b = rotate([&](unsigned j) { return read(offset + j); }, expected);
         check(a.mean == b.mean && a.norm == b.norm && a.residual == b.residual);
         check(std::equal(actual.bits, actual.bits + N / 32, expected.bits));
+        if constexpr (std::is_same_v<decltype(read), impl::Hidden>) {
+            double v[N];
+            for (unsigned i = 0; i < dev::tile; ++i)
+                for (unsigned j = 2 * i; j < N; j += 2 * dev::tile)
+                    impl::rotate_pair(read.x + offset + j, v + j);
+            for (unsigned j = 0; j < N / 32; ++j)
+                check(impl::sign_word(v + j * 32) == expected.bits[j]);
+            const auto c = impl::ordered_stats(v, N);
+            check(c.mean == b.mean && c.norm == b.norm && c.residual == b.residual);
+        }
     };
     verify.template operator()<prefix>(weights, 0);
     verify.template operator()<W - prefix>(weights, prefix);
@@ -30,6 +41,11 @@ static void projections() {
     for (unsigned t = 0; t < max_rows; ++t) {
         for (unsigned j = 0; j < W; ++j)
             x[t * W + j] = float(int((t + j) % 17) - 8);
+        x[t * W] = -0.0f;
+        x[t * W + 1] = 0.0f;
+        x[t * W + prefix - 1] = std::numeric_limits<float>::denorm_min();
+        x[t * W + prefix] = std::numeric_limits<float>::max();
+        x[t * W + W - 1] = -0.125f;
         verify.template operator()<prefix>(impl::Hidden{x.data()}, t * W);
         verify.template operator()<W - prefix>(impl::Hidden{x.data()}, t * W + prefix);
     }
@@ -46,9 +62,12 @@ static void selection() {
         return a.rank == b.rank ? a.id < b.id : a.rank > b.rank;
     });
     constexpr unsigned n = dev::tile;
-    auto stage = [](Entry *run, unsigned span) {
+    auto stage = [](Entry *dense, unsigned span) {
+        impl::Run run;
+        for (unsigned i = 0; i < n; ++i) run[i] = dense[i];
         for (unsigned gap = span / 2; gap; gap /= 2)
             for (unsigned i = 0; i < n / 2; ++i) impl::compare(run, i, span, gap);
+        for (unsigned i = 0; i < n; ++i) dense[i] = run[i];
     };
     for (unsigned base = 0; base < dev::vocab; base += n)
         for (unsigned span = 2; span <= n; span *= 2) stage(pool.data() + base, span);
@@ -79,7 +98,16 @@ int main() {
     projections<3072>();
     projections<5632>();
     selection();
-    const Entry run[] = {{9, 0, 0, 0}, {2, 0, 0, 0}};
+    static_assert(impl::slot(31) == 31 && impl::slot(32) == 33 && impl::slot(256) == 264);
+    check(impl::finite_scale(0xfbff) && impl::finite_scale(1));
+    check(!impl::finite_scale(0x7c00) && !impl::finite_scale(0xfc00) && !impl::finite_scale(0x7e01));
+    check(impl::finite_input(std::numeric_limits<float>::max()));
+    check(!impl::finite_input(std::numeric_limits<float>::infinity()));
+    check(!impl::finite_input(-std::numeric_limits<float>::infinity()));
+    check(!impl::finite_input(std::numeric_limits<float>::quiet_NaN()));
+    impl::Run run{};
+    run[0].id = 9;
+    run[1].id = 2;
     double scores[] = {7, 5};
     const auto winner = impl::decide(run, scores, 6, {2, 2});
     check(winner.id == 9 && winner.score == 7 && !winner.exhaustive);

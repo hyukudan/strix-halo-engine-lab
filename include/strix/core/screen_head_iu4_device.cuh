@@ -30,6 +30,7 @@ struct Index {
     Plane<W - prefix> last[vocab];
     Stats a[vocab], b[vocab];
     MatrixFor<W> weights;
+    bool valid_scales[blocks];
 };
 
 template<unsigned W>
@@ -39,6 +40,7 @@ struct Workspace {
     Entry pool[max_rows][vocab];
     double excluded[max_rows][blocks];
     Winner partial[max_rows][blocks];
+    bool rejected[max_rows];
 };
 
 inline bool admits(unsigned rows, Options o) {
@@ -51,8 +53,17 @@ STRIX_IU4_HD inline bool before(double a, unsigned i, double b, unsigned j) {
     return a > b || (a == b && i < j);
 }
 
+// Only shared runs are padded. Pool offsets and comparator direction
+// always use logical indices.
+STRIX_IU4_HD constexpr unsigned slot(unsigned i) { return i + (i >> 5); }
+struct Run {
+    Entry entries[slot(tile)];
+    STRIX_IU4_HD Entry &operator[](unsigned i) { return entries[slot(i)]; }
+    STRIX_IU4_HD const Entry &operator[](unsigned i) const { return entries[slot(i)]; }
+};
+
 // One comparator per lane. Descending runs are reversed for the next merge.
-STRIX_IU4_HD inline void compare(Entry *run, unsigned lane, unsigned span, unsigned gap) {
+STRIX_IU4_HD inline void compare(Run &run, unsigned lane, unsigned span, unsigned gap) {
     const unsigned i = lane + (lane & ~(gap - 1)), j = i + gap;
     const Entry a = run[i], b = run[j];
     if (before(b.rank, b.id, a.rank, a.id) != bool(i & span)) {
@@ -63,7 +74,7 @@ STRIX_IU4_HD inline void compare(Entry *run, unsigned lane, unsigned span, unsig
 
 STRIX_IU4_HD inline double maximum(double a, double b) { return a > b ? a : b; }
 
-STRIX_IU4_HD inline Winner decide(const Entry *run, const double *buf, double limit, Options o) {
+STRIX_IU4_HD inline Winner decide(const Run &run, const double *buf, double limit, Options o) {
     Winner best{empty, 0, false};
     double second = empty;
     for (unsigned j = 0; j < o.candidates; ++j) {
@@ -111,30 +122,104 @@ STRIX_IU4_HD inline Stats project(Read read, std::size_t base, Plane<N> &plane) 
     return {mean, ::sqrt(squares), ::sqrt(error)};
 }
 
+STRIX_IU4_HD inline bool finite_scale(std::uint16_t h) {
+    return (h & 0x7c00u) != 0x7c00u;
+}
+
+inline constexpr float largest = std::numeric_limits<float>::max();
+STRIX_IU4_HD inline bool finite_input(float v) {
+    return v >= -largest && v <= largest;
+}
+
+STRIX_IU4_HD inline void rotate_pair(const float *x, double *v) {
+    const double a = x[0], b = x[1];
+    v[0] = a + b;
+    v[1] = a - b;
+}
+
+STRIX_IU4_HD inline unsigned sign_word(const double *v) {
+    unsigned word = 0;
+    for (unsigned j = 0; j < 32; ++j) word |= unsigned(v[j] >= 0) << j;
+    return word;
+}
+
+// Never tree-reduce these sums. Match project in increasing coordinate order.
+STRIX_IU4_HD inline Stats ordered_stats(const double *v, unsigned n) {
+    double sum = 0, squares = 0, error = 0;
+    for (unsigned j = 0; j < n; ++j) {
+        sum += ::fabs(v[j]);
+        squares += v[j] * v[j];
+    }
+    const double mean = sum / n;
+    for (unsigned j = 0; j < n; ++j) {
+        const double delta = ::fabs(v[j]) - mean;
+        error += delta * delta;
+    }
+    return {mean, ::sqrt(squares), ::sqrt(error)};
+}
+
 #if defined(__CUDACC__) || defined(__HIPCC__)
 template<unsigned W>
-__global__ void build(Index<W> *idx, MatrixFor<W> weights) {
+__global__ void build(Index<W> *idx, MatrixFor<W> weights, bool guard) {
     const unsigned id = blockIdx.x * tile + threadIdx.x;
     if (!id) idx->weights = weights;
     const auto base = std::size_t(id) * W;
+    bool bad = false;
+    if (guard) {
+        for (unsigned j = 0; j < W / 64; ++j)
+            bad |= !finite_scale(weights.scales[base / 64 + j]);
+        bad = __syncthreads_or(bad);
+    }
+    if (!threadIdx.x) idx->valid_scales[blockIdx.x] = guard && !bad;
+    if (bad) {
+        idx->first[id] = {};
+        return;
+    }
     idx->a[id] = project(weights, base, idx->first[id]);
     idx->b[id] = project(weights, base + prefix, idx->last[id]);
 }
 
 template<unsigned W>
-__global__ void prepare(Workspace<W> *s, const float *x) {
-    const unsigned t = blockIdx.x;
-    if (threadIdx.x == 0) s->p[t].stats = project(Hidden{x}, t * W, s->p[t].signs);
-    else s->q[t].stats = project(Hidden{x}, t * W + prefix, s->q[t].signs);
+__global__ void validate(const Index<W> *idx, Workspace<W> *s, const float *x, Winner *out) {
+    const unsigned t = blockIdx.x, i = threadIdx.x;
+    bool bad = false;
+    for (unsigned j = i; j < blocks; j += tile) bad |= !idx->valid_scales[j];
+    for (unsigned j = i; j < W; j += tile) bad |= !finite_input(x[t * W + j]);
+    const bool reject = __syncthreads_or(bad);
+    if (!i) {
+        s->rejected[t] = reject;
+        if (reject) out[t] = {empty, vocab, true};
+    }
+}
+
+// Independent prefix and tail blocks stage H2 pairs cooperatively.
+// Word packing overlaps the ordered statistics on read-only scratch.
+template<unsigned W>
+__global__ void prepare(Workspace<W> *s, const float *x, bool guard) {
+    __shared__ double v[W - prefix > prefix ? W - prefix : prefix];
+    const unsigned t = blockIdx.x, i = threadIdx.x;
+    if (guard && s->rejected[t]) return;
+    const bool last = blockIdx.y != 0;
+    const unsigned n = last ? W - prefix : prefix;
+    const float *src = x + t * W + (last ? prefix : 0);
+    for (unsigned j = i * 2; j < n; j += tile * 2) rotate_pair(src + j, v + j);
+    __syncthreads();
+    if (i < n / 32) {
+        auto *bits = last ? s->q[t].signs.bits : s->p[t].signs.bits;
+        bits[i] = sign_word(v + i * 32);
+    }
+    if (i == tile - 1)
+        (last ? s->q[t].stats : s->p[t].stats) = ordered_stats(v, n);
 }
 
 // Logical groups of 32 work on both wave sizes. Hold the two coalesced
 // prefix words per lane across every query in this launch.
 template<unsigned W>
-__global__ void screen(const Index<W> *idx, Workspace<W> *s, unsigned rows) {
+__global__ void screen(const Index<W> *idx, Workspace<W> *s, unsigned rows, bool guard) {
     const unsigned id = (blockIdx.x * tile + threadIdx.x) / 32, lane = threadIdx.x % 32;
     const auto lo = idx->first[id].bits[lane], hi = idx->first[id].bits[lane + 32];
     for (unsigned t = 0; t < rows; ++t) {
+        if (guard && s->rejected[t]) continue;
         const auto *bits = s->p[t].signs.bits;
         int n = __popc(lo ^ bits[lane]) + __popc(hi ^ bits[lane + 32]);
         for (int d = 16; d; d /= 2) {
@@ -154,7 +239,7 @@ __global__ void screen(const Index<W> *idx, Workspace<W> *s, unsigned rows) {
     }
 }
 
-__device__ inline void sort_run(Entry *run) {
+__device__ inline void sort_run(Run &run) {
     for (unsigned span = 2; span <= tile; span *= 2)
         for (unsigned gap = span / 2; gap; gap /= 2) {
             if (threadIdx.x < tile / 2) compare(run, threadIdx.x, span, gap);
@@ -176,10 +261,11 @@ __device__ inline double reduce_max(double *buf, double value) {
 // Keep the best tile at each subtree root. Each right child is retired
 // exactly once and owns the certificate for the entries discarded there.
 template<unsigned W>
-__global__ void select_runs(Workspace<W> *s, unsigned stride) {
-    __shared__ Entry run[tile];
+__global__ void select_runs(Workspace<W> *s, unsigned stride, bool guard) {
+    __shared__ Run run;
     __shared__ double buf[tile];
     const unsigned i = threadIdx.x, t = blockIdx.y;
+    if (guard && s->rejected[t]) return;
     const unsigned root = stride ? blockIdx.x * 2 * stride : blockIdx.x;
     Entry *base = s->pool[t] + root * tile;
     Entry a = base[i];
@@ -204,10 +290,11 @@ __global__ void select_runs(Workspace<W> *s, unsigned stride) {
 
 template<unsigned W>
 __global__ void finish(const Index<W> *idx, Workspace<W> *s, const float *x,
-                       Options o, Winner *out) {
-    __shared__ Entry run[tile];
+                       Options o, Winner *out, bool guard) {
+    __shared__ Run run;
     __shared__ double buf[tile];
     const unsigned t = blockIdx.x, i = threadIdx.x;
+    if (guard && s->rejected[t]) return;
     double excluded = empty;
     for (unsigned j = i + 1; j < blocks; j += tile)
         excluded = maximum(excluded, s->excluded[t][j]);
@@ -232,8 +319,9 @@ __global__ void finish(const Index<W> *idx, Workspace<W> *s, const float *x,
 
 template<unsigned W, bool Final>
 __global__ void scan(const Index<W> *idx, Workspace<W> *s, const float *x,
-                     bool greedy, Winner *out) {
+                     bool greedy, Winner *out, bool guard) {
     const unsigned i = threadIdx.x, t = blockIdx.y;
+    if (guard && s->rejected[t]) return;
     if (greedy && !out[t].exhaustive) return;
     __shared__ Winner buf[tile];
     Winner a{empty, 0, true};
@@ -278,13 +366,17 @@ inline Error launch_status() { return cudaGetLastError(); }
 
 // Caller owns all device storage. Build once from immutable finite G64
 // planes, then order launches after build and retain both planes and index.
+// Pass guard=false to both calls only for trusted finite inputs. A guarded
+// launch rejects unchecked indices. After stream completion, rejected rows
+// have rejected[t] set and out[t].id == vocab in either mode.
 // Compile with contraction disabled for the serial binary64 reference.
 template<unsigned W>
 [[nodiscard]] Error build_index(Index<W> *idx, MatrixFor<W> weights,
-                                std::size_t code_bytes, std::size_t scale_count, Stream stream) {
+                                std::size_t code_bytes, std::size_t scale_count, Stream stream,
+                                bool guard = true) {
     if (!idx || !weights.codes || !weights.scales || code_bytes != vocab * (W / 2) ||
         scale_count != vocab * (W / 64)) return invalid;
-    detail::build<<<blocks, tile, 0, stream>>>(idx, weights);
+    detail::build<<<blocks, tile, 0, stream>>>(idx, weights, guard);
     return launch_status();
 }
 
@@ -292,24 +384,29 @@ template<unsigned W>
 // input, [rows] raw greedy outputs. No allocation, host readback or sync.
 template<unsigned W>
 [[nodiscard]] Error launch(const Index<W> *idx, Workspace<W> *s, const float *x,
-                           unsigned rows, Winner *out, Stream stream, Options o = {}) {
+                           unsigned rows, Winner *out, Stream stream, Options o = {},
+                           bool guard = true) {
     if (!idx || !s || !x || !out || !admits(rows, o)) return invalid;
-    if (o.greedy) {
-        detail::prepare<<<rows, 2, 0, stream>>>(s, x);
+    if (guard) {
+        detail::validate<<<rows, tile, 0, stream>>>(idx, s, x, out);
         if (auto err = launch_status(); err != success) return err;
-        detail::screen<<<blocks * 32, tile, 0, stream>>>(idx, s, rows);
+    }
+    if (o.greedy) {
+        detail::prepare<<<dim3(rows, 2), tile, 0, stream>>>(s, x, guard);
+        if (auto err = launch_status(); err != success) return err;
+        detail::screen<<<blocks * 32, tile, 0, stream>>>(idx, s, rows, guard);
         if (auto err = launch_status(); err != success) return err;
         for (unsigned stride = 0; stride < blocks; stride = stride ? stride * 2 : 1) {
             const dim3 grid(stride ? blocks / (2 * stride) : blocks, rows);
-            detail::select_runs<<<grid, tile, 0, stream>>>(s, stride);
+            detail::select_runs<<<grid, tile, 0, stream>>>(s, stride, guard);
             if (auto err = launch_status(); err != success) return err;
         }
-        detail::finish<<<rows, tile, 0, stream>>>(idx, s, x, o, out);
+        detail::finish<<<rows, tile, 0, stream>>>(idx, s, x, o, out, guard);
         if (auto err = launch_status(); err != success) return err;
     }
-    detail::scan<W, false><<<dim3(blocks, rows), tile, 0, stream>>>(idx, s, x, o.greedy, out);
+    detail::scan<W, false><<<dim3(blocks, rows), tile, 0, stream>>>(idx, s, x, o.greedy, out, guard);
     if (auto err = launch_status(); err != success) return err;
-    detail::scan<W, true><<<dim3(1, rows), tile, 0, stream>>>(idx, s, x, o.greedy, out);
+    detail::scan<W, true><<<dim3(1, rows), tile, 0, stream>>>(idx, s, x, o.greedy, out, guard);
     return launch_status();
 }
 #endif
