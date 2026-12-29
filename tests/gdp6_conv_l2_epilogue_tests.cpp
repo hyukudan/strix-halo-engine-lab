@@ -48,16 +48,16 @@ Buffer separate(const Buffer &x, const Buffer &taps, Buffer &history) {
     return out;
 }
 
-template <unsigned Tile> bool check(const Buffer &x, const Buffer &taps, const Buffer &initial) {
+template <unsigned Tile, bool Packed> bool check_schedule(const Buffer &x, const Buffer &taps, const Buffer &initial) {
     Buffer expected_history = initial;
     const auto expected = separate(x, taps, expected_history);
     for (unsigned chunk : {1U, 2U, 3U, 4U, 7U, 16U, 31U, 32U, 33U, 65U, 97U}) {
         Buffer state = initial, next(state.size()), out(x.size(), -42.f);
-        Buffer edges(((chunk + Tile - 1) / Tile) * width * 4);
+        Buffer edges(Packed ? 0 : ((chunk + Tile - 1) / Tile) * width * 4);
         for (unsigned start = 0; start < rows; start += chunk) {
             const unsigned count = std::min(chunk, rows - start);
             const unsigned offset = start * width;
-            strix::hip::core::gdp6::reference<Tile>(
+            strix::hip::core::gdp6::reference<Tile, Packed>(
                 {taps.data(), state.data(), next.data(), edges.data(), out.data() + offset, width}, x.data() + offset,
                 count);
             state.swap(next);
@@ -69,6 +69,10 @@ template <unsigned Tile> bool check(const Buffer &x, const Buffer &taps, const B
         }
     }
     return true;
+}
+
+template <unsigned Tile> bool check(const Buffer &x, const Buffer &taps, const Buffer &initial) {
+    return check_schedule<Tile, false>(x, taps, initial) && check_schedule<Tile, true>(x, taps, initial);
 }
 
 bool admission() {
@@ -101,7 +105,7 @@ int main() {
         return 1;
     std::generate(history.begin(), history.end(), sample);
     std::generate(x.begin(), x.end(), sample);
-    if (!check<4>(x, taps, history) || !check<32>(x, taps, history))
+    if (!check<4>(x, taps, history) || !check<16>(x, taps, history) || !check<32>(x, taps, history))
         return 1;
     for (unsigned i = 0; i < rows * width; i += 29)
         x[i] = (i % 2 ? -1.f : 1.f) * (i % 3 ? 1e25f : 1e-35f);

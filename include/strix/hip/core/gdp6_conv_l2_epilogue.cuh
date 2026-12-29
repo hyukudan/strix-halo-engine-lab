@@ -32,7 +32,7 @@ inline constexpr unsigned packed_tile_rows = 16;
 inline bool eligible(View v, const float *input, std::size_t edge_floats, unsigned rows,
                      unsigned qk, unsigned value, unsigned reflections, unsigned history, bool gfx1151_wave32) {
     auto aligned = [](const float *p) { return p && (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0; };
-    // Only non-final tiles publish an edge. A single tile needs no scratch writes.
+    // Retain the two-pass scratch contract for admission. Packed panels leave it untouched.
     return gfx1151_wave32 && rows >= 4 && qk == 128 && value == 64 && reflections == 3 && history == 4 &&
            v.stride && v.stride % 704 == 0 && aligned(input) && aligned(v.taps) && aligned(v.previous) &&
            aligned(v.next) && aligned(v.edges) && aligned(v.out) &&
@@ -90,12 +90,20 @@ template <unsigned TileRows> struct Tile {
     STRIX_GDP6_HD Four incoming(std::size_t c) const {
         return load(first ? v.edges + 4 * ((first / TileRows - 1) * v.stride + c) : v.previous + 4 * c);
     }
-    template <bool Fix> STRIX_GDP6_HD void finish(std::size_t c, Four s) const {
-        if constexpr (!Fix) {
+    // Packed input is immutable. The first push drops x, so only three
+    // preceding rows are needed, even for a one-row final tile.
+    STRIX_GDP6_HD Four packed_history(const float *input, std::size_t c) const {
+        if (!first)
+            return load(v.previous + 4 * c);
+        const float *prev = input + (first - 3) * v.stride + c;
+        return {0.f, prev[0], prev[v.stride], prev[2 * v.stride]};
+    }
+    template <bool Fix, bool Packed = false> STRIX_GDP6_HD void finish(std::size_t c, Four s) const {
+        if constexpr (!Fix && !Packed) {
             if (!last)
                 store(edge(c), s);
         }
-        if (last && (Fix == (count < 4)))
+        if (last && (Packed || Fix == (count < 4)))
             store(v.next + 4 * c, s);
     }
 };
@@ -109,10 +117,11 @@ STRIX_GDP6_HD float push(Four &s, float raw, Four taps, bool ready) {
 // One logical wave32 per packed panel. Channel base is the start of a
 // 128-wide Q/K or 64-wide V. Supply projected registers (or transposed LDS)
 // as raw(local_row, column_in_panel). No full raw projection is needed.
-// Run Fix=false in the producer, then Fix=true in a subsequent kernel
+// Run Fix=false in the producer, then launch fix_prefix<TileRows, false>
 // with the same tiles. Fix reads the raw prefix in out, ignoring raw.
-template <bool Fix, bool QK, unsigned TileRows, class Raw>
-__device__ __forceinline__ void panel(Tile<TileRows> tile, std::size_t base, Raw raw) {
+template <bool Fix, bool QK, bool Packed = false, unsigned TileRows, class Raw>
+__device__ __forceinline__ void panel(Tile<TileRows> tile, std::size_t base, Raw raw, const float *input = nullptr) {
+    static_assert(!(Fix && Packed));
     constexpr unsigned n = QK ? 4 : 2;
     const unsigned lane = threadIdx.x & 31U;
     Four s[n]{}, t[n];
@@ -120,13 +129,15 @@ __device__ __forceinline__ void panel(Tile<TileRows> tile, std::size_t base, Raw
     for (unsigned j = 0; j < n; ++j) {
         const auto c = base + lane + 32 * j;
         t[j] = load(tile.v.taps + 4 * c);
-        if constexpr (Fix)
+        if constexpr (Packed)
+            s[j] = tile.packed_history(input, c);
+        else if constexpr (Fix)
             s[j] = tile.incoming(c);
     }
     const unsigned rows = Fix && tile.count > 3 ? 3 : tile.count;
     for (unsigned r = 0; r < rows; ++r) {
         float *dst = tile.row(r) + base;
-        const bool ready = Fix || r >= 3;
+        const bool ready = Packed || Fix || r >= 3;
         float value[n], ss = 0.f;
 #pragma unroll
         for (unsigned j = 0; j < n; ++j) {
@@ -151,7 +162,7 @@ __device__ __forceinline__ void panel(Tile<TileRows> tile, std::size_t base, Raw
     }
 #pragma unroll
     for (unsigned j = 0; j < n; ++j)
-        tile.template finish<Fix>(base + lane + 32 * j, s[j]);
+        tile.template finish<Fix, Packed>(base + lane + 32 * j, s[j]);
 }
 
 // Adapter for producers that already materialize head-packed QKV.
@@ -163,14 +174,18 @@ template <unsigned TileRows> __global__ void packed_panel(View v, const float *i
     const std::size_t base = std::size_t(blockIdx.x / 7) * 704 + (p < 4 ? p * 128 : 512 + (p - 4) * 64);
     const auto raw = [=] __device__(unsigned r, unsigned d) { return input[(first + r) * v.stride + base + d]; };
     if (p < 4)
-        panel<false, true>(tile, base, raw);
+        panel<false, true, true>(tile, base, raw, input);
     else
-        panel<false, false>(tile, base, raw);
+        panel<false, false, true>(tile, base, raw, input);
 }
 
 // Launch after the producer on the same stream. Grid (7 * heads,
 // ceil(rows / TileRows)), block (32). One wave owns each prefix.
-template <unsigned TileRows> __global__ void fix_prefix(View v, std::size_t rows) {
+// The packed binding still issues this launch. Its panel already wrote
+// every row and the final history, so only register producers need repair.
+template <unsigned TileRows, bool Packed = true> __global__ void fix_prefix(View v, std::size_t rows) {
+    if constexpr (Packed)
+        return;
     const std::size_t first = std::size_t(blockIdx.y) * TileRows;
     if (first >= rows)
         return;
@@ -186,9 +201,9 @@ template <unsigned TileRows> __global__ void fix_prefix(View v, std::size_t rows
 }
 #endif
 
-// CPU emulation of the two passes, including lane-zero XOR reduction order.
+// CPU emulation of the packed or two-pass schedule, including lane-zero XOR reduction order.
 // For an empty chunk copy previous to next. Input is already head-packed.
-template <unsigned TileRows> inline void reference(View v, const float *input, std::size_t rows) {
+template <unsigned TileRows, bool Packed = false> inline void reference(View v, const float *input, std::size_t rows) {
     if (!rows) {
         for (std::size_t c = 0; c < v.stride; ++c)
             store(v.next + 4 * c, load(v.previous + 4 * c));
@@ -200,15 +215,15 @@ template <unsigned TileRows> inline void reference(View v, const float *input, s
             Tile<TileRows> tile{v, start, last ? unsigned(rows - start) : TileRows, last};
             const unsigned count = Fix && tile.count > 3 ? 3 : tile.count;
             for (std::size_t c = 0; c < v.stride; ++c) {
-                Four s = Fix ? tile.incoming(c) : Four{};
+                Four s = Packed ? tile.packed_history(input, c) : Fix ? tile.incoming(c) : Four{};
                 const Four taps = load(v.taps + 4 * c);
                 for (unsigned r = 0; r < count; ++r) {
                     float &x = tile.row(r)[c];
-                    x = push(s, Fix ? x : input[(start + r) * v.stride + c], taps, Fix || r >= 3);
+                    x = push(s, Fix ? x : input[(start + r) * v.stride + c], taps, Packed || Fix || r >= 3);
                 }
-                tile.template finish<Fix>(c, s);
+                tile.template finish<Fix, Packed>(c, s);
             }
-            for (unsigned r = Fix ? 0 : 3; r < count; ++r)
+            for (unsigned r = Packed || Fix ? 0 : 3; r < count; ++r)
                 for (std::size_t h = 0; h < v.stride; h += 704)
                     for (unsigned p = 0; p < 512; p += 128) {
                         float *x = tile.row(r) + h + p;
@@ -225,7 +240,8 @@ template <unsigned TileRows> inline void reference(View v, const float *input, s
         }
     };
     pass.template operator()<false>();
-    pass.template operator()<true>();
+    if constexpr (!Packed)
+        pass.template operator()<true>();
 }
 
 } // namespace strix::hip::core::gdp6

@@ -8,6 +8,8 @@
 
 namespace {
 using namespace strix::hip::core::regw;
+static_assert(wave_floor(5, true) == 8 && wave_floor(6, true) == 6 && wave_floor(7, true) == 6);
+static_assert(wave_floor(6, false) == 8 && wave_floor(7, false) == 8);
 constexpr unsigned k = 128, n = 512;
 
 void check(bool ok) {
