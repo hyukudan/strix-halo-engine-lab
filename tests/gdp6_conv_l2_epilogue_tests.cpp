@@ -1,0 +1,91 @@
+#include "strix/hip/core/gdp6_conv_l2_epilogue.cuh"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+namespace {
+using Buffer = std::vector<float>;
+constexpr unsigned width = 704 * 2;
+constexpr unsigned rows = 97;
+
+// Independent serial convolution, materialized activation, then a full
+// butterfly (including the lanes discarded by the reference reduction).
+Buffer separate(const Buffer &x, const Buffer &taps, Buffer &history) {
+    Buffer out(x.size());
+    for (unsigned r = 0; r < rows; ++r)
+        for (unsigned c = 0; c < width; ++c) {
+            float *s = history.data() + 4 * c;
+            for (unsigned i = 0; i < 3; ++i)
+                s[i] = s[i + 1];
+            s[3] = x[r * width + c];
+            float a = 0;
+            for (unsigned i = 0; i < 4; ++i)
+                a = std::fma(s[i], taps[4 * c + i], a);
+            out[r * width + c] = a;
+        }
+    for (float &a : out)
+        a /= 1.f + std::exp(-a);
+    for (unsigned h = 0; h < rows * width; h += 704)
+        for (unsigned p = 0; p < 4; ++p) {
+            float *v = out.data() + h + 128 * p;
+            float lanes[32]{};
+            for (unsigned l = 0; l < 32; ++l)
+                for (unsigned i = l; i < 128; i += 32)
+                    lanes[l] = std::fma(v[i], v[i], lanes[l]);
+            for (unsigned k = 16; k; k >>= 1) {
+                float old[32];
+                std::copy_n(lanes, 32, old);
+                for (unsigned l = 0; l < 32; ++l)
+                    lanes[l] += old[l ^ k];
+            }
+            const float scale = 1.f / std::sqrt(lanes[0] + 1e-6f);
+            for (unsigned i = 0; i < 128; ++i)
+                v[i] *= scale;
+        }
+    return out;
+}
+
+template <unsigned Tile> bool check(const Buffer &x, const Buffer &taps, const Buffer &initial) {
+    Buffer expected_history = initial;
+    const auto expected = separate(x, taps, expected_history);
+    for (unsigned chunk : {1U, 2U, 3U, 4U, 7U, 16U, 31U, 32U, 33U, 65U, 97U}) {
+        Buffer state = initial, next(state.size()), out(x.size(), -42.f);
+        Buffer edges(((chunk + Tile - 1) / Tile) * width * 4);
+        for (unsigned start = 0; start < rows; start += chunk) {
+            const unsigned count = std::min(chunk, rows - start);
+            const unsigned offset = start * width;
+            strix::hip::core::gdp6::reference<Tile>(
+                {taps.data(), state.data(), next.data(), edges.data(), out.data() + offset, width}, x.data() + offset,
+                count);
+            state.swap(next);
+        }
+        if (std::memcmp(expected.data(), out.data(), out.size() * sizeof(float)) ||
+            std::memcmp(expected_history.data(), state.data(), state.size() * sizeof(float))) {
+            std::fprintf(stderr, "Mismatch tile=%u chunk=%u\n", Tile, chunk);
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace
+
+int main() {
+    Buffer x(rows * width), taps(width * 4), history(width * 4);
+    std::mt19937 gen(102);
+    auto sample = [&] { return float(int(gen() % 4097) - 2048) / 1024.f; };
+    std::generate(taps.begin(), taps.end(), sample);
+    if (!check<16>(x, taps, history))
+        return 1;
+    std::generate(history.begin(), history.end(), sample);
+    std::generate(x.begin(), x.end(), sample);
+    if (!check<4>(x, taps, history) || !check<32>(x, taps, history))
+        return 1;
+    for (unsigned i = 0; i < rows * width; i += 29)
+        x[i] = (i % 2 ? -1.f : 1.f) * (i % 3 ? 1e25f : 1e-35f);
+    if (!check<16>(x, taps, history))
+        return 1;
+    std::puts("GDP6 output and history bitwise parity passed");
+}
