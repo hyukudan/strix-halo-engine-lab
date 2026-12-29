@@ -122,6 +122,12 @@ void HipEngine::Impl::tp_cols_x(const Tensor& w, const float* xin, bool xh_ready
     });
 }
 
+// Keep the incumbent TP schedule until grouped column stores pass two-rank identity checks.
+static bool tp_group_projections() {
+    static const bool enabled = strix::envcfg::flag("STRIX_TP_GROUP_PROJECTIONS", false);
+    return enabled && decode_fuse() && !core::dense_iu4::reference_flag();
+}
+
 // silu(gate) * up of the mlp share into out [rows][gun] (as glu16). xh_ready: xin's rows are already prepared in
 // iu4.xh (the norm's epilogue, prepare's placement: sweep r reads xh + r * H), so no prepare runs.
 void HipEngine::Impl::tp_gate_up(const Tensor& g, const Tensor& u, const float* xin, float* out, unsigned rows, bool xh_ready,
@@ -130,8 +136,14 @@ void HipEngine::Impl::tp_gate_up(const Tensor& g, const Tensor& u, const float* 
         const _Float16* xh = iu4.xh;
         if (xh_ready) xh += std::size_t(r) * H;
         else core::dense_iu4::prepare(xin + std::size_t(r) * H, iu4.xh, H, m, stream);
-        core::dense_iu4::run_cols(g.data, H, I, tp.gu0, tp.gun, xh, iu4.g, tp.gun, m, stream);
-        core::dense_iu4::run_cols(u.data, H, I, tp.gu0, tp.gun, xh, iu4.u, tp.gun, m, stream);
+        if (tp_group_projections() && tp.gun && g.fmt == kIu4Fmt &&
+            g.inputs == H && u.inputs == H && g.outputs == I && u.outputs == I && u.fmt == kIu4Fmt) {
+            core::dense_iu4::run_column_group({{{g.data, I, iu4.g}, {tp.gu0, tp.gun}},
+                                               {{u.data, I, iu4.u}, {tp.gu0, tp.gun}}}, H, xh, m, stream);
+        } else {
+            core::dense_iu4::run_cols(g.data, H, I, tp.gu0, tp.gun, xh, iu4.g, tp.gun, m, stream);
+            core::dense_iu4::run_cols(u.data, H, I, tp.gu0, tp.gun, xh, iu4.u, tp.gun, m, stream);
+        }
         if (ad) loop_lora(ad, core::AdapterSite::mlp_up, fold, xin + std::size_t(r) * H, iu4.u, m);
         STRIX_HIP_LAUNCH(Rdna3Layout, ops::glu::swiglu_grid_kernel<<<256, 256, 0, stream>>>(iu4.g, iu4.u, out + std::size_t(r) * tp.gun, std::size_t(m) * tp.gun, ops::glu::NoPreparedStore{}));
     });
@@ -256,8 +268,12 @@ void HipEngine::Impl::tp_layer(Layer& y, unsigned gi, unsigned n, unsigned pos, 
     window.carry = nullptr;
     if (gi != ~0U) {
         const auto operands = gdn_projections(gi, defer);
-        tp_cols_x(y.tqkv, xn, pre, 0U, tp.gc, operands.qkv, tp.gc, n);
-        tp_cols_x(y.tz, xn, pre, 0U, tp.gv, z, tp.gv, n);
+        if (pre && tp_group_projections() && y.tqkv.outputs == tp.gc && y.tz.outputs == tp.gv && tp.gc && tp.gv) {
+            group_ready({{&y.tqkv, operands.qkv}, {&y.tz, z}}, xn, pre, n, stream, wide, iu4);
+        } else {
+            tp_cols_x(y.tqkv, xn, pre, 0U, tp.gc, operands.qkv, tp.gc, n);
+            tp_cols_x(y.tz, xn, pre, 0U, tp.gv, z, tp.gv, n);
+        }
         linear(y.beta, xn, tp.bfull, n, stream, wide, iu4);
         linear(y.alpha, xn, tp.afull, n, stream, wide, iu4);
         loop_lora_inputs(ad, true, fold, xn, {operands.qkv, tp.bfull, tp.afull}, n);
@@ -271,9 +287,17 @@ void HipEngine::Impl::tp_layer(Layer& y, unsigned gi, unsigned n, unsigned pos, 
         tp_cols_x(y.out, core, xh, tp.oc0, tp.ocn, slot, tp.ocn, n);
         if (ad) loop_lora(ad, S::gdn_out, fold, core, slot, n);
     } else {
-        tp_cols_x(y.q, xn, pre, 2U * D * tp.hq0, 2U * D * tp.nq, q_in, 2U * D * tp.nq, n);
-        tp_cols_x(y.k, xn, pre, D * tp.kv0, D * tp.nkv, kk, D * tp.nkv, n);
-        tp_cols_x(y.v, xn, pre, D * tp.kv0, D * tp.nkv, vv, D * tp.nkv, n);
+        if (pre && tp_group_projections() && tp.nq && tp.nkv && y.q.inputs == H && y.k.inputs == H && y.v.inputs == H &&
+            y.q.fmt == kIu4Fmt && y.k.fmt == kIu4Fmt && y.v.fmt == kIu4Fmt) {
+            const strix::decode::ColumnShare kv{D * tp.kv0, D * tp.nkv};
+            core::dense_iu4::run_column_group({{{y.q.data, y.q.outputs, q_in}, {2U * D * tp.hq0, 2U * D * tp.nq}},
+                                               {{y.k.data, y.k.outputs, kk}, kv},
+                                               {{y.v.data, y.v.outputs, vv}, kv}}, H, iu4.xh, n, stream);
+        } else {
+            tp_cols_x(y.q, xn, pre, 2U * D * tp.hq0, 2U * D * tp.nq, q_in, 2U * D * tp.nq, n);
+            tp_cols_x(y.k, xn, pre, D * tp.kv0, D * tp.nkv, kk, D * tp.nkv, n);
+            tp_cols_x(y.v, xn, pre, D * tp.kv0, D * tp.nkv, vv, D * tp.nkv, n);
+        }
         loop_lora_inputs(ad, false, fold, xn, {q_in, kk, vv}, n);
         attn_core::dense_decode::Params p{n, tp.nq, tp.nkv, 2U * D, cfg.rotary_dim, pos, cfg.rms_eps,
                                           1.0F / std::sqrt(float(D)), cfg.rope_theta, true};

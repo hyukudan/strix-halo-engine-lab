@@ -316,6 +316,7 @@ Removal candidates, not proven dead.
 - `STRIX_TIERSTREAM_WINPF_PRIOR`
 - `STRIX_TIER_PROTECT_DRAFT_RESIDENCY`
 - `STRIX_TP2_AR_CHUNKS`
+- `STRIX_TP_GROUP_PROJECTIONS`
 - `STRIX_WMMA_PREFILL_PANEL`
 - `STRIX_WMMA_PREFILL_PANEL_TRACE`
 
@@ -2872,6 +2873,7 @@ Removal candidates, not proven dead.
 | `STRIX_TP2_WIRE_INT8` | flag | off | unclassified | `docs/models/minimax-m3.1/README.md` |
 | `STRIX_TP_CHANNEL` | flag | on | unclassified | `docs/optimizations.md` |
 | `STRIX_TP_F16_GATHER` | flag | on | unclassified | `docs/optimizations.json` |
+| `STRIX_TP_GROUP_PROJECTIONS` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_TP_INT8_WIRE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_TP_PREFILL_SPLIT` | flag | on | unclassified | `docs/engine/prefill/pair-prefill.md` |
 | `STRIX_TP_SPLIT_DRAFT` | flag | on | unclassified | `docs/optimizations.json` |
