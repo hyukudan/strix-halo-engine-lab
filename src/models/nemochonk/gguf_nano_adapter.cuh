@@ -124,6 +124,7 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #ifndef __HIPCC__
 #include "strix/spec/eagle3_gru_draft_cuda.cuh"
 #include "nano_host_draft.hpp"
+#include "strix/models/nemochonk/nano_dflash_cuda.cuh"
 #include "strix/spec/eagle3_gru_factorized.cuh"
 #endif
 
@@ -10726,7 +10727,9 @@ struct FactorizedGru {
     }
 };
 
+namespace df = strix::models::nemochonk::nano_dflash;
 struct EagleDraft {
+    std::unique_ptr<df::cuda_block::Draft> flash;
     std::unique_ptr<FactorizedGru> factorized;
     gpu::Buffer<int> d_prev_token{1};
     gpu::Buffer<float> seed{gru::taps}, rows{5 * gru::taps};
@@ -10739,7 +10742,11 @@ struct EagleDraft {
 
     EagleDraft(const std::filesystem::path& path, bool dflash) : block(dflash) {
         using Host = strix::models::nemochonk::NanoHostDraft;
-        const bool version2 = !dflash && Host::is_v2(path);
+        if (dflash) {
+            flash = std::make_unique<df::cuda_block::Draft>(df::DFlashRuntime::open(path));
+            return;
+        }
+        const bool version2 = Host::is_v2(path);
         if (version2) {
             std::ifstream in(path, std::ios::binary);
             std::array<char, v2::header_bytes> header{};
@@ -10749,7 +10756,7 @@ struct EagleDraft {
                 return;
             }
         }
-        if (dflash || version2) {
+        if (version2) {
             taps.resize(gru::taps);
             host = std::make_unique<Host>(path, dflash, gru::taps / 3, gru::vocab);
         } else {
@@ -16441,8 +16448,9 @@ struct NanoRunner {
         const auto *emb_p = reinterpret_cast<const std::uint16_t *>(store.req("token_embd.weight").dev->p);
         const float *prev_h_ptr = mtp_prev_h.p;
 #ifndef __HIPCC__
-        // Host proposals are uploaded before graph capture/replay.
-        if (eagle && eagle->host) {
+        if (eagle && (eagle->flash || eagle->host)) {
+            if (eagle->flash)
+                eagle->flash->launch(eagle->rows.p, d_token_id.p, d_draft_ids.p, K, stream);
             if (spec_timing) spec_timing->mark(1, stream);
             if (eagle->block) {
                 gpu::check(cudaMemcpyAsync(pf.d_tok_ids->p, d_draft_ids.p, K * sizeof(unsigned),
@@ -18994,21 +19002,21 @@ inline int run_main(int argc, char **argv) {
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos_m1, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyHostToDevice), runner.stream));
 #ifndef __HIPCC__
-            if (use_external && runner.eagle->host) {
+            if (use_dflash) {
+                if (spec_timing) runner.spec_timing->mark(3, runner.stream);
+                runner.dflash_anchor();
+                // Preserve the anchor before verification reuses the argmax buffer.
+                // Return it with the proposals after replay, avoiding a pageable host sync.
+                gpu::check(cudaMemcpyAsync(runner.d_draft_ids.p + K, runner.d_batch_best_id.p,
+                                           sizeof(unsigned), cudaMemcpyDeviceToDevice, runner.stream));
+                if (spec_timing) runner.spec_timing->mark(0, runner.stream);
+            } else if (use_external && runner.eagle->host) {
                 auto& draft = *runner.eagle;
                 unsigned previous{};
-                if (use_dflash) {
-                    if (spec_timing) runner.spec_timing->mark(3, runner.stream);
-                    runner.dflash_anchor();
-                }
                 if (spec_timing) runner.spec_timing->mark(0, runner.stream);
-                if (use_dflash)
-                    gpu::check(cudaMemcpyAsync(h_target, runner.d_batch_best_id.p, sizeof(unsigned),
-                                               cudaMemcpyDeviceToHost, runner.stream));
-                else
-                    gpu::check(cudaMemcpyAsync(&previous, draft.d_prev_token.p, sizeof(previous),
-                                               cudaMemcpyDeviceToHost, runner.stream));
-                gpu::check(cudaMemcpyAsync(draft.taps.data(), use_dflash ? draft.rows.p : draft.seed.p, gru::taps * sizeof(float),
+                gpu::check(cudaMemcpyAsync(&previous, draft.d_prev_token.p, sizeof(previous),
+                                           cudaMemcpyDeviceToHost, runner.stream));
+                gpu::check(cudaMemcpyAsync(draft.taps.data(), draft.seed.p, gru::taps * sizeof(float),
                                            cudaMemcpyDeviceToHost, runner.stream));
                 gpu::check(cudaStreamSynchronize(runner.stream));
                 const auto ids = draft.host->propose(draft.taps, previous, next_id, K);
@@ -19039,7 +19047,8 @@ inline int run_main(int argc, char **argv) {
                     runner.mtp_round_body(K, mtp_h_first);
                 }
             }
-            gpu::check(STRIX_GN_API(MemcpyAsync)(h_draft, runner.d_draft_ids.p, K * sizeof(unsigned),
+            gpu::check(STRIX_GN_API(MemcpyAsync)(h_draft, runner.d_draft_ids.p,
+                                                 (K + unsigned(use_dflash)) * sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(h_target + unsigned(use_dflash), runner.d_batch_best_id.p,
                                                  (K + 1 - unsigned(use_dflash)) * sizeof(unsigned),
@@ -19047,6 +19056,7 @@ inline int run_main(int argc, char **argv) {
             gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+            if (use_dflash) h_target[0] = h_draft[K];
             if (bad) throw std::runtime_error("non-finite logits during MTP verify");
 
 #ifndef __HIPCC__
