@@ -703,9 +703,9 @@ inline bool use_iu4_retile(unsigned bm, unsigned k) {
 inline void dispatch_matmat_iu4_g64_soa_hip(const std::uint8_t *w, const float *X, float *Y,
                                             unsigned T, unsigned k, unsigned rows, float clamp,
                                             hipStream_t stream) {
-    if (use_iu4_retile(T, k)) {
+    if (use_iu4_retile(T, k) && (T != 1 || strix::core::iu4_retile::direct_bm1_shape(rows, k))) {
         const strix::core::iu4_retile::Projection out{w, Y, rows};
-        if (T == 1) strix::core::iu4_retile::launch<1>(stream, X, k, out, {}, clamp);
+        if (T == 1) strix::core::iu4_retile::launch_direct_bm1(stream, X, k, out, clamp);
         else strix::core::iu4_retile::launch<4>(stream, X, k, out, {}, clamp);
         return;
     }
@@ -14119,11 +14119,7 @@ struct NanoRunner {
                     pf.shortcut->p, cfg.hidden);
             } else
 #else
-            if (tg.dtype == GgmlType::IU4_G64_SOA && use_iu4_retile(1, cfg.hidden)) {
-                strix::core::iu4_retile::launch<1>(stream, pf.shortcut->p, cfg.hidden,
-                    {tg.dev->p, pf.moe_logits->p, cfg.experts},
-                    {store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent});
-            } else if (tg.dtype == GgmlType::IU4_G64_SOA) {
+            if (tg.dtype == GgmlType::IU4_G64_SOA) {
                 matmat_iu4_g64_soa_pair_hip_kernel<8, 1><<<(cfg.experts + cfg.latent + 7) / 8, 256, 0, stream>>>(
                     tg.dev->p, pf.moe_logits->p, cfg.experts,
                     store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,

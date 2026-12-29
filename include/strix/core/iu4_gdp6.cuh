@@ -131,8 +131,20 @@ __host__ __device__ inline float dot_f4_f4(float4 a, float4 b) {
     return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
 }
 
+template<bool NonTemporal>
+__host__ __device__ inline uint4 load_codes(const uint4 *p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (NonTemporal) {
+        using Words = std::uint32_t __attribute__((ext_vector_type(4)));
+        const Words v = __builtin_nontemporal_load(reinterpret_cast<const Words *>(p));
+        return make_uint4(v[0], v[1], v[2], v[3]);
+    }
+#endif
+    return *p;
+}
+
 // HIP keeps the reference FP32 dot tree and shares each activation across two rows.
-template<int BM>
+template<int BM, bool NonTemporal = false>
 __host__ __device__ inline void lane_dot_fp32(Projection v, unsigned row, unsigned k, unsigned lane,
                                               const float *x, float (&sum)[2][BM]) {
     const unsigned blocks = k / 32;
@@ -140,7 +152,8 @@ __host__ __device__ inline void lane_dot_fp32(Projection v, unsigned row, unsign
     const auto *scales = reinterpret_cast<const std::uint16_t *>(v.weights + size_t(v.rows) * (k / 2))
                        + size_t(row) * (k / 64);
     for (unsigned j = lane; j < blocks; j += 32) {
-        const uint4 a = codes[j], b = codes[blocks + j];
+        const uint4 a = load_codes<NonTemporal>(codes + j);
+        const uint4 b = load_codes<NonTemporal>(codes + blocks + j);
         const float da = numeric::f16_bits::f16_bits_to_f32(scales[j / 2]);
         const float db = numeric::f16_bits::f16_bits_to_f32(scales[k / 64 + j / 2]);
         float g[2][BM]{};
