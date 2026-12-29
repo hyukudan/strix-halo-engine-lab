@@ -2,11 +2,13 @@
 
 #include <strix/moe/mxfp4_soa.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace strix::moe {
@@ -77,6 +79,152 @@ private:
                     static_cast<std::uint8_t>((a >> 4) | (b & 0xf0U));
             }
         }
+    }
+    return dst;
+}
+
+// Contiguous codes, base[E,D], delta[E,ceil(G/4),D], raw[exceptions,G].
+// The checked SOA scale count bounds both metadata planes together (G >= 16)
+// and the raw plane separately. Only the final addition can exceed size_t.
+struct W2S2Layout {
+    const W2LosslessColLayout col;
+    const std::size_t groups, delta_rows, exceptions;
+    const std::size_t base_offset, delta_offset, raw_offset, total_bytes;
+
+    W2S2Layout(const W2LosslessColLayout& layout, std::size_t count)
+        : col(layout), groups(checked_groups(col)), delta_rows((groups + 3) / 4),
+          exceptions(count), base_offset(col.codes_bytes), delta_offset(base_offset + col.soa.rows),
+          raw_offset(delta_offset + delta_rows * col.soa.rows), total_bytes(checked_size()) {}
+
+    [[nodiscard]] std::size_t delta_index(std::size_t e, std::size_t row, std::size_t d) const {
+        if (e >= col.num_experts || row >= delta_rows || d >= col.out_dim) {
+            throw std::invalid_argument("W2 S2 delta index outside plane");
+        }
+        return delta_offset + (e * delta_rows + row) * col.out_dim + d;
+    }
+
+private:
+    static std::size_t checked_groups(const W2LosslessColLayout& layout) {
+        if (layout.soa.blocks_per_row < 16) {
+            throw std::invalid_argument("W2 S2 requires at least 16 groups");
+        }
+        return layout.soa.blocks_per_row;
+    }
+
+    [[nodiscard]] std::size_t checked_size() const {
+        if (exceptions > col.soa.rows ||
+            (exceptions && exceptions - 1 > std::numeric_limits<std::uint32_t>::max()) ||
+            exceptions > (std::numeric_limits<std::size_t>::max() - raw_offset) / groups) {
+            throw std::invalid_argument("W2 S2 invalid group count, exception count or byte size");
+        }
+        return raw_offset + exceptions * groups;
+    }
+};
+
+struct W2S2Storage {
+    W2S2Layout layout;
+    std::vector<std::uint8_t> bytes;
+};
+
+[[nodiscard]] inline W2S2Storage pack_s2(const W2LosslessColLayout& col,
+                                         std::span<const std::uint8_t> transposed) {
+    const auto groups = col.soa.blocks_per_row;
+    if (groups < 16 || transposed.size() != col.total_bytes) {
+        throw std::invalid_argument("W2 S2 requires at least 16 groups and exact column storage");
+    }
+    std::vector<std::uint8_t> bases(col.soa.rows);
+    std::size_t count = 0;
+    for (std::size_t e = 0; e < col.num_experts; ++e) {
+        for (std::size_t d = 0; d < col.out_dim; ++d) {
+            std::uint8_t lo = 255, hi = 0;
+            for (std::size_t g = 0; g < groups; ++g) {
+                const auto scale = transposed[col.scales_column(e, g) + d];
+                lo = std::min(lo, scale);
+                hi = std::max(hi, scale);
+            }
+            auto& base = bases[e * col.out_dim + d];
+            base = hi - lo > 3 ? 255 : lo;
+            count += base == 255;
+        }
+    }
+    const W2S2Layout s(col, count);
+    std::vector<std::uint8_t> dst(s.total_bytes, 0);
+    std::copy_n(transposed.data(), col.codes_bytes, dst.data());
+    std::copy(bases.begin(), bases.end(), dst.data() + s.base_offset);
+    std::size_t ordinal = 0;
+    for (std::size_t e = 0; e < col.num_experts; ++e) {
+        for (std::size_t d = 0; d < col.out_dim; ++d) {
+            const auto base = bases[e * col.out_dim + d];
+            if (base == 255) {
+                for (unsigned i = 0; i < 4; ++i) {
+                    dst[s.delta_index(e, i, d)] = static_cast<std::uint8_t>(ordinal >> (8 * i));
+                }
+                for (std::size_t g = 0; g < groups; ++g) {
+                    dst[s.raw_offset + ordinal * groups + g] = transposed[col.scales_column(e, g) + d];
+                }
+                ++ordinal;
+            } else {
+                for (std::size_t g = 0; g < groups; ++g) {
+                    const auto diff = transposed[col.scales_column(e, g) + d] - base;
+                    dst[s.delta_index(e, g / 4, d)] |= static_cast<std::uint8_t>(diff << (2 * (g % 4)));
+                }
+            }
+        }
+    }
+    return {s, std::move(dst)};
+}
+
+[[nodiscard]] inline std::vector<std::uint8_t> unpack_s2(const W2LosslessColLayout& col,
+                                                         const W2S2Storage& packed) {
+    const auto& s = packed.layout;
+    const auto& src = packed.bytes;
+    if (s.col.num_experts != col.num_experts || s.col.mid_dim != col.mid_dim ||
+        s.col.out_dim != col.out_dim || src.size() != s.total_bytes) {
+        throw std::invalid_argument("W2 S2 shape or byte size mismatch");
+    }
+    std::vector<std::uint8_t> dst(col.total_bytes);
+    std::copy_n(src.data(), col.codes_bytes, dst.data());
+    std::size_t next = 0;
+    for (std::size_t e = 0; e < col.num_experts; ++e) {
+        for (std::size_t d = 0; d < col.out_dim; ++d) {
+            const auto base = src[s.base_offset + e * col.out_dim + d];
+            if (base == 255) {
+                std::uint32_t ordinal = 0;
+                for (unsigned i = 0; i < 4; ++i) {
+                    ordinal |= std::uint32_t{src[s.delta_index(e, i, d)]} << (8 * i);
+                }
+                if (ordinal != next || next >= s.exceptions) {
+                    throw std::invalid_argument("W2 S2 invalid exception ordinal");
+                }
+                for (std::size_t i = 4; i < s.delta_rows; ++i) {
+                    if (src[s.delta_index(e, i, d)] != 0) {
+                        throw std::invalid_argument("W2 S2 nonzero exception padding");
+                    }
+                }
+                for (std::size_t g = 0; g < s.groups; ++g) {
+                    dst[col.scales_column(e, g) + d] = src[s.raw_offset + next * s.groups + g];
+                }
+                ++next;
+                continue;
+            }
+            for (std::size_t i = 0; i < s.delta_rows; ++i) {
+                unsigned bits = src[s.delta_index(e, i, d)];
+                for (std::size_t j = 0; j < 4 && 4 * i + j < s.groups; ++j) {
+                    const auto value = base + (bits & 3U);
+                    if (value > 255) {
+                        throw std::invalid_argument("W2 S2 scale overflow");
+                    }
+                    dst[col.scales_column(e, 4 * i + j) + d] = static_cast<std::uint8_t>(value);
+                    bits >>= 2;
+                }
+                if (bits) {
+                    throw std::invalid_argument("W2 S2 nonzero delta padding");
+                }
+            }
+        }
+    }
+    if (next != s.exceptions) {
+        throw std::invalid_argument("W2 S2 unused exceptions");
     }
     return dst;
 }
