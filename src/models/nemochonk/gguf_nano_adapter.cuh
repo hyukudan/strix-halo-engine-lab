@@ -17947,9 +17947,12 @@ inline int run_main(int argc, char **argv) {
                     if (use_mtp) runner.warm_mtp_chunk(tpos, t, mtp_pre_norm, mtp_h_first);
                     tpos += t;
                 }
-                runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                // Embedding consumes slot zero before same-stream argmax writes the next token.
+                unsigned *const d_next_id = (use_mtp)
+                    ? runner.d_batch_best_id.p : runner.pf.d_tok_ids->p;
+                runner.argmax_single_device(runner.x_buf.p, d_next_id);
                 unsigned tnext = 0U, tbad = 0U;
-                gpu::check(STRIX_GN_API(MemcpyAsync)(&tnext, runner.d_batch_best_id.p, sizeof(unsigned),
+                gpu::check(STRIX_GN_API(MemcpyAsync)(&tnext, d_next_id, sizeof(unsigned),
                                                      STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
                 gpu::check(STRIX_GN_API(MemcpyAsync)(&tbad, runner.bad_flag.p, sizeof(unsigned),
                                                      STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
@@ -18082,20 +18085,18 @@ inline int run_main(int argc, char **argv) {
                     }
                 } else {
                     for (unsigned step = 1U; step < turn_max_tokens && tnext != set.cfg.eos_id; ++step) {
-                        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, &tnext, sizeof(unsigned),
-                                                             STRIX_GN_API(MemcpyHostToDevice), runner.stream));
                         gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &tpos, sizeof(unsigned),
                                                              STRIX_GN_API(MemcpyHostToDevice), runner.stream));
                         if (use_graph && (runner.ep_world == 1U || runner.window_ring_mode)) {
                             runner.decode_graph.launch(runner.stream, [&]() {
                                 runner.forward_batch_device(1, runner.d_pos.p, false);
-                                runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                                runner.argmax_single_device(runner.x_buf.p, d_next_id);
                             });
                         } else {
                             runner.forward_batch_device(1, runner.d_pos.p, false);
-                            runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                            runner.argmax_single_device(runner.x_buf.p, d_next_id);
                         }
-                        gpu::check(STRIX_GN_API(MemcpyAsync)(&tnext, runner.d_batch_best_id.p, sizeof(unsigned),
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(&tnext, d_next_id, sizeof(unsigned),
                                                              STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
                         gpu::check(STRIX_GN_API(MemcpyAsync)(&tbad, runner.bad_flag.p, sizeof(unsigned),
                                                              STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
@@ -18199,9 +18200,12 @@ inline int run_main(int argc, char **argv) {
         if (use_mtp) runner.warm_mtp_chunk(pos, t, mtp_pre_norm, mtp_h_first);
         pos += t;
     }
-    runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+    // Embedding consumes slot zero before same-stream argmax writes the next token.
+    unsigned *const d_next_id = (concurrency > 1U || use_mtp || use_eagle)
+        ? runner.d_batch_best_id.p : runner.pf.d_tok_ids->p;
+    runner.argmax_single_device(runner.x_buf.p, d_next_id);
     unsigned next_id = 0, bad = 0;
-    gpu::check(STRIX_GN_API(MemcpyAsync)(&next_id, runner.d_batch_best_id.p, sizeof(unsigned),
+    gpu::check(STRIX_GN_API(MemcpyAsync)(&next_id, d_next_id, sizeof(unsigned),
                                          STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
     gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
                                          STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
@@ -18666,8 +18670,6 @@ inline int run_main(int argc, char **argv) {
         }
     } else {
         for (unsigned step = 1; step < max_tokens && next_id != set.cfg.eos_id; ++step) {
-            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, &next_id, sizeof(unsigned),
-                                                 STRIX_GN_API(MemcpyHostToDevice), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyHostToDevice), runner.stream));
             const bool do_stats_step = want_expert_stats && step == 1U;
@@ -18675,22 +18677,22 @@ inline int run_main(int argc, char **argv) {
                 runner.capture_expert_stats = true;
                 runner.reset_expert_stats();
                 runner.forward_batch_device(1, runner.d_pos.p, false);
-                runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                runner.argmax_single_device(runner.x_buf.p, d_next_id);
             } else if (profile_decode && step >= 3 && step < 19) {
                 runner.prof_begin_decode_step();
                 runner.forward_batch_device(1, runner.d_pos.p, false);
-                runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                runner.argmax_single_device(runner.x_buf.p, d_next_id);
                 runner.prof_end_decode_step();
             } else if (use_graph && (runner.ep_world == 1U || runner.window_ring_mode)) {
                 runner.decode_graph.launch(runner.stream, [&]() {
                     runner.forward_batch_device(1, runner.d_pos.p, false);
-                    runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                    runner.argmax_single_device(runner.x_buf.p, d_next_id);
                 });
             } else {
                 runner.forward_batch_device(1, runner.d_pos.p, false);
-                runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                runner.argmax_single_device(runner.x_buf.p, d_next_id);
             }
-            gpu::check(STRIX_GN_API(MemcpyAsync)(&next_id, runner.d_batch_best_id.p, sizeof(unsigned),
+            gpu::check(STRIX_GN_API(MemcpyAsync)(&next_id, d_next_id, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
