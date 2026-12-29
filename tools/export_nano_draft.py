@@ -190,6 +190,8 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     ck = torch.load(args.checkpoint, weights_only=True, map_location="cpu", mmap=True)
+    if ck["config"].get("residual_target"):
+        parser.error("V1 bundles cannot represent --residual-target")
     cfg = {key: ck["config"][key] for key in
            ("teacher_dim", "width", "vocab", "layers", "depth", "top_k", "eos", "pad", "taps")}
     ref = model_for(cfg)
