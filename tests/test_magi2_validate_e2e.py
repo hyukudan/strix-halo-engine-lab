@@ -51,6 +51,19 @@ class Readiness(unittest.TestCase):
                 self.save(data)
                 validate.resolve(self.config, "t2v", {})
 
+    @unittest.skipUnless(os.name == "posix" and CLI, "requires POSIX and strix-magi2-cli")
+    def test_plan_matrix(self):
+        script = Path(validate.__file__).parent / "bench/magi2_strix_plan_matrix.sh"
+        for options, estimates in [([], [63988, 127976, 134378, 134378]),
+                                   (["--reserve-gib", "10"], [65202, 130404, 136806, 136806]),
+                                   (["--reserve-gib", "15"], [62168, 124336, 130738, 130738])]:
+            output = subprocess.check_output(["sh", script, *options], text=True)
+            rows = [line.split() for line in output.splitlines()[2:]]
+            self.assertEqual([(r[0], r[1], int(r[2]), int(r[3]), r[-1]) for r in rows],
+                             [(mode, name, slots, slots, "PASS")
+                              for mode in ("t2v", "i2v", "r2v")
+                              for name, slots in zip(validate.PAYLOAD, estimates)])
+
     def test_topologies(self):
         for name, ranks, payload in (("1x", 1, 0), ("ep2-rep", 2, 4831838208),
                                      ("ep2-hybrid", 2, 16106127360), ("pp2", 2, 402653184)):
