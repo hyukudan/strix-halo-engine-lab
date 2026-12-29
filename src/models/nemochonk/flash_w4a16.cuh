@@ -18,6 +18,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "core/f16_dense_iu4.hpp"
 #include "core/f16_dense_tall.hpp"
+#include "core/f16_dense_clamp.hpp"
 #include "core/iu4a4_dense.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/moe/ragged_compact.hpp"
@@ -135,28 +136,30 @@ inline void enqueue_gather_f32_to_x16(const float *x, const unsigned *tok_idx, _
 // ============================================================================
 // Store policies
 // ============================================================================
+// Build-time experiment pending native identity and timing checks.
 struct ClampRelu2Store {
     float *out;
     std::uint32_t count, tile0, stride;
     float clamp;
     struct Tile {
         float *y;
-        std::uint32_t stride, c;
+        std::uint32_t stride, c, o;
         bool live;
     };
     __device__ __forceinline__ Tile open(unsigned i, const f16t::ColumnTile &ct, unsigned c) const {
         const unsigned o = 16U * (tile0 + i) + c;
-        return {f16t::detail::uniform(ct.y), f16t::detail::uni(ct.stride), c, o < count};
+        return {f16t::detail::uniform(ct.y), f16t::detail::uni(ct.stride), c, o, o < count};
     }
     __device__ __forceinline__ void put(const Tile &t, unsigned r, float v) const {
-        if (!t.live) return;
-        if (clamp >= 0.0f) {
-            v = fmaxf(v, 0.0f);
-            if (clamp > 0.0f) v = clamp * tanhf(v / clamp);
-            v *= v;
-        }
-        t.y[std::size_t(r) * t.stride + t.c] = v;
+        if (t.live) t.y[std::size_t(r) * t.stride + t.c] = f16t::clamp_relu2(v, clamp);
     }
+#if defined(STRIX_HIP_VECTOR_CLAMP_STORE) && STRIX_HIP_VECTOR_CLAMP_STORE
+    __device__ __forceinline__ void put_fragment(const Tile &t, unsigned row0, unsigned lane,
+                                                 unsigned nr, const f16t::Float8 &acc) const {
+        f16t::store_clamp_fragment<float, uint4>(out, stride, nr, count, count, t.o,
+                                                 row0, lane, clamp, acc, f16t::ClampExchange{});
+    }
+#endif
     __device__ __forceinline__ void close() const {}
     template <class F> __device__ __forceinline__ void run(F &&f) { f(*this); }
 };
@@ -177,15 +180,18 @@ struct ClampRelu2X16Store {
     }
     __device__ __forceinline__ void put(const Tile &t, unsigned r, float v) const {
         if (!t.live) return;
-        if (clamp >= 0.0f) {
-            v = fmaxf(v, 0.0f);
-            if (clamp > 0.0f) v = clamp * tanhf(v / clamp);
-            v *= v;
-        }
+        v = f16t::clamp_relu2(v, clamp);
         const unsigned g = t.o >> 6;
         const unsigned c = t.o & 63U;
         h_x16[(std::size_t(g) * rows + r) * 64U + c] = static_cast<_Float16>(v);
     }
+#if defined(STRIX_HIP_VECTOR_CLAMP_STORE) && STRIX_HIP_VECTOR_CLAMP_STORE
+    __device__ __forceinline__ void put_fragment(const Tile &t, unsigned row0, unsigned lane,
+                                                 unsigned /*nr*/, const f16t::Float8 &acc) const {
+        f16t::store_clamp_fragment<_Float16, uint4>(h_x16, 0U, rows, count, count, t.o,
+                                                 row0, lane, clamp, acc, f16t::ClampExchange{});
+    }
+#endif
     __device__ __forceinline__ void close() const {}
     template <class F> __device__ __forceinline__ void run(F &&f) { f(*this); }
 };
@@ -205,19 +211,18 @@ struct ClampRelu2X16ZeroTailStore {
     }
     __device__ __forceinline__ void put(const Tile &t, unsigned r, float v) const {
         if (!t.in_pad) return;
-        if (t.in_alive) {
-            if (clamp >= 0.0f) {
-                v = fmaxf(v, 0.0f);
-                if (clamp > 0.0f) v = clamp * tanhf(v / clamp);
-                v *= v;
-            }
-        } else {
-            v = 0.0f;
-        }
+        v = t.in_alive ? f16t::clamp_relu2(v, clamp) : 0.0f;
         const unsigned g = t.o >> 6;
         const unsigned c = t.o & 63U;
         h_x16[(std::size_t(g) * rows + r) * 64U + c] = static_cast<_Float16>(v);
     }
+#if defined(STRIX_HIP_VECTOR_CLAMP_STORE) && STRIX_HIP_VECTOR_CLAMP_STORE
+    __device__ __forceinline__ void put_fragment(const Tile &t, unsigned row0, unsigned lane,
+                                                 unsigned /*nr*/, const f16t::Float8 &acc) const {
+        f16t::store_clamp_fragment<_Float16, uint4>(h_x16, 0U, rows, alive, alive_pad, t.o,
+                                                 row0, lane, clamp, acc, f16t::ClampExchange{});
+    }
+#endif
     __device__ __forceinline__ void close() const {}
     template <class F> __device__ __forceinline__ void run(F &&f) { f(*this); }
 };
