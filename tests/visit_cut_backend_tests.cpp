@@ -514,12 +514,17 @@ void tails() {
             check(first != 0U && second != 0U && first != second, "barrier epoch: fresh and never zero");
         }
         check(barrier_words::clearing_bytes(3U) == 48U, "barrier words: two 64-bit words per barrier");
-        check(!barrier_words::claim(nullptr) && barrier_words::claim(barrier) && barrier_words::claim(barrier) &&
-                  !barrier_words::claim(other), "barrier owner: first words claim, another stream is refused");
+        check(barrier_words::resident(12U, 3U, 4U) && !barrier_words::resident(13U, 3U, 4U) &&
+                  !barrier_words::resident(0U, 3U, 4U), "barrier capacity: fit, one over and empty");
+        int stream_a{}, stream_b{};
+        check(!barrier_words::claim(nullptr, 0, &stream_a) && barrier_words::claim(barrier, 0, &stream_a) &&
+                  barrier_words::claim(barrier, 0, &stream_a), "barrier owner: repeat on the owning stream");
+        check(!barrier_words::claim(barrier, 1, &stream_a) && !barrier_words::claim(barrier, 0, &stream_b) &&
+                  !barrier_words::claim(other, 0, &stream_a), "barrier owner: device, stream and words must match");
         barrier_words::release(other);
-        check(!barrier_words::claim(other), "barrier owner: only the owner releases");
+        check(!barrier_words::claim(other, 0, &stream_a), "barrier owner: only the owner releases");
         barrier_words::release(barrier);
-        check(barrier_words::claim(other), "barrier owner: free after release");
+        check(barrier_words::claim(other, 1, &stream_b), "barrier owner: free after release");
         barrier_words::release(other);
     }
 

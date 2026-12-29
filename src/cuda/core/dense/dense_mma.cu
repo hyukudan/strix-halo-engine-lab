@@ -1065,34 +1065,10 @@ cudaError_t dense_bf16_mma3_rows_gated_tail_read_norm(const Bf16GatedTailRows& a
     const auto launch = [&]<bool Normalized, class Input, class Store>(const Input* input, Store store) {
         using Tail = WindowTail<true, Store>;
         const auto kernel = mma_rows_site_read_norm_kernel<SigmoidGatePrologue<Input>, Tail, Normalized>;
-        // The barrier needs every CTA of the grid on the device at once. Blocks the device holds of this
-        // instantiation, cached per device (one static per instantiation, as resident_ctas above); 0: not known yet.
-        constexpr int kDevices = 16;
-        static std::atomic<std::uint32_t> capacity[kDevices];
-        int device = 0;
-        if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kDevices) {
-            (void)cudaGetLastError();
-            return cudaErrorNotSupported;
-        }
-        std::uint32_t held = capacity[device].load(std::memory_order_relaxed);
-        if (held == 0U) {
-            int processors = 0, per_processor = 0;
-            if (cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
-                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_processor, kernel, 256, 0) != cudaSuccess ||
-                processors <= 0 || per_processor <= 0) {
-                (void)cudaGetLastError();
-                return cudaErrorNotSupported;
-            }
-            held = static_cast<std::uint32_t>(processors) * static_cast<std::uint32_t>(per_processor);
-            capacity[device].store(held, std::memory_order_relaxed);
-        }
-        if (!cuda::core::visit_barrier::resident(tiles, held, 1U)) return cudaErrorNotSupported;
-        // One barrier kernel owner per process: grids of two streams (target and drafter, two sessions) could each
-        // hold blocks the other waits for. Any other stream's words keep the two launches.
-        if (!cuda::core::visit_barrier::claim(phase.barrier)) return cudaErrorNotSupported;
-        return launch_pdl(kernel, geometry.grid<dim3>(), geometry.block<dim3>(), stream, ma, a.attended, a.in, a.rows,
-                          SigmoidGatePrologue<Input>{input, a.gate_logits},
-                          Tail{a.plan, window, {store, a.output, a.tape}}, words, phase.transition);
+        return cuda::core::visit_barrier::launch_cooperative(
+            phase.barrier, kernel, geometry.grid<dim3>(), geometry.block<dim3>(), stream, ma, a.attended, a.in, a.rows,
+            SigmoidGatePrologue<Input>{input, a.gate_logits},
+            Tail{a.plan, window, {store, a.output, a.tape}}, words, phase.transition);
     };
     const auto select = [&]<class Input>(const Input* input) {
         const core::causal_conv::ResidualStore<true, false> store{a.residual};
@@ -1144,32 +1120,10 @@ cudaError_t dense_mma3_rows_grouped_site(const rows::Plan& plan, const Bf16JoinS
     if (!bf16_read_norm_join_admits(args, live, site)) return cudaErrorNotSupported;
     const auto launch_phase = [&]<bool Normalized>() {
         const auto kernel = mma_read_norm_join_kernel<Normalized>;
-        // Every CTA of the grid on the device at once (the barrier's precondition), cached per device.
-        constexpr int kDevices = 16;
-        static std::atomic<std::uint32_t> capacity[kDevices];
-        int device = 0;
-        if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kDevices) {
-            (void)cudaGetLastError();
-            return cudaErrorNotSupported;
-        }
-        std::uint32_t held = capacity[device].load(std::memory_order_relaxed);
-        if (held == 0U) {
-            int processors = 0, per_processor = 0;
-            if (cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
-                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_processor, kernel, 256, 0) != cudaSuccess ||
-                processors <= 0 || per_processor <= 0) {
-                (void)cudaGetLastError();
-                return cudaErrorNotSupported;
-            }
-            held = static_cast<std::uint32_t>(processors) * static_cast<std::uint32_t>(per_processor);
-            capacity[device].store(held, std::memory_order_relaxed);
-        }
-        if (!cuda::core::visit_barrier::resident(tiles, held, 1U)) return cudaErrorNotSupported;
-        if (!cuda::core::visit_barrier::claim(site.barrier)) return cudaErrorNotSupported;
         const cuda::core::visit_barrier::ClearingWords words{site.barrier, tiles,
                                                              cuda::core::visit_barrier::next_epoch()};
-        kernel<<<grid, block, 0, stream>>>(args, live, words, *site.read_norm);
-        return cudaGetLastError();
+        return cuda::core::visit_barrier::launch_cooperative(
+            site.barrier, kernel, grid, block, stream, args, live, words, *site.read_norm);
     };
     return site.read_norm->mix.normalized ? launch_phase.template operator()<true>()
                                           : launch_phase.template operator()<false>();

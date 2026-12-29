@@ -2,8 +2,12 @@
 
 #include <atomic>
 #include <cstddef>
+#include <mutex>
 
 #if defined(__CUDACC__)
+#include <cooperative_groups.h>
+#include <cuda/atomic>
+#include <cuda_runtime.h>
 #define STRIX_VISIT_BARRIER_HD __host__ __device__
 #else
 #define STRIX_VISIT_BARRIER_HD
@@ -16,10 +20,10 @@ namespace strix::cuda::core::visit_barrier {
 // visible, which is the ordering a launch boundary gives the split chain; each phase runs the same inline bodies, so
 // the stored bits are unchanged. One zeroed word per barrier.
 //
-// Precondition (checked on the host with `resident` before the kernel is chosen): every block of the grid is resident
+// Precondition (cooperative launch within occupancy limits): every block of the grid is resident
 // at once. A block that could only start after another one ends would never arrive and the kernel would not finish.
 // Every block crosses every barrier (no early return), and the words are zeroed before each launch, a graph replay
-// included: a stale count would let a block pass without waiting.
+// included: the counts record arrivals, while grid.sync supplies the phase boundary.
 struct Words {
     unsigned* arrived;  // [barrier], zero before the launch
     unsigned blocks;    // blocks of the grid
@@ -27,43 +31,88 @@ struct Words {
 
 [[nodiscard]] constexpr std::size_t word_count(unsigned barriers) noexcept { return barriers; }
 
-// All `blocks` run together when the device holds that many blocks of this kernel at once.
+// Capacity alone does not guarantee progress on an ordinary launch.
 [[nodiscard]] constexpr bool resident(unsigned blocks, unsigned processors, unsigned blocks_per_processor) noexcept {
     return blocks != 0U && processors != 0U && blocks_per_processor != 0U &&
            blocks <= static_cast<unsigned long long>(processors) * blocks_per_processor;
 }
 
-// Process-wide owner of the barrier kernels: the words of the one stream that may launch them. Residency is checked
-// per kernel, not against other resident work, so two barrier kernels of different streams must never co-run; the
-// first words to claim keep the right until released (the owning backend's destruction), every other caller is
-// refused and keeps its separate launches. Launches of the owner are ordered on its own stream.
-inline std::atomic<const void*>& owner() noexcept {
-    static std::atomic<const void*> words{nullptr};
-    return words;
+// Keep the allocation pinned to one ordered stream until its backend releases it.
+struct Owner {
+    std::mutex mutex;
+    const void* words{};
+    int device{};
+    const void* stream{};
+};
+inline Owner& owner() noexcept {
+    static Owner state;
+    return state;
 }
-[[nodiscard]] inline bool claim(const void* words) noexcept {
-    if (!words) return false;
-    const void* expected = nullptr;
-    return owner().compare_exchange_strong(expected, words) || expected == words;
+[[nodiscard]] inline bool claim(const void* words, int device, const void* stream) noexcept {
+    if (!words || device < 0) return false;
+    auto& state = owner();
+    const std::lock_guard lock(state.mutex);
+    if (state.words) return state.words == words && state.device == device && state.stream == stream;
+    state.words = words;
+    state.device = device;
+    state.stream = stream;
+    return true;
 }
 inline void release(const void* words) noexcept {
-    const void* expected = words;
-    if (words) (void)owner().compare_exchange_strong(expected, nullptr);
+    auto& state = owner();
+    const std::lock_guard lock(state.mutex);
+    if (state.words == words) state.words = nullptr;
 }
 
 #if defined(__CUDACC__)
+// An ordinary grid can strand a waiting CTA even if occupancy predicts a fit.
+// Decline before enqueue so callers can issue the split chain on this stream.
+template<class... KArgs, class... Args>
+inline cudaError_t launch_cooperative(const void* words, void (*kernel)(KArgs...), dim3 grid, dim3 block,
+                                      cudaStream_t stream, Args... args) {
+    int device = 0, cooperative = 0, processors = 0, per_processor = 0;
+    if (grid.y != 1U || grid.z != 1U || !stream || stream == cudaStreamPerThread) return cudaErrorNotSupported;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&cooperative, cudaDevAttrCooperativeLaunch, device) != cudaSuccess ||
+        !cooperative ||
+        cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_processor, kernel,
+                                                       static_cast<int>(block.x * block.y * block.z), 0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return cudaErrorNotSupported;
+    }
+    if (processors <= 0 || per_processor <= 0 ||
+        !resident(grid.x, static_cast<unsigned>(processors), static_cast<unsigned>(per_processor)) ||
+        !claim(words, device, stream)) return cudaErrorNotSupported;
+
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeCooperative;
+    attr.val.cooperative = 1;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.stream = stream;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    const auto status = cudaLaunchKernelEx(&cfg, kernel, static_cast<KArgs>(args)...);
+    if (status == cudaErrorCooperativeLaunchTooLarge || status == cudaErrorNotSupported) {
+        (void)cudaGetLastError();
+        return cudaErrorNotSupported;
+    }
+    return status;
+}
+
+template<class T>
+using DeviceAtomic = ::cuda::atomic_ref<T, ::cuda::thread_scope_device>;
+
 // Called by every thread of every block, with the same barrier index in the same order.
 __device__ __forceinline__ void cross(const Words& words, unsigned index) {
     __syncthreads();
     if (threadIdx.x == 0U && threadIdx.y == 0U && threadIdx.z == 0U) {
-        __threadfence();  // this block's phase stores are visible to the grid before it reports
-        atomicAdd(words.arrived + index, 1U);
-        const volatile unsigned* const arrived = words.arrived + index;
-        while (*arrived < words.blocks) {
-        }
-        __threadfence();
+        DeviceAtomic<unsigned> arrived(words.arrived[index]);
+        arrived.fetch_add(1U, ::cuda::memory_order_acq_rel);
     }
-    __syncthreads();
+    cooperative_groups::this_grid().sync();
 }
 #endif
 
@@ -81,8 +130,7 @@ __device__ __forceinline__ void cross(const Words& words, unsigned index) {
 // stopped inside a barrier could leave a partial count under that same epoch, which only happens when the kernel
 // itself faulted (a launch that fails to start touches no word), and a faulted kernel leaves the context unusable.
 // The host still zeroes the words before the next launch after any failed stage it sees (belt and braces).
-// Same residency precondition as above; and the device must not run two barrier kernels of different streams at once
-// (each could hold blocks the other waits for): claim() above.
+// Same cooperative launch and stream ownership requirements as above.
 inline constexpr unsigned kClearingWordsPerBarrier = 2U;  // 64-bit words
 [[nodiscard]] constexpr std::size_t clearing_bytes(unsigned barriers) noexcept {
     return std::size_t{barriers} * kClearingWordsPerBarrier * sizeof(unsigned long long);
@@ -112,12 +160,12 @@ struct ClearingWords {
 #if defined(__CUDACC__)
 namespace detail {
 __device__ __forceinline__ unsigned long long count_in(unsigned long long* word, unsigned epoch) {
-    unsigned long long seen = *static_cast<const volatile unsigned long long*>(word);
+    DeviceAtomic<unsigned long long> counter(*word);
+    auto seen = counter.load(::cuda::memory_order_acquire);
     for (;;) {
         const unsigned long long next = counted(seen, epoch);
-        const unsigned long long found = atomicCAS(word, seen, next);
-        if (found == seen) return next;
-        seen = found;
+        if (counter.compare_exchange_weak(seen, next, ::cuda::memory_order_acq_rel,
+                                          ::cuda::memory_order_acquire)) return next;
     }
 }
 }  // namespace detail
@@ -125,21 +173,13 @@ __device__ __forceinline__ unsigned long long count_in(unsigned long long* word,
 // Called by every thread of every block, with the same barrier index in the same order.
 __device__ __forceinline__ void cross(const ClearingWords& words, unsigned index = 0U) {
     __syncthreads();
-    if (threadIdx.x == 0U && threadIdx.y == 0U && threadIdx.z == 0U) {
-        unsigned long long* const arrived = words.words + std::size_t{index} * kClearingWordsPerBarrier;
-        unsigned long long* const passed = arrived + 1;
-        __threadfence();  // this block's phase stores are visible to the grid before it reports
-        (void)detail::count_in(arrived, words.epoch);
-        const unsigned long long complete = tagged(words.epoch, words.blocks);
-        const volatile unsigned long long* const watch = arrived;
-        while (*watch != complete) {
-        }
-        __threadfence();
-        if (detail::count_in(passed, words.epoch) == complete) {
-            *passed = 0ULL;
-            *arrived = 0ULL;
-            __threadfence();
-        }
+    const bool leader = threadIdx.x == 0U && threadIdx.y == 0U && threadIdx.z == 0U;
+    auto* const arrived = words.words + std::size_t{index} * kClearingWordsPerBarrier;
+    if (leader) (void)detail::count_in(arrived, words.epoch);
+    cooperative_groups::this_grid().sync();
+    if (leader && detail::count_in(arrived + 1, words.epoch) == tagged(words.epoch, words.blocks)) {
+        DeviceAtomic<unsigned long long>(arrived[1]).store(0ULL, ::cuda::memory_order_release);
+        DeviceAtomic<unsigned long long>(arrived[0]).store(0ULL, ::cuda::memory_order_release);
     }
     __syncthreads();
 }
