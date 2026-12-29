@@ -23,6 +23,7 @@
 //                          per active lane so the gap slot is never clobbered.
 
 #include "gguf_nano_adapter.cuh"
+#include "nano_cohort_prefill.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/session/kv.hpp"
 
@@ -80,7 +81,7 @@ public:
             throw std::logic_error("NanoCohortBackend: runner.init_multislot(slots, false) must run first");
         }
         void* host = nullptr;
-        const auto bytes = runner_.d_batch_best_id.n * sizeof(unsigned);
+        const auto bytes = std::max<std::size_t>(runner_.d_batch_best_id.n, 2U * slots_) * sizeof(unsigned);
 #ifdef __HIPCC__
         gpu::check(hipHostMalloc(&host, bytes, 0));
 #else
@@ -94,6 +95,55 @@ public:
     [[nodiscard]] std::uint32_t max_positions() const override { return max_positions_; }
     [[nodiscard]] bool supports_final_logits() const override { return false; }
     [[nodiscard]] bool prefill_emits_first() const override { return true; }
+
+    [[nodiscard]] sv::PrefillGroupCapacity prompt_group_capacity() const override {
+        return {.members = slots_, .rows = max_positions_, .member_rows = runner_.prefill_chunk,
+                .reason = "nano-single-chunk"};
+    }
+
+    void prefill_group(std::span<const sv::CohortPrompt> members) override {
+        if (last_group_count_) throw std::logic_error("Nano prefill during uncommitted verify");
+        const auto pack = plan_nano_group(members, pos_, max_positions_, runner_.prefill_chunk);
+        if (pack.segments.empty()) {
+            for (const auto& m : members) prefill_impl(m.lane, m.tokens, m.first, m.final);
+            return;
+        }
+
+        // Keep the solo arithmetic and stream order. Snapshot each result before
+        // reusing scratch, then fence once before publishing any lane metadata.
+        try {
+            std::span<const std::uint32_t> previous;
+            for (const auto& s : pack.segments) {
+                const auto ids = std::span(pack.tokens).subspan(s.offset, s.rows);
+                // Adjacent identical cold prompts can copy the same single state.
+                if (!std::ranges::equal(previous, ids)) {
+                    runner_.enqueue_recurrent_reset();
+                    enqueue_prefill_chunk(ids, &s.start);
+                    runner_.argmax_single_device(runner_.x_buf.p, runner_.d_batch_best_id.p);
+                    previous = ids;
+                }
+                auto* result = readback_.get() + 2U * s.lane;
+                gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
+                    result, runner_.d_batch_best_id.p, sizeof(unsigned),
+                    STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
+                gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
+                    result + 1, runner_.bad_flag.p, sizeof(unsigned),
+                    STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
+                copy_single_state_to_slot(s.lane, s.start, s.rows);
+            }
+            gpu::check(STRIX_NANO_COHORT_API(StreamSynchronize)(runner_.stream));
+        } catch (...) {
+            (void)STRIX_NANO_COHORT_API(StreamSynchronize)(runner_.stream);
+            throw;
+        }
+        for (const auto& s : pack.segments)
+            if (readback_[2U * s.lane + 1U]) throw std::runtime_error("Nano: non-finite grouped prefill logits");
+        for (const auto& s : pack.segments) {
+            pos_[s.lane] = s.rows;
+            prefill_top_[s.lane] = readback_[2U * s.lane];
+            has_prefill_top_[s.lane] = true;
+        }
+    }
 
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         prefill_impl(lane, tokens, first, /*compute_top=*/true);
@@ -613,6 +663,15 @@ private:
         }
     }
 
+    void enqueue_prefill_chunk(std::span<const std::uint32_t> ids, const unsigned* position) {
+        gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
+            runner_.pf.d_tok_ids->p, ids.data(), ids.size_bytes(),
+            STRIX_NANO_COHORT_API(MemcpyHostToDevice), runner_.stream));
+        gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
+            runner_.d_pos.p, position, sizeof(unsigned), STRIX_NANO_COHORT_API(MemcpyHostToDevice), runner_.stream));
+        runner_.forward_batch_device(static_cast<unsigned>(ids.size()), runner_.d_pos.p, false);
+    }
+
     void prefill_impl(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first, bool compute_top) {
         check_lane(lane);
         if (tokens.empty()) {
@@ -641,13 +700,7 @@ private:
             for (std::size_t off = 0; off < tokens.size(); off += chunk, ++chunk_idx) {
                 const auto t = static_cast<unsigned>(std::min<std::size_t>(chunk, tokens.size() - off));
                 prefill_chunk_pos_[chunk_idx] = pos;
-                gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
-                    runner_.pf.d_tok_ids->p, tokens.data() + off,
-                    t * sizeof(unsigned), STRIX_NANO_COHORT_API(MemcpyHostToDevice), runner_.stream));
-                gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
-                    runner_.d_pos.p, &prefill_chunk_pos_[chunk_idx],
-                    sizeof(unsigned), STRIX_NANO_COHORT_API(MemcpyHostToDevice), runner_.stream));
-                runner_.forward_batch_device(t, runner_.d_pos.p, false);
+                enqueue_prefill_chunk(tokens.subspan(off, t), &prefill_chunk_pos_[chunk_idx]);
                 pos += t;
             }
 

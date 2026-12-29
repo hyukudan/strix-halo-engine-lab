@@ -86,4 +86,21 @@ struct NanoPrefillPack {
     return pack;
 }
 
+// Group only complete cold prompts that each use one incumbent forward.
+// A scheduler grant is indivisible here. Never advance just a packed prefix.
+[[nodiscard]] inline NanoPrefillPack plan_nano_group(
+    std::span<const serve::CohortPrompt> members, std::span<const std::uint32_t> positions,
+    std::uint32_t max_positions, std::uint32_t chunk) {
+    if (members.size() < 2 || members.size() > positions.size()) return {};
+    std::uint64_t rows = 0;
+    for (const auto& m : members) {
+        if (!m.first || !m.final || m.reads_scores || m.tokens.empty() || m.tokens.size() > chunk ||
+            m.lane >= positions.size() || positions[m.lane] || (m.prompt_rows && m.prompt_rows != m.tokens.size()))
+            return {};
+        rows += m.tokens.size();
+        if (rows > max_positions) return {};
+    }
+    return pack_nano_prefill(members, positions, max_positions, static_cast<std::uint32_t>(rows), false);
+}
+
 } // namespace strix::nemochonk::nano_serve

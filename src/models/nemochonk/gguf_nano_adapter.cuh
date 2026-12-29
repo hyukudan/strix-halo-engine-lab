@@ -15232,12 +15232,16 @@ struct NanoRunner {
     // Reset all GDP recurrent state (S + conv history) to zero on `stream`.
     // Required on rank 0 before `window_ring::prefill`, because window 0 never calls `load`.
     void reset_recurrent_state() {
+        enqueue_recurrent_reset();
+        gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+    }
+
+    void enqueue_recurrent_reset() {
         for (auto &[l, st] : gdp_state) {
             (void)l;
             gpu::check(STRIX_GN_API(MemsetAsync)(st->memory.p, 0, st->memory.n * sizeof(float), stream));
             gpu::check(STRIX_GN_API(MemsetAsync)(st->history.p, 0, st->history.n * sizeof(float), stream));
         }
-        gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
     }
 
     // Byte size of layer `l`'s wavefront handoff for window [win_start, win_start + win_rows).

@@ -683,6 +683,7 @@ int run(int argc, char** argv) {
         cohort_cfg.context_draft = false;
         cohort_cfg.max_draft = 0U;
         cohort_cfg.prompt_slice = opts.ctx;
+        cohort_cfg.prompt_group = sv::PrefillGroupPolicy::from_process_env(sv::PrefillGroupPolicy::Mode::off);
         cohort_cfg.forward_prompts = false;
         cohort_cfg.burst_one_pass = false;
         cohort_session = std::make_unique<sv::CohortSession>(queue, *cohort_backend, std::move(cohort_cfg));
