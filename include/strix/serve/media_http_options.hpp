@@ -4,6 +4,7 @@
 
 #include <charconv>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <utility>
 #include <stdexcept>
@@ -60,7 +61,8 @@ struct Options {
 
 // Resolve request policy before worker availability. Asset existence and
 // required model inputs are checked by the eventual worker binding.
-inline Options resolve(std::string_view path, const serve::Json& body, double cuda_tau = 0.90) {
+inline Options resolve(std::string_view path, const serve::Json& body, double cuda_tau = 0.90,
+                       bool supports_cuda_video = false) {
     if (path != images && path != videos) throw Error("", "Unknown H3 route");
     if (!body.is_object()) throw Error("", "Expected a JSON object");
     Options o;
@@ -70,13 +72,13 @@ inline Options resolve(std::string_view path, const serve::Json& body, double cu
             throw Error("backend", "Expected hip or cuda");
         o.cuda = backend->as_string() == "cuda";
     }
-    if (o.video && o.cuda)
+    if (o.video && o.cuda && !supports_cuda_video)
         throw Error("backend", "CUDA video generation is unsupported", 501, "unsupported_cuda_video");
     if (o.video) {
         o.width = o.height = 256;
         o.sparse_dense_calls = 3;
     }
-    if (o.cuda) o.sparse_tau = cuda_tau;
+    if (o.cuda && !o.video) o.sparse_tau = cuda_tau;
 
     for (const auto& [key, value] : body.as_object()) {
         const auto flag = [&] {
@@ -131,7 +133,7 @@ inline Options resolve(std::string_view path, const serve::Json& body, double cu
             if (o.sparse_tau > 1) throw Error(key, "Expected a value in [0,1]");
         }
         else if ((o.cuda || o.video) && key == "sparse_dense_calls") o.sparse_dense_calls = integer(0);
-        else if (!o.cuda && key == "prompt") o.prompt = str();
+        else if ((!o.cuda || o.video) && key == "prompt") o.prompt = str();
         else if (!o.cuda && key == "serial_te") o.serial_te = flag();
         else if (!o.cuda && key == "serial_vae") o.serial_vae = flag();
         else if (o.video) {
@@ -146,7 +148,7 @@ inline Options resolve(std::string_view path, const serve::Json& body, double cu
             else if (key == "fbc_observe") o.fbc_observe = flag();
             else if (key == "fbc_threshold") o.fbc_threshold = number();
             else if (key == "sparse_kv") o.sparse_kv = choice({"full", "pruned"});
-            else throw Error(key, "Unknown or inapplicable HIP video option");
+            else throw Error(key, "Unknown or inapplicable video option");
         } else if (o.cuda) {
             if (key == "te_cache_id") o.te_cache_id = id();
             else if (key == "warmup") o.warmup = integer(0);
@@ -166,7 +168,7 @@ inline Options resolve(std::string_view path, const serve::Json& body, double cu
     if (!o.fast_sparse)
         for (const auto* field : {"sparse_tau", "sparse_dense_calls", "sparse_kv"})
             if (body.find(field)) throw Error(field, "Requires fast_sparse");
-    if (o.cuda) {
+    if (o.cuda && !o.video) {
         if (!body.find("vae")) o.vae = !o.vae_id.empty();
         if (o.vae && o.vae_id.empty()) throw Error("vae", "Requires vae_id");
         if (!body.find("png")) o.png = o.vae;
@@ -185,5 +187,19 @@ inline Options resolve(std::string_view path, const serve::Json& body, double cu
     }
     return o;
 }
+
+// Shared by request threads. Return the response body or throw Error with
+// a client-safe message and the desired HTTP status.
+struct MediaWorkerHooks {
+    std::function<serve::Json(const Options&)> generate;
+    bool supports_cuda_video = false;
+
+    serve::Json dispatch(std::string_view path, const serve::Json& body) const {
+        const auto options = resolve(path, body, 0.90, generate && supports_cuda_video);
+        if (!generate)
+            throw Error("", "No H3 generation worker is attached", 501, "h3_worker_unavailable");
+        return generate(options);
+    }
+};
 
 }  // namespace strix::h3::http

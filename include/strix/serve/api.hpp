@@ -8,6 +8,7 @@
 #include "strix/serve/health.hpp"
 #include "strix/serve/deployment.hpp"
 #include "strix/serve/media.hpp"
+#include "strix/serve/media_http_options.hpp"
 #include "strix/session/embed_rows.hpp"
 
 #include <chrono>
@@ -307,6 +308,7 @@ struct ApiConfig {
     // effective_skeleton_slots falls back cleanly to local http_slots). When unset, static
     // skeleton_cluster_slots is used.
     std::function<std::uint32_t()> skeleton_cluster_slots_provider = {};
+    h3::http::MediaWorkerHooks media_worker = {};
 };
 
 // Bind the serial CLI sampling contract to a generation service. A temperature
