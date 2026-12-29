@@ -5,6 +5,7 @@
 #include "h3/block/torch_rng.hpp"
 #include "h3/common/png.hpp"
 #include "h3/cuda/h3_cuda_backend.hpp"
+#include "h3/cuda/image_route.hpp"
 #include "h3/gemm/ref.hpp"
 #include "h3/vae/image.hpp"
 #include "strix/env_flags.hpp"
@@ -29,6 +30,9 @@ namespace c = strix::h3::cuda;
 namespace {
 
 struct Args {
+    std::string te_cache;
+    bool synthetic = false;
+    bool explicit_length = false;
     std::string dit;
     std::string vae;
     std::string output = "h3_cuda_out.png";
@@ -62,7 +66,11 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--output") a.output = val();
         else if (k == "--width") a.width = parse_u32(val());
         else if (k == "--height") a.height = parse_u32(val());
-        else if (k == "--text-len") a.text_len = parse_u32(val());
+        else if (k == "--te-cache") a.te_cache = val();
+        else if (k == "--synthetic-benchmark") a.synthetic = true;
+        else if (k == "--text-len") { a.explicit_length = true; a.text_len = parse_u32(val()); }
+        else if (k == "--prompt" || k == "--te-pack")
+            throw std::invalid_argument("use strix-h3-image --te-pack PACK --prompt TEXT and replay its text-only --te-cache FILE.h3te here");
         else if (k == "--seed") a.seed = parse_u32(val());
         else if (k == "--warmup") a.warmup = parse_u32(val());
         else if (k == "--no-vae") a.no_vae = true;
@@ -73,7 +81,7 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--save-latent") a.save_latent = val();
         else if (k == "--help") {
             std::cout << "strix-h3-image-cuda --dit DIT.safetensors [--vae VAE.safetensors] "
-                         "[--width W] [--height H] [--text-len L] [--seed N] [--warmup K] "
+                         "[--width W] [--height H] (--te-cache FILE.h3te | --synthetic-benchmark [--text-len L]) [--seed N] [--warmup K] "
                          "[--output PNG] [--save-latent PATH] [--no-vae] [--no-png] "
                          "[--fast-sparse] [--sparse-tau F] [--sparse-dense-calls N]\n";
             std::exit(0);
@@ -123,7 +131,13 @@ bool all_finite(const std::vector<float>& x) {
 
 int main(int argc, char** argv) try {
     std::cout << std::unitbuf;
-    const Args a = parse_args(argc, argv);
+    Args a = parse_args(argc, argv);
+    if (a.explicit_length && !a.synthetic)
+        throw std::invalid_argument("--text-len is only for --synthetic-benchmark");
+    const bool decode = !a.no_vae && !a.vae.empty();
+    auto route = c::image_route(a.te_cache, a.synthetic, a.text_len, decode);
+    a.text_len = static_cast<std::uint32_t>(route.tags.size());
+    const auto& tags = route.tags;
 
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
@@ -151,8 +165,9 @@ int main(int argc, char** argv) try {
               << ",\"raster_m\":" << resolved_rm
               << ",\"gemm_tile\":" << resolved_tile
               << "}\n";
-    std::cout << "{\"te_note\":\"ComfyUI qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors uses single-file format; "
-                 "using deterministic synthetic conditioning for DiT+VAE GPU benchmark\"}\n";
+    std::cout << "{\"conditioning\":\"" << (a.synthetic ? "synthetic-benchmark" : "h3te-v1-bf16")
+              << "\",\"device_euler\":" << (route.device_euler ? "true" : "false")
+              << ",\"vae_residual_rms\":" << (route.residual_rms ? "true" : "false") << "}\n";
 
     // 1. Load DiT weights onto GPU 0
     const auto t_load0 = std::chrono::steady_clock::now();
@@ -178,14 +193,13 @@ int main(int argc, char** argv) try {
               << "}\n";
     print_vram("after_dit_load");
 
-    // 2. Deterministic synthetic text conditioning [text_len][5120] -> Token Refiner (2L BF16 Tensor Core)
-    b::TorchCpuGenerator te_rng(a.seed + 1000U);
-    const auto raw_text_f32 = te_rng.randn(static_cast<std::size_t>(a.text_len) * b::kTextDim);
-    const auto raw_text_bf16 = narrow(raw_text_f32);
-    std::vector<std::int64_t> tags(a.text_len, 0);
+    if (a.synthetic) {
+        b::TorchCpuGenerator te_rng(a.seed + 1000U);
+        route.text = narrow(te_rng.randn(static_cast<std::size_t>(a.text_len) * b::kTextDim));
+    }
 
     double refine_ms = 0.0;
-    const auto refined_text = dit.refine_text(raw_text_bf16.data(), a.text_len, &refine_ms);
+    const auto refined_text = dit.refine_text(route.text.data(), a.text_len, &refine_ms);
     std::cout << "{\"stage\":\"refine_text\",\"ms\":" << refine_ms << "}\n";
 
     // 3. Initial Gaussian noise [24][H/16][W/16]
@@ -217,7 +231,7 @@ int main(int argc, char** argv) try {
     std::vector<double> step_times_ms;
     int step = 0;
     const auto t_sample0 = std::chrono::steady_clock::now();
-    const auto result = b::sample_image_steps(cfg, noise, in, strix::envcfg::h3_device_euler(),
+    const auto result = b::sample_image_steps(cfg, noise, in, route.device_euler,
         [&](const b::AvState& x, float sigma, b::ImageEulerStep* euler) {
         if (!euler) in.video_x = narrow(x.video);
         const auto plan = b::ForwardPlan::build(L, sigma, tags, b::ImageConfig::plan_policy());
@@ -254,7 +268,7 @@ int main(int argc, char** argv) try {
     }
 
     // 5. Image VAE FP16 GPU Decode (25 overlapping 256x256 tiles)
-    if (!a.no_vae && !a.vae.empty()) {
+    if (decode) {
         const auto t_vload0 = std::chrono::steady_clock::now();
         v::ImageVae vae(a.vae);
         c::CudaVaeDecoder gpu_vae(a.vae);

@@ -4,6 +4,16 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-h3-cuda-operator-host-tests)
     add_test(NAME strix-h3-cuda-operator-host-tests COMMAND strix-h3-cuda-operator-host-tests)
     set_tests_properties(strix-h3-cuda-operator-host-tests PROPERTIES LABELS "h3")
+
+    add_executable(strix-h3-cuda-route-tests tests/h3/cuda/image_route_tests.cpp)
+    target_include_directories(strix-h3-cuda-route-tests PRIVATE src include)
+    strix_target_warnings(strix-h3-cuda-route-tests)
+    add_test(NAME strix-h3-cuda-route-off COMMAND strix-h3-cuda-route-tests)
+    add_test(NAME strix-h3-cuda-route-on COMMAND strix-h3-cuda-route-tests on)
+    set_tests_properties(strix-h3-cuda-route-off PROPERTIES LABELS "h3"
+        ENVIRONMENT "STRIX_H3_DEVICE_EULER=0;STRIX_H3_CUDA_VAE_RESIDUAL_RMS=0")
+    set_tests_properties(strix-h3-cuda-route-on PROPERTIES LABELS "h3"
+        ENVIRONMENT "STRIX_H3_DEVICE_EULER=1;STRIX_H3_CUDA_VAE_RESIDUAL_RMS=1")
 endif()
 
 # MiniMax H3 Image native CUDA sm_120a backend (strictly opt-in; HIP builds untouched).
