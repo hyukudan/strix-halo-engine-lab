@@ -1,0 +1,82 @@
+#include "strix/hip/core/gdp_direct_pf.cuh"
+
+#include <algorithm>
+#include <bit>
+#include <cstdio>
+#include <random>
+#include <vector>
+
+using namespace strix::hip::core::gdp_direct;
+
+// Serial token order with the incumbent 32-lane float4 reduction tree.
+static float dot(const float *s, const float *x) {
+    float partial[32];
+    for (int i = 0; i < 32; ++i) {
+        const int end = 4 * i + 3;
+        float p = x[end] * s[end];
+        for (int j = end - 1; j >= end - 3; --j) p = std::fma(x[j], s[j], p);
+        partial[i] = p;
+    }
+    for (int d = 16; d; d /= 2)
+        for (int i = 0; i < d; ++i) partial[i] += partial[i + d];
+    return partial[0];
+}
+
+static bool check(unsigned tokens) {
+    constexpr unsigned heads = 2, head = 1;
+    std::mt19937 rng(52);
+    auto sample = [&] { return (float(rng() % 2049U) - 1024.f) / 8192.f; };
+    std::vector<float> x(tokens * heads * 704), beta(tokens * heads * 3), retain(tokens * heads);
+    for (auto &a : x) a = sample();
+    for (auto &a : beta) a = 0.5f + sample();
+    for (auto &a : retain) a = 0.85f + sample();
+    float state[64][128];
+    Row<8> rows[64];
+    for (int v = 0; v < 64; ++v)
+        for (int k = 0; k < 128; ++k) rows[v].s[k / 4 % 8][k / 32][k % 4] = state[v][k] = sample();
+
+    Pending pending[128];
+    auto fetch = [&](unsigned first) {
+        for (unsigned i = 0; i < 128; ++i)
+            pending[i].fetch(x.data(), beta.data(), retain.data(), first, std::min(8U, tokens - first), i, heads,
+                             head);
+    };
+    fetch(0);
+    Stage stage;
+    for (unsigned first = 0; first < tokens; first += 8) {
+        for (unsigned i = 0; i < 128; ++i) pending[i].publish(stage, i);
+        if (first + 8 < tokens)
+            fetch(first + 8);
+        for (unsigned t = first; t < std::min(tokens, first + 8); ++t) {
+            const unsigned h = t * heads + head;
+            const float *q = x.data() + h * 704;
+            for (int v = 0; v < 64; ++v) {
+                auto &s = state[v];
+                for (auto &a : s) a *= retain[h];
+                for (unsigned r = 0; r < 3; ++r) {
+                    const float *key = q + 128 * (r + 1);
+                    const float d = (q[512 + r * 64 + unsigned(v)] - dot(s, key)) * beta[h * 3 + r];
+                    for (int k = 0; k < 128; ++k) s[k] = std::fma(key[k], d, s[k]);
+                }
+                const float y = rows[v].step(stage, int(t - first), v, 0);
+                if (std::bit_cast<unsigned>(y) != std::bit_cast<unsigned>(dot(s, q)))
+                    return false;
+                for (int k = 0; k < 128; ++k)
+                    if (std::bit_cast<unsigned>(s[k]) !=
+                        std::bit_cast<unsigned>(rows[v].s[k / 4 % 8][k / 32][k % 4]))
+                        return false;
+            }
+        }
+    }
+    return true;
+}
+
+int main() {
+    for (unsigned t : {1U, 7U, 8U, 9U, 32U}) {
+        if (!check(t)) {
+            std::fprintf(stderr, "GDP recurrence mismatch T=%u\n", t);
+            return 1;
+        }
+        std::printf("GDP bitwise CPU parity T=%u\n", t);
+    }
+}
