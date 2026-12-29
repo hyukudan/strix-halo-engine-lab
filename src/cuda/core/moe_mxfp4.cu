@@ -10,6 +10,20 @@ namespace {
 using namespace ::strix::moe_core::microscaled_r1::cuda_body;
 using Operand = packed::PackedOperand<packed::MatrixFormat::mxfp4>;
 
+// Encode the selected device pass in kernel metadata. Numeric binary/PTX
+// versions cannot distinguish generic 120 from 120a, including after JIT.
+// Never launch this kernel or cache its attributes across devices.
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+__global__ void __launch_bounds__(128) fast_image_marker() {}
+#else
+__global__ void __launch_bounds__(64) fast_image_marker() {}
+#endif
+
+bool valid_act_range(const Mxfp4Routes& v) {
+    return !v.act_capacity || (v.entry_end <= v.entries && v.entry_begin < v.entry_end &&
+                               v.entry_end - v.entry_begin <= v.act_capacity);
+}
+
 bool mxfp4_fast_pipe_enabled() {
     static const bool enabled = ::strix::envcfg::strict_flag("STRIX_CUDA_MXFP4_FAST_PIPE", true);
     return enabled;
@@ -301,8 +315,11 @@ __global__ void grouped(const __grid_constant__ View v) {
         if (v.begins[group] + offset >= v.begins[group+1]) return;
     }
     if (group >= *v.counts) return;
-    const unsigned id = v.experts[group];
-    const unsigned slot = Direct ? 0U : v.slot_of ? unsigned(v.slot_of[id]) : id;
+    unsigned slot = 0;
+    if constexpr (!Direct) {
+        const unsigned id = v.experts[group];
+        slot = v.slot_of ? unsigned(v.slot_of[id]) : id;
+    }
     const unsigned size = v.hidden * v.inter;
     const auto* base = v.arena + size_t(slot) * 3 * Operand::row_bytes(size);
     Plane w{base + (Gate ? 0 : size/2), base + 3*size/2 + (Gate ? 0 : size/32)};
@@ -350,6 +367,15 @@ __global__ void grouped(const __grid_constant__ View v) {
 }
 } // namespace
 
+cudaError_t check_mxfp4_fast_image() {
+    cudaFuncAttributes attr{};
+    const auto status = cudaFuncGetAttributes(&attr, fast_image_marker);
+    if (status == cudaErrorNoKernelImageForDevice || status == cudaErrorInvalidDeviceFunction)
+        return cudaErrorNotSupported;
+    if (status != cudaSuccess) return status;
+    return attr.maxThreadsPerBlock == 128 ? cudaSuccess : cudaErrorNotSupported;
+}
+
 // The input is independent of route residency. Pack it once after export,
 // then reuse it for both the resident and the remaining contributions.
 cudaError_t pack_mxfp4_decode_input(Mxfp4Routes v, cudaStream_t st) {
@@ -357,6 +383,7 @@ cudaError_t pack_mxfp4_decode_input(Mxfp4Routes v, cudaStream_t st) {
         reinterpret_cast<uintptr_t>(v.packed_x)%4 || !v.hidden || v.hidden%64 ||
         !v.inter || v.inter%128 || v.hidden%128 || v.first || v.entry_begin || v.act_capacity)
         return cudaErrorInvalidValue;
+    if (auto status = check_mxfp4_fast_image(); status != cudaSuccess) return status;
     pack_rows<true><<<v.input_rows,128,0,st>>>(v);
     return cudaGetLastError();
 }
@@ -366,6 +393,7 @@ cudaError_t enqueue_mxfp4_subset(const Mxfp4Subset& v, cudaStream_t st) {
         !v.packed_x || !v.entries || !v.input_rows || v.act_capacity || v.first || v.entry_begin ||
         !v.hidden || !v.inter || v.hidden%256 || v.inter%256 || reinterpret_cast<uintptr_t>(v.arena)%16)
         return cudaErrorInvalidValue;
+    if (auto status = check_mxfp4_fast_image(); status != cudaSuccess) return status;
     const bool pipe = mxfp4_fast_pipe_enabled();
     if (pipe) grouped<true,true,false,false,true,Mxfp4Subset,true><<<dim3(v.inter/64,v.groups),128,0,st>>>(v);
     else grouped<true,true,false,false,true,Mxfp4Subset,false><<<dim3(v.inter/64,v.groups),128,0,st>>>(v);
@@ -378,10 +406,13 @@ cudaError_t enqueue_mxfp4_subset(const Mxfp4Subset& v, cudaStream_t st) {
 }
 
 cudaError_t enqueue_mxfp4_stage(Mxfp4Routes v, cudaStream_t st, bool fast, bool gate, bool direct) {
-    if (!v.arena || !v.input || !v.hidden || !v.inter || v.hidden%64 || v.inter%64)
+    if (!v.arena || !v.hidden || !v.inter || v.hidden%64 || v.inter%64 ||
+        !v.counts || !v.begins || !v.slots || !v.act || (!direct && !v.experts) ||
+        (gate ? (!v.input || !v.rows) : !v.raw) || !valid_act_range(v) || v.first == ~0U)
         return cudaErrorInvalidValue;
-    if (!direct && (!v.experts || !v.counts))
-        return cudaErrorInvalidValue;
+    if (fast) {
+        if (auto status = check_mxfp4_fast_image(); status != cudaSuccess) return status;
+    }
     const unsigned blocks = (gate ? v.inter : v.hidden) / (fast ? 64 : 4);
     const bool vec_pipe = fast && mxfp4_fast_pipe_enabled() &&
                           (v.hidden % 128U == 0U) && (v.inter % 128U == 0U) &&
@@ -427,8 +458,10 @@ cudaError_t enqueue_mxfp4_squared_row(Mxfp4Routes v, cudaStream_t st) {
 cudaError_t enqueue_mxfp4(Mxfp4Routes v, cudaStream_t st, bool fast) {
     if (!v.groups || !v.hidden || !v.inter || v.hidden%64 || v.inter%64 || !v.input)
         return cudaErrorInvalidValue;
-    if (v.act_capacity && (v.entry_end > v.entries || v.entry_end <= v.entry_begin ||
-                           v.entry_end - v.entry_begin > v.act_capacity)) return cudaErrorInvalidValue;
+    if (!valid_act_range(v)) return cudaErrorInvalidValue;
+    if (fast) {
+        if (auto status = check_mxfp4_fast_image(); status != cudaSuccess) return status;
+    }
     const bool pipe = mxfp4_fast_pipe_enabled();
     const bool vec_aligned = pipe && (v.hidden % 128U == 0U) && (v.inter % 128U == 0U) &&
                              (reinterpret_cast<uintptr_t>(v.arena) % 16U == 0U);
@@ -540,12 +573,11 @@ __global__ void grouped_ptrs_kernel(
     Plane w{base + (Gate ? 0 : size/2), base + 3*size/2 + (Gate ? 0 : size/32)};
     const unsigned out = (blockIdx.x * 4 + threadIdx.x/32) * (Fast ? 16 : 1);
     const unsigned end = v.begins[group + 1];
-    const bool aligned = (reinterpret_cast<std::uintptr_t>(base) & 15U) == 0U;
     for (unsigned i = v.begins[group]; i < end; i += 8) {
         if constexpr (Fast) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
             if constexpr (VecPipe) {
-                if (aligned) {
+                if ((reinterpret_cast<std::uintptr_t>(base) & 15U) == 0U) {
                     if (end - i > 8U && end - i <= 32U) {
                         if (end - i <= 16U) mma_tile<Gate, Packed, true, 2, 4>(v, w, i, end, out);
                         else mma_tile<Gate, Packed, true, 4, 4>(v, w, i, end, out);
@@ -595,8 +627,12 @@ cudaError_t enqueue_mxfp4_ptrs(
     cudaStream_t st,
     bool fast) {
     if (!expert_ptrs || !v.groups || !v.hidden || !v.inter || v.hidden % 64 || v.inter % 64 ||
-        !v.input || !experts)
+        !v.input || !experts || !v.counts || !v.experts || !v.begins || !v.rows ||
+        !v.slots || !v.act || !v.raw || v.act_capacity || v.entry_begin || v.entry_end)
         return cudaErrorInvalidValue;
+    if (fast) {
+        if (auto status = check_mxfp4_fast_image(); status != cudaSuccess) return status;
+    }
     const unsigned tile = fast ? 64 : 4;
     const dim3 gate(v.inter / tile, v.groups), down(v.hidden / tile, v.groups);
     const bool vec_pipe = fast && mxfp4_fast_pipe_enabled() &&
