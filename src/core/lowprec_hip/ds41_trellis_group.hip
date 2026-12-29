@@ -174,36 +174,42 @@ struct TrellisGroupRunner::Impl {
     mutable std::map<GroupKey, strix_grouped_gemv_plan> group_plans;
     strix_status grouped(const std::vector<const TrellisSite*>& sites, const float* x, std::size_t x_stride, float* y,
                          std::size_t y_stride, std::uint32_t rows, bool query, std::uint64_t* bytes) const {
-        std::vector<strix_weights> w(sites.size());
-        for (std::size_t g = 0; g < sites.size(); ++g) w[g] = static_cast<strix_weights>(sites[g]->weights);
+        // Warm plans already own their bindings. Gather handles once only if a chunk needs a descriptor.
+        std::vector<strix_weights> w;
         for (std::uint32_t begin = 0; begin < rows; begin += 8U) {
             const std::uint32_t n = std::min(8U, rows - begin);
-            strix_grouped_gemv_desc d{};
-            d.struct_size = sizeof(d);
-            d.abi_version = STRIX_TRELLIS_ABI_VERSION;
-            d.weights = w.data();
-            d.group_count = w.size();
-            d.rows = n;
-            d.input = x + std::size_t{begin} * x_stride;
-            d.input_row_stride = x_stride;
-            d.input_group_stride = I;
-            d.input_buffer_bytes = ((std::uint64_t{n} - 1U) * x_stride + std::uint64_t{groups} * I) * 4U;
-            d.output = y + std::size_t{begin} * y_stride;
-            d.output_row_stride = y_stride;
-            d.output_group_stride = N;
-            d.output_buffer_bytes = ((std::uint64_t{n} - 1U) * y_stride + std::uint64_t{groups} * N) * 4U;
-            d.flags = STRIX_GEMV_ROW_INVARIANT_R1;
-            if (query) {
-                std::uint64_t b = 0;
-                const auto s = strix_grouped_gemv_workspace_bytes(context, &d, &b);
-                if (s != STRIX_SUCCESS) return s;
-                *bytes = std::max(*bytes, b);
-                continue;
-            }
-            const GroupKey key{reinterpret_cast<std::uintptr_t>(w[0]), reinterpret_cast<std::uintptr_t>(d.input),
-                               reinterpret_cast<std::uintptr_t>(d.output), x_stride, y_stride, n};
-            auto it = group_plans.find(key);
+            const auto* input = x + std::size_t{begin} * x_stride;
+            auto* output = y + std::size_t{begin} * y_stride;
+            const GroupKey key{reinterpret_cast<std::uintptr_t>(static_cast<strix_weights>(sites[0]->weights)),
+                               reinterpret_cast<std::uintptr_t>(input), reinterpret_cast<std::uintptr_t>(output), x_stride, y_stride, n};
+            auto it = query ? group_plans.end() : group_plans.find(key);
             if (it == group_plans.end()) {
+                if (w.empty()) {
+                    w.reserve(sites.size());
+                    for (const auto* site : sites) w.push_back(static_cast<strix_weights>(site->weights));
+                }
+                strix_grouped_gemv_desc d{};
+                d.struct_size = sizeof(d);
+                d.abi_version = STRIX_TRELLIS_ABI_VERSION;
+                d.weights = w.data();
+                d.group_count = w.size();
+                d.rows = n;
+                d.input = input;
+                d.input_row_stride = x_stride;
+                d.input_group_stride = I;
+                d.input_buffer_bytes = ((std::uint64_t{n} - 1U) * x_stride + std::uint64_t{groups} * I) * 4U;
+                d.output = output;
+                d.output_row_stride = y_stride;
+                d.output_group_stride = N;
+                d.output_buffer_bytes = ((std::uint64_t{n} - 1U) * y_stride + std::uint64_t{groups} * N) * 4U;
+                d.flags = STRIX_GEMV_ROW_INVARIANT_R1;
+                if (query) {
+                    std::uint64_t b = 0;
+                    const auto s = strix_grouped_gemv_workspace_bytes(context, &d, &b);
+                    if (s != STRIX_SUCCESS) return s;
+                    *bytes = std::max(*bytes, b);
+                    continue;
+                }
                 hipStreamCaptureStatus capture{};
                 check(hipStreamIsCapturing(stream, &capture), "grouped plan capture check");
                 if (capture != hipStreamCaptureStatusNone)
