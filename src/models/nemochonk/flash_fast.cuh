@@ -23,6 +23,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/core/screen_head_iu4_device.cuh"
 #include "strix/models/nemochonk/flash_screen_head_bind.hpp"
+#include "strix/models/nemochonk/flash_w2_pair_runtime.hpp"
 #include "strix/moe/overlap_partition.hpp"
 #include "strix/pair/int8_g256_wire.hpp"
 #include "strix/moe/shared_expert_partition.hpp"
@@ -2644,7 +2645,10 @@ struct FastLayer {
 };
 
 // Resident planar MXFP4+E8M0 slice for uncompacted layers (256 experts/rank in EP2)
+namespace w2_pair = flash_w2_pair_sparse;
+
 struct PlanarResidentLayer {
+    w2_pair::Runtime pairs;
     std::unique_ptr<gpu::Buffer<std::uint8_t>> bytes;
     unsigned first_expert = 0;
     unsigned count = 0;
@@ -3609,6 +3613,41 @@ private:
                 throw std::invalid_argument("flash_fast: MTP requires moe-36.bin in experts descriptor/dir");
             init_mtp(layer_paths[36], std::min<unsigned>(mtp_drafts + 1U, 4U), full_geom);
         }
+
+        // Allocate optional planes only after the incumbent and drafter are resident.
+        if (envcfg::flash_w2_pair_sparse() && kHidden == w2_pair::H && kLatent == w2_pair::D &&
+            kTopK == w2_pair::top_k && kExperts == w2_pair::E) {
+            const auto prepare = [&](PlanarResidentLayer &pl) {
+                if (!pl.pairs.prepare_shard(pl.first_expert, pl.count, pl.stride, pl.bytes->p))
+                    return false;
+                expert_res_bytes_ += pl.count * w2_pair::Binding::expert_bytes;
+                return true;
+            };
+            unsigned ready = 0;
+            for (auto &pl : planar_slots_) {
+                if (!pl) continue;
+                if (!prepare(*pl)) break;
+                ++ready;
+            }
+            const bool draft = mtp_ && ready == planar_slots_.size() - n_compact_ && prepare(*mtp_->experts);
+            std::fprintf(stderr, "flash-fast rank %u: W2 pair resident layers %u, MTP %u\n",
+                         rank_, ready, unsigned(draft));
+        }
+    }
+
+    // Single-token only. Both producers write scaled, weighted slots for the same reduction.
+    void decode_planar_w2(const PlanarResidentLayer &pl) {
+        const auto view = pl.pairs.view(1, first_expert_);
+        hipError_t status = hipSuccess;
+        if (view.experts == expert_count_ &&
+            w2_pair::try_launch_routed(view, first_expert_, d_moe_ids_, kTopK, d_moe_act_,
+                                       d_moe_slots_, d_moe_wts_, kRoutedScale, stream_, status)) {
+            gpu::check(status);
+            return;
+        }
+        k_planar_w2_routed_kernel<4><<<dim3((kLatent + 3U) / 4U, kTopK), 128, 0, stream_>>>(
+            pl.bytes->p, pl.stride, d_moe_ids_, first_expert_, expert_count_,
+            d_moe_act_, d_moe_slots_, kHidden, kLatent, kRoutedScale, d_moe_wts_);
     }
 
     void init_mtp(const std::string &moe36_path, unsigned max_bm, const rc::Geometry &full_geom) {
@@ -5605,9 +5644,7 @@ private:
                         k_planar_w1_routed_kernel<4><<<dim3((kHidden + 3U) / 4U, kTopK), 128, 0, stream_>>>(
                             pl.bytes->p, pl.stride, d_moe_ids_, first_expert_, expert_count_,
                             d_z_, d_moe_act_, kLatent, kHidden, kClamp);
-                        k_planar_w2_routed_kernel<4><<<dim3((kLatent + 3U) / 4U, kTopK), 128, 0, stream_>>>(
-                            pl.bytes->p, pl.stride, d_moe_ids_, first_expert_, expert_count_,
-                            d_moe_act_, d_moe_slots_, kHidden, kLatent, kRoutedScale, d_moe_wts_);
+                        decode_planar_w2(pl);
                     }
                     reduce_routed_slots_kernel<<<(kLatent + 255U) / 256U, 256, 0, stream_>>>(
                         d_moe_slots_, d_moe_ids_, first_expert_, expert_count_, kTopK, d_moe_mixed_, kLatent);
@@ -5975,9 +6012,7 @@ private:
         k_planar_w1_routed_kernel<4><<<dim3((kHidden + 3U) / 4U, kTopK), 128, 0, stream_>>>(
             pl.bytes->p, pl.stride, d_moe_ids_, first_expert_, expert_count_,
             d_z_, d_moe_act_, kLatent, kHidden, kClamp);
-        k_planar_w2_routed_kernel<4><<<dim3((kLatent + 3U) / 4U, kTopK), 128, 0, stream_>>>(
-            pl.bytes->p, pl.stride, d_moe_ids_, first_expert_, expert_count_,
-            d_moe_act_, d_moe_slots_, kHidden, kLatent, kRoutedScale, d_moe_wts_);
+        decode_planar_w2(pl);
         reduce_routed_slots_kernel<<<(kLatent + 255U) / 256U, 256, 0, stream_>>>(
             d_moe_slots_, d_moe_ids_, first_expert_, expert_count_, kTopK, d_moe_mixed_, kLatent);
         if (shared_needs_ar() || world_ <= 1) {

@@ -46,6 +46,10 @@ int main(int argc, char**) {
     for (std::size_t i = 0; i < src.size(); ++i)
         src[i] = std::uint8_t((i * 73 + i / 37) % 255);
     check(!runtime.view(1, 0).codes);
+    constexpr auto stride = 2 * W2::expert_bytes;
+    check(!runtime.prepare_shard(7, 1, stride - 1, src.data()));
+    check(!runtime.prepare_shard(flash::E - 1, 2, stride, src.data()));
+    if (argc > 1) check(!runtime.prepare_shard(7, 1, stride, src.data()));
     const bool ready = runtime.prepare(7, src);
     if (argc > 1) {
         check(!ready && !runtime.view(1, 7).codes);
@@ -66,6 +70,18 @@ int main(int argc, char**) {
             }
         }
     }
+    std::vector<std::uint8_t> resident(2 * stride, 255);
+    std::copy(src.begin(), src.end(), resident.begin() + W2::expert_bytes);
+    std::fill(resident.begin() + stride + W2::expert_bytes, resident.end(), 42);
+    check(runtime.prepare_shard(7, 2, stride, resident.data()));
+    const auto shard = runtime.view(1, 7);
+    check(shard.experts == 2 && !runtime.view(2, 7).codes && !runtime.view(1, 8).codes);
+    check(shard.exponents == shard.codes + 2 * W2::code_bytes);
+    check(shard.codes[0] == (src[0] % 16 + (src[8] % 16) * 16));
+    check(shard.exponents[0] == src[W2::code_bytes]);
+    check(shard.expert(1).codes[0] == 0xaa && shard.expert(1).exponents[0] == 42);
+    resident.back() = 255;
+    check(!runtime.prepare_shard(7, 2, stride, resident.data()) && !runtime.view(1, 7).codes);
     check(!runtime.prepare(7, {}) && !runtime.view(1, 7).codes);
     check(!runtime.prepare(flash::E, src));
     check(runtime.prepare(0, src));
