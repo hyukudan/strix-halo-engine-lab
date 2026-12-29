@@ -1,5 +1,8 @@
 #include "strix/models/nemochonk/nano_launch_defaults.hpp"
 
+#include "strix/env_flags.hpp"
+#include "strix/spec/lookup/history_copy.hpp"
+
 #include <cassert>
 
 using namespace strix::nemochonk::nano_launch;
@@ -15,6 +18,26 @@ void rejects(F fn) {
 }
 
 int main() {
+    for (const char* value : {"", "0", "1"}) {
+        for (auto name : {"STRIX_NANO_GDP_FUSE_VERIFY", "STRIX_NANO_EP2_GRAPH_T8", "STRIX_NANO_COPY_NGRAM"}) {
+#ifdef _WIN32
+            if (_putenv_s(name, value)) throw std::runtime_error(name);
+#else
+            if (*value ? setenv(name, value, 1) : unsetenv(name)) throw std::runtime_error(name);
+#endif
+        }
+        const bool enabled = *value != '0';
+        assert(strix::envcfg::nano_gdp_fuse_verify() == enabled);
+        assert(strix::envcfg::nano_ep2_graph_t8() == enabled);
+        assert(strix::envcfg::nano_copy_ngram() == enabled);
+    }
+    strix::lookup::HistoryCopyRing history;
+    const unsigned ids[] = {1,2,3,4,5,6,7,8,42,1,2,3,4,5,6,7};
+    history.append(ids);
+    const auto hit = strix::lookup::propose_history_copy(history, 8, 1);
+    assert(hit.count == 1 && hit.tokens[0] == 42);
+    assert(!strix::lookup::propose_history_copy(history, 9, 1).count);
+
     constexpr auto hip = Backend::hip;
     constexpr auto cuda = Backend::cuda;
     constexpr auto gib = 1ULL << 30;
@@ -31,11 +54,16 @@ int main() {
     for (auto tier : {"exact", "fast", "turbo"}) {
         const auto defaults = mtp_defaults(tier, 1, false, false, 0);
         assert(defaults.discover && defaults.depth_if_loaded == 1);
-        assert(!mtp_defaults(tier, 2, false, false, 0).discover);
+        assert(mtp_defaults(tier, 2, false, false, 0).discover);
+        assert(mtp_defaults(tier, 4, false, false, 0).depth_if_loaded == 1);
+        assert(mtp_defaults(tier, 1, true, true, 3).depth_if_loaded == 0);
         assert(!mtp_defaults(tier, 1, true, false, 0).discover);
         assert(!mtp_defaults(tier, 1, false, true, 0).discover);
         assert(mtp_defaults(tier, 1, false, true, 3).depth_if_loaded == 3);
     }
+    static_assert(!mtp_defaults("exact", 8, false, false, 0).discover);
+    static_assert(mtp_defaults("fast", 8, false, false, 0).discover);
+    static_assert(mtp_defaults("turbo", 64, false, false, 0).depth_if_loaded == 1);
     validate_drafts("fast", 1, 5);
     validate_drafts("exact", 8, 0);
     validate_drafts("exact", 4, 1);

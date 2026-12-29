@@ -282,6 +282,25 @@ Environment variables whose names contain `TRACE`, `DUMP`, `DEBUG`, `LOG`, `PROB
 | `STRIX_DPP_REDUCE` | OFF | Exact DPP exchanges in guarded Qwen reductions. | Try ON on RDNA GPUs with DPP; leave OFF elsewhere. |
 | `STRIX_MINIMAX_GU4_SCALAR` | ON | Exact MiniMax gu4 MoE expert addressing. OFF builds the former reader. | - |
 
+## NemoChonk Nano GGUF
+
+The CLI and serial HTTP worker discover `mtp-*.gguf` in the model's `mtp/` directory,
+a sibling `mtp/` directory, or the model directory, in that order. Use `--mtp <path>`
+to select a sidecar or `--target-only` / `--no-mtp` to skip loading it. The default
+depth is one. CLI exact mode admits up to four drafting slots (eight verify rows).
+HTTP with `--slots` greater than one still runs target-only because its cohort
+scheduler advances one token per lane. Explicit `--mtp` requires serial HTTP.
+
+Single-device K=1 requests try an eight-token history match before the learned
+predictor. Both routes run target verification. Set `STRIX_NANO_COPY_NGRAM=0`
+to skip lookup. CLI decode profiling and speculative timing use the learned predictor.
+Decode graphs default on (`--no-graph`), including eligible EP2 batches through
+eight rows (`STRIX_NANO_EP2_GRAPH_T8=0` restores the four-row limit).
+Split KV defaults on in fast and turbo (`STRIX_NANO_SPLIT_KV=0`). Exact mode
+forbids it because it changes reduction order. Single-request CUDA turbo enables
+fused GDP verification (`STRIX_NANO_GDP_FUSE_VERIFY=0`). The token-changing
+`STRIX_NANO_IU4_T3T4=1` experiment remains opt-in.
+
 ## Environment index
 
 Generated from [optimizations.json](optimizations.json). The area is inferred from the name.

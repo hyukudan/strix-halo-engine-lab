@@ -139,6 +139,9 @@ public:
             const auto t_start = Clock::now();
             runner_.reset_recurrent_state();
 
+            const bool copy = runner_.mtp_drafter && strix::envcfg::nano_copy_ngram();
+            strix::lookup::HistoryCopyRing history;
+            if (copy) history.append(job.prompt);
             unsigned pos = 0U;
             const unsigned chunk = std::max(1U, runner_.prefill_chunk);
             for (std::size_t off = 0; off < job.prompt.size(); off += chunk) {
@@ -154,6 +157,7 @@ public:
                 gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner_.d_pos.p, &pos, sizeof(unsigned),
                                                      STRIX_NANO_SERVE_API(MemcpyHostToDevice), runner_.stream));
                 runner_.forward_batch_device(t, runner_.d_pos.p, false);
+                if (runner_.mtp_drafter) runner_.warm_mtp_chunk(pos, t);
                 pos += t;
             }
 
@@ -175,22 +179,31 @@ public:
                 return std::find(job.stop_tokens.begin(), job.stop_tokens.end(), tok) != job.stop_tokens.end();
             };
 
-            std::uint32_t emitted = next_id;
-            ++stats.generated_tokens;
-            ++stats.cycles;
             stats.finish = "length";
-
-            if (job.on_tokens && !job.on_tokens(std::span<const std::uint32_t>(&emitted, 1))) {
-                stats.finish = "cancelled";
-            } else if (is_stop(emitted)) {
-                stats.finish = "stop";
-            } else if (pos >= context_) {
-                stats.finish = "context";
-            }
-
-            for (std::uint32_t step = 1;
-                 stats.finish == "length" && step < job.max_tokens && pos < context_;
-                 ++step) {
+            auto emit = [&](std::uint32_t tok) {
+                ++stats.generated_tokens;
+                next_id = tok;
+                if (job.on_tokens && !job.on_tokens(std::span<const std::uint32_t>(&tok, 1)))
+                    stats.finish = "cancelled";
+                else if (is_stop(tok)) stats.finish = "stop";
+                else if (pos >= context_) stats.finish = "context";
+            };
+            ++stats.cycles;
+            emit(next_id);
+            while (stats.finish == "length" && stats.generated_tokens < job.max_tokens && pos < context_) {
+                ++stats.cycles;
+                if (runner_.mtp_drafter && context_ - pos >= 2U && job.max_tokens - stats.generated_tokens >= 2U) {
+                    unsigned target[2];
+                    const bool accepted = verify_one(pos, next_id, target, copy ? &history : nullptr);
+                    if (copy && accepted) history.append(target[0]);
+                    ++pos;
+                    emit(target[0]);
+                    if (accepted && stats.finish == "length") {
+                        ++pos;
+                        emit(target[1]);
+                    }
+                    continue;
+                }
                 gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner_.pf.d_tok_ids->p, &next_id, sizeof(unsigned),
                                                      STRIX_NANO_SERVE_API(MemcpyHostToDevice), runner_.stream));
                 gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner_.d_pos.p, &pos, sizeof(unsigned),
@@ -209,19 +222,9 @@ public:
                 gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(&bad, runner_.bad_flag.p, sizeof(unsigned),
                                                      STRIX_NANO_SERVE_API(MemcpyDeviceToHost), runner_.stream));
                 gpu::check(STRIX_NANO_SERVE_API(StreamSynchronize)(runner_.stream));
-                if (bad) throw std::runtime_error("non-finite logits at decode step " + std::to_string(step));
-
+                if (bad) throw std::runtime_error("non-finite logits at decode step " + std::to_string(stats.generated_tokens));
                 ++pos;
-                ++stats.generated_tokens;
-                ++stats.cycles;
-                emitted = next_id;
-                if (job.on_tokens && !job.on_tokens(std::span<const std::uint32_t>(&emitted, 1))) {
-                    stats.finish = "cancelled";
-                } else if (is_stop(emitted)) {
-                    stats.finish = "stop";
-                } else if (pos >= context_) {
-                    stats.finish = "context";
-                }
+                emit(next_id);
             }
 
             stats.decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_decode).count();
@@ -237,6 +240,45 @@ public:
     [[nodiscard]] bool failed() const noexcept { return failed_.load(std::memory_order_acquire); }
 
 private:
+    bool verify_one(unsigned pos, unsigned token, unsigned (&target)[2],
+                    strix::lookup::HistoryCopyRing* history) {
+        auto& r = runner_;
+        const unsigned prev = pos - 1U;
+        unsigned draft, bad;
+        auto upload = [&](unsigned* dst, const unsigned& value) {
+            gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(dst, &value, sizeof(unsigned),
+                       STRIX_NANO_SERVE_API(MemcpyHostToDevice), r.stream));
+        };
+        auto download = [&](unsigned* dst, const unsigned* src, size_t bytes) {
+            gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(dst, src, bytes,
+                       STRIX_NANO_SERVE_API(MemcpyDeviceToHost), r.stream));
+        };
+        upload(r.d_token_id.p, token);
+        upload(r.d_pos.p, prev);
+        if (!history || !r.try_history_copy(*history, token, false)) {
+            auto round = [&]() { r.mtp_round_body(1U, false); };
+            if (r.use_graph) r.mtp_graphs[1].launch(r.stream, round);
+            else round();
+        }
+        download(&draft, r.d_draft_ids.p, sizeof(draft));
+        download(target, r.d_batch_best_id.p, sizeof(target));
+        download(&bad, r.bad_flag.p, sizeof(bad));
+        gpu::check(STRIX_NANO_SERVE_API(StreamSynchronize)(r.stream));
+        if (bad) throw std::runtime_error("non-finite logits during MTP verify");
+
+        const bool accepted = draft == target[0];
+        if (!accepted) r.restore_gdp_snap(0U);
+        else {
+            // The accepted draft also needs a KV entry before the next round.
+            upload(r.d_pos.p, pos);
+            r.warm_mtp_kv_batch(1U, r.pf.d_tok_ids->p + 1U, r.pf.h_all->p, r.d_pos.p, false);
+        }
+        const float* h = r.pf.h_all->p + (accepted ? r.cfg.hidden : 0U);
+        gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(r.mtp_prev_h.p, h, r.cfg.hidden * sizeof(float),
+                   STRIX_NANO_SERVE_API(MemcpyDeviceToDevice), r.stream));
+        return accepted;
+    }
+
     gn::NanoRunner& runner_;
     std::uint64_t context_;
     std::uint32_t eos_id_;
@@ -260,6 +302,8 @@ struct ServeOptions {
     unsigned screen_bits = 0;
     int device = 0;
     bool use_graph = true;
+    bool no_mtp = false;
+    std::string mtp_path;
     bool prefill_chunk_set = false;
     bool dense_fmt_set = false;
     bool head_fmt_set = false;
@@ -286,6 +330,8 @@ void print_usage(std::ostream& out) {
         << "  --head-fmt <fmt>          Output head format override\n"
         << "  --screen-bits <n>         Screened head bits override\n"
         << "  --device <idx>            GPU device index (default: 0)\n"
+        << "  --mtp <path>              Override auto-discovered serial MTP sidecar (K=1)\n"
+        << "  --no-mtp, --target-only   Disable MTP loading and drafting\n"
         << "  --no-graph                Disable HIP/CUDA decode graph capture\n"
         << "  --api-key-file <path>     Optional bearer API key file\n";
 }
@@ -323,6 +369,8 @@ ServeOptions parse_args(int argc, char** argv) {
         else if (arg == "--head-fmt") { opts.head_fmt = gn::parse_head_fmt(next()); opts.head_fmt_set = true; }
         else if (arg == "--screen-bits") { opts.screen_bits = static_cast<unsigned>(std::stoul(next())); opts.screen_bits_set = true; }
         else if (arg == "--device") opts.device = std::stoi(next());
+        else if (arg == "--mtp") opts.mtp_path = next();
+        else if (arg == "--no-mtp" || arg == "--target-only") opts.no_mtp = true;
         else if (arg == "--no-graph") opts.use_graph = false;
         else if (arg == "--api-key-file") opts.api_key_file = next();
         else if (arg == "--help" || arg == "-h") {
@@ -349,7 +397,10 @@ ServeOptions parse_args(int argc, char** argv) {
     } else {
         throw std::invalid_argument("invalid --profile (expected exact|fast|turbo): " + opts.profile);
     }
-    nano_launch::validate_drafts(opts.profile, opts.slots, /*target-only*/ 0U);
+    // CohortSession advances each lane by exactly one token per scheduler step.
+    if (opts.no_mtp) opts.mtp_path.clear();
+    if (opts.slots > 1U && !opts.mtp_path.empty())
+        throw std::invalid_argument("--mtp requires serial HTTP (--slots 1)");
 
     if (!opts.model_dir.empty()) {
         auto found = gn::discover_gguf_shards(opts.model_dir);
@@ -358,6 +409,10 @@ ServeOptions parse_args(int argc, char** argv) {
     if (opts.shard_paths.empty()) {
         throw std::invalid_argument("no GGUF shards found (supply --model or --shard)");
     }
+    const auto mtp = nano_launch::mtp_defaults(opts.profile, opts.slots, opts.no_mtp, false, 0U);
+    if (opts.slots == 1U && mtp.discover && opts.mtp_path.empty())
+        opts.mtp_path = gn::discover_mtp_for_model(opts.model_dir, opts.shard_paths);
+    nano_launch::validate_drafts(opts.profile, opts.slots, opts.mtp_path.empty() ? 0U : mtp.depth_if_loaded);
     if (opts.tokenizer_path.empty() && !opts.model_dir.empty()) {
         const auto candidate = std::filesystem::path(opts.model_dir) / "tekken.json";
         if (std::filesystem::exists(candidate)) opts.tokenizer_path = candidate.string();
@@ -447,10 +502,18 @@ int run(int argc, char** argv) {
         runner.store.load_shard_fast(set, i, /*ep_rank=*/0U, /*ep_world=*/1U, /*tp2_moe=*/false);
     }
     runner.init_layers(set);
+    if (!opts.mtp_path.empty()) {
+        runner.load_mtp(opts.mtp_path);
+        runner.ensure_gdp_snaps(2U);
+#ifndef __HIPCC__
+        runner.fuse_verify = opts.profile == "turbo" && strix::envcfg::nano_gdp_fuse_verify();
+#endif
+    }
 
 #ifdef __HIPCC__
     if (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_SOA")) {
         runner.store.split_all_mxfp4_to_soa(runner.stream, "Main");
+        if (runner.mtp_drafter) runner.mtp_drafter->store.split_all_mxfp4_to_soa(runner.stream, "MTP");
     }
     if (opts.dense_fmt != gn::DenseFmt::BF16) {
         runner.store.quantize_all_dense(opts.dense_fmt, runner.stream, "Main");
@@ -468,7 +531,7 @@ int run(int argc, char** argv) {
         if (!opts.screen_bits_set) eff_screen_bits = 6U;
     }
     apply_default_prefill_chunk(runner, opts.ctx, opts.prefill_chunk_set);
-    runner.ensure_prefill_scratch(runner.prefill_chunk);
+    runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, runner.mtp_drafter ? 2U : 1U));
     if (opts.slots >= 2U) {
         // Initialize multi-slot before init_screened_head so the screened head sizes for opts.slots.
         runner.init_multislot(opts.slots, /*with_mtp=*/false);
@@ -479,7 +542,7 @@ int run(int argc, char** argv) {
     const gn::HeadFmt eff_head_fmt = opts.head_fmt;
     const unsigned eff_screen_bits = opts.screen_bits;
     apply_default_prefill_chunk(runner, opts.ctx, opts.prefill_chunk_set);
-    runner.ensure_prefill_scratch(runner.prefill_chunk);
+    runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, runner.mtp_drafter ? 2U : 1U));
     if (opts.slots >= 2U) {
         runner.init_multislot(opts.slots, /*with_mtp=*/false);
     }
@@ -539,11 +602,14 @@ int run(int argc, char** argv) {
         }
     };
 
-    const std::string weights_hex = compute_weights_identity(opts.shard_paths);
+    auto weights = opts.shard_paths;
+    if (runner.mtp_drafter) weights.push_back(opts.mtp_path);
+    const std::string weights_hex = compute_weights_identity(weights);
     std::ostringstream levers;
     levers << "dfmt=" << gn::dense_fmt_name(opts.dense_fmt)
            << ",hfmt=" << gn::head_fmt_name(eff_head_fmt)
            << ",screen_bits=" << eff_screen_bits
+           << ",mtp=" << (runner.mtp_drafter ? 1 : 0)
            << ",split_kv=" << (runner.split_kv_enabled ? 1 : 0)
            << ",skip_idx=" << (runner.skip_indexer ? 1 : 0)
            << ",hc_f16_out=" << (hc_f16_out ? 1 : 0)
@@ -575,6 +641,7 @@ int run(int argc, char** argv) {
             mem.device_used_bytes = total_b >= free_b ? total_b - free_b : 0U;
         }
         mem.weights_bytes = runner.store.total_bytes;
+        if (runner.mtp_drafter) mem.weights_bytes += runner.mtp_drafter->store.total_bytes;
         return std::optional<sv::DeviceMemoryStatus>(mem);
     };
     config.status_extra = [&runner, &opts, eff_head_fmt, eff_screen_bits, hc_f16_out, use_hipblas](sv::Json& status) {
@@ -590,6 +657,7 @@ int run(int argc, char** argv) {
         status.set("dense_fmt", sv::Json(std::string(gn::dense_fmt_name(opts.dense_fmt))));
         status.set("head_fmt", sv::Json(std::string(gn::head_fmt_name(eff_head_fmt))));
         status.set("screen_bits", sv::Json(static_cast<std::uint64_t>(eff_screen_bits)));
+        status.set("mtp", sv::Json(runner.mtp_drafter != nullptr));
         status.set("use_graph", sv::Json(runner.use_graph));
         if (opts.slots >= 2U) {
             status.set("slots", sv::Json(static_cast<std::uint64_t>(opts.slots)));
