@@ -11714,7 +11714,7 @@ struct NanoRunner {
 
 #ifdef __HIPCC__
     unsigned masked_decode_bm = 0U;
-    bool ordinary_decode = false;
+    bool dense_t16_decode = false;
     bool enable_dense_t16_q8 = false;
     bool enable_multi_q8 = false;
     std::unique_ptr<gpu::Buffer<std::int8_t>> dense_t16_q8;
@@ -12164,7 +12164,7 @@ struct NanoRunner {
         ensure_prefill_scratch(std::max(prefill_chunk, max_m));
 #ifdef __HIPCC__
         // Pre-allocate hip_x16_tmp / hip_x16_act for multislot batch width max_m so
-        // multislot_decode_graph capture for C > 8 cannot trigger lazy allocations.
+        // multislot_decode_graph capture (including C=8 verify2) cannot trigger lazy allocations.
         {
             const size_t max_k = std::max<size_t>({
                 size_t(cfg.hidden),
@@ -12177,7 +12177,8 @@ struct NanoRunner {
             const size_t q8_t16_bytes =
                 size_t(16U) * max_k + size_t(16U) * ((max_k + 63U) >> 6) * sizeof(float);
             // Separate from x16 casts, routed packs and the asynchronous shared FFN.
-            if (enable_dense_t16_q8 && C > 8U && (!dense_t16_q8 || dense_t16_q8->n < q8_t16_bytes))
+            if (enable_dense_t16_q8 && C >= strix::nemochonk::nano_launch::t16_verify_slots &&
+                (!dense_t16_q8 || dense_t16_q8->n < q8_t16_bytes))
                 dense_t16_q8 = std::make_unique<gpu::Buffer<std::int8_t>>(q8_t16_bytes);
             const unsigned moe_tc = std::min(max_m, 64U);
             const size_t moe_slots = size_t(moe_tc) * std::max<unsigned>(cfg.top_k, 1U);
@@ -12627,7 +12628,7 @@ struct NanoRunner {
                 }
             }
             if (!force_dense_bf16 && type == GgmlType::IU4_G64_SOA && dense_t16_q8 &&
-                strix::nemochonk::nano_launch::dense_t16_q8_1(T, k, rows, ordinary_decode, dense_t16_q8->n)) {
+                strix::nemochonk::nano_launch::dense_t16_q8_1(T, k, rows, dense_t16_decode, dense_t16_q8->n)) {
                 namespace act = strix::core::act_q8_1;
                 // Always repack on this stream. Masked launches pad Q only, keeping X and Y compact.
                 const auto *weights = static_cast<const std::uint8_t *>(w);
@@ -14356,8 +14357,8 @@ struct NanoRunner {
         const unsigned DINTER = local_dinter;
         // Keep the fused x16 path unless both projections can use the decode scratch.
         const bool q8_pair = dense_t16_q8 &&
-            strix::nemochonk::nano_launch::dense_t16_q8_1(T, cfg.hidden, DINTER, ordinary_decode, dense_t16_q8->n) &&
-            strix::nemochonk::nano_launch::dense_t16_q8_1(T, DINTER, cfg.hidden, ordinary_decode, dense_t16_q8->n);
+            strix::nemochonk::nano_launch::dense_t16_q8_1(T, cfg.hidden, DINTER, dense_t16_decode, dense_t16_q8->n) &&
+            strix::nemochonk::nano_launch::dense_t16_q8_1(T, DINTER, cfg.hidden, dense_t16_decode, dense_t16_q8->n);
         if (!force_dense_bf16 && !use_dense_a4w4 && T >= 8U && (cfg.hidden % 128U) == 0U &&
             !masked_decode_bm && !q8_pair && !(t8_q8_1_enabled() && T == 8U) &&
             (DINTER % 128U) == 0U &&
@@ -15769,20 +15770,24 @@ struct NanoRunner {
         forward_batch_device_impl(T, d_pos0, save_gdp_snaps, false, false);
     }
 
-    void forward_multislot_device(unsigned C, const unsigned *d_pos_per_slot) {
+    void forward_multislot_impl(unsigned C, const unsigned *d_pos_per_slot, bool verify2) {
 #ifdef __HIPCC__
         struct ResetWidth {
             unsigned &bm;
-            bool &ordinary;
-            ~ResetWidth() { bm = 0U; ordinary = false; }
-        } reset{masked_decode_bm, ordinary_decode};
-        ordinary_decode = true;
-        masked_decode_bm = t8_q8_1_enabled() ? masked_width(C) : 0U;
+            bool &t16;
+            ~ResetWidth() { bm = 0U; t16 = false; }
+        } reset{masked_decode_bm, dense_t16_decode};
+        // Only eight slots fill a single T16 verify tile. Keep masked decode AR-only.
+        dense_t16_decode = strix::nemochonk::nano_launch::dense_t16_multislot(C, verify2);
+        masked_decode_bm = !verify2 && t8_q8_1_enabled() ? masked_width(C) : 0U;
 #endif
-        forward_batch_device_impl(C, d_pos_per_slot, false, true, false);
+        forward_batch_device_impl(verify2 ? C * 2U : C, d_pos_per_slot, false, true, verify2);
+    }
+    void forward_multislot_device(unsigned C, const unsigned *d_pos_per_slot) {
+        forward_multislot_impl(C, d_pos_per_slot, false);
     }
     void forward_multislot_verify2_device(unsigned C, const unsigned *d_pos_per_slot) {
-        forward_batch_device_impl(C * 2U, d_pos_per_slot, false, true, true);
+        forward_multislot_impl(C, d_pos_per_slot, true);
     }
 
     void embed_batch_device(unsigned T) {

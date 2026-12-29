@@ -62,9 +62,15 @@ constexpr bool hip_dense_bm8(unsigned remaining) {
     return remaining >= 8U || remaining == 5U || remaining == 7U;
 }
 
-constexpr bool dense_t16_q8_1(unsigned tokens, unsigned k, unsigned rows, bool ordinary_decode,
+// Verify packs two rows per slot. Only a full tile uses the dense T16 path.
+constexpr unsigned t16_verify_slots = 8U;
+constexpr bool dense_t16_multislot(unsigned slots, bool verify2) {
+    return verify2 ? slots == t16_verify_slots : slots > t16_verify_slots;
+}
+
+constexpr bool dense_t16_q8_1(unsigned tokens, unsigned k, unsigned rows, bool dense_t16_decode,
                               std::size_t capacity) {
-    return ordinary_decode && tokens > 8U && tokens <= 16U && k != 0U && k % 128U == 0U && rows >= 16U &&
+    return dense_t16_decode && tokens > 8U && tokens <= 16U && k != 0U && k % 128U == 0U && rows >= 16U &&
            capacity >= std::size_t(16U) * k + std::size_t(16U) * (k / 64U) * sizeof(float);
 }
 

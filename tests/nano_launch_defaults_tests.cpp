@@ -40,6 +40,12 @@ static_assert([] {
 
 static_assert([] {
     constexpr std::size_t bytes = 16U * (128U + 2U * sizeof(float));
+    for (unsigned c = 1; c <= 32U; ++c) {
+        const bool verify = dense_t16_multislot(c, true);
+        const bool decode = dense_t16_multislot(c, false);
+        if (dense_t16_q8_1(2U * c, 128, 16, verify, bytes) != (c == 8U) ||
+            dense_t16_q8_1(c, 128, 16, decode, bytes) != (c > 8U && c <= 16U)) return false;
+    }
     for (unsigned t = 0; t <= 32U; ++t) {
         if (dense_t16_q8_1(t, 128, 16, true, bytes) != (t >= 9U && t <= 16U) ||
             dense_t16_q8_1(t, 128, 16, false, bytes) ||
