@@ -25,6 +25,7 @@
 #include "strix/weight/pack_source.hpp"
 #include "strix/weight/rot_lut_family.hpp"
 #include "strix/weight/rot_lut_pack.hpp"
+#include "strix/weight/rot_lut_sensitivity.hpp"
 
 #include <algorithm>
 #include <array>
@@ -36,14 +37,16 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace strix::weight::rot_lut::auto_plan {
 
-enum class Mix : std::uint8_t { lut4_6, lut325_6, lut275_6, lut225_6, lut6, lut4, s2 };
+enum class Mix : std::uint8_t { lut4_6, lut325_6, lut275_6, lut225_6, lut6, lut4, s2, sensitivity };
 [[nodiscard]] constexpr std::optional<Mix> parse_mix(std::string_view text) noexcept {
+    if (text == "sensitivity") return Mix::sensitivity;
     if (text == "s2" || text == "s2+6") return Mix::s2;
     if (text == "4+6" || text == "6+4" || text == "mixed") return Mix::lut4_6;
     if (text == "325+6" || text == "6+325" || text == "pair+6") return Mix::lut325_6;
@@ -54,6 +57,7 @@ enum class Mix : std::uint8_t { lut4_6, lut325_6, lut275_6, lut225_6, lut6, lut4
     return std::nullopt;
 }
 [[nodiscard]] constexpr std::string_view mix_name(Mix mix) noexcept {
+    if (mix == Mix::sensitivity) return "sensitivity";
     if (mix == Mix::s2) return "s2";
     return mix == Mix::lut4_6   ? "4+6"
          : mix == Mix::lut325_6 ? "325+6"
@@ -80,7 +84,7 @@ enum class Mix : std::uint8_t { lut4_6, lut325_6, lut275_6, lut225_6, lut6, lut4
 
 [[nodiscard]] constexpr unsigned bits_of(Mix mix, family::Stage stage, std::string_view tensor = {},
                                          unsigned layers = 0) noexcept {
-    if (mix == Mix::s2) {
+    if (mix == Mix::s2 || mix == Mix::sensitivity) {
         if (stage != family::Stage::moe) return 6U;
         const auto layer = layer_of(tensor);
         if (!layer || *layer < 2U || *layer + 6U >= layers) return kPairBits;
@@ -199,6 +203,10 @@ struct Options {
     // The block drafter's admission replaces a layer whole (all seven linears) or not at all: a layer with a linear
     // the coder cannot take is skipped whole.
     bool whole_dflash_layers = false;
+    // Optional sensitivity table used when mix == Mix::sensitivity (falls back to s2 for unmatched matrices).
+    const sensitivity::SensitivityTable* sensitivity_table = nullptr;
+    // Allowed bit widths when quantizing sensitivity target_bpw values (defaults to {225, 275, 325, 4, 6}).
+    std::vector<unsigned> allowed_widths{};
 };
 
 // The plan of `checkpoint` under `classify`. Index and header reads only: no payload is decoded.
@@ -215,16 +223,27 @@ struct Options {
     };
     std::array<std::vector<Line>, family::kStages> staged;
     unsigned layers = 0;
-    if (options.mix == Mix::s2)
+    if (options.mix == Mix::s2 || options.mix == Mix::sensitivity)
         for (const auto& tensor : checkpoint.tensors())
             if (const auto layer = layer_of(tensor.name)) layers = std::max(layers, *layer + 1U);
+    const std::span<const unsigned> allowed =
+        options.allowed_widths.empty() ? std::span<const unsigned>(sensitivity::kDefaultAllowedWidths)
+                                       : std::span<const unsigned>(options.allowed_widths);
     const auto admit = [&](const std::string& entry, const Classification& classified, std::string_view listed) {
         PackMatrixSource source;
         if (const auto status = resolve_pack_matrix(checkpoint, entry, source); !status) {
             out.skipped.push_back({std::string(listed), status.detail});
             return false;
         }
-        const unsigned bits = bits_of(options.mix, classified.stage, listed, layers);
+        unsigned bits = bits_of(options.mix, classified.stage, listed, layers);
+        if (options.mix == Mix::sensitivity && options.sensitivity_table != nullptr) {
+            if (const auto override_bits = options.sensitivity_table->bits_for(entry, listed, allowed, layer_of(listed))) {
+                if (std::find(allowed.begin(), allowed.end(), *override_bits) == allowed.end() ||
+                    (!pair_width(*override_bits) && *override_bits != 4U && *override_bits != 6U))
+                    throw std::invalid_argument("unsupported sensitivity width for " + entry);
+                bits = *override_bits;
+            }
+        }
         std::uint64_t bytes = 0;
         if (pair_width(bits)) {
             if (source.rows > UINT32_MAX || source.columns > UINT32_MAX) {

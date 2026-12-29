@@ -744,12 +744,12 @@ target_compile_options(strix_rot_lut_pack_hip PRIVATE "$<$<COMPILE_LANGUAGE:CXX>
 # Matrices of a checkpoint (+ optional input moments) -> one checked pack of rot-lut4-g32-v1 / rot-lut6-g32-v1 entries.
 add_executable(strix-rot-lut-pack-build tools/rot_lut_pack_build.cpp)
 # --family binds each family's own tensor naming map (ERNIE's reads its checkpoint schema inventory).
-target_link_libraries(strix-rot-lut-pack-build PRIVATE strix_ernie_inventory strix-weight strix_rot_lut_pack_cuda strix_rot_lut_pack_hip
+target_link_libraries(strix-rot-lut-pack-build PRIVATE strix_serve_json strix_ernie_inventory strix-weight strix_rot_lut_pack_cuda strix_rot_lut_pack_hip
     Threads::Threads)
 target_include_directories(strix-rot-lut-pack-build PRIVATE src include)
 strix_target_warnings(strix-rot-lut-pack-build)
 add_executable(strix-nemochonk-rot-lut-pack tools/nemochonk_rot_lut_pack.cpp)
-target_link_libraries(strix-nemochonk-rot-lut-pack PRIVATE strix-weight strix_rot_lut_pack_cuda strix_rot_lut_pack_hip
+target_link_libraries(strix-nemochonk-rot-lut-pack PRIVATE strix_serve_json strix-weight strix_rot_lut_pack_cuda strix_rot_lut_pack_hip
     Threads::Threads)
 target_include_directories(strix-nemochonk-rot-lut-pack PRIVATE src include)
 target_compile_features(strix-nemochonk-rot-lut-pack PRIVATE cxx_std_20)
@@ -3789,11 +3789,17 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-moe-rot-lut-rows-plan-tests)
     add_test(NAME strix-moe-rot-lut-rows-plan-tests COMMAND strix-moe-rot-lut-rows-plan-tests)
     set_tests_properties(strix-moe-rot-lut-rows-plan-tests PROPERTIES LABELS "cpu")
+    add_executable(strix-rot-lut-sensitivity-tests tests/rot_lut_sensitivity_tests.cpp)
+    target_include_directories(strix-rot-lut-sensitivity-tests PRIVATE src include)
+    target_link_libraries(strix-rot-lut-sensitivity-tests PRIVATE strix_serve_json)
+    strix_target_warnings(strix-rot-lut-sensitivity-tests)
+    add_test(NAME strix-rot-lut-sensitivity-tests COMMAND strix-rot-lut-sensitivity-tests)
+    set_tests_properties(strix-rot-lut-sensitivity-tests PROPERTIES LABELS "cpu")
     # The model-family rot-lut binding (strix/weight/rot_lut_family.hpp) and the Hy4, ERNIE and Inkling 2 naming maps:
     # default off, the named refusals, per-stage declines, one real pack through each family's request.
     add_executable(strix-rot-lut-family-tests tests/rot_lut_family_tests.cpp)
     target_include_directories(strix-rot-lut-family-tests PRIVATE src include tests)
-    target_link_libraries(strix-rot-lut-family-tests PRIVATE strix_ernie_inventory strix-weight Threads::Threads)
+    target_link_libraries(strix-rot-lut-family-tests PRIVATE strix_serve_json strix_ernie_inventory strix-weight Threads::Threads)
     strix_target_warnings(strix-rot-lut-family-tests)
     target_compile_options(strix-rot-lut-family-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
     add_test(NAME strix-rot-lut-family-tests COMMAND strix-rot-lut-family-tests)
@@ -3819,7 +3825,7 @@ if(BUILD_TESTING)
     # admission of the DeepSeek-V4.1, GLM-5.3 and MiniMax-M3.1 bindings (routed experts stay on their resident storage).
     add_executable(strix-hybrid-rot-lut-overlay-tests tests/hybrid_rot_lut_overlay_tests.cpp)
     target_include_directories(strix-hybrid-rot-lut-overlay-tests PRIVATE src include)
-    target_link_libraries(strix-hybrid-rot-lut-overlay-tests PRIVATE strix-weight Threads::Threads)
+    target_link_libraries(strix-hybrid-rot-lut-overlay-tests PRIVATE strix_serve_json strix-weight Threads::Threads)
     strix_target_warnings(strix-hybrid-rot-lut-overlay-tests)
     target_compile_options(strix-hybrid-rot-lut-overlay-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
     add_test(NAME strix-hybrid-rot-lut-overlay-tests COMMAND strix-hybrid-rot-lut-overlay-tests)
