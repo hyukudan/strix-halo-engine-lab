@@ -245,7 +245,11 @@ inline bool flash_shortcut_overlap() {
 }
 
 inline bool nano_shortcut_overlap() {
-    return flag("STRIX_NANO_SHORTCUT_OVERLAP", false, EnvFlagMatch::exact);
+    constexpr auto name = "STRIX_NANO_SHORTCUT_OVERLAP";
+    const char* raw = lookup_unrecorded(name);
+    const bool on = detail::env_flag_matches(raw, "1", EnvFlagMatch::exact);
+    record(name, raw, on ? "1" : "0");
+    return on;
 }
 
 inline bool nano_w2_nz_list() {
