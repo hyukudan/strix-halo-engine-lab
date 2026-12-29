@@ -8,8 +8,51 @@
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 
 namespace strix::exec {
+
+enum class GraphMode { automatic, eager, graph };
+enum class GraphDraftMode { target_only, speculative };
+
+struct GraphPolicy {
+    std::string_view backend;
+    std::string_view arch;
+    std::uint32_t concurrency;
+    GraphDraftMode draft_mode;
+    bool incumbent_enabled;
+    GraphMode requested = GraphMode::automatic;
+    bool veto = false;
+
+    // Collect once before applying presets. Share the veto across stages and ranks.
+    constexpr bool consume_veto(std::string_view arg) noexcept {
+        if (arg != "--no-graph" && arg != "--no-graphs") return false;
+        veto = true;
+        return true;
+    }
+};
+
+struct GraphDecision {
+    GraphMode requested;
+    GraphMode effective;
+    std::string_view reason;
+
+    [[nodiscard]] constexpr bool enabled() const noexcept { return effective == GraphMode::graph; }
+};
+
+// Resolve decode preference only. Capture stability and admission remain runner checks.
+[[nodiscard]] constexpr GraphDecision resolve_graph_mode(const GraphPolicy& policy) noexcept {
+    const auto requested = policy.requested;
+    if (policy.veto) return {requested, GraphMode::eager, "explicit-graph-veto"};
+    if (requested != GraphMode::automatic) return {requested, requested, "explicit-mode"};
+    if (policy.backend == "hip" && policy.arch == "gfx1151" && policy.concurrency == 1U) {
+        if (policy.draft_mode == GraphDraftMode::target_only)
+            return {requested, GraphMode::eager, "hip-gfx1151-c1-target-eager"};
+        if (policy.draft_mode == GraphDraftMode::speculative)
+            return {requested, GraphMode::eager, "hip-gfx1151-c1-speculative-eager"};
+    }
+    return {requested, policy.incumbent_enabled ? GraphMode::graph : GraphMode::eager, "incumbent-default"};
+}
 
 enum class GraphRows { cohort, single, inclusive_window };
 
