@@ -2881,6 +2881,17 @@ class FlashFastCudaRunner {
     ts_dg_device_view ts_view_{};
     unsigned rot_lut_ts_bits_ = 0;
     TsExpertLayout ts_layout_{};
+    // Empty for uniform banks. Device launches receive a gated index, not a model slot.
+    std::vector<TsExpertLayout> ts_layouts_;
+    const TsExpertLayout &ts_layout_for(int g) const {
+        return ts_layouts_.empty() ? ts_layout_ : ts_layouts_.at(std::size_t(g));
+    }
+    static TsExpertLayout rot_lut_layout(unsigned bits) {
+        if (!rot_lut::valid_bits(bits))
+            throw std::invalid_argument("flash_fast_cuda: invalid rot-lut bits (expected 225, 275, or 325)");
+        const auto s = rot_lut::byte_summary(static_cast<rot_lut::Bits>(bits), 1U, kHidden, kLatent, 1U);
+        return {bits, std::size_t(s.layer_bytes), std::size_t(s.w1_bytes), std::size_t(s.w1_bytes)};
+    }
     DevBuf<std::int8_t> d_rlut_z_codes_, d_rlut_h_codes_;
     DevBuf<float> d_rlut_z_steps_, d_rlut_h_steps_;
     bool ts_1pass_enabled_ = true; // default on; override with STRIX_F422_TS_1PASS=0
@@ -3443,26 +3454,27 @@ class FlashFastCudaRunner {
         const unsigned *toks_p = d_row_idx_.ptr + off;
         const unsigned *slots_p = d_slot_idx_.ptr + off;
 
-        if (rot_lut_ts_bits_ != 0U) {
+        const auto &layout = ts_layout_for(g);
+        if (layout.rot_lut_bits != 0U) {
             d_act_slots_.ensure(std::size_t(n_rows) * kHidden);
             d_rlut_h_codes_.ensure(std::size_t(n_rows) * kHidden);
             d_rlut_h_steps_.ensure(std::size_t(n_rows) * rot_lut_ts::kW2Groups);
-            switch (rot_lut_ts_bits_) {
+            switch (layout.rot_lut_bits) {
             case 225U:
                 rot_lut_ts::launch_expert_pair<rot_lut_ts::Warp225>(
-                    ts_view_, g, ts_layout_.w2_offset, eid, n_rows, toks_p, slots_p,
+                    ts_view_, g, layout.w2_offset, eid, n_rows, toks_p, slots_p,
                     d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
                     d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
                 break;
             case 275U:
                 rot_lut_ts::launch_expert_pair<rot_lut_ts::Warp275>(
-                    ts_view_, g, ts_layout_.w2_offset, eid, n_rows, toks_p, slots_p,
+                    ts_view_, g, layout.w2_offset, eid, n_rows, toks_p, slots_p,
                     d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
                     d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
                 break;
             case 325U:
                 rot_lut_ts::launch_expert_pair<rot_lut_ts::Warp325>(
-                    ts_view_, g, ts_layout_.w2_offset, eid, n_rows, toks_p, slots_p,
+                    ts_view_, g, layout.w2_offset, eid, n_rows, toks_p, slots_p,
                     d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
                     d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
                 break;
@@ -3680,17 +3692,18 @@ class FlashFastCudaRunner {
     // landing reads, then hold & run only Host/File misses.
     void run_ts_hits_then_misses(unsigned ts_slot, int g, unsigned T) {
         d_exp_w_bf16_.ensure(std::size_t(kHidden) * kLatent);
-        const std::size_t w1_bytes = (rot_lut_ts_bits_ != 0U)
-            ? ts_layout_.w1_bytes
+        const auto &layout = ts_layout_for(g);
+        const std::size_t w1_bytes = (layout.rot_lut_bits != 0U)
+            ? layout.w1_bytes
             : (std::size_t(kHidden) * (kLatent >> 1));
-        const std::size_t w2_bytes = (rot_lut_ts_bits_ != 0U)
-            ? (ts_layout_.expert_bytes - ts_layout_.w2_offset)
+        const std::size_t w2_bytes = (layout.rot_lut_bits != 0U)
+            ? (layout.expert_bytes - layout.w2_offset)
             : (std::size_t(kLatent) * (kHidden >> 1));
-        if (rot_lut_ts_bits_ != 0U) {
+        if (layout.rot_lut_bits != 0U) {
             d_rlut_z_codes_.ensure(std::size_t(T) * kLatent);
             d_rlut_z_steps_.ensure(std::size_t(T) * rot_lut_ts::kW1Groups);
             const dim3 gs((rot_lut_ts::kW1Groups + 3U) / 4U, T);
-            switch (rot_lut_ts_bits_) {
+            switch (layout.rot_lut_bits) {
             case 225U:
                 rot_lut_ts::stage_a8_kernel<rot_lut_ts::Warp225><<<gs, 128, 0, stream_>>>(
                     d_z_.ptr, d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, rot_lut_ts::kW1Groups);
@@ -3800,22 +3813,23 @@ class FlashFastCudaRunner {
 
     template <bool Batched>
     void launch_rot_lut_ts_routed(int g, unsigned T) {
-        switch (rot_lut_ts_bits_) {
+        const auto &layout = ts_layout_for(g);
+        switch (layout.rot_lut_bits) {
         case 225U:
             rot_lut_ts::launch_routed_pair<rot_lut_ts::Warp225, Batched>(
-                ts_view_, g, ts_layout_.w2_offset, T, d_route_ids_.ptr, d_z_.ptr,
+                ts_view_, g, layout.w2_offset, T, d_route_ids_.ptr, d_z_.ptr,
                 d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
                 d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
             return;
         case 275U:
             rot_lut_ts::launch_routed_pair<rot_lut_ts::Warp275, Batched>(
-                ts_view_, g, ts_layout_.w2_offset, T, d_route_ids_.ptr, d_z_.ptr,
+                ts_view_, g, layout.w2_offset, T, d_route_ids_.ptr, d_z_.ptr,
                 d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
                 d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
             return;
         case 325U:
             rot_lut_ts::launch_routed_pair<rot_lut_ts::Warp325, Batched>(
-                ts_view_, g, ts_layout_.w2_offset, T, d_route_ids_.ptr, d_z_.ptr,
+                ts_view_, g, layout.w2_offset, T, d_route_ids_.ptr, d_z_.ptr,
                 d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
                 d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
             return;
@@ -4518,28 +4532,46 @@ class FlashFastCudaRunner {
 #ifdef STRIX_ROW_TIERSTREAM
     bool ts_1pass_enabled() const noexcept { return ts_1pass_enabled_; }
     unsigned rot_lut_ts_bits() const noexcept { return rot_lut_ts_bits_; }
+    void set_rot_lut_ts_widths(const std::vector<unsigned> &widths) {
+        if (!ts_bank_ || widths.empty() || widths.size() != ts_bank_->gated_layer_count())
+            throw std::invalid_argument("flash_fast_cuda: expected one width per TierStream layer");
+        const unsigned widest = *std::max_element(widths.begin(), widths.end());
+        if (std::all_of(widths.begin(), widths.end(), [widest](unsigned b) { return b == widest; })) {
+            set_rot_lut_ts_bits(widest);
+            return;
+        }
+        // The bank has a fixed slot capacity. Narrower payloads start at each part's base.
+        std::vector<TsExpertLayout> layouts(widths.size());
+        for (unsigned slot = 0; slot < widths.size(); ++slot) {
+            const auto layout = rot_lut_layout(widths[slot]);
+            if (ts_view_.n_parts == 2U &&
+                (layout.w1_bytes > ts_view_.parts[0].bytes ||
+                 layout.expert_bytes - layout.w2_offset > ts_view_.parts[1].bytes))
+                throw std::invalid_argument("flash_fast_cuda: rot-lut payload exceeds TierStream part");
+            layouts.at(std::size_t(ts_bank_->gated_layer(slot))) = layout;
+        }
+        set_rot_lut_ts_bits(widest);
+        ts_layouts_ = std::move(layouts);
+    }
     void set_rot_lut_ts_bits(unsigned bits) {
         destroy_decode_graph();
         if (bits == 0U) {
+            ts_layouts_.clear();
             rot_lut_ts_bits_ = 0U;
             ts_layout_ = TsExpertLayout{};
             return;
         }
-        if (!rot_lut::valid_bits(bits))
-            throw std::invalid_argument("flash_fast_cuda: invalid rot-lut bits (expected 225, 275, or 325)");
-        const auto s = rot_lut::byte_summary(static_cast<rot_lut::Bits>(bits), 1U, kHidden, kLatent, 1U);
+        const auto layout = rot_lut_layout(bits);
         if (ts_bank_) {
             const std::uint64_t unit_b = (ts_view_.n_parts >= 2U)
                 ? (std::uint64_t(ts_view_.parts[0].bytes) + std::uint64_t(ts_view_.parts[1].bytes))
                 : std::uint64_t(ts_view_.parts[0].stride);
-            if (unit_b != 0 && unit_b != s.layer_bytes)
+            if (unit_b != 0 && unit_b != layout.expert_bytes)
                 throw std::invalid_argument("flash_fast_cuda: TierStream expert unit size does not match rot-lut byte_summary");
         }
+        ts_layouts_.clear();
         rot_lut_ts_bits_ = bits;
-        ts_layout_.rot_lut_bits = bits;
-        ts_layout_.w1_bytes = std::size_t(s.w1_bytes);
-        ts_layout_.w2_offset = std::size_t(s.w1_bytes);
-        ts_layout_.expert_bytes = std::size_t(s.layer_bytes);
+        ts_layout_ = layout;
         constexpr unsigned kMaxRotLutT = 4U;
         constexpr unsigned kMaxRotLutSlots = kMaxRotLutT * kTopK;
         d_rlut_z_codes_.ensure(std::size_t(kMaxRotLutT) * kLatent);
@@ -4553,6 +4585,7 @@ class FlashFastCudaRunner {
     }
     void set_tierstream_bank(gpu::GatedBank *bank) {
         destroy_decode_graph();
+        if (!ts_layouts_.empty()) set_rot_lut_ts_bits(0U);
         ts_bank_ = bank;
         if (bank) {
             (void)bank->set_single_pass_tokens(ts_1pass_enabled_);
