@@ -130,6 +130,7 @@ using namespace hip_engine_detail;
 
 struct HipEngine::Impl {
     HipEngineOptions opt;
+    std::string graph_arch;
     WideScratch wide;
     Iu4Scratch iu4;  // IU4 dense weights: FP16 activations + F32 gate/up windows of kMaxRows rows
     Config cfg;

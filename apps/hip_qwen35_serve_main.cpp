@@ -43,6 +43,8 @@
 #include <unordered_map>
 #include <utility>
 
+#include "strix/qwen35/hip_slot_policy.hpp"
+
 namespace {
 namespace q = strix::qwen35;
 namespace sv = strix::serve;
@@ -166,7 +168,7 @@ sv::CohortConfig schedule(Backend& backend, const q::HipEngine& engine, const Op
     const auto solo = engine.slot_prompt_rows();
     const auto decode = o.engine.packed_rows;
     // EXACT prefill may be cut at any row. A paged engine without the wide window has the decode-sized solo slice.
-    const bool cuttable = solo > decode;
+    const bool cuttable = o.engine.wide_exact && solo > decode;
     const auto passes = sv::packed_short_prompt_passes(solo, decode, engine.slot_group_rows(),
         o.slots > 1U && o.prompt_groups.groups(), o.mixed, {cuttable ? 1U : 0U, 0U});
     backend.set_prompt_passes(passes);
@@ -313,6 +315,7 @@ private:
         session_.configure_api(config);
         if (std::error_code missing; !o.model.empty() && std::filesystem::exists(o.model, missing)) {
             auto values = sv::Json::object();
+            if (!o.engine.wide_exact) values.set("fast_slot_rows", sv::Json(std::uint64_t{o.engine.prefill_rows}));
             values.set("mixed_prefill", sv::Json(o.mixed));
             values.set("kv_layout", sv::Json(o.engine.packed_paged_kv ? "paged" : "linear"));
             values.set("drafter", sv::Json(spec_.speculation_off ? "off" : engine_->has_mtp() ? "mtp+context" : "context"));
@@ -618,6 +621,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--help") {
             std::cout << "strix-hip-qwen35-serve --model FILE [--vision FILE] [--slots N] [--packed-rows 16|32|64] [--context N] [--bind ADDRESS] [--port N]"
                          " [--no-draft] [--no-mtp | --mtp auto|off|FILE] [--separate-prefill] [--linear-kv] [--group-rows N] [--trace-steps]\n"
+                         "FAST solo prompts: --profile fast --linear-kv --packed-rows 16 --wide 512 (no grouped or mixed prompts)\n"
                          "Looped depth (one serial lane): [--profile exact|fast|quality] [--loop N|auto] --loop-spec MODEL.toml"
                          " [--loop-adapter FILE] [--loop-think OPEN,CLOSE|off] [--wide N|--wide-exact N]"
                          " [--kv native|bf16|int8|int4] [--decode-attn exact|split] [--kv-bf16-tail N] [--print-effective-config]\n"
@@ -643,6 +647,14 @@ int main(int argc, char** argv) {
             if (!tokenizer) tokenizer = sv::BpeTokenizer::load_gguf(options.model);
             return tokenizer->find(text);
         });
+        if (!loop.looped() && options.prefill.width && !options.prefill.exact) {
+            if (!options.explicit_group_rows) options.engine.slot_group_rows = 0;
+            q::bind_fast_slot_window(options.engine, tier.value_or(strix::profile::Name::fast),
+                                     options.prefill.width, options.tensor_pair || options.pair_cut != 0U);
+            options.prompt_groups.mode = sv::PrefillGroupPolicy::Mode::off;
+            options.mixed = false;
+            std::cerr << "FAST linear slot prefill 512, exact packed decode 16, grouped and mixed prompts off\n";
+        }
         (void)sv::resolve_strix_parity({
             .slots = loop.looped() && !options.explicit_slots ? 1U : options.slots,
             .packed_rows = options.engine.packed_rows,
@@ -663,7 +675,7 @@ int main(int argc, char** argv) {
                                        .group_rows = options.explicit_group_rows,
                                        .prefix_cache = options.prefix_cache_mb != 0U,
                                        .sessions = options.sessions, .tier = tier});
-        if (!loop.looped() && (options.prefill.width || options.inspect || options.kv.kv.given() ||
+        if (!loop.looped() && ((options.prefill.width && options.engine.wide_exact) || options.inspect || options.kv.kv.given() ||
                                options.kv.walk != q::hip_profile::DecodeWalk::tier || options.kv.bf16_tail))
             throw std::invalid_argument("this server's window, KV, attention and inspection options require a looped depth");
         std::signal(SIGINT, stop);

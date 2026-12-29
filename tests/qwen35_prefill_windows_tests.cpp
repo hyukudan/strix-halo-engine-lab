@@ -5,6 +5,7 @@
 //   - diagnostics keep their rows: --dump-logits alone = one-row windows, every row's logits; --rows N = N-row windows;
 //     --dump-window = every row of the last wide window; --tf-rows N = the last N tokens as <= 16-row windows;
 //   - engine options: untouched unless a width is given (engine defaults), 16 rows on the row path.
+#include "strix/qwen35/hip_slot_policy.hpp"
 #include "strix/qwen35/prefill_windows.hpp"
 
 #include <array>
@@ -176,7 +177,48 @@ void test_options() {
 }
 }  // namespace
 
+static void slot_policy_tests() {
+    using namespace strix::qwen35;
+    using strix::profile::Name;
+    HipEngineOptions o;
+    check(slot_precision_allowed(o, true), "exact paged split");
+    o.packed_paged_kv = false;
+    try {
+        bind_fast_slot_window(o, strix::profile::parse("exact"), 512, false);
+        check(false, "exact accepted FAST");
+    } catch (const std::invalid_argument&) {}
+    check(o.wide_exact && o.prefill_rows == 64, "exact unchanged");
+    bind_fast_slot_window(o, Name::fast, 512, false);
+    check(!o.wide_exact && o.prefill_rows == 512 && slot_precision_allowed(o, false), "FAST linear");
+    check(!slot_precision_allowed(o, true), "no FAST split");
+    check(resolve_slot_forward(512, 16, 1, 1, false) == SlotForward::lone, "linear session window");
+    check(resolve_slot_forward(16, 16, 1, 0, false) == SlotForward::packed, "verify remains packed");
+    o.prefill_rows = 256;
+    check(!slot_precision_allowed(o, false), "unsupported FAST width");
+    o.prefill_rows = 512;
+    o.packed_paged_kv = true;
+    check(!slot_precision_allowed(o, false), "no FAST paged");
+    o.packed_paged_kv = false;
+    o.slot_group_rows = 128;
+    check(!slot_precision_allowed(o, false), "no FAST groups");
+    o.slot_group_rows = 0;
+    o.packed_rows = 32;
+    check(!slot_precision_allowed(o, false), "no FAST packed decode");
+    o.packed_rows = 16;
+    o.decode_kv = DecodeKv::split;
+    check(!slot_precision_allowed(o, false), "requires exact KV");
+    for (bool draft : {false, true}) {
+        check(!use_decode_programs("gfx1151:xnack-", 0, draft, -1), "session eager");
+        check(!use_decode_programs("gfx1151", 1, draft, -1), "one slot eager");
+        check(use_decode_programs("gfx1151", 2, draft, -1), "multiple slots incumbent");
+        check(use_decode_programs("gfx1151", 1, draft, 1), "explicit graph");
+        check(!use_decode_programs("gfx1151", 2, draft, 0), "explicit eager");
+        check(use_decode_programs("gfx1100", 1, draft, -1), "other arch incumbent");
+    }
+}
+
 int main() {
+    slot_policy_tests();
     test_window_liveness();
     test_default_and_width();
     test_row_paths();
