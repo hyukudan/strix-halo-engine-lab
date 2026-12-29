@@ -1,3 +1,4 @@
+#include "strix/env_flags.hpp"
 #include "strix/models/nemochonk/nano_copy15_loop.hpp"
 
 #include <numeric>
@@ -68,6 +69,29 @@ void trace(bool code, Id prompt, Id acceptance) {
 } // namespace
 
 int main() {
+    for (const char* value : {"", "0", "1"}) {
+#ifdef _WIN32
+        check(_putenv_s("STRIX_NANO_COPY15", value) == 0);
+#else
+        check((*value ? setenv("STRIX_NANO_COPY15", value, 1) : unsetenv("STRIX_NANO_COPY15")) == 0);
+#endif
+        check(strix::envcfg::nano_copy15() == (*value == '1'));
+        if (!strix::envcfg::nano_copy15()) continue;
+        std::vector<Id> seed(31);
+        std::iota(seed.begin(), seed.end(), 1U);
+        for (Id i = 1; i < 16; ++i) seed.push_back(i);
+        NanoCopy15Loop loop(seed);
+        Id pos = Id(seed.size()), launches = 0, restored = 99;
+        const auto hit = loop.try_copy(16, pos, 100, 30, {},
+            [](std::span<const Id> rows, std::uint64_t mask, std::span<Id> target) {
+                check(rows.size() == 16 && mask == 0x7fff);
+                std::iota(target.begin(), target.end(), 17U);
+                target[9] = 77;
+            }, [&](Id row) { restored = row; }, [&](Id) { ++launches; });
+        check(hit.skip_drafter && !launches && hit.proposed == 15);
+        check(hit.accepted == 9 && restored == 9 && hit.pending == 77);
+        check(pos == seed.size() + 10 && loop.history().tokens() == pos && loop.history().at(pos - 1) == 25);
+    }
     trace(true, 4096, 100);
     trace(false, 128, 63);
     trace(false, 16384, 64);

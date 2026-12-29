@@ -331,6 +331,12 @@ at K=1. Set `STRIX_NANO_COPY_NGRAM=1` to opt in at K=2–5 or `0` to skip lookup
 The learned predictor fills any remaining positions after the agreed history
 prefix. The target verifies the entire window. CLI decode profiling and
 speculative timing use the learned predictor.
+
+`STRIX_NANO_COPY15=1` opts single-slot, single-device Nano CLI and stdin MTP
+into a separate policy (default off). It supersedes the n-gram and adaptive
+depth settings outside profiling and speculative timing. Matches of 16 tokens
+allow up to 15 candidates, matches of 3–15 allow up to three. Hits run target
+verification only. The next miss repairs skipped drafter KV and drafts one token.
 Decode graphs default on (`--no-graph`), including eligible EP2 batches through
 eight rows (`STRIX_NANO_EP2_GRAPH_T8=0` restores the four-row limit).
 Split KV defaults on in fast and turbo (`STRIX_NANO_SPLIT_KV=0`). Exact mode

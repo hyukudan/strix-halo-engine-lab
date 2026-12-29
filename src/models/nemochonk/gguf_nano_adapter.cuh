@@ -107,7 +107,7 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #include "strix/spec/draft_shortlist.hpp"
 #include "spec/adaptive_mtp_planner.hpp"
 #include "spec/round_rate_planner.hpp"
-#include "strix/spec/lookup/history_copy.hpp"
+#include "strix/models/nemochonk/nano_copy15_loop.hpp"
 #include "attn_core/affine_folded_kv8.hpp"
 #include "attn_core/alpha_skip_pv_share.hpp"
 #include "moe_core/gfold2_tile_queue.hpp"
@@ -18570,7 +18570,10 @@ inline int run_main(int argc, char **argv) {
         runner.plan_ep_prefill();
     }
 #endif
-    const unsigned max_verify_rows = std::max(mtp_draft + 1U, concurrency * (mtp_draft > 0U ? 2U : 1U));
+    const bool copy15 = concurrency == 1U && runner.ep_world == 1U && mtp_draft && runner.mtp_drafter &&
+                        !use_external && !spec_timing && !profile_decode && strix::envcfg::nano_copy15();
+    const unsigned max_verify_rows = copy15 ? nano_copy_verify_rows
+        : std::max(mtp_draft + 1U, concurrency * (mtp_draft > 0U ? 2U : 1U));
     runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, max_verify_rows));
     const bool verify_split_kv = runner.split_kv_ready(runner.cfg.head_dim, max_verify_rows);
     if (concurrency > 1U) runner.init_multislot(concurrency, mtp_draft > 0U && runner.mtp_drafter != nullptr);
@@ -18667,11 +18670,81 @@ inline int run_main(int argc, char **argv) {
 
     if (use_mtp) {
         runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, mtp_draft + 1));
-        runner.ensure_gdp_snaps(mtp_draft + 1);
+        runner.ensure_gdp_snaps(copy15 ? nano_copy_verify_rows : mtp_draft + 1);
     }
 
+    // Keep committed inputs for deferred MTP KV repair. Consecutive hits
+    // run only the target. A miss replays the gap before the fused K=1 round.
+    struct CopySequence {
+        std::optional<NanoCopy15Loop> loop;
+        struct Gap {
+            unsigned start, count;
+            size_t offset;
+            std::unique_ptr<gpu::Buffer<float>> hidden;
+        };
+        std::vector<Gap> gaps;
+    };
+    auto try_copy15 = [&](CopySequence &seq, unsigned &pending, unsigned &position, unsigned left,
+                          std::vector<unsigned> &ids, auto &emit, size_t &rounds, size_t &drafted, size_t &accepted) {
+        const unsigned start = position;
+        const size_t offset = ids.size() - 1;
+        const size_t width = set.cfg.hidden;
+        auto transfer = [&](auto dst, auto src, size_t bytes, auto kind) {
+            gpu::check(STRIX_GN_API(MemcpyAsync)(dst, src, bytes, kind, runner.stream));
+        };
+        auto verify = [&](std::span<const unsigned> rows, std::uint64_t, std::span<unsigned> target) {
+            transfer(runner.pf.d_tok_ids->p, rows.data(), rows.size_bytes(), STRIX_GN_API(MemcpyHostToDevice));
+            transfer(runner.d_pos.p, &start, sizeof(start), STRIX_GN_API(MemcpyHostToDevice));
+            const unsigned n = unsigned(rows.size());
+            runner.forward_batch_device(n, runner.d_pos.p, true); // saves every non-final GDP row
+            runner.argmax_batch_device(runner.pf.h_all->p, n);
+            unsigned invalid = 0;
+            transfer(target.data(), runner.d_batch_best_id.p, target.size_bytes(), STRIX_GN_API(MemcpyDeviceToHost));
+            transfer(&invalid, runner.bad_flag.p, sizeof(invalid), STRIX_GN_API(MemcpyDeviceToHost));
+            gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+            if (invalid) throw std::runtime_error("non-finite logits during copy verification");
+        };
+        auto miss = [&](unsigned) {
+            for (const auto &gap : seq.gaps) {
+                transfer(runner.pf.d_tok_ids->p, ids.data() + gap.offset, gap.count * sizeof(unsigned),
+                         STRIX_GN_API(MemcpyHostToDevice));
+                transfer(runner.d_pos.p, &gap.start, sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice));
+                runner.warm_mtp_kv_batch(gap.count, runner.pf.d_tok_ids->p, gap.hidden->p, runner.d_pos.p, mtp_h_first);
+            }
+            seq.gaps.clear();
+            seq.loop->append(std::span(&pending, 1));
+        };
+        const auto result = seq.loop->try_copy(pending, position, ctx, left, std::array{set.cfg.eos_id},
+            verify, [&](unsigned row) { runner.restore_gdp_snap(row); }, miss);
+        if (!result.skip_drafter) return false;
+        if (!result.proposed) throw std::logic_error("copy verification outside context");
+        ++rounds;
+        drafted += result.proposed;
+        accepted += result.accepted;
+        for (unsigned j = start + 1; j < position; ++j) {
+            ids.push_back(seq.loop->history().at(j));
+            emit(ids.back());
+        }
+        pending = result.pending.value_or(ids.back());
+        if (result.pending) {
+            ids.push_back(pending);
+            emit(pending);
+        }
+        if (pending != set.cfg.eos_id && left > result.accepted + 1U) {
+            const unsigned count = position - start;
+            const float *h = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
+            auto saved = std::make_unique<gpu::Buffer<float>>(count * width);
+            const size_t bytes = width * sizeof(float);
+            transfer(saved->p, runner.mtp_prev_h.p, bytes, STRIX_GN_API(MemcpyDeviceToDevice));
+            if (count > 1) transfer(saved->p + width, h, (count - 1) * bytes, STRIX_GN_API(MemcpyDeviceToDevice));
+            transfer(runner.mtp_prev_h.p, h + (count - 1) * width, bytes, STRIX_GN_API(MemcpyDeviceToDevice));
+            seq.gaps.push_back({start - 1U, count, offset, std::move(saved)});
+        }
+        return true;
+    };
+
     // Independent rank clocks cannot safely choose collective launch depths.
-    const bool rate_enabled = mtp_adaptive && use_mtp && concurrency == 1U && runner.ep_world == 1U &&
+    const bool rate_enabled = !copy15 && mtp_adaptive && use_mtp && concurrency == 1U && runner.ep_world == 1U &&
                               strix::envcfg::flag("STRIX_NANO_ROUND_RATE_PLANNER", false);
     strix::spec::MtpRoundRate rate;
     auto captured_graphs = [&]() {
@@ -18934,12 +19007,15 @@ inline int run_main(int argc, char **argv) {
                     unsigned h_draft[5]{}, h_target[6]{};
                     strix::spec::AdaptiveMtpPlanner srv_mtp_planner(strix::spec::probing_mtp_config(mtp_draft));
                     if (rate_enabled) rate.begin_request(mtp_draft, use_graph);
-                    const bool copy = runner.ep_world == 1U && strix::envcfg::nano_copy_ngram(mtp_draft);
+                    const bool copy = !copy15 && runner.ep_world == 1U && strix::envcfg::nano_copy_ngram(mtp_draft);
                     strix::lookup::HistoryCopyRing history;
+                    CopySequence sequence;
+                    if (copy15) sequence.loop.emplace(turn_prompt);
                     if (copy) history.append(turn_prompt);
                     while (tgen.size() < turn_max_tokens && tnext != set.cfg.eos_id) {
                         const unsigned remaining = unsigned(turn_max_tokens - tgen.size());
-                        const unsigned K = rate_enabled ? choose_rate(remaining, tpos, tgen.size())
+                        if (copy15 && try_copy15(sequence, tnext, tpos, remaining, tgen, temit, trounds, tdrafted, taccepted)) continue;
+                        const unsigned K = copy15 ? 1U : rate_enabled ? choose_rate(remaining, tpos, tgen.size())
                             : mtp_adaptive ? srv_mtp_planner.choose_k(remaining, mtp_draft)
                             : std::min(mtp_draft, remaining > 0 ? remaining - 1U : 0U);
                         if (K == 0U) {
@@ -18988,12 +19064,13 @@ inline int run_main(int argc, char **argv) {
 
                         unsigned accepted = 0U;
                         while (accepted < K && h_target[accepted] == h_draft[accepted]) ++accepted;
-                        if (mtp_adaptive && !rate_enabled) srv_mtp_planner.observe_acceptance(K, accepted);
+                        if (!copy15 && mtp_adaptive && !rate_enabled) srv_mtp_planner.observe_acceptance(K, accepted);
                         ++trounds;
                         tdrafted += K;
                         taccepted += accepted;
                         for (unsigned i = 0U; i < accepted && tgen.size() < turn_max_tokens; ++i) {
                             tgen.push_back(h_draft[i]);
+                            if (copy15) sequence.loop->append(std::span(h_draft + i, 1));
                             if (copy) history.append(h_draft[i]);
                             temit(h_draft[i]);
                             if (h_draft[i] == set.cfg.eos_id) { tnext = set.cfg.eos_id; break; }
@@ -19506,7 +19583,7 @@ inline int run_main(int argc, char **argv) {
     } else
     if (use_mtp || use_external) {
         runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, mtp_draft + 1));
-        runner.ensure_gdp_snaps(mtp_draft + 1);
+        runner.ensure_gdp_snaps(copy15 ? nano_copy_verify_rows : mtp_draft + 1);
         unsigned h_draft[6]{}, h_target[6]{};
         strix::spec::Eagle3VerifyState overlay(generated.size(), max_tokens, set.cfg.eos_id);
         const bool separate_anchor = use_external && runner.eagle->needs_anchor();
@@ -19515,13 +19592,17 @@ inline int run_main(int argc, char **argv) {
                                        STRIX_GN_API(MemcpyHostToDevice), runner.stream));
         strix::spec::AdaptiveMtpPlanner mtp_planner(strix::spec::probing_mtp_config(mtp_draft));
         if (rate_enabled) rate.begin_request(mtp_draft, use_graph);
-        const bool copy = use_mtp && !use_external && runner.ep_world == 1U && !spec_timing &&
+        const bool copy = !copy15 && use_mtp && !use_external && runner.ep_world == 1U && !spec_timing &&
                           !profile_decode && strix::envcfg::nano_copy_ngram(mtp_draft);
         strix::lookup::HistoryCopyRing history;
+        CopySequence sequence;
+        if (copy15) sequence.loop.emplace(prompt);
         if (copy) history.append(prompt);
         while (generated.size() < max_tokens && next_id != set.cfg.eos_id) {
             const unsigned remaining = unsigned(max_tokens - generated.size());
-            const unsigned K = rate_enabled ? choose_rate(remaining, pos, generated.size())
+            if (copy15 && try_copy15(sequence, next_id, pos, remaining, generated, emit_tok,
+                                     mtp_rounds, mtp_drafted, mtp_accepted)) continue;
+            const unsigned K = copy15 ? 1U : rate_enabled ? choose_rate(remaining, pos, generated.size())
                 : mtp_adaptive ? mtp_planner.choose_k(remaining, mtp_draft)
                 : std::min(mtp_draft, remaining > 0 ? remaining - 1 : 0U);
             if (K == 0) {
@@ -19644,12 +19725,13 @@ inline int run_main(int argc, char **argv) {
             } else {
                 while (accepted < K && h_target[accepted] == h_draft[accepted]) ++accepted;
             }
-            if (mtp_adaptive && !rate_enabled) mtp_planner.observe_acceptance(K, accepted);
+            if (!copy15 && mtp_adaptive && !rate_enabled) mtp_planner.observe_acceptance(K, accepted);
             ++mtp_rounds;
             mtp_drafted += K;
             mtp_accepted += accepted;
             for (unsigned i = 0; i < accepted && generated.size() < max_tokens; ++i) {
                 generated.push_back(h_draft[i]);
+                if (copy15) sequence.loop->append(std::span(h_draft + i, 1));
                 if (copy) history.append(h_draft[i]);
                 emit_tok(h_draft[i]);
                 if (h_draft[i] == set.cfg.eos_id) { next_id = set.cfg.eos_id; break; }
