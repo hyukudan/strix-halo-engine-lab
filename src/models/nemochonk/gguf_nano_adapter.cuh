@@ -11697,6 +11697,9 @@ struct NanoRunner {
         std::unique_ptr<gpu::Buffer<__half>> gdp_wy_W, gdp_wy_K, gdp_wy_U, gdp_wy_Q, gdp_wy_P;
         std::unique_ptr<gpu::Buffer<float>> gdp_wy_eL;
 #else
+        std::unique_ptr<gpu::Buffer<strix::moe::var16::Queue>> var16_queue;
+        std::unique_ptr<gpu::Buffer<strix::moe::var16::Tile>> var16_tiles;
+        nano_hip_pf::Var16Work var16;
         unsigned hip_wy_chunks = 0;
         std::unique_ptr<gpu::Buffer<_Float16>> hip_wy_q_dec, hip_wy_k_end, hip_wy_w_mat, hip_wy_a_mat, hip_wy_p_mat;
         std::unique_ptr<gpu::Buffer<float>> hip_wy_gamma_end;
@@ -12061,6 +12064,17 @@ struct NanoRunner {
         pf.d_tok_ids = std::make_unique<gpu::Buffer<unsigned>>(T);
         pf.moe_ids = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
         pf.counts = std::make_unique<gpu::Buffer<unsigned>>(cfg.experts);
+#ifdef __HIPCC__
+        static const bool var16_enabled = strix::envcfg::flag("STRIX_NANO_MOE_VAR16", false);
+        if (var16_enabled) {
+            if (!gfx1151_wave32())
+                throw std::runtime_error("B17 VAR16 requires gfx1151 wave32; set STRIX_NANO_MOE_VAR16=0");
+            pf.var16_queue = std::make_unique<gpu::Buffer<strix::moe::var16::Queue>>(1);
+            pf.var16_tiles = std::make_unique<gpu::Buffer<strix::moe::var16::Tile>>(
+                strix::moe::var16::capacity(cfg.experts, T * cfg.top_k));
+            pf.var16 = {pf.var16_queue->p, pf.var16_tiles->p};
+        }
+#endif
         pf.offsets = std::make_unique<gpu::Buffer<unsigned>>(cfg.experts + 1);
         pf.cursors = std::make_unique<gpu::Buffer<unsigned>>(cfg.experts);
         pf.sorted_orig_slot = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
@@ -14959,7 +14973,7 @@ struct NanoRunner {
                     nano_hip_pf::launch_moe_b17_w4a16_wmma_up(
                         up_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
                         pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p,
-                        moe_exp_n, total_slots, cfg.latent, moe_inter_n, cfg.expert_clamp, stream);
+                        moe_exp_n, total_slots, cfg.latent, moe_inter_n, cfg.expert_clamp, stream, pf.var16);
                     if (mixer_split && *mixer_split) {
                         while (mixer_split->has_more()) (void)mixer_split->advance();
                         mixer_split->finish();
@@ -14979,7 +14993,7 @@ struct NanoRunner {
                     }
                     nano_hip_pf::launch_moe_b17_w4a16_wmma_down(
                         dn_exps.original_down(), pf.offsets->p, pf.moe_act_bf16->p, pf.moe_slots->p,
-                        moe_exp_n, total_slots, cfg.latent, moe_inter_n, stream);
+                        moe_exp_n, total_slots, cfg.latent, moe_inter_n, stream, pf.var16);
                     if (shexp_split && shexp_split.has_more()) (void)shexp_split.advance();
                     pf_prof.moe_gemm_ms += prof_mark();
                     moe_combine_partial_batch_kernel<<<T, 256, 0, stream>>>(
@@ -14997,16 +15011,16 @@ struct NanoRunner {
                         nano_hip_pf::launch_moe_b17_w4a16_wmma_up(
                             up_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
                             pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p,
-                            moe_exp_n, total_slots, cfg.latent, moe_inter_n, cfg.expert_clamp, stream);
+                            moe_exp_n, total_slots, cfg.latent, moe_inter_n, cfg.expert_clamp, stream, pf.var16);
                         if (mixer_split->has_more()) (void)mixer_split->advance();
                         nano_hip_pf::launch_moe_b17_w4a16_wmma_down(
                             dn_exps.original_down(), pf.offsets->p, pf.moe_act_bf16->p, pf.moe_slots->p,
-                            moe_exp_n, total_slots, cfg.latent, moe_inter_n, stream);
+                            moe_exp_n, total_slots, cfg.latent, moe_inter_n, stream, pf.var16);
                     } else {
                         nano_hip_pf::launch_moe_b17_w4a16_wmma(
                             up_exps.dev->p, dn_exps.original_down(), pf.offsets->p, pf.sorted_tok->p,
                             pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
-                            moe_exp_n, total_slots, cfg.latent, moe_inter_n, cfg.expert_clamp, stream);
+                            moe_exp_n, total_slots, cfg.latent, moe_inter_n, cfg.expert_clamp, stream, pf.var16);
                     }
                     pf_prof.moe_gemm_ms += prof_mark();
                     moe_combine_partial_batch_kernel<<<T, 256, 0, stream>>>(
@@ -15152,7 +15166,7 @@ struct NanoRunner {
                     nano_hip_pf::launch_moe_b17_w4a16_wmma(
                         up_exps.dev->p, dn_exps.original_down(), pf.offsets->p, pf.sorted_tok->p,
                         pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
-                        cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream);
+                        cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream, pf.var16);
                 }
                 pf_prof.moe_gemm_ms += prof_mark();
                 launch_combine(T, stream, pf.moe_slots->p, pf.orig_to_sorted->p, pf.moe_weights->p,

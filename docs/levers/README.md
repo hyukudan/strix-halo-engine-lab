@@ -1983,6 +1983,7 @@ Removal candidates, not proven dead.
 | `STRIX_NANO_MOE_BM32` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_MOE_SOA` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_MOE_TILE_M` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_NANO_MOE_VAR16` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_MTP_RPB16` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_NO_GDP_FUSE_PF` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_NO_HC_FUSE` | text | site | unclassified | **UNDOCUMENTED** |
