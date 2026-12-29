@@ -4015,6 +4015,13 @@ if(BUILD_TESTING)
     add_test(NAME distributed_cohort_scheduler_tests COMMAND distributed_cohort_scheduler_tests)
     set_tests_properties(distributed_cohort_scheduler_tests PROPERTIES LABELS "cpu;exec")
 
+    add_executable(strix-packed-segments-tests tests/packed_segments_tests.cpp)
+    target_include_directories(strix-packed-segments-tests PRIVATE include)
+    target_compile_features(strix-packed-segments-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-packed-segments-tests)
+    add_test(NAME strix-packed-segments-tests COMMAND strix-packed-segments-tests)
+    set_tests_properties(strix-packed-segments-tests PROPERTIES LABELS "cpu;serve")
+
     add_executable(strix-cohort-arena-tests tests/cohort_arena_tests.cpp)
     target_include_directories(strix-cohort-arena-tests PRIVATE include)
     target_compile_features(strix-cohort-arena-tests PRIVATE cxx_std_20)
