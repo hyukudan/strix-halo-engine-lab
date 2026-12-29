@@ -252,6 +252,14 @@ inline bool nano_copy_ngram() {
     return flag("STRIX_NANO_COPY_NGRAM", true);
 }
 
+inline bool nano_gdp_decode_ring() {
+    return flag("STRIX_NANO_GDP_DECODE_RING", false);
+}
+
+inline bool nano_gdp_decode_wave_norm() {
+    return flag("STRIX_NANO_GDP_DECODE_WAVE_NORM", false);
+}
+
 inline bool nano_gdp_fuse_verify() {
     return flag("STRIX_NANO_GDP_FUSE_VERIFY", true);
 }

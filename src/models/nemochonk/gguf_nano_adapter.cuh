@@ -23,9 +23,7 @@
 #include "strix/moe/ep2_route_filter.hpp"
 #include "strix/moe/mxfp4_soa.hpp"
 #include "core/act_q8_1.cuh"
-#ifndef __HIPCC__
-#include "cuda/core/gdp_prepare.cuh"
-#endif
+#include "core/gdp_prepare.cuh"
 #include "strix/core/iu4_gdp6.cuh"
 #include "strix/core/iu4_retile.cuh"
 #include "core/screened_head.hpp"
@@ -7968,7 +7966,7 @@ __global__ void mtp_copy_prev_h_slots_kernel(float *__restrict__ prev_h_slots,
 #endif
 
 // Stage 3: Per-(head, tok) RMSNorm over V=64
-template <int V>
+template <int V, bool SingleWave = false>
 __global__ void gdp_out_rmsnorm_batch_kernel(const float *__restrict__ y_raw_b,
                                              const float *__restrict__ gain, float *__restrict__ out_b,
                                              unsigned heads, float eps) {
@@ -7976,6 +7974,19 @@ __global__ void gdp_out_rmsnorm_batch_kernel(const float *__restrict__ y_raw_b,
     const unsigned h = blockIdx.x, tok = blockIdx.y, j = threadIdx.x;
     const unsigned b = h * V + j;
     const float yj = y_raw_b[size_t(tok) * heads * V + b];
+    if constexpr (SingleWave) {
+        static_assert(V == 64);
+        const size_t idx = size_t(tok) * heads * V + b;
+        const float upper = y_raw_b[idx + 32];
+        // Preserve both original XOR trees and their lane-zero addition.
+        const float lo = warp_sum32(yj * yj);
+        const float hi = warp_sum32(upper * upper);
+        const float tot = warp_bcast32(lo + hi);
+        const float denom = sqrtf(tot / float(V) + eps);
+        out_b[idx] = yj * gain[b] / denom;
+        out_b[idx + 32] = upper * gain[b + 32] / denom;
+        return;
+    }
     float ss = warp_sum32(yj * yj);
     if ((j & 31U) == 0U) smem[j >> 5] = ss;
     __syncthreads();
@@ -11091,11 +11102,25 @@ struct NanoRunner {
     // storage. Only recurrence kernels address logical StateT elements.
     struct GdpStorage {
         gpu::Buffer<float> memory, history;
+        std::unique_ptr<gpu::Buffer<unsigned>> phase;
+        void canonicalize(STRIX_GN_API(Stream_t) stream) const {
+            if (phase)
+                strix::core::gdp::canonical_history<128, 64, 3><<<unsigned(phase->n / 7), 224, 0, stream>>>(
+                    history.p, phase->p);
+        }
+        void reset_phase(STRIX_GN_API(Stream_t) stream) const {
+            if (phase)
+                gpu::check(STRIX_GN_API(MemsetAsync)(phase->p, 0, phase->n * sizeof(unsigned), stream));
+        }
         explicit GdpStorage(unsigned heads)
             : memory(size_t(heads) * 128 * 64 * gdp_mem_elem_bytes() / sizeof(float)),
               history(size_t(heads) * gpu::Recurrent<128, 64, 3, 4>::W * 4) {
             memory.zero();
             history.zero();
+            if (strix::envcfg::nano_gdp_decode_ring()) {
+                phase = std::make_unique<gpu::Buffer<unsigned>>(heads * 7U);
+                phase->zero();
+            }
         }
     };
     std::map<unsigned, std::unique_ptr<GdpStorage>> gdp_state;
@@ -11609,6 +11634,7 @@ struct NanoRunner {
     }
 
 #ifndef __HIPCC__
+    const bool gdp_wave_norm = strix::envcfg::nano_gdp_decode_wave_norm();
     bool fuse_verify = false;
     bool verifying_iu4 = false;
     std::unique_ptr<gpu::Buffer<std::int8_t>> verify_q8;
@@ -12103,6 +12129,7 @@ struct NanoRunner {
             auto &hs = *gdp_hist_slots.at(l);
             gpu::check(STRIX_GN_API(MemcpyAsync)(ms.p + size_t(slot) * st->memory.n, st->memory.p,
                                                  st->memory.n * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            st->canonicalize(stream);
             gpu::check(STRIX_GN_API(MemcpyAsync)(hs.p + size_t(slot) * st->history.n, st->history.p,
                                                  st->history.n * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice), stream));
         }
@@ -12207,6 +12234,7 @@ struct NanoRunner {
     void reset_single_gdp() {
         for (auto &[l, st] : gdp_state) {
             gpu::check(STRIX_GN_API(MemsetAsync)(st->memory.p, 0, st->memory.n * sizeof(float), stream));
+            st->reset_phase(stream);
             gpu::check(STRIX_GN_API(MemsetAsync)(st->history.p, 0, st->history.n * sizeof(float), stream));
         }
     }
@@ -12305,6 +12333,7 @@ struct NanoRunner {
                 gpu::check(STRIX_GN_API(MemcpyAsync)(st->memory.p, sn.mem->p + size_t(snap_idx) * sn.stride_mem,
                                                      size_t(sn.stride_mem) * sizeof(float),
                                                      STRIX_GN_API(MemcpyDeviceToDevice), stream));
+                st->reset_phase(stream);
                 gpu::check(STRIX_GN_API(MemcpyAsync)(st->history.p, sn.hist->p + size_t(snap_idx) * sn.stride_hist,
                                                      size_t(sn.stride_hist) * sizeof(float),
                                                      STRIX_GN_API(MemcpyDeviceToDevice), stream));
@@ -13289,11 +13318,20 @@ struct NanoRunner {
                                            mat_bytes_of(p + "ssm_alpha.weight") + mat_bytes_of(p + "attn_gate.weight");
             }
             // Fused pack + conv1d+SiLU + Q/K L2 norm + gates (1 launch instead of 4!)
-            gdp_pack_conv_l2_gates_decode_kernel<128, 64, 3, 4><<<GH, 256, 0, stream>>>(
-                pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"),
-                pf.gdp_beta->p, pf.gdp_decay->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
-                st.history.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-                GH, 1e-6f, -20.f);
+            if (st.phase) {
+                strix::core::gdp::gdp_pack_conv_l2_gates_kernel<128, 64, 3, 4, 1, true, true>
+                    <<<GH, 256, 0, stream>>>(
+                        pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"),
+                        pf.gdp_beta->p, pf.gdp_decay->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
+                        nullptr, st.history.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, GH, 1U, 1e-6f, -20.f,
+                        nullptr, 0U, st.phase->p);
+            } else {
+                gdp_pack_conv_l2_gates_decode_kernel<128, 64, 3, 4><<<GH, 256, 0, stream>>>(
+                    pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"),
+                    pf.gdp_beta->p, pf.gdp_decay->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
+                    st.history.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                    GH, 1e-6f, -20.f);
+            }
             prof_dec_mark(&dec_prof.gdp_pack_conv_ms);
 
             dispatch_gdp_state([&](auto *tag) {
@@ -13302,8 +13340,13 @@ struct NanoRunner {
                     reinterpret_cast<StateT *>(st.memory.p), pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
                     pf.gdp_gate->p, pf.gdp_yraw->p, GH, 1, static_cast<StateT *>(nullptr), 0);
             });
-            gdp_out_rmsnorm_batch_kernel<64><<<dim3(GH, 1), 64, 0, stream>>>(
-                pf.gdp_yraw->p, store.f32(p + "ssm_norm.weight"), pf.gdp_out->p, GH, cfg.rms_eps);
+            if (gdp_wave_norm) {
+                gdp_out_rmsnorm_batch_kernel<64, true><<<dim3(GH, 1), 32, 0, stream>>>(
+                    pf.gdp_yraw->p, store.f32(p + "ssm_norm.weight"), pf.gdp_out->p, GH, cfg.rms_eps);
+            } else {
+                gdp_out_rmsnorm_batch_kernel<64><<<dim3(GH, 1), 64, 0, stream>>>(
+                    pf.gdp_yraw->p, store.f32(p + "ssm_norm.weight"), pf.gdp_out->p, GH, cfg.rms_eps);
+            }
             prof_dec_mark(&dec_prof.gdp_state_ms);
             if (dec_prof_active)
                 dec_prof.gdp_state_bytes += size_t(GH) * 64 * 128 * gdp_mem_elem_bytes() * 2;
@@ -13550,6 +13593,7 @@ struct NanoRunner {
             }
 #endif
         }
+        if (!multislot && !pack) st.canonicalize(stream);
         float *sm = nullptr, *sh = nullptr;
         unsigned ssm = 0, ssh = 0;
         if (save_snaps) {
@@ -13563,7 +13607,7 @@ struct NanoRunner {
         static const bool gdp_fuse_pf = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_GDP_FUSE_PF") == nullptr);
         if (fuse_verify && save_snaps && !multislot && T >= 2U && T <= 4U &&
             (GH == 12U || GH == 24U)) {
-            strix::cuda::core::gdp_pack_conv_l2_gates_kernel<128, 64, 3, 4, 4, true>
+            strix::core::gdp::gdp_pack_conv_l2_gates_kernel<128, 64, 3, 4, 4, true>
                 <<<GH, 256, 0, stream>>>(
                     pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"),
                     pf.gdp_beta->p, pf.gdp_decay->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
@@ -13573,7 +13617,7 @@ struct NanoRunner {
             cuda_prepared_gdp = true;
         } else if (!pack && !multislot && !hip_did_fused_gdp6 && gdp_fuse_pf && !save_snaps && T > 8U) {
             constexpr unsigned kBT = 16U;
-            strix::cuda::core::gdp_pack_conv_l2_gates_kernel<128, 64, 3, 4, kBT>
+            strix::core::gdp::gdp_pack_conv_l2_gates_kernel<128, 64, 3, 4, kBT>
                 <<<dim3(cfg.gdp_heads, (T + kBT - 1U) / kBT), 256, 0, stream>>>(
                     pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"),
                     pf.gdp_beta->p, pf.gdp_decay->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
@@ -15812,6 +15856,7 @@ struct NanoRunner {
         for (auto &[l, st] : gdp_state) {
             (void)l;
             gpu::check(STRIX_GN_API(MemsetAsync)(st->memory.p, 0, st->memory.n * sizeof(float), stream));
+            st->reset_phase(stream);
             gpu::check(STRIX_GN_API(MemsetAsync)(st->history.p, 0, st->history.n * sizeof(float), stream));
         }
     }
@@ -15853,6 +15898,7 @@ struct NanoRunner {
             const std::size_t mem_b = st.memory.n * sizeof(float);
             const std::size_t hist_b = st.history.n * sizeof(float);
             gpu::check(STRIX_GN_API(MemcpyAsync)(dst, st.memory.p, mem_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
+            st.canonicalize(stream);
             gpu::check(STRIX_GN_API(MemcpyAsync)(dst + mem_b, st.history.p, hist_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
             return;
@@ -15895,6 +15941,7 @@ struct NanoRunner {
             const std::size_t mem_b = st.memory.n * sizeof(float);
             const std::size_t hist_b = st.history.n * sizeof(float);
             gpu::check(STRIX_GN_API(MemcpyAsync)(st.memory.p, src, mem_b, STRIX_GN_API(MemcpyHostToDevice), stream));
+            st.reset_phase(stream);
             gpu::check(STRIX_GN_API(MemcpyAsync)(st.history.p, src + mem_b, hist_b, STRIX_GN_API(MemcpyHostToDevice), stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
             return;
@@ -16121,6 +16168,7 @@ struct NanoRunner {
                 const auto& sn = gdp_snaps.at(l);
                 gpu::check(STRIX_GN_API(MemcpyAsync)(sn.mem->p, st->memory.p, st->memory.n * sizeof(float),
                                            STRIX_GN_API(MemcpyDeviceToDevice), stream));
+                st->canonicalize(stream);
                 gpu::check(STRIX_GN_API(MemcpyAsync)(sn.hist->p, st->history.p, st->history.n * sizeof(float),
                                            STRIX_GN_API(MemcpyDeviceToDevice), stream));
             }

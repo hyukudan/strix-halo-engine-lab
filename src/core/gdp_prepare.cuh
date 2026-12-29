@@ -2,13 +2,53 @@
 
 #include "core/act_q8_1.cuh"
 
-namespace strix::cuda::core {
+namespace strix::core::gdp {
+
+template<class T>
+__device__ __forceinline__ T lane_zero(T x) {
+#ifdef __HIPCC__
+    return __shfl(x, 0, 32);
+#else
+    return __shfl_sync(0xffffffffU, x, 0, 32);
+#endif
+}
+
+// One device cursor per segment so graph replay needs neither a host step
+// nor a block fence. Only lane zero accesses the cursor, even on reset.
+template<bool Reset>
+__device__ __forceinline__ unsigned take_phase(unsigned *phase, unsigned h, unsigned wid, unsigned lane) {
+    unsigned slot = 0;
+    if (lane == 0) {
+        unsigned &cursor = phase[h * 7U + wid];
+        slot = cursor;
+        cursor = Reset ? 0U : (slot + 1U) & 3U;
+    }
+    return lane_zero(slot);
+}
+
+template<int K, int V, int R>
+__global__ void canonical_history(float *history, unsigned *phase) {
+    static_assert(K == 128 && V == 64 && R == 3);
+    const unsigned wid = threadIdx.x / 32U, lane = threadIdx.x % 32U;
+    const unsigned slot = take_phase<true>(phase, blockIdx.x, wid, lane);
+    if (!slot) return;
+    constexpr unsigned qk = (R + 1) * K;
+    const unsigned base = blockIdx.x * (qk + R * V) + (wid <= R ? wid * K : qk + (wid - R - 1) * V);
+    for (unsigned d = lane; d < (wid <= R ? K : V); d += 32U) {
+        float *row = history + (base + d) * 4U;
+        float tmp[4];
+#pragma unroll
+        for (unsigned t = 0; t < 4; ++t) tmp[t] = row[(slot + t) & 3U];
+#pragma unroll
+        for (unsigned t = 0; t < 4; ++t) row[t] = tmp[t];
+    }
+}
 
 // Fused GDP pack + conv1d+SiLU + Q/K L2 norm + gate precompute (tiled prefill or single-tile verify).
 // Eliminates gdp_qkv intermediate write/read (~35 GB HBM @ PF 8K), gdp_taps copy, and xconv L2-norm round-trip (~27 GB HBM).
 // Zero shared memory, zero __syncthreads(): warps 0..3 own Q,K0..K2 (4 ch/lane), warps 4..6 own V0..V2 (2 ch/lane),
 // warp 7 computes retain/beta for all BT tokens in parallel. Each thread slides a 4-tap window in registers.
-template <int K, int V, int R, int TCONV, int BT = 16, bool Verify = false>
+template <int K, int V, int R, int TCONV, int BT = 16, bool Verify = false, bool Ring = false>
 __global__ void __launch_bounds__(256)
 gdp_pack_conv_l2_gates_kernel(
     const float *__restrict__ q_in, const float *__restrict__ k_in, const float *__restrict__ v_in,
@@ -17,7 +57,8 @@ gdp_pack_conv_l2_gates_kernel(
     const float *__restrict__ prev_hist, float *__restrict__ out_hist,
     float *__restrict__ out_xconv, float *__restrict__ out_beta,
     unsigned heads, unsigned n_tok, float qk_eps, float floor_val,
-    float *__restrict__ snapshots = nullptr, unsigned stride = 0) {
+    float *__restrict__ snapshots = nullptr, unsigned stride = 0, unsigned *phase = nullptr) {
+    static_assert(!Ring || (Verify && BT == 1));
     static_assert(K == 128 && V == 64 && R == 3 && TCONV == 4);
     constexpr int QW = K, KW = K * R, W = K + (K + V) * R;
     const unsigned h = blockIdx.x;
@@ -45,6 +86,8 @@ gdp_pack_conv_l2_gates_kernel(
         return;
     }
 
+    unsigned slot = 0;
+    if constexpr (Ring) slot = take_phase<false>(phase, h, wid, lane);
     const bool is_qk = (wid <= unsigned(R));
     const unsigned n_per_lane = is_qk ? (K / 32) : (V / 32);  // 4 for Q/K, 2 for V
     const unsigned ch_base_in_head = is_qk ? (wid * K) : (QW + KW + (wid - unsigned(R + 1)) * V);
@@ -87,7 +130,8 @@ gdp_pack_conv_l2_gates_kernel(
             for (int t = 0; t < TCONV - 1; ++t) {
                 const int st = int(tok0) + t - (TCONV - 1);
                 // Verify owns the whole sequence and updates live history in place.
-                if constexpr (Verify) p[j][t] = out_hist[size_t(c) * TCONV + t + 1];
+                if constexpr (Ring) p[j][t] = out_hist[size_t(c) * TCONV + ((slot + t + 1U) & 3U)];
+                else if constexpr (Verify) p[j][t] = out_hist[size_t(c) * TCONV + t + 1];
                 else p[j][t] = (st < 0) ? __ldg(prev_hist + size_t(c) * TCONV + (st + TCONV))
                                    : __ldg(in_base + size_t(st) * in_tok_stride + d);
             }
@@ -107,7 +151,9 @@ gdp_pack_conv_l2_gates_kernel(
 #pragma unroll
                 for (int t = 0; t < TCONV - 1; ++t) a = fmaf(p[j][t], w[j][t], a);
                 a = fmaf(cur, w[j][TCONV - 1], a);
-                if constexpr (Verify) {
+                if constexpr (Ring) {
+                    out_hist[size_t(hc_base + d) * TCONV + slot] = cur;
+                } else if constexpr (Verify) {
                     // Partial prefixes restore from snapshots. Full acceptance keeps live state.
                     float *dst = tok + 1U == n_tok ? out_hist : snapshots + size_t(tok) * stride;
                     dst += size_t(hc_base + d) * TCONV;
@@ -126,7 +172,7 @@ gdp_pack_conv_l2_gates_kernel(
         }
         float *out_ptr = out_xconv + size_t(tok) * out_tok_stride + hc_base;
         if (is_qk) {
-            ss = __shfl_sync(0xffffffffU, strix::core::act_q8_1::warp_sum32(ss), 0) + qk_eps;
+            ss = lane_zero(strix::core::act_q8_1::warp_sum32(ss)) + qk_eps;
             const float inv = Verify ? 1.f / sqrtf(ss) : rsqrtf(ss);
 #pragma unroll
             for (unsigned j = 0; j < 4U; ++j) {
@@ -160,4 +206,4 @@ gdp_pack_conv_l2_gates_kernel(
     }
 }
 
-} // namespace strix::cuda::core
+} // namespace strix::core::gdp

@@ -590,6 +590,7 @@ private:
             gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
                 st->memory.p, ms.p + size_t(slot) * st->memory.n,
                 st->memory.n * sizeof(float), STRIX_NANO_COHORT_API(MemcpyDeviceToDevice), runner_.stream));
+            st->reset_phase(runner_.stream);
             gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
                 st->history.p, hs.p + size_t(slot) * st->history.n,
                 st->history.n * sizeof(float), STRIX_NANO_COHORT_API(MemcpyDeviceToDevice), runner_.stream));
@@ -629,6 +630,7 @@ private:
             gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
                 ms.p + size_t(slot) * st->memory.n, st->memory.p,
                 st->memory.n * sizeof(float), STRIX_NANO_COHORT_API(MemcpyDeviceToDevice), runner_.stream));
+            st->canonicalize(runner_.stream);
             gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
                 hs.p + size_t(slot) * st->history.n, st->history.p,
                 st->history.n * sizeof(float), STRIX_NANO_COHORT_API(MemcpyDeviceToDevice), runner_.stream));
