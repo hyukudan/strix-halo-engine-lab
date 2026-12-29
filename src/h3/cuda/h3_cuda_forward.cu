@@ -10,11 +10,13 @@
 #include "strix/env_flags.hpp"
 #include "strix/exec/modulation_cache.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <future>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -132,6 +134,13 @@ struct CudaDitEngine::Impl {
     DevBuf d_temb, d_mod_row, d_rc, d_rs;
     std::uint32_t cached_rope_s = 0;
     std::uint64_t cached_rope_hash = 0;
+    // Pinned host storage keeps both D2H copies asynchronous. The first
+    // word holds the flush count, followed by the optional FP32 rows.
+    struct FreeHost {
+        void operator()(unsigned* ptr) const { cudaFreeHost(ptr); }
+    };
+    std::unique_ptr<unsigned, FreeHost> readback;
+    std::size_t readback_bytes = 0;
     DevBuf euler_state;
     block::ImageEulerCursor euler_cursor;
     DevBuf d_vrows, d_vdst;
@@ -465,6 +474,14 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
     const std::uint32_t mv = vseg.stop - vseg.start;
 
     I.ensure_workspace(S, nt, mv);
+    const auto row_count = static_cast<std::size_t>(mv) * kVideoPatch;
+    const auto required = sizeof(unsigned) + row_count * sizeof(float);
+    if (required > I.readback_bytes) {
+        void* ptr = nullptr;
+        cuda_check(cudaMallocHost(&ptr, required), "allocate step readback");
+        I.readback.reset(static_cast<unsigned*>(ptr));
+        I.readback_bytes = required;
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
 
@@ -685,18 +702,28 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
         cudaEventRecord(I.prof_step_end, I.stream);
     }
 
+    const bool final_euler = euler && euler->index == 5;
     if (euler) {
-        const bool last = euler->index == 5;
         cuda_check(core::pointwise::elements(euler->rows.size(), block::ImageEuler{
-            I.euler_state.as<float>(), last ? nullptr : I.d_vrows.as<float>(), I.d_out_rows.as<float>(),
+            I.euler_state.as<float>(), final_euler ? nullptr : I.d_vrows.as<float>(), I.d_out_rows.as<float>(),
             pdd->sigma, euler->dt}, I.stream), "Euler update");
-        if (last) {
-            euler->rows = download_vec<float>(I.euler_state.as<float>(), euler->rows.size(), I.stream);
-            euler->complete = true;
-        }
     }
-    const auto out_rows = euler ? std::vector<float>{} : download_vec<float>(I.d_out_rows.p, static_cast<std::size_t>(mv) * kVideoPatch, I.stream);
-    const auto fl_vec = download_vec<unsigned>(I.d_flushed.p, 1, I.stream);
+    auto* flushed = I.readback.get();
+    auto* out_rows = reinterpret_cast<float*>(flushed + 1);
+    const auto count = (!euler || final_euler) ? row_count : 0;
+    const void* src = euler ? I.euler_state.p : I.d_out_rows.p;
+    cuda_check(cudaMemcpyAsync(flushed, I.d_flushed.p, sizeof(unsigned), cudaMemcpyDeviceToHost, I.stream),
+               "D2H download");
+    // Drain the first copy even if enqueueing the second fails.
+    const auto copied = count ? cudaMemcpyAsync(out_rows, src, count * sizeof(float),
+                                                cudaMemcpyDeviceToHost, I.stream) : cudaSuccess;
+    const auto synced = cudaStreamSynchronize(I.stream);
+    cuda_check(copied, "D2H download");
+    cuda_check(synced, "D2H sync");
+    if (final_euler) {
+        std::copy_n(out_rows, count, euler->rows.begin());
+        euler->complete = true;
+    }
 
     const double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (I.prof) {
@@ -721,8 +748,8 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
     }
     if (timings) {
         timings->step_ms = step_ms;
-        timings->flushed_groups = fl_vec[0];
-        timings->resident_gb = static_cast<double>(I.resident + I.ada_cache.capacity_bytes()) / (1024.0 * 1024.0 * 1024.0);
+        timings->flushed_groups = *flushed;
+        timings->resident_gb = static_cast<double>(resident_bytes()) / (1024.0 * 1024.0 * 1024.0);
     }
 
     if (euler) {
@@ -730,7 +757,7 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
         return {};
     }
     StreamOutputs so;
-    const std::vector<float> v = unpatchify_video(out_rows.data(), L.latent_t, L.latent_h, L.latent_w);
+    const std::vector<float> v = unpatchify_video(out_rows, L.latent_t, L.latent_h, L.latent_w);
     so.video_neg_v.resize(v.size());
     for (std::size_t i = 0; i < v.size(); ++i) so.video_neg_v[i] = gemm::f32_to_bf16(-v[i]);
     return so;
