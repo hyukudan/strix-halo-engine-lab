@@ -248,11 +248,13 @@ std::vector<Result> run_chain(const Weights& m, const std::vector<std::uint32_t>
 // equal one rank's.
 struct Shared {
     Result res[2];
+    std::vector<std::byte> state[2];
+    std::vector<unsigned> order[2];
     std::vector<float> head_rows, first_rows;   // the final rows of every window: computed on the head, received on stage 0
     std::uint64_t state_bytes[2]{}, tail_bytes[2]{};
 };
 Shared run_share(const Weights& m, const std::vector<std::uint32_t>& prompt, unsigned width, unsigned gen, std::uint32_t cut,
-                 int corrupt = 0) {
+                 int corrupt = 0, bool duplex = false) {
     Shared out;
     const std::vector<std::uint32_t> cuts{0, cut, m.layers};
     Channel link;
@@ -309,11 +311,27 @@ Shared run_share(const Weights& m, const std::vector<std::uint32_t>& prompt, uns
                 if (!p.head() && !head_done.load()) out.res[s].error = "hand-off started before the head stage finished";
                 const std::uint32_t first = p.head() ? t.top() : 0U;
                 layers::RelayOps r;
-                r.save = [&](std::uint32_t layer) { return t.save(layer, layer + 1U); };
-                r.load = [&](std::uint32_t layer, std::span<const std::byte> b) { t.load(layer, layer + 1U, b); };
-                r.layer_bytes = [](std::uint32_t) { return std::uint64_t{H} * 8U; };
+                // Unequal wire lengths exercise both the duplex prefix and one-way suffix.
+                r.save = [&](std::uint32_t layer) {
+                    auto image = t.save(layer, layer + 1U);
+                    image.resize(image.size() + layer, std::byte{0x5a});
+                    return image;
+                };
+                r.layer_bytes = [](std::uint32_t layer) { return std::uint64_t{H} * 8U + layer; };
+                r.load = [&](unsigned layer, std::span<const std::byte> b) {
+                    out.order[s].push_back(layer);
+                    t.load(layer, layer + 1U, b.first(H * 8U));
+                };
                 r.chunk_bytes = chunk;
-                const auto rs = layers::share_state(p, first, s ? &up : nullptr, s ? nullptr : &down, r);
+                const auto& peer = s ? up : down;
+                const auto exchange = [&](std::span<const std::byte> tx, std::span<std::byte> rx) {
+                    if (tx.data() == rx.data() || tx.size() != rx.size()) throw std::runtime_error("exchange buffers");
+                    peer.send(tx);
+                    peer.receive(rx);
+                };
+                const auto rs = duplex ? layers::share_state_duplex(p, first, peer, r, exchange)
+                                       : layers::share_state(p, first, s ? &up : nullptr, s ? nullptr : &down, r);
+                out.state[s] = t.save(0, m.layers);
                 out.state_bytes[s] = rs.bytes;
                 layers::TailOps tail;
                 tail.row_bytes = row_bytes;
@@ -527,6 +545,10 @@ int main() {
     }
     // two-stage prefill shared with a decode on every rank: both ranks' ids / decode logits equal one rank; the head's
     // per-window rows reach stage 0 byte for byte; the state moved is every layer once per direction
+    const layers::WindowCost costs[]{{512, 10.0}, {256, 5.3}};
+    expect(layers::two_stage_window_rows(2048, costs) == 256 &&
+           layers::two_stage_window_rows(8192, costs) == 512 &&
+           layers::two_stage_window_rows(32768, costs) == 512, "two-stage fill cost across prompt lengths");
     unsigned shared = 0;
     for (std::uint32_t k = 1; k < 7; ++k) {
         const auto r = run_share(m, prompt, width, gen, k);
@@ -538,10 +560,17 @@ int main() {
                    std::memcmp(r.res[s].dec_logits.data(), ref.dec_logits.data(), ref.dec_logits.size() * 4U) == 0,
                    tag + " stage " + std::to_string(s) + " decode logits bytes differ from one rank");
         }
-        expect(r.state_bytes[0] == 7U * H * 8U && r.state_bytes[1] == 7U * H * 8U,
+        expect(r.state_bytes[0] == 7U * H * 8U + 21U && r.state_bytes[1] == r.state_bytes[0],
                tag + " state bytes: every layer once per rank (sent own + received peer's)");
         expect(r.head_rows.size() == prompt.size() * H && r.first_rows == r.head_rows, tag + " returned rows differ from the head's");
         expect(r.tail_bytes[0] == prompt.size() * H * 4U && r.tail_bytes[1] == r.tail_bytes[0], tag + " tail bytes");
+        const auto d = run_share(m, prompt, width, gen, k, k == 3 ? 1 : 0, true);
+        for (unsigned s = 0; s < 2U; ++s) {
+            expect(d.res[s].error.empty(), tag + " duplex: " + d.res[s].error);
+            expect(d.order[s] == r.order[s] && d.state[s] == r.state[s] && d.state_bytes[s] == r.state_bytes[s],
+                   tag + " duplex import order or state bytes");
+            expect(d.res[s].ids == r.res[s].ids && d.first_rows == r.first_rows, tag + " duplex token or tail rows");
+        }
         ++shared;
     }
     // a payload damaged in flight once is detected by its checksum and sent again: same ids, one resend counted by the

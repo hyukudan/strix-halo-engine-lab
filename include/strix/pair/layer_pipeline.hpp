@@ -844,6 +844,75 @@ inline RelayStats share_state(const Placement& p, std::uint32_t first_token, con
     return total;
 }
 
+// Two-stage alternative to share_state. Both peers must agree on this protocol and chunk size.
+// exchange completes both buffers before returning. Engine callbacks stay on the calling thread.
+// Pair layers in ascending order, exchanging their common prefix concurrently. Only the longer
+// payload's suffix travels one way. A NACK retries both images before either is imported.
+template<class Exchange>
+inline RelayStats share_state_duplex(const Placement& p, std::uint32_t first_token, const Link& peer,
+                                     const RelayOps& ops, Exchange exchange) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    p.check();
+    if (p.stages() != 2U || !ops.layer_bytes || !ops.chunk_bytes)
+        throw std::invalid_argument("duplex state: need two stages, layer sizes and a positive chunk");
+    const auto checksum = [&](std::span<const std::byte> bytes) {
+        if (ops.checksum) return ops.checksum(bytes);
+        SeamCrc crc; crc.update(bytes); return crc.value();
+    };
+    RelayStats out;
+    out.token = first_token;
+    const auto other = 1U - p.stage;
+    const auto mine = p.last() - p.first(), theirs = p.cuts[other + 1U] - p.cuts[other];
+    std::vector<std::byte> rx;
+    for (std::uint32_t i = 0; i < std::max(mine, theirs); ++i) {
+        const auto local = p.first() + i, remote = p.cuts[other] + i;
+        const auto tx = i < mine ? ops.save(local) : std::vector<std::byte>{};
+        const std::uint64_t header[5]{state_magic, local, tx.size(), checksum(tx), first_token};
+        std::uint64_t incoming[5]{};
+        const auto admit = [&](const std::uint64_t (&h)[5]) {
+            if (h[0] != state_magic || h[1] != remote || h[2] > ops.max_message_bytes ||
+                h[2] != ops.layer_bytes(remote) || h[4] > UINT32_MAX || (p.embeds() && i && h[4] != out.token))
+                throw std::runtime_error("duplex state: unexpected layer, length or token");
+        };
+        if (i >= theirs) {
+            out.resends += send_verified(peer, header, tx, ops.chunk_bytes);
+        } else if (i >= mine) {
+            out.resends += receive_verified(peer, incoming, rx, state_magic, checksum, ops.chunk_bytes, "duplex state", admit);
+        } else {
+            exchange(std::as_bytes(std::span(header)), std::as_writable_bytes(std::span(incoming)));
+            admit(incoming);
+            rx.resize(static_cast<std::size_t>(incoming[2]));
+            const auto common = std::min(tx.size(), rx.size());
+            for (unsigned attempt = 0;; ++attempt) {
+                for (std::size_t at = 0; at < common;) {
+                    const auto n = std::min(common - at, ops.chunk_bytes);
+                    exchange(std::span(tx).subspan(at, n), std::span(rx).subspan(at, n));
+                    at += n;
+                }
+                if (tx.size() > common) send_chunked(peer, std::span(tx).subspan(common), ops.chunk_bytes);
+                if (rx.size() > common) receive_chunked(peer, std::span(rx).subspan(common), ops.chunk_bytes);
+                const std::uint64_t ack = checksum(rx) == incoming[3] ? 1U : 0U;
+                std::uint64_t accepted = 0;
+                exchange(std::as_bytes(std::span(&ack, 1)), std::as_writable_bytes(std::span(&accepted, 1)));
+                if (ack && accepted == 1U) break;
+                if (accepted > 1U || attempt + 1U == message_attempts)
+                    throw std::runtime_error("duplex state: bad acknowledgement or checksum");
+                out.resends += 2U;
+            }
+        }
+        if (i < theirs) {
+            ops.load(remote, rx);
+            if (p.embeds()) out.token = static_cast<std::uint32_t>(incoming[4]);
+            out.bytes += rx.size();
+        }
+        out.bytes += tx.size();
+    }
+    out.messages = p.cuts.back();
+    out.ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    return out;
+}
+
 // Per-window rows from the head stage back to the first stage after a two-stage prefill (the rows only the head computes:
 // the final trunk hidden that a speculation drafter reads on every rank). One message per window, in window order:
 // {tail_magic, window, rows, bytes, checksum} + bytes. `save` fills the head's rows of one window (its own record of them),
