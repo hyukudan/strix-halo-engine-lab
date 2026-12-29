@@ -59,8 +59,12 @@ if(BUILD_TESTING)
 
     strix_add_cpu_contract_test(magi2_shard_verify_tests)
     strix_add_cpu_contract_test(magi2_safetensors_loader_tests)
+    strix_add_cpu_contract_test(magi2_dit_weights_tests)
     set(STRIX_MAGI2_CHECKPOINT_DIR "" CACHE PATH "Optional MAGI-2 header scan directory")
     if(STRIX_MAGI2_CHECKPOINT_DIR)
+        add_test(NAME magi2_dit_header_scan
+                 COMMAND magi2_dit_weights_tests "${STRIX_MAGI2_CHECKPOINT_DIR}")
+        set_tests_properties(magi2_dit_header_scan PROPERTIES LABELS cpu)
         add_test(NAME magi2_safetensors_header_scan
                  COMMAND magi2_safetensors_loader_tests "${STRIX_MAGI2_CHECKPOINT_DIR}")
         set_tests_properties(magi2_safetensors_header_scan PROPERTIES LABELS cpu)
