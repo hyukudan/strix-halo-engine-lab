@@ -37,6 +37,7 @@ struct MtpContextDraftConfig {
     // learned chain row acceptance of at least this (t36: rewrite-py-es 203/203 rows -2.4 %, json 621/701 +1.2 %).
     double chain_first_accept = 0.95;
     // Optional replacement for the initial copy probe only. The verifier owns publication.
+    std::uint32_t copy_probe_cap = 0U;  // Optional bound for the startup depth receipt.
     void (*copy_probe)(std::shared_ptr<lookup::UncoupledCopy>&, std::span<const std::uint32_t>,
                        std::size_t, std::span<const std::uint32_t>, std::vector<std::uint32_t>&) = nullptr;
 };
@@ -126,6 +127,8 @@ public:
     // Roll back a copy-first selection (from begin_copy_cycle_view) when a cohort round falls back to a resident
     // device round instead of verifying the lookup copy.
     void discard_copy_selection() noexcept {
+        if (!copy_shadow_.empty() && stats_.copy_first_cycles) --stats_.copy_first_cycles;
+        copy_shadow_.clear();
         if (selected_rows_ != 0) {
             if (stats_.copy_first_cycles != 0) --stats_.copy_first_cycles;
             if (stats_.selected_cycles != 0) --stats_.selected_cycles;
@@ -169,6 +172,9 @@ private:
     MtpContextDraftConfig config_;
     bool copy_edit_first_;
     std::shared_ptr<lookup::UncoupledCopy> copy_history_;
+    // Keep the probe through a device win to learn from the same committed truth.
+    std::vector<std::uint32_t> copy_shadow_;
+    std::vector<double> copy_tried_, copy_kept_;
     std::vector<std::uint32_t> context_;
     // Ends of every min_suffix-token key in context_; longer suffixes are measured on its candidates.
     ContextKeyIndex index_;

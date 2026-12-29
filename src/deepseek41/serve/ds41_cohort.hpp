@@ -721,6 +721,7 @@ private:
 
 inline void bind_ds41_copy15(::strix::serve::CohortConfig& config, std::uint32_t draft_ranks) {
     if (config.context_draft && draft_ranks != 0U && ::strix::env_flag_default_off("STRIX_DS41_COPY15")) {
+        config.draft.copy_probe_cap = lookup::cohort_copy15_cap;
         config.draft.copy_probe = &lookup::cohort_copy15_probe;
     }
 }

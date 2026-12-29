@@ -31,9 +31,11 @@ struct CohortCopyResult {
     std::optional<std::uint32_t> pending;
 };
 
+inline constexpr std::uint32_t cohort_copy15_cap = 15U;
+
 [[nodiscard]] inline UncoupledCopyProposal cohort_copy15_propose(
     UncoupledCopy& copy, std::uint32_t pending, std::size_t room, std::span<const std::uint32_t> stops) {
-    return copy.propose(pending, static_cast<std::uint32_t>(std::min<std::size_t>(room, 15U)), stops);
+    return copy.propose(pending, static_cast<std::uint32_t>(std::min<std::size_t>(room, cohort_copy15_cap)), stops);
 }
 
 // Split-phase cohorts already compact misses and verify the whole batch.

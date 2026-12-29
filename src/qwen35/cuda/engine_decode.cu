@@ -580,11 +580,6 @@ void CudaEngine::Impl::enqueue_commit_slot_state(std::span<const std::uint32_t> 
                             partial, s));
 }
 
-void CudaEngine::Impl::commit_slot_state(std::span<const std::uint32_t> keep, bool partial) {
-    enqueue_commit_slot_state(keep, partial);
-    CK(cudaStreamSynchronize(s));
-}
-
 void CudaEngine::Impl::commit_slots(const std::uint32_t* accept) {
     ss.book.check_accept(accept);
     const auto& last = ss.book.pending();
@@ -595,7 +590,7 @@ void CudaEngine::Impl::commit_slots(const std::uint32_t* accept) {
         any = any || accept[i] != 0U;
         keep[ss.eager_groups + i] = accept[i];
     }
-    if (any) commit_slot_state(std::span(keep).first(ss.eager_groups + last.size()), partial);
+    if (any) enqueue_commit_slot_state(std::span(keep).first(ss.eager_groups + last.size()), partial);
     ss.book.commit(accept);
     ss.eager_groups = 0;
 }

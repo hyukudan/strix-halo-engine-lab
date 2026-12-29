@@ -465,7 +465,6 @@ struct CudaEngine::Impl {
 
     void enqueue_commit_slot_state(std::span<const std::uint32_t> keep, bool partial);
 
-    void commit_slot_state(std::span<const std::uint32_t> keep, bool partial);
 
     void commit_slots(const std::uint32_t* accept);
 
