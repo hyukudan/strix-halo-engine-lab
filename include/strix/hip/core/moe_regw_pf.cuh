@@ -31,16 +31,34 @@ constexpr bool admitted(unsigned experts, std::size_t slots) {
     return experts && experts <= 65535 && slots && slots <= max_slots;
 }
 
-// Independent CTAs retain the original K order. Trade a second weight
-// read for at most 64 live FP32 accumulators per lane in the tall buckets.
-STRIX_REGW_HD constexpr unsigned parts(unsigned f) { return f >= 6 ? 2 : 1; }
-STRIX_REGW_HD constexpr unsigned width(unsigned f) { return (f + parts(f) - 1) / parts(f); }
+// Each CTA owns the entire tile and reads its weights once.
+STRIX_REGW_HD constexpr unsigned parts(unsigned) { return 1; }
 
-STRIX_REGW_HD constexpr moe::var16::Tile slice(Tile t, unsigned f, unsigned part) {
-    const unsigned span = width(f) * 16;
-    const unsigned skip = part * span;
-    const unsigned left = t.rows - skip;
-    return {t.expert, t.first + skip, left < span ? left : span};
+inline constexpr unsigned ordered_limit = 1024;
+inline constexpr unsigned full_rows = moe::var16::max_rows;
+
+STRIX_REGW_HD inline unsigned prefix_full(unsigned *base, unsigned experts) {
+    unsigned total = 0;
+    for (unsigned e = 0; e < experts; ++e) {
+        const unsigned count = base[e];
+        base[e] = total;
+        total += count;
+    }
+    return total;
+}
+
+STRIX_REGW_HD inline unsigned place_full(Tile *tiles, unsigned pos, unsigned expert,
+                                         unsigned first, unsigned end) {
+    for (; end - first >= full_rows; first += full_rows)
+        tiles[pos++] = pack({expert, first, full_rows});
+    return first;
+}
+
+// Check every B17 exponent once during upload, even across unaligned chunk boundaries.
+inline bool admitted_chunk(const std::uint8_t *data, std::size_t bytes, std::size_t done) {
+    for (std::size_t i = (17 - done % 17) % 17; i < bytes; i += 17)
+        if (data[i] > 128) return false;
+    return true;
 }
 
 // One partial tile per expert. The last bucket also holds all full tiles.
@@ -76,6 +94,20 @@ using b17::table_range;
 using b17::lds_table_range;
 using b17::twice;
 
+// E2M1 * 2^-14. Scalar B17 maps code 8 to +0 below the table range.
+// Adding 0x7e sets the sign mask only for nonzero magnitudes, without byte carries.
+template<unsigned Half>
+STRIX_REGW_HD inline b17::HalfPairs unpack_word(unsigned w, unsigned e) {
+    const unsigned mag = (Half ? w >> 3 : w << 1) & 0x0e0e0e0eU;
+    const unsigned sign = (Half ? w : w << 4) & 0x80808080U;
+    const unsigned m = mag | (sign & ((mag + 0x7e7e7e7eU) | (e >= 115 ? ~0U : 0U)));
+    return {b17::perm_bytes(0, m, 0x010c000cU), b17::perm_bytes(0, m, 0x030c020cU)};
+}
+
+STRIX_REGW_HD constexpr unsigned scale_bits(unsigned e) {
+    return e ? (e + 14) << 23 : 0;
+}
+
 #ifdef __HIPCC__
 struct Work {
     Counts *counts;
@@ -85,11 +117,24 @@ struct Work {
 
 static __global__ void group(Work work, const unsigned *starts, unsigned experts, unsigned slots) {
     const unsigned tid = threadIdx.x;
-    if (tid < buckets) work.counts->size[tid] = 0;
+    __shared__ unsigned base[ordered_limit];
+    const bool ordered = experts <= ordered_limit;
+    if (ordered) {
+        for (unsigned e = tid; e < experts; e += 256)
+            base[e] = (starts[e + 1] - starts[e]) / full_rows;
+        __syncthreads();
+        if (!tid) work.counts->size[buckets - 1] = prefix_full(base, experts);
+    }
+    if (tid < buckets - unsigned(ordered)) work.counts->size[tid] = 0;
     __syncthreads();
     for (unsigned e = tid; e < experts; e += 256) {
         const unsigned end = starts[e + 1];
-        for (unsigned first = starts[e]; first < end;) {
+        unsigned first = starts[e];
+        if (ordered) {
+            first = place_full(work.tiles + offset(buckets, experts, slots), base[e], e, first, end);
+        }
+        // F7 tails append after the reserved full tiles.
+        while (first < end) {
             const auto t = moe::var16::next(e, first, end);
             const unsigned f = t.fragments();
             const unsigned pos = atomicAdd(&work.counts->size[f - 1], 1U);
@@ -105,25 +150,18 @@ using Words = unsigned __attribute__((ext_vector_type(8)));
 
 template<unsigned Half>
 __device__ __forceinline__ Frag unpack(Payload payload, unsigned e) {
-    if (lds_table_range(e)) {
-        Words bits;
+    // Binding checks e <= 128 before launch, so 2^(e-113) fits binary16.
+    using P2 = _Float16 __attribute__((ext_vector_type(2)));
+    const auto s = static_cast<_Float16>(__uint_as_float(scale_bits(e)));
+    const P2 s2 = {s, s};
+    Words bits;
 #pragma unroll
-        for (unsigned i = 0; i < 4; ++i) {
-            const auto pair = decode_word<Half>(payload[i], e);
-            bits[2 * i] = pair.first;
-            bits[2 * i + 1] = pair.second;
-        }
-        return __builtin_bit_cast(Frag, bits);
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto pair = unpack_word<Half>(payload[i], e);
+        bits[2 * i] = __builtin_bit_cast(unsigned, __builtin_bit_cast(P2, pair.first) * s2);
+        bits[2 * i + 1] = __builtin_bit_cast(unsigned, __builtin_bit_cast(P2, pair.second) * s2);
     }
-    Frag b;
-    const float scale = e ? 0.5f * __uint_as_float(e << 23) : 0.0f;
-#pragma unroll
-    for (unsigned i = 0; i < 16; ++i) {
-        const unsigned byte = (payload[i / 4] >> (8 * (i % 4))) & 255;
-        const int v = twice(byte, Half);
-        b[i] = static_cast<_Float16>(float(v) * scale);
-    }
-    return b;
+    return __builtin_bit_cast(Frag, bits);
 }
 
 struct Chunk {
@@ -142,13 +180,13 @@ __device__ __forceinline__ Chunk load_chunk(const std::uint8_t *w) {
 }
 
 template<unsigned Bucket, bool Up, class Ops>
-__global__ __launch_bounds__(256, 6) void gemm(
+__global__ __launch_bounds__(256, 8) void gemm(
     const Counts *counts, const Tile *tiles, const std::uint8_t *weights,
     const _Float16 *x, void *out, unsigned k, unsigned n, float clamp) {
 #if STRIX_HAS_WMMA_F16_W32
     if (blockIdx.y >= counts->size[Bucket - 1]) return;
-    constexpr unsigned F = width(Bucket);
-    const auto tile = slice(tiles[blockIdx.y], Bucket, blockIdx.z);
+    constexpr unsigned F = Bucket;
+    const auto tile = tiles[blockIdx.y];
     const unsigned tid = threadIdx.x;
     const unsigned base = blockIdx.x * 256;
     const std::size_t wrow = std::size_t(tile.expert) * n + base + tid;

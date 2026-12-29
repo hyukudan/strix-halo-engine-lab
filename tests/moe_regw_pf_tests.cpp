@@ -83,6 +83,71 @@ void verify_decode() {
     }
 }
 
+void verify_unpack() {
+    using namespace strix::numeric::f16_bits;
+    constexpr float mag[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
+    for (unsigned e = 0; e <= 128; ++e) {
+        const unsigned bits = scale_bits(e);
+        float s;
+        std::memcpy(&s, &bits, sizeof(s));
+        s = f16_bits_to_f32(f32_to_f16_bits(s));
+        for (unsigned byte = 0; byte < 256; ++byte) {
+            const unsigned w = byte * 0x01010101U ^ 0x13579bdfU;
+            for (unsigned h = 0; h < 2; ++h) {
+                const auto pair = h ? unpack_word<1>(w, e) : unpack_word<0>(w, e);
+                for (unsigned i = 0; i < 4; ++i) {
+                    const unsigned code = (w >> (8 * i + 4 * h)) & 15;
+                    const unsigned v = (i < 2 ? pair.first : pair.second) >> (16 * (i % 2));
+                    const float decoded = f16_bits_to_f32(static_cast<std::uint16_t>(v)) * s;
+                    const float ref = e ? std::ldexp(mag[code & 7], int(e) - 127) : 0.f;
+                    const bool negative = code > 8 || (code == 8 && e >= 115);
+                    check(f32_to_f16_bits(decoded) == f32_to_f16_bits(negative ? -ref : ref));
+                }
+            }
+        }
+    }
+    std::uint8_t data[51];
+    std::memset(data, 255, sizeof(data));
+    data[0] = data[17] = data[34] = 128;
+    for (unsigned cut = 0; cut <= sizeof(data); ++cut) {
+        auto accepts = [&] {
+            return admitted_chunk(data, cut, 0) && admitted_chunk(data + cut, sizeof(data) - cut, cut);
+        };
+        check(accepts());
+        data[17] = 129;
+        check(!accepts());
+        data[17] = 128;
+    }
+}
+
+void verify_group() {
+    static_assert(ordered_limit == 1024 && full_rows == 112);
+    unsigned starts[ordered_limit + 1]{}, base[ordered_limit];
+    for (unsigned e = 0; e < ordered_limit; ++e) {
+        const unsigned count = e % 4 == 0 ? 336 + e % 112 : 0;
+        starts[e + 1] = starts[e] + count;
+        base[e] = count / full_rows;
+    }
+    const unsigned total = prefix_full(base, ordered_limit);
+    check(total == 768);
+    std::vector<Tile> tiles(limit(7, ordered_limit, starts[ordered_limit]));
+    unsigned size = total;
+    // Reverse the producer order to expose any dependency on lane scheduling.
+    for (unsigned e = ordered_limit; e-- > 0;) {
+        const unsigned end = starts[e + 1];
+        const unsigned tail = place_full(tiles.data(), base[e], e, starts[e], end);
+        check(end - tail < 112);
+        if (end - tail > 96) tiles.at(size++) = pack({e, tail, end - tail});
+    }
+    for (unsigned i = 0; i < total; ++i) {
+        const unsigned e = i / 3 * 4;
+        check(tiles[i].expert == e && tiles[i].rows == 112 && tiles[i].first == starts[e] + i % 3 * 112);
+    }
+    check(size > total);
+    for (unsigned i = total; i < size; ++i)
+        check(tiles[i].rows >= 97 && tiles[i].rows < 112);
+}
+
 void verify_slots(unsigned slots) {
     constexpr unsigned experts = 512;
     check(admitted(experts, slots));
@@ -99,15 +164,9 @@ void verify_slots(unsigned slots) {
             check(pos < limit(f, experts, slots));
             Tile &packed = tiles.at(offset(f, experts, slots) + pos);
             packed = pack(t);
-            for (unsigned part = 0; part < parts(f); ++part) {
-                const auto sub = slice(packed, f, part);
-                check(sub.expert == e && sub.rows && sub.fragments() <= width(f));
-                for (unsigned r = 0; r < sub.rows; ++r) {
-                    const unsigned slot = sub.first + r;
-                    check(slot >= first && slot < first + t.rows);
-                    check(++visits.at(slot) == 1);
-                }
-            }
+            check(packed.expert == e && packed.rows == t.rows && packed.first == first);
+            for (unsigned r = 0; r < packed.rows; ++r)
+                check(++visits.at(packed.first + r) == 1);
             first += t.rows;
         }
     }
@@ -179,7 +238,10 @@ void verify(unsigned rows) {
 
 int main() {
     static_assert(!admitted(512, max_slots + 1) && !admitted(65536, 1));
-    static_assert(width(6) == 3 && width(7) == 4);
+    static_assert(max_slots == 131072);
+    for (unsigned f = 1; f <= buckets; ++f) check(parts(f) == 1);
+    verify_unpack();
+    verify_group();
     for (unsigned slots : {65535U, 65536U, 81300U, 81920U, 131072U}) verify_slots(slots);
     verify_b17_lds();
     verify_decode();

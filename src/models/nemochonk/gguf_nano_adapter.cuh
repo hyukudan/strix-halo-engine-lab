@@ -1936,10 +1936,10 @@ struct LoadSlice {
     size_t nbytes = 0;
 };
 
-template <class TensorList, class OnAlloc>
+template <class TensorList, class OnAlloc, class Inspect = std::nullptr_t>
 inline size_t load_shard_pinned_async(const std::string &path, const TensorList &list, OnAlloc &&on_alloc,
                                       size_t chunk_bytes = 64ULL << 20,
-                                      const std::vector<LoadSlice> *slices = nullptr) {
+                                      const std::vector<LoadSlice> *slices = nullptr, Inspect inspect = nullptr) {
     std::ifstream f(path, std::ios::binary);
     if (!f)
         throw std::runtime_error("cannot open shard: " + path);
@@ -1990,6 +1990,8 @@ inline size_t load_shard_pinned_async(const std::string &path, const TensorList 
                 gpu::check(STRIX_GN_API(EventSynchronize)(ev[bi]));
                 if (!f.read(reinterpret_cast<char *>(pin[bi]), std::streamsize(step)))
                     throw std::runtime_error("short read on " + ti->name);
+                if constexpr (!std::is_same_v<Inspect, std::nullptr_t>)
+                    inspect(ti, pin[bi], step, done);
                 gpu::check(STRIX_GN_API(MemcpyAsync)(dst + done, pin[bi], step,
                                                      STRIX_GN_API(MemcpyHostToDevice), stream));
                 gpu::check(STRIX_GN_API(EventRecord)(ev[bi], stream));
@@ -2059,6 +2061,9 @@ struct ResidentTensor {
 };
 
 struct ResidentStore {
+#ifdef __HIPCC__
+    bool regw_admitted = false;
+#endif
     std::map<std::string, ResidentTensor> map;
     size_t total_bytes = 0;
 
@@ -2122,7 +2127,18 @@ struct ResidentStore {
                 map.emplace(ti->name, ResidentTensor{ti, ti->type, std::move(buf)});
                 return p;
             },
-            64ULL << 20, slices_ptr);
+            64ULL << 20, slices_ptr
+#ifdef __HIPCC__
+            , [&](const TensorInfo *ti, const Byte *data, size_t bytes, size_t done) {
+                if (regw_admitted && ti->type == GgmlType::MXFP4 &&
+                    (ends_with(ti->name, "ffn_up_exps.weight") || ends_with(ti->name, "ffn_down_exps.weight")) &&
+                    !rw::admitted_chunk(data, bytes, done)) {
+                    regw_admitted = false;
+                    std::fprintf(stderr, "REGW disabled: B17 exponent exceeds 128 in %s\n", ti->name.c_str());
+                }
+            }
+#endif
+        );
         if (!tp_moe_list.empty()) {
             const std::string &path = set.shards.at(shard_idx).path;
             std::ifstream f(path, std::ios::binary);
@@ -19037,8 +19053,14 @@ inline int run_main(int argc, char **argv) {
 #endif
     auto t0 = Clock::now();
     const unsigned load_ep_world = runner.window_ring_mode ? 1U : eff_ep_world;
+#ifdef __HIPCC__
+    runner.store.regw_admitted = runner.moe_regw && load_ep_world == 1U;
+#endif
     for (size_t i = 0; i < set.shards.size(); ++i)
         runner.store.load_shard_fast(set, i, eff_ep_rank, load_ep_world, runner.tp2_moe);
+#ifdef __HIPCC__
+    runner.moe_regw = runner.store.regw_admitted;
+#endif
     runner.init_layers(set);
 #ifdef __HIPCC__
     if (nano_launch::hip_adaptive_splits(
