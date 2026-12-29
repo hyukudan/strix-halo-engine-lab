@@ -29,6 +29,19 @@ inline constexpr auto expert_bytes = Binding::expert_bytes;
 
 constexpr bool single_row(unsigned rows, unsigned routes) { return rows == 1 && routes == top_k; }
 
+constexpr bool compact_decode(unsigned rows, unsigned routes, unsigned experts, unsigned latent) {
+    return single_row(rows, routes) && experts == E && latent == D;
+}
+
+struct ReplacementRoute {
+    unsigned concurrency, ep_world;
+    bool single_prompt, serving, tensor_parallel, speculative, soa;
+    constexpr bool eligible() const {
+        return concurrency == 1 && ep_world == 1 && single_prompt && !serving &&
+               !tensor_parallel && !speculative && !soa;
+    }
+};
+
 // GGUF down consumes H activations and emits D latent values. The resident
 // layout is [expert][D][H/32], unlike the prepacked single-expert view below.
 #if defined(__HIPCC__) || defined(__CUDACC__)

@@ -10,6 +10,20 @@ namespace moe = strix::moe;
 static_assert(nano::memory_budget_bytes(1) == 855638016ULL);
 static_assert(nano::memory_budget_bytes() == 23957864448ULL);
 static_assert(nano::top_k == 10);
+static_assert(nano::compact_decode(1, 10, 512, 768));
+static_assert(!nano::compact_decode(2, 10, 512, 768));
+static_assert(!nano::compact_decode(1, 9, 512, 768));
+static_assert(!nano::compact_decode(1, 10, 256, 768));
+static_assert(!nano::compact_decode(1, 10, 512, 512));
+using Route = nano::ReplacementRoute;
+static_assert(Route{1, 1, true, false, false, false, false}.eligible());
+static_assert(!Route{2, 1, true, false, false, false, false}.eligible());
+static_assert(!Route{1, 2, true, false, false, false, false}.eligible());
+static_assert(!Route{1, 1, false, false, false, false, false}.eligible());
+static_assert(!Route{1, 1, true, true, false, false, false}.eligible());
+static_assert(!Route{1, 1, true, false, true, false, false}.eligible());
+static_assert(!Route{1, 1, true, false, false, true, false}.eligible());
+static_assert(!Route{1, 1, true, false, false, false, true}.eligible());
 
 static void check(bool ok) {
     if (!ok) throw std::runtime_error("Nano W2 binding mismatch");
