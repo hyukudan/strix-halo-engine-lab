@@ -107,7 +107,7 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 }
 #else
 #include <cuda_runtime.h>
-#include "cuda/models/nemochonk/attn_splitkv_cuda.cuh"
+#include "cuda/core/attn_splitkv_cuda.cuh"
 #include <cuda_fp16.h>
 #include "cuda/core/dense/q8_soa_to_bf16.cuh"
 #include "attn_core/split_decode_e4m3.cuh"
