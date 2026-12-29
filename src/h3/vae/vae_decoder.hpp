@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "h3/vae/image_pipeline.hpp"
 #include "h3/vae/vae_plan.hpp"
 #include "h3/vae/vae_ref.hpp"
 #include "h3/vae/vae_shard.hpp"
@@ -24,13 +25,15 @@ struct CallTiming { double embed_ms = 0, layers_ms = 0, head_ms = 0, total_ms = 
 
 struct ChunkRange { int first = 0, last = 0; };  // temporal chunks [first, last)
 
-class GpuDecoder {
+class GpuDecoder : private ImageTilePipeline {
 public:
     // weights: VAE safetensors (decoder.* + post_quant_conv + latents stats).
     // image=true: 24-layer, single-frame, width 1024/16 heads/2 axes or 2048/32 heads/3 axes.
     // fused_swiglu: w1 + gated SiLU in one GEMM epilogue (same bits as the two-step form; needs the tiled GEMM)
     explicit GpuDecoder(const std::string& weights, int layers = kLayers36, bool fused_swiglu = true, bool image = false);
-    ~GpuDecoder();
+    ~GpuDecoder() override;
+    // Borrow exclusively for one ImageVae::decode. Null unless opted in.
+    ImageTilePipeline* image_pipeline();
     GpuDecoder(const GpuDecoder&) = delete;
     GpuDecoder& operator=(const GpuDecoder&) = delete;
 
@@ -55,6 +58,11 @@ public:
                        const std::function<void(DecodePiece&&)>& sink);
 
 private:
+    void enqueue(unsigned slot, const std::vector<float>& input, int ny, int nx) override;
+    std::vector<float> collect(unsigned slot) override;
+    void cancel() noexcept override;
+    H16 run_call(const H16& dec_in, int nt, int ny, int nx, CallTiming* timing, H16* h_out,
+                 int stop_after, const H16* h_in_override, H16* rows_out, int deferred_slot);
     struct Dev;
     Dev* d_ = nullptr;
     HeadH head_;

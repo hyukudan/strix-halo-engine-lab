@@ -153,7 +153,6 @@ struct ImagePipeline {
     v::ImageVae vae;
 #ifdef STRIX_H3_IMAGE_HIP
     std::unique_ptr<v::GpuDecoder> fast;
-    v::H16 tile_in;
 #endif
     void prepare(const Args& a) {
         if (a.decoder == v::ImageDecoder::fp32_host) {
@@ -167,21 +166,15 @@ struct ImagePipeline {
         throw std::invalid_argument("selected image VAE requires an H3 HIP build");
 #endif
     }
+    v::ImageTilePipeline* pipeline() {
+#ifdef STRIX_H3_IMAGE_HIP
+        if (fast) return fast->image_pipeline();
+#endif
+        return nullptr;
+    }
     v::ImageVae::TileFn tile_fn() {
 #ifdef STRIX_H3_IMAGE_HIP
-        static const bool vae_pipelined = [] {
-            const char* raw = strix::envcfg::lookup_unrecorded("STRIX_H3_VAE_PIPELINED");
-            return raw && raw[0] == '1' && raw[1] == '\0';
-        }();
-        if (fast) return [this, pipelined = vae_pipelined](const auto& pq, int h, int w) {
-            if (pipelined) {
-                tile_in.resize(pq.size());
-                for (std::size_t i = 0; i < pq.size(); ++i) tile_in[i] = v::f2h(pq[i]);
-                const auto p = fast->decode_call(tile_in, 1, h, w);
-                std::vector<float> f(p.size());
-                for (std::size_t i = 0; i < f.size(); ++i) f[i] = v::h2f(p[i]);
-                return f;
-            }
+        if (fast) return [this](const auto& pq, int h, int w) {
             v::H16 x(pq.size());
             for (std::size_t i = 0; i < x.size(); ++i) x[i] = v::f2h(pq[i]);
             const auto p = fast->decode_call(x, 1, h, w);
@@ -543,7 +536,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         if(a.work.sequence && a.vae_parallel) dispatch=[&](const auto& sizes,const auto& eval) {
             const d::ImageTileExchange layout(sizes);
             std::vector<std::vector<float>> tiles(sizes.size());
-            for(auto i=layout.first(a.rank);i<layout.last(a.rank);++i) tiles[i]=eval(i);
+            for(auto i=layout.first(a.rank);i<layout.last(a.rank);++i) tiles[i]=eval.pull(i,layout.last(a.rank));
             const auto mine=layout.pack(a.rank,tiles); std::vector<float> peer(mine.size());
             comm->exchange_host(std::as_bytes(std::span(mine)),std::as_writable_bytes(std::span(peer)),
                 strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::raw_slots),0x56U,control_sequence++});
@@ -640,7 +633,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             });
             agree(std::array<std::uint64_t,2>{req_idx,hash(result.video)},0x4CU);
             if(!a.latent_only) {
-                const auto pixels=image->vae.decode(result.video,int(a.height),int(a.width),fn,dispatch);
+                const auto pixels=image->vae.decode(result.video,int(a.height),int(a.width),fn,dispatch,image->pipeline());
                 agree(std::array<std::uint64_t,2>{req_idx,hash(pixels)},0x4DU);
                 if(a.work.writes_output) {
                     std::vector<std::uint8_t> rgb(pixels.size()); const auto plane=std::size_t(a.height)*a.width;
@@ -774,7 +767,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     if(comm && a.vae_parallel) dispatch=[&](const auto& sizes,const auto& eval) {
         const d::ImageTileExchange layout(sizes);
         std::vector<std::vector<float>> tiles(sizes.size());
-        for(auto i=layout.first(a.rank);i<layout.last(a.rank);++i) tiles[i]=eval(i);
+        for(auto i=layout.first(a.rank);i<layout.last(a.rank);++i) tiles[i]=eval.pull(i,layout.last(a.rank));
         const auto mine=layout.pack(a.rank,tiles);std::vector<float> peer(mine.size());
         comm->exchange_host(std::as_bytes(std::span(mine)),std::as_writable_bytes(std::span(peer)),
             strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::raw_slots),0x56U,control_sequence++});
@@ -782,7 +775,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     };
     for(std::size_t j=0;j<latents.size();++j) {
         const auto request=a.work.requests[j];const auto output=request_output(a,request);
-        const auto pixels=vae.decode(latents[j],int(a.height),int(a.width),fn,dispatch);
+        const auto pixels=vae.decode(latents[j],int(a.height),int(a.width),fn,dispatch,image->pipeline());
         agree(std::array<std::uint64_t,2>{request,hash(pixels)},0x4DU);
         if(write_receipts) write_f32(output+".rgb.f32",pixels);
         if(a.work.writes_output) {
@@ -829,7 +822,7 @@ int main(int argc,char** argv) try {
         const auto t0=std::chrono::steady_clock::now();
         ImagePipeline image(a.vae);
         image.prepare(a);
-        const auto pixels = image.vae.decode(z, int(a.height), int(a.width), image.tile_fn());
+        const auto pixels = image.vae.decode(z, int(a.height), int(a.width), image.tile_fn(), {}, image.pipeline());
         if(a.dump_receipts) write_f32(a.output+".rgb.f32",pixels);
         std::vector<std::uint8_t> rgb(pixels.size());const auto plane=std::size_t(a.height)*a.width;
         for(std::size_t i=0;i<rgb.size();++i) rgb[i]=static_cast<std::uint8_t>(std::clamp(std::nearbyint(pixels[(i%3)*plane+i/3]*255),0.0F,255.0F));
