@@ -1,4 +1,10 @@
 if(BUILD_TESTING)
+    add_executable(strix-h3-cuda-sparse-tau-tests tests/h3/cuda/sparse_tau_tests.cpp)
+    target_include_directories(strix-h3-cuda-sparse-tau-tests PRIVATE src)
+    strix_target_warnings(strix-h3-cuda-sparse-tau-tests)
+    add_test(NAME strix-h3-cuda-sparse-tau-tests COMMAND strix-h3-cuda-sparse-tau-tests)
+    set_tests_properties(strix-h3-cuda-sparse-tau-tests PROPERTIES LABELS "h3;cpu")
+
     add_executable(strix-h3-cuda-operator-host-tests tests/h3/cuda/operator_host_tests.cpp)
     target_link_libraries(strix-h3-cuda-operator-host-tests PRIVATE strix_h3_attn_ref strix_h3_vae_host)
     strix_target_warnings(strix-h3-cuda-operator-host-tests)

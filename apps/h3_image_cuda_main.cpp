@@ -77,7 +77,7 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--no-vae") a.no_vae = true;
         else if (k == "--no-png") a.no_png = true;
         else if (k == "--fast-sparse") a.fast_sparse = true;
-        else if (k == "--sparse-tau") { a.sparse_tau = std::stof(val()); sparse_tuning = true; }
+        else if (k == "--sparse-tau") { a.sparse_tau = c::parse_sparse_tau(val()); sparse_tuning = true; }
         else if (k == "--sparse-dense-calls") { a.sparse_dense_calls = parse_u32(val()); sparse_tuning = true; }
         else if (k == "--save-latent") a.save_latent = val();
         else if (k == "--help") {

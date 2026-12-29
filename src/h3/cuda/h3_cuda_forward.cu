@@ -354,6 +354,7 @@ CudaDitEngine::~CudaDitEngine() = default;
 std::uint64_t CudaDitEngine::resident_bytes() const { return impl_->resident + impl_->sparse_ws.bytes + impl_->ada_cache_bytes; }
 
 void CudaDitEngine::set_sparse_options(const SparseOptions& opts) {
+    validate_sparse_tau(opts.tau);
     impl_->sparse_opts = opts;
     if (opts.enabled && impl_->max_rows > 0) {
         impl_->sparse_ws.ensure(impl_->max_rows);
