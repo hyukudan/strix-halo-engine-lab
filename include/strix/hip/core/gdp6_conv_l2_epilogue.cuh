@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #ifdef __HIPCC__
 #include "core/act_q8_1.cuh"
 #include <hip/hip_runtime.h>
@@ -25,6 +26,18 @@ struct View {
     std::size_t stride;
     float epsilon = 1e-6f;
 };
+
+inline constexpr unsigned packed_tile_rows = 16;
+
+inline bool eligible(View v, const float *input, std::size_t edge_floats, unsigned rows,
+                     unsigned qk, unsigned value, unsigned reflections, unsigned history, bool gfx1151_wave32) {
+    auto aligned = [](const float *p) { return p && (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0; };
+    // Only non-final tiles publish an edge. A single tile needs no scratch writes.
+    return gfx1151_wave32 && rows >= 4 && qk == 128 && value == 64 && reflections == 3 && history == 4 &&
+           v.stride && v.stride % 704 == 0 && aligned(input) && aligned(v.taps) && aligned(v.previous) &&
+           aligned(v.next) && aligned(v.edges) && aligned(v.out) &&
+           edge_floats / 4 / v.stride >= (rows - 1) / packed_tile_rows;
+}
 
 struct alignas(16) Four {
     float x, y, z, w;
@@ -75,7 +88,7 @@ template <unsigned TileRows> struct Tile {
     STRIX_GDP6_HD float *edge(std::size_t c) const { return v.edges + 4 * (first / TileRows * v.stride + c); }
     STRIX_GDP6_HD float *row(unsigned r) const { return v.out + (first + r) * v.stride; }
     STRIX_GDP6_HD Four incoming(std::size_t c) const {
-        return load(first ? edge(c) - 4 * v.stride : v.previous + 4 * c);
+        return load(first ? v.edges + 4 * ((first / TileRows - 1) * v.stride + c) : v.previous + 4 * c);
     }
     template <bool Fix> STRIX_GDP6_HD void finish(std::size_t c, Four s) const {
         if constexpr (!Fix) {
@@ -139,6 +152,20 @@ __device__ __forceinline__ void panel(Tile<TileRows> tile, std::size_t base, Raw
 #pragma unroll
     for (unsigned j = 0; j < n; ++j)
         tile.template finish<Fix>(base + lane + 32 * j, s[j]);
+}
+
+// Adapter for producers that already materialize head-packed QKV.
+template <unsigned TileRows> __global__ void packed_panel(View v, const float *input, std::size_t rows) {
+    const std::size_t first = std::size_t(blockIdx.y) * TileRows;
+    const bool last = rows - first <= TileRows;
+    const Tile<TileRows> tile{v, first, last ? unsigned(rows - first) : TileRows, last};
+    const unsigned p = blockIdx.x % 7;
+    const std::size_t base = std::size_t(blockIdx.x / 7) * 704 + (p < 4 ? p * 128 : 512 + (p - 4) * 64);
+    const auto raw = [=] __device__(unsigned r, unsigned d) { return input[(first + r) * v.stride + base + d]; };
+    if (p < 4)
+        panel<false, true>(tile, base, raw);
+    else
+        panel<false, false>(tile, base, raw);
 }
 
 // Launch after the producer on the same stream. Grid (7 * heads,

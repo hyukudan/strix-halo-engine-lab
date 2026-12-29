@@ -1677,6 +1677,7 @@
 {"STRIX_NANO_EXPERT_STATS", "flag", "off", "diagnostic", ""},
 {"STRIX_NANO_FILTERED_SAMPLING", "flag", "off", "unclassified", ""},
 {"STRIX_NANO_FP8_FAST_ACCUM", "text", "site", "unclassified", ""},
+{"STRIX_NANO_GDP6_EPILOGUE", "flag", "off", "unclassified", ""},
 {"STRIX_NANO_GDP_DIRECT_PF", "flag", "off", "unclassified", ""},
 {"STRIX_NANO_GDP_FP16", "flag", "off", "unclassified", ""},
 {"STRIX_NANO_GDP_SERIAL", "flag", "off", "unclassified", ""},
