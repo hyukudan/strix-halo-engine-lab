@@ -194,7 +194,8 @@ struct GemmDeviceLinear::Impl {
         bytes+=q.w.size()+4ULL*q.ws.size()+metadata;
     }
 };
-GemmDeviceLinear::GemmDeviceLinear(std::uint32_t max_rows, bool fused) : fused_(fused), impl_(std::make_unique<Impl>(max_rows)) {}
+GemmDeviceLinear::GemmDeviceLinear(std::uint32_t max_rows, bool fused, bool fuse_residual)
+    : fused_(fused), fuse_residual_(fuse_residual), impl_(std::make_unique<Impl>(max_rows)) {}
 GemmDeviceLinear::~GemmDeviceLinear() = default;
 void GemmDeviceLinear::prepare(const std::shared_ptr<const BlockWeights>& b) {
     if (prepared(b->index)) return;
@@ -238,6 +239,17 @@ bool GemmDeviceLinear::try_qkv_vt(std::uint32_t block, const std::uint16_t* x, s
     if (w.dense || w.w.n != 3U * kInner) return false;
     gemm::linear_impl<gemm::dev::Epi::qkv_vt>(x, kHidden, rows, w.w, impl_->ws, qkv, w.w.n,
                                              static_cast<hipStream_t>(stream), vt, pitch);
+    return true;
+}
+bool GemmDeviceLinear::try_gated(std::uint32_t block, LinearKind kind, const std::uint16_t* input, std::uint32_t rows,
+    std::uint16_t* x, const std::uint32_t* mod_row, const std::uint16_t* gate, void* stream) {
+    if (!fuse_residual_ || (kind != LinearKind::out && kind != LinearKind::fc2)) return false;
+    const auto& d = impl_->blocks.at(block);
+    const auto& projection = kind == LinearKind::out ? d.out : d.fc2;
+    const auto pitch = kind == LinearKind::out ? kInner : kFfn;
+    if (projection.dense || projection.w.n != kHidden || projection.w.k != pitch) return false;
+    gemm::linear<gemm::dev::Epi::gated>(input, pitch, rows, projection.w, impl_->ws, x, kHidden,
+        static_cast<hipStream_t>(stream), {mod_row, gate});
     return true;
 }
 void GemmDeviceLinear::run(std::uint32_t block, LinearKind kind, const std::uint16_t* d_x, std::uint32_t m, std::uint16_t* d_y, void* stream) {
@@ -595,9 +607,11 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
             I.w_nmax.as<std::uint32_t>() + static_cast<std::size_t>(i) * 2U * kHeads);
         if (!direct_vt) gpu::launch_transpose_v(d_qkv.as<std::uint16_t>(), S, d_vt.as<std::uint16_t>(), vtp, sv);
         datt.run(d_q.as<std::uint16_t>(), d_k.as<std::uint16_t>(), d_vt.as<std::uint16_t>(), vtp, S, S, sparse != nullptr, d_ao.as<std::uint16_t>(), sv);
-        lin.run(i, LinearKind::out, d_ao.as<std::uint16_t>(), S, o, sv);
-        if (turbo) turbo->device().apply(lv::Site::kOut, i, d_ao.as<std::uint16_t>(), kInner, S, o, kHidden, s);
-        gpu::launch_gate_residual(x, o, mr, mod_ptr[2], S, kHidden, sv);
+        if (turbo || taps || !lin.try_gated(i, LinearKind::out, d_ao.as<std::uint16_t>(), S, x, mr, mod_ptr[2], sv)) {
+            lin.run(i, LinearKind::out, d_ao.as<std::uint16_t>(), S, o, sv);
+            if (turbo) turbo->device().apply(lv::Site::kOut, i, d_ao.as<std::uint16_t>(), kInner, S, o, kHidden, s);
+            gpu::launch_gate_residual(x, o, mr, mod_ptr[2], S, kHidden, sv);
+        }
         // MLP half
         gpu::launch_rmsnorm_mod(x, bd.norm2.as<std::uint16_t>(), mr, mod_ptr[4], mod_ptr[3], S, kHidden, kNormEps, h, sv);
         if (lin.fused_swiglu()) {
@@ -607,10 +621,12 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
             if (turbo) turbo->device().apply(lv::Site::kFc1, i, h, kHidden, S, d_f1.as<std::uint16_t>(), 2U * kFfn, s);
             gpu::launch_swiglu(d_f1.as<std::uint16_t>(), S, kFfn, I.silu.as<std::uint16_t>(), d_sw.as<std::uint16_t>(), sv);
         }
-        lin.run(i, LinearKind::fc2, d_sw.as<std::uint16_t>(), S, o, sv);
-        // step LoRAs: the run-time fc2 branch right after the int8 fc2 GEMM, before the gated residual
-        if (turbo && turbo->has_fc2()) turbo->device().apply(lv::Site::kFc2, i, d_sw.as<std::uint16_t>(), kFfn, S, o, kHidden, s);
-        gpu::launch_gate_residual(x, o, mr, mod_ptr[5], S, kHidden, sv);
+        if (turbo || taps || !lin.try_gated(i, LinearKind::fc2, d_sw.as<std::uint16_t>(), S, x, mr, mod_ptr[5], sv)) {
+            lin.run(i, LinearKind::fc2, d_sw.as<std::uint16_t>(), S, o, sv);
+            // step LoRAs: the run-time fc2 branch right after the int8 fc2 GEMM, before the gated residual
+            if (turbo && turbo->has_fc2()) turbo->device().apply(lv::Site::kFc2, i, d_sw.as<std::uint16_t>(), kFfn, S, o, kHidden, s);
+            gpu::launch_gate_residual(x, o, mr, mod_ptr[5], S, kHidden, sv);
+        }
         if (i == 0 && I.acc.fbc) {
             // FirstBlockCache: decide on the block-0 delta; the canonical key-block cut makes the fp64 sums (and so
             // the decision) the same as on two nodes

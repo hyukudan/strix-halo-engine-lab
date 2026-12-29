@@ -276,14 +276,18 @@ inline unsigned tile_m(std::uint32_t rows) {
 }
 }  // namespace detail
 
-template <dev::Epi E>
+template <dev::Epi E = dev::Epi::plain>
 inline void linear_impl(const std::uint16_t* x, std::uint64_t x_ld, std::uint32_t rows, const Weights& w, Workspace& ws, std::uint16_t* y,
-    std::uint32_t y_ld, hipStream_t stream, std::uint16_t* vt, std::uint64_t pitch) {
-    static_assert(E == dev::Epi::plain || E == dev::Epi::qkv_vt);
+    std::uint32_t y_ld, hipStream_t stream, std::uint16_t* vt, std::uint64_t pitch, strix::core::GatedResidual residual = {}) {
+    static_assert(E == dev::Epi::plain || E == dev::Epi::qkv_vt || E == dev::Epi::gated);
     const unsigned bn = detail::plain_width(rows, w);
     if constexpr (E == dev::Epi::qkv_vt) {
         if (!vt || vt == y || pitch < rows || pitch % 8U || w.n % (3U * bn))
             throw std::invalid_argument("h3 gemm: invalid direct V transpose layout");
+    }
+    if constexpr (E == dev::Epi::gated) {
+        if (!residual.mod_row || !residual.gate || y_ld != w.n)
+            throw std::invalid_argument("h3 gemm: invalid gated residual layout");
     }
     detail::check(x, x_ld, rows, w, ws, y, y_ld, false);
     static_cast<void>(hipGetLastError());  // clear a stale error so the checks below report this call's launches
@@ -292,6 +296,7 @@ inline void linear_impl(const std::uint16_t* x, std::uint64_t x_ld, std::uint32_
     dev::GemmArgs a;
     a.a = ws.codes(); a.b = w.codes; a.row_scale = ws.row_scale(); a.ch_scale = w.scales; a.m = rows; a.n = w.n; a.k = w.k;
     a.raster_m = default_raster_m();
+    a.residual = residual;
     a.out.ptr[0] = y; a.out.ld = y_ld; a.out.seg_cols = w.n;
     a.vt = vt; a.vt_pitch = pitch;
     set_operand(a, w);
@@ -313,9 +318,11 @@ inline void linear_impl(const std::uint16_t* x, std::uint64_t x_ld, std::uint32_
     detail::launched("gemm launch");
 }
 
+template <dev::Epi E = dev::Epi::plain>
 inline void linear(const std::uint16_t* x, std::uint64_t x_ld, std::uint32_t rows, const Weights& w, Workspace& ws, std::uint16_t* y,
-    std::uint32_t y_ld, hipStream_t stream) {
-    linear_impl<dev::Epi::plain>(x, x_ld, rows, w, ws, y, y_ld, stream, nullptr, 0);
+    std::uint32_t y_ld, hipStream_t stream, strix::core::GatedResidual residual = {}) {
+    static_assert(E == dev::Epi::plain || E == dev::Epi::gated);
+    linear_impl<E>(x, x_ld, rows, w, ws, y, y_ld, stream, nullptr, 0, residual);
 }
 
 inline void linear_fc1_swiglu(const std::uint16_t* x, std::uint64_t x_ld, std::uint32_t rows, const Weights& permuted, Workspace& ws,

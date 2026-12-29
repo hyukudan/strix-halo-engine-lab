@@ -144,6 +144,7 @@ struct CudaDitEngine::Impl {
 
 
     // P0.1: opt-in CUDA event stage profiling (STRIX_H3_CUDA_PROF=1)
+    bool fuse_residual = false;
     bool prof = false;
     cudaEvent_t prof_step_start = nullptr;
     cudaEvent_t prof_step_end = nullptr;
@@ -277,7 +278,7 @@ struct CudaDitEngine::Impl {
     }
 
     void run_linear(const LinearDev& lin, const std::uint16_t* d_in, std::uint32_t m,
-                    std::uint16_t* d_out, bool fuse_swiglu) {
+                    std::uint16_t* d_out, bool fuse_swiglu, strix::core::GatedResidual residual = {}) {
         if (!prof) {
             launch_convrot_quantize(d_in, lin.k, m, lin.k,
                                     d_q_i8.as<std::int8_t>(), d_q_scale.as<float>(),
@@ -285,7 +286,7 @@ struct CudaDitEngine::Impl {
             launch_int8_imma_gemm(d_q_i8.as<std::int8_t>(), d_q_scale.as<float>(),
                                   lin.w.as<std::int8_t>(), lin.ws.as<float>(),
                                   m, lin.n, lin.k, d_out, fuse_swiglu,
-                                  silu_table.as<std::uint16_t>(), stream);
+                                  silu_table.as<std::uint16_t>(), stream, residual);
             return;
         }
         ProfSlot& sq = prof_next(1);
@@ -305,7 +306,9 @@ struct CudaDitEngine::Impl {
     }
 };
 
-CudaDitEngine::CudaDitEngine(const GlobalWeights& g) : impl_(std::make_unique<Impl>(g)) {}
+CudaDitEngine::CudaDitEngine(const GlobalWeights& g, bool fuse_residual) : impl_(std::make_unique<Impl>(g)) {
+    impl_->fuse_residual = fuse_residual;
+}
 CudaDitEngine::~CudaDitEngine() = default;
 
 std::uint64_t CudaDitEngine::resident_bytes() const { return impl_->resident + impl_->sparse_ws.bytes + impl_->ada_cache.capacity_bytes(); }
@@ -611,15 +614,22 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
         } else {
             run_attn();
         }
-        I.run_linear(bd.out, I.d_ao.as<std::uint16_t>(), S, o, false);
-        if (I.prof) {
-            ProfSlot& sg = I.prof_next(4);
-            cudaEventRecord(sg.a, I.stream);
-            launch_gate_residual(x, o, mr, mod_ptr[2], S, kHidden, I.stream);
-            cudaEventRecord(sg.b, I.stream);
-        } else {
-            launch_gate_residual(x, o, mr, mod_ptr[2], S, kHidden, I.stream);
-        }
+        auto project_residual = [&](const auto& lin, const std::uint16_t* input, const std::uint16_t* gate) {
+            if (I.fuse_residual && !I.prof && lin.n == kHidden && supports_gated_residual()) {
+                I.run_linear(lin, input, S, x, false, {mr, gate});
+                return;
+            }
+            I.run_linear(lin, input, S, o, false);
+            if (I.prof) {
+                ProfSlot& sg = I.prof_next(4);
+                cudaEventRecord(sg.a, I.stream);
+                launch_gate_residual(x, o, mr, gate, S, kHidden, I.stream);
+                cudaEventRecord(sg.b, I.stream);
+            } else {
+                launch_gate_residual(x, o, mr, gate, S, kHidden, I.stream);
+            }
+        };
+        project_residual(bd.out, I.d_ao.as<std::uint16_t>(), mod_ptr[2]);
 
         // MLP sublayer (fused fc1 + SwiGLU!)
         if (I.prof) {
@@ -633,15 +643,7 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
                                S, kHidden, kNormEps, h, I.stream);
         }
         I.run_linear(bd.fc1, h, S, I.d_sw.as<std::uint16_t>(), true);
-        I.run_linear(bd.fc2, I.d_sw.as<std::uint16_t>(), S, o, false);
-        if (I.prof) {
-            ProfSlot& sg = I.prof_next(4);
-            cudaEventRecord(sg.a, I.stream);
-            launch_gate_residual(x, o, mr, mod_ptr[5], S, kHidden, I.stream);
-            cudaEventRecord(sg.b, I.stream);
-        } else {
-            launch_gate_residual(x, o, mr, mod_ptr[5], S, kHidden, I.stream);
-        }
+        project_residual(bd.fc2, I.d_sw.as<std::uint16_t>(), mod_ptr[5]);
     }
     if (ada_entry && !ada_hit) ada_entry->ready = true;
 
