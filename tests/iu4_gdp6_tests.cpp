@@ -17,7 +17,7 @@ struct HostFma {
     }
 };
 
-template<int BM>
+template<int BM, bool FP32 = false>
 bool check(unsigned k) {
     constexpr unsigned rows = 6;
     std::mt19937 rng(103 + k);
@@ -33,25 +33,46 @@ bool check(unsigned k) {
     for (unsigned i = 0; i < BM * k; i += 2)
         staged[i / 32 * 17 + i % 32 / 2] = __floats2half2_rn(x[i], x[i + 1]);
 
+    if constexpr (FP32)
+        for (auto &v : x) v /= 1.37f; // Exercise rounding inside the four-term FP32 dots.
+
     for (unsigned row = 0; row < rows; row += 2) {
         float got[32][2][BM]{};
         for (unsigned lane = 0; lane < 32; ++lane)
-            lane_dot<BM>({w, nullptr, rows}, row, k, lane, staged.data(), got[lane], HostFma{});
+            if constexpr (FP32)
+                lane_dot_fp32<BM>({w, nullptr, rows}, row, k, lane, x.data(), got[lane]);
+            else
+                lane_dot<BM>({w, nullptr, rows}, row, k, lane, staged.data(), got[lane], HostFma{});
         for (unsigned r = row; r < row + 2; ++r) {
             for (unsigned m = 0; m < BM; ++m) {
                 float ref[32]{};
                 for (unsigned base = 0; base < k; base += 32) {
-                    float acc[2]{};
-                    for (unsigned t = 0; t < 32; ++t) {
+                    auto weight = [&](unsigned t) {
                         const unsigned byte = w[(r * k + base + t) / 2];
                         const int q = static_cast<int>((byte >> (4 * (t % 2))) & 15);
-                        const float weight = static_cast<float>(q >= 8 ? q - 16 : q);
-                        auto &s = acc[t % 2];
-                        s = __half2float(__float2half_rn(weight * x[m * k + base + t] + s));
+                        return static_cast<float>(q >= 8 ? q - 16 : q);
+                    };
+                    const auto *input = x.data() + m * k + base;
+                    float g = 0.f;
+                    if constexpr (FP32) {
+                        auto dot = [&](unsigned t) {
+                            float v = weight(t + 3) * input[t + 3];
+                            for (unsigned i = 3; i > 0; --i)
+                                v = std::fma(weight(t + i - 1), input[t + i - 1], v);
+                            return v;
+                        };
+                        for (unsigned t = 0; t < 32; t += 8) g += dot(t) + dot(t + 4);
+                    } else {
+                        float acc[2]{};
+                        for (unsigned t = 0; t < 32; ++t) {
+                            auto &v = acc[t % 2];
+                            v = __half2float(__float2half_rn(weight(t) * input[t] + v));
+                        }
+                        g = acc[0] + acc[1];
                     }
                     const float d = __half2float(__ushort_as_half(sc[(r * k + base) / 64]));
                     auto &s = ref[base / 32 % 32];
-                    s = std::fma(d, acc[0] + acc[1], s);
+                    s = std::fma(d, g, s);
                 }
                 // Compare every lane before the unchanged XOR tree, then lane zero.
                 for (unsigned stride = 32; stride; stride /= 2) {
@@ -77,6 +98,6 @@ bool check(unsigned k) {
 
 int main() {
     for (unsigned k : {64U, 1088U, 3072U, 6144U})
-        if (!check<1>(k) || !check<4>(k)) return 1;
-    std::puts("IU4 GDP6 CPU parity passed, BM=1 and BM=4");
+        if (!check<1>(k) || !check<4>(k) || !check<1, true>(k) || !check<4, true>(k)) return 1;
+    std::puts("IU4 GDP6 CPU parity passed, half2 and FP32, BM=1 and BM=4");
 }

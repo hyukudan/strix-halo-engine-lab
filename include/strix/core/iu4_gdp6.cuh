@@ -2,8 +2,13 @@
 
 #include <cmath>
 #include <cstdint>
+#ifdef __HIPCC__
+#include <hip/hip_runtime.h>
+#else
 #include <cuda_fp16.h>
-#ifdef __CUDACC__
+#endif
+#include "strix/numeric/f16_bits.hpp"
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #include "core/act_q8_1.cuh"
 #endif
 
@@ -16,6 +21,7 @@ struct Projection {
 };
 struct Views { Projection proj[6]; };
 
+#ifndef __HIPCC__
 // Each byte supplies a signed low/high nibble pair in activation order.
 __host__ __device__ inline __half2 decode(unsigned byte) {
     const unsigned u = byte ^ 0x88U;
@@ -101,11 +107,80 @@ struct HalfFma {
     }
 };
 
+#endif
+#endif
+
+#ifndef __CUDACC__
+// Fast branchless signed 4-bit decode using arithmetic shift: (int(u << s)) >> 28
+// 8 nibbles -> 2 float4s (hoisted outside BM loop!)
+__host__ __device__ inline void decode_i4x8(std::uint32_t packed, float4 &wa, float4 &wb) {
+    const int p = static_cast<int>(packed);
+    wa = float4{
+        float((p << 28) >> 28),
+        float((p << 24) >> 28),
+        float((p << 20) >> 28),
+        float((p << 16) >> 28)};
+    wb = float4{
+        float((p << 12) >> 28),
+        float((p << 8) >> 28),
+        float((p << 4) >> 28),
+        float(p >> 28)};
+}
+
+__host__ __device__ inline float dot_f4_f4(float4 a, float4 b) {
+    return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
+}
+
+// HIP keeps the reference FP32 dot tree and shares each activation across two rows.
+template<int BM>
+__host__ __device__ inline void lane_dot_fp32(Projection v, unsigned row, unsigned k, unsigned lane,
+                                              const float *x, float (&sum)[2][BM]) {
+    const unsigned blocks = k / 32;
+    const auto *codes = reinterpret_cast<const uint4 *>(v.weights) + size_t(row) * blocks;
+    const auto *scales = reinterpret_cast<const std::uint16_t *>(v.weights + size_t(v.rows) * (k / 2))
+                       + size_t(row) * (k / 64);
+    for (unsigned j = lane; j < blocks; j += 32) {
+        const uint4 a = codes[j], b = codes[blocks + j];
+        const float da = numeric::f16_bits::f16_bits_to_f32(scales[j / 2]);
+        const float db = numeric::f16_bits::f16_bits_to_f32(scales[k / 64 + j / 2]);
+        float g[2][BM]{};
+        auto word = [&](unsigned u, unsigned w, unsigned off) {
+            float4 al, ah, bl, bh;
+            decode_i4x8(u, al, ah);
+            decode_i4x8(w, bl, bh);
+#ifdef __HIPCC__
+#pragma unroll
+#endif
+            for (int m = 0; m < BM; ++m) {
+                const auto *p = reinterpret_cast<const float4 *>(x + size_t(m) * k) + j * 8 + off;
+                const float4 lo = p[0], hi = p[1];
+                g[0][m] += dot_f4_f4(al, lo) + dot_f4_f4(ah, hi);
+                g[1][m] += dot_f4_f4(bl, lo) + dot_f4_f4(bh, hi);
+            }
+        };
+        word(a.x, b.x, 0);
+        word(a.y, b.y, 2);
+        word(a.z, b.z, 4);
+        word(a.w, b.w, 6);
+#ifdef __HIPCC__
+#pragma unroll
+#endif
+        for (int m = 0; m < BM; ++m) {
+            sum[0][m] = fmaf(da, g[0][m], sum[0][m]);
+            sum[1][m] = fmaf(db, g[1][m], sum[1][m]);
+        }
+    }
+}
+#endif
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
 template<int BM>
 __global__ void paired(const Views views, const float *x, unsigned k) {
     static_assert(BM == 1 || BM == 4);
+#ifndef __HIPCC__
     extern __shared__ __half s_xh[];
     cuda_load_x_to_half_smem<BM>(x, s_xh, k);
+#endif
     unsigned row = blockIdx.x * 16 + (threadIdx.x / 32) * 2;
     const unsigned lane = threadIdx.x % 32;
 #pragma unroll
@@ -113,7 +188,11 @@ __global__ void paired(const Views views, const float *x, unsigned k) {
         const auto v = views.proj[i];
         if (row < v.rows) {
             float sum[2][BM]{};
+#ifdef __HIPCC__
+            lane_dot_fp32<BM>(v, row, k, lane, x, sum);
+#else
             lane_dot<BM>(v, row, k, lane, reinterpret_cast<const __half2 *>(s_xh), sum, HalfFma{});
+#endif
 #pragma unroll
             for (int m = 0; m < BM; ++m) {
 #pragma unroll
