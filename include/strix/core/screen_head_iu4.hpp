@@ -44,10 +44,11 @@ struct Result {
 // Host reference policy. Borrow immutable G64 planes for the lifetime of
 // the index. The reference score is a serial binary64 dot, independent of
 // any binding's reduction order. Only unfiltered greedy admits screening.
-class ScreenHead {
-    Matrix weights;
+template<unsigned Width>
+class ScreenHeadFor {
+    MatrixFor<Width> weights;
     std::vector<Plane<prefix>> first;
-    std::vector<Plane<tail>> last;
+    std::vector<Plane<Width - prefix>> last;
     std::vector<Stats> a, b;
 
     static void prune(std::vector<Entry> &pool, unsigned count, double &excluded,
@@ -62,32 +63,32 @@ class ScreenHead {
     }
 
 public:
-    ScreenHead(std::span<const std::uint8_t> codes, std::span<const std::uint16_t> scales)
+    ScreenHeadFor(std::span<const std::uint8_t> codes, std::span<const std::uint16_t> scales)
         : weights{codes.data(), scales.data()} {
-        const auto n = codes.size() / (width / 2);
-        if (!n || n > std::numeric_limits<unsigned>::max() || codes.size() % (width / 2) ||
-            scales.size() != n * (width / 64)) throw std::invalid_argument("IU4 shape");
+        const auto n = codes.size() / (Width / 2);
+        if (!n || n > std::numeric_limits<unsigned>::max() || codes.size() % (Width / 2) ||
+            scales.size() != n * (Width / 64)) throw std::invalid_argument("IU4 shape");
         first.resize(n);
         last.resize(n);
         a.resize(n);
         b.resize(n);
         for (std::size_t i = 0; i < n; ++i) {
-            a[i] = rotate([&](unsigned j) { return weights(i * width + j); }, first[i]);
-            b[i] = rotate([&](unsigned j) { return weights(i * width + prefix + j); }, last[i]);
+            a[i] = rotate([&](unsigned j) { return weights(i * Width + j); }, first[i]);
+            b[i] = rotate([&](unsigned j) { return weights(i * Width + prefix + j); }, last[i]);
         }
     }
 
     std::vector<Result> run(std::span<const float> x, Options opt = {}) const {
-        if (x.empty() || x.size() % width || x.size() > width * max_rows ||
+        if (x.empty() || x.size() % Width || x.size() > Width * max_rows ||
             !opt.candidates || opt.candidates > opt.survivors ||
             !std::isfinite(opt.margin) || opt.margin < 0) throw std::invalid_argument("IU4 batch or policy");
-        const auto rows = static_cast<unsigned>(x.size() / width);
+        const auto rows = static_cast<unsigned>(x.size() / Width);
         std::vector<Result> result(rows);
         std::array<Query<prefix>, max_rows> p;
-        std::array<Query<tail>, max_rows> q;
+        std::array<Query<Width - prefix>, max_rows> q;
         std::array<std::vector<Entry>, max_rows> pools;
         for (unsigned t = 0; t < rows; ++t) {
-            const auto in = x.data() + t * width;
+            const auto in = x.data() + t * Width;
             p[t].stats = rotate([&](unsigned j) { return in[j]; }, p[t].signs);
             q[t].stats = rotate([&](unsigned j) { return in[prefix + j]; }, q[t].signs);
             if (opt.greedy) pools[t].reserve(first.size());
@@ -104,7 +105,7 @@ public:
             auto &pool = pools[t];
             double excluded = r.score, second = r.score;
             auto visit = [&](unsigned id) {
-                const double y = weights.score(id, x.data() + t * width);
+                const double y = weights.score(id, x.data() + t * Width);
                 if (y > r.score || (y == r.score && id < r.id)) {
                     second = r.score;
                     r.score = y;
@@ -126,4 +127,5 @@ public:
         return result;
     }
 };
+using ScreenHead = ScreenHeadFor<width>;
 } // namespace strix::core::screen_head_iu4

@@ -13,7 +13,9 @@ namespace strix::core::screen_head_iu4 {
 inline constexpr unsigned width = 3072, prefix = 2048, tail = width - prefix, max_rows = 8;
 
 // G64 SoA. Both planes are row-major. Nibbles are signed, low first.
-struct Matrix {
+template<unsigned Width>
+struct MatrixFor {
+    static_assert(Width == 3072 || Width == 5632);
     const std::uint8_t *codes;
     const std::uint16_t *scales;
 
@@ -24,11 +26,12 @@ struct Matrix {
 
     STRIX_SCREEN_HD double score(unsigned id, const float *x) const {
         double sum = 0;
-        for (unsigned j = 0; j < width; ++j)
-            sum += (*this)(std::size_t(id) * width + j) * x[j];
+        for (unsigned j = 0; j < Width; ++j)
+            sum += (*this)(std::size_t(id) * Width + j) * x[j];
         return sum;
     }
 };
+using Matrix = MatrixFor<width>;
 
 template<unsigned N>
 struct Plane {
@@ -53,8 +56,8 @@ STRIX_SCREEN_HD inline double estimate(int correlation, Stats w, Stats x) {
 STRIX_SCREEN_HD inline double upper(int correlation, Stats w, Stats x) {
     // Triangle bound on ||w_hat||. With finite float inputs and FP16
     // scales all nonzero products fit in normal binary64. 1e-9 covers
-    // rotation, residual/norm and dot rounding (each sum <=3072 terms,
-    // gamma_3072 < 4e-13). Requires IEEE arithmetic without fast math.
+    // rotation, residual/norm and dot rounding (each sum <=5632 terms,
+    // gamma_5632 < 7e-13). Requires IEEE arithmetic without fast math.
     return estimate(correlation, w, x) +
            0.5 * (w.residual * x.norm + (w.norm + w.residual) * x.residual) +
            1e-9 * w.norm * x.norm;
@@ -88,9 +91,10 @@ struct Entry {
     double rank, bound, prefix_bound;
 };
 
+template<unsigned Tail>
 STRIX_SCREEN_HD inline void screen_prefix(unsigned id, const Plane<prefix> &plane,
                                          Stats weight, double tail_norm,
-                                         const Query<prefix> *p, const Query<tail> *q,
+                                         const Query<prefix> *p, const Query<Tail> *q,
                                          unsigned rows, Entry *out) {
     int dots[max_rows];
     correlate(plane, p, rows, dots);
@@ -101,8 +105,9 @@ STRIX_SCREEN_HD inline void screen_prefix(unsigned id, const Plane<prefix> &plan
     }
 }
 
-STRIX_SCREEN_HD inline void refine(Entry &e, const Plane<tail> &plane,
-                                   Stats weight, const Query<tail> &q) {
+template<unsigned Tail>
+STRIX_SCREEN_HD inline void refine(Entry &e, const Plane<Tail> &plane,
+                                   Stats weight, const Query<Tail> &q) {
     int dot;
     correlate(plane, &q, 1, &dot);
     e.rank += estimate(dot, weight, q.stats);
