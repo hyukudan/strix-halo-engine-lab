@@ -11,6 +11,7 @@
 #include "h3/block/host_ref.hpp"
 #include "h3/block/image_policy.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/core/gated_residual.hpp"
 
 namespace strix::h3::cuda {
 
@@ -21,11 +22,13 @@ void launch_convrot_quantize(const std::uint16_t* d_x, std::uint64_t x_ld,
                              std::int8_t* d_q, float* d_scale,
                              unsigned* d_flushed, void* stream);
 
+bool supports_gated_residual();
 void launch_int8_imma_gemm(const std::int8_t* d_q, const float* d_row_scale,
                            const std::int8_t* d_w, const float* d_ch_scale,
                            std::uint32_t m, std::uint32_t n, std::uint32_t k,
                            std::uint16_t* d_y, bool fuse_swiglu,
-                           const std::uint16_t* d_silu_table, void* stream);
+                           const std::uint16_t* d_silu_table, void* stream,
+                           strix::core::GatedResidual residual = {});
 
 void launch_bf16_mma_linear(const std::uint16_t* d_x, std::uint32_t m,
                             const std::uint16_t* d_w, const std::uint16_t* d_b,
@@ -144,7 +147,7 @@ struct DitTimings {
 
 class CudaDitEngine {
 public:
-    explicit CudaDitEngine(const block::GlobalWeights& g);
+    explicit CudaDitEngine(const block::GlobalWeights& g, bool fuse_residual = false);
     ~CudaDitEngine();
 
     CudaDitEngine(const CudaDitEngine&) = delete;

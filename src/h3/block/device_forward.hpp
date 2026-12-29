@@ -39,6 +39,9 @@ struct DeviceLinearOp {
     virtual bool prepared(std::uint32_t block) const = 0;
     virtual void run(std::uint32_t block, LinearKind kind, const std::uint16_t* d_x, std::uint32_t m, std::uint16_t* d_y, void* stream) = 0;
     // true: fc1 returns SwiGLU(fc1) [m][14336] directly (the driver skips K5); false: [m][28672] and the driver runs K5.
+    // Returning false leaves the projection and any observable intermediate to run().
+    virtual bool try_gated(std::uint32_t, LinearKind, const std::uint16_t*, std::uint32_t,
+                           std::uint16_t*, const std::uint32_t*, const std::uint16_t*, void*) { return false; }
     virtual bool fused_swiglu() const { return false; }
     // Rotation groups outside the exact window since the last reset, read in the order of the producer stream
     // (must be 0 after a forward; synchronizes that stream).
@@ -108,17 +111,20 @@ public:
     // operands (W4A8, dense BF16) in checkpoint order + K5 inside run(); same bits either way. false: fc1 in checkpoint
     // order, [rows][28672] output, the driver runs K5 (needed by the Turbo fc1 branch, which acts on the plain fc1 output)
     // max_rows 0: weights only (prepare before the row count is known); set_max_rows before the first run.
-    GemmDeviceLinear(std::uint32_t max_rows, bool fused = true);
+    GemmDeviceLinear(std::uint32_t max_rows, bool fused = true, bool fuse_residual = false);
     ~GemmDeviceLinear() override;
     void set_max_rows(std::uint32_t max_rows);  // (re)allocates the activation workspace; the resident weights stay
     void prepare(const std::shared_ptr<const BlockWeights>& b) override;
     bool prepared(std::uint32_t block) const override;
     void run(std::uint32_t block, LinearKind kind, const std::uint16_t* d_x, std::uint32_t m, std::uint16_t* d_y, void* stream) override;
+    bool try_gated(std::uint32_t block, LinearKind kind, const std::uint16_t* input, std::uint32_t rows,
+                   std::uint16_t* x, const std::uint32_t* mod_row, const std::uint16_t* gate, void* stream) override;
     bool fused_swiglu() const override { return fused_; }
     std::uint64_t flush_count(void* stream) override;
     void reset_flush_count(void* stream) override;
     std::uint64_t resident_bytes() const;
     bool fused_ = true;
+    bool fuse_residual_ = false;
     struct Impl;
 
 private:

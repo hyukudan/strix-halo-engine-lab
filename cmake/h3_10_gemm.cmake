@@ -23,6 +23,12 @@ if(STRIX_H3_QUALIFY AND (NOT IS_DIRECTORY "${STRIX_H3_GEMM_DUMPS_DIR}" OR NOT IS
 endif()
 
 if(BUILD_TESTING)
+    add_executable(strix-h3-gated-residual-tests tests/h3/gemm/gated_residual_tests.cpp)
+    target_link_libraries(strix-h3-gated-residual-tests PRIVATE strix_h3_gemm_ref)
+    strix_target_warnings(strix-h3-gated-residual-tests)
+    add_test(NAME strix-h3-gated-residual-tests COMMAND strix-h3-gated-residual-tests)
+    set_tests_properties(strix-h3-gated-residual-tests PROPERTIES LABELS "h3;cpu")
+
     add_executable(strix-h3-gemm-ref-tests tests/h3/gemm/ref_tests.cpp)
     target_link_libraries(strix-h3-gemm-ref-tests PRIVATE strix_h3_gemm_ref)
     strix_target_warnings(strix-h3-gemm-ref-tests)

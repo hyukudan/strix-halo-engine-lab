@@ -15,6 +15,7 @@
 //   seg[n / seg_cols] + row * ld + n % seg_cols (plain row-major = 1 segment; q | k | v into three buffers = 3).
 
 #include <hip/hip_runtime.h>
+#include "strix/core/gated_residual.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 
@@ -225,7 +226,7 @@ struct OutSegs {
         return p + (col - seg * seg_cols);
     }
 };
-enum class Epi : unsigned { plain = 0, swiglu = 1, raw = 2 };  // raw: int32 accumulators to acc_out [m][n] (tests)
+enum class Epi : unsigned { plain = 0, swiglu = 1, raw = 2, gated = 3 };  // raw: int32 accumulators to acc_out [m][n] (tests)
 struct GemmArgs {
     const std::int8_t* a = nullptr;   // codes [m][k]
     const std::int8_t* b = nullptr;   // weights [n][k] (swiglu: swiglu_permute()d)
@@ -245,6 +246,7 @@ struct GemmArgs {
     const std::int8_t* nibble_lut = nullptr;
     std::uint32_t nibble_lut_scales = 0;
     unsigned group_shift = 0;
+    strix::core::GatedResidual residual{};
 };
 
 // Only the B fetch changes. INT8 keeps the original vector load; packed W4A8
@@ -421,7 +423,7 @@ __global__ __launch_bounds__(2U * BN) void gemm_kernel(GemmArgs g) {
                 for (unsigned e = 0; e < 8U; ++e)
                     if (rows[e] < m) g.acc_out[static_cast<std::uint64_t>(rows[e]) * n + col] = acc[t][u][e];
             }
-        } else if constexpr (E == Epi::plain) {
+        } else if constexpr (E == Epi::plain || E == Epi::gated) {
 #pragma unroll
             for (unsigned u = 0; u < NT; ++u) {
                 const std::uint32_t col = n0 + wn * kWN + 16U * u + lane % 16U;
@@ -429,7 +431,9 @@ __global__ __launch_bounds__(2U * BN) void gemm_kernel(GemmArgs g) {
                 std::uint16_t* base = g.out.column(col);
 #pragma unroll
                 for (unsigned e = 0; e < 8U; ++e)
-                    if (rows[e] < m) base[static_cast<std::uint64_t>(rows[e]) * g.out.ld] = epilogue(acc[t][u][e], rsc[e], cs);
+                    if (rows[e] < m)
+                        g.residual.store<E == Epi::gated>(base[static_cast<std::uint64_t>(rows[e]) * g.out.ld],
+                            epilogue(acc[t][u][e], rsc[e], cs), rows[e], col, n);
             }
         } else {
 #pragma unroll
@@ -517,6 +521,8 @@ template <unsigned BN, dev::Epi E, unsigned BM = dev::kBM> inline void launch_ge
     if constexpr (E == dev::Epi::raw) ok = ok && g.acc_out;
     else {
         ok = ok && g.ch_scale && g.out.seg_cols;
+        if constexpr (E == dev::Epi::gated)
+            ok = ok && g.residual.mod_row && g.residual.gate && g.out.ld == g.n && g.out.seg_cols == g.n;
         if constexpr (E == dev::Epi::swiglu) ok = ok && g.silu;
         const std::uint32_t cols = E == dev::Epi::swiglu ? g.n / 2U : g.n;
         const std::uint32_t segs = ok ? (cols + g.out.seg_cols - 1U) / g.out.seg_cols : 0U;
