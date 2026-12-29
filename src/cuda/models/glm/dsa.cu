@@ -1,4 +1,6 @@
 #include "cuda/core/selection_key.cuh"
+#include "attn_core/dsa_topk_bitmap.hpp"
+#include "strix/env_flags.hpp"
 #include "cuda/core/compressed_index_attention.cuh"
 #include "cuda/models/glm/indexed_mtp_bind.hpp"
 #include "cuda/core/few_row_schedule.hpp"
@@ -213,12 +215,102 @@ __global__ __launch_bounds__(256) void streaming_index(const U32* staged,unsigne
     for(unsigned i=l;i<512;i+=256)for(unsigned j=0;j<4;++j)tok[i*4+j]=sh.ids[i]*4+j;
     if(l==0){unsigned n=2048;for(unsigned j=P*4;j<=t;++j)tok[n++]=j;counts[r]=n;}
 }
+// Opt-in single-CTA bitmap Top-K selector backed by src/attn_core/dsa_topk_bitmap.hpp.
+// Enabled via STRIX_GLM_DSA_BITMAP=1 when cap/4 <= dsa_topk::kMaxKeys (131072).
+// Implemented as a __device__ helper inside select_rows (using dynamic shared memory for the 16 KB bitmap)
+// to avoid adding a private __global__ kernel.
+bool glm_dsa_bitmap_enabled() {
+    static const bool on = ::strix::env_flag_default_off("STRIX_GLM_DSA_BITMAP");
+    return on;
+}
+__device__ void select_rows_dsa_bitmap_device(
+    std::uint32_t* s_bitmap, unsigned* hist, unsigned& s_prefix, unsigned& s_mask, unsigned& s_remaining,
+    const float* __restrict__ scores_all, unsigned cap, unsigned t0, U32* __restrict__ tokens_all, U32* __restrict__ n_all) {
+    namespace dsa_topk = ::strix::attn_core::dsa_topk;
+    const unsigned tid = threadIdx.x, row = blockIdx.x, t = t0 + row;
+    const unsigned P = (t + 1) / 4;
+    U32* tokens = tokens_all + static_cast<std::size_t>(row) * dsa_max_tokens;
+    if (P <= dsa_selection_budget) {
+        for (unsigned pos = tid; pos <= t; pos += blockDim.x) tokens[pos] = pos;
+        if (tid == 0) n_all[row] = t + 1;
+        return;
+    }
+
+    const unsigned clamped_n = P <= dsa_topk::kMaxKeys ? P : dsa_topk::kMaxKeys;
+    const unsigned n_words = dsa_topk::bitmap_words_for(clamped_n);
+    const unsigned k = dsa_selection_budget;
+    const float* row_scores = scores_all + static_cast<std::size_t>(row) * cap;
+
+    for (unsigned w = tid; w < n_words; w += blockDim.x) s_bitmap[w] = 0U;
+    if (tid == 0U) {
+        s_prefix = 0U;
+        s_mask = 0U;
+        s_remaining = k;
+    }
+    __syncthreads();
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (unsigned d = tid; d < dsa_topk::kHistBins; d += blockDim.x) hist[d] = 0U;
+        __syncthreads();
+        const unsigned prefix = s_prefix;
+        const unsigned pmask = s_mask;
+        for (unsigned p = tid; p < clamped_n; p += blockDim.x) {
+            const unsigned key = dsa_topk::f32_to_ordered_key(row_scores[p]);
+            if ((key & pmask) == prefix) atomicAdd(&hist[(key >> shift) & 0xffU], 1U);
+        }
+        __syncthreads();
+        if (tid == 0U) {
+            const dsa_topk::PivotResult pr = dsa_topk::find_pivot_from_hist(hist, s_remaining);
+            s_prefix |= (pr.pivot_bin << shift);
+            s_mask |= (0xffU << shift);
+            s_remaining = pr.tie_budget;
+        }
+        __syncthreads();
+    }
+
+    const unsigned pivot_key = s_prefix;
+    for (unsigned p = tid; p < clamped_n; p += blockDim.x) {
+        if (dsa_topk::f32_to_ordered_key(row_scores[p]) > pivot_key) {
+            atomicOr(&s_bitmap[p >> 5U], 1U << (p & 31U));
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0U) {
+        unsigned ties_left = s_remaining;
+        for (unsigned p = 0U; p < clamped_n && ties_left > 0U; ++p) {
+            if (dsa_topk::f32_to_ordered_key(row_scores[p]) == pivot_key) {
+                s_bitmap[p >> 5U] |= (1U << (p & 31U));
+                --ties_left;
+            }
+        }
+        unsigned n = 0U;
+        const unsigned max_pools = k;
+        for (unsigned w = 0U; w < n_words && n < max_pools * 4U; ++w) {
+            unsigned word = s_bitmap[w];
+            while (word != 0U && n < max_pools * 4U) {
+                const unsigned b = static_cast<unsigned>(__ffs(static_cast<int>(word)) - 1);
+                const unsigned p = (w << 5U) + b;
+                for (unsigned j = 0; j < 4; ++j) tokens[n++] = p * 4 + j;
+                word &= (word - 1U);
+            }
+        }
+        for (unsigned pos = P * 4; pos <= t; ++pos) tokens[n++] = pos;
+        n_all[row] = n;
+    }
+}
 // Adapted from project node prefill radix selection; same ordered-key and lower-ID tie contract.
 __global__ __launch_bounds__(1024) void select_rows(const U32* keys_all, unsigned cap, unsigned t0,
-                                                               U32* tokens_all, U32* n_all) {
+                                                               U32* tokens_all, U32* n_all,
+                                                               const float* scores_all = nullptr, bool use_dsa_bitmap = false) {
     __shared__ unsigned hist[256];
     __shared__ unsigned sh_prefix, sh_mask, sh_remaining, sh_carry_eq, sh_carry_out;
     __shared__ unsigned scan_eq[1024], scan_sel[1024];
+    extern __shared__ std::uint32_t dyn_bitmap[];
+    if (use_dsa_bitmap) {
+        select_rows_dsa_bitmap_device(dyn_bitmap, hist, sh_prefix, sh_mask, sh_remaining, scores_all, cap, t0, tokens_all, n_all);
+        return;
+    }
     const unsigned l = threadIdx.x, row = blockIdx.x, t = t0 + row;
     const unsigned P = (t + 1) / 4;
     U32* tokens = tokens_all + static_cast<std::size_t>(row) * dsa_max_tokens;
@@ -406,14 +498,23 @@ cudaError_t enqueue_dsa(const DsaCall& v,void* workspace,std::size_t bytes,cudaS
         if(!ref&&((index_fp32&&mode!=DsaIndex::fp32)||accurate)){DSA_TRY(index_project(0,x,a.qa,n));mla_ops::launch_rms_bf16_gain(a.qa,w.qa_norm,a.qr,n,dsa_q_lora,1.e-5F,s,v.node_mimic);}
         DSA_TRY(iqmark(1,false));if(!skip_index){DSA_TRY(index_project(4,a.qr,a.iq,n));DSA_TRY(index_ordinary(x,w.head_weight,a.wh,n,dsa_index_heads,4));}DSA_TRY(iqmark(1,true));DSA_TRY(mark(3,window,true));
         DSA_TRY(mark(4,window,false));if(v.index_only){}else if(ref)absorb<false,true><<<dim3((n+15)/16,32,64),32,0,s>>>(a.q,w.kvb,a.qt,n);else absorb<false,false><<<dim3((n+15)/16,32,64),32,0,s>>>(a.q,w.kvb,a.qt,n);DSA_TRY(cudaGetLastError());DSA_TRY(mark(4,window,true));
+        constexpr std::size_t kBitmapBytes = ::strix::attn_core::dsa_topk::kBitmapWords * sizeof(std::uint32_t);
         DSA_TRY(mark(5,window,false));DSA_TRY(iqmark(2,false));if(skip_index){}else if(accurate){
             tiled_index<<<dim3(std::max(1u,((v.first+base+n)/4+31)/32),(n+1)/2),128,sizeof(TiledIndexShared),s>>>(v.state.pooled,a.iq,a.wh,a.scores,a.keys,cap/4,v.first+base,n,v.nonfinite);
-            streaming_index<<<n,256,0,s>>>(a.keys,cap/4,v.first+base,a.tokens,a.counts);
+            if(glm_dsa_bitmap_enabled()&&(cap/4)<=::strix::attn_core::dsa_topk::kMaxKeys)
+                select_rows<<<n,1024,kBitmapBytes,s>>>(a.keys,cap/4,v.first+base,a.tokens,a.counts,a.scores,true);
+            else
+                streaming_index<<<n,256,0,s>>>(a.keys,cap/4,v.first+base,a.tokens,a.counts);
         }
         else if(score_fp32&&!ref&&!v.legacy_fp32_index)index_fp32_tiled<<<dim3(std::max(1u,((v.first+base+n)/4+15)/16),(n+1)/2),128,0,s>>>(v.state.pooled,a.iq,a.wh,a.scores,a.keys,cap/4,v.first+base,n,v.nonfinite);
         else if(score_fp32)index_scores<1><<<dim3(std::max(1u,((v.first+base+n)/4+15)/16),n),32,0,s>>>(v.state.pooled,a.iq,a.wh,a.scores,a.keys,cap/4,v.first+base,v.nonfinite);
         else index_scores<0><<<dim3(std::max(1u,((v.first+base+n)/4+15)/16),n),32,0,s>>>(v.state.pooled,a.iq,a.wh,a.scores,a.keys,cap/4,v.first+base,v.nonfinite);DSA_TRY(cudaGetLastError());DSA_TRY(iqmark(2,true));DSA_TRY(mark(5,window,true));
-        DSA_TRY(mark(6,window,false));if(!accurate)select_rows<<<n,1024,0,s>>>(a.keys,cap/4,v.first+base,a.tokens,a.counts);
+        DSA_TRY(mark(6,window,false));if(!accurate){
+            if(glm_dsa_bitmap_enabled()&&(cap/4)<=::strix::attn_core::dsa_topk::kMaxKeys)
+                select_rows<<<n,1024,kBitmapBytes,s>>>(a.keys,cap/4,v.first+base,a.tokens,a.counts,a.scores,true);
+            else
+                select_rows<<<n,1024,0,s>>>(a.keys,cap/4,v.first+base,a.tokens,a.counts);
+        }
         if(v.tokens){DSA_TRY(cudaMemcpyAsync(v.tokens+std::size_t(base)*dsa_max_tokens,a.tokens,std::size_t(n)*dsa_max_tokens*4,cudaMemcpyDeviceToDevice,s));DSA_TRY(cudaMemcpyAsync(v.counts+base,a.counts,n*4,cudaMemcpyDeviceToDevice,s));}
         if(v.compare_tokens)compare_sets<<<n,256,0,s>>>(a.scores,cap/4,v.first+base,a.tokens,a.counts,v.compare_tokens+std::size_t(base)*dsa_max_tokens,v.compare_counts+base,v.diagnostics,v.near_tie_abs,v.near_tie_rel);
         if(v.compare2_tokens)compare_sets<<<n,256,0,s>>>(a.scores,cap/4,v.first+base,a.tokens,a.counts,v.compare2_tokens+std::size_t(base)*dsa_max_tokens,v.compare2_counts+base,v.diagnostics2,v.near_tie_abs,v.near_tie_rel);

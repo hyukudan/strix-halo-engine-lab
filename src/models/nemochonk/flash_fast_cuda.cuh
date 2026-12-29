@@ -23,8 +23,10 @@
 #include "cuda/core/rot_lut325_cuda.cuh"
 #include "core/rot_lut225_device.hpp"
 #include "core/rot_lut275_device.hpp"
+#include "cuda/core/hybrid_rot_lut_cuda.cuh"
 #include "nemochonk/reference.hpp"
 #include "ragged_bank.cuh"
+#include "spec/adaptive_mtp_planner.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/exec/gpu_rows.cuh"
@@ -527,21 +529,6 @@ __global__ void concat_eh_batch_kernel(const float *__restrict__ e_norm,
     const unsigned j = unsigned(i - std::size_t(t) * d);
     eh[std::size_t(t) * 2U * d + j] = e_norm[i];
     eh[std::size_t(t) * 2U * d + d + j] = h_norm[i];
-}
-
-__global__ void init_lanes_batch_kernel(const float *__restrict__ emb,
-                                        float *__restrict__ lanes,
-                                        unsigned d, unsigned T) {
-    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const std::size_t total = std::size_t(T) * d;
-    if (i >= total) return;
-    const unsigned t = unsigned(i / d);
-    const unsigned j = unsigned(i - std::size_t(t) * d);
-    const float v = emb[i];
-    float *base = lanes + std::size_t(t) * 3U * d;
-    base[j] = v;
-    base[d + j] = v;
-    base[2U * d + j] = v;
 }
 
 __global__ void init_lanes_bf16_batch_kernel(const std::uint16_t *__restrict__ emb,
@@ -1363,25 +1350,6 @@ __global__ void dsa_round_iq_e4m3_kernel(const float *__restrict__ iq_in,
         dst[j] = scale * sf::e4m3(sf::e4m3_encode(src[j] / scale));
 }
 
-__global__ void dsa_index_scores_kernel(const std::uint8_t *__restrict__ keys,
-                                        const float *__restrict__ scales,
-                                        const float *__restrict__ q,
-                                        const float *__restrict__ w,
-                                        float *__restrict__ scores,
-                                        unsigned n) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float sc = scales[i];
-    float sum = 0.0f;
-    for (unsigned h = 0; h < kDsaIdxHeads; ++h) {
-        float a = 0.0f;
-        for (unsigned j = 0; j < kDsaIdxDim; ++j)
-            a += q[h * kDsaIdxDim + j] * sf::e4m3(keys[std::size_t(i) * kDsaIdxDim + j]) * sc;
-        sum += w[h] * fmaxf(a, 0.0f);
-    }
-    scores[i] = sum / sqrtf(float(kDsaIdxDim * kDsaIdxHeads));
-}
-
 // Causal full-context attention (when n <= kDsaTop) or selected top-k attention (when n > kDsaTop).
 // For full-context, runs all T tokens in parallel with grid = (kDsaHeads, T).
 // 4-head-tiled causal full-context attention (for n_end <= kDsaTop).
@@ -1528,48 +1496,6 @@ __global__ void dsa_attend_causal_batch_online_kernel(const std::uint8_t *__rest
         out[tid] = acc / running_sum;
 }
 
-__global__ void dsa_attend_selected_kernel(const std::uint8_t *__restrict__ kv,
-                                           const float *__restrict__ kv_scales,
-                                           const unsigned *__restrict__ ids,
-                                           const float *__restrict__ q_all,
-                                           float *__restrict__ out_all,
-                                           unsigned n_sel) {
-    const unsigned h = blockIdx.x;
-    const unsigned tid = threadIdx.x;
-    const float *q = q_all + h * kDsaDim;
-    float *out = out_all + h * kDsaDim;
-    extern __shared__ float scores[];
-    const float inv_sqrt_d = 1.0f / sqrtf(float(kDsaDim));
-    for (unsigned s = tid; s < n_sel; s += blockDim.x) {
-        const unsigned p = ids[s];
-        const std::uint8_t *kp = kv + std::size_t(p) * 2U * kDsaDim;
-        const float sc0 = kv_scales[std::size_t(p) * 4U];
-        const float sc1 = kv_scales[std::size_t(p) * 4U + 1U];
-        float a = 0.0f;
-        for (unsigned i = 0; i < 128U; ++i)
-            a += q[i] * sf::e4m3(kp[i]) * sc0;
-        for (unsigned i = 128U; i < kDsaDim; ++i)
-            a += q[i] * sf::e4m3(kp[i]) * sc1;
-        scores[s] = a * inv_sqrt_d;
-    }
-    __syncthreads();
-    if (tid < kDsaDim) {
-        float peak = -INFINITY;
-        for (unsigned s = 0; s < n_sel; ++s)
-            peak = fmaxf(peak, scores[s]);
-        float total = 0.0f, sum = 0.0f;
-        for (unsigned s = 0; s < n_sel; ++s) {
-            const float w = expf(scores[s] - peak);
-            total += w;
-            const unsigned p = ids[s];
-            const float v = sf::e4m3(kv[(std::size_t(p) * 2U + 1U) * kDsaDim + tid]) *
-                            kv_scales[std::size_t(p) * 4U + 2U + (tid >> 7)];
-            sum += w * v;
-        }
-        out[tid] = sum / total;
-    }
-}
-
 // IEEE-754 float -> descending monotonic uint32 key (larger float => smaller key, NaN => 0xFFFFFFFF)
 __device__ __forceinline__ std::uint32_t dsa_float_to_desc_key(float f) {
     if (isnan(f)) return 0xFFFFFFFFU;
@@ -1579,7 +1505,7 @@ __device__ __forceinline__ std::uint32_t dsa_float_to_desc_key(float f) {
 }
 
 // Tiled batched DSA indexer score kernel: loads/dequantizes BK=16 E4M3 keys once per BQ=8 queries.
-// Exact math matches dsa_index_scores_kernel: sum_h w[h] * max(dot(q_h, k), 0) / sqrt(128 * 8).
+// Exact math: sum_h w[h] * max(dot(q_h, k), 0) / sqrt(128 * 8).
 __global__ __launch_bounds__(128) void dsa_index_scores_batch_kernel(
     const std::uint8_t *__restrict__ keys,
     const float *__restrict__ scales,
@@ -1596,7 +1522,7 @@ __global__ __launch_bounds__(128) void dsa_index_scores_batch_kernel(
     constexpr unsigned M = 128U;
     constexpr unsigned HEADS = 8U;
 
-    __shared__ float s_k[BK][M]; // 8 KiB
+    __shared__ float s_k[BK][M + 1U]; // +1 pad eliminates 16-way shared memory bank conflict
 
     const unsigned tid = threadIdx.x;
     const unsigned kt = blockIdx.x * BK;
@@ -1787,50 +1713,6 @@ __global__ __launch_bounds__(256) void dsa_topk_batch_kernel(
     }
 }
 
-__global__ void dsa_attend_selected_batch_kernel(const std::uint8_t *__restrict__ kv,
-                                                 const float *__restrict__ kv_scales,
-                                                 const unsigned *__restrict__ ids_all,
-                                                 const float *__restrict__ q_all,
-                                                 float *__restrict__ out_all,
-                                                 unsigned n_sel) {
-    const unsigned h = blockIdx.x;
-    const unsigned t = blockIdx.y;
-    const unsigned tid = threadIdx.x;
-    const unsigned *ids = ids_all + std::size_t(t) * n_sel;
-    const float *q = q_all + (std::size_t(t) * kDsaHeads + h) * kDsaDim;
-    float *out = out_all + (std::size_t(t) * kDsaHeads + h) * kDsaDim;
-    extern __shared__ float scores[];
-    const float inv_sqrt_d = 1.0f / sqrtf(float(kDsaDim));
-    for (unsigned s = tid; s < n_sel; s += blockDim.x) {
-        const unsigned p = ids[s];
-        const std::uint8_t *kp = kv + std::size_t(p) * 2U * kDsaDim;
-        const float sc0 = kv_scales[std::size_t(p) * 4U];
-        const float sc1 = kv_scales[std::size_t(p) * 4U + 1U];
-        float a = 0.0f;
-        for (unsigned i = 0; i < 128U; ++i)
-            a += q[i] * sf::e4m3(kp[i]) * sc0;
-        for (unsigned i = 128U; i < kDsaDim; ++i)
-            a += q[i] * sf::e4m3(kp[i]) * sc1;
-        scores[s] = a * inv_sqrt_d;
-    }
-    __syncthreads();
-    if (tid < kDsaDim) {
-        float peak = -INFINITY;
-        for (unsigned s = 0; s < n_sel; ++s)
-            peak = fmaxf(peak, scores[s]);
-        float total = 0.0f, sum = 0.0f;
-        for (unsigned s = 0; s < n_sel; ++s) {
-            const float w = expf(scores[s] - peak);
-            total += w;
-            const unsigned p = ids[s];
-            const float v = sf::e4m3(kv[(std::size_t(p) * 2U + 1U) * kDsaDim + tid]) *
-                            kv_scales[std::size_t(p) * 4U + 2U + (tid >> 7)];
-            sum += w * v;
-        }
-        out[tid] = sum / total;
-    }
-}
-
 // Grouped 4-head selected attention: decodes shared E4M3 K/V once per 4 heads (4x fewer decodes/reads).
 // Grid: (kDsaHeads/4, q_cnt); Block: 256; smem: 4 * n_sel * sizeof(float) (32 KiB for n_sel=2048).
 __global__ __launch_bounds__(256) void dsa_attend_selected_batch_h4_kernel(
@@ -1842,11 +1724,6 @@ __global__ __launch_bounds__(256) void dsa_attend_selected_batch_h4_kernel(
     unsigned n_sel) {
     ::strix::cuda_core::attend_mqa_h4<kDsaHeads, kDsaDim, true>(
         kv, kv_scales, nullptr, ids_all, q_all, out_all, n_sel, n_sel);
-}
-
-__global__ void fill_iota_kernel(unsigned *out, unsigned n) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = i;
 }
 
 // ---------------------------------------------------------------------------
@@ -2982,6 +2859,8 @@ class FlashFastCudaRunner {
 
     std::vector<CudaLayer> layers_;
     std::unique_ptr<CudaMTP> mtp_;
+    strix::spec::AdaptiveMtpPlanner adaptive_mtp_planner_{};
+    bool adaptive_mtp_enabled_ = false; // opt-in; default preserves fixed mtp_k_ behavior
     DevBuf<float> final_norm_;
     ReadCoeff final_read_{};
     Bf16Mat lm_head_;
@@ -3042,7 +2921,7 @@ class FlashFastCudaRunner {
     DevBuf<unsigned> d_idx_ids_;
     DevBuf<float> d_arg_val_;
     DevBuf<unsigned> d_arg_idx_, d_arg_out_;
-    // Full-step T=1 AR decode CUDA Graph state (opt-in via STRIX_F422_CUDA_GRAPHS=1)
+    // Full-step T=1 AR decode CUDA Graph state (default ON when eligible under non-compacted TS 1-pass; disable via STRIX_F422_CUDA_GRAPHS=0)
     bool cuda_graphs_enabled_ = false;
     bool graph_warmup_done_ = false;
     bool graph_inelig_logged_ = false;
@@ -3056,7 +2935,6 @@ class FlashFastCudaRunner {
     std::uint64_t graphs_captured_ = 0ULL;
     std::uint64_t graphs_replayed_ = 0ULL;
     DevBuf<unsigned> d_dsa_pos_;
-    std::vector<float> h_emb_buf_;
     const weight::RawTensor *emb_tensor_ = nullptr;
     weight::MappedBytes emb_map_{};
     bool emb_mapped_ = false;
@@ -3083,7 +2961,6 @@ class FlashFastCudaRunner {
     std::vector<unsigned> h_union_, h_hot_;
     std::array<unsigned, kExperts> exp_cnt_{}, exp_off_{}, exp_cur_{};
     std::vector<std::uint8_t> h_bf16_stage_;
-    std::vector<float> h_f32_stage_;
 
     DevBuf<std::uint16_t> d_stage_bf16_;
     DevBuf<__nv_bfloat16> d_dense_w_bf16_;
@@ -3204,7 +3081,6 @@ class FlashFastCudaRunner {
         d_y_slots_.ensure(std::size_t(T) * kTopK * kLatent);
         d_h_final_.ensure(std::size_t(T) * kD);
         d_x_bf16_.ensure(std::size_t(T) * 22528U);
-        h_emb_buf_.resize(std::size_t(T) * kD);
         h_route_ids_.resize(std::size_t(T) * kTopK);
         h_row_idx_.reserve(std::size_t(T) * kTopK);
         h_slot_idx_.reserve(std::size_t(T) * kTopK);
@@ -3228,7 +3104,8 @@ class FlashFastCudaRunner {
     }
 
     // Linear projection: Y[T, rows] = X[T, cols] @ W[rows, cols]^T
-    void linear_proj(const Bf16Mat &W, const float *X, float *Y, unsigned T, float clamp = -1.0f) {
+    void linear_proj(const Bf16Mat &W, const float *X, float *Y, unsigned T, float clamp = -1.0f,
+                     bool x_already_bf16 = false) {
         if (T == 1U) {
             const unsigned blocks = (W.rows + 3U) / 4U;
             if (W.is_iu4) {
@@ -3254,8 +3131,10 @@ class FlashFastCudaRunner {
             return;
         }
         const std::size_t x_n = std::size_t(T) * W.cols;
-        d_x_bf16_.ensure(x_n);
-        f32_to_bf16_kernel<<<(x_n + 255U) / 256U, 256, 0, stream_>>>(X, d_x_bf16_.ptr, x_n);
+        if (!x_already_bf16) {
+            d_x_bf16_.ensure(x_n);
+            f32_to_bf16_kernel<<<(x_n + 255U) / 256U, 256, 0, stream_>>>(X, d_x_bf16_.ptr, x_n);
+        }
         const __nv_bfloat16 *w_bf16_ptr = reinterpret_cast<const __nv_bfloat16 *>(W.w.ptr);
         if (W.is_iu4) {
             const std::size_t w_n = std::size_t(W.rows) * W.cols;
@@ -3364,14 +3243,14 @@ class FlashFastCudaRunner {
 
     void run_gdp(CudaGDP &g, unsigned T, bool save_snaps) {
         linear_proj(g.wq, d_x_.ptr, d_q_.ptr, T);
-        linear_proj(g.wk, d_x_.ptr, d_k_.ptr, T);
-        linear_proj(g.wv, d_x_.ptr, d_v_.ptr, T);
+        linear_proj(g.wk, d_x_.ptr, d_k_.ptr, T, -1.0f, true);
+        linear_proj(g.wv, d_x_.ptr, d_v_.ptr, T, -1.0f, true);
         const std::size_t n_qkv = std::size_t(T) * kGdpHeads * kGdpW;
         gdp_pack_qkv_batch_kernel<<<(n_qkv + 255U) / 256U, 256, 0, stream_>>>(
             d_q_.ptr, d_k_.ptr, d_v_.ptr, d_qkv_.ptr, T);
-        linear_proj(g.w_beta, d_x_.ptr, d_beta_.ptr, T);
-        linear_proj(g.w_decay, d_x_.ptr, d_decay_.ptr, T);
-        linear_proj(g.wo_gate, d_x_.ptr, d_ogate_.ptr, T);
+        linear_proj(g.w_beta, d_x_.ptr, d_beta_.ptr, T, -1.0f, true);
+        linear_proj(g.w_decay, d_x_.ptr, d_decay_.ptr, T, -1.0f, true);
+        linear_proj(g.wo_gate, d_x_.ptr, d_ogate_.ptr, T, -1.0f, true);
         if (T == 1U) {
             d_g_x_.ensure(std::size_t(kGdpHeads) * kGdpW);
             gdp_conv_norm_update_kernel<<<kGdpHeads, 128, 0, stream_>>>(
@@ -3419,10 +3298,10 @@ class FlashFastCudaRunner {
         if (d.used + T > cap_)
             throw std::runtime_error("DSA KV cache capacity exceeded");
         linear_proj(d.wq, d_x_.ptr, d_q_.ptr, T);
-        linear_proj(d.wk, d_x_.ptr, d_k_.ptr, T);
-        linear_proj(d.wv, d_x_.ptr, d_v_.ptr, T);
+        linear_proj(d.wk, d_x_.ptr, d_k_.ptr, T, -1.0f, true);
+        linear_proj(d.wv, d_x_.ptr, d_v_.ptr, T, -1.0f, true);
         if (d.plain.count == 0) {
-            linear_proj(d.idx_wk, d_x_.ptr, d_ik_.ptr, T);
+            linear_proj(d.idx_wk, d_x_.ptr, d_ik_.ptr, T, -1.0f, true);
             do_norm(d_ik_.ptr, d_ik_.ptr, d.idx_k_norm_w, &d.idx_k_norm_b, kDsaIdxDim, T, 1e-6f);
             dsa_append_kv_e4m3_kernel<<<T, 32, 0, stream_>>>(
                 d_k_.ptr, d_v_.ptr, d_ik_.ptr,
@@ -3534,6 +3413,29 @@ class FlashFastCudaRunner {
             return res;
         }();
         return enabled;
+    }
+    // Opt-in prefill imma_walk gate for rot-lut275/325 (n_rows >= 8).
+    // Default OFF so the existing MXFP4 prefill path is completely unchanged.
+    static bool rotlut_imma_enabled() {
+        static const bool enabled = [] {
+            const char *v = strix::envcfg::lookup_unrecorded("STRIX_F422_ROTLUT_IMMA");
+            const bool res = (v && *v && std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0);
+            strix::envcfg::record("STRIX_F422_ROTLUT_IMMA", v, res ? "1" : "0");
+            return res;
+        }();
+        return enabled;
+    }
+    static bool use_rotlut_imma_prefill(unsigned n_rows) {
+        return rotlut_imma_enabled() && n_rows >= 8U;
+    }
+    template <unsigned Bits, class Epilogue, class SlotLookup>
+    static cudaError_t launch_rotlut_imma_prefill(
+        const strix::cuda::core::hybrid_rot_lut::PrefillImmaArgs<SlotLookup> &args,
+        unsigned n_groups,
+        unsigned z_tiles,
+        cudaStream_t stream) {
+        return strix::cuda::core::hybrid_rot_lut::launch_prefill_imma_slot<Bits, Epilogue, SlotLookup>(
+            args, n_groups, z_tiles, stream);
     }
     void launch_ts_expert(int g, unsigned eid, std::size_t w1_bytes, std::size_t w2_bytes, unsigned T = 1U) {
         const unsigned n_rows = exp_cnt_[eid];
@@ -4521,7 +4423,7 @@ class FlashFastCudaRunner {
         ts_1pass_enabled_ = strix::envcfg::strict_flag("STRIX_F422_TS_1PASS", true);
         ts_t1_overlap_enabled_ = strix::envcfg::strict_flag("STRIX_F422_TS_T1_OVERLAP", true);
 #endif
-        cuda_graphs_enabled_ = strix::envcfg::strict_flag("STRIX_F422_CUDA_GRAPHS", false);
+        cuda_graphs_enabled_ = strix::envcfg::strict_flag("STRIX_F422_CUDA_GRAPHS", true);
         emb_tensor_ = &w_.require("tok_embeddings.weight", {kVocab, kD}, "BF16");
         if (emb_tensor_->payload.source) {
             const auto ms = emb_tensor_->payload.source->map(emb_tensor_->payload.range, emb_map_);
@@ -4710,6 +4612,28 @@ class FlashFastCudaRunner {
     bool has_mtp() const { return mtp_ != nullptr; }
     unsigned mtp_used() const { return mtp_ ? mtp_->dsa->used : 0U; }
     void set_mtp_used(unsigned u) { if (mtp_) mtp_->dsa->used = u; }
+    void set_adaptive_mtp(bool enable, strix::spec::AdaptiveMtpConfig cfg = {}) {
+        adaptive_mtp_enabled_ = enable;
+        adaptive_mtp_planner_ = strix::spec::AdaptiveMtpPlanner(cfg);
+    }
+    bool adaptive_mtp_enabled() const { return adaptive_mtp_enabled_; }
+    strix::spec::AdaptiveMtpPlanner &adaptive_mtp_planner() { return adaptive_mtp_planner_; }
+    const strix::spec::AdaptiveMtpPlanner &adaptive_mtp_planner() const { return adaptive_mtp_planner_; }
+    unsigned suggest_mtp_k(unsigned remaining_tokens,
+                           unsigned hard_cap = strix::spec::kMaxAdaptiveMtpK) {
+        if (!adaptive_mtp_enabled_ || !mtp_) {
+            return remaining_tokens > 1U ? std::min({mtp_k_, hard_cap, remaining_tokens - 1U}) : 0U;
+        }
+        return adaptive_mtp_planner_.choose_k(remaining_tokens, std::min(mtp_k_, hard_cap));
+    }
+    void observe_mtp_round(unsigned drafted_k,
+                           unsigned accepted,
+                           double total_draft_ms = -1.0,
+                           double verify_ms = -1.0,
+                           double rollback_ms = -1.0) {
+        if (!adaptive_mtp_enabled_) return;
+        adaptive_mtp_planner_.observe_round(drafted_k, accepted, total_draft_ms, verify_ms, rollback_ms);
+    }
     void warm_mtp_kv_from_ver_hidden(unsigned ver_row, unsigned token_id, unsigned pos) {
         if (!mtp_ || !mtp_->dsa) return;
         auto &d = *mtp_->dsa;

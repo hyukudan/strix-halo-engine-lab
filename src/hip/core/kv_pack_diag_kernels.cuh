@@ -30,9 +30,17 @@ __global__ __launch_bounds__(64) void pack_kv_i8_kernel(const std::uint16_t* __r
     const unsigned t = threadIdx.x;
     const std::size_t base = g * 256U + std::size_t{t} * 4U;
     float v[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+    if (base + 4U <= elems && (reinterpret_cast<std::uintptr_t>(src) & 7U) == 0U) {
+        const uint2 packed = *reinterpret_cast<const uint2*>(src + base);
+        v[0] = kv_bf16_to_f(static_cast<std::uint16_t>(packed.x & 0xFFFFU));
+        v[1] = kv_bf16_to_f(static_cast<std::uint16_t>(packed.x >> 16U));
+        v[2] = kv_bf16_to_f(static_cast<std::uint16_t>(packed.y & 0xFFFFU));
+        v[3] = kv_bf16_to_f(static_cast<std::uint16_t>(packed.y >> 16U));
+    } else {
 #pragma unroll
-    for (int k = 0; k < 4; ++k)
-        if (base + k < elems) v[k] = kv_bf16_to_f(src[base + k]);
+        for (int k = 0; k < 4; ++k)
+            if (base + k < elems) v[k] = kv_bf16_to_f(src[base + k]);
+    }
     float peak = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
 #if defined(__gfx1151__)
     __shared__ float wmax[2];
@@ -105,8 +113,16 @@ __global__ __launch_bounds__(32) void pack_kv_i4_kernel(const std::uint16_t* __r
     const std::size_t g = blockIdx.x;
     const unsigned lane = threadIdx.x;
     const std::size_t base = g * 64U + std::size_t{lane} * 2U;
-    const float v0 = base < elems ? kv_bf16_to_f(src[base]) : 0.0F;
-    const float v1 = base + 1U < elems ? kv_bf16_to_f(src[base + 1U]) : 0.0F;
+    float v0 = 0.0F;
+    float v1 = 0.0F;
+    if (base + 2U <= elems && (reinterpret_cast<std::uintptr_t>(src) & 3U) == 0U) {
+        const std::uint32_t packed = *reinterpret_cast<const std::uint32_t*>(src + base);
+        v0 = kv_bf16_to_f(static_cast<std::uint16_t>(packed & 0xFFFFU));
+        v1 = kv_bf16_to_f(static_cast<std::uint16_t>(packed >> 16U));
+    } else {
+        v0 = base < elems ? kv_bf16_to_f(src[base]) : 0.0F;
+        v1 = base + 1U < elems ? kv_bf16_to_f(src[base + 1U]) : 0.0F;
+    }
     float peak = fmaxf(fabsf(v0), fabsf(v1));
 #pragma unroll
     for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d, 32));

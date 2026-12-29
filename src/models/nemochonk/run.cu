@@ -845,12 +845,13 @@ int main(int argc, char **argv) try {
     unsigned prompt_tokens_repeat = 0;
     unsigned concurrency = 1;
     bool fast_hip_graphs = true;
+    [[maybe_unused]] bool fast_hip_graphs_set = false;
     bool distinct_prompts = false;
     unsigned count = 1, depth = 3;
     bool depth_set = false;
     // Every schedule below keeps the tokens of the serial full-head path, so
     // each tier admits all of them. The tier only chooses the defaults.
-    auto tier = profile::Name::standard;
+    auto tier = profile::Name::turbo;
     bool serial = false, digest = false, stats = false, target_only = false;
     int screened = -1, dynamic = -1, ahead = -1;
     auto number = [](const std::string &value, unsigned long long low, unsigned long long high) {
@@ -921,10 +922,12 @@ int main(int argc, char **argv) try {
         }
         if (arg == "--hip-graphs") {
             fast_hip_graphs = true;
+            fast_hip_graphs_set = true;
             continue;
         }
         if (arg == "--no-hip-graphs") {
             fast_hip_graphs = false;
+            fast_hip_graphs_set = true;
             continue;
         }
         if (arg == "--distinct-prompts") {
@@ -988,10 +991,10 @@ int main(int argc, char **argv) try {
         } else if (arg == "--prompt-tokens") {
             prompt_tokens_repeat = number(value, 1, 65536);
         } else if (arg == "--concurrency") {
-            concurrency = number(value, 1, 32);
+            concurrency = number(value, 1, 64);
             if (concurrency != 1U && concurrency != 2U && concurrency != 4U &&
-                concurrency != 8U && concurrency != 16U && concurrency != 32U)
-                throw std::invalid_argument("--concurrency must be 1, 2, 4, 8, 16, or 32");
+                concurrency != 8U && concurrency != 16U && concurrency != 32U && concurrency != 64U)
+                throw std::invalid_argument("--concurrency must be 1, 2, 4, 8, 16, 32, or 64");
         }
 #ifdef STRIX_ROW_TIERSTREAM
         else if (arg == "--weight-dirs")
@@ -1657,6 +1660,7 @@ int main(int argc, char **argv) try {
                     if (output.size() > prev_slot0_size)
                         maybe_progress();
                 }
+                output = slot_gen[0];
             }
             for (unsigned c = 0; c < concurrency; ++c) {
                 if (slot_gen[c].size() > 1U) multislot_total_gen += slot_gen[c].size() - 1U;
@@ -1799,6 +1803,17 @@ int main(int argc, char **argv) try {
             throw std::invalid_argument("--fast does not support --probe or --trace (use --reference)");
         if (paired)
             throw std::invalid_argument("--fast CUDA path does not support --ep2-rank yet");
+        if (concurrency > 1U) {
+            std::cerr << "flash_fast_cuda: warning: --concurrency " << concurrency
+                      << " is ignored on the CUDA --fast path (single-slot decode only)\n";
+        }
+        if (distinct_prompts) {
+            std::cerr << "flash_fast_cuda: warning: --distinct-prompts is ignored on the CUDA --fast path\n";
+        }
+        if (fast_hip_graphs_set) {
+            std::cerr << "flash_fast_cuda: warning: " << (fast_hip_graphs ? "--hip-graphs" : "--no-hip-graphs")
+                      << " is ignored on the CUDA --fast path (use STRIX_F422_CUDA_GRAPHS=0|1)\n";
+        }
         const auto desc_path = descriptor(experts);
         auto desc_doc = load(desc_path);
         const auto &orig_sources = field(desc_doc, "sources").as_array();

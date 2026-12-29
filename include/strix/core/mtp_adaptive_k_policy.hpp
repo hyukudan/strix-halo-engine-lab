@@ -14,7 +14,7 @@ namespace strix::core {
 // or 16 (also covers larger batches). Updates and selections are serialized.
 class MtpAdaptiveKPolicy {
 public:
-    static constexpr int max_k = 4;
+    static constexpr int max_k = 5;
 
     // Sample alpha[position] conditional on reaching this zero-based position.
     // Skip untested positions after a rejection. The first sample seeds the EMA.
@@ -51,7 +51,7 @@ public:
         if (!b.seen[0]) return 0;
 
         // Compare rates by cross multiplication. Double covers the full
-        // range of finite float costs, including four draft steps.
+        // range of finite float costs, including five draft steps.
         const double target = target_verify_ms;
         const double step = draft_step_ms;
         double prefix = 1;

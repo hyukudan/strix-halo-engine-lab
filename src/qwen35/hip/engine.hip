@@ -600,6 +600,7 @@ void HipEngine::Impl::load(const std::string& path) {
     if (own_begin >= own_end || own_end > cfg.layers) throw std::invalid_argument("owned layer range must be 0 <= begin < end <= layers");
     stage_begin = own_begin; stage_end = own_end;
     HK(hipStreamCreate(&stream));
+    probe_hw_queues_if_enabled(stream);
     if (own_begin == 0U) embd = loader.load("token_embd");
     if (own_end == cfg.layers) { onorm = loader.load("output_norm"); head = loader.load("output"); }
     L.assign(cfg.layers, Layer{});

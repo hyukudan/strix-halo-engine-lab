@@ -16,8 +16,6 @@
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #include "strix/weight/formats/scalar_float.hpp"
-
-#include <limits>
 #endif
 
 namespace strix::moe_core::grouped_rows {

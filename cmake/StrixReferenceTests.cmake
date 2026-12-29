@@ -22,6 +22,22 @@ target_link_libraries(tekken_tokenizer_tests PRIVATE strix_tekken)
 strix_reference_test(dsa_mqa_traits_tests)
 strix_reference_test(gdp_linear_attention_tests)
 strix_reference_test(latent_bottleneck_tests)
+strix_reference_test(sparse_w2_and_bitplane_tests)
+set_tests_properties(sparse_w2_and_bitplane_tests PROPERTIES LABELS "cpu;moe")
+strix_reference_test(w2_lossless_col_tests)
+set_tests_properties(w2_lossless_col_tests PROPERTIES LABELS "cpu;moe")
+strix_reference_test(dosa_page_bounds_tests)
+set_tests_properties(dosa_page_bounds_tests PROPERTIES LABELS "cpu;attn")
+strix_reference_test(prefix_cache_tests)
+set_tests_properties(prefix_cache_tests PROPERTIES LABELS "cpu;core")
+strix_reference_test(gdp_state_fp16_tests)
+set_tests_properties(gdp_state_fp16_tests PROPERTIES LABELS "cpu;core")
+
+add_executable(adaptive_mtp_planner_test src/spec/adaptive_mtp_planner_test.cpp)
+target_compile_features(adaptive_mtp_planner_test PRIVATE cxx_std_20)
+strix_apply_target_warnings(adaptive_mtp_planner_test)
+add_test(NAME adaptive_mtp_planner_test COMMAND adaptive_mtp_planner_test)
+set_tests_properties(adaptive_mtp_planner_test PROPERTIES LABELS "cpu;spec")
 
 set(STRIX_NEMOCHONK_PARAMS "" CACHE FILEPATH "Checkpoint params.json for host validation")
 set(STRIX_NEMOCHONK_INDEX "" CACHE FILEPATH "Checkpoint consolidated safetensors index")
@@ -111,7 +127,10 @@ if(STRIX_NEMOCHONK_GPU)
             src/nemochonk/vision_adapter.cpp
             src/vision/decode.cpp
             src/vision/resize.cpp
-            src/vision/patchify.cpp)
+            src/vision/patchify.cpp
+            src/vision/gguf_weights.cpp
+            src/model_content_hash.cpp
+            src/model_runtime_binding.cpp)
         target_include_directories(strix-nemochonk-run SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
         target_compile_definitions(strix-nemochonk-run PRIVATE STRIX_NEMOCHONK_VISION=1)
         target_link_libraries(strix-nemochonk-run PRIVATE strix_vision_encoder)
@@ -152,9 +171,6 @@ if(STRIX_NEMOCHONK_GPU)
                 endif()
             endif()
             target_compile_definitions(strix-nemochonk-run PRIVATE STRIX_NEMOCHONK_VISION_CUDA=1)
-            target_sources(strix-nemochonk-run PRIVATE
-                src/model_content_hash.cpp
-                src/model_runtime_binding.cpp)
             target_link_libraries(strix-nemochonk-run PRIVATE strix_vision_encoder_cuda)
         endif()
     endif()
@@ -195,7 +211,9 @@ if(STRIX_NEMOCHONK_GPU)
                 PRIVATE STRIX_HAVE_RDMA=0)
             target_link_libraries(strix_dist PUBLIC Threads::Threads strix_tekken)
             # The pair handshake binds both ranks to one executable by content.
-            target_sources(strix-nemochonk-run PRIVATE src/model_content_hash.cpp src/model_runtime_binding.cpp)
+            if(NOT STRIX_NEMOCHONK_VISION)
+                target_sources(strix-nemochonk-run PRIVATE src/model_content_hash.cpp src/model_runtime_binding.cpp)
+            endif()
         else()
             find_package(CUDAToolkit REQUIRED)
         endif()

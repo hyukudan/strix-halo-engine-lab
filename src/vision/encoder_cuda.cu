@@ -68,7 +68,7 @@ struct Panel {
     cudaDataType type;
     unsigned n = 0, k = 0;
 };
-Panel make_panel(const Tensor& w, const Tensor& bias) {
+Panel make_panel(const Tensor& w, const Tensor& bias, bool sync = true) {
     if (!w) throw std::invalid_argument("vision cuda: missing weight");
     if (bias && bias.size() != w.rows) throw std::invalid_argument("vision cuda: bias shape");
     const auto type = w.type == Tensor::Type::bf16 ? CUDA_R_16BF : w.type == Tensor::Type::f16 ? CUDA_R_16F : CUDA_R_32F;
@@ -76,7 +76,7 @@ Panel make_panel(const Tensor& w, const Tensor& bias) {
     ck(cudaMemcpy(matrix.p, w.data, matrix.n, cudaMemcpyHostToDevice), "matrix upload");
     Panel panel{std::move(matrix), upload(bias), type, static_cast<unsigned>(w.rows), static_cast<unsigned>(w.cols)};
     // Pageable H2D copies may return after staging. Publish only after the load stream has finished.
-    ck(cudaStreamSynchronize(nullptr), "panel upload");
+    if (sync) ck(cudaStreamSynchronize(nullptr), "panel upload");
     return panel;
 }
 
@@ -124,6 +124,7 @@ struct CudaEncoder::Impl {
     std::size_t capacity = 0;
     std::uint64_t epoch = 0;
     const std::shared_ptr<const void> owner = std::make_shared<const char>(0);
+    bool stream_pending = false;
 
     ~Impl() {
         if (stream) cudaStreamSynchronize(stream);
@@ -131,8 +132,14 @@ struct CudaEncoder::Impl {
         if (pinned) cudaFreeHost(pinned);
         if (stream) cudaStreamDestroy(stream);
     }
+    void drain_stream(const char* what) {
+        if (!stream_pending) return;
+        ck(cudaStreamSynchronize(stream), what);
+        stream_pending = false;
+    }
     void reserve_host(std::size_t count) {
         if (capacity >= count) return;
+        if (pinned) drain_stream("staging resize");
         float* next = nullptr;
         ck(cudaMallocHost(&next, count * sizeof(float)), "staging");
         if (pinned) cudaFreeHost(pinned);
@@ -143,6 +150,7 @@ struct CudaEncoder::Impl {
         reserve_host(count);
         ck(cudaMemcpyAsync(pinned, src, count * 4U, cudaMemcpyDeviceToHost, stream), "download");
         ck(cudaStreamSynchronize(stream), "vision completion");
+        stream_pending = false;
         std::memcpy(dst, pinned, count * 4U);
     }
 
@@ -151,6 +159,9 @@ struct CudaEncoder::Impl {
     float *x = nullptr, *nrm = nullptr, *qkv = nullptr, *ao = nullptr, *mid = nullptr, *act = nullptr, *patches = nullptr, *pos = nullptr,
           *cs = nullptr, *sn = nullptr;
     const float* hidden = nullptr;
+    // Cached RoPE trig signature so repeated encodes with identical layout skip CPU trig + H2D upload.
+    float *rope_cs = nullptr, *rope_sn = nullptr;
+    std::vector<float> rope_angles;
 
     cv::Norm norm_kind() const { return cfg.norm == EncoderConfig::Norm::layernorm ? cv::Norm::layernorm : cv::Norm::rmsnorm; }
     void norm(const float* in, float* out, const Dev& w, const Dev& b) const {
@@ -197,7 +208,10 @@ struct CudaEncoder::Impl {
         ck(cv::activate_rows(mid, act, nr, cfg.mlp_width, kind, cfg.swiglu_limit, cfg.swiglu_gate_first, stream), "activation");
         gemm(b.mlp2, act, nr, x + std::size_t{r0} * cfg.width, cfg.width, true);
     }
-    void tap(unsigned, std::vector<std::vector<float>>& taps) { taps.push_back(download(x)); }
+    void tap(unsigned, std::vector<std::vector<float>>& taps) {
+        taps.emplace_back(std::size_t{N} * cfg.width);
+        ck(cudaMemcpyAsync(taps.back().data(), x, taps.back().size() * 4U, cudaMemcpyDeviceToHost, stream), "tap download");
+    }
     void final_norm() {
         norm(x, nrm, fnw, fnb);
         hidden = nrm;
@@ -227,16 +241,16 @@ void CudaEncoder::load(const EncoderWeights& w) {
     validate(im.cfg, w);
     // Build the whole replacement before touching live state: a failed upload throws here and leaves the previous
     // load (or the unloaded state) exactly as it was, never a half-filled block vector marked loaded.
-    Panel patch = make_panel(w.patch_w, im.cfg.patch_bias ? w.patch_b : Tensor{});
+    Panel patch = make_panel(w.patch_w, im.cfg.patch_bias ? w.patch_b : Tensor{}, false);
     Dev enw = upload(w.embed_norm_w), enb = upload(w.embed_norm_b), fnw = upload(w.final_norm_w), fnb = upload(w.final_norm_b);
     std::vector<Block> blocks;
     blocks.reserve(w.blocks.size());
     for (const auto& b : w.blocks) {
         Block d;
-        d.qkv = make_panel(b.qkv_w, b.qkv_b);
-        d.out = make_panel(b.out_w, b.out_b);
-        d.mlp1 = make_panel(b.mlp1_w, b.mlp1_b);
-        d.mlp2 = make_panel(b.mlp2_w, b.mlp2_b);
+        d.qkv = make_panel(b.qkv_w, b.qkv_b, false);
+        d.out = make_panel(b.out_w, b.out_b, false);
+        d.mlp1 = make_panel(b.mlp1_w, b.mlp1_b, false);
+        d.mlp2 = make_panel(b.mlp2_w, b.mlp2_b, false);
         d.n1w = upload(b.norm1_w);
         d.n1b = upload(b.norm1_b);
         d.n2w = upload(b.norm2_w);
@@ -244,12 +258,16 @@ void CudaEncoder::load(const EncoderWeights& w) {
         blocks.push_back(std::move(d));
     }
     ck(cudaStreamSynchronize(nullptr), "tower upload");
+    im.drain_stream("tower reload");
     // Publish (move-only, no allocation, cannot fail).
     im.projector.clear();
     im.ws.reset();
     im.project.reset();
     im.scratch.reset();
     im.hidden = nullptr;
+    im.rope_cs = nullptr;
+    im.rope_sn = nullptr;
+    im.rope_angles.clear();
     im.patch = std::move(patch);
     im.enw = std::move(enw);
     im.enb = std::move(enb);
@@ -260,12 +278,16 @@ void CudaEncoder::load(const EncoderWeights& w) {
 }
 void CudaEncoder::unload() {
     auto& im = *impl_;
+    im.drain_stream("unload");
     im.blocks.clear();
     im.projector.clear();
     im.ws.reset();
     im.project.reset();
     im.scratch.reset();
     im.hidden = nullptr;
+    im.rope_cs = nullptr;
+    im.rope_sn = nullptr;
+    im.rope_angles.clear();
     im.patch = Panel{};
     im.enw.reset();
     im.enb.reset();
@@ -306,6 +328,7 @@ EncoderOutput CudaEncoder::run(const PatchGrid& grid, const PositionInputs& pos,
     const tower::Buffers b = tower::buffers(c, N, chunk, addend);
     const std::size_t floats = b.total();
     ++im.epoch;
+    im.drain_stream("pending resident encode");
     im.hidden = nullptr;
     if (im.ws.n < floats * 4U) {
         im.ws.reset();
@@ -342,12 +365,17 @@ EncoderOutput CudaEncoder::run(const PatchGrid& grid, const PositionInputs& pos,
     if (addend) send(im.pos, pos.addend);
     if (c.has_rope()) {
         const std::size_t count = pos.angles.size();
-        float* const cs = staging;
-        float* const sn = staging + count;
-        staging += 2U * count;
-        layout::compute_rope_trig(pos.angles.data(), count, cs, sn);
-        ck(cudaMemcpyAsync(im.cs, cs, count * 4U, cudaMemcpyHostToDevice, im.stream), "encode input");
-        ck(cudaMemcpyAsync(im.sn, sn, count * 4U, cudaMemcpyHostToDevice, im.stream), "encode input");
+        if (im.rope_cs != im.cs || im.rope_sn != im.sn || im.rope_angles != pos.angles) {
+            float* const cs = staging;
+            float* const sn = staging + count;
+            staging += 2U * count;
+            layout::compute_rope_trig(pos.angles.data(), count, cs, sn);
+            ck(cudaMemcpyAsync(im.cs, cs, count * 4U, cudaMemcpyHostToDevice, im.stream), "encode input");
+            ck(cudaMemcpyAsync(im.sn, sn, count * 4U, cudaMemcpyHostToDevice, im.stream), "encode input");
+            im.rope_cs = im.cs;
+            im.rope_sn = im.sn;
+            im.rope_angles = pos.angles;
+        }
     }
     EncoderOutput out;
     out.rows = N;
@@ -372,7 +400,13 @@ EncoderOutput CudaEncoder::run(const PatchGrid& grid, const PositionInputs& pos,
     im.hidden = im.x;
     tower::drive(c, tiles, N, chunk, addend, steps, out);
     if (resident) {
-        ck(cudaStreamSynchronize(im.stream), "resident encode");
+        if (!out.taps.empty()) {
+            ck(cudaStreamSynchronize(im.stream), "resident encode");
+            im.stream_pending = false;
+        } else {
+            // Leave im.stream async so an immediately following merge_project() queues on the same stream without a stall.
+            im.stream_pending = true;
+        }
         out.device_epoch = im.epoch;
         out.device_owner = im.owner;
     } else out.hidden = im.download(im.hidden);
@@ -391,6 +425,7 @@ void CudaEncoder::reserve(unsigned rows, unsigned tiles) {
     const tower::Buffers b = tower::buffers(c, rows, chunk, c.has_learned());
     const std::size_t bytes = b.total() * 4U;
     if (im.ws.n < bytes) {
+        im.drain_stream("reserve");
         im.hidden = nullptr;
         ++im.epoch;
         im.ws.reset();
@@ -405,6 +440,7 @@ void CudaEncoder::linear(const Tensor& w, const Tensor& bias, const float* x, st
     if (!x || !y) throw std::invalid_argument("vision cuda: linear operands");
     const Panel& p = im.panel_for(w, bias);
     if (!rows) return;
+    im.drain_stream("linear");
     im.project.reserve(rows * (p.k + p.n) * 4U);
     im.reserve_host(rows * std::max(p.k, p.n));
     float* input = im.project.f();

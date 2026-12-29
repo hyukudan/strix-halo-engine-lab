@@ -48,6 +48,8 @@
 #include "glm/engine/glm_fast_i4_pack.hpp"
 #include "glm/engine/glm_sp4_attn.hpp"
 #include "glm/engine/glm_mtp_trim.hpp"
+#include "hip/core/hw_queue_probe.hpp"
+#include "spec/adaptive_mtp_planner.hpp"
 #include "glm/load/glm_hybrid_rot_lut.hpp"
 #include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "strix/weight/hybrid_rot_lut_agreement.hpp"
@@ -469,6 +471,8 @@ struct Engine::Impl {
     std::vector<Row> mtp_rows;
     std::vector<std::uint32_t> mtp_slots;
     std::vector<std::uint64_t> mtp_positions;
+    // Opt-in adaptive MTP depth planner helper (inactive unless explicitly configured).
+    std::optional<::strix::spec::AdaptiveMtpPlanner> adaptive_mtp_planner;
     float *m_e = nullptr, *m_en = nullptr, *m_hn = nullptr, *m_cat = nullptr, *m_z = nullptr, *m_r = nullptr, *m_y = nullptr, *m_h = nullptr, *m_hs = nullptr,
           *m_mz = nullptr;
     // load memory accounting (design notes): plan (dry run) -> calibration -> admission -> checked load

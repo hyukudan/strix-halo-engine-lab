@@ -188,6 +188,13 @@ template <unsigned TC> __global__ __launch_bounds__(256) void gemm_kernel(GemmAr
     tall::core<TC>(a.x, a.in, a.rows, GemmCols{a}, lds, GemmStore{a}, (a.flags & kSkipIdle) != 0U);
 }
 
+// Zero-LDS, zero-barrier register-streaming FP16 WMMA fast path for small row batches (rows <= 16).
+// Same ascending K16 WMMA chain and fused store/epilogue as gemm_kernel/gemm_form_kernel (bit-identical).
+template <unsigned R16Waves = tall::kR16Waves>
+__global__ __launch_bounds__(32U * R16Waves) void gemm_r16_kernel(GemmArgs a) {
+    tall::core_r16<R16Waves>(a.x, a.in, a.rows, a.tiles, GemmCols{a}, GemmStore{a});
+}
+
 // ---- EncoderForms: column-fast grid, one-pass split operand, pair epilogue ------------------------------------------
 
 // The low operand of a split activation, as split_lo_kernel + the core's cast produce it: fp16(x - fp32(fp16(x))),
@@ -521,6 +528,63 @@ __global__ __launch_bounds__(256) void staged_kernel(StageArgs a) {
     __shared__ tall::Storage<TC> lds;
     const tall::X16Cols<StageCols> cols{{a}, a.x, a.tile_rows};
     tall::core<TC>(nullptr, a.in, a.rows, cols, lds, StageStore<Gelu>{a}, a.skip);
+}
+
+// SwiGLU in the store of the first staged MLP GEMM: reads X16Cols FP16 tiled input and writes
+// X16Cols FP16 tiled activation directly, avoiding FP32->FP16 reconversion across K steps.
+// A work-group of TC column tiles covers TC / 2 output tiles (tiles = mlp_width / 16).
+struct StagePairArgs {
+    const _Float16 *x, *w;
+    const float* bias;
+    _Float16* act;
+    unsigned* failure;
+    unsigned in, rows, tile_rows, tiles, tile0, pitch, gate_first;
+    float scale, limit;
+    bool skip;
+};
+template <unsigned TC> struct StagePairCols {
+    static constexpr bool kColumnFast = true;
+    const StagePairArgs& a;
+    __device__ __forceinline__ tall::ColumnTile tile(unsigned i) const {
+        const unsigned t = i % TC, ot = a.tile0 + i / TC * (TC / 2U) + t % (TC / 2U);
+        const bool live = ot < a.tiles;
+        const unsigned o = live ? ot : a.tiles - 1U, u = o + (t >= TC / 2U ? a.tiles : 0U);
+        return {a.w + static_cast<std::size_t>(u) * 16U * a.in, nullptr, 0U, live};
+    }
+};
+template <unsigned TC> struct StagePairStore {
+    const StagePairArgs& a;
+    unsigned bad = 0;
+    struct Tile {
+        unsigned col;
+        float gate_bias, up_bias;
+    };
+    __device__ __forceinline__ Tile open(unsigned i, const tall::ColumnTile&, unsigned c) const {
+        const unsigned col = (a.tile0 + i / TC * (TC / 2U) + i % TC) * 16U + c;
+        const unsigned other = a.tiles * 16U + col;
+        return {col, a.bias[a.gate_first ? col : other], a.bias[a.gate_first ? other : col]};
+    }
+    __device__ __forceinline__ void put_pair(const Tile& t, unsigned r, float first, float second) {
+        float g = (a.gate_first ? first : second) * a.scale + t.gate_bias;
+        float u = (a.gate_first ? second : first) * a.scale + t.up_bias;
+        if (a.limit > 0.0F) {
+            g = fminf(g, a.limit);
+            u = fminf(fmaxf(u, -a.limit), a.limit);
+        }
+        const float y = g / (1.0F + expf(-g)) * u;
+        if (!__builtin_isfinite(y)) bad = 1U;
+        put_operand(a.act, r, t.col, 0U, a.pitch, y);
+    }
+    __device__ __forceinline__ void close() const {
+        if (bad) atomicOr(a.failure, kNonfinite);
+    }
+    template <class F> __device__ __forceinline__ void run(F&& f) { f(*this); }
+};
+template <unsigned TC>
+__global__ __launch_bounds__(256) void staged_pair_kernel(StagePairArgs a) {
+    __shared__ tall::Storage<TC> lds;
+    const tall::X16Cols<StagePairCols<TC>> cols{{a}, a.x, a.tile_rows};
+    tall::core<TC>(nullptr, a.in, a.rows, cols, lds, StagePairStore<TC>{a}, a.skip);
 }
 
 struct ActArgs {
@@ -932,6 +996,10 @@ struct Encoder::Impl {
     const std::shared_ptr<const void> owner = std::make_shared<const char>(char{0});
     const float* hid = nullptr;                    // resident hidden rows of encode `epoch` (null: none)
     unsigned hid_pitch = 0;
+    // Cached RoPE trig signature so repeated encodes with identical layout skip CPU trig + H2D upload.
+    const float* rope_cos = nullptr;
+    const float* rope_sin = nullptr;
+    std::vector<float> rope_angles;
 
     const Panel& panel_for(const Tensor& w, const Tensor& bias) {
         return projector.get(w, bias, [&] { return make_panel(w, bias); });
@@ -940,6 +1008,9 @@ struct Encoder::Impl {
         ws.reset();
         ws_clear = false;
         hid = nullptr;
+        rope_cos = nullptr;
+        rope_sin = nullptr;
+        rope_angles.clear();
     }
 
     // y[rows][p.n16] = raw sums of x[rows][p.inp] (scale and bias are the caller's epilogue). With `lo`/`ylo`
@@ -973,6 +1044,13 @@ struct Encoder::Impl {
         const bool tail = tall::tail_policy();
         GemmArgs a{x, p.w.as<const _Float16>(), y, p.inp, rows, p.n16, p.n16 / 16U, 0U, dst, p.b.as<const float>(), failure.as<unsigned>(),
                    dstride, p.n, flags | (tail ? kSkipIdle : 0U), p.inv};
+        if (tall::r16_wmma_enabled() && rows > 0U && rows <= 16U && a.tiles > 0U && p.inp % layout::kGemmIn == 0U &&
+            static_cast<std::uint64_t>(rows) * p.inp * 4ULL < 0x100000000ULL) {
+            const unsigned grid_x = (a.tiles + tall::kR16Waves - 1U) / tall::kR16Waves;
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gemm_r16_kernel<tall::kR16Waves>, dim3(grid_x),
+                                 dim3(32U * tall::kR16Waves), 0, stream, a);
+            return;
+        }
         const unsigned gx = (rows + tall::kRows - 1U) / tall::kRows;
         const tall::Plan pl = tall::plan(a.tiles, rows, tail);
         if (opt.forms.column_fast) {  // the same launches on a column-fast grid (grid.x = column block)
@@ -1101,6 +1179,27 @@ struct Encoder::Impl {
             default: break;
             }
         }
+    }
+    void staged_pair(const Panel& p, const _Float16* x, unsigned tile_rows, unsigned rows, _Float16* act,
+                     unsigned pitch, bool gate_first, float limit) const {
+#if defined(STRIX_HAS_WMMA_F16_W32) || defined(__gfx1151__) || defined(__HIP_PLATFORM_AMD__)
+        const bool tail = tall::tail_policy();
+        const unsigned cap = std::min(65535U * tall::kRows, std::max(128U, static_cast<unsigned>(0xFFFFFFFFULL / (4ULL * p.inp)) / 128U * 128U));
+        for (unsigned r0 = 0; r0 < rows; r0 += cap) {
+            const unsigned nr = std::min(cap, rows - r0), gy = (nr + tall::kRows - 1U) / tall::kRows;
+            StagePairArgs a{x + std::size_t{r0} * 64U, p.w.as<const _Float16>(), p.b.as<const float>(),
+                            act + std::size_t{r0} * 64U, failure.as<unsigned>(), p.inp, nr, tile_rows,
+                            p.n / 32U, 0U, pitch, gate_first ? 1U : 0U, p.inv, limit, tail};
+            // Like staged(), X16Cols loads A fragments from global memory, so cap at TC=4 (2 output tiles per WG).
+            const unsigned full = a.tiles / 2U;
+            if (full) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (staged_pair_kernel<4>), dim3(full, gy), dim3(256), 0, stream, a);
+            a.tile0 = full * 2U;
+            if (a.tiles % 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (staged_pair_kernel<2>), dim3(1U, gy), dim3(256), 0, stream, a);
+        }
+#else
+        (void)p; (void)x; (void)tile_rows; (void)rows; (void)act; (void)pitch; (void)gate_first; (void)limit;
+        throw std::logic_error("vision encoder: staged SwiGLU requires gfx1151 / WMMA F16 W32");
+#endif
     }
     template <class Out>
     void norm(const float* x, Out* y, unsigned pitch, unsigned rows, const Dev& w, const Dev& b) const {
@@ -1334,6 +1433,8 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
         im.ws_clear = true;
         im.ws_rows = N;
         im.ws_tiles = grid.tile_end;
+        im.rope_cos = nullptr;
+        im.rope_sin = nullptr;
     }
     ck(hipMemsetAsync(im.failure.p, 0, 4U, stream), "failure clear");
     std::size_t used = 0;
@@ -1368,10 +1469,13 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
     if (used != need) throw std::logic_error("vision encoder: workspace layout");
 
     // Host -> device inputs: the four input buffers lead the workspace, so they are staged in page-locked memory
-    // (zeros in the pads, as the clear leaves them) and go up in one asynchronous copy behind the clear. The staging
-    // buffer is free again when this encode returns (it ends with a stream synchronisation).
+    // (zeros in the pads, as the clear leaves them) and go up in one asynchronous copy behind the clear. When the
+    // cached RoPE cos/sin tables already reside at dcos/dsin, skip recomputing FP64 trig and upload only [dpatch, dpos].
+    // The staging buffer is free again when this encode returns (it ends with a stream synchronisation).
     {
-        const std::size_t prefix = static_cast<std::size_t>(reinterpret_cast<unsigned char*>(x) - static_cast<unsigned char*>(im.ws.p));
+        const bool upload_rope = g.rope && (im.rope_cos != dcos || im.rope_sin != dsin || im.rope_angles != pos.angles);
+        const auto* const prefix_end = reinterpret_cast<const unsigned char*>(upload_rope || !g.rope ? x : dcos);
+        const std::size_t prefix = static_cast<std::size_t>(prefix_end - static_cast<const unsigned char*>(im.ws.p));
         im.stage.grow(prefix);
         auto* const base = static_cast<unsigned char*>(im.stage.p);
         std::memset(base, 0, prefix);
@@ -1385,10 +1489,15 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
             for (unsigned r = 0; r < N; ++r) std::memcpy(&hp[std::size_t{r} * g.pp], &grid.data[std::size_t{r} * g.p], std::size_t{g.p} * 4U);
         }
         if (!pos.addend.empty()) std::memcpy(at(dpos), pos.addend.data(), pos.addend.size() * 4U);
-        if (g.rope) {
+        if (upload_rope) {
             layout::compute_rope_trig(pos.angles.data(), pos.angles.size(), at(dcos), at(dsin));
         }
         ck(hipMemcpyAsync(im.ws.p, base, prefix, hipMemcpyHostToDevice, stream), "input upload");
+        if (upload_rope) {
+            im.rope_cos = dcos;
+            im.rope_sin = dsin;
+            im.rope_angles = pos.angles;
+        }
     }
 
     EncoderOutput out;
@@ -1482,7 +1591,11 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
             if (g.stage_f16) {
                 auto* const tile = reinterpret_cast<_Float16*>(act);
                 const auto* const input = reinterpret_cast<const _Float16*>(nrm) + std::size_t{r0} * 64U;
-                im.staged<true>(B.mlp1, input, N, nr, nullptr, g.chunk, false, tile);
+                if (mode == 2U) {
+                    im.staged_pair(B.mlp1, input, N, nr, tile, g.chunk, c.swiglu_gate_first, c.swiglu_limit);
+                } else {
+                    im.staged<true>(B.mlp1, input, N, nr, nullptr, g.chunk, false, tile);
+                }
                 im.staged(B.mlp2, tile, g.chunk, nr, x + std::size_t{r0} * g.wp, g.wp, true);
                 return;
             }

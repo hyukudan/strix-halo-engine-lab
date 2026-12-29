@@ -94,7 +94,9 @@ inline Geometry geometry(const EncoderConfig& c, unsigned rows, unsigned slots, 
     g.mp = round_up(g.m, kGemmIn);
     g.compact = g.dp != g.d || g.hw != g.wp;  // attention output is not already a [rows][wp] GEMM input
     g.split = opt.split_activations;
-    g.stage_f16 = opt.forms.stage_f16 && !g.split && c.mlp == EncoderConfig::Mlp::gelu_tanh && fused_epilogue();
+    const bool stage_mlp = c.mlp == EncoderConfig::Mlp::gelu_tanh ||
+                           (c.mlp == EncoderConfig::Mlp::swiglu && (c.mlp_width % kGemmOut) == 0U);
+    g.stage_f16 = opt.forms.stage_f16 && !g.split && stage_mlp && fused_epilogue();
     g.learned = c.has_learned();
     g.rope = c.has_rope();
     const std::size_t n = rows;
@@ -114,7 +116,7 @@ inline Geometry geometry(const EncoderConfig& c, unsigned rows, unsigned slots, 
         g.lo = aligned(n * std::max(g.pp, g.wp) * 4U);
         g.ylo = aligned(n * std::max(g.q16, g.w16) * 4U);
     }
-    // With tiled FP16 operands the first store is GELU and the second is a residual directly into x.
+    // With tiled FP16 operands the first store is the MLP activation (GELU or SwiGLU) and the second is a residual directly into x.
     const std::size_t per_row = g.stage_f16 ? std::size_t{g.mp} * 2U :
         (std::size_t{g.m116} + g.mp + g.w16 + (g.split ? std::max(g.wp, g.mp) + std::max(g.m116, g.w16) : 0U)) * 4U;
     std::size_t cap = per_row ? opt.mlp_workspace_bytes / per_row : n;

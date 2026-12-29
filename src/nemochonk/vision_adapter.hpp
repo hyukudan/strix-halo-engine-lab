@@ -12,6 +12,7 @@
 //   - strix::vision::LookupWeights (strix/vision/lookup_weights.hpp)
 //   - strix::vision::resize / normalize_div255 / patchify (strix/vision/preprocess.hpp)
 //   - strix::vision::norm_rows (strix/vision/host_math.hpp)
+#include "strix/gguf_reader.hpp"
 #include "strix/vision/adapter.hpp"
 #include "strix/vision/preprocess.hpp"
 #include "strix/weight/tensor_access.hpp"
@@ -75,6 +76,14 @@ void validate_vision_config(const VisionConfig& cfg);
 // Parses and validates vision_encoder (and top-level dim / norm_eps) from checkpoint params.json text.
 [[nodiscard]] VisionConfig parse_vision_config(std::string_view params_json_text);
 
+// GGUF reader limits for Pixtral/NemoChonk mmproj files (retains image_mean/image_std 3-element arrays).
+[[nodiscard]] gguf::Limits vision_gguf_limits();
+
+// Parses and validates a Pixtral mmproj GGUF header (e.g. NemoChonk-Nano-95B mmproj-BF16.gguf).
+// When recipe_out is non-null, populates image mean/std and resampler from the GGUF metadata.
+struct VisionRecipe;
+[[nodiscard]] VisionConfig parse_gguf_vision_config(const gguf::FileInfo& info, VisionRecipe* recipe_out = nullptr);
+
 // Exact safetensors inventory for the vision encoder + projector inside dense-00001-of-00001.safetensors.
 // Every tensor is BF16 in the released checkpoint.
 [[nodiscard]] std::vector<weight::TensorSpec> vision_tensor_specs(const VisionConfig& cfg);
@@ -104,6 +113,8 @@ public:
     vision::PatchGrid patches(const vision::Image& image) const override;
     std::uint64_t rows_for_size(int width, int height) const override;
     void bind(vision::WeightSource& source, vision::EncoderWeights& weights) override;
+    // Binds a Pixtral mmproj GGUF (v.*, mm.*) onto the same EncoderWeights / projector tensors.
+    void bind_gguf(vision::WeightSource& source, vision::EncoderWeights& weights);
     void project(vision::EncoderOutput& hidden, const vision::PatchGrid& grid, vision::DenseOps& dense,
                  vision::ProjectedRows& out) override;
     vision::SpanLayout layout(const vision::PatchGrid& grid) const override;

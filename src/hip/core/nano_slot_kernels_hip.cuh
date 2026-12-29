@@ -50,6 +50,62 @@ __device__ __forceinline__ float group_scale_128(const float *x, unsigned len, u
     return (peak == 0.f) ? 1.f : exp2f(ceilf(log2f(fmaxf(peak / 448.f, 0x1p-126f))));
 }
 
+__device__ __forceinline__ void encode_e4m3_group_128(const float *__restrict__ src,
+                                                      std::uint8_t *__restrict__ dst,
+                                                      float *__restrict__ dst_scale,
+                                                      unsigned len, unsigned lane) {
+    namespace sf = ::strix::weight::scalar_float;
+    float vals[4]{};
+    float peak = 0.f;
+#pragma unroll
+    for (unsigned i = 0; i < 4U; ++i) {
+        const unsigned j = lane + i * 32U;
+        if (j < len) {
+            const float x = src[j];
+            vals[i] = x;
+            peak = fmaxf(peak, fabsf(x));
+        }
+    }
+    peak = warp_bcast32(warp_max32(peak), 0);
+    const float sc = (peak == 0.f) ? 1.f : exp2f(ceilf(log2f(fmaxf(peak / 448.f, 0x1p-126f))));
+    if (lane == 0U) *dst_scale = sc;
+#pragma unroll
+    for (unsigned i = 0; i < 4U; ++i) {
+        const unsigned j = lane + i * 32U;
+        if (j < len) dst[j] = sf::e4m3_encode(vals[i] / sc);
+    }
+}
+
+template <int TCONV>
+__device__ __forceinline__ void load_tconv(const float *__restrict__ base, unsigned ch, float (&dst)[TCONV]) {
+    const float *ptr = base + size_t(ch) * TCONV;
+    if constexpr (TCONV == 4) {
+        if ((reinterpret_cast<std::uintptr_t>(base) & 15U) == 0U) {
+            const float4 v = *reinterpret_cast<const float4 *>(ptr);
+            dst[0] = v.x;
+            dst[1] = v.y;
+            dst[2] = v.z;
+            dst[3] = v.w;
+            return;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < TCONV; ++t) dst[t] = ptr[t];
+}
+
+template <int TCONV>
+__device__ __forceinline__ void store_tconv(float *__restrict__ base, unsigned ch, const float (&src)[TCONV]) {
+    float *ptr = base + size_t(ch) * TCONV;
+    if constexpr (TCONV == 4) {
+        if ((reinterpret_cast<std::uintptr_t>(base) & 15U) == 0U) {
+            *reinterpret_cast<float4 *>(ptr) = make_float4(src[0], src[1], src[2], src[3]);
+            return;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < TCONV; ++t) ptr[t] = src[t];
+}
+
 // Multi-slot (T = C, 1 token per slot) GDP conv1d+SiLU kernel.
 // Slot c owns hist_slots + c * hist_stride.
 // Grid: (heads, ceil(W/128), C), Block: 128.
@@ -68,11 +124,8 @@ __global__ void gdp_conv_silu_multislot_kernel(float *__restrict__ hist_slots,
     float *history = hist_slots + size_t(slot) * hist_stride;
     float p[TCONV];
     float w[TCONV];
-#pragma unroll
-    for (int t = 0; t < TCONV; ++t) {
-        p[t] = history[ch * TCONV + t];
-        w[t] = taps[ch * TCONV + t];
-    }
+    load_tconv<TCONV>(history, ch, p);
+    load_tconv<TCONV>(taps, ch, w);
 #pragma unroll
     for (int t = 0; t < TCONV - 1; ++t)
         p[t] = p[t + 1];
@@ -82,16 +135,43 @@ __global__ void gdp_conv_silu_multislot_kernel(float *__restrict__ hist_slots,
     for (int t = 0; t < TCONV; ++t)
         a = fmaf(p[t], w[t], a);
     x_conv_b[size_t(slot) * heads * W + ch] = a / (1.f + expf(-a));
-#pragma unroll
-    for (int t = 0; t < TCONV; ++t)
-        history[ch * TCONV + t] = p[t];
+    store_tconv<TCONV>(history, ch, p);
 }
+
+// State strides count scalar elements. Each lane owns one aligned group of four.
+template <typename StateT>
+struct GdpStateLane;
+
+template <>
+struct GdpStateLane<float> {
+    using Pack = float4;
+    __device__ static __forceinline__ Pack pack(float4 s) { return s; }
+    __device__ static __forceinline__ float4 unpack(Pack s) { return s; }
+};
+
+template <>
+struct GdpStateLane<_Float16> {
+    using Half4 = _Float16 __attribute__((ext_vector_type(4)));
+    using Pack = Half4;
+    static_assert(sizeof(Pack) == 8 && alignof(Pack) == 8);
+
+    __device__ static __forceinline__ Pack pack(float4 s) {
+        Half4 bits = {static_cast<_Float16>(s.x), static_cast<_Float16>(s.y),
+                      static_cast<_Float16>(s.z), static_cast<_Float16>(s.w)};
+        // Make the RNE result opaque to LLVM before widening it for the next token.
+        asm volatile("" : "+v"(bits));
+        return bits;
+    }
+    __device__ static __forceinline__ float4 unpack(Pack s) {
+        return make_float4(float(s.x), float(s.y), float(s.z), float(s.w));
+    }
+};
 
 // Multi-slot (T = C, 1 token per slot) GDP register-resident state recurrence.
 // Slot c owns mem_slots + c * mem_stride.
 // Grid: (heads, V/WARPS_PER_BLK, C), Block: 256.
-template <int K, int V, int R, int WARPS_PER_BLK = 8>
-__global__ void gdp_state_recur_multislot_reg_kernel(float *__restrict__ mem_slots,
+template <int K, int V, int R, int WARPS_PER_BLK = 8, typename StateT = float>
+__global__ void gdp_state_recur_multislot_reg_kernel(StateT *__restrict__ mem_slots,
                                                      const float *__restrict__ x_b,
                                                      const float *__restrict__ inv_beta_b,
                                                      const float *__restrict__ retain_b,
@@ -109,8 +189,10 @@ __global__ void gdp_state_recur_multislot_reg_kernel(float *__restrict__ mem_slo
 
     const float inv_sqrt_k = 1.f / sqrtf(float(K));
     const size_t s_row_off = (size_t(h) * V + v) * K;
-    float *memory = mem_slots + size_t(slot) * mem_stride;
-    float4 s = reinterpret_cast<const float4 *>(memory + s_row_off)[lane];
+    using Lane = GdpStateLane<StateT>;
+    using Pack = typename Lane::Pack;
+    auto *memory = reinterpret_cast<Pack *>(mem_slots + size_t(slot) * mem_stride + s_row_off);
+    float4 s = Lane::unpack(memory[lane]);
 
     const float *x = x_b + size_t(slot) * heads * W + h * W;
     const float *ib = inv_beta_b + (size_t(slot) * heads + h) * R;
@@ -137,7 +219,7 @@ __global__ void gdp_state_recur_multislot_reg_kernel(float *__restrict__ mem_slo
         const float g = __ldg(gate_p);
         *y_p = a * inv_sqrt_k * (g / (1.f + __expf(-g)));
     }
-    reinterpret_cast<float4 *>(memory + s_row_off)[lane] = s;
+    memory[lane] = Lane::pack(s);
 }
 
 // Multi-slot (T = C, 1 token per slot) E4M3 KV + optional indexer cache append.
@@ -154,8 +236,6 @@ __global__ void attn_cache_append_multislot_dev_kernel(std::uint8_t *__restrict_
                                                        unsigned d, unsigned m,
                                                        size_t kv_stride, size_t kv_sc_stride,
                                                        size_t idx_stride, size_t idx_sc_stride) {
-    namespace sf = ::strix::weight::scalar_float;
-
     const unsigned slot = blockIdx.x, pos = d_pos_slots[slot];
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
     const unsigned d_groups = (d + 127U) >> 7, m_groups = (m + 127U) >> 7;
@@ -170,26 +250,20 @@ __global__ void attn_cache_append_multislot_dev_kernel(std::uint8_t *__restrict_
     if (wid == 0) {
         for (unsigned g = 0; g < d_groups; ++g) {
             const unsigned off = g * 128U, len = min(128U, d - off);
-            const float sc = group_scale_128(k + off, len, lane);
-            if (lane == 0) kv_scales[size_t(pos) * 2 * d_groups + g] = sc;
-            for (unsigned j = lane; j < len; j += 32U)
-                kv[size_t(pos) * 2 * d + off + j] = sf::e4m3_encode(k[off + j] / sc);
+            encode_e4m3_group_128(k + off, kv + size_t(pos) * 2 * d + off,
+                                  kv_scales + size_t(pos) * 2 * d_groups + g, len, lane);
         }
     } else if (wid == 1) {
         for (unsigned g = 0; g < d_groups; ++g) {
             const unsigned off = g * 128U, len = min(128U, d - off);
-            const float sc = group_scale_128(v + off, len, lane);
-            if (lane == 0) kv_scales[(size_t(pos) * 2 + 1) * d_groups + g] = sc;
-            for (unsigned j = lane; j < len; j += 32U)
-                kv[(size_t(pos) * 2 + 1) * d + off + j] = sf::e4m3_encode(v[off + j] / sc);
+            encode_e4m3_group_128(v + off, kv + (size_t(pos) * 2 + 1) * d + off,
+                                  kv_scales + (size_t(pos) * 2 + 1) * d_groups + g, len, lane);
         }
     } else if (wid == 2 && m > 0) {
         for (unsigned g = 0; g < m_groups; ++g) {
             const unsigned off = g * 128U, len = min(128U, m - off);
-            const float sc = group_scale_128(ik + off, len, lane);
-            if (lane == 0) idx_scales[size_t(pos) * m_groups + g] = sc;
-            for (unsigned j = lane; j < len; j += 32U)
-                idx[size_t(pos) * m + off + j] = sf::e4m3_encode(ik[off + j] / sc);
+            encode_e4m3_group_128(ik + off, idx + size_t(pos) * m + off,
+                                  idx_scales + size_t(pos) * m_groups + g, len, lane);
         }
     }
 }
@@ -858,6 +932,440 @@ __global__ void moe_b17_down_compact_dedup128_kernel(const std::uint8_t *__restr
             if (lane == 0) d_slots_orig[size_t(slots[t]) * latent + r] = v;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-slot MTP K=1 (T = 2*C, interleaved [slot*2+0, slot*2+1]) kernels
+// ---------------------------------------------------------------------------
+
+// GDP conv1d+SiLU verify2 with post-t0 snapshot.
+// Grid: (heads, ceil(W/128), C), Block: 128.
+template <int K, int V, int R, int TCONV>
+__global__ void gdp_conv_silu_multislot_verify2_kernel(float *__restrict__ hist_slots,
+                                                       float *__restrict__ hist_snap_slots,
+                                                       const float *__restrict__ qkv_b,
+                                                       const float *__restrict__ taps,
+                                                       float *__restrict__ x_conv_b,
+                                                       unsigned heads, size_t hist_stride) {
+    constexpr int W = K + (K + V) * R;
+    const unsigned h = blockIdx.x;
+    const unsigned c = blockIdx.y * blockDim.x + threadIdx.x;
+    const unsigned slot = blockIdx.z;
+    if (c >= W) return;
+    const unsigned ch = h * W + c;
+    float *history = hist_slots + size_t(slot) * hist_stride;
+    float *snap = hist_snap_slots + size_t(slot) * hist_stride;
+    float p[TCONV];
+    float w[TCONV];
+    load_tconv<TCONV>(history, ch, p);
+    load_tconv<TCONV>(taps, ch, w);
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+        const size_t tok = size_t(slot) * 2U + unsigned(sub);
+#pragma unroll
+        for (int t = 0; t < TCONV - 1; ++t) p[t] = p[t + 1];
+        p[TCONV - 1] = qkv_b[tok * heads * W + ch];
+        float a = 0.f;
+#pragma unroll
+        for (int t = 0; t < TCONV; ++t) a = fmaf(p[t], w[t], a);
+        x_conv_b[tok * heads * W + ch] = a / (1.f + expf(-a));
+        if (sub == 0) {
+            store_tconv<TCONV>(snap, ch, p);
+        } else {
+            store_tconv<TCONV>(history, ch, p);
+        }
+    }
+}
+
+// GDP register-resident state recurrence verify2 with post-t0 snapshot.
+// Grid: (heads, V/WARPS_PER_BLK, C), Block: 256.
+template <int K, int V, int R, int WARPS_PER_BLK = 8, typename StateT = float>
+__global__ void gdp_state_recur_multislot_verify2_reg_kernel(StateT *__restrict__ mem_slots,
+                                                             StateT *__restrict__ mem_snap_slots,
+                                                             const float *__restrict__ x_b,
+                                                             const float *__restrict__ inv_beta_b,
+                                                             const float *__restrict__ retain_b,
+                                                             const float *__restrict__ gate_b,
+                                                             float *__restrict__ y_raw_b,
+                                                             unsigned heads, size_t mem_stride) {
+    constexpr int W = K + (K + V) * R;
+    static_assert(K == 128, "specialized for K=128 (float4 per lane)");
+    const unsigned h = blockIdx.x;
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned v = blockIdx.y * WARPS_PER_BLK + wid;
+    const unsigned slot = blockIdx.z;
+    if (v >= V) return;
+
+    const float inv_sqrt_k = 1.f / sqrtf(float(K));
+    const size_t s_row_off = (size_t(h) * V + v) * K;
+    using Lane = GdpStateLane<StateT>;
+    using Pack = typename Lane::Pack;
+    auto *memory = reinterpret_cast<Pack *>(mem_slots + size_t(slot) * mem_stride + s_row_off);
+    auto *snap = reinterpret_cast<Pack *>(mem_snap_slots + size_t(slot) * mem_stride + s_row_off);
+    float4 s = Lane::unpack(memory[lane]);
+
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+        const size_t tok = size_t(slot) * 2U + unsigned(sub);
+        const float *x = x_b + tok * heads * W + h * W;
+        const float *ib = inv_beta_b + (tok * heads + h) * R;
+        const float retain = __ldg(retain_b + tok * heads + h);
+        const float *gate_p = gate_b + tok * heads * V + h * V + v;
+        float *y_p = y_raw_b + tok * heads * V + h * V + v;
+
+        s.x *= retain; s.y *= retain; s.z *= retain; s.w *= retain;
+        const float4 q4 = __ldg(reinterpret_cast<const float4 *>(x) + lane);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float4 k4 = __ldg(reinterpret_cast<const float4 *>(x + (r + 1) * K) + lane);
+            float dot = fmaf(k4.x, s.x, fmaf(k4.y, s.y, fmaf(k4.z, s.z, k4.w * s.w)));
+            dot = warp_allreduce_sum32(dot);
+            const float d = (__ldg(x + (1 + R) * K + r * V + v) - dot) * __ldg(ib + r);
+            s.x = fmaf(k4.x, d, s.x);
+            s.y = fmaf(k4.y, d, s.y);
+            s.z = fmaf(k4.z, d, s.z);
+            s.w = fmaf(k4.w, d, s.w);
+        }
+        float a = fmaf(q4.x, s.x, fmaf(q4.y, s.y, fmaf(q4.z, s.z, q4.w * s.w)));
+        a = warp_sum32(a);
+        if (lane == 0) {
+            const float g = __ldg(gate_p);
+            *y_p = a * inv_sqrt_k * (g / (1.f + __expf(-g)));
+        }
+        if (sub == 0) {
+            // Continue from exactly the state a rejected draft would reload.
+            const Pack snapshot = Lane::pack(s);
+            snap[lane] = snapshot;
+            s = Lane::unpack(snapshot);
+        }
+    }
+    memory[lane] = Lane::pack(s);
+}
+
+// Multi-slot verify2 E4M3 KV + optional indexer cache append (T = 2*C).
+// Grid: 2*C, Block: 96 (3 warps of 32 lanes: K, V, idx_k).
+template <int = 0>
+__global__ void attn_cache_append_multislot_verify2_dev_kernel(std::uint8_t *__restrict__ kv_all,
+                                                               float *__restrict__ kv_scales_all,
+                                                               std::uint8_t *__restrict__ idx_all,
+                                                               float *__restrict__ idx_scales_all,
+                                                               const float *__restrict__ k_b,
+                                                               const float *__restrict__ v_b,
+                                                               const float *__restrict__ idx_k_b,
+                                                               const unsigned *__restrict__ d_pos_slots,
+                                                               unsigned d, unsigned m,
+                                                               size_t kv_stride, size_t kv_sc_stride,
+                                                               size_t idx_stride, size_t idx_sc_stride) {
+    const unsigned tok = blockIdx.x, slot = tok >> 1U, sub = tok & 1U;
+    const unsigned pos = d_pos_slots[slot] + sub;
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    const unsigned d_groups = (d + 127U) >> 7, m_groups = (m + 127U) >> 7;
+    std::uint8_t *kv = kv_all + size_t(slot) * kv_stride;
+    float *kv_scales = kv_scales_all + size_t(slot) * kv_sc_stride;
+    std::uint8_t *idx = idx_all + size_t(slot) * idx_stride;
+    float *idx_scales = idx_scales_all + size_t(slot) * idx_sc_stride;
+    const float *k = k_b + size_t(tok) * d;
+    const float *v = v_b + size_t(tok) * d;
+    const float *ik = idx_k_b + size_t(tok) * m;
+
+    if (wid == 0) {
+        for (unsigned g = 0; g < d_groups; ++g) {
+            const unsigned off = g * 128U, len = min(128U, d - off);
+            encode_e4m3_group_128(k + off, kv + size_t(pos) * 2 * d + off,
+                                  kv_scales + size_t(pos) * 2 * d_groups + g, len, lane);
+        }
+    } else if (wid == 1) {
+        for (unsigned g = 0; g < d_groups; ++g) {
+            const unsigned off = g * 128U, len = min(128U, d - off);
+            encode_e4m3_group_128(v + off, kv + (size_t(pos) * 2 + 1) * d + off,
+                                  kv_scales + (size_t(pos) * 2 + 1) * d_groups + g, len, lane);
+        }
+    } else if (wid == 2 && m > 0) {
+        for (unsigned g = 0; g < m_groups; ++g) {
+            const unsigned off = g * 128U, len = min(128U, m - off);
+            encode_e4m3_group_128(ik + off, idx + size_t(pos) * m + off,
+                                  idx_scales + size_t(pos) * m_groups + g, len, lane);
+        }
+    }
+}
+
+// Multi-slot verify2 E4M3 MQA online-softmax decode attention (T = 2*C).
+// Based on attn_decode_mqa_multislot_dev_kernel's aligned uint32_t wave32 fast path.
+// Grid: dim3(attn_heads, 2*C), Block: 256, smem: d * sizeof(float).
+template <int = 0>
+__global__ void attn_decode_mqa_multislot_verify2_dev_kernel(const std::uint8_t *__restrict__ kv_all,
+                                                             const float *__restrict__ kv_scales_all,
+                                                             const float *__restrict__ q_b,
+                                                             float *__restrict__ out_b,
+                                                             const unsigned *__restrict__ d_pos_slots,
+                                                             unsigned attn_heads, unsigned d,
+                                                             size_t kv_stride, size_t kv_sc_stride) {
+    namespace sf = ::strix::weight::scalar_float;
+
+    const unsigned h = blockIdx.x, tok = blockIdx.y, tid = threadIdx.x;
+    const unsigned slot = tok >> 1U, sub = tok & 1U;
+    const unsigned wid = tid >> 5, lane = tid & 31U;
+    const unsigned n = d_pos_slots[slot] + sub + 1U;
+    const float inv_sqrt_d = rsqrtf(float(d));
+    const unsigned d_groups = (d + 127U) >> 7;
+    const std::uint8_t *kv = kv_all + size_t(slot) * kv_stride;
+    const float *kv_scales = kv_scales_all + size_t(slot) * kv_sc_stride;
+    const float *q = q_b + size_t(tok) * attn_heads * d + h * d;
+    float *out = out_b + size_t(tok) * attn_heads * d + h * d;
+
+    if (d == 256U) {
+        __shared__ float s_m[8], s_l[8], s_o[8][256];
+        const bool aligned4 = ((reinterpret_cast<std::uintptr_t>(kv) & 3U) == 0U) &&
+                              ((kv_stride & 3U) == 0U);
+        if (aligned4) {
+            float qv[8], ov[8]{};
+#pragma unroll
+            for (int k = 0; k < 8; ++k) qv[k] = q[lane + k * 32U];
+            const unsigned bshift = (lane & 3U) * 8U;
+            const unsigned base_src = lane >> 2;
+            float m_max = -sf::u2f(0x7f800000U), l_sum = 0.f;
+            for (unsigned t = wid; t < n; t += 8U) {
+                const auto *k_u32 = reinterpret_cast<const std::uint32_t *>(kv + size_t(t) * 512U);
+                const std::uint32_t k0 = k_u32[lane];
+                const std::uint32_t k1 = k_u32[lane + 32U];
+                const float *k_sc = kv_scales + size_t(t) * 2U * d_groups;
+                const float ks0 = k_sc[0];
+                const float ks1 = k_sc[1];
+                float dot = 0.f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const std::uint32_t w = __shfl(k0, static_cast<int>(base_src + unsigned(k) * 8U), 32);
+                    const std::uint8_t kb = static_cast<std::uint8_t>((w >> bshift) & 0xffU);
+                    dot = fmaf(qv[k], sf::e4m3(kb) * ks0, dot);
+                }
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const std::uint32_t w = __shfl(k1, static_cast<int>(base_src + unsigned(k) * 8U), 32);
+                    const std::uint8_t kb = static_cast<std::uint8_t>((w >> bshift) & 0xffU);
+                    dot = fmaf(qv[4 + k], sf::e4m3(kb) * ks1, dot);
+                }
+                const float score = warp_bcast32(warp_sum32(dot), 0) * inv_sqrt_d;
+                const float new_max = fmaxf(m_max, score);
+                const float alpha = expf(m_max - new_max);
+                const float beta = expf(score - new_max);
+                const auto *v_u32 = reinterpret_cast<const std::uint32_t *>(kv + (size_t(t) * 2U + 1U) * 256U);
+                const std::uint32_t v0 = v_u32[lane];
+                const std::uint32_t v1 = v_u32[lane + 32U];
+                const float *v_sc = kv_scales + (size_t(t) * 2U + 1U) * d_groups;
+                const float vs0 = v_sc[0];
+                const float vs1 = v_sc[1];
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const std::uint8_t vb0 = static_cast<std::uint8_t>((v0 >> (b * 8)) & 0xffU);
+                    const float v_val0 = sf::e4m3(vb0) * vs0;
+                    ov[b] = ov[b] * alpha + beta * v_val0;
+                }
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const std::uint8_t vb1 = static_cast<std::uint8_t>((v1 >> (b * 8)) & 0xffU);
+                    const float v_val1 = sf::e4m3(vb1) * vs1;
+                    ov[4 + b] = ov[4 + b] * alpha + beta * v_val1;
+                }
+                l_sum = l_sum * alpha + beta;
+                m_max = new_max;
+            }
+            if (lane == 0) { s_m[wid] = m_max; s_l[wid] = l_sum; }
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                s_o[wid][lane * 4U + b] = ov[b];
+                s_o[wid][128U + lane * 4U + b] = ov[4 + b];
+            }
+            __syncthreads();
+            if (wid == 0) {
+                float gm = -sf::u2f(0x7f800000U);
+                for (int w = 0; w < 8; ++w) gm = fmaxf(gm, s_m[w]);
+                float gl = 0.f;
+                float go[8]{};
+                for (int w = 0; w < 8; ++w) {
+                    if (s_l[w] > 0.f) {
+                        const float sc = expf(s_m[w] - gm);
+                        gl += s_l[w] * sc;
+#pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            go[b] = fmaf(s_o[w][lane * 4U + b], sc, go[b]);
+                            go[4 + b] = fmaf(s_o[w][128U + lane * 4U + b], sc, go[4 + b]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    out[lane * 4U + b] = go[b] / gl;
+                    out[128U + lane * 4U + b] = go[4 + b] / gl;
+                }
+            }
+            return;
+        }
+        strix::attn_core::split_decode::online_e4m3_256<false>(kv, kv_scales, q, out, 0U, n, inv_sqrt_d, s_m, s_l, s_o);
+        return;
+    }
+
+    extern __shared__ float smem[];
+    if (tid < d) smem[tid] = q[tid];
+    __syncthreads();
+    float m_max = -sf::u2f(0x7f800000U), l_sum = 0.f, o_acc = 0.f;
+    __shared__ float s_dot[32];
+    const float q_j = (tid < d) ? smem[tid] : 0.f;
+    for (unsigned t = 0; t < n; ++t) {
+        const std::uint8_t *k_row = kv + size_t(t) * 2 * d;
+        const float *k_sc = kv_scales + size_t(t) * 2 * d_groups;
+        const float k_val = (tid < d) ? sf::e4m3(k_row[tid]) * k_sc[tid >> 7] : 0.f;
+        const float partial = warp_sum32(q_j * k_val);
+        if (lane == 0) s_dot[wid] = partial;
+        __syncthreads();
+        if (wid == 0) {
+            const unsigned n_warps = (blockDim.x + 31U) >> 5;
+            float val = (lane < n_warps) ? s_dot[lane] : 0.f;
+            val = warp_sum32(val) * inv_sqrt_d;
+            if (lane == 0) s_dot[0] = val;
+        }
+        __syncthreads();
+        const float score = s_dot[0];
+        if (tid < d) {
+            const std::uint8_t *v_row = kv + (size_t(t) * 2 + 1) * d;
+            const float *v_sc = kv_scales + (size_t(t) * 2 + 1) * d_groups;
+            const float v_val = sf::e4m3(v_row[tid]) * v_sc[tid >> 7];
+            const float new_max = fmaxf(m_max, score);
+            const float alpha = expf(m_max - new_max);
+            const float beta = expf(score - new_max);
+            o_acc = o_acc * alpha + beta * v_val;
+            l_sum = l_sum * alpha + beta;
+            m_max = new_max;
+        }
+    }
+    if (tid < d) out[tid] = o_acc / l_sum;
+}
+
+template <int = 0, typename StateT = float>
+__global__ void gdp_restore_slot_snap_kernel(StateT *__restrict__ state_slots,
+                                             const StateT *__restrict__ snap_slots,
+                                             const unsigned *__restrict__ d_accept,
+                                             size_t stride) {
+    const unsigned slot = blockIdx.y;
+    if (d_accept[slot] != 0U) return;
+    using Pack = typename GdpStateLane<StateT>::Pack;
+    const size_t n4 = stride >> 2U;
+    Pack *dst = reinterpret_cast<Pack *>(state_slots + size_t(slot) * stride);
+    const Pack *src = reinterpret_cast<const Pack *>(snap_slots + size_t(slot) * stride);
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += size_t(gridDim.x) * blockDim.x)
+        dst[i] = src[i];
+}
+
+template <int = 0>
+__global__ void mtp_dec_pos_slots_kernel(const unsigned *__restrict__ d_pos_slots,
+                                         unsigned *__restrict__ d_mtp_pos_slots, unsigned C) {
+    const unsigned c = threadIdx.x;
+    if (c < C) d_mtp_pos_slots[c] = d_pos_slots[c] - 1U;
+}
+
+template <int = 0>
+__global__ void mtp_interleave_verify_ids_kernel(const unsigned *__restrict__ d_tok_slots,
+                                                 const unsigned *__restrict__ d_draft_slots,
+                                                 unsigned *__restrict__ d_out_ids, unsigned C) {
+    const unsigned c = threadIdx.x;
+    if (c < C) {
+        d_out_ids[c * 2U + 0U] = d_tok_slots[c];
+        d_out_ids[c * 2U + 1U] = d_draft_slots[c];
+    }
+}
+
+template <int = 0>
+__global__ void mtp_concat_norm_batch_kernel(const float *__restrict__ emb_b,
+                                             const float *__restrict__ prev_h_b,
+                                             const float *__restrict__ enorm,
+                                             const float *__restrict__ hnorm,
+                                             float *__restrict__ out_b,
+                                             unsigned H, float eps, bool h_first) {
+    const unsigned tok = blockIdx.x;
+    const float *emb = emb_b + size_t(tok) * H;
+    const float *prev_h = prev_h_b + size_t(tok) * H;
+    float *out = out_b + size_t(tok) * (H * 2U);
+    __shared__ float se[8], sh[8];
+    const unsigned tid = threadIdx.x, wid = tid >> 5, lane = tid & 31U;
+    float sse = 0.f, ssh = 0.f;
+    for (unsigned i = tid; i < H; i += blockDim.x) {
+        const float ve = emb[i], vh = prev_h[i];
+        sse = fmaf(ve, ve, sse);
+        ssh = fmaf(vh, vh, ssh);
+    }
+    sse = warp_sum32(sse);
+    ssh = warp_sum32(ssh);
+    if (lane == 0) { se[wid] = sse; sh[wid] = ssh; }
+    __syncthreads();
+    if (tid == 0) {
+        float te = 0.f, th = 0.f;
+        for (int w = 0; w < 8; ++w) { te += se[w]; th += sh[w]; }
+        se[0] = rsqrtf(te / float(H) + eps);
+        sh[0] = rsqrtf(th / float(H) + eps);
+    }
+    __syncthreads();
+    const float ie = se[0], ih = sh[0];
+    float *oe = h_first ? (out + H) : out;
+    float *oh = h_first ? out : (out + H);
+    for (unsigned i = tid; i < H; i += blockDim.x) {
+        oe[i] = emb[i] * ie * enorm[i];
+        oh[i] = prev_h[i] * ih * hnorm[i];
+    }
+}
+
+template <int = 0>
+__global__ void rmsnorm_rows_kernel(const float *__restrict__ src_b, float *__restrict__ dst_b,
+                                    const float *__restrict__ gain, unsigned n, float eps) {
+    __shared__ float smem[8];
+    const unsigned tok = blockIdx.x;
+    const unsigned tid = threadIdx.x, wid = tid >> 5, lane = tid & 31U;
+    const float *src = src_b + size_t(tok) * n;
+    float *dst = dst_b + size_t(tok) * n;
+    float ss = 0.f;
+    for (unsigned j = tid; j < n; j += blockDim.x) {
+        const float v = src[j];
+        ss = fmaf(v, v, ss);
+    }
+    ss = warp_sum32(ss);
+    if (lane == 0) smem[wid] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.f;
+        for (int w = 0; w < 8; ++w) total += smem[w];
+        smem[0] = rsqrtf(total / float(n) + eps);
+    }
+    __syncthreads();
+    const float inv = smem[0];
+    for (unsigned j = tid; j < n; j += blockDim.x)
+        dst[j] = src[j] * gain[j] * inv;
+}
+
+template <int = 0>
+__global__ void mtp_add2_batch_kernel(float *__restrict__ h_b, const float *__restrict__ a_b,
+                                      const float *__restrict__ b_b, unsigned n_total) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_total) h_b[i] += a_b[i] + (b_b ? b_b[i] : 0.f);
+}
+
+template <int = 0>
+__global__ void map_shortlist_ids_batch_kernel(unsigned *__restrict__ ids,
+                                               const unsigned *__restrict__ to_vocab,
+                                               unsigned n) {
+    const unsigned i = threadIdx.x;
+    if (i < n) ids[i] = to_vocab[ids[i]];
+}
+
+template <int = 0>
+__global__ void mtp_copy_prev_h_slots_kernel(float *__restrict__ prev_h_slots,
+                                             const float *__restrict__ h_verify_b,
+                                             const unsigned *__restrict__ d_accept,
+                                             unsigned H) {
+    const unsigned slot = blockIdx.y;
+    const unsigned acc = d_accept[slot] ? 1U : 0U;
+    const float *src = h_verify_b + size_t(slot * 2U + acc) * H;
+    float *dst = prev_h_slots + size_t(slot) * H;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < H; i += gridDim.x * blockDim.x)
+        dst[i] = src[i];
 }
 
 }  // namespace strix::hip::core::nano_slot

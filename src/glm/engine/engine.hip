@@ -1435,6 +1435,17 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
     const auto t0 = Clock::now();
     start_monitor();
     hip_ok(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream");
+    if (const char* v = ::strix::envcfg::lookup_unrecorded("STRIX_GLM_PROBE_HW_QUEUES");
+        v != nullptr && v[0] == '1' && v[1] == '\0') {
+        auto probe_set = ::strix::hip::core::create_early_stream_pair(true);
+        if (probe_set.all_valid()) {
+            const auto report = ::strix::hip::core::probe_streams_concurrent(probe_set);
+            std::printf("%s\n", report.summary().c_str());
+        } else {
+            std::printf("hw_queue_probe: failed to create probe streams (%d)\n",
+                        static_cast<int>(probe_set.last_error()));
+        }
+    }
     if (device::hip_pinned_replies_enabled()) {
         id_reply.emplace();
         ::strix::session::record_pinned_reply(*id_reply, std::cerr);

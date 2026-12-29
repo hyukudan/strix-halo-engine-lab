@@ -214,6 +214,14 @@ inline bool attn_split_merge_share() {
     return enabled;
 }
 
+inline bool nano_ep2_graph_t8() {
+    return flag("STRIX_NANO_EP2_GRAPH_T8", false);
+}
+
+inline bool nano_ep2_route_filter() {
+    return flag("STRIX_NANO_EP2_ROUTE_FILTER", false);
+}
+
 // Strict boolean switch: parses 1/true/on/yes and 0/false/off/no (ASCII case-insensitive),
 // returns `default_value` when unset or empty, and throws std::invalid_argument on unknown values.
 inline bool parse_strict_flag(const char* name, const char* raw, bool default_value) {
