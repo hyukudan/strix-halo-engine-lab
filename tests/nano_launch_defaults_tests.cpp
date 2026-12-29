@@ -95,7 +95,28 @@ void set_switch(const char* name, const char* value) {
 #endif
 }
 
+void test_b17_tile_selection() {
+    using Tile = strix::moe::B17Tile;
+    for (const char* bm32 : {"", "0", "1"}) {
+        for (const char* bk64 : {"", "0", "1"}) {
+            set_switch("STRIX_NANO_MOE_BM32", bm32);
+            set_switch("STRIX_NANO_MOE_BK64", bk64);
+            const auto options = read_b17_tile_options();
+            const auto fallback = *bm32 == '1' ? Tile::bm32 : Tile::baseline;
+            const auto aligned = *bm32 == '1' ? Tile::bm32 : *bk64 == '1' ? Tile::bk64 : Tile::baseline;
+            if (options.select(true, 128, 128) != Tile::var16 ||
+                options.select(false, 128, 192) != aligned ||
+                options.select(false, 96, 128) != fallback ||
+                options.select(false, 128, 96) != fallback)
+                throw std::runtime_error("B17 tile selection");
+        }
+    }
+    set_switch("STRIX_NANO_MOE_BM32", "");
+    set_switch("STRIX_NANO_MOE_BK64", "");
+}
+
 int main() {
+    test_b17_tile_selection();
     const char* args[] = {"run", "--concurrency", "8", "--temp", "0", "--tokens"};
     int index = 3;
     check_greedy_option(args[index], 6, args, index);
