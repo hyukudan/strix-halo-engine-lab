@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/core/profile_name.hpp"
 #include "strix/pair/int8_g256_wire.hpp"
 
 #include <algorithm>
@@ -23,10 +24,30 @@ struct Row {
     bool operator==(const Row&) const = default;
 };
 
+// Out-of-band batch metadata. TURBO includes FAST. Neither flag grants
+// direct INT8 capability or changes the per-join payload.
+inline constexpr std::uint8_t fast_flag = 1, turbo_flag = 2;
+
+[[nodiscard]] inline profile::Name decode_profile(std::uint8_t flags) {
+    switch (flags) {
+    case 0: return profile::Name::standard;
+    case fast_flag: return profile::Name::fast;
+    case fast_flag | turbo_flag: return profile::Name::turbo;
+    default: throw std::invalid_argument("invalid paired decode profile flags");
+    }
+}
+
 // One live token per slot in leader order, independent of prefill dispatch.
 class Batch {
 public:
-    Batch(Layout layout, std::span<const Row> rows) : layout_(layout), count_(rows.size()) {
+    Batch(Layout layout, std::span<const Row> rows, profile::Name tier = profile::Name::fast)
+        : layout_(layout), count_(rows.size()) {
+        switch (tier) {
+        case profile::Name::standard: flags_ = 0; break;
+        case profile::Name::fast: flags_ = fast_flag; break;
+        case profile::Name::turbo: flags_ = fast_flag | turbo_flag; break;
+        default: throw std::invalid_argument("unsupported paired decode profile");
+        }
         if ((layout != Layout::tp2 && layout != Layout::ep2) || rows.empty() || count_ > max_rows)
             throw std::invalid_argument("invalid paired decode batch");
         for (std::size_t i = 0; i < count_; ++i) {
@@ -39,10 +60,12 @@ public:
 
     bool operator==(const Batch&) const = default;
     [[nodiscard]] Layout layout() const noexcept { return layout_; }
+    [[nodiscard]] std::uint8_t profile_flags() const noexcept { return flags_; }
     [[nodiscard]] std::span<const Row> rows() const noexcept { return {rows_.data(), count_}; }
 
 private:
     Layout layout_;
+    std::uint8_t flags_;
     std::size_t count_;
     std::array<Row, max_rows> rows_{};
 };
@@ -54,7 +77,13 @@ struct Capabilities {
 
 [[nodiscard]] inline WireFormat negotiate(const Batch& local, Capabilities mine,
                                           const Batch& peer, Capabilities theirs) {
+    if (local.profile_flags() != peer.profile_flags())
+        throw std::invalid_argument("paired decode profile mismatch");
     if (local != peer) throw std::invalid_argument("paired decode row or route mismatch");
+    if (!local.profile_flags()) {
+        if (mine.bf16 && theirs.bf16) return WireFormat::bf16;
+        throw std::invalid_argument("exact paired decode requires BF16");
+    }
     if (mine.direct_int8 && theirs.direct_int8) return WireFormat::int8_g256;
     if (mine.bf16 && theirs.bf16) return WireFormat::bf16;
     throw std::invalid_argument("no common paired decode wire");

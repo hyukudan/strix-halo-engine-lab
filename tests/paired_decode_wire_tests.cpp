@@ -60,6 +60,14 @@ int main() {
     const auto two = std::span(rows).first(2);
     const Batch a(Layout::tp2, two);
     const Capabilities direct{true}, required{true, false};
+    using strix::profile::Name;
+    const Batch exact(Layout::tp2, two, Name::standard);
+    check(decode_profile(exact.profile_flags()) == Name::standard);
+    check(negotiate(exact, direct, exact, direct) == WireFormat::bf16);
+    rejects([&] { (void)negotiate(exact, required, exact, direct); });
+    rejects([&] { (void)Batch(Layout::tp2, two, Name::quality); });
+    rejects([] { (void)decode_profile(turbo_flag); });
+    rejects([] { (void)decode_profile(0x83); });
     check(negotiate(a, direct, a, direct) == WireFormat::int8_g256);
     check(negotiate(a, {}, a, direct) == WireFormat::bf16);
     check(negotiate(a, direct, a, {}) == WireFormat::bf16);
