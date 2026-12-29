@@ -121,7 +121,12 @@ std::vector<float> step(Input in, Adapter& a) {
     auto latent = initialize(in);
     auto hidden = a.embed(in, std::span<const float>(latent));
     stack(hidden, a);
-    a.denoise(in, std::span<const float>(hidden), std::span<float>(latent));
+    // Device adapters return their own state from embed and supply stack
+    // through ADL. Only the final latent crosses the host boundary.
+    if constexpr (requires { a.denoise_device(in, hidden, std::span<float>(latent)); })
+        a.denoise_device(in, hidden, std::span<float>(latent));
+    else
+        a.denoise(in, std::span<const float>(hidden), std::span<float>(latent));
     check_values(latent);
     return latent;
 }
