@@ -27,16 +27,27 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ std::uint16_t scaled_residual(
+    std::uint16_t x, std::uint16_t o, std::uint16_t scale) {
+    return dev_f32_to_f16_rne(dev_f16_to_f32(x) + dev_f16_to_f32(o) * dev_f16_to_f32(scale));
+}
+
+template <bool FuseResidual = false>
 __global__ void vae_rmsnorm_f16_kernel(
-    const std::uint16_t* __restrict__ x, const std::uint16_t* __restrict__ w,
-    std::uint32_t rows, std::uint32_t n, float eps, std::uint16_t* __restrict__ y) {
+    std::uint16_t* __restrict__ x, const std::uint16_t* __restrict__ w,
+    std::uint32_t rows, std::uint32_t n, float eps, std::uint16_t* __restrict__ y,
+    const std::uint16_t* __restrict__ o = nullptr, const std::uint16_t* __restrict__ scale = nullptr) {
     const std::uint32_t r = blockIdx.x * 8U + (threadIdx.x >> 5U);
     const unsigned lane = threadIdx.x & 31U;
     if (r >= rows) return;
-    const std::uint16_t* xr = x + static_cast<std::uint64_t>(r) * n;
+    std::uint16_t* xr = x + static_cast<std::uint64_t>(r) * n;
     std::uint16_t* yr = y + static_cast<std::uint64_t>(r) * n;
     float ss = 0.0F;
     for (std::uint32_t c = lane; c < n; c += 32U) {
+        if constexpr (FuseResidual) {
+            // Each lane owns the same columns in both loops. Round before accumulating.
+            xr[c] = scaled_residual(xr[c], o[static_cast<std::uint64_t>(r) * n + c], scale[c]);
+        }
         const float v = dev_f16_to_f32(xr[c]);
         ss += v * v;
     }
@@ -183,7 +194,7 @@ __global__ void vae_scaled_residual_f16_kernel(
     const std::uint64_t total = static_cast<std::uint64_t>(rows) * n;
     if (idx >= total) return;
     const std::uint32_t c = static_cast<std::uint32_t>(idx % n);
-    x[idx] = dev_f32_to_f16_rne(dev_f16_to_f32(x[idx]) + dev_f16_to_f32(o[idx]) * dev_f16_to_f32(scale[c]));
+    x[idx] = scaled_residual(x[idx], o[idx], scale[c]);
 }
 
 // Transpose batched post_quant [B][24][np] FP32 -> [B][np][24] FP16 (bit-exact RNE via dev_f32_to_f16_rne).

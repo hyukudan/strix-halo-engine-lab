@@ -25,6 +25,21 @@ namespace {
 
 using namespace strix::cuda::core::flash_attn_sm120;
 
+template <bool Sparse>
+void prepare_d128() {
+    int device = 0, limit = 0;
+    cuda_check(cudaGetDevice(&device), "D128 current device");
+    cuda_check(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device),
+               "D128 opt-in shared memory");
+    if (!admits_d128(limit)) {
+        throw std::runtime_error("H3 CUDA D128 requires 65536 shared bytes per block, device offers "
+                                 + std::to_string(limit));
+    }
+    cuda_check(cudaFuncSetAttribute(flash_attn_bf16_d128_v2_kernel<Sparse>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, kD128Bytes),
+               "D128 dynamic shared memory opt-in");
+}
+
 }  // namespace
 
 void SparseWorkspace::release() {
@@ -69,8 +84,9 @@ void launch_flash_attn_bf16_d128(const std::uint16_t* d_q, const std::uint16_t* 
                                  std::uint32_t rows, std::uint32_t keys,
                                  std::uint16_t* d_out, void* stream) {
     if (rows == 0 || keys == 0) return;
+    prepare_d128<false>();
     dim3 grid(div_up(rows, kBM128), kHeads128);
-    flash_attn_bf16_d128_v2_kernel<false><<<grid, kThreads128, 0, static_cast<cudaStream_t>(stream)>>>(
+    flash_attn_bf16_d128_v2_kernel<false><<<grid, kThreads128, kD128Bytes, static_cast<cudaStream_t>(stream)>>>(
         d_q, d_k, d_v, v_stride, rows, keys, d_out, nullptr, nullptr, 0U);
     check_launch("flash_attn_bf16_d128_v2");
 }
@@ -83,12 +99,13 @@ void launch_flash_attn_bf16_d128_sparse(const std::uint16_t* d_q, const std::uin
     if (S == 0) return;
     const std::uint32_t KT = div_up(S, static_cast<std::uint32_t>(kBN128));
     const std::uint32_t QT = div_up(S, static_cast<std::uint32_t>(kBM128));
-    if (S < 2U * kBM128 || prefix_rows >= S) {
+    if (!use_sparse_d128(S, prefix_rows)) {
         launch_flash_attn_bf16_d128(d_q, d_k, d_v, v_stride, S, S, d_out, stream);
         return;
     }
 
     auto cs = static_cast<cudaStream_t>(stream);
+    prepare_d128<true>();
     ws.ensure(S);
 
     sparse_centroid_qk_kernel<<<dim3(KT, 2U), kCenThreads, 0, cs>>>(d_k, d_q, S, ws.kc, ws.qbar);
@@ -100,7 +117,7 @@ void launch_flash_attn_bf16_d128_sparse(const std::uint16_t* d_q, const std::uin
         KT, prefix_rows, opts.band, ws.qbar, ws.thr, ws.kc, c, ws.tile_list, ws.tile_count);
     check_launch("sparse_router");
 
-    flash_attn_bf16_d128_v2_kernel<true><<<dim3(QT, kHeads128), kThreads128, 0, cs>>>(
+    flash_attn_bf16_d128_v2_kernel<true><<<dim3(QT, kHeads128), kThreads128, kD128Bytes, cs>>>(
         d_q, d_k, d_v, v_stride, S, S, d_out, ws.tile_list, ws.tile_count, KT);
     check_launch("flash_attn_bf16_d128_v2_sparse");
 }
