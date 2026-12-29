@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <stdexcept>
 
+#include "attn_core/v_strip.hpp"
 #include "core/lds_barrier.hpp"
 #include "h3/gemm/ref.hpp"
 #include "h3/gemm/operand.hpp"
@@ -225,7 +226,7 @@ struct OutSegs {
         return p + (col - seg * seg_cols);
     }
 };
-enum class Epi : unsigned { plain = 0, swiglu = 1, raw = 2 };  // raw: int32 accumulators to acc_out [m][n] (tests)
+enum class Epi : unsigned { plain = 0, swiglu = 1, raw = 2, qkv_vt = 3 };  // raw: int32 accumulators to acc_out [m][n] (tests)
 struct GemmArgs {
     const std::int8_t* a = nullptr;   // codes [m][k]
     const std::int8_t* b = nullptr;   // weights [n][k] (swiglu: swiglu_permute()d)
@@ -245,6 +246,8 @@ struct GemmArgs {
     const std::int8_t* nibble_lut = nullptr;
     std::uint32_t nibble_lut_scales = 0;
     unsigned group_shift = 0;
+    std::uint16_t* vt = nullptr;
+    std::uint64_t vt_pitch = 0;
 };
 
 // Only the B fetch changes. INT8 keeps the original vector load; packed W4A8
@@ -421,7 +424,31 @@ __global__ __launch_bounds__(2U * BN) void gemm_kernel(GemmArgs g) {
                 for (unsigned e = 0; e < 8U; ++e)
                     if (rows[e] < m) g.acc_out[static_cast<std::uint64_t>(rows[e]) * n + col] = acc[t][u][e];
             }
-        } else if constexpr (E == Epi::plain) {
+        } else if constexpr (E == Epi::plain || E == Epi::qkv_vt) {
+            if constexpr (E == Epi::qkv_vt) {
+                // BN divides each projection, so this branch is CTA-uniform.
+                // The last compute barrier released both LDS stages. Each
+                // wave owns one strip until every reader finishes this t.
+                const unsigned v0 = 2U * (n / 3U);
+                if (n0 >= v0) {
+                    using Strip = ::strix::attn_core::VStrip;
+                    static_assert(Threads / 32U * Strip::elements * sizeof(std::uint16_t) <= sizeof(lds));
+                    auto* strip = reinterpret_cast<std::uint16_t*>(lds) + wave * Strip::elements;
+                    const unsigned col0 = n0 + wn * kWN;
+#pragma unroll
+                    for (unsigned u = 0; u < NT; ++u) {
+                        const unsigned c = 16U * u + lane % 16U;
+                        const float cs = g.ch_scale[col0 + c];
+#pragma unroll
+                        for (unsigned e = 0; e < 8U; ++e)
+                            strip[Strip::fragment_slot(lane, u, e)] = epilogue(acc[t][u][e], rsc[e], cs);
+                    }
+                    lds_barrier();
+                    Strip::drain(strip, lane, m0 + wm * WM + 16U * t, col0 - v0, m, g.vt, g.vt_pitch);
+                    if (t + 1U < MT) lds_barrier();
+                    continue;
+                }
+            }
 #pragma unroll
             for (unsigned u = 0; u < NT; ++u) {
                 const std::uint32_t col = n0 + wn * kWN + 16U * u + lane % 16U;
@@ -517,6 +544,9 @@ template <unsigned BN, dev::Epi E, unsigned BM = dev::kBM> inline void launch_ge
     if constexpr (E == dev::Epi::raw) ok = ok && g.acc_out;
     else {
         ok = ok && g.ch_scale && g.out.seg_cols;
+        if constexpr (E == dev::Epi::qkv_vt)
+            ok = ok && g.n % (3U * BN) == 0U && g.out.seg_cols == g.n && g.vt && g.vt != g.out.ptr[0] &&
+                 g.vt_pitch >= g.m && g.vt_pitch % 8U == 0U;
         if constexpr (E == dev::Epi::swiglu) ok = ok && g.silu;
         const std::uint32_t cols = E == dev::Epi::swiglu ? g.n / 2U : g.n;
         const std::uint32_t segs = ok ? (cols + g.out.seg_cols - 1U) / g.out.seg_cols : 0U;

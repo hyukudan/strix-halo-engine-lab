@@ -276,8 +276,15 @@ inline unsigned tile_m(std::uint32_t rows) {
 }
 }  // namespace detail
 
-inline void linear(const std::uint16_t* x, std::uint64_t x_ld, std::uint32_t rows, const Weights& w, Workspace& ws, std::uint16_t* y,
-    std::uint32_t y_ld, hipStream_t stream) {
+template <dev::Epi E>
+inline void linear_impl(const std::uint16_t* x, std::uint64_t x_ld, std::uint32_t rows, const Weights& w, Workspace& ws, std::uint16_t* y,
+    std::uint32_t y_ld, hipStream_t stream, std::uint16_t* vt, std::uint64_t pitch) {
+    static_assert(E == dev::Epi::plain || E == dev::Epi::qkv_vt);
+    const unsigned bn = detail::plain_width(rows, w);
+    if constexpr (E == dev::Epi::qkv_vt) {
+        if (!vt || vt == y || pitch < rows || pitch % 8U || w.n % (3U * bn))
+            throw std::invalid_argument("h3 gemm: invalid direct V transpose layout");
+    }
     detail::check(x, x_ld, rows, w, ws, y, y_ld, false);
     static_cast<void>(hipGetLastError());  // clear a stale error so the checks below report this call's launches
     launch_quantize(x, x_ld, rows, w.k, ws.codes(), ws.row_scale(), ws.flush(), stream);
@@ -286,23 +293,29 @@ inline void linear(const std::uint16_t* x, std::uint64_t x_ld, std::uint32_t row
     a.a = ws.codes(); a.b = w.codes; a.row_scale = ws.row_scale(); a.ch_scale = w.scales; a.m = rows; a.n = w.n; a.k = w.k;
     a.raster_m = default_raster_m();
     a.out.ptr[0] = y; a.out.ld = y_ld; a.out.seg_cols = w.n;
+    a.vt = vt; a.vt_pitch = pitch;
     set_operand(a, w);
     const unsigned bm = detail::tile_m(rows);
-    switch (detail::plain_width(rows, w)) {
+    switch (bn) {
         case 256U:
-            if (bm == 128U) launch_gemm<256U, dev::Epi::plain, 128U>(a, stream);
-            else launch_gemm<256U, dev::Epi::plain, 256U>(a, stream);
+            if (bm == 128U) launch_gemm<256U, E, 128U>(a, stream);
+            else launch_gemm<256U, E, 256U>(a, stream);
             break;
         case 64U:
-            if (bm == 128U) launch_gemm<64U, dev::Epi::plain, 128U>(a, stream);
-            else launch_gemm<64U, dev::Epi::plain, 256U>(a, stream);
+            if (bm == 128U) launch_gemm<64U, E, 128U>(a, stream);
+            else launch_gemm<64U, E, 256U>(a, stream);
             break;
         default:
-            if (bm == 128U) launch_gemm<128U, dev::Epi::plain, 128U>(a, stream);
-            else launch_gemm<128U, dev::Epi::plain, 256U>(a, stream);
+            if (bm == 128U) launch_gemm<128U, E, 128U>(a, stream);
+            else launch_gemm<128U, E, 256U>(a, stream);
             break;
     }
     detail::launched("gemm launch");
+}
+
+inline void linear(const std::uint16_t* x, std::uint64_t x_ld, std::uint32_t rows, const Weights& w, Workspace& ws, std::uint16_t* y,
+    std::uint32_t y_ld, hipStream_t stream) {
+    linear_impl<dev::Epi::plain>(x, x_ld, rows, w, ws, y, y_ld, stream, nullptr, 0);
 }
 
 inline void linear_fc1_swiglu(const std::uint16_t* x, std::uint64_t x_ld, std::uint32_t rows, const Weights& permuted, Workspace& ws,

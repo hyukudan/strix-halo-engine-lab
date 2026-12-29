@@ -17,6 +17,7 @@
 #include "h3/block/glue.hpp"
 #include "h3/block/weights_device.hpp"
 #include "h3/gemm/api.hpp"
+#include "strix/env_flags.hpp"
 #include "core/bf16_wmma_rows.hpp"
 #include "h3/gemm/ref.hpp"
 #include "h3/block/image_euler.hpp"
@@ -230,6 +231,14 @@ void GemmDeviceLinear::set_max_rows(std::uint32_t max_rows) {
     impl_->ws = gemm::Workspace(max_rows, kFfn);
     impl_->max_rows = max_rows;
     impl_->f1 = DevBuf{};  // sized by max_rows on first use
+}
+bool GemmDeviceLinear::try_qkv_vt(std::uint32_t block, const std::uint16_t* x, std::uint32_t rows,
+                                  std::uint16_t* qkv, std::uint16_t* vt, std::uint64_t pitch, void* stream) {
+    const auto& w = impl_->blocks.at(block).qkv;
+    if (w.dense || w.w.n != 3U * kInner) return false;
+    gemm::linear_impl<gemm::dev::Epi::qkv_vt>(x, kHidden, rows, w.w, impl_->ws, qkv, w.w.n,
+                                             static_cast<hipStream_t>(stream), vt, pitch);
+    return true;
 }
 void GemmDeviceLinear::run(std::uint32_t block, LinearKind kind, const std::uint16_t* d_x, std::uint32_t m, std::uint16_t* d_y, void* stream) {
     const Impl::BlockW& d = impl_->blocks.at(block);
@@ -528,7 +537,7 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
     if (!lin.fused_swiglu()) I.w_f1.alloc(static_cast<std::size_t>(S) * 2U * kFfn * 2);
     const std::uint64_t vt_bytes = static_cast<std::uint64_t>(kInner) * vtp * 2U;
     I.w_vt.alloc(vt_bytes);
-    // the pad columns [S, vtp) must read as zero: zero the buffer when its use changes (the transpose rewrites [0, S))
+    // the pad columns [S, vtp) must read as zero: zero the buffer when its use changes (both producers rewrite [0, S))
     if (I.vt_bytes_zeroed != vt_bytes + S) {
         hip_check(hipMemsetAsync(I.w_vt.as<void>(), 0, vt_bytes, s), "vt pad");
         I.vt_bytes_zeroed = vt_bytes + S;
@@ -577,12 +586,14 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
         gpu::launch_mod_vectors(d_ada.as<float>(), rows, mod_ptr, sv);
         // attention half
         gpu::launch_rmsnorm_mod(x, bd.norm1.as<std::uint16_t>(), mr, mod_ptr[1], mod_ptr[0], S, kHidden, kNormEps, h, sv);
-        lin.run(i, LinearKind::qkv, h, S, d_qkv.as<std::uint16_t>(), sv);
+        const bool direct_vt = !turbo && strix::envcfg::h3_direct_vt() &&
+            lin.try_qkv_vt(i, h, S, d_qkv.as<std::uint16_t>(), d_vt.as<std::uint16_t>(), vtp, sv);
+        if (!direct_vt) lin.run(i, LinearKind::qkv, h, S, d_qkv.as<std::uint16_t>(), sv);
         if (turbo) turbo->device().apply(lv::Site::kQkv, i, h, kHidden, S, d_qkv.as<std::uint16_t>(), 3U * kInner, s);
         gpu::launch_qk_norm_rope(d_qkv.as<std::uint16_t>(), S, bd.q_norm.as<std::uint16_t>(), bd.k_norm.as<std::uint16_t>(),
             d_rc.as<std::uint16_t>(), d_rs.as<std::uint16_t>(), kNormEps, d_q.as<std::uint16_t>(), d_k.as<std::uint16_t>(), sv,
             I.w_nmax.as<std::uint32_t>() + static_cast<std::size_t>(i) * 2U * kHeads);
-        gpu::launch_transpose_v(d_qkv.as<std::uint16_t>(), S, d_vt.as<std::uint16_t>(), vtp, sv);
+        if (!direct_vt) gpu::launch_transpose_v(d_qkv.as<std::uint16_t>(), S, d_vt.as<std::uint16_t>(), vtp, sv);
         datt.run(d_q.as<std::uint16_t>(), d_k.as<std::uint16_t>(), d_vt.as<std::uint16_t>(), vtp, S, S, sparse != nullptr, d_ao.as<std::uint16_t>(), sv);
         lin.run(i, LinearKind::out, d_ao.as<std::uint16_t>(), S, o, sv);
         if (turbo) turbo->device().apply(lv::Site::kOut, i, d_ao.as<std::uint16_t>(), kInner, S, o, kHidden, s);

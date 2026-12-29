@@ -82,6 +82,9 @@ These are candidates for bitwise comparison. Device identity and performance rem
   The single-device text-to-image path reports `device_euler` instead of intermediate host hashes.
   HIP reference images, distributed forwards and receipt dumps retain host sampling.
   The DiT still performs its existing admission and telemetry synchronizations.
+- `STRIX_H3_DIRECT_VT=1` opts into experimental HIP DiT quantized QKV stores directly
+  into padded Vᵀ. Q and K retain their packed stride. Turbo, dense weights and the refiner
+  retain packed V. Default off pending device identity and timing checks.
 - `STRIX_H3_V_TILE64` transposes packed HIP V in 64-row tiles instead of 128, preserving the
   pitched output and caller-owned zero padding. This also applies to the text refiner.
 - `STRIX_H3_TE_EXPAND_JIT` expands HIP text weights on the compute stream immediately before
