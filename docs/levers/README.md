@@ -127,6 +127,7 @@ Removal candidates, not proven dead.
 - `STRIX_H3_CUDA_RASTER_M`
 - `STRIX_H3_I4_PRUNE`
 - `STRIX_H3_I4_SPLIT_TAIL`
+- `STRIX_H3_VAE_PIPELINED`
 - `STRIX_H3_W4A8_LUT`
 - `STRIX_HC_WIDE_PROJECTION_WAVES`
 - `STRIX_HIP_BF16_FEW_ROWS`
@@ -2024,6 +2025,7 @@ Removal candidates, not proven dead.
 | `STRIX_NANO_MOE_BF16` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_MOE_BK64` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_MOE_BM32` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_NANO_MOE_DUMP_LAYER` | number | site | diagnostic | `docs/toggles.md` |
 | `STRIX_NANO_MOE_MASK6_TILE16` | flag | off | exact | `docs/toggles.md` |
 | `STRIX_NANO_MOE_Q8_1` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_MOE_REGW` | flag | off | unclassified | `docs/toggles.md` |

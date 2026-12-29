@@ -1,5 +1,6 @@
 #include "strix/hip/core/moe_regw_pf.cuh"
 
+#include "strix/core/bitwise_compare.hpp"
 #include "strix/numeric/f16_bits.hpp"
 #include <cmath>
 #include <cstdlib>
@@ -239,6 +240,17 @@ void verify(unsigned rows) {
 } // namespace
 
 int main() {
+    {
+        using strix::core::compare_bytes;
+        const auto empty = compare_bytes(nullptr, nullptr, 0);
+        check(empty.first == 0 && empty.left == 0xcbf29ce484222325ULL);
+        const auto same = compare_bytes("hello", "hello", 5);
+        check(same.first == 5 && same.left == 0xa430d84680aabd0bULL && same.right == same.left);
+        const auto diff = compare_bytes("hello", "heLLo", 5);
+        check(diff.first == 2 && diff.left == same.left && diff.right != diff.left);
+        const float pos = 0.0f, neg = -0.0f;
+        check(compare_bytes(&pos, &neg, sizeof(pos)).first < sizeof(pos));
+    }
     static_assert(!admitted(512, max_slots + 1) && !admitted(65536, 1));
     static_assert(max_slots == 131072);
     for (unsigned f = 1; f <= buckets; ++f) check(parts(f) == 1);

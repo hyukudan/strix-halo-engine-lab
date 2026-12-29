@@ -320,6 +320,11 @@ and restart to restore the incumbent. Neither path is qualified for EXACT.
   attention for the selected suffix of Nano DSA top-k prefill. It defaults
   off. Unsupported cache layouts or unavailable FP16 scratch retain the
   existing selected attention path.
+- `STRIX_NANO_MOE_DUMP_LAYER=N` (zero-based, unset or -1 disables) replays B17
+  alongside HIP REGW on each admitted prefill at layer N. Requires uncaptured
+  execution and extra scratch. Stderr reports FNV-1a hashes and the first
+  differing byte (-1 for equality) in sorted Up and Down outputs. A Down
+  difference isolates Down only when Up matches. Exclude these runs from timing.
 - `STRIX_NANO_MOE_REGW=1` selects register-weight B17 up and down ahead
   of VAR16 on single-rank gfx1151 wave32 prefill with both widths divisible
   by 256 and at most 65535 routed slots. Other layouts keep their dispatch.
