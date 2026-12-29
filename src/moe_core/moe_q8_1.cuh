@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 #if defined(STRIX_MOE_HIT_BUCKETS) && STRIX_MOE_HIT_BUCKETS
 #include "strix/core/moe_hit_tiles.hpp"
 #endif
@@ -668,7 +669,16 @@ __host__ __device__ constexpr int dedup256_q8_1_min_blocks(int rpb, bool use_lds
 // The caller supplies total_slots <= 64 * MASK_WORDS and space for one
 // output row per distinct expert. Rank first occurrences by descending
 // popcount, then ascending slot, before writing the paired id and mask.
-template <int MASK_WORDS = 4>
+// Full16 scratch contract: 256 four-word masks followed by 256 slot
+// vectors of 16 bytes each (1536 uint64_t words total). Both projections
+// must use the same trait as the producer. Full ranks omit their masks.
+template <typename Word>
+__device__ __forceinline__ auto full16_slots(Word *masks, unsigned rank) {
+    using Byte = std::conditional_t<std::is_const_v<Word>, const unsigned char, unsigned char>;
+    return reinterpret_cast<Byte *>(masks + 256U * 4U) + rank * 16U;
+}
+
+template <int MASK_WORDS = 4, bool Full16 = false>
 __global__ void moe_dedup_slots256_q8_1_kernel(
     const unsigned *__restrict__ d_ids,
     unsigned total_slots,
@@ -726,6 +736,22 @@ __global__ void moe_dedup_slots256_q8_1_kernel(
         if (!keys[s]) continue;
         const unsigned rank = ranks[s];
         const unsigned eid = ids[s];
+        if constexpr (Full16) {
+            static_assert(MASK_WORDS == 4);
+            // Slot 255 is valid for token 15 but impossible for token zero.
+            auto *slots = full16_slots(d_uniq_mask, rank);
+            const unsigned k = n >> 4U;
+            unsigned slot = n;
+            if (keys[s] / capacity == 16U && lane < 16U) {
+                for (unsigned j = lane * k; j < (lane + 1U) * k; ++j)
+                    if (ids[j] == eid) slot = j;
+            }
+            if (ballot32(slot < n) == 0xffffU) {
+                if (lane < 16U) slots[lane] = static_cast<unsigned char>(slot);
+                continue;
+            }
+            if (lane == 0U) slots[0] = 255U;
+        }
         for (unsigned w = 0; w < MASK_WORDS; ++w) {
             const unsigned i = w * 64U + lane;
             const std::uint64_t lo = ballot32(i < n && ids[i] == eid);
@@ -736,7 +762,7 @@ __global__ void moe_dedup_slots256_q8_1_kernel(
     if (tid == 0U && !n) *d_uniq_count = 0U;
 }
 
-template <int MASK_WORDS = 4>
+template <int MASK_WORDS = 4, bool Full16 = false>
 inline void launch_moe_dedup_slots256_q8_1(
     const unsigned *d_ids,
     unsigned total_slots,
@@ -744,7 +770,7 @@ inline void launch_moe_dedup_slots256_q8_1(
     std::uint64_t *d_uniq_mask,
     unsigned *d_uniq_count,
     stream_t stream) {
-    moe_dedup_slots256_q8_1_kernel<MASK_WORDS><<<1, 256, 0, stream>>>(
+    moe_dedup_slots256_q8_1_kernel<MASK_WORDS, Full16><<<1, 256, 0, stream>>>(
         d_ids, total_slots, d_uniq_eid, d_uniq_mask, d_uniq_count);
 }
 
@@ -886,7 +912,7 @@ __device__ __forceinline__ void accum_q8_1_e2m1_block_lds(
     }
 }
 
-template <int TILE_T>
+template <int TILE_T, bool Full16 = false>
 __device__ __forceinline__ void accum_q8_1_e2m1_block_ldg(
     const std::int8_t *__restrict__ qx_base,
     const float *__restrict__ sx_base,
@@ -901,11 +927,7 @@ __device__ __forceinline__ void accum_q8_1_e2m1_block_ldg(
     float (&sums)[TILE_T]) {
     const unsigned x4_off = b << 1U;
     const unsigned grp64 = b >> 1U;
-    // Unroll by 2 to overlap L1 __ldg fetches across a pair of tokens without
-    // hoisting all TILE_T uint4 loads concurrently (keeps gfx1151 at ~52 VGPRs / 16 waves/SIMD).
-#pragma unroll 2
-    for (int t = 0; t < TILE_T; ++t) {
-        if (t >= ns) break;
+    const auto accumulate = [&](int t) {
         const size_t ridx = size_t(row_idx[t]);
         const uint4 *x4 = reinterpret_cast<const uint4 *>(qx_base + ridx * K);
         const uint4 x0 = __ldg(x4 + x4_off);
@@ -920,7 +942,48 @@ __device__ __forceinline__ void accum_q8_1_e2m1_block_ldg(
         a1 = dot4_i8(wh3, static_cast<std::int32_t>(x1.w), a1);
         const float d_x = __ldg(sx_base + ridx * n_groups_64 + grp64);
         sums[t] = fmaf(d_w * d_x, static_cast<float>(a0 + a1), sums[t]);
+    };
+    if constexpr (Full16) {
+        static_assert(TILE_T == 16);
+#pragma unroll
+        for (int t = 0; t < 16; ++t) accumulate(t);
+    } else {
+        // Limit simultaneous uint4 loads for variable hit counts.
+#pragma unroll 2
+        for (int t = 0; t < TILE_T; ++t) {
+            if (t >= ns) break;
+            accumulate(t);
+        }
     }
+}
+
+// One wave per row. Transpose the even lanes' token results across eight
+// waves so each global store group writes eight consecutive output rows.
+template <bool Up>
+__device__ __forceinline__ void store_b17_full16(
+    float (&sum)[16], const unsigned char *slots, float *out, unsigned rows, float clamp) {
+    using strix::core::act_q8_1::packed_token_pair;
+    using strix::core::act_q8_1::warp_xor32;
+    const unsigned lane = threadIdx.x & 31U;
+#pragma unroll
+    for (int t = 0; t < 8; ++t) sum[t] = packed_token_pair<16>(sum[t], sum[t + 8], lane);
+#pragma unroll
+    for (int t = 0; t < 4; ++t) sum[t] = packed_token_pair<8>(sum[t], sum[t + 4], lane);
+#pragma unroll
+    for (int t = 0; t < 2; ++t) sum[t] = packed_token_pair<4>(sum[t], sum[t + 2], lane);
+    const float pair = packed_token_pair<2>(sum[0], sum[1], lane);
+    const float v = pair + warp_xor32(pair, 1);
+    __shared__ float tile[8][16];
+    if ((lane & 1U) == 0U)
+        tile[threadIdx.x >> 5U][lane >> 1U] = Up ? apply_sq_clamp_q8_1(v, clamp) : v;
+    __syncthreads();
+    if (threadIdx.x < 128U) {
+        const unsigned t = threadIdx.x >> 3U;
+        const unsigned row = threadIdx.x & 7U;
+        const unsigned r = blockIdx.x * 8U + row;
+        if (r < rows) out[size_t(slots[t]) * rows + r] = tile[row][t];
+    }
+    __syncthreads();
 }
 
 template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4>
@@ -1173,7 +1236,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
     }
 }
 
-template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4>
+template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4, bool Full16 = false>
 __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TILE_T)) void moe_b17_up_dedup256_q8_1_kernel(
     const std::uint8_t *__restrict__ up_exps,
     const unsigned *__restrict__ d_uniq_eid,
@@ -1203,18 +1266,17 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
     const unsigned n_groups_64 = latent >> 6;
 
     if constexpr (!USE_LDS) {
-        if (!row_valid) return;
+        if (!Full16 && !row_valid) return;
         for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
             const unsigned eid = d_uniq_eid[u];
             const std::uint64_t *mask_u = d_uniq_mask + size_t(u) * MASK_WORDS;
-            const size_t row_idx = size_t(eid) * inter + r;
+            const size_t row_idx = size_t(eid) * inter + (row_valid ? r : 0U);
             const bool row_safe = (experts > 0U)
                 ? ((row_idx + 1U) < size_t(experts) * inter)
                 : ((r + 1U) < inter);
             const std::uint8_t *wrow = up_exps + row_idx * nblocks * 17U;
 
-            visit_decode_hits<TILE_T, true, MASK_WORDS>(mask_u, top_k,
-                [&]<int Width>(const unsigned (&slots)[Width], const unsigned (&toks)[Width], int ns) {
+            const auto project = [&]<int Width, bool Packed = false>(const unsigned (&slots)[Width], const unsigned (&toks)[Width], int ns) {
                 float sums[Width]{};
                 for (unsigned b = lane; b < nblocks; b += 32U) {
                     const std::uint8_t *blk = wrow + b * 17U;
@@ -1227,11 +1289,15 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
                     unpack_e2m1x8_to_i8x4_pair(w1, wl1, wh1);
                     unpack_e2m1x8_to_i8x4_pair(w2, wl2, wh2);
                     unpack_e2m1x8_to_i8x4_pair(w3, wl3, wh3);
-                    accum_q8_1_e2m1_block_ldg<Width>(
+                    accum_q8_1_e2m1_block_ldg<Width, Packed>(
                         qz_b, sz_b, toks, latent, n_groups_64, b, ns, d_w,
                         wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3, sums);
                 }
 
+                if constexpr (Packed) {
+                    store_b17_full16<true>(sums, full16_slots(d_uniq_mask, u), d_act_orig, inter, clamp);
+                    return;
+                }
 #pragma unroll
                 for (int t = 0; t < Width; ++t) {
                     if (t >= ns) break;
@@ -1240,7 +1306,21 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
                         d_act_orig[size_t(slots[t]) * inter + r] = apply_sq_clamp_q8_1(v, clamp);
                     }
                 }
-            });
+            };
+            if constexpr (Full16) {
+                static_assert(RPB == 8 && TILE_T == 16 && MASK_WORDS == 4);
+                const auto *slots = full16_slots(d_uniq_mask, u);
+                if (slots[0] != 255U) {
+                    unsigned indices[16];
+#pragma unroll
+                    for (unsigned t = 0; t < 16U; ++t) indices[t] = t;
+                    project.template operator()<16, true>(indices, indices, 16);
+                    continue;
+                }
+            }
+            if (!row_valid) continue;
+            // Eight-wide fallback tiles keep dynamic hit arrays out of scratch.
+            visit_decode_hits<Full16 ? 8 : TILE_T, true, MASK_WORDS>(mask_u, top_k, project);
         }
     } else {
         __shared__ uint4 s_qx[TILE_T * 64 + 4];
@@ -1307,7 +1387,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
     }
 }
 
-template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4>
+template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4, bool Full16 = false>
 __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TILE_T)) void moe_b17_down_dedup256_q8_1_kernel(
     const std::uint8_t *__restrict__ dn_exps,
     const unsigned *__restrict__ d_uniq_eid,
@@ -1335,18 +1415,17 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
     const unsigned n_groups_64 = inter >> 6;
 
     if constexpr (!USE_LDS) {
-        if (!row_valid) return;
+        if (!Full16 && !row_valid) return;
         for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
             const unsigned eid = d_uniq_eid[u];
             const std::uint64_t *mask_u = d_uniq_mask + size_t(u) * MASK_WORDS;
-            const size_t row_idx = size_t(eid) * latent + r;
+            const size_t row_idx = size_t(eid) * latent + (row_valid ? r : 0U);
             const bool row_safe = (experts > 0U)
                 ? ((row_idx + 1U) < size_t(experts) * latent)
                 : ((r + 1U) < latent);
             const std::uint8_t *wrow = dn_exps + row_idx * nblocks * 17U;
 
-            visit_decode_hits<TILE_T, false, MASK_WORDS>(mask_u, 1U,
-                [&]<int Width>(const unsigned (&slots)[Width], const unsigned (&)[Width], int ns) {
+            const auto project = [&]<int Width, bool Packed = false>(const unsigned (&slots)[Width], const unsigned (&)[Width], int ns) {
                 float sums[Width]{};
                 for (unsigned b = lane; b < nblocks; b += 32U) {
                     const std::uint8_t *blk = wrow + b * 17U;
@@ -1359,11 +1438,15 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
                     unpack_e2m1x8_to_i8x4_pair(w1, wl1, wh1);
                     unpack_e2m1x8_to_i8x4_pair(w2, wl2, wh2);
                     unpack_e2m1x8_to_i8x4_pair(w3, wl3, wh3);
-                    accum_q8_1_e2m1_block_ldg<Width>(
+                    accum_q8_1_e2m1_block_ldg<Width, Packed>(
                         qact_orig, sact_orig, slots, inter, n_groups_64, b, ns, d_w,
                         wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3, sums);
                 }
 
+                if constexpr (Packed) {
+                    store_b17_full16<false>(sums, full16_slots(d_uniq_mask, u), d_slots_orig, latent, 0.0f);
+                    return;
+                }
 #pragma unroll
                 for (int t = 0; t < Width; ++t) {
                     if (t >= ns) break;
@@ -1372,7 +1455,21 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
                         d_slots_orig[size_t(slots[t]) * latent + r] = v;
                     }
                 }
-            });
+            };
+            if constexpr (Full16) {
+                static_assert(RPB == 8 && TILE_T == 16 && MASK_WORDS == 4);
+                const auto *slots = full16_slots(d_uniq_mask, u);
+                if (slots[0] != 255U) {
+                    unsigned indices[16];
+#pragma unroll
+                    for (unsigned t = 0; t < 16U; ++t) indices[t] = slots[t];
+                    project.template operator()<16, true>(indices, indices, 16);
+                    continue;
+                }
+            }
+            if (!row_valid) continue;
+            // Eight-wide fallback tiles keep dynamic hit arrays out of scratch.
+            visit_decode_hits<Full16 ? 8 : TILE_T, false, MASK_WORDS>(mask_u, 1U, project);
         }
     } else {
         __shared__ uint4 s_qx[TILE_T * 64 + 4];
@@ -1481,7 +1578,7 @@ inline void launch_moe_mxfp4_soa_down_dedup256_q8_1(
         experts, inter, latent);
 }
 
-template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4>
+template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4, bool Full16 = false>
 inline void launch_moe_b17_up_dedup256_q8_1(
     const std::uint8_t *up_exps,
     const unsigned *d_uniq_eid,
@@ -1498,12 +1595,12 @@ inline void launch_moe_b17_up_dedup256_q8_1(
     stream_t stream,
     unsigned experts = 0U) {
     if (dedup_grid_y == 0U) return;
-    moe_b17_up_dedup256_q8_1_kernel<RPB, TILE_T, USE_LDS, MASK_WORDS><<<dim3((inter + unsigned(RPB) - 1U) / unsigned(RPB), dedup_grid_y), unsigned(RPB) * 32U, 0, stream>>>(
+    moe_b17_up_dedup256_q8_1_kernel<RPB, TILE_T, USE_LDS, MASK_WORDS, Full16><<<dim3((inter + unsigned(RPB) - 1U) / unsigned(RPB), dedup_grid_y), unsigned(RPB) * 32U, 0, stream>>>(
         up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
         latent, inter, top_k, clamp, experts);
 }
 
-template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4>
+template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4, bool Full16 = false>
 inline void launch_moe_b17_down_dedup256_q8_1(
     const std::uint8_t *dn_exps,
     const unsigned *d_uniq_eid,
@@ -1518,7 +1615,7 @@ inline void launch_moe_b17_down_dedup256_q8_1(
     stream_t stream,
     unsigned experts = 0U) {
     if (dedup_grid_y == 0U) return;
-    moe_b17_down_dedup256_q8_1_kernel<RPB, TILE_T, USE_LDS, MASK_WORDS><<<dim3((latent + unsigned(RPB) - 1U) / unsigned(RPB), dedup_grid_y), unsigned(RPB) * 32U, 0, stream>>>(
+    moe_b17_down_dedup256_q8_1_kernel<RPB, TILE_T, USE_LDS, MASK_WORDS, Full16><<<dim3((latent + unsigned(RPB) - 1U) / unsigned(RPB), dedup_grid_y), unsigned(RPB) * 32U, 0, stream>>>(
         dn_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qact_orig, sact_orig, d_slots_orig,
         inter, latent, experts);
 }
@@ -1564,7 +1661,7 @@ inline void launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal(
         experts, inter, latent, dedup_grid_y, stream);
 }
 
-template <int RPB = 8, int TILE_T = 8, int MASK_WORDS = 4>
+template <int RPB = 8, int TILE_T = 8, int MASK_WORDS = 4, bool Full16 = false>
 inline void launch_moe_b17_up_dedup256_q8_1_nolocal(
     const std::uint8_t *up_exps,
     const unsigned *d_uniq_eid,
@@ -1580,12 +1677,12 @@ inline void launch_moe_b17_up_dedup256_q8_1_nolocal(
     unsigned dedup_grid_y,
     stream_t stream,
     unsigned experts = 0U) {
-    launch_moe_b17_up_dedup256_q8_1<RPB, TILE_T, false, MASK_WORDS>(
+    launch_moe_b17_up_dedup256_q8_1<RPB, TILE_T, false, MASK_WORDS, Full16>(
         up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
         latent, inter, top_k, clamp, dedup_grid_y, stream, experts);
 }
 
-template <int RPB = 8, int TILE_T = 8, int MASK_WORDS = 4>
+template <int RPB = 8, int TILE_T = 8, int MASK_WORDS = 4, bool Full16 = false>
 inline void launch_moe_b17_down_dedup256_q8_1_nolocal(
     const std::uint8_t *dn_exps,
     const unsigned *d_uniq_eid,
@@ -1599,7 +1696,7 @@ inline void launch_moe_b17_down_dedup256_q8_1_nolocal(
     unsigned dedup_grid_y,
     stream_t stream,
     unsigned experts = 0U) {
-    launch_moe_b17_down_dedup256_q8_1<RPB, TILE_T, false, MASK_WORDS>(
+    launch_moe_b17_down_dedup256_q8_1<RPB, TILE_T, false, MASK_WORDS, Full16>(
         dn_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qact_orig, sact_orig, d_slots_orig,
         inter, latent, dedup_grid_y, stream, experts);
 }
