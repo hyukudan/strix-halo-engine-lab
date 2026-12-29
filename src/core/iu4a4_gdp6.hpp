@@ -133,6 +133,29 @@ struct Layout {
 
 using T2 = Layout<24>;
 
+// Each input is a separate row-major G64 image with a trailing FP16 scale plane.
+struct G64Values {
+    const std::uint8_t* codes[count]{};
+    const std::uint16_t* scales[count]{};
+    unsigned in = 0;
+
+    STRIX_GDP6_A4_HD float operator()(unsigned p, unsigned row, unsigned i) const {
+        return iu4a4_rot::row_major_g64_value(codes[p], scales[p], std::size_t(row) * in + i);
+    }
+
+    bool bind(unsigned p, unsigned rows, std::span<const std::uint8_t> bytes) {
+        const auto slice = T2::slice(p);
+        if (!T2::physical(in).admitted() || !slice.aligned_start() || rows != slice.size ||
+            !bytes.data() || reinterpret_cast<std::uintptr_t>(bytes.data()) % alignof(std::uint16_t))
+            return false;
+        const auto elements = std::size_t(rows) * in;
+        if (bytes.size() < elements / 2U + elements / 64U * sizeof(std::uint16_t)) return false;
+        codes[p] = bytes.data();
+        scales[p] = reinterpret_cast<const std::uint16_t*>(bytes.data() + elements / 2U);
+        return true;
+    }
+};
+
 }  // namespace strix::core::iu4a4_gdp6
 
 #undef STRIX_GDP6_A4_HD

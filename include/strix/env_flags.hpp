@@ -325,6 +325,10 @@ inline bool strict_flag(const char* name, bool default_value) {
     return on;
 }
 
+inline bool nano_gdp6_single_a4() {
+    return envcfg::flag("STRIX_NANO_GDP6_SINGLE_A4", false, EnvFlagMatch::exact);
+}
+
 // Integer switch: atoi of the value, `fallback` when unset (empty -> 0 like atoi).
 inline int integer(const char* name, int fallback) {
     const char* raw = envcfg::lookup_unrecorded(name);

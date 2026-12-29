@@ -76,6 +76,22 @@ int check_image(const unsigned (&offsets)[7]) {
 
 int main() {
     using gdp::Layout;
+    gdp::T2::Source<gdp::G64Values> src{};
+    constexpr unsigned rows = gdp::T2::slice(gdp::alpha).size;
+    std::vector<std::uint16_t> plane(rows * (32U + 2U), 0x3c00U);
+    auto* raw = reinterpret_cast<std::uint8_t*>(plane.data());
+    raw[64] = 0x87U;
+    plane[rows * 32U + 3U] = 0x4000U;
+    std::span<const std::uint8_t> bytes{raw, plane.size() * sizeof(std::uint16_t)};
+    src.value.in = 127;
+    CHECK(!src.value.bind(gdp::alpha, rows, bytes));
+    src.value.in = 128;
+    CHECK(!src.value.bind(gdp::alpha, rows / 2, bytes));
+    CHECK(!src.value.bind(gdp::alpha, rows, bytes.first(bytes.size() - 1)));
+    CHECK(!src.value.bind(gdp::count, 0, bytes));
+    CHECK(src.value.bind(gdp::alpha, rows, bytes));
+    CHECK(src.value(gdp::alpha, 1, 0) == 7.f && src.value(gdp::alpha, 1, 1) == -8.f);
+    CHECK(src.value(gdp::alpha, 1, 67) == 6.f);
     static_assert(gdp::T2::rows == 18528 && gdp::T2::tiles == 1158);
     static_assert(!Layout<0>::physical(256).admitted());
     CHECK(!Layout<0>::fits_output({}, 1));
