@@ -17,6 +17,7 @@ function(strix_reference_test name)
     add_test(NAME ${name} COMMAND ${name} ${ARGN})
 endfunction()
 
+strix_reference_test(screen_head_iu4_tests)
 strix_reference_test(route_lane_tests)
 strix_reference_test(batch_verify_planner_tests)
 strix_reference_test(union_cap_tests)
