@@ -5358,6 +5358,13 @@ if(BUILD_TESTING)
     add_test(NAME strix-moe-route-validation-tests COMMAND strix-moe-route-validation-tests)
     set_tests_properties(strix-moe-route-validation-tests PROPERTIES LABELS "cpu")
 
+    add_executable(strix-moe-hit-tiles-tests tests/moe_hit_tiles_tests.cpp)
+    target_include_directories(strix-moe-hit-tiles-tests PRIVATE include)
+    target_compile_features(strix-moe-hit-tiles-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-moe-hit-tiles-tests)
+    add_test(NAME strix-moe-hit-tiles-tests COMMAND strix-moe-hit-tiles-tests)
+    set_tests_properties(strix-moe-hit-tiles-tests PROPERTIES LABELS "cpu")
+
     add_executable(strix-deferred-moe-status-tests tests/deferred_moe_status_tests.cpp)
     target_link_libraries(strix-deferred-moe-status-tests PRIVATE strix_core)
     target_compile_features(strix-deferred-moe-status-tests PRIVATE cxx_std_20)
