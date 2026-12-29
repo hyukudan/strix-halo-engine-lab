@@ -201,6 +201,7 @@ Removal candidates, not proven dead.
 - `STRIX_NANO_MOE_B17`
 - `STRIX_NANO_MOE_BK64`
 - `STRIX_NANO_MOE_BM32`
+| `STRIX_NANO_MOE_MASK6_TILE16` | flag | off | exact | `docs/toggles.md` |
 - `STRIX_NANO_MOE_SOA`
 - `STRIX_NANO_MOE_TILE_M`
 - `STRIX_NANO_MTP_RPB16`
