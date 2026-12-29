@@ -17,7 +17,7 @@ namespace detail {
 template<int N>
 static __global__ void rms(const float* x, const float* scale, float* y) {
     __shared__ float scratch[8];
-    int t = threadIdx.x;
+    int t = int(threadIdx.x);
     float s = 0;
     for (int i = t; i < N; i += 256) s = fmaf(x[i], x[i], s);
     s = sum(s);
@@ -40,7 +40,7 @@ template<int N, class T>
 __device__ inline float dot(const __half* w, const T* x) {
     float a[8] = {};
     #pragma unroll 4
-    for (int i = (threadIdx.x & 31) * 8; i < N; i += 256) {
+    for (int i = int(threadIdx.x & 31) * 8; i < N; i += 256) {
         Pack p = *reinterpret_cast<const Pack*>(w + i);
         #pragma unroll
         for (int j = 0; j < 8; ++j) a[j] = fmaf(float(p.v[j]), float(x[i+j]), a[j]);
@@ -53,13 +53,13 @@ __device__ inline float dot(const __half* w, const T* x) {
 
 template<int N>
 static __global__ void gemv(const __half* w, const float* x, float* y) {
-    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int row = int((blockIdx.x * blockDim.x + threadIdx.x) / 32);
     float s = dot<N>(w + row * N, x);
     if (!(threadIdx.x & 31)) y[row] = s;
 }
 
 static __global__ void project(Weights w, Workspace* a, const int* token) {
-    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int row = int((blockIdx.x * blockDim.x + threadIdx.x) / 32);
     int r = row % (3 * width);
     bool input = row < 3 * width;
     float s = input ? dot<width>(w.wi + r * width, w.embedding + *token * width)
@@ -69,7 +69,7 @@ static __global__ void project(Weights w, Workspace* a, const int* token) {
 
 template<int W>
 __device__ inline void update_hidden(float* hidden, const float* gates, const float* old) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int i = int(blockIdx.x * blockDim.x + threadIdx.x);
     const float* x = gates + i;
     const float* h = x + 3 * W;
     float r = 1.f / (1.f + expf(-(x[0] + h[0])));
@@ -89,7 +89,7 @@ __device__ inline Candidate best(Candidate a, Candidate b) {
 template<bool Final>
 static __global__ void argmax(Workspace* a, int* token) {
     __shared__ Candidate buf[256];
-    int t = threadIdx.x, i = blockIdx.x * 256 + t;
+    int t = int(threadIdx.x), i = int(blockIdx.x) * 256 + t;
     Candidate c;
     if constexpr (Final) {
         c = a->partial[t];
@@ -109,8 +109,8 @@ static __global__ void argmax(Workspace* a, int* token) {
     if (t < 32) {
         c = buf[t];
         for (int d = 16; d; d >>= 1) {
-            Candidate other{__shfl_xor_sync(0xffffffffULL, c.score, d, 32),
-                            __shfl_xor_sync(0xffffffffULL, c.id, d, 32)};
+            Candidate other{__shfl_xor(c.score, d, 32),
+                            __shfl_xor(c.id, d, 32)};
             c = best(c, other);
         }
         if (!t) buf[0] = c;

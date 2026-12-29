@@ -133,8 +133,8 @@ inline Vec decode(std::span<const char> file, const Tensor& t, Format fmt) {
     for (std::size_t i = 0; i < out.size(); ++i) {
         if (!t.columns) {
             const auto* b = p + 4 * i;
-            out[i] = std::bit_cast<float>(std::uint32_t(b[0]) | (b[1] << 8) | (b[2] << 16) |
-                                          (std::uint32_t(b[3]) << 24));
+            out[i] = std::bit_cast<float>(std::uint32_t(b[0]) | (std::uint32_t(b[1]) << 8) |
+                                          (std::uint32_t(b[2]) << 16) | (std::uint32_t(b[3]) << 24));
         } else if (fmt == Format::fp16) {
             out[i] = weight::ieee_half::decode(static_cast<std::uint16_t>(p[2*i] | (p[2*i+1] << 8)));
         } else {

@@ -1,4 +1,4 @@
-#include "strix/models/nemochonk/nano_draft_v2_loader.hpp"
+#include "strix/models/nemochonk/nano_draft_v2_device.hpp"
 
 #include <iostream>
 #include <sstream>
@@ -146,7 +146,27 @@ void malformed() {
 }
 } // namespace
 
+static void device_arena() {
+    v2::Header h{};
+    h.format = v2::Format::mxfp4;
+    h.file_bytes = 21;
+    h.tensors["bias"] = {1, 0, 0, 4, 0, 0};
+    h.tensors["matrix"] = {1, 32, 4, 17, 0, 0};
+    std::vector<char> bytes(21);
+    bytes[0] = 42;
+    bytes[4] = char(160); // 2^33 cannot be represented in FP16.
+    bytes[5] = 0x42;
+    rejects([&] { v2::expand_device_matrices(h, bytes); });
+    check(h.format == v2::Format::mxfp4 && bytes.size() == 21);
+    bytes[4] = 127;
+    v2::expand_device_matrices(h, bytes);
+    check(h.format == v2::Format::fp16 && bytes.size() == 512 && bytes[0] == 42);
+    check(h.tensors.at("matrix").offset == 256 && h.tensors.at("matrix").nbytes == 64);
+    check(bytes[257] == 0x3c && bytes[289] == 0x40); // low/high nibble: 1 and 2
+}
+
 int main() {
+    device_arena();
     valid(v2::Format::fp16, "fp16", 48962048);
     valid(v2::Format::fp8, "fp8", 24610560);
     valid(v2::Format::mxfp4, "mxfp4", 13100544);
