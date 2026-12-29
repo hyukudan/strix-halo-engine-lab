@@ -236,6 +236,11 @@ inline bool nano_ep2_graph_t8() {
     return flag("STRIX_NANO_EP2_GRAPH_T8", true);
 }
 
+inline bool nano_hc_x16_deferred() {
+    static const bool enabled = flag("STRIX_NANO_HC_X16_DEFERRED", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
 inline bool nano_t16_q8_1(bool default_on = false) {
     return flag("STRIX_NANO_T16_Q8_1", default_on, EnvFlagMatch::exact);
 }
