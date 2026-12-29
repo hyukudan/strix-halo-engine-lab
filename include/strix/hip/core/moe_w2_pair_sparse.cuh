@@ -55,7 +55,10 @@ inline bool try_launch_w2_pair_sparse(W2PairPolicy policy, const std::uint8_t* c
     if (!codes || !exps || !x || !y || !mid || mid % 32U ||
         !width || cutoff > 16 || scratch > available_lds)
         return false;
-    if (Routed && (M != 1 || !w2_pair_detail::admit_routed(codes, exps, mid, width, ids, slots))) return false;
+    if constexpr (Routed) {
+        slots = w2_pair_slots(M, slots);
+        if (!w2_pair_detail::admit_routed(codes, exps, mid, width, ids, slots)) return false;
+    }
     constexpr unsigned rows = Routed ? w2_pair_detail::tile_rows : threads;
     const unsigned tiles = 1U + (width - 1U) / rows;
     w2_pair_sparse_kernel<M, Routed><<<dim3(tiles, Routed ? slots : 1), threads, scratch, stream>>>(
