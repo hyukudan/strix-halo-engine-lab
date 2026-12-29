@@ -1648,6 +1648,7 @@
 {"STRIX_MUSE_PREFILL_ALIGNED_BODY", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_MUSE_PREFILL_TILE", "text", "site", "unclassified", ""},
 {"STRIX_NANO_ATTN_SCALAR", "text", "site", "unclassified", ""},
+{"STRIX_NANO_B17_WAVE32", "flag", "off", "exact", "docs/toggles.md"},
 {"STRIX_NANO_BF16_BAND128", "flag", "off", "unclassified", ""},
 {"STRIX_NANO_DENSE_BF16", "text", "site", "unclassified", ""},
 {"STRIX_NANO_DENSE_IU4A4", "text", "site", "unclassified", ""},

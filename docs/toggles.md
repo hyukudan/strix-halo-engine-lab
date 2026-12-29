@@ -284,6 +284,11 @@ Environment variables whose names contain `TRACE`, `DUMP`, `DEBUG`, `LOG`, `PROB
 
 ## NemoChonk Nano GGUF
 
+`STRIX_NANO_B17_WAVE32=1` opts into four rows per wave for compact interleaved
+B17 up and down projections on HIP gfx1151 with latent width 768 and intermediate
+width 4096. The default (`0`) keeps one row per wave. This schedule retains the
+logical reduction order and awaits native bitwise and performance qualification.
+
 The CLI and serial HTTP worker discover `mtp-*.gguf` in the model's `mtp/` directory,
 a sibling `mtp/` directory, or the model directory, in that order. Use `--mtp <path>`
 to select a sidecar or `--target-only` / `--no-mtp` to skip loading it. The default
