@@ -12632,10 +12632,16 @@ struct NanoRunner {
     }
 #endif
 
+    // Scoped to projections sharing one X, T and k. Packed Q8 aliases the FP16 buffer.
+    struct AttentionCasts {
+        bool fp16 = false;
+        bool bf16 = false;
+    };
+
     void launch_matmat_from(const ResidentStore &st, const std::string &name, const float *X, float *Y,
                             unsigned T, unsigned k, unsigned rows, float clamp = -1.f,
                             bool reuse_x_bf16 = false, bool reuse_x_a4 = false,
-                            bool reuse_x_q8 = false) {
+                            bool reuse_x_q8 = false, [[maybe_unused]] AttentionCasts *casts = nullptr) {
         GgmlType type{};
         const void *w = st.mat_ptr(name, type);
 #ifdef __HIPCC__
@@ -12649,6 +12655,7 @@ struct NanoRunner {
             const fast::Request request{T, k, q_bytes, capacity - q_bytes, q8_fast_profile,
                                         q8_fast_capable, true, false, force_bf16, false};
             if (fast::admit(request) == fast::AdmissionReason::admitted) {
+                if (casts) casts->fp16 = false;
                 auto [q, scales] = q8_scratch(T, k);
                 // Scratch aliases other projections. No generation is published for reuse.
                 q8_fast_reuse.invalidate();
@@ -12661,6 +12668,7 @@ struct NanoRunner {
         }
         if (masked_decode_bm && type == GgmlType::IU4_G64_SOA && k % 64U == 0U) {
             namespace act = strix::core::act_q8_1;
+            if (casts) casts->fp16 = false;
             auto [q, scales] = q8_scratch(masked_decode_bm, k);
             const auto *weights = static_cast<const std::uint8_t *>(w);
             if (masked_decode_bm == 16U)
@@ -12682,6 +12690,7 @@ struct NanoRunner {
                 bytes,
                 reinterpret_cast<const std::uint16_t *>(bytes + (size_t(rows) * k) / 2U),
                 X, Y, k, rows, rows, T, rows, 0U, 0U};
+            if (casts) casts->fp16 = false;
             flash_w4a16::enqueue_rm_iu4_decode_wmma(v, pf.hip_x16_tmp->p, stream, clamp);
             return;
         }
@@ -12748,8 +12757,9 @@ struct NanoRunner {
                 const size_t x_need = size_t(T) * k;
                 if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x_need)
                     pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x_need);
-                if (!reuse_x_bf16) {
+                if (!reuse_x_bf16 && !(casts && casts->fp16)) {
                     flash_w4a16::enqueue_f32_to_x16(X, pf.hip_x16_tmp->p, T, k, stream);
+                    if (casts) casts->fp16 = true;
                 }
                 const auto *bytes = static_cast<const std::uint8_t *>(w);
                 flash_w4a16::RmIu4View v{
@@ -12760,6 +12770,13 @@ struct NanoRunner {
                 return;
             }
 #endif
+            const auto ensure_bf16 = [&] {
+                if (reuse_x_bf16 || (casts && casts->bf16)) return;
+                const size_t n = size_t(T) * k;
+                f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
+                    X, pf.x_bf16->p, n);
+                if (casts) casts->bf16 = true;
+            };
             if (type == GgmlType::Q8_0_SOA || type == GgmlType::IU4_G64_SOA) {
 #ifndef __HIPCC__
                 if (use_fp8_dense() && T > 8U && (rows % 128U) == 0U && (k % 256U) == 0U) {
@@ -12838,11 +12855,7 @@ struct NanoRunner {
                         pf.w_bf16_tmp->p, n_groups);
 #endif
                 }
-                if (!reuse_x_bf16) {
-                    const size_t n = size_t(T) * k;
-                    f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
-                        X, pf.x_bf16->p, n);
-                }
+                ensure_bf16();
                 cublas.gemm_bf16_f32(pf.w_bf16_tmp->p, pf.x_bf16->p, Y, T, k, rows, stream);
                 if (clamp >= 0.f) {
                     const size_t n = size_t(T) * rows;
@@ -12852,11 +12865,7 @@ struct NanoRunner {
                 return;
             }
             if (type == GgmlType::BF16) {
-                if (!reuse_x_bf16) {
-                    const size_t n = size_t(T) * k;
-                    f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
-                        X, pf.x_bf16->p, n);
-                }
+                ensure_bf16();
                 cublas.gemm_bf16_f32(w, pf.x_bf16->p, Y, T, k, rows, stream);
                 if (clamp >= 0.f) {
                     const size_t n = size_t(T) * rows;
@@ -14208,37 +14217,13 @@ struct NanoRunner {
                 pf.x->p, T, cfg.hidden);
         } else {
             bool x_cast = false;
-#ifdef STRIX_NANO_HAS_BLAS
+            AttentionCasts casts;
+#if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
             if (T > 8) {
-#ifdef __HIPCC__
-                const size_t n = size_t(T) * cfg.hidden;
-                static const bool use_dense_a4w4 = dense_iu4a4_enabled();
-                if (!use_dense_a4w4) {
-                    if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
-                        pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(n);
-                    flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
-                }
-                static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
-                auto needs_bf16_attn = [&](const char *suffix, unsigned rows) {
-                    if (force_dense_bf16 || T < 16U || (cfg.hidden % 128U) != 0U || rows < 16U) return true;
-                    GgmlType dt{};
-                    store.mat_ptr(p + suffix, dt);
-                    return dt != GgmlType::IU4_G64_SOA;
-                };
-                if (needs_bf16_attn("attn_q.weight", AH * cfg.head_dim) ||
-                    needs_bf16_attn("attn_k.weight", cfg.head_dim) ||
-                    needs_bf16_attn("attn_v.weight", cfg.head_dim) ||
-                    (!skip_indexer && needs_bf16_attn("indexer.attn_k.weight", cfg.idx_dim))) {
-                    f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
-                        pf.x->p, pf.x_bf16->p, n);
-                }
-                x_cast = !use_dense_a4w4;
-#else
                 const size_t n_b = size_t(T) * cfg.hidden;
                 f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n_b + 255) / 256, 65535)), 256, 0, stream>>>(
                     pf.x->p, pf.x_bf16->p, n_b);
                 x_cast = true;
-#endif
             }
 #endif
 #ifdef __HIPCC__
@@ -14247,11 +14232,14 @@ struct NanoRunner {
 #else
             const bool a4_attn_reuse = false;
 #endif
-            launch_matmat(p + "attn_q.weight", pf.x->p, pf.attn_q->p, T, cfg.hidden, AH * cfg.head_dim, -1.f, x_cast, a4_attn_reuse);
-            launch_matmat(p + "attn_k.weight", pf.x->p, pf.attn_k->p, T, cfg.hidden, cfg.head_dim, -1.f, x_cast, a4_attn_reuse, true);
-            launch_matmat(p + "attn_v.weight", pf.x->p, pf.attn_v->p, T, cfg.hidden, cfg.head_dim, -1.f, x_cast, a4_attn_reuse, true);
-            if (!skip_indexer)
-                launch_matmat(p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, T, cfg.hidden, cfg.idx_dim, -1.f, x_cast, a4_attn_reuse, true);
+            const auto project = [&](const char *suffix, float *out, unsigned rows, bool reuse_q8) {
+                launch_matmat_from(store, p + suffix, pf.x->p, out, T, cfg.hidden, rows, -1.f,
+                                   x_cast, a4_attn_reuse, reuse_q8, &casts);
+            };
+            project("attn_q.weight", pf.attn_q->p, AH * cfg.head_dim, false);
+            project("attn_k.weight", pf.attn_k->p, cfg.head_dim, true);
+            project("attn_v.weight", pf.attn_v->p, cfg.head_dim, true);
+            if (!skip_indexer) project("indexer.attn_k.weight", pf.idx_k->p, cfg.idx_dim, true);
         }
         if (!skip_indexer)
             layernorm_batch_kernel<<<T, 256, 0, stream>>>(
@@ -17571,16 +17559,24 @@ struct NanoRunner {
             pf.h_all->p, pf.x->p, ms.f32(p + "attn_norm.weight"), H, mc.rms_eps);
         const unsigned rq = mc.attn_heads * mc.head_dim, rk = mc.head_dim, rv = mc.head_dim;
         const unsigned ri = skip_indexer ? 0U : mc.idx_dim;
-        const auto &tq = ms.req(p + "attn_q.weight");
-        if ((tq.dtype == GgmlType::IU4_G64_SOA || tq.dtype == GgmlType::Q8_0_SOA) && (C == 2U || C == 4U || C == 8U)) {
-            const bool is_iu4 = (tq.dtype == GgmlType::IU4_G64_SOA);
-            if (is_iu4 && C == 8U && (H & 31U) == 0U) {
+        // A zero first span routes row zero directly to K in both fused kernels.
+        const unsigned q_rows = warm_accept ? 0U : rq;
+        const auto &tk = ms.req(p + "attn_k.weight");
+        const auto &tv = ms.req(p + "attn_v.weight");
+        const auto *tq = warm_accept ? nullptr : &ms.req(p + "attn_q.weight");
+        const auto *ti = skip_indexer ? nullptr : &ms.req(p + "indexer.attn_k.weight");
+        const bool same_dtype = (!tq || tq->dtype == tk.dtype) && tv.dtype == tk.dtype &&
+                                (!ti || ti->dtype == tk.dtype);
+        const bool is_iu4_attn = tk.dtype == GgmlType::IU4_G64_SOA;
+        if (same_dtype && (is_iu4_attn || tk.dtype == GgmlType::Q8_0_SOA) &&
+            (C == 2U || C == 4U || C == 8U)) {
+            if (is_iu4_attn && C == 8U && (H & 31U) == 0U) {
                 constexpr unsigned s8k = 8U * 64U * 17U * unsigned(sizeof(__half2));
-                matmat_soa_attn4_iu4_ktiled_cuda_kernel<16, 8, 64><<<(rq + rk + rv + ri + 15) / 16, 512, s8k, stream>>>(
-                    tq.dev->p, pf.attn_q->p, rq,
-                    ms.req(p + "attn_k.weight").dev->p, pf.attn_k->p, rk,
-                    ms.req(p + "attn_v.weight").dev->p, pf.attn_v->p, rv,
-                    ms.req(p + "indexer.attn_k.weight").dev->p, pf.idx_k->p, ri,
+                matmat_soa_attn4_iu4_ktiled_cuda_kernel<16, 8, 64><<<(q_rows + rk + rv + ri + 15) / 16, 512, s8k, stream>>>(
+                    tq ? tq->dev->p : nullptr, pf.attn_q->p, q_rows,
+                    tk.dev->p, pf.attn_k->p, rk,
+                    tv.dev->p, pf.attn_v->p, rv,
+                    ti ? ti->dev->p : nullptr, pf.idx_k->p, ri,
                     pf.x->p, H);
             } else {
                 auto launch = [&](auto iu4_tag, auto bm_tag) {
@@ -17588,14 +17584,14 @@ struct NanoRunner {
                     constexpr int kRpb = decltype(iu4_tag)::value ? 16 : 8;
                     if constexpr (decltype(iu4_tag)::value)
                         ensure_cuda_dyn_smem(matmat_soa_attn4_cuda_kernel<true, kRpb, decltype(bm_tag)::value>, h2_smem);
-                    matmat_soa_attn4_cuda_kernel<decltype(iu4_tag)::value, kRpb, decltype(bm_tag)::value><<<(rq + rk + rv + ri + kRpb - 1) / kRpb, kRpb * 32, h2_smem, stream>>>(
-                        tq.dev->p, pf.attn_q->p, rq,
-                        ms.req(p + "attn_k.weight").dev->p, pf.attn_k->p, rk,
-                        ms.req(p + "attn_v.weight").dev->p, pf.attn_v->p, rv,
-                        ms.req(p + "indexer.attn_k.weight").dev->p, pf.idx_k->p, ri,
+                    matmat_soa_attn4_cuda_kernel<decltype(iu4_tag)::value, kRpb, decltype(bm_tag)::value><<<(q_rows + rk + rv + ri + kRpb - 1) / kRpb, kRpb * 32, h2_smem, stream>>>(
+                        tq ? tq->dev->p : nullptr, pf.attn_q->p, q_rows,
+                        tk.dev->p, pf.attn_k->p, rk,
+                        tv.dev->p, pf.attn_v->p, rv,
+                        ti ? ti->dev->p : nullptr, pf.idx_k->p, ri,
                         pf.x->p, H);
                 };
-                if (is_iu4) {
+                if (is_iu4_attn) {
                     if (C == 2U) launch(std::true_type{}, std::integral_constant<int, 2>{});
                     else launch(std::true_type{}, std::integral_constant<int, 4>{});
                 } else {
@@ -17630,13 +17626,15 @@ struct NanoRunner {
         rmsnorm_batch_kernel<<<C, 256, 0, stream>>>(
             pf.h_all->p, pf.x->p, ms.f32(p + "ffn_norm.weight"), H, mc.rms_eps);
         const auto &tg = ms.req(p + "ffn_gate_inp.weight");
-        if ((tg.dtype == GgmlType::IU4_G64_SOA || tg.dtype == GgmlType::Q8_0_SOA) && (C == 2U || C == 4U || C == 8U)) {
+        const auto &td = ms.req(p + "ffn_latent_down.weight");
+        if (tg.dtype == td.dtype && (tg.dtype == GgmlType::IU4_G64_SOA || tg.dtype == GgmlType::Q8_0_SOA) &&
+            (C == 2U || C == 4U || C == 8U)) {
             const bool is_iu4 = (tg.dtype == GgmlType::IU4_G64_SOA);
             if (is_iu4 && C == 8U && (H & 31U) == 0U) {
                 constexpr unsigned s8k = 8U * 64U * 17U * unsigned(sizeof(__half2));
                 matmat_soa_pair_iu4_ktiled_cuda_kernel<8, 8, 64><<<(mc.experts + mc.latent + 7) / 8, 256, s8k, stream>>>(
                     tg.dev->p, pf.moe_logits->p, mc.experts,
-                    ms.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, mc.latent,
+                    td.dev->p, pf.moe_z->p, mc.latent,
                     pf.shortcut->p, H);
             } else {
                 auto launch = [&](auto iu4_tag, auto bm_tag) {
@@ -17644,7 +17642,7 @@ struct NanoRunner {
                         if (use_iu4_retile(4, H)) {
                             strix::core::iu4_retile::launch<4>(stream, pf.shortcut->p, H,
                                 {tg.dev->p, pf.moe_logits->p, mc.experts},
-                                {ms.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, mc.latent});
+                                {td.dev->p, pf.moe_z->p, mc.latent});
                             return;
                         }
                     }
@@ -17653,7 +17651,7 @@ struct NanoRunner {
                         ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, 8, decltype(bm_tag)::value>, h2_smem);
                     matmat_soa_pair_cuda_kernel<decltype(iu4_tag)::value, 8, decltype(bm_tag)::value><<<(mc.experts + mc.latent + 7) / 8, 256, h2_smem, stream>>>(
                         tg.dev->p, pf.moe_logits->p, mc.experts,
-                        ms.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, mc.latent,
+                        td.dev->p, pf.moe_z->p, mc.latent,
                         pf.shortcut->p, H);
                 };
                 if (is_iu4) {
