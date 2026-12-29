@@ -10,6 +10,7 @@
 #include "deepseek41/serve/ds41_cohort_samples.hpp"
 #include "replica_test_transport.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/proposal_depth.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/deployment.hpp"
 #include "strix/serve/final_logit_rows.hpp"
@@ -39,6 +40,7 @@
 #include <cstdint>
 #include <future>
 #include <iostream>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <optional>
@@ -2437,6 +2439,55 @@ void test_grouped_draft_preparation() {
     }
 }
 
+void test_ragged_binding() {
+    const auto bind = [](const char* value, unsigned ranks = 1U) {
+        constexpr auto key = "STRIX_COHORT_RAGGED_VERIFY";
+#ifdef _WIN32
+        check(_putenv_s(key, value ? value : "") == 0, "set ragged verify");
+#else
+        check((value ? setenv(key, value, 1) : unsetenv(key)) == 0, "set ragged verify");
+#endif
+        return ds::ds41_cohort_scheduling(draft_config(ranks)).ragged_verify;
+    };
+    check(!bind(nullptr) && !bind("0") && !bind("10") && !bind("1", 0U) && bind("1") && !bind(nullptr),
+          "ragged verify requires explicit opt-in and a drafter");
+}
+
+void test_ragged_verify() {
+    for (const auto n : {8U, 16U}) {
+        const double tried[]{10.0}, kept[]{9.0};
+        std::vector<sv::ProposalDepthLane> lanes(n, {tried, kept, 1U});
+        Rows rooms(n, 5U);
+        sv::CycleCost cost{100.0, 0.0};
+        check(sv::plan_ragged_verify(rooms, lanes, 2U * n, cost, 0.0, 0.8, 1.0) &&
+              rooms == Rows(n, 2U), "equal lanes share a uniform grant");
+        for (unsigned i = 0; i < n; ++i) rooms[i] = i % 6U;
+        const auto bounds = rooms;
+        check(sv::plan_ragged_verify(rooms, lanes, 5U * n, cost, 0.0, 0.8, 1.0) &&
+              rooms == bounds, "ragged grants honor K=0..5 including gated and terminal lanes");
+        // Each probability crosses 0.5 after exactly the indicated number of gains.
+        const double attempts[]{99.0};
+        const double successes[]{20, 60, 75, 82, 86, 88};
+        std::uint32_t spare = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            lanes[i] = {attempts, std::span(successes).subspan(bounds[i], 1U), 1U};
+            spare += bounds[i];
+        }
+        rooms.assign(n, 5U);
+        check(sv::plan_ragged_verify(rooms, lanes, spare, cost, 0.0, 0.0, 1.0) &&
+              rooms == bounds, "acceptance alone selects K=0..5 under one shared row cap");
+        std::vector<double> walls(2U * n, 1000.0);
+        walls[n - 1U] = 1.0;
+        cost.measured_verify_ms = walls;
+        check(sv::plan_ragged_verify(rooms, lanes, n, cost, 0.0, 0.8, 1.0) &&
+              rooms == Rows(n, 0U), "measured plain wall wins and preserves every anchor");
+        rooms = bounds;
+        lanes[1] = {};
+        check(!sv::plan_ragged_verify(rooms, lanes, n, cost, 0.0, 0.8, 1.0) &&
+              rooms == bounds, "cold lanes leave incumbent grants untouched");
+    }
+}
+
 void test_dynamic_slot_draft_gate() {
     // 1. Unit tests of shared SlotDraftGate math and subset selection.
     {
@@ -2590,7 +2641,7 @@ void test_dynamic_slot_draft_gate() {
         }
     };
 
-    const auto run_c8 = [&](std::uint32_t high_mask, bool gate_on, bool exact_sched) {
+    const auto run_c8 = [&](std::uint32_t high_mask, bool gate_on, bool exact_sched, bool ragged = false) {
         ControlledDraftOps ops(8U, high_mask);
         auto cfg = draft_config(1U);
         cfg.context_draft = false;
@@ -2600,6 +2651,7 @@ void test_dynamic_slot_draft_gate() {
         sched.learn_cost = false;
         sched.round_arms.enabled = false;
         sched.exact_schedule = exact_sched;
+        sched.ragged_verify = ragged;
         sched.device_draft_max_live = 0U;  // paid-draft gate test exercises 8 live lanes without the <=4 DSpark cap
         CohortDecoder dec(*backend, sched);
         dec.set_fake_clock(1.0);
@@ -2616,9 +2668,17 @@ void test_dynamic_slot_draft_gate() {
             check(r.error.empty() && r.ids == expected.at(static_cast<std::size_t>(r.id - 1U)),
                   "dynamic gate C8: emitted IDs equal exact solo reference");
         }
+        if (ragged && !exact_sched)
+            check(ops.commits > 0U, "ragged C8 rolls back rejected proposals");
         return std::tuple{ops.slot_drafts, ops.draft_calls, dec.physical_rows(),
                           dec.slot_draft_gate_admitted_lanes(), dec.slot_draft_gate_gated_lanes()};
     };
+
+    // DraftOps checks each committed prefix against the rolled-back target before the next draft.
+    const auto baseline = run_c8(0x0FU, false, false);
+    check(run_c8(0x0FU, false, false, true) != baseline, "ragged allocation changes mixed C8 work");
+    check(run_c8(0x0FU, false, true, true) == run_c8(0x0FU, false, true),
+          "exact schedule bypasses ragged allocation");
 
     // Mixed C8: slots 0..3 high acceptance (0x0F), slots 4..7 low acceptance.
     {
@@ -3271,6 +3331,8 @@ void test_ds41_lane_draft_live_price_verify() {
 
 int main() {
     test_ds41_lane_draft_live_price_verify();
+    test_ragged_binding();
+    test_ragged_verify();
     test_dynamic_slot_draft_gate();
     test_source_aware_draft_gate();
     test_ds41_lookup_limits_and_batched_proposals();

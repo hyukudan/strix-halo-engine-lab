@@ -1407,6 +1407,7 @@ struct CohortConfig {
     // Price no-rider packed draft rounds by physical rows and context: the rows bought stay inside
     // max_draft_by_live and the packed verify capacity (pricing never reopens a declined depth).
     bool price_mixed_rows = false;
+    bool ragged_verify = false;  // Opt-in C8/C16 dynamic proposal allocation.
     // Measure complete greedy rounds at each decoding width and context band
     // and choose the draft depth before asking a batched drafter for work.
     // STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH=0/1 overrides the engine's setting.

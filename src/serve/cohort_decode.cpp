@@ -5896,8 +5896,17 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         auto& lanes = round.proposal_depth_lanes;
         lanes.clear();
         for (const Lane* lane : run) lanes.push_back({lane->tried, lane->kept, lane->last_draft_depth});
-        round.proposal_depth.plan(rooms, lanes, spare, decode_passes_, row_cost, config_.accept_prior, config_.accept_weight,
-                                  forced_round, fixed_min);
+        const bool ragged = config_.ragged_verify && !config_.exact_schedule && !config_.deterministic_mixed_rounds &&
+            !forced_round && !fixed_k && !bound_depth && !wide_round && !full_round_price && !spec_floored &&
+            !co_forward && riders.empty() && prompt_rows == 0U && !schedule &&
+            std::ranges::all_of(run, [](const Lane* lane) { return !lane->sampler && !lane->request.selection; }) &&
+            plan_ragged_verify(rooms, lanes, spare, row_cost, base_row_cost.draft_row_ms,
+                               config_.accept_prior, config_.accept_weight);
+        if (!ragged)
+            round.proposal_depth.plan(rooms, lanes, spare, decode_passes_, row_cost, config_.accept_prior,
+                                      config_.accept_weight, forced_round, fixed_min);
+        else
+            lane_cost_reason = "ragged-verify";
         if (apply_slot_gate) {
             std::uint32_t used_draft_rows = 0U;
             for (const auto r : rooms) used_draft_rows += r;
