@@ -54,6 +54,15 @@ def fixture(root, block, fmt, rank):
     logits = model(taps, torch.tensor([0, 36]))
     path.with_suffix(".ref").write_bytes(taps.numpy().tobytes() + logits.numpy().tobytes())
     if (block, fmt, rank) == (4, "fp16", 19):
+        a.live_align = True
+        export(root / "live", model.state_dict(), a, fmt)
+        window = torch.tensor([[0, 36, 1, 2, 3], [36, 0, 1, 2, 3]])
+        live = model(taps, window, live_align=True)
+        (root / "live.ref").write_bytes(live.argmax(-1).int().numpy().tobytes())
+        for label, arch, flag in (("legacy-live", "DFlashBlockDrafter", True),
+                                  ("live-legacy", "DFlashBlockDrafterLA", False)):
+            bad = dict(manifest, arch_id=arch, live_align=flag)
+            (root / ("bad-" + label)).write_bytes(sealed(bad) + data[8192:])
         for key, value in dict(arch_id="Gru1536L2Factorized512", block_size=5, width=41,
                                layers=0, vocab=38, vocab_rank=4294967295, teacher_dim=0,
                                heads=4, version=1, magic="BADMAGIC").items():

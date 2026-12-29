@@ -81,7 +81,8 @@ def export(path, state, a, fmt):
             pad = bytes(-f.tell() % 256)
             f.write(pad)
             digest.update(pad)
-        manifest = dict(magic="NANODRFT", version=2, arch_id="DFlashBlockDrafter",
+        arch_id = "DFlashBlockDrafterLA" if getattr(a, "live_align", False) else "DFlashBlockDrafter"
+        manifest = dict(magic="NANODRFT", version=2, arch_id=arch_id,
                         alignment=256, byte_order="little", order="C", format=fmt,
                         file_bytes=f.tell(), tensors=table, sha256=digest.hexdigest(),
                         header_sha256="0" * 64, output_weight="embedding.weight",
@@ -102,7 +103,7 @@ def export(path, state, a, fmt):
 
 def captures(a):
     if a.smoke:
-        tokens = torch.arange(a.block_size + 1)[None] + 1
+        tokens = torch.arange(a.block_size + 1 + int(a.live_align))[None] + 1
         ids = (tokens[..., None] + torch.arange(1, a.top_k + 1)) % a.vocab
         shards = [dict(tokens=tokens, hidden=torch.randn(1, tokens.size(1), 3, a.teacher_dim),
                        top_ids=ids, top_logits=-torch.arange(a.top_k).float().expand_as(ids))]
@@ -156,7 +157,7 @@ def train(a):
         total = 0.
         for _ in range(a.grad_accum):
             taps, inputs, ids, scores, targets = (x.to(a.device) for x in data.batch(rng))
-            loss = parallel_loss(model(taps, inputs), targets, ids=ids, scores=scores,
+            loss = parallel_loss(model(taps, inputs, live_align=a.live_align), targets, ids=ids, scores=scores,
                                  kl_weight=.7, kl_temp=a.kl_temp, fredraft=a.fredraft,
                                  eal_weight=a.eal_weight) / a.grad_accum
             loss.backward()
@@ -189,6 +190,7 @@ def main():
     p.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     p.add_argument("--block-size", type=int, choices=(4, 8), default=4)
     p.add_argument("--lr-schedule", choices=("constant", "cosine"), default="constant")
+    p.add_argument("--live-align", action="store_true", help="train and export one-pass DFlash v14")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--fredraft", action="store_true")
     p.add_argument("--export", choices=("both", "none", "fp16", "mxfp4"), default="both")
@@ -210,10 +212,10 @@ def main():
             or not 0 <= a.ema_decay < 1 or not 0 < a.lr < math.inf
             or not 0 < a.kl_temp < math.inf or not 0 <= a.eal_weight < math.inf):
         p.error("invalid training settings (hidden must be divisible by 8, rank 0 means full)")
-    vars(a).update(depth=a.block_size, anchors=1, live_align=False, min_anchor=0,
+    vars(a).update(depth=a.block_size, anchors=1, min_anchor=0,
                    max_anchor=None, on_policy=.35, min_lr_ratio=.1)
     if a.smoke:
-        if a.device != "cpu" or a.vocab <= a.block_size + 1:
+        if a.device != "cpu" or a.vocab <= a.block_size + 1 + int(a.live_align):
             p.error("smoke requires CPU and vocab > block_size + 1")
         vars(a).update(teacher_dim=12, top_k=4, eos=-1, pad=-1)
     if a.out is None:

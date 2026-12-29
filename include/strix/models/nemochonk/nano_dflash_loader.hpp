@@ -16,8 +16,9 @@ using nano_draft_v2::Format;
 using nano_draft_v2::Tensor;
 
 struct Header {
-    // v13 uses an anchor pass. Before admitting v14 (live_align=True), require a
-    // distinct bundle identity and verify the first proposal on CPU, CUDA and HIP.
+    // Identical tensor layouts. Only the sealed architecture ID selects alignment.
+    static constexpr std::string_view live_arch_id = "DFlashBlockDrafterLA";
+    bool live_align = false;
     static constexpr std::string_view arch_id = "DFlashBlockDrafter";
     static constexpr unsigned heads = 8;
     Format format;
@@ -87,7 +88,8 @@ inline Header parse_header(std::span<const char> bytes, std::uint64_t file_bytes
     Header h{};
     h.file_bytes = file_bytes;
     c.expect(R"({"alignment":256,"arch_id":")");
-    c.expect(Header::arch_id);
+    h.live_align = c.take(Header::live_arch_id);
+    if (!h.live_align) c.expect(Header::arch_id);
     c.expect(R"(","block_size":)");
     h.block_size = c.dimension();
     require(h.block_size == 4 || h.block_size == 8, "invalid DFlash block size");

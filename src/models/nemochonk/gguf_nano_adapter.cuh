@@ -10745,6 +10745,16 @@ struct EagleDraft {
     std::unique_ptr<strix::models::nemochonk::NanoHostDraft> host;
     std::vector<float> taps;
 #endif
+    const df::DFlashView& block_view() const {
+#ifdef __HIPCC__
+        return device_block->v;
+#else
+        return flash->v;
+#endif
+    }
+    bool needs_anchor() const { return block && block_view().needs_anchor(); }
+    const float* proposal_taps() const { return block_view().proposal_taps(seed.p, rows.p); }
+
     bool block = false;
     bool verifying_block = false;
     DecodeGraph anchor_graph;
@@ -15878,7 +15888,7 @@ struct NanoRunner {
         });
     }
 
-    // DFlash was trained on taps[t] and token[t] predicting t+1..t+4.
+    // DFlash v13 was trained on taps[t] and token[t] predicting t+1..t+4.
     // Consume pending once and keep its target ID and rollback row before
     // running the block. GRU instead uses taps[t-1] and both tokens.
     void dflash_anchor() {
@@ -16479,14 +16489,14 @@ struct NanoRunner {
         const float *prev_h_ptr = mtp_prev_h.p;
 #ifdef __HIPCC__
         if (eagle && eagle->block) {
-            eagle->device_block->propose(eagle->rows.p, d_token_id.p, d_draft_ids.p, stream);
+            eagle->device_block->propose(eagle->proposal_taps(), d_token_id.p, d_draft_ids.p, stream);
 #else
         if (eagle && (eagle->flash || eagle->host)) {
             if (eagle->flash)
-                eagle->flash->launch(eagle->rows.p, d_token_id.p, d_draft_ids.p, K, stream);
+                eagle->flash->launch(eagle->proposal_taps(), d_token_id.p, d_draft_ids.p, K, stream);
             if (spec_timing) spec_timing->mark(1, stream);
 #endif
-            if (eagle->block) {
+            if (eagle->needs_anchor()) {
                 gpu::check(STRIX_GN_API(MemcpyAsync)(pf.d_tok_ids->p, d_draft_ids.p, K * sizeof(unsigned),
                                            STRIX_GN_API(MemcpyDeviceToDevice), stream));
                 mtp_inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.p, d_mtp_pos[5].p, 2U);
@@ -18679,7 +18689,7 @@ inline int run_main(int argc, char **argv) {
         const double chunk_t0 = profile_prefill ? std::chrono::duration<double>(Clock::now() - p0).count() : 0.0;
         runner.override_active = !runner.embed_overrides.empty();
         runner.active_override_pos0 = pos;
-        if (use_external && !use_dflash && off + t == prompt.size()) runner.forward_eagle(t, runner.d_pos.p, false);
+        if (use_external && !runner.eagle->needs_anchor() && off + t == prompt.size()) runner.forward_eagle(t, runner.d_pos.p, false);
         else
             runner.forward_batch_device(t, runner.d_pos.p, false);
         runner.override_active = false;
@@ -19034,7 +19044,8 @@ inline int run_main(int argc, char **argv) {
         runner.ensure_gdp_snaps(mtp_draft + 1);
         unsigned h_draft[5]{}, h_target[6]{};
         strix::spec::Eagle3VerifyState overlay(generated.size(), max_tokens, set.cfg.eos_id);
-        if (use_external && !use_dflash)
+        const bool separate_anchor = use_external && runner.eagle->needs_anchor();
+        if (use_external && !separate_anchor)
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.eagle->d_prev_token.p, &prompt.back(), sizeof(unsigned),
                                        STRIX_GN_API(MemcpyHostToDevice), runner.stream));
         strix::spec::AdaptiveMtpConfig ap_cfg;
@@ -19074,19 +19085,21 @@ inline int run_main(int argc, char **argv) {
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos_m1, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyHostToDevice), runner.stream));
 #ifdef __HIPCC__
-            if (use_dflash) {
+            if (separate_anchor) {
                 runner.dflash_anchor();
                 gpu::check(hipMemcpyAsync(h_target, runner.d_batch_best_id.p, sizeof(unsigned),
                                           hipMemcpyDeviceToHost, runner.stream));
             }
 #else
-            if (use_dflash) {
+            if (separate_anchor) {
                 if (spec_timing) runner.spec_timing->mark(3, runner.stream);
                 runner.dflash_anchor();
                 // Preserve the anchor before verification reuses the argmax buffer.
                 // Return it with the proposals after replay, avoiding a pageable host sync.
                 gpu::check(cudaMemcpyAsync(runner.d_draft_ids.p + K, runner.d_batch_best_id.p,
                                            sizeof(unsigned), cudaMemcpyDeviceToDevice, runner.stream));
+                if (spec_timing) runner.spec_timing->mark(0, runner.stream);
+            } else if (use_dflash) {
                 if (spec_timing) runner.spec_timing->mark(0, runner.stream);
             } else if (use_external && runner.eagle->host) {
                 auto& draft = *runner.eagle;
@@ -19128,24 +19141,24 @@ inline int run_main(int argc, char **argv) {
             unsigned draft_count = K;
 #ifndef __HIPCC__
             // Only CUDA stages the anchor in slot K. HIP already copied it to h_target[0].
-            draft_count += unsigned(use_dflash);
+            draft_count += unsigned(separate_anchor);
 #endif
             gpu::check(STRIX_GN_API(MemcpyAsync)(h_draft, runner.d_draft_ids.p,
                                                  draft_count * sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
-            gpu::check(STRIX_GN_API(MemcpyAsync)(h_target + unsigned(use_dflash), runner.d_batch_best_id.p,
-                                                 (K + 1 - unsigned(use_dflash)) * sizeof(unsigned),
+            gpu::check(STRIX_GN_API(MemcpyAsync)(h_target + unsigned(separate_anchor), runner.d_batch_best_id.p,
+                                                 (K + 1 - unsigned(separate_anchor)) * sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
 #ifndef __HIPCC__
-            if (use_dflash) h_target[0] = h_draft[K];
+            if (separate_anchor) h_target[0] = h_draft[K];
 #endif
             if (bad) throw std::runtime_error("non-finite logits during MTP verify");
 
 #ifndef __HIPCC__
-            if (spec_timing) runner.spec_timing->collect(use_dflash);
+            if (spec_timing) runner.spec_timing->collect(separate_anchor);
 #endif
             unsigned accepted = 0;
             if (use_external) {
@@ -19184,7 +19197,7 @@ inline int run_main(int argc, char **argv) {
                 last_progress_gen = generated.size();
             }
             if (accepted < K) runner.restore_gdp_snap(accepted);
-            if (use_dflash) {
+            if (separate_anchor) {
                 pos += accepted + 1;
                 continue;
             }
