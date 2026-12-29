@@ -20,7 +20,54 @@ static void rejected(std::string_view path, std::string_view body, std::string_v
     }
 }
 
+static void worker_dispatch() {
+    MediaWorkerHooks worker;
+    const auto send = [&](std::string_view path, std::string_view body) {
+        return worker.dispatch(path, strix::serve::parse_json_unique(body));
+    };
+    for (const auto path : {images, videos}) {
+        try {
+            (void)send(path, "{}");
+            assert(false);
+        } catch (const Error& e) {
+            assert(e.status == 501 && e.code == "h3_worker_unavailable");
+        }
+    }
+
+    int calls = 0;
+    worker.generate = [&](const Options& o) {
+        ++calls;
+        if (o.model == "busy") throw Error("model", "Worker busy", 503, "worker_busy");
+        if (o.video) {
+            assert(o.prompt == "sunrise" && o.seed == 0);
+            return strix::serve::Json(o.cuda ? "cuda clip" : "clip");
+        }
+        assert(o.cuda && !o.png && !o.vae && o.warmup == 0 && o.seed == 0);
+        return strix::serve::Json("image");
+    };
+    assert(send(images, R"({"backend":"cuda","vae_id":"v","vae":false,"png":false,"warmup":0,"seed":0})").as_string() == "image");
+    assert(send(videos, R"({"prompt":"sunrise","seed":0})").as_string() == "clip");
+    try {
+        (void)send(images, R"({"model":"busy"})");
+        assert(false);
+    } catch (const Error& e) {
+        assert(e.status == 503 && e.param == "model" && e.code == "worker_busy");
+        assert(std::string_view(e.what()) == "Worker busy");
+    }
+    constexpr auto cuda_clip = R"({"backend":"cuda","prompt":"sunrise","seed":0})";
+    try {
+        (void)send(videos, cuda_clip);
+        assert(false);
+    } catch (const Error& e) {
+        assert(e.status == 501 && e.code == "unsupported_cuda_video");
+    }
+    assert(calls == 3);
+    worker.supports_cuda_video = true;
+    assert(send(videos, cuda_clip).as_string() == "cuda clip" && calls == 4);
+}
+
 int main() {
+    worker_dispatch();
     const auto hip = request(images, "{}");
     assert(!hip.video && !hip.cuda && hip.width == 1024 && hip.height == 1024 && hip.seed == 42);
     assert(hip.eager_prepare && hip.vae_parallel && hip.te_cache && hip.decoder == "fp16");

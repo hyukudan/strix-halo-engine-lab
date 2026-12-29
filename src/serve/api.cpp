@@ -4021,13 +4021,14 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
         }
         if (h3_route) {
             try {
-                (void)h3::http::resolve(request.path, body);
+                const auto result = impl.config.media_worker.dispatch(request.path, body);
+                response.send(200, "application/json", result.dump());
+                return;
             } catch (const h3::http::Error& e) {
-                throw ApiError(e.status, e.status == 400 ? "invalid_request_error" : "not_implemented_error",
-                               e.what(), e.param, e.code);
+                const char* type = e.status == 501 ? "not_implemented_error" :
+                                   e.status >= 500 ? "server_error" : "invalid_request_error";
+                throw ApiError(e.status, type, e.what(), e.param, e.code);
             }
-            throw ApiError(501, "not_implemented_error", "No H3 generation worker is attached",
-                           {}, "h3_worker_unavailable");
         }
         const bool token_route = request.path=="/v1/chat/completions" || request.path=="/v1/completions" ||
             request.path=="/v1/messages" || request.path=="/v1/messages/count_tokens" || request.path=="/v1/responses" ||
