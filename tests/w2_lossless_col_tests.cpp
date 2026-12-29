@@ -1,3 +1,4 @@
+#include <strix/moe/w2_col_readers.hpp>
 #include <strix/moe/w2_lossless_col.hpp>
 
 #include <bit>
@@ -97,7 +98,91 @@ static void test_s2() {
     }
 }
 
+
+template<bool S2, bool List>
+static void check_reader(const W2LosslessColLayout& col, const std::uint8_t* weights,
+                         NzView nz, unsigned slot, std::span<const float> x,
+                         std::span<const float> reference) {
+    auto cursor = W2NzCursor::begin<List>(nz, slot, x.size());
+    std::vector<float> y(col.out_dim);
+    for (std::size_t k = 0; k < x.size(); k += 32) {
+        unsigned mask = cursor.mask(k);
+        while (mask) {
+            const auto j = k + static_cast<unsigned>(std::countr_zero(mask));
+            mask &= mask - 1;
+            if (x[j] == 0) continue;
+            for (std::size_t d = 0; d < y.size(); ++d) {
+                const auto pair = weights[col.codes_column(1, j) + d / 2];
+                const auto nibble = static_cast<std::uint8_t>((pair >> (4 * (d % 2))) & 15U);
+                const auto scale = w2_scale<S2>(weights + col.codes_bytes, col.num_experts,
+                    x.size() / 32, y.size(), 1, k / 32, d);
+                const float w = e2m1_nibble_to_fp32(nibble) * e8m0_to_fp32(scale);
+                y[d] += w * x[j];
+            }
+        }
+    }
+    for (std::size_t d = 0; d < y.size(); ++d)
+        check(std::bit_cast<std::uint32_t>(y[d]) == std::bit_cast<std::uint32_t>(reference[d]),
+              "W2 reader changed dot bits");
+}
+
+static void test_s2_list() {
+    constexpr unsigned mid = 17 * 32, width = 162;
+    const W2LosslessColLayout col(2, mid, width);
+    std::mt19937 rng(113);
+    std::vector<std::uint8_t> data(col.total_bytes);
+    for (auto& b : data) b = static_cast<std::uint8_t>(rng());
+    for (unsigned e = 0; e < 2; ++e)
+        for (unsigned g = 0; g < mid / 32; ++g)
+            for (unsigned d = 0; d < width; ++d)
+                data[col.scales_column(e, g) + d] = static_cast<std::uint8_t>(
+                    d == 0 ? 0 : 120 + (g + d + e) % (d % 8 ? 13 : 4));
+    // Check special bytes separately from the finite dot contract.
+    data[col.scales_column(0, 0)] = 255;
+    const auto packed = pack_s2(col, data);
+    check(w2_scale<true>(packed.bytes.data() + col.codes_bytes, 2, mid / 32, width, 0, 0, 0) == 255,
+          "raw scale 255 lost");
+    check(packed.layout.exceptions > 256, "need multi-byte exception ordinals");
+    for (unsigned m : {1U, 2U, 4U, 8U, 16U, 31U, 32U}) {
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            std::vector<float> x(m * mid, -0.0F);
+            std::vector<unsigned> rows(m, 1);
+            std::vector<std::uint16_t> idx(2 * mid);
+            std::uint16_t count[2] = {};
+            for (unsigned k = 0; k < mid; ++k) {
+                bool live = false;
+                for (unsigned t = 0; t < m; ++t) {
+                    if (mode == 1 || (mode >= 2 && (k == mid - 1 || (k + 37 * t) % 97 == 0))) {
+                        x[t * mid + k] = static_cast<float>(1 + rng() % 999) / 137.0F;
+                        live = true;
+                    }
+                }
+                if (live) idx[mid + count[1]++] = static_cast<std::uint16_t>(k);
+            }
+            if (mode == 3) count[1] = mid + 1; // overflow sentinel
+            const NzView nz{idx.data(), count, rows.data(), mid};
+            auto cursor = W2NzCursor::begin<true>(nz, m - 1, mid);
+            for (unsigned k = 0; k < mid; k += 32) {
+                unsigned expected = mode == 3 ? ~0U : 0U;
+                for (unsigned j = 0; j < 32; ++j)
+                    for (unsigned t = 0; t < m; ++t)
+                        if (x[t * mid + k + j] != 0) expected |= 1U << j;
+                check(cursor.mask(k) == expected, "wrong list union or fallback");
+            }
+            for (unsigned t = 0; t < m; ++t) {
+                const std::span<const float> row(x.data() + t * mid, mid);
+                const auto ref = sparse_w2_lossless_col_dot(col, data, 1, row);
+                check_reader<false, false>(col, data.data(), nz, t, row, ref);
+                check_reader<true, false>(col, packed.bytes.data(), nz, t, row, ref);
+                check_reader<false, true>(col, data.data(), nz, t, row, ref);
+                check_reader<true, true>(col, packed.bytes.data(), nz, t, row, ref);
+            }
+        }
+    }
+}
+
 int main() {
+    test_s2_list();
     test_s2();
     // Five blocks allow exactly 80% zeros. Six outputs exercise non-block-aligned rows.
     constexpr std::size_t experts = 3, mid = 160, out = 6;
