@@ -49,6 +49,22 @@ int main() {
     }
     check(refused, "exact row cap", slots);
 
+    // Discovery can select a sidecar even though the HTTP cohort is plain-only.
+    static_assert(launch::http_mtp_eligible("turbo", 2, false, true));
+    static_assert(!launch::http_multislot_k1_supported);
+    launch::validate_http_mtp(1, true);
+    launch::validate_http_mtp(2, false);
+    refused = false;
+    try {
+        launch::validate_http_mtp(2, true);
+    } catch (const std::invalid_argument& e) {
+        const std::string message(e.what());
+        refused = message.find("no device drafts") != std::string::npos &&
+                  message.find("--slots 1") != std::string::npos &&
+                  message.find("--target-only") != std::string::npos;
+    }
+    check(refused, "multislot HTTP sidecar refusal", 2);
+
     // Align the match length for this fixture. The scheduler includes pending,
     // while the KV-aligned ring ends immediately before it.
     strix::serve::CohortNgramAdapter cohort(slots, 64, strix::lookup::history_copy_anchor);
