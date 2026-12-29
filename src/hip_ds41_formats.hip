@@ -11,6 +11,7 @@
 #include "ops/a8/a8_quant_device.hpp"  // shared A8 group (quantize_a8_kernel)
 #include "strix/ds41_scalar_codecs.hpp"
 
+#include <cstdio>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include "strix/levers.hpp"
@@ -1870,7 +1871,9 @@ void tp_down_rows(const RoutesProductView& view, const TpDownShape& s, hipStream
 }
 // The expert-TP down in the form above; false (nothing launched) when the flag is off or the shape is not 1152 wide.
 bool tp_down(const RoutesProductView& view, bool packed, hipStream_t stream) {
-    if (moe_kernel_tuning().tp_down <= 0 || view.width != tp_down_width) return false;
+    const auto& tuning = moe_kernel_tuning();
+    if (!expert_tp::admit_tp_down(tuning.tp_down, view.width, view.routes.max_rows, tuning.tp_down_max_rows))
+        return false;
     const auto s = tp_down_shape();
     if (mall_q2_nt_selected(WeightFormat::q2_k)) {
         if (packed) tp_down_rows<true, true>(view, s, stream);
@@ -2007,6 +2010,11 @@ MoeKernelTuning& moe_kernel_tuning() {
         read("STRIX_DS41_EXPERT_ROWS_FORM", t.rows_form);
         read("STRIX_DS41_TP_DOWN", t.tp_down);
         read("STRIX_DS41_TP_DOWN_FORM", t.tp_down_form);
+        t.tp_down_max_rows = ::strix::envcfg::number<std::uint32_t>("STRIX_DS41_TP_DOWN_MAX_ROWS", 0U, 0U,
+                                                                    route_entry_max_rows);
+        if (t.tp_down_max_rows != 0U)
+            std::fprintf(stderr, "ds41 TP down: enabled=%d width=%u max_rows=%u\n",
+                         t.tp_down > 0, expert_tp::half, t.tp_down_max_rows);
         return t;
     }();
     return tuning;

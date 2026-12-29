@@ -242,6 +242,7 @@ The separate BatchForward rot-lut dense binding requires six-bit sites.
 | step rows (`[drafter.policy] default_rows` in the model TOML) | 8 rows per `BatchForward` step over every request (one request's segment, a DSpark window included, stays at 8); `forward_rows = 16` is the widest qualified step ([explicit widths](batch-rows16.md)) | `STRIX_DS41_BATCH_ROWS16=1` (16 rows) | 16 rows: bit-exact, served C8 FAST about 3 % slower (the drafter runs for all eight requests, few windows bought); B=1 equal |
 | `STRIX_DS41_BATCH_SEGMENTS` | on (any step row count) | `=0` | batch N=8 +9 % |
 | `STRIX_DS41_TP_DOWN` | on (the expert-TP down, width 1152 only) | `=0` | R6 window -3 %, batch N=8 +1.6 % |
+| `STRIX_DS41_TP_DOWN_MAX_ROWS` | 0 (uncapped) | `=0` | 1–64 inclusive launch row limit. With 6, R6 remains eligible and R8/R16 use the ordinary down path. The TP_DOWN off switch wins. |
 | `STRIX_DS41_EXPERT_ROWS` | on: routed IQ2_XXS gate/up and Q2_K down hold every weight group of a wave in registers across the staged-row parts | `=0` | same bits (rank in-process ABA, both ranks: R1 tokens + logits slice, window tokens, attention state). EP decode (the serve identity): R1 -0.16 % [-0.060, -0.031 ms], R6 -1.43 % [-1.001, -0.524 ms], 4/4 faster; expert-TP decode: R1 +0.03 % (neutral), R6 -0.39 % (3/3 faster) |
 | `STRIX_DS41_SERVE_SCHED` | `interleave` | `=off` | 8K prompt under load: decode stall <= 1 s instead of ~13 s (its own TTFT about doubles) |
 | serve `--dspark-ranks` | 2 (a drafter on each rank) | `--dspark-ranks 1` | |
@@ -479,6 +480,12 @@ default. `STRIX_DS41_COHORT_SAMPLE_BATCH=1` on both ranks batches a round's
 sampled rows and each sampled window into one gather, one sampler call and one
 publish ([details](../../engine/scheduling/multi-request-cohort.md)); it stays
 opt-in until its device check is recorded.
+For C=16 trials restart both ranks with matching settings. Check the
+`ds41 TP down` line for a nonzero cap. The cap applies before tiling to the
+physical launch row bound, which can be smaller than the logical slot count.
+For sampled traffic check `cohort_sample_batch` in the effective configuration
+and the `cohort sampled rows` startup line. The rank handshake checks agreement.
+Native decode and greedy selection do not use batched sampling.
 The shared text route accepts up to 64 logical slots. When there are more slots
 than physical rows, the scheduler rotates through the ready lanes in bounded
 passes. The batch CLI uses the same physical limit when splitting a wide cohort.
@@ -622,7 +629,9 @@ See the [transport routing guide](../../coord/transport-routing.md).
   waits only for its own RX slot. A row's half sum reads only its own routes, and the combine is elementwise, so the
   sums and their order are unchanged (EXACT). Both ranks agree on K at load; a mismatch keeps one message and the
   startup line `ds41 decode half-sum chunks` reports requested and effective values. Other exchange routes keep one
-  message. The predicted C8/C16 gain is not measured yet, so the lever stays opt-in until an interleaved pair A/B with
+  message. Check `ds41 decode xport` for the effective Channel and f32 wire.
+Packed wire ignores K. For a 16-row launch try K=2 then K=4 separately.
+Each launch uses at most one chunk per active row. The predicted C8/C16 gain is not measured yet, so the lever stays opt-in until an interleaved pair A/B with
   identical ids and logits gives a receipt.
 - `STRIX_DS41_HALF_SUM_DUAL=1` (experimental, default off) launches both routed halves together for local
   single-row BatchForward with a replicated shared expert and no pipeline split. Both outputs retain their
