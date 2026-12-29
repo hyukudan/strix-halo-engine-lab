@@ -1,6 +1,7 @@
 #pragma once
 
 #ifdef __HIPCC__
+#include "strix/core/iu4_gdp6.cuh"
 #include "strix/numeric/f16_bits.hpp"
 #endif
 #include <cstdint>
@@ -15,6 +16,36 @@ struct Projection {
 };
 
 #ifdef __HIPCC__
+inline constexpr bool direct_bm1_shape(unsigned rows, unsigned k) {
+    return rows >= 3072U && rows % 2U == 0 && (k == 3072U || k == 4096U);
+}
+
+// Each wave reuses both float4s per word across two adjacent rows.
+static __global__ void direct_bm1(Projection p, const float *x, unsigned k, float clamp) {
+    const unsigned lane = threadIdx.x % 32U;
+    const unsigned row = 2U * ((blockIdx.x * blockDim.x + threadIdx.x) / 32U);
+    if (row >= p.rows) return;
+    float sum[2][1]{};
+    iu4_gdp6::lane_dot_fp32<1, true>({p.weights, p.output, p.rows}, row, k, lane, x, sum);
+#pragma unroll
+    for (unsigned i = 0; i < 2; ++i) {
+        float v = act_q8_1::warp_sum32(sum[i][0]);
+        if (lane == 0) {
+            if (clamp >= 0.f) {
+                v = fmaxf(v, 0.f);
+                if (clamp > 0.f) v = clamp * tanhf(v / clamp);
+                v *= v;
+            }
+            p.output[row + i] = v;
+        }
+    }
+}
+
+inline void launch_direct_bm1(act_q8_1::stream_t stream, const float *x, unsigned k,
+                              Projection p, float clamp) {
+    direct_bm1<<<(p.rows + 7U) / 8U, 128, 0, stream>>>(p, x, k, clamp);
+}
+
 // Fast branchless signed 4-bit decode using arithmetic shift: (int(u << s)) >> 28
 // 8 nibbles -> 2 float4s (hoisted outside BM loop!)
 __device__ __forceinline__ void decode_i4x8(std::uint32_t packed, float4 &wa, float4 &wb) {
