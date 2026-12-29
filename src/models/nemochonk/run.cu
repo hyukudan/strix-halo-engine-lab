@@ -1131,13 +1131,24 @@ int main(int argc, char **argv) try {
             if (dids.size() > max_prompt_len) max_prompt_len = dids.size();
         }
     }
-    const size_t mtp_kv_spare = (!target_only && depth_set) ? std::min<size_t>(depth, 3U) : 0U;
+    const unsigned requested_mtp_k = (!target_only && depth_set) ? depth : 0U;
+    unsigned mtp_kv_spare = std::min(requested_mtp_k, 3U);
+    bool budget_mtp = depth != 0U;
+#ifdef __HIPCC__
+    const bool use_multislot = concurrency > 1U;
+    const unsigned max_k = concurrency == 1U ? 3U : concurrency == 2U ? 2U : concurrency == 4U ? 1U : 0U;
+    const unsigned eff_mtp_k = std::min(requested_mtp_k, max_k);
+    if (use_fast && !force_reference) {
+        mtp_kv_spare = eff_mtp_k;
+        budget_mtp = eff_mtp_k != 0U;
+    }
+#endif
     size_t cap = max_prompt_len + size_t(count) + mtp_kv_spare;
     if (!probe.empty())
         cap = mtp_probe ? 3 : 2;
     constexpr size_t gib = 1ULL << 30;
     // Leave space for streamed matrices, recurrent state, workspaces and metadata.
-    size_t state = gib + cap * (12 * 660 + (depth ? 2180 : 0));
+    size_t state = gib + cap * (12 * 660 + (budget_mtp ? 2180 : 0));
 #ifndef __HIPCC__
     if (screened && probe.empty())
         state += gpu::ScreenedHead::device_bytes(262144, D, core::screened_head_plan::plane_bits());
@@ -1191,8 +1202,11 @@ int main(int argc, char **argv) try {
         const auto dfmt = flash_fast::parse_dense_format(dense_fmt_str);
         const auto hfmt = flash_fast::parse_head_format(head_fmt_str, dfmt);
 
-        const unsigned requested_mtp_k = (!target_only && depth_set) ? depth : 0U;
-        const unsigned mtp_k = std::min<unsigned>(requested_mtp_k, 3U);
+        if (eff_mtp_k != requested_mtp_k) {
+            std::cerr << "flash_fast: clamping MTP K from requested " << requested_mtp_k
+                      << " to effective " << eff_mtp_k
+                      << " for concurrency=" << concurrency << "\n";
+        }
         if (concurrency > flash_fast::FlashFastRunner::max_supported_bm()) {
             throw std::invalid_argument(
                 "--concurrency " + std::to_string(concurrency) +
@@ -1203,7 +1217,7 @@ int main(int argc, char **argv) try {
         using FastClock = std::chrono::steady_clock;
         const auto load_t0 = FastClock::now();
         flash_fast::FlashFastRunner fast_model(root, layer_paths, rl, dfmt, hfmt, fast_hip_graphs,
-                                               unsigned(cap), rank, world, pat, mtp_k, allow_iu4_screen);
+                                               unsigned(cap), rank, world, pat, eff_mtp_k, allow_iu4_screen);
         if (!rot_lut_dir.empty()) {
             std::vector<std::string> rot_lut_paths;
             rot_lut_paths.reserve(36U);
@@ -1433,7 +1447,7 @@ int main(int argc, char **argv) try {
         } else {
             for (std::size_t ti = 0; ti < ids.size(); ++ti) {
                 fast_model.forward_token(ids[ti], exchange_fn);
-                if (mtp_k > 0 && fast_model.has_mtp() && ti + 1U < ids.size()) {
+                if (eff_mtp_k > 0 && fast_model.has_mtp() && ti + 1U < ids.size()) {
                     fast_model.warm_mtp_kv_single(fast_model.hidden_ptr(), ids[ti + 1U]);
                 }
             }
@@ -1453,24 +1467,14 @@ int main(int argc, char **argv) try {
 #endif
         const std::uint64_t hdig = digest ? fast_model.hidden_digest() : 0ULL;
 
-        // Decode (pure AR when mtp_k == 0, speculative MTP K=1..3 verify when mtp_k > 0)
-        // Multi-slot batched decode when concurrency > 1 (C=2 K=0..2, C=4 K=0..1, C=8 K=0)
+        // Decode (pure AR when eff_mtp_k == 0, speculative MTP K=1..3 verify when eff_mtp_k > 0)
+        // Multi-slot batched decode when concurrency > 1 (C=2 K=0..2, C=4 K=0..1, C=8/16 K=0)
         fast_model.reset_prof();
         gpu::Ids output;
         output.reserve(count);
         unsigned mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0;
         bool slot_parity_ok = true;
         std::size_t multislot_total_gen = 0;
-        const bool use_multislot = (concurrency > 1U);
-        const unsigned eff_mtp_k = use_multislot
-            ? ((concurrency == 2U) ? std::min<unsigned>(mtp_k, 2U)
-                                   : (concurrency == 4U ? std::min<unsigned>(mtp_k, 1U) : 0U))
-            : mtp_k;
-        if (eff_mtp_k != requested_mtp_k) {
-            std::cerr << "flash_fast: clamping MTP K from requested " << requested_mtp_k
-                      << " to effective " << eff_mtp_k
-                      << " for concurrency=" << concurrency << "\n";
-        }
         if (use_multislot) {
             fast_model.init_multislot(concurrency, 1U + eff_mtp_k, eff_mtp_k > 0 && fast_model.has_mtp());
         }
@@ -1667,7 +1671,7 @@ int main(int argc, char **argv) try {
                 if (slot_gen[c].size() > 1U) multislot_total_gen += slot_gen[c].size() - 1U;
                 if (!distinct_prompts && slot_gen[c] != slot_gen[0]) slot_parity_ok = false;
             }
-        } else if (mtp_k == 0 || !fast_model.has_mtp()) {
+        } else if (eff_mtp_k == 0 || !fast_model.has_mtp()) {
             for (unsigned step = 1; step < count; ++step) {
                 if (next == stop) break;
                 fast_model.forward_token(next, exchange_fn);
@@ -1680,7 +1684,7 @@ int main(int argc, char **argv) try {
             }
         } else {
             while (output.size() < count && next != stop) {
-                const unsigned k_draft = std::min<unsigned>(mtp_k, unsigned(count - output.size()));
+                const unsigned k_draft = std::min<unsigned>(eff_mtp_k, unsigned(count - output.size()));
                 const unsigned mtp_start = fast_model.mtp_used();
                 std::array<unsigned, 4> guesses{};
                 unsigned n_guess = 0;

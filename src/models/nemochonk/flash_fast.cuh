@@ -2931,7 +2931,10 @@ private:
 
     // Optional MTP drafter + BM<=8 verify/multi-slot buffers
     std::unique_ptr<FastMTP> mtp_;
-    unsigned ver_max_bm_ = 0;
+    unsigned ver_max_bm_ = 0; // Shared scratch can grow independently of single GDP snapshots.
+    unsigned single_verify_bm_ = 0;
+    unsigned slot_count_ = 0;
+    unsigned slot_rows_ = 0;
     float *d_slot_hidden_ = nullptr;          // [C, kD]
     float *d_slot_mtp_emb_ = nullptr;         // [C, kD]
     float *d_slot_mtp_eh_ = nullptr;          // [C, 2*kD]
@@ -3611,7 +3614,7 @@ private:
         if (mtp_drafts > 0) {
             if (layer_paths.size() < 37)
                 throw std::invalid_argument("flash_fast: MTP requires moe-36.bin in experts descriptor/dir");
-            init_mtp(layer_paths[36], std::min<unsigned>(mtp_drafts + 1U, 4U), full_geom);
+            init_mtp(layer_paths[36], std::min(mtp_drafts, 3U) + 1U, full_geom);
         }
 
         // Allocate optional planes only after the incumbent and drafter are resident.
@@ -3718,6 +3721,7 @@ private:
         mtp_ = std::move(mtp);
 
         // Allocate BM<=max_bm verify scratch + GDP snapshots
+        single_verify_bm_ = max_bm;
         ver_max_bm_ = max_bm;
         const std::size_t B = max_bm;
         gpu::check(hipMalloc(&d_ver_emb_bf16_, B * kD * sizeof(std::uint16_t)));
@@ -3823,9 +3827,7 @@ private:
         for (auto &arr : g_ver_moe_pre_) for (auto &g : arr) if (g) (void)hipGraphExecDestroy(g);
         for (auto &arr : g_ver_routed_) for (auto &g : arr) if (g) (void)hipGraphExecDestroy(g);
         for (auto &arr : g_ver_post_) for (auto &g : arr) if (g) (void)hipGraphExecDestroy(g);
-        for (auto &arr : g_ms_attn_) for (auto &g : arr) if (g) (void)hipGraphExecDestroy(g);
-        for (auto &arr : g_ms_moe_pre_) for (auto &g : arr) if (g) (void)hipGraphExecDestroy(g);
-        for (auto &arr : g_ms_moe_post_) for (auto &g : arr) if (g) (void)hipGraphExecDestroy(g);
+        clear_slot_graphs();
         if (g_lm_head_) (void)hipGraphExecDestroy(g_lm_head_);
         if (g_mtp_pre_) (void)hipGraphExecDestroy(g_mtp_pre_);
         if (g_mtp_post_) (void)hipGraphExecDestroy(g_mtp_post_);
@@ -3909,11 +3911,7 @@ private:
             if (h_ver_ids_) (void)hipHostFree(h_ver_ids_);
             if (h_ver_wts_) (void)hipHostFree(h_ver_wts_);
         }
-        if (d_slot_hidden_) (void)hipFree(d_slot_hidden_);
-        if (d_slot_mtp_emb_) (void)hipFree(d_slot_mtp_emb_);
-        if (d_slot_mtp_eh_) (void)hipFree(d_slot_mtp_eh_);
-        if (d_slot_mtp_fused_) (void)hipFree(d_slot_mtp_fused_);
-        for (auto &p : d_slot_mtp_h_) if (p) (void)hipFree(p);
+        release_slot_buffers();
         if (ev_ffn_norm_) (void)hipEventDestroy(ev_ffn_norm_);
         if (ev_sh_done_) (void)hipEventDestroy(ev_sh_done_);
         if (ev_ep_pack_) (void)hipEventDestroy(ev_ep_pack_);
@@ -5810,6 +5808,7 @@ private:
         if (!mtp_ || !mtp_->dsa) return;
         auto &mtp = *mtp_;
         auto &d = *mtp.dsa;
+        require_kv_room(d.used, 1U);
         weight::Slice row_slice;
         auto st = weight::subslice(emb_slice_, {size_t(token_id) * kD * 2U, kD * 2U}, row_slice);
         if (!st) throw std::runtime_error(st.detail);
@@ -5833,6 +5832,9 @@ private:
 
     void warm_mtp_kv_from_ver_hidden(unsigned ver_row, unsigned token_id, unsigned pos) {
         if (!mtp_ || !mtp_->dsa) return;
+        if (ver_row >= single_verify_bm_)
+            throw std::out_of_range("warm_mtp_kv_from_ver_hidden: invalid row");
+        require_kv_room(pos, 1U);
         mtp_->dsa->used = pos;
         warm_mtp_kv_single(d_ver_hidden_ + std::size_t(ver_row) * kD, token_id);
     }
@@ -5929,6 +5931,9 @@ private:
 
     template <class ExchangeFn>
     unsigned draft_next(const float *h_prev, unsigned token_id, float *h_out, ExchangeFn &&exchange_partial) {
+        if (!mtp_ || !mtp_->dsa)
+            throw std::logic_error("draft_next: MTP unavailable");
+        require_kv_room(mtp_->dsa->used, 1U);
         const auto mt0 = mtp_prof_en_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const auto dp0 = std::chrono::steady_clock::now();
         auto &mtp = *mtp_;
@@ -6087,10 +6092,14 @@ private:
     template <class ExchangeBatchFn>
     std::array<unsigned, 4> verify_batch(std::span<const unsigned> tokens, ExchangeBatchFn &&exchange_batch) {
         const auto vt0 = mtp_prof_en_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        if (mtp_prof_en_) mtp_prof_.vers++;
-        const unsigned BM = unsigned(tokens.size());
-        if (BM == 0 || BM > ver_max_bm_)
+        std::array<unsigned, 4> truth{};
+        if (tokens.empty() || tokens.size() > single_verify_bm_ || tokens.size() > truth.size())
             throw std::invalid_argument("verify_batch: invalid BM");
+        const unsigned BM = unsigned(tokens.size());
+        for (const auto &fl : layers_)
+            if (fl.kind == '*' && fl.dsa)
+                require_kv_room(fl.dsa->used, BM);
+        if (mtp_prof_en_) mtp_prof_.vers++;
 
         // Save DSA cursor for rollback
         for (unsigned l = 0; l < 92; ++l)
@@ -6539,7 +6548,6 @@ private:
 
         // Single-pass batched LM head argmax across all BM rows (TP2-sharded when world > 1)
         const auto vlm0 = mtp_prof_en_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        std::array<unsigned, 4> truth{};
         launch_lm_head_batch(d_ver_hidden_, BM, truth.data());
         if (mtp_prof_en_) {
             const auto now = std::chrono::steady_clock::now();
@@ -6550,6 +6558,8 @@ private:
     }
 
     void rollback_verify(unsigned kept, unsigned total, unsigned accepted_idx) {
+        if (!kept || kept > total || total > single_verify_bm_ || accepted_idx >= kept)
+            throw std::invalid_argument("rollback_verify: invalid kept, total or accepted index");
         gpu::check(hipMemcpyAsync(d_hidden_, d_ver_hidden_ + size_t(accepted_idx) * kD,
                                   kD * sizeof(float), hipMemcpyDeviceToDevice, stream_));
         if (kept < total) {
@@ -6580,6 +6590,38 @@ private:
         }
     }
 
+  private:
+    void require_kv_room(unsigned used, unsigned rows) const {
+        if (used > cap_ || rows > cap_ - used)
+            throw std::out_of_range("flash_fast: KV cache capacity exceeded");
+    }
+
+    void clear_slot_graphs() {
+        auto clear = [](auto &graphs) {
+            for (auto &arr : graphs)
+                for (auto &g : arr)
+                    if (g) {
+                        (void)hipGraphExecDestroy(g);
+                        g = nullptr;
+                    }
+        };
+        clear(g_ms_attn_);
+        clear(g_ms_moe_pre_);
+        clear(g_ms_moe_post_);
+    }
+
+    void release_slot_buffers() {
+        auto release = [](float *&p) {
+            if (p) (void)hipFree(p);
+            p = nullptr;
+        };
+        release(d_slot_hidden_);
+        release(d_slot_mtp_emb_);
+        release(d_slot_mtp_eh_);
+        release(d_slot_mtp_fused_);
+        for (auto &p : d_slot_mtp_h_) release(p);
+    }
+
     void ensure_ver_scratch(unsigned max_bm) {
         if (max_bm <= ver_max_bm_) return;
         if (ver_max_bm_ > 0) {
@@ -6608,9 +6650,6 @@ private:
             for (auto &arr : g_ver_moe_pre_) for (auto &g : arr) if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
             for (auto &arr : g_ver_routed_) for (auto &g : arr) if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
             for (auto &arr : g_ver_post_) for (auto &g : arr) if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
-            for (auto &arr : g_ms_attn_) for (auto &g : arr) if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
-            for (auto &arr : g_ms_moe_pre_) for (auto &g : arr) if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
-            for (auto &arr : g_ms_moe_post_) for (auto &g : arr) if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
         }
         ver_max_bm_ = max_bm;
         const std::size_t B = max_bm;
@@ -6667,21 +6706,29 @@ private:
         gpu::check(hipHostMalloc(&h_ver_wts_, B * kTopK * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
     }
 
+  public:
     void init_multislot(unsigned C, unsigned per_slot_bm, bool with_mtp) {
         if (C != 2U && C != 4U && C != 8U && C != 16U)
             throw std::invalid_argument("init_multislot: C must be 2, 4, 8, or 16");
+        if (!per_slot_bm || per_slot_bm > max_supported_bm() / C)
+            throw std::invalid_argument("init_multislot: invalid per-slot width");
+        if (with_mtp && (!mtp_ || !mtp_->dsa))
+            throw std::invalid_argument("init_multislot: MTP unavailable");
         const unsigned max_bm = C * per_slot_bm;
-        if (max_bm > max_supported_bm())
-            throw std::invalid_argument("init_multislot: C * per_slot_bm must be <= " +
-                                        std::to_string(max_supported_bm()));
+        // A graph captures the slot layout and GDP addresses, even at unchanged BM.
+        if (slot_count_) gpu::check(hipStreamSynchronize(stream_));
+        slot_count_ = slot_rows_ = 0;
+        clear_slot_graphs();
+        release_slot_buffers();
+        if (!with_mtp && mtp_ && mtp_->dsa) mtp_->dsa->slots.clear();
         ensure_ver_scratch(max_bm);
-        if (!d_slot_hidden_) gpu::check(hipMalloc(&d_slot_hidden_, std::size_t(C) * kD * sizeof(float)));
+        gpu::check(hipMalloc(&d_slot_hidden_, std::size_t(C) * kD * sizeof(float)));
         if (with_mtp) {
-            if (!d_slot_mtp_emb_) gpu::check(hipMalloc(&d_slot_mtp_emb_, std::size_t(C) * kD * sizeof(float)));
-            if (!d_slot_mtp_eh_) gpu::check(hipMalloc(&d_slot_mtp_eh_, std::size_t(C) * 2U * kD * sizeof(float)));
-            if (!d_slot_mtp_fused_) gpu::check(hipMalloc(&d_slot_mtp_fused_, std::size_t(C) * kD * sizeof(float)));
+            gpu::check(hipMalloc(&d_slot_mtp_emb_, std::size_t(C) * kD * sizeof(float)));
+            gpu::check(hipMalloc(&d_slot_mtp_eh_, std::size_t(C) * 2U * kD * sizeof(float)));
+            gpu::check(hipMalloc(&d_slot_mtp_fused_, std::size_t(C) * kD * sizeof(float)));
             for (int s = 0; s < 2; ++s)
-                if (!d_slot_mtp_h_[s]) gpu::check(hipMalloc(&d_slot_mtp_h_[s], std::size_t(C) * kD * sizeof(float)));
+                gpu::check(hipMalloc(&d_slot_mtp_h_[s], std::size_t(C) * kD * sizeof(float)));
         }
         const std::size_t mem_n = std::size_t(gdp_heads_) * 128U * 64U;
         const std::size_t hist_n = std::size_t(gdp_heads_) * 704U * 4U;
@@ -6692,6 +6739,8 @@ private:
                 fl.gdp->slot_mem = std::make_unique<gpu::Buffer<float>>(std::size_t(C) * mem_n);
                 fl.gdp->slot_hist = std::make_unique<gpu::Buffer<float>>(std::size_t(C) * hist_n);
                 alloc_bytes += std::size_t(C) * (mem_n + hist_n) * sizeof(float);
+                fl.gdp->slot_snap_mem.reset();
+                fl.gdp->slot_snap_hist.reset();
                 if (per_slot_bm > 1U) {
                     fl.gdp->slot_snap_mem = std::make_unique<gpu::Buffer<float>>(std::size_t(max_bm) * mem_n);
                     fl.gdp->slot_snap_hist = std::make_unique<gpu::Buffer<float>>(std::size_t(max_bm) * hist_n);
@@ -6722,12 +6771,15 @@ private:
                 alloc_bytes += std::size_t(cap_) * (512U + 16U + 128U + 4U);
             }
         }
+        slot_count_ = C;
+        slot_rows_ = per_slot_bm;
         std::fprintf(stderr, "flash-fast rank %u/%u: multislot C=%u (per_slot_bm=%u, max_bm=%u, mtp=%d) allocated %.3f GiB\n",
                      rank_, world_, C, per_slot_bm, max_bm, with_mtp ? 1 : 0,
                      double(alloc_bytes) / (1024.0 * 1024.0 * 1024.0));
     }
 
     void copy_single_state_to_slot(unsigned c) {
+        if (c >= slot_count_) throw std::out_of_range("copy_single_state_to_slot: invalid slot");
         const std::size_t mem_n = std::size_t(gdp_heads_) * 128U * 64U;
         const std::size_t hist_n = std::size_t(gdp_heads_) * 704U * 4U;
         gpu::check(hipMemcpyAsync(d_slot_hidden_ + std::size_t(c) * kD, d_hidden_,
@@ -6834,6 +6886,8 @@ private:
     template <class ExchangeBatchFn>
     void draft_slots_batch(unsigned C, const float *h_prev_slots, std::span<const unsigned> token_ids,
                            float *h_out_slots, unsigned *out_drafts, ExchangeBatchFn &&exchange_batch) {
+        if (!C || C != slot_count_ || token_ids.size() != C || !d_slot_mtp_emb_)
+            throw std::invalid_argument("draft_slots_batch: invalid slot configuration");
         const auto dp0 = std::chrono::steady_clock::now();
         auto &mtp = *mtp_;
         auto &d = *mtp.dsa;
@@ -6991,6 +7045,8 @@ private:
     std::array<unsigned, 16> forward_slots_batch(unsigned C, unsigned per_slot_bm,
                                                 std::span<const unsigned> tokens,
                                                 ExchangeBatchFn &&exchange_batch) {
+        if (!C || C != slot_count_ || per_slot_bm != slot_rows_)
+            throw std::invalid_argument("forward_slots_batch: invalid slot geometry");
         const unsigned BM = C * per_slot_bm;
         if (tokens.size() != BM || BM == 0 || BM > ver_max_bm_)
             throw std::invalid_argument("forward_slots_batch: invalid BM");
@@ -7328,6 +7384,8 @@ private:
     }
 
     void rollback_verify_slots(unsigned C, unsigned per_slot_bm, const unsigned *kept, const unsigned *accepted_idx) {
+        if (!C || C != slot_count_ || per_slot_bm != slot_rows_)
+            throw std::invalid_argument("rollback_verify_slots: invalid slot geometry");
         const std::size_t mem_n = std::size_t(gdp_heads_) * 128U * 64U;
         const std::size_t hist_n = std::size_t(gdp_heads_) * 704U * 4U;
         for (unsigned c = 0; c < C; ++c) {
