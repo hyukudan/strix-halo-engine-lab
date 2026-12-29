@@ -2,6 +2,7 @@
 
 #ifdef __HIPCC__
 #include <type_traits>
+#include "strix/hip/core/iu4_k4096_col_sparse.cuh"
 #include "strix/hip/core/iu4_k4096_sparse.cuh"
 
 namespace strix::core::iu4_retile {
@@ -80,10 +81,12 @@ __global__ void direct_k4096(Projection p, const float *__restrict__ x) {
     if (lane == 0) p.output[row] = v;
 }
 
-enum class K4096Mode { off, two, eight, sparse };
+enum class K4096Mode { off, two, eight, sparse, column };
 
 inline void launch_direct_k4096(hipStream_t stream, const float *x, Projection p, K4096Mode mode) {
-    if (mode == K4096Mode::sparse)
+    if (mode == K4096Mode::column)
+        col::launch(stream, p.weights, x, p.output, p.rows);
+    else if (mode == K4096Mode::sparse)
         direct_k4096<8, true><<<(p.rows + 7U) / 8U, 256, 0, stream>>>(p, x);
     else if (mode == K4096Mode::eight)
         direct_k4096<8><<<(p.rows + 7U) / 8U, 256, 0, stream>>>(p, x);
