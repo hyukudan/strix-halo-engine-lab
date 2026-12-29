@@ -15672,7 +15672,7 @@ struct NanoRunner {
             launch_shexp_q8(su_t, sd_t, stream);
         } else
 #endif
-        if (!masked_decode_bm && !force_dense_bf16 && !use_dense_a4w4 && !(use_t8_q8_1 && T >= 8U && (T & 7U) == 0U) &&
+        if (!masked_decode_bm && !force_dense_bf16 && !use_dense_a4w4 && !(use_t8_q8_1 && (T == 8U || T == 16U)) &&
             T >= 8U && (cfg.hidden % 128U) == 0U &&
             (SINTER % 128U) == 0U &&
             su_t.dtype == GgmlType::IU4_G64_SOA && sd_t.dtype == GgmlType::IU4_G64_SOA) {
