@@ -6,7 +6,8 @@ namespace strix::spec::eagle3_gru {
 
 template<int W, int R>
 struct Factorized {
-    static_assert(W % 256 == 0 && R % 256 == 0);
+    static_assert(W > 0 && R > 0 && W % 256 == 0 && R % 256 == 0);
+    static_assert(taps % 256 == 0 && vocab % 256 == 0 && W + R <= taps);
     struct Layer {
         const __half *ih, *hh;
         const float *bi, *bh;
@@ -29,14 +30,14 @@ struct Factorized {
 namespace detail {
 template<class F>
 static __global__ void mix_taps(typename F::View w, const float* x, float* mixed) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
     mixed[i] = x[i] * w.gain[i / (taps / 3)];
 }
 
 template<int W, int N, class Layer>
 static __global__ void project_layer(Layer layer, const __half* embedding, const int* token,
                                      const float* lower, const float* hidden, float* gates) {
-    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const int row = int((blockIdx.x * blockDim.x + threadIdx.x) / 32);
     const int r = row % (3 * W);
     float v;
     if (row >= 3 * W) v = dot<W>(layer.hh + r * W, hidden) + layer.bh[r];
@@ -52,7 +53,7 @@ static __global__ void update_layer(float* hidden, const float* gates, const flo
 
 template<int W>
 static __global__ void residual(const float* anchor, const float* hidden, float* out) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
     out[i] = anchor[i] + hidden[i];
 }
 } // namespace detail
@@ -60,7 +61,6 @@ static __global__ void residual(const float* anchor, const float* hidden, float*
 template<int W, int R>
 void Factorized<W,R>::draft(View w, State* a, const float* taps_in, const int* previous,
                             const int* pending, int* ids, unsigned k, detail::Stream stream) {
-    static_assert(W + R <= taps);
     auto* x = a->head.x;
     detail::mix_taps<Factorized><<<taps / 256,256,0,stream>>>(w, taps_in, x);
     detail::rms<taps><<<1,256,0,stream>>>(x, w.pre, x);
