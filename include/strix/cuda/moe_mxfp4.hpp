@@ -35,6 +35,9 @@ constexpr std::size_t mxfp4_prompt_bytes(std::size_t rows, unsigned hidden,
                                          std::size_t entries, unsigned inter) {
     return (rows * hidden + entries * inter) / 32 * 33;
 }
+// Preflight on the capture device before beginning a FAST graph. All FAST
+// submissions also check the selected image before packing or launching.
+cudaError_t check_mxfp4_fast_image();
 cudaError_t pack_mxfp4_decode_input(Mxfp4Routes view, cudaStream_t stream);
 // A subset of a sorted union, carried in launch parameters to avoid a
 // separate upload. Indices address begins/experts, never contribution slots.
@@ -43,7 +46,9 @@ struct Mxfp4Subset : Mxfp4Routes {
     unsigned char index[capacity];
 };
 cudaError_t enqueue_mxfp4_subset(const Mxfp4Subset& view, cudaStream_t stream);
-// Single union group. When direct is true, arena points directly at its slot;
+// Single union group at first, bounded by *counts in both modes. Both need
+// begins, slots and act. Gate needs rows and input, down needs raw.
+// When direct is true, arena points directly at its slot;
 // when direct is false, the slot is resolved on device via experts[first] (and slot_of if set).
 cudaError_t enqueue_mxfp4_stage(Mxfp4Routes view, cudaStream_t stream, bool fast, bool gate, bool direct = true);
 // One preselected expert. Arena order is w1 codes/scales then w2 codes/scales.
@@ -77,6 +82,8 @@ cudaError_t enqueue_mxfp4_subset_publish(
 
 // Execute gate+up and down for all routed union groups whose expert_ptrs[id]
 // is non-null (VRAM resident or mapped pinned DDR5), skipping null entries.
+// Requires full slot-indexed act and raw, all five route arrays and input.
+// Leave entry_begin, entry_end and act_capacity zero.
 cudaError_t enqueue_mxfp4_ptrs(
     Mxfp4Routes view,
     const std::uint8_t* const* expert_ptrs,
