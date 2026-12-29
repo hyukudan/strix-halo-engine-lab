@@ -4,6 +4,7 @@
 #include "strix/exec/shortcut_side_queue.hpp"
 #include "strix/hip/wgp_stream_mask_policy.hpp"
 #include "strix/model_data/nemochonk_nano_95b.hpp"
+#include "strix/models/nemochonk/shortcut_arena.hpp"
 
 #include <array>
 #include <cstdint>
@@ -38,19 +39,9 @@ inline constexpr auto blocks = [] {
 // routed.data as SideArena and use only its x16 for projection staging.
 // Main waits for latent_up before HC, then records the next shortcut_ready
 // after HC, so all 28 routed blocks can reuse these same buffers.
-struct alignas(256) SideArena {
-    static constexpr unsigned rows = 4;
-    static constexpr unsigned picks = rows * params::moe::num_experts_per_tok;
-    alignas(256) std::uint16_t x16[rows * params::dim];
-    alignas(256) float logits[rows * params::moe::num_experts];
-    alignas(256) float latent[rows * params::moe::expert_latent_dim];
-    alignas(256) unsigned ids[picks];
-    alignas(256) float weights[picks];
-    alignas(256) float act[picks * params::moe::expert_hidden_dim];
-    alignas(256) float slots[picks * params::moe::expert_latent_dim];
-    alignas(256) float mixed[rows * params::moe::expert_latent_dim];
-    alignas(256) float up[rows * params::dim];
-};
+using SideArena = ShortcutArena<params::dim, params::moe::num_experts,
+                                params::moe::num_experts_per_tok, params::moe::expert_hidden_dim,
+                                params::moe::expert_latent_dim>;
 
 struct Binding {
     bool enabled = envcfg::nano_shortcut_overlap();
