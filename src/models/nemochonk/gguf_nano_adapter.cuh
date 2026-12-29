@@ -13343,7 +13343,7 @@ struct NanoRunner {
                     reinterpret_cast<StateT *>(st.memory.p), pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
                     pf.gdp_gate->p, pf.gdp_yraw->p, GH, 1, static_cast<StateT *>(nullptr), 0);
             });
-            if (gdp_wave_norm) {
+            if (strix::envcfg::nano_gdp_decode_wave_norm()) {
                 gdp_out_rmsnorm_batch_kernel<64, true><<<dim3(GH, 1), 32, 0, stream>>>(
                     pf.gdp_yraw->p, store.f32(p + "ssm_norm.weight"), pf.gdp_out->p, GH, cfg.rms_eps);
             } else {
