@@ -301,6 +301,17 @@ Restart after changing either switch. Set both to `0` to disable both paths.
 retain the mask path. Default off pending device identity and timing checks.
 Set to `0` and restart to restore the incumbent.
 
+Both experimental HIP prefill switches below default to off. Set to `0`
+and restart to restore the incumbent. Neither path is qualified for EXACT.
+
+- `STRIX_NANO_DSA_TOPK=1` retains index keys from row zero for contexts
+  above 2048. Contiguous single-request, single-rank gfx1151 wave32 WMMA
+  prefill uses dense attention through 2048 visible keys and selected
+  16-head attention thereafter. Decode retains its existing attention.
+- `STRIX_NANO_MOE_REGW=1` selects register-weight B17 up and down ahead
+  of VAR16 on single-rank gfx1151 wave32 prefill with both widths divisible
+  by 256 and at most 65535 routed slots. Other layouts keep their dispatch.
+
 `STRIX_NANO_MOE_VAR16=1` selects experimental HIP B17 routed prefill with
 16–112 rows per tile. Up and down share sorted slots and a tile list.
 This overrides BM32 and BK64 on that path. Default off pending device

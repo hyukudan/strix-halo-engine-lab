@@ -82,6 +82,9 @@
 #include "moe_core/moe_q8_1.cuh"
 #include "models/nemochonk/flash_w4a16.cuh"
 #include "strix/hip/core/iu4_regw_pf.cuh"
+#include "strix/hip/core/dsa_index_select.cuh"
+#include "strix/hip/core/moe_regw_pf.cuh"
+#include "strix/models/nemochonk/nano_dsa_bind.hpp"
 #include "models/nemochonk/nano_hip_pf.cuh"
 #include "strix/weight/tensor_rank.hpp"
 #include "strix/weight/formats/bf16_exponent_band.hpp"
@@ -147,6 +150,12 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #include "strix/spec/eagle3_gru_factorized.cuh"
 
 namespace strix::nemochonk::gguf_nano {
+
+#ifdef __HIPCC__
+namespace nano_dsa = strix::models::nemochonk::nano_dsa;
+namespace dsa = strix::hip::core::dsa;
+namespace rw = strix::hip::core::regw;
+#endif
 namespace gpu = exec::gpu_rows;
 namespace iu4_screen = strix::core::iu4_screen::device;
 namespace sf = weight::scalar_float;
@@ -11563,6 +11572,10 @@ struct NanoRunner {
     bool draft_shortlist_enabled = false;
     bool draft_shortlist_replicated = false;
     bool skip_indexer = false;
+#ifdef __HIPCC__
+    bool dsa_topk = false, moe_regw = false;
+    std::unordered_map<unsigned, nano_dsa::Binding> dsa_layers;
+#endif
 
     struct PrefillProfile {
         double hc_ms = 0, gdp_proj_ms = 0, gdp_pack_ms = 0, gdp_conv_ms = 0, gdp_recur_ms = 0, gdp_out_ms = 0;
@@ -11779,6 +11792,11 @@ struct NanoRunner {
         std::unique_ptr<gpu::Buffer<strix::moe::var16::Queue>> var16_queue;
         std::unique_ptr<gpu::Buffer<strix::moe::var16::Tile>> var16_tiles;
         nano_hip_pf::Var16Work var16;
+        std::unique_ptr<gpu::Buffer<float>> dsa_xq, dsa_q, dsa_weights, dsa_scores;
+        std::unique_ptr<gpu::Buffer<unsigned>> dsa_ids, dsa_counts;
+        std::unique_ptr<gpu::Buffer<rw::Counts>> regw_counts;
+        std::unique_ptr<gpu::Buffer<rw::Tile>> regw_tiles;
+        rw::Work regw{};
         unsigned hip_wy_chunks = 0;
         std::unique_ptr<gpu::Buffer<_Float16>> hip_wy_q_dec, hip_wy_k_end, hip_wy_w_mat, hip_wy_a_mat, hip_wy_p_mat;
         std::unique_ptr<gpu::Buffer<float>> hip_wy_gamma_end;
@@ -12057,6 +12075,9 @@ struct NanoRunner {
             }
             if (set.find(p + "indexer.attn_k.weight") && store.map.count(p + "indexer.attn_k.weight")) {
                 const unsigned idx_d = skip_indexer ? 0U : cfg.idx_dim;
+#ifdef __HIPCC__
+                if (dsa_topk) dsa_layers.emplace(l, nano_dsa::bind(store, p, cfg));
+#endif
                 attn_cache.emplace(l, std::make_unique<DeviceAttnCache>(capacity, cfg.head_dim, idx_d,
                                                                         cfg.idx_top_k));
             }
@@ -12182,6 +12203,20 @@ struct NanoRunner {
         pf.counts = std::make_unique<gpu::Buffer<unsigned>>(cfg.experts);
 #ifdef __HIPCC__
         static const bool var16_enabled = strix::envcfg::flag("STRIX_NANO_MOE_VAR16", false);
+        if (dsa_topk) {
+            pf.dsa_xq = std::make_unique<gpu::Buffer<float>>(T * H);
+            pf.dsa_q = std::make_unique<gpu::Buffer<float>>(T * 512U);
+            pf.dsa_weights = std::make_unique<gpu::Buffer<float>>(T * 4U);
+            pf.dsa_scores = std::make_unique<gpu::Buffer<float>>(T * capacity);
+            pf.dsa_ids = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.idx_top_k);
+            pf.dsa_counts = std::make_unique<gpu::Buffer<unsigned>>(T);
+        }
+        if (moe_regw && max_t > 8U && ep_world == 1U && cfg.latent % 256U == 0U && gfx1151_wave32()) {
+            const auto entries = rw::capacity(cfg.experts, unsigned(std::min<size_t>(T * cfg.top_k, 65535U)));
+            pf.regw_counts = std::make_unique<gpu::Buffer<rw::Counts>>(1);
+            pf.regw_tiles = std::make_unique<gpu::Buffer<rw::Tile>>(entries);
+            pf.regw = {pf.regw_counts->p, pf.regw_tiles->p, entries};
+        }
         if (var16_enabled) {
             if (!gfx1151_wave32())
                 throw std::runtime_error("B17 VAR16 requires gfx1151 wave32; set STRIX_NANO_MOE_VAR16=0");
@@ -14164,7 +14199,8 @@ struct NanoRunner {
     void attn_block_batch(unsigned l, unsigned T, const unsigned *d_pos0, bool skip_hc_read = false,
                           const float *next_hc_read_w = nullptr, const float *next_norm_w = nullptr,
                           float *next_x_dst = nullptr, bool multislot = false, bool multislot_verify2 = false,
-                          bool defer_ep_and_hc = false, bool local_full_width = false, const PackedPass *pack = nullptr) {
+                          bool defer_ep_and_hc = false, bool local_full_width = false, const PackedPass *pack = nullptr,
+                          [[maybe_unused]] const unsigned *prefill_pos = nullptr) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -14433,6 +14469,32 @@ struct NanoRunner {
                 base, dim, skip_indexer ? 0U : idx_dim);
             pf_prof.attn_kv_ms += prof_mark();
             prof_dec_mark(&dec_prof.attn_kv_ms);
+#ifdef __HIPCC__
+            if (dsa_topk && prefill_pos) {
+                const unsigned cut = dsa::dense_rows(*prefill_pos, rows);
+                if (cut < rows) {
+                    // Append once for the full chunk. The selector masks future keys.
+                    dsa_layers.at(l).prepare(pf.x->p, pf.dsa_xq->p, pf.dsa_q->p, pf.dsa_weights->p,
+                        [&](const float *src, float *dst, const float *weight, const float *bias) {
+                            layernorm_batch_kernel<<<rows, 256, 0, stream>>>(
+                                src, dst, weight, bias, cfg.hidden, cfg.ln_eps);
+                        },
+                        [&](const std::string &name, const float *src, float *dst, unsigned width) {
+                            launch_matmat_from(store, name, src, dst, rows, cfg.hidden, width);
+                        });
+                    gpu::check(dsa::launch<4>(strix::hip::arch::Target::Gfx1151, pf.dsa_q->p,
+                        pf.dsa_weights->p, index_data, index_scales, pf.dsa_scores->p, pf.dsa_ids->p,
+                        pf.dsa_counts->p, *prefill_pos, rows, capacity, stream));
+                    const size_t first = size_t(cut) * AH * dim;
+                    nano_hip_pf::enqueue_nano_dsa_selected(kv, scales,
+                        pf.dsa_ids->p + size_t(cut) * cfg.idx_top_k, pf.dsa_counts->p + cut,
+                        queries + first, output + first, rows - cut, cfg.idx_top_k, stream);
+                    gpu::check(hipGetLastError());
+                    if (!cut) return;
+                    rows = cut; // Existing dense dispatch handles even a one-row prefix.
+                }
+            }
+#endif
             if (!multislot && dim == 256U && (AH == 16U || AH == 8U) && rows >= 16U) {
 #ifndef __HIPCC__
                 static const bool cuda_attn_scalar = (strix::envcfg::lookup_unrecorded("STRIX_NANO_ATTN_SCALAR") != nullptr);
@@ -15274,6 +15336,18 @@ struct NanoRunner {
                         up_exps.dev->p, dn_exps.original_down(), pf.offsets->p, pf.sorted_tok->p,
                         pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
                         cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream);
+                } else if (pf.regw.counts && INTER % 256U == 0U && total_slots <= 65535U &&
+                           up_exps.dtype == GgmlType::MXFP4 && dn_exps.dtype == GgmlType::MXFP4) {
+                    using Ops = nano_hip_pf::B17Ops;
+                    auto *z16 = pf.moe_z_bf16->p;
+                    auto *act16 = pf.moe_act_bf16->p;
+                    nano_hip_pf::gather_f32_to_f16_kernel<<<dim3(1, total_slots), 128, 0, stream>>>(
+                        pf.moe_z->p, pf.sorted_tok->p, reinterpret_cast<_Float16 *>(z16), total_slots, cfg.latent);
+                    gpu::check(hipGetLastError());
+                    gpu::check(rw::launch<true, Ops>(pf.regw, pf.offsets->p, up_exps.dev->p, z16, act16,
+                        cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream, gfx1151_wave32()));
+                    gpu::check(rw::launch<false, Ops>(pf.regw, nullptr, dn_exps.original_down(), act16,
+                        pf.moe_slots->p, cfg.experts, total_slots, INTER, cfg.latent, -1.f, stream, gfx1151_wave32()));
                 } else {
                     nano_hip_pf::launch_moe_b17_w4a16_wmma(
                         up_exps.dev->p, dn_exps.original_down(), pf.offsets->p, pf.sorted_tok->p,
@@ -15970,8 +16044,9 @@ struct NanoRunner {
     }
 
     // Graph-safe batched forward using device pointer d_pos0 and token IDs already in pf.d_tok_ids->p.
-    void forward_batch_device(unsigned T, const unsigned *d_pos0, bool save_gdp_snaps) {
-        forward_batch_device_impl(T, d_pos0, save_gdp_snaps, false, false);
+    void forward_batch_device(unsigned T, const unsigned *d_pos0, bool save_gdp_snaps,
+                              const unsigned *prefill_pos = nullptr) {
+        forward_batch_device_impl(T, d_pos0, save_gdp_snaps, false, false, nullptr, nullptr, prefill_pos);
     }
 
     void forward_multislot_impl(unsigned C, const unsigned *d_pos_per_slot, bool verify2) {
@@ -16139,7 +16214,8 @@ struct NanoRunner {
     template<bool OverlapDecode = false>
     void forward_layer_batch_device(unsigned l, unsigned T, const unsigned *d_pos0, bool save_gdp_snaps,
                                     bool multislot, bool multislot_verify2, bool &skip_next_layer_hc,
-                                    bool local_full_width = false, const PackedPass *pack = nullptr) {
+                                    bool local_full_width = false, const PackedPass *pack = nullptr,
+                                    [[maybe_unused]] const unsigned *prefill_pos = nullptr) {
         const std::string p = "blk." + std::to_string(l) + ".";
         const bool has_moe = store.map.count(p + "ffn_up_exps.weight") != 0;
         const bool has_dense_ffn = store.map.count(p + "ffn_up.weight") != 0;
@@ -16172,7 +16248,7 @@ struct NanoRunner {
         if (fuse_wr_rd) skip_ffn_hc = true;
         auto run_mixer = [&] {
             if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, false, local_full_width, pack);
-            else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, false, local_full_width, pack);
+            else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, false, local_full_width, pack, prefill_pos);
         };
 
         // Fuse end-of-layer hc_write_add with next layer's hc_read_rmsnorm (pair if next is MoE!)
@@ -16505,7 +16581,8 @@ struct NanoRunner {
     template <bool OverlapDecode = false, class Tap = std::nullptr_t>
     void forward_batch_device_impl(unsigned T, const unsigned *d_pos0, bool save_gdp_snaps,
                                    bool multislot, bool multislot_verify2 = false, Tap tap = nullptr,
-                                   const PackedPass *pack = nullptr) {
+                                   const PackedPass *pack = nullptr,
+                                   [[maybe_unused]] const unsigned *prefill_pos = nullptr) {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         const bool use_ep_graph = (ep_world > 1U && !window_ring_mode && use_graph && T >= 1U && T <= (ep_graph_t8 ? kEpMaxGraphT : 4U) &&
                                    !multislot && !(profile_decode && dec_prof_active) && !capture_expert_stats);
@@ -16541,7 +16618,7 @@ struct NanoRunner {
         bool skip_next_layer_hc = false;
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
             forward_layer_batch_device<OverlapDecode>(l, T, d_pos0, save_gdp_snaps, multislot, multislot_verify2,
-                                       skip_next_layer_hc, /*local_full_width=*/window_ring_mode, pack);
+                                       skip_next_layer_hc, /*local_full_width=*/window_ring_mode, pack, prefill_pos);
             if constexpr (!std::is_same_v<Tap, std::nullptr_t>) tap(l);
         }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
@@ -16569,7 +16646,7 @@ struct NanoRunner {
 
     // Same post-layer HC readout as dump_draft_captures. Prefill only
     // needs its final row. Verification retains every possible rollback row.
-    void forward_eagle(unsigned T, const unsigned *base, bool verify) {
+    void forward_eagle(unsigned T, const unsigned *base, bool verify, const unsigned *prefill_pos = nullptr) {
         forward_batch_device_impl(T, base, verify, false, false, [&](unsigned l) {
             if (l != 2 && l != 20 && l != 39) return;
             const unsigned tap = l == 2 ? 0 : l == 20 ? 1 : 2;
@@ -16578,7 +16655,7 @@ struct NanoRunner {
             hc_read_batch_kernel<<<dim3((cfg.hidden + 255) / 256, T - first), 256, 0, stream>>>(
                 pf.lanes->p + size_t(first) * cfg.hc_count * cfg.hidden,
                 store.f32("hc_head_read.weight"), dst + tap * cfg.hidden, cfg.hidden, cfg.hc_count, gru::taps, !eagle->legacy);
-        });
+        }, nullptr, prefill_pos);
     }
 
     // DFlash v13 was trained on taps[t] and token[t] predicting t+1..t+4.
@@ -18912,6 +18989,19 @@ inline int run_main(int argc, char **argv) {
     const bool keep_dead_indexer = (strix::envcfg::lookup_unrecorded("STRIX_NANO_KEEP_DEAD_INDEXER") != nullptr) ||
                                    (strix::envcfg::lookup_unrecorded("STRIX_NANO_INDEXER_FORCE") != nullptr);
     runner.skip_indexer = !keep_dead_indexer;
+#ifdef __HIPCC__
+    if (strix::envcfg::flag("STRIX_NANO_DSA_TOPK", false, strix::EnvFlagMatch::exact)) {
+        runner.skip_indexer = nano_dsa::skip_indexer(runner.cfg, ctx, keep_dead_indexer);
+        runner.dsa_topk = ctx > runner.cfg.idx_top_k;
+        if (runner.dsa_topk && (profile == "exact" || eff_ep_world != 1U || concurrency != 1U ||
+            runner.local_attn_heads != 16U || runner.cfg.head_dim != 256U || !gfx1151_wave32() ||
+            strix::envcfg::lookup_unrecorded("STRIX_NANO_ATTN_SCALAR")))
+            throw std::invalid_argument("STRIX_NANO_DSA_TOPK requires non-exact single-stream, single-rank gfx1151 wave32 WMMA 16x256 prefill");
+    }
+    runner.moe_regw = strix::envcfg::flag("STRIX_NANO_MOE_REGW", false, strix::EnvFlagMatch::exact);
+    if (runner.moe_regw && profile == "exact")
+        throw std::invalid_argument("STRIX_NANO_MOE_REGW is unqualified for --profile exact");
+#endif
     auto t0 = Clock::now();
     const unsigned load_ep_world = runner.window_ring_mode ? 1U : eff_ep_world;
     for (size_t i = 0; i < set.shards.size(); ++i)
@@ -19460,7 +19550,7 @@ inline int run_main(int argc, char **argv) {
                                                          STRIX_GN_API(MemcpyHostToDevice), runner.stream));
                     runner.override_active = !runner.embed_overrides.empty();
                     runner.active_override_pos0 = tpos;
-                    runner.forward_batch_device(t, runner.d_pos.p, false);
+                    runner.forward_batch_device(t, runner.d_pos.p, false, &tpos);
                     runner.override_active = false;
                     if (use_mtp) runner.warm_mtp_chunk(tpos, t, mtp_pre_norm, mtp_h_first);
                     tpos += t;
@@ -19738,9 +19828,9 @@ inline int run_main(int argc, char **argv) {
             const double chunk_t0 = profile_prefill ? std::chrono::duration<double>(Clock::now() - p0).count() : 0.0;
             runner.override_active = !runner.embed_overrides.empty();
             runner.active_override_pos0 = pos;
-            if (use_external && !runner.eagle->needs_anchor() && off + t == prompt.size()) runner.forward_eagle(t, runner.d_pos.p, false);
+            if (use_external && !runner.eagle->needs_anchor() && off + t == prompt.size()) runner.forward_eagle(t, runner.d_pos.p, false, &pos);
             else
-                runner.forward_batch_device(t, runner.d_pos.p, false);
+                runner.forward_batch_device(t, runner.d_pos.p, false, &pos);
             runner.override_active = false;
             if (profile_prefill) {
                 gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
@@ -19816,7 +19906,7 @@ inline int run_main(int argc, char **argv) {
                                                      runner.stream));
                 gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &dpos, sizeof(unsigned),
                                                      STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-                runner.forward_batch_device(t, runner.d_pos.p, false);
+                runner.forward_batch_device(t, runner.d_pos.p, false, &dpos);
                 if (use_mtp) runner.warm_mtp_chunk(dpos, t, mtp_pre_norm, mtp_h_first);
                 dpos += t;
             }

@@ -1971,6 +1971,7 @@ Removal candidates, not proven dead.
 | `STRIX_NANO_DENSE_BF16` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_DENSE_IU4A4` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_DRAFT_SL_SHARD` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_NANO_DSA_TOPK` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_EXPERT_STATS` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_NANO_FP8_FAST_ACCUM` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_GDP_DIRECT_PF` | flag | off | unclassified | **UNDOCUMENTED** |
@@ -1982,6 +1983,7 @@ Removal candidates, not proven dead.
 | `STRIX_NANO_MOE_BF16` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_MOE_BK64` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_MOE_BM32` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_NANO_MOE_REGW` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_MOE_SOA` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_MOE_TILE_M` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_MOE_VAR16` | flag | off | unclassified | `docs/toggles.md` |
