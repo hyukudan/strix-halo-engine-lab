@@ -272,16 +272,16 @@ __global__ __launch_bounds__(256) void quantise_kernel(const float* __restrict__
 // and the first non-finite value meet through shuffles only (no LDS, no barrier), so each wave streams its own row and a
 // CTA keeps eight rows of loads in flight instead of one. Same operations and bits: the row maximum and the first
 // non-finite index in k order do not depend on which wave or lane meets them first.
-inline constexpr unsigned kCtaSteps = 12U, kCtaInputs = 8U * kCtaSteps * 2U * 128U;  // 24,576
-inline constexpr unsigned kWaveSteps = 12U, kWaveInputs = kWaveSteps * 2U * 128U;    // 3,072
+inline constexpr unsigned kCtaSteps = kFullSteps, kCtaInputs = 8U * kCtaSteps * 2U * 128U;  // 24,576
+inline constexpr unsigned kWaveSteps = kFullSteps, kWaveInputs = kWaveSteps * 2U * 128U;    // 3,072
 struct Ident {
     __device__ __forceinline__ static float apply(float a, float) { return a; }
 };
-template <class F, bool Rows, unsigned Waves = 8U>
+template <class F, bool Rows, unsigned Waves = 8U, unsigned kSteps = kFullSteps>
 __device__ __forceinline__ void quantise_cta_row(const float* __restrict__ x0, const float* __restrict__ x1, unsigned x_stride, Act a) {
 #pragma clang fp contract(off)
     static_assert(Waves == 8U || Waves == 1U, "8 waves per row (CTA form) or one (wave-row form)");
-    constexpr unsigned kSteps = Waves == 8U ? kCtaSteps : kWaveSteps;
+    static_assert(kSteps == kShortSteps || kSteps == kFullSteps);
     const unsigned lane = threadIdx.x & 31U;
     const unsigned wave = Waves == 8U ? threadIdx.x >> 5U : 0U;  // the row's step owner
     const unsigned row = Waves == 8U ? blockIdx.x : blockIdx.x * 8U + (threadIdx.x >> 5U);
@@ -377,17 +377,17 @@ __device__ __forceinline__ void quantise_cta_row(const float* __restrict__ x0, c
         }
     }
 }
-template <class F, bool Rows, unsigned Waves = 8U>
+template <class F, bool Rows, unsigned Waves = 8U, unsigned kSteps = kFullSteps>
 __global__ __launch_bounds__(256) void quantise_cta_kernel(const float* __restrict__ x0, const float* __restrict__ x1, unsigned x_stride, Act a) {
-    quantise_cta_row<F, Rows, Waves>(x0, x1, x_stride, a);
+    quantise_cta_row<F, Rows, Waves, kSteps>(x0, x1, x_stride, a);
 }
 // Verdict-gated form: the launch stores nothing when *verdict != 0. The word must not change during the launch (every
 // wave reads the same value before the first barrier).
-template <class F, bool Rows, unsigned Waves = 8U>
+template <class F, bool Rows, unsigned Waves = 8U, unsigned kSteps = kFullSteps>
 __global__ __launch_bounds__(256) void quantise_cta_gated_kernel(const unsigned* __restrict__ verdict, const float* __restrict__ x0,
                                                                  const float* __restrict__ x1, unsigned x_stride, Act a) {
     if (*verdict != 0U) return;
-    quantise_cta_row<F, Rows, Waves>(x0, x1, x_stride, a);
+    quantise_cta_row<F, Rows, Waves, kSteps>(x0, x1, x_stride, a);
 }
 
 // One thread per (column n, block b); load time.
@@ -1116,14 +1116,40 @@ static_assert(kWaveRowsByWidth <= detail::kWaveInputs, "by_width picks wave_rows
 }
 
 inline bool map2_supported(unsigned in) { return in <= detail::kCtaInputs; }
+namespace detail {
+template <class F, bool Rows, bool Gated, unsigned Waves, unsigned Steps>
+inline void launch_quantise_cta(const unsigned* verdict, const float* x0, const float* x1, unsigned stride, Act a, hipStream_t s) {
+    const dim3 grid(padded_rows(a.rows) / (8U / Waves));
+    if constexpr (Gated)
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (quantise_cta_gated_kernel<F, Rows, Waves, Steps>),
+                             grid, dim3(256), 0, s, verdict, x0, x1, stride, a);
+    else
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (quantise_cta_kernel<F, Rows, Waves, Steps>),
+                             grid, dim3(256), 0, s, x0, x1, stride, a);
+}
+
+template <class F, bool Rows, bool Gated, unsigned Waves>
+inline void dispatch_quantise_cta(const unsigned* verdict, const float* x0, const float* x1, unsigned stride, Act a, hipStream_t s) {
+    if (quantise_steps(a.in, Waves) == kShortSteps)
+        launch_quantise_cta<F, Rows, Gated, Waves, kShortSteps>(verdict, x0, x1, stride, a, s);
+    else
+        launch_quantise_cta<F, Rows, Gated, Waves, kFullSteps>(verdict, x0, x1, stride, a, s);
+}
+}  // namespace detail
+
 template <class F = detail::Ident, bool Rows = false>
 inline void enqueue_quantise_map2(const float* x0, const float* x1, unsigned x_stride, const Act& a, hipStream_t s,
                                   QuantiseSchedule schedule = QuantiseSchedule::by_width) {
     schedule = resolve_schedule(schedule, a.in);
-    if (schedule == QuantiseSchedule::wave_rows && a.in <= detail::kWaveInputs)
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::quantise_cta_kernel<F, Rows, 1U>), dim3(padded_rows(a.rows) / 8U), dim3(256), 0, s, x0, x1, x_stride, a);
-    else if (a.in <= detail::kCtaInputs) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::quantise_cta_kernel<F, Rows>), dim3(padded_rows(a.rows)), dim3(256), 0, s, x0, x1, x_stride, a);
-    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, detail::quantise_kernel<Rows>, dim3((padded_rows(a.rows) + 7U) / 8U), dim3(256), 0, s, x0, x_stride, a);
+    const bool single = schedule == QuantiseSchedule::wave_rows && a.in <= detail::kWaveInputs;
+    if (a.in > detail::kCtaInputs) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, detail::quantise_kernel<Rows>, dim3((padded_rows(a.rows) + 7U) / 8U), dim3(256), 0, s, x0, x_stride, a);
+        return;
+    }
+    if (single)
+        detail::dispatch_quantise_cta<F, Rows, false, 1U>(nullptr, x0, x1, x_stride, a, s);
+    else
+        detail::dispatch_quantise_cta<F, Rows, false, 8U>(nullptr, x0, x1, x_stride, a, s);
 }
 inline void enqueue_quantise(const float* x, unsigned x_stride, const Act& a, hipStream_t s,
                              QuantiseSchedule schedule = QuantiseSchedule::by_width) {
@@ -1168,12 +1194,11 @@ inline void enqueue_quantise_rows(const float* x, unsigned x_stride, const Act& 
 inline void enqueue_quantise_rows_gated(const unsigned* verdict, const float* x, unsigned x_stride, const Act& a, hipStream_t s,
                                   QuantiseSchedule schedule = QuantiseSchedule::by_width) {
     schedule = resolve_schedule(schedule, a.in);
-    if (schedule == QuantiseSchedule::wave_rows && a.in <= detail::kWaveInputs)
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::quantise_cta_gated_kernel<detail::Ident, true, 1U>), dim3(padded_rows(a.rows) / 8U), dim3(256), 0,
-                             s, verdict, x, nullptr, x_stride, a);
+    const bool single = schedule == QuantiseSchedule::wave_rows && a.in <= detail::kWaveInputs;
+    if (single)
+        detail::dispatch_quantise_cta<detail::Ident, true, true, 1U>(verdict, x, nullptr, x_stride, a, s);
     else
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::quantise_cta_gated_kernel<detail::Ident, true>), dim3(padded_rows(a.rows)), dim3(256), 0, s,
-                             verdict, x, nullptr, x_stride, a);
+        detail::dispatch_quantise_cta<detail::Ident, true, true, 8U>(verdict, x, nullptr, x_stride, a, s);
 }
 // Requantisation from a weight source (Src::requantise(col, b, n, dst) -> step, see detail::requantise_kernel).
 template <class Src>
