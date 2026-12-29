@@ -16688,14 +16688,29 @@ struct NanoRunner {
     }
 
     // Pair each hidden row with the following token, including across chunk boundaries.
-    void warm_mtp_chunk(unsigned pos, unsigned t, bool pre_norm = false, bool h_first = false) {
-        const float *h = pre_norm ? pf.h_raw_all->p : pf.h_all->p;
+    void warm_mtp_boundary(unsigned pos, bool h_first) {
         if (pos) {
             const unsigned prev = pos - 1U;
             gpu::check(STRIX_GN_API(MemcpyAsync)(d_mtp_pos[0].p, &prev, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyHostToDevice), stream));
             warm_mtp_kv_batch(1U, pf.d_tok_ids->p, mtp_prev_h.p, d_mtp_pos[0].p, h_first);
         }
+    }
+
+    // The pending token is already in pf.d_tok_ids and d_pos holds its target position.
+    void forward_mtp_ar(unsigned pos, unsigned pending, strix::lookup::HistoryCopyRing *history,
+                        bool pre_norm, bool h_first) {
+        warm_mtp_boundary(pos, h_first);
+        forward_batch_device(1, d_pos.p, false);
+        const float *h = pre_norm ? pf.h_raw_all->p : pf.h_all->p;
+        gpu::check(STRIX_GN_API(MemcpyAsync)(mtp_prev_h.p, h, cfg.hidden * sizeof(float),
+                                             STRIX_GN_API(MemcpyDeviceToDevice), stream));
+        if (history) history->append(pending);
+    }
+
+    void warm_mtp_chunk(unsigned pos, unsigned t, bool pre_norm = false, bool h_first = false) {
+        const float *h = pre_norm ? pf.h_raw_all->p : pf.h_all->p;
+        warm_mtp_boundary(pos, h_first);
         if (t > 1U) warm_mtp_kv_batch(t - 1U, pf.d_tok_ids->p + 1U, h, d_pos.p, h_first);
         gpu::check(STRIX_GN_API(MemcpyAsync)(mtp_prev_h.p, h + size_t(t - 1U) * cfg.hidden,
                                              cfg.hidden * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice), stream));
@@ -18716,9 +18731,7 @@ inline int run_main(int argc, char **argv) {
                 size_t trounds = 0U, tdrafted = 0U, taccepted = 0U;
                 if (use_mtp) {
                     unsigned h_draft[5]{}, h_target[6]{};
-                    strix::spec::AdaptiveMtpConfig srv_ap_cfg;
-                    srv_ap_cfg.max_k = mtp_draft;
-                    strix::spec::AdaptiveMtpPlanner srv_mtp_planner(srv_ap_cfg);
+                    strix::spec::AdaptiveMtpPlanner srv_mtp_planner(strix::spec::probing_mtp_config(mtp_draft));
                     const bool copy = runner.ep_world == 1U && mtp_draft == 1U && strix::envcfg::nano_copy_ngram();
                     strix::lookup::HistoryCopyRing history;
                     if (copy) history.append(turn_prompt);
@@ -18732,7 +18745,10 @@ inline int run_main(int argc, char **argv) {
                                                                  STRIX_GN_API(MemcpyHostToDevice), runner.stream));
                             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &tpos, sizeof(unsigned),
                                                                  STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-                            runner.forward_batch_device(1, runner.d_pos.p, false);
+                            if (mtp_adaptive && use_mtp)
+                                runner.forward_mtp_ar(tpos, tnext, copy ? &history : nullptr, mtp_pre_norm, mtp_h_first);
+                            else
+                                runner.forward_batch_device(1, runner.d_pos.p, false);
                             runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
                             gpu::check(STRIX_GN_API(MemcpyAsync)(&tnext, runner.d_batch_best_id.p, sizeof(unsigned),
                                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
@@ -19292,9 +19308,7 @@ inline int run_main(int argc, char **argv) {
         if (use_external && !separate_anchor)
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.eagle->d_prev_token.p, &prompt.back(), sizeof(unsigned),
                                        STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-        strix::spec::AdaptiveMtpConfig ap_cfg;
-        ap_cfg.max_k = mtp_draft;
-        strix::spec::AdaptiveMtpPlanner mtp_planner(ap_cfg);
+        strix::spec::AdaptiveMtpPlanner mtp_planner(strix::spec::probing_mtp_config(mtp_draft));
         const bool copy = use_mtp && runner.ep_world == 1U && mtp_draft == 1U && !spec_timing &&
                           !profile_decode && strix::envcfg::nano_copy_ngram();
         strix::lookup::HistoryCopyRing history;
@@ -19309,7 +19323,10 @@ inline int run_main(int argc, char **argv) {
                                                      STRIX_GN_API(MemcpyHostToDevice), runner.stream));
                 gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos, sizeof(unsigned),
                                                      STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-                runner.forward_batch_device(1, runner.d_pos.p, false);
+                if (mtp_adaptive && use_mtp)
+                    runner.forward_mtp_ar(pos, next_id, copy ? &history : nullptr, mtp_pre_norm, mtp_h_first);
+                else
+                    runner.forward_batch_device(1, runner.d_pos.p, false);
                 runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
                 gpu::check(STRIX_GN_API(MemcpyAsync)(&next_id, runner.d_batch_best_id.p, sizeof(unsigned),
                                                      STRIX_GN_API(MemcpyDeviceToHost), runner.stream));

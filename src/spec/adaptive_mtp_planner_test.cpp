@@ -43,6 +43,28 @@ static unsigned simulate_regime(AdaptiveMtpPlanner &planner,
     return last_k;
 }
 
+static int test_zero_depth_recovery() {
+    int fails = 0;
+    for (unsigned cap : {1U, kMaxAdaptiveMtpK}) {
+        auto cfg = probing_mtp_config(cap);
+        cfg.initial_cond_accept = 0.0;
+        AdaptiveMtpPlanner planner(cfg);
+        for (unsigned round = 1; round <= 64U; ++round) {
+            const unsigned k = planner.choose_k(128U);
+            if (!check(k == (round % 32U == 0U ? 1U : 0U), "bounded retry from AR")) ++fails;
+            // Reject the first probe, then accept the next one.
+            planner.observe_acceptance(k, round == 64U ? k : 0U);
+        }
+        if (!check(planner.choose_k(128U) == 1U, "accepted probe restores drafting")) ++fails;
+    }
+    AdaptiveMtpPlanner limited(probing_mtp_config(1U));
+    for (unsigned i = 0; i < 64U; ++i) {
+        if (!check(limited.choose_k(1U) == 0U && limited.choose_k(128U, 0U) == 0U,
+                   "probes respect tail and hard cap")) ++fails;
+    }
+    return fails;
+}
+
 static int test_planner_regimes() {
     int fails = 0;
     std::mt19937_64 rng(42);
@@ -242,6 +264,7 @@ static int test_gdp_rollback_log() {
 int main() {
     int fails = 0;
     fails += test_planner_regimes();
+    fails += test_zero_depth_recovery();
     fails += test_batch_buckets();
     fails += test_coupled_gumbel_max();
     fails += test_gdp_rollback_log();
