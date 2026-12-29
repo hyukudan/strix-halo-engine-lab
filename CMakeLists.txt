@@ -677,6 +677,17 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-ieee-half-tests)
     add_test(NAME strix-ieee-half-tests COMMAND strix-ieee-half-tests)
 
+    # Host-only half arithmetic. No CUDA runtime or device required.
+    find_path(STRIX_CUDA_HALF_INCLUDE cuda_fp16.h HINTS ${CUDAToolkit_INCLUDE_DIRS} ENV CUDA_PATH PATH_SUFFIXES include)
+    if(STRIX_CUDA_HALF_INCLUDE)
+        add_executable(iu4_gdp6_tests tests/iu4_gdp6_tests.cpp)
+        target_include_directories(iu4_gdp6_tests PRIVATE include)
+        target_include_directories(iu4_gdp6_tests SYSTEM PRIVATE ${STRIX_CUDA_HALF_INCLUDE})
+        target_compile_features(iu4_gdp6_tests PRIVATE cxx_std_20)
+        strix_target_warnings(iu4_gdp6_tests)
+        add_test(NAME iu4_gdp6_tests COMMAND iu4_gdp6_tests)
+    endif()
+
     add_executable(nemochonk_nano_prefill_tests tests/nemochonk_nano_prefill_tests.cpp)
     target_include_directories(nemochonk_nano_prefill_tests PRIVATE include src)
     target_compile_features(nemochonk_nano_prefill_tests PRIVATE cxx_std_20)
