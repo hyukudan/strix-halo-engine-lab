@@ -5,6 +5,7 @@
 // (outside a 1e-4 margin), tau extremes.
 // usage: strix-h3-levers-sparse-router-tests
 #include "h3/block/accel_run.hpp"
+#include "h3/levers/sparse/forward_state.hpp"
 #include "h3/levers/sparse/router_ref.hpp"
 
 #include <algorithm>
@@ -88,6 +89,60 @@ void test_resident_sparse_requests() {
     const auto second = request();
     CHECK(first[0] == 0 && first[1] == layer_mask("2-38,43-49") && first[2] == first[1], "image sparse schedule");
     CHECK(second == first, "resident request lost its initial dense forward");
+}
+
+void test_sparse_fbc_transaction() {
+    using strix::h3::levers::fbc::Action;
+    struct Cache {
+        bool ready = false;
+        int commits = 0;
+        void reset() { ready = false; }
+        void commit(const std::uint16_t*, std::uint32_t, void*) { ready = true; ++commits; }
+    } cache;
+    struct Sparse {
+        ForwardState state;
+        unsigned errors = 0;
+        bool pending = false;
+        int checks = 0;
+        void begin_run() { state.begin_run([&] { errors = 0; }); }
+        void end_forward(void*, bool reused) {
+            state.end_forward(reused, pending, [&] {
+                ++checks;
+                if (errors) throw std::runtime_error("injected LUT violation");
+            });
+        }
+    } sparse;
+    struct Options { Sparse* sparse; };
+    struct Driver { Cache* fbc; Options acc; } driver{&cache, {&sparse}};
+    const auto finish = [&](Action action, unsigned errors) {
+        sparse.state.begin_forward();
+        sparse.errors += errors;
+        strix::h3::block::detail::finish_accel_forward(&sparse, &cache, action, nullptr, 1024, nullptr);
+    };
+    Params p;
+    p.dense_calls = 0;
+    const auto gm = geometry(1024, 128);
+    sparse.pending = sparse_call(p, gm, 0, 0);
+    finish(Action::kFullCommit, 0);
+    finish(Action::kReuse, 0);
+    CHECK(cache.ready && cache.commits == 1 && sparse.state.model_call() == 1 && sparse.checks == 1,
+          "dense block 0 reuse should skip readback and preserve schedule");
+
+    p.dense_layers = 0;
+    sparse.pending = sparse_call(p, gm, 1, 0);
+    finish(Action::kReuse, 0);
+    CHECK(sparse.checks == 2 && sparse.state.model_call() == 1, "validate sparse block 0 on reuse");
+    for (auto action : {Action::kReuse, Action::kFullCommit}) {
+        const int before = cache.commits;
+        bool rejected = false;
+        try { finish(action, 1); } catch (const std::runtime_error&) { rejected = true; }
+        CHECK(rejected && !cache.ready && cache.commits == before && sparse.state.model_call() == 1,
+              "LUT violation must fail immediately without publishing an anchor or advancing");
+        strix::h3::block::detail::reset_accel_run(driver);
+        CHECK(!sparse.errors && sparse.state.model_call() == 0, "restart clears LUT errors and schedule");
+        finish(Action::kFullCommit, 0);
+        CHECK(cache.ready && cache.commits == before + 1 && sparse.state.model_call() == 1, "cold retry");
+    }
 }
 
 void test_geometry() {
@@ -277,6 +332,7 @@ void test_validation() {
 
 int main() {
     test_resident_sparse_requests();
+    test_sparse_fbc_transaction();
     test_geometry();
     test_padding();
     test_two_rank(1000U, 150U, 0.75F, 1);

@@ -65,7 +65,7 @@ struct DeviceAttentionOp {
 // h3-attn-sparse-thr-v1 (levers sparse_attention.hpp, FAST-class, 1 node): one per sampling run. op() is the DiT
 // attention (split calls through the levers SparseAttention: dense K1 at the lever cut for calls < dense_calls and the
 // dense layers, router + sparse K1 + canonical merge otherwise; non-split calls dense). DeviceForward::run brackets
-// each forward with begin_forward(video start) / end_forward (abandon_forward on an FBC reuse: not a counted call).
+// each forward with begin_forward(video start) / end_forward (validate reuse without counting it).
 class SparseAccel {
 public:
     SparseAccel(float tau, std::uint32_t dense_calls, std::uint32_t dense_layers, const std::string& extra_dense_layers);
@@ -76,8 +76,7 @@ public:
     void begin_run();
     DeviceAttentionOp& op();
     void begin_forward(std::uint32_t prefix_rows);
-    void end_forward(void* stream);
-    void abandon_forward();
+    void end_forward(void* stream, bool reused = false);
     // last forward: sparse layers, mean density over them; run totals
     struct Info {
         std::uint32_t sparse_layers = 0, dense_layers = 0;

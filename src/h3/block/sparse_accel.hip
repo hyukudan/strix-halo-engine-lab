@@ -47,8 +47,7 @@ SparseAccel::~SparseAccel() = default;
 void SparseAccel::begin_run() { impl_->sa.begin_run(); }
 DeviceAttentionOp& SparseAccel::op() { return impl_->op; }
 void SparseAccel::begin_forward(std::uint32_t prefix_rows) { impl_->sa.begin_forward(prefix_rows); }
-void SparseAccel::end_forward(void* stream) { impl_->sa.end_forward(static_cast<hipStream_t>(stream)); }
-void SparseAccel::abandon_forward() { impl_->sa.abandon_forward(); }
+void SparseAccel::end_forward(void* stream, bool reused) { impl_->sa.end_forward(static_cast<hipStream_t>(stream), reused); }
 SparseAccel::Info SparseAccel::info() const {
     const sp::SparseTelemetry& t = impl_->sa.telemetry();
     Info i;

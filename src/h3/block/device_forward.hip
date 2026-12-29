@@ -647,7 +647,6 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
                 taps->accel->fbc_action = static_cast<int>(fbc_action);
             }
             if (fbc_action == fbcv::Action::kReuse) {
-                if (sparse) sparse->abandon_forward();  // a reused call is not a counted model call
                 break;  // x = h1 + tail = h_last: on to the final layer
             }
         }
@@ -661,8 +660,7 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
             hip_check(hipStreamSynchronize(s), "sync");
         }
     }
-    if (I.acc.fbc && fbc_action == fbcv::Action::kFullCommit) I.fbc->commit(x, S, s);
-    if (sparse && !(I.acc.fbc && fbc_action == fbcv::Action::kReuse)) sparse->end_forward(sv);  // throws on LUT contract violations
+    detail::finish_accel_forward(sparse, I.acc.fbc ? I.fbc.get() : nullptr, fbc_action, x, S, s);
     const std::uint64_t fl = lin.flush_count(sv);
     if (taps) taps->flushed_groups = fl;
     if (fl && I.strict_flush) throw std::runtime_error("device forward: " + std::to_string(fl) + " flushed rotation groups");
