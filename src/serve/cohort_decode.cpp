@@ -1180,6 +1180,16 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
     if (!std::isfinite(config_.admission_max_wait_ms) || config_.admission_max_wait_ms < 0.0)
         throw std::invalid_argument("cohort decoder: admission age must be finite and nonnegative");
     if (n == 0) throw std::invalid_argument("cohort decoder: backend has no lanes");
+    if (config_.draft.copy_probe && config_.draft.copy_probe_cap) {
+        std::string caps;
+        for (std::uint32_t width = 1; width <= n; ++width) {
+            const auto cap = std::min({config_.draft.copy_probe_cap, max_draft_for_live(config_, width),
+                                       backend_.rows_per_round() - width});
+            if (width > 1U) caps += ',';
+            caps += std::to_string(width) + "=" + std::to_string(cap);
+        }
+        std::fprintf(stderr, "cohort max_copy_by_live %s\n", caps.c_str());
+    }
     if (config_.position_page_rows == 0U)
         throw std::invalid_argument("cohort decoder: page row count must be positive");
     validate_prompt_pieces(config_, backend_.prompt_piece_rule(),
@@ -5901,7 +5911,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             !co_forward && riders.empty() && prompt_rows == 0U && !schedule &&
             std::ranges::all_of(run, [](const Lane* lane) { return !lane->sampler && !lane->request.selection; }) &&
             plan_ragged_verify(rooms, lanes, spare, row_cost, base_row_cost.draft_row_ms,
-                               config_.accept_prior, config_.accept_weight);
+                               config_.accept_prior, config_.accept_weight, decode_passes_);
         if (!ragged)
             round.proposal_depth.plan(rooms, lanes, spare, decode_passes_, row_cost, config_.accept_prior,
                                       config_.accept_weight, forced_round, fixed_min);
@@ -6237,7 +6247,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const double w = temp.offer ? 0.0 : config_.accept_weight;
         for (std::size_t d = 0; d < drafts.size(); ++d) {
             const double claim = d < probabilities->size() ? (*probabilities)[d] : config_.accept_prior;
-            const double p = w > 0.0 && d < l.tried.size() ? (l.kept[d] + w * claim) / (l.tried[d] + w) : claim;
+            // Lookup rows already carry the context drafter's own learned probabilities.
+            const bool lookup = device_on && d >= device_rows;
+            const double p = !lookup && w > 0.0 && d < l.tried.size()
+                ? (l.kept[d] + w * claim) / (l.tried[d] + w) : claim;
             accept.push_back(static_cast<float>(p));
         }
         // drain rate: tokens per step the lane realized so far, this step's full offer counted as one more step
@@ -7268,6 +7281,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const std::uint32_t hits = keep[k] - 1U;
         if (!l.tried.empty()) {
             const auto observe = [&](std::uint32_t depth, bool accepted) {
+                // Only the leading device prefix trains the device planner.
+                // The context drafter scores its own suffix in finish_cycle.
+                if (device_on && depth >= picked.device_rows) return;
                 if (dynamic_depth || full_round_price) {
                     observe_proposal_depth(l.tried[depth], l.kept[depth], accepted, l.last_draft_depth == 0U);
                 } else {
@@ -7292,7 +7308,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 l.slot_draft_gate.observe(picked.drafts[0] == emitted[0], config_.slot_draft_gate, source);
             }
         }
-        l.last_draft_depth = delivered;
+        l.last_draft_depth = device_on
+            ? std::min(delivered, static_cast<std::uint32_t>(picked.device_rows)) : delivered;
         l.result.steps += 1;
         l.result.drafted += delivered;
         l.result.accepted += keep[k] - 1U;

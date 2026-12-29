@@ -75,9 +75,10 @@ struct ProposalDepthLane {
 [[nodiscard]] inline bool plan_ragged_verify(std::span<std::uint32_t> rooms,
                                               std::span<const ProposalDepthLane> lanes,
                                               std::uint32_t spare, const CycleCost& cost,
-                                              double draft_ms, double prior, double weight) {
+                                              double draft_ms, double prior, double weight,
+                                              std::uint64_t round) {
     const auto n = rooms.size();
-    if ((n != 8U && n != 16U) || lanes.size() != n || spare == 0U) return false;
+    if (n < 2U || n > 16U || lanes.size() != n || spare == 0U) return false;
     std::array<spec::BatchVerifyLane, 16> inputs{};
     std::size_t available = 0;
     for (std::size_t i = 0; i < n; ++i) {
@@ -99,9 +100,17 @@ struct ProposalDepthLane {
                 + marginal * static_cast<double>(rows - n);
         curve[rows] = wall + (rows == n ? 0.0 : cost.draft_fixed_ms);
     }
-    const auto plan = spec::BatchVerifyPlanner::plan(std::span(inputs).first(n), spare, cap,
+    auto plan = spec::BatchVerifyPlanner::plan(std::span(inputs).first(n), spare, cap,
                                                       {draft_ms, curve, true});
     if (plan.round_ms == 0.0) return false;
+    // Match the priced planner's rotating retry. At capacity, move a row
+    // from the deepest grant so the probe never displaces an anchor.
+    const auto cadence = std::max<std::size_t>(1U, 16U / n);
+    const auto probe = (round / cadence) % n;
+    if (round % cadence == 0U && rooms[probe] && !lanes[probe].last_depth && !plan.depths[probe]) {
+        if (plan.verify_rows == cap) --*std::max_element(plan.depths.begin(), plan.depths.end());
+        plan.depths[probe] = 1U;
+    }
     for (std::size_t i = 0; i < n; ++i) rooms[i] = static_cast<std::uint32_t>(plan.depths[i]);
     return true;
 }
