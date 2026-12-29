@@ -76,7 +76,9 @@ class PrefixCache {
         std::size_t entries = 0;
     };
 
-    explicit PrefixCache(Config cfg = {}) : config_(cfg) {
+    explicit PrefixCache() : PrefixCache(Config{}) {}
+
+    explicit PrefixCache(Config cfg) : config_(cfg) {
         if (config_.block_tokens == 0) {
             throw std::invalid_argument("PrefixCache: block_tokens must be >= 1");
         }
