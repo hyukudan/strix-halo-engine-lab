@@ -583,7 +583,7 @@ int run(int argc, char** argv) {
     config.default_max_tokens = opts.default_max_tokens;
     config.api_key = read_api_key(opts.api_key_file);
     config.stop_tokens = {set.cfg.eos_id};
-    config.sampling_policy = "greedy";
+    config.sampling_policy = "reject";
     config.request_timings = true;
     config.http_slots = (opts.slots >= 2U) ? opts.slots : 1U;
 
