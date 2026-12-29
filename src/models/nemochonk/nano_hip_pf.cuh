@@ -902,7 +902,11 @@ __global__ __launch_bounds__(256) void dsa_mqa_wmma_fa_dpos_kernel(
         for (int e = 0; e < 8; ++e) {
             s_p[wid][(2U * e + rh) * TK + l16] = static_cast<_Float16>(p_val[e]);
         }
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_amdgcn_wave_barrier();
+#else
         __syncwarp();
+#endif
         const Half16 pf = load_h16(&s_p[wid][l16 * TK]);
 #pragma unroll
         for (int dt = 0; dt < DT; ++dt) {
