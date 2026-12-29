@@ -5,6 +5,15 @@ using strix::core::screen_head_iu4::prefix;
 static_assert(Head::prefix_bytes == 67108864 && Head::code_bytes == 738197504 &&
               Head::scale_count == 23068672 && Head::width - prefix == 3584);
 
+constexpr auto packed = Head::code_bytes + Head::scale_count * sizeof(std::uint16_t);
+static_assert(Head::admits_device(true, 1, 0, Head::vocab, Head::width, packed));
+static_assert(!Head::admits_device(false, 1, 0, Head::vocab, Head::width, packed));
+static_assert(!Head::admits_device(true, 2, 0, Head::vocab, Head::width, packed));
+static_assert(!Head::admits_device(true, 1, 1, Head::vocab, Head::width, packed));
+static_assert(!Head::admits_device(true, 1, 0, Head::vocab / 2, Head::width, packed));
+static_assert(!Head::admits_device(true, 1, 0, Head::vocab, 3072, packed));
+static_assert(!Head::admits_device(true, 1, 0, Head::vocab, Head::width, packed - 1));
+
 int main() {
     constexpr unsigned width = Head::width;
     std::vector<std::uint8_t> codes(Head::code_bytes);

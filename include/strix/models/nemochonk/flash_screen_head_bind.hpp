@@ -12,6 +12,12 @@ struct FlashScreenHead {
         vocab * sizeof(core::screen_head_iu4::Plane<core::screen_head_iu4::prefix>);
     using Binding = core::screen_head_iu4::BindingFor<width>;
 
+    static constexpr bool admits_device(bool quick, unsigned world, unsigned offset, unsigned rows,
+                                         unsigned cols, std::size_t bytes) {
+        return quick && world == 1 && offset == 0 && rows == vocab && cols == width &&
+               bytes == code_bytes + scale_count * sizeof(std::uint16_t);
+    }
+
     // Both immutable host planes must outlive the returned index.
     [[nodiscard]] static Binding bind(std::span<const std::uint8_t> codes,
                                       std::span<const std::uint16_t> scales) {

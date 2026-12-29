@@ -21,6 +21,8 @@
 #include "ragged_bank.cuh"
 #include "strix/exec/gpu_rows.cuh"
 #include "strix/env_flags.hpp"
+#include "strix/core/screen_head_iu4_device.cuh"
+#include "strix/models/nemochonk/flash_screen_head_bind.hpp"
 #include "strix/moe/overlap_partition.hpp"
 #include "strix/pair/int8_g256_wire.hpp"
 #include "strix/moe/shared_expert_partition.hpp"
@@ -65,6 +67,7 @@
 namespace strix::nemochonk::flash_fast {
 
 namespace gpu = exec::gpu_rows;
+namespace screen = core::screen_head_iu4::device;
 namespace rc = moe::ragged;
 namespace sf = weight::scalar_float;
 } // namespace strix::nemochonk::flash_fast
@@ -2849,6 +2852,46 @@ private:
     ReadCoeff final_read_{};
     std::unique_ptr<gpu::Buffer<float>> final_norm_;
     DenseMat output_head_;
+    // Serialized on stream_. Use the shared padded sort runs and finite guards.
+    struct ScreenState {
+        gpu::Buffer<screen::Index<FlashScreenHead::width>> index{1};
+        gpu::Buffer<screen::Workspace<FlashScreenHead::width>> scratch{1};
+        gpu::Buffer<screen::Winner> winners{core::screen_head_iu4::max_rows};
+    };
+    std::unique_ptr<ScreenState> screen_;
+
+    void init_screen(bool quick) {
+        using Head = FlashScreenHead;
+        const auto &w = output_head_;
+        if (w.fmt != DenseFormat::IU4 || !w.ptr || w.rows != head_rows_ || w.cols != kD ||
+            !Head::admits_device(quick, world_, head_row_off_, w.rows, w.cols, w.bytes) ||
+            strix::envcfg::choice("STRIX_FLASH_SCREEN_HEAD_IU4", {"0", "1"}, 0) != 1)
+            return;
+        screen_ = std::make_unique<ScreenState>();
+        const auto *scales = reinterpret_cast<const std::uint16_t *>(w.ptr + Head::code_bytes);
+        gpu::check(screen::build_index<Head::width>(screen_->index.p, {w.ptr, scales},
+                                                   Head::code_bytes, Head::scale_count, stream_, true));
+    }
+
+    bool try_screen(const float *hidden, unsigned rows, unsigned *ids, hipGraphExec_t *graph = nullptr) {
+        if (!screen_ || !screen::admits(rows, {})) return false;
+        auto &state = *screen_;
+        auto emit = [&]() {
+            gpu::check(screen::launch(state.index.p, state.scratch.p, hidden, rows,
+                                      state.winners.p, stream_, {}, true));
+        };
+        if (graph) capture_and_launch(*graph, emit);
+        else emit();
+        // These callers already consume IDs on the host. Never publish a rejection sentinel.
+        std::array<screen::Winner, core::screen_head_iu4::max_rows> results;
+        gpu::check(hipMemcpyAsync(results.data(), state.winners.p, rows * sizeof(screen::Winner),
+                                  hipMemcpyDeviceToHost, stream_));
+        gpu::check(hipStreamSynchronize(stream_));
+        for (unsigned i = 0; i < rows; ++i)
+            if (results[i].id >= screen::vocab || !std::isfinite(results[i].score)) return false;
+        for (unsigned i = 0; i < rows; ++i) ids[i] = results[i].id;
+        return true;
+    }
     unsigned head_row_off_ = 0;
     unsigned head_rows_ = kVocab;
     std::function<void(unsigned *, float *, unsigned)> argmax_reduce_fn_;
@@ -3290,7 +3333,7 @@ private:
                     unsigned rank,
                     unsigned world,
                     const std::string &pattern,
-                    unsigned mtp_drafts = 0)
+                    unsigned mtp_drafts = 0, bool allow_iu4_screen = false)
         : w_(root + "/consolidated.safetensors.index.json"),
           pattern_(pattern),
           dense_fmt_(dense_fmt),
@@ -3390,6 +3433,7 @@ private:
             final_read_ = make_read_coeff(rl.data());
         }
         output_head_ = upload_mat("output", kVocab, kD, head_fmt_, true, head_row_off_, head_rows_);
+        init_screen(allow_iu4_screen);
 
         layers_.resize(92);
         unsigned slot = 0;
@@ -5659,6 +5703,13 @@ private:
     unsigned select_next() {
         const auto t0 = prof_en_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const unsigned lm_blocks = (head_rows_ + 3U) / 4U;
+        if (screen_) {
+            unsigned screened;
+            if (!try_screen(d_hidden_, 1, &screened, &g_lm_head_))
+                screened = select_from(d_hidden_, false);
+            if (prof_en_) prof_.lm_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            return screened;
+        }
         capture_and_launch(g_lm_head_, [&]() {
             if (output_head_.fmt == DenseFormat::IU4) {
                 lm_head_argmax_iu4_g64_soa_kernel<4><<<lm_blocks, 128, 0, stream_>>>(
@@ -5684,7 +5735,9 @@ private:
         return id;
     }
 
-    unsigned select_from(const float *h_ptr) {
+    unsigned select_from(const float *h_ptr, bool allow_screen = true) {
+        unsigned screened;
+        if (allow_screen && try_screen(h_ptr, 1, &screened)) return screened;
         const unsigned lm_blocks = (head_rows_ + 3U) / 4U;
         if (output_head_.fmt == DenseFormat::IU4) {
             lm_head_argmax_iu4_g64_soa_kernel<4><<<lm_blocks, 128, 0, stream_>>>(
@@ -5969,7 +6022,10 @@ private:
         else
             emit_mtp_post();
         unsigned draft_id = 0;
-        if (h_slot >= 0 && h_slot < 4 && output_head_.fmt == DenseFormat::IU4) {
+        if (screen_) {
+            auto *graph = h_slot >= 0 && h_slot < 4 ? &g_mtp_lm_[h_slot] : nullptr;
+            if (!try_screen(h_out, 1, &draft_id, graph)) draft_id = select_from(h_out, false);
+        } else if (h_slot >= 0 && h_slot < 4 && output_head_.fmt == DenseFormat::IU4) {
             const unsigned lm_blocks = (head_rows_ + 3U) / 4U;
             capture_and_launch(g_mtp_lm_[h_slot], [&]() {
                 lm_head_argmax_iu4_g64_soa_kernel<4><<<lm_blocks, 128, 0, stream_>>>(
@@ -6449,31 +6505,7 @@ private:
         // Single-pass batched LM head argmax across all BM rows (TP2-sharded when world > 1)
         const auto vlm0 = mtp_prof_en_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::array<unsigned, 4> truth{};
-        const unsigned lm_blocks = (head_rows_ + 3U) / 4U;
-        if (output_head_.fmt == DenseFormat::IU4 && BM >= 2U && BM <= 4U) {
-            if (BM == 2U)
-                lm_head_argmax_iu4_g64_soa_batch_kernel<4, 2><<<lm_blocks, 128, 0, stream_>>>(
-                    output_head_.ptr, d_ver_hidden_, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
-            else if (BM == 3U)
-                lm_head_argmax_iu4_g64_soa_batch_kernel<4, 3><<<lm_blocks, 128, 0, stream_>>>(
-                    output_head_.ptr, d_ver_hidden_, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
-            else
-                lm_head_argmax_iu4_g64_soa_batch_kernel<4, 4><<<lm_blocks, 128, 0, stream_>>>(
-                    output_head_.ptr, d_ver_hidden_, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
-            argmax_reduce_final_batch_kernel<<<BM, 256, 0, stream_>>>(
-                d_ver_lm_val_, d_ver_lm_idx_, lm_blocks, d_ver_best_ids_, d_ver_best_vals_, head_row_off_);
-            std::array<float, 4> tvals{};
-            gpu::check(hipMemcpyAsync(truth.data(), d_ver_best_ids_, BM * sizeof(unsigned),
-                                      hipMemcpyDeviceToHost, stream_));
-            if (world_ > 1 && argmax_reduce_fn_)
-                gpu::check(hipMemcpyAsync(tvals.data(), d_ver_best_vals_, BM * sizeof(float),
-                                          hipMemcpyDeviceToHost, stream_));
-            gpu::check(hipStreamSynchronize(stream_));
-            if (world_ > 1 && argmax_reduce_fn_) argmax_reduce_fn_(truth.data(), tvals.data(), BM);
-        } else {
-            for (unsigned t = 0; t < BM; ++t)
-                truth[t] = select_from(d_ver_hidden_ + size_t(t) * kD);
-        }
+        launch_lm_head_batch(d_ver_hidden_, BM, truth.data());
         if (mtp_prof_en_) {
             const auto now = std::chrono::steady_clock::now();
             mtp_prof_.ver_lm_s += std::chrono::duration<double>(now - vlm0).count();
@@ -6721,6 +6753,7 @@ private:
 
     void launch_lm_head_batch(const float *hidden_ptr, unsigned BM, unsigned *out_ids) {
         const unsigned lm_blocks = (head_rows_ + 3U) / 4U;
+        if (BM <= ver_max_bm_ && try_screen(hidden_ptr, BM, out_ids)) return;
         if (output_head_.fmt == DenseFormat::IU4 && BM <= ver_max_bm_ &&
             (BM == 2U || BM == 3U || BM == 4U || BM == 6U || BM == 8U || BM == 16U)) {
             if (BM == 2U)
@@ -6759,7 +6792,7 @@ private:
             if (world_ > 1 && argmax_reduce_fn_) argmax_reduce_fn_(out_ids, tvals.data(), BM);
         } else {
             for (unsigned t = 0; t < BM; ++t)
-                out_ids[t] = select_from(hidden_ptr + std::size_t(t) * kD);
+                out_ids[t] = select_from(hidden_ptr + std::size_t(t) * kD, false);
         }
     }
 
