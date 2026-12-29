@@ -1,4 +1,5 @@
 #include "h3/vae/image.hpp"
+#include <optional>
 #include "h3/block/weights.hpp"
 #include "h3/block/torch_rng.hpp"
 #include "h3/vae/latent_stats.hpp"
@@ -252,16 +253,16 @@ std::vector<float> ImageVae::encode(const std::vector<float>& pixels,int H,int W
     block::TorchCpuGenerator rng(42);
     return posterior(m,rng.randn(std::size_t(24)*(H/16)*(W/16)),head_.latents_mean,head_.latents_std);
 }
-std::vector<float> ImageVae::decode(const std::vector<float>& z,int H,int W,const TileFn& fn,const TileDispatch& dispatch) {
+std::vector<float> ImageVae::decode(const std::vector<float>& z,int H,int W,const TileFn& fn,const TileDispatch& dispatch,ImageTilePipeline* pipeline) {
     if(H<32 || W<32 || H%32 || W%32 || z.size()!=std::size_t(24)*(H/16)*(W/16))
         throw std::invalid_argument("image VAE: latent shape");
-    if (!fn) prepare_decoder();
+    if (!fn && !pipeline) prepare_decoder();
     std::vector<float> den=z;
     const auto plane=std::size_t(H/16)*(W/16);
     for(std::size_t i=0;i<den.size();++i) den[i]=den[i]*head_.latents_std[i/plane]+head_.latents_mean[i/plane];
     const auto ty=split_tiles(H),tx=split_tiles(W);
     const auto count=ty.start.size()*tx.start.size();
-    auto eval=[&](std::size_t index) {
+    auto evaluate=[&](std::size_t index,unsigned slot) {
         if(index>=count) throw std::out_of_range("image VAE: tile index");
         const auto iy=index/tx.start.size(),ix=index%tx.start.size();
         const int h=ty.len[iy],w=tx.len[ix];
@@ -269,12 +270,22 @@ std::vector<float> ImageVae::decode(const std::vector<float>& z,int H,int W,cons
         for(int c=0;c<24;++c) for(int y=0;y<ny;++y)
             std::copy_n(den.data()+(std::size_t(c)*(H/16)+ty.start[iy]/16+y)*(W/16)+tx.start[ix]/16,nx,box.data()+(std::size_t(c)*ny+y)*nx);
         const auto pq=precision::post_quant<float>(head_,box,ny*nx);
+        if(pipeline) {
+            pipeline->enqueue(slot,pq,ny,nx);
+            return std::vector<float>{};
+        }
         if(fn) return fn(pq,ny,nx);
         auto x=precision::embed<float>(head_,pq,1,ny,nx);
         const auto rope=image_rope_table(ny,nx,true,rope_axes_);
         for(const auto& l:layers_) precision::layer_forward<float>(l,x,ny*nx+kSuffix,rope);
         return precision::head_out<float>(head_,x,1,ny,nx,nullptr,1);
     };
+    std::optional<ImageTileCursor> cursor;
+    if(pipeline) cursor.emplace(*pipeline);
+    TileEval eval{[&](std::size_t i,std::size_t end) {
+        if(end>count) throw std::out_of_range("image VAE: tile range");
+        return cursor ? cursor->pull(i,end,evaluate) : evaluate(i,0);
+    }};
     std::vector<std::vector<float>> gathered;
     if(dispatch) {
         std::vector<std::size_t> sizes;
@@ -283,7 +294,7 @@ std::vector<float> ImageVae::decode(const std::vector<float>& z,int H,int W,cons
         if(gathered.size()!=count) throw std::invalid_argument("image VAE: gathered tile count");
     }
     auto out=assemble_image_tiles(H,W,[&](std::size_t index,int,int) {
-        return dispatch ? std::move(gathered[index]) : eval(index);
+        return dispatch ? std::move(gathered[index]) : eval.pull(index,count);
     });
     constexpr float mu[]={0.485F,0.456F,0.406F},sd[]={0.229F,0.224F,0.225F};
     for(std::size_t i=0;i<out.size();++i) out[i]=std::clamp(out[i]*sd[i/(std::size_t(H)*W)]+mu[i/(std::size_t(H)*W)],0.0F,1.0F);
