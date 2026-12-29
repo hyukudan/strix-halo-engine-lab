@@ -92,6 +92,19 @@ std::string_view cluster_mode_name(ClusterExecutionMode mode) noexcept {
     return i < kModes.size() ? kModes[i] : "invalid";
 }
 
+std::vector<std::string_view> cluster_price_warnings(const ClusterPolicy& p) {
+    std::vector<std::string_view> warnings;
+    if (!p.memory_fit_single_node) return warnings;
+    const auto priced_single = [](const auto& curve) { return !curve.empty() && curve.front() > 0; };
+    const bool tp = p.curve.tp_cliques.empty() ? priced_single(p.curve.lockstep_ms) :
+        std::any_of(p.curve.tp_cliques.begin(), p.curve.tp_cliques.end(),
+                    [&](const CliqueCurve& c) { return priced_single(c.step_ms); });
+    if (!tp) warnings.emplace_back("unpriced_width: missing width-one TP price, using independent decode at width one");
+    if (p.pair_prefill_ms_per_ktok <= 0 && (!p.allow_ring_prefill_dp_decode || p.curve.ring_curves.empty()))
+        warnings.emplace_back("unpriced_long_prefill: no joint or enabled ring prefill price, using local prefill");
+    return warnings;
+}
+
 void validate_cluster_policy(const ClusterPolicy& p) {
     if (!valid_id(p.execution_identity)) invalid("execution_identity");
     if (p.tier != profile::Name::standard && p.tier != profile::Name::fast && p.tier != profile::Name::turbo)
@@ -628,9 +641,32 @@ ClusterDecision choose_cluster_mode(const ClusterPolicy& p, const ClusterDemand&
                 d_mask = local_capable_mask & ~p_mask;
             }
         }
+        // An idle prefiller costs no active decoder. When borrowing a busy
+        // worker, reprice the same cohort on D with the same capacity and
+        // sparse-curve rules. Clearing pressure bounds this to one extra pass.
+        std::string_view reason = "protect_decode";
+        if (d_mask && (p_mask & d.decode_busy_mask)) {
+            auto remaining = priced;
+            for (const auto r : local_ranks)
+                if ((d_mask >> r) & 1U) remaining -= std::min(remaining, limit_w(r));
+            if (remaining) return decide(independent, "offload_capacity");
+
+            auto reduced = d;
+            reduced.prefill_pressure = false;
+            reduced.lockstep_capable = false;
+            reduced.active_workers_mask = d_mask;
+            const auto offload = choose_cluster_mode(p, reduced);
+            if (offload.dp_tokens_s > 0 && result.dp_tokens_s > 0) {
+                if (result.dp_tokens_s > offload.dp_tokens_s)
+                    return decide(independent, "keep_decode_faster");
+                reason = "offload_preserves_decode";
+            } else {
+                reason = "unpriced_offload";
+            }
+        }
         result.decode_mask = d_mask;
         result.prefill_mask = p_mask;
-        return decide(Mode::asymmetric_dp_with_prefill_offload, "protect_decode");
+        return decide(Mode::asymmetric_dp_with_prefill_offload, reason);
     }
 
     // Decoupled window_ring prefill check (independent of decode rejoin).

@@ -195,6 +195,8 @@ struct ClusterDecision {
     double ring_ms = 0;               // effective ring prefill total cost (ms) when prefill_ring is true
 };
 
+[[nodiscard]] std::vector<std::string_view> cluster_price_warnings(const ClusterPolicy& policy);
+
 // Fresh-cohort crossover. The caller intersects it with live ownership,
 // health, capacity, route qualification, worker generations and session pins.
 [[nodiscard]] ClusterDecision choose_cluster_mode(const ClusterPolicy& policy, const ClusterDemand& demand);
