@@ -65,16 +65,16 @@ __global__ void w2_pair_sparse_kernel(const std::uint8_t* codes, const std::uint
 
 // False retains the incumbent. Once submitted, check status and never replay.
 template<unsigned M, bool Routed = false, class... Route>
-inline bool try_launch_w2_pair_sparse(const std::uint8_t* codes, const std::uint8_t* exps,
+inline bool try_launch_w2_pair_sparse(W2PairPolicy policy, const std::uint8_t* codes, const std::uint8_t* exps,
                                       const float* x, float* y, unsigned mid, unsigned width,
                                       cudaStream_t stream, cudaError_t& status, unsigned cutoff = 12,
                                       const unsigned* ids = nullptr, unsigned slots = 1,
                                       Route... route) {
-    // The shard caller owns its opt-in. The original form keeps the Nano gate.
+    if (!policy.enabled) return false;
     if constexpr (sizeof...(Route)) {
         static_assert(Routed && sizeof...(Route) == 1);
         if (!(route.count && ...)) return false;
-    } else if (!use_w2_pair_sparse()) return false;
+    }
     constexpr unsigned threads = Routed ? 32 * w2_pair_detail::waves : 128;
     if (!codes || !exps || !x || !y || !mid || mid % 32U ||
         !width || cutoff > 16) return false;
