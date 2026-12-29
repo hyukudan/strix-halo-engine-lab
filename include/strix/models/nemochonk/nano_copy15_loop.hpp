@@ -15,6 +15,17 @@ public:
 
     [[nodiscard]] const lookup::Index& history() const noexcept { return copy_.history(); }
 
+    // A fused device draft+verify miss commits through append instead.
+    void append(std::span<const std::uint32_t> consumed) { copy_.append(consumed); }
+
+    template<class Verify, class Restore, class Miss>
+    [[nodiscard]] NanoCopyRound try_copy(
+        std::uint32_t pending, std::uint32_t& pos, std::uint32_t context_end,
+        std::uint32_t remaining, std::span<const std::uint32_t> stops,
+        Verify&& verify, Restore&& restore, Miss&& miss) {
+        return nano_uncoupled_copy_round(copy_, pending, pos, context_end, remaining, stops, verify, restore, miss);
+    }
+
     // pending was already emitted. Emit history()[old_pos + 1, pos) then
     // result.pending if present. draft_one(pending) returns one candidate.
     // Verify, restore and device-error recovery follow nano_uncoupled_copy_round.
@@ -41,8 +52,8 @@ public:
                 std::find(stops.begin(), stops.end(), input[accepted]) == stops.end())
                 neural.pending = target[accepted];
         };
-        const auto result = nano_uncoupled_copy_round(
-            copy_, pending, pos, context_end, remaining, stops, verify, restore, miss);
+        const auto result = try_copy(
+            pending, pos, context_end, remaining, stops, verify, restore, miss);
         return result.skip_drafter ? result : neural;
     }
 

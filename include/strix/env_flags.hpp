@@ -256,6 +256,10 @@ inline bool nano_http_k1() {
     return flag("STRIX_NANO_HTTP_K1", false, EnvFlagMatch::exact);
 }
 
+inline bool nano_copy15() {
+    return envcfg::flag("STRIX_NANO_COPY15", false, EnvFlagMatch::exact);
+}
+
 inline bool nano_copy_ngram(unsigned depth = 1U) {
     return flag("STRIX_NANO_COPY_NGRAM", depth == 1U);
 }

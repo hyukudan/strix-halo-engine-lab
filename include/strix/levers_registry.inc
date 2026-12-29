@@ -1651,6 +1651,7 @@
 {"STRIX_NANO_B17_FULLHIT16", "flag", "off", "exact", "docs/toggles.md"},
 {"STRIX_NANO_B17_WAVE32", "flag", "off", "exact", "docs/toggles.md"},
 {"STRIX_NANO_BF16_BAND128", "flag", "off", "unclassified", ""},
+{"STRIX_NANO_COPY15", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_DENSE_BF16", "text", "site", "unclassified", ""},
 {"STRIX_NANO_DENSE_IU4A4", "text", "site", "unclassified", ""},
 {"STRIX_NANO_DRAFT_SL_SHARD", "text", "site", "unclassified", ""},
