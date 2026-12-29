@@ -16,6 +16,7 @@
 #include "strix/exec/advance_decode_slots.cuh"
 #include "strix/exec/route_counters.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/models/nemochonk/nano_shortcut_overlap_runtime.hpp"
 #include "strix/models/nemochonk/nano_launch_defaults.hpp"
 #include "strix/core/ep2_graph_cache_key.hpp"
 #include "strix/serve/packed_segments.hpp"
@@ -10127,6 +10128,54 @@ struct ExactScreenedHead {
 };
 
 // ---------------------------------------------------------------------------
+// Single-row expert dispatch shared by the drafter and the shortcut side stream.
+inline void single_row_experts(const ResidentStore &store, const ModelConfig &cfg, const std::string &p,
+                               STRIX_GN_API(Stream_t) stream, unsigned *moe_ids, float *moe_z,
+                               float *moe_act, float *moe_slots) {
+    const auto &up_exps = store.req(p + "ffn_up_exps.weight");
+    const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
+#ifdef __HIPCC__
+    if (up_exps.dtype == GgmlType::MXFP4_SOA) {
+        moe_mxfp4_soa_up_compact_kernel<4><<<dim3((4096 + 3) / 4, cfg.top_k), 128, 0, stream>>>(
+            up_exps.dev->p, moe_ids, moe_z, moe_act, cfg.experts, cfg.latent, 4096, cfg.top_k, cfg.expert_clamp);
+    } else {
+        launch_b17_up_compact(stream, cfg.top_k,
+            up_exps.dev->p, moe_ids, moe_z, moe_act, cfg.latent, 4096, cfg.top_k, cfg.expert_clamp);
+    }
+    if (!launch_pair_down(stream, dn_exps, 1, cfg.experts, cfg.latent,
+                          moe_ids, cfg.top_k, moe_act, moe_slots)) {
+        if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
+            moe_mxfp4_soa_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, cfg.top_k), 128, 0, stream>>>(
+                dn_exps.dev->p, moe_ids, moe_act, moe_slots, cfg.experts, 4096, cfg.latent);
+        } else {
+            launch_b17_down_compact(stream, cfg.top_k,
+                dn_exps.dev->p, moe_ids, moe_act, moe_slots, 4096, cfg.latent);
+        }
+    }
+#else
+    if (up_exps.dtype == GgmlType::MXFP4_SOA && cfg.latent == 768U) {
+        moe_mxfp4_soa_up_sub4_ih2_kernel<64><<<dim3((4096 + 63) / 64, cfg.top_k), 256, 0, stream>>>(
+            up_exps.dev->p, moe_ids, moe_z, moe_act, cfg.experts, cfg.latent, 4096, cfg.expert_clamp, 0U);
+    } else if (cfg.latent == 768U) {
+        moe_b17_up_sub4_ih2_kernel<64><<<dim3((4096 + 63) / 64, cfg.top_k), 256, 0, stream>>>(
+            up_exps.dev->p, moe_ids, moe_z, moe_act, cfg.latent, 4096, cfg.expert_clamp, 0U);
+    } else {
+        moe_b17_up_fast_kernel<8><<<dim3((4096 + 7) / 8, cfg.top_k), 256, 0, stream>>>(
+            up_exps.dev->p, moe_ids, moe_z, moe_act, cfg.latent, 4096, cfg.expert_clamp, 0U);
+    }
+    if (!launch_pair_down(stream, dn_exps, 1, cfg.experts, cfg.latent,
+                          moe_ids, cfg.top_k, moe_act, moe_slots)) {
+        if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
+            moe_mxfp4_soa_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, cfg.top_k), 256, 0, stream>>>(
+                dn_exps.dev->p, moe_ids, moe_act, moe_slots, cfg.experts, 4096, cfg.latent);
+        } else {
+            moe_b17_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, cfg.top_k), 256, 0, stream>>>(
+                dn_exps.dev->p, moe_ids, moe_act, moe_slots, 4096, cfg.latent);
+        }
+    }
+#endif
+}
+
 // MTP BF16 Drafter (blk.40.*, reuses main token_embd/output)
 // ---------------------------------------------------------------------------
 struct MtpDrafter {
@@ -10583,48 +10632,7 @@ struct MtpDrafter {
         if (mark_dense) mark_dense();
 #endif
 
-        const auto &up_exps = store.req(p + "ffn_up_exps.weight");
-        const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
-#ifdef __HIPCC__
-        if (up_exps.dtype == GgmlType::MXFP4_SOA) {
-            moe_mxfp4_soa_up_compact_kernel<4><<<dim3((4096 + 3) / 4, cfg.top_k), 128, 0, stream>>>(
-                up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.experts, cfg.latent, 4096, cfg.top_k, cfg.expert_clamp);
-        } else {
-            launch_b17_up_compact(stream, cfg.top_k,
-                up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.top_k, cfg.expert_clamp);
-        }
-        if (!launch_pair_down(stream, dn_exps, 1, cfg.experts, cfg.latent,
-                              moe_ids.p, cfg.top_k, moe_act.p, moe_slots.p)) {
-            if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
-                moe_mxfp4_soa_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, cfg.top_k), 128, 0, stream>>>(
-                    dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, cfg.experts, 4096, cfg.latent);
-            } else {
-                launch_b17_down_compact(stream, cfg.top_k,
-                    dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, 4096, cfg.latent);
-            }
-        }
-#else
-        if (up_exps.dtype == GgmlType::MXFP4_SOA && cfg.latent == 768U) {
-            moe_mxfp4_soa_up_sub4_ih2_kernel<64><<<dim3((4096 + 63) / 64, cfg.top_k), 256, 0, stream>>>(
-                up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.experts, cfg.latent, 4096, cfg.expert_clamp, 0U);
-        } else if (cfg.latent == 768U) {
-            moe_b17_up_sub4_ih2_kernel<64><<<dim3((4096 + 63) / 64, cfg.top_k), 256, 0, stream>>>(
-                up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.expert_clamp, 0U);
-        } else {
-            moe_b17_up_fast_kernel<8><<<dim3((4096 + 7) / 8, cfg.top_k), 256, 0, stream>>>(
-                up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.expert_clamp, 0U);
-        }
-        if (!launch_pair_down(stream, dn_exps, 1, cfg.experts, cfg.latent,
-                              moe_ids.p, cfg.top_k, moe_act.p, moe_slots.p)) {
-            if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
-                moe_mxfp4_soa_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, cfg.top_k), 256, 0, stream>>>(
-                    dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, cfg.experts, 4096, cfg.latent);
-            } else {
-                moe_b17_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, cfg.top_k), 256, 0, stream>>>(
-                    dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, 4096, cfg.latent);
-            }
-        }
-#endif
+        single_row_experts(store, cfg, p, stream, moe_ids.p, moe_z.p, moe_act.p, moe_slots.p);
         if (mark_moe) mark_moe();
         moe_combine_rmsnorm_kernel<<<1, 256, 0, stream>>>(moe_slots.p, moe_weights.p,
                                                           store.f32(p + "ffn_routed_norm.weight"), moe_mixed.p,
@@ -11800,6 +11808,7 @@ struct NanoRunner {
     }
 
     ~NanoRunner() {
+        shortcut_runner.reset();
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         // Callback storage and the link must outlive queued work, including on unwind.
         if (stream && ep_mapped_join.capacity()) {
@@ -11900,6 +11909,7 @@ struct NanoRunner {
 
     void ensure_prefill_scratch(unsigned max_t) {
         if (pf.cap >= max_t) return;
+        shortcut_runner.reset();
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         ++ep_buffer_epoch;
 #endif
@@ -14420,6 +14430,59 @@ struct NanoRunner {
         prof_dec_mark(&dec_prof.hc_write_ms);
     }
 
+    void single_row_router(STRIX_GN_API(Stream_t) target, const std::string &p,
+                           const float *input, float *logits, float *latent) {
+        // Fused gate_inp + latent_down (1 launch instead of 2!)
+        const auto &tg = store.req(p + "ffn_gate_inp.weight");
+#ifndef __HIPCC__
+        if (tg.dtype == GgmlType::IU4_G64_SOA) {
+            const unsigned h2_smem = iu4_h2_smem_bytes(1U, cfg.hidden);
+            if (use_iu4_retile(1, cfg.hidden)) {
+                strix::core::iu4_retile::launch<1>(target, input, cfg.hidden,
+                    {tg.dev->p, logits, cfg.experts},
+                    {store.req(p + "ffn_latent_down.weight").dev->p, latent, cfg.latent});
+            } else {
+                matmat_soa_pair_cuda_kernel<true, 8, 1><<<(cfg.experts + cfg.latent + 7) / 8, 256, h2_smem, target>>>(
+                    tg.dev->p, logits, cfg.experts,
+                    store.req(p + "ffn_latent_down.weight").dev->p, latent, cfg.latent,
+                    input, cfg.hidden);
+            }
+        } else if (tg.dtype == GgmlType::Q8_0_SOA) {
+            matmat_soa_pair_cuda_kernel<false, 4, 1><<<(cfg.experts + cfg.latent + 3) / 4, 128, 0, target>>>(
+                tg.dev->p, logits, cfg.experts,
+                store.req(p + "ffn_latent_down.weight").dev->p, latent, cfg.latent,
+                input, cfg.hidden);
+        } else
+#else
+        if (tg.dtype == GgmlType::IU4_G64_SOA) {
+            matmat_iu4_g64_soa_pair_hip_kernel<8, 1><<<(cfg.experts + cfg.latent + 7) / 8, 256, 0, target>>>(
+                tg.dev->p, logits, cfg.experts,
+                store.req(p + "ffn_latent_down.weight").dev->p, latent, cfg.latent,
+                input, cfg.hidden);
+        } else
+#endif
+        matvec_bf16_pair_kernel<8><<<(cfg.experts + cfg.latent + 7) / 8, 256, cfg.hidden * sizeof(float), target>>>(
+            reinterpret_cast<const std::uint16_t *>(tg.dev->p),
+            logits, cfg.experts,
+            reinterpret_cast<const std::uint16_t *>(store.req(p + "ffn_latent_down.weight").dev->p),
+            latent, cfg.latent, input, cfg.hidden);
+    }
+
+    void finish_moe(const std::string &p, unsigned T, float *up,
+                    const float *next_wr0, const float *next_gn0, float *next_dst0,
+                    const float *next_wr1, const float *next_gn1, float *next_dst1) {
+        if (next_wr0 && next_gn0 && next_dst0) {
+            hc_write_add_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
+                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
+                up, pf.shexp_out->p, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
+                cfg.hidden, cfg.hc_count, cfg.rms_eps);
+        } else {
+            hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
+                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
+                up, pf.shexp_out->p, cfg.hidden, cfg.hc_count);
+        }
+    }
+
     void moe_ffn_batch(unsigned l, unsigned T, bool skip_hc_read = false,
                        const float *next_wr0 = nullptr, const float *next_gn0 = nullptr, float *next_dst0 = nullptr,
                        const float *next_wr1 = nullptr, const float *next_gn1 = nullptr, float *next_dst1 = nullptr
@@ -14501,40 +14564,7 @@ struct NanoRunner {
         const bool dedup_t5_to_7 = T >= 5U && T <= 7U && cfg.top_k <= 64U / T && cfg.experts <= 512U;
 #endif
         if (moe_pair_bf16 && T == 1) {
-            // Fused gate_inp + latent_down (1 launch instead of 2!)
-            const auto &tg = store.req(p + "ffn_gate_inp.weight");
-#ifndef __HIPCC__
-            if (tg.dtype == GgmlType::IU4_G64_SOA) {
-                const unsigned h2_smem = iu4_h2_smem_bytes(1U, cfg.hidden);
-                if (use_iu4_retile(1, cfg.hidden)) {
-                    strix::core::iu4_retile::launch<1>(stream, pf.shortcut->p, cfg.hidden,
-                        {tg.dev->p, pf.moe_logits->p, cfg.experts},
-                        {store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent});
-                } else {
-                    matmat_soa_pair_cuda_kernel<true, 8, 1><<<(cfg.experts + cfg.latent + 7) / 8, 256, h2_smem, stream>>>(
-                        tg.dev->p, pf.moe_logits->p, cfg.experts,
-                        store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
-                        pf.shortcut->p, cfg.hidden);
-                }
-            } else if (tg.dtype == GgmlType::Q8_0_SOA) {
-                matmat_soa_pair_cuda_kernel<false, 4, 1><<<(cfg.experts + cfg.latent + 3) / 4, 128, 0, stream>>>(
-                    tg.dev->p, pf.moe_logits->p, cfg.experts,
-                    store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
-                    pf.shortcut->p, cfg.hidden);
-            } else
-#else
-            if (tg.dtype == GgmlType::IU4_G64_SOA) {
-                matmat_iu4_g64_soa_pair_hip_kernel<8, 1><<<(cfg.experts + cfg.latent + 7) / 8, 256, 0, stream>>>(
-                    tg.dev->p, pf.moe_logits->p, cfg.experts,
-                    store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
-                    pf.shortcut->p, cfg.hidden);
-            } else
-#endif
-            matvec_bf16_pair_kernel<8><<<(cfg.experts + cfg.latent + 7) / 8, 256, cfg.hidden * sizeof(float), stream>>>(
-                reinterpret_cast<const std::uint16_t *>(tg.dev->p),
-                pf.moe_logits->p, cfg.experts,
-                reinterpret_cast<const std::uint16_t *>(store.req(p + "ffn_latent_down.weight").dev->p),
-                pf.moe_z->p, cfg.latent, pf.shortcut->p, cfg.hidden);
+            single_row_router(stream, p, pf.shortcut->p, pf.moe_logits->p, pf.moe_z->p);
             prof_dec_mark(&dec_prof.moe_gate_ms);
             if (dec_prof_active) {
                 dec_prof.moe_gate_bytes += mat_bytes_of(p + "ffn_gate_inp.weight");
@@ -15626,16 +15656,7 @@ struct NanoRunner {
         }
         }
         prof_dec_mark(&dec_prof.moe_shexp_ms);
-        if (next_wr0 && next_gn0 && next_dst0) {
-            hc_write_add_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
-                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
-                pf.moe_up->p, pf.shexp_out->p, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
-                cfg.hidden, cfg.hc_count, cfg.rms_eps);
-        } else {
-            hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
-                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
-                pf.moe_up->p, pf.shexp_out->p, cfg.hidden, cfg.hc_count);
-        }
+        finish_moe(p, T, pf.moe_up->p, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1);
         pf_prof.moe_shexp_ms += prof_mark();
         prof_dec_mark(&dec_prof.hc_write_ms);
         if (dec_prof_active) {
@@ -15826,9 +15847,111 @@ struct NanoRunner {
         prof_dec_mark(&dec_prof.head_norm_ms);
     }
 
+    using Overlap = shortcut::ShortcutOverlapRunner;
+    std::unique_ptr<Overlap> shortcut_runner;
+
+    // Only the ordinary eager decode entry points call this. Probe once after
+    // prefill, when the final mixer allocations are known and capture is off.
+    void forward_eager_decode() {
+        if (!shortcut_runner) return forward_batch_device(1, d_pos.p, false);
+        if (!shortcut_runner->ready()) {
+            exec::ShortcutScratch staging{pf.x_bf16->p, pf.x_bf16->n * sizeof(std::uint16_t)};
+#ifdef __HIPCC__
+            if (pf.hip_x16_tmp)
+                staging = {pf.hip_x16_tmp->p, pf.hip_x16_tmp->n * sizeof(_Float16)};
+#endif
+            if (!shortcut_runner->init(stream, {pf.x->p, pf.x->n * sizeof(float)}, staging)) {
+                shortcut_runner.reset();
+                return forward_batch_device(1, d_pos.p, false);
+            }
+        }
+        forward_batch_device_impl<true>(1, d_pos.p, false, false);
+    }
+
+    template<class Mixer, class Finish>
+    struct ShortcutOps : Overlap::EventOps {
+        using Stream = STRIX_GN_API(Stream_t);
+        using Scratch = exec::ShortcutScratch;
+        using Arena = shortcut::SideArena;
+        NanoRunner &r;
+        const std::string &p;
+        Mixer &mix;
+        Finish &finish;
+
+        static Arena &arena(Scratch s) { return *static_cast<Arena *>(s.data); }
+        static void check_launch() { gpu::check(STRIX_GN_API(GetLastError)()); }
+
+        void router(Stream side, const float *input, Scratch s) {
+            r.single_row_router(side, p, input, arena(s).logits, arena(s).latent);
+            check_launch();
+        }
+        void latent_down(Stream, const float *, Scratch) {} // fused with router
+        void route(Stream side, Scratch s) {
+            auto &a = arena(s);
+            route_fast_batch_kernel<<<1, 32, 0, side>>>(a.logits, r.store.f32(p + "exp_probs_b.bias"),
+                r.cfg.experts, r.cfg.top_k, a.ids, a.weights);
+            check_launch();
+        }
+        void experts(Stream side, Scratch s) {
+            auto &a = arena(s);
+            single_row_experts(r.store, r.cfg, p, side, a.ids, a.latent, a.act, a.slots);
+            check_launch();
+        }
+        void combine(Stream side, Scratch s) {
+            auto &a = arena(s);
+            moe_combine_rmsnorm_batch_kernel<<<1, 256, 0, side>>>(a.slots, nullptr, a.weights,
+                r.store.f32(p + "ffn_routed_norm.weight"), a.mixed,
+                r.cfg.latent, r.cfg.top_k, r.cfg.expert_scale, r.cfg.rms_eps);
+            check_launch();
+        }
+        void latent_up(Stream side, Scratch s) {
+            // Admitted single-row projections consume float directly, with no staging.
+            auto &a = arena(s);
+            const auto &w = r.store.req(p + "ffn_latent_up.weight");
+            const unsigned k = r.cfg.latent, rows = r.cfg.hidden;
+            if (w.dtype == GgmlType::BF16) {
+                matvec_bf16_kernel<8><<<(rows + 7) / 8, 256, k * sizeof(float), side>>>(
+                    reinterpret_cast<const std::uint16_t *>(w.dev->p), a.mixed, a.up, k, rows, -1.f);
+            } else {
+#ifdef __HIPCC__
+                dispatch_matmat_iu4_g64_soa_hip(w.dev->p, a.mixed, a.up, 1, k, rows, -1.f, side);
+#else
+                if (use_iu4_retile(1, k))
+                    strix::core::iu4_retile::launch<1>(side, a.mixed, k, {w.dev->p, a.up, rows});
+                else
+                    matmat_iu4_g64_soa_cuda_kernel<4, 1><<<(rows + 3) / 4, 128, iu4_h2_smem_bytes(1, k), side>>>(
+                        w.dev->p, a.mixed, a.up, k, rows, -1.f);
+#endif
+            }
+            check_launch();
+        }
+        void mixer(Stream, Scratch) { mix(); check_launch(); }
+        void shared_ffn(Stream, Scratch) {
+            r.launch_matmat(p + "ffn_up_shexp.weight", r.pf.x->p, r.pf.shexp_act->p,
+                            1, r.cfg.hidden, r.local_shexp_inter, r.cfg.expert_clamp);
+            r.launch_matmat(p + "ffn_down_shexp.weight", r.pf.shexp_act->p, r.pf.shexp_out->p,
+                            1, r.local_shexp_inter, r.cfg.hidden);
+            check_launch();
+        }
+        void hc_write_add(Stream, Scratch, Scratch s) { finish(arena(s).up); check_launch(); }
+    };
+
+    bool shortcut_layout(const std::string &p) const {
+        static_assert(shortcut::params::moe::expert_hidden_dim == 4096);
+        const auto gate = store.req(p + "ffn_gate_inp.weight").dtype;
+        const auto up = store.req(p + "ffn_latent_up.weight").dtype;
+        const auto expert = store.req(p + "ffn_up_exps.weight").dtype;
+        return (gate == GgmlType::IU4_G64_SOA || gate == GgmlType::BF16) &&
+               store.req(p + "ffn_latent_down.weight").dtype == gate &&
+               (up == GgmlType::IU4_G64_SOA || up == GgmlType::BF16) &&
+               (expert == GgmlType::MXFP4_SOA || expert == GgmlType::MXFP4) &&
+               store.req(p + "ffn_down_exps.weight").dtype == expert;
+    }
+
     // Resident per-layer forward step factored out of forward_batch_device_impl's layer loop.
     // Preserves exact fused cross-layer HC reads via skip_next_layer_hc and exact bits when
     // STRIX_NANO_PF_WINDOW_RING is off.
+    template<bool OverlapDecode = false>
     void forward_layer_batch_device(unsigned l, unsigned T, const unsigned *d_pos0, bool save_gdp_snaps,
                                     bool multislot, bool multislot_verify2, bool &skip_next_layer_hc,
                                     bool local_full_width = false, const PackedPass *pack = nullptr) {
@@ -15862,6 +15985,43 @@ struct NanoRunner {
         const float *next_gn = fuse_wr_rd ? store.f32(p + "ffn_norm.weight") : nullptr;
         float *next_dst = fuse_wr_rd ? pf.x->p : nullptr;
         if (fuse_wr_rd) skip_ffn_hc = true;
+        auto run_mixer = [&] {
+            if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, false, local_full_width, pack);
+            else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, false, local_full_width, pack);
+        };
+
+        // Fuse end-of-layer hc_write_add with next layer's hc_read_rmsnorm (pair if next is MoE!)
+        const float *nwr0 = nullptr, *ngn0 = nullptr, *nwr1 = nullptr, *ngn1 = nullptr;
+        float *ndst0 = nullptr, *ndst1 = nullptr;
+        if (!no_hc_fuse && has_ffn && (l + 1U) < cfg.n_layers) {
+            const std::string np = "blk." + std::to_string(l + 1U) + ".";
+            const bool n_moe = (store.map.count(np + "ffn_up_exps.weight") != 0) && (store.map.count(np + "hc_moe_read.weight") != 0);
+            const bool n_attn = (gdp_state.count(l + 1U) != 0) || (attn_cache.count(l + 1U) != 0);
+            if (n_attn) {
+                nwr0 = store.f32(np + "hc_attn_read.weight");
+                ngn0 = store.f32(np + "attn_norm.weight");
+                ndst0 = pf.x->p;
+                if (n_moe) {
+                    nwr1 = store.f32(np + "hc_moe_read.weight");
+                    ngn1 = store.f32(np + "ffn_pre_exp_norm.weight");
+                    ndst1 = pf.shortcut->p;
+                }
+                skip_next_layer_hc = true;
+            }
+        }
+        if constexpr (OverlapDecode) {
+            if (T == 1U && !multislot && !multislot_verify2 && !save_gdp_snaps && !pack &&
+                !local_full_width && ep_world == 1U && !capture_expert_stats &&
+                has_moe && !has_dense_ffn && fuse_wr_rd && skip_attn_hc &&
+                store.map.count(p + "hc_moe_read.weight") && shortcut_layout(p)) {
+                auto finish = [&](float *up) {
+                    finish_moe(p, T, up, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1);
+                };
+                ShortcutOps<decltype(run_mixer), decltype(finish)> ops{{}, *this, p, run_mixer, finish};
+                if (shortcut_runner->try_layer(l, 1U, T, pf.shortcut->p, ops)) return;
+            }
+        }
+
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         const bool is_gdp_l = (gdp_state.count(l) != 0);
         const bool can_mixer_overlap = !pack && !local_full_width && can_mixer_overlap_layer(l, T) && has_moe && !has_dense_ffn && fuse_wr_rd;
@@ -15910,28 +16070,8 @@ struct NanoRunner {
             }
         } else
 #endif
-        if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, false, local_full_width, pack);
-        else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, false, local_full_width, pack);
+        run_mixer();
 
-        // Fuse end-of-layer hc_write_add with next layer's hc_read_rmsnorm (pair if next is MoE!)
-        const float *nwr0 = nullptr, *ngn0 = nullptr, *nwr1 = nullptr, *ngn1 = nullptr;
-        float *ndst0 = nullptr, *ndst1 = nullptr;
-        if (!no_hc_fuse && has_ffn && (l + 1U) < cfg.n_layers) {
-            const std::string np = "blk." + std::to_string(l + 1U) + ".";
-            const bool n_moe = (store.map.count(np + "ffn_up_exps.weight") != 0) && (store.map.count(np + "hc_moe_read.weight") != 0);
-            const bool n_attn = (gdp_state.count(l + 1U) != 0) || (attn_cache.count(l + 1U) != 0);
-            if (n_attn) {
-                nwr0 = store.f32(np + "hc_attn_read.weight");
-                ngn0 = store.f32(np + "attn_norm.weight");
-                ndst0 = pf.x->p;
-                if (n_moe) {
-                    nwr1 = store.f32(np + "hc_moe_read.weight");
-                    ngn1 = store.f32(np + "ffn_pre_exp_norm.weight");
-                    ndst1 = pf.shortcut->p;
-                }
-                skip_next_layer_hc = true;
-            }
-        }
         if (has_dense_ffn) dense_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width);
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         else if (has_moe && mixer_split) {
@@ -16177,7 +16317,7 @@ struct NanoRunner {
     }
 #endif
 
-    template <class Tap = std::nullptr_t>
+    template <bool OverlapDecode = false, class Tap = std::nullptr_t>
     void forward_batch_device_impl(unsigned T, const unsigned *d_pos0, bool save_gdp_snaps,
                                    bool multislot, bool multislot_verify2 = false, Tap tap = nullptr,
                                    const PackedPass *pack = nullptr) {
@@ -16215,7 +16355,7 @@ struct NanoRunner {
         embed_batch_device(T);
         bool skip_next_layer_hc = false;
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
-            forward_layer_batch_device(l, T, d_pos0, save_gdp_snaps, multislot, multislot_verify2,
+            forward_layer_batch_device<OverlapDecode>(l, T, d_pos0, save_gdp_snaps, multislot, multislot_verify2,
                                        skip_next_layer_hc, /*local_full_width=*/window_ring_mode, pack);
             if constexpr (!std::is_same_v<Tap, std::nullptr_t>) tap(l);
         }
@@ -18658,6 +18798,13 @@ inline int run_main(int argc, char **argv) {
     const unsigned max_verify_rows = copy15 ? nano_copy_verify_rows
         : std::max(mtp_draft + 1U, concurrency * (mtp_draft > 0U ? 2U : 1U));
     runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, max_verify_rows));
+    namespace shape = strix::nemochonk::shortcut::params;
+    if (profile == "turbo" && concurrency == 1U && eff_ep_world == 1U &&
+        !use_graph && !profile_decode && !profile_prefill &&
+        set.cfg.hidden == shape::dim && set.cfg.experts == shape::moe::num_experts &&
+        set.cfg.top_k == shape::moe::num_experts_per_tok && set.cfg.latent == shape::moe::expert_latent_dim &&
+        strix::envcfg::nano_shortcut_overlap() && !env_w2_sparsity_stats_enabled() && !env_w2_skip_zero_enabled())
+        runner.shortcut_runner = std::make_unique<NanoRunner::Overlap>();
     const bool verify_split_kv = runner.split_kv_ready(runner.cfg.head_dim, max_verify_rows);
     if (concurrency > 1U) runner.init_multislot(concurrency, mtp_draft > 0U && runner.mtp_drafter != nullptr);
 #ifndef __HIPCC__
@@ -19202,7 +19349,7 @@ inline int run_main(int argc, char **argv) {
                                 runner.argmax_single_device(runner.x_buf.p, d_next_id);
                             });
                         } else {
-                            runner.forward_batch_device(1, runner.d_pos.p, false);
+                            runner.forward_eager_decode();
                             runner.argmax_single_device(runner.x_buf.p, d_next_id);
                         }
                         gpu::check(STRIX_GN_API(MemcpyAsync)(&tnext, d_next_id, sizeof(unsigned),
@@ -19889,7 +20036,7 @@ inline int run_main(int argc, char **argv) {
                     runner.argmax_single_device(runner.x_buf.p, d_next_id);
                 });
             } else {
-                runner.forward_batch_device(1, runner.d_pos.p, false);
+                runner.forward_eager_decode();
                 runner.argmax_single_device(runner.x_buf.p, d_next_id);
             }
             gpu::check(STRIX_GN_API(MemcpyAsync)(&next_id, d_next_id, sizeof(unsigned),
