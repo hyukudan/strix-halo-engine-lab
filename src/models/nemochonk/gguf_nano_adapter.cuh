@@ -11817,6 +11817,34 @@ struct NanoRunner {
 #ifdef __HIPCC__
     using DownMode = strix::core::iu4_retile::K4096Mode;
     DownMode shared_down_mode = DownMode::off;
+    using DownColumns = std::unordered_map<const Byte *, std::unique_ptr<gpu::Buffer<Byte>>>;
+    std::unique_ptr<DownColumns> down_columns;
+
+    void prepare_down_columns() {
+        namespace col = strix::core::iu4_retile::col;
+        down_columns = std::make_unique<DownColumns>();
+        for (const auto &[name, tensor] : store.map) {
+            if (!name.ends_with(".ffn_down_shexp.weight")) continue;
+            if (tensor.dtype != GgmlType::IU4_G64_SOA || !tensor.dev || !tensor.info ||
+                tensor.info->dims.size() != 2 || tensor.info->dims[0] != col::K ||
+                tensor.info->dims[1] != cfg.hidden)
+                throw std::runtime_error("shared down column layout requires IU4 G64 [4096, hidden]");
+            auto buf = std::make_unique<gpu::Buffer<Byte>>(col::bytes(cfg.hidden));
+            col::prepare(stream, tensor.dev->p, buf->p, cfg.hidden);
+            gpu::check(hipGetLastError());
+            store.total_bytes += col::bytes(cfg.hidden);
+            down_columns->emplace(tensor.dev->p, std::move(buf));
+        }
+        gpu::check(hipStreamSynchronize(stream));
+        std::cout << "Nano shared down column layers=" << down_columns->size() << "\n";
+    }
+
+    void launch_shared_down(hipStream_t queue, const float *x, strix::core::iu4_retile::Projection p) {
+        if (shared_down_mode == DownMode::column)
+            p.weights = down_columns->at(p.weights)->p;
+        strix::core::iu4_retile::launch_direct_k4096(queue, x, p, shared_down_mode);
+    }
+
     unsigned masked_decode_bm = 0U;
     bool dense_t16_decode = false;
     bool dense_regw = false;
@@ -12957,8 +12985,7 @@ struct NanoRunner {
             }
             if (shared_down_mode != DownMode::off && T == 1U && k == 4096U && clamp < 0.f &&
                 &st == &store && name.ends_with(".ffn_down_shexp.weight")) {
-                strix::core::iu4_retile::launch_direct_k4096(
-                    stream, X, {static_cast<const std::uint8_t *>(w), Y, rows}, shared_down_mode);
+                launch_shared_down(stream, X, {static_cast<const std::uint8_t *>(w), Y, rows});
                 return;
             }
             dispatch_matmat_iu4_g64_soa_hip(
@@ -14675,8 +14702,7 @@ struct NanoRunner {
                         pf.x->p, pf.shexp_act->p, T, cfg.hidden, local_shexp_inter, cfg.expert_clamp, side);
                     const auto *down = static_cast<const std::uint8_t *>(sd.dev->p);
                     if (shared_down_mode != DownMode::off && T == 1U && local_shexp_inter == 4096U)
-                        strix::core::iu4_retile::launch_direct_k4096(
-                            side, pf.shexp_act->p, {down, pf.shexp_out->p, cfg.hidden}, shared_down_mode);
+                        launch_shared_down(side, pf.shexp_act->p, {down, pf.shexp_out->p, cfg.hidden});
                     else
                         dispatch_matmat_iu4_g64_soa_hip(down, pf.shexp_act->p, pf.shexp_out->p,
                             T, local_shexp_inter, cfg.hidden, -1.f, side);
@@ -18627,7 +18653,11 @@ inline int run_main(int argc, char **argv) {
         // Resolve once before capture. 1 selects the two-wave trial, 8 the wider CTA.
         const int mode = strix::envcfg::choice("STRIX_NANO_SHARED_DOWN_FAST", {"0", "1", "2", "8"}, 0);
         const bool sparse = strix::envcfg::flag("STRIX_NANO_SHARED_DOWN_SPARSE", false);
-        if ((sparse || mode) && is_gfx1151_wave32()) {
+        if (strix::envcfg::flag("STRIX_NANO_SHARED_DOWN_COL", false)) {
+            if (!is_gfx1151_wave32() || dense_fmt != DenseFmt::IU4 || runner.local_shexp_inter != 4096U)
+                throw std::invalid_argument("shared down column mode requires gfx1151 Wave32, IU4 and local K=4096");
+            runner.shared_down_mode = NanoRunner::DownMode::column;
+        } else if ((sparse || mode) && is_gfx1151_wave32()) {
             using Down = strix::core::iu4_retile::K4096Mode;
             runner.shared_down_mode = sparse ? Down::sparse : (mode == 3 ? Down::eight : Down::two);
         }
@@ -18922,6 +18952,7 @@ inline int run_main(int argc, char **argv) {
     }
     if (dense_fmt != DenseFmt::BF16) {
         runner.store.quantize_all_dense(dense_fmt, runner.stream, "Main");
+        if (runner.shared_down_mode == NanoRunner::DownMode::column) runner.prepare_down_columns();
         if (dense_iu4a4_enabled() && dense_fmt == DenseFmt::IU4) {
             runner.store.build_all_a4w4_dense(runner.stream, "Main");
         }
