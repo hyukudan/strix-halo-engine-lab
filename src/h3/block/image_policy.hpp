@@ -161,4 +161,24 @@ inline AvState sample_image(const ImageConfig& c, const std::vector<float>& nois
     sample_steps(model, carry, c.sigmas, SamplerKind::euler, c.sigmas.size() - 1);
     return carry.x;
 }
+
+template<class Forward>
+AvState sample_image_steps(const ImageConfig& c, const std::vector<float>& noise, const StreamInputs& in,
+                           bool resident, Forward forward) {
+    if (!resident)
+        return sample_image(c, noise, [&](const AvState& x, float s) { return forward(x, s, nullptr); });
+    if (c.sigmas.size() != 7 || in.T != 1 || !in.H || !in.W || in.H % 2 || in.W % 2 ||
+        in.audio_t || !in.cond_video.empty() || noise.size() != std::size_t(24) * in.H * in.W)
+        throw std::invalid_argument("device Euler requires six text-to-image steps");
+    const auto x = initial_state(c.sigmas.front(), noise, {});
+    ImageEulerStep step;
+    step.rows = patchify_video(x.video.data(), 1, in.H, in.W);
+    for (; step.index < 6; ++step.index) {
+        const float s = c.sigmas[step.index];
+        step.dt = c.sigmas[step.index + 1] - s;
+        forward(AvState{}, s, &step);
+    }
+    if (!step.complete || step.rows.size() != noise.size()) throw std::runtime_error("missing device Euler result");
+    return {unpatchify_video(step.rows.data(), 1, in.H, in.W), {}};
+}
 }  // namespace strix::h3::block

@@ -1,5 +1,6 @@
 // Bind the block's shapes and schedules to the shared device operations.
 #include "h3/block/glue.hpp"
+#include "strix/env_flags.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -52,7 +53,11 @@ void launch_qk_norm_rope(const std::uint16_t* qkv, std::uint32_t S, const std::u
 }
 void launch_transpose_v(const std::uint16_t* qkv, std::uint32_t S, std::uint16_t* vt, std::uint64_t vt_pitch, void* stream) {
     if (S == 0) return;
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(attn_core::transpose_packed_v_kernel<kHeads, kHeadDim>), dim3(blocks_for(S, 128), kHeads), dim3(256), 0, static_cast<hipStream_t>(stream), qkv, S, vt, vt_pitch);
+    if (strix::envcfg::h3_v_tile64())
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(attn_core::transpose_packed_v_kernel<kHeads, kHeadDim, 64>),
+            dim3(blocks_for(S, 64), kHeads), dim3(256), 0, static_cast<hipStream_t>(stream), qkv, S, vt, vt_pitch);
+    else
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(attn_core::transpose_packed_v_kernel<kHeads, kHeadDim>), dim3(blocks_for(S, 128), kHeads), dim3(256), 0, static_cast<hipStream_t>(stream), qkv, S, vt, vt_pitch);
     check_launch("transpose_v");
 }
 void launch_add_residual(std::uint16_t* x, const std::uint16_t* o, std::uint64_t n, void* stream) {

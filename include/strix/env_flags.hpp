@@ -264,5 +264,19 @@ inline int choice(const char* name, std::initializer_list<const char*> choices, 
     return index;
 }
 
+// Experimental H3 schedules. Read once per process, with independent rollback.
+inline bool h3_device_euler() {
+    static const bool enabled = envcfg::flag("STRIX_H3_DEVICE_EULER", false);
+    return enabled;
+}
+inline bool h3_v_tile64() {
+    static const bool enabled = envcfg::flag("STRIX_H3_V_TILE64", false);
+    return enabled;
+}
+inline bool h3_te_expand_jit() {
+    static const bool enabled = envcfg::flag("STRIX_H3_TE_EXPAND_JIT", false);
+    return enabled;
+}
+
 }  // namespace envcfg
 }  // namespace strix

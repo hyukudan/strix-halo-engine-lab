@@ -1302,6 +1302,7 @@ Removal candidates, not proven dead.
 | `STRIX_H3_CUDA_PROF` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_H3_CUDA_RASTER_M` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_H3_CUDA_SPARSE_TAU` | number | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_H3_DEVICE_EULER` | flag | off | unclassified | `docs/models/minimax-h3/decoder-schedules.md` |
 | `STRIX_H3_GEMM_BN` | choice | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_H3_GEMM_QUANT_FAST` | text | site | unclassified | `docs/models/minimax-h3/README.md` |
 | `STRIX_H3_GEMM_RASTER_M` | text | site | unclassified | **UNDOCUMENTED** |
@@ -1310,6 +1311,7 @@ Removal candidates, not proven dead.
 | `STRIX_H3_LORA_WMMA` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_H3_SPARSE_HEAD_SPLIT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_H3_TE_CACHE_DIR` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_H3_TE_EXPAND_JIT` | flag | off | unclassified | `docs/models/minimax-h3/decoder-schedules.md` |
 | `STRIX_H3_TE_EXPAND_TILED` | flag | on | exact | `docs/models/minimax-h3/decoder-schedules.md` |
 | `STRIX_H3_TE_GEMM_PIPE` | flag | on | exact | `docs/models/minimax-h3/decoder-schedules.md` |
 | `STRIX_H3_TE_SPLIT` | text | site | unclassified | `docs/models/minimax-h3/README.md` |
@@ -1328,6 +1330,7 @@ Removal candidates, not proven dead.
 | `STRIX_H3_VAE_TILE` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_H3_VAE_UPLOAD_BATCH` | flag | off | exact | `docs/models/minimax-h3/decoder-schedules.md` |
 | `STRIX_H3_VAE_WORKERS` | integer | site | exact | `docs/models/minimax-h3/decoder-schedules.md` |
+| `STRIX_H3_V_TILE64` | flag | off | unclassified | `docs/models/minimax-h3/decoder-schedules.md` |
 | `STRIX_H3_W4A8_LUT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HANDOFF_PAIR_COMMIT` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_HANDOFF_RECV_WAITALL` | flag | on | unclassified | `docs/xfer.md` |

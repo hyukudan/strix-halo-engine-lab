@@ -217,17 +217,20 @@ int main(int argc, char** argv) try {
     std::vector<double> step_times_ms;
     int step = 0;
     const auto t_sample0 = std::chrono::steady_clock::now();
-    const auto result = b::sample_image(cfg, noise, [&](const b::AvState& x, float sigma) {
-        in.video_x = narrow(x.video);
+    const auto result = b::sample_image_steps(cfg, noise, in, strix::envcfg::h3_device_euler(),
+        [&](const b::AvState& x, float sigma, b::ImageEulerStep* euler) {
+        if (!euler) in.video_x = narrow(x.video);
         const auto plan = b::ForwardPlan::build(L, sigma, tags, b::ImageConfig::plan_policy());
-        const b::PddContext pc{cfg.sigmas, sigma, 1, 1};
+        const b::PddContext pc{cfg.sigmas, sigma, 1, 1, euler};
         c::DitTimings tm{};
         const auto out = dit.forward_step(L, plan, in, &pc, &tm, static_cast<std::uint32_t>(step));
         const auto vel = widen(out.video_neg_v);
         step_times_ms.push_back(tm.step_ms);
         std::cout << "{\"image_step\":" << step << ",\"sigma\":" << sigma
                   << ",\"step_ms\":" << tm.step_ms
-                  << ",\"flushed_groups\":" << tm.flushed_groups
+                  << ",\"flushed_groups\":" << tm.flushed_groups;
+        if (euler) std::cout << ",\"device_euler\":true}\n";
+        else std::cout
                   << ",\"finite\":" << (all_finite(vel) ? "true" : "false")
                   << ",\"velocity_hash\":" << fnv1a_f32(vel) << "}\n";
         ++step;
