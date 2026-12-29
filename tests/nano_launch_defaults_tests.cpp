@@ -130,15 +130,26 @@ int main() {
     for (auto tier : {"exact", "fast", "turbo"}) {
         const auto defaults = mtp_defaults(tier, 1, false, false, 0);
         assert(defaults.discover && defaults.depth_if_loaded == 1);
-        assert(mtp_defaults(tier, 2, false, false, 0).discover);
-        assert(mtp_defaults(tier, 4, false, false, 0).depth_if_loaded == 1);
+        assert(http_mtp_eligible(tier, 1, false, false) == defaults.discover);
+        for (unsigned slots : {2U, 4U, 8U, 16U, 64U}) {
+            const auto batch = mtp_defaults(tier, slots, false, false, 0);
+            assert(!batch.discover);
+            assert(!http_mtp_eligible(tier, slots, false, false));
+            const bool admitted = std::string_view(tier) != "exact" || slots <= 4U;
+            if (admitted) assert(batch.depth_if_loaded == 1); // explicit --mtp path
+            assert(mtp_defaults(tier, slots, false, true, 1).discover == admitted);
+            assert(http_mtp_eligible(tier, slots, false, true) == (admitted && slots <= 8U));
+            assert(!mtp_defaults(tier, slots, false, true, 0).discover);
+            const auto disabled = mtp_defaults(tier, slots, true, true, 1);
+            assert(!disabled.discover && disabled.depth_if_loaded == 0);
+        }
         assert(mtp_defaults(tier, 1, true, true, 3).depth_if_loaded == 0);
         assert(!mtp_defaults(tier, 1, true, false, 0).discover);
         assert(!mtp_defaults(tier, 1, false, true, 0).discover);
         assert(mtp_defaults(tier, 1, false, true, 3).depth_if_loaded == 3);
     }
     static_assert(!mtp_defaults("exact", 8, false, false, 0).discover);
-    static_assert(mtp_defaults("fast", 8, false, false, 0).discover);
+    static_assert(!mtp_defaults("fast", 8, false, false, 0).discover);
     static_assert(mtp_defaults("turbo", 64, false, false, 0).depth_if_loaded == 1);
     validate_drafts("fast", 1, 5);
     validate_drafts("exact", 8, 0);

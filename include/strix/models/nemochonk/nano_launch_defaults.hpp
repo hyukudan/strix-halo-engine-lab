@@ -101,13 +101,16 @@ constexpr MtpDefaults mtp_defaults(std::string_view profile, unsigned slots, boo
                                    bool depth_set, unsigned depth) {
     const bool eligible = !disabled && slots > 0 && (profile != "exact" || slots <= 4) && (!depth_set || depth != 0) &&
                           (profile == "exact" || profile == "fast" || profile == "turbo");
-    return {eligible, disabled ? 0U : (eligible && !depth_set ? 1U : depth)};
+    // Batched verification can reduce throughput even with high acceptance.
+    // An explicit --mtp path still needs K=1 without a discovery request.
+    const bool discover = eligible && (slots == 1U || depth_set);
+    return {discover, disabled ? 0U : (eligible && !depth_set ? 1U : depth)};
 }
 
 // Limit the experimental HTTP route to the widths covered by the host fixture.
 constexpr bool http_mtp_eligible(std::string_view profile, unsigned slots, bool disabled, bool multislot_k1) {
-    return mtp_defaults(profile, slots, disabled, false, 0U).discover &&
-           (slots == 1U || (multislot_k1 && slots <= 8U));
+    // STRIX_NANO_HTTP_K1=1 explicitly requests K=1 like CLI --mtp-draft 1.
+    return slots <= 8U && mtp_defaults(profile, slots, disabled, multislot_k1, 1U).discover;
 }
 
 inline void validate_drafts(std::string_view profile, unsigned slots, unsigned depth) {

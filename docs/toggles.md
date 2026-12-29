@@ -305,12 +305,17 @@ B17 up projections on HIP gfx1151 with latent width 768 and intermediate
 width 4096. Down always uses one row per wave, as does up by default (`0`). This schedule retains the
 logical reduction order and awaits native bitwise and performance qualification.
 
-The CLI and serial HTTP worker discover `mtp-*.gguf` in the model's `mtp/` directory,
-a sibling `mtp/` directory, or the model directory, in that order. Use `--mtp <path>`
-to select a sidecar or `--target-only` / `--no-mtp` to skip loading it. The default
-depth is one. CLI exact mode admits up to four drafting slots (eight verify rows).
-HTTP with `--slots` greater than one still runs target-only because its cohort
-scheduler advances one token per lane. Explicit `--mtp` requires serial HTTP.
+The CLI and HTTP server automatically discover MTP sidecars only at concurrency
+one in EXACT, FAST and TURBO. Batched decode defaults to target-only. Discovery
+looks for `mtp-*.gguf` in the model's `mtp/` directory, a sibling `mtp/` directory,
+then the model directory. Use `--mtp <path>` to select a sidecar (default depth
+one) or `--target-only` / `--no-mtp` to skip loading it.
+
+For batched CLI generation, use `--mtp <path>` or `--mtp-draft 1` to opt in.
+The latter requests discovery. `--mtp-draft 0` disables drafting. For multislot
+HTTP, set `STRIX_NANO_HTTP_K1=1` to enable experimental K=1 discovery or use
+an explicit path with that switch. HTTP admits up to eight drafting slots in
+FAST and TURBO. EXACT limits both routes to four drafting slots (eight verify rows).
 
 Single-device K=1 requests try an eight-token history match before the learned
 predictor. Both routes run target verification. Set `STRIX_NANO_COPY_NGRAM=0`
