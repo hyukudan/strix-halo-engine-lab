@@ -26,6 +26,25 @@ STRIX_CLAMP_INLINE float clamp_relu2(float v, float clamp) {
     return v;
 }
 
+// IU4A4's LDS transpose already supplies adjacent FP32 columns. Keep the
+// scalar arithmetic and pack only the final write, including on short rows.
+template <class Pack>
+STRIX_CLAMP_INLINE void store_clamp_chunk(float* row, unsigned column, unsigned count,
+                                         float clamp, Pack values) {
+    static_assert(sizeof(Pack) == 4 * sizeof(float));
+    if (column >= count) return;
+    float* dst = row + column;
+    if (count - column >= 4U && (reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0U) {
+#pragma unroll
+        for (unsigned i = 0; i < 4U; ++i) values[i] = clamp_relu2(values[i], clamp);
+        __builtin_memcpy(__builtin_assume_aligned(dst, 16), &values, sizeof(values));
+    } else {
+#pragma unroll
+        for (unsigned i = 0; i < 4U; ++i)
+            if (i < count - column) dst[i] = clamp_relu2(values[i], clamp);
+    }
+}
+
 namespace clamp_detail {
 // Swap register indices i and i^bit in lanes with that bit set. Constant
 // subscripts keep the fragment in registers through the two permutations.
