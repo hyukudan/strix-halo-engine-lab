@@ -296,14 +296,9 @@ int main(int argc, char** argv) try {
     if (report_loop) std::printf("loop-plan %s\n", loop_json.c_str());
     hip_profile::apply_window(hip_profile::App::decode, profile, pf);  // the window the profile applied runs
     strix::session::kv_precision::emit_receipt(decode_kv.kv, stdout);
-    // Looped TP uses the leader's windows. Native TP independently selects the
-    // same verify windows on both ranks, so its speculation costs are the compiled
-    // table (identical bits on every rank; calibrated or learned walls are per rank and could differ). An explicit
-    // calibrated / learned request contradicts that and is refused; the default resolves to the table and says so.
-    if (!loop_pair && tp_rank >= 0 && spec_args.costs_explicit && spec_args.costs != HipDenseCostMode::table)
-        throw std::invalid_argument("--spec-costs calibrated|learned with --tp-rank: the ranks must agree on windows (use --spec-costs table)");
+    // Looped TP uses the leader's windows. Native TP independently selects with identical fixed prices.
     if (tp_rank >= 0) {
-        if (!loop_pair) spec_args.costs = HipDenseCostMode::table;
+        if (!loop_pair) spec_args.costs = hip_dense_tp_cost_mode(spec_args);
         // Read rate per rank: --tp-rates, else the topology declaration (memory_gbytes_ps of both nodes), else refused.
         std::vector<double> declared;
         if (!topo_cli.path.empty() || !strix::device::read_topology_environment().path.empty()) {
@@ -881,13 +876,27 @@ int main(int argc, char** argv) try {
     // clock starts; discarded windows, the committed state is untouched.
     const bool scalar_x = strix::core::dense_iu4::scalar_x();
     HipDenseCosts costs = hip_dense_table_costs(scalar_x);
-    if (chain || (loop_pair && !plan.speculation_off)) {
+    const bool native_pair = tp_rank >= 0 && !loop_pair;
+    const bool room = maxpos - E->committed() >= HipEngine::max_rows();
+    const bool tp_calibrate = native_pair && plan.costs == HipDenseCostMode::calibrated && !plan.speculation_off;
+    if (native_pair) {
+        // Check before entering any optional verify gathers, including when placement kept both ranks local.
+        const std::uint32_t mine = (tp_calibrate ? 1U : 0U) |
+                                   (chain ? 2U : 0U) | (room ? 4U : 0U) | (tp_on ? 8U : 0U) | (scalar_x ? 16U : 0U);
+        std::uint32_t peer = 0;
+        tpg->exchange_control(&mine, &peer, sizeof(mine), control_step++);
+        if (mine != peer) throw strix::pair::ProtocolError("TP ranks disagree on speculation calibration settings");
+    }
+    if (chain || tp_calibrate || (loop_pair && !plan.speculation_off)) {
         const auto tc = std::chrono::steady_clock::now();
-        if (maxpos - E->committed() >= HipEngine::max_rows())
+        if (room) {
             costs = hip_dense_measure_costs(*E, plan.costs, scalar_x, first_top);
+            if (tp_calibrate)
+                costs = hip_dense_tp_agree_costs(costs, scalar_x, [&](double ms) { return tpg->agree_max(ms); });
+        }
         std::printf("spec costs: %s (%s), %.0f ms\n", hip_dense_cost_mode_name(plan.costs),
-                    costs.source == HipDenseCostSource::calibrated ? "measured on this device"
-                    : tp_rank >= 0 && !loop_pair                      ? "table (forced: ranks must agree)"
+                    costs.source == HipDenseCostSource::calibrated ? (native_pair ? "rank maximum" : "measured on this device")
+                    : plan.costs == HipDenseCostMode::table ? "compiled table"
                                                                       : "compiled table, FALLBACK",
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count());
     }

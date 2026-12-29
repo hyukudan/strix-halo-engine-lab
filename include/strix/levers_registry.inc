@@ -2552,6 +2552,7 @@
 {"STRIX_TP2_WIRE_INT8", "flag", "off", "unclassified", "docs/models/minimax-m3.1/README.md"},
 {"STRIX_TP_CHANNEL", "flag", "on", "unclassified", "docs/optimizations.md"},
 {"STRIX_TP_F16_GATHER", "flag", "on", "unclassified", "docs/optimizations.json"},
+{"STRIX_TP_GROUP_PROJECTIONS", "flag", "off", "unclassified", ""},
 {"STRIX_TP_INT8_WIRE", "text", "site", "unclassified", ""},
 {"STRIX_TP_PREFILL_SPLIT", "flag", "on", "unclassified", "docs/engine/prefill/pair-prefill.md"},
 {"STRIX_TP_SPLIT_DRAFT", "flag", "on", "unclassified", "docs/optimizations.json"},

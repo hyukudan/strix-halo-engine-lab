@@ -125,7 +125,7 @@ __global__ void __launch_bounds__(256) to_f16_paired_kernel(const float* __restr
 // of one column block are adjacent in dispatch order, so they read its weight slice while it is L2 / MALL resident instead
 // of re-streaming it from DRAM once per R rows. Stored rows are bitwise those of run() with <= 16 rows (row independence
 // above); xh must hold the rows rounded up to R (pad rows are read, never stored).
-// Share = true (cols_kernel only): store at (out_stride, out_quad) instead of (outputs, quad); false compiles to the
+// Share = true (compact column stores): store at (out_stride, out_quad) instead of (outputs, quad); false compiles to the
 // full-launch store (the share parameters are dead).
 template <unsigned R, unsigned MaxG, unsigned Rc, bool UX, bool Grid2 = false, bool Share = false>
 __device__ __forceinline__ void block_body(const std::uint8_t* __restrict__ w, unsigned inputs, unsigned outputs,
@@ -202,12 +202,19 @@ struct Group {
     std::uint32_t first[kGroupMax + 1U];
     unsigned count;
 };
-template <unsigned R, unsigned MaxG, unsigned Rc = R, bool UX = false>
-__global__ void __launch_bounds__(32 * kWaves) group_kernel(Group g, unsigned inputs, const _Float16* __restrict__ xh, unsigned nrows) {
+struct ColumnGroup : Group {
+    ::strix::decode::ColumnShare share[kGroupMax];
+};
+template <unsigned R, unsigned MaxG, unsigned Rc, bool UX, class Layout>
+__global__ void __launch_bounds__(32 * kWaves) group_kernel(Layout g, unsigned inputs, const _Float16* __restrict__ xh, unsigned nrows) {
     unsigned m;
     std::uint32_t quad;
     ::strix::decode::locate(g.first, g.count, blockIdx.x, m, quad);  // blockIdx-uniform: scalar
-    block_body<R, MaxG, Rc, UX>(g.w[m], inputs, g.outputs[m], xh, g.out[m], nrows, quad, g.outputs[m], quad);
+    if constexpr (requires { g.share; }) {
+        const auto cols = g.share[m];
+        block_body<R, MaxG, Rc, UX, false, true>(g.w[m], inputs, g.outputs[m], xh, g.out[m], nrows,
+                                                 cols.first / 64U + quad, cols.count, quad);
+    } else block_body<R, MaxG, Rc, UX>(g.w[m], inputs, g.outputs[m], xh, g.out[m], nrows, quad, g.outputs[m], quad);
 }
 
 // STRIX_IU4_ROW_REUSE: unset/1 = core calls of up to 8 rows (default), 0 = old 4-row chunks.
@@ -266,8 +273,8 @@ void launch_cols_bucket(const std::uint8_t* w, unsigned inputs, unsigned outputs
         STRIX_HIP_LAUNCH(Rdna3Layout, cols_kernel<R, G, Rc, UX><<<grid, block, 0, s>>>(w, inputs, outputs, xh, out, rows, quad0, out_stride));
     });
 }
-template <unsigned R>
-void launch_group_bucket(const Group& g, unsigned inputs, const _Float16* xh, unsigned rows, hipStream_t s) {
+template <unsigned R, class Layout>
+void launch_group_bucket(const Layout& g, unsigned inputs, const _Float16* xh, unsigned rows, hipStream_t s) {
     const dim3 grid(g.first[g.count]), block(32U * kWaves);
     dispatch_bucket<R>(inputs, [&]<unsigned G, unsigned Rc, bool UX>() {
         STRIX_HIP_LAUNCH(Rdna3Layout, group_kernel<R, G, Rc, UX><<<grid, block, 0, s>>>(g, inputs, xh, rows));
@@ -350,20 +357,30 @@ struct Member {
     unsigned outputs;
     float* out;
 };
-inline void run_group(const Member* members, unsigned count, unsigned inputs, const _Float16* xh, unsigned rows, hipStream_t s) {
+struct ColumnMember : Member {
+    ::strix::decode::ColumnShare share;
+};
+template <class Layout, class Projection>
+inline void run_group_impl(const Projection* members, unsigned count, unsigned inputs, const _Float16* xh, unsigned rows, hipStream_t s) {
     if (rows == 0U || rows > kMaxRows) throw std::runtime_error("iu4 projection group: rows must be 1..16");
-    Group g{};
+    if (count > kGroupMax) throw std::invalid_argument("iu4 projection group: too many members");
+    Layout g{};
     ::strix::decode::GroupIndex<kGroupMax> index;
     for (unsigned i = 0; i < count; ++i) {
-        const Member& m = members[i];
+        const auto& m = members[i];
         if (!supported(m.outputs, inputs)) throw std::runtime_error("iu4 projection group: unsupported member shape");
         g.w[index.count] = m.w;
         g.out[index.count] = m.out;
         g.outputs[index.count] = m.outputs;
-        index.add(m.outputs / 64U);
+        if constexpr (requires { m.share; }) {
+            if (!m.share.valid(m.outputs, 64U)) throw std::invalid_argument("iu4 projection group: invalid column share");
+            g.share[i] = m.share;
+            index.add(m.share.count / 64U);
+        } else index.add(m.outputs / 64U);
     }
     if (index.count == 0U) throw std::runtime_error("iu4 projection group: no member");
-    if (index.count == 1U) return run(g.w[0], inputs, g.outputs[0], xh, g.out[0], rows, s);
+    if constexpr (!(requires { g.share; }))
+        if (index.count == 1U) return run(g.w[0], inputs, g.outputs[0], xh, g.out[0], rows, s);
     for (unsigned i = 0; i <= index.count; ++i) g.first[i] = index.first[i];
     g.count = index.count;
     if (rows <= 1U) launch_group_bucket<1>(g, inputs, xh, rows, s);
@@ -371,6 +388,13 @@ inline void run_group(const Member* members, unsigned count, unsigned inputs, co
     else if (rows <= 4U) launch_group_bucket<4>(g, inputs, xh, rows, s);
     else if (rows <= 8U) launch_group_bucket<8>(g, inputs, xh, rows, s);
     else launch_group_bucket<16>(g, inputs, xh, rows, s);
+}
+inline void run_group(const Member* members, unsigned count, unsigned inputs, const _Float16* xh, unsigned rows, hipStream_t s) {
+    run_group_impl<Group>(members, count, inputs, xh, rows, s);
+}
+inline void run_column_group(std::initializer_list<ColumnMember> members, unsigned inputs, const _Float16* xh,
+                             unsigned rows, hipStream_t s) {
+    run_group_impl<ColumnGroup>(members.begin(), static_cast<unsigned>(members.size()), inputs, xh, rows, s);
 }
 inline void run_group(std::initializer_list<Member> members, unsigned inputs, const _Float16* xh, unsigned rows, hipStream_t s) {
     run_group(members.begin(), static_cast<unsigned>(members.size()), inputs, xh, rows, s);
