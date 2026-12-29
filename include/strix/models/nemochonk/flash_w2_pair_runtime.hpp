@@ -26,6 +26,31 @@ inline moe::W2PairPlanes pack_planar(std::span<const std::uint8_t> w2) {
     return moe::pack_w2_pairs(b17, D, H);
 }
 
+// One token, device-selected global IDs. The view holds contiguous local
+// experts in each plane. Downstream reduction consumes already weighted slots.
+inline bool admit_shard(Binding::LayerView p, unsigned first, unsigned slots) {
+    return envcfg::flash_w2_pair_sparse() && slots == top_k && first < E &&
+           p.experts && p.experts <= E - first && p.codes && p.exponents;
+}
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+template<class Stream, class Status>
+[[nodiscard]] inline bool try_launch_routed(Binding::LayerView p, unsigned first,
+                                            const unsigned* ids, unsigned slots,
+                                            const float* x, float* y, const float* weights,
+                                            float accum_scale, Stream stream, Status& status) {
+    if (!admit_shard(p, first, slots)) return false;
+    const moe::W2PairShard shard{first, p.experts, weights, accum_scale};
+#if defined(__HIPCC__)
+    return moe::try_launch_w2_pair_sparse<1, true>(p.codes, p.exponents, x, y, H, D, 0,
+                                                   stream, status, 12, ids, slots, shard);
+#else
+    return moe::cuda::try_launch_w2_pair_sparse<1, true>(p.codes, p.exponents, x, y, H, D,
+                                                         stream, status, 12, ids, slots, shard);
+#endif
+}
+#endif
+
 // Prepare outside capture and release only after consumers finish on the
 // owning device. Host builds keep the same contiguous layout for reference.
 class Runtime {
@@ -96,7 +121,7 @@ public:
     }
 
     // Only host-selected experts with unweighted output. The shared routed
-    // launcher caps H at 4096. Never replay after submission, even on error.
+    // launcher above handles device IDs. Never replay after submission, even on error.
 #if defined(__HIPCC__) || defined(__CUDACC__)
     template<class Stream, class Status>
     [[nodiscard]] bool try_launch(unsigned rows, unsigned expert, const float* x, float* y,

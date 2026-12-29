@@ -7,7 +7,40 @@ static void check(bool ok) {
     if (!ok) throw std::runtime_error("Flash W2 runtime contract");
 }
 
+static void routed_contract(bool enabled) {
+    using strix::moe::w2_pair_detail::admit_routed;
+    static_assert(flash::H == 7168 && W2::blocks == 224);
+    alignas(4) std::uint8_t planes[8]{};
+    const unsigned ids[]{6, 7, 8, 9};
+    const float weights[]{1.f, 0.25f, -0.5f, 1.f};
+    const strix::moe::W2PairShard shard{7, 2, weights, 3.f};
+    const W2::LayerView view{planes, planes + 4, shard.count};
+    check(flash::admit_shard(view, 7, flash::top_k) == enabled);
+    check(!flash::admit_shard(view, flash::E - 1, flash::top_k));
+    check(!flash::admit_shard(view, 7, 0));
+    check(admit_routed(planes, planes + 4, flash::H, flash::D, ids, 4));
+    check(admit_routed(planes, planes + 4, 4096, 768, ids, 4));
+    check(!admit_routed(planes, planes + 4, 7200, flash::D, ids, 4));
+    check(!admit_routed(planes + 1, planes + 4, flash::H, flash::D, ids, 4));
+    check(!admit_routed(planes, planes + 4, flash::H, flash::D, nullptr, 4));
+    const float dots[]{8.f, 12.f};
+    const float expected[]{0.f, 6.f, -18.f, 0.f};
+    float total = 0.f;
+    for (unsigned slot = 0; slot < 4; ++slot) {
+        unsigned index = ids[slot];
+        const bool local = shard.local(index, index);
+        check(local == (slot == 1 || slot == 2));
+        if (local) check(index == slot - 1);
+        const float value = local ? shard.project(slot, dots[index]) : 0.f;
+        check(value == expected[slot]);
+        total += value;
+    }
+    check(total == -12.f);
+    check(strix::moe::W2PairShard{0, 1}.project(0, 8.f) == 8.f);
+}
+
 int main(int argc, char**) {
+    routed_contract(argc == 1);
     flash::Runtime runtime;
     std::vector<std::uint8_t> src(W2::expert_bytes);
     for (std::size_t i = 0; i < src.size(); ++i)

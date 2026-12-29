@@ -46,10 +46,11 @@ struct PairDotHalf {
     }
 };
 
+template<class... Route>
 __device__ __forceinline__ void packed_down(const std::uint8_t* codes, const std::uint8_t* exps,
                                             const float* x, float* y, unsigned mid,
-                                            unsigned width, const unsigned* ids) {
-    w2_pair_detail::routed_four<PairDotHalf, 1>(codes, exps, x, y, mid, width, ids);
+                                            unsigned width, const unsigned* ids, Route... route) {
+    w2_pair_detail::routed_four<PairDotHalf, 1>(codes, exps, x, y, mid, width, ids, route...);
 }
 } // namespace strix::moe::cuda
 #endif
