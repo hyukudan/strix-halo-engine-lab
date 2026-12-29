@@ -656,14 +656,35 @@ __global__ __launch_bounds__(256) void gemm_kernel(Weights w, Act a, Cols cols, 
                 __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
                 __builtin_amdgcn_wave_barrier();
                 __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+                const auto drain = [&]() __attribute__((always_inline)) {
+#if defined(STRIX_HIP_IU4A4_RAW_FULL_WAVE) && STRIX_HIP_IU4A4_RAW_FULL_WAVE
+                    // One wave-uniform check covers both phases. Each tile starts on a multiple of
+                    // 16 floats and each lane advances by four, so only base and pitch need checking.
+                    if constexpr (std::is_same_v<Cols, OutCols> && std::is_same_v<Store, StagedRawStore>) {
+                        if (mt0 + kTm <= a.rows / 16U && nt0 + kTw <= ntiles && nt0 + kTw <= cols.tiles &&
+                            (cols.stride & 3U) == 0U && (reinterpret_cast<std::uintptr_t>(cols.y) & 15U) == 0U) {
+                            const unsigned ch = lane % 8U;
+                            const unsigned col = (nt0 + 2U * p) * 16U + ch * 4U;
 #pragma unroll
-                for (unsigned it = 0; it < kTm * 16U / 4U; ++it) {
-                    const unsigned row = it * 4U + lane / 8U, ch = lane % 8U, m = mt0 * 16U + row, tile = nt0 + 2U * p + ch / 4U;
-                    if (m >= a.rows || tile >= ntiles) continue;
-                    const f16_dense_tall::ColumnTile ct = cols.tile(tile);
-                    if (!ct.live) continue;
-                    put_chunk(s, ct, m, (ch % 4U) * 4U, *reinterpret_cast<const F4*>(st + row * kStageStride + ch * 4U));
-                }
+                            for (unsigned it = 0; it < kTm * 16U / 4U; ++it) {
+                                const unsigned row = it * 4U + lane / 8U;
+                                float* const y = cols.y + std::size_t(mt0 * 16U + row) * cols.stride + col;
+                                *reinterpret_cast<F4*>(y) = *reinterpret_cast<const F4*>(st + row * kStageStride + ch * 4U);
+                            }
+                            return;
+                        }
+                    }
+#endif
+#pragma unroll
+                    for (unsigned it = 0; it < kTm * 16U / 4U; ++it) {
+                        const unsigned row = it * 4U + lane / 8U, ch = lane % 8U, m = mt0 * 16U + row, tile = nt0 + 2U * p + ch / 4U;
+                        if (m >= a.rows || tile >= ntiles) continue;
+                        const f16_dense_tall::ColumnTile ct = cols.tile(tile);
+                        if (!ct.live) continue;
+                        put_chunk(s, ct, m, (ch % 4U) * 4U, *reinterpret_cast<const F4*>(st + row * kStageStride + ch * 4U));
+                    }
+                };
+                drain();
                 if (p + 1U < kTw / 2U) {
                     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");  // the next phase overwrites the region
                     __builtin_amdgcn_wave_barrier();
