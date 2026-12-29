@@ -7,6 +7,12 @@
 
 namespace strix::nemochonk::nano_launch {
 
+constexpr bool shared_ffn_overlap(unsigned rows, bool multislot, bool verify2, unsigned world,
+                                  unsigned masked_width, bool enabled, bool all_widths) {
+    return enabled && multislot && !verify2 && world == 1U && masked_width == 0U &&
+           (rows == 4U || (all_widths && (rows == 1U || rows == 8U || rows == 16U)));
+}
+
 enum class Backend { hip, cuda };
 inline constexpr unsigned base_chunk = 2048;
 // Leave room for the screened head and first-prefill buffers.
