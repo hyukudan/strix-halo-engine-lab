@@ -314,7 +314,8 @@ rows surviving trigger exhaustive scoring. Device parity and speed are pending.
 HIP builds with BLAS overlap the shared FFN with routed expert work by default
 for eligible single-rank, four-row multislot batches with IU4_G64_SOA shared
 projections. Set `STRIX_NANO_SHARED_FFN_OVERLAP=0` before startup to disable it.
-On gfx1151 wave32, eligible 16-row batches also overlap by default.
+On gfx1151 wave32, eligible 8-row and 16-row batches also overlap by default.
+Single-row batches stay serial by default.
 `STRIX_NANO_SHARED_FFN_OVERLAP_ALL=0` keeps only four rows and
 `STRIX_NANO_SHARED_FFN_OVERLAP_ALL=1` admits 1, 4, 8 and 16 rows when the
 master switch is on. Masked decode and two-row verification stay serial.

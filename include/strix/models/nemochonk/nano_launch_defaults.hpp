@@ -19,7 +19,7 @@ struct WidthPolicy {
     }
 
     constexpr bool extra_overlap(unsigned rows, bool gfx1151) const {
-        return automatic ? gfx1151 && rows == 16U : enabled;
+        return automatic ? gfx1151 && (rows == 8U || rows == 16U) : enabled;
     }
 };
 
