@@ -16,6 +16,7 @@
 #include "strix/qwen35/hip_spec_defaults.hpp"
 #include "strix/qwen35/serve_policy.hpp"
 #include "strix/serve/cli_options.hpp"
+#include "strix/serve/strix_parity_policy.hpp"
 #include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/hip_tp_gather.hpp"
@@ -133,19 +134,12 @@ Options parse(int argc, char** argv) {
         o.tensor_pair ? "fixed-tensor-pair-width" : nullptr);
     if (!q::HipEngine::supports_packed_rows(o.engine.packed_rows))
         throw std::invalid_argument("--packed-rows expects 16, 32 or 64");
-    if (o.model.empty() || o.engine.max_positions == 0 ||
-        o.slots == 0 || o.slots > std::min(o.engine.packed_rows, q::HipEngine::max_packed_slots()))
-        throw std::invalid_argument("--model, positive --context, and --slots within both packed limits are required");
-    if (o.pair_cut != 0U && (o.slots < 2U || !o.engine.packed_paged_kv))
-        throw std::invalid_argument("the layer pair needs two or more slots and paged KV");
+    if (o.model.empty() || o.engine.max_positions == 0)
+        throw std::invalid_argument("--model and positive --context are required");
     if ((o.prefix_cache_mb != 0U || o.sessions) && o.pair_cut == 0U)
         throw std::invalid_argument("packed lane retention requires --pair-cut");
     if (o.sessions && o.prefix_cache_mb == 0U)
         throw std::invalid_argument("--sessions requires --prefix-cache-mb");
-    if (o.tensor_pair && (o.pair_cut != 0U || o.tp_rates.empty()))
-        throw std::invalid_argument("--tp-pair requires --tp-rates G0,G1 without a layer cut");
-    if (!o.tensor_pair && !o.tp_rates.empty())
-        throw std::invalid_argument("--tp-rates requires --tp-pair");
     if (o.slots > 1U && o.prompt_groups.groups()) {
         const auto slot_rows = std::uint64_t{o.slots} * o.engine.max_positions;
         o.engine.slot_group_rows = static_cast<std::uint32_t>(
@@ -649,6 +643,19 @@ int main(int argc, char** argv) {
             if (!tokenizer) tokenizer = sv::BpeTokenizer::load_gguf(options.model);
             return tokenizer->find(text);
         });
+        (void)sv::resolve_strix_parity({
+            .slots = loop.looped() && !options.explicit_slots ? 1U : options.slots,
+            .packed_rows = options.engine.packed_rows,
+            .prefill_rows = options.engine.prefill_rows,
+            .group_rows = options.engine.slot_group_rows,
+            .paged_kv = options.engine.packed_paged_kv,
+            .draft = options.draft,
+            .tp_pair = options.tensor_pair,
+            .tp_rates = options.tp_rates,
+            .pair_cut = options.pair_cut,
+            .mtp_asset = options.spec.mtp != "auto" && options.spec.mtp != "off",
+            .vision = !options.vision.empty(),
+            .looped = loop.looped()});
         // Before any load: a setting the looped lane cannot honor is refused by name, never accepted and dropped.
         q::admit_hip_loop_serve(loop, {.layer_pair = options.pair_cut != 0U, .tensor_pair = options.tensor_pair,
                                        .slots = options.explicit_slots ? options.slots : 1U,
@@ -662,8 +669,6 @@ int main(int argc, char** argv) {
         std::signal(SIGINT, stop);
         std::signal(SIGTERM, stop);
         if (loop.looped()) {
-            if (!options.vision.empty())
-                throw std::invalid_argument("--vision is supported on the single-device packed serve route only");
             strix::profile::Inputs inputs;
             inputs.profile = tier;
             const auto arithmetic = q::resolve_hip_loop_arithmetic(loop, inputs, options.prefill, options.kv);
@@ -686,17 +691,8 @@ int main(int argc, char** argv) {
             if (spec.speculation_off) serve_serial<true>(options, loop, arithmetic, spec, std::move(tokenizer));
             else serve_serial<false>(options, loop, arithmetic, spec, std::move(tokenizer));
         } else if (options.tensor_pair) {
-            if (!options.vision.empty())
-                throw std::invalid_argument("--vision is supported on the single-device packed serve route only");
-            if (options.slots != 1U || options.engine.packed_paged_kv || options.draft ||
-                options.engine.packed_rows != q::HipEngine::max_rows() ||
-                (options.spec.mtp != "auto" && options.spec.mtp != "off"))
-                throw std::invalid_argument("native --tp-pair requires --slots 1 --linear-kv --no-draft "
-                                            "and the native packed width, without an MTP asset");
             serve_serial<false>(options, loop, {}, {}, std::move(tokenizer));
         } else if (pair) {
-            if (!options.vision.empty())
-                throw std::invalid_argument("--vision is supported on the single-device packed serve route only");
             serve_pair(options);
         } else {
             DenseService service(options);

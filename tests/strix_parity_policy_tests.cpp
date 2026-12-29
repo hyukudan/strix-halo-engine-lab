@@ -111,6 +111,11 @@ void pairs() {
     o = valid;
     o.mtp_asset = true;
     rejects(o, native);
+    o.looped = true;
+    o.draft = true;
+    check(resolve_strix_parity(o).slot_limit == 1, "looped TP permits serial drafts");
+    o.vision = true;
+    rejects(o, "--vision is supported on the single-device packed serve route only");
 
     o = {};
     o.pair_cut = 4;

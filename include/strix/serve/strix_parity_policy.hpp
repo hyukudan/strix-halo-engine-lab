@@ -26,6 +26,7 @@ struct StrixParityOptions {
     std::uint32_t pair_cut = 0;
     bool mtp_asset = false;  // auto and off do not name an asset
     bool vision = false;
+    bool looped = false;  // Serial loop admission owns its KV and draft settings.
 };
 
 struct StrixParityPolicy {
@@ -44,13 +45,13 @@ struct StrixParityPolicy {
         throw std::invalid_argument("--tp-pair requires --tp-rates G0,G1 without a layer cut");
     if (!o.tp_pair && !o.tp_rates.empty())
         throw std::invalid_argument("--tp-rates requires --tp-pair");
+    if (o.vision && (o.tp_pair || o.pair_cut || o.looped))
+        throw std::invalid_argument("--vision is supported on the single-device packed serve route only");
     if (o.tp_pair) {
         if (o.tp_rates.size() != 2 || !std::all_of(o.tp_rates.begin(), o.tp_rates.end(),
                 [](double rate) { return std::isfinite(rate) && rate > 0; }))
             throw std::invalid_argument("--tp-rates requires two positive finite rates in GB/s");
-        if (o.vision)
-            throw std::invalid_argument("--vision is supported on the single-device packed serve route only");
-        if (o.slots != 1 || o.paged_kv || o.draft || o.packed_rows != 16 || o.mtp_asset)
+        if (!o.looped && (o.slots != 1 || o.paged_kv || o.draft || o.packed_rows != 16 || o.mtp_asset))
             throw std::invalid_argument("native --tp-pair requires --slots 1 --linear-kv --no-draft "
                                         "and the native packed width, without an MTP asset");
     }
