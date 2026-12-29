@@ -2,6 +2,7 @@
 #include "models/nemochonk/nano_host_draft.hpp"
 #include "strix/spec/eagle3_verify_state.hpp"
 
+#include <fstream>
 #include <iostream>
 
 using strix::models::nemochonk::NanoHostDraft;
@@ -11,6 +12,23 @@ static void check(bool ok) {
 }
 
 int main(int argc, char** argv) try {
+    // Optional real-capture oracle produced by nano_host_draft_interop.py.
+    if (argc == 5 && std::string_view(argv[1]) == "--oracle") {
+        const bool block = std::string_view(argv[2]) == "dflash";
+        check(block || std::string_view(argv[2]) == "gru");
+        NanoHostDraft draft(argv[3], block, 3072, 262144);
+        std::ifstream in(argv[4], std::ios::binary);
+        in.exceptions(std::ios::failbit | std::ios::badbit);
+        std::array<float, 3 * 3072> taps{};
+        std::array<unsigned, 6> tokens{};
+        for (unsigned row = 0; row < 4; ++row) {
+            in.read(reinterpret_cast<char*>(taps.data()), sizeof(taps));
+            in.read(reinterpret_cast<char*>(tokens.data()), sizeof(tokens));
+            const auto ids = draft.propose(taps, tokens[0], tokens[1], 4);
+            check(std::equal(ids.begin(), ids.end(), tokens.begin() + 2));
+        }
+        return 0;
+    }
     if (argc != 4) throw std::invalid_argument("expected GRU V2, DFlash FP16 and DFlash MXFP4 files");
     std::vector<float> taps(3 * 3072);
     for (std::size_t i = 0; i < taps.size(); ++i)
