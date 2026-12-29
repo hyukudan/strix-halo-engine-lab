@@ -43,16 +43,40 @@ void rejects(F fn) {
     throw std::logic_error("expected invalid_argument");
 }
 
+void set_switch(const char* name, const char* value) {
+#ifdef _WIN32
+    if (_putenv_s(name, value)) throw std::runtime_error(name);
+#else
+    if (*value ? setenv(name, value, 1) : unsetenv(name)) throw std::runtime_error(name);
+#endif
+}
+
 int main() {
+    static_assert(std::string_view(default_profile) == "turbo");
+    for (auto dense : {"", "0", "1"}) {
+        set_switch("STRIX_NANO_T16_Q8_1", dense);
+        for (auto multi : {"", "0", "1"}) {
+            set_switch("STRIX_NANO_MULTI_Q8_1", multi);
+            for (std::string_view profile : {"exact", "fast", "turbo"}) {
+                for (bool wave32 : {false, true}) {
+                    for (bool gfx : {false, true}) {
+                        const auto policy = hip_q8_policy(profile, wave32, gfx);
+                        const bool eligible = profile == "turbo" && wave32;
+                        const bool automatic = eligible && gfx;
+                        if (policy.dense_t16 != (*dense ? eligible && *dense == '1' : automatic) ||
+                            policy.multi != (*multi ? *multi == '1' : automatic))
+                            throw std::runtime_error("HIP Q8_1 defaults or independent overrides");
+                    }
+                }
+            }
+        }
+    }
+    set_switch("STRIX_NANO_MULTI_Q8_1", "");
     for (const char* value : {"", "0", "1"}) {
         for (auto name : {"STRIX_NANO_GDP_FUSE_VERIFY", "STRIX_NANO_EP2_GRAPH_T8", "STRIX_NANO_COPY_NGRAM",
                           "STRIX_NANO_HTTP_K1", "STRIX_NANO_IU4_DENSE_RETILE", "STRIX_NANO_IU4_GDP6_RETILE",
                           "STRIX_NANO_SHARED_FFN_OVERLAP_ALL", "STRIX_NANO_T16_Q8_1"}) {
-#ifdef _WIN32
-            if (_putenv_s(name, value)) throw std::runtime_error(name);
-#else
-            if (*value ? setenv(name, value, 1) : unsetenv(name)) throw std::runtime_error(name);
-#endif
+            set_switch(name, value);
         }
         const bool forced = *value == '1';
         if (strix::envcfg::nano_t16_q8_1() != forced) throw std::runtime_error("T16 Q8_1");
