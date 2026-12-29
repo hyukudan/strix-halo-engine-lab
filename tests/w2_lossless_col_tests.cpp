@@ -15,7 +15,90 @@ static void check(bool ok, const char* message) {
     }
 }
 
+static void rejects(auto action) {
+    try {
+        action();
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    throw std::runtime_error("invalid S2 input accepted");
+}
+
+static void test_s2() {
+    std::mt19937 rng(57);
+    for (const std::size_t groups : {16U, 17U, 18U, 19U, 31U, 128U}) {
+        const W2LosslessColLayout col(3, groups * 32, 12);
+        std::vector<std::uint8_t> data(col.total_bytes);
+        for (auto& byte : data) {
+            byte = static_cast<std::uint8_t>(rng());
+        }
+        for (std::size_t e = 0; e < col.num_experts; ++e) {
+            for (std::size_t d = 0; d < col.out_dim; ++d) {
+                const auto base = rng() % 253;
+                for (std::size_t g = 0; g < groups; ++g) {
+                    data[col.scales_column(e, g) + d] = static_cast<std::uint8_t>(base + rng() % 4);
+                }
+            }
+        }
+        const auto normal = pack_s2(col, data);
+        check(normal.layout.exceptions == 0 && unpack_s2(col, normal) == data, "random S2 roundtrip");
+        for (std::size_t g = 0; g < groups; ++g) {
+            const auto offset = col.scales_column(0, g);
+            data[offset] = static_cast<std::uint8_t>(g % 4);
+            data[offset + 1] = g == groups - 1 ? 4 : 0;
+            data[offset + 2] = 255;
+            data[offset + 3] = static_cast<std::uint8_t>(252 + g % 4);
+        }
+        auto packed = pack_s2(col, data);
+        const auto& s = packed.layout;
+        auto& b = packed.bytes;
+        check(s.exceptions == 2 && s.base_offset == col.codes_bytes &&
+              s.delta_offset == col.codes_bytes + 36 &&
+              s.raw_offset == s.delta_offset + 36 * ((groups + 3) / 4) &&
+              b.size() == s.raw_offset + 2 * groups, "S2 plane offsets");
+        check(b[s.base_offset] == 0 && b[s.base_offset + 1] == 255 &&
+              b[s.base_offset + 2] == 255 && b[s.base_offset + 3] == 252 &&
+              b[s.delta_offset] == 0xe4 && b[s.delta_offset + 2] == 1 &&
+              b[s.raw_offset + groups - 1] == 4 && b[s.raw_offset + groups] == 255,
+              "S2 boundary encoding");
+        check(unpack_s2(col, packed) == data, "mixed S2 roundtrip");
+        rejects([&] { (void)unpack_s2({1, col.mid_dim, 36}, packed); });
+        const auto corrupt = [&](std::size_t index, std::uint8_t value) {
+            const auto saved = b[index];
+            b[index] = value;
+            rejects([&] { (void)unpack_s2(col, packed); });
+            b[index] = saved;
+        };
+        corrupt(s.delta_offset + 2, 0);
+        corrupt(s.delta_offset + 3 * 12 + 1, 128);
+        corrupt(s.base_offset, 254);
+        if (groups % 4) {
+            corrupt(s.delta_index(0, s.delta_rows - 1, 0), 128);
+            corrupt(s.delta_index(0, 4, 1), 1);
+        }
+        b.pop_back();
+        rejects([&] { (void)unpack_s2(col, packed); });
+        data.push_back(0);
+        rejects([&] { (void)pack_s2(col, data); });
+    }
+    const W2LosslessColLayout all(2, 512, 130);
+    const std::vector<std::uint8_t> raw(all.total_bytes, 255);
+    const auto packed = pack_s2(all, raw);
+    check(packed.layout.exceptions == 260 && packed.bytes[packed.layout.delta_index(1, 1, 126)] == 1 &&
+          unpack_s2(all, packed) == raw, "all exceptions and multi-byte ordinal");
+    rejects([&] { (void)W2S2Layout(all, 261); });
+    rejects([] { (void)W2S2Layout({1, 15 * 32, 2}, 0); });
+    constexpr auto limit = std::numeric_limits<std::size_t>::max();
+    const W2LosslessColLayout huge(1, (limit / 34) * 32, 2);
+    rejects([&] { (void)W2S2Layout(huge, 2); });
+    if constexpr (sizeof(std::size_t) >= 8) {
+        constexpr std::size_t columns = 0x100000002ULL;
+        rejects([&] { (void)W2S2Layout({1, 512, columns}, columns); });
+    }
+}
+
 int main() {
+    test_s2();
     // Five blocks allow exactly 80% zeros. Six outputs exercise non-block-aligned rows.
     constexpr std::size_t experts = 3, mid = 160, out = 6;
     const W2LosslessColLayout layout(experts, mid, out);
