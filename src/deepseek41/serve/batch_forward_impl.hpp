@@ -338,6 +338,7 @@ struct BatchForward::Impl {
         bool operator==(const HeadBinding&) const = default;
     };
     struct HeadRecord {
+        HeadRecord() noexcept = default;
         bool warmed = false;
     };
     ::strix::serve::DecodeOverlapAfterSubmit<::strix::serve::ForwardGraphs<HeadBinding, graph_capacity, HeadRecord>> head_graphs;
