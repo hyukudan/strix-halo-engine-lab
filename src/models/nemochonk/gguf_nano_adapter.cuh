@@ -11757,7 +11757,8 @@ struct NanoRunner {
 #endif
 
 #ifdef __HIPCC__
-    unsigned shared_down_waves = 0U;
+    using DownMode = strix::core::iu4_retile::K4096Mode;
+    DownMode shared_down_mode = DownMode::off;
     unsigned masked_decode_bm = 0U;
     bool dense_t16_decode = false;
     bool enable_dense_t16_q8 = false;
@@ -12868,10 +12869,10 @@ struct NanoRunner {
                 }
                 return;
             }
-            if (shared_down_waves && T == 1U && k == 4096U && clamp < 0.f &&
+            if (shared_down_mode != DownMode::off && T == 1U && k == 4096U && clamp < 0.f &&
                 &st == &store && name.ends_with(".ffn_down_shexp.weight")) {
                 strix::core::iu4_retile::launch_direct_k4096(
-                    stream, X, {static_cast<const std::uint8_t *>(w), Y, rows}, shared_down_waves);
+                    stream, X, {static_cast<const std::uint8_t *>(w), Y, rows}, shared_down_mode);
                 return;
             }
             dispatch_matmat_iu4_g64_soa_hip(
@@ -14598,9 +14599,9 @@ struct NanoRunner {
                     dispatch_matmat_iu4_g64_soa_hip(static_cast<const std::uint8_t *>(su.dev->p),
                         pf.x->p, pf.shexp_act->p, T, cfg.hidden, local_shexp_inter, cfg.expert_clamp, side);
                     const auto *down = static_cast<const std::uint8_t *>(sd.dev->p);
-                    if (shared_down_waves && T == 1U && local_shexp_inter == 4096U)
+                    if (shared_down_mode != DownMode::off && T == 1U && local_shexp_inter == 4096U)
                         strix::core::iu4_retile::launch_direct_k4096(
-                            side, pf.shexp_act->p, {down, pf.shexp_out->p, cfg.hidden}, shared_down_waves);
+                            side, pf.shexp_act->p, {down, pf.shexp_out->p, cfg.hidden}, shared_down_mode);
                     else
                         dispatch_matmat_iu4_g64_soa_hip(down, pf.shexp_act->p, pf.shexp_out->p,
                             T, local_shexp_inter, cfg.hidden, -1.f, side);
@@ -18519,7 +18520,11 @@ inline int run_main(int argc, char **argv) {
     if (profile == "turbo") {
         // Resolve once before capture. 1 selects the two-wave trial, 8 the wider CTA.
         const int mode = strix::envcfg::choice("STRIX_NANO_SHARED_DOWN_FAST", {"0", "1", "2", "8"}, 0);
-        if (mode && is_gfx1151_wave32()) runner.shared_down_waves = mode == 3 ? 8U : 2U;
+        const bool sparse = strix::envcfg::flag("STRIX_NANO_SHARED_DOWN_SPARSE", false);
+        if ((sparse || mode) && is_gfx1151_wave32()) {
+            using Down = strix::core::iu4_retile::K4096Mode;
+            runner.shared_down_mode = sparse ? Down::sparse : (mode == 3 ? Down::eight : Down::two);
+        }
     }
 #endif
     {
