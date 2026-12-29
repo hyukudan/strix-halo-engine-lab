@@ -1137,6 +1137,11 @@ if(BUILD_TESTING)
     add_test(NAME strix-hip-arch-dense-a8-target-host-tests COMMAND "${CMAKE_COMMAND}"
         -S "${CMAKE_CURRENT_SOURCE_DIR}/tests/device_profile_host/dense_a8_target"
         -B "${CMAKE_CURRENT_BINARY_DIR}/dense-a8-target-host-test" -G "${CMAKE_GENERATOR}")
+    add_executable(strix-q8-w2-policy-host-tests tests/q8_w2_policy_host_tests.cpp)
+    target_include_directories(strix-q8-w2-policy-host-tests PRIVATE include)
+    target_compile_features(strix-q8-w2-policy-host-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-q8-w2-policy-host-tests)
+    add_test(NAME strix-q8-w2-policy-host-tests COMMAND strix-q8-w2-policy-host-tests)
     add_executable(strix-split-k-policy-host-tests tests/split_k_policy_host_tests.cpp)
     target_include_directories(strix-split-k-policy-host-tests PRIVATE include)
     target_compile_features(strix-split-k-policy-host-tests PRIVATE cxx_std_20)
