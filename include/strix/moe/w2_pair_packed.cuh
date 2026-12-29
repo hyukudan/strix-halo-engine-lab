@@ -4,13 +4,32 @@
 #include <cstring>
 #include <strix/weight/formats/scalar_float.hpp>
 
-namespace strix::moe::w2_pair_detail {
+namespace strix::moe {
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_PAIR_HD __host__ __device__ __forceinline__
 #else
 #define STRIX_PAIR_HD inline
 #endif
 
+// Global IDs select resident experts in [first, first + count).
+// Each output slot is overwritten. A null weights pointer means unit weights.
+struct W2PairShard {
+    unsigned first, count;
+    const float* weights = nullptr;
+    float accum_scale = 1.f;
+
+    STRIX_PAIR_HD bool local(unsigned id, unsigned& index) const {
+        if (id < first || id - first >= count) return false;
+        index = id - first;
+        return true;
+    }
+
+    STRIX_PAIR_HD float project(unsigned slot, float dot) const {
+        return accum_scale * (weights ? weights[slot] : 1.f) * dot;
+    }
+};
+
+namespace w2_pair_detail {
 // Flatten expert and K block together. Each pair spans all output rows.
 STRIX_PAIR_HD void pack_block(const std::uint8_t* src, std::uint8_t* planes,
                                std::size_t count, unsigned blocks, unsigned width, std::size_t idx) {
@@ -28,6 +47,12 @@ inline constexpr unsigned waves = 16;
 inline bool aligned_tile(const std::uint8_t* codes, const std::uint8_t* exps, unsigned width) {
     return width % tile_rows == 0 &&
            ((reinterpret_cast<std::uintptr_t>(codes) | reinterpret_cast<std::uintptr_t>(exps)) & 3U) == 0;
+}
+
+inline bool admit_routed(const std::uint8_t* codes, const std::uint8_t* exps,
+                         unsigned mid, unsigned width, const unsigned* ids, unsigned slots) {
+    return codes && exps && ids && slots && slots <= 65535 && width && mid && mid % 32 == 0 &&
+           (mid <= 4096 || mid == 7168) && aligned_tile(codes, exps, width);
 }
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -81,7 +106,8 @@ static __global__ void pack_planes(const std::uint8_t* src, std::uint8_t* planes
 }
 
 // Transpose partials back to the incumbent lane order before its XOR butterfly.
-__device__ __forceinline__ void store_four(float (&acc)[4], float* out) {
+template<class... Route>
+__device__ __forceinline__ void store_four(float (&acc)[4], float* out, Route... route) {
     __shared__ float partial[4][waves][33];
     const unsigned lane = threadIdx.x % waves;
     const unsigned row = threadIdx.x / waves;
@@ -99,22 +125,35 @@ __device__ __forceinline__ void store_four(float (&acc)[4], float* out) {
             v += __shfl_xor_sync(0xffffffffU, v, offset, waves);
 #endif
         }
-        if (!lane) out[row*4+i] = v;
+        if (!lane) {
+            ((v = route.project(blockIdx.y, v)), ...);
+            out[row*4+i] = v;
+        }
     }
 }
 
 // HIP's two logical waves per physical wave retain independent b += 32
 // sums. Their first XOR (offset 16) is local, leaving CUDA's 16-way tree.
-template<class Dot, unsigned Groups>
+template<class Dot, unsigned Groups, class... Route>
 __device__ __forceinline__ void routed_four(const std::uint8_t* codes, const std::uint8_t* exps,
                                             const float* x, float* y, unsigned mid,
-                                            unsigned width, const unsigned* ids) {
+                                            unsigned width, const unsigned* ids, Route... route) {
     const unsigned slot = blockIdx.y;
     const unsigned tile = blockIdx.x * tile_rows;
     const unsigned lane = threadIdx.x % 32;
     const unsigned row = tile + 4*lane;
     const unsigned blocks = mid / 32;
-    const auto base = std::size_t(ids[slot]) * blocks;
+    unsigned expert = ids[slot];
+    if constexpr (sizeof...(Route)) {
+        static_assert(sizeof...(Route) == 1);
+        // Uniform across the CTA. Skip all activation and weight reads.
+        if (!(route.local(expert, expert) && ...)) {
+            if (threadIdx.x < tile_rows)
+                y[std::size_t(slot)*width + tile + threadIdx.x] = 0.f;
+            return;
+        }
+    }
+    const auto base = std::size_t(expert) * blocks;
     x += std::size_t(slot) * mid;
     float acc[4]{};
 #pragma unroll 1
@@ -135,7 +174,8 @@ __device__ __forceinline__ void routed_four(const std::uint8_t* codes, const std
         for (unsigned i = 0; i < 4; ++i)
             acc[i] = group == 0 ? sum[i] : acc[i] + sum[i];
     }
-    store_four(acc, y + std::size_t(slot)*width + tile);
+    store_four(acc, y + std::size_t(slot)*width + tile, route...);
 }
 #endif
-} // namespace strix::moe::w2_pair_detail
+} // namespace w2_pair_detail
+} // namespace strix::moe
