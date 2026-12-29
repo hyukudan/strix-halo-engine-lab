@@ -2,6 +2,7 @@
 
 #include <strix/moe/sparse_w2_hip.cuh>
 #include <strix/moe/w2_lossless_col.hpp>
+#include <strix/moe/w2_col_readers.hpp>
 
 #include <type_traits>
 
@@ -12,13 +13,13 @@ namespace sparse_w2_hip_detail {
 
 // Each wave ballots one MX block at a time. Even lanes past the output
 // boundary participate in the ballot and supply values to the shuffle.
-template <unsigned Rows>
+template<unsigned Rows, bool S2, bool List>
 __global__ __launch_bounds__(kSparseW2HipGemvThreadsPerBlock)
 void lossless_col_kernel(const std::uint8_t* __restrict__ codes,
                          const std::uint8_t* __restrict__ scales,
                          const float* __restrict__ h, float* __restrict__ out,
                          const unsigned* __restrict__ expert_ids,
-                         unsigned experts, unsigned mid, unsigned width) {
+                         unsigned experts, unsigned mid, unsigned width, NzView nz) {
 #pragma clang fp contract(off)
     static_assert(Rows == 4 || Rows == 2);
     const unsigned slot = blockIdx.y;
@@ -30,8 +31,10 @@ void lossless_col_kernel(const std::uint8_t* __restrict__ codes,
     const std::size_t base = std::size_t(e) * mid;
     const float* x = h + std::size_t(slot) * mid;
     float sum[Rows] = {};
+    auto cursor = W2NzCursor::begin<List>(nz, slot, mid);
     for (unsigned k = 0; k < mid; k += 32U) {
-        const float local = x[k + lane];
+        const bool listed = !List || (cursor.mask(k) & (1U << lane));
+        const float local = listed ? x[k + lane] : 0.0F;
         const auto ballot = static_cast<std::uint64_t>(
             __ballot((__float_as_uint(local) & 0x7fffffffU) != 0U));
         unsigned mask = static_cast<unsigned>(
@@ -40,7 +43,13 @@ void lossless_col_kernel(const std::uint8_t* __restrict__ codes,
 
         // One original exponent per row, shared by all live columns in this block.
         float scale[Rows] = {};
-        if (r < width) {
+        if constexpr (S2) {
+            if (r < width) {
+#pragma unroll
+                for (unsigned i = 0; i < Rows; ++i)
+                    scale[i] = decode_e8m0(w2_scale<S2>(scales, experts, mid / 32, width, e, k / 32, r + i));
+            }
+        } else if (r < width) {
             const auto* p = scales + ((base + k) / 32U) * width + r;
             using ScaleWord = std::conditional_t<Rows == 4, std::uint32_t, std::uint16_t>;
             ScaleWord bytes;
@@ -76,13 +85,13 @@ void lossless_col_kernel(const std::uint8_t* __restrict__ codes,
 
 // One owner per (expert, output tile). No LDS or cross-wave reduction.
 // Rows divides width, so even the final tile contains only whole lane vectors.
-template <unsigned T, unsigned Rows>
+template<unsigned T, unsigned Rows, bool S2, bool List>
 __global__ __launch_bounds__(kSparseW2HipGemvThreadsPerBlock)
 void lossless_col_vec_kernel(const std::uint8_t* __restrict__ codes,
                              const std::uint8_t* __restrict__ scales,
                              const float* __restrict__ h, float* __restrict__ out,
                              const unsigned* __restrict__ ids, unsigned slots,
-                             unsigned experts, unsigned mid, unsigned width) {
+                             unsigned experts, unsigned mid, unsigned width, NzView nz) {
 #pragma clang fp contract(off)
     static_assert(T >= 1 && T <= 8);
     static_assert(Rows == 2 || Rows == 8 || (Rows == 16 && T == 1));
@@ -103,12 +112,14 @@ void lossless_col_vec_kernel(const std::uint8_t* __restrict__ codes,
     if (r - lane * Rows >= width) return; // whole logical wave only
     const std::size_t base = std::size_t(e) * mid;
     float sum[T][Rows] = {};
+    auto cursor = W2NzCursor::begin<List>(nz, owner, mid);
     for (unsigned k = 0; k < mid; k += 32U) {
+        const bool listed = !List || (cursor.mask(k) & (1U << lane));
         float local[T] = {};
         unsigned live = 0;
 #pragma unroll
         for (unsigned t = 0; t < T; ++t) {
-            if (hits & (1U << t)) {
+            if (listed && (hits & (1U << t))) {
                 local[t] = h[std::size_t(t) * mid + k + lane];
                 live |= __float_as_uint(local[t]) & 0x7fffffffU;
             }
@@ -119,7 +130,13 @@ void lossless_col_vec_kernel(const std::uint8_t* __restrict__ codes,
         if (!mask) continue;
 
         float scale[Rows] = {};
-        if (r < width) {
+        if constexpr (S2) {
+            if (r < width) {
+#pragma unroll
+                for (unsigned i = 0; i < Rows; ++i)
+                    scale[i] = decode_e8m0(w2_scale<S2>(scales, experts, mid / 32, width, e, k / 32, r + i));
+            }
+        } else if (r < width) {
             const auto* p = scales + ((base + k) / 32U) * width + r;
             using Scales = std::conditional_t<Rows == 16, uint4,
                            std::conditional_t<Rows == 8, uint2, std::uint16_t>>;
@@ -175,10 +192,13 @@ void lossless_col_vec_kernel(const std::uint8_t* __restrict__ codes,
 // d_weights is the single buffer returned by transpose_w2_lossless_col.
 // h[slots, mid] and out[slots, out_dim] are disjoint. Invalid mapped IDs
 // leave their slot untouched. Without a mapping, slot selects the expert.
+// S2 selects pack_s2 storage. List consumes device-resident union indices.
+template<bool S2, bool List>
 [[nodiscard]] inline hipError_t launch_sparse_w2_lossless_col_hip(
     const W2LosslessColLayout& layout, const std::uint8_t* d_weights,
     const float* d_h, float* d_out, unsigned slots,
-    hipStream_t stream = nullptr, const unsigned* d_expert_ids = nullptr) noexcept {
+    hipStream_t stream, const unsigned* d_expert_ids, NzView nz) noexcept {
+    if (S2 && layout.mid_dim < 16 * 32) return hipErrorInvalidValue;
     constexpr auto limit = std::numeric_limits<unsigned>::max();
     if (!d_weights || !d_h || !d_out || !slots || slots > kSparseW2HipMaxSlots ||
         (!d_expert_ids && slots > layout.num_experts) || layout.num_experts > limit ||
@@ -189,26 +209,37 @@ void lossless_col_vec_kernel(const std::uint8_t* __restrict__ codes,
         constexpr unsigned threads = kSparseW2HipGemvThreadsPerBlock;
         const auto width = static_cast<unsigned>(layout.out_dim);
         const dim3 grid(1U + (width - 1U) / (threads * Rows), slots);
-        sparse_w2_hip_detail::lossless_col_kernel<Rows><<<grid, threads, 0, stream>>>(
+        sparse_w2_hip_detail::lossless_col_kernel<Rows, S2, List><<<grid, threads, 0, stream>>>(
             d_weights, d_weights + layout.codes_bytes, d_h, d_out, d_expert_ids,
-            static_cast<unsigned>(layout.num_experts), static_cast<unsigned>(layout.mid_dim), width);
+            static_cast<unsigned>(layout.num_experts), static_cast<unsigned>(layout.mid_dim), width, nz);
         return hipGetLastError();
     };
     return layout.out_dim % 4U == 0 ? launch.template operator()<4>() : launch.template operator()<2>();
 #else
     (void)stream;
+    (void)nz;
     return hipErrorNotSupported;
 #endif
+}
+
+[[nodiscard]] inline hipError_t launch_sparse_w2_lossless_col_hip(
+    const W2LosslessColLayout& layout, const std::uint8_t* d_weights,
+    const float* d_h, float* d_out, unsigned slots,
+    hipStream_t stream = nullptr, const unsigned* d_expert_ids = nullptr) noexcept {
+    return launch_sparse_w2_lossless_col_hip<false, false>(layout, d_weights, d_h, d_out, slots, stream, d_expert_ids, {});
 }
 
 // Same buffers and ID semantics as launch_sparse_w2_lossless_col_hip, for
 // 1..8 total slots. For finite activations and decoded weights, use IEEE FP32
 // with FTZ and fast math off: skip both signed zeros, round code * scale,
 // then weight * activation, then add separately in increasing input order.
+// S2 selects pack_s2 storage. List consumes device-resident union indices.
+template<bool S2, bool List>
 [[nodiscard]] inline hipError_t launch_sparse_w2_lossless_col_dot_vec(
     const W2LosslessColLayout& layout, const std::uint8_t* d_weights,
     const float* d_h, float* d_out, unsigned slots,
-    hipStream_t stream = nullptr, const unsigned* d_expert_ids = nullptr) noexcept {
+    hipStream_t stream, const unsigned* d_expert_ids, NzView nz) noexcept {
+    if (S2 && layout.mid_dim < 16 * 32) return hipErrorInvalidValue;
     constexpr auto limit = std::numeric_limits<unsigned>::max();
     if (!d_weights || !d_h || !d_out || !slots || slots > 8U ||
         (!d_expert_ids && slots > layout.num_experts) || layout.num_experts > limit ||
@@ -221,9 +252,9 @@ void lossless_col_vec_kernel(const std::uint8_t* __restrict__ codes,
     const auto launch = [&]<unsigned T, unsigned Rows>() {
         constexpr unsigned threads = kSparseW2HipGemvThreadsPerBlock;
         const dim3 grid(1U + (width - 1U) / (threads * Rows), slots);
-        sparse_w2_hip_detail::lossless_col_vec_kernel<T, Rows><<<grid, threads, 0, stream>>>(
+        sparse_w2_hip_detail::lossless_col_vec_kernel<T, Rows, S2, List><<<grid, threads, 0, stream>>>(
             d_weights, d_weights + layout.codes_bytes, d_h, d_out, d_expert_ids, slots,
-            static_cast<unsigned>(layout.num_experts), static_cast<unsigned>(layout.mid_dim), width);
+            static_cast<unsigned>(layout.num_experts), static_cast<unsigned>(layout.mid_dim), width, nz);
         return hipGetLastError();
     };
     const auto dispatch = [&]<unsigned T>() {
@@ -239,8 +270,16 @@ void lossless_col_vec_kernel(const std::uint8_t* __restrict__ codes,
     return dispatch.template operator()<8>();
 #else
     (void)stream;
+    (void)nz;
     return hipErrorNotSupported;
 #endif
+}
+
+[[nodiscard]] inline hipError_t launch_sparse_w2_lossless_col_dot_vec(
+    const W2LosslessColLayout& layout, const std::uint8_t* d_weights,
+    const float* d_h, float* d_out, unsigned slots,
+    hipStream_t stream = nullptr, const unsigned* d_expert_ids = nullptr) noexcept {
+    return launch_sparse_w2_lossless_col_dot_vec<false, false>(layout, d_weights, d_h, d_out, slots, stream, d_expert_ids, {});
 }
 #endif
 
