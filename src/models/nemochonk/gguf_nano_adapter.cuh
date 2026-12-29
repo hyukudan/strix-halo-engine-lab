@@ -34,6 +34,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -15570,9 +15571,27 @@ struct NanoRunner {
     }
 
 #ifndef __HIPCC__
-    // One offline sequence. Use serial teacher forcing so every row predicts t+1.
-    void dump_draft_captures(const std::filesystem::path &dir, const std::vector<unsigned> &ids) {
-        if (ids.size() > capacity || cfg.n_layers != 40 || cfg.hidden != 3072 || cfg.vocab != 262144)
+    void reset_capture_state() {
+        // Single-slot forward reads these caches and GDP memory/history only.
+        // All clears precede position zero on the same stream.
+        reset_single_gdp();
+        auto clear = [&](auto &buf) {
+            gpu::check(cudaMemsetAsync(buf.p, 0, buf.n * sizeof(*buf.p), stream));
+        };
+        for (auto &entry : attn_cache) {
+            auto &ac = *entry.second;
+            clear(ac.kv);
+            clear(ac.kv_scales);
+            clear(ac.index);
+            clear(ac.index_scales);
+        }
+    }
+
+    // One offline sequence. Each row predicts t+1, including the last prefix row.
+    void dump_draft_captures(const std::filesystem::path &dir, std::vector<unsigned> ids,
+                             bool on_policy = false, unsigned continuation = 0) {
+        if (ids.size() > capacity || continuation > capacity - ids.size() ||
+            cfg.n_layers != 40 || cfg.hidden != 3072 || cfg.vocab != 262144)
             throw std::invalid_argument("draft capture requires Nano and a prompt fitting --ctx");
         for (unsigned id : ids)
             if (id >= cfg.vocab) throw std::invalid_argument("draft capture token outside vocabulary");
@@ -15594,6 +15613,8 @@ struct NanoRunner {
             gpu::check(cudaMemcpyAsync(dst.data(), src, dst.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
             gpu::check(cudaStreamSynchronize(stream));
         };
+        const size_t prefix = ids.size();
+        ids.resize(prefix + continuation);
         for (unsigned pos = 0; pos < ids.size(); ++pos) {
             gpu::check(cudaMemcpyAsync(pf.d_tok_ids->p, &ids[pos], sizeof(unsigned), cudaMemcpyHostToDevice, stream));
             gpu::check(cudaMemcpyAsync(d_pos.p, &pos, sizeof(unsigned), cudaMemcpyHostToDevice, stream));
@@ -15625,6 +15646,8 @@ struct NanoRunner {
             std::partial_sort(order.begin(), order.begin() + 16, order.end(), [&](int a, int b) {
                 return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
             });
+            if (pos + 1U >= prefix && pos + 1U < ids.size())
+                ids[pos + 1U] = static_cast<unsigned>(order.front());
             top.write(reinterpret_cast<const char *>(order.data()), 16 * sizeof(int32_t));
             for (unsigned i = 0; i < 16; ++i)
                 scores.write(reinterpret_cast<const char *>(&logits[order[i]]), sizeof(float));
@@ -15637,7 +15660,7 @@ struct NanoRunner {
         tokens.write(reinterpret_cast<const char *>(ids.data()), ids.size() * sizeof(unsigned));
         tokens.close();
         auto policy = open_bin("on_policy.bin");
-        policy.put(0);
+        policy.put(on_policy ? 1 : 0);
         policy.close();
     }
 #endif
@@ -16492,6 +16515,56 @@ struct NanoRunner {
 // ---------------------------------------------------------------------------
 // Helpers & CLI entry point invoked from src/models/nemochonk/run.cu
 // ---------------------------------------------------------------------------
+#ifndef __HIPCC__
+struct DraftCaptureRow {
+    std::filesystem::path dir;
+    std::vector<unsigned> ids;
+    bool on_policy;
+};
+
+inline std::vector<DraftCaptureRow> read_capture_manifest(const std::filesystem::path &path,
+                                                         unsigned ctx, unsigned vocab, unsigned extra) {
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("cannot open capture manifest " + path.string());
+    std::vector<DraftCaptureRow> rows;
+    std::set<std::filesystem::path> outputs;
+    std::string line;
+    while (std::getline(input, line)) {
+        const auto where = path.string() + ":" + std::to_string(rows.size() + 1) + ": ";
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto a = line.find('\t'), b = line.rfind('\t');
+        if (a == 0 || a == b || b == a + 1 || line.find('\t', a + 1) != b ||
+            b + 2 != line.size() || (line.back() != '0' && line.back() != '1'))
+            throw std::invalid_argument(where + "expected output, CSV and 0/1 separated by tabs");
+        const auto base = path.parent_path();
+        const auto dir = (base / line.substr(0, a)).lexically_normal();
+        const auto csv = base / line.substr(a + 1, b - a - 1);
+        if (std::filesystem::exists(dir) || !outputs.insert(dir).second)
+            throw std::invalid_argument(where + "expected a unique new directory " + dir.string());
+        std::ifstream tokens(csv);
+        if (!tokens) throw std::runtime_error(where + "cannot open " + csv.string());
+        DraftCaptureRow row{dir, {}, line.back() == '1'};
+        const unsigned tail = row.on_policy ? extra : 0U;
+        for (;;) {
+            tokens >> std::ws;
+            unsigned id;
+            if (tokens.peek() < '0' || tokens.peek() > '9' || !(tokens >> id) || id >= vocab)
+                throw std::invalid_argument(where + "invalid token in " + csv.string());
+            if (tail >= ctx || row.ids.size() >= ctx - tail)
+                throw std::invalid_argument(where + "capture exceeds --ctx");
+            row.ids.push_back(id);
+            tokens >> std::ws;
+            if (tokens.bad()) throw std::runtime_error(where + "CSV read error");
+            if (tokens.eof()) break;
+            if (tokens.get() != ',') throw std::invalid_argument(where + "expected comma");
+        }
+        rows.push_back(std::move(row));
+    }
+    if (input.bad() || rows.empty()) throw std::runtime_error("unreadable or empty capture manifest");
+    return rows;
+}
+#endif
+
 inline std::vector<unsigned> parse_ids(const std::string &s) {
     std::vector<unsigned> ids;
     std::stringstream ss(s);
@@ -16783,7 +16856,7 @@ inline int run_main(int argc, char **argv) {
 #endif
     std::vector<std::string> shard_paths;
     std::string model_dir, mtp_path, prompt_ids_str = "1", prompt_ids_file, distinct_prompt_files, slots_out_prefix;
-    std::string vision_path, stream_out_path, rot_lut_dir, capture_dir;
+    std::string vision_path, stream_out_path, rot_lut_dir, capture_dir, capture_manifest;
     std::vector<std::string> image_paths;
     bool prompt_ids_set = false, stream_tokens = false, serve_stdin = false;
     unsigned max_tokens = 128, ctx = 8192, prefill_chunk = 2048, mtp_draft = 0, prompt_fill = 0, screened_bits = 0;
@@ -16822,6 +16895,10 @@ inline int run_main(int argc, char **argv) {
         };
         if (a == "--model" || a == "--model-dir") model_dir = next();
         else if (a == "--shard") shard_paths.push_back(next());
+        else if (a == "--dump-draft-captures-manifest") {
+            capture_manifest = next();
+            if (capture_manifest.empty()) throw std::invalid_argument("missing capture manifest");
+        }
         else if (a == "--dump-draft-captures") {
             capture_dir = next();
             if (capture_dir.empty()) throw std::invalid_argument("missing capture directory");
@@ -16883,6 +16960,9 @@ inline int run_main(int argc, char **argv) {
                       << "  --model/--model-dir <dir>  GGUF shard directory\n"
                       << "  --shard <path>             Explicit GGUF shard (repeatable)\n"
                       << "  --dump-draft-captures <dir> CUDA offline teacher capture (new directory), then exit\n"
+                      << "  --dump-draft-captures-manifest <tsv> CUDA, no header, paths relative to TSV\n"
+                      << "      new_dir<TAB>ids.csv<TAB>0|1 (0 forced, 1 appends exactly --tokens greedy IDs,\n"
+                      << "      default 128 including any EOS, 0 for already on-policy input)\n"
                       << "  --prompt-ids <csv>         Comma-separated prompt token IDs\n"
                       << "  --tokens/--max-tokens <N>  Tokens to generate (default: 128)\n"
                       << "  --ctx <N>                  KV cache capacity (default: 8192)\n"
@@ -16909,12 +16989,15 @@ inline int run_main(int argc, char **argv) {
         }
     }
 
-    if (!capture_dir.empty()) {
+    if (!capture_dir.empty() || !capture_manifest.empty()) {
 #ifdef __HIPCC__
         throw std::invalid_argument("draft capture requires CUDA");
 #else
+        if (!capture_manifest.empty() && (!capture_dir.empty() || prompt_ids_set || prompt_fill ||
+            ep2_rank >= 0 || ep2_world > 1 || !ep2_peer.empty()))
+            throw std::invalid_argument("capture manifest requires single-device input without another prompt");
         if (serve_stdin || concurrency != 1 || distinct_prompts || !image_paths.empty() ||
-            !mtp_path.empty() || mtp_draft || (!prompt_ids_set && !prompt_fill))
+            !mtp_path.empty() || mtp_draft || (capture_manifest.empty() && !prompt_ids_set && !prompt_fill))
             throw std::invalid_argument("draft capture requires one text prompt and no MTP");
         no_mtp = true;
 #endif
@@ -17315,7 +17398,12 @@ inline int run_main(int argc, char **argv) {
         }
     }
     const size_t mtp_verify_extra = (concurrency > 1U && mtp_draft > 0U) ? 1U : 0U;
-    if (!serve_stdin && max_prompt_len + size_t(max_tokens) + mtp_verify_extra > size_t(ctx)) {
+#ifndef __HIPCC__
+    std::vector<DraftCaptureRow> captures;
+    if (!capture_manifest.empty())
+        captures = read_capture_manifest(capture_manifest, ctx, set.cfg.vocab, max_tokens);
+#endif
+    if (capture_manifest.empty() && !serve_stdin && max_prompt_len + size_t(max_tokens) + mtp_verify_extra > size_t(ctx)) {
         throw std::invalid_argument("prompt length (" + std::to_string(max_prompt_len) +
                                     ") + max_tokens (" + std::to_string(max_tokens) +
                                     (mtp_verify_extra ? ") + 1 (MTP verify" : "") +
@@ -17537,6 +17625,14 @@ inline int run_main(int argc, char **argv) {
               << (double(total_b) / double(1ULL << 30)) << " GiB\n";
 
 #ifndef __HIPCC__
+    if (!captures.empty()) {
+        for (auto &row : captures) {
+            runner.reset_capture_state();
+            runner.dump_draft_captures(row.dir, std::move(row.ids), row.on_policy, row.on_policy ? max_tokens : 0U);
+            std::cout << "[capture] wrote " << row.dir << std::endl;
+        }
+        return 0;
+    }
     if (!capture_dir.empty()) {
         runner.dump_draft_captures(capture_dir, prompt);
         return 0;
