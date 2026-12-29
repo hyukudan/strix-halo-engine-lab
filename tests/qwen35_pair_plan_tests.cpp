@@ -80,6 +80,8 @@ const chain::Plan* candidate(const chain::Choice& c, std::uint32_t stages, std::
 
 void tables_and_override() {
     const strix::qwen35::Config c;
+    const auto costs = pp::prefill_shape(c);
+    require(std::abs(costs[0] - 15.60448) < 1e-8 && costs[3] == 16.5, "chunked recurrence window cost");
     const auto t = table(c);
     require(t.weight_bytes.size() == 64U && t.weight_bytes[0] == 212e6 && t.weight_bytes[3] == 198e6, "blk.<l> bytes per layer");
     require(t.embed_bytes == 1.3e9 && t.head_bytes == 715e6 + 20480.0, "embedding and head bytes; MTP block excluded");
@@ -127,7 +129,7 @@ void two_unequal() {
     // b: half the memory, half the prefill rate and half the decode read rate of a.
     const auto k = make({rank("a", 220e9, 286.0, 176e6), rank("b", 55e9, 143.0, 88e6)});
     const auto c = plan(k, 256.0);
-    require(c.best.valid && c.best.stages() == 2U && c.best.cuts[1] >= 40U && c.best.cuts[1] <= 46U,
+    require(c.best.valid && c.best.stages() == 2U && c.best.cuts[1] == 43U,
             "unequal pair: the faster rank takes ~2/3 of the cost");
     require(stage_spread(c.best) < 1.15, "unequal pair stages balanced by cost, not by layer count");
     require(c.best.decoder == 0U, "with decode tokens the faster-read rank decodes");

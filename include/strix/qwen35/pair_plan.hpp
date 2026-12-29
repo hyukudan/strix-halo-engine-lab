@@ -79,12 +79,14 @@ inline chain::ModelShape shape(const Config& c, const LayerTable& t, std::uint64
     return m;
 }
 
-// Relative per-layer prefill cost at the wide window, from the one-node rocprofv3 receipt (2048 tokens, wide 512):
-// GDN layer = dense GEMMs 13.2 + recurrence 15.8 + rest ~2 ms; attention layer = GEMMs 13.2 + flash/prep ~3.3 ms per
-// window. A search seed for the shape only; the rate comes from the rank's declaration or its measured receipt.
+// Relative 512-row window seed only. Retain the wide-window dense and
+// non-recurrent estimates (ms), converting chunked recurrence from us/row.
+// The absolute rate still comes from each rank's declaration or calibration.
 inline std::vector<double> prefill_shape(const Config& c) {
+    constexpr double gdn_ms = 13.2 + 2.0 + 512.0 * 0.79 / 1000.0;
+    constexpr double attention_ms = 13.2 + 3.3;
     std::vector<double> s(c.layers);
-    for (std::uint32_t l = 0; l < c.layers; ++l) s[l] = c.kind(l) == LayerKind::full_attention ? 16.5 : 31.0;
+    for (std::uint32_t l = 0; l < c.layers; ++l) s[l] = c.kind(l) == LayerKind::full_attention ? attention_ms : gdn_ms;
     return s;
 }
 
