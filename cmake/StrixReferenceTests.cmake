@@ -17,6 +17,7 @@ function(strix_reference_test name)
     add_test(NAME ${name} COMMAND ${name} ${ARGN})
 endfunction()
 
+strix_reference_test(lm_head_plan_tests)
 strix_reference_test(screen_head_iu4_tests)
 strix_reference_test(screen_head_rot_tests)
 strix_reference_test(screen_head_iu4_bind_tests)
