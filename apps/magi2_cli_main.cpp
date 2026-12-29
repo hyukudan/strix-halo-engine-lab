@@ -4,7 +4,11 @@
 #include "strix/models/magi2/magi2_strix_sharding.hpp"
 #include "strix/models/magi2/magi2_uma_residency.hpp"
 
+#include "strix/models/magi2/magi2_pipeline.hpp"
+#include "strix/models/magi2/magi2_sequence_builder.hpp"
+
 #include <charconv>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -16,12 +20,15 @@ using namespace strix::magi2;
 using std::string_view;
 
 constexpr auto usage = R"(MAGI-2 CPU planner (no inference)
-  --print-plan | --dry-run (or both)
+  --print-plan | --dry-run (or both, never writes files)
+  CPU sequence export: --out FILE.json --text-rows N (--prompt TEXT | --prompt-features PATH)
+  Prompt sources are metadata only. Supply the encoded row count. No media rendering.
   [--mode t2i|i2i|t2v|i2v|r2v] [--topology 1x|pp2|ep2-rep|ep2-hybrid]
   [--reserve-gib N] [--gtt-bytes N] [--replicated-bytes N] [--tokens N] [--config FILE] [--model-config magi2.json]
   [--magi2-dir DIR] [--text-encoder PATH] [--turbo-vaed PATH]
   [--ear-vae PATH] [--wan22-vae PATH]
-  [--steps N] [--seed N] [--width N] [--height N]
+  [--steps N] [--seed N] [--width N] [--height N] [--frames N] [--fps F] [--audio-len N]
+  Sequence defaults: 848x480, 65 frames (images 1), 12.5 fps. Use multiples of 16 and 4n+1 frames.
   i2i requires --input-image PATH --strength S (0 < S <= 1).
   Steps and dimensions must be positive. Seed is an unsigned 64-bit integer.
 Defaults: t2v, 1x, 7 GiB reserved per 117.2 GiB rank, 8192 padded rows.
@@ -38,7 +45,11 @@ struct Options {
     std::uint32_t tokens = 8192;
     std::filesystem::path input_image, model_config_path;
     std::optional<double> strength;
-    std::optional<int> steps, width, height;
+    std::optional<int> steps, width, height, frames;
+    std::optional<std::size_t> audio_len, text_rows;
+    std::optional<float> fps;
+    string_view prompt;
+    std::filesystem::path prompt_features, out;
     std::optional<std::uint64_t> seed;
     bool plan_requested = false;
 };
@@ -81,6 +92,13 @@ Options parse(int argc, char** argv) {
         else if (flag == "--steps") o.steps = positive(flag, value);
         else if (flag == "--width") o.width = positive(flag, value);
         else if (flag == "--height") o.height = positive(flag, value);
+        else if (flag == "--frames") o.frames = positive(flag, value);
+        else if (flag == "--fps") o.fps = number<float>(flag, value);
+        else if (flag == "--audio-len") o.audio_len = number<std::size_t>(flag, value);
+        else if (flag == "--text-rows") o.text_rows = std::size_t(positive(flag, value));
+        else if (flag == "--prompt") o.prompt = value;
+        else if (flag == "--prompt-features") o.prompt_features = value;
+        else if (flag == "--out") o.out = value;
         else if (flag == "--seed") o.seed = number<std::uint64_t>(flag, value);
         else if (flag == "--topology") o.topology = value;
         else if (flag == "--replicated-bytes") o.replicated = number<Bytes>(flag, value);
@@ -97,7 +115,17 @@ Options parse(int argc, char** argv) {
         else throw std::invalid_argument("Unknown option: " + std::string(flag));
     }
     if (!o.tokens) throw std::invalid_argument("--tokens must be positive");
-    if (!o.plan_requested) throw std::invalid_argument("Specify --print-plan or --dry-run");
+    if (!o.prompt.empty() && !o.prompt_features.empty())
+        throw std::invalid_argument("choose --prompt or --prompt-features");
+    if (!o.prompt.empty() && o.prompt.find_first_not_of(" \t\r\n") == string_view::npos)
+        throw std::invalid_argument("empty --prompt");
+    if (!o.plan_requested) {
+        if (o.out.empty()) throw std::invalid_argument("Specify --print-plan, --dry-run or --out");
+        if (o.out.extension() != ".json")
+            throw std::invalid_argument("no media backend linked; CPU sequence export requires --out FILE.json");
+        if (!o.text_rows || (o.prompt.empty() && o.prompt_features.empty()))
+            throw std::invalid_argument("sequence export requires --text-rows and --prompt or --prompt-features");
+    }
     return o;
 }
 
@@ -124,11 +152,11 @@ Placement placement(const Options& o) {
     throw std::invalid_argument("Invalid --topology");
 }
 
-std::string json_path(const std::filesystem::path& path) {
-    if (path.empty()) return "null";
+template<class String>
+std::string quoted_json(const String& value) {
     constexpr char hex[] = "0123456789abcdef";
     std::string out = "\"";
-    for (const auto c : path.u8string()) {
+    for (const unsigned char c : value) {
         if (c < 32) {
             out += "\\u00";
             out += hex[c >> 4];
@@ -141,18 +169,82 @@ std::string json_path(const std::filesystem::path& path) {
     return out + '"';
 }
 
-void print_plan(const Options& o) {
+std::string json_path(const std::filesystem::path& path) {
+    return path.empty() ? "null" : quoted_json(path.u8string());
+}
+
+sequence::Builder build(const Options& o, GenerationMode mode, const ModelConfig& cfg) {
+    return sequence::Builder({dit_mode(mode), o.width.value_or(848), o.height.value_or(480),
+        o.frames.value_or(video_output(mode) ? 65 : 1), o.fps.value_or(12.5f),
+        o.text_rows.value_or(0), o.audio_len}, cfg);
+}
+
+void describe(std::ostream& out, const Options& o, const sequence::Builder& seq) {
+    out << "\"latent_grid\":[" << seq.frames() << ',' << seq.height() << ',' << seq.width()
+        << "],\"frames\":" << (seq.frames() - 1) * 4 + 1 << ",\"fps\":" << o.fps.value_or(12.5f)
+        << ",\"video_rows\":" << seq.video_rows() << ",\"audio_len\":" << seq.audio_len()
+        << ",\"text_rows\":";
+    if (o.text_rows) out << *o.text_rows;
+    else out << "null";
+    out << ",\"prompt_features\":" << json_path(o.prompt_features) << ",\"out\":" << json_path(o.out)
+        << ",\"has_prompt\":" << std::boolalpha << !o.prompt.empty();
+}
+
+void export_sequence(const Options& o, const ModelConfig& cfg, const sequence::Builder& seq) {
+    if (std::filesystem::exists(o.out)) throw std::invalid_argument("--out already exists");
+    std::ofstream out;
+    out.exceptions(std::ios::failbit | std::ios::badbit);
+    out.open(o.out);
+    out << std::setprecision(std::numeric_limits<float>::max_digits10)
+        << "{\"mode\":\"" << o.mode << "\",\"prompt\":" << quoted_json(o.prompt) << ',';
+    describe(out, o, seq);
+    out << ",\"width\":" << seq.width() * 16 << ",\"height\":" << seq.height() * 16
+        << ",\"shift\":" << cfg.shift << ",\"audio_shift\":" << cfg.audio_shift
+        << ",\"clean_video_rows\":" << (o.mode == "i2v" ? seq.width() * seq.height() : 0);
+    if (!o.input_image.empty()) out << ",\"input_image\":" << json_path(o.input_image);
+    if (o.strength) out << ",\"strength\":" << *o.strength;
+    auto array = [&](const auto& values) {
+        out << '[';
+        for (std::size_t j = 0; j < values.size(); ++j) out << (j ? "," : "") << values[j];
+        out << ']';
+    };
+    out << ",\"order\":[\"video\",\"audio\",\"text\"],\"coords\":[";
+    for (std::size_t i = 0; i < seq.size(); ++i) {
+        if (i) out << ',';
+        array(seq.row(i).coords);
+    }
+    out << "],\"steps\":" << cfg.steps << ",\"schedule\":[";
+    for (int i = 0; ; ++i) {
+        const auto step = seq.step(i);
+        if (i) out << ',';
+        out << "{\"video\":" << step.video << ",\"audio\":" << step.audio << ",\"video_features\":";
+        array(step.video_features);
+        out << ",\"audio_features\":";
+        array(step.audio_features);
+        out << '}';
+        if (i == cfg.steps) break;
+    }
+    out << "]}\n";
+    out.close();
+}
+
+void run_request(const Options& o) {
     const auto mode = generation_mode(o.mode);
     if (mode == GenerationMode::I2I) {
         if (o.input_image.empty()) throw std::invalid_argument("i2i requires --input-image");
         if (!o.strength) throw std::invalid_argument("i2i requires --strength");
-    } else if (!o.input_image.empty() || o.strength) {
-        throw std::invalid_argument("--input-image and --strength are only valid for i2i");
+    } else if ((!o.input_image.empty() && mode != GenerationMode::I2V) || o.strength) {
+        throw std::invalid_argument("--input-image requires i2i or i2v, --strength requires i2i");
     }
-    const auto [layout, payload] = placement(o);
-    const auto p = resolve_model_paths(mode, o.paths);
-    auto cfg = o.model_config_path.empty() ? model_config(p.magi2_dir) : load_magi2_config(o.model_config_path);
+    const auto p = o.plan_requested || !o.paths.config_json.empty()
+        ? resolve_model_paths(mode, o.paths) : o.paths;
+    ModelConfig cfg;
+    if (!o.model_config_path.empty()) cfg = load_magi2_config(o.model_config_path);
+    else if (!p.magi2_dir.empty()) cfg = model_config(p.magi2_dir);
     if (o.steps) cfg.steps = *o.steps;
+    const auto seq = build(o, mode, cfg);
+    if (!o.plan_requested) return export_sequence(o, cfg, seq);
+    const auto [layout, payload] = placement(o);
     if (o.reserve > o.gtt / uma::gib) throw std::invalid_argument("reserve exceeds GTT");
     const auto budget = uma::plan_bytes(layout, o.reserve * uma::gib, o.gtt, o.replicated);
     const Bytes local_payload = expert_instances / budget.ranks * slot_bytes;
@@ -186,12 +278,17 @@ void print_plan(const Options& o) {
         << "\", \"topology\": \"" << o.topology << "\", \"tokens\": " << o.tokens;
     std::cout << ",\n  \"steps\": " << cfg.steps << ", \"shift\": " << cfg.shift
               << ", \"audio_shift\": " << cfg.audio_shift << ", \"route_scale\": " << cfg.route_scale;
+    if (o.width || o.height || o.frames || o.fps || o.audio_len || o.text_rows ||
+        !o.prompt.empty() || !o.prompt_features.empty() || !o.out.empty()) {
+        std::cout << ",\n  ";
+        describe(std::cout, o, seq);
+    }
     if (o.seed) std::cout << ",\n  \"seed\": " << *o.seed;
     if (o.width) std::cout << ",\n  \"width\": " << *o.width;
     if (o.height) std::cout << ",\n  \"height\": " << *o.height;
+    if (!o.input_image.empty()) std::cout << ",\n  \"input_image\": " << json_path(o.input_image);
     if (o.strength)
-        std::cout << ",\n  \"input_image\": " << json_path(o.input_image)
-                  << ",\n  \"strength\": " << std::setprecision(std::numeric_limits<double>::max_digits10)
+        std::cout << ",\n  \"strength\": " << std::setprecision(std::numeric_limits<double>::max_digits10)
                   << *o.strength;
     std::cout << ",\n  \"paths\": {\n    \"config_json\": " << json_path(p.config_json)
         << ",\n    \"magi2_dir\": " << json_path(p.magi2_dir)
@@ -226,7 +323,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     try {
-        print_plan(parse(argc, argv));
+        run_request(parse(argc, argv));
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "magi2: " << e.what() << '\n';

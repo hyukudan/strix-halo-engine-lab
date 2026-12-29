@@ -107,6 +107,33 @@ class Readiness(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][1:], [self.data["magi2_dir"]])
 
     @unittest.skipUnless(CLI, "put strix-magi2-cli on PATH")
+    def test_sequence_export(self):
+        for mode in ("t2v", "i2v", "r2v", "t2i", "i2i"):
+            out = self.config.with_name(mode + ".json")
+            video = mode.endswith("v")
+            args = [CLI, "--config", self.config, "--mode", mode, "--width", "32",
+                    "--height", "16", "--frames", "5" if video else "1",
+                    "--steps", "2", "--text-rows", "2", "--out", out]
+            if video:
+                args += ["--audio-len", "3", "--fps", "25", "--prompt", 'a "clip"']
+            else:
+                args += ["--prompt-features", "features.bin"]
+            if mode.startswith("i"):
+                args += ["--input-image", "image.png"]
+            if mode == "i2i":
+                args += ["--strength", "0.5"]
+            plan = json.loads(subprocess.check_output([*args, "--dry-run", "--print-plan"]))
+            self.assertFalse(out.exists())
+            self.assertEqual(plan["latent_grid"], [2 if video else 1, 1, 2])
+            subprocess.check_call(args)
+            seq = json.loads(out.read_text())
+            self.assertEqual(len(seq["coords"]), 9 if video else 4)
+            self.assertEqual(seq["clean_video_rows"], 2 if mode == "i2v" else 0)
+            self.assertEqual(seq["schedule"][1]["video"], .875)
+            self.assertEqual(seq["schedule"][1]["audio"], .75 if video else 0)
+            self.assertEqual(seq["prompt_features"], None if video else "features.bin")
+
+    @unittest.skipUnless(CLI, "put strix-magi2-cli on PATH")
     def test_image_modes(self):
         del self.data["wan22_vae"]
         self.save(self.data)
