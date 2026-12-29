@@ -218,6 +218,10 @@ inline bool nano_ep2_graph_t8() {
     return flag("STRIX_NANO_EP2_GRAPH_T8", true);
 }
 
+inline bool nano_t16_q8_1() {
+    return flag("STRIX_NANO_T16_Q8_1", false, EnvFlagMatch::exact);
+}
+
 inline bool nano_http_k1() {
     return flag("STRIX_NANO_HTTP_K1", false, EnvFlagMatch::exact);
 }

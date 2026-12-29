@@ -2,12 +2,19 @@
 
 #include "strix/env_flags.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace strix::nemochonk::nano_launch {
+
+constexpr bool dense_t16_q8_1(unsigned tokens, unsigned k, unsigned rows, bool ordinary_decode,
+                              std::size_t capacity) {
+    return ordinary_decode && tokens == 16U && k != 0U && k % 128U == 0U && rows >= 16U &&
+           capacity >= std::size_t(16U) * k + std::size_t(16U) * (k / 64U) * sizeof(float);
+}
 
 // Cache the override, never the first launch's width or current HIP device.
 struct WidthPolicy {
