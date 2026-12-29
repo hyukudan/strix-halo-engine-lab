@@ -2499,6 +2499,23 @@ class PartialLink {
     // Tiny TP2 LM-head argmax all-reduce: 8 bytes/row (float val + unsigned global id).
     void exchange_argmax_batch(unsigned *ids, float *vals, unsigned n) {
         struct ArgmaxPair { float val; unsigned id; };
+        exchange_winners<ArgmaxPair>(n, [&](unsigned i) { return ArgmaxPair{vals[i], ids[i]}; },
+            [&](unsigned i, ArgmaxPair p) {
+                if (p.val > vals[i] || (p.val == vals[i] && p.id < ids[i])) {
+                    vals[i] = p.val;
+                    ids[i] = p.id;
+                }
+            });
+    }
+
+    using ShardWinner = core::screen_head_iu4::ShardWinner;
+    void exchange_screen_batch(ShardWinner *winners, unsigned n) {
+        exchange_winners<ShardWinner>(n, [&](unsigned i) { return winners[i]; },
+            [&](unsigned i, ShardWinner peer) { winners[i] = winners[i].merge(peer); });
+    }
+
+    template<class ArgmaxPair, class Pack, class Merge>
+    void exchange_winners(unsigned n, Pack pack, Merge merge) {
         const std::size_t payload_bytes = std::size_t(n) * sizeof(ArgmaxPair);
         const std::size_t frame_bytes = sizeof(PartialHeader) + payload_bytes;
         if (tx_.size() < frame_bytes) {
@@ -2514,7 +2531,7 @@ class PartialLink {
         mine.ack_round = ls.ack_round;
         mine.routes = n;
         auto *out_pairs = reinterpret_cast<ArgmaxPair *>(tx_.data() + sizeof(PartialHeader));
-        for (unsigned i = 0; i < n; ++i) out_pairs[i] = ArgmaxPair{vals[i], ids[i]};
+        for (unsigned i = 0; i < n; ++i) out_pairs[i] = pack(i);
         const bool verified = transport_.verifies_delivery();
         if (!verified)
             mine.crc = dist::crc32c(tx_s.subspan(sizeof(PartialHeader)));
@@ -2537,13 +2554,7 @@ class PartialLink {
         rounds_.accept(theirs);
 
         const auto *in_pairs = reinterpret_cast<const ArgmaxPair *>(rx_.data() + sizeof(PartialHeader));
-        for (unsigned i = 0; i < n; ++i) {
-            const ArgmaxPair &p = in_pairs[i];
-            if (p.val > vals[i] || (p.val == vals[i] && p.id < ids[i])) {
-                vals[i] = p.val;
-                ids[i] = p.id;
-            }
-        }
+        for (unsigned i = 0; i < n; ++i) merge(i, in_pairs[i]);
     }
 
     // Fixed-size 8-byte peer config handshake (runs once after open_pair so rank0/rank1
@@ -2859,12 +2870,18 @@ private:
     std::unique_ptr<gpu::Buffer<float>> final_norm_;
     DenseMat output_head_;
     // Serialized on stream_. Use the shared padded sort runs and finite guards.
+    template<unsigned Rows>
     struct ScreenState {
-        gpu::Buffer<screen::Index<FlashScreenHead::width>> index{1};
-        gpu::Buffer<screen::Workspace<FlashScreenHead::width>> scratch{1};
+        gpu::Buffer<screen::Index<FlashScreenHead::width, Rows>> index{1};
+        gpu::Buffer<screen::Workspace<FlashScreenHead::width, Rows>> scratch{1};
         gpu::Buffer<screen::Winner> winners{core::screen_head_iu4::max_rows};
     };
-    std::unique_ptr<ScreenState> screen_;
+    std::unique_ptr<ScreenState<screen::vocab>> screen_;
+    std::unique_ptr<ScreenState<screen::vocab / 2>> shard_screen_;
+    using ShardWinner = core::screen_head_iu4::ShardWinner;
+    std::function<void(ShardWinner *, unsigned)> screen_reduce_fn_;
+
+    bool screening() const { return screen_ || (shard_screen_ && screen_reduce_fn_); }
 
     void init_screen(bool quick) {
         using Head = FlashScreenHead;
@@ -2873,15 +2890,27 @@ private:
             !Head::admits_device(quick, world_, head_row_off_, w.rows, w.cols, w.bytes) ||
             strix::envcfg::choice("STRIX_FLASH_SCREEN_HEAD_IU4", {"0", "1"}, 0) != 1)
             return;
-        screen_ = std::make_unique<ScreenState>();
-        const auto *scales = reinterpret_cast<const std::uint16_t *>(w.ptr + Head::code_bytes);
-        gpu::check(screen::build_index<Head::width>(screen_->index.p, {w.ptr, scales},
-                                                   Head::code_bytes, Head::scale_count, stream_, true));
+        const Head::Shard shard{head_row_off_, head_rows_};
+        const auto bytes = shard.code_bytes(Head::width);
+        const auto *scales = reinterpret_cast<const std::uint16_t *>(w.ptr + bytes);
+        auto build = [&]<class State>(std::unique_ptr<State> &state) {
+            state = std::make_unique<State>();
+            gpu::check(screen::build_index(state->index.p, {w.ptr, scales}, bytes,
+                                           shard.scale_count(Head::width), stream_, true));
+        };
+        if (world_ == 2) build(shard_screen_);
+        else build(screen_);
     }
 
     bool try_screen(const float *hidden, unsigned rows, unsigned *ids, hipGraphExec_t *graph = nullptr) {
-        if (!screen_ || !screen::admits(rows, {})) return false;
-        auto &state = *screen_;
+        if (!screening() || !screen::admits(rows, {})) return false;
+        if (shard_screen_) return screen_batch(*shard_screen_, hidden, rows, ids, graph);
+        return screen_batch(*screen_, hidden, rows, ids, graph);
+    }
+
+    template<unsigned Rows>
+    bool screen_batch(ScreenState<Rows> &state, const float *hidden, unsigned rows,
+                      unsigned *ids, hipGraphExec_t *graph) {
         auto emit = [&]() {
             gpu::check(screen::launch(state.index.p, state.scratch.p, hidden, rows,
                                       state.winners.p, stream_, {}, true));
@@ -2893,9 +2922,13 @@ private:
         gpu::check(hipMemcpyAsync(results.data(), state.winners.p, rows * sizeof(screen::Winner),
                                   hipMemcpyDeviceToHost, stream_));
         gpu::check(hipStreamSynchronize(stream_));
+        std::array<ShardWinner, core::screen_head_iu4::max_rows> winners;
         for (unsigned i = 0; i < rows; ++i)
-            if (results[i].id >= screen::vocab || !std::isfinite(results[i].score)) return false;
-        for (unsigned i = 0; i < rows; ++i) ids[i] = results[i].id;
+            winners[i] = ShardWinner::local({head_row_off_, Rows}, results[i].id, results[i].score);
+        if constexpr (Rows != screen::vocab) screen_reduce_fn_(winners.data(), rows);
+        for (unsigned i = 0; i < rows; ++i)
+            if (winners[i].rejected) return false;
+        for (unsigned i = 0; i < rows; ++i) ids[i] = winners[i].id;
         return true;
     }
     unsigned head_row_off_ = 0;
@@ -3923,6 +3956,11 @@ private:
         if (stream_comm_) (void)hipStreamDestroy(stream_comm_);
         if (stream_sh_) (void)hipStreamDestroy(stream_sh_);
         if (stream_) (void)hipStreamDestroy(stream_);
+    }
+
+    bool has_shard_screen() const { return bool(shard_screen_); }
+    void set_screen_reduce(std::function<void(ShardWinner *, unsigned)> fn) {
+        screen_reduce_fn_ = std::move(fn);
     }
 
     void set_argmax_reduce(std::function<void(unsigned *, float *, unsigned)> fn) {
@@ -5766,7 +5804,7 @@ private:
     unsigned select_next() {
         const auto t0 = prof_en_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const unsigned lm_blocks = (head_rows_ + 3U) / 4U;
-        if (screen_) {
+        if (screening()) {
             unsigned screened;
             if (!try_screen(d_hidden_, 1, &screened, &g_lm_head_))
                 screened = select_from(d_hidden_, false);
@@ -6094,7 +6132,7 @@ private:
         else
             emit_mtp_post();
         unsigned draft_id = 0;
-        if (screen_) {
+        if (screening()) {
             auto *graph = h_slot >= 0 && h_slot < 4 ? &g_mtp_lm_[h_slot] : nullptr;
             if (!try_screen(h_out, 1, &draft_id, graph)) draft_id = select_from(h_out, false);
         } else if (h_slot >= 0 && h_slot < 4 && output_head_.fmt == DenseFormat::IU4) {

@@ -14,7 +14,52 @@ static_assert(!Head::admits_device(true, 1, 0, Head::vocab / 2, Head::width, pac
 static_assert(!Head::admits_device(true, 1, 0, Head::vocab, 3072, packed));
 static_assert(!Head::admits_device(true, 1, 0, Head::vocab, Head::width, packed - 1));
 
+constexpr unsigned half_rows = Head::vocab / 2;
+static_assert(Head::admits_device(true, 2, 0, half_rows, Head::width, packed / 2));
+static_assert(Head::admits_device(true, 2, half_rows, half_rows, Head::width, packed / 2));
+static_assert(!Head::admits_device(false, 2, 0, half_rows, Head::width, packed / 2));
+static_assert(!Head::admits_device(true, 2, 1, half_rows, Head::width, packed / 2));
+static_assert(!Head::admits_device(true, 2, Head::vocab, half_rows, Head::width, packed / 2));
+static_assert(!Head::admits_device(true, 2, 0, half_rows, Head::width, packed));
+static_assert(!Head::admits_device(true, 3, 0, half_rows, Head::width, packed / 2));
+
+static void check_shards() {
+    using strix::core::screen_head_iu4::ShardWinner;
+    constexpr unsigned cols = Head::width;
+    constexpr Head::Shard left{0, 2}, right{2, 2};
+    std::vector<std::uint8_t> codes(4 * cols / 2);
+    std::vector<std::uint16_t> scales(4 * cols / 64, 0x3c00);
+    std::vector<float> x(cols);
+    x.front() = 1;
+    x.back() = 0x1p-30f;
+    codes[cols / 2] = codes[cols] = 1;
+    codes[3 * cols / 2 - 1] = 0x10;
+    const Head::Binding a{std::span(codes).first(cols), std::span(scales).first(cols / 32)};
+    const Head::Binding b{std::span(codes).last(cols), std::span(scales).last(cols / 32)};
+    const Head::Binding full(codes, scales);
+    const auto ref = full.argmax_single(x, {.greedy = false});
+    const auto l = a.argmax_single(x, {2, 2}), r = b.argmax_single(x, {2, 2});
+    const auto u = ShardWinner::local(left, l.id, l.score);
+    const auto v = ShardWinner::local(right, r.id, r.score);
+    if (l.exhaustive || r.exhaustive || float(l.score) != float(r.score) ||
+        v.score != 1 + 0x1p-30 || u.merge(v).id != 2 || v.merge(u).id != ref.id ||
+        u.merge(v).score != ref.score || u.merge(v).rejected)
+        throw std::runtime_error("lost full-row score across shards");
+    x.back() = 0;
+    const auto tie = b.argmax_single(x);
+    const auto w = ShardWinner::local(right, tie.id, tie.score);
+    if (u.merge(w).id != 1 || w.merge(u).id != 1)
+        throw std::runtime_error("cross-shard tie");
+    const auto forced = b.argmax_single(x, {2, 2, 2.0});
+    if (!forced.exhaustive || forced.score != tie.score || forced.id != tie.id)
+        throw std::runtime_error("uncertified shard must rescan");
+    for (auto bad : {ShardWinner::local(right, 2, 1), ShardWinner::local(right, 0, INFINITY)})
+        if (!u.merge(bad).rejected || !bad.merge(u).rejected)
+            throw std::runtime_error("both peers must fall back");
+}
+
 int main() {
+    check_shards();
     constexpr unsigned width = Head::width;
     std::vector<std::uint8_t> codes(Head::code_bytes);
     std::vector<std::uint16_t> scales(Head::scale_count, 0x3c00);
