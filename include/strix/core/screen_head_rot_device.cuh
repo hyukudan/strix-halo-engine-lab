@@ -125,7 +125,7 @@ __global__ void encode(Index *idx, Head head) {
     }
 }
 
-template<unsigned Bits>
+template<unsigned Bits, bool ResetBad>
 static __global__ void prepare(const Index *idx, Workspace *s, const float *x, unsigned *bad, float sigma) {
     __shared__ float v[width], tmp[width];
     const unsigned t = threadIdx.x;
@@ -139,7 +139,7 @@ static __global__ void prepare(const Index *idx, Workspace *s, const float *x, u
     const float norm = sqrtf(reduce(sq));
     const float step = reduce<true>(peak) / 15.f;
     if (!t) {
-        *bad = 0;
+        if constexpr (ResetBad) *bad = 0;
         s->invalid = idx->invalid || !isfinite(norm) || !(step > 0);
         s->count = s->kept = 0;
         s->step = step;
@@ -291,11 +291,11 @@ hipError_t build(Index *idx, Head head, hipStream_t stream) {
     return hipGetLastError();
 }
 
-template<unsigned Bits, class Head>
+template<unsigned Bits, bool ResetBad, class Head>
 hipError_t launch_split(const Index *idx, Workspace *s, Head head, const float *x, unsigned *bad,
                   float *values, unsigned *ids, float sigma, hipStream_t stream) {
     constexpr float margin = 0.f; // greedy only
-    prepare<Bits><<<1,tile,0,stream>>>(idx,s,x,bad,sigma);
+    prepare<Bits, ResetBad><<<1,tile,0,stream>>>(idx,s,x,bad,sigma);
     scan<Bits><<<rows/tile,tile,0,stream>>>(idx,s);
     threshold<<<shards,tile,0,stream>>>(s,head,x,bad);
     compact<<<rows/tile,tile,0,stream>>>(idx,s,margin);
@@ -304,12 +304,24 @@ hipError_t launch_split(const Index *idx, Workspace *s, Head head, const float *
     return hipGetLastError();
 }
 
-template<class Head>
+template<bool ResetBad = true, class Head>
 hipError_t launch(const Index *idx, Workspace *s, Head head, const float *x, unsigned *bad,
                   float *values, unsigned *ids, float sigma, hipStream_t stream) {
     if (active_prefix() == 1536)
-        return launch_split<1536>(idx,s,head,x,bad,values,ids,sigma,stream);
-    return launch_split<2048>(idx,s,head,x,bad,values,ids,sigma,stream);
+        return launch_split<1536, ResetBad>(idx,s,head,x,bad,values,ids,sigma,stream);
+    return launch_split<2048, ResetBad>(idx,s,head,x,bad,values,ids,sigma,stream);
+}
+
+// Only the first prepare clears the batch error flag. Stream order allows
+// the second prepare to reset counters after the first rescore completes.
+template<class Head>
+hipError_t launch_pair(const Index *idx, Workspace *s, Head head, const float *hidden, unsigned *bad,
+                       float *values, unsigned *ids, float sigma, hipStream_t stream) {
+    const auto a = row_at(0, hidden, values, ids);
+    const auto b = row_at(1, hidden, values, ids);
+    const auto status = launch(idx, s, head, a.hidden, bad, a.values, a.ids, sigma, stream);
+    if (status != hipSuccess) return status;
+    return launch<false>(idx, s, head, b.hidden, bad, b.values, b.ids, sigma, stream);
 }
 } // namespace strix::core::screen_head_rot
 #endif

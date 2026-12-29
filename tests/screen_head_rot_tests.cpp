@@ -49,6 +49,47 @@ static bool check_rescore(unsigned kept, bool invalid) {
            result.score == (dense ? 2.f : 1.f);
 }
 
+// Replay both orders with different winners. An overflow winner lies
+// outside the compact list, and a stale partial would win either row.
+static bool check_verify_pair(unsigned kept0, unsigned kept1) {
+    std::vector<float> hidden(2 * width), values(2 * partials, INFINITY);
+    std::vector<unsigned> ids(2 * partials, rows);
+    hidden[0] = 1.f;
+    hidden[width] = -1.f;
+    Winner reference[2]{};
+    for (unsigned m = 0; m < 2; ++m) {
+        const auto row = row_at(m, hidden.data(), values.data(), ids.data());
+        const unsigned kept = m ? kept1 : kept0;
+        const unsigned winner = (kept > limit ? rows - 4U : 7U) + m;
+        const auto weight = [=](unsigned r) {
+            return (r == winner || r == winner + 2U) ? (m ? -3.f : 2.f) : 0.f;
+        };
+        for (unsigned r = 0; r < rows; ++r) {
+            const float score = hidden[m * width] * weight(r);
+            if (score > reference[m].score) reference[m] = {score, r};
+        }
+        for (unsigned b = 0; b < partials; ++b) {
+            Winner w{-INFINITY, 0};
+            for (unsigned lane = 0; lane < waves; ++lane) {
+                const unsigned i = b * waves + lane;
+                const auto visit = [&](unsigned r) { w = best(w, {row.hidden[0] * weight(r), r}); };
+                if (fallback(kept)) {
+                    for (unsigned r = i; r < rows; r += limit) visit(r);
+                } else if (i < kept) visit(kept - i - 1);
+            }
+            row.values[b] = w.score;
+            row.ids[b] = w.id;
+        }
+    }
+    for (unsigned m = 0; m < 2; ++m) {
+        Winner w{-INFINITY, 0};
+        for (unsigned i = m * partials; i < (m + 1) * partials; ++i)
+            w = best(w, {values[i], ids[i]});
+        if (w.id != reference[m].id || w.score != reference[m].score) return false;
+    }
+    return true;
+}
+
 template<unsigned prefix>
 static int check_split(float baseline, float tighter);
 
@@ -70,6 +111,10 @@ int main() {
     }
     set_option(prefix_key, "");
     static_assert(partials == 8192 && partials * waves == limit && rows == 4 * limit);
+    static_assert(Split<2048>::last * sizeof(unsigned) == 128);
+    for (unsigned a : {32U, limit + 1})
+        for (unsigned b : {64U, limit + 1})
+            if (!check_verify_pair(a, b)) return 1;
     if (!check_rescore(limit, false) || !check_rescore(limit + 1, false) ||
         !check_rescore(0, true)) return 1;
     static_assert(!fallback(39296) && fallback(157665) && fallback(0, true));
