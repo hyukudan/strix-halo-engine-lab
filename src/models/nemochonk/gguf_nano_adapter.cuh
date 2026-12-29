@@ -17651,16 +17651,12 @@ inline int run_main(int argc, char **argv) {
     double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
     size_t free_b = 0, total_b = 0;
     gpu::check(STRIX_GN_API(MemGetInfo)(&free_b, &total_b));
-#ifdef __HIPCC__
-    // hip_x16_tmp / hip_x16_act are pre-allocated in init_multislot() for C > 8.
-    const bool multislot_graph_ok = true;
-#else
-    const bool multislot_graph_ok = true;
-#endif
+    const bool multislot_graph_ok = strix::core::can_capture_multislot_round(eff_ep_world);
     std::cout << std::fixed << std::setprecision(2) << "Loaded "
               << (double(runner.store.total_bytes) / double(1ULL << 30)) << " GiB in " << load_s
               << " s | chunk=" << runner.prefill_chunk
-              << " graph=" << (!use_graph ? "off" : (!multislot_graph_ok ? "off(c>8)" : "on"))
+              << " graph=" << (!use_graph ? "off" :
+                  (concurrency > 1U && !multislot_graph_ok ? "off(paired-multislot)" : "on"))
               << " concurrency=" << concurrency
               << " mtp=" << (runner.mtp_drafter ? "loaded" : "off")
               << " indexer=" << (runner.skip_indexer ? "skip(dead)" : "append")
@@ -18295,7 +18291,7 @@ inline int run_main(int argc, char **argv) {
                 runner.capture_expert_stats = true;
                 runner.reset_expert_stats();
                 runner.multislot_mtp_round_body(concurrency, mtp_h_first);
-            } else if (use_graph) {
+            } else if (use_graph && multislot_graph_ok) {
                 runner.multislot_mtp_graph.launch(runner.stream, [&]() {
                     runner.multislot_mtp_round_body(concurrency, mtp_h_first);
                 });
