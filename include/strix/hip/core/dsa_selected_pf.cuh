@@ -135,13 +135,19 @@ static __global__ __launch_bounds__(128) void attention(
 #pragma unroll
             for (unsigned e = 0; e < 8; ++e)
                 result[j][e] *= alpha[2 * e + parity];
-            const unsigned d = wave * 64 + j * 16 + col;
+        }
+        // Reuse each probability fragment across the four independent PV
+        // accumulators. Keep the key order within each accumulator unchanged.
 #pragma unroll 1
-            for (unsigned s = 0; s < tile; s += 16) {
+        for (unsigned s = 0; s < tile; s += 16) {
+            const Fragment prob = load(p[col] + s);
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j) {
+                const unsigned d = wave * 64 + j * 16 + col;
                 Fragment v;
 #pragma unroll
                 for (unsigned i = 0; i < 16; ++i) v[i] = value[s + i][d];
-                result[j] = STRIX_HIP_WMMA_F16(load(p[col] + s), v, result[j]);
+                result[j] = STRIX_HIP_WMMA_F16(prob, v, result[j]);
             }
         }
         __syncthreads();
