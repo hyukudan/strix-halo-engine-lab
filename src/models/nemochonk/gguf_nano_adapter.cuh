@@ -16395,7 +16395,7 @@ struct NanoRunner {
         const unsigned vn = vocab_n ? vocab_n : cfg.vocab;
         const unsigned gb = grid_blocks ? grid_blocks : argmax_blocks;
         gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
-        if (masked_width(M) && cfg.hidden % 64U == 0U && gb == (vn + 7U) / 8U) {
+        if ((masked_decode_bm || masked_width(M)) && cfg.hidden % 64U == 0U && gb == (vn + 7U) / 8U) {
             const auto tile = strix::core::plan_lm_head_tiles(M, {8, 16}).last;
             auto partial = [&](const auto *x, const float *scales) {
                 if (tile.physical_bm == 16)
@@ -17035,6 +17035,19 @@ struct NanoRunner {
         mtp_build_verify_ids_kernel<<<1, K + 1, 0, stream>>>(d_token_id.p, d_draft_ids.p, pf.d_tok_ids->p, K);
         mtp_inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.p, d_mtp_pos[5].p, 1U);
         prof_dec_mark(&dec_prof.draft_other_ms);
+#ifdef __HIPCC__
+        // W12-8: route single-slot K=4..6 (T=5..7) through masked BM8 Q8_1 dense + head (-14 to -17 ms/pass).
+        struct RestoreBM {
+            unsigned &bm;
+            unsigned old;
+            ~RestoreBM() { bm = old; }
+        } restore_bm{masked_decode_bm,
+                     std::exchange(masked_decode_bm,
+                                   !eagle && K >= 4U && K <= 6U && t8_q8_1_turbo_default() &&
+                                           t8_q8_1_enabled() && is_gfx1151_wave32()
+                                       ? 8U
+                                       : 0U)};
+#endif
         if (eagle) forward_eagle(K + 1, d_mtp_pos[5].p, true);
         else
             forward_batch_device(K + 1, d_mtp_pos[5].p, true);
