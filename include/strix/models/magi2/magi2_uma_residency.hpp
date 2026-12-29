@@ -86,7 +86,7 @@ public:
         for (std::size_t i = 0; i < width; ++i) {
             const auto id = order[i];
             if (id >= width || prior_[id]) throw std::invalid_argument("invalid popularity order");
-            sum += prior_[id] = 1.0 / (i + 5); // one-based Zipf rank + 4
+            sum += prior_[id] = 1.0 / static_cast<double>(i + 5); // one-based Zipf rank + 4
             if (i < capacity) {
                 resident_.set(id);
                 if (i >= capacity - probation) trial_.set(id);
