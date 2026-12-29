@@ -1,5 +1,5 @@
 #pragma once
-// Shared HIP utility for early hipStreamNonBlocking creation and clock64-based
+// Shared HIP utility for early hipStreamNonBlocking creation and wall-clock
 // hardware queue concurrency probing across all HIP models (Nano, Flash, DS41).
 //
 // Why early creation matters on ROCm:
@@ -9,7 +9,7 @@
 //
 // Note on layering:
 //   Reads GPU_MAX_HW_QUEUES through strix::envcfg::lookup_unrecorded (never raw
-//   std::getenv). Probe kernel uses a bounded clock64() loop (no atomic
+//   std::getenv). Probe kernel uses a bounded wall_clock64() loop (no atomic
 //   spin-wait loop).
 #include "strix/env_flags.hpp"
 
@@ -98,39 +98,47 @@ struct QueueConcurrencyReport {
 // Pure-host interval analysis: given [start[i], end[i]] per stream, computes:
 //   - max pairwise overlap cycles and overlap_ratio = max_overlap / min_duration
 //   - distinct_hw_queues: maximum number of mutually overlapping streams
-//     (sweep-line peak concurrency after filtering degenerate zero-length spans)
+//     (sweep-line peak concurrency for valid spans)
 //   - concurrent: true when max pairwise overlap ratio >= min_overlap_ratio
 //     and at least two streams overlap.
 inline QueueConcurrencyReport analyze_stream_intervals(
     const std::vector<std::uint64_t>& start_cycles,
     const std::vector<std::uint64_t>& end_cycles,
-    double min_overlap_ratio = 0.15) {
+    double min_overlap_ratio = 0.15,
+    std::uint64_t required_ticks = 1) {
     QueueConcurrencyReport report{};
     const std::size_t n = std::min(start_cycles.size(), end_cycles.size());
     report.num_streams = n;
     report.env = read_gpu_max_hw_queues_env();
     report.start_cycles.assign(start_cycles.begin(), start_cycles.begin() + static_cast<std::ptrdiff_t>(n));
     report.end_cycles.assign(end_cycles.begin(), end_cycles.begin() + static_cast<std::ptrdiff_t>(n));
-    if (n == 0) return report;
+    if (n == 0 || start_cycles.size() != end_cycles.size()) {
+        report.note = "missing or mismatched probe timestamps";
+        return report;
+    }
 
+    // Reject the whole sample before unsigned subtraction or pairwise admission.
     std::uint64_t min_dur = UINT64_MAX;
     for (std::size_t i = 0; i < n; ++i) {
-        if (end_cycles[i] > start_cycles[i]) {
-            min_dur = std::min(min_dur, end_cycles[i] - start_cycles[i]);
+        const auto start = start_cycles[i];
+        const auto end = end_cycles[i];
+        if (end <= start || end - start < required_ticks) {
+            std::ostringstream reason;
+            reason << "invalid interval stream=" << i << " start=" << start << " end=" << end
+                   << (end < start ? " backward or wrapped timer" :
+                       end == start ? " stalled timer" : " hold incomplete")
+                   << " required_ticks=" << required_ticks;
+            report.note = reason.str();
+            return report;
         }
-    }
-    if (min_dur == UINT64_MAX) {
-        report.note = "all probe intervals had zero duration";
-        return report;
+        min_dur = std::min(min_dur, end - start);
     }
     report.min_duration_cycles = min_dur;
 
     // Pairwise overlap computation.
     std::uint64_t max_ov = 0;
     for (std::size_t i = 0; i < n; ++i) {
-        if (end_cycles[i] <= start_cycles[i]) continue;
         for (std::size_t j = i + 1; j < n; ++j) {
-            if (end_cycles[j] <= start_cycles[j]) continue;
             const std::uint64_t lo = std::max(start_cycles[i], start_cycles[j]);
             const std::uint64_t hi = std::min(end_cycles[i], end_cycles[j]);
             if (hi > lo) max_ov = std::max(max_ov, hi - lo);
@@ -147,7 +155,6 @@ inline QueueConcurrencyReport analyze_stream_intervals(
     std::vector<Event> events;
     events.reserve(n * 2);
     for (std::size_t i = 0; i < n; ++i) {
-        if (end_cycles[i] <= start_cycles[i]) continue;
         events.push_back(Event{start_cycles[i], +1});
         events.push_back(Event{end_cycles[i], -1});
     }
@@ -174,7 +181,9 @@ inline QueueConcurrencyReport analyze_stream_intervals(
 
 #if defined(__HIPCC__)
 
-// Lightweight bounded clock64() delay kernel used to detect real stream overlap.
+// HIP documents unreliable clock64() on GFX11. Use the same fixed-rate device
+// timebase across CUs. Legacy cycle fields below count wall-clock ticks.
+// Lightweight bounded wall_clock64() delay kernel used to detect real stream overlap.
 // Uses a strict iteration guard so it can never hang even on unusual clock behavior.
 static __global__ void hw_queue_clock_probe_kernel(
     std::uint64_t* __restrict__ out_start,
@@ -182,11 +191,11 @@ static __global__ void hw_queue_clock_probe_kernel(
     std::uint64_t hold_cycles,
     std::uint64_t max_iters) {
     if (threadIdx.x != 0U || blockIdx.x != 0U) return;
-    const std::uint64_t t0 = static_cast<std::uint64_t>(clock64());
+    const std::uint64_t t0 = static_cast<std::uint64_t>(wall_clock64());
     std::uint64_t t1 = t0;
     std::uint64_t iters = 0;
-    while ((t1 - t0) < hold_cycles && iters < max_iters) {
-        t1 = static_cast<std::uint64_t>(clock64());
+    while (t1 >= t0 && (t1 - t0) < hold_cycles && iters < max_iters) {
+        t1 = static_cast<std::uint64_t>(wall_clock64());
         ++iters;
     }
     out_start[0] = t0;
@@ -296,12 +305,12 @@ inline NonBlockingStreamSet<2> create_early_stream_pair(bool before_sync_memcpy 
 }
 
 // Probe whether `streams[0..count)` can execute concurrently on distinct ROCm HW queues.
-// Launches one short warmup pass, then back-to-back clock64() delay kernels across all
+// Launches one short warmup pass, then back-to-back wall_clock64() delay kernels across all
 // streams with no intervening sync, and analyzes interval overlap.
 inline QueueConcurrencyReport probe_streams_concurrent(
     const hipStream_t* streams,
     std::size_t count,
-    std::uint64_t hold_cycles = 20000000ULL,
+    std::uint64_t hold_cycles = 0,
     double min_overlap_ratio = 0.15) {
     QueueConcurrencyReport report{};
     report.num_streams = count;
@@ -317,6 +326,21 @@ inline QueueConcurrencyReport probe_streams_concurrent(
             report.note = "null stream handle in probe";
             return report;
         }
+    }
+
+    // Zero selects a 10 ms hold independent of the device wall-clock frequency.
+    if (hold_cycles == 0) {
+        int device = 0;
+        int khz = 0;
+        auto status = hipGetDevice(&device);
+        if (status == hipSuccess)
+            status = hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device);
+        if (status != hipSuccess || khz <= 0) {
+            report.hip_error_code = static_cast<int>(status == hipSuccess ? hipErrorInvalidValue : status);
+            report.note = "device wall-clock rate unavailable";
+            return report;
+        }
+        hold_cycles = static_cast<std::uint64_t>(khz) * 10U;
     }
 
     const std::size_t total_u64 = count * 2U;
@@ -389,14 +413,14 @@ inline QueueConcurrencyReport probe_streams_concurrent(
 
     std::vector<std::uint64_t> starts(h_ts.begin(), h_ts.begin() + static_cast<std::ptrdiff_t>(count));
     std::vector<std::uint64_t> ends(h_ts.begin() + static_cast<std::ptrdiff_t>(count), h_ts.end());
-    report = analyze_stream_intervals(starts, ends, min_overlap_ratio);
+    report = analyze_stream_intervals(starts, ends, min_overlap_ratio, hold_cycles);
     return report;
 }
 
 template <std::size_t N>
 inline QueueConcurrencyReport probe_streams_concurrent(
     const NonBlockingStreamSet<N>& set,
-    std::uint64_t hold_cycles = 20000000ULL,
+    std::uint64_t hold_cycles = 0,
     double min_overlap_ratio = 0.15) {
     return probe_streams_concurrent(set.data(), set.size(), hold_cycles, min_overlap_ratio);
 }
@@ -404,7 +428,7 @@ inline QueueConcurrencyReport probe_streams_concurrent(
 inline QueueConcurrencyReport probe_streams_concurrent(
     hipStream_t a,
     hipStream_t b,
-    std::uint64_t hold_cycles = 20000000ULL,
+    std::uint64_t hold_cycles = 0,
     double min_overlap_ratio = 0.15) {
     const hipStream_t pair[2] = {a, b};
     return probe_streams_concurrent(pair, 2U, hold_cycles, min_overlap_ratio);

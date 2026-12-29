@@ -97,6 +97,18 @@ int main() {
 
     auto probe = analyze_stream_intervals({1, 2}, {10, 11});
     const auto serial = analyze_stream_intervals({1, 11}, {10, 20});
+    check(probe.concurrent && probe.distinct_hw_queues == 2 && probe.max_overlap_cycles == 8);
+    check(!serial.concurrent && serial.distinct_hw_queues == 1);
+    check(!analyze_stream_intervals({0, 100}, {100, 200}, 0.0).concurrent);
+    check(analyze_stream_intervals({0, 85}, {100, 185}).concurrent);
+    check(!analyze_stream_intervals({0, 86}, {100, 186}).concurrent);
+    const auto backward = analyze_stream_intervals({1258, 1032}, {5, 4});
+    check(!backward.concurrent && backward.note.find("backward") != std::string::npos);
+    check(!analyze_stream_intervals({1210, 1108}, {32, 5}).concurrent);
+    check(!analyze_stream_intervals({0, 1, UINT64_MAX - 2}, {10, 11, 3}).concurrent);
+    check(!analyze_stream_intervals({0, 1, 2}, {10, 11, 2}).concurrent);
+    check(!analyze_stream_intervals({0, 1, 2}, {10, 11}).concurrent);
+    check(!analyze_stream_intervals({0, 1}, {10, 10}, 0.15, 10).concurrent);
     float shortcut[4]{};
     std::byte arena[128]{};
     Queue q{0, 1, 0, 1, {arena, 64}, {arena + 64, 64}};
@@ -108,6 +120,7 @@ int main() {
     }
 
     Trace idle{q, shortcut};
+    check(!q.try_enqueue(1, 1, backward, shortcut, idle));
     check(!q.try_enqueue(1, 1, serial, shortcut, idle));
     check(!q.try_enqueue(2, 1, probe, shortcut, idle));
     check(!q.try_enqueue(1, 0, probe, shortcut, idle));
