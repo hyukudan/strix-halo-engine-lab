@@ -59,6 +59,11 @@ int main() {
     check(!rank_at_most({3072}, 2));
     check(!rank_at_most({3072, 1, 1, 2}, 1));
 
+    static_assert(dsa::score_rows(8192, 100000) == 671);
+    static_assert(dsa::score_rows(8192, 131072) == 512);
+    static_assert(dsa::score_elements(8192, 131072) * sizeof(float) == 256U * 1024 * 1024);
+    static_assert(dsa::score_elements(13, 100000) == 1300000);
+    static_assert(dsa::score_rows(1, 0) == 0 && dsa::score_rows(1, 67108865) == 0);
     scoring<4>();
     scoring<8>();
     check(dsa::dense_rows(2046, 5) == 2 && dsa::dense_rows(2048, 1) == 0);

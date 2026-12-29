@@ -29,6 +29,7 @@
 //   void tile_end(const Args&, const Ctx&, State&, unsigned kt)
 #include <hip/hip_runtime.h>
 #include "strix/hip/legacy_launch.hpp"
+#include "strix/hip/core/index_score_fragment.cuh"
 #include "strix/levers.hpp"
 
 #include "attn_core/index_score_mode.hpp"
@@ -101,12 +102,10 @@ __device__ __forceinline__ void score_double_buffered_tile(const typename P::Arg
     P::tile_begin(args, ctx, st, kt);
     const auto fragment = [&](unsigned kf) {
         Acc c[kFrags]{};
-#pragma unroll
-        for (unsigned s = 0; s < kDim / 16U; ++s) {
-            const Frag b = tile::frag_swz(lds, kf * 16U + lane % 16U, s, kPieces);
-#pragma unroll
-            for (unsigned f = 0; f < kFrags; ++f) c[f] = mma<P::kOp>(a[f][s], b, c[f]);
-        }
+        score_fragment(c,
+            [&](unsigned f, unsigned step) { return a[f][step]; },
+            [&](unsigned step) { return tile::frag_swz(lds, kf * 16U + lane % 16U, step, kPieces); },
+            [](Frag x, Frag y, Acc z) { return mma<P::kOp>(x, y, z); });
         P::fragment(args, ctx, st, kt, kf, c);
     };
 #pragma unroll 1
