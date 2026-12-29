@@ -22,6 +22,7 @@ if(BUILD_TESTING)
     endfunction()
 
     strix_add_cpu_contract_test(magi2_turbovaed_tests)
+    strix_add_cpu_contract_test(magi2_video_writer_tests)
     strix_add_cpu_contract_test(nvfp4_gemv_tests)
     strix_add_cpu_contract_test(magi2_cache_reader_tests)
     strix_add_cpu_contract_test(magi2_moe_step_tests)
