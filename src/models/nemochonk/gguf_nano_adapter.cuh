@@ -17094,7 +17094,7 @@ struct NanoRunner {
         const unsigned rq = mc.attn_heads * mc.head_dim, rk = mc.head_dim, rv = mc.head_dim;
         const unsigned ri = skip_indexer ? 0U : mc.idx_dim;
         if (!warm_accept) launch_matmat_from(ms, p + "attn_q.weight", pf.x->p, pf.attn_q->p, C, H, rq);
-        launch_matmat_from(ms, p + "attn_k.weight", pf.x->p, pf.attn_k->p, C, H, rk, -1.f, false, false, true);
+        launch_matmat_from(ms, p + "attn_k.weight", pf.x->p, pf.attn_k->p, C, H, rk, -1.f, false, false, warm_accept == nullptr);
         launch_matmat_from(ms, p + "attn_v.weight", pf.x->p, pf.attn_v->p, C, H, rv, -1.f, false, false, true);
         if (!skip_indexer) launch_matmat_from(ms, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, C, H, ri, -1.f, false, false, true);
         if (!skip_indexer)
