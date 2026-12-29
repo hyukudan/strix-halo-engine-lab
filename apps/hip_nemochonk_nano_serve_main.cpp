@@ -330,7 +330,7 @@ void print_usage(std::ostream& out) {
         << "  --head-fmt <fmt>          Output head format override\n"
         << "  --screen-bits <n>         Screened head bits override\n"
         << "  --device <idx>            GPU device index (default: 0)\n"
-        << "  --mtp <path>              Override MTP sidecar (multislot requires STRIX_NANO_HTTP_K1=1)\n"
+        << "  --mtp <path>              Override MTP sidecar (HTTP MTP requires --slots 1)\n"
         << "  --no-mtp, --target-only   Disable MTP loading and drafting\n"
         << "  --no-graph                Disable HIP/CUDA decode graph capture\n"
         << "  --api-key-file <path>     Optional bearer API key file\n";
@@ -411,10 +411,9 @@ ServeOptions parse_args(int argc, char** argv) {
         throw std::invalid_argument("no GGUF shards found (supply --model or --shard)");
     }
     const bool eligible = nano_launch::http_mtp_eligible(opts.profile, opts.slots, opts.no_mtp, allow_k1);
-    if (!eligible && !opts.mtp_path.empty())
-        throw std::invalid_argument("--mtp requires at most 4 exact or 8 fast/turbo HTTP slots");
     if (eligible && opts.mtp_path.empty())
         opts.mtp_path = gn::discover_mtp_for_model(opts.model_dir, opts.shard_paths);
+    nano_launch::validate_http_mtp(opts.slots, !opts.mtp_path.empty());
     nano_launch::validate_drafts(opts.profile, opts.slots, opts.mtp_path.empty() ? 0U : 1U);
     if (opts.tokenizer_path.empty() && !opts.model_dir.empty()) {
         const auto candidate = std::filesystem::path(opts.model_dir) / "tekken.json";
@@ -680,6 +679,7 @@ int run(int argc, char** argv) {
         status.set("dense_fmt", sv::Json(std::string(gn::dense_fmt_name(opts.dense_fmt))));
         status.set("head_fmt", sv::Json(std::string(gn::head_fmt_name(eff_head_fmt))));
         status.set("screen_bits", sv::Json(static_cast<std::uint64_t>(eff_screen_bits)));
+        status.set("multislot_k1_supported", sv::Json(nano_launch::http_multislot_k1_supported));
         status.set("mtp", sv::Json(runner.mtp_drafter != nullptr));
         status.set("draft_fmt", sv::Json(std::string(runner.mtp_drafter ? gn::dense_fmt_name(draft_fmt) : "off")));
         status.set("draft_shortlist_k", sv::Json(static_cast<std::uint64_t>(runner.draft_shortlist_k)));

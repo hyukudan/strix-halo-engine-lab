@@ -121,7 +121,17 @@ constexpr MtpDefaults mtp_defaults(std::string_view profile, unsigned slots, boo
     return {discover, disabled ? 0U : (eligible && !depth_set ? 1U : depth)};
 }
 
-// Limit the experimental HTTP route to the widths covered by the host fixture.
+// NanoCohortBackend verifies and commits one row per lane and has no device proposer.
+inline constexpr bool http_multislot_k1_supported = false;
+
+inline void validate_http_mtp(unsigned slots, bool has_sidecar) {
+    if (slots > 1U && has_sidecar && !http_multislot_k1_supported)
+        throw std::invalid_argument("Nano multislot HTTP K=1 unsupported: no device drafts and only "
+                                    "one row per lane for verify/commit; use --slots 1 for MTP "
+                                    "or --target-only for multislot HTTP");
+}
+
+// Discovery limits only. Validate the selected sidecar before loading the model.
 constexpr bool http_mtp_eligible(std::string_view profile, unsigned slots, bool disabled, bool multislot_k1) {
     // STRIX_NANO_HTTP_K1=1 explicitly requests K=1 like CLI --mtp-draft 1.
     return slots <= 8U && mtp_defaults(profile, slots, disabled, multislot_k1, 1U).discover;
