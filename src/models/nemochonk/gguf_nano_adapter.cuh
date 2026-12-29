@@ -79,6 +79,7 @@
 #include "strix/hip/core/gdp_direct_pf.cuh"
 #include "strix/hip/core/gdp6_conv_l2_epilogue.cuh"
 #include "strix/hip/core/hc_row_reduce.cuh"
+#include "strix/hip/core/hc_deferred_rms.cuh"
 #include "strix/core/q8_fast_admission.hpp"
 #include "strix/core/q8_1_reuse_key.hpp"
 #include "moe_core/moe_q8_1.cuh"
@@ -14691,6 +14692,53 @@ struct NanoRunner {
         prof_dec_mark(&dec_prof.hc_write_ms);
     }
 
+#ifdef __HIPCC__
+    bool static_hc_pair(const std::string &p) const {
+        const auto fixed = [&](const char *key, size_t count) {
+            const auto it = store.map.find(p + key);
+            return it != store.map.end() && it->second.info && it->second.dev &&
+                   it->second.info->type == GgmlType::F32 &&
+                   it->second.info->nbytes == count * sizeof(float);
+        };
+        return fixed("hc_attn_mix.weight", 9) && fixed("hc_attn_write.weight", 3) &&
+               fixed("hc_ffn_read.weight", 3) && fixed("hc_ffn_mix.weight", 9) &&
+               fixed("hc_ffn_write.weight", 3);
+    }
+
+    bool dense_x16_admitted(const std::string &p, unsigned T) {
+        static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
+        static const bool use_dense_a4w4 = dense_iu4a4_enabled();
+        const auto &up_t = store.req(p + "ffn_up.weight");
+        const auto &dn_t = store.req(p + "ffn_down.weight");
+        const unsigned DINTER = local_dinter;
+        // Keep the fused x16 path unless both projections can use the decode scratch.
+        const bool q8_pair = dense_t16_q8 &&
+            strix::nemochonk::nano_launch::dense_t16_q8_1(T, cfg.hidden, DINTER, dense_t16_decode, dense_t16_q8->n) &&
+            strix::nemochonk::nano_launch::dense_t16_q8_1(T, DINTER, cfg.hidden, dense_t16_decode, dense_t16_q8->n);
+        return !force_dense_bf16 && !use_dense_a4w4 && T >= 8U && (cfg.hidden % 128U) == 0U &&
+            !masked_decode_bm && !q8_pair && !(t8_q8_1_enabled() && T == 8U) &&
+            (DINTER % 128U) == 0U &&
+            up_t.dtype == GgmlType::IU4_G64_SOA && dn_t.dtype == GgmlType::IU4_G64_SOA;
+    }
+
+    void dense_x16_pair(const std::string &p, unsigned T, float *output) {
+        const auto &up_t = store.req(p + "ffn_up.weight");
+        const auto &dn_t = store.req(p + "ffn_down.weight");
+        const unsigned DINTER = local_dinter;
+        const auto *up_b = static_cast<const std::uint8_t *>(up_t.dev->p);
+        flash_w4a16::RmIu4View v_up{
+            up_b, reinterpret_cast<const std::uint16_t *>(up_b + (size_t(DINTER) * cfg.hidden) / 2U),
+            nullptr, nullptr, cfg.hidden, DINTER, DINTER, T, DINTER, 0U, 0U};
+        flash_w4a16::enqueue_rm_iu4_x16_clamp_to_x16(
+            v_up, pf.hip_x16_tmp->p, pf.hip_x16_act->p, stream, cfg.expert_clamp);
+        const auto *dn_b = static_cast<const std::uint8_t *>(dn_t.dev->p);
+        flash_w4a16::RmIu4View v_dn{
+            dn_b, reinterpret_cast<const std::uint16_t *>(dn_b + (size_t(cfg.hidden) * DINTER) / 2U),
+            nullptr, output, DINTER, cfg.hidden, cfg.hidden, T, cfg.hidden, 0U, 0U};
+        enqueue_dense_x16(v_dn, pf.hip_x16_act->p, stream, -1.0f);
+    }
+#endif
+
     void dense_ffn_batch(unsigned l, unsigned T, bool skip_hc_read = false,
                          const float *next_wr0 = nullptr, const float *next_gn0 = nullptr, float *next_dst0 = nullptr,
                          const float *next_wr1 = nullptr, const float *next_gn1 = nullptr, float *next_dst1 = nullptr,
@@ -14704,19 +14752,8 @@ struct NanoRunner {
             prof_dec_mark(&dec_prof.hc_read_ms);
         }
 #ifdef __HIPCC__
-        static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
-        static const bool use_dense_a4w4 = dense_iu4a4_enabled();
-        const auto &up_t = store.req(p + "ffn_up.weight");
-        const auto &dn_t = store.req(p + "ffn_down.weight");
-        const unsigned DINTER = local_dinter;
-        // Keep the fused x16 path unless both projections can use the decode scratch.
-        const bool q8_pair = dense_t16_q8 &&
-            strix::nemochonk::nano_launch::dense_t16_q8_1(T, cfg.hidden, DINTER, dense_t16_decode, dense_t16_q8->n) &&
-            strix::nemochonk::nano_launch::dense_t16_q8_1(T, DINTER, cfg.hidden, dense_t16_decode, dense_t16_q8->n);
-        if (!force_dense_bf16 && !use_dense_a4w4 && T >= 8U && (cfg.hidden % 128U) == 0U &&
-            !masked_decode_bm && !q8_pair && !(t8_q8_1_enabled() && T == 8U) &&
-            (DINTER % 128U) == 0U &&
-            up_t.dtype == GgmlType::IU4_G64_SOA && dn_t.dtype == GgmlType::IU4_G64_SOA) {
+        if (dense_x16_admitted(p, T)) {
+            const unsigned DINTER = local_dinter;
             const size_t x_need = size_t(T) * cfg.hidden;
             const size_t h_need = size_t(T) * DINTER;
             const bool x16_existed = (pf.hip_x16_tmp && pf.hip_x16_tmp->n >= x_need);
@@ -14730,17 +14767,7 @@ struct NanoRunner {
             if (!have_x16) {
                 flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
             }
-            const auto *up_b = static_cast<const std::uint8_t *>(up_t.dev->p);
-            flash_w4a16::RmIu4View v_up{
-                up_b, reinterpret_cast<const std::uint16_t *>(up_b + (size_t(DINTER) * cfg.hidden) / 2U),
-                nullptr, nullptr, cfg.hidden, DINTER, DINTER, T, DINTER, 0U, 0U};
-            flash_w4a16::enqueue_rm_iu4_x16_clamp_to_x16(
-                v_up, pf.hip_x16_tmp->p, pf.hip_x16_act->p, stream, cfg.expert_clamp);
-            const auto *dn_b = static_cast<const std::uint8_t *>(dn_t.dev->p);
-            flash_w4a16::RmIu4View v_dn{
-                dn_b, reinterpret_cast<const std::uint16_t *>(dn_b + (size_t(cfg.hidden) * DINTER) / 2U),
-                nullptr, pf.y->p, DINTER, cfg.hidden, cfg.hidden, T, cfg.hidden, 0U, 0U};
-            enqueue_dense_x16(v_dn, pf.hip_x16_act->p, stream, -1.0f);
+            dense_x16_pair(p, T, pf.y->p);
         } else
 #endif
         {
@@ -16347,9 +16374,10 @@ struct NanoRunner {
         const float *next_gn = fuse_wr_rd ? store.f32(p + "ffn_norm.weight") : nullptr;
         float *next_dst = fuse_wr_rd ? pf.x->p : nullptr;
         if (fuse_wr_rd) skip_ffn_hc = true;
+        bool defer_hc = false;
         auto run_mixer = [&] {
-            if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, false, local_full_width, pack);
-            else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, false, local_full_width, pack, prefill_pos);
+            if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, defer_hc, local_full_width, pack);
+            else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, defer_hc, local_full_width, pack, prefill_pos);
         };
 
         // Fuse end-of-layer hc_write_add with next layer's hc_read_rmsnorm (pair if next is MoE!)
@@ -16371,6 +16399,49 @@ struct NanoRunner {
                 skip_next_layer_hc = true;
             }
         }
+#ifdef __HIPCC__
+        // Static three-stream mixes only. No pending state crosses a layer,
+        // snapshot, exchange, speculative branch or caller-visible read.
+        if (has_dense_ffn && !has_moe && fuse_wr_rd && T >= 16U &&
+            cfg.hc_count == 3U && cfg.hidden == 3072U && !save_gdp_snaps &&
+            !multislot && !multislot_verify2 && !pack && !local_full_width &&
+            ep_world == 1U && !tp2_dense && !tp2_attn && !tp2_gdp &&
+            strix::envcfg::nano_hc_x16_deferred() && is_gfx1151_wave32() &&
+            static_hc_pair(p) && dense_x16_admitted(p, T)) {
+            namespace hc = strix::hip::core::hc;
+            // Both widths are K64 multiples. Reserve before preview so neither
+            // projection can invalidate the tiled input or the pending row.
+            const size_t x_need = size_t(T) * cfg.hidden;
+            const size_t h_need = size_t(T) * local_dinter;
+            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x_need)
+                pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x_need);
+            if (!pf.hip_x16_act || pf.hip_x16_act->n < h_need)
+                pf.hip_x16_act = std::make_unique<gpu::Buffer<_Float16>>(h_need);
+            const float *mix = store.f32(p + "hc_attn_mix.weight");
+            const float *write = store.f32(p + "hc_attn_write.weight");
+            const float *ffn_mix = store.f32(p + "hc_ffn_mix.weight");
+            const float *ffn_write = store.f32(p + "hc_ffn_write.weight");
+            defer_hc = true;
+            run_mixer();
+            if (gdp_state.count(l)) pf_prof.gdp_out_ms += prof_mark();
+            else pf_prof.attn_out_ms += prof_mark();
+            hc::deferred_rms_kernel<3072, 3, false><<<T, 256, 0, stream>>>(
+                pf.lanes->p, mix, write, pf.y->p, hc::DeferredRead{next_wr, next_gn, nullptr},
+                cfg.rms_eps, pf.hip_x16_tmp->p);
+            // Preview writes x16 only. Reuse x for the down projection,
+            // keeping y intact until both updates commit on this stream.
+            dense_x16_pair(p, T, pf.x->p);
+            prof_dec_mark(&dec_prof.dense_ffn_ms);
+            if (dec_prof_active)
+                dec_prof.dense_ffn_bytes += mat_bytes_of(p + "ffn_up.weight") + mat_bytes_of(p + "ffn_down.weight");
+            hc::deferred_rms_kernel<3072, 3, true><<<T, 256, 0, stream>>>(
+                pf.lanes->p, mix, write, pf.y->p, hc::DeferredRead{nwr0, ngn0, ndst0},
+                cfg.rms_eps, nullptr, ffn_mix, ffn_write, pf.x->p, hc::DeferredRead{nwr1, ngn1, ndst1});
+            pf_prof.dense_ffn_ms += prof_mark();
+            prof_dec_mark(&dec_prof.hc_write_ms);
+            return;
+        }
+#endif
         if constexpr (OverlapDecode) {
             if (T == 1U && !multislot && !multislot_verify2 && !save_gdp_snaps && !pack &&
                 !local_full_width && ep_world == 1U && !capture_expert_stats &&
