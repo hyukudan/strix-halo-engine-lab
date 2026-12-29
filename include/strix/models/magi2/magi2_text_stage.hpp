@@ -28,18 +28,20 @@ struct TextRequest {
             if (blank(prompt) || !edit_instruction.empty() || !conditioning_tags.empty())
                 throw std::invalid_argument("Expected MAGI-2 prompt and optional negative prompt");
             return;
-        case GenerationMode::I2I:
         case GenerationMode::I2V:
         case GenerationMode::R2V:
+            if (!blank(prompt) && edit_instruction.empty()) break;
+            [[fallthrough]];
+        case GenerationMode::I2I:
             if (!prompt.empty() || !negative_prompt.empty() || blank(edit_instruction) ||
                 conditioning_tags.empty())
                 throw std::invalid_argument("Expected MAGI-2 edit instruction and conditioning tags");
-            for (const auto& tag : conditioning_tags)
-                if (blank(tag))
-                    throw std::invalid_argument("Empty MAGI-2 conditioning tag");
-            return;
+            break;
+        default:
+            throw std::invalid_argument("Unknown MAGI-2 text mode");
         }
-        throw std::invalid_argument("Unknown MAGI-2 text mode");
+        for (const auto& tag : conditioning_tags)
+            if (blank(tag)) throw std::invalid_argument("Empty MAGI-2 conditioning tag");
     }
 };
 

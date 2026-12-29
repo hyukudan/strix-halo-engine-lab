@@ -33,6 +33,7 @@ void scenario(Bytes ram, Bytes expected_ram, Bytes uncovered) {
     check(host.cache_slots == expected_ram && plan.coverage() == expert_instances - uncovered);
     check(fixed_bytes + plan.device_capacity()*slot_bytes <= 88*gib);
     check((host.cache_slots + host.ring_slots)*slot_bytes <= (ram-16)*gib);
+    check(plan.routes_per_token() == 4608 && plan.ssd_bytes(plan.routes_per_token()) == 8153726976ULL);
     check(plan.requests() == 147456 && plan.ssd_bytes(plan.requests()) == tensor_bytes - fixed_bytes);
     check(plan.ssd_bytes(0) == 0 && plan.ssd_bytes(1) == 1769472);
     rejects<std::out_of_range>([&] { plan.ssd_bytes(expert_instances + 1); });
@@ -51,7 +52,7 @@ void scenario(Bytes ram, Bytes expected_ram, Bytes uncovered) {
 }
 
 void views() {
-    const RuntimePlan plan({UINT64_MAX, 0, 0, 0, 0}, 4096, gate, down, fixture());
+    const RuntimePlan plan({UINT64_MAX, 0, 0, 0, 0}, 256, gate, down, fixture());
     check(plan.device_capacity() == expert_instances && plan.host().ring_slots == 0);
     check(plan.ssd_bytes(plan.requests()) == tensor_bytes - fixed_bytes);
     std::vector<std::byte> slot(slot_bytes);

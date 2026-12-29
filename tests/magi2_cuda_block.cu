@@ -42,9 +42,13 @@ struct Adapter {
     DeviceState state;
     cudaStream_t queue;
     cudaStream_t stream() const { return queue; }
-    DeviceState embed(dit::Input, std::span<const float>) { return state; }
-    void denoise_device(dit::Input, DeviceState &d, std::span<float> out) {
+    DeviceState embed(const dit::Evaluation&) { return state; }
+    dit::Latents denoise_device(const dit::Evaluation&, DeviceState &d) {
+        dit::Latents result;
+        result.video.resize(d.elements);
+        std::span<float> out(result.video);
         checked(cudaMemcpy(out.data(), d.hidden, out.size_bytes(), cudaMemcpyDeviceToHost));
+        return result;
     }
 };
 
@@ -112,7 +116,7 @@ int main() {
     core::dense<h>({slots, slots + slot_offsets[1], 1}, rows, 2 * m, input, projection, stream);
     DeviceState d{output, x.size(), status, f};
     Adapter adapter{d, stream};
-    auto got = dit::step({dit::Mode::t2i, x}, adapter);
+    auto got = dit::evaluate({dit::Mode::t2i, x, {}, {}, 1.f, {}}, adapter).video;
     require(f.calls == moe_layers * uma::heads);
     std::vector<float> dense_out(rows * 2 * m);
     unsigned error;

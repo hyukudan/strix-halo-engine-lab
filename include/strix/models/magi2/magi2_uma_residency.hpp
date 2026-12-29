@@ -10,7 +10,7 @@
 
 namespace strix::magi2::uma {
 inline constexpr Bytes gib = 1ULL << 30;
-inline constexpr Bytes heads = 16;
+inline constexpr Bytes heads = router_heads;
 inline constexpr Bytes width = experts_per_layer / heads;
 
 enum class Layout { single, split, replicated, pipeline };

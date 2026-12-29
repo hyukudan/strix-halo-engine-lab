@@ -95,7 +95,7 @@ inline void run_step(DeviceState &d, cudaStream_t s) {
     core::checked(cudaGetLastError());
 }
 
-// dit::step dispatch for adapters returning DeviceState from embed.
+// dit::evaluate dispatch for adapters returning DeviceState from embed.
 template <class Adapter> void stack(DeviceState &d, Adapter &adapter) {
     auto stream = adapter.stream();
     run_step(d, stream);

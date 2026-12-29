@@ -1,3 +1,4 @@
+#include "strix/models/magi2/magi2_config.hpp"
 #include "strix/models/magi2/magi2_model_paths.hpp"
 #include "strix/models/magi2/magi2_staged_lifecycle.hpp"
 #include "strix/models/magi2/magi2_strix_sharding.hpp"
@@ -17,7 +18,7 @@ using std::string_view;
 constexpr auto usage = R"(MAGI-2 CPU planner (no inference)
   --print-plan | --dry-run (or both)
   [--mode t2i|i2i|t2v|i2v|r2v] [--topology 1x|pp2|ep2-rep|ep2-hybrid]
-  [--reserve-gib N] [--gtt-bytes N] [--replicated-bytes N] [--tokens N] [--config FILE]
+  [--reserve-gib N] [--gtt-bytes N] [--replicated-bytes N] [--tokens N] [--config FILE] [--model-config magi2.json]
   [--magi2-dir DIR] [--text-encoder PATH] [--turbo-vaed PATH]
   [--ear-vae PATH] [--wan22-vae PATH]
   [--steps N] [--seed N] [--width N] [--height N]
@@ -35,7 +36,7 @@ struct Options {
     Bytes gtt = uma::default_gtt;
     Bytes replicated = uma::replicated_estimate;
     std::uint32_t tokens = 8192;
-    std::filesystem::path input_image;
+    std::filesystem::path input_image, model_config_path;
     std::optional<double> strength;
     std::optional<int> steps, width, height;
     std::optional<std::uint64_t> seed;
@@ -86,6 +87,7 @@ Options parse(int argc, char** argv) {
         else if (flag == "--gtt-bytes") o.gtt = number<Bytes>(flag, value);
         else if (flag == "--reserve-gib") o.reserve = number<Bytes>(flag, value);
         else if (flag == "--tokens") o.tokens = number<std::uint32_t>(flag, value);
+        else if (flag == "--model-config") o.model_config_path = value;
         else if (flag == "--config") o.paths.config_json = value;
         else if (flag == "--magi2-dir") o.paths.magi2_dir = value;
         else if (flag == "--text-encoder") o.paths.text_encoder = value;
@@ -149,6 +151,8 @@ void print_plan(const Options& o) {
     }
     const auto [layout, payload] = placement(o);
     const auto p = resolve_model_paths(mode, o.paths);
+    auto cfg = o.model_config_path.empty() ? model_config(p.magi2_dir) : load_magi2_config(o.model_config_path);
+    if (o.steps) cfg.steps = *o.steps;
     if (o.reserve > o.gtt / uma::gib) throw std::invalid_argument("reserve exceeds GTT");
     const auto budget = uma::plan_bytes(layout, o.reserve * uma::gib, o.gtt, o.replicated);
     const Bytes local_payload = expert_instances / budget.ranks * slot_bytes;
@@ -180,7 +184,8 @@ void print_plan(const Options& o) {
     std::cout << std::boolalpha
         << "{\n  \"dry_run\": true, \"mode\": \"" << o.mode
         << "\", \"topology\": \"" << o.topology << "\", \"tokens\": " << o.tokens;
-    if (o.steps) std::cout << ",\n  \"steps\": " << *o.steps;
+    std::cout << ",\n  \"steps\": " << cfg.steps << ", \"shift\": " << cfg.shift
+              << ", \"audio_shift\": " << cfg.audio_shift << ", \"route_scale\": " << cfg.route_scale;
     if (o.seed) std::cout << ",\n  \"seed\": " << *o.seed;
     if (o.width) std::cout << ",\n  \"width\": " << *o.width;
     if (o.height) std::cout << ",\n  \"height\": " << *o.height;

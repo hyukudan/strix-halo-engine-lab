@@ -79,7 +79,7 @@ public:
           top_k_(top_k), dense_(dense) {
         if (!device_ || (device_ < expert_instances && !host_.ring_slots))
             throw std::invalid_argument("insufficient MAGI-2 device or staging capacity");
-        if (!top_k || top_k > experts_per_layer)
+        if (!top_k || top_k > experts_per_head)
             throw std::invalid_argument("invalid MAGI-2 routing width");
         if (gate.code_bytes() != span_bytes[0] || down.code_bytes() != span_bytes[2])
             throw std::invalid_argument("invalid MAGI-2 expert shape");
@@ -111,6 +111,7 @@ public:
     Bytes coverage() const {
         return (std::min)(expert_instances, device_ + host_.cache_slots);
     }
+    Bytes routes_per_token() const { return moe_layers * router_heads * top_k_; }
     Bytes requests() const { return expert_instances; }
     Bytes ssd_bytes(Bytes misses) const {
         if (misses > requests()) throw std::out_of_range("MAGI-2 step misses");

@@ -56,7 +56,7 @@ class Loader(Node):
             "free_vram_gib": ("INT", {"min": 1, "max": 65536}),
             "free_ram_gib": ("INT", {"min": 1, "max": 65536}),
             "pinned_mib": ("INT", {"min": 0, "max": 67108864}),
-            "top_k": ("INT", {"min": 1, "max": 4096}),
+            "top_k": ("INT", {"min": 1, "max": 256, "default": 8}),
         }, "optional": {"index_path": ("STRING", {"default": ""})}}
 
     def run(self, free_vram_gib, free_ram_gib, pinned_mib, top_k, index_path=""):
