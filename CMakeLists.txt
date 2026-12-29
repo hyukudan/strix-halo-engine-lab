@@ -1141,7 +1141,7 @@ if(BUILD_TESTING)
     add_test(NAME strix-hip-arch-dense-a8-target-host-tests COMMAND "${CMAKE_COMMAND}"
         -S "${CMAKE_CURRENT_SOURCE_DIR}/tests/device_profile_host/dense_a8_target"
         -B "${CMAKE_CURRENT_BINARY_DIR}/dense-a8-target-host-test" -G "${CMAKE_GENERATOR}")
-    foreach(policy IN ITEMS prefill_chunk_policy ep2_graph_cache_key ep2_route_filter)
+    foreach(policy IN ITEMS prefill_chunk_policy ep2_graph_cache_key ep2_route_filter w2_lossless_col_cuda_plan)
         set(policy_test "strix-${policy}-tests")
         add_executable(${policy_test} tests/${policy}_tests.cpp)
         target_include_directories(${policy_test} PRIVATE include)
