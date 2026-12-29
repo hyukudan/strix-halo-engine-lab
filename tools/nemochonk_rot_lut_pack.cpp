@@ -19,6 +19,10 @@
 #include "strix/weight/rot_lut_pack_cuda.hpp"
 #include "strix/weight/rot_lut_pack_hip.hpp"
 
+#include "strix/serve/json.hpp"
+#include "strix/weight/rot_lut_sensitivity.hpp"
+
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -42,7 +46,11 @@ namespace rl_hip = strix::weight::rot_lut::hip_pack;
 namespace rl = strix::weight::rot_lut;
 namespace stats = strix::weight::calib;
 
+using rl::sensitivity::SensitivityTable;
+constexpr std::array<unsigned, 3> kAllowedWidths{225U, 275U, 325U};
+
 struct Args {
+    std::string sensitivity_file;
     std::vector<unsigned> widths;
     std::string moments, heldout;
     std::optional<std::uint32_t> fit_start, test_start;
@@ -64,7 +72,7 @@ struct Args {
     throw std::invalid_argument(
         why +
         "\nusage: strix-nemochonk-rot-lut-pack (--in moe-XX.bin --out moe-XX.rotlut | --in-dir DIR --out-dir DIR) "
-        "[--bits 225|275|325 | --layer-bits CSV] "
+        "[[--bits 225|275|325] [--sensitivity FILE] | --layer-bits CSV] "
         "[--moments FIT --heldout-moments TEST --fit-start N --test-start N [--damp D] [--cone-tau T]] "
         "[--layer N] [--first-expert E] [--expert-count N] [--hidden H] [--latent L] "
         "[--cuda|--cuda-device N|--hip|--hip-device N]");
@@ -100,7 +108,10 @@ Args parse(int argc, char** argv) {
         else if (key == "--test-start") a.test_start = parse_u32("--test-start", val());
         else if (key == "--damp") a.damp = number();
         else if (key == "--cone-tau") a.tau = number();
-        else if (key == "--layer-bits") {
+        else if (key == "--sensitivity") {
+            if (!a.sensitivity_file.empty()) usage("duplicate --sensitivity");
+            a.sensitivity_file = val();
+        } else if (key == "--layer-bits") {
             if (!a.widths.empty()) usage("duplicate --layer-bits");
             const auto csv = val();
             std::size_t start = 0;
@@ -144,8 +155,14 @@ Args parse(int argc, char** argv) {
     if (single == dir) usage("specify either (--in and --out) or (--in-dir and --out-dir)");
     if (single && (a.in_file.empty() || a.out_file.empty())) usage("--in and --out must both be set");
     if (dir && (a.in_dir.empty() || a.out_dir.empty())) usage("--in-dir and --out-dir must both be set");
-    if (a.expert_count == 0U || a.hidden % 64U != 0U || a.latent % 64U != 0U)
-        usage("expert-count must be > 0 and hidden/latent must be multiples of 64");
+    if (!a.sensitivity_file.empty()) {
+        if (!a.widths.empty()) usage("--sensitivity conflicts with --layer-bits");
+        if (single && !a.layer) usage("single-file sensitivity requires --layer");
+    }
+    if (a.first_expert >= nc::kExperts || a.expert_count > nc::kExperts - a.first_expert)
+        usage("expert range exceeds layer");
+    if (!a.hidden || !a.latent || a.expert_count == 0U || a.hidden % 64U != 0U || a.latent % 64U != 0U)
+        usage("expert-count must be > 0 and hidden/latent must be positive multiples of 64");
     if (fixed && !a.widths.empty()) usage("--bits conflicts with --layer-bits");
     if (!a.moments.empty() || !a.heldout.empty() || a.fit_start || a.test_start || a.damp || a.tau) {
         if (a.cuda || a.hip) usage("calibration selection requires CPU coding");
@@ -159,6 +176,22 @@ Args parse(int argc, char** argv) {
     if (a.hip && !rl_hip::compiled())
         throw std::invalid_argument("--hip requested but this build lacks HIP coder (-DSTRIX_ENABLE_HIP_RUNTIME=ON)");
     return a;
+}
+
+unsigned resolve_layer_bits(const SensitivityTable& table, std::uint32_t layer, unsigned fallback) {
+    const std::string layer_key = "layer." + std::to_string(layer);
+    std::optional<unsigned> chosen = table.bits_for(layer_key, "", kAllowedWidths, layer, "moe");
+    if (!chosen) {
+        const auto w1 = table.bits_for("", "", kAllowedWidths, layer, "w1");
+        const auto w2 = table.bits_for("", "", kAllowedWidths, layer, "w2");
+        if (w1 && w2 && w1 != w2) usage(layer_key + ": NCRTLT01 requires one width for W1 and W2");
+        chosen = w1 ? w1 : w2;
+    }
+    if (!chosen) return fallback;
+    if (!nc::valid_bits(*chosen))
+        throw std::invalid_argument("sensitivity table selected unsupported width " + std::to_string(*chosen) +
+                                    " for NCRTLT01 (allowed: 225, 275, 325)");
+    return *chosen;
 }
 
 struct Calibration {
@@ -181,7 +214,7 @@ struct Calibration {
 };
 
 template <class Codec, class Format>
-void pack_matrix_cpu(const Args& a, const Calibration* calibration, const std::string& name,
+bool pack_matrix_cpu(const Args& a, const Calibration* calibration, const std::string& name,
                      std::span<const float> w, std::uint32_t rows, std::uint32_t cols,
                      std::vector<std::uint8_t>& out_tiles) {
     const auto image = Codec::pack({rows, cols, 1U}, w);
@@ -222,13 +255,14 @@ void pack_matrix_cpu(const Args& a, const Calibration* calibration, const std::s
         if (selected) {
             const auto& payload = candidate.entry.payload;
             out_tiles.insert(out_tiles.end(), payload.begin(), payload.end());
-            return;
+            return true;
         }
     }
     out_tiles.insert(out_tiles.end(), plain.begin(), plain.end());
+    return false;
 }
 
-void pack_matrix(const Args& a, const Calibration* calibration, const std::string& name,
+bool pack_matrix(const Args& a, const Calibration* calibration, const std::string& name,
                  std::span<const float> w,
                  std::uint32_t rows,
                  std::uint32_t cols,
@@ -240,7 +274,7 @@ void pack_matrix(const Args& a, const Calibration* calibration, const std::strin
         rl_cuda::PairCoderResult res;
         rl_cuda::code_pair_matrix(w, rows, cols, opt, res, bits_u);
         out_tiles.insert(out_tiles.end(), res.payload.begin(), res.payload.end());
-        return;
+        return false;
     }
     if (a.hip) {
         rl_hip::PairCoderOptions opt;
@@ -248,7 +282,7 @@ void pack_matrix(const Args& a, const Calibration* calibration, const std::strin
         rl_hip::PairCoderResult res;
         rl_hip::code_pair_matrix(w, rows, cols, opt, res, bits_u);
         out_tiles.insert(out_tiles.end(), res.payload.begin(), res.payload.end());
-        return;
+        return false;
     }
     switch (a.bits) {
     case nc::Bits::b225:
@@ -283,6 +317,7 @@ void pack_one_layer(const Args& a, const Calibration* calibration, std::uint32_t
     w1_tiles.reserve(static_cast<std::size_t>(expected.w1_bytes));
     w2_tiles.reserve(static_cast<std::size_t>(expected.w2_bytes));
 
+    std::size_t calibrated = 0;
     for (std::uint32_t e = 0U; e < a.expert_count; ++e) {
         in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(stride));
         if (static_cast<std::size_t>(in.gcount()) != stride)
@@ -290,10 +325,10 @@ void pack_one_layer(const Args& a, const Calibration* calibration, std::uint32_t
 
         nc::decode_planar_mxfp4_matrix(std::span<const std::uint8_t>(raw.data(), w1_planar), a.hidden, a.latent, w_fp32);
         const auto prefix = std::to_string(layer) + "." + std::to_string(a.first_expert + e);
-        pack_matrix(a, calibration, prefix + ".w1", w_fp32, a.hidden, a.latent, w1_tiles);
+        calibrated += pack_matrix(a, calibration, prefix + ".w1", w_fp32, a.hidden, a.latent, w1_tiles);
 
         nc::decode_planar_mxfp4_matrix(std::span<const std::uint8_t>(raw.data() + w1_planar, w2_planar), a.latent, a.hidden, w_fp32);
-        pack_matrix(a, calibration, prefix + ".w2", w_fp32, a.latent, a.hidden, w2_tiles);
+        calibrated += pack_matrix(a, calibration, prefix + ".w2", w_fp32, a.latent, a.hidden, w2_tiles);
     }
 
     if (w1_tiles.size() != expected.w1_bytes || w2_tiles.size() != expected.w2_bytes)
@@ -301,10 +336,11 @@ void pack_one_layer(const Args& a, const Calibration* calibration, std::uint32_t
     nc::write_layer_file(out_path, a.bits, a.first_expert, a.expert_count, a.hidden, a.latent, w1_tiles, w2_tiles);
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const double mib = static_cast<double>(nc::kHeaderBytes + w1_tiles.size() + w2_tiles.size()) / (1024.0 * 1024.0);
-    std::printf("{\"in\":\"%s\",\"out\":\"%s\",\"bits\":%u,\"backend\":\"%s\",\"experts\":[%u,%u),\"bytes\":%llu,"
-                "\"mib\":%.2f,\"seconds\":%.3f}\n",
-                in_path.c_str(), out_path.c_str(), static_cast<unsigned>(a.bits),
+    std::printf("{\"in\":%s,\"out\":%s,\"bits\":%u,\"backend\":\"%s\",\"calibrated\":%s,\"calibrated_matrices\":%zu,\"experts\":[%u,%u],"
+                "\"bytes\":%llu,\"mib\":%.2f,\"seconds\":%.3f}\n",
+                strix::serve::Json(in_path).dump().c_str(), strix::serve::Json(out_path).dump().c_str(), static_cast<unsigned>(a.bits),
                 a.cuda ? "cuda" : (a.hip ? "hip" : "cpu"),
+                calibrated == 2ULL * a.expert_count ? "true" : "false", calibrated,
                 a.first_expert, a.first_expert + a.expert_count,
                 static_cast<unsigned long long>(nc::kHeaderBytes + w1_tiles.size() + w2_tiles.size()),
                 mib, sec);
@@ -318,7 +354,18 @@ int main(int argc, char** argv) {
         Args a = parse(argc, argv);
         const auto begin = a.layer.value_or(0U);
         const auto count = a.layer || !a.in_file.empty() ? 1U : nc::kMoeLayers;
-        if (a.widths.empty()) a.widths.assign(count, static_cast<unsigned>(a.bits));
+        if (a.widths.empty()) {
+            const auto fallback = static_cast<unsigned>(a.bits);
+            a.widths.assign(count, fallback);
+            if (!a.sensitivity_file.empty()) {
+                SensitivityTable table;
+                std::string err;
+                if (!SensitivityTable::load_file(a.sensitivity_file, table, &err))
+                    throw std::runtime_error(err);
+                for (std::uint32_t i = 0; i < count; ++i)
+                    a.widths[i] = resolve_layer_bits(table, begin + i, fallback);
+            }
+        }
         if (a.widths.size() != count) usage("expected one width per selected layer");
         const auto plan = rl::mixed::plan(a.widths, a.hidden, a.latent, a.expert_count);
         std::optional<Calibration> calibration;
