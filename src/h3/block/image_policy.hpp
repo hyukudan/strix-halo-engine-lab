@@ -1,5 +1,6 @@
 #pragma once
 // Image-only admission and checkpoint policy for the shared H3 DiT.
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -111,6 +112,71 @@ inline void load_image_pdd(GlobalWeights& g, const SafeTensors& st, const ImageC
                   detail::read_as_f32(st, "video_out.bias", false)};
     g.pdd_steps = 6; g.pdd_fused = true;
 }
+
+inline std::string image_model_root(std::filesystem::path dit) {
+    auto root = dit.lexically_normal();
+    if (root.filename().empty()) root = root.parent_path();
+    if (root.extension() == ".safetensors") root = root.parent_path();
+    if (root.filename() == "diffusion_models" || root.filename() == "transformer")
+        root = root.parent_path();
+    return root.empty() ? "." : root.string();
+}
+
+inline std::uint64_t image_float_digest(const std::vector<float>& values) {
+    const auto* bytes = reinterpret_cast<const unsigned char*>(values.data());
+    std::uint64_t h = 14695981039346656037ULL;
+    for (std::size_t i = 0; i < values.size() * sizeof(float); ++i)
+        h = (h ^ bytes[i]) * 1099511628211ULL;
+    return h;
+}
+
+// Shape and relative magnitudes cannot distinguish offsets from complete heads.
+// Explicit selection wins over discovery. Never combine two explicit sources.
+struct ImagePdd {
+    std::string bank, sidecar;
+
+    void select(const std::string& option, const std::string& value) {
+        if (!bank.empty() || !sidecar.empty() || value.empty())
+            throw std::invalid_argument("image: supply exactly one nonempty PDD source");
+        if (option == "--pdd-fused-heads") sidecar = value;
+        else if (option == "--pdd-bank" && (value == "raw" || value == "fused")) bank = value;
+        else throw std::invalid_argument("image: --pdd-bank requires raw or fused");
+    }
+
+    void resolve(const std::string& model) {
+        if (bank.empty() && sidecar.empty()) {
+            const auto path = std::filesystem::path(model) / "pdd_fused_heads.safetensors";
+            if (!std::filesystem::exists(path))
+                throw std::invalid_argument("image: ambiguous PDD bank, specify --pdd-bank raw|fused or --pdd-fused-heads FILE");
+            sidecar = path.string();
+        }
+        if (!sidecar.empty() && !std::filesystem::is_regular_file(sidecar))
+            throw std::invalid_argument("image: missing fused PDD sidecar");
+    }
+
+    void apply(GlobalWeights& g, const ImageConfig& cfg, std::ostream& receipt) const {
+        if (g.audio_enabled || g.pdd_fused || cfg.sigmas.size() != 7)
+            throw std::invalid_argument("image: expected unresolved image PDD weights");
+        if (!sidecar.empty() && bank.empty()) {
+            load_image_pdd(g, SafeTensors(sidecar), cfg);
+        } else if (sidecar.empty() && (bank == "raw" || bank == "fused")) {
+            auto& out = g.video_out;
+            constexpr std::size_t slice = std::size_t(kVideoPatch) * kHidden;
+            if (g.pdd_steps != 6 || out.n != 6 * kVideoPatch || out.k != kHidden ||
+                out.w.size() != 6 * slice || out.b.size() != 6 * kVideoPatch)
+                throw std::invalid_argument("image: expected six complete embedded PDD heads");
+            if (bank == "raw") {
+                for (std::size_t i = slice; i < out.w.size(); ++i) out.w[i] += out.w[i % slice];
+                for (std::size_t i = kVideoPatch; i < out.b.size(); ++i) out.b[i] += out.b[i % kVideoPatch];
+            }
+            g.pdd_fused = true;
+        } else throw std::invalid_argument("image: unresolved or conflicting PDD source");
+        receipt << "{\"image_pdd\":\"" << (sidecar.empty() ? bank : "fused-sidecar")
+                << "\",\"sigma_hash\":" << image_float_digest(cfg.sigmas)
+                << ",\"head_weight_hash\":" << image_float_digest(g.video_out.w)
+                << ",\"head_bias_hash\":" << image_float_digest(g.video_out.b) << "}\n";
+    }
+};
 
 // The image schedule has only six target times and one reference time. Evaluate raw
 // adaLN once, then store the resulting FP32 columns. This is finite evaluation,

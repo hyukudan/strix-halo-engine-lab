@@ -42,7 +42,8 @@ constexpr std::uint32_t kSplitAuto=0xffffffffU;
     return requested!=kSplitAuto?requested:(packed_rows<=2048U?20U:30U);
 }
 struct Args {
-    std::string decode_latent,model,prompt,te_pack,output="image.png",vae,dit,tokenizer,pdd;
+    b::ImagePdd pdd;
+    std::string decode_latent,model,prompt,te_pack,output="image.png",vae,dit,tokenizer;
     std::string transport="usb4gpu";
     d::PairOptions pair;
     std::uint32_t width=1024,height=1024,seed=42,world=1,rank=0,requests=1;
@@ -75,7 +76,7 @@ Args parse(int argc,char** argv) {
         auto val=[&]() { if(i+1>=argc) throw std::invalid_argument("missing option value"); return std::string(argv[++i]); };
         if(k=="--model") a.model=val(); else if(k=="--prompt") a.prompt=val();
         else if(k=="--dit") a.dit=val(); else if(k=="--tokenizer") a.tokenizer=val();
-        else if(k=="--pdd-fused-heads") a.pdd=val();
+        else if(k=="--pdd-bank" || k=="--pdd-fused-heads") a.pdd.select(k,val());
         else if(k=="--prompt-file") { std::ifstream f(val()); if(!f) throw std::runtime_error("missing prompt file"); a.prompt.assign(std::istreambuf_iterator<char>(f),{}); }
         else if(k=="--te-pack") a.te_pack=val(); else if(k=="--vae") a.vae=val();
         else if(k=="--output") a.output=val(); else if(k=="--ref") a.refs.push_back(val());
@@ -109,7 +110,7 @@ Args parse(int argc,char** argv) {
         else if(k=="--no-te-cache") a.no_te_cache=true;
         else if(k=="--daemon") a.daemon=true;
         else if(k=="--dist") a.dist=true; else if(k=="--attn-score-2p15") a.attn_2p15=true;
-        else if(k=="--help") { std::cout<<"strix-h3-image --model MODEL_DIR_OR_FILE [--dit FILE] --prompt TEXT --te-pack TE_PACK [--tokenizer DIR] [--pdd-fused-heads FILE] --width W --height H --seed N [--ref PNG] [--vae FILE] [--output PNG] [--world 2 --rank R --transport usb4gpu|usb4auto|usb4-host] [--parallel auto|sequence|request] [--requests N (same prompt; seed+index)] [--daemon (resident stdin loop: SEED\\tOUTPUT\\tPROMPT)] [--vae-parallel auto|off] [--pair-kv-fmt bf16|i8|i4 (default bf16)] [--pair-split-tail auto|PCT (0..99; auto: 20 up to 2048 packed rows, else 30; 0 = one K/V message per block)] [--pair-fc1 plain|fused (default fused)] [--pair-staging copy|coherent (one K/V message)] [--pair-crc inline|deferred] [--pair-timing] [--serial-te] [--serial-vae] [--lazy-prepare] [--dump-receipts] [--no-te-cache] [--dist] [--vae-fp32-host|--vae-fp32-gpu|--fast-vae-fp16] [--fast-sparse] [--attn-score-2p15] [--print-config] [--latent-only] [--decode-latent LATENT.f32]\n"; std::exit(0); }
+        else if(k=="--help") { std::cout<<"strix-h3-image --model MODEL_DIR_OR_FILE [--dit FILE] --prompt TEXT --te-pack TE_PACK [--tokenizer DIR] [--pdd-bank raw|fused | --pdd-fused-heads FILE] --width W --height H --seed N [--ref PNG] [--vae FILE] [--output PNG] [--world 2 --rank R --transport usb4gpu|usb4auto|usb4-host] [--parallel auto|sequence|request] [--requests N (same prompt; seed+index)] [--daemon (resident stdin loop: SEED\\tOUTPUT\\tPROMPT)] [--vae-parallel auto|off] [--pair-kv-fmt bf16|i8|i4 (default bf16)] [--pair-split-tail auto|PCT (0..99; auto: 20 up to 2048 packed rows, else 30; 0 = one K/V message per block)] [--pair-fc1 plain|fused (default fused)] [--pair-staging copy|coherent (one K/V message)] [--pair-crc inline|deferred] [--pair-timing] [--serial-te] [--serial-vae] [--lazy-prepare] [--dump-receipts] [--no-te-cache] [--dist] [--vae-fp32-host|--vae-fp32-gpu|--fast-vae-fp16] [--fast-sparse] [--attn-score-2p15] [--print-config] [--latent-only] [--decode-latent LATENT.f32]\n"; std::exit(0); }
         else throw std::invalid_argument("unknown image option");
     }
     a.work=d::image_work(a.parallel,a.requests,a.seed,a.world,a.rank);
@@ -123,8 +124,7 @@ Args parse(int argc,char** argv) {
     if(a.width>16384 || a.height>16384) throw std::invalid_argument("image side exceeds runner memory admission bound");
     (void)b::ImageConfig::layout(1,a.width,a.height);
     if(std::filesystem::path(a.model).extension()==".safetensors") {
-        a.dit=a.model;auto parent=std::filesystem::path(a.model).parent_path();
-        a.model=(parent.filename()=="diffusion_models"?parent.parent_path():parent).string();
+        a.dit=a.model; a.model=b::image_model_root(a.dit);
     }
     if(a.dit.empty()) {
         const std::string base=a.model+"/diffusion_models/minimax_h3_image_pruned_";
@@ -133,7 +133,7 @@ Args parse(int argc,char** argv) {
         a.dit=i8?base+"int8_convrot.safetensors":w4?base+"w4a8.safetensors":a.model+"/transformer";
     }
     if(a.tokenizer.empty()) { const auto* env=strix::envcfg::lookup_unrecorded("H3_TOKENIZER_DIR");a.tokenizer=env?env:a.model+"/tokenizer"; }
-    if(a.pdd.empty() && std::filesystem::exists(a.model+"/pdd_fused_heads.safetensors")) a.pdd=a.model+"/pdd_fused_heads.safetensors";
+    if(!a.inspect && a.decode_latent.empty()) a.pdd.resolve(a.model);
     if(a.vae.empty()) {
         a.vae=a.model+"/vae/minimax_h3_image_vae_fp16.safetensors";
         if(!std::filesystem::exists(a.vae)) a.vae=a.model+"/vae";
@@ -416,24 +416,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     std::cout<<"{\"image_checkpoint\":\""<<b::image_operand_identity(st)<<"\",\"timestep\":\""
              <<(st.find("adaln_t_table")?"checkpoint-curve-finite":"raw-mlp-finite")<<"\"}\n";
     auto g=b::load_global(st,b::ImageConfig::weights_policy(st));
-    if(!a.pdd.empty()) { b::SafeTensors pdd(a.pdd); b::load_image_pdd(g,pdd,cfg); }
-    else {
-        if(g.pdd_steps!=6) throw std::invalid_argument("image: checkpoint needs six complete heads or --pdd-fused-heads FILE");
-        // Detect raw PDD offset bank (base head[0] + small residual delta heads[1..5]) and fuse in place.
-        const std::size_t out=b::kVideoPatch, k=g.video_out.k, slice=out*k;
-        double sum0=0.0, sum_rest=0.0;
-        for(std::size_t j=0;j<slice;++j) sum0+=double(g.video_out.w[j])*g.video_out.w[j];
-        for(std::size_t i=1;i<6;++i) for(std::size_t j=0;j<slice;++j) { const double v=g.video_out.w[i*slice+j]; sum_rest+=v*v; }
-        const double rms0=std::sqrt(sum0/double(slice)), rms_rest=std::sqrt(sum_rest/double(5*slice));
-        if(rms0>0.0 && rms_rest<0.15*rms0) {
-            for(std::size_t i=1;i<6;++i) {
-                for(std::size_t j=0;j<slice;++j) g.video_out.w[i*slice+j]+=g.video_out.w[j];
-                for(std::size_t j=0;j<out;++j) g.video_out.b[i*out+j]+=g.video_out.b[j];
-            }
-            std::cout<<"{\"image_pdd\":\"fused-raw-offset-bank\",\"rms0\":"<<rms0<<",\"rms_rest\":"<<rms_rest<<"}\n";
-        }
-        g.pdd_fused=true;
-    }
+    a.pdd.apply(g, cfg, std::cout);
     b::ImageBlockSource source(st,g,cfg);
     std::unique_ptr<d::DeviceModel> early_model;
     std::unique_ptr<b::DeviceForward> forward_owner;  // single node: driver and resident linear weights
@@ -491,7 +474,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     };
     if(a.work.sequence) {
         execution={{},a.daemon,a.fast_sparse,prune_sparse_kv,a.dump_receipts,a.split_tail,kv_setup_word,
-            hash(cfg.sigmas),0,d::image_asset_digest(a.dit),d::image_asset_digest(a.pdd),
+            hash(cfg.sigmas),0,d::image_asset_digest(a.dit),d::image_asset_digest(a.pdd.sidecar),
             image ? d::image_asset_digest(a.vae) : d::ImageDigest{}};
         const auto link_start=std::chrono::steady_clock::now();
         paired=std::move(link.get().value);

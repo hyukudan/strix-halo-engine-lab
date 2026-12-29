@@ -129,6 +129,17 @@ def run(binary):
         curve = {"adaln_t_table": ("F32", [2, 2], struct.pack("<4f", 1, 2, 3, 4))}
         curve.update({f"blocks.{i}.norm1.weight": ("BF16", [1], b"\x80\x3f") for i in range(50)})
         save(root / "curve.safetensors", curve)
+        (root / "transformer").mkdir()
+        (root / "transformer/config.json").write_text("""{"audio_enabled":false,"hidden_size":5376,"num_layers":50,"token_refiner_num_layers":2,
+    "num_attention_heads":56,"attention_head_dim":128,"ffn_hidden_size":14336,"latents_dim":24,"patch_size":[1,2,2],
+    "text_dim":5120,"timestep_input_dim":256,"time_embed_hidden_size":5376,"time_embed_dim":2688,
+    "adaln_out_features":96768,"final_adaln_out_features":10752,"rope_inv_freq_len":16,
+    "norm_eps":0.00001,"qk_norm_eps":0.00001,"final_norm_eps":0.00001}""")
+        (root / "pdd_config.json").write_text(json.dumps({
+            "num_inference_steps": 6, "sigmas": [1, .95, .8, .65, .4, .1, 0]}))
+        save(root / "pdd_fused_heads.safetensors", {
+            "video_out.weight": ("F32", [6, 96, 5376], struct.pack("<f", 3) * (6 * 96 * 5376)),
+            "video_out.bias": ("F32", [6, 96], struct.pack("<f", -4) * (6 * 96))})
         result = subprocess.run([str(binary), str(root)], capture_output=True, text=True)
         if result.returncode:
             raise AssertionError(result.stderr[:1000])
