@@ -18406,7 +18406,7 @@ inline int run_main(int argc, char **argv) {
                       << "  --ctx <N>                  KV cache capacity (default: 8192)\n"
                       << "  --concurrency <C>          Concurrent decode slots: 1|2|4|8|16|32|64 (HIP: 1x only; default: 1)\n"
                       << "  --distinct-prompts         Populate each concurrent slot with a distinct prompt (and print expert stats)\n"
-                      << "  --prefill-chunk <N>        Prefill chunk size (default: HIP 4096 (2048 if <5 GiB free), HIP EP2 2048, CUDA 8192 (2048 if <12 GiB free); auto capped at --ctx; 1=ref)\n"
+                      << "  --prefill-chunk <N>        Prefill chunk size (default: HIP gfx1151 8192 with ctx >=8192 and >=16 GiB free, else HIP 4096 (2048 if <5 GiB free), HIP EP2 2048, CUDA 8192 (2048 if <12 GiB free); auto capped at --ctx; 1=ref)\n"
                       << "  --mtp <path>               MTP BF16 GGUF (blk.40.* only)\n"
                       << "  --eagle3-draft <bin>       C=1 GRU V1 (+ .json) or V2 FP16/MXFP4\n"
                       << "  --eagle3-k <1..4>          EAGLE-3 draft length (default 1)\n"
@@ -19039,14 +19039,16 @@ inline int run_main(int argc, char **argv) {
 #endif
 #ifdef __HIPCC__
     constexpr auto backend = nano_launch::Backend::hip;
+    const bool large_chunk_target = !prefill_chunk_set && is_gfx1151_wave32();
 #else
     constexpr auto backend = nano_launch::Backend::cuda;
+    constexpr bool large_chunk_target = false;
 #endif
     size_t free_bytes = 0, total_bytes = 0;
     if (!prefill_chunk_set && eff_ep_world == 1U)
         gpu::check(STRIX_GN_API(MemGetInfo)(&free_bytes, &total_bytes));
     runner.prefill_chunk = nano_launch::prefill_chunk(
-        backend, eff_ep_world, ctx, free_bytes, prefill_chunk_set, prefill_chunk);
+        backend, eff_ep_world, ctx, free_bytes, prefill_chunk_set, prefill_chunk, large_chunk_target);
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     if (eff_ep_world > 1U) {
         runner.agree_ep_policy(runner.mtp_drafter ? mtp_draft : 0U, profile, concurrency);

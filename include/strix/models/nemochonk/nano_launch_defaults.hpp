@@ -108,11 +108,14 @@ inline constexpr unsigned base_chunk = 2048;
 inline constexpr std::uint64_t hip_headroom = 5ULL << 30;
 
 constexpr unsigned prefill_chunk(Backend backend, unsigned world, unsigned ctx,
-                                 std::uint64_t free_bytes, bool pinned, unsigned requested) {
+                                 std::uint64_t free_bytes, bool pinned, unsigned requested,
+                                 bool gfx1151_wave32 = false) {
     if (pinned) return requested ? requested : 1U;
     unsigned chunk = base_chunk;
     if (world == 1) {
         if (backend == Backend::hip && free_bytes >= hip_headroom) chunk = 4096;
+        if (backend == Backend::hip && gfx1151_wave32 && ctx >= 8192 && free_bytes >= (16ULL << 30))
+            chunk = 8192;
         if (backend == Backend::cuda && free_bytes >= (12ULL << 30)) chunk = 8192;
     }
     return ctx == 0 ? 1U : (ctx < chunk ? ctx : chunk);

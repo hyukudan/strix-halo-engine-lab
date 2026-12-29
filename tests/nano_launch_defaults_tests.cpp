@@ -211,6 +211,13 @@ int main() {
     constexpr auto hip = Backend::hip;
     constexpr auto cuda = Backend::cuda;
     constexpr auto gib = 1ULL << 30;
+    static_assert(prefill_chunk(hip, 1, 8192, 16*gib, false, 0, true) == 8192);
+    static_assert(prefill_chunk(hip, 1, 16384, 16*gib, false, 0, true) == 8192);
+    static_assert(prefill_chunk(hip, 1, 8191, 16*gib, false, 0, true) == 4096);
+    static_assert(prefill_chunk(hip, 1, 8192, 16*gib-1, false, 0, true) == 4096);
+    static_assert(prefill_chunk(hip, 1, 8192, 16*gib, false, 0, false) == 4096);
+    static_assert(prefill_chunk(hip, 2, 8192, 16*gib, false, 0, true) == 2048);
+    static_assert(prefill_chunk(hip, 1, 8192, 16*gib, true, 1024, true) == 1024);
     static_assert(prefill_chunk(hip, 1, 8192, 5*gib-1, false, 0) == 2048);
     static_assert(prefill_chunk(hip, 1, 8192, 5*gib, false, 0) == 4096);
     static_assert(prefill_chunk(hip, 2, 8192, 16*gib, false, 0) == 2048);
