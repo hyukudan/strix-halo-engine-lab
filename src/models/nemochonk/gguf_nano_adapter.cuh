@@ -10619,11 +10619,6 @@ inline unsigned masked_width(unsigned rows) {
     if (rows < 5U || rows == 8U || rows >= 16U || !masked_t16_enabled()) return 0U;
     return rows < 8U ? 8U : 16U;
 }
-
-inline bool multi_q8_1_enabled() {
-    static const bool enabled = strix::envcfg::flag("STRIX_NANO_MULTI_Q8_1", false);
-    return enabled;
-}
 #endif
 
 inline bool moe_q8_1_enabled() {
@@ -11506,13 +11501,16 @@ struct NanoRunner {
     unsigned masked_decode_bm = 0U;
     bool ordinary_decode = false;
     bool enable_dense_t16_q8 = false;
+    bool enable_multi_q8 = false;
     std::unique_ptr<gpu::Buffer<std::int8_t>> dense_t16_q8;
     bool q8_fast_profile = false;
     bool q8_fast_capable = false;
     strix::core::Q8_1ReuseGuard q8_fast_reuse;
 
     void init_q8_fast(const std::string& profile, DenseFmt dense_fmt, const hipDeviceProp_t& prop) {
-        enable_dense_t16_q8 = profile == "turbo" && prop.warpSize == 32 && strix::envcfg::nano_t16_q8_1();
+        const auto q8 = nano_launch::hip_q8_policy(profile, prop.warpSize == 32, is_gfx1151_wave32());
+        enable_dense_t16_q8 = q8.dense_t16;
+        enable_multi_q8 = q8.multi;
         q8_fast_profile = profile == "fast" && dense_fmt == DenseFmt::Q8_0;
         q8_fast_capable = prop.warpSize == 32;
     }
@@ -11527,7 +11525,7 @@ struct NanoRunner {
     }
 
     bool use_multi_q8_1(unsigned T) const {
-        return (T == 8U || T == 16U || masked_decode_bm) && cfg.hidden % 64U == 0U && multi_q8_1_enabled();
+        return (T == 8U || T == 16U || masked_decode_bm) && cfg.hidden % 64U == 0U && enable_multi_q8;
     }
 
     template <int N>
@@ -17315,7 +17313,7 @@ inline int run_main(int argc, char **argv) {
     unsigned draft_shortlist_k = 0;
     std::string draft_shortlist_file;
     bool draft_shortlist_k_set = false;
-    std::string profile = "turbo";
+    std::string profile = nano_launch::default_profile;
     bool dense_fmt_set = false, draft_fmt_set = false, head_fmt_set = false, draft_head_fmt_set = false;
     bool screened_bits_set = false, mtp_draft_set = false, prefill_chunk_set = false, no_mtp = false;
     bool use_graph = true, profile_prefill = false, profile_decode = false, mtp_h_first = false, mtp_pre_norm = false, mtp_adaptive = false;
@@ -17413,7 +17411,7 @@ inline int run_main(int argc, char **argv) {
         }
         else if (a == "--help" || a == "-h") {
             std::cout << "strix-nemochonk-run (GGUF Nano-95B fast path)\n"
-                      << "  --profile <exact|fast|turbo> Tier preset (default: fast)\n"
+                      << "  --profile <exact|fast|turbo> Tier preset (default: " << nano_launch::default_profile << ")\n"
                       << "  --model/--model-dir <dir>  GGUF shard directory\n"
                       << "  --shard <path>             Explicit GGUF shard (repeatable)\n"
                       << "  --dump-draft-captures <dir> CUDA offline teacher capture (new directory), then exit\n"

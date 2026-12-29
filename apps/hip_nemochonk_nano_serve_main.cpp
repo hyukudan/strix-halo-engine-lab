@@ -292,7 +292,7 @@ struct ServeOptions {
     std::string bind = "127.0.0.1";
     std::uint16_t port = 8080;
     std::string model_id = "nemochonk_nano_95b";
-    std::string profile = "fast";
+    std::string profile = nano_launch::default_profile;
     std::string api_key_file;
     unsigned ctx = 8192;
     unsigned slots = 1;
@@ -320,7 +320,7 @@ void print_usage(std::ostream& out) {
         << "  --bind <addr>             Listen address (default: 127.0.0.1)\n"
         << "  --port <port>             Listen port (default: 8080)\n"
         << "  --model-id <id>           Public model id (default: nemochonk_nano_95b)\n"
-        << "  --profile <exact|fast|turbo> Profile tier (default: fast)\n"
+        << "  --profile <exact|fast|turbo> Profile tier (default: " << nano_launch::default_profile << ")\n"
         << "  --ctx <tokens>            Context capacity (default: 8192)\n"
         << "  --slots <n>               Concurrent HTTP decode slots, 1..64 (default: 1 = serial)\n"
         << "  --prefill-chunk <tokens>  Prefill chunk size (default: 4096 if >=5 GiB free VRAM, else 2048, capped at --ctx)\n"

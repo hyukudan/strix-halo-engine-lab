@@ -10,6 +10,20 @@
 
 namespace strix::nemochonk::nano_launch {
 
+inline constexpr char default_profile[] = "turbo";
+
+struct HipQ8Policy {
+    bool dense_t16;
+    bool multi;
+};
+
+inline HipQ8Policy hip_q8_policy(std::string_view profile, bool wave32, bool gfx1151_wave32) {
+    const bool turbo_wave32 = profile == "turbo" && wave32;
+    const bool automatic = turbo_wave32 && gfx1151_wave32;
+    return {turbo_wave32 && envcfg::nano_t16_q8_1(automatic),
+            envcfg::flag("STRIX_NANO_MULTI_Q8_1", automatic)};
+}
+
 constexpr bool dense_t16_q8_1(unsigned tokens, unsigned k, unsigned rows, bool ordinary_decode,
                               std::size_t capacity) {
     return ordinary_decode && tokens == 16U && k != 0U && k % 128U == 0U && rows >= 16U &&

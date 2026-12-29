@@ -284,6 +284,17 @@ Environment variables whose names contain `TRACE`, `DUMP`, `DEBUG`, `LOG`, `PROB
 
 ## NemoChonk Nano GGUF
 
+The Nano GGUF CLI and HIP HTTP server default to `--profile turbo`. Use
+`--profile fast` to retain the previous HTTP tier. Only HIP gfx1151 wave32
+enables both of these switches automatically in TURBO. EXACT and FAST
+defaults are unchanged for both switches.
+
+- `STRIX_NANO_T16_Q8_1=0` disables dense IU4 Q8_1 for ordinary 16-row decode.
+- `STRIX_NANO_MULTI_Q8_1=0` disables shared activation packing for eligible
+  IU4 GDP, attention and MoE projections at widths 8 and 16 or masked decode.
+
+Restart after changing either switch. Set both to `0` to disable both paths.
+
 `STRIX_NANO_B17_FULLHIT16=1` opts into packed HIP Q8_1 B17 projections for
 16-token decode when an expert occurs exactly once per token. Other experts
 retain the mask path. Default off pending device identity and timing checks.
