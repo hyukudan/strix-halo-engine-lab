@@ -127,6 +127,7 @@ public:
     bool fused_swiglu() const override { return fused_; }
     std::uint64_t flush_count(void* stream) override;
     void reset_flush_count(void* stream) override;
+    friend class GraphReplayBind;
     std::uint64_t resident_bytes() const;
     bool fused_ = true;
     bool fuse_residual_ = false;
@@ -158,6 +159,7 @@ public:
         std::uint32_t keys, bool split, std::uint16_t* d_out, void* stream) override;
     // The sparse adapter shares this counter across dense-window and
     // routed calls. Read and reset once at the same forward boundaries.
+    friend class GraphReplayBind;
     unsigned* bound_counter(void* stream);
     std::uint64_t bound_rows(void* stream) override;
     void reset_bound_rows(void* stream) override;
