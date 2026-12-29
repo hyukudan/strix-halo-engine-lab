@@ -20,6 +20,7 @@ if(BUILD_TESTING)
         set_tests_properties(${name} PROPERTIES LABELS cpu)
     endfunction()
 
+    strix_add_cpu_contract_test(magi2_turbovaed_tests)
     strix_add_cpu_contract_test(nvfp4_gemv_tests)
     strix_add_cpu_contract_test(magi2_nvfp4_hip_tests)
     strix_add_cpu_contract_test(magi2_uma_residency_tests)
