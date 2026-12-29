@@ -44,6 +44,7 @@ public:
 
     RankPack(const RankPack&) = delete;
     RankPack& operator=(const RankPack&) = delete;
+    RankShard shard() const noexcept { return shard_; }
     const auto& fixed() const { return fixed_; }
 
 #ifdef STRIX_CUDA_STAGED_UPLOAD_HAS_RUNTIME
