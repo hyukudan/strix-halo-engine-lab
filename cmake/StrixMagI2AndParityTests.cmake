@@ -3,6 +3,11 @@ target_include_directories(strix-magi2-cli PRIVATE include)
 target_compile_features(strix-magi2-cli PRIVATE cxx_std_20)
 strix_apply_target_warnings(strix-magi2-cli)
 
+add_executable(magi2_shard_verify tools/magi2_shard_verify.cpp src/core/sha256.cpp)
+target_include_directories(magi2_shard_verify PRIVATE include src)
+target_compile_features(magi2_shard_verify PRIVATE cxx_std_20)
+strix_apply_target_warnings(magi2_shard_verify)
+
 if(BUILD_TESTING)
     function(strix_add_cpu_contract_test name)
         add_executable(${name} tests/${name}.cpp)

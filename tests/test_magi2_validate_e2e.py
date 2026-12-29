@@ -1,0 +1,105 @@
+"""Run with the CPU binaries on PATH to include native integration checks."""
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import magi2_validate_e2e as validate
+
+CLI = shutil.which("strix-magi2-cli")
+
+
+class Readiness(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.config = Path(tmp.name) / "paths example.json"
+        self.data = dict(magi2_dir="models/MAGI-2 NVFP4", text_encoder="encoder.gguf",
+                         turbo_vaed="TurboVAED", ear_vae="ear.pyt", wan22_vae="wan.pth")
+        self.save(self.data)
+
+    def save(self, data):
+        self.config.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_paths(self):
+        env = {"STRIX_MAGI2_DIR": "fallback"}
+        self.assertEqual(validate.resolve(self.config, "i2v", env),
+                         dict(self.data, config_json=str(self.config)))
+        del self.data["wan22_vae"]
+        self.data["magi2_dir"] = ""
+        self.save(self.data)
+        paths = validate.resolve(self.config, "t2v", env)
+        self.assertIsNone(paths["wan22_vae"])
+        self.assertEqual(paths["magi2_dir"], "fallback")
+        for mode in ("i2v", "r2v"):
+            with self.assertRaisesRegex(ValueError, "wan22_vae"):
+                validate.resolve(self.config, mode, env)
+
+    def test_invalid(self):
+        for data in ([], {}, dict(self.data, typo="x"), dict(self.data, ear_vae=None),
+                     dict(self.data, text_encoder="bad\0path")):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                self.save(data)
+                validate.resolve(self.config, "t2v", {})
+
+    def test_topologies(self):
+        for name, ranks, payload in (("1x", 1, 0), ("ep2-rep", 2, 4831838208),
+                                     ("ep2-hybrid", 2, 16106127360), ("pp2", 2, 402653184)):
+            split = name in ("ep2-hybrid", "pp2")
+            slots = 67189 if split else 63988
+            fixed = 5663872584 if split else 11327745168
+            plan = dict(dry_run=True, mode="t2v", topology=name, tokens=8192,
+                        paths=self.data, usb4_payload_bytes_per_step=payload,
+                        residency=dict(ranks=ranks, reserve_gib_per_rank=12,
+                                       usable_bytes_per_rank=124554051584,
+                                       fixed_bytes_per_rank=fixed, slots_per_rank=slots,
+                                       resident_slots=ranks * slots, total_slots=147456,
+                                       overflow_bytes=(147456 - ranks * slots) * 1769472),
+                        lifecycle=dict(order_and_dit_budget_ok=True, reference_enabled=False,
+                                       peak_dit_bytes_per_rank=fixed + slots * 1769472,
+                                       stages=validate.STAGES))
+            if name == "pp2":
+                plan.update(additional_return_bytes_per_video_row=96,
+                            additional_return_bytes_per_audio_row=128)
+            validate.check_plan(plan, name, self.data, "t2v")
+            for section, key in ((plan, "usb4_payload_bytes_per_step"),
+                                 (plan["residency"], "ranks"), (plan["lifecycle"], "stages")):
+                with patch.dict(section, {key: None}), self.assertRaisesRegex(ValueError, key):
+                    validate.check_plan(plan, name, self.data, "t2v")
+
+    @patch.object(validate, "check_plan")
+    @patch.object(subprocess, "run")
+    def test_verifier(self, run, check):
+        run.return_value.stdout = "{}"
+        args = ["--config", str(self.config)]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(validate.main(args), 0)
+            self.assertEqual(run.call_count, 4)
+            self.assertEqual(validate.main(args + ["--sha256"]), 0)
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[0].stem, "magi2_shard_verify")
+            self.assertEqual(cmd[1:], [self.data["magi2_dir"], "--sha256"])
+            run.side_effect = [run.return_value] * 4 + [subprocess.CalledProcessError(1, cmd)]
+            self.assertEqual(validate.main(args + ["--verify-shards"]), 1)
+            self.assertEqual(run.call_args.args[0][1:], [self.data["magi2_dir"]])
+
+    @unittest.skipUnless(CLI, "put strix-magi2-cli on PATH")
+    def test_native(self):
+        del self.data["ear_vae"]
+        self.save(self.data)
+        with patch.dict(os.environ, STRIX_MAGI2_EAR_VAE="ear.pyt", STRIX_MAGI2_DIR="ignored"):
+            self.assertEqual(validate.main(["--bin-dir", str(Path(CLI).parent),
+                                            "--config", str(self.config), "--mode", "r2v"]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
