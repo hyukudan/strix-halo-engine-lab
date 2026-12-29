@@ -23,6 +23,9 @@
 #include "strix/core/prefill_chunk_policy.hpp"
 #include "strix/moe/ep2_route_filter.hpp"
 #include "strix/moe/route_lane.hpp"
+#ifdef __HIPCC__
+#include "strix/moe/route_combine_512.cuh"
+#endif
 #include "strix/moe/mxfp4_soa.hpp"
 #include "core/act_q8_1.cuh"
 #include "core/gdp_prepare.cuh"
@@ -10949,6 +10952,39 @@ struct SpecTiming {
 namespace iu4_device = strix::core::screen_head_iu4::device;
 
 struct NanoRunner {
+#ifdef __HIPCC__
+    bool route_combine_fast = false;
+    struct CombineSum {
+        __device__ __forceinline__ float operator()(float ss, float *scratch) const {
+            return block_sum(ss, scratch);
+        }
+    };
+#endif
+
+    void launch_route(unsigned rows, STRIX_GN_API(Stream_t) queue, float *logits, const float *bias,
+                      unsigned *ids, float *weights) const {
+#ifdef __HIPCC__
+        if (route_combine_fast && rows == 1) {
+            strix::moe::route512::top10_kernel<<<1, 512, 0, queue>>>(logits, bias, ids, weights);
+            return;
+        }
+#endif
+        route_fast_batch_kernel<<<rows, 32, 0, queue>>>(logits, bias, cfg.experts, cfg.top_k, ids, weights);
+    }
+
+    void launch_combine(unsigned rows, STRIX_GN_API(Stream_t) queue, const float *slots, const unsigned *map,
+                        const float *weights, const float *gain, float *out) const {
+#ifdef __HIPCC__
+        if (route_combine_fast && rows == 1) {
+            strix::moe::route512::combine768_kernel<<<1, 256, 0, queue>>>(
+                slots, map, weights, gain, out, cfg.expert_scale, cfg.rms_eps, CombineSum{});
+            return;
+        }
+#endif
+        moe_combine_rmsnorm_batch_kernel<<<rows, 256, 0, queue>>>(
+            slots, map, weights, gain, out, cfg.latent, cfg.top_k, cfg.expert_scale, cfg.rms_eps);
+    }
+
     // One workspace per runner, serialized on its decode stream.
     struct Iu4GreedyHead {
         gpu::Buffer<iu4_device::Index<3072>> index{1};
@@ -14583,9 +14619,8 @@ struct NanoRunner {
                 dec_prof.moe_gate_bytes += mat_bytes_of(p + "ffn_gate_inp.weight");
                 dec_prof.moe_lat_dn_bytes += mat_bytes_of(p + "ffn_latent_down.weight");
             }
-            route_fast_batch_kernel<<<1, 32, 0, stream>>>(
-                pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, pf.moe_ids->p,
-                pf.moe_weights->p);
+            launch_route(1, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
+                         pf.moe_ids->p, pf.moe_weights->p);
             prof_dec_mark(&dec_prof.moe_topk_ms);
 #ifdef __HIPCC__
         } else if (moe_pair_same && moe_pair_dt == GgmlType::IU4_G64_SOA && use_multi_q8_1(T)) {
@@ -14594,9 +14629,8 @@ struct NanoRunner {
                 {store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent},
             }});
             prof_dec_mark(&dec_prof.moe_gate_ms);
-            route_fast_batch_kernel<<<T, 32, 0, stream>>>(
-                pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, pf.moe_ids->p,
-                pf.moe_weights->p);
+            launch_route(T, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
+                         pf.moe_ids->p, pf.moe_weights->p);
             prof_dec_mark(&dec_prof.moe_topk_ms);
 #endif
         } else if (((T >= 2 && T <= 4) || T == 8) && (moe_pair_bf16 ||
@@ -14694,9 +14728,8 @@ struct NanoRunner {
                     pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
             } else
 #endif
-            route_fast_batch_kernel<<<T, 32, 0, stream>>>(
-                pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, pf.moe_ids->p,
-                pf.moe_weights->p);
+            launch_route(T, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
+                         pf.moe_ids->p, pf.moe_weights->p);
             prof_dec_mark(&dec_prof.moe_topk_ms);
         } else {
             bool sc_cast = false;
@@ -14744,9 +14777,8 @@ struct NanoRunner {
                 cublas.gemm_bf16_f32(pf.w_bf16_tmp->p, pf.x_bf16->p, pf_y_cat->p, T, cfg.hidden, tot_r, stream);
                 split_pair_rows_kernel<<<T, 256, 0, stream>>>(pf_y_cat->p, pf.moe_logits->p, r0, pf.moe_z->p, r1);
                 pf_prof.moe_gate_gemm_ms += prof_mark();
-                route_fast_batch_kernel<<<T, 32, 0, stream>>>(
-                    pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, pf.moe_ids->p,
-                    pf.moe_weights->p);
+                launch_route(T, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
+                             pf.moe_ids->p, pf.moe_weights->p);
                 pf_prof.moe_topk_ms += prof_mark();
                 pf_prof.moe_route_ms = pf_prof.moe_gate_gemm_ms + pf_prof.moe_topk_ms + pf_prof.moe_lat_down_ms;
             } else
@@ -14775,9 +14807,8 @@ struct NanoRunner {
                     pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
             } else
 #endif
-            route_fast_batch_kernel<<<T, 32, 0, stream>>>(
-                pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, pf.moe_ids->p,
-                pf.moe_weights->p);
+            launch_route(T, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
+                         pf.moe_ids->p, pf.moe_weights->p);
             pf_prof.moe_topk_ms += prof_mark();
             launch_matmat(p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, T, cfg.hidden, cfg.latent, -1.f, sc_reuse, a4_moe_reuse, true);
             pf_prof.moe_lat_down_ms += prof_mark();
@@ -15089,9 +15120,8 @@ struct NanoRunner {
                 }
                 pf_prof.moe_gemm_ms += prof_mark();
 
-                moe_combine_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
-                    pf.moe_slots->p, pf.orig_to_sorted->p, pf.moe_weights->p, store.f32(p + "ffn_routed_norm.weight"),
-                    pf.moe_mixed->p, cfg.latent, cfg.top_k, cfg.expert_scale, cfg.rms_eps);
+                launch_combine(T, stream, pf.moe_slots->p, pf.orig_to_sorted->p, pf.moe_weights->p,
+                               store.f32(p + "ffn_routed_norm.weight"), pf.moe_mixed->p);
                 const double ck_ms = prof_mark();
                 pf_prof.moe_comb_kern_ms += ck_ms;
                 pf_prof.moe_comb_ms += ck_ms;
@@ -15113,9 +15143,8 @@ struct NanoRunner {
                         cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream);
                 }
                 pf_prof.moe_gemm_ms += prof_mark();
-                moe_combine_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
-                    pf.moe_slots->p, pf.orig_to_sorted->p, pf.moe_weights->p, store.f32(p + "ffn_routed_norm.weight"),
-                    pf.moe_mixed->p, cfg.latent, cfg.top_k, cfg.expert_scale, cfg.rms_eps);
+                launch_combine(T, stream, pf.moe_slots->p, pf.orig_to_sorted->p, pf.moe_weights->p,
+                               store.f32(p + "ffn_routed_norm.weight"), pf.moe_mixed->p);
                 const double ck_ms = prof_mark();
                 pf_prof.moe_comb_kern_ms += ck_ms;
                 pf_prof.moe_comb_ms += ck_ms;
@@ -15217,9 +15246,8 @@ struct NanoRunner {
                 cublas.moe_join(stream);
                 pf_prof.moe_gemm_ms += prof_mark();
             }
-            moe_combine_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
-                pf.moe_slots->p, pf.orig_to_sorted->p, pf.moe_weights->p, store.f32(p + "ffn_routed_norm.weight"),
-                pf.moe_mixed->p, cfg.latent, cfg.top_k, cfg.expert_scale, cfg.rms_eps);
+            launch_combine(T, stream, pf.moe_slots->p, pf.orig_to_sorted->p, pf.moe_weights->p,
+                           store.f32(p + "ffn_routed_norm.weight"), pf.moe_mixed->p);
             const double ck_ms = prof_mark();
             pf_prof.moe_comb_kern_ms += ck_ms;
             pf_prof.moe_comb_ms += ck_ms;
@@ -15608,9 +15636,8 @@ struct NanoRunner {
                 prof_dec_mark(&dec_prof.moe_b17_dn_ms);
             }
 #endif
-            moe_combine_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
-                pf.moe_slots->p, nullptr, pf.moe_weights->p, store.f32(p + "ffn_routed_norm.weight"),
-                pf.moe_mixed->p, cfg.latent, cfg.top_k, cfg.expert_scale, cfg.rms_eps);
+            launch_combine(T, stream, pf.moe_slots->p, nullptr, pf.moe_weights->p,
+                           store.f32(p + "ffn_routed_norm.weight"), pf.moe_mixed->p);
             prof_dec_mark(&dec_prof.moe_comb_ms);
             }
             if (dec_prof_active) {
@@ -15911,8 +15938,7 @@ struct NanoRunner {
         void latent_down(Stream, const float *, Scratch) {} // fused with router
         void route(Stream side, Scratch s) {
             auto &a = arena(s);
-            route_fast_batch_kernel<<<1, 32, 0, side>>>(a.logits, r.store.f32(p + "exp_probs_b.bias"),
-                r.cfg.experts, r.cfg.top_k, a.ids, a.weights);
+            r.launch_route(1, side, a.logits, r.store.f32(p + "exp_probs_b.bias"), a.ids, a.weights);
             check_launch();
         }
         void experts(Stream side, Scratch s) {
@@ -15922,9 +15948,7 @@ struct NanoRunner {
         }
         void combine(Stream side, Scratch s) {
             auto &a = arena(s);
-            moe_combine_rmsnorm_batch_kernel<<<1, 256, 0, side>>>(a.slots, nullptr, a.weights,
-                r.store.f32(p + "ffn_routed_norm.weight"), a.mixed,
-                r.cfg.latent, r.cfg.top_k, r.cfg.expert_scale, r.cfg.rms_eps);
+            r.launch_combine(1, side, a.slots, nullptr, a.weights, r.store.f32(p + "ffn_routed_norm.weight"), a.mixed);
             check_launch();
         }
         void latent_up(Stream side, Scratch s) {
@@ -18422,6 +18446,10 @@ inline int run_main(int argc, char **argv) {
     NanoRunner runner(set.cfg, ctx, use_graph, max_argmax_batch);
 #ifndef __HIPCC__
     if (!rot_lut_dir.empty()) runner.load_rot_lut_dir(rot_lut_dir);
+#else
+    runner.route_combine_fast = profile == "turbo" && set.cfg.experts == 512U && set.cfg.top_k == 10U &&
+                                set.cfg.latent == 768U && strix::envcfg::flag("STRIX_NANO_ROUTE_COMBINE_FAST", false) &&
+                                gfx1151_wave32();
 #endif
     runner.ep_rank = eff_ep_rank;
     runner.ep_world = eff_ep_world;
