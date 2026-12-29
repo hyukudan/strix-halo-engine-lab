@@ -124,6 +124,7 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #ifndef __HIPCC__
 #include "strix/spec/eagle3_gru_draft_cuda.cuh"
 #include "nano_host_draft.hpp"
+#include "strix/spec/eagle3_gru_factorized.cuh"
 #endif
 
 namespace strix::nemochonk::gguf_nano {
@@ -6732,14 +6733,16 @@ __global__ void hc_write_add_read_rmsnorm_batch_kernel(float *__restrict__ lanes
 
 __global__ void hc_read_batch_kernel(const float *__restrict__ lanes_b, const float *__restrict__ w,
                                      float *__restrict__ out_b, unsigned H, unsigned n_lanes,
-                                     unsigned out_stride = 0) {
+                                     unsigned out_stride = 0, bool capture_half = false) {
     const unsigned t = blockIdx.y;
     const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= H) return;
     const float *lanes = lanes_b + size_t(t) * n_lanes * H;
     float s = 0.f;
     for (unsigned i = 0; i < n_lanes; ++i) s += w[i] * lanes[size_t(i) * H + j];
-    out_b[size_t(t) * (out_stride ? out_stride : H) + j] = s;
+    // Training stores the collapsed taps as binary16 before FP32 fusion.
+    out_b[size_t(t) * (out_stride ? out_stride : H) + j] =
+        capture_half ? __half2float(__float2half_rn(s)) : s;
 }
 
 inline unsigned hc_write_blocks(unsigned H, unsigned n_lanes) {
@@ -10686,7 +10689,45 @@ struct LegacyGru {
     }
 };
 
+namespace v2 = strix::models::nemochonk::nano_draft_v2;
+struct FactorizedGru {
+    using Kernel = gru::Factorized<v2::Header::width, v2::Header::rank>;
+    gpu::Buffer<char> file;
+    gpu::Buffer<Kernel::State> state{1};
+    Kernel::View weights{};
+
+    explicit FactorizedGru(const std::filesystem::path& path) : file(std::filesystem::file_size(path)) {
+        std::ifstream in(path, std::ios::binary);
+        std::vector<char> bytes(file.n);
+        if (!in.read(bytes.data(), std::streamsize(bytes.size())))
+            throw std::runtime_error("short GRU V2 bundle");
+        const auto h = v2::load(bytes);
+        if (h.teacher_dim != gru::taps / 3 || h.vocab != gru::vocab || h.format != v2::Format::fp16)
+            throw std::invalid_argument("expected Nano FP16 GRU V2 bundle");
+        file.put(bytes);
+        auto matrix = [&](const std::string& name) {
+            return reinterpret_cast<const __half*>(file.p + h.tensors.at(name).offset);
+        };
+        auto scale = [&](const std::string& name) {
+            return reinterpret_cast<const float*>(file.p + h.tensors.at(name).offset);
+        };
+        for (unsigned j = 0; j < 3; ++j) weights.gain[j] = float(h.tap_mix[j]);
+        weights.pre = scale("fuse.0.weight");
+        weights.post = scale("fuse.2.weight");
+        weights.norm = scale("norm.weight");
+        weights.fusion = matrix("fuse.1.weight");
+        weights.embedding = matrix("embedding.weight");
+        weights.projection = matrix("project.weight");
+        for (unsigned j = 0; j < 2; ++j) {
+            const auto suffix = std::to_string(j);
+            weights.layers[j] = {matrix("decoder.weight_ih_l" + suffix), matrix("decoder.weight_hh_l" + suffix),
+                                 scale("decoder.bias_ih_l" + suffix), scale("decoder.bias_hh_l" + suffix)};
+        }
+    }
+};
+
 struct EagleDraft {
+    std::unique_ptr<FactorizedGru> factorized;
     gpu::Buffer<int> d_prev_token{1};
     gpu::Buffer<float> seed{gru::taps}, rows{5 * gru::taps};
     std::unique_ptr<LegacyGru> legacy;
@@ -10698,7 +10739,17 @@ struct EagleDraft {
 
     EagleDraft(const std::filesystem::path& path, bool dflash) : block(dflash) {
         using Host = strix::models::nemochonk::NanoHostDraft;
-        if (dflash || Host::is_v2(path)) {
+        const bool version2 = !dflash && Host::is_v2(path);
+        if (version2) {
+            std::ifstream in(path, std::ios::binary);
+            std::array<char, v2::header_bytes> header{};
+            if (!in.read(header.data(), header.size())) throw std::runtime_error("short GRU V2 header");
+            if (v2::parse_header(header, std::filesystem::file_size(path)).format == v2::Format::fp16) {
+                factorized = std::make_unique<FactorizedGru>(path);
+                return;
+            }
+        }
+        if (dflash || version2) {
             taps.resize(gru::taps);
             host = std::make_unique<Host>(path, dflash, gru::taps / 3, gru::vocab);
         } else {
@@ -15744,7 +15795,7 @@ struct NanoRunner {
             float *dst = verify ? eagle->rows.p : eagle->seed.p;
             hc_read_batch_kernel<<<dim3((cfg.hidden + 255) / 256, T - first), 256, 0, stream>>>(
                 pf.lanes->p + size_t(first) * cfg.hc_count * cfg.hidden,
-                store.f32("hc_head_read.weight"), dst + tap * cfg.hidden, cfg.hidden, cfg.hc_count, gru::taps);
+                store.f32("hc_head_read.weight"), dst + tap * cfg.hidden, cfg.hidden, cfg.hc_count, gru::taps, !eagle->legacy);
         });
     }
 
@@ -15757,6 +15808,15 @@ struct NanoRunner {
                                        cudaMemcpyDeviceToDevice, stream));
             mtp_inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.p, d_mtp_pos[5].p, 1U);
             forward_eagle(1, d_mtp_pos[5].p, true);
+            // GDP only snapshots non-final rows. The single anchor is final
+            // here but is the rollback point for a rejected first proposal.
+            for (const auto& [l, st] : gdp_state) {
+                const auto& sn = gdp_snaps.at(l);
+                gpu::check(cudaMemcpyAsync(sn.mem->p, st->memory.p, st->memory.n * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream));
+                gpu::check(cudaMemcpyAsync(sn.hist->p, st->history.p, st->history.n * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream));
+            }
             argmax_single_device(x_buf.p, d_batch_best_id.p);
         };
         if (use_graph) eagle->anchor_graph.launch(stream, body);
@@ -16356,7 +16416,12 @@ struct NanoRunner {
             return;
         }
         if (spec_timing) spec_timing->mark(0, stream);
-        if (eagle) {
+        if (eagle && eagle->factorized) {
+            auto& draft = *eagle->factorized;
+            FactorizedGru::Kernel::draft(draft.weights, draft.state.p, eagle->seed.p, eagle->d_prev_token.p,
+                                         reinterpret_cast<const int*>(d_token_id.p),
+                                         reinterpret_cast<int*>(d_draft_ids.p), K, stream);
+        } else if (eagle) {
             gru::fuse_3taps(eagle->legacy->weights, eagle->legacy->workspace.p, eagle->seed.p, stream);
             // Advance from hidden[t] with token[t] before drafting from the pending token.
             gru::gru_step(eagle->legacy->weights, eagle->legacy->workspace.p, eagle->d_prev_token.p, stream);

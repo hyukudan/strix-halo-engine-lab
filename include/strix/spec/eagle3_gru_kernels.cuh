@@ -67,14 +67,19 @@ static __global__ void project(Weights w, Workspace* a, const int* token) {
     if (!(threadIdx.x & 31)) a->gates[row] = s + (input ? w.bi : w.bh)[r];
 }
 
-static __global__ void update(Workspace* a) {
+template<int W>
+__device__ inline void update_hidden(float* hidden, const float* gates, const float* old) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    const float* x = a->gates + i;
-    const float* h = x + 3 * width;
+    const float* x = gates + i;
+    const float* h = x + 3 * W;
     float r = 1.f / (1.f + expf(-(x[0] + h[0])));
-    float z = 1.f / (1.f + expf(-(x[width] + h[width])));
-    float n = tanhf(x[2 * width] + r * h[2 * width]);
-    a->hidden[i] = n + z * (a->hidden[i] - n);
+    float z = 1.f / (1.f + expf(-(x[W] + h[W])));
+    float n = tanhf(x[2 * W] + r * h[2 * W]);
+    hidden[i] = n + z * (old[i] - n);
+}
+
+static __global__ void update(Workspace* a) {
+    update_hidden<width>(a->hidden, a->gates, a->hidden);
 }
 
 __device__ inline Candidate best(Candidate a, Candidate b) {
