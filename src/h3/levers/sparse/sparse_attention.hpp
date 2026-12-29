@@ -11,11 +11,8 @@
 //                                                          //   split == true: sa.run(q, k, vt, pitch, rows, keys, out, s)
 //     sa.end_forward(s);                                   // throws if any LUT contract violation was counted
 //
-// Model calls: count ONLY calls that run the DiT blocks: with FirstBlockCache, a reused call (blocks 1..
-// skipped) must NOT advance the dense-window counter - the runner calls begin_forward / end_forward only around
-// forwards that run the blocks, or calls abandon_forward() when FBC decides to reuse after block 0 (block 0's call
-// has already been made: layer 0 is a dense layer anyway). Dense layers: layers < dense_layers plus
-// Params::dense_layer_mask (e.g. layer_mask("39-42")).
+// FBC reuse still validates block 0 (which can be sparse), but does not advance the dense window.
+// Dense layers: layers < dense_layers plus Params::dense_layer_mask (e.g. layer_mask("39-42")).
 // Calls are counted in order: DiT layer = index of the split call within the forward. Every call of this identity uses
 // the lever cut 128 floor(S / 256) (two key blocks, canonical merge): dense calls (model call < dense_calls, layer <
 // dense_layers, or a degenerate shape) run dense K1 at that cut; the other calls run the router (router.hpp) + the sparse
@@ -29,6 +26,7 @@
 #include <vector>
 
 #include "h3/attn/attn.hpp"
+#include "h3/levers/sparse/forward_state.hpp"
 #include "h3/levers/sparse/attn_sparse.hpp"
 #include "h3/levers/sparse/router.hpp"
 
@@ -46,29 +44,35 @@ class SparseAttention {
 public:
     explicit SparseAttention(Params p = {}) : p_(p) {
         if (!(p.tau == p.tau)) throw std::invalid_argument("h3 sparse: tau NaN");
-        dev::check(hipMemset(lut_errors_.as<void>(), 0, sizeof(unsigned)), "memset");
+        begin_run();
     }
     SparseAttention(const SparseAttention&) = delete;
     SparseAttention& operator=(const SparseAttention&) = delete;
     const Params& params() const { return p_; }
     const SparseTelemetry& telemetry() const { return tele_; }
     void begin_run() {
-        call_ = 0;
-        in_forward_ = false;
+        // Run boundary: previous work is drained. Complete the reset before any non-default stream reads it.
+        state_.begin_run([&] {
+            dev::check(hipMemset(lut_errors_.as<void>(), 0, sizeof(unsigned)), "memset");
+            dev::check(hipStreamSynchronize(nullptr), "reset LUT errors");
+        });
+        pending_.clear();
         tele_ = SparseTelemetry{};
     }
     void begin_forward(std::uint32_t prefix_rows) {
-        if (in_forward_) throw std::logic_error("h3 sparse: begin_forward twice");
+        state_.begin_forward();
         P_ = prefix_rows;
         layer_ = 0;
-        in_forward_ = true;
         tele_.layer_density.clear();
         pending_.clear();
     }
-    void end_forward(hipStream_t s) {
-        if (!in_forward_) throw std::logic_error("h3 sparse: end_forward without begin_forward");
-        in_forward_ = false;
-        ++call_;
+    void end_forward(hipStream_t s, bool reused = false) {
+        state_.end_forward(reused, !pending_.empty(), [&] { validate_reports(s); });
+    }
+    std::uint32_t model_call() const { return state_.model_call(); }
+
+private:
+    void validate_reports(hipStream_t s) {
         // Each report pair is written by the scan(s). Copy the pages
         // once per forward alongside the existing LUT violation check.
         host_.resize(pending_.size());
@@ -90,22 +94,17 @@ public:
             tele_.layer_density[pending_[i].layer] = density;
         }
     }
-    // FBC reuse after block 0: close the forward WITHOUT advancing the model-call counter.
-    void abandon_forward() {
-        if (!in_forward_) throw std::logic_error("h3 sparse: abandon_forward without begin_forward");
-        in_forward_ = false;
-    }
-    std::uint32_t model_call() const { return call_; }
 
+public:
     void run(const std::uint16_t* q, const std::uint16_t* k, const std::uint16_t* vt, std::uint64_t vt_pitch, std::uint32_t rows, std::uint32_t keys,
         std::uint16_t* out, hipStream_t s, unsigned* bound_rows = nullptr) {
-        if (!in_forward_) throw std::logic_error("h3 sparse: run outside begin_forward / end_forward");
+        if (!state_.active()) throw std::logic_error("h3 sparse: run outside begin_forward / end_forward");
         if (rows != keys) throw std::invalid_argument("h3 sparse: one node only (rows == keys)");
         const Geometry g = geometry(keys, P_);
         const std::uint32_t layer = layer_++;
         constexpr std::uint64_t W = static_cast<std::uint64_t>(kHeads) * kDim;
         const attn::Queries qq{q, kDim, W, rows, kHeads, kDim};
-        if (!sparse_call(p_, g, call_, layer)) {
+        if (!sparse_call(p_, g, model_call(), layer)) {
             const attn::KeyBlock blk{k, vt, kDim, W, kDim * vt_pitch, vt_pitch, keys};
             attn::launch_fused_single(qq, blk, attn::Output{out, nullptr, W, bound_rows}, s);
             ++tele_.dense_calls;
@@ -144,8 +143,8 @@ public:
 
 private:
     Params p_;
-    std::uint32_t P_ = 0, layer_ = 0, call_ = 0;
-    bool in_forward_ = false;
+    std::uint32_t P_ = 0, layer_ = 0;
+    ForwardState state_;
     SparseTelemetry tele_;
     dev::Buf lut_errors_{sizeof(unsigned)}, kc_, qbar_, st_, mv_, thr_, part_;
     DeviceLut lut_[2];
