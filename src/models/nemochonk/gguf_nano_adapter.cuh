@@ -131,10 +131,12 @@ namespace gpu = exec::gpu_rows;
 namespace iu4_screen = strix::core::iu4_screen::device;
 namespace sf = weight::scalar_float;
 
+#ifndef __HIPCC__
 inline bool iu4_gdp6_retile_enabled() {
     static const bool enabled = strix::envcfg::flag("STRIX_NANO_IU4_GDP6_RETILE", false);
     return enabled;
 }
+#endif
 using Byte = std::uint8_t;
 using Clock = std::chrono::steady_clock;
 
@@ -693,8 +695,8 @@ inline bool is_gfx1151_wave32() {
 }
 
 inline bool use_iu4_retile(unsigned bm, unsigned k) {
-    static const bool enabled = strix::envcfg::flag("STRIX_NANO_IU4_DENSE_RETILE", false);
-    return enabled && (bm == 1 || bm == 4) && k != 0 && k % 64U == 0 && is_gfx1151_wave32();
+    static const auto policy = nano_launch::width_policy("STRIX_NANO_IU4_DENSE_RETILE");
+    return k != 0 && k % 64U == 0 && policy.retile(bm, is_gfx1151_wave32());
 }
 
 // Shared row-group dispatcher for Wave32 NT SoA IU4 g64 GEMV/GEMM (BM in {1, 2, 3, 4, 6, 8}).
@@ -2922,6 +2924,9 @@ struct CublasCtx {
     hipblasHandle_t moe_handles[kMoeStreams]{};
     hipStream_t moe_streams[kMoeStreams]{};
     // Grouped BLAS can fork independently at 16 rows, including during capture.
+    const nano_launch::WidthPolicy shexp_policy =
+        nano_launch::width_policy("STRIX_NANO_SHARED_FFN_OVERLAP_ALL");
+    const bool shexp_gfx1151 = is_gfx1151_wave32();
     hipStream_t shexp_stream{};
     hipEvent_t shexp_fork{}, shexp_join{};
     hipEvent_t moe_fork_ev{}, moe_join_ev[kMoeStreams]{};
@@ -2949,7 +2954,7 @@ struct CublasCtx {
             gpu::check(hipEventCreateWithFlags(&moe_join_ev[i], hipEventDisableTiming));
         }
         gpu::check(hipEventCreateWithFlags(&moe_fork_ev, hipEventDisableTiming));
-        if (strix::envcfg::flag("STRIX_NANO_SHARED_FFN_OVERLAP_ALL", false)) {
+        if (shexp_policy.extra_overlap(16U, shexp_gfx1151)) {
             gpu::check(hipStreamCreateWithFlags(&shexp_stream, hipStreamNonBlocking));
             gpu::check(hipEventCreateWithFlags(&shexp_fork, hipEventDisableTiming));
             gpu::check(hipEventCreateWithFlags(&shexp_join, hipEventDisableTiming));
@@ -12963,14 +12968,15 @@ struct NanoRunner {
         const bool gdp_iu4 = gdp_all_same && (gdp_dt == GgmlType::IU4_G64_SOA);
         auto try_paired = [&](auto bm_tag, unsigned bytes) {
             // Even GH keeps every projection boundary on a row pair.
-            if (!gdp_iu4 || !cfg.hidden || (GH & 1U) || (cfg.hidden & 63U) || !iu4_gdp6_retile_enabled())
+            if (!gdp_iu4 || !cfg.hidden || (GH & 1U) || (cfg.hidden & 63U))
                 return false;
-#ifdef __HIPCC__
-            if (!gfx1151_wave32()) return false;
-#else
-            if (!bytes) return false;
-#endif
             constexpr int bm = decltype(bm_tag)::value;
+#ifdef __HIPCC__
+            static const auto policy = nano_launch::width_policy("STRIX_NANO_IU4_GDP6_RETILE");
+            if (!policy.retile(bm, gfx1151_wave32())) return false;
+#else
+            if (!bytes || !iu4_gdp6_retile_enabled()) return false;
+#endif
             const strix::core::iu4_gdp6::Views views{{
                 {store.req(p + "attn_q.weight").dev->p, pf.gdp_q->p, GH * 128},
                 {store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, GH * 384},
@@ -14058,7 +14064,8 @@ struct NanoRunner {
 #if defined(__HIPCC__) && defined(STRIX_NANO_HAS_BLAS)
         static const bool overlap = strix::envcfg::flag("STRIX_NANO_SHARED_FFN_OVERLAP", true);
         if (strix::nemochonk::nano_launch::shared_ffn_overlap(
-                T, multislot, multislot_verify2, ep_world, masked_decode_bm, overlap, cublas.shexp_stream != nullptr)) {
+                T, multislot, multislot_verify2, ep_world, masked_decode_bm, overlap,
+                cublas.shexp_policy.extra_overlap(T, cublas.shexp_gfx1151))) {
             const auto &su = store.req(p + "ffn_up_shexp.weight");
             const auto &sd = store.req(p + "ffn_down_shexp.weight");
             if (su.dtype == GgmlType::IU4_G64_SOA && sd.dtype == GgmlType::IU4_G64_SOA) {

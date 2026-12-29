@@ -35,12 +35,28 @@ void rejects(F fn) {
 int main() {
     for (const char* value : {"", "0", "1"}) {
         for (auto name : {"STRIX_NANO_GDP_FUSE_VERIFY", "STRIX_NANO_EP2_GRAPH_T8", "STRIX_NANO_COPY_NGRAM",
-                          "STRIX_NANO_HTTP_K1"}) {
+                          "STRIX_NANO_HTTP_K1", "STRIX_NANO_IU4_DENSE_RETILE", "STRIX_NANO_IU4_GDP6_RETILE",
+                          "STRIX_NANO_SHARED_FFN_OVERLAP_ALL"}) {
 #ifdef _WIN32
             if (_putenv_s(name, value)) throw std::runtime_error(name);
 #else
             if (*value ? setenv(name, value, 1) : unsetenv(name)) throw std::runtime_error(name);
 #endif
+        }
+        const bool forced = *value == '1';
+        const bool automatic = !*value;
+        const auto extra = width_policy("STRIX_NANO_SHARED_FFN_OVERLAP_ALL");
+        for (bool gfx : {false, true}) {
+            for (unsigned rows : {0U, 1U, 2U, 4U, 8U, 16U, 32U}) {
+                const bool expected = rows == 4U || (automatic && gfx && rows == 16U) ||
+                                      (forced && (rows == 1U || rows == 8U || rows == 16U));
+                if (shared_ffn_overlap(rows, true, false, 1, 0, true, extra.extra_overlap(rows, gfx)) != expected)
+                    throw std::runtime_error("shared FFN width");
+                for (auto key : {"STRIX_NANO_IU4_DENSE_RETILE", "STRIX_NANO_IU4_GDP6_RETILE"}) {
+                    const bool retile = gfx && ((rows == 4U && (automatic || forced)) || (rows == 1U && forced));
+                    if (width_policy(key).retile(rows, gfx) != retile) throw std::runtime_error(key);
+                }
+            }
         }
         assert(strix::envcfg::nano_http_k1() == (*value == '1'));
         const bool enabled = *value != '0';
