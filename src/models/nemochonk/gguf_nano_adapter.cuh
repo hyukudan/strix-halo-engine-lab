@@ -6671,14 +6671,15 @@ __global__ void hc_write_add_read_rmsnorm_batch_kernel(float *__restrict__ lanes
 }
 
 __global__ void hc_read_batch_kernel(const float *__restrict__ lanes_b, const float *__restrict__ w,
-                                     float *__restrict__ out_b, unsigned H, unsigned n_lanes) {
+                                     float *__restrict__ out_b, unsigned H, unsigned n_lanes,
+                                     unsigned out_stride = 0) {
     const unsigned t = blockIdx.y;
     const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= H) return;
     const float *lanes = lanes_b + size_t(t) * n_lanes * H;
     float s = 0.f;
     for (unsigned i = 0; i < n_lanes; ++i) s += w[i] * lanes[size_t(i) * H + j];
-    out_b[size_t(t) * H + j] = s;
+    out_b[size_t(t) * (out_stride ? out_stride : H) + j] = s;
 }
 
 inline unsigned hc_write_blocks(unsigned H, unsigned n_lanes) {
@@ -7546,7 +7547,8 @@ __global__ void gdp_conv_silu_batch_kernel(float *__restrict__ history, const fl
 #pragma unroll
         for (int t = 0; t < TCONV; ++t) a = fmaf(p[t], w[t], a);
         x_conv_b[size_t(tok) * heads * W + c] = a / (1.f + expf(-a));
-        if (snap_hist) {
+        // Full acceptance keeps live history. Only partial prefixes roll back.
+        if (snap_hist && tok + 1U < n_tok) {
             float *dh = snap_hist + size_t(tok) * snap_stride_hist + c * TCONV;
 #pragma unroll
             for (int t = 0; t < TCONV; ++t) dh[t] = p[t];
@@ -12546,7 +12548,12 @@ struct NanoRunner {
                         static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
                 else if (T == 4) {
                     const unsigned s4 = smem_for(4);
-                    if (s4 > 0U) {
+                    if (k == 12288U) {
+                        // Keep the two BM=2 launches' half2 arithmetic and lane order.
+                        constexpr unsigned bytes = 4U * 64U * 17U * unsigned(sizeof(__half2));
+                        matmat_iu4_g64_soa_ktiled_cuda_kernel<8, 4, 64><<<(rows + 7) / 8, 256, bytes, stream>>>(
+                            static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
+                    } else if (s4 > 0U) {
                         ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, 4>, s4);
                         matmat_iu4_g64_soa_cuda_kernel<16, 4><<<(rows + 15) / 16, 512, s4, stream>>>(
                             static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
@@ -15543,12 +15550,11 @@ struct NanoRunner {
         forward_batch_device_impl(T, base, verify, false, false, [&](unsigned l) {
             if (l != 2 && l != 20 && l != 39) return;
             const unsigned tap = l == 2 ? 0 : l == 20 ? 1 : 2;
-            for (unsigned r = verify ? 0 : T - 1; r < T; ++r) {
-                float *dst = verify ? eagle->rows.p + r * gru::taps : eagle->seed.p;
-                hc_read_batch_kernel<<<(cfg.hidden + 255) / 256, 256, 0, stream>>>(
-                    pf.lanes->p + size_t(r) * cfg.hc_count * cfg.hidden,
-                    store.f32("hc_head_read.weight"), dst + tap * cfg.hidden, cfg.hidden, cfg.hc_count);
-            }
+            const unsigned first = verify ? 0U : T - 1U;
+            float *dst = verify ? eagle->rows.p : eagle->seed.p;
+            hc_read_batch_kernel<<<dim3((cfg.hidden + 255) / 256, T - first), 256, 0, stream>>>(
+                pf.lanes->p + size_t(first) * cfg.hc_count * cfg.hidden,
+                store.f32("hc_head_read.weight"), dst + tap * cfg.hidden, cfg.hidden, cfg.hc_count, gru::taps);
         });
     }
 
