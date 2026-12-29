@@ -54,13 +54,15 @@ STRIX_SCREEN_HD inline double estimate(int correlation, Stats w, Stats x) {
 }
 
 STRIX_SCREEN_HD inline double upper(int correlation, Stats w, Stats x) {
-    // Triangle bound on ||w_hat||. With finite float inputs and FP16
+    // The mean-magnitude projection has norm <= ||w||. With finite float inputs and FP16
     // scales all nonzero products fit in normal binary64. 1e-9 covers
     // rotation, residual/norm and dot rounding (each sum <=5632 terms,
     // gamma_5632 < 7e-13). Requires IEEE arithmetic without fast math.
-    return estimate(correlation, w, x) +
-           0.5 * (w.residual * x.norm + (w.norm + w.residual) * x.residual) +
-           1e-9 * w.norm * x.norm;
+    const double product = w.norm * x.norm;
+    const double projected = estimate(correlation, w, x) +
+                             0.5 * (w.residual * x.norm + w.norm * x.residual);
+    // The residual expansion can exceed even the unprojected Cauchy bound.
+    return (projected < 0.5 * product ? projected : 0.5 * product) + 1e-9 * product;
 }
 
 template<unsigned N>

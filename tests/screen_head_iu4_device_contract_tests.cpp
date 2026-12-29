@@ -1,4 +1,5 @@
 #include "strix/core/screen_head_iu4_device.cuh"
+#include "strix/core/iu4_screen_device.cuh"
 #include <type_traits>
 
 using namespace strix::core::screen_head_iu4;
@@ -89,7 +90,51 @@ static void selection() {
     check(limit == excluded);
 }
 
+static void certificates() {
+    // Equal adjacent coordinates make half the H2 magnitudes zero.
+    // The old residual expansion rejected all eight correct shortlists.
+    std::vector<std::uint8_t> codes(257 * width / 2, 0x11);
+    std::vector<std::uint16_t> scales(257 * width / 64, 0x3c00);
+    std::fill_n(scales.begin(), width / 64, 0x3e00); // 1.5
+    ScreenHead head(codes, scales);
+    std::vector<float> x(width * max_rows);
+    for (unsigned t = 0; t < max_rows; ++t)
+        std::fill_n(x.begin() + t * width, width, float(t + 1));
+    const auto results = head.run(x);
+    unsigned certified = 0;
+    for (unsigned t = 0; t < max_rows; ++t) {
+        const double scale = t + 1;
+        const double best = 1.5 * width * scale;
+        const double old = (0.5 + std::sqrt(2.0) + 0.5) * prefix * scale + tail * scale;
+        check(needs_scan(true, best, width * scale, old, 0));
+        check(results[t].id == 0 && results[t].score == best);
+        Plane<prefix> signs{};
+        Plane<tail> suffix{};
+        const auto w = rotate([](unsigned) { return 1.0; }, signs);
+        const auto v = rotate([](unsigned) { return 1.0; }, suffix);
+        const auto query = [scale](unsigned) { return scale; };
+        const auto a = rotate(query, signs);
+        const auto b = rotate(query, suffix);
+        const double omitted = upper(prefix, w, a) + 0.500000001 * v.norm * b.norm +
+                               impl::fp32_error<width>(w, v, a, b);
+        const double floor = best - 1.5 * impl::fp32_error<width>(w, v, a, b);
+        certified += !results[t].exhaustive && !impl::full_mask(floor, omitted);
+    }
+    check(certified == max_rows);
+    const Stats a{1, 64, 1}, b{1, 32, 1};
+    const double pad = impl::fp32_error<width>(a, b, a, b);
+    check(pad > 0 && !impl::full_mask(100 - pad, 50 + pad));
+    check(impl::full_mask(100 - pad, 100 + pad));
+    check(impl::full_mask(1, 1) && impl::full_mask(1, -dev::empty));
+    check(impl::full_mask(std::numeric_limits<double>::quiet_NaN(), 0));
+    unsigned mask[] = {1, unsigned(impl::full_mask(1, 2)), 1, 0};
+    check(strix::core::iu4_screen::device::score_row(mask, 1, 2));
+    mask[1] = unsigned(impl::full_mask(3, 2));
+    check(!strix::core::iu4_screen::device::score_row(mask, 1, 2));
+}
+
 int main() {
+    certificates();
     for (unsigned t = 1; t <= max_rows; ++t) check(dev::admits(t, {}));
     check(!dev::admits(0, {}) && !dev::admits(9, {}) && !dev::admits(1, {257, 1}));
     check(!dev::admits(1, {1, 0}) && !dev::admits(1, {1, 2}));
