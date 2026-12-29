@@ -193,15 +193,26 @@ template <class P> __global__ __launch_bounds__(1024) void scan_kernel(Args<P> p
     }
     if (tid == 0) count[E] = p.rows;
     __syncthreads();
-    if (tid == 0) {
-        unsigned n = 0;
-        for (unsigned x = 0; x <= E; ++x) {
-            start[x] = n;
-            p.off[x] = n;
-            n += count[x];
+    const unsigned lane = tid & 31U, wave = tid >> 5U;
+    for (unsigned base = 0; base <= E; base += 1024U) {
+        const unsigned x = base + tid, waves = (E - base) / 32U + 1U;
+        const unsigned value = x <= E ? count[x] : 0U;
+        const unsigned sum = STRIX_DEVICE_PLAN_WAVE_SCAN(value, lane);
+        // Borrow this tile's first start entries for wave totals, then exclusive wave offsets.
+        if (lane == 31U && wave < waves) start[base + wave] = sum;
+        __syncthreads();
+        if (wave == 0) {
+            const unsigned total = lane < waves ? start[base + lane] : 0U;
+            const unsigned prefix = STRIX_DEVICE_PLAN_WAVE_SCAN(total, lane);
+            const unsigned carry = base ? start[base - 1U] + count[base - 1U] : 0U;
+            if (lane < waves) start[base + lane] = carry + prefix - total;
         }
+        __syncthreads();
+        const unsigned offset = x <= E ? start[base + wave] + sum - value : 0U;
+        __syncthreads(); // All waves must read their offsets before start is reused.
+        if (x <= E) start[x] = p.off[x] = offset;
+        __syncthreads();
     }
-    __syncthreads();
     P::finish(p, count, start);
 }
 
