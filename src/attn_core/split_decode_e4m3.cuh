@@ -1,6 +1,7 @@
 #pragma once
 #include "attn_core/alpha_skip_pv_share.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/attn/splitkv_merge.hpp"
 #include "strix/attn/splitkv_schedule.hpp"
 #include <type_traits>
 #include "strix/weight/formats/scalar_float.hpp"
@@ -397,10 +398,7 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_d256_kernel(
             partial_m[ml_idx] = -sf::u2f(0x7f800000U);
             partial_l[ml_idx] = 0.0f;
         }
-        if (wid == 0U) {
-            reinterpret_cast<float4*>(partial_o + o_base + lane * 8U)[0] = make_float4(0.f, 0.f, 0.f, 0.f);
-            reinterpret_cast<float4*>(partial_o + o_base + lane * 8U)[1] = make_float4(0.f, 0.f, 0.f, 0.f);
-        }
+        // Zero mass excludes this split from every partial_o read.
         return;
     }
 
@@ -544,15 +542,11 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_mqa_g4_d256_ker
 #pragma unroll
         for (unsigned g = 0U; g < kMqaGroup; ++g) {
             const size_t ml_idx = (size_t(tok) * attn_heads + (h0 + g)) * num_splits + s;
-            const size_t o_base = ml_idx * kHeadDim;
             if (tid == 0U) {
                 partial_m[ml_idx] = -sf::u2f(0x7f800000U);
                 partial_l[ml_idx] = 0.0f;
             }
-            if (wid == 0U) {
-                reinterpret_cast<float4*>(partial_o + o_base + lane * 8U)[0] = make_float4(0.f, 0.f, 0.f, 0.f);
-                reinterpret_cast<float4*>(partial_o + o_base + lane * 8U)[1] = make_float4(0.f, 0.f, 0.f, 0.f);
-            }
+            // Zero mass excludes this split from every partial_o read.
         }
         return;
     }
@@ -720,19 +714,15 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_merge_d256_kern
         if (sl[s] > 0.0f) gm = fmaxf(gm, sm[s]);
     }
 
-    float gl = 0.0f;
-    float go = 0.0f;
-    for (unsigned s = 0U; s < num_splits; ++s) {
-        const float ls = sl[s];
-        if (ls > 0.0f) {
-            const float sc = __expf(sm[s] - gm);
-            gl += ls * sc;
-            go = fmaf(partial_o[o_base + size_t(s) * kHeadDim + col], sc, go);
-        }
-    }
+    // Other waves may still be reading sm for gm. Publish separately.
+    static_assert(MaxSplits <= kThreadsPerBlock);
+    __shared__ float coeff[MaxSplits];
+    if (col < num_splits && sl[col] > 0.0f)
+        coeff[col] = __expf(sm[col] - gm);
+    __syncthreads();
 
     float* out = out_b + size_t(tok) * attn_heads * kHeadDim + h * kHeadDim;
-    out[col] = go / gl;
+    out[col] = attn::merge_splitkv_column<kHeadDim>(sl, coeff, partial_o + o_base + col, num_splits);
 }
 
 #if defined(__CUDACC__) || defined(__HIPCC__)

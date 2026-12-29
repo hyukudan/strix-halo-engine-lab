@@ -1,8 +1,11 @@
+#include "strix/attn/splitkv_merge.hpp"
 #include "strix/attn/splitkv_schedule.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <limits>
 
@@ -47,9 +50,47 @@ void check(unsigned n, unsigned splits) {
     }
     if (!(std::abs(go / gl - numerator / denominator) < 2e-6)) std::abort();
 }
+
+void check_merge(unsigned n, unsigned splits) {
+    constexpr unsigned dim = 256;
+    constexpr float poison = std::numeric_limits<float>::quiet_NaN();
+    std::array<float, 32> maxima, mass{}, coeff;
+    std::array<float, 32 * dim> partial_o;
+    maxima.fill(-std::numeric_limits<float>::infinity());
+    coeff.fill(poison);
+    partial_o.fill(poison);
+
+    const unsigned chunk = (n + splits - 1U) / splits;
+    for (unsigned s = 0; s < splits && s * chunk < n; ++s) {
+        maxima[s] = float((s * 13U) % 17U) * 0.25f;
+        mass[s] = float(std::min(chunk, n - s * chunk));
+        for (unsigned col = 0; col < dim; ++col)
+            partial_o[s * dim + col] = float((s * 29U + col * 7U) % 101U) - 50.0f;
+    }
+    const float gm = *std::max_element(maxima.begin(), maxima.begin() + splits);
+    for (unsigned s = 0; s < splits; ++s)
+        if (mass[s] > 0.0f) coeff[s] = std::exp(maxima[s] - gm);
+
+    for (unsigned col = 0; col < dim; ++col) {
+        // Original per-column merge, recomputing each live coefficient.
+        float gl = 0.0f, go = 0.0f;
+        for (unsigned s = 0; s < splits; ++s) {
+            if (mass[s] == 0.0f) continue;
+            const float sc = std::exp(maxima[s] - gm);
+            gl += mass[s] * sc;
+            go = std::fma(partial_o[s * dim + col], sc, go);
+        }
+        const float actual = strix::attn::merge_splitkv_column<dim>(
+            mass.data(), coeff.data(), partial_o.data() + col, splits);
+        if (!std::isfinite(actual) || std::bit_cast<std::uint32_t>(actual) != std::bit_cast<std::uint32_t>(go / gl))
+            std::abort();
+    }
+}
 }  // namespace
 
 int main() {
+    for (unsigned n : {1U, 31U, 33U})
+        for (unsigned splits : {4U, 8U, 16U, 32U}) check_merge(n, splits);
     static_assert(decode_splits(16384U) == 32U);
     check(16384U, decode_splits(16384U));
     for (unsigned n : {1U, 7U, 183U, 256U, 257U, 512U, 513U, 1024U, 1025U, 4095U})
