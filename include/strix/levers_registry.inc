@@ -1688,6 +1688,7 @@
 {"STRIX_NANO_T16_FP8", "text", "site", "unclassified", ""},
 {"STRIX_NANO_WMMA_DECODE", "flag", "off", "unclassified", ""},
 {"STRIX_NANO_WY_MALL_CHUNK", "flag", "off", "unclassified", ""},
+{"STRIX_NANO_WY_SPLIT2", "flag", "off", "unclassified", ""},
 {"STRIX_NEMOCHONK_RESIDENCY", "text", "site", "unclassified", "docs/engine/memory/tierstream-residency.md"},
 {"STRIX_PAGED_ATTN_METADATA", "flag", "on", "unclassified", ""},
 {"STRIX_PAGED_KV_FUSED_STORE", "flag", "on", "unclassified", ""},

@@ -217,6 +217,7 @@ Removal candidates, not proven dead.
 - `STRIX_NANO_PIPELINE_PIECES`
 - `STRIX_NANO_T16_FP8`
 - `STRIX_NANO_WY_MALL_CHUNK`
+- `STRIX_NANO_WY_SPLIT2`
 - `STRIX_PAGED_KV_FUSED_STORE`
 - `STRIX_PAIR_FAILURE_NOTICE`
 - `STRIX_PAIR_PREFILL_WARMUP`
@@ -2000,6 +2001,7 @@ Removal candidates, not proven dead.
 | `STRIX_NANO_T16_FP8` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_WMMA_DECODE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_WY_MALL_CHUNK` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_NANO_WY_SPLIT2` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_NEMOCHONK_RESIDENCY` | text | site | unclassified | `docs/engine/memory/tierstream-residency.md` |
 | `STRIX_PAGED_ATTN_METADATA` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PAGED_KV_FUSED_STORE` | flag | on | unclassified | **UNDOCUMENTED** |
