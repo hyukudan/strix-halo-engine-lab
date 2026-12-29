@@ -206,6 +206,9 @@ public:
                           float accum_scale,
                           const float* d_wts,
                           Stream stream) {
+#if defined(STRIX_NANO_NO_FLASH_ROT_LUT)
+        throw std::runtime_error("Flash rot-lut unavailable in Linux HIP Nano builds");
+#else
         if (top_k > scratch_top_k_) reserve_scratch(top_k);
         map_ep_slots_kernel<<<(top_k + 31U) / 32U, 32U, 0, stream>>>(
             d_routed_ids, first_expert_, expert_count_, top_k, local_ids_, local_mask_);
@@ -231,6 +234,7 @@ public:
                          {d_y_slots, y_n}, w2_pairs, stream);
         scale_slots_kernel<<<static_cast<unsigned>((y_n + 255U) / 256U), 256U, 0, stream>>>(
             d_y_slots, local_mask_, d_wts, top_k, latent_, accum_scale);
+#endif
     }
 
 private:
@@ -278,6 +282,7 @@ private:
         scratch_top_k_ = top_k;
     }
 
+#if !defined(STRIX_NANO_NO_FLASH_ROT_LUT)
     void dispatch_stage(const core::rot_lut325::StageA8Launch& args, Stream stream) {
 #if defined(__HIPCC__)
         switch (bits_) {
@@ -362,6 +367,8 @@ private:
         }
 #endif
     }
+
+#endif
 
     Bits bits_ = Bits::b325;
     std::uint32_t first_expert_ = 0;

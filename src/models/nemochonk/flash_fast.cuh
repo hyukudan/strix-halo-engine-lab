@@ -2865,6 +2865,7 @@ private:
     std::vector<std::unique_ptr<rot_lut::device::RotLutResidentLayer>> rot_lut_slots_;
     unsigned n_compact_ = 0;
 
+public:
     void load_rot_lut_experts(const std::vector<std::string> &layer_paths, unsigned max_top_k = kTopK) {
         if (layer_paths.size() < 36U)
             throw std::invalid_argument("flash_fast: load_rot_lut_experts requires 36 layer files");
@@ -2879,6 +2880,7 @@ private:
         std::fprintf(stderr, "flash-fast rank %u/%u: loaded 36 opt-in rot-lut expert layers (%.3f GiB)\n",
                      rank_, world_, double(total_bytes) / (1024.0 * 1024.0 * 1024.0));
     }
+private:
 
     // Optional MTP drafter + BM<=8 verify/multi-slot buffers
     std::unique_ptr<FastMTP> mtp_;
