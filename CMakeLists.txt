@@ -5829,6 +5829,11 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-serial-request-tests)
     add_test(NAME strix-serial-request-tests COMMAND strix-serial-request-tests)
 
+    add_executable(strix-serving-slot-lifecycle-tests tests/serving_slot_lifecycle_tests.cpp)
+    target_include_directories(strix-serving-slot-lifecycle-tests PRIVATE include)
+    strix_target_warnings(strix-serving-slot-lifecycle-tests)
+    add_test(NAME strix-serving-slot-lifecycle-tests COMMAND strix-serving-slot-lifecycle-tests)
+
     add_executable(strix-serial-prefix-lifecycle-tests tests/serial_prefix_lifecycle_tests.cpp)
     target_link_libraries(strix-serial-prefix-lifecycle-tests PRIVATE strix_core)
     strix_target_warnings(strix-serial-prefix-lifecycle-tests)
