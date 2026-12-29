@@ -56,8 +56,19 @@ function(strix_apply_target_warnings target)
     endif()
 endfunction()
 
+set(strix_hip_rot_lut_a8_sources
+    src/hip_rot_lut325_launcher.hip src/hip_rot_lut275_launcher.hip src/hip_rot_lut225_launcher.hip)
 if(STRIX_REFERENCE_TESTS_ONLY)
     include(cmake/StrixReferenceTests.cmake)
+    # The isolated runner returns before the full strix_hip_rot_lut library is defined.
+    if(STRIX_NEMOCHONK_HIP AND TARGET strix-nemochonk-run)
+        add_library(strix_hip_rot_lut_a8 STATIC ${strix_hip_rot_lut_a8_sources})
+        target_include_directories(strix_hip_rot_lut_a8 PRIVATE src include)
+        set_target_properties(strix_hip_rot_lut_a8 PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON)
+        target_compile_options(strix_hip_rot_lut_a8 PRIVATE
+            -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
+        target_link_libraries(strix-nemochonk-run PRIVATE strix_hip_rot_lut_a8)
+    endif()
     return()
 endif()
 
@@ -6554,7 +6565,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     # wave32 / denormal options and the HIP platform macros apply to both sources.
     set_source_files_properties(src/hip_hybrid_rot_lut_overlay.cpp PROPERTIES LANGUAGE HIP)
     add_library(strix_hip_rot_lut STATIC src/hip_rot_lut_launcher.hip src/hip_rot_lut_binding.hip
-        src/hip_rot_lut325_launcher.hip src/hip_rot_lut275_launcher.hip src/hip_rot_lut225_launcher.hip
+        ${strix_hip_rot_lut_a8_sources}
         src/hip_hybrid_rot_lut_overlay.cpp)
     target_include_directories(strix_hip_rot_lut PUBLIC src include PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
     target_compile_options(strix_hip_rot_lut PRIVATE
