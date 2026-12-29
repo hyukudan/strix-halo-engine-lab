@@ -15600,7 +15600,22 @@ struct NanoRunner {
                                 static_cast<unsigned long long>(diff.left),
                                 static_cast<unsigned long long>(diff.right),
                                 diff.first == diff.size ? -1LL : static_cast<long long>(diff.first));
+                            if constexpr (sizeof(a[0]) == 2) {
+                                if (diff.first == diff.size) return;
+                                const size_t first = diff.first / sizeof(a[0]);
+                                size_t changed = 0, tiny = 0;
+                                for (size_t i = first; i < ref.n; ++i) {
+                                    if (a[i] == b[i]) continue;
+                                    ++changed;
+                                    if (((a[i] | b[i]) & 0x7c00U) == 0) ++tiny;
+                                }
+                                const size_t width = ref.n / rows;
+                                std::fprintf(stderr, "nano-moe stage=%s row=%zu col=%zu REGW=%04x B17=%04x "
+                                    "changed=%zu both_zero_or_subnormal=%zu\n", stage, first / width,
+                                    first % width, unsigned(a[first]), unsigned(b[first]), changed, tiny);
+                            }
                         };
+                        dump("up.z16", *pf.moe_z_bf16, ref_z);
                         dump("up.act16", *pf.moe_act_bf16, ref_act);
                         dump("down.moe_slots", *pf.moe_slots, ref_slots);
                     }

@@ -94,6 +94,15 @@ STRIX_REGW_HD constexpr unsigned row(unsigned f, unsigned tid, unsigned i) {
     return 16 * f + 2 * i + ((tid >> 4) & 1);
 }
 
+// F7 owns 97..112 rows. Only its last fragment can need a store mask.
+// Keep the expensive Up activation outside lane-dependent branches for rows 0..95.
+template<unsigned Bucket, bool Up>
+STRIX_REGW_HD constexpr bool store_row(unsigned r, unsigned rows) {
+    if constexpr (Up && Bucket == 7)
+        if (r < (Bucket - 1) * moe::var16::fragment) return true;
+    return r < rows;
+}
+
 using b17::decode_word;
 using b17::table_range;
 // Match B17Ops scalar +0 for nibble 8 at exponents 114 and 140.
@@ -250,7 +259,7 @@ __global__ __launch_bounds__(256, wave_floor(Bucket, relax_large_tiles)) void ge
 #pragma unroll
             for (unsigned i = 0; i < 8; ++i) {
                 const unsigned r = row(f, tid, i);
-                if (r < tile.rows)
+                if (store_row<Bucket, Up>(r, tile.rows))
                     Ops::template store<Up>(out, std::size_t(tile.first + r) * n + base +
                         column(tid & ~16U, j), acc[f][j][i], clamp);
             }

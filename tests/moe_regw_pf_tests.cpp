@@ -254,6 +254,17 @@ int main() {
     static_assert(!admitted(512, max_slots + 1) && !admitted(65536, 1));
     static_assert(max_slots == 131072);
     for (unsigned f = 1; f <= buckets; ++f) check(parts(f) == 1);
+    for (unsigned rows = 97; rows <= 112; ++rows) {
+        const auto tile = strix::moe::var16::next(0, 0, rows);
+        check(tile.fragments() == 7);
+        for (unsigned tid = 0; tid < 32; ++tid)
+            for (unsigned f = 0; f < 7; ++f)
+                for (unsigned i = 0; i < 8; ++i) {
+                    const unsigned r = row(f, tid, i);
+                    check(store_row<7, true>(r, rows) == (r < rows));
+                    check(store_row<7, false>(r, rows) == (r < rows));
+                }
+    }
     verify_unpack();
     verify_group();
     for (unsigned slots : {65535U, 65536U, 81300U, 81920U, 131072U}) verify_slots(slots);
