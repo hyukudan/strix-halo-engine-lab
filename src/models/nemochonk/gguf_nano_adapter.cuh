@@ -24,8 +24,8 @@
 #include "core/act_q8_1.cuh"
 #ifndef __HIPCC__
 #include "cuda/core/gdp_prepare.cuh"
-#include "strix/core/iu4_gdp6.cuh"
 #endif
+#include "strix/core/iu4_gdp6.cuh"
 #include "core/screened_head.hpp"
 #include "strix/core/iu4_screen_device.cuh"
 #ifdef __HIPCC__
@@ -128,6 +128,11 @@ namespace strix::nemochonk::gguf_nano {
 namespace gpu = exec::gpu_rows;
 namespace iu4_screen = strix::core::iu4_screen::device;
 namespace sf = weight::scalar_float;
+
+inline bool iu4_gdp6_retile_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_IU4_GDP6_RETILE", false);
+    return enabled;
+}
 using Byte = std::uint8_t;
 using Clock = std::chrono::steady_clock;
 
@@ -507,25 +512,8 @@ __device__ __forceinline__ float4 decode_i8x4(std::uint32_t packed) {
         float(static_cast<std::int8_t>(packed >> 24U)));
 }
 
-// Fast branchless signed 4-bit decode using arithmetic shift: (int(u << s)) >> 28
-// 8 nibbles -> 2 float4s (hoisted outside BM loop!)
-__device__ __forceinline__ void decode_i4x8(std::uint32_t packed, float4 &wa, float4 &wb) {
-    const int p = static_cast<int>(packed);
-    wa = make_float4(
-        float((p << 28) >> 28),
-        float((p << 24) >> 28),
-        float((p << 20) >> 28),
-        float((p << 16) >> 28));
-    wb = make_float4(
-        float((p << 12) >> 28),
-        float((p << 8) >> 28),
-        float((p << 4) >> 28),
-        float(p >> 28));
-}
-
-__device__ __forceinline__ float dot_f4_f4(float4 a, float4 b) {
-    return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
-}
+using ::strix::core::iu4_gdp6::decode_i4x8;
+using ::strix::core::iu4_gdp6::dot_f4_f4;
 
 // Fast Wave32 NT SoA Q8_0 GEMV/GEMM (BM = 1..4). Reads 16 int8 weights per uint4 NT load!
 // Streams one uint32_t (4 int8s) at a time to keep VGPR pressure tiny.
@@ -1154,11 +1142,6 @@ inline void ensure_cuda_dyn_smem(KernelFn fn, unsigned bytes) {
 }
 
 using ::strix::core::iu4_gdp6::cuda_load_x_to_half_smem;
-
-inline bool iu4_gdp6_retile_enabled() {
-    static const bool enabled = strix::envcfg::flag("STRIX_NANO_IU4_GDP6_RETILE", false);
-    return enabled;
-}
 
 // Fast IU4_G64_SOA dot product using LOP3 + HFMA2 (1,609.8 GB/s on sm_120a, 93.9% of HW read ceiling!)
 template <int BM>
@@ -5742,9 +5725,7 @@ __global__ void moe_b17_down_compact_kernel(const Byte *__restrict__ dn_exps, co
 }
 
 #ifdef __HIPCC__
-inline bool use_b17_wave32(unsigned latent, unsigned inter) {
-    static const bool enabled = strix::envcfg::flag("STRIX_NANO_B17_WAVE32", false);
-    if (!enabled || latent != 768 || inter != 4096) return false;
+inline bool gfx1151_wave32() {
     int device = -1;
     gpu::check(hipGetDevice(&device));
     static thread_local int cached = -1;
@@ -5757,6 +5738,11 @@ inline bool use_b17_wave32(unsigned latent, unsigned inter) {
         cached = device;
     }
     return admitted;
+}
+
+inline bool use_b17_wave32(unsigned latent, unsigned inter) {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_B17_WAVE32", false);
+    return enabled && latent == 768 && inter == 4096 && gfx1151_wave32();
 }
 
 inline void launch_b17_up_compact(STRIX_GN_API(Stream_t) stream, unsigned slots,
@@ -12907,11 +12893,15 @@ struct NanoRunner {
             store.req(p + "attn_gate.weight").dtype == gdp_dt;
         const bool gdp_bf16 = gdp_all_same && (gdp_dt == GgmlType::BF16);
         const bool gdp_iu4 = gdp_all_same && (gdp_dt == GgmlType::IU4_G64_SOA);
-#ifndef __HIPCC__
         auto try_paired = [&](auto bm_tag, unsigned bytes) {
             // Even GH keeps every projection boundary on a row pair.
-            if (!gdp_iu4 || !bytes || (GH & 1U) || (cfg.hidden & 63U) || !iu4_gdp6_retile_enabled())
+            if (!gdp_iu4 || !cfg.hidden || (GH & 1U) || (cfg.hidden & 63U) || !iu4_gdp6_retile_enabled())
                 return false;
+#ifdef __HIPCC__
+            if (!gfx1151_wave32()) return false;
+#else
+            if (!bytes) return false;
+#endif
             constexpr int bm = decltype(bm_tag)::value;
             const strix::core::iu4_gdp6::Views views{{
                 {store.req(p + "attn_q.weight").dev->p, pf.gdp_q->p, GH * 128},
@@ -12923,12 +12913,13 @@ struct NanoRunner {
             }};
             unsigned rows = 0;
             for (const auto &v : views.proj) rows += v.rows;
+#ifndef __HIPCC__
             ensure_cuda_dyn_smem(strix::core::iu4_gdp6::paired<bm>, bytes);
+#endif
             strix::core::iu4_gdp6::paired<bm><<<(rows + 15) / 16, 256, bytes, stream>>>(
                 views, pf.x->p, cfg.hidden);
             return true;
         };
-#endif
         if (T == 1 && !save_snaps) {
             const unsigned rq = GH * 128, rk = GH * 384, rv = GH * 192;
             const unsigned rb = GH * 3, ra = GH, rg = GH * 64;
@@ -12945,14 +12936,16 @@ struct NanoRunner {
                     pf.x->p, cfg.hidden);
             } else if (gdp_iu4) {
 #ifdef __HIPCC__
-                matmat_iu4_g64_soa_gdp6_hip_kernel<8, 1><<<(tot_r + 7) / 8, 256, 0, stream>>>(
-                    tq.dev->p, pf.gdp_q->p, rq,
-                    store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
-                    store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
-                    store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p, rb,
-                    store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, ra,
-                    store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, rg,
-                    pf.x->p, cfg.hidden);
+                if (!try_paired(std::integral_constant<int, 1>{}, 0U)) {
+                    matmat_iu4_g64_soa_gdp6_hip_kernel<8, 1><<<(tot_r + 7) / 8, 256, 0, stream>>>(
+                        tq.dev->p, pf.gdp_q->p, rq,
+                        store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
+                        store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
+                        store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p, rb,
+                        store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, ra,
+                        store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, rg,
+                        pf.x->p, cfg.hidden);
+                }
 #else
                 const unsigned h2_smem = iu4_h2_smem_bytes(1U, cfg.hidden);
                 if (!try_paired(std::integral_constant<int, 1>{}, h2_smem)) {
@@ -13132,7 +13125,7 @@ struct NanoRunner {
                     store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, ra,
                     store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, rg,
                     pf.x->p, cfg.hidden);
-            } else {
+            } else if (!try_paired(std::integral_constant<int, 4>{}, 0U)) {
                 matmat_iu4_g64_soa_gdp6_hip_kernel<8, 4><<<(tot_r + 7) / 8, 256, 0, stream>>>(
                     store.req(p + "attn_q.weight").dev->p, pf.gdp_q->p, rq,
                     store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
