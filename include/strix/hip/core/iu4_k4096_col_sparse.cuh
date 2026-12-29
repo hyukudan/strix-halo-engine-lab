@@ -20,10 +20,11 @@ inline constexpr std::size_t bytes(unsigned n) {
 
 // Expand signed IU4 without requantization. Planes are [K][N] and [K/64][N].
 STRIX_COL_HD inline void build_group(const std::uint8_t *src, std::uint8_t *dst,
-                                     unsigned n, unsigned row, unsigned g) {
-    const auto plane = std::size_t(n) * K;
-    const auto i = std::size_t(row) * groups + g;
-    reinterpret_cast<std::uint16_t *>(dst + plane)[g * n + row] =
+                                     unsigned n, unsigned row, unsigned g, unsigned width = K) {
+    const unsigned count = width / 64U;
+    const auto plane = std::size_t(n) * width;
+    const auto i = std::size_t(row) * count + g;
+    reinterpret_cast<std::uint16_t *>(dst + plane)[std::size_t(g) * n + row] =
         reinterpret_cast<const std::uint16_t *>(src + plane / 2)[i];
     auto *q = reinterpret_cast<std::int8_t *>(dst);
     for (unsigned j = 0; j < 32; ++j) {
@@ -37,33 +38,40 @@ STRIX_COL_HD inline void build_group(const std::uint8_t *src, std::uint8_t *dst,
 // One wave walks the same activations for 32 adjacent outputs. The branch
 // precedes the code load across every wave covering this activation.
 STRIX_COL_HD inline float partial(const std::uint8_t *data, const float *x,
-                                  unsigned n, unsigned row, unsigned wave) {
+                                  unsigned n, unsigned row, unsigned wave, unsigned width = K) {
+    const unsigned count = width / 64U;
     const auto *q = reinterpret_cast<const std::int8_t *>(data);
-    const auto *d = reinterpret_cast<const std::uint16_t *>(data + std::size_t(n) * K);
+    const auto *d = reinterpret_cast<const std::uint16_t *>(data + std::size_t(n) * width);
     float sum = 0.f;
-    for (unsigned g = wave; g < groups; g += waves) {
+    for (unsigned g = wave; g < count; g += waves) {
         float dot = 0.f;
         for (unsigned j = 0; j < 64; ++j) {
             const unsigned k = g * 64 + j;
             const float a = x[k];
             if (a != 0.f) dot = fmaf(a, float(q[std::size_t(k) * n + row]), dot);
         }
-        sum = fmaf(numeric::f16_bits::f16_bits_to_f32(d[g * n + row]), dot, sum);
+        sum = fmaf(numeric::f16_bits::f16_bits_to_f32(d[std::size_t(g) * n + row]), dot, sum);
     }
     return sum;
 }
 
 #ifdef __HIPCC__
-static __global__ void build(const std::uint8_t *src, std::uint8_t *dst, unsigned n) {
+template<unsigned Width>
+static __global__ void build(const std::uint8_t *src, std::uint8_t *dst, unsigned n, unsigned width) {
     const unsigned row = blockIdx.x * 32U + threadIdx.x % 32U;
-    if (row < n) build_group(src, dst, n, row, blockIdx.y * waves + threadIdx.x / 32U);
+    if (row >= n) return;
+    const unsigned count = (Width ? Width : width) / 64U;
+    for (unsigned g = blockIdx.y * waves + threadIdx.x / 32U; g < count; g += gridDim.y * waves)
+        build_group(src, dst, n, row, g, count * 64U);
 }
 
-static __global__ void ColGemv(const std::uint8_t *data, const float *x, float *y, unsigned n) {
+template<unsigned Width>
+static __global__ void ColGemv(const std::uint8_t *data, const float *x, float *y, unsigned n, unsigned width) {
+    // Wave32 accesses consecutive float banks for each store and reduction read.
     __shared__ float sums[waves][32];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
     const unsigned row = blockIdx.x * 32U + lane;
-    sums[wave][lane] = row < n ? partial(data, x, n, row, wave) : 0.f;
+    sums[wave][lane] = row < n ? partial(data, x, n, row, wave, Width ? Width : width) : 0.f;
     __syncthreads();
     if (wave == 0 && row < n) {
         float sum = 0.f;
@@ -73,11 +81,11 @@ static __global__ void ColGemv(const std::uint8_t *data, const float *x, float *
 }
 
 inline void prepare(hipStream_t stream, const std::uint8_t *src, std::uint8_t *dst, unsigned n) {
-    build<<<dim3((n + 31U) / 32U, groups / waves), 32 * waves, 0, stream>>>(src, dst, n);
+    build<K><<<dim3((n + 31U) / 32U, groups / waves), 32 * waves, 0, stream>>>(src, dst, n, K);
 }
 
 inline void launch(hipStream_t stream, const std::uint8_t *data, const float *x, float *y, unsigned n) {
-    ColGemv<<<(n + 31U) / 32U, 32 * waves, 0, stream>>>(data, x, y, n);
+    ColGemv<K><<<(n + 31U) / 32U, 32 * waves, 0, stream>>>(data, x, y, n, K);
 }
 #endif
 
