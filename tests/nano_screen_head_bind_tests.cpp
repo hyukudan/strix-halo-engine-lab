@@ -5,6 +5,8 @@
 
 using Head = strix::nemochonk::NanoScreenHead;
 static_assert(Head::admits_rotation("turbo", 1, true, false));
+static_assert(Head::admits_rotation("turbo", 1, true, false, 1));
+static_assert(!Head::admits_rotation("turbo", 1, true, false, 2));
 static_assert(!Head::admits_rotation("exact", 1, true, false));
 static_assert(!Head::admits_rotation("fast", 1, true, false));
 static_assert(!Head::admits_rotation("turbo", 2, true, false));
