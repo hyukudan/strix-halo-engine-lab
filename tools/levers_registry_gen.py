@@ -280,6 +280,7 @@ SITE_TIERS = {
     "STRIX_DIST_GPU_BATCH_STEP": "exact",
     "STRIX_DIST_COLLECTIVE_TOPOLOGY": "exact",
     "STRIX_NANO_B17_FULLHIT16": "exact",
+    "STRIX_NANO_MOE_MASK6_TILE16": "exact",
     "STRIX_NANO_B17_WAVE32": "exact",
     # CUDA screened head stage PDL and single-group streaming weight loads: bit-exact schedule/cache-policy flags.
     "STRIX_CUDA_SCREENED_HEAD_PDL": "exact",
