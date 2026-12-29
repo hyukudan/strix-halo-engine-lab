@@ -283,34 +283,35 @@ private:
     }
 
 #if !defined(STRIX_NANO_NO_FLASH_ROT_LUT)
-    void dispatch_stage(const core::rot_lut325::StageA8Launch& args, Stream stream) {
+    // All H64 widths share the same A8 input stage.
+    static void dispatch_stage(const core::rot_lut325::StageA8Launch& args, Stream stream) {
 #if defined(__HIPCC__)
-        switch (bits_) {
-        case Bits::b225: check_dev(hip_rot_lut225::stage_a8(args, stream), "stage_a8(225)"); return;
-        case Bits::b275: check_dev(hip_rot_lut275::stage_a8(args, stream), "stage_a8(275)"); return;
-        case Bits::b325: check_dev(hip_rot_lut325::stage_a8(args, stream), "stage_a8(325)"); return;
-        }
+        check_dev(hip_rot_lut325::stage_a8(args, stream), "stage_a8");
 #else
-        switch (bits_) {
-        case Bits::b225: check_dev(cuda::core::rot_lut225::stage_a8(args, stream), "stage_a8(225)"); return;
-        case Bits::b275: check_dev(cuda::core::rot_lut275::stage_a8(args, stream), "stage_a8(275)"); return;
-        case Bits::b325: check_dev(cuda::core::rot_lut325::stage_a8(args, stream), "stage_a8(325)"); return;
-        }
+        check_dev(cuda::core::rot_lut325::stage_a8(args, stream), "stage_a8");
 #endif
     }
 
     template <class ShapeT>
-    static core::rot_lut325::WalkA8Launch make_walk(std::uint32_t rows,
-                                                    std::uint32_t cols,
-                                                    std::uint32_t experts,
-                                                    const std::uint8_t* tiles,
-                                                    std::size_t bytes,
-                                                    unsigned input_rows,
-                                                    std::span<const std::int8_t> codes,
-                                                    std::span<const float> steps,
-                                                    std::span<float> out,
-                                                    const core::rot_lut325::PairList& pairs) {
-        return {ShapeT{rows, cols, experts}, {{tiles, bytes}, {}}, input_rows, codes, steps, out, pairs, 1U};
+    static core::rot_lut325::BasicWalkA8Launch<ShapeT> make_walk(
+        std::uint32_t rows,
+        std::uint32_t cols,
+        std::uint32_t experts,
+        const std::uint8_t* tiles,
+        std::size_t bytes,
+        unsigned input_rows,
+        std::span<const std::int8_t> codes,
+        std::span<const float> steps,
+        std::span<float> out,
+        const core::rot_lut325::PairList& pairs) {
+        return {.shape = ShapeT{rows, cols, experts},
+                .tiles = {std::span<const std::uint8_t>{tiles, bytes}, {}},
+                .input_rows = input_rows,
+                .codes = codes,
+                .steps = steps,
+                .out = out,
+                .pairs = pairs,
+                .chunk = 1U};
     }
 
     void dispatch_project(std::uint32_t rows,
