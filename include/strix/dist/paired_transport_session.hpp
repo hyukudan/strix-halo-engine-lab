@@ -41,7 +41,8 @@ public:
         if (format == WireFormat::int8_g256) {
             run<std::uint32_t>(local, fill, consume);
         } else {
-            if (mine_.direct_int8 || theirs.direct_int8) ++stats_.fallbacks;
+            if ((local.profile_flags() & fast_flag) && (mine_.direct_int8 || theirs.direct_int8))
+                ++stats_.fallbacks;
             run<std::uint16_t>(local, fill, consume);
         }
         return format;
