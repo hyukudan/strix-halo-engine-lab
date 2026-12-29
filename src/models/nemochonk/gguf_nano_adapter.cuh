@@ -2036,6 +2036,11 @@ struct ResidentTensor {
     std::unique_ptr<gpu::Buffer<Byte>> dev;
     std::unique_ptr<TensorInfo> owned_info;
     std::unique_ptr<gpu::Buffer<Byte>> pair_planes;
+
+    const Byte *original_down() const {
+        if (!dev) throw std::logic_error("original W2 required after pair conversion");
+        return dev->p;
+    }
 };
 
 struct ResidentStore {
@@ -2219,7 +2224,7 @@ struct ResidentStore {
     const void *mat_ptr(const std::string &name, GgmlType &out_type) const {
         const auto &t = req(name);
         out_type = t.dtype;
-        return t.dev->p;
+        return t.original_down();
     }
     void cast_f32_mat_to_bf16(const std::string &name, STRIX_GN_API(Stream_t) stream) {
         auto it = map.find(name);
@@ -3987,6 +3992,7 @@ inline void ResidentStore::split_all_mxfp4_to_soa(STRIX_GN_API(Stream_t) stream,
         size_t rows = 1;
         for (size_t d = 1; d < it->second.info->dims.size(); ++d) rows *= size_t(it->second.info->dims[d]);
         const auto layout = strix::moe::make_mxfp4_soa_layout(rows, cols);
+        if (!it->second.dev) throw std::logic_error("SoA conversion requires original W2");
         if (layout.total_bytes != it->second.dev->n) continue;
         auto out = std::make_unique<gpu::Buffer<Byte>>(layout.total_bytes);
         const unsigned blocks = unsigned((layout.total_blocks + 255U) / 256U);
@@ -5952,24 +5958,68 @@ inline bool pair_device_admitted() {
     return true;
 }
 
-// Keep B17 available for prefill, batched decode and optional SoA conversion.
-inline void prepare_pair_down(ResidentStore& store, unsigned experts, STRIX_GN_API(Stream_t) stream) {
+inline bool pair_down_shape(const ResidentTensor& t, unsigned experts) {
+    namespace pair = nano_w2_pair_sparse;
+    if (!t.info || t.dtype != GgmlType::MXFP4) return false;
+    const auto& dims = t.info->dims;
+    return (dims.size() == 3 || (dims.size() == 4 && dims[3] == 1)) &&
+           dims[0] == pair::H && dims[1] == pair::D && dims[2] == experts &&
+           t.info->nbytes == pair::memory_budget_bytes(1, experts);
+}
+
+#ifdef __HIPCC__
+// Validate the same routed blocks as forward before committing to deferred packing.
+inline bool pair_down_ready(const ResidentStore& store, unsigned layers) {
+    namespace pair = nano_w2_pair_sparse;
+    unsigned routed = 0;
+    for (unsigned l = 0; l < layers; ++l) {
+        const auto prefix = "blk." + std::to_string(l) + ".";
+        const auto up = store.map.find(prefix + "ffn_up_exps.weight");
+        if (up == store.map.end()) continue;
+        const auto down = store.map.find(prefix + "ffn_down_exps.weight");
+        if (up->second.dtype != GgmlType::MXFP4 || down == store.map.end() ||
+            !pair_down_shape(down->second, pair::E) || !down->second.dev ||
+            down->second.dev->n != pair::memory_budget_bytes(1) || down->second.pair_planes)
+            return false;
+        ++routed;
+    }
+    return routed == pair::moe_layers;
+}
+#endif
+
+inline void prepare_pair_down(ResidentStore& store, unsigned experts, STRIX_GN_API(Stream_t) stream,
+                              unsigned replace_layers = 0) {
     namespace pair = nano_w2_pair_sparse;
     if (!pair::enabled() || !experts || experts > pair::E || !pair_device_admitted()) return;
     const auto bytes = pair::memory_budget_bytes(1, experts);
     const auto count = bytes / 17;
-    for (auto& [name, t] : store.map) {
-        const bool rank_ok = t.info->dims.size() == 3 ||
-                             (t.info->dims.size() == 4 && t.info->dims[3] == 1);
-        if (!name.ends_with("ffn_down_exps.weight") || t.dtype != GgmlType::MXFP4 ||
-            !rank_ok || t.info->dims[0] != pair::H || t.info->dims[1] != pair::D ||
-            t.info->dims[2] != experts || t.info->nbytes != bytes) continue;
-        t.pair_planes = std::make_unique<gpu::Buffer<Byte>>(bytes);
+    std::unique_ptr<gpu::Buffer<Byte>> dst;
+    const auto pack = [&](ResidentTensor& t, bool recycle) {
+        if (!t.dev || t.dev->n != bytes || t.pair_planes)
+            throw std::logic_error("unexpected W2 ownership");
+        if (!dst) dst = std::make_unique<gpu::Buffer<Byte>>(bytes);
         moe::w2_pair_detail::pack_planes<<<unsigned((count + 255) / 256), 256, 0, stream>>>(
-            t.dev->p, t.pair_planes->p, count, pair::H / 32, pair::D);
+            t.original_down(), dst->p, count, pair::H / 32, pair::D);
         gpu::check(STRIX_GN_API(GetLastError)());
-        store.total_bytes += bytes;
+        if (replace_layers) gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+        t.pair_planes = std::move(dst);
+        // After synchronization the previous source can be the next destination.
+        // Only the final source is freed. Each layer still owns exactly one buffer.
+        if (recycle) dst = std::move(t.dev);
+        else if (replace_layers) t.dev.reset();
+        else store.total_bytes += bytes;
+    };
+    if (replace_layers) {
+        unsigned remaining = pair::moe_layers;
+        for (unsigned l = 0; l < replace_layers; ++l) {
+            const auto prefix = "blk." + std::to_string(l) + ".";
+            if (store.map.count(prefix + "ffn_up_exps.weight"))
+                pack(store.map.at(prefix + "ffn_down_exps.weight"), --remaining != 0);
+        }
+        return;
     }
+    for (auto& [name, t] : store.map)
+        if (name.ends_with("ffn_down_exps.weight") && pair_down_shape(t, experts)) pack(t, false);
     gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
 }
 
@@ -10400,7 +10450,7 @@ struct MtpDrafter {
             launch_b17_up_compact(stream, cfg.top_k,
                 up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.latent, MINTER, cfg.top_k, cfg.expert_clamp);
             launch_b17_down_compact(stream, cfg.top_k,
-                dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, MINTER, cfg.latent);
+                dn_exps.original_down(), moe_ids.p, moe_act.p, moe_slots.p, MINTER, cfg.latent);
             moe_combine_partial_batch_kernel<<<1, 256, 0, stream>>>(
                 moe_slots.p, nullptr, moe_ids.p, moe_weights.p, moe_mixed.p,
                 cfg.latent, cfg.top_k, cfg.expert_scale);
@@ -10410,7 +10460,7 @@ struct MtpDrafter {
             moe_b17_up_compact_ep_kernel<4><<<dim3((4096 + 3) / 4, cfg.top_k), 128, 0, stream>>>(
                 up_exps.dev->p, ep_local_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.top_k, cfg.expert_clamp);
             moe_b17_down_compact_ep_kernel<4><<<dim3((cfg.latent + 3) / 4, cfg.top_k), 128, 0, stream>>>(
-                dn_exps.dev->p, ep_local_ids.p, moe_act.p, moe_slots.p, 4096, cfg.latent);
+                dn_exps.original_down(), ep_local_ids.p, moe_act.p, moe_slots.p, 4096, cfg.latent);
             moe_combine_partial_batch_kernel<<<1, 256, 0, stream>>>(
                 moe_slots.p, nullptr, ep_local_ids.p, moe_weights.p, moe_mixed.p,
                 cfg.latent, cfg.top_k, cfg.expert_scale);
@@ -10597,10 +10647,10 @@ struct MtpDrafter {
                               moe_ids.p, cfg.top_k, moe_act.p, moe_slots.p)) {
             if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                 moe_mxfp4_soa_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, cfg.top_k), 128, 0, stream>>>(
-                    dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, cfg.experts, 4096, cfg.latent);
+                    dn_exps.original_down(), moe_ids.p, moe_act.p, moe_slots.p, cfg.experts, 4096, cfg.latent);
             } else {
                 launch_b17_down_compact(stream, cfg.top_k,
-                    dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, 4096, cfg.latent);
+                    dn_exps.original_down(), moe_ids.p, moe_act.p, moe_slots.p, 4096, cfg.latent);
             }
         }
 #else
@@ -10618,10 +10668,10 @@ struct MtpDrafter {
                               moe_ids.p, cfg.top_k, moe_act.p, moe_slots.p)) {
             if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                 moe_mxfp4_soa_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, cfg.top_k), 256, 0, stream>>>(
-                    dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, cfg.experts, 4096, cfg.latent);
+                    dn_exps.original_down(), moe_ids.p, moe_act.p, moe_slots.p, cfg.experts, 4096, cfg.latent);
             } else {
                 moe_b17_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, cfg.top_k), 256, 0, stream>>>(
-                    dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, 4096, cfg.latent);
+                    dn_exps.original_down(), moe_ids.p, moe_act.p, moe_slots.p, 4096, cfg.latent);
             }
         }
 #endif
@@ -14747,6 +14797,10 @@ struct NanoRunner {
 
         const auto &up_exps = store.req(p + "ffn_up_exps.weight");
         const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
+        if (!dn_exps.dev && (!dn_exps.pair_planes || multislot || multislot_verify2 ||
+            ep_world != 1U || tp2_moe || up_exps.dtype != GgmlType::MXFP4 ||
+            !nano_w2_pair_sparse::compact_decode(T, cfg.top_k, cfg.experts, cfg.latent)))
+            throw std::logic_error("pair-only W2 outside compact AR decode");
         constexpr unsigned INTER = 4096;
         bool shexp_done_pre_ep = false;
 #if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
@@ -14889,7 +14943,7 @@ struct NanoRunner {
                         ep2_exchange_i8_prefill(pf.shexp_out->p, n_ep_h, shexp_tag, bytes_lat);
                     }
                     nano_hip_pf::launch_moe_b17_w4a16_wmma_down(
-                        dn_exps.dev->p, pf.offsets->p, pf.moe_act_bf16->p, pf.moe_slots->p,
+                        dn_exps.original_down(), pf.offsets->p, pf.moe_act_bf16->p, pf.moe_slots->p,
                         moe_exp_n, total_slots, cfg.latent, moe_inter_n, stream);
                     if (shexp_split && shexp_split.has_more()) (void)shexp_split.advance();
                     pf_prof.moe_gemm_ms += prof_mark();
@@ -14911,11 +14965,11 @@ struct NanoRunner {
                             moe_exp_n, total_slots, cfg.latent, moe_inter_n, cfg.expert_clamp, stream);
                         if (mixer_split->has_more()) (void)mixer_split->advance();
                         nano_hip_pf::launch_moe_b17_w4a16_wmma_down(
-                            dn_exps.dev->p, pf.offsets->p, pf.moe_act_bf16->p, pf.moe_slots->p,
+                            dn_exps.original_down(), pf.offsets->p, pf.moe_act_bf16->p, pf.moe_slots->p,
                             moe_exp_n, total_slots, cfg.latent, moe_inter_n, stream);
                     } else {
                         nano_hip_pf::launch_moe_b17_w4a16_wmma(
-                            up_exps.dev->p, dn_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
+                            up_exps.dev->p, dn_exps.original_down(), pf.offsets->p, pf.sorted_tok->p,
                             pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
                             moe_exp_n, total_slots, cfg.latent, moe_inter_n, cfg.expert_clamp, stream);
                     }
@@ -15019,7 +15073,7 @@ struct NanoRunner {
                         up_exps.dev->p, pf.offsets->p, pf.sorted_tok->p, z_codes, z_scales,
                         act_codes, act_scales, cfg.experts, cfg.latent, INTER, cfg.expert_clamp);
                     moe_mxfp4_soa_down_mxf8f6f4_kernel<8U><<<dim3(cfg.latent / 128U, max_tiles64), 128, 0, stream>>>(
-                        dn_exps.dev->p, pf.offsets->p, act_codes, act_scales,
+                        dn_exps.original_down(), pf.offsets->p, act_codes, act_scales,
                         pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                 } else {
                     if (up_exps.dtype == GgmlType::MXFP4_SOA) {
@@ -15033,11 +15087,11 @@ struct NanoRunner {
                     }
                     if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                         moe_mxfp4_soa_down_mxf8f6f4_kernel<4U><<<dim3(cfg.latent / 128U, max_tiles32), 128, 0, stream>>>(
-                            dn_exps.dev->p, pf.offsets->p, act_codes, act_scales,
+                            dn_exps.original_down(), pf.offsets->p, act_codes, act_scales,
                             pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                     } else {
                         moe_b17_down_mxf8f6f4_kernel<<<dim3(cfg.latent / 128U, max_tiles32), 128, 0, stream>>>(
-                            dn_exps.dev->p, pf.offsets->p, act_codes, act_scales,
+                            dn_exps.original_down(), pf.offsets->p, act_codes, act_scales,
                             pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                     }
                 }
@@ -15057,12 +15111,12 @@ struct NanoRunner {
                 prof_start();
                 if (up_exps.dtype == GgmlType::MXFP4_SOA && dn_exps.dtype == GgmlType::MXFP4_SOA) {
                     nano_hip_pf::launch_moe_mxfp4_soa_w4a16_wmma(
-                        up_exps.dev->p, dn_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
+                        up_exps.dev->p, dn_exps.original_down(), pf.offsets->p, pf.sorted_tok->p,
                         pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
                         cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream);
                 } else {
                     nano_hip_pf::launch_moe_b17_w4a16_wmma(
-                        up_exps.dev->p, dn_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
+                        up_exps.dev->p, dn_exps.original_down(), pf.offsets->p, pf.sorted_tok->p,
                         pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
                         cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream);
                 }
@@ -15152,11 +15206,11 @@ struct NanoRunner {
 #ifndef __HIPCC__
                 if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                     dequant_mxfp4_soa_group_to_bf16_kernel<<<dim3((dn_blocks_per_exp + 7) / 8, gcnt), 256, 0, stream>>>(
-                        dn_exps.dev->p, pf.d_group_eids->p, pf.moe_w_bf16->p, cfg.experts, cfg.latent, INTER);
+                        dn_exps.original_down(), pf.d_group_eids->p, pf.moe_w_bf16->p, cfg.experts, cfg.latent, INTER);
                 } else
 #endif
                 dequant_b17_group_to_bf16_kernel<<<dim3((dn_blocks_per_exp + 7) / 8, gcnt), 256, 0, stream>>>(
-                    dn_exps.dev->p, pf.d_group_eids->p, pf.moe_w_bf16->p, cfg.latent, INTER);
+                    dn_exps.original_down(), pf.d_group_eids->p, pf.moe_w_bf16->p, cfg.latent, INTER);
                 pf_prof.moe_deq_ms += prof_mark();
                 cublas.moe_fork(stream);
                 for (unsigned gi = 0; gi < gcnt; ++gi) {
@@ -15198,20 +15252,20 @@ struct NanoRunner {
                         up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_z->p, pf.moe_act->p, cfg.latent, MINTER, cfg.top_k, cfg.expert_clamp);
                     moe_b17_down_compact_dedup_kernel<4, 4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
-                        dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_act->p, pf.moe_slots->p, MINTER, cfg.latent);
                 } else if (tp2_moe) {
                     launch_b17_up_compact(stream, total_slots,
                         up_exps.dev->p, pf.moe_ids->p, pf.moe_z->p, pf.moe_act->p, cfg.latent, MINTER, cfg.top_k,
                         cfg.expert_clamp);
                     launch_b17_down_compact(stream, total_slots,
-                        dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, MINTER, cfg.latent);
+                        dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, MINTER, cfg.latent);
                 } else {
                     moe_b17_up_compact_ep_kernel<4><<<dim3((MINTER + 3) / 4, total_slots), 128, 0, stream>>>(
                         up_exps.dev->p, pf.ep_local_ids->p, pf.moe_z->p, pf.moe_act->p, cfg.latent, MINTER, cfg.top_k,
                         cfg.expert_clamp);
                     moe_b17_down_compact_ep_kernel<4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
-                        dn_exps.dev->p, pf.ep_local_ids->p, pf.moe_act->p, pf.moe_slots->p, MINTER, cfg.latent);
+                        dn_exps.original_down(), pf.ep_local_ids->p, pf.moe_act->p, pf.moe_slots->p, MINTER, cfg.latent);
                 }
                 moe_combine_partial_batch_kernel<<<T, 256, 0, stream>>>(
                     pf.moe_slots->p, nullptr, ids_ptr, pf.moe_weights->p,
@@ -15233,9 +15287,11 @@ struct NanoRunner {
 #endif
             {
             const auto pair_down = [&](unsigned first, unsigned count) {
-                return launch_pair_down(stream, dn_exps, T, cfg.experts, cfg.latent,
+                const bool ok = launch_pair_down(stream, dn_exps, T, cfg.experts, cfg.latent,
                                         pf.moe_ids->p + first, count, pf.moe_act->p + size_t(first) * INTER,
                                         pf.moe_slots->p + size_t(first) * cfg.latent);
+                if (!ok && !dn_exps.dev) throw std::logic_error("pair-only W2 dispatch rejected");
+                return ok;
             };
 #ifdef __HIPCC__
             if (T >= 2 && T <= 4 && total_slots <= 64U) {
@@ -15253,11 +15309,11 @@ struct NanoRunner {
                 if (!pair_down(0, total_slots)) {
                     if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                         moe_mxfp4_soa_down_compact_dedup_kernel<4, 4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
-                            dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                            dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                             pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                     } else {
                         moe_b17_down_compact_dedup_kernel<4, 4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
-                            dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                            dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                             pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
                     }
                 }
@@ -15338,7 +15394,7 @@ struct NanoRunner {
                                 ? q8::launch_moe_mxfp4_soa_down_dedup128_q8_1<16, nano_launch::dedup128_rows>
                                 : q8::launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal<8, tile, MW>;
                             project(
-                                dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                                dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sact_buf, slots_p, cfg.experts, INTER, cfg.latent,
                                 dedup_grid_y, stream);
                         } else {
@@ -15347,7 +15403,7 @@ struct NanoRunner {
                                 : full16 ? q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, 16, 4, true>
                                 : q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, tile, MW>;
                             project(
-                                dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                                dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sact_buf, slots_p, INTER, cfg.latent,
                                 dedup_grid_y, stream, cfg.experts);
                         }
@@ -15380,11 +15436,11 @@ struct NanoRunner {
                     if (!pair_down(0, total_slots)) {
                         if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                             strix::hip::core::nano_slot::moe_mxfp4_soa_down_compact_dedup128_kernel<16, nano_launch::dedup128_rows><<<dim3((cfg.latent + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
-                                dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                                dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                         } else {
                             strix::hip::core::nano_slot::moe_b17_down_compact_dedup128_kernel<16, nano_launch::dedup128_rows><<<dim3((cfg.latent + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
-                                dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                                dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
                         }
                     }
@@ -15402,10 +15458,10 @@ struct NanoRunner {
                 if (!pair_down(0, total_slots)) {
                     if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                         moe_mxfp4_soa_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
-                            dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                            dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                     } else {
                         launch_b17_down_compact(stream, total_slots,
-                            dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+                            dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
                     }
                 }
             }
@@ -15461,7 +15517,7 @@ struct NanoRunner {
                 prof_dec_mark(&dec_prof.moe_b17_up_ms);
                 if (!pair_down(0, total_slots)) {
                     moe_mxfp4_soa_down_sub16_dedup_ih2_kernel<16, 4><<<dim3((cfg.latent + 15) / 16, total_slots), 256, 0, stream>>>(
-                        dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                 }
                 prof_dec_mark(&dec_prof.moe_b17_dn_ms);
@@ -15481,12 +15537,12 @@ struct NanoRunner {
                     if (env_w2_skip_zero_enabled()) {
                         ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_skip_kernel<64, 8>, dn_smem);
                         moe_mxfp4_soa_down_sub16_dedup128_ih2_skip_kernel<64, 8><<<dim3((cfg.latent + 63) / 64, total_slots), 1024, dn_smem, stream>>>(
-                            dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                            dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                             pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                     } else {
                         ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8>, dn_smem);
                         moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8><<<dim3((cfg.latent + 63) / 64, total_slots), 1024, dn_smem, stream>>>(
-                            dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                            dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                             pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                     }
                 }
@@ -15507,7 +15563,7 @@ struct NanoRunner {
                     prof_dec_mark(&dec_prof.moe_b17_up_ms);
                     if (!pair_down(off * cfg.top_k, cs)) {
                         moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8, words><<<dim3((cfg.latent + 63) / 64, cs), 1024, dn_smem, stream>>>(
-                            dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                            dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                             pf.moe_act->p + size_t(off) * cfg.top_k * INTER, pf.moe_slots->p + size_t(off) * cfg.top_k * cfg.latent,
                             cfg.experts, INTER, cfg.latent);
                     }
@@ -15544,17 +15600,17 @@ struct NanoRunner {
                         }
                         if (env_w2_skip_zero_enabled()) {
                             moe_mxfp4_soa_down_sub16_ih2_skip_kernel<16><<<dim3((cfg.latent + 15) / 16, total_slots), 256, 0, stream>>>(
-                                dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                                dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                         } else {
                             moe_mxfp4_soa_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, total_slots), 256, 0, stream>>>(
-                                dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                                dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                         }
                     } else if (INTER == 4096U) {
                         moe_b17_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, total_slots), 256, 0, stream>>>(
-                            dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+                            dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
                     } else {
                         moe_b17_down_fast_kernel<8><<<dim3((cfg.latent + 7) / 8, total_slots), 256, 0, stream>>>(
-                            dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+                            dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
                     }
                 }
                 prof_dec_mark(&dec_prof.moe_b17_dn_ms);
@@ -17235,7 +17291,7 @@ struct NanoRunner {
                         ? q8::launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal<8, 16, 4>
                         : q8::launch_moe_mxfp4_soa_down_dedup128_q8_1<16, 8>;
                     project(
-                        dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         q_buf, sact_buf, pf.moe_slots->p, mc.experts, 4096U, mc.latent,
                         dedup_grid_y, stream);
                 } else {
@@ -17243,7 +17299,7 @@ struct NanoRunner {
                         ? q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, 16, 4>
                         : q8::launch_moe_b17_down_dedup128_q8_1<16, 8>;
                     project(
-                        dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         q_buf, sact_buf, pf.moe_slots->p, 4096U, mc.latent,
                         dedup_grid_y, stream, wide ? mc.experts : 0U);
                 }
@@ -17259,11 +17315,11 @@ struct NanoRunner {
                 }
                 if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                     strix::hip::core::nano_slot::moe_mxfp4_soa_down_compact_dedup128_kernel<16, 8><<<dim3((mc.latent + 15U) / 16U, dedup_grid_y), 512, 0, stream>>>(
-                        dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_act->p, pf.moe_slots->p, mc.experts, 4096U, mc.latent);
                 } else {
                     strix::hip::core::nano_slot::moe_b17_down_compact_dedup128_kernel<16, 8><<<dim3((mc.latent + 15U) / 16U, dedup_grid_y), 512, 0, stream>>>(
-                        dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_act->p, pf.moe_slots->p, 4096U, mc.latent);
                 }
             }
@@ -17279,10 +17335,10 @@ struct NanoRunner {
             }
             if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                 moe_mxfp4_soa_down_compact_kernel<4><<<dim3((mc.latent + 3U) / 4U, total_slots), 128, 0, stream>>>(
-                    dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, mc.experts, 4096U, mc.latent);
+                    dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, mc.experts, 4096U, mc.latent);
             } else {
                 launch_b17_down_compact(stream, total_slots,
-                    dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, 4096U, mc.latent);
+                    dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, 4096U, mc.latent);
             }
         }
         moe_combine_rmsnorm_batch_kernel<<<C, 256, 0, stream>>>(
@@ -17419,7 +17475,7 @@ struct NanoRunner {
                 up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                 pf.moe_z->p, pf.moe_act->p, mc.experts, mc.latent, 4096, mc.top_k, mc.expert_clamp);
             moe_mxfp4_soa_down_sub16_dedup_ih2_kernel<16, 4><<<dim3((mc.latent + 15) / 16, total_slots), 256, 0, stream>>>(
-                dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                 pf.moe_act->p, pf.moe_slots->p, mc.experts, 4096, mc.latent);
         } else if (can_dedup8) {
             route_dedup_fast_batch128_kernel<<<1, 32U * 8U, 0, stream>>>(
@@ -17432,7 +17488,7 @@ struct NanoRunner {
             const unsigned dn_smem = 8U * 128U * 17U * unsigned(sizeof(__half2));
             ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8>, dn_smem);
             moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8><<<dim3((mc.latent + 63) / 64, total_slots), 1024, dn_smem, stream>>>(
-                dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                 pf.moe_act->p, pf.moe_slots->p, mc.experts, 4096, mc.latent);
         } else {
             route_fast_batch_kernel<<<C, 32, 0, stream>>>(
@@ -17442,7 +17498,7 @@ struct NanoRunner {
                 up_exps.dev->p, pf.moe_ids->p, pf.moe_z->p, pf.moe_act->p, mc.experts, mc.latent, 4096,
                 mc.expert_clamp, mc.top_k);
             moe_mxfp4_soa_down_sub16_ih2_kernel<16><<<dim3((mc.latent + 15) / 16, total_slots), 256, 0, stream>>>(
-                dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, mc.experts, 4096, mc.latent);
+                dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, mc.experts, 4096, mc.latent);
         }
         moe_combine_rmsnorm_batch_kernel<<<C, 256, 0, stream>>>(
             pf.moe_slots->p, nullptr, pf.moe_weights->p, ms.f32(p + "ffn_routed_norm.weight"), pf.moe_mixed->p,
@@ -18569,13 +18625,29 @@ inline int run_main(int argc, char **argv) {
         // Batched draft argmax needs a packed head even with a BF16 target.
         if (concurrency > 1U && !draft_head_fmt_set) draft_head_fmt = HeadFmt::IU4;
     }
-    if (concurrency == 1U && eff_ep_world == 1U && !runner.tp2_moe) {
+#ifdef __HIPCC__
+    const bool moe_soa = strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_SOA") != nullptr;
+    const nano_w2_pair_sparse::ReplacementRoute pair_route{
+        concurrency, eff_ep_world,
+        !prompt.empty() && !distinct_prompts && distinct_prompt_files.empty() &&
+            capture_dir.empty() && capture_manifest.empty() && !pf_window_ring,
+        serve_stdin,
+        runner.tp2_moe || runner.tp2_dense || runner.tp2_attn || runner.tp2_gdp || runner.tp2_shexp,
+        use_external || mtp_draft != 0 || !mtp_path.empty() || runner.mtp_drafter != nullptr,
+        moe_soa};
+    const bool defer_pair = pair_route.eligible() && nano_w2_pair_sparse::enabled() &&
+        nano_w2_pair_sparse::compact_decode(1, set.cfg.top_k, set.cfg.experts, set.cfg.latent) &&
+        pair_device_admitted() && pair_down_ready(runner.store, set.cfg.n_layers);
+#else
+    constexpr bool defer_pair = false;
+#endif
+    if (!defer_pair && concurrency == 1U && eff_ep_world == 1U && !runner.tp2_moe) {
         prepare_pair_down(runner.store, set.cfg.experts, runner.stream);
         if (runner.mtp_drafter)
             prepare_pair_down(runner.mtp_drafter->store, runner.mtp_drafter->cfg.experts, runner.stream);
     }
 #ifdef __HIPCC__
-    if (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_SOA")) {
+    if (moe_soa) {
         runner.store.split_all_mxfp4_to_soa(runner.stream, "Main");
         if (runner.mtp_drafter) {
             runner.mtp_drafter->store.split_all_mxfp4_to_soa(runner.stream, "MTP");
@@ -19347,6 +19419,14 @@ inline int run_main(int argc, char **argv) {
     }
     double prefill_s = std::chrono::duration<double>(Clock::now() - p0).count();
     if (bad) throw std::runtime_error("non-finite logits on prefill");
+#ifdef __HIPCC__
+    // Final one-shot prefill has synchronized. No decode graph may reference B17.
+    if (defer_pair && max_tokens > 1U && next_id != set.cfg.eos_id) {
+        if (runner.decode_graph.captured || !pair_down_ready(runner.store, set.cfg.n_layers))
+            throw std::logic_error("unsafe W2 replacement after prefill");
+        prepare_pair_down(runner.store, set.cfg.experts, runner.stream, set.cfg.n_layers);
+    }
+#endif
 
     std::vector<unsigned> generated;
     generated.push_back(next_id);
