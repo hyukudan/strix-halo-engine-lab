@@ -55,18 +55,20 @@ def evaluate(model, data, batch):
     for pool in data.pools:
         for shard, row, n in pool:
             d = data.shards[shard]
-            tokens = d["tokens"][row, :n + a.depth].long()
+            end = a.min_anchor + n + a.depth + int(a.live_align)
+            tokens = d["tokens"][row, :end].long()
             if tokens.min() < 0 or tokens.max() >= a.vocab:
                 raise ValueError("token outside vocabulary")
             for start in range(0, n, batch):
-                anchors = torch.arange(start, min(start + batch, n))
-                pos = anchors[:, None] + torch.arange(a.depth)
+                anchors = torch.arange(start, min(start + batch, n)) + a.min_anchor
+                inputs = anchors[:, None] + torch.arange(a.depth + int(a.live_align))
+                pos = inputs[:, int(a.live_align):]
                 taps = d["hidden"][row, anchors].float()
                 ids = d["top_ids"][row, :, :a.top_k][pos].long()
                 scores = d["top_logits"][row, :, :a.top_k][pos]
                 if ids.min() < 0 or ids.max() >= a.vocab:
                     raise ValueError("teacher ID outside vocabulary")
-                logits = model(taps, tokens[pos])
+                logits = model(taps, tokens[inputs], live_align=a.live_align)
                 total += metrics(logits, ids, scores, a.kl_k).sum(0)
                 count += len(anchors)
     return count, total / count
@@ -77,7 +79,8 @@ def run(args):
         return torch.load(path, map_location="cpu", weights_only=True, mmap=True)
 
     ck = load(args.checkpoint)
-    a = argparse.Namespace(**ck["config"])
+    a = argparse.Namespace(**{"live_align": False, "min_anchor": 0, "max_anchor": None,
+                              **ck["config"]})
     if tuple(a.taps) != TAPS or not 1 <= a.top_k <= a.vocab:
         raise ValueError("incompatible checkpoint taps or shortlist")
     if args.depth is not None:
@@ -92,7 +95,7 @@ def run(args):
         raise ValueError(f"need at least {a.top_k} teacher scores per position for KL and leakage")
     data = Captures(shards, a)
     with torch.device("meta"):
-        model = Draft(a.teacher_dim, a.width, a.vocab, a.layers)
+        model = Draft(a.teacher_dim, a.width, a.vocab, a.layers, getattr(a, "residual_target", False))
     model.load_state_dict(ck["model"], assign=True)
     count, means = evaluate(model.eval(), data, args.batch)
     chain, committed, rate, speedup, best = forecast(
