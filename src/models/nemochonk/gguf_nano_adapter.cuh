@@ -5961,7 +5961,7 @@ inline bool pair_down_ready(const ResidentStore& store, unsigned layers) {
 #endif
 
 inline void prepare_pair_down(ResidentStore& store, unsigned experts, STRIX_GN_API(Stream_t) stream,
-                              unsigned replace_layers = 0) {
+                              unsigned replace_layers = 0, ResidentStore* draft = nullptr) {
     namespace pair = nano_w2_pair_sparse;
     if (!pair::enabled() || !experts || experts > pair::E || !pair_device_admitted()) return;
     const auto bytes = pair::memory_budget_bytes(1, experts);
@@ -5983,6 +5983,7 @@ inline void prepare_pair_down(ResidentStore& store, unsigned experts, STRIX_GN_A
         else store.total_bytes += bytes;
     };
     if (replace_layers) {
+        if (draft) pack(draft->map.at("blk.40.ffn_down_exps.weight"), true);
         unsigned remaining = pair::moe_layers;
         for (unsigned l = 0; l < replace_layers; ++l) {
             const auto prefix = "blk." + std::to_string(l) + ".";
@@ -6000,7 +6001,7 @@ inline bool launch_pair_down(STRIX_GN_API(Stream_t) stream, const ResidentTensor
                              unsigned experts, unsigned latent, const unsigned* ids, unsigned slots,
                              const float* act, float* out) {
     namespace pair = nano_w2_pair_sparse;
-    if (!down.pair_planes || !pair::single_row(rows, slots) || latent != pair::D) return false;
+    if (!down.pair_planes || !pair::routed_slots(rows, slots, !down.dev) || latent != pair::D) return false;
     STRIX_GN_API(Error_t) status{};
     if (!pair::try_launch_routed(down.pair_planes->p, experts, ids, slots,
                                  act, out, stream, status)) return false;
@@ -15022,7 +15023,7 @@ struct NanoRunner {
         const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
         if (!dn_exps.dev && (!dn_exps.pair_planes || multislot || multislot_verify2 ||
             ep_world != 1U || tp2_moe || up_exps.dtype != GgmlType::MXFP4 ||
-            !nano_w2_pair_sparse::compact_decode(T, cfg.top_k, cfg.experts, cfg.latent)))
+            !nano_w2_pair_sparse::verify_shape(T, cfg.top_k, cfg.experts, cfg.latent, mtp_drafter != nullptr)))
             throw std::logic_error("pair-only W2 outside compact AR decode");
         constexpr unsigned INTER = 4096;
         bool shexp_done_pre_ep = false;
@@ -15631,11 +15632,12 @@ struct NanoRunner {
                                 dedup_grid_y, stream);
                         } else {
                             const auto project = narrow
-                                ? q8::launch_moe_b17_down_dedup128_q8_1<16, nano_launch::dedup128_rows>
+                                ? (dn_exps.dev ? q8::launch_moe_b17_down_dedup128_q8_1<16, nano_launch::dedup128_rows>
+                                               : q8::launch_moe_b17_down_dedup128_q8_1<16, nano_launch::dedup128_rows, true>)
                                 : full16 ? q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, 16, 4, true>
                                 : q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, tile, MW>;
                             project(
-                                dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                                nano_w2_pair_sparse::down_source(dn_exps, narrow), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                                 q_buf, sact_buf, slots_p, INTER, cfg.latent,
                                 dedup_grid_y, stream, cfg.experts);
                         }
@@ -19049,7 +19051,8 @@ inline int run_main(int argc, char **argv) {
         runner.tp2_moe || runner.tp2_dense || runner.tp2_attn || runner.tp2_gdp || runner.tp2_shexp,
         use_external || mtp_draft != 0 || !mtp_path.empty() || runner.mtp_drafter != nullptr,
         moe_soa};
-    const bool defer_pair = pair_route.eligible() && nano_w2_pair_sparse::enabled() &&
+    const bool defer_pair = (pair_route.eligible() || nano_w2_pair_sparse::admit_mtp(
+        runner, pair_route, mtp_draft, use_external, profile == "exact")) && nano_w2_pair_sparse::enabled() &&
         nano_w2_pair_sparse::compact_decode(1, set.cfg.top_k, set.cfg.experts, set.cfg.latent) &&
         pair_device_admitted() && pair_down_ready(runner.store, set.cfg.n_layers);
 #else
@@ -19855,7 +19858,7 @@ inline int run_main(int argc, char **argv) {
     if (defer_pair && max_tokens > 1U && next_id != set.cfg.eos_id) {
         if (runner.decode_graph.captured || !pair_down_ready(runner.store, set.cfg.n_layers))
             throw std::logic_error("unsafe W2 replacement after prefill");
-        prepare_pair_down(runner.store, set.cfg.experts, runner.stream, set.cfg.n_layers);
+        nano_w2_pair_sparse::rotate(runner, mtp_draft, copy15, moe_q8_1_enabled());
     }
 #endif
 

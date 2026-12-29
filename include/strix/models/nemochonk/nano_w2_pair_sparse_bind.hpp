@@ -1,6 +1,9 @@
 #pragma once
 
 #include <strix/moe/w2_pair_binding.hpp>
+#include <strix/moe/w2_pair_reader.hpp>
+#include <strix/models/nemochonk/nano_launch_defaults.hpp>
+#include <string_view>
 #if defined(__CUDACC__) && !defined(__HIPCC__)
 #include <strix/cuda/core/moe_w2_pair_sparse.cuh>
 #endif
@@ -41,6 +44,103 @@ struct ReplacementRoute {
                !tensor_parallel && !speculative && !soa;
     }
 };
+
+static_assert(moe::W2PairReader::count * 17ULL == memory_budget_bytes(1));
+static_assert(moe::W2PairReader::width == D && moe::W2PairReader::blocks == H / 32);
+
+constexpr bool routed_slots(unsigned rows, unsigned slots, bool replaced) {
+    return single_row(rows, slots) ||
+           (replaced && rows >= 2 && rows <= 6 && slots == rows * top_k);
+}
+
+constexpr bool verify_shape(unsigned rows, unsigned routes, unsigned experts, unsigned latent, bool mtp) {
+    return rows >= 1 && rows <= (mtp ? 6U : 1U) && compact_decode(1, routes, experts, latent);
+}
+
+template<class Tensor>
+const std::uint8_t* down_source(const Tensor& down, bool narrow) {
+    return narrow && !down.dev && down.pair_planes ? down.pair_planes->p : down.original_down();
+}
+
+struct MtpReplacementRoute {
+    ReplacementRoute route;
+    unsigned depth, draft_block;
+    bool opt_in, internal, external, copy15, wave32, draft_ready;
+
+    constexpr bool eligible() const {
+        auto base = route;
+        base.speculative = false;
+        return opt_in && route.speculative && base.eligible() && internal && !external &&
+               !copy15 && wave32 && depth >= 1 && depth <= 5 && draft_block == 40 && draft_ready;
+    }
+
+    static constexpr bool capacity(unsigned k, std::size_t rows, std::size_t slots,
+                                   std::size_t ids, std::size_t masks) {
+        if (k < 1 || k > 5 || rows <= k) return false;
+        const unsigned needed = (k + 1) * top_k;
+        if (k <= 3) return slots >= needed && ids >= needed && masks >= needed;
+        return nano_launch::hip_single_dedup128(k + 1, top_k, E, true, rows, slots, ids, masks);
+    }
+};
+
+inline bool mtp_requested() {
+    const auto* raw = envcfg::lookup_unrecorded("STRIX_NANO_W2_PAIR_SPARSE");
+    return raw && std::string_view(raw) == "1-mtp" && enabled();
+}
+
+// The draft store has a single routed block at its checkpoint index.
+template<class Draft>
+bool draft_ready(const Draft& d) {
+    if (!d.loaded || d.layer_idx != 40 || !compact_decode(1, d.cfg.top_k, d.cfg.experts, d.cfg.latent))
+        return false;
+    const auto& tensors = d.store.map;
+    const auto up = tensors.find("blk.40.ffn_up_exps.weight");
+    const auto down = tensors.find("blk.40.ffn_down_exps.weight");
+    if (up == tensors.end() || down == tensors.end()) return false;
+    const auto& u = up->second;
+    const auto& w = down->second;
+    if (!pair_down_shape(w, E) || !w.dev || w.dev->n != memory_budget_bytes(1) ||
+        w.pair_planes || !u.info || u.dtype != w.dtype || !u.dev ||
+        u.dev->n != memory_budget_bytes(1)) return false;
+    const auto& dims = u.info->dims;
+    return (dims.size() == 3 || (dims.size() == 4 && dims[3] == 1)) &&
+           dims[0] == D && dims[1] == H && dims[2] == E;
+}
+
+template<class Runner>
+bool admit_mtp(const Runner& r, ReplacementRoute route, unsigned k, bool external, bool exact) {
+    if (exact || !mtp_requested() || !r.mtp_drafter) return false;
+    const auto& d = *r.mtp_drafter;
+    return MtpReplacementRoute{route, k, d.layer_idx, true, d.loaded, external,
+                               envcfg::nano_copy15(), r.q8_fast_capable, draft_ready(d)}.eligible();
+}
+
+// Called after synchronized prefill, before the first ownership change.
+template<class Runner>
+auto draft_for_rotation(Runner& r, unsigned k, bool copy15, bool q8) -> decltype(&r.store) {
+    if (!r.mtp_drafter) return nullptr;
+    auto& d = *r.mtp_drafter;
+    const auto& pf = r.pf;
+    const auto slots = std::size_t(k + 1) * top_k;
+    if (copy15 || !draft_ready(d) || r.mtp_ar_graph.captured ||
+        !pf.moe_ids || !pf.d_uniq_eid || !pf.d_uniq_mask || !pf.moe_act || !pf.moe_slots ||
+        !MtpReplacementRoute::capacity(k, pf.cap, pf.moe_ids->n, pf.d_uniq_eid->n, pf.d_uniq_mask->n) ||
+        pf.moe_act->n < slots * H || pf.moe_slots->n < slots * D ||
+        (q8 && k >= 4 && (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * 2 < slots * H * 17 / 16)))
+        throw std::logic_error("unsafe MTP W2 rotation");
+    for (const auto& g : r.mtp_graphs)
+        if (g.captured) throw std::logic_error("MTP graph already captured");
+    for (const auto& row : r.mtp_copy_graphs)
+        for (const auto& g : row)
+            if (g.captured) throw std::logic_error("MTP copy graph already captured");
+    return &d.store;
+}
+
+template<class Runner>
+void rotate(Runner& r, unsigned k, bool copy15, bool q8) {
+    auto* draft = draft_for_rotation(r, k, copy15, q8);
+    prepare_pair_down(r.store, E, r.stream, r.cfg.n_layers, draft);
+}
 
 // GGUF down consumes H activations and emits D latent values. The resident
 // layout is [expert][D][H/32], unlike the prepacked single-expert view below.
