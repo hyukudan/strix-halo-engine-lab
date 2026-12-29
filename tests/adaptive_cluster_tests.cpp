@@ -680,6 +680,41 @@ void session_prefix_pricing() {
             "no-policy session placement changed");
 }
 
+void pressure_prices() {
+    auto p = policy();
+    ClusterDemand d{8, false, false, false, true, true};
+    d.decode_busy_mask = 3;
+    const auto keep = choose_cluster_mode(p, d);
+    require(keep.mode == Mode::replicated_dp && keep.reason == "keep_decode_faster" &&
+            !keep.prefill_mask && !keep.decode_mask, "offload displaced faster split decode");
+    near(keep.dp_tokens_s, 500);
+    p.curve.local_ms.back() = 14;
+    const auto win = choose_cluster_mode(p, d);
+    require(win.mode == Mode::asymmetric_dp_with_prefill_offload && win.reason == "offload_preserves_decode" &&
+            win.decode_mask == 1 && win.prefill_mask == 2, "faster full cohort not priced");
+    d.local_limits = {4, 4};
+    require(choose_cluster_mode(p, d).reason == "offload_capacity", "offload exceeded decode slots");
+    d.local_limits = {8, 8};
+    p.curve.local_ms.pop_back();
+    const auto fallback = choose_cluster_mode(p, d);
+    require(fallback.mode == Mode::asymmetric_dp_with_prefill_offload && fallback.reason == "unpriced_offload",
+            "missing full cohort extrapolated");
+
+    p = policy();
+    p.curve.lockstep_ms.clear();
+    p.allow_ring_prefill_dp_decode = true;
+    const auto warnings = cluster_price_warnings(p);
+    require(warnings.size() == 2 && warnings[0].starts_with("unpriced_width") &&
+            warnings[1].starts_with("unpriced_long_prefill"), "startup price warnings missing");
+    d = {1, true, true, false, true};
+    d.prompt_tokens = p.long_prefill_tokens;
+    require(choose_cluster_mode(p, d).reason == "unpriced_width", "missing TP price hidden");
+    p.curve.tp_cliques = {{3, {7}}};
+    require(choose_cluster_mode(p, d).reason == "unpriced_long_prefill", "missing ring price hidden");
+    p.curve.ring_curves = {{2, 2, 2048, 100}};
+    require(cluster_price_warnings(p).empty(), "measured clique and ring warned");
+}
+
 void protect_decode() {
     using namespace std::chrono_literals;
     const auto decode = job();
@@ -720,7 +755,7 @@ void protect_decode() {
     for (const auto* suffix : {"0.7", "0,\"logprobs\":1", "0,\"response_format\":{}"})
         require(mixed.place(completion(suffix), states) == kNoReplica, "ineligible request bypassed idle guard");
     require(mixed.place(completion("0"), states) == 0 &&
-            mixed.cluster_counters().last.mode == Mode::asymmetric_dp_with_prefill_offload, "usable mixed worker lost");
+            mixed.cluster_counters().last.reason == "keep_decode_faster", "usable mixed worker lost");
 
     // A cancelled hold must let a lower priority waiter retry without needing
     // any further completions, polls or explicit wakes.
@@ -1891,6 +1926,7 @@ int main() try {
     burst_crossover();
     affinity();
     session_prefix_pricing();
+    pressure_prices();
     protect_decode();
     simulation();
     heterogeneous_n_node_projection();

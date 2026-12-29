@@ -46,6 +46,10 @@ int main(int argc, char** argv) {
             if (tier) throw std::invalid_argument("--profile needs --description");
             if (command.explicit_replica) throw std::invalid_argument("--placement needs --description");
         }
+        if (proxy_config.cluster) {
+            for (const auto warning : strix::serve::cluster_price_warnings(*proxy_config.cluster))
+                std::cerr << "strix-router: warning: " << warning << '\n';
+        }
         if (command.print && description_path.empty()) {
             // The placement policy alone: nothing to admit without a model description.
             auto effective = strix::serve::Json::object();
