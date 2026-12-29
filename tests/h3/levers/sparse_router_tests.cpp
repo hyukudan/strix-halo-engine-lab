@@ -117,7 +117,8 @@ void test_sparse_fbc_transaction() {
     const auto finish = [&](Action action, unsigned errors) {
         sparse.state.begin_forward();
         sparse.errors += errors;
-        strix::h3::block::detail::finish_accel_forward(&sparse, &cache, action, nullptr, 1024, nullptr);
+        strix::h3::block::detail::finish_accel_forward(
+            [&](bool reused) { sparse.end_forward(nullptr, reused); }, &cache, action, nullptr, 1024, nullptr);
     };
     Params p;
     p.dense_calls = 0;

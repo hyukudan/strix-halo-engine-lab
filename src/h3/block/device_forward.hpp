@@ -50,6 +50,7 @@ struct DeviceLinearOp {
     // Rotation groups outside the exact window since the last reset, read in the order of the producer stream
     // (must be 0 after a forward; synchronizes that stream).
     virtual std::uint64_t flush_count(void* /*stream*/) { return 0; }
+    virtual const unsigned* flush_source() const { return nullptr; }
     virtual void reset_flush_count(void* /*stream*/) {}
 };
 struct DeviceAttentionOp {
@@ -59,13 +60,15 @@ struct DeviceAttentionOp {
     // Attention input-bound telemetry (attn package bound_rows: (row, head, block) triples where a 64-key step's max
     // score left the qualified domain) since the last reset, read in stream order (synchronizes). 0 when not tracked.
     virtual std::uint64_t bound_rows(void* /*stream*/) { return 0; }
+    virtual const unsigned* bound_source() const { return nullptr; }
     virtual void reset_bound_rows(void* /*stream*/) {}
 };
 
 // h3-attn-sparse-thr-v1 (levers sparse_attention.hpp, FAST-class, 1 node): one per sampling run. op() is the DiT
 // attention (split calls through the levers SparseAttention: dense K1 at the lever cut for calls < dense_calls and the
 // dense layers, router + sparse K1 + canonical merge otherwise; non-split calls dense). DeviceForward::run brackets
-// each forward with begin_forward(video start) / end_forward (validate reuse without counting it).
+// each forward with begin_forward(video start) / finish_reports (validate reuse without counting it).
+namespace detail { struct BlockTelemetry; }
 class SparseAccel {
 public:
     SparseAccel(float tau, std::uint32_t dense_calls, std::uint32_t dense_layers, const std::string& extra_dense_layers);
@@ -76,7 +79,8 @@ public:
     void begin_run();
     DeviceAttentionOp& op();
     void begin_forward(std::uint32_t prefix_rows);
-    void end_forward(void* stream, bool reused = false);
+    void queue_reports(detail::BlockTelemetry& record, void* stream);
+    void finish_reports(const detail::BlockTelemetry& record, bool reused);
     // last forward: sparse layers, mean density over them; run totals
     struct Info {
         std::uint32_t sparse_layers = 0, dense_layers = 0;
@@ -126,6 +130,7 @@ public:
                    std::uint16_t* x, const std::uint32_t* mod_row, const std::uint16_t* gate, void* stream) override;
     bool fused_swiglu() const override { return fused_; }
     std::uint64_t flush_count(void* stream) override;
+    const unsigned* flush_source() const override;
     void reset_flush_count(void* stream) override;
     std::uint64_t resident_bytes() const;
     bool fused_ = true;
@@ -160,6 +165,7 @@ public:
     // routed calls. Read and reset once at the same forward boundaries.
     unsigned* bound_counter(void* stream);
     std::uint64_t bound_rows(void* stream) override;
+    const unsigned* bound_source() const override;
     void reset_bound_rows(void* stream) override;
     struct Impl;
 
