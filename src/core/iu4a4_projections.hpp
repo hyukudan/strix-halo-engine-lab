@@ -45,7 +45,7 @@ struct Bf16Segments {
     std::size_t pitch[kMaxSegments]{};            // u16 elements between rows (>= layout.in)
     Layout layout{};
     rot::WeightRule rule = rot::WeightRule::amax;  // weight image rule (contract v1 / v2 / v3)
-    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t* dst) const {
+    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, auto dst) const {
         const unsigned s = layout.segment(col);
         const std::uint16_t* row = weights[s] + std::size_t(col - layout.first_col[s]) * pitch[s] + std::size_t(b) * rot::kBlock;
         return rot::requantise_bf16(row, b, col, n, dst, rule);
@@ -60,7 +60,7 @@ struct FractionalG256Segments {
     rot::WeightRule rule = rot::WeightRule::amax;
     unsigned parts = 1U;  // 1 = contiguous rows; 2 = two back-to-back K-halves ([parts][outputs][in/parts])
 
-    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t* dst) const {
+    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, auto dst) const {
         const unsigned s = layout.segment(col);
         const unsigned seg_col = col - layout.first_col[s];
         const unsigned seg_n = layout.outputs(s);

@@ -61,7 +61,7 @@ struct RowMajorG64Source {
     const std::uint8_t* codes;
     const std::uint16_t* scales;
     unsigned in;
-    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t* dst) const {
+    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, auto dst) const {
         return rot::requantise_row_major_g64(codes, scales, in, n, col, b, dst);
     }
 };
@@ -92,7 +92,7 @@ struct FractionalG256Source {
                (parts == 1U || parts == 2U) && in > 0U && in <= rot::kMaxInputs && (in % (256U * parts) == 0U);
     }
 
-    __host__ __device__ float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t* dst) const {
+    __host__ __device__ float requantise(unsigned col, unsigned b, unsigned n, auto dst) const {
         if ((parts != 1U && parts != 2U) || in == 0U || (in % (256U * parts)) != 0U) return 0.0F;
         const unsigned part_in = in / parts;
         const unsigned k0 = b * rot::kBlock;
@@ -389,22 +389,21 @@ __global__ __launch_bounds__(256) void quantise_cta_gated_kernel(const unsigned*
     quantise_cta_row<F, Rows, Waves>(x0, x1, x_stride, a);
 }
 
-// One thread per (column n, block b); load time.
-// Load-time requantisation (one thread per column and 128 block) from a weight source: Src::column(n, b) gives the value
-// functor of iu4a4_rot::requantise_values (the IU4 g64 pack: G64Source; expert images: moe_core/grouped_iu4a4.hpp).
+// Each aligned group of 16 lanes owns one (column, block). Tail groups retire together.
 template <class Src>
 __global__ __launch_bounds__(256) void requantise_kernel(Src src, unsigned in, unsigned n, std::uint8_t* __restrict__ dst, float* __restrict__ step) {
-    const std::size_t id = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t id = (std::size_t(blockIdx.x) * blockDim.x + threadIdx.x) / rot::WavePack::lanes;
     const unsigned blocks = in / rot::kBlock;
     if (id >= std::size_t(n) * blocks) return;
     const unsigned col = static_cast<unsigned>(id % n), b = static_cast<unsigned>(id / n);
-    step[step_index(b, col, n)] = src.requantise(col, b, n, dst);
+    const float scale = src.requantise(col, b, n, rot::WavePack{dst});
+    if (threadIdx.x % rot::WavePack::lanes == 0) step[step_index(b, col, n)] = scale;
 }
 struct G64Source {  // weight rule amax (contract v1): the incumbent kernel of every binder
     const std::uint8_t* pack;
     const std::uint16_t* scales;
     unsigned in;
-    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t* dst) const {
+    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, auto dst) const {
         return rot::requantise_codes(pack, scales, in, n, col, b, dst);
     }
 };
@@ -413,7 +412,7 @@ struct G64Source {  // weight rule amax (contract v1): the incumbent kernel of e
 // G64Source's kernel inlines it as before).
 struct G64RuleSource : G64Source {
     rot::WeightRule rule;
-    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t* dst) const {
+    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, auto dst) const {
         const auto value = [&](unsigned i) {
             const unsigned k = b * rot::kBlock + i;
             const float s = onfly::f16_bits_to_f32(scales[std::size_t(col) * (in / 64U) + k / 64U]);
@@ -1177,7 +1176,7 @@ inline void enqueue_quantise_rows_gated(const unsigned* verdict, const float* x,
 // Requantisation from a weight source (Src::requantise(col, b, n, dst) -> step, see detail::requantise_kernel).
 template <class Src>
 inline void enqueue_requantise_source(const Src& src, unsigned in, unsigned n, std::uint8_t* dst, float* step, hipStream_t s) {
-    const std::size_t threads = std::size_t(n) * (in / rot::kBlock);
+    const std::size_t threads = std::size_t(n) * (in / rot::kBlock) * rot::WavePack::lanes;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::requantise_kernel<Src>), dim3(static_cast<unsigned>((threads + 255U) / 256U)), dim3(256), 0, s, src, in, n,
                          dst, step);
 }
