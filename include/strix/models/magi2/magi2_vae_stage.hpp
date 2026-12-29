@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/models/magi2/magi2_model_paths.hpp"
+#include "strix/models/magi2/magi2_turbovaed.hpp"
 
 #include <array>
 #include <cstdint>
@@ -50,14 +51,7 @@ inline void validate(const VaeAsset& asset) {
     if (asset.codec == VaeCodec::Wan22) {
         checkpoint(asset.weights, 2818839170ULL, "Wan2.2_VAE/data.pkl");
     } else if (asset.codec == VaeCodec::TurboVAED) {
-        const auto h = header(asset.weights);
-        require(h.tensors.size() == 80 && h.size - h.base == 428491568 &&
-                h.tensors.contains("decoder.conv_in.conv.weight") &&
-                h.tensors.at("decoder.conv_in.conv.weight").shape == std::vector<U>{512, 48, 3, 3, 3},
-                "invalid TurboVAED layout");
-        for (const auto& [name, t] : h.tensors)
-            require(name.starts_with("decoder.") && t.dtype == "F32" && t.begin < t.end,
-                    "invalid TurboVAED tensor");
+        (void)turbo_detail::admit(asset.weights);
     } else {
         checkpoint(asset.weights, 591453838, "ear_vae_44k/data.pkl");
         const auto h = header(asset.audio_stats);
