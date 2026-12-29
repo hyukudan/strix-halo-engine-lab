@@ -12067,7 +12067,7 @@ struct NanoRunner {
             const size_t q8_t16_bytes =
                 size_t(16U) * max_k + size_t(16U) * ((max_k + 63U) >> 6) * sizeof(float);
             // Separate from x16 casts, routed packs and the asynchronous shared FFN.
-            if (enable_dense_t16_q8 && C >= 16U && (!dense_t16_q8 || dense_t16_q8->n < q8_t16_bytes))
+            if (enable_dense_t16_q8 && C > 8U && (!dense_t16_q8 || dense_t16_q8->n < q8_t16_bytes))
                 dense_t16_q8 = std::make_unique<gpu::Buffer<std::int8_t>>(q8_t16_bytes);
             const unsigned moe_tc = std::min(max_m, 64U);
             const size_t moe_slots = size_t(moe_tc) * std::max<unsigned>(cfg.top_k, 1U);
@@ -12513,16 +12513,22 @@ struct NanoRunner {
                     return;
                 }
             }
+            if (!force_dense_bf16 && type == GgmlType::IU4_G64_SOA && dense_t16_q8 &&
+                strix::nemochonk::nano_launch::dense_t16_q8_1(T, k, rows, ordinary_decode, dense_t16_q8->n)) {
+                namespace act = strix::core::act_q8_1;
+                // Always repack on this stream. Masked launches pad Q only, keeping X and Y compact.
+                const auto *weights = static_cast<const std::uint8_t *>(w);
+                auto *q = dense_t16_q8->p;
+                auto *scales = reinterpret_cast<float *>(q + size_t(16U) * k);
+                if (T == 16U)
+                    act::dispatch_matmat_iu4_g64_soa_q8_1_t16(
+                        weights, X, Y, q, scales, k, rows, clamp, stream, false);
+                else
+                    act::dispatch_matmat_iu4_g64_soa_q8_1_t16_masked(
+                        weights, X, Y, q, scales, k, rows, clamp, T, stream);
+                return;
+            }
             if (!force_dense_bf16 && type == GgmlType::IU4_G64_SOA && T >= 16U && (k % 128U) == 0U && rows >= 16U) {
-                if (dense_t16_q8 && strix::nemochonk::nano_launch::dense_t16_q8_1(
-                        T, k, rows, ordinary_decode, dense_t16_q8->n)) {
-                    // Caller reuse hints refer to other buffers. Always pack X on this stream.
-                    auto *q = dense_t16_q8->p;
-                    strix::core::act_q8_1::dispatch_matmat_iu4_g64_soa_q8_1_t16(
-                        static_cast<const std::uint8_t *>(w), X, Y, q,
-                        reinterpret_cast<float *>(q + size_t(T) * k), k, rows, clamp, stream, false);
-                    return;
-                }
                 const size_t x_need = size_t(T) * k;
                 if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x_need)
                     pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x_need);
