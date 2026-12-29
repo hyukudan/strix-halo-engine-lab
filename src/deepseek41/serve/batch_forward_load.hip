@@ -548,12 +548,14 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     // captured independently of the surrounding transaction.
     segments_allowed = segments_allowed && options.native_experts.empty();
 #endif
+    const bool shared_overlap = strix::envcfg::flag("STRIX_DS41_SHARED_OVERLAP", false);
     if (segments_allowed && ::strix::envcfg::flag("STRIX_DS41_BATCH_GRAPHS", false, EnvFlagMatch::exact)) {
         // STRIX_DS41_BATCH_GRAPH_SPANS (default on with the graphs, =0 the two fixed segments per layer): every maximal
         // run of device-only steps between exchanges and position-dependent attention, one stage per first step.
         m.graph_spans = ::strix::envcfg::flag("STRIX_DS41_BATCH_GRAPH_SPANS", true, EnvFlagMatch::exact);
         m.segment_graphs = std::make_unique<Impl::SegmentGraphs>(
-            std::max<std::size_t>(2U * std::size_t{options.layers}, m.plan.steps.size()));
+            std::max<std::size_t>(2U * std::size_t{options.layers}, m.plan.steps.size()),
+            shared_overlap);  // admit the shared stream's fork/join event nodes
         std::fprintf(stderr, "deepseek41 batch forward: target graphs=%s\n", m.graph_spans ? "spans" : "segments");
     }
     if (strix::weight::hybrid_rot_lut::process_request().on())
@@ -597,7 +599,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     check(hipStreamCreateWithFlags(&m.stream, hipStreamNonBlocking), "stream");
     // STRIX_DS41_SHARED_OVERLAP=1 (exact, default off): the shared expert's queue and its fork / join events
     // (Impl::shared_stream); admitted below once the shared expert's mode is known, else released.
-    if (strix::envcfg::flag("STRIX_DS41_SHARED_OVERLAP", false)) {
+    if (shared_overlap) {
         check(hipStreamCreateWithFlags(&m.shared_stream, hipStreamNonBlocking), "shared overlap stream");
         check(hipEventCreateWithFlags(&m.shared_fork, hipEventDisableTiming), "shared overlap fork event");
         check(hipEventCreateWithFlags(&m.shared_join, hipEventDisableTiming), "shared overlap join event");
