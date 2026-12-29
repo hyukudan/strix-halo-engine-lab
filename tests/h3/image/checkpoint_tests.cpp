@@ -2,10 +2,53 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 using namespace strix::h3;
 namespace b=strix::h3::block;
 void require(bool ok) { if(!ok) throw std::runtime_error("checkpoint host assertion"); }
 template<class F> void rejects(F f) { bool caught=false;try { f(); } catch(const std::exception&) { caught=true; }require(caught); }
+void test_image_pdd(const std::string& root) {
+    const auto model = b::image_model_root(root + "/diffusion_models/dit.safetensors");
+    const auto cfg = b::ImageConfig::load(model);
+    require(cfg.sigmas == std::vector<float>({1,.95F,.8F,.65F,.4F,.1F,0}));
+    require(b::ImageConfig::load(b::image_model_root(root + "/transformer")).sigmas == cfg.sigmas);
+    rejects([&] { b::ImagePdd{}.resolve(root + "/shards"); });
+    rejects([] { b::ImagePdd{}.select("--pdd-bank", "auto"); });
+    std::ostringstream receipt;
+    for (const std::string mode : {"raw", "fused"}) {
+        b::ImagePdd policy;
+        policy.select("--pdd-bank", mode);
+        policy.resolve(model);
+        rejects([&] { policy.select("--pdd-fused-heads", "other"); });
+        b::GlobalWeights g;
+        g.audio_enabled = false;
+        rejects([&] { policy.apply(g, cfg, receipt); });
+        constexpr std::size_t slice = b::kVideoPatch * b::kHidden;
+        g.pdd_steps = 6;
+        g.video_out = {6*b::kVideoPatch, b::kHidden, std::vector<float>(6*slice, 1),
+                       std::vector<float>(6*b::kVideoPatch, -2)};
+        std::fill_n(g.video_out.w.begin(), slice, 16);
+        std::fill_n(g.video_out.b.begin(), b::kVideoPatch, 5);
+        policy.apply(g, cfg, receipt);
+        require(g.pdd_fused && g.video_out.w.front() == 16 && g.video_out.b.front() == 5);
+        for (unsigned i = 1; i < 6; ++i) {
+            require(g.video_out.w[i*slice] == (mode == "raw" ? 17 : 1));
+            require(g.video_out.b[i*b::kVideoPatch] == (mode == "raw" ? 3 : -2));
+        }
+        rejects([&] { policy.apply(g, cfg, receipt); });
+    }
+    for (bool discover : {true, false}) {
+        b::ImagePdd policy;
+        if (!discover) policy.select("--pdd-fused-heads", root + "/pdd_fused_heads.safetensors");
+        policy.resolve(discover ? model : root + "/shards");
+        b::GlobalWeights g;
+        g.audio_enabled = false;
+        policy.apply(g, cfg, receipt);
+        require(g.pdd_steps == 6 && g.pdd_fused && g.video_out.w.back() == 3 && g.video_out.b.back() == -4);
+    }
+    require(receipt.str().find(std::to_string(b::image_float_digest(cfg.sigmas))) != std::string::npos);
+}
+
 int main(int argc,char** argv) try {
     if(argc==4 && std::string(argv[1])=="--decode") {
         b::SafeTensors st(argv[2],b::CheckpointNames::image_dit);
@@ -36,6 +79,7 @@ int main(int argc,char** argv) try {
     }
     if(argc!=2) throw std::invalid_argument("checkpoint_tests FIXTURE_DIR or --decode FILE OUT");
     const std::string root=argv[1];
+    test_image_pdd(root);
     const std::vector<std::string> names={"adaln_t_table","rope.inv_freq","blocks.0.attn.qkv_proj.weight",
         "blocks.49.mlp.fc2.weight","blocks.0.attn.qkv_proj.weight_s_rel","blocks.0.attn.qkv_proj.weight_s_channel",
         "blocks.0.attn.qkv_proj.weight_codebook","blocks.0.attn.qkv_proj.comfy_quant","blocks.0.adaln_proj.linear.weight",
