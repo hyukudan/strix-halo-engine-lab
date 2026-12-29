@@ -369,6 +369,12 @@ file's policy values and the arm selection.
 
 ## CUDA serving and K-quant support
 
+On the CUDA fast router with cuBLASLt, set `STRIX_QRTX_ROUTE_SBGEMM=1` before
+startup to try one wider logits GEMM across two or more full 2,048-row chunks.
+The tail keeps its usual plan. A wider plan can select a different algorithm
+and change logits. Device qualification is pending. Restart with
+`STRIX_QRTX_ROUTE_SBGEMM=0` (the default) to restore per-chunk dispatch.
+
 On CUDA (`apps/cuda_qwen_serve_main.cu`), `models/qwen4-35b-a3b.toml` declares
 `[drafter.policy.block_default_rows] cuda = 6`, so DFlash-2 defaults to `B=6` when the
 checkpoint's native block is at least 8 and `--dflash-block` is unset. Verified live
