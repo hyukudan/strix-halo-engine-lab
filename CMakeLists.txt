@@ -1296,6 +1296,12 @@ if(BUILD_TESTING)
     target_compile_features(strix-dense-row-plan-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-dense-row-plan-tests)
     add_test(NAME strix-dense-row-plan-tests COMMAND strix-dense-row-plan-tests)
+
+    add_executable(strix-strided-batched-gemm-tests tests/strided_batched_gemm_tests.cpp)
+    target_include_directories(strix-strided-batched-gemm-tests PRIVATE include)
+    target_compile_features(strix-strided-batched-gemm-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-strided-batched-gemm-tests)
+    add_test(NAME strix-strided-batched-gemm-tests COMMAND strix-strided-batched-gemm-tests)
     # STRIX_HIP_BF16_FIXED_TRACE analyser: digest partition, file round trip, race / nondet / width verdicts.
     add_executable(strix-bf16-fixed-trace-tests tests/bf16_fixed_trace_tests.cpp)
     target_include_directories(strix-bf16-fixed-trace-tests PRIVATE src)
