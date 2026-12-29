@@ -19785,18 +19785,12 @@ inline int run_main(int argc, char **argv) {
             for (unsigned c = 0; c < concurrency; ++c) runner.copy_single_state_to_slot(c);
         }
         std::vector<std::vector<unsigned>> slot_gen(concurrency);
-        std::vector<char> slot_done(concurrency, 0);
-        unsigned slots_done_count = 0;
         std::vector<unsigned> slot_tok(concurrency, next_id);
         std::vector<unsigned> slot_pos(concurrency, pos);
         for (unsigned c = 0; c < concurrency; ++c) {
             if (distinct_prompts) {
                 slot_tok[c] = distinct_init_tok[c];
                 slot_pos[c] = distinct_init_pos[c];
-                if (distinct_init_tok[c] == set.cfg.eos_id) {
-                    slot_done[c] = 1;
-                    ++slots_done_count;
-                }
             }
             slot_gen[c].push_back(slot_tok[c]);
         }
@@ -19804,12 +19798,12 @@ inline int run_main(int argc, char **argv) {
         std::vector<unsigned> h_target(concurrency * 2U, 0U);
         std::vector<unsigned> h_accept(concurrency, 0U);
         unsigned mtp_round_idx = 0U;
-        while (true) {
-            bool all_done = true;
-            for (unsigned c = 0; c < concurrency; ++c) {
-                if (!slot_done[c] && slot_gen[c].size() < max_tokens) all_done = false;
-            }
-            if (all_done) break;
+        // Same-prompt parity runs use the full budget. Distinct slots stop at EOS.
+        const auto can_continue = [&](const std::vector<unsigned> &ids) {
+            return ids.size() < max_tokens && (!distinct_prompts || ids.back() != set.cfg.eos_id);
+        };
+        bool have_next = std::any_of(slot_gen.begin(), slot_gen.end(), can_continue);
+        while (have_next) {
             ++mtp_round_idx;
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_slot_tok_ids->p, slot_tok.data(),
                                                  concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
@@ -19844,7 +19838,7 @@ inline int run_main(int argc, char **argv) {
             bool any_reject = false, any_accept = false;
             size_t round_emitted = 0;
             for (unsigned c = 0; c < concurrency; ++c) {
-                if (slot_done[c] || slot_gen[c].size() >= max_tokens) {
+                if (!can_continue(slot_gen[c])) {
                     h_accept[c] = 0U;
                     continue;
                 }
@@ -19857,50 +19851,34 @@ inline int run_main(int argc, char **argv) {
                 if (acc) {
                     ++mtp_accepted;
                     slot_gen[c].push_back(h_draft[c]);
-                    if (distinct_prompts && h_draft[c] == set.cfg.eos_id) {
-                        slot_done[c] = 1;
-                        ++slots_done_count;
-                        slot_pos[c] += 1U;
-                        round_emitted += 1U;
-                    } else {
-                        slot_tok[c] = h_target[c * 2U + 1U];
-                        slot_gen[c].push_back(slot_tok[c]);
-                        if (distinct_prompts && slot_tok[c] == set.cfg.eos_id) {
-                            slot_done[c] = 1;
-                            ++slots_done_count;
-                        }
-                        slot_pos[c] += 2U;
-                        round_emitted += 2U;
-                    }
-                } else {
-                    if (slot_gen[c].size() < max_tokens) {
-                        slot_tok[c] = h_target[c * 2U];
-                        slot_gen[c].push_back(slot_tok[c]);
-                        round_emitted += 1U;
-                        if (distinct_prompts && slot_tok[c] == set.cfg.eos_id) {
-                            slot_done[c] = 1;
-                            ++slots_done_count;
-                        }
-                    }
-                    slot_pos[c] += 1U;
+                    ++slot_pos[c];
+                    ++round_emitted;
+                    if (!can_continue(slot_gen[c])) continue;
                 }
+                slot_tok[c] = h_target[c * 2U + h_accept[c]];
+                slot_gen[c].push_back(slot_tok[c]);
+                ++slot_pos[c];
+                ++round_emitted;
             }
-            if (distinct_prompts && slots_done_count == concurrency) break;
-            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_slot_accept->p, h_accept.data(),
-                                                 concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-            if (any_reject) runner.restore_gdp_slot_snaps(concurrency, runner.d_slot_accept->p);
-            const float *hv_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
+            // Only a subsequent round consumes restored GDP, previous hidden rows and warm KV.
+            have_next = std::any_of(slot_gen.begin(), slot_gen.end(), can_continue);
+            if (have_next) {
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_slot_accept->p, h_accept.data(),
+                                                     concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                if (any_reject) runner.restore_gdp_slot_snaps(concurrency, runner.d_slot_accept->p);
+                const float *hv_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
 #ifdef __HIPCC__
-            strix::hip::core::nano_slot::mtp_copy_prev_h_slots_kernel<<<dim3((set.cfg.hidden + 255U) / 256U, concurrency), 256, 0, runner.stream>>>(
-                runner.mtp_prev_h_slots->p, hv_src, runner.d_slot_accept->p, set.cfg.hidden);
+                strix::hip::core::nano_slot::mtp_copy_prev_h_slots_kernel<<<dim3((set.cfg.hidden + 255U) / 256U, concurrency), 256, 0, runner.stream>>>(
+                    runner.mtp_prev_h_slots->p, hv_src, runner.d_slot_accept->p, set.cfg.hidden);
 #else
-            mtp_copy_prev_h_slots_kernel<<<dim3((set.cfg.hidden + 255U) / 256U, concurrency), 256, 0, runner.stream>>>(
-                runner.mtp_prev_h_slots->p, hv_src, runner.d_slot_accept->p, set.cfg.hidden);
+                mtp_copy_prev_h_slots_kernel<<<dim3((set.cfg.hidden + 255U) / 256U, concurrency), 256, 0, runner.stream>>>(
+                    runner.mtp_prev_h_slots->p, hv_src, runner.d_slot_accept->p, set.cfg.hidden);
 #endif
-            // Warming reuses pf.h_all, so preserve the continuation rows first.
-            if (any_accept) runner.warm_mtp_multislot(concurrency, hv_src, mtp_h_first);
+                // Warming reuses pf.h_all, so preserve the continuation rows first.
+                if (any_accept) runner.warm_mtp_multislot(concurrency, hv_src, mtp_h_first);
+                if (do_stats_round) gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+            }
             if (do_stats_round) {
-                gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
                 stats_step_gen = round_emitted;
                 d0 = Clock::now();
             }
