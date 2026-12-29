@@ -889,7 +889,8 @@ __global__ __launch_bounds__(256) void dsa_mqa_wmma_fa_dpos_kernel(
         __syncthreads();
 
         F32x8 s_acc = {};
-#pragma unroll
+        // Bound Q/K lookahead while all 128 output floats are live.
+#pragma unroll 2
         for (int dt = 0; dt < DT; ++dt) {
             Half16 qf;
             if (q_live_r) {
@@ -904,7 +905,6 @@ __global__ __launch_bounds__(256) void dsa_mqa_wmma_fa_dpos_kernel(
             s_acc = wmma_f16(qf, kf, s_acc);
         }
 
-        float p_val[8];
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
             const unsigned row_in_tile = 2U * e + rh;
@@ -922,7 +922,7 @@ __global__ __launch_bounds__(256) void dsa_mqa_wmma_fa_dpos_kernel(
             const float m_new = fmaxf(m_old, m_tile);
             const float alpha = (m_new > -INFINITY) ? expf(m_old - m_new) : 0.0f;
             const float p = valid ? expf(sc - m_new) : 0.0f;
-            p_val[e] = p;
+            s_p[wid][row_in_tile * TK + l16] = static_cast<_Float16>(p);
 
             float l_tile = p;
             l_tile += __shfl_xor(l_tile, 1, 32);
@@ -935,11 +935,6 @@ __global__ __launch_bounds__(256) void dsa_mqa_wmma_fa_dpos_kernel(
 #pragma unroll
             for (int dt = 0; dt < DT; ++dt) o_acc[dt][e] *= alpha;
         }
-
-#pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            s_p[wid][(2U * e + rh) * TK + l16] = static_cast<_Float16>(p_val[e]);
-        }
 #if defined(__HIP_PLATFORM_AMD__)
         __builtin_amdgcn_wave_barrier();
 #else
@@ -948,6 +943,9 @@ __global__ __launch_bounds__(256) void dsa_mqa_wmma_fa_dpos_kernel(
         const Half16 pf = load_h16(&s_p[wid][l16 * TK]);
 #pragma unroll
         for (int dt = 0; dt < DT; ++dt) {
+            // Keep the unrolled accumulator indexing static, but limit LDS
+            // prefetch to two V fragments at a time.
+            if ((dt & 1) == 0) flash_w4a16::f16t::detail::sched_fence();
             Half16 vf;
 #pragma unroll
             for (int kk = 0; kk < TK; ++kk) vf[kk] = s_v[kk * D + dt * 16 + l16];
@@ -967,6 +965,15 @@ __global__ __launch_bounds__(256) void dsa_mqa_wmma_fa_dpos_kernel(
             op[dt * 16 + l16] = o_acc[dt][e] * inv_l;
         }
     }
+}
+
+// The indexer supplies causal, absolute cache indices in the first count[t] slots.
+// A block processes all 16 heads of one query, sharing the E4M3 gather.
+inline void enqueue_nano_dsa_selected(const std::uint8_t *kv, const float *scales,
+                                      const unsigned *ids, const unsigned *count,
+                                      const float *q, float *out, unsigned rows,
+                                      unsigned stride, hipStream_t stream) {
+    flash_wy_fa::enqueue_dsa_selected_wmma_batch<16>(kv, scales, ids, q, out, rows, stride, stream, count);
 }
 
 // ============================================================================
@@ -1070,14 +1077,14 @@ template <unsigned Waves, unsigned H = 24U> struct NanoGdp6Iu4Cols {
     __device__ __forceinline__ Raw stage_load(unsigned tile, unsigned col, unsigned unit) const {
         const unsigned o0 = 16U * (v.tile0 + tile) + col;
         const unsigned o = o0 < kTot ? o0 : (kTot - 1U);
-        unsigned mi = 0, lo = o;
-        if (o < kO1)      { mi = 0; lo = o; }
-        else if (o < kO2) { mi = 1; lo = o - kO1; }
-        else if (o < kO3) { mi = 2; lo = o - kO2; }
-        else if (o < kO4) { mi = 3; lo = o - kO3; }
-        else if (o < kO5) { mi = 4; lo = o - kO4; }
-        else              { mi = 5; lo = o - kO5; }
-        return flash_w4a16::RmIu4Cols<Waves>::load(v.w[mi], v.s[mi], v.in, lo, unit);
+        // Constant slots let the compiler scalarize both six-pointer arrays.
+        using Cols = flash_w4a16::RmIu4Cols<Waves>;
+        if (o < kO1) return Cols::load(v.w[0], v.s[0], v.in, o, unit);
+        if (o < kO2) return Cols::load(v.w[1], v.s[1], v.in, o - kO1, unit);
+        if (o < kO3) return Cols::load(v.w[2], v.s[2], v.in, o - kO2, unit);
+        if (o < kO4) return Cols::load(v.w[3], v.s[3], v.in, o - kO3, unit);
+        if (o < kO5) return Cols::load(v.w[4], v.s[4], v.in, o - kO4, unit);
+        return Cols::load(v.w[5], v.s[5], v.in, o - kO5, unit);
     }
     __device__ __forceinline__ void stage_decode(const Raw &raw, flash_w4a16::U4 *nb) const {
         Raw r = raw;
@@ -1115,7 +1122,8 @@ inline void enqueue_nano_gdp6_iu4_x16_h(flash_w4a16::Gdp6View v, const _Float16 
     const flash_w4a16::f16t::Plan pl = flash_w4a16::f16t::plan(kTiles, v.rows, true);
     v.tile0 = 0U;
     if (pl.full) {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (nano_gdp6_iu4_x16_kernel<16U, W, H>), dim3(pl.full, gx), dim3(32U * W), 0, stream, v, xt);
+        // Two TC8 blocks cover each full TC16 panel with half the accumulators.
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (nano_gdp6_iu4_x16_kernel<8U, W, H>), dim3(2U * pl.full, gx), dim3(32U * W), 0, stream, v, xt);
     }
     v.tile0 = 16U * pl.full;
     if (pl.tc == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (nano_gdp6_iu4_x16_kernel<1U, W, H>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v, xt);

@@ -5,6 +5,7 @@
 #if defined(__HIPCC__)
 
 #include "core/act_q8_1.cuh"
+#include "strix/attn/selected_keys.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include <hip/hip_runtime.h>
 #include <cstdint>
@@ -1426,7 +1427,8 @@ __global__ __launch_bounds__(256) void dsa_selected_wmma_batch_kernel(
     const unsigned *__restrict__ ids, // [T, k_sel]
     const float *__restrict__ q,      // [T, HEADS, D]
     float *__restrict__ out,          // [T, HEADS, D]
-    unsigned k_sel) {
+    unsigned k_sel,
+    const unsigned *__restrict__ count) {
     static_assert((HEADS % 16) == 0, "HEADS must be a multiple of 16");
     static_assert(D == 256 && TK == 16, "dsa_selected_wmma_batch_kernel assumes D=256, TK=16");
     constexpr int WARPS = 8;
@@ -1447,14 +1449,14 @@ __global__ __launch_bounds__(256) void dsa_selected_wmma_batch_kernel(
     const unsigned tok = blockIdx.x;
     const unsigned h_base = blockIdx.y * 16U;
     const unsigned h_soft = wid * 2U + rh;
-    const unsigned *ids_tok = ids + std::size_t(tok) * k_sel;
+    const auto keys = attn::selected_keys(ids, count, tok, k_sel);
     const float *q_tok = q + std::size_t(tok) * HEADS * D;
 
     F32x8 o_acc[DT_PER_WARP];
     float m_soft;
     float l_soft;
     dsa_selected_wmma_core<HEADS, D, TK, WARPS>(
-        kv, kv_scales, ids_tok, q_tok, h_base, 0U, k_sel,
+        kv, kv_scales, keys.ids, q_tok, h_base, 0U, keys.size,
         s_k, s_v, s_s_part, s_p, s_alpha, o_acc, m_soft, l_soft);
 
     // Publish final softmax denominators across warps; preserve NaNs (l != 0.0f).
@@ -1489,13 +1491,14 @@ inline void enqueue_dsa_selected_wmma_batch(
     float *out,            // [T, HEADS, D]
     unsigned T,
     unsigned k_sel,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const unsigned *count = nullptr) { // optional [T], k_sel remains the physical stride
     static_assert((HEADS % 16) == 0, "HEADS must be a multiple of 16");
     static_assert(D == 256 && TK == 16, "enqueue_dsa_selected_wmma_batch assumes D=256, TK=16");
     if (T == 0U) return;
     const unsigned head_groups = HEADS / 16U;
     dsa_selected_wmma_batch_kernel<HEADS, D, TK><<<dim3(T, head_groups), 256, 0, stream>>>(
-        kv, kv_scales, ids, q, out, k_sel);
+        kv, kv_scales, ids, q, out, k_sel, count);
 }
 
 } // namespace strix::nemochonk::flash_wy_fa
