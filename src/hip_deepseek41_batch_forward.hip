@@ -516,6 +516,9 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         if (s.position + s.count > m.slots[s.slot].capacity) throw std::out_of_range("deepseek41 batch forward: a request's context is full");
     // pipeline TAIL (step_boundary): one boundary per segment, at its position, with its rows' tokens and the cut's sections
     const bool tail = first_layer != 0U;
+    // Resolve before either segment or whole-pass capture. Both graph keys include the effective schedule.
+    const bool dual_half_sum = R == 1U && !m.distributed() && !tail && !front_cut && !m.shexp_tp &&
+        m.shared_mode == 0 && ::strix::envcfg::flag("STRIX_DS41_HALF_SUM_DUAL", false, EnvFlagMatch::exact);
     ds41::pipe::BoundaryPlan cut;
     if (tail) {
         if (boundaries.size() != segments.size())
@@ -2302,20 +2305,17 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 pending_sum = PendingSum{static_cast<std::int64_t>(layer), m.shared.p, low, high};
                 break;
             }
-            for (std::uint32_t half = 0; half < 2U; ++half) {
-                ds41::HalfSumView v;
-                v.raw = m.raw.p;
-                v.weights = m.route_w.p;
-                v.order = m.built.order.p;
-                v.low_counts = m.built.low_counts.p;
-                v.rows = R;
-                v.top_k = K;
-                v.hidden = H;
-                v.half = half;
-                v.out = half == 0U ? m.low.p : m.high.p;
-                // shexp-tp, both ranks here: each half takes its rank's partial (S0 + P0, S1 + P1)
-                if (m.shexp_tp && m.half_sum_add) ds41::enqueue_half_sum_add(v, half == 0U ? m.shared.p : m.tr_p1.p, st);
-                else ds41::enqueue_half_sum(v, st);
+            ds41::HalfSumView v{m.raw.p, m.route_w.p, m.built.order.p, m.built.low_counts.p, R, K, H, 0U, m.low.p};
+            if (dual_half_sum) {
+                ds41::enqueue_half_sum_dual(v, m.high.p, st);
+            } else {
+                for (std::uint32_t half = 0; half < 2U; ++half) {
+                    v.half = half;
+                    v.out = half == 0U ? m.low.p : m.high.p;
+                    // shexp-tp, both ranks here: each half takes its rank's partial (S0 + P0, S1 + P1)
+                    if (m.shexp_tp && m.half_sum_add) ds41::enqueue_half_sum_add(v, half == 0U ? m.shared.p : m.tr_p1.p, st);
+                    else ds41::enqueue_half_sum(v, st);
+                }
             }
             if (m.shexp_tp) {  // shexp-tp, both ranks here: y = (S0 + P0) + (S1 + P1)
                 if (!m.half_sum_add) {
@@ -2524,7 +2524,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         bool recent_ready = false;
         const auto segment_programs = [&](bool ready) {
             if (!recent || ready != recent_ready) {
-                recent = m.segment_graphs->programs({R, ready});
+                recent = m.segment_graphs->programs({R, ready, dual_half_sum});
                 recent_ready = ready;
             }
             return recent;
@@ -2714,7 +2714,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 for (unsigned l = 0; l < state.carry.size(); ++l) layers[l].carry_cur = state.carry[l];
             };
             const auto entry = snapshot();
-            auto* program = m.warm_pass.programs({R, segment.slot, pass_grid, m.slots[segment.slot].pool_begin, entry});
+            auto* program = m.warm_pass.programs({R, segment.slot, pass_grid, m.slots[segment.slot].pool_begin, entry, dual_half_sum});
             if (program) {
                 launched = m.warm_pass.try_launch(*program, 0, st, [&] {
                     pass();

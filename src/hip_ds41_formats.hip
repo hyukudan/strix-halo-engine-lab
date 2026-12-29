@@ -2239,10 +2239,23 @@ bool enqueue_router_routes(const RouterView& view, const BuildRoutesView& routes
     enqueue_router_impl(view, stream, &routes);
     return true;
 }
-void enqueue_half_sum(const HalfSumView& view, void* stream) {
+static void validate_half_sum(const HalfSumView& view) {
     if (!view.raw || !view.weights || !view.order || !view.low_counts || !view.out || view.rows == 0U || view.top_k == 0U ||
         view.hidden == 0U || view.half > 1U)
         throw std::invalid_argument("ds41 half sum view is inconsistent");
+}
+void enqueue_half_sum_dual(const HalfSumView& low, float* high, void* stream) {
+    validate_half_sum(low);
+    if (low.half != 0U || !high || high == low.out)
+        throw std::invalid_argument("ds41 dual half sum requires a low view and separate high output");
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(moe_core::half_sum_dual_kernel<>),
+                         moe_core::half_sum_dual_grid(low.hidden, low.rows), dim3(moe_core::half_sum_dual_threads), 0,
+                         static_cast<hipStream_t>(stream), low.raw, low.weights, low.order, low.low_counts,
+                         low.top_k, low.hidden, low.out, high);
+    check(hipGetLastError(), "dual half sum launch");
+}
+void enqueue_half_sum(const HalfSumView& view, void* stream) {
+    validate_half_sum(view);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, half_sum_kernel, dim3((view.hidden + 255U) / 256U, view.rows), dim3(256), 0, static_cast<hipStream_t>(stream), view);
     check(hipGetLastError(), "half sum launch");
 }

@@ -402,6 +402,7 @@
 {"STRIX_DS41_FP8_W", "text", "site", "unclassified", "docs/models/deepseek-v4.1/formats.md"},
 {"STRIX_DS41_GPU_FORK_SLOT", "text", "site", "unclassified", ""},
 {"STRIX_DS41_HALF_SUM_ADD", "flag", "off", "unclassified", "docs/models/deepseek-v4.1/production-defaults.md"},
+{"STRIX_DS41_HALF_SUM_DUAL", "flag", "off", "unclassified", "docs/models/deepseek-v4.1/production-defaults.md"},
 {"STRIX_DS41_HALF_SUM_CHUNKS", "number", "site", "unclassified", "docs/models/deepseek-v4.1/production-defaults.md"},
 {"STRIX_DS41_HC_COLLAPSE_ONCE", "flag", "on", "unclassified", ""},
 {"STRIX_DS41_HC_SITE", "flag", "on", "unclassified", ""},
