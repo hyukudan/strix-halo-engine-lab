@@ -2667,13 +2667,13 @@ PrefillResult DevicePrefill::run(std::span<const std::uint32_t> tokens) {
 // Lookup runs before the request reaches the other rank, so it must not allocate mirrors or exchange.
 static std::string d1_scope_missing(const DevicePrefill::Impl& m, bool captures_allow_route) {
     const auto& o = m.options;
-    if (!m.distributed()) return " one rank";
+    if (!m.distributed() && !pair_defaults::profile_resolution().allow_pending) return " one rank";
     const char* baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
     const bool baseline_on = baseline && *baseline && std::string_view(baseline) != "0";
     std::string missing;
     const auto& c = m.model.config;
-    const std::string tname = o.communicator->transport_name();
-    const bool transport_ok = tname.starts_with("usb4-host:") || tname.starts_with("usb4") ||
+    const std::string tname = m.distributed() ? o.communicator->transport_name() : "";
+    const bool transport_ok = !m.distributed() || tname.starts_with("usb4-host:") || tname.starts_with("usb4") ||
                               tname.starts_with("rdma") || tname.starts_with("tcp") ||
                               tname.find("rdma") != std::string::npos;
     // Validate DS41-Flash architectural geometry rather than 1017-Q2's exact byte count so 1214 admits D1 FAST/TURBO.
@@ -2724,7 +2724,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         throw std::invalid_argument("deepseek41 D1: invalid first piece");
     const auto first = pieces ? tokens.first(first_rows) : tokens;
     if (startup.profile != strix::profile::Name::fast && !startup.is_turbo()) return run(tokens);
-    if (!m.distributed()) {
+    if (!m.distributed() && !startup.allow_pending) {
         auto single = run(first);
         single.profile_route = "previous: one rank (the band rows bind the pair)";
         return single;
@@ -2778,7 +2778,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     }
     // The D1 vote also agrees the opt-in W4A4 layer set, row threshold and physical limits
     // before allocating. A separate allocation vote releases both ranks on either failure.
-    const bool d1_w4a4 = !pieces && prefix.resume == 0U && w4a4::decline_reason(true, false, m.expert_tp) == nullptr;
+    const bool d1_w4a4 = m.distributed() && !pieces && prefix.resume == 0U && w4a4::decline_reason(true, false, m.expert_tp) == nullptr;
     const std::uint32_t w4a4_min = w4a4_min_rows();
     std::vector<std::uint8_t> w4a4_mask;
     std::string w4a4_memory;
@@ -2811,18 +2811,23 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
                                             w4a4_vote.word(), ds41::w4a4_cache::layer_bits(w4a4_mask), plan,
                                             ds41::w4a4_cache::down_a8_bits(w4a4_mask)};
     std::array<std::uint64_t, 6> peer{};
-    o.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(peer)),
-        strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x44315046U, 0U});
-    if (peer[0] != mine[0]) throw std::runtime_error("deepseek41 D1: ranks disagree on prompt length");
-    if (peer[4] != mine[4]) throw std::runtime_error("deepseek41 D1: ranks disagree on prefix or snapshot plan");
-    const bool admitted = pair_defaults::paired_d1(mine[1], peer[1]);
+    bool admitted = local;
+    if (m.distributed()) {
+        o.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(peer)),
+            strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x44315046U, 0U});
+        if (peer[0] != mine[0]) throw std::runtime_error("deepseek41 D1: ranks disagree on prompt length");
+        if (peer[4] != mine[4]) throw std::runtime_error("deepseek41 D1: ranks disagree on prefix or snapshot plan");
+        admitted = pair_defaults::paired_d1(mine[1], peer[1]);
+    }
     auto deferred = snapshots.release_if_admitted(admitted, m.snap_next);
-    if (!admitted || !d1_w4a4) {  // W4A4 is not this request's route: the pair holds none of its memory
+    if (m.distributed() && (!admitted || !d1_w4a4)) {  // W4A4 is not this request's route: the pair holds none of its memory
         m.w4a4_pair_mask = 0U;
         m.release_w4a4(!ds41::w4a4_cache::memory_short(w4a4_memory));
     }
     if (!admitted) {
-        std::fprintf(stderr, "deepseek41 D1: %zu prompt tokens, no paired D1 admission (this rank: %s%s; peer: %s); previous prefill route\n",
+        if (!m.distributed())
+            std::fprintf(stderr, "deepseek41 D1: single rank declined: %s%s\n", why, missing.c_str());
+        else std::fprintf(stderr, "deepseek41 D1: %zu prompt tokens, no paired D1 admission (this rank: %s%s; peer: %s); previous prefill route\n",
                      tokens.size(), local ? "admitted" : why, missing.c_str(), peer[1] != 0U ? "admitted" : "declined");
         auto previous = run(first);
         previous.profile_route = std::string("previous: ") + (local ? "peer not admitted" : std::string(why) + missing);
