@@ -31,7 +31,7 @@ def resolve(config, mode, env):
         raise ValueError(f"unknown config fields {sorted(unknown)}")
     paths = {"config_json": str(config)}
     for key in KEYS:
-        if key == "wan22_vae" and mode == "t2i":
+        if (key == "wan22_vae" and mode == "t2i") or (key == "ear_vae" and mode in ("t2i", "i2i")):
             paths[key] = None
             continue
         value = data.get(key, "")

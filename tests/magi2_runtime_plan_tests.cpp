@@ -33,13 +33,13 @@ void scenario(Bytes ram, Bytes expected_ram, Bytes uncovered) {
     check(host.cache_slots == expected_ram && plan.coverage() == expert_instances - uncovered);
     check(fixed_bytes + plan.device_capacity()*slot_bytes <= 88*gib);
     check((host.cache_slots + host.ring_slots)*slot_bytes <= (ram-16)*gib);
-    check(plan.requests() == 288 && plan.ssd_bytes(288) == 509607936);
+    check(plan.requests() == 4608 && plan.ssd_bytes(4608) == 8153726976ULL);
     check(plan.ssd_bytes(0) == 0 && plan.ssd_bytes(1) == 1769472);
-    rejects<std::out_of_range>([&] { plan.ssd_bytes(289); });
+    rejects<std::out_of_range>([&] { plan.ssd_bytes(4609); });
     const auto json = plan.summary_json(1);
     check(json == RuntimePlan(budget, 8, gate, down, fixture()).summary_json(1));
     check(json.find(R"("ssd_bytes_per_step":1769472,)") != std::string::npos);
-    check(json.ends_with(std::to_string(509607936 * uncovered) + R"(,"denominator":147456}})"));
+    check(json.ends_with(std::to_string(8153726976ULL * uncovered) + R"(,"denominator":147456}})"));
     std::cout << json << '\n';
     for (auto tier : {Cache::Tier::device, Cache::Tier::ram}) {
         auto cache = plan.make_cache(tier);
@@ -51,7 +51,7 @@ void scenario(Bytes ram, Bytes expected_ram, Bytes uncovered) {
 }
 
 void views() {
-    const RuntimePlan plan({UINT64_MAX, 0, 0, 0, 0}, 4096, gate, down, fixture());
+    const RuntimePlan plan({UINT64_MAX, 0, 0, 0, 0}, 256, gate, down, fixture());
     check(plan.device_capacity() == expert_instances && plan.host().ring_slots == 0);
     check(plan.ssd_bytes(plan.requests()) == tensor_bytes - fixed_bytes);
     std::vector<std::byte> slot(slot_bytes);

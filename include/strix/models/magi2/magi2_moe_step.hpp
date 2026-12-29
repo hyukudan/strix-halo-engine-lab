@@ -15,36 +15,51 @@ using Hidden = std::array<float, 512>;
 
 struct TopEight {
     PrefetchSchedule::Route ids{};
-    std::array<double, 8> weights{};
+    std::array<float, 8> weights{};
 };
 
-inline TopEight route_top8(std::span<const float> logits) {
-    if (logits.size() != experts_per_layer ||
-        !std::all_of(logits.begin(), logits.end(), [](float x) { return std::isfinite(x); }))
-        throw std::invalid_argument("invalid MAGI-2 router logits");
-    TopEight route;
-    std::array<std::size_t, experts_per_layer> order;
-    std::iota(order.begin(), order.end(), std::size_t{0});
-    std::partial_sort_copy(order.begin(), order.end(), route.ids.begin(), route.ids.end(),
-        [&](auto a, auto b) { return logits[a] == logits[b] ? a < b : logits[a] > logits[b]; });
-    double total = 0;
-    for (std::size_t i = 0; i < route.ids.size(); ++i) {
-        total += std::exp(double(logits[route.ids[i]]) - logits[route.ids.front()]);
-        route.weights[i] = total;
+using SplitHidden = std::array<Hidden, router_heads>;
+using HeadRoutes = std::array<TopEight, router_heads>;
+
+inline HeadRoutes route_heads(std::span<const float> logits, std::span<const float> bias,
+                              float scale = default_route_scale) {
+    if (logits.size() != experts_per_layer || bias.size() != experts_per_layer ||
+        !std::isfinite(scale) || scale <= 0)
+        throw std::invalid_argument("invalid MAGI-2 router inputs");
+    HeadRoutes routes{};
+    for (std::size_t h = 0; h < router_heads; ++h) {
+        const auto base = h * experts_per_head;
+        std::array<float, experts_per_head> scores{}, ranks{};
+        std::array<std::size_t, experts_per_head> order{};
+        std::iota(order.begin(), order.end(), base);
+        for (std::size_t i = 0; i < order.size(); ++i) {
+            const float x = logits[base + i], b = bias[base + i];
+            if (!std::isfinite(x) || !std::isfinite(b))
+                throw std::invalid_argument("nonfinite MAGI-2 router input");
+            scores[i] = 1.f / (1.f + std::exp(-x));
+            ranks[i] = scores[i] + b;
+        }
+        auto& [ids, weights] = routes[h];
+        std::partial_sort_copy(order.begin(), order.end(), ids.begin(), ids.end(), [&](auto a, auto b) {
+            const float x = ranks[a - base], y = ranks[b - base];
+            return x == y ? a < b : x > y;
+        });
+        float total = 0;
+        for (auto id : ids) total += scores[id - base];
+        for (std::size_t i = 0; i < ids.size(); ++i)
+            weights[i] = scores[ids[i] - base] / std::max(total, 1e-12f) * scale;
     }
-    // Differences of increasing CDF endpoints conserve one in rank order.
-    double previous = 0;
-    for (auto& w : route.weights) {
-        const double endpoint = w / total;
-        w = endpoint - previous;
-        previous = endpoint;
-    }
-    return route;
+    return routes;
+}
+
+inline float clamped_swiglu(float gate, float up) {
+    const float g = std::min(gate, 7.f);
+    return g * (1.f / (1.f + std::exp(-1.702f * g))) * (std::clamp(up, -7.f, 7.f) + 1.f);
 }
 
 struct MoeStepResult {
-    Hidden output{};
-    std::array<TopEight, moe_layers> routes{};
+    SplitHidden output{};
+    std::array<HeadRoutes, moe_layers> routes{};
     std::size_t hits{}, misses{};
     std::int64_t route_ns{}, lookup_ns{}, read_ns{}, combine_ns{}, total_ns{};
 
@@ -52,7 +67,7 @@ struct MoeStepResult {
         std::ostringstream s;
         s.imbue(std::locale::classic());
         s << std::setprecision(17) << R"({"layers":)" << moe_layers
-          << R"(,"top_k":8,"requests":)" << hits + misses
+          << R"(,"heads":16,"top_k":8,"requests":)" << hits + misses
           << R"(,"hits":)" << hits << R"(,"misses":)" << misses
           << R"(,"hit_rate":)" << (hits ? double(hits) / double(hits + misses) : 0.)
           << R"(,"read_batches":)" << misses << R"(,"read_bytes":)" << misses * slot_bytes
@@ -122,7 +137,7 @@ class MoeStep {
         Hidden y{};
         project(v.gate, x, pair);
         for (std::size_t i = 0; i < mid.size(); ++i)
-            mid[i] = (pair[i] / (1.f + std::exp(-pair[i]))) * pair[mid.size() + i];
+            mid[i] = clamped_swiglu(pair[i], pair[mid.size() + i]);
         project(v.down, mid, y);
         return y;
     }
@@ -147,69 +162,75 @@ public:
 
     // One dispatcher. Router receives the preceding layer's combined output.
     template<class Router>
-    MoeStepResult run(Hidden input, Router&& router) {
+    MoeStepResult run(SplitHidden input, Router&& router, float scale = default_route_scale) {
         const auto start = Clock::now();
         MoeStepResult result;
-        PrefetchSchedule schedule;
+        std::array<PrefetchSchedule, router_heads> schedules{};
         for (std::size_t l = 0; l < moe_layers; ++l) {
             const LayerDescriptor layer{l * experts_per_layer, {4096, 512}, {512, 2048}};
             auto mark = Clock::now();
-            const auto& route = result.routes[l] = route_top8(router(l, std::as_const(input)));
+            const auto& [logits, bias] = router(l, std::as_const(input));
+            result.routes[l] = route_heads(logits, bias, scale);
             result.route_ns += elapsed(mark);
-            mark = Clock::now();
-            Tickets tickets{};
-            PrefetchSchedule::Hits hits{};
-            try {
-                for (std::size_t i = 0; i < tickets.size(); ++i) {
-                    const auto req = cache_.request(layer.key(route.ids[i]));
-                    hits[i] = req.result == Cache::Result::hit;
-                    require(hits[i] || req.result == Cache::Result::miss);
-                    tickets[i] = req.ticket;
-                    if (hits[i]) {
-                        require(cache_.lease(req.ticket));
-                        ++result.hits;
-                    } else ++result.misses;
-                }
-                require(schedule.demand(l, route.ids, hits));
-                result.lookup_ns += elapsed(mark);
+            // Serial head batches retain the eight-slot staging bound.
+            for (std::size_t h = 0; h < router_heads; ++h) {
+                auto& schedule = schedules[h];
+                const auto& route = result.routes[l][h];
                 mark = Clock::now();
-                while (auto job = schedule.issue()) {
-                    const auto pos = std::find(route.ids.begin(), route.ids.end(), job->expert);
-                    const auto ticket = tickets.at(static_cast<std::size_t>(pos - route.ids.begin()));
-                    require(cache_.state(ticket) == Cache::State::reading);
-                    load(layer.key(job->expert), ticket);
-                    require(cache_.complete(ticket, Cache::State::reading, true));
-                    require(cache_.lease(ticket));
-                    require(schedule.complete(*job, true));
+                Tickets tickets{};
+                PrefetchSchedule::Hits hits{};
+                try {
+                    for (std::size_t i = 0; i < tickets.size(); ++i) {
+                        const auto req = cache_.request(layer.key(route.ids[i]));
+                        hits[i] = req.result == Cache::Result::hit;
+                        require(hits[i] || req.result == Cache::Result::miss);
+                        tickets[i] = req.ticket;
+                        if (hits[i]) {
+                            require(cache_.lease(req.ticket));
+                            ++result.hits;
+                        } else ++result.misses;
+                    }
+                    require(schedule.demand(l, route.ids, hits));
+                    result.lookup_ns += elapsed(mark);
+                    mark = Clock::now();
+                    while (auto job = schedule.issue()) {
+                        const auto pos = std::find(route.ids.begin(), route.ids.end(), job->expert);
+                        const auto ticket = tickets.at(static_cast<std::size_t>(pos - route.ids.begin()));
+                        require(cache_.state(ticket) == Cache::State::reading);
+                        load(layer.key(job->expert), ticket);
+                        require(cache_.complete(ticket, Cache::State::reading, true));
+                        require(cache_.lease(ticket));
+                        require(schedule.complete(*job, true));
+                    }
+                    require(schedule.acquire(l));
+                    result.read_ns += elapsed(mark);
+                    mark = Clock::now();
+                    Hidden sum{};
+                    for (std::size_t i = 0; i < tickets.size(); ++i) {
+                        require(cache_.state(tickets[i]) == Cache::State::leased);
+                        const auto y = expert(layer.bind(route.ids[i], slots_[tickets[i].slot], gate_, down_), input[h]);
+                        for (std::size_t j = 0; j < sum.size(); ++j)
+                            sum[j] += route.weights[i] * y[j];
+                    }
+                    for (std::size_t j = 0; j < sum.size(); ++j) {
+                        input[h][j] = sum[j];
+                        if (!std::isfinite(input[h][j])) throw std::overflow_error("MAGI-2 nonfinite combine");
+                    }
+                    require(schedule.release(l));
+                    result.combine_ns += elapsed(mark);
+                } catch (...) {
+                    for (auto t : tickets) {
+                        if (cache_.state(t) == Cache::State::reading)
+                            cache_.complete(t, Cache::State::reading, false);
+                        else if (cache_.state(t) == Cache::State::leased)
+                            cache_.release(t);
+                        else if (cache_.state(t) == Cache::State::ready)
+                            cache_.cancel(t);
+                    }
+                    throw;
                 }
-                require(schedule.acquire(l));
-                result.read_ns += elapsed(mark);
-                mark = Clock::now();
-                std::array<double, 512> sum{};
-                for (std::size_t i = 0; i < tickets.size(); ++i) {
-                    require(cache_.state(tickets[i]) == Cache::State::leased);
-                    const auto y = expert(layer.bind(route.ids[i], slots_[tickets[i].slot], gate_, down_), input);
-                    for (std::size_t j = 0; j < sum.size(); ++j)
-                        sum[j] += route.weights[i] * y[j];
-                }
-                for (std::size_t j = 0; j < sum.size(); ++j) {
-                    input[j] = static_cast<float>(sum[j]);
-                    if (!std::isfinite(input[j])) throw std::overflow_error("MAGI-2 nonfinite combine");
-                }
-                require(schedule.release(l));
-                result.combine_ns += elapsed(mark);
-            } catch (...) {
-                for (auto t : tickets) {
-                    if (cache_.state(t) == Cache::State::reading)
-                        cache_.complete(t, Cache::State::reading, false);
-                    else if (cache_.state(t) == Cache::State::leased)
-                        cache_.release(t);
-                    else if (cache_.state(t) == Cache::State::ready)
-                        cache_.cancel(t);
-                }
-                throw;
+                for (auto t : tickets) require(cache_.release(t));
             }
-            for (auto t : tickets) require(cache_.release(t));
         }
         result.output = input;
         result.total_ns = elapsed(start);

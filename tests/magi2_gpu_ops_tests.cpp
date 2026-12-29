@@ -36,13 +36,18 @@ struct Trace final : gpu::Backend {
     void load_vae(const VaeAsset& asset) override {
         events += asset.codec == VaeCodec::Wan22 ? 'W' : asset.codec == VaeCodec::Ear ? 'A' : 'V';
     }
-    std::vector<float> encode_wan22() override { events += 'I'; return {6}; }
+    std::vector<float> encode_wan22() override { events += 'I'; return std::vector<float>(48, 6); }
+    void encode_references(VaeCodec codec, dit::References& refs) override {
+        events += 'I';
+        if (codec == VaeCodec::Ear) refs.audio.push_back({std::vector<float>(64, 8)});
+        else refs.images.push_back({std::vector<float>(48, 6)});
+    }
     void decode_turbo(std::span<const float> x) override {
-        assert(x.front() == 9);
+        assert(x.front() == (mode == I2V ? 6 : mode == I2I ? 4 : 2));
         events += 'P';
     }
     void decode_ear(std::span<const float> x) override {
-        assert(x.front() == 9);
+        assert(x.size() == 64 && std::abs(x.front() - 9) < 1e-5f);
         events += 'S';
     }
     void release_vae(VaeCodec) noexcept override { events += '-'; }
@@ -58,9 +63,14 @@ struct Trace final : gpu::Backend {
 
         Session(Trace& trace, gpu::Partition part) : t(trace), p(part) {}
         ~Session() override { t.events += 'd'; }
-        std::vector<float> embed(dit::Input in, std::span<const float> x) override {
+        std::vector<float> embed(const dit::Evaluation& in) override {
             assert(in.mode == dit_mode(t.mode));
-            assert(x.front() == (needs_reference(t.mode) ? 4 : 2));
+            assert(in.video.front() == (t.mode == I2V ? 6 : t.mode == I2I ? 4 : 2));
+            if (t.mode == R2V) {
+                assert(in.references.size() == 2 && in.references[0].audio && !in.references[1].audio);
+                assert(in.references[0].values[0] == 8 && in.references[1].values[0] == 6);
+                assert(in.references[0].coords[0] != in.references[1].coords[0]);
+            }
             return {1};
         }
         uma::Counts assignments(Bytes head) override {
@@ -103,14 +113,16 @@ struct Trace final : gpu::Backend {
             } else assert(pending == sharding::Phase{});
             if (op == mhc_mlp_post) ++t.blocks;
         }
-        void denoise(dit::Input, std::span<const float>, std::span<float> x) override {
+        dit::Latents velocity(const dit::Evaluation& in, std::span<const float>) override {
             assert(t.blocks == 40);
-            x.front() = 9;
+            t.blocks = 0;
             t.events += 'N';
+            return {std::vector<float>(in.video.size()), std::vector<float>(in.audio.size(), 1)};
         }
     };
     std::unique_ptr<gpu::DitSession> load_nvfp4(const safetensors::Checkpoint& cp,
-                                                const gpu::Conditioning&, gpu::Partition p) override {
+                                                const gpu::Conditioning&, gpu::Partition p, const ModelConfig& cfg) override {
+        assert(cfg.steps == 16 && cfg.route_scale == 5.16f);
         assert(cp.projections.contains("p.weight"));
         events += 'D';
         return std::make_unique<Session>(*this, p);
@@ -128,13 +140,15 @@ int main() {
     auto run = [&](Trace& t, GenerationMode mode, gpu::Partition p) {
         gpu::GpuOps ops(t, p);
         TextRequest req{mode, {}, {}, {}, {}};
-        if (needs_reference(mode)) {
+        if (mode == I2I) {
             req.edit_instruction = "edit";
             req.conditioning_tags = {"image"};
         } else req.prompt = "draw";
-        const std::array noise{2.0f};
-        const auto life = run_pipeline(f.paths, req, noise, needs_reference(mode) ? 0.5f : 1,
-                                       10, {1, 7, 2}, ops);
+        const bool video = video_output(mode);
+        std::vector<float> frames(video ? 96 : 48, 2), sound(video ? 64 : 0, 10);
+        const dit::Noise noise{frames, video ? 2u : 1u, sound};
+        const auto life = run_pipeline(f.paths, req, noise, mode == I2I ? 0.5f : 1,
+                                       10, {1, 7, 2}, ops, {.audio_reference = mode == R2V});
         assert(life.stage() == Stage::Complete);
     };
     for (auto mode : {T2I, I2I, T2V, I2V, R2V}) {
@@ -142,12 +156,13 @@ int main() {
             Trace t;
             run(t, mode, p);
             std::string expected = "Tt";
+            if (mode == R2V) expected += "AI-";
             if (needs_reference(mode)) expected += "WI-";
-            expected += "DNdVP-";
+            expected += "D" + std::string(16, 'N') + "dVP-";
             if (video_output(mode)) expected += "AS-";
             assert(t.mode == mode && t.events == expected);
-            assert(t.heads == moe_layers * uma::heads / p.ranks && t.experts == t.heads);
-            assert(t.reductions == (p.ranks == 2 ? 80 : 0));
+            assert(t.heads == 16 * moe_layers * uma::heads / p.ranks && t.experts == t.heads);
+            assert(t.reductions == (p.ranks == 2 ? 1280 : 0));
         }
     }
     Trace bad;
@@ -164,6 +179,6 @@ int main() {
     Trace peer;
     peer.fail_reduce = true;
     try { run(peer, R2V, {2, 1}); assert(false); }
-    catch (const std::runtime_error&) { assert(peer.events == "TtWI-Dd"); }
+    catch (const std::runtime_error&) { assert(peer.events == "TtAI-WI-Dd"); }
     return failures;
 }

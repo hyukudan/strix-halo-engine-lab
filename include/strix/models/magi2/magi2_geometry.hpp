@@ -7,7 +7,10 @@
 namespace strix::magi2 {
 using Bytes = std::uint64_t;
 inline constexpr Bytes moe_layers = 36;
-inline constexpr Bytes experts_per_layer = 4096;
+inline constexpr Bytes router_heads = 16;
+inline constexpr Bytes experts_per_head = 256;
+inline constexpr Bytes experts_per_layer = router_heads * experts_per_head;
+inline constexpr float default_route_scale = 5.16f;
 inline constexpr Bytes expert_instances = moe_layers * experts_per_layer;
 inline constexpr Bytes dense_projections = 304;
 inline constexpr Bytes tensor_bytes = 272247008400ULL;

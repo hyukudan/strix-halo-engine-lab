@@ -73,13 +73,13 @@ struct Assets {
     std::optional<VaeAsset> ear;
 };
 
-inline Assets preflight(GenerationMode mode, const ModelPaths& paths, bool audio) {
+inline Assets preflight(GenerationMode mode, const ModelPaths& paths, bool audio, bool visual = true) {
     if (!video_output(mode) && mode != GenerationMode::T2I && mode != GenerationMode::I2I)
         throw std::invalid_argument("Unknown MAGI-2 generation mode");
 
     // Preflight metadata only. Payload residency is scoped to execute().
     std::optional<VaeAsset> wan, ear;
-    if (needs_reference(mode)) {
+    if (needs_reference(mode) && (mode != GenerationMode::R2V || visual)) {
         wan = VaeAsset{VaeCodec::Wan22, file(paths.wan22_vae, "Wan2.2_VAE.pth", "Wan2.2")};
         validate(*wan);
     }
@@ -96,8 +96,8 @@ inline Assets preflight(GenerationMode mode, const ModelPaths& paths, bool audio
     return {wan, turbo, ear};
 }
 
-template<class Binding>
-void execute(Binding& binding, const VaeAsset& asset) {
+template<class Binding, class Action>
+void with_codec(Binding& binding, const VaeAsset& asset, Action action) {
     static_assert(noexcept(binding.release(asset.codec)));
     struct Guard {
         Binding& owner;
@@ -105,10 +105,15 @@ void execute(Binding& binding, const VaeAsset& asset) {
         ~Guard() { owner.release(codec); }
     } guard{binding, asset.codec};
     binding.load(asset);
-    if (asset.codec == VaeCodec::Wan22)
-        binding.encode();
-    else
-        binding.decode();
+    action();
+}
+
+template<class Binding>
+void execute(Binding& binding, const VaeAsset& asset) {
+    with_codec(binding, asset, [&] {
+        if (asset.codec == VaeCodec::Wan22) binding.encode();
+        else binding.decode();
+    });
 }
 
 } // namespace vae_detail

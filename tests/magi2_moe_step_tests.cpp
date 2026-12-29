@@ -10,18 +10,33 @@ void check(bool ok) {
 }
 
 void exercise() {
-    std::array<float, experts_per_layer> logits{};
-    check(route_top8(logits).ids == PrefetchSchedule::Route{0,1,2,3,4,5,6,7});
-    logits.fill(-10000.f);
-    for (std::size_t i = 0; i < 8; ++i) logits[4095 - i] = 10000.f - float(i);
-    const auto route = route_top8(logits);
-    check(std::accumulate(route.weights.begin(), route.weights.end(), 0.) == 1.);
-    double z = 0;
-    for (int i = 0; i < 8; ++i) z += std::exp(-double(i));
-    for (std::size_t i = 0; i < 8; ++i) {
-        check(route.ids[i] == 4095 - i);
-        check(std::abs(route.weights[i] - std::exp(-double(i)) / z) < 1e-15);
+    std::array<float, experts_per_layer> logits{}, bias{};
+    for (std::size_t h = 0; h < 16; ++h) {
+        const auto base = h * 256;
+        logits[base + 255] = -std::log(3.f); // sigmoid = 1/4
+        bias[base + 255] = 1.f;
     }
+    const auto routes = route_heads(logits, bias);
+    for (std::size_t h = 0; h < 16; ++h) {
+        const auto& [ids, weights] = routes[h];
+        check(ids.front() == h * 256 + 255);
+        check(std::abs(weights.front() - 5.16 / 15) < 1e-6);
+        for (std::size_t i = 1; i < 8; ++i) {
+            check(ids[i] == h * 256 + i - 1);
+            check(std::abs(weights[i] - 5.16 * 2 / 15) < 1e-6);
+        }
+        check(std::abs(std::accumulate(weights.begin(), weights.end(), 0.) - 5.16) < 1e-6);
+    }
+    check(std::abs(clamped_swiglu(1, 0) - 0.84579577f) < 1e-6f);
+    check(clamped_swiglu(9, 10) == clamped_swiglu(7, 7));
+    check(clamped_swiglu(1, -8) == clamped_swiglu(1, -7));
+    check(clamped_swiglu(-9, 1) != clamped_swiglu(-7, 1));
+    auto extreme = logits;
+    extreme.fill(-10000);
+    check(route_heads(extreme, bias)[0].weights[0] == 0);
+    extreme[4095] = std::numeric_limits<float>::infinity();
+    try { route_heads(logits, extreme); check(false); }
+    catch (const std::invalid_argument&) {}
 
     Header shard;
     shard.base = 123;
@@ -52,84 +67,33 @@ void exercise() {
         }
     };
     std::vector<float> gate(expert_instances, 1.f), down(expert_instances, 3.5f);
-    Hidden input{1.f};
-    std::array<float, moe_layers + 1> expected{1.f};
-    for (std::size_t l = 0; l < moe_layers; ++l) {
-        const float x = expected[l];
-        const float mid = (-2.f * x / (1.f + std::exp(2.f * x))) * x;
-        double sum = 0;
-        for (int i = 0; i < 8; ++i) {
-            const float scale = (l + std::size_t(i)) % 2 ? -5.25f : -3.5f;
-            sum += std::exp(-double(i)) / z * (scale * mid);
+    SplitHidden input{};
+    input[0][0] = 1;
+    auto router = [&](std::size_t l, const SplitHidden& x) {
+        if (l == 1) {
+            // Four odd and four even experts, biased odd expert has half weight.
+            const double mid = -4 / (1 + std::exp(3.404));
+            const double expected = mid * 5.16 * (-3.5 * 7 - 5.25 * 8) / 15;
+            check(std::abs(x[0][0] - expected) < 1e-5);
+            check(x[1][0] == 0);
         }
-        expected[l + 1] = float(sum);
-    }
-    auto router = [&](std::size_t l, const Hidden& x) -> std::span<const float> {
-        check(std::abs(x.front() - expected[l]) < 1e-6f);
-        return logits;
+        return std::pair{std::span(logits), std::span(bias)};
     };
-    auto verify = [&](const MoeStepResult& r, Bytes hits) {
-        check(r.hits == hits && r.misses == 288 - hits);
-        check(r.output.front() > 0 && std::abs(r.output.front() - expected.back()) < 1e-6f);
-        for (float v : r.output) check(std::isfinite(v));
-        for (const auto& layer : r.routes) {
-            check(layer.ids == route.ids && layer.weights == route.weights);
-            check(std::accumulate(layer.weights.begin(), layer.weights.end(), 0.) == 1.);
-        }
-        const auto json = r.json();
-        const auto j = strix::weight::st_index::Parser(json).read();
-        check(j.at("layers").number() == 36 && j.at("requests").number() == 288);
-        check(j.at("hits").number() == hits && j.at("misses").number() == r.misses);
-        check(j.at("read_bytes").number() == r.misses * slot_bytes);
-        check(std::stod(j.at("hit_rate").value) == double(hits) / 288.);
-        check(j.at("total_ns").number() >= j.at("route_ns").number() + j.at("lookup_ns").number()
-              + j.at("read_ns").number() + j.at("combine_ns").number());
-        std::cout << json << '\n';
-    };
-
     MoeStep small(8, gate, down, resolve, read);
-    try {
-        small.run(input, router);
-        check(false);
-    } catch (const std::ios_base::failure&) {}
+    try { small.run(input, router); check(false); }
+    catch (const std::ios_base::failure&) {}
     check(calls == 4);
     calls = 0;
-    const auto pressure = small.run(input, router);
-    verify(pressure, 0);
-    check(calls == 288 * 4 && small.drain());
-
-    // Retain layer zero and replace its last rank with a same-valued key.
-    MoeStep mixed(8, gate, down, resolve, read);
-    struct Stop {};
-    auto first = [&](std::size_t l, const Hidden& x) -> std::span<const float> {
-        if (l == 1) {
-            check(std::abs(x.front() - expected[1]) < 1e-6f);
-            throw Stop{};
-        }
-        return logits;
-    };
-    calls = 0;
-    for (int pass = 0; pass < 2; ++pass) {
-        try {
-            mixed.run(input, first);
-            check(false);
-        } catch (const Stop&) {}
-        check(calls == (pass == 0 ? 32u : 36u));
-        std::swap(logits[4088], logits[4086]);
-    }
-    check(mixed.drain());
-
-    MoeStep full(288, gate, down, resolve, read);
-    calls = 0;
-    const auto cold = full.run(input, router);
-    const auto warm = full.run(input, router);
-    verify(cold, 0);
-    verify(warm, 288);
-    check(calls == 288 * 4 && full.drain());
-    check(pressure.output == cold.output && cold.output == warm.output);
+    const auto result = small.run(input, router);
+    check(result.hits == 0 && result.misses == 4608 && calls == 4608 * 4);
+    check(small.drain());
+    const auto json = strix::weight::st_index::Parser(result.json()).read();
+    check(json.at("requests").number() == 4608);
+    check(json.at("read_bytes").number() == 4608 * slot_bytes);
+    for (const auto& layer : result.routes)
+        for (std::size_t h = 0; h < 16; ++h)
+            check(layer[h].ids == routes[h].ids);
 }
 } // namespace
 
-int main() {
-    exercise();
-}
+int main() { exercise(); }

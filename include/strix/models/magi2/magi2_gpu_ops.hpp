@@ -24,6 +24,7 @@ struct Partition {
 
 struct Conditioning {
     virtual ~Conditioning() = default;
+    std::size_t text_rows{};
 };
 
 struct TextEncoder {
@@ -37,13 +38,13 @@ struct TextEncoder {
 // the corresponding mHC post operation. Transport failures must abort both peers.
 struct DitSession {
     virtual ~DitSession() = default;
-    virtual std::vector<float> embed(dit::Input, std::span<const float>) = 0;
+    virtual std::vector<float> embed(const dit::Evaluation&) = 0;
     virtual dit::Weights bind(Bytes block, dit::Op, Bytes expert) = 0;
     virtual uma::Counts assignments(Bytes head) = 0;
     virtual void residency(Bytes routed_layer, Bytes head, const uma::Counts&) = 0;
     virtual void execute(Bytes block, dit::Op, std::span<float>, const dit::Weights&, Bytes expert) = 0;
     virtual void reduce(Bytes block, sharding::Phase) = 0;
-    virtual void denoise(dit::Input, std::span<const float>, std::span<float>) = 0;
+    virtual dit::Latents velocity(const dit::Evaluation&, std::span<const float>) = 0;
 };
 
 struct Backend {
@@ -51,9 +52,10 @@ struct Backend {
     virtual std::pair<Bytes, Bytes> stage_bytes(Stage, Partition) = 0;
     virtual std::unique_ptr<TextEncoder> load_qwen35(const std::filesystem::path&, const gguf::FileInfo&) = 0;
     virtual std::unique_ptr<DitSession> load_nvfp4(const safetensors::Checkpoint&,
-                                                   const Conditioning&, Partition) = 0;
+                                                   const Conditioning&, Partition, const ModelConfig&) = 0;
     virtual void load_vae(const VaeAsset&) = 0;
     virtual std::vector<float> encode_wan22() = 0;
+    virtual void encode_references(VaeCodec, dit::References&) = 0;
     virtual void decode_turbo(std::span<const float>) = 0;
     virtual void decode_ear(std::span<const float>) = 0;
     // vae_detail::execute also releases a partially loaded codec.
@@ -64,7 +66,8 @@ class GpuOps {
     Backend& backend_;
     Partition partition_;
     VaeCodec codec_{};
-    std::vector<float> image_, latent_;
+    std::vector<float> image_;
+    dit::Latents latent_;
 
     struct Encoder {
         std::unique_ptr<TextEncoder> owner;
@@ -82,7 +85,7 @@ class GpuOps {
         bool local(Bytes head) const {
             return head < uma::heads && partition.heads().owns(static_cast<unsigned>(head));
         }
-        auto embed(dit::Input in, std::span<const float> x) { return session->embed(in, x); }
+        auto embed(const dit::Evaluation& in) { return session->embed(in); }
         uma::Counts assignments(Bytes head) {
             return local(head) ? session->assignments(head) : uma::Counts{};
         }
@@ -101,8 +104,8 @@ class GpuOps {
             }
             session->execute(block, op, x, weights, expert);
         }
-        void denoise(dit::Input in, std::span<const float> hidden, std::span<float> x) {
-            session->denoise(in, hidden, x);
+        dit::Latents velocity(const dit::Evaluation& in, std::span<const float> hidden) {
+            return session->velocity(in, hidden);
         }
     };
 
@@ -118,9 +121,9 @@ public:
         return {std::move(owner)};
     }
     Adapter load_dit(const safetensors::Checkpoint& checkpoint,
-                     const std::unique_ptr<Conditioning>& conditioning) {
+                     const std::unique_ptr<Conditioning>& conditioning, const ModelConfig& cfg) {
         if (!conditioning) throw std::invalid_argument("null MAGI-2 conditioning");
-        auto session = backend_.load_nvfp4(checkpoint, *conditioning, partition_);
+        auto session = backend_.load_nvfp4(checkpoint, *conditioning, partition_, cfg);
         if (!session) throw std::runtime_error("missing MAGI-2 NVFP4 session");
         return {std::move(session), partition_};
     }
@@ -134,10 +137,14 @@ public:
         dit::check_values(image_);
     }
     std::span<const float> image_latents() const { return image_; }
-    void set_latents(std::vector<float> x) { latent_ = std::move(x); }
+    std::size_t text_rows(const std::unique_ptr<Conditioning>& conditioning) const {
+        return conditioning->text_rows;
+    }
+    void encode_references(dit::References& refs) { backend_.encode_references(codec_, refs); }
+    void set_latents(dit::Latents x) { latent_ = std::move(x); }
     void decode() {
-        if (codec_ == VaeCodec::TurboVAED) backend_.decode_turbo(latent_);
-        else if (codec_ == VaeCodec::Ear) backend_.decode_ear(latent_);
+        if (codec_ == VaeCodec::TurboVAED) backend_.decode_turbo(latent_.video);
+        else if (codec_ == VaeCodec::Ear) backend_.decode_ear(latent_.audio);
         else throw std::logic_error("expected MAGI-2 decoder");
     }
     void release(VaeCodec codec) noexcept { backend_.release_vae(codec); }

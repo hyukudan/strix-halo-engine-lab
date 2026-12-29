@@ -62,14 +62,17 @@ struct Probe {
         }
     }
 
-    std::vector<float> embed(Input, std::span<const float> x) {
+    std::vector<float> embed(const Evaluation& eval) {
+        const auto x = eval.video;
         initial.assign(x.begin(), x.end());
         return initial;
     }
 
-    void denoise(Input, std::span<const float> x, std::span<float> latent) const {
-        for (std::size_t i = 0; i < x.size(); ++i) latent[i] -= x[i] / 2;
-        if (poison) latent.front() = std::numeric_limits<float>::infinity();
+    Latents velocity(const Evaluation& eval, std::span<const float> x) const {
+        Latents v{{x.begin(), x.end()}, std::vector<float>(eval.audio.size(), 0)};
+        for (auto& value : v.video) value /= 2;
+        if (poison) v.video.front() = std::numeric_limits<float>::infinity();
+        return v;
     }
 
     void verify() const {
@@ -99,28 +102,47 @@ void rejects(auto fn) {
 } // namespace
 
 int main() {
-    const std::array noise{1.f, -1.f, 0.f, 2.f}, image{0.f, 1.f, 2.f, -2.f};
+    std::vector<float> noise(48, 1), image(48, 0), audio(64, 2);
+    const Noise still{noise, 1}, movie{noise, 1, audio};
+    const std::array refs{ReferenceRow{}};
     for (Mode mode : {Mode::t2i, Mode::t2v, Mode::i2i, Mode::i2v, Mode::r2v}) {
-        const bool text = mode == Mode::t2i || mode == Mode::t2v;
-        Input in = text ? Input{mode, noise} : Input{mode, noise, image, .25f};
+        Input in{mode, mode == Mode::t2i || mode == Mode::i2i ? still : movie};
+        if (mode == Mode::i2i || mode == Mode::i2v) in.image = image;
+        if (mode == Mode::i2i) in.strength = .25f;
+        if (mode == Mode::r2v) in.references = refs;
         Probe a, b;
-        const auto y = step(in, a);
-        assert(y == step(in, b));
+        const auto y = denoise(in, a, {.steps = 1});
+        assert(y.video == denoise(in, b, {.steps = 1}).video);
         a.verify();
         b.verify();
-        const auto start = text ? noise : std::array{.25f, .5f, 1.5f, -1.f};
-        for (std::size_t i = 0; i < start.size(); ++i) {
-            assert(a.initial.at(i) == start[i]);
-            assert(std::isfinite(y.at(i)));
-            assert(y[i] == start[i] - (start[i] + (4 * 2 + 36 * 133) / 8192.f) / 2);
+        const float start = mode == Mode::i2i ? .25f : mode == Mode::i2v ? 0.f : 1.f;
+        for (std::size_t i = 0; i < noise.size(); ++i) {
+            assert(a.initial.at(i) == start);
+            assert(y.video.at(i) == (mode == Mode::i2v ? 0 : start - (start + (4 * 2 + 36 * 133) / 8192.f) / 2));
         }
     }
-    assert(initialize({Mode::i2i, noise, image, 0}) == std::vector<float>(image.begin(), image.end()));
-    assert(initialize({Mode::i2i, noise, image, 1}) == initialize({Mode::t2i, noise}));
-    rejects([&] { initialize({Mode::i2i, noise}); });
-    rejects([&] { initialize({Mode::t2i, noise, image}); });
-    rejects([&] { initialize({Mode::i2v, noise, image, 1.1f}); });
-    rejects([&] { initialize({Mode::r2v, noise, image, std::numeric_limits<float>::quiet_NaN()}); });
+    assert(initialize({Mode::i2i, still, image, 0}).video == image);
+    assert(initialize({Mode::i2i, still, image, 1}).video == noise);
+    rejects([&] { initialize({Mode::i2i, still}); });
+    rejects([&] { initialize({Mode::t2i, still, image}); });
+    rejects([&] { initialize({Mode::i2v, movie, image, .5f}); });
+    rejects([&] { initialize({Mode::r2v, movie}); });
+    rejects([&] { initialize({Mode::t2v, still}); });
+    References sources;
+    sources.audio.push_back({std::vector<float>(64, 3), 1, 1, 1, 0});
+    sources.images.push_back({std::vector<float>(96, 4), 1, 1, 2});
+    sources.videos.push_back({std::vector<float>(96, 5), 2});
+    sources.videos[0].latent[3] = 9;
+    const auto rows = reference_rows(sources, movie, 3, {});
+    assert(rows.size() == 5 && rows[0].audio && rows[0].coords[0] == 7);
+    assert(rows[1].coords[0] == 6 && rows[2].coords[3] == 1);
+    assert(std::abs(rows[1].coords[1] - 5.2f) < 1e-5f);
+    assert(rows[3].coords[0] == 7 && rows[4].values[1] == 9 && rows[4].values[48] == 0);
+    assert(std::abs(rows[3].coords[1] - 10.2f) < 1e-5f);
+    assert(std::abs(rows[4].coords[1] - 11.4f) < 1e-5f);
+    assert(std::abs(rows[0].coords[1] - 10.2f - 2.5f / 43.066f) < 1e-5f);
+    sources.audio[0].parent = 1;
+    rejects([&] { reference_rows(sources, movie, 3, {}); });
     Probe bad;
     bad.broken = true;
     auto x = noise;
@@ -128,7 +150,7 @@ int main() {
     bad.trace.clear();
     bad.broken = false;
     bad.poison = true;
-    rejects([&] { step({Mode::t2i, noise}, bad); });
+    rejects([&] { denoise({Mode::t2i, still}, bad, {}); });
     try { layer(40, x, bad); assert(false); }
     catch (const std::out_of_range&) {}
 }
