@@ -14,6 +14,7 @@
 #include <hip/hip_runtime.h>
 #include "strix/env_flags.hpp"
 #include "moe_core/b17_var16.cuh"
+#include "strix/hip/core/b17_decode.cuh"
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -297,11 +298,16 @@ struct B17Ops {
         const std::uint32_t w0 = load_u32_unaligned(bp + 1U + w_half * 8U);
         const std::uint32_t w1 = load_u32_unaligned(bp + 5U + w_half * 8U);
         const unsigned lo0 = w_half * 8U;
-        if (e >= 115U && e <= 139U) {
+        if (strix::hip::core::b17::lds_table_range(e)) {
+#if defined(STRIX_MOE_B17_BYTE_TABLE) && STRIX_MOE_B17_BYTE_TABLE && STRIX_HAS_WMMA_F16_W32
+            strix::hip::core::b17::store_word(w0, e, wd + lo0);
+            strix::hip::core::b17::store_word(w1, e, wd + lo0 + 4U);
+#else
             const std::uint32_t sh = std::uint32_t(e - 112U) << 10U;
             const Half2 s2 = __builtin_bit_cast(Half2, sh | (sh << 16U));
             decode_b17_u32_fast(w0, s2, wd, lo0, 16U + lo0);
             decode_b17_u32_fast(w1, s2, wd, lo0 + 4U, 20U + lo0);
+#endif
         } else {
             const float sc = e8m0_half(e);
             decode_b17_u32_slow(w0, sc, wd, lo0, 16U + lo0);
@@ -481,21 +487,7 @@ __global__ __launch_bounds__(512) void moe_b17_w4a16_wmma_64x128_512_bk64_kernel
 
         const unsigned kb = (st << 1) + w_blk;
         const std::uint8_t *bp = w_row_base + std::size_t(kb) * 17U;
-        const std::uint8_t e = bp[0];
-        const std::uint32_t w0 = load_u32_unaligned(bp + 1U + w_half * 8U);
-        const std::uint32_t w1 = load_u32_unaligned(bp + 5U + w_half * 8U);
-        _Float16 *wd = s_w[buf] + w_row * SK + w_blk * 32U;
-        const unsigned lo0 = w_half * 8U;
-        if (e >= 115U && e <= 139U) {
-            const std::uint32_t sh = std::uint32_t(e - 112U) << 10U;
-            const Half2 s2 = __builtin_bit_cast(Half2, sh | (sh << 16U));
-            decode_b17_u32_fast(w0, s2, wd, lo0, 16U + lo0);
-            decode_b17_u32_fast(w1, s2, wd, lo0 + 4U, 20U + lo0);
-        } else {
-            const float sc = e8m0_half(e);
-            decode_b17_u32_slow(w0, sc, wd, lo0, 16U + lo0);
-            decode_b17_u32_slow(w1, sc, wd, lo0 + 4U, 20U + lo0);
-        }
+        B17Ops::decode(bp, w_half, s_w[buf] + w_row * SK + w_blk * 32U);
     };
 
     const bool live_m = (m_base < cnt);
