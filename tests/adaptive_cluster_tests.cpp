@@ -1834,7 +1834,53 @@ void ring_curve_table_tests() {
 }
 } // namespace
 
+static void replica_batch_prices() {
+    auto uneven = policy();
+    uneven.curve.worker_local_ms = {{10, 19, 19}, {10}, {20}};
+    // The second lane alone adds less than opening worker 2. A third
+    // lane at the same step time makes the complete batch win.
+    const auto best = choose_cluster_mode(uneven, {4});
+    require(best.dp_active_mask == 3 && best.dp_lanes[0] == 3, "compare complete batch rates");
+    near(best.dp_tokens_s, 3000.0 / 19 + 100);
+
+    ClusterDemand queued{};
+    queued.requests = 16;
+    queued.batch_size = 2;
+    queued.local_limits = {6, 6, 5};
+    const auto large = choose_cluster_mode(policy(), queued);
+    require(large.dp_lanes[0] == 6 && large.dp_lanes[1] == 6 && large.dp_lanes[2] == 5,
+            "larger queued cohorts retain the greedy allocation");
+
+    for (const unsigned c : {4U, 8U, 16U}) {
+        auto p = policy();
+        const unsigned wide = c - 1;
+        std::vector<double> sparse(wide, 0.0);
+        sparse.front() = 10;
+        sparse.back() = 15;
+        p.curve.worker_local_ms = {sparse, {10}, {20}};
+        validate_cluster_policy(p);
+        ClusterDemand demand{};
+        demand.requests = c;
+        demand.local_limits = {wide, 1, 1};
+        const auto split = choose_cluster_mode(p, demand);
+        require(split.dp_active_mask == 3 && split.dp_lanes[0] == wide && split.dp_lanes[1] == 1,
+                "use qualified wide batch even with missing intermediate widths");
+        near(split.dp_tokens_s, 1000.0 * wide / 15 + 100);
+        near(split.dp_worst_ms, 15);
+
+        demand.local_limits[0] = wide - 1;
+        const auto capped = choose_cluster_mode(p, demand);
+        require(!capped.dp_active_mask && !capped.dp_tokens_s, "never fill a hole or exceed the slot cap");
+
+        p.curve.worker_local_ms[0].assign(wide, 10);
+        const auto dense = choose_cluster_mode(p, demand);
+        require(dense.dp_active_mask == 7 && dense.dp_lanes[0] == wide - 1,
+                "dense curves fill all available slots");
+    }
+}
+
 int main() try {
+    replica_batch_prices();
     projection();
     physical_inputs();
     split_prices();

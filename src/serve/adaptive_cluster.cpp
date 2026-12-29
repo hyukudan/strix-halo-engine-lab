@@ -369,7 +369,7 @@ ClusterDecision choose_cluster_mode(const ClusterPolicy& p, const ClusterDemand&
     // Independent DP assignment across N workers:
     // - For C == 1: single fastest worker r_fast.
     // - For 2 local-capable workers: exact 2-way search (no convexity assumption, preserves N==2 bit-for-bit).
-    // - For N >= 3 local-capable workers: greedy marginal-throughput convex assignment.
+    // - For N >= 3: exact small-cohort allocation, greedy marginal throughput for larger cohorts.
     if (!multiple) {
         if (single_fits) {
             result.dp_tokens_s = rate_w(result.fastest_single, 1);
@@ -413,7 +413,39 @@ ClusterDecision choose_cluster_mode(const ClusterPolicy& p, const ClusterDemand&
         if (priced <= total_cap) {
             std::array<std::uint64_t, kMaxClusterWorkers> alloc{};
             bool feasible = true;
-            for (std::uint64_t step = 0; step < priced; ++step) {
+            // A measured width can follow a gap or a poor marginal gain. Price complete
+            // batches independently. Bound the quadratic search for large queues.
+            constexpr std::size_t exact_limit = 16;
+            if (priced <= exact_limit) {
+                std::array<double, exact_limit + 1> rates{}, worst_ms{};
+                std::array<std::array<std::uint8_t, exact_limit + 1>, kMaxClusterWorkers> take{};
+                const auto width = static_cast<std::size_t>(priced);
+                for (const auto r : local_ranks) {
+                    // Descend so each predecessor uses only earlier workers.
+                    for (auto total = width; total > 0; --total) {
+                        for (std::size_t w = 1; w <= total && w <= caps[r]; ++w) {
+                            const auto prev = total - w;
+                            if (prev && rates[prev] == 0) continue;
+                            const double ms = local_w(r, w);
+                            if (!(ms > 0)) continue;
+                            const double rate = rates[prev] + rate_w(r, w);
+                            const double worst = std::max(worst_ms[prev], ms);
+                            if (rate > rates[total] || (rate == rates[total] && worst < worst_ms[total])) {
+                                rates[total] = rate;
+                                worst_ms[total] = worst;
+                                take[r][total] = static_cast<std::uint8_t>(w);
+                            }
+                        }
+                    }
+                }
+                feasible = rates[width] > 0;
+                auto remaining = width;
+                for (auto i = local_ranks.size(); i > 0 && feasible; --i) {
+                    const auto r = local_ranks[i - 1];
+                    alloc[r] = take[r][remaining];
+                    remaining -= static_cast<std::size_t>(alloc[r]);
+                }
+            } else for (std::uint64_t step = 0; step < priced; ++step) {
                 std::size_t best_r = kMaxClusterWorkers;
                 double best_gain = -std::numeric_limits<double>::infinity();
                 double best_next_ms = std::numeric_limits<double>::infinity();
