@@ -1,5 +1,6 @@
 #include "thinking_loop_guard.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/h3/h3_http_options.hpp"
 #include "strix/serve/dashboard_html.hpp"
 #include "strix/serve/dashboard_bench_js.hpp"
 #include "strix/serve/remote_planner.hpp"
@@ -3982,8 +3983,10 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
                 (p == "/v1/capabilities" && impl.config.capabilities) ||
                 (p == "/v1/cache/stats" && impl.config.state_cache_stats);
         };
+        const bool h3_route = request.path == h3::http::images || request.path == h3::http::videos;
         const auto known_post_route = [&](std::string_view p) {
-            return p == "/v1/chat/completions" || p == "/v1/completions" || p == "/v1/messages" ||
+            return p == h3::http::images || p == h3::http::videos ||
+                p == "/v1/chat/completions" || p == "/v1/completions" || p == "/v1/messages" ||
                 p == "/v1/messages/count_tokens" ||
                 (p == "/v1/responses" && impl.config.responses) || p == "/tokenize" || p == "/detokenize";
         };
@@ -4006,7 +4009,7 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
         if (request.path == "/v1/responses" && !impl.config.responses)
             throw ApiError(404, "not_found_error", "unknown route " + request.path);
         Json body;
-        try { body = impl.config.strict_request_json ? parse_json_unique(request.body) : parse_request_json(request.body); }
+        try { body = (h3_route || impl.config.strict_request_json) ? parse_json_unique(request.body) : parse_request_json(request.body); }
         catch (const JsonError& e) { throw ApiError(400, "invalid_request_error", (impl.config.timed_completion_envelope ? std::string() : std::string("invalid JSON body: ")) + e.what()); }
         if (!body.is_object()) {
             if (impl.config.timed_completion_envelope) {
@@ -4015,6 +4018,16 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
                 if (request.path=="/tokenize") throw ApiError(400,"invalid_request_error","text required");
             }
             throw ApiError(400, "invalid_request_error", "the request body must be a JSON object");
+        }
+        if (h3_route) {
+            try {
+                (void)h3::http::resolve(request.path, body);
+            } catch (const h3::http::Error& e) {
+                throw ApiError(e.status, e.status == 400 ? "invalid_request_error" : "not_implemented_error",
+                               e.what(), e.param, e.code);
+            }
+            throw ApiError(501, "not_implemented_error", "No H3 generation worker is attached",
+                           {}, "h3_worker_unavailable");
         }
         const bool token_route = request.path=="/v1/chat/completions" || request.path=="/v1/completions" ||
             request.path=="/v1/messages" || request.path=="/v1/messages/count_tokens" || request.path=="/v1/responses" ||
