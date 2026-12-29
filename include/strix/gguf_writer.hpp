@@ -1,6 +1,6 @@
 #pragma once
 // Minimal streaming GGUF v3 writer for derived packs (converted weights): the key/value section is copied byte for byte from the
-// source file (so every config / tokenizer key stays identical), the tensor table is rebuilt, tensor data is appended in table order.
+// source file (optionally replacing general.file_type), the tensor table is rebuilt, tensor data is appended in table order.
 #include <cstdint>
 #include <fstream>
 #include <stdexcept>
@@ -32,7 +32,7 @@ public:
     // `source` is the parsed header of `source_path` (its key/value bytes are copied). `tensors` is the output table, in data order.
     // `extra` entries are appended after the copied section (the source must not already hold one of their keys).
     PackWriter(const std::string& out_path, const std::string& source_path, const FileInfo& source, std::vector<OutTensor> tensors,
-               const std::vector<ExtraKv>& extra = {})
+               const std::vector<ExtraKv>& extra = {}, std::optional<std::uint32_t> file_type = {})
         : out_(out_path, std::ios::binary | std::ios::trunc), tensors_(std::move(tensors)), align_(source.alignment) {
         if (!out_) throw std::runtime_error("cannot create " + out_path);
         for (const auto& e : extra)
@@ -43,6 +43,13 @@ public:
         src.seekg(24);
         src.read(kv.data(), static_cast<std::streamsize>(kv.size()));
         if (!src) throw std::runtime_error("short read of GGUF metadata");
+        if (file_type) {
+            const auto offset = source.file_type_offset.value_or(0);
+            if (offset < 24 || offset > source.metadata_end - 4)
+                throw std::runtime_error("pack writer: expected uint32 general.file_type");
+            for (unsigned i = 0; i < 4; ++i)
+                kv[offset - 24 + i] = static_cast<char>(*file_type >> (8 * i));
+        }
         std::uint64_t rel = 0;
         for (auto& t : tensors_) {
             t.offset = rel;

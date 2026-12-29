@@ -62,6 +62,11 @@ add_executable(magi2_build_rank_pack tools/magi2_build_rank_pack.cpp)
 target_include_directories(magi2_build_rank_pack PRIVATE include)
 target_compile_features(magi2_build_rank_pack PRIVATE cxx_std_20)
 strix_apply_target_warnings(magi2_build_rank_pack)
+if(TARGET strix-weight)
+    add_executable(gguf_kquant_to_bf16 tools/gguf_kquant_to_bf16.cpp)
+    target_link_libraries(gguf_kquant_to_bf16 PRIVATE strix-weight)
+    strix_apply_target_warnings(gguf_kquant_to_bf16)
+endif()
 
 if(STRIX_REFERENCE_TESTS_ONLY)
     include(cmake/StrixReferenceTests.cmake)
@@ -617,6 +622,8 @@ endif()
 if(BUILD_TESTING)
     strix_find_python_interpreter(QUIET)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME gguf_kquant_roundtrip COMMAND "${Python3_EXECUTABLE}" -I -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/gguf_kquant_roundtrip.py" $<TARGET_FILE:gguf_kquant_to_bf16>)
         add_test(NAME strix-token-sampling-launch-schedule
             COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/token_sampling_launch_schedule_test.py"

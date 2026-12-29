@@ -105,6 +105,7 @@ struct FileInfo {
     std::vector<TensorInfo> tensors;
     // True when the file carries kNvfp4TilePackMarker: wire type 43 is then the Strix NVFP4 tile pack, otherwise upstream F8_E4M3.
     bool strix_nvfp4_tile_pack = false;
+    std::optional<std::uint64_t> file_type_offset;  // absolute offset of general.file_type (uint32)
 
     [[nodiscard]] const MetadataEntry* find_metadata(const std::string& key) const;
     [[nodiscard]] bool is_f8_e4m3(const TensorInfo& tensor) const noexcept {
