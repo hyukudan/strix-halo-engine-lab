@@ -109,6 +109,11 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #endif
 #endif
 
+#include "strix/spec/eagle3_verify_state.hpp"
+#ifndef __HIPCC__
+#include "strix/spec/eagle3_gru_draft_cuda.cuh"
+#endif
+
 namespace strix::nemochonk::gguf_nano {
 namespace gpu = exec::gpu_rows;
 namespace sf = weight::scalar_float;
@@ -10835,7 +10840,55 @@ inline bool dense_iu4a4_enabled() {
 // ---------------------------------------------------------------------------
 // Unified Resident Nano Runner (Blackwell BF16 TC MoE + reg GDP + MTP Graphs)
 // ---------------------------------------------------------------------------
+#ifndef __HIPCC__
+namespace gru = strix::spec::eagle3_gru;
+
+struct EagleDraft {
+    gpu::Buffer<char> file{gru::bundle_bytes};
+    gpu::Buffer<gru::Workspace> workspace{1};
+    gpu::Buffer<float> seed{gru::taps}, rows{4 * gru::taps};
+    gru::Weights weights{};
+
+    explicit EagleDraft(std::filesystem::path path) {
+        std::ifstream bin(path, std::ios::binary);
+        std::vector<char> bytes(gru::bundle_bytes);
+        if (!bin.read(bytes.data(), bytes.size()) || bin.peek() != EOF ||
+            !gru::bind(weights, bytes.data(), file.p, bytes.size()))
+            throw std::runtime_error("invalid EAGLE-3 FP16 bundle or header");
+        // bind validates the entire v1 header. Match the adjacent manifest
+        // against its length-prefixed JSON before uploading the payload.
+        std::uint32_t len{};
+        std::memcpy(&len, bytes.data() + 12, sizeof(len));
+        std::ifstream json(path.replace_extension(".json"), std::ios::binary);
+        std::string manifest((std::istreambuf_iterator<char>(json)), {});
+        if (!json || len > 4096 - 16 || manifest != std::string_view(bytes.data() + 16, len))
+            throw std::runtime_error("missing or mismatched EAGLE-3 JSON manifest");
+        file.put(bytes);
+    }
+};
+
+struct SpecTiming {
+    cudaEvent_t events[3]{};
+    double draft_ms = 0, verify_ms = 0;
+    ~SpecTiming() { for (auto e : events) if (e) cudaEventDestroy(e); }
+    void mark(unsigned i, cudaStream_t stream) {
+        gpu::check(cudaEventRecordWithFlags(events[i], stream, cudaEventRecordExternal));
+    }
+    void collect() {
+        float d{}, v{};
+        gpu::check(cudaEventElapsedTime(&d, events[0], events[1]));
+        gpu::check(cudaEventElapsedTime(&v, events[1], events[2]));
+        draft_ms += d;
+        verify_ms += v;
+    }
+};
+#endif
+
 struct NanoRunner {
+#ifndef __HIPCC__
+    std::unique_ptr<EagleDraft> eagle;
+    std::unique_ptr<SpecTiming> spec_timing;
+#endif
     ModelConfig cfg;
     ResidentStore store;
     struct EmbedOverride {
@@ -15601,6 +15654,21 @@ struct NanoRunner {
     }
 
 #ifndef __HIPCC__
+    // Same post-layer HC readout as dump_draft_captures. Prefill only
+    // needs its final row. Verification retains every possible rollback row.
+    void forward_eagle(unsigned T, const unsigned *base, bool verify) {
+        forward_batch_device_impl(T, base, verify, false, false, [&](unsigned l) {
+            if (l != 2 && l != 20 && l != 39) return;
+            const unsigned tap = l == 2 ? 0 : l == 20 ? 1 : 2;
+            for (unsigned r = verify ? 0 : T - 1; r < T; ++r) {
+                float *dst = verify ? eagle->rows.p + r * gru::taps : eagle->seed.p;
+                hc_read_batch_kernel<<<(cfg.hidden + 255) / 256, 256, 0, stream>>>(
+                    pf.lanes->p + size_t(r) * cfg.hc_count * cfg.hidden,
+                    store.f32("hc_head_read.weight"), dst + tap * cfg.hidden, cfg.hidden, cfg.hc_count);
+            }
+        });
+    }
+
     void reset_capture_state() {
         // Single-slot forward reads these caches and GDP memory/history only.
         // All clears precede position zero on the same stream.
@@ -16121,6 +16189,18 @@ struct NanoRunner {
     void mtp_round_body(unsigned K, bool h_first) {
         const auto *emb_p = reinterpret_cast<const std::uint16_t *>(store.req("token_embd.weight").dev->p);
         const float *prev_h_ptr = mtp_prev_h.p;
+#ifndef __HIPCC__
+        if (spec_timing) spec_timing->mark(0, stream);
+        if (eagle) {
+            gru::fuse_3taps(eagle->weights, eagle->workspace.p, eagle->seed.p, stream);
+            const int *input = reinterpret_cast<const int *>(d_token_id.p);
+            for (unsigned k = 0; k < K; ++k) {
+                auto *output = reinterpret_cast<int *>(d_draft_ids.p + k);
+                gru::draft_step(eagle->weights, eagle->workspace.p, input, output, stream);
+                input = output;
+            }
+        } else
+#endif
         for (unsigned k = 0; k < K; ++k) {
             const unsigned *tok_ptr = (k == 0) ? d_token_id.p : (d_draft_ids.p + (k - 1));
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
@@ -16191,12 +16271,22 @@ struct NanoRunner {
             prof_dec_mark(&dec_prof.draft_head_ms);
             prev_h_ptr = mtp_h_out.p;
         }
+#ifndef __HIPCC__
+        if (spec_timing) spec_timing->mark(1, stream);
+#endif
         // Build verify batch V = [next_id, draft[0..K-1]] at target pos = *d_pos + 1
         mtp_build_verify_ids_kernel<<<1, K + 1, 0, stream>>>(d_token_id.p, d_draft_ids.p, pf.d_tok_ids->p, K);
         mtp_inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.p, d_mtp_pos[5].p, 1U);
         prof_dec_mark(&dec_prof.draft_other_ms);
-        forward_batch_device(K + 1, d_mtp_pos[5].p, true);
+#ifndef __HIPCC__
+        if (eagle) forward_eagle(K + 1, d_mtp_pos[5].p, true);
+        else
+#endif
+            forward_batch_device(K + 1, d_mtp_pos[5].p, true);
         argmax_batch_device(pf.h_all->p, K + 1);
+#ifndef __HIPCC__
+        if (spec_timing) spec_timing->mark(2, stream);
+#endif
         prof_dec_mark(&dec_prof.output_head_ms);
     }
 
@@ -16892,6 +16982,9 @@ inline int run_main(int argc, char **argv) {
     unsigned max_tokens = 128, ctx = 8192, prefill_chunk = 2048, mtp_draft = 0, prompt_fill = 0, screened_bits = 0;
     unsigned concurrency = 1U;
     bool distinct_prompts = false;
+    std::string eagle_path;
+    unsigned eagle_k = 0;
+    bool spec_timing = false;
 #ifdef __HIPCC__
     unsigned screen_bits = 8;
     bool screen_bits_set = false;
@@ -16944,6 +17037,14 @@ inline int run_main(int argc, char **argv) {
         else if (a == "--distinct-prompts") distinct_prompts = true;
         else if (a == "--prefill-chunk") { prefill_chunk = unsigned(std::stoul(next())); prefill_chunk_set = true; }
         else if (a == "--mtp") mtp_path = next();
+        else if (a == "--eagle3-draft") {
+            eagle_path = next();
+            if (eagle_path.empty()) throw std::invalid_argument("empty EAGLE-3 path");
+        } else if (a == "--eagle3-k") {
+            const std::string k = next();
+            if (k != "1" && k != "2" && k != "3") throw std::invalid_argument("--eagle3-k requires 1..3");
+            eagle_k = unsigned(k[0] - '0');
+        } else if (a == "--spec-timing") spec_timing = true;
         else if (a == "--vision") vision_path = next();
         else if (a == "--rot-lut-dir") rot_lut_dir = next();
         else if (a == "--image") image_paths.push_back(next());
@@ -17000,6 +17101,11 @@ inline int run_main(int argc, char **argv) {
                       << "  --distinct-prompts         Populate each concurrent slot with a distinct prompt (and print expert stats)\n"
                       << "  --prefill-chunk <N>        Prefill chunk size (default: HIP 4096 (2048 if <4 GiB free), HIP EP2 2048, CUDA 8192 (2048 if <12 GiB free); 1=ref)\n"
                       << "  --mtp <path>               MTP BF16 GGUF (blk.40.* only)\n"
+#ifndef __HIPCC__
+                      << "  --eagle3-draft <bin>       CUDA C=1 GRU bundle with adjacent .json\n"
+                      << "  --eagle3-k <1..3>          EAGLE-3 draft length (default 1)\n"
+                      << "  --spec-timing              CUDA C=1 draft and verify event timings\n"
+#endif
                       << "  --vision <mmproj.gguf>     Pixtral vision tower GGUF (BF16/F32)\n"
                       << "  --rot-lut-dir <dir>        Resident rot-lut275 MoE expert directory (moe-XX.rotlut)\n"
                       << "  --image <path>             Input image (PNG/JPEG, repeatable for multi-image)\n"
@@ -17030,6 +17136,23 @@ inline int run_main(int argc, char **argv) {
             !mtp_path.empty() || mtp_draft || (capture_manifest.empty() && !prompt_ids_set && !prompt_fill))
             throw std::invalid_argument("draft capture requires one text prompt and no MTP");
         no_mtp = true;
+#endif
+    }
+
+    const bool use_eagle = !eagle_path.empty();
+    if (eagle_k && !use_eagle) throw std::invalid_argument("--eagle3-k requires --eagle3-draft");
+    if (use_eagle || spec_timing) {
+#ifdef __HIPCC__
+        throw std::invalid_argument("EAGLE-3 and --spec-timing require CUDA");
+#else
+        if (serve_stdin || concurrency != 1 || distinct_prompts || !capture_dir.empty() || !capture_manifest.empty())
+            throw std::invalid_argument("EAGLE-3 and --spec-timing require single-request CLI decode");
+        if (use_eagle) {
+            if (!mtp_path.empty() || mtp_draft_set || mtp_adaptive)
+                throw std::invalid_argument("EAGLE-3 conflicts with explicit MTP or target-only options");
+            no_mtp = true;
+            mtp_draft = eagle_k ? eagle_k : 1U;
+        }
 #endif
     }
 
@@ -17673,6 +17796,18 @@ inline int run_main(int argc, char **argv) {
     }
 #endif
     const bool use_mtp = (mtp_draft > 0 && runner.mtp_drafter != nullptr);
+#ifndef __HIPCC__
+    if (use_eagle) {
+        if (set.cfg.n_layers != 40 || set.cfg.hidden != 3072 || set.cfg.vocab != gru::vocab)
+            throw std::invalid_argument("EAGLE-3 requires Nano 40x3072");
+        runner.eagle = std::make_unique<EagleDraft>(eagle_path);
+    }
+    if (spec_timing) {
+        if (!use_eagle && !use_mtp) throw std::invalid_argument("--spec-timing requires a drafter");
+        runner.spec_timing = std::make_unique<SpecTiming>();
+        for (auto &e : runner.spec_timing->events) gpu::check(cudaEventCreate(&e));
+    }
+#endif
 
 #if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
     // Warm up lazy cuBLAS handle/heuristics before timed prefill so gdp_q doesn't pay ~228 ms cold init.
@@ -18141,7 +18276,11 @@ inline int run_main(int argc, char **argv) {
         const double chunk_t0 = profile_prefill ? std::chrono::duration<double>(Clock::now() - p0).count() : 0.0;
         runner.override_active = !runner.embed_overrides.empty();
         runner.active_override_pos0 = pos;
-        runner.forward_batch_device(t, runner.d_pos.p, false);
+#ifndef __HIPCC__
+        if (use_eagle && off + t == prompt.size()) runner.forward_eagle(t, runner.d_pos.p, false);
+        else
+#endif
+            runner.forward_batch_device(t, runner.d_pos.p, false);
         runner.override_active = false;
         if (profile_prefill) {
             gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
@@ -18506,10 +18645,11 @@ inline int run_main(int argc, char **argv) {
             }
         }
     } else
-    if (use_mtp) {
+    if (use_mtp || use_eagle) {
         runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, mtp_draft + 1));
         runner.ensure_gdp_snaps(mtp_draft + 1);
         unsigned h_draft[5]{}, h_target[6]{};
+        strix::spec::Eagle3VerifyState overlay(generated.size(), max_tokens, set.cfg.eos_id);
         strix::spec::AdaptiveMtpConfig ap_cfg;
         ap_cfg.max_k = mtp_draft;
         strix::spec::AdaptiveMtpPlanner mtp_planner(ap_cfg);
@@ -18529,6 +18669,7 @@ inline int run_main(int argc, char **argv) {
                                                      STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
                 gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
                 generated.push_back(next_id);
+                if (use_eagle) emit_tok(next_id);
                 if (mtp_adaptive) {
                     mtp_planner.observe_acceptance(0U, 0U);
                     ++pos;
@@ -18571,8 +18712,18 @@ inline int run_main(int argc, char **argv) {
             gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
             if (bad) throw std::runtime_error("non-finite logits during MTP verify");
 
+#ifndef __HIPCC__
+            if (spec_timing) runner.spec_timing->collect();
+#endif
             unsigned accepted = 0;
-            while (accepted < K && h_target[accepted] == h_draft[accepted]) ++accepted;
+            if (use_eagle) {
+                if (!overlay.begin(h_draft, K)) throw std::logic_error("EAGLE-3 overlay unavailable");
+                const auto commit = overlay.verify(h_target, K + 1);
+                if (!commit.ok) throw std::logic_error("incomplete EAGLE-3 verification");
+                accepted = unsigned(commit.accept_len);
+            } else {
+                while (accepted < K && h_target[accepted] == h_draft[accepted]) ++accepted;
+            }
             if (mtp_adaptive) mtp_planner.observe_acceptance(K, accepted);
             ++mtp_rounds;
             mtp_drafted += K;
@@ -18600,6 +18751,16 @@ inline int run_main(int argc, char **argv) {
                 last_progress_gen = generated.size();
             }
             if (accepted < K) runner.restore_gdp_snap(accepted);
+#ifndef __HIPCC__
+            if (use_eagle) {
+                // Row zero consumed the pending token. The next forward
+                // overwrites rejected KV starting at the new position.
+                gpu::check(cudaMemcpyAsync(runner.eagle->seed.p, runner.eagle->rows.p + accepted * gru::taps,
+                                           gru::taps * sizeof(float), cudaMemcpyDeviceToDevice, runner.stream));
+                pos += accepted + 1;
+                continue;
+            }
+#endif
             const float *hv_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.mtp_prev_h.p, hv_src + size_t(accepted) * set.cfg.hidden,
                                                  set.cfg.hidden * sizeof(float),
@@ -18755,8 +18916,13 @@ inline int run_main(int argc, char **argv) {
                   << " (" << (expert_stats_summary.total_pairs / expert_stats_summary.layers) << "/layer)\n"
                   << std::setprecision(2);
     }
-    if (use_mtp && mtp_rounds > 0)
-        std::cout << "MTP: K=" << mtp_draft << " rounds=" << mtp_rounds << " drafted=" << mtp_drafted
+#ifndef __HIPCC__
+    if (spec_timing && mtp_rounds)
+        std::cout << std::setprecision(5) << "Mean CUDA ms/round draft=" << runner.spec_timing->draft_ms / double(mtp_rounds)
+                  << " verify=" << runner.spec_timing->verify_ms / double(mtp_rounds) << "\n";
+#endif
+    if ((use_mtp || use_eagle) && mtp_rounds > 0)
+        std::cout << (use_eagle ? "EAGLE-3: K=" : "MTP: K=") << mtp_draft << " rounds=" << mtp_rounds << " drafted=" << mtp_drafted
                   << " accepted=" << mtp_accepted << " ("
                   << (100.0 * double(mtp_accepted) / std::max<size_t>(1, mtp_drafted))
                   << "%) avg_tok/round=" << (double(mtp_accepted + mtp_rounds) / double(mtp_rounds)) << "\n";
