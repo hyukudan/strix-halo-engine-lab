@@ -1,5 +1,6 @@
 #include "strix/env_flags.hpp"
 #include "strix/spec/mtp/mtp_defer.hpp"
+#include "strix/serve/strix_parity_policy.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/startup_markers.hpp"
 #pragma once
@@ -1763,6 +1764,12 @@ struct MtpNativeCycleResult {
     if (wide && !transaction)
         if (auto result = wide->cycle(greedy, pending, budget, stops)) return {std::move(*result), true};
     return {greedy.cycle(pending, depth, budget, stops, transaction), false};
+}
+
+inline bool batch_interleave_enabled(const Options& options) {
+    const bool lockstep = !options.mtp.cohort.empty() && options.mtp.cohort_mode != "sequential";
+    return ::strix::serve::batch_interleave(::strix::levers::raw("STRIX_BATCH_INTERLEAVE"),
+        options.http_serve || (lockstep && !options.baseline));
 }
 
 class MtpBatchRunner {
@@ -4391,9 +4398,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                 for(const auto& setup:parents->batch_slots) slots.push_back(prepare_slot(setup, slots.size()));
                 pending={};
                 if (!named_run) runtime.reset();
-                // STRIX_BATCH_INTERLEAVE: 1/0 forces block-interleaved admission on/off (default: on when serving).
-                const char* interleave_env=::strix::levers::raw("STRIX_BATCH_INTERLEAVE");
-                const bool interleave=interleave_env?interleave_env[0]=='1':options.http_serve;
+                const bool interleave=batch_interleave_enabled(options);
                 MtpBatchRunner runner(options,model,compiled,qualified,activated,enable_draft_on,std::move(slots),interleave);
                 runner.slots_capacity=parents->batch_capacity?parents->batch_capacity:runner.slots();
                 runner.growth_memory_ok=parents->batch_memory_ok;

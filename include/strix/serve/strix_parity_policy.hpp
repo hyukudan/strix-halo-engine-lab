@@ -37,6 +37,15 @@ struct StrixParityPolicy {
     bool operator==(const StrixParityPolicy&) const = default;
 };
 
+// HTTP and lockstep CLI cohorts admit prompt blocks between decode cycles.
+[[nodiscard]] inline bool batch_interleave(const char* raw, bool automatic = true) {
+    const std::string_view flag = raw ? raw : "";
+    if (flag.empty()) return automatic;
+    if (flag != "0" && flag != "1")
+        throw std::invalid_argument("STRIX_BATCH_INTERLEAVE must be 0 or 1");
+    return flag == "1";
+}
+
 // Resolve once at startup. Private batch admission defaults on for both
 // callers. Never silently shrink a requested cohort or switch pair routes.
 [[nodiscard]] inline StrixParityPolicy resolve_strix_parity(const StrixParityOptions& o = {}) {
@@ -66,10 +75,7 @@ struct StrixParityPolicy {
     // exceed packed width only through an admitted grouped prompt pass.
     const auto window = o.paged_kv ? (std::min)(o.prefill_rows, o.group_rows) : o.prefill_rows;
     const char* raw = strix::envcfg::lookup_unrecorded("STRIX_BATCH_INTERLEAVE");
-    const std::string_view flag = raw ? raw : "";
-    if (!flag.empty() && flag != "0" && flag != "1")
-        throw std::invalid_argument("STRIX_BATCH_INTERLEAVE must be 0 or 1");
-    return {flag != "0", o.slots, limit, (std::max)(o.packed_rows, window)};
+    return {batch_interleave(raw), o.slots, limit, (std::max)(o.packed_rows, window)};
 }
 
 }  // namespace strix::serve

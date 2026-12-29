@@ -1251,7 +1251,7 @@ static strix::decode_cli::CacheFamilyIdentity resolved_cache_family(
     if(options.batch_cache_solo && runner==strix::decode_cli::CacheRunner::batch_mtp) {c.groups=false;c.cohort=false;c.nest_rows=0;}
     if(options.batch_cache_l1_nest_off && runner==strix::decode_cli::CacheRunner::batch_mtp) c.nest_rows=0;
     c.lookahead=number("STRIX_BATCH_SERVICE_LOOKAHEAD",2); c.cancel=number("STRIX_BATCH_CANCEL_POINTS",1)!=0;
-    c.interleave=number("STRIX_BATCH_INTERLEAVE",options.http_serve?1:0);
+    c.interleave=strix::decode_cli::batch_interleave_enabled(options);
     const char* service=::strix::levers::raw("STRIX_BATCH_SERVICE_MS"); c.service_ms=service?std::max(0.0,std::atof(service)):250;
     const char* share=::strix::levers::raw("STRIX_BATCH_PROMPT_SHARE"); c.prompt_share=share?std::max(0.0,std::atof(share)):0;
     const char* shared=::strix::levers::raw("STRIX_PROMPT_BATCH_SHARED"); c.shared=shared?shared:"hc,router,moe,elementwise";
