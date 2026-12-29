@@ -2166,6 +2166,16 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 if (addend) ds41::enqueue_add_inplace_f32(hv.out, addend, std::size_t{hv.rows} * hv.hidden, st);
             };
             if (m.distributed()) {
+                // Split partials already travel in the half sum. Only a deferred
+                // replicated expert needs the exchange window ahead of read-ahead.
+                const auto during_exchange = [&] {
+                    if (!partial_shared && deferred_shared) {
+                        enqueue_shared(*deferred_shared);
+                        deferred_shared = nullptr;
+                    } else if (m.prefetch_bytes) {
+                        prefetch_after(s);
+                    }
+                };
                 ds41::HalfSumView v;
                 v.raw = m.raw.p;
                 v.weights = m.route_w.p;
@@ -2185,14 +2195,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                         const auto plan = m.decode_pair_join.plan(ch, R, H);
                         m.decode_pair_join.send(ch, plan, m.half_own.p,
                             prefill_xport::Runtime::tag(dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}), false);
-                        if (!partial_shared) {
-                            if (deferred_shared) {
-                                enqueue_shared(*deferred_shared);
-                                deferred_shared = nullptr;
-                            } else if (m.prefetch_bytes) {
-                                prefetch_after(s);
-                            }
-                        }
+                        during_exchange();
                         m.decode_pair_join.join(ch, plan, m.y.p, partial_shared ? nullptr : m.shared.p);
                         ch.note_released(ch.sent());
                         break;
@@ -2224,14 +2227,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                             posted[parts].emplace(wire, st, own, part_bytes,
                                                   dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, parts});
                         }
-                        if (!partial_shared) {
-                            if (deferred_shared) {
-                                enqueue_shared(*deferred_shared);
-                                deferred_shared = nullptr;
-                            } else if (m.prefetch_bytes) {
-                                prefetch_after(s);
-                            }
-                        }
+                        during_exchange();
                         for (std::uint32_t k = 0, r0 = 0; k < parts; ++k, r0 += rows_per) {
                             const std::size_t at = std::size_t{r0} * H, n = std::size_t{std::min(rows_per, R - r0)} * H;
                             const auto* peer = static_cast<const float*>(posted[k]->finish(st));
@@ -2247,15 +2243,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     v.out = own;
                     half_sum_plus(v, partial_shared ? m.shared.p : nullptr);
                     xport::ds41_exchange_raw_slots_staged<false>(wire, st, own, bytes,
-                        dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, [&] {
-                            if (partial_shared) return;
-                            if (deferred_shared) {
-                                enqueue_shared(*deferred_shared);
-                                deferred_shared = nullptr;
-                            } else if (m.prefetch_bytes) {
-                                prefetch_after(s);
-                            }
-                        }, [&](const void* peer_view) {
+                        dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, during_exchange, [&](const void* peer_view) {
                             const auto* peer = static_cast<const float*>(peer_view);
                             const float* low = m.options.rank == 0U ? own : peer;
                             const float* high = m.options.rank == 0U ? peer : own;
@@ -2272,14 +2260,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                         v.out = own;
                         ds41::enqueue_half_sum_ready(v, stage, st);
                         xport::ds41_exchange_half_sum_ready(wire, st, own, std::size_t{R} * H * 4U,
-                            dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, [&] {
-                                if (deferred_shared) {
-                                    enqueue_shared(*deferred_shared);
-                                    deferred_shared = nullptr;
-                                } else if (m.prefetch_bytes) {
-                                    prefetch_after(s);
-                                }
-                            }, [&](const auto& half_peer_view) {
+                            dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, during_exchange, [&](const auto& half_peer_view) {
                                 const auto* half_peer_data = static_cast<const float*>(half_peer_view.data);
                                 ds41::enqueue_canonical_sum_ready(m.shared.p, m.options.rank == 0U ? own : half_peer_data,
                                     m.options.rank == 0U ? half_peer_data : own, std::size_t{R} * H, m.y.p, half_peer_view, st);
@@ -2290,22 +2271,14 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 half_sum_plus(v, partial_shared ? m.shared.p : nullptr);
                 if (partial_shared) {  // S_r + P_r travels, y = (S0 + P0) + (S1 + P1)
                     xport::ds41_exchange_half_sum(wire, st, m.half_own.p, m.half_other.p,
-                        std::size_t{R} * H * 4U, dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, [] {});
+                        std::size_t{R} * H * 4U, dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, during_exchange);
                     const float* low = m.options.rank == 0U ? m.half_own.p : m.half_other.p;
                     const float* high = m.options.rank == 0U ? m.half_other.p : m.half_own.p;
                     ds41::enqueue_add_f32(low, high, std::size_t{R} * H, m.y.p, st);
                     break;
                 }
                 xport::ds41_exchange_half_sum(wire, st, m.half_own.p, m.half_other.p,
-                    std::size_t{R} * H * 4U, dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, [&] {
-                        if (deferred_shared) {
-                            enqueue_shared(*deferred_shared);
-                            deferred_shared = nullptr;
-                            // no read-ahead here: the shared expert already fills the half-sum transfer (ds41/batch-perf 8f869e3)
-                        } else if (m.prefetch_bytes) {
-                            prefetch_after(s);
-                        }
-                    });
+                    std::size_t{R} * H * 4U, dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, during_exchange);
                 const float* low = m.options.rank == 0U ? m.half_own.p : m.half_other.p;
                 const float* high = m.options.rank == 0U ? m.half_other.p : m.half_own.p;
                 // the received half is in m.half_other on st (a model buffer, no transport lease); next written by the
