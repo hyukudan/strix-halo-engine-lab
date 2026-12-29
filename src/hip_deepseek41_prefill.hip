@@ -4982,10 +4982,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     // of up to four with different lane scratches, one segment launch per kernel and group instead of one
                     // per window. The groups run in window order on the first lane's stream (two groups share scratch)
                     // and the other lanes wait for the last one before their attention reads the index lists. The views
-                    // and kernel bodies are those of the per-window calls: the same index lists. Not for a layer with
-                    // the BF16 tensor scores (the segment launcher has the scalar scores kernel only).
+                    // and score arithmetic match the per-window calls for both scalar and BF16 scores.
                     const bool seg_index = r.owns_index &&
-                        ds41::index_segments::admitted(index_segments_on, static_cast<std::uint32_t>(m.lanes.size()), tensor_scores);
+                        ds41::index_segments::admitted(index_segments_on, static_cast<std::uint32_t>(m.lanes.size()));
                     if (seg_index) {
                         using ds41::index_segments::Kind;
                         const auto lane_count = static_cast<std::uint32_t>(m.lanes.size());

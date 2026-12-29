@@ -16,8 +16,7 @@
 // is opt-in until a device comparison; the views, kernels bodies and per-block work are the per-window calls', so the
 // index lists are the same bits.
 //
-// A layer whose scores take the BF16 tensor form (IndexView::tensor_scores, STRIX_DS41_HIP_INDEX_BF16) is not admitted:
-// the segment launcher has only the scalar scores kernel, so grouping such a layer would change its scores.
+// Scalar and BF16 scores use separate launches. Each BF16 segment retains its own split and row groups.
 #include <cstdint>
 
 namespace strix::ds41::index_segments {
@@ -43,10 +42,16 @@ enum class Kind : std::uint8_t {
     return lanes < kMaxGroupWindows ? lanes : kMaxGroupWindows;
 }
 
-// The layer's indexer runs in segment launches: the switch is on, there are at least two scratches, and the layer's
-// scores are the scalar form.
-[[nodiscard]] constexpr bool admitted(bool lever, std::uint32_t lanes, bool tensor_scores) noexcept {
-    return lever && !tensor_scores && group_windows(lanes) >= 2U;
+[[nodiscard]] constexpr bool admitted(bool lever, std::uint32_t lanes) noexcept {
+    return lever && group_windows(lanes) >= 2U;
+}
+
+struct ScoreGrid { unsigned split, groups; };
+
+template <unsigned Keys, unsigned Waves, class Split>
+[[nodiscard]] constexpr ScoreGrid wmma_grid(unsigned count, unsigned rows, Split split) {
+    if (!count || !rows) return {0U, 0U};
+    return {split(1U + (count - 1U) / Keys), 1U + (rows - 1U) / Waves};
 }
 
 // The scratch lane of chunk window j (the per-window rule, kept).

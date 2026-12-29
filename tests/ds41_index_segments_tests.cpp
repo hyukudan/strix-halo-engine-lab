@@ -9,7 +9,7 @@
 //  3. every launch finds its own window in its scratch, on both schedules, and each window gets the launches its kind
 //     takes on the per-window schedule (empty: none, direct: the direct selection, scored: preparation, scores,
 //     selection): the dispatch is kept;
-//  4. admission: off without the switch, with one lane, and for a layer whose scores take the BF16 tensor form;
+//  4. admission: both score forms require the switch and at least two lanes;
 //  5. the launch counts of a chunk (256 windows of 8 rows, 4 lanes): 768 -> 192;
 //  6. negative control: a group of lanes + 1 windows shares a scratch and a launch reads another window's rows.
 #include "strix/ds41_index_segments.hpp"
@@ -154,10 +154,29 @@ int main() {
     check(seg::kind_of(1U, 512U, true) == Kind::direct && seg::kind_of(512U, 512U, true) == Kind::direct, "count <= top-k: direct");
     check(seg::kind_of(513U, 512U, true) == Kind::scored && seg::kind_of(512U, 512U, false) == Kind::scored, "else scored");
     // 4: admission
-    check(seg::admitted(true, 4U, false), "4 lanes, scalar scores, switch on");
-    check(!seg::admitted(false, 4U, false), "off by default");
-    check(!seg::admitted(true, 1U, false), "one lane: nothing to group");
-    check(!seg::admitted(true, 4U, true) && !seg::admitted(true, 16U, true), "BF16 tensor scores keep the per-window calls");
+    check(seg::admitted(true, 4U) && seg::admitted(true, 16U), "scalar and BF16 can group");
+    check(!seg::admitted(false, 4U) && !seg::admitted(true, 1U) && !seg::admitted(true, 0U),
+          "requires switch and distinct scratch lanes");
+
+    // Flatten unequal grids as in SegmentBatch, then replay each block's local tile walk.
+    unsigned first = 0;
+    for (unsigned count : {0U, 1U, 128U, 129U, 2049U}) {
+        for (unsigned rows : {0U, 1U, 4U, 7U, 8U}) {
+            const auto grid = seg::wmma_grid<128, 4>(count, rows, [](unsigned n) { return n < 16U ? n : 16U; });
+            const unsigned tiles = (count + 127U) / 128U;
+            const unsigned blocks = grid.split * grid.groups;
+            check(blocks == (tiles < 16U ? tiles : 16U) * ((rows + 3U) / 4U), "WMMA grid size");
+            std::vector<unsigned> visits(rows * tiles);
+            for (unsigned b = first; b < first + blocks; ++b) {
+                const unsigned group = (b - first) / grid.split;
+                for (unsigned t = (b - first) % grid.split; t < tiles; t += grid.split)
+                    for (unsigned r = group * 4U; r < rows && r < group * 4U + 4U; ++r)
+                        ++visits[r * tiles + t];
+            }
+            for (unsigned n : visits) check(n == 1U, "each row and key tile visited once");
+            first += blocks;
+        }
+    }
     static_assert(seg::group_windows(1U) == 1U && seg::group_windows(3U) == 3U && seg::group_windows(4U) == 4U && seg::group_windows(16U) == 4U);
     static_assert(seg::kMaxGroupWindows <= 8U, "at most attn::hip::kMaxSegments views per call");
     // 5: a chunk of 2048 rows in windows of 8 with 4 lanes, every window scored

@@ -1,4 +1,5 @@
 #include "strix/ds41_exact_flags.hpp"
+#include "strix/ds41_index_segments.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "ops/a8/a8_group_device.hpp"  // a8g32-v1 group scale / code (shared device steps)
 #include "ops/norm/row_reduction.hpp"
@@ -426,8 +427,8 @@ struct Bf16Index {
         const auto n = (v.pos[row] + 1U) / v.ratio;
         return n < v.max_count ? static_cast<unsigned>(n) : v.max_count;
     }
-    __device__ static bool begin(const Args& v, Ctx& c) {
-        c.row = blockIdx.y * idx::kWaves;
+    __device__ static bool begin(const Args& v, Ctx& c, unsigned group = blockIdx.y) {
+        c.row = group * idx::kWaves;
         c.rows = min(idx::kWaves, v.rows - c.row);
         c.keys = 0;
         for (unsigned r = 0; r < c.rows; ++r) c.keys = max(c.keys, keys(v, c.row + r));
@@ -1512,6 +1513,29 @@ __device__ __forceinline__ uint3 segment_block(const SegmentLaunch<View>& s, uns
     const unsigned l = b - s.first[k], gx = s.gx[k], gy = s.gy[k];
     return make_uint3(l % gx, (l / gx) % gy, l / (gx * gy));
 }
+struct Bf16IndexSegments {
+    using Args = SegmentLaunch<IndexView>;
+    __device__ static void segment(const Args& s, ::strix::attn_core::tile::U4* lds) {
+        unsigned k;
+        const uint3 b = segment_block(s, k);
+        idx::score_tiles<Bf16Index, true>(s.v[k], lds, b.x, s.gx[k], b.y);
+    }
+};
+
+dim3 bf16_index_grid(const IndexView& v) {
+    const auto g = ::strix::ds41::index_segments::wmma_grid<idx::kKeys, idx::kWaves>(
+        v.max_count, v.rows, [](unsigned tiles) { return idx::wmma_split(tiles); });
+    return dim3(g.split, g.groups);
+}
+
+template <class P>
+void launch_bf16_index(const typename P::Args& args, dim3 grid, hipStream_t stream) {
+    if (strix::envcfg::flag("STRIX_DS41_INDEX_WMMA_WAVES10", false, strix::EnvFlagMatch::exact))
+        idx::launch<P, true, true>(args, grid.x, grid.y, stream);
+    else
+        idx::launch<P, true>(args, grid.x, grid.y, stream);
+}
+
 __device__ __forceinline__ uint3 own_block() { return make_uint3(blockIdx.x, blockIdx.y, blockIdx.z); }
 
 __global__ __launch_bounds__(32) void window_write_kernel(WindowView v, std::uint16_t* mirror) {
@@ -1719,9 +1743,7 @@ void enqueue_index_scores(const IndexView& v, hipStream_t stream) {
     check_index(v);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_qprep_kernel, dim3(v.rows), dim3(256), 0, stream, v);
     if (v.tensor_scores) {
-        const auto split = idx::wmma_split((v.max_count + idx::kKeys - 1U) / idx::kKeys);
-        const auto groups = (v.rows + idx::kWaves - 1U) / idx::kWaves;
-        idx::launch<Bf16Index, true>(v, split, groups, stream);
+        launch_bf16_index<Bf16Index>(v, bf16_index_grid(v), stream);
     } else if (const auto tile = scan_tile_of(v); tile != incumbent_scan_tile()) {
         ::strix::attn_core::idx_scan::launch<Ds41IndexScan>(v, tile, v.max_count, v.rows, stream);
     } else {
@@ -2039,7 +2061,10 @@ void enqueue_index_scores_segments(std::span<const IndexView> views, hipStream_t
     }, [](const IndexView& v) { return v.max_count == 0U ? dim3(0) : dim3(v.rows); });
     for_segments(views, [&](const SegmentBatch<IndexView>& b) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_scores_seg_kernel, dim3(b.blocks()), dim3(256), 0, stream, b.s);
-    }, [](const IndexView& v) { return dim3((v.max_count + 255U) / 256U, (v.rows + kMaxRows - 1U) / kMaxRows); });
+    }, [](const IndexView& v) { return v.tensor_scores ? dim3(0) : dim3((v.max_count + 255U) / 256U, (v.rows + kMaxRows - 1U) / kMaxRows); });
+    for_segments(views, [&](const SegmentBatch<IndexView>& b) {
+        launch_bf16_index<Bf16IndexSegments>(b.s, dim3(b.blocks()), stream);
+    }, [](const IndexView& v) { return v.tensor_scores ? bf16_index_grid(v) : dim3(0); });
     hip_check(hipGetLastError(), "ds41 index scores (segments)");
 }
 void enqueue_select_direct_segments(std::span<const SelectView> views, hipStream_t stream) {
