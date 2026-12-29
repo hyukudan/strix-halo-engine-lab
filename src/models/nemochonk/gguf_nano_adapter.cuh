@@ -25,6 +25,7 @@
 #ifndef __HIPCC__
 #include "cuda/core/gdp_prepare.cuh"
 #include "strix/core/iu4_gdp6.cuh"
+#include "strix/core/iu4_retile.cuh"
 #endif
 #include "core/screened_head.hpp"
 #include "strix/core/iu4_screen_device.cuh"
@@ -1099,6 +1100,11 @@ __host__ __device__ __forceinline__ unsigned iu4_h2_smem_bytes(unsigned bm, unsi
     if ((k & 31U) != 0U) return 0U;
     const size_t b = size_t(bm) * size_t(k >> 5U) * 17U * sizeof(__half2);
     return (b <= 65536U) ? unsigned(b) : 0U;
+}
+
+inline bool use_iu4_retile(unsigned bm, unsigned k) {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_IU4_DENSE_RETILE", false);
+    return enabled && k != 0 && k % 64U == 0 && iu4_h2_smem_bytes(bm, k) != 0;
 }
 
 struct CudaDynSmemKey {
@@ -10217,7 +10223,10 @@ struct MtpDrafter {
         else if (t == GgmlType::IU4_G64_SOA) {
             static const bool mtp_rpb16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MTP_RPB16") != nullptr);
             const unsigned smem = iu4_h2_smem_bytes(1U, k);
-            if (rows > 4096U || (mtp_rpb16 && rows >= 3072U))
+            if (use_iu4_retile(1, k))
+                strix::core::iu4_retile::launch<1>(stream, x, k,
+                    {static_cast<const std::uint8_t *>(w), y, rows}, {}, clamp);
+            else if (rows > 4096U || (mtp_rpb16 && rows >= 3072U))
                 matmat_iu4_g64_soa_cuda_kernel<16, 1><<<(rows + 15) / 16, 512, smem, stream>>>(
                     static_cast<const std::uint8_t *>(w), x, y, k, rows, clamp);
             else
@@ -10404,10 +10413,16 @@ struct MtpDrafter {
             const auto &tg = store.req(p + "ffn_gate_inp.weight");
             if (!no_mtp_fuse && tg.dtype == GgmlType::IU4_G64_SOA) {
                 const unsigned h2_smem = iu4_h2_smem_bytes(1U, H);
-                matmat_soa_pair_cuda_kernel<true, 8, 1><<<(cfg.experts + cfg.latent + 7) / 8, 256, h2_smem, stream>>>(
-                    tg.dev->p, moe_logits.p, cfg.experts,
-                    store.req(p + "ffn_latent_down.weight").dev->p, moe_z.p, cfg.latent,
-                    shortcut_buf.p, H);
+                if (use_iu4_retile(1, H)) {
+                    strix::core::iu4_retile::launch<1>(stream, shortcut_buf.p, H,
+                        {tg.dev->p, moe_logits.p, cfg.experts},
+                        {store.req(p + "ffn_latent_down.weight").dev->p, moe_z.p, cfg.latent});
+                } else {
+                    matmat_soa_pair_cuda_kernel<true, 8, 1><<<(cfg.experts + cfg.latent + 7) / 8, 256, h2_smem, stream>>>(
+                        tg.dev->p, moe_logits.p, cfg.experts,
+                        store.req(p + "ffn_latent_down.weight").dev->p, moe_z.p, cfg.latent,
+                        shortcut_buf.p, H);
+                }
                 if (mark_dense) mark_dense();
                 route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
                                                               cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
@@ -12535,7 +12550,11 @@ struct NanoRunner {
             auto smem_for = [&](unsigned bm) {
                 return iu4_h2_smem_bytes(bm, k);
             };
-            if (T == 1 && rows <= 4096U) {
+            if ((T == 1 || T == 4) && use_iu4_retile(T, k)) {
+                const strix::core::iu4_retile::Projection out{static_cast<const std::uint8_t *>(w), Y, rows};
+                if (T == 1) strix::core::iu4_retile::launch<1>(stream, X, k, out, {}, clamp);
+                else strix::core::iu4_retile::launch<4>(stream, X, k, out, {}, clamp);
+            } else if (T == 1 && rows <= 4096U) {
                 matmat_iu4_g64_soa_cuda_kernel<4, 1><<<(rows + 3) / 4, 128, smem_for(1), stream>>>(
                     static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
             } else {
@@ -14027,10 +14046,16 @@ struct NanoRunner {
 #ifndef __HIPCC__
             if (tg.dtype == GgmlType::IU4_G64_SOA) {
                 const unsigned h2_smem = iu4_h2_smem_bytes(1U, cfg.hidden);
-                matmat_soa_pair_cuda_kernel<true, 8, 1><<<(cfg.experts + cfg.latent + 7) / 8, 256, h2_smem, stream>>>(
-                    tg.dev->p, pf.moe_logits->p, cfg.experts,
-                    store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
-                    pf.shortcut->p, cfg.hidden);
+                if (use_iu4_retile(1, cfg.hidden)) {
+                    strix::core::iu4_retile::launch<1>(stream, pf.shortcut->p, cfg.hidden,
+                        {tg.dev->p, pf.moe_logits->p, cfg.experts},
+                        {store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent});
+                } else {
+                    matmat_soa_pair_cuda_kernel<true, 8, 1><<<(cfg.experts + cfg.latent + 7) / 8, 256, h2_smem, stream>>>(
+                        tg.dev->p, pf.moe_logits->p, cfg.experts,
+                        store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
+                        pf.shortcut->p, cfg.hidden);
+                }
             } else if (tg.dtype == GgmlType::Q8_0_SOA) {
                 matmat_soa_pair_cuda_kernel<false, 4, 1><<<(cfg.experts + cfg.latent + 3) / 4, 128, 0, stream>>>(
                     tg.dev->p, pf.moe_logits->p, cfg.experts,
@@ -14087,6 +14112,14 @@ struct NanoRunner {
                     // instead of 160 CTAs (which left ~15% of 188 SMs idle).
                     constexpr int kRpb = 4;
                     const unsigned rows_tot = cfg.experts + cfg.latent;
+                    if constexpr (decltype(iu4_tag)::value && decltype(bm_tag)::value == 4) {
+                        if (use_iu4_retile(4, cfg.hidden)) {
+                            strix::core::iu4_retile::launch<4>(stream, pf.shortcut->p, cfg.hidden,
+                                {tg.dev->p, pf.moe_logits->p, cfg.experts},
+                                {store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent});
+                            return;
+                        }
+                    }
                     const unsigned h2_smem = decltype(iu4_tag)::value ? iu4_h2_smem_bytes(T, cfg.hidden) : 0U;
                     if constexpr (decltype(iu4_tag)::value)
                         ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, kRpb, decltype(bm_tag)::value>, h2_smem);
@@ -16575,6 +16608,14 @@ struct NanoRunner {
                     pf.shortcut->p, H);
             } else {
                 auto launch = [&](auto iu4_tag, auto bm_tag) {
+                    if constexpr (decltype(iu4_tag)::value && decltype(bm_tag)::value == 4) {
+                        if (use_iu4_retile(4, H)) {
+                            strix::core::iu4_retile::launch<4>(stream, pf.shortcut->p, H,
+                                {tg.dev->p, pf.moe_logits->p, mc.experts},
+                                {ms.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, mc.latent});
+                            return;
+                        }
+                    }
                     const unsigned h2_smem = decltype(iu4_tag)::value ? iu4_h2_smem_bytes(C, H) : 0U;
                     if constexpr (decltype(iu4_tag)::value)
                         ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, 8, decltype(bm_tag)::value>, h2_smem);
