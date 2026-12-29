@@ -8,6 +8,8 @@
 #include "strix/core/moe_hit_tiles.hpp"
 #endif
 #include "../core/act_q8_1.cuh"
+#include "b17_lane_reader.cuh"
+#include <strix/moe/w2_pair_reader.hpp>
 
 namespace strix::moe_core::q8_1 {
 
@@ -326,105 +328,6 @@ inline void launch_moe_mxfp4_soa_down_dedup128_q8_1(
         experts, inter, latent);
 }
 
-__device__ __forceinline__ std::uint32_t load_u32_unaligned(const std::uint8_t *p) {
-    return std::uint32_t(p[0]) | (std::uint32_t(p[1]) << 8) |
-           (std::uint32_t(p[2]) << 16) | (std::uint32_t(p[3]) << 24);
-}
-
-// Load 17-byte GGML MXFP4 block (1-byte e8m0 scale + 16-byte packed E2M1 codes)
-// via 5 aligned 32-bit loads when at least 3 trailing bytes follow blk[16]
-// (guaranteed whenever safe_tail == true: either b+1 < nblocks or a following row exists).
-// Extracts e8m0 directly from a0 with zero extra memory ops on both HIP gfx11xx and CUDA.
-__device__ __forceinline__ void load_b17_e8m0_u32x4(
-    const std::uint8_t *blk, bool safe_tail,
-    std::uint8_t &e8m0,
-    std::uint32_t &w0, std::uint32_t &w1, std::uint32_t &w2, std::uint32_t &w3) {
-#if defined(__CUDACC__) || \
-    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-    if (safe_tail) {
-        const unsigned mis = static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(blk) & 3U);
-        const auto *ap = reinterpret_cast<const std::uint32_t *>(blk - mis);
-        const std::uint32_t a0 = __ldg(ap + 0);
-        const std::uint32_t a1 = __ldg(ap + 1);
-        const std::uint32_t a2 = __ldg(ap + 2);
-        const std::uint32_t a3 = __ldg(ap + 3);
-        const std::uint32_t a4 = __ldg(ap + 4);
-        e8m0 = static_cast<std::uint8_t>(a0 >> (mis << 3U));
-#if defined(__CUDACC__)
-        const unsigned sh = (mis + 1U) << 3U;
-        w0 = __funnelshift_rc(a0, a1, sh);
-        w1 = __funnelshift_rc(a1, a2, sh);
-        w2 = __funnelshift_rc(a2, a3, sh);
-        w3 = __funnelshift_rc(a3, a4, sh);
-#elif defined(__gfx1151__) && defined(STRIX_MOE_B17_PERMUTE) && STRIX_MOE_B17_PERMUTE
-        // The 17-byte stride cycles through all four alignments per wave.
-        // Skip the scale and select bytes [mis+1, mis+4] from each pair.
-        // At mis=3 selectors 4..7 take the entire upper word without a split.
-        const unsigned sel = 0x04030201U + mis * 0x01010101U;
-        w0 = __builtin_amdgcn_perm(a1, a0, sel);
-        w1 = __builtin_amdgcn_perm(a2, a1, sel);
-        w2 = __builtin_amdgcn_perm(a3, a2, sel);
-        w3 = __builtin_amdgcn_perm(a4, a3, sel);
-#else
-        if (mis == 3U) {
-            w0 = a1;
-            w1 = a2;
-            w2 = a3;
-            w3 = a4;
-        } else {
-            const unsigned sh = mis + 1U;
-            w0 = __builtin_amdgcn_alignbyte(a1, a0, sh);
-            w1 = __builtin_amdgcn_alignbyte(a2, a1, sh);
-            w2 = __builtin_amdgcn_alignbyte(a3, a2, sh);
-            w3 = __builtin_amdgcn_alignbyte(a4, a3, sh);
-        }
-#endif
-        return;
-    }
-#endif
-    e8m0 = __ldg(blk);
-    w0 = load_u32_unaligned(blk + 1);
-    w1 = load_u32_unaligned(blk + 5);
-    w2 = load_u32_unaligned(blk + 9);
-    w3 = load_u32_unaligned(blk + 13);
-}
-
-// Experimental gfx1151 schedule. Keep the incumbent reader on other builds.
-struct B17LaneReader {
-    struct Block {
-        std::uint8_t scale;
-        std::uint32_t w0, w1, w2, w3;
-    };
-
-    const std::uint8_t *row;
-    unsigned count;
-    bool following_row;
-    bool aligned_origin;
-#if defined(__gfx1151__) && defined(STRIX_MOE_B17_PREFETCH) && STRIX_MOE_B17_PREFETCH
-    Block pending{};
-#endif
-
-    __device__ __forceinline__ Block read(unsigned b) const {
-        Block v;
-        // An unaligned allocation cannot supply bytes before its first block.
-        const bool safe = (aligned_origin || b != 0U) && (following_row || b + 1U < count);
-        load_b17_e8m0_u32x4(row + size_t(b) * 17U, safe, v.scale, v.w0, v.w1, v.w2, v.w3);
-        return v;
-    }
-
-    // Called in lane order b = lane, lane + 32, ... once per token chunk.
-    __device__ __forceinline__ Block take(unsigned b) {
-#if defined(__gfx1151__) && defined(STRIX_MOE_B17_PREFETCH) && STRIX_MOE_B17_PREFETCH
-        const Block current = b < 32U ? read(b) : pending;
-        if (count - b > 32U) pending = read(b + 32U);
-        return current;
-#else
-        return read(b);
-#endif
-    }
-};
-
 __device__ __forceinline__ void load_b17_u32x4(
     const std::uint8_t *blk, bool safe_tail,
     std::uint32_t &w0, std::uint32_t &w1, std::uint32_t &w2, std::uint32_t &w3) {
@@ -521,7 +424,7 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
     }
 }
 
-template <int RPB = 16, int MAX_T = 8>
+template <int RPB = 16, int MAX_T = 8, bool PairPlanes = false>
 __global__ void moe_b17_down_dedup128_q8_1_kernel(
     const std::uint8_t *__restrict__ dn_exps,
     const unsigned *__restrict__ d_uniq_eid,
@@ -560,13 +463,19 @@ __global__ void moe_b17_down_dedup128_q8_1_kernel(
         }
         if (ns == 0) continue;
 
-        const size_t row_idx = size_t(eid) * latent + r;
-        const bool row_safe = (experts > 0U)
-            ? ((row_idx + 1U) < size_t(experts) * latent)
-            : ((r + 1U) < latent);
-        const std::uint8_t *wrow = dn_exps + row_idx * nblocks * 17U;
-
-        B17LaneReader reader{wrow, nblocks, row_safe, (reinterpret_cast<std::uintptr_t>(dn_exps) & 3U) == 0U};
+        auto reader = [&] {
+            if constexpr (PairPlanes) {
+                return strix::moe::W2PairReader{dn_exps, eid, r};
+            } else {
+                const size_t row_idx = size_t(eid) * latent + r;
+                const bool row_safe = (experts > 0U)
+                    ? ((row_idx + 1U) < size_t(experts) * latent)
+                    : ((r + 1U) < latent);
+                const auto *wrow = dn_exps + row_idx * nblocks * 17U;
+                return B17LaneReader{wrow, nblocks, row_safe,
+                                     (reinterpret_cast<std::uintptr_t>(dn_exps) & 3U) == 0U};
+            }
+        }();
         for (unsigned b = lane; b < nblocks; b += 32U) {
             const unsigned grp64 = b >> 1U;
             const auto [e8m0, w0, w1, w2, w3] = reader.take(b);
@@ -627,7 +536,7 @@ inline void launch_moe_b17_up_dedup128_q8_1(
         latent, inter, top_k, clamp, experts);
 }
 
-template <int RPB = 16, int MAX_T = 8>
+template <int RPB = 16, int MAX_T = 8, bool PairPlanes = false>
 inline void launch_moe_b17_down_dedup128_q8_1(
     const std::uint8_t *dn_exps,
     const unsigned *d_uniq_eid,
@@ -641,7 +550,7 @@ inline void launch_moe_b17_down_dedup128_q8_1(
     unsigned dedup_grid_y,
     stream_t stream,
     unsigned experts = 0U) {
-    moe_b17_down_dedup128_q8_1_kernel<RPB, MAX_T><<<dim3((latent + RPB - 1U) / RPB, dedup_grid_y), RPB * 32U, 0, stream>>>(
+    moe_b17_down_dedup128_q8_1_kernel<RPB, MAX_T, PairPlanes><<<dim3((latent + RPB - 1U) / RPB, dedup_grid_y), RPB * 32U, 0, stream>>>(
         dn_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qact_orig, sact_orig, d_slots_orig,
         inter, latent, experts);
 }
