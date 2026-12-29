@@ -123,3 +123,10 @@ Pin it explicitly with `STRIX_DIST_PROGRESS_CPU`. Per-stream workers still use
 `STRIX_DIST_SPIN_US`; no CPU QoS or idle-state setting changes. Unset preserves
 the previous behavior. A longer spin consumes CPU/package power and needs
 separate model qualification before adoption.
+
+On Linux, set `STRIX_DIST_IRQ_AVOID=1` to place communicator and HIP channel
+progress and CRC workers on distinct allowed CPUs within each worker group.
+At startup the planner excludes Thunderbolt/USB4 MSI interrupt CPUs and their
+SMT siblings. Explicit worker CPU settings take precedence, including channel
+`-1` for no pinning. Missing topology or exhausted choices leave automatic
+workers unpinned. The default is off pending device qualification.
