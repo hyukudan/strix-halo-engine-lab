@@ -137,6 +137,8 @@ int main() {
         assert(strix::envcfg::nano_gdp_fuse_verify() == enabled);
         assert(strix::envcfg::nano_ep2_graph_t8() == enabled);
         assert(strix::envcfg::nano_copy_ngram() == enabled);
+        for (unsigned k = 2; k <= 5; ++k)
+            assert(strix::envcfg::nano_copy_ngram(k) == (*value == '1'));
     }
     static_assert(http_mtp_eligible("exact", 1, false, false));
     static_assert(!http_mtp_eligible("fast", 2, false, false));
