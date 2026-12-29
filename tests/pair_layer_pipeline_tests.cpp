@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -23,6 +24,12 @@
 
 namespace {
 using namespace strix::pair;
+
+static_assert(!layers::tp_prefill_split_refusal(true, false, 2, true));
+static_assert(layers::tp_prefill_split_refusal(false, false, 2, true) != nullptr);
+static_assert(layers::tp_prefill_split_refusal(true, true, 2, true) != nullptr);
+static_assert(layers::tp_prefill_split_refusal(true, false, 1, true) != nullptr);
+static_assert(std::string_view(layers::tp_prefill_split_refusal(true, false, 2, false)) == "missing-layer-state-handoff");
 int failures = 0;
 void expect(bool ok, const std::string& what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what.c_str()); ++failures; }

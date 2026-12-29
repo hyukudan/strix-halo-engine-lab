@@ -767,6 +767,17 @@ inline RelayStats relay_state(const Placement& p, std::uint32_t decoder, std::ui
 // (about 0.12 s per 8K positions of the 27B model on the USB4 link). From three windows the saving is at least one full
 // window time, longer than that hand-off for every window width the engine runs (>= 64 rows). Below, the replicated
 // prefill stays.
+// Route-level checks before prompt planning. TP decode needs both ranks' layer
+// state after the split. Callers must also price the actual prompt windows.
+[[nodiscard]] constexpr const char* tp_prefill_split_refusal(bool enabled, bool looped, unsigned layers,
+                                                              bool state_handoff) noexcept {
+    if (!enabled) return "STRIX_TP_PREFILL_SPLIT=0";
+    if (looped) return "looped-model";
+    if (layers < 2U) return "insufficient-layers";
+    if (!state_handoff) return "missing-layer-state-handoff";
+    return nullptr;
+}
+
 [[nodiscard]] constexpr bool pipeline_prefill_wins(std::size_t windows) noexcept { return windows >= 3U; }
 
 // Line barrier of a stage chain over its links: returns on a stage only after every stage has entered it. The head stage
