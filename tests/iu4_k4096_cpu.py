@@ -8,6 +8,11 @@ def direct(x, packed, scales, waves, order=(16, 8, 4, 2, 1)):
     rows = len(packed)
     out = np.empty(rows, np.float32)
     lane = np.arange(32)
+    if waves == 8:
+        tid = np.arange(256)
+        tile = np.empty((4, 32, 32), np.float32)
+        for c in range(4):
+            tile[:, (tid % 8) * 4 + c, tid // 8] = x.reshape(4, 256, 4)[:, :, c]
     for base in range(0, rows, waves):
         codes = packed[base:base + waves]
         sc = scales[base:base + waves].reshape(len(codes), 2, 32)
@@ -19,7 +24,8 @@ def direct(x, packed, scales, waves, order=(16, 8, 4, 2, 1)):
                 current = codes[:, lane + 32 * (step + 1)]
             src = lane // 2 + 16 * (step % 2)
             d = sc[:, step // 2, src].astype(np.float64)
-            a = x[0, lane + 32 * step].reshape(32, 4, 2, 4).astype(np.float64)
+            values = tile[step].T if waves == 8 else x[0, lane + 32 * step]
+            a = values.reshape(32, 4, 2, 4).astype(np.float64)
             g = np.zeros_like(acc)
             for i in range(4):
                 n = (words[..., i, None] >> (4 * np.arange(8))) & 15

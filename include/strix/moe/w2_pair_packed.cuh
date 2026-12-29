@@ -108,7 +108,12 @@ static __global__ void pack_planes(const std::uint8_t* src, std::uint8_t* planes
 // Transpose partials back to the incumbent lane order before its XOR butterfly.
 template<class... Route>
 __device__ __forceinline__ void store_four(float (&acc)[4], float* out, Route... route) {
+#if defined(__HIPCC__)
+    // On 32 dword banks, adjacent rows use opposite bank parity for the two 16-lane reads.
+    __shared__ float partial[4][waves][34];
+#else
     __shared__ float partial[4][waves][33];
+#endif
     const unsigned lane = threadIdx.x % waves;
     const unsigned row = threadIdx.x / waves;
 #pragma unroll
