@@ -18,8 +18,7 @@ void set_switch(const char* value) {
     if (status != 0) throw std::runtime_error("cannot set union cap switch");
 }
 
-void verify(Tier tier, unsigned rows, unsigned layer, unsigned expected) {
-    constexpr unsigned k = 6;
+void verify(Tier tier, unsigned rows, unsigned layer, unsigned expected, unsigned k = 6) {
     const unsigned slots = rows * k;
     std::vector<std::uint32_t> ids(slots);
     std::iota(ids.begin(), ids.end(), 0U);
@@ -33,6 +32,7 @@ void verify(Tier tier, unsigned rows, unsigned layer, unsigned expected) {
     const auto result = strix::moe::dispatch_union_cap(
         tier, layer, 8, rows, k, 512, ids, weights, outputs, survival);
     if (result.stats.bypassed != bypass || result.stats.u_before != slots ||
+        result.stats.protected_count != k + rows - 1 ||
         result.stats.u_after != expected || result.plan.header.count != expected)
         throw std::runtime_error("unexpected cap or bypass");
 
@@ -57,14 +57,22 @@ int main() {
     static_assert(strix::moe::nano_union_policy(Tier::turbo).gamma == 0.5f);
     set_switch(nullptr);
     verify(Tier::turbo, 8, 3, 48);
+    verify(Tier::turbo, 8, 3, 80, 10);
     set_switch("1");
     for (unsigned layer = 0; layer < 8; ++layer) {
         const bool edge = layer < 2 || layer >= 6;
         verify(Tier::exact, 8, layer, 48);
         verify(Tier::fast, 8, layer, edge ? 48 : 44);
         verify(Tier::turbo, 8, layer, edge ? 44 : 36);
+        // All 80 experts distinct, including the last row's zero-survival winner.
+        verify(Tier::exact, 8, layer, 80, 10);
+        verify(Tier::fast, 8, layer, edge ? 77 : 69, 10);
+        verify(Tier::turbo, 8, layer, edge ? 69 : 54, 10);
+        verify(Tier::turbo, 7, layer, 70, 10);
+        verify(Tier::turbo, 8, layer, 64, 8);
         for (auto tier : {Tier::exact, Tier::fast, Tier::turbo}) verify(tier, 4, layer, 24);
     }
     set_switch("0");
+    verify(Tier::fast, 8, 3, 80, 10);
     verify(Tier::fast, 8, 3, 48);
 }
