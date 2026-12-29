@@ -33,7 +33,17 @@ inline void launch_splitkv_d256(
     unsigned attn_heads,
     unsigned T,
     unsigned num_splits,
-    hipStream_t stream) {
+    hipStream_t stream, bool adaptive = false) {
+    // Capture a fixed grid. Inactive split CTAs return before touching scratch.
+    if (adaptive && T == 1U && num_splits == kDefaultSplits && attn_heads % shared::kMqaGroup == 0U) {
+        static_assert(kMaxSplits == attn::decode_splits(1025U));
+        shared::attn_splitkv_mqa_g4_d256_kernel<0, false, false, true>
+            <<<dim3(attn_heads / shared::kMqaGroup, kMaxSplits), kThreadsPerBlock, 0, stream>>>(
+                kv, kv_scales, q_b, partial_m, partial_l, partial_o, d_pos0, attn_heads, kMaxSplits);
+        shared::attn_splitkv_merge_d256_kernel<kMaxSplits><<<attn_heads, kThreadsPerBlock, 0, stream>>>(
+            partial_m, partial_l, partial_o, out_b, attn_heads, d_pos0);
+        return;
+    }
     shared::launch_splitkv_d256<kDefaultSplits, kMaxSplits>(
         kv, kv_scales, q_b, out_b, partial_m, partial_l, partial_o, d_pos0, attn_heads, T, num_splits, stream);
 }
