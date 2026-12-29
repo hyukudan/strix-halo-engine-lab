@@ -12743,11 +12743,17 @@ struct NanoRunner {
             else if (T == 3)
                 matmat_q8_0_soa_cuda_kernel<4, 3><<<(rows + 3) / 4, 128, 0, stream>>>(
                     static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
-            else if (T == 4 || T == 5) {
+            else if (T >= 4 && T <= 7) {
                 matmat_q8_0_soa_cuda_kernel<4, 4><<<(rows + 3) / 4, 128, 0, stream>>>(
                     static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
                 if (T == 5)
                     matmat_q8_0_soa_cuda_kernel<4, 1><<<(rows + 3) / 4, 128, 0, stream>>>(
+                        static_cast<const std::uint8_t *>(w), X + size_t(4) * k, Y + size_t(4) * rows, k, rows, clamp);
+                else if (T == 6)
+                    matmat_q8_0_soa_cuda_kernel<4, 2><<<(rows + 3) / 4, 128, 0, stream>>>(
+                        static_cast<const std::uint8_t *>(w), X + size_t(4) * k, Y + size_t(4) * rows, k, rows, clamp);
+                else if (T == 7)
+                    matmat_q8_0_soa_cuda_kernel<4, 3><<<(rows + 3) / 4, 128, 0, stream>>>(
                         static_cast<const std::uint8_t *>(w), X + size_t(4) * k, Y + size_t(4) * rows, k, rows, clamp);
             } else if (T == 8) {
                 matmat_q8_0_soa_cuda_kernel<4, 8><<<(rows + 3) / 4, 128, 0, stream>>>(
@@ -12796,9 +12802,9 @@ struct NanoRunner {
                 else if (T == 3)
                     matmat_iu4_g64_soa_cuda_kernel<16, 3><<<(rows + 15) / 16, 512, smem_for(3), stream>>>(
                         static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
-                else if (T == 4 || T == 5) {
+                else if (T >= 4 && T <= 7) {
                     const unsigned s4 = smem_for(4);
-                    if (k == 12288U) {
+                    if (k == 12288U || (T >= 6 && !smem_for(2) && smem_for(1))) {
                         // Keep the two BM=2 launches' half2 arithmetic and lane order.
                         constexpr unsigned bytes = 4U * 64U * 17U * unsigned(sizeof(__half2));
                         matmat_iu4_g64_soa_ktiled_cuda_kernel<8, 4, 64><<<(rows + 7) / 8, 256, bytes, stream>>>(
@@ -12815,9 +12821,30 @@ struct NanoRunner {
                         matmat_iu4_g64_soa_cuda_kernel<16, 2><<<(rows + 15) / 16, 512, s2, stream>>>(
                             static_cast<const std::uint8_t *>(w), X + size_t(2) * k, Y + size_t(2) * rows, k, rows, clamp);
                     }
-                    if (T == 5)
-                        matmat_iu4_g64_soa_cuda_kernel<8, 1><<<(rows + 7) / 8, 256, smem_for(1), stream>>>(
-                            static_cast<const std::uint8_t *>(w), X + size_t(4) * k, Y + size_t(4) * rows, k, rows, clamp);
+                    if (T > 4) {
+                        const auto *weight = static_cast<const std::uint8_t *>(w);
+                        const auto *x = X + size_t(4) * k;
+                        auto *y = Y + size_t(4) * rows;
+                        auto tail = [&](auto count) {
+                            constexpr int bm = decltype(count)::value;
+                            const unsigned smem = smem_for(bm);
+                            // Preserve serial half2 arithmetic when the full tail exceeds shared memory.
+                            if (!smem && smem_for(1)) {
+                                constexpr unsigned bytes = bm * 64U * 17U * unsigned(sizeof(__half2));
+                                matmat_iu4_g64_soa_ktiled_cuda_kernel<8, bm, 64><<<(rows + 7) / 8, 256, bytes, stream>>>(
+                                    weight, x, y, k, rows, clamp);
+                            } else {
+                                ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, bm>, smem);
+                                matmat_iu4_g64_soa_cuda_kernel<16, bm><<<(rows + 15) / 16, 512, smem, stream>>>(
+                                    weight, x, y, k, rows, clamp);
+                            }
+                        };
+                        if (T == 5)
+                            matmat_iu4_g64_soa_cuda_kernel<8, 1><<<(rows + 7) / 8, 256, smem_for(1), stream>>>(
+                                weight, x, y, k, rows, clamp);
+                        else if (T == 6) tail(std::integral_constant<int, 2>{});
+                        else tail(std::integral_constant<int, 3>{});
+                    }
                 } else if (T == 8) {
                     if ((k & 31U) == 0U) {
                         constexpr unsigned s8k = 8U * 64U * 17U * unsigned(sizeof(__half2));
@@ -14342,8 +14369,8 @@ struct NanoRunner {
 #endif
             );
 #ifndef __HIPCC__
-        // Five rows can all select one expert. The single-word consumers cap at four.
-        const bool dedup_t5 = T == 5U && cfg.top_k <= 64U / 5U && cfg.experts <= 512U;
+        // Up to seven rows can all select one expert. The single-word consumers cap at four.
+        const bool dedup_t5_to_7 = T >= 5U && T <= 7U && cfg.top_k <= 64U / T && cfg.experts <= 512U;
 #endif
         if (moe_pair_bf16 && T == 1) {
             // Fused gate_inp + latent_down (1 launch instead of 2!)
@@ -14569,8 +14596,8 @@ struct NanoRunner {
 #endif
             pf_prof.moe_gate_gemm_ms += prof_mark();
 #ifndef __HIPCC__
-            if (dedup_t5) {
-                // The two-word mask builder needs 256 threads even with five active warps.
+            if (dedup_t5_to_7) {
+                // The two-word mask builder needs 256 threads even with fewer than eight active warps.
                 route_dedup_fast_batch128_kernel<<<1, 256, 0, stream>>>(
                     pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, T,
                     pf.moe_ids->p, pf.moe_weights->p,
@@ -15246,7 +15273,7 @@ struct NanoRunner {
                                     (moe_pair_bf16 ||
                                      store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::IU4_G64_SOA ||
                                      store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::Q8_0_SOA));
-            const bool use_dedup128 = ((dedup_t5 || T == 8U) && total_slots <= 128U && cfg.experts <= 512U &&
+            const bool use_dedup128 = ((dedup_t5_to_7 || T == 8U) && total_slots <= 128U && cfg.experts <= 512U &&
                                        up_exps.dtype == GgmlType::MXFP4_SOA && dn_exps.dtype == GgmlType::MXFP4_SOA &&
                                        cfg.latent == 768U && INTER == 4096U &&
                                        (moe_pair_bf16 ||
