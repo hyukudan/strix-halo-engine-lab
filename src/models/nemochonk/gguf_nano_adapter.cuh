@@ -21,6 +21,7 @@
 #include "strix/serve/packed_segments.hpp"
 #include "strix/core/prefill_chunk_policy.hpp"
 #include "strix/moe/ep2_route_filter.hpp"
+#include "strix/moe/route_lane.hpp"
 #include "strix/moe/mxfp4_soa.hpp"
 #include "core/act_q8_1.cuh"
 #ifndef __HIPCC__
@@ -6926,29 +6927,25 @@ __global__ void route_fast_batch_kernel(float *__restrict__ logits_b, const floa
     float peak = -sf::u2f(0x7f800000U);
 
     if (n <= 512U) {
-        float lv[16], sv[16];
+        float lv[16];
+        strix::moe::RouteLane16 list;
+        const float neg_inf = peak;
 #pragma unroll
         for (int t = 0; t < 16; ++t) {
             const unsigned i = lane + unsigned(t) * 32U;
             if (i < n) {
                 lv[t] = logits[i];
-                sv[t] = lv[t] + bias[i];
+                list.scores[t] = lv[t] + bias[i];
             } else {
-                lv[t] = -sf::u2f(0x7f800000U);
-                sv[t] = -sf::u2f(0x7f800000U);
+                lv[t] = neg_inf;
+                list.scores[t] = neg_inf;
             }
         }
+        auto head = list.maximum(lane, neg_inf);
         for (unsigned j = 0; j < k; ++j) {
-            float best_val = -sf::u2f(0x7f800000U);
-            unsigned best_idx = 0;
-#pragma unroll
-            for (int t = 0; t < 16; ++t) {
-                const unsigned i = lane + unsigned(t) * 32U;
-                if (sv[t] > best_val || (sv[t] == best_val && i < best_idx)) {
-                    best_val = sv[t];
-                    best_idx = i;
-                }
-            }
+            // Shuffle copies only. Other lanes retain their local maxima.
+            float best_val = head.score;
+            unsigned best_idx = head.id;
 #ifdef __HIPCC__
             for (int d = 16; d > 0; d >>= 1) {
                 const float ov = __shfl_down(best_val, d, 32);
@@ -6969,7 +6966,6 @@ __global__ void route_fast_batch_kernel(float *__restrict__ logits_b, const floa
             for (int t = 0; t < 16; ++t) {
                 if (lane + unsigned(t) * 32U == best_idx) {
                     a_lane = lv[t];
-                    sv[t] = -sf::u2f(0x7f800000U);
                 }
             }
 #ifdef __HIPCC__
@@ -6983,6 +6979,7 @@ __global__ void route_fast_batch_kernel(float *__restrict__ logits_b, const floa
                 weights[j] = a;
                 peak = fmaxf(peak, a);
             }
+            if (j + 1U < k) list.refresh(head, lane, best_idx, neg_inf);
         }
         if (lane == 0) {
             float sum = 0.f;
