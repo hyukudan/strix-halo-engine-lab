@@ -11,10 +11,33 @@
 
 namespace strix::hip::core::gdp_direct {
 
-struct Stage {
-    float x[8][704]; // normalized Q, K[3], V[3]
-    float retain[8], beta[8][3];
+// A wave moves two tokens in 128-float stripes. Eight adjacent quads
+// span 32 LDS words. Repeated subgroups read the same addresses.
+struct alignas(16) Quad {
+    float x[4];
 };
+
+STRIX_GDP_INLINE Quad load_quad(const float *p) {
+    Quad q;
+#ifdef __HIPCC__
+    __builtin_memcpy(&q, __builtin_assume_aligned(p, 16), sizeof(q));
+#else
+    for (int i = 0; i < 4; ++i) q.x[i] = p[i];
+#endif
+    return q;
+}
+
+template <int Values> struct Tile {
+    Quad qk[8][4][4][8]; // token, Q/K, stripe, subgroup lane
+    Quad value[8][4][Values / 4]; // V0..2 and output gate
+    Quad coef[8]; // sigmoid beta[3], retain
+};
+
+#ifdef __HIPCC__
+using Stage = Tile<32>;
+#else
+using Stage = Tile<64>; // full-head serial reference
+#endif
 
 // Each physical lane owns four float4s spaced eight virtual lanes apart.
 // Fold offsets 16 and 8 locally before the remaining XOR butterflies.
@@ -22,12 +45,12 @@ struct Stage {
 template <int Lanes> struct Row {
     float s[Lanes][4][4];
 
-    STRIX_GDP_INLINE float dot(const float *x, int lane) const {
+    STRIX_GDP_INLINE float dot(const Quad (&x)[4][8], int lane) const {
         float sum[Lanes];
         for (int i = 0; i < Lanes; ++i) {
             float p[4];
             for (int j = 0; j < 4; ++j) {
-                const float *k = x + (lane + i + 8 * j) * 4;
+                const float *k = x[j][lane + i].x;
                 const float *a = s[i][j];
                 p[j] = fmaf(k[0], a[0], fmaf(k[1], a[1], fmaf(k[2], a[2], k[3] * a[3])));
             }
@@ -44,108 +67,136 @@ template <int Lanes> struct Row {
         return sum[0];
     }
 
-    STRIX_GDP_INLINE float step(const Stage &stage, int t, int v, int lane) {
-        const float *x = stage.x[t];
-        for (auto &part : s)
-            for (auto &quad : part)
-                for (float &a : quad) a *= stage.retain[t];
+    template <int Values, int N>
+    STRIX_GDP_INLINE static void advance(Row (&rows)[N], const Tile<Values> &stage, int t,
+                                         int v, int lane, float (&out)[N]) {
+        const auto &x = stage.qk[t];
+        const auto &coef = stage.coef[t].x;
+        for (auto &row : rows)
+            for (auto &part : row.s)
+                for (auto &quad : part)
+                    for (float &a : quad) a *= coef[3];
         for (int r = 0; r < 3; ++r) {
-            const float *k = x + 128 * (1 + r);
-            const float delta = (x[512 + r * 64 + v] - dot(k, lane)) * stage.beta[t][r];
+            const auto &k = x[r + 1];
+            float delta[N];
+            for (int b = 0; b < N; ++b) {
+                const float val = stage.value[t][r][(v + b) / 4].x[(v + b) % 4];
+                delta[b] = (val - rows[b].dot(k, lane)) * coef[r];
+            }
             for (int i = 0; i < Lanes; ++i)
                 for (int j = 0; j < 4; ++j)
-                    for (int c = 0; c < 4; ++c) {
-                        float &a = s[i][j][c];
-                        a = fmaf(k[(lane + i + 8 * j) * 4 + c], delta, a);
-                    }
+                    for (int c = 0; c < 4; ++c)
+                        for (int b = 0; b < N; ++b) {
+                            float &a = rows[b].s[i][j][c];
+                            a = fmaf(k[j][lane + i].x[c], delta[b], a);
+                        }
         }
-        return dot(x, lane);
+        for (int b = 0; b < N; ++b) out[b] = rows[b].dot(x[0], lane);
     }
+
+#ifndef __HIPCC__
+    float step(const Stage &stage, int t, int v, int lane) {
+        Row rows[1] = {*this};
+        float out[1];
+        advance(rows, stage, t, v, lane, out);
+        *this = rows[0];
+        return out[0];
+    }
+#endif
 };
 
-// 44 coalesced stripes per thread. Keep the next stage in registers while
-// consuming LDS. Inactive tail rows are neither fetched nor consumed.
-struct Pending {
-    float stripe[44];
-    float scalar;
+template <int Values> struct Prefetch {
+    Quad qk[2][4], value[Values / 16], coef;
 
     STRIX_GDP_INLINE void fetch(const float *x, const float *beta, const float *retain, unsigned first,
-                                unsigned count, unsigned tid, unsigned heads, unsigned head) {
-#ifdef __HIPCC__
-#pragma unroll
-#endif
-        for (unsigned j = 0; j < 44; ++j) {
-            const unsigned idx = j * 128 + tid;
-            const unsigned t = idx / 704;
-            const auto row = std::size_t(first + t) * heads + head;
-            stripe[j] = t < count ? x[row * 704 + idx % 704] : 0.f;
+                                unsigned count, unsigned tid, unsigned heads, unsigned head,
+                                unsigned offset = 0, const float *gate = nullptr) {
+        // Clamp the last partial tile to live rows. Only count rows execute.
+        for (unsigned d = 0; d < 2; ++d) {
+            const unsigned t = tid / 32 * 2 + d;
+            const auto row = std::size_t(first + (t < count ? t : count - 1)) * heads + head;
+            for (unsigned a = 0; a < 4; ++a)
+                qk[d][a] = load_quad(x + row * 704 + a * 128 + tid % 32 * 4);
         }
-        const auto row = std::size_t(first + tid / 4) * heads + head;
-        scalar = tid / 4 >= count ? 0.f : (tid % 4 == 3 ? retain[row] : beta[row * 3 + tid % 4]);
+        for (unsigned j = 0; j < Values / 16; ++j) {
+            const unsigned i = tid + j * 128;
+            const unsigned t = i / Values, a = i % Values / (Values / 4);
+            const auto row = std::size_t(first + (t < count ? t : count - 1)) * heads + head;
+            const unsigned col = offset + i % (Values / 4) * 4;
+            if (a < 3)
+                value[j] = load_quad(x + row * 704 + 512 + a * 64 + col);
+            else
+                value[j] = gate ? load_quad(gate + row * 64 + col) : Quad{};
+        }
+        if (tid < 8) {
+            const auto row = std::size_t(first + (tid < count ? tid : count - 1)) * heads + head;
+            coef = {{beta[row * 3], beta[row * 3 + 1], beta[row * 3 + 2], retain[row]}};
+        }
     }
 
-    STRIX_GDP_INLINE void publish(Stage &stage, unsigned tid) const {
-#ifdef __HIPCC__
-#pragma unroll
-#endif
-        for (unsigned j = 0; j < 44; ++j) {
-            const unsigned idx = j * 128 + tid;
-            stage.x[idx / 704][idx % 704] = stripe[j];
+    STRIX_GDP_INLINE void publish(Tile<Values> &stage, unsigned tid) const {
+        for (unsigned d = 0; d < 2; ++d)
+            for (unsigned a = 0; a < 4; ++a)
+                stage.qk[tid / 32 * 2 + d][a][tid % 32 / 8][tid % 8] = qk[d][a];
+        for (unsigned j = 0; j < Values / 16; ++j) {
+            const unsigned i = tid + j * 128;
+            stage.value[i / Values][i % Values / (Values / 4)][i % (Values / 4)] = value[j];
         }
-        if (tid < 32) {
-            if (tid % 4 == 3)
-                stage.retain[tid / 4] = scalar;
-            else
-                stage.beta[tid / 4][tid % 4] = scalar;
-        }
+        if (tid < 8) stage.coef[tid] = coef;
     }
 };
 
-#ifdef __HIPCC__
+#ifndef __HIPCC__
+using Pending = Prefetch<64>;
+#else
 static __global__ __launch_bounds__(128) void prefill(float *__restrict__ memory, const float *__restrict__ x,
                                                       const float *__restrict__ beta,
                                                       const float *__restrict__ retain,
                                                       const float *__restrict__ gate, float *__restrict__ raw,
                                                       unsigned tokens) {
-    __shared__ Stage stage;
-    const int lane = int(threadIdx.x % 8);
-    const int v = int(blockIdx.y * 32 + threadIdx.x / 8);
-    float *base = memory + (blockIdx.x * 64 + unsigned(v)) * 128 + lane * 4;
+    if (!tokens) return;
+    __shared__ Stage stages[2];
+    const unsigned tid = threadIdx.x, offset = blockIdx.y * 32;
+    const int lane = int(tid % 8), v = int(tid / 8) * 2;
+    float *base = memory + (blockIdx.x * 64 + offset + unsigned(v)) * 128 + lane * 4;
     Row<1> rows[2];
 #pragma unroll
     for (int b = 0; b < 2; ++b)
         for (int j = 0; j < 4; ++j)
-            for (int c = 0; c < 4; ++c) rows[b].s[0][j][c] = base[b * 16 * 128 + j * 32 + c];
+            for (int c = 0; c < 4; ++c) rows[b].s[0][j][c] = base[b * 128 + j * 32 + c];
 
-    Pending next;
-    next.fetch(x, beta, retain, 0, min(tokens, 8U), threadIdx.x, gridDim.x, blockIdx.x);
-    for (unsigned first = 0; first < tokens; first += 8) {
-        if (first)
-            __syncthreads();
-        next.publish(stage, threadIdx.x);
-        __syncthreads();
+    Prefetch<32> next;
+    next.fetch(x, beta, retain, 0, min(tokens, 8U), tid, gridDim.x, blockIdx.x, offset, gate);
+    next.publish(stages[0], tid);
+    if (tokens > 8)
+        next.fetch(x, beta, retain, 8, min(tokens - 8, 8U), tid, gridDim.x, blockIdx.x, offset, gate);
+#pragma unroll 1
+    for (unsigned first = 0, buf = 0; first < tokens; first += 8, buf ^= 1) {
+        __syncthreads(); // previous reads complete and current tile visible
         const unsigned left = tokens - first;
-        if (left > 8)
-            next.fetch(x, beta, retain, first + 8, min(left - 8, 8U), threadIdx.x, gridDim.x, blockIdx.x);
+        if (left > 8) next.publish(stages[buf ^ 1], tid);
+        if (left > 16)
+            next.fetch(x, beta, retain, first + 16, min(left - 16, 8U), tid, gridDim.x, blockIdx.x, offset, gate);
+        const Stage &stage = stages[buf];
 #pragma unroll 1
         for (int t = 0; t < int(min(left, 8U)); ++t) {
-#pragma unroll
-            for (int b = 0; b < 2; ++b) {
-                const int value = v + 16 * b;
-                const float y = rows[b].step(stage, t, value, lane);
-                if (!lane) {
-                    const auto idx =
-                        (std::size_t(first + unsigned(t)) * gridDim.x + blockIdx.x) * 64 + unsigned(value);
-                    const float g = gate[idx];
-                    raw[idx] = y * (1.f / sqrtf(128.f)) * (g / (1.f + __expf(-g)));
+            float y[2];
+            Row<1>::advance(rows, stage, t, v, lane, y);
+            if (!lane) {
+                const auto idx = (std::size_t(first + unsigned(t)) * gridDim.x + blockIdx.x) * 64 + offset + unsigned(v);
+                float pair[2];
+                for (int b = 0; b < 2; ++b) {
+                    const float g = stage.value[t][3][v / 4].x[v % 4 + b];
+                    pair[b] = y[b] * rsqrtf(128.f) * (g / (1.f + expf(-g)));
                 }
+                __builtin_memcpy(__builtin_assume_aligned(raw + idx, 8), pair, sizeof(pair));
             }
         }
     }
 #pragma unroll
     for (int b = 0; b < 2; ++b)
         for (int j = 0; j < 4; ++j)
-            for (int c = 0; c < 4; ++c) base[b * 16 * 128 + j * 32 + c] = rows[b].s[0][j][c];
+            for (int c = 0; c < 4; ++c) base[b * 128 + j * 32 + c] = rows[b].s[0][j][c];
 }
 #endif
 } // namespace strix::hip::core::gdp_direct
