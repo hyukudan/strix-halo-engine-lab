@@ -212,6 +212,9 @@ __device__ __forceinline__ float apply_sq_clamp(float v, float clamp) {
     return v;
 }
 
+#ifdef __HIPCC__
+using strix::core::moe_wave32::e2m1_lut;
+#else
 __device__ __forceinline__ float e2m1_lut(unsigned c) {
     static constexpr float kTab[16] = {
         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
@@ -219,6 +222,7 @@ __device__ __forceinline__ float e2m1_lut(unsigned c) {
     };
     return kTab[c & 15U];
 }
+#endif
 
 __device__ __forceinline__ float bf16_to_f32(std::uint16_t b) {
     return __uint_as_float(unsigned(b) << 16U);
@@ -301,33 +305,7 @@ __device__ __forceinline__ float b17_dot32(const Byte *p, const float *x) {
     }
     return acc * scale;
 #else
-    const float scale = sf::e8m0(p[0]);
-    std::uint8_t bytes[16];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        std::uint32_t w;
-        memcpy(&w, p + 1 + i * 4, 4);
-        memcpy(bytes + i * 4, &w, 4);
-    }
-    float acc = 0.f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float4 xl = *reinterpret_cast<const float4 *>(x + i * 4);
-        const float4 xh = *reinterpret_cast<const float4 *>(x + 16 + i * 4);
-        const Byte b0 = bytes[i * 4 + 0];
-        const Byte b1 = bytes[i * 4 + 1];
-        const Byte b2 = bytes[i * 4 + 2];
-        const Byte b3 = bytes[i * 4 + 3];
-        acc = fmaf(e2m1_lut(b0 & 15U), xl.x, acc);
-        acc = fmaf(e2m1_lut(b1 & 15U), xl.y, acc);
-        acc = fmaf(e2m1_lut(b2 & 15U), xl.z, acc);
-        acc = fmaf(e2m1_lut(b3 & 15U), xl.w, acc);
-        acc = fmaf(e2m1_lut(b0 >> 4), xh.x, acc);
-        acc = fmaf(e2m1_lut(b1 >> 4), xh.y, acc);
-        acc = fmaf(e2m1_lut(b2 >> 4), xh.z, acc);
-        acc = fmaf(e2m1_lut(b3 >> 4), xh.w, acc);
-    }
-    return acc * scale;
+    return strix::core::moe_wave32::b17_dot32(p, x);
 #endif
 }
 
@@ -5798,11 +5776,6 @@ inline void launch_b17_up_compact(STRIX_GN_API(Stream_t) stream, unsigned slots,
 inline void launch_b17_down_compact(STRIX_GN_API(Stream_t) stream, unsigned slots,
                                     const Byte *w, const unsigned *ids, const float *x, float *out,
                                     unsigned inter, unsigned latent) {
-    if (use_b17_wave32(latent, inter)) {
-        strix::core::moe_wave32::compact_b17_kernel<4096, false>
-            <<<dim3(latent / 16, slots), 128, 0, stream>>>(w, ids, x, out, latent, 1, -1.f);
-        return;
-    }
     moe_b17_down_compact_kernel<4><<<dim3((latent + 3) / 4, slots), 128, 0, stream>>>(
         w, ids, x, out, inter, latent);
 }

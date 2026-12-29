@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_MOE_W32_HD __host__ __device__ __forceinline__
@@ -18,6 +19,46 @@
 #endif
 
 namespace strix::core::moe_wave32 {
+STRIX_MOE_W32_HD float e2m1_lut(unsigned c) {
+    static constexpr float kTab[16] = {
+        0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    return kTab[c & 15U];
+}
+
+// One interleaved block. HIP inputs are float4-aligned, but the
+// 17-byte weight stride requires unaligned packed loads.
+STRIX_MOE_W32_HD float b17_dot32(const std::uint8_t *p, const float *x) {
+    const float scale = weight::scalar_float::e8m0(p[0]);
+    float acc = 0.f;
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+#endif
+    for (int i = 0; i < 4; ++i) {
+        std::uint8_t bytes[4];
+        memcpy(bytes, p + 1 + i * 4, 4);
+#if defined(__HIP_DEVICE_COMPILE__)
+        const float4 xl = *reinterpret_cast<const float4 *>(x + i * 4);
+        const float4 xh = *reinterpret_cast<const float4 *>(x + 16 + i * 4);
+#else
+        struct Quad { float x, y, z, w; } xl, xh;
+        memcpy(&xl, x + i * 4, sizeof(xl));
+        memcpy(&xh, x + 16 + i * 4, sizeof(xh));
+#endif
+        const auto b0 = bytes[0], b1 = bytes[1], b2 = bytes[2], b3 = bytes[3];
+        acc = fmaf(e2m1_lut(b0 & 15U), xl.x, acc);
+        acc = fmaf(e2m1_lut(b1 & 15U), xl.y, acc);
+        acc = fmaf(e2m1_lut(b2 & 15U), xl.z, acc);
+        acc = fmaf(e2m1_lut(b3 & 15U), xl.w, acc);
+        acc = fmaf(e2m1_lut(b0 >> 4), xh.x, acc);
+        acc = fmaf(e2m1_lut(b1 >> 4), xh.y, acc);
+        acc = fmaf(e2m1_lut(b2 >> 4), xh.z, acc);
+        acc = fmaf(e2m1_lut(b3 >> 4), xh.w, acc);
+    }
+    return acc * scale;
+}
+
 namespace detail {
 
 // Only the first octet reads x. Even masked rows and missing blocks
@@ -39,11 +80,27 @@ STRIX_MOE_W32_HD float activation(const float *x, unsigned i, unsigned lane, boo
 
 // Plan::quarters. Each physical lane owns logical lanes s, s+8, s+16,
 // s+24. Keep their chains separate across successive 32-block stripes.
-template <bool B17>
+template <bool B17, bool Up>
 STRIX_MOE_W32_HD float lane_sum(const std::uint8_t *codes, const std::uint8_t *scales,
                                 const float *x, unsigned blocks, unsigned rows, unsigned lane) {
     const unsigned row = lane / 8;
     float partial[4]{};
+#if !defined(__CUDACC__) || defined(__HIPCC__)
+    // Full up tile. Each octet reads the same three groups directly.
+    // Logical lanes 24..31 contribute zero to the original butterfly.
+    if constexpr (B17 && Up) {
+        if (blocks == 24 && rows == 4) {
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+#endif
+            for (unsigned q = 0; q < 3; ++q) {
+                const unsigned b = 8 * q + lane % 8;
+                partial[q] += b17_dot32(scales + (row * 24 + b) * 17, x + b * 32);
+            }
+            return (partial[0] + partial[2]) + (partial[1] + partial[3]);
+        }
+    }
+#endif
     for (unsigned base = 0; base < blocks; base += 32) {
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #pragma unroll
@@ -102,7 +159,7 @@ STRIX_MOE_W32_HD bool gemv(const std::uint8_t *codes, const std::uint8_t *scales
     const unsigned rows = remaining < 4 ? remaining : 4;
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     if (warpSize != 32) return false;
-    float v = detail::lane_sum<B17>(codes, scales, x, k / 32, rows, lane);
+    float v = detail::lane_sum<B17, Activate>(codes, scales, x, k / 32, rows, lane);
     for (int mask = 4; mask; mask >>= 1) {
 #if defined(__HIP_DEVICE_COMPILE__)
         v += __shfl_xor(v, mask, 8);
@@ -116,7 +173,7 @@ STRIX_MOE_W32_HD bool gemv(const std::uint8_t *codes, const std::uint8_t *scales
     for (unsigned r = 0; r < rows; ++r) {
         float v[8]{};
         for (unsigned s = 0; s < 8; ++s)
-            v[s] = detail::lane_sum<B17>(codes, scales, x, k / 32, rows, 8 * r + s);
+            v[s] = detail::lane_sum<B17, Activate>(codes, scales, x, k / 32, rows, 8 * r + s);
         for (unsigned mask = 4; mask; mask >>= 1)
             for (unsigned s = 0; s < mask; ++s) v[s] += v[s + mask];
         out[r] = Activate ? squared_relu(v[0], clamp) : v[0];
