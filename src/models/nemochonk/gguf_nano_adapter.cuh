@@ -75,6 +75,7 @@
 #include "hip/core/q8_soa_to_bf16.cuh"
 #include "hip/core/attn_splitkv_hip.cuh"
 #include "hip/core/nano_slot_kernels_hip.cuh"
+#include "strix/hip/core/gdp_direct_pf.cuh"
 #include "strix/core/q8_fast_admission.hpp"
 #include "strix/core/q8_1_reuse_key.hpp"
 #include "moe_core/moe_q8_1.cuh"
@@ -7584,7 +7585,18 @@ inline bool gdp_fp16_enabled() {
     return enabled;
 }
 
+#ifdef __HIPCC__
+inline bool gdp_direct_pf_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_GDP_DIRECT_PF", false);
+    return enabled;
+}
+#endif
+
 inline void validate_exact_gdp() {
+#ifdef __HIPCC__
+    if (gdp_direct_pf_enabled())
+        throw std::invalid_argument("STRIX_NANO_GDP_DIRECT_PF=1 is incompatible with --profile exact");
+#endif
     if (strix::envcfg::flag("STRIX_NANO_GDP_SERIAL", false))
         throw std::invalid_argument("STRIX_NANO_GDP_SERIAL=1 is incompatible with --profile exact");
     if (gdp_fp16_enabled())
@@ -13830,7 +13842,10 @@ struct NanoRunner {
 #ifdef __HIPCC__
         static const bool hip_gdp_serial = strix::envcfg::flag("STRIX_NANO_GDP_SERIAL", false);
         const bool hip_use_wy = (!pack && !multislot && !save_snaps && T >= 16U && !hip_gdp_serial);
-        if (hip_use_wy) {
+        const bool direct_pf = hip_use_wy && gdp_direct_pf_enabled() && !gdp_fp16_enabled() &&
+                               (GH == 12U || GH == 24U) && cfg.gdp_k == 128U && cfg.gdp_v == 64U &&
+                               cfg.gdp_r == 3U && cfg.gdp_t == 4U;
+        if (hip_use_wy && !direct_pf) {
             static const bool hip_wy_mall_chunk =
                 strix::envcfg::flag("STRIX_NANO_WY_MALL_CHUNK", false);
             static const bool hip_wy_split2 = strix::envcfg::flag("STRIX_NANO_WY_SPLIT2", false);
@@ -13975,6 +13990,13 @@ struct NanoRunner {
         } else
 #endif
         {
+#ifdef __HIPCC__
+        if (direct_pf) {
+            strix::hip::core::gdp_direct::prefill<<<dim3(GH, 2), 128, 0, stream>>>(
+                st.memory.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                pf.gdp_gate->p, pf.gdp_yraw->p, T);
+        } else
+#endif
         dispatch_gdp_state([&](auto *tag) {
             using StateT = std::remove_pointer_t<decltype(tag)>;
             if (pack) {
