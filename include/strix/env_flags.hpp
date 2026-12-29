@@ -256,6 +256,10 @@ inline bool nano_gdp_fuse_verify() {
     return flag("STRIX_NANO_GDP_FUSE_VERIFY", true);
 }
 
+inline bool nano_union_cap() {
+    return flag("STRIX_NANO_UNION_CAP", false, EnvFlagMatch::exact);
+}
+
 inline bool nano_ep2_route_filter() {
     return flag("STRIX_NANO_EP2_ROUTE_FILTER", false);
 }
