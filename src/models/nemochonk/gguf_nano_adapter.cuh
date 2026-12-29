@@ -11443,11 +11443,15 @@ struct NanoRunner {
 
 #ifdef __HIPCC__
     unsigned masked_decode_bm = 0U;
+    bool ordinary_decode = false;
+    bool enable_dense_t16_q8 = false;
+    std::unique_ptr<gpu::Buffer<std::int8_t>> dense_t16_q8;
     bool q8_fast_profile = false;
     bool q8_fast_capable = false;
     strix::core::Q8_1ReuseGuard q8_fast_reuse;
 
     void init_q8_fast(const std::string& profile, DenseFmt dense_fmt, const hipDeviceProp_t& prop) {
+        enable_dense_t16_q8 = profile == "turbo" && prop.warpSize == 32 && strix::envcfg::nano_t16_q8_1();
         q8_fast_profile = profile == "fast" && dense_fmt == DenseFmt::Q8_0;
         q8_fast_capable = prop.warpSize == 32;
     }
@@ -11887,6 +11891,9 @@ struct NanoRunner {
             });
             const size_t q8_t16_bytes =
                 size_t(16U) * max_k + size_t(16U) * ((max_k + 63U) >> 6) * sizeof(float);
+            // Separate from x16 casts, routed packs and the asynchronous shared FFN.
+            if (enable_dense_t16_q8 && C >= 16U && (!dense_t16_q8 || dense_t16_q8->n < q8_t16_bytes))
+                dense_t16_q8 = std::make_unique<gpu::Buffer<std::int8_t>>(q8_t16_bytes);
             const unsigned moe_tc = std::min(max_m, 64U);
             const size_t moe_slots = size_t(moe_tc) * std::max<unsigned>(cfg.top_k, 1U);
             const size_t max_moe_inter = std::max<size_t>(local_moe_inter, 4096U);
@@ -12332,6 +12339,15 @@ struct NanoRunner {
                 }
             }
             if (!force_dense_bf16 && type == GgmlType::IU4_G64_SOA && T >= 16U && (k % 128U) == 0U && rows >= 16U) {
+                if (dense_t16_q8 && strix::nemochonk::nano_launch::dense_t16_q8_1(
+                        T, k, rows, ordinary_decode, dense_t16_q8->n)) {
+                    // Caller reuse hints refer to other buffers. Always pack X on this stream.
+                    auto *q = dense_t16_q8->p;
+                    strix::core::act_q8_1::dispatch_matmat_iu4_g64_soa_q8_1_t16(
+                        static_cast<const std::uint8_t *>(w), X, Y, q,
+                        reinterpret_cast<float *>(q + size_t(T) * k), k, rows, clamp, stream, false);
+                    return;
+                }
                 const size_t x_need = size_t(T) * k;
                 if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x_need)
                     pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x_need);
@@ -15252,8 +15268,10 @@ struct NanoRunner {
 #ifdef __HIPCC__
         struct ResetWidth {
             unsigned &bm;
-            ~ResetWidth() { bm = 0U; }
-        } reset{masked_decode_bm};
+            bool &ordinary;
+            ~ResetWidth() { bm = 0U; ordinary = false; }
+        } reset{masked_decode_bm, ordinary_decode};
+        ordinary_decode = true;
         masked_decode_bm = t8_q8_1_enabled() ? masked_width(C) : 0U;
 #endif
         forward_batch_device_impl(C, d_pos_per_slot, false, true, false);

@@ -8,6 +8,17 @@
 using namespace strix::nemochonk::nano_launch;
 
 static_assert([] {
+    constexpr std::size_t bytes = 16U * (128U + 2U * sizeof(float));
+    return dense_t16_q8_1(16, 128, 16, true, bytes) &&
+           !dense_t16_q8_1(16, 128, 16, true, bytes - 1) &&
+           !dense_t16_q8_1(16, 128, 16, false, bytes) &&
+           !dense_t16_q8_1(8, 128, 16, true, bytes) &&
+           !dense_t16_q8_1(16, 64, 16, true, bytes) &&
+           !dense_t16_q8_1(16, 0, 16, true, bytes) &&
+           !dense_t16_q8_1(16, 128, 15, true, bytes);
+}());
+
+static_assert([] {
     for (unsigned rows : {1U, 4U, 8U, 16U}) {
         if (shared_ffn_overlap(rows, true, false, 1, 0, true, false) != (rows == 4U) ||
             !shared_ffn_overlap(rows, true, false, 1, 0, true, true) ||
@@ -36,7 +47,7 @@ int main() {
     for (const char* value : {"", "0", "1"}) {
         for (auto name : {"STRIX_NANO_GDP_FUSE_VERIFY", "STRIX_NANO_EP2_GRAPH_T8", "STRIX_NANO_COPY_NGRAM",
                           "STRIX_NANO_HTTP_K1", "STRIX_NANO_IU4_DENSE_RETILE", "STRIX_NANO_IU4_GDP6_RETILE",
-                          "STRIX_NANO_SHARED_FFN_OVERLAP_ALL"}) {
+                          "STRIX_NANO_SHARED_FFN_OVERLAP_ALL", "STRIX_NANO_T16_Q8_1"}) {
 #ifdef _WIN32
             if (_putenv_s(name, value)) throw std::runtime_error(name);
 #else
@@ -44,6 +55,7 @@ int main() {
 #endif
         }
         const bool forced = *value == '1';
+        if (strix::envcfg::nano_t16_q8_1() != forced) throw std::runtime_error("T16 Q8_1");
         const bool automatic = !*value;
         const auto extra = width_policy("STRIX_NANO_SHARED_FFN_OVERLAP_ALL");
         for (bool gfx : {false, true}) {
