@@ -6,11 +6,18 @@
 
 // Statistical exclusion only. The spherical residual model is not an EXACT certificate.
 namespace strix::core::screen_head_rot {
-inline constexpr unsigned width = 3072, prefix = 2048, rows = 262144, limit = 65536;
+inline constexpr unsigned width = 3072, rows = 262144, limit = 65536;
 inline constexpr unsigned tile = 256, shards = rows / 1024;
 inline constexpr unsigned waves = tile / 32, partials = limit / waves;
 static_assert(partials * waves == limit && rows % limit == 0 && shards <= partials);
 inline constexpr float damping = 0.3f;
+
+inline unsigned configured_prefix() {
+    const auto bits = envcfg::number("STRIX_NANO_SCREEN_HEAD_ROT_PREFIX", 2048U, 1536U, 2048U);
+    if (bits != 1536 && bits != 2048)
+        throw std::invalid_argument("STRIX_NANO_SCREEN_HEAD_ROT_PREFIX expects 1536 or 2048");
+    return bits;
+}
 
 inline float configured_sigma() {
     return static_cast<float>(envcfg::number("STRIX_NANO_SCREEN_HEAD_ROT_SIGMA", 9.42L, 8.33L, 9.42L));
@@ -73,11 +80,18 @@ STRIX_ROT_HD inline Envelope residual(float norm2, float l1, unsigned n) {
     return {sqrtf(fmaxf(0.f, float(n) - b*b)), b};
 }
 
-STRIX_ROT_HD constexpr unsigned offset(unsigned r, unsigned word, unsigned words) {
-    // Sparse refinement reads one contiguous tail. Dense scan stays tiled.
-    if (words == (width - prefix) / 32) return r * words + word;
-    return (r / tile * words + word) * tile + r % tile;
-}
+// The two spans can be equally wide. Only the dense scan is tiled.
+template<unsigned Bits>
+struct Split {
+    static_assert(Bits == 2048 || Bits == 1536);
+    static constexpr unsigned first = Bits / 32, last = (width - Bits) / 32;
+    STRIX_ROT_HD static constexpr unsigned scan_offset(unsigned r, unsigned word) {
+        return (r / tile * first + word) * tile + r % tile;
+    }
+    STRIX_ROT_HD static constexpr unsigned tail_offset(unsigned r, unsigned word) {
+        return rows * first + r * last + word;
+    }
+};
 
 STRIX_ROT_HD inline int quantize(float x, float step, unsigned seed) {
     const float u = float(mix(seed) >> 8) * 0x1p-24f;

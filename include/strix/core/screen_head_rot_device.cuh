@@ -6,7 +6,7 @@
 
 namespace strix::core::screen_head_rot {
 struct Index {
-    unsigned signs[rows * 64], tail[rows * 32];
+    unsigned signs[rows * (width / 32)];
     float scale[2][rows], column[width], mean[width];
     Envelope env[2];
     unsigned invalid;
@@ -85,7 +85,7 @@ __device__ inline void transform(const Index *idx, float *v, float *tmp) {
     rotate(v, tmp, threadIdx.x, tile, Barrier{});
 }
 
-template<class Head>
+template<unsigned Bits, class Head>
 __global__ void encode(Index *idx, Head head) {
     __shared__ float v[width], tmp[width];
     const unsigned t = threadIdx.x, r = blockIdx.x;
@@ -94,7 +94,7 @@ __global__ void encode(Index *idx, Head head) {
     float sq = 0, first = 0, last = 0;
     for (unsigned i = t; i < width; i += tile) {
         sq += v[i]*v[i];
-        (i < prefix ? first : last) += fabsf(v[i]);
+        (i < Bits ? first : last) += fabsf(v[i]);
     }
     sq = reduce(sq);
     first = reduce(first);
@@ -102,8 +102,9 @@ __global__ void encode(Index *idx, Head head) {
     if (t < 96) {
         unsigned bits = 0;
         for (unsigned j = 0; j < 32; ++j) bits |= unsigned(v[t*32+j] >= 0) << j;
-        if (t < 64) idx->signs[offset(r,t,64)] = bits;
-        else idx->tail[offset(r,t-64,32)] = bits;
+        using Layout = Split<Bits>;
+        idx->signs[t < Layout::first ? Layout::scan_offset(r,t)
+                                    : Layout::tail_offset(r,t-Layout::first)] = bits;
     }
     if (t < 2) {
         const float l1 = first + (t ? last : 0.f);
@@ -118,12 +119,13 @@ __global__ void encode(Index *idx, Head head) {
             atomicExch(&idx->invalid, 1U);
             return;
         }
-        const Envelope e = residual(sq, l1, t ? width : prefix);
+        const Envelope e = residual(sq, l1, t ? width : Bits);
         atomicMax(reinterpret_cast<unsigned *>(&idx->env[t].a), __float_as_uint(e.a));
         atomicMax(reinterpret_cast<unsigned *>(&idx->env[t].b), __float_as_uint(e.b));
     }
 }
 
+template<unsigned Bits>
 static __global__ void prepare(const Index *idx, Workspace *s, const float *x, unsigned *bad, float sigma) {
     __shared__ float v[width], tmp[width];
     const unsigned t = threadIdx.x;
@@ -155,19 +157,22 @@ static __global__ void prepare(const Index *idx, Workspace *s, const float *x, u
         }
         for (unsigned p = 0; p < 5; ++p) s->planes[t][p] = planes[p];
     }
-    const float first = reduce(t < 64 ? float(qsum) : 0.f);
-    const float last = reduce(t >= 64 ? float(qsum) : 0.f);
+    const float first = reduce(t < Split<Bits>::first ? float(qsum) : 0.f);
+    const float last = reduce(t >= Split<Bits>::first ? float(qsum) : 0.f);
     if (!t) {
         s->bias[0] = int(first);
         s->bias[1] = int(last);
     }
 }
 
-template<unsigned Start, unsigned Words>
+template<unsigned Bits, bool Tail>
 __device__ inline float sketch(const unsigned *bits, const Workspace *s, unsigned r) {
+    using Layout = Split<Bits>;
+    constexpr unsigned Start = Tail ? Layout::first : 0;
+    constexpr unsigned Words = Tail ? Layout::last : Layout::first;
     int sum = 0;
     for (unsigned j = 0; j < Words; ++j) {
-        const unsigned sign = bits[offset(r,j,Words)];
+        const unsigned sign = bits[Tail ? Layout::tail_offset(r,j) : Layout::scan_offset(r,j)];
         for (unsigned p = 0; p < 5; ++p) {
             const unsigned q = s->planes[Start+j][p];
             sum += plane_weight(p) * int(__popc(sign & q));
@@ -176,9 +181,10 @@ __device__ inline float sketch(const unsigned *bits, const Workspace *s, unsigne
     return float(2 * sum - s->bias[Start != 0]) * s->step;
 }
 
+template<unsigned Bits>
 static __global__ void scan(const Index *idx, Workspace *s) {
     const unsigned r = blockIdx.x * tile + threadIdx.x;
-    const float upper = idx->scale[0][r] * (sketch<0,64>(idx->signs,s,r) + s->add[0]);
+    const float upper = idx->scale[0][r] * (sketch<Bits,false>(idx->signs,s,r) + s->add[0]);
     if (!isfinite(upper)) atomicExch(&s->invalid, 1U);
     s->upper[r] = upper;
 }
@@ -217,11 +223,12 @@ static __global__ void compact(const Index *idx, Workspace *s, float margin) {
     }
 }
 
+template<unsigned Bits>
 static __global__ void refine(const Index *idx, Workspace *s, float margin) {
     const float cut = reduce<true>(s->probes[threadIdx.x].score) + margin;
     for (unsigned i = blockIdx.x * tile + threadIdx.x; i < s->count; i += gridDim.x * tile) {
         Candidate c = s->candidates[i];
-        float dot = c.dot + sketch<64,32>(idx->tail,s,c.id);
+        float dot = c.dot + sketch<Bits,true>(idx->signs,s,c.id);
         const float upper = idx->scale[1][c.id] * (dot + s->add[1]);
         if (!isfinite(upper)) atomicExch(&s->invalid, 1U);
         if (upper >= cut) {
@@ -268,25 +275,41 @@ __global__ void rescore(Workspace *s, Head head, const float *x, unsigned *bad,
     }
 }
 
+// Freeze the index layout across construction, eager launches and graph capture.
+inline unsigned active_prefix() {
+    static const unsigned bits = configured_prefix();
+    return bits;
+}
+
 template<class Head>
 hipError_t build(Index *idx, Head head, hipStream_t stream) {
+    const unsigned bits = active_prefix();
     columns<<<width,tile,0,stream>>>(idx,head);
     normalize<<<1,tile,0,stream>>>(idx);
-    encode<<<rows,tile,0,stream>>>(idx,head);
+    if (bits == 1536) encode<1536><<<rows,tile,0,stream>>>(idx,head);
+    else encode<2048><<<rows,tile,0,stream>>>(idx,head);
+    return hipGetLastError();
+}
+
+template<unsigned Bits, class Head>
+hipError_t launch_split(const Index *idx, Workspace *s, Head head, const float *x, unsigned *bad,
+                  float *values, unsigned *ids, float sigma, hipStream_t stream) {
+    constexpr float margin = 0.f; // greedy only
+    prepare<Bits><<<1,tile,0,stream>>>(idx,s,x,bad,sigma);
+    scan<Bits><<<rows/tile,tile,0,stream>>>(idx,s);
+    threshold<<<shards,tile,0,stream>>>(s,head,x,bad);
+    compact<<<rows/tile,tile,0,stream>>>(idx,s,margin);
+    refine<Bits><<<64,tile,0,stream>>>(idx,s,margin);
+    rescore<<<partials,tile,0,stream>>>(s,head,x,bad,values,ids);
     return hipGetLastError();
 }
 
 template<class Head>
 hipError_t launch(const Index *idx, Workspace *s, Head head, const float *x, unsigned *bad,
                   float *values, unsigned *ids, float sigma, hipStream_t stream) {
-    constexpr float margin = 0.f; // greedy only
-    prepare<<<1,tile,0,stream>>>(idx,s,x,bad,sigma);
-    scan<<<rows/tile,tile,0,stream>>>(idx,s);
-    threshold<<<shards,tile,0,stream>>>(s,head,x,bad);
-    compact<<<rows/tile,tile,0,stream>>>(idx,s,margin);
-    refine<<<64,tile,0,stream>>>(idx,s,margin);
-    rescore<<<partials,tile,0,stream>>>(s,head,x,bad,values,ids);
-    return hipGetLastError();
+    if (active_prefix() == 1536)
+        return launch_split<1536>(idx,s,head,x,bad,values,ids,sigma,stream);
+    return launch_split<2048>(idx,s,head,x,bad,values,ids,sigma,stream);
 }
 } // namespace strix::core::screen_head_rot
 #endif
