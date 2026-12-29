@@ -248,13 +248,7 @@ __device__ __forceinline__ std::uint16_t f32_to_bf16_rne(float v) {
 __device__ __forceinline__ void cuda_e2m1x8_to_f32x8(std::uint32_t w, float4 &lo, float4 &hi) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
     unsigned h0, h1, h2, h3;
-    asm("{ .reg .b8 b0, b1, b2, b3;\n"
-        "  mov.b32 {b0, b1, b2, b3}, %4;\n"
-        "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-        "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-        "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-        "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
-        : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3) : "r"(w));
+    strix::moe::cuda::unpack_e2m1x8(w, h0, h1, h2, h3);
     const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&h0));
     const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&h1));
     const float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&h2));
@@ -4923,13 +4917,7 @@ __global__ void moe_mxfp4_soa_up_sub4_dedup_ih2_kernel(const Byte *__restrict__ 
         const std::uint32_t d[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            asm("{ .reg .b8 b0, b1, b2, b3;\n"
-                "  mov.b32 {b0, b1, b2, b3}, %4;\n"
-                "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-                "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-                "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-                "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
-                : "=r"(h[i * 4 + 0]), "=r"(h[i * 4 + 1]), "=r"(h[i * 4 + 2]), "=r"(h[i * 4 + 3]) : "r"(d[i]));
+            strix::moe::cuda::unpack_e2m1x8(d[i], h[i * 4], h[i * 4 + 1], h[i * 4 + 2], h[i * 4 + 3]);
         }
         const __half2 *wh2 = reinterpret_cast<const __half2 *>(h);
 #pragma unroll
@@ -5008,13 +4996,7 @@ __global__ void moe_mxfp4_soa_down_sub16_dedup_ih2_kernel(const Byte *__restrict
         const std::uint32_t d[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            asm("{ .reg .b8 b0, b1, b2, b3;\n"
-                "  mov.b32 {b0, b1, b2, b3}, %4;\n"
-                "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-                "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-                "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-                "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
-                : "=r"(h[i * 4 + 0]), "=r"(h[i * 4 + 1]), "=r"(h[i * 4 + 2]), "=r"(h[i * 4 + 3]) : "r"(d[i]));
+            strix::moe::cuda::unpack_e2m1x8(d[i], h[i * 4], h[i * 4 + 1], h[i * 4 + 2], h[i * 4 + 3]);
         }
         const __half2 *wh2 = reinterpret_cast<const __half2 *>(h);
         for (int t = 0; t < ns; ++t) {
@@ -5095,13 +5077,7 @@ __global__ void moe_mxfp4_soa_up_sub4_dedup128_ih2_kernel(const Byte *__restrict
         const std::uint32_t d[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            asm("{ .reg .b8 b0, b1, b2, b3;\n"
-                "  mov.b32 {b0, b1, b2, b3}, %4;\n"
-                "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-                "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-                "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-                "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
-                : "=r"(h[i * 4 + 0]), "=r"(h[i * 4 + 1]), "=r"(h[i * 4 + 2]), "=r"(h[i * 4 + 3]) : "r"(d[i]));
+            strix::moe::cuda::unpack_e2m1x8(d[i], h[i * 4], h[i * 4 + 1], h[i * 4 + 2], h[i * 4 + 3]);
         }
         const __half2 *wh2 = reinterpret_cast<const __half2 *>(h);
 #pragma unroll
@@ -5184,13 +5160,7 @@ __global__ void moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel(const Byte *__restr
         const std::uint32_t d[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            asm("{ .reg .b8 b0, b1, b2, b3;\n"
-                "  mov.b32 {b0, b1, b2, b3}, %4;\n"
-                "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-                "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-                "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-                "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
-                : "=r"(h[i * 4 + 0]), "=r"(h[i * 4 + 1]), "=r"(h[i * 4 + 2]), "=r"(h[i * 4 + 3]) : "r"(d[i]));
+            strix::moe::cuda::unpack_e2m1x8(d[i], h[i * 4], h[i * 4 + 1], h[i * 4 + 2], h[i * 4 + 3]);
         }
         const __half2 *wh2 = reinterpret_cast<const __half2 *>(h);
 #pragma unroll
@@ -5300,13 +5270,7 @@ __global__ void moe_mxfp4_soa_down_sub16_dedup128_ih2_skip_kernel(const Byte *__
         const std::uint32_t d[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            asm("{ .reg .b8 b0, b1, b2, b3;\n"
-                "  mov.b32 {b0, b1, b2, b3}, %4;\n"
-                "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-                "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-                "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-                "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
-                : "=r"(h[i * 4 + 0]), "=r"(h[i * 4 + 1]), "=r"(h[i * 4 + 2]), "=r"(h[i * 4 + 3]) : "r"(d[i]));
+            strix::moe::cuda::unpack_e2m1x8(d[i], h[i * 4], h[i * 4 + 1], h[i * 4 + 2], h[i * 4 + 3]);
         }
         const __half2 *wh2 = reinterpret_cast<const __half2 *>(h);
 #pragma unroll
@@ -5400,13 +5364,7 @@ __global__ void moe_mxfp4_soa_up_sub4_dedup256_ih2_kernel(const Byte *__restrict
                 const std::uint32_t d[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    asm("{ .reg .b8 b0, b1, b2, b3;\n"
-                        "  mov.b32 {b0, b1, b2, b3}, %4;\n"
-                        "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-                        "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-                        "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-                        "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
-                        : "=r"(h[i * 4 + 0]), "=r"(h[i * 4 + 1]), "=r"(h[i * 4 + 2]), "=r"(h[i * 4 + 3]) : "r"(d[i]));
+                    strix::moe::cuda::unpack_e2m1x8(d[i], h[i * 4], h[i * 4 + 1], h[i * 4 + 2], h[i * 4 + 3]);
                 }
                 const __half2 *wh2 = reinterpret_cast<const __half2 *>(h);
 #pragma unroll
@@ -5500,13 +5458,7 @@ __global__ void moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel(const Byte *__restr
                 const std::uint32_t d[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    asm("{ .reg .b8 b0, b1, b2, b3;\n"
-                        "  mov.b32 {b0, b1, b2, b3}, %4;\n"
-                        "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-                        "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-                        "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-                        "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
-                        : "=r"(h[i * 4 + 0]), "=r"(h[i * 4 + 1]), "=r"(h[i * 4 + 2]), "=r"(h[i * 4 + 3]) : "r"(d[i]));
+                    strix::moe::cuda::unpack_e2m1x8(d[i], h[i * 4], h[i * 4 + 1], h[i * 4 + 2], h[i * 4 + 3]);
                 }
                 const __half2 *wh2 = reinterpret_cast<const __half2 *>(h);
 #pragma unroll

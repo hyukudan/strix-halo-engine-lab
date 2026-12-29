@@ -5,6 +5,54 @@
 #include <cuda_fp16.h>
 
 namespace strix::moe::cuda {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// Generic compute_120 PTX cannot encode the architecture-specific FP4 conversion.
+// Preserve both signs of zero and the E2M1 subnormal (0.5) in the FP16 bits.
+__device__ __forceinline__ unsigned e2m1_half_bits(unsigned code) {
+    constexpr unsigned magnitude[] = {0, 0x3800, 0x3c00, 0x3e00, 0x4000, 0x4200, 0x4400, 0x4600};
+    return ((code & 8U) << 12) | magnitude[code & 7U];
+}
+
+__device__ __forceinline__ unsigned e2m1_pair_bits(unsigned byte) {
+    return e2m1_half_bits(byte) | (e2m1_half_bits(byte >> 4) << 16);
+}
+
+__device__ __forceinline__ void unpack_e2m1x8(unsigned word, unsigned& h0, unsigned& h1,
+                                             unsigned& h2, unsigned& h3) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+    asm("{ .reg .b8 b0, b1, b2, b3;\n"
+        "  mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+        "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+        "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
+        : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3) : "r"(word));
+#else
+    h0 = e2m1_pair_bits(word);
+    h1 = e2m1_pair_bits(word >> 8);
+    h2 = e2m1_pair_bits(word >> 16);
+    h3 = e2m1_pair_bits(word >> 24);
+#endif
+}
+
+// Single-row B17 and SoA dots share the even/odd FP16 reduction order.
+__device__ __forceinline__ float pair_dot_ih2(const std::uint32_t* d, float scale, const __half2* x2) {
+    __half2 acc0 = __float2half2_rn(0.f);
+    __half2 acc1 = __float2half2_rn(0.f);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        unsigned h0, h1, h2, h3;
+        unpack_e2m1x8(d[i], h0, h1, h2, h3);
+        acc0 = __hfma2(*reinterpret_cast<const __half2 *>(&h0), x2[i * 4 + 0], acc0);
+        acc1 = __hfma2(*reinterpret_cast<const __half2 *>(&h1), x2[i * 4 + 1], acc1);
+        acc0 = __hfma2(*reinterpret_cast<const __half2 *>(&h2), x2[i * 4 + 2], acc0);
+        acc1 = __hfma2(*reinterpret_cast<const __half2 *>(&h3), x2[i * 4 + 3], acc1);
+    }
+    const float2 af = __half22float2(__hadd2(acc0, acc1));
+    return (af.x + af.y) * scale;
+}
+#endif
+
 // Pack adjacent rows into half2. Keep the two B17 halves and even/odd
 // chains independent until the original FP16 add followed by FP32 add.
 struct PairDotHalf {
@@ -22,9 +70,13 @@ struct PairDotHalf {
         for (unsigned r = 0; r < 2; ++r) {
             const unsigned rows = codes >> (16*r);
             const unsigned pair = (rows & 15U) | ((rows >> 4) & 240U);
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
             unsigned h;
             asm("{ .reg .b8 b0,b1,b2,b3; mov.b32 {b0,b1,b2,b3}, %1;"
                 " cvt.rn.f16x2.e2m1x2 %0, b0; }" : "=r"(h) : "r"(pair));
+#else
+            const unsigned h = e2m1_pair_bits(pair);
+#endif
             auto& v = sums[t/16][t%2][r];
             v = __hfma2(__halves2half2(__ushort_as_half(static_cast<unsigned short>(h)),
                                        __ushort_as_half(static_cast<unsigned short>(h >> 16))), x, v);
