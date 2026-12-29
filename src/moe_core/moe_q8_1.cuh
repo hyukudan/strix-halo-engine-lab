@@ -1,5 +1,7 @@
 #pragma once
 
+#include <strix/moe/dedup_mask.hpp>
+
 #include <cstdint>
 #include <type_traits>
 #if defined(STRIX_MOE_HIT_BUCKETS) && STRIX_MOE_HIT_BUCKETS
@@ -687,11 +689,15 @@ __global__ void moe_dedup_slots256_q8_1_kernel(
     unsigned *__restrict__ d_uniq_count) {
     if (blockIdx.x != 0U) return;
     static_assert(MASK_WORDS == 4 || MASK_WORDS == 6 || MASK_WORDS == 10);
-    constexpr unsigned capacity = 64U * MASK_WORDS;
+    constexpr unsigned capacity = strix::moe::dedup_slot_capacity<MASK_WORDS>;
     __shared__ unsigned ids[capacity];
     __shared__ unsigned keys[capacity];
     __shared__ unsigned ranks[capacity];
-    const unsigned n = total_slots < capacity ? total_slots : capacity;
+    if (total_slots == 0U || total_slots > capacity) {
+        if (threadIdx.x == 0U) *d_uniq_count = 0U;
+        return;
+    }
+    const unsigned n = total_slots;
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31U;
     const unsigned wave = tid >> 5U;
@@ -770,6 +776,7 @@ inline void launch_moe_dedup_slots256_q8_1(
     std::uint64_t *d_uniq_mask,
     unsigned *d_uniq_count,
     stream_t stream) {
+    strix::moe::check_dedup_slots<MASK_WORDS>(total_slots);
     moe_dedup_slots256_q8_1_kernel<MASK_WORDS, Full16><<<1, 256, 0, stream>>>(
         d_ids, total_slots, d_uniq_eid, d_uniq_mask, d_uniq_count);
 }
@@ -973,7 +980,8 @@ __device__ __forceinline__ void store_b17_full16(
     for (int t = 0; t < 2; ++t) sum[t] = packed_token_pair<4>(sum[t], sum[t + 2], lane);
     const float pair = packed_token_pair<2>(sum[0], sum[1], lane);
     const float v = pair + warp_xor32(pair, 1);
-    __shared__ float tile[8][16];
+    // Eight rows by four consecutive tokens span all 32 banks per read wave.
+    __shared__ float tile[8][20];
     if ((lane & 1U) == 0U)
         tile[threadIdx.x >> 5U][lane >> 1U] = Up ? apply_sq_clamp_q8_1(v, clamp) : v;
     __syncthreads();

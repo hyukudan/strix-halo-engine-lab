@@ -17,6 +17,21 @@ namespace strix::moe {
 static_assert(kMxfp4BlockElements == 2 * kMxfp4CodeBytesPerBlock);
 static_assert(kMxfp4ScaleBytesPerBlock == 1);
 
+// Launch indices are unsigned. Check the combined allocation before multiplying.
+[[nodiscard]] constexpr bool valid_w2_lossless_col_layout(
+    std::size_t experts, std::size_t mid, std::size_t out,
+    std::size_t codes, std::size_t scales, std::size_t total) noexcept {
+    constexpr auto limit = std::numeric_limits<unsigned>::max();
+    if (!experts || experts > limit || !mid || mid > limit || mid % kMxfp4BlockElements ||
+        !out || out > limit || out % 2U)
+        return false;
+    const auto groups = mid / kMxfp4BlockElements;
+    if (experts > SIZE_MAX / kMxfp4B17BlockBytes / out / groups) return false;
+    const auto blocks = experts * out * groups;
+    return codes == blocks * kMxfp4CodeBytesPerBlock && scales == blocks &&
+           total == blocks * kMxfp4B17BlockBytes;
+}
+
 struct W2LosslessColLayout {
     const std::size_t num_experts;
     const std::size_t mid_dim;

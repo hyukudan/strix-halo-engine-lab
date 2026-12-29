@@ -199,10 +199,10 @@ template<bool S2, bool List>
     const float* d_h, float* d_out, unsigned slots,
     hipStream_t stream, const unsigned* d_expert_ids, NzView nz) noexcept {
     if (S2 && layout.mid_dim < 16 * 32) return hipErrorInvalidValue;
-    constexpr auto limit = std::numeric_limits<unsigned>::max();
     if (!d_weights || !d_h || !d_out || !slots || slots > kSparseW2HipMaxSlots ||
-        (!d_expert_ids && slots > layout.num_experts) || layout.num_experts > limit ||
-        layout.mid_dim > limit || layout.out_dim > limit)
+        (!d_expert_ids && slots > layout.num_experts) ||
+        !valid_w2_lossless_col_layout(layout.num_experts, layout.mid_dim, layout.out_dim,
+                                      layout.codes_bytes, layout.scales_bytes, layout.total_bytes))
         return hipErrorInvalidValue;
 #if defined(__HIPCC__)
     const auto launch = [&]<unsigned Rows>() {
@@ -240,11 +240,10 @@ template<bool S2, bool List>
     const float* d_h, float* d_out, unsigned slots,
     hipStream_t stream, const unsigned* d_expert_ids, NzView nz) noexcept {
     if (S2 && layout.mid_dim < 16 * 32) return hipErrorInvalidValue;
-    constexpr auto limit = std::numeric_limits<unsigned>::max();
     if (!d_weights || !d_h || !d_out || !slots || slots > 8U ||
-        (!d_expert_ids && slots > layout.num_experts) || layout.num_experts > limit ||
-        !layout.mid_dim || layout.mid_dim % 32U || layout.mid_dim > limit ||
-        !layout.out_dim || layout.out_dim % 2U || layout.out_dim > limit)
+        (!d_expert_ids && slots > layout.num_experts) ||
+        !valid_w2_lossless_col_layout(layout.num_experts, layout.mid_dim, layout.out_dim,
+                                      layout.codes_bytes, layout.scales_bytes, layout.total_bytes))
         return hipErrorInvalidValue;
 #if defined(__HIPCC__)
     const auto width = static_cast<unsigned>(layout.out_dim);
