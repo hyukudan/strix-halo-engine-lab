@@ -73,6 +73,7 @@ namespace screen = core::screen_head_iu4::device;
 namespace rc = moe::ragged;
 namespace sf = weight::scalar_float;
 } // namespace strix::nemochonk::flash_fast
+#include "flash_limits.hpp"
 #include "flash_wy_fa.cuh"
 namespace strix::nemochonk::flash_fast {
 
@@ -4129,6 +4130,8 @@ private:
     }
 
     void ensure_prefill_scratch(unsigned max_t) {
+        if (!prefill_rows_fit(max_t, cap_))
+            throw std::out_of_range("flash_fast: prefill scratch exceeds chunk or context limit");
         if (pf_cap_ >= max_t) return;
         free_prefill_scratch();
 #ifdef STRIX_NANO_USE_HIPBLAS
@@ -4460,8 +4463,14 @@ private:
 
     template <class ExchangeBatchFn>
     void forward_prefill_chunk(std::span<const unsigned> tokens, ExchangeBatchFn &&exchange_batch) {
+        if (tokens.empty()) return;
+        if (tokens.size() > max_prefill_chunk)
+            throw std::out_of_range("flash_fast: prefill chunk exceeds 8192 rows");
         const unsigned T = unsigned(tokens.size());
-        if (T == 0) return;
+        for (const auto &layer : layers_)
+            if (layer.dsa) require_kv_room(layer.dsa->used, T);
+        if (mtp_ && mtp_->dsa)
+            require_kv_room(mtp_->dsa->used, has_pf_last_h_ ? T : T - 1U);
         ensure_prefill_scratch(T);
 
         using PFClk = std::chrono::steady_clock;
@@ -4477,6 +4486,9 @@ private:
         unsigned pf_comp_cnt = 0, pf_plan_cnt = 0;
         const std::size_t tp_wire_bytes = prefill_wire_bytes(std::size_t(T) * kD);
         const std::size_t ep_wire_bytes = prefill_wire_bytes(std::size_t(T) * kLatent);
+        if (!prefill_buffers_fit(T, pf_cap_, std::size_t(pf_cap_) * kD * sizeof(std::uint16_t),
+                                 tp_wire_bytes, ep_wire_bytes))
+            throw std::out_of_range("flash_fast: prefill scratch or mapped exchange capacity exceeded");
 #ifdef STRIX_ROW_EP2
         const bool direct_ready = (world_ > 1 && direct_ != nullptr && direct_->capacity() > 0U);
 #else
@@ -5593,7 +5605,10 @@ private:
             } else {
                 emit_attn();
             }
-            if (world_ > 1 && (fl.kind == 'M' || fl.kind == '*')) {
+            DecodeArState pending_ar{};
+            if (can_overlap_decode(decode_ar_overlap_en_, world_, stream_comm_ != nullptr, fl.kind, fl.has_moe)) {
+                pending_ar = decode_ar_start(d_tp_tmp_, h_tp_tmp_, kD);
+            } else if (world_ > 1 && (fl.kind == 'M' || fl.kind == '*')) {
                 if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_tp_tmp_, kD, nullptr, 0U)) {
                     fallback_host_reduce(d_tp_tmp_, h_tp_tmp_, kD, []() {}, [&]() {
                         if (tp_reduce_fn_) tp_reduce_fn_(h_tp_tmp_, kD);
@@ -5612,12 +5627,22 @@ private:
                 auto &m = *fl.moe;
                 const unsigned slot = m.slot;
                 const auto pr0 = prof_en_ ? pnow() : PClk::time_point{};
-                // P2: Capture ffn_norm + down_proj + gate + route + GPU grid.y=kTopK experts +
-                // deterministic reduce + shared_experts (+ 40B ids copy if EP2) in ONE HIP Graph!
-                // Zero per-layer host sync before EP2 and ZERO sync on single-node!
-                capture_and_launch(g_moe_pre_[slot], [&]() {
+                // Overlap eligibility is fixed per runner and layer, including graph replay.
+                // Only routing reads the saved shortcut. Join before touching attention lanes.
+                auto emit_norm = [&]() {
+                    if (pending_ar.active)
+                        wide_write_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_lanes_, fl.attn_write, d_tp_tmp_, kD);
                     wide_read_rms_norm_kernel<<<1, 256, 0, stream_>>>(
                         d_lanes_, fl.ffn_read, fl.ffn_norm->p, d_x_norm_, kD, 1e-5f);
+                };
+                auto emit_shared = [&]() {
+                    if (shared_needs_ar() || world_ <= 1) {
+                        gemv(m.shared_w1, d_x_norm_, d_sh_act_, kClamp);
+                        gemv(m.shared_w2, d_sh_act_, d_sh_out_);
+                    }
+                };
+                capture_and_launch(g_moe_pre_[slot], [&]() {
+                    if (!pending_ar.active) emit_norm();
                     if (dense_fmt_ == DenseFormat::IU4) {
                         const unsigned tot_r = kLatent + kExperts;
                         gguf_nano::matmat_iu4_g64_soa_pair_hip_kernel<8, 1><<<(tot_r + 7U) / 8U, 256, 0, stream_>>>(
@@ -5647,15 +5672,17 @@ private:
                     }
                     reduce_routed_slots_kernel<<<(kLatent + 255U) / 256U, 256, 0, stream_>>>(
                         d_moe_slots_, d_moe_ids_, first_expert_, expert_count_, kTopK, d_moe_mixed_, kLatent);
-                    if (shared_needs_ar() || world_ <= 1) {
-                        gemv(m.shared_w1, d_x_norm_, d_sh_act_, kClamp);
-                        gemv(m.shared_w2, d_sh_act_, d_sh_out_);
-                    }
+                    if (!pending_ar.active) emit_shared();
                     if (world_ > 1) {
                         gpu::check(hipMemcpyAsync(h_moe_ids_, d_moe_ids_, kTopK * sizeof(unsigned),
                                                   hipMemcpyDeviceToHost, stream_));
                     }
                 });
+                if (pending_ar.active) {
+                    decode_ar_finish(pending_ar);
+                    emit_norm();
+                    emit_shared();
+                }
                 if (prof_en_) {
                     gpu::check(hipStreamSynchronize(stream_));
                     prof_.moe_route_s += pdiff(pr0, pnow());
@@ -6128,7 +6155,8 @@ private:
         for (unsigned l = 0; l < 92; ++l) {
             if (pattern_[l] == 'E') continue;
             auto &fl = layers_[l];
-            const bool overlap_attn_ar = decode_ar_overlap_en_ && world_ > 1 && fl.has_moe;
+            const bool overlap_attn_ar = can_overlap_decode(
+                decode_ar_overlap_en_, world_, stream_comm_ != nullptr, fl.kind, fl.has_moe);
             bool moe_routed_done = false;
             auto emit_ver_routed_only = [&]() {
                 auto &m = *fl.moe;
@@ -7087,6 +7115,7 @@ private:
 
         for (unsigned l = 0; l < 92; ++l) {
             if (pattern_[l] == 'E') continue;
+            DecodeArState pending_ar{};
             auto &fl = layers_[l];
             if (fl.kind == 'M' || fl.kind == '*') {
                 if (fl.kind == 'M') {
@@ -7206,7 +7235,9 @@ private:
                     bm_gemv(d.wo, d_ver_y_, world_ > 1 ? d_ver_tp_tmp_ : d_ver_tmp_, BM);
                     if (prof_en_) { gpu::check(hipStreamSynchronize(stream_)); t_dsa += mdiff(ta0, mclk()); }
                 }
-                if (world_ > 1) {
+                if (can_overlap_decode(decode_ar_overlap_en_, world_, stream_comm_ != nullptr, fl.kind, fl.has_moe)) {
+                    pending_ar = decode_ar_start(d_ver_tp_tmp_, h_ver_tp_tmp_, std::size_t(BM) * kD);
+                } else if (world_ > 1) {
                     const auto tx0 = prof_en_ ? mclk() : std::chrono::steady_clock::time_point{};
                     if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(BM) * kD, nullptr, 0U)) {
                         fallback_host_reduce(d_ver_tp_tmp_, h_ver_tp_tmp_, std::size_t(BM) * kD, []() {}, [&]() {
@@ -7225,13 +7256,27 @@ private:
                     auto &m = *fl.moe;
                     const unsigned slot = m.slot;
                     const auto te0 = prof_en_ ? mclk() : std::chrono::steady_clock::time_point{};
-                    auto emit_moe_pre = [&]() {
+                    // Only routing reads the saved shortcut. Join before touching attention lanes.
+                    auto emit_norm = [&]() {
                         if (fl.kind == 'M' || fl.kind == '*') {
                             wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, BM), 256, 0, stream_>>>(
                                 d_ver_lanes_, fl.attn_write, world_ > 1 ? d_ver_tp_tmp_ : d_ver_tmp_, kD, BM);
                         }
                         wide_read_rms_norm_batch_kernel<<<BM, 256, 0, stream_>>>(
                             d_ver_lanes_, fl.ffn_read, fl.ffn_norm->p, d_ver_x_norm_, kD, 1e-5f);
+                    };
+                    auto emit_shared = [&]() {
+                        if (shared_needs_ar()) {
+                            float *d_ver_sh_out_fused = d_ver_moe_mixed_ + std::size_t(BM) * kLatent;
+                            bm_gemv(m.shared_w1, d_ver_x_norm_, d_ver_sh_act_, BM, kClamp);
+                            bm_gemv(m.shared_w2, d_ver_sh_act_, d_ver_sh_out_fused, BM);
+                        } else if (world_ <= 1) {
+                            bm_gemv(m.shared_w1, d_ver_x_norm_, d_ver_sh_act_, BM, kClamp);
+                            bm_gemv(m.shared_w2, d_ver_sh_act_, d_ver_sh_out_, BM);
+                        }
+                    };
+                    auto emit_moe_pre = [&]() {
+                        if (!pending_ar.active) emit_norm();
                         if (dense_fmt_ == DenseFormat::IU4 && BM >= 2U && BM <= 4U) {
                             const unsigned tot_r = kLatent + kExperts;
                             const unsigned grid = (tot_r + 7U) / 8U;
@@ -7268,14 +7313,7 @@ private:
                         }
                         reduce_routed_slots_batch_kernel<<<dim3((kLatent + 255U) / 256U, BM), 256, 0, stream_>>>(
                             d_ver_moe_y_slots_, d_ver_ids_, first_expert_, expert_count_, kTopK, d_ver_moe_mixed_, kLatent);
-                        if (shared_needs_ar()) {
-                            float *d_ver_sh_out_fused = d_ver_moe_mixed_ + std::size_t(BM) * kLatent;
-                            bm_gemv(m.shared_w1, d_ver_x_norm_, d_ver_sh_act_, BM, kClamp);
-                            bm_gemv(m.shared_w2, d_ver_sh_act_, d_ver_sh_out_fused, BM);
-                        } else if (world_ <= 1) {
-                            bm_gemv(m.shared_w1, d_ver_x_norm_, d_ver_sh_act_, BM, kClamp);
-                            bm_gemv(m.shared_w2, d_ver_sh_act_, d_ver_sh_out_, BM);
-                        }
+                        if (!pending_ar.active) emit_shared();
                         if (world_ > 1) {
                             gpu::check(hipMemcpyAsync(h_ver_ids_, d_ver_ids_, std::size_t(BM) * kTopK * sizeof(unsigned),
                                                       hipMemcpyDeviceToHost, stream_));
@@ -7285,6 +7323,11 @@ private:
                         capture_and_launch(g_ms_moe_pre_[bms][slot], emit_moe_pre);
                     else
                         emit_moe_pre();
+                    if (pending_ar.active) {
+                        decode_ar_finish(pending_ar);
+                        emit_norm();
+                        emit_shared();
+                    }
                     if (prof_en_) {
                         gpu::check(hipStreamSynchronize(stream_));
                         if (slot < n_compact_) t_exp_c += mdiff(te0, mclk());
