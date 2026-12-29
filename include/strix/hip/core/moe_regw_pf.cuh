@@ -14,7 +14,34 @@
 #endif
 
 namespace strix::hip::core::regw {
-using moe::var16::Tile;
+// Only the slot needs 32 bits. Keep the bucket workspace compact.
+struct Tile {
+    unsigned first;
+    std::uint16_t expert, rows;
+};
+static_assert(sizeof(Tile) == 8);
+
+STRIX_REGW_HD constexpr Tile pack(moe::var16::Tile t) {
+    return {t.first, static_cast<std::uint16_t>(t.expert), static_cast<std::uint16_t>(t.rows)};
+}
+
+inline constexpr unsigned max_slots = 131072;
+constexpr bool admitted(unsigned experts, std::size_t slots) {
+    // At most one partial tile per expert and max_slots / 97 F7 tiles.
+    return experts && experts <= 65535 && slots && slots <= max_slots;
+}
+
+// Independent CTAs retain the original K order. Trade a second weight
+// read for at most 64 live FP32 accumulators per lane in the tall buckets.
+STRIX_REGW_HD constexpr unsigned parts(unsigned f) { return f >= 6 ? 2 : 1; }
+STRIX_REGW_HD constexpr unsigned width(unsigned f) { return (f + parts(f) - 1) / parts(f); }
+
+STRIX_REGW_HD constexpr moe::var16::Tile slice(Tile t, unsigned f, unsigned part) {
+    const unsigned span = width(f) * 16;
+    const unsigned skip = part * span;
+    const unsigned left = t.rows - skip;
+    return {t.expert, t.first + skip, left < span ? left : span};
+}
 
 // One partial tile per expert. The last bucket also holds all full tiles.
 inline constexpr unsigned buckets = 7;
@@ -45,6 +72,8 @@ STRIX_REGW_HD constexpr unsigned row(unsigned f, unsigned tid, unsigned i) {
 
 using b17::decode_word;
 using b17::table_range;
+// Match B17Ops scalar +0 for nibble 8 at exponents 114 and 140.
+using b17::lds_table_range;
 using b17::twice;
 
 #ifdef __HIPCC__
@@ -61,10 +90,10 @@ static __global__ void group(Work work, const unsigned *starts, unsigned experts
     for (unsigned e = tid; e < experts; e += 256) {
         const unsigned end = starts[e + 1];
         for (unsigned first = starts[e]; first < end;) {
-            const Tile t = moe::var16::next(e, first, end);
+            const auto t = moe::var16::next(e, first, end);
             const unsigned f = t.fragments();
             const unsigned pos = atomicAdd(&work.counts->size[f - 1], 1U);
-            work.tiles[offset(f, experts, slots) + pos] = t;
+            work.tiles[offset(f, experts, slots) + pos] = pack(t);
             first += t.rows;
         }
     }
@@ -76,7 +105,7 @@ using Words = unsigned __attribute__((ext_vector_type(8)));
 
 template<unsigned Half>
 __device__ __forceinline__ Frag unpack(Payload payload, unsigned e) {
-    if (table_range(e)) {
+    if (lds_table_range(e)) {
         Words bits;
 #pragma unroll
         for (unsigned i = 0; i < 4; ++i) {
@@ -112,14 +141,14 @@ __device__ __forceinline__ Chunk load_chunk(const std::uint8_t *w) {
     return chunk;
 }
 
-// Allow register headroom for the prefetched K64 above the F=7 accumulators.
-template<unsigned F, bool Up, class Ops>
+template<unsigned Bucket, bool Up, class Ops>
 __global__ __launch_bounds__(256, 6) void gemm(
     const Counts *counts, const Tile *tiles, const std::uint8_t *weights,
     const _Float16 *x, void *out, unsigned k, unsigned n, float clamp) {
 #if STRIX_HAS_WMMA_F16_W32
-    if (blockIdx.y >= counts->size[F - 1]) return;
-    const Tile tile = tiles[blockIdx.y];
+    if (blockIdx.y >= counts->size[Bucket - 1]) return;
+    constexpr unsigned F = width(Bucket);
+    const auto tile = slice(tiles[blockIdx.y], Bucket, blockIdx.z);
     const unsigned tid = threadIdx.x;
     const unsigned base = blockIdx.x * 256;
     const std::size_t wrow = std::size_t(tile.expert) * n + base + tid;
@@ -190,7 +219,7 @@ inline hipError_t launch(Work work, const unsigned *starts, const std::uint8_t *
                          unsigned k, unsigned n, float clamp, hipStream_t stream, bool gfx1151_wave32) {
     if constexpr (F == 1) {
         if (!gfx1151_wave32) return hipErrorNotSupported;
-        if (!experts || !slots || !k || k % 64 || !n || n % 256 || !weights || !input || !out ||
+        if (!admitted(experts, slots) || !k || k % 64 || !n || n % 256 || !weights || !input || !out ||
             !work.counts || !work.tiles || work.entries < capacity(experts, slots) ||
             (Up && !starts) || reinterpret_cast<std::uintptr_t>(input) % 16)
             return hipErrorInvalidValue;
@@ -203,7 +232,7 @@ inline hipError_t launch(Work work, const unsigned *starts, const std::uint8_t *
     }
     const unsigned count = limit(F, experts, slots);
     if (count) {
-        gemm<F, Up, Ops><<<dim3(n / 256, count), 256, 0, stream>>>(
+        gemm<F, Up, Ops><<<dim3(n / 256, count, parts(F)), 256, 0, stream>>>(
             work.counts, work.tiles + offset(F, experts, slots), weights,
             reinterpret_cast<const _Float16 *>(input), out, k, n, clamp);
         if (auto err = hipGetLastError(); err != hipSuccess) return err;

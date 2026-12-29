@@ -58,6 +58,10 @@ void verify_decode() {
     constexpr float magnitude[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
     for (unsigned e = 0; e < 256; ++e) {
         check(table_range(e) == (e >= 114 && e <= 140));
+        check(lds_table_range(e) == (e >= 115 && e <= 139));
+        if (!lds_table_range(e)) {
+            check(twice(0x88, 0) == 0 && twice(0x88, 1) == 0);
+        }
         if (!table_range(e)) continue;
         for (unsigned b = 0; b < 256; ++b) {
             const unsigned w = b * 0x01010101U ^ 0x13579bdfU;
@@ -77,6 +81,37 @@ void verify_decode() {
             }
         }
     }
+}
+
+void verify_slots(unsigned slots) {
+    constexpr unsigned experts = 512;
+    check(admitted(experts, slots));
+    Counts counts{};
+    std::vector<Tile> tiles(capacity(experts, slots));
+    std::vector<unsigned> visits(slots);
+    // Exercise every tail length, then one long expert crossing 65535.
+    for (unsigned e = 0, first = 0; e < experts; ++e) {
+        const unsigned end = e + 1 == experts ? slots : first + e % 113;
+        while (first < end) {
+            const auto t = strix::moe::var16::next(e, first, end);
+            const unsigned f = t.fragments();
+            const unsigned pos = counts.size[f - 1]++;
+            check(pos < limit(f, experts, slots));
+            Tile &packed = tiles.at(offset(f, experts, slots) + pos);
+            packed = pack(t);
+            for (unsigned part = 0; part < parts(f); ++part) {
+                const auto sub = slice(packed, f, part);
+                check(sub.expert == e && sub.rows && sub.fragments() <= width(f));
+                for (unsigned r = 0; r < sub.rows; ++r) {
+                    const unsigned slot = sub.first + r;
+                    check(slot >= first && slot < first + t.rows);
+                    check(++visits.at(slot) == 1);
+                }
+            }
+            first += t.rows;
+        }
+    }
+    for (unsigned v : visits) check(v == 1);
 }
 
 void verify(unsigned rows) {
@@ -106,7 +141,7 @@ void verify(unsigned rows) {
     }
 
     for (unsigned first = 0; first < rows;) {
-        const Tile tile = strix::moe::var16::next(0, first, rows);
+        const auto tile = strix::moe::var16::next(0, first, rows);
         const unsigned nf = tile.fragments();
         check(nf >= 1 && nf <= buckets && limit(nf, 1, rows) > 0);
         for (unsigned base = 0; base < n; base += 256) {
@@ -143,6 +178,9 @@ void verify(unsigned rows) {
 } // namespace
 
 int main() {
+    static_assert(!admitted(512, max_slots + 1) && !admitted(65536, 1));
+    static_assert(width(6) == 3 && width(7) == 4);
+    for (unsigned slots : {65535U, 65536U, 81300U, 81920U, 131072U}) verify_slots(slots);
     verify_b17_lds();
     verify_decode();
     for (unsigned t : {1U, 16U, 32U, 48U, 64U, 80U, 96U, 112U, 225U}) verify(t);
