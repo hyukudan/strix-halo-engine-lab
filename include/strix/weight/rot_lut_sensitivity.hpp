@@ -277,6 +277,10 @@ class SensitivityTable {
         SensitivityTable parsed;
         const bool json = trimmed.starts_with("{") || trimmed.starts_with("[");
         if (!(json ? parse_json(trimmed, parsed, error) : parse_tsv(text, parsed, error))) return false;
+        if (parsed.empty()) {
+            if (error) *error = "empty sensitivity table";
+            return false;
+        }
         out = std::move(parsed);
         return true;
     }

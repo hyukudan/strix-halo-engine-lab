@@ -45,8 +45,9 @@ def bf16_matrix(rows: int, cols: int, seed: int) -> bytes:
     return bytes(out)
 
 
-def write_moments_v4(path: Path, width: int, inputs: list[tuple[str, int, list[float], list[str]]]) -> None:
-    ids = list(range(100, 140))  # 40 tokens -> 9 shingles of 32 tokens
+def write_moments_v4(path: Path, width: int, inputs: list[tuple[str, int, list[float], list[str]]],
+                     *, first_id: int = 100) -> None:
+    ids = list(range(first_id, first_id + 40))  # 40 tokens -> 9 shingles of 32 tokens
     id_bytes = struct.pack(f"<{len(ids)}I", *ids)
     win_digest = hashlib.sha256(id_bytes).hexdigest()
     shingles = sorted(
