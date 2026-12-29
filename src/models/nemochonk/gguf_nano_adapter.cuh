@@ -25,8 +25,8 @@
 #ifndef __HIPCC__
 #include "cuda/core/gdp_prepare.cuh"
 #include "strix/core/iu4_gdp6.cuh"
-#include "strix/core/iu4_retile.cuh"
 #endif
+#include "strix/core/iu4_retile.cuh"
 #include "core/screened_head.hpp"
 #include "strix/core/iu4_screen_device.cuh"
 #ifdef __HIPCC__
@@ -508,25 +508,8 @@ __device__ __forceinline__ float4 decode_i8x4(std::uint32_t packed) {
         float(static_cast<std::int8_t>(packed >> 24U)));
 }
 
-// Fast branchless signed 4-bit decode using arithmetic shift: (int(u << s)) >> 28
-// 8 nibbles -> 2 float4s (hoisted outside BM loop!)
-__device__ __forceinline__ void decode_i4x8(std::uint32_t packed, float4 &wa, float4 &wb) {
-    const int p = static_cast<int>(packed);
-    wa = make_float4(
-        float((p << 28) >> 28),
-        float((p << 24) >> 28),
-        float((p << 20) >> 28),
-        float((p << 16) >> 28));
-    wb = make_float4(
-        float((p << 12) >> 28),
-        float((p << 8) >> 28),
-        float((p << 4) >> 28),
-        float(p >> 28));
-}
-
-__device__ __forceinline__ float dot_f4_f4(float4 a, float4 b) {
-    return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
-}
+using strix::core::iu4_retile::decode_i4x8;
+using strix::core::iu4_retile::dot_f4_f4;
 
 // Fast Wave32 NT SoA Q8_0 GEMV/GEMM (BM = 1..4). Reads 16 int8 weights per uint4 NT load!
 // Streams one uint32_t (4 int8s) at a time to keep VGPR pressure tiny.
@@ -688,10 +671,36 @@ __global__ void matmat_iu4_g64_soa_hip_kernel(const std::uint8_t *__restrict__ W
     }
 }
 
+inline bool is_gfx1151_wave32() {
+    int device = -1;
+    gpu::check(hipGetDevice(&device));
+    static thread_local int cached = -1;
+    static thread_local bool admitted = false;
+    if (cached != device) {
+        hipDeviceProp_t props{};
+        gpu::check(hipGetDeviceProperties(&props, device));
+        admitted = props.warpSize == 32 && std::strncmp(props.gcnArchName, "gfx1151", 7) == 0 &&
+                   (props.gcnArchName[7] == 0 || props.gcnArchName[7] == ':');
+        cached = device;
+    }
+    return admitted;
+}
+
+inline bool use_iu4_retile(unsigned bm, unsigned k) {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_IU4_DENSE_RETILE", false);
+    return enabled && (bm == 1 || bm == 4) && k != 0 && k % 64U == 0 && is_gfx1151_wave32();
+}
+
 // Shared row-group dispatcher for Wave32 NT SoA IU4 g64 GEMV/GEMM (BM in {1, 2, 3, 4, 6, 8}).
 inline void dispatch_matmat_iu4_g64_soa_hip(const std::uint8_t *w, const float *X, float *Y,
                                             unsigned T, unsigned k, unsigned rows, float clamp,
                                             hipStream_t stream) {
+    if (use_iu4_retile(T, k)) {
+        const strix::core::iu4_retile::Projection out{w, Y, rows};
+        if (T == 1) strix::core::iu4_retile::launch<1>(stream, X, k, out, {}, clamp);
+        else strix::core::iu4_retile::launch<4>(stream, X, k, out, {}, clamp);
+        return;
+    }
     const unsigned grid = (rows + 3U) / 4U;
     for (unsigned off = 0U; off < T;) {
         const unsigned rem = T - off;
@@ -5751,18 +5760,7 @@ __global__ void moe_b17_down_compact_kernel(const Byte *__restrict__ dn_exps, co
 inline bool use_b17_wave32(unsigned latent, unsigned inter) {
     static const bool enabled = strix::envcfg::flag("STRIX_NANO_B17_WAVE32", false);
     if (!enabled || latent != 768 || inter != 4096) return false;
-    int device = -1;
-    gpu::check(hipGetDevice(&device));
-    static thread_local int cached = -1;
-    static thread_local bool admitted = false;
-    if (cached != device) {
-        hipDeviceProp_t props{};
-        gpu::check(hipGetDeviceProperties(&props, device));
-        admitted = props.warpSize == 32 && std::strncmp(props.gcnArchName, "gfx1151", 7) == 0 &&
-                   (props.gcnArchName[7] == 0 || props.gcnArchName[7] == ':');
-        cached = device;
-    }
-    return admitted;
+    return is_gfx1151_wave32();
 }
 
 inline void launch_b17_up_compact(STRIX_GN_API(Stream_t) stream, unsigned slots,
@@ -10214,8 +10212,7 @@ struct MtpDrafter {
             matmat_q8_0_soa_hip_kernel<4, 1><<<(rows + 3) / 4, 128, 0, stream>>>(
                 static_cast<const std::uint8_t *>(w), x, y, k, rows, clamp);
         else if (t == GgmlType::IU4_G64_SOA)
-            matmat_iu4_g64_soa_hip_kernel<4, 1><<<(rows + 3) / 4, 128, 0, stream>>>(
-                static_cast<const std::uint8_t *>(w), x, y, k, rows, clamp);
+            dispatch_matmat_iu4_g64_soa_hip(static_cast<const std::uint8_t *>(w), x, y, 1, k, rows, clamp, stream);
 #else
         else if (t == GgmlType::Q8_0_SOA)
             matmat_q8_0_soa_cuda_kernel<4, 1><<<(rows + 3) / 4, 128, 0, stream>>>(
@@ -14063,7 +14060,11 @@ struct NanoRunner {
                     pf.shortcut->p, cfg.hidden);
             } else
 #else
-            if (tg.dtype == GgmlType::IU4_G64_SOA) {
+            if (tg.dtype == GgmlType::IU4_G64_SOA && use_iu4_retile(1, cfg.hidden)) {
+                strix::core::iu4_retile::launch<1>(stream, pf.shortcut->p, cfg.hidden,
+                    {tg.dev->p, pf.moe_logits->p, cfg.experts},
+                    {store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent});
+            } else if (tg.dtype == GgmlType::IU4_G64_SOA) {
                 matmat_iu4_g64_soa_pair_hip_kernel<8, 1><<<(cfg.experts + cfg.latent + 7) / 8, 256, 0, stream>>>(
                     tg.dev->p, pf.moe_logits->p, cfg.experts,
                     store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
@@ -14147,7 +14148,11 @@ struct NanoRunner {
                 }
             } else
 #else
-            if (tg.dtype == GgmlType::IU4_G64_SOA) {
+            if (tg.dtype == GgmlType::IU4_G64_SOA && T == 4 && use_iu4_retile(T, cfg.hidden)) {
+                strix::core::iu4_retile::launch<4>(stream, pf.shortcut->p, cfg.hidden,
+                    {tg.dev->p, pf.moe_logits->p, cfg.experts},
+                    {store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent});
+            } else if (tg.dtype == GgmlType::IU4_G64_SOA) {
                 auto launch = [&](auto bm_tag) {
                     matmat_iu4_g64_soa_pair_hip_kernel<8, decltype(bm_tag)::value><<<(cfg.experts + cfg.latent + 7) / 8, 256, 0, stream>>>(
                         tg.dev->p, pf.moe_logits->p, cfg.experts,
