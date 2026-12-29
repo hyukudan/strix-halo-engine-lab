@@ -711,6 +711,11 @@ void HipEngine::Impl::load(const std::string& path) {
             std::printf("prefill windows: %u -> %u rows (EXACT wide windows need IU4 dense projections; a format %u tensor is loaded)\n",
                         requested, opt.prefill_rows, other->fmt);
     }
+    int graph_device = 0;
+    hipDeviceProp_t graph_props{};
+    HK(hipGetDevice(&graph_device));
+    HK(hipGetDeviceProperties(&graph_props, graph_device));
+    graph_arch = graph_props.gcnArchName;
     const unsigned RS = scratch_rows();
     // Captured FFN stages own addresses into this allocation and the layer
     // weights from the same load. Slot growth only replaces sequence state.
@@ -731,11 +736,7 @@ void HipEngine::Impl::load(const std::string& path) {
         alloc0(&wide.xt, core::f16_dense_tall::x16_bytes(RS, unsigned(maxin)));
         const auto allocation = ::strix::qwen::prefill_lowbit::from_environment(opt.prefill_allocation);
         if (allocation) {
-            int device = 0;
-            hipDeviceProp_t props{};
-            HK(hipGetDevice(&device));
-            HK(hipGetDeviceProperties(&props, device));
-            const auto caps = lowprec::capabilities(lowprec::device_for_gfx(props.gcnArchName));
+            const auto caps = lowprec::capabilities(lowprec::device_for_gfx(graph_arch));
             if (caps.family == lowprec::InstructionFamily::rdna_wmma && caps.supports(lowprec::MatrixClass::iu4))
                 load_a4(RS, unsigned(maxin), allocation);
         } else if (a4w4_on()) {

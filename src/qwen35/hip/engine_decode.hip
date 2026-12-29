@@ -1,3 +1,4 @@
+#include "strix/qwen35/hip_slot_policy.hpp"
 #include "engine_impl.hpp"
 
 #include "strix/qwen35/iu4_draft_head.hpp"
@@ -408,9 +409,9 @@ void HipEngine::Impl::configure_slots(unsigned count) {
     core::require_single_pass_state(lp.on, "configure_slots");
     const bool split = own_begin != 0U || own_end != cfg.layers;
     if (count == 0 || count > opt.packed_rows || count > HipEngine::max_packed_slots() ||
-        !slots.empty() || tp.on || !opt.wide_exact
+        !slots.empty() || tp.on || !slot_precision_allowed(opt, split)
         || dense_null_site(cfg.layers, H) || (split && (!opt.packed_paged_kv || opt.decode_kv != DecodeKv::exact)))
-        throw std::invalid_argument("packed slots require an exact engine with paged exact KV on split stages");
+        throw std::invalid_argument("packed slots require exact windows or linear FAST 512 with exact 16-row decode; split stages require paged exact KV");
     if (opt.packed_paged_kv) slot_kv.set_capacity(std::size_t(count) * count_kv_blocks(opt.max_positions));
     book.configure(count, opt.max_positions, opt.packed_rows);
     slots.resize(count);
@@ -1132,7 +1133,9 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
     _Float16* const xh_pre = pre ? iu4.xh : nullptr;
     const float* carry = nullptr;  // the previous MLP output, not yet added to x
     const core::NullSite* null_site = packed.empty() ? dense_null_site(cfg.layers, H) : nullptr;
-    const bool use_programs = !active_image && ::strix::serve::capture_eligible({
+    static const int graph_override = envcfg::boolean_value(envcfg::lookup_unrecorded("STRIX_SERVE_FORWARD_GRAPHS"));
+    const bool use_programs = !active_image &&
+        use_decode_programs(graph_arch, static_cast<unsigned>(packed.size()), mtp.ok, graph_override) && ::strix::serve::capture_eligible({
         .route_supported = n <= kMaxRows && !last_kv_only && (!packed.empty() || defer || n == 1U),
         .null_site = null_site != nullptr});
     if (use_programs && !ffn_graphs) ffn_graphs.emplace(cfg.layers);
