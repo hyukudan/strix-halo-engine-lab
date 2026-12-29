@@ -330,7 +330,7 @@ void print_usage(std::ostream& out) {
         << "  --head-fmt <fmt>          Output head format override\n"
         << "  --screen-bits <n>         Screened head bits override\n"
         << "  --device <idx>            GPU device index (default: 0)\n"
-        << "  --mtp <path>              Override auto-discovered serial MTP sidecar (K=1)\n"
+        << "  --mtp <path>              Override MTP sidecar (multislot requires STRIX_NANO_HTTP_K1=1)\n"
         << "  --no-mtp, --target-only   Disable MTP loading and drafting\n"
         << "  --no-graph                Disable HIP/CUDA decode graph capture\n"
         << "  --api-key-file <path>     Optional bearer API key file\n";
@@ -397,9 +397,9 @@ ServeOptions parse_args(int argc, char** argv) {
     } else {
         throw std::invalid_argument("invalid --profile (expected exact|fast|turbo): " + opts.profile);
     }
-    // CohortSession advances each lane by exactly one token per scheduler step.
+    const bool allow_k1 = opts.slots > 1U && !opts.no_mtp && strix::envcfg::nano_http_k1();
     if (opts.no_mtp) opts.mtp_path.clear();
-    if (opts.slots > 1U && !opts.mtp_path.empty())
+    if (opts.slots > 1U && !allow_k1 && !opts.mtp_path.empty())
         throw std::invalid_argument("--mtp requires serial HTTP (--slots 1)");
 
     if (!opts.model_dir.empty()) {
@@ -409,10 +409,12 @@ ServeOptions parse_args(int argc, char** argv) {
     if (opts.shard_paths.empty()) {
         throw std::invalid_argument("no GGUF shards found (supply --model or --shard)");
     }
-    const auto mtp = nano_launch::mtp_defaults(opts.profile, opts.slots, opts.no_mtp, false, 0U);
-    if (opts.slots == 1U && mtp.discover && opts.mtp_path.empty())
+    const bool eligible = nano_launch::http_mtp_eligible(opts.profile, opts.slots, opts.no_mtp, allow_k1);
+    if (!eligible && !opts.mtp_path.empty())
+        throw std::invalid_argument("--mtp requires at most 4 exact or 8 fast/turbo HTTP slots");
+    if (eligible && opts.mtp_path.empty())
         opts.mtp_path = gn::discover_mtp_for_model(opts.model_dir, opts.shard_paths);
-    nano_launch::validate_drafts(opts.profile, opts.slots, opts.mtp_path.empty() ? 0U : mtp.depth_if_loaded);
+    nano_launch::validate_drafts(opts.profile, opts.slots, opts.mtp_path.empty() ? 0U : 1U);
     if (opts.tokenizer_path.empty() && !opts.model_dir.empty()) {
         const auto candidate = std::filesystem::path(opts.model_dir) / "tekken.json";
         if (std::filesystem::exists(candidate)) opts.tokenizer_path = candidate.string();
@@ -508,11 +510,14 @@ int run(int argc, char** argv) {
     runner.init_layers(set);
     if (!opts.mtp_path.empty()) {
         runner.load_mtp(opts.mtp_path);
+        if (!runner.mtp_drafter) throw std::runtime_error("MTP sidecar did not load");
         runner.ensure_gdp_snaps(2U);
 #ifndef __HIPCC__
         runner.fuse_verify = opts.profile == "turbo" && strix::envcfg::nano_gdp_fuse_verify();
 #endif
     }
+    const bool http_k1 = opts.slots > 1U && runner.mtp_drafter != nullptr;
+    const unsigned verify_rows = runner.mtp_drafter ? 2U * opts.slots : 1U;
 
 #ifdef __HIPCC__
     if (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_SOA")) {
@@ -535,20 +540,22 @@ int run(int argc, char** argv) {
         if (!opts.screen_bits_set) eff_screen_bits = 6U;
     }
     apply_default_prefill_chunk(runner, opts.ctx, opts.prefill_chunk_set);
-    runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, runner.mtp_drafter ? 2U : 1U));
+    runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, verify_rows));
     if (opts.slots >= 2U) {
         // Initialize multi-slot before init_screened_head so the screened head sizes for opts.slots.
-        runner.init_multislot(opts.slots, /*with_mtp=*/false);
+        runner.init_multislot(opts.slots, /*with_mtp=*/http_k1);
     }
     runner.init_screened_head(eff_screen_bits);
+    if (http_k1 && runner.screened_head && runner.screened_head->max_lanes < verify_rows)
+        throw std::runtime_error("HTTP K=1 exceeds screened head capacity");
     const bool hc_f16_out = gn::NanoRunner::hc_f16_out_enabled();
 #else
     const gn::HeadFmt eff_head_fmt = opts.head_fmt;
     const unsigned eff_screen_bits = opts.screen_bits;
     apply_default_prefill_chunk(runner, opts.ctx, opts.prefill_chunk_set);
-    runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, runner.mtp_drafter ? 2U : 1U));
+    runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, verify_rows));
     if (opts.slots >= 2U) {
-        runner.init_multislot(opts.slots, /*with_mtp=*/false);
+        runner.init_multislot(opts.slots, /*with_mtp=*/http_k1);
     }
     const bool hc_f16_out = false;
 #endif
@@ -679,9 +686,13 @@ int run(int argc, char** argv) {
     sv::SessionRuntime* runtime_ptr = nullptr;
     if (opts.slots >= 2U) {
         cohort_backend = std::make_unique<NanoCohortBackend>(runner, opts.slots, opts.ctx);
+        // A plain backend cannot propose drafts or commit two-row windows.
+        if (http_k1 && (!cohort_backend->device_drafts() ||
+                        cohort_backend->max_round_verify_rows() < verify_rows))
+            throw std::runtime_error("Nano cohort backend lacks HTTP K=1 device drafts or verifier capacity");
         sv::CohortConfig cohort_cfg;
         cohort_cfg.context_draft = false;
-        cohort_cfg.max_draft = 0U;
+        cohort_cfg.max_draft = http_k1 ? 1U : 0U;
         cohort_cfg.prompt_slice = opts.ctx;
         cohort_cfg.prompt_group = sv::PrefillGroupPolicy::from_process_env(sv::PrefillGroupPolicy::Mode::off);
         cohort_cfg.forward_prompts = false;

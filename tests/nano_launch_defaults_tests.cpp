@@ -19,18 +19,27 @@ void rejects(F fn) {
 
 int main() {
     for (const char* value : {"", "0", "1"}) {
-        for (auto name : {"STRIX_NANO_GDP_FUSE_VERIFY", "STRIX_NANO_EP2_GRAPH_T8", "STRIX_NANO_COPY_NGRAM"}) {
+        for (auto name : {"STRIX_NANO_GDP_FUSE_VERIFY", "STRIX_NANO_EP2_GRAPH_T8", "STRIX_NANO_COPY_NGRAM",
+                          "STRIX_NANO_HTTP_K1"}) {
 #ifdef _WIN32
             if (_putenv_s(name, value)) throw std::runtime_error(name);
 #else
             if (*value ? setenv(name, value, 1) : unsetenv(name)) throw std::runtime_error(name);
 #endif
         }
+        assert(strix::envcfg::nano_http_k1() == (*value == '1'));
         const bool enabled = *value != '0';
         assert(strix::envcfg::nano_gdp_fuse_verify() == enabled);
         assert(strix::envcfg::nano_ep2_graph_t8() == enabled);
         assert(strix::envcfg::nano_copy_ngram() == enabled);
     }
+    static_assert(http_mtp_eligible("exact", 1, false, false));
+    static_assert(!http_mtp_eligible("fast", 2, false, false));
+    static_assert(!http_mtp_eligible("fast", 2, true, true));
+    static_assert(http_mtp_eligible("exact", 4, false, true));
+    static_assert(!http_mtp_eligible("exact", 5, false, true));
+    static_assert(http_mtp_eligible("fast", 8, false, true));
+    static_assert(!http_mtp_eligible("turbo", 9, false, true));
     strix::lookup::HistoryCopyRing history;
     const unsigned ids[] = {1,2,3,4,5,6,7,8,42,1,2,3,4,5,6,7};
     history.append(ids);
