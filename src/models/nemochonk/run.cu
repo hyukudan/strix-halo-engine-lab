@@ -1896,16 +1896,23 @@ int main(int argc, char **argv) try {
             options.landings = tier_policy.landings_per_lookahead * unsigned(ahead);
             options.explicit_ram = (ram != 0);
             options.single_pass_tokens = fast_model.ts_1pass_enabled();
-            unsigned rot_lut_bits_opt = 0U;
+            std::vector<unsigned> rot_lut_widths;
             if (!rot_lut_dir.empty()) {
-                const auto hdr_path = std::filesystem::path(rot_lut_dir) / "moe-00.rotlut";
-                std::ifstream hf(hdr_path, std::ios::binary);
-                if (!hf) throw std::runtime_error("nemochonk rot-lut: cannot open " + hdr_path.string());
-                const auto hdr = strix::nemochonk::rot_lut::read_layer_header(hf);
-                rot_lut_bits_opt = hdr.bits;
-                const auto rs = strix::nemochonk::rot_lut::byte_summary(
-                    static_cast<strix::nemochonk::rot_lut::Bits>(hdr.bits), 1U, hdr.hidden, hdr.latent, 1U);
-                options.unit_bytes = rs.layer_bytes;
+                rot_lut_widths.reserve(remaining_ts_layers);
+                for (size_t i = ts_slot_offset; i < orig_layer_count; ++i) {
+                    char name[32];
+                    std::snprintf(name, sizeof(name), "moe-%02zu.rotlut", i);
+                    const auto hdr_path = std::filesystem::path(rot_lut_dir) / name;
+                    std::ifstream hf(hdr_path, std::ios::binary);
+                    if (!hf) throw std::runtime_error("nemochonk rot-lut: cannot open " + hdr_path.string());
+                    const auto hdr = strix::nemochonk::rot_lut::read_layer_header(hf);
+                    if (hdr.hidden != flash_fast_cuda::kHidden || hdr.latent != flash_fast_cuda::kLatent ||
+                        hdr.first_expert != 0U || hdr.expert_count != flash_fast_cuda::kExperts)
+                        throw std::runtime_error("nemochonk rot-lut: incompatible shape in " + hdr_path.string());
+                    rot_lut_widths.push_back(hdr.bits);
+                    const auto unit = (hdr.w1_bytes + hdr.w2_bytes) / hdr.expert_count;
+                    options.unit_bytes = std::max(options.unit_bytes, unit);
+                }
             }
             if (options.auto_seed_path.empty())
                 options.auto_seed_path = strix::nemochonk::auto_seed_file(desc_path, ts_slot_offset);
@@ -1925,8 +1932,8 @@ int main(int argc, char **argv) try {
                 std::filesystem::remove(temp_desc_path, ec);
             }
             fast_model.set_tierstream_bank(ts_bank.get());
-            if (rot_lut_bits_opt != 0U)
-                fast_model.set_rot_lut_ts_bits(rot_lut_bits_opt);
+            if (!rot_lut_widths.empty())
+                fast_model.set_rot_lut_ts_widths(rot_lut_widths);
         }
 
         std::unique_ptr<strix::tier::HintPriorRecorder> hint_recorder;
