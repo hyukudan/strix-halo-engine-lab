@@ -301,6 +301,11 @@ forbids it because it changes reduction order. Single-request CUDA turbo enables
 fused GDP verification (`STRIX_NANO_GDP_FUSE_VERIFY=0`). The token-changing
 `STRIX_NANO_IU4_T3T4=1` experiment remains opt-in.
 
+Set `STRIX_NANO_GRAPH_DEVICE_POS=1` to try device-side token and position
+updates during single-rank, multislot target-only CLI graph replay. The default
+is off (`0`). Decode profiling retains host uploads. The host checks results
+and errors each step and reseeds the graph after slot compaction.
+
 ## Environment index
 
 Generated from [optimizations.json](optimizations.json). The area is inferred from the name.

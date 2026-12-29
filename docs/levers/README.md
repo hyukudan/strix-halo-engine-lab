@@ -1967,6 +1967,7 @@ Removal candidates, not proven dead.
 | `STRIX_NANO_EXPERT_STATS` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_NANO_FP8_FAST_ACCUM` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_GDP_SERIAL` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_NANO_GRAPH_DEVICE_POS` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_HC_F16_OUT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_INDEXER_FORCE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_MOE_B17` | text | site | unclassified | **UNDOCUMENTED** |

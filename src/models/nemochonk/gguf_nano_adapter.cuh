@@ -13,6 +13,7 @@
 //  - Exact greedy parity between target-only, chunk=1, chunk=2048, and MTP K=1/K=2.
 
 #include "strix/exec/gpu_rows.cuh"
+#include "strix/exec/advance_decode_slots.cuh"
 #include "strix/exec/route_counters.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/models/nemochonk/nano_launch_defaults.hpp"
@@ -18471,11 +18472,17 @@ inline int run_main(int argc, char **argv) {
             if (active_c != previous_c) runner.multislot_decode_graph.reset();
         };
         if (distinct_prompts) compact_finished_slots();
+        // Stats can only precede capture. Profiling can interrupt replay, so
+        // keep its host staging. Compaction resets the graph and forces a reseed.
+        const bool device_feedback = use_graph && multislot_graph_ok && !profile_decode &&
+                                     strix::envcfg::flag("STRIX_NANO_GRAPH_DEVICE_POS", false);
         for (unsigned step = 1; step < max_tokens && active_c > 0U; ++step) {
-            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, slot_tok.data(),
-                                                 active_c * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos_slots->p, slot_pos.data(),
-                                                 active_c * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+            if (!device_feedback || !runner.multislot_decode_graph.captured) {
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, slot_tok.data(),
+                                                     active_c * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos_slots->p, slot_pos.data(),
+                                                     active_c * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+            }
             const bool do_stats_step = want_expert_stats && step == 1U;
             if (do_stats_step) {
                 runner.capture_expert_stats = true;
@@ -18500,6 +18507,11 @@ inline int run_main(int argc, char **argv) {
                 runner.multislot_decode_graph.launch(runner.stream, [&]() {
                     runner.forward_multislot_device(active_c, runner.d_pos_slots->p);
                     runner.argmax_batch_device(runner.pf.h_all->p, active_c);
+                    if (device_feedback) {
+                        strix::exec::advance_decode_slots<<<(active_c + 31U) / 32U, 32, 0, runner.stream>>>(
+                            runner.d_batch_best_id.p, runner.pf.d_tok_ids->p, runner.d_pos_slots->p, active_c);
+                        gpu::check(STRIX_GN_API(GetLastError)());
+                    }
                 });
             } else {
                 runner.forward_multislot_device(active_c, runner.d_pos_slots->p);
