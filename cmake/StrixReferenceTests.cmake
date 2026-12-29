@@ -18,6 +18,17 @@ function(strix_reference_test name)
 endfunction()
 
 strix_reference_test(screen_head_iu4_tests)
+strix_reference_test(screen_head_iu4_bind_tests)
+add_executable(screen_head_iu4_recall_check tools/screen_head_iu4_recall_check.cpp)
+target_compile_features(screen_head_iu4_recall_check PRIVATE cxx_std_20)
+target_include_directories(screen_head_iu4_recall_check PRIVATE include)
+strix_apply_target_warnings(screen_head_iu4_recall_check)
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME screen_head_iu4_recall_test COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/screen_head_iu4_recall_test.py"
+        $<TARGET_FILE:screen_head_iu4_recall_check>)
+endif()
 strix_reference_test(route_lane_tests)
 strix_reference_test(batch_verify_planner_tests)
 strix_reference_test(union_cap_tests)
