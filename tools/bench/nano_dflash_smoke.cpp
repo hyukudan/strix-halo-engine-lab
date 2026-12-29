@@ -16,24 +16,35 @@ void smoke(const std::filesystem::path& path) {
     for (std::size_t i = 0; i < taps.size(); ++i)
         taps[i] = (static_cast<float>(i % 71) - 35.f) / 32.f;
     df::DFlashRunner reference(model, {scratch});
-    std::array<std::uint32_t, 4> expected{}, actual{};
+    std::array<std::uint32_t, 4> expected{}, actual{}, fast{};
+    std::cout << path.filename() << " bytes=" << model.header().file_bytes
+              << " weights=" << model.weights().size() << " payload=" << model.header().sha256 << '\n';
+    auto time_ns = [](auto call) {
+        const auto start = std::chrono::steady_clock::now();
+        if (!call()) throw std::runtime_error("draft failed");
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count();
+    };
     auto run = [&](std::uint32_t anchor, std::size_t capacity) {
         return df::draft_k4(v, taps.data(), anchor, work.data(), capacity, actual.data());
     };
     if (run(0, work.size()-1) || run(model.header().vocab, work.size()))
         throw std::runtime_error("accepted invalid workspace or anchor");
-    for (auto anchor : {0u, model.header().vocab - 1}) {
-        if (!reference.draft_block(taps, anchor, expected)) throw std::runtime_error("reference failed");
-        const auto start = std::chrono::steady_clock::now();
-        if (!run(anchor, work.size())) throw std::runtime_error("draft failed");
-        const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
-        std::cout << path.filename() << " host smoke anchor=" << anchor << " ms=" << elapsed.count()
-                  << " ids";
+    for (auto anchor : {0u, model.header().vocab - 1, model.header().vocab / 3, model.header().vocab / 2}) {
+        const auto ref_ns = time_ns([&] { return reference.draft_block(taps, anchor, expected); });
+        const auto scalar_ns = time_ns([&] { return run(anchor, work.size()); });
+        const auto fast_ns = time_ns([&] {
+            return df::draft_k4_fast(v, taps.data(), anchor, work.data(), work.size(), fast.data());
+        });
+        std::cout << path.filename() << " host smoke anchor=" << anchor << " reference_ns=" << ref_ns
+                  << " scalar_ns=" << scalar_ns << " fast_ns=" << fast_ns << " ids";
         for (auto id : actual) std::cout << ' ' << id;
+        std::cout << " fast";
+        for (auto id : fast) std::cout << ' ' << id;
         std::cout << " reference";
         for (auto id : expected) std::cout << ' ' << id;
         std::cout << '\n';
-        if (actual != expected) throw std::runtime_error("token mismatch");
+        if (actual != expected || fast != expected) throw std::runtime_error("token mismatch");
         for (auto& x : taps) x = -x;
     }
 }
