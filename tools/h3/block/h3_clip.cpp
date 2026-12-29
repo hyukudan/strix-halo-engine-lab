@@ -1603,7 +1603,6 @@ int run_rank0(const Args& a, RankCtx& ctx) {
                 if (a.sparse) {
                     if (a.dit == "single") {
                         sparse = std::make_unique<blk::SparseAccel>(a.sparse_tau, a.sparse_dense_calls, 2U, a.sparse_dense_layers);
-                        sparse->begin_run();
                         ao.sparse = sparse.get();
                     }
                     std::printf("[sparse] %s tau %.3f, dense calls %u, dense layers < 2 + {%s} (%s)\n", blk::SparseAccel::kIdentity, a.sparse_tau,

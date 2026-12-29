@@ -208,7 +208,7 @@ public:
 
     // Accelerated forms (turbo_accel.hpp); default: none (the dense forward). Turbo needs a non-fused DeviceLinearOp
     // whose blocks come from a MergedFc2Source; it also applies to refine_text. reset_accel_run(): start of a sampling
-    // run (FirstBlockCache anchor cleared; the next forward is a cold, full one).
+    // run (clear the FirstBlockCache anchor and restart the sparse dense-call window and telemetry).
     void set_accel(const AccelOptions& o);
     void reset_accel_run();
 
