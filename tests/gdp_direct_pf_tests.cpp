@@ -72,7 +72,7 @@ static bool check(unsigned tokens) {
 }
 
 int main() {
-    for (unsigned t : {1U, 7U, 8U, 9U, 32U}) {
+    for (unsigned t : {1U, 7U, 8U, 9U, 32U, 64U}) {
         if (!check(t)) {
             std::fprintf(stderr, "GDP recurrence mismatch T=%u\n", t);
             return 1;
