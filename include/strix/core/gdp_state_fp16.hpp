@@ -376,7 +376,7 @@ STRIX_GDP_FP16_FI void store_fp16x2_rne(
 // Strict-aliasing-safe 64-bit quad load/store (4 FP16 elements = 8 bytes).
 [[nodiscard]] STRIX_GDP_FP16_FI Fp16x4 load_fp16x4_bits(const std::uint16_t* ptr) noexcept {
     Fp16x4 packed{};
-    STRIX_GDP_FP16_COPY(&packed, ptr, sizeof(packed));
+    STRIX_GDP_FP16_COPY(static_cast<void*>(&packed), ptr, sizeof(packed));
     return packed;
 }
 
