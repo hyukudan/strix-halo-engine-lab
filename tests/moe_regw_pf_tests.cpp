@@ -13,6 +13,31 @@ void check(bool ok) {
     if (!ok) std::abort();
 }
 
+void verify_decode() {
+    constexpr float magnitude[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
+    for (unsigned e = 0; e < 256; ++e) {
+        check(table_range(e) == (e >= 114 && e <= 140));
+        if (!table_range(e)) continue;
+        for (unsigned b = 0; b < 256; ++b) {
+            const unsigned w = b * 0x01010101U ^ 0x13579bdfU;
+            for (unsigned h = 0; h < 2; ++h) {
+                const auto pair = h ? decode_word<1>(w, e) : decode_word<0>(w, e);
+                for (unsigned i = 0; i < 4; ++i) {
+                    const unsigned code = (w >> (8 * i + 4 * h)) & 15;
+                    const float value = std::ldexp(magnitude[code & 7], int(e) - 127);
+                    // Exact normal binary16 or signed zero, no rounding required.
+                    int exp = 0;
+                    const float frac = std::frexp(value, &exp);
+                    const unsigned bits = value == 0 ? 0U :
+                        (unsigned(exp + 14) << 10) | unsigned((frac * 2 - 1) * 1024);
+                    const unsigned packed = i < 2 ? pair.first : pair.second;
+                    check(((packed >> (16 * (i & 1))) & 65535) == (bits | ((code & 8) << 12)));
+                }
+            }
+        }
+    }
+}
+
 void verify(unsigned rows) {
     // All products and partial sums are exact binary fractions in FP32.
     std::vector<float> x(rows * k), ref(rows * n), got(rows * n);
@@ -77,5 +102,6 @@ void verify(unsigned rows) {
 } // namespace
 
 int main() {
+    verify_decode();
     for (unsigned t : {1U, 16U, 32U, 48U, 64U, 80U, 96U, 112U, 225U}) verify(t);
 }
