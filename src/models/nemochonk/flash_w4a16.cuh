@@ -141,6 +141,15 @@ struct ClampRelu2Store {
     float *out;
     std::uint32_t count, tile0, stride;
     float clamp;
+#if defined(STRIX_HIP_IU4A4_STAGED_CLAMP) && STRIX_HIP_IU4A4_STAGED_CLAMP
+    // Both IU4A4 callers use OutCols rooted at out with tile0 == 0.
+    static constexpr bool kStagedEpilogue = true;
+    __device__ __forceinline__ void put_chunk(const f16t::ColumnTile &ct, unsigned r, unsigned c,
+                                              strix::core::iu4a4_dense::detail::F4 v) const {
+        const unsigned column = static_cast<unsigned>(ct.y - out) + c;
+        f16t::store_clamp_chunk(out + std::size_t(r) * ct.stride, column, count, clamp, v);
+    }
+#endif
     struct Tile {
         float *y;
         std::uint32_t stride, c, o;
