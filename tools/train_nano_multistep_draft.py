@@ -13,6 +13,8 @@ elsewhere). Use contiguous CPU tensors in the default zip serialization:
   on_policy [N] optional bool, true for captured on-policy continuations.
 At t, hidden includes tokens[t] and teacher scores predict tokens[t+1].
 Only the anchor's hidden is used. Subsequent inputs are recorded tokens.
+By default supervision starts at t+1. With --live-align, tokens[t] warms
+the GRU and the depth supervised targets run from t+2 through t+depth+1.
 The first EOS or pad ends a row, with the terminator itself excluded.
 Sampling mixes tagged sequences with replacement, then draws distinct anchors
 per sequence. Keep captures and settings fixed across resumes.
@@ -32,6 +34,7 @@ from torch.nn import functional as F
 
 
 TAPS = (2, 20, 39)
+LEGACY_DEFAULTS = dict(live_align=False, min_anchor=0, max_anchor=None)
 
 
 class Draft(nn.Module):
@@ -44,12 +47,14 @@ class Draft(nn.Module):
         self.decoder = nn.GRU(width, width, layers, batch_first=True)
         self.norm = nn.RMSNorm(width)
 
-    def forward(self, taps, inputs):
+    def forward(self, taps, inputs, live_align=False):
         # Flatten sequence and anchor axes. Each anchor has independent state.
         state = self.fuse(taps.flatten(-2)).reshape(-1, self.embedding.embedding_dim)
         state = state.unsqueeze(0).repeat(self.decoder.num_layers, 1, 1)
         x = self.embedding(inputs.reshape(-1, inputs.size(-1)))
         decoded, _ = self.decoder(x, state)
+        if live_align:
+            decoded = decoded[:, 1:]  # Keep the warm-up in the recurrent gradient path.
         return F.linear(self.norm(decoded), self.embedding.weight)
 
 
@@ -110,7 +115,10 @@ class Captures:
                     or not d["hidden"].is_floating_point()
                     or not d["top_logits"].is_floating_point()):
                 raise ValueError(f"invalid capture schema in shard {i}")
-            counts = anchor_counts(tokens, a.depth, a.eos, a.pad)
+            counts = anchor_counts(tokens, a.depth + int(a.live_align), a.eos, a.pad)
+            if a.max_anchor is not None:
+                counts = counts.clamp_max(a.max_anchor + 1)
+            counts = (counts - a.min_anchor).clamp_min(0)
             for row, count in enumerate(counts.tolist()):
                 if count >= a.anchors:
                     self.pools[int(tags[row])].append((i, row, count))
@@ -125,10 +133,11 @@ class Captures:
             pool = self.pools[int(rng.random() < self.rate)]
             i, row, count = rng.choice(pool)
             d = self.shards[i]
-            starts = torch.tensor(rng.sample(range(count), a.anchors))
-            pos = starts[:, None] + torch.arange(a.depth)
+            starts = torch.tensor(rng.sample(range(count), a.anchors)) + a.min_anchor
+            inputs = starts[:, None] + torch.arange(a.depth + int(a.live_align))
+            pos = inputs[:, int(a.live_align):]  # Teacher at p predicts token p+1.
             tok = d["tokens"][row]
-            samples.append((d["hidden"][row, starts].float(), tok[pos].long(),
+            samples.append((d["hidden"][row, starts].float(), tok[inputs].long(),
                             d["top_ids"][row, :, :a.top_k][pos].long(),
                             d["top_logits"][row, :, :a.top_k][pos].float(),
                             tok[pos + 1].long()))
@@ -168,7 +177,7 @@ def train(a):
     start = 0
     if a.resume:
         ck = torch.load(a.out, map_location="cpu", weights_only=True)
-        if ck["config"] != config:
+        if {**LEGACY_DEFAULTS, **ck["config"]} != config:
             raise ValueError("checkpoint configuration mismatch")
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["optimizer"])
@@ -179,7 +188,8 @@ def train(a):
     for step in range(start + 1, a.steps + 1):
         taps, inputs, ids, scores, targets = (x.to(a.device) for x in data.batch(rng))
         opt.zero_grad(set_to_none=True)
-        loss = objective(model(taps, inputs), ids, scores, targets, a.boost, a.margin_weight)
+        logits = model(taps, inputs, live_align=a.live_align)
+        loss = objective(logits, ids, scores, targets, a.boost, a.margin_weight)
         loss.backward()
         nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
         opt.step()
@@ -207,7 +217,7 @@ def smoke():
     loss.backward()
     assert torch.isfinite(x.grad).all() and x.grad[0, 0, 2] == 0 and x.grad[0, 1, 2] > 0
     a = argparse.Namespace(depth=3, anchors=2, batch=2, teacher_dim=4, vocab=12,
-                           top_k=2, eos=2, pad=11, on_policy=.35)
+                           top_k=2, eos=2, pad=11, on_policy=.35, **LEGACY_DEFAULTS)
     tokens = torch.tensor([[1, 3, 4, 5, 6, 2, 2], [1, 3, 2, 4, 5, 6, 7],
                            [1, 4, 5, 6, 7, 11, 11], [2] * 7])
     assert anchor_counts(tokens, 3, 2, 11).tolist() == [2, 0, 2, 0]
@@ -229,6 +239,63 @@ def smoke():
     assert all(torch.isfinite(p.grad).all() for p in model.parameters())
     print("PASS CPU: weighted KL/CE, leakage, EOS/pad, tagged anchors, shapes, gradients")
 
+    a.live_align = True
+    a.anchors = 1
+    a.on_policy = 0.
+    d["top_ids"] = torch.arange(7)[:, None].expand(7, 2).clone().repeat(4, 1, 1)
+    d["top_ids"][..., 1] += 1
+    data = Captures([d], a)
+    assert data.pools == ([(0, 0, 1)], [(0, 2, 1)])
+    taps, inputs, ids, scores, targets = data.batch(random.Random(7))
+    for field, expected in zip((taps, inputs, ids, scores, targets),
+                               (d["hidden"][0, 0], tokens[0, :4], d["top_ids"][0, 1:4],
+                                d["top_logits"][0, 1:4], tokens[0, 2:5])):
+        torch.testing.assert_close(field, expected.expand(2, 1, *expected.shape))
+    model.zero_grad(set_to_none=True)
+    logits = model(taps, inputs, live_align=True)
+    assert logits.shape == (2, 3, 12)
+    torch.testing.assert_close(logits, model(taps, inputs)[:, 1:])
+    logits.retain_grad()
+    objective(logits, ids, scores, targets).backward()
+    assert (logits.grad.abs().sum(-1) > 0).all()
+    assert all(torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0 for p in model.parameters())
+    print("PASS CPU: live warm-up, shifted teacher and gold, EOS/pad, gradients at K=1,2,3")
+
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory() as tmp:
+        tokens[0, 5:] = torch.tensor([7, 8])
+        a.min_anchor = a.max_anchor = 1
+        data = Captures([d], a)
+        assert data.pools == ([(0, 0, 1)], [])
+        assert (data.batch(random.Random(7))[1][..., 0] == tokens[0, 1]).all()
+        a.data, a.out = Path(tmp) / "data.pt", Path(tmp) / "draft.pt"
+        torch.save(d, a.data)
+        vars(a).update(width=8, layers=2, seed=7, format="mxfp4", device="cpu",
+                       lr=2e-4, boost=1.5, margin_weight=0., save_every=1, steps=1, resume=False)
+        train(a)
+        a.resume, a.steps = True, 2
+        train(a)
+        ck = torch.load(a.out, map_location="cpu", weights_only=True)
+        assert ck["step"] == 2 and ck["config"]["live_align"] is True
+        assert ck["config"]["min_anchor"] == ck["config"]["max_anchor"] == 1
+        a.live_align = False
+        try:
+            train(a)
+        except ValueError as exc:
+            assert str(exc) == "checkpoint configuration mismatch"
+        else:
+            raise AssertionError("accepted incompatible alignment")
+        vars(a).update(LEGACY_DEFAULTS, resume=False, steps=1, out=Path(tmp) / "legacy.pt")
+        train(a)
+        ck = torch.load(a.out, map_location="cpu", weights_only=True)
+        for key in LEGACY_DEFAULTS:
+            del ck["config"][key]
+        torch.save(ck, a.out)
+        a.resume, a.steps = True, 2
+        train(a)
+        assert torch.load(a.out, map_location="cpu", weights_only=True)["step"] == 2
+    print("PASS CPU: inclusive anchor range, aligned and legacy resume, mismatch rejection")
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -236,6 +303,9 @@ def main():
     p.add_argument("--data", type=Path)
     p.add_argument("--out", type=Path, default=Path("draft.pt"))
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--live-align", action="store_true", help="warm up on t and supervise from t+2")
+    p.add_argument("--min-anchor", type=int, default=0, help="first eligible t (zero-based, inclusive)")
+    p.add_argument("--max-anchor", type=int, help="last eligible t (zero-based, inclusive)")
     p.add_argument("--device", default="cpu")
     p.add_argument("--format", choices=["mxfp4", "fp8"], default="mxfp4")
     defaults = dict(teacher_dim=3072, width=1024, vocab=262144, layers=1, depth=3,
@@ -253,6 +323,8 @@ def main():
     if a.smoke:
         smoke()
         return
+    if a.min_anchor < 0 or (a.max_anchor is not None and a.max_anchor < a.min_anchor):
+        p.error("require 0 <= min-anchor <= max-anchor when bounded")
     if not a.data or any(getattr(a, k) < 1 for k in defaults):
         p.error("provide --data and positive dimensions, steps and save interval")
     if (a.vocab < 2 or a.top_k > a.vocab or not 0 <= a.on_policy <= 1
