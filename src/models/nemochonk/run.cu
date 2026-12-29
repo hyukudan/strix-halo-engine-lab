@@ -1248,7 +1248,7 @@ int main(int argc, char **argv) try {
                 0x32323446U, // "F422"
                 rank,
                 pair::int8_g256_wire::encode_decode_compact_wire(req_decode_wire),
-                0U,
+                fast_model.has_shard_screen() ? 1U : 0U,
             };
             std::array<std::uint32_t, 4> peer_caps{};
             opened.host->exchange(std::as_bytes(std::span(my_caps)),
@@ -1266,6 +1266,11 @@ int main(int argc, char **argv) try {
             plink = std::make_unique<flash_fast::PartialLink>(*opened.host, rank, flash_fast::kLatent);
             plink->set_batch_wire(agreed_decode_wire);
             fast_model.set_direct_exchange(opened.direct.get());
+            // Both peers must agree on binary64 winner frames before either screens.
+            if (my_caps[3] == 1U && peer_caps[3] == 1U)
+                fast_model.set_screen_reduce([&](core::screen_head_iu4::ShardWinner *winners, unsigned n) {
+                    plink->exchange_screen_batch(winners, n);
+                });
             fast_model.set_argmax_reduce([&](unsigned *ids, float *vals, unsigned n) {
                 if (plink) plink->exchange_argmax_batch(ids, vals, n);
             });
