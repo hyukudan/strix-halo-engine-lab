@@ -37,6 +37,21 @@ __device__ __forceinline__ void half_sum_body(const float* __restrict__ raw, con
     }
 }
 
+// Launch with disjoint [rows, hidden] outputs. Each z plane owns one complete half.
+inline constexpr unsigned half_sum_dual_threads = 256U;
+inline dim3 half_sum_dual_grid(unsigned hidden, unsigned rows) {
+    return dim3(hidden / half_sum_dual_threads + (hidden % half_sum_dual_threads != 0U), rows, 2U);
+}
+
+template <int = 0>
+__global__ __launch_bounds__(half_sum_dual_threads) void half_sum_dual_kernel(
+    const float* __restrict__ raw, const float* __restrict__ weights,
+    const std::uint32_t* __restrict__ order, const std::uint32_t* __restrict__ low_counts,
+    unsigned top_k, unsigned hidden, float* __restrict__ low_out, float* __restrict__ high_out) {
+    const unsigned half = blockIdx.z;
+    half_sum_body(raw, weights, order, low_counts, top_k, hidden, half, half == 0U ? low_out : high_out);
+}
+
 // The half sum with the addend epilogue as its own kernel (the plain form keeps each engine's existing kernel). A
 // template so that several translation units may include it.
 template <int = 0>
