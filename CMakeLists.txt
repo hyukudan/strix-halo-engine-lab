@@ -582,6 +582,7 @@ endif()
 strix_target_warnings(strix_core)
 
 include(CTest)
+include(cmake/StrixMagI2AndParityTests.cmake)
 # Host-only fixtures with the same include, language and warning contract.
 # Use explicit object targets so neither production variants nor tests with
 # additional compile requirements can join by matching a source name alone.
