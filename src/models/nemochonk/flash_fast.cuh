@@ -1407,7 +1407,7 @@ __global__ void gpu_group_experts_kernel(const unsigned *__restrict__ routed_ids
 template <int CNT, bool FusedAccum>
 __device__ __forceinline__ void planar_group_body(const std::uint8_t *__restrict__ W,
                                                   const std::uint8_t *__restrict__ S,
-                                                  const ragged_bank::MoeExpertGroup &grp,
+                                                  const ragged_bank::MoeExpertGroup &grp, unsigned first,
                                                   const float *__restrict__ x,
                                                   float *__restrict__ y_slots,
                                                   unsigned k, unsigned rows, float clamp,
@@ -1430,7 +1430,7 @@ __device__ __forceinline__ void planar_group_body(const std::uint8_t *__restrict
             const float4 wb = make_float4(dev_e2m1_2x(u >> 16), dev_e2m1_2x(u >> 20), dev_e2m1_2x(u >> 24), dev_e2m1_2x(u >> 28));
 #pragma unroll
             for (int c = 0; c < CNT; ++c) {
-                const unsigned x_row = FusedAccum ? grp.slot[c] : grp.tok[c];
+                const unsigned x_row = FusedAccum ? grp.slot[first + c] : grp.tok[first + c];
                 const float4 *x4 = reinterpret_cast<const float4 *>(x + std::size_t(x_row) * k) + off;
                 const float p = gguf_nano::dot_f4_f4(wa, __ldg(x4)) + gguf_nano::dot_f4_f4(wb, __ldg(x4 + 1U));
                 acc[c] = fmaf(p, sc, acc[c]);
@@ -1446,16 +1446,16 @@ __device__ __forceinline__ void planar_group_body(const std::uint8_t *__restrict
         const float sum = gguf_nano::warp_sum32(acc[c]);
         if (lane == 0) {
             if constexpr (FusedAccum) {
-                y_slots[std::size_t(grp.slot[c]) * rows + r] = accum_scale * __ldg(wts + grp.slot[c]) * sum;
+                y_slots[std::size_t(grp.slot[first + c]) * rows + r] = accum_scale * __ldg(wts + grp.slot[first + c]) * sum;
             } else {
-                y_slots[std::size_t(grp.slot[c]) * rows + r] = gguf_nano::apply_sq_clamp(sum, clamp);
+                y_slots[std::size_t(grp.slot[first + c]) * rows + r] = gguf_nano::apply_sq_clamp(sum, clamp);
             }
         }
     }
 }
 
 template <int RPB = 4>
-__global__ void k_planar_w1_grouped_kernel(const std::uint8_t *__restrict__ base,
+__global__ __launch_bounds__(RPB * 32) void k_planar_w1_grouped_kernel(const std::uint8_t *__restrict__ base,
                                            std::size_t stride,
                                            const ragged_bank::MoeExpertGroup *__restrict__ groups,
                                            const unsigned *__restrict__ n_groups,
@@ -1471,21 +1471,20 @@ __global__ void k_planar_w1_grouped_kernel(const std::uint8_t *__restrict__ base
         const auto &grp = groups[gid];
         const std::uint8_t *W = base + std::size_t(grp.lid) * stride;
         const std::uint8_t *S = W + std::size_t(rows) * (k >> 1);
-        switch (grp.cnt) {
-            case 1U: planar_group_body<1, false>(W, S, grp, x, h_slots, k, rows, clamp, 0.0f, nullptr, r, lane); break;
-            case 2U: planar_group_body<2, false>(W, S, grp, x, h_slots, k, rows, clamp, 0.0f, nullptr, r, lane); break;
-            case 3U: planar_group_body<3, false>(W, S, grp, x, h_slots, k, rows, clamp, 0.0f, nullptr, r, lane); break;
-            case 4U: planar_group_body<4, false>(W, S, grp, x, h_slots, k, rows, clamp, 0.0f, nullptr, r, lane); break;
-            case 5U: planar_group_body<5, false>(W, S, grp, x, h_slots, k, rows, clamp, 0.0f, nullptr, r, lane); break;
-            case 6U: planar_group_body<6, false>(W, S, grp, x, h_slots, k, rows, clamp, 0.0f, nullptr, r, lane); break;
-            case 7U: planar_group_body<7, false>(W, S, grp, x, h_slots, k, rows, clamp, 0.0f, nullptr, r, lane); break;
-            default: planar_group_body<8, false>(W, S, grp, x, h_slots, k, rows, clamp, 0.0f, nullptr, r, lane); break;
+        for (unsigned first = 0; first < grp.cnt; first += 4U) {
+            const unsigned rem = grp.cnt - first;
+            switch (rem < 4U ? rem : 4U) {
+                case 1U: planar_group_body<1, false>(W, S, grp, first, x, h_slots, k, rows, clamp, 0.0f, nullptr, r, lane); break;
+                case 2U: planar_group_body<2, false>(W, S, grp, first, x, h_slots, k, rows, clamp, 0.0f, nullptr, r, lane); break;
+                case 3U: planar_group_body<3, false>(W, S, grp, first, x, h_slots, k, rows, clamp, 0.0f, nullptr, r, lane); break;
+                case 4U: planar_group_body<4, false>(W, S, grp, first, x, h_slots, k, rows, clamp, 0.0f, nullptr, r, lane); break;
+            }
         }
     }
 }
 
 template <int RPB = 4>
-__global__ void k_planar_w2_grouped_kernel(const std::uint8_t *__restrict__ base,
+__global__ __launch_bounds__(RPB * 32) void k_planar_w2_grouped_kernel(const std::uint8_t *__restrict__ base,
                                            std::size_t stride,
                                            const ragged_bank::MoeExpertGroup *__restrict__ groups,
                                            const unsigned *__restrict__ n_groups,
@@ -1504,15 +1503,14 @@ __global__ void k_planar_w2_grouped_kernel(const std::uint8_t *__restrict__ base
         const auto &grp = groups[gid];
         const std::uint8_t *W = base + std::size_t(grp.lid) * stride + w1_bytes;
         const std::uint8_t *S = W + std::size_t(rows) * (k >> 1);
-        switch (grp.cnt) {
-            case 1U: planar_group_body<1, true>(W, S, grp, h_slots, y_slots, k, rows, -1.0f, accum_scale, wts, r, lane); break;
-            case 2U: planar_group_body<2, true>(W, S, grp, h_slots, y_slots, k, rows, -1.0f, accum_scale, wts, r, lane); break;
-            case 3U: planar_group_body<3, true>(W, S, grp, h_slots, y_slots, k, rows, -1.0f, accum_scale, wts, r, lane); break;
-            case 4U: planar_group_body<4, true>(W, S, grp, h_slots, y_slots, k, rows, -1.0f, accum_scale, wts, r, lane); break;
-            case 5U: planar_group_body<5, true>(W, S, grp, h_slots, y_slots, k, rows, -1.0f, accum_scale, wts, r, lane); break;
-            case 6U: planar_group_body<6, true>(W, S, grp, h_slots, y_slots, k, rows, -1.0f, accum_scale, wts, r, lane); break;
-            case 7U: planar_group_body<7, true>(W, S, grp, h_slots, y_slots, k, rows, -1.0f, accum_scale, wts, r, lane); break;
-            default: planar_group_body<8, true>(W, S, grp, h_slots, y_slots, k, rows, -1.0f, accum_scale, wts, r, lane); break;
+        for (unsigned first = 0; first < grp.cnt; first += 4U) {
+            const unsigned rem = grp.cnt - first;
+            switch (rem < 4U ? rem : 4U) {
+                case 1U: planar_group_body<1, true>(W, S, grp, first, h_slots, y_slots, k, rows, -1.0f, accum_scale, wts, r, lane); break;
+                case 2U: planar_group_body<2, true>(W, S, grp, first, h_slots, y_slots, k, rows, -1.0f, accum_scale, wts, r, lane); break;
+                case 3U: planar_group_body<3, true>(W, S, grp, first, h_slots, y_slots, k, rows, -1.0f, accum_scale, wts, r, lane); break;
+                case 4U: planar_group_body<4, true>(W, S, grp, first, h_slots, y_slots, k, rows, -1.0f, accum_scale, wts, r, lane); break;
+            }
         }
     }
 }

@@ -462,7 +462,7 @@ __global__ void k_w1_compacted_batch(rc::CompactLayerView view,
 // and accumulates directly into y[tok_idx[c], r] with scale * tok_wts[c].
 // Zero-LDS: uses precomputed view.alive_grp[] via __ldg for full CU occupancy.
 template <int C>
-__global__ void k_w2_compacted_batch_accum(rc::CompactLayerView view,
+__device__ __forceinline__ void w2_compacted_batch_accum(rc::CompactLayerView view,
                                            std::uint32_t expert_id,
                                            const float* __restrict__ h, // [C, padded]
                                            float* __restrict__ y,       // [BM, L]
@@ -550,6 +550,24 @@ __global__ void k_w2_compacted_batch_accum(rc::CompactLayerView view,
         if (lane == 0) {
             y[std::size_t(tok_idx[c]) * L + r] += scale * tok_wts[c] * v;
         }
+    }
+}
+
+template <int C>
+__global__ __launch_bounds__(kBlockRowsW2 * 32) void k_w2_compacted_batch_accum(rc::CompactLayerView view,
+                                           std::uint32_t expert_id,
+                                           const float* __restrict__ h, // [C, padded]
+                                           float* __restrict__ y,       // [BM, L]
+                                           float scale,
+                                           const unsigned* __restrict__ tok_idx,
+                                           const float* __restrict__ tok_wts) {
+    // Keep both halves in one launch and preserve token update order.
+    if constexpr (C == 8) {
+        w2_compacted_batch_accum<4>(view, expert_id, h, y, scale, tok_idx, tok_wts);
+        const std::size_t offset = 4U * std::size_t(view.meta[expert_id].padded_count);
+        w2_compacted_batch_accum<4>(view, expert_id, h + offset, y, scale, tok_idx + 4, tok_wts + 4);
+    } else {
+        w2_compacted_batch_accum<C>(view, expert_id, h, y, scale, tok_idx, tok_wts);
     }
 }
 
@@ -645,7 +663,7 @@ __device__ __forceinline__ void w1_compacted_group_body(const rc::CompactLayerVi
     }
 }
 
-__global__ void k_w1_compacted_grouped(rc::CompactLayerView view,
+__global__ __launch_bounds__(kBlockRowsW1 * 32) void k_w1_compacted_grouped(rc::CompactLayerView view,
                                        const MoeExpertGroup* __restrict__ groups,
                                        const unsigned* __restrict__ n_groups,
                                        const float* __restrict__ x,
@@ -659,19 +677,15 @@ __global__ void k_w1_compacted_grouped(rc::CompactLayerView view,
         const MoeExpertGroup& grp = groups[gid];
         const rc::ExpertMeta m = view.meta[grp.lid];
         if (k >= m.padded_count) continue;
-        // Chunk in groups of 8 directly via `base` offset (zero local struct copy).
-        for (unsigned base = 0U; base < grp.cnt; base += 8U) {
+        // Limit live accumulators to four tokens per weight pass.
+        for (unsigned base = 0U; base < grp.cnt; base += 4U) {
             const unsigned rem = grp.cnt - base;
-            const unsigned n = rem < 8U ? rem : 8U;
+            const unsigned n = rem < 4U ? rem : 4U;
             switch (n) {
                 case 1U: w1_compacted_group_body<1>(view, m, grp, base, x, h_slots, k, clamp, wid, lane); break;
                 case 2U: w1_compacted_group_body<2>(view, m, grp, base, x, h_slots, k, clamp, wid, lane); break;
                 case 3U: w1_compacted_group_body<3>(view, m, grp, base, x, h_slots, k, clamp, wid, lane); break;
                 case 4U: w1_compacted_group_body<4>(view, m, grp, base, x, h_slots, k, clamp, wid, lane); break;
-                case 5U: w1_compacted_group_body<5>(view, m, grp, base, x, h_slots, k, clamp, wid, lane); break;
-                case 6U: w1_compacted_group_body<6>(view, m, grp, base, x, h_slots, k, clamp, wid, lane); break;
-                case 7U: w1_compacted_group_body<7>(view, m, grp, base, x, h_slots, k, clamp, wid, lane); break;
-                default: w1_compacted_group_body<8>(view, m, grp, base, x, h_slots, k, clamp, wid, lane); break;
             }
         }
     }
@@ -774,7 +788,7 @@ __device__ __forceinline__ void w2_compacted_group_body(const rc::CompactLayerVi
     }
 }
 
-__global__ void k_w2_compacted_grouped(rc::CompactLayerView view,
+__global__ __launch_bounds__(kBlockRowsW2 * 32) void k_w2_compacted_grouped(rc::CompactLayerView view,
                                        const MoeExpertGroup* __restrict__ groups,
                                        const unsigned* __restrict__ n_groups,
                                        const float* __restrict__ h_slots,
@@ -789,19 +803,15 @@ __global__ void k_w2_compacted_grouped(rc::CompactLayerView view,
     for (unsigned gid = blockIdx.y; gid < ng; gid += gridDim.y) {
         const MoeExpertGroup& grp = groups[gid];
         const rc::ExpertMeta m = view.meta[grp.lid];
-        // Chunk in groups of 8 directly via `base` offset (zero local struct copy).
-        for (unsigned base = 0U; base < grp.cnt; base += 8U) {
+        // Limit live accumulators to four tokens per weight pass.
+        for (unsigned base = 0U; base < grp.cnt; base += 4U) {
             const unsigned rem = grp.cnt - base;
-            const unsigned n = rem < 8U ? rem : 8U;
+            const unsigned n = rem < 4U ? rem : 4U;
             switch (n) {
                 case 1U: w2_compacted_group_body<1>(view, m, grp, base, h_slots, y_slots, r, scale, wts, lane); break;
                 case 2U: w2_compacted_group_body<2>(view, m, grp, base, h_slots, y_slots, r, scale, wts, lane); break;
                 case 3U: w2_compacted_group_body<3>(view, m, grp, base, h_slots, y_slots, r, scale, wts, lane); break;
                 case 4U: w2_compacted_group_body<4>(view, m, grp, base, h_slots, y_slots, r, scale, wts, lane); break;
-                case 5U: w2_compacted_group_body<5>(view, m, grp, base, h_slots, y_slots, r, scale, wts, lane); break;
-                case 6U: w2_compacted_group_body<6>(view, m, grp, base, h_slots, y_slots, r, scale, wts, lane); break;
-                case 7U: w2_compacted_group_body<7>(view, m, grp, base, h_slots, y_slots, r, scale, wts, lane); break;
-                default: w2_compacted_group_body<8>(view, m, grp, base, h_slots, y_slots, r, scale, wts, lane); break;
             }
         }
     }
