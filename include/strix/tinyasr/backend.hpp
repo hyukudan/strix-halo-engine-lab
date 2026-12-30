@@ -59,6 +59,7 @@ struct LaunchConfig {
     std::uint32_t shared_bytes = 0;
     void*         stream       = nullptr;
     bool          fp16_output  = false; // Used by INT4 linear to emit FP16 instead of FP32
+    bool          fp16_scales  = false; // True when INT4 scales buffer stores FP16 (TZF native)
 };
 
 // Move-only buffer handle owned by a TinyAsrBackend (or non-owning view when deleter is null).
@@ -138,13 +139,17 @@ struct DeviceBuffer {
 
 // Backend-agnostic execution interface for Zipformer2 Transducer inference.
 //
-// INT4 packing convention for linear_int4:
+// TZF INT4 packing convention for linear_int4:
 //   Each byte in `w_packed` stores two 4-bit weights:
 //     low  nibble (b & 0x0F) -> column 2 * i
 //     high nibble (b >> 4)   -> column 2 * i + 1
-//   If `zeros != nullptr`, dequantized weight is (float(q) - zeros[g]) * scales[g].
+//   Rows are padded to a multiple of `group_size` (64 for TZF native):
+//     padded_k    = ceil(K / group_size) * group_size
+//     row_bytes   = padded_k / 2
+//   (e.g., K=48, group_size=64 -> padded_k=64 -> 32 bytes/row, NOT 24 bytes/row).
 //   If `zeros == nullptr`, symmetric signed offset 8 is used: (float(q) - 8.0f) * scales[g].
-//   `scales` and optional `zeros` have shape [N, ceil(K / group_size)] in FP32.
+//   `scales` has shape [N, ceil(K / group_size)] in FP16 when cfg.fp16_scales == true,
+//   or FP32 when cfg.fp16_scales == false.
 class TinyAsrBackend {
 public:
     virtual ~TinyAsrBackend() = default;
@@ -161,7 +166,7 @@ public:
                             std::size_t bytes, std::size_t src_offset = 0) = 0;
     virtual Status synchronize(void* stream = nullptr) = 0;
 
-    // FP32 linear: y[M, N] = x[M, K] @ w[N, K]^T + bias[N]
+    // FP32 linear (tiled warp-cooperative): y[M, N] = x[M, K] @ w[N, K]^T + bias[N]
     virtual Status linear_fp32(const DeviceBuffer& x,
                                const DeviceBuffer& w,
                                const DeviceBuffer* bias,
@@ -171,8 +176,10 @@ public:
                                std::uint32_t       K,
                                const LaunchConfig& cfg = {}) = 0;
 
-    // INT4 group-dequantized linear: y[M, N] = x[M, K] @ dequant(w_packed)[N, K]^T + bias[N]
-    // Output `y` is FP32 when cfg.fp16_output == false, FP16 (__half / _Float16) when true.
+    // TZF INT4 group-dequantized linear (row-padded to group_size, tiled warp-cooperative):
+    //   y[M, N] = x[M, K] @ dequant(w_packed)[N, K]^T + bias[N]
+    // Output `y` is FP32 when cfg.fp16_output == false, FP16 when true.
+    // Scales are FP16 when cfg.fp16_scales == true (TZF native), FP32 when false.
     virtual Status linear_int4(const DeviceBuffer& x,
                                const DeviceBuffer& w_packed,
                                const DeviceBuffer& scales,
@@ -195,7 +202,7 @@ public:
                              float               eps = 1e-6f,
                              const LaunchConfig& cfg = {}) = 0;
 
-    // Depthwise Conv1d over [T, C] sequence layout followed by SiLU activation.
+    // Legacy depthwise Conv1d over [T, C] sequence layout followed by SiLU activation.
     virtual Status dwconv1d_silu(const DeviceBuffer& x,
                                  const DeviceBuffer& weight,
                                  const DeviceBuffer* bias,
@@ -206,6 +213,27 @@ public:
                                  bool                causal = false,
                                  const LaunchConfig& cfg = {}) = 0;
 
+    // Zipformer2 v9a causal + chunkwise depthwise Conv1d with edge scales and SwooshR (default).
+    // x, y: [B, T, C] contiguous.
+    // causal_weight: [C, k_causal] (left-padded by k_causal - 1).
+    // chunkwise_weight: optional [C, k_chunk] (centered, padded by k_chunk / 2).
+    // chunkwise_scale: optional [2, C, k_chunk] (left/right boundary scales applied as 1 + left + right).
+    // valid_lens: optional [B] uint32 real lengths (padding past valid_lens[b] is zeroed).
+    virtual Status dwconv1d_causal_chunkwise(const DeviceBuffer& x,
+                                             const DeviceBuffer& causal_weight,
+                                             const DeviceBuffer* chunkwise_weight,
+                                             const DeviceBuffer* chunkwise_scale,
+                                             const DeviceBuffer* bias,
+                                             const DeviceBuffer* valid_lens,
+                                             DeviceBuffer&       y,
+                                             std::uint32_t       B,
+                                             std::uint32_t       T,
+                                             std::uint32_t       C,
+                                             std::uint32_t       k_causal,
+                                             std::uint32_t       k_chunk,
+                                             ActivationKind      act = ActivationKind::SwooshR,
+                                             const LaunchConfig& cfg = {}) = 0;
+
     // Elementwise SwooshR / SwooshL / SiLU activation.
     virtual Status activation(const DeviceBuffer& x,
                               DeviceBuffer&       y,
@@ -213,7 +241,42 @@ public:
                               ActivationKind      act = ActivationKind::Silu,
                               const LaunchConfig& cfg = {}) = 0;
 
-    // Multi-head attention with relative position bias.
+    // Split attention step 1 (Zipformer2 reusable weights — NOT Flash-style!):
+    //   Computes A[B, H, T, S] = softmax((q @ k^T) * scale + p, key_mask=-1000).
+    //   q: [B, T, H * qk_dim], k: [B, S, H * qk_dim]
+    //   pos_bias: optional [B, H, T, S] (if pos_bias_batched) or [H, T, S]
+    //   valid_lens: optional [B] uint32 key lengths; positions s >= valid_lens[b] get -1000.0f.
+    //   Note: Zipformer2 uses scale = 1.0f (no 1/sqrt(d) scaling).
+    virtual Status attn_weights(const DeviceBuffer& q,
+                                const DeviceBuffer& k,
+                                const DeviceBuffer* pos_bias,
+                                const DeviceBuffer* valid_lens,
+                                DeviceBuffer&       attn_w,
+                                std::uint32_t       B,
+                                std::uint32_t       H,
+                                std::uint32_t       T,
+                                std::uint32_t       S,
+                                std::uint32_t       qk_dim,
+                                float               scale = 1.0f,
+                                bool                pos_bias_batched = false,
+                                const LaunchConfig& cfg = {}) = 0;
+
+    // Split attention step 2: applies precomputed weights A[B, H, T, S] to V[B, S, active_heads * v_dim].
+    //   Supports distinct v_dim vs qk_dim (e.g. Zipformer2 qk_dim=32, v_dim=12).
+    //   Supports head_offset + active_heads so NLA can reuse head 0 only while SA1/SA2 use all H heads.
+    virtual Status attn_apply(const DeviceBuffer& attn_w,
+                              const DeviceBuffer& v,
+                              DeviceBuffer&       out,
+                              std::uint32_t       B,
+                              std::uint32_t       H,
+                              std::uint32_t       T,
+                              std::uint32_t       S,
+                              std::uint32_t       v_dim,
+                              std::uint32_t       head_offset = 0,
+                              std::uint32_t       active_heads = 0,
+                              const LaunchConfig& cfg = {}) = 0;
+
+    // Multi-head attention with relative position bias (single-batch convenience wrapper).
     // q, k, v, out: [T, num_heads * head_dim]
     // rel_pos_bias: optional [num_heads, T, T]
     virtual Status mha_rel_bias(const DeviceBuffer& q,
@@ -242,7 +305,6 @@ public:
 using BackendFactory = std::unique_ptr<TinyAsrBackend> (*)();
 
 // Portable runtime registration for linked backend libraries (CPU / HIP / CUDA).
-// Allows select_tinyasr_backend() to work cleanly without weak-symbol or link-time coupling.
 namespace detail {
 
 inline BackendFactory& factory_slot(BackendKind kind) noexcept {
@@ -263,23 +325,59 @@ inline bool tinyasr_backend_registered(BackendKind kind) noexcept {
     return detail::factory_slot(kind) != nullptr;
 }
 
-// Forward declarations for optional backend constructors provided by TUs when linked.
+// Explicit backend constructors (P1 #15).
+// Prefer calling these directly (behind STRIX_TINYASR_HAS_HIP / STRIX_TINYASR_HAS_CUDA)
+// instead of relying solely on static registrars that linkers can drop from static archives.
 std::unique_ptr<TinyAsrBackend> make_tinyasr_cpu_backend();
 std::unique_ptr<TinyAsrBackend> make_tinyasr_hip_backend();
 std::unique_ptr<TinyAsrBackend> make_tinyasr_cuda_backend();
 
 // Selects and instantiates a TinyAsrBackend.
 // When `kind == BackendKind::Auto`, prefers HIP -> CUDA -> CPU in that order.
-// Returns nullptr if no matching backend factory is registered.
+// Calls explicit constructors when enabled via STRIX_TINYASR_HAS_* macros, falling back
+// to the runtime registry slot if present.
 inline std::unique_ptr<TinyAsrBackend> select_tinyasr_backend(BackendKind kind = BackendKind::Auto) {
     if (kind == BackendKind::Auto) {
-        if (auto f = detail::factory_slot(BackendKind::Hip))  return f();
+#if defined(STRIX_TINYASR_HAS_HIP)
+        if (auto b = make_tinyasr_hip_backend()) return b;
+#else
+        if (auto f = detail::factory_slot(BackendKind::Hip)) return f();
+#endif
+#if defined(STRIX_TINYASR_HAS_CUDA)
+        if (auto b = make_tinyasr_cuda_backend()) return b;
+#else
         if (auto f = detail::factory_slot(BackendKind::Cuda)) return f();
-        if (auto f = detail::factory_slot(BackendKind::Cpu))  return f();
+#endif
+#if defined(STRIX_TINYASR_HAS_CPU)
+        return make_tinyasr_cpu_backend();
+#else
+        if (auto f = detail::factory_slot(BackendKind::Cpu)) return f();
         return nullptr;
+#endif
     }
-    if (auto f = detail::factory_slot(kind)) {
-        return f();
+    if (kind == BackendKind::Hip) {
+#if defined(STRIX_TINYASR_HAS_HIP)
+        return make_tinyasr_hip_backend();
+#else
+        if (auto f = detail::factory_slot(BackendKind::Hip)) return f();
+        return nullptr;
+#endif
+    }
+    if (kind == BackendKind::Cuda) {
+#if defined(STRIX_TINYASR_HAS_CUDA)
+        return make_tinyasr_cuda_backend();
+#else
+        if (auto f = detail::factory_slot(BackendKind::Cuda)) return f();
+        return nullptr;
+#endif
+    }
+    if (kind == BackendKind::Cpu) {
+#if defined(STRIX_TINYASR_HAS_CPU)
+        return make_tinyasr_cpu_backend();
+#else
+        if (auto f = detail::factory_slot(BackendKind::Cpu)) return f();
+        return nullptr;
+#endif
     }
     return nullptr;
 }
