@@ -104,8 +104,8 @@ struct Runner final : DeviceState::Binding {
     std::unordered_map<RangeKey, Buffer, RangeKeyHash> fixed_cache;
     std::unordered_map<RangeKey, float, RangeKeyHash> scalar_cache;
     std::unordered_map<Bytes, std::array<float2, experts_per_head>> head_scale_cache;
-    // Sparse routed-only expert fetch state (opt-in via STRIX_MAGI2_SPARSE_IO=1 for Tier::disk banks).
-    bool sparse_io = false;
+    // Sparse routed-only expert fetch state (default ON for Tier::disk banks; opt-out via STRIX_MAGI2_SPARSE_IO=0).
+    bool sparse_io = true;
     std::optional<Bytes> active_layer;
     std::vector<unsigned> host_ids;
     std::array<std::vector<unsigned>, router_heads> layer_active;
@@ -325,7 +325,7 @@ struct Runner final : DeviceState::Binding {
         host.resize(cache.host_count);
         const Bytes planned_host = Bytes(cache.host_count) * bytes;
         fixed_budget = ram_budget > planned_host ? (ram_budget - planned_host) : 0;
-        sparse_io = envcfg::flag("STRIX_MAGI2_SPARSE_IO", false);
+        sparse_io = envcfg::flag("STRIX_MAGI2_SPARSE_IO", true);
         if (!j.rank_pack_dir.empty()) pack.open(j.rank_pack_dir / "experts.bin", j.io_unbuffered);
         if (j.stats)
             std::fprintf(stderr,
