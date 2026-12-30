@@ -414,12 +414,16 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     std::unique_ptr<d::DeviceModel> early_model;
     std::unique_ptr<b::DeviceForward> forward_owner;  // single node: driver and resident linear weights
     std::unique_ptr<b::GemmDeviceLinear> linear_owner;
+    const bool fuse_residual = !(a.work.sequence || a.dist) && strix::envcfg::h3_fuse_residual();
+    auto make_linear = [fuse_residual](std::uint32_t rows) {
+        return std::make_unique<b::GemmDeviceLinear>(rows, true, fuse_residual);
+    };
     if(te_alongside) {
         const auto residency_start=std::chrono::steady_clock::now();
         if(a.work.sequence) early_model=std::make_unique<d::DeviceModel>(g,source,50,!a.pair_fc1_fused);
         else {
             forward_owner=std::make_unique<b::DeviceForward>(g);
-            linear_owner=std::make_unique<b::GemmDeviceLinear>(0); // rows set once the text length is known
+            linear_owner=make_linear(0); // rows set once the text length is known
             forward_owner->prepare(source,*linear_owner);
         }
         stage("dit_residency_alongside_te",residency_start);
@@ -557,7 +561,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
                 dist_accel->set_sparse(sp_params);
             }
         } else if(a.eager_prepare) {
-            if(!linear_owner) linear_owner=std::make_unique<b::GemmDeviceLinear>(base_L.seq_len);
+            if(!linear_owner) linear_owner=make_linear(base_L.seq_len);
             forward.prepare(source,*linear_owner);
         }
         d::ForwardTables tables;
@@ -606,7 +610,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
                     rank=std::make_unique<d::DeviceDistRank>(*model,split,d::Role{a.work.sequence?a.rank:0U,a.work.sequence?2U:1U,false},comm.get());
                 }
             } else {
-                if(!linear_owner) linear_owner=std::make_unique<b::GemmDeviceLinear>(L.seq_len);
+                if(!linear_owner) linear_owner=make_linear(L.seq_len);
                 else linear_owner->set_max_rows(L.seq_len);
             }
             text=forward.refine_text(text.data(),text_len,attention);
@@ -670,7 +674,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         std::unique_ptr<b::SparseAccel> sparse;
         if(a.fast_sparse) { sparse=std::make_unique<b::SparseAccel>(0.75F,1,2,"39-42"); b::AccelOptions opt; opt.sparse=sparse.get();forward.set_accel(opt); }
         // fused fc1+SwiGLU where the operand allows (int8_convrot), else fc1+K5
-        if(linear_owner) linear_owner->set_max_rows(L.seq_len); else linear_owner=std::make_unique<b::GemmDeviceLinear>(L.seq_len);
+        if(linear_owner) linear_owner->set_max_rows(L.seq_len); else linear_owner=make_linear(L.seq_len);
         auto& linear=*linear_owner;
         std::unique_ptr<d::DeviceModel> model;
         std::unique_ptr<d::DeviceDistRank> rank;

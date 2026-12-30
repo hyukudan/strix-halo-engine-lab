@@ -1335,6 +1335,7 @@ Removal candidates, not proven dead.
 | `STRIX_H3_CUDA_VAE_RESIDUAL_RMS` | flag | off | unclassified | `docs/models/minimax-h3/README.md` |
 | `STRIX_H3_DEVICE_EULER` | flag | off | unclassified | `docs/models/minimax-h3/decoder-schedules.md` |
 | `STRIX_H3_DIRECT_VT` | flag | off | unclassified | `docs/models/minimax-h3/decoder-schedules.md` |
+| `STRIX_H3_FUSE_RESIDUAL` | flag | off | unclassified | `docs/models/minimax-h3/decoder-schedules.md` |
 | `STRIX_H3_GEMM_BN` | choice | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_H3_GEMM_QUANT_FAST` | text | site | unclassified | `docs/models/minimax-h3/README.md` |
 | `STRIX_H3_GEMM_RASTER_M` | text | site | unclassified | **UNDOCUMENTED** |
