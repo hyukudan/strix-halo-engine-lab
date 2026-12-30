@@ -403,6 +403,63 @@ void test_real_v9a_checkpoint_load_and_forward() {
               << out_T << ", 512] (25 Hz, finite=true)\n";
 }
 
+void test_start_context_and_bad_int4_shape() {
+    // M1: PredictorCache::reset fills first (context_size - 1) entries with -1, last with blank_id.
+    PredictorCache pc;
+    pc.reset(2, 0);
+    CHECK(pc.context.size() == 2);
+    CHECK(pc.context[0] == -1);
+    CHECK(pc.context[1] == 0);
+    pc.reset(1, 5);
+    CHECK(pc.context.size() == 1 && pc.context[0] == 5);
+    pc.reset(3, 7);
+    CHECK(pc.context == (std::vector<int32_t>{-1, -1, 7}));
+
+    // 4.1: Malformed INT4 safetensors shape / scales must be rejected cleanly by load_from_safetensors.
+    TinyAsrModelConfig cfg = make_tiny_config();
+    const int32_t c1 = 8;
+    const int32_t c2 = 32;
+    const int32_t c3 = 128;
+    std::vector<std::vector<float>> dummy_f32;
+    std::vector<SafetensorsWriteEntry> entries;
+    auto push_f32 = [&](const std::string& name, const std::vector<int64_t>& shape) {
+        size_t n = 1;
+        for (int64_t d : shape) n *= static_cast<size_t>(d);
+        dummy_f32.emplace_back(n, 0.0f);
+        entries.push_back({name, TensorDType::F32, shape,
+                           reinterpret_cast<const uint8_t*>(dummy_f32.back().data()),
+                           dummy_f32.back().size() * sizeof(float)});
+    };
+    push_f32("encoder_embed.conv.0.weight", {c1, 1, 3, 3});
+    push_f32("encoder_embed.conv.0.bias", {c1});
+    push_f32("encoder_embed.conv.4.weight", {c2, c1, 3, 3});
+    push_f32("encoder_embed.conv.4.bias", {c2});
+    push_f32("encoder_embed.conv.7.weight", {c3, c2, 3, 3});
+    push_f32("encoder_embed.conv.7.bias", {c3});
+    push_f32("encoder_embed.convnext.depthwise_conv.weight", {c3, 1, 7, 7});
+    push_f32("encoder_embed.convnext.depthwise_conv.bias", {c3});
+    push_f32("encoder_embed.convnext.pointwise_conv1.weight", {c3 * 3, c3, 1, 1});
+    push_f32("encoder_embed.convnext.pointwise_conv1.bias", {c3 * 3});
+    push_f32("encoder_embed.convnext.pointwise_conv2.weight", {c3, c3 * 3, 1, 1});
+    push_f32("encoder_embed.convnext.pointwise_conv2.bias", {c3});
+
+    std::vector<uint8_t> bad_w(16, 0x88);   // 4x4 bytes (far smaller than expected)
+    std::vector<float> bad_s(2, 0.5f);      // fewer scales than rows (would yield gpr == 0)
+    entries.push_back({"encoder_embed.out.weight", TensorDType::U8, {4, 4}, bad_w.data(), bad_w.size()});
+    entries.push_back({"encoder_embed.out.weight.scales", TensorDType::F32, {2},
+                       reinterpret_cast<const uint8_t*>(bad_s.data()), bad_s.size() * sizeof(float)});
+    std::vector<uint8_t> buf;
+    std::string err;
+    CHECK(write_safetensors_buffer(entries, {}, buf, err));
+
+    SafetensorsFile st;
+    CHECK(st.open_buffer(buf.data(), buf.size(), err));
+    TinyAsrWeights weights;
+    CHECK(!weights.load_from_safetensors(st, cfg, err));
+    CHECK(err.find("INT4") != std::string::npos);
+    std::cout << "[PASS] test_start_context_and_bad_int4_shape (err=\"" << err << "\")\n";
+}
+
 } // namespace
 
 int main() {
@@ -412,10 +469,11 @@ int main() {
     test_tokenizer_vocab_txt_and_json();
     test_zipformer_v9a_forward_finiteness_and_predictor_groups();
     test_greedy_vs_beam_equivalence_peaked();
+    test_start_context_and_bad_int4_shape();
     test_real_v9a_checkpoint_load_and_forward();
 
     if (g_failures == 0) {
-        std::cout << "ALL tinyasr_core_tests PASSED (7/7)\n";
+        std::cout << "ALL tinyasr_core_tests PASSED (8/8)\n";
         return 0;
     }
     std::cerr << "tinyasr_core_tests FAILED with " << g_failures << " assertion(s)\n";

@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <unordered_set>
 #include <utility>
 
 namespace strix::tinyasr {
@@ -113,17 +114,17 @@ void BatchScheduler::stop() {
     std::thread to_join;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!running_.load(std::memory_order_acquire) && !worker_.joinable()) {
-            return;
-        }
         stop_requested_ = true;
-        to_join = std::move(worker_);
+        if (worker_.joinable()) {
+            to_join = std::move(worker_);
+        }
     }
     cv_.notify_all();
     if (to_join.joinable()) {
         to_join.join();
     }
 
+    // Drain any remaining queued jobs cleanly (handles both running and never-started schedulers: S3, S4).
     std::vector<std::unique_ptr<PendingJob>> leftover;
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -132,6 +133,7 @@ void BatchScheduler::stop() {
             leftover.push_back(std::move(queue_.front()));
             queue_.pop_front();
         }
+        offline_rr_order_.clear();
         queued_seconds_ = 0.0;
     }
     for (auto& entry : leftover) {
@@ -288,6 +290,46 @@ bool BatchScheduler::cancel(std::uint64_t job_id) {
     return false;
 }
 
+void BatchScheduler::prune_cancelled_unlocked(std::vector<std::unique_ptr<PendingJob>>& cancelled_out) {
+    struct Probe {
+        std::uint64_t job_id;
+        std::function<bool()> fn;
+    };
+    std::vector<Probe> probes;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        probes.reserve(queue_.size());
+        for (const auto& item : queue_) {
+            if (!item->cancelled && item->req.client_gone) {
+                probes.push_back({item->job_id, item->req.client_gone});
+            }
+        }
+    }
+
+    std::unordered_set<std::uint64_t> gone_ids;
+    for (const auto& p : probes) {
+        bool is_gone = false;
+        try {
+            is_gone = p.fn && p.fn();
+        } catch (...) {
+            is_gone = true;
+        }
+        if (is_gone) {
+            gone_ids.insert(p.job_id);
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!gone_ids.empty()) {
+        for (auto& item : queue_) {
+            if (gone_ids.count(item->job_id) != 0U) {
+                item->cancelled = true;
+            }
+        }
+    }
+    prune_cancelled_locked(cancelled_out);
+}
+
 void BatchScheduler::prune_cancelled_locked(std::vector<std::unique_ptr<PendingJob>>& cancelled_out) {
     if (queue_.empty()) return;
     std::deque<std::unique_ptr<PendingJob>> kept;
@@ -295,9 +337,7 @@ void BatchScheduler::prune_cancelled_locked(std::vector<std::unique_ptr<PendingJ
     while (!queue_.empty()) {
         auto item = std::move(queue_.front());
         queue_.pop_front();
-        const bool gone = item->cancelled || (item->req.client_gone && item->req.client_gone());
-        if (gone) {
-            item->cancelled = true;
+        if (item->cancelled) {
             ++jobs_cancelled_;
             cancelled_out.push_back(std::move(item));
         } else {
@@ -331,11 +371,39 @@ std::size_t BatchScheduler::select_seed_index_locked(bool& seed_is_streaming) {
         }
     }
 
-    // 2. Fair round-robin across request_id for offline jobs.
-    if (cfg_.fair_round_robin && n > 1 && last_offline_request_id_ != 0) {
-        for (std::size_t i = 0; i < n; ++i) {
-            if (queue_[i]->req.request_id != last_offline_request_id_) {
-                return i;
+    // 2. True rotating round-robin across request_id for offline jobs (S2).
+    if (cfg_.fair_round_robin && n > 1) {
+        std::unordered_set<std::uint64_t> active_offline;
+        for (const auto& item : queue_) {
+            if (item->req.priority != JobPriority::Streaming) {
+                active_offline.insert(item->req.request_id);
+            }
+        }
+        // Keep only currently queued offline request_ids in the ring.
+        std::deque<std::uint64_t> next_ring;
+        std::unordered_set<std::uint64_t> seen;
+        for (std::uint64_t rid : offline_rr_order_) {
+            if (active_offline.count(rid) != 0U && seen.insert(rid).second) {
+                next_ring.push_back(rid);
+            }
+        }
+        // Append newly arrived offline request_ids in queue order.
+        for (const auto& item : queue_) {
+            if (item->req.priority != JobPriority::Streaming) {
+                const std::uint64_t rid = item->req.request_id;
+                if (seen.insert(rid).second) {
+                    next_ring.push_back(rid);
+                }
+            }
+        }
+        offline_rr_order_ = std::move(next_ring);
+        if (!offline_rr_order_.empty()) {
+            const std::uint64_t target_rid = offline_rr_order_.front();
+            for (std::size_t i = 0; i < n; ++i) {
+                if (queue_[i]->req.priority != JobPriority::Streaming &&
+                    queue_[i]->req.request_id == target_rid) {
+                    return i;
+                }
             }
         }
     }
@@ -399,8 +467,13 @@ std::vector<std::unique_ptr<BatchScheduler::PendingJob>> BatchScheduler::assembl
     double      cur_audio_s     = normalized_duration(seed->req);
     queued_seconds_ = std::max(0.0, queued_seconds_ - cur_audio_s);
 
-    if (!seed_is_streaming) {
-        last_offline_request_id_ = seed->req.request_id;
+    if (!seed_is_streaming && cfg_.fair_round_robin) {
+        const std::uint64_t rid = seed->req.request_id;
+        auto it = std::find(offline_rr_order_.begin(), offline_rr_order_.end(), rid);
+        if (it != offline_rr_order_.end()) {
+            offline_rr_order_.erase(it);
+        }
+        offline_rr_order_.push_back(rid);
     }
 
     batch.push_back(std::move(seed));
@@ -525,7 +598,7 @@ void BatchScheduler::worker_loop() {
                 worker_busy_ = false;
                 cv_.wait(lock);
             }
-            if (stop_requested_ && queue_.empty()) {
+            if (stop_requested_) {
                 worker_busy_ = false;
                 break;
             }
@@ -558,7 +631,21 @@ void BatchScheduler::worker_loop() {
                 }
             }
 
-            prune_cancelled_locked(cancelled);
+            if (stop_requested_) {
+                worker_busy_ = false;
+                break;
+            }
+        }
+
+        // S6: evaluate client_gone() predicates outside mu_.
+        prune_cancelled_unlocked(cancelled);
+
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            if (stop_requested_) {
+                worker_busy_ = false;
+                break;
+            }
             if (queue_.empty()) {
                 worker_busy_ = false;
                 lock.unlock();
@@ -579,9 +666,30 @@ void BatchScheduler::worker_loop() {
         const auto t0 = Clock::now();
         BatchExecutionResult exec_res;
         if (exec_copy) {
-            exec_res = exec_copy(batch);
+            try {
+                exec_res = exec_copy(batch);
+            } catch (const std::exception& e) {
+                // S1: catch executor exceptions instead of calling std::terminate.
+                exec_res.status = BatchStatus::Error;
+                exec_res.error  = std::string("executor exception: ") + e.what();
+                exec_res.outputs.clear();
+            } catch (...) {
+                exec_res.status = BatchStatus::Error;
+                exec_res.error  = "unknown executor exception";
+                exec_res.outputs.clear();
+            }
         } else {
             exec_res.status = BatchStatus::Ok;
+        }
+        // S5: executor returning non-empty outputs with wrong count -> Error.
+        if (exec_res.status == BatchStatus::Ok &&
+            !exec_res.outputs.empty() &&
+            exec_res.outputs.size() != entries.size()) {
+            exec_res.status = BatchStatus::Error;
+            exec_res.error  = "executor output count mismatch: got " +
+                              std::to_string(exec_res.outputs.size()) +
+                              ", expected " + std::to_string(entries.size());
+            exec_res.outputs.clear();
         }
         const auto t1 = Clock::now();
         const double exec_ms = elapsed_ms(t0, t1);
@@ -648,9 +756,11 @@ std::optional<DispatchedBatch> BatchScheduler::pop_next_batch_for_test() {
     std::vector<std::unique_ptr<PendingJob>> entries;
     Clock::time_point now;
 
+    // S6: evaluate client_gone() predicates outside mu_.
+    prune_cancelled_unlocked(cancelled);
+
     {
         std::unique_lock<std::mutex> lock(mu_);
-        prune_cancelled_locked(cancelled);
         if (queue_.empty()) {
             lock.unlock();
             resolve_cancelled(cancelled);
@@ -875,7 +985,27 @@ public:
                                      std::uint32_t       k_causal,
                                      std::uint32_t       k_chunk,
                                      ActivationKind      act,
-                                     const LaunchConfig& /*cfg*/) override {
+                                     const LaunchConfig& cfg) override {
+        return dwconv1d_causal_chunkwise_with_bias(
+            x, causal_weight, chunkwise_weight, chunkwise_scale, bias, nullptr, valid_lens,
+            y, B, T, C, k_causal, k_chunk, act, cfg);
+    }
+
+    Status dwconv1d_causal_chunkwise_with_bias(const DeviceBuffer& x,
+                                               const DeviceBuffer& causal_weight,
+                                               const DeviceBuffer* chunkwise_weight,
+                                               const DeviceBuffer* chunkwise_scale,
+                                               const DeviceBuffer* causal_bias,
+                                               const DeviceBuffer* chunk_bias,
+                                               const DeviceBuffer* valid_lens,
+                                               DeviceBuffer&       y,
+                                               std::uint32_t       B,
+                                               std::uint32_t       T,
+                                               std::uint32_t       C,
+                                               std::uint32_t       k_causal,
+                                               std::uint32_t       k_chunk,
+                                               ActivationKind      act,
+                                               const LaunchConfig& /*cfg*/) override {
         if (!x.valid() || !causal_weight.valid() || !y.valid()) {
             return Status::error("TinyAsrCpuBackend::dwconv1d_causal_chunkwise: invalid buffer");
         }
@@ -883,7 +1013,8 @@ public:
         const float* cw  = causal_weight.as<float>();
         const float* kw  = (chunkwise_weight && chunkwise_weight->valid()) ? chunkwise_weight->as<float>() : nullptr;
         const float* ks  = (chunkwise_scale && chunkwise_scale->valid()) ? chunkwise_scale->as<float>() : nullptr;
-        const float* bp  = (bias && bias->valid()) ? bias->as<float>() : nullptr;
+        const float* bp  = (causal_bias && causal_bias->valid()) ? causal_bias->as<float>() : nullptr;
+        const float* cbp = (chunk_bias && chunk_bias->valid()) ? chunk_bias->as<float>() : nullptr;
         const auto*  vl  = (valid_lens && valid_lens->valid()) ? valid_lens->as<std::uint32_t>() : nullptr;
         float* yp = y.as<float>();
 
@@ -907,24 +1038,28 @@ public:
                             acc += xp[b_off + static_cast<std::size_t>(st) * C + c] * cw[static_cast<std::size_t>(c) * k_causal + k];
                         }
                     }
-                    // Chunkwise depthwise conv + edge scales [2, C, k_chunk]
+                    // Chunkwise depthwise conv + edge scales matching scaling.py:642-702:
+                    //   (chunk_conv + chunk_bias) * (1 + left[t] + right[k_chunk - (L - t)]) + causal_acc
                     if (kw && k_chunk > 0) {
-                        float left_edge  = 0.0f;
-                        float right_edge = 0.0f;
-                        float c_acc      = 0.0f;
+                        float c_acc = cbp ? cbp[c] : 0.0f;
                         const std::size_t w_off = static_cast<std::size_t>(c) * k_chunk;
                         const std::size_t r_off = static_cast<std::size_t>(C) * k_chunk;
                         for (std::uint32_t k = 0; k < k_chunk; ++k) {
                             const std::int32_t st = static_cast<std::int32_t>(t) - pad_chunk + static_cast<std::int32_t>(k);
-                            if (st < 0) {
-                                if (ks) left_edge += ks[w_off + k];
-                            } else if (static_cast<std::uint32_t>(st) >= L) {
-                                if (ks) right_edge += ks[r_off + w_off + k];
-                            } else {
+                            if (st >= 0 && static_cast<std::uint32_t>(st) < L) {
                                 c_acc += xp[b_off + static_cast<std::size_t>(st) * C + c] * kw[w_off + k];
                             }
                         }
-                        acc += c_acc * (1.0f + left_edge + right_edge);
+                        float edge = 1.0f;
+                        if (ks) {
+                            if (t < k_chunk) {
+                                edge += ks[w_off + t];
+                            }
+                            if ((L - t) <= k_chunk) {
+                                edge += ks[r_off + w_off + (k_chunk - (L - t))];
+                            }
+                        }
+                        acc += c_acc * edge;
                     }
                     yp[b_off + static_cast<std::size_t>(t) * C + c] = host_eval_activation(acc, act);
                 }

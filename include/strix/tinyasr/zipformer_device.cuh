@@ -273,7 +273,8 @@ void dwconv1d_causal_chunkwise_kernel(const float* __restrict__         x,
                                       std::uint32_t                     C,
                                       std::uint32_t                     k_causal,
                                       std::uint32_t                     k_chunk,
-                                      std::uint32_t                     act) {
+                                      std::uint32_t                     act,
+                                      const float* __restrict__         chunk_bias = nullptr) {
     const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     const std::uint32_t t = blockIdx.y;
     const std::uint32_t b = blockIdx.z;
@@ -304,27 +305,32 @@ void dwconv1d_causal_chunkwise_kernel(const float* __restrict__         x,
         }
     }
 
-    // 2. Chunkwise centered depthwise conv with left/right edge scales: (1 + left + right).
+    // 2. Chunkwise centered depthwise conv with left/right edge scales matching scaling.py:642-702:
+    //    acc = (causal_conv + causal_bias) + (chunk_conv + chunk_bias) * edge
+    //    edge = 1.0 + (left[t] if t < k_chunk) + (right[k_chunk - (L - t)] if L - t <= k_chunk)
     if (chunkwise_weight && k_chunk > 0U) {
         const std::int32_t pad_half = static_cast<std::int32_t>(k_chunk >> 1);
         const std::size_t  w_off    = static_cast<std::size_t>(c) * k_chunk;
         const std::size_t  r_off    = static_cast<std::size_t>(C) * k_chunk;
-        float c_acc      = 0.0f;
-        float left_edge  = 0.0f;
-        float right_edge = 0.0f;
+        float c_acc = chunk_bias ? chunk_bias[c] : 0.0f;
 
         for (std::uint32_t k = 0; k < k_chunk; ++k) {
             const std::int32_t src_t = static_cast<std::int32_t>(t) - pad_half + static_cast<std::int32_t>(k);
-            if (src_t < 0) {
-                if (chunkwise_scale) left_edge += chunkwise_scale[w_off + k];
-            } else if (static_cast<std::uint32_t>(src_t) >= L) {
-                if (chunkwise_scale) right_edge += chunkwise_scale[r_off + w_off + k];
-            } else {
+            if (src_t >= 0 && static_cast<std::uint32_t>(src_t) < L) {
                 c_acc = fmaf(x[b_off + static_cast<std::size_t>(src_t) * C + c],
                              chunkwise_weight[w_off + k], c_acc);
             }
         }
-        acc += c_acc * (1.0f + left_edge + right_edge);
+        float edge = 1.0f;
+        if (chunkwise_scale) {
+            if (t < k_chunk) {
+                edge += chunkwise_scale[w_off + t];
+            }
+            if ((L - t) <= k_chunk) {
+                edge += chunkwise_scale[r_off + w_off + (k_chunk - (L - t))];
+            }
+        }
+        acc = fmaf(c_acc, edge, acc);
     }
 
     y[out_i] = eval_activation(acc, act);
@@ -395,19 +401,14 @@ void attn_weights_kernel(const float* __restrict__         q,
             if (p_row) dot += p_row[s];
             score = dot;
         }
-        if (lane == 0U) {
+        if ((s & 31U) == lane) {
             a_row[s] = score;
         }
         if (score > max_score) max_score = score;
     }
 
-    // Ensure lane 0's global stores to a_row are visible to all lanes in this wave/warp.
-#if defined(__CUDACC__)
-    __syncwarp();
-#elif defined(__HIPCC__)
-    __builtin_amdgcn_s_waitcnt(0);
-    __threadfence_block();
-#endif
+    // Each lane reads back only the positions s it wrote (s & 31 == lane),
+    // so no cross-lane fence or s_waitcnt(0) is required before Pass 2.
 
     // Pass 2: warp-cooperative softmax normalization over S.
     float denom = 0.0f;

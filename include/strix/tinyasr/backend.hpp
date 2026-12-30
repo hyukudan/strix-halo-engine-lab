@@ -218,7 +218,7 @@ public:
     // x, y: [B, T, C] contiguous.
     // causal_weight: [C, k_causal] (left-padded by k_causal - 1).
     // chunkwise_weight: optional [C, k_chunk] (centered, padded by k_chunk / 2).
-    // chunkwise_scale: optional [2, C, k_chunk] (left/right boundary scales applied as 1 + left + right).
+    // chunkwise_scale: optional [2, C, k_chunk] (left[t] if t < k_chunk, right[k_chunk-(L-t)] if L-t <= k_chunk).
     // valid_lens: optional [B] uint32 real lengths (padding past valid_lens[b] is zeroed).
     virtual Status dwconv1d_causal_chunkwise(const DeviceBuffer& x,
                                              const DeviceBuffer& causal_weight,
@@ -234,6 +234,32 @@ public:
                                              std::uint32_t       k_chunk,
                                              ActivationKind      act = ActivationKind::SwooshR,
                                              const LaunchConfig& cfg = {}) = 0;
+
+    // Extended causal + chunkwise Conv1d accepting separate causal_bias and chunk_bias
+    // per scaling.py:642-702: (chunk_conv + chunk_bias) * edge + (causal_conv + causal_bias).
+    virtual Status dwconv1d_causal_chunkwise_with_bias(const DeviceBuffer& x,
+                                                       const DeviceBuffer& causal_weight,
+                                                       const DeviceBuffer* chunkwise_weight,
+                                                       const DeviceBuffer* chunkwise_scale,
+                                                       const DeviceBuffer* causal_bias,
+                                                       const DeviceBuffer* chunk_bias,
+                                                       const DeviceBuffer* valid_lens,
+                                                       DeviceBuffer&       y,
+                                                       std::uint32_t       B,
+                                                       std::uint32_t       T,
+                                                       std::uint32_t       C,
+                                                       std::uint32_t       k_causal,
+                                                       std::uint32_t       k_chunk,
+                                                       ActivationKind      act = ActivationKind::SwooshR,
+                                                       const LaunchConfig& cfg = {}) {
+        if (chunk_bias && chunk_bias->valid()) {
+            return Status::error(
+                "TinyAsrBackend::dwconv1d_causal_chunkwise_with_bias: chunk_bias not supported by backend");
+        }
+        return dwconv1d_causal_chunkwise(
+            x, causal_weight, chunkwise_weight, chunkwise_scale, causal_bias, valid_lens,
+            y, B, T, C, k_causal, k_chunk, act, cfg);
+    }
 
     // Elementwise SwooshR / SwooshL / SiLU activation.
     virtual Status activation(const DeviceBuffer& x,
@@ -333,23 +359,33 @@ std::unique_ptr<TinyAsrBackend> make_tinyasr_cpu_backend();
 std::unique_ptr<TinyAsrBackend> make_tinyasr_hip_backend();
 std::unique_ptr<TinyAsrBackend> make_tinyasr_cuda_backend();
 
+#ifndef STRIX_TINYASR_HAS_HIP
+#define STRIX_TINYASR_HAS_HIP 0
+#endif
+#ifndef STRIX_TINYASR_HAS_CUDA
+#define STRIX_TINYASR_HAS_CUDA 0
+#endif
+#ifndef STRIX_TINYASR_HAS_CPU
+#define STRIX_TINYASR_HAS_CPU 0
+#endif
+
 // Selects and instantiates a TinyAsrBackend.
 // When `kind == BackendKind::Auto`, prefers HIP -> CUDA -> CPU in that order.
 // Calls explicit constructors when enabled via STRIX_TINYASR_HAS_* macros, falling back
 // to the runtime registry slot if present.
 inline std::unique_ptr<TinyAsrBackend> select_tinyasr_backend(BackendKind kind = BackendKind::Auto) {
     if (kind == BackendKind::Auto) {
-#if defined(STRIX_TINYASR_HAS_HIP)
+#if STRIX_TINYASR_HAS_HIP
         if (auto b = make_tinyasr_hip_backend()) return b;
 #else
         if (auto f = detail::factory_slot(BackendKind::Hip)) return f();
 #endif
-#if defined(STRIX_TINYASR_HAS_CUDA)
+#if STRIX_TINYASR_HAS_CUDA
         if (auto b = make_tinyasr_cuda_backend()) return b;
 #else
         if (auto f = detail::factory_slot(BackendKind::Cuda)) return f();
 #endif
-#if defined(STRIX_TINYASR_HAS_CPU)
+#if STRIX_TINYASR_HAS_CPU
         return make_tinyasr_cpu_backend();
 #else
         if (auto f = detail::factory_slot(BackendKind::Cpu)) return f();
@@ -357,7 +393,7 @@ inline std::unique_ptr<TinyAsrBackend> select_tinyasr_backend(BackendKind kind =
 #endif
     }
     if (kind == BackendKind::Hip) {
-#if defined(STRIX_TINYASR_HAS_HIP)
+#if STRIX_TINYASR_HAS_HIP
         return make_tinyasr_hip_backend();
 #else
         if (auto f = detail::factory_slot(BackendKind::Hip)) return f();
@@ -365,7 +401,7 @@ inline std::unique_ptr<TinyAsrBackend> select_tinyasr_backend(BackendKind kind =
 #endif
     }
     if (kind == BackendKind::Cuda) {
-#if defined(STRIX_TINYASR_HAS_CUDA)
+#if STRIX_TINYASR_HAS_CUDA
         return make_tinyasr_cuda_backend();
 #else
         if (auto f = detail::factory_slot(BackendKind::Cuda)) return f();
@@ -373,7 +409,7 @@ inline std::unique_ptr<TinyAsrBackend> select_tinyasr_backend(BackendKind kind =
 #endif
     }
     if (kind == BackendKind::Cpu) {
-#if defined(STRIX_TINYASR_HAS_CPU)
+#if STRIX_TINYASR_HAS_CPU
         return make_tinyasr_cpu_backend();
 #else
         if (auto f = detail::factory_slot(BackendKind::Cpu)) return f();

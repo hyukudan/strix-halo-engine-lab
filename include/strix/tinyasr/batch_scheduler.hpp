@@ -240,6 +240,8 @@ private:
 
     // Must be called with mu_ held.
     void prune_cancelled_locked(std::vector<std::unique_ptr<PendingJob>>& cancelled_out);
+    // Evaluates cooperative client_gone() predicates WITHOUT holding mu_ (S6).
+    void prune_cancelled_unlocked(std::vector<std::unique_ptr<PendingJob>>& cancelled_out);
     std::size_t select_seed_index_locked(bool& seed_is_streaming);
     bool can_add_to_bucket_locked(std::size_t cur_count,
                                   std::size_t cur_max_len,
@@ -267,7 +269,7 @@ private:
     std::size_t in_flight_jobs_ = 0;
 
     std::uint64_t next_job_id_ = 1;
-    std::uint64_t last_offline_request_id_ = 0;
+    std::deque<std::uint64_t> offline_rr_order_;
 
     // Worker lifecycle state.
     std::atomic<bool> running_{false};

@@ -362,6 +362,244 @@ void test_cpu_backend_tzf_split_attn_and_conv() {
     std::printf("[PASS] test_cpu_backend_tzf_split_attn_and_conv\n");
 }
 
+void test_conv_chunkwise_edge_scales_and_dual_bias() {
+    auto backend = make_tinyasr_cpu_backend();
+    CHECK(backend != nullptr);
+
+    constexpr std::uint32_t B = 2, T = 9, C = 3, K_CAUSAL = 3, K_CHUNK = 5;
+    const std::vector<std::uint32_t> vl = {9U, 6U};  // test both full and shorter-than-T stream
+
+    auto det = [](std::size_t idx, float scale) {
+        return std::sin(static_cast<float>(idx) * 0.73f + 0.31f) * scale;
+    };
+
+    std::vector<float> x(B * T * C);
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = det(i + 1, 1.3f);
+    std::vector<float> cw(C * K_CAUSAL);
+    for (std::size_t i = 0; i < cw.size(); ++i) cw[i] = det(i + 101, 0.4f);
+    std::vector<float> kw(C * K_CHUNK);
+    for (std::size_t i = 0; i < kw.size(); ++i) kw[i] = det(i + 201, 0.35f);
+    std::vector<float> ks(2 * C * K_CHUNK);
+    for (std::size_t i = 0; i < ks.size(); ++i) ks[i] = det(i + 301, 0.5f);
+    std::vector<float> cb(C), kb(C);
+    for (std::size_t c = 0; c < C; ++c) {
+        cb[c] = det(c + 401, 0.6f);
+        kb[c] = det(c + 501, 0.8f);
+    }
+
+    DeviceBuffer dx, dcw, dkw, dks, dcb, dkb, dvl, dy;
+    CHECK(backend->allocate(x.size() * sizeof(float), dx).ok);
+    CHECK(backend->allocate(cw.size() * sizeof(float), dcw).ok);
+    CHECK(backend->allocate(kw.size() * sizeof(float), dkw).ok);
+    CHECK(backend->allocate(ks.size() * sizeof(float), dks).ok);
+    CHECK(backend->allocate(cb.size() * sizeof(float), dcb).ok);
+    CHECK(backend->allocate(kb.size() * sizeof(float), dkb).ok);
+    CHECK(backend->allocate(vl.size() * sizeof(std::uint32_t), dvl).ok);
+    CHECK(backend->allocate(x.size() * sizeof(float), dy).ok);
+
+    CHECK(backend->upload(x.data(), dx, x.size() * sizeof(float)).ok);
+    CHECK(backend->upload(cw.data(), dcw, cw.size() * sizeof(float)).ok);
+    CHECK(backend->upload(kw.data(), dkw, kw.size() * sizeof(float)).ok);
+    CHECK(backend->upload(ks.data(), dks, ks.size() * sizeof(float)).ok);
+    CHECK(backend->upload(cb.data(), dcb, cb.size() * sizeof(float)).ok);
+    CHECK(backend->upload(kb.data(), dkb, kb.size() * sizeof(float)).ok);
+    CHECK(backend->upload(vl.data(), dvl, vl.size() * sizeof(std::uint32_t)).ok);
+
+    CHECK(backend->dwconv1d_causal_chunkwise_with_bias(
+        dx, dcw, &dkw, &dks, &dcb, &dkb, &dvl, dy,
+        B, T, C, K_CAUSAL, K_CHUNK, ActivationKind::SwooshR).ok);
+
+    std::vector<float> y(B * T * C, 0.0f);
+    CHECK(backend->download(dy, y.data(), y.size() * sizeof(float)).ok);
+
+    // Exact reference per scaling.py:642-702
+    const auto swooshr = [](float v) {
+        const float z = v - 1.0f;
+        const float sp = (z > 20.0f) ? z : std::log1p(std::exp(z));
+        return sp - 0.08f * v - 0.313261687f;
+    };
+    const std::int32_t pad_causal = static_cast<std::int32_t>(K_CAUSAL - 1U);
+    const std::int32_t pad_chunk  = static_cast<std::int32_t>(K_CHUNK / 2U);
+    float max_diff = 0.0f;
+    for (std::uint32_t b = 0; b < B; ++b) {
+        const std::uint32_t L = vl[b];
+        const std::size_t b_off = static_cast<std::size_t>(b) * T * C;
+        for (std::uint32_t t = 0; t < T; ++t) {
+            for (std::uint32_t c = 0; c < C; ++c) {
+                float expected = 0.0f;
+                if (t < L) {
+                    float acc_causal = cb[c];
+                    for (std::uint32_t k = 0; k < K_CAUSAL; ++k) {
+                        const std::int32_t st = static_cast<std::int32_t>(t) - pad_causal + static_cast<std::int32_t>(k);
+                        if (st >= 0 && static_cast<std::uint32_t>(st) < L) {
+                            acc_causal += x[b_off + static_cast<std::size_t>(st) * C + c] * cw[c * K_CAUSAL + k];
+                        }
+                    }
+                    float acc_chunk = kb[c];
+                    for (std::uint32_t k = 0; k < K_CHUNK; ++k) {
+                        const std::int32_t st = static_cast<std::int32_t>(t) - pad_chunk + static_cast<std::int32_t>(k);
+                        if (st >= 0 && static_cast<std::uint32_t>(st) < L) {
+                            acc_chunk += x[b_off + static_cast<std::size_t>(st) * C + c] * kw[c * K_CHUNK + k];
+                        }
+                    }
+                    float edge = 1.0f;
+                    if (t < K_CHUNK) edge += ks[c * K_CHUNK + t];
+                    if ((L - t) <= K_CHUNK) edge += ks[C * K_CHUNK + c * K_CHUNK + (K_CHUNK - (L - t))];
+                    expected = swooshr(acc_causal + acc_chunk * edge);
+                }
+                const float diff = std::fabs(y[b_off + static_cast<std::size_t>(t) * C + c] - expected);
+                if (diff > max_diff) max_diff = diff;
+                CHECK(diff < 1e-5f);
+            }
+        }
+    }
+    std::printf("[PASS] test_conv_chunkwise_edge_scales_and_dual_bias (max_diff=%.2e)\n", max_diff);
+}
+
+void test_scheduler_s1_to_s6() {
+    // S1: executor exception resolves batch as Error (no std::terminate).
+    {
+        BatchScheduler sched({}, [](const DispatchedBatch&) -> BatchExecutionResult {
+            throw std::runtime_error("boom");
+        });
+        sched.start();
+        BatchJobRequest r;
+        r.request_id = 1;
+        r.num_frames = 10;
+        auto h = sched.submit(r);
+        auto res = h.future.get();
+        CHECK(res.status == BatchStatus::Error);
+        CHECK(res.error.find("boom") != std::string::npos);
+        sched.stop();
+    }
+
+    // S2: true rotating round-robin across 4 requests.
+    {
+        BatchSchedulerConfig cfg;
+        cfg.max_batch = 1;
+        cfg.fair_round_robin = true;
+        cfg.prioritize_streaming = false;
+        BatchScheduler sched(cfg);
+        for (std::uint64_t rid = 1; rid <= 4; ++rid) {
+            for (int k = 0; k < 2; ++k) {
+                BatchJobRequest r;
+                r.request_id = rid;
+                r.num_frames = 100;
+                CHECK(sched.submit(r).accepted());
+            }
+        }
+        std::vector<std::uint64_t> order;
+        while (auto b = sched.pop_next_batch_for_test()) {
+            CHECK(b->jobs.size() == 1);
+            order.push_back(b->jobs[0].request_id);
+        }
+        const std::vector<std::uint64_t> expected = {1, 2, 3, 4, 1, 2, 3, 4};
+        CHECK(order == expected);
+    }
+
+    // S3: stop() breaks out promptly and resolves remaining queued jobs as Stopped.
+    {
+        std::atomic<int> executed{0};
+        std::atomic<bool> started_first{false};
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool release_first = false;
+
+        BatchSchedulerConfig cfg;
+        cfg.max_batch = 1;
+        cfg.max_wait_ms = 0;
+        BatchScheduler sched(cfg, [&](const DispatchedBatch&) -> BatchExecutionResult {
+            if (executed.fetch_add(1) == 0) {
+                started_first.store(true);
+                std::unique_lock<std::mutex> lk(gate_mu);
+                gate_cv.wait(lk, [&]() { return release_first; });
+            }
+            return BatchExecutionResult{};
+        });
+        sched.start();
+        std::vector<SubmitHandle> hs;
+        for (int i = 0; i < 6; ++i) {
+            BatchJobRequest r;
+            r.request_id = static_cast<std::uint64_t>(i + 1);
+            r.num_frames = 50;
+            hs.push_back(sched.submit(r));
+        }
+        while (!started_first.load()) std::this_thread::yield();
+        auto stopper = std::thread([&]() { sched.stop(); });
+        // Give stop() a moment to set stop_requested_ before releasing job 0.
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        {
+            std::lock_guard<std::mutex> lk(gate_mu);
+            release_first = true;
+        }
+        gate_cv.notify_all();
+        stopper.join();
+
+        int stopped_count = 0;
+        for (auto& h : hs) {
+            if (h.future.get().status == BatchStatus::Stopped) ++stopped_count;
+        }
+        CHECK(executed.load() == 1);
+        CHECK(stopped_count == 5);
+    }
+
+    // S4: never-started scheduler destroyed with queued jobs resolves futures as Stopped.
+    {
+        std::future<BatchJobResult> fut;
+        {
+            BatchScheduler sched;
+            BatchJobRequest r;
+            r.request_id = 7;
+            r.num_frames = 25;
+            auto h = sched.submit(r);
+            CHECK(h.accepted());
+            fut = std::move(h.future);
+        }
+        CHECK(fut.get().status == BatchStatus::Stopped);
+    }
+
+    // S5: executor returning fewer outputs than batch size resolves as Error.
+    {
+        BatchSchedulerConfig cfg;
+        cfg.max_batch = 2;
+        cfg.max_wait_ms = 50;
+        BatchScheduler sched(cfg, [](const DispatchedBatch&) -> BatchExecutionResult {
+            BatchExecutionResult r;
+            r.status = BatchStatus::Ok;
+            r.outputs.resize(1);  // mismatch when batch has 2 jobs
+            return r;
+        });
+        BatchJobRequest r1, r2;
+        r1.request_id = 1; r1.num_frames = 100;
+        r2.request_id = 2; r2.num_frames = 100;
+        auto h1 = sched.submit(r1);
+        auto h2 = sched.submit(r2);
+        sched.start();
+        CHECK(h1.future.get().status == BatchStatus::Error);
+        CHECK(h2.future.get().status == BatchStatus::Error);
+        sched.stop();
+    }
+
+    // S6: client_gone() may safely call scheduler.metrics() without deadlocking.
+    {
+        BatchScheduler sched;
+        BatchJobRequest r;
+        r.request_id = 1;
+        r.num_frames = 10;
+        r.client_gone = [&]() {
+            (void)sched.metrics();
+            return false;
+        };
+        auto h = sched.submit(r);
+        CHECK(h.accepted());
+        auto b = sched.pop_next_batch_for_test();
+        CHECK(b.has_value());
+        CHECK(h.future.get().status == BatchStatus::Ok);
+    }
+
+    std::printf("[PASS] test_scheduler_s1_to_s6\n");
+}
+
 }  // namespace
 
 int main() {
@@ -370,6 +608,8 @@ int main() {
     test_streaming_priority_and_fairness();
     test_backpressure_and_cancellation();
     test_cpu_backend_tzf_split_attn_and_conv();
+    test_conv_chunkwise_edge_scales_and_dual_bias();
+    test_scheduler_s1_to_s6();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED with %d error(s)\n", g_failures);
