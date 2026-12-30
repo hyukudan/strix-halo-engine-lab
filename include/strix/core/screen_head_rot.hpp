@@ -12,9 +12,34 @@ inline constexpr unsigned width = 3072, rows = 262144, limit = 65536;
 inline constexpr unsigned tile = 256, shards = rows / 1024;
 inline constexpr unsigned waves = tile / 32, partials = limit / waves;
 static_assert(partials * waves == limit && rows % limit == 0 && shards <= partials);
+inline constexpr unsigned default_prefix = 2048U;
 inline constexpr float damping = 0.3f;
 
-template<unsigned Width = width, unsigned Rows = rows, unsigned PrefixBits = 2048>
+// Canonical ROT prefix width shared by all model bindings and capability resolution.
+// Matches Nano (3072 -> 2048), Qwen3.5 (5120 -> 2048), and Flash (5632 -> 2048).
+// For narrower hidden widths (<= 2048), falls back to the largest 32-aligned two-thirds prefix < width.
+[[nodiscard]] constexpr unsigned default_prefix_bits(unsigned w) noexcept {
+    if (w < 64U || (w % 32U) != 0U) return 0U;
+    if (w > default_prefix) return default_prefix;
+    const unsigned two_thirds = ((w * 2U) / 3U) & ~31U;
+    if (two_thirds == 0U) return 32U;
+    return two_thirds >= w ? w - 32U : two_thirds;
+}
+
+// Host-callable constexpr shape admission matching Config<Width, Rows, Prefix> and TiledIu4Head<Width, Rows>.
+[[nodiscard]] constexpr bool admits_tiled_iu4_shape(unsigned w, unsigned r, unsigned prefix_bits = 0U) noexcept {
+    if (w < 64U || (w % 64U) != 0U) return false;
+    const unsigned words = w / 32U;
+    if (words > tile) return false;
+    if (r == 0U || (r % 16U) != 0U) return false;
+    if (r > 0xffffffffU / words) return false;
+    const unsigned pb = prefix_bits != 0U ? prefix_bits : default_prefix_bits(w);
+    if (pb == 0U || pb >= w || (pb % 32U) != 0U) return false;
+    const unsigned probes = (r + 1023U) / 1024U;
+    return probes <= partials;
+}
+
+template<unsigned Width = width, unsigned Rows = rows, unsigned PrefixBits = default_prefix>
 struct Config {
     static_assert(Width >= 64 && Width % 32 == 0);
     static_assert(PrefixBits && PrefixBits < Width && PrefixBits % 32 == 0);

@@ -17,10 +17,11 @@ namespace strix::qwen35 {
 struct Qwen35RotHead {
     static constexpr unsigned width = model::narrow<unsigned>(model_data::qwen3_8_27b::dims::hidden);
     static constexpr unsigned vocab = model::narrow<unsigned>(model_data::qwen3_8_27b::dims::vocab);
-    static constexpr unsigned prefix = 2048U;
+    static constexpr unsigned prefix = core::screen_head_rot::default_prefix_bits(width);
     static constexpr unsigned iu4_fmt = gguf::type_strix_iu4_g64;
 
-    static_assert(width == 5120U && vocab == 248320U);
+    static_assert(width == 5120U && vocab == 248320U && prefix == 2048U);
+    static_assert(core::screen_head_rot::admits_tiled_iu4_shape(width, vocab, prefix));
 
     using Config = core::screen_head_rot::Config<width, vocab, prefix>;
     using Split = core::screen_head_rot::Split<prefix, width, vocab>;
