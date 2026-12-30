@@ -232,8 +232,8 @@ inline bool attn_split_merge_share() {
     return enabled;
 }
 
-inline bool nano_dsa_selected_64() {
-    return envcfg::flag("STRIX_NANO_DSA_SELECTED_64", false, EnvFlagMatch::exact);
+inline bool nano_dsa_selected_64(bool default_on = false) {
+    return envcfg::flag("STRIX_NANO_DSA_SELECTED_64", default_on, EnvFlagMatch::exact);
 }
 
 inline bool nano_ep2_graph_t8() {
@@ -290,8 +290,8 @@ inline bool nano_gdp_decode_wave_norm() {
     return flag("STRIX_NANO_GDP_DECODE_WAVE_NORM", false);
 }
 
-inline bool nano_gdp6_epilogue() {
-    return envcfg::flag("STRIX_NANO_GDP6_EPILOGUE", false);
+inline bool nano_gdp6_epilogue(bool default_on = false) {
+    return envcfg::flag("STRIX_NANO_GDP6_EPILOGUE", default_on);
 }
 
 inline bool nano_gdp_fused() {

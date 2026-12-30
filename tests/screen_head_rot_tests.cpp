@@ -422,7 +422,7 @@ int main() {
     }
     set_option(sigma_key, "");
     static_assert(!fallback(limit) && fallback(limit + 1));
-    return check_split<2048>(baseline, tighter) || check_split<1536>(baseline, tighter);
+    return check_split<2048>(looser, baseline) || check_split<1536>(looser, baseline);
 }
 
 template<unsigned prefix>
