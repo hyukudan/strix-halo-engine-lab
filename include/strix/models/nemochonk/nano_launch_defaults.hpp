@@ -186,8 +186,13 @@ constexpr MtpDefaults mtp_defaults(std::string_view profile, unsigned slots, boo
     return {discover, disabled ? 0U : (eligible && !depth_set ? 1U : depth)};
 }
 
-// NanoCohortBackend supports opt-in multislot K=1 (STRIX_NANO_HTTP_K1=1) via split MTP draft/verify.
+// NanoCohortBackend supports multislot K=1 via split MTP draft/verify (default on for single-device HIP turbo).
 inline constexpr bool http_multislot_k1_supported = true;
+
+constexpr bool http_k1_default(bool hip_build, std::string_view profile, unsigned slots, bool no_mtp,
+                               bool pair_mode) noexcept {
+    return hip_build && profile == "turbo" && slots >= 2U && slots <= 4U && !no_mtp && !pair_mode;
+}
 
 inline void validate_http_mtp(unsigned slots, bool has_sidecar) {
     if (slots > 1U && has_sidecar && !http_multislot_k1_supported)
@@ -198,7 +203,7 @@ inline void validate_http_mtp(unsigned slots, bool has_sidecar) {
 
 // Discovery limits only. Validate the selected sidecar before loading the model.
 constexpr bool http_mtp_eligible(std::string_view profile, unsigned slots, bool disabled, bool multislot_k1) {
-    // STRIX_NANO_HTTP_K1=1 explicitly requests K=1 like CLI --mtp-draft 1.
+    // Single-device HIP turbo defaults K=1 on for --slots 2..4; STRIX_NANO_HTTP_K1=1 opts in otherwise.
     return slots <= 8U && mtp_defaults(profile, slots, disabled, multislot_k1, 1U).discover;
 }
 

@@ -829,7 +829,7 @@ void print_usage(std::ostream& out) {
         << "  --ep2-peer <spec>         Pair transport spec or HOST:PORT\n"
         << "  --ep2-timeout <s>         Pair connect timeout in seconds (default: 180)\n"
         << "  --decode-route <auto|tp2|solo> Decode routing policy in pair mode (default: auto)\n"
-        << "  --mtp <path>              Override MTP sidecar (HTTP MTP requires --slots 1)\n"
+        << "  --mtp <path>              Override MTP sidecar (default on for --slots 1 and HIP turbo --slots 2..4)\n"
         << "  --no-mtp, --target-only   Disable MTP loading and drafting\n"
         << "  --no-graph                Disable HIP/CUDA decode graph capture\n"
         << "  --api-key-file <path>     Optional bearer API key file\n";
@@ -911,7 +911,14 @@ ServeOptions parse_args(int argc, char** argv) {
         throw std::invalid_argument("invalid --profile (expected exact|fast|turbo): " + opts.profile);
     }
     nano_launch::validate_exact(opts.profile, gn::dense_fmt_name(opts.dense_fmt), gn::head_fmt_name(opts.head_fmt));
-    const bool allow_k1 = opts.slots > 1U && !opts.no_mtp && strix::envcfg::nano_http_k1();
+#ifdef __HIPCC__
+    constexpr bool is_hip_build = true;
+#else
+    constexpr bool is_hip_build = false;
+#endif
+    const bool pair_mode = opts.pair_mode();
+    const bool k1_default = nano_launch::http_k1_default(is_hip_build, opts.profile, opts.slots, opts.no_mtp, pair_mode);
+    const bool allow_k1 = opts.slots > 1U && !opts.no_mtp && strix::envcfg::nano_http_k1(k1_default);
     if (opts.no_mtp) opts.mtp_path.clear();
     if (opts.slots > 1U && !allow_k1 && !opts.mtp_path.empty())
         throw std::invalid_argument("--mtp requires serial HTTP (--slots 1)");
@@ -928,7 +935,6 @@ ServeOptions parse_args(int argc, char** argv) {
         opts.mtp_path = gn::discover_mtp_for_model(opts.model_dir, opts.shard_paths);
     nano_launch::validate_http_mtp(opts.slots, !opts.mtp_path.empty());
     nano_launch::validate_drafts(opts.profile, opts.slots, opts.mtp_path.empty() ? 0U : 1U);
-    const bool pair_mode = opts.pair_mode();
     if (pair_mode) {
         if (opts.ep2_rank < 0 || opts.ep2_peer.empty()) {
             throw std::invalid_argument("pair mode requires both --ep2-rank <0|1> and --ep2-peer <spec>");

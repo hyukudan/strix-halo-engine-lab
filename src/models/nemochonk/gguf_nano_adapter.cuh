@@ -12049,7 +12049,7 @@ struct NanoRunner {
             return;
         }
         if (out_w.dtype != GgmlType::BF16 && out_w.dtype != GgmlType::Q8_0) return;
-        const unsigned screen_lanes = std::max(4U, concurrency);
+        const unsigned screen_lanes = std::max(4U, concurrency * (d_slot_accept ? 2U : 1U));
         screened_head = std::make_unique<NanoScreenedHead>(
             out_w.dev->p, out_w.dtype, cfg.vocab, cfg.hidden, bits, screen_lanes, stream);
         if (!screened_head->usable()) {

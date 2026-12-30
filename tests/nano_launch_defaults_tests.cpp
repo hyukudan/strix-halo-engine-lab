@@ -208,6 +208,7 @@ int main() {
             }
         }
         assert(strix::envcfg::nano_http_k1() == (*value == '1'));
+        assert(strix::envcfg::nano_http_k1(true) == (*value != '0'));
         const bool enabled = *value != '0';
         assert(strix::envcfg::nano_gdp_fuse_verify() == enabled);
         assert(strix::envcfg::nano_ep2_graph_t8() == enabled);
@@ -215,6 +216,16 @@ int main() {
         for (unsigned k = 2; k <= 5; ++k)
             assert(strix::envcfg::nano_copy_ngram(k) == enabled);
     }
+    static_assert(http_k1_default(true, "turbo", 2, false, false));
+    static_assert(http_k1_default(true, "turbo", 4, false, false));
+    static_assert(!http_k1_default(true, "turbo", 5, false, false));
+    static_assert(!http_k1_default(true, "turbo", 8, false, false));
+    static_assert(!http_k1_default(true, "turbo", 1, false, false));
+    static_assert(!http_k1_default(true, "turbo", 2, true, false));
+    static_assert(!http_k1_default(true, "turbo", 2, false, true));
+    static_assert(!http_k1_default(false, "turbo", 2, false, false));
+    static_assert(!http_k1_default(true, "exact", 2, false, false));
+    static_assert(!http_k1_default(true, "fast", 2, false, false));
     static_assert(http_mtp_eligible("exact", 1, false, false));
     static_assert(!http_mtp_eligible("fast", 2, false, false));
     static_assert(!http_mtp_eligible("fast", 2, true, true));
