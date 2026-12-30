@@ -184,14 +184,15 @@ Args parse(int argc, char** argv) {
 std::pair<unsigned, unsigned> resolve_layer_bits(const SensitivityTable& table, std::uint32_t layer,
                                                  unsigned fallback, double scale) {
     const auto common = table.bits_for("layer." + std::to_string(layer), "", kAllowedWidths, layer, "moe", scale);
-    const auto projection = [&](std::string_view kind) {
-        const auto bits = table.bits_for("", "", kAllowedWidths, layer, kind, scale)
-                              .value_or(common.value_or(fallback));
-        if (!nc::valid_bits(bits))
-            throw std::invalid_argument("unsupported width " + std::to_string(bits));
-        return bits;
-    };
-    return {projection("w1"), projection("w2")};
+    const auto w1_opt = table.bits_for("", "", kAllowedWidths, layer, "w1", scale);
+    const auto w2_opt = table.bits_for("", "", kAllowedWidths, layer, "w2", scale);
+    // Preserve legacy one-sided table inheritance when only w1 or only w2 is specified and no layer.N row exists.
+    const unsigned base = common.value_or(fallback);
+    const unsigned w1 = w1_opt.value_or(common.has_value() ? base : w2_opt.value_or(base));
+    const unsigned w2 = w2_opt.value_or(common.has_value() ? base : w1_opt.value_or(base));
+    if (!nc::valid_bits(w1)) throw std::invalid_argument("unsupported W1 width " + std::to_string(w1));
+    if (!nc::valid_bits(w2)) throw std::invalid_argument("unsupported W2 width " + std::to_string(w2));
+    return {w1, w2};
 }
 
 struct Calibration {

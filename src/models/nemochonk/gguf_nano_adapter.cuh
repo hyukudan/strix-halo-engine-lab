@@ -11694,6 +11694,14 @@ struct NanoRunner {
             f.read(reinterpret_cast<char *>(hdr), 64);
             if (std::memcmp(hdr, "NCRTLT01", 8) != 0)
                 throw std::runtime_error("rot-lut: bad magic (expected NCRTLT01) in " + p.string());
+            std::uint32_t version = 0U;
+            std::uint16_t bits = 0U, flags = 0U;
+            std::memcpy(&version, hdr + 8, 4);
+            std::memcpy(&bits, hdr + 12, 2);
+            std::memcpy(&flags, hdr + 14, 2);
+            if (version != 1U || bits != 275U || flags != 0U)
+                throw std::runtime_error("rot-lut: unsupported layer header in " + p.string() +
+                                         " (this loader requires NCRTLT01 v1, 275-bit, flags=0)");
             std::uint64_t up_bytes = 0U, dn_bytes = 0U;
             std::memcpy(&up_bytes, hdr + 16, 8);
             std::memcpy(&dn_bytes, hdr + 24, 8);
