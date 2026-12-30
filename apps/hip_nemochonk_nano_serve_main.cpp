@@ -1500,7 +1500,14 @@ int run(int argc, char** argv) {
                 "nemochonk-nano-serve: /v1/chat/completions requires one string user message; use /v1/completions");
         }
         sv::ApiChatPrompt prompt;
-        prompt.tokens = tokenizer->raw().chat(content->as_string(), "high", {});
+        std::string_view effort = "high";
+        if (const auto* e = body.find("reasoning_effort"); e && !e->is_null()) {
+            if (!e->is_string()) {
+                throw std::invalid_argument("nemochonk-nano-serve: reasoning_effort must be a string");
+            }
+            effort = e->as_string();
+        }
+        prompt.tokens = tokenizer->raw().chat(content->as_string(), effort, {});
         return prompt;
     };
 
@@ -1730,7 +1737,8 @@ int run(int argc, char** argv) {
     std::cerr << "strix serve: nemochonk nano listening on " << opts.bind << ':' << server.port()
               << " model " << opts.model_id;
     if (opts.slots >= 2U) {
-        std::cerr << " slots=" << opts.slots << " (cohort)";
+        std::cerr << " group=" << gn::iu4a4_group_mode_name(gn::iu4a4_group_mode())
+                  << " slots=" << opts.slots << " (cohort)";
     }
     std::cerr << std::endl;
 
