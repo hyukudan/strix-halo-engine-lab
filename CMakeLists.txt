@@ -3283,6 +3283,10 @@ if(STRIX_NEMOCHONK_HIP)
     target_compile_features(strix-hip-nemochonk-nano-serve PRIVATE cxx_std_20)
     target_link_libraries(strix-hip-nemochonk-nano-serve PRIVATE
         strix_serve strix_session_owner strix_cohort_session strix-weight "${STRIX_NANO_PCRE2_LIBRARY}")
+    if(TARGET strix_dist)
+        target_compile_definitions(strix-hip-nemochonk-nano-serve PRIVATE STRIX_ROW_EP2=1)
+        target_link_libraries(strix-hip-nemochonk-nano-serve PRIVATE strix_dist)
+    endif()
     # Nano includes Flash headers but does not link the Flash rot-lut launchers.
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_compile_definitions(strix-hip-nemochonk-nano-serve PRIVATE STRIX_NANO_NO_FLASH_ROT_LUT=1)
