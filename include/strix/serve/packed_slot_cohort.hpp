@@ -330,8 +330,15 @@ private:
             selected_commit_ = false;
             if (drafts_.on()) {
                 const auto rows = engine_.slot_rows();
-                for (const auto& prompt : prompts)
-                    drafts_.prompt(prompt.lane, prompt.first, drafts_.at(rows, starts_[prompt.lane]), prompt.tokens);
+                for (const auto& prompt : prompts) {
+                    const auto& table = prompt.lane < lane_embeds_.size() ? lane_embeds_[prompt.lane] : empty_embed_;
+                    if (table && std::ranges::any_of(prompt.tokens, session::is_embed_id)) {
+                        const auto resolved = session::real_token_ids(prompt.tokens, table.get());
+                        drafts_.prompt(prompt.lane, prompt.first, drafts_.at(rows, starts_[prompt.lane]), resolved);
+                    } else {
+                        drafts_.prompt(prompt.lane, prompt.first, drafts_.at(rows, starts_[prompt.lane]), prompt.tokens);
+                    }
+                }
                 staged_.clear();
                 for (const auto& group : groups) {
                     staged_.push_back({group.lane, starts_[group.lane], group.rows});
