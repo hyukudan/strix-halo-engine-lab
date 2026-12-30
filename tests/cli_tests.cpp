@@ -448,8 +448,8 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
                 require(turbo.requested == Name::turbo && turbo.levers == column &&
                             args == std::vector<std::string>{"--profile", std::string(profile::tier_word(column))},
                         "DeepSeek TURBO forwards a native profile supported by the selected backend");
-                require(implicit.requested == Name::fast && implicit.levers == Name::fast,
-                        "DeepSeek implicit preset is the FAST product default");
+                require(implicit.requested == Name::turbo && implicit.levers == column,
+                        "DeepSeek implicit preset is the TURBO product default (FAST on CUDA)");
             }
             require(exact.kv != "fp8" && fast.kv != "fp8", "FP8 KV shadow is TURBO only");
             require((turbo.kv == "fp8") == (entry.family == "qwen35" && std::string_view(backend) == "cuda"),
@@ -1083,7 +1083,7 @@ void qwen_launcher_keeps_speculation_default(const fs::path& data) {
     check_route({"run", "qwen3.8-flash-next", "--asset", "MODEL.gguf", "--backend", "hip"}, {});
     check_route({"run", "qwen3.8-flash-next", "--asset", "MODEL.gguf", "--backend", "hip", "--profile", "exact"},
                 profile::Name::standard);
-    require(profile::model_default_tier(flash) == profile::Name::fast &&
+    require(profile::model_default_tier(flash) == profile::Name::turbo &&
             !profile::uses_native_resolution(flash, "cuda", {}) &&
             !profile::uses_native_resolution(flash, "hip", profile::Name::fast),
             "the migration is scoped to the verified HIP entry points");

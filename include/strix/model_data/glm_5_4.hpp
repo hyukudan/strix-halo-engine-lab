@@ -125,7 +125,7 @@ inline constexpr std::int64_t prelude_layers = 26;
 } // namespace loop
 } // namespace params
 namespace presets {
-inline constexpr std::string_view default_ = "fast";
+inline constexpr std::string_view default_ = "turbo";
 namespace exact {
 inline constexpr std::string_view levers = "exact";
 } // namespace exact

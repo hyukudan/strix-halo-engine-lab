@@ -66,7 +66,6 @@ Name model_default_tier(const model_description::ModelDescription& description) 
     const auto* fallback = description.find("presets.default");
     if (!fallback) throw std::invalid_argument("missing presets.default");
     const auto tier = parse_tier(setting(*fallback, "presets.default"));
-    if (tier == Name::turbo) throw std::invalid_argument("presets.default cannot select turbo");
     if (tier == Name::quality) throw std::invalid_argument("presets.default cannot select quality");
     return tier;
 }
