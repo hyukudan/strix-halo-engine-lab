@@ -6225,7 +6225,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     if (o.verify_rows > verify_limit) throw std::invalid_argument("hy4 hip forward: verify rows exceed the arena");
     impl_->vr.max = o.verify_rows;
     impl_->head_q8_on = o.head_q8;
-    impl_->screened_head_on = strix::envcfg::strict_flag("STRIX_HY4_SCREENED_LM_HEAD", false);
+    impl_->screened_head_on = strix::envcfg::strict_flag("STRIX_HY4_SCREENED_LM_HEAD", true);
     impl_->rot_binding = o.rot_lut;
     impl_->iu4_set = o.decode_iu4;
     impl_->pf_expert_a8 = o.prefill_expert_a8;
