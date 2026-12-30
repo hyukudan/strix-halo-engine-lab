@@ -2136,6 +2136,9 @@ void gdn_prefill_lanes_kernel(GdnPrefillRows rows, std::uint32_t count, float* s
                 products[j] = retained[j] * key[j];
             }
             const float delta = (*value - gdn_lane_group_sum<G>(gdn_lane_tree(products))) * *beta;
+            // Reload the 64 keys from immutable LDS after the reduction instead
+            // of keeping them live alongside the state and query.
+            if constexpr (G == 2U) asm volatile("" :: "v"(delta) : "memory");
 #pragma unroll
             for (unsigned j = 0; j < K; ++j) {
                 retained[j] = __builtin_fmaf(key[j], delta, retained[j]);
@@ -5110,7 +5113,11 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
         });
     };
     const auto by_chunk = [&]<GdnRecurrentStorage S, unsigned G, unsigned W>() {
-        if (chunk == 16U) launch.template operator()<S, G, W, 16U>(); else launch.template operator()<S, G, W, 8U>();
+        // Two lanes retain 64 state elements each. Split either admitted chunk
+        // into four-row stages to bound prefetch pressure across the recurrence.
+        if constexpr (G == 2U) launch.template operator()<S, G, W, 4U>();
+        else if (chunk == 16U) launch.template operator()<S, G, W, 16U>();
+        else launch.template operator()<S, G, W, 8U>();
     };
     const auto by_waves = [&]<GdnRecurrentStorage S, unsigned G>() {
         if (waves == 2U) by_chunk.template operator()<S, G, 2U>();

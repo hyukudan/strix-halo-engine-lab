@@ -9,7 +9,7 @@
 //   - x: the site's BF16/FP32 activations rounded to FP16 (RNE), as dense_f16_convert_kernel does;
 //   - w: fp16(d * q) of each Q8_0 block, d the block's FP16 scale and q its int8 code (the product is exact in
 //     FP32 and in the FP16 multiply, so v_mul_f16(d, q) rounds the same exact value once, RNE).
-// Only the decomposition changes: one launch covers all rows (any count, rows tiled by 256), a block owns
+// Only the decomposition changes: one launch covers all rows (any count). The original form owns
 // 256 rows x 128 outputs, 8 waves of 64 x 64 (16 accumulators per wave, every A and B fragment reused 4x),
 // one Q8_0 block (32 K values) per stage, two LDS stages (one barrier per stage) with the next stage's
 // global loads in registers while the current one is multiplied, grouped rasterization (raster row tiles per
@@ -218,6 +218,9 @@ template <unsigned BSlot> __device__ __forceinline__ f8 wmma_pinned(Frag a, Frag
     else STRIX_HIP_RDNA3_ASM(asm("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+&v"(c) : "{v[183:190]}"(a), "{v[158:165]}"(b)));
     return c;
 }
+// Unpinned projection: 32x64 per wave leaves 64 FP32 accumulators live instead
+// of 128. Keep the admission and scratch padding quantum at kBM.
+constexpr unsigned kProjectRows = kBM / 2U;
 template <class Site, unsigned AMode, unsigned ProbeIn = 0U, unsigned BN = 128U, bool Lean = false,
           bool Pin = false, bool CodeScale = false>
 __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads), amdgpu_waves_per_eu(Lean ? 8U : 1U))) void project_kernel(Site site,
@@ -231,12 +234,15 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
     constexpr bool TileEpilogue = requires { Site::dense_epilogue_rows; };
     constexpr unsigned BM = [] {
         if constexpr (TileEpilogue) return Site::dense_epilogue_rows;
-        else return kBM;
+        else return Pin || CodeScale ? kBM : kProjectRows;
     }();
     using TS = TileShape<BN, BM>;
     constexpr unsigned Threads = TS::threads, WavesN = TS::waves_n, StageH = TS::stage_halves;
     constexpr unsigned WM = BM * WavesN / (Threads / 32U), MT = WM / 16U;
-    __shared__ __align__(16) _Float16 lds[2U * StageH];
+    static_assert(BM * 4U % Threads == 0U && WM % 16U == 0U);
+    // Vector stores reuse one 16x64 FP32 strip per wave, even on smaller tiles.
+    constexpr unsigned StripH = requires { Site::dense_vector_epilogue; } ? Threads / 32U * 2048U : 0U;
+    __shared__ __align__(16) _Float16 lds[2U * StageH < StripH ? StripH : 2U * StageH];
     __shared__ float weight_scales[CodeScale ? 2U * BN : 1U];
     // Pinned BF16 QSA input and output tiles stage two A rows per B pair. Keep the 192-VGPR budget
     // by carrying the next stage's weight codes through the first K16 and its inputs through
@@ -580,7 +586,7 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
             return wave * 1024U + row * 64U + (col ^ ((row & 1U) * 16U));
         };
 #pragma unroll
-        for (unsigned t = 0; t < kMT; ++t) {
+        for (unsigned t = 0; t < MT; ++t) {
 #pragma unroll
             for (unsigned u = 0; u < kNT; ++u)
 #pragma unroll
@@ -590,7 +596,7 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
 #pragma unroll
             for (unsigned j = 0; j < 8U; ++j) {
                 const unsigned linear = 4U * output_lane + 128U * j, rr = linear / 64U, cc = linear % 64U;
-                const auto r = m0 + wm * kWM + 16U * t + rr, out = n0 + wn * kWN + cc;
+                const auto r = m0 + wm * WM + 16U * t + rr, out = n0 + wn * kWN + cc;
                 const f4 value = *reinterpret_cast<const f4*>(image + at(rr, cc));
                 if (r < rows && out + 3U < outputs) site.store4(out, r, value);
             }
@@ -603,14 +609,14 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
         // multiple of 32 outputs), so each lane holds both operands of one (row, feature). All lanes reach the store.
         static_assert(kNT % 2U == 0U && kWN % (2U * core::glu_pair::kBlock) == 0U);
 #pragma unroll
-        for (unsigned t = 0; t < kMT; ++t)
+        for (unsigned t = 0; t < MT; ++t)
 #pragma unroll
             for (unsigned u = 0; u < kNT; u += 2U) {
                 const std::uint32_t out = n0 + wn * kWN + 16U * u + output_lane % 16U;
                 const std::uint32_t feature = core::glu_pair::column(out);
 #pragma unroll
                 for (unsigned e = 0; e < 8U; ++e) {
-                    const std::uint32_t r = m0 + wm * kWM + 16U * t + 2U * e + output_lane / 16U;
+                    const std::uint32_t r = m0 + wm * WM + 16U * t + 2U * e + output_lane / 16U;
                     site.store_pair(feature, r, out < outputs && r < rows, acc[t][u][e], acc[t][u + 1U][e]);
                 }
             }
@@ -618,14 +624,14 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
     }
     if constexpr (!TileEpilogue && !requires { Site::glu_pair; }) {
 #pragma unroll
-    for (unsigned t = 0; t < kMT; ++t)
+    for (unsigned t = 0; t < MT; ++t)
 #pragma unroll
         for (unsigned u = 0; u < kNT; ++u) {
             const std::uint32_t out = n0 + wn * kWN + 16U * u + output_lane % 16U;
             if (out >= outputs) continue;
 #pragma unroll
             for (unsigned e = 0; e < 8U; ++e) {
-                const std::uint32_t r = m0 + wm * kWM + 16U * t + 2U * e + output_lane / 16U;
+                const std::uint32_t r = m0 + wm * WM + 16U * t + 2U * e + output_lane / 16U;
                 if constexpr (NoStores) {
                     if (__builtin_bit_cast(unsigned, acc[t][u][e]) == 0x7fc0deadU) site.store(out, r, acc[t][u][e]);
                 } else if (r < rows) site.store(out, r, acc[t][u][e]);
@@ -932,9 +938,9 @@ void launch_projection(const Site& site, std::uint32_t rows, hipStream_t stream,
         }
     }
     const std::uint32_t bn = form_id >= 3U ? 256U : kBN;
-    const std::uint32_t tiles = ((rows + kBM - 1U) / kBM) * ((site.outputs + bn - 1U) / bn);
     unsigned* const overflow = Mode == kPre ? nullptr : dense_f16_overflow_counter();
-    const auto go = [&](auto kernel, unsigned threads) {
+    const auto go = [&](auto kernel, unsigned threads, unsigned bm = kProjectRows) {
+        const std::uint32_t tiles = ((rows + bm - 1U) / bm) * ((site.outputs + bn - 1U) / bn);
         if (any_order)
             STRIX_HIP_EXT_LAUNCH_GGL(Rdna3Layout, kernel, dim3(tiles), dim3(threads), 0, stream, nullptr, nullptr, hipExtAnyOrderLaunch, site, rows, a16, raster_m, overflow);
         else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(tiles), dim3(threads), 0, stream, site, rows, a16, raster_m, overflow);
@@ -943,9 +949,9 @@ void launch_projection(const Site& site, std::uint32_t rows, hipStream_t stream,
         const auto lean = [&] {
             if constexpr (Mode != kF32) {
                 if constexpr (Mode == kPre)
-                    go(project_kernel<Site, Mode, Probe, 256U, true, true>, 512U);
+                    go(project_kernel<Site, Mode, Probe, 256U, true, true>, 512U, kBM);
                 else {
-                    if (wmma_pin()) go(project_kernel<Site, Mode, Probe, 256U, true, true>, 512U);
+                    if (wmma_pin()) go(project_kernel<Site, Mode, Probe, 256U, true, true>, 512U, kBM);
                     else go(project_kernel<Site, Mode, Probe, 256U, true>, 512U);
                 }
             }
@@ -958,13 +964,13 @@ void launch_projection(const Site& site, std::uint32_t rows, hipStream_t stream,
         }
     } else {
         if constexpr (!requires { Site::glu_pair; }) {  // paired sites: forms 1/2 were mapped to form 0 above
-            if (form_id == 1U) { go(project2_kernel<Site, Mode, 512U, 32U, 2U, Probe>, 512U); return; }
-            if (form_id == 2U) { go(project2_kernel<Site, Mode, 512U, 32U, 1U, Probe>, 512U); return; }
+            if (form_id == 1U) { go(project2_kernel<Site, Mode, 512U, 32U, 2U, Probe>, 512U, kBM); return; }
+            if (form_id == 2U) { go(project2_kernel<Site, Mode, 512U, 32U, 1U, Probe>, 512U, kBM); return; }
         }
         if (form_id == 3U) go(project_kernel<Site, Mode, Probe, 256U>, 512U);
         else if (form_id == 4U) {
             if constexpr (Mode != kF32) {
-                if (wmma_pin()) go(project_kernel<Site, Mode, Probe, 256U, true, true>, 512U);
+                if (wmma_pin()) go(project_kernel<Site, Mode, Probe, 256U, true, true>, 512U, kBM);
                 else go(project_kernel<Site, Mode, Probe, 256U, true>, 512U);
             }
         }
