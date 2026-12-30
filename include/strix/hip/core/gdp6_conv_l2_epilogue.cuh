@@ -19,7 +19,7 @@ namespace strix::hip::core::gdp6 {
 // Four consecutive floats per channel, oldest first. Edges need one such vector
 // per channel per tile. Keep all buffers disjoint and vector bases 16-byte
 // aligned.
-// Only the final packed activation may be narrowed. Stride counts elements.
+// Projection input and packed output may independently be narrowed. Stride counts elements.
 template <class X> struct PanelView {
     const float *taps;
     const float *previous;
@@ -47,15 +47,17 @@ inline bool eligible(PanelView<X> v, const float *input, std::size_t edge_floats
 
 // The panel reads contiguous channels within a row. Its input pitch can
 // differ from the packed output pitch, including for the three halo rows.
-struct PanelSource {
-    const float *data;
+template <class T> struct PanelSourceOf {
+    const T *data;
     std::size_t pitch;
 };
 
-struct Projections {
-    const float *q, *k, *v;
+using PanelSource = PanelSourceOf<float>;
 
-    STRIX_GDP6_HD PanelSource source(unsigned h, unsigned p, unsigned heads) const {
+template <class T> struct ProjectionsOf {
+    const T *q, *k, *v;
+
+    STRIX_GDP6_HD PanelSourceOf<T> source(unsigned h, unsigned p, unsigned heads) const {
         if (p == 0)
             return {q + h * 128, heads * 128};
         if (p < 4)
@@ -63,6 +65,8 @@ struct Projections {
         return {v + ((p - 4) * heads + h) * 64, heads * 192};
     }
 };
+
+using Projections = ProjectionsOf<float>;
 
 STRIX_GDP6_HD unsigned beta_source(unsigned i, unsigned heads) {
     const unsigned head = i / 3;
@@ -125,10 +129,10 @@ template <unsigned TileRows, class X = float> struct Tile {
     }
     // Packed input is immutable. The first push drops x, so only three
     // preceding rows are needed, even for a one-row final tile.
-    STRIX_GDP6_HD Four packed_history(PanelSource input, std::size_t c, unsigned d) const {
+    template <class T = float> STRIX_GDP6_HD Four packed_history(PanelSourceOf<T> input, std::size_t c, unsigned d) const {
         if (!first)
             return load(v.previous + 4 * c);
-        const float *prev = input.data + (first - 3) * input.pitch + d;
+        const T *prev = input.data + (first - 3) * input.pitch + d;
         return {0.f, prev[0], prev[input.pitch], prev[2 * input.pitch]};
     }
     template <bool Fix, bool Packed = false> STRIX_GDP6_HD void finish(std::size_t c, Four s) const {
@@ -152,8 +156,8 @@ STRIX_GDP6_HD float push(Four &s, float raw, Four taps, bool ready) {
 // as raw(local_row, column_in_panel). No full raw projection is needed.
 // Run Fix=false in the producer, then launch fix_prefix<TileRows, false>
 // with the same tiles. Fix reads the raw prefix in out, ignoring raw.
-template <bool Fix, bool QK, bool Packed = false, unsigned TileRows, class Raw, class X>
-__device__ __forceinline__ void panel(Tile<TileRows, X> tile, std::size_t base, Raw raw, PanelSource input = {}) {
+template <bool Fix, bool QK, bool Packed = false, unsigned TileRows, class Raw, class X, class T = float>
+__device__ __forceinline__ void panel(Tile<TileRows, X> tile, std::size_t base, Raw raw, PanelSourceOf<T> input = {}) {
     static_assert(Packed || std::is_same_v<X, float>);
     static_assert(!(Fix && Packed));
     constexpr unsigned n = QK ? 4 : 2;
@@ -214,12 +218,15 @@ __global__ void packed_panel(PanelView<X> v, Input input, std::size_t rows) {
     const Tile<TileRows, X> tile{v, first, last ? unsigned(rows - first) : TileRows, last};
     const unsigned p = blockIdx.x % 7;
     const std::size_t base = std::size_t(blockIdx.x / 7) * 704 + (p < 4 ? p * 128 : 512 + (p - 4) * 64);
-    PanelSource src;
-    if constexpr (std::is_same_v<Input, Projections>)
-        src = input.source(blockIdx.x / 7, p, unsigned(v.stride / 704));
-    else
-        src = {input + base, v.stride};
-    const auto raw = [=] __device__(unsigned r, unsigned d) { return src.data[(first + r) * src.pitch + d]; };
+    const auto src = [=] __device__ {
+        if constexpr (std::is_pointer_v<Input>)
+            return PanelSource{input + base, v.stride};
+        else
+            return input.source(blockIdx.x / 7, p, unsigned(v.stride / 704));
+    }();
+    const auto raw = [=] __device__(unsigned r, unsigned d) -> float {
+        return static_cast<float>(src.data[(first + r) * src.pitch + d]);
+    };
     if (p < 4)
         panel<false, true, true>(tile, base, raw, src);
     else
