@@ -72,7 +72,7 @@ void test_mtp(bool requested) {
     using Mtp = nano::MtpReplacementRoute;
     constexpr Route base{1, 1, true, false, false, true, false};
     Mtp route{base, 5, 40, true, true, false, false, true, true};
-    for (unsigned k = 0; k <= 6; ++k) {
+    for (unsigned k = 0; k <= 8; ++k) {
         route.depth = k;
         const bool valid = k >= 1 && k <= 5;
         check(route.eligible() == valid);
@@ -82,9 +82,9 @@ void test_mtp(bool requested) {
         check(!Mtp::capacity(k, k + 1, n - 1, n, masks));
         check(!Mtp::capacity(k, k + 1, n, n - 1, masks));
         check(!Mtp::capacity(k, k + 1, n, n, masks - 1));
-        check(nano::verify_shape(k + 1, 10, 512, 768, true) == (k <= 5));
+        check(nano::verify_shape(k + 1, 10, 512, 768, true) == (k <= 7));
         check(nano::verify_shape(k + 1, 10, 512, 768, false) == (k == 0));
-        check(nano::routed_slots(k + 1, n, true) == (k <= 5));
+        check(nano::routed_slots(k + 1, n, true) == (k <= 7));
         check(!nano::routed_slots(k + 1, n - 1, true));
         check(nano::routed_slots(k + 1, n, false) == (k == 0));
     }
