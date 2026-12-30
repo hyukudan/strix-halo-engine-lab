@@ -10,7 +10,14 @@
 
 namespace strix::core {
 
+inline constexpr unsigned kHcWriteMaxLanes = 8U;
+
+inline constexpr bool hc_write_lanes_supported(unsigned n_lanes) noexcept {
+    return n_lanes > 0U && n_lanes <= kHcWriteMaxLanes;
+}
+
 inline constexpr unsigned hc_write_blocks(unsigned H, unsigned n_lanes) noexcept {
+    if (!hc_write_lanes_supported(n_lanes)) return 0U;
     if (n_lanes == 3U && (H & 3U) == 0U) return ((H >> 2U) + 255U) / 256U;
     return (H + 255U) / 256U;
 }
@@ -56,10 +63,10 @@ __global__ void hc_write_add_batch_kernel(float *__restrict__ lanes_b, const flo
         return;
     }
     const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= H) return;
+    if (j >= H || n_lanes == 0U || n_lanes > kHcWriteMaxLanes) return;
     float *lanes = lanes_b + std::size_t(t) * n_lanes * H;
     const float y = a_b[std::size_t(t) * H + j] + (b_b ? b_b[std::size_t(t) * H + j] : 0.f);
-    float old[8];
+    float old[kHcWriteMaxLanes];
     for (unsigned i = 0; i < n_lanes; ++i) old[i] = lanes[std::size_t(i) * H + j];
     for (unsigned i = 0; i < n_lanes; ++i) {
         float acc = w[i] * y;
