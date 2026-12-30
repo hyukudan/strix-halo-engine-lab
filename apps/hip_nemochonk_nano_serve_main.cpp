@@ -651,6 +651,7 @@ int run(int argc, char** argv) {
            << ",prefill_chunk=" << runner.prefill_chunk
            << ",ctx=" << opts.ctx
            << ",hipblas=" << (use_hipblas ? 1 : 0)
+           << ",router_bias=score"
            << ",tok=" << tok_identity;
     if (opts.slots >= 2U) {
         levers << ",slots=" << opts.slots;

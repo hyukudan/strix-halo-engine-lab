@@ -36,10 +36,12 @@
 #include <bit>
 #include <csignal>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -325,10 +327,15 @@ private:
             values.set("vision", sv::Json(vision_ && vision_->stack));
 #endif
             const auto text = values.dump();
-            const auto tier = o.profile ? strix::profile::name(*o.profile) : "fast";
+            const auto tier = strix::profile::name(o.engine.profile);
+            std::string levers = "cfg=" + strix::model_content_identity_hex(strix::sha256_bytes_fast(std::as_bytes(std::span(text))));
+            if (const auto sigma = engine_->screen_head_rot_sigma()) {
+                std::ostringstream rs;
+                rs << std::fixed << std::setprecision(2) << *sigma;
+                levers += ",rot=" + rs.str();
+            }
             sv::bind_worker_execution_identity(config.deployment, "qwen35",
-                strix::model_content_identity_hex(strix::pack_content_identity(o.model)), tier,
-                "cfg=" + strix::model_content_identity_hex(strix::sha256_bytes_fast(std::as_bytes(std::span(text)))));
+                strix::model_content_identity_hex(strix::pack_content_identity(o.model)), tier, levers);
         }
         config.model_id = "qwen3.8-27b";
         config.engine_description = "HIP dense packed CohortDecoder";

@@ -1,4 +1,6 @@
 #include "strix/models/model_descriptor_v2.hpp"
+#include "strix/models/nemochonk/nano_screen_head_bind.hpp"
+#include "strix/qwen35/screen_head_rot_bind.hpp"
 
 #include <cstdio>
 #include <string_view>
@@ -312,13 +314,80 @@ static_assert(nano_turbo_c2.screen_head_rot.eligible && nano_turbo_c2.screen_hea
 static_assert(nano_turbo_c2.dsa_selected_pf.eligible && nano_turbo_c2.dsa_selected_pf.qualified &&
               !nano_turbo_c2.dsa_selected_pf.selected && contains(nano_turbo_c2.dsa_selected_pf.selected.reason, "concurrency == 1"));
 
-// Under TURBO with draft_rows=2 or external_head=true: ROT stays eligible & qualified, NOT selected!
+// Under TURBO with draft_rows=2 or 3: Nano ROT binding admits up to 3 drafts (max_batch - 1)!
+// draft_rows=4 or external_head=true: ROT stays eligible & qualified, NOT selected!
 constexpr auto nano_turbo_d2 = resolve_common_caps(
     kNano95B, kNanoIu4B17Formats,
     RuntimeShape{.backend = Backend::hip_gfx1151, .world_size = 1U, .draft_rows = 2U, .tier = ProfileTier::turbo},
     kAllQual);
-static_assert(nano_turbo_d2.screen_head_rot.eligible && !nano_turbo_d2.screen_head_rot.selected &&
-              contains(nano_turbo_d2.screen_head_rot.selected.reason, "draft_rows <= 1"));
+static_assert(nano_turbo_d2.screen_head_rot.eligible && nano_turbo_d2.screen_head_rot.selected);
+static_assert(bool(nano_turbo_d2.screen_head_rot.selected) ==
+              strix::nemochonk::NanoScreenHead::admits_rotation("turbo", 1U, true, false, 2U));
+
+constexpr auto nano_turbo_d3 = resolve_common_caps(
+    kNano95B, kNanoIu4B17Formats,
+    RuntimeShape{.backend = Backend::hip_gfx1151, .world_size = 1U, .draft_rows = 3U, .tier = ProfileTier::turbo},
+    kAllQual);
+static_assert(nano_turbo_d3.screen_head_rot.eligible && nano_turbo_d3.screen_head_rot.selected);
+static_assert(bool(nano_turbo_d3.screen_head_rot.selected) ==
+              strix::nemochonk::NanoScreenHead::admits_rotation("turbo", 1U, true, false, 3U));
+
+constexpr auto nano_turbo_d4 = resolve_common_caps(
+    kNano95B, kNanoIu4B17Formats,
+    RuntimeShape{.backend = Backend::hip_gfx1151, .world_size = 1U, .draft_rows = 4U, .tier = ProfileTier::turbo},
+    kAllQual);
+static_assert(nano_turbo_d4.screen_head_rot.eligible && !nano_turbo_d4.screen_head_rot.selected &&
+              contains(nano_turbo_d4.screen_head_rot.selected.reason, "draft_rows <= 3"));
+static_assert(bool(nano_turbo_d4.screen_head_rot.selected) ==
+              strix::nemochonk::NanoScreenHead::admits_rotation("turbo", 1U, true, false, 4U));
+
+// Cross-check Qwen3.5 ROT resolver against Qwen35RotHead binding rules:
+// - 2 packed slots (2-row pass): admitted (up to max_batch = 4).
+// - 5 packed slots (5-row pass): refused.
+// - TP2 (world_size=2): declined.
+// - CUDA sm_120: declined.
+constexpr auto qwen_turbo_s2 = resolve_common_caps(
+    kQwen35_27B, kQwenIu4Iu4HeadFormats,
+    RuntimeShape{.backend = Backend::hip_gfx1151, .world_size = 1U, .concurrency = 2U, .tier = ProfileTier::turbo},
+    kAllQual);
+static_assert(qwen_turbo_s2.screen_head_rot.eligible && qwen_turbo_s2.screen_head_rot.selected);
+static_assert(bool(qwen_turbo_s2.screen_head_rot.selected) ==
+              (strix::qwen35::Qwen35RotHead::admits_device(
+                   true, strix::profile::Name::turbo, true, false,
+                   strix::qwen35::Qwen35RotHead::iu4_fmt,
+                   strix::qwen35::Qwen35RotHead::width,
+                   strix::qwen35::Qwen35RotHead::vocab,
+                   strix::qwen35::Qwen35RotHead::head_bytes, "gfx1151", 32) &&
+               strix::qwen35::Qwen35RotHead::admits_rows(2U)));
+
+constexpr auto qwen_turbo_s5 = resolve_common_caps(
+    kQwen35_27B, kQwenIu4Iu4HeadFormats,
+    RuntimeShape{.backend = Backend::hip_gfx1151, .world_size = 1U, .concurrency = 5U, .tier = ProfileTier::turbo},
+    kAllQual);
+static_assert(qwen_turbo_s5.screen_head_rot.eligible && !qwen_turbo_s5.screen_head_rot.selected &&
+              contains(qwen_turbo_s5.screen_head_rot.selected.reason, "max_batch"));
+static_assert(!strix::qwen35::Qwen35RotHead::admits_rows(5U));
+
+constexpr auto qwen_turbo_tp2 = resolve_common_caps(
+    kQwen35_27B, kQwenIu4Iu4HeadFormats,
+    RuntimeShape{.backend = Backend::hip_gfx1151, .world_size = 2U, .concurrency = 1U, .tier = ProfileTier::turbo},
+    kAllQual);
+static_assert(!qwen_turbo_tp2.screen_head_rot.eligible && !qwen_turbo_tp2.screen_head_rot.selected &&
+              contains(qwen_turbo_tp2.screen_head_rot.eligible.reason, "world_size == 1"));
+static_assert(!strix::qwen35::Qwen35RotHead::admits_device(
+    true, strix::profile::Name::turbo, true, true,
+    strix::qwen35::Qwen35RotHead::iu4_fmt,
+    strix::qwen35::Qwen35RotHead::width,
+    strix::qwen35::Qwen35RotHead::vocab,
+    strix::qwen35::Qwen35RotHead::head_bytes, "gfx1151", 32));
+
+constexpr auto qwen_turbo_sm120 = resolve_common_caps(
+    kQwen35_27B, kQwenIu4Iu4HeadFormats,
+    RuntimeShape{.backend = Backend::cuda_sm120, .world_size = 1U, .concurrency = 1U, .tier = ProfileTier::turbo},
+    kAllQual);
+static_assert(!qwen_turbo_sm120.screen_head_rot.eligible && !qwen_turbo_sm120.screen_head_rot.selected &&
+              contains(qwen_turbo_sm120.screen_head_rot.eligible.reason, "gfx1151"));
+static_assert(!strix::qwen35::Qwen35RotHead::admits_arch("sm_120", 32));
 
 constexpr auto nano_turbo_ext = resolve_common_caps(
     kNano95B, kNanoIu4B17Formats,
