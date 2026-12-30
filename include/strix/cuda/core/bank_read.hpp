@@ -357,7 +357,9 @@ inline std::vector<std::future<void>> read_experts(const PositionedFile &file,
 //
 // IMPORTANT: Callers MUST wait on ALL returned futures even if one throws
 // (or hold them in `detail::BankReadGuard`), because sibling workers may still
-// access `dst` and `planes[i].file` until every future completes.
+// access `dst` and `planes[i].file` until every future completes. After a
+// failure, sibling workers stop pulling new jobs early (and their futures may
+// still resolve normally), so `dst` is only valid if every future succeeds.
 inline std::vector<std::future<void>> read_sparse_bank_planes(std::vector<BankPlane> planes,
                                                               std::span<const std::uint64_t> expert_ids,
                                                               unsigned char *dst,

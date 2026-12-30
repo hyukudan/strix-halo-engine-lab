@@ -184,6 +184,22 @@ int main() {
                 for (std::size_t b = 0; b < kStride; b += 4096) assert(got[b] == 0x5A);
             }
         }
+        // Single-worker contiguous 34 MiB run (slots 0..33, skipping 34) forces a 32 MiB + 2 MiB split.
+        std::vector<std::uint64_t> ids34;
+        for (std::size_t i = 0; i < 34; ++i) ids34.push_back(i);
+        std::fill(al32, al32 + exp32.size(), 0x5A);
+        auto tasks1 = read_sparse_bank_planes({{&f32, 0, kStride, 0}}, ids34, al32, kStride, kSlots, 1);
+        assert(tasks1.size() == 1);
+        detail::BankReadGuard guard1(std::move(tasks1));
+        guard1.wait_all();
+        for (std::size_t slot = 0; slot < kSlots; ++slot) {
+            const auto *got = al32 + slot * kStride;
+            if (slot < 34) {
+                assert(std::equal(got, got + kStride, exp32.data() + slot * kStride));
+            } else {
+                for (std::size_t b = 0; b < kStride; b += 4096) assert(got[b] == 0x5A);
+            }
+        }
         std::filesystem::remove(p32_path);
     }
 }
