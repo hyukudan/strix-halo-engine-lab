@@ -4,8 +4,9 @@
 #include <stdexcept>
 
 using Head = strix::qwen35::Qwen35RotHead;
+using Profile = strix::profile::Name;
 
-static_assert(Head::width == 5120U && Head::vocab == 248320U && Head::prefix == 2048U);
+static_assert(Head::width == 5120U && Head::vocab == 248320U && Head::prefix == 2048U && Head::max_rows == 2U);
 static_assert(Head::Config::columns == 5120U && Head::Config::size == 248320U &&
               Head::Config::prefix == 2048U && Head::Config::words == 160U &&
               Head::Config::blocks == 970U && Head::Config::probes == 243U);
@@ -14,29 +15,46 @@ static_assert(Head::code_bytes == 635699200ULL && Head::scale_count == 19865600U
               Head::head_bytes == 675430400ULL && Head::prefix_scan_bytes == 63569920ULL &&
               Head::sign_index_bytes == 158924800ULL);
 
+static_assert(Head::admits_profile(Profile::turbo));
+static_assert(!Head::admits_profile(Profile::standard));
+static_assert(!Head::admits_profile(Profile::fast));
+static_assert(!Head::admits_profile(Profile::quality));
+
+static_assert(!Head::admits_rows(0U));
+static_assert(Head::admits_rows(1U));
+static_assert(Head::admits_rows(2U));
+static_assert(!Head::admits_rows(3U));
+static_assert(!Head::admits_rows(16U));
+
 static_assert(Head::admits_arch("gfx1151", 32));
 static_assert(Head::admits_arch("gfx1151:sramecc-:xnack-", 32));
 static_assert(!Head::admits_arch("gfx1151", 64));
 static_assert(!Head::admits_arch("gfx1100", 32));
 static_assert(!Head::admits_arch("", 32));
 
-static_assert(Head::admits_device(true, true, false, Head::iu4_fmt, Head::width, Head::vocab,
+static_assert(Head::admits_device(true, Profile::turbo, true, false, Head::iu4_fmt, Head::width, Head::vocab,
                                   Head::head_bytes, "gfx1151", 32));
-static_assert(!Head::admits_device(false, true, false, Head::iu4_fmt, Head::width, Head::vocab,
+static_assert(!Head::admits_device(true, Profile::standard, true, false, Head::iu4_fmt, Head::width, Head::vocab,
                                    Head::head_bytes, "gfx1151", 32));
-static_assert(!Head::admits_device(true, false, false, Head::iu4_fmt, Head::width, Head::vocab,
+static_assert(!Head::admits_device(true, Profile::fast, true, false, Head::iu4_fmt, Head::width, Head::vocab,
                                    Head::head_bytes, "gfx1151", 32));
-static_assert(!Head::admits_device(true, true, true, Head::iu4_fmt, Head::width, Head::vocab,
+static_assert(!Head::admits_device(true, Profile::quality, true, false, Head::iu4_fmt, Head::width, Head::vocab,
                                    Head::head_bytes, "gfx1151", 32));
-static_assert(!Head::admits_device(true, true, false, 8U, Head::width, Head::vocab,
+static_assert(!Head::admits_device(false, Profile::turbo, true, false, Head::iu4_fmt, Head::width, Head::vocab,
                                    Head::head_bytes, "gfx1151", 32));
-static_assert(!Head::admits_device(true, true, false, Head::iu4_fmt, 4096U, Head::vocab,
+static_assert(!Head::admits_device(true, Profile::turbo, false, false, Head::iu4_fmt, Head::width, Head::vocab,
                                    Head::head_bytes, "gfx1151", 32));
-static_assert(!Head::admits_device(true, true, false, Head::iu4_fmt, Head::width, 262144U,
+static_assert(!Head::admits_device(true, Profile::turbo, true, true, Head::iu4_fmt, Head::width, Head::vocab,
                                    Head::head_bytes, "gfx1151", 32));
-static_assert(!Head::admits_device(true, true, false, Head::iu4_fmt, Head::width, Head::vocab,
+static_assert(!Head::admits_device(true, Profile::turbo, true, false, 8U, Head::width, Head::vocab,
+                                   Head::head_bytes, "gfx1151", 32));
+static_assert(!Head::admits_device(true, Profile::turbo, true, false, Head::iu4_fmt, 4096U, Head::vocab,
+                                   Head::head_bytes, "gfx1151", 32));
+static_assert(!Head::admits_device(true, Profile::turbo, true, false, Head::iu4_fmt, Head::width, 262144U,
+                                   Head::head_bytes, "gfx1151", 32));
+static_assert(!Head::admits_device(true, Profile::turbo, true, false, Head::iu4_fmt, Head::width, Head::vocab,
                                    Head::head_bytes - 1U, "gfx1151", 32));
-static_assert(!Head::admits_device(true, true, false, Head::iu4_fmt, Head::width, Head::vocab,
+static_assert(!Head::admits_device(true, Profile::turbo, true, false, Head::iu4_fmt, Head::width, Head::vocab,
                                    Head::head_bytes, "gfx1151", 64));
 
 static void set_env(const char *key, const char *value) {
@@ -74,6 +92,14 @@ int main() {
             return 1;
         } catch (const std::invalid_argument &) {}
     }
+    Head::require_profile(Profile::turbo);
+    for (Profile denied : {Profile::standard, Profile::fast, Profile::quality}) {
+        try {
+            Head::require_profile(denied);
+            return 1;
+        } catch (const std::invalid_argument &) {}
+    }
+
     set_env(sigma_key, "");
     return 0;
 }

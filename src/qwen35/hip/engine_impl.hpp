@@ -191,7 +191,8 @@ struct HipEngine::Impl {
         unsigned* part_id = nullptr;
         unsigned* bad = nullptr;
         float sigma = 9.42F;
-        core::screen_head_rot::TiledIu4Head<Config::columns, Config::size> head{};
+        // Fp16Act = true matches dense_linear_iu4::to_f16_value activation rounding.
+        core::screen_head_rot::TiledIu4Head<Config::columns, Config::size, true> head{};
         RotScreen() = default;
         RotScreen(const RotScreen&) = delete;
         RotScreen& operator=(const RotScreen&) = delete;

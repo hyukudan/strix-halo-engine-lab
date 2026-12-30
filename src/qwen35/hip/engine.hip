@@ -773,15 +773,17 @@ void HipEngine::Impl::load(const std::string& path) {
         strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD", true) && core::screened_head_plan::enabled();
     const bool rot_requested = own_end == cfg.layers && qwen35::Qwen35RotHead::enabled();
     if (rot_requested) {
+        qwen35::Qwen35RotHead::require_profile(opt.profile);
         if (!screen_requested) {
             std::fprintf(stderr, "STRIX_QWEN_SCREEN_HEAD_ROT=1 ignored: screened head disabled\n");
         } else if (!qwen35::Qwen35RotHead::admits_device(
-                       true, own_end == cfg.layers, tp.slots != nullptr,
+                       true, opt.profile, own_end == cfg.layers, tp.slots != nullptr,
                        head.fmt, H, V, head.bytes, graph_arch, graph_props.warpSize)) {
             std::fprintf(stderr,
-                         "STRIX_QWEN_SCREEN_HEAD_ROT declined: requires gfx1151 wave32, single-rank IU4 %ux%u "
-                         "(got arch=%s warp=%d fmt=%u %ux%u bytes=%zu)\n",
+                         "STRIX_QWEN_SCREEN_HEAD_ROT declined: requires TURBO, gfx1151 wave32, single-rank IU4 %ux%u "
+                         "(got profile=%s arch=%s warp=%d fmt=%u %ux%u bytes=%zu)\n",
                          qwen35::Qwen35RotHead::vocab, qwen35::Qwen35RotHead::width,
+                         strix::profile::name(opt.profile),
                          graph_arch.c_str(), graph_props.warpSize, unsigned(head.fmt), V, H, head.bytes);
         } else {
             namespace rot = core::screen_head_rot;
@@ -1149,6 +1151,10 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
     tp.qkv_channels = std::move(qkv_s);
     tp.value_heads = vh;
     slice_tp_state();
+    if (rot_screen) {
+        HK(hipStreamSynchronize(stream));
+        rot_screen.reset();
+    }
     tp.on = true;
     char buf[768];
     std::snprintf(buf, sizeof buf,

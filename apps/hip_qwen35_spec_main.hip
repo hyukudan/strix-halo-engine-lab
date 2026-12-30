@@ -330,6 +330,7 @@ int main(int argc, char** argv) try {
                                     "[--max-block 1..16] [--check 0|1] [--max-pos N] [--label S] "
                                     "[--kv native|bf16|int8|int4|nvfp4|k8v4] [--kv-bf16-tail N]");
     q::HipEngineOptions opt;
+    opt.profile = profile.profile;
     opt.prefill_allocation = strix::weight::PrefillAllocation::eligible(profile.profile);
     opt.decode_attn_core = strix::qwen35::decode_attn_core::resolve(profile.profile);
     opt.kv_bf16_tail = decode_kv.bf16_tail;

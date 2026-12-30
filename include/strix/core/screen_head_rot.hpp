@@ -5,6 +5,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#ifdef __CUDACC__
+#include <cuda_fp16.h>
+#endif
 
 // Statistical exclusion only. The spherical residual model is not an EXACT certificate.
 namespace strix::core::screen_head_rot {
@@ -211,6 +214,77 @@ STRIX_ROT_HD constexpr std::size_t tiled_iu4_byte_offset(unsigned row, unsigned 
 STRIX_ROT_HD constexpr int tiled_iu4_nibble(std::uint8_t byte, unsigned col) {
     const unsigned nib = (unsigned(byte) >> ((col & 1U) * 4U)) & 15U;
     return int(nib ^ 8U) - 8;
+}
+
+STRIX_ROT_HD inline float f16_bits_to_f32(std::uint16_t bits) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return static_cast<float>(__builtin_bit_cast(_Float16, bits));
+#elif defined(__CUDA_ARCH__)
+    return __half2float(__ushort_as_half(bits));
+#else
+    const std::uint32_t sign = (std::uint32_t(bits) & 0x8000U) << 16U;
+    const std::uint32_t exp16 = (std::uint32_t(bits) >> 10U) & 0x1FU;
+    const std::uint32_t mant16 = std::uint32_t(bits) & 0x03FFU;
+    std::uint32_t f32 = 0U;
+    if (exp16 == 0U) {
+        if (mant16 == 0U) {
+            f32 = sign;
+        } else {
+            std::uint32_t m = mant16, e = 113U;
+            while ((m & 0x0400U) == 0U) {
+                m <<= 1U;
+                --e;
+            }
+            f32 = sign | (e << 23U) | ((m & 0x03FFU) << 13U);
+        }
+    } else if (exp16 == 31U) {
+        f32 = sign | (mant16 == 0U ? 0x7F800000U : (0x7FC00000U | (mant16 << 13U)));
+    } else {
+        f32 = sign | ((exp16 + 112U) << 23U) | (mant16 << 13U);
+    }
+    return std::bit_cast<float>(f32);
+#endif
+}
+
+// Matches dense_linear_iu4::to_f16_value (saturated IEEE binary16 RNE, NaN propagated)
+// widened back to FP32 so TiledIu4Head::score matches the normal IU4 head's activation arithmetic.
+STRIX_ROT_HD inline float round_f16_act(float v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const float clamped = v != v ? v : fminf(65504.0F, fmaxf(-65504.0F, v));
+    return static_cast<float>(static_cast<_Float16>(clamped));
+#elif defined(__CUDA_ARCH__)
+    const float clamped = v != v ? v : fminf(65504.0F, fmaxf(-65504.0F, v));
+    return __half2float(__float2half_rn(clamped));
+#else
+    if (v != v) return v;
+    const float clamped = v > 65504.0F ? 65504.0F : (v < -65504.0F ? -65504.0F : v);
+    const std::uint32_t x = std::bit_cast<std::uint32_t>(clamped);
+    const std::uint32_t sign = (x >> 16U) & 0x8000U;
+    const std::uint32_t exp32 = (x >> 23U) & 0xFFU;
+    const std::uint32_t mant32 = x & 0x007FFFFFU;
+    const int exp = int(exp32) - 112;
+    std::uint16_t h = 0U;
+    if (exp <= 0) {
+        if (exp < -10) {
+            h = static_cast<std::uint16_t>(sign);
+        } else {
+            const std::uint32_t full = mant32 | 0x00800000U;
+            const std::uint32_t shift = static_cast<std::uint32_t>(14 - exp);
+            std::uint32_t half = full >> shift;
+            const std::uint32_t rem = full & ((1U << shift) - 1U);
+            const std::uint32_t mid = 1U << (shift - 1U);
+            if (rem > mid || (rem == mid && (half & 1U) != 0U)) ++half;
+            h = static_cast<std::uint16_t>(sign | half);
+        }
+    } else {
+        std::uint32_t half = (static_cast<std::uint32_t>(exp) << 10U) | (mant32 >> 13U);
+        const std::uint32_t rem = mant32 & 0x1FFFU;
+        if (rem > 0x1000U || (rem == 0x1000U && (half & 1U) != 0U)) ++half;
+        if (half >= 0x7C00U) half = 0x7BFFU;
+        h = static_cast<std::uint16_t>(sign | half);
+    }
+    return f16_bits_to_f32(h);
+#endif
 }
 #undef STRIX_ROT_HD
 } // namespace strix::core::screen_head_rot
