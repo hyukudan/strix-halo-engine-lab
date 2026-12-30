@@ -44,15 +44,43 @@ int main() {
     require(!accepted(other));
 
     const std::filesystem::path dir = "image-execution-test-shards";
+    std::filesystem::remove_all(dir);
     require(std::filesystem::create_directory(dir));
     std::ofstream(dir / "a.safetensors") << "head";
     std::ofstream(dir / "b.safetensors") << "block1";
+    auto serial_digest = [](const std::filesystem::path& path) {
+        if (path.empty()) return d::ImageDigest{};
+        std::vector<std::filesystem::path> files;
+        if (std::filesystem::is_directory(path)) {
+            for (const auto& entry : std::filesystem::directory_iterator(path))
+                if (entry.path().extension() == ".safetensors") files.push_back(entry.path());
+            std::sort(files.begin(), files.end());
+        } else files.push_back(path);
+        strix::core::Sha256 digest;
+        for (const auto& file : files) {
+            const auto hex = strix::core::sha256_file_hex(file.string());
+            digest.update(hex.data(), hex.size());
+        }
+        const auto bytes = digest.finish();
+        d::ImageDigest result{};
+        std::memcpy(result.data(), bytes.data(), bytes.size());
+        return result;
+    };
+    require(d::image_asset_digest({}) == d::ImageDigest{});
+    require(d::image_asset_digest(dir / "a.safetensors") == serial_digest(dir / "a.safetensors"));
     const auto first = d::image_asset_digest(dir);
+    require(first == serial_digest(dir));
     std::ofstream(dir / "b.safetensors") << "block2";
     const auto second = d::image_asset_digest(dir);
-    std::filesystem::remove(dir / "a.safetensors");
-    std::filesystem::remove(dir / "b.safetensors");
-    std::filesystem::remove(dir);
+    require(second == serial_digest(dir));
+    require(first != second);
+    // Exercise bounded worker pool with > 8 shards.
+    for (int i = 0; i < 12; ++i) {
+        const auto name = std::string("shard-") + (i < 10 ? "0" : "") + std::to_string(i) + ".safetensors";
+        std::ofstream(dir / name) << "payload-" << i << "-" << std::string(i * 17, 'z');
+    }
+    require(d::image_asset_digest(dir) == serial_digest(dir));
+    std::filesystem::remove_all(dir);
     base.dit = base.pdd = base.vae = first;
     require(accepted(base));
     for (auto asset : {&d::ImageExecution::dit, &d::ImageExecution::pdd, &d::ImageExecution::vae}) {

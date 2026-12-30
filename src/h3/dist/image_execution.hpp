@@ -2,12 +2,17 @@
 
 #include "core/sha256.hpp"
 #include "h3/dist/schedule.hpp"
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <istream>
+#include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace strix::h3::dist {
@@ -15,6 +20,8 @@ namespace strix::h3::dist {
 using ImageDigest = std::array<std::uint64_t, 4>;
 
 // Mirror SafeTensors shard selection. Paths are local, payloads must agree.
+// Multi-shard directories are hashed across a bounded worker pool and combined
+// in sorted order so the final digest is byte-for-byte identical to serial hashing.
 inline ImageDigest image_asset_digest(const std::filesystem::path& path) {
     if (path.empty()) return {}; // embedded PDD or unused VAE
     std::vector<std::filesystem::path> files;
@@ -24,11 +31,42 @@ inline ImageDigest image_asset_digest(const std::filesystem::path& path) {
         if (files.empty()) throw std::runtime_error("image: missing checkpoint shards");
         std::sort(files.begin(), files.end());
     } else files.push_back(path);
-    strix::core::Sha256 digest;
-    for (const auto& file : files) {
-        const auto hex = strix::core::sha256_file_hex(file.string());
-        digest.update(hex.data(), hex.size());
+    std::vector<std::string> hexes(files.size());
+    if (files.size() == 1) {
+        hexes[0] = strix::core::sha256_file_hex(files[0].string());
+    } else {
+        const std::size_t hw = std::thread::hardware_concurrency();
+        const std::size_t workers = std::min(files.size(), std::clamp<std::size_t>(hw ? hw : 2U, 2U, 8U));
+        std::atomic<std::size_t> next{0};
+        std::mutex err_mu;
+        std::exception_ptr first_err;
+        auto worker = [&] {
+            for (;;) {
+                const std::size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= files.size()) break;
+                try {
+                    hexes[idx] = strix::core::sha256_file_hex(files[idx].string());
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(err_mu);
+                    if (!first_err) first_err = std::current_exception();
+                    break;
+                }
+            }
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(workers);
+        struct JoinAll {
+            std::vector<std::thread>& threads;
+            ~JoinAll() {
+                for (auto& t : threads) if (t.joinable()) t.join();
+            }
+        } join_all{pool};
+        for (std::size_t i = 0; i < workers; ++i) pool.emplace_back(worker);
+        for (auto& t : pool) t.join();
+        if (first_err) std::rethrow_exception(first_err);
     }
+    strix::core::Sha256 digest;
+    for (const auto& hex : hexes) digest.update(hex.data(), hex.size());
     const auto bytes = digest.finish();
     ImageDigest result{};
     std::memcpy(result.data(), bytes.data(), bytes.size());
