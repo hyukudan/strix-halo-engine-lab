@@ -699,8 +699,16 @@ inline constexpr std::uint32_t kDsaSelectedPfHeads = 16U;
 
 [[nodiscard]] constexpr Status eligible_screen_head_rot(
     const ModelGeometry& d, const ArtifactFormats& f, const RuntimeShape& rt) noexcept {
-    if (!is_gfx1151(rt.backend) && !is_cuda_sm120(rt.backend))
+    // Dense GDN binding (qwen35/screen_head_rot_bind.hpp) is gfx1151 wave32 single-rank only.
+    const bool dense_gdn_binding = d.gdn.enabled && !d.moe.enabled;
+    if (dense_gdn_binding) {
+        if (!is_gfx1151(rt.backend))
+            return Status::no("screen_head_rot requires HIP gfx1151 wave32 target for dense GDN binding");
+        if (rt.world_size != 1U)
+            return Status::no("screen_head_rot requires single-rank (world_size == 1) for dense GDN binding");
+    } else if (!is_gfx1151(rt.backend) && !is_cuda_sm120(rt.backend)) {
         return Status::no("screen_head_rot requires HIP gfx1151 wave32 or CUDA sm_120 target");
+    }
     if (f.lm_head != QuantFormat::iu4_g64_soa)
         return Status::no("screen_head_rot requires IU4_G64_SOA lm_head weights");
     const std::uint32_t width = d.dense.hidden_size;
@@ -853,13 +861,24 @@ inline constexpr std::uint32_t kDsaSelectedPfHeads = 16U;
     return Status::yes();
 }
 
-[[nodiscard]] constexpr Status regime_screen_head_rot(const RuntimeShape& rt) noexcept {
-    if (rt.concurrency != 1U)
-        return Status::no("screen_head_rot requires concurrency == 1");
-    if (rt.draft_rows > 1U)
-        return Status::no("screen_head_rot requires draft_rows <= 1");
+[[nodiscard]] constexpr Status regime_screen_head_rot(
+    const ModelGeometry& d, const RuntimeShape& rt) noexcept {
     if (rt.external_head)
         return Status::no("screen_head_rot requires resident (non-external) LM head");
+    // Align with shipped bindings:
+    // - Dense GDN binding (qwen35/screen_head_rot_bind.hpp): admits packed slots / 1..max_batch rows.
+    // - MoE binding (nemochonk/nano_screen_head_bind.hpp): single-stream (concurrency == 1), drafts <= 3 (max_batch - 1).
+    if (d.gdn.enabled && !d.moe.enabled) {
+        const std::uint64_t pass_rows =
+            std::uint64_t{rt.concurrency} * (1ULL + std::uint64_t{rt.draft_rows});
+        if (pass_rows > core::screen_head_rot::max_batch)
+            return Status::no("screen_head_rot pass rows exceed core::screen_head_rot::max_batch");
+        return Status::yes();
+    }
+    if (rt.concurrency != 1U)
+        return Status::no("screen_head_rot requires concurrency == 1");
+    if (rt.draft_rows >= core::screen_head_rot::max_batch)
+        return Status::no("screen_head_rot requires draft_rows <= 3 (max_batch - 1)");
     return Status::yes();
 }
 
@@ -914,7 +933,7 @@ inline constexpr std::uint32_t kDsaSelectedPfHeads = 16U;
     caps.screen_head_rot = detail::finalize_cap(
         detail::eligible_screen_head_rot(geom, formats, runtime),
         CapClass::turbo, policy.screen_head_rot, runtime,
-        detail::regime_screen_head_rot(runtime));
+        detail::regime_screen_head_rot(geom, runtime));
     caps.w2_pair_packed = detail::finalize_cap(
         detail::eligible_w2_pair_packed(geom, formats, runtime),
         CapClass::exact, policy.w2_pair_packed, runtime);

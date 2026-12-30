@@ -379,6 +379,7 @@ public:
     void begin_tp_prompt();
     void begin_tp_decode();
     [[nodiscard]] bool tp_on() const;
+    [[nodiscard]] std::optional<float> screen_head_rot_sigma() const;
     [[nodiscard]] std::string tp_receipt() const;  // shares per tensor class, gathers per token
 
 private:

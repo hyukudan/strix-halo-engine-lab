@@ -342,19 +342,46 @@ const float* HipEngine::Impl::head_input(const HipRowsOut& out, unsigned first, 
 }
 
 bool HipEngine::Impl::try_screen_head(const float* normalized, unsigned rows, int* out, unsigned* status) const {
-    if (rot_screen && !tp.on && !tp.slots && !core::dense_iu4::reference_flag() &&
-        qwen35::Qwen35RotHead::admits_rows(rows)) {
-        namespace rot = core::screen_head_rot;
-        const hipError_t rc = rows == 1U
-            ? rot::launch(rot_screen->index, rot_screen->workspace, rot_screen->head,
-                          normalized, rot_screen->bad, rot_screen->part_val, rot_screen->part_id,
-                          rot_screen->sigma, stream)
-            : rot::launch_pair(rot_screen->index, rot_screen->workspace, rot_screen->head,
-                               normalized, rot_screen->bad, rot_screen->part_val, rot_screen->part_id,
-                               rot_screen->sigma, stream);
-        if (rc != hipSuccess) return false;
-        return rot::finalize_mapped(rows, rot_screen->part_val, rot_screen->part_id,
-                                    rot_screen->bad, out, status, stream) == hipSuccess;
+    if (rot_screen && !tp.on && !tp.slots && !core::dense_iu4::reference_flag()) {
+        if (qwen35::Qwen35RotHead::admits_rows(rows)) {
+            namespace rot = core::screen_head_rot;
+            hipError_t rc = hipErrorInvalidValue;
+            switch (rows) {
+            case 1U:
+                rc = rot::launch_batch<1>(rot_screen->index, rot_screen->workspace, rot_screen->head,
+                                          normalized, rot_screen->bad, rot_screen->part_val, rot_screen->part_id,
+                                          rot_screen->sigma, stream);
+                break;
+            case 2U:
+                rc = rot::launch_batch<2>(rot_screen->index, rot_screen->workspace, rot_screen->head,
+                                          normalized, rot_screen->bad, rot_screen->part_val, rot_screen->part_id,
+                                          rot_screen->sigma, stream);
+                break;
+            case 3U:
+                rc = rot::launch_batch<3>(rot_screen->index, rot_screen->workspace, rot_screen->head,
+                                          normalized, rot_screen->bad, rot_screen->part_val, rot_screen->part_id,
+                                          rot_screen->sigma, stream);
+                break;
+            case 4U:
+                rc = rot::launch_batch<4>(rot_screen->index, rot_screen->workspace, rot_screen->head,
+                                          normalized, rot_screen->bad, rot_screen->part_val, rot_screen->part_id,
+                                          rot_screen->sigma, stream);
+                break;
+            default:
+                break;
+            }
+            if (rc != hipSuccess) return false;
+            return rot::finalize_mapped(rows, rot_screen->part_val, rot_screen->part_id,
+                                        rot_screen->bad, out, status, stream) == hipSuccess;
+        }
+        if (rows > qwen35::Qwen35RotHead::max_rows && !opt.quiet) {
+            static bool logged_fallback = false;
+            if (!logged_fallback) {
+                logged_fallback = true;
+                std::fprintf(stderr, "screened-head: rotated-sign-v1 fallback to full head for rows=%u (> %u)\n",
+                             rows, qwen35::Qwen35RotHead::max_rows);
+            }
+        }
     }
     if (!screen || !screen->usable() || !screen_reply.dev || rows == 0U ||
         rows > screen->max_lanes() || rows > screen_reply.capacity)

@@ -792,8 +792,8 @@ void HipEngine::Impl::load(const std::string& path) {
             rs->head.w = head.data;
             alloc0(&rs->index, sizeof(*rs->index));
             alloc0(&rs->workspace, sizeof(*rs->workspace));
-            alloc0(&rs->part_val, 2U * rot::partials * sizeof(float));
-            alloc0(&rs->part_id, 2U * rot::partials * sizeof(unsigned));
+            alloc0(&rs->part_val, qwen35::Qwen35RotHead::max_rows * rot::partials * sizeof(float));
+            alloc0(&rs->part_id, qwen35::Qwen35RotHead::max_rows * rot::partials * sizeof(unsigned));
             alloc0(&rs->bad, sizeof(unsigned));
             HK(rot::build(rs->index, rs->head, stream));
             rot_screen = std::move(rs);
@@ -1664,6 +1664,10 @@ void HipEngine::begin_tp_decode() {
     p_->tp.on = true;
 }
 bool HipEngine::tp_on() const { return p_->tp.on; }
+std::optional<float> HipEngine::screen_head_rot_sigma() const {
+    if (!p_->rot_screen) return std::nullopt;
+    return p_->rot_screen->sigma;
+}
 std::string HipEngine::tp_receipt() const { return p_->tp.receipt; }
 void HipEngine::sync() const { HK(hipStreamSynchronize(p_->stream)); }
 
