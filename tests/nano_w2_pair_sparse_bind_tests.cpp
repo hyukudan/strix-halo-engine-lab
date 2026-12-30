@@ -11,6 +11,15 @@ namespace moe = strix::moe;
 static_assert(nano::memory_budget_bytes(1) == 855638016ULL);
 static_assert(nano::memory_budget_bytes() == 23957864448ULL);
 static_assert(nano::top_k == 10);
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+static_assert(moe::w2_pair_detail::batch_loads);
+static_assert(nano::routed_slots(2, 20, false));
+static_assert(!nano::routed_slots(2, 19, false));
+static_assert(!nano::routed_slots(2, 21, false));
+static_assert(!nano::routed_slots(3, 30, false));
+#else
+static_assert(!nano::routed_slots(2, 20, false));
+#endif
 static_assert(nano::compact_decode(1, 10, 512, 768));
 static_assert(!nano::compact_decode(2, 10, 512, 768));
 static_assert(!nano::compact_decode(1, 9, 512, 768));
@@ -26,6 +35,9 @@ static_assert(!Route{1, 1, true, false, true, false, false}.eligible());
 static_assert(!Route{1, 1, true, false, false, true, false}.eligible());
 static_assert(!Route{1, 1, true, false, false, false, true}.eligible());
 
+// NVCC checks the CUDA contract above at compile time. The CPU reference
+// below calls helpers that are device-only in a CUDA translation unit.
+#if !defined(__CUDACC__)
 static void check(bool ok) {
     if (!ok) throw std::runtime_error("Nano W2 binding mismatch");
 }
@@ -280,7 +292,7 @@ static void check_routed(const std::vector<std::uint8_t>& raw) {
                         const auto scales = detail::load_four(planes.data()+count*16+idx);
                         const auto* row = planes.data() + (blocks+b)*16*nano::D+r;
                         FourRows<lanes == 16> sparse{x+b*32};
-                        detail::visit_four(row, nano::D, votes[b], sparse);
+                        detail::visit_four<lanes == 16>(row, nano::D, votes[b], sparse);
                         check(sparse.visited == votes[b]);
                         for (unsigned i = 0; i < 4; ++i)
                             got[i][b%lanes] += sparse.result(i) *
@@ -335,3 +347,4 @@ int main(int argc, char** argv) {
         compare<8>(p,src,dead);
     }
 }
+#endif
