@@ -5,10 +5,14 @@
 #include "strix/cuda/core/staged_upload.hpp"
 #include "strix/cuda/core/bank_read.hpp"
 #include "strix/exec/static_bank.hpp"
+#include "strix/env_flags.hpp"
 #include <chrono>
 #include <cstdio>
-#include <random>
+#include <cstring>
 #include <functional>
+#include <optional>
+#include <random>
+#include <unordered_map>
 
 namespace strix::magi2::t2v {
 namespace {
@@ -64,6 +68,25 @@ struct Runner final : DeviceState::Binding {
         }
     };
     using Buffer = std::unique_ptr<unsigned char, Release>;
+    struct SlotRun {
+        std::size_t start = 0;
+        std::size_t count = 0;
+    };
+    struct RangeKey {
+        const File *file;
+        std::uint64_t offset;
+        std::uint64_t size;
+        bool operator==(const RangeKey &) const = default;
+    };
+    struct RangeKeyHash {
+        std::size_t operator()(const RangeKey &k) const noexcept {
+            std::size_t h = std::hash<const void *>{}(k.file);
+            h ^= std::hash<std::uint64_t>{}(k.offset) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<std::uint64_t>{}(k.size) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    static constexpr std::size_t sparse_fallback_threshold = 192;
     Cache cache{heads, bytes, 0, 0};
     std::vector<unsigned char *> device;
     std::vector<Buffer> host;
@@ -72,8 +95,81 @@ struct Runner final : DeviceState::Binding {
     Clock::time_point start;
     unsigned step = 0;
     Bytes hits[3]{};
+    // Per-step split timing and exact I/O telemetry.
+    double ssd_ms = 0.0, h2d_ms = 0.0;
+    Bytes expert_bytes_read = 0, fixed_bytes_read = 0;
+    Bytes sparse_heads = 0, sparse_experts_read = 0;
+    // Bounded host RAM cache for dense/fixed tensors and tiny secondary scales.
+    Bytes fixed_budget = 0, fixed_used = 0;
+    std::unordered_map<RangeKey, Buffer, RangeKeyHash> fixed_cache;
+    std::unordered_map<RangeKey, float, RangeKeyHash> scalar_cache;
+    std::unordered_map<Bytes, std::array<float2, experts_per_head>> head_scale_cache;
+    Buffer fixed_staging;
+    std::size_t fixed_staging_cap = 0;
+    // Sparse routed-only expert fetch state (enabled for Tier::disk banks unless STRIX_MAGI2_SPARSE_IO=0).
+    bool sparse_io = true;
+    std::optional<Bytes> active_layer;
+    std::vector<unsigned> host_ids;
+    std::array<std::vector<unsigned>, router_heads> layer_active;
+    std::optional<Bytes> pending_index;
+    std::vector<SlotRun> pending_runs;
     // Destroy futures before files and buffers, including on failure.
     std::vector<std::future<void>> pending;
+
+    static std::vector<SlotRun> coalesce_runs(const std::vector<unsigned> &active) {
+        std::vector<SlotRun> runs;
+        for (unsigned id : active) {
+            if (!runs.empty() && runs.back().start + runs.back().count == id) {
+                ++runs.back().count;
+            } else {
+                runs.push_back({id, 1});
+            }
+        }
+        return runs;
+    }
+
+    static std::vector<std::future<void>> read_sparse_bank(std::vector<cuda::core::BankPlane> planes,
+                                                           unsigned char *dst, std::size_t stride,
+                                                           const std::vector<SlotRun> &runs,
+                                                           std::size_t workers) {
+        std::vector<std::future<void>> tasks;
+        if (!workers || !stride || planes.empty() || runs.empty())
+            throw std::invalid_argument("invalid sparse bank read");
+        for (auto p : planes)
+            if (!p.file || !p.bytes || p.bytes > stride || p.destination > stride - p.bytes)
+                throw std::invalid_argument("invalid bank plane");
+        const auto chunk = (std::max)(std::size_t{1}, (8U << 20) / stride);
+        std::vector<SlotRun> items;
+        for (auto run : runs) {
+            for (std::size_t off = 0; off < run.count; off += chunk) {
+                items.push_back({run.start + off, (std::min)(chunk, run.count - off)});
+            }
+        }
+        workers = (std::min)(workers, items.size());
+        for (std::size_t w = 0; w < workers; ++w) {
+            tasks.emplace_back(std::async(std::launch::async, [=] {
+                constexpr auto alignment = std::align_val_t{File::kAlign};
+                const auto capacity = chunk * stride + 2 * File::kAlign;
+                Buffer scratch(static_cast<unsigned char *>(::operator new(capacity, alignment)));
+                for (std::size_t idx = w; idx < items.size(); idx += workers) {
+                    const auto item = items[idx];
+                    for (auto p : planes) {
+                        auto out = dst + item.start * stride + p.destination;
+                        auto offset = p.offset + item.start * p.bytes;
+                        if (p.bytes == stride && !(reinterpret_cast<std::uintptr_t>(out) % File::kAlign) &&
+                            !(offset % File::kAlign)) {
+                            p.file->read_exact(offset, item.count * stride, out);
+                        } else {
+                            p.file->read_exact(offset, item.count * p.bytes, scratch.get(), capacity);
+                            for (std::size_t k = 0; k < item.count; ++k)
+                                std::memcpy(out + k * stride, scratch.get() + k * p.bytes, p.bytes);
+                        }
+                    }
+                }
+            }));
+        }
+        return tasks;
+    }
 
     unsigned char *buffer(Bytes i) {
         auto &buf = cache.tier(i) == Cache::Tier::host ? host.at(i - cache.device_count) : staging;
@@ -81,9 +177,77 @@ struct Runner final : DeviceState::Binding {
         return buf.get();
     }
 
+    void wait_prefetch() {
+        if (pending.empty()) {
+            pending_index.reset();
+            return;
+        }
+        auto t0 = Clock::now();
+        for (auto &read : pending) read.get();
+        ssd_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        pending.clear();
+        pending_index.reset();
+    }
+
+    void upload_from_host_timed(void *dst, const void *src, std::size_t sz) {
+        auto t0 = Clock::now();
+        ring.upload_from_host(dst, src, sz);
+        h2d_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    }
+
+    void drain_timed() {
+        auto t0 = Clock::now();
+        ring.drain();
+        h2d_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    }
+
+    const unsigned char *read_or_cache(const Tensor &t) {
+        File &f = file(t);
+        RangeKey key{&f, t.offset, t.size};
+        if (auto it = fixed_cache.find(key); it != fixed_cache.end()) return it->second.get();
+        const std::size_t padded = static_cast<std::size_t>(t.size + 2 * File::kAlign);
+        if (fixed_used + padded <= fixed_budget) {
+            Buffer buf(static_cast<unsigned char *>(::operator new(padded, std::align_val_t{File::kAlign})));
+            auto t0 = Clock::now();
+            f.read_exact(t.offset, t.size, buf.get(), padded);
+            ssd_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            fixed_bytes_read += t.size;
+            auto *ptr = buf.get();
+            fixed_used += padded;
+            fixed_cache.emplace(key, std::move(buf));
+            return ptr;
+        }
+        if (padded > fixed_staging_cap) {
+            fixed_staging.reset(
+                static_cast<unsigned char *>(::operator new(padded, std::align_val_t{File::kAlign})));
+            fixed_staging_cap = padded;
+        }
+        auto t0 = Clock::now();
+        f.read_exact(t.offset, t.size, fixed_staging.get(), fixed_staging_cap);
+        ssd_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        fixed_bytes_read += t.size;
+        return fixed_staging.get();
+    }
+
+    float read_scalar(const Tensor &t) {
+        File &f = file(t);
+        RangeKey key{&f, t.offset, sizeof(float)};
+        if (auto it = scalar_cache.find(key); it != scalar_cache.end()) return it->second;
+        float val = 0.f;
+        auto t0 = Clock::now();
+        f.read_exact(t.offset, sizeof(val), &val);
+        ssd_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        fixed_bytes_read += sizeof(val);
+        scalar_cache.emplace(key, val);
+        return val;
+    }
+
     void prefetch(Bytes i) {
         if (i >= heads || cache.source(i, step != 0) != Cache::Tier::disk) return;
-        auto l = i / router_heads, h = i % router_heads;
+        const auto l = i / router_heads, h = i % router_heads;
+        // Sparse reads apply ONLY to uncached Tier::disk banks (never half-fill VRAM/RAM banks).
+        const bool want_sparse = sparse_io && cache.tier(i) == Cache::Tier::disk;
+        if (want_sparse && active_layer != l) return;
         auto key = sweep.cold(l)[h * experts_per_head];
         std::vector<cuda::core::BankPlane> planes;
         if (pack.is_open()) {
@@ -97,7 +261,29 @@ struct Runner final : DeviceState::Binding {
                 planes.push_back({&file(*t[j]), t[j]->offset + key % experts_per_layer * span_bytes[j],
                                   span_bytes[j], slot_offsets[j]});
         }
-        pending = cuda::core::read_bank(std::move(planes), buffer(i), slot_bytes, experts_per_head, job.io_threads);
+        pending_runs.clear();
+        if (want_sparse) {
+            const auto &active = layer_active[h];
+            if (!active.empty() && active.size() < sparse_fallback_threshold) {
+                pending_runs = coalesce_runs(active);
+                pending = read_sparse_bank(std::move(planes), buffer(i), slot_bytes, pending_runs,
+                                           job.io_threads);
+                pending_index = i;
+                expert_bytes_read += static_cast<Bytes>(active.size()) * slot_bytes;
+                ++sparse_heads;
+                sparse_experts_read += static_cast<Bytes>(active.size());
+                return;
+            }
+            if (active.empty()) {
+                // No active experts in range (e.g. invalid route to be flagged by bucket<>): skip disk I/O.
+                pending_index = i;
+                return;
+            }
+        }
+        pending = cuda::core::read_bank(std::move(planes), buffer(i), slot_bytes, experts_per_head,
+                                        job.io_threads);
+        pending_index = i;
+        expert_bytes_read += bytes;
     }
 
     Runner(const Job &j, const safetensors::Checkpoint &checkpoint, const SweepScheduler &plan)
@@ -133,10 +319,19 @@ struct Runner final : DeviceState::Binding {
         for (size_t i = 0; i < cache.device_count; ++i)
             device.push_back(mem.alloc<unsigned char>(bytes));
         host.resize(cache.host_count);
+        const Bytes planned_host = Bytes(cache.host_count) * bytes;
+        const Bytes avail_ram = exec::free_physical_bytes();
+        const Bytes ram_headroom = avail_ram > planned_host ? avail_ram - planned_host : 0;
+        const Bytes fixed_reserve = 2 * gib;
+        fixed_budget = ram_headroom > fixed_reserve ? (ram_headroom - fixed_reserve) : 0;
+        sparse_io = envcfg::flag("STRIX_MAGI2_SPARSE_IO", true);
         if (!j.rank_pack_dir.empty()) pack.open(j.rank_pack_dir / "experts.bin", j.io_unbuffered);
         if (j.stats)
-            std::fprintf(stderr, "expert banks VRAM=%zu RAM=%zu bytes/bank=%zu threads=%d direct_requested=%d\n",
-                         device.size(), host.size(), size_t(bytes), j.io_threads, int(j.io_unbuffered));
+            std::fprintf(stderr,
+                         "expert banks VRAM=%zu RAM=%zu bytes/bank=%zu threads=%d direct_requested=%d "
+                         "sparse_io=%d fixed_cache_budget_mib=%llu\n",
+                         device.size(), host.size(), size_t(bytes), j.io_threads, int(j.io_unbuffered),
+                         int(sparse_io), static_cast<unsigned long long>(fixed_budget >> 20));
     }
     cudaStream_t stream() const { return s; }
     File &file(const Tensor &t) {
@@ -147,8 +342,8 @@ struct Runner final : DeviceState::Binding {
     float *fp(Pool &pool, const std::string &key) {
         auto &t = cp.tensors.at(key);
         auto dst = pool.alloc(t.size / 4);
-        Ring::FileRange range{&file(t), t.offset, dst, t.size};
-        ring.upload_file_ranges(std::span(&range, 1));
+        const unsigned char *src = read_or_cache(t);
+        upload_from_host_timed(dst, src, t.size);
         return dst;
     }
     std::array<size_t, 4> boundaries() const {
@@ -157,6 +352,13 @@ struct Runner final : DeviceState::Binding {
     DeviceState embed(const dit::Evaluation &e) {
         start = Clock::now();
         std::fill_n(hits, 3, 0);
+        ssd_ms = 0.0;
+        h2d_ms = 0.0;
+        expert_bytes_read = 0;
+        fixed_bytes_read = 0;
+        sparse_heads = 0;
+        sparse_experts_read = 0;
+        active_layer.reset();
         prefetch(0);
         Pool tmp(s);
         auto ends = boundaries();
@@ -195,15 +397,27 @@ struct Runner final : DeviceState::Binding {
                                       tmp.alloc(n * wide));
         std::vector<float> host((seq.video_rows() + seq.audio_len()) * 64);
         checked(cudaMemcpyAsync(host.data(), out, host.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
-        ring.drain();
+        drain_timed();
         ++step;
         if (job.stats) {
-            double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-            auto read = hits[2] * bytes;
-            std::fprintf(stderr, "step=%u experts VRAM=%.2f%% RAM=%.2f%% SSD=%.2f%% bytes_read=%llu "
-                                 "effective_GB/s=%.3f ms=%.2f\n",
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            const double compute_ms = (std::max)(0.0, ms - ssd_ms - h2d_ms);
+            const auto read = expert_bytes_read + fixed_bytes_read;
+            const double ssd_gbps = ssd_ms > 0.0 ? double(read) / (ssd_ms * 1e6) : 0.0;
+            const double eff_gbps = ms > 0.0 ? double(read) / (ms * 1e6) : 0.0;
+            const double active_avg = sparse_heads ? double(sparse_experts_read) / double(sparse_heads) : 0.0;
+            std::fprintf(stderr,
+                         "step=%u experts VRAM=%.2f%% RAM=%.2f%% SSD=%.2f%% "
+                         "bytes_read=%llu expert_read=%llu fixed_read=%llu "
+                         "sparse_heads=%llu active_avg=%.1f "
+                         "ssd_ms=%.2f h2d_ms=%.2f compute_ms=%.2f "
+                         "ssd_GB/s=%.3f effective_GB/s=%.3f ms=%.2f\n",
                          step, 100.0 * hits[0] / heads, 100.0 * hits[1] / heads, 100.0 * hits[2] / heads,
-                         static_cast<unsigned long long>(read), double(read) / (ms * 1e6), ms);
+                         static_cast<unsigned long long>(read),
+                         static_cast<unsigned long long>(expert_bytes_read),
+                         static_cast<unsigned long long>(fixed_bytes_read),
+                         static_cast<unsigned long long>(sparse_heads), active_avg, ssd_ms, h2d_ms,
+                         compute_ms, ssd_gbps, eff_gbps, ms);
         }
         dit::Latents v;
         v.video.resize(e.video.size());
@@ -220,11 +434,9 @@ struct Runner final : DeviceState::Binding {
         auto &v = cp.projections.at(key + ".weight");
         auto codes = tmp.alloc<unsigned char>(v.codes.size),
              scales8 = tmp.alloc<unsigned char>(v.scales.size);
-        Ring::FileRange ranges[] = {{&file(v.codes), v.codes.offset, codes, v.codes.size},
-                                    {&file(v.scales), v.scales.offset, scales8, v.scales.size}};
-        float scale;
-        file(v.secondary).read_exact(v.secondary.offset, 4, &scale);
-        ring.upload_file_ranges(ranges);
+        float scale = read_scalar(v.secondary);
+        upload_from_host_timed(codes, read_or_cache(v.codes), v.codes.size);
+        upload_from_host_timed(scales8, read_or_cache(v.scales), v.scales.size);
         auto ends = boundaries();
         for (size_t m = 0; m < (multimodal ? 3u : 1u); ++m) {
             size_t start = ends[m], rows = multimodal ? ends[m + 1] - start : n;
@@ -288,10 +500,48 @@ struct Runner final : DeviceState::Binding {
         case split:
             linear<6144>(p + "mlp.split_linear", 8192, false, normed, split_rows);
             break;
-        case router:
+        case router: {
             dev.router(split_rows, fp(tmp, p + "mlp.moe_mlp.router.weight"),
                        fp(tmp, p + "mlp.moe_mlp.router.expert_bias"), ids, probs);
+            if (sparse_io) {
+                const Bytes l = b - dit::first_moe;
+                bool has_disk_head = false;
+                for (Bytes h = 0; h < router_heads; ++h) {
+                    if (cache.tier(l * router_heads + h) == Cache::Tier::disk) {
+                        has_disk_head = true;
+                        break;
+                    }
+                }
+                if (has_disk_head) {
+                    const std::size_t total_ids = router_heads * n * 8;
+                    if (host_ids.size() < total_ids) host_ids.resize(total_ids);
+                    checked(cudaMemcpyAsync(host_ids.data(), ids, total_ids * sizeof(unsigned),
+                                            cudaMemcpyDeviceToHost, s));
+                    drain_timed();
+                    for (Bytes h = 0; h < router_heads; ++h) {
+                        auto &active = layer_active[h];
+                        active.clear();
+                        const unsigned *row = host_ids.data() + h * n * 8;
+                        bool seen[experts_per_head]{};
+                        for (std::size_t k = 0; k < n * 8; ++k) {
+                            unsigned e = row[k];
+                            if (e < experts_per_head && !seen[e]) {
+                                seen[e] = true;
+                                active.push_back(e);
+                            }
+                        }
+                        std::sort(active.begin(), active.end());
+                    }
+                    active_layer = l;
+                    const Bytes first_idx = l * router_heads;
+                    if (!pending_index || *pending_index != first_idx) {
+                        wait_prefetch();
+                        prefetch(first_idx);
+                    }
+                }
+            }
             break;
+        }
         case merge:
             collect(router_heads - 1);
             linear<8192>(p + "mlp.merge_linear", width, false, merged, branch);
@@ -325,21 +575,42 @@ struct Runner final : DeviceState::Binding {
         const auto source = cache.source(index, step != 0);
         ++hits[static_cast<unsigned>(source)];
         auto bank = cache.tier(index) == Cache::Tier::device ? device.at(index) : slots;
-        for (auto &read : pending) read.get();
-        pending.clear();
+        if (source == Cache::Tier::disk && pending_index != index) {
+            wait_prefetch();
+            prefetch(index);
+        }
+        wait_prefetch();
         // upload_from_host copies into owned pinned slots before returning.
-        if (source != Cache::Tier::device) ring.upload_from_host(bank, buffer(index), bytes);
+        if (source != Cache::Tier::device) {
+            if (!pending_runs.empty()) {
+                auto *src_base = buffer(index);
+                for (auto run : pending_runs) {
+                    upload_from_host_timed(bank + run.start * slot_bytes, src_base + run.start * slot_bytes,
+                                           run.count * slot_bytes);
+                }
+            } else if (!(sparse_io && cache.tier(index) == Cache::Tier::disk &&
+                         active_layer == (b - dit::first_moe) && layer_active[h].empty())) {
+                upload_from_host_timed(bank, buffer(index), bytes);
+            }
+        }
+        pending_runs.clear();
         prefetch(index + 1);
-        auto p = prefix(b) + "mlp.moe_mlp.";
-        auto &gate = cp.projections.at(p + "W_gate_up.weight");
-        auto &down = cp.projections.at(p + "W_down.weight");
-        float g[256], v[256];
-        float2 pairs[256];
-        file(gate.secondary).read_exact(gate.secondary.offset + h * sizeof(g), sizeof(g), g);
-        file(down.secondary).read_exact(down.secondary.offset + h * sizeof(v), sizeof(v), v);
-        for (int i = 0; i < 256; ++i)
-            pairs[i] = make_float2(g[i], v[i]);
-        ring.upload_from_host(scales, pairs, sizeof(pairs));
+        auto scale_it = head_scale_cache.find(index);
+        if (scale_it == head_scale_cache.end()) {
+            auto p = prefix(b) + "mlp.moe_mlp.";
+            auto &gate = cp.projections.at(p + "W_gate_up.weight");
+            auto &down = cp.projections.at(p + "W_down.weight");
+            float g[256], v[256];
+            auto t0 = Clock::now();
+            file(gate.secondary).read_exact(gate.secondary.offset + h * sizeof(g), sizeof(g), g);
+            file(down.secondary).read_exact(down.secondary.offset + h * sizeof(v), sizeof(v), v);
+            ssd_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            fixed_bytes_read += sizeof(g) + sizeof(v);
+            std::array<float2, experts_per_head> pairs{};
+            for (int i = 0; i < 256; ++i) pairs[i] = make_float2(g[i], v[i]);
+            scale_it = head_scale_cache.emplace(index, pairs).first;
+        }
+        upload_from_host_timed(scales, scale_it->second.data(), sizeof(scale_it->second));
         return {{bank, scales},
                 {unsigned(n), 8, 256, ids + h * n * 8, probs + h * n * 8, cursor, offset, order},
                 scratch,
