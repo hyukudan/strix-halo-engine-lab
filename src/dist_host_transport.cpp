@@ -2745,8 +2745,11 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
             if (const char* c = strix::envcfg::text("STRIX_DIST_USB4_CALIBRATE"); transport_has(options.transport_capabilities, usb4_joint_calibration) && c && std::string(c) == "joint" && !explicit_weights && accepted.size() > 1U)
                 weights.flags |= plan_joint;
             // Stabilize noisy startup per-cable probes when all cables report the same positive link rate and the
-            // user did not override STRIX_DIST_USB4_WEIGHTS or request joint calibration.
-            if (!explicit_weights && (weights.flags & plan_joint) == 0U && options.probe_bytes != 0U && order.size() > 1U) {
+            // user did not override STRIX_DIST_USB4_WEIGHTS, request joint calibration, or opt out via
+            // STRIX_DIST_USB4_EQUALIZE=0.
+            const char* eq = strix::envcfg::text("STRIX_DIST_USB4_EQUALIZE");
+            const bool equalize_ok = !(eq && eq[0] == '0' && eq[1] == '\0');
+            if (equalize_ok && !explicit_weights && (weights.flags & plan_joint) == 0U && options.probe_bytes != 0U && order.size() > 1U) {
                 std::vector<std::string> cable;
                 std::vector<double> gbps;
                 cable.reserve(accepted.size());
@@ -2755,7 +2758,9 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
                     cable.push_back(candidates[i].info.xdomain);
                     gbps.push_back(candidates[i].info.link_gbps);
                 }
-                (void)rules::equalize_symmetric_link_weights(std::span<std::uint32_t>(weights.weight, accepted.size()), cable, gbps);
+                if (rules::equalize_symmetric_link_weights(std::span<std::uint32_t>(weights.weight, accepted.size()), cable, gbps)) {
+                    std::fprintf(stderr, "usb4: equalized symmetric link weights across %zu cables (set STRIX_DIST_USB4_EQUALIZE=0 to keep raw probe weights)\n", order.size());
+                }
             }
             if (weights.version != 2U && single_crc_wanted()) weights.flags |= plan_single_crc;  // v2 plans carry no flags
         }
