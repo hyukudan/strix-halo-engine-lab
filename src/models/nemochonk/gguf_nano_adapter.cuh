@@ -17269,9 +17269,14 @@ struct NanoRunner {
     // position tracking, DSA prefill_pos forwarding, and MTP warm-up cannot drift.
     template <typename Token>
     PrefillPromptResult prefill_prompt(const Token *tokens, std::size_t count, unsigned chunk,
-                                       const PrefillPromptOptions &opts = {}) {
+                                       const PrefillPromptOptions &opts) {
         static_assert(sizeof(Token) == sizeof(unsigned), "prefill_prompt expects 32-bit token IDs");
-        PrefillPromptResult res{};
+        struct OverrideGuard {
+            bool &flag;
+            bool active;
+            ~OverrideGuard() { if (active) flag = false; }
+        };
+        PrefillPromptResult res{};  // res.pos outlives the per-chunk async H2D copy (same role as ring_pos0).
         const unsigned eff_chunk = std::max(1U, chunk);
         for (std::size_t off = 0; off < count; off += eff_chunk) {
             if (opts.cancel && opts.cancel()) {
@@ -17286,21 +17291,21 @@ struct NanoRunner {
                                                  STRIX_GN_API(MemcpyHostToDevice), stream));
             const auto t0 = opts.on_chunk ? std::chrono::steady_clock::now()
                                           : std::chrono::steady_clock::time_point{};
-            if (opts.apply_overrides) {
-                override_active = !embed_overrides.empty();
-                active_override_pos0 = res.pos;
-            }
-            const bool is_last = (off + t == count);
-            if (opts.use_eagle_last && is_last) {
-                forward_eagle(t, d_pos.p, false, &res.pos);
-            } else {
-                const LastLayerMode llm = opts.tail_only_last
-                    ? (is_last ? LastLayerMode::tail_only : LastLayerMode::skip_tail)
-                    : LastLayerMode::full;
-                forward_batch_device(t, d_pos.p, false, &res.pos, llm);
-            }
-            if (opts.apply_overrides) {
-                override_active = false;
+            {
+                OverrideGuard ov_guard{override_active, opts.apply_overrides};
+                if (opts.apply_overrides) {
+                    override_active = !embed_overrides.empty();
+                    active_override_pos0 = res.pos;
+                }
+                const bool is_last = (off + t == count);
+                if (opts.use_eagle_last && is_last) {
+                    forward_eagle(t, d_pos.p, false, &res.pos);
+                } else {
+                    const LastLayerMode llm = opts.tail_only_last
+                        ? (is_last ? LastLayerMode::tail_only : LastLayerMode::skip_tail)
+                        : LastLayerMode::full;
+                    forward_batch_device(t, d_pos.p, false, &res.pos, llm);
+                }
             }
             if (opts.on_chunk) {
                 gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
