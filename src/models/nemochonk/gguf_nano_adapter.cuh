@@ -2052,9 +2052,9 @@ struct ResidentTensor {
 };
 
 // Runtime selector for Nano's IU4A4 activation group size and S1 selective clipping:
-//   32 (default) = G32 everywhere, clip 1.0f
-//   64           = G64 everywhere, clip 1.0f (also backward-compatible default when STRIX_HIP_IU4A4_GROUP64=1)
-//   s1           = Opus S1: G64 + clip 0.9f everywhere except ffn_down_shexp.weight & ffn_down.weight (G32, clip 1.0f)
+//   s1 (default on HIP TURBO, W13-226) = Opus S1: G64 + clip 0.9f everywhere except ffn_down_shexp.weight & ffn_down.weight (G32, clip 1.0f)
+//   32 (opt-out) = G32 everywhere, clip 1.0f
+//   64           = G64 everywhere, clip 1.0f (backward-compatible default when STRIX_HIP_IU4A4_GROUP64=1)
 enum class Iu4a4GroupMode : unsigned { g32 = 0U, g64 = 1U, s1 = 2U };
 
 inline Iu4a4GroupMode iu4a4_group_mode() {
@@ -2070,6 +2070,8 @@ inline Iu4a4GroupMode iu4a4_group_mode() {
         }
 #if defined(STRIX_HIP_IU4A4_GROUP64) && STRIX_HIP_IU4A4_GROUP64
         return Iu4a4GroupMode::g64;
+#elif defined(__HIPCC__)
+        return Iu4a4GroupMode::s1;
 #else
         return Iu4a4GroupMode::g32;
 #endif
