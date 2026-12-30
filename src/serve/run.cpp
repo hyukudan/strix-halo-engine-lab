@@ -284,6 +284,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             if (!rot_lut_request.empty()) throw std::invalid_argument("--rot-lut is a worker option");
             if (!request.pair && request.pair_replicas.size() < 2U)
                 throw std::invalid_argument("a single --replica is not supported; pass 2..64 --replica endpoints to launch strix-router, or omit --replica for direct single-node serving");
+            request.pair = true; // 2+ --replica is a pair/router launch for every downstream consumer
             if (request.moe_expansion.given()) throw std::invalid_argument("set MoE width when launching each worker");
             if (!request.vision.empty())
                 throw std::invalid_argument("--vision is a worker option: start each replica with it, not the pair router");
