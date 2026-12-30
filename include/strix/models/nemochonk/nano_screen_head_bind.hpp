@@ -25,7 +25,7 @@ struct NanoScreenHead {
 
     static constexpr bool admits_rotation(std::string_view profile, unsigned concurrency,
                                           bool iu4, bool external, unsigned drafts = 0) {
-        return profile == "turbo" && concurrency == 1 && iu4 && !external && drafts <= 1;
+        return profile == "turbo" && concurrency == 1 && iu4 && !external && drafts <= 3;
     }
 
     // Borrow immutable host IU4_G64_SOA output.weight planes (signed low
