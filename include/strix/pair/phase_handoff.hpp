@@ -7,6 +7,7 @@
 //   - Piece validation: bounds checking, no self-overlap, full coverage across ranks with zero gaps/overlaps
 //   - Deterministic FNV-1a 64-bit handoff digest (`digest`) and mismatch refusal (`verify_digest`)
 //   - Ordered decode transition (`enter_decode`): quiesce -> canonicalize -> slice(segments) -> activate_decode
+//   - Ordered prefill transition (`enter_prefill`): quiesce -> activate_prefill
 //
 // Reuses `strix::pair::tp::Segment` and `strix::host_fnv` without replacing existing pair headers.
 // Weight views remain separate from state pieces (`ExpertView`).
@@ -31,6 +32,7 @@ namespace strix::pair::handoff {
 
 enum class Prefill : std::uint8_t { solo, tensor, ring, stages };
 enum class Decode : std::uint8_t { solo, tensor };
+enum class DecodeRoute : std::uint8_t { automatic, tensor, solo };
 enum class Rule : std::uint8_t { replicated, segments, reset, drop };
 
 struct Piece {
@@ -56,6 +58,7 @@ struct Traits {
 struct Policy {
     Prefill preferred_prefill = Prefill::ring;
     Decode preferred_decode = Decode::tensor;
+    DecodeRoute decode_route = DecodeRoute::tensor;  // preserves existing behavior; automatic picks tensor iff ring
     bool allow_shared_weights = true;
     bool allow_drafter = false;
 };
@@ -117,8 +120,12 @@ struct Ops {
         throw std::invalid_argument("handoff: no valid prefill mode for given traits");
     }
 
+    const bool want_tensor =
+        policy.decode_route == DecodeRoute::automatic ? (prefill == Prefill::ring)
+        : policy.decode_route == DecodeRoute::solo    ? false
+                                                      : (policy.preferred_decode == Decode::tensor);
     Decode decode = Decode::solo;
-    if (policy.preferred_decode == Decode::tensor && traits.supports_tensor_decode) {
+    if (want_tensor && traits.supports_tensor_decode) {
         decode = Decode::tensor;
     } else if (traits.has_full_weights) {
         decode = Decode::solo;
@@ -212,12 +219,18 @@ inline void validate_coverage(std::span<const std::vector<Piece>> per_rank) {
     }
 }
 
-[[nodiscard]] inline std::uint64_t digest(const Route& route, std::span<const Piece> pieces) noexcept {
+[[nodiscard]] inline std::uint64_t digest(const Route& route, std::span<const Piece> pieces,
+                                          std::size_t prompt_len = 0, std::uint32_t window_width = 0,
+                                          std::uint64_t request_seq = 0, bool mtp = false) noexcept {
     std::uint64_t h = host_fnv::field(host_fnv::offset64, "STRIX_PHASE_HANDOFF_V1");
     h = host_fnv::byte(h, static_cast<unsigned char>(route.prefill));
     h = host_fnv::byte(h, static_cast<unsigned char>(route.decode));
     h = host_fnv::byte(h, route.shared_weights ? 1U : 0U);
     h = host_fnv::byte(h, route.drafter ? 1U : 0U);
+    h = host_fnv::word(h, static_cast<std::uint64_t>(prompt_len));
+    h = host_fnv::word(h, static_cast<std::uint64_t>(window_width));
+    h = host_fnv::word(h, request_seq);
+    h = host_fnv::byte(h, mtp ? 1U : 0U);
     h = host_fnv::word(h, static_cast<std::uint64_t>(pieces.size()));
     for (const auto& p : pieces) {
         h = host_fnv::field(h, p.name);
@@ -238,9 +251,17 @@ inline void verify_digest(std::uint64_t local, std::uint64_t peer) {
     if (local != peer) throw std::runtime_error("handoff: digest mismatch");
 }
 
+inline void enter_prefill(const Ops& ops) {
+    if (ops.quiesce) ops.quiesce();
+    if (ops.activate_prefill) ops.activate_prefill();
+}
+
 inline void enter_decode(const Route& route, std::span<const Piece> pieces, const Ops& ops,
-                         std::optional<std::uint64_t> expected_digest = std::nullopt) {
-    if (expected_digest.has_value()) verify_digest(digest(route, pieces), *expected_digest);
+                         std::optional<std::uint64_t> expected_digest = std::nullopt,
+                         std::size_t prompt_len = 0, std::uint32_t window_width = 0,
+                         std::uint64_t request_seq = 0, bool mtp = false) {
+    if (expected_digest.has_value())
+        verify_digest(digest(route, pieces, prompt_len, window_width, request_seq, mtp), *expected_digest);
     for (const auto& p : pieces) validate_piece(p);
 
     if (ops.quiesce) ops.quiesce();

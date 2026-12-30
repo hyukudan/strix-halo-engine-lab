@@ -235,6 +235,127 @@ void test_choose() {
     check(solo_r == ho::Route{ho::Prefill::solo, ho::Decode::solo, false, true}, "choose world=1 selects solo+solo");
 }
 
+void test_decode_route_table() {
+    ho::Traits nano;
+    nano.world = 2U;
+    nano.has_full_weights = true;
+    nano.supports_ring = true;
+    nano.supports_tensor_decode = true;
+    nano.supports_shared_weights = true;
+    nano.supports_drafter = true;
+
+    ho::Policy pol;
+    pol.preferred_prefill = ho::Prefill::ring;
+    pol.preferred_decode = ho::Decode::tensor;
+    pol.allow_shared_weights = true;
+    pol.allow_drafter = true;
+
+    // automatic: ring -> tensor, single window -> solo
+    pol.decode_route = ho::DecodeRoute::automatic;
+    check(ho::choose(16384U, 8192U, nano, pol) == ho::Route{ho::Prefill::ring, ho::Decode::tensor, true, true},
+          "DecodeRoute::automatic long selects ring+tp2");
+    check(ho::choose(8193U, 8192U, nano, pol) == ho::Route{ho::Prefill::ring, ho::Decode::tensor, true, true},
+          "DecodeRoute::automatic 8193 selects ring+tp2");
+    check(ho::choose(8192U, 8192U, nano, pol) == ho::Route{ho::Prefill::solo, ho::Decode::solo, false, true},
+          "DecodeRoute::automatic 8192 selects solo+solo");
+    check(ho::choose(8191U, 8192U, nano, pol) == ho::Route{ho::Prefill::solo, ho::Decode::solo, false, true},
+          "DecodeRoute::automatic 8191 selects solo+solo");
+
+    // tensor: tensor even on single window
+    pol.decode_route = ho::DecodeRoute::tensor;
+    check(ho::choose(16384U, 8192U, nano, pol) == ho::Route{ho::Prefill::ring, ho::Decode::tensor, true, true},
+          "DecodeRoute::tensor long selects ring+tp2");
+    check(ho::choose(8192U, 8192U, nano, pol) == ho::Route{ho::Prefill::solo, ho::Decode::tensor, true, true},
+          "DecodeRoute::tensor short selects solo+tp2");
+
+    // solo: solo decode even when ring prefill is admitted
+    pol.decode_route = ho::DecodeRoute::solo;
+    check(ho::choose(16384U, 8192U, nano, pol) == ho::Route{ho::Prefill::ring, ho::Decode::solo, false, true},
+          "DecodeRoute::solo long selects ring+solo");
+    check(ho::choose(8192U, 8192U, nano, pol) == ho::Route{ho::Prefill::solo, ho::Decode::solo, false, true},
+          "DecodeRoute::solo short selects solo+solo");
+
+    // Fallback when full weights unavailable: DecodeRoute::solo / automatic still yield tensor decode
+    ho::Traits sharded = nano;
+    sharded.has_full_weights = false;
+    sharded.supports_tensor_prefill = true;
+    pol.decode_route = ho::DecodeRoute::automatic;
+    check(ho::choose(4096U, 8192U, sharded, pol) == ho::Route{ho::Prefill::tensor, ho::Decode::tensor, false, true},
+          "DecodeRoute::automatic without full weights falls back to tensor");
+    pol.decode_route = ho::DecodeRoute::solo;
+    check(ho::choose(4096U, 8192U, sharded, pol) == ho::Route{ho::Prefill::tensor, ho::Decode::tensor, false, true},
+          "DecodeRoute::solo without full weights falls back to tensor");
+}
+
+void test_enter_prefill_and_repeat() {
+    const auto r0 = make_nano_pieces(0U);
+    const ho::Route route{ho::Prefill::ring, ho::Decode::tensor, true, true};
+
+    std::vector<std::string> log;
+    ho::Ops ops;
+    ops.quiesce = [&] { log.emplace_back("quiesce"); };
+    ops.canonicalize = [&] { log.emplace_back("canonicalize"); };
+    ops.slice = [&](const ho::Piece& p) { log.push_back(std::string("slice:") + std::string(p.name)); };
+    ops.activate_decode = [&] { log.emplace_back("activate_decode"); };
+    ops.activate_prefill = [&] { log.emplace_back("activate_prefill"); };
+
+    // prefill -> decode -> prefill -> decode
+    ho::enter_prefill(ops);
+    ho::enter_decode(route, r0, ops);
+    ho::enter_prefill(ops);
+    ho::enter_decode(route, r0, ops);
+
+    const std::vector<std::string> expected{
+        "quiesce", "activate_prefill",
+        "quiesce", "canonicalize", "slice:gdp.memory", "slice:gdp.history", "activate_decode",
+        "quiesce", "activate_prefill",
+        "quiesce", "canonicalize", "slice:gdp.memory", "slice:gdp.history", "activate_decode",
+    };
+    check(log == expected, "enter_prefill / enter_decode round-trip ordering");
+
+    // Repeated enter_prefill with empty hooks is a safe no-op.
+    ho::enter_prefill(ho::Ops{});
+    ho::enter_prefill(ho::Ops{});
+    check(true, "repeated enter_prefill with empty Ops is safe");
+}
+
+void test_digest_metadata_sensitivity() {
+    const auto r0 = make_nano_pieces(0U);
+    const ho::Route route{ho::Prefill::ring, ho::Decode::tensor, true, true};
+
+    const std::uint64_t base = ho::digest(route, r0, 16384U, 8192U, 1ULL, false);
+    const std::uint64_t same = ho::digest(route, r0, 16384U, 8192U, 1ULL, false);
+    check(base == same, "extended digest deterministic");
+
+    const std::uint64_t diff_prompt = ho::digest(route, r0, 16385U, 8192U, 1ULL, false);
+    const std::uint64_t diff_window = ho::digest(route, r0, 16384U, 4096U, 1ULL, false);
+    const std::uint64_t diff_seq = ho::digest(route, r0, 16384U, 8192U, 2ULL, false);
+    const std::uint64_t diff_mtp = ho::digest(route, r0, 16384U, 8192U, 1ULL, true);
+
+    check(base != diff_prompt, "digest sensitive to prompt_len");
+    check(base != diff_window, "digest sensitive to window_width");
+    check(base != diff_seq, "digest sensitive to request_seq");
+    check(base != diff_mtp, "digest sensitive to mtp");
+
+    check_throws([&] { ho::verify_digest(base, diff_seq); }, "verify_digest rejects request_seq mismatch");
+    check_throws([&] { ho::verify_digest(base, diff_mtp); }, "verify_digest rejects mtp mismatch");
+
+    // enter_decode matches when metadata agrees and rejects when request_seq or mtp disagrees
+    bool activated = false;
+    ho::Ops ops;
+    ops.slice = [&](const ho::Piece&) {};
+    ops.activate_decode = [&] { activated = true; };
+    ho::enter_decode(route, r0, ops, base, 16384U, 8192U, 1ULL, false);
+    check(activated, "enter_decode accepts matching extended digest");
+
+    activated = false;
+    check_throws([&] { ho::enter_decode(route, r0, ops, diff_seq, 16384U, 8192U, 1ULL, false); },
+                 "enter_decode rejects request_seq digest mismatch");
+    check_throws([&] { ho::enter_decode(route, r0, ops, diff_mtp, 16384U, 8192U, 1ULL, false); },
+                 "enter_decode rejects mtp digest mismatch");
+    check(!activated, "enter_decode does not activate on metadata digest mismatch");
+}
+
 }  // namespace
 
 int main() {
@@ -243,6 +364,9 @@ int main() {
     test_hy4_all_replicated();
     test_refusals();
     test_choose();
+    test_decode_route_table();
+    test_enter_prefill_and_repeat();
+    test_digest_metadata_sensitivity();
     if (failures != 0) {
         std::printf("%d failure(s)\n", failures);
         return 1;
