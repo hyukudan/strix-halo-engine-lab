@@ -8,6 +8,7 @@
 #ifdef __HIPCC__
 #include "strix/hip_arch_caps.hpp"
 #include <hip/hip_runtime.h>
+#include <hip/hip_ext.h>
 #define STRIX_REGW_HD __host__ __device__
 #else
 #define STRIX_REGW_HD
@@ -213,7 +214,11 @@ __global__ __launch_bounds__(256, wave_floor(Bucket, relax_large_tiles)) void ge
     const std::size_t wrow = std::size_t(tile.expert) * n + base + tid;
     const auto *w = weights + wrow * (k / 32) * 17;
     alignas(16) __shared__ _Float16 a[2][16 * F][72];
+    constexpr bool deep = !Up && F <= 5;
     Chunk next = load_chunk(w);
+    Chunk ahead{};
+    if constexpr (deep)
+        if (k > 64) ahead = load_chunk(w + 34);
     typename Ops::Acc acc[F][2] = {};
     for (unsigned p = 0; p < k; p += 64, w += 34) {
         const unsigned bank = (p / 64) & 1;
@@ -226,7 +231,10 @@ __global__ __launch_bounds__(256, wave_floor(Bucket, relax_large_tiles)) void ge
         }
         __syncthreads();
         const Chunk current = next;
-        if (p + 64 < k) next = load_chunk(w + 34);
+        if constexpr (deep) {
+            next = ahead;
+            if (k - p > 128) ahead = load_chunk(w + 68);
+        } else if (p + 64 < k) next = load_chunk(w + 34);
 #pragma unroll
         for (unsigned block = 0; block < 2; ++block) {
             const Payload payload = current.codes[block];
@@ -291,9 +299,18 @@ inline hipError_t launch(Work work, const unsigned *starts, const std::uint8_t *
     }
     const unsigned count = limit(F, experts, slots);
     if (count) {
-        gemm<F, Up, Ops><<<dim3(n / 256, count, parts(F)), 256, 0, stream>>>(
-            work.counts, work.tiles + offset(F, experts, slots), weights,
-            reinterpret_cast<const _Float16 *>(input), out, k, n, clamp);
+        // F1 always has a nonzero grid and fences Up. Down buckets read
+        // immutable lists and write disjoint rows. F7 stays ordered.
+        if constexpr (!Up && F > 1 && F < buckets) {
+            hipExtLaunchKernelGGL((gemm<F, Up, Ops>), dim3(n / 256, count, parts(F)), dim3(256),
+                0, stream, nullptr, nullptr, hipExtAnyOrderLaunch, work.counts,
+                work.tiles + offset(F, experts, slots), weights,
+                reinterpret_cast<const _Float16 *>(input), out, k, n, clamp);
+        } else {
+            gemm<F, Up, Ops><<<dim3(n / 256, count, parts(F)), 256, 0, stream>>>(
+                work.counts, work.tiles + offset(F, experts, slots), weights,
+                reinterpret_cast<const _Float16 *>(input), out, k, n, clamp);
+        }
         if (auto err = hipGetLastError(); err != hipSuccess) return err;
     }
     if constexpr (F < buckets)
