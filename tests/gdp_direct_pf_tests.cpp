@@ -23,12 +23,15 @@ static float dot(const float *s, const float *x) {
     return partial[0];
 }
 
-static bool check(unsigned tokens) {
+template <class X> static bool check(unsigned tokens, std::vector<float> &results, float scale = 1.f) {
     constexpr unsigned heads = 2, head = 1;
     std::mt19937 rng(52);
     auto sample = [&] { return (float(rng() % 2049U) - 1024.f) / 8192.f; };
     std::vector<float> x(tokens * heads * 704), beta(tokens * heads * 3), retain(tokens * heads);
-    for (auto &a : x) a = sample();
+    for (auto &a : x) a = sample() * scale;
+    std::vector<X> stored(x.size());
+    for (std::size_t i = 0; i < x.size(); ++i) stored[i] = static_cast<X>(x[i]);
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = float(stored[i]);
     for (auto &a : beta) a = 0.5f + sample();
     for (auto &a : retain) a = 0.85f + sample();
     float state[64][128];
@@ -41,7 +44,7 @@ static bool check(unsigned tokens) {
     Prefetch<64, 256> pending[256];
     auto fetch = [&](unsigned first) {
         for (unsigned i = 0; i < 256; ++i)
-            pending[i].fetch(x.data(), beta.data(), retain.data(), first, std::min(8U, tokens - first), i, heads,
+            pending[i].fetch(stored.data(), beta.data(), retain.data(), first, std::min(8U, tokens - first), i, heads,
                              head, 0, gate.data());
     };
     fetch(0);
@@ -55,7 +58,7 @@ static bool check(unsigned tokens) {
             Tile<32> split{};
             for (unsigned i = 0; i < 128; ++i) {
                 Prefetch<32> part{};
-                part.fetch(x.data(), beta.data(), retain.data(), first, std::min(8U, tokens - first),
+                part.fetch(stored.data(), beta.data(), retain.data(), first, std::min(8U, tokens - first),
                            i, heads, head, half * 32, gate.data());
                 part.publish(split, i);
             }
@@ -78,6 +81,7 @@ static bool check(unsigned tokens) {
                     for (int k = 0; k < 128; ++k) s[k] = std::fma(key[k], d, s[k]);
                 }
                 const float y = rows[v].step(stage, int(t - first), v, 0);
+                results.push_back(y);
                 if (std::bit_cast<unsigned>(y) != std::bit_cast<unsigned>(dot(s, q)))
                     return false;
                 for (int k = 0; k < 128; ++k)
@@ -87,15 +91,34 @@ static bool check(unsigned tokens) {
             }
         }
     }
+    for (auto &row : state)
+        for (float a : row) results.push_back(a);
     return true;
 }
 
 int main() {
     for (unsigned t : {1U, 7U, 8U, 9U, 17U, 32U, 64U}) {
-        if (!check(t)) {
+        std::vector<float> baseline;
+        if (!check<float>(t, baseline)) {
             std::fprintf(stderr, "GDP recurrence mismatch T=%u\n", t);
             return 1;
         }
+#ifdef __FLT16_MANT_DIG__
+        std::vector<float> rounded;
+        // Original samples are exactly representable in half. Exercise rounding too.
+        constexpr float scale = 0.98765f;
+        baseline.clear();
+        if (!check<float>(t, baseline, scale) || !check<_Float16>(t, rounded, scale)) return 1;
+        float output_error = 0, state_error = 0;
+        for (std::size_t i = 0; i < baseline.size(); ++i) {
+            float &error = i < t * 64 ? output_error : state_error;
+            const float diff = std::abs(baseline[i] - rounded[i]);
+            if (!std::isfinite(diff)) return 1;
+            error = std::max(error, diff);
+        }
+        std::printf("T=%u FP16 max abs output=%g state=%g\n", t, output_error, state_error);
+        if (output_error == 0 || state_error == 0 || output_error > 0.0002f || state_error > 0.0002f) return 1;
+#endif
         std::printf("GDP bitwise CPU parity T=%u\n", t);
     }
 }
