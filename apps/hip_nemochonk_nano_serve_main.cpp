@@ -1,19 +1,27 @@
-// Single-rank HTTP worker for NemoChonk-Nano-95B (GGUF) behind strix-router DP2 replicas.
+// HTTP worker for NemoChonk-Nano-95B (GGUF): single-rank DP2 replica or two-rank EP2 ring+TP2 pair.
 // Reuses strix::serve (ApiService, GenerationQueue, SerialSessionOwner, HttpServer,
-// bind_worker_execution_identity) and strix::nemochonk::gguf_nano::NanoRunner.
+// bind_worker_execution_identity), strix::serve::pair_control, and strix::nemochonk::gguf_nano::NanoRunner.
 // Does not define any device kernels or roll a custom HTTP server.
 
 #include "../src/models/nemochonk/gguf_nano_adapter.cuh"
 #include "../src/models/nemochonk/nano_cohort_backend.hpp"
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+#include "../src/models/nemochonk/flash_fast.cuh"
+#include "strix/dist/open_transport.hpp"
+#include "strix/dist/split_allreduce_hip.hpp"
+#include "strix/pair/handshake_hip.hpp"
+#endif
 #include "strix/env_flags.hpp"
 #include "strix/models/nemochonk/nano_launch_defaults.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/pair/phase_handoff.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/deployment.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/serve/pair_serial_control.hpp"
 #include "strix/serve/serial_session_owner.hpp"
 #include "strix/serve/tokenizer.hpp"
 #include "strix/tokenizer/tekken.hpp"
@@ -21,6 +29,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
@@ -28,6 +37,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <iterator>
 #include <memory>
@@ -52,6 +62,8 @@ namespace strix::nemochonk::nano_serve {
 
 namespace gn = strix::nemochonk::gguf_nano;
 namespace gpu = strix::exec::gpu_rows;
+namespace handoff = strix::pair::handoff;
+namespace pc = strix::serve::pair_control;
 namespace sv = strix::serve;
 using Clock = std::chrono::steady_clock;
 
@@ -62,6 +74,301 @@ std::atomic<bool> g_stop_requested{false};
 extern "C" void handle_stop_signal(int) {
     g_stop_requested.store(true, std::memory_order_release);
 }
+
+const char* prefill_name(handoff::Prefill p) noexcept {
+    switch (p) {
+        case handoff::Prefill::solo: return "solo";
+        case handoff::Prefill::tensor: return "tensor";
+        case handoff::Prefill::ring: return "ring";
+        case handoff::Prefill::stages: return "stages";
+    }
+    return "solo";
+}
+
+const char* decode_name(handoff::Decode d) noexcept {
+    switch (d) {
+        case handoff::Decode::solo: return "solo";
+        case handoff::Decode::tensor: return "tp2";
+    }
+    return "solo";
+}
+
+handoff::DecodeRoute parse_decode_route(std::string_view s) {
+    if (s == "auto") return handoff::DecodeRoute::automatic;
+    if (s == "tp2") return handoff::DecodeRoute::tensor;
+    if (s == "solo") return handoff::DecodeRoute::solo;
+    throw std::invalid_argument("invalid --decode-route (expected auto|tp2|solo): " + std::string(s));
+}
+
+std::uint64_t count_windows(std::size_t prompt_len, unsigned width) noexcept {
+    if (width == 0U) return 1U;
+    return static_cast<std::uint64_t>((prompt_len + width - 1U) / width);
+}
+
+std::string make_route_extra_json(const handoff::Route& route, std::uint64_t windows, bool mtp) {
+    std::ostringstream oss;
+    oss << "{\"prefill\":\"" << prefill_name(route.prefill)
+        << "\",\"decode\":\"" << decode_name(route.decode)
+        << "\",\"windows\":" << windows
+        << ",\"mtp\":" << (mtp ? "true" : "false") << "}";
+    return oss.str();
+}
+
+struct PairTelemetrySnapshot {
+    std::string policy;
+    std::string last_prefill;
+    std::string last_decode;
+    std::uint64_t last_windows = 0;
+    bool last_mtp = false;
+    std::uint64_t ring_tp2_count = 0;
+    std::uint64_t ring_solo_count = 0;
+    std::uint64_t solo_tp2_count = 0;
+    std::uint64_t solo_solo_count = 0;
+    std::uint64_t keepalive_count = 0;
+    std::uint64_t abort_count = 0;
+    std::string peer_health;
+    std::string transport_name;
+};
+
+struct PairTelemetry {
+    mutable std::mutex mu;
+    PairTelemetrySnapshot data;
+
+    void init_pair(std::string policy, std::string transport) {
+        std::lock_guard<std::mutex> lock(mu);
+        data.policy = std::move(policy);
+        data.transport_name = std::move(transport);
+        data.peer_health = "healthy";
+        data.last_prefill = "none";
+        data.last_decode = "none";
+    }
+
+    void record_route(const handoff::Route& r, std::uint64_t windows, bool mtp) {
+        std::lock_guard<std::mutex> lock(mu);
+        data.last_prefill = prefill_name(r.prefill);
+        data.last_decode = decode_name(r.decode);
+        data.last_windows = windows;
+        data.last_mtp = mtp;
+        if (r.prefill == handoff::Prefill::ring && r.decode == handoff::Decode::tensor) ++data.ring_tp2_count;
+        else if (r.prefill == handoff::Prefill::ring && r.decode == handoff::Decode::solo) ++data.ring_solo_count;
+        else if (r.prefill == handoff::Prefill::solo && r.decode == handoff::Decode::tensor) ++data.solo_tp2_count;
+        else ++data.solo_solo_count;
+    }
+
+    void record_keepalive() {
+        std::lock_guard<std::mutex> lock(mu);
+        ++data.keepalive_count;
+    }
+
+    void record_abort() {
+        std::lock_guard<std::mutex> lock(mu);
+        ++data.abort_count;
+        data.peer_health = "failed";
+    }
+
+    [[nodiscard]] PairTelemetrySnapshot snapshot() const {
+        std::lock_guard<std::mutex> lock(mu);
+        return data;
+    }
+};
+
+handoff::Traits make_pair_traits(const gn::NanoRunner& runner, bool pair_mode, bool has_images) {
+    handoff::Traits t;
+    t.world = pair_mode ? 2U : 1U;
+    t.has_full_weights = runner.has_full_width_weights();
+    t.supports_ring = pair_mode && !has_images && runner.has_full_width_weights();
+    t.supports_stages = false;
+    t.supports_tensor_decode = pair_mode && (runner.decode_mode == gn::NanoRunner::DecodeMode::tp2);
+    t.supports_tensor_prefill = false;
+    t.supports_shared_weights = pair_mode && runner.has_full_width_weights() && t.supports_tensor_decode;
+    t.supports_drafter = (runner.mtp_drafter != nullptr);
+    return t;
+}
+
+handoff::Policy make_pair_policy(handoff::DecodeRoute decode_route, bool use_mtp) {
+    handoff::Policy p;
+    p.preferred_prefill = handoff::Prefill::ring;
+    p.preferred_decode = (decode_route == handoff::DecodeRoute::solo)
+        ? handoff::Decode::solo : handoff::Decode::tensor;
+    p.decode_route = decode_route;
+    p.allow_shared_weights = true;
+    p.allow_drafter = use_mtp;
+    return p;
+}
+
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+std::string pair_spec(const std::string& peer, unsigned rank) {
+    try {
+        (void)strix::dist::parse_transport(peer, strix::dist::pair_transport);
+        return peer;
+    } catch (const std::invalid_argument&) {
+    }
+    const auto colon = peer.rfind(':');
+    if (colon == std::string::npos || colon + 1 == peer.size()) {
+        throw std::invalid_argument("--ep2-peer takes HOST:PORT or a pair transport");
+    }
+    std::cerr << "WARNING: --ep2-peer " << peer
+              << " is bare HOST:PORT and falls back to TCP (prefer usb4auto or an explicit transport spec)\n";
+    return rank ? "tcp-connect:" + peer : "tcp-listen:" + peer.substr(colon + 1);
+}
+
+struct NanoEp2State {
+    strix::dist::OpenedTransport opened;
+    std::unique_ptr<strix::nemochonk::flash_fast::PartialLink> plink;
+    std::unique_ptr<strix::dist::PairAbortOnUnwind> abort_guard;
+    std::uint64_t direct_req = 1ULL;
+    std::mutex control_mu;
+    std::condition_variable idle_cv;
+    bool request_active = false;
+    bool stop_keepalive = false;
+    std::uint64_t next_request_seq = 0;
+    pc::Lockstep lock{0U};
+
+    [[nodiscard]] pc::ByteTransport make_byte_transport() const {
+        pc::ByteTransport tx;
+        tx.send = [this](std::span<const std::byte> data) { opened.host->send(data); };
+        tx.recv = [this](std::span<const std::byte> data) { opened.host->receive(data); };
+        return tx;
+    }
+};
+
+gn::Ep2Hooks open_nano_ep2_hooks(const std::shared_ptr<NanoEp2State>& ep_state, unsigned rank,
+                                  const std::string& peer, unsigned timeout_s, std::size_t width) {
+    namespace dist = strix::dist;
+    namespace pair = strix::pair;
+    dist::PairOptions wait;
+    wait.timeout = std::chrono::seconds(timeout_s);
+    wait.print_receipt = true;
+    ep_state->opened = dist::open_pair(pair_spec(peer, rank), std::uint32_t(rank), wait);
+    ep_state->plink = std::make_unique<strix::nemochonk::flash_fast::PartialLink>(
+        *ep_state->opened.host, rank, width);
+    ep_state->abort_guard = std::make_unique<dist::PairAbortOnUnwind>(
+        ep_state->opened.host.get(), std::uint32_t(rank));
+    ep_state->lock = pc::Lockstep(std::uint32_t(rank));
+    std::cerr << "Nano HTTP EP2 rank " << rank << " of 2 over " << ep_state->opened.host->name();
+    if (ep_state->opened.direct) {
+        std::cerr << " + direct=" << ep_state->opened.direct->name()
+                  << " (" << ep_state->opened.direct->rings() << " rings, cap "
+                  << (ep_state->opened.direct->capacity() / 1024U) << " KiB)";
+    }
+    std::cerr << "\n";
+
+    gn::Ep2Hooks hooks;
+    ep_state->plink->set_batch_wire(pair::int8_g256_wire::WireFormat::fp32);
+    hooks.agree = [ep_state, rank](const gn::EpPolicy& local) {
+        gn::EpPolicy remote{};
+        ep_state->opened.host->exchange(std::as_bytes(std::span(local)),
+                                        std::as_writable_bytes(std::span(remote)));
+        remote[1] ^= 1U;
+        if (local != remote) {
+            constexpr auto reason = "EP2 peers disagree on rank, layout, wire, transport, overlap or batch policy";
+            ep_state->opened.host->abort_pair({rank, pair::FailureReason::protocol}, reason);
+            throw pair::ProtocolError(reason);
+        }
+    };
+    hooks.has_direct = (ep_state->opened.direct != nullptr && ep_state->opened.direct->capacity() > 0U);
+    hooks.exchange_sum_f32 = [ep_state, width](std::span<const unsigned> r_ids, float* partial,
+                                               std::size_t n_floats) {
+        if (n_floats == width) ep_state->plink->exchange_and_add(r_ids, partial);
+        else ep_state->plink->exchange_and_add_batch(r_ids, partial, n_floats);
+    };
+    hooks.exchange_raw_u16 = [ep_state](std::span<const unsigned> r_ids, const std::uint16_t* tx_u16,
+                                        std::uint16_t* rx_u16, std::size_t n_elems) {
+        ep_state->plink->exchange_bf16_raw(r_ids, tx_u16, rx_u16, n_elems);
+    };
+    hooks.exchange_argmax = [ep_state](unsigned* ids, float* vals, unsigned n) {
+        ep_state->plink->exchange_argmax_batch(ids, vals, n);
+    };
+    hooks.direct_exchange = [ep_state](hipStream_t stream, const std::byte* tx_bytes, std::byte* rx_bytes,
+                                       std::size_t payload_bytes, unsigned layer,
+                                       std::size_t next_payload_bytes, bool decode) -> bool {
+        auto* direct = ep_state->opened.direct.get();
+        if (!direct || direct->capacity() == 0U ||
+            (!decode && payload_bytes < gn::kDirectMinBytes)) return false;
+        const std::size_t hint_next =
+            (next_payload_bytes >= gn::kDirectMinBytes) ? next_payload_bytes : 0U;
+        const std::size_t cap = direct->capacity();
+        const std::size_t max_chunk = (cap >= 4096U) ? (cap & ~std::size_t(4095U)) : cap;
+        for (std::size_t off = 0; off < payload_bytes; off += max_chunk) {
+            const std::size_t len = std::min(max_chunk, payload_bytes - off);
+            const std::size_t next_off = off + max_chunk;
+            if (next_off < payload_bytes)
+                direct->expect_next(std::min(max_chunk, payload_bytes - next_off), 0U);
+            else if (hint_next > 0U)
+                direct->expect_next(std::min(max_chunk, hint_next), 0U);
+            const dist::ExchangeIdentity eid{1ULL, ep_state->direct_req++, 0x4E393542U, layer};
+            direct->start(stream, tx_bytes + off, len, eid);
+            direct->finish(stream, rx_bytes + off);
+        }
+        return true;
+    };
+    hooks.direct_split_start = [ep_state](hipStream_t stream, const std::byte* tx_bytes, std::byte* rx_bytes,
+                                          std::size_t payload_bytes, unsigned layer,
+                                          std::size_t next_payload_bytes) -> gn::Ep2Hooks::SplitExchange {
+        auto* direct = ep_state->opened.direct.get();
+        if (!direct || direct->capacity() == 0U || payload_bytes < gn::kDirectMinBytes) return {};
+        const std::size_t hint_next =
+            (next_payload_bytes >= gn::kDirectMinBytes) ? next_payload_bytes : 0U;
+        const std::size_t max_chunk = dist::ring_max_chunk_bytes(direct->capacity());
+        if (max_chunk == 0U) return {};
+        auto make_id = [ep_state, layer]() {
+            return dist::ExchangeIdentity{1ULL, ep_state->direct_req++, 0x4E393542U, layer};
+        };
+        auto split = std::make_shared<decltype(dist::make_split_allreduce(
+            direct, stream, tx_bytes, rx_bytes, payload_bytes, max_chunk, hint_next, make_id))>(
+            dist::make_split_allreduce(
+                direct, stream, tx_bytes, rx_bytes, payload_bytes, max_chunk, hint_next, make_id));
+        split->start();
+        return gn::Ep2Hooks::SplitExchange{
+            [split]() { return split->has_more(); },
+            [split]() { return split->is_done(); },
+            [split]() { return split->advance(); },
+            [split]() { split->finish(); },
+        };
+    };
+    hooks.split_first_chunk_bytes = [ep_state](std::size_t payload_bytes) -> std::size_t {
+        auto* direct = ep_state->opened.direct.get();
+        if (!direct || direct->capacity() == 0U || payload_bytes == 0U) return payload_bytes;
+        const std::size_t max_chunk = dist::ring_max_chunk_bytes(direct->capacity());
+        return dist::validate_next_ep_hint(payload_bytes, max_chunk, /*next_is_equal_split=*/true, 4U);
+    };
+    hooks.direct_quiesce = [ep_state](hipStream_t stream) {
+        if (ep_state->opened.direct && ep_state->opened.direct->capacity() > 0U)
+            ep_state->opened.direct->quiesce(stream);
+    };
+    hooks.host_send = [ep_state](std::span<const std::byte> data) {
+        ep_state->opened.host->send(data);
+    };
+    hooks.host_receive = [ep_state](std::span<const std::byte> data) {
+        ep_state->opened.host->receive(data);
+    };
+    hooks.host_abort = [ep_state](const std::string& why) {
+        ep_state->opened.host->abort(why);
+    };
+    return hooks;
+}
+
+std::uint64_t compute_ring_identity(const gn::NanoRunner& runner, const std::string& profile,
+                                    gn::DenseFmt dense_fmt, gn::HeadFmt head_fmt, bool use_mtp,
+                                    const std::vector<unsigned>& p, unsigned w, std::uint64_t seq) {
+    const std::string ring_spec = "nano-ring|L=" + std::to_string(runner.cfg.n_layers) +
+                                  "|H=" + std::to_string(runner.cfg.hidden) +
+                                  "|E=" + std::to_string(runner.cfg.experts) +
+                                  "|prof=" + profile +
+                                  "|dfmt=" + gn::dense_fmt_name(dense_fmt) +
+                                  "|hfmt=" + gn::head_fmt_name(head_fmt) +
+                                  "|iu4a4_grp=" + gn::iu4a4_group_mode_name(gn::iu4a4_group_mode()) +
+                                  "|split_kv=" + std::to_string(runner.split_kv_enabled ? 1 : 0) +
+                                  "|skip_idx=" + std::to_string(runner.skip_indexer ? 1 : 0) +
+                                  "|mtp=" + std::to_string(use_mtp ? 1 : 0) +
+                                  "|W=" + std::to_string(w) +
+                                  "|P=" + std::to_string(p.size()) +
+                                  "|seq=" + std::to_string(seq);
+    return strix::pair::layers::fnv(
+        strix::pair::layers::fnv(14695981039346656037ULL, ring_spec),
+        std::span<const std::uint32_t>(p.data(), p.size()));
+}
+#endif
 
 std::string read_api_key(const std::string& path) {
     if (path.empty()) return {};
@@ -115,8 +422,23 @@ private:
 
 class NanoHttpEngine final : public sv::GenerationEngine {
 public:
-    NanoHttpEngine(gn::NanoRunner& runner, std::uint64_t context_tokens, std::uint32_t eos_id, unsigned copy_max = 0U)
-        : runner_(runner), context_(context_tokens), eos_id_(eos_id), copy_max_(copy_max) {}
+    NanoHttpEngine(gn::NanoRunner& runner, std::uint64_t context_tokens, std::uint32_t eos_id,
+                   unsigned copy_max = 0U, bool pair_mode = false,
+                   handoff::DecodeRoute decode_route = handoff::DecodeRoute::automatic,
+                   std::string profile = "turbo", gn::DenseFmt dense_fmt = gn::DenseFmt::BF16,
+                   gn::HeadFmt head_fmt = gn::HeadFmt::Auto,
+                   std::shared_ptr<PairTelemetry> telemetry = nullptr
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+                   , std::shared_ptr<NanoEp2State> ep_state = nullptr
+#endif
+                   )
+        : runner_(runner), context_(context_tokens), eos_id_(eos_id), copy_max_(copy_max),
+          pair_mode_(pair_mode), decode_route_(decode_route), profile_(std::move(profile)),
+          dense_fmt_(dense_fmt), head_fmt_(head_fmt), telemetry_(std::move(telemetry))
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+          , ep_state_(std::move(ep_state))
+#endif
+    {}
 
     sv::GenerationStats generate(sv::GenerationJob& job) override {
         if (failed_.load(std::memory_order_acquire)) {
@@ -133,33 +455,111 @@ public:
         stats.prompt_tokens = job.prompt.size();
         stats.sampling = "greedy";
 
+        const unsigned chunk = std::max(1U, runner_.prefill_chunk);
+        const bool use_mtp = (runner_.mtp_drafter != nullptr);
+        const handoff::Route route = handoff::choose(
+            job.prompt.size(), chunk,
+            make_pair_traits(runner_, pair_mode_, /*has_images=*/false),
+            make_pair_policy(decode_route_, use_mtp));
+        const std::uint64_t windows = count_windows(job.prompt.size(), chunk);
+        stats.engine_extra.emplace_back("pair_route", make_route_extra_json(route, windows, use_mtp));
+        if (telemetry_) telemetry_->record_route(route, windows, use_mtp);
+
         if (job.on_admitted) job.on_admitted();
+
+        bool exchanged_in_turn = false;
+        std::uint64_t req_seq = 0;
+        const bool pair_tp2_decode = pair_mode_ && (route.decode == handoff::Decode::tensor);
+        const bool pair_ring_prefill = pair_mode_ && (route.prefill == handoff::Prefill::ring);
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        struct ActiveGuard {
+            std::shared_ptr<NanoEp2State> state;
+            bool engaged = false;
+            ~ActiveGuard() {
+                if (engaged && state) {
+                    std::lock_guard<std::mutex> lk(state->control_mu);
+                    state->request_active = false;
+                    state->idle_cv.notify_all();
+                }
+            }
+        } active_guard{ep_state_, false};
+        pc::ByteTransport pair_tx;
+        if (pair_mode_ && ep_state_) {
+            std::lock_guard<std::mutex> lk(ep_state_->control_mu);
+            ep_state_->request_active = true;
+            active_guard.engaged = true;
+            pair_tx = ep_state_->make_byte_transport();
+            req_seq = ++ep_state_->next_request_seq;
+            std::vector<std::int32_t> prompt_i32(job.prompt.size());
+            for (std::size_t i = 0; i < job.prompt.size(); ++i) {
+                prompt_i32[i] = static_cast<std::int32_t>(job.prompt[i]);
+            }
+            const auto frame = pc::make_request_frame(
+                ep_state_->lock, req_seq, route, prompt_i32, chunk,
+                static_cast<std::uint32_t>(job.max_tokens), use_mtp, copy_max_);
+            pc::send_request_frame(pair_tx, frame);
+            pc::send_prompt_ids(pair_tx, prompt_i32);
+            const std::uint64_t peer_digest = pc::exchange_digest(pair_tx, frame.digest, 0U);
+            if (peer_digest != frame.digest) {
+                ep_state_->opened.host->abort("pair_serial_control: handoff digest mismatch");
+                if (telemetry_) telemetry_->record_abort();
+                failed_.store(true, std::memory_order_release);
+                throw std::runtime_error("pair handoff digest mismatch");
+            }
+            ep_state_->lock.accept(pc::ControlChannel::header(frame));
+        }
+#endif
 
         try {
             const auto t_start = Clock::now();
+            runner_.enter_prefill_phase();
             runner_.reset_recurrent_state();
 
             const bool copy = runner_.mtp_drafter && strix::envcfg::nano_copy_ngram(1U);
             strix::lookup::HistoryCopyRing history;
             if (copy) history.append(job.prompt);
             unsigned pos = 0U;
-            const unsigned chunk = std::max(1U, runner_.prefill_chunk);
-            for (std::size_t off = 0; off < job.prompt.size(); off += chunk) {
-                if (job.client_gone && job.client_gone()) {
+            if (pair_ring_prefill) {
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+                std::vector<unsigned> prompt_u(job.prompt.begin(), job.prompt.end());
+                const std::uint64_t ring_id = compute_ring_identity(
+                    runner_, profile_, dense_fmt_, head_fmt_, use_mtp, prompt_u, chunk, req_seq);
+                exchanged_in_turn = true;
+                auto cancel_fn = [&]() { return job.client_gone && job.client_gone(); };
+                const auto rs = runner_.prefill_window_ring(prompt_u, chunk, ring_id, false, false, cancel_fn);
+                if (rs.cancelled) {
                     stats.finish = "cancelled";
                     stats.prefill_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
                     return stats;
                 }
-                const auto t = static_cast<unsigned>(std::min<std::size_t>(chunk, job.prompt.size() - off));
-                gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner_.pf.d_tok_ids->p, job.prompt.data() + off,
-                                                     t * sizeof(unsigned), STRIX_NANO_SERVE_API(MemcpyHostToDevice),
-                                                     runner_.stream));
-                gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner_.d_pos.p, &pos, sizeof(unsigned),
-                                                     STRIX_NANO_SERVE_API(MemcpyHostToDevice), runner_.stream));
-                runner_.forward_batch_device(t, runner_.d_pos.p, false);
-                if (runner_.mtp_drafter) runner_.warm_mtp_chunk(pos, t);
-                pos += t;
+                pos = static_cast<unsigned>(job.prompt.size());
+#else
+                throw std::runtime_error("ring prefill requires a HIP build with STRIX_ROW_EP2");
+#endif
+            } else {
+                for (std::size_t off = 0; off < job.prompt.size(); off += chunk) {
+                    if (!pair_tp2_decode && job.client_gone && job.client_gone()) {
+                        stats.finish = "cancelled";
+                        stats.prefill_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+                        return stats;
+                    }
+                    const auto t = static_cast<unsigned>(std::min<std::size_t>(chunk, job.prompt.size() - off));
+                    gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner_.pf.d_tok_ids->p, job.prompt.data() + off,
+                                                         t * sizeof(unsigned), STRIX_NANO_SERVE_API(MemcpyHostToDevice),
+                                                         runner_.stream));
+                    gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner_.d_pos.p, &pos, sizeof(unsigned),
+                                                         STRIX_NANO_SERVE_API(MemcpyHostToDevice), runner_.stream));
+                    runner_.forward_batch_device(t, runner_.d_pos.p, false);
+                    if (runner_.mtp_drafter) runner_.warm_mtp_chunk(pos, t);
+                    pos += t;
+                }
             }
+
+            if (pair_tp2_decode) {
+                exchanged_in_turn = true;
+                runner_.enter_decode_phase();
+            }
+            const bool solo_decode_phase = !pair_mode_ || !runner_.active_phase_is_decode;
 
             runner_.argmax_single_device(runner_.x_buf.p, runner_.d_batch_best_id.p);
             unsigned next_id = 0U;
@@ -190,7 +590,22 @@ public:
             };
             ++stats.cycles;
             emit(next_id);
+            std::uint64_t decode_round = 0;
             while (stats.finish == "length" && stats.generated_tokens < job.max_tokens && pos < context_) {
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+                if (pair_tp2_decode && ep_state_) {
+                    pc::DecodeControlWord ctrl;
+                    ctrl.round = ++decode_round;
+                    ctrl.request_seq = req_seq;
+                    ctrl.pos = static_cast<std::int32_t>(pos);
+                    ctrl.token = static_cast<std::int32_t>(next_id);
+                    ctrl.cont = 1U;
+                    ctrl.bad_flag = 0U;
+                    pc::send_decode_control(pair_tx, ctrl);
+                }
+#else
+                (void)decode_round;
+#endif
                 ++stats.cycles;
                 if (runner_.mtp_drafter && context_ - pos >= 2U && job.max_tokens - stats.generated_tokens >= 2U) {
                     const unsigned remaining = static_cast<unsigned>(
@@ -204,7 +619,7 @@ public:
                     unsigned target[strix::lookup::max_draft + 1U];
                     const unsigned accepted = verify_round(
                         pos, next_id, K, draft, target, copy ? &history : nullptr,
-                        proposal.count ? &proposal : nullptr);
+                        proposal.count ? &proposal : nullptr, solo_decode_phase);
                     for (unsigned i = 0U; i < accepted && stats.finish == "length"; ++i) {
                         if (copy) history.append(draft[i]);
                         ++pos;
@@ -220,7 +635,7 @@ public:
                                                      STRIX_NANO_SERVE_API(MemcpyHostToDevice), runner_.stream));
                 gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner_.d_pos.p, &pos, sizeof(unsigned),
                                                      STRIX_NANO_SERVE_API(MemcpyHostToDevice), runner_.stream));
-                if (runner_.use_graph) {
+                if (runner_.use_graph && solo_decode_phase) {
                     runner_.decode_graph.launch(runner_.stream, [&]() {
                         runner_.forward_batch_device(1U, runner_.d_pos.p, false);
                         runner_.argmax_single_device(runner_.x_buf.p, runner_.d_batch_best_id.p);
@@ -238,11 +653,41 @@ public:
                 ++pos;
                 emit(next_id);
             }
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+            if (pair_tp2_decode && ep_state_) {
+                pc::DecodeControlWord ctrl;
+                ctrl.round = ++decode_round;
+                ctrl.request_seq = req_seq;
+                ctrl.pos = static_cast<std::int32_t>(pos);
+                ctrl.token = static_cast<std::int32_t>(next_id);
+                ctrl.cont = 0U;
+                ctrl.bad_flag = 0U;
+                pc::send_decode_control(pair_tx, ctrl);
+            }
+#endif
 
             stats.decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_decode).count();
             return stats;
+        } catch (const std::exception& e) {
+            failed_.store(true, std::memory_order_release);
+            if (telemetry_) telemetry_->record_abort();
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+            if (exchanged_in_turn && ep_state_ && ep_state_->opened.host) {
+                try { ep_state_->opened.host->abort(e.what()); } catch (...) {}
+            }
+#else
+            (void)exchanged_in_turn;
+            (void)e;
+#endif
+            throw;
         } catch (...) {
             failed_.store(true, std::memory_order_release);
+            if (telemetry_) telemetry_->record_abort();
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+            if (exchanged_in_turn && ep_state_ && ep_state_->opened.host) {
+                try { ep_state_->opened.host->abort("unknown error during pair generation"); } catch (...) {}
+            }
+#endif
             throw;
         }
     }
@@ -256,7 +701,8 @@ private:
                           unsigned (&draft)[strix::lookup::max_draft],
                           unsigned (&target)[strix::lookup::max_draft + 1U],
                           strix::lookup::HistoryCopyRing* history,
-                          const strix::lookup::HistoryCopyProposal* candidate) {
+                          const strix::lookup::HistoryCopyProposal* candidate,
+                          bool solo_decode_phase) {
         auto& r = runner_;
         const unsigned prev = pos - 1U;
         unsigned bad = 0U;
@@ -273,7 +719,7 @@ private:
         const bool copied = history && r.try_history_copy(*history, token, K, false, candidate);
         if (!copied) {
             auto round = [&]() { r.mtp_round_body(K, false); };
-            if (r.use_graph) r.mtp_graphs[K].launch(r.stream, round);
+            if (r.use_graph && solo_decode_phase) r.mtp_graphs[K].launch(r.stream, round);
             else round();
         }
         download(draft, r.d_draft_ids.p, K * sizeof(unsigned));
@@ -304,6 +750,15 @@ private:
     std::uint64_t context_;
     std::uint32_t eos_id_;
     unsigned copy_max_;
+    bool pair_mode_;
+    handoff::DecodeRoute decode_route_;
+    std::string profile_;
+    gn::DenseFmt dense_fmt_;
+    gn::HeadFmt head_fmt_;
+    std::shared_ptr<PairTelemetry> telemetry_;
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    std::shared_ptr<NanoEp2State> ep_state_;
+#endif
     std::atomic<bool> failed_{false};
 };
 
@@ -332,10 +787,18 @@ struct ServeOptions {
     bool screen_bits_set = false;
     gn::DenseFmt dense_fmt = gn::DenseFmt::BF16;
     gn::HeadFmt head_fmt = gn::HeadFmt::Auto;
+    int ep2_rank = -1;
+    std::string ep2_peer;
+    unsigned ep2_timeout = 180U;
+    std::string decode_route_str = "auto";
+    handoff::DecodeRoute decode_route = handoff::DecodeRoute::automatic;
+    [[nodiscard]] bool pair_mode() const noexcept {
+        return ep2_rank >= 0 || !ep2_peer.empty();
+    }
 };
 
 void print_usage(std::ostream& out) {
-    out << "strix-hip-nemochonk-nano-serve (DP2 replica HTTP worker)\n"
+    out << "strix-hip-nemochonk-nano-serve (DP2 replica or EP2 ring+TP2 pair HTTP worker)\n"
         << "  --model <dir>             Directory containing Nano-95B GGUF shards\n"
         << "  --shard <file>            Explicit GGUF shard path (repeatable)\n"
         << "  --tokenizer <tekken.json> Tokenizer JSON (default: <model>/tekken.json)\n"
@@ -344,7 +807,7 @@ void print_usage(std::ostream& out) {
         << "  --model-id <id>           Public model id (default: nemochonk_nano_95b)\n"
         << "  --profile <exact|fast|turbo> Profile tier (default: " << nano_launch::default_profile << ")\n"
         << "  --ctx <tokens>            Context capacity (default: 8192)\n"
-        << "  --slots <n>               Concurrent HTTP decode slots, 1..64 (default: 1 = serial)\n"
+        << "  --slots <n>               Concurrent HTTP decode slots, 1..64 (default: 1 = serial; refused >1 in pair mode)\n"
         << "  --prefill-chunk <tokens>  Prefill chunk size (default: 8192 on gfx1151 with ctx >=8192 and >=16 GiB free, else 4096 if >=5 GiB free, else 2048, capped at --ctx)\n"
         << "  --max-tokens <tokens>     Default max_tokens (default: 256)\n"
         << "  --max-queue <n>           Queue depth cap (default: 64)\n"
@@ -352,6 +815,10 @@ void print_usage(std::ostream& out) {
         << "  --head-fmt <fmt>          Output head format override\n"
         << "  --screen-bits <n>         Screened head bits override\n"
         << "  --device <idx>            GPU device index (default: 0)\n"
+        << "  --ep2-rank <0|1>          Pair rank (0 = HTTP leader, 1 = follower with no HTTP port)\n"
+        << "  --ep2-peer <spec>         Pair transport spec or HOST:PORT\n"
+        << "  --ep2-timeout <s>         Pair connect timeout in seconds (default: 180)\n"
+        << "  --decode-route <auto|tp2|solo> Decode routing policy in pair mode (default: auto)\n"
         << "  --mtp <path>              Override MTP sidecar (HTTP MTP requires --slots 1)\n"
         << "  --no-mtp, --target-only   Disable MTP loading and drafting\n"
         << "  --no-graph                Disable HIP/CUDA decode graph capture\n"
@@ -391,6 +858,20 @@ ServeOptions parse_args(int argc, char** argv) {
         else if (arg == "--head-fmt") { opts.head_fmt = gn::parse_head_fmt(next()); opts.head_fmt_set = true; }
         else if (arg == "--screen-bits") { opts.screen_bits = static_cast<unsigned>(std::stoul(next())); opts.screen_bits_set = true; }
         else if (arg == "--device") opts.device = std::stoi(next());
+        else if (arg == "--ep2-rank") {
+            const std::string v = next();
+            if (v != "0" && v != "1") throw std::invalid_argument("--ep2-rank expects 0 or 1");
+            opts.ep2_rank = v[0] - '0';
+        } else if (arg == "--ep2-peer") {
+            opts.ep2_peer = next();
+        } else if (arg == "--ep2-timeout") {
+            const unsigned long t = std::stoul(next());
+            if (t == 0UL || t > 86400UL) throw std::invalid_argument("--ep2-timeout expects 1..86400");
+            opts.ep2_timeout = static_cast<unsigned>(t);
+        } else if (arg == "--decode-route") {
+            opts.decode_route_str = next();
+            opts.decode_route = parse_decode_route(opts.decode_route_str);
+        }
         else if (arg == "--mtp") opts.mtp_path = next();
         else if (arg == "--no-mtp" || arg == "--target-only") opts.no_mtp = true;
         else if (arg == "--no-graph") opts.use_graph = false;
@@ -437,11 +918,23 @@ ServeOptions parse_args(int argc, char** argv) {
         opts.mtp_path = gn::discover_mtp_for_model(opts.model_dir, opts.shard_paths);
     nano_launch::validate_http_mtp(opts.slots, !opts.mtp_path.empty());
     nano_launch::validate_drafts(opts.profile, opts.slots, opts.mtp_path.empty() ? 0U : 1U);
+    const bool pair_mode = opts.pair_mode();
+    if (pair_mode) {
+        if (opts.ep2_rank < 0 || opts.ep2_peer.empty()) {
+            throw std::invalid_argument("pair mode requires both --ep2-rank <0|1> and --ep2-peer <spec>");
+        }
+        if (opts.slots > 1U) {
+            throw std::invalid_argument("--slots > 1 is not supported in pair mode (--ep2-rank/--ep2-peer)");
+        }
+#if !defined(__HIPCC__) || !defined(STRIX_ROW_EP2)
+        throw std::invalid_argument("EP2 pair mode requires a HIP build with STRIX_ROW_EP2");
+#endif
+    }
     if (opts.tokenizer_path.empty() && !opts.model_dir.empty()) {
         const auto candidate = std::filesystem::path(opts.model_dir) / "tekken.json";
         if (std::filesystem::exists(candidate)) opts.tokenizer_path = candidate.string();
     }
-    if (opts.tokenizer_path.empty()) {
+    if (opts.tokenizer_path.empty() && (!pair_mode || opts.ep2_rank == 0)) {
         throw std::invalid_argument("tokenizer missing (supply --tokenizer <tekken.json>)");
     }
     return opts;
@@ -578,6 +1071,65 @@ int run(int argc, char** argv) {
             "(HTTP worker does not call pack_all_dense_bf16_band128); unset it or set STRIX_NANO_BF16_BAND128=0");
     }
 
+    const bool pair_mode = opts.pair_mode();
+    auto telemetry = std::make_shared<PairTelemetry>();
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    std::shared_ptr<NanoEp2State> ep_state;
+    if (pair_mode) {
+        if ((set.cfg.experts % 2U) != 0U || (set.cfg.vocab % 2U) != 0U) {
+            throw std::runtime_error("experts and vocab must be divisible by 2 in pair mode");
+        }
+        runner.ep_rank = static_cast<unsigned>(opts.ep2_rank);
+        runner.ep_world = 2U;
+        runner.prefill_mode = gn::NanoRunner::PrefillMode::ring;
+        runner.decode_mode = (opts.decode_route == handoff::DecodeRoute::solo)
+            ? gn::NanoRunner::DecodeMode::solo
+            : gn::NanoRunner::DecodeMode::tp2;
+        gn::NanoRunner::PhaseGeometry full_geom{};
+        full_geom.gdp_heads = set.cfg.gdp_heads;
+        full_geom.attn_heads = set.cfg.attn_heads;
+        full_geom.dense_inter = 12288U;
+        full_geom.shexp_inter = 4096U;
+        full_geom.moe_inter = 4096U;
+        full_geom.vocab_start = 0U;
+        full_geom.vocab_count = set.cfg.vocab;
+        full_geom.argmax_blocks = runner.argmax_blocks;
+        runner.prefill_geom = full_geom;
+        runner.decode_geom = full_geom;
+        if (runner.decode_mode == gn::NanoRunner::DecodeMode::tp2) {
+            gn::NanoRunner::PhaseGeometry tp2_geom = full_geom;
+            tp2_geom.tp2_shexp = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_SHEXP") == nullptr);
+            tp2_geom.tp2_dense = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_DENSE") == nullptr);
+            tp2_geom.tp2_gdp = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_GDP") == nullptr);
+            tp2_geom.tp2_attn = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_ATTN") == nullptr);
+            tp2_geom.tp2_moe = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_MOE") == nullptr);
+            if (!tp2_geom.tp2_moe) {
+                throw std::invalid_argument("STRIX_NANO_NO_TP2_MOE is not supported in pair mode (shared TP2 experts required)");
+            }
+            runner.ep_graph_t8 = strix::envcfg::nano_ep2_graph_t8();
+            runner.ep_route_filter = false;
+            runner.decode_skip_indexer = true;
+            runner.drafter_skip_indexer = true;
+            if (tp2_geom.tp2_gdp) tp2_geom.gdp_heads = set.cfg.gdp_heads / 2U;
+            if (tp2_geom.tp2_attn) tp2_geom.attn_heads = set.cfg.attn_heads / 2U;
+            if (tp2_geom.tp2_dense) tp2_geom.dense_inter = 12288U / 2U;
+            if (tp2_geom.tp2_shexp) tp2_geom.shexp_inter = 4096U / 2U;
+            if (tp2_geom.tp2_moe) tp2_geom.moe_inter = 4096U / 2U;
+            tp2_geom.vocab_count = set.cfg.vocab / 2U;
+            tp2_geom.vocab_start = runner.ep_rank * tp2_geom.vocab_count;
+            tp2_geom.argmax_blocks = (tp2_geom.vocab_count + 7U) / 8U;
+            runner.decode_geom = tp2_geom;
+        }
+        runner.activate_phase(runner.prefill_geom, /*is_decode=*/false);
+        runner.store_full_width = true;
+        runner.ep_exp_start = 0U;
+        runner.ep_exp_count = set.cfg.experts;
+        ep_state = std::make_shared<NanoEp2State>();
+        runner.ep_hooks = open_nano_ep2_hooks(
+            ep_state, runner.ep_rank, opts.ep2_peer, opts.ep2_timeout, set.cfg.latent);
+        telemetry->init_pair(opts.decode_route_str, ep_state->opened.host->name());
+    }
+#endif
     const bool keep_dead_indexer = (strix::envcfg::lookup_unrecorded("STRIX_NANO_KEEP_DEAD_INDEXER") != nullptr) ||
                                    (strix::envcfg::lookup_unrecorded("STRIX_NANO_INDEXER_FORCE") != nullptr);
     runner.skip_indexer = !keep_dead_indexer;
@@ -605,6 +1157,7 @@ int run(int argc, char** argv) {
         throw std::invalid_argument("STRIX_NANO_MOE_REGW is unqualified for --profile exact");
     runner.store.regw_admitted = runner.moe_regw;
 #endif
+    runner.prefill_skip_indexer = runner.skip_indexer;
 
     for (std::size_t i = 0; i < set.shards.size(); ++i) {
         runner.store.load_shard_fast(set, i, /*ep_rank=*/0U, /*ep_world=*/1U, /*tp2_moe=*/false);
@@ -656,6 +1209,17 @@ int run(int argc, char** argv) {
         if (runner.mtp_drafter) runner.mtp_drafter->store.split_all_mxfp4_to_soa(runner.stream, "MTP");
     }
     bool a4_from_bf16 = false;
+    const gn::HeadFmt eff_head_fmt =
+        (opts.head_fmt == gn::HeadFmt::Auto)
+            ? ((runner.decode_mode == gn::NanoRunner::DecodeMode::tp2) ? gn::HeadFmt::IU4
+                                   : (opts.dense_fmt != gn::DenseFmt::BF16 ? gn::HeadFmt::Q8_0 : gn::HeadFmt::BF16))
+            : opts.head_fmt;
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    if (runner.hybrid_ring_tp2()) {
+        // Build the small decode overlay from full-width BF16 tensors BEFORE quantizing the main store.
+        runner.build_decode_overlay(opts.dense_fmt, eff_head_fmt);
+    }
+#endif
     if (opts.dense_fmt != gn::DenseFmt::BF16) {
         const bool is_turbo = (opts.profile == "turbo");
         const bool build_a4 = gn::dense_iu4a4_enabled() && opts.dense_fmt == gn::DenseFmt::IU4;
@@ -670,10 +1234,6 @@ int run(int argc, char** argv) {
             runner.store.build_all_a4w4_dense<false>(runner.stream, "Main", runner.local_gdp_heads, runner.cfg.hidden,
                                                      is_turbo, is_turbo);
     }
-    const gn::HeadFmt eff_head_fmt =
-        (opts.head_fmt == gn::HeadFmt::Auto)
-            ? (opts.dense_fmt != gn::DenseFmt::BF16 ? gn::HeadFmt::Q8_0 : gn::HeadFmt::BF16)
-            : opts.head_fmt;
     unsigned eff_screen_bits = opts.screen_bits;
     if (eff_head_fmt == gn::HeadFmt::IU4) {
         runner.store.quantize_output_head_iu4(runner.stream, set.cfg.vocab);
@@ -684,6 +1244,11 @@ int run(int argc, char** argv) {
     }
     gn::setup_mtp_drafter(runner, set, draft_fmt, shortlist_k, {});
     apply_default_prefill_chunk(runner, opts.ctx, opts.prefill_chunk_set);
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    if (pair_mode) {
+        runner.agree_ep_policy(runner.mtp_drafter ? 1U : 0U, copy_max, opts.profile, /*batch=*/1U);
+    }
+#endif
     runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, verify_rows));
     if (opts.slots >= 2U) {
         // Initialize multi-slot before init_screened_head so the screened head sizes for opts.slots.
@@ -699,6 +1264,11 @@ int run(int argc, char** argv) {
     const unsigned eff_screen_bits = opts.screen_bits;
     gn::setup_mtp_drafter(runner, set, draft_fmt, shortlist_k, {});
     apply_default_prefill_chunk(runner, opts.ctx, opts.prefill_chunk_set);
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    if (pair_mode) {
+        runner.agree_ep_policy(runner.mtp_drafter ? 1U : 0U, copy_max, opts.profile, /*batch=*/1U);
+    }
+#endif
     runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, verify_rows));
     if (opts.slots >= 2U) {
         runner.init_multislot(opts.slots, /*with_mtp=*/http_k1);
@@ -738,13 +1308,171 @@ int run(int argc, char** argv) {
     const bool use_hipblas = false;
 #endif
 
+    // Rank 1 follower loop (pair mode): never opens an HTTP port or loads a tokenizer.
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    if (pair_mode && opts.ep2_rank == 1) {
+        const bool use_mtp = (runner.mtp_drafter != nullptr);
+        const bool copy_enabled = use_mtp && strix::envcfg::nano_copy_ngram(1U);
+        const unsigned chunk = std::max(1U, runner.prefill_chunk);
+        auto tx = ep_state->make_byte_transport();
+        pc::FollowerCallbacks cb;
+        cb.verify_request = [&](const pc::RequestFrame& frame, std::span<const std::int32_t> prompt_i32) -> std::uint64_t {
+            const auto expected = handoff::choose(
+                prompt_i32.size(), chunk,
+                make_pair_traits(runner, /*pair_mode=*/true, /*has_images=*/false),
+                make_pair_policy(opts.decode_route, use_mtp));
+            if (frame.route() != expected) {
+                throw strix::pair::ProtocolError("pair_serial_control: route mismatch between rank 0 and rank 1");
+            }
+            if (frame.window_width != chunk) {
+                throw strix::pair::ProtocolError("pair_serial_control: window_width mismatch between rank 0 and rank 1");
+            }
+            if ((frame.mtp != 0U) != use_mtp) {
+                throw strix::pair::ProtocolError("pair_serial_control: mtp mismatch between rank 0 and rank 1");
+            }
+            return pc::compute_request_digest(frame);
+        };
+        cb.on_keepalive = [&](std::uint64_t) { telemetry->record_keepalive(); };
+        cb.on_abort = [&](const std::string& reason) {
+            telemetry->record_abort();
+            std::cerr << "strix-hip-nemochonk-nano-serve rank 1 aborted: " << reason << std::endl;
+            if (ep_state && ep_state->opened.host) {
+                try { ep_state->opened.host->abort(reason); } catch (...) {}
+            }
+        };
+        cb.run_request = [&](const pc::RequestFrame& frame, std::span<const std::int32_t> prompt_i32) {
+            const auto route = frame.route();
+            telemetry->record_route(route, count_windows(prompt_i32.size(), chunk), use_mtp);
+            if (route.prefill == handoff::Prefill::solo && route.decode == handoff::Decode::solo) {
+                return;
+            }
+            runner.enter_prefill_phase();
+            runner.reset_recurrent_state();
+            std::vector<unsigned> prompt_u(prompt_i32.size());
+            for (std::size_t i = 0; i < prompt_i32.size(); ++i) prompt_u[i] = static_cast<unsigned>(prompt_i32[i]);
+
+            unsigned pos = 0U;
+            if (route.prefill == handoff::Prefill::ring) {
+                const std::uint64_t ring_id = compute_ring_identity(
+                    runner, opts.profile, opts.dense_fmt, eff_head_fmt, use_mtp, prompt_u, chunk, frame.request_seq);
+                const auto rs = runner.prefill_window_ring(prompt_u, chunk, ring_id, false, false, {});
+                if (rs.cancelled) return;
+                pos = static_cast<unsigned>(prompt_u.size());
+            } else {
+                for (std::size_t off = 0; off < prompt_u.size(); off += chunk) {
+                    const auto t = static_cast<unsigned>(std::min<std::size_t>(chunk, prompt_u.size() - off));
+                    gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner.pf.d_tok_ids->p, prompt_u.data() + off,
+                                                         t * sizeof(unsigned), STRIX_NANO_SERVE_API(MemcpyHostToDevice),
+                                                         runner.stream));
+                    gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner.d_pos.p, &pos, sizeof(unsigned),
+                                                         STRIX_NANO_SERVE_API(MemcpyHostToDevice), runner.stream));
+                    runner.forward_batch_device(t, runner.d_pos.p, false);
+                    if (runner.mtp_drafter) runner.warm_mtp_chunk(pos, t);
+                    pos += t;
+                }
+            }
+            if (route.decode != handoff::Decode::tensor) return;
+            runner.enter_decode_phase();
+            runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+            unsigned next_id = 0U;
+            unsigned bad = 0U;
+            gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(&next_id, runner.d_batch_best_id.p, sizeof(unsigned),
+                                                 STRIX_NANO_SERVE_API(MemcpyDeviceToHost), runner.stream));
+            gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
+                                                 STRIX_NANO_SERVE_API(MemcpyDeviceToHost), runner.stream));
+            gpu::check(STRIX_NANO_SERVE_API(StreamSynchronize)(runner.stream));
+            if (bad) throw std::runtime_error("non-finite logits on prefill (rank 1)");
+
+            strix::lookup::HistoryCopyRing history;
+            if (copy_enabled) history.append(prompt_u);
+            std::uint64_t decode_round = 0;
+            for (;;) {
+                const auto ctrl = pc::recv_decode_control(tx);
+                pc::validate_decode_control_word(ctrl, ++decode_round, frame.request_seq);
+                if (ctrl.is_bad()) throw std::runtime_error("peer reported non-finite logits during decode");
+                if (!ctrl.should_continue()) break;
+                pos = static_cast<unsigned>(ctrl.pos);
+                next_id = static_cast<unsigned>(ctrl.token);
+                if (runner.mtp_drafter && opts.ctx - pos >= 2U) {
+                    const unsigned max_copy_k = (copy_enabled && copy_max)
+                        ? std::min(copy_max, opts.ctx - pos - 1U) : 0U;
+                    const auto proposal = (copy_enabled && max_copy_k)
+                        ? strix::lookup::propose_history_copy(history, next_id, max_copy_k)
+                        : strix::lookup::HistoryCopyProposal{};
+                    const unsigned K = proposal.count ? proposal.count : 1U;
+                    const unsigned prev = pos - 1U;
+                    auto upload = [&](unsigned* dst, const unsigned& val) {
+                        gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(dst, &val, sizeof(unsigned),
+                                   STRIX_NANO_SERVE_API(MemcpyHostToDevice), runner.stream));
+                    };
+                    upload(runner.d_token_id.p, next_id);
+                    upload(runner.d_pos.p, prev);
+                    const bool copied = copy_enabled && runner.try_history_copy(
+                        history, next_id, K, false, proposal.count ? &proposal : nullptr);
+                    if (!copied) runner.mtp_round_body(K, false);
+                    unsigned draft[strix::lookup::max_draft];
+                    unsigned target[strix::lookup::max_draft + 1U];
+                    gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(draft, runner.d_draft_ids.p, K * sizeof(unsigned),
+                               STRIX_NANO_SERVE_API(MemcpyDeviceToHost), runner.stream));
+                    gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(target, runner.d_batch_best_id.p, (K + 1U) * sizeof(unsigned),
+                               STRIX_NANO_SERVE_API(MemcpyDeviceToHost), runner.stream));
+                    gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(bad),
+                               STRIX_NANO_SERVE_API(MemcpyDeviceToHost), runner.stream));
+                    gpu::check(STRIX_NANO_SERVE_API(StreamSynchronize)(runner.stream));
+                    if (bad) throw std::runtime_error("non-finite logits during MTP verify (rank 1)");
+                    unsigned accepted = 0U;
+                    while (accepted < K && draft[accepted] == target[accepted]) ++accepted;
+                    if (accepted < K) runner.restore_gdp_snap(accepted);
+                    if (proposal.count) {
+                        runner.warm_verified_copy(accepted, runner.pf.h_all->p, false);
+                    } else if (accepted == K) {
+                        upload(runner.d_pos.p, pos + K - 1U);
+                        runner.warm_mtp_kv_batch(1U, runner.pf.d_tok_ids->p + K,
+                                                 runner.pf.h_all->p + std::size_t(K - 1U) * runner.cfg.hidden,
+                                                 runner.d_pos.p, false);
+                    }
+                    const float* h = runner.pf.h_all->p + std::size_t(accepted) * runner.cfg.hidden;
+                    gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner.mtp_prev_h.p, h, runner.cfg.hidden * sizeof(float),
+                               STRIX_NANO_SERVE_API(MemcpyDeviceToDevice), runner.stream));
+                    if (copy_enabled) {
+                        for (unsigned i = 0U; i < accepted; ++i) history.append(draft[i]);
+                    }
+                } else {
+                    gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner.pf.d_tok_ids->p, &next_id, sizeof(unsigned),
+                                                         STRIX_NANO_SERVE_API(MemcpyHostToDevice), runner.stream));
+                    gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner.d_pos.p, &pos, sizeof(unsigned),
+                                                         STRIX_NANO_SERVE_API(MemcpyHostToDevice), runner.stream));
+                    runner.forward_batch_device(1U, runner.d_pos.p, false);
+                    runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                    gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
+                                                         STRIX_NANO_SERVE_API(MemcpyDeviceToHost), runner.stream));
+                    gpu::check(STRIX_NANO_SERVE_API(StreamSynchronize)(runner.stream));
+                    if (bad) throw std::runtime_error("non-finite logits at decode step (rank 1)");
+                }
+            }
+        };
+
+        std::cerr << "strix serve: nemochonk nano rank 1 follower ready (no HTTP port)" << std::endl;
+        pc::FollowerLoop follower(std::move(tx), pc::Lockstep(1U), std::move(cb));
+        const auto res = follower.run();
+        if (res.exit == pc::FollowerExit::aborted) {
+            throw std::runtime_error("rank 1 follower aborted: " + res.error);
+        }
+        std::cerr << "strix serve: nemochonk nano rank 1 stopped (requests=" << res.requests_handled
+                  << ", keepalives=" << res.keepalives_handled << ")" << std::endl;
+        return 0;
+    }
+#endif
+
     auto tekken = strix::tokenizer::Tekken(opts.tokenizer_path);
     auto tokenizer = std::make_shared<TekkenApiTokenizer>(std::move(tekken), set.cfg.eos_id);
     const std::string tok_identity = compute_file_identity(opts.tokenizer_path);
 
     sv::ApiConfig config;
     config.model_id = opts.model_id;
-    config.engine_description = "NemoChonk-Nano-95B GGUF HTTP worker (DP2 replica)";
+    config.engine_description = pair_mode
+        ? "NemoChonk-Nano-95B GGUF HTTP worker (EP2 ring+TP2 pair)"
+        : "NemoChonk-Nano-95B GGUF HTTP worker (DP2 replica)";
     config.profile_name = opts.profile;
     config.default_max_tokens = opts.default_max_tokens;
     config.api_key = read_api_key(opts.api_key_file);
@@ -850,6 +1578,9 @@ int run(int argc, char** argv) {
     if (opts.slots >= 2U) {
         levers << ",slots=" << opts.slots;
     }
+    if (pair_mode) {
+        levers << ",ep2_world=2,prefill_mode=ring,decode_route=" << opts.decode_route_str;
+    }
     sv::bind_worker_execution_identity(config.deployment, "nemochonk", weights_hex, opts.profile, levers.str());
 
     sv::GenerationQueue queue(opts.max_queue);
@@ -872,10 +1603,10 @@ int run(int argc, char** argv) {
         if (runner.mtp_drafter) mem.weights_bytes += runner.mtp_drafter->store.total_bytes;
         return std::optional<sv::DeviceMemoryStatus>(mem);
     };
-    config.status_extra = [&runner, &opts, draft_fmt, eff_head_fmt, eff_screen_bits, hc_f16_out, use_hipblas,
-                           adaptive_splits, pair_down_prepared, copy_max, route_combine_fast_on, shared_down_mode_val,
-                           a4_from_bf16, gdp_direct_pf_on, gdp6_epilogue_on, gdp_xconv_fp16_on, gdp_qkv_fp16_on,
-                           beta_alpha_a4, moe_regw_on, moe_regw_fast_up16_on, dsa_topk_on,
+    config.status_extra = [&runner, &opts, pair_mode, telemetry, draft_fmt, eff_head_fmt, eff_screen_bits, hc_f16_out,
+                           use_hipblas, adaptive_splits, pair_down_prepared, copy_max, route_combine_fast_on,
+                           shared_down_mode_val, a4_from_bf16, gdp_direct_pf_on, gdp6_epilogue_on, gdp_xconv_fp16_on,
+                           gdp_qkv_fp16_on, beta_alpha_a4, moe_regw_on, moe_regw_fast_up16_on, dsa_topk_on,
                            dsa_selected_64_on](sv::Json& status) {
         status.set("model_family", sv::Json("nemochonk"));
         status.set("ctx", sv::Json(static_cast<std::uint64_t>(opts.ctx)));
@@ -917,6 +1648,26 @@ int run(int argc, char** argv) {
         if (opts.slots >= 2U) {
             status.set("slots", sv::Json(static_cast<std::uint64_t>(opts.slots)));
         }
+        if (pair_mode && telemetry) {
+            const auto snap = telemetry->snapshot();
+            status.set("ep2_world", sv::Json(static_cast<std::uint64_t>(2)));
+            status.set("ep2_rank", sv::Json(static_cast<std::uint64_t>(opts.ep2_rank)));
+            status.set("decode_route_policy", sv::Json(snap.policy));
+            status.set("pair_transport", sv::Json(snap.transport_name));
+            status.set("pair_peer_health", sv::Json(snap.peer_health));
+            status.set("pair_last_prefill", sv::Json(snap.last_prefill));
+            status.set("pair_last_decode", sv::Json(snap.last_decode));
+            status.set("pair_last_windows", sv::Json(snap.last_windows));
+            status.set("pair_last_mtp", sv::Json(snap.last_mtp));
+            status.set("pair_keepalives", sv::Json(snap.keepalive_count));
+            status.set("pair_aborts", sv::Json(snap.abort_count));
+            sv::Json counts = sv::Json::object();
+            counts.set("ring_tp2", sv::Json(snap.ring_tp2_count));
+            counts.set("ring_solo", sv::Json(snap.ring_solo_count));
+            counts.set("solo_tp2", sv::Json(snap.solo_tp2_count));
+            counts.set("solo_solo", sv::Json(snap.solo_solo_count));
+            status.set("pair_route_counts", std::move(counts));
+        }
     };
 
     std::unique_ptr<NanoHttpEngine> serial_engine;
@@ -941,7 +1692,13 @@ int run(int argc, char** argv) {
         cohort_session->configure_api(config);
         runtime_ptr = &cohort_session->runtime();
     } else {
-        serial_engine = std::make_unique<NanoHttpEngine>(runner, opts.ctx, set.cfg.eos_id, copy_max);
+        serial_engine = std::make_unique<NanoHttpEngine>(
+            runner, opts.ctx, set.cfg.eos_id, copy_max, pair_mode, opts.decode_route,
+            opts.profile, opts.dense_fmt, eff_head_fmt, telemetry
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+            , ep_state
+#endif
+        );
         serial_owner = std::make_unique<sv::SerialSessionOwner>(queue, *serial_engine);
         runtime_ptr = &serial_owner->runtime();
     }
@@ -1003,11 +1760,63 @@ int run(int argc, char** argv) {
         }
     });
 
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    std::thread keepalive_thread;
+    if (pair_mode && ep_state) {
+        keepalive_thread = std::thread([&] {
+            auto tx = ep_state->make_byte_transport();
+            for (;;) {
+                std::unique_lock<std::mutex> lk(ep_state->control_mu);
+                if (ep_state->idle_cv.wait_for(lk, pc::kDefaultKeepaliveInterval, [&] {
+                        return ep_state->stop_keepalive;
+                    })) {
+                    break;
+                }
+                if (ep_state->request_active || (serial_engine && serial_engine->failed())) {
+                    continue;
+                }
+                try {
+                    const std::uint64_t seq = ++ep_state->next_request_seq;
+                    pc::send_keepalive(tx, ep_state->lock, seq);
+                    telemetry->record_keepalive();
+                } catch (const std::exception& e) {
+                    std::cerr << "strix serve: pair keepalive failed: " << e.what() << std::endl;
+                    telemetry->record_abort();
+                    break;
+                }
+            }
+        });
+    }
+#endif
+
     server.serve();
     shutdown_all();
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    if (pair_mode && ep_state) {
+        {
+            std::lock_guard<std::mutex> lk(ep_state->control_mu);
+            ep_state->stop_keepalive = true;
+            ep_state->idle_cv.notify_all();
+        }
+        if (keepalive_thread.joinable()) keepalive_thread.join();
+    }
+#endif
     stopper_done.store(true, std::memory_order_release);
     if (stopper.joinable()) stopper.join();
     if (owner_thread.joinable()) owner_thread.join();
+
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    if (pair_mode && ep_state && (!serial_engine || !serial_engine->failed())) {
+        try {
+            std::lock_guard<std::mutex> lk(ep_state->control_mu);
+            auto tx = ep_state->make_byte_transport();
+            const std::uint64_t seq = ++ep_state->next_request_seq;
+            pc::send_shutdown(tx, ep_state->lock, seq);
+        } catch (const std::exception& e) {
+            std::cerr << "strix serve: pair shutdown handshake failed: " << e.what() << std::endl;
+        }
+    }
+#endif
 
     if (owner_error) std::rethrow_exception(owner_error);
     if (serial_engine && serial_engine->failed()) {
