@@ -351,22 +351,25 @@ gn::Ep2Hooks open_nano_ep2_hooks(const std::shared_ptr<NanoEp2State>& ep_state, 
 std::uint64_t compute_ring_identity(const gn::NanoRunner& runner, const std::string& profile,
                                     gn::DenseFmt dense_fmt, gn::HeadFmt head_fmt, bool use_mtp,
                                     const std::vector<unsigned>& p, unsigned w, std::uint64_t seq) {
-    const std::string ring_spec = "nano-ring|L=" + std::to_string(runner.cfg.n_layers) +
-                                  "|H=" + std::to_string(runner.cfg.hidden) +
-                                  "|E=" + std::to_string(runner.cfg.experts) +
-                                  "|prof=" + profile +
-                                  "|dfmt=" + gn::dense_fmt_name(dense_fmt) +
-                                  "|hfmt=" + gn::head_fmt_name(head_fmt) +
-                                  "|iu4a4_grp=" + gn::iu4a4_group_mode_name(gn::iu4a4_group_mode()) +
-                                  "|split_kv=" + std::to_string(runner.split_kv_enabled ? 1 : 0) +
-                                  "|skip_idx=" + std::to_string(runner.skip_indexer ? 1 : 0) +
-                                  "|mtp=" + std::to_string(use_mtp ? 1 : 0) +
-                                  "|W=" + std::to_string(w) +
-                                  "|P=" + std::to_string(p.size()) +
-                                  "|seq=" + std::to_string(seq);
-    return strix::pair::layers::fnv(
-        strix::pair::layers::fnv(14695981039346656037ULL, ring_spec),
-        std::span<const std::uint32_t>(p.data(), p.size()));
+    const nano_launch::RingIdentityInput in{
+        runner.cfg.n_layers,
+        runner.cfg.hidden,
+        runner.cfg.experts,
+        profile,
+        gn::dense_fmt_name(dense_fmt),
+        gn::head_fmt_name(head_fmt),
+        gn::iu4a4_group_mode_name(gn::iu4a4_group_mode()),
+        runner.split_kv_enabled,
+        runner.skip_indexer,
+        runner.dsa_topk,
+        runner.dsa_selected_64,
+        runner.moe_regw,
+        runner.moe_regw_fast_up16,
+        use_mtp,
+        w,
+        seq,
+    };
+    return nano_launch::compute_ring_identity(in, std::span<const std::uint32_t>(p.data(), p.size()));
 }
 #endif
 
@@ -1140,29 +1143,23 @@ int run(int argc, char** argv) {
     const bool keep_dead_indexer = (strix::envcfg::lookup_unrecorded("STRIX_NANO_KEEP_DEAD_INDEXER") != nullptr) ||
                                    (strix::envcfg::lookup_unrecorded("STRIX_NANO_INDEXER_FORCE") != nullptr);
     runner.skip_indexer = !keep_dead_indexer;
+    const bool full_width_solo_compute = nano_launch::full_width_solo_compute(
+        runner.prefill_mode == gn::NanoRunner::PrefillMode::tp2, runner.has_full_width_weights());
 #ifdef __HIPCC__
-    const bool turbo_gfx1151 = (opts.profile == "turbo") && gn::gfx1151_wave32();
-    const bool dsa_topk_default = turbo_gfx1151 && runner.ep_world == 1U && opts.slots == 1U &&
-        runner.local_attn_heads == 16U && runner.cfg.head_dim == 256U &&
-        !strix::envcfg::lookup_unrecorded("STRIX_NANO_ATTN_SCALAR");
-    if (strix::envcfg::flag("STRIX_NANO_DSA_TOPK", dsa_topk_default, strix::EnvFlagMatch::exact)) {
+    const auto solo_defaults = nano_launch::resolve_full_width_solo_defaults(
+        opts.profile, gn::gfx1151_wave32(), full_width_solo_compute, opts.slots,
+        opts.ctx, runner.cfg.idx_top_k, runner.local_attn_heads, runner.cfg.head_dim,
+        strix::envcfg::lookup_unrecorded("STRIX_NANO_ATTN_SCALAR") != nullptr);
+    if (solo_defaults.dsa_topk_flag) {
         runner.skip_indexer = gn::nano_dsa::skip_indexer(runner.cfg, opts.ctx, keep_dead_indexer);
-        runner.dsa_topk = opts.ctx > runner.cfg.idx_top_k;
-        if (runner.dsa_topk && (opts.profile == "exact" || runner.ep_world != 1U || opts.slots != 1U ||
-            runner.local_attn_heads != 16U || runner.cfg.head_dim != 256U || !gn::gfx1151_wave32() ||
-            strix::envcfg::lookup_unrecorded("STRIX_NANO_ATTN_SCALAR")))
-            throw std::invalid_argument("STRIX_NANO_DSA_TOPK requires non-exact single-stream, single-rank gfx1151 wave32 WMMA 16x256 prefill");
     }
-    runner.dsa_selected_64 = runner.dsa_topk &&
-        strix::envcfg::nano_dsa_selected_64(turbo_gfx1151);
-    runner.moe_regw = strix::envcfg::flag("STRIX_NANO_MOE_REGW",
-        turbo_gfx1151 && runner.ep_world == 1U && runner.prefill_mode != gn::NanoRunner::PrefillMode::ring,
-        strix::EnvFlagMatch::exact);
-    runner.moe_regw_fast_up16 = opts.profile != "exact" &&
-        strix::envcfg::flag("STRIX_NANO_MOE_REGW_FAST_UP16", opts.profile == "turbo", strix::EnvFlagMatch::exact);
-    if (runner.moe_regw && opts.profile == "exact")
-        throw std::invalid_argument("STRIX_NANO_MOE_REGW is unqualified for --profile exact");
-    runner.store.regw_admitted = runner.moe_regw;
+    runner.dsa_topk = solo_defaults.dsa_topk;
+    runner.dsa_selected_64 = solo_defaults.dsa_selected_64;
+    runner.moe_regw = solo_defaults.moe_regw;
+    runner.moe_regw_fast_up16 = solo_defaults.moe_regw_fast_up16;
+    runner.store.regw_admitted = nano_launch::regw_store_admitted(
+        runner.moe_regw, full_width_solo_compute,
+        gn::rw::admits(runner.cfg.experts, runner.local_moe_inter, runner.cfg.latent, 1U));
 #endif
     runner.prefill_skip_indexer = runner.skip_indexer;
 
@@ -1200,7 +1197,9 @@ int run(int argc, char** argv) {
     // Non-destructive pair-down packing: HTTP serving runs repeated prefill+decode cycles,
     // so keep original B17 tensors alive (never call nano_w2_pair_sparse::rotate()).
     bool pair_down_prepared = false;
-    if (opts.slots == 1U && runner.ep_world == 1U && !runner.tp2_moe) {
+    if (nano_launch::w2_pair_sparse_eligible(
+            runner.decode_mode == gn::NanoRunner::DecodeMode::solo,
+            opts.slots, full_width_solo_compute, runner.tp2_moe)) {
         gn::prepare_pair_down(runner.store, set.cfg.experts, runner.stream);
         if (runner.mtp_drafter)
             gn::prepare_pair_down(runner.mtp_drafter->store, runner.mtp_drafter->cfg.experts, runner.stream);
@@ -1304,9 +1303,11 @@ int run(int argc, char** argv) {
                                out_w.dev->n == strix::core::screen_head_rot::rows *
                                                    (strix::core::screen_head_rot::width / 2 +
                                                     strix::core::screen_head_rot::width / 32);
-        const bool auto_rot = gn::NanoRunner::rot_device_supported() && rot_shape && runner.ep_world == 1U &&
-                              opts.profile == "turbo" && opts.slots == 1U && eff_head_fmt == gn::HeadFmt::IU4 &&
-                              mtp_draft_cap <= rot_max_drafts;
+        const bool auto_rot = nano_launch::rot_head_auto_enable(
+            gn::NanoRunner::rot_device_supported(), rot_shape, full_width_solo_compute,
+            runner.decode_mode == gn::NanoRunner::DecodeMode::solo,
+            opts.profile, opts.slots, eff_head_fmt == gn::HeadFmt::IU4,
+            /*use_external=*/false, mtp_draft_cap, rot_max_drafts);
         rotate_head = auto_rot;
         strix::envcfg::record("STRIX_NANO_SCREEN_HEAD_ROT", rot_raw, auto_rot ? "1" : "0");
     }
