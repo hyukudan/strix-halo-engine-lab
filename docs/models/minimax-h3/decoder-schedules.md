@@ -60,6 +60,13 @@ sampling. An external tile decoder can run without loading the host transformer.
 Select one path. Both sequence ranks must agree. For a fixed normalized
 latent run the same HIP build twice, then compare the complete pixel files.
 
+For `--fast-vae-fp16`, `STRIX_H3_VAE_BATCH_TILES` (1..16, default `1`) sets the
+async ring depth of the tile download pipeline without changing per-tile
+kernels or output bits. Unset defers to `STRIX_H3_VAE_PIPELINED=1` (depth `2`);
+explicit `1` disables the async ring. All 16 single-frame image projection
+slots fit inside the existing `proj_out` buffer (zero extra device GTT; ~396 KiB
+pinned host staging per slot).
+
 ```sh
 for side in host gpu; do
     strix-h3-image --model MODEL_DIR --vae IMAGE_VAE --width 1024 --height 1024 \
