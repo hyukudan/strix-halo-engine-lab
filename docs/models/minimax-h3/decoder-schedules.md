@@ -85,6 +85,11 @@ These are candidates for bitwise comparison. Device identity and performance rem
 - `STRIX_H3_DIRECT_VT=1` opts into experimental HIP DiT quantized QKV stores directly
   into padded Vᵀ. Q and K retain their packed stride. Turbo, dense weights and the refiner
   retain packed V. Default off pending device identity and timing checks.
+- `STRIX_H3_FUSE_RESIDUAL=1` opts into the fused BF16 gated-residual epilogue for quantized
+  H3 DiT output and FC2 projections on HIP (`strix-h3-image`, single-node `strix-h3-clip`)
+  and CUDA (`strix-h3-image-cuda`). Turbo/LoRA bypass, inspection taps, profiling, dense
+  weights and two-node distributed runs retain the separate gated-residual kernel. Default
+  off pending device identity and timing checks.
 - `STRIX_H3_V_TILE64` transposes packed HIP V in 64-row tiles instead of 128, preserving the
   pitched output and caller-owned zero padding. This also applies to the text refiner.
 - `STRIX_H3_TE_EXPAND_JIT` expands HIP text weights on the compute stream immediately before

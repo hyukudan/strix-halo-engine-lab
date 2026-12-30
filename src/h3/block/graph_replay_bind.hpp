@@ -88,7 +88,7 @@ public:
                                .telemetry = taps && taps->block_ms,
                                .fbc_decision = d.acc.fbc,
                                .host_copy = taps && (taps->blocks || taps->teacher)};
-            // Even output-only taps change the gated projection schedule.
+            // Output taps add host-timed sync boundaries outside the captured stack.
             if (resident && flash && window.safe() && !taps &&
                 run(d, *resident, *flash, layout, p, count, window, work)) return;
         }

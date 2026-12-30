@@ -49,6 +49,7 @@
 #include <thread>
 #include <vector>
 
+#include "strix/env_flags.hpp"
 #include "h3/common/alongside.hpp"
 #include "h3/dist/pair_options.hpp"
 #include "h3/block/device_forward.hpp"
@@ -670,7 +671,7 @@ public:
 // world 1, the single-node driver (block DeviceForward: gemm + flash, weights resident after the first forward).
 class SingleBackend final : public DitBackend {
 public:
-    // lin: GemmDeviceLinear(L.seq_len, fused), fused = false for Turbo / step LoRAs (the fc1 branch needs the plain fc1
+    // lin: GemmDeviceLinear(L.seq_len, fused, fuse_residual), fused = false for Turbo / step LoRAs (the fc1 branch needs the plain fc1
     // output); its blocks are resident already when the caller prepared eagerly, else they upload during the first forward
     SingleBackend(std::unique_ptr<blk::DeviceForward> dev, blk::BlockSource& blocks, const blk::PackedLayout& L,
         std::unique_ptr<blk::GemmDeviceLinear> lin, const blk::SparseAccel* sparse = nullptr)
@@ -1631,7 +1632,8 @@ int run_rank0(const Args& a, RankCtx& ctx) {
             {
                 const double tr = now_s();
                 if (a.dit == "single") {
-                    lin = std::make_unique<blk::GemmDeviceLinear>(S, !lora_bypass(a));
+                    const bool fuse_residual = !lora_bypass(a) && strix::envcfg::h3_fuse_residual();
+                    lin = std::make_unique<blk::GemmDeviceLinear>(S, !lora_bypass(a), fuse_residual);
                     if (single_eager) {
                         dev->prepare(blocks, *lin);
                         dit_res_s = now_s() - tr;

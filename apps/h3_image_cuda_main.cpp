@@ -171,9 +171,11 @@ int main(int argc, char** argv) try {
               << ",\"raster_m\":" << resolved_rm
               << ",\"gemm_tile\":" << resolved_tile
               << "}\n";
+    const bool fuse_residual = strix::envcfg::h3_fuse_residual();
     std::cout << "{\"conditioning\":\"" << (a.synthetic ? "synthetic-benchmark" : "h3te-v1-bf16")
               << "\",\"device_euler\":" << (route.device_euler ? "true" : "false")
-              << ",\"vae_residual_rms\":" << (route.residual_rms ? "true" : "false") << "}\n";
+              << ",\"vae_residual_rms\":" << (route.residual_rms ? "true" : "false")
+              << ",\"fuse_residual\":" << (fuse_residual ? "true" : "false") << "}\n";
 
     // 1. Load DiT weights onto GPU 0
     const auto t_load0 = std::chrono::steady_clock::now();
@@ -182,7 +184,7 @@ int main(int argc, char** argv) try {
     a.pdd.apply(g, cfg, std::cout);
     b::ImageBlockSource source(st, g, cfg);
 
-    c::CudaDitEngine dit(g);
+    c::CudaDitEngine dit(g, fuse_residual);
     dit.load_blocks(source, L.seq_len);
     c::SparseOptions sp_opts;
     sp_opts.enabled = a.fast_sparse;
