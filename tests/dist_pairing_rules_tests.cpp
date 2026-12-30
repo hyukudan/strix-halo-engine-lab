@@ -112,6 +112,68 @@ void test_cable_ceiling() {
     }, "one cable and rate per weight"), "mismatched sizes are refused");
 }
 
+void test_symmetric_link_weights() {
+    // Symmetric 20 Gb/s probe readings (W13-259 Run A, W13-258, Run C) are equalized to 50/50.
+    {
+        std::vector<std::uint32_t> w{10407U, 10612U};
+        expect(rules::equalize_symmetric_link_weights(w, std::vector<std::string>{"0-2", "1-2"}, std::vector<double>{20.0, 20.0}),
+               "Run A symmetric 20 Gb/s weights equalized");
+        expect(w[0] == 10510U && w[1] == 10510U, "Run A equalized values");
+    }
+    {
+        std::vector<std::uint32_t> w{11805U, 9397U};
+        expect(rules::equalize_symmetric_link_weights(w, std::vector<std::string>{"0-2", "1-2"}, std::vector<double>{20.0, 20.0}),
+               "W13-258 symmetric 20 Gb/s weights equalized");
+        expect(w[0] == 10601U && w[1] == 10601U, "W13-258 equalized values");
+    }
+    {
+        std::vector<std::uint32_t> w{12960U, 7040U};
+        expect(rules::equalize_symmetric_link_weights(w, std::vector<std::string>{"0-2", "1-2"}, std::vector<double>{20.0, 20.0}),
+               "Run C noisy 64.8/35.2 split equalized");
+        expect(w[0] == 10000U && w[1] == 10000U, "Run C equalized values");
+    }
+    // Asymmetric links (20 vs 40 Gb/s), unknown link rate, severely degraded cable (>2x), and single cable stay unchanged.
+    {
+        std::vector<std::uint32_t> w{10000U, 18000U};
+        const auto before = w;
+        expect(!rules::equalize_symmetric_link_weights(w, std::vector<std::string>{"0-2", "1-2"}, std::vector<double>{20.0, 40.0}),
+               "asymmetric links unchanged");
+        expect(w == before, "asymmetric weights untouched");
+    }
+    {
+        std::vector<std::uint32_t> w{10000U, 11000U};
+        const auto before = w;
+        expect(!rules::equalize_symmetric_link_weights(w, std::vector<std::string>{"0-2", "1-2"}, std::vector<double>{0.0, 20.0}),
+               "unknown link rate unchanged");
+        expect(w == before, "unknown rate weights untouched");
+    }
+    {
+        std::vector<std::uint32_t> w{10000U, 4000U};
+        const auto before = w;
+        expect(!rules::equalize_symmetric_link_weights(w, std::vector<std::string>{"0-2", "1-2"}, std::vector<double>{20.0, 20.0}),
+               "degraded cable (>2x spread) unchanged");
+        expect(w == before, "degraded cable weights untouched");
+    }
+    {
+        std::vector<std::uint32_t> w{9000U, 11000U};
+        const auto before = w;
+        expect(!rules::equalize_symmetric_link_weights(w, std::vector<std::string>{"0-2", "0-2"}, std::vector<double>{20.0, 20.0}),
+               "single cable unchanged");
+        expect(w == before, "single cable weights untouched");
+    }
+    // Multi-stream symmetric cables equalize per-cable totals.
+    {
+        std::vector<std::uint32_t> w{6000U, 6000U, 8000U};
+        expect(rules::equalize_symmetric_link_weights(w, std::vector<std::string>{"0-2", "0-2", "1-2"}, std::vector<double>{20.0, 20.0, 20.0}),
+               "multi-stream symmetric cables equalized");
+        expect(w[0] == 5000U && w[1] == 5000U && w[2] == 10000U, "multi-stream equal cable totals");
+    }
+    expect(refuses([] {
+        std::vector<std::uint32_t> w{1U};
+        (void)rules::equalize_symmetric_link_weights(w, std::vector<std::string>{"a", "b"}, std::vector<double>{20.0, 20.0});
+    }, "one cable and rate per weight"), "symmetric link weights mismatched sizes are refused");
+}
+
 void test_route_load() {
     const auto load = rules::parse_route_load("ring=128M,passes=32,blocks=24,gap_us=200,gap_up_to=163840");
     expect(load.ring_bytes == (std::uint64_t{128} << 20U) && load.passes == 32U && load.blocks == 24U && load.gap_us == 200U && load.gap_up_to == 163840U,
@@ -231,6 +293,7 @@ int main() {
     expect(rules::spread_cables({}, true).empty(), "empty selection");
     test_cable_order();
     test_cable_ceiling();
+    test_symmetric_link_weights();
     test_route_load();
     test_route_table_message();
     test_calibrated_route_table();
