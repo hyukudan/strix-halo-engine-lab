@@ -38,28 +38,31 @@ struct TranscriptSegment {
 };
 
 // ---------------------------------------------------------------------------
-// Streaming caches for Zipformer2 encoder and stateless conv predictor
+// Streaming caches for Zipformer v9a encoder and stateless conv predictor
 // ---------------------------------------------------------------------------
 
 struct LayerCache {
-    std::vector<float> attn_k;     // [ctx_len, attn_dim]
-    std::vector<float> attn_v;     // [ctx_len, value_dim]
-    std::vector<float> conv_state; // [conv_kernel - 1, d_model]
+    std::vector<float> cached_key;
+    std::vector<float> cached_nonlin_attn;
+    std::vector<float> cached_val1;
+    std::vector<float> cached_val2;
+    std::vector<float> cached_conv1;
+    std::vector<float> cached_conv2;
     int64_t processed_frames = 0;
 };
 
 struct StageCache {
     std::vector<LayerCache> layers;
-    std::vector<float> ds_residual; // buffered frames for downsample_factor > 1
+    std::vector<float> ds_residual;
 };
 
 struct EncoderCache {
     std::vector<StageCache> stages;
-    int64_t max_left_context = 64;
+    int64_t max_left_context = 128;
     int64_t total_input_frames = 0;
     int64_t total_encoder_frames = 0;
 
-    void init(const TinyAsrModelConfig& cfg, int64_t left_context = 64);
+    void init(const TinyAsrModelConfig& cfg, int64_t left_context = 128);
     void reset();
 };
 
@@ -73,11 +76,12 @@ struct PredictorCache {
 };
 
 // ---------------------------------------------------------------------------
-// Zipformer2 CPU reference primitives & encoder forward pass
+// Zipformer v9a CPU reference primitives & encoder forward pass
 // ---------------------------------------------------------------------------
 
 float silu(float x) noexcept;
 float swor(float x) noexcept; // Zipformer2 SwooshR activation
+float swol(float x) noexcept; // Zipformer2 SwooshL activation
 
 void bias_norm_forward(
     const float* x,
@@ -99,10 +103,11 @@ void encoder_forward(
     int64_t num_frames,
     EncoderCache* cache,
     std::vector<float>& enc_out,
-    int64_t& out_frames);
+    int64_t& out_frames,
+    int32_t lang_idx = 0);
 
 // ---------------------------------------------------------------------------
-// Stateless conv predictor & additive tanh joiner
+// Stateless grouped-conv predictor & additive tanh joiner
 // ---------------------------------------------------------------------------
 
 void predictor_forward(
@@ -131,9 +136,11 @@ std::vector<WordTimestamp> build_word_timestamps(
     const TokenizerVocab& vocab);
 
 // ---------------------------------------------------------------------------
-// Two-pass decoding
-//   1) Fast greedy streaming decode (carries encoder + predictor caches)
-//   2) Modified beam-search second-pass decode (full-context higher accuracy)
+// Two-pass decoding (P1 #13 fast CPU decode)
+//   1) Fast greedy streaming decode (skip log_softmax, masked lang rows,
+//      2-token predictor context cache)
+//   2) Lightweight modified beam-search (backpointers, masked lang rows,
+//      predictor cache for survivors only)
 // ---------------------------------------------------------------------------
 
 struct GreedyStreamState {
@@ -143,18 +150,18 @@ struct GreedyStreamState {
     std::vector<int32_t> tokens;
     std::vector<TokenStamp> token_stamps;
 
-    void init(const TinyAsrModelConfig& cfg, int64_t left_context = 64);
+    void init(const TinyAsrModelConfig& cfg, int64_t left_context = 128);
     void reset(const TinyAsrModelConfig& cfg);
 };
 
 // Streaming greedy decode on a chunk of mel features [num_frames, num_mel_bins].
-// Returns the incremental TranscriptSegment emitted during this chunk.
 TranscriptSegment greedy_decode_chunk(
     const TinyAsrWeights& weights,
     const float* mel_frames,
     int64_t num_frames,
     GreedyStreamState& state,
-    int32_t max_sym_per_frame = 3);
+    int32_t max_sym_per_frame = 3,
+    int32_t lang_idx = -1);
 
 // Greedy decode directly from pre-projected encoder frames [num_frames, joiner_dim].
 TranscriptSegment greedy_decode_projected(
@@ -162,13 +169,15 @@ TranscriptSegment greedy_decode_projected(
     const float* enc_projected,
     int64_t num_frames,
     int32_t max_sym_per_frame = 3,
-    float blank_penalty = 0.0f);
+    float blank_penalty = 0.0f,
+    int32_t lang_idx = -1);
 
 struct BeamSearchConfig {
     int32_t beam_size = 4;
     int32_t max_sym_per_frame = 1;
     float blank_penalty = 0.0f;
     bool merge_same_tokens = true;
+    int32_t lang_idx = -1; // -1 = all tokens; >= 0 = shared + en + lang mask
 };
 
 // Modified beam-search decode directly from pre-projected encoder frames [num_frames, joiner_dim].
