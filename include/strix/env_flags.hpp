@@ -334,6 +334,10 @@ inline bool strict_flag(const char* name, bool default_value) {
     return on;
 }
 
+inline bool nano_gdp_beta_alpha_a4() {
+    return envcfg::flag("STRIX_NANO_GDP_BETA_ALPHA_A4", false, EnvFlagMatch::exact);
+}
+
 inline bool nano_gdp6_single_a4() {
     return envcfg::flag("STRIX_NANO_GDP6_SINGLE_A4", false, EnvFlagMatch::exact);
 }

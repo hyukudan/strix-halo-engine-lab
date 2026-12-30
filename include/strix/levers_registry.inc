@@ -1683,6 +1683,7 @@
 {"STRIX_NANO_FP8_FAST_ACCUM", "text", "site", "unclassified", ""},
 {"STRIX_NANO_GDP6_EPILOGUE", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_GDP6_SINGLE_A4", "flag", "off", "unclassified", "docs/toggles.md"},
+{"STRIX_NANO_GDP_BETA_ALPHA_A4", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_GDP_DIRECT_PF", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_GDP_DIRECT_PF_FULL_HEAD", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_GDP_FP16", "flag", "off", "unclassified", ""},

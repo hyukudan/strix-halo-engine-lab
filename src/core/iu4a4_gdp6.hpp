@@ -156,6 +156,24 @@ struct G64Values {
     }
 };
 
+// T2 gates share tile 4. Read each G64 plane locally but rotate and
+// address the destination with the full 96-row pitch.
+struct BetaAlpha {
+    static constexpr unsigned split = T2::slice(beta).size;
+    static constexpr unsigned rows = split + T2::slice(alpha).size;
+    G64Values value;
+
+    STRIX_GDP6_A4_HD static constexpr unsigned plane(unsigned col) { return col < split ? beta : alpha; }
+    STRIX_GDP6_A4_HD static constexpr unsigned local(unsigned col) { return col < split ? col : col - split; }
+
+    STRIX_GDP6_A4_HD float requantise(unsigned row, unsigned block, unsigned n, auto dst) const {
+        const auto read = [&](unsigned i) {
+            return value(plane(row), local(row), block * iu4a4_rot::kBlock + i);
+        };
+        return iu4a4_rot::requantise_values(read, block, row, n, dst, iu4a4_rot::WeightRule::amax);
+    }
+};
+
 }  // namespace strix::core::iu4a4_gdp6
 
 #undef STRIX_GDP6_A4_HD
