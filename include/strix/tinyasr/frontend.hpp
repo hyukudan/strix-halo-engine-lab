@@ -1,9 +1,10 @@
 #pragma once
 
 // Dependency-free audio frontend for TinyASR:
-//   - WAV reader/writer (PCM 16-bit and IEEE float32, mono or multi-channel downmix)
-//   - Linear resampler to 16 kHz
-//   - Kaldi-compatible 80-bin log-mel filterbank extractor (batch and streaming chunkable)
+//   - WAV reader/writer (PCM 16/24/32-bit and IEEE float32, mono or multi-channel downmix)
+//   - Windowed-sinc anti-aliased resampler to 16 kHz
+//   - Kaldi-compatible 80-bin log-mel filterbank extractor (batch and streaming chunkable,
+//     supporting both snip_edges=true and snip_edges=false with edge reflection)
 //   - Lightweight energy/VAD speech segmenter
 
 #include "strix/tinyasr/config.hpp"
@@ -20,13 +21,15 @@ struct AudioBuffer {
     std::vector<float> samples;  // Mono normalized to [-1.0, 1.0].
 };
 
-// WAV I/O (PCM 16-bit, IEEE float32, and WAVE_FORMAT_EXTENSIBLE variants).
+// WAV I/O (PCM 16/24/32-bit, IEEE float32, and WAVE_FORMAT_EXTENSIBLE variants).
 bool load_wav_from_memory(const std::uint8_t* data, std::size_t size, AudioBuffer& out, std::string* error = nullptr);
 bool load_wav_file(const std::string& path, AudioBuffer& out, std::string* error = nullptr);
 bool write_wav_pcm16_to_memory(const AudioBuffer& audio, std::vector<std::uint8_t>& out, std::string* error = nullptr);
 bool write_wav_pcm16_file(const std::string& path, const AudioBuffer& audio, std::string* error = nullptr);
 
-// Linear resampler.
+// Kaiser-windowed sinc anti-aliased resampler.
+std::vector<float> resample_sinc(const std::vector<float>& input, int src_rate, int dst_rate);
+// Compatibility wrapper forwarding to resample_sinc().
 std::vector<float> resample_linear(const std::vector<float>& input, int src_rate, int dst_rate);
 AudioBuffer resample_to_16k(const AudioBuffer& input);
 
@@ -45,6 +48,8 @@ public:
     std::size_t num_frames(std::size_t num_samples) const noexcept;
 
     // Computes a single frame of size `config_.n_mels` from `frame_length_` samples.
+    // Reuses internal scratch buffers (zero heap allocations per call).
+    // Note: concurrent calls on the same FbankExtractor instance require external locking.
     void compute_frame(const float* frame_samples, float* out_mel) const;
 
     // Batch extraction returning flattened [num_frames, n_mels] row-major features.
@@ -81,6 +86,11 @@ private:
     std::vector<float> twiddle_sin_;
     std::vector<SparseMelFilter> mel_filters_;
     std::vector<float> mel_centers_hz_;
+    // Reusable per-frame scratch buffers (sized once in constructor).
+    mutable std::vector<float> scratch_windowed_;
+    mutable std::vector<float> scratch_real_;
+    mutable std::vector<float> scratch_imag_;
+    mutable std::vector<float> scratch_power_;
 };
 
 // Streaming chunkable fbank extractor that shares the exact frame math of FbankExtractor.
@@ -96,20 +106,30 @@ public:
         accept_waveform(samples.data(), samples.size());
     }
 
-    // Number of complete frames currently available to drain.
+    // Number of complete frames currently available to drain without end-of-stream reflection.
     std::size_t num_frames_ready() const noexcept;
 
     // Appends up to `max_frames` (0 = all ready frames) flattened [frames, n_mels] to `out`.
     // Returns the number of frames appended.
     std::size_t drain_frames(std::vector<float>& out, std::size_t max_frames = 0);
 
+    // Signals end-of-stream and flushes remaining edge-reflected frames (needed when snip_edges=false).
+    // Returns the number of frames appended.
+    std::size_t flush_frames(std::vector<float>& out);
+
     // Clears buffered samples and resets state.
     void reset() noexcept;
 
 private:
+    std::size_t pad_left() const noexcept;
+    void compact_buffer();
+
     FbankExtractor extractor_;
     std::vector<float> buffer_;
-    std::size_t read_pos_ = 0;
+    std::size_t base_sample_idx_ = 0;  // Global sample index of buffer_[0].
+    std::size_t next_frame_ = 0;       // Next frame index to emit.
+    std::vector<float> frame_scratch_; // Reused when extracting reflected edge frames.
+    bool finished_ = false;
 };
 
 // Lightweight energy/VAD segmenter.
