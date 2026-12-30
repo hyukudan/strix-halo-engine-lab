@@ -30,6 +30,9 @@
 #endif
 #include "strix/moe/mxfp4_soa.hpp"
 #include "core/act_q8_1.cuh"
+#include "strix/core/bf16_cast_kernels.cuh"
+#include "strix/core/batch_norm_kernels.cuh"
+#include "strix/core/hc_write_kernels.cuh"
 #include "core/gdp_prepare.cuh"
 #include "strix/core/iu4_gdp6.cuh"
 #include "strix/core/iu4_retile.cuh"
@@ -262,15 +265,8 @@ __device__ __forceinline__ float e2m1_lut(unsigned c) {
 }
 #endif
 
-__device__ __forceinline__ float bf16_to_f32(std::uint16_t b) {
-    return __uint_as_float(unsigned(b) << 16U);
-}
-
-__device__ __forceinline__ std::uint16_t f32_to_bf16_rne(float v) {
-    unsigned bits = __float_as_uint(v);
-    unsigned round_bias = 0x7fffU + ((bits >> 16U) & 1U);
-    return std::uint16_t((bits + round_bias) >> 16U);
-}
+using strix::core::bf16_to_f32;
+using strix::core::f32_to_bf16_rne;
 
 __device__ __forceinline__ void cuda_e2m1x8_to_f32x8(std::uint32_t w, float4 &lo, float4 &hi) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
@@ -2024,36 +2020,8 @@ inline size_t load_shard_pinned_async(const std::string &path, const TensorList 
     return uploaded;
 }
 
-__global__ void bf16_to_f32_kernel(const std::uint16_t *__restrict__ src, float *__restrict__ dst, size_t n) {
-    const size_t idx4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t stride4 = size_t(gridDim.x) * blockDim.x;
-    const size_t n4 = n >> 2;
-    const uint2 *s2 = reinterpret_cast<const uint2 *>(src);
-    float4 *d4 = reinterpret_cast<float4 *>(dst);
-    for (size_t i = idx4; i < n4; i += stride4) {
-        const uint2 v = s2[i];
-        d4[i] = make_float4(bf16_to_f32(std::uint16_t(v.x)), bf16_to_f32(std::uint16_t(v.x >> 16)),
-                            bf16_to_f32(std::uint16_t(v.y)), bf16_to_f32(std::uint16_t(v.y >> 16)));
-    }
-    for (size_t idx = (n4 << 2) + idx4; idx < n; idx += stride4)
-        dst[idx] = bf16_to_f32(src[idx]);
-}
-
-__global__ void f32_to_bf16_kernel(const float *__restrict__ src, std::uint16_t *__restrict__ dst, size_t n) {
-    const size_t idx4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t stride4 = size_t(gridDim.x) * blockDim.x;
-    const size_t n4 = n >> 2;
-    const float4 *s4 = reinterpret_cast<const float4 *>(src);
-    uint2 *d2 = reinterpret_cast<uint2 *>(dst);
-    for (size_t i = idx4; i < n4; i += stride4) {
-        const float4 v = s4[i];
-        const unsigned b0 = f32_to_bf16_rne(v.x), b1 = f32_to_bf16_rne(v.y);
-        const unsigned b2 = f32_to_bf16_rne(v.z), b3 = f32_to_bf16_rne(v.w);
-        d2[i] = make_uint2(b0 | (b1 << 16U), b2 | (b3 << 16U));
-    }
-    for (size_t idx = (n4 << 2) + idx4; idx < n; idx += stride4)
-        dst[idx] = f32_to_bf16_rne(src[idx]);
-}
+using strix::core::bf16_to_f32_kernel;
+using strix::core::f32_to_bf16_kernel;
 
 struct ResidentTensor {
     const TensorInfo *info = nullptr;
@@ -6361,25 +6329,7 @@ __global__ void layernorm_fast_kernel(const float *__restrict__ src, float *__re
         dst[j] = (src[j] - mean) * gain[j] * inv + (bias ? bias[j] : 0.f);
 }
 
-__global__ void layernorm_batch_kernel(const float *__restrict__ src_b, float *__restrict__ dst_b,
-                                       const float *__restrict__ gain, const float *__restrict__ bias,
-                                       unsigned n, float eps) {
-    __shared__ float smem[32];
-    const unsigned t = blockIdx.x;
-    const float *src = src_b + size_t(t) * n;
-    float *dst = dst_b + size_t(t) * n;
-    float sum = 0.f;
-    for (unsigned j = threadIdx.x; j < n; j += blockDim.x) sum += src[j];
-    const float mean = block_sum(sum, smem) / float(n);
-    float ss = 0.f;
-    for (unsigned j = threadIdx.x; j < n; j += blockDim.x) {
-        const float a = src[j] - mean;
-        ss += a * a;
-    }
-    const float inv = rsqrtf(block_sum(ss, smem) / float(n) + eps);
-    for (unsigned j = threadIdx.x; j < n; j += blockDim.x)
-        dst[j] = (src[j] - mean) * gain[j] * inv + (bias ? bias[j] : 0.f);
-}
+using strix::core::layernorm_batch_kernel;
 
 __global__ void hc_read_rmsnorm_batch_kernel(const float *__restrict__ lanes_b, const float *__restrict__ w,
                                              const float *__restrict__ gain, float *__restrict__ dst_b,
@@ -6929,60 +6879,8 @@ __global__ void hc_read_batch_kernel(const float *__restrict__ lanes_b, const fl
         capture_half ? __half2float(__float2half_rn(s)) : s;
 }
 
-inline unsigned hc_write_blocks(unsigned H, unsigned n_lanes) {
-    if (n_lanes == 3U && (H & 3U) == 0U) return ((H >> 2U) + 255U) / 256U;
-    return (H + 255U) / 256U;
-}
-
-__global__ void hc_write_add_batch_kernel(float *__restrict__ lanes_b, const float *__restrict__ mix,
-                                          const float *__restrict__ w, const float *__restrict__ a_b,
-                                          const float *__restrict__ b_b, unsigned H, unsigned n_lanes) {
-    const unsigned t = blockIdx.y;
-    if (n_lanes == 3U && (H & 3U) == 0U) {
-        const unsigned h4 = H >> 2U;
-        const unsigned j4 = blockIdx.x * blockDim.x + threadIdx.x;
-        if (j4 >= h4) return;
-        float4 *l0 = reinterpret_cast<float4 *>(lanes_b + size_t(t) * 3U * H);
-        float4 *l1 = l0 + h4;
-        float4 *l2 = l1 + h4;
-        const float4 *a4 = reinterpret_cast<const float4 *>(a_b + size_t(t) * H);
-        const float4 a = __ldg(a4 + j4);
-        float4 y = a;
-        if (b_b) {
-            const float4 b = __ldg(reinterpret_cast<const float4 *>(b_b + size_t(t) * H) + j4);
-            y.x += b.x; y.y += b.y; y.z += b.z; y.w += b.w;
-        }
-        const float4 o0 = l0[j4], o1 = l1[j4], o2 = l2[j4];
-        const float w0 = __ldg(w + 0), w1 = __ldg(w + 1), w2 = __ldg(w + 2);
-        const float m00 = __ldg(mix + 0), m01 = __ldg(mix + 1), m02 = __ldg(mix + 2);
-        const float m10 = __ldg(mix + 3), m11 = __ldg(mix + 4), m12 = __ldg(mix + 5);
-        const float m20 = __ldg(mix + 6), m21 = __ldg(mix + 7), m22 = __ldg(mix + 8);
-        l0[j4] = make_float4(w0 * y.x + m00 * o0.x + m01 * o1.x + m02 * o2.x,
-                             w0 * y.y + m00 * o0.y + m01 * o1.y + m02 * o2.y,
-                             w0 * y.z + m00 * o0.z + m01 * o1.z + m02 * o2.z,
-                             w0 * y.w + m00 * o0.w + m01 * o1.w + m02 * o2.w);
-        l1[j4] = make_float4(w1 * y.x + m10 * o0.x + m11 * o1.x + m12 * o2.x,
-                             w1 * y.y + m10 * o0.y + m11 * o1.y + m12 * o2.y,
-                             w1 * y.z + m10 * o0.z + m11 * o1.z + m12 * o2.z,
-                             w1 * y.w + m10 * o0.w + m11 * o1.w + m12 * o2.w);
-        l2[j4] = make_float4(w2 * y.x + m20 * o0.x + m21 * o1.x + m22 * o2.x,
-                             w2 * y.y + m20 * o0.y + m21 * o1.y + m22 * o2.y,
-                             w2 * y.z + m20 * o0.z + m21 * o1.z + m22 * o2.z,
-                             w2 * y.w + m20 * o0.w + m21 * o1.w + m22 * o2.w);
-        return;
-    }
-    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= H) return;
-    float *lanes = lanes_b + size_t(t) * n_lanes * H;
-    const float y = a_b[size_t(t) * H + j] + (b_b ? b_b[size_t(t) * H + j] : 0.f);
-    float old[8];
-    for (unsigned i = 0; i < n_lanes; ++i) old[i] = lanes[size_t(i) * H + j];
-    for (unsigned i = 0; i < n_lanes; ++i) {
-        float acc = w[i] * y;
-        for (unsigned k = 0; k < n_lanes; ++k) acc += mix[i * n_lanes + k] * old[k];
-        lanes[size_t(i) * H + j] = acc;
-    }
-}
+using strix::core::hc_write_blocks;
+using strix::core::hc_write_add_batch_kernel;
 
 __global__ void embed_replicate_device_kernel(const std::uint16_t *__restrict__ emb,
                                               const unsigned *__restrict__ d_token_id,
@@ -8174,33 +8072,7 @@ __global__ void mtp_copy_prev_h_slots_kernel(float *__restrict__ prev_h_slots,
 #endif
 
 // Stage 3: Per-(head, tok) RMSNorm over V=64
-template <int V, bool SingleWave = false>
-__global__ void gdp_out_rmsnorm_batch_kernel(const float *__restrict__ y_raw_b,
-                                             const float *__restrict__ gain, float *__restrict__ out_b,
-                                             unsigned heads, float eps) {
-    __shared__ float smem[4];
-    const unsigned h = blockIdx.x, tok = blockIdx.y, j = threadIdx.x;
-    const unsigned b = h * V + j;
-    const float yj = y_raw_b[size_t(tok) * heads * V + b];
-    if constexpr (SingleWave) {
-        static_assert(V == 64);
-        const size_t idx = size_t(tok) * heads * V + b;
-        const float upper = y_raw_b[idx + 32];
-        // Preserve both original XOR trees and their lane-zero addition.
-        const float lo = warp_sum32(yj * yj);
-        const float hi = warp_sum32(upper * upper);
-        const float tot = warp_bcast32(lo + hi);
-        const float denom = sqrtf(tot / float(V) + eps);
-        out_b[idx] = yj * gain[b] / denom;
-        out_b[idx + 32] = upper * gain[b + 32] / denom;
-        return;
-    }
-    float ss = warp_sum32(yj * yj);
-    if ((j & 31U) == 0U) smem[j >> 5] = ss;
-    __syncthreads();
-    const float tot = smem[0] + smem[1];
-    out_b[size_t(tok) * heads * V + b] = yj * gain[b] / sqrtf(tot / float(V) + eps);
-}
+using strix::core::gdp_out_rmsnorm_batch_kernel;
 
 #ifndef __HIPCC__
 // ---------------------------------------------------------------------------
