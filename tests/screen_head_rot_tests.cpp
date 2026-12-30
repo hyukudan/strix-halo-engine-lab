@@ -408,10 +408,10 @@ int main() {
     static_assert(!fallback(39296) && fallback(157665) && fallback(0, true));
     set_option(sigma_key, "");
     const float baseline = configured_sigma();
-    set_option(sigma_key, "8.33");
-    const float tighter = configured_sigma();
-    if (baseline != 9.42f || tighter != 8.33f) return 1;
     set_option(sigma_key, "9.42");
+    const float looser = configured_sigma();
+    if (baseline != 8.33f || looser != 9.42f) return 1;
+    set_option(sigma_key, "8.33");
     if (configured_sigma() != baseline) return 1;
     for (const char *bad : {"8.32", "9.43", "nan", "inf", "8.33x", "0"}) {
         set_option(sigma_key, bad);

@@ -11105,17 +11105,20 @@ struct NanoRunner {
         NanoRotHead head{};
     };
     std::unique_ptr<RotatedHead> rotated;
-    void init_rotated() {
-        const auto &head = store.req("output.weight");
+    static bool rot_device_supported() {
 #ifdef __HIPCC__
-        const bool supported = is_gfx1151_wave32();
+        return is_gfx1151_wave32();
 #else
         int device = 0;
         cudaDeviceProp prop{};
         gpu::check(cudaGetDevice(&device));
         gpu::check(cudaGetDeviceProperties(&prop, device));
-        const bool supported = prop.major == 12 && prop.minor == 0 && prop.warpSize == 32;
+        return prop.major == 12 && prop.minor == 0 && prop.warpSize == 32;
 #endif
+    }
+    void init_rotated() {
+        const auto &head = store.req("output.weight");
+        const bool supported = rot_device_supported();
         if (!supported || cfg.hidden != rot::width || cfg.vocab != rot::rows ||
             head.dtype != GgmlType::IU4_G64_SOA || head.dev->n != rot::rows * (rot::width / 2 + rot::width / 32))
             throw std::invalid_argument("Rotated head requires gfx1151 wave32 or SM120 and 262144x3072 IU4 G64 SoA");
@@ -19070,9 +19073,13 @@ inline int run_main(int argc, char **argv) {
         if (!draft_fmt_set) draft_fmt = DenseFmt::IU4;
         if (!draft_shortlist_k_set) draft_shortlist_k = kDraftShortlist;
     }
-    const bool rotate_head = strix::envcfg::flag("STRIX_NANO_SCREEN_HEAD_ROT", false, strix::EnvFlagMatch::exact);
-    if (rotate_head) {
-        if (!NanoScreenHead::admits_rotation(profile, concurrency, head_fmt == HeadFmt::IU4, use_external, mtp_draft))
+    const char* rot_raw = strix::envcfg::lookup_unrecorded("STRIX_NANO_SCREEN_HEAD_ROT");
+    const bool rot_explicit = (rot_raw != nullptr && rot_raw[0] != '\0');
+    bool rotate_head = false;
+    if (rot_explicit) {
+        rotate_head = strix::envcfg::flag("STRIX_NANO_SCREEN_HEAD_ROT", false, strix::EnvFlagMatch::exact);
+        if (rotate_head &&
+            !NanoScreenHead::admits_rotation(profile, concurrency, head_fmt == HeadFmt::IU4, use_external, mtp_draft))
             throw std::invalid_argument("Rotated head requires TURBO single-request IU4 AR or native MTP K=1..3");
     }
     nano_launch::validate_exact(profile, dense_fmt_name(dense_fmt), head_fmt_name(head_fmt));
@@ -19152,7 +19159,7 @@ inline int run_main(int argc, char **argv) {
     if (!rot_lut_dir.empty()) runner.load_rot_lut_dir(rot_lut_dir);
 #else
     runner.route_combine_fast = profile == "turbo" && set.cfg.experts == 512U && set.cfg.top_k == 10U &&
-                                set.cfg.latent == 768U && strix::envcfg::flag("STRIX_NANO_ROUTE_COMBINE_FAST", false) &&
+                                set.cfg.latent == 768U && strix::envcfg::flag("STRIX_NANO_ROUTE_COMBINE_FAST", true) &&
                                 gfx1151_wave32();
 #endif
     runner.ep_rank = eff_ep_rank;
@@ -19215,8 +19222,9 @@ inline int run_main(int argc, char **argv) {
                         is_gfx1151_wave32() &&
                         strix::core::f16_dense_tall::iu4a16::regw::image_available<flash_w4a16::RmIu4View>();
     if (profile == "turbo") {
-        // Resolve once before capture. 1 selects the two-wave trial, 8 the wider CTA.
-        const int mode = strix::envcfg::choice("STRIX_NANO_SHARED_DOWN_FAST", {"0", "1", "2", "8"}, 0);
+        // Resolve once before capture. 1 selects the two-wave trial, 8 the wider CTA (default on gfx1151 TURBO).
+        const int mode = strix::envcfg::choice("STRIX_NANO_SHARED_DOWN_FAST", {"0", "1", "2", "8"},
+                                               is_gfx1151_wave32() ? 3 : 0);
         const bool sparse = strix::envcfg::flag("STRIX_NANO_SHARED_DOWN_SPARSE", false);
         if (strix::envcfg::flag("STRIX_NANO_SHARED_DOWN_COL", false)) {
             if (!is_gfx1151_wave32() || dense_fmt != DenseFmt::IU4 || runner.local_shexp_inter != 4096U)
@@ -19634,8 +19642,9 @@ inline int run_main(int argc, char **argv) {
     const bool copy15 = concurrency == 1U && runner.ep_world == 1U && mtp_draft && runner.mtp_drafter &&
                         !use_external && !spec_timing && !profile_decode && strix::envcfg::nano_copy15();
     const unsigned copy_max = !copy15 && concurrency == 1U && runner.ep_world == 1U && !use_external &&
+                              !spec_timing && !profile_decode &&
                               mtp_draft && runner.mtp_drafter && strix::envcfg::nano_copy_ngram(mtp_draft)
-        ? strix::envcfg::number<unsigned>("STRIX_NANO_COPY_MAX", 0U, 0U, strix::lookup::max_draft) : 0U;
+        ? strix::envcfg::number<unsigned>("STRIX_NANO_COPY_MAX", 7U, 0U, strix::lookup::max_draft) : 0U;
     const unsigned snapshot_rows = copy15 ? nano_copy_verify_rows : std::max(mtp_draft, copy_max) + 1U;
     const unsigned max_verify_rows = std::max(snapshot_rows, concurrency * (mtp_draft > 0U ? 2U : 1U));
     runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, max_verify_rows));
@@ -19688,6 +19697,26 @@ inline int run_main(int argc, char **argv) {
     }
 #endif
     const bool use_mtp = (mtp_draft > 0 && runner.mtp_drafter != nullptr);
+    if (!rot_explicit) {
+#ifdef __HIPCC__
+        constexpr unsigned rot_max_drafts = 7U; // T=1..8
+#else
+        constexpr unsigned rot_max_drafts = 3U; // T=1..4
+#endif
+        const auto& out_w = runner.store.req("output.weight");
+        const bool rot_shape = runner.cfg.hidden == strix::core::screen_head_rot::width &&
+                               runner.cfg.vocab == strix::core::screen_head_rot::rows &&
+                               out_w.dtype == GgmlType::IU4_G64_SOA &&
+                               out_w.dev &&
+                               out_w.dev->n == strix::core::screen_head_rot::rows *
+                                                   (strix::core::screen_head_rot::width / 2 +
+                                                    strix::core::screen_head_rot::width / 32);
+        const bool auto_rot = NanoRunner::rot_device_supported() && rot_shape && eff_ep_world == 1U &&
+                              profile == "turbo" && concurrency == 1U && head_fmt == HeadFmt::IU4 &&
+                              !use_external && mtp_draft <= rot_max_drafts;
+        rotate_head = auto_rot;
+        strix::envcfg::record("STRIX_NANO_SCREEN_HEAD_ROT", rot_raw, auto_rot ? "1" : "0");
+    }
     if (rotate_head) {
         if (eff_ep_world != 1U)
             throw std::invalid_argument("Rotated head requires a single device");

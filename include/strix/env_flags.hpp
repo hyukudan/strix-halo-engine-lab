@@ -279,7 +279,7 @@ inline bool nano_copy15() {
 }
 
 inline bool nano_copy_ngram(unsigned depth = 1U) {
-    return flag("STRIX_NANO_COPY_NGRAM", depth == 1U);
+    return flag("STRIX_NANO_COPY_NGRAM", depth >= 1U);
 }
 
 inline bool nano_gdp_decode_ring() {
@@ -307,7 +307,12 @@ inline bool flash_w2_pair_sparse() {
 }
 
 inline bool nano_w2_pair_sparse() {
-    return flag("STRIX_NANO_W2_PAIR_SPARSE", false);
+#if defined(__HIPCC__) || (defined(__CUDACC__) && !defined(__HIPCC__))
+    constexpr bool default_on = true;
+#else
+    constexpr bool default_on = false;
+#endif
+    return flag("STRIX_NANO_W2_PAIR_SPARSE", default_on);
 }
 
 inline bool nano_union_cap() {
