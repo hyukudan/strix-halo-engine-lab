@@ -391,11 +391,9 @@ struct Runner final : DeviceState::Binding {
                 time[i] = features[i * 4];
             auto times = tmp.alloc(64);
             upload_from_host_timed(times, time, sizeof(time));
-            const size_t stream_width = wide / 4;
             Device{state, s}.apply(rows * wide, [=] __device__(size_t i) {
                 size_t j = i % wide;
-                size_t lane = j % stream_width;
-                dst[i] = bf(lane < 64 ? times[lane] : dot(x + i / wide * k, w + j * k, k) + bias[j]);
+                dst[i] = bf(j < 64 ? times[j] : dot(x + i / wide * k, w + j * k, k) + bias[j]);
             });
         }
         return state;
