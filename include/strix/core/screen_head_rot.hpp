@@ -3,6 +3,7 @@
 #include "strix/env_flags.hpp"
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 // Statistical exclusion only. The spherical residual model is not an EXACT certificate.
@@ -173,6 +174,18 @@ STRIX_ROT_HD inline void prefix_upper(const unsigned *bits, unsigned r, float sc
 
 STRIX_ROT_HD constexpr bool fallback(unsigned count, bool invalid = false) {
     return invalid || count > limit;
+}
+
+// Tiled IU4 g64 layout ([K/16][N/16][n%16][(k%16)/2], two's-complement signed nibbles,
+// followed by FP16 scales [N][K/64] at packed_bytes = N * (K / 2)).
+STRIX_ROT_HD constexpr std::size_t tiled_iu4_byte_offset(unsigned row, unsigned col, unsigned num_rows) {
+    return ((std::size_t(col / 16U) * (num_rows / 16U) + (row / 16U)) * 16U +
+            (row % 16U)) * 8U + ((col % 16U) / 2U);
+}
+
+STRIX_ROT_HD constexpr int tiled_iu4_nibble(std::uint8_t byte, unsigned col) {
+    const unsigned nib = (unsigned(byte) >> ((col & 1U) * 4U)) & 15U;
+    return int(nib ^ 8U) - 8;
 }
 #undef STRIX_ROT_HD
 } // namespace strix::core::screen_head_rot

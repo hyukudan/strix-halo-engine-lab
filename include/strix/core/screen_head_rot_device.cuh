@@ -5,6 +5,7 @@
 #ifdef __HIPCC__
 #include <hip/hip_runtime.h>
 #elif defined(__CUDACC__)
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #endif
 
@@ -382,6 +383,104 @@ Error launch_pair(const IndexFor<C> *idx, WorkspaceFor<C> *s, Head head, const f
             return launch_split<1536, true, 2>(idx,s,head,hidden,bad,values,ids,sigma,stream);
     }
     return launch_split<C::prefix, true, 2>(idx,s,head,hidden,bad,values,ids,sigma,stream);
+}
+
+__device__ __forceinline__ float f16_bits_to_f32(std::uint16_t bits) {
+#ifdef __HIPCC__
+    return static_cast<float>(__builtin_bit_cast(_Float16, bits));
+#else
+    return __half2float(__ushort_as_half(bits));
+#endif
+}
+
+__device__ __forceinline__ float warp_sum32(float v) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+#ifdef __HIPCC__
+        v += __shfl_xor(v, offset, 32);
+#else
+        v += __shfl_xor_sync(0xffffffffU, v, offset);
+#endif
+    }
+    return v;
+}
+
+// Generic scorer for tiled IU4 g64 weights ([K/16][N/16][n%16][(k%16)/2] + FP16 scales [N][K/64]).
+template<unsigned Width, unsigned Rows>
+struct TiledIu4Head {
+    static_assert(Width >= 64U && Width % 64U == 0U && Rows % 16U == 0U);
+    const std::uint8_t *w;
+
+    __device__ float weight(unsigned r, unsigned i) const {
+        const auto *sc = reinterpret_cast<const std::uint16_t *>(w + std::size_t(Rows) * (Width / 2U));
+        const std::uint8_t byte = w[tiled_iu4_byte_offset(r, i, Rows)];
+        const float q = float(tiled_iu4_nibble(byte, i));
+        const float s = f16_bits_to_f32(sc[std::size_t(r) * (Width / 64U) + (i / 64U)]);
+        return q * s;
+    }
+
+    __device__ float score(const float *x, unsigned r, unsigned *bad) const {
+        const unsigned lane = threadIdx.x & 31U;
+        const auto *sc = reinterpret_cast<const std::uint16_t *>(w + std::size_t(Rows) * (Width / 2U));
+        const auto *row_sc = sc + std::size_t(r) * (Width / 64U);
+        float acc = 0.f;
+        for (unsigned kt = lane; kt < Width / 16U; kt += 32U) {
+            const std::size_t byte_off = (std::size_t(kt) * Rows + r) * 8U;
+            const std::uint32_t w0 = *reinterpret_cast<const std::uint32_t *>(w + byte_off);
+            const std::uint32_t w1 = *reinterpret_cast<const std::uint32_t *>(w + byte_off + 4U);
+            const float *xk = x + kt * 16U;
+            float dot = 0.f;
+#pragma unroll
+            for (unsigned j = 0; j < 8U; ++j) {
+                const unsigned nib = (w0 >> (j * 4U)) & 15U;
+                dot = fmaf(float(int(nib ^ 8U) - 8), xk[j], dot);
+            }
+#pragma unroll
+            for (unsigned j = 0; j < 8U; ++j) {
+                const unsigned nib = (w1 >> (j * 4U)) & 15U;
+                dot = fmaf(float(int(nib ^ 8U) - 8), xk[8U + j], dot);
+            }
+            acc = fmaf(f16_bits_to_f32(row_sc[kt / 4U]), dot, acc);
+        }
+        const float v = warp_sum32(acc);
+        if (!lane && !isfinite(v)) atomicExch(bad, 1U);
+        return isfinite(v) ? v : -INFINITY;
+    }
+};
+
+// Reduces packed per-row partials to token IDs using the shared mapped-status error contract.
+template<int = 0>
+__global__ void finalize_mapped_kernel(const float *values, const unsigned *ids,
+                                       const unsigned *bad, int *out_ids, unsigned *status) {
+    __shared__ Winner buf[tile];
+    const unsigned t = threadIdx.x;
+    const unsigned row = blockIdx.x;
+    const float *row_vals = values + std::size_t(row) * partials;
+    const unsigned *row_ids = ids + std::size_t(row) * partials;
+    Winner w{-INFINITY, 0U};
+    for (unsigned i = t; i < partials; i += tile)
+        w = best(w, {row_vals[i], row_ids[i]});
+    buf[t] = w;
+    __syncthreads();
+    for (unsigned h = tile / 2; h; h /= 2) {
+        if (t < h) buf[t] = best(buf[t], buf[t + h]);
+        __syncthreads();
+    }
+    if (!t) {
+        const bool saw_bad = bad && *bad != 0U;
+        const bool no_finite = !isfinite(buf[0].score);
+        const unsigned st = (saw_bad ? 1U : 0U) | (no_finite ? 2U : 0U);
+        out_ids[row] = st ? 0 : static_cast<int>(buf[0].id);
+        if (st && status) {
+            *status = st;
+            __threadfence_system();
+        }
+    }
+}
+
+inline Error finalize_mapped(unsigned rows, const float *values, const unsigned *ids,
+                             const unsigned *bad, int *out_ids, unsigned *status, Stream stream) {
+    finalize_mapped_kernel<<<rows, tile, 0, stream>>>(values, ids, bad, out_ids, status);
+    return launch_status();
 }
 
 } // namespace strix::core::screen_head_rot

@@ -2240,6 +2240,8 @@
 {"STRIX_QWEN_ROPE_YARN", "text", "site", "unclassified", "docs/reference/qwen-yarn-host-table.md"},
 {"STRIX_QWEN_SCREENED_LM_HEAD", "flag", "on", "unclassified", ""},
 {"STRIX_QWEN_SCREEN_HEAD_4BIT", "text", "site", "unclassified", ""},
+{"STRIX_QWEN_SCREEN_HEAD_ROT", "flag", "off", "unclassified", ""},
+{"STRIX_QWEN_SCREEN_HEAD_ROT_SIGMA", "number", "site", "unclassified", ""},
 {"STRIX_QWEN_SHARED_DOWN_NARROW", "flag", "on", "unclassified", "docs/README.md"},
 {"STRIX_QWEN_YARN_MTP", "text", "site", "unclassified", "docs/engine/speculative/mtp-native-cli.md"},
 {"STRIX_RDMA_DEV", "text", "site", "unclassified", "docs/engine/transport/communicator.md"},

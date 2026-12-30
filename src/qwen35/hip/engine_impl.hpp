@@ -52,6 +52,8 @@
 #include "strix/qwen/prefill_allocation.hpp"
 #include "../../core/layer_set.hpp"
 #include "../../core/hip_screened_head.hpp"
+#include "strix/core/screen_head_rot_device.cuh"
+#include "strix/qwen35/screen_head_rot_bind.hpp"
 #include "../../hip/core/hw_queue_probe.hpp"
 #include "../../spec/adaptive_mtp_planner.hpp"
 
@@ -181,6 +183,24 @@ struct HipEngine::Impl {
         ~PickStatus() { if (host) (void)hipHostFree(host); }
     } pick;
     std::optional<core::hip_screened_head::ResidentScreen> screen;
+    struct RotScreen {
+        using Config = qwen35::Qwen35RotHead::Config;
+        core::screen_head_rot::IndexFor<Config>* index = nullptr;
+        core::screen_head_rot::WorkspaceFor<Config>* workspace = nullptr;
+        float* part_val = nullptr;
+        unsigned* part_id = nullptr;
+        unsigned* bad = nullptr;
+        float sigma = 9.42F;
+        core::screen_head_rot::TiledIu4Head<Config::columns, Config::size> head{};
+        RotScreen() = default;
+        RotScreen(const RotScreen&) = delete;
+        RotScreen& operator=(const RotScreen&) = delete;
+        ~RotScreen() {
+            auto fr = [](auto* p) { if (p) (void)hipFree(p); };
+            fr(index); fr(workspace); fr(part_val); fr(part_id); fr(bad);
+        }
+    };
+    std::unique_ptr<RotScreen> rot_screen;
     struct ScreenReply {
         HipGreedyRowsReply *host = nullptr, *dev = nullptr;
         unsigned capacity = 0;
@@ -447,6 +467,7 @@ struct HipEngine::Impl {
     ~Impl() {
         if (stream) (void)hipStreamSynchronize(stream);
         ffn_graphs.reset();
+        rot_screen.reset();
         auto fr = [](auto* p) { if (p) (void)hipFree(p); };
         if (mtp_home_k) {  // a slot's MTP cache may be selected: MtpData frees the lone one
             mtp.blk.k_cache = mtp_home_k;

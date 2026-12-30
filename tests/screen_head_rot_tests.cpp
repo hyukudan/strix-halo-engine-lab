@@ -175,10 +175,141 @@ static bool check_shape() {
     return std::abs(energy() - before) < before * 1e-5;
 }
 
+template<unsigned W, unsigned B>
+static bool check_gaussian_screen(float sigma) {
+    using Layout = Split<B, W, rows>;
+    constexpr unsigned first = Layout::first, words = Layout::words;
+    constexpr unsigned n = 4096;
+    std::mt19937 rng(W ^ B);
+    std::normal_distribution<float> gaussian;
+    std::vector<float> x(W), tmp(W), w(W), winner(W);
+    for (float &v : x) v = gaussian(rng);
+    const auto norm2 = [](const std::vector<float> &a) {
+        return std::inner_product(a.begin(), a.end(), a.begin(), 0.f);
+    };
+    const float norm = std::sqrt(norm2(x));
+    std::vector<float> y = x;
+    rotate<W>(y.data(), tmp.data(), 0, 1, [] {});
+    if (std::abs(norm2(y) / norm2(x) - 1.f) > 1e-5f) return false;
+    float peak = 0;
+    for (float v : y) peak = std::max(peak, std::abs(v));
+    const float step = peak / 15.f;
+    std::vector<std::array<unsigned, 5>> planes(words);
+    for (unsigned i = 0; i < W; ++i) {
+        const unsigned q = unsigned(quantize(y[i], step, i ^ mix(std::bit_cast<unsigned>(norm))));
+        for (unsigned p = 0; p < 5; ++p) planes[i / 32][p] |= ((q >> p) & 1U) << (i % 32);
+    }
+    struct RowData { float score, f[2], dot[2], upper[2]; };
+    std::vector<RowData> data(n);
+    Envelope env[2]{};
+    for (unsigned r = 0; r < n; ++r) {
+        for (float &v : w) v = gaussian(rng);
+        if (r == 43) {
+            const float shift = (14.f * norm - std::inner_product(w.begin(), w.end(), x.begin(), 0.f)) / norm2(x);
+            for (unsigned i = 0; i < W; ++i) w[i] += shift * x[i];
+            winner = w;
+        }
+        if (r == 91) w = winner;
+        RowData &row = data[r];
+        row.score = std::inner_product(w.begin(), w.end(), x.begin(), 0.f);
+        rotate<W>(w.data(), tmp.data(), 0, 1, [] {});
+        const float sq = norm2(w);
+        float l1 = 0;
+        int dot = 0;
+        for (unsigned j = 0; j < words; ++j) {
+            unsigned bits = 0;
+            for (unsigned b = 0; b < 32; ++b) {
+                const float v = w[j * 32 + b];
+                l1 += std::abs(v);
+                bits |= unsigned(v >= 0) << b;
+            }
+            for (unsigned p = 0; p < 5; ++p) {
+                const unsigned q = planes[j][p];
+                dot += plane_weight(p) * (2 * std::popcount(bits & q) - std::popcount(q));
+            }
+            if (j + 1 != first && j + 1 != words) continue;
+            const unsigned k = unsigned(j + 1 == words);
+            const Envelope e = residual(sq, l1, k ? W : B);
+            env[k].a = std::max(env[k].a, e.a);
+            env[k].b = std::max(env[k].b, e.b);
+            row.f[k] = sq / l1;
+            row.dot[k] = float(dot) * step;
+        }
+    }
+    unsigned reference = 0;
+    Winner selected{-INFINITY, 0};
+    for (unsigned base = 0; base < n; base += 1024) {
+        unsigned probe = base;
+        for (unsigned r = base; r < base + 1024; ++r) {
+            RowData &row = data[r];
+            for (unsigned k = 0; k < 2; ++k)
+                row.upper[k] = row.f[k] * (row.dot[k] + env[k].allowance<W>(norm, step, sigma));
+            if (row.upper[0] > data[probe].upper[0]) probe = r;
+            if (row.score > data[reference].score) reference = r;
+        }
+        selected = best(selected, {data[probe].score, probe});
+    }
+    const float cut = selected.score;
+    unsigned kept = 0;
+    for (unsigned r = n; r-- > 0;) {
+        if (data[r].upper[0] < cut || data[r].upper[1] < cut) continue;
+        selected = best(selected, {data[r].score, r});
+        ++kept;
+    }
+    return kept >= 2 && kept * 100 < n && selected.id == reference && reference == 43 &&
+           std::bit_cast<unsigned>(selected.score) == std::bit_cast<unsigned>(data[reference].score);
+}
+
+static bool check_tiled_iu4() {
+    constexpr unsigned W = 64, R = 32;
+    std::vector<std::uint8_t> packed(std::size_t(R) * (W / 2U), 0U);
+    auto put_nibble = [&](unsigned r, unsigned c, int q) {
+        const std::size_t off = tiled_iu4_byte_offset(r, c, R);
+        const unsigned shift = (c & 1U) * 4U;
+        packed[off] = static_cast<std::uint8_t>((packed[off] & ~(15U << shift)) | ((unsigned(q) & 15U) << shift));
+    };
+    for (unsigned r = 0; r < R; ++r) {
+        for (unsigned c = 0; c < W; ++c) {
+            const int q = int((r * 7U + c * 3U) % 16U) - 8;
+            put_nibble(r, c, q);
+        }
+    }
+    for (unsigned r = 0; r < R; ++r) {
+        for (unsigned kt = 0; kt < W / 16U; ++kt) {
+            const std::size_t tile_off = (std::size_t(kt) * R + r) * 8U;
+            std::uint32_t words[2]{};
+            for (unsigned b = 0; b < 4U; ++b) {
+                words[0] |= std::uint32_t(packed[tile_off + b]) << (8U * b);
+                words[1] |= std::uint32_t(packed[tile_off + 4U + b]) << (8U * b);
+            }
+            for (unsigned j = 0; j < 16U; ++j) {
+                const unsigned c = kt * 16U + j;
+                const int expected = int((r * 7U + c * 3U) % 16U) - 8;
+                const std::size_t off = tiled_iu4_byte_offset(r, c, R);
+                if (off != tile_off + j / 2U) return false;
+                if (tiled_iu4_nibble(packed[off], c) != expected) return false;
+                const std::uint32_t word = words[j / 8U];
+                const unsigned nib = (word >> ((j % 8U) * 4U)) & 15U;
+                if (int(nib ^ 8U) - 8 != expected) return false;
+            }
+        }
+    }
+    return true;
+}
+
 int main() {
     static_assert(Config<>::words == 96 && Config<>::probes == shards);
     static_assert(Config<4096, 248320>::probes == 243);
+    static_assert(Config<5120, 248320, 2048>::words == 160 && Config<5120, 248320, 2048>::blocks == 970 &&
+                  Config<5120, 248320, 2048>::probes == 243);
+    static_assert(Config<5632, 262144, 2048>::words == 176 && Config<5632, 262144, 2048>::blocks == 1024 &&
+                  Config<5632, 262144, 2048>::probes == 256);
+    static_assert(Config<5632, 131072, 2048>::words == 176 && Config<5632, 131072, 2048>::blocks == 512 &&
+                  Config<5632, 131072, 2048>::probes == 128);
     if (!check_shape<4096, 1025, 2048>() || !check_shape<2560, 259, 1536>()) return 1;
+    if (!check_shape<5120, 1025, 2048>() || !check_shape<5632, 1025, 2048>()) return 1;
+    if (!check_tiled_iu4()) return 1;
+    if (!check_gaussian_screen<5120, 2048>(9.42f) || !check_gaussian_screen<5632, 2048>(9.42f)) return 1;
     if (!check_pair_scan<1536>() || !check_pair_scan<2048>()) return 1;
     constexpr auto prefix_key = "STRIX_NANO_SCREEN_HEAD_ROT_PREFIX";
     constexpr auto sigma_key = "STRIX_NANO_SCREEN_HEAD_ROT_SIGMA";
