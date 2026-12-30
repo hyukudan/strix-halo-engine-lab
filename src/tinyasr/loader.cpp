@@ -131,7 +131,7 @@ size_t dtype_element_bytes(TensorDType dt) noexcept {
 }
 
 int64_t TensorView::numel() const noexcept {
-    if (shape.empty()) return 0;
+    if (shape.empty()) return 1;  // scalar tensor
     int64_t n = 1;
     for (int64_t d : shape) {
         if (d < 0) return 0;
