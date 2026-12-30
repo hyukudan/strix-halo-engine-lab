@@ -11160,8 +11160,8 @@ struct NanoRunner {
     void launch_route(unsigned rows, STRIX_GN_API(Stream_t) queue, float *logits, const float *bias,
                       unsigned *ids, float *weights) const {
 #ifdef __HIPCC__
-        if (route_combine_fast && rows == 1) {
-            strix::moe::route512::top10_kernel<<<1, 512, 0, queue>>>(logits, bias, ids, weights);
+        if (route_combine_fast && rows >= 1 && rows <= 4) {
+            strix::moe::route512::top10_kernel<<<rows, 512, 0, queue>>>(logits, bias, ids, weights);
             return;
         }
 #endif
@@ -11171,8 +11171,8 @@ struct NanoRunner {
     void launch_combine(unsigned rows, STRIX_GN_API(Stream_t) queue, const float *slots, const unsigned *map,
                         const float *weights, const float *gain, float *out) const {
 #ifdef __HIPCC__
-        if (route_combine_fast && rows == 1) {
-            strix::moe::route512::combine768_kernel<<<1, 256, 0, queue>>>(
+        if (route_combine_fast && rows >= 1 && rows <= 4) {
+            strix::moe::route512::combine768_kernel<<<rows, 256, 0, queue>>>(
                 slots, map, weights, gain, out, cfg.expert_scale, cfg.rms_eps, CombineSum{});
             return;
         }

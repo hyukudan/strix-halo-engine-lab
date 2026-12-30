@@ -81,9 +81,10 @@ float block_sum(std::array<float, 256> values) {
     return wave(partial);
 }
 
-bool combine_parity(std::mt19937 &rng, const unsigned *map) {
+bool combine_parity(std::mt19937 &rng, const unsigned *map, unsigned row) {
+    const unsigned first = row * 10;
     std::uniform_real_distribution<float> sample(-4.f, 4.f);
-    float slots[7680], gain[768], w[10], ref[768]{}, out[768]{};
+    float slots[4 * 7680], gain[768], w[40], ref[768]{}, out[768]{};
     for (float &v : slots) v = sample(rng);
     for (float &v : gain) v = sample(rng);
     for (float &v : w) v = std::fabs(sample(rng)) / 20.f;
@@ -93,10 +94,10 @@ bool combine_parity(std::mt19937 &rng, const unsigned *map) {
     for (unsigned t = 0; t < 256; ++t) {
         for (unsigned j = t; j < 768; j += 256) {
             for (unsigned i = 0; i < 10; ++i)
-                ref[j] += scale * w[i] * slots[(map ? map[i] : i) * 768 + j];
+                ref[j] += scale * w[first + i] * slots[(map ? map[first + i] : first + i) * 768 + j];
             ss[t] += ref[j] * ref[j];
         }
-        acc[t] = rc::combine(slots + t, map, w, scale);
+        acc[t] = rc::combine(slots + t, map, w, scale, row);
         retained[t] = acc[t].squares();
         if (std::bit_cast<unsigned>(ss[t]) != std::bit_cast<unsigned>(retained[t])) return false;
     }
@@ -181,10 +182,13 @@ int main() {
             return 1;
         }
     }
-    Picks map{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    std::array<unsigned, 40> map{};
     for (unsigned i = 0; i < 128; ++i) {
-        std::shuffle(map.begin(), map.end(), rng);
-        if (!combine_parity(rng, nullptr) || !combine_parity(rng, map.data())) {
+        const unsigned rows = 1 + i % 4;
+        const unsigned row = (i / 4) % rows;
+        for (unsigned j = 0; j < rows * 10; ++j) map[j] = j;
+        std::shuffle(map.begin(), map.begin() + rows * 10, rng);
+        if (!combine_parity(rng, nullptr, row) || !combine_parity(rng, map.data(), row)) {
             std::fprintf(stderr, "combine mismatch vector %u\n", i);
             return 1;
         }
