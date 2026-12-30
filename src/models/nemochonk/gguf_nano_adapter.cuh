@@ -11460,16 +11460,21 @@ struct NanoRunner {
                   << " sigma, fallback above " << rot::limit << " rows\n";
     }
     void init_rotated_half() {
-        const auto &head = store.req("output.weight");
+        const bool use_overlay = !active_vocab_half() && hybrid_ring_tp2() && overlay_built && !store.overlay_active;
+        const size_t vocab_rows = use_overlay ? decode_geom.vocab_count : ep_vocab_count;
+        const auto head_it = use_overlay ? store.overlay_map.find("output.weight")
+                                         : store.map.find("output.weight");
+        const auto head_end = use_overlay ? store.overlay_map.end() : store.map.end();
         constexpr size_t want_bytes = size_t(RotHalfCfg::size) * (rot::width / 2U + rot::width / 32U);
-        if (!rot_device_supported() || !active_vocab_half() ||
-            cfg.hidden != rot::width || ep_vocab_count != RotHalfCfg::size ||
-            head.dtype != GgmlType::IU4_G64_SOA || !head.dev || head.dev->n != want_bytes) {
+        if (!rot_device_supported() || (!active_vocab_half() && !use_overlay) ||
+            cfg.hidden != rot::width || vocab_rows != RotHalfCfg::size ||
+            head_it == head_end || head_it->second.dtype != GgmlType::IU4_G64_SOA ||
+            !head_it->second.dev || head_it->second.dev->n != want_bytes) {
             throw std::invalid_argument(
                 "STRIX_NANO_TP2_ROT_HEAD=1 requires gfx1151 wave32 TP2 half-vocab 131072x3072 IU4 G64 SoA");
         }
         rotated_half = std::make_unique<RotatedHalfHead>();
-        rotated_half->head.w = head.dev->p;
+        rotated_half->head.w = head_it->second.dev->p;
         gpu::check(rot::build(rotated_half->index.p, rotated_half->head, stream));
         std::cerr << "Nano TP2 head: rotated-sign-v1 half-vocab (" << RotHalfCfg::size
                   << " rows/rank, 32 MiB prefix scan) TURBO statistical "
@@ -20657,9 +20662,12 @@ inline int run_main(int argc, char **argv) {
         runner.init_rotated();
     }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-    if (!rotate_head && runner.active_vocab_half() &&
+    const bool tp2_rot_half_target = runner.active_vocab_half() ||
+        (runner.hybrid_ring_tp2() && runner.overlay_built &&
+         runner.decode_geom.vocab_count < runner.cfg.vocab);
+    if (!rotate_head && tp2_rot_half_target &&
         strix::envcfg::flag("STRIX_NANO_TP2_ROT_HEAD", false, strix::EnvFlagMatch::exact)) {
-        if (profile != "turbo" || concurrency != 1U || head_fmt != HeadFmt::IU4 || use_external)
+        if (profile != "turbo" || concurrency != 1U || eff_head_fmt != HeadFmt::IU4 || use_external)
             throw std::invalid_argument("STRIX_NANO_TP2_ROT_HEAD=1 requires TURBO single-request IU4 TP2");
         runner.init_rotated_half();
     }
