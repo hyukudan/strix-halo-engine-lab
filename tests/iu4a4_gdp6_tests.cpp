@@ -95,7 +95,7 @@ int main() {
     using Pair = gdp::BetaAlpha;
     static_assert(Pair::split == 72 && Pair::rows == 96);
     std::vector<std::uint16_t> beta_plane(72 * 34, 0x3c00U);
-    for (unsigned i = 0; i < 72 * 32; ++i) beta_plane[i] = i * 19U;
+    for (unsigned i = 0; i < 72 * 32; ++i) beta_plane[i] = static_cast<std::uint16_t>(i * 19U);
     Pair pair{src.value};
     CHECK(pair.value.bind(gdp::beta, 72, {reinterpret_cast<const std::uint8_t*>(beta_plane.data()),
                                          beta_plane.size() * sizeof(std::uint16_t)}));
@@ -115,7 +115,7 @@ int main() {
     gates.value.in = 256;
     std::vector<std::uint16_t> bf(Pair::rows * 256);
     for (unsigned i = 0; i < bf.size(); ++i)
-        bf[i] = std::bit_cast<unsigned>(value(1, i / 256, i % 256)) >> 16;
+        bf[i] = static_cast<std::uint16_t>(std::bit_cast<unsigned>(value(1, i / 256, i % 256)) >> 16);
     const std::span<const std::uint8_t> data{reinterpret_cast<const std::uint8_t*>(bf.data()), bf.size() * 2};
     const auto alpha = data.subspan(Pair::split * 512);
     CHECK(!gates.value.bind(gdp::alpha, rows, alpha.first(alpha.size() - 1)));

@@ -28,6 +28,7 @@
 //       c[f][e] = dot(query vector wave * 32 + f * 16 + 2 e + lane / 16, key kt * 128 + kf * 16 + lane % 16)
 //   void tile_end(const Args&, const Ctx&, State&, unsigned kt)
 #include <hip/hip_runtime.h>
+#include <hip/hip_version.h>
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/hip/core/index_score_fragment.cuh"
 #include "strix/levers.hpp"
@@ -217,7 +218,13 @@ template <class P> __global__ __launch_bounds__(kThreads) void score_buffered_ke
 
 // Separate entry point keeps the incumbent register budget when the experiment is off.
 template <class P, bool DoubleBuffer>
-__global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(10)))
+__global__ __launch_bounds__(kThreads)
+// ROCm 7.2 reaches only four waves for Bf16Index and diagnoses a missed target under -Wpass-failed.
+#if HIP_VERSION_MAJOR == 7 && HIP_VERSION_MINOR == 2
+__attribute__((amdgpu_waves_per_eu(4)))
+#else
+__attribute__((amdgpu_waves_per_eu(10)))
+#endif
 void score_waves10_kernel(typename P::Args args) {
     __shared__ __align__(16) tile::U4 lds[kKeys * kPieces];
     score_body<P, DoubleBuffer>(args, lds);

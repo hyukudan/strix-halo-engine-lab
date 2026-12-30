@@ -3,7 +3,6 @@
 # remove its line. One site per line: path|diagnostic text.
 apps/inkling2_mini_gpu_main.hpp|strix-lowbit-pack/v2 declined (
 src/glm/engine/engine.hip|glm prefill seqpar auto declined: %s; legacy path\n
-src/hip_deepseek41_prefill.hip|declined
 src/hip_hyper_mix_launcher.hip|persistent HC inject fold declined: %s\n
 src/hip_hyper_mix_launcher.hip|qpf2k HC fold declined: %s\n
 src/hip_hyper_mix_launcher.hip|window HC fold declined: %s\n

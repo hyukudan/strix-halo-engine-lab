@@ -1,4 +1,6 @@
 #include "engine_impl.hpp"
+#include "strix/profile/decline.hpp"
+#include <iostream>
 
 #include "../../attn_core/dense_decode_flash.hpp"
 #include "../../attn_core/cache_shadow.hpp"
@@ -779,6 +781,9 @@ void HipEngine::Impl::load(const std::string& path) {
         } else if (!qwen35::Qwen35RotHead::admits_device(
                        true, opt.profile, own_end == cfg.layers, tp.slots != nullptr,
                        head.fmt, H, V, head.bytes, graph_arch, graph_props.warpSize)) {
+            strix::profile::record_decline({"STRIX_QWEN_SCREEN_HEAD_ROT", "1", "0",
+                strix::profile::DeclineOrigin::load, graph_arch,
+                "requires TURBO, gfx1151 wave32 and a supported single-rank IU4 head"}, std::cerr);
             std::fprintf(stderr,
                          "STRIX_QWEN_SCREEN_HEAD_ROT declined: requires TURBO, gfx1151 wave32, single-rank IU4 %ux%u "
                          "(got profile=%s arch=%s warp=%d fmt=%u %ux%u bytes=%zu)\n",
@@ -805,9 +810,13 @@ void HipEngine::Impl::load(const std::string& path) {
                             rot::limit);
         }
     }
-    if (screen_requested && head.fmt != 8U && !rot_screen)
+    if (screen_requested && head.fmt != 8U && !rot_screen) {
+        strix::profile::record_decline({"STRIX_QWEN_SCREENED_LM_HEAD", "screened", "full",
+            strix::profile::DeclineOrigin::load, "fmt=" + std::to_string(unsigned(head.fmt)),
+            "only Q8_0 supported"}, std::cerr);
         std::fprintf(stderr, "STRIX_QWEN_SCREENED_LM_HEAD declined: %s (fmt=%u) requires full head, only Q8_0 supported\n",
                      head.fmt == kIu4Fmt ? "IU4" : "non-Q8_0", unsigned(head.fmt));
+    }
     if (screen_requested && head.fmt == 8U && !tp.slots) {
         const unsigned lanes = std::min(std::max(kMaxRows, opt.packed_rows), core::screened_head_plan::kMaxLanes);
         screen.emplace(head.data, head.row_bytes, V, H, 0.0F, stream, core::screened_head_plan::kQ8PlaneBits, lanes);
