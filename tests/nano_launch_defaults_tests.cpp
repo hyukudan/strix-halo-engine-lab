@@ -217,7 +217,9 @@ int main() {
             assert(strix::envcfg::nano_copy_ngram(k) == enabled);
     }
     static_assert(http_k1_default(true, "turbo", 2, false, false));
-    static_assert(http_k1_default(true, "turbo", 8, false, false));
+    static_assert(http_k1_default(true, "turbo", 4, false, false));
+    static_assert(!http_k1_default(true, "turbo", 5, false, false));
+    static_assert(!http_k1_default(true, "turbo", 8, false, false));
     static_assert(!http_k1_default(true, "turbo", 1, false, false));
     static_assert(!http_k1_default(true, "turbo", 2, true, false));
     static_assert(!http_k1_default(true, "turbo", 2, false, true));

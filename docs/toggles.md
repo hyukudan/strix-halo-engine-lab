@@ -382,8 +382,10 @@ B17 up projections on HIP gfx1151 with latent width 768 and intermediate
 width 4096. Down always uses one row per wave, as does up by default (`0`). This schedule retains the
 logical reduction order and awaits native bitwise and performance qualification.
 
-The CLI and HTTP server automatically discover MTP sidecars only at concurrency
-one in EXACT, FAST and TURBO. Batched decode defaults to target-only. Discovery
+The CLI automatically discovers MTP sidecars only at concurrency one in
+EXACT, FAST and TURBO; the HTTP server does the same except single-device HIP
+TURBO with `--slots 2..4`, which also defaults `STRIX_NANO_HTTP_K1` on. Batched
+decode otherwise defaults to target-only. Discovery
 looks for `mtp-*.gguf` in the model's `mtp/` directory, a sibling `mtp/` directory,
 then the model directory. Use `--mtp <path>` to select a sidecar (default depth
 one) or `--target-only` / `--no-mtp` to skip loading it.
@@ -393,10 +395,12 @@ The latter requests discovery. `--mtp-draft 0` disables drafting. EXACT limits
 batched CLI drafting to four slots (eight verify rows).
 
 Nano HTTP supports MTP with `--slots 1`, and single-device HIP `turbo` with
-`--slots >= 2` defaults `STRIX_NANO_HTTP_K1` on via `NanoCohortBackend`
-(drafting at `C=2..4`; `C=5..8` use plain decode). Set `STRIX_NANO_HTTP_K1=0`
-to opt out. `exact`, `fast`, non-HIP builds, and pair mode default off; set
-`STRIX_NANO_HTTP_K1=1` to opt in. `/status` reports
+`--slots 2..4` defaults `STRIX_NANO_HTTP_K1` on via `NanoCohortBackend`
+(where `C` means live lanes: `C=2..4` draft, `C=5..8` use plain decode). Set
+`STRIX_NANO_HTTP_K1=0` to opt out. `exact`, `fast`, non-HIP builds, and
+`--slots 5..8` default off; set `STRIX_NANO_HTTP_K1=1` to opt in (`exact` limits
+multi-slot K=1 to four slots, and discovery is capped at eight slots). Pair mode
+refuses `--slots > 1`, so it cannot opt in to multi-slot K=1. `/status` reports
 `multislot_k1_supported=true`.
 
 Single-device, single-request MTP tries an eight-token history match by default

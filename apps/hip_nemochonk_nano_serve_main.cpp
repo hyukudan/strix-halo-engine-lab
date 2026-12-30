@@ -829,7 +829,7 @@ void print_usage(std::ostream& out) {
         << "  --ep2-peer <spec>         Pair transport spec or HOST:PORT\n"
         << "  --ep2-timeout <s>         Pair connect timeout in seconds (default: 180)\n"
         << "  --decode-route <auto|tp2|solo> Decode routing policy in pair mode (default: auto)\n"
-        << "  --mtp <path>              Override MTP sidecar (HTTP MTP requires --slots 1)\n"
+        << "  --mtp <path>              Override MTP sidecar (default on for --slots 1 and HIP turbo --slots 2..4)\n"
         << "  --no-mtp, --target-only   Disable MTP loading and drafting\n"
         << "  --no-graph                Disable HIP/CUDA decode graph capture\n"
         << "  --api-key-file <path>     Optional bearer API key file\n";

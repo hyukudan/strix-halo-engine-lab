@@ -53,6 +53,9 @@ int main() {
     static_assert(launch::http_mtp_eligible("turbo", 2, false, true));
     static_assert(launch::http_multislot_k1_supported);
     static_assert(launch::http_k1_default(true, "turbo", 2, false, false));
+    static_assert(launch::http_k1_default(true, "turbo", 4, false, false));
+    static_assert(!launch::http_k1_default(true, "turbo", 5, false, false));
+    static_assert(!launch::http_k1_default(true, "turbo", 8, false, false));
     static_assert(!launch::http_k1_default(true, "exact", 2, false, false));
     static_assert(!launch::http_k1_default(true, "fast", 2, false, false));
     static_assert(!launch::http_k1_default(true, "turbo", 2, true, false));

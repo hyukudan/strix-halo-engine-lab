@@ -7,8 +7,9 @@
 // custom schedulers.
 //
 // Scope:
-//  - Plain decode only (1 row per lane per forward; no speculative verify windows,
-//    no SlotDraftGate, no burst_one_pass).
+//  - Plain decode (1 row per lane per forward) plus optional multi-slot K=1
+//    speculative verify (2 rows per lane when MTP is enabled and live lanes
+//    are within the drafting cap; no SlotDraftGate, no burst_one_pass).
 //  - Greedy device-argmax path only (supports_final_logits() == false).
 //  - Active-lane dispatch:
 //      * 1 active lane  -> copy slot -> single state, forward_batch_device(1)
