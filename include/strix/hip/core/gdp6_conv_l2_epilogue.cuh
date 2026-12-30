@@ -9,6 +9,7 @@
 #include <hip/hip_runtime.h>
 #define STRIX_GDP6_HD __host__ __device__ __forceinline__
 #else
+#include <vector>
 #define STRIX_GDP6_HD inline
 #endif
 
@@ -18,21 +19,25 @@ namespace strix::hip::core::gdp6 {
 // Four consecutive floats per channel, oldest first. Edges need one such vector
 // per channel per tile. Keep all buffers disjoint and vector bases 16-byte
 // aligned.
-struct View {
+// Only the final packed activation may be narrowed. Stride counts elements.
+template <class X> struct PanelView {
     const float *taps;
     const float *previous;
     float *next;
     float *edges;
-    float *out;
+    X *out;
     std::size_t stride;
     float epsilon = 1e-6f;
 };
 
+using View = PanelView<float>;
+
 inline constexpr unsigned packed_tile_rows = 16;
 
-inline bool eligible(View v, const float *input, std::size_t edge_floats, unsigned rows,
+template <class X = float>
+inline bool eligible(PanelView<X> v, const float *input, std::size_t edge_floats, unsigned rows,
                      unsigned qk, unsigned value, unsigned reflections, unsigned history, bool gfx1151_wave32) {
-    auto aligned = [](const float *p) { return p && (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0; };
+    auto aligned = [](const void *p) { return p && (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0; };
     // Retain the two-pass scratch contract for admission. Packed panels leave it untouched.
     return gfx1151_wave32 && rows >= 4 && qk == 128 && value == 64 && reflections == 3 && history == 4 &&
            v.stride && v.stride % 704 == 0 && aligned(input) && aligned(v.taps) && aligned(v.previous) &&
@@ -103,15 +108,18 @@ STRIX_GDP6_HD float activate(Four s, Four t) {
 
 // TileRows >= 4. Only the last tile may be short. Its missing history
 // is supplied by the fix pass. No wave reads another wave's live state.
-template <unsigned TileRows> struct Tile {
+template <unsigned TileRows, class X = float> struct Tile {
     static_assert(TileRows >= 4);
-    View v;
+    PanelView<X> v;
     std::size_t first; // multiple of TileRows
     unsigned count;    // valid rows, 1..TileRows
     bool last;
 
     STRIX_GDP6_HD float *edge(std::size_t c) const { return v.edges + 4 * (first / TileRows * v.stride + c); }
-    STRIX_GDP6_HD float *row(unsigned r) const { return v.out + (first + r) * v.stride; }
+    STRIX_GDP6_HD X *row(unsigned r) const { return v.out + (first + r) * v.stride; }
+    STRIX_GDP6_HD void write(unsigned r, std::size_t c, float value) const {
+        row(r)[c] = static_cast<X>(value);
+    }
     STRIX_GDP6_HD Four incoming(std::size_t c) const {
         return load(first ? v.edges + 4 * ((first / TileRows - 1) * v.stride + c) : v.previous + 4 * c);
     }
@@ -144,8 +152,9 @@ STRIX_GDP6_HD float push(Four &s, float raw, Four taps, bool ready) {
 // as raw(local_row, column_in_panel). No full raw projection is needed.
 // Run Fix=false in the producer, then launch fix_prefix<TileRows, false>
 // with the same tiles. Fix reads the raw prefix in out, ignoring raw.
-template <bool Fix, bool QK, bool Packed = false, unsigned TileRows, class Raw>
-__device__ __forceinline__ void panel(Tile<TileRows> tile, std::size_t base, Raw raw, PanelSource input = {}) {
+template <bool Fix, bool QK, bool Packed = false, unsigned TileRows, class Raw, class X>
+__device__ __forceinline__ void panel(Tile<TileRows, X> tile, std::size_t base, Raw raw, PanelSource input = {}) {
+    static_assert(Packed || std::is_same_v<X, float>);
     static_assert(!(Fix && Packed));
     constexpr unsigned n = QK ? 4 : 2;
     const unsigned lane = threadIdx.x & 31U;
@@ -161,13 +170,12 @@ __device__ __forceinline__ void panel(Tile<TileRows> tile, std::size_t base, Raw
     }
     const unsigned rows = Fix && tile.count > 3 ? 3 : tile.count;
     for (unsigned r = 0; r < rows; ++r) {
-        float *dst = tile.row(r) + base;
         const bool ready = Packed || Fix || r >= 3;
         float value[n], ss = 0.f;
 #pragma unroll
         for (unsigned j = 0; j < n; ++j) {
             const unsigned d = lane + 32 * j;
-            const float x = Fix ? dst[d] : raw(r, d);
+            const float x = Fix ? static_cast<float>(tile.row(r)[base + d]) : raw(r, d);
             value[j] = push(s[j], x, t[j], ready);
             if constexpr (QK)
                 ss = fmaf(value[j], value[j], ss);
@@ -183,7 +191,7 @@ __device__ __forceinline__ void panel(Tile<TileRows> tile, std::size_t base, Raw
         }
 #pragma unroll
         for (unsigned j = 0; j < n; ++j)
-            dst[lane + 32 * j] = value[j];
+            tile.write(r, base + lane + 32 * j, value[j]);
     }
 #pragma unroll
     for (unsigned j = 0; j < n; ++j)
@@ -199,10 +207,11 @@ static __global__ void pack_beta(const float *input, float *out, unsigned heads,
 
 // Fused producers already emit head-packed QKV. Separate projections can
 // feed the same wave directly without materializing a packed intermediate.
-template <unsigned TileRows, class Input> __global__ void packed_panel(View v, Input input, std::size_t rows) {
+template <unsigned TileRows, class Input, class X = float>
+__global__ void packed_panel(PanelView<X> v, Input input, std::size_t rows) {
     const std::size_t first = std::size_t(blockIdx.y) * TileRows;
     const bool last = rows - first <= TileRows;
-    const Tile<TileRows> tile{v, first, last ? unsigned(rows - first) : TileRows, last};
+    const Tile<TileRows, X> tile{v, first, last ? unsigned(rows - first) : TileRows, last};
     const unsigned p = blockIdx.x % 7;
     const std::size_t base = std::size_t(blockIdx.x / 7) * 704 + (p < 4 ? p * 128 : 512 + (p - 4) * 64);
     PanelSource src;
@@ -280,6 +289,24 @@ template <unsigned TileRows, bool Packed = false> inline void reference(View v, 
     if constexpr (!Packed)
         pass.template operator()<true>();
 }
+
+#ifndef __HIPCC__
+// The serial reference needs FP32 scratch until the Q/K reductions finish.
+template <unsigned TileRows, bool Packed, class X>
+inline void reference(PanelView<X> v, const float *input, std::size_t rows) {
+    static_assert(Packed && sizeof(X) == 2);
+    std::vector<float> scratch(rows * v.stride);
+    reference<TileRows, true>(View{v.taps, v.previous, v.next, v.edges, scratch.data(), v.stride, v.epsilon},
+                              input, rows);
+    for (std::size_t first = 0; first < rows; first += TileRows) {
+        const bool last = rows - first <= TileRows;
+        Tile<TileRows, X> tile{v, first, last ? unsigned(rows - first) : TileRows, last};
+        for (unsigned r = 0; r < tile.count; ++r)
+            for (std::size_t c = 0; c < v.stride; ++c)
+                tile.write(r, c, scratch[(first + r) * v.stride + c]);
+    }
+}
+#endif
 
 } // namespace strix::hip::core::gdp6
 #undef STRIX_GDP6_HD

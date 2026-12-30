@@ -28,6 +28,20 @@ STRIX_GDP_INLINE Quad load_quad(const float *p) {
     return q;
 }
 
+// Widen four packed xconv elements before staging. Gate and state stay FP32.
+template <class X> STRIX_GDP_INLINE Quad load_quad(const X *p) {
+    static_assert(sizeof(X) == 2);
+    alignas(8) X packed[4];
+#ifdef __HIPCC__
+    __builtin_memcpy(packed, __builtin_assume_aligned(p, 8), sizeof(packed));
+#else
+    for (int i = 0; i < 4; ++i) packed[i] = p[i];
+#endif
+    Quad q;
+    for (int i = 0; i < 4; ++i) q.x[i] = static_cast<float>(packed[i]);
+    return q;
+}
+
 template <int Values> struct Tile {
     Quad qk[8][4][4][8]; // token, Q/K, stripe, subgroup lane
     Quad value[8][4][Values / 4]; // V0..2 and output gate
@@ -117,7 +131,8 @@ template <int Values, unsigned Threads = 128> struct Prefetch {
     static constexpr unsigned values = 8 * Values / Threads;
     Quad qk[stripes][4], value[values], coef;
 
-    STRIX_GDP_INLINE void fetch(const float *x, const float *beta, const float *retain, unsigned first,
+    template <class X = float>
+    STRIX_GDP_INLINE void fetch(const X *x, const float *beta, const float *retain, unsigned first,
                                 unsigned count, unsigned tid, unsigned heads, unsigned head,
                                 unsigned offset = 0, const float *gate = nullptr) {
         // Clamp the last partial tile to live rows. Only count rows execute.
@@ -158,8 +173,8 @@ template <int Values, unsigned Threads = 128> struct Prefetch {
 #ifndef __HIPCC__
 using Pending = Prefetch<64>;
 #else
-template <int Values>
-static __global__ __launch_bounds__(Values * 4) void prefill(float *__restrict__ memory, const float *__restrict__ x,
+template <int Values, class X = float>
+static __global__ __launch_bounds__(Values * 4) void prefill(float *__restrict__ memory, const X *__restrict__ x,
                                                       const float *__restrict__ beta,
                                                       const float *__restrict__ retain,
                                                       const float *__restrict__ gate, float *__restrict__ raw,

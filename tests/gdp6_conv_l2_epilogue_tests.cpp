@@ -75,6 +75,24 @@ template <unsigned Tile> bool check(const Buffer &x, const Buffer &taps, const B
     return check_schedule<Tile, false>(x, taps, initial) && check_schedule<Tile, true>(x, taps, initial);
 }
 
+#ifdef __FLT16_MANT_DIG__
+bool check_half(const Buffer &x, const Buffer &taps, const Buffer &initial) {
+    namespace g = strix::hip::core::gdp6;
+    Buffer history = initial, next(initial.size());
+    const auto expected = separate(x, taps, history);
+    std::vector<_Float16> out(x.size());
+    g::PanelView<_Float16> view{taps.data(), initial.data(), next.data(), nullptr, out.data(), width};
+    g::reference<16, true>(view, x.data(), rows);
+    float error = 0;
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        if (out[i] != static_cast<_Float16>(expected[i])) return false;
+        error = std::max(error, std::abs(float(out[i]) - expected[i]));
+    }
+    std::printf("FP16 xconv max abs error %g\n", error);
+    return error > 0 && error <= 0.004f && !std::memcmp(history.data(), next.data(), next.size() * sizeof(float));
+}
+#endif
+
 bool projections(unsigned heads) {
     namespace g1 = strix::hip::core::gdp6;
     constexpr unsigned count = 33;
@@ -148,6 +166,9 @@ int main() {
         return 1;
     std::generate(history.begin(), history.end(), sample);
     std::generate(x.begin(), x.end(), sample);
+#ifdef __FLT16_MANT_DIG__
+    if (!check_half(x, taps, history)) return 1;
+#endif
     if (!check<4>(x, taps, history) || !check<16>(x, taps, history) || !check<32>(x, taps, history))
         return 1;
     for (unsigned i = 0; i < rows * width; i += 29)
