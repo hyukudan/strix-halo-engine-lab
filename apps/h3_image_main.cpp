@@ -243,7 +243,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     // input/policy agreement and direct setup still happen after both, before any collective.
     const auto link_opt=d::pair_link_options(a.rank);
     d::PairLinkJob link;
-    const bool digest_vae=!refs.empty() || !a.latent_only;
+    const bool digest_vae=!a.refs.empty() || !a.latent_only;
     std::future<strix::h3::Timed<d::ImageDigest>> dit_digest_job,pdd_digest_job,vae_digest_job;
     if(a.work.sequence) {
         if(a.split_tail) d::prepare_split_chunks();
