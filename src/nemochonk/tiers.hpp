@@ -219,6 +219,13 @@ inline ts_status plan_bank(const ts_desc *d, const tierstream::ResidencySeed &se
     (void)rank;
     (void)world;
     (void)local;
+    // P0 #2: In auto RAM mode, reserve ~12 GiB total for Windows headroom instead
+    // of letting nemochonk_rtx6000.hpp's TS_BUDGET_AUTO subtract 18-20 GiB.
+    // Explicit --ram-total-gib (options.explicit_ram == true) bypasses this.
+    if (limits.host_reserve == TS_BUDGET_AUTO && !options.explicit_ram && options.pinned == TS_BUDGET_AUTO) {
+        constexpr uint64_t kAutoHostReserveBytes = 12ULL * recipe::GiB;
+        limits.host_reserve = host > kAutoHostReserveBytes ? kAutoHostReserveBytes : 0ULL;
+    }
     status = recipe::plan(d, device, host, hot, b, o, p, options.rows, nullptr, limits);
 #endif
     if (status == TS_OK && options.unit_bytes != 0)

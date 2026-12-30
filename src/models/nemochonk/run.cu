@@ -1904,9 +1904,15 @@ int main(int argc, char **argv) try {
                 : 0ULL;
             const size_t fixed_vram = already_loaded_vram + state;
             const size_t ts_vram = total_vram_budget > fixed_vram ? (total_vram_budget - fixed_vram) : 0;
-            const size_t ts_ram = total_ram_budget > 2 * gib ? (total_ram_budget - 2 * gib) : 0;
+            const size_t ts_ram = ram
+                ? (total_ram_budget > 2 * gib ? (total_ram_budget - 2 * gib) : 0)
+                : total_ram_budget;
             const auto tier_policy = strix::nemochonk::tier_policy(policy_overrides);
             options.policy = tier_policy;
+            if (options.layer_weights.empty())
+                options.layer_weights = strix::nemochonk::tier_profile().layer_weights;
+            if (mtp_k == 0U && options.layer_weights.size() == 37U)
+                options.layer_weights[36] = 1U; // min non-zero weight; frees ~3.1 GiB VRAM + ~160 RAM slots
             options.rows = serial ? 1 : 1 + depth;
             options.landings = tier_policy.landings_per_lookahead * unsigned(ahead);
             options.explicit_ram = (ram != 0);
