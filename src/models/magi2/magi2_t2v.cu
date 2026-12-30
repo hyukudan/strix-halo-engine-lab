@@ -96,18 +96,16 @@ struct Runner final : DeviceState::Binding {
     unsigned step = 0;
     Bytes hits[3]{};
     // Per-step split timing and exact I/O telemetry.
-    double ssd_ms = 0.0, h2d_ms = 0.0;
+    double ssd_wait_ms = 0.0, gpu_wait_ms = 0.0;
     Bytes expert_bytes_read = 0, fixed_bytes_read = 0;
-    Bytes sparse_heads = 0, sparse_experts_read = 0;
+    Bytes sparse_heads = 0, disk_heads_routed = 0, disk_experts_active = 0;
     // Bounded host RAM cache for dense/fixed tensors and tiny secondary scales.
     Bytes fixed_budget = 0, fixed_used = 0;
     std::unordered_map<RangeKey, Buffer, RangeKeyHash> fixed_cache;
     std::unordered_map<RangeKey, float, RangeKeyHash> scalar_cache;
     std::unordered_map<Bytes, std::array<float2, experts_per_head>> head_scale_cache;
-    Buffer fixed_staging;
-    std::size_t fixed_staging_cap = 0;
-    // Sparse routed-only expert fetch state (enabled for Tier::disk banks unless STRIX_MAGI2_SPARSE_IO=0).
-    bool sparse_io = true;
+    // Sparse routed-only expert fetch state (opt-in via STRIX_MAGI2_SPARSE_IO=1 for Tier::disk banks).
+    bool sparse_io = false;
     std::optional<Bytes> active_layer;
     std::vector<unsigned> host_ids;
     std::array<std::vector<unsigned>, router_heads> layer_active;
@@ -184,7 +182,7 @@ struct Runner final : DeviceState::Binding {
         }
         auto t0 = Clock::now();
         for (auto &read : pending) read.get();
-        ssd_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        ssd_wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         pending.clear();
         pending_index.reset();
     }
@@ -192,41 +190,48 @@ struct Runner final : DeviceState::Binding {
     void upload_from_host_timed(void *dst, const void *src, std::size_t sz) {
         auto t0 = Clock::now();
         ring.upload_from_host(dst, src, sz);
-        h2d_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        gpu_wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     }
 
     void drain_timed() {
         auto t0 = Clock::now();
         ring.drain();
-        h2d_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        gpu_wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     }
 
-    const unsigned char *read_or_cache(const Tensor &t) {
+    void upload_tensor(const Tensor &t, void *dst) {
         File &f = file(t);
         RangeKey key{&f, t.offset, t.size};
-        if (auto it = fixed_cache.find(key); it != fixed_cache.end()) return it->second.get();
+        if (auto it = fixed_cache.find(key); it != fixed_cache.end()) {
+            upload_from_host_timed(dst, it->second.get(), t.size);
+            return;
+        }
         const std::size_t padded = static_cast<std::size_t>(t.size + 2 * File::kAlign);
         if (fixed_used + padded <= fixed_budget) {
-            Buffer buf(static_cast<unsigned char *>(::operator new(padded, std::align_val_t{File::kAlign})));
-            auto t0 = Clock::now();
-            f.read_exact(t.offset, t.size, buf.get(), padded);
-            ssd_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            fixed_bytes_read += t.size;
-            auto *ptr = buf.get();
-            fixed_used += padded;
-            fixed_cache.emplace(key, std::move(buf));
-            return ptr;
+            Buffer buf;
+            try {
+                buf.reset(static_cast<unsigned char *>(::operator new(padded, std::align_val_t{File::kAlign})));
+            } catch (const std::bad_alloc &) {
+                buf.reset();
+            }
+            if (buf) {
+                auto t0 = Clock::now();
+                f.read_exact(t.offset, t.size, buf.get(), padded);
+                ssd_wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                fixed_bytes_read += t.size;
+                auto *ptr = buf.get();
+                fixed_used += padded;
+                fixed_cache.emplace(key, std::move(buf));
+                upload_from_host_timed(dst, ptr, t.size);
+                return;
+            }
         }
-        if (padded > fixed_staging_cap) {
-            fixed_staging.reset(
-                static_cast<unsigned char *>(::operator new(padded, std::align_val_t{File::kAlign})));
-            fixed_staging_cap = padded;
-        }
+        const Ring::FileRange range{&f, t.offset, dst, static_cast<std::size_t>(t.size)};
         auto t0 = Clock::now();
-        f.read_exact(t.offset, t.size, fixed_staging.get(), fixed_staging_cap);
-        ssd_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        ring.upload_file_ranges(std::span<const Ring::FileRange>(&range, 1),
+                                job.io_threads > 0 ? static_cast<unsigned>(job.io_threads) : 0U);
+        ssd_wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         fixed_bytes_read += t.size;
-        return fixed_staging.get();
     }
 
     float read_scalar(const Tensor &t) {
@@ -236,7 +241,7 @@ struct Runner final : DeviceState::Binding {
         float val = 0.f;
         auto t0 = Clock::now();
         f.read_exact(t.offset, sizeof(val), &val);
-        ssd_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        ssd_wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         fixed_bytes_read += sizeof(val);
         scalar_cache.emplace(key, val);
         return val;
@@ -271,7 +276,6 @@ struct Runner final : DeviceState::Binding {
                 pending_index = i;
                 expert_bytes_read += static_cast<Bytes>(active.size()) * slot_bytes;
                 ++sparse_heads;
-                sparse_experts_read += static_cast<Bytes>(active.size());
                 return;
             }
             if (active.empty()) {
@@ -314,17 +318,14 @@ struct Runner final : DeviceState::Binding {
         // Leave space for transient projections and sequence-dependent work.
         const Bytes reserve = 2 * gib + n * wide * sizeof(float) * 4;
         const Bytes budget = available > reserve ? available - reserve : 0;
-        cache = Cache(heads, bytes, j.cache_vram_gib < 0 ? budget : j.cache_vram_gib * gib,
-                      j.cache_ram_gib < 0 ? exec::free_physical_bytes() / 2 : j.cache_ram_gib * gib);
+        const Bytes ram_budget = j.cache_ram_gib < 0 ? exec::free_physical_bytes() / 2 : j.cache_ram_gib * gib;
+        cache = Cache(heads, bytes, j.cache_vram_gib < 0 ? budget : j.cache_vram_gib * gib, ram_budget);
         for (size_t i = 0; i < cache.device_count; ++i)
             device.push_back(mem.alloc<unsigned char>(bytes));
         host.resize(cache.host_count);
         const Bytes planned_host = Bytes(cache.host_count) * bytes;
-        const Bytes avail_ram = exec::free_physical_bytes();
-        const Bytes ram_headroom = avail_ram > planned_host ? avail_ram - planned_host : 0;
-        const Bytes fixed_reserve = 2 * gib;
-        fixed_budget = ram_headroom > fixed_reserve ? (ram_headroom - fixed_reserve) : 0;
-        sparse_io = envcfg::flag("STRIX_MAGI2_SPARSE_IO", true);
+        fixed_budget = ram_budget > planned_host ? (ram_budget - planned_host) : 0;
+        sparse_io = envcfg::flag("STRIX_MAGI2_SPARSE_IO", false);
         if (!j.rank_pack_dir.empty()) pack.open(j.rank_pack_dir / "experts.bin", j.io_unbuffered);
         if (j.stats)
             std::fprintf(stderr,
@@ -342,8 +343,7 @@ struct Runner final : DeviceState::Binding {
     float *fp(Pool &pool, const std::string &key) {
         auto &t = cp.tensors.at(key);
         auto dst = pool.alloc(t.size / 4);
-        const unsigned char *src = read_or_cache(t);
-        upload_from_host_timed(dst, src, t.size);
+        upload_tensor(t, dst);
         return dst;
     }
     std::array<size_t, 4> boundaries() const {
@@ -352,12 +352,13 @@ struct Runner final : DeviceState::Binding {
     DeviceState embed(const dit::Evaluation &e) {
         start = Clock::now();
         std::fill_n(hits, 3, 0);
-        ssd_ms = 0.0;
-        h2d_ms = 0.0;
+        ssd_wait_ms = 0.0;
+        gpu_wait_ms = 0.0;
         expert_bytes_read = 0;
         fixed_bytes_read = 0;
         sparse_heads = 0;
-        sparse_experts_read = 0;
+        disk_heads_routed = 0;
+        disk_experts_active = 0;
         active_layer.reset();
         prefetch(0);
         Pool tmp(s);
@@ -372,7 +373,7 @@ struct Runner final : DeviceState::Binding {
             auto key = std::string("pre_adapter.") + names[m] + "_embedder.";
             auto rows = ends[m + 1] - ends[m], k = inputs[m].size() / rows;
             auto x = tmp.alloc(inputs[m].size());
-            ring.upload_from_host(x, inputs[m].data(), inputs[m].size_bytes());
+            upload_from_host_timed(x, inputs[m].data(), inputs[m].size_bytes());
             auto w = fp(tmp, key + "weight"), bias = fp(tmp, key + "bias");
             auto dst = state.hidden + ends[m] * wide;
             auto features = sequence::sinusoidal(m == 0 ? e.video_t.front() : m == 1 ? e.audio_t : 0.f);
@@ -381,7 +382,7 @@ struct Runner final : DeviceState::Binding {
             for (size_t i = 0; i < 64; ++i)
                 time[i] = features[i * 4];
             auto times = tmp.alloc(64);
-            ring.upload_from_host(times, time, sizeof(time));
+            upload_from_host_timed(times, time, sizeof(time));
             Device{state, s}.apply(rows * wide, [=] __device__(size_t i) {
                 size_t j = i % wide;
                 dst[i] = bf(j < 64 ? times[j] : dot(x + i / wide * k, w + j * k, k) + bias[j]);
@@ -401,23 +402,24 @@ struct Runner final : DeviceState::Binding {
         ++step;
         if (job.stats) {
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-            const double compute_ms = (std::max)(0.0, ms - ssd_ms - h2d_ms);
-            const auto read = expert_bytes_read + fixed_bytes_read;
-            const double ssd_gbps = ssd_ms > 0.0 ? double(read) / (ssd_ms * 1e6) : 0.0;
-            const double eff_gbps = ms > 0.0 ? double(read) / (ms * 1e6) : 0.0;
-            const double active_avg = sparse_heads ? double(sparse_experts_read) / double(sparse_heads) : 0.0;
+            const double compute_ms = (std::max)(0.0, ms - ssd_wait_ms - gpu_wait_ms);
+            const auto total_read = expert_bytes_read + fixed_bytes_read;
+            const double wait_gbps = ssd_wait_ms > 0.0 ? double(total_read) / (ssd_wait_ms * 1e6) : 0.0;
+            const double eff_gbps = ms > 0.0 ? double(total_read) / (ms * 1e6) : 0.0;
+            const double active_avg =
+                disk_heads_routed ? double(disk_experts_active) / double(disk_heads_routed) : 0.0;
             std::fprintf(stderr,
                          "step=%u experts VRAM=%.2f%% RAM=%.2f%% SSD=%.2f%% "
-                         "bytes_read=%llu expert_read=%llu fixed_read=%llu "
-                         "sparse_heads=%llu active_avg=%.1f "
-                         "ssd_ms=%.2f h2d_ms=%.2f compute_ms=%.2f "
-                         "ssd_GB/s=%.3f effective_GB/s=%.3f ms=%.2f\n",
+                         "expert_read=%llu fixed_read=%llu "
+                         "sparse_heads=%llu disk_heads=%llu active_avg=%.1f "
+                         "ssd_wait_ms=%.2f gpu_wait_ms=%.2f compute_ms=%.2f "
+                         "wait_GB/s=%.3f effective_GB/s=%.3f ms=%.2f\n",
                          step, 100.0 * hits[0] / heads, 100.0 * hits[1] / heads, 100.0 * hits[2] / heads,
-                         static_cast<unsigned long long>(read),
                          static_cast<unsigned long long>(expert_bytes_read),
                          static_cast<unsigned long long>(fixed_bytes_read),
-                         static_cast<unsigned long long>(sparse_heads), active_avg, ssd_ms, h2d_ms,
-                         compute_ms, ssd_gbps, eff_gbps, ms);
+                         static_cast<unsigned long long>(sparse_heads),
+                         static_cast<unsigned long long>(disk_heads_routed), active_avg, ssd_wait_ms,
+                         gpu_wait_ms, compute_ms, wait_gbps, eff_gbps, ms);
         }
         dit::Latents v;
         v.video.resize(e.video.size());
@@ -435,8 +437,8 @@ struct Runner final : DeviceState::Binding {
         auto codes = tmp.alloc<unsigned char>(v.codes.size),
              scales8 = tmp.alloc<unsigned char>(v.scales.size);
         float scale = read_scalar(v.secondary);
-        upload_from_host_timed(codes, read_or_cache(v.codes), v.codes.size);
-        upload_from_host_timed(scales8, read_or_cache(v.scales), v.scales.size);
+        upload_tensor(v.codes, codes);
+        upload_tensor(v.scales, scales8);
         auto ends = boundaries();
         for (size_t m = 0; m < (multimodal ? 3u : 1u); ++m) {
             size_t start = ends[m], rows = multimodal ? ends[m + 1] - start : n;
@@ -575,9 +577,15 @@ struct Runner final : DeviceState::Binding {
         const auto source = cache.source(index, step != 0);
         ++hits[static_cast<unsigned>(source)];
         auto bank = cache.tier(index) == Cache::Tier::device ? device.at(index) : slots;
+        if (sparse_io && cache.tier(index) == Cache::Tier::disk && active_layer == (b - dit::first_moe)) {
+            ++disk_heads_routed;
+            disk_experts_active += static_cast<Bytes>(layer_active[h].size());
+        }
         if (source == Cache::Tier::disk && pending_index != index) {
             wait_prefetch();
             prefetch(index);
+            if (pending_index != index)
+                throw std::runtime_error("magi2: prefetch did not prepare requested expert bank");
         }
         wait_prefetch();
         // upload_from_host copies into owned pinned slots before returning.
@@ -604,7 +612,7 @@ struct Runner final : DeviceState::Binding {
             auto t0 = Clock::now();
             file(gate.secondary).read_exact(gate.secondary.offset + h * sizeof(g), sizeof(g), g);
             file(down.secondary).read_exact(down.secondary.offset + h * sizeof(v), sizeof(v), v);
-            ssd_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            ssd_wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             fixed_bytes_read += sizeof(g) + sizeof(v);
             std::array<float2, experts_per_head> pairs{};
             for (int i = 0; i < 256; ++i) pairs[i] = make_float2(g[i], v[i]);
