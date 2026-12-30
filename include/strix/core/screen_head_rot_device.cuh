@@ -12,14 +12,17 @@ struct Index {
     unsigned invalid;
 };
 struct Candidate { unsigned id; float dot; };
-struct Workspace {
+struct RowState {
     float upper[rows];
     Candidate candidates[rows];
-    unsigned ids[limit], planes[96][5];
-    float step, add[2];
-    int bias[2];
+    unsigned ids[limit];
     unsigned count, kept, invalid;
     Winner probes[shards];
+};
+
+struct Workspace {
+    Query queries[2];
+    RowState state[2];
 };
 
 struct Barrier {
@@ -126,9 +129,12 @@ __global__ void encode(Index *idx, Head head) {
 }
 
 template<unsigned Bits, bool ResetBad>
-static __global__ void prepare(const Index *idx, Workspace *s, const float *x, unsigned *bad, float sigma) {
+static __global__ void prepare(const Index *idx, Workspace *ws, const float *x, unsigned *bad, float sigma) {
     __shared__ float v[width], tmp[width];
     const unsigned t = threadIdx.x;
+    auto *s = &ws->state[blockIdx.x];
+    auto &qrow = ws->queries[blockIdx.x];
+    x += blockIdx.x * width;
     for (unsigned i = t; i < width; i += tile) v[i] = x[i];
     transform<true>(idx, v, tmp);
     float sq = 0, peak = 0;
@@ -139,11 +145,11 @@ static __global__ void prepare(const Index *idx, Workspace *s, const float *x, u
     const float norm = sqrtf(reduce(sq));
     const float step = reduce<true>(peak) / 15.f;
     if (!t) {
-        if constexpr (ResetBad) *bad = 0;
+        if (ResetBad && !blockIdx.x) *bad = 0;
         s->invalid = idx->invalid || !isfinite(norm) || !(step > 0);
         s->count = s->kept = 0;
-        s->step = step;
-        for (unsigned k = 0; k < 2; ++k) s->add[k] = idx->env[k].allowance(norm, step, sigma);
+        qrow.step = step;
+        for (unsigned k = 0; k < 2; ++k) qrow.add[k] = idx->env[k].allowance(norm, step, sigma);
     }
     int qsum = 0;
     if (t < 96) {
@@ -155,42 +161,42 @@ static __global__ void prepare(const Index *idx, Workspace *s, const float *x, u
             const unsigned q = unsigned(value);
             for (unsigned p = 0; p < 5; ++p) planes[p] |= ((q >> p) & 1U) << j;
         }
-        for (unsigned p = 0; p < 5; ++p) s->planes[t][p] = planes[p];
+        for (unsigned p = 0; p < 5; ++p) qrow.planes[t][p] = planes[p];
     }
     const float first = reduce(t < Split<Bits>::first ? float(qsum) : 0.f);
     const float last = reduce(t >= Split<Bits>::first ? float(qsum) : 0.f);
     if (!t) {
-        s->bias[0] = int(first);
-        s->bias[1] = int(last);
+        qrow.bias[0] = int(first);
+        qrow.bias[1] = int(last);
     }
-}
-
-template<unsigned Bits, bool Tail>
-__device__ inline float sketch(const unsigned *bits, const Workspace *s, unsigned r) {
-    using Layout = Split<Bits>;
-    constexpr unsigned Start = Tail ? Layout::first : 0;
-    constexpr unsigned Words = Tail ? Layout::last : Layout::first;
-    int sum = 0;
-    for (unsigned j = 0; j < Words; ++j) {
-        const unsigned sign = bits[Tail ? Layout::tail_offset(r,j) : Layout::scan_offset(r,j)];
-        for (unsigned p = 0; p < 5; ++p) {
-            const unsigned q = s->planes[Start+j][p];
-            sum += plane_weight(p) * int(__popc(sign & q));
-        }
-    }
-    return float(2 * sum - s->bias[Start != 0]) * s->step;
 }
 
 template<unsigned Bits>
-static __global__ void scan(const Index *idx, Workspace *s) {
+__device__ inline float tail_sketch(const unsigned *bits, const Query *q, unsigned r) {
+    using Layout = Split<Bits>;
+    int sum = 0;
+    for (unsigned j = 0; j < Layout::last; ++j) {
+        const unsigned sign = bits[Layout::tail_offset(r,j)];
+        for (unsigned p = 0; p < 5; ++p)
+            sum += plane_weight(p) * int(__popc(sign & q->planes[Layout::first+j][p]));
+    }
+    return float(2 * sum - q->bias[1]) * q->step;
+}
+
+template<unsigned Bits, unsigned N>
+static __global__ void scan(const Index *idx, Workspace *ws) {
     const unsigned r = blockIdx.x * tile + threadIdx.x;
-    const float upper = idx->scale[0][r] * (sketch<Bits,false>(idx->signs,s,r) + s->add[0]);
-    if (!isfinite(upper)) atomicExch(&s->invalid, 1U);
-    s->upper[r] = upper;
+    float upper[N];
+    prefix_upper<Bits>(idx->signs, r, idx->scale[0][r], ws->queries, upper);
+    for (unsigned m = 0; m < N; ++m) {
+        auto &s = ws->state[m];
+        if (!isfinite(upper[m])) atomicExch(&s.invalid, 1U);
+        s.upper[r] = upper[m];
+    }
 }
 
 template<class Head>
-__global__ void threshold(Workspace *s, Head head, const float *x, unsigned *bad) {
+__global__ void threshold(RowState *s, Head head, const float *x, unsigned *bad) {
     __shared__ Winner buf[tile];
     const unsigned t = threadIdx.x;
     Winner w{-INFINITY, 0};
@@ -211,7 +217,7 @@ __global__ void threshold(Workspace *s, Head head, const float *x, unsigned *bad
     }
 }
 
-static __global__ void compact(const Index *idx, Workspace *s, float margin) {
+static __global__ void compact(const Index *idx, RowState *s, const Query *q, float margin) {
     const unsigned t = threadIdx.x, r = blockIdx.x * tile + t;
     const float cut = reduce<true>(s->probes[t].score) + margin;
 
@@ -219,17 +225,17 @@ static __global__ void compact(const Index *idx, Workspace *s, float margin) {
     if (upper >= cut) {
         const unsigned pos = atomicAdd(&s->count, 1U);
         const float f = idx->scale[0][r];
-        s->candidates[pos] = {r, f == 0.f ? 0.f : upper / f - s->add[0]};
+        s->candidates[pos] = {r, f == 0.f ? 0.f : upper / f - q->add[0]};
     }
 }
 
 template<unsigned Bits>
-static __global__ void refine(const Index *idx, Workspace *s, float margin) {
+static __global__ void refine(const Index *idx, RowState *s, const Query *q, float margin) {
     const float cut = reduce<true>(s->probes[threadIdx.x].score) + margin;
     for (unsigned i = blockIdx.x * tile + threadIdx.x; i < s->count; i += gridDim.x * tile) {
         Candidate c = s->candidates[i];
-        float dot = c.dot + sketch<Bits,true>(idx->signs,s,c.id);
-        const float upper = idx->scale[1][c.id] * (dot + s->add[1]);
+        float dot = c.dot + tail_sketch<Bits>(idx->signs,q,c.id);
+        const float upper = idx->scale[1][c.id] * (dot + q->add[1]);
         if (!isfinite(upper)) atomicExch(&s->invalid, 1U);
         if (upper >= cut) {
             unsigned pos = atomicAdd(&s->kept, 1U);
@@ -240,7 +246,7 @@ static __global__ void refine(const Index *idx, Workspace *s, float margin) {
 
 // Fixed grid for graph replay. Retain probes even if their own bounds undershoot.
 template<class Head>
-__global__ void rescore(Workspace *s, Head head, const float *x, unsigned *bad,
+__global__ void rescore(RowState *s, Head head, const float *x, unsigned *bad,
                         float *values, unsigned *ids) {
     __shared__ Winner buf[waves];
     const unsigned t = threadIdx.x, warp = t / 32;
@@ -291,37 +297,41 @@ hipError_t build(Index *idx, Head head, hipStream_t stream) {
     return hipGetLastError();
 }
 
-template<unsigned Bits, bool ResetBad, class Head>
-hipError_t launch_split(const Index *idx, Workspace *s, Head head, const float *x, unsigned *bad,
-                  float *values, unsigned *ids, float sigma, hipStream_t stream) {
+template<unsigned Bits, bool ResetBad, unsigned N, class Head>
+hipError_t launch_split(const Index *idx, Workspace *ws, Head head, const float *x, unsigned *bad,
+                        float *values, unsigned *ids, float sigma, hipStream_t stream) {
+    static_assert(N == 1 || N == 2);
     constexpr float margin = 0.f; // greedy only
-    prepare<Bits, ResetBad><<<1,tile,0,stream>>>(idx,s,x,bad,sigma);
-    scan<Bits><<<rows/tile,tile,0,stream>>>(idx,s);
-    threshold<<<shards,tile,0,stream>>>(s,head,x,bad);
-    compact<<<rows/tile,tile,0,stream>>>(idx,s,margin);
-    refine<Bits><<<64,tile,0,stream>>>(idx,s,margin);
-    rescore<<<partials,tile,0,stream>>>(s,head,x,bad,values,ids);
-    return hipGetLastError();
+    prepare<Bits, ResetBad><<<N,tile,0,stream>>>(idx,ws,x,bad,sigma);
+    scan<Bits,N><<<rows/tile,tile,0,stream>>>(idx,ws);
+    for (unsigned m = 0; m < N; ++m) {
+        const auto row = row_at(m, x, values, ids);
+        auto *s = &ws->state[m];
+        const auto *q = &ws->queries[m];
+        threshold<<<shards,tile,0,stream>>>(s,head,row.hidden,bad);
+        compact<<<rows/tile,tile,0,stream>>>(idx,s,q,margin);
+        refine<Bits><<<64,tile,0,stream>>>(idx,s,q,margin);
+        rescore<<<partials,tile,0,stream>>>(s,head,row.hidden,bad,row.values,row.ids);
+        const auto status = hipGetLastError();
+        if (status != hipSuccess) return status;
+    }
+    return hipSuccess;
 }
 
 template<bool ResetBad = true, class Head>
 hipError_t launch(const Index *idx, Workspace *s, Head head, const float *x, unsigned *bad,
                   float *values, unsigned *ids, float sigma, hipStream_t stream) {
     if (active_prefix() == 1536)
-        return launch_split<1536, ResetBad>(idx,s,head,x,bad,values,ids,sigma,stream);
-    return launch_split<2048, ResetBad>(idx,s,head,x,bad,values,ids,sigma,stream);
+        return launch_split<1536, ResetBad, 1>(idx,s,head,x,bad,values,ids,sigma,stream);
+    return launch_split<2048, ResetBad, 1>(idx,s,head,x,bad,values,ids,sigma,stream);
 }
 
-// Only the first prepare clears the batch error flag. Stream order allows
-// the second prepare to reset counters after the first rescore completes.
 template<class Head>
 hipError_t launch_pair(const Index *idx, Workspace *s, Head head, const float *hidden, unsigned *bad,
                        float *values, unsigned *ids, float sigma, hipStream_t stream) {
-    const auto a = row_at(0, hidden, values, ids);
-    const auto b = row_at(1, hidden, values, ids);
-    const auto status = launch(idx, s, head, a.hidden, bad, a.values, a.ids, sigma, stream);
-    if (status != hipSuccess) return status;
-    return launch<false>(idx, s, head, b.hidden, bad, b.values, b.ids, sigma, stream);
+    if (active_prefix() == 1536)
+        return launch_split<1536, true, 2>(idx,s,head,hidden,bad,values,ids,sigma,stream);
+    return launch_split<2048, true, 2>(idx,s,head,hidden,bad,values,ids,sigma,stream);
 }
 } // namespace strix::core::screen_head_rot
 #endif
