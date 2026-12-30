@@ -2009,6 +2009,7 @@ Removal candidates, not proven dead.
 | `STRIX_NANO_GDP6_EPILOGUE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_GDP6_SINGLE_A4` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_GDP_DIRECT_PF` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_NANO_GDP_DIRECT_PF_FULL_HEAD` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_GDP_FP16` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_GDP_SERIAL` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_GRAPH_DEVICE_POS` | flag | off | unclassified | `docs/toggles.md` |
