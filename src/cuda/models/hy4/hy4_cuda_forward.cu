@@ -4296,12 +4296,17 @@ struct Hy4CudaForward::Impl {
             const bool capture_dfly_hidden = want_head && !head_all && df.on;
             const std::uint8_t head_mode = !want_head ? 0U : ((head_all || R == 1U) ? 2U : 1U);
 
-            // Only join an already completed job. A cold read must overlap the earlier spans.
+            // Only join an already completed job (R=1..8). A cold read must overlap the earlier spans.
             bool all_staged = false;
-            if (engram_on && R == 1U) {
+            if (engram_on && R >= 1U && R <= i4::kMaxUnionRows && active_engram_ordinals > 0U) {
                 std::lock_guard<std::mutex> lk(async_engram.mu);
                 all_staged = !async_engram.busy && !async_engram.error &&
+                             async_engram.job.R == R &&
+                             (async_engram.job.stage_bank % kEngramStageBanks) == (cur_engram_bank % kEngramStageBanks) &&
                              async_engram.ready[active_engram_ordinals - 1U];
+                for (std::uint32_t ord = 0U; all_staged && ord < active_engram_ordinals; ++ord) {
+                    all_staged = async_engram.ready[ord];
+                }
             }
             if (all_staged) wait_engram_h2d_on_stream(cur_engram_bank, active_engram_ordinals - 1U);
             auto* wg = whole_trunk_graphs.find_or_create(WholeSpanGraphKey{
