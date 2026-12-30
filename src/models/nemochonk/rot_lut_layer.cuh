@@ -57,7 +57,8 @@ inline void check_dev(Error e, const char* what) {
 }
 
 // Map global routed expert IDs to local [0, expert_count) indices for EP slices.
-// Out-of-slice slots are flagged in local_mask[s]=0 and mapped to expert 0 (safe read, zeroed on output).
+// Both A8 walks reject expert_count before reading tiles. Keep literal-zero masks
+// after each walk: rejected slots contain quiet NaN, which scaling cannot clear.
 __global__ void map_ep_slots_kernel(const std::uint32_t* __restrict__ routed_ids,
                                     std::uint32_t first_expert,
                                     std::uint32_t expert_count,
@@ -69,7 +70,7 @@ __global__ void map_ep_slots_kernel(const std::uint32_t* __restrict__ routed_ids
     const std::uint32_t gid = routed_ids[s];
     const bool hit = (gid >= first_expert) && (gid < first_expert + expert_count);
     local_mask[s] = hit ? 1U : 0U;
-    local_ids[s] = hit ? (gid - first_expert) : 0U;
+    local_ids[s] = hit ? (gid - first_expert) : expert_count;
 }
 
 // Matches gguf_nano::apply_sq_clamp exactly on active slots; zeroes inactive EP slots.
