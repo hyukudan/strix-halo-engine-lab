@@ -6,7 +6,7 @@ Exposes three strictly validated tools:
   - ``blender_check_glb``  : headless Blender ``check_glb.py`` evaluation
   - ``blender_run_loop``   : iterative P1 loop via ``run_loop.py``
 
-Protocol: newline-delimited JSON-RPC 2.0 over stdin/stdout.
+Protocol: newline-delimited JSON-RPC 2.0 over stdin/stdout (UTF-8).
 All diagnostic logs go strictly to stderr; stdout carries ONLY JSON-RPC messages.
 No shell interpolation; all subprocesses use list-form ``subprocess.run``.
 """
@@ -57,13 +57,13 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "glb_path": {"type": "string", "description": "Path to input .glb file."},
                 "job_path": {"type": "string", "description": "Path to job.json specification."},
                 "out_path": {"type": "string", "description": "Path to output report.json."},
-                "blender_bin": {"type": "string", "description": "Optional explicit path to Blender executable."},
+                "blender_bin": {"type": "string", "description": "Optional explicit path to Blender executable (basename must be blender/blender.exe)."},
             },
         },
     },
     {
         "name": "blender_run_loop",
-        "description": "Run the iterative blender_check P1 loop (worker + llm + loop) against an OpenAI-compatible endpoint.",
+        "description": "Run the iterative blender_check P1 loop (worker + llm + loop) against a loopback or allowlisted OpenAI-compatible endpoint.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -71,7 +71,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "properties": {
                 "glb_path": {"type": "string", "description": "Path to input .glb file."},
                 "job_path": {"type": "string", "description": "Path to job.json specification."},
-                "endpoint": {"type": "string", "description": "OpenAI-compatible chat completions URL."},
+                "endpoint": {"type": "string", "description": "Loopback (or allowlisted) OpenAI-compatible chat completions URL."},
                 "model": {"type": "string", "description": "Optional model name."},
                 "transport": {
                     "type": "string",
@@ -80,7 +80,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "max_turns": {"type": "integer", "description": "Maximum outer loop turns (3..6)."},
                 "out_path": {"type": "string", "description": "Optional path to output result JSON."},
-                "blender_bin": {"type": "string", "description": "Optional explicit path to Blender executable."},
+                "blender_bin": {"type": "string", "description": "Optional explicit path to Blender executable (basename must be blender/blender.exe)."},
                 "attempts_log": {"type": "string", "description": "Optional JSONL attempts log path."},
             },
         },
@@ -114,18 +114,43 @@ def _check_extra_keys(args: Dict[str, Any], allowed: set[str]) -> None:
         raise InvalidParamsError(f"Unexpected parameters: {sorted(extra)}")
 
 
+def _validate_out_path(out_path: str, glb_path: str, job_path: str) -> None:
+    op = Path(out_path)
+    if run_loop.paths_collide(op, Path(glb_path)) or run_loop.paths_collide(op, Path(job_path)):
+        raise InvalidParamsError("Parameter 'out_path' must not match 'glb_path' or 'job_path'")
+
+
+def _resolve_blender_bin(blender_bin_arg: Optional[str]) -> Optional[str]:
+    """Validate optional ``blender_bin`` arg (basename must be blender/blender.exe)."""
+    if blender_bin_arg is not None:
+        base = Path(blender_bin_arg).name.lower()
+        if base not in run_loop.ALLOWED_BLENDER_BASENAMES:
+            raise InvalidParamsError(
+                f"Parameter 'blender_bin' must have basename in {sorted(run_loop.ALLOWED_BLENDER_BASENAMES)}, got {base!r}"
+            )
+    return run_loop.find_blender(blender_bin_arg)
+
+
+def _load_job_limits(job_path: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    try:
+        job = json.loads(Path(job_path).read_text(encoding="utf-8"))
+        if not isinstance(job, dict):
+            return None, "job_path JSON root must be an object"
+        limits = job.get("limits")
+        return (limits if isinstance(limits, dict) else None), None
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, f"Failed reading job_path: {exc}"
+
+
 def _tool_preflight(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
     _check_extra_keys(args, {"glb_path", "job_path"})
     glb_path = _require_str(args, "glb_path")
     job_path = _optional_str(args, "job_path")
     limits: Optional[Dict[str, Any]] = None
     if job_path is not None:
-        try:
-            job = json.loads(Path(job_path).read_text(encoding="utf-8"))
-            if isinstance(job, dict) and isinstance(job.get("limits"), dict):
-                limits = job["limits"]
-        except (OSError, json.JSONDecodeError) as exc:
-            return {"ok": False, "error": f"Failed reading job_path: {exc}"}, True
+        limits, err = _load_job_limits(job_path)
+        if err is not None:
+            return {"ok": False, "error": err}, True
     res = preflight.check_glb(glb_path, limits=limits)
     return res, False
 
@@ -137,70 +162,72 @@ def _tool_check_glb(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
     out_path = _require_str(args, "out_path")
     blender_bin_arg = _optional_str(args, "blender_bin")
 
-    limits: Optional[Dict[str, Any]] = None
-    try:
-        job = json.loads(Path(job_path).read_text(encoding="utf-8"))
-        if isinstance(job, dict) and isinstance(job.get("limits"), dict):
-            limits = job["limits"]
-    except (OSError, json.JSONDecodeError) as exc:
-        return {"ok": False, "exit_code": 2, "error": f"Failed reading job_path: {exc}"}, True
+    _validate_out_path(out_path, glb_path, job_path)
+    blender_bin = _resolve_blender_bin(blender_bin_arg)
+
+    limits, err = _load_job_limits(job_path)
+    if err is not None:
+        return {"ok": False, "exit_code": 2, "error": err}, True
 
     # Strict GLB preflight BEFORE launching Blender
     pf = preflight.check_glb(glb_path, limits=limits)
     if not pf["ok"]:
         return {"ok": False, "exit_code": 1, "reason": "preflight_rejected", "preflight": pf}, False
 
-    blender_bin = run_loop.find_blender(blender_bin_arg)
     if not blender_bin:
         return {"ok": False, "exit_code": 2, "error": "Blender executable not found"}, True
 
     check_script = _HERE / "check_glb.py"
-    cmd = [
-        blender_bin,
-        *worker.BLENDER_LAUNCH_FLAGS,
-        "--python",
-        str(check_script),
-        "--",
-        "--glb",
-        glb_path,
-        "--job",
-        job_path,
-        "--out",
-        out_path,
-    ]
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env=run_loop.cpu_only_env(),
-            timeout=180,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"ok": False, "exit_code": 2, "error": f"Blender invocation failed: {exc}"}, True
-
-    summary: Dict[str, Any] = {
-        "ok": proc.returncode == 0,
-        "exit_code": proc.returncode,
-        "out_path": out_path,
-        "preflight_ok": True,
-    }
-    out_file = Path(out_path)
-    if out_file.is_file():
+    with tempfile.TemporaryDirectory(prefix="blender_check_mcp_rep_") as td:
+        tmp_out = Path(td) / "report.json"
+        cmd = [
+            blender_bin,
+            *worker.BLENDER_LAUNCH_FLAGS,
+            "--python",
+            str(check_script),
+            "--",
+            "--glb",
+            glb_path,
+            "--job",
+            job_path,
+            "--out",
+            str(tmp_out),
+        ]
         try:
-            report = json.loads(out_file.read_text(encoding="utf-8"))
-            if isinstance(report, dict):
-                summary["complete"] = report.get("complete")
-                summary["valid"] = report.get("valid")
-                summary["summary"] = report.get("summary")
-                summary["violation_count"] = len(report.get("violations") or [])
-        except (OSError, json.JSONDecodeError) as exc:
-            summary["report_read_error"] = str(exc)
-    if proc.returncode == 2:
-        summary["stderr"] = (proc.stderr or "").strip()[-2000:]
-    return summary, (proc.returncode == 2)
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=run_loop.cpu_only_env(),
+                timeout=180,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"ok": False, "exit_code": 2, "error": f"Blender invocation failed: {exc}"}, True
+
+        # Always derive ok and exit_code strictly from subprocess returncode.
+        summary: Dict[str, Any] = {
+            "ok": proc.returncode == 0,
+            "exit_code": proc.returncode,
+            "out_path": out_path,
+            "preflight_ok": True,
+        }
+        if tmp_out.is_file():
+            try:
+                report = json.loads(tmp_out.read_text(encoding="utf-8"))
+                if isinstance(report, dict):
+                    run_loop.write_json_atomic(Path(out_path), report)
+                    summary["complete"] = report.get("complete")
+                    summary["valid"] = report.get("valid")
+                    summary["summary"] = report.get("summary")
+                    summary["violation_count"] = len(report.get("violations") or [])
+            except (OSError, json.JSONDecodeError) as exc:
+                summary["report_read_error"] = str(exc)
+        if proc.returncode == 2:
+            summary["stderr"] = (proc.stderr or "").strip()[-2000:]
+        return summary, (proc.returncode == 2)
 
 
 def _tool_run_loop(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
@@ -222,8 +249,23 @@ def _tool_run_loop(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
     model = _optional_str(args, "model")
     transport = _optional_str(args, "transport")
     out_path = _optional_str(args, "out_path")
-    blender_bin = _optional_str(args, "blender_bin")
+    blender_bin_arg = _optional_str(args, "blender_bin")
     attempts_log = _optional_str(args, "attempts_log")
+
+    # Enforce loopback or STRIX_BLENDER_ALLOWED_HOSTS endpoint allowlist
+    ep_ok, ep_info = run_loop.is_allowed_endpoint(endpoint)
+    if not ep_ok:
+        raise InvalidParamsError(ep_info)
+
+    if out_path is not None:
+        _validate_out_path(out_path, glb_path, job_path)
+
+    if blender_bin_arg is not None:
+        base = Path(blender_bin_arg).name.lower()
+        if base not in run_loop.ALLOWED_BLENDER_BASENAMES:
+            raise InvalidParamsError(
+                f"Parameter 'blender_bin' must have basename in {sorted(run_loop.ALLOWED_BLENDER_BASENAMES)}, got {base!r}"
+            )
 
     if transport is not None and transport not in llm.TRANSPORTS:
         raise InvalidParamsError(f"Parameter 'transport' must be one of {list(llm.TRANSPORTS)}")
@@ -235,19 +277,18 @@ def _tool_run_loop(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
             raise InvalidParamsError("Parameter 'max_turns' must be an integer in 3..6")
         max_turns = max_turns_raw
 
-    # Strict GLB preflight BEFORE spawning subprocess/Blender
-    pf = preflight.check_glb(glb_path)
+    limits, err = _load_job_limits(job_path)
+    if err is not None:
+        return {"ok": False, "exit_code": 2, "error": err}, True
+
+    # Strict GLB preflight with job limits BEFORE spawning subprocess/Blender
+    pf = preflight.check_glb(glb_path, limits=limits)
     if not pf["ok"]:
         return {"ok": False, "exit_code": 1, "reason": "preflight_rejected", "preflight": pf}, False
 
-    tmp_ctx: Optional[tempfile.TemporaryDirectory[str]] = None
-    try:
-        if out_path is None:
-            tmp_ctx = tempfile.TemporaryDirectory(prefix="blender_check_mcp_")
-            eff_out = str(Path(tmp_ctx.name) / "result.json")
-        else:
-            eff_out = out_path
-
+    # Always write subprocess output to a fresh temp path so stale files are never trusted.
+    with tempfile.TemporaryDirectory(prefix="blender_check_mcp_") as td:
+        tmp_out = Path(td) / "result.json"
         cmd = [
             sys.executable,
             str(_HERE / "run_loop.py"),
@@ -256,7 +297,7 @@ def _tool_run_loop(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
             "--job",
             job_path,
             "--out",
-            eff_out,
+            str(tmp_out),
             "--endpoint",
             endpoint,
         ]
@@ -266,42 +307,44 @@ def _tool_run_loop(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
             cmd.extend(["--transport", transport])
         if max_turns is not None:
             cmd.extend(["--max-turns", str(max_turns)])
-        if blender_bin is not None:
-            cmd.extend(["--blender", blender_bin])
+        if blender_bin_arg is not None:
+            cmd.extend(["--blender", blender_bin_arg])
         if attempts_log is not None:
             cmd.extend(["--attempts-log", attempts_log])
 
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env=run_loop.cpu_only_env(),
-            timeout=600,
-            check=False,
-        )
-        result_data: Dict[str, Any] = {
-            "ok": proc.returncode == 0,
-            "exit_code": proc.returncode,
-        }
-        eff_file = Path(eff_out)
-        if eff_file.is_file():
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=run_loop.cpu_only_env(),
+                timeout=600,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"ok": False, "exit_code": 2, "error": f"run_loop failed: {exc}"}, True
+
+        result_data: Dict[str, Any] = {}
+        if tmp_out.is_file():
             try:
-                parsed = json.loads(eff_file.read_text(encoding="utf-8"))
+                parsed = json.loads(tmp_out.read_text(encoding="utf-8"))
                 if isinstance(parsed, dict):
                     result_data = parsed
+                    if out_path is not None:
+                        run_loop.write_json_atomic(Path(out_path), parsed)
             except (OSError, json.JSONDecodeError) as exc:
                 result_data["result_read_error"] = str(exc)
+
+        # Always derive ok and exit_code strictly from subprocess returncode.
+        result_data["ok"] = proc.returncode == 0
+        result_data["exit_code"] = proc.returncode
         if out_path is not None:
             result_data["out_path"] = out_path
         if proc.returncode == 2:
             result_data["stderr"] = (proc.stderr or "").strip()[-2000:]
         return result_data, (proc.returncode == 2)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"ok": False, "exit_code": 2, "error": f"run_loop failed: {exc}"}, True
-    finally:
-        if tmp_ctx is not None:
-            tmp_ctx.cleanup()
 
 
 _TOOL_HANDLERS = {
@@ -375,7 +418,12 @@ def handle_message(msg: Any) -> Optional[Dict[str, Any]]:
         return _jsonrpc_result(
             req_id,
             {
-                "content": [{"type": "text", "text": json.dumps(payload, separators=(",", ":"))}],
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps(run_loop.sanitize_json_value(payload), separators=(",", ":"), allow_nan=False),
+                    }
+                ],
                 "isError": bool(is_error),
             },
         )
@@ -398,13 +446,18 @@ def serve_stdio(in_stream: Any = None, out_stream: Any = None) -> int:
         else:
             reply = handle_message(msg)
         if reply is not None:
-            out.write(json.dumps(reply, separators=(",", ":")) + "\n")
+            out.write(json.dumps(run_loop.sanitize_json_value(reply), separators=(",", ":"), allow_nan=False) + "\n")
             out.flush()
     return 0
 
 
 def main() -> int:
-    # Ensure diagnostic env marker does not leak GPU into child processes
+    # Ensure UTF-8 stdio on Windows consoles/pipes
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="strict")
+    # Ensure GPU visibility is disabled for child processes
     os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
     os.environ.setdefault("HIP_VISIBLE_DEVICES", "-1")
     return serve_stdio()

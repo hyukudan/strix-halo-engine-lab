@@ -109,18 +109,26 @@ indices.
 ### Run `run_loop.py`
 ```bash
 python tools/blender_check/run_loop.py \
-  --glb D:\tmp\blender_fixtures\clean.glb \
-  --job D:\tmp\blender_fixtures\job.json \
-  --out D:\tmp\blender_fixtures\loop_result.json \
-  --endpoint http://127.0.0.1:8080/v1/chat/completions \
-  --model local \
-  --transport schema \
+  --glb "path/to/clean.glb" \
+  --job "path/to/job.json" \
+  --out "path/to/loop_result.json" \
+  --endpoint "http://127.0.0.1:8080/v1/chat/completions" \
+  --model "local" \
+  --transport "schema" \
   --max-turns 6 \
-  --attempts-log D:\tmp\blender_fixtures\attempts.jsonl
+  --attempts-log "path/to/attempts.jsonl"
 ```
 
-Optional: pass `--blender "C:\Program Files\Blender Foundation\Blender 5.1\blender.exe"`
+Environment variables:
+- `STRIX_BLENDER_API_KEY`: optional bearer token sent only to loopback or allowlisted hosts.
+- `STRIX_BLENDER_ALLOWED_HOSTS`: optional comma-separated non-loopback endpoint host allowlist.
+- `STRIX_BLENDER_BIN`: optional default Blender executable path (also used when `--blender` is omitted).
+
+Optional: pass `--blender "/path/to/blender"` (basename must be `blender` or `blender.exe`)
 if Blender is not on `PATH`.
+
+> **Note:** Until a mesh-mutating `eval` / `export_glb` handler is wired into `worker.py`,
+> `run_loop.py` fails closed with exit code `2` rather than silently reusing baseline scores.
 
 ## MCP Server (`mcp_server.py`)
 

@@ -10,7 +10,7 @@ Stdlib-only (plus sibling modules in ``tools/blender_check/``). No GPU usage.
 Exit codes:
   0  pass  (preflight ok, certified / 0 violations)
   1  fail  (preflight rejected, violations remain, or not certified)
-  2  error (bad args, missing job/Blender, worker or LLM error)
+  2  error (bad args, missing job/Blender, worker or LLM error, unimplemented op)
 """
 
 from __future__ import annotations
@@ -22,8 +22,11 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import urllib.error
+import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _HERE = Path(__file__).resolve().parent
 _REPO_ROOT = _HERE.parent.parent
@@ -41,6 +44,13 @@ EXIT_PASS = 0
 EXIT_FAIL = 1
 EXIT_ERROR = 2
 
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+ALLOWED_BLENDER_BASENAMES = frozenset({"blender", "blender.exe"})
+
+
+class _LLMTransportError(RuntimeError):
+    """Raised when the HTTP LLM backend fails or times out."""
+
 
 def normalize_base_url(endpoint: str) -> str:
     """Normalize a chat completions URL or base URL to the server base URL.
@@ -54,14 +64,94 @@ def normalize_base_url(endpoint: str) -> str:
     return url.rstrip("/")
 
 
+def get_allowed_hosts() -> frozenset[str]:
+    """Return allowed endpoint hosts (loopback plus ``STRIX_BLENDER_ALLOWED_HOSTS``)."""
+    extra = os.environ.get("STRIX_BLENDER_ALLOWED_HOSTS", "")
+    hosts = set(LOOPBACK_HOSTS)
+    for item in extra.split(","):
+        h = item.strip().lower()
+        if h:
+            hosts.add(h)
+    return frozenset(hosts)
+
+
+def is_allowed_endpoint(endpoint: str) -> Tuple[bool, str]:
+    """Validate that ``endpoint`` is http(s) and targets an allowed host."""
+    try:
+        parsed = urllib.parse.urlparse(endpoint.strip())
+    except ValueError as exc:
+        return False, f"Invalid endpoint URL: {exc}"
+    if parsed.scheme not in ("http", "https"):
+        return False, f"Unsupported endpoint scheme {parsed.scheme!r}; expected http or https"
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False, "Endpoint URL must include a hostname"
+    allowed = get_allowed_hosts()
+    if host not in allowed:
+        return (
+            False,
+            f"Endpoint host {host!r} is not loopback or in STRIX_BLENDER_ALLOWED_HOSTS",
+        )
+    return True, host
+
+
+def paths_collide(a: Path, b: Path) -> bool:
+    """Return True if two paths refer to the same location (case-insensitive on Windows)."""
+    na = os.path.normcase(str(a.resolve()))
+    nb = os.path.normcase(str(b.resolve()))
+    return na == nb
+
+
+def sanitize_json_value(obj: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Inf/-Inf) with ``None``."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [sanitize_json_value(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [sanitize_json_value(v) for v in obj]
+    return obj
+
+
+def _violation_check_category(code: str) -> str:
+    """Map a ``check_glb.py`` violation code to an ``inspect`` check category."""
+    c = (code or "").lower()
+    if c.startswith("contact") or "penetration" in c or "clearance" in c:
+        return "contact"
+    if c.startswith("uv") or "texcoord" in c:
+        return "uv"
+    if c.startswith("normal") or "flipped_normal" in c or "winding" in c:
+        return "normals"
+    if c.startswith("outline") or c.startswith("sil") or "silhouette" in c:
+        return "outline"
+    if c.startswith("landmark"):
+        return "landmarks"
+    if (
+        c.startswith("topo")
+        or "open_edge" in c
+        or "non_manifold" in c
+        or "degenerate" in c
+        or "watertight" in c
+    ):
+        return "topology"
+    return c or "unknown"
+
+
 def find_blender(explicit: Optional[str] = None) -> Optional[str]:
-    """Locate a Blender executable (explicit path, PATH, or common installs)."""
+    """Locate a Blender executable (explicit path, env, PATH, or common installs)."""
+    env_bin = os.environ.get("STRIX_BLENDER_BIN")
     if explicit:
         p = Path(explicit)
         if p.is_file():
             return str(p)
-        found = shutil.which(explicit)
-        return found
+        return shutil.which(explicit)
+    if env_bin:
+        p = Path(env_bin)
+        if p.is_file():
+            return str(p)
+        return shutil.which(env_bin)
     found = shutil.which("blender")
     if found:
         return found
@@ -89,10 +179,14 @@ def cpu_only_env() -> Dict[str, str]:
 
 
 def write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
-    """Atomically write JSON to ``path`` creating parent directories if needed."""
+    """Atomically write strict JSON (no NaN/Infinity) to ``path``."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    clean = sanitize_json_value(payload)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.write_text(
+        json.dumps(clean, indent=2, sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
     tmp.replace(path)
 
 
@@ -155,9 +249,11 @@ def _report_to_eval(report: Dict[str, Any]) -> Dict[str, Any]:
     for v in viols:
         if not isinstance(v, dict):
             continue
+        raw_code = str(v.get("code", "unknown"))
         norm_viols.append(
             {
-                "check": v.get("code", "unknown"),
+                "check": _violation_check_category(raw_code),
+                "code": raw_code,
                 "region": v.get("region", "asset"),
                 "morph": v.get("morph"),
                 "value": v.get("value"),
@@ -178,9 +274,39 @@ def _report_to_eval(report: Dict[str, Any]) -> Dict[str, Any]:
         "ok": complete,
         "incomplete": not complete,
         "score": score,
-        "terms": terms,
-        "violations": norm_viols,
+        "terms": sanitize_json_value(terms),
+        "violations": sanitize_json_value(norm_viols),
     }
+
+
+def _read_jsonl_partial(path: Optional[str]) -> List[Dict[str, Any]]:
+    if not path:
+        return []
+    p = Path(path)
+    if not p.is_file():
+        return []
+    items: List[Dict[str, Any]] = []
+    try:
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parsed = json.loads(line)
+            if isinstance(parsed, dict):
+                items.append(parsed)
+    except (OSError, json.JSONDecodeError):
+        pass
+    return items
+
+
+class _GuardedLLMClient(llm.LLMClient):
+    """Wraps ``LLMClient.decide`` so HTTP/timeout errors surface as ``_LLMTransportError``."""
+
+    def decide(self, prompt: str) -> llm.LLMDecision:
+        try:
+            return super().decide(prompt)
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            raise _LLMTransportError(f"{type(exc).__name__}: {exc}") from exc
 
 
 def _run_fresh_check_glb(
@@ -190,40 +316,48 @@ def _run_fresh_check_glb(
     report_path: Path,
     timeout_s: float = 120.0,
 ) -> tuple[int, Optional[Dict[str, Any]], str]:
-    """Run headless Blender ``check_glb.py`` in a fresh process (list-form subprocess)."""
+    """Run headless Blender ``check_glb.py`` writing to a fresh temp report path.
+
+    Never reads a stale pre-existing ``report_path``. Copies the newly generated
+    report to ``report_path`` only if the child created it.
+    """
     check_script = _HERE / "check_glb.py"
-    cmd = [
-        blender_bin,
-        *worker.BLENDER_LAUNCH_FLAGS,
-        "--python",
-        str(check_script),
-        "--",
-        "--glb",
-        str(glb_path),
-        "--job",
-        str(job_path),
-        "--out",
-        str(report_path),
-    ]
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=cpu_only_env(),
-        timeout=timeout_s,
-        check=False,
-    )
-    report: Optional[Dict[str, Any]] = None
-    if report_path.is_file():
-        try:
-            parsed = json.loads(report_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                report = parsed
-        except (OSError, json.JSONDecodeError):
-            report = None
-    stderr_tail = (proc.stderr or "").strip()[-2000:]
-    return proc.returncode, report, stderr_tail
+    with tempfile.TemporaryDirectory(prefix="blender_check_report_") as td:
+        tmp_report = Path(td) / "report.json"
+        cmd = [
+            blender_bin,
+            *worker.BLENDER_LAUNCH_FLAGS,
+            "--python",
+            str(check_script),
+            "--",
+            "--glb",
+            str(glb_path),
+            "--job",
+            str(job_path),
+            "--out",
+            str(tmp_report),
+        ]
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=cpu_only_env(),
+            timeout=timeout_s,
+            check=False,
+        )
+        report: Optional[Dict[str, Any]] = None
+        if tmp_report.is_file():
+            try:
+                parsed = json.loads(tmp_report.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    report = parsed
+                    write_json_atomic(report_path, report)
+            except (OSError, json.JSONDecodeError):
+                report = None
+        stderr_tail = (proc.stderr or "").strip()[-2000:]
+        return proc.returncode, report, stderr_tail
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -290,6 +424,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     job_path = Path(args.job)
     out_path = Path(args.out)
 
+    # Reject output path colliding with inputs
+    if paths_collide(out_path, glb_path) or paths_collide(out_path, job_path):
+        print("error: --out must not match --glb or --job", file=sys.stderr)
+        return EXIT_ERROR
+
+    # Validate endpoint host before sending any requests or credentials
+    endpoint_ok, endpoint_info = is_allowed_endpoint(args.endpoint)
+    if not endpoint_ok:
+        print(f"error: {endpoint_info}", file=sys.stderr)
+        return EXIT_ERROR
+
     # 1. Load job specification
     try:
         job = _load_job(job_path)
@@ -342,14 +487,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         job_summary=str(job.get("name", glb_path.name)),
     )
 
-    llm_client = llm.LLMClient(
+    # Dedicated env var; endpoint_ok guarantees loopback or allowlisted host.
+    api_key = os.environ.get("STRIX_BLENDER_API_KEY") if endpoint_ok else None
+    llm_client = _GuardedLLMClient(
         mode=args.transport,
         model=args.model,
         controls=[s.name for s in specs],
         goals=goals,
         regions=regions,
         base_url=normalize_base_url(args.endpoint),
-        api_key=os.environ.get("OPENAI_API_KEY"),
+        api_key=api_key,
         timeout_s=max(float(args.timeout_s), 60.0),
     )
 
@@ -359,10 +506,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         timeout_s=float(args.timeout_s),
         env=cpu_only_env(),
     )
-    baseline_report_path = out_path.with_suffix(".baseline.report.json")
     cert_report_path = out_path.with_suffix(".cert.report.json")
-    cached_baseline_eval: Dict[str, Any] = {"ok": False, "incomplete": True, "score": math.inf, "violations": []}
-    worker_supports_eval: List[bool] = [True]
+    exported_glb_path = out_path.with_suffix(".candidate.glb")
 
     try:
         wc.start()
@@ -380,45 +525,88 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 str((load_reply.get("error") or {}).get("msg", "worker load failed")),
             )
 
-        # Obtain deterministic baseline report via fresh check_glb.py
-        _, base_report, base_err = _run_fresh_check_glb(
-            blender_bin, glb_path, job_path, baseline_report_path, timeout_s=max(float(args.timeout_s) * 2.0, 60.0)
-        )
-        if base_report is not None:
-            cached_baseline_eval = _report_to_eval(base_report)
-        elif base_err:
-            print(f"warning: baseline check_glb failed: {base_err}", file=sys.stderr)
-
         def _restore(controls: Dict[str, float]) -> None:
-            wc.call("set_controls", {"controls": controls})
+            reply = wc.call("set_controls", {"controls": controls})
+            if not reply.get("ok"):
+                err = reply.get("error") or {}
+                raise worker.WorkerError(
+                    str(err.get("code", "set_controls_failed")),
+                    str(err.get("msg", "worker set_controls failed")),
+                )
 
         def _eval(controls: Dict[str, float], tier: str) -> Dict[str, Any]:
-            wc.call("set_controls", {"controls": controls})
-            if worker_supports_eval[0]:
-                reply = wc.call("eval", {"controls": controls, "tier": tier, "job": job})
-                if reply.get("ok") and isinstance(reply.get("result"), dict):
-                    return reply["result"]
-                err_code = str((reply.get("error") or {}).get("code", ""))
-                if err_code == "unknown_op":
-                    worker_supports_eval[0] = False
-                else:
-                    return {"ok": False, "incomplete": True, "score": math.inf, "violations": []}
-            return dict(cached_baseline_eval)
+            set_reply = wc.call("set_controls", {"controls": controls})
+            if not set_reply.get("ok"):
+                err = set_reply.get("error") or {}
+                raise worker.WorkerError(
+                    str(err.get("code", "set_controls_failed")),
+                    str(err.get("msg", "worker set_controls failed")),
+                )
+            reply = wc.call("eval", {"controls": controls, "tier": tier, "job": job})
+            if not reply.get("ok") or not isinstance(reply.get("result"), dict):
+                err = reply.get("error") or {}
+                code = str(err.get("code", "eval_failed"))
+                msg = str(err.get("msg", "worker eval failed or returned non-object"))
+                raise worker.WorkerError(
+                    code,
+                    f"Worker does not support real eval ({code}: {msg}); refusing silent baseline fallback",
+                )
+            return sanitize_json_value(reply["result"])
 
         def _certify(best_controls: Dict[str, float]) -> Dict[str, Any]:
+            controls_unchanged = all(
+                abs(float(best_controls.get(k, 0.0)) - float(initial_controls.get(k, 0.0))) <= 1e-12
+                for k in set(best_controls.keys()) | set(initial_controls.keys())
+            )
+            cert_glb = glb_path
+            if not controls_unchanged:
+                exp_reply = wc.call(
+                    "export_glb",
+                    {"path": str(exported_glb_path.resolve()), "controls": best_controls},
+                )
+                if not exp_reply.get("ok"):
+                    err = exp_reply.get("error") or {}
+                    raise RuntimeError(
+                        "Cannot certify modified controls: worker does not support 'export_glb' "
+                        f"({err.get('code', 'unknown')}: {err.get('msg', '')})"
+                    )
+                res = exp_reply.get("result") if isinstance(exp_reply.get("result"), dict) else {}
+                modified_path = Path(str(res.get("modified_glb_path") or res.get("path") or exported_glb_path))
+                if not modified_path.is_file():
+                    raise RuntimeError(
+                        f"Worker 'export_glb' did not produce output file: {modified_path}"
+                    )
+                exp_pf = preflight.check_glb(modified_path, limits=job.get("limits"))
+                if not exp_pf["ok"]:
+                    raise RuntimeError(
+                        f"Exported candidate GLB failed preflight: {exp_pf['errors']}"
+                    )
+                cert_glb = modified_path
+
             rc, cert_report, cert_err = _run_fresh_check_glb(
-                blender_bin, glb_path, job_path, cert_report_path, timeout_s=max(float(args.timeout_s) * 2.0, 60.0)
+                blender_bin,
+                cert_glb,
+                job_path,
+                cert_report_path,
+                timeout_s=max(float(args.timeout_s) * 2.0, 60.0),
             )
             viol_count = (
                 int((cert_report.get("summary") or {}).get("violation_count", 0))
                 if isinstance(cert_report, dict)
                 else -1
             )
-            certified = rc == 0 and isinstance(cert_report, dict) and cert_report.get("complete", False) and viol_count == 0
+            certified = (
+                rc == 0
+                and isinstance(cert_report, dict)
+                and bool(cert_report.get("complete", False))
+                and viol_count == 0
+            )
             return {
                 "certified": certified,
                 "exit_code": rc,
                 "violation_count": viol_count,
+                "certified_glb": str(cert_glb),
+                "controls_unchanged": controls_unchanged,
                 "controls": best_controls,
                 "report_path": str(cert_report_path),
                 "stderr": cert_err if rc != 0 else "",
@@ -442,6 +630,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "glb": str(glb_path),
             "job": str(job_path),
             "preflight": pf,
+            "history": _read_jsonl_partial(args.attempts_log),
         }
         try:
             write_json_atomic(out_path, err_payload)

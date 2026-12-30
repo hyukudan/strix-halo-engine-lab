@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import struct
 import subprocess
@@ -16,6 +17,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Dict
+from unittest import mock
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
@@ -180,6 +182,92 @@ class TestRunLoopCLI(unittest.TestCase):
         rc = run_loop.main(["--glb", str(self.glb), "--job", str(self.job), "--out", str(self.out), "--max-turns", "9"])
         self.assertEqual(rc, 2)
 
+    def test_out_path_colliding_with_input_rejected(self) -> None:
+        rc1 = run_loop.main(["--glb", str(self.glb), "--job", str(self.job), "--out", str(self.glb)])
+        self.assertEqual(rc1, 2)
+        rc2 = run_loop.main(["--glb", str(self.glb), "--job", str(self.job), "--out", str(self.job)])
+        self.assertEqual(rc2, 2)
+
+    def test_non_loopback_endpoint_rejected_unless_allowlisted(self) -> None:
+        with mock.patch.dict(os.environ, {"STRIX_BLENDER_ALLOWED_HOSTS": ""}, clear=False):
+            ok, msg = run_loop.is_allowed_endpoint("https://example.com/v1/chat/completions")
+            self.assertFalse(ok)
+            self.assertIn("not loopback", msg)
+            rc = run_loop.main(
+                [
+                    "--glb", str(self.glb),
+                    "--job", str(self.job),
+                    "--out", str(self.out),
+                    "--endpoint", "https://example.com/v1/chat/completions",
+                ]
+            )
+            self.assertEqual(rc, 2)
+        with mock.patch.dict(os.environ, {"STRIX_BLENDER_ALLOWED_HOSTS": "example.com"}, clear=False):
+            ok, _ = run_loop.is_allowed_endpoint("https://example.com/v1/chat/completions")
+            self.assertTrue(ok)
+
+    def test_worker_without_eval_handler_exits_2(self) -> None:
+        """run_loop must fail closed (exit 2) when worker returns unknown_op for eval."""
+        fake_wc = mock.MagicMock()
+
+        def _fake_call(op: str, args: Dict[str, Any]) -> Dict[str, Any]:
+            if op in ("load", "set_controls"):
+                return {"id": 1, "ok": True, "state": {"digest": "abc"}, "ms": 1.0, "result": {}}
+            if op == "eval":
+                return {
+                    "id": 2,
+                    "ok": False,
+                    "state": {"digest": "abc"},
+                    "ms": 1.0,
+                    "error": {"code": "unknown_op", "path": "op", "msg": "Unsupported op: eval"},
+                }
+            raise AssertionError(f"Unexpected worker op: {op}")
+
+        fake_wc.call.side_effect = _fake_call
+
+        with (
+            mock.patch.object(run_loop, "find_blender", return_value="blender"),
+            mock.patch.object(run_loop.worker, "WorkerClient", return_value=fake_wc),
+        ):
+            rc = run_loop.main(
+                [
+                    "--glb", str(self.glb),
+                    "--job", str(self.job),
+                    "--out", str(self.out),
+                    "--endpoint", "http://127.0.0.1:8080/v1/chat/completions",
+                ]
+            )
+
+        self.assertEqual(rc, 2)
+        fake_wc.close.assert_called_once()
+        data = json.loads(self.out.read_text(encoding="utf-8"))
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["status"], "error")
+        self.assertEqual(data["exit_code"], 2)
+        self.assertIn("refusing silent baseline fallback", data["error"])
+
+    def test_sanitize_non_finite_and_violation_categories(self) -> None:
+        clean = run_loop.sanitize_json_value(
+            {"a": float("inf"), "b": float("-inf"), "c": float("nan"), "history": [{"score": float("inf")}]}
+        )
+        self.assertEqual(clean, {"a": None, "b": None, "c": None, "history": [{"score": None}]})
+        self.assertEqual(run_loop._violation_check_category("contact_penetration"), "contact")
+        self.assertEqual(run_loop._violation_check_category("uv_flipped"), "uv")
+        self.assertEqual(run_loop._violation_check_category("normal_flip"), "normals")
+        self.assertEqual(run_loop._violation_check_category("open_edge"), "topology")
+        self.assertEqual(run_loop._violation_check_category("silhouette_iou"), "outline")
+        self.assertEqual(run_loop._violation_check_category("landmark_drift"), "landmarks")
+        rep = run_loop._report_to_eval(
+            {
+                "complete": True,
+                "violations": [{"code": "contact_penetration", "region": "eyelid_L"}],
+                "summary": {"score": math.inf},
+            }
+        )
+        self.assertEqual(rep["violations"][0]["check"], "contact")
+        self.assertEqual(rep["violations"][0]["code"], "contact_penetration")
+        self.assertEqual(rep["score"], 1.0)
+
 
 class TestMCPServer(unittest.TestCase):
     def setUp(self) -> None:
@@ -333,6 +421,133 @@ class TestMCPServer(unittest.TestCase):
         self.assertEqual(lines[2]["id"], 3)
         pf = json.loads(lines[2]["result"]["content"][0]["text"])
         self.assertTrue(pf["ok"])
+
+    def test_non_loopback_endpoint_rejected_unless_allowlisted(self) -> None:
+        req = {
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "blender_run_loop",
+                "arguments": {
+                    "glb_path": str(self.glb),
+                    "job_path": str(self.job),
+                    "endpoint": "https://evil.example.org/v1/chat/completions",
+                },
+            },
+        }
+        with mock.patch.dict(os.environ, {"STRIX_BLENDER_ALLOWED_HOSTS": ""}, clear=False):
+            reply = mcp_server.handle_message(req)
+            assert reply is not None
+            self.assertEqual(reply["error"]["code"], -32602)
+            self.assertIn("not loopback", reply["error"]["message"])
+
+        with (
+            mock.patch.dict(os.environ, {"STRIX_BLENDER_ALLOWED_HOSTS": "evil.example.org"}, clear=False),
+            mock.patch.object(
+                mcp_server.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(args=[], returncode=2, stdout="", stderr="boom"),
+            ),
+        ):
+            reply = mcp_server.handle_message(req)
+            assert reply is not None
+            self.assertIn("result", reply)
+            self.assertTrue(reply["result"]["isError"])
+
+    def test_out_path_collision_and_bad_blender_bin_rejected(self) -> None:
+        r_glb = mcp_server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "blender_check_glb",
+                    "arguments": {
+                        "glb_path": str(self.glb),
+                        "job_path": str(self.job),
+                        "out_path": str(self.glb),
+                    },
+                },
+            }
+        )
+        assert r_glb is not None
+        self.assertEqual(r_glb["error"]["code"], -32602)
+
+        r_bin = mcp_server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {
+                    "name": "blender_check_glb",
+                    "arguments": {
+                        "glb_path": str(self.glb),
+                        "job_path": str(self.job),
+                        "out_path": str(self.tmp / "rep.json"),
+                        "blender_bin": "cmd.exe",
+                    },
+                },
+            }
+        )
+        assert r_bin is not None
+        self.assertEqual(r_bin["error"]["code"], -32602)
+        self.assertIn("basename", r_bin["error"]["message"])
+
+    def test_stale_out_path_never_returned_as_ok_on_failure(self) -> None:
+        stale_rep = self.tmp / "stale_report.json"
+        stale_rep.write_text(json.dumps({"ok": True, "complete": True, "violations": []}), encoding="utf-8")
+
+        fake_fail = subprocess.CompletedProcess(args=[], returncode=2, stdout="", stderr="crash")
+        with (
+            mock.patch.object(mcp_server.run_loop, "find_blender", return_value="blender"),
+            mock.patch.object(mcp_server.subprocess, "run", return_value=fake_fail) as m_run,
+        ):
+            r_chk = mcp_server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 30,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "blender_check_glb",
+                        "arguments": {
+                            "glb_path": str(self.glb),
+                            "job_path": str(self.job),
+                            "out_path": str(stale_rep),
+                        },
+                    },
+                }
+            )
+            self.assertEqual(m_run.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
+        assert r_chk is not None
+        self.assertTrue(r_chk["result"]["isError"])
+        p_chk = json.loads(r_chk["result"]["content"][0]["text"])
+        self.assertFalse(p_chk["ok"])
+        self.assertEqual(p_chk["exit_code"], 2)
+
+        with mock.patch.object(mcp_server.subprocess, "run", return_value=fake_fail) as m_run2:
+            r_loop = mcp_server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 31,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "blender_run_loop",
+                        "arguments": {
+                            "glb_path": str(self.glb),
+                            "job_path": str(self.job),
+                            "out_path": str(stale_rep),
+                            "endpoint": "http://127.0.0.1:8080/v1/chat/completions",
+                        },
+                    },
+                }
+            )
+            self.assertEqual(m_run2.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
+        assert r_loop is not None
+        self.assertTrue(r_loop["result"]["isError"])
+        p_loop = json.loads(r_loop["result"]["content"][0]["text"])
+        self.assertFalse(p_loop["ok"])
+        self.assertEqual(p_loop["exit_code"], 2)
 
 
 if __name__ == "__main__":
