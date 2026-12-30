@@ -12,7 +12,7 @@
 
 namespace strix::hip::core::gdp_direct {
 
-// A wave moves two tokens in 128-float stripes. Eight adjacent quads
+// A wave moves one or two tokens in 128-float stripes. Eight adjacent quads
 // span 32 LDS words. Repeated subgroups read the same addresses.
 struct alignas(16) Quad {
     float x[4];
@@ -34,9 +34,7 @@ template <int Values> struct Tile {
     Quad coef[8]; // sigmoid beta[3], retain
 };
 
-#ifdef __HIPCC__
-using Stage = Tile<32>;
-#else
+#ifndef __HIPCC__
 using Stage = Tile<64>; // full-head serial reference
 #endif
 
@@ -112,21 +110,25 @@ template <int Lanes> struct Row {
 #endif
 };
 
-template <int Values> struct Prefetch {
-    Quad qk[2][4], value[Values / 16], coef;
+// Two V rows per eight-lane subgroup in both launch shapes.
+template <int Values, unsigned Threads = 128> struct Prefetch {
+    static_assert((Values == 32 || Values == 64) && (Threads == 128 || Threads == 256));
+    static constexpr unsigned stripes = 256 / Threads;
+    static constexpr unsigned values = 8 * Values / Threads;
+    Quad qk[stripes][4], value[values], coef;
 
     STRIX_GDP_INLINE void fetch(const float *x, const float *beta, const float *retain, unsigned first,
                                 unsigned count, unsigned tid, unsigned heads, unsigned head,
                                 unsigned offset = 0, const float *gate = nullptr) {
         // Clamp the last partial tile to live rows. Only count rows execute.
-        for (unsigned d = 0; d < 2; ++d) {
-            const unsigned t = tid / 32 * 2 + d;
+        for (unsigned d = 0; d < stripes; ++d) {
+            const unsigned t = tid / 32 * stripes + d;
             const auto row = std::size_t(first + (t < count ? t : count - 1)) * heads + head;
             for (unsigned a = 0; a < 4; ++a)
                 qk[d][a] = load_quad(x + row * 704 + a * 128 + tid % 32 * 4);
         }
-        for (unsigned j = 0; j < Values / 16; ++j) {
-            const unsigned i = tid + j * 128;
+        for (unsigned j = 0; j < values; ++j) {
+            const unsigned i = tid + j * Threads;
             const unsigned t = i / Values, a = i % Values / (Values / 4);
             const auto row = std::size_t(first + (t < count ? t : count - 1)) * heads + head;
             const unsigned col = offset + i % (Values / 4) * 4;
@@ -142,11 +144,11 @@ template <int Values> struct Prefetch {
     }
 
     STRIX_GDP_INLINE void publish(Tile<Values> &stage, unsigned tid) const {
-        for (unsigned d = 0; d < 2; ++d)
+        for (unsigned d = 0; d < stripes; ++d)
             for (unsigned a = 0; a < 4; ++a)
-                stage.qk[tid / 32 * 2 + d][a][tid % 32 / 8][tid % 8] = qk[d][a];
-        for (unsigned j = 0; j < Values / 16; ++j) {
-            const unsigned i = tid + j * 128;
+                stage.qk[tid / 32 * stripes + d][a][tid % 32 / 8][tid % 8] = qk[d][a];
+        for (unsigned j = 0; j < values; ++j) {
+            const unsigned i = tid + j * Threads;
             stage.value[i / Values][i % Values / (Values / 4)][i % (Values / 4)] = value[j];
         }
         if (tid < 8) stage.coef[tid] = coef;
@@ -156,14 +158,16 @@ template <int Values> struct Prefetch {
 #ifndef __HIPCC__
 using Pending = Prefetch<64>;
 #else
-static __global__ __launch_bounds__(128) void prefill(float *__restrict__ memory, const float *__restrict__ x,
+template <int Values>
+static __global__ __launch_bounds__(Values * 4) void prefill(float *__restrict__ memory, const float *__restrict__ x,
                                                       const float *__restrict__ beta,
                                                       const float *__restrict__ retain,
                                                       const float *__restrict__ gate, float *__restrict__ raw,
                                                       unsigned tokens) {
     if (!tokens) return;
+    using Stage = Tile<Values>;
     __shared__ Stage stages[2];
-    const unsigned tid = threadIdx.x, offset = blockIdx.y * 32;
+    const unsigned tid = threadIdx.x, offset = blockIdx.y * Values;
     const int lane = int(tid % 8), v = int(tid / 8) * 2;
     float *base = memory + (blockIdx.x * 64 + offset + unsigned(v)) * 128 + lane * 4;
     Row<1> rows[2];
@@ -172,7 +176,7 @@ static __global__ __launch_bounds__(128) void prefill(float *__restrict__ memory
         for (int j = 0; j < 4; ++j)
             for (int c = 0; c < 4; ++c) rows[b].s[0][j][c] = base[b * 128 + j * 32 + c];
 
-    Prefetch<32> next;
+    Prefetch<Values, Values * 4> next;
     next.fetch(x, beta, retain, 0, min(tokens, 8U), tid, gridDim.x, blockIdx.x, offset, gate);
     next.publish(stages[0], tid);
     if (tokens > 8)

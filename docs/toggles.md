@@ -296,6 +296,10 @@ defaults are unchanged for both switches.
 
 Restart after changing either switch. Set both to `0` to disable both paths.
 
+`STRIX_NANO_GDP_DIRECT_PF_FULL_HEAD=1` selects one 256-thread block per
+head when HIP direct GDP prefill is active. It shares Q/K across all 64
+values. Experimental and off by default pending native parity and timing.
+
 `STRIX_NANO_GDP6_SINGLE_A4=1` opts into experimental HIP GDP prefill with
 `STRIX_NANO_DENSE_IU4A4=1`. Restart to build one additional 18,528-row image
 per eligible layer. This requires 24 local heads, six IU4 G64 projections

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -35,18 +36,36 @@ static bool check(unsigned tokens) {
     for (int v = 0; v < 64; ++v)
         for (int k = 0; k < 128; ++k) rows[v].s[k / 4 % 8][k / 32][k % 4] = state[v][k] = sample();
 
-    Pending pending[128];
+    std::vector<float> gate(tokens * heads * 64);
+    for (auto &a : gate) a = sample();
+    Prefetch<64, 256> pending[256];
     auto fetch = [&](unsigned first) {
-        for (unsigned i = 0; i < 128; ++i)
+        for (unsigned i = 0; i < 256; ++i)
             pending[i].fetch(x.data(), beta.data(), retain.data(), first, std::min(8U, tokens - first), i, heads,
-                             head);
+                             head, 0, gate.data());
     };
     fetch(0);
-    Stage stage;
+    Stage stage{};
     for (unsigned first = 0; first < tokens; first += 8) {
-        for (unsigned i = 0; i < 128; ++i) pending[i].publish(stage, i);
+        for (unsigned i = 0; i < 256; ++i) pending[i].publish(stage, i);
         if (first + 8 < tokens)
             fetch(first + 8);
+        // Compare both production layouts, including gate and clamped tail slots.
+        for (unsigned half = 0; half < 2; ++half) {
+            Tile<32> split{};
+            for (unsigned i = 0; i < 128; ++i) {
+                Prefetch<32> part{};
+                part.fetch(x.data(), beta.data(), retain.data(), first, std::min(8U, tokens - first),
+                           i, heads, head, half * 32, gate.data());
+                part.publish(split, i);
+            }
+            if (std::memcmp(stage.qk, split.qk, sizeof(split.qk)) ||
+                std::memcmp(stage.coef, split.coef, sizeof(split.coef))) return false;
+            for (unsigned t = 0; t < 8; ++t)
+                for (unsigned a = 0; a < 4; ++a)
+                    if (std::memcmp(stage.value[t][a] + half * 8, split.value[t][a],
+                                    sizeof(split.value[t][a]))) return false;
+        }
         for (unsigned t = first; t < std::min(tokens, first + 8); ++t) {
             const unsigned h = t * heads + head;
             const float *q = x.data() + h * 704;
@@ -72,7 +91,7 @@ static bool check(unsigned tokens) {
 }
 
 int main() {
-    for (unsigned t : {1U, 7U, 8U, 9U, 32U, 64U}) {
+    for (unsigned t : {1U, 7U, 8U, 9U, 17U, 32U, 64U}) {
         if (!check(t)) {
             std::fprintf(stderr, "GDP recurrence mismatch T=%u\n", t);
             return 1;

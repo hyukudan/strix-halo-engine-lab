@@ -14305,9 +14305,16 @@ struct NanoRunner {
         {
 #ifdef __HIPCC__
         if (direct_pf) {
-            strix::hip::core::gdp_direct::prefill<<<dim3(GH, 2), 128, 0, stream>>>(
-                st.memory.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-                pf.gdp_gate->p, pf.gdp_yraw->p, T);
+            static const bool full_head = strix::envcfg::flag("STRIX_NANO_GDP_DIRECT_PF_FULL_HEAD", false);
+            if (full_head) {
+                strix::hip::core::gdp_direct::prefill<64><<<dim3(GH, 1), 256, 0, stream>>>(
+                    st.memory.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                    pf.gdp_gate->p, pf.gdp_yraw->p, T);
+            } else {
+                strix::hip::core::gdp_direct::prefill<32><<<dim3(GH, 2), 128, 0, stream>>>(
+                    st.memory.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                    pf.gdp_gate->p, pf.gdp_yraw->p, T);
+            }
         } else
 #endif
         dispatch_gdp_state([&](auto *tag) {
