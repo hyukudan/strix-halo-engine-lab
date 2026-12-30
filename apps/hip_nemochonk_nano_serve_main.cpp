@@ -1409,9 +1409,16 @@ int run(int argc, char** argv) {
                 if (!ctrl.should_continue()) break;
                 pos = static_cast<unsigned>(ctrl.pos);
                 next_id = static_cast<unsigned>(ctrl.token);
-                if (runner.mtp_drafter && opts.ctx - pos >= 2U) {
+                const unsigned prompt_len = static_cast<unsigned>(prompt_u.size());
+                if (pos < prompt_len || pos >= opts.ctx) break;
+                const unsigned generated = pos - prompt_len + 1U;
+                const unsigned remaining = (frame.max_tokens > generated && opts.ctx > pos)
+                    ? std::min(frame.max_tokens - generated, opts.ctx - pos)
+                    : 0U;
+                if (remaining == 0U) break;
+                if (runner.mtp_drafter && remaining >= 2U) {
                     const unsigned max_copy_k = (copy_enabled && copy_max)
-                        ? std::min(copy_max, opts.ctx - pos - 1U) : 0U;
+                        ? std::min(copy_max, remaining - 1U) : 0U;
                     const auto proposal = (copy_enabled && max_copy_k)
                         ? strix::lookup::propose_history_copy(history, next_id, max_copy_k)
                         : strix::lookup::HistoryCopyProposal{};
