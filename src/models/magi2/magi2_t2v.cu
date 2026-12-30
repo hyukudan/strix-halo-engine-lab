@@ -1211,6 +1211,8 @@ struct Runner final : DeviceState::Binding {
                     if (expert_cache_enabled && !ps->miss_ids.empty()) {
                         const auto t0 = Clock::now();
                         for (std::uint64_t e : ps->miss_ids) {
+                            // Exclusive RAM tier: skip experts that were just admitted into vram_pool.
+                            if (host_map[e] < static_cast<std::int32_t>(vram_scratch_base)) continue;
                             const std::uint32_t dst_slot = expert_cache_index.acquire_for_insert(
                                 static_cast<std::uint32_t>(index), static_cast<std::uint32_t>(e), cstep);
                             if (dst_slot != ExpertCacheIndex::kInvalid) {
