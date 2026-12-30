@@ -2946,10 +2946,13 @@ class FlashFastCudaRunner {
     cudaGraphExec_t decode_graph_exec_ = nullptr;
     int graph_mode_ = -1; // 0 = causal (n_end <= kDsaTop), 1 = selected (n_end > kDsaTop)
     unsigned graph_dsa_cap_ = 0U;
-    cudaGraphExec_t verify_graph_exec_ = nullptr;
-    int vgraph_mode_ = -1;
-    unsigned vgraph_bm_ = 0U;
-    unsigned vgraph_dsa_cap_ = 0U;
+    struct VerifyGraphSlot {
+        cudaGraphExec_t exec = nullptr;
+        int mode = -1;
+        unsigned dsa_cap = 0U;
+    };
+    static constexpr unsigned kMaxVerifyGraphBm = 4U;
+    VerifyGraphSlot verify_graphs_[kMaxVerifyGraphBm + 1U]{}; // keyed by BM in [2, kMaxVerifyGraphBm]
     std::uint64_t graphs_captured_ = 0ULL;
     std::uint64_t graphs_replayed_ = 0ULL;
     DevBuf<unsigned> d_dsa_pos_;
@@ -4007,20 +4010,29 @@ class FlashFastCudaRunner {
         linear_proj(d.wo, d_att_out_.ptr, d_y_.ptr, bm);
     }
 
-    void destroy_decode_graph() {
+    void destroy_ar_graph() {
         if (decode_graph_exec_) {
             (void)cudaGraphExecDestroy(decode_graph_exec_);
             decode_graph_exec_ = nullptr;
         }
         graph_mode_ = -1;
         graph_dsa_cap_ = 0U;
-        if (verify_graph_exec_) {
-            (void)cudaGraphExecDestroy(verify_graph_exec_);
-            verify_graph_exec_ = nullptr;
+    }
+
+    void destroy_verify_graphs() {
+        for (auto &slot : verify_graphs_) {
+            if (slot.exec) {
+                (void)cudaGraphExecDestroy(slot.exec);
+                slot.exec = nullptr;
+            }
+            slot.mode = -1;
+            slot.dsa_cap = 0U;
         }
-        vgraph_mode_ = -1;
-        vgraph_bm_ = 0U;
-        vgraph_dsa_cap_ = 0U;
+    }
+
+    void destroy_decode_graph() {
+        destroy_ar_graph();
+        destroy_verify_graphs();
     }
 
     unsigned lm_head_ctas() const {
@@ -4829,9 +4841,11 @@ class FlashFastCudaRunner {
                                   (mode != graph_mode_) ||
                                   (dsa_cap != graph_dsa_cap_);
         if (need_capture) {
-            destroy_decode_graph();
-            if (mode == 1)
+            destroy_ar_graph();
+            if (mode == 1 && dsa_cap > d_idx_scores_.count) {
+                destroy_verify_graphs();
                 d_idx_scores_.ensure(dsa_cap);
+            }
             gpu::check(cudaStreamSynchronize(stream_));
             bool capturing = false;
             const char *cause = nullptr;
@@ -5029,17 +5043,25 @@ class FlashFastCudaRunner {
             const unsigned dsa_cap = (mode == 0) ? kDsaTop : std::min(cap_, (n_end + 1023U) & ~1023U);
             ensure_scratch(BM);
             last_row_ = BM - 1U;
-            const bool need_capture = (verify_graph_exec_ == nullptr) ||
-                                      (BM != vgraph_bm_) ||
-                                      (mode != vgraph_mode_) ||
-                                      (dsa_cap != vgraph_dsa_cap_);
+            auto &vslot = verify_graphs_[BM];
+            const bool need_capture = (vslot.exec == nullptr) ||
+                                      (mode != vslot.mode) ||
+                                      (dsa_cap != vslot.dsa_cap);
             if (need_capture) {
-                if (verify_graph_exec_) {
-                    (void)cudaGraphExecDestroy(verify_graph_exec_);
-                    verify_graph_exec_ = nullptr;
+                if (vslot.exec) {
+                    (void)cudaGraphExecDestroy(vslot.exec);
+                    vslot.exec = nullptr;
                 }
-                if (mode == 1)
-                    d_idx_scores_.ensure(std::size_t(BM) * dsa_cap);
+                vslot.mode = -1;
+                vslot.dsa_cap = 0U;
+                if (mode == 1) {
+                    const std::size_t need_scores = std::size_t(BM) * dsa_cap;
+                    if (need_scores > d_idx_scores_.count) {
+                        destroy_ar_graph();
+                        destroy_verify_graphs();
+                        d_idx_scores_.ensure(need_scores);
+                    }
+                }
                 gpu::check(cudaStreamSynchronize(stream_));
                 bool capturing = false;
                 const char *cause = nullptr;
@@ -5052,15 +5074,14 @@ class FlashFastCudaRunner {
                 if (!graph) {
                     can_graph = false;
                 } else {
-                    const cudaError_t inst = device::native::instantiate_step_graph(&verify_graph_exec_, graph);
+                    const cudaError_t inst = device::native::instantiate_step_graph(&vslot.exec, graph);
                     (void)cudaGraphDestroy(graph);
-                    if (inst != cudaSuccess || !verify_graph_exec_) {
-                        verify_graph_exec_ = nullptr;
+                    if (inst != cudaSuccess || !vslot.exec) {
+                        vslot.exec = nullptr;
                         can_graph = false;
                     } else {
-                        vgraph_bm_ = BM;
-                        vgraph_mode_ = mode;
-                        vgraph_dsa_cap_ = dsa_cap;
+                        vslot.mode = mode;
+                        vslot.dsa_cap = dsa_cap;
                         ++graphs_captured_;
                     }
                 }
@@ -5100,7 +5121,7 @@ class FlashFastCudaRunner {
                     ts_host_guard.bank = ts_bank_;
                 }
 #endif
-                gpu::check(cudaGraphLaunch(verify_graph_exec_, stream_));
+                gpu::check(cudaGraphLaunch(vslot.exec, stream_));
                 ++graphs_replayed_;
                 h_pick_pin_.ensure(BM);
                 gpu::check(cudaMemcpyAsync(h_pick_pin_.ptr, d_arg_out_.ptr,

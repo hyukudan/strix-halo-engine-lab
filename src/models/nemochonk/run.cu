@@ -1,5 +1,6 @@
 #include "flash_fast.cuh"
 #include "flash_fast_cuda.cuh"
+#include "flash_limits.hpp"
 #include "gguf_nano_adapter.cuh"
 #include "nemochonk/reference.hpp"
 #include "ragged_bank.cuh"
@@ -986,11 +987,7 @@ int main(int argc, char **argv) try {
             rot_lut_dir = value;
             use_fast = true;
         } else if (arg == "--prefill-chunk") {
-#ifdef __HIPCC__
             prefill_chunk = number(value, 1, flash_fast::max_prefill_chunk);
-#else
-            prefill_chunk = number(value, 1, 4096);
-#endif
             prefill_chunk_set = true;
         } else if (arg == "--prompt-tokens") {
             prompt_tokens_repeat = number(value, 1, 65536);
