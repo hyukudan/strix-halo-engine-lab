@@ -524,6 +524,56 @@ class TestMCPServer(unittest.TestCase):
         p_chk = json.loads(r_chk["result"]["content"][0]["text"])
         self.assertFalse(p_chk["ok"])
         self.assertEqual(p_chk["exit_code"], 2)
+        self.assertNotIn("out_path", p_chk)
+
+        # Exit code 1 with NO report file must escalate to exit_code 2 / isError True
+        fake_crash_rc1 = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="segfault")
+        with (
+            mock.patch.object(mcp_server.run_loop, "find_blender", return_value="blender"),
+            mock.patch.object(mcp_server.subprocess, "run", return_value=fake_crash_rc1),
+        ):
+            r_rc1 = mcp_server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 32,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "blender_check_glb",
+                        "arguments": {
+                            "glb_path": str(self.glb),
+                            "job_path": str(self.job),
+                            "out_path": str(stale_rep),
+                        },
+                    },
+                }
+            )
+        assert r_rc1 is not None
+        self.assertTrue(r_rc1["result"]["isError"])
+        p_rc1 = json.loads(r_rc1["result"]["content"][0]["text"])
+        self.assertFalse(p_rc1["ok"])
+        self.assertEqual(p_rc1["exit_code"], 2)
+        self.assertNotIn("out_path", p_rc1)
+        self.assertIn("segfault", p_rc1["stderr"])
+
+        # attempts_log colliding with glb_path rejected
+        r_log = mcp_server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 33,
+                "method": "tools/call",
+                "params": {
+                    "name": "blender_run_loop",
+                    "arguments": {
+                        "glb_path": str(self.glb),
+                        "job_path": str(self.job),
+                        "endpoint": "http://127.0.0.1:8080/v1/chat/completions",
+                        "attempts_log": str(self.glb),
+                    },
+                },
+            }
+        )
+        assert r_log is not None
+        self.assertEqual(r_log["error"]["code"], -32602)
 
         with mock.patch.object(mcp_server.subprocess, "run", return_value=fake_fail) as m_run2:
             r_loop = mcp_server.handle_message(
@@ -548,6 +598,7 @@ class TestMCPServer(unittest.TestCase):
         p_loop = json.loads(r_loop["result"]["content"][0]["text"])
         self.assertFalse(p_loop["ok"])
         self.assertEqual(p_loop["exit_code"], 2)
+        self.assertNotIn("out_path", p_loop)
 
 
 if __name__ == "__main__":

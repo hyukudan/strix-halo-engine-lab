@@ -401,6 +401,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional path to append JSONL per-turn attempt records",
     )
     parser.add_argument(
+        "--artifact-dir",
+        default=None,
+        help="Optional directory for certified GLB and certification report artifacts (defaults to --out parent)",
+    )
+    parser.add_argument(
         "--timeout-s",
         type=float,
         default=DEFAULT_TIMEOUT_S,
@@ -424,10 +429,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     job_path = Path(args.job)
     out_path = Path(args.out)
 
-    # Reject output path colliding with inputs
+    # Reject output / log paths colliding with inputs
     if paths_collide(out_path, glb_path) or paths_collide(out_path, job_path):
         print("error: --out must not match --glb or --job", file=sys.stderr)
         return EXIT_ERROR
+    if args.attempts_log:
+        log_path = Path(args.attempts_log)
+        if paths_collide(log_path, glb_path) or paths_collide(log_path, job_path):
+            print("error: --attempts-log must not match --glb or --job", file=sys.stderr)
+            return EXIT_ERROR
 
     # Validate endpoint host before sending any requests or credentials
     endpoint_ok, endpoint_info = is_allowed_endpoint(args.endpoint)
@@ -506,8 +516,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         timeout_s=float(args.timeout_s),
         env=cpu_only_env(),
     )
-    cert_report_path = out_path.with_suffix(".cert.report.json")
-    exported_glb_path = out_path.with_suffix(".candidate.glb")
+    artifact_base = Path(args.artifact_dir) if args.artifact_dir else out_path.parent
+    artifact_stem = out_path.stem
+    cert_report_path = artifact_base / f"{artifact_stem}.cert.report.json"
+    exported_glb_path = artifact_base / f"{artifact_stem}.candidate.glb"
 
     try:
         wc.start()
@@ -551,7 +563,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     code,
                     f"Worker does not support real eval ({code}: {msg}); refusing silent baseline fallback",
                 )
-            return sanitize_json_value(reply["result"])
+            return reply["result"]
 
         def _certify(best_controls: Dict[str, float]) -> Dict[str, Any]:
             controls_unchanged = all(

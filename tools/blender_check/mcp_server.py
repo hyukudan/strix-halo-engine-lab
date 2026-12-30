@@ -114,10 +114,10 @@ def _check_extra_keys(args: Dict[str, Any], allowed: set[str]) -> None:
         raise InvalidParamsError(f"Unexpected parameters: {sorted(extra)}")
 
 
-def _validate_out_path(out_path: str, glb_path: str, job_path: str) -> None:
+def _validate_out_path(out_path: str, glb_path: str, job_path: str, param_name: str = "out_path") -> None:
     op = Path(out_path)
     if run_loop.paths_collide(op, Path(glb_path)) or run_loop.paths_collide(op, Path(job_path)):
-        raise InvalidParamsError("Parameter 'out_path' must not match 'glb_path' or 'job_path'")
+        raise InvalidParamsError(f"Parameter '{param_name}' must not match 'glb_path' or 'job_path'")
 
 
 def _resolve_blender_bin(blender_bin_arg: Optional[str]) -> Optional[str]:
@@ -207,27 +207,39 @@ def _tool_check_glb(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"ok": False, "exit_code": 2, "error": f"Blender invocation failed: {exc}"}, True
 
-        # Always derive ok and exit_code strictly from subprocess returncode.
+        # Derive ok/exit_code strictly from subprocess returncode and fresh report presence.
+        stderr_tail = (proc.stderr or "").strip()[-2000:]
+        eff_rc = proc.returncode
         summary: Dict[str, Any] = {
-            "ok": proc.returncode == 0,
-            "exit_code": proc.returncode,
-            "out_path": out_path,
+            "ok": False,
+            "exit_code": eff_rc,
             "preflight_ok": True,
         }
         if tmp_out.is_file():
             try:
                 report = json.loads(tmp_out.read_text(encoding="utf-8"))
-                if isinstance(report, dict):
-                    run_loop.write_json_atomic(Path(out_path), report)
-                    summary["complete"] = report.get("complete")
-                    summary["valid"] = report.get("valid")
-                    summary["summary"] = report.get("summary")
-                    summary["violation_count"] = len(report.get("violations") or [])
-            except (OSError, json.JSONDecodeError) as exc:
-                summary["report_read_error"] = str(exc)
-        if proc.returncode == 2:
-            summary["stderr"] = (proc.stderr or "").strip()[-2000:]
-        return summary, (proc.returncode == 2)
+                if not isinstance(report, dict):
+                    raise ValueError("report JSON root must be an object")
+                run_loop.write_json_atomic(Path(out_path), report)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                eff_rc = 2
+                summary["report_write_error"] = str(exc)
+            else:
+                summary["out_path"] = out_path
+                summary["complete"] = report.get("complete")
+                summary["valid"] = report.get("valid")
+                summary["summary"] = report.get("summary")
+                summary["violation_count"] = len(report.get("violations") or [])
+        else:
+            # Missing report on exit 0 or 1 means checker crashed before writing output.
+            eff_rc = 2
+            summary["error"] = "Checker did not produce a report file"
+
+        summary["exit_code"] = eff_rc
+        summary["ok"] = (eff_rc == 0)
+        if eff_rc == 2 and stderr_tail:
+            summary["stderr"] = stderr_tail
+        return summary, (eff_rc == 2)
 
 
 def _tool_run_loop(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
@@ -259,6 +271,8 @@ def _tool_run_loop(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
 
     if out_path is not None:
         _validate_out_path(out_path, glb_path, job_path)
+    if attempts_log is not None:
+        _validate_out_path(attempts_log, glb_path, job_path, param_name="attempts_log")
 
     if blender_bin_arg is not None:
         base = Path(blender_bin_arg).name.lower()
@@ -301,6 +315,8 @@ def _tool_run_loop(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
             "--endpoint",
             endpoint,
         ]
+        if out_path is not None:
+            cmd.extend(["--artifact-dir", str(Path(out_path).resolve().parent)])
         if model is not None:
             cmd.extend(["--model", model])
         if transport is not None:
@@ -326,25 +342,31 @@ def _tool_run_loop(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"ok": False, "exit_code": 2, "error": f"run_loop failed: {exc}"}, True
 
+        # Derive ok/exit_code strictly from subprocess returncode and fresh result presence.
+        stderr_tail = (proc.stderr or "").strip()[-2000:]
+        eff_rc = proc.returncode
         result_data: Dict[str, Any] = {}
         if tmp_out.is_file():
             try:
                 parsed = json.loads(tmp_out.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict):
-                    result_data = parsed
-                    if out_path is not None:
-                        run_loop.write_json_atomic(Path(out_path), parsed)
-            except (OSError, json.JSONDecodeError) as exc:
-                result_data["result_read_error"] = str(exc)
+                if not isinstance(parsed, dict):
+                    raise ValueError("result JSON root must be an object")
+                result_data = parsed
+                if out_path is not None:
+                    run_loop.write_json_atomic(Path(out_path), parsed)
+                    result_data["out_path"] = out_path
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                eff_rc = 2
+                result_data["result_write_error"] = str(exc)
+        else:
+            eff_rc = 2
+            result_data["error"] = "run_loop did not produce a result file"
 
-        # Always derive ok and exit_code strictly from subprocess returncode.
-        result_data["ok"] = proc.returncode == 0
-        result_data["exit_code"] = proc.returncode
-        if out_path is not None:
-            result_data["out_path"] = out_path
-        if proc.returncode == 2:
-            result_data["stderr"] = (proc.stderr or "").strip()[-2000:]
-        return result_data, (proc.returncode == 2)
+        result_data["ok"] = (eff_rc == 0)
+        result_data["exit_code"] = eff_rc
+        if eff_rc == 2 and stderr_tail:
+            result_data["stderr"] = stderr_tail
+        return result_data, (eff_rc == 2)
 
 
 _TOOL_HANDLERS = {
