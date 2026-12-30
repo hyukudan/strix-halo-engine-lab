@@ -2323,6 +2323,71 @@ inline void launch_routed_pair_dedup(ts_dg_device_view view,
             view, gated_layer, w2_offset, d_groups, d_h_codes, d_h_steps, d_y_slots);
 }
 
+namespace hybrid = ::strix::cuda::core::hybrid_rot_lut;
+
+struct ExpertLookup {
+    ts_dg_device_view view;
+    int layer;
+    __device__ int32_t operator()(unsigned eid) const {
+        return ts_dg_slot(&view, layer, int32_t(eid));
+    }
+};
+
+// Keep opt-in until CUDA parity and throughput are measured.
+inline bool rotlut_imma_enabled() {
+    static const bool enabled = [] {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_F422_ROTLUT_IMMA");
+        const bool res = v && std::strcmp(v, "1") == 0;
+        strix::envcfg::record("STRIX_F422_ROTLUT_IMMA", v, res ? "1" : "0");
+        return res;
+    }();
+    return enabled;
+}
+
+template <unsigned Bits>
+inline bool launch_rotlut_imma_prefill(ExpertLookup lookup, std::size_t w2_offset,
+                                       unsigned eid, unsigned n_rows, const unsigned *slots,
+                                       const std::int8_t *codes, const float *steps,
+                                       float *out, cudaStream_t stream) {
+    constexpr unsigned shift = 4U;
+    static_assert(kW2Lanes == (1U << shift) && kW2KSteps * kW2Lanes * kGroup == kHidden);
+    static_assert(kLatent % 16U == 0U && kW2Panels * kW2PanelRows == kLatent);
+    if (!hybrid::should_use_imma(n_rows, kLatent, shift) || !rotlut_imma_enabled()) return false;
+
+    const bool split = lookup.view.n_parts >= 2U;
+    const auto &part = lookup.view.parts[split ? 1 : 0];
+    const std::size_t offset = split ? 0U : w2_offset;
+    constexpr auto bytes = std::size_t(kW2Panels) * kW2KSteps * hybrid::FormatTraits<Bits>::kTileBytes;
+    if (!part.base || offset > part.bytes || bytes > part.bytes - offset ||
+        part.stride < offset + bytes || part.stride % 16U ||
+        (reinterpret_cast<std::uintptr_t>(part.base) + offset) % 16U ||
+        reinterpret_cast<std::uintptr_t>(codes) % 16U) return false;
+
+    using Plain = hybrid::rld::Plain;
+    // The device body is empty for images compiled below sm_80.
+    cudaFuncAttributes attr{};
+    gpu::check(cudaFuncGetAttributes(&attr, hybrid::prefill_imma_slot_kernel<Bits, Plain, kW2Lanes, true, ExpertLookup>));
+    if (attr.binaryVersion < 80 || attr.ptxVersion < 80) return false;
+
+    hybrid::PrefillImmaArgs<ExpertLookup> args{};
+    args.arenas[0] = {static_cast<const std::uint8_t *>(part.base) + offset, part.stride};
+    args.lookup = lookup;
+    args.codes = codes;
+    args.steps = steps;
+    args.out = out;
+    args.single_count = n_rows;
+    args.single_expert = eid;
+    args.pairs.pair_inputs = true; // compact H rows, scatter Y to original route slots
+    args.pairs.output_slots = slots;
+    args.rows = kLatent;
+    args.lane_shift = shift;
+    args.ksteps = kW2KSteps;
+    args.panels = kW2Panels;
+    args.groups = kW2Groups;
+    gpu::check(hybrid::launch_prefill_imma_slot<Bits, Plain>(args, 1U, (n_rows + 15U) / 16U, stream));
+    return true;
+}
+
 template <class Ops>
 inline void launch_expert_pair(ts_dg_device_view view,
                                int gated_layer,
@@ -2343,6 +2408,12 @@ inline void launch_expert_pair(ts_dg_device_view view,
         view, gated_layer, eid, d_z_codes, d_z_steps, toks_p, n_rows, d_act_slots, clamp);
     stage_a8_kernel<Ops><<<dim3((kW2Groups + 3U) / 4U, n_rows), 128, 0, stream>>>(
         d_act_slots, d_h_codes, d_h_steps, kW2Groups);
+    // W1 has eight lanes per row (unsupported by IMMA). Only W2 uses 16.
+    if constexpr (std::is_same_v<Ops, Warp275> || std::is_same_v<Ops, Warp325>) {
+        constexpr unsigned bits = std::is_same_v<Ops, Warp275> ? 275U : 325U;
+        if (launch_rotlut_imma_prefill<bits>({view, gated_layer}, w2_offset, eid, n_rows,
+                                             slots_p, d_h_codes, d_h_steps, d_y_slots, stream)) return;
+    }
     w2_expert_ts_kernel<Ops><<<dim3((kW2Panels + 3U) / 4U, n_rows), 128, 0, stream>>>(
         view, gated_layer, w2_offset, eid, d_h_codes, d_h_steps, slots_p, n_rows, d_y_slots);
 }
@@ -3478,29 +3549,6 @@ class FlashFastCudaRunner {
         return mode;
     }
     bool pf_mxf8_enabled_ = false;
-    // Opt-in prefill imma_walk gate for rot-lut275/325 (n_rows >= 8).
-    // Default OFF so the existing MXFP4 prefill path is completely unchanged.
-    static bool rotlut_imma_enabled() {
-        static const bool enabled = [] {
-            const char *v = strix::envcfg::lookup_unrecorded("STRIX_F422_ROTLUT_IMMA");
-            const bool res = (v && *v && std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0);
-            strix::envcfg::record("STRIX_F422_ROTLUT_IMMA", v, res ? "1" : "0");
-            return res;
-        }();
-        return enabled;
-    }
-    static bool use_rotlut_imma_prefill(unsigned n_rows) {
-        return rotlut_imma_enabled() && n_rows >= 8U;
-    }
-    template <unsigned Bits, class Epilogue, class SlotLookup>
-    static cudaError_t launch_rotlut_imma_prefill(
-        const strix::cuda::core::hybrid_rot_lut::PrefillImmaArgs<SlotLookup> &args,
-        unsigned n_groups,
-        unsigned z_tiles,
-        cudaStream_t stream) {
-        return strix::cuda::core::hybrid_rot_lut::launch_prefill_imma_slot<Bits, Epilogue, SlotLookup>(
-            args, n_groups, z_tiles, stream);
-    }
     void launch_ts_expert(int g, unsigned eid, std::size_t w1_bytes, std::size_t w2_bytes, unsigned T = 1U) {
         const unsigned n_rows = exp_cnt_[eid];
         if (!n_rows || n_rows > T)

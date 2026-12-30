@@ -1123,8 +1123,8 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     native.verify_rows = decode.verify_rows;
     if (::strix::hy4::is_hf_checkpoint_path(options.gguf)) native.parts.emplace_back(options.gguf);
     else for (const auto& part : weight_pack::gguf_parts(options.gguf)) native.parts.emplace_back(part);
-    // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against the GGUF; the forward consumes
-    // the head class and the other stage classes are declined by name (hy4/hy4_rot_lut.hpp).
+    // hy4.1 HIP binds checked dense, head and routed expert (275/325) weights
+    // on one node or with --pair-cut. A bound route excludes --tp2.
     native.rot_lut = ::strix::hy4::forward_rot_lut_pack(native.parts, resolved->resolution.profile, std::cerr);
     if (options.tensor_pair && native.rot_lut && !::strix::hy4::rot_lut_route(native.rot_lut.get()).empty())
         throw std::invalid_argument("--tp2 does not bind STRIX_ROT_LUT_PACK: one node or --pair-cut");
