@@ -2051,6 +2051,55 @@ struct ResidentTensor {
     }
 };
 
+// Runtime selector for Nano's IU4A4 activation group size and S1 selective clipping:
+//   32 (default) = G32 everywhere, clip 1.0f
+//   64           = G64 everywhere, clip 1.0f (also backward-compatible default when STRIX_HIP_IU4A4_GROUP64=1)
+//   s1           = Opus S1: G64 + clip 0.9f everywhere except ffn_down_shexp.weight & ffn_down.weight (G32, clip 1.0f)
+enum class Iu4a4GroupMode : unsigned { g32 = 0U, g64 = 1U, s1 = 2U };
+
+inline Iu4a4GroupMode iu4a4_group_mode() {
+    static const Iu4a4GroupMode mode = []() -> Iu4a4GroupMode {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_IU4A4_GROUP");
+        if (v && *v) {
+            const std::string_view sv(v);
+            if (sv == "32" || sv == "g32" || sv == "G32") return Iu4a4GroupMode::g32;
+            if (sv == "64" || sv == "g64" || sv == "G64") return Iu4a4GroupMode::g64;
+            if (sv == "s1" || sv == "S1") return Iu4a4GroupMode::s1;
+            throw std::invalid_argument(
+                std::string("STRIX_NANO_IU4A4_GROUP must be one of 32, 64, s1 (got '") + v + "')");
+        }
+#if defined(STRIX_HIP_IU4A4_GROUP64) && STRIX_HIP_IU4A4_GROUP64
+        return Iu4a4GroupMode::g64;
+#else
+        return Iu4a4GroupMode::g32;
+#endif
+    }();
+    return mode;
+}
+
+inline const char *iu4a4_group_mode_name(Iu4a4GroupMode m) noexcept {
+    switch (m) {
+    case Iu4a4GroupMode::g64: return "64";
+    case Iu4a4GroupMode::s1:  return "s1";
+    default:                  return "32";
+    }
+}
+
+#ifdef __HIPCC__
+struct Iu4a4TensorCfg {
+    unsigned group_a;
+    float clip;
+};
+
+inline Iu4a4TensorCfg resolve_iu4a4_group_and_clip(std::string_view tensor_name) noexcept {
+    namespace rot = strix::core::iu4a4_rot;
+    const Iu4a4GroupMode m = iu4a4_group_mode();
+    if (m == Iu4a4GroupMode::g64) return {64U, 1.0f};
+    if (m == Iu4a4GroupMode::s1) return {rot::iu4a4_s1_group_a(tensor_name), rot::iu4a4_s1_clip(tensor_name)};
+    return {32U, 1.0f};
+}
+#endif
+
 struct ResidentStore {
 #ifdef __HIPCC__
     bool regw_admitted = false;
@@ -2528,6 +2577,7 @@ struct ResidentStore {
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         std::cout << label << " A4W4 (iu4a4_dense 118.8 TOPS) load-time requant: " << count
                   << " tensors, " << (FromBf16 ? "source=BF16 rule=mse_s16" : "source=IU4_G64_SOA rule=amax")
+                  << " group=" << iu4a4_group_mode_name(iu4a4_group_mode())
                   << " skip_router=" << skip_router << ", " << std::fixed << std::setprecision(2)
                   << (double(total_b) / double(1ULL << 30)) << " GiB in " << ms << " ms\n";
     }
@@ -11651,11 +11701,12 @@ struct NanoRunner {
         const unsigned overlap = unsigned(pf_mixer_overlap_enabled()) | (unsigned(pf_ffn_overlap_enabled()) << 1U);
         const unsigned phase_modes = unsigned(prefill_mode) | (unsigned(decode_mode) << 8U);
         // Slot 13: bit 0 = shared_view (hybrid ring->TP2), bit 1 = drafter_ring (PR-4),
-        // bit 2 = decode_skip_indexer.
+        // bit 2 = decode_skip_indexer, bits 3..4 = iu4a4_group_mode (0=32, 1=64, 2=s1).
         const bool drafter_ring = hybrid_ring_tp2() && (mtp_drafter != nullptr);
         const unsigned hybrid_flags = unsigned(hybrid_ring_tp2()) |
                                       (unsigned(drafter_ring) << 1U) |
-                                      (unsigned(decode_skip_indexer) << 2U);
+                                      (unsigned(decode_skip_indexer) << 2U) |
+                                      ((unsigned(iu4a4_group_mode()) & 3U) << 3U);
         ep_hooks.agree({0x45503202U, ep_rank, layout, wire::encode_decode_compact_wire(decode_wire),
                         unsigned(ep_hooks.has_direct), overlap, prefill_chunk, draft, batch,
                         tier == "exact" ? 0U : (tier == "fast" ? 1U : 2U),
@@ -11666,7 +11717,8 @@ struct NanoRunner {
         std::cout << "EP2 decode wire=" << wire::wire_format_name(decode_wire)
                   << " direct_decode=" << (direct_decode() ? "on" : "off")
                   << " copy_max=" << copy_max
-                  << " shared_inter=" << local_shexp_inter << "\n";
+                  << " shared_inter=" << local_shexp_inter
+                  << " iu4a4_group=" << iu4a4_group_mode_name(iu4a4_group_mode()) << "\n";
     }
 
     bool direct_decode() const {
@@ -13527,18 +13579,34 @@ struct NanoRunner {
                     if (!pf.hip_a4_base || pf.hip_a4_base->n < bb)
                         pf.hip_a4_base = std::make_unique<gpu::Buffer<float>>(bb);
                     const iu4d::Act act{pf.hip_a4_codes->p, pf.hip_a4_u->p, pf.hip_a4_base->p, T, k};
-                    if (!(reuse_x_a4 && pf.hip_a4_cache.matches(X, T, k))) {
-                        iu4d::quantise_x(X, k, act, stream);
-                        if (reuse_x_a4) pf.hip_a4_cache.set(X, T, k);
+                    const auto cfg_a4 = resolve_iu4a4_group_and_clip(name);
+                    if (!(reuse_x_a4 && pf.hip_a4_cache.matches(X, T, k, cfg_a4.group_a, cfg_a4.clip))) {
+                        if (cfg_a4.group_a == 64U)
+                            iu4d::quantise_x<64U>(X, k, act, stream, iu4d::QuantiseSchedule::by_width, cfg_a4.clip);
+                        else
+                            iu4d::quantise_x<32U>(X, k, act, stream, iu4d::QuantiseSchedule::by_width, cfg_a4.clip);
+                        if (reuse_x_a4) pf.hip_a4_cache.set(X, T, k, cfg_a4.group_a, cfg_a4.clip);
                         else pf.hip_a4_cache.invalidate();
                     }
                     const iu4d::Weights iw{aw.codes->p, aw.steps->p, aw.in, aw.n};
                     if (clamp >= 0.0f) {
-                        iu4d::matmul_prequantized(iw, act, iu4d::OutCols{Y, rows, rows / 16U}, stream,
-                                                  flash_w4a16::ClampRelu2Store{Y, rows, 0U, rows, clamp});
+                        if (cfg_a4.group_a == 64U)
+                            iu4d::matmul_prequantized<iu4d::OutCols, flash_w4a16::ClampRelu2Store, 64U>(
+                                iw, act, iu4d::OutCols{Y, rows, rows / 16U}, stream,
+                                flash_w4a16::ClampRelu2Store{Y, rows, 0U, rows, clamp});
+                        else
+                            iu4d::matmul_prequantized<iu4d::OutCols, flash_w4a16::ClampRelu2Store, 32U>(
+                                iw, act, iu4d::OutCols{Y, rows, rows / 16U}, stream,
+                                flash_w4a16::ClampRelu2Store{Y, rows, 0U, rows, clamp});
                     } else {
-                        iu4d::matmul_prequantized(iw, act, iu4d::OutCols{Y, rows, rows / 16U}, stream,
-                                                  iu4d::StagedRawStore{});
+                        if (cfg_a4.group_a == 64U)
+                            iu4d::matmul_prequantized<iu4d::OutCols, iu4d::StagedRawStore, 64U>(
+                                iw, act, iu4d::OutCols{Y, rows, rows / 16U}, stream,
+                                iu4d::StagedRawStore{});
+                        else
+                            iu4d::matmul_prequantized<iu4d::OutCols, iu4d::StagedRawStore, 32U>(
+                                iw, act, iu4d::OutCols{Y, rows, rows / 16U}, stream,
+                                iu4d::StagedRawStore{});
                     }
                     return;
                 }
@@ -14624,12 +14692,23 @@ struct NanoRunner {
                     pf.hip_a4_base->n * sizeof(float) < iu4d::act_base_bytes(T))
                     return false;
                 const iu4d::Act act{pf.hip_a4_codes->p, pf.hip_a4_u->p, pf.hip_a4_base->p, T, in};
-                iu4d::quantise_x(pf.x->p, in, act, stream);
-                pf.hip_a4_cache.set(pf.x->p, T, in);
+                const auto q_cfg = resolve_iu4a4_group_and_clip(p + "attn_q.weight");
+                if (q_cfg.group_a == 64U)
+                    iu4d::quantise_x<64U>(pf.x->p, in, act, stream, iu4d::QuantiseSchedule::by_width, q_cfg.clip);
+                else
+                    iu4d::quantise_x<32U>(pf.x->p, in, act, stream, iu4d::QuantiseSchedule::by_width, q_cfg.clip);
+                pf.hip_a4_cache.set(pf.x->p, T, in, q_cfg.group_a, q_cfg.clip);
                 auto project = [&](const auto &w, float *dst) {
-                    iu4d::matmul_prequantized({w.codes->p, w.steps->p, in, w.n}, act,
-                        iu4d::HalfOutCols{reinterpret_cast<_Float16 *>(dst), w.n, w.n / 16U},
-                        stream, iu4d::StagedHalfStore{});
+                    if (q_cfg.group_a == 64U)
+                        iu4d::matmul_prequantized<iu4d::HalfOutCols, iu4d::StagedHalfStore, 64U>(
+                            {w.codes->p, w.steps->p, in, w.n}, act,
+                            iu4d::HalfOutCols{reinterpret_cast<_Float16 *>(dst), w.n, w.n / 16U},
+                            stream, iu4d::StagedHalfStore{});
+                    else
+                        iu4d::matmul_prequantized<iu4d::HalfOutCols, iu4d::StagedHalfStore, 32U>(
+                            {w.codes->p, w.steps->p, in, w.n}, act,
+                            iu4d::HalfOutCols{reinterpret_cast<_Float16 *>(dst), w.n, w.n / 16U},
+                            stream, iu4d::StagedHalfStore{});
                     return prof_mark();
                 };
                 pf_prof.gdp_q_ms += project(q->second, pf.gdp_q->p);
@@ -14650,14 +14729,23 @@ struct NanoRunner {
             }
 #ifdef __HIPCC__
             const auto pair = store.beta_alpha_a4_map.find(p);
+            const auto ba_cfg = resolve_iu4a4_group_and_clip(p + "ssm_beta.weight");
             if (a4_gdp_reuse && GH == 24U && pair != store.beta_alpha_a4_map.end() &&
-                pair->second.in == cfg.hidden && pf.hip_a4_cache.matches(pf.x->p, T, cfg.hidden)) {
+                pair->second.in == cfg.hidden &&
+                pf.hip_a4_cache.matches(pf.x->p, T, cfg.hidden, ba_cfg.group_a, ba_cfg.clip)) {
                 namespace dense = strix::core::iu4a4_dense;
                 const auto &w = pair->second;
                 const dense::Act act{pf.hip_a4_codes->p, pf.hip_a4_u->p, pf.hip_a4_base->p, T, w.in};
-                dense::matmul_prequantized({w.codes->p, w.steps->p, w.in, w.n}, act,
-                    dense::OutCols{pf.gdp_beta->p, w.n, w.n / 16U}, stream,
-                    strix::core::iu4a4_gdp6::BetaAlphaStore{{}, pf.gdp_beta->p, pf.gdp_decay->p});
+                if (ba_cfg.group_a == 64U)
+                    dense::matmul_prequantized<dense::OutCols, strix::core::iu4a4_gdp6::BetaAlphaStore, 64U>(
+                        {w.codes->p, w.steps->p, w.in, w.n}, act,
+                        dense::OutCols{pf.gdp_beta->p, w.n, w.n / 16U}, stream,
+                        strix::core::iu4a4_gdp6::BetaAlphaStore{{}, pf.gdp_beta->p, pf.gdp_decay->p});
+                else
+                    dense::matmul_prequantized<dense::OutCols, strix::core::iu4a4_gdp6::BetaAlphaStore, 32U>(
+                        {w.codes->p, w.steps->p, w.in, w.n}, act,
+                        dense::OutCols{pf.gdp_beta->p, w.n, w.n / 16U}, stream,
+                        strix::core::iu4a4_gdp6::BetaAlphaStore{{}, pf.gdp_beta->p, pf.gdp_decay->p});
                 pf_prof.gdp_beta_ms += prof_mark(); // Includes alpha.
             } else
 #endif
@@ -20731,6 +20819,7 @@ inline int run_main(int argc, char **argv) {
                                           "|prof=" + profile +
                                           "|dfmt=" + dense_fmt_name(dense_fmt) +
                                           "|hfmt=" + head_fmt_name(head_fmt) +
+                                          "|iu4a4_grp=" + iu4a4_group_mode_name(iu4a4_group_mode()) +
                                           "|split_kv=" + std::to_string(verify_split_kv ? 1 : 0) +
                                           "|skip_idx=" + std::to_string(runner.skip_indexer ? 1 : 0) +
                                           "|mtp=" + std::to_string(use_mtp ? 1 : 0) +
@@ -21177,6 +21266,7 @@ inline int run_main(int argc, char **argv) {
                                           "|prof=" + profile +
                                           "|dfmt=" + dense_fmt_name(dense_fmt) +
                                           "|hfmt=" + head_fmt_name(head_fmt) +
+                                          "|iu4a4_grp=" + iu4a4_group_mode_name(iu4a4_group_mode()) +
                                           "|split_kv=" + std::to_string(verify_split_kv ? 1 : 0) +
                                           "|skip_idx=" + std::to_string(runner.skip_indexer ? 1 : 0) +
                                           "|mtp=" + std::to_string(use_mtp ? 1 : 0) +
