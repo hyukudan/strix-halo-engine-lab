@@ -49,6 +49,15 @@ STRIX_PAIR_HD void pack_block(const std::uint8_t* src, std::uint8_t* planes,
 
 inline constexpr unsigned tile_rows = 128;
 inline constexpr unsigned waves = 16;
+inline constexpr unsigned max_slots = 65535U;
+inline constexpr unsigned k_block = 32U;
+inline constexpr unsigned max_mid_standard = 4096U;
+inline constexpr unsigned max_mid_wide = 7168U;
+
+constexpr bool admits_shape(unsigned mid, unsigned width, unsigned slots = 1U) noexcept {
+    return slots && slots <= max_slots && width && width % tile_rows == 0U &&
+           mid && mid % k_block == 0U && (mid <= max_mid_standard || mid == max_mid_wide);
+}
 
 inline bool aligned_tile(const std::uint8_t* codes, const std::uint8_t* exps, unsigned width) {
     return width % tile_rows == 0 &&
@@ -57,8 +66,7 @@ inline bool aligned_tile(const std::uint8_t* codes, const std::uint8_t* exps, un
 
 inline bool admit_routed(const std::uint8_t* codes, const std::uint8_t* exps,
                          unsigned mid, unsigned width, const unsigned* ids, unsigned slots) {
-    return codes && exps && ids && slots && slots <= 65535 && width && mid && mid % 32 == 0 &&
-           (mid <= 4096 || mid == 7168) && aligned_tile(codes, exps, width);
+    return codes && exps && ids && admits_shape(mid, width, slots) && aligned_tile(codes, exps, width);
 }
 
 #if defined(__HIPCC__) || defined(__CUDACC__)

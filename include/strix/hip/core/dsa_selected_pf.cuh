@@ -18,13 +18,18 @@ namespace strix::hip::core::selected_pf {
 // FAST candidate. Q and output [rows,16,256], absolute IDs [rows,stride].
 // Finite inputs with representable half operands. Empty intersections return zero.
 inline constexpr unsigned tile = 64, width = 256, heads = 16;
+constexpr bool admits(unsigned local_heads, unsigned kv_heads, unsigned head_dim) noexcept {
+    return kv_heads == 1U && head_dim == width && local_heads == heads;
+}
 constexpr std::size_t workspace_elements(unsigned keys) {
     return std::size_t(keys) * 2 * width;
 }
 
+#if defined(__HIPCC__) || defined(__FLT16_MAX__)
 STRIX_SELECTED_HD inline _Float16 decode(std::uint8_t code, float scale) {
     return static_cast<_Float16>(weight::scalar_float::e4m3(code) * scale);
 }
+#endif
 
 STRIX_SELECTED_HD inline unsigned lookup(attn::SelectedKeys keys, std::size_t index, unsigned limit) {
     return index < keys.size && keys.ids[index] < limit ? keys.ids[index] : limit;
