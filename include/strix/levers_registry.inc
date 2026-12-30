@@ -622,6 +622,7 @@
 {"STRIX_ERNIE_GREEDY_ID_ONLY", "text", "site", "profile", "docs/models/ernie-5.5-flash-preview/device-pair.md"},
 {"STRIX_ERNIE_HIP_INDEX_BF16", "flag", "off", "profile", "docs/models/ernie-5.5-flash-preview/device-pair.md"},
 {"STRIX_ERNIE_PAIR_PROFILE", "flag", "off", "unclassified", ""},
+{"STRIX_ERNIE_PF_WINDOW_RING", "flag", "off", "unclassified", ""},
 {"STRIX_ERNIE_PREFILL_IU4_LAYER", "text", "site", "unclassified", ""},
 {"STRIX_ERNIE_PROMPT_E4M3_F16", "text", "site", "profile", "docs/models/ernie-5.5-flash-preview/device-pair.md"},
 {"STRIX_ERNIE_TP_DECODE_TILES", "flag", "on", "unclassified", "docs/models/ernie-5.5-flash-preview/engine-bind.md"},
