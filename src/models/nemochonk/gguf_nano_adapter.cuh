@@ -90,6 +90,7 @@
 #include "strix/hip/core/dsa_selected_pf.cuh"
 #include "strix/core/bitwise_compare.hpp"
 #include "strix/hip/core/b17_up16.hpp"
+#include "strix/hip/core/gather_f32_to_f16.cuh"
 #include "strix/hip/core/moe_regw_pf.cuh"
 #include "strix/models/nemochonk/nano_dsa_bind.hpp"
 #include "models/nemochonk/nano_hip_pf.cuh"
@@ -15578,8 +15579,16 @@ struct NanoRunner {
                     using Ops = nano_hip_pf::B17Ops;
                     auto *z16 = pf.moe_z_bf16->p;
                     auto *act16 = pf.moe_act_bf16->p;
-                    nano_hip_pf::gather_f32_to_f16_kernel<<<total_slots, 128, 0, stream>>>(
-                        pf.moe_z->p, pf.sorted_tok->p, reinterpret_cast<_Float16 *>(z16), total_slots, cfg.latent);
+                    auto *out = reinterpret_cast<_Float16 *>(z16);
+                    const auto bases = reinterpret_cast<std::uintptr_t>(pf.moe_z->p) |
+                                       reinterpret_cast<std::uintptr_t>(out);
+                    if (cfg.latent == 768U && (bases & 127U) == 0U) {
+                        strix::hip::core::gather_f32_to_f16_768<<<total_slots, 64, 0, stream>>>(
+                            pf.moe_z->p, pf.sorted_tok->p, out);
+                    } else {
+                        nano_hip_pf::gather_f32_to_f16_kernel<<<total_slots, 128, 0, stream>>>(
+                            pf.moe_z->p, pf.sorted_tok->p, out, total_slots, cfg.latent);
+                    }
                     gpu::check(hipGetLastError());
                     const auto launch_up = moe_regw_fast_up16 && cfg.expert_clamp == 16.0f
                         ? &rw::launch<true, strix::hip::core::b17::FastUp16Ops<Ops>>
