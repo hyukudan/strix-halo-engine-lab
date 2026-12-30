@@ -337,21 +337,23 @@ void test_mixed_pack() {
         CHECK(k2::pack_fingerprint(root).starts_with("sha256-manifest:"));
         std::filesystem::remove(manifest);
     }
-    {  // the source revision is checked only when the pack root declares one
+    {  // the source revision file is required and must match the base model
         const auto ok_1214 = std::filesystem::path("DeepSeek-V4.1-Flash-1214-slim-base.gguf");
         const auto base_1017 = std::filesystem::path("DeepSeek-V4.1-Flash-1017-Q2.gguf");
-        const auto refuses = [&](const std::filesystem::path& gguf) {
+        const auto refuses = [&](const std::filesystem::path& gguf, std::string_view needle) {
             try {
                 k2::require_source_revision(root, gguf);
-            } catch (const std::invalid_argument& ex) { return std::string(ex.what()).find("revision mismatch") != std::string::npos; }
+            } catch (const std::invalid_argument& ex) { return std::string(ex.what()).find(needle) != std::string::npos; }
             return false;
         };
-        CHECK(!refuses(ok_1214) && !refuses(base_1017));  // unversioned root: not checked
+        CHECK(refuses(ok_1214, "missing source_revision.txt") && refuses(base_1017, "missing source_revision.txt"));
+        { std::ofstream(root / "source_revision.txt") << "  \r\n"; }
+        CHECK(refuses(ok_1214, "empty source_revision.txt"));
         { std::ofstream(root / "source_revision.txt") << strix::deepseek41::pinned_source_revision_1214 << "\n"; }
-        CHECK(!refuses(ok_1214));
-        CHECK(refuses(base_1017));
+        CHECK(!refuses(ok_1214, "revision mismatch"));
+        CHECK(refuses(base_1017, "revision mismatch"));
         { std::ofstream(root / "source_revision.txt") << "0000000000000000000000000000000000000000\n"; }
-        CHECK(refuses(ok_1214));
+        CHECK(refuses(ok_1214, "revision mismatch"));
         std::filesystem::remove(root / "source_revision.txt");
     }
     std::error_code ec;
