@@ -41,4 +41,16 @@ void attention(const _Float16* Q, const _Float16* K, const _Float16* V, _Float16
 void embed(const _Float16* zin, const _Float16* w, const _Float16* b, const _Float16* registers, _Float16* x, unsigned P,
            hipStream_t st, unsigned width = 2048);
 
+// Batched homogeneous-tile launchers (same math and rounding per tile as the single-tile calls).
+void layer_norm_batch(const _Float16* x, const _Float16* w, const _Float16* b, _Float16* y,
+                      unsigned rows, unsigned x_stride_rows, unsigned y_stride_rows,
+                      unsigned batch, hipStream_t st, unsigned width = 2048);
+void rms_rope_batch(const _Float16* qkv, const _Float16* rope_c, const _Float16* rope_s,
+                    _Float16* Q, _Float16* K, _Float16* V,
+                    unsigned L, unsigned Lp, unsigned batch, hipStream_t st, unsigned heads = 32, unsigned pairs = 24);
+void attention_batch(const _Float16* Q, const _Float16* K, const _Float16* V, _Float16* O,
+                     unsigned L, unsigned Lp, unsigned batch, hipStream_t st, unsigned width = 2048);
+void embed_batch(const _Float16* zin, const _Float16* w, const _Float16* b, const _Float16* registers,
+                 _Float16* x, unsigned P, unsigned batch, hipStream_t st, unsigned width = 2048);
+
 }  // namespace strix::h3::vae::gpu

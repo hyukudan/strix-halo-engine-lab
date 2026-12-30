@@ -64,6 +64,7 @@ private:
     void cancel() noexcept override;
     H16 run_call(const H16& dec_in, int nt, int ny, int nx, CallTiming* timing, H16* h_out,
                  int stop_after, const H16* h_in_override, H16* rows_out, int deferred_slot);
+    void run_batch(const unsigned* slot_indices, unsigned batch_n, int ny, int nx);
     struct Dev;
     Dev* d_ = nullptr;
     HeadH head_;
