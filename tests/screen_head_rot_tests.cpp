@@ -146,7 +146,39 @@ static bool check_pair_scan() {
 template<unsigned prefix>
 static int check_split(float baseline, float tighter);
 
+template<unsigned W, unsigned R, unsigned B>
+static bool check_shape() {
+    using Layout = Split<B, W, R>;
+    std::vector<unsigned char> seen(R * Layout::words);
+    for (unsigned r = 0; r < R; ++r) {
+        for (unsigned j = 0; j < Layout::words; ++j) {
+            const unsigned pos = j < Layout::first ? Layout::scan_offset(r, j)
+                                                   : Layout::tail_offset(r, j - Layout::first);
+            if (pos >= seen.size() || seen[pos]++) return false;
+        }
+    }
+    // The last prefix word in a partial tile must feed both queries.
+    std::vector<unsigned> signs(R * Layout::words);
+    signs[Layout::scan_offset(R - 1, Layout::first - 1)] = 1;
+    QueryFor<Layout> queries[2]{};
+    queries[0].step = queries[1].step = 1.f;
+    queries[0].planes[Layout::first - 1][0] = 1;
+    queries[1].planes[Layout::first - 1][4] = 1;
+    float upper[2];
+    prefix_upper<B>(signs.data(), R - 1, 1.f, queries, upper);
+    if (upper[0] != 2.f || upper[1] != -32.f) return false;
+    std::vector<float> v(W), tmp(W);
+    for (unsigned i = 0; i < W; ++i) v[i] = float(int(i % 17) - 8);
+    const auto energy = [&] { return std::inner_product(v.begin(), v.end(), v.begin(), 0.0); };
+    const double before = energy();
+    rotate<W>(v.data(), tmp.data(), 0, 1, [] {});
+    return std::abs(energy() - before) < before * 1e-5;
+}
+
 int main() {
+    static_assert(Config<>::words == 96 && Config<>::probes == shards);
+    static_assert(Config<4096, 248320>::probes == 243);
+    if (!check_shape<4096, 1025, 2048>() || !check_shape<2560, 259, 1536>()) return 1;
     if (!check_pair_scan<1536>() || !check_pair_scan<2048>()) return 1;
     constexpr auto prefix_key = "STRIX_NANO_SCREEN_HEAD_ROT_PREFIX";
     constexpr auto sigma_key = "STRIX_NANO_SCREEN_HEAD_ROT_SIGMA";

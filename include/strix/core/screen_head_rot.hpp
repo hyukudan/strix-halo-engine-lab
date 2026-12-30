@@ -13,6 +13,18 @@ inline constexpr unsigned waves = tile / 32, partials = limit / waves;
 static_assert(partials * waves == limit && rows % limit == 0 && shards <= partials);
 inline constexpr float damping = 0.3f;
 
+template<unsigned Width = width, unsigned Rows = rows, unsigned PrefixBits = 2048>
+struct Config {
+    static_assert(Width >= 64 && Width % 32 == 0);
+    static_assert(PrefixBits && PrefixBits < Width && PrefixBits % 32 == 0);
+    static constexpr unsigned words = Width / 32;
+    static_assert(Rows && Rows <= 0xffffffffU / words);
+    static constexpr unsigned columns = Width, size = Rows, prefix = PrefixBits;
+    static constexpr unsigned blocks = (Rows + tile - 1) / tile;
+    static constexpr unsigned probes = (Rows + 1023) / 1024;
+    static_assert(probes <= partials);
+};
+
 inline unsigned configured_prefix() {
     const auto bits = envcfg::number("STRIX_NANO_SCREEN_HEAD_ROT_PREFIX", 2048U, 1536U, 2048U);
     if (bits != 1536 && bits != 2048)
@@ -36,8 +48,9 @@ struct Row {
     float *values;
     unsigned *ids;
 };
+template<unsigned Width = width>
 inline Row row_at(unsigned i, const float *hidden, float *values, unsigned *ids) {
-    return {hidden + i * width, values + i * partials, ids + i * partials};
+    return {hidden + i * Width, values + i * partials, ids + i * partials};
 }
 
 struct Winner { float score; unsigned id; };
@@ -53,19 +66,22 @@ STRIX_ROT_HD constexpr unsigned mix(unsigned x) {
     return x ^ (x >> 16);
 }
 
-// Each third is orthonormal. Transposing the three streams between rounds
-// prevents the prefix from ignoring a fixed third of the original coordinates.
-template<class Barrier>
+// Each block is orthonormal. Transposing streams between rounds
+// prevents the prefix from ignoring a fixed block of the original coordinates.
+template<unsigned Width = width, class Barrier>
 STRIX_ROT_HD inline void rotate(float *v, float *tmp, unsigned lane, unsigned stride, Barrier sync) {
+    // Largest power-of-two divisor gives equal Hadamard blocks (3 x 1024 for Nano).
+    constexpr unsigned span = Width & (0U - Width);
+    const float scale = 1.f / sqrtf(float(span));
     for (unsigned round = 0; round < 2; ++round) {
         float *src = round ? tmp : v;
         float *dst = round ? v : tmp;
-        for (unsigned i = lane; i < width; i += stride)
-            dst[i] = src[(i % 1024U) * 3U + i / 1024U] *
-                     ((mix(i + round * width + 17U) & 1U) ? -0.03125f : 0.03125f);
+        for (unsigned i = lane; i < Width; i += stride)
+            dst[i] = src[(i % span) * (Width / span) + i / span] *
+                     ((mix(i + round * Width + 17U) & 1U) ? -scale : scale);
         sync();
-        for (unsigned h = 1; h < 1024; h *= 2) {
-            for (unsigned j = lane; j < width / 2; j += stride) {
+        for (unsigned h = 1; h < span; h *= 2) {
+            for (unsigned j = lane; j < Width / 2; j += stride) {
                 const unsigned i = j + (j & ~(h - 1U));
                 const float a = dst[i], b = dst[i + h];
                 dst[i] = a + b;
@@ -78,9 +94,10 @@ STRIX_ROT_HD inline void rotate(float *v, float *tmp, unsigned lane, unsigned st
 
 struct Envelope {
     float a, b;
+    template<unsigned Width = width>
     STRIX_ROT_HD float allowance(float norm, float step, float sigma) const {
         const float t = a * norm;
-        return sigma * sqrtf(t * t / (width - 1) + step * step * (a*a + b*b) * 0.25f)
+        return sigma * sqrtf(t * t / (Width - 1) + step * step * (a*a + b*b) * 0.25f)
                + 2e-5f * b * norm;
     }
 };
@@ -92,15 +109,16 @@ STRIX_ROT_HD inline Envelope residual(float norm2, float l1, unsigned n) {
 }
 
 // The two spans can be equally wide. Only the dense scan is tiled.
-template<unsigned Bits>
-struct Split {
-    static_assert(Bits == 2048 || Bits == 1536);
-    static constexpr unsigned first = Bits / 32, last = (width - Bits) / 32;
+template<unsigned Bits, unsigned Width = width, unsigned Rows = rows>
+struct Split : Config<Width, Rows, Bits> {
+    static constexpr unsigned first = Bits / 32, last = (Width - Bits) / 32;
     STRIX_ROT_HD static constexpr unsigned scan_offset(unsigned r, unsigned word) {
-        return (r / tile * first + word) * tile + r % tile;
+        const unsigned base = r / tile * tile;
+        const unsigned stride = Rows - base < tile ? Rows - base : tile;
+        return base * first + word * stride + r % tile;
     }
     STRIX_ROT_HD static constexpr unsigned tail_offset(unsigned r, unsigned word) {
-        return rows * first + r * last + word;
+        return Rows * first + r * last + word;
     }
 };
 
@@ -113,22 +131,25 @@ STRIX_ROT_HD constexpr int plane_weight(unsigned p) {
     return p == 4 ? -16 : 1 << p;
 }
 
-struct Query {
-    unsigned planes[96][5];
+template<class C>
+struct QueryFor {
+    unsigned planes[C::words][5];
     float step, add[2];
     int bias[2];
 };
 
+using Query = QueryFor<Config<>>;
+
 // Both accumulators consume the same tiled sign word before advancing.
-template<unsigned Bits, unsigned N>
+template<unsigned Bits, unsigned N, class C>
 STRIX_ROT_HD inline void prefix_upper(const unsigned *bits, unsigned r, float scale,
-                                       const Query *queries, float (&upper)[N]) {
+                                       const QueryFor<C> *queries, float (&upper)[N]) {
     int sum[N]{};
 #if defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll 4
 #endif
-    for (unsigned j = 0; j < Split<Bits>::first; ++j) {
-        const unsigned sign = bits[Split<Bits>::scan_offset(r,j)];
+    for (unsigned j = 0; j < Split<Bits, C::columns, C::size>::first; ++j) {
+        const unsigned sign = bits[Split<Bits, C::columns, C::size>::scan_offset(r,j)];
         for (unsigned m = 0; m < N; ++m) {
             for (unsigned p = 0; p < 5; ++p) {
                 const unsigned mask = sign & queries[m].planes[j][p];
