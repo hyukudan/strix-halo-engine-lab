@@ -13210,5 +13210,7 @@ if(STRIX_FAMILY_NEMOTRON_CASCADE3 AND TARGET strix_core AND TARGET strix_state)
     endif()
 endif()
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/tinyasr.cmake")
+
 # After every target exists.
 strix_check_kernel_scratch_manifest()
