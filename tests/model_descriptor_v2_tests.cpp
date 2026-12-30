@@ -1,3 +1,5 @@
+#include "strix/model_data/nemochonk_flash_422b.hpp"
+#include "strix/model_data/nemochonk_nano_95b.hpp"
 #include "strix/models/model_descriptor_v2.hpp"
 #include "strix/models/nemochonk/nano_screen_head_bind.hpp"
 #include "strix/qwen35/screen_head_rot_bind.hpp"
@@ -142,6 +144,40 @@ static_assert(find_builtin_geometry("qwen3.8-27b") == &kBuiltinGeometries[3]);
 static_assert(find_builtin_geometry("kimi-3.2-flash") == nullptr);
 static_assert(find_builtin_geometry("kimi-3.2-flash-fixture") == nullptr);
 static_assert(find_builtin_geometry("nonexistent-model") == nullptr);
+
+// Cross-check router_bias_space against generated model_data metadata (P1-4).
+static_assert(kNano95B.moe.router_bias_space == RouterBiasSpace::score);
+static_assert(kNano95B.moe.router_bias_space ==
+              router_bias_space_from_string(strix::model_data::nemochonk_nano_95b::params::moe::router_bias_space));
+static_assert(router_bias_space_name(kNano95B.moe.router_bias_space) ==
+              strix::model_data::nemochonk_nano_95b::params::moe::router_bias_space);
+static_assert(kFlash422B.moe.router_bias_space == RouterBiasSpace::logit);
+static_assert(kFlash422B.moe.router_bias_space ==
+              router_bias_space_from_string(strix::model_data::nemochonk_flash_422b::params::moe::router_bias_space));
+static_assert(router_bias_space_name(kFlash422B.moe.router_bias_space) ==
+              strix::model_data::nemochonk_flash_422b::params::moe::router_bias_space);
+static_assert(kDeepSeekV41.moe.router_bias_space == RouterBiasSpace::none);
+
+// Cross-check kernel header single-source admits(...) helpers (P1-4).
+static_assert(strix::core::iu4a4_gdp6::admits(12U, 128U, 64U, 3U, 4U));
+static_assert(strix::core::iu4a4_gdp6::admits(20U, 128U, 64U, 3U, 4U));
+static_assert(strix::core::iu4a4_gdp6::admits(24U, 128U, 64U, 3U, 4U));
+static_assert(strix::core::iu4a4_gdp6::admits(40U, 128U, 64U, 3U, 4U));
+static_assert(!strix::core::iu4a4_gdp6::admits(16U, 128U, 64U, 3U, 4U));
+static_assert(!strix::core::iu4a4_gdp6::admits(24U, 128U, 64U, 3U, 3U));
+static_assert(strix::hip::core::selected_pf::admits(16U, 1U, 256U));
+static_assert(!strix::hip::core::selected_pf::admits(8U, 1U, 256U));
+static_assert(!strix::hip::core::selected_pf::admits(16U, 2U, 256U));
+static_assert(!strix::hip::core::selected_pf::admits(16U, 1U, 512U));
+static_assert(strix::hip::core::regw::admits(512U, 4096U, 768U, 1U));
+static_assert(!strix::hip::core::regw::admits(512U, 4096U, 768U, 2U));
+static_assert(!strix::hip::core::regw::admits(65536U, 4096U, 768U, 1U));
+static_assert(!strix::hip::core::regw::admits(512U, 4000U, 768U, 1U));
+static_assert(strix::moe::w2_pair_detail::admits_shape(4096U, 768U, 10U));
+static_assert(strix::moe::w2_pair_detail::admits_shape(7168U, 1536U, 10U));
+static_assert(!strix::moe::w2_pair_detail::admits_shape(4128U, 768U, 10U));
+static_assert(!strix::moe::w2_pair_detail::admits_shape(4096U, 704U, 10U));
+static_assert(!strix::moe::w2_pair_detail::admits_shape(4096U, 768U, 65536U));
 
 // ---------------------------------------------------------------------------
 // 2. Built-in models on HIP gfx1151 — D1, D2, D3, D4, D5, D6, D9

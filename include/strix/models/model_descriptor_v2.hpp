@@ -1,6 +1,10 @@
 #pragma once
 
+#include "strix/core/iu4a4_gdp6_admit.hpp"
 #include "strix/core/screen_head_rot.hpp"
+#include "strix/hip/core/dsa_selected_pf.cuh"
+#include "strix/hip/core/moe_regw_pf.cuh"
+#include "strix/moe/w2_pair_packed.cuh"
 
 #include <array>
 #include <cstddef>
@@ -191,6 +195,27 @@ enum class RouterScoring : std::uint8_t {
     sqrt_softplus,
 };
 
+enum class RouterBiasSpace : std::uint8_t {
+    none = 0,
+    logit,
+    score,
+};
+
+[[nodiscard]] constexpr std::string_view router_bias_space_name(RouterBiasSpace space) noexcept {
+    switch (space) {
+        case RouterBiasSpace::none: return "none";
+        case RouterBiasSpace::logit: return "logit";
+        case RouterBiasSpace::score: return "score";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] constexpr RouterBiasSpace router_bias_space_from_string(std::string_view s) noexcept {
+    if (s == "logit") return RouterBiasSpace::logit;
+    if (s == "score") return RouterBiasSpace::score;
+    return RouterBiasSpace::none;
+}
+
 enum class ProfileTier : std::uint8_t {
     exact = 0,
     fast,
@@ -290,6 +315,7 @@ struct MoeGeometry {
     bool shortcut_moe = false;
     bool has_load_balancing_bias = false;
     RouterScoring router_scoring = RouterScoring::none;
+    RouterBiasSpace router_bias_space = RouterBiasSpace::none;
 
     [[nodiscard]] constexpr std::uint32_t w2_output_width(std::uint32_t model_hidden) const noexcept {
         return expert_latent_dim != 0U ? expert_latent_dim : model_hidden;
@@ -589,13 +615,6 @@ namespace detail {
 
 inline constexpr std::uint32_t kIu4A4Block = 128U;
 inline constexpr std::uint32_t kIu4A4MaxInputs = 131072U;
-inline constexpr std::uint32_t kMaxGridY = 65535U;
-inline constexpr std::uint32_t kDsaSelectedPfHeads = 16U;
-
-// Matches src/core/iu4a4_gdp6.hpp Layout<Heads>::supported().
-[[nodiscard]] constexpr bool is_supported_gdp6_heads(std::uint32_t local_heads) noexcept {
-    return local_heads == 12U || local_heads == 20U || local_heads == 24U || local_heads == 40U;
-}
 
 [[nodiscard]] constexpr std::uint32_t derive_local_heads(const ModelGeometry& d, const RuntimeShape& rt) noexcept {
     if (rt.local_heads != 0U) {
@@ -642,10 +661,10 @@ inline constexpr std::uint32_t kDsaSelectedPfHeads = 16U;
         return Status::no("moe_regw_pf requires MXFP4 B17 expert weights (planar MXFP4+E8M0 refused)");
     if (rt.effective_ep_world() != 1U)
         return Status::no("moe_regw_pf requires EP world_size == 1");
-    if (d.moe.num_experts > kMaxGridY)
+    if (d.moe.num_experts > hip::core::regw::max_experts)
         return Status::no("moe_regw_pf requires num_experts <= 65535");
     const std::uint32_t w2_out = d.moe.w2_output_width(d.dense.hidden_size);
-    if (d.moe.expert_hidden_dim % 256U != 0U || w2_out % 256U != 0U)
+    if (!hip::core::regw::admits(d.moe.num_experts, d.moe.expert_hidden_dim, w2_out, rt.effective_ep_world()))
         return Status::no("moe_regw_pf requires expert_hidden_dim and W2 output width divisible by 256");
     return Status::yes();
 }
@@ -660,12 +679,12 @@ inline constexpr std::uint32_t kDsaSelectedPfHeads = 16U;
         return Status::no("dsa_selected_pf requires FP8 E4M3 KV cache");
     if (d.attention.num_kv_heads != 1U)
         return Status::no("dsa_selected_pf requires MQA (num_kv_heads == 1)");
-    if (d.attention.head_dim != 256U)
+    if (d.attention.head_dim != hip::core::selected_pf::width)
         return Status::no("dsa_selected_pf requires head_dim == 256");
     const std::uint32_t local_heads = derive_local_heads(d, rt);
     if (local_heads == 0U)
         return Status::no("dsa_selected_pf requires valid local_heads (num_heads divisible by world_size)");
-    if (local_heads != kDsaSelectedPfHeads)
+    if (!hip::core::selected_pf::admits(local_heads, d.attention.num_kv_heads, d.attention.head_dim))
         return Status::no("dsa_selected_pf requires local_heads == 16 (kernel is fixed at 16 heads)");
     return Status::yes();
 }
@@ -684,12 +703,13 @@ inline constexpr std::uint32_t kDsaSelectedPfHeads = 16U;
         return Status::no("gdp6 requires n_qk_heads == n_v_heads");
     if (d.gdp.qk_head_dim != 128U || d.gdp.v_head_dim != 64U)
         return Status::no("gdp6 requires qk_head_dim == 128 and v_head_dim == 64");
-    if (d.gdp.num_householder != 3U || d.gdp.conv_kernel_size != 4U)
+    if (d.gdp.num_householder != 3U || d.gdp.conv_kernel_size != core::iu4a4_gdp6::kConvKernelSize)
         return Status::no("gdp6 requires 3 Householder reflections and conv_kernel_size == 4");
     const std::uint32_t local_gdp_heads = derive_local_gdp_heads(d, rt);
     if (local_gdp_heads == 0U)
         return Status::no("gdp6 requires valid local GDP head count (n_qk_heads divisible by world_size)");
-    if (!is_supported_gdp6_heads(local_gdp_heads))
+    if (!core::iu4a4_gdp6::admits(local_gdp_heads, d.gdp.qk_head_dim, d.gdp.v_head_dim,
+                                    d.gdp.num_householder, d.gdp.conv_kernel_size))
         return Status::no("gdp6 requires local head count in {12, 20, 24, 40}");
     const std::uint32_t stride = d.gdp.packed_head_stride_for(local_gdp_heads);
     if (stride == 0U || stride % 704U != 0U)
@@ -743,13 +763,14 @@ inline constexpr std::uint32_t kDsaSelectedPfHeads = 16U;
         return Status::no("w2_pair_packed requires MXFP4 B17 or planar MXFP4+E8M0 expert weights");
     if (!is_rdna_wave32(rt.backend) && !is_cuda(rt.backend))
         return Status::no("w2_pair_packed requires HIP RDNA wave32 or CUDA backend");
-    if (d.moe.top_k > kMaxGridY)
+    if (d.moe.top_k > moe::w2_pair_detail::max_slots)
         return Status::no("w2_pair_packed requires top_k <= 65535");
     const std::uint32_t mid = d.moe.expert_hidden_dim;
     const std::uint32_t width = d.moe.w2_output_width(d.dense.hidden_size);
-    if (mid % 32U != 0U || (mid > 4096U && mid != 7168U))
+    if (mid % moe::w2_pair_detail::k_block != 0U ||
+        (mid > moe::w2_pair_detail::max_mid_standard && mid != moe::w2_pair_detail::max_mid_wide))
         return Status::no("w2_pair_packed requires expert_hidden_dim % 32 == 0 and (<= 4096 or == 7168)");
-    if (width % 128U != 0U)
+    if (!moe::w2_pair_detail::admits_shape(mid, width, d.moe.top_k))
         return Status::no("w2_pair_packed requires W2 output width divisible by 128");
     return Status::yes();
 }
@@ -1022,6 +1043,7 @@ inline constexpr ModelGeometry kNano95B{
         .shortcut_moe = true,
         .has_load_balancing_bias = true,
         .router_scoring = RouterScoring::normalized_sigmoid,
+        .router_bias_space = RouterBiasSpace::score,
     },
     .residual = {
         .has_hyper_connections = true,
@@ -1080,6 +1102,7 @@ inline constexpr ModelGeometry kFlash422B{
         .shortcut_moe = true,
         .has_load_balancing_bias = true,
         .router_scoring = RouterScoring::normalized_sigmoid,
+        .router_bias_space = RouterBiasSpace::logit,
     },
     .residual = {
         .has_hyper_connections = true,

@@ -26,10 +26,18 @@ STRIX_REGW_HD constexpr Tile pack(moe::var16::Tile t) {
     return {t.first, static_cast<std::uint16_t>(t.expert), static_cast<std::uint16_t>(t.rows)};
 }
 
+inline constexpr unsigned max_experts = 65535U;
 inline constexpr unsigned max_slots = 196608;
+inline constexpr unsigned tile_align = 256U;
 constexpr bool admitted(unsigned experts, std::size_t slots) {
     // Grid Y is bounded by experts for F1-F6 and max_slots / 97 (2026) for F7.
-    return experts && experts <= 65535 && slots && slots <= max_slots;
+    return experts && experts <= max_experts && slots && slots <= max_slots;
+}
+constexpr bool admits(unsigned experts, unsigned expert_hidden_dim,
+                      unsigned w2_out, unsigned ep_world = 1U) noexcept {
+    return ep_world == 1U && experts && experts <= max_experts &&
+           expert_hidden_dim && expert_hidden_dim % tile_align == 0U &&
+           w2_out && w2_out % tile_align == 0U;
 }
 
 // F6/F7 hold 96/112 FP32 accumulators per lane. Relax the wave floor

@@ -4,6 +4,7 @@
 #include "iu4a4_rot.hpp"
 
 #include "iu4a4_projection_layout.hpp"
+#include "strix/core/iu4a4_gdp6_admit.hpp"
 
 #include <span>
 
@@ -37,13 +38,7 @@ struct Layout {
     static constexpr unsigned heads = Heads, key_width = K, value_width = V, reflections = R;
 
     static constexpr bool supported() {
-        if constexpr ((Heads != 12 && Heads != 20 && Heads != 24 && Heads != 40) || !K || !V || !R)
-            return false;
-        // Bound each factor before multiplying. Only beta/alpha may share a tile.
-        constexpr auto channels = std::uint64_t{K} + V + 1U;
-        constexpr auto copies = std::uint64_t{R} + 1U;
-        return channels <= 0xffffffffU / (Heads ? Heads : 1U) / copies &&
-               Heads * K % 16U == 0 && Heads * V % 16U == 0 && Heads * copies % 16U == 0;
+        return admits_heads(Heads, K, V, R);
     }
     static constexpr unsigned rows = supported() ? Heads * (K + V + 1U) * (R + 1U) : 0U;
     static constexpr unsigned tiles = rows / 16U;
