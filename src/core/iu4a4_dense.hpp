@@ -670,9 +670,9 @@ __global__ __launch_bounds__(256) void gemm_kernel(Weights w, Act a, Cols cols, 
         for (unsigned j = 0; j < kTm; ++j)
 #pragma unroll
             for (unsigned e = 0; e < 8U; ++e) acc[i][j][e] = 0.0F;
-    [[maybe_unused]] const I8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
-    [[maybe_unused]] I2 wa[kTw], xa[kTm], wb[kTw], xb[kTm];  // fragment sets in ping-pong (named: no ring copies)
-    [[maybe_unused]] const auto mma = [&](const I2 (&wd)[kTw], const I2 (&xd)[kTm], I8 (&c)[kTw][kTm], bool first) __attribute__((always_inline)) {
+    const I8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
+    I2 wa[kTw], xa[kTm], wb[kTw], xb[kTm];  // fragment sets in ping-pong (named: no ring copies)
+    const auto mma = [&](const I2 (&wd)[kTw], const I2 (&xd)[kTm], I8 (&c)[kTw][kTm], bool first) __attribute__((always_inline)) {
 #pragma unroll
         for (unsigned i = 0; i < kTw; ++i)
 #pragma unroll
@@ -686,50 +686,55 @@ __global__ __launch_bounds__(256) void gemm_kernel(Weights w, Act a, Cols cols, 
         const bool more = b + 1U < blocks;
         if (more) fetch(b + 1U);
         if (live) {
-            if constexpr (GroupA == 64U) {
-                block_dot<GroupA>(lds + (b & 1U) * kBlockBytes, wn, wm, l16, hi, acc);
-            } else {
-                constexpr unsigned kGroups = rot::kBlock / GroupA;
-                const I2* wl = reinterpret_cast<const I2*>(lds + (b & 1U) * kBlockBytes + wn * (kTw * 128U) + l16 * 8U);
-                const I2* xl = reinterpret_cast<const I2*>(lds + (b & 1U) * kBlockBytes + 1024U + wm * (kTm * 128U) + l16 * 8U);
-                const auto load = [&](unsigned k, I2 (&wd)[kTw], I2 (&xd)[kTm]) __attribute__((always_inline)) {
+            constexpr unsigned kGroups = rot::kBlock / GroupA;
+            constexpr unsigned kUnitsPerGroup = GroupA / 16U;
+            static_assert(kUnitsPerGroup == 2U || kUnitsPerGroup == 4U, "expected 2 or 4 K16 units per group");
+            const I2* wl = reinterpret_cast<const I2*>(lds + (b & 1U) * kBlockBytes + wn * (kTw * 128U) + l16 * 8U);
+            const I2* xl = reinterpret_cast<const I2*>(lds + (b & 1U) * kBlockBytes + 1024U + wm * (kTm * 128U) + l16 * 8U);
+            const auto load = [&](unsigned k, I2 (&wd)[kTw], I2 (&xd)[kTm]) __attribute__((always_inline)) {
 #pragma unroll
-                    for (unsigned i = 0; i < kTw; ++i) wd[i] = wl[(k * kUnitBytes + i * 128U) / 8U];
+                for (unsigned i = 0; i < kTw; ++i) wd[i] = wl[(k * kUnitBytes + i * 128U) / 8U];
 #pragma unroll
-                    for (unsigned j = 0; j < kTm; ++j) xd[j] = xl[(k * kUnitBytes + j * 128U) / 8U];
-                };
-                const std::uint8_t* sd = lds + (b & 1U) * kBlockBytes + kCodeBytes;
-                std::uint32_t ub[kTm];
+                for (unsigned j = 0; j < kTm; ++j) xd[j] = xl[(k * kUnitBytes + j * 128U) / 8U];
+            };
+            const std::uint8_t* sd = lds + (b & 1U) * kBlockBytes + kCodeBytes;
+            std::uint32_t ub[kTm];
 #pragma unroll
-                for (unsigned j = 0; j < kTm; ++j) ub[j] = reinterpret_cast<const std::uint32_t*>(sd + 512U + (wm * kTm + j) * 64U)[l16];
-                I8 t[kTw][kTm];
-                load(0U, wa, xa);
+            for (unsigned j = 0; j < kTm; ++j) ub[j] = reinterpret_cast<const std::uint32_t*>(sd + 512U + (wm * kTm + j) * 64U)[l16];
+            I8 t[kTw][kTm];
+            load(0U, wa, xa);
 #pragma unroll
-                for (unsigned g = 0; g < kGroups; ++g) {
-                    I8 c[kTw][kTm];
-                    load(2U * g + 1U, wb, xb);
-                    mma(wa, xa, c, true);
-                    if (g + 1U < kGroups) load(2U * g + 2U, wa, xa);
-                    mma(wb, xb, c, false);
+            for (unsigned g = 0; g < kGroups; ++g) {
+                I8 c[kTw][kTm];
 #pragma unroll
-                    for (unsigned j = 0; j < kTm; ++j) {
-                        const int ug = static_cast<int>((ub[j] >> (8U * g)) & 255U);
-#pragma unroll
-                        for (unsigned i = 0; i < kTw; ++i)
-#pragma unroll
-                            for (unsigned e = 0; e < 8U; ++e) t[i][j][e] = g == 0U ? __mul24(ug, c[i][j][e]) : __mul24(ug, c[i][j][e]) + t[i][j][e];
+                for (unsigned u = 0; u < kUnitsPerGroup; ++u) {
+                    const unsigned k = kUnitsPerGroup * g + u;
+                    if ((u & 1U) == 0U) {
+                        load(k + 1U, wb, xb);
+                        mma(wa, xa, c, u == 0U);
+                    } else {
+                        if (k + 1U < 8U) load(k + 1U, wa, xa);
+                        mma(wb, xb, c, false);
                     }
                 }
 #pragma unroll
-                for (unsigned i = 0; i < kTw; ++i) {
-                    const F4* sb = reinterpret_cast<const F4*>(sd + (wn * kTw + i) * 64U + hi * 32U);
-                    const F4 s0 = sb[0], s1 = sb[1];
+                for (unsigned j = 0; j < kTm; ++j) {
+                    const int ug = static_cast<int>((ub[j] >> (8U * g)) & 255U);
 #pragma unroll
-                    for (unsigned j = 0; j < kTm; ++j)
+                    for (unsigned i = 0; i < kTw; ++i)
 #pragma unroll
-                        for (unsigned e = 0; e < 8U; ++e)
-                            acc[i][j][e] = __builtin_fmaf(static_cast<float>(t[i][j][e]), e < 4U ? s0[e] : s1[e - 4U], acc[i][j][e]);
+                        for (unsigned e = 0; e < 8U; ++e) t[i][j][e] = g == 0U ? __mul24(ug, c[i][j][e]) : __mul24(ug, c[i][j][e]) + t[i][j][e];
                 }
+            }
+#pragma unroll
+            for (unsigned i = 0; i < kTw; ++i) {
+                const F4* sb = reinterpret_cast<const F4*>(sd + (wn * kTw + i) * 64U + hi * 32U);
+                const F4 s0 = sb[0], s1 = sb[1];
+#pragma unroll
+                for (unsigned j = 0; j < kTm; ++j)
+#pragma unroll
+                    for (unsigned e = 0; e < 8U; ++e)
+                        acc[i][j][e] = __builtin_fmaf(static_cast<float>(t[i][j][e]), e < 4U ? s0[e] : s1[e - 4U], acc[i][j][e]);
             }
         }
         if (more) put((b + 1U) & 1U);
