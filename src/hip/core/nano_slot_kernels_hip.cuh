@@ -731,7 +731,7 @@ __device__ __forceinline__ void b17_compact_dedup_dispatch(
 }
 
 template <int RPB = 4, int MAX_T = 8>
-__global__ void moe_mxfp4_soa_up_compact_dedup128_kernel(const std::uint8_t *__restrict__ up_exps,
+__global__ __launch_bounds__(RPB * 32) void moe_mxfp4_soa_up_compact_dedup128_kernel(const std::uint8_t *__restrict__ up_exps,
                                                          const unsigned *__restrict__ d_uniq_eid,
                                                          const std::uint64_t *__restrict__ d_uniq_mask,
                                                          const unsigned *__restrict__ d_uniq_count,
@@ -786,7 +786,7 @@ __global__ void moe_mxfp4_soa_up_compact_dedup128_kernel(const std::uint8_t *__r
 }
 
 template <int RPB = 4, int MAX_T = 8>
-__global__ void moe_mxfp4_soa_down_compact_dedup128_kernel(const std::uint8_t *__restrict__ dn_exps,
+__global__ __launch_bounds__(RPB * 32) void moe_mxfp4_soa_down_compact_dedup128_kernel(const std::uint8_t *__restrict__ dn_exps,
                                                            const unsigned *__restrict__ d_uniq_eid,
                                                            const std::uint64_t *__restrict__ d_uniq_mask,
                                                            const unsigned *__restrict__ d_uniq_count,
@@ -838,7 +838,7 @@ __global__ void moe_mxfp4_soa_down_compact_dedup128_kernel(const std::uint8_t *_
 }
 
 template <int RPB = 4, int MAX_T = 8>
-__global__ void moe_b17_up_compact_dedup128_kernel(const std::uint8_t *__restrict__ up_exps,
+__global__ __launch_bounds__(RPB * 32) void moe_b17_up_compact_dedup128_kernel(const std::uint8_t *__restrict__ up_exps,
                                                    const unsigned *__restrict__ d_uniq_eid,
                                                    const std::uint64_t *__restrict__ d_uniq_mask,
                                                    const unsigned *__restrict__ d_uniq_count,
@@ -889,7 +889,7 @@ __global__ void moe_b17_up_compact_dedup128_kernel(const std::uint8_t *__restric
 }
 
 template <int RPB = 4, int MAX_T = 8>
-__global__ void moe_b17_down_compact_dedup128_kernel(const std::uint8_t *__restrict__ dn_exps,
+__global__ __launch_bounds__(RPB * 32) void moe_b17_down_compact_dedup128_kernel(const std::uint8_t *__restrict__ dn_exps,
                                                      const unsigned *__restrict__ d_uniq_eid,
                                                      const std::uint64_t *__restrict__ d_uniq_mask,
                                                      const unsigned *__restrict__ d_uniq_count,
