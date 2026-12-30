@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -213,6 +214,129 @@ inline void validate_drafts(std::string_view profile, unsigned slots, unsigned d
         throw std::invalid_argument("multiple requests support --mtp-draft 0 or 1");
     if (profile == "exact" && slots > (depth ? 4U : 8U))
         throw std::invalid_argument("--profile exact requires concurrent batch rows <= 8");
+}
+
+// Unified full-width solo-compute launch predicates shared by CLI and HTTP.
+constexpr bool full_width_solo_compute(bool prefill_is_tp2, bool has_full_width_weights) noexcept {
+    return !prefill_is_tp2 && has_full_width_weights;
+}
+
+struct FullWidthSoloDefaults {
+    bool dsa_topk_flag = false;
+    bool dsa_topk = false;
+    bool dsa_selected_64 = false;
+    bool moe_regw = false;
+    bool moe_regw_fast_up16 = false;
+};
+
+inline FullWidthSoloDefaults resolve_full_width_solo_defaults(
+    std::string_view profile,
+    bool gfx1151_wave32,
+    bool full_width_solo,
+    unsigned concurrency,
+    unsigned ctx,
+    unsigned idx_top_k,
+    unsigned local_attn_heads,
+    unsigned head_dim,
+    bool attn_scalar_override) {
+    FullWidthSoloDefaults out{};
+    const bool turbo_gfx1151 = (profile == "turbo") && gfx1151_wave32;
+    const bool dsa_topk_default = turbo_gfx1151 && full_width_solo && concurrency == 1U &&
+        local_attn_heads == 16U && head_dim == 256U && !attn_scalar_override;
+    if (envcfg::flag("STRIX_NANO_DSA_TOPK", dsa_topk_default, EnvFlagMatch::exact)) {
+        out.dsa_topk_flag = true;
+        out.dsa_topk = ctx > idx_top_k;
+        if (out.dsa_topk && (profile == "exact" || !full_width_solo || concurrency != 1U ||
+            local_attn_heads != 16U || head_dim != 256U || !gfx1151_wave32 ||
+            attn_scalar_override)) {
+            throw std::invalid_argument(
+                "STRIX_NANO_DSA_TOPK requires non-exact single-stream, full-width gfx1151 wave32 WMMA 16x256 prefill");
+        }
+    }
+    out.dsa_selected_64 = out.dsa_topk && envcfg::nano_dsa_selected_64(turbo_gfx1151);
+    out.moe_regw = envcfg::flag("STRIX_NANO_MOE_REGW",
+        turbo_gfx1151 && full_width_solo, EnvFlagMatch::exact);
+    out.moe_regw_fast_up16 = profile != "exact" &&
+        envcfg::flag("STRIX_NANO_MOE_REGW_FAST_UP16", profile == "turbo", EnvFlagMatch::exact);
+    if (out.moe_regw && profile == "exact")
+        throw std::invalid_argument("STRIX_NANO_MOE_REGW is unqualified for --profile exact");
+    return out;
+}
+
+constexpr bool regw_store_admitted(bool moe_regw, bool full_width_solo, bool rw_admits) noexcept {
+    return moe_regw && full_width_solo && rw_admits;
+}
+
+constexpr bool w2_pair_sparse_eligible(bool decode_is_solo, unsigned concurrency,
+                                       bool full_width_solo, bool tp2_moe) noexcept {
+    return decode_is_solo && concurrency == 1U && full_width_solo && !tp2_moe;
+}
+
+constexpr bool rot_head_auto_enable(bool device_supported, bool rot_shape, bool full_width_solo,
+                                    std::string_view profile, unsigned concurrency,
+                                    bool head_is_iu4, bool use_external,
+                                    unsigned mtp_draft, unsigned rot_max_drafts) noexcept {
+    return device_supported && rot_shape && full_width_solo && profile == "turbo" &&
+           concurrency == 1U && head_is_iu4 && !use_external && mtp_draft <= rot_max_drafts;
+}
+
+// Shared ring prefill identity hash (FNV-1a 64-bit, matches strix::pair::layers::fnv).
+struct RingIdentityInput {
+    unsigned n_layers = 0U;
+    unsigned hidden = 0U;
+    unsigned experts = 0U;
+    std::string_view profile;
+    std::string_view dense_fmt;
+    std::string_view head_fmt;
+    std::string_view iu4a4_group_mode;
+    bool split_kv = false;
+    bool skip_indexer = false;
+    bool dsa_topk = false;
+    bool dsa_selected_64 = false;
+    bool moe_regw = false;
+    bool moe_regw_fast_up16 = false;
+    bool use_mtp = false;
+    unsigned window = 0U;
+    std::uint64_t seq = 0U;
+};
+
+inline std::uint64_t ring_fnv(std::uint64_t hash, std::string_view text) noexcept {
+    for (const auto c : text) {
+        hash ^= static_cast<unsigned char>(c);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+inline std::uint64_t ring_fnv(std::uint64_t hash, std::span<const std::uint32_t> values) noexcept {
+    for (const auto v : values) {
+        hash ^= v;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+inline std::uint64_t compute_ring_identity(const RingIdentityInput& in,
+                                           std::span<const std::uint32_t> prompt) {
+    const std::string ring_spec =
+        "nano-ring|L=" + std::to_string(in.n_layers) +
+        "|H=" + std::to_string(in.hidden) +
+        "|E=" + std::to_string(in.experts) +
+        "|prof=" + std::string(in.profile) +
+        "|dfmt=" + std::string(in.dense_fmt) +
+        "|hfmt=" + std::string(in.head_fmt) +
+        "|iu4a4_grp=" + std::string(in.iu4a4_group_mode) +
+        "|split_kv=" + std::to_string(in.split_kv ? 1 : 0) +
+        "|skip_idx=" + std::to_string(in.skip_indexer ? 1 : 0) +
+        "|dsa_topk=" + std::to_string(in.dsa_topk ? 1 : 0) +
+        "|dsa_sel64=" + std::to_string(in.dsa_selected_64 ? 1 : 0) +
+        "|moe_regw=" + std::to_string(in.moe_regw ? 1 : 0) +
+        "|moe_regw_f16=" + std::to_string(in.moe_regw_fast_up16 ? 1 : 0) +
+        "|mtp=" + std::to_string(in.use_mtp ? 1 : 0) +
+        "|W=" + std::to_string(in.window) +
+        "|P=" + std::to_string(prompt.size()) +
+        "|seq=" + std::to_string(in.seq);
+    return ring_fnv(ring_fnv(14695981039346656037ULL, ring_spec), prompt);
 }
 
 } // namespace strix::nemochonk::nano_launch

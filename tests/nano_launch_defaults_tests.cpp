@@ -301,4 +301,37 @@ int main() {
     rejects([] { split_kv("exact", "off", true); });
     assert(split_kv("fast", "yes", false));
     rejects([] { split_kv("fast", "invalid", false); });
+
+    static_assert(full_width_solo_compute(false, true));
+    static_assert(!full_width_solo_compute(true, true));
+    static_assert(!full_width_solo_compute(false, false));
+    static_assert(regw_store_admitted(true, true, true));
+    static_assert(!regw_store_admitted(true, true, false));
+    static_assert(!regw_store_admitted(true, false, true));
+    static_assert(w2_pair_sparse_eligible(true, 1, true, false));
+    static_assert(!w2_pair_sparse_eligible(false, 1, true, false));
+    static_assert(!w2_pair_sparse_eligible(true, 2, true, false));
+    static_assert(!w2_pair_sparse_eligible(true, 1, false, false));
+    static_assert(!w2_pair_sparse_eligible(true, 1, true, true));
+    static_assert(rot_head_auto_enable(true, true, true, "turbo", 1, true, false, 1, 7));
+    static_assert(!rot_head_auto_enable(true, true, false, "turbo", 1, true, false, 1, 7));
+    static_assert(!rot_head_auto_enable(true, true, true, "turbo", 1, true, false, 8, 7));
+
+    {
+        const std::uint32_t prompt[3] = {1U, 2U, 3U};
+        RingIdentityInput base{};
+        base.n_layers = 40; base.hidden = 3072; base.experts = 256;
+        base.profile = "turbo"; base.dense_fmt = "bf16"; base.head_fmt = "bf16";
+        base.iu4a4_group_mode = "g64"; base.window = 2048; base.seq = 1;
+        const auto h0 = compute_ring_identity(base, prompt);
+        assert(h0 != 0);
+        auto b1 = base; b1.dsa_topk = true;
+        auto b2 = base; b2.dsa_selected_64 = true;
+        auto b3 = base; b3.moe_regw = true;
+        auto b4 = base; b4.moe_regw_fast_up16 = true;
+        assert(compute_ring_identity(b1, prompt) != h0);
+        assert(compute_ring_identity(b2, prompt) != h0);
+        assert(compute_ring_identity(b3, prompt) != h0);
+        assert(compute_ring_identity(b4, prompt) != h0);
+    }
 }
