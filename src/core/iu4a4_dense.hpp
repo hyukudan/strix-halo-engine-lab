@@ -226,8 +226,9 @@ template <bool Rows>
 __device__ __forceinline__ std::size_t u_offset(unsigned blk, unsigned row, unsigned mp, unsigned in) {
     return Rows ? std::size_t(row) * (in / rot::kBlock) + blk : std::size_t(blk) * mp + row;
 }
-template <bool Rows>
-__global__ __launch_bounds__(256) void quantise_kernel(const float* __restrict__ x, unsigned x_stride, Act a) {
+template <bool Rows, unsigned GroupA = rot::kGroupA>
+__global__ __launch_bounds__(256) void quantise_kernel(const float* __restrict__ x, unsigned x_stride, Act a, float clip = 1.0f) {
+    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
 #pragma clang fp contract(off)
     const unsigned lane = threadIdx.x & 31U, row = blockIdx.x * 8U + (threadIdx.x >> 5U);
     const unsigned mp = padded_rows(a.rows), in = a.in, blocks = in / rot::kBlock, steps = (blocks + 1U) / 2U;
@@ -281,10 +282,11 @@ __global__ __launch_bounds__(256) void quantise_kernel(const float* __restrict__
         for (unsigned j = 0; j < 8U; ++j) amax = fmax_(amax, a4_tiles::fabs_(v[j]));
         amax = fmax_(amax, __shfl_xor(amax, 1, 32));
         amax = fmax_(amax, __shfl_xor(amax, 2, 32));
-        if constexpr (rot::kGroupA == 64U) amax = fmax_(amax, __shfl_xor(amax, 4, 32));
+        if constexpr (GroupA == 64U) amax = fmax_(amax, __shfl_xor(amax, 4, 32));
+        const float eff_amax = (clip == 1.0f) ? amax : (amax * clip);
         int ug = 1;
-        if (coded && amax > 0.0f) {
-            const float q = amax / (7.0f * base);
+        if (coded && eff_amax > 0.0f) {
+            const float q = eff_amax / (7.0f * base);
             ug = q >= static_cast<float>(rot::kUMax) ? rot::kUMax : static_cast<int>(::ceilf(q));
             ug = ug < 1 ? 1 : ug;
         }
@@ -295,15 +297,16 @@ __global__ __launch_bounds__(256) void quantise_kernel(const float* __restrict__
             packed |= (static_cast<std::uint32_t>(code) & 15U) << (4U * j);
         }
         const unsigned hb = lane & 16U;
-#if STRIX_HIP_IU4A4_GROUP64
-        const std::uint32_t uw = static_cast<std::uint32_t>(__shfl(ug, int(hb), 32)) |
-                                 static_cast<std::uint32_t>(__shfl(ug, int(hb + 8U), 32)) << 8U;
-#else
-        const std::uint32_t uw = static_cast<std::uint32_t>(__shfl(ug, int(hb), 32)) |
-                                 static_cast<std::uint32_t>(__shfl(ug, int(hb + 4U), 32)) << 8U |
-                                 static_cast<std::uint32_t>(__shfl(ug, int(hb + 8U), 32)) << 16U |
-                                 static_cast<std::uint32_t>(__shfl(ug, int(hb + 12U), 32)) << 24U;
-#endif
+        std::uint32_t uw = 0U;
+        if constexpr (GroupA == 64U) {
+            uw = static_cast<std::uint32_t>(__shfl(ug, int(hb), 32)) |
+                 static_cast<std::uint32_t>(__shfl(ug, int(hb + 8U), 32)) << 8U;
+        } else {
+            uw = static_cast<std::uint32_t>(__shfl(ug, int(hb), 32)) |
+                 static_cast<std::uint32_t>(__shfl(ug, int(hb + 4U), 32)) << 8U |
+                 static_cast<std::uint32_t>(__shfl(ug, int(hb + 8U), 32)) << 16U |
+                 static_cast<std::uint32_t>(__shfl(ug, int(hb + 12U), 32)) << 24U;
+        }
         if (blk < blocks) {
             const unsigned k0 = blk * rot::kBlock + sub * 8U;
             *reinterpret_cast<std::uint32_t*>(a.codes + code_offset<Rows>(k0, row, mp, in)) = packed;
@@ -327,9 +330,10 @@ inline constexpr unsigned kWaveSteps = kFullSteps, kWaveInputs = kWaveSteps * 2U
 struct Ident {
     __device__ __forceinline__ static float apply(float a, float) { return a; }
 };
-template <class F, bool Rows, unsigned Waves = 8U, unsigned kSteps = kFullSteps>
-__device__ __forceinline__ void quantise_cta_row(const float* __restrict__ x0, const float* __restrict__ x1, unsigned x_stride, Act a) {
+template <class F, bool Rows, unsigned Waves = 8U, unsigned kSteps = kFullSteps, unsigned GroupA = rot::kGroupA>
+__device__ __forceinline__ void quantise_cta_row(const float* __restrict__ x0, const float* __restrict__ x1, unsigned x_stride, Act a, float clip = 1.0f) {
 #pragma clang fp contract(off)
+    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
     static_assert(Waves == 8U || Waves == 1U, "8 waves per row (CTA form) or one (wave-row form)");
     static_assert((Waves == 8U && kSteps == kCompactSteps) || kSteps == kShortSteps || kSteps == kFullSteps);
     const unsigned lane = threadIdx.x & 31U;
@@ -403,10 +407,11 @@ __device__ __forceinline__ void quantise_cta_row(const float* __restrict__ x0, c
         for (unsigned j = 0; j < 8U; ++j) amax = fmax_(amax, a4_tiles::fabs_(v[q][j]));
         amax = fmax_(amax, __shfl_xor(amax, 1, 32));
         amax = fmax_(amax, __shfl_xor(amax, 2, 32));
-        if constexpr (rot::kGroupA == 64U) amax = fmax_(amax, __shfl_xor(amax, 4, 32));
+        if constexpr (GroupA == 64U) amax = fmax_(amax, __shfl_xor(amax, 4, 32));
+        const float eff_amax = (clip == 1.0f) ? amax : (amax * clip);
         int ug = 1;
-        if (coded && amax > 0.0f) {
-            const float qq = amax / (7.0f * base);
+        if (coded && eff_amax > 0.0f) {
+            const float qq = eff_amax / (7.0f * base);
             ug = qq >= static_cast<float>(rot::kUMax) ? rot::kUMax : static_cast<int>(::ceilf(qq));
             ug = ug < 1 ? 1 : ug;
         }
@@ -418,32 +423,33 @@ __device__ __forceinline__ void quantise_cta_row(const float* __restrict__ x0, c
             packed |= (static_cast<std::uint32_t>(code) & 15U) << (4U * j);
         }
         const unsigned hb = lane & 16U;
-#if STRIX_HIP_IU4A4_GROUP64
-        const std::uint32_t uw = static_cast<std::uint32_t>(__shfl(ug, int(hb), 32)) |
-                                 static_cast<std::uint32_t>(__shfl(ug, int(hb + 8U), 32)) << 8U;
-#else
-        const std::uint32_t uw = static_cast<std::uint32_t>(__shfl(ug, int(hb), 32)) |
-                                 static_cast<std::uint32_t>(__shfl(ug, int(hb + 4U), 32)) << 8U |
-                                 static_cast<std::uint32_t>(__shfl(ug, int(hb + 8U), 32)) << 16U |
-                                 static_cast<std::uint32_t>(__shfl(ug, int(hb + 12U), 32)) << 24U;
-#endif
+        std::uint32_t uw = 0U;
+        if constexpr (GroupA == 64U) {
+            uw = static_cast<std::uint32_t>(__shfl(ug, int(hb), 32)) |
+                 static_cast<std::uint32_t>(__shfl(ug, int(hb + 8U), 32)) << 8U;
+        } else {
+            uw = static_cast<std::uint32_t>(__shfl(ug, int(hb), 32)) |
+                 static_cast<std::uint32_t>(__shfl(ug, int(hb + 4U), 32)) << 8U |
+                 static_cast<std::uint32_t>(__shfl(ug, int(hb + 8U), 32)) << 16U |
+                 static_cast<std::uint32_t>(__shfl(ug, int(hb + 12U), 32)) << 24U;
+        }
         if (blk < blocks) {
             *reinterpret_cast<std::uint32_t*>(a.codes + code_offset<Rows>(blk * rot::kBlock + sub * 8U, row, mp, a.in)) = packed;
             if (sub == 0U) a.u[u_offset<Rows>(blk, row, mp, a.in)] = uw;
         }
     }
 }
-template <class F, bool Rows, unsigned Waves = 8U, unsigned kSteps = kFullSteps>
-__global__ __launch_bounds__(256) void quantise_cta_kernel(const float* __restrict__ x0, const float* __restrict__ x1, unsigned x_stride, Act a) {
-    quantise_cta_row<F, Rows, Waves, kSteps>(x0, x1, x_stride, a);
+template <class F, bool Rows, unsigned Waves = 8U, unsigned kSteps = kFullSteps, unsigned GroupA = rot::kGroupA>
+__global__ __launch_bounds__(256) void quantise_cta_kernel(const float* __restrict__ x0, const float* __restrict__ x1, unsigned x_stride, Act a, float clip = 1.0f) {
+    quantise_cta_row<F, Rows, Waves, kSteps, GroupA>(x0, x1, x_stride, a, clip);
 }
 // Verdict-gated form: the launch stores nothing when *verdict != 0. The word must not change during the launch (every
 // wave reads the same value before the first barrier).
-template <class F, bool Rows, unsigned Waves = 8U, unsigned kSteps = kFullSteps>
+template <class F, bool Rows, unsigned Waves = 8U, unsigned kSteps = kFullSteps, unsigned GroupA = rot::kGroupA>
 __global__ __launch_bounds__(256) void quantise_cta_gated_kernel(const unsigned* __restrict__ verdict, const float* __restrict__ x0,
-                                                                 const float* __restrict__ x1, unsigned x_stride, Act a) {
+                                                                 const float* __restrict__ x1, unsigned x_stride, Act a, float clip = 1.0f) {
     if (*verdict != 0U) return;
-    quantise_cta_row<F, Rows, Waves, kSteps>(x0, x1, x_stride, a);
+    quantise_cta_row<F, Rows, Waves, kSteps, GroupA>(x0, x1, x_stride, a, clip);
 }
 
 // Each aligned group of 16 lanes owns one (column, block). Tail groups retire together.
@@ -497,83 +503,86 @@ static_assert(kCtaTilesN == 8U && kCtaTilesM == 8U, "a staged unit holds 8 W til
 // one W tile) changes its schedule to 396 B of scratch (12 / 16 B inline), while the fold alone reorders both kernels;
 // this body inside the dense launch loses its one-unit-ahead fragment loads (256 VGPRs, 7 spills). Keep the two
 // bodies' arithmetic statement for statement equal (the fixtures compare both against iu4a4_rot::dot bit for bit).
+template <unsigned GroupA = rot::kGroupA>
 __device__ __forceinline__ void block_dot(const std::uint8_t* buf, unsigned wn, unsigned wm, unsigned l16, unsigned hi, float (&acc)[kTw][kTm][8]) {
+    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
+    constexpr unsigned kGroups = rot::kBlock / GroupA;
     const I2* wl = reinterpret_cast<const I2*>(buf + wn * (kTw * 128U) + l16 * 8U);
     const I2* xl = reinterpret_cast<const I2*>(buf + 1024U + wm * (kTm * 128U) + l16 * 8U);
     const std::uint8_t* sd = buf + kCodeBytes;
     std::uint32_t ub[kTm];
 #pragma unroll
     for (unsigned j = 0; j < kTm; ++j) ub[j] = reinterpret_cast<const std::uint32_t*>(sd + 512U + (wm * kTm + j) * 64U)[l16];
-#if STRIX_HIP_IU4A4_GROUP64
-    // Finish one weight tile at a time to bound live registers over four K16 units.
+    if constexpr (GroupA == 64U) {
+        // Finish one weight tile at a time to bound live registers over four K16 units.
 #pragma unroll
-    for (unsigned i = 0; i < kTw; ++i) {
-        I8 t[kTm];
+        for (unsigned i = 0; i < kTw; ++i) {
+            I8 t[kTm];
 #pragma unroll
-        for (unsigned g = 0; g < rot::kGroupsPerBlock; ++g) {
-            I8 c[kTm] = {};
+            for (unsigned g = 0; g < kGroups; ++g) {
+                I8 c[kTm] = {};
 #pragma unroll
-            for (unsigned u = 0; u < 4U; ++u) {
-                const unsigned offset = (4U * g + u) * kUnitBytes;
-                const I2 w = wl[(offset + i * 128U) / 8U];
+                for (unsigned u = 0; u < 4U; ++u) {
+                    const unsigned offset = (4U * g + u) * kUnitBytes;
+                    const I2 w = wl[(offset + i * 128U) / 8U];
+#pragma unroll
+                    for (unsigned j = 0; j < kTm; ++j) {
+                        const I2 x = xl[(offset + j * 128U) / 8U];
+                        c[j] = STRIX_HIP_WMMA_IU4(true, w, true, x, c[j], false);
+                    }
+                }
 #pragma unroll
                 for (unsigned j = 0; j < kTm; ++j) {
-                    const I2 x = xl[(offset + j * 128U) / 8U];
-                    c[j] = STRIX_HIP_WMMA_IU4(true, w, true, x, c[j], false);
+                    const int ug = static_cast<int>((ub[j] >> (8U * g)) & 255U);
+#pragma unroll
+                    for (unsigned e = 0; e < 8U; ++e) t[j][e] = __mul24(ug, c[j][e]) + (g ? t[j][e] : 0);
                 }
+            }
+            const F4* sb = reinterpret_cast<const F4*>(sd + (wn * kTw + i) * 64U + hi * 32U);
+#pragma unroll
+            for (unsigned j = 0; j < kTm; ++j)
+#pragma unroll
+                for (unsigned e = 0; e < 8U; ++e)
+                    acc[i][j][e] = __builtin_fmaf(static_cast<float>(t[j][e]), sb[e / 4U][e % 4U], acc[i][j][e]);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+    } else {
+        I8 t[kTw][kTm];
+        const I8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (unsigned g = 0; g < kGroups; ++g) {
+            I2 w0[kTw], w1[kTw];
+#pragma unroll
+            for (unsigned i = 0; i < kTw; ++i) {
+                w0[i] = wl[((2U * g) * kUnitBytes + i * 128U) / 8U];
+                w1[i] = wl[((2U * g + 1U) * kUnitBytes + i * 128U) / 8U];
             }
 #pragma unroll
             for (unsigned j = 0; j < kTm; ++j) {
+                const I2 x0 = xl[((2U * g) * kUnitBytes + j * 128U) / 8U], x1 = xl[((2U * g + 1U) * kUnitBytes + j * 128U) / 8U];
+                I8 c[kTw];
+#pragma unroll
+                for (unsigned i = 0; i < kTw; ++i) c[i] = STRIX_HIP_WMMA_IU4(true, w0[i], true, x0, zero, false);
+#pragma unroll
+                for (unsigned i = 0; i < kTw; ++i) c[i] = STRIX_HIP_WMMA_IU4(true, w1[i], true, x1, c[i], false);
                 const int ug = static_cast<int>((ub[j] >> (8U * g)) & 255U);
 #pragma unroll
-                for (unsigned e = 0; e < 8U; ++e) t[j][e] = __mul24(ug, c[j][e]) + (g ? t[j][e] : 0);
+                for (unsigned i = 0; i < kTw; ++i)
+#pragma unroll
+                    for (unsigned e = 0; e < 8U; ++e) t[i][j][e] = g == 0U ? __mul24(ug, c[i][e]) : __mul24(ug, c[i][e]) + t[i][j][e];
             }
         }
-        const F4* sb = reinterpret_cast<const F4*>(sd + (wn * kTw + i) * 64U + hi * 32U);
-#pragma unroll
-        for (unsigned j = 0; j < kTm; ++j)
-#pragma unroll
-            for (unsigned e = 0; e < 8U; ++e)
-                acc[i][j][e] = __builtin_fmaf(static_cast<float>(t[j][e]), sb[e / 4U][e % 4U], acc[i][j][e]);
-        __builtin_amdgcn_sched_barrier(0);
-    }
-#else
-    I8 t[kTw][kTm];
-    const I8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-    for (unsigned g = 0; g < rot::kGroupsPerBlock; ++g) {
-        I2 w0[kTw], w1[kTw];
 #pragma unroll
         for (unsigned i = 0; i < kTw; ++i) {
-            w0[i] = wl[((2U * g) * kUnitBytes + i * 128U) / 8U];
-            w1[i] = wl[((2U * g + 1U) * kUnitBytes + i * 128U) / 8U];
-        }
+            const F4* sb = reinterpret_cast<const F4*>(sd + (wn * kTw + i) * 64U + hi * 32U);
+            const F4 s0 = sb[0], s1 = sb[1];
 #pragma unroll
-        for (unsigned j = 0; j < kTm; ++j) {
-            const I2 x0 = xl[((2U * g) * kUnitBytes + j * 128U) / 8U], x1 = xl[((2U * g + 1U) * kUnitBytes + j * 128U) / 8U];
-            I8 c[kTw];
+            for (unsigned j = 0; j < kTm; ++j)
 #pragma unroll
-            for (unsigned i = 0; i < kTw; ++i) c[i] = STRIX_HIP_WMMA_IU4(true, w0[i], true, x0, zero, false);
-#pragma unroll
-            for (unsigned i = 0; i < kTw; ++i) c[i] = STRIX_HIP_WMMA_IU4(true, w1[i], true, x1, c[i], false);
-            const int ug = static_cast<int>((ub[j] >> (8U * g)) & 255U);
-#pragma unroll
-            for (unsigned i = 0; i < kTw; ++i)
-#pragma unroll
-                for (unsigned e = 0; e < 8U; ++e) t[i][j][e] = g == 0U ? __mul24(ug, c[i][e]) : __mul24(ug, c[i][e]) + t[i][j][e];
+                for (unsigned e = 0; e < 8U; ++e)
+                    acc[i][j][e] = __builtin_fmaf(static_cast<float>(t[i][j][e]), e < 4U ? s0[e] : s1[e - 4U], acc[i][j][e]);
         }
     }
-#pragma unroll
-    for (unsigned i = 0; i < kTw; ++i) {
-        const F4* sb = reinterpret_cast<const F4*>(sd + (wn * kTw + i) * 64U + hi * 32U);
-        const F4 s0 = sb[0], s1 = sb[1];
-#pragma unroll
-        for (unsigned j = 0; j < kTm; ++j)
-#pragma unroll
-            for (unsigned e = 0; e < 8U; ++e)
-                acc[i][j][e] = __builtin_fmaf(static_cast<float>(t[i][j][e]), e < 4U ? s0[e] : s1[e - 4U], acc[i][j][e]);
-    }
-#endif
 }
 // Epilogue staging: a wave's 32 rows x 32 columns at a row stride of 36 floats (16 B aligned rows; 36 l16 mod 64 + hi
 // hits 32 distinct banks per store). kStagedLds = the operand buffers or the 8 waves' regions, whichever is larger.
@@ -605,8 +614,9 @@ __device__ __forceinline__ void put_chunk(const S& s, const f16_dense_tall::Colu
     if constexpr (ChunkStore<S>) s.put_chunk(ct, r, c, v);
     else store_chunk(ct, r, c, v);
 }
-template <class Cols, class Store>
+template <class Cols, class Store, unsigned GroupA = rot::kGroupA>
 __global__ __launch_bounds__(256) void gemm_kernel(Weights w, Act a, Cols cols, Store store) {
+    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
     static_assert(kStagedStoreValid<Store>, "unsupported staged store");
     __shared__ __attribute__((aligned(16))) std::uint8_t lds[kStagedStore<Store> ? kStagedLds : 2U * kBlockBytes];
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U, l16 = lane & 15U, hi = lane >> 4U;
@@ -660,17 +670,15 @@ __global__ __launch_bounds__(256) void gemm_kernel(Weights w, Act a, Cols cols, 
         for (unsigned j = 0; j < kTm; ++j)
 #pragma unroll
             for (unsigned e = 0; e < 8U; ++e) acc[i][j][e] = 0.0F;
-#if !STRIX_HIP_IU4A4_GROUP64
-    const I8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
-    I2 wa[kTw], xa[kTm], wb[kTw], xb[kTm];  // fragment sets in ping-pong (named: no ring copies)
-    const auto mma = [&](const I2 (&wd)[kTw], const I2 (&xd)[kTm], I8 (&c)[kTw][kTm], bool first) __attribute__((always_inline)) {
+    [[maybe_unused]] const I8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
+    [[maybe_unused]] I2 wa[kTw], xa[kTm], wb[kTw], xb[kTm];  // fragment sets in ping-pong (named: no ring copies)
+    [[maybe_unused]] const auto mma = [&](const I2 (&wd)[kTw], const I2 (&xd)[kTm], I8 (&c)[kTw][kTm], bool first) __attribute__((always_inline)) {
 #pragma unroll
         for (unsigned i = 0; i < kTw; ++i)
 #pragma unroll
             for (unsigned j = 0; j < kTm; ++j)
                 c[i][j] = STRIX_HIP_WMMA_IU4(true, wd[i], true, xd[j], first ? zero : c[i][j], false);
     };
-#endif
     fetch(0U);
     put(0U);
     __syncthreads();
@@ -678,50 +686,51 @@ __global__ __launch_bounds__(256) void gemm_kernel(Weights w, Act a, Cols cols, 
         const bool more = b + 1U < blocks;
         if (more) fetch(b + 1U);
         if (live) {
-#if STRIX_HIP_IU4A4_GROUP64
-            block_dot(lds + (b & 1U) * kBlockBytes, wn, wm, l16, hi, acc);
-#else
-            const I2* wl = reinterpret_cast<const I2*>(lds + (b & 1U) * kBlockBytes + wn * (kTw * 128U) + l16 * 8U);
-            const I2* xl = reinterpret_cast<const I2*>(lds + (b & 1U) * kBlockBytes + 1024U + wm * (kTm * 128U) + l16 * 8U);
-            const auto load = [&](unsigned k, I2 (&wd)[kTw], I2 (&xd)[kTm]) __attribute__((always_inline)) {
+            if constexpr (GroupA == 64U) {
+                block_dot<GroupA>(lds + (b & 1U) * kBlockBytes, wn, wm, l16, hi, acc);
+            } else {
+                constexpr unsigned kGroups = rot::kBlock / GroupA;
+                const I2* wl = reinterpret_cast<const I2*>(lds + (b & 1U) * kBlockBytes + wn * (kTw * 128U) + l16 * 8U);
+                const I2* xl = reinterpret_cast<const I2*>(lds + (b & 1U) * kBlockBytes + 1024U + wm * (kTm * 128U) + l16 * 8U);
+                const auto load = [&](unsigned k, I2 (&wd)[kTw], I2 (&xd)[kTm]) __attribute__((always_inline)) {
 #pragma unroll
-                for (unsigned i = 0; i < kTw; ++i) wd[i] = wl[(k * kUnitBytes + i * 128U) / 8U];
+                    for (unsigned i = 0; i < kTw; ++i) wd[i] = wl[(k * kUnitBytes + i * 128U) / 8U];
 #pragma unroll
-                for (unsigned j = 0; j < kTm; ++j) xd[j] = xl[(k * kUnitBytes + j * 128U) / 8U];
-            };
-            const std::uint8_t* sd = lds + (b & 1U) * kBlockBytes + kCodeBytes;
-            std::uint32_t ub[kTm];
+                    for (unsigned j = 0; j < kTm; ++j) xd[j] = xl[(k * kUnitBytes + j * 128U) / 8U];
+                };
+                const std::uint8_t* sd = lds + (b & 1U) * kBlockBytes + kCodeBytes;
+                std::uint32_t ub[kTm];
 #pragma unroll
-            for (unsigned j = 0; j < kTm; ++j) ub[j] = reinterpret_cast<const std::uint32_t*>(sd + 512U + (wm * kTm + j) * 64U)[l16];
-            I8 t[kTw][kTm];
-            load(0U, wa, xa);
+                for (unsigned j = 0; j < kTm; ++j) ub[j] = reinterpret_cast<const std::uint32_t*>(sd + 512U + (wm * kTm + j) * 64U)[l16];
+                I8 t[kTw][kTm];
+                load(0U, wa, xa);
 #pragma unroll
-            for (unsigned g = 0; g < rot::kGroupsPerBlock; ++g) {
-                I8 c[kTw][kTm];
-                load(2U * g + 1U, wb, xb);
-                mma(wa, xa, c, true);
-                if (g + 1U < rot::kGroupsPerBlock) load(2U * g + 2U, wa, xa);
-                mma(wb, xb, c, false);
+                for (unsigned g = 0; g < kGroups; ++g) {
+                    I8 c[kTw][kTm];
+                    load(2U * g + 1U, wb, xb);
+                    mma(wa, xa, c, true);
+                    if (g + 1U < kGroups) load(2U * g + 2U, wa, xa);
+                    mma(wb, xb, c, false);
 #pragma unroll
-                for (unsigned j = 0; j < kTm; ++j) {
-                    const int ug = static_cast<int>((ub[j] >> (8U * g)) & 255U);
+                    for (unsigned j = 0; j < kTm; ++j) {
+                        const int ug = static_cast<int>((ub[j] >> (8U * g)) & 255U);
 #pragma unroll
-                    for (unsigned i = 0; i < kTw; ++i)
+                        for (unsigned i = 0; i < kTw; ++i)
 #pragma unroll
-                        for (unsigned e = 0; e < 8U; ++e) t[i][j][e] = g == 0U ? __mul24(ug, c[i][j][e]) : __mul24(ug, c[i][j][e]) + t[i][j][e];
+                            for (unsigned e = 0; e < 8U; ++e) t[i][j][e] = g == 0U ? __mul24(ug, c[i][j][e]) : __mul24(ug, c[i][j][e]) + t[i][j][e];
+                    }
+                }
+#pragma unroll
+                for (unsigned i = 0; i < kTw; ++i) {
+                    const F4* sb = reinterpret_cast<const F4*>(sd + (wn * kTw + i) * 64U + hi * 32U);
+                    const F4 s0 = sb[0], s1 = sb[1];
+#pragma unroll
+                    for (unsigned j = 0; j < kTm; ++j)
+#pragma unroll
+                        for (unsigned e = 0; e < 8U; ++e)
+                            acc[i][j][e] = __builtin_fmaf(static_cast<float>(t[i][j][e]), e < 4U ? s0[e] : s1[e - 4U], acc[i][j][e]);
                 }
             }
-#pragma unroll
-            for (unsigned i = 0; i < kTw; ++i) {
-                const F4* sb = reinterpret_cast<const F4*>(sd + (wn * kTw + i) * 64U + hi * 32U);
-                const F4 s0 = sb[0], s1 = sb[1];
-#pragma unroll
-                for (unsigned j = 0; j < kTm; ++j)
-#pragma unroll
-                    for (unsigned e = 0; e < 8U; ++e)
-                        acc[i][j][e] = __builtin_fmaf(static_cast<float>(t[i][j][e]), e < 4U ? s0[e] : s1[e - 4U], acc[i][j][e]);
-            }
-#endif
         }
         if (more) put((b + 1U) & 1U);
         __syncthreads();
@@ -826,8 +835,9 @@ __global__ __launch_bounds__(256) void gemm_kernel(Weights w, Act a, Cols cols, 
 // slices + slice (the slices and tiles of one expert run together and share its weight block).
 // Epilogue staging of the grouped trait: kStageStride / kGroupedLds (with the dense trait's staged store, above).
 inline constexpr unsigned kGroupedLds = kStagedLds;
-template <class Src, class Epi>
+template <class Src, class Epi, unsigned GroupA = rot::kGroupA>
 __global__ __launch_bounds__(256) void grouped_gemm_kernel(Src src, Act a, unsigned n, unsigned slices, Epi epi) {
+    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
     __shared__ __attribute__((aligned(16))) std::uint8_t lds[kGroupedLds];
     const unsigned tile = blockIdx.y / slices, slice = blockIdx.y % slices;
     if (!src.active(tile)) return;  // uniform, before any barrier
@@ -912,7 +922,7 @@ __global__ __launch_bounds__(256) void grouped_gemm_kernel(Src src, Act a, unsig
     for (unsigned b = 0; b < blocks; ++b) {
         const bool more = b + 1U < blocks;
         if (more) fetch(b + 1U);
-        if (live) block_dot(lds + (b & 1U) * kBlockBytes, wn, wm, l16, hi, acc);
+        if (live) block_dot<GroupA>(lds + (b & 1U) * kBlockBytes, wn, wm, l16, hi, acc);
         if (more) put((b + 1U) & 1U);
         __syncthreads();
     }
@@ -981,8 +991,10 @@ __global__ __launch_bounds__(256) void grouped_gemm_kernel(Src src, Act a, unsig
 // 1 N-tile (16 outputs) per wave for maximum CU occupancy on narrow N (e.g. 1024..2048), non-temporal weight
 // streaming (protecting the 32 MiB MALL for activations and state), and cross-group/cross-block register prefetch.
 // Every output is bit-identical to gemm_kernel and iu4a4_rot::dot.
-template <class Cols, class Store, bool NtW = true>
+template <class Cols, class Store, bool NtW = true, unsigned GroupA = rot::kGroupA>
 __global__ __launch_bounds__(32U * kR16DenseWaves) void gemm_kernel_r16(Weights w, Act a, Cols cols, Store store) {
+    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
+    constexpr unsigned kPairsPG = GroupA / 32U;
     static_assert(kStagedStoreValid<Store>, "unsupported staged store");
     constexpr unsigned kDenseStageStride = 20U;  // 16 cols + 4 pad floats (bank-conflict-free 16 B aligned rows)
     __shared__ __attribute__((aligned(16))) float epilogue_lds[kStagedStore<Store> ? kR16DenseWaves * 16U * kDenseStageStride : 1U];
@@ -1010,7 +1022,7 @@ __global__ __launch_bounds__(32U * kR16DenseWaves) void gemm_kernel_r16(Weights 
         I8 c;
 #pragma unroll
         for (unsigned pair = 0; pair < kPairsPerBlock; ++pair) {
-            const bool first = pair % kPairsPerGroup == 0U;
+            const bool first = pair % kPairsPG == 0U;
             const unsigned u1 = b * 8U + 2U * pair + 1U;
             const I2 wb = load_weight_vec<NtW>(wbase + std::size_t(u1) * wunit);
             const I2 xb = xbase[std::size_t(u1) * 16U];
@@ -1026,8 +1038,8 @@ __global__ __launch_bounds__(32U * kR16DenseWaves) void gemm_kernel_r16(Weights 
                 xa = xbase[std::size_t(u_next) * 16U];
             }
             c = STRIX_HIP_WMMA_IU4(true, wb, true, xb, c, false);
-            if ((pair + 1U) % kPairsPerGroup != 0U) continue;
-            const unsigned g = pair / kPairsPerGroup;
+            if ((pair + 1U) % kPairsPG != 0U) continue;
+            const unsigned g = pair / kPairsPG;
             const int ug = static_cast<int>((ub >> (8U * g)) & 255U);
 #pragma unroll
             for (unsigned e = 0; e < 8U; ++e) t[e] = g == 0U ? __mul24(ug, c[e]) : __mul24(ug, c[e]) + t[e];
@@ -1080,8 +1092,10 @@ __global__ __launch_bounds__(32U * kR16DenseWaves) void gemm_kernel_r16(Weights 
 // direct lane-row 16 B activation reads (one I4 load provides both K16 units of a 32-input pair), non-temporal
 // weight streaming, and wave-private staged epilogue for both plain and paired SwiGLU outputs. Bit-identical to
 // grouped_gemm_kernel and iu4a4_rot::dot.
-template <class Src, class Epi, bool NtW = true>
+template <class Src, class Epi, bool NtW = true, unsigned GroupA = rot::kGroupA>
 __global__ __launch_bounds__(32U * kR16Waves) void grouped_gemm_kernel_r16(Src src, Act a, unsigned n, Epi epi) {
+    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
+    constexpr unsigned kPairsPG = GroupA / 32U;
     __shared__ __attribute__((aligned(16))) float epilogue_lds[kR16Waves * 16U * kStageStride];
     const unsigned tile = blockIdx.y;
     if (!src.active(tile)) return;
@@ -1130,7 +1144,7 @@ __global__ __launch_bounds__(32U * kR16Waves) void grouped_gemm_kernel_r16(Src s
         I8 c0, c1;
 #pragma unroll
         for (unsigned pair = 0; pair < kPairsPerBlock; ++pair) {
-            const bool first = pair % kPairsPerGroup == 0U;
+            const bool first = pair % kPairsPG == 0U;
             const unsigned u1 = b * 8U + 2U * pair + 1U;
             load_w(u1, wb);
             if (pair == kPairsPerBlock - 1U) {
@@ -1151,8 +1165,8 @@ __global__ __launch_bounds__(32U * kR16Waves) void grouped_gemm_kernel_r16(Src s
             }
             c0 = STRIX_HIP_WMMA_IU4(true, wb[0], true, xb, c0, false);
             c1 = STRIX_HIP_WMMA_IU4(true, wb[1], true, xb, c1, false);
-            if ((pair + 1U) % kPairsPerGroup != 0U) continue;
-            const unsigned gr = pair / kPairsPerGroup;
+            if ((pair + 1U) % kPairsPG != 0U) continue;
+            const unsigned gr = pair / kPairsPG;
             const int ug = static_cast<int>((ub >> (8U * gr)) & 255U);
 #pragma unroll
             for (unsigned e = 0; e < 8U; ++e) {
@@ -1248,95 +1262,74 @@ static_assert(kWaveRowsByWidth <= detail::kWaveInputs, "by_width picks wave_rows
 
 inline bool map2_supported(unsigned in) { return in <= detail::kCtaInputs; }
 namespace detail {
-template <class F, bool Rows, bool Gated, unsigned Waves, unsigned Steps>
-inline void launch_quantise_cta(const unsigned* verdict, const float* x0, const float* x1, unsigned stride, Act a, hipStream_t s) {
+template <class F, bool Rows, bool Gated, unsigned Waves, unsigned Steps, unsigned GroupA = rot::kGroupA>
+inline void launch_quantise_cta(const unsigned* verdict, const float* x0, const float* x1, unsigned stride, Act a, hipStream_t s, float clip = 1.0f) {
     const dim3 grid(padded_rows(a.rows) / (8U / Waves));
     if constexpr (Gated)
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (quantise_cta_gated_kernel<F, Rows, Waves, Steps>),
-                             grid, dim3(256), 0, s, verdict, x0, x1, stride, a);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (quantise_cta_gated_kernel<F, Rows, Waves, Steps, GroupA>),
+                             grid, dim3(256), 0, s, verdict, x0, x1, stride, a, clip);
     else
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (quantise_cta_kernel<F, Rows, Waves, Steps>),
-                             grid, dim3(256), 0, s, x0, x1, stride, a);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (quantise_cta_kernel<F, Rows, Waves, Steps, GroupA>),
+                             grid, dim3(256), 0, s, x0, x1, stride, a, clip);
 }
 
-template <class F, bool Rows, bool Gated, unsigned Waves>
-inline void dispatch_quantise_cta(const unsigned* verdict, const float* x0, const float* x1, unsigned stride, Act a, hipStream_t s) {
+template <class F, bool Rows, bool Gated, unsigned Waves, unsigned GroupA = rot::kGroupA>
+inline void dispatch_quantise_cta(const unsigned* verdict, const float* x0, const float* x1, unsigned stride, Act a, hipStream_t s, float clip = 1.0f) {
     const unsigned steps = quantise_steps(a.in, Waves);
     if constexpr (Waves == 8U) {
         if (steps == kCompactSteps) {
-            launch_quantise_cta<F, Rows, Gated, Waves, kCompactSteps>(verdict, x0, x1, stride, a, s);
+            launch_quantise_cta<F, Rows, Gated, Waves, kCompactSteps, GroupA>(verdict, x0, x1, stride, a, s, clip);
             return;
         }
     }
     if (steps == kShortSteps)
-        launch_quantise_cta<F, Rows, Gated, Waves, kShortSteps>(verdict, x0, x1, stride, a, s);
+        launch_quantise_cta<F, Rows, Gated, Waves, kShortSteps, GroupA>(verdict, x0, x1, stride, a, s, clip);
     else
-        launch_quantise_cta<F, Rows, Gated, Waves, kFullSteps>(verdict, x0, x1, stride, a, s);
+        launch_quantise_cta<F, Rows, Gated, Waves, kFullSteps, GroupA>(verdict, x0, x1, stride, a, s, clip);
 }
 }  // namespace detail
 
-template <class F = detail::Ident, bool Rows = false>
+template <class F = detail::Ident, bool Rows = false, unsigned GroupA = rot::kGroupA>
 inline void enqueue_quantise_map2(const float* x0, const float* x1, unsigned x_stride, const Act& a, hipStream_t s,
-                                  QuantiseSchedule schedule = QuantiseSchedule::by_width) {
+                                  QuantiseSchedule schedule = QuantiseSchedule::by_width, float clip = 1.0f) {
     schedule = resolve_schedule(schedule, a.in);
     const bool single = schedule == QuantiseSchedule::wave_rows && a.in <= detail::kWaveInputs;
     if (a.in > detail::kCtaInputs) {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, detail::quantise_kernel<Rows>, dim3((padded_rows(a.rows) + 7U) / 8U), dim3(256), 0, s, x0, x_stride, a);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::quantise_kernel<Rows, GroupA>), dim3((padded_rows(a.rows) + 7U) / 8U), dim3(256), 0, s, x0, x_stride, a, clip);
         return;
     }
     if (single)
-        detail::dispatch_quantise_cta<F, Rows, false, 1U>(nullptr, x0, x1, x_stride, a, s);
+        detail::dispatch_quantise_cta<F, Rows, false, 1U, GroupA>(nullptr, x0, x1, x_stride, a, s, clip);
     else
-        detail::dispatch_quantise_cta<F, Rows, false, 8U>(nullptr, x0, x1, x_stride, a, s);
+        detail::dispatch_quantise_cta<F, Rows, false, 8U, GroupA>(nullptr, x0, x1, x_stride, a, s, clip);
 }
+template <unsigned GroupA = rot::kGroupA>
 inline void enqueue_quantise(const float* x, unsigned x_stride, const Act& a, hipStream_t s,
-                             QuantiseSchedule schedule = QuantiseSchedule::by_width) {
-    enqueue_quantise_map2<detail::Ident>(x, nullptr, x_stride, a, s, schedule);
+                             QuantiseSchedule schedule = QuantiseSchedule::by_width, float clip = 1.0f) {
+    enqueue_quantise_map2<detail::Ident, false, GroupA>(x, nullptr, x_stride, a, s, schedule, clip);
 }
-// Reuse-quantized-X helper: tracks the exact (x, rows, in) activation image stored in an Act buffer
-// so multiple dense GEMMs sharing the same input tensor quantise X once on the same stream.
-// Callers must invalidate() whenever x's contents may be modified in place or the buffer is reused.
-struct ActCacheKey {
-    const float* x = nullptr;
-    unsigned rows = 0U;
-    unsigned in = 0U;
-    bool valid = false;
-
-    bool matches(const float* x_ptr, unsigned r, unsigned k) const {
-        return valid && x == x_ptr && rows == r && in == k;
-    }
-    void set(const float* x_ptr, unsigned r, unsigned k) {
-        x = x_ptr;
-        rows = r;
-        in = k;
-        valid = true;
-    }
-    void invalidate() {
-        x = nullptr;
-        rows = 0U;
-        in = 0U;
-        valid = false;
-    }
-};
+template <unsigned GroupA = rot::kGroupA>
 inline void quantise_x(const float* x, unsigned x_stride, const Act& a, hipStream_t s,
-                       QuantiseSchedule schedule = QuantiseSchedule::by_width) {
-    enqueue_quantise(x, x_stride, a, s, schedule);
+                       QuantiseSchedule schedule = QuantiseSchedule::by_width, float clip = 1.0f) {
+    enqueue_quantise<GroupA>(x, x_stride, a, s, schedule, clip);
 }
 // The row-major image of the grouped launch (same values as enqueue_quantise; byte sizes act_*_bytes).
+template <unsigned GroupA = rot::kGroupA>
 inline void enqueue_quantise_rows(const float* x, unsigned x_stride, const Act& a, hipStream_t s,
-                                  QuantiseSchedule schedule = QuantiseSchedule::by_width) {
-    enqueue_quantise_map2<detail::Ident, true>(x, nullptr, x_stride, a, s, schedule);
+                                  QuantiseSchedule schedule = QuantiseSchedule::by_width, float clip = 1.0f) {
+    enqueue_quantise_map2<detail::Ident, true, GroupA>(x, nullptr, x_stride, a, s, schedule, clip);
 }
 // Same image, verdict-gated (nothing stored when *verdict != 0; the word must not change during the launch). Needs
 // map2_supported(a.in).
+template <unsigned GroupA = rot::kGroupA>
 inline void enqueue_quantise_rows_gated(const unsigned* verdict, const float* x, unsigned x_stride, const Act& a, hipStream_t s,
-                                  QuantiseSchedule schedule = QuantiseSchedule::by_width) {
+                                  QuantiseSchedule schedule = QuantiseSchedule::by_width, float clip = 1.0f) {
     schedule = resolve_schedule(schedule, a.in);
     const bool single = schedule == QuantiseSchedule::wave_rows && a.in <= detail::kWaveInputs;
     if (single)
-        detail::dispatch_quantise_cta<detail::Ident, true, true, 1U>(verdict, x, nullptr, x_stride, a, s);
+        detail::dispatch_quantise_cta<detail::Ident, true, true, 1U, GroupA>(verdict, x, nullptr, x_stride, a, s, clip);
     else
-        detail::dispatch_quantise_cta<detail::Ident, true, true, 8U>(verdict, x, nullptr, x_stride, a, s);
+        detail::dispatch_quantise_cta<detail::Ident, true, true, 8U, GroupA>(verdict, x, nullptr, x_stride, a, s, clip);
 }
 // Requantisation from a weight source (Src::requantise(col, b, n, dst) -> step, see detail::requantise_kernel).
 template <class Src>
@@ -1366,39 +1359,39 @@ inline bool grouped_supported(unsigned in, unsigned n, bool paired, unsigned til
     return supported(in, n) && (!paired || n % 32U == 0U) && tiles > 0U && std::size_t(tiles) * grouped_slices(max_tile_rows) <= 65535U;
 }
 // max_tile_rows: the plan's tallest tile (grid z = row slices of kCtaTilesM * 16 rows; a slice past a tile leaves).
-template <class Src, class Epi = PlainOut>
+template <class Src, class Epi = PlainOut, unsigned GroupA = rot::kGroupA>
 inline void enqueue_grouped_gemm(const Src& src, unsigned tiles, unsigned max_tile_rows, unsigned n, const Act& a, hipStream_t s, Epi epi = {}) {
     if (max_tile_rows <= 16U && detail::r16_wmma_enabled()) {
         const unsigned ntiles = n / 16U;
         const dim3 grid((ntiles + detail::kR16CtaTilesN - 1U) / detail::kR16CtaTilesN, tiles);
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::grouped_gemm_kernel_r16<Src, Epi>), grid, dim3(32U * detail::kR16Waves), 0, s, src, a, n, epi);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::grouped_gemm_kernel_r16<Src, Epi, true, GroupA>), grid, dim3(32U * detail::kR16Waves), 0, s, src, a, n, epi);
         return;
     }
     const unsigned slices = grouped_slices(max_tile_rows);
     const dim3 grid((n / 16U + kCtaTilesN - 1U) / kCtaTilesN, tiles * slices);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::grouped_gemm_kernel<Src, Epi>), grid, dim3(32U * kWavesN * kWavesM), 0, s, src, a, n, slices, epi);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::grouped_gemm_kernel<Src, Epi, GroupA>), grid, dim3(32U * kWavesN * kWavesM), 0, s, src, a, n, slices, epi);
 }
 inline void enqueue_requantise(const std::uint8_t* pack, const std::uint16_t* scales, unsigned in, unsigned n, std::uint8_t* dst, float* step,
                                hipStream_t s, rot::WeightRule rule = rot::WeightRule::amax) {
     if (rule == rot::WeightRule::amax) enqueue_requantise_source(detail::G64Source{pack, scales, in}, in, n, dst, step, s);
     else enqueue_requantise_source(detail::G64RuleSource{{pack, scales, in}, rule}, in, n, dst, step, s);
 }
-template <class Cols, class Store = f16_dense_tall::RawStore>
+template <class Cols, class Store = f16_dense_tall::RawStore, unsigned GroupA = rot::kGroupA>
 inline void enqueue_gemm(const Weights& w, const Act& a, Cols cols, hipStream_t s, Store store = {}) {
     if (a.rows == 0U) return;
     if (a.rows <= 16U && detail::r16_wmma_enabled()) {
         const unsigned ntiles = w.n / 16U;
         const unsigned gn = (ntiles + detail::kR16DenseWaves - 1U) / detail::kR16DenseWaves;
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemm_kernel_r16<Cols, Store>), dim3(gn), dim3(32U * detail::kR16DenseWaves), 0, s, w, a, cols, store);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemm_kernel_r16<Cols, Store, true, GroupA>), dim3(gn), dim3(32U * detail::kR16DenseWaves), 0, s, w, a, cols, store);
         return;
     }
     const unsigned mtiles = padded_rows(a.rows) / 16U, ntiles = w.n / 16U;
     const unsigned gm = (mtiles + kCtaTilesM - 1U) / kCtaTilesM, gn = (ntiles + kCtaTilesN - 1U) / kCtaTilesN;
     const dim3 grid = detail::kStagedStore<Store> ? dim3(gn, gm) : dim3(gm, gn);  // the kernel's CTA order (gemm_kernel)
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemm_kernel<Cols, Store>), grid, dim3(32U * kWavesN * kWavesM), 0, s, w, a, cols, store);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemm_kernel<Cols, Store, GroupA>), grid, dim3(32U * kWavesN * kWavesM), 0, s, w, a, cols, store);
 }
-template <class Cols, class Store = f16_dense_tall::RawStore>
+template <class Cols, class Store = f16_dense_tall::RawStore, unsigned GroupA = rot::kGroupA>
 inline void matmul_prequantized(const Weights& w, const Act& a, Cols cols, hipStream_t s, Store store = {}) {
-    enqueue_gemm(w, a, cols, s, store);
+    enqueue_gemm<Cols, Store, GroupA>(w, a, cols, s, store);
 }
 }  // namespace strix::core::iu4a4_dense
