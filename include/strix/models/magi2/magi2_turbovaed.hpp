@@ -39,7 +39,7 @@ inline std::vector<B> prepare(std::span<const B> z, int t, size_t area, Window w
         }
     return input;
 }
-// Patch channels are ordered [RGB, dy, dx] (standard 2x2 pixel_shuffle).
+// Patch channels are ordered [RGB, dx, dy] matching _turbo_unpatchify: "b (c r q) f h w -> b c f (h q) (w r)".
 inline std::vector<std::uint8_t> rgb(std::span<const B> data, Shape x, Window win) {
     std::vector<std::uint8_t> pixels(size_t(win.keep) * x.h * x.w * 12);
     size_t i = 0;
@@ -47,7 +47,7 @@ inline std::vector<std::uint8_t> rgb(std::span<const B> data, Shape x, Window wi
         for (int y = 0; y < 2 * x.h; ++y)
             for (int u = 0; u < 2 * x.w; ++u)
                 for (int c = 0; c < 3; ++c) {
-                    size_t channel = size_t(4 * c + 2 * (y % 2) + (u % 2));
+                    size_t channel = size_t(4 * c + 2 * (u % 2) + (y % 2));
                     float v = bf16_to_float(data[((channel * x.t + t) * x.h + y / 2) * x.w + u / 2]);
                     pixels[i++] = std::uint8_t(fminf(1.f, fmaxf(0.f, v * .5f + .5f)) * 255.f);
                 }
