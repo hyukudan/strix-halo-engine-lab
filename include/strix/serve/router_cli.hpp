@@ -9,6 +9,8 @@
 #include "strix/serve/replica_proxy.hpp"
 #include "strix/serve/router_options.hpp"
 
+#include <atomic>
+#include <iosfwd>
 #include <span>
 #include <string>
 #include <string_view>
@@ -36,5 +38,10 @@ struct RouterCommandLine {
 
 // The help text of strix-router.
 [[nodiscard]] std::string_view router_usage() noexcept;
+
+// Runs the replica router front end for a parsed command line. When external_stop is null, SIGINT/SIGTERM
+// handlers are installed to request shutdown; otherwise the caller owns signal handling and shutdown.
+int run_replica_router(const RouterCommandLine& command, std::ostream& out, std::ostream& err,
+                       std::atomic<bool>* external_stop = nullptr);
 
 } // namespace strix::serve
