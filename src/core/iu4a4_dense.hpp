@@ -281,7 +281,7 @@ template <class F, bool Rows, unsigned Waves = 8U, unsigned kSteps = kFullSteps>
 __device__ __forceinline__ void quantise_cta_row(const float* __restrict__ x0, const float* __restrict__ x1, unsigned x_stride, Act a) {
 #pragma clang fp contract(off)
     static_assert(Waves == 8U || Waves == 1U, "8 waves per row (CTA form) or one (wave-row form)");
-    static_assert(kSteps == kShortSteps || kSteps == kFullSteps);
+    static_assert((Waves == 8U && kSteps == kCompactSteps) || kSteps == kShortSteps || kSteps == kFullSteps);
     const unsigned lane = threadIdx.x & 31U;
     const unsigned wave = Waves == 8U ? threadIdx.x >> 5U : 0U;  // the row's step owner
     const unsigned row = Waves == 8U ? blockIdx.x : blockIdx.x * 8U + (threadIdx.x >> 5U);
@@ -1150,7 +1150,14 @@ inline void launch_quantise_cta(const unsigned* verdict, const float* x0, const 
 
 template <class F, bool Rows, bool Gated, unsigned Waves>
 inline void dispatch_quantise_cta(const unsigned* verdict, const float* x0, const float* x1, unsigned stride, Act a, hipStream_t s) {
-    if (quantise_steps(a.in, Waves) == kShortSteps)
+    const unsigned steps = quantise_steps(a.in, Waves);
+    if constexpr (Waves == 8U) {
+        if (steps == kCompactSteps) {
+            launch_quantise_cta<F, Rows, Gated, Waves, kCompactSteps>(verdict, x0, x1, stride, a, s);
+            return;
+        }
+    }
+    if (steps == kShortSteps)
         launch_quantise_cta<F, Rows, Gated, Waves, kShortSteps>(verdict, x0, x1, stride, a, s);
     else
         launch_quantise_cta<F, Rows, Gated, Waves, kFullSteps>(verdict, x0, x1, stride, a, s);

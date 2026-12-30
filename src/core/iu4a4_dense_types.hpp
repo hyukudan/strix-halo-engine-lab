@@ -15,9 +15,11 @@ constexpr std::size_t step_index(unsigned b, unsigned n, unsigned outputs) {
 namespace detail {
 // Two 128-input blocks per wave step. Bound the unrolled register array
 // without changing which wave owns a block or the order of its arithmetic.
+inline constexpr unsigned kCompactSteps = 2U;  // Eight waves cover up to 4096 inputs.
 inline constexpr unsigned kShortSteps = 8U;
 inline constexpr unsigned kFullSteps = 12U;
 constexpr unsigned quantise_steps(unsigned inputs, unsigned waves) {
+    if (waves == 8U && inputs <= waves * kCompactSteps * 256U) return kCompactSteps;
     return inputs <= waves * kShortSteps * 256U ? kShortSteps : kFullSteps;
 }
 }  // namespace detail
