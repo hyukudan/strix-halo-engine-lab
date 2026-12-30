@@ -16,7 +16,7 @@ namespace strix::ds41 {
 // exchanged before the injection, instead of both ranks reading the whole ~160 MB weight. Default: on for every
 // DeviceForward / BatchForward step of at most 8 rows, decode or prompt (in-process A/B, exact: R1 -2.1 %, verify windows
 // R2 / R4 / R6 -1.5 / -1.0 / -1.0 %, R8 -0.6 %); STRIX_DS41_ENGRAM_TP=r1: single-row steps only (the previous default);
-// =0: off; =1: also try BatchForward steps of 9-16 rows pending device qualification; other values: warning, default.
+// =0: off; =1: also try DeviceForward / BatchForward steps of 9-16 rows pending device qualification; other values: warning, default.
 // set_engram_tp(0 / 1) overrides the environment (the apps' --aba-flags engtp); -1 restores it.
 inline std::atomic<int>& engram_tp_override() {
     static std::atomic<int> mode{-1};

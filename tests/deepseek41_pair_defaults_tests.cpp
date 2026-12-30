@@ -1526,6 +1526,11 @@ void test_unbound_levers() {
 
 void test_engram_chunks() {
     namespace ds = strix::ds41;
+    ds::set_engram_tp(-1);
+    for (unsigned rows = 1; rows <= 8; ++rows)
+        check(ds::engram_tp(rows) && ds::engram_chunk_rows(rows) == rows,
+              "Engram TP default covers 1..8 rows in a single chunk");
+    check(!ds::engram_tp(9), "Engram TP default stays capped at 8 rows");
     ds::set_engram_tp(1);
     for (unsigned rows = 9; rows <= 16; ++rows) {
         const auto first = ds::engram_chunk_rows(rows);

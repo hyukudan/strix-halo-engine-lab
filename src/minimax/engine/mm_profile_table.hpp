@@ -87,15 +87,20 @@ inline constexpr std::array<strix::profile::Lever, 14> profile_table{{
     // fast: member of the qualified bundle mm-fast-pf-v2 ('--profile fast' expands the bundle, mm_defaults.cpp
     // prefill_policy: same admission as STRIX_MM_FAST_PREFILL=1). The fast cells of the two members are the bundle's
     // values; tests/profile_fast_set_tests.cpp fails if one is emptied.
-    {"msa_flash", "STRIX_MM_PF_MSA_FLASH", "", {"", "1", "", "1"}, "0", strix::profile::Kind::bit_changing,
-     {true, true, true, false}, {true, true, true, false}, "", "0",
-     "msa-flash-bf16-l40-v1, bundle mm-fast-pf-v2 (EXL3 gate PASS 8K KL 0.0012, 32K KL 0.0029; docs/optimizations.md#fast-key-split-msa-attention-core-mm-pf-msa-flash); "
-     "2 = explicit two-term operands; TURBO inherits FAST on the incumbent layer set",
-     false, {}, true, {}, {{{"0", "v1"}, {"1", "v1"}, {"2", "msa-flash-bf16-2term-v1"},
-                             {"3", "msa-flash-bf16-rowgroup-v1"}}}},
-    {"msa_flash_layers", "STRIX_MM_PF_MSA_FLASH_LAYERS", "", {"", "", "", "0-59"}, kMsaFlashLayers, strix::profile::Kind::bit_changing,
-     {true, false, true, false}, {true, true, true, false}, "", "", "FAST MSA flash layer set (read only while msa_flash is on); pending turbo adapter admission/export for 0-59, then per-prompt qualification with scripts/bench/mmflash",
-     false, {}, true, {}, {{{kMsaFlashLayers, "v1"}, {"0-59", "v1"}}}},
+    {.name = "msa_flash", .env = "STRIX_MM_PF_MSA_FLASH", .option = "", .value = {"", "1", "", "1"}, .builtin = "0",
+     .kind = strix::profile::Kind::bit_changing, .ready = {true, true, true, false}, .runnable = {true, true, true, false},
+     .target = "", .off = "0",
+     .source = "msa-flash-bf16-l40-v1, bundle mm-fast-pf-v2 (EXL3 gate PASS 8K KL 0.0012, 32K KL 0.0029; docs/optimizations.md#fast-key-split-msa-attention-core-mm-pf-msa-flash); "
+               "2 = explicit two-term operands; TURBO inherits FAST on the incumbent layer set",
+     .native_option = false, .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
+     .identity = {{{"0", "v1"}, {"1", "v1"}, {"2", "msa-flash-bf16-2term-v1"},
+                   {"3", "msa-flash-bf16-rowgroup-v1"}}}},
+    {.name = "msa_flash_layers", .env = "STRIX_MM_PF_MSA_FLASH_LAYERS", .option = "", .value = {"", "", "", "0-59"},
+     .builtin = kMsaFlashLayers, .kind = strix::profile::Kind::bit_changing, .ready = {true, false, true, false},
+     .runnable = {true, true, true, false}, .target = "", .off = "",
+     .source = "FAST MSA flash layer set (read only while msa_flash is on); pending turbo adapter admission/export for 0-59, then per-prompt qualification with scripts/bench/mmflash",
+     .native_option = false, .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
+     .identity = {{{kMsaFlashLayers, "v1"}, {"0-59", "v1"}}}},
     {"model_format", "STRIX_MMX_MODEL_FORMAT", "", {}, "exl3", strix::profile::Kind::bit_changing,
      {true, false, true, false}, {true, false, true, true}, "", "exl3",
      "minimax-fast-i4: transient IU4 prefill, EXL3 resident and used in decode; automatic candidate is iu4_layers", false, {}, true, {}, {{{"exl3", "exl3-v1"}, {"fast_i4", "minimax-fast-i4-v1"}}}},
@@ -107,10 +112,17 @@ inline constexpr std::array<strix::profile::Lever, 14> profile_table{{
      {{{"0", "v1"}, {"", "v1"}, {"gate_up", "minimax-iu4-a8-gate-up-v1"},
        {"down", "minimax-iu4-a8-down-v1"}, {"all", "minimax-iu4-a8-all-v1"}}}},
     // Prefill only: index projections of rows > 8 on the shared FP16 WMMA core; K/V caches and MSA attention unchanged.
-    {"idx_wmma", "STRIX_MM_PF_IDX_WMMA", "", {"", "", "", ""}, "0", strix::profile::Kind::bit_changing,
-     {true, false, true, false}, {true, true, true, false}, "", "0", "minimax-index-proj-wmma-v1 (opt-in; FAST gate e3wire)", false, {}, true, {}, {{{"0", "v1"}, {"1", kIdxWmmaPolicy}}}},
-    {"idx_wmma_layers", "STRIX_MM_PF_IDX_WMMA_LAYERS", "", {"", "", "", ""}, kIdxWmmaLayers, strix::profile::Kind::bit_changing,
-     {true, false, true, false}, {true, true, true, false}, "", "", "FAST index projection layer set (read only while idx_wmma is on)", false, {}, true, {}, {{{kIdxWmmaLayers, "v1"}}}},
+    {.name = "idx_wmma", .env = "STRIX_MM_PF_IDX_WMMA", .option = "", .value = {"", "", "", ""}, .builtin = "0",
+     .kind = strix::profile::Kind::bit_changing, .ready = {true, false, true, false}, .runnable = {true, true, true, false},
+     .target = "", .off = "0", .source = "minimax-index-proj-wmma-v1 (opt-in; FAST gate e3wire)",
+     .native_option = false, .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
+     .identity = {{{"0", "v1"}, {"1", kIdxWmmaPolicy}}}},
+    {.name = "idx_wmma_layers", .env = "STRIX_MM_PF_IDX_WMMA_LAYERS", .option = "", .value = {"", "", "", ""},
+     .builtin = kIdxWmmaLayers, .kind = strix::profile::Kind::bit_changing, .ready = {true, false, true, false},
+     .runnable = {true, true, true, false}, .target = "", .off = "",
+     .source = "FAST index projection layer set (read only while idx_wmma is on)",
+     .native_option = false, .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
+     .identity = {{{kIdxWmmaLayers, "v1"}}}},
     // Shared TP2 prefill exchange format: FAST defaults to bf16, TURBO (and STRIX_TP2_WIRE_INT8=1) defaults to i8b64;
     // EXACT, QUALITY, standard and baseline keep f32. Explicit STRIX_TP2_EXCHANGE_FMT / STRIX_MINIMAX_XPORT_FMT win.
     strix::xport::exchange_format_lever(),
@@ -122,8 +134,12 @@ inline constexpr std::array<strix::profile::Lever, 14> profile_table{{
      .source = "mm-pf-router-wmma-v1, bundle mm-fast-pf-v2 (gate PASS 8K KL 0.0020 and 32K with the bundle)",
      .native_option = false, .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
      .identity = {{{"0", "v1"}, {"1", "v1"}}}},
-    {"router_wmma_layers", "STRIX_MM_PF_ROUTER_WMMA_LAYERS", "", {"", "", "", ""}, kRouterWmmaLayers, strix::profile::Kind::bit_changing,
-     {true, false, true, false}, {true, true, true, false}, "", "", "FAST router layer set (read only while router_wmma is on)", false, {}, true, {}, {{{kRouterWmmaLayers, "v1"}}}},
+    {.name = "router_wmma_layers", .env = "STRIX_MM_PF_ROUTER_WMMA_LAYERS", .option = "", .value = {"", "", "", ""},
+     .builtin = kRouterWmmaLayers, .kind = strix::profile::Kind::bit_changing, .ready = {true, false, true, false},
+     .runnable = {true, true, true, false}, .target = "", .off = "",
+     .source = "FAST router layer set (read only while router_wmma is on)",
+     .native_option = false, .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
+     .identity = {{{kRouterWmmaLayers, "v1"}}}},
     // Decode half-sums through the shared pair adapter (mm_defaults.hpp kDecodeWire, resolve_pair_wire): the adapter
     // validates 0/1 and FAST/TURBO admission (native_option: its own admission, no CLI word). FAST selects 1 and TURBO
     // nests FAST (empty cell); decode_wire() applies the cell with the switch unset. EXACT, a baseline and '0' keep the
@@ -141,17 +157,21 @@ inline constexpr std::array<strix::profile::Lever, 14> profile_table{{
     // model, pinned identity, absent or different = declines to the trellis incumbent with a receipt line). Prefill and
     // EXACT keep the trellis image. FAST / TURBO declare it, pending until the corrected gate v2 and a decode timing
     // receipt exist; the explicit switch runs it ahead of that (stamped unqualified). 1 = attention + head, attn, head.
-    {"decode_sp4", "STRIX_MM_DECODE_SP4", "", {"", "1", "", "1"}, "0", strix::profile::Kind::bit_changing,
-     {true, false, true, false}, {true, true, true, true}, "", "0",
-     "awaits gate v2 (held-out windows, per band) and decode timing receipts; pack: strix-lowbit-calib-pack over the .trellis tensors", false, {}, true, {},
-     {{{"0", "v1"}, {"1", "mm-decode-sp4-attn-head-v1"}, {"attn", "mm-decode-sp4-attn-v1"}, {"head", "mm-decode-sp4-head-v1"}}}},
+    {.name = "decode_sp4", .env = "STRIX_MM_DECODE_SP4", .option = "", .value = {"", "1", "", "1"}, .builtin = "0",
+     .kind = strix::profile::Kind::bit_changing, .ready = {true, false, true, false}, .runnable = {true, true, true, true},
+     .target = "", .off = "0",
+     .source = "awaits gate v2 (held-out windows, per band) and decode timing receipts; pack: strix-lowbit-calib-pack over the .trellis tensors",
+     .native_option = false, .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
+     .identity = {{{"0", "v1"}, {"1", "mm-decode-sp4-attn-head-v1"}, {"attn", "mm-decode-sp4-attn-v1"}, {"head", "mm-decode-sp4-head-v1"}}}},
     // Prefill only, explicit opt-in (no profile selects it): dense MLP gate/up/down of layers 0-2 on the fixed K order
     // wherever the library split differs (identity mmx-pf-linear-s1-v2). Needs the invariant order; refused with the
     // adaptive order / baseline and with STRIX_MM_PREFILL_IDENTITY=fp32 (mm_defaults.cpp dense_tail_fixed).
-    {"pf_dense_tail_fixed", "STRIX_MM_PF_DENSE_TAIL_FIXED", "", {"", "", "", ""}, "0", strix::profile::Kind::bit_changing,
-     {true, false, true, false}, {true, true, true, false}, "", "0",
-     "mmx-pf-linear-s1-v2 opt-in; native two-rank identity and workload receipt pending", false, {}, true, {},
-     {{{"0", "v1"}, {"1", "mmx-pf-linear-s1-v2"}}}},
+    {.name = "pf_dense_tail_fixed", .env = "STRIX_MM_PF_DENSE_TAIL_FIXED", .option = "", .value = {"", "", "", ""}, .builtin = "0",
+     .kind = strix::profile::Kind::bit_changing, .ready = {true, false, true, false}, .runnable = {true, true, true, false},
+     .target = "", .off = "0",
+     .source = "mmx-pf-linear-s1-v2 opt-in; native two-rank identity and workload receipt pending",
+     .native_option = false, .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
+     .identity = {{{"0", "v1"}, {"1", "mmx-pf-linear-s1-v2"}}}},
     {"moe_expert_gemm", "STRIX_MOE_EXPERT_GEMM", "", {}, "table", strix::profile::Kind::bit_changing,
      {true, false, true, false}, {false, true, false, true}, "", "table",
      "Rotated W4A4 prefill on the model's A4 layers only, explicit pending gate v2 and timing", false, {}, true, {},

@@ -16,24 +16,41 @@ namespace strix::ds41 {
 //   STRIX_DS41_R1FUSE_ROUTES   the router's top-k writes the expert routes directly (r1fuse), no separate build-routes launch
 //   STRIX_DS41_NORM_ILP        norm_kernel with the row's loads gathered before the first add / store
 //   STRIX_DS41_TRELLIS_ROW_VIEWS strided rows go straight to the dense-r1 plan instead of a staging copy
-#define STRIX_DS41_EXACT_FLAG(fn, var)                                                     \
-    inline std::atomic<int>& fn##_override() {                                             \
-        static std::atomic<int> mode{-1};                                                  \
-        return mode;                                                                       \
-    }                                                                                      \
-    inline void set_##fn(int mode) { fn##_override().store(mode, std::memory_order_relaxed); } \
-    inline bool fn() {                                                                     \
-        const int mode = fn##_override().load(std::memory_order_relaxed);                  \
-        if (mode >= 0) return mode != 0;                                                   \
-        static ::strix::lever_cache<bool> env{[] { return env_flag_default_on(var, EnvFlagMatch::first_character); }}; \
-        return env.get();                                                                  \
-    }
+inline std::atomic<int>& r1fuse_routes_override() {
+    static std::atomic<int> mode{-1};
+    return mode;
+}
+inline void set_r1fuse_routes(int mode) { r1fuse_routes_override().store(mode, std::memory_order_relaxed); }
+inline bool r1fuse_routes() {
+    const int mode = r1fuse_routes_override().load(std::memory_order_relaxed);
+    if (mode >= 0) return mode != 0;
+    static ::strix::lever_cache<bool> env{[] { return env_flag_default_on("STRIX_DS41_R1FUSE_ROUTES", EnvFlagMatch::first_character); }};
+    return env.get();
+}
 
-STRIX_DS41_EXACT_FLAG(r1fuse_routes, "STRIX_DS41_R1FUSE_ROUTES")
-STRIX_DS41_EXACT_FLAG(norm_ilp, "STRIX_DS41_NORM_ILP")
-STRIX_DS41_EXACT_FLAG(trellis_row_views, "STRIX_DS41_TRELLIS_ROW_VIEWS")
+inline std::atomic<int>& norm_ilp_override() {
+    static std::atomic<int> mode{-1};
+    return mode;
+}
+inline void set_norm_ilp(int mode) { norm_ilp_override().store(mode, std::memory_order_relaxed); }
+inline bool norm_ilp() {
+    const int mode = norm_ilp_override().load(std::memory_order_relaxed);
+    if (mode >= 0) return mode != 0;
+    static ::strix::lever_cache<bool> env{[] { return env_flag_default_on("STRIX_DS41_NORM_ILP", EnvFlagMatch::first_character); }};
+    return env.get();
+}
 
-#undef STRIX_DS41_EXACT_FLAG
+inline std::atomic<int>& trellis_row_views_override() {
+    static std::atomic<int> mode{-1};
+    return mode;
+}
+inline void set_trellis_row_views(int mode) { trellis_row_views_override().store(mode, std::memory_order_relaxed); }
+inline bool trellis_row_views() {
+    const int mode = trellis_row_views_override().load(std::memory_order_relaxed);
+    if (mode >= 0) return mode != 0;
+    static ::strix::lever_cache<bool> env{[] { return env_flag_default_on("STRIX_DS41_TRELLIS_ROW_VIEWS", EnvFlagMatch::first_character); }};
+    return env.get();
+}
 
 // Launch defaults are also read in host regression tests. The device callers
 // keep the original startup or per-run cache lifetime.

@@ -1997,20 +1997,19 @@ void enqueue_resident_snapshot(ResidentRoutesView view, std::uint32_t count, std
 MoeKernelTuning& moe_kernel_tuning() {
     static MoeKernelTuning tuning = [] {
         MoeKernelTuning t;
-        const auto read = [](const char* name, int& form) {
-            if (const char* v = ::strix::envcfg::lookup_unrecorded(name); v && *v) form = std::atoi(v);
+        const auto parse_int = [](const char* v, int& form) {
+            if (v && *v) form = std::atoi(v);
         };
-        read("STRIX_DS41_MOE_ROUTED", t.routed);
-        read("STRIX_DS41_MOE_SHARED", t.shared);
-        read("STRIX_DS41_MOE_HEAD", t.head);
-        read("STRIX_DS41_MOE_PREFILL", t.prefill);
-        read("STRIX_DS41_EXPERT_SLOTS", t.slots);
-        read("STRIX_DS41_EXPERT_SLOTS_Y", t.slots_y);
-        read("STRIX_DS41_EXPERT_ROWS", t.rows);
-        read("STRIX_DS41_EXPERT_ROWS_FORM", t.rows_form);
-        if (const char* v = ::strix::envcfg::lookup_unrecorded("STRIX_DS41_TP_DOWN"); v && *v)
-            t.tp_down = std::atoi(v);
-        read("STRIX_DS41_TP_DOWN_FORM", t.tp_down_form);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_MOE_ROUTED"), t.routed);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_MOE_SHARED"), t.shared);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_MOE_HEAD"), t.head);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_MOE_PREFILL"), t.prefill);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_EXPERT_SLOTS"), t.slots);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_EXPERT_SLOTS_Y"), t.slots_y);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_EXPERT_ROWS"), t.rows);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_EXPERT_ROWS_FORM"), t.rows_form);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_TP_DOWN"), t.tp_down);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_TP_DOWN_FORM"), t.tp_down_form);
         t.tp_down_max_rows = ::strix::envcfg::number<std::uint32_t>("STRIX_DS41_TP_DOWN_MAX_ROWS", 0U, 0U,
                                                                     route_entry_max_rows);
         if (t.tp_down_max_rows != 0U)
