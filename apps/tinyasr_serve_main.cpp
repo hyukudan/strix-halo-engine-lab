@@ -50,6 +50,7 @@ struct ServerOptions {
     int beam = 4;
     bool vad = true;
     bool cors = false;
+    bool allow_local_paths = false;
     bool self_test = false;
     bool help = false;
 };
@@ -230,6 +231,13 @@ inline bool decode_wav_or_pcm(const std::string& bytes,
             error = "invalid WAV fmt/data chunks";
             return false;
         }
+        const bool supported_fmt =
+            (audio_format == 1 && (bits == 16 || bits == 24 || bits == 32)) ||
+            (audio_format == 3 && bits == 32);
+        if (!supported_fmt) {
+            error = "unsupported WAV encoding (expected PCM16/24/32 or float32)";
+            return false;
+        }
         const std::size_t bps = bits / 8;
         const std::size_t frame_bytes = bps * channels;
         const std::size_t frames = pcm_len / frame_bytes;
@@ -241,13 +249,20 @@ inline bool decode_wav_or_pcm(const std::string& bytes,
                 const std::uint8_t* s = pcm + i * frame_bytes + ch * bps;
                 if (audio_format == 1 && bits == 16) {
                     sum += static_cast<double>(static_cast<std::int16_t>(read_le16(s))) / 32768.0;
-                } else if (audio_format == 3 && bits == 32) {
+                } else if (audio_format == 1 && bits == 24) {
+                    std::int32_t v = static_cast<std::int32_t>(
+                        static_cast<std::uint32_t>(s[0]) |
+                        (static_cast<std::uint32_t>(s[1]) << 8) |
+                        (static_cast<std::uint32_t>(s[2]) << 16));
+                    if (v & 0x800000) v |= ~0xFFFFFF;
+                    sum += static_cast<double>(v) / 8388608.0;
+                } else if (audio_format == 1 && bits == 32) {
+                    std::int32_t v = static_cast<std::int32_t>(read_le32(s));
+                    sum += static_cast<double>(v) / 2147483648.0;
+                } else {
                     float fv = 0.0f;
                     std::memcpy(&fv, s, sizeof(float));
                     sum += static_cast<double>(fv);
-                } else {
-                    error = "unsupported WAV encoding (expected PCM16 or float32)";
-                    return false;
                 }
             }
             mono[i] = static_cast<float>(sum / static_cast<double>(channels));
@@ -441,6 +456,10 @@ inline void handle_request(const ServerOptions& opt, const HttpRequest& req, Htt
                 send_error(w, 400, "JSON request requires 'audio_path' (or 'path'/'file')");
                 return;
             }
+            if (!opt.allow_local_paths) {
+                send_error(w, 403, "local file paths are disabled; pass --allow-local-paths to enable", "forbidden");
+                return;
+            }
             if (!read_file_bytes(path, audio_bytes, error)) {
                 send_error(w, 400, error);
                 return;
@@ -503,7 +522,25 @@ inline int run_self_test() {
         std::cerr << "[self-test] FAIL transcription JSON format: " << json_text << '\n';
         return 1;
     }
-    std::cout << "[self-test] PASS multipart=ok json=ok routes=/health,/v1/models,/v1/audio/transcriptions\n";
+    // Regression check: WAV with bits in 1..7 must be rejected cleanly (no SIGFPE).
+    std::string bad_wav(44, '\0');
+    std::memcpy(bad_wav.data(), "RIFF", 4);
+    bad_wav[4] = 36;
+    std::memcpy(bad_wav.data() + 8, "WAVEfmt ", 8);
+    bad_wav[16] = 16;  // fmt chunk size
+    bad_wav[20] = 1;   // PCM
+    bad_wav[22] = 1;   // channels = 1
+    bad_wav[24] = 0x80; bad_wav[25] = 0x3E;  // sr = 16000
+    bad_wav[34] = 4;   // bits = 4 (unsupported; previously caused bps=0 SIGFPE)
+    std::memcpy(bad_wav.data() + 36, "data", 4);
+    bad_wav[40] = 4;
+    std::vector<float> bad_mono;
+    int bad_sr = 0;
+    if (decode_wav_or_pcm(bad_wav, 16000, bad_mono, bad_sr, err)) {
+        std::cerr << "[self-test] FAIL bad WAV (bits=4) should be rejected\n";
+        return 1;
+    }
+    std::cout << "[self-test] PASS multipart=ok json=ok wav_guard=ok routes=/health,/v1/models,/v1/audio/transcriptions\n";
     return 0;
 }
 
@@ -521,6 +558,7 @@ inline void print_usage(std::ostream& out) {
         << "  --language <code>        Default language hint\n"
         << "  --vad / --no-vad         Enable/disable VAD (default: enabled)\n"
         << "  --cors                   Enable Access-Control-Allow-* headers\n"
+        << "  --allow-local-paths      Allow JSON requests to read server-side audio paths\n"
         << "  --self-test              Run built-in HTTP parser/schema smoke check\n"
         << "  -h, --help               Show this help message\n";
 }
@@ -555,6 +593,7 @@ inline bool parse_args(int argc, char** argv, ServerOptions& opt, std::string& e
         } else if (arg == "--vad") { opt.vad = true; }
         else if (arg == "--no-vad") { opt.vad = false; }
         else if (arg == "--cors") { opt.cors = true; }
+        else if (arg == "--allow-local-paths") { opt.allow_local_paths = true; }
         else if (arg == "--self-test") { opt.self_test = true; }
         else { error = "unknown option: " + std::string(arg); return false; }
     }

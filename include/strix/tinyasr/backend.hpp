@@ -144,6 +144,8 @@ struct DeviceBuffer {
 //     high nibble (b >> 4)   -> column 2 * i + 1
 //   If `zeros != nullptr`, dequantized weight is (float(q) - zeros[g]) * scales[g].
 //   If `zeros == nullptr`, symmetric signed offset 8 is used: (float(q) - 8.0f) * scales[g].
+//   NOTE: TZF checkpoints are symmetric-only (group 64, FP16 scales). If asymmetric mode is
+//   ever used, note that loader.hpp uses zero + float(n) * scale, not (q - zeros) * scale.
 //   `scales` and optional `zeros` have shape [N, ceil(K / group_size)] in FP32.
 class TinyAsrBackend {
 public:
