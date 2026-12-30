@@ -8007,8 +8007,10 @@ inline bool gdp6_epilogue_enabled() {
 
 // Opt-in P1-5: fuse GDP6 conv1d + SiLU (+ L2 norm for Q/K) into the Q/K/V IU4A4
 // GEMM epilogue, eliminating intermediate Q/K/V writes/reads and the standalone
-// packed_panel pass. V is bitwise identical; Q/K L2 reduction sums (p0+p1) per
-// wave then (w0+w1) across waves (~1 ULP vs packed_panel). Default off pending GPU gate.
+// packed_panel pass. V is bitwise identical when QKV_FP16 == XCONV_FP16; Q/K L2
+// reduction sums (p0+p1) per wave then (w0+w1) across waves (~1 ULP vs packed_panel).
+// Un-normalized Q/K SiLU outputs stay in FP32 registers across the sync (single
+// conversion/write to X). Default off pending GPU gate.
 inline bool gdp_panel_epi_enabled() {
     static const bool enabled = strix::envcfg::flag("STRIX_NANO_GDP_PANEL_EPI", false);
     return enabled;
@@ -20472,6 +20474,12 @@ inline int run_main(int argc, char **argv) {
                                       !gdp6_epilogue_enabled() || !gdp_direct_pf_enabled()))
             throw std::invalid_argument("STRIX_NANO_GDP_QKV_FP16=1 requires fast/turbo, STRIX_NANO_DENSE_IU4A4=1, "
                                         "STRIX_NANO_GDP6_EPILOGUE=1 and STRIX_NANO_GDP_DIRECT_PF=1");
+        if (gdp_panel_epi_enabled() && (profile == "exact" || !dense_iu4a4_enabled() ||
+                                        !gdp6_epilogue_enabled() || !gdp_direct_pf_enabled() ||
+                                        gdp_qkv_fp16_enabled() != gdp_xconv_fp16_enabled()))
+            throw std::invalid_argument("STRIX_NANO_GDP_PANEL_EPI=1 requires fast/turbo, STRIX_NANO_DENSE_IU4A4=1, "
+                                        "STRIX_NANO_GDP6_EPILOGUE=1, STRIX_NANO_GDP_DIRECT_PF=1 and "
+                                        "STRIX_NANO_GDP_QKV_FP16 == STRIX_NANO_GDP_XCONV_FP16");
         const bool band128_active = band128_req && (dense_fmt == DenseFmt::BF16);
         if (band128_req && dense_fmt != DenseFmt::BF16) {
             std::cerr << "WARNING: STRIX_NANO_BF16_BAND128 is enabled but --dense-fmt is not bf16; band128 packing skipped\n";

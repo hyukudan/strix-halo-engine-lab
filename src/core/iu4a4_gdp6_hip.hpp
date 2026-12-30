@@ -19,7 +19,9 @@ enum class GdpPanelKind : unsigned { q = 0U, k = 1U, v = 2U };
 // rows 3..31 are convolved (+ L2-normalized for Q/K) inline using the staged LDS buffer.
 // Note: Q/K L2 reduction sums (p0+p1) per wave then (w0+w1) across the two waves, which can
 // differ by ~1 ULP from packed_panel's single-wave 4-way FMA order; gate behind
-// STRIX_NANO_GDP_PANEL_EPI. V has zero L2 norm and is bitwise identical to packed_panel.
+// STRIX_NANO_GDP_PANEL_EPI. Un-normalized Q/K SiLU outputs stay in FP32 registers across the
+// CTA sync (no FP16 double-rounding, no v.out read-back) and are converted/written once.
+// V has zero L2 norm and is bitwise identical to packed_panel when QKV_FP16 == XCONV_FP16.
 template <class X, GdpPanelKind Kind>
 struct GdpPanelStore {
     static constexpr bool kStagedEpilogue = true;
@@ -70,66 +72,114 @@ struct GdpPanelStore {
         const std::size_t base_wave = wave_live ? wave_packed_base(nt0, wn) : 0U;
         const g6::Tile<32U, X> tile{view, first, row_count, is_last};
 
+        if constexpr (kNeedsCtaSync) {
+            // Keep un-normalized SiLU values in FP32 registers (64 floats; acc is dead after
+            // staging p=1). Unrolled so constant indices avoid local-memory scratch spills.
+            float out_reg[iu4a4_dense::kTw / 2U][32U];
 #pragma unroll
-        for (unsigned p = 0; p < iu4a4_dense::kTw / 2U; ++p) {
-            if (wave_live) {
+            for (unsigned p = 0; p < iu4a4_dense::kTw / 2U; ++p) {
+                if (wave_live) {
 #pragma unroll
-                for (unsigned j = 0; j < iu4a4_dense::kTm; ++j)
+                    for (unsigned j = 0; j < iu4a4_dense::kTm; ++j)
 #pragma unroll
-                    for (unsigned k = 0; k < 2U; ++k)
+                        for (unsigned k = 0; k < 2U; ++k)
 #pragma unroll
-                        for (unsigned e = 0; e < 8U; ++e) {
-                            float v = acc[2U * p + k][j][e] * bm[j];
-                            asm volatile("" : "+v"(v));
-                            st[(j * 16U + l16) * stage_stride + k * 16U + 2U * e + hi] = v;
-                        }
-            }
-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
-            __builtin_amdgcn_wave_barrier();
-            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
-
-            if (wave_live) {
-                const std::size_t c = base_wave + std::size_t(p) * 32U + lane;
-                const g6::Four taps = g6::load(view.taps + 4U * c);
-                g6::Four s{};
-                for (unsigned r = 0; r < row_count; ++r) {
-                    const float x = round_input(st[r * stage_stride + lane]);
-                    const bool ready = (r >= 3U);
-                    const float out_v = g6::push(s, x, taps, ready);
-                    tile.write(r, c, out_v);
-                    if constexpr (kNeedsCtaSync) {
-                        if (ready) {
-                            const float ps = ::strix::core::act_q8_1::warp_sum32(fmaf(out_v, out_v, 0.f));
-                            if (lane == 0U) {
-                                const unsigned idx = (wm * iu4a4_dense::kWavesN + wn) * 32U + r;
-                                ss_lds[idx] = (p == 0U) ? ps : (ss_lds[idx] + ps);
+                            for (unsigned e = 0; e < 8U; ++e) {
+                                float v = acc[2U * p + k][j][e] * bm[j];
+                                asm volatile("" : "+v"(v));
+                                st[(j * 16U + l16) * stage_stride + k * 16U + 2U * e + hi] = v;
                             }
-                        }
-                    }
                 }
-                tile.template finish<false, false>(c, s);
-            }
-
-            if (p + 1U < iu4a4_dense::kTw / 2U) {
                 __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
                 __builtin_amdgcn_wave_barrier();
                 __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
-            }
-        }
 
-        if constexpr (kNeedsCtaSync) {
+                if (wave_live) {
+                    const std::size_t c = base_wave + std::size_t(p) * 32U + lane;
+                    const g6::Four taps = g6::load(view.taps + 4U * c);
+                    g6::Four s{};
+#pragma unroll
+                    for (unsigned r = 0; r < 32U; ++r) {
+                        if (r < row_count) {
+                            const float x = round_input(st[r * stage_stride + lane]);
+                            const bool ready = (r >= 3U);
+                            const float out_v = g6::push(s, x, taps, ready);
+                            out_reg[p][r] = out_v;
+                            if (ready) {
+                                const float ps = ::strix::core::act_q8_1::warp_sum32(fmaf(out_v, out_v, 0.f));
+                                if (lane == 0U) {
+                                    const unsigned idx = (wm * iu4a4_dense::kWavesN + wn) * 32U + r;
+                                    ss_lds[idx] = (p == 0U) ? ps : (ss_lds[idx] + ps);
+                                }
+                            }
+                        }
+                    }
+                    tile.template finish<false, false>(c, s);
+                }
+
+                if (p + 1U < iu4a4_dense::kTw / 2U) {
+                    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+                    __builtin_amdgcn_wave_barrier();
+                    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+                }
+            }
+
             __syncthreads();
-            if (wave_live && row_count > 3U) {
+            if (wave_live) {
                 const std::size_t c0 = base_wave + lane;
                 const std::size_t c1 = base_wave + 32U + lane;
                 const unsigned idx0 = (wm * iu4a4_dense::kWavesN + 0U) * 32U;
                 const unsigned idx1 = (wm * iu4a4_dense::kWavesN + 1U) * 32U;
-                for (unsigned r = 3U; r < row_count; ++r) {
-                    const float total = ss_lds[idx0 + r] + ss_lds[idx1 + r];
-                    const float inv = 1.f / sqrtf(total + view.epsilon);
-                    X* const rowp = tile.row(r);
-                    rowp[c0] = static_cast<X>(static_cast<float>(rowp[c0]) * inv);
-                    rowp[c1] = static_cast<X>(static_cast<float>(rowp[c1]) * inv);
+#pragma unroll
+                for (unsigned r = 0; r < 32U; ++r) {
+                    if (r < row_count) {
+                        if (r < 3U) {
+                            tile.write(r, c0, out_reg[0][r]);
+                            tile.write(r, c1, out_reg[1][r]);
+                        } else {
+                            const float total = ss_lds[idx0 + r] + ss_lds[idx1 + r];
+                            const float inv = 1.f / sqrtf(total + view.epsilon);
+                            tile.write(r, c0, out_reg[0][r] * inv);
+                            tile.write(r, c1, out_reg[1][r] * inv);
+                        }
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (unsigned p = 0; p < iu4a4_dense::kTw / 2U; ++p) {
+                if (wave_live) {
+#pragma unroll
+                    for (unsigned j = 0; j < iu4a4_dense::kTm; ++j)
+#pragma unroll
+                        for (unsigned k = 0; k < 2U; ++k)
+#pragma unroll
+                            for (unsigned e = 0; e < 8U; ++e) {
+                                float v = acc[2U * p + k][j][e] * bm[j];
+                                asm volatile("" : "+v"(v));
+                                st[(j * 16U + l16) * stage_stride + k * 16U + 2U * e + hi] = v;
+                            }
+                }
+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+                __builtin_amdgcn_wave_barrier();
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+
+                if (wave_live) {
+                    const std::size_t c = base_wave + std::size_t(p) * 32U + lane;
+                    const g6::Four taps = g6::load(view.taps + 4U * c);
+                    g6::Four s{};
+                    for (unsigned r = 0; r < row_count; ++r) {
+                        const float x = round_input(st[r * stage_stride + lane]);
+                        const bool ready = (r >= 3U);
+                        tile.write(r, c, g6::push(s, x, taps, ready));
+                    }
+                    tile.template finish<false, false>(c, s);
+                }
+
+                if (p + 1U < iu4a4_dense::kTw / 2U) {
+                    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+                    __builtin_amdgcn_wave_barrier();
+                    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
                 }
             }
         }

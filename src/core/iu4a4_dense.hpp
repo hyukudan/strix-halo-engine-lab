@@ -1401,11 +1401,16 @@ inline void enqueue_requantise(const std::uint8_t* pack, const std::uint16_t* sc
 template <class Cols, class Store = f16_dense_tall::RawStore, unsigned GroupA = rot::kGroupA>
 inline void enqueue_gemm(const Weights& w, const Act& a, Cols cols, hipStream_t s, Store store = {}) {
     if (a.rows == 0U) return;
-    if (a.rows <= 16U && detail::r16_wmma_enabled()) {
-        const unsigned ntiles = w.n / 16U;
-        const unsigned gn = (ntiles + detail::kR16DenseWaves - 1U) / detail::kR16DenseWaves;
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemm_kernel_r16<Cols, Store, true, GroupA>), dim3(gn), dim3(32U * detail::kR16DenseWaves), 0, s, w, a, cols, store);
-        return;
+    if constexpr (detail::kGdpPanelStore<Store>) {
+        // GdpPanelStore requires the 128x128 CTA geometry of gemm_kernel (32 rows per wave).
+        if (a.rows <= 16U) return;
+    } else {
+        if (a.rows <= 16U && detail::r16_wmma_enabled()) {
+            const unsigned ntiles = w.n / 16U;
+            const unsigned gn = (ntiles + detail::kR16DenseWaves - 1U) / detail::kR16DenseWaves;
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemm_kernel_r16<Cols, Store, true, GroupA>), dim3(gn), dim3(32U * detail::kR16DenseWaves), 0, s, w, a, cols, store);
+            return;
+        }
     }
     const unsigned mtiles = padded_rows(a.rows) / 16U, ntiles = w.n / 16U;
     const unsigned gm = (mtiles + kCtaTilesM - 1U) / kCtaTilesM, gn = (ntiles + kCtaTilesN - 1U) / kCtaTilesN;

@@ -296,6 +296,18 @@ defaults are unchanged for both switches.
 
 Restart after changing either switch. Set both to `0` to disable both paths.
 
+`STRIX_NANO_GDP_PANEL_EPI=1` fuses the HIP GDP6 conv1d, SiLU and Q/K L2
+normalization directly into the Q/K/V IU4A4 GEMM epilogue (`TileRows=32`,
+followed by `fix_prefix<32, false, X>`), eliminating intermediate Q/K/V
+writes/reads and the standalone `packed_panel` launch. Off by default and
+rejected by the exact profile. Requires fast or turbo with
+`STRIX_NANO_DENSE_IU4A4=1`, `STRIX_NANO_GDP6_EPILOGUE=1`,
+`STRIX_NANO_GDP_DIRECT_PF=1` and
+`STRIX_NANO_GDP_QKV_FP16 == STRIX_NANO_GDP_XCONV_FP16`. Un-normalized Q/K SiLU
+values stay in FP32 registers across the wave-pair reduction and are converted
+once on store; V is bitwise identical when `QKV_FP16 == XCONV_FP16`, while Q/K
+can differ by ~1 ULP from `packed_panel`'s single-wave 4-way FMA order.
+
 `STRIX_NANO_GDP_QKV_FP16=1` rounds the three separate HIP A4 projections to
 FP16 in existing Q/K/V scratch before the GDP6 panel reads them. Off by default.
 Requires fast or turbo with `STRIX_NANO_DENSE_IU4A4=1`,
