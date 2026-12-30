@@ -583,6 +583,21 @@ int main(int argc, char** argv) try {
         ops.load = [&](const layers::Window& w, std::uint32_t l, std::span<const std::byte> in) {
             E->import_state_rows(l, w.start, w.start + w.rows, in.data());
         };
+        std::size_t max_ring_bytes = 0U;
+        for (std::uint32_t l = 0; l < L; ++l) {
+            max_ring_bytes = std::max(max_ring_bytes, E->state_row_bytes(l, wins.front().start, wins.front().start + wins.front().rows));
+            if (wins.back().rows != wins.front().rows)
+                max_ring_bytes = std::max(max_ring_bytes, E->state_row_bytes(l, wins.back().start, wins.back().start + wins.back().rows));
+        }
+        ops.allocator.allocate = [&hk](std::size_t bytes) -> std::byte* {
+            void* ptr = nullptr;
+            hk(hipHostMalloc(&ptr, bytes, hipHostMallocDefault), "window ring pinned slab alloc");
+            return static_cast<std::byte*>(ptr);
+        };
+        ops.allocator.deallocate = [](std::byte* ptr) {
+            if (ptr != nullptr) (void)hipHostFree(ptr);
+        };
+        ops.allocator.min_slab_bytes = max_ring_bytes;
         ring::Stats rs;
         {
             strix::pair::LinkMux mux([host](std::span<const std::byte> d) { host->send(d); },
@@ -592,7 +607,7 @@ int main(int argc, char** argv) try {
             const ring::Link lk{[&mux](std::span<const std::byte> d) { mux.send(0U, d); },
                                 [&mux](std::span<std::byte> d) { mux.receive(0U, d); },
                                 [&mux](const std::string& why) { mux.abort(why); }};
-            rs = ring::prefill(wins, L, rank, identity, lk, ops);
+            rs = ring::prefill(wins, L, rank, identity, lk, ops, 16U);
             mux.close();
         }
         const double ring_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
