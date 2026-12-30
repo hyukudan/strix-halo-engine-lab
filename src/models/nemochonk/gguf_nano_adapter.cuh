@@ -17249,6 +17249,71 @@ struct NanoRunner {
         forward_batch_device_impl(T, d_pos0, save_gdp_snaps, false, false, nullptr, nullptr, prefill_pos, last_layer_mode);
     }
 
+    struct PrefillPromptOptions {
+        bool warm_mtp = false;
+        bool mtp_pre_norm = false;
+        bool mtp_h_first = false;
+        bool apply_overrides = false;
+        bool tail_only_last = false;
+        bool use_eagle_last = false;
+        std::function<bool()> cancel = {};
+        std::function<void(std::size_t off, unsigned t, double chunk_ms)> on_chunk = {};
+    };
+
+    struct PrefillPromptResult {
+        unsigned pos = 0U;
+        bool cancelled = false;
+    };
+
+    // Shared non-ring chunked prefill loop for CLI and HTTP server so upload,
+    // position tracking, DSA prefill_pos forwarding, and MTP warm-up cannot drift.
+    template <typename Token>
+    PrefillPromptResult prefill_prompt(const Token *tokens, std::size_t count, unsigned chunk,
+                                       const PrefillPromptOptions &opts = {}) {
+        static_assert(sizeof(Token) == sizeof(unsigned), "prefill_prompt expects 32-bit token IDs");
+        PrefillPromptResult res{};
+        const unsigned eff_chunk = std::max(1U, chunk);
+        for (std::size_t off = 0; off < count; off += eff_chunk) {
+            if (opts.cancel && opts.cancel()) {
+                res.cancelled = true;
+                return res;
+            }
+            const unsigned t = static_cast<unsigned>(std::min<std::size_t>(eff_chunk, count - off));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(pf.d_tok_ids->p, tokens + off,
+                                                 t * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice),
+                                                 stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(d_pos.p, &res.pos, sizeof(unsigned),
+                                                 STRIX_GN_API(MemcpyHostToDevice), stream));
+            const auto t0 = opts.on_chunk ? std::chrono::steady_clock::now()
+                                          : std::chrono::steady_clock::time_point{};
+            if (opts.apply_overrides) {
+                override_active = !embed_overrides.empty();
+                active_override_pos0 = res.pos;
+            }
+            const bool is_last = (off + t == count);
+            if (opts.use_eagle_last && is_last) {
+                forward_eagle(t, d_pos.p, false, &res.pos);
+            } else {
+                const LastLayerMode llm = opts.tail_only_last
+                    ? (is_last ? LastLayerMode::tail_only : LastLayerMode::skip_tail)
+                    : LastLayerMode::full;
+                forward_batch_device(t, d_pos.p, false, &res.pos, llm);
+            }
+            if (opts.apply_overrides) {
+                override_active = false;
+            }
+            if (opts.on_chunk) {
+                gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+                const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+                opts.on_chunk(off, t, ms);
+            }
+            if (opts.warm_mtp) warm_mtp_chunk(res.pos, t, opts.mtp_pre_norm, opts.mtp_h_first);
+            res.pos += t;
+        }
+        return res;
+    }
+
     void forward_multislot_impl(unsigned C, const unsigned *d_pos_per_slot, bool verify2) {
 #ifdef __HIPCC__
         struct ResetWidth {
@@ -21284,20 +21349,12 @@ inline int run_main(int argc, char **argv) {
                     throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires a HIP EP2 build (--ep2-world 2)");
 #endif
                 } else {
-                    for (size_t off = 0; off < turn_prompt.size(); off += tchunk) {
-                        const unsigned t = unsigned(std::min<size_t>(tchunk, turn_prompt.size() - off));
-                        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, turn_prompt.data() + off,
-                                                             t * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice),
-                                                             runner.stream));
-                        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &tpos, sizeof(unsigned),
-                                                             STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-                        runner.override_active = !runner.embed_overrides.empty();
-                        runner.active_override_pos0 = tpos;
-                        runner.forward_batch_device(t, runner.d_pos.p, false, &tpos);
-                        runner.override_active = false;
-                        if (use_mtp) runner.warm_mtp_chunk(tpos, t, mtp_pre_norm, mtp_h_first);
-                        tpos += t;
-                    }
+                    NanoRunner::PrefillPromptOptions pf_opts;
+                    pf_opts.warm_mtp = use_mtp;
+                    pf_opts.mtp_pre_norm = mtp_pre_norm;
+                    pf_opts.mtp_h_first = mtp_h_first;
+                    pf_opts.apply_overrides = true;
+                    tpos = runner.prefill_prompt(turn_prompt.data(), turn_prompt.size(), tchunk, pf_opts).pos;
                 }
                 if (runner.hybrid_ring_tp2()) {
                     exchanged_in_turn = true;
@@ -21567,33 +21624,22 @@ inline int run_main(int argc, char **argv) {
 #else
             throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires a HIP EP2 build (--ep2-world 2)");
 #endif
-        } else
-        for (size_t off = 0; off < prompt.size(); off += chunk) {
-            const unsigned t = unsigned(std::min<size_t>(chunk, prompt.size() - off));
-            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, prompt.data() + off,
-                                                 t * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice),
-                                                 runner.stream));
-            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos, sizeof(unsigned),
-                                                 STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-            const double chunk_t0 = profile_prefill ? std::chrono::duration<double>(Clock::now() - p0).count() : 0.0;
-            runner.override_active = !runner.embed_overrides.empty();
-            runner.active_override_pos0 = pos;
-            if (use_external && !runner.eagle->needs_anchor() && off + t == prompt.size()) runner.forward_eagle(t, runner.d_pos.p, false, &pos);
-            else
-                runner.forward_batch_device(t, runner.d_pos.p, false, &pos,
-                    (!use_mtp && !use_external)
-                        ? ((off + t == prompt.size()) ? NanoRunner::LastLayerMode::tail_only
-                                                      : NanoRunner::LastLayerMode::skip_tail)
-                        : NanoRunner::LastLayerMode::full);
-            runner.override_active = false;
+        } else {
+            NanoRunner::PrefillPromptOptions pf_opts;
+            pf_opts.warm_mtp = use_mtp;
+            pf_opts.mtp_pre_norm = mtp_pre_norm;
+            pf_opts.mtp_h_first = mtp_h_first;
+            pf_opts.apply_overrides = true;
+            pf_opts.tail_only_last = (!use_mtp && !use_external);
+            pf_opts.use_eagle_last = (use_external && !runner.eagle->needs_anchor());
             if (profile_prefill) {
-                gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
-                const double chunk_dt = std::chrono::duration<double>(Clock::now() - p0).count() - chunk_t0;
-                std::cout << "  [chunk off=" << off << " t=" << t << "] " << std::fixed << std::setprecision(2)
-                          << (chunk_dt * 1000.0) << " ms (" << (double(t) / std::max(chunk_dt, 1e-9)) << " tok/s)\n";
+                pf_opts.on_chunk = [](std::size_t off, unsigned t, double chunk_ms) {
+                    const double chunk_s = chunk_ms * 1e-3;
+                    std::cout << "  [chunk off=" << off << " t=" << t << "] " << std::fixed << std::setprecision(2)
+                              << chunk_ms << " ms (" << (double(t) / std::max(chunk_s, 1e-9)) << " tok/s)\n";
+                };
             }
-            if (use_mtp) runner.warm_mtp_chunk(pos, t, mtp_pre_norm, mtp_h_first);
-            pos += t;
+            pos = runner.prefill_prompt(prompt.data(), prompt.size(), chunk, pf_opts).pos;
         }
         if (runner.hybrid_ring_tp2()) {
             runner.enter_decode_phase();
@@ -21655,22 +21701,12 @@ inline int run_main(int argc, char **argv) {
         for (unsigned c = 1U; c < concurrency; ++c) {
             const auto &dp = distinct_slot_prompts[c];
             runner.reset_single_gdp();
-            unsigned dpos = 0U;
-            for (size_t off = 0; off < dp.size(); off += chunk) {
-                const unsigned t = unsigned(std::min<size_t>(chunk, dp.size() - off));
-                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, dp.data() + off,
-                                                     t * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice),
-                                                     runner.stream));
-                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &dpos, sizeof(unsigned),
-                                                     STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-                runner.forward_batch_device(t, runner.d_pos.p, false, &dpos,
-                    (!use_mtp && !use_external)
-                        ? ((off + t == dp.size()) ? NanoRunner::LastLayerMode::tail_only
-                                                  : NanoRunner::LastLayerMode::skip_tail)
-                        : NanoRunner::LastLayerMode::full);
-                if (use_mtp) runner.warm_mtp_chunk(dpos, t, mtp_pre_norm, mtp_h_first);
-                dpos += t;
-            }
+            NanoRunner::PrefillPromptOptions dp_opts;
+            dp_opts.warm_mtp = use_mtp;
+            dp_opts.mtp_pre_norm = mtp_pre_norm;
+            dp_opts.mtp_h_first = mtp_h_first;
+            dp_opts.tail_only_last = (!use_mtp && !use_external);
+            const unsigned dpos = runner.prefill_prompt(dp.data(), dp.size(), chunk, dp_opts).pos;
             runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
             unsigned snext = 0, sbad = 0;
             gpu::check(STRIX_GN_API(MemcpyAsync)(&snext, runner.d_batch_best_id.p, sizeof(unsigned),
