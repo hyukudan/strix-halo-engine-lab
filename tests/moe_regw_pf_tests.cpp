@@ -252,7 +252,11 @@ int main() {
         check(compare_bytes(&pos, &neg, sizeof(pos)).first < sizeof(pos));
     }
     static_assert(!admitted(512, max_slots + 1) && !admitted(65536, 1));
-    static_assert(max_slots == 131072);
+    static_assert(max_slots == 196608);
+    static_assert(admitted(512, 16322U * 10) && admitted(512, 196608));
+    static_assert(capacity(512, max_slots) == 6 * 512 + 2026);
+    for (unsigned f = 1; f <= buckets; ++f)
+        check(limit(f, 65535, max_slots) <= 65535);
     for (unsigned f = 1; f <= buckets; ++f) check(parts(f) == 1);
     for (unsigned rows = 97; rows <= 112; ++rows) {
         const auto tile = strix::moe::var16::next(0, 0, rows);
@@ -267,7 +271,8 @@ int main() {
     }
     verify_unpack();
     verify_group();
-    for (unsigned slots : {65535U, 65536U, 81300U, 81920U, 131072U}) verify_slots(slots);
+    for (unsigned slots : {65535U, 65536U, 81300U, 81920U, 131072U, 163220U, 163840U, 196608U})
+        verify_slots(slots);
     verify_b17_lds();
     verify_decode();
     for (unsigned t : {1U, 16U, 32U, 48U, 64U, 80U, 96U, 112U, 225U}) verify(t);
