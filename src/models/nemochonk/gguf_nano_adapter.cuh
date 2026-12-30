@@ -6839,7 +6839,11 @@ __global__ void hc_write_add_read_rmsnorm_pair_batch_kernel(
     const float *__restrict__ a_b, const float *__restrict__ b_b,
     const float *__restrict__ w_read0, const float *__restrict__ gain0, float *__restrict__ dst0_b,
     const float *__restrict__ w_read1, const float *__restrict__ gain1, float *__restrict__ dst1_b,
-    unsigned H, unsigned n_lanes, float eps, [[maybe_unused]] bool one_barrier = false) {
+    unsigned H, unsigned n_lanes, float eps, [[maybe_unused]] bool one_barrier = false
+#ifdef __HIPCC__
+    , _Float16 *__restrict__ fp16_dst1 = nullptr
+#endif
+    ) {
     __shared__ float smem0[32];
     __shared__ float smem1[32];
     const unsigned t = blockIdx.x;
@@ -6931,12 +6935,26 @@ __global__ void hc_write_add_read_rmsnorm_pair_batch_kernel(
                                       v0[i].z * inv0 * gv0.z, v0[i].w * inv0 * gv0.w);
             if (w_read1) {
                 const float4 gv1 = __ldg(g1 + idx);
+                float4 ov1;
                 if constexpr (GainFirst)
-                    d1[idx] = make_float4(v1[i].x * gv1.x * inv1, v1[i].y * gv1.y * inv1,
-                                          v1[i].z * gv1.z * inv1, v1[i].w * gv1.w * inv1);
+                    ov1 = make_float4(v1[i].x * gv1.x * inv1, v1[i].y * gv1.y * inv1,
+                                      v1[i].z * gv1.z * inv1, v1[i].w * gv1.w * inv1);
                 else
-                    d1[idx] = make_float4(v1[i].x * inv1 * gv1.x, v1[i].y * inv1 * gv1.y,
-                                          v1[i].z * inv1 * gv1.z, v1[i].w * inv1 * gv1.w);
+                    ov1 = make_float4(v1[i].x * inv1 * gv1.x, v1[i].y * inv1 * gv1.y,
+                                      v1[i].z * inv1 * gv1.z, v1[i].w * inv1 * gv1.w);
+                d1[idx] = ov1;
+#ifdef __HIPCC__
+                if (fp16_dst1) {
+                    const unsigned g = idx >> 4U;
+                    const unsigned col = (idx & 15U) << 2U;
+                    _Float16 *xt = fp16_dst1 + (size_t(g) * gridDim.x + t) * 64U + col;
+                    asm volatile("" : "+v"(ov1.x), "+v"(ov1.y), "+v"(ov1.z), "+v"(ov1.w));
+                    xt[0] = static_cast<_Float16>(ov1.x);
+                    xt[1] = static_cast<_Float16>(ov1.y);
+                    xt[2] = static_cast<_Float16>(ov1.z);
+                    xt[3] = static_cast<_Float16>(ov1.w);
+                }
+#endif
             }
         }
         return;
@@ -12312,6 +12330,8 @@ struct NanoRunner {
         std::unique_ptr<gpu::Buffer<_Float16>> hip_wy_q_dec, hip_wy_k_end, hip_wy_w_mat, hip_wy_a_mat, hip_wy_p_mat;
         std::unique_ptr<gpu::Buffer<float>> hip_wy_gamma_end;
         std::unique_ptr<gpu::Buffer<_Float16>> hip_x16_tmp;
+        std::unique_ptr<gpu::Buffer<_Float16>> hip_shortcut_x16;
+        unsigned hip_shortcut_x16_t = 0U;
         std::unique_ptr<gpu::Buffer<std::int8_t>> hip_shexp_q8;
         std::unique_ptr<gpu::Buffer<_Float16>> hip_x16_act;
         std::unique_ptr<gpu::Buffer<Byte>> hip_a4_codes;
@@ -12923,6 +12943,12 @@ struct NanoRunner {
                 pf.hip_a4_base = std::make_unique<gpu::Buffer<float>>(bb);
             pf.hip_a4_cache.invalidate();
         }
+        if (hc_f16_out_enabled() && max_t >= 16U && cfg.hc_count == 3U && cfg.hidden == 3072U) {
+            const size_t need = T * H;
+            if (!pf.hip_shortcut_x16 || pf.hip_shortcut_x16->n < need)
+                pf.hip_shortcut_x16 = std::make_unique<gpu::Buffer<_Float16>>(need);
+            pf.hip_shortcut_x16_t = 0U;
+        }
 #endif
         // Merge coefficient sharing is independent of split-KV admission.
         if (split_kv_enabled && cfg.head_dim == strix::attn_core::split_decode::kHeadDim) {
@@ -13431,8 +13457,17 @@ struct NanoRunner {
 
     void launch_matmat(const std::string &name, const float *X, float *Y, unsigned T, unsigned k,
                        unsigned rows, float clamp = -1.f, bool reuse_x_bf16 = false,
-                       bool reuse_x_a4 = false, bool reuse_x_q8 = false) {
-        launch_matmat_from(store, name, X, Y, T, k, rows, clamp, reuse_x_bf16, reuse_x_a4, reuse_x_q8);
+                       bool reuse_x_a4 = false, bool reuse_x_q8 = false
+#ifdef __HIPCC__
+                       , const _Float16 *prepacked_x16 = nullptr
+#endif
+                       ) {
+        launch_matmat_from(store, name, X, Y, T, k, rows, clamp, reuse_x_bf16, reuse_x_a4, reuse_x_q8,
+                           nullptr
+#ifdef __HIPCC__
+                           , prepacked_x16
+#endif
+                           );
     }
 
 #if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
@@ -13532,7 +13567,11 @@ struct NanoRunner {
     void launch_matmat_from(const ResidentStore &st, const std::string &name, const float *X, float *Y,
                             unsigned T, unsigned k, unsigned rows, float clamp = -1.f,
                             bool reuse_x_bf16 = false, bool reuse_x_a4 = false,
-                            bool reuse_x_q8 = false, [[maybe_unused]] AttentionCasts *casts = nullptr) {
+                            bool reuse_x_q8 = false, [[maybe_unused]] AttentionCasts *casts = nullptr
+#ifdef __HIPCC__
+                            , const _Float16 *prepacked_x16 = nullptr
+#endif
+                            ) {
         GgmlType type{};
         const void *w = st.mat_ptr(name, type);
 #ifdef __HIPCC__
@@ -13661,19 +13700,23 @@ struct NanoRunner {
                 return;
             }
             if (!force_dense_bf16 && type == GgmlType::IU4_G64_SOA && T >= 16U && (k % 128U) == 0U && rows >= 16U) {
-                const size_t x_need = size_t(T) * k;
-                if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x_need)
-                    pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x_need);
-                if (!reuse_x_bf16 && !(casts && casts->fp16)) {
-                    flash_w4a16::enqueue_f32_to_x16(X, pf.hip_x16_tmp->p, T, k, stream);
-                    if (casts) casts->fp16 = true;
+                const _Float16 *x16_ptr = prepacked_x16;
+                if (!x16_ptr) {
+                    const size_t x_need = size_t(T) * k;
+                    if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x_need)
+                        pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x_need);
+                    if (!reuse_x_bf16 && !(casts && casts->fp16)) {
+                        flash_w4a16::enqueue_f32_to_x16(X, pf.hip_x16_tmp->p, T, k, stream);
+                        if (casts) casts->fp16 = true;
+                    }
+                    x16_ptr = pf.hip_x16_tmp->p;
                 }
                 const auto *bytes = static_cast<const std::uint8_t *>(w);
                 flash_w4a16::RmIu4View v{
                     bytes,
                     reinterpret_cast<const std::uint16_t *>(bytes + (size_t(rows) * k) / 2U),
                     nullptr, Y, k, rows, rows, T, rows, 0U, 0U};
-                enqueue_dense_x16(v, pf.hip_x16_tmp->p, stream, clamp);
+                enqueue_dense_x16(v, x16_ptr, stream, clamp);
                 return;
             }
 #endif
@@ -14073,6 +14116,14 @@ struct NanoRunner {
             throw std::invalid_argument(std::string("STRIX_NANO_HC_F16_OUT=") + v + ": expected 0|1|false|true|off|on");
         }();
         return enabled;
+    }
+
+    _Float16 *ensure_hip_shortcut_x16(unsigned T) {
+        if (!hc_f16_out_enabled() || T < 16U || cfg.hc_count != 3U || cfg.hidden != 3072U) return nullptr;
+        const size_t need = size_t(T) * cfg.hidden;
+        if (!pf.hip_shortcut_x16 || pf.hip_shortcut_x16->n < need)
+            pf.hip_shortcut_x16 = std::make_unique<gpu::Buffer<_Float16>>(need);
+        return pf.hip_shortcut_x16->p;
     }
 #endif
 
@@ -15666,10 +15717,19 @@ struct NanoRunner {
         if (dec_prof_active)
             dec_prof.dense_ffn_bytes += mat_bytes_of(p + "ffn_up.weight") + mat_bytes_of(p + "ffn_down.weight");
         if (next_wr0 && next_gn0 && next_dst0) {
+#ifdef __HIPCC__
+            _Float16 *fp16_dst1 = (next_dst1 == pf.shortcut->p) ? ensure_hip_shortcut_x16(T) : nullptr;
+            pf.hip_shortcut_x16_t = fp16_dst1 ? T : 0U;
+            hc_write_add_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
+                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
+                pf.y->p, nullptr, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
+                cfg.hidden, cfg.hc_count, cfg.rms_eps, hc_one_barrier, fp16_dst1);
+#else
             hc_write_add_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
                 lanes_p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
                 pf.y->p, nullptr, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
                 cfg.hidden, cfg.hc_count, cfg.rms_eps, hc_one_barrier);
+#endif
         } else {
             hc_write_add_batch_kernel<<<dim3(hc_write_checked_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
                 lanes_p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"), pf.y->p,
@@ -15721,10 +15781,19 @@ struct NanoRunner {
                     const float *next_wr0, const float *next_gn0, float *next_dst0,
                     const float *next_wr1, const float *next_gn1, float *next_dst1) {
         if (next_wr0 && next_gn0 && next_dst0) {
+#ifdef __HIPCC__
+            _Float16 *fp16_dst1 = (next_dst1 == pf.shortcut->p) ? ensure_hip_shortcut_x16(T) : nullptr;
+            pf.hip_shortcut_x16_t = fp16_dst1 ? T : 0U;
+            hc_write_add_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
+                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
+                up, pf.shexp_out->p, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
+                cfg.hidden, cfg.hc_count, cfg.rms_eps, hc_one_barrier, fp16_dst1);
+#else
             hc_write_add_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
                 up, pf.shexp_out->p, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
                 cfg.hidden, cfg.hc_count, cfg.rms_eps, hc_one_barrier);
+#endif
         } else {
             hc_write_add_batch_kernel<<<dim3(hc_write_checked_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
@@ -15938,11 +16007,18 @@ struct NanoRunner {
             prof_dec_mark(&dec_prof.moe_topk_ms);
         } else {
             bool sc_cast = false;
+#ifdef __HIPCC__
+            const _Float16 *sc_x16 = (T > 8U && pf.hip_shortcut_x16 && pf.hip_shortcut_x16_t == T &&
+                                      pf.hip_shortcut_x16->n >= size_t(T) * cfg.hidden)
+                                         ? pf.hip_shortcut_x16->p
+                                         : nullptr;
+            pf.hip_shortcut_x16_t = 0U;
+#endif
 #ifdef STRIX_NANO_HAS_BLAS
             if (T > 8) {
 #ifdef __HIPCC__
                 const size_t n = size_t(T) * cfg.hidden;
-                if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
+                if (!sc_x16 && (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n))
                     pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(n);
                 // Match launch_matmat_from for both shortcut consumers. Keep scratch capacity
                 // unchanged for dispatches that also use this buffer for packed Q8.
@@ -15950,7 +16026,7 @@ struct NanoRunner {
                     const auto it = store.a4_map.find(p + suffix);
                     return it != store.a4_map.end() && it->second.in == cfg.hidden && it->second.n == rows;
                 };
-                if (!(dense_iu4a4_enabled() && T >= 16U &&
+                if (!sc_x16 && !(dense_iu4a4_enabled() && T >= 16U &&
                       has_a4("ffn_gate_inp.weight", cfg.experts) && has_a4("ffn_latent_down.weight", cfg.latent))) {
                     flash_w4a16::enqueue_f32_to_x16(pf.shortcut->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
                 }
@@ -16009,7 +16085,7 @@ struct NanoRunner {
             launch_matmat(p + "ffn_gate_inp.weight", pf.shortcut->p, pf.moe_logits->p, T, cfg.hidden, cfg.experts, -1.f, false, a4_moe_reuse);
 #else
             const bool sc_reuse = sc_cast;
-            launch_matmat(p + "ffn_gate_inp.weight", pf.shortcut->p, pf.moe_logits->p, T, cfg.hidden, cfg.experts, -1.f, sc_cast, a4_moe_reuse);
+            launch_matmat(p + "ffn_gate_inp.weight", pf.shortcut->p, pf.moe_logits->p, T, cfg.hidden, cfg.experts, -1.f, sc_cast, a4_moe_reuse, false, sc_x16);
 #endif
             pf_prof.moe_gate_gemm_ms += prof_mark();
 #ifndef __HIPCC__
@@ -16024,7 +16100,11 @@ struct NanoRunner {
             launch_route(T, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
                          pf.moe_ids->p, pf.moe_weights->p);
             pf_prof.moe_topk_ms += prof_mark();
+#ifdef __HIPCC__
+            launch_matmat(p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, T, cfg.hidden, cfg.latent, -1.f, sc_reuse, a4_moe_reuse, true, sc_x16);
+#else
             launch_matmat(p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, T, cfg.hidden, cfg.latent, -1.f, sc_reuse, a4_moe_reuse, true);
+#endif
             pf_prof.moe_lat_down_ms += prof_mark();
             pf_prof.moe_route_ms = pf_prof.moe_gate_gemm_ms + pf_prof.moe_topk_ms + pf_prof.moe_lat_down_ms;
             }
@@ -17351,6 +17431,9 @@ struct NanoRunner {
             skip_attn_hc = true;
             skip_next_layer_hc = false;
         } else if (!no_hc_fuse && has_moe && has_attn_or_gdp && store.map.count(p + "hc_moe_read.weight")) {
+#ifdef __HIPCC__
+            pf.hip_shortcut_x16_t = 0U;
+#endif
             hc_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p,
                 store.f32(p + "hc_moe_read.weight"), store.f32(p + "ffn_pre_exp_norm.weight"), pf.shortcut->p,
@@ -17359,6 +17442,9 @@ struct NanoRunner {
             prof_dec_mark(&dec_prof.hc_read_ms);
             skip_attn_hc = true;
         } else if (has_moe && store.map.count(p + "hc_moe_read.weight")) {
+#ifdef __HIPCC__
+            pf.hip_shortcut_x16_t = 0U;
+#endif
             hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_moe_read.weight"), store.f32(p + "ffn_pre_exp_norm.weight"),
                 pf.shortcut->p, cfg.hidden, cfg.hc_count, cfg.rms_eps);
@@ -17421,12 +17507,14 @@ struct NanoRunner {
                 store.map.count(np + "ffn_up_exps.weight") && store.map.count(np + "hc_moe_read.weight")) {
                 defer_hc = true;
                 run_mixer();
+                _Float16 *fp16_dst1 = ensure_hip_shortcut_x16(T);
+                pf.hip_shortcut_x16_t = fp16_dst1 ? T : 0U;
                 hc_write_add_read_rmsnorm_pair_batch_kernel<true><<<T, 256, 0, stream>>>(
                     pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
                     pf.y->p, nullptr,
-                    store.f32(np + "hc_moe_read.weight"), store.f32(np + "ffn_pre_exp_norm.weight"), pf.shortcut->p,
                     store.f32(np + "hc_attn_read.weight"), store.f32(np + "attn_norm.weight"), pf.x->p,
-                    cfg.hidden, cfg.hc_count, cfg.rms_eps, hc_one_barrier);
+                    store.f32(np + "hc_moe_read.weight"), store.f32(np + "ffn_pre_exp_norm.weight"), pf.shortcut->p,
+                    cfg.hidden, cfg.hc_count, cfg.rms_eps, hc_one_barrier, fp16_dst1);
                 if (gdp_state.count(l)) pf_prof.gdp_out_ms += prof_mark();
                 else pf_prof.attn_out_ms += prof_mark();
                 prof_dec_mark(&dec_prof.hc_write_ms);
@@ -17473,6 +17561,7 @@ struct NanoRunner {
                 pf.lanes->p + ffn_row_off * cfg.hc_count * cfg.hidden, mix, write,
                 pf.y->p + ffn_row_off * cfg.hidden, hc::DeferredRead{nwr0, ngn0, ndst0},
                 cfg.rms_eps, nullptr, ffn_mix, ffn_write, pf.x->p, hc::DeferredRead{nwr1, ngn1, ndst1});
+            pf.hip_shortcut_x16_t = 0U;
             pf_prof.dense_ffn_ms += prof_mark();
             prof_dec_mark(&dec_prof.hc_write_ms);
             return;
