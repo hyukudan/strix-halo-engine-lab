@@ -141,6 +141,8 @@ int main(int argc, char** argv) try {
     const auto warmup = b::image_warmup_count(a.synthetic, a.warmup);
     if (a.explicit_length && !a.synthetic)
         throw std::invalid_argument("--text-len is only for --synthetic-benchmark");
+    if (!a.no_vae && a.vae.empty() && !a.no_png)
+        throw std::invalid_argument("--vae is required when an output image is requested (pass --no-vae or --no-png to skip PNG output)");
     const bool decode = !a.no_vae && !a.vae.empty();
     auto route = c::image_route(a.te_cache, a.synthetic, a.text_len, decode);
     a.text_len = static_cast<std::uint32_t>(route.tags.size());

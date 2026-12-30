@@ -196,9 +196,9 @@ private:
 
 // The pack's fingerprint: ds41_trellis.hpp trellis_dir_fingerprint over the root and every layer directory below it.
 [[nodiscard]] std::string pack_fingerprint(const std::filesystem::path& root);
-// When the pack root declares its checkpoint source revision (source_revision.txt or SOURCE_REVISION), it must match the
+// The pack root must declare its checkpoint source revision (source_revision.txt or SOURCE_REVISION) and it must match the
 // base model's (general.source.revision of `gguf`, else the revision its file name names; ds41_checkpoint_revision.hpp
-// pack_matches_base_revision); throws std::invalid_argument otherwise. A root without that file is not checked.
+// pack_matches_base_revision); throws std::invalid_argument if missing or mismatched.
 void require_source_revision(const std::filesystem::path& root, const std::filesystem::path& gguf);
 // The routed banks of a slim target (deepseek41_model.hpp SlimRoutedBinder): plans every layer [0, layers) of the pack
 // from its headers (throws on the first layer it cannot bind) and returns the receipt
