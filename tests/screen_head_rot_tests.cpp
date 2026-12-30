@@ -51,18 +51,17 @@ static bool check_rescore(unsigned kept, bool invalid) {
            result.score == (dense ? 2.f : 1.f);
 }
 
-// Replay both orders with different winners. An overflow winner lies
+// Replay every overflow mask with different winners. An overflow winner lies
 // outside the compact list, and a stale partial would win either row.
-static bool check_verify_pair(unsigned kept0, unsigned kept1) {
-    std::vector<float> hidden(2 * width), values(2 * partials, INFINITY);
-    std::vector<unsigned> ids(2 * partials, rows);
-    hidden[0] = 1.f;
-    hidden[width] = -1.f;
-    Winner reference[2]{};
-    for (unsigned m = 0; m < 2; ++m) {
+static bool check_verify_batch(unsigned count, unsigned mask) {
+    std::vector<float> hidden(count * width), values(count * partials, INFINITY);
+    std::vector<unsigned> ids(count * partials, rows);
+    Winner reference[max_batch]{};
+    for (unsigned m = 0; m < count; ++m) {
         const auto row = row_at(m, hidden.data(), values.data(), ids.data());
-        const unsigned kept = m ? kept1 : kept0;
-        const unsigned winner = (kept > limit ? rows - 4U : 7U) + m;
+        hidden[m * width] = m ? -float(m) : 1.f;
+        const unsigned kept = (mask & (1U << m)) ? limit + 1 : 32 + m;
+        const unsigned winner = (kept > limit ? rows - 8U : 7U) + m;
         const auto weight = [=](unsigned r) {
             return (r == winner || r == winner + 2U) ? (m ? -3.f : 2.f) : 0.f;
         };
@@ -83,7 +82,7 @@ static bool check_verify_pair(unsigned kept0, unsigned kept1) {
             row.ids[b] = w.id;
         }
     }
-    for (unsigned m = 0; m < 2; ++m) {
+    for (unsigned m = 0; m < count; ++m) {
         Winner w{-INFINITY, 0};
         for (unsigned i = m * partials; i < (m + 1) * partials; ++i)
             w = best(w, {values[i], ids[i]});
@@ -93,38 +92,37 @@ static bool check_verify_pair(unsigned kept0, unsigned kept1) {
 }
 
 // A zero tail and unit scales make the prefix cut the final survivor cut.
-// Row zero overflows even though row one has only a handful of survivors.
-template<unsigned Bits>
-static bool check_pair_scan() {
+// Even rows overflow while odd rows have only a handful of survivors.
+template<unsigned Bits, unsigned N>
+static bool check_batch_scan() {
     constexpr unsigned n = limit + tile;
-    Query queries[2]{};
+    Query queries[N]{};
     std::mt19937 rng(Bits);
     for (auto &q : queries)
         for (auto &word : q.planes)
             for (auto &plane : word) plane = static_cast<unsigned>(rng());
-    queries[0].step = 0.125f;
-    queries[1].step = 0.25f;
-    queries[0].bias[0] = 123;
-    queries[1].bias[0] = -321;
-    queries[0].add[0] = 65536.f;
-    queries[1].add[0] = 7.f;
+    for (unsigned m = 0; m < N; ++m) {
+        queries[m].step = 0.125f * float(m + 1);
+        queries[m].bias[0] = 123 - 444 * int(m);
+        queries[m].add[0] = m % 2 ? 7.f : 65536.f;
+    }
     std::vector<unsigned> signs(n * Split<Bits>::first);
     for (auto &word : signs) word = static_cast<unsigned>(rng());
 
-    std::vector<float> paired[2], single[2];
+    std::vector<float> batched[N], single[N];
     for (unsigned r = 0; r < n; ++r) {
-        float both[2];
-        prefix_upper<Bits>(signs.data(), r, 1.f, queries, both);
-        for (unsigned m = 0; m < 2; ++m) {
+        float upper[N];
+        prefix_upper<Bits>(signs.data(), r, 1.f, queries, upper);
+        for (unsigned m = 0; m < N; ++m) {
             float one[1];
             prefix_upper<Bits>(signs.data(), r, 1.f, queries + m, one);
-            if (std::bit_cast<unsigned>(both[m]) != std::bit_cast<unsigned>(one[0])) return false;
-            paired[m].push_back(both[m]);
+            if (std::bit_cast<unsigned>(upper[m]) != std::bit_cast<unsigned>(one[0])) return false;
+            batched[m].push_back(upper[m]);
             single[m].push_back(one[0]);
         }
     }
     const auto finish = [](const std::vector<float> &upper, unsigned m) {
-        const float cut = m ? *std::max_element(upper.begin(), upper.end()) : 0.f;
+        const float cut = m % 2 ? *std::max_element(upper.begin(), upper.end()) : 0.f;
         std::vector<unsigned> survivors;
         for (unsigned r = 0; r < n; ++r)
             if (upper[r] >= cut) survivors.push_back(r);
@@ -136,11 +134,17 @@ static bool check_pair_scan() {
         }
         return std::tuple{dense, w.id, w.score, std::move(survivors)};
     };
-    for (unsigned m = 0; m < 2; ++m) {
-        const auto result = finish(paired[m], m);
-        if (std::get<0>(result) != (m == 0) || result != finish(single[m], m)) return false;
+    for (unsigned m = 0; m < N; ++m) {
+        const auto result = finish(batched[m], m);
+        if (std::get<0>(result) != (m % 2 == 0) || result != finish(single[m], m)) return false;
     }
     return true;
+}
+
+template<unsigned Bits>
+static bool check_scans() {
+    return check_batch_scan<Bits, 1>() && check_batch_scan<Bits, 2>() &&
+           check_batch_scan<Bits, 3>() && check_batch_scan<Bits, 4>();
 }
 
 template<unsigned prefix>
@@ -375,7 +379,7 @@ int main() {
     if (!check_f16_act_rounding()) return 1;
     if (!check_tiled_iu4()) return 1;
     if (!check_gaussian_screen<5120, 2048>(9.42f) || !check_gaussian_screen<5632, 2048>(9.42f)) return 1;
-    if (!check_pair_scan<1536>() || !check_pair_scan<2048>()) return 1;
+    if (!check_scans<1536>() || !check_scans<2048>()) return 1;
     constexpr auto prefix_key = "STRIX_NANO_SCREEN_HEAD_ROT_PREFIX";
     constexpr auto sigma_key = "STRIX_NANO_SCREEN_HEAD_ROT_SIGMA";
     set_option(prefix_key, "");
@@ -394,9 +398,9 @@ int main() {
     set_option(prefix_key, "");
     static_assert(partials == 8192 && partials * waves == limit && rows == 4 * limit);
     static_assert(Split<2048>::last * sizeof(unsigned) == 128);
-    for (unsigned a : {32U, limit + 1})
-        for (unsigned b : {64U, limit + 1})
-            if (!check_verify_pair(a, b)) return 1;
+    for (unsigned count = 1; count <= max_batch; ++count)
+        for (unsigned mask = 0; mask < (1U << count); ++mask)
+            if (!check_verify_batch(count, mask)) return 1;
     if (!check_rescore(limit, false) || !check_rescore(limit + 1, false) ||
         !check_rescore(0, true)) return 1;
     static_assert(!fallback(39296) && fallback(157665) && fallback(0, true));

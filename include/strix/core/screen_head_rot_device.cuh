@@ -45,8 +45,8 @@ struct RowState {
 
 template<class C>
 struct WorkspaceFor {
-    QueryFor<C> queries[2];
-    RowState<C> state[2];
+    QueryFor<C> queries[max_batch];
+    RowState<C> state[max_batch];
 };
 
 using Index = IndexFor<Nano>;
@@ -347,7 +347,7 @@ template<unsigned Bits, bool ResetBad, unsigned N, class Head, class C>
 Error launch_split(const IndexFor<C> *idx, WorkspaceFor<C> *ws, Head head, const float *x, unsigned *bad,
                   float *values, unsigned *ids, float sigma, Stream stream) {
     static_assert(std::is_same_v<C, Nano> || Bits == C::prefix);
-    static_assert(N == 1 || N == 2);
+    static_assert(N >= 1 && N <= max_batch);
     constexpr float margin = 0.f; // greedy only
     prepare<Bits, ResetBad><<<N,tile,0,stream>>>(idx,ws,x,bad,sigma);
     scan<Bits,N><<<C::blocks,tile,0,stream>>>(idx,ws);
@@ -365,24 +365,26 @@ Error launch_split(const IndexFor<C> *idx, WorkspaceFor<C> *ws, Head head, const
     return success;
 }
 
-template<bool ResetBad = true, class Head, class C>
-Error launch(const IndexFor<C> *idx, WorkspaceFor<C> *s, Head head, const float *x, unsigned *bad,
+template<unsigned N, bool ResetBad = true, class Head, class C>
+Error launch_batch(const IndexFor<C> *idx, WorkspaceFor<C> *s, Head head, const float *x, unsigned *bad,
                   float *values, unsigned *ids, float sigma, Stream stream) {
     if constexpr (std::is_same_v<C, Nano>) {
         if (active_prefix() == 1536)
-            return launch_split<1536, ResetBad, 1>(idx,s,head,x,bad,values,ids,sigma,stream);
+            return launch_split<1536, ResetBad, N>(idx,s,head,x,bad,values,ids,sigma,stream);
     }
-    return launch_split<C::prefix, ResetBad, 1>(idx,s,head,x,bad,values,ids,sigma,stream);
+    return launch_split<C::prefix, ResetBad, N>(idx,s,head,x,bad,values,ids,sigma,stream);
+}
+
+template<bool ResetBad = true, class Head, class C>
+Error launch(const IndexFor<C> *idx, WorkspaceFor<C> *s, Head head, const float *x, unsigned *bad,
+                  float *values, unsigned *ids, float sigma, Stream stream) {
+    return launch_batch<1, ResetBad>(idx,s,head,x,bad,values,ids,sigma,stream);
 }
 
 template<class Head, class C>
 Error launch_pair(const IndexFor<C> *idx, WorkspaceFor<C> *s, Head head, const float *hidden, unsigned *bad,
                        float *values, unsigned *ids, float sigma, Stream stream) {
-    if constexpr (std::is_same_v<C, Nano>) {
-        if (active_prefix() == 1536)
-            return launch_split<1536, true, 2>(idx,s,head,hidden,bad,values,ids,sigma,stream);
-    }
-    return launch_split<C::prefix, true, 2>(idx,s,head,hidden,bad,values,ids,sigma,stream);
+    return launch_batch<2>(idx,s,head,hidden,bad,values,ids,sigma,stream);
 }
 
 __device__ __forceinline__ float warp_sum32(float v) {

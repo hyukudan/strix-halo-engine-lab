@@ -169,10 +169,13 @@ struct QueryFor {
 
 using Query = QueryFor<Config<>>;
 
-// Both accumulators consume the same tiled sign word before advancing.
+inline constexpr unsigned max_batch = 4;
+
+// All accumulators consume the same tiled sign word before advancing.
 template<unsigned Bits, unsigned N, class C>
 STRIX_ROT_HD inline void prefix_upper(const unsigned *bits, unsigned r, float scale,
                                        const QueryFor<C> *queries, float (&upper)[N]) {
+    static_assert(N >= 1 && N <= max_batch);
     int sum[N]{};
 #if defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll 4
