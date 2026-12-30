@@ -12,16 +12,16 @@ namespace strix::magi2 {
 //
 // Keys are packed `(head_index, expert_id)`. Entries are stored in a flat array
 // indexed by `std::uint32_t` slot IDs linked in MRU (`head_`) to LRU (`tail_`)
-// order. Because every `find()` / `insert()` stamps `last_step = step` and moves
-// the slot to `head_`, monotonically non-decreasing `step` values keep the list
-// sorted in non-increasing `last_step` order, so `tail_` is always the stalest
-// entry in O(1).
+// order. Because every `lookup_hit()` / `acquire_for_insert()` stamps
+// `last_step = step` and moves the slot to `head_`, monotonically non-decreasing
+// `step` values keep the list sorted in non-increasing `last_step` order, so
+// `tail_` is always the stalest entry in O(1).
 //
 // Eviction is scan-resistant: when all slots are occupied, `tail_` is evicted
 // only if it was not touched in `step` or `step - 1` (`step >= 2 && last_step <
-// step - 1`). Otherwise `insert()` returns `kInvalid` so callers bypass the
-// cache instead of thrashing hot experts during cyclic sweeps where working set
-// exceeds RAM capacity.
+// step - 1`). Otherwise `acquire_for_insert()` returns `kInvalid` so callers
+// bypass the cache instead of thrashing hot experts during cyclic sweeps where
+// working set exceeds RAM capacity.
 class ExpertCacheIndex {
 public:
     static constexpr std::uint32_t kInvalid = (std::numeric_limits<std::uint32_t>::max)();
@@ -95,7 +95,6 @@ public:
             slot = static_cast<std::uint32_t>(next_free_++);
             entries_[slot].key = key;
             entries_[slot].last_step = step;
-            entries_[slot].occupied = true;
             push_front(slot);
             map_.emplace(key, slot);
             return slot;
@@ -121,7 +120,6 @@ private:
         std::uint32_t last_step = 0;
         std::uint32_t prev = kInvalid;
         std::uint32_t next = kInvalid;
-        bool occupied = false;
     };
 
     void push_front(std::uint32_t slot) noexcept {

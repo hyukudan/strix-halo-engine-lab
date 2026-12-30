@@ -164,7 +164,7 @@ struct Runner final : DeviceState::Binding {
     unsigned step = 0;
     Bytes hits[3]{};
     // Per-step split timing and exact I/O telemetry.
-    double ssd_wait_ms = 0.0, gpu_wait_ms = 0.0;
+    double ssd_wait_ms = 0.0, gpu_wait_ms = 0.0, exp_cache_copy_ms = 0.0;
     Bytes expert_bytes_read = 0, fixed_bytes_read = 0;
     Bytes sparse_heads = 0, disk_heads_routed = 0, disk_experts_active = 0;
     // Cross-step disk expert overlap telemetry (for P1-3 per-expert tiering decision).
@@ -473,24 +473,35 @@ struct Runner final : DeviceState::Binding {
             const auto &active = layer_active[h];
             if (!active.empty() && expert_cache_enabled) {
                 const std::uint32_t cstep = cache_step();
+                std::vector<std::pair<unsigned, std::uint32_t>> hit_copies;
+                hit_copies.reserve(active.size());
                 slot->miss_ids.reserve(active.size());
                 for (unsigned e : active) {
                     const std::uint32_t cached =
                         expert_cache_index.lookup_hit(static_cast<std::uint32_t>(i), e, cstep);
                     if (cached != ExpertCacheIndex::kInvalid) {
-                        std::memcpy(slot->ptr + static_cast<std::size_t>(e) * slot_bytes,
-                                    expert_slab_ptr(cached), slot_bytes);
+                        hit_copies.emplace_back(e, cached);
                     } else {
                         slot->miss_ids.push_back(e);
                     }
                 }
                 slot->runs = coalesce_runs(active);
+                // Launch NVMe miss reads first so hit memcpy overlaps with SSD I/O
+                // (miss_ids and hit_copies are strictly disjoint expert slots).
                 if (!slot->miss_ids.empty()) {
                     slot->futures = cuda::core::read_sparse_bank_planes(
                         std::move(planes), slot->miss_ids, slot->ptr, slot_bytes, experts_per_head,
                         job.io_threads);
                     expert_bytes_read += static_cast<Bytes>(slot->miss_ids.size()) * slot_bytes;
                     ++sparse_heads;
+                }
+                if (!hit_copies.empty()) {
+                    const auto t0 = Clock::now();
+                    for (const auto [e, cached] : hit_copies) {
+                        std::memcpy(slot->ptr + static_cast<std::size_t>(e) * slot_bytes,
+                                    expert_slab_ptr(cached), slot_bytes);
+                    }
+                    exp_cache_copy_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 }
                 slot->index = i;
                 return;
@@ -576,17 +587,21 @@ struct Runner final : DeviceState::Binding {
         const Bytes avail_ram = exec::free_physical_bytes();
         const Bytes ram_budget = j.cache_ram_gib < 0 ? avail_ram / 2 : j.cache_ram_gib * gib;
         sparse_io = envcfg::flag("STRIX_MAGI2_SPARSE_IO", true);
-        expert_cache_enabled = sparse_io && envcfg::flag("STRIX_MAGI2_EXPERT_CACHE", false);
+        const bool expert_cache_requested = envcfg::flag("STRIX_MAGI2_EXPERT_CACHE", false);
+        expert_cache_enabled = sparse_io && expert_cache_requested;
+        if (expert_cache_requested && !sparse_io) {
+            std::fprintf(stderr, "magi2: STRIX_MAGI2_EXPERT_CACHE=1 ignored because STRIX_MAGI2_SPARSE_IO=0\n");
+        }
         // Dense/fixed weights (~11 GB) are read on every step; reserve their RAM budget first
         // (capped so smaller budgets still leave room for MoE banks) before sizing host MoE banks.
+        const Bytes vram_budget = j.cache_vram_gib < 0 ? budget : j.cache_vram_gib * gib;
         const Bytes fixed_reserve = ram_budget > 0 ? (std::min)(fixed_cache_cap, ram_budget / 2) : 0;
         const Bytes moe_ram_budget = ram_budget - fixed_reserve;
-        cache = Cache(heads, bytes, j.cache_vram_gib < 0 ? budget : j.cache_vram_gib * gib,
-                      expert_cache_enabled ? 0 : moe_ram_budget);
+        cache = Cache(heads, bytes, vram_budget, expert_cache_enabled ? 0 : moe_ram_budget);
         for (size_t i = 0; i < cache.device_count; ++i)
             device.push_back(mem.alloc<unsigned char>(bytes));
         host.resize(cache.host_count);
-        const Bytes planned_host = Bytes(cache.host_count) * bytes;
+        Bytes planned_host = Bytes(cache.host_count) * bytes;
         fixed_budget = expert_cache_enabled
                            ? fixed_reserve
                            : (ram_budget > planned_host ? (ram_budget - planned_host) : 0);
@@ -636,12 +651,22 @@ struct Runner final : DeviceState::Binding {
             prefetch_slots.push_back(std::move(slot));
         }
         if (expert_cache_enabled) {
+            const Bytes disk_heads = heads > cache.device_count ? (heads - cache.device_count) : 0;
+            const Bytes max_exp_slots = disk_heads * experts_per_head;
             const Bytes prefetch_bytes = Bytes(prefetch_slots.size()) * bytes;
             const Bytes expert_cache_budget =
                 moe_ram_budget > prefetch_bytes ? (moe_ram_budget - prefetch_bytes) : 0;
-            const std::size_t target_exp_slots = static_cast<std::size_t>(expert_cache_budget / slot_bytes);
-            if (target_exp_slots > 0U &&
-                target_exp_slots <= (std::numeric_limits<std::size_t>::max)() / slot_bytes) {
+            const Bytes raw_exp_slots = expert_cache_budget / slot_bytes;
+            const std::size_t target_exp_slots =
+                static_cast<std::size_t>((std::min)(raw_exp_slots, max_exp_slots));
+            const char *fallback_reason = nullptr;
+            if (disk_heads == 0) {
+                fallback_reason = "no disk heads to cache";
+            } else if (target_exp_slots == 0U) {
+                fallback_reason = "remaining RAM budget after fixed_budget and prefetch_slots is 0 slots";
+            } else if (target_exp_slots > (std::numeric_limits<std::size_t>::max)() / slot_bytes) {
+                fallback_reason = "expert cache size overflow";
+            } else {
                 try {
                     expert_cache_slab.reset(static_cast<unsigned char *>(
                         ::operator new(target_exp_slots * slot_bytes, std::align_val_t{File::kAlign})));
@@ -649,10 +674,18 @@ struct Runner final : DeviceState::Binding {
                 } catch (const std::bad_alloc &) {
                     expert_cache_slab.reset();
                     expert_cache_index.reset(0);
-                    expert_cache_enabled = false;
+                    fallback_reason = "host slab allocation failed (std::bad_alloc)";
                 }
-            } else {
+            }
+            if (fallback_reason != nullptr) {
                 expert_cache_enabled = false;
+                cache = Cache(heads, bytes, vram_budget, moe_ram_budget);
+                host.resize(cache.host_count);
+                planned_host = Bytes(cache.host_count) * bytes;
+                fixed_budget = ram_budget > planned_host ? (ram_budget - planned_host) : 0;
+                std::fprintf(stderr,
+                             "magi2: STRIX_MAGI2_EXPERT_CACHE=1 fell back to whole-bank cache (%s)\n",
+                             fallback_reason);
             }
         }
         prev_disk_experts.assign(heads, HeadBitset{});
@@ -700,6 +733,7 @@ struct Runner final : DeviceState::Binding {
         std::fill_n(hits, 3, 0);
         ssd_wait_ms = 0.0;
         gpu_wait_ms = 0.0;
+        exp_cache_copy_ms = 0.0;
         expert_bytes_read = 0;
         fixed_bytes_read = 0;
         sparse_heads = 0;
@@ -755,7 +789,7 @@ struct Runner final : DeviceState::Binding {
         ++step;
         if (job.stats) {
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-            const double compute_ms = (std::max)(0.0, ms - ssd_wait_ms - gpu_wait_ms);
+            const double compute_ms = (std::max)(0.0, ms - ssd_wait_ms - gpu_wait_ms - exp_cache_copy_ms);
             const auto total_read = expert_bytes_read + fixed_bytes_read;
             const double wait_gbps = ssd_wait_ms > 0.0 ? double(total_read) / (ssd_wait_ms * 1e6) : 0.0;
             const double eff_gbps = ms > 0.0 ? double(total_read) / (ms * 1e6) : 0.0;
@@ -789,11 +823,13 @@ struct Runner final : DeviceState::Binding {
                     total_lookups > 0 ? 100.0 * double(es.hits) / double(total_lookups) : 0.0;
                 std::fprintf(stderr,
                              " exp_cache_hits=%llu exp_cache_misses=%llu exp_cache_hit_pct=%.2f%% "
-                             "exp_cache_evictions=%llu exp_cache_slots=%zu",
+                             "exp_cache_evictions=%llu exp_cache_bypasses=%llu exp_cache_slots=%zu "
+                             "exp_cache_copy_ms=%.2f",
                              static_cast<unsigned long long>(es.hits),
                              static_cast<unsigned long long>(es.misses), hit_pct,
                              static_cast<unsigned long long>(es.evictions),
-                             expert_cache_index.capacity());
+                             static_cast<unsigned long long>(es.bypasses),
+                             expert_cache_index.capacity(), exp_cache_copy_ms);
             }
             std::fputc('\n', stderr);
         }
@@ -989,17 +1025,6 @@ struct Runner final : DeviceState::Binding {
                         throw std::runtime_error("magi2: prefetch did not prepare requested expert bank");
                 }
                 wait_slot_reads(*ps);
-                if (expert_cache_enabled && !ps->miss_ids.empty()) {
-                    const std::uint32_t cstep = cache_step();
-                    for (std::uint64_t e : ps->miss_ids) {
-                        const std::uint32_t dst_slot = expert_cache_index.acquire_for_insert(
-                            static_cast<std::uint32_t>(index), static_cast<std::uint32_t>(e), cstep);
-                        if (dst_slot != ExpertCacheIndex::kInvalid) {
-                            std::memcpy(expert_slab_ptr(dst_slot),
-                                        ps->ptr + static_cast<std::size_t>(e) * slot_bytes, slot_bytes);
-                        }
-                    }
-                }
                 if (ps->pinned) {
                     bool submitted = false;
                     try {
@@ -1032,6 +1057,22 @@ struct Runner final : DeviceState::Binding {
                     } else if (!ps->empty_sparse) {
                         upload_from_host_timed(bank, ps->ptr, bytes);
                     }
+                }
+                // Populate the expert cache slab after launching async H2D upload so CPU
+                // memcpy overlaps with PCIe DMA (both only read ps->ptr, which stays live
+                // until ps->upload_done completes).
+                if (expert_cache_enabled && !ps->miss_ids.empty()) {
+                    const auto t0 = Clock::now();
+                    const std::uint32_t cstep = cache_step();
+                    for (std::uint64_t e : ps->miss_ids) {
+                        const std::uint32_t dst_slot = expert_cache_index.acquire_for_insert(
+                            static_cast<std::uint32_t>(index), static_cast<std::uint32_t>(e), cstep);
+                        if (dst_slot != ExpertCacheIndex::kInvalid) {
+                            std::memcpy(expert_slab_ptr(dst_slot),
+                                        ps->ptr + static_cast<std::size_t>(e) * slot_bytes, slot_bytes);
+                        }
+                    }
+                    exp_cache_copy_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 }
                 ps->index.reset();
                 ps->runs.clear();
