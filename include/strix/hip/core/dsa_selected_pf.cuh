@@ -167,7 +167,9 @@ struct Prefetch {
 #endif
 
 #if STRIX_DSA_SELECTED_PF_SWIZZLE_8W
-__attribute__((amdgpu_num_vgpr(240)))
+// Three 8-wave groups per WGP need six waves per SIMD. A VGPR cap alone
+// can still leave the kernel descriptor padded past that occupancy tier.
+__attribute__((amdgpu_waves_per_eu(6)))
 #endif
 static __global__ __launch_bounds__(threads) void attention(
     const _Float16 *buffer, const unsigned *ids, const unsigned *counts,
@@ -258,7 +260,6 @@ static __global__ __launch_bounds__(threads) void attention(
         const bool more = start + tile < keys.size;
         if (more) stage.fetch_k(buffer, id, limit, parity, wave);
         current = next;
-        next.fetch(keys, start + 2 * tile, slot, wave, limit);
 #elif STRIX_DSA_SELECTED_PF_SWIZZLE
         id = next;
         next = lookup(keys, start + 2 * tile + slot, limit);
@@ -301,6 +302,8 @@ static __global__ __launch_bounds__(threads) void attention(
         stage.publish(storage.values, wave, lane);
         __syncthreads();
         if (more) stage.fetch_v(buffer, current, limit, lane);
+        // Consume this set of V IDs before fetching the next set across PV.
+        next.fetch(keys, start + 2 * tile, slot, wave, limit);
 #elif STRIX_DSA_SELECTED_PF_SWIZZLE
         // All score readers have finished. Publish V before any wave starts PV.
 #pragma unroll
