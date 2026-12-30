@@ -59,6 +59,17 @@ void test_json_and_errors() {
     }
 }
 
+void test_score_adjustment() {
+    SensitivityTable table;
+    CHECK(SensitivityTable::parse("hot\t2.4\t0.5\ncold\t2.4\nfixed\t2.4\t1\t225", table));
+    constexpr std::array<unsigned, 3> widths{225, 275, 325};
+    CHECK(table.bits_for("hot", "", widths) == 225U);
+    CHECK(table.bits_for("hot", "", widths, {}, "", 0.5) == 275U);
+    CHECK(table.bits_for("cold", "", widths, {}, "", 0.5) == 225U);
+    CHECK(table.bits_for("fixed", "", widths, {}, "", 1.0) == 225U);
+    CHECK(!table.bits_for("missing", "", widths, {}, "", 1.0));
+}
+
 void test_quantization() {
     CHECK(quantize_bpw(1.75) == 225U);
     CHECK(quantize_bpw(4.5) == 4U);
@@ -97,6 +108,7 @@ int main() {
     try {
         test_tsv_lookup();
         test_json_and_errors();
+        test_score_adjustment();
         test_quantization();
         test_s2_fallback();
     } catch (const std::exception& e) {

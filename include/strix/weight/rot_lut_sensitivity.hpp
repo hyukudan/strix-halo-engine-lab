@@ -195,11 +195,13 @@ class SensitivityTable {
     [[nodiscard]] std::optional<unsigned> bits_for(std::string_view entry, std::string_view tensor = {},
                                                    std::span<const unsigned> allowed = kDefaultAllowedWidths,
                                                    std::optional<unsigned> layer = std::nullopt,
-                                                   std::string_view matrix_kind = {}) const noexcept {
+                                                   std::string_view matrix_kind = {},
+                                                   double bpw_per_score = 0.0) const noexcept {
         const SensitivityEntry* found = find(entry, tensor, layer, matrix_kind);
         if (!found) return std::nullopt;
         if (found->bits_override) return *found->bits_override;
-        return quantize_bpw(found->target_bpw, allowed);
+        // Opt in only for raw targets. Panel producers may already price sensitivity into bpw.
+        return quantize_bpw(found->target_bpw + bpw_per_score * found->sensitivity, allowed);
     }
 
     [[nodiscard]] static bool parse_tsv(std::string_view text, SensitivityTable& out, std::string* error = nullptr) {

@@ -51,6 +51,7 @@ def check(exe, d):
         del receipt["seconds"]
         return receipt, result.stderr, out.read_bytes()
 
+    banks = {}
     for bpw, bits in [(2.25, 225), (2.5, 275), (4.5, 325)]:
         panel = [dict(layer=3, matrix=m, bpw=bpw, sens=0.25) for m in ("w1", "w2")]
         (d / "panel.json").write_text(json.dumps(panel), encoding="ascii")
@@ -59,6 +60,7 @@ def check(exe, d):
         reference = run(*explicit, *calibration())
         receipt, errors, payload = reference
         size = N * N * bits // 800
+        banks[bits] = payload[64:64 + size], payload[64 + size:]
         assert payload[:8] == b"NCRTLT01" and struct.unpack_from("<H", payload, 12) == (bits,)
         assert receipt["bits"] == bits and receipt["backend"] == "cpu"
         assert receipt["bytes"] == len(payload) == 64 + 2 * size
@@ -74,10 +76,36 @@ def check(exe, d):
             actual = run("--sensitivity", table, *calibration())
             assert actual == reference, (bits, table, actual[:2], reference[:2])
 
+    (d / "mixed").write_text("layer.3\t2.75\n3:w1\t3\t0\t225\n3:w2\t2.75\t0.5")
+    receipt, _, mixed = run("--sensitivity", "mixed", "--bpw-per-score", "1", *calibration())
+    assert struct.unpack_from("<IHH", mixed, 8) == (2, 225, 325)
+    assert receipt["bits"] == 225 and receipt["w2_bits"] == 325
+    assert mixed[64:] == banks[225][0] + banks[325][1]
+    (d / "mixed").write_text("layer.3\t2.75\n3:w1\t2.25")
+    assert run("--sensitivity", "mixed", *calibration())[2][64:] == banks[225][0] + banks[275][1]
+
+    # Reverse file order and alternate held-out statistics to catch stale layer selection.
+    corr = [1.0 if i == j else 0.9 for i in range(N) for j in range(i + 1)]
+    eye = [float(i == j) for i in range(N) for j in range(i + 1)]
+    for layer in range(36):
+        (d / f"moe-{layer:02}.bin").write_bytes((d / "weights").read_bytes())
+    for name, start in [("fit", 100), ("test", 200)]:
+        records = [(f"{l}.0.w{m}", 40, corr if name == "fit" or l % 2 == m % 2 else eye, [f"w{m}"])
+                   for m in (2, 1) for l in reversed(range(36))]
+        write_moments_v4(d / name, N, records, first_id=start)
+    subprocess.run([exe, "--in-dir", ".", "--out-dir", "layers", "--expert-count", "1",
+                    "--hidden", str(N), "--latent", str(N), "--bits", "325", *calibration()],
+                   cwd=d, capture_output=True, check=True)
+    for layer in range(36):
+        data = (d / "layers" / f"moe-{layer:02}.rotlut").read_bytes()
+        assert data[:64] == payload[:64]
+        w1, w2 = banks[325]
+        assert data[64:] == (w1 + w2 if layer % 2 else w2 + w1)
+    assert run("--bits", "325", *calibration())[2] == payload
+
     for text, reason in [("# no rows", "empty sensitivity table"), ("[]", "empty sensitivity table"),
                          ("layer.3\tnan", "invalid target_bpw"), ("[{", "invalid sensitivity JSON"),
-                         ("layer.3\t4\t0\t4", "unsupported width"),
-                         ("3:w1\t2.25\n3:w2\t3.25", "one width for W1 and W2")]:
+                         ("layer.3\t4\t0\t4", "unsupported width")]:
         (d / "bad").write_text(text, encoding="ascii")
         run("--sensitivity", "bad", refusal=reason)
     run("--layer-bits", "275,", refusal="invalid --layer-bits width")

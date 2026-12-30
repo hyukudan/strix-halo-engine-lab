@@ -162,6 +162,8 @@ struct ByteSummary {
 }
 
 // 64-byte little-endian header preceding contiguous W1 and W2 tile banks.
+// V2 uses bits for W1 and flags for W2. Single-codec loaders must reject it.
+inline constexpr std::uint32_t kSplitVersion = 2U;
 struct alignas(64) LayerFileHeader {
     std::array<std::uint8_t, 8> magic = kFileMagic;
     std::uint32_t version = kFileVersion;
@@ -183,13 +185,15 @@ static_assert(sizeof(LayerFileHeader) == kHeaderBytes);
         return false;
     };
     if (h.magic != kFileMagic) return fail("invalid rot-lut layer magic");
-    if (h.version != kFileVersion) return fail("unsupported rot-lut layer version");
+    if (h.version != kFileVersion && h.version != kSplitVersion) return fail("unsupported rot-lut layer version");
     if (!valid_bits(h.bits)) return fail("invalid rot-lut width (expected 225, 275, or 325)");
     if (h.expert_count == 0U || h.hidden == 0U || h.latent == 0U) return fail("empty rot-lut layer dimensions");
     if (h.hidden % 64U != 0U || h.latent % 64U != 0U) return fail("rot-lut layer dimensions must be multiples of 64");
+    const auto w2 = h.version == kSplitVersion ? h.flags : h.bits;
+    if (!valid_bits(w2)) return fail("invalid W2 width");
     const Bits b = static_cast<Bits>(h.bits);
     const auto expected = byte_summary(b, h.expert_count, h.hidden, h.latent, 1U);
-    if (h.w1_bytes != expected.w1_bytes || h.w2_bytes != expected.w2_bytes)
+    if (h.w1_bytes != expected.w1_bytes || h.w2_bytes != byte_summary(static_cast<Bits>(w2), h.expert_count, h.hidden, h.latent, 1U).w2_bytes)
         return fail("rot-lut layer payload sizes disagree with header shape");
     for (const auto z : h.reserved)
         if (z != 0U) return fail("non-zero reserved bytes in rot-lut layer header");
@@ -203,8 +207,13 @@ inline void write_layer_file(const std::string& path,
                              std::uint32_t hidden,
                              std::uint32_t latent,
                              std::span<const std::uint8_t> w1_tiles,
-                             std::span<const std::uint8_t> w2_tiles) {
+                             std::span<const std::uint8_t> w2_tiles,
+                             std::optional<Bits> w2_bits = {}) {
     LayerFileHeader hdr{};
+    if (w2_bits && *w2_bits != bits) {
+        hdr.version = kSplitVersion;
+        hdr.flags = static_cast<std::uint16_t>(*w2_bits);
+    }
     hdr.bits = static_cast<std::uint16_t>(bits);
     hdr.first_expert = first_expert;
     hdr.expert_count = expert_count;
@@ -223,13 +232,15 @@ inline void write_layer_file(const std::string& path,
     if (!out) throw std::runtime_error("write_layer_file: short write on " + path);
 }
 
-[[nodiscard]] inline LayerFileHeader read_layer_header(std::ifstream& in) {
+[[nodiscard]] inline LayerFileHeader read_layer_header(std::ifstream& in, bool allow_split = false) {
     LayerFileHeader hdr{};
     in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
     if (static_cast<std::size_t>(in.gcount()) != sizeof(hdr))
         throw std::runtime_error("read_layer_header: truncated header");
     std::string err;
     if (!validate_header(hdr, &err)) throw std::runtime_error("read_layer_header: " + err);
+    if (!allow_split && hdr.version == kSplitVersion)
+        throw std::runtime_error("read_layer_header: mixed W1/W2 requires a dual-codec reader");
     return hdr;
 }
 
