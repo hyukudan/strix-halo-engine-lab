@@ -52,7 +52,7 @@ struct Args {
 #else
     v::ImageDecoder decoder = v::ImageDecoder::fp32_host;
 #endif
-    bool inspect=false,fast_sparse=false,dist=false,attn_2p15=true,latent_only=false;
+    bool inspect=false,fast_sparse=true,dist=false,attn_2p15=true,latent_only=false;
     bool eager_prepare=true,vae_parallel=true,dump_receipts=false,no_te_cache=false,daemon=false;
     // sequence pair: tail row share of the split K/V schedule (0: one message per block), per-block exposure
     // receipts; TE before (not alongside) DiT residency; VAE loaded after (not during) sampling
@@ -70,7 +70,7 @@ std::uint32_t integer(const std::string& s) {
 Args parse(int argc,char** argv) {
     Args a;
     bool decoder_selected = false;
-    bool staging_explicit = false;
+    bool staging_explicit = false, kv_fmt_explicit = false;
     for(int i=1;i<argc;++i) {
         const std::string k=argv[i];
         auto val=[&]() { if(i+1>=argc) throw std::invalid_argument("missing option value"); return std::string(argv[++i]); };
@@ -90,7 +90,7 @@ Args parse(int argc,char** argv) {
         else if(k=="--pair-split-tail") { const auto v=val(); if(v=="auto") a.split_tail=kSplitAuto; else { a.split_tail=integer(v); if(a.split_tail>=100) throw std::invalid_argument("--pair-split-tail must be auto or 0..99"); } }
         else if(k=="--pair-staging") { a.pair.staging(val()); staging_explicit=true; }
         else if(k=="--pair-crc") a.pair.crc(val());
-        else if(k=="--pair-kv-fmt") a.pair.kv(val());
+        else if(k=="--pair-kv-fmt") { a.pair.kv(val()); kv_fmt_explicit=true; }
         else if(k=="--pair-fc1") {
             const auto v=val();
             if(v!="plain" && v!="fused") throw std::invalid_argument("--pair-fc1 must be plain or fused");
@@ -106,14 +106,16 @@ Args parse(int argc,char** argv) {
             a.decoder = decoder;
             decoder_selected = true;
         } else if(k=="--fast-sparse") a.fast_sparse=true;
+        else if(k=="--exact" || k=="--no-fast-sparse") a.fast_sparse=false;
         else if(k=="--dump-receipts") a.dump_receipts=true;
         else if(k=="--no-te-cache") a.no_te_cache=true;
         else if(k=="--daemon") a.daemon=true;
         else if(k=="--dist") a.dist=true; else if(k=="--attn-score-2p15") a.attn_2p15=true; else if(k=="--attn-score-2p14") a.attn_2p15=false;
-        else if(k=="--help") { std::cout<<"strix-h3-image --model MODEL_DIR_OR_FILE [--dit FILE] --prompt TEXT --te-pack TE_PACK [--tokenizer DIR] [--pdd-bank raw|fused | --pdd-fused-heads FILE] --width W --height H --seed N [--ref PNG] [--vae FILE] [--output PNG] [--world 2 --rank R --transport usb4gpu|usb4auto|usb4-host] [--parallel auto|sequence|request] [--requests N (same prompt; seed+index)] [--daemon (resident stdin loop: SEED\\tOUTPUT\\tPROMPT)] [--vae-parallel auto|off] [--pair-kv-fmt bf16|i8|i4 (default bf16)] [--pair-split-tail auto|PCT (0..99; auto: 20 up to 2048 packed rows, else 30; 0 = one K/V message per block)] [--pair-fc1 plain|fused (default fused)] [--pair-staging copy|coherent (one K/V message)] [--pair-crc inline|deferred] [--pair-timing] [--serial-te] [--serial-vae] [--lazy-prepare] [--dump-receipts] [--no-te-cache] [--dist] [--vae-fp32-host|--vae-fp32-gpu|--fast-vae-fp16] [--fast-sparse (defaults to pruned bf16 with sparse head split off; for fast i8 sparse pass --pair-kv-fmt i8 and STRIX_H3_SPARSE_HEAD_SPLIT=1)] [--attn-score-2p15] [--print-config] [--latent-only] [--decode-latent LATENT.f32]\n"; std::exit(0); }
+        else if(k=="--help") { std::cout<<"strix-h3-image --model MODEL_DIR_OR_FILE [--dit FILE] --prompt TEXT --te-pack TE_PACK [--tokenizer DIR] [--pdd-bank raw|fused | --pdd-fused-heads FILE] --width W --height H --seed N [--ref PNG] [--vae FILE] [--output PNG] [--world 2 --rank R --transport usb4gpu|usb4auto|usb4-host] [--parallel auto|sequence|request] [--requests N (same prompt; seed+index)] [--daemon (resident stdin loop: SEED\\tOUTPUT\\tPROMPT)] [--vae-parallel auto|off] [--pair-kv-fmt bf16|i8|i4 (default i8 for world 2 sparse sequence, bf16 otherwise)] [--pair-split-tail auto|PCT (0..99; auto: 20 up to 2048 packed rows, else 30; 0 = one K/V message per block)] [--pair-fc1 plain|fused (default fused)] [--pair-staging copy|coherent (one K/V message)] [--pair-crc inline|deferred] [--pair-timing] [--serial-te] [--serial-vae] [--lazy-prepare] [--dump-receipts] [--no-te-cache] [--dist] [--vae-fp32-host|--vae-fp32-gpu|--fast-vae-fp16] [--fast-sparse (default, set STRIX_H3_SPARSE_HEAD_SPLIT=0 to disable head splitting)] [--exact|--no-fast-sparse (dense attention, bf16 pair K/V by default)] [--attn-score-2p15] [--print-config] [--latent-only] [--decode-latent LATENT.f32]\n"; std::exit(0); }
         else throw std::invalid_argument("unknown image option");
     }
     a.work=d::image_work(a.parallel,a.requests,a.seed,a.world,a.rank);
+    if(a.work.sequence && a.fast_sparse && !kv_fmt_explicit) a.pair.kv_fmt=d::KvFmt::i8;
     if(!staging_explicit && (!a.work.sequence || (a.split_tail!=kSplitAuto && a.split_tail))) a.pair.coherent=false;
     if(a.pair.coherent && (!a.work.sequence || (a.split_tail!=kSplitAuto && a.split_tail)))
         throw std::invalid_argument("coherent staging requires the sequence pair and --pair-split-tail auto or 0");
@@ -829,6 +831,7 @@ int main(int argc,char** argv) try {
                  <<",\"reference_count\":"<<a.refs.size()<<",\"packed_tokens\":null,\"steps\":6,\"cfg\":false,\"world\":"<<a.world
                  <<",\"rank\":"<<a.rank<<",\"requests\":"<<a.requests<<",\"local_requests\":"<<a.work.requests.size()
                  <<",\"parallel\":\""<<(a.work.sequence?"sequence":"request")<<"\",\"eager_prepare\":"<<(a.eager_prepare || a.work.sequence || a.dist?"true":"false")
+                 <<",\"pair_kv_fmt\":\""<<(a.pair.kv_fmt==d::KvFmt::bf16?"bf16":a.pair.kv_fmt==d::KvFmt::i8?"i8":"i4")<<"\""
                  <<",\"pair_staging\":\""<<(a.work.sequence?(a.pair.coherent?"coherent":"copy"):"none")<<"\""
                  <<",\"pair_crc_requested\":\""<<(a.pair.defer_crc?"deferred-if-verified":"inline")<<"\""
                  <<",\"host_chunk_bytes\":"<<(a.work.sequence?d::host_chunk_bytes(a.split_tail!=0):0U)
