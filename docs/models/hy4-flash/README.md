@@ -261,11 +261,11 @@ Sampled-request parity on the device pair and broader serving qualification rema
 ### Rot-lut pack (explicit draft)
 
 `STRIX_ROT_LUT_PACK=PACK` (unset by default; FAST or TURBO by the pack's first gate) binds a checked rot-lut pack
-through the shared [family binding](../../engine/rot-lut-pack-binding.md). The Hy4 forward consumes the head class:
-a rank that holds the head evaluates its decode head (the step, the verify rows and the prompt's last row) from the
-pack's `output.weight` matrix through the shared launcher, in place of the BF16 head and of the Q8 head copy. The
-drafter heads keep the checkpoint rows. Dense and routed-expert classes of a pack are recorded as declines and keep
-their own images. The served execution identity carries the pack identity. This form is a draft: it has host checks
+through the shared [family binding](../../engine/rot-lut-pack-binding.md). On one node or with `--pair-cut`, the
+`hy4.1` HIP forward binds dense projections and the output head (rot-lut4/6) and routed experts (rot-lut275/325).
+The server rejects `--tp2` when a pack route is bound. The rank holding the head uses the pack's `output.weight`
+for decode, verification and the last prompt row. Drafter heads keep the checkpoint rows.
+The served execution identity carries the pack identity. This draft has host checks
 and a `gfx1151` compile only, with no device execution, quality gate or timing yet, so it stays an explicit opt-in.
 
 ## Measured

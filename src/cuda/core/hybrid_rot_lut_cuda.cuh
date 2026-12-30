@@ -484,6 +484,10 @@ struct PrefillImmaArgs {
     unsigned ksteps{};              // groups >> lane_shift
     unsigned panels{};              // rows / (32 >> lane_shift)
     unsigned groups{};              // cols / 64
+    // A caller already iterating experts can pass one contiguous group by
+    // value instead of uploading count, begins and experts for every launch.
+    unsigned single_count{};
+    unsigned single_expert{};
 };
 
 // Slot-resolved IMMA kernel using `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`.
@@ -506,8 +510,8 @@ prefill_imma_slot_kernel(PrefillImmaArgs<SlotLookup> a) {
     const unsigned group = blockIdx.y;
     if (a.pairs.count && group >= *a.pairs.count) return;
     const unsigned first = a.pairs.count ? a.pairs.begins[group] : group;
-    const unsigned count = a.pairs.count ? (a.pairs.begins[group + 1] - first) : 1U;
-    const unsigned expert = a.pairs.experts[group];
+    const unsigned count = a.pairs.count ? (a.pairs.begins[group + 1] - first) : (a.single_count ? a.single_count : 1U);
+    const unsigned expert = a.single_count ? a.single_expert : a.pairs.experts[group];
     const std::int32_t slot = a.lookup(expert);
     if (slot < 0) return;
 
@@ -666,6 +670,7 @@ inline cudaError_t launch_prefill_imma_slot(const PrefillImmaArgs<SlotLookup>& a
                                             unsigned n_groups,
                                             unsigned z_tiles,
                                             cudaStream_t stream) {
+    if (a.single_count && (n_groups != 1U || a.pairs.count)) return cudaErrorInvalidValue;
     if (!n_groups || !a.rows || !a.groups) return cudaErrorInvalidValue;
     const unsigned z = z_tiles ? z_tiles : 1U;
     dim3 grid(1U, n_groups, z);
