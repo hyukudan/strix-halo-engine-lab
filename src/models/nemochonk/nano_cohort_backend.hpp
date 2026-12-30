@@ -725,6 +725,7 @@ private:
         const void* hip_a4_codes = nullptr;
         const void* hip_a4_u = nullptr;
         const void* hip_a4_base = nullptr;
+        const void* hip_shortcut_x16 = nullptr;
 #ifdef STRIX_NANO_USE_HIPBLAS
         const void* cublas_c_bf16 = nullptr;
         std::array<const void*, gn::CublasCtx::kMoeStreams> cublas_moe_c_bf16{};
@@ -746,6 +747,7 @@ private:
         s.hip_a4_codes = runner_.pf.hip_a4_codes ? runner_.pf.hip_a4_codes->p : nullptr;
         s.hip_a4_u = runner_.pf.hip_a4_u ? runner_.pf.hip_a4_u->p : nullptr;
         s.hip_a4_base = runner_.pf.hip_a4_base ? runner_.pf.hip_a4_base->p : nullptr;
+        s.hip_shortcut_x16 = runner_.pf.hip_shortcut_x16 ? runner_.pf.hip_shortcut_x16->p : nullptr;
 #ifdef STRIX_NANO_USE_HIPBLAS
         s.cublas_c_bf16 = runner_.cublas.c_bf16;
         for (int i = 0; i < gn::CublasCtx::kMoeStreams; ++i) {

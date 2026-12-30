@@ -12943,6 +12943,12 @@ struct NanoRunner {
                 pf.hip_a4_base = std::make_unique<gpu::Buffer<float>>(bb);
             pf.hip_a4_cache.invalidate();
         }
+        if (hc_f16_out_enabled() && max_t >= 16U && cfg.hc_count == 3U && cfg.hidden == 3072U) {
+            const size_t need = T * H;
+            if (!pf.hip_shortcut_x16 || pf.hip_shortcut_x16->n < need)
+                pf.hip_shortcut_x16 = std::make_unique<gpu::Buffer<_Float16>>(need);
+            pf.hip_shortcut_x16_t = 0U;
+        }
 #endif
         // Merge coefficient sharing is independent of split-KV admission.
         if (split_kv_enabled && cfg.head_dim == strix::attn_core::split_decode::kHeadDim) {
@@ -17506,6 +17512,7 @@ struct NanoRunner {
             hc::deferred_rms_kernel<3072, 3, true><<<T, 256, 0, stream>>>(
                 pf.lanes->p, mix, write, pf.y->p, hc::DeferredRead{nwr0, ngn0, ndst0},
                 cfg.rms_eps, nullptr, ffn_mix, ffn_write, pf.x->p, hc::DeferredRead{nwr1, ngn1, ndst1});
+            pf.hip_shortcut_x16_t = 0U;
             pf_prof.dense_ffn_ms += prof_mark();
             prof_dec_mark(&dec_prof.hc_write_ms);
             return;
