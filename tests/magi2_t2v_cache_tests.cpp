@@ -1,5 +1,6 @@
 #include "strix/cuda/core/bank_read.hpp"
 #include "strix/exec/static_bank.hpp"
+#include "strix/models/magi2/magi2_expert_cache.hpp"
 #include "strix/models/magi2/magi2_geometry.hpp"
 #include <cassert>
 
@@ -201,5 +202,96 @@ int main() {
             }
         }
         std::filesystem::remove(p32_path);
+    }
+
+    // Per-expert cache index (scan-resistant O(1) LRU) unit tests.
+    {
+        // Zero-capacity cache safely bypasses every lookup/insert.
+        ExpertCacheIndex zero(0);
+        assert(zero.capacity() == 0);
+        assert(zero.size() == 0);
+        assert(zero.lookup_hit(0, 0, 1) == ExpertCacheIndex::kInvalid);
+        assert(zero.acquire_for_insert(0, 0, 1) == ExpertCacheIndex::kInvalid);
+        assert(zero.step_stats().misses == 1);
+        assert(zero.step_stats().bypasses == 1);
+
+        // Basic fill, hit, duplicate insert, and step-gated eviction.
+        ExpertCacheIndex idx(3);
+        assert(idx.lookup_hit(10, 0, 1) == ExpertCacheIndex::kInvalid);
+        const auto s0 = idx.acquire_for_insert(10, 0, 1);
+        const auto s1 = idx.acquire_for_insert(10, 1, 1);
+        const auto s2 = idx.acquire_for_insert(10, 2, 1);
+        assert(s0 == 0 && s1 == 1 && s2 == 2);
+        assert(idx.size() == 3);
+        // Duplicate insert reuses the existing slot without growing size.
+        assert(idx.acquire_for_insert(10, 0, 1) == s0);
+        assert(idx.size() == 3);
+        // Full during step 1: new miss bypasses instead of thrashing.
+        assert(idx.acquire_for_insert(10, 3, 1) == ExpertCacheIndex::kInvalid);
+        assert(idx.step_stats().bypasses == 1);
+        assert(idx.step_stats().evictions == 0);
+
+        // Step 2: hit only (10, 1); (10, 0) and (10, 2) stay protected for 1 step.
+        idx.reset_step_stats();
+        assert(idx.lookup_hit(10, 1, 2) == s1);
+        assert(idx.lookup_hit(10, 3, 2) == ExpertCacheIndex::kInvalid);
+        assert(idx.acquire_for_insert(10, 3, 2) == ExpertCacheIndex::kInvalid);
+        assert(idx.step_stats().hits == 1);
+        assert(idx.step_stats().misses == 1);
+        assert(idx.step_stats().bypasses == 1);
+        assert(idx.step_stats().evictions == 0);
+
+        // Step 3: stale step-1 entries (10, 2) and (10, 0) are evicted in LRU order;
+        // step-2 entry (10, 1) stays protected.
+        idx.reset_step_stats();
+        assert(idx.lookup_hit(10, 1, 3) == s1);
+        assert(idx.lookup_hit(10, 3, 3) == ExpertCacheIndex::kInvalid);
+        const auto ev0 = idx.acquire_for_insert(10, 3, 3);
+        assert(ev0 == s2); // (10, 2) was LRU tail
+        assert(idx.lookup_hit(10, 4, 3) == ExpertCacheIndex::kInvalid);
+        const auto ev1 = idx.acquire_for_insert(10, 4, 3);
+        assert(ev1 == s0); // (10, 0) was next LRU tail
+        // Now all 3 slots belong to step 3: (10, 5) bypasses rather than thrashing.
+        assert(idx.lookup_hit(10, 5, 3) == ExpertCacheIndex::kInvalid);
+        assert(idx.acquire_for_insert(10, 5, 3) == ExpertCacheIndex::kInvalid);
+        assert(idx.step_stats().hits == 1);
+        assert(idx.step_stats().misses == 3);
+        assert(idx.step_stats().evictions == 2);
+        assert(idx.step_stats().bypasses == 1);
+        // Evicted keys are no longer present; active keys remain intact.
+        assert(idx.lookup_hit(10, 0, 3) == ExpertCacheIndex::kInvalid);
+        assert(idx.lookup_hit(10, 2, 3) == ExpertCacheIndex::kInvalid);
+        assert(idx.lookup_hit(10, 1, 3) == s1);
+        assert(idx.lookup_hit(10, 3, 3) == ev0);
+        assert(idx.lookup_hit(10, 4, 3) == ev1);
+
+        // Cyclic sweep where working_set > capacity must NOT thrash to 0% hit rate.
+        ExpertCacheIndex scan(4);
+        for (std::uint32_t step = 1; step <= 4; ++step) {
+            scan.reset_step_stats();
+            for (std::uint32_t e = 0; e < 8; ++e) {
+                if (scan.lookup_hit(0, e, step) == ExpertCacheIndex::kInvalid) {
+                    (void)scan.acquire_for_insert(0, e, step);
+                }
+            }
+            if (step >= 2) assert(scan.step_stats().hits == 4);
+        }
+
+        // High-overlap sweep fitting in cache achieves expected hit rate and recycles stale slots.
+        ExpertCacheIndex warm(20);
+        for (std::uint32_t step = 1; step <= 4; ++step) {
+            warm.reset_step_stats();
+            const std::uint32_t base = step - 1; // 9 out of 10 overlap with previous step
+            for (std::uint32_t k = 0; k < 10; ++k) {
+                const std::uint32_t e = base + k;
+                if (warm.lookup_hit(7, e, step) == ExpertCacheIndex::kInvalid) {
+                    (void)warm.acquire_for_insert(7, e, step);
+                }
+            }
+            if (step >= 2) {
+                assert(warm.step_stats().hits == 9);
+                assert(warm.step_stats().misses == 1);
+            }
+        }
     }
 }
