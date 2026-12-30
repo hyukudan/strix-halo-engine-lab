@@ -57,8 +57,9 @@ struct Runner final : DeviceState::Binding {
     float *angles, *normed, *branch, *split_rows, *merged, *probs, *head_input, *head_output, *shared_result;
     Mix *mixes;
     core::Scratch scratch;
-    unsigned char *slots;
-    float2 *scales;
+    unsigned char *slots = nullptr;
+    float2 *head_scales_dev;
+    std::vector<bool> head_scales_uploaded;
     DeviceState state;
     using Cache = exec::StaticBank;
     using Clock = std::chrono::steady_clock;
@@ -94,6 +95,8 @@ struct Runner final : DeviceState::Binding {
         std::optional<Bytes> index;
         std::vector<SlotRun> runs;
         std::vector<std::uint64_t> miss_ids;
+        std::vector<unsigned> vram_misses;
+        std::vector<std::int32_t> vram_slot_map;
         std::vector<std::future<void>> futures;
         bool empty_sparse = false;
 
@@ -106,7 +109,8 @@ struct Runner final : DeviceState::Binding {
               upload_done(std::exchange(o.upload_done, nullptr)),
               upload_in_flight(std::exchange(o.upload_in_flight, false)),
               index(std::exchange(o.index, std::nullopt)), runs(std::move(o.runs)),
-              miss_ids(std::move(o.miss_ids)),
+              miss_ids(std::move(o.miss_ids)), vram_misses(std::move(o.vram_misses)),
+              vram_slot_map(std::move(o.vram_slot_map)),
               futures(std::move(o.futures)), empty_sparse(std::exchange(o.empty_sparse, false)) {}
         PrefetchSlot &operator=(PrefetchSlot &&) = delete;
 
@@ -136,6 +140,8 @@ struct Runner final : DeviceState::Binding {
             index.reset();
             runs.clear();
             miss_ids.clear();
+            vram_misses.clear();
+            vram_slot_map.clear();
             empty_sparse = false;
         }
     };
@@ -183,6 +189,13 @@ struct Runner final : DeviceState::Binding {
     bool expert_cache_enabled = false;
     ExpertCacheIndex expert_cache_index;
     Buffer expert_cache_slab;
+    // Per-expert VRAM pool (opt-in via STRIX_MAGI2_VRAM_EXPERT_CACHE=1; requires sparse_io).
+    bool vram_expert_cache_enabled = false;
+    ExpertCacheIndex vram_cache_index;
+    unsigned char *vram_pool = nullptr;
+    std::size_t vram_scratch_base = 0;
+    std::int32_t *head_slot_maps_dev = nullptr;
+    std::vector<std::array<std::int32_t, experts_per_head>> head_slot_maps_host;
     std::optional<Bytes> active_layer;
     std::vector<unsigned> host_ids;
     std::array<std::vector<unsigned>, router_heads> layer_active;
@@ -249,6 +262,10 @@ struct Runner final : DeviceState::Binding {
 
     unsigned char *expert_slab_ptr(std::uint32_t slot) const noexcept {
         return expert_cache_slab.get() + static_cast<std::size_t>(slot) * slot_bytes;
+    }
+
+    unsigned char *vram_slot_ptr(std::size_t phys) const noexcept {
+        return vram_pool + static_cast<Bytes>(phys) * slot_bytes;
     }
 
     std::uint32_t cache_step() const noexcept { return step + 1U; }
@@ -468,9 +485,65 @@ struct Runner final : DeviceState::Binding {
         auto planes = bank_planes(l, h);
         slot->runs.clear();
         slot->miss_ids.clear();
+        slot->vram_misses.clear();
+        slot->vram_slot_map.clear();
         slot->empty_sparse = false;
         if (want_sparse) {
             const auto &active = layer_active[h];
+            if (vram_expert_cache_enabled) {
+                slot->vram_slot_map.resize(experts_per_head);
+                for (std::size_t e = 0; e < experts_per_head; ++e) {
+                    slot->vram_slot_map[e] = static_cast<std::int32_t>(vram_scratch_base + e);
+                }
+                if (active.empty()) {
+                    slot->empty_sparse = true;
+                    slot->index = i;
+                    return;
+                }
+                const std::uint32_t cstep = cache_step();
+                std::vector<std::pair<unsigned, std::uint32_t>> hit_copies;
+                slot->vram_misses.reserve(active.size());
+                slot->miss_ids.reserve(active.size());
+                if (expert_cache_enabled) hit_copies.reserve(active.size());
+                for (unsigned e : active) {
+                    const std::uint32_t vram_slot =
+                        vram_cache_index.lookup_hit(static_cast<std::uint32_t>(i), e, cstep);
+                    if (vram_slot != ExpertCacheIndex::kInvalid) {
+                        slot->vram_slot_map[e] = static_cast<std::int32_t>(vram_slot);
+                        continue;
+                    }
+                    slot->vram_misses.push_back(e);
+                    if (expert_cache_enabled) {
+                        const std::uint32_t cached =
+                            expert_cache_index.lookup_hit(static_cast<std::uint32_t>(i), e, cstep);
+                        if (cached != ExpertCacheIndex::kInvalid) {
+                            hit_copies.emplace_back(e, cached);
+                        } else {
+                            slot->miss_ids.push_back(e);
+                        }
+                    } else {
+                        slot->miss_ids.push_back(e);
+                    }
+                }
+                // Launch NVMe miss reads first so RAM hit memcpy overlaps with SSD I/O.
+                if (!slot->miss_ids.empty()) {
+                    slot->futures = cuda::core::read_sparse_bank_planes(
+                        std::move(planes), slot->miss_ids, slot->ptr, slot_bytes, experts_per_head,
+                        job.io_threads);
+                    expert_bytes_read += static_cast<Bytes>(slot->miss_ids.size()) * slot_bytes;
+                    ++sparse_heads;
+                }
+                if (!hit_copies.empty()) {
+                    const auto t0 = Clock::now();
+                    for (const auto [e, cached] : hit_copies) {
+                        std::memcpy(slot->ptr + static_cast<std::size_t>(e) * slot_bytes,
+                                    expert_slab_ptr(cached), slot_bytes);
+                    }
+                    exp_cache_copy_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                }
+                slot->index = i;
+                return;
+            }
             if (!active.empty() && expert_cache_enabled) {
                 const std::uint32_t cstep = cache_step();
                 std::vector<std::pair<unsigned, std::uint32_t>> hit_copies;
@@ -564,7 +637,8 @@ struct Runner final : DeviceState::Binding {
           merged(mem.alloc(n * 8192)), probs(mem.alloc(n * 128)), head_input(mem.alloc(n * 512)),
           head_output(mem.alloc(n * 512)), shared_result(mem.alloc(n * width)), mixes(mem.alloc<Mix>(n)),
           scratch{8 * n, mem.alloc(n * 8 * 4096), mem.alloc(n * 8 * 2048), mem.alloc(n * 8 * 512)},
-          slots(mem.alloc<unsigned char>(256 * slot_bytes)), scales(mem.alloc<float2>(256)),
+          head_scales_dev(mem.alloc<float2>(heads * experts_per_head)),
+          head_scales_uploaded(heads, false),
           state{mem.alloc(n * wide), n * wide, mem.alloc<unsigned>(1), *this} {
         std::vector<unsigned> m(n);
         std::vector<float> r(n * dim);
@@ -592,14 +666,60 @@ struct Runner final : DeviceState::Binding {
         if (expert_cache_requested && !sparse_io) {
             std::fprintf(stderr, "magi2: STRIX_MAGI2_EXPERT_CACHE=1 ignored because STRIX_MAGI2_SPARSE_IO=0\n");
         }
+        const bool vram_expert_cache_requested = envcfg::flag("STRIX_MAGI2_VRAM_EXPERT_CACHE", false);
+        vram_expert_cache_enabled = sparse_io && vram_expert_cache_requested;
+        if (vram_expert_cache_requested && !sparse_io) {
+            std::fprintf(stderr,
+                         "magi2: STRIX_MAGI2_VRAM_EXPERT_CACHE=1 ignored because STRIX_MAGI2_SPARSE_IO=0\n");
+        }
         // Dense/fixed weights (~11 GB) are read on every step; reserve their RAM budget first
         // (capped so smaller budgets still leave room for MoE banks) before sizing host MoE banks.
         const Bytes vram_budget = j.cache_vram_gib < 0 ? budget : j.cache_vram_gib * gib;
         const Bytes fixed_reserve = ram_budget > 0 ? (std::min)(fixed_cache_cap, ram_budget / 2) : 0;
         const Bytes moe_ram_budget = ram_budget - fixed_reserve;
-        cache = Cache(heads, bytes, vram_budget, expert_cache_enabled ? 0 : moe_ram_budget);
-        for (size_t i = 0; i < cache.device_count; ++i)
-            device.push_back(mem.alloc<unsigned char>(bytes));
+        if (vram_expert_cache_enabled) {
+            const Bytes max_total_exp_slots = heads * experts_per_head;
+            const Bytes raw_vram_slots = vram_budget / slot_bytes;
+            const Bytes cache_slots_avail =
+                raw_vram_slots > experts_per_head ? (raw_vram_slots - experts_per_head) : 0;
+            const std::size_t target_vram_slots =
+                static_cast<std::size_t>((std::min)(cache_slots_avail, max_total_exp_slots));
+            const char *vram_fallback = nullptr;
+            if (target_vram_slots == 0U) {
+                vram_fallback = "no room for cache slots beyond the 256 scratch slots";
+            } else {
+                const std::size_t total_pool_slots = target_vram_slots + static_cast<std::size_t>(experts_per_head);
+                void *raw_pool = nullptr;
+                const cudaError_t alloc_err =
+                    cudaMallocAsync(&raw_pool, static_cast<Bytes>(total_pool_slots) * slot_bytes, s);
+                if (alloc_err != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    vram_fallback = "cudaMallocAsync failed for VRAM expert pool";
+                } else {
+                    mem.allocations.push_back(raw_pool);
+                    vram_pool = static_cast<unsigned char *>(raw_pool);
+                    vram_scratch_base = target_vram_slots;
+                    vram_cache_index.reset(target_vram_slots);
+                    head_slot_maps_dev = mem.alloc<std::int32_t>(heads * experts_per_head);
+                    head_slot_maps_host.assign(heads, {});
+                }
+            }
+            if (vram_fallback != nullptr) {
+                vram_expert_cache_enabled = false;
+                std::fprintf(stderr,
+                             "magi2: STRIX_MAGI2_VRAM_EXPERT_CACHE=1 fell back to whole-bank VRAM (%s)\n",
+                             vram_fallback);
+            }
+        }
+        if (!vram_expert_cache_enabled) {
+            slots = mem.alloc<unsigned char>(256 * slot_bytes);
+            cache = Cache(heads, bytes, vram_budget, expert_cache_enabled ? 0 : moe_ram_budget);
+            for (size_t i = 0; i < cache.device_count; ++i)
+                device.push_back(mem.alloc<unsigned char>(bytes));
+        } else {
+            // All heads go through the unified per-expert VRAM+RAM+SSD path.
+            cache = Cache(heads, bytes, 0, expert_cache_enabled ? 0 : moe_ram_budget);
+        }
         host.resize(cache.host_count);
         Bytes planned_host = Bytes(cache.host_count) * bytes;
         fixed_budget = expert_cache_enabled
@@ -679,7 +799,7 @@ struct Runner final : DeviceState::Binding {
             }
             if (fallback_reason != nullptr) {
                 expert_cache_enabled = false;
-                cache = Cache(heads, bytes, vram_budget, moe_ram_budget);
+                cache = Cache(heads, bytes, vram_expert_cache_enabled ? 0 : vram_budget, moe_ram_budget);
                 host.resize(cache.host_count);
                 planned_host = Bytes(cache.host_count) * bytes;
                 fixed_budget = ram_budget > planned_host ? (ram_budget - planned_host) : 0;
@@ -703,6 +823,11 @@ struct Runner final : DeviceState::Binding {
                 const Bytes exp_mib = (Bytes(expert_cache_index.capacity()) * slot_bytes) >> 20;
                 std::fprintf(stderr, " expert_cache=1 expert_cache_slots=%zu expert_cache_mib=%llu",
                              expert_cache_index.capacity(), static_cast<unsigned long long>(exp_mib));
+            }
+            if (vram_expert_cache_enabled) {
+                const Bytes vram_exp_mib = (Bytes(vram_cache_index.capacity()) * slot_bytes) >> 20;
+                std::fprintf(stderr, " vram_expert_cache=1 vram_exp_slots=%zu vram_exp_mib=%llu",
+                             vram_cache_index.capacity(), static_cast<unsigned long long>(vram_exp_mib));
             }
             std::fputc('\n', stderr);
         }
@@ -742,6 +867,7 @@ struct Runner final : DeviceState::Binding {
         disk_experts_overlap = 0;
         for (auto &row : curr_disk_experts) row.fill(0ULL);
         if (expert_cache_enabled) expert_cache_index.reset_step_stats();
+        if (vram_expert_cache_enabled) vram_cache_index.reset_step_stats();
         active_layer.reset();
         if (!sparse_io) {
             queue_ahead_from(0);
@@ -816,6 +942,19 @@ struct Runner final : DeviceState::Binding {
                          static_cast<unsigned long long>(disk_heads_routed), active_avg, overlap_buf,
                          static_cast<unsigned long long>(unique_disk_experts_total), ssd_wait_ms,
                          gpu_wait_ms, compute_ms, wait_gbps, eff_gbps, ms);
+            if (vram_expert_cache_enabled) {
+                const auto &vs = vram_cache_index.step_stats();
+                const std::uint64_t total_vram_lookups = vs.hits + vs.misses;
+                const double vram_hit_pct =
+                    total_vram_lookups > 0 ? 100.0 * double(vs.hits) / double(total_vram_lookups) : 0.0;
+                std::fprintf(stderr,
+                             " vram_exp_hits=%llu vram_exp_misses=%llu vram_exp_hit_pct=%.2f%% "
+                             "vram_exp_evictions=%llu vram_exp_bypasses=%llu",
+                             static_cast<unsigned long long>(vs.hits),
+                             static_cast<unsigned long long>(vs.misses), vram_hit_pct,
+                             static_cast<unsigned long long>(vs.evictions),
+                             static_cast<unsigned long long>(vs.bypasses));
+            }
             if (expert_cache_enabled) {
                 const auto &es = expert_cache_index.step_stats();
                 const std::uint64_t total_lookups = es.hits + es.misses;
@@ -986,7 +1125,11 @@ struct Runner final : DeviceState::Binding {
         const Bytes index = layer * router_heads + h;
         const auto source = cache.source(index, step != 0);
         ++hits[static_cast<unsigned>(source)];
-        auto bank = cache.tier(index) == Cache::Tier::device ? device.at(index) : slots;
+        unsigned char *bank =
+            vram_expert_cache_enabled
+                ? vram_slot_ptr(vram_scratch_base)
+                : (cache.tier(index) == Cache::Tier::device ? device.at(index) : slots);
+        std::int32_t *slot_map_dev_ptr = nullptr;
         if (sparse_io && cache.tier(index) == Cache::Tier::disk && active_layer == layer) {
             ++disk_heads_routed;
             disk_experts_active += static_cast<Bytes>(layer_active[h].size());
@@ -1017,6 +1160,8 @@ struct Runner final : DeviceState::Binding {
                         victim.index.reset();
                         victim.runs.clear();
                         victim.miss_ids.clear();
+                        victim.vram_misses.clear();
+                        victim.vram_slot_map.clear();
                         victim.empty_sparse = false;
                     }
                     prefetch(index, true);
@@ -1025,19 +1170,33 @@ struct Runner final : DeviceState::Binding {
                         throw std::runtime_error("magi2: prefetch did not prepare requested expert bank");
                 }
                 wait_slot_reads(*ps);
-                if (ps->pinned) {
+                if (vram_expert_cache_enabled) {
+                    if (ps->vram_slot_map.size() != experts_per_head) {
+                        throw std::logic_error("magi2: missing vram_slot_map for mapped expert head");
+                    }
+                    const std::uint32_t cstep = cache_step();
+                    auto &host_map = head_slot_maps_host[index];
+                    std::copy(ps->vram_slot_map.begin(), ps->vram_slot_map.end(), host_map.begin());
                     bool submitted = false;
                     try {
-                        if (!ps->runs.empty()) {
-                            for (auto run : ps->runs) {
-                                checked(cudaMemcpyAsync(bank + run.start * slot_bytes,
-                                                        ps->ptr + run.start * slot_bytes,
-                                                        run.count * slot_bytes, cudaMemcpyHostToDevice, s));
+                        for (unsigned e : ps->vram_misses) {
+                            const std::uint32_t dst_slot = vram_cache_index.acquire_for_insert(
+                                static_cast<std::uint32_t>(index), e, cstep);
+                            const std::size_t phys =
+                                dst_slot != ExpertCacheIndex::kInvalid
+                                    ? static_cast<std::size_t>(dst_slot)
+                                    : (vram_scratch_base + static_cast<std::size_t>(e));
+                            host_map[e] = static_cast<std::int32_t>(phys);
+                            if (ps->pinned) {
+                                checked(cudaMemcpyAsync(vram_slot_ptr(phys),
+                                                        ps->ptr + static_cast<Bytes>(e) * slot_bytes,
+                                                        slot_bytes, cudaMemcpyHostToDevice, s));
                                 submitted = true;
+                            } else {
+                                upload_from_host_timed(vram_slot_ptr(phys),
+                                                       ps->ptr + static_cast<Bytes>(e) * slot_bytes,
+                                                       slot_bytes);
                             }
-                        } else if (!ps->empty_sparse) {
-                            checked(cudaMemcpyAsync(bank, ps->ptr, bytes, cudaMemcpyHostToDevice, s));
-                            submitted = true;
                         }
                         if (submitted) {
                             checked(cudaEventRecord(ps->upload_done, s));
@@ -1045,39 +1204,89 @@ struct Runner final : DeviceState::Binding {
                         }
                     } catch (...) {
                         if (submitted) (void)cudaStreamSynchronize(s);
+                        vram_cache_index.reset(vram_cache_index.capacity());
                         throw;
                     }
+                    // Populate RAM expert cache after launching async H2D DMA (overlaps with PCIe).
+                    if (expert_cache_enabled && !ps->miss_ids.empty()) {
+                        const auto t0 = Clock::now();
+                        for (std::uint64_t e : ps->miss_ids) {
+                            const std::uint32_t dst_slot = expert_cache_index.acquire_for_insert(
+                                static_cast<std::uint32_t>(index), static_cast<std::uint32_t>(e), cstep);
+                            if (dst_slot != ExpertCacheIndex::kInvalid) {
+                                std::memcpy(expert_slab_ptr(dst_slot),
+                                            ps->ptr + static_cast<std::size_t>(e) * slot_bytes, slot_bytes);
+                            }
+                        }
+                        exp_cache_copy_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    }
+                    slot_map_dev_ptr = head_slot_maps_dev + index * experts_per_head;
+                    checked(cudaMemcpyAsync(slot_map_dev_ptr, host_map.data(),
+                                            experts_per_head * sizeof(std::int32_t),
+                                            cudaMemcpyHostToDevice, s));
+                    ps->index.reset();
+                    ps->runs.clear();
+                    ps->miss_ids.clear();
+                    ps->vram_misses.clear();
+                    ps->vram_slot_map.clear();
+                    ps->empty_sparse = false;
                 } else {
-                    if (!ps->runs.empty()) {
-                        for (auto run : ps->runs) {
-                            upload_from_host_timed(bank + run.start * slot_bytes,
-                                                   ps->ptr + run.start * slot_bytes,
-                                                   run.count * slot_bytes);
+                    if (ps->pinned) {
+                        bool submitted = false;
+                        try {
+                            if (!ps->runs.empty()) {
+                                for (auto run : ps->runs) {
+                                    checked(cudaMemcpyAsync(bank + run.start * slot_bytes,
+                                                            ps->ptr + run.start * slot_bytes,
+                                                            run.count * slot_bytes, cudaMemcpyHostToDevice, s));
+                                    submitted = true;
+                                }
+                            } else if (!ps->empty_sparse) {
+                                checked(cudaMemcpyAsync(bank, ps->ptr, bytes, cudaMemcpyHostToDevice, s));
+                                submitted = true;
+                            }
+                            if (submitted) {
+                                checked(cudaEventRecord(ps->upload_done, s));
+                                ps->upload_in_flight = true;
+                            }
+                        } catch (...) {
+                            if (submitted) (void)cudaStreamSynchronize(s);
+                            throw;
                         }
-                    } else if (!ps->empty_sparse) {
-                        upload_from_host_timed(bank, ps->ptr, bytes);
-                    }
-                }
-                // Populate the expert cache slab after launching async H2D upload so CPU
-                // memcpy overlaps with PCIe DMA (both only read ps->ptr, which stays live
-                // until ps->upload_done completes).
-                if (expert_cache_enabled && !ps->miss_ids.empty()) {
-                    const auto t0 = Clock::now();
-                    const std::uint32_t cstep = cache_step();
-                    for (std::uint64_t e : ps->miss_ids) {
-                        const std::uint32_t dst_slot = expert_cache_index.acquire_for_insert(
-                            static_cast<std::uint32_t>(index), static_cast<std::uint32_t>(e), cstep);
-                        if (dst_slot != ExpertCacheIndex::kInvalid) {
-                            std::memcpy(expert_slab_ptr(dst_slot),
-                                        ps->ptr + static_cast<std::size_t>(e) * slot_bytes, slot_bytes);
+                    } else {
+                        if (!ps->runs.empty()) {
+                            for (auto run : ps->runs) {
+                                upload_from_host_timed(bank + run.start * slot_bytes,
+                                                       ps->ptr + run.start * slot_bytes,
+                                                       run.count * slot_bytes);
+                            }
+                        } else if (!ps->empty_sparse) {
+                            upload_from_host_timed(bank, ps->ptr, bytes);
                         }
                     }
-                    exp_cache_copy_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    // Populate the expert cache slab after launching async H2D upload so CPU
+                    // memcpy overlaps with PCIe DMA (both only read ps->ptr, which stays live
+                    // until ps->upload_done completes).
+                    if (expert_cache_enabled && !ps->miss_ids.empty()) {
+                        const auto t0 = Clock::now();
+                        const std::uint32_t cstep = cache_step();
+                        for (std::uint64_t e : ps->miss_ids) {
+                            const std::uint32_t dst_slot = expert_cache_index.acquire_for_insert(
+                                static_cast<std::uint32_t>(index), static_cast<std::uint32_t>(e), cstep);
+                            if (dst_slot != ExpertCacheIndex::kInvalid) {
+                                std::memcpy(expert_slab_ptr(dst_slot),
+                                            ps->ptr + static_cast<std::size_t>(e) * slot_bytes, slot_bytes);
+                            }
+                        }
+                        exp_cache_copy_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    }
+                    ps->index.reset();
+                    ps->runs.clear();
+                    ps->miss_ids.clear();
+                    ps->vram_misses.clear();
+                    ps->vram_slot_map.clear();
+                    ps->empty_sparse = false;
                 }
-                ps->index.reset();
-                ps->runs.clear();
-                ps->miss_ids.clear();
-                ps->empty_sparse = false;
             } else {
                 if (host_pending_index != index) {
                     wait_host_prefetch();
@@ -1089,28 +1298,33 @@ struct Runner final : DeviceState::Binding {
         } else if (source != Cache::Tier::device) {
             upload_from_host_timed(bank, host_buffer(index), bytes);
         }
-        auto scale_it = head_scale_cache.find(index);
-        if (scale_it == head_scale_cache.end()) {
-            auto p = prefix(b) + "mlp.moe_mlp.";
-            auto &gate = cp.projections.at(p + "W_gate_up.weight");
-            auto &down = cp.projections.at(p + "W_down.weight");
-            float g[256], v[256];
-            auto t0 = Clock::now();
-            file(gate.secondary).read_exact(gate.secondary.offset + h * sizeof(g), sizeof(g), g);
-            file(down.secondary).read_exact(down.secondary.offset + h * sizeof(v), sizeof(v), v);
-            ssd_wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            fixed_bytes_read += sizeof(g) + sizeof(v);
-            std::array<float2, experts_per_head> pairs{};
-            for (int i = 0; i < 256; ++i) pairs[i] = make_float2(g[i], v[i]);
-            scale_it = head_scale_cache.emplace(index, pairs).first;
+        float2 *head_scale_ptr = head_scales_dev + index * experts_per_head;
+        if (!head_scales_uploaded[index]) {
+            auto scale_it = head_scale_cache.find(index);
+            if (scale_it == head_scale_cache.end()) {
+                auto p = prefix(b) + "mlp.moe_mlp.";
+                auto &gate = cp.projections.at(p + "W_gate_up.weight");
+                auto &down = cp.projections.at(p + "W_down.weight");
+                float g[256], v[256];
+                auto t0 = Clock::now();
+                file(gate.secondary).read_exact(gate.secondary.offset + h * sizeof(g), sizeof(g), g);
+                file(down.secondary).read_exact(down.secondary.offset + h * sizeof(v), sizeof(v), v);
+                ssd_wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                fixed_bytes_read += sizeof(g) + sizeof(v);
+                std::array<float2, experts_per_head> pairs{};
+                for (int i = 0; i < 256; ++i) pairs[i] = make_float2(g[i], v[i]);
+                scale_it = head_scale_cache.emplace(index, pairs).first;
+            }
+            checked(cudaMemcpyAsync(head_scale_ptr, scale_it->second.data(),
+                                    experts_per_head * sizeof(float2), cudaMemcpyHostToDevice, s));
+            head_scales_uploaded[index] = true;
         }
-        upload_from_host_timed(scales, scale_it->second.data(), sizeof(scale_it->second));
         if (sparse_io) {
             if (active_layer == layer) queue_layer_prefetch(layer, h + 1);
         } else {
             queue_ahead_from(index + 1);
         }
-        return {{bank, scales},
+        return {{slot_map_dev_ptr ? vram_pool : bank, head_scale_ptr, slot_map_dev_ptr},
                 {unsigned(n), 8, 256, ids + h * n * 8, probs + h * n * 8, cursor, offset, order},
                 scratch,
                 head_input,

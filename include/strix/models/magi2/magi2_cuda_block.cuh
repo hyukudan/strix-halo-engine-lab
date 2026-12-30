@@ -71,7 +71,9 @@ inline void run_block(Bytes block, DeviceState &d, cudaStream_t s) {
         for (Bytes i = 0; i < uma::heads; ++i) {
             auto h = d.binding.bind_head(block, i, d, s);
             if (!h.bank.slots || !h.bank.secondary || uintptr_t(h.bank.slots) % 16 ||
-                uintptr_t(h.bank.secondary) % alignof(float2) || h.groups.experts > uma::width)
+                uintptr_t(h.bank.secondary) % alignof(float2) ||
+                (h.bank.slot_map && uintptr_t(h.bank.slot_map) % alignof(std::int32_t)) ||
+                h.groups.experts > uma::width)
                 throw std::invalid_argument("invalid MAGI-2 expert bank");
             core::grouped<Activation>(h.bank, h.groups, h.scratch, h.split, h.merged_input, d.error, s);
         }
