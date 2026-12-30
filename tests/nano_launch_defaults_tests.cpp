@@ -313,9 +313,10 @@ int main() {
     static_assert(!w2_pair_sparse_eligible(true, 2, true, false));
     static_assert(!w2_pair_sparse_eligible(true, 1, false, false));
     static_assert(!w2_pair_sparse_eligible(true, 1, true, true));
-    static_assert(rot_head_auto_enable(true, true, true, "turbo", 1, true, false, 1, 7));
-    static_assert(!rot_head_auto_enable(true, true, false, "turbo", 1, true, false, 1, 7));
-    static_assert(!rot_head_auto_enable(true, true, true, "turbo", 1, true, false, 8, 7));
+    static_assert(rot_head_auto_enable(true, true, true, true, "turbo", 1, true, false, 1, 7));
+    static_assert(!rot_head_auto_enable(true, true, true, false, "turbo", 1, true, false, 1, 7));
+    static_assert(!rot_head_auto_enable(true, true, false, true, "turbo", 1, true, false, 1, 7));
+    static_assert(!rot_head_auto_enable(true, true, true, true, "turbo", 1, true, false, 8, 7));
 
     {
         const std::uint32_t prompt[3] = {1U, 2U, 3U};

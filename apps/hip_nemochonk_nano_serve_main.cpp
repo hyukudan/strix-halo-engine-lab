@@ -1305,6 +1305,7 @@ int run(int argc, char** argv) {
                                                     strix::core::screen_head_rot::width / 32);
         const bool auto_rot = nano_launch::rot_head_auto_enable(
             gn::NanoRunner::rot_device_supported(), rot_shape, full_width_solo_compute,
+            runner.decode_mode == gn::NanoRunner::DecodeMode::solo,
             opts.profile, opts.slots, eff_head_fmt == gn::HeadFmt::IU4,
             /*use_external=*/false, mtp_draft_cap, rot_max_drafts);
         rotate_head = auto_rot;

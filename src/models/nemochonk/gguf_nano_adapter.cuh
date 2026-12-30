@@ -20672,6 +20672,7 @@ inline int run_main(int argc, char **argv) {
                                                     strix::core::screen_head_rot::width / 32);
         const bool auto_rot = nano_launch::rot_head_auto_enable(
             NanoRunner::rot_device_supported(), rot_shape, full_width_solo_compute,
+            runner.decode_mode == NanoRunner::DecodeMode::solo,
             profile, concurrency, head_fmt == HeadFmt::IU4,
             use_external, mtp_draft, rot_max_drafts);
         rotate_head = auto_rot;
@@ -20843,6 +20844,30 @@ inline int run_main(int argc, char **argv) {
         rate.finish(Clock::now(), accepted, emitted, captured_graphs());
     };
 
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    auto compute_ring_identity = [&](const std::vector<unsigned> &p, unsigned w, std::uint64_t seq) -> std::uint64_t {
+        const nano_launch::RingIdentityInput in{
+            set.cfg.n_layers,
+            set.cfg.hidden,
+            set.cfg.experts,
+            profile,
+            dense_fmt_name(dense_fmt),
+            head_fmt_name(head_fmt),
+            iu4a4_group_mode_name(iu4a4_group_mode()),
+            verify_split_kv,
+            runner.skip_indexer,
+            runner.dsa_topk,
+            runner.dsa_selected_64,
+            runner.moe_regw,
+            runner.moe_regw_fast_up16,
+            use_mtp,
+            w,
+            seq,
+        };
+        return nano_launch::compute_ring_identity(in, std::span<const std::uint32_t>(p.data(), p.size()));
+    };
+#endif
+
     if (serve_stdin) {
         if (concurrency > 1U)
             throw std::invalid_argument("--serve-stdin requires --concurrency 1");
@@ -20904,30 +20929,6 @@ inline int run_main(int argc, char **argv) {
                   << ",\"vision\":" << (serve_vision_ok ? "true" : "false")
                   << ",\"mtp\":" << (use_mtp ? "true" : "false")
                   << "}\n" << std::flush;
-
-#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        auto compute_ring_identity = [&](const std::vector<unsigned> &p, unsigned w, std::uint64_t seq) -> std::uint64_t {
-            const nano_launch::RingIdentityInput in{
-                set.cfg.n_layers,
-                set.cfg.hidden,
-                set.cfg.experts,
-                profile,
-                dense_fmt_name(dense_fmt),
-                head_fmt_name(head_fmt),
-                iu4a4_group_mode_name(iu4a4_group_mode()),
-                verify_split_kv,
-                runner.skip_indexer,
-                runner.dsa_topk,
-                runner.dsa_selected_64,
-                runner.moe_regw,
-                runner.moe_regw_fast_up16,
-                use_mtp,
-                w,
-                seq,
-            };
-            return nano_launch::compute_ring_identity(in, std::span<const std::uint32_t>(p.data(), p.size()));
-        };
-#endif
 
         std::uint64_t serve_request_seq = 0U;
         std::string line;
@@ -21357,22 +21358,7 @@ inline int run_main(int argc, char **argv) {
             if (use_mtp && runner.decode_mode != NanoRunner::DecodeMode::tp2)
                 throw std::invalid_argument("--mtp is not yet supported with STRIX_NANO_PF_WINDOW_RING=1 (ring + solo)");
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-            const std::string ring_spec = "nano-ring|L=" + std::to_string(set.cfg.n_layers) +
-                                          "|H=" + std::to_string(set.cfg.hidden) +
-                                          "|E=" + std::to_string(set.cfg.experts) +
-                                          "|prof=" + profile +
-                                          "|dfmt=" + dense_fmt_name(dense_fmt) +
-                                          "|hfmt=" + head_fmt_name(head_fmt) +
-                                          "|iu4a4_grp=" + iu4a4_group_mode_name(iu4a4_group_mode()) +
-                                          "|split_kv=" + std::to_string(verify_split_kv ? 1 : 0) +
-                                          "|skip_idx=" + std::to_string(runner.skip_indexer ? 1 : 0) +
-                                          "|mtp=" + std::to_string(use_mtp ? 1 : 0) +
-                                          "|W=" + std::to_string(chunk) +
-                                          "|P=" + std::to_string(prompt.size()) +
-                                          "|seq=0";
-            const std::uint64_t ring_id = strix::pair::layers::fnv(
-                strix::pair::layers::fnv(14695981039346656037ULL, ring_spec),
-                std::span<const std::uint32_t>(prompt.data(), prompt.size()));
+            const std::uint64_t ring_id = compute_ring_identity(prompt, chunk, 0U);
             const auto rs = runner.prefill_window_ring(prompt, chunk, ring_id, mtp_pre_norm, mtp_h_first);
             pos = static_cast<unsigned>(prompt.size());
             std::cout << "RING rank " << runner.ep_rank

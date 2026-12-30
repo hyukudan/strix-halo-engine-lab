@@ -273,11 +273,12 @@ constexpr bool w2_pair_sparse_eligible(bool decode_is_solo, unsigned concurrency
 }
 
 constexpr bool rot_head_auto_enable(bool device_supported, bool rot_shape, bool full_width_solo,
-                                    std::string_view profile, unsigned concurrency,
-                                    bool head_is_iu4, bool use_external,
+                                    bool decode_is_solo, std::string_view profile,
+                                    unsigned concurrency, bool head_is_iu4, bool use_external,
                                     unsigned mtp_draft, unsigned rot_max_drafts) noexcept {
-    return device_supported && rot_shape && full_width_solo && profile == "turbo" &&
-           concurrency == 1U && head_is_iu4 && !use_external && mtp_draft <= rot_max_drafts;
+    return device_supported && rot_shape && full_width_solo && decode_is_solo &&
+           profile == "turbo" && concurrency == 1U && head_is_iu4 && !use_external &&
+           mtp_draft <= rot_max_drafts;
 }
 
 // Shared ring prefill identity hash (FNV-1a 64-bit, matches strix::pair::layers::fnv).
