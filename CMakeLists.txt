@@ -6816,8 +6816,8 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     endif()
     set_target_properties(strix_rot_lut_pack_hip PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON
         HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-    # The tool links the HIP objects of the coder, so it links as HIP and needs the device targets too.
-    set_target_properties(strix-rot-lut-pack-build PROPERTIES HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+    # Both tools link the HIP objects of the coder, so they link as HIP and need the device targets too.
+    set_target_properties(strix-rot-lut-pack-build strix-nemochonk-rot-lut-pack PROPERTIES HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     if(STRIX_CHECK_KERNEL_SCRATCH)
         strix_check_kernel_scratch(strix-rot-lut-pack-build)
     endif()
