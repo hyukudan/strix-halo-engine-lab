@@ -188,7 +188,7 @@ __device__ __forceinline__ void commit_scan(T v, T* out) {
     const unsigned t = threadIdx.x;
     v = scan_wave(v);
     if ((t & 31U) == 0) waves[t >> 5U] = v;
-    core::lds_barrier();
+    ::strix::core::lds_barrier();
     if (t < 32U) {
         v = scan_wave(t < 8U ? waves[t] : T{0});
         if (!t) {
@@ -240,7 +240,7 @@ __global__ __launch_bounds__(256) void max_norm_kernel(const std::uint16_t* v, s
         const auto encoded = __any(wide) ? NormScan::retry : NormScan::encode(scan_wave(sum), base);
         if (!(t % 32U)) partial[i] = encoded;
     }
-    core::lds_barrier();
+    ::strix::core::lds_barrier();
     double ss = 0;
     if (first + t < vectors) {
         const auto encoded = partial[t];
