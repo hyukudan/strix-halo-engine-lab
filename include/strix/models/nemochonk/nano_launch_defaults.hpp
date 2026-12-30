@@ -185,8 +185,8 @@ constexpr MtpDefaults mtp_defaults(std::string_view profile, unsigned slots, boo
     return {discover, disabled ? 0U : (eligible && !depth_set ? 1U : depth)};
 }
 
-// NanoCohortBackend verifies and commits one row per lane and has no device proposer.
-inline constexpr bool http_multislot_k1_supported = false;
+// NanoCohortBackend supports opt-in multislot K=1 (STRIX_NANO_HTTP_K1=1) via split MTP draft/verify.
+inline constexpr bool http_multislot_k1_supported = true;
 
 inline void validate_http_mtp(unsigned slots, bool has_sidecar) {
     if (slots > 1U && has_sidecar && !http_multislot_k1_supported)

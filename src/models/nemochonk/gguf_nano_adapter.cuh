@@ -19213,7 +19213,23 @@ struct NanoRunner {
                              nullptr, h_first, d_slot_accept->p);
     }
 
-    void multislot_mtp_round_body(unsigned C, bool h_first) {
+    // Write drafter KV entry pos-1 from (mtp_prev_h_slots, d_tok_slots) for lanes where d_mask[s] != 0.
+    // Used for non-proposing lanes so drafter KV never develops holes.
+    void warm_mtp_prev_multislot(unsigned C, const unsigned *d_tok_slots, const unsigned *d_pos_in,
+                                 const unsigned *d_mask, bool h_first) {
+        const auto *emb_p = reinterpret_cast<const std::uint16_t *>(store.req("token_embd.weight").dev->p);
+#ifdef __HIPCC__
+        strix::hip::core::nano_slot::mtp_dec_pos_slots_kernel<<<1, C, 0, stream>>>(d_pos_in, d_mtp_pos_slots->p, C);
+#else
+        mtp_dec_pos_slots_kernel<<<1, C, 0, stream>>>(d_pos_in, d_mtp_pos_slots->p, C);
+#endif
+        embed_replicate_batch_kernel<<<C, 256, 0, stream>>>(
+            emb_p, d_tok_slots, mtp_emb_slots->p, C, cfg.hidden, 1U);
+        draft_step_multislot(C, mtp_emb_slots->p, mtp_prev_h_slots->p, d_mtp_pos_slots->p,
+                             nullptr, h_first, d_mask);
+    }
+
+    void multislot_mtp_draft_body(unsigned C, bool h_first) {
         const auto *emb_p = reinterpret_cast<const std::uint16_t *>(store.req("token_embd.weight").dev->p);
 #ifdef __HIPCC__
         strix::hip::core::nano_slot::mtp_dec_pos_slots_kernel<<<1, C, 0, stream>>>(d_pos_slots->p, d_mtp_pos_slots->p, C);
@@ -19221,17 +19237,28 @@ struct NanoRunner {
             emb_p, d_slot_tok_ids->p, mtp_emb_slots->p, C, cfg.hidden, 1U);
         draft_step_multislot(C, mtp_emb_slots->p, mtp_prev_h_slots->p, d_mtp_pos_slots->p, mtp_h_out_slots->p, h_first);
         argmax_draft_batch_device(mtp_h_out_slots->p, C, d_slot_draft_ids->p);
-        strix::hip::core::nano_slot::mtp_interleave_verify_ids_kernel<<<1, C, 0, stream>>>(d_slot_tok_ids->p, d_slot_draft_ids->p, pf.d_tok_ids->p, C);
 #else
         mtp_dec_pos_slots_kernel<<<1, C, 0, stream>>>(d_pos_slots->p, d_mtp_pos_slots->p, C);
         embed_replicate_batch_kernel<<<C, 256, 0, stream>>>(
             emb_p, d_slot_tok_ids->p, mtp_emb_slots->p, C, cfg.hidden, 1U);
         draft_step_multislot(C, mtp_emb_slots->p, mtp_prev_h_slots->p, d_mtp_pos_slots->p, mtp_h_out_slots->p, h_first);
         argmax_draft_batch_device(mtp_h_out_slots->p, C, d_slot_draft_ids->p);
+#endif
+    }
+
+    void multislot_mtp_verify_body(unsigned C) {
+#ifdef __HIPCC__
+        strix::hip::core::nano_slot::mtp_interleave_verify_ids_kernel<<<1, C, 0, stream>>>(d_slot_tok_ids->p, d_slot_draft_ids->p, pf.d_tok_ids->p, C);
+#else
         mtp_interleave_verify_ids_kernel<<<1, C, 0, stream>>>(d_slot_tok_ids->p, d_slot_draft_ids->p, pf.d_tok_ids->p, C);
 #endif
         forward_multislot_verify2_device(C, d_pos_slots->p);
         argmax_batch_device(pf.h_all->p, C * 2U);
+    }
+
+    void multislot_mtp_round_body(unsigned C, bool h_first) {
+        multislot_mtp_draft_body(C, h_first);
+        multislot_mtp_verify_body(C);
     }
 };
 
