@@ -214,7 +214,7 @@ inline constexpr std::string_view disk_queue = "auto";
 inline constexpr std::string_view evict = "scored";
 inline constexpr std::int64_t landing_ttl = 4;
 inline constexpr std::int64_t landings_per_lookahead = 16;
-inline constexpr std::string_view seed = "none";
+inline constexpr std::string_view seed = "auto";
 inline constexpr bool wb_defer = true;
 inline constexpr bool wb_stream = true;
 namespace winpf {
