@@ -251,6 +251,41 @@ inline bool decline_provisional_prefill(Settings& settings, std::string_view rea
     return declined;
 }
 
+// Diagnostic notice when --profile fast|turbo falls back from provisional fast prefill tiles because the profile
+// ladder has no timing receipts covering this regime. Empty for exact, --allow-pending, explicit overrides of all
+// provisional tiles, or once ladder receipts admit them.
+[[nodiscard]] inline std::string prefill_ladder_fallback_notice(const Settings& settings) {
+    const auto tier = settings.product.profile;
+    if (tier != profile::Name::fast && tier != profile::Name::turbo) return {};
+    if (settings.product.allow_pending) return {};
+    std::string lowered;
+    std::string explicit_flags;
+    bool decoded_tile_lowered = false;
+    for (const auto& entry : settings.product.entries) {
+        if (entry.lever == nullptr || !entry.ladder_lowered || entry.status != profile::Status::pending) continue;
+        if (!lowered.empty()) lowered += ", ";
+        lowered += entry.lever->name;
+        if (!entry.lever->option.empty()) {
+            if (!explicit_flags.empty()) explicit_flags += ' ';
+            explicit_flags += std::string(entry.lever->option) + " 1";
+        }
+        if (entry.lever->name == "decoded_tile") decoded_tile_lowered = true;
+    }
+    if (lowered.empty()) return {};
+    const bool empty_ladder = settings.product.engine != nullptr && settings.product.engine->ladder.empty();
+    std::string line = "ernie: notice: --profile " + std::string(profile::name(tier)) + " fell back to " +
+                       (settings.approximate_prefill() ? "incumbent prefill for unmeasured tiles"
+                                                       : "checkpoint-order prefill sweeps") +
+                       " (provisional " + lowered +
+                       (decoded_tile_lowered ? "; grouped MXFP4 inactive without decoded_tile" : "") +
+                       (empty_ladder ? "; empty profile ladder, no timing receipts registered"
+                                     : "; unmeasured regime in profile ladder") +
+                       "); pass --allow-pending (or STRIX_ERNIE_PROFILE_ALLOW_PENDING=1)";
+    if (!explicit_flags.empty()) line += " or explicit " + explicit_flags;
+    line += " to enable";
+    return line;
+}
+
 // Call after consuming pair options so inspection and execution validate the same expert storage.
 inline void resolve_prefill_iu4(Settings& settings) {
     const char* layer = envcfg::text("STRIX_ERNIE_PREFILL_IU4_LAYER");

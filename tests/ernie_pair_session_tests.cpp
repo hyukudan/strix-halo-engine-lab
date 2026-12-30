@@ -2427,6 +2427,39 @@ void options() {
               "EXACT accepts the explicit off value and the opt-in changes nothing there");
     }
     {
+        check(pr::prefill_ladder_fallback_notice(exact).empty(),
+              "EXACT emits no provisional-ladder fallback notice");
+        for (const auto* tier : {&fast, &turbo_default, &d}) {
+            const auto notice = pr::prefill_ladder_fallback_notice(*tier);
+            check(!notice.empty() && notice.find('\n') == std::string::npos &&
+                      notice.find("checkpoint-order prefill sweeps") != std::string::npos &&
+                      notice.find("decoded_tile") != std::string::npos &&
+                      notice.find("prompt_e4m3_f16") != std::string::npos &&
+                      notice.find("index_bf16") != std::string::npos &&
+                      notice.find("grouped MXFP4") != std::string::npos &&
+                      notice.find("--allow-pending") != std::string::npos &&
+                      notice.find("STRIX_ERNIE_PROFILE_ALLOW_PENDING=1") != std::string::npos &&
+                      notice.find("--decoded-tile 1") != std::string::npos,
+                  "FAST/TURBO empty-ladder fallback emits a clear diagnostic pointing to --allow-pending and explicit flags");
+        }
+        check(pr::prefill_ladder_fallback_notice(parse({"--profile", "fast", "--allow-pending"})).empty() &&
+              pr::prefill_ladder_fallback_notice(parse({"--profile", "turbo", "--allow-pending"})).empty(),
+              "--allow-pending suppresses the empty-ladder fallback notice");
+        check(pr::prefill_ladder_fallback_notice(
+                  parse({"--profile", "fast", "--decoded-tile", "1", "--prompt-e4m3-f16", "1", "--index-bf16", "1"}))
+                  .empty() &&
+              pr::prefill_ladder_fallback_notice(
+                  parse({"--profile", "fast", "--decoded-tile", "0", "--prompt-e4m3-f16", "0", "--index-bf16", "0"}))
+                  .empty(),
+              "explicitly overriding all provisional prefill tiles suppresses the fallback notice");
+        const auto partial = pr::prefill_ladder_fallback_notice(parse({"--profile", "fast", "--decoded-tile", "1"}));
+        check(!partial.empty() && partial.find("checkpoint-order prefill sweeps") == std::string::npos &&
+                  partial.find("prompt_e4m3_f16") != std::string::npos &&
+                  partial.find("index_bf16") != std::string::npos &&
+                  partial.find("decoded_tile") == std::string::npos,
+              "partial explicit override reports only the remaining unmeasured provisional tiles");
+    }
+    {
         const auto env = [](const char* key) -> const char* {
             const std::string_view name(key);
             return name == "STRIX_DECODED_TILE" || name == "STRIX_ERNIE_HIP_INDEX_BF16" ? "1" : nullptr;
