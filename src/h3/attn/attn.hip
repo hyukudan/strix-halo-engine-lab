@@ -179,12 +179,12 @@ template <unsigned D, bool Fused> void launch_flash(const Args& a, unsigned nblo
     else launch_flash_w<D, Fused, false>(a, nblocks, s);
 }
 
-// STRIX_H3_ATTN_TAIL_POOL: 1 = split head-split launches into full wave-aligned per-head launches plus one pooled
-// launch of the leftover tail tiles across all heads (same kernel body and arithmetic, bitwise exact).
+// STRIX_H3_ATTN_TAIL_POOL: default 1 = split head-split launches into full wave-aligned per-head launches plus one
+// pooled launch of the leftover tail tiles across all heads (same kernel body and arithmetic, bitwise exact; 0 opt-out).
 int g_tail_pool = -1;
 unsigned g_tail_wave_override = 0;
 bool tail_pool() {
-    static const bool env = strix::env_choice("STRIX_H3_ATTN_TAIL_POOL", 0, {"0", "1"}) == 1;
+    static const bool env = strix::env_choice("STRIX_H3_ATTN_TAIL_POOL", 1, {"0", "1"}) == 1;
     return g_tail_pool < 0 ? env : g_tail_pool == 1;
 }
 template <unsigned D, bool Fused, bool Early, unsigned W, bool PP>

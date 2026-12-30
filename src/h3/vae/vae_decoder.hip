@@ -243,10 +243,12 @@ static unsigned image_pipeline_depth() {
         const char* raw_batch = strix::envcfg::lookup_unrecorded("STRIX_H3_VAE_BATCH_TILES");
         if (raw_batch && raw_batch[0] != '\0') {
             const unsigned batch = strix::envcfg::number<unsigned>(
-                "STRIX_H3_VAE_BATCH_TILES", 1U, 1U, kMaxPipelineSlots);
+                "STRIX_H3_VAE_BATCH_TILES", 8U, 1U, kMaxPipelineSlots);
             return batch > 1U ? batch : 0U;
         }
-        return pipeline_enabled() ? 2U : 0U;
+        const char* raw_pipe = strix::envcfg::lookup_unrecorded("STRIX_H3_VAE_PIPELINED");
+        if (raw_pipe && raw_pipe[0] != '\0') return pipeline_enabled() ? 2U : 0U;
+        return 8U;
     }();
     return depth;
 }
