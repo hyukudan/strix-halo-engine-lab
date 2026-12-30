@@ -1667,6 +1667,8 @@
 {"STRIX_MUSE_MLP_IU4A4", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_MUSE_PREFILL_ALIGNED_BODY", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_MUSE_PREFILL_TILE", "text", "site", "unclassified", ""},
+{"STRIX_NANO_A4_FROM_BF16", "flag", "off", "unclassified", "docs/toggles.md"},
+{"STRIX_NANO_A4_SKIP_ROUTER", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_ATTN_SCALAR", "text", "site", "unclassified", ""},
 {"STRIX_NANO_B17_FULLHIT16", "flag", "off", "exact", "docs/toggles.md"},
 {"STRIX_NANO_B17_WAVE32", "flag", "off", "exact", "docs/toggles.md"},

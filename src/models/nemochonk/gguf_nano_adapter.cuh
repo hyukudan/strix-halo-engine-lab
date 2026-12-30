@@ -2366,20 +2366,22 @@ struct ResidentStore {
 
     std::map<std::string, A4W4Weight> beta_alpha_a4_map;
 
-    template<bool GatesOnly = false>
+    template<bool FromBf16, bool GatesOnly = false>
     size_t build_gdp_a4(const std::string &prefix, unsigned in, hipStream_t stream) {
         namespace gdp = strix::core::iu4a4_gdp6;
         using Shape = gdp::T2;
         constexpr const char *names[] = {"attn_q.weight", "attn_k.weight", "attn_v.weight",
                                          "ssm_beta.weight", "ssm_alpha.weight", "attn_gate.weight"};
-        std::conditional_t<GatesOnly, gdp::BetaAlpha, Shape::Source<gdp::G64Values>> src{};
+        using Values = std::conditional_t<FromBf16, gdp::Bf16Values, gdp::G64Values>;
+        std::conditional_t<GatesOnly, gdp::BetaAlphaSource<Values>, Shape::Source<Values>> src{};
+        if constexpr (FromBf16) src.rule = strix::core::iu4a4_rot::WeightRule::mse_s16;
         src.value.in = in;
         for (unsigned i = 0; i < gdp::count; ++i) {
             if (GatesOnly && i != gdp::beta && i != gdp::alpha) continue;
             const auto it = map.find(prefix + names[i]);
             if (it == map.end()) return 0;
             const auto &rt = it->second;
-            if (rt.dtype != GgmlType::IU4_G64_SOA || !rt.dev || !rt.dev->p || !rt.info ||
+            if (rt.dtype != (FromBf16 ? GgmlType::BF16 : GgmlType::IU4_G64_SOA) || !rt.dev || !rt.dev->p || !rt.info ||
                 rt.info->dims.size() < 2 || !strix::weight::rank_at_most(rt.info->dims, 2) ||
                 rt.info->dims[0] != in || rt.info->dims[1] != Shape::slice(i).size ||
                 !src.value.bind(i, Shape::slice(i).size, {rt.dev->p, rt.dev->n})) return 0;
@@ -2415,13 +2417,19 @@ struct ResidentStore {
         }
     }
 
+    template<bool FromBf16>
     void build_all_a4w4_dense(STRIX_GN_API(Stream_t) stream, const char *label, unsigned heads, unsigned in) {
         namespace iu4d = strix::core::iu4a4_dense;
         auto t0 = Clock::now();
         unsigned count = 0;
         size_t total_b = 0;
+        const bool skip_router = strix::envcfg::flag("STRIX_NANO_A4_SKIP_ROUTER", false);
         for (const auto &[nm, rt] : map) {
-            if (rt.dtype != GgmlType::IU4_G64_SOA || !rt.info || rt.info->dims.size() < 2 ||
+            if (skip_router && nm.ends_with(".ffn_gate_inp.weight")) continue;
+            if constexpr (FromBf16) {
+                if (!is_dense_proj_tensor(nm) || !rt.dev || !rt.dev->p) continue;
+            }
+            if (rt.dtype != (FromBf16 ? GgmlType::BF16 : GgmlType::IU4_G64_SOA) || !rt.info || rt.info->dims.size() < 2 ||
                 !strix::weight::rank_at_most(rt.info->dims, 2)) continue;
             const unsigned k = unsigned(rt.info->dims[0]);
             const unsigned rows = unsigned(rt.info->dims[1]);
@@ -2434,9 +2442,14 @@ struct ResidentStore {
             aw.codes = std::make_unique<gpu::Buffer<Byte>>(cb);
             aw.steps = std::make_unique<gpu::Buffer<float>>(sb / sizeof(float));
             const auto *bytes = static_cast<const std::uint8_t *>(rt.dev->p);
-            const auto *scales = reinterpret_cast<const std::uint16_t *>(bytes + (size_t(rows) * k) / 2U);
-            iu4d::enqueue_requantise_source(iu4d::RowMajorG64Source{bytes, scales, k},
-                                            k, rows, aw.codes->p, aw.steps->p, stream);
+            if constexpr (FromBf16) {
+                const iu4d::RowMajorBf16Source src{reinterpret_cast<const std::uint16_t *>(bytes), k};
+                iu4d::enqueue_requantise_source(src, k, rows, aw.codes->p, aw.steps->p, stream);
+            } else {
+                const auto *scales = reinterpret_cast<const std::uint16_t *>(bytes + (size_t(rows) * k) / 2U);
+                iu4d::enqueue_requantise_source(iu4d::RowMajorG64Source{bytes, scales, k},
+                                                k, rows, aw.codes->p, aw.steps->p, stream);
+            }
             a4_map.emplace(nm, std::move(aw));
             total_b += cb + sb;
             ++count;
@@ -2450,8 +2463,8 @@ struct ResidentStore {
             for (const auto &entry : map)
                 if (entry.first.ends_with(suffix)) {
                     const auto prefix = entry.first.substr(0, entry.first.size() - suffix.size());
-                    if (single) total_b += build_gdp_a4(prefix, in, stream);
-                    if (pair) total_b += build_gdp_a4<true>(prefix, in, stream);
+                    if (single) total_b += build_gdp_a4<FromBf16>(prefix, in, stream);
+                    if (pair) total_b += build_gdp_a4<FromBf16, true>(prefix, in, stream);
                 }
         }
         gpu::check(hipStreamSynchronize(stream));
@@ -2459,7 +2472,8 @@ struct ResidentStore {
             throw std::runtime_error("STRIX_NANO_DENSE_IU4A4=1 built zero dense images");
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         std::cout << label << " A4W4 (iu4a4_dense 118.8 TOPS) load-time requant: " << count
-                  << " tensors, " << std::fixed << std::setprecision(2)
+                  << " tensors, " << (FromBf16 ? "source=BF16 rule=mse_s16" : "source=IU4_G64_SOA rule=amax")
+                  << " skip_router=" << skip_router << ", " << std::fixed << std::setprecision(2)
                   << (double(total_b) / double(1ULL << 30)) << " GiB in " << ms << " ms\n";
     }
     void tp2_slice_bf16_rows(const std::string &name, size_t row0, size_t row_count,
@@ -19485,10 +19499,15 @@ inline int run_main(int argc, char **argv) {
         }
     }
     if (dense_fmt != DenseFmt::BF16) {
+        const bool build_a4 = dense_iu4a4_enabled() && dense_fmt == DenseFmt::IU4;
+        const bool from_bf16 = build_a4 && strix::envcfg::flag("STRIX_NANO_A4_FROM_BF16", false);
+        // Dense quantization replaces the BF16 buffers used by the direct image builder.
+        if (from_bf16)
+            runner.store.build_all_a4w4_dense<true>(runner.stream, "Main", runner.local_gdp_heads, runner.cfg.hidden);
         runner.store.quantize_all_dense(dense_fmt, runner.stream, "Main");
         if (runner.shared_down_mode == NanoRunner::DownMode::column) runner.prepare_down_columns();
-        if (dense_iu4a4_enabled() && dense_fmt == DenseFmt::IU4) {
-            runner.store.build_all_a4w4_dense(runner.stream, "Main", runner.local_gdp_heads, runner.cfg.hidden);
+        if (build_a4 && !from_bf16) {
+            runner.store.build_all_a4w4_dense<false>(runner.stream, "Main", runner.local_gdp_heads, runner.cfg.hidden);
         }
     } else if (bf16_band128_enabled()) {
         runner.store.pack_all_dense_bf16_band128(runner.stream, "Main");
