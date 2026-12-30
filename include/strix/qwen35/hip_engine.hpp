@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "strix/core/profile_name.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pair/gather_fn.hpp"
 #include "strix/qwen35/config.hpp"
@@ -95,6 +96,9 @@ struct HipEngineOptions {
     // Fully committed multi-slot prefill rows. Zero disables the independent group window.
     std::uint32_t slot_group_rows = 0;
     std::uint32_t packed_rows = 16;  // opt in to a wider packed verify pass (32 or 64 rows)
+    // Active arithmetic profile tier (default standard = EXACT). Statistical TURBO paths
+    // such as STRIX_QWEN_SCREEN_HEAD_ROT require profile::Name::turbo and refuse EXACT.
+    profile::Name profile = profile::Name::standard;
     // Prompt-only schedule, shared by the decode, speculative and serving engines.
     bool prefill_liveness = strix::envcfg::flag("STRIX_QWEN35_PREFILL_LIVENESS", true);
 };

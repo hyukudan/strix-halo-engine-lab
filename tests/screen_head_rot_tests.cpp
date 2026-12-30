@@ -260,6 +260,70 @@ static bool check_gaussian_screen(float sigma) {
            std::bit_cast<unsigned>(selected.score) == std::bit_cast<unsigned>(data[reference].score);
 }
 
+static bool check_f16_act_rounding() {
+    const auto bits = [](float v) { return std::bit_cast<std::uint32_t>(v); };
+    // Exact binary16 decode checks.
+    if (bits(f16_bits_to_f32(0x0000U)) != 0x00000000U) return false;
+    if (bits(f16_bits_to_f32(0x8000U)) != 0x80000000U) return false;
+    if (f16_bits_to_f32(0x3C00U) != 1.0f || f16_bits_to_f32(0xBC00U) != -1.0f) return false;
+    if (f16_bits_to_f32(0x7BFFU) != 65504.0f || f16_bits_to_f32(0xFBFFU) != -65504.0f) return false;
+    if (f16_bits_to_f32(0x0001U) != std::ldexp(1.0f, -24)) return false;
+    if (f16_bits_to_f32(0x0400U) != std::ldexp(1.0f, -14)) return false;
+    if (!std::isinf(f16_bits_to_f32(0x7C00U)) || !std::isnan(f16_bits_to_f32(0x7E00U))) return false;
+
+    // Exact FP16 values roundtrip identically, including signed zero.
+    if (bits(round_f16_act(0.0f)) != 0x00000000U) return false;
+    if (bits(round_f16_act(-0.0f)) != 0x80000000U) return false;
+    if (round_f16_act(1.5f) != 1.5f || round_f16_act(-65504.0f) != -65504.0f) return false;
+
+    // IEEE 754 binary16 round-to-nearest-even ties.
+    const float u = std::ldexp(1.0f, -10);  // 1 ULP at 1.0 in FP16
+    if (round_f16_act(1.0f + 0.5f * u) != 1.0f) return false;            // tie to even (0)
+    if (round_f16_act(1.0f + 1.5f * u) != 1.0f + 2.0f * u) return false; // tie to even (2)
+    if (round_f16_act(1.0f + 0.5001f * u) != 1.0f + u) return false;     // above midpoint
+
+    // Subnormal ties & carry into min normal.
+    const float smin = std::ldexp(1.0f, -24);
+    if (round_f16_act(0.5f * smin) != 0.0f) return false;                // tie to even (0)
+    if (round_f16_act(1.5f * smin) != 2.0f * smin) return false;         // tie to even (2)
+    if (round_f16_act(1023.5f * smin) != std::ldexp(1.0f, -14)) return false;
+
+    // Saturation matching dense_linear_iu4::to_f16_value (clamp [-65504, 65504], NaN propagates).
+    if (round_f16_act(65520.0f) != 65504.0f || round_f16_act(-1e20f) != -65504.0f) return false;
+    if (round_f16_act(INFINITY) != 65504.0f || round_f16_act(-INFINITY) != -65504.0f) return false;
+    if (!std::isnan(round_f16_act(NAN))) return false;
+
+    // Near-tie parity: FP16 activation conversion changes a near-tie between two rows,
+    // matching dense_linear_iu4 (FP16 activations) rather than FP32 activations.
+    constexpr unsigned W = 64, R = 16;
+    std::vector<std::uint8_t> packed(std::size_t(R) * (W / 2U), 0U);
+    auto put = [&](unsigned r, unsigned c, int q) {
+        const std::size_t off = tiled_iu4_byte_offset(r, c, R);
+        const unsigned shift = (c & 1U) * 4U;
+        packed[off] = static_cast<std::uint8_t>((packed[off] & ~(15U << shift)) | ((unsigned(q) & 15U) << shift));
+    };
+    // Row 0: weight +1 on col 0, 0 elsewhere; Row 1: weight +1 on col 1, 0 elsewhere.
+    put(0, 0, 1);
+    put(1, 1, 1);
+    std::array<float, W> x{};
+    // Under FP32, row 1 (1 + 0.49*u) beats row 0 (1 + 0.40*u).
+    // Under FP16 RNE, both round to 1.0 and the lowest-ID tie-breaker picks row 0.
+    x[0] = 1.0f + 0.40f * u;
+    x[1] = 1.0f + 0.49f * u;
+    const auto score_row = [&](unsigned r, bool fp16_act) {
+        float dot = 0.f;
+        for (unsigned c = 0; c < W; ++c) {
+            const int q = tiled_iu4_nibble(packed[tiled_iu4_byte_offset(r, c, R)], c);
+            const float ax = fp16_act ? round_f16_act(x[c]) : x[c];
+            dot = std::fmaf(float(q), ax, dot);
+        }
+        return dot;
+    };
+    const Winner w_fp32 = best({score_row(0, false), 0U}, {score_row(1, false), 1U});
+    const Winner w_fp16 = best({score_row(0, true), 0U}, {score_row(1, true), 1U});
+    return w_fp32.id == 1U && w_fp16.id == 0U && w_fp16.score == 1.0f;
+}
+
 static bool check_tiled_iu4() {
     constexpr unsigned W = 64, R = 32;
     std::vector<std::uint8_t> packed(std::size_t(R) * (W / 2U), 0U);
@@ -308,6 +372,7 @@ int main() {
                   Config<5632, 131072, 2048>::probes == 128);
     if (!check_shape<4096, 1025, 2048>() || !check_shape<2560, 259, 1536>()) return 1;
     if (!check_shape<5120, 1025, 2048>() || !check_shape<5632, 1025, 2048>()) return 1;
+    if (!check_f16_act_rounding()) return 1;
     if (!check_tiled_iu4()) return 1;
     if (!check_gaussian_screen<5120, 2048>(9.42f) || !check_gaussian_screen<5632, 2048>(9.42f)) return 1;
     if (!check_pair_scan<1536>() || !check_pair_scan<2048>()) return 1;

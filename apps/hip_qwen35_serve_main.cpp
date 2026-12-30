@@ -650,6 +650,7 @@ int main(int argc, char** argv) {
         // The model's vocabulary is read only if the thinking ids must be found (a looped depth that extrapolates).
         std::shared_ptr<const sv::BpeTokenizer> tokenizer;
         const auto tier = sv::loop_cli_tier(options.profile);
+        options.engine.profile = tier.value_or(strix::profile::Name::standard);
         const auto loop = sv::resolve_loop_cli(options.loop, tier, [&](std::string_view text) {
             if (options.inspect && !std::filesystem::is_regular_file(options.model)) return UINT32_MAX;
             if (!tokenizer) tokenizer = sv::BpeTokenizer::load_gguf(options.model);
@@ -698,6 +699,7 @@ int main(int argc, char** argv) {
             if (q::hip_profile::finish(q::hip_profile::App::decode, arithmetic.prefill, options.inspect,
                                        &arithmetic.decode_kv.kv, plan.dump())) return 0;
             q::HipEngineOptions engine;
+            engine.profile = arithmetic.prefill.base_profile();
             engine.loop_adapter = true;
             const auto& kv = arithmetic.decode_kv;
             engine.decode_kv = kv.kv8 ? q::DecodeKv::kv8 : kv.kv4 ? q::DecodeKv::kv4 :

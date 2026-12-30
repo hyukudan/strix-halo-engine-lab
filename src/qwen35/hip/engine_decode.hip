@@ -342,8 +342,8 @@ const float* HipEngine::Impl::head_input(const HipRowsOut& out, unsigned first, 
 }
 
 bool HipEngine::Impl::try_screen_head(const float* normalized, unsigned rows, int* out, unsigned* status) const {
-    if (rot_screen && !tp.on && slots.empty() && !core::dense_iu4::reference_flag() &&
-        (rows == 1U || rows == 2U)) {
+    if (rot_screen && !tp.on && !tp.slots && !core::dense_iu4::reference_flag() &&
+        qwen35::Qwen35RotHead::admits_rows(rows)) {
         namespace rot = core::screen_head_rot;
         const hipError_t rc = rows == 1U
             ? rot::launch(rot_screen->index, rot_screen->workspace, rot_screen->head,

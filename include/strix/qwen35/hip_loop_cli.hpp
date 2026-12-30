@@ -119,8 +119,9 @@ inline void admit_hip_loop_serve(const serve::LoopCliSetup& setup, const HipLoop
     if (!setup.looped()) {
         if (ask.tier == profile::Name::quality)
             throw std::invalid_argument("--profile quality requires --loop-spec MODEL.toml and a non-native --loop depth");
-        if (ask.tier && *ask.tier != profile::Name::fast)
-            throw std::invalid_argument("native HIP serving supports only --profile fast");
+        if (ask.tier && *ask.tier != profile::Name::standard &&
+            *ask.tier != profile::Name::fast && *ask.tier != profile::Name::turbo)
+            throw std::invalid_argument("native HIP serving supports --profile exact, fast or turbo");
         return;
     }
     const char* refused = nullptr;

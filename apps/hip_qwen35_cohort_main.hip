@@ -69,9 +69,11 @@ int main(int argc, char** argv) {
         std::string model, mtp = "auto";
         std::uint32_t packed_rows = q::HipEngine::max_rows(), group_rows_opt = 0;
         bool paged_kv = false, group_rows_set = false;
+        strix::profile::Name profile = strix::profile::Name::standard;
         const auto o = cb::parse(argc, argv, [&](const std::string& a, const auto& next) {
             if (a == "--model") model = next();
             else if (a == "--mtp") mtp = next();
+            else if (a == "--profile") profile = strix::profile::parse(next());
             else if (a == "--packed-rows") packed_rows = static_cast<std::uint32_t>(std::stoul(next()));
             else if (a == "--group-rows") {
                 group_rows_opt = static_cast<std::uint32_t>(std::stoul(next()));
@@ -88,6 +90,7 @@ int main(int argc, char** argv) {
 
         const auto t_load = Clock::now();
         q::HipEngineOptions opt;
+        opt.profile = profile;
         opt.quiet = true;
         if (o.prefill_rows) opt.prefill_rows = o.prefill_rows;
         opt.packed_rows = packed_rows;

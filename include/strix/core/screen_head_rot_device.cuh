@@ -385,14 +385,6 @@ Error launch_pair(const IndexFor<C> *idx, WorkspaceFor<C> *s, Head head, const f
     return launch_split<C::prefix, true, 2>(idx,s,head,hidden,bad,values,ids,sigma,stream);
 }
 
-__device__ __forceinline__ float f16_bits_to_f32(std::uint16_t bits) {
-#ifdef __HIPCC__
-    return static_cast<float>(__builtin_bit_cast(_Float16, bits));
-#else
-    return __half2float(__ushort_as_half(bits));
-#endif
-}
-
 __device__ __forceinline__ float warp_sum32(float v) {
     for (int offset = 16; offset > 0; offset >>= 1) {
 #ifdef __HIPCC__
@@ -405,9 +397,13 @@ __device__ __forceinline__ float warp_sum32(float v) {
 }
 
 // Generic scorer for tiled IU4 g64 weights ([K/16][N/16][n%16][(k%16)/2] + FP16 scales [N][K/64]).
-template<unsigned Width, unsigned Rows>
+// Fp16Act = true (default) rounds activations to saturated FP16 RNE matching dense_linear_iu4::to_f16_value
+// so sigma calibration compares the sketch against the same activation arithmetic as the normal IU4 head.
+// Set Fp16Act = false for FP32-activation scoring.
+template<unsigned Width, unsigned Rows, bool Fp16Act = true>
 struct TiledIu4Head {
     static_assert(Width >= 64U && Width % 64U == 0U && Rows % 16U == 0U);
+    static constexpr bool fp16_activations = Fp16Act;
     const std::uint8_t *w;
 
     __device__ float weight(unsigned r, unsigned i) const {
@@ -432,12 +428,14 @@ struct TiledIu4Head {
 #pragma unroll
             for (unsigned j = 0; j < 8U; ++j) {
                 const unsigned nib = (w0 >> (j * 4U)) & 15U;
-                dot = fmaf(float(int(nib ^ 8U) - 8), xk[j], dot);
+                const float ax = Fp16Act ? round_f16_act(xk[j]) : xk[j];
+                dot = fmaf(float(int(nib ^ 8U) - 8), ax, dot);
             }
 #pragma unroll
             for (unsigned j = 0; j < 8U; ++j) {
                 const unsigned nib = (w1 >> (j * 4U)) & 15U;
-                dot = fmaf(float(int(nib ^ 8U) - 8), xk[8U + j], dot);
+                const float ax = Fp16Act ? round_f16_act(xk[8U + j]) : xk[8U + j];
+                dot = fmaf(float(int(nib ^ 8U) - 8), ax, dot);
             }
             acc = fmaf(f16_bits_to_f32(row_sc[kt / 4U]), dot, acc);
         }
