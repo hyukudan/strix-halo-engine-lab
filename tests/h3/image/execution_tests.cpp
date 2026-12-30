@@ -9,6 +9,16 @@ void require(bool ok) {
 }
 
 int main() {
+    for (auto rows : {128U, 255U}) {
+        require(d::image_split(rows, true, false).cut == d::Split::of(rows).cut);
+        try {
+            d::image_split(rows, true, true);
+            require(false);
+        } catch (const std::invalid_argument&) {}
+    }
+    require(d::image_split(256, true, false).cut == 128);
+    require(d::image_split(384, true, false).cut == 128);
+    require(d::image_split(384, false, false).cut == 192);
     d::ImageExecution base{};
     base.split = d::Split::of(1024);
     const auto sparse = d::Split::sparse(1024);
