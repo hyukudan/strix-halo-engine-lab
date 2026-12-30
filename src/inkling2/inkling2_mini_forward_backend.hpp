@@ -374,7 +374,7 @@ public:
         if (hip_attention_wmma_.fp8_rows && slots > 1U)
             throw std::invalid_argument(
                 "Inkling 2 Mini: STRIX_HIP_DECODE_FP8_RING=1 is one-lane only (slots=" +
-                std::to_string(slots) + "); pass slots=1 or set STRIX_HIP_DECODE_FP8_RING=0");
+                std::to_string(slots) + "); pass --slots 1 or set STRIX_HIP_DECODE_FP8_RING=0");
         return hip_attention_wmma_.enabled;
     }
     [[nodiscard]] std::string_view hip_decode_wmma_identity(kv::Form form) const {
@@ -1388,11 +1388,14 @@ private:
         constexpr attn::kv_grouped_rows::Row<form> layout{kKvHeads, kHeadWidth};
         static_assert(layout.bytes() <= std::size_t{kKvWidth} * sizeof(std::uint16_t));
         // One-lane decode only: the lane replay planes (cohort capture, cohort lanes, window lanes) address pages
-        // through a per-lane directory and cannot carry the ring's affine run.
-        if (!hip_attention_wmma_.fp8_rows || cache.form != kv::Form::bf16 || cache.host_keys || cache.slots == 0U ||
-            programs_.cohort_capturing() || programs_.active_cohort_lanes() || programs_.active_window_lanes() ||
-            hip_attention_wmma_.live_requests > 1U)
-            return;
+        // through a per-lane directory and cannot carry the ring's affine run. Returning early would leave an FP8
+        // ring read as BF16 silently, so refuse loudly whenever any lane mode is active.
+        if (!hip_attention_wmma_.fp8_rows || cache.host_keys || cache.slots == 0U) return;
+        if (programs_.cohort_capturing() || programs_.active_cohort_lanes() || programs_.active_window_lanes())
+            throw std::invalid_argument(
+                "Inkling 2 Mini: the E4M3 visit ring is one-lane only "
+                "(STRIX_HIP_DECODE_FP8_RING=0 for lane replay)");
+        if (cache.form != kv::Form::bf16) return;
         const auto pages = attn::kv_grouped_rows::contiguous_ring_pages(cache.keys, cache.values, cache.slots,
                                                                         layout.bytes());
         if (!pages) return;
