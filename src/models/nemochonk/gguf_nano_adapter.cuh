@@ -17970,6 +17970,10 @@ struct NanoRunner {
                 case 1: verify.template operator()<2>(); break;
                 case 2: verify.template operator()<3>(); break;
                 case 3: verify.template operator()<4>(); break;
+                case 4: verify.template operator()<5>(); break;
+                case 5: verify.template operator()<6>(); break;
+                case 6: verify.template operator()<7>(); break;
+                case 7: verify.template operator()<8>(); break;
             }
             argmax_batch_final_kernel<<<K + 1, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p,
                                                                  rot::partials, d_batch_best_id.p, d_batch_best_val.p);
