@@ -1724,6 +1724,7 @@
 {"STRIX_NANO_BF16_BAND128", "flag", "off", "unclassified", ""},
 {"STRIX_NANO_COHORT_TIMING", "flag", "off", "diagnostic", ""},
 {"STRIX_NANO_COPY15", "flag", "off", "unclassified", "docs/toggles.md"},
+{"STRIX_NANO_COPY_MAX", "number", "site", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_DENSE_BF16", "text", "site", "unclassified", ""},
 {"STRIX_NANO_DENSE_IU4A4", "text", "site", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_DENSE_REGW", "flag", "off", "unclassified", "docs/toggles.md"},
