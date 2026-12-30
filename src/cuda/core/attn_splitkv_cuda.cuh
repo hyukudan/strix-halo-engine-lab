@@ -2,7 +2,6 @@
 // Thin CUDA wrapper over the shared vectorized Split-KV + MQA-G4 kernel in
 // src/attn_core/split_decode_e4m3.cuh (d == 256, E4M3 KV cache).
 
-#include "strix/attn/splitkv_plan.hpp"
 #include "attn_core/split_decode_e4m3.cuh"
 
 #include <cuda_runtime.h>
@@ -20,7 +19,6 @@ inline constexpr unsigned kDefaultSplits = 64U;
 inline constexpr unsigned kMaxSplits = 64U;
 
 static_assert(kHeadDim == 256U && kWarpsPerBlock == 8U);
-using SplitPlan = ::strix::attn::SplitKVPlan<kMaxSplits>;
 
 inline void launch_splitkv_d256(
     const std::uint8_t* kv,
