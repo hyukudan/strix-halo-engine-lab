@@ -108,6 +108,7 @@
 #include "hip/core/nano_mapped_join.cuh"
 #include "strix/dist/int8_g256_wire_hip.hpp"
 #include "strix/pair/link_mux.hpp"
+#include "strix/pair/phase_handoff.hpp"
 #include "strix/pair/window_ring.hpp"
 #endif
 #define STRIX_GN_API(x) hip##x
@@ -2055,7 +2056,18 @@ struct ResidentStore {
     bool regw_admitted = false;
 #endif
     std::map<std::string, ResidentTensor> map;
+    std::map<std::string, ResidentTensor> overlay_map;
+    bool overlay_active = false;
     size_t total_bytes = 0;
+
+    void activate_overlay(bool on) {
+        if (on == overlay_active || overlay_map.empty()) return;
+        for (auto &[name, rt] : overlay_map) {
+            auto it = map.find(name);
+            if (it != map.end()) std::swap(it->second, rt);
+        }
+        overlay_active = on;
+    }
 
     void load_shard_fast(const GgufSet &set, size_t shard_idx, unsigned ep_rank = 0U, unsigned ep_world = 1U,
                          bool tp_split_moe = false) {
@@ -2263,9 +2275,15 @@ struct ResidentStore {
 #ifdef __HIPCC__
     void quantize_dense_tensor(const std::string &name, DenseFmt fmt, STRIX_GN_API(Stream_t) stream,
                                size_t &bytes_before, size_t &bytes_after, unsigned &count) {
+        quantize_dense_tensor_in(map, name, fmt, stream, bytes_before, bytes_after, count, &total_bytes);
+    }
+    void quantize_dense_tensor_in(std::map<std::string, ResidentTensor> &target,
+                                  const std::string &name, DenseFmt fmt, STRIX_GN_API(Stream_t) stream,
+                                  size_t &bytes_before, size_t &bytes_after, unsigned &count,
+                                  size_t *tracked_bytes = nullptr) {
         if (fmt == DenseFmt::BF16) return;
-        auto it = map.find(name);
-        if (it == map.end() || it->second.dtype != GgmlType::BF16) return;
+        auto it = target.find(name);
+        if (it == target.end() || it->second.dtype != GgmlType::BF16) return;
         if (it->second.info->dims.size() < 2) return;
         for (size_t di = 2; di < it->second.info->dims.size(); ++di)
             if (it->second.info->dims[di] != 1) return;
@@ -2282,7 +2300,7 @@ struct ResidentStore {
                 out->p, reinterpret_cast<std::uint16_t *>(out->p + packed_b), n_groups);
             bytes_before += rows * k * 2U;
             bytes_after += packed_b + scale_b;
-            total_bytes = total_bytes - rows * k * 2U + packed_b + scale_b;
+            if (tracked_bytes) *tracked_bytes = *tracked_bytes - rows * k * 2U + packed_b + scale_b;
             it->second.dev = std::move(out);
             it->second.dtype = GgmlType::IU4_G64_SOA;
             ++count;
@@ -2298,11 +2316,33 @@ struct ResidentStore {
                 reinterpret_cast<std::uint16_t *>(out->p + code_b), n_blocks);
             bytes_before += rows * k * 2U;
             bytes_after += code_b + scale_b;
-            total_bytes = total_bytes - rows * k * 2U + code_b + scale_b;
+            if (tracked_bytes) *tracked_bytes = *tracked_bytes - rows * k * 2U + code_b + scale_b;
             it->second.dev = std::move(out);
             it->second.dtype = GgmlType::Q8_0_SOA;
             ++count;
         }
+    }
+    size_t quantize_overlay_dense(DenseFmt fmt, STRIX_GN_API(Stream_t) stream) {
+        if (fmt == DenseFmt::BF16 || overlay_map.empty()) {
+            size_t b = 0;
+            for (const auto &[nm, rt] : overlay_map)
+                if (is_dense_proj_tensor(nm) && rt.dev) b += rt.dev->n;
+            return b;
+        }
+        size_t before = 0, after = 0;
+        unsigned count = 0;
+        std::vector<std::string> names;
+        names.reserve(overlay_map.size());
+        for (const auto &[nm, _] : overlay_map)
+            if (is_dense_proj_tensor(nm)) names.push_back(nm);
+        for (const auto &nm : names)
+            quantize_dense_tensor_in(overlay_map, nm, fmt, stream, before, after, count, nullptr);
+        gpu::check(hipStreamSynchronize(stream));
+        std::cout << "Overlay dense quant -> " << (fmt == DenseFmt::IU4 ? "iu4_g64_soa" : "q8_0_soa")
+                  << ": " << count << " tensors, " << std::fixed << std::setprecision(2)
+                  << (double(before) / double(1ULL << 30)) << " -> "
+                  << (double(after) / double(1ULL << 30)) << " GiB (no A4W4 images)\n";
+        return after;
     }
     void quantize_all_dense(DenseFmt fmt, STRIX_GN_API(Stream_t) stream, const char *label) {
         if (fmt == DenseFmt::BF16) return;
@@ -2491,6 +2531,148 @@ struct ResidentStore {
                   << " skip_router=" << skip_router << ", " << std::fixed << std::setprecision(2)
                   << (double(total_b) / double(1ULL << 30)) << " GiB in " << ms << " ms\n";
     }
+    void tp2_slice_bf16_rows_to(const std::string &name, size_t row0, size_t row_count,
+                                STRIX_GN_API(Stream_t) stream,
+                                std::map<std::string, ResidentTensor> &dst) const {
+        auto it = map.find(name);
+        if (it == map.end() || it->second.dtype != GgmlType::BF16 || !it->second.info ||
+            it->second.info->dims.size() < 2) return;
+        const size_t k = size_t(it->second.info->dims[0]);
+        const size_t old_rows = size_t(it->second.info->dims[1]);
+        if (row0 + row_count > old_rows)
+            throw std::runtime_error("tp2_slice_bf16_rows_to out of bounds: " + name);
+        const size_t row_b = k * 2U;
+        const size_t new_b = row_count * row_b;
+        auto out = std::make_unique<gpu::Buffer<Byte>>(new_b);
+        gpu::check(hipMemcpyAsync(out->p, it->second.dev->p + row0 * row_b, new_b,
+                                  hipMemcpyDeviceToDevice, stream));
+        auto oi = std::make_unique<TensorInfo>(*it->second.info);
+        oi->dims[1] = std::uint64_t(row_count);
+        oi->nbytes = new_b;
+        ResidentTensor rt;
+        rt.info = oi.get();
+        rt.dtype = GgmlType::BF16;
+        rt.dev = std::move(out);
+        rt.owned_info = std::move(oi);
+        dst[name] = std::move(rt);
+    }
+    void tp2_slice_bf16_cols_to(const std::string &name, size_t col0, size_t col_count,
+                                STRIX_GN_API(Stream_t) stream,
+                                std::map<std::string, ResidentTensor> &dst) const {
+        auto it = map.find(name);
+        if (it == map.end() || it->second.dtype != GgmlType::BF16 || !it->second.info ||
+            it->second.info->dims.size() < 2) return;
+        const size_t old_k = size_t(it->second.info->dims[0]);
+        const size_t rows = size_t(it->second.info->dims[1]);
+        if (col0 + col_count > old_k)
+            throw std::runtime_error("tp2_slice_bf16_cols_to out of bounds: " + name);
+        const size_t new_b = rows * col_count * 2U;
+        auto out = std::make_unique<gpu::Buffer<Byte>>(new_b);
+        gpu::check(hipMemcpy2DAsync(out->p, col_count * 2U,
+                                    it->second.dev->p + col0 * 2U, old_k * 2U,
+                                    col_count * 2U, rows, hipMemcpyDeviceToDevice, stream));
+        auto oi = std::make_unique<TensorInfo>(*it->second.info);
+        oi->dims[0] = std::uint64_t(col_count);
+        oi->nbytes = new_b;
+        ResidentTensor rt;
+        rt.info = oi.get();
+        rt.dtype = GgmlType::BF16;
+        rt.dev = std::move(out);
+        rt.owned_info = std::move(oi);
+        dst[name] = std::move(rt);
+    }
+    void tp2_slice_bf16_r_heads_to(const std::string &name, size_t r_count, size_t full_h,
+                                   size_t h0, size_t local_h, size_t head_dim,
+                                   STRIX_GN_API(Stream_t) stream,
+                                   std::map<std::string, ResidentTensor> &dst) const {
+        auto it = map.find(name);
+        if (it == map.end() || it->second.dtype != GgmlType::BF16 || !it->second.info ||
+            it->second.info->dims.size() < 2) return;
+        const size_t k = size_t(it->second.info->dims[0]);
+        const size_t old_rows = size_t(it->second.info->dims[1]);
+        if (old_rows != r_count * full_h * head_dim)
+            throw std::runtime_error("tp2_slice_bf16_r_heads_to shape mismatch: " + name);
+        const size_t new_rows = r_count * local_h * head_dim;
+        const size_t row_b = k * 2U;
+        const size_t chunk_b = local_h * head_dim * row_b;
+        const size_t src_stride_b = full_h * head_dim * row_b;
+        const size_t src_off_b = h0 * head_dim * row_b;
+        auto out = std::make_unique<gpu::Buffer<Byte>>(new_rows * row_b);
+        for (size_t r = 0; r < r_count; ++r) {
+            gpu::check(hipMemcpyAsync(out->p + r * chunk_b,
+                                      it->second.dev->p + r * src_stride_b + src_off_b,
+                                      chunk_b, hipMemcpyDeviceToDevice, stream));
+        }
+        auto oi = std::make_unique<TensorInfo>(*it->second.info);
+        oi->dims[1] = std::uint64_t(new_rows);
+        oi->nbytes = new_rows * row_b;
+        ResidentTensor rt;
+        rt.info = oi.get();
+        rt.dtype = GgmlType::BF16;
+        rt.dev = std::move(out);
+        rt.owned_info = std::move(oi);
+        dst[name] = std::move(rt);
+    }
+    void tp2_slice_f32_1d_to(const std::string &name, size_t off, size_t cnt,
+                             STRIX_GN_API(Stream_t) stream,
+                             std::map<std::string, ResidentTensor> &dst) const {
+        auto it = map.find(name);
+        if (it == map.end() || it->second.dtype != GgmlType::F32 || !it->second.info) return;
+        const size_t new_b = cnt * sizeof(float);
+        auto out = std::make_unique<gpu::Buffer<Byte>>(new_b);
+        gpu::check(hipMemcpyAsync(out->p, it->second.dev->p + off * sizeof(float), new_b,
+                                  hipMemcpyDeviceToDevice, stream));
+        auto oi = std::make_unique<TensorInfo>(*it->second.info);
+        oi->dims[0] = std::uint64_t(cnt);
+        oi->nbytes = new_b;
+        ResidentTensor rt;
+        rt.info = oi.get();
+        rt.dtype = GgmlType::F32;
+        rt.dev = std::move(out);
+        rt.owned_info = std::move(oi);
+        dst[name] = std::move(rt);
+    }
+    void tp2_slice_gdp_conv1d_to(const std::string &name, size_t full_h, size_t h0, size_t local_h,
+                                 STRIX_GN_API(Stream_t) stream,
+                                 std::map<std::string, ResidentTensor> &dst) const {
+        auto it = map.find(name);
+        if (it == map.end() || it->second.dtype != GgmlType::F32 || !it->second.info ||
+            it->second.info->dims.size() < 2) return;
+        const size_t taps = size_t(it->second.info->dims[0]);
+        const size_t old_ch = size_t(it->second.info->dims[1]);
+        const size_t q_tot = full_h * 128U, k_tot = 3U * full_h * 128U, v_tot = 3U * full_h * 64U;
+        if (old_ch != q_tot + k_tot + v_tot)
+            throw std::runtime_error("tp2_slice_gdp_conv1d_to shape mismatch: " + name);
+        const size_t new_ch = local_h * (128U + 384U + 192U);
+        const size_t ch_b = taps * sizeof(float);
+        auto out = std::make_unique<gpu::Buffer<Byte>>(new_ch * ch_b);
+        size_t dst_ch = 0;
+        gpu::check(hipMemcpyAsync(out->p + dst_ch * ch_b,
+                                  it->second.dev->p + (h0 * 128U) * ch_b,
+                                  local_h * 128U * ch_b, hipMemcpyDeviceToDevice, stream));
+        dst_ch += local_h * 128U;
+        for (size_t r = 0; r < 3U; ++r) {
+            gpu::check(hipMemcpyAsync(out->p + dst_ch * ch_b,
+                                      it->second.dev->p + (q_tot + r * full_h * 128U + h0 * 128U) * ch_b,
+                                      local_h * 128U * ch_b, hipMemcpyDeviceToDevice, stream));
+            dst_ch += local_h * 128U;
+        }
+        for (size_t r = 0; r < 3U; ++r) {
+            gpu::check(hipMemcpyAsync(out->p + dst_ch * ch_b,
+                                      it->second.dev->p + (q_tot + k_tot + r * full_h * 64U + h0 * 64U) * ch_b,
+                                      local_h * 64U * ch_b, hipMemcpyDeviceToDevice, stream));
+            dst_ch += local_h * 64U;
+        }
+        auto oi = std::make_unique<TensorInfo>(*it->second.info);
+        oi->dims[1] = std::uint64_t(new_ch);
+        oi->nbytes = new_ch * ch_b;
+        ResidentTensor rt;
+        rt.info = oi.get();
+        rt.dtype = GgmlType::F32;
+        rt.dev = std::move(out);
+        rt.owned_info = std::move(oi);
+        dst[name] = std::move(rt);
+    }
     void tp2_slice_bf16_rows(const std::string &name, size_t row0, size_t row_count,
                              STRIX_GN_API(Stream_t) stream) {
         auto it = map.find(name);
@@ -2656,6 +2838,23 @@ struct ResidentStore {
             src_bf16, out->p, reinterpret_cast<std::uint16_t *>(out->p + packed_b), n_groups);
         gpu::check(hipStreamSynchronize(stream));
         return out;
+    }
+    void quantize_overlay_output_head_iu4(STRIX_GN_API(Stream_t) stream, size_t rows_override = 0) {
+        auto it = overlay_map.find("output.weight");
+        if (it == overlay_map.end() || it->second.dtype != GgmlType::BF16) return;
+        const size_t k = size_t(it->second.info->dims[0]);
+        const size_t rows = rows_override ? rows_override : size_t(it->second.info->dims[1]);
+        if ((k % 64U) != 0U) return;
+        auto out = build_head_iu4_soa(
+            reinterpret_cast<const std::uint16_t *>(it->second.dev->p), rows, k, stream);
+        const size_t out_b = out->n;
+        const size_t old_b = rows * k * 2U;
+        it->second.dev = std::move(out);
+        it->second.dtype = GgmlType::IU4_G64_SOA;
+        std::cout << "Overlay output.weight quant -> iu4_g64_soa: " << std::fixed << std::setprecision(2)
+                  << (double(old_b) / double(1ULL << 30)) << " -> "
+                  << (double(out_b) / double(1ULL << 30)) << " GiB ("
+                  << (double(out_b) / double(1ULL << 20)) << " MiB, sliced half head)\n";
     }
     void quantize_output_head_iu4(STRIX_GN_API(Stream_t) stream, size_t rows_override = 0) {
         auto it = map.find("output.weight");
@@ -4586,7 +4785,8 @@ __global__ void moe_b17_down_compact_dedup_kernel(const Byte *__restrict__ dn_ex
                                                   const unsigned *__restrict__ d_uniq_count,
                                                   const float *__restrict__ d_act_orig,
                                                   float *__restrict__ d_slots_orig,
-                                                  unsigned inter, unsigned latent) {
+                                                  unsigned inter, unsigned latent,
+                                                  unsigned row_blocks = 0U) {
     const unsigned u = blockIdx.y;
     if (u >= *d_uniq_count) return;
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
@@ -4603,7 +4803,8 @@ __global__ void moe_b17_down_compact_dedup_kernel(const Byte *__restrict__ dn_ex
         mask &= (mask - 1ULL);
     }
     const unsigned nblocks = inter >> 5;
-    const Byte *wrow = dn_exps + (size_t(eid) * latent + r) * nblocks * 17U;
+    const unsigned pitch_blocks = row_blocks ? row_blocks : nblocks;
+    const Byte *wrow = dn_exps + (size_t(eid) * latent + r) * pitch_blocks * 17U;
     if (ns == 1) {
         const float *act_row = d_act_orig + size_t(slots[0]) * inter;
         float sum = 0.f;
@@ -5777,12 +5978,13 @@ __global__ void moe_b17_up_compact_kernel(const Byte *__restrict__ up_exps, cons
 template <int RPB = 4>
 __global__ void moe_b17_down_compact_kernel(const Byte *__restrict__ dn_exps, const unsigned *__restrict__ d_ids_b,
                                             const float *__restrict__ d_act_orig, float *__restrict__ d_slots_orig,
-                                            unsigned inter, unsigned latent) {
+                                            unsigned inter, unsigned latent, unsigned row_blocks = 0U) {
     const unsigned orig = blockIdx.y, wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
     const unsigned r = blockIdx.x * RPB + wid;
     if (r >= latent) return;
     const unsigned nblocks = inter >> 5;
-    const Byte *wrow = dn_exps + (size_t(d_ids_b[orig]) * latent + r) * nblocks * 17U;
+    const unsigned pitch_blocks = row_blocks ? row_blocks : nblocks;
+    const Byte *wrow = dn_exps + (size_t(d_ids_b[orig]) * latent + r) * pitch_blocks * 17U;
     const float *act_row = d_act_orig + size_t(orig) * inter;
     float sum = 0.f;
     for (unsigned b = lane; b < nblocks; b += 32U)
@@ -5826,9 +6028,9 @@ inline void launch_b17_up_compact(STRIX_GN_API(Stream_t) stream, unsigned slots,
 
 inline void launch_b17_down_compact(STRIX_GN_API(Stream_t) stream, unsigned slots,
                                     const Byte *w, const unsigned *ids, const float *x, float *out,
-                                    unsigned inter, unsigned latent) {
+                                    unsigned inter, unsigned latent, unsigned row_blocks = 0U) {
     moe_b17_down_compact_kernel<4><<<dim3((latent + 3) / 4, slots), 128, 0, stream>>>(
-        w, ids, x, out, inter, latent);
+        w, ids, x, out, inter, latent, row_blocks);
 }
 
 template <int RPB = 4>
@@ -6187,10 +6389,14 @@ static constexpr unsigned kEpInvalidExpert = 0xFFFFFFFFU;
 __global__ void ep_remap_ids_kernel(const unsigned *__restrict__ global_ids,
                                     unsigned *__restrict__ local_ids,
                                     unsigned n, unsigned ep_start, unsigned ep_count,
-                                    bool filter) {
+                                    bool filter, unsigned scale = 1U, unsigned offset = 0U) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const unsigned id = global_ids[i];
+    if (scale > 1U) {
+        local_ids[i] = id * scale + offset;
+        return;
+    }
     if (filter) {
         // Preserve token-major slot order for the existing scatter and combine passes.
         const unsigned slot[]{id};
@@ -11275,6 +11481,16 @@ struct NanoRunner {
     PhaseGeometry decode_geom{};
     bool active_phase_is_decode = false;
     bool store_full_width = true;
+    bool decode_skip_indexer = false;
+    bool overlay_built = false;
+
+    [[nodiscard]] bool hybrid_ring_tp2() const noexcept {
+        return prefill_mode == PrefillMode::ring && decode_mode == DecodeMode::tp2;
+    }
+
+    [[nodiscard]] bool shared_expert_view_active() const noexcept {
+        return hybrid_ring_tp2() && active_phase_is_decode;
+    }
 
     void activate_phase(const PhaseGeometry &g, bool is_decode) noexcept {
         local_gdp_heads = g.gdp_heads;
@@ -11423,6 +11639,8 @@ struct NanoRunner {
     void agree_ep_policy(unsigned draft, unsigned copy_max, std::string_view tier, unsigned batch) {
         const auto requested = wire::decode_compact_wire_mode(wire::WireFormat::bf16);
         const bool mapped = join::mapped_decode_join_enabled() && decode_mode == DecodeMode::tp2;
+        if (hybrid_ring_tp2() && mapped && requested == wire::WireFormat::int8_g256)
+            throw std::invalid_argument("hybrid ring->TP2 decode requires BF16 wire (INT8 is ruled out by W13-219)");
         decode_wire = mapped ? requested : wire::WireFormat::fp32;
         const unsigned layout = unsigned(tp2_shexp) | (unsigned(tp2_dense) << 1U) |
             (unsigned(tp2_gdp) << 2U) | (unsigned(tp2_attn) << 3U) | (unsigned(tp2_moe) << 4U) |
@@ -11430,12 +11648,15 @@ struct NanoRunner {
             (unsigned(ep_route_filter) << 7U) | (unsigned(negotiate_ep_chunk()) << 8U);
         const unsigned overlap = unsigned(pf_mixer_overlap_enabled()) | (unsigned(pf_ffn_overlap_enabled()) << 1U);
         const unsigned phase_modes = unsigned(prefill_mode) | (unsigned(decode_mode) << 8U);
-        // Slot 13 reserved for PR-3/PR-4 flags (shared_view, drafter_ring, decode_skip_indexer).
+        // Slot 13: bit 0 = shared_view (hybrid ring->TP2), bit 1 reserved for drafter_ring (PR-4),
+        // bit 2 = decode_skip_indexer.
+        const unsigned hybrid_flags = unsigned(hybrid_ring_tp2()) |
+                                      (unsigned(decode_skip_indexer) << 2U);
         ep_hooks.agree({0x45503202U, ep_rank, layout, wire::encode_decode_compact_wire(decode_wire),
                         unsigned(ep_hooks.has_direct), overlap, prefill_chunk, draft, batch,
                         tier == "exact" ? 0U : (tier == "fast" ? 1U : 2U),
                         unsigned(draft_shortlist_enabled) | (unsigned(draft_shortlist_replicated) << 1U),
-                        copy_max, phase_modes, 0U});
+                        copy_max, phase_modes, hybrid_flags});
         if (tier == "exact" && decode_wire == wire::WireFormat::int8_g256)
             throw std::invalid_argument("INT8 decode wire requires fast or turbo");
         std::cout << "EP2 decode wire=" << wire::wire_format_name(decode_wire)
@@ -11518,7 +11739,9 @@ struct NanoRunner {
         }
     };
     std::map<unsigned, std::unique_ptr<GdpStorage>> gdp_state;
+    std::map<unsigned, std::unique_ptr<GdpStorage>> gdp_state_decode;
     std::map<unsigned, std::unique_ptr<gpu::Buffer<float>>> gdp_log_a;
+    std::map<unsigned, std::unique_ptr<gpu::Buffer<float>>> gdp_log_a_decode;
     std::map<unsigned, std::unique_ptr<DeviceAttnCache>> attn_cache;
     unsigned concurrency = 1U;
     std::map<unsigned, std::unique_ptr<gpu::Buffer<float>>> gdp_mem_slots;
@@ -12257,6 +12480,167 @@ struct NanoRunner {
 #endif
     }
 
+    void build_decode_overlay(DenseFmt dense_fmt, HeadFmt eff_head_fmt) {
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        if (!hybrid_ring_tp2() || overlay_built) return;
+        const auto &dg = decode_geom;
+        const unsigned r = ep_rank;
+        const size_t gh = cfg.gdp_heads, lgh = dg.gdp_heads, gh0 = size_t(r) * lgh;
+        const size_t ah = cfg.attn_heads, lah = dg.attn_heads, ah0 = size_t(r) * lah;
+        const size_t ld0 = size_t(r) * dg.dense_inter;
+        const size_t ls0 = size_t(r) * dg.shexp_inter;
+        unsigned n_dense = 0, n_shexp = 0, n_gdp = 0, n_attn = 0;
+        for (unsigned l = 0; l < cfg.n_layers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            if (dg.tp2_dense && store.map.count(p + "ffn_up.weight")) {
+                store.tp2_slice_bf16_rows_to(p + "ffn_up.weight", ld0, dg.dense_inter, stream, store.overlay_map);
+                store.tp2_slice_bf16_cols_to(p + "ffn_down.weight", ld0, dg.dense_inter, stream, store.overlay_map);
+                ++n_dense;
+            }
+            if (dg.tp2_shexp && store.map.count(p + "ffn_up_shexp.weight")) {
+                store.tp2_slice_bf16_rows_to(p + "ffn_up_shexp.weight", ls0, dg.shexp_inter, stream, store.overlay_map);
+                store.tp2_slice_bf16_cols_to(p + "ffn_down_shexp.weight", ls0, dg.shexp_inter, stream, store.overlay_map);
+                ++n_shexp;
+            }
+            if (dg.tp2_gdp && store.map.count(p + "ssm_a.weight")) {
+                store.tp2_slice_bf16_rows_to(p + "attn_q.weight", gh0 * 128U, lgh * 128U, stream, store.overlay_map);
+                store.tp2_slice_bf16_r_heads_to(p + "attn_k.weight", 3U, gh, gh0, lgh, 128U, stream, store.overlay_map);
+                store.tp2_slice_bf16_r_heads_to(p + "attn_v.weight", 3U, gh, gh0, lgh, 64U, stream, store.overlay_map);
+                store.tp2_slice_bf16_r_heads_to(p + "ssm_beta.weight", 3U, gh, gh0, lgh, 1U, stream, store.overlay_map);
+                store.tp2_slice_bf16_rows_to(p + "ssm_alpha.weight", gh0, lgh, stream, store.overlay_map);
+                store.tp2_slice_bf16_rows_to(p + "attn_gate.weight", gh0 * 64U, lgh * 64U, stream, store.overlay_map);
+                store.tp2_slice_bf16_cols_to(p + "attn_output.weight", gh0 * 64U, lgh * 64U, stream, store.overlay_map);
+                store.tp2_slice_f32_1d_to(p + "ssm_a.weight", gh0, lgh, stream, store.overlay_map);
+                store.tp2_slice_f32_1d_to(p + "ssm_dt.bias", gh0, lgh, stream, store.overlay_map);
+                store.tp2_slice_f32_1d_to(p + "ssm_norm.weight", gh0 * 64U, lgh * 64U, stream, store.overlay_map);
+                store.tp2_slice_gdp_conv1d_to(p + "ssm_conv1d.weight", gh, gh0, lgh, stream, store.overlay_map);
+                ++n_gdp;
+            }
+            if (dg.tp2_attn && store.map.count(p + "indexer.attn_k.weight")) {
+                store.tp2_slice_bf16_rows_to(p + "attn_q.weight", ah0 * cfg.head_dim, lah * cfg.head_dim, stream, store.overlay_map);
+                store.tp2_slice_bf16_cols_to(p + "attn_output.weight", ah0 * cfg.head_dim, lah * cfg.head_dim, stream, store.overlay_map);
+                ++n_attn;
+            }
+        }
+        // Slice output.weight at ep_vocab_start BEFORE quantizing the half head!
+        if (store.map.count("output.weight")) {
+            store.tp2_slice_bf16_rows_to("output.weight", dg.vocab_start, dg.vocab_count, stream, store.overlay_map);
+        }
+        gpu::check(hipStreamSynchronize(stream));
+        // Quantize overlay dense tensors (no A4W4 images) and half output head.
+        store.quantize_overlay_dense(dense_fmt, stream);
+        if (eff_head_fmt == HeadFmt::IU4) {
+            store.quantize_overlay_output_head_iu4(stream, dg.vocab_count);
+        } else if (eff_head_fmt == HeadFmt::Q8_0) {
+            std::cerr << "WARNING: hybrid TP2 output_head uses BF16 argmax (not Q8_0 screened) for {val,id} reduction\n";
+        }
+        // Build sliced 12-head GDP state map and gdp_log_a slice.
+        gdp_state_decode.clear();
+        gdp_log_a_decode.clear();
+        for (const auto &[l, src_st] : gdp_state) {
+            (void)src_st;
+            gdp_state_decode.emplace(l, std::make_unique<GdpStorage>(dg.gdp_heads));
+        }
+        for (const auto &[l, src_log_a] : gdp_log_a) {
+            auto dst_buf = std::make_unique<gpu::Buffer<float>>(dg.gdp_heads);
+            gpu::check(hipMemcpyAsync(dst_buf->p, src_log_a->p + gh0,
+                                      size_t(dg.gdp_heads) * sizeof(float),
+                                      hipMemcpyDeviceToDevice, stream));
+            gdp_log_a_decode.emplace(l, std::move(dst_buf));
+        }
+        gpu::check(hipStreamSynchronize(stream));
+        size_t ov_bytes = 0;
+        for (const auto &[_, rt] : store.overlay_map)
+            if (rt.dev) ov_bytes += rt.dev->n;
+        overlay_built = true;
+        std::cout << "Hybrid decode overlay (rank " << r << "): dense=" << n_dense
+                  << " shexp=" << n_shexp << " gdp=" << n_gdp << " attn=" << n_attn
+                  << " vocab=[" << dg.vocab_start << ".." << (dg.vocab_start + dg.vocab_count - 1U) << "]"
+                  << " overlay=" << std::fixed << std::setprecision(2)
+                  << (double(ov_bytes) / double(1ULL << 30)) << " GiB (shared MXFP4 experts)\n";
+#else
+        (void)dense_fmt; (void)eff_head_fmt;
+#endif
+    }
+
+    void enter_decode_phase() {
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        if (!hybrid_ring_tp2() || active_phase_is_decode) return;
+        if (!overlay_built)
+            throw std::logic_error("enter_decode_phase called before build_decode_overlay");
+        namespace handoff = strix::pair::handoff;
+        const handoff::Route route{
+            handoff::Prefill::ring,
+            handoff::Decode::tensor,
+            /*shared_weights=*/true,
+            /*drafter=*/false,
+        };
+        std::vector<handoff::Piece> pieces;
+        pieces.reserve(gdp_state.size() * 2U + attn_cache.size());
+        const auto share = handoff::contiguous_share(cfg.gdp_heads, ep_rank, ep_world);
+        for (const auto &[l, st] : gdp_state) {
+            const size_t mem_unit_b = (st->memory.n * sizeof(st->memory.p[0])) / cfg.gdp_heads;
+            const size_t hist_unit_b = (st->history.n * sizeof(st->history.p[0])) / cfg.gdp_heads;
+            pieces.push_back(handoff::Piece{"gdp_mem", l, handoff::Rule::segments, cfg.gdp_heads, mem_unit_b, {share}});
+            pieces.push_back(handoff::Piece{"gdp_hist", l, handoff::Rule::segments, cfg.gdp_heads, hist_unit_b, {share}});
+        }
+        for (const auto &[l, _] : attn_cache) {
+            pieces.push_back(handoff::Piece{"attn_kv", l, handoff::Rule::replicated, 0U, 0U, {}});
+        }
+
+        handoff::Ops ops{};
+        ops.quiesce = [&]() {
+            gpu::check(hipStreamSynchronize(stream));
+        };
+        ops.canonicalize = [&]() {
+            for (const auto &[_, st] : gdp_state) st->canonicalize(stream);
+        };
+        ops.slice = [&](const handoff::Piece &p) {
+            const auto &src = *gdp_state.at(p.layer);
+            auto &dst = *gdp_state_decode.at(p.layer);
+            const auto &seg = p.keep.front();
+            if (p.name == "gdp_mem") {
+                const size_t off_b = size_t(seg.global) * p.unit_bytes;
+                const size_t len_b = size_t(seg.count) * p.unit_bytes;
+                gpu::check(hipMemcpyAsync(dst.memory.p,
+                                          reinterpret_cast<const Byte *>(src.memory.p) + off_b,
+                                          len_b, hipMemcpyDeviceToDevice, stream));
+            } else if (p.name == "gdp_hist") {
+                const size_t off_b = size_t(seg.global) * p.unit_bytes;
+                const size_t len_b = size_t(seg.count) * p.unit_bytes;
+                gpu::check(hipMemcpyAsync(dst.history.p,
+                                          reinterpret_cast<const Byte *>(src.history.p) + off_b,
+                                          len_b, hipMemcpyDeviceToDevice, stream));
+                dst.reset_phase(stream);
+            }
+        };
+        ops.activate_decode = [&]() {
+            gpu::check(hipStreamSynchronize(stream));
+            gdp_state.swap(gdp_state_decode);
+            gdp_log_a.swap(gdp_log_a_decode);
+            activate_phase(decode_geom, /*is_decode=*/true);
+            store.activate_overlay(true);
+            decode_graph.reset();
+            multislot_decode_graph.reset();
+            for (unsigned t = 0; t <= kEpMaxGraphT; ++t)
+                for (int s = 0; s < 2; ++s)
+                    ep_fwd_graphs[t][s].reset();
+            ++ep_buffer_epoch;
+            const unsigned old_snap_cap = gdp_snaps.empty() ? 0U : gdp_snaps.begin()->second.cap;
+            gdp_snaps.clear();
+            if (old_snap_cap > 0U) ensure_gdp_snaps(old_snap_cap);
+            if (decode_skip_indexer) skip_indexer = true;
+            std::cout << "ENTER DECODE PHASE (rank " << ep_rank << "): heads="
+                      << local_gdp_heads << "/" << local_attn_heads
+                      << " dense=" << local_dinter << " shexp=" << local_shexp_inter
+                      << " moe=" << local_moe_inter
+                      << " vocab=[" << ep_vocab_start << ".." << (ep_vocab_start + ep_vocab_count - 1U)
+                      << "] ep_buffer_epoch=" << ep_buffer_epoch << "\n";
+        };
+        handoff::enter_decode(route, pieces, ops);
+#endif
+    }
+
     void init_layers(const GgufSet &set) {
         if (ep_world == 2U && prefill_mode == PrefillMode::tp2) shard_dense_tp2();
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
@@ -12501,10 +12885,14 @@ struct NanoRunner {
         }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         if (prefill_mode == PrefillMode::tp2 || decode_mode == DecodeMode::tp2) {
-            pf.ep_local_ids = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
-            const size_t max_dec_w = tp2_shexp ? size_t(cfg.latent + cfg.hidden)
-                                   : ((tp2_dense || tp2_gdp || tp2_attn) ? size_t(cfg.hidden) : size_t(cfg.latent));
-            const size_t max_dec_elems = T * max_dec_w;
+            const size_t ex_t = (prefill_mode == PrefillMode::tp2) ? size_t(T) : std::min<size_t>(size_t(T), 16U);
+            pf.ep_local_ids = std::make_unique<gpu::Buffer<unsigned>>(ex_t * cfg.top_k);
+            const bool dec_shexp = decode_geom.tp2_shexp || tp2_shexp;
+            const bool dec_other = decode_geom.tp2_dense || decode_geom.tp2_gdp || decode_geom.tp2_attn ||
+                                   tp2_dense || tp2_gdp || tp2_attn;
+            const size_t max_dec_w = dec_shexp ? size_t(cfg.latent + cfg.hidden)
+                                   : (dec_other ? size_t(cfg.hidden) : size_t(cfg.latent));
+            const size_t max_dec_elems = ex_t * max_dec_w;
             if (max_dec_elems > std::numeric_limits<unsigned>::max())
                 throw std::length_error("EP2 scratch exceeds wire index range");
             if (max_t > 8 || direct_decode()) {
@@ -12516,7 +12904,7 @@ struct NanoRunner {
                 ep_h_tx_u16.resize(wire_u16);
                 ep_h_rx_u16.resize(wire_u16);
             }
-            const size_t route_count = T * cfg.top_k;
+            const size_t route_count = ex_t * cfg.top_k;
             ep_h_ids.resize(std::max<size_t>(route_count, argmax_batch_cap));
             ep_h_vals.resize(argmax_batch_cap);
             ep_h_mixed.resize(max_dec_elems);
@@ -15976,26 +16364,40 @@ struct NanoRunner {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
             if (!local_full_width && ep_world > 1U) {
                 const unsigned MINTER = tp2_moe ? local_moe_inter : INTER;
-                const unsigned *ids_ptr = tp2_moe ? pf.moe_ids->p : pf.ep_local_ids->p;
+                const bool shared_b17 = shared_expert_view_active() && tp2_moe;
+                const unsigned *up_ids_ptr = (tp2_moe && !shared_b17) ? pf.moe_ids->p : pf.ep_local_ids->p;
+                const unsigned *combine_ids_ptr = shared_b17 ? pf.moe_ids->p : up_ids_ptr;
                 if (!tp2_moe) {
                     ep_remap_ids_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
                         pf.moe_ids->p, pf.ep_local_ids->p, total_slots, ep_exp_start, ep_exp_count, ep_route_filter);
+                } else if (shared_b17) {
+                    // Remap id -> 2 * id + ep_rank into pf.ep_local_ids before dedup (Up needs no kernel change).
+                    ep_remap_ids_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
+                        pf.moe_ids->p, pf.ep_local_ids->p, total_slots, 0U, 0U, false, 2U, ep_rank);
                 }
+                const Byte *dn_base = shared_b17 ? (dn_exps.original_down() + size_t(ep_rank) * 1088U)
+                                                 : dn_exps.original_down();
+                const unsigned dn_row_blocks = shared_b17 ? (INTER >> 5) : 0U;
                 if (T >= 2 && T <= 4 && total_slots <= 64U) {
                     moe_dedup_slots_ep_kernel<<<1, 64, 0, stream>>>(
-                        ids_ptr, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                        up_ids_ptr, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
                     moe_b17_up_compact_dedup_kernel<4, 4><<<dim3((MINTER + 3) / 4, total_slots), 128, 0, stream>>>(
                         up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_z->p, pf.moe_act->p, cfg.latent, MINTER, cfg.top_k, cfg.expert_clamp);
+                    if (shared_b17) {
+                        // Down indexes full-width experts by original id (with byte offset ep_rank * 1088 and pitch 128 blocks).
+                        moe_dedup_slots_ep_kernel<<<1, 64, 0, stream>>>(
+                            pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                    }
                     moe_b17_down_compact_dedup_kernel<4, 4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
-                        dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
-                        pf.moe_act->p, pf.moe_slots->p, MINTER, cfg.latent);
+                        dn_base, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        pf.moe_act->p, pf.moe_slots->p, MINTER, cfg.latent, dn_row_blocks);
                 } else if (tp2_moe) {
                     launch_b17_up_compact(stream, total_slots,
-                        up_exps.dev->p, pf.moe_ids->p, pf.moe_z->p, pf.moe_act->p, cfg.latent, MINTER, cfg.top_k,
+                        up_exps.dev->p, up_ids_ptr, pf.moe_z->p, pf.moe_act->p, cfg.latent, MINTER, cfg.top_k,
                         cfg.expert_clamp);
                     launch_b17_down_compact(stream, total_slots,
-                        dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, MINTER, cfg.latent);
+                        dn_base, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, MINTER, cfg.latent, dn_row_blocks);
                 } else {
                     moe_b17_up_compact_ep_kernel<4><<<dim3((MINTER + 3) / 4, total_slots), 128, 0, stream>>>(
                         up_exps.dev->p, pf.ep_local_ids->p, pf.moe_z->p, pf.moe_act->p, cfg.latent, MINTER, cfg.top_k,
@@ -16004,7 +16406,7 @@ struct NanoRunner {
                         dn_exps.original_down(), pf.ep_local_ids->p, pf.moe_act->p, pf.moe_slots->p, MINTER, cfg.latent);
                 }
                 moe_combine_partial_batch_kernel<<<T, 256, 0, stream>>>(
-                    pf.moe_slots->p, nullptr, ids_ptr, pf.moe_weights->p,
+                    pf.moe_slots->p, nullptr, combine_ids_ptr, pf.moe_weights->p,
                     pf.moe_mixed->p, cfg.latent, cfg.top_k, cfg.expert_scale);
                 const size_t n_ep = size_t(T) * cfg.latent;
                 if (tp2_shexp) {
@@ -19174,6 +19576,8 @@ inline int run_main(int argc, char **argv) {
     }
     const bool pf_window_ring = nano_launch::strict_flag("STRIX_NANO_PF_WINDOW_RING",
         strix::envcfg::lookup_unrecorded("STRIX_NANO_PF_WINDOW_RING"), false);
+    const bool decode_tp2_req = nano_launch::strict_flag("STRIX_NANO_DECODE_TP2",
+        strix::envcfg::lookup_unrecorded("STRIX_NANO_DECODE_TP2"), false);
     const auto mtp = nano_launch::mtp_defaults(profile, concurrency, no_mtp, mtp_draft_set, mtp_draft);
     if (mtp.discover && !pf_window_ring && mtp_path.empty())
         mtp_path = discover_mtp_for_model(model_dir, shard_paths);
@@ -19292,9 +19696,19 @@ inline int run_main(int argc, char **argv) {
             throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires a HIP EP2 build (--ep2-world 2)");
         if (!mtp_path.empty())
             throw std::invalid_argument("--mtp is not yet supported with STRIX_NANO_PF_WINDOW_RING=1");
+        if (decode_tp2_req) {
+            if (concurrency > 1U)
+                throw std::invalid_argument("multi-slot (--concurrency > 1) is not supported with STRIX_NANO_DECODE_TP2=1");
+            if (use_external)
+                throw std::invalid_argument("external drafters (EAGLE/DFlash) are not supported with STRIX_NANO_DECODE_TP2=1");
+            if (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_SOA") != nullptr)
+                throw std::invalid_argument("STRIX_NANO_MOE_SOA is not supported with STRIX_NANO_DECODE_TP2=1 (shared B17 experts required)");
+        }
 #if !defined(__HIPCC__) || !defined(STRIX_ROW_EP2)
         throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires a HIP EP2 build (--ep2-world 2)");
 #endif
+    } else if (decode_tp2_req && eff_ep_world != 2U) {
+        throw std::runtime_error("STRIX_NANO_DECODE_TP2=1 requires a HIP EP2 build (--ep2-world 2)");
     }
     const unsigned max_argmax_batch = std::max(16U, concurrency * (mtp_draft > 0U ? 2U : 1U));
     NanoRunner runner(set.cfg, ctx, use_graph, max_argmax_batch);
@@ -19325,7 +19739,31 @@ inline int run_main(int argc, char **argv) {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     if (eff_ep_world == 2U && pf_window_ring) {
         runner.prefill_mode = NanoRunner::PrefillMode::ring;
-        runner.decode_mode = NanoRunner::DecodeMode::solo;
+        if (decode_tp2_req) {
+            runner.decode_mode = NanoRunner::DecodeMode::tp2;
+            NanoRunner::PhaseGeometry tp2_geom = full_geom;
+            tp2_geom.tp2_shexp = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_SHEXP") == nullptr);
+            tp2_geom.tp2_dense = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_DENSE") == nullptr);
+            tp2_geom.tp2_gdp = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_GDP") == nullptr);
+            tp2_geom.tp2_attn = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_ATTN") == nullptr);
+            tp2_geom.tp2_moe = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_MOE") == nullptr);
+            if (!tp2_geom.tp2_moe)
+                throw std::invalid_argument("STRIX_NANO_NO_TP2_MOE is not supported with STRIX_NANO_DECODE_TP2=1 (shared TP2 experts required)");
+            runner.ep_graph_t8 = strix::envcfg::nano_ep2_graph_t8();
+            runner.ep_route_filter = false;
+            runner.decode_skip_indexer = true;
+            if (tp2_geom.tp2_gdp) tp2_geom.gdp_heads = set.cfg.gdp_heads / 2U;
+            if (tp2_geom.tp2_attn) tp2_geom.attn_heads = set.cfg.attn_heads / 2U;
+            if (tp2_geom.tp2_dense) tp2_geom.dense_inter = 12288U / 2U;
+            if (tp2_geom.tp2_shexp) tp2_geom.shexp_inter = 4096U / 2U;
+            if (tp2_geom.tp2_moe) tp2_geom.moe_inter = 4096U / 2U;
+            tp2_geom.vocab_count = set.cfg.vocab / eff_ep_world;
+            tp2_geom.vocab_start = eff_ep_rank * tp2_geom.vocab_count;
+            tp2_geom.argmax_blocks = (tp2_geom.vocab_count + 7U) / 8U;
+            runner.decode_geom = tp2_geom;
+        } else {
+            runner.decode_mode = NanoRunner::DecodeMode::solo;
+        }
     } else if (eff_ep_world == 2U) {
         runner.prefill_mode = NanoRunner::PrefillMode::tp2;
         runner.decode_mode = NanoRunner::DecodeMode::tp2;
@@ -19725,7 +20163,8 @@ inline int run_main(int argc, char **argv) {
 #else
     constexpr bool defer_pair = false;
 #endif
-    if (!defer_pair && concurrency == 1U && full_width_solo_compute && !runner.tp2_moe) {
+    if (!defer_pair && runner.decode_mode == NanoRunner::DecodeMode::solo &&
+        concurrency == 1U && full_width_solo_compute && !runner.tp2_moe) {
         prepare_pair_down(runner.store, set.cfg.experts, runner.stream);
         if (runner.mtp_drafter)
             prepare_pair_down(runner.mtp_drafter->store, runner.mtp_drafter->cfg.experts, runner.stream);
@@ -19736,6 +20175,15 @@ inline int run_main(int argc, char **argv) {
         if (runner.mtp_drafter) {
             runner.mtp_drafter->store.split_all_mxfp4_to_soa(runner.stream, "MTP");
         }
+    }
+    const HeadFmt eff_head_fmt =
+        (head_fmt == HeadFmt::Auto)
+            ? ((runner.decode_mode == NanoRunner::DecodeMode::tp2) ? HeadFmt::IU4
+                                   : (dense_fmt != DenseFmt::BF16 ? HeadFmt::Q8_0 : HeadFmt::BF16))
+            : head_fmt;
+    if (runner.hybrid_ring_tp2()) {
+        // Build the small decode overlay from full-width BF16 tensors BEFORE quantizing the main store.
+        runner.build_decode_overlay(dense_fmt, eff_head_fmt);
     }
     if (dense_fmt != DenseFmt::BF16) {
         const bool is_turbo = (profile == "turbo");
@@ -19754,16 +20202,13 @@ inline int run_main(int argc, char **argv) {
     } else if (bf16_band128_enabled()) {
         runner.store.pack_all_dense_bf16_band128(runner.stream, "Main");
     }
-    const HeadFmt eff_head_fmt =
-        (head_fmt == HeadFmt::Auto)
-            ? ((runner.decode_mode == NanoRunner::DecodeMode::tp2) ? HeadFmt::IU4
-                                   : (dense_fmt != DenseFmt::BF16 ? HeadFmt::Q8_0 : HeadFmt::BF16))
-            : head_fmt;
     if (draft_head_fmt == HeadFmt::IU4 && eff_head_fmt != HeadFmt::IU4) {
         runner.draft_head_iu4 = runner.store.build_draft_head_iu4(runner.stream);
     }
     if (eff_head_fmt == HeadFmt::IU4) {
-        runner.store.quantize_output_head_iu4(runner.stream, runner.ep_vocab_count);
+        if (!runner.hybrid_ring_tp2()) {
+            runner.store.quantize_output_head_iu4(runner.stream, runner.ep_vocab_count);
+        }
         runner.use_iu4_head = true;
     } else if (eff_head_fmt == HeadFmt::Q8_0) {
         if (runner.decode_mode == NanoRunner::DecodeMode::tp2) {
@@ -20546,6 +20991,9 @@ inline int run_main(int argc, char **argv) {
             }
             if (use_mtp) runner.warm_mtp_chunk(pos, t, mtp_pre_norm, mtp_h_first);
             pos += t;
+        }
+        if (runner.hybrid_ring_tp2()) {
+            runner.enter_decode_phase();
         }
         runner.argmax_single_device(runner.x_buf.p, d_next_id);
         gpu::check(STRIX_GN_API(MemcpyAsync)(&next_id, d_next_id, sizeof(unsigned),

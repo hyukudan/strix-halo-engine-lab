@@ -1768,6 +1768,7 @@
 {"STRIX_NANO_MOE_TILE_M", "text", "site", "unclassified", ""},
 {"STRIX_NANO_MOE_VAR16", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_MTP_RPB16", "text", "site", "unclassified", ""},
+{"STRIX_NANO_DECODE_TP2", "flag", "off", "unclassified", "README.md"},
 {"STRIX_NANO_MULTISLOT_NGRAM", "text", "site", "unclassified", ""},
 {"STRIX_NANO_MULTI_Q8_1", "flag", "site", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_NO_GDP_FUSE_PF", "text", "site", "unclassified", ""},
