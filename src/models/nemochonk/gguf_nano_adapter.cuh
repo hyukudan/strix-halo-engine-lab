@@ -11397,7 +11397,8 @@ struct NanoRunner {
     CublasCtx cublas;
     DecodeGraph decode_graph;
     DecodeGraph mtp_ar_graph;
-    DecodeGraph mtp_copy_graphs[6][6]; // capture depends on both depth and copied prefix length
+    // [neural depth][copied prefix], with row zero reserved for verify-only copies.
+    DecodeGraph mtp_copy_graphs[6][strix::lookup::max_draft + 1];
     DecodeGraph mtp_graphs[6]; // 1..5: learned draft depth
     std::unique_ptr<MtpDrafter> mtp_drafter;
 #ifdef __HIPCC__
@@ -17895,23 +17896,38 @@ struct NanoRunner {
 
     // Only the predictor changes on a history hit. Keep its KV current and run
     // the same target verification, snapshot rollback and acceptance checks.
-    bool try_history_copy(strix::lookup::HistoryCopyRing &history, unsigned pending, unsigned K, bool h_first) {
-        const auto proposal = strix::lookup::propose_history_copy(history, pending, K);
+    bool try_history_copy(strix::lookup::HistoryCopyRing &history, unsigned pending, unsigned K, bool h_first,
+                          const strix::lookup::HistoryCopyProposal *candidate) {
+        const auto proposal = candidate ? *candidate : strix::lookup::propose_history_copy(history, pending, K);
         history.append(pending);
         if (!proposal.count) return false;
         gpu::check(STRIX_GN_API(MemcpyAsync)(d_draft_ids.p, proposal.tokens, proposal.count * sizeof(unsigned),
                                              STRIX_GN_API(MemcpyHostToDevice), stream));
         auto body = [&]() {
-            if (K == 1U) {
+            if (candidate) {
+                verify_draft(K);
+            } else if (K == 1U) {
                 warm_mtp_kv_batch(1U, d_token_id.p, mtp_prev_h.p, d_pos.p, h_first);
                 verify_draft(1U);
             } else {
                 mtp_round_body(K, h_first, proposal.count);
             }
         };
-        if (use_graph) mtp_copy_graphs[K][proposal.count].launch(stream, body);
+        if (use_graph) mtp_copy_graphs[candidate ? 0U : K][proposal.count].launch(stream, body);
         else body();
         return true;
+    }
+
+    // Verification leaves d_pos at pending_pos - 1. Pair the pending token
+    // with the previous hidden state and each accepted token with its predecessor.
+    void warm_verified_copy(unsigned accepted, const float *hidden, bool h_first) {
+        const size_t bytes = cfg.hidden * sizeof(float);
+        gpu::check(STRIX_GN_API(MemcpyAsync)(pf.x->p, mtp_prev_h.p, bytes, STRIX_GN_API(MemcpyDeviceToDevice), stream));
+        if (accepted)
+            gpu::check(STRIX_GN_API(MemcpyAsync)(pf.x->p + cfg.hidden, hidden, accepted * bytes,
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+        // The concat kernel consumes x before warmup reuses it as norm scratch.
+        warm_mtp_kv_batch(accepted + 1U, pf.d_tok_ids->p, pf.x->p, d_pos.p, h_first);
     }
 
     void verify_draft(unsigned K) {
@@ -19603,8 +19619,11 @@ inline int run_main(int argc, char **argv) {
 #endif
     const bool copy15 = concurrency == 1U && runner.ep_world == 1U && mtp_draft && runner.mtp_drafter &&
                         !use_external && !spec_timing && !profile_decode && strix::envcfg::nano_copy15();
-    const unsigned max_verify_rows = copy15 ? nano_copy_verify_rows
-        : std::max(mtp_draft + 1U, concurrency * (mtp_draft > 0U ? 2U : 1U));
+    const unsigned copy_max = !copy15 && concurrency == 1U && runner.ep_world == 1U && !use_external &&
+                              mtp_draft && runner.mtp_drafter && strix::envcfg::nano_copy_ngram(mtp_draft)
+        ? strix::envcfg::number<unsigned>("STRIX_NANO_COPY_MAX", 0U, 0U, strix::lookup::max_draft) : 0U;
+    const unsigned snapshot_rows = copy15 ? nano_copy_verify_rows : std::max(mtp_draft, copy_max) + 1U;
+    const unsigned max_verify_rows = std::max(snapshot_rows, concurrency * (mtp_draft > 0U ? 2U : 1U));
     runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, max_verify_rows));
     namespace shape = strix::nemochonk::shortcut::params;
     if (profile == "turbo" && concurrency == 1U && eff_ep_world == 1U &&
@@ -19713,8 +19732,8 @@ inline int run_main(int argc, char **argv) {
 #endif
 
     if (use_mtp) {
-        runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, mtp_draft + 1));
-        runner.ensure_gdp_snaps(copy15 ? nano_copy_verify_rows : mtp_draft + 1);
+        runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, max_verify_rows));
+        runner.ensure_gdp_snaps(snapshot_rows);
     }
 
     // Keep committed inputs for deferred MTP KV repair. Consecutive hits
@@ -20048,7 +20067,7 @@ inline int run_main(int argc, char **argv) {
                 size_t tlast_gen = 1U;
                 size_t trounds = 0U, tdrafted = 0U, taccepted = 0U;
                 if (use_mtp) {
-                    unsigned h_draft[5]{}, h_target[6]{};
+                    unsigned h_draft[strix::lookup::max_draft + 1]{}, h_target[strix::lookup::max_draft + 1]{};
                     strix::spec::AdaptiveMtpPlanner srv_mtp_planner(strix::spec::probing_mtp_config(mtp_draft));
                     if (rate_enabled) rate.begin_request(mtp_draft, use_graph);
                     const bool copy = !copy15 && runner.ep_world == 1U && strix::envcfg::nano_copy_ngram(mtp_draft);
@@ -20059,7 +20078,10 @@ inline int run_main(int argc, char **argv) {
                     while (tgen.size() < turn_max_tokens && tnext != set.cfg.eos_id) {
                         const unsigned remaining = unsigned(turn_max_tokens - tgen.size());
                         if (copy15 && try_copy15(sequence, tnext, tpos, remaining, tgen, temit, trounds, tdrafted, taccepted)) continue;
-                        const unsigned K = copy15 ? 1U : rate_enabled ? choose_rate(remaining, tpos, tgen.size())
+                        const auto proposal = copy && copy_max
+                            ? strix::lookup::propose_history_copy(history, tnext, std::min(copy_max, remaining - 1U))
+                            : strix::lookup::HistoryCopyProposal{};
+                        const unsigned K = proposal.count ? proposal.count : copy15 ? 1U : rate_enabled ? choose_rate(remaining, tpos, tgen.size())
                             : mtp_adaptive ? srv_mtp_planner.choose_k(remaining, mtp_draft)
                             : std::min(mtp_draft, remaining > 0 ? remaining - 1U : 0U);
                         if (K == 0U) {
@@ -20091,7 +20113,7 @@ inline int run_main(int argc, char **argv) {
                                                              STRIX_GN_API(MemcpyHostToDevice), runner.stream));
                         gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos_m1, sizeof(unsigned),
                                                              STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-                        const bool copied = copy && runner.try_history_copy(history, tnext, K, mtp_h_first);
+                        const bool copied = copy && runner.try_history_copy(history, tnext, K, mtp_h_first, copy_max ? &proposal : nullptr);
                         if (!copied && use_graph && runner.ep_world == 1U) {
                             runner.mtp_graphs[K].launch(runner.stream, [&]() { runner.mtp_round_body(K, mtp_h_first); });
                         } else if (!copied) {
@@ -20108,7 +20130,7 @@ inline int run_main(int argc, char **argv) {
 
                         unsigned accepted = 0U;
                         while (accepted < K && h_target[accepted] == h_draft[accepted]) ++accepted;
-                        if (!copy15 && mtp_adaptive && !rate_enabled) srv_mtp_planner.observe_acceptance(K, accepted);
+                        if (!proposal.count && !copy15 && mtp_adaptive && !rate_enabled) srv_mtp_planner.observe_acceptance(K, accepted);
                         ++trounds;
                         tdrafted += K;
                         taccepted += accepted;
@@ -20138,10 +20160,11 @@ inline int run_main(int argc, char **argv) {
                         }
                         if (accepted < K) runner.restore_gdp_snap(accepted);
                         const float *hv_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
+                        if (proposal.count) runner.warm_verified_copy(accepted, hv_src, mtp_h_first);
                         gpu::check(STRIX_GN_API(MemcpyAsync)(runner.mtp_prev_h.p, hv_src + size_t(accepted) * set.cfg.hidden,
                                                              set.cfg.hidden * sizeof(float),
                                                              STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
-                        if (accepted == K && tnext != set.cfg.eos_id && tgen.size() < turn_max_tokens) {
+                        if (!proposal.count && accepted == K && tnext != set.cfg.eos_id && tgen.size() < turn_max_tokens) {
                             const unsigned warm_pos = tpos + K - 1U;
                             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &warm_pos, sizeof(unsigned),
                                                                  STRIX_GN_API(MemcpyHostToDevice), runner.stream));
@@ -20149,7 +20172,7 @@ inline int run_main(int argc, char **argv) {
                                                      hv_src + size_t(K - 1U) * set.cfg.hidden,
                                                      runner.d_pos.p, mtp_h_first);
                         }
-                        if (rate_enabled) finish_rate(accepted, tgen.size());
+                        if (!proposal.count && rate_enabled) finish_rate(accepted, tgen.size());
                         tpos += accepted + 1U;
                     }
                 } else {
@@ -20612,9 +20635,9 @@ inline int run_main(int argc, char **argv) {
         }
     } else
     if (use_mtp || use_external) {
-        runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, mtp_draft + 1));
-        runner.ensure_gdp_snaps(copy15 ? nano_copy_verify_rows : mtp_draft + 1);
-        unsigned h_draft[6]{}, h_target[6]{};
+        runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, max_verify_rows));
+        runner.ensure_gdp_snaps(snapshot_rows);
+        unsigned h_draft[strix::lookup::max_draft + 1]{}, h_target[strix::lookup::max_draft + 1]{};
         strix::spec::Eagle3VerifyState overlay(generated.size(), max_tokens, set.cfg.eos_id);
         const bool separate_anchor = use_external && runner.eagle->needs_anchor();
         if (use_external && !separate_anchor)
@@ -20632,7 +20655,10 @@ inline int run_main(int argc, char **argv) {
             const unsigned remaining = unsigned(max_tokens - generated.size());
             if (copy15 && try_copy15(sequence, next_id, pos, remaining, generated, emit_tok,
                                      mtp_rounds, mtp_drafted, mtp_accepted)) continue;
-            const unsigned K = copy15 ? 1U : rate_enabled ? choose_rate(remaining, pos, generated.size())
+            const auto proposal = copy && copy_max
+                ? strix::lookup::propose_history_copy(history, next_id, std::min(copy_max, remaining - 1U))
+                : strix::lookup::HistoryCopyProposal{};
+            const unsigned K = proposal.count ? proposal.count : copy15 ? 1U : rate_enabled ? choose_rate(remaining, pos, generated.size())
                 : mtp_adaptive ? mtp_planner.choose_k(remaining, mtp_draft)
                 : std::min(mtp_draft, remaining > 0 ? remaining - 1 : 0U);
             if (K == 0) {
@@ -20697,7 +20723,7 @@ inline int run_main(int argc, char **argv) {
                                            cudaMemcpyHostToDevice, runner.stream));
             }
 #endif
-            if (!copy || !runner.try_history_copy(history, next_id, K, mtp_h_first)) {
+            if (!copy || !runner.try_history_copy(history, next_id, K, mtp_h_first, copy_max ? &proposal : nullptr)) {
                 if (profile_decode && mtp_rounds >= 2 && mtp_rounds < 18) {
                     runner.prof_begin_decode_step();
                     runner.mtp_round_body(K, mtp_h_first);
@@ -20755,7 +20781,7 @@ inline int run_main(int argc, char **argv) {
             } else {
                 while (accepted < K && h_target[accepted] == h_draft[accepted]) ++accepted;
             }
-            if (!copy15 && mtp_adaptive && !rate_enabled) mtp_planner.observe_acceptance(K, accepted);
+            if (!proposal.count && !copy15 && mtp_adaptive && !rate_enabled) mtp_planner.observe_acceptance(K, accepted);
             ++mtp_rounds;
             mtp_drafted += K;
             mtp_accepted += accepted;
@@ -20800,10 +20826,11 @@ inline int run_main(int argc, char **argv) {
                 continue;
             }
             const float *hv_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
+            if (proposal.count) runner.warm_verified_copy(accepted, hv_src, mtp_h_first);
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.mtp_prev_h.p, hv_src + size_t(accepted) * set.cfg.hidden,
                                                  set.cfg.hidden * sizeof(float),
                                                  STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
-            if (accepted == K && next_id != set.cfg.eos_id && generated.size() < max_tokens) {
+            if (!proposal.count && accepted == K && next_id != set.cfg.eos_id && generated.size() < max_tokens) {
                 const unsigned warm_pos = pos + K - 1U;
                 gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &warm_pos, sizeof(unsigned),
                                                      STRIX_GN_API(MemcpyHostToDevice), runner.stream));
@@ -20811,7 +20838,7 @@ inline int run_main(int argc, char **argv) {
                                          hv_src + size_t(K - 1U) * set.cfg.hidden,
                                          runner.d_pos.p, mtp_h_first);
             }
-            if (rate_enabled) finish_rate(accepted, generated.size());
+            if (!proposal.count && rate_enabled) finish_rate(accepted, generated.size());
             pos += accepted + 1;
         }
     } else {

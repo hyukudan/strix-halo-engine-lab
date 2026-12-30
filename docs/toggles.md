@@ -400,7 +400,9 @@ sidecar explicitly or through discovery fails before model loading on that route
 
 Single-device, single-request MTP tries an eight-token history match by default
 at K=1. Set `STRIX_NANO_COPY_NGRAM=1` to opt in at K=2–5 or `0` to skip lookup.
-The learned predictor fills any remaining positions after the agreed history
+With `STRIX_NANO_COPY_MAX=1` through `7`, a lookup hit verifies only the
+agreed prefix up to that cap. Misses retain the configured MTP depth.
+At the default (`0`), copy and MTP share a depth and the predictor fills any remaining positions after the agreed history
 prefix. The target verifies the entire window. CLI decode profiling and
 speculative timing use the learned predictor.
 
