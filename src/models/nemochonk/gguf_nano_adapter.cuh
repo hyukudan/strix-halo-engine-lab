@@ -14051,15 +14051,21 @@ struct NanoRunner {
             double mk = prof_mark(); pf_prof.gdp_k_ms += mk;
             launch_matmat(p + "attn_v.weight", pf.x->p, pf.gdp_v->p, T, cfg.hidden, GH * 192, -1.f, x_cast, a4_gdp_reuse, true);
             double mv = prof_mark(); pf_prof.gdp_v_ms += mv;
-            launch_matmat(p + "ssm_beta.weight", pf.x->p, pf.gdp_beta->p, T, cfg.hidden, GH * 3, -1.f,
-#ifndef __HIPCC__
-                          false,
+            // Same stream and contiguous [T, hidden] input. Only reuse FP16 if beta wrote it.
+            AttentionCasts ssm_casts;
+#ifdef __HIPCC__
+            constexpr bool track_ssm = true;
+            const bool beta_cast = x_cast;
 #else
-                          x_cast,
+            constexpr bool track_ssm = false;
+            const bool beta_cast = false;
 #endif
-                          a4_gdp_reuse, true);
+            launch_matmat_from(store, p + "ssm_beta.weight", pf.x->p, pf.gdp_beta->p, T, cfg.hidden, GH * 3,
+                               -1.f, beta_cast, a4_gdp_reuse, true, track_ssm ? &ssm_casts : nullptr);
             double mb = prof_mark(); pf_prof.gdp_beta_ms += mb;
-            launch_matmat(p + "ssm_alpha.weight", pf.x->p, pf.gdp_decay->p, T, cfg.hidden, GH, -1.f, x_cast, a4_gdp_reuse, true);
+            ssm_casts.bf16 = false;
+            launch_matmat_from(store, p + "ssm_alpha.weight", pf.x->p, pf.gdp_decay->p, T, cfg.hidden, GH,
+                               -1.f, x_cast, a4_gdp_reuse, true, track_ssm ? &ssm_casts : nullptr);
             double ma = prof_mark(); pf_prof.gdp_alpha_ms += ma;
             launch_matmat(p + "attn_gate.weight", pf.x->p, pf.gdp_gate->p, T, cfg.hidden, GH * 64, -1.f, x_cast, a4_gdp_reuse, true);
             double mg = prof_mark(); pf_prof.gdp_gate_ms += mg;
@@ -15193,7 +15199,16 @@ struct NanoRunner {
                 const size_t n = size_t(T) * cfg.hidden;
                 if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
                     pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(n);
-                flash_w4a16::enqueue_f32_to_x16(pf.shortcut->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
+                // Match launch_matmat_from for both shortcut consumers. Keep scratch capacity
+                // unchanged for dispatches that also use this buffer for packed Q8.
+                const auto has_a4 = [&](const char *suffix, unsigned rows) {
+                    const auto it = store.a4_map.find(p + suffix);
+                    return it != store.a4_map.end() && it->second.in == cfg.hidden && it->second.n == rows;
+                };
+                if (!(dense_iu4a4_enabled() && T >= 16U &&
+                      has_a4("ffn_gate_inp.weight", cfg.experts) && has_a4("ffn_latent_down.weight", cfg.latent))) {
+                    flash_w4a16::enqueue_f32_to_x16(pf.shortcut->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
+                }
                 static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
                 auto needs_bf16_moe = [&](const char *suffix, unsigned rows) {
                     if (force_dense_bf16 || T < 16U || (cfg.hidden % 128U) != 0U || rows < 16U) return true;
