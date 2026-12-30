@@ -1,0 +1,878 @@
+#!/usr/bin/env python3
+"""Warm JSON-lines Blender subprocess worker and parent supervisor.
+
+Implements the protocol from the Opus blender_check review (Section 1.3):
+  - Request:  {"id": ..., "op": ..., "args": {...}, "expect_state": ...}
+  - Reply:    {"id": ..., "ok": bool, "state": ..., "ms": float, "result"|"error": ...}
+  - fd 1 duplication + redirect to stderr before any Blender/glTF import so
+    importer log lines never corrupt the JSON-lines protocol channel.
+  - Exits cleanly on stdin EOF.
+  - Rejects stale ``expect_state`` requests.
+  - Recycle policy (``max_loads=200``, memory cap, or explicit digest mismatch).
+  - Parent-owned request timeout + Windows-safe process tree kill (Job Object
+    with KILL_ON_JOB_CLOSE and optional memory limit, with taskkill fallback)
+    and automatic restart/reload of the best state.
+
+Can be imported in plain Python with no ``bpy`` or GPU dependencies.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+import queue
+import signal
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+BLENDER_LAUNCH_FLAGS: Tuple[str, ...] = (
+    "--background",
+    "--factory-startup",
+    "--disable-autoexec",
+    "--offline-mode",
+    "--python-exit-code",
+    "1",
+)
+
+DEFAULT_MAX_LOADS = 200
+DEFAULT_MAX_MEMORY_MB = 2048
+DEFAULT_TIMEOUT_S = 30.0
+
+
+class WorkerError(RuntimeError):
+    """Base error raised by ``WorkerClient``."""
+
+    def __init__(self, code: str, msg: str, path: str = "") -> None:
+        super().__init__(f"{code}: {msg}")
+        self.code = code
+        self.msg = msg
+        self.path = path
+
+
+class WorkerTimeoutError(WorkerError):
+    """Raised when a worker request exceeds the parent-owned timeout."""
+
+    def __init__(self, msg: str, timeout_s: float) -> None:
+        super().__init__("timeout", msg, "")
+        self.timeout_s = timeout_s
+
+
+class WorkerCrashedError(WorkerError):
+    """Raised when the worker subprocess exits or closes stdout unexpectedly."""
+
+    def __init__(self, msg: str) -> None:
+        super().__init__("worker_crashed", msg, "")
+
+
+def state_digest(state: Optional[Dict[str, Any]]) -> str:
+    """Compute a stable SHA-256 hex digest for a worker state dictionary."""
+    canonical = json.dumps(state or {}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def make_state(
+    asset_sha256: Optional[str],
+    controls: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """Build a canonical state descriptor (data, not a scene)."""
+    ctrl = {k: float(v) for k, v in sorted((controls or {}).items())}
+    payload = {"asset_sha256": asset_sha256, "controls": ctrl}
+    payload["digest"] = state_digest(payload)
+    return payload
+
+
+def _states_match(current: Dict[str, Any], expected: Any) -> bool:
+    if expected is None:
+        return True
+    if isinstance(expected, str):
+        return expected == current.get("digest") or expected == current.get("asset_sha256")
+    if isinstance(expected, dict):
+        if "digest" in expected:
+            return expected["digest"] == current.get("digest")
+        if "asset_sha256" in expected and expected["asset_sha256"] != current.get("asset_sha256"):
+            return False
+        if "controls" in expected:
+            cur_c = current.get("controls", {})
+            exp_c = {k: float(v) for k, v in expected["controls"].items()}
+            if cur_c != exp_c:
+                return False
+        return True
+    return False
+
+
+def protect_stdout() -> Any:
+    """Duplicate fd 1 for the JSON-lines protocol and redirect fd 1 to stderr.
+
+    Must be called BEFORE any ``bpy`` / glTF import so C or Python stdout logs
+    (e.g. ``INFO: Data are loaded, start creating Blender stuff``) go to stderr
+    instead of corrupting the JSON-lines channel.
+
+    Returns a UTF-8 line-buffered text file object bound to the duplicated fd.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    proto_fd = os.dup(1)
+    os.dup2(2, 1)
+    # Rebind sys.stdout to stderr as well so Python-level print() follows fd 1.
+    sys.stdout = sys.stderr
+    return os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1, newline="\n")
+
+
+def _get_rss_mb(pid: int) -> Optional[float]:
+    """Best-effort RSS query in MB without third-party dependencies."""
+    if os.name == "nt":
+        try:
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            PROCESS_VM_READ = 0x0010
+
+            class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_ulong),
+                    ("PageFaultCount", ctypes.c_ulong),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.windll.kernel32
+            psapi = ctypes.windll.psapi
+            handle = k32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, int(pid)
+            )
+            if not handle:
+                return None
+            try:
+                counters = PROCESS_MEMORY_COUNTERS()
+                counters.cb = ctypes.sizeof(counters)
+                if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                    return float(counters.WorkingSetSize) / (1024.0 * 1024.0)
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return None
+        return None
+    # POSIX / Linux /proc fallback
+    try:
+        with open(f"/proc/{int(pid)}/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return float(parts[1]) / 1024.0
+    except OSError:
+        return None
+    return None
+
+
+def _error_reply(
+    req_id: Any,
+    state: Dict[str, Any],
+    ms: float,
+    code: str,
+    msg: str,
+    path: str = "",
+) -> Dict[str, Any]:
+    return {
+        "id": req_id,
+        "ok": False,
+        "state": state,
+        "ms": round(ms, 3),
+        "error": {"code": code, "path": path, "msg": msg},
+    }
+
+
+def _ok_reply(
+    req_id: Any,
+    state: Dict[str, Any],
+    ms: float,
+    result: Any,
+) -> Dict[str, Any]:
+    return {
+        "id": req_id,
+        "ok": True,
+        "state": state,
+        "ms": round(ms, 3),
+        "result": result,
+    }
+
+
+class WorkerServer:
+    """In-process JSON-lines request dispatcher (used inside Blender or --serve)."""
+
+    def __init__(
+        self,
+        *,
+        max_loads: int = DEFAULT_MAX_LOADS,
+        max_memory_mb: float = DEFAULT_MAX_MEMORY_MB,
+        handler: Optional[Callable[[str, Dict[str, Any], "WorkerServer"], Any]] = None,
+    ) -> None:
+        self.max_loads = int(max_loads)
+        self.max_memory_mb = float(max_memory_mb)
+        self.handler = handler
+        self.asset_sha256: Optional[str] = None
+        self.asset_path: Optional[str] = None
+        self.controls: Dict[str, float] = {}
+        self.load_count: int = 0
+        self.request_count: int = 0
+        self._should_exit: bool = False
+
+    @property
+    def state(self) -> Dict[str, Any]:
+        return make_state(self.asset_sha256, self.controls)
+
+    def recycle_reason(self) -> Optional[str]:
+        if self.load_count >= self.max_loads:
+            return f"max_loads reached ({self.load_count} >= {self.max_loads})"
+        rss = _get_rss_mb(os.getpid())
+        if rss is not None and rss >= self.max_memory_mb:
+            return f"memory cap reached ({rss:.1f} MB >= {self.max_memory_mb:.1f} MB)"
+        return None
+
+    def handle_request(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        self.request_count += 1
+        req_id = req.get("id")
+        op = req.get("op")
+        args = req.get("args")
+        expect_state = req.get("expect_state")
+
+        if not isinstance(op, str) or not op:
+            return _error_reply(
+                req_id, self.state, (time.perf_counter() - t0) * 1000.0,
+                "invalid_op", "Request 'op' must be a non-empty string", "op",
+            )
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            return _error_reply(
+                req_id, self.state, (time.perf_counter() - t0) * 1000.0,
+                "invalid_args", "Request 'args' must be a JSON object", "args",
+            )
+
+        cur_state = self.state
+        if expect_state is not None and not _states_match(cur_state, expect_state):
+            return _error_reply(
+                req_id,
+                cur_state,
+                (time.perf_counter() - t0) * 1000.0,
+                "stale_state",
+                f"Expected state {expect_state!r} does not match current digest {cur_state['digest']}",
+                "expect_state",
+            )
+
+        try:
+            if op == "ping":
+                result: Any = {
+                    "pong": True,
+                    "pid": os.getpid(),
+                    "load_count": self.load_count,
+                    "request_count": self.request_count,
+                    "rss_mb": _get_rss_mb(os.getpid()),
+                    "recycle_reason": self.recycle_reason(),
+                }
+            elif op == "get_state":
+                result = {
+                    "asset_path": self.asset_path,
+                    "load_count": self.load_count,
+                    "state": self.state,
+                }
+            elif op == "load":
+                path = args.get("path")
+                sha = args.get("asset_sha256")
+                if not sha and isinstance(path, str) and os.path.isfile(path):
+                    h = hashlib.sha256()
+                    with open(path, "rb") as fh:
+                        for chunk in iter(lambda: fh.read(65536), b""):
+                            h.update(chunk)
+                    sha = h.hexdigest()
+                self.asset_path = path
+                self.asset_sha256 = sha or hashlib.sha256(str(path).encode("utf-8")).hexdigest()
+                init_controls = args.get("controls")
+                self.controls = (
+                    {k: float(v) for k, v in init_controls.items()}
+                    if isinstance(init_controls, dict)
+                    else {}
+                )
+                self.load_count += 1
+                if self.handler is not None:
+                    result = self.handler(op, args, self)
+                else:
+                    result = {
+                        "loaded": True,
+                        "asset_path": self.asset_path,
+                        "asset_sha256": self.asset_sha256,
+                        "load_count": self.load_count,
+                        "recycle_reason": self.recycle_reason(),
+                    }
+            elif op == "set_controls":
+                ctrl = args.get("controls")
+                if not isinstance(ctrl, dict):
+                    return _error_reply(
+                        req_id, self.state, (time.perf_counter() - t0) * 1000.0,
+                        "invalid_args", "'controls' must be an object", "args.controls",
+                    )
+                for k, v in ctrl.items():
+                    fv = float(v)
+                    if fv != fv or fv in (float("inf"), float("-inf")):
+                        return _error_reply(
+                            req_id, self.state, (time.perf_counter() - t0) * 1000.0,
+                            "non_finite", f"Control '{k}' is not finite", f"args.controls.{k}",
+                        )
+                    self.controls[str(k)] = fv
+                if self.handler is not None:
+                    result = self.handler(op, args, self)
+                else:
+                    result = {"controls": dict(self.controls)}
+            elif op == "reset":
+                self.controls = {}
+                if self.handler is not None:
+                    result = self.handler(op, args, self)
+                else:
+                    result = {"reset": True}
+            elif op == "shutdown":
+                self._should_exit = True
+                result = {"bye": True}
+            elif self.handler is not None:
+                result = self.handler(op, args, self)
+            else:
+                return _error_reply(
+                    req_id, self.state, (time.perf_counter() - t0) * 1000.0,
+                    "unknown_op", f"Unsupported op: {op}", "op",
+                )
+        except WorkerError as exc:
+            return _error_reply(
+                req_id, self.state, (time.perf_counter() - t0) * 1000.0,
+                exc.code, exc.msg, exc.path,
+            )
+        except Exception as exc:  # pragma: no cover - defensive boundary
+            return _error_reply(
+                req_id, self.state, (time.perf_counter() - t0) * 1000.0,
+                "internal_error", f"{type(exc).__name__}: {exc}", "",
+            )
+
+        return _ok_reply(req_id, self.state, (time.perf_counter() - t0) * 1000.0, result)
+
+    def serve_streams(self, in_stream: Any, out_stream: Any) -> int:
+        """Read JSON lines from ``in_stream`` and write replies to ``out_stream``.
+
+        Exits cleanly on stdin EOF or ``shutdown`` op.
+        """
+        for raw_line in in_stream:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError as exc:
+                reply = _error_reply(
+                    None, self.state, 0.0, "bad_json", f"Invalid JSON request: {exc}", ""
+                )
+            else:
+                if not isinstance(req, dict):
+                    reply = _error_reply(
+                        None, self.state, 0.0, "bad_request", "Request must be a JSON object", ""
+                    )
+                else:
+                    reply = self.handle_request(req)
+            out_stream.write(json.dumps(reply, separators=(",", ":")) + "\n")
+            out_stream.flush()
+            if self._should_exit:
+                break
+        return 0
+
+
+def run_worker_server(
+    *,
+    max_loads: int = DEFAULT_MAX_LOADS,
+    max_memory_mb: float = DEFAULT_MAX_MEMORY_MB,
+    handler: Optional[Callable[[str, Dict[str, Any], WorkerServer], Any]] = None,
+    protect_fd1: bool = True,
+) -> int:
+    """Entry point for the warm worker process."""
+    out_stream = protect_stdout() if protect_fd1 else sys.stdout
+    server = WorkerServer(
+        max_loads=max_loads,
+        max_memory_mb=max_memory_mb,
+        handler=handler,
+    )
+    try:
+        return server.serve_streams(sys.stdin, out_stream)
+    finally:
+        if protect_fd1:
+            try:
+                out_stream.close()
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Windows Job Object helper (safe process-tree kill + optional memory cap)
+# ---------------------------------------------------------------------------
+
+
+class _WindowsJobObject:
+    """Lightweight ctypes wrapper for a Windows Job Object.
+
+    Ensures child process trees are terminated when the job is closed or
+    terminated explicitly, and optionally enforces a per-job memory cap.
+    """
+
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    _JOB_OBJECT_LIMIT_JOB_MEMORY = 0x0200
+    _JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS = 9
+
+    def __init__(self, max_memory_mb: Optional[float] = None) -> None:
+        self._handle: Optional[int] = None
+        if os.name != "nt":
+            return
+        try:
+            k32 = ctypes.windll.kernel32
+            handle = k32.CreateJobObjectW(None, None)
+            if not handle:
+                return
+
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
+
+            class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", ctypes.c_uint32),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", ctypes.c_uint32),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", ctypes.c_uint32),
+                    ("SchedulingClass", ctypes.c_uint32),
+                ]
+
+            class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            flags = self._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if max_memory_mb is not None and max_memory_mb > 0:
+                flags |= self._JOB_OBJECT_LIMIT_JOB_MEMORY
+                info.JobMemoryLimit = int(max_memory_mb * 1024 * 1024)
+            info.BasicLimitInformation.LimitFlags = flags
+            ok = k32.SetInformationJobObject(
+                handle,
+                self._JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+            if ok:
+                self._handle = int(handle)
+            else:
+                k32.CloseHandle(handle)
+        except Exception:
+            self._handle = None
+
+    def assign(self, proc: subprocess.Popen[str]) -> bool:
+        if os.name != "nt" or self._handle is None:
+            return False
+        try:
+            proc_handle = int(proc._handle)  # type: ignore[attr-defined]
+            return bool(ctypes.windll.kernel32.AssignProcessToJobObject(self._handle, proc_handle))
+        except Exception:
+            return False
+
+    def terminate(self, exit_code: int = 1) -> None:
+        if os.name != "nt" or self._handle is None:
+            return
+        try:
+            ctypes.windll.kernel32.TerminateJobObject(self._handle, exit_code)
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if os.name != "nt" or self._handle is None:
+            return
+        try:
+            ctypes.windll.kernel32.CloseHandle(self._handle)
+        except Exception:
+            pass
+        self._handle = None
+
+
+def kill_process_tree(
+    proc: subprocess.Popen[Any],
+    job: Optional[_WindowsJobObject] = None,
+) -> None:
+    """Terminate a subprocess and all of its descendants safely on Windows/POSIX."""
+    if job is not None:
+        job.terminate(1)
+        job.close()
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Parent-side client supervisor
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class WorkerClient:
+    """Parent supervisor for a warm JSON-lines worker subprocess.
+
+    Owns request timeouts, process-tree kill/restart recovery, and recycling
+    after ``max_loads``, memory threshold, or explicit digest mismatch.
+    """
+
+    cmd: Optional[List[str]] = None
+    blender_exe: str = "blender"
+    max_loads: int = DEFAULT_MAX_LOADS
+    max_memory_mb: float = DEFAULT_MAX_MEMORY_MB
+    timeout_s: float = DEFAULT_TIMEOUT_S
+    env: Optional[Dict[str, str]] = None
+    auto_restart_on_timeout: bool = True
+
+    _proc: Optional[subprocess.Popen[str]] = field(default=None, init=False, repr=False)
+    _job: Optional[_WindowsJobObject] = field(default=None, init=False, repr=False)
+    _reader_thread: Optional[threading.Thread] = field(default=None, init=False, repr=False)
+    _reply_queue: "queue.Queue[Optional[str]]" = field(
+        default_factory=queue.Queue, init=False, repr=False
+    )
+    _req_seq: int = field(default=0, init=False, repr=False)
+    _load_count: int = field(default=0, init=False, repr=False)
+    _restart_count: int = field(default=0, init=False, repr=False)
+    _last_load_args: Optional[Dict[str, Any]] = field(default=None, init=False, repr=False)
+    _last_controls: Optional[Dict[str, float]] = field(default=None, init=False, repr=False)
+    _last_state: Optional[Dict[str, Any]] = field(default=None, init=False, repr=False)
+
+    def _build_cmd(self) -> List[str]:
+        if self.cmd is not None:
+            return list(self.cmd)
+        script_path = os.path.abspath(__file__)
+        return [
+            self.blender_exe,
+            *BLENDER_LAUNCH_FLAGS,
+            "--python",
+            script_path,
+            "--",
+            "--serve",
+            "--max-loads",
+            str(self.max_loads),
+            "--max-memory-mb",
+            str(int(self.max_memory_mb)),
+        ]
+
+    @property
+    def is_alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    @property
+    def load_count(self) -> int:
+        return self._load_count
+
+    @property
+    def restart_count(self) -> int:
+        return self._restart_count
+
+    @property
+    def last_state(self) -> Optional[Dict[str, Any]]:
+        return self._last_state
+
+    def start(self) -> None:
+        """Spawn the worker subprocess if not already running."""
+        if self.is_alive:
+            return
+        cmd = self._build_cmd()
+        self._reply_queue = queue.Queue()
+        self._job = _WindowsJobObject(max_memory_mb=self.max_memory_mb)
+        kwargs: Dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "bufsize": 1,
+            "env": self.env,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            kwargs["start_new_session"] = True
+        self._proc = subprocess.Popen(cmd, **kwargs)
+        self._job.assign(self._proc)
+
+        proc = self._proc
+        q = self._reply_queue
+
+        def _reader() -> None:
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    q.put(line)
+            finally:
+                q.put(None)  # EOF sentinel
+
+        self._reader_thread = threading.Thread(target=_reader, daemon=True)
+        self._reader_thread.start()
+        self._load_count = 0
+
+    def _close_pipes(self) -> None:
+        if self._proc is None:
+            return
+        for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        """Gracefully close stdin (EOF triggers clean exit), falling back to tree kill."""
+        proc = self._proc
+        job = self._job
+        self._proc = None
+        self._job = None
+        if proc is None:
+            return
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            kill_process_tree(proc, job)
+        else:
+            if job is not None:
+                job.close()
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    def kill(self) -> None:
+        """Forcefully kill the worker process tree."""
+        proc = self._proc
+        job = self._job
+        self._proc = None
+        self._job = None
+        if proc is not None:
+            kill_process_tree(proc, job)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+    def restart(self, *, restore_state: bool = True) -> None:
+        """Kill/restart the worker and optionally reload the last known good state."""
+        saved_load = dict(self._last_load_args) if self._last_load_args else None
+        saved_controls = dict(self._last_controls) if self._last_controls is not None else None
+        self.kill()
+        self._restart_count += 1
+        self.start()
+        if restore_state and saved_load is not None:
+            self._send_raw("load", saved_load, expect_state=None, timeout_s=self.timeout_s)
+            self._load_count = 1
+            if saved_controls:
+                self._send_raw(
+                    "set_controls",
+                    {"controls": saved_controls},
+                    expect_state=None,
+                    timeout_s=self.timeout_s,
+                )
+
+    def _should_recycle(self) -> Optional[str]:
+        if self._load_count >= self.max_loads:
+            return f"max_loads ({self._load_count} >= {self.max_loads})"
+        if self._proc is not None and self._proc.poll() is None:
+            rss = _get_rss_mb(self._proc.pid)
+            if rss is not None and rss >= self.max_memory_mb:
+                return f"memory cap ({rss:.1f} MB >= {self.max_memory_mb:.1f} MB)"
+        return None
+
+    def _send_raw(
+        self,
+        op: str,
+        args: Dict[str, Any],
+        expect_state: Any,
+        timeout_s: float,
+    ) -> Dict[str, Any]:
+        if not self.is_alive:
+            self.start()
+        assert self._proc is not None and self._proc.stdin is not None
+        self._req_seq += 1
+        req_id = self._req_seq
+        payload = {
+            "id": req_id,
+            "op": op,
+            "args": args,
+            "expect_state": expect_state,
+        }
+        line = json.dumps(payload, separators=(",", ":")) + "\n"
+        try:
+            self._proc.stdin.write(line)
+            self._proc.stdin.flush()
+        except OSError as exc:
+            raise WorkerCrashedError(f"Failed writing to worker stdin: {exc}") from exc
+
+        try:
+            raw_reply = self._reply_queue.get(timeout=timeout_s)
+        except queue.Empty as exc:
+            raise WorkerTimeoutError(
+                f"Worker did not reply to '{op}' within {timeout_s:.2f}s",
+                timeout_s=timeout_s,
+            ) from exc
+
+        if raw_reply is None:
+            raise WorkerCrashedError(f"Worker closed stdout while handling '{op}'")
+
+        try:
+            reply = json.loads(raw_reply)
+        except json.JSONDecodeError as exc:
+            raise WorkerCrashedError(
+                f"Worker emitted non-JSON line: {raw_reply!r} ({exc})"
+            ) from exc
+
+        if not isinstance(reply, dict):
+            raise WorkerCrashedError(f"Worker reply is not a JSON object: {reply!r}")
+        if reply.get("id") != req_id:
+            raise WorkerCrashedError(
+                f"Worker reply id mismatch: expected {req_id}, got {reply.get('id')!r}"
+            )
+        if isinstance(reply.get("state"), dict):
+            self._last_state = reply["state"]
+        return reply
+
+    def call(
+        self,
+        op: str,
+        args: Optional[Dict[str, Any]] = None,
+        *,
+        expect_state: Any = None,
+        timeout_s: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Send one request and return the full reply envelope.
+
+        On timeout or crash, kills the process tree and restarts/reloads best state
+        when ``auto_restart_on_timeout`` is True, then re-raises the error so the
+        outer loop can count the turn as failed.
+        """
+        args = dict(args or {})
+        eff_timeout = float(self.timeout_s if timeout_s is None else timeout_s)
+
+        if op == "load" and self.is_alive and self._should_recycle() is not None:
+            self.restart(restore_state=False)
+
+        try:
+            reply = self._send_raw(op, args, expect_state=expect_state, timeout_s=eff_timeout)
+        except (WorkerTimeoutError, WorkerCrashedError):
+            if self.auto_restart_on_timeout:
+                self.restart(restore_state=True)
+            else:
+                self.kill()
+            raise
+
+        if reply.get("ok"):
+            if op == "load":
+                self._load_count += 1
+                self._last_load_args = dict(args)
+                self._last_controls = dict(args.get("controls", {}))
+            elif op == "set_controls" and isinstance(args.get("controls"), dict):
+                merged = dict(self._last_controls or {})
+                merged.update({k: float(v) for k, v in args["controls"].items()})
+                self._last_controls = merged
+            elif op == "reset":
+                self._last_controls = {}
+        return reply
+
+    def __enter__(self) -> "WorkerClient":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
+def _main(argv: Optional[List[str]] = None) -> int:
+    # Blender passes script args after "--"
+    if argv is None:
+        raw = sys.argv[1:]
+        if "--" in raw:
+            raw = raw[raw.index("--") + 1 :]
+        argv = raw
+    parser = argparse.ArgumentParser(description="blender_check warm JSON-lines worker")
+    parser.add_argument("--serve", action="store_true", help="Run JSON-lines server on stdin/stdout")
+    parser.add_argument("--max-loads", type=int, default=DEFAULT_MAX_LOADS)
+    parser.add_argument("--max-memory-mb", type=float, default=DEFAULT_MAX_MEMORY_MB)
+    parser.add_argument("--no-protect-fd1", action="store_true")
+    args = parser.parse_args(argv)
+    if args.serve:
+        return run_worker_server(
+            max_loads=args.max_loads,
+            max_memory_mb=args.max_memory_mb,
+            protect_fd1=not args.no_protect_fd1,
+        )
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
