@@ -719,6 +719,8 @@ void CohortSession::turn(SessionRuntime& owner) {
         stats.cycles = result.steps;
         stats.proposed = result.drafted;
         stats.accepted = result.accepted;
+        stats.ngram_rows = result.ngram_rows;
+        stats.ngram_accepted = result.ngram_accepted;
         stats.sampling = result.sampling;
         stats.cached_tokens = result.restored;
         if (!result.sampling_receipt.empty())

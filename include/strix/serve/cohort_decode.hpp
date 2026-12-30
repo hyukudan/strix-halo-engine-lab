@@ -1107,6 +1107,8 @@ struct CohortResult {
     // its receipt (CohortSession: serve::deliver_completion).
     bool receipt_incomplete = false;
     bool leaf_replayed = false;
+    std::uint64_t ngram_rows = 0;
+    std::uint64_t ngram_accepted = 0;
 };
 
 struct CohortTimelineEvent {

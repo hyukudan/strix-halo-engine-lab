@@ -7272,8 +7272,11 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         } else if (l.drafter) {
             // the context drafter's own rows follow the device rows of the window
             const std::size_t off = picked.device_rows, delivered_rows = groups[k].rows - 1U, hit_rows = keep[k] - 1U;
-            l.drafter->finish_cycle(emitted, delivered_rows > off ? delivered_rows - off : 0U,
-                                    hit_rows > off ? hit_rows - off : 0U);
+            const std::size_t ngram_delivered = delivered_rows > off ? delivered_rows - off : 0U;
+            const std::size_t ngram_hits = hit_rows > off ? hit_rows - off : 0U;
+            l.drafter->finish_cycle(emitted, ngram_delivered, ngram_hits);
+            l.result.ngram_rows += ngram_delivered;
+            l.result.ngram_accepted += ngram_hits;
         }
         // kept histogram: verified draft rows up to the first rejection; an offer the plan did not buy still tells
         // whether its first row was the target's next token
