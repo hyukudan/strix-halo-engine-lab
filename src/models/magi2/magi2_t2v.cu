@@ -179,7 +179,7 @@ struct Runner final : DeviceState::Binding {
     std::unordered_map<Bytes, std::array<float2, experts_per_head>> head_scale_cache;
     // Sparse routed-only expert fetch state (default ON for Tier::disk banks; opt-out via STRIX_MAGI2_SPARSE_IO=0).
     bool sparse_io = true;
-    // Per-expert hot cache for Tier::disk heads (opt-in via STRIX_MAGI2_EXPERT_CACHE=1; requires sparse_io).
+    // Per-expert hot cache for Tier::disk heads (default ON when sparse_io; opt out via STRIX_MAGI2_EXPERT_CACHE=0).
     bool expert_cache_enabled = false;
     ExpertCacheIndex expert_cache_index;
     Buffer expert_cache_slab;
@@ -587,7 +587,7 @@ struct Runner final : DeviceState::Binding {
         const Bytes avail_ram = exec::free_physical_bytes();
         const Bytes ram_budget = j.cache_ram_gib < 0 ? avail_ram / 2 : j.cache_ram_gib * gib;
         sparse_io = envcfg::flag("STRIX_MAGI2_SPARSE_IO", true);
-        const bool expert_cache_requested = envcfg::flag("STRIX_MAGI2_EXPERT_CACHE", false);
+        const bool expert_cache_requested = envcfg::flag("STRIX_MAGI2_EXPERT_CACHE", true);
         expert_cache_enabled = sparse_io && expert_cache_requested;
         if (expert_cache_requested && !sparse_io) {
             std::fprintf(stderr, "magi2: STRIX_MAGI2_EXPERT_CACHE=1 ignored because STRIX_MAGI2_SPARSE_IO=0\n");
