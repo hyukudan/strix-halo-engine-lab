@@ -227,7 +227,7 @@ struct NanoEp2State {
     [[nodiscard]] pc::ByteTransport make_byte_transport() const {
         pc::ByteTransport tx;
         tx.send = [this](std::span<const std::byte> data) { opened.host->send(data); };
-        tx.recv = [this](std::span<const std::byte> data) { opened.host->receive(data); };
+        tx.recv = [this](std::span<std::byte> data) { opened.host->receive(data); };
         return tx;
     }
 };
@@ -339,7 +339,7 @@ gn::Ep2Hooks open_nano_ep2_hooks(const std::shared_ptr<NanoEp2State>& ep_state, 
     hooks.host_send = [ep_state](std::span<const std::byte> data) {
         ep_state->opened.host->send(data);
     };
-    hooks.host_receive = [ep_state](std::span<const std::byte> data) {
+    hooks.host_receive = [ep_state](std::span<std::byte> data) {
         ep_state->opened.host->receive(data);
     };
     hooks.host_abort = [ep_state](const std::string& why) {
@@ -1006,7 +1006,7 @@ int run(int argc, char** argv) {
     if (rot_explicit) {
         rotate_head = strix::envcfg::flag("STRIX_NANO_SCREEN_HEAD_ROT", false, strix::EnvFlagMatch::exact);
         if (rotate_head &&
-            !gn::NanoScreenHead::admits_rotation(opts.profile, opts.slots, opts.head_fmt == gn::HeadFmt::IU4,
+            !strix::nemochonk::NanoScreenHead::admits_rotation(opts.profile, opts.slots, opts.head_fmt == gn::HeadFmt::IU4,
                                                  /*use_external=*/false, mtp_draft_cap)) {
             throw std::invalid_argument("Rotated head requires TURBO single-request IU4 AR or native MTP K=1..7");
         }
@@ -1197,7 +1197,7 @@ int run(int argc, char** argv) {
         gn::prepare_pair_down(runner.store, set.cfg.experts, runner.stream);
         if (runner.mtp_drafter)
             gn::prepare_pair_down(runner.mtp_drafter->store, runner.mtp_drafter->cfg.experts, runner.stream);
-        pair_down_prepared = gn::nano_w2_pair_sparse::enabled() && gn::pair_device_admitted();
+        pair_down_prepared = strix::nemochonk::nano_w2_pair_sparse::enabled() && gn::pair_device_admitted();
     }
 
     const bool compact = runner.mtp_drafter && gn::compact_mtp_drafter(opts.profile);

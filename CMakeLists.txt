@@ -3283,10 +3283,8 @@ if(STRIX_NEMOCHONK_HIP)
     target_compile_features(strix-hip-nemochonk-nano-serve PRIVATE cxx_std_20)
     target_link_libraries(strix-hip-nemochonk-nano-serve PRIVATE
         strix_serve strix_session_owner strix_cohort_session strix-weight "${STRIX_NANO_PCRE2_LIBRARY}")
-    if(TARGET strix_dist)
-        target_compile_definitions(strix-hip-nemochonk-nano-serve PRIVATE STRIX_ROW_EP2=1)
-        target_link_libraries(strix-hip-nemochonk-nano-serve PRIVATE strix_dist)
-    endif()
+    # strix_dist is defined later in this file (inside if(STRIX_ENABLE_HIP_RUNTIME));
+    # STRIX_ROW_EP2=1 and strix_dist linkage are attached there.
     # Nano includes Flash headers but does not link the Flash rot-lut launchers.
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_compile_definitions(strix-hip-nemochonk-nano-serve PRIVATE STRIX_NANO_NO_FLASH_ROT_LUT=1)
@@ -9327,6 +9325,10 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         target_compile_definitions(strix_dist PRIVATE STRIX_HAVE_RDMA=0)
     endif()
     strix_target_warnings(strix_dist)
+    if(TARGET strix-hip-nemochonk-nano-serve)
+        target_compile_definitions(strix-hip-nemochonk-nano-serve PRIVATE STRIX_ROW_EP2=1)
+        target_link_libraries(strix-hip-nemochonk-nano-serve PRIVATE strix_dist)
+    endif()
     target_link_libraries(strix_hip_runtime PUBLIC strix_dist)
     add_executable(strix-dist-tcp-probe apps/dist_tcp_probe_main.cpp)
     target_link_libraries(strix-dist-tcp-probe PRIVATE strix_dist)
