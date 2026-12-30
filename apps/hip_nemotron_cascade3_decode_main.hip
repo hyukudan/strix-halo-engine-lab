@@ -1090,7 +1090,7 @@ void print_usage() {
         "  --tp-rank <0|1>              Tensor-parallel rank (default: 0)\n"
         "  --tp-link <SPEC>             Pair link spec for TP2 (tcp-listen:P, tcp-connect:H:P, rdma-*, usb4-auto, usb4-gpu)\n"
         "  --moe-tp <STRATEGY>          TP2 MoE sharding: tp_split (default, 1856->928) or ep_experts (128->64/rank)\n"
-        "  --profile <exact|turbo>      Execution profile: exact (default, FP32 wire) or turbo (INT8_G256 TP2 wire)\n"
+        "  --profile <exact|turbo>      Execution profile: turbo (default, INT8_G256 TP2 wire) or exact (FP32 wire)\n"
         "  --wire-format <FMT>          TP2 all-reduce wire format: fp32, bf16, int8_g256, or i4b64/int4 (requires --profile turbo; overrides --profile)\n"
         "  --no-lm-tp                   Disable vocab-sharded LM head in TP2 (default: enabled for TP2)\n"
         "  --split-gqa-scores           Experimental tiled QK for 128-wide decode heads\n"
@@ -1115,7 +1115,7 @@ int main(int argc, char** argv) try {
     std::string prompt_ids_csv;
     std::string prompt_text;
     std::string tp_link;
-    std::string profile_name = "exact";
+    std::string profile_name = "turbo";
     std::string wire_override;
     std::uint32_t max_new_tokens = 64U;
     c3::HipEngineOptions opts{};

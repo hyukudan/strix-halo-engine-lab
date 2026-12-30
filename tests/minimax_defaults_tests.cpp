@@ -840,8 +840,8 @@ void test_implicit_profile() {
           "low-level resolution keeps the exact column without a profile input");
     for (const char* app : {"rank", "serve"}) {
         check(run(app, {"M"}), std::string(app) + ": no profile selects the model preset");
-        check(std::string(std::getenv(md::kProductProfileEnv)) == "fast",
-              std::string(app) + ": the native entry exports FAST");
+        check(std::string(std::getenv(md::kProductProfileEnv)) == "turbo",
+              std::string(app) + ": the native entry exports TURBO");
         check(!run(app, {"M"}), "an inherited product word is retained");
         (void)::unsetenv(md::kProductProfileEnv);
         for (const char* word : {"exact", "default", "standard", "fast", "turbo"}) {
@@ -864,8 +864,8 @@ void test_implicit_profile() {
         (void)::unsetenv(md::kProductProfileEnv);
 #ifndef _WIN32
         (void)::setenv(md::kProductProfileEnv, "", 1);
-        check(run(app, {"M"}) && std::string(std::getenv(md::kProductProfileEnv)) == "fast",
-              "an empty inherited product word resolves FAST");
+        check(run(app, {"M"}) && std::string(std::getenv(md::kProductProfileEnv)) == "turbo",
+              "an empty inherited product word resolves TURBO");
         (void)::unsetenv(md::kProductProfileEnv);
 #endif
     }

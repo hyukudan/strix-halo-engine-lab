@@ -273,7 +273,7 @@ inline bool baseline_requested(const Request& r, const EnvGet& env) {
 // scan() and the shared resolver keep their own default column, so a request built in code resolves as written.
 // Kept as written: an explicit tier word (a bare --profile is the kernel-timing switch, not a tier), --baseline /
 // STRIX_GLM_BASELINE=1 (the old path of every item) and the gate / measurement modes, which own their reference path.
-inline constexpr std::string_view kImplicitProfile = "fast";
+inline constexpr std::string_view kImplicitProfile = "turbo";
 inline std::vector<std::string> with_model_preset(std::vector<std::string> args, const EnvGet& env) {
     if (env_is(env, "STRIX_GLM_BASELINE", "1")) return args;
     for (std::size_t i = 0; i < args.size(); ++i) {

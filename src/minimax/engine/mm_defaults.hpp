@@ -292,7 +292,7 @@ void apply_host_defaults(const std::string& app);
 bool print_or_apply(const std::string& app, int argc, char** argv);
 // The tier strix-minimax-rank and strix-minimax-serve resolve with no product profile word:
 // models/minimax-m3.1-flash.toml presets.default.
-inline constexpr const char* kImplicitProductProfile = "fast";
+inline constexpr const char* kImplicitProductProfile = "turbo";
 // App entry, before print_or_apply(): exports kImplicitProductProfile as the product profile when the invocation
 // names none (no '--profile' token, no inherited STRIX_MM_PRODUCT_PROFILE) and asks for no exact reference
 // (--baseline, STRIX_MM_BASELINE, STRIX_BASELINE, STRIX_MM_PREFILL_IDENTITY=fp32). Returns whether it exported.

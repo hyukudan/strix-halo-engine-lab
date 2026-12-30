@@ -531,8 +531,8 @@ void implicit_preset_is_the_model_preset() {
             check(strix::profile::export_environment(strix::profile::kPresetEnv, "1"), "set the preset marker");
             const auto launcher = pr::resolve(pr::kImplicit, input);
             check(strix::profile::export_environment(strix::profile::kPresetEnv, previous.c_str()), "restore the preset marker");
-            check(implicit.profile == pr::Name::fast && cells(implicit) == cells(launcher),
-                  "no --profile resolves the cells of `strix run` without --profile (FAST, preset admission)");
+            check(implicit.profile == pr::Name::turbo && cells(implicit) == cells(launcher),
+                  "no --profile resolves the cells of `strix run` without --profile (TURBO, preset admission)");
             check(cells(pr::resolve_requested(pr::Name::fast, input)) == cells(pr::resolve(pr::Name::fast, input)) &&
                       cells(pr::resolve_requested(pr::Name::standard, input)) == cells(pr::resolve(pr::Name::standard, input)),
                   "a named --profile resolves as named");

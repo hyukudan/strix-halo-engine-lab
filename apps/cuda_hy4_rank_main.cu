@@ -616,7 +616,7 @@ void print_usage(const char* argv0) {
                  "  --cohort-verify-slots <n>   Slots to check vs serial C1 in --bench-cohort (default: min(C,4); all with --verify-exact)\n"
                  "  --cohort-prompt-len <n>     Synthetic heterogeneous prompt length center for --bench-cohort (e.g. 2050 for sparse DSA)\n"
                  "  --prefill-chunk <n>         Max prefill chunk rows 1..2048 (default: 0 = auto from free VRAM; alias: --chunk)\n"
-                 "  --profile <tier>            Prefill operand tier: exact|default|fast|turbo (default: fast; fast/turbo admits tall-prefill IMMA)\n"
+                 "  --profile <tier>            Prefill operand tier: exact|default|fast|turbo (default: turbo; fast/turbo admits tall-prefill IMMA)\n"
                  "  --baseline                  Alias for --profile exact\n"
                  "  --device <idx>              CUDA device index (default: 0)\n"
                  "  --threads <n>               Weight loader worker threads (default: 8)\n"
@@ -643,7 +643,7 @@ void print_usage(const char* argv0) {
 
 int main(int argc, char** argv) {
     ForwardOptions opts{};
-    opts.prefill_tier = strix::exec::PrefillTier::fast;
+    opts.prefill_tier = strix::exec::PrefillTier::turbo;
     opts.loader.load_dfly = true;  // Default ON: auto-discover DFly2 v4.1 sidecar (--dfly off rollback)
     std::string prompt_text;
     std::string prompts_file;

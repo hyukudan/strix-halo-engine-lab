@@ -53,7 +53,7 @@ void print_mem_receipt(const char* tag) {
 
 int main(int argc, char** argv) {
     try {
-        std::string model, mtp = "on", profile = "fast", dfly = "off";
+        std::string model, mtp = "on", profile = "turbo", dfly = "off";
         std::optional<std::uint32_t> prompt_rows_cli;
         std::optional<bool> head_q8_cli;
         bool force_wide = false;
