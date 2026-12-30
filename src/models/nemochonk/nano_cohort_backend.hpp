@@ -115,8 +115,9 @@ public:
     [[nodiscard]] std::uint32_t decode_round_rows(std::span<const std::uint32_t> active,
                                                   std::uint32_t offered) const override {
         if (!mtp_) return offered;
-        if (!verify2_eligible_lanes(active)) return std::min(offered, 1U);
-        return std::min(offered, 2U);
+        const std::uint32_t n = static_cast<std::uint32_t>(active.size());
+        if (!verify2_eligible_lanes(active)) return std::min(offered, n);
+        return std::min(offered, 2U * n);
     }
 
     void propose_round(std::span<const sv::CohortProposal> lanes) override {
