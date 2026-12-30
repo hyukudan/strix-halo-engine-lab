@@ -58,6 +58,7 @@ public:
                        const std::function<void(DecodePiece&&)>& sink);
 
 private:
+    unsigned depth() const noexcept override;
     void enqueue(unsigned slot, const std::vector<float>& input, int ny, int nx) override;
     std::vector<float> collect(unsigned slot) override;
     void cancel() noexcept override;
