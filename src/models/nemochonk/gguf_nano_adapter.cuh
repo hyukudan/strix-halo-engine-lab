@@ -11352,10 +11352,11 @@ struct SpecTiming {
 namespace iu4_device = strix::core::screen_head_iu4::device;
 
 namespace rot = strix::core::screen_head_rot;
-struct NanoRotHead {
+template<unsigned VocabRows = rot::rows>
+struct NanoRotHeadT {
     const std::uint8_t *w;
     __device__ float weight(unsigned r, unsigned i) const {
-        const auto *sc = reinterpret_cast<const std::uint16_t *>(w + rot::rows * (rot::width / 2));
+        const auto *sc = reinterpret_cast<const std::uint16_t *>(w + size_t(VocabRows) * (rot::width / 2));
         unsigned pos = r * rot::width + i;
         unsigned nibble = (w[pos / 2] >> (4 * (i % 2))) & 15U;
 #ifdef __HIPCC__
@@ -11369,15 +11370,16 @@ struct NanoRotHead {
         const unsigned lane = threadIdx.x % 32;
         float sum[1]{};
 #ifdef __HIPCC__
-        iu4_g64_soa_row_dot_hip<1>(w, x, r, rot::rows, rot::width, lane, sum);
+        iu4_g64_soa_row_dot_hip<1>(w, x, r, VocabRows, rot::width, lane, sum);
 #else
-        iu4_g64_soa_row_dot<1>(w, x, r, rot::rows, rot::width, lane, sum);
+        iu4_g64_soa_row_dot<1>(w, x, r, VocabRows, rot::width, lane, sum);
 #endif
         const float v = warp_sum32(sum[0]);
         if (!lane && !isfinite(v)) atomicExch(bad, 1U);
         return v;
     }
 };
+using NanoRotHead = NanoRotHeadT<rot::rows>;
 
 struct NanoRunner {
 #ifdef __HIPCC__
@@ -11426,6 +11428,14 @@ struct NanoRunner {
         NanoRotHead head{};
     };
     std::unique_ptr<RotatedHead> rotated;
+    using RotHalfCfg = rot::Config<rot::width, rot::rows / 2U, rot::default_prefix>;
+    struct RotatedHalfHead {
+        float sigma = rot::configured_sigma();
+        gpu::Buffer<rot::IndexFor<RotHalfCfg>> index{1};
+        gpu::Buffer<rot::WorkspaceFor<RotHalfCfg>> scratch{1};
+        NanoRotHeadT<rot::rows / 2U> head{};
+    };
+    std::unique_ptr<RotatedHalfHead> rotated_half;
     static bool rot_device_supported() {
 #ifdef __HIPCC__
         return is_gfx1151_wave32();
@@ -11448,6 +11458,22 @@ struct NanoRunner {
         gpu::check(rot::build(rotated->index.p, rotated->head, stream));
         std::cerr << "Nano head: rotated-sign-v1 TURBO statistical " << rotated->sigma
                   << " sigma, fallback above " << rot::limit << " rows\n";
+    }
+    void init_rotated_half() {
+        const auto &head = store.req("output.weight");
+        constexpr size_t want_bytes = size_t(RotHalfCfg::size) * (rot::width / 2U + rot::width / 32U);
+        if (!rot_device_supported() || !active_vocab_half() ||
+            cfg.hidden != rot::width || ep_vocab_count != RotHalfCfg::size ||
+            head.dtype != GgmlType::IU4_G64_SOA || !head.dev || head.dev->n != want_bytes) {
+            throw std::invalid_argument(
+                "STRIX_NANO_TP2_ROT_HEAD=1 requires gfx1151 wave32 TP2 half-vocab 131072x3072 IU4 G64 SoA");
+        }
+        rotated_half = std::make_unique<RotatedHalfHead>();
+        rotated_half->head.w = head.dev->p;
+        gpu::check(rot::build(rotated_half->index.p, rotated_half->head, stream));
+        std::cerr << "Nano TP2 head: rotated-sign-v1 half-vocab (" << RotHalfCfg::size
+                  << " rows/rank, 32 MiB prefix scan) TURBO statistical "
+                  << rotated_half->sigma << " sigma\n";
     }
 
     void init_iu4_greedy(std::string_view profile, unsigned concurrency) {
@@ -12362,10 +12388,11 @@ struct NanoRunner {
         std::cout << "Nano shared down column layers=" << down_columns->size() << "\n";
     }
 
-    void launch_shared_down(hipStream_t queue, unsigned tokens, const float *x, strix::core::iu4_retile::Projection p) {
-        if (shared_down_mode == DownMode::column)
+    void launch_shared_down(hipStream_t queue, unsigned tokens, const float *x,
+                            strix::core::iu4_retile::Projection p, unsigned k = 4096U) {
+        if (k == 4096U && shared_down_mode == DownMode::column)
             p.weights = down_columns->at(p.weights)->p;
-        strix::core::iu4_retile::launch_direct_k4096(queue, x, p, shared_down_mode, tokens);
+        strix::core::iu4_retile::launch_direct_k4096(queue, x, p, shared_down_mode, tokens, k);
     }
 
     unsigned masked_decode_bm = 0U;
@@ -13807,9 +13834,9 @@ struct NanoRunner {
                 }
                 return;
             }
-            if (supports_direct_k4096(shared_down_mode, T) && k == 4096U && clamp < 0.f &&
+            if (supports_direct_k4096(shared_down_mode, T, k) && (k == 4096U || k == 2048U) && clamp < 0.f &&
                 &st == &store && name.ends_with(".ffn_down_shexp.weight")) {
-                launch_shared_down(stream, T, X, {static_cast<const std::uint8_t *>(w), Y, rows});
+                launch_shared_down(stream, T, X, {static_cast<const std::uint8_t *>(w), Y, rows}, k);
                 return;
             }
             dispatch_matmat_iu4_g64_soa_hip(
@@ -15758,8 +15785,9 @@ struct NanoRunner {
                     dispatch_matmat_iu4_g64_soa_hip(static_cast<const std::uint8_t *>(su.dev->p),
                         pf.x->p, pf.shexp_act->p, T, cfg.hidden, local_shexp_inter, cfg.expert_clamp, side);
                     const auto *down = static_cast<const std::uint8_t *>(sd.dev->p);
-                    if (supports_direct_k4096(shared_down_mode, T) && local_shexp_inter == 4096U)
-                        launch_shared_down(side, T, pf.shexp_act->p, {down, pf.shexp_out->p, cfg.hidden});
+                    if (supports_direct_k4096(shared_down_mode, T, local_shexp_inter) &&
+                        (local_shexp_inter == 4096U || local_shexp_inter == 2048U))
+                        launch_shared_down(side, T, pf.shexp_act->p, {down, pf.shexp_out->p, cfg.hidden}, local_shexp_inter);
                     else
                         dispatch_matmat_iu4_g64_soa_hip(down, pf.shexp_act->p, pf.shexp_out->p,
                             T, local_shexp_inter, cfg.hidden, -1.f, side);
@@ -18269,7 +18297,27 @@ struct NanoRunner {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         if (active_vocab_half()) {
             const auto &out_w = store.req("output.weight");
-            if (use_iu4_head) {
+            if (rotated_half && M >= 1U && M <= rot::max_batch) {
+                const auto verify = [&]<unsigned N>() {
+                    gpu::check(rot::launch_batch<N>(rotated_half->index.p, rotated_half->scratch.p,
+                                                    rotated_half->head, h_batch, bad_flag.p,
+                                                    d_batch_part_val.p, d_batch_part_id.p,
+                                                    rotated_half->sigma, stream));
+                };
+                switch (M) {
+                    case 1: verify.template operator()<1>(); break;
+                    case 2: verify.template operator()<2>(); break;
+                    case 3: verify.template operator()<3>(); break;
+                    case 4: verify.template operator()<4>(); break;
+                    case 5: verify.template operator()<5>(); break;
+                    case 6: verify.template operator()<6>(); break;
+                    case 7: verify.template operator()<7>(); break;
+                    case 8: verify.template operator()<8>(); break;
+                }
+                argmax_batch_final_kernel<<<M, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p,
+                                                                 rot::partials, d_batch_best_id.p,
+                                                                 d_batch_best_val.p);
+            } else if (use_iu4_head) {
                 if (out_w.dtype != GgmlType::IU4_G64_SOA) {
                     throw std::invalid_argument("argmax_batch_device: use_iu4_head set but output.weight is not IU4_G64_SOA");
                 }
@@ -18428,7 +18476,14 @@ struct NanoRunner {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         if (active_vocab_half()) {
             const auto &out_w = store.req("output.weight");
-            if (use_iu4_head) {
+            if (rotated_half) {
+                gpu::check(rot::launch(rotated_half->index.p, rotated_half->scratch.p,
+                                       rotated_half->head, h, bad_flag.p,
+                                       d_batch_part_val.p, d_batch_part_id.p,
+                                       rotated_half->sigma, stream));
+                argmax_batch_final_kernel<<<1, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p,
+                                                                 rot::partials, out_id, d_batch_best_val.p);
+            } else if (use_iu4_head) {
                 if (out_w.dtype != GgmlType::IU4_G64_SOA) {
                     throw std::invalid_argument("argmax_single_device: use_iu4_head set but output.weight is not IU4_G64_SOA");
                 }
@@ -20601,6 +20656,14 @@ inline int run_main(int argc, char **argv) {
             throw std::invalid_argument("Rotated head requires full-width weights");
         runner.init_rotated();
     }
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    if (!rotate_head && runner.active_vocab_half() &&
+        strix::envcfg::flag("STRIX_NANO_TP2_ROT_HEAD", false, strix::EnvFlagMatch::exact)) {
+        if (profile != "turbo" || concurrency != 1U || head_fmt != HeadFmt::IU4 || use_external)
+            throw std::invalid_argument("STRIX_NANO_TP2_ROT_HEAD=1 requires TURBO single-request IU4 TP2");
+        runner.init_rotated_half();
+    }
+#endif
     if (!rotate_head) runner.init_iu4_greedy(profile, concurrency);
     if (!rotate_head && !runner.iu4_greedy && concurrency == 1U && !use_mtp && !use_external && eff_ep_world == 1U &&
         set.cfg.hidden && set.cfg.hidden % 64U == 0U &&
