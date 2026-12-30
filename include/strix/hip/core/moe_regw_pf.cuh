@@ -26,9 +26,9 @@ STRIX_REGW_HD constexpr Tile pack(moe::var16::Tile t) {
     return {t.first, static_cast<std::uint16_t>(t.expert), static_cast<std::uint16_t>(t.rows)};
 }
 
-inline constexpr unsigned max_slots = 131072;
+inline constexpr unsigned max_slots = 196608;
 constexpr bool admitted(unsigned experts, std::size_t slots) {
-    // At most one partial tile per expert and max_slots / 97 F7 tiles.
+    // Grid Y is bounded by experts for F1-F6 and max_slots / 97 (2026) for F7.
     return experts && experts <= 65535 && slots && slots <= max_slots;
 }
 
