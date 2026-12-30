@@ -182,22 +182,24 @@ template <unsigned D, bool Fused> void launch_flash(const Args& a, unsigned nblo
 // STRIX_H3_ATTN_TAIL_POOL: 1 = split head-split launches into full wave-aligned per-head launches plus one pooled
 // launch of the leftover tail tiles across all heads (same kernel body and arithmetic, bitwise exact).
 int g_tail_pool = -1;
+unsigned g_tail_wave_override = 0;
 bool tail_pool() {
     static const bool env = strix::env_choice("STRIX_H3_ATTN_TAIL_POOL", 0, {"0", "1"}) == 1;
     return g_tail_pool < 0 ? env : g_tail_pool == 1;
 }
 template <unsigned D, bool Fused, bool Early, unsigned W, bool PP>
-unsigned tail_wave_wgps() {
+unsigned tail_wave_groups_k() {
     static const unsigned groups = resident_groups(flash_kernel<D, Fused, 0, W, Early, false, PP>, 32U * W);
-    return groups ? groups : 20U;
+    return groups;
 }
 template <unsigned D, bool Fused> unsigned tail_wave_groups() {
+    if (g_tail_wave_override > 0U) return g_tail_wave_override;
     if (waves_per_wg() == 16U) {
-        if (pingpong()) return tail_wave_wgps<D, Fused, true, 16, true>();
-        return early_loads() ? tail_wave_wgps<D, Fused, true, 16, false>() : tail_wave_wgps<D, Fused, false, 16, false>();
+        if (pingpong()) return tail_wave_groups_k<D, Fused, true, 16, true>();
+        return early_loads() ? tail_wave_groups_k<D, Fused, true, 16, false>() : tail_wave_groups_k<D, Fused, false, 16, false>();
     }
-    if (pingpong()) return tail_wave_wgps<D, Fused, true, 8, true>();
-    return early_loads() ? tail_wave_wgps<D, Fused, true, 8, false>() : tail_wave_wgps<D, Fused, false, 8, false>();
+    if (pingpong()) return tail_wave_groups_k<D, Fused, true, 8, true>();
+    return early_loads() ? tail_wave_groups_k<D, Fused, true, 8, false>() : tail_wave_groups_k<D, Fused, false, 8, false>();
 }
 template <unsigned D, bool Fused, bool Early, unsigned W, bool PP>
 void launch_flash_grid_wp(const Args& a, unsigned grid_x, hipStream_t s) {
@@ -269,6 +271,8 @@ static bool head_split(const KeyBlock* blocks, unsigned nblocks) {
     return false;
 }
 void set_head_split(int mode) { g_head_split = mode < -1 ? -2 : mode > 1 ? 1 : mode; }
+void set_tail_pool(int on) { g_tail_pool = on < 0 ? -1 : on ? 1 : 0; }
+void set_tail_wave_override(unsigned groups) { g_tail_wave_override = groups; }
 
 void launch_partials(const Queries& q, const KeyBlock* blocks, unsigned nblocks, const Partials& p, unsigned slot0, void* stream) {
     if (!nblocks || nblocks > kMaxBlocksPerLaunch || p.rows != q.rows || p.heads != q.heads || p.dim != q.dim || !p.o || !p.ml ||
@@ -277,15 +281,14 @@ void launch_partials(const Queries& q, const KeyBlock* blocks, unsigned nblocks,
     for (unsigned b = 0; b < nblocks; ++b) validate(q, blocks[b]);
     const auto s = static_cast<hipStream_t>(stream);
     if (q.heads > 1U && head_split(blocks, nblocks)) {
-        const bool pool = tail_pool() && !persistent();
-        if (pool) {
+        if (tail_pool() && !persistent()) {
             const unsigned rows_wg = 16U * waves_per_wg();
             const unsigned q_tiles = (q.rows + rows_wg - 1U) / rows_wg;
-            const unsigned wave_wgps = tail_wave_groups<128, false>();
-            const unsigned full_tiles = (q_tiles / wave_wgps) * wave_wgps;
+            const unsigned wave_groups = tail_wave_groups<128, false>();
+            const unsigned full_tiles = wave_groups > 0U ? (q_tiles / wave_groups) * wave_groups : 0U;
             const unsigned tail_tiles = q_tiles - full_tiles;
-            for (unsigned b = 0; b < nblocks; ++b) {
-                if (full_tiles > 0U) {
+            if (full_tiles > 0U) {
+                for (unsigned b = 0; b < nblocks; ++b) {
                     for (unsigned h = 0; h < q.heads; ++h) {
                         Args a{};
                         a.q = q;
@@ -301,20 +304,20 @@ void launch_partials(const Queries& q, const KeyBlock* blocks, unsigned nblocks,
                         a.tile0 = 0;
                         launch_flash_grid<128, false>(a, full_tiles, s);
                     }
+                    if (tail_tiles > 0U) {
+                        Args a{};
+                        a.q = q;
+                        a.blocks[0] = blocks[b];
+                        a.p = p;
+                        a.slot0 = slot0 + b;
+                        a.nz = 1;
+                        a.tile0 = full_tiles;
+                        launch_flash_grid<128, false>(a, tail_tiles, s);
+                    }
                 }
-                if (tail_tiles > 0U) {
-                    Args a{};
-                    a.q = q;
-                    a.blocks[0] = blocks[b];
-                    a.p = p;
-                    a.slot0 = slot0 + b;
-                    a.nz = 1;
-                    a.tile0 = full_tiles;
-                    launch_flash_grid<128, false>(a, tail_tiles, s);
-                }
+                check(hipGetLastError(), "partials launch (head split + tail pool)");
+                return;
             }
-            check(hipGetLastError(), "partials launch (head split + tail pool)");
-            return;
         }
         for (unsigned b = 0; b < nblocks; ++b)
             for (unsigned h = 0; h < q.heads; ++h) {
@@ -374,8 +377,8 @@ void launch_fused_single(const Queries& q, const KeyBlock& block, const Output& 
     if (split && tail_pool() && !persistent()) {
         const unsigned rows_wg = 16U * waves_per_wg();
         const unsigned q_tiles = (q.rows + rows_wg - 1U) / rows_wg;
-        const unsigned wave_wgps = tail_wave_groups<128, true>();
-        const unsigned full_tiles = (q_tiles / wave_wgps) * wave_wgps;
+        const unsigned wave_groups = tail_wave_groups<128, true>();
+        const unsigned full_tiles = wave_groups > 0U ? (q_tiles / wave_groups) * wave_groups : 0U;
         const unsigned tail_tiles = q_tiles - full_tiles;
         if (full_tiles > 0U) {
             for (unsigned h = 0; h < q.heads; ++h) {
@@ -393,18 +396,18 @@ void launch_fused_single(const Queries& q, const KeyBlock& block, const Output& 
                 a.tile0 = 0;
                 launch_flash_grid<128, true>(a, full_tiles, s);
             }
+            if (tail_tiles > 0U) {
+                Args a{};
+                a.q = q;
+                a.blocks[0] = block;
+                a.out = out;
+                a.nz = 1;
+                a.tile0 = full_tiles;
+                launch_flash_grid<128, true>(a, tail_tiles, s);
+            }
+            check(hipGetLastError(), "fused launch (head split + tail pool)");
+            return;
         }
-        if (tail_tiles > 0U) {
-            Args a{};
-            a.q = q;
-            a.blocks[0] = block;
-            a.out = out;
-            a.nz = 1;
-            a.tile0 = full_tiles;
-            launch_flash_grid<128, true>(a, tail_tiles, s);
-        }
-        check(hipGetLastError(), "fused launch (head split + tail pool)");
-        return;
     }
     for (unsigned h = 0; h < (split ? q.heads : 1U); ++h) {
         Args a{};

@@ -120,7 +120,7 @@ ctest --test-dir build-h3 -R h3 -LE "gpu|qualification"`. Data-dependent cases r
 | `--fast-vae` | 24-layer fast video VAE (FAST-class); without it: 36-layer VAE |
 | `--fbc 0.08` | first-block cache (FAST-class) |
 | `STRIX_H3_ATTN_WAVES=8` | 8-wave attention schedule (same bits; default 16) |
-| `STRIX_H3_ATTN_TAIL_POOL=1` | pool leftover uneven head-split attention tiles across all heads into one final launch (same bits; default 0) |
+| `STRIX_H3_ATTN_TAIL_POOL=1` | pool leftover uneven attention tiles across all heads (same bits; default 0). Applies only when head split is active, `!persistent()`, and `full_tiles > 0` (one pooled tail launch per key block in `launch_partials`) |
 | `STRIX_H3_GEMM_QUANT_FAST=0/1` | force one quantiser variant (same bits; default per K) |
 | `STRIX_H3_TE_SPLIT=0` | text encoder fast class `h3-te-lm-fast-f16-v1` (default dense) |
 | `STRIX_H3_TE_VERIFY=0` | skip the te pack sha256 check at load |
