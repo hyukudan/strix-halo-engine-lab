@@ -1,5 +1,6 @@
 #include "strix/models/magi2/magi2_t2v.hpp"
 #include "strix/models/magi2/magi2_dit_ops.cuh"
+#include "strix/models/magi2/magi2_expert_cache.hpp"
 #include "strix/models/magi2/magi2_turbovaed.cuh"
 #include "strix/models/magi2/magi2_video_writer.hpp"
 #include "strix/cuda/core/staged_upload.hpp"
@@ -92,6 +93,7 @@ struct Runner final : DeviceState::Binding {
         bool upload_in_flight = false;
         std::optional<Bytes> index;
         std::vector<SlotRun> runs;
+        std::vector<std::uint64_t> miss_ids;
         std::vector<std::future<void>> futures;
         bool empty_sparse = false;
 
@@ -104,6 +106,7 @@ struct Runner final : DeviceState::Binding {
               upload_done(std::exchange(o.upload_done, nullptr)),
               upload_in_flight(std::exchange(o.upload_in_flight, false)),
               index(std::exchange(o.index, std::nullopt)), runs(std::move(o.runs)),
+              miss_ids(std::move(o.miss_ids)),
               futures(std::move(o.futures)), empty_sparse(std::exchange(o.empty_sparse, false)) {}
         PrefetchSlot &operator=(PrefetchSlot &&) = delete;
 
@@ -132,6 +135,7 @@ struct Runner final : DeviceState::Binding {
             futures.clear();
             index.reset();
             runs.clear();
+            miss_ids.clear();
             empty_sparse = false;
         }
     };
@@ -175,6 +179,10 @@ struct Runner final : DeviceState::Binding {
     std::unordered_map<Bytes, std::array<float2, experts_per_head>> head_scale_cache;
     // Sparse routed-only expert fetch state (default ON for Tier::disk banks; opt-out via STRIX_MAGI2_SPARSE_IO=0).
     bool sparse_io = true;
+    // Per-expert hot cache for Tier::disk heads (opt-in via STRIX_MAGI2_EXPERT_CACHE=1; requires sparse_io).
+    bool expert_cache_enabled = false;
+    ExpertCacheIndex expert_cache_index;
+    Buffer expert_cache_slab;
     std::optional<Bytes> active_layer;
     std::vector<unsigned> host_ids;
     std::array<std::vector<unsigned>, router_heads> layer_active;
@@ -238,6 +246,12 @@ struct Runner final : DeviceState::Binding {
         }
         return tasks;
     }
+
+    unsigned char *expert_slab_ptr(std::uint32_t slot) const noexcept {
+        return expert_cache_slab.get() + static_cast<std::size_t>(slot) * slot_bytes;
+    }
+
+    std::uint32_t cache_step() const noexcept { return step + 1U; }
 
     unsigned char *host_buffer(Bytes i) {
         auto &buf = host.at(i - cache.device_count);
@@ -453,9 +467,34 @@ struct Runner final : DeviceState::Binding {
         if (!slot) return;
         auto planes = bank_planes(l, h);
         slot->runs.clear();
+        slot->miss_ids.clear();
         slot->empty_sparse = false;
         if (want_sparse) {
             const auto &active = layer_active[h];
+            if (!active.empty() && expert_cache_enabled) {
+                const std::uint32_t cstep = cache_step();
+                slot->miss_ids.reserve(active.size());
+                for (unsigned e : active) {
+                    const std::uint32_t cached =
+                        expert_cache_index.lookup_hit(static_cast<std::uint32_t>(i), e, cstep);
+                    if (cached != ExpertCacheIndex::kInvalid) {
+                        std::memcpy(slot->ptr + static_cast<std::size_t>(e) * slot_bytes,
+                                    expert_slab_ptr(cached), slot_bytes);
+                    } else {
+                        slot->miss_ids.push_back(e);
+                    }
+                }
+                slot->runs = coalesce_runs(active);
+                if (!slot->miss_ids.empty()) {
+                    slot->futures = cuda::core::read_sparse_bank_planes(
+                        std::move(planes), slot->miss_ids, slot->ptr, slot_bytes, experts_per_head,
+                        job.io_threads);
+                    expert_bytes_read += static_cast<Bytes>(slot->miss_ids.size()) * slot_bytes;
+                    ++sparse_heads;
+                }
+                slot->index = i;
+                return;
+            }
             if (!active.empty() && active.size() < sparse_fallback_threshold) {
                 slot->runs = coalesce_runs(active);
                 slot->futures = read_sparse_bank(std::move(planes), slot->ptr, slot_bytes, slot->runs,
@@ -536,16 +575,21 @@ struct Runner final : DeviceState::Binding {
         const Bytes budget = available > reserve ? available - reserve : 0;
         const Bytes avail_ram = exec::free_physical_bytes();
         const Bytes ram_budget = j.cache_ram_gib < 0 ? avail_ram / 2 : j.cache_ram_gib * gib;
+        sparse_io = envcfg::flag("STRIX_MAGI2_SPARSE_IO", true);
+        expert_cache_enabled = sparse_io && envcfg::flag("STRIX_MAGI2_EXPERT_CACHE", false);
         // Dense/fixed weights (~11 GB) are read on every step; reserve their RAM budget first
         // (capped so smaller budgets still leave room for MoE banks) before sizing host MoE banks.
         const Bytes fixed_reserve = ram_budget > 0 ? (std::min)(fixed_cache_cap, ram_budget / 2) : 0;
         const Bytes moe_ram_budget = ram_budget - fixed_reserve;
-        cache = Cache(heads, bytes, j.cache_vram_gib < 0 ? budget : j.cache_vram_gib * gib, moe_ram_budget);
+        cache = Cache(heads, bytes, j.cache_vram_gib < 0 ? budget : j.cache_vram_gib * gib,
+                      expert_cache_enabled ? 0 : moe_ram_budget);
         for (size_t i = 0; i < cache.device_count; ++i)
             device.push_back(mem.alloc<unsigned char>(bytes));
         host.resize(cache.host_count);
         const Bytes planned_host = Bytes(cache.host_count) * bytes;
-        fixed_budget = ram_budget > planned_host ? (ram_budget - planned_host) : 0;
+        fixed_budget = expert_cache_enabled
+                           ? fixed_reserve
+                           : (ram_budget > planned_host ? (ram_budget - planned_host) : 0);
         // Allocate up to kPrefetchSlots pinned bank staging buffers when RAM allows; fall back to 1 pageable.
         const Bytes reserved_ram = planned_host + fixed_budget;
         const Bytes free_after_budgets = avail_ram > reserved_ram ? (avail_ram - reserved_ram) : 0;
@@ -591,18 +635,44 @@ struct Runner final : DeviceState::Binding {
             slot.ptr = slot.fallback_buf.get();
             prefetch_slots.push_back(std::move(slot));
         }
+        if (expert_cache_enabled) {
+            const Bytes prefetch_bytes = Bytes(prefetch_slots.size()) * bytes;
+            const Bytes expert_cache_budget =
+                moe_ram_budget > prefetch_bytes ? (moe_ram_budget - prefetch_bytes) : 0;
+            const std::size_t target_exp_slots = static_cast<std::size_t>(expert_cache_budget / slot_bytes);
+            if (target_exp_slots > 0U &&
+                target_exp_slots <= (std::numeric_limits<std::size_t>::max)() / slot_bytes) {
+                try {
+                    expert_cache_slab.reset(static_cast<unsigned char *>(
+                        ::operator new(target_exp_slots * slot_bytes, std::align_val_t{File::kAlign})));
+                    expert_cache_index.reset(target_exp_slots);
+                } catch (const std::bad_alloc &) {
+                    expert_cache_slab.reset();
+                    expert_cache_index.reset(0);
+                    expert_cache_enabled = false;
+                }
+            } else {
+                expert_cache_enabled = false;
+            }
+        }
         prev_disk_experts.assign(heads, HeadBitset{});
         curr_disk_experts.assign(heads, HeadBitset{});
         seen_disk_experts.assign(heads, HeadBitset{});
-        sparse_io = envcfg::flag("STRIX_MAGI2_SPARSE_IO", true);
         if (!j.rank_pack_dir.empty()) pack.open(j.rank_pack_dir / "experts.bin", j.io_unbuffered);
-        if (j.stats)
+        if (j.stats) {
             std::fprintf(stderr,
                          "expert banks VRAM=%zu RAM=%zu bytes/bank=%zu threads=%d direct_requested=%d "
-                         "sparse_io=%d prefetch_slots=%zu prefetch_pinned=%zu fixed_cache_budget_mib=%llu\n",
+                         "sparse_io=%d prefetch_slots=%zu prefetch_pinned=%zu fixed_cache_budget_mib=%llu",
                          device.size(), host.size(), size_t(bytes), j.io_threads, int(j.io_unbuffered),
                          int(sparse_io), prefetch_slots.size(), pinned_count,
                          static_cast<unsigned long long>(fixed_budget >> 20));
+            if (expert_cache_enabled) {
+                const Bytes exp_mib = (Bytes(expert_cache_index.capacity()) * slot_bytes) >> 20;
+                std::fprintf(stderr, " expert_cache=1 expert_cache_slots=%zu expert_cache_mib=%llu",
+                             expert_cache_index.capacity(), static_cast<unsigned long long>(exp_mib));
+            }
+            std::fputc('\n', stderr);
+        }
     }
     cudaStream_t stream() const { return s; }
     File &file(const Tensor &t) {
@@ -637,6 +707,7 @@ struct Runner final : DeviceState::Binding {
         disk_experts_active = 0;
         disk_experts_overlap = 0;
         for (auto &row : curr_disk_experts) row.fill(0ULL);
+        if (expert_cache_enabled) expert_cache_index.reset_step_stats();
         active_layer.reset();
         if (!sparse_io) {
             queue_ahead_from(0);
@@ -703,7 +774,7 @@ struct Runner final : DeviceState::Binding {
                          "sparse_heads=%llu disk_heads=%llu active_avg=%.1f "
                          "overlap_pct=%s unique_disk_experts=%llu "
                          "ssd_wait_ms=%.2f gpu_wait_ms=%.2f compute_ms=%.2f "
-                         "wait_GB/s=%.3f effective_GB/s=%.3f ms=%.2f\n",
+                         "wait_GB/s=%.3f effective_GB/s=%.3f ms=%.2f",
                          step, 100.0 * hits[0] / heads, 100.0 * hits[1] / heads, 100.0 * hits[2] / heads,
                          static_cast<unsigned long long>(expert_bytes_read),
                          static_cast<unsigned long long>(fixed_bytes_read),
@@ -711,6 +782,20 @@ struct Runner final : DeviceState::Binding {
                          static_cast<unsigned long long>(disk_heads_routed), active_avg, overlap_buf,
                          static_cast<unsigned long long>(unique_disk_experts_total), ssd_wait_ms,
                          gpu_wait_ms, compute_ms, wait_gbps, eff_gbps, ms);
+            if (expert_cache_enabled) {
+                const auto &es = expert_cache_index.step_stats();
+                const std::uint64_t total_lookups = es.hits + es.misses;
+                const double hit_pct =
+                    total_lookups > 0 ? 100.0 * double(es.hits) / double(total_lookups) : 0.0;
+                std::fprintf(stderr,
+                             " exp_cache_hits=%llu exp_cache_misses=%llu exp_cache_hit_pct=%.2f%% "
+                             "exp_cache_evictions=%llu exp_cache_slots=%zu",
+                             static_cast<unsigned long long>(es.hits),
+                             static_cast<unsigned long long>(es.misses), hit_pct,
+                             static_cast<unsigned long long>(es.evictions),
+                             expert_cache_index.capacity());
+            }
+            std::fputc('\n', stderr);
         }
         prev_disk_experts.swap(curr_disk_experts);
         dit::Latents v;
@@ -895,6 +980,7 @@ struct Runner final : DeviceState::Binding {
                         wait_slot_reads(victim);
                         victim.index.reset();
                         victim.runs.clear();
+                        victim.miss_ids.clear();
                         victim.empty_sparse = false;
                     }
                     prefetch(index, true);
@@ -903,6 +989,17 @@ struct Runner final : DeviceState::Binding {
                         throw std::runtime_error("magi2: prefetch did not prepare requested expert bank");
                 }
                 wait_slot_reads(*ps);
+                if (expert_cache_enabled && !ps->miss_ids.empty()) {
+                    const std::uint32_t cstep = cache_step();
+                    for (std::uint64_t e : ps->miss_ids) {
+                        const std::uint32_t dst_slot = expert_cache_index.acquire_for_insert(
+                            static_cast<std::uint32_t>(index), static_cast<std::uint32_t>(e), cstep);
+                        if (dst_slot != ExpertCacheIndex::kInvalid) {
+                            std::memcpy(expert_slab_ptr(dst_slot),
+                                        ps->ptr + static_cast<std::size_t>(e) * slot_bytes, slot_bytes);
+                        }
+                    }
+                }
                 if (ps->pinned) {
                     bool submitted = false;
                     try {
@@ -938,6 +1035,7 @@ struct Runner final : DeviceState::Binding {
                 }
                 ps->index.reset();
                 ps->runs.clear();
+                ps->miss_ids.clear();
                 ps->empty_sparse = false;
             } else {
                 if (host_pending_index != index) {
