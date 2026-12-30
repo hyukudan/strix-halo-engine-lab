@@ -120,7 +120,9 @@ bool write_pack(const std::string& path, Checkpoint& checkpoint, const std::vect
             rl::build::Recipe recipe;
             recipe.bits = item.bits;
             recipe.threads = 2U;
-            auto coded = rl::build::code_matrix(w, item.source->rows, item.source->columns, {}, recipe);
+            auto coded = item.bits == rl::kPair225Bits
+                ? rl::build::code_plain_pair_matrix<rl::build::PairFormat225>(w, item.source->rows, item.source->columns)
+                : rl::build::code_matrix(w, item.source->rows, item.source->columns, {}, recipe);
             rl::build::add_matrix(writer, item.name, item.role, item.source->digest, {}, std::move(coded));
             checkpoint.matrices[item.name] = item.source;
         }
@@ -280,6 +282,18 @@ void test_contract(const std::string& dir) {
     check(write_pack(mixed, checkpoint, {{"output.weight", "head", &head, 6U}, {"blk.0.ffn_up.weight", "dense", &dense, 4U}}),
         "write the mixed pack");
     std::ostringstream log;
+
+    {
+        const auto path = dir + "/lut225.pack";
+        const std::string tensor = "blk.0.ffn_gate_exps.weight#0";
+        check(write_pack(path, checkpoint, {{tensor, "moe", &expert0, rl::kPair225Bits}}), "write the 225 pack");
+        const auto bound = fam::bind_pack(request_of("pair-family", path, Name::turbo, fam::stage_bit(fam::Stage::moe), classify),
+                                          checkpoint.digest, checkpoint.resolver(), log);
+        check(bound.matrices.size() == 1U && bound.matrices.front().bits == rl::kPair225Bits &&
+                  bound.matrices.front().tensor_name() == tensor &&
+                  bound.matrices.front().tiles225.tiles.size() == rl::pair_payload_bytes(rl::kPair225Bits, expert0.rows, expert0.columns),
+            "225 binds the routed tensor and its 225 tile payload");
+    }
 
     // Off: nothing is opened, nothing is recorded.
     {
