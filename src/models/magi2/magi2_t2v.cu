@@ -257,9 +257,18 @@ struct Runner final : DeviceState::Binding {
     void wait_slot_reads(PrefetchSlot &slot) {
         if (slot.futures.empty()) return;
         auto t0 = Clock::now();
-        for (auto &read : slot.futures) read.get();
+        std::exception_ptr first_error;
+        for (auto &read : slot.futures) {
+            if (!read.valid()) continue;
+            try {
+                read.get();
+            } catch (...) {
+                if (!first_error) first_error = std::current_exception();
+            }
+        }
         ssd_wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         slot.futures.clear();
+        if (first_error) std::rethrow_exception(first_error);
     }
 
     void wait_host_prefetch() {
@@ -268,10 +277,19 @@ struct Runner final : DeviceState::Binding {
             return;
         }
         auto t0 = Clock::now();
-        for (auto &read : host_pending) read.get();
+        std::exception_ptr first_error;
+        for (auto &read : host_pending) {
+            if (!read.valid()) continue;
+            try {
+                read.get();
+            } catch (...) {
+                if (!first_error) first_error = std::current_exception();
+            }
+        }
         ssd_wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         host_pending.clear();
         host_pending_index.reset();
+        if (first_error) std::rethrow_exception(first_error);
     }
 
     PrefetchSlot *find_slot(Bytes index) {
@@ -281,8 +299,8 @@ struct Runner final : DeviceState::Binding {
         return nullptr;
     }
 
-    PrefetchSlot *acquire_free_slot() {
-        // Prefer a completely idle slot (no pending read, no in-flight H2D upload).
+    PrefetchSlot *try_acquire_free_slot() {
+        // Non-blocking: return a slot only if it has no pending read and no in-flight H2D upload.
         for (auto &slot : prefetch_slots) {
             if (slot.index.has_value()) continue;
             if (!slot.upload_in_flight) return &slot;
@@ -295,7 +313,12 @@ struct Runner final : DeviceState::Binding {
                 if (q != cudaErrorNotReady) checked(q);
             }
         }
-        // Otherwise wait for the first free slot whose previous H2D upload is still in flight.
+        return nullptr;
+    }
+
+    PrefetchSlot *acquire_free_slot_blocking() {
+        if (PrefetchSlot *slot = try_acquire_free_slot()) return slot;
+        // Demand path only: wait for the first unassigned slot whose previous H2D upload is still in flight.
         for (auto &slot : prefetch_slots) {
             if (!slot.index.has_value()) {
                 wait_slot_upload_timed(slot);
@@ -305,10 +328,29 @@ struct Runner final : DeviceState::Binding {
         return nullptr;
     }
 
-    std::size_t free_slot_count() const noexcept {
-        std::size_t n_free = 0;
+    bool has_unassigned_slot() const noexcept {
         for (const auto &slot : prefetch_slots) {
-            if (!slot.index.has_value()) ++n_free;
+            if (!slot.index.has_value()) return true;
+        }
+        return false;
+    }
+
+    std::size_t free_slot_count() {
+        // Only count slots that are immediately usable without stalling on an in-flight upload.
+        std::size_t n_free = 0;
+        for (auto &slot : prefetch_slots) {
+            if (slot.index.has_value()) continue;
+            if (slot.upload_in_flight && slot.upload_done != nullptr) {
+                const cudaError_t q = cudaEventQuery(slot.upload_done);
+                if (q == cudaSuccess) {
+                    slot.upload_in_flight = false;
+                } else if (q == cudaErrorNotReady) {
+                    continue;
+                } else {
+                    checked(q);
+                }
+            }
+            ++n_free;
         }
         return n_free;
     }
@@ -390,7 +432,7 @@ struct Runner final : DeviceState::Binding {
         return planes;
     }
 
-    void prefetch(Bytes i) {
+    void prefetch(Bytes i, bool allow_wait = false) {
         if (i >= heads || cache.source(i, step != 0) != Cache::Tier::disk) return;
         const auto l = i / router_heads, h = i % router_heads;
         if (cache.tier(i) == Cache::Tier::host) {
@@ -402,11 +444,12 @@ struct Runner final : DeviceState::Binding {
             expert_bytes_read += bytes;
             return;
         }
+        // Both Tier::disk and step-0 Tier::device use prefetch_slots (never host_buffer).
         // Sparse reads apply ONLY to uncached Tier::disk banks (never half-fill VRAM/RAM banks).
         const bool want_sparse = sparse_io && cache.tier(i) == Cache::Tier::disk;
         if (want_sparse && active_layer != l) return;
         if (find_slot(i)) return;
-        PrefetchSlot *slot = acquire_free_slot();
+        PrefetchSlot *slot = allow_wait ? acquire_free_slot_blocking() : try_acquire_free_slot();
         if (!slot) return;
         auto planes = bank_planes(l, h);
         slot->runs.clear();
@@ -439,12 +482,12 @@ struct Runner final : DeviceState::Binding {
         for (Bytes h = start_h; h < router_heads; ++h) {
             const Bytes idx = layer * router_heads + h;
             if (cache.source(idx, step != 0) != Cache::Tier::disk) continue;
-            if (cache.tier(idx) == Cache::Tier::disk) {
+            if (cache.tier(idx) != Cache::Tier::host) {
                 if (free_slot_count() == 0) break;
                 if (find_slot(idx)) continue;
-                prefetch(idx);
+                prefetch(idx, false);
             } else if (!host_pending_index && step == 0) {
-                prefetch(idx);
+                prefetch(idx, false);
             }
         }
     }
@@ -452,12 +495,12 @@ struct Runner final : DeviceState::Binding {
     void queue_ahead_from(Bytes start_idx) {
         for (Bytes idx = start_idx; idx < heads; ++idx) {
             if (cache.source(idx, step != 0) != Cache::Tier::disk) continue;
-            if (cache.tier(idx) == Cache::Tier::disk) {
+            if (cache.tier(idx) != Cache::Tier::host) {
                 if (free_slot_count() == 0) break;
                 if (find_slot(idx)) continue;
-                prefetch(idx);
+                prefetch(idx, false);
             } else if (!host_pending_index && step == 0) {
-                prefetch(idx);
+                prefetch(idx, false);
             }
         }
     }
@@ -504,33 +547,42 @@ struct Runner final : DeviceState::Binding {
         const Bytes planned_host = Bytes(cache.host_count) * bytes;
         fixed_budget = ram_budget > planned_host ? (ram_budget - planned_host) : 0;
         // Allocate up to kPrefetchSlots pinned bank staging buffers when RAM allows; fall back to 1 pageable.
-        const Bytes free_after_host = avail_ram > planned_host ? (avail_ram - planned_host) : 0;
-        std::size_t target_slots = 1U;
-        if (free_after_host > bytes * (kPrefetchSlots + 2)) {
+        const Bytes reserved_ram = planned_host + fixed_budget;
+        const Bytes free_after_budgets = avail_ram > reserved_ram ? (avail_ram - reserved_ram) : 0;
+        std::size_t target_slots = 0U;
+        if (free_after_budgets > bytes * (kPrefetchSlots + 2)) {
             target_slots = kPrefetchSlots;
-        } else if (free_after_host > bytes * 4) {
+        } else if (free_after_budgets > bytes * 4) {
             target_slots = 2U;
+        } else if (free_after_budgets > bytes) {
+            target_slots = 1U;
         }
         std::size_t pinned_count = 0;
-        prefetch_slots.reserve(target_slots);
-        for (std::size_t k = 0; k < target_slots; ++k) {
-            void *raw = nullptr;
-            const cudaError_t alloc_err = cudaHostAlloc(&raw, bytes, cudaHostAllocDefault);
-            if (alloc_err != cudaSuccess) {
-                (void)cudaGetLastError();
-                break;
+        if (target_slots > 0U) {
+            prefetch_slots.reserve(target_slots);
+            for (std::size_t k = 0; k < target_slots; ++k) {
+                void *raw = nullptr;
+                const cudaError_t alloc_err = cudaHostAlloc(&raw, bytes, cudaHostAllocDefault);
+                if (alloc_err != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    break;
+                }
+                if ((reinterpret_cast<std::uintptr_t>(raw) % File::kAlign) != 0U) {
+                    (void)cudaFreeHost(raw);
+                    break;
+                }
+                PrefetchSlot slot;
+                slot.pinned_buf.reset(static_cast<unsigned char *>(raw));
+                slot.ptr = slot.pinned_buf.get();
+                slot.pinned = true;
+                const cudaError_t ev_err = cudaEventCreateWithFlags(&slot.upload_done, cudaEventDisableTiming);
+                if (ev_err != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    break;
+                }
+                prefetch_slots.push_back(std::move(slot));
+                ++pinned_count;
             }
-            PrefetchSlot slot;
-            slot.pinned_buf.reset(static_cast<unsigned char *>(raw));
-            slot.ptr = slot.pinned_buf.get();
-            slot.pinned = true;
-            const cudaError_t ev_err = cudaEventCreateWithFlags(&slot.upload_done, cudaEventDisableTiming);
-            if (ev_err != cudaSuccess) {
-                (void)cudaGetLastError();
-                break;
-            }
-            prefetch_slots.push_back(std::move(slot));
-            ++pinned_count;
         }
         if (prefetch_slots.empty()) {
             PrefetchSlot slot;
@@ -568,6 +620,12 @@ struct Runner final : DeviceState::Binding {
         return {0, seq.video_rows(), seq.video_rows() + seq.audio_len(), n};
     }
     DeviceState embed(const dit::Evaluation &e) {
+        for (const auto &slot : prefetch_slots) {
+            if (slot.index.has_value())
+                throw std::logic_error("magi2: stale prefetch slot at step start");
+        }
+        if (host_pending_index.has_value())
+            throw std::logic_error("magi2: stale host prefetch at step start");
         start = Clock::now();
         std::fill_n(hits, 3, 0);
         ssd_wait_ms = 0.0;
@@ -583,7 +641,7 @@ struct Runner final : DeviceState::Binding {
         if (!sparse_io) {
             queue_ahead_from(0);
         } else {
-            prefetch(0);
+            prefetch(0, false);
         }
         Pool tmp(s);
         auto ends = boundaries();
@@ -632,22 +690,25 @@ struct Runner final : DeviceState::Binding {
             const double eff_gbps = ms > 0.0 ? double(total_read) / (ms * 1e6) : 0.0;
             const double active_avg =
                 disk_heads_routed ? double(disk_experts_active) / double(disk_heads_routed) : 0.0;
-            const double overlap_pct =
-                (step >= 2 && disk_experts_active > 0)
-                    ? (100.0 * double(disk_experts_overlap) / double(disk_experts_active))
-                    : 0.0;
+            char overlap_buf[32];
+            if (step >= 2 && disk_experts_active > 0) {
+                std::snprintf(overlap_buf, sizeof(overlap_buf), "%.2f%%",
+                              100.0 * double(disk_experts_overlap) / double(disk_experts_active));
+            } else {
+                std::snprintf(overlap_buf, sizeof(overlap_buf), "n/a");
+            }
             std::fprintf(stderr,
                          "step=%u experts VRAM=%.2f%% RAM=%.2f%% SSD=%.2f%% "
                          "expert_read=%llu fixed_read=%llu "
                          "sparse_heads=%llu disk_heads=%llu active_avg=%.1f "
-                         "overlap_pct=%.2f%% unique_disk_experts=%llu "
+                         "overlap_pct=%s unique_disk_experts=%llu "
                          "ssd_wait_ms=%.2f gpu_wait_ms=%.2f compute_ms=%.2f "
                          "wait_GB/s=%.3f effective_GB/s=%.3f ms=%.2f\n",
                          step, 100.0 * hits[0] / heads, 100.0 * hits[1] / heads, 100.0 * hits[2] / heads,
                          static_cast<unsigned long long>(expert_bytes_read),
                          static_cast<unsigned long long>(fixed_bytes_read),
                          static_cast<unsigned long long>(sparse_heads),
-                         static_cast<unsigned long long>(disk_heads_routed), active_avg, overlap_pct,
+                         static_cast<unsigned long long>(disk_heads_routed), active_avg, overlap_buf,
                          static_cast<unsigned long long>(unique_disk_experts_total), ssd_wait_ms,
                          gpu_wait_ms, compute_ms, wait_gbps, eff_gbps, ms);
         }
@@ -825,10 +886,10 @@ struct Runner final : DeviceState::Binding {
             }
         }
         if (source == Cache::Tier::disk) {
-            if (cache.tier(index) == Cache::Tier::disk) {
+            if (cache.tier(index) != Cache::Tier::host) {
                 PrefetchSlot *ps = find_slot(index);
                 if (!ps) {
-                    if (free_slot_count() == 0 && !prefetch_slots.empty()) {
+                    if (!has_unassigned_slot() && !prefetch_slots.empty()) {
                         // Unexpected out-of-order request: finish and release the first occupied slot.
                         auto &victim = prefetch_slots.front();
                         wait_slot_reads(victim);
@@ -836,7 +897,7 @@ struct Runner final : DeviceState::Binding {
                         victim.runs.clear();
                         victim.empty_sparse = false;
                     }
-                    prefetch(index);
+                    prefetch(index, true);
                     ps = find_slot(index);
                     if (!ps)
                         throw std::runtime_error("magi2: prefetch did not prepare requested expert bank");
@@ -844,20 +905,25 @@ struct Runner final : DeviceState::Binding {
                 wait_slot_reads(*ps);
                 if (ps->pinned) {
                     bool submitted = false;
-                    if (!ps->runs.empty()) {
-                        for (auto run : ps->runs) {
-                            checked(cudaMemcpyAsync(bank + run.start * slot_bytes,
-                                                    ps->ptr + run.start * slot_bytes,
-                                                    run.count * slot_bytes, cudaMemcpyHostToDevice, s));
+                    try {
+                        if (!ps->runs.empty()) {
+                            for (auto run : ps->runs) {
+                                checked(cudaMemcpyAsync(bank + run.start * slot_bytes,
+                                                        ps->ptr + run.start * slot_bytes,
+                                                        run.count * slot_bytes, cudaMemcpyHostToDevice, s));
+                                submitted = true;
+                            }
+                        } else if (!ps->empty_sparse) {
+                            checked(cudaMemcpyAsync(bank, ps->ptr, bytes, cudaMemcpyHostToDevice, s));
                             submitted = true;
                         }
-                    } else if (!ps->empty_sparse) {
-                        checked(cudaMemcpyAsync(bank, ps->ptr, bytes, cudaMemcpyHostToDevice, s));
-                        submitted = true;
-                    }
-                    if (submitted) {
-                        checked(cudaEventRecord(ps->upload_done, s));
-                        ps->upload_in_flight = true;
+                        if (submitted) {
+                            checked(cudaEventRecord(ps->upload_done, s));
+                            ps->upload_in_flight = true;
+                        }
+                    } catch (...) {
+                        if (submitted) (void)cudaStreamSynchronize(s);
+                        throw;
                     }
                 } else {
                     if (!ps->runs.empty()) {
@@ -876,18 +942,13 @@ struct Runner final : DeviceState::Binding {
             } else {
                 if (host_pending_index != index) {
                     wait_host_prefetch();
-                    prefetch(index);
+                    prefetch(index, true);
                 }
                 wait_host_prefetch();
                 upload_from_host_timed(bank, host_buffer(index), bytes);
             }
         } else if (source != Cache::Tier::device) {
             upload_from_host_timed(bank, host_buffer(index), bytes);
-        }
-        if (sparse_io) {
-            if (active_layer == layer) queue_layer_prefetch(layer, h + 1);
-        } else {
-            queue_ahead_from(index + 1);
         }
         auto scale_it = head_scale_cache.find(index);
         if (scale_it == head_scale_cache.end()) {
@@ -905,6 +966,11 @@ struct Runner final : DeviceState::Binding {
             scale_it = head_scale_cache.emplace(index, pairs).first;
         }
         upload_from_host_timed(scales, scale_it->second.data(), sizeof(scale_it->second));
+        if (sparse_io) {
+            if (active_layer == layer) queue_layer_prefetch(layer, h + 1);
+        } else {
+            queue_ahead_from(index + 1);
+        }
         return {{bank, scales},
                 {unsigned(n), 8, 256, ids + h * n * 8, probs + h * n * 8, cursor, offset, order},
                 scratch,
