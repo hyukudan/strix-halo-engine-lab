@@ -14203,18 +14203,14 @@ struct NanoRunner {
         if (!cuda_prepared_gdp) {
 #ifdef __HIPCC__
             if (use_g1) {
-                auto launch_panel = [&](auto input) {
-                    const unsigned tile = g1::panel_rows(T);
-                    const dim3 grid(7U * GH, 1U + (T - 1U) / tile);
-                    if (tile == g1::long_tile_rows)
-                        g1::packed_panel<g1::long_tile_rows><<<grid, 32, 0, stream>>>(epilogue, input, T);
-                    else
-                        g1::packed_panel<g1::packed_tile_rows><<<grid, 32, 0, stream>>>(epilogue, input, T);
-                };
-                if (hip_did_fused_gdp6)
-                    launch_panel(pf.gdp_qkv->p);
-                else
-                    launch_panel(g1::Projections{pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p});
+                constexpr unsigned tile = g1::packed_tile_rows;
+                const dim3 grid(7U * GH, 1U + (T - 1U) / tile);
+                if (hip_did_fused_gdp6) {
+                    g1::packed_panel<tile><<<grid, 32, 0, stream>>>(epilogue, pf.gdp_qkv->p, T);
+                } else {
+                    const g1::Projections inputs{pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p};
+                    g1::packed_panel<tile><<<grid, 32, 0, stream>>>(epilogue, inputs, T);
+                }
                 gpu::check(hipMemcpyAsync(st.history.p, epilogue.next, 4 * epilogue.stride * sizeof(float),
                                           hipMemcpyDeviceToDevice, stream));
             } else
