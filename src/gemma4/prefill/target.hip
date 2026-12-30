@@ -675,14 +675,22 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
     if (n > chunk_rows) result.levers |= lever_chunk_1024;
     // PAIR (prefill/pair.hpp): stage A runs layers [0, cut) and ships the seam; stage B receives it and runs
     // [cut, layers). Off (no pipe): every layer, no seam work.
+    // WINDOW_RING (STRIX_G4_PF_WINDOW_RING, opt-in): runs a single resident layer [single_layer, single_layer + 1)
+    // with LAST_KV disabled; non-final layers skip final norm/head.
     auto& ps = pair_stage;
+    auto& wr = window_ring_seam;
+    const bool ring_layer = wr.active;
     const bool stage_a = ps.pipe && ps.rank == 0, stage_b = ps.pipe && ps.rank == 1;
+    if (ring_layer && (stage_a || stage_b || parts.size() != 1 || wr.single_layer >= c.layers))
+        throw std::invalid_argument("window_ring single-layer pass requires one stream, no pair_stage, single_layer < layers");
     if ((stage_a || stage_b) && (parts.size() != 1 || all_logits || (stage_a && logits) || ps.cut == 0 || ps.cut >= c.layers))
         throw std::invalid_argument("pair prefill runs one stream per pass, stage A without logits, 0 < cut < layers");
     if (!stage_a && !stage_b)
         for (const auto& p : parts)
             if (p.tx->start < p.tx->stream->complete_at) throw std::invalid_argument("incomplete pipeline KV");
-    const unsigned first_layer = stage_b ? ps.cut : 0, end_layer = stage_a ? ps.cut : c.layers;
+    const unsigned first_layer = ring_layer ? wr.single_layer : (stage_b ? ps.cut : 0);
+    const unsigned end_layer = ring_layer ? (wr.single_layer + 1U) : (stage_a ? ps.cut : c.layers);
+    const bool skip_finalize = stage_a || (ring_layer && end_layer < c.layers);
     static const bool pair_breakdown = [] { const auto* v = ::strix::levers::raw("STRIX_G4_PAIR_BREAKDOWN"); return v && std::string_view(v) == "1"; }();
     if ((stage_a || stage_b) && pair_breakdown && !impl_->profile) set_profile(true);
     const double waited_before = ps.wait_ms;
@@ -710,7 +718,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
     // node over its layers [cut, layers): the rows and kernels each layer runs are those of the single-node pass.
     namespace lv = strix::prefill_liveness;
     static const bool draft_tail = strix::env_flag_default_on("STRIX_G4_PREFILL_DRAFT_TAIL");
-    const auto liveness = !stage_a && lever_enabled(lever_last_kv)
+    const auto liveness = !stage_a && !ring_layer && lever_enabled(lever_last_kv)
         ? lv::plan(c.layers, [&](unsigned l) { return c.layer[l].producer == l; },
                    {.taps = want_taps ? std::span<const std::uint32_t>(tap_layers) : std::span<const std::uint32_t>{},
                     .every_row = all_logits || hidden_every || (hidden_last && parts.size() > 1),
@@ -808,17 +816,22 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             result.levers |= lever_decode24;
             if (lever_enabled(lever_shared_q6)) result.levers |= lever_shared_q6;
         }
-        hipLaunchKernelGGL(gather, dim3((n * c.hidden + 255U) / 256U), dim3(256), 0, b.queue, w.embedding,
-                           b.tokens.as<unsigned>(), n, embedding_scale, b.residual.as<float>(), b.fused_flag());
-        launched(); launched_at = Clock::now();
-        if (!b.fuse) b.finite(b.residual, std::size_t(n) * c.hidden);
+        const bool prepare = !ring_layer || wr.prepare_inputs;
+        if (prepare) {
+            hipLaunchKernelGGL(gather, dim3((n * c.hidden + 255U) / 256U), dim3(256), 0, b.queue, w.embedding,
+                               b.tokens.as<unsigned>(), n, embedding_scale, b.residual.as<float>(), b.fused_flag());
+            launched(); launched_at = Clock::now();
+            if (!b.fuse) b.finite(b.residual, std::size_t(n) * c.hidden);
+        } else {
+            launched_at = Clock::now();
+        }
         // SIDE_STREAM: independent work of the same bytes on a second queue. The
         // chunk's PLE projection reads the embedded rows until layer 0 first
         // writes the residual; producer layers' K/V run beside q and its head.
         // The PLE projection queues behind layer 0's K/V, so attention does not
         // wait for it.
         // Stage B overwrites the embedded rows with the seam right after its PLE projection: one queue.
-        const bool side = !b.profile && !stage_b && lever_enabled(lever_side_stream);
+        const bool side = prepare && !b.profile && !stage_b && !ring_layer && lever_enabled(lever_side_stream);
         if (side) { b.reserve_exl3(n); b.side_ready(); result.levers |= lever_side_stream; }
         const auto pn = n * c.layers * c.ple_dim;
         const auto ple_prepared_rows = [&] {
@@ -832,7 +845,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             if (!b.fuse) b.finite(b.ple, pn);
         };
         bool ple_pending = side, ple_queued = !side;
-        if (!side) ple_prepared_rows();
+        if (prepare && !side) ple_prepared_rows();
         // Descriptors are immutable for the chunk: upload every layer's reads
         // and the producers' writes once instead of draining the queue before a
         // synchronous upload in each layer. The canonical kernel also reads the
@@ -853,7 +866,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
         // Sliding and global layers pack into separate buffers, so a layer that
         // reads its producer's KV (layers >= 24) reuses that producer's pack.
         unsigned packed_producer[2] = {~0U, ~0U};
-        bool x_ready = false; // FUSE_EPILOGUE: x already holds this layer's input norm
+        bool x_ready = ring_layer ? wr.x_ready : false; // FUSE_EPILOGUE: x already holds this layer's input norm
         // The seam's pieces in order: residual, x, taps (only when stage B's requests read them: a drafter is
         // attached; otherwise stage B's tap rows are never consumed), then K and V of each producer layer below the
         // cut from pair_kv_first_row on (prefill/pair.hpp).
@@ -1114,13 +1127,14 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             ps.pipe->release(ps.sequence);
             ps.seal_ms += std::chrono::duration<double, std::milli>(Clock::now() - sealing).count();
         }
+        if (ring_layer) wr.x_ready = x_ready;
         const bool ended = liveness.ends_at_state();
-        b.last_row_dropped = ended || !b.keep_last_row || stage_a || logits || all_logits;
-        if (!x_ready && !stage_a && !ended) b.norm(b.residual, w.final_norm, b.x, live, c.hidden);
+        b.last_row_dropped = ended || !b.keep_last_row || skip_finalize || logits || all_logits;
+        if (!x_ready && !skip_finalize && !ended) b.norm(b.residual, w.final_norm, b.x, live, c.hidden);
         // Last-row-only head uses the same WMMA tile and K order. Qualification
         // can request every row without changing any already computed state.
         const unsigned head_rows = all_logits ? n : 1;
-        const bool head = logits || all_logits;
+        const bool head = !skip_finalize && (logits || all_logits);
         if (head) {
             b.grow(b.logits, std::size_t(head_rows) * c.vocab * sizeof(float));
             b.dot("head", w.head.data ? w.head : w.embedding, b.x.as<float>() + (all_logits ? 0 : std::size_t(live - 1) * c.hidden), b.logits.as<float>(), head_rows);

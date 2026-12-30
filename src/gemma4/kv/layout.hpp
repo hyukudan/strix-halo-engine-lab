@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gemma4/contracts/g4_types.hpp"
+#include "strix/attn/cache_rows.hpp"
 #include <stdexcept>
 
 namespace strix::gemma4::kv {
@@ -15,6 +16,35 @@ inline std::size_t array_bytes(const ModelConfig& c, std::uint32_t admitted) {
                 std::size_t(slots) * (2ULL * c.kv_heads * c.layer[l].head_dim * sizeof(float) + sizeof(std::uint64_t));
         }
     return bytes;
+}
+// Bytes of one KV slot (FP32 K + FP32 V + uint64_t absolute slot tag) for a producer layer.
+// Non-producer shared KV layers return 0 cleanly.
+inline std::size_t layer_row_bytes(const ModelConfig& c, std::uint32_t layer) {
+    if (layer >= c.layers || c.layer[layer].producer != layer) return 0;
+    return 2ULL * c.kv_heads * c.layer[layer].head_dim * sizeof(float) + sizeof(std::uint64_t);
+}
+// First logical position retained in [row_begin, row_end) for a producer layer.
+// Sliding layers keep at most c.window trailing rows; non-producers return row_end.
+inline std::uint64_t layer_first_row(const ModelConfig& c, std::uint32_t layer, std::uint64_t row_begin,
+                                     std::uint64_t row_end) {
+    if (layer >= c.layers || c.layer[layer].producer != layer || row_end <= row_begin) return row_end;
+    if (c.layer[layer].attention == AttentionKind::sliding && row_end - row_begin > c.window)
+        return row_end - c.window;
+    return row_begin;
+}
+// Serialized byte count of [row_begin, row_end) for `layer` (K, V, and uint64_t slot tags).
+// Non-producer shared KV layers return 0 cleanly.
+inline std::size_t layer_range_bytes(const ModelConfig& c, std::uint32_t layer, std::uint64_t row_begin,
+                                     std::uint64_t row_end) {
+    const auto per_row = layer_row_bytes(c, layer);
+    if (!per_row || row_end <= row_begin) return 0;
+    const auto& a = c.layer[layer];
+    const strix::attn::cache_rows::Rows layout{c.kv_heads * a.head_dim,
+                                               a.attention == AttentionKind::global ? 0U : c.window};
+    const auto spans = strix::attn::cache_rows::slot_spans(layout, row_begin, row_end);
+    std::uint64_t rows = 0;
+    for (unsigned i = 0; i < spans.count; ++i) rows += spans.span[i].rows;
+    return static_cast<std::size_t>(rows) * per_row;
 }
 } // namespace strix::gemma4::kv
 

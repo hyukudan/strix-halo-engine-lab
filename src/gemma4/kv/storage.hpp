@@ -6,6 +6,7 @@
 #include "gemma4/kernels/ops.hpp"
 #include "layout.hpp"
 #include "gemma4/engine/native_memory.hpp"
+#include <span>
 
 namespace strix::gemma4::gpu {
 struct Fp16Mirror; // kv/fp16_mirror.hpp
@@ -92,6 +93,16 @@ class DeviceStream {
     // Read-only view of a producing layer: committed snapshot plus, when given, that transaction's current overlay
     // (position-tag checked by the reader). Additive; no layout change. Drafters never write KV.
     [[nodiscard]] KvView kv_view(std::uint32_t layer, const KvTxn* transaction = nullptr) const;
+    // Host-side [row_begin, row_end) KV export/import for producer layers (window_ring).
+    // Non-producer shared KV layers return 0 bytes and are no-ops (requiring empty buffers).
+    // Payload per cache_rows::slot_spans span: K bytes, V bytes, uint64_t absolute slot tags.
+    // Synchronous on `queue` (or the stream's writer queue when null). Callers advance_frontier after imports.
+    [[nodiscard]] std::size_t range_bytes(std::uint32_t layer, std::uint64_t row_begin, std::uint64_t row_end) const;
+    void export_rows(std::uint32_t layer, std::uint64_t row_begin, std::uint64_t row_end,
+                     std::span<std::byte> out, Queue queue = nullptr) const;
+    void import_rows(std::uint32_t layer, std::uint64_t row_begin, std::uint64_t row_end,
+                     std::span<const std::byte> in, Queue queue = nullptr);
+    void advance_frontier(std::uint64_t row_end);
     // Decode attention form of this stream's global layers (strix::attn::cache_shadow::Form value: 0 exact, 1 f16,
     // 2 kv8), bound when the request is admitted: the pass reads the stream's form per row, so streams of different
     // forms share a decode pass. -1 (default) = unbound: the process form (STRIX_G4_DECODE_ATTN) applies. Call it
