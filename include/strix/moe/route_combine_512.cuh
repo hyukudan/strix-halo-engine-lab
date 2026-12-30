@@ -69,7 +69,13 @@ struct Triple {
     }
 };
 
-STRIX_ROW_INLINE Triple combine(const float *slots, const unsigned *map, const float *weights, float scale) {
+STRIX_ROW_INLINE Triple combine(const float *slots, const unsigned *map, const float *weights, float scale,
+                                unsigned row_index = 0) {
+    // Sorted maps contain absolute slot indices across the entire batch.
+    const unsigned first = row_index * 10U;
+    if (map) map += first;
+    else slots += first * 768U;
+    weights += first;
     Triple acc{};
 #ifdef __HIPCC__
 #pragma unroll
@@ -93,6 +99,10 @@ struct WaveValue {
 
 // One wave per group. No group can contribute more than ten global winners.
 static __global__ void top10_kernel(const float *logits, const float *bias, unsigned *ids, float *weights) {
+    const unsigned row = blockIdx.x;
+    logits += row * 512U;
+    ids += row * 10U;
+    weights += row * 10U;
     __shared__ Pick lists[10][16];
     const unsigned i = threadIdx.x, lane = i & 31U, group = i >> 5;
     Pick p = candidate(logits[i] + bias[i], i);
@@ -137,9 +147,9 @@ __global__ void combine768_kernel(const float *slots, const unsigned *map, const
                                   const float *gain, float *out, float scale, float eps, BlockSum reduce) {
     __shared__ float smem[32];
     const unsigned t = threadIdx.x;
-    const Triple acc = combine(slots + t, map, weights, scale);
+    const Triple acc = combine(slots + t, map, weights, scale, blockIdx.x);
     const float inv = rsqrtf(reduce(acc.squares(), smem) / 768.f + eps);
-    acc.store(out + t, gain + t, inv);
+    acc.store(out + blockIdx.x * 768U + t, gain + t, inv);
 }
 #endif
 } // namespace strix::moe::route512
