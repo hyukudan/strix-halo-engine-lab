@@ -2432,12 +2432,13 @@ struct ResidentStore {
     }
 
     template<bool FromBf16>
-    void build_all_a4w4_dense(STRIX_GN_API(Stream_t) stream, const char *label, unsigned heads, unsigned in) {
+    void build_all_a4w4_dense(STRIX_GN_API(Stream_t) stream, const char *label, unsigned heads, unsigned in,
+                              bool default_skip_router = false, bool default_beta_alpha_a4 = false) {
         namespace iu4d = strix::core::iu4a4_dense;
         auto t0 = Clock::now();
         unsigned count = 0;
         size_t total_b = 0;
-        const bool skip_router = strix::envcfg::flag("STRIX_NANO_A4_SKIP_ROUTER", false);
+        const bool skip_router = strix::envcfg::flag("STRIX_NANO_A4_SKIP_ROUTER", default_skip_router);
         for (const auto &[nm, rt] : map) {
             if (skip_router && nm.ends_with(".ffn_gate_inp.weight")) continue;
             if constexpr (FromBf16) {
@@ -2470,7 +2471,7 @@ struct ResidentStore {
         }
         // Keep individual images for other callers and scratch/admission misses.
         const bool single = strix::envcfg::nano_gdp6_single_a4();
-        const bool pair = strix::envcfg::nano_gdp_beta_alpha_a4();
+        const bool pair = strix::envcfg::nano_gdp_beta_alpha_a4(default_beta_alpha_a4);
         if ((single || pair) && heads == strix::core::iu4a4_gdp6::T2::heads &&
             in % 128U == 0 && strix::core::iu4a4_gdp6::T2::physical(in).admitted()) {
             constexpr std::string_view suffix = "ssm_beta.weight";
@@ -7664,14 +7665,36 @@ inline bool gdp_fp16_enabled() {
 }
 
 #ifdef __HIPCC__
-inline bool gdp_xconv_fp16_enabled() {
-    static const bool enabled = strix::envcfg::flag("STRIX_NANO_GDP_XCONV_FP16", false);
+inline bool &gdp_xconv_fp16_turbo_default() {
+    static bool enabled = false;
     return enabled;
 }
 
-inline bool gdp_qkv_fp16_enabled() {
-    static const bool enabled = strix::envcfg::flag("STRIX_NANO_GDP_QKV_FP16", false);
+inline bool &gdp_qkv_fp16_turbo_default() {
+    static bool enabled = false;
     return enabled;
+}
+
+inline bool gdp_xconv_fp16_enabled() {
+    static const int env_override = []() {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_GDP_XCONV_FP16");
+        if (!v || !*v) return -1;
+        const bool on = strix::envcfg::parse_flag(v, false);
+        strix::envcfg::record("STRIX_NANO_GDP_XCONV_FP16", v, on ? "1" : "0");
+        return int(on);
+    }();
+    return env_override >= 0 ? (env_override != 0) : gdp_xconv_fp16_turbo_default();
+}
+
+inline bool gdp_qkv_fp16_enabled() {
+    static const int env_override = []() {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_GDP_QKV_FP16");
+        if (!v || !*v) return -1;
+        const bool on = strix::envcfg::parse_flag(v, false);
+        strix::envcfg::record("STRIX_NANO_GDP_QKV_FP16", v, on ? "1" : "0");
+        return int(on);
+    }();
+    return env_override >= 0 ? (env_override != 0) : gdp_qkv_fp16_turbo_default();
 }
 
 inline bool gdp_direct_pf_enabled() {
@@ -19060,6 +19083,10 @@ inline int run_main(int argc, char **argv) {
 #ifdef __HIPCC__
         t8_q8_1_turbo_default() = true;
         moe_q8_1_turbo_default() = true;
+        // W13-208 L1P_SIG verified TURBO prefill defaults (all opt-out via =0).
+        gdp_xconv_fp16_turbo_default() = true;
+        gdp_qkv_fp16_turbo_default() = dense_iu4a4_enabled() &&
+            strix::envcfg::nano_gdp6_epilogue() && gdp_direct_pf_enabled();
 #else
         t16_fp8_turbo_default() = true;
 #endif
@@ -19236,7 +19263,9 @@ inline int run_main(int argc, char **argv) {
         if (profile == "exact" && band128_req) {
             throw std::invalid_argument("STRIX_NANO_BF16_BAND128=1 is disallowed under --profile exact (enqueue_tight_rows changes FP32 reduction order vs raw BF16)");
         }
-        if (strix::envcfg::nano_gdp_beta_alpha_a4() && (profile == "exact" || !dense_iu4a4_enabled()))
+        const bool beta_alpha_a4_default = (profile == "turbo") && dense_iu4a4_enabled();
+        if (strix::envcfg::nano_gdp_beta_alpha_a4(beta_alpha_a4_default) &&
+            (profile == "exact" || !dense_iu4a4_enabled()))
             throw std::invalid_argument("STRIX_NANO_GDP_BETA_ALPHA_A4=1 requires fast/turbo and STRIX_NANO_DENSE_IU4A4=1");
         if (dense_iu4a4_enabled() && dense_fmt != DenseFmt::IU4) {
             throw std::runtime_error("STRIX_NANO_DENSE_IU4A4=1 requires --dense-fmt iu4");
@@ -19468,7 +19497,7 @@ inline int run_main(int argc, char **argv) {
     }
     runner.moe_regw = strix::envcfg::flag("STRIX_NANO_MOE_REGW", false, strix::EnvFlagMatch::exact);
     runner.moe_regw_fast_up16 = profile != "exact" &&
-        strix::envcfg::flag("STRIX_NANO_MOE_REGW_FAST_UP16", false, strix::EnvFlagMatch::exact);
+        strix::envcfg::flag("STRIX_NANO_MOE_REGW_FAST_UP16", profile == "turbo", strix::EnvFlagMatch::exact);
     runner.moe_dump_layer = strix::envcfg::number("STRIX_NANO_MOE_DUMP_LAYER", -1, -1,
                                                  static_cast<int>(runner.cfg.n_layers) - 1);
     if (runner.moe_regw && profile == "exact")
@@ -19547,15 +19576,18 @@ inline int run_main(int argc, char **argv) {
         }
     }
     if (dense_fmt != DenseFmt::BF16) {
+        const bool is_turbo = (profile == "turbo");
         const bool build_a4 = dense_iu4a4_enabled() && dense_fmt == DenseFmt::IU4;
-        const bool from_bf16 = build_a4 && strix::envcfg::flag("STRIX_NANO_A4_FROM_BF16", false);
+        const bool from_bf16 = build_a4 && strix::envcfg::flag("STRIX_NANO_A4_FROM_BF16", is_turbo);
         // Dense quantization replaces the BF16 buffers used by the direct image builder.
         if (from_bf16)
-            runner.store.build_all_a4w4_dense<true>(runner.stream, "Main", runner.local_gdp_heads, runner.cfg.hidden);
+            runner.store.build_all_a4w4_dense<true>(runner.stream, "Main", runner.local_gdp_heads, runner.cfg.hidden,
+                                                    is_turbo, is_turbo);
         runner.store.quantize_all_dense(dense_fmt, runner.stream, "Main");
         if (runner.shared_down_mode == NanoRunner::DownMode::column) runner.prepare_down_columns();
         if (build_a4 && !from_bf16) {
-            runner.store.build_all_a4w4_dense<false>(runner.stream, "Main", runner.local_gdp_heads, runner.cfg.hidden);
+            runner.store.build_all_a4w4_dense<false>(runner.stream, "Main", runner.local_gdp_heads, runner.cfg.hidden,
+                                                     is_turbo, is_turbo);
         }
     } else if (bf16_band128_enabled()) {
         runner.store.pack_all_dense_bf16_band128(runner.stream, "Main");
