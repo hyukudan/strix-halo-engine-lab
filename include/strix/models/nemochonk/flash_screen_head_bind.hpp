@@ -22,7 +22,10 @@ struct FlashScreenHead {
 
     // Rotated-sign statistical screening geometry (W13-184/189 common Config<W, R, P>).
     // Full vocab (world=1) and 2-way vocab shard (world=2, 131072 rows/rank).
-    static constexpr unsigned rot_prefix = 2048U;
+    static constexpr unsigned rot_prefix = core::screen_head_rot::default_prefix_bits(width);
+    static_assert(rot_prefix == 2048U);
+    static_assert(core::screen_head_rot::admits_tiled_iu4_shape(width, vocab, rot_prefix));
+    static_assert(core::screen_head_rot::admits_tiled_iu4_shape(width, vocab / 2U, rot_prefix));
     using RotConfig = core::screen_head_rot::Config<width, vocab, rot_prefix>;
     using RotShard2Config = core::screen_head_rot::Config<width, vocab / 2U, rot_prefix>;
     using RotSplit = core::screen_head_rot::Split<rot_prefix, width, vocab>;

@@ -109,6 +109,28 @@ int main() {
         CHECK(pair.requantise(col, 0, 96, actual.data()) == ref);
     }
     CHECK(actual == expected);
+    namespace rot = strix::core::iu4a4_rot;
+    gdp::BetaAlphaSource<gdp::Bf16Values> gates{};
+    gates.rule = rot::WeightRule::mse_s16;
+    gates.value.in = 256;
+    std::vector<std::uint16_t> bf(Pair::rows * 256);
+    for (unsigned i = 0; i < bf.size(); ++i)
+        bf[i] = std::bit_cast<unsigned>(value(1, i / 256, i % 256)) >> 16;
+    const std::span<const std::uint8_t> data{reinterpret_cast<const std::uint8_t*>(bf.data()), bf.size() * 2};
+    const auto alpha = data.subspan(Pair::split * 512);
+    CHECK(!gates.value.bind(gdp::alpha, rows, alpha.first(alpha.size() - 1)));
+    CHECK(gates.value.bind(gdp::alpha, rows, alpha));
+    CHECK(gates.value.bind(gdp::beta, Pair::split, data.first(Pair::split * 512)));
+    actual.resize(Pair::rows * 128);
+    expected.resize(actual.size());
+    for (unsigned col = 0; col < Pair::rows; ++col) {
+        for (unsigned b = 0; b < 2; ++b) {
+            const float ref = rot::requantise_bf16(bf.data() + col * 256 + b * 128, b, col, Pair::rows,
+                                                   expected.data(), rot::WeightRule::mse_s16);
+            CHECK(gates.requantise(col, b, Pair::rows, actual.data()) == ref);
+        }
+    }
+    CHECK(actual == expected);
     static_assert(gdp::T2::rows == 18528 && gdp::T2::tiles == 1158);
     static_assert(!Layout<0>::physical(256).admitted());
     CHECK(!Layout<0>::fits_output({}, 1));

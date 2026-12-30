@@ -393,6 +393,10 @@ inline bool h3_direct_vt() {
     static const bool enabled = envcfg::flag("STRIX_H3_DIRECT_VT", false);
     return enabled;
 }
+inline bool h3_fuse_residual() {
+    static const bool enabled = envcfg::flag("STRIX_H3_FUSE_RESIDUAL", false);
+    return enabled;
+}
 inline bool h3_v_tile64() {
     static const bool enabled = envcfg::flag("STRIX_H3_V_TILE64", false);
     return enabled;

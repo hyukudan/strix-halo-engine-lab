@@ -313,6 +313,12 @@ FP32 storage. The existing scratch allocation is reused.
 head when HIP direct GDP prefill is active. It shares Q/K across all 64
 values. Experimental and off by default pending native parity and timing.
 
+With `STRIX_NANO_DENSE_IU4A4=1`, two independent HIP load options default off.
+`STRIX_NANO_A4_FROM_BF16=1` builds rotated images directly from BF16 with
+`mse_s16` before IU4 conversion, including paired gates and GDP6. This
+increases load time and peak memory. The default uses IU4 G64 with `amax`.
+`STRIX_NANO_A4_SKIP_ROUTER=1` leaves MoE routers on W4A16 during prefill.
+
 `STRIX_NANO_GDP_BETA_ALPHA_A4=1` enables an experimental 96-row HIP A4
 projection for 24-head GDP prefill. It defaults off and requires fast or
 turbo with `STRIX_NANO_DENSE_IU4A4=1` and `--dense-fmt iu4`. On a dense A4
@@ -321,7 +327,7 @@ Fused GDP6 paths take precedence. Projection timing charges both to beta.
 
 `STRIX_NANO_GDP6_SINGLE_A4=1` opts into experimental HIP GDP prefill with
 `STRIX_NANO_DENSE_IU4A4=1`. Restart to build one additional 18,528-row image
-per eligible layer. This requires 24 local heads, six IU4 G64 projections
+per eligible layer. This requires 24 local heads, six projections of the selected type
 and an input width divisible by 128. Prefill with at least 16 tokens can use
 one activation pack and one GEMM followed by six strided copies. The image
 and contiguous output scratch cost extra memory. Ineligible calls retain
@@ -775,7 +781,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_F422_TS_T1_OVERLAP` | nemochonk (CUDA) | on (`1`, strict flag) | TierStream T1 overlap when built with `STRIX_ROW_TIERSTREAM`; `0` disables overlap (`src/models/nemochonk/flash_fast_cuda.cuh`). |
 | `STRIX_FORWARD_GRAPH_UMA_ZERO_COPY` | shared serve (HIP UMA) | on (`1`, exact flag) | Enables UMA zero-copy graph input staging on integrated HIP devices (discrete GPUs and CUDA always keep separate pinned host + device staging); `0` disables (`include/strix/serve/forward_graphs.hpp`). |
 | `STRIX_HY4_FUSED_HC` | hy4 (HIP) | on (`1`, strict flag) | Fused HC mix + collapse + RMSNorm via `src/core/hc_collapse_rms.hpp` (−168 launches/pass, `−0.30..−0.50 ms` @ 6L `gfx1151`, bit-identical); `0` restores unfused (`src/hy4/hip/hy4_hip_forward.hip`). |
-| `STRIX_HY4_SCREENED_LM_HEAD` | hy4 (HIP) | off (`0`, strict flag) | Opt-in EXACT Cauchy-Schwarz screened greedy LM head (`src/hy4/hip/hy4_hip_forward.hip`). |
+| `STRIX_HY4_SCREENED_LM_HEAD` | hy4 (HIP, CUDA) | on (`1`, flag) | Auto-enabled EXACT Cauchy-Schwarz screened greedy LM head on single-node decode when VRAM headroom allows (`0` disables; reset on TP2; `src/hy4/hip/hy4_hip_forward.hip`, `src/cuda/models/hy4/hy4_cuda_forward.cu`). |
 | `STRIX_HY4_SEAM_BF16` | hy4 (HIP layer pair) | on (`1`) | Exact BF16 layer-pipeline seam (`49,152 → 24,576 B/row`, fail-closed); `0` restores FP32 (`src/hy4/hip/hy4_hip_forward.hip`, `src/hy4/hip/hy4_hip_plan.hpp`). |
 | `STRIX_HY4_TP_DEVICE_EXCHANGE` | hy4 (HIP TP2 serve) | off (`0`) | Opt-in `DeviceExchange` A/B with `--transport usb4gpu`; reports real `gather_route` (`src/hy4/serve/session_service.cpp`, `src/hy4/serve/hip_session.cpp`). |
 | `STRIX_HY4_TP_PREFILL_ROUTE` | hy4 (HIP TP2 serve) | `auto` (`auto` / `one` / `stages` / `ring`) | TP2 served prompt prefill route (same values as `--prefill-route`; `src/hy4/serve/session_service.cpp`). |

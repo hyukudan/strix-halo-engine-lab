@@ -597,6 +597,8 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
     hip_check(hipMemsetAsync(I.w_nmax.as<void>(), 0, nmax_n * 4U, s), "nmax");
     const std::uint32_t nall = blocks.num_blocks();
     const std::uint32_t nblk = (taps && taps->stop_after_block < nall) ? taps->stop_after_block + 1U : nall;
+    const bool inspect_taps = taps && (taps->blocks || taps->h_in || taps->final_rows ||
+                                       taps->block_ms || taps->teacher || taps->stop_after_block < nall);
     fbcv::Action fbc_action = fbcv::Action::kFullNoCommit;
     if (I.acc.fbc) {
         if (nblk != nall) throw std::invalid_argument("device forward: FBC with a partial forward");
@@ -631,7 +633,7 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
                 I.w_nmax.as<std::uint32_t>() + static_cast<std::size_t>(i) * 2U * kHeads);
             if (!direct_vt) gpu::launch_transpose_v(d_qkv.as<std::uint16_t>(), S, d_vt.as<std::uint16_t>(), vtp, sv);
             datt.run(d_q.as<std::uint16_t>(), d_k.as<std::uint16_t>(), d_vt.as<std::uint16_t>(), vtp, S, S, sparse != nullptr, d_ao.as<std::uint16_t>(), sv);
-            if (turbo || taps || !lin.try_gated(i, LinearKind::out, d_ao.as<std::uint16_t>(), S, x, mr, mod_ptr[2], sv)) {
+            if (turbo || inspect_taps || !lin.try_gated(i, LinearKind::out, d_ao.as<std::uint16_t>(), S, x, mr, mod_ptr[2], sv)) {
                 lin.run(i, LinearKind::out, d_ao.as<std::uint16_t>(), S, o, sv);
                 if (turbo) turbo->device().apply(lv::Site::kOut, i, d_ao.as<std::uint16_t>(), kInner, S, o, kHidden, s);
                 gpu::launch_gate_residual(x, o, mr, mod_ptr[2], S, kHidden, sv);
@@ -645,7 +647,7 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
                 if (turbo) turbo->device().apply(lv::Site::kFc1, i, h, kHidden, S, d_f1.as<std::uint16_t>(), 2U * kFfn, s);
                 gpu::launch_swiglu(d_f1.as<std::uint16_t>(), S, kFfn, I.silu.as<std::uint16_t>(), d_sw.as<std::uint16_t>(), sv);
             }
-            if (turbo || taps || !lin.try_gated(i, LinearKind::fc2, d_sw.as<std::uint16_t>(), S, x, mr, mod_ptr[5], sv)) {
+            if (turbo || inspect_taps || !lin.try_gated(i, LinearKind::fc2, d_sw.as<std::uint16_t>(), S, x, mr, mod_ptr[5], sv)) {
                 lin.run(i, LinearKind::fc2, d_sw.as<std::uint16_t>(), S, o, sv);
                 // step LoRAs: the run-time fc2 branch right after the int8 fc2 GEMM, before the gated residual
                 if (turbo && turbo->has_fc2()) turbo->device().apply(lv::Site::kFc2, i, d_sw.as<std::uint16_t>(), kFfn, S, o, kHidden, s);

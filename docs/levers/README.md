@@ -895,7 +895,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_TIER_HITS_FIRST` | flag | off | exact | `docs/engine/cuda-backend.md` |
 | `STRIX_DS41_TIER_REVERT_UNUSED` | flag | off | exact | `docs/models/deepseek-v4.1/rtx-standalone.md` |
 | `STRIX_DS41_TOUCH_BATCH` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
-| `STRIX_DS41_TP_DOWN` | text | site | unclassified | `docs/decisions/decision-register.md` |
+| `STRIX_DS41_TP_DOWN` | text | site | exact | `docs/decisions/decision-register.md` |
 | `STRIX_DS41_TP_DOWN_FORM` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_TP_DOWN_MAX_ROWS` | number | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_TRELLIS` | text | site | unclassified | `docs/deployment.es.md` |
@@ -1376,6 +1376,7 @@ Removal candidates, not proven dead.
 | `STRIX_H3_CUDA_VAE_RESIDUAL_RMS` | flag | off | unclassified | `docs/models/minimax-h3/README.md` |
 | `STRIX_H3_DEVICE_EULER` | flag | off | unclassified | `docs/models/minimax-h3/decoder-schedules.md` |
 | `STRIX_H3_DIRECT_VT` | flag | off | unclassified | `docs/models/minimax-h3/decoder-schedules.md` |
+| `STRIX_H3_FUSE_RESIDUAL` | flag | off | unclassified | `docs/models/minimax-h3/decoder-schedules.md` |
 | `STRIX_H3_GEMM_BN` | choice | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_H3_GEMM_QUANT_FAST` | text | site | unclassified | `docs/models/minimax-h3/README.md` |
 | `STRIX_H3_GEMM_RASTER_M` | text | site | unclassified | **UNDOCUMENTED** |
@@ -2040,6 +2041,8 @@ Removal candidates, not proven dead.
 | `STRIX_MUSE_MLP_IU4A4` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_MUSE_PREFILL_ALIGNED_BODY` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_MUSE_PREFILL_TILE` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_NANO_A4_FROM_BF16` | flag | off | unclassified | `docs/toggles.md` |
+| `STRIX_NANO_A4_SKIP_ROUTER` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_ATTN_SCALAR` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_B17_FULLHIT16` | flag | off | exact | `docs/toggles.md` |
 | `STRIX_NANO_B17_WAVE32` | flag | off | exact | `docs/toggles.md` |
@@ -2976,5 +2979,9 @@ Removal candidates, not proven dead.
 | `STRIX_WINDOW_TIMING` | text | site | diagnostic | `docs/getting-started/engine-reference.md` |
 | `STRIX_WMMA_PREFILL_PANEL` | choice | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_WMMA_PREFILL_PANEL_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
+| `STRIX_XPORT_DECODE_EAGER` | text | site | profile | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_XPORT_SMALL_SPIN` | text | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_XPORT_SPLIT_ROWS` | text | site | profile | **UNDOCUMENTED** |
+| `STRIX_XPORT_STAGING_SLOTS` | text | site | operational | **UNDOCUMENTED** |
+| `STRIX_XPORT_TIMED_WAIT` | flag | off | diagnostic | `docs/models/minimax-m3.1/README.es.md` |
+| `STRIX_XPORT_TRACE` | flag | off | diagnostic | `docs/models/glm-5.3/README.es.md` |

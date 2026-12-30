@@ -74,8 +74,13 @@ static_assert(kSplitBlock == 64);
 
 // Per-family lever row (same switch for every family; the crossover is each family's ABAB receipt).
 [[nodiscard]] constexpr lever::Decl split_frame_decl(std::string_view name, std::uint64_t crossover_rows, std::string_view source) {
-    return lever::Decl{.name = name, .env = "STRIX_XPORT_SPLIT_ROWS", .exactness = lever::Exactness::bitwise, .default_on = false,
-                       .regime = lever::Regime{lever::Axis::rows, crossover_rows, false, true}, .conflicts = {}, .source = source};
+    return lever::Decl{.name = name,
+                       .env = "STRIX_XPORT_SPLIT_ROWS",
+                       .exactness = lever::Exactness::bitwise,
+                       .default_on = false,
+                       .regime = lever::Regime{lever::Axis::rows, crossover_rows, false, true},
+                       .conflicts = {},
+                       .source = source};
 }
 
 // Resolved once (family defaults resolver, the same call for CLI and serve); on(rows) per step.

@@ -547,9 +547,21 @@ SessionAssets load_cuda_service(const Options& options, const PackFacts& pack) {
     const auto tier = options.profile.profile.value_or(::strix::profile::Name::standard);
     const bool exact = (tier == ::strix::profile::Name::standard);
 
-    if (!decode.speculation.enabled && !options.dfly.empty() && options.dfly != "off")
+    const bool explicit_dfly = !options.dfly.empty() && options.dfly != "off";
+    if (!decode.speculation.enabled && explicit_dfly)
         throw std::invalid_argument("--dfly needs speculative decode");
 
+    const bool spec_disabled_for_slots = decode.speculation.enabled && options.slots > 1U;
+    if (spec_disabled_for_slots) {
+        // Intentional gate: Hy4CudaForward::forward_cohort() executes 1 token per active slot without
+        // multi-row per-slot verify/rollback, and forward_rows()/dfly_block() operate on slot 0 only.
+        std::cerr << "hy4 cuda serve warning: speculative decode disabled"
+                  << (explicit_dfly ? " (ignoring --dfly " + options.dfly + ")" : "")
+                  << " because --slots " << options.slots
+                  << " > 1: CUDA multi-slot forward_cohort executes 1 token per active slot without "
+                     "multi-row verify/rollback (use --slots 1 for DFly2/lookup speculation, or pass "
+                     "--no-mtp / STRIX_MTP=0 for plain multi-slot decode without this warning)\n";
+    }
     const bool speculative = decode.speculation.enabled && options.slots == 1U;
 
     cb::ForwardOptions fwd_opts{};
@@ -647,7 +659,9 @@ SessionAssets load_cuda_service(const Options& options, const PackFacts& pack) {
 
     std::cerr << "hy4 cuda serve device=" << device << " (" << prop.name << " sm_" << prop.major << prop.minor
               << ") slots=" << state->forward.slots() << " ctx=" << state->forward.context()
-              << " speculation=" << (speculative ? (state->forward.has_dfly() ? "dfly+lookup" : "lookup") : "off")
+              << " speculation="
+              << (speculative ? (state->forward.has_dfly() ? "dfly+lookup" : "lookup")
+                              : (spec_disabled_for_slots ? "off (disabled: slots>1)" : "off"))
               << '\n';
 
     SessionAssets assets;

@@ -128,9 +128,9 @@ inline constexpr std::array<strix::profile::Lever, 14> profile_table{{
     strix::xport::exchange_format_lever(),
     // Prefill only: router product of the listed MoE layers on the FP16 WMMA core; sigmoid, bias and selection unchanged.
     // fast: member of mm-fast-pf-v2 (see msa_flash); TURBO nests FAST (empty cell).
-    {.name = "router_wmma", .env = "STRIX_MM_PF_ROUTER_WMMA", .option = "", .value = {"", "1", "", ""}, .builtin = "0",
-     .kind = strix::profile::Kind::bit_changing, .ready = {true, true, true, false}, .runnable = {true, true, true, false},
-     .target = "", .off = "0",
+    {.name = "router_wmma", .env = "STRIX_MM_PF_ROUTER_WMMA", .option = "",
+     .value = {"", "1", "", ""}, .builtin = "0", .kind = strix::profile::Kind::bit_changing,
+     .ready = {true, true, true, false}, .runnable = {true, true, true, false}, .target = "", .off = "0",
      .source = "mm-pf-router-wmma-v1, bundle mm-fast-pf-v2 (gate PASS 8K KL 0.0020 and 32K with the bundle)",
      .native_option = false, .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
      .identity = {{{"0", "v1"}, {"1", "v1"}}}},

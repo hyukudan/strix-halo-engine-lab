@@ -12,343 +12,520 @@ constexpr bool contains(std::string_view haystack, std::string_view needle) noex
 }
 
 // ---------------------------------------------------------------------------
-// 1. Registry completeness & validation checks (compile-time)
+// Checkpoint ArtifactFormats (separated from ModelGeometry — D5)
 // ---------------------------------------------------------------------------
-static_assert(builtin_descriptors().size() == 5U);
-static_assert(validate_descriptor(kNano95B).ok());
-static_assert(validate_descriptor(kFlash422B).ok());
-static_assert(validate_descriptor(kDeepSeekV41).ok());
-static_assert(validate_descriptor(kQwen35_27B).ok());
-static_assert(validate_descriptor(kKimi32FlashFixture).ok());
+inline constexpr ArtifactFormats kNanoIu4B17Formats{
+    .dense_weights = QuantFormat::iu4_g64_soa,
+    .expert_weights = QuantFormat::mxfp4_b17,
+    .lm_head = QuantFormat::iu4_g64_soa,
+    .kv_cache = QuantFormat::fp8_e4m3,
+};
 
-static_assert(find_builtin_descriptor("nemochonk_nano_95b") == &kBuiltinDescriptors[0]);
-static_assert(find_builtin_descriptor("nano-95b") == &kBuiltinDescriptors[0]);
-static_assert(find_builtin_descriptor("nemochonk_flash_422b") == &kBuiltinDescriptors[1]);
-static_assert(find_builtin_descriptor("flash-422b") == &kBuiltinDescriptors[1]);
-static_assert(find_builtin_descriptor("deepseek-v4.1-flash") == &kBuiltinDescriptors[2]);
-static_assert(find_builtin_descriptor("ds4.1") == &kBuiltinDescriptors[2]);
-static_assert(find_builtin_descriptor("qwen3.5-27b") == &kBuiltinDescriptors[3]);
-static_assert(find_builtin_descriptor("qwen3.8-27b") == &kBuiltinDescriptors[3]);
-static_assert(find_builtin_descriptor("kimi-3.2-flash-fixture") == &kBuiltinDescriptors[4]);
-static_assert(find_builtin_descriptor("kimi-3.2-flash") == &kBuiltinDescriptors[4]);
-static_assert(find_builtin_descriptor("nonexistent-model") == nullptr);
+// Flash-422B experts are resident planar MXFP4+E8M0, NOT MXFP4 B17 (D2).
+inline constexpr ArtifactFormats kFlashIu4PlanarFormats{
+    .dense_weights = QuantFormat::iu4_g64_soa,
+    .expert_weights = QuantFormat::mxfp4_e8m0_planar,
+    .lm_head = QuantFormat::iu4_g64_soa,
+    .kv_cache = QuantFormat::fp8_e4m3,
+};
 
-// ---------------------------------------------------------------------------
-// 2. Built-in model capability matrices on HIP gfx1151 (Strix Halo)
-// ---------------------------------------------------------------------------
+inline constexpr ArtifactFormats kDs41Q8Iq2Formats{
+    .dense_weights = QuantFormat::q8_0,
+    .expert_weights = QuantFormat::iq2_xxs,
+    .lm_head = QuantFormat::q8_0,
+    .kv_cache = QuantFormat::fp8_e4m3,
+};
 
-// Nano-95B on HIP gfx1151: all 8 common optimizations opt in automatically.
-constexpr auto nano_hip = resolve_common_caps(kNano95B, Backend::hip_gfx1151);
-static_assert(nano_hip.iu4a4_dense);
-static_assert(nano_hip.moe_regw_pf);
-static_assert(nano_hip.dsa_selected_pf);
-static_assert(nano_hip.gdp6);
-static_assert(nano_hip.screen_head_rot);
-static_assert(nano_hip.w2_pair_packed);
-static_assert(nano_hip.hc_row_reduce);
-static_assert(nano_hip.route_combine_512);
-static_assert(nano_hip.route_top10_512);
-static_assert(nano_hip.hc_deferred_rms);
-static_assert(nano_hip.enabled_count() == 8U);
-static_assert(nano_hip.mask() == 0xffU);
-static_assert(nano_hip.screen_head_rot_prefix_bits == 2048U);
-static_assert(nano_hip.w2_pair_width == 768U && nano_hip.w2_pair_mid == 4096U);
-static_assert(nano_hip.gdp6_packed_stride == 24U * 704U);
+inline constexpr ArtifactFormats kQwenIu4Q8HeadFormats{
+    .dense_weights = QuantFormat::iu4_g64_soa,
+    .expert_weights = QuantFormat::none,
+    .lm_head = QuantFormat::q8_0,
+    .kv_cache = QuantFormat::bf16,
+};
 
-// Flash-422B on HIP gfx1151: 7 of 8 opt in; route_combine_512 rejected because latent=1536 != 768
-// (while route_top10_512 still opts in!), and hc_deferred_rms rejected because 5632 % 1024 != 0.
-constexpr auto flash_hip = resolve_common_caps(kFlash422B, Backend::hip_gfx1151);
-static_assert(flash_hip.iu4a4_dense);
-static_assert(flash_hip.moe_regw_pf);
-static_assert(flash_hip.dsa_selected_pf);
-static_assert(flash_hip.gdp6);
-static_assert(flash_hip.screen_head_rot);
-static_assert(flash_hip.w2_pair_packed);
-static_assert(flash_hip.hc_row_reduce);
-static_assert(!flash_hip.route_combine_512);
-static_assert(contains(flash_hip.route_combine_512.refusal, "768"));
-static_assert(flash_hip.route_top10_512);
-static_assert(!flash_hip.hc_deferred_rms);
-static_assert(contains(flash_hip.hc_deferred_rms.refusal, "1024"));
-static_assert(flash_hip.enabled_count() == 7U);
-static_assert(flash_hip.screen_head_rot_prefix_bits == 3744U);
-static_assert(flash_hip.w2_pair_width == 1536U && flash_hip.w2_pair_mid == 7168U);
-static_assert(flash_hip.gdp6_packed_stride == 40U * 704U);
+inline constexpr ArtifactFormats kQwenIu4Iu4HeadFormats{
+    .dense_weights = QuantFormat::iu4_g64_soa,
+    .expert_weights = QuantFormat::none,
+    .lm_head = QuantFormat::iu4_g64_soa,
+    .kv_cache = QuantFormat::bf16,
+};
 
-// DS4.1 on HIP gfx1151: hc_row_reduce opts in (4-stream HC, hidden=5120 % 256 == 0);
-// SwiGLU rejects w2_pair_packed; Q8_0 rejects iu4a4_dense & screen_head_rot;
-// IQ2_XXS rejects moe_regw_pf; head_dim=512 rejects dsa_selected_pf; no GDP; E=384 rejects route_combine_512.
-constexpr auto ds41_hip = resolve_common_caps(kDeepSeekV41, Backend::hip_gfx1151);
-static_assert(!ds41_hip.iu4a4_dense && contains(ds41_hip.iu4a4_dense.refusal, "IU4_G64_SOA"));
-static_assert(!ds41_hip.moe_regw_pf && contains(ds41_hip.moe_regw_pf.refusal, "MXFP4 B17"));
-static_assert(!ds41_hip.dsa_selected_pf && contains(ds41_hip.dsa_selected_pf.refusal, "head_dim == 256"));
-static_assert(!ds41_hip.gdp6 && contains(ds41_hip.gdp6.refusal, "GDP"));
-static_assert(!ds41_hip.screen_head_rot && contains(ds41_hip.screen_head_rot.refusal, "IU4_G64_SOA"));
-static_assert(!ds41_hip.w2_pair_packed && contains(ds41_hip.w2_pair_packed.refusal, "SwiGLU"));
-static_assert(ds41_hip.hc_row_reduce);
-static_assert(!ds41_hip.hc_deferred_rms && contains(ds41_hip.hc_deferred_rms.refusal, "static FP32"));
-static_assert(!ds41_hip.route_combine_512 && contains(ds41_hip.route_combine_512.refusal, "512"));
-static_assert(ds41_hip.enabled_count() == 1U);
+// Synthetic Kimi-3.2-Flash-style test fixture (moved OUT of production registry — D7).
+inline constexpr ModelGeometry kKimi32FlashFixture{
+    .name = "kimi-3.2-flash-fixture",
+    .family = "kimi_fixture",
+    .gguf_architecture = "kimi32",
+    .dense = {
+        .hidden_size = 4096U,
+        .intermediate_size = 12288U,
+        .num_layers = 61U,
+        .vocab_size = 163840U,
+        .max_position_embeddings = 262144U,
+        .ffn_activation = FfnActivation::swiglu,
+        .tied_embeddings = false,
+        .mtp_layers = 1U,
+    },
+    .attention = {
+        .kind = AttentionKind::dsa,
+        .num_heads = 32U,
+        .num_kv_heads = 1U,
+        .head_dim = 256U,
+        .full_attention_layers = 61U,
+        .has_dsa = true,
+        .dsa_topk = 2048U,
+        .dsa_index_heads = 8U,
+        .dsa_index_head_dim = 128U,
+        .dsa_fp8_kv_cache = true,
+        .dsa_fp8_indexer = true,
+    },
+    .gdp = {},
+    .gdn = {},
+    .moe = {
+        .enabled = true,
+        .moe_layers = 60U,
+        .num_experts = 384U,
+        .top_k = 8U,
+        .expert_hidden_dim = 2048U,
+        .expert_latent_dim = 0U,
+        .num_shared_experts = 1U,
+        .shortcut_moe = false,
+        .has_load_balancing_bias = true,
+        .router_scoring = RouterScoring::normalized_sigmoid,
+    },
+    .residual = {
+        .has_hyper_connections = false,
+        .num_streams = 1U,
+        .static_fp32_mix = false,
+    },
+};
 
-// Qwen3.5-27B on HIP gfx1151: iu4a4_dense opts in; dense SwiGLU GDN model cleanly rejects all MoE/DSA/GDP/HC/ROT opts.
-constexpr auto qwen_hip = resolve_common_caps(kQwen35_27B, Backend::hip_gfx1151);
-static_assert(qwen_hip.iu4a4_dense);
-static_assert(!qwen_hip.moe_regw_pf && contains(qwen_hip.moe_regw_pf.refusal, "MoE"));
-static_assert(!qwen_hip.dsa_selected_pf && contains(qwen_hip.dsa_selected_pf.refusal, "DSA"));
-static_assert(!qwen_hip.gdp6 && contains(qwen_hip.gdp6.refusal, "GDP"));
-static_assert(!qwen_hip.screen_head_rot && contains(qwen_hip.screen_head_rot.refusal, "IU4_G64_SOA"));
-static_assert(!qwen_hip.w2_pair_packed && contains(qwen_hip.w2_pair_packed.refusal, "MoE"));
-static_assert(!qwen_hip.hc_row_reduce && contains(qwen_hip.hc_row_reduce.refusal, "hyper-connection"));
-static_assert(!qwen_hip.route_combine_512 && contains(qwen_hip.route_combine_512.refusal, "MoE"));
-static_assert(qwen_hip.enabled_count() == 1U);
+inline constexpr ArtifactFormats kKimiFixtureFormats{
+    .dense_weights = QuantFormat::iu4_g64_soa,
+    .expert_weights = QuantFormat::mxfp4_b17,
+    .lm_head = QuantFormat::iu4_g64_soa,
+    .kv_cache = QuantFormat::fp8_e4m3,
+};
 
-// Kimi-3.2-Flash-style MoE test fixture on HIP gfx1151: data-only onboarding automatically opts into
-// iu4a4_dense, moe_regw_pf, dsa_selected_pf, and screen_head_rot; cleanly rejects gdp6, w2_pair_packed (SwiGLU!),
-// hc_row_reduce, and route_combine_512.
-constexpr auto kimi_hip = resolve_common_caps(kKimi32FlashFixture, Backend::hip_gfx1151);
-static_assert(kimi_hip.iu4a4_dense);
-static_assert(kimi_hip.moe_regw_pf);
-static_assert(kimi_hip.dsa_selected_pf);
-static_assert(!kimi_hip.gdp6 && contains(kimi_hip.gdp6.refusal, "GDP"));
-static_assert(kimi_hip.screen_head_rot);
-static_assert(kimi_hip.screen_head_rot_prefix_bits == 2720U);
-static_assert(!kimi_hip.w2_pair_packed && contains(kimi_hip.w2_pair_packed.refusal, "SwiGLU"));
-static_assert(!kimi_hip.hc_row_reduce && contains(kimi_hip.hc_row_reduce.refusal, "hyper-connection"));
-static_assert(!kimi_hip.route_combine_512 && contains(kimi_hip.route_combine_512.refusal, "512"));
-static_assert(kimi_hip.enabled_count() == 4U);
+constexpr QualificationPolicy make_all_qualified_policy() noexcept {
+    const auto q = CapReceipt::qualified_with("unit-test-receipt");
+    return {q, q, q, q, q, q, q, q, q, q};
+}
 
-// ---------------------------------------------------------------------------
-// 3. Backend differentiation (CUDA sm_120, HIP RDNA3/CDNA3, CPU)
-// ---------------------------------------------------------------------------
-
-// Nano-95B on CUDA sm_120: gdp6 (iu4_gdp6), screen_head_rot (CUDA sm_120a), and w2_pair_packed opt in;
-// HIP-RDNA-only kernels are cleanly rejected.
-constexpr auto nano_cuda = resolve_common_caps(kNano95B, Backend::cuda_sm120);
-static_assert(!nano_cuda.iu4a4_dense && contains(nano_cuda.iu4a4_dense.refusal, "RDNA"));
-static_assert(!nano_cuda.moe_regw_pf && contains(nano_cuda.moe_regw_pf.refusal, "HIP RDNA"));
-static_assert(!nano_cuda.dsa_selected_pf && contains(nano_cuda.dsa_selected_pf.refusal, "gfx1151"));
-static_assert(nano_cuda.gdp6);
-static_assert(nano_cuda.screen_head_rot && nano_cuda.screen_head_rot_prefix_bits == 2048U);
-static_assert(nano_cuda.w2_pair_packed);
-static_assert(!nano_cuda.hc_row_reduce && contains(nano_cuda.hc_row_reduce.refusal, "HIP RDNA"));
-static_assert(!nano_cuda.route_combine_512 && contains(nano_cuda.route_combine_512.refusal, "HIP RDNA"));
-static_assert(nano_cuda.enabled_count() == 3U);
-
-// Flash-422B on CUDA sm_120: gdp6, screen_head_rot, w2_pair_packed opt in.
-constexpr auto flash_cuda = resolve_common_caps(kFlash422B, Backend::cuda_sm120);
-static_assert(flash_cuda.gdp6 && flash_cuda.screen_head_rot && flash_cuda.w2_pair_packed);
-static_assert(flash_cuda.enabled_count() == 3U);
-
-// Kimi-3.2-Flash fixture on CUDA sm_120: screen_head_rot opts in; SwiGLU still rejects w2_pair_packed.
-constexpr auto kimi_cuda = resolve_common_caps(kKimi32FlashFixture, Backend::cuda_sm120);
-static_assert(kimi_cuda.screen_head_rot);
-static_assert(!kimi_cuda.w2_pair_packed && contains(kimi_cuda.w2_pair_packed.refusal, "SwiGLU"));
-static_assert(kimi_cuda.enabled_count() == 1U);
-
-// Nano-95B on HIP RDNA3: dsa_selected_pf requires gfx1151 specifically; other 7 opt in.
-constexpr auto nano_rdna3 = resolve_common_caps(kNano95B, Backend::hip_rdna3);
-static_assert(!nano_rdna3.dsa_selected_pf && contains(nano_rdna3.dsa_selected_pf.refusal, "gfx1151"));
-static_assert(nano_rdna3.iu4a4_dense && nano_rdna3.moe_regw_pf && nano_rdna3.gdp6 &&
-              nano_rdna3.screen_head_rot && nano_rdna3.w2_pair_packed &&
-              nano_rdna3.hc_row_reduce && nano_rdna3.route_combine_512);
-static_assert(nano_rdna3.enabled_count() == 7U);
-
-// CDNA3 (wave64) and CPU reject all wave32 / GPU-only optimizations.
-constexpr auto nano_cdna3 = resolve_common_caps(kNano95B, Backend::hip_cdna3);
-static_assert(nano_cdna3.enabled_count() == 0U && nano_cdna3.mask() == 0U);
-constexpr auto nano_cpu = resolve_common_caps(kNano95B, Backend::cpu);
-static_assert(nano_cpu.enabled_count() == 0U && nano_cpu.mask() == 0U);
+constexpr RuntimeShape rt_on(Backend backend, std::uint32_t world = 1U, ProfileTier tier = ProfileTier::exact) noexcept {
+    return RuntimeShape{
+        .backend = backend,
+        .world_size = world,
+        .tier = tier,
+    };
+}
 
 // ---------------------------------------------------------------------------
-// 4. Data-driven independence & targeted negative rejection tests
+// 1. Production registry checks (D7: no synthetic Kimi fixture in production!)
+// ---------------------------------------------------------------------------
+static_assert(builtin_geometries().size() == 4U);
+static_assert(validate_geometry(kNano95B).ok);
+static_assert(validate_geometry(kFlash422B).ok);
+static_assert(validate_geometry(kDeepSeekV41).ok);
+static_assert(validate_geometry(kQwen35_27B).ok);
+static_assert(validate_geometry(kKimi32FlashFixture).ok);
+
+static_assert(find_builtin_geometry("nemochonk_nano_95b") == &kBuiltinGeometries[0]);
+static_assert(find_builtin_geometry("nano-95b") == &kBuiltinGeometries[0]);
+static_assert(find_builtin_geometry("nemochonk_flash_422b") == &kBuiltinGeometries[1]);
+static_assert(find_builtin_geometry("flash-422b") == &kBuiltinGeometries[1]);
+static_assert(find_builtin_geometry("deepseek-v4.1-flash") == &kBuiltinGeometries[2]);
+static_assert(find_builtin_geometry("ds4.1") == &kBuiltinGeometries[2]);
+static_assert(find_builtin_geometry("qwen3.5-27b") == &kBuiltinGeometries[3]);
+static_assert(find_builtin_geometry("qwen3.8-27b") == &kBuiltinGeometries[3]);
+static_assert(find_builtin_geometry("kimi-3.2-flash") == nullptr);
+static_assert(find_builtin_geometry("kimi-3.2-flash-fixture") == nullptr);
+static_assert(find_builtin_geometry("nonexistent-model") == nullptr);
+
+// ---------------------------------------------------------------------------
+// 2. Built-in models on HIP gfx1151 — D1, D2, D3, D4, D5, D6, D9
 // ---------------------------------------------------------------------------
 
-// Proof that name/family/gguf_architecture have ZERO effect on capability resolution.
-constexpr ModelDescriptor make_renamed_kimi() {
+// Nano-95B on HIP gfx1151 (world=1): all 8 eligible; with empty QualificationPolicy,
+// 0 qualified and 0 selected (D6: shape fit is never conflated with enabled!).
+constexpr auto nano_hip_w1_unqual = resolve_common_caps(kNano95B, kNanoIu4B17Formats, rt_on(Backend::hip_gfx1151, 1U, ProfileTier::turbo));
+static_assert(nano_hip_w1_unqual.eligible_count() == 8U);
+static_assert(nano_hip_w1_unqual.eligible_mask() == 0xffU);
+static_assert(nano_hip_w1_unqual.qualified_count() == 0U);
+static_assert(nano_hip_w1_unqual.selected_count() == 0U);
+static_assert(nano_hip_w1_unqual.screen_head_rot_prefix_bits == 2048U);
+static_assert(nano_hip_w1_unqual.screen_head_rot_local_rows == 262144U);
+static_assert(nano_hip_w1_unqual.dsa_selected_pf_local_heads == 16U);
+static_assert(nano_hip_w1_unqual.w2_pair_width == 768U && nano_hip_w1_unqual.w2_pair_mid == 4096U);
+static_assert(nano_hip_w1_unqual.gdp6_local_heads == 24U && nano_hip_w1_unqual.gdp6_packed_stride == 24U * 704U);
+
+// Nano-95B on HIP gfx1151 (world=2):
+// - D1: dsa_selected_pf REFUSED (16/2 = 8 local heads != 16)
+// - D2: moe_regw_pf REFUSED (ep_world = 2 != 1)
+// - D9: gdp6 ADMITTED (24/2 = 12 in {12, 20, 24, 40})
+// - D4/D9: screen_head_rot ADMITTED (local_rows = 131072 % 16 == 0, prefix = 2048)
+constexpr auto nano_hip_w2 = resolve_common_caps(kNano95B, kNanoIu4B17Formats, rt_on(Backend::hip_gfx1151, 2U, ProfileTier::turbo));
+static_assert(!nano_hip_w2.dsa_selected_pf.eligible && contains(nano_hip_w2.dsa_selected_pf.eligible.reason, "local_heads == 16"));
+static_assert(!nano_hip_w2.moe_regw_pf.eligible && contains(nano_hip_w2.moe_regw_pf.eligible.reason, "EP world_size == 1"));
+static_assert(nano_hip_w2.gdp6.eligible && nano_hip_w2.gdp6_local_heads == 12U && nano_hip_w2.gdp6_packed_stride == 12U * 704U);
+static_assert(nano_hip_w2.screen_head_rot.eligible && nano_hip_w2.screen_head_rot_local_rows == 131072U &&
+              nano_hip_w2.screen_head_rot_prefix_bits == 2048U);
+static_assert(nano_hip_w2.eligible_count() == 6U);
+
+// Nano-95B with window_ring (world_size=2, ep_world_size=1): moe_regw_pf admits EP world=1, while dsa_selected_pf still refuses 8 local heads!
+constexpr auto nano_hip_ring = resolve_common_caps(
+    kNano95B, kNanoIu4B17Formats,
+    RuntimeShape{.backend = Backend::hip_gfx1151, .world_size = 2U, .ep_world_size = 1U, .tier = ProfileTier::fast});
+static_assert(nano_hip_ring.moe_regw_pf.eligible);
+static_assert(!nano_hip_ring.dsa_selected_pf.eligible);
+
+// Flash-422B on HIP gfx1151 at world=1:
+// - D1: dsa_selected_pf REFUSED (32 local heads != 16!)
+// - D2: moe_regw_pf REFUSED (mxfp4_e8m0_planar != mxfp4_b17!)
+// - D4: screen_head_rot_prefix_bits == 2048 (matching flash_screen_head_bind.hpp, NOT 3744!)
+// - D9: gdp6 ADMITTED (40 heads in {12, 20, 24, 40})
+// - w2_pair_packed ADMITTED (planar MXFP4+E8M0 packs via flash_w2_pair_sparse::pack_planar)
+// - route_combine_512 REFUSED (latent=1536 != 768), route_top10_512 ADMITTED
+constexpr auto flash_hip_w1 = resolve_common_caps(kFlash422B, kFlashIu4PlanarFormats, rt_on(Backend::hip_gfx1151, 1U, ProfileTier::turbo));
+static_assert(flash_hip_w1.iu4a4_dense.eligible);
+static_assert(!flash_hip_w1.moe_regw_pf.eligible && contains(flash_hip_w1.moe_regw_pf.eligible.reason, "MXFP4 B17"));
+static_assert(!flash_hip_w1.dsa_selected_pf.eligible && contains(flash_hip_w1.dsa_selected_pf.eligible.reason, "local_heads == 16"));
+static_assert(flash_hip_w1.gdp6.eligible && flash_hip_w1.gdp6_local_heads == 40U && flash_hip_w1.gdp6_packed_stride == 40U * 704U);
+static_assert(flash_hip_w1.screen_head_rot.eligible && flash_hip_w1.screen_head_rot_prefix_bits == 2048U);
+static_assert(flash_hip_w1.w2_pair_packed.eligible && flash_hip_w1.w2_pair_width == 1536U && flash_hip_w1.w2_pair_mid == 7168U);
+static_assert(flash_hip_w1.hc_row_reduce.eligible && !flash_hip_w1.hc_deferred_rms.eligible);
+static_assert(!flash_hip_w1.route_combine_512.eligible && flash_hip_w1.route_top10_512.eligible);
+static_assert(flash_hip_w1.eligible_count() == 5U);
+
+// Flash-422B on HIP gfx1151 at world=2 (TP2/EP2):
+// - D1: dsa_selected_pf ADMITTED (32/2 = 16 local heads!)
+// - D2: moe_regw_pf still REFUSED (planar experts + EP world=2)
+// - D9: gdp6 ADMITTED (40/2 = 20 local heads in {12, 20, 24, 40})
+// - D4/D9: screen_head_rot ADMITTED (131072 local rows, prefix = 2048)
+constexpr auto flash_hip_w2 = resolve_common_caps(kFlash422B, kFlashIu4PlanarFormats, rt_on(Backend::hip_gfx1151, 2U, ProfileTier::turbo));
+static_assert(flash_hip_w2.dsa_selected_pf.eligible && flash_hip_w2.dsa_selected_pf_local_heads == 16U);
+static_assert(!flash_hip_w2.moe_regw_pf.eligible);
+static_assert(flash_hip_w2.gdp6.eligible && flash_hip_w2.gdp6_local_heads == 20U && flash_hip_w2.gdp6_packed_stride == 20U * 704U);
+static_assert(flash_hip_w2.screen_head_rot.eligible && flash_hip_w2.screen_head_rot_prefix_bits == 2048U &&
+              flash_hip_w2.screen_head_rot_local_rows == 131072U);
+static_assert(flash_hip_w2.eligible_count() == 6U);
+
+// Flash-422B at world=4: dsa_selected_pf refused (8 != 16) and gdp6 refused (10 not in {12, 20, 24, 40}).
+constexpr auto flash_hip_w4 = resolve_common_caps(kFlash422B, kFlashIu4PlanarFormats, rt_on(Backend::hip_gfx1151, 4U, ProfileTier::turbo));
+static_assert(!flash_hip_w4.dsa_selected_pf.eligible);
+static_assert(!flash_hip_w4.gdp6.eligible && contains(flash_hip_w4.gdp6.eligible.reason, "{12, 20, 24, 40}"));
+
+// DeepSeek-V4.1-Flash on HIP gfx1151: only hc_row_reduce eligible.
+constexpr auto ds41_hip = resolve_common_caps(kDeepSeekV41, kDs41Q8Iq2Formats, rt_on(Backend::hip_gfx1151));
+static_assert(!ds41_hip.iu4a4_dense.eligible && contains(ds41_hip.iu4a4_dense.eligible.reason, "IU4_G64_SOA"));
+static_assert(!ds41_hip.moe_regw_pf.eligible && contains(ds41_hip.moe_regw_pf.eligible.reason, "MXFP4 B17"));
+static_assert(!ds41_hip.dsa_selected_pf.eligible && contains(ds41_hip.dsa_selected_pf.eligible.reason, "head_dim == 256"));
+static_assert(!ds41_hip.gdp6.eligible && contains(ds41_hip.gdp6.eligible.reason, "GDP"));
+static_assert(!ds41_hip.screen_head_rot.eligible && contains(ds41_hip.screen_head_rot.eligible.reason, "IU4_G64_SOA"));
+static_assert(!ds41_hip.w2_pair_packed.eligible && contains(ds41_hip.w2_pair_packed.eligible.reason, "SwiGLU"));
+static_assert(ds41_hip.hc_row_reduce.eligible && !ds41_hip.hc_deferred_rms.eligible);
+static_assert(!ds41_hip.route_combine_512.eligible && contains(ds41_hip.route_combine_512.eligible.reason, "512"));
+static_assert(ds41_hip.eligible_count() == 1U);
+
+// Qwen3.5-27B on HIP gfx1151 — D4, D5, D6:
+// Same ModelGeometry with TWO different ArtifactFormats:
+//   (a) Q8_0 head checkpoint -> ROT refused; iu4a4_dense eligible
+//   (b) IU4 head checkpoint  -> BOTH iu4a4_dense and screen_head_rot (prefix=2048!) eligible
+constexpr auto qwen_q8_head = resolve_common_caps(kQwen35_27B, kQwenIu4Q8HeadFormats, rt_on(Backend::hip_gfx1151));
+static_assert(qwen_q8_head.iu4a4_dense.eligible);
+static_assert(!qwen_q8_head.screen_head_rot.eligible && contains(qwen_q8_head.screen_head_rot.eligible.reason, "IU4_G64_SOA"));
+static_assert(qwen_q8_head.eligible_count() == 1U);
+
+constexpr QualificationPolicy kQwenHipPolicy{
+    // Matches include/strix/profiles/qwen_dense_hip.hpp: a4w4_layers ready=false, runnable=false
+    .iu4a4_dense = CapReceipt::unqualified_blocked("profiles/qwen_dense_hip.hpp: a4w4_layers ready=false, runnable=false"),
+    // Matches include/strix/qwen35/screen_head_rot_bind.hpp: pending TURBO calibration, runnable under opt-in
+    .screen_head_rot = CapReceipt::pending_runnable("qwen35/screen_head_rot_bind.hpp: pending sigma calibration"),
+};
+
+// Under FAST with allow_pending=true: iu4a4_dense is eligible, NOT qualified, NOT selected (runnable=false!).
+// screen_head_rot is eligible, NOT qualified, NOT selected (forbidden outside TURBO!).
+constexpr auto qwen_iu4_fast = resolve_common_caps(
+    kQwen35_27B, kQwenIu4Iu4HeadFormats,
+    RuntimeShape{.backend = Backend::hip_gfx1151, .world_size = 1U, .tier = ProfileTier::fast, .allow_pending = true},
+    kQwenHipPolicy);
+static_assert(qwen_iu4_fast.iu4a4_dense.eligible && !qwen_iu4_fast.iu4a4_dense.qualified && !qwen_iu4_fast.iu4a4_dense.selected);
+static_assert(contains(qwen_iu4_fast.iu4a4_dense.selected.reason, "not runnable"));
+static_assert(qwen_iu4_fast.screen_head_rot.eligible && !qwen_iu4_fast.screen_head_rot.qualified && !qwen_iu4_fast.screen_head_rot.selected);
+static_assert(qwen_iu4_fast.screen_head_rot_prefix_bits == 2048U);
+static_assert(contains(qwen_iu4_fast.screen_head_rot.selected.reason, "ProfileTier::turbo"));
+static_assert(qwen_iu4_fast.eligible_count() == 2U && qwen_iu4_fast.qualified_count() == 0U && qwen_iu4_fast.selected_count() == 0U);
+
+// Under TURBO with allow_pending=true, concurrency=1: screen_head_rot is eligible, NOT qualified, selected (pending override);
+// iu4a4_dense remains NOT selected because runnable=false.
+constexpr auto qwen_iu4_turbo_pending = resolve_common_caps(
+    kQwen35_27B, kQwenIu4Iu4HeadFormats,
+    RuntimeShape{.backend = Backend::hip_gfx1151, .world_size = 1U, .tier = ProfileTier::turbo, .allow_pending = true},
+    kQwenHipPolicy);
+static_assert(qwen_iu4_turbo_pending.screen_head_rot.eligible && !qwen_iu4_turbo_pending.screen_head_rot.qualified &&
+              qwen_iu4_turbo_pending.screen_head_rot.selected);
+static_assert(!qwen_iu4_turbo_pending.iu4a4_dense.selected);
+
+// Under TURBO without allow_pending: screen_head_rot is eligible, NOT qualified, NOT selected.
+constexpr auto qwen_iu4_turbo_strict = resolve_common_caps(
+    kQwen35_27B, kQwenIu4Iu4HeadFormats,
+    RuntimeShape{.backend = Backend::hip_gfx1151, .world_size = 1U, .tier = ProfileTier::turbo, .allow_pending = false},
+    kQwenHipPolicy);
+static_assert(qwen_iu4_turbo_strict.screen_head_rot.eligible && !qwen_iu4_turbo_strict.screen_head_rot.selected);
+
+// ---------------------------------------------------------------------------
+// 3. D6 Tier / concurrency / draft / opt-out separation checks
+// ---------------------------------------------------------------------------
+constexpr auto kAllQual = make_all_qualified_policy();
+
+// Under EXACT: all 8 eligible & qualified on Nano gfx1151, but ONLY the 4 EXACT-class caps are selected!
+// iu4a4_dense (FAST), moe_regw_pf (FAST), dsa_selected_pf (FAST), screen_head_rot (TURBO) are REFUSED under EXACT.
+constexpr auto nano_exact = resolve_common_caps(
+    kNano95B, kNanoIu4B17Formats, rt_on(Backend::hip_gfx1151, 1U, ProfileTier::exact), kAllQual);
+static_assert(nano_exact.eligible_count() == 8U && nano_exact.qualified_count() == 8U);
+static_assert(nano_exact.selected_count() == 4U);
+static_assert(!nano_exact.iu4a4_dense.selected && contains(nano_exact.iu4a4_dense.selected.reason, "EXACT"));
+static_assert(!nano_exact.moe_regw_pf.selected && contains(nano_exact.moe_regw_pf.selected.reason, "EXACT"));
+static_assert(!nano_exact.dsa_selected_pf.selected && contains(nano_exact.dsa_selected_pf.selected.reason, "EXACT"));
+static_assert(!nano_exact.screen_head_rot.selected && contains(nano_exact.screen_head_rot.selected.reason, "ProfileTier::turbo"));
+static_assert(nano_exact.gdp6.selected && nano_exact.w2_pair_packed.selected &&
+              nano_exact.hc_row_reduce.selected && nano_exact.route_combine_512.selected);
+
+// Under FAST: 7 of 8 selected; ROT still refused because it is TURBO-only!
+constexpr auto nano_fast = resolve_common_caps(
+    kNano95B, kNanoIu4B17Formats, rt_on(Backend::hip_gfx1151, 1U, ProfileTier::fast), kAllQual);
+static_assert(nano_fast.selected_count() == 7U);
+static_assert(nano_fast.iu4a4_dense.selected && nano_fast.moe_regw_pf.selected && nano_fast.dsa_selected_pf.selected);
+static_assert(!nano_fast.screen_head_rot.selected);
+
+// Under TURBO (concurrency=1, drafts=0): all 8 selected!
+constexpr auto nano_turbo = resolve_common_caps(
+    kNano95B, kNanoIu4B17Formats, rt_on(Backend::hip_gfx1151, 1U, ProfileTier::turbo), kAllQual);
+static_assert(nano_turbo.selected_count() == 8U && nano_turbo.selected_mask() == 0xffU);
+
+// Under TURBO with concurrency=2: ROT and dsa_selected_pf stay eligible & qualified, but NOT selected!
+constexpr auto nano_turbo_c2 = resolve_common_caps(
+    kNano95B, kNanoIu4B17Formats,
+    RuntimeShape{.backend = Backend::hip_gfx1151, .world_size = 1U, .concurrency = 2U, .tier = ProfileTier::turbo},
+    kAllQual);
+static_assert(nano_turbo_c2.screen_head_rot.eligible && nano_turbo_c2.screen_head_rot.qualified &&
+              !nano_turbo_c2.screen_head_rot.selected && contains(nano_turbo_c2.screen_head_rot.selected.reason, "concurrency == 1"));
+static_assert(nano_turbo_c2.dsa_selected_pf.eligible && nano_turbo_c2.dsa_selected_pf.qualified &&
+              !nano_turbo_c2.dsa_selected_pf.selected && contains(nano_turbo_c2.dsa_selected_pf.selected.reason, "concurrency == 1"));
+
+// Under TURBO with draft_rows=2 or external_head=true: ROT stays eligible & qualified, NOT selected!
+constexpr auto nano_turbo_d2 = resolve_common_caps(
+    kNano95B, kNanoIu4B17Formats,
+    RuntimeShape{.backend = Backend::hip_gfx1151, .world_size = 1U, .draft_rows = 2U, .tier = ProfileTier::turbo},
+    kAllQual);
+static_assert(nano_turbo_d2.screen_head_rot.eligible && !nano_turbo_d2.screen_head_rot.selected &&
+              contains(nano_turbo_d2.screen_head_rot.selected.reason, "draft_rows <= 1"));
+
+constexpr auto nano_turbo_ext = resolve_common_caps(
+    kNano95B, kNanoIu4B17Formats,
+    RuntimeShape{.backend = Backend::hip_gfx1151, .world_size = 1U, .tier = ProfileTier::turbo, .external_head = true},
+    kAllQual);
+static_assert(nano_turbo_ext.screen_head_rot.eligible && !nano_turbo_ext.screen_head_rot.selected &&
+              contains(nano_turbo_ext.screen_head_rot.selected.reason, "non-external"));
+
+// Explicit opt-in on ROT under EXACT MUST still be refused (statistical exclusion forbidden under EXACT!).
+constexpr QualificationPolicy kRotOptInPolicy{
+    .screen_head_rot = {.qualified = false, .runnable = true, .explicit_opt_in = true, .evidence = "manual opt-in"},
+};
+constexpr auto nano_exact_rot_optin = resolve_common_caps(
+    kNano95B, kNanoIu4B17Formats,
+    RuntimeShape{.backend = Backend::hip_gfx1151, .world_size = 1U, .tier = ProfileTier::exact, .allow_pending = true},
+    kRotOptInPolicy);
+static_assert(nano_exact_rot_optin.screen_head_rot.eligible && !nano_exact_rot_optin.screen_head_rot.selected);
+
+// ---------------------------------------------------------------------------
+// 4. D3 Real backend/target predicates (gfx1151 vs rdna3/rdna4, sm_120 vs sm_89/sm_90)
+// ---------------------------------------------------------------------------
+
+// RDNA3 and RDNA4 MUST refuse moe_regw_pf, dsa_selected_pf, gdp6, and screen_head_rot!
+constexpr auto nano_rdna3 = resolve_common_caps(kNano95B, kNanoIu4B17Formats, rt_on(Backend::hip_rdna3));
+static_assert(!nano_rdna3.moe_regw_pf.eligible && contains(nano_rdna3.moe_regw_pf.eligible.reason, "gfx1151"));
+static_assert(!nano_rdna3.dsa_selected_pf.eligible && contains(nano_rdna3.dsa_selected_pf.eligible.reason, "gfx1151"));
+static_assert(!nano_rdna3.gdp6.eligible && contains(nano_rdna3.gdp6.eligible.reason, "gfx1151"));
+static_assert(!nano_rdna3.screen_head_rot.eligible && contains(nano_rdna3.screen_head_rot.eligible.reason, "gfx1151"));
+static_assert(nano_rdna3.iu4a4_dense.eligible && nano_rdna3.w2_pair_packed.eligible &&
+              nano_rdna3.hc_row_reduce.eligible && nano_rdna3.route_combine_512.eligible);
+static_assert(nano_rdna3.eligible_count() == 4U);
+
+constexpr auto nano_rdna4 = resolve_common_caps(kNano95B, kNanoIu4B17Formats, rt_on(Backend::hip_rdna4));
+static_assert(nano_rdna4.eligible_mask() == nano_rdna3.eligible_mask());
+static_assert(nano_rdna4.eligible_count() == 4U);
+
+// CUDA sm_120 admits gdp6, screen_head_rot, w2_pair_packed (3/8).
+constexpr auto nano_sm120 = resolve_common_caps(kNano95B, kNanoIu4B17Formats, rt_on(Backend::cuda_sm120));
+static_assert(nano_sm120.gdp6.eligible && nano_sm120.screen_head_rot.eligible && nano_sm120.w2_pair_packed.eligible);
+static_assert(nano_sm120.screen_head_rot_prefix_bits == 2048U);
+static_assert(nano_sm120.eligible_count() == 3U);
+
+// CUDA sm_89 and sm_90 MUST refuse screen_head_rot (Nano allows only sm_120)!
+constexpr auto nano_sm89 = resolve_common_caps(kNano95B, kNanoIu4B17Formats, rt_on(Backend::cuda_sm89));
+static_assert(!nano_sm89.screen_head_rot.eligible && contains(nano_sm89.screen_head_rot.eligible.reason, "sm_120"));
+static_assert(nano_sm89.gdp6.eligible && nano_sm89.w2_pair_packed.eligible);
+static_assert(nano_sm89.eligible_count() == 2U);
+
+constexpr auto nano_sm90 = resolve_common_caps(kNano95B, kNanoIu4B17Formats, rt_on(Backend::cuda_sm90));
+static_assert(!nano_sm90.screen_head_rot.eligible && contains(nano_sm90.screen_head_rot.eligible.reason, "sm_120"));
+static_assert(nano_sm90.eligible_count() == 2U);
+
+// CDNA3 (wave64) and CPU reject all 8 optimizations.
+static_assert(resolve_common_caps(kNano95B, kNanoIu4B17Formats, rt_on(Backend::hip_cdna3)).eligible_count() == 0U);
+static_assert(resolve_common_caps(kNano95B, kNanoIu4B17Formats, rt_on(Backend::cpu)).eligible_count() == 0U);
+
+// ---------------------------------------------------------------------------
+// 5. Synthetic Kimi fixture (D1, D4, D7) & name-independence proof
+// ---------------------------------------------------------------------------
+
+// At world=1: Kimi fixture has 32 heads -> dsa_selected_pf REFUSED!
+// moe_regw_pf ADMITTED (B17 + ep_world=1), iu4a4_dense ADMITTED, screen_head_rot ADMITTED (prefix=2048!).
+constexpr auto kimi_w1 = resolve_common_caps(kKimi32FlashFixture, kKimiFixtureFormats, rt_on(Backend::hip_gfx1151, 1U));
+static_assert(kimi_w1.iu4a4_dense.eligible);
+static_assert(kimi_w1.moe_regw_pf.eligible);
+static_assert(!kimi_w1.dsa_selected_pf.eligible && contains(kimi_w1.dsa_selected_pf.eligible.reason, "local_heads == 16"));
+static_assert(kimi_w1.screen_head_rot.eligible && kimi_w1.screen_head_rot_prefix_bits == 2048U);
+static_assert(!kimi_w1.w2_pair_packed.eligible && contains(kimi_w1.w2_pair_packed.eligible.reason, "SwiGLU"));
+static_assert(kimi_w1.eligible_count() == 3U);
+
+// At world=2: dsa_selected_pf ADMITTED (32/2 = 16 local heads), moe_regw_pf REFUSED (ep_world=2 != 1).
+constexpr auto kimi_w2 = resolve_common_caps(kKimi32FlashFixture, kKimiFixtureFormats, rt_on(Backend::hip_gfx1151, 2U));
+static_assert(kimi_w2.dsa_selected_pf.eligible && kimi_w2.dsa_selected_pf_local_heads == 16U);
+static_assert(!kimi_w2.moe_regw_pf.eligible && contains(kimi_w2.moe_regw_pf.eligible.reason, "EP world_size == 1"));
+static_assert(kimi_w2.screen_head_rot.eligible && kimi_w2.screen_head_rot_local_rows == 81920U);
+static_assert(kimi_w2.eligible_count() == 3U);
+
+// Proof that name/family/gguf_architecture have ZERO effect on resolution.
+constexpr ModelGeometry make_renamed_kimi() {
     auto d = kKimi32FlashFixture;
     d.name = "future-model-2027-alpha";
     d.family = "brand_new_family";
     d.gguf_architecture = "unknown_arch";
     return d;
 }
-static_assert(resolve_common_caps(make_renamed_kimi(), Backend::hip_gfx1151) == kimi_hip);
-static_assert(resolve_common_caps(make_renamed_kimi(), Backend::cuda_sm120) == kimi_cuda);
+static_assert(resolve_common_caps(make_renamed_kimi(), kKimiFixtureFormats, rt_on(Backend::hip_gfx1151, 2U)) == kimi_w2);
 
-// Negative test: SwiGLU MUST reject w2_pair_packed even when MoE geometry & MXFP4 B17 match perfectly!
-constexpr ModelDescriptor make_ds41_mxfp4_swiglu() {
-    auto d = kDeepSeekV41;
-    d.moe.expert_hidden_dim = 2048U;
-    d.quant.expert_weights = QuantFormat::mxfp4_b17;
+// ---------------------------------------------------------------------------
+// 6. D9 Real kernel shape limits (accepted & rejected neighbors)
+// ---------------------------------------------------------------------------
+
+// TiledIu4Head rows % 16 == 0 (Opus example: 163841-row vocab MUST be rejected!).
+constexpr ModelGeometry make_kimi_vocab(std::uint32_t vocab) {
+    auto d = kKimi32FlashFixture;
+    d.dense.vocab_size = vocab;
     return d;
 }
-constexpr auto ds41_mxfp4_hip = resolve_common_caps(make_ds41_mxfp4_swiglu(), Backend::hip_gfx1151);
-static_assert(ds41_mxfp4_hip.moe_regw_pf);  // MXFP4 B17 + 2048/5120 % 256 == 0 -> moe_regw_pf opts in!
-static_assert(!ds41_mxfp4_hip.w2_pair_packed);  // SwiGLU MUST reject W2 pair sparsity!
-static_assert(contains(ds41_mxfp4_hip.w2_pair_packed.refusal, "SwiGLU"));
+static_assert(resolve_common_caps(make_kimi_vocab(163840U), kKimiFixtureFormats, rt_on(Backend::hip_gfx1151, 1U)).screen_head_rot.eligible);
+static_assert(!resolve_common_caps(make_kimi_vocab(163841U), kKimiFixtureFormats, rt_on(Backend::hip_gfx1151, 1U)).screen_head_rot.eligible);
+static_assert(contains(resolve_common_caps(make_kimi_vocab(163841U), kKimiFixtureFormats, rt_on(Backend::hip_gfx1151, 1U)).screen_head_rot.eligible.reason, "divisible by 16"));
+static_assert(!resolve_common_caps(make_kimi_vocab(163848U), kKimiFixtureFormats, rt_on(Backend::hip_gfx1151, 1U)).screen_head_rot.eligible);
+static_assert(resolve_common_caps(make_kimi_vocab(163856U), kKimiFixtureFormats, rt_on(Backend::hip_gfx1151, 1U)).screen_head_rot.eligible);
+// Sharded local rows must ALSO be divisible by 16: 163856 / 2 = 81928 (% 16 == 8) -> refused!
+static_assert(!resolve_common_caps(make_kimi_vocab(163856U), kKimiFixtureFormats, rt_on(Backend::hip_gfx1151, 2U)).screen_head_rot.eligible);
 
-// Negative test: GeGLU also rejected by w2_pair_packed; switching Kimi fixture to squared_relu or relu enables it!
-constexpr ModelDescriptor make_kimi_with_act(FfnActivation act) {
+// gdp6 Layout<Heads>::supported() allows ONLY local head counts in {12, 20, 24, 40}.
+constexpr ModelGeometry make_nano_gdp_heads(std::uint32_t heads) {
+    auto d = kNano95B;
+    d.gdp.n_qk_heads = heads;
+    d.gdp.n_v_heads = heads;
+    return d;
+}
+static_assert(resolve_common_caps(make_nano_gdp_heads(12U), kNanoIu4B17Formats, rt_on(Backend::hip_gfx1151)).gdp6.eligible);
+static_assert(resolve_common_caps(make_nano_gdp_heads(20U), kNanoIu4B17Formats, rt_on(Backend::hip_gfx1151)).gdp6.eligible);
+static_assert(resolve_common_caps(make_nano_gdp_heads(24U), kNanoIu4B17Formats, rt_on(Backend::hip_gfx1151)).gdp6.eligible);
+static_assert(resolve_common_caps(make_nano_gdp_heads(40U), kNanoIu4B17Formats, rt_on(Backend::hip_gfx1151)).gdp6.eligible);
+static_assert(!resolve_common_caps(make_nano_gdp_heads(8U),  kNanoIu4B17Formats, rt_on(Backend::hip_gfx1151)).gdp6.eligible);
+static_assert(!resolve_common_caps(make_nano_gdp_heads(11U), kNanoIu4B17Formats, rt_on(Backend::hip_gfx1151)).gdp6.eligible);
+static_assert(!resolve_common_caps(make_nano_gdp_heads(16U), kNanoIu4B17Formats, rt_on(Backend::hip_gfx1151)).gdp6.eligible);
+static_assert(!resolve_common_caps(make_nano_gdp_heads(23U), kNanoIu4B17Formats, rt_on(Backend::hip_gfx1151)).gdp6.eligible);
+static_assert(!resolve_common_caps(make_nano_gdp_heads(32U), kNanoIu4B17Formats, rt_on(Backend::hip_gfx1151)).gdp6.eligible);
+static_assert(!resolve_common_caps(make_nano_gdp_heads(48U), kNanoIu4B17Formats, rt_on(Backend::hip_gfx1151)).gdp6.eligible);
+
+// dsa_selected_pf rejects non-16 local heads, GQA, non-FP8 KV format, or non-256 head_dim.
+constexpr ModelGeometry make_kimi_heads(std::uint32_t heads) {
+    auto d = kKimi32FlashFixture;
+    d.attention.num_heads = heads;
+    return d;
+}
+static_assert(resolve_common_caps(make_kimi_heads(16U), kKimiFixtureFormats, rt_on(Backend::hip_gfx1151, 1U)).dsa_selected_pf.eligible);
+static_assert(!resolve_common_caps(make_kimi_heads(15U), kKimiFixtureFormats, rt_on(Backend::hip_gfx1151, 1U)).dsa_selected_pf.eligible);
+static_assert(!resolve_common_caps(make_kimi_heads(17U), kKimiFixtureFormats, rt_on(Backend::hip_gfx1151, 1U)).dsa_selected_pf.eligible);
+static_assert(!resolve_common_caps(make_kimi_heads(24U), kKimiFixtureFormats, rt_on(Backend::hip_gfx1151, 1U)).dsa_selected_pf.eligible);
+static_assert(!resolve_common_caps(make_kimi_heads(48U), kKimiFixtureFormats, rt_on(Backend::hip_gfx1151, 2U)).dsa_selected_pf.eligible);
+static_assert(resolve_common_caps(make_kimi_heads(48U), kKimiFixtureFormats, rt_on(Backend::hip_gfx1151, 3U)).dsa_selected_pf.eligible);
+
+constexpr ArtifactFormats kKimiBf16KvFormats{
+    .dense_weights = QuantFormat::iu4_g64_soa,
+    .expert_weights = QuantFormat::mxfp4_b17,
+    .lm_head = QuantFormat::iu4_g64_soa,
+    .kv_cache = QuantFormat::bf16,
+};
+static_assert(!resolve_common_caps(make_kimi_heads(16U), kKimiBf16KvFormats, rt_on(Backend::hip_gfx1151, 1U)).dsa_selected_pf.eligible);
+
+// w2_pair_packed activation & geometry limits.
+constexpr ModelGeometry make_kimi_with_act(FfnActivation act) {
     auto d = kKimi32FlashFixture;
     d.dense.ffn_activation = act;
     return d;
 }
-static_assert(!resolve_common_caps(make_kimi_with_act(FfnActivation::swiglu), Backend::hip_gfx1151).w2_pair_packed);
-static_assert(!resolve_common_caps(make_kimi_with_act(FfnActivation::geglu), Backend::hip_gfx1151).w2_pair_packed);
-static_assert(resolve_common_caps(make_kimi_with_act(FfnActivation::squared_relu), Backend::hip_gfx1151).w2_pair_packed);
-static_assert(resolve_common_caps(make_kimi_with_act(FfnActivation::relu), Backend::cuda_sm120).w2_pair_packed);
+static_assert(!resolve_common_caps(make_kimi_with_act(FfnActivation::swiglu), kKimiFixtureFormats, rt_on(Backend::hip_gfx1151)).w2_pair_packed.eligible);
+static_assert(!resolve_common_caps(make_kimi_with_act(FfnActivation::geglu), kKimiFixtureFormats, rt_on(Backend::hip_gfx1151)).w2_pair_packed.eligible);
+static_assert(resolve_common_caps(make_kimi_with_act(FfnActivation::squared_relu), kKimiFixtureFormats, rt_on(Backend::hip_gfx1151)).w2_pair_packed.eligible);
+static_assert(resolve_common_caps(make_kimi_with_act(FfnActivation::relu), kKimiFixtureFormats, rt_on(Backend::cuda_sm120)).w2_pair_packed.eligible);
 
-// Negative test: w2_pair_packed geometry limits (mid > 4096 && mid != 7168, mid % 32 != 0, width % 128 != 0).
-constexpr ModelDescriptor make_nano_bad_w2_mid(std::uint32_t mid) {
-    auto d = kNano95B;
-    d.moe.expert_hidden_dim = mid;
-    return d;
-}
-static_assert(!resolve_common_caps(make_nano_bad_w2_mid(5120U), Backend::hip_gfx1151).w2_pair_packed);
-static_assert(!resolve_common_caps(make_nano_bad_w2_mid(4080U), Backend::hip_gfx1151).w2_pair_packed);
-static_assert(resolve_common_caps(make_nano_bad_w2_mid(7168U), Backend::hip_gfx1151).w2_pair_packed);
-
-constexpr ModelDescriptor make_nano_bad_w2_width(std::uint32_t latent) {
-    auto d = kNano95B;
-    d.moe.expert_latent_dim = latent;
-    return d;
-}
-static_assert(!resolve_common_caps(make_nano_bad_w2_width(704U), Backend::hip_gfx1151).w2_pair_packed);
-static_assert(!resolve_common_caps(make_nano_bad_w2_width(704U), Backend::hip_gfx1151).moe_regw_pf);
-
-// Negative test: iu4a4_dense alignment & quant rejection.
-constexpr ModelDescriptor make_qwen_q8_dense() {
-    return with_quant(kQwen35_27B, {QuantFormat::q8_0, QuantFormat::none, QuantFormat::q8_0, QuantFormat::bf16});
-}
-static_assert(!resolve_common_caps(make_qwen_q8_dense(), Backend::hip_gfx1151).iu4a4_dense);
-
-constexpr ModelDescriptor make_qwen_iu4_head() {
-    return with_quant(kQwen35_27B, {QuantFormat::iu4_g64_soa, QuantFormat::none, QuantFormat::iu4_g64_soa, QuantFormat::bf16});
-}
-constexpr auto qwen_iu4_head_hip = resolve_common_caps(make_qwen_iu4_head(), Backend::hip_gfx1151);
-static_assert(qwen_iu4_head_hip.iu4a4_dense && qwen_iu4_head_hip.screen_head_rot);
-static_assert(qwen_iu4_head_hip.screen_head_rot_prefix_bits == 3392U);
-
-constexpr ModelDescriptor make_bad_hidden_alignment() {
-    auto d = kKimi32FlashFixture;
-    d.dense.hidden_size = 3008U;  // not % 128, not % 256, but % 64 == 0
-    return d;
-}
-constexpr auto bad_hidden_caps = resolve_common_caps(make_bad_hidden_alignment(), Backend::hip_gfx1151);
-static_assert(!bad_hidden_caps.iu4a4_dense && contains(bad_hidden_caps.iu4a4_dense.refusal, "128"));
-static_assert(!bad_hidden_caps.moe_regw_pf && contains(bad_hidden_caps.moe_regw_pf.refusal, "256"));
-static_assert(bad_hidden_caps.screen_head_rot);  // 3008 % 64 == 0 && 3008 <= 8192 -> ROT still valid!
-
-// Negative test: screen_head_rot hidden_size > 8192 rejected (words > tile=256).
-constexpr ModelDescriptor make_oversized_rot_hidden() {
-    auto d = kKimi32FlashFixture;
-    d.dense.hidden_size = 8320U;  // 8320 / 32 = 260 > 256
-    return d;
-}
-static_assert(!resolve_common_caps(make_oversized_rot_hidden(), Backend::hip_gfx1151).screen_head_rot);
-static_assert(contains(resolve_common_caps(make_oversized_rot_hidden(), Backend::hip_gfx1151).screen_head_rot.refusal, "8192"));
-
-// Negative test: dsa_selected_pf rejects GQA (kv_heads > 1), non-FP8 KV, or non-16-aligned heads.
-constexpr ModelDescriptor make_kimi_gqa_dsa() {
-    auto d = kKimi32FlashFixture;
-    d.attention.num_kv_heads = 2U;
-    return d;
-}
-static_assert(!resolve_common_caps(make_kimi_gqa_dsa(), Backend::hip_gfx1151).dsa_selected_pf);
-
-constexpr ModelDescriptor make_kimi_bf16_kv_dsa() {
-    auto d = kKimi32FlashFixture;
-    d.attention.dsa_fp8_kv_cache = false;
-    return d;
-}
-static_assert(!resolve_common_caps(make_kimi_bf16_kv_dsa(), Backend::hip_gfx1151).dsa_selected_pf);
-
-constexpr ModelDescriptor make_kimi_24h_dsa() {
-    auto d = kKimi32FlashFixture;
-    d.attention.num_heads = 24U;  // 24 % 16 != 0
-    return d;
-}
-static_assert(!resolve_common_caps(make_kimi_24h_dsa(), Backend::hip_gfx1151).dsa_selected_pf);
-
-// Negative test: gdp6 rejects mismatched Householder count, conv kernel, head dims, or CUDA without IU4.
-constexpr ModelDescriptor make_nano_gdp_h2() {
-    auto d = kNano95B;
-    d.gdp.num_householder = 2U;
-    return d;
-}
-static_assert(!resolve_common_caps(make_nano_gdp_h2(), Backend::hip_gfx1151).gdp6);
-
-constexpr ModelDescriptor make_nano_bf16_dense() {
-    return with_quant(kNano95B, {QuantFormat::bf16, QuantFormat::mxfp4_b17, QuantFormat::iu4_g64_soa, QuantFormat::fp8_e4m3});
-}
-static_assert(resolve_common_caps(make_nano_bf16_dense(), Backend::hip_gfx1151).gdp6);
-static_assert(!resolve_common_caps(make_nano_bf16_dense(), Backend::cuda_sm120).gdp6);
-
-// Negative test: hc_row_reduce rejects hidden_size not divisible by 256.
-constexpr ModelDescriptor make_nano_bad_hc_width() {
-    auto d = kNano95B;
-    d.dense.hidden_size = 3200U;  // 3200 % 256 = 128 != 0
-    return d;
-}
-static_assert(!resolve_common_caps(make_nano_bad_hc_width(), Backend::hip_gfx1151).hc_row_reduce);
-
-// Negative test: route_combine_512 rejects softmax scoring or missing load-balancing bias.
-constexpr ModelDescriptor make_nano_softmax_router() {
-    auto d = kNano95B;
-    d.moe.router_scoring = RouterScoring::softmax;
-    return d;
-}
-static_assert(!resolve_common_caps(make_nano_softmax_router(), Backend::hip_gfx1151).route_combine_512);
-
-constexpr ModelDescriptor make_nano_no_router_bias() {
-    auto d = kNano95B;
-    d.moe.has_load_balancing_bias = false;
-    return d;
-}
-static_assert(!resolve_common_caps(make_nano_no_router_bias(), Backend::hip_gfx1151).route_combine_512);
-
-// Negative test: invalid descriptor and invalid backend fail closed across all 8 capabilities.
-constexpr ModelDescriptor make_invalid_empty_name() {
+// Invalid geometry, format, or runtime inputs fail closed across all capabilities.
+constexpr ModelGeometry make_invalid_empty_name() {
     auto d = kNano95B;
     d.name = {};
     return d;
 }
-constexpr auto invalid_name_caps = resolve_common_caps(make_invalid_empty_name(), Backend::hip_gfx1151);
-static_assert(invalid_name_caps.enabled_count() == 0U && !invalid_name_caps.iu4a4_dense);
+static_assert(resolve_common_caps(make_invalid_empty_name(), kNanoIu4B17Formats, rt_on(Backend::hip_gfx1151)).eligible_count() == 0U);
 
-constexpr ModelDescriptor make_invalid_topk() {
-    auto d = kKimi32FlashFixture;
-    d.moe.top_k = 512U;  // > num_experts (384)
-    return d;
-}
-static_assert(!validate_descriptor(make_invalid_topk()).ok());
-static_assert(resolve_common_caps(make_invalid_topk(), Backend::hip_gfx1151).enabled_count() == 0U);
+constexpr auto bad_backend = resolve_common_caps(kNano95B, kNanoIu4B17Formats, rt_on(static_cast<Backend>(255)));
+static_assert(bad_backend.eligible_count() == 0U && contains(bad_backend.iu4a4_dense.eligible.reason, "unknown target backend"));
 
-constexpr auto invalid_backend_caps = resolve_common_caps(kNano95B, static_cast<Backend>(255));
-static_assert(invalid_backend_caps.enabled_count() == 0U &&
-              contains(invalid_backend_caps.iu4a4_dense.refusal, "unknown target backend"));
+constexpr auto zero_world = resolve_common_caps(kNano95B, kNanoIu4B17Formats, RuntimeShape{.backend = Backend::hip_gfx1151, .world_size = 0U});
+static_assert(zero_world.eligible_count() == 0U && contains(zero_world.iu4a4_dense.eligible.reason, "world_size"));
+
+constexpr auto zero_conc = resolve_common_caps(kNano95B, kNanoIu4B17Formats, RuntimeShape{.backend = Backend::hip_gfx1151, .concurrency = 0U});
+static_assert(zero_conc.eligible_count() == 0U && contains(zero_conc.iu4a4_dense.eligible.reason, "concurrency"));
 
 }  // namespace
 
 int main() {
-    // Runtime smoke verification mirroring the constexpr table for all built-in descriptors.
-    for (const auto& desc : builtin_descriptors()) {
-        if (!validate_descriptor(desc).ok()) {
-            std::fprintf(stderr, "invalid built-in descriptor: %.*s\n",
-                         static_cast<int>(desc.name.size()), desc.name.data());
+    const struct {
+        const ModelGeometry* geom;
+        ArtifactFormats formats;
+        std::uint32_t world;
+    } cases[] = {
+        {&kNano95B,    kNanoIu4B17Formats,     1U},
+        {&kFlash422B,  kFlashIu4PlanarFormats, 1U},
+        {&kFlash422B,  kFlashIu4PlanarFormats, 2U},
+        {&kDeepSeekV41, kDs41Q8Iq2Formats,     1U},
+        {&kQwen35_27B, kQwenIu4Iu4HeadFormats, 1U},
+    };
+
+    for (const auto& c : cases) {
+        if (!validate_geometry(*c.geom).ok) {
+            std::fprintf(stderr, "invalid built-in geometry: %.*s\n",
+                         static_cast<int>(c.geom->name.size()), c.geom->name.data());
             return 1;
         }
-        const auto hip_caps = resolve_common_caps(desc, Backend::hip_gfx1151);
-        const auto cuda_caps = resolve_common_caps(desc, Backend::cuda_sm120);
-        const auto cpu_caps = resolve_common_caps(desc, Backend::cpu);
-        if (cpu_caps.enabled_count() != 0U) {
-            std::fprintf(stderr, "CPU backend unexpectedly enabled GPU caps for %.*s\n",
-                         static_cast<int>(desc.name.size()), desc.name.data());
+        const auto hip = resolve_common_caps(*c.geom, c.formats, rt_on(Backend::hip_gfx1151, c.world, ProfileTier::turbo), kAllQual);
+        const auto sm120 = resolve_common_caps(*c.geom, c.formats, rt_on(Backend::cuda_sm120, c.world, ProfileTier::turbo), kAllQual);
+        const auto cpu = resolve_common_caps(*c.geom, c.formats, rt_on(Backend::cpu, c.world, ProfileTier::turbo), kAllQual);
+        if (cpu.eligible_count() != 0U || cpu.selected_count() != 0U) {
+            std::fprintf(stderr, "CPU backend unexpectedly admitted GPU caps for %.*s\n",
+                         static_cast<int>(c.geom->name.size()), c.geom->name.data());
             return 1;
         }
-        std::printf("%-24.*s | hip_gfx1151=%u/8 (0x%02x) | cuda_sm120=%u/8 (0x%02x)\n",
-                    static_cast<int>(desc.name.size()), desc.name.data(),
-                    hip_caps.enabled_count(), hip_caps.mask(),
-                    cuda_caps.enabled_count(), cuda_caps.mask());
+        std::printf("%-22.*s w=%u | gfx1151 elig=%u/8 sel=%u/8 (0x%02x) rot_prefix=%u | sm120 elig=%u/8\n",
+                    static_cast<int>(c.geom->name.size()), c.geom->name.data(),
+                    c.world,
+                    hip.eligible_count(), hip.selected_count(), hip.selected_mask(),
+                    hip.screen_head_rot_prefix_bits,
+                    sm120.eligible_count());
     }
     return 0;
 }

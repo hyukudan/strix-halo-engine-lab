@@ -19,6 +19,19 @@ namespace strix::core::iu4a4_gdp6 {
 // independent of the number of local query channels.
 enum Projection : unsigned { q, k, v, beta, alpha, gate, count };
 
+// Source rows are local to each plane. Tile addresses use the parent image row.
+template<class Value>
+STRIX_GDP6_A4_HD inline float pack_block(const Value& value, unsigned p, unsigned local, unsigned block,
+                                         unsigned row, unsigned n, auto dst, iu4a4_rot::WeightRule rule) {
+    const unsigned start = block * iu4a4_rot::kBlock;
+    if constexpr (requires { value.bf16_block(p, local, start); }) {
+        return iu4a4_rot::requantise_bf16(value.bf16_block(p, local, start), block, row, n, dst, rule);
+    } else {
+        const auto read = [&](unsigned i) { return value(p, local, start + i); };
+        return iu4a4_rot::requantise_values(read, block, row, n, dst, rule);
+    }
+}
+
 template<unsigned Heads, unsigned K = 128, unsigned V = 64, unsigned R = 3>
 struct Layout {
     static constexpr unsigned heads = Heads, key_width = K, value_width = V, reflections = R;
@@ -78,8 +91,7 @@ struct Layout {
         STRIX_GDP6_A4_HD float requantise(unsigned row, unsigned block, unsigned n, auto dst) const {
             const unsigned p = projection(row);
             const unsigned local = row - slice(p).first;
-            const auto read = [&](unsigned i) { return value(p, local, block * iu4a4_rot::kBlock + i); };
-            return iu4a4_rot::requantise_values(read, block, row, n, dst, rule);
+            return pack_block(value, p, local, block, row, n, dst, rule);
         }
     };
 
@@ -156,23 +168,41 @@ struct G64Values {
     }
 };
 
-// T2 gates share tile 4. Read each G64 plane locally but rotate and
+struct Bf16Values {
+    const std::uint16_t* planes[count]{};
+    unsigned in = 0;
+
+    STRIX_GDP6_A4_HD const std::uint16_t* bf16_block(unsigned p, unsigned row, unsigned start) const {
+        return planes[p] + std::size_t(row) * in + start;
+    }
+
+    bool bind(unsigned p, unsigned rows, std::span<const std::uint8_t> bytes) {
+        if (p >= count || !T2::physical(in).admitted() || rows != T2::slice(p).size ||
+            !bytes.data() || reinterpret_cast<std::uintptr_t>(bytes.data()) % alignof(std::uint16_t) ||
+            bytes.size() / sizeof(std::uint16_t) < std::size_t(rows) * in) return false;
+        planes[p] = reinterpret_cast<const std::uint16_t*>(bytes.data());
+        return true;
+    }
+};
+
+// T2 gates share tile 4. Read each plane locally but rotate and
 // address the destination with the full 96-row pitch.
-struct BetaAlpha {
+template<class Value>
+struct BetaAlphaSource {
     static constexpr unsigned split = T2::slice(beta).size;
     static constexpr unsigned rows = split + T2::slice(alpha).size;
-    G64Values value;
+    Value value;
+    iu4a4_rot::WeightRule rule = iu4a4_rot::WeightRule::amax;
 
     STRIX_GDP6_A4_HD static constexpr unsigned plane(unsigned col) { return col < split ? beta : alpha; }
     STRIX_GDP6_A4_HD static constexpr unsigned local(unsigned col) { return col < split ? col : col - split; }
 
     STRIX_GDP6_A4_HD float requantise(unsigned row, unsigned block, unsigned n, auto dst) const {
-        const auto read = [&](unsigned i) {
-            return value(plane(row), local(row), block * iu4a4_rot::kBlock + i);
-        };
-        return iu4a4_rot::requantise_values(read, block, row, n, dst, iu4a4_rot::WeightRule::amax);
+        return pack_block(value, plane(row), local(row), block, row, n, dst, rule);
     }
 };
+
+using BetaAlpha = BetaAlphaSource<G64Values>;
 
 }  // namespace strix::core::iu4a4_gdp6
 
