@@ -12017,10 +12017,10 @@ struct NanoRunner {
         std::cout << "Nano shared down column layers=" << down_columns->size() << "\n";
     }
 
-    void launch_shared_down(hipStream_t queue, const float *x, strix::core::iu4_retile::Projection p) {
+    void launch_shared_down(hipStream_t queue, unsigned tokens, const float *x, strix::core::iu4_retile::Projection p) {
         if (shared_down_mode == DownMode::column)
             p.weights = down_columns->at(p.weights)->p;
-        strix::core::iu4_retile::launch_direct_k4096(queue, x, p, shared_down_mode);
+        strix::core::iu4_retile::launch_direct_k4096(queue, x, p, shared_down_mode, tokens);
     }
 
     unsigned masked_decode_bm = 0U;
@@ -13231,9 +13231,9 @@ struct NanoRunner {
                 }
                 return;
             }
-            if (shared_down_mode != DownMode::off && T == 1U && k == 4096U && clamp < 0.f &&
+            if (supports_direct_k4096(shared_down_mode, T) && k == 4096U && clamp < 0.f &&
                 &st == &store && name.ends_with(".ffn_down_shexp.weight")) {
-                launch_shared_down(stream, X, {static_cast<const std::uint8_t *>(w), Y, rows});
+                launch_shared_down(stream, T, X, {static_cast<const std::uint8_t *>(w), Y, rows});
                 return;
             }
             dispatch_matmat_iu4_g64_soa_hip(
@@ -15162,8 +15162,8 @@ struct NanoRunner {
                     dispatch_matmat_iu4_g64_soa_hip(static_cast<const std::uint8_t *>(su.dev->p),
                         pf.x->p, pf.shexp_act->p, T, cfg.hidden, local_shexp_inter, cfg.expert_clamp, side);
                     const auto *down = static_cast<const std::uint8_t *>(sd.dev->p);
-                    if (shared_down_mode != DownMode::off && T == 1U && local_shexp_inter == 4096U)
-                        launch_shared_down(side, pf.shexp_act->p, {down, pf.shexp_out->p, cfg.hidden});
+                    if (supports_direct_k4096(shared_down_mode, T) && local_shexp_inter == 4096U)
+                        launch_shared_down(side, T, pf.shexp_act->p, {down, pf.shexp_out->p, cfg.hidden});
                     else
                         dispatch_matmat_iu4_g64_soa_hip(down, pf.shexp_act->p, pf.shexp_out->p,
                             T, local_shexp_inter, cfg.hidden, -1.f, side);
