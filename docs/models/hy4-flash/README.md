@@ -127,8 +127,9 @@ full head) splits the LM head across ranks with an exact 8 B/row finite argmax j
 A8 producer and the Q8 and prefill store epilogues are on where admitted. The sparse
 flash kernel (`src/attn_core/sparse_flash_wmma.hpp`) rolls `V^T` gather passes when
 `kGPass > 2`, eliminating DSA half-head register spills (`0.5760 → 0.3923 ms`). The
-EXACT Cauchy-Schwarz screened greedy LM head remains opt-in (`STRIX_HY4_SCREENED_LM_HEAD=0`
-by default). The proposed IU4 attention pack remains pending. Two whole-model workers can use the
+EXACT Cauchy-Schwarz screened greedy LM head is enabled by default on single-node CUDA
+and HIP greedy decode when VRAM headroom allows (`STRIX_HY4_SCREENED_LM_HEAD=0` or
+`STRIX_SCREENED_HEAD=0` disables; reset under TP2). The proposed IU4 attention pack remains pending. Two whole-model workers can use the
 [replica router](../../engine/serving/serving.md#replica-routing).
 
 ### Pair launch
