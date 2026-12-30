@@ -38,6 +38,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 #if defined(__HIPCC__)
 #define STRIX_ROT_HD __host__ __device__
@@ -51,6 +52,26 @@ inline constexpr const char* kIdentity = "dense-iu4a4-rot-v1";
 enum class WeightRule : std::uint8_t { amax = 1, mse_clip = 2, mse_s16 = 3 };
 inline constexpr const char* identity(WeightRule rule) {
     return rule == WeightRule::mse_s16 ? "dense-iu4a4-rot-v3" : rule == WeightRule::mse_clip ? "dense-iu4a4-rot-v2" : kIdentity;
+}
+inline constexpr const char* identity_for_group(unsigned group_a, WeightRule rule = WeightRule::amax) noexcept {
+    if (group_a == 64U) {
+        return rule == WeightRule::mse_s16 ? "dense-iu4a4-rot-v3-g64"
+             : rule == WeightRule::mse_clip ? "dense-iu4a4-rot-v2-g64"
+                                            : "dense-iu4a4-rot-v1-g64";
+    }
+    return identity(rule);
+}
+// Opus S1 selective GROUP64 policy: use G64 + 0.9 activation clip everywhere except
+// ffn_down_shexp.weight and ffn_down.weight (which stay on G32 with unclipped 1.0f).
+inline constexpr float kS1Clip = 0.9f;
+[[nodiscard]] inline constexpr bool iu4a4_s1_uses_group64(std::string_view tensor_name) noexcept {
+    return !tensor_name.ends_with("ffn_down_shexp.weight") && !tensor_name.ends_with("ffn_down.weight");
+}
+[[nodiscard]] inline constexpr unsigned iu4a4_s1_group_a(std::string_view tensor_name) noexcept {
+    return iu4a4_s1_uses_group64(tensor_name) ? 64U : 32U;
+}
+[[nodiscard]] inline constexpr float iu4a4_s1_clip(std::string_view tensor_name) noexcept {
+    return iu4a4_s1_uses_group64(tensor_name) ? kS1Clip : 1.0f;
 }
 // Lowest weight code of a rule's image: -8 for the 16-level rule (v3), -7 otherwise.
 inline constexpr int weight_code_min(WeightRule rule) { return rule == WeightRule::mse_s16 ? -8 : -7; }
@@ -70,8 +91,11 @@ static_assert(std::int64_t{kMaxInputs} * 56 < (std::int64_t{1} << 23), "cumulati
 static_assert(std::int64_t{kBlock} * 56 * kUMax < (std::int64_t{1} << 24), "a block's t must convert to FP32 exactly");
 
 // Activation side, one row of `in` inputs (in % kBlock == 0, in <= kMaxInputs). `y` holds the row and is rotated in
-// place; codes[in], u[in / kGroupA]. Returns base_m.
-STRIX_ROT_HD inline float quantise_row(float* y, unsigned in, std::int8_t* codes, std::uint8_t* u) {
+// place; codes[in], u[in / GroupA]. Returns base_m. `clip` scales only the group amax (row base is unchanged);
+// default 1.0f preserves contract v1 exactly, 0.9f implements Opus S1 clipping on G64 layers.
+template <unsigned GroupA = kGroupA>
+STRIX_ROT_HD inline float quantise_row(float* y, unsigned in, std::int8_t* codes, std::uint8_t* u, float clip = 1.0f) {
+    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -88,33 +112,41 @@ STRIX_ROT_HD inline float quantise_row(float* y, unsigned in, std::int8_t* codes
         }
     }
     const float base = finite ? amax_m / (7.0f * static_cast<float>(kUMax)) : bad;
-    for (unsigned g = 0; g < in / kGroupA; ++g) {
-        const float* v = y + g * kGroupA;
+    for (unsigned g = 0; g < in / GroupA; ++g) {
+        const float* v = y + g * GroupA;
         float amax = 0.0f;
-        for (unsigned i = 0; i < kGroupA; ++i) amax = a4_tiles::fabs_(v[i]) > amax ? a4_tiles::fabs_(v[i]) : amax;
+        for (unsigned i = 0; i < GroupA; ++i) amax = a4_tiles::fabs_(v[i]) > amax ? a4_tiles::fabs_(v[i]) : amax;
+        const float eff_amax = (clip == 1.0f) ? amax : (amax * clip);
         int ug = 1;
-        if (finite && base > 0.0f && amax > 0.0f) {
-            const float q = amax / (7.0f * base);
+        if (finite && base > 0.0f && eff_amax > 0.0f) {
+            const float q = eff_amax / (7.0f * base);
             ug = q >= static_cast<float>(kUMax) ? kUMax : static_cast<int>(::ceilf(q));
             ug = ug < 1 ? 1 : ug;
         }
         u[g] = static_cast<std::uint8_t>(ug);
         const float step = base * static_cast<float>(ug);
-        for (unsigned i = 0; i < kGroupA; ++i)
-            codes[g * kGroupA + i] = static_cast<std::int8_t>(finite && base > 0.0f ? integer_math::a4_code_f(v[i], step) : 0);
+        for (unsigned i = 0; i < GroupA; ++i)
+            codes[g * GroupA + i] = static_cast<std::int8_t>(finite && base > 0.0f ? integer_math::a4_code_f(v[i], step) : 0);
     }
     return base;
 }
 
-// Abel coefficients of one block of row m: e[0..3] and lead (see the header).
-struct BlockCoef {
-    int e[kGroupsPerBlock];
+// Abel coefficients of one block of row m: e[0..kGroups-1] and lead (see the header).
+template <unsigned GroupA = kGroupA>
+struct BlockCoefT {
+    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
+    static constexpr unsigned kGroups = kBlock / GroupA;
+    int e[kGroups];
     int lead;
 };
-STRIX_ROT_HD inline BlockCoef block_coef(const std::uint8_t* u_block) {
-    BlockCoef c{};
-    for (unsigned g = 0; g < kGroupsPerBlock; ++g)
-        c.e[g] = int(u_block[g]) - (g + 1U < kGroupsPerBlock ? int(u_block[g + 1U]) : 0);
+using BlockCoef = BlockCoefT<kGroupA>;
+template <unsigned GroupA = kGroupA>
+STRIX_ROT_HD inline BlockCoefT<GroupA> block_coef(const std::uint8_t* u_block) {
+    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
+    constexpr unsigned kGroups = kBlock / GroupA;
+    BlockCoefT<GroupA> c{};
+    for (unsigned g = 0; g < kGroups; ++g)
+        c.e[g] = int(u_block[g]) - (g + 1U < kGroups ? int(u_block[g + 1U]) : 0);
     c.lead = -int(u_block[0]);
     return c;
 }
@@ -385,19 +417,22 @@ STRIX_ROT_HD inline void requantise_block(const std::uint8_t* src, const std::ui
 }
 
 // The bit-defined dot of one output (row codes/u/base, rotated column n of the requantised pack).
+template <unsigned GroupA = kGroupA>
 STRIX_ROT_HD inline float dot(const std::int8_t* acodes, const std::uint8_t* u, float base, const std::uint8_t* wpack,
                              const float* wstep, unsigned in, unsigned outputs, unsigned n) {
+    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
+    constexpr unsigned kGroups = kBlock / GroupA;
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
     std::int32_t c = 0;
     float acc = 0.0f;
     for (unsigned b = 0; b < in / kBlock; ++b) {
-        const BlockCoef bc = block_coef(u + b * kGroupsPerBlock);
+        const BlockCoefT<GroupA> bc = block_coef<GroupA>(u + b * kGroups);
         std::int32_t t = bc.lead * c;
-        for (unsigned g = 0; g < kGroupsPerBlock; ++g) {
-            for (unsigned i = 0; i < kGroupA; ++i) {
-                const unsigned k = b * kBlock + g * kGroupA + i;
+        for (unsigned g = 0; g < kGroups; ++g) {
+            for (unsigned i = 0; i < GroupA; ++i) {
+                const unsigned k = b * kBlock + g * GroupA + i;
                 c += int(acodes[k]) * pack_code(wpack, k, n, outputs);
             }
             t += bc.e[g] * c;
