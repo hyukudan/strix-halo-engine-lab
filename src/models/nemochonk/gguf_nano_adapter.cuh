@@ -11481,6 +11481,7 @@ struct NanoRunner {
     PhaseGeometry decode_geom{};
     bool active_phase_is_decode = false;
     bool store_full_width = true;
+    bool prefill_skip_indexer = false;
     bool decode_skip_indexer = false;
     bool drafter_skip_indexer = false;
     bool overlay_built = false;
@@ -11768,6 +11769,7 @@ struct NanoRunner {
         unsigned stride_mem = 0, stride_hist = 0, cap = 0;
     };
     std::map<unsigned, GdpSnap> gdp_snaps;
+    std::map<unsigned, GdpSnap> gdp_snaps_decode;
 
     STRIX_GN_API(Stream_t) stream = nullptr;
     CublasCtx cublas;
@@ -12566,6 +12568,25 @@ struct NanoRunner {
 #endif
     }
 
+    void invalidate_phase_graphs() {
+        decode_graph.reset();
+        multislot_decode_graph.reset();
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        for (unsigned t = 0; t <= kEpMaxGraphT; ++t)
+            for (int s = 0; s < 2; ++s)
+                ep_fwd_graphs[t][s].reset();
+#endif
+        for (auto &g : snap_graphs) g.reset();
+        for (auto &g : mtp_graphs) g.reset();
+        for (auto &row : mtp_copy_graphs)
+            for (auto &g : row)
+                g.reset();
+        mtp_ar_graph.reset();
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        ++ep_buffer_epoch;
+#endif
+    }
+
     void enter_decode_phase() {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         if (!hybrid_ring_tp2() || active_phase_is_decode) return;
@@ -12594,9 +12615,15 @@ struct NanoRunner {
         handoff::Ops ops{};
         ops.quiesce = [&]() {
             gpu::check(hipStreamSynchronize(stream));
+            if (ep_mapped_join.capacity()) ep_mapped_join.check();
         };
         ops.canonicalize = [&]() {
             for (const auto &[_, st] : gdp_state) st->canonicalize(stream);
+            for (auto &[_, st] : gdp_state_decode) {
+                gpu::check(hipMemsetAsync(st->memory.p, 0, st->memory.n * sizeof(float), stream));
+                gpu::check(hipMemsetAsync(st->history.p, 0, st->history.n * sizeof(float), stream));
+                st->reset_phase(stream);
+            }
         };
         ops.slice = [&](const handoff::Piece &p) {
             const auto &src = *gdp_state.at(p.layer);
@@ -12619,19 +12646,14 @@ struct NanoRunner {
         };
         ops.activate_decode = [&]() {
             gpu::check(hipStreamSynchronize(stream));
+            invalidate_phase_graphs();
+            const unsigned prefill_snap_cap = gdp_snaps.empty() ? 0U : gdp_snaps.begin()->second.cap;
             gdp_state.swap(gdp_state_decode);
             gdp_log_a.swap(gdp_log_a_decode);
+            gdp_snaps.swap(gdp_snaps_decode);
             activate_phase(decode_geom, /*is_decode=*/true);
             store.activate_overlay(true);
-            decode_graph.reset();
-            multislot_decode_graph.reset();
-            for (unsigned t = 0; t <= kEpMaxGraphT; ++t)
-                for (int s = 0; s < 2; ++s)
-                    ep_fwd_graphs[t][s].reset();
-            ++ep_buffer_epoch;
-            const unsigned old_snap_cap = gdp_snaps.empty() ? 0U : gdp_snaps.begin()->second.cap;
-            gdp_snaps.clear();
-            if (old_snap_cap > 0U) ensure_gdp_snaps(old_snap_cap);
+            if (prefill_snap_cap > 0U) ensure_gdp_snaps(prefill_snap_cap);
             if (decode_skip_indexer) skip_indexer = true;
             std::cout << "ENTER DECODE PHASE (rank " << ep_rank << "): heads="
                       << local_gdp_heads << "/" << local_attn_heads
@@ -12641,6 +12663,34 @@ struct NanoRunner {
                       << "] ep_buffer_epoch=" << ep_buffer_epoch << "\n";
         };
         handoff::enter_decode(route, pieces, ops);
+#endif
+    }
+
+    void enter_prefill_phase() {
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        if (!hybrid_ring_tp2() || !active_phase_is_decode) return;
+        strix::pair::handoff::Ops ops{};
+        ops.quiesce = [&]() {
+            gpu::check(hipStreamSynchronize(stream));
+            if (ep_mapped_join.capacity()) ep_mapped_join.check();
+        };
+        ops.activate_prefill = [&]() {
+            invalidate_phase_graphs();
+            gdp_state.swap(gdp_state_decode);
+            gdp_log_a.swap(gdp_log_a_decode);
+            gdp_snaps.swap(gdp_snaps_decode);
+            activate_phase(prefill_geom, /*is_decode=*/false);
+            store.activate_overlay(false);
+            skip_indexer = prefill_skip_indexer;
+            std::cout << "ENTER PREFILL PHASE (rank " << ep_rank << "): heads="
+                      << local_gdp_heads << "/" << local_attn_heads
+                      << " dense=" << local_dinter << " shexp=" << local_shexp_inter
+                      << " moe=" << local_moe_inter
+                      << " vocab=[" << ep_vocab_start << ".." << (ep_vocab_start + ep_vocab_count - 1U)
+                      << "] skip_indexer=" << (skip_indexer ? 1 : 0)
+                      << " ep_buffer_epoch=" << ep_buffer_epoch << "\n";
+        };
+        strix::pair::handoff::enter_prefill(ops);
 #endif
     }
 
@@ -17502,7 +17552,8 @@ struct NanoRunner {
     // Requires full-width weights resident on both ranks (enabled automatically by prefill_mode == ring).
     strix::pair::ring::Stats prefill_window_ring(const std::vector<unsigned> &prompt, unsigned window_width,
                                                  std::uint64_t identity, bool mtp_pre_norm = false,
-                                                 bool mtp_h_first = false) {
+                                                 bool mtp_h_first = false,
+                                                 std::function<bool()> cancelled = {}) {
         namespace layers = strix::pair::layers;
         namespace ring = strix::pair::ring;
         if (ep_world != 2U)
@@ -17588,12 +17639,14 @@ struct NanoRunner {
             import_layer_state(l, static_cast<unsigned>(w.start), static_cast<unsigned>(w.rows), in);
         };
 
+        ops.cancelled = std::move(cancelled);
         strix::pair::LinkMux mux(ep_hooks.host_send, ep_hooks.host_receive, ep_hooks.host_abort, 1U, std::size_t{16} << 20U);
         const ring::Link lk{[&mux](std::span<const std::byte> d) { mux.send(0U, d); },
                             [&mux](std::span<std::byte> d) { mux.receive(0U, d); },
                             [&mux](const std::string &why) { mux.abort(why); }};
         const auto st = ring::prefill(ws, ring_layers, ep_rank, identity, lk, ops);
         mux.close();
+        if (st.cancelled) return st;
         // Sync final anchor hidden row (x_buf) from the last window's owner to peer so
         // argmax_single_device scores the exact same position on both ranks.
         const std::size_t last_w = ws.size() - 1U;
@@ -17651,7 +17704,8 @@ struct NanoRunner {
                                    const PackedPass *pack = nullptr,
                                    [[maybe_unused]] const unsigned *prefill_pos = nullptr) {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        const bool use_ep_graph = (decode_mode == DecodeMode::tp2 && use_graph && T >= 1U && T <= (ep_graph_t8 ? kEpMaxGraphT : 4U) &&
+        const bool ep_decode_active = (decode_mode == DecodeMode::tp2) && (!hybrid_ring_tp2() || active_phase_is_decode);
+        const bool use_ep_graph = (ep_decode_active && use_graph && T >= 1U && T <= (ep_graph_t8 ? kEpMaxGraphT : 4U) &&
                                    !multislot && !(profile_decode && dec_prof_active) && !capture_expert_stats);
         if (use_ep_graph) {
             auto &seq = ep_fwd_graphs[T][save_gdp_snaps ? 1 : 0];
@@ -20192,6 +20246,7 @@ inline int run_main(int argc, char **argv) {
     }
     runner.dsa_selected_64 = runner.dsa_topk &&
         strix::envcfg::nano_dsa_selected_64(turbo_gfx1151);
+    runner.prefill_skip_indexer = runner.skip_indexer;
     runner.moe_regw = strix::envcfg::flag("STRIX_NANO_MOE_REGW",
         turbo_gfx1151 && full_width_solo_compute, strix::EnvFlagMatch::exact);
     runner.moe_regw_fast_up16 = profile != "exact" &&
@@ -20611,8 +20666,6 @@ inline int run_main(int argc, char **argv) {
             throw std::invalid_argument("--serve-stdin requires --concurrency 1");
         if (distinct_prompts)
             throw std::invalid_argument("--serve-stdin is not compatible with --distinct-prompts");
-        if (pf_window_ring)
-            throw std::invalid_argument("--serve-stdin is not compatible with STRIX_NANO_PF_WINDOW_RING=1");
         bool serve_vision_ok = false;
 #ifdef STRIX_NEMOCHONK_VISION
         std::unique_ptr<vision::GgufWeights> srv_vw;
@@ -20670,10 +20723,32 @@ inline int run_main(int argc, char **argv) {
                   << ",\"mtp\":" << (use_mtp ? "true" : "false")
                   << "}\n" << std::flush;
 
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        auto compute_ring_identity = [&](const std::vector<unsigned> &p, unsigned w, std::uint64_t seq) -> std::uint64_t {
+            const std::string ring_spec = "nano-ring|L=" + std::to_string(set.cfg.n_layers) +
+                                          "|H=" + std::to_string(set.cfg.hidden) +
+                                          "|E=" + std::to_string(set.cfg.experts) +
+                                          "|prof=" + profile +
+                                          "|dfmt=" + dense_fmt_name(dense_fmt) +
+                                          "|hfmt=" + head_fmt_name(head_fmt) +
+                                          "|split_kv=" + std::to_string(verify_split_kv ? 1 : 0) +
+                                          "|skip_idx=" + std::to_string(runner.skip_indexer ? 1 : 0) +
+                                          "|mtp=" + std::to_string(use_mtp ? 1 : 0) +
+                                          "|W=" + std::to_string(w) +
+                                          "|P=" + std::to_string(p.size()) +
+                                          "|seq=" + std::to_string(seq);
+            return strix::pair::layers::fnv(
+                strix::pair::layers::fnv(14695981039346656037ULL, ring_spec),
+                std::span<const std::uint32_t>(p.data(), p.size()));
+        };
+#endif
+
+        std::uint64_t serve_request_seq = 0U;
         std::string line;
         while (std::getline(std::cin, line)) {
             const auto first_non_ws = line.find_first_not_of(" \t\r\n");
             if (first_non_ws == std::string::npos) continue;
+            bool exchanged_in_turn = false;
             try {
                 ServeRequest req;
                 parse_serve_request_json(line, req);
@@ -20697,6 +20772,9 @@ inline int run_main(int argc, char **argv) {
                 if (turn_prompt.empty()) turn_prompt.push_back(set.cfg.bos_id);
 
                 // Reset transient per-turn state while keeping weights/vision/MTP resident.
+                // Enter prefill phase BEFORE resetting so the full-width GDP map is zeroed.
+                runner.enter_prefill_phase();
+                const std::uint64_t turn_seq = ++serve_request_seq;
                 runner.reset_single_gdp();
                 runner.embed_overrides.clear();
                 d_vision_rows.reset();
@@ -20789,19 +20867,56 @@ inline int run_main(int argc, char **argv) {
                 const auto tp0 = Clock::now();
                 unsigned tpos = 0U;
                 const unsigned tchunk = runner.prefill_chunk;
-                for (size_t off = 0; off < turn_prompt.size(); off += tchunk) {
-                    const unsigned t = unsigned(std::min<size_t>(tchunk, turn_prompt.size() - off));
-                    gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, turn_prompt.data() + off,
-                                                         t * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice),
-                                                         runner.stream));
-                    gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &tpos, sizeof(unsigned),
-                                                         STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-                    runner.override_active = !runner.embed_overrides.empty();
-                    runner.active_override_pos0 = tpos;
-                    runner.forward_batch_device(t, runner.d_pos.p, false, &tpos);
-                    runner.override_active = false;
-                    if (use_mtp) runner.warm_mtp_chunk(tpos, t, mtp_pre_norm, mtp_h_first);
-                    tpos += t;
+                const bool turn_use_ring =
+                    (runner.prefill_mode == NanoRunner::PrefillMode::ring) &&
+                    turn_prompt.size() > tchunk &&
+                    runner.embed_overrides.empty();
+                if (turn_use_ring) {
+                    if (use_mtp && runner.decode_mode != NanoRunner::DecodeMode::tp2)
+                        throw std::invalid_argument("--mtp is not yet supported with STRIX_NANO_PF_WINDOW_RING=1 (ring + solo)");
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+                    const std::uint64_t ring_id = compute_ring_identity(turn_prompt, tchunk, turn_seq);
+                    exchanged_in_turn = true;
+                    const auto rs = runner.prefill_window_ring(turn_prompt, tchunk, ring_id, mtp_pre_norm, mtp_h_first);
+                    if (rs.cancelled) {
+                        std::cout << std::fixed << std::setprecision(2)
+                                  << "SERVE_DONE {\"ok\":true,\"prefill_tokens\":" << turn_prompt.size()
+                                  << ",\"gen_tokens\":0,\"encode_ms\":" << encode_ms
+                                  << ",\"prefill_s\":" << std::chrono::duration<double>(Clock::now() - tp0).count()
+                                  << ",\"decode_s\":0.00,\"decode_tps\":0.00,\"mtp_acc\":0.00"
+                                  << ",\"vis_cache_hits\":" << vis_cache_hits
+                                  << ",\"stop\":\"cancelled\"}\n" << std::flush;
+                        continue;
+                    }
+                    tpos = static_cast<unsigned>(turn_prompt.size());
+                    std::cout << "RING rank " << runner.ep_rank
+                              << " seq=" << turn_seq
+                              << " windows_here=" << rs.windows_here
+                              << " run_ms=" << rs.run_ms << " wait_ms=" << rs.wait_ms
+                              << " load_ms=" << rs.load_ms << " save_ms=" << rs.save_ms
+                              << " sent=" << rs.sent << " B recv=" << rs.received << " B\n";
+#else
+                    throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires a HIP EP2 build (--ep2-world 2)");
+#endif
+                } else {
+                    for (size_t off = 0; off < turn_prompt.size(); off += tchunk) {
+                        const unsigned t = unsigned(std::min<size_t>(tchunk, turn_prompt.size() - off));
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, turn_prompt.data() + off,
+                                                             t * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice),
+                                                             runner.stream));
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &tpos, sizeof(unsigned),
+                                                             STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                        runner.override_active = !runner.embed_overrides.empty();
+                        runner.active_override_pos0 = tpos;
+                        runner.forward_batch_device(t, runner.d_pos.p, false, &tpos);
+                        runner.override_active = false;
+                        if (use_mtp) runner.warm_mtp_chunk(tpos, t, mtp_pre_norm, mtp_h_first);
+                        tpos += t;
+                    }
+                }
+                if (runner.hybrid_ring_tp2()) {
+                    exchanged_in_turn = true;
+                    runner.enter_decode_phase();
                 }
                 // Embedding consumes slot zero before same-stream argmax writes the next token.
                 unsigned *const d_next_id = (use_mtp)
@@ -20891,7 +21006,8 @@ inline int run_main(int argc, char **argv) {
                         gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos_m1, sizeof(unsigned),
                                                              STRIX_GN_API(MemcpyHostToDevice), runner.stream));
                         const bool copied = copy && runner.try_history_copy(history, tnext, K, mtp_h_first, copy_max ? &proposal : nullptr);
-                        if (!copied && use_graph && runner.ep_world == 1U) {
+                        const bool solo_decode_phase = (runner.ep_world == 1U) || (runner.hybrid_ring_tp2() && !runner.active_phase_is_decode);
+                        if (!copied && use_graph && solo_decode_phase) {
                             runner.mtp_graphs[K].launch(runner.stream, [&]() { runner.mtp_round_body(K, mtp_h_first); });
                         } else if (!copied) {
                             runner.mtp_round_body(K, mtp_h_first);
@@ -21006,6 +21122,14 @@ inline int run_main(int argc, char **argv) {
             } catch (const std::exception &ex) {
                 std::cout << "SERVE_ERROR {\"ok\":false,\"error\":\""
                           << json_escape_str(ex.what()) << "\"}\n" << std::flush;
+                if (exchanged_in_turn && runner.ep_world > 1U) {
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+                    if (runner.ep_hooks.host_abort) {
+                        try { runner.ep_hooks.host_abort(ex.what()); } catch (...) {}
+                    }
+#endif
+                    return 1;
+                }
             }
         }
         std::cout << "SERVE_BYE\n" << std::flush;
@@ -21057,7 +21181,8 @@ inline int run_main(int argc, char **argv) {
                                           "|skip_idx=" + std::to_string(runner.skip_indexer ? 1 : 0) +
                                           "|mtp=" + std::to_string(use_mtp ? 1 : 0) +
                                           "|W=" + std::to_string(chunk) +
-                                          "|P=" + std::to_string(prompt.size());
+                                          "|P=" + std::to_string(prompt.size()) +
+                                          "|seq=0";
             const std::uint64_t ring_id = strix::pair::layers::fnv(
                 strix::pair::layers::fnv(14695981039346656037ULL, ring_spec),
                 std::span<const std::uint32_t>(prompt.data(), prompt.size()));
