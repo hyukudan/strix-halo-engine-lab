@@ -2,7 +2,7 @@
 // Contract dense-iu4a4-rot-v1: the rotated W4A4 class of the shared dense tall GEMM on integer WMMA (IU4 x IU4).
 // y[m][n] = sum_k x[m][k] w[n][k] is computed as (R x)[m] . (W R)[n] with R = H128 / sqrt(128) (a4_tiles::fwht128:
 // symmetric, orthogonal, block diagonal over 128 inputs), both operands quantised to int4 codes in [-7, 7]:
-//   Activations, per row m, groups of kGroupA = 32 rotated inputs:
+//   Activations, per row m, groups of kGroupA (32 or 64) rotated inputs:
 //     amax_g = max |y| over the group; amax_m = max_g amax_g; base_m = amax_m / (7 * kUMax) (FP32);
 //     u_g = 1 for amax_g == 0, else min(kUMax, max(1, ceil(amax_g / (7 * base_m)))) (an INTEGER relative scale);
 //     step_g = base_m * u_g; code = a4_code_f(y, step_g) (rint, clamp +-7, NaN -> 0).
@@ -27,7 +27,7 @@
 //     per block b: t = lead_b * C_before_b + sum_{g in b} e_g * C_after_g, where e_g = u_g - u_{g+1} (u past the
 //     block's last group = 0) and lead_b = -u_{first group of b}. By Abel summation t = sum_{g in b} u_g * P_g exactly
 //     (P_g = the group's integer dot), so the per-A-group scale costs one integer multiply-add per output element and
-//     no conversion. |t| <= 4 * 32 * 56 * kUMax < 2^24, so float(t) is exact;
+//     no conversion. |t| <= kBlock * 56 * kUMax < 2^24, so float(t) is exact;
 //     acc = fmaf(float(t), wstep[n][b], acc) in ascending b; y = acc * base_m.
 // Why this form (wave4 sd_i4 STATE (4)): with FP group scales every A group pays convert + scale product + FMA per
 // output element (measured 65 TOPS of 109 at a g32); here an A group pays 1 VALU op per element and a W block 2.
@@ -55,7 +55,10 @@ inline constexpr const char* identity(WeightRule rule) {
 // Lowest weight code of a rule's image: -8 for the 16-level rule (v3), -7 otherwise.
 inline constexpr int weight_code_min(WeightRule rule) { return rule == WeightRule::mse_s16 ? -8 : -7; }
 inline constexpr unsigned kBlock = 128;   // Hadamard block = weight group
-inline constexpr unsigned kGroupA = 32;   // activation group
+#ifndef STRIX_HIP_IU4A4_GROUP64
+#define STRIX_HIP_IU4A4_GROUP64 0
+#endif
+inline constexpr unsigned kGroupA = STRIX_HIP_IU4A4_GROUP64 ? 64U : 32U;
 inline constexpr unsigned kGroupsPerBlock = kBlock / kGroupA;
 inline constexpr int kUMax = 255;
 inline constexpr unsigned kMaxInputs = 131072;  // keeps |C| < 2^23 (a signed 24-bit multiply operand)
