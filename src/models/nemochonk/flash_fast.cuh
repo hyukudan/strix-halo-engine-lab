@@ -25,6 +25,9 @@
 #include "strix/exec/verify_state.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/core/screen_head_iu4_device.cuh"
+#include "strix/hip/core/argmax_reduce_final.cuh"
+#include "strix/hip/core/gather_f32_rows.cuh"
+#include "strix/hip/core/rms_norm_rows.cuh"
 #include "strix/models/nemochonk/flash_screen_head_bind.hpp"
 #include "strix/models/nemochonk/flash_w2_pair_runtime.hpp"
 #include "strix/moe/overlap_partition.hpp"
@@ -74,6 +77,11 @@ namespace gpu = exec::gpu_rows;
 namespace screen = core::screen_head_iu4::device;
 namespace rc = moe::ragged;
 namespace sf = weight::scalar_float;
+using strix::hip::core::argmax_reduce_final_kernel;
+using strix::hip::core::argmax_reduce_final_batch_kernel;
+using strix::hip::core::rms_norm_out_kernel;
+using strix::hip::core::rms_norm_out_batch_kernel;
+using strix::hip::core::gather_f32_rows_kernel;
 } // namespace strix::nemochonk::flash_fast
 #include "flash_limits.hpp"
 #include "flash_wy_fa.cuh"
@@ -401,42 +409,7 @@ __global__ void lm_head_argmax_bf16_kernel(const std::uint16_t *__restrict__ W,
     }
 }
 
-__global__ void argmax_reduce_final_kernel(const float *__restrict__ vals,
-                                           const unsigned *__restrict__ idxs,
-                                           unsigned n,
-                                           unsigned *__restrict__ out_id,
-                                           float *__restrict__ out_val = nullptr,
-                                           unsigned idx_offset = 0U) {
-    __shared__ float sv[256];
-    __shared__ unsigned si[256];
-    const unsigned t = threadIdx.x;
-    float bv = -INFINITY;
-    unsigned bi = UINT32_MAX;
-    for (unsigned i = t; i < n; i += 256U) {
-        const float v = vals[i];
-        const unsigned idx = idxs[i];
-        if (v > bv || (v == bv && idx < bi)) {
-            bv = v;
-            bi = idx;
-        }
-    }
-    sv[t] = bv;
-    si[t] = bi;
-    __syncthreads();
-    for (unsigned s = 128U; s > 0; s >>= 1U) {
-        if (t < s) {
-            if (sv[t + s] > sv[t] || (sv[t + s] == sv[t] && si[t + s] < si[t])) {
-                sv[t] = sv[t + s];
-                si[t] = si[t + s];
-            }
-        }
-        __syncthreads();
-    }
-    if (t == 0) {
-        *out_id = si[0] + idx_offset;
-        if (out_val) *out_val = sv[0];
-    }
-}
+// argmax_reduce_final_kernel extracted to include/strix/hip/core/argmax_reduce_final.cuh.
 
 // ---------------------------------------------------------------------------
 // Fast GPU-resident residual, norm, scatter, and add kernels
@@ -479,42 +452,7 @@ __global__ void wide_write_kernel(float *__restrict__ lanes,
     }
 }
 
-__global__ void rms_norm_out_kernel(const float *__restrict__ x,
-                                    const float *__restrict__ gain,
-                                    const float *__restrict__ bias,
-                                    float *__restrict__ out,
-                                    unsigned n, float eps) {
-    __shared__ float work[256];
-    const unsigned t = threadIdx.x;
-    float mean = 0.0f;
-    if (bias) {
-        for (unsigned j = t; j < n; j += 256U) mean += x[j];
-        work[t] = mean;
-        for (unsigned s = 128U; s > 0; s >>= 1U) {
-            __syncthreads();
-            if (t < s) work[t] += work[t + s];
-        }
-        __syncthreads();
-        mean = work[0] / float(n);
-        __syncthreads();
-    }
-    float ss = 0.0f;
-    for (unsigned j = t; j < n; j += 256U) {
-        const float a = x[j] - mean;
-        ss = fmaf(a, a, ss);
-    }
-    work[t] = ss;
-    for (unsigned s = 128U; s > 0; s >>= 1U) {
-        __syncthreads();
-        if (t < s) work[t] += work[t + s];
-    }
-    __syncthreads();
-    const float inv = rsqrtf(work[0] / float(n) + eps);
-    for (unsigned j = t; j < n; j += 256U) {
-        const float v = (x[j] - mean) * inv * gain[j];
-        out[j] = bias ? (v + bias[j]) : v;
-    }
-}
+// rms_norm_out_kernel extracted to include/strix/hip/core/rms_norm_rows.cuh.
 
 __global__ void vec_add_kernel(float *__restrict__ dst, const float *__restrict__ src, unsigned n) {
     const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -625,45 +563,7 @@ __global__ void lm_head_argmax_iu4_g64_soa_batch_kernel(const std::uint8_t *__re
     }
 }
 
-__global__ void argmax_reduce_final_batch_kernel(const float *__restrict__ vals,
-                                                 const unsigned *__restrict__ idxs,
-                                                 unsigned n,
-                                                 unsigned *__restrict__ out_ids,
-                                                 float *__restrict__ out_vals = nullptr,
-                                                 unsigned idx_offset = 0U) {
-    const unsigned m = blockIdx.x;
-    const float *vm = vals + size_t(m) * n;
-    const unsigned *im = idxs + size_t(m) * n;
-    __shared__ float sv[256];
-    __shared__ unsigned si[256];
-    const unsigned t = threadIdx.x;
-    float bv = -INFINITY;
-    unsigned bi = UINT32_MAX;
-    for (unsigned i = t; i < n; i += 256U) {
-        const float v = vm[i];
-        const unsigned idx = im[i];
-        if (v > bv || (v == bv && idx < bi)) {
-            bv = v;
-            bi = idx;
-        }
-    }
-    sv[t] = bv;
-    si[t] = bi;
-    __syncthreads();
-    for (unsigned s = 128U; s > 0; s >>= 1U) {
-        if (t < s) {
-            if (sv[t + s] > sv[t] || (sv[t + s] == sv[t] && si[t + s] < si[t])) {
-                sv[t] = sv[t + s];
-                si[t] = si[t + s];
-            }
-        }
-        __syncthreads();
-    }
-    if (t == 0) {
-        out_ids[m] = si[0] + idx_offset;
-        if (out_vals) out_vals[m] = sv[0];
-    }
-}
+// argmax_reduce_final_batch_kernel extracted to include/strix/hip/core/argmax_reduce_final.cuh.
 
 // Fast Wave32 NT uint4 planar MXFP4+E8M0 helpers
 __device__ __forceinline__ float dev_e2m1_2x(unsigned nib) {
@@ -734,14 +634,7 @@ __global__ void k_planar_matmat_batch(const std::uint8_t *__restrict__ W,
     }
 }
 
-__global__ void gather_f32_rows_kernel(const float *__restrict__ src,
-                                       const unsigned *__restrict__ tok_idx,
-                                       float *__restrict__ dst,
-                                       unsigned k, unsigned cnt) {
-    const unsigned r = blockIdx.y;
-    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (r < cnt && j < k) dst[size_t(r) * k + j] = src[size_t(tok_idx[r]) * k + j];
-}
+// gather_f32_rows_kernel extracted to include/strix/hip/core/gather_f32_rows.cuh.
 
 // Pack q[H,128], k[H,384], v[H,192] into head-major qkv[H,704] on GPU.
 __global__ void scatter_qkv_kernel(const float *__restrict__ q,
@@ -1613,45 +1506,7 @@ __global__ void wide_write_batch_kernel(float *__restrict__ lanes,
     }
 }
 
-__global__ void rms_norm_out_batch_kernel(const float *__restrict__ x,
-                                          const float *__restrict__ gain,
-                                          const float *__restrict__ bias,
-                                          float *__restrict__ out,
-                                          unsigned n, float eps) {
-    __shared__ float work[256];
-    const unsigned row = blockIdx.x;
-    const unsigned t = threadIdx.x;
-    const float *xr = x + size_t(row) * n;
-    float *orow = out + size_t(row) * n;
-    float mean = 0.0f;
-    if (bias) {
-        for (unsigned j = t; j < n; j += 256U) mean += xr[j];
-        work[t] = mean;
-        for (unsigned s = 128U; s > 0; s >>= 1U) {
-            __syncthreads();
-            if (t < s) work[t] += work[t + s];
-        }
-        __syncthreads();
-        mean = work[0] / float(n);
-        __syncthreads();
-    }
-    float ss = 0.0f;
-    for (unsigned j = t; j < n; j += 256U) {
-        const float a = xr[j] - mean;
-        ss = fmaf(a, a, ss);
-    }
-    work[t] = ss;
-    for (unsigned s = 128U; s > 0; s >>= 1U) {
-        __syncthreads();
-        if (t < s) work[t] += work[t + s];
-    }
-    __syncthreads();
-    const float inv = rsqrtf(work[0] / float(n) + eps);
-    for (unsigned j = t; j < n; j += 256U) {
-        const float v = (xr[j] - mean) * inv * gain[j];
-        orow[j] = bias ? (v + bias[j]) : v;
-    }
-}
+// rms_norm_out_batch_kernel extracted to include/strix/hip/core/rms_norm_rows.cuh.
 
 __global__ void vec_add_into_batch_kernel(float *__restrict__ dst,
                                           const float *__restrict__ a,
