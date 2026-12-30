@@ -1749,6 +1749,7 @@
 {"STRIX_NANO_HC_F16_OUT", "text", "site", "unclassified", ""},
 {"STRIX_NANO_HC_ONE_BARRIER", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_INDEXER_FORCE", "text", "site", "unclassified", ""},
+{"STRIX_NANO_IU4A4_GROUP", "text", "site", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_IU4_DENSE_RETILE", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_IU4_GDP6_RETILE", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_IU4_HEAD_SCREEN", "flag", "off", "unclassified", "docs/toggles.md"},
