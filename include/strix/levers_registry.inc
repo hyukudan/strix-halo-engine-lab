@@ -1044,6 +1044,7 @@
 {"STRIX_H3_ATTN_HEAD_SPLIT", "choice", "site", "unclassified", ""},
 {"STRIX_H3_ATTN_PERSIST", "choice", "site", "unclassified", ""},
 {"STRIX_H3_ATTN_PINGPONG", "choice", "site", "unclassified", ""},
+{"STRIX_H3_ATTN_TAIL_POOL", "choice", "site", "unclassified", "docs/models/minimax-h3/README.md"},
 {"STRIX_H3_ATTN_TUNE", "choice", "site", "unclassified", ""},
 {"STRIX_H3_ATTN_WAVES", "choice", "site", "unclassified", "docs/models/minimax-h3/README.md"},
 {"STRIX_H3_CUDA_GEMM_TILE", "text", "site", "unclassified", ""},

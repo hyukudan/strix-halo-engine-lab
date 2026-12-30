@@ -77,6 +77,12 @@ void set_tune(int mask);
 // One launch per (block, head) for blocks of more than 24576 keys (automatic, -1), always (1), never (0), or the
 // environment (-2, STRIX_H3_ATTN_HEAD_SPLIT=0/1). Same bits.
 void set_head_split(int mode);
+// Split head-split launches into full wave-aligned per-head launches plus one pooled tail launch (1), off (0), or the
+// environment (-1, STRIX_H3_ATTN_TAIL_POOL=0/1). Applies only when head split is active, !persistent(), and full_tiles > 0.
+// Same bits.
+void set_tail_pool(int on);
+// Override wave group count used by tail pooling (0 = query device occupancy).
+void set_tail_wave_override(unsigned groups);
 
 // Partials of blocks[0 .. nblocks) into slots slot0 .. slot0 + nblocks - 1 (one launch, grid z = block).
 void launch_partials(const Queries& q, const KeyBlock* blocks, unsigned nblocks, const Partials& p, unsigned slot0, void* stream);
