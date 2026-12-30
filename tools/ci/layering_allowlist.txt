@@ -153,7 +153,7 @@ model-kernel src/minimax/moe/mmx_prefill.hip 15
 model-kernel src/minimax/moe/mmx_prefill_core.hpp 7
 model-kernel src/minimax/rtxpf/fp32_identity.hip 5
 model-kernel src/models/muse_glimmer/reference.cu 1
-model-kernel src/models/nemochonk/flash_fast.cuh 52
+model-kernel src/models/nemochonk/flash_fast.cuh 47
 model-kernel src/models/nemochonk/flash_fast_cuda.cuh 54
 model-kernel src/models/nemochonk/flash_w4a16.cuh 10
 model-kernel src/models/nemochonk/flash_wy_fa.cuh 8
