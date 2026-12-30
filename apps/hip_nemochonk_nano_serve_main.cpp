@@ -1202,7 +1202,7 @@ int run(int argc, char** argv) {
 
     const bool compact = runner.mtp_drafter && gn::compact_mtp_drafter(opts.profile);
     const auto draft_fmt = compact ? gn::DenseFmt::IU4 : gn::DenseFmt::BF16;
-    const unsigned shortlist_k = compact ? gn::kDraftShortlist : 0U;
+    const unsigned shortlist_k = (compact || http_k1) ? gn::kDraftShortlist : 0U;
 #ifdef __HIPCC__
     if (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_SOA")) {
         runner.store.split_all_mxfp4_to_soa(runner.stream, "Main");
@@ -1235,14 +1235,22 @@ int run(int argc, char** argv) {
                                                      is_turbo, is_turbo);
     }
     unsigned eff_screen_bits = opts.screen_bits;
+    bool mtp_drafter_ready = false;
     if (eff_head_fmt == gn::HeadFmt::IU4) {
         runner.store.quantize_output_head_iu4(runner.stream, set.cfg.vocab);
         runner.use_iu4_head = true;
     } else if (eff_head_fmt == gn::HeadFmt::Q8_0) {
+        if (http_k1 && runner.mtp_drafter) {
+            // Build shortlist while output.weight is still BF16 (HIP builder accepts BF16/IU4 only).
+            gn::setup_mtp_drafter(runner, set, draft_fmt, shortlist_k, {});
+            mtp_drafter_ready = true;
+        }
         runner.store.quantize_output_head_q8(runner.stream, set.cfg.vocab);
         if (!opts.screen_bits_set) eff_screen_bits = 6U;
     }
-    gn::setup_mtp_drafter(runner, set, draft_fmt, shortlist_k, {});
+    if (!mtp_drafter_ready) {
+        gn::setup_mtp_drafter(runner, set, draft_fmt, shortlist_k, {});
+    }
     apply_default_prefill_chunk(runner, opts.ctx, opts.prefill_chunk_set);
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     if (pair_mode) {
@@ -1682,8 +1690,14 @@ int run(int argc, char** argv) {
                         cohort_backend->max_round_verify_rows() < verify_rows))
             throw std::runtime_error("Nano cohort backend lacks HTTP K=1 device drafts or verifier capacity");
         sv::CohortConfig cohort_cfg;
-        cohort_cfg.context_draft = false;
+        cohort_cfg.context_draft = http_k1;
+        cohort_cfg.draft.copy_edit = true;
+        cohort_cfg.draft.min_suffix = cohort_cfg.draft.copy_anchor = 8U;
+        cohort_cfg.draft.max_rows = 1U;
         cohort_cfg.max_draft = http_k1 ? 1U : 0U;
+        if (http_k1) {
+            cohort_cfg.max_draft_by_live = {0U, 1U, 0U, 1U, 0U, 0U, 0U, 0U};
+        }
         cohort_cfg.prompt_slice = opts.ctx;
         cohort_cfg.prompt_group = sv::PrefillGroupPolicy::from_process_env(sv::PrefillGroupPolicy::Mode::off);
         cohort_cfg.forward_prompts = false;
