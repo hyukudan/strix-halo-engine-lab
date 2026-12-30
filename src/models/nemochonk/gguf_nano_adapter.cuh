@@ -10796,7 +10796,7 @@ inline constexpr std::size_t kDirectMinBytes = 65536U;
 
 namespace wire = strix::pair::int8_g256_wire;
 namespace join = strix::hip::core::nano_mapped_join;
-using EpPolicy = std::array<std::uint32_t, 11>;
+using EpPolicy = std::array<std::uint32_t, 12>;
 
 struct Ep2Hooks {
     std::function<void(const EpPolicy&)> agree;
@@ -11346,7 +11346,7 @@ struct NanoRunner {
         prefill_chunk = rows;
     }
 
-    void agree_ep_policy(unsigned draft, std::string_view tier, unsigned batch) {
+    void agree_ep_policy(unsigned draft, unsigned copy_max, std::string_view tier, unsigned batch) {
         const auto requested = wire::decode_compact_wire_mode(wire::WireFormat::bf16);
         const bool mapped = join::mapped_decode_join_enabled() && !window_ring_mode;
         decode_wire = mapped ? requested : wire::WireFormat::fp32;
@@ -11358,11 +11358,13 @@ struct NanoRunner {
         ep_hooks.agree({0x45503201U, ep_rank, layout, wire::encode_decode_compact_wire(decode_wire),
                         unsigned(ep_hooks.has_direct), overlap, prefill_chunk, draft, batch,
                         tier == "exact" ? 0U : (tier == "fast" ? 1U : 2U),
-                        unsigned(draft_shortlist_enabled) | (unsigned(draft_shortlist_replicated) << 1U)});
+                        unsigned(draft_shortlist_enabled) | (unsigned(draft_shortlist_replicated) << 1U),
+                        copy_max});
         if (tier == "exact" && decode_wire == wire::WireFormat::int8_g256)
             throw std::invalid_argument("INT8 decode wire requires fast or turbo");
         std::cout << "EP2 decode wire=" << wire::wire_format_name(decode_wire)
                   << " direct_decode=" << (direct_decode() ? "on" : "off")
+                  << " copy_max=" << copy_max
                   << " shared_inter=" << local_shexp_inter << "\n";
     }
 
@@ -17989,7 +17991,8 @@ struct NanoRunner {
                 mtp_round_body(K, h_first, proposal.count);
             }
         };
-        if (use_graph) mtp_copy_graphs[candidate ? 0U : K][proposal.count].launch(stream, body);
+        // TP2 verifies via forward_batch_device's split EP graphs (ep_fwd_graphs[T][1], T<=kEpMaxGraphT).
+        if (use_graph && ep_world == 1U) mtp_copy_graphs[candidate ? 0U : K][proposal.count].launch(stream, body);
         else body();
         return true;
     }
@@ -19717,18 +19720,19 @@ inline int run_main(int argc, char **argv) {
         gpu::check(STRIX_GN_API(MemGetInfo)(&free_bytes, &total_bytes));
     runner.prefill_chunk = nano_launch::prefill_chunk(
         backend, eff_ep_world, ctx, free_bytes, prefill_chunk_set, prefill_chunk, large_chunk_target);
-#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-    if (eff_ep_world > 1U) {
-        runner.agree_ep_policy(runner.mtp_drafter ? mtp_draft : 0U, profile, concurrency);
-        runner.plan_ep_prefill();
-    }
-#endif
+    const bool copy_world_ok = runner.ep_world == 1U || (runner.ep_world == 2U && !runner.window_ring_mode);
     const bool copy15 = concurrency == 1U && runner.ep_world == 1U && mtp_draft && runner.mtp_drafter &&
                         !use_external && !spec_timing && !profile_decode && strix::envcfg::nano_copy15();
-    const unsigned copy_max = !copy15 && concurrency == 1U && runner.ep_world == 1U && !use_external &&
+    const unsigned copy_max = !copy15 && concurrency == 1U && copy_world_ok && !use_external &&
                               !spec_timing && !profile_decode &&
                               mtp_draft && runner.mtp_drafter && strix::envcfg::nano_copy_ngram(mtp_draft)
         ? strix::envcfg::number<unsigned>("STRIX_NANO_COPY_MAX", 7U, 0U, strix::lookup::max_draft) : 0U;
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    if (eff_ep_world > 1U) {
+        runner.agree_ep_policy(runner.mtp_drafter ? mtp_draft : 0U, copy_max, profile, concurrency);
+        runner.plan_ep_prefill();
+    }
+#endif
     const unsigned snapshot_rows = copy15 ? nano_copy_verify_rows : std::max(mtp_draft, copy_max) + 1U;
     const unsigned max_verify_rows = std::max(snapshot_rows, concurrency * (mtp_draft > 0U ? 2U : 1U));
     runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, max_verify_rows));
@@ -20197,7 +20201,7 @@ inline int run_main(int argc, char **argv) {
                     unsigned h_draft[strix::lookup::max_draft + 1]{}, h_target[strix::lookup::max_draft + 1]{};
                     strix::spec::AdaptiveMtpPlanner srv_mtp_planner(strix::spec::probing_mtp_config(mtp_draft));
                     if (rate_enabled) rate.begin_request(mtp_draft, use_graph);
-                    const bool copy = !copy15 && runner.ep_world == 1U && strix::envcfg::nano_copy_ngram(mtp_draft);
+                    const bool copy = !copy15 && copy_world_ok && strix::envcfg::nano_copy_ngram(mtp_draft);
                     strix::lookup::HistoryCopyRing history;
                     CopySequence sequence;
                     if (copy15) sequence.loop.emplace(turn_prompt);
@@ -20772,7 +20776,7 @@ inline int run_main(int argc, char **argv) {
                                        STRIX_GN_API(MemcpyHostToDevice), runner.stream));
         strix::spec::AdaptiveMtpPlanner mtp_planner(strix::spec::probing_mtp_config(mtp_draft));
         if (rate_enabled) rate.begin_request(mtp_draft, use_graph);
-        const bool copy = !copy15 && use_mtp && !use_external && runner.ep_world == 1U && !spec_timing &&
+        const bool copy = !copy15 && use_mtp && !use_external && copy_world_ok && !spec_timing &&
                           !profile_decode && strix::envcfg::nano_copy_ngram(mtp_draft);
         strix::lookup::HistoryCopyRing history;
         CopySequence sequence;
