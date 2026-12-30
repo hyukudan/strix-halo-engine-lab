@@ -228,8 +228,11 @@ inline ts_status plan_bank(const ts_desc *d, const tierstream::ResidencySeed &se
     }
     status = recipe::plan(d, device, host, hot, b, o, p, options.rows, nullptr, limits);
 #endif
+    // NCRTLT01 payloads start at byte 64, not a sector-aligned offset as required
+    // by Windows FILE_FLAG_NO_BUFFERING. Keep buffered I/O for compatibility
+    // with existing files. Padding the 64-byte header would shift every payload.
     if (status == TS_OK && options.unit_bytes != 0)
-        o.direct_io = 0; // NCRTLT01 has a 64B header (unaligned for Windows FILE_FLAG_NO_BUFFERING)
+        o.direct_io = 0;
 #if !defined(__HIPCC__)
     if (status == TS_OK) {
         o.dg_flush_ready = 1; // zero-wait cuStreamQuery after WriteValue32 for WDDM (fixes TS_1PASS=1 token 1 timeout)

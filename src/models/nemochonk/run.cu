@@ -1217,6 +1217,12 @@ int main(int argc, char **argv) try {
                 std::to_string(flash_fast::FlashFastRunner::max_supported_bm()) +
                 "); merge the WMMA/BM>8 kernel branch to raise it");
         }
+        const bool replace_rot_lut = strix::envcfg::flag("STRIX_F422_ROTLUT_REPLACE", false, strix::EnvFlagMatch::exact);
+        if (replace_rot_lut && rot_lut_dir.empty())
+            throw std::invalid_argument("STRIX_F422_ROTLUT_REPLACE=1 requires --rot-lut-dir");
+        if (replace_rot_lut && (use_multislot || eff_mtp_k))
+            throw std::invalid_argument("STRIX_F422_ROTLUT_REPLACE=1 requires --target-only --concurrency 1 "
+                                        "for single-token execution. Disable replacement for batched verify/decode.");
         using FastClock = std::chrono::steady_clock;
         const auto load_t0 = FastClock::now();
         flash_fast::FlashFastRunner fast_model(root, layer_paths, rl, dfmt, hfmt, fast_hip_graphs,
@@ -1229,7 +1235,7 @@ int main(int argc, char **argv) try {
                 std::snprintf(name, sizeof(name), "moe-%02u.rotlut", s);
                 rot_lut_paths.push_back((std::filesystem::path(rot_lut_dir) / name).string());
             }
-            fast_model.load_rot_lut_experts(rot_lut_paths);
+            fast_model.load_rot_lut_experts(rot_lut_paths, flash_fast::kTopK, replace_rot_lut);
         }
 
 #ifdef STRIX_ROW_EP2
@@ -1246,7 +1252,8 @@ int main(int argc, char **argv) try {
             // Symmetric startup capability & decode-wire negotiation (min(mine, peer) so ranks never mismatch).
             const auto req_decode_wire = fast_model.decode_wire_format();
             std::array<std::uint32_t, 4> my_caps{
-                0x32323446U, // "F422"
+                // Replacement uses token exchanges even for long prompts. Reject mixed peers.
+                replace_rot_lut ? 0x52323446U : 0x32323446U, // "F42R" or "F422"
                 rank,
                 pair::int8_g256_wire::encode_decode_compact_wire(req_decode_wire),
                 fast_model.has_shard_screen() ? 1U : 0U,
@@ -1257,7 +1264,7 @@ int main(int argc, char **argv) try {
             if (peer_caps[0] != my_caps[0] || peer_caps[1] > 1U || peer_caps[1] == rank) {
                 opened.host->abort_pair({rank, pair::FailureReason::protocol},
                                         "flash_fast pair capability handshake mismatch");
-                throw pair::ProtocolError("flash_fast pair capability handshake mismatch");
+                throw pair::ProtocolError("flash_fast pair capability mismatch. Check ranks and match STRIX_F422_ROTLUT_REPLACE on both peers.");
             }
             const auto peer_decode_wire = pair::int8_g256_wire::decode_decode_compact_wire(peer_caps[2] & 3U);
             const auto agreed_decode_wire =
@@ -1440,11 +1447,12 @@ int main(int argc, char **argv) try {
         }
 
         // Keep batched scratch setup and teardown outside the prefill timing.
-        if (ids.size() > 8)
+        const bool chunked_prefill = !replace_rot_lut && ids.size() > 8;
+        if (chunked_prefill)
             fast_model.ensure_prefill_scratch(static_cast<unsigned>(std::min<std::size_t>(prefill_chunk, ids.size())));
         const auto pf_t0 = FastClock::now();
         double pf_free_sec = 0.0;
-        if (ids.size() > 8) {
+        if (chunked_prefill) {
             for (std::size_t off = 0; off < ids.size(); off += prefill_chunk) {
                 const std::size_t cnt = std::min<std::size_t>(prefill_chunk, ids.size() - off);
                 fast_model.forward_prefill_chunk(std::span<const unsigned>(ids.data() + off, cnt), exchange_batch_fn);
