@@ -5,15 +5,34 @@
 // chunk. Per-layer arithmetic is unchanged: B receives A's exact residual, its fused next-layer input norm,
 // the taps rows and the unpublished K/V overlays of A's layers, and commits them like its own, so B's
 // committed stream equals the single-node one byte for byte.
+#include "strix/levers.hpp"
 #include "strix/pair/pipe.hpp"
+#include "strix/pair/window_ring.hpp"
 #include "gemma4/contracts/g4_types.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace strix::gemma4::prefill {
+// Opt-in window-ring prefill selector (STRIX_G4_PF_WINDOW_RING, default 0).
+[[nodiscard]] inline bool window_ring_enabled() {
+    const auto* v = ::strix::levers::raw("STRIX_G4_PF_WINDOW_RING");
+    return v && std::string_view(v) == "1";
+}
+// Single-layer resident seam for strix::pair::ring::prefill. When active, DevicePrefill::pass
+// executes only layer `single_layer` with LAST_KV disabled and skips final norm/head for
+// non-final layers. Callers set `prepare_inputs = true` on layer 0 of a window and carry
+// `x_ready` across consecutive layers of the same window.
+struct WindowRingSeam {
+    bool active = false;
+    bool prepare_inputs = true;
+    bool x_ready = false;
+    std::uint32_t single_layer = 0;
+};
+inline WindowRingSeam window_ring_seam;
 struct PairStage {
     strix::pair::Pipe* pipe = nullptr; // null: single node (no seam work at all)
     unsigned rank = 0, cut = 0;

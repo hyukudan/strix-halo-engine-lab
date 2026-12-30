@@ -779,6 +779,7 @@
 {"STRIX_G4_PAIR_PROFILE", "flag", "off", "unclassified", ""},
 {"STRIX_G4_PAIR_RANK", "text", "site", "unclassified", ""},
 {"STRIX_G4_PAIR_TILE", "text", "site", "unclassified", ""},
+{"STRIX_G4_PF_WINDOW_RING", "flag", "off", "unclassified", ""},
 {"STRIX_G4_PREFILL", "text", "site", "profile", ""},
 {"STRIX_G4_PREFILL_A8_KERNEL", "text", "site", "unclassified", ""},
 {"STRIX_G4_PREFILL_ATTN", "text", "site", "profile", "docs/models/nemotron-3.5-bolt-e4b/README.es.md"},
