@@ -228,8 +228,8 @@ __device__ __forceinline__ std::size_t u_offset(unsigned blk, unsigned row, unsi
 }
 template <bool Rows, unsigned GroupA = rot::kGroupA>
 __global__ __launch_bounds__(256) void quantise_kernel(const float* __restrict__ x, unsigned x_stride, Act a, float clip = 1.0f) {
-    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
 #pragma clang fp contract(off)
+    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
     const unsigned lane = threadIdx.x & 31U, row = blockIdx.x * 8U + (threadIdx.x >> 5U);
     const unsigned mp = padded_rows(a.rows), in = a.in, blocks = in / rot::kBlock, steps = (blocks + 1U) / 2U;
     if (row >= mp) return;

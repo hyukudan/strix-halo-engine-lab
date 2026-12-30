@@ -95,10 +95,10 @@ static_assert(std::int64_t{kBlock} * 56 * kUMax < (std::int64_t{1} << 24), "a bl
 // default 1.0f preserves contract v1 exactly, 0.9f implements Opus S1 clipping on G64 layers.
 template <unsigned GroupA = kGroupA>
 STRIX_ROT_HD inline float quantise_row(float* y, unsigned in, std::int8_t* codes, std::uint8_t* u, float clip = 1.0f) {
-    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
+    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
     float amax_m = 0.0f, bad = 0.0f;
     bool finite = true;
     for (unsigned b = 0; b < in; b += kBlock) a4_tiles::fwht128(y + b);
@@ -420,11 +420,11 @@ STRIX_ROT_HD inline void requantise_block(const std::uint8_t* src, const std::ui
 template <unsigned GroupA = kGroupA>
 STRIX_ROT_HD inline float dot(const std::int8_t* acodes, const std::uint8_t* u, float base, const std::uint8_t* wpack,
                              const float* wstep, unsigned in, unsigned outputs, unsigned n) {
-    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
-    constexpr unsigned kGroups = kBlock / GroupA;
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
+    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
+    constexpr unsigned kGroups = kBlock / GroupA;
     std::int32_t c = 0;
     float acc = 0.0f;
     for (unsigned b = 0; b < in / kBlock; ++b) {
