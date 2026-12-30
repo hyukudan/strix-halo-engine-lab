@@ -3152,8 +3152,9 @@ class FlashFastCudaRunner {
         d_route_ids_.ensure(std::size_t(T) * kTopK);
         d_row_idx_.ensure(std::size_t(T) * kTopK);
         d_slot_idx_.ensure(std::size_t(T) * kTopK);
-        // For T==1 decode, act_slots holds kTopK*kHidden. For prefill, max per-expert rows can be up to T.
-        d_act_slots_.ensure(std::size_t(std::max(T, kTopK)) * kHidden);
+        // Reserve full verify-batch capacity (kMaxVerifyGraphBm * kTopK) up front so
+        // late growth on the MXFP4 path can never free a buffer referenced by a captured graph.
+        d_act_slots_.ensure(std::size_t(std::max(T, kMaxVerifyGraphBm * kTopK)) * kHidden);
         d_y_slots_.ensure(std::size_t(T) * kTopK * kLatent);
         d_h_final_.ensure(std::size_t(T) * kD);
         d_x_bf16_.ensure(std::size_t(T) * 22528U);
@@ -3954,7 +3955,9 @@ class FlashFastCudaRunner {
     void launch_routed_ts_batch(int g, unsigned T) {
         const unsigned n_slots = T * kTopK;
         d_act_slots_.ensure(std::size_t(n_slots) * kHidden);
-        if (T >= 2U && T <= kMaxVerifyGraphBm) {
+        static_assert(kMaxVerifyGraphBm * kTopK <= 64U, "build_verify_expert_groups_kernel expects n_slots <= 64");
+        static const bool verify_dedup = strix::envcfg::flag("STRIX_FLASH_VERIFY_DEDUP", false);
+        if (verify_dedup && T >= 2U && T <= kMaxVerifyGraphBm) {
             // Device-side expert deduplication across verify rows (zero host sync, CUDA Graph safe).
             d_verify_groups_.ensure(n_slots);
             ::strix::cuda_core::moe_verify_dedup::build_verify_expert_groups_kernel<kTopK>

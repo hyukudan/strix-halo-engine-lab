@@ -11,6 +11,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 
@@ -32,6 +33,10 @@ __global__ void build_verify_expert_groups_kernel(const unsigned *__restrict__ r
                                                     VerifyExpertGroup *__restrict__ groups) {
     static_assert(kTopK <= 16U, "build_verify_expert_groups_kernel expects kTopK <= 16");
     constexpr unsigned kMaxSlots = 64U;
+    if (n_slots > kMaxSlots) {
+        assert(false && "build_verify_expert_groups_kernel requires n_slots <= 64");
+        return;
+    }
     __shared__ unsigned s_ids[kMaxSlots];
     __shared__ unsigned s_warp_cnt[2];
 
@@ -40,37 +45,38 @@ __global__ void build_verify_expert_groups_kernel(const unsigned *__restrict__ r
     s_ids[tid] = eid;
     __syncthreads();
 
-    bool is_first = false;
+    // Start a new group at every 4th duplicate (prior % 4 == 0) so no slot is ever
+    // dropped even if NaN logits emit the same expert more than 4 times. Total groups <= n_slots.
+    bool is_group_head = false;
     if (tid < n_slots) {
-        is_first = true;
+        unsigned prior = 0U;
         for (unsigned j = 0U; j < tid; ++j) {
-            if (s_ids[j] == eid) {
-                is_first = false;
-                break;
-            }
+            if (s_ids[j] == eid)
+                ++prior;
         }
+        is_group_head = ((prior & 3U) == 0U);
     }
     const unsigned wid = tid >> 5;
     const unsigned lane = tid & 31U;
-    const unsigned mask = __ballot_sync(0xffffffffU, is_first);
+    const unsigned mask = __ballot_sync(0xffffffffU, is_group_head);
     if (lane == 0U)
         s_warp_cnt[wid] = __popc(mask);
     __syncthreads();
 
-    const unsigned total_unique = s_warp_cnt[0] + s_warp_cnt[1];
-    if (is_first) {
+    const unsigned total_groups = s_warp_cnt[0] + s_warp_cnt[1];
+    if (is_group_head) {
         const unsigned g_idx = (wid ? s_warp_cnt[0] : 0U) + __popc(mask & ((1U << lane) - 1U));
         VerifyExpertGroup grp{};
         grp.eid = eid;
         unsigned cnt = 0U;
-        for (unsigned j = tid; j < n_slots; ++j) {
-            if (s_ids[j] == eid && cnt < 4U)
+        for (unsigned j = tid; j < n_slots && cnt < 4U; ++j) {
+            if (s_ids[j] == eid)
                 grp.slot[cnt++] = j;
         }
         grp.count = cnt;
         groups[g_idx] = grp;
     }
-    if (tid < n_slots && tid >= total_unique) {
+    if (tid < n_slots && tid >= total_groups) {
         VerifyExpertGroup empty{};
         empty.count = 0U;
         groups[tid] = empty;
