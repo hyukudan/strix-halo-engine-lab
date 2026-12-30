@@ -66,6 +66,124 @@ int main() {
         for (size_t j = 0; j < 4; ++j)
             raw.push_back({&file, expected.size() + 1 + n * slot_offsets[j], span_bytes[j], slot_offsets[j]});
         check(raw);
+
+        // Sparse ID-indexed multi-plane reads: unsorted + duplicate IDs,
+        // crossing the 8 MiB unaligned plane chunk boundary (9+ contiguous slots
+        // for span_bytes[0] = 1 MiB). Unrouted slots must stay untouched.
+        {
+            const std::vector<std::uint64_t> ids{9, 1, 9, 2, 0, 3, 4, 5, 6, 7, 8, 1};
+            constexpr unsigned char kSentinel = 0xA5;
+            auto check_sparse = [&](std::vector<BankPlane> planes) {
+                std::fill(actual.begin(), actual.end(), kSentinel);
+                auto tasks = read_sparse_bank_planes(planes, ids, actual.data(), slot_bytes, n, 4);
+                assert(tasks.size() <= 4);
+                for (auto &task : tasks) task.get();
+                for (std::size_t slot = 0; slot < n; ++slot) {
+                    const bool routed = (slot <= 9);
+                    const auto *got = actual.data() + slot * slot_bytes;
+                    if (routed) {
+                        assert(std::equal(got, got + slot_bytes, expected.data() + slot * slot_bytes));
+                    } else {
+                        for (std::size_t b = 0; b < slot_bytes; ++b) assert(got[b] == kSentinel);
+                    }
+                }
+            };
+            check_sparse({{&file, 0, slot_bytes, 0}});
+            check_sparse(raw);
+
+            // Empty IDs return immediately without writing anything.
+            std::fill(actual.begin(), actual.end(), kSentinel);
+            auto empty_tasks = read_sparse_bank_planes(raw, {}, actual.data(), slot_bytes, n, 4);
+            assert(empty_tasks.empty());
+            for (unsigned char b : actual) assert(b == kSentinel);
+
+            // Out-of-range expert ID (>= slot_count) throws std::out_of_range.
+            bool threw_oor = false;
+            try {
+                const std::vector<std::uint64_t> bad_ids{0, n};
+                (void)read_sparse_bank_planes(raw, bad_ids, actual.data(), slot_bytes, n, 4);
+            } catch (const std::out_of_range &) {
+                threw_oor = true;
+            }
+            assert(threw_oor);
+
+            // Zero slot_count with non-empty IDs throws std::invalid_argument.
+            bool threw_zero = false;
+            try {
+                const std::vector<std::uint64_t> one_id{0};
+                (void)read_sparse_bank_planes(raw, one_id, actual.data(), slot_bytes, 0, 4);
+            } catch (const std::invalid_argument &) {
+                threw_zero = true;
+            }
+            assert(threw_zero);
+
+            // Overlapping plane destination ranges throw std::invalid_argument.
+            bool threw_overlap = false;
+            try {
+                std::vector<BankPlane> overlapping{
+                    {&file, 0, span_bytes[0], 0},
+                    {&file, 0, span_bytes[1], span_bytes[0] - 16},
+                };
+                const std::vector<std::uint64_t> one_id{0};
+                (void)read_sparse_bank_planes(overlapping, one_id, actual.data(), slot_bytes, n, 4);
+            } catch (const std::invalid_argument &) {
+                threw_overlap = true;
+            }
+            assert(threw_overlap);
+
+            // Failed read: BankReadGuard drains ALL returned futures before rethrowing.
+            std::vector<BankPlane> past_eof = raw;
+            past_eof[2].offset = expected.size() + 1024ULL * 1024ULL * 64ULL;
+            bool threw_io = false;
+            std::vector<std::future<void>> fail_tasks;
+            try {
+                fail_tasks = read_sparse_bank_planes(past_eof, ids, actual.data(), slot_bytes, n, 4);
+                detail::BankReadGuard guard(std::move(fail_tasks));
+                guard.wait_all();
+            } catch (const std::exception &) {
+                threw_io = true;
+            }
+            assert(threw_io);
+        }
     }
     std::filesystem::remove(path);
+
+    // Aligned contiguous run crossing the 32 MiB chunk boundary (35 x 1 MiB).
+    {
+        constexpr std::size_t kStride = std::size_t{1} << 20U;
+        constexpr std::size_t kSlots = 35;
+        std::vector<unsigned char> exp32(kSlots * kStride);
+        std::vector<unsigned char> store32(exp32.size() + PositionedFile::kAlign);
+        auto sp32 = store32.size();
+        void *p32 = store32.data();
+        auto *al32 = static_cast<unsigned char *>(std::align(PositionedFile::kAlign, exp32.size(), p32, sp32));
+        assert(al32);
+        for (std::size_t i = 0; i < exp32.size(); i += 4096)
+            exp32[i] = static_cast<unsigned char>((i / 4096 * 37) % 251);
+        const auto p32_path = std::filesystem::path("magi2_t2v_cache_test_32m.bin");
+        {
+            std::ofstream out(p32_path, std::ios::binary);
+            out.write(reinterpret_cast<const char *>(exp32.data()), std::streamsize(exp32.size()));
+            assert(out.good());
+        }
+        PositionedFile f32;
+        f32.open(p32_path, true);
+        std::vector<std::uint64_t> ids32;
+        for (std::size_t i = 0; i < kSlots; ++i)
+            if (i != 17) ids32.push_back(i);
+        std::fill(al32, al32 + exp32.size(), 0x5A);
+        auto tasks = read_sparse_bank_planes({{&f32, 0, kStride, 0}}, ids32, al32, kStride, kSlots, 8);
+        assert(tasks.size() <= 8);
+        detail::BankReadGuard guard(std::move(tasks));
+        guard.wait_all();
+        for (std::size_t slot = 0; slot < kSlots; ++slot) {
+            const auto *got = al32 + slot * kStride;
+            if (slot != 17) {
+                assert(std::equal(got, got + kStride, exp32.data() + slot * kStride));
+            } else {
+                for (std::size_t b = 0; b < kStride; b += 4096) assert(got[b] == 0x5A);
+            }
+        }
+        std::filesystem::remove(p32_path);
+    }
 }
