@@ -268,7 +268,7 @@ inline bool read_header_direct_win32(const fs::path &p, U file_size, U &out_n, s
 {
     constexpr U kSector = 4096U;
     HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                           nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
     if (h == INVALID_HANDLE_VALUE)
         return false;
     struct HandleGuard
@@ -300,8 +300,10 @@ inline bool read_header_direct_win32(const fs::path &p, U file_size, U &out_n, s
             if (!ReadFile(h, static_cast<unsigned char *>(buf) + done, want, &got, nullptr))
                 return false;
             if (got == 0)
-                return done >= file_size;
+                return false;
             done += got;
+            if (offset + done >= file_size)
+                return true;
         }
         return true;
     };
@@ -317,6 +319,7 @@ inline bool read_header_direct_win32(const fs::path &p, U file_size, U &out_n, s
         n = n * 256 + static_cast<unsigned char>(pb[size_t(i)]);
     if (n > file_size - 8U)
         throw std::runtime_error("incomplete header");
+    require(n && n <= 100000000U, "invalid metadata length");
     out_n = n;
     out_json.resize(static_cast<size_t>(n));
     const U total = 8U + n;
