@@ -34,14 +34,18 @@ struct IndexFor {
 };
 struct Candidate { unsigned id; float dot; };
 template<class C>
-struct WorkspaceFor {
+struct RowState {
     float upper[C::size];
     Candidate candidates[C::size];
-    unsigned ids[limit], planes[C::words][5];
-    float step, add[2];
-    int bias[2];
+    unsigned ids[limit];
     unsigned count, kept, invalid;
     Winner probes[C::probes];
+};
+
+template<class C>
+struct WorkspaceFor {
+    QueryFor<C> queries[2];
+    RowState<C> state[2];
 };
 
 using Index = IndexFor<Nano>;
@@ -153,10 +157,13 @@ __global__ void encode(IndexFor<C> *idx, Head head) {
 }
 
 template<unsigned Bits, bool ResetBad, class C>
-static __global__ void prepare(const IndexFor<C> *idx, WorkspaceFor<C> *s, const float *x, unsigned *bad, float sigma) {
+static __global__ void prepare(const IndexFor<C> *idx, WorkspaceFor<C> *ws, const float *x, unsigned *bad, float sigma) {
     static_assert(C::words <= tile);
     __shared__ float v[C::columns], tmp[C::columns];
     const unsigned t = threadIdx.x;
+    auto *s = &ws->state[blockIdx.x];
+    auto &qrow = ws->queries[blockIdx.x];
+    x += blockIdx.x * C::columns;
     for (unsigned i = t; i < C::columns; i += tile) v[i] = x[i];
     transform<true>(idx, v, tmp);
     float sq = 0, peak = 0;
@@ -167,11 +174,11 @@ static __global__ void prepare(const IndexFor<C> *idx, WorkspaceFor<C> *s, const
     const float norm = sqrtf(reduce(sq));
     const float step = reduce<true>(peak) / 15.f;
     if (!t) {
-        if constexpr (ResetBad) *bad = 0;
+        if (ResetBad && !blockIdx.x) *bad = 0;
         s->invalid = idx->invalid || !isfinite(norm) || !(step > 0);
         s->count = s->kept = 0;
-        s->step = step;
-        for (unsigned k = 0; k < 2; ++k) s->add[k] = idx->env[k].template allowance<C::columns>(norm, step, sigma);
+        qrow.step = step;
+        for (unsigned k = 0; k < 2; ++k) qrow.add[k] = idx->env[k].template allowance<C::columns>(norm, step, sigma);
     }
     int qsum = 0;
     if (t < C::words) {
@@ -183,43 +190,43 @@ static __global__ void prepare(const IndexFor<C> *idx, WorkspaceFor<C> *s, const
             const unsigned q = unsigned(value);
             for (unsigned p = 0; p < 5; ++p) planes[p] |= ((q >> p) & 1U) << j;
         }
-        for (unsigned p = 0; p < 5; ++p) s->planes[t][p] = planes[p];
+        for (unsigned p = 0; p < 5; ++p) qrow.planes[t][p] = planes[p];
     }
     const float first = reduce(t < Split<Bits, C::columns, C::size>::first ? float(qsum) : 0.f);
     const float last = reduce(t >= Split<Bits, C::columns, C::size>::first ? float(qsum) : 0.f);
     if (!t) {
-        s->bias[0] = int(first);
-        s->bias[1] = int(last);
+        qrow.bias[0] = int(first);
+        qrow.bias[1] = int(last);
     }
-}
-
-template<unsigned Bits, bool Tail, class C>
-__device__ inline float sketch(const unsigned *bits, const WorkspaceFor<C> *s, unsigned r) {
-    using Layout = Split<Bits, C::columns, C::size>;
-    constexpr unsigned Start = Tail ? Layout::first : 0;
-    constexpr unsigned Words = Tail ? Layout::last : Layout::first;
-    int sum = 0;
-    for (unsigned j = 0; j < Words; ++j) {
-        const unsigned sign = bits[Tail ? Layout::tail_offset(r,j) : Layout::scan_offset(r,j)];
-        for (unsigned p = 0; p < 5; ++p) {
-            const unsigned q = s->planes[Start+j][p];
-            sum += plane_weight(p) * int(__popc(sign & q));
-        }
-    }
-    return float(2 * sum - s->bias[Start != 0]) * s->step;
 }
 
 template<unsigned Bits, class C>
-static __global__ void scan(const IndexFor<C> *idx, WorkspaceFor<C> *s) {
+__device__ inline float tail_sketch(const unsigned *bits, const QueryFor<C> *q, unsigned r) {
+    using Layout = Split<Bits, C::columns, C::size>;
+    int sum = 0;
+    for (unsigned j = 0; j < Layout::last; ++j) {
+        const unsigned sign = bits[Layout::tail_offset(r,j)];
+        for (unsigned p = 0; p < 5; ++p)
+            sum += plane_weight(p) * int(__popc(sign & q->planes[Layout::first+j][p]));
+    }
+    return float(2 * sum - q->bias[1]) * q->step;
+}
+
+template<unsigned Bits, unsigned N, class C>
+static __global__ void scan(const IndexFor<C> *idx, WorkspaceFor<C> *ws) {
     const unsigned r = blockIdx.x * tile + threadIdx.x;
     if (r >= C::size) return;
-    const float upper = idx->scale[0][r] * (sketch<Bits,false>(idx->signs,s,r) + s->add[0]);
-    if (!isfinite(upper)) atomicExch(&s->invalid, 1U);
-    s->upper[r] = upper;
+    float upper[N];
+    prefix_upper<Bits>(idx->signs, r, idx->scale[0][r], ws->queries, upper);
+    for (unsigned m = 0; m < N; ++m) {
+        auto &s = ws->state[m];
+        if (!isfinite(upper[m])) atomicExch(&s.invalid, 1U);
+        s.upper[r] = upper[m];
+    }
 }
 
 template<class Head, class C>
-__global__ void threshold(WorkspaceFor<C> *s, Head head, const float *x, unsigned *bad) {
+__global__ void threshold(RowState<C> *s, Head head, const float *x, unsigned *bad) {
     __shared__ Winner buf[tile];
     const unsigned t = threadIdx.x;
     Winner w{-INFINITY, 0};
@@ -241,14 +248,14 @@ __global__ void threshold(WorkspaceFor<C> *s, Head head, const float *x, unsigne
 }
 
 template<class C>
-__device__ inline float probe_max(const WorkspaceFor<C> *s) {
+__device__ inline float probe_max(const RowState<C> *s) {
     float x = -INFINITY;
     for (unsigned i = threadIdx.x; i < C::probes; i += tile) x = fmaxf(x, s->probes[i].score);
     return reduce<true>(x);
 }
 
 template<class C>
-static __global__ void compact(const IndexFor<C> *idx, WorkspaceFor<C> *s, float margin) {
+static __global__ void compact(const IndexFor<C> *idx, RowState<C> *s, const QueryFor<C> *q, float margin) {
     const unsigned t = threadIdx.x, r = blockIdx.x * tile + t;
     const float cut = probe_max(s) + margin;
 
@@ -257,17 +264,17 @@ static __global__ void compact(const IndexFor<C> *idx, WorkspaceFor<C> *s, float
     if (upper >= cut) {
         const unsigned pos = atomicAdd(&s->count, 1U);
         const float f = idx->scale[0][r];
-        s->candidates[pos] = {r, f == 0.f ? 0.f : upper / f - s->add[0]};
+        s->candidates[pos] = {r, f == 0.f ? 0.f : upper / f - q->add[0]};
     }
 }
 
 template<unsigned Bits, class C>
-static __global__ void refine(const IndexFor<C> *idx, WorkspaceFor<C> *s, float margin) {
+static __global__ void refine(const IndexFor<C> *idx, RowState<C> *s, const QueryFor<C> *q, float margin) {
     const float cut = probe_max(s) + margin;
     for (unsigned i = blockIdx.x * tile + threadIdx.x; i < s->count; i += gridDim.x * tile) {
         Candidate c = s->candidates[i];
-        float dot = c.dot + sketch<Bits,true>(idx->signs,s,c.id);
-        const float upper = idx->scale[1][c.id] * (dot + s->add[1]);
+        float dot = c.dot + tail_sketch<Bits>(idx->signs,q,c.id);
+        const float upper = idx->scale[1][c.id] * (dot + q->add[1]);
         if (!isfinite(upper)) atomicExch(&s->invalid, 1U);
         if (upper >= cut) {
             unsigned pos = atomicAdd(&s->kept, 1U);
@@ -278,7 +285,7 @@ static __global__ void refine(const IndexFor<C> *idx, WorkspaceFor<C> *s, float 
 
 // Fixed grid for graph replay. Retain probes even if their own bounds undershoot.
 template<class Head, class C>
-__global__ void rescore(WorkspaceFor<C> *s, Head head, const float *x, unsigned *bad,
+__global__ void rescore(RowState<C> *s, Head head, const float *x, unsigned *bad,
                         float *values, unsigned *ids) {
     __shared__ Winner buf[waves];
     const unsigned t = threadIdx.x, warp = t / 32;
@@ -335,18 +342,26 @@ Error build(IndexFor<C> *idx, Head head, Stream stream) {
     return launch_status();
 }
 
-template<unsigned Bits, bool ResetBad, class Head, class C>
-Error launch_split(const IndexFor<C> *idx, WorkspaceFor<C> *s, Head head, const float *x, unsigned *bad,
+template<unsigned Bits, bool ResetBad, unsigned N, class Head, class C>
+Error launch_split(const IndexFor<C> *idx, WorkspaceFor<C> *ws, Head head, const float *x, unsigned *bad,
                   float *values, unsigned *ids, float sigma, Stream stream) {
     static_assert(std::is_same_v<C, Nano> || Bits == C::prefix);
+    static_assert(N == 1 || N == 2);
     constexpr float margin = 0.f; // greedy only
-    prepare<Bits, ResetBad><<<1,tile,0,stream>>>(idx,s,x,bad,sigma);
-    scan<Bits><<<C::blocks,tile,0,stream>>>(idx,s);
-    threshold<<<C::probes,tile,0,stream>>>(s,head,x,bad);
-    compact<<<C::blocks,tile,0,stream>>>(idx,s,margin);
-    refine<Bits><<<64,tile,0,stream>>>(idx,s,margin);
-    rescore<<<partials,tile,0,stream>>>(s,head,x,bad,values,ids);
-    return launch_status();
+    prepare<Bits, ResetBad><<<N,tile,0,stream>>>(idx,ws,x,bad,sigma);
+    scan<Bits,N><<<C::blocks,tile,0,stream>>>(idx,ws);
+    for (unsigned m = 0; m < N; ++m) {
+        const auto row = row_at<C::columns>(m, x, values, ids);
+        auto *s = &ws->state[m];
+        const auto *q = &ws->queries[m];
+        threshold<<<C::probes,tile,0,stream>>>(s,head,row.hidden,bad);
+        compact<<<C::blocks,tile,0,stream>>>(idx,s,q,margin);
+        refine<Bits><<<64,tile,0,stream>>>(idx,s,q,margin);
+        rescore<<<partials,tile,0,stream>>>(s,head,row.hidden,bad,row.values,row.ids);
+        const auto status = launch_status();
+        if (status != success) return status;
+    }
+    return success;
 }
 
 template<bool ResetBad = true, class Head, class C>
@@ -354,21 +369,20 @@ Error launch(const IndexFor<C> *idx, WorkspaceFor<C> *s, Head head, const float 
                   float *values, unsigned *ids, float sigma, Stream stream) {
     if constexpr (std::is_same_v<C, Nano>) {
         if (active_prefix() == 1536)
-            return launch_split<1536, ResetBad>(idx,s,head,x,bad,values,ids,sigma,stream);
+            return launch_split<1536, ResetBad, 1>(idx,s,head,x,bad,values,ids,sigma,stream);
     }
-    return launch_split<C::prefix, ResetBad>(idx,s,head,x,bad,values,ids,sigma,stream);
+    return launch_split<C::prefix, ResetBad, 1>(idx,s,head,x,bad,values,ids,sigma,stream);
 }
 
-// Only the first prepare clears the batch error flag. Stream order allows
-// the second prepare to reset counters after the first rescore completes.
 template<class Head, class C>
 Error launch_pair(const IndexFor<C> *idx, WorkspaceFor<C> *s, Head head, const float *hidden, unsigned *bad,
                        float *values, unsigned *ids, float sigma, Stream stream) {
-    const auto a = row_at<C::columns>(0, hidden, values, ids);
-    const auto b = row_at<C::columns>(1, hidden, values, ids);
-    const auto status = launch(idx, s, head, a.hidden, bad, a.values, a.ids, sigma, stream);
-    if (status != success) return status;
-    return launch<false>(idx, s, head, b.hidden, bad, b.values, b.ids, sigma, stream);
+    if constexpr (std::is_same_v<C, Nano>) {
+        if (active_prefix() == 1536)
+            return launch_split<1536, true, 2>(idx,s,head,hidden,bad,values,ids,sigma,stream);
+    }
+    return launch_split<C::prefix, true, 2>(idx,s,head,hidden,bad,values,ids,sigma,stream);
 }
+
 } // namespace strix::core::screen_head_rot
 #endif

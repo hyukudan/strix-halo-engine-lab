@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/env_flags.hpp"
+#include <bit>
 #include <cmath>
 #include <cstdint>
 
@@ -41,8 +42,7 @@ inline float configured_sigma() {
 #define STRIX_ROT_HD
 #endif
 
-// Packed partials feed one batched final reduction. The workspace itself
-// can be reused after each row's rescore on the same stream.
+// Packed partials feed one batched final reduction.
 struct Row {
     const float *hidden;
     float *values;
@@ -129,6 +129,46 @@ STRIX_ROT_HD inline int quantize(float x, float step, unsigned seed) {
 
 STRIX_ROT_HD constexpr int plane_weight(unsigned p) {
     return p == 4 ? -16 : 1 << p;
+}
+
+template<class C>
+struct QueryFor {
+    unsigned planes[C::words][5];
+    float step, add[2];
+    int bias[2];
+};
+
+using Query = QueryFor<Config<>>;
+
+// Both accumulators consume the same tiled sign word before advancing.
+template<unsigned Bits, unsigned N, class C>
+STRIX_ROT_HD inline void prefix_upper(const unsigned *bits, unsigned r, float scale,
+                                       const QueryFor<C> *queries, float (&upper)[N]) {
+    int sum[N]{};
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll 4
+#endif
+    for (unsigned j = 0; j < Split<Bits, C::columns, C::size>::first; ++j) {
+        const unsigned sign = bits[Split<Bits, C::columns, C::size>::scan_offset(r,j)];
+        for (unsigned m = 0; m < N; ++m) {
+            for (unsigned p = 0; p < 5; ++p) {
+                const unsigned mask = sign & queries[m].planes[j][p];
+#if defined(__HIP_DEVICE_COMPILE__)
+                const int count = __builtin_popcount(mask);
+#elif defined(__CUDA_ARCH__)
+                const int count = __popc(mask);
+#else
+                const int count = std::popcount(mask);
+#endif
+                sum[m] += plane_weight(p) * count;
+            }
+        }
+    }
+    for (unsigned m = 0; m < N; ++m) {
+        const auto &q = queries[m];
+        const float dot = float(2 * sum[m] - q.bias[0]) * q.step;
+        upper[m] = scale * (dot + q.add[0]);
+    }
 }
 
 STRIX_ROT_HD constexpr bool fallback(unsigned count, bool invalid = false) {

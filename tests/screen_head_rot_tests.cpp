@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <numeric>
 #include <random>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace strix::core::screen_head_rot;
@@ -90,6 +92,57 @@ static bool check_verify_pair(unsigned kept0, unsigned kept1) {
     return true;
 }
 
+// A zero tail and unit scales make the prefix cut the final survivor cut.
+// Row zero overflows even though row one has only a handful of survivors.
+template<unsigned Bits>
+static bool check_pair_scan() {
+    constexpr unsigned n = limit + tile;
+    Query queries[2]{};
+    std::mt19937 rng(Bits);
+    for (auto &q : queries)
+        for (auto &word : q.planes)
+            for (auto &plane : word) plane = static_cast<unsigned>(rng());
+    queries[0].step = 0.125f;
+    queries[1].step = 0.25f;
+    queries[0].bias[0] = 123;
+    queries[1].bias[0] = -321;
+    queries[0].add[0] = 65536.f;
+    queries[1].add[0] = 7.f;
+    std::vector<unsigned> signs(n * Split<Bits>::first);
+    for (auto &word : signs) word = static_cast<unsigned>(rng());
+
+    std::vector<float> paired[2], single[2];
+    for (unsigned r = 0; r < n; ++r) {
+        float both[2];
+        prefix_upper<Bits>(signs.data(), r, 1.f, queries, both);
+        for (unsigned m = 0; m < 2; ++m) {
+            float one[1];
+            prefix_upper<Bits>(signs.data(), r, 1.f, queries + m, one);
+            if (std::bit_cast<unsigned>(both[m]) != std::bit_cast<unsigned>(one[0])) return false;
+            paired[m].push_back(both[m]);
+            single[m].push_back(one[0]);
+        }
+    }
+    const auto finish = [](const std::vector<float> &upper, unsigned m) {
+        const float cut = m ? *std::max_element(upper.begin(), upper.end()) : 0.f;
+        std::vector<unsigned> survivors;
+        for (unsigned r = 0; r < n; ++r)
+            if (upper[r] >= cut) survivors.push_back(r);
+        const bool dense = fallback(static_cast<unsigned>(survivors.size()));
+        Winner w{-INFINITY, 0};
+        for (unsigned i = 0; i < (dense ? n : survivors.size()); ++i) {
+            const unsigned r = dense ? i : survivors[i];
+            w = best(w, {float(r), r});
+        }
+        return std::tuple{dense, w.id, w.score, std::move(survivors)};
+    };
+    for (unsigned m = 0; m < 2; ++m) {
+        const auto result = finish(paired[m], m);
+        if (std::get<0>(result) != (m == 0) || result != finish(single[m], m)) return false;
+    }
+    return true;
+}
+
 template<unsigned prefix>
 static int check_split(float baseline, float tighter);
 
@@ -104,6 +157,16 @@ static bool check_shape() {
             if (pos >= seen.size() || seen[pos]++) return false;
         }
     }
+    // The last prefix word in a partial tile must feed both queries.
+    std::vector<unsigned> signs(R * Layout::words);
+    signs[Layout::scan_offset(R - 1, Layout::first - 1)] = 1;
+    QueryFor<Layout> queries[2]{};
+    queries[0].step = queries[1].step = 1.f;
+    queries[0].planes[Layout::first - 1][0] = 1;
+    queries[1].planes[Layout::first - 1][4] = 1;
+    float upper[2];
+    prefix_upper<B>(signs.data(), R - 1, 1.f, queries, upper);
+    if (upper[0] != 2.f || upper[1] != -32.f) return false;
     std::vector<float> v(W), tmp(W);
     for (unsigned i = 0; i < W; ++i) v[i] = float(int(i % 17) - 8);
     const auto energy = [&] { return std::inner_product(v.begin(), v.end(), v.begin(), 0.0); };
@@ -116,6 +179,7 @@ int main() {
     static_assert(Config<>::words == 96 && Config<>::probes == shards);
     static_assert(Config<4096, 248320>::probes == 243);
     if (!check_shape<4096, 1025, 2048>() || !check_shape<2560, 259, 1536>()) return 1;
+    if (!check_pair_scan<1536>() || !check_pair_scan<2048>()) return 1;
     constexpr auto prefix_key = "STRIX_NANO_SCREEN_HEAD_ROT_PREFIX";
     constexpr auto sigma_key = "STRIX_NANO_SCREEN_HEAD_ROT_SIGMA";
     set_option(prefix_key, "");
