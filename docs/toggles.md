@@ -296,6 +296,13 @@ defaults are unchanged for both switches.
 
 Restart after changing either switch. Set both to `0` to disable both paths.
 
+`STRIX_NANO_GDP_QKV_FP16=1` rounds the three separate HIP A4 projections to
+FP16 in existing Q/K/V scratch before the GDP6 panel reads them. Off by default.
+Requires fast or turbo with `STRIX_NANO_DENSE_IU4A4=1`,
+`STRIX_NANO_GDP6_EPILOGUE=1` and `STRIX_NANO_GDP_DIRECT_PF=1`.
+Other projection paths and ineligible calls retain their existing layouts.
+Convolution output precision is independent. Quality gate not run.
+
 `STRIX_NANO_GDP_XCONV_FP16=1` stores the HIP GDP6 convolution output in
 FP16 for direct prefill. This experimental switch defaults to off and
 is rejected by the exact profile. It requires `STRIX_NANO_GDP6_EPILOGUE=1`

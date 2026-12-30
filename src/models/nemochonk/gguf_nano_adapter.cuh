@@ -7739,6 +7739,11 @@ inline bool gdp_xconv_fp16_enabled() {
     return enabled;
 }
 
+inline bool gdp_qkv_fp16_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_GDP_QKV_FP16", false);
+    return enabled;
+}
+
 inline bool gdp_direct_pf_enabled() {
     static const bool enabled = strix::envcfg::flag("STRIX_NANO_GDP_DIRECT_PF", false);
     return enabled;
@@ -13877,6 +13882,22 @@ struct NanoRunner {
             return;
         }
 
+#ifdef __HIPCC__
+        static const bool hip_gdp_serial = strix::envcfg::flag("STRIX_NANO_GDP_SERIAL", false);
+        const bool hip_use_wy = (!pack && !multislot && !save_snaps && T >= 16U && !hip_gdp_serial);
+        const bool direct_pf = hip_use_wy && gdp_direct_pf_enabled() && !gdp_fp16_enabled() &&
+                               (GH == 12U || GH == 24U) && cfg.gdp_k == 128U && cfg.gdp_v == 64U &&
+                               cfg.gdp_r == 3U && cfg.gdp_t == 4U;
+        // G1 retains the legacy edge capacity check. Single-pass panels never write K.
+        namespace g1 = strix::hip::core::gdp6;
+        static const bool request_g1 = strix::envcfg::nano_gdp6_epilogue();
+        const g1::View epilogue{pf.gdp_taps->p, st.history.p, pf.gdp_hist_tmp->p,
+                                pf.gdp_k->p, pf.gdp_xconv->p, size_t(GH) * 704};
+        const bool use_g1 = request_g1 && !pack && !multislot && !save_snaps &&
+            g1::eligible(epilogue, pf.gdp_qkv->p, pf.gdp_k->n, T, cfg.gdp_k, cfg.gdp_v,
+                         cfg.gdp_r, cfg.gdp_t, is_gfx1151_wave32());
+        bool qkv_half = false;
+#endif
         bool hip_did_fused_gdp6 = false;
         if ((gdp_bf16
 #ifndef __HIPCC__
@@ -14077,12 +14098,50 @@ struct NanoRunner {
 #else
             const bool a4_gdp_reuse = false;
 #endif
-            launch_matmat(p + "attn_q.weight", pf.x->p, pf.gdp_q->p, T, cfg.hidden, GH * 128, -1.f, false, a4_gdp_reuse);
-            double mq = prof_mark(); pf_prof.gdp_q_ms += mq;
-            launch_matmat(p + "attn_k.weight", pf.x->p, pf.gdp_k->p, T, cfg.hidden, GH * 384, -1.f, x_cast, a4_gdp_reuse, true);
-            double mk = prof_mark(); pf_prof.gdp_k_ms += mk;
-            launch_matmat(p + "attn_v.weight", pf.x->p, pf.gdp_v->p, T, cfg.hidden, GH * 192, -1.f, x_cast, a4_gdp_reuse, true);
-            double mv = prof_mark(); pf_prof.gdp_v_ms += mv;
+#if defined(__HIPCC__) && defined(STRIX_NANO_HAS_BLAS)
+            // Admit all three before writing any compact rows into the float scratch.
+            auto project_half = [&]() {
+                if (!use_g1 || !direct_pf || !a4_gdp_reuse || !gdp_qkv_fp16_enabled()) return false;
+                namespace iu4d = strix::core::iu4a4_dense;
+                const auto q = store.a4_map.find(p + "attn_q.weight");
+                const auto k = store.a4_map.find(p + "attn_k.weight");
+                const auto v = store.a4_map.find(p + "attn_v.weight");
+                auto matches = [&](auto it, unsigned rows) {
+                    return it != store.a4_map.end() && it->second.in == cfg.hidden && it->second.n == rows;
+                };
+                if (!matches(q, GH * 128U) || !matches(k, GH * 384U) || !matches(v, GH * 192U))
+                    return false;
+                const unsigned in = q->second.in;
+                if (!pf.hip_a4_codes || !pf.hip_a4_u || !pf.hip_a4_base ||
+                    pf.hip_a4_codes->n < iu4d::act_code_bytes(T, in) ||
+                    pf.hip_a4_u->n * sizeof(std::uint32_t) < iu4d::act_u_bytes(T, in) ||
+                    pf.hip_a4_base->n * sizeof(float) < iu4d::act_base_bytes(T))
+                    return false;
+                const iu4d::Act act{pf.hip_a4_codes->p, pf.hip_a4_u->p, pf.hip_a4_base->p, T, in};
+                iu4d::quantise_x(pf.x->p, in, act, stream);
+                pf.hip_a4_cache.set(pf.x->p, T, in);
+                auto project = [&](const auto &w, float *dst) {
+                    iu4d::matmul_prequantized({w.codes->p, w.steps->p, in, w.n}, act,
+                        iu4d::HalfOutCols{reinterpret_cast<_Float16 *>(dst), w.n, w.n / 16U},
+                        stream, iu4d::StagedHalfStore{});
+                    return prof_mark();
+                };
+                pf_prof.gdp_q_ms += project(q->second, pf.gdp_q->p);
+                pf_prof.gdp_k_ms += project(k->second, pf.gdp_k->p);
+                pf_prof.gdp_v_ms += project(v->second, pf.gdp_v->p);
+                return true;
+            };
+            qkv_half = project_half();
+            if (!qkv_half)
+#endif
+            {
+                launch_matmat(p + "attn_q.weight", pf.x->p, pf.gdp_q->p, T, cfg.hidden, GH * 128, -1.f, false, a4_gdp_reuse);
+                double mq = prof_mark(); pf_prof.gdp_q_ms += mq;
+                launch_matmat(p + "attn_k.weight", pf.x->p, pf.gdp_k->p, T, cfg.hidden, GH * 384, -1.f, x_cast, a4_gdp_reuse, true);
+                double mk = prof_mark(); pf_prof.gdp_k_ms += mk;
+                launch_matmat(p + "attn_v.weight", pf.x->p, pf.gdp_v->p, T, cfg.hidden, GH * 192, -1.f, x_cast, a4_gdp_reuse, true);
+                double mv = prof_mark(); pf_prof.gdp_v_ms += mv;
+            }
 #ifdef __HIPCC__
             const auto pair = store.beta_alpha_a4_map.find(p);
             if (a4_gdp_reuse && GH == 24U && pair != store.beta_alpha_a4_map.end() &&
@@ -14160,19 +14219,6 @@ struct NanoRunner {
         }
 #endif
 #ifdef __HIPCC__
-        static const bool hip_gdp_serial = strix::envcfg::flag("STRIX_NANO_GDP_SERIAL", false);
-        const bool hip_use_wy = (!pack && !multislot && !save_snaps && T >= 16U && !hip_gdp_serial);
-        const bool direct_pf = hip_use_wy && gdp_direct_pf_enabled() && !gdp_fp16_enabled() &&
-                               (GH == 12U || GH == 24U) && cfg.gdp_k == 128U && cfg.gdp_v == 64U &&
-                               cfg.gdp_r == 3U && cfg.gdp_t == 4U;
-        // G1 retains the legacy edge capacity check. Single-pass panels never write K.
-        namespace g1 = strix::hip::core::gdp6;
-        static const bool request_g1 = strix::envcfg::nano_gdp6_epilogue();
-        const g1::View epilogue{pf.gdp_taps->p, st.history.p, pf.gdp_hist_tmp->p,
-                                pf.gdp_k->p, pf.gdp_xconv->p, size_t(GH) * 704};
-        const bool use_g1 = request_g1 && !pack && !multislot && !save_snaps &&
-            g1::eligible(epilogue, pf.gdp_qkv->p, pf.gdp_k->n, T, cfg.gdp_k, cfg.gdp_v,
-                         cfg.gdp_r, cfg.gdp_t, is_gfx1151_wave32());
         // Both launches must agree on storage. All fallback paths keep the float layout.
         auto *xconv_half = use_g1 && direct_pf && gdp_xconv_fp16_enabled()
             ? reinterpret_cast<_Float16 *>(pf.gdp_xconv->p) : nullptr;
@@ -14264,6 +14310,12 @@ struct NanoRunner {
                 auto launch_panel = [&](auto view) {
                     if (hip_did_fused_gdp6) {
                         g1::packed_panel<tile><<<grid, 32, 0, stream>>>(view, pf.gdp_qkv->p, T);
+                    } else if (qkv_half) {
+                        const g1::ProjectionsOf<_Float16> inputs{
+                            reinterpret_cast<_Float16 *>(pf.gdp_q->p),
+                            reinterpret_cast<_Float16 *>(pf.gdp_k->p),
+                            reinterpret_cast<_Float16 *>(pf.gdp_v->p)};
+                        g1::packed_panel<tile><<<grid, 32, 0, stream>>>(view, inputs, T);
                     } else {
                         const g1::Projections inputs{pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p};
                         g1::packed_panel<tile><<<grid, 32, 0, stream>>>(view, inputs, T);
@@ -19249,6 +19301,10 @@ inline int run_main(int argc, char **argv) {
             throw std::runtime_error("STRIX_NANO_DENSE_IU4A4=1 requires --dense-fmt iu4");
         }
 #ifdef __HIPCC__
+        if (gdp_qkv_fp16_enabled() && (profile == "exact" || !dense_iu4a4_enabled() ||
+                                      !strix::envcfg::nano_gdp6_epilogue() || !gdp_direct_pf_enabled()))
+            throw std::invalid_argument("STRIX_NANO_GDP_QKV_FP16=1 requires fast/turbo, STRIX_NANO_DENSE_IU4A4=1, "
+                                        "STRIX_NANO_GDP6_EPILOGUE=1 and STRIX_NANO_GDP_DIRECT_PF=1");
         const bool band128_active = band128_req && (dense_fmt == DenseFmt::BF16);
         if (band128_req && dense_fmt != DenseFmt::BF16) {
             std::cerr << "WARNING: STRIX_NANO_BF16_BAND128 is enabled but --dense-fmt is not bf16; band128 packing skipped\n";

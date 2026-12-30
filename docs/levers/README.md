@@ -2012,6 +2012,7 @@ Removal candidates, not proven dead.
 | `STRIX_NANO_GDP_DIRECT_PF` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_GDP_DIRECT_PF_FULL_HEAD` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_GDP_FP16` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_NANO_GDP_QKV_FP16` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_GDP_SERIAL` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_GDP_XCONV_FP16` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_GRAPH_DEVICE_POS` | flag | off | unclassified | `docs/toggles.md` |
