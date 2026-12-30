@@ -1,6 +1,7 @@
 #pragma once
 #include "strix/cuda/core/staged_upload.hpp"
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <exception>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -332,6 +334,156 @@ inline std::vector<std::future<void>> read_experts(const PositionedFile &file,
                 }
                 promise->set_value();
             } catch (...) {
+                promise->set_exception(std::current_exception());
+            }
+        });
+        guard.push_back(std::move(future));
+    }
+    return guard.release();
+}
+
+// ID-indexed sparse multi-plane gather reusing the persistent BankIoPool and
+// BankReadGuard. Writes each routed expert `id` to `dst + id * stride` (matching
+// `grouped<>` slot layout). Deduplicates, sorts, and bounds-checks `expert_ids`
+// against `slot_count` so disjoint runs can be safely processed in parallel by
+// up to `min(workers, BankIoPool::kMaxWorkers)` workers with zero races.
+// Rejects overlapping `destination` ranges across planes.
+//
+// - Aligned pack fast path: coalesces contiguous active runs up to 32 MiB and
+//   reads directly into `dst` without touching scratch memory.
+// - Unaligned raw planes: splits each plane (or coalesced run of a plane up to
+//   8 MiB) into jobs pulled dynamically by at most `active_workers` pool tasks
+//   using each worker's reused thread_local AlignedScratch buffer.
+//
+// IMPORTANT: Callers MUST wait on ALL returned futures even if one throws
+// (or hold them in `detail::BankReadGuard`), because sibling workers may still
+// access `dst` and `planes[i].file` until every future completes. After a
+// failure, sibling workers stop pulling new jobs early (and their futures may
+// still resolve normally), so `dst` is only valid if every future succeeds.
+inline std::vector<std::future<void>> read_sparse_bank_planes(std::vector<BankPlane> planes,
+                                                              std::span<const std::uint64_t> expert_ids,
+                                                              unsigned char *dst,
+                                                              std::size_t stride,
+                                                              std::size_t slot_count,
+                                                              std::size_t workers) {
+    if (!workers || !stride || planes.empty()) throw std::invalid_argument("invalid sparse bank read");
+    std::vector<std::pair<std::size_t, std::size_t>> intervals;
+    intervals.reserve(planes.size());
+    for (const auto &p : planes) {
+        if (!p.file || !p.bytes || p.bytes > stride || p.destination > stride - p.bytes)
+            throw std::invalid_argument("invalid bank plane");
+        intervals.emplace_back(p.destination, p.destination + p.bytes);
+    }
+    std::sort(intervals.begin(), intervals.end());
+    for (std::size_t i = 1; i < intervals.size(); ++i) {
+        if (intervals[i].first < intervals[i - 1].second)
+            throw std::invalid_argument("overlapping bank plane destinations");
+    }
+    if (expert_ids.empty()) return {};
+    if (!slot_count || !dst) throw std::invalid_argument("invalid sparse bank destination");
+    if (slot_count > (std::numeric_limits<std::size_t>::max)() / stride)
+        throw std::overflow_error("sparse bank destination size overflow");
+
+    // Own, sort, deduplicate, and bounds-check expert IDs so no two tasks touch
+    // the same slot and contiguous active IDs coalesce into larger reads.
+    std::vector<std::uint64_t> sorted_ids(expert_ids.begin(), expert_ids.end());
+    std::sort(sorted_ids.begin(), sorted_ids.end());
+    sorted_ids.erase(std::unique(sorted_ids.begin(), sorted_ids.end()), sorted_ids.end());
+    if (sorted_ids.back() >= slot_count)
+        throw std::out_of_range("sparse bank expert id exceeds slot_count");
+
+    struct SparseRun {
+        std::uint64_t start;
+        std::size_t count;
+    };
+    std::vector<SparseRun> runs;
+    runs.reserve(sorted_ids.size());
+    for (const std::uint64_t id : sorted_ids) {
+        if (!runs.empty() && runs.back().start + runs.back().count == id) {
+            ++runs.back().count;
+        } else {
+            runs.push_back({id, 1U});
+        }
+    }
+
+    const bool all_aligned = detail::is_aligned_plane_set(planes, dst, stride);
+    std::size_t scratch_align = PositionedFile::kAlign;
+    for (const auto &p : planes)
+        scratch_align = (std::max)(scratch_align, static_cast<std::size_t>(p.file->alignment()));
+
+    constexpr std::size_t kAlignedChunkBytes = std::size_t{32} << 20U;
+    constexpr std::size_t kUnalignedChunkBytes = std::size_t{8} << 20U;
+
+    struct SparsePlaneJob {
+        std::size_t plane_index;
+        std::uint64_t start_id;
+        std::size_t count;
+    };
+    auto shared_jobs = std::make_shared<std::vector<SparsePlaneJob>>();
+    const std::size_t capped_workers = (std::min)(workers, detail::BankIoPool::kMaxWorkers);
+
+    if (all_aligned) {
+        std::size_t chunk = (std::max)(std::size_t{1}, kAlignedChunkBytes / stride);
+        const std::size_t per_worker = (sorted_ids.size() + capped_workers - 1U) / capped_workers;
+        chunk = (std::min)(chunk, (std::max)(std::size_t{1}, per_worker));
+        for (std::size_t pi = 0; pi < planes.size(); ++pi) {
+            for (const auto &run : runs) {
+                for (std::size_t off = 0; off < run.count; off += chunk) {
+                    shared_jobs->push_back({pi, run.start + off, (std::min)(chunk, run.count - off)});
+                }
+            }
+        }
+    } else {
+        shared_jobs->reserve(runs.size() * planes.size());
+        for (std::size_t pi = 0; pi < planes.size(); ++pi) {
+            const std::size_t plane_chunk = (std::max)(std::size_t{1}, kUnalignedChunkBytes / planes[pi].bytes);
+            for (const auto &run : runs) {
+                for (std::size_t off = 0; off < run.count; off += plane_chunk) {
+                    shared_jobs->push_back({pi, run.start + off, (std::min)(plane_chunk, run.count - off)});
+                }
+            }
+        }
+    }
+
+    auto shared_planes = std::make_shared<const std::vector<BankPlane>>(std::move(planes));
+    auto next_job = std::make_shared<std::atomic<std::size_t>>(0U);
+    auto failed = std::make_shared<std::atomic<bool>>(false);
+    const std::size_t active_workers = (std::min)(capped_workers, shared_jobs->size());
+    auto &pool = detail::bank_io_pool();
+    pool.ensure_workers(active_workers);
+
+    detail::BankReadGuard guard;
+    guard.reserve(active_workers);
+
+    for (std::size_t w = 0; w < active_workers; ++w) {
+        auto promise = std::make_shared<std::promise<void>>();
+        auto future = promise->get_future();
+        pool.enqueue([shared_planes, shared_jobs, next_job, failed, dst, stride, scratch_align, promise] {
+            try {
+                for (;;) {
+                    if (failed->load(std::memory_order_relaxed)) break;
+                    const std::size_t idx = next_job->fetch_add(1U, std::memory_order_relaxed);
+                    if (idx >= shared_jobs->size()) break;
+                    const auto &job = (*shared_jobs)[idx];
+                    const auto &p = (*shared_planes)[job.plane_index];
+                    auto *out = dst + static_cast<std::size_t>(job.start_id) * stride + p.destination;
+                    const auto offset = p.offset + job.start_id * p.bytes;
+                    const std::uint64_t align = p.file->alignment();
+                    if (p.bytes == stride && align != 0U
+                        && !(reinterpret_cast<std::uintptr_t>(out) % align)
+                        && !(offset % align)) {
+                        p.file->read_exact(offset, job.count * stride, out);
+                    } else {
+                        const std::size_t capacity = job.count * p.bytes + 2 * scratch_align;
+                        unsigned char *scratch = detail::thread_scratch(capacity);
+                        p.file->read_exact(offset, job.count * p.bytes, scratch, capacity);
+                        for (std::size_t k = 0; k < job.count; ++k)
+                            std::memcpy(out + k * stride, scratch + k * p.bytes, p.bytes);
+                    }
+                }
+                promise->set_value();
+            } catch (...) {
+                failed->store(true, std::memory_order_relaxed);
                 promise->set_exception(std::current_exception());
             }
         });
