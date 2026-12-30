@@ -607,7 +607,7 @@ __device__ SelRow sel_row(const SelectView& v, unsigned r) {
 }
 
 // Device helper for the opt-in single-CTA bitmap Top-K path backed by src/attn_core/dsa_topk_bitmap.hpp.
-// Used only inside select_kernel when STRIX_DS41_DSA_BITMAP=1, pool == Pool::none, and max_count <= dsa_topk::kMaxKeys (131072).
+// Used only inside select_kernel when STRIX_DS41_DSA_BITMAP=1, pool == Pool::plain, and max_count <= dsa_topk::kMaxKeys (131072).
 // Dynamic shared memory holds s_bitmap[kBitmapWords] (16 KB); s_hist[kHistBins] reuses SelShared::hist (1 KB).
 // Note: dsa_topk::f32_to_ordered_key maps NaN -> 0 and -0.0 == +0.0 (matching E4M3/F32 DSA contract);
 // legacy select_kernel uses ds41::attn::order_key (signed zeros distinct).
@@ -684,7 +684,7 @@ __device__ void select_dsa_bitmap_f32_device(
 }
 
 // Per row: the candidate blocks (source), then the whole selection when count <= kSelDirect.
-// When use_dsa_bitmap is true (STRIX_DS41_DSA_BITMAP=1, Pool::none, max_count <= kMaxKeys),
+// When use_dsa_bitmap is true (STRIX_DS41_DSA_BITMAP=1, Pool::plain, max_count <= kMaxKeys),
 // runs the shared dsa_topk_bitmap F32 path using dynamic shared memory for the 16 KB bitmap.
 __global__ __launch_bounds__(kSelThreads) void select_kernel(SelectView v, bool use_dsa_bitmap = false) {
     __shared__ SelShared s;
@@ -1169,7 +1169,7 @@ bool ds41_dsa_bitmap_enabled() {
 
 void enqueue_select(const SelectView& v, cudaStream_t stream) {
     if (v.rows == 0U || v.ratio == 0U || v.topk == 0U || v.block_size == 0U) throw std::invalid_argument("ds41 cuda select geometry");
-    if (ds41_dsa_bitmap_enabled() && v.pool == Pool::none && v.max_count <= ::strix::attn_core::dsa_topk::kMaxKeys) {
+    if (ds41_dsa_bitmap_enabled() && v.pool == Pool::plain && v.max_count <= ::strix::attn_core::dsa_topk::kMaxKeys) {
         constexpr std::size_t kBitmapBytes = ::strix::attn_core::dsa_topk::kBitmapWords * sizeof(std::uint32_t);
         select_kernel<<<v.rows, kSelThreads, kBitmapBytes, stream>>>(v, true);
         STRIX_CUDA_CHECK(cudaGetLastError());
