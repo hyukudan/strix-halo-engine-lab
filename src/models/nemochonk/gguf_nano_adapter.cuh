@@ -10796,7 +10796,7 @@ inline constexpr std::size_t kDirectMinBytes = 65536U;
 
 namespace wire = strix::pair::int8_g256_wire;
 namespace join = strix::hip::core::nano_mapped_join;
-using EpPolicy = std::array<std::uint32_t, 12>;
+using EpPolicy = std::array<std::uint32_t, 14>;
 
 struct Ep2Hooks {
     std::function<void(const EpPolicy&)> agree;
@@ -11247,7 +11247,81 @@ struct NanoRunner {
     bool tp2_attn = false;
     bool tp2_moe = false;
     bool hc_one_barrier = false;
-    bool window_ring_mode = false;
+    enum class PrefillMode : std::uint8_t { solo, tp2, ring };
+    enum class DecodeMode : std::uint8_t { solo, tp2 };
+    struct PhaseGeometry {
+        unsigned gdp_heads = 24U;
+        unsigned attn_heads = 16U;
+        unsigned dense_inter = 12288U;
+        unsigned shexp_inter = 4096U;
+        unsigned moe_inter = 4096U;
+        unsigned vocab_start = 0U;
+        unsigned vocab_count = 0U;
+        unsigned argmax_blocks = 0U;
+        bool tp2_shexp = false;
+        bool tp2_dense = false;
+        bool tp2_gdp = false;
+        bool tp2_attn = false;
+        bool tp2_moe = false;
+        [[nodiscard]] bool is_full_width(unsigned full_gdp_heads, unsigned full_attn_heads) const noexcept {
+            return !tp2_shexp && !tp2_dense && !tp2_gdp && !tp2_attn && !tp2_moe &&
+                   gdp_heads == full_gdp_heads && attn_heads == full_attn_heads &&
+                   shexp_inter == 4096U && dense_inter == 12288U && moe_inter == 4096U;
+        }
+    };
+    PrefillMode prefill_mode = PrefillMode::solo;
+    DecodeMode decode_mode = DecodeMode::solo;
+    PhaseGeometry prefill_geom{};
+    PhaseGeometry decode_geom{};
+    bool active_phase_is_decode = false;
+    bool store_full_width = true;
+
+    void activate_phase(const PhaseGeometry &g, bool is_decode) noexcept {
+        local_gdp_heads = g.gdp_heads;
+        local_attn_heads = g.attn_heads;
+        local_dinter = g.dense_inter;
+        local_shexp_inter = g.shexp_inter;
+        local_moe_inter = g.moe_inter;
+        ep_vocab_start = g.vocab_start;
+        ep_vocab_count = g.vocab_count;
+        ep_argmax_blocks = g.argmax_blocks;
+        tp2_shexp = g.tp2_shexp;
+        tp2_dense = g.tp2_dense;
+        tp2_gdp = g.tp2_gdp;
+        tp2_attn = g.tp2_attn;
+        tp2_moe = g.tp2_moe;
+        active_phase_is_decode = is_decode;
+    }
+
+    [[nodiscard]] const PhaseGeometry &active_geom() const noexcept {
+        return active_phase_is_decode ? decode_geom : prefill_geom;
+    }
+
+    [[nodiscard]] bool active_full_width() const noexcept {
+        return active_geom().is_full_width(cfg.gdp_heads, cfg.attn_heads);
+    }
+
+    [[nodiscard]] bool active_vocab_half() const noexcept {
+        return ep_world > 1U && ep_vocab_count < cfg.vocab;
+    }
+
+    [[nodiscard]] static const char *prefill_mode_name(PrefillMode m) noexcept {
+        switch (m) {
+        case PrefillMode::solo: return "solo";
+        case PrefillMode::tp2: return "tp2";
+        case PrefillMode::ring: return "ring";
+        }
+        return "unknown";
+    }
+
+    [[nodiscard]] static const char *decode_mode_name(DecodeMode m) noexcept {
+        switch (m) {
+        case DecodeMode::solo: return "solo";
+        case DecodeMode::tp2: return "tp2";
+        }
+        return "unknown";
+    }
+
     unsigned local_gdp_heads = 24U;
     unsigned local_attn_heads = 16U;
     unsigned local_dinter = 12288U;
@@ -11321,7 +11395,7 @@ struct NanoRunner {
     wire::WireFormat decode_wire = wire::WireFormat::fp32;
 
     bool negotiate_ep_chunk() const {
-        return !window_ring_mode && (prefill_chunk == 4096U || prefill_chunk == 8192U);
+        return prefill_mode == PrefillMode::tp2 && (prefill_chunk == 4096U || prefill_chunk == 8192U);
     }
 
     void plan_ep_prefill() {
@@ -11348,18 +11422,20 @@ struct NanoRunner {
 
     void agree_ep_policy(unsigned draft, unsigned copy_max, std::string_view tier, unsigned batch) {
         const auto requested = wire::decode_compact_wire_mode(wire::WireFormat::bf16);
-        const bool mapped = join::mapped_decode_join_enabled() && !window_ring_mode;
+        const bool mapped = join::mapped_decode_join_enabled() && decode_mode == DecodeMode::tp2;
         decode_wire = mapped ? requested : wire::WireFormat::fp32;
         const unsigned layout = unsigned(tp2_shexp) | (unsigned(tp2_dense) << 1U) |
             (unsigned(tp2_gdp) << 2U) | (unsigned(tp2_attn) << 3U) | (unsigned(tp2_moe) << 4U) |
-            (unsigned(window_ring_mode) << 5U) | (unsigned(ep_graph_t8) << 6U) |
+            (unsigned(prefill_mode == PrefillMode::ring) << 5U) | (unsigned(ep_graph_t8) << 6U) |
             (unsigned(ep_route_filter) << 7U) | (unsigned(negotiate_ep_chunk()) << 8U);
         const unsigned overlap = unsigned(pf_mixer_overlap_enabled()) | (unsigned(pf_ffn_overlap_enabled()) << 1U);
-        ep_hooks.agree({0x45503201U, ep_rank, layout, wire::encode_decode_compact_wire(decode_wire),
+        const unsigned phase_modes = unsigned(prefill_mode) | (unsigned(decode_mode) << 8U);
+        // Slot 13 reserved for PR-3/PR-4 flags (shared_view, drafter_ring, decode_skip_indexer).
+        ep_hooks.agree({0x45503202U, ep_rank, layout, wire::encode_decode_compact_wire(decode_wire),
                         unsigned(ep_hooks.has_direct), overlap, prefill_chunk, draft, batch,
                         tier == "exact" ? 0U : (tier == "fast" ? 1U : 2U),
                         unsigned(draft_shortlist_enabled) | (unsigned(draft_shortlist_replicated) << 1U),
-                        copy_max});
+                        copy_max, phase_modes, 0U});
         if (tier == "exact" && decode_wire == wire::WireFormat::int8_g256)
             throw std::invalid_argument("INT8 decode wire requires fast or turbo");
         std::cout << "EP2 decode wire=" << wire::wire_format_name(decode_wire)
@@ -11652,7 +11728,7 @@ struct NanoRunner {
                       << " MiB UMA, single-pass, graph-safe)\n";
             return;
         }
-        if (ep_world > 1U && !window_ring_mode) {
+        if (decode_mode == DecodeMode::tp2) {
             std::cout << "LM head: TP2 " << (out_w.dtype == GgmlType::BF16 ? "BF16" : "raw")
                       << " argmax over " << ep_vocab_count << " local rows ("
                       << std::fixed << std::setprecision(1)
@@ -12131,7 +12207,7 @@ struct NanoRunner {
 
     void shard_dense_tp2() {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (ep_world != 2U || window_ring_mode) return;
+        if (ep_world != 2U || prefill_mode != PrefillMode::tp2) return;
         const bool any_tp2 = tp2_shexp || tp2_dense || tp2_gdp || tp2_attn;
         if (!any_tp2) return;
         const unsigned r = ep_rank;
@@ -12182,7 +12258,7 @@ struct NanoRunner {
     }
 
     void init_layers(const GgufSet &set) {
-        if (ep_world == 2U && !window_ring_mode) shard_dense_tp2();
+        if (ep_world == 2U && prefill_mode == PrefillMode::tp2) shard_dense_tp2();
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
             std::string p = "blk." + std::to_string(l) + ".";
             if (store.map.count(p + "ffn_gate_inp.weight"))
@@ -12387,7 +12463,7 @@ struct NanoRunner {
                 }
             }
         }
-        if (moe_regw && max_t > 8U && (ep_world == 1U || (window_ring_mode && has_full_width_weights())) &&
+        if (moe_regw && max_t > 8U && (prefill_mode != PrefillMode::tp2 && has_full_width_weights()) &&
             cfg.latent % 256U == 0U && gfx1151_wave32()) {
             const auto entries = rw::capacity(cfg.experts, unsigned(std::min<size_t>(T * cfg.top_k, rw::max_slots)));
             pf.regw_counts = std::make_unique<gpu::Buffer<rw::Counts>>(1);
@@ -12424,7 +12500,7 @@ struct NanoRunner {
             pf.moe_act_bf16 = std::make_unique<gpu::Buffer<std::uint16_t>>(T * cfg.top_k * 4096);
         }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (ep_world > 1U && !window_ring_mode) {
+        if (prefill_mode == PrefillMode::tp2 || decode_mode == DecodeMode::tp2) {
             pf.ep_local_ids = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
             const size_t max_dec_w = tp2_shexp ? size_t(cfg.latent + cfg.hidden)
                                    : ((tp2_dense || tp2_gdp || tp2_attn) ? size_t(cfg.hidden) : size_t(cfg.latent));
@@ -15393,7 +15469,7 @@ struct NanoRunner {
         const auto &up_exps = store.req(p + "ffn_up_exps.weight");
         const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
         if (!dn_exps.dev && (!dn_exps.pair_planes || multislot || multislot_verify2 ||
-            !(ep_world == 1U || (window_ring_mode && has_full_width_weights())) || tp2_moe ||
+            !(active_full_width() && has_full_width_weights()) || tp2_moe ||
             up_exps.dtype != GgmlType::MXFP4 ||
             !nano_w2_pair_sparse::verify_shape(T, cfg.top_k, cfg.experts, cfg.latent, mtp_drafter != nullptr)))
             throw std::logic_error("pair-only W2 outside compact AR decode");
@@ -16775,8 +16851,8 @@ struct NanoRunner {
 #endif
         if constexpr (OverlapDecode) {
             if (T == 1U && !multislot && !multislot_verify2 && !save_gdp_snaps && !pack &&
-                (!local_full_width || (window_ring_mode && has_full_width_weights())) &&
-                (ep_world == 1U || (window_ring_mode && has_full_width_weights())) && !capture_expert_stats &&
+                (!local_full_width || (active_full_width() && has_full_width_weights())) &&
+                (ep_world == 1U || (active_full_width() && has_full_width_weights())) && !capture_expert_stats &&
                 has_moe && !has_dense_ffn && fuse_wr_rd && skip_attn_hc &&
                 store.map.count(p + "hc_moe_read.weight") && shortcut_layout(p)) {
                 auto finish = [&](float *up) {
@@ -16989,15 +17065,12 @@ struct NanoRunner {
     }
 
     [[nodiscard]] bool has_full_width_weights() const noexcept {
-        return !tp2_shexp && !tp2_dense && !tp2_gdp && !tp2_attn && !tp2_moe &&
-               local_gdp_heads == cfg.gdp_heads && local_attn_heads == cfg.attn_heads &&
-               local_shexp_inter == 4096U && local_dinter == 12288U &&
-               (ep_world <= 1U || ep_exp_count == cfg.experts);
+        return store_full_width && (ep_world <= 1U || ep_exp_count == cfg.experts);
     }
 
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     // Opt-in wavefront prefill binding over strix::pair::ring::prefill + LinkMux.
-    // Requires full-width weights resident on both ranks (enabled automatically by window_ring_mode).
+    // Requires full-width weights resident on both ranks (enabled automatically by prefill_mode == ring).
     strix::pair::ring::Stats prefill_window_ring(const std::vector<unsigned> &prompt, unsigned window_width,
                                                  std::uint64_t identity) {
         namespace layers = strix::pair::layers;
@@ -17089,7 +17162,7 @@ struct NanoRunner {
                                    const PackedPass *pack = nullptr,
                                    [[maybe_unused]] const unsigned *prefill_pos = nullptr) {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        const bool use_ep_graph = (ep_world > 1U && !window_ring_mode && use_graph && T >= 1U && T <= (ep_graph_t8 ? kEpMaxGraphT : 4U) &&
+        const bool use_ep_graph = (decode_mode == DecodeMode::tp2 && use_graph && T >= 1U && T <= (ep_graph_t8 ? kEpMaxGraphT : 4U) &&
                                    !multislot && !(profile_decode && dec_prof_active) && !capture_expert_stats);
         if (use_ep_graph) {
             auto &seq = ep_fwd_graphs[T][save_gdp_snaps ? 1 : 0];
@@ -17123,12 +17196,12 @@ struct NanoRunner {
         bool skip_next_layer_hc = false;
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
             forward_layer_batch_device<OverlapDecode>(l, T, d_pos0, save_gdp_snaps, multislot, multislot_verify2,
-                                       skip_next_layer_hc, /*local_full_width=*/window_ring_mode, pack, prefill_pos,
+                                       skip_next_layer_hc, /*local_full_width=*/(ep_world > 1U && active_full_width()), pack, prefill_pos,
                                        std::is_same_v<Tap, std::nullptr_t>);
             if constexpr (!std::is_same_v<Tap, std::nullptr_t>) tap(l);
         }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (T > 8U && ep_world > 1U && !window_ring_mode && ep_hooks.has_direct && ep_hooks.direct_quiesce)
+        if (T > 8U && prefill_mode == PrefillMode::tp2 && ep_hooks.has_direct && ep_hooks.direct_quiesce)
             ep_hooks.direct_quiesce(stream);
 #endif
 #ifndef __HIPCC__
@@ -17440,7 +17513,7 @@ struct NanoRunner {
 
     void argmax_draft_device(const float *h, unsigned *out_id) {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (ep_world > 1U && !window_ring_mode) {
+        if (active_vocab_half()) {
             if (draft_shortlist_enabled) {
                 if (draft_shortlist_replicated && draft_head_shortlist_iu4 && draft_shortlist_to_vocab &&
                     draft_shortlist_k > 0U) {
@@ -17561,7 +17634,7 @@ struct NanoRunner {
         }
         // Preserve the batch scorer, including TURBO T8 Q8_1 activation rounding.
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (ep_world > 1U && !window_ring_mode) {
+        if (active_vocab_half()) {
             const auto &out_w = store.req("output.weight");
             if (use_iu4_head) {
                 if (out_w.dtype != GgmlType::IU4_G64_SOA) {
@@ -17720,7 +17793,7 @@ struct NanoRunner {
             return;
         }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (ep_world > 1U && !window_ring_mode) {
+        if (active_vocab_half()) {
             const auto &out_w = store.req("output.weight");
             if (use_iu4_head) {
                 if (out_w.dtype != GgmlType::IU4_G64_SOA) {
@@ -19234,41 +19307,56 @@ inline int run_main(int argc, char **argv) {
 #endif
     runner.ep_rank = eff_ep_rank;
     runner.ep_world = eff_ep_world;
-    runner.local_gdp_heads = set.cfg.gdp_heads;
-    runner.local_attn_heads = set.cfg.attn_heads;
-    runner.local_dinter = 12288U;
-    runner.local_shexp_inter = 4096U;
-#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-    runner.window_ring_mode = (eff_ep_world == 2U && pf_window_ring);
-    if (eff_ep_world == 2U && !runner.window_ring_mode) {
-        runner.tp2_shexp = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_SHEXP") == nullptr);
-        runner.tp2_dense = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_DENSE") == nullptr);
-        runner.tp2_gdp = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_GDP") == nullptr);
-        runner.tp2_attn = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_ATTN") == nullptr);
-        runner.tp2_moe = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_MOE") == nullptr);
-        runner.ep_graph_t8 = strix::envcfg::nano_ep2_graph_t8();
-        runner.ep_route_filter = !runner.tp2_moe && strix::envcfg::nano_ep2_route_filter();
-        if (runner.tp2_gdp) runner.local_gdp_heads = set.cfg.gdp_heads / 2U;
-        if (runner.tp2_attn) runner.local_attn_heads = set.cfg.attn_heads / 2U;
-        if (runner.tp2_dense) runner.local_dinter = 12288U / 2U;
-        if (runner.tp2_shexp) runner.local_shexp_inter = 4096U / 2U;
-        if (runner.tp2_moe) runner.local_moe_inter = 4096U / 2U;
-    }
-#endif
     if ((set.cfg.experts % eff_ep_world) != 0U || (set.cfg.vocab % eff_ep_world) != 0U)
         throw std::runtime_error("experts and vocab must be divisible by --ep2-world");
-    if (runner.window_ring_mode) {
+    NanoRunner::PhaseGeometry full_geom{};
+    full_geom.gdp_heads = set.cfg.gdp_heads;
+    full_geom.attn_heads = set.cfg.attn_heads;
+    full_geom.dense_inter = 12288U;
+    full_geom.shexp_inter = 4096U;
+    full_geom.moe_inter = 4096U;
+    full_geom.vocab_start = 0U;
+    full_geom.vocab_count = set.cfg.vocab;
+    full_geom.argmax_blocks = runner.argmax_blocks;
+    runner.prefill_mode = NanoRunner::PrefillMode::solo;
+    runner.decode_mode = NanoRunner::DecodeMode::solo;
+    runner.prefill_geom = full_geom;
+    runner.decode_geom = full_geom;
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    if (eff_ep_world == 2U && pf_window_ring) {
+        runner.prefill_mode = NanoRunner::PrefillMode::ring;
+        runner.decode_mode = NanoRunner::DecodeMode::solo;
+    } else if (eff_ep_world == 2U) {
+        runner.prefill_mode = NanoRunner::PrefillMode::tp2;
+        runner.decode_mode = NanoRunner::DecodeMode::tp2;
+        NanoRunner::PhaseGeometry tp2_geom = full_geom;
+        tp2_geom.tp2_shexp = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_SHEXP") == nullptr);
+        tp2_geom.tp2_dense = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_DENSE") == nullptr);
+        tp2_geom.tp2_gdp = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_GDP") == nullptr);
+        tp2_geom.tp2_attn = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_ATTN") == nullptr);
+        tp2_geom.tp2_moe = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_MOE") == nullptr);
+        runner.ep_graph_t8 = strix::envcfg::nano_ep2_graph_t8();
+        runner.ep_route_filter = !tp2_geom.tp2_moe && strix::envcfg::nano_ep2_route_filter();
+        if (tp2_geom.tp2_gdp) tp2_geom.gdp_heads = set.cfg.gdp_heads / 2U;
+        if (tp2_geom.tp2_attn) tp2_geom.attn_heads = set.cfg.attn_heads / 2U;
+        if (tp2_geom.tp2_dense) tp2_geom.dense_inter = 12288U / 2U;
+        if (tp2_geom.tp2_shexp) tp2_geom.shexp_inter = 4096U / 2U;
+        if (tp2_geom.tp2_moe) tp2_geom.moe_inter = 4096U / 2U;
+        tp2_geom.vocab_count = set.cfg.vocab / eff_ep_world;
+        tp2_geom.vocab_start = eff_ep_rank * tp2_geom.vocab_count;
+        tp2_geom.argmax_blocks = (tp2_geom.vocab_count + 7U) / 8U;
+        runner.prefill_geom = tp2_geom;
+        runner.decode_geom = tp2_geom;
+    }
+#endif
+    runner.activate_phase(runner.prefill_geom, /*is_decode=*/false);
+    runner.store_full_width = (eff_ep_world == 1U) || (runner.prefill_mode != NanoRunner::PrefillMode::tp2);
+    if (runner.prefill_mode == NanoRunner::PrefillMode::ring) {
         runner.ep_exp_count = set.cfg.experts;
         runner.ep_exp_start = 0U;
-        runner.ep_vocab_count = set.cfg.vocab;
-        runner.ep_vocab_start = 0U;
-        runner.ep_argmax_blocks = runner.argmax_blocks;
     } else {
         runner.ep_exp_count = runner.tp2_moe ? set.cfg.experts : (set.cfg.experts / eff_ep_world);
         runner.ep_exp_start = runner.tp2_moe ? 0U : (eff_ep_rank * runner.ep_exp_count);
-        runner.ep_vocab_count = set.cfg.vocab / eff_ep_world;
-        runner.ep_vocab_start = eff_ep_rank * runner.ep_vocab_count;
-        runner.ep_argmax_blocks = (runner.ep_vocab_count + 7U) / 8U;
     }
     runner.prefill_chunk = std::max(1U, prefill_chunk);
     runner.profile_prefill = profile_prefill;
@@ -19363,7 +19451,8 @@ inline int run_main(int argc, char **argv) {
                   << " gdp_fp16=" << (gdp_fp16_enabled() ? "on" : "off")
                   << " hc_one_barrier=" << (runner.hc_one_barrier ? "on" : "off")
                   << " hc_f16_out=" << (hc_f16_out ? "on" : "off")
-                  << " window_ring=" << (runner.window_ring_mode ? "on" : "off")
+                  << " prefill_mode=" << NanoRunner::prefill_mode_name(runner.prefill_mode)
+                  << " decode_mode=" << NanoRunner::decode_mode_name(runner.decode_mode)
                   << " bf16_band128=" << (band128_active ? "on" : "off") << "\n";
     }
     if (!prompt_ids_file.empty()) {
@@ -19547,7 +19636,7 @@ inline int run_main(int argc, char **argv) {
                                    (strix::envcfg::lookup_unrecorded("STRIX_NANO_INDEXER_FORCE") != nullptr);
     runner.skip_indexer = !keep_dead_indexer;
     const bool full_width_solo_compute =
-        (eff_ep_world == 1U || runner.window_ring_mode) && runner.has_full_width_weights();
+        (runner.prefill_mode != NanoRunner::PrefillMode::tp2) && runner.has_full_width_weights();
 #ifdef __HIPCC__
     const bool turbo_gfx1151 = (profile == "turbo") && gfx1151_wave32();
     const bool dsa_topk_default = turbo_gfx1151 && full_width_solo_compute && concurrency == 1U &&
@@ -19573,7 +19662,7 @@ inline int run_main(int argc, char **argv) {
         throw std::invalid_argument("STRIX_NANO_MOE_REGW is unqualified for --profile exact");
 #endif
     auto t0 = Clock::now();
-    const unsigned load_ep_world = runner.window_ring_mode ? 1U : eff_ep_world;
+    const unsigned load_ep_world = (runner.prefill_mode == NanoRunner::PrefillMode::ring) ? 1U : eff_ep_world;
 #ifdef __HIPCC__
     runner.store.regw_admitted = runner.moe_regw && full_width_solo_compute &&
         rw::admits(runner.cfg.experts, runner.local_moe_inter, runner.cfg.latent, load_ep_world);
@@ -19600,13 +19689,15 @@ inline int run_main(int argc, char **argv) {
             throw std::runtime_error("EP2 transport factory not provided by run.cu");
         runner.ep_hooks = ep2_factory(eff_ep_rank, eff_ep_world, ep2_peer, ep2_timeout, set.cfg.latent);
         std::cout << "EP2 rank " << eff_ep_rank << " of " << eff_ep_world
-                  << ": " << (runner.window_ring_mode
+                  << " (prefill=" << NanoRunner::prefill_mode_name(runner.prefill_mode)
+                  << " decode=" << NanoRunner::decode_mode_name(runner.decode_mode) << ")"
+                  << ": " << (runner.prefill_mode == NanoRunner::PrefillMode::ring
                       ? ("window_ring full-width (" + std::to_string(set.cfg.experts) + " experts")
                       : (runner.tp2_moe
                           ? ("tp_split INTER=2048/rank (all " + std::to_string(set.cfg.experts) + " experts")
                           : ("experts [" + std::to_string(runner.ep_exp_start) + ".." +
                              std::to_string(runner.ep_exp_start + runner.ep_exp_count - 1U) + "]")))
-                  << (runner.window_ring_mode || runner.tp2_moe ? ")" : "")
+                  << ((runner.prefill_mode == NanoRunner::PrefillMode::ring || runner.tp2_moe) ? ")" : "")
                   << ", vocab [" << runner.ep_vocab_start << ".." << (runner.ep_vocab_start + runner.ep_vocab_count - 1U)
                   << "]\n";
     }
@@ -19627,7 +19718,8 @@ inline int run_main(int argc, char **argv) {
         use_external || mtp_draft != 0 || !mtp_path.empty() || runner.mtp_drafter != nullptr,
         moe_soa};
     const bool defer_pair = (pair_route.eligible() || nano_w2_pair_sparse::admit_mtp(
-        runner, pair_route, mtp_draft, use_external, profile == "exact")) && nano_w2_pair_sparse::enabled() &&
+        runner, pair_route, mtp_draft, use_external, profile == "exact")) &&
+        runner.decode_mode == NanoRunner::DecodeMode::solo && nano_w2_pair_sparse::enabled() &&
         nano_w2_pair_sparse::compact_decode(1, set.cfg.top_k, set.cfg.experts, set.cfg.latent) &&
         pair_device_admitted() && pair_down_ready(runner.store, set.cfg.n_layers);
 #else
@@ -19664,7 +19756,7 @@ inline int run_main(int argc, char **argv) {
     }
     const HeadFmt eff_head_fmt =
         (head_fmt == HeadFmt::Auto)
-            ? ((eff_ep_world > 1U && !runner.window_ring_mode) ? HeadFmt::IU4
+            ? ((runner.decode_mode == NanoRunner::DecodeMode::tp2) ? HeadFmt::IU4
                                    : (dense_fmt != DenseFmt::BF16 ? HeadFmt::Q8_0 : HeadFmt::BF16))
             : head_fmt;
     if (draft_head_fmt == HeadFmt::IU4 && eff_head_fmt != HeadFmt::IU4) {
@@ -19674,7 +19766,7 @@ inline int run_main(int argc, char **argv) {
         runner.store.quantize_output_head_iu4(runner.stream, runner.ep_vocab_count);
         runner.use_iu4_head = true;
     } else if (eff_head_fmt == HeadFmt::Q8_0) {
-        if (eff_ep_world > 1U && !runner.window_ring_mode) {
+        if (runner.decode_mode == NanoRunner::DecodeMode::tp2) {
             std::cerr << "WARNING: TP2 output_head uses BF16 argmax (not Q8_0 screened) for {val,id} reduction\n";
         } else {
             runner.store.quantize_output_head_q8(runner.stream, runner.ep_vocab_count);
@@ -19727,7 +19819,7 @@ inline int run_main(int argc, char **argv) {
         gpu::check(STRIX_GN_API(MemGetInfo)(&free_bytes, &total_bytes));
     runner.prefill_chunk = nano_launch::prefill_chunk(
         backend, eff_ep_world, ctx, free_bytes, prefill_chunk_set, prefill_chunk, large_chunk_target);
-    const bool copy_world_ok = runner.ep_world == 1U || (runner.ep_world == 2U && !runner.window_ring_mode);
+    const bool copy_world_ok = runner.ep_world == 1U || runner.decode_mode == NanoRunner::DecodeMode::tp2;
     const bool copy15 = concurrency == 1U && runner.ep_world == 1U && mtp_draft && runner.mtp_drafter &&
                         !use_external && !spec_timing && !profile_decode && strix::envcfg::nano_copy15();
     const unsigned copy_max = !copy15 && concurrency == 1U && copy_world_ok && !use_external &&
@@ -20317,7 +20409,7 @@ inline int run_main(int argc, char **argv) {
                     for (unsigned step = 1U; step < turn_max_tokens && tnext != set.cfg.eos_id; ++step) {
                         gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &tpos, sizeof(unsigned),
                                                              STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-                        if (use_graph && (runner.ep_world == 1U || runner.window_ring_mode)) {
+                        if (use_graph && runner.decode_mode == NanoRunner::DecodeMode::solo) {
                             runner.decode_graph.launch(runner.stream, [&]() {
                                 runner.forward_batch_device(1, runner.d_pos.p, false);
                                 runner.argmax_single_device(runner.x_buf.p, d_next_id);
@@ -20383,7 +20475,8 @@ inline int run_main(int argc, char **argv) {
     unsigned next_id = 0, bad = 0;
     std::vector<unsigned> distinct_init_tok, distinct_init_pos;
     const bool packed_prefill = distinct_prompts && !distinct_prompt_files.empty() && concurrency > 1U &&
-        profile != "exact" && !use_mtp && !use_external && eff_ep_world == 1U && !pf_window_ring &&
+        profile != "exact" && !use_mtp && !use_external && eff_ep_world == 1U &&
+        runner.prefill_mode != NanoRunner::PrefillMode::ring &&
         runner.embed_overrides.empty() && strix::envcfg::flag("STRIX_NANO_PACKED_PREFILL", false);
     size_t prefill_rows = prompt.size();
     if (packed_prefill) {
@@ -20403,7 +20496,7 @@ inline int run_main(int argc, char **argv) {
         next_id = distinct_init_tok.front();
         pos = distinct_init_pos.front();
     } else {
-        if (pf_window_ring && prompt.size() > chunk) {
+        if (runner.prefill_mode == NanoRunner::PrefillMode::ring && prompt.size() > chunk) {
             if (use_mtp)
                 throw std::invalid_argument("--mtp is not yet supported with STRIX_NANO_PF_WINDOW_RING=1");
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
@@ -20465,7 +20558,7 @@ inline int run_main(int argc, char **argv) {
     if (bad) throw std::runtime_error("non-finite logits on prefill");
 #ifdef __HIPCC__
     // Final one-shot prefill has synchronized. No decode graph may reference B17.
-    if (defer_pair && max_tokens > 1U && next_id != set.cfg.eos_id) {
+    if (defer_pair && runner.decode_mode == NanoRunner::DecodeMode::solo && max_tokens > 1U && next_id != set.cfg.eos_id) {
         if (runner.decode_graph.captured || !pair_down_ready(runner.store, set.cfg.n_layers))
             throw std::logic_error("unsafe W2 replacement after prefill");
         nano_w2_pair_sparse::rotate(runner, mtp_draft, copy15, moe_q8_1_enabled());
@@ -20994,7 +21087,7 @@ inline int run_main(int argc, char **argv) {
                 runner.forward_batch_device(1, runner.d_pos.p, false);
                 runner.argmax_single_device(runner.x_buf.p, d_next_id);
                 runner.prof_end_decode_step();
-            } else if (use_graph && (runner.ep_world == 1U || runner.window_ring_mode)) {
+            } else if (use_graph && runner.decode_mode == NanoRunner::DecodeMode::solo) {
                 runner.decode_graph.launch(runner.stream, [&]() {
                     runner.forward_batch_device(1, runner.d_pos.p, false);
                     runner.argmax_single_device(runner.x_buf.p, d_next_id);
