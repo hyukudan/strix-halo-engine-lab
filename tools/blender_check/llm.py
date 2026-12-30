@@ -555,12 +555,30 @@ class LLMDecision:
     ignored_tool_calls: List[Dict[str, Any]] = field(default_factory=list)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP 3xx redirects so Authorization headers cannot be forwarded."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def probe_capabilities(base_url: str, timeout_s: float = 5.0) -> Dict[str, Any]:
     """Query ``GET /v1/capabilities`` on an inference server (best-effort)."""
     url = base_url.rstrip("/") + "/v1/capabilities"
     req = urllib.request.Request(url, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout_s) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
         return {"error": str(exc)}
@@ -641,7 +659,7 @@ class LLMClient:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout_s) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def _parse_response(

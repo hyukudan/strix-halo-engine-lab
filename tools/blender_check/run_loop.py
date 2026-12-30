@@ -1,0 +1,701 @@
+#!/usr/bin/env python3
+"""Single CLI entry point tying worker.py + llm.py + loop.py together.
+
+Runs preflight BEFORE launching Blender, drives the iterative LLM + inner
+numeric search loop against any OpenAI-compatible ``strix serve`` endpoint,
+always tears down the worker subprocess cleanly, and writes a final JSON report.
+
+Stdlib-only (plus sibling modules in ``tools/blender_check/``). No GPU usage.
+
+Exit codes:
+  0  pass  (preflight ok, certified / 0 violations)
+  1  fail  (preflight rejected, violations remain, or not certified)
+  2  error (bad args, missing job/Blender, worker or LLM error, unimplemented op)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_HERE = Path(__file__).resolve().parent
+_REPO_ROOT = _HERE.parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from tools.blender_check import llm, loop, preflight, search, worker  # noqa: E402
+
+DEFAULT_ENDPOINT = "http://127.0.0.1:8080/v1/chat/completions"
+DEFAULT_MODEL = "default"
+DEFAULT_TRANSPORT = "schema"
+DEFAULT_MAX_TURNS = 6
+DEFAULT_TIMEOUT_S = 30.0
+EXIT_PASS = 0
+EXIT_FAIL = 1
+EXIT_ERROR = 2
+
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+ALLOWED_BLENDER_BASENAMES = frozenset({"blender", "blender.exe"})
+
+
+class _LLMTransportError(RuntimeError):
+    """Raised when the HTTP LLM backend fails or times out."""
+
+
+def normalize_base_url(endpoint: str) -> str:
+    """Normalize a chat completions URL or base URL to the server base URL.
+
+    ``LLMClient._call_backend`` appends ``/v1/chat/completions`` to ``base_url``.
+    """
+    url = endpoint.strip().rstrip("/")
+    suffix = "/v1/chat/completions"
+    if url.endswith(suffix):
+        url = url[: -len(suffix)]
+    return url.rstrip("/")
+
+
+def get_allowed_hosts() -> frozenset[str]:
+    """Return allowed endpoint hosts (loopback plus ``STRIX_BLENDER_ALLOWED_HOSTS``)."""
+    extra = os.environ.get("STRIX_BLENDER_ALLOWED_HOSTS", "")
+    hosts = set(LOOPBACK_HOSTS)
+    for item in extra.split(","):
+        h = item.strip().lower()
+        if h:
+            hosts.add(h)
+    return frozenset(hosts)
+
+
+def is_allowed_endpoint(endpoint: str) -> Tuple[bool, str]:
+    """Validate that ``endpoint`` is http(s) and targets an allowed host."""
+    try:
+        parsed = urllib.parse.urlparse(endpoint.strip())
+    except ValueError as exc:
+        return False, f"Invalid endpoint URL: {exc}"
+    if parsed.scheme not in ("http", "https"):
+        return False, f"Unsupported endpoint scheme {parsed.scheme!r}; expected http or https"
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False, "Endpoint URL must include a hostname"
+    allowed = get_allowed_hosts()
+    if host not in allowed:
+        return (
+            False,
+            f"Endpoint host {host!r} is not loopback or in STRIX_BLENDER_ALLOWED_HOSTS",
+        )
+    return True, host
+
+
+def paths_collide(a: Path, b: Path) -> bool:
+    """Return True if two paths refer to the same location (case-insensitive on Windows)."""
+    na = os.path.normcase(str(a.resolve()))
+    nb = os.path.normcase(str(b.resolve()))
+    return na == nb
+
+
+def sanitize_json_value(obj: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Inf/-Inf) with ``None``."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [sanitize_json_value(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [sanitize_json_value(v) for v in obj]
+    return obj
+
+
+def _violation_check_category(code: str) -> str:
+    """Map a ``check_glb.py`` violation code to an ``inspect`` check category."""
+    c = (code or "").lower()
+    if c.startswith("contact") or "penetration" in c or "clearance" in c:
+        return "contact"
+    if c.startswith("uv") or "texcoord" in c:
+        return "uv"
+    if c.startswith("normal") or "flipped_normal" in c or "winding" in c:
+        return "normals"
+    if c.startswith("outline") or c.startswith("sil") or "silhouette" in c:
+        return "outline"
+    if c.startswith("landmark"):
+        return "landmarks"
+    if (
+        c.startswith("topo")
+        or "open_edge" in c
+        or "non_manifold" in c
+        or "degenerate" in c
+        or "watertight" in c
+    ):
+        return "topology"
+    return c or "unknown"
+
+
+def find_blender(explicit: Optional[str] = None) -> Optional[str]:
+    """Locate a Blender executable (explicit path, env, PATH, or common installs)."""
+    env_bin = os.environ.get("STRIX_BLENDER_BIN")
+    if explicit:
+        p = Path(explicit)
+        if p.is_file():
+            return str(p)
+        return shutil.which(explicit)
+    if env_bin:
+        p = Path(env_bin)
+        if p.is_file():
+            return str(p)
+        return shutil.which(env_bin)
+    found = shutil.which("blender")
+    if found:
+        return found
+    if os.name == "nt":
+        for root_env in ("ProgramFiles", "ProgramFiles(x86)"):
+            base = os.environ.get(root_env)
+            if not base:
+                continue
+            bf_dir = Path(base) / "Blender Foundation"
+            if not bf_dir.is_dir():
+                continue
+            candidates = sorted(bf_dir.glob("Blender */blender.exe"), reverse=True)
+            for cand in candidates:
+                if cand.is_file():
+                    return str(cand)
+    return None
+
+
+def cpu_only_env() -> Dict[str, str]:
+    """Return a copy of ``os.environ`` with GPU visibility disabled."""
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = "-1"
+    env["HIP_VISIBLE_DEVICES"] = "-1"
+    return env
+
+
+def write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
+    """Atomically write strict JSON (no NaN/Infinity) to ``path``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    clean = sanitize_json_value(payload)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(
+        json.dumps(clean, indent=2, sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+
+
+def _load_job(job_path: Path) -> Dict[str, Any]:
+    data = json.loads(job_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("job JSON root must be an object")
+    return data
+
+
+def _build_specs(job: Dict[str, Any]) -> List[search.ControlSpec]:
+    raw_controls = job.get("controls") or []
+    specs: List[search.ControlSpec] = []
+    for item in raw_controls[: search.MAX_CONTROLS]:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        min_v = float(item.get("min", -1.0))
+        max_v = float(item.get("max", 1.0))
+        step_v = float(item.get("step", 0.01))
+        init_v = float(item.get("init", 0.0))
+        spec = search.ControlSpec(
+            name=name,
+            min_val=min_v,
+            max_val=max_v,
+            step=step_v if step_v > 0 else 0.01,
+            init_val=init_v,
+        )
+        specs.append(spec)
+    return specs
+
+
+def _extract_goals(job: Dict[str, Any]) -> List[str]:
+    goals: List[str] = ["overall", "contact", "normals", "uv", "outline", "landmarks"]
+    for region in job.get("regions") or []:
+        if isinstance(region, dict) and isinstance(region.get("name"), str):
+            rname = region["name"]
+            if rname not in goals:
+                goals.append(rname)
+    return goals
+
+
+def _extract_regions(job: Dict[str, Any]) -> List[str]:
+    regions = [
+        r["name"]
+        for r in (job.get("regions") or [])
+        if isinstance(r, dict) and isinstance(r.get("name"), str) and r["name"]
+    ]
+    return regions or ["face", "eyes", "eyelid_L", "eyelid_R", "mouth", "jaw"]
+
+
+def _report_to_eval(report: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert a ``check_glb.py`` report dict into a ``loop.py`` eval dict."""
+    viols = report.get("violations")
+    if not isinstance(viols, list):
+        viols = []
+    norm_viols: List[Dict[str, Any]] = []
+    for v in viols:
+        if not isinstance(v, dict):
+            continue
+        raw_code = str(v.get("code", "unknown"))
+        norm_viols.append(
+            {
+                "check": _violation_check_category(raw_code),
+                "code": raw_code,
+                "region": v.get("region", "asset"),
+                "morph": v.get("morph"),
+                "value": v.get("value"),
+                "msg": v.get("msg", ""),
+                "measured": v.get("measured"),
+                "limit": v.get("limit"),
+            }
+        )
+    summary = report.get("summary") if isinstance(report.get("summary"), dict) else {}
+    raw_score = summary.get("score")
+    if isinstance(raw_score, (int, float)) and math.isfinite(float(raw_score)):
+        score = float(raw_score)
+    else:
+        score = float(len(norm_viols))
+    terms = report.get("terms") if isinstance(report.get("terms"), dict) else {"violations": float(len(norm_viols))}
+    complete = bool(report.get("complete", False))
+    return {
+        "ok": complete,
+        "incomplete": not complete,
+        "score": score,
+        "terms": sanitize_json_value(terms),
+        "violations": sanitize_json_value(norm_viols),
+    }
+
+
+def _read_jsonl_partial(path: Optional[str]) -> List[Dict[str, Any]]:
+    if not path:
+        return []
+    p = Path(path)
+    if not p.is_file():
+        return []
+    items: List[Dict[str, Any]] = []
+    try:
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parsed = json.loads(line)
+            if isinstance(parsed, dict):
+                items.append(parsed)
+    except (OSError, json.JSONDecodeError):
+        pass
+    return items
+
+
+class _GuardedLLMClient(llm.LLMClient):
+    """Wraps ``LLMClient.decide`` so HTTP/timeout errors surface as ``_LLMTransportError``."""
+
+    def decide(self, prompt: str) -> llm.LLMDecision:
+        try:
+            return super().decide(prompt)
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            raise _LLMTransportError(f"{type(exc).__name__}: {exc}") from exc
+
+
+def _run_fresh_check_glb(
+    blender_bin: str,
+    glb_path: Path,
+    job_path: Path,
+    report_path: Path,
+    timeout_s: float = 120.0,
+) -> tuple[int, Optional[Dict[str, Any]], str]:
+    """Run headless Blender ``check_glb.py`` writing to a fresh temp report path.
+
+    Never reads a stale pre-existing ``report_path``. Copies the newly generated
+    report to ``report_path`` only if the child created it.
+    """
+    check_script = _HERE / "check_glb.py"
+    with tempfile.TemporaryDirectory(prefix="blender_check_report_") as td:
+        tmp_report = Path(td) / "report.json"
+        cmd = [
+            blender_bin,
+            *worker.BLENDER_LAUNCH_FLAGS,
+            "--python",
+            str(check_script),
+            "--",
+            "--glb",
+            str(glb_path),
+            "--job",
+            str(job_path),
+            "--out",
+            str(tmp_report),
+        ]
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=cpu_only_env(),
+            timeout=timeout_s,
+            check=False,
+        )
+        report: Optional[Dict[str, Any]] = None
+        if tmp_report.is_file():
+            try:
+                parsed = json.loads(tmp_report.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    report = parsed
+                    write_json_atomic(report_path, report)
+            except (OSError, json.JSONDecodeError):
+                report = None
+        stderr_tail = (proc.stderr or "").strip()[-2000:]
+        return proc.returncode, report, stderr_tail
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="run_loop.py",
+        description="Run the iterative blender_check P1 loop (worker + llm + loop) against an OpenAI-compatible endpoint.",
+    )
+    parser.add_argument("--glb", required=True, help="Path to input .glb asset")
+    parser.add_argument("--job", required=True, help="Path to job.json specification")
+    parser.add_argument("--out", required=True, help="Path to write final JSON result/report")
+    parser.add_argument(
+        "--endpoint",
+        default=DEFAULT_ENDPOINT,
+        help=f"OpenAI-compatible chat completions URL (default: {DEFAULT_ENDPOINT})",
+    )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"Model name sent in requests (default: {DEFAULT_MODEL})",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=llm.TRANSPORTS,
+        default=DEFAULT_TRANSPORT,
+        help=f"LLM transport mode (default: {DEFAULT_TRANSPORT})",
+    )
+    parser.add_argument(
+        "--max-turns",
+        type=int,
+        default=DEFAULT_MAX_TURNS,
+        help=f"Maximum outer loop turns, 3..6 (default: {DEFAULT_MAX_TURNS})",
+    )
+    parser.add_argument(
+        "--blender",
+        default=None,
+        help="Path to Blender executable (optional; auto-detected if omitted)",
+    )
+    parser.add_argument(
+        "--attempts-log",
+        default=None,
+        help="Optional path to append JSONL per-turn attempt records",
+    )
+    parser.add_argument(
+        "--artifact-dir",
+        default=None,
+        help="Optional directory for certified GLB and certification report artifacts (defaults to --out parent)",
+    )
+    parser.add_argument(
+        "--artifact-stem",
+        default=None,
+        help="Optional filename stem for certification artifacts (defaults to --out stem)",
+    )
+    parser.add_argument(
+        "--timeout-s",
+        type=float,
+        default=DEFAULT_TIMEOUT_S,
+        help=f"Per-request worker timeout in seconds (default: {DEFAULT_TIMEOUT_S})",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return EXIT_ERROR if exc.code != 0 else EXIT_PASS
+
+    if not (3 <= args.max_turns <= 6):
+        print(f"error: --max-turns must be in 3..6, got {args.max_turns}", file=sys.stderr)
+        return EXIT_ERROR
+
+    glb_path = Path(args.glb)
+    job_path = Path(args.job)
+    out_path = Path(args.out)
+
+    # Reject output / log paths colliding with inputs
+    if paths_collide(out_path, glb_path) or paths_collide(out_path, job_path):
+        print("error: --out must not match --glb or --job", file=sys.stderr)
+        return EXIT_ERROR
+    if args.attempts_log:
+        log_path = Path(args.attempts_log)
+        if paths_collide(log_path, glb_path) or paths_collide(log_path, job_path):
+            print("error: --attempts-log must not match --glb or --job", file=sys.stderr)
+            return EXIT_ERROR
+
+    # Validate endpoint host before sending any requests or credentials
+    endpoint_ok, endpoint_info = is_allowed_endpoint(args.endpoint)
+    if not endpoint_ok:
+        print(f"error: {endpoint_info}", file=sys.stderr)
+        return EXIT_ERROR
+
+    # 1. Load job specification
+    try:
+        job = _load_job(job_path)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"error reading job JSON '{job_path}': {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    # 2. Always run stdlib preflight BEFORE launching Blender
+    pf = preflight.check_glb(glb_path, limits=job.get("limits"))
+    if not pf["ok"]:
+        payload: Dict[str, Any] = {
+            "ok": False,
+            "status": "fail",
+            "exit_code": EXIT_FAIL,
+            "reason": "preflight_rejected",
+            "glb": str(glb_path),
+            "job": str(job_path),
+            "preflight": pf,
+        }
+        try:
+            write_json_atomic(out_path, payload)
+        except OSError as exc:
+            print(f"error writing output '{out_path}': {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        return EXIT_FAIL
+
+    # 3. Locate Blender executable
+    blender_bin = find_blender(args.blender)
+    if not blender_bin:
+        print(
+            "error: Blender executable not found; pass --blender <path>",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+
+    # 4. Prepare specs, goals, regions, LLM client, and loop config
+    specs = _build_specs(job)
+    if not specs:
+        specs = [search.ControlSpec(name="noop", min_val=0.0, max_val=0.0, step=1.0, init_val=0.0)]
+    initial_controls = {s.name: s.init_val for s in specs}
+    goals = _extract_goals(job)
+    regions = _extract_regions(job)
+
+    budgets = job.get("budgets") if isinstance(job.get("budgets"), dict) else {}
+    min_gain = float(budgets.get("min_gain", 0.01))
+    loop_cfg = loop.LoopConfig(
+        max_turns=int(args.max_turns),
+        min_gain=min_gain,
+        attempts_log_path=args.attempts_log,
+        job_summary=str(job.get("name", glb_path.name)),
+    )
+
+    # Dedicated env var; endpoint_ok guarantees loopback or allowlisted host.
+    api_key = os.environ.get("STRIX_BLENDER_API_KEY") if endpoint_ok else None
+    llm_client = _GuardedLLMClient(
+        mode=args.transport,
+        model=args.model,
+        controls=[s.name for s in specs],
+        goals=goals,
+        regions=regions,
+        base_url=normalize_base_url(args.endpoint),
+        api_key=api_key,
+        timeout_s=max(float(args.timeout_s), 60.0),
+    )
+
+    # 5. Start warm Blender worker and enforce clean teardown
+    wc = worker.WorkerClient(
+        blender_exe=blender_bin,
+        timeout_s=float(args.timeout_s),
+        env=cpu_only_env(),
+    )
+    artifact_base = Path(args.artifact_dir) if args.artifact_dir else out_path.parent
+    artifact_stem = args.artifact_stem if args.artifact_stem else out_path.stem
+    cert_report_path = artifact_base / f"{artifact_stem}.cert.report.json"
+    exported_glb_path = artifact_base / f"{artifact_stem}.candidate.glb"
+    for art_path, art_name in (
+        (cert_report_path, "cert_report_path"),
+        (exported_glb_path, "exported_glb_path"),
+    ):
+        if paths_collide(art_path, glb_path) or paths_collide(art_path, job_path):
+            print(f"error: derived {art_name} '{art_path}' must not match --glb or --job", file=sys.stderr)
+            return EXIT_ERROR
+
+    try:
+        wc.start()
+        load_reply = wc.call(
+            "load",
+            {
+                "path": str(glb_path.resolve()),
+                "asset_sha256": pf["sha256"],
+                "controls": initial_controls,
+            },
+        )
+        if not load_reply.get("ok"):
+            raise worker.WorkerError(
+                str((load_reply.get("error") or {}).get("code", "load_failed")),
+                str((load_reply.get("error") or {}).get("msg", "worker load failed")),
+            )
+
+        def _restore(controls: Dict[str, float]) -> None:
+            reply = wc.call("set_controls", {"controls": controls})
+            if not reply.get("ok"):
+                err = reply.get("error") or {}
+                raise worker.WorkerError(
+                    str(err.get("code", "set_controls_failed")),
+                    str(err.get("msg", "worker set_controls failed")),
+                )
+
+        def _eval(controls: Dict[str, float], tier: str) -> Dict[str, Any]:
+            set_reply = wc.call("set_controls", {"controls": controls})
+            if not set_reply.get("ok"):
+                err = set_reply.get("error") or {}
+                raise worker.WorkerError(
+                    str(err.get("code", "set_controls_failed")),
+                    str(err.get("msg", "worker set_controls failed")),
+                )
+            reply = wc.call("eval", {"controls": controls, "tier": tier, "job": job})
+            if not reply.get("ok") or not isinstance(reply.get("result"), dict):
+                err = reply.get("error") or {}
+                code = str(err.get("code", "eval_failed"))
+                msg = str(err.get("msg", "worker eval failed or returned non-object"))
+                raise worker.WorkerError(
+                    code,
+                    f"Worker does not support real eval ({code}: {msg}); refusing silent baseline fallback",
+                )
+            return reply["result"]
+
+        def _certify(best_controls: Dict[str, float]) -> Dict[str, Any]:
+            controls_unchanged = all(
+                abs(float(best_controls.get(k, 0.0)) - float(initial_controls.get(k, 0.0))) <= 1e-12
+                for k in set(best_controls.keys()) | set(initial_controls.keys())
+            )
+            cert_glb = glb_path
+            if not controls_unchanged:
+                exp_reply = wc.call(
+                    "export_glb",
+                    {"path": str(exported_glb_path.resolve()), "controls": best_controls},
+                )
+                if not exp_reply.get("ok"):
+                    err = exp_reply.get("error") or {}
+                    raise RuntimeError(
+                        "Cannot certify modified controls: worker does not support 'export_glb' "
+                        f"({err.get('code', 'unknown')}: {err.get('msg', '')})"
+                    )
+                res = exp_reply.get("result") if isinstance(exp_reply.get("result"), dict) else {}
+                modified_path = Path(str(res.get("modified_glb_path") or res.get("path") or exported_glb_path))
+                if not modified_path.is_file():
+                    raise RuntimeError(
+                        f"Worker 'export_glb' did not produce output file: {modified_path}"
+                    )
+                exp_pf = preflight.check_glb(modified_path, limits=job.get("limits"))
+                if not exp_pf["ok"]:
+                    raise RuntimeError(
+                        f"Exported candidate GLB failed preflight: {exp_pf['errors']}"
+                    )
+                cert_glb = modified_path
+
+            rc, cert_report, cert_err = _run_fresh_check_glb(
+                blender_bin,
+                cert_glb,
+                job_path,
+                cert_report_path,
+                timeout_s=max(float(args.timeout_s) * 2.0, 60.0),
+            )
+            viol_count = (
+                int((cert_report.get("summary") or {}).get("violation_count", 0))
+                if isinstance(cert_report, dict)
+                else -1
+            )
+            certified = (
+                rc == 0
+                and isinstance(cert_report, dict)
+                and bool(cert_report.get("complete", False))
+                and viol_count == 0
+            )
+            return {
+                "certified": certified,
+                "exit_code": rc,
+                "violation_count": viol_count,
+                "certified_glb": str(cert_glb),
+                "controls_unchanged": controls_unchanged,
+                "controls": best_controls,
+                "report_path": str(cert_report_path),
+                "stderr": cert_err if rc != 0 else "",
+            }
+
+        result = loop.run_loop(
+            specs=specs,
+            initial_controls=initial_controls,
+            eval_fn=_eval,
+            llm_client=llm_client,
+            config=loop_cfg,
+            restore_fn=_restore,
+            certify_fn=_certify,
+        )
+    except Exception as exc:  # noqa: BLE001
+        err_payload: Dict[str, Any] = {
+            "ok": False,
+            "status": "error",
+            "exit_code": EXIT_ERROR,
+            "error": f"{type(exc).__name__}: {exc}",
+            "glb": str(glb_path),
+            "job": str(job_path),
+            "preflight": pf,
+            "history": _read_jsonl_partial(args.attempts_log),
+        }
+        try:
+            write_json_atomic(out_path, err_payload)
+        except OSError:
+            pass
+        print(f"error during run_loop: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    finally:
+        wc.close()
+
+    passed = bool(result.certified)
+    exit_code = EXIT_PASS if passed else EXIT_FAIL
+    final_payload: Dict[str, Any] = {
+        "ok": passed,
+        "status": "pass" if passed else "fail",
+        "exit_code": exit_code,
+        "glb": str(glb_path),
+        "job": str(job_path),
+        "endpoint": args.endpoint,
+        "model": args.model,
+        "transport": args.transport,
+        "blender": blender_bin,
+        "preflight": pf,
+        "stop_reason": result.stop_reason,
+        "turns_run": result.turns_run,
+        "accepted_turns": result.accepted_turns,
+        "non_accept_streak": result.non_accept_streak,
+        "baseline_score": result.baseline_score if math.isfinite(result.baseline_score) else None,
+        "best_score": result.best_score if math.isfinite(result.best_score) else None,
+        "best_controls": result.best_controls,
+        "certified": result.certified,
+        "certification": result.certification,
+        "history": result.history,
+    }
+    try:
+        write_json_atomic(out_path, final_payload)
+    except OSError as exc:
+        print(f"error writing output '{out_path}': {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
