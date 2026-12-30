@@ -7,6 +7,8 @@
 #include <vector>
 
 namespace {
+namespace g1 = strix::hip::core::gdp6;
+static_assert(g1::panel_rows(4095) == 16 && g1::panel_rows(4096) == 64 && g1::panel_rows(8192) == 64);
 using Buffer = std::vector<float>;
 constexpr unsigned width = 704 * 2;
 constexpr unsigned rows = 97;
@@ -51,7 +53,7 @@ Buffer separate(const Buffer &x, const Buffer &taps, Buffer &history) {
 template <unsigned Tile, bool Packed> bool check_schedule(const Buffer &x, const Buffer &taps, const Buffer &initial) {
     Buffer expected_history = initial;
     const auto expected = separate(x, taps, expected_history);
-    for (unsigned chunk : {1U, 2U, 3U, 4U, 7U, 16U, 31U, 32U, 33U, 65U, 97U}) {
+    for (unsigned chunk : {1U, 2U, 3U, 4U, 7U, 16U, 31U, 32U, 33U, 63U, 64U, 65U, 66U, 67U, 97U}) {
         Buffer state = initial, next(state.size()), out(x.size(), -42.f);
         Buffer edges(Packed ? 0 : ((chunk + Tile - 1) / Tile) * width * 4);
         for (unsigned start = 0; start < rows; start += chunk) {
@@ -75,9 +77,8 @@ template <unsigned Tile> bool check(const Buffer &x, const Buffer &taps, const B
     return check_schedule<Tile, false>(x, taps, initial) && check_schedule<Tile, true>(x, taps, initial);
 }
 
-bool projections(unsigned heads) {
-    namespace g1 = strix::hip::core::gdp6;
-    constexpr unsigned count = 33;
+template <unsigned Tile> bool projections(unsigned heads) {
+    constexpr unsigned count = 2 * Tile + 1;
     const unsigned stride = heads * 704;
     Buffer x(count * stride);
     for (unsigned i = 0; i < x.size(); ++i)
@@ -102,9 +103,9 @@ bool projections(unsigned heads) {
             for (unsigned r = 0; r < count; ++r)
                 if (src.data[r * src.pitch + d] != expected(r))
                     return false;
-            for (unsigned first : {16U, 32U}) {
-                g1::Tile<16> tile{{nullptr, nullptr, nullptr, nullptr, nullptr, stride}, first,
-                                  first == 16 ? 16U : 1U, first == 32};
+            for (unsigned first : {Tile, count - 1}) {
+                g1::Tile<Tile> tile{{nullptr, nullptr, nullptr, nullptr, nullptr, stride}, first,
+                                first == count - 1 ? 1U : Tile, first == count - 1};
                 const auto s = tile.packed_history(src, h * 704 + i, d);
                 if (s.y != expected(first - 3) || s.z != expected(first - 2) || s.w != expected(first - 1))
                     return false;
@@ -115,7 +116,6 @@ bool projections(unsigned heads) {
 }
 
 bool admission() {
-    namespace g1 = strix::hip::core::gdp6;
     alignas(16) float buffers[6][8]{};
     g1::View v{buffers[0], buffers[1], buffers[2], buffers[3], buffers[4], width};
     auto admits = [&](unsigned count, unsigned capacity = 4 * width, unsigned qk = 128,
@@ -132,7 +132,8 @@ bool admission() {
 } // namespace
 
 int main() {
-    if (!projections(12) || !projections(24)) {
+    if (!projections<16>(12) || !projections<16>(24) ||
+        !projections<g1::long_tile_rows>(12) || !projections<g1::long_tile_rows>(24)) {
         std::fputs("GDP6 projection layout mismatch\n", stderr);
         return 1;
     }
@@ -144,15 +145,16 @@ int main() {
     std::mt19937 gen(102);
     auto sample = [&] { return float(int(gen() % 4097) - 2048) / 1024.f; };
     std::generate(taps.begin(), taps.end(), sample);
-    if (!check<16>(x, taps, history))
+    if (!check<16>(x, taps, history) || !check_schedule<g1::long_tile_rows, true>(x, taps, history))
         return 1;
     std::generate(history.begin(), history.end(), sample);
     std::generate(x.begin(), x.end(), sample);
-    if (!check<4>(x, taps, history) || !check<16>(x, taps, history) || !check<32>(x, taps, history))
+    if (!check<4>(x, taps, history) || !check<16>(x, taps, history) || !check<32>(x, taps, history) ||
+        !check_schedule<g1::long_tile_rows, true>(x, taps, history))
         return 1;
     for (unsigned i = 0; i < rows * width; i += 29)
         x[i] = (i % 2 ? -1.f : 1.f) * (i % 3 ? 1e25f : 1e-35f);
-    if (!check<16>(x, taps, history))
+    if (!check<16>(x, taps, history) || !check_schedule<g1::long_tile_rows, true>(x, taps, history))
         return 1;
     std::puts("GDP6 output and history bitwise parity passed");
 }

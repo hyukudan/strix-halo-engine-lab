@@ -29,6 +29,13 @@ struct View {
 };
 
 inline constexpr unsigned packed_tile_rows = 16;
+inline constexpr unsigned long_tile_rows = 64;
+
+// Amortize four taps and three halo samples per channel without growing
+// the rolling history. Keep short chunks on the wider grid.
+inline constexpr unsigned panel_rows(std::size_t rows) {
+    return rows >= 4096 ? long_tile_rows : packed_tile_rows;
+}
 
 inline bool eligible(View v, const float *input, std::size_t edge_floats, unsigned rows,
                      unsigned qk, unsigned value, unsigned reflections, unsigned history, bool gfx1151_wave32) {
