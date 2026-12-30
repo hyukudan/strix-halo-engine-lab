@@ -62,7 +62,7 @@ inline unsigned configured_prefix() {
 }
 
 inline float configured_sigma() {
-    return static_cast<float>(envcfg::number("STRIX_NANO_SCREEN_HEAD_ROT_SIGMA", 9.42L, 8.33L, 9.42L));
+    return static_cast<float>(envcfg::number("STRIX_NANO_SCREEN_HEAD_ROT_SIGMA", 8.33L, 8.33L, 9.42L));
 }
 
 #if defined(__HIPCC__) || defined(__CUDACC__)

@@ -91,6 +91,9 @@ struct MtpReplacementRoute {
 
 inline bool mtp_requested() {
     const auto* raw = envcfg::lookup_unrecorded("STRIX_NANO_W2_PAIR_SPARSE");
+#if defined(__HIPCC__)
+    if (!raw || !raw[0]) return enabled();
+#endif
     return raw && std::string_view(raw) == "1-mtp" && enabled();
 }
 
