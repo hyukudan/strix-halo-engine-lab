@@ -48,6 +48,7 @@ struct ServerOptions {
     std::string backend = "auto";
     std::string default_language;
     int beam = 4;
+    int chunk_ms = 320;
     bool vad = true;
     bool cors = false;
     bool allow_local_paths = false;
@@ -75,6 +76,29 @@ inline std::string to_lower(std::string_view s) {
     std::transform(out.begin(), out.end(), out.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return out;
+}
+
+inline std::string trim_ascii(std::string_view s) {
+    std::size_t begin = 0;
+    while (begin < s.size() && std::isspace(static_cast<unsigned char>(s[begin]))) ++begin;
+    std::size_t end = s.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
+    return std::string(s.substr(begin, end - begin));
+}
+
+inline bool parse_mode(std::string_view s, std::string& out) {
+    if (s == "stream") { out = "stream"; return true; }
+    if (s == "batch") { out = "batch"; return true; }
+    if (s == "two-pass" || s == "twopass") { out = "two-pass"; return true; }
+    return false;
+}
+
+inline bool parse_backend(std::string_view s, std::string& out) {
+    if (s == "auto") { out = "auto"; return true; }
+    if (s == "cpu") { out = "cpu"; return true; }
+    if (s == "hip" || s == "rocm") { out = "hip"; return true; }
+    if (s == "cuda") { out = "cuda"; return true; }
+    return false;
 }
 
 inline std::string resolved_backend(std::string_view requested) {
@@ -312,7 +336,7 @@ inline TranscriptionResult run_transcribe(const ServerOptions& opt,
                                           const std::string& mode,
                                           int beam) {
     TranscriptionResult res;
-    res.language = language.empty() ? (opt.default_language.empty() ? "auto" : opt.default_language) : language;
+    res.language = language.empty() ? opt.default_language : language;
 #if defined(STRIX_TINYASR_HAS_CORE) && STRIX_TINYASR_HAS_CORE
     strix::tinyasr::TranscribeRequest req;
     req.model_path = opt.model_path;
@@ -323,7 +347,7 @@ inline TranscriptionResult run_transcribe(const ServerOptions& opt,
     req.beam_size = beam;
     req.mode = mode.empty() ? opt.mode : mode;
     req.backend = resolved_backend(opt.backend);
-    req.language = res.language == "auto" ? "" : res.language;
+    req.language = res.language;
     req.use_vad = opt.vad;
     auto core_res = strix::tinyasr::transcribe(req);
     res.ok = core_res.ok;
@@ -481,9 +505,28 @@ inline void handle_request(const ServerOptions& opt, const HttpRequest& req, Htt
             return;
         }
 
-        const TranscriptionResult res = run_transcribe(opt, mono, sample_rate, language, mode, beam);
+        const std::string norm_lang = to_lower(trim_ascii(language));
+        if (norm_lang.empty()) {
+            send_error(w, 400, "language is required", "invalid_request_error");
+            return;
+        }
+
+        const TranscriptionResult res = run_transcribe(opt, mono, sample_rate, norm_lang, mode, beam);
         if (!res.ok) {
+#if defined(STRIX_TINYASR_HAS_CORE) && STRIX_TINYASR_HAS_CORE
+            const bool bad_request =
+                res.error.rfind("language is required", 0) == 0 ||
+                res.error.rfind("unknown language", 0) == 0 ||
+                res.error.rfind("input audio is empty", 0) == 0 ||
+                res.error.rfind("invalid sample_rate", 0) == 0;
+            if (bad_request) {
+                send_error(w, 400, res.error, "invalid_request_error");
+            } else {
+                send_error(w, 500, res.error, "server_error");
+            }
+#else
             send_error(w, 501, res.error, "server_error");
+#endif
             return;
         }
         send_json(w, 200, build_transcription_json(res));
@@ -557,6 +600,7 @@ inline void print_usage(std::ostream& out) {
         << "  --beam <N>               Beam width (default: 4)\n"
         << "  --language <code>        Default language hint\n"
         << "  --vad / --no-vad         Enable/disable VAD (default: enabled)\n"
+        << "  --chunk-ms <ms>          Streaming chunk size in ms (default: 320)\n"
         << "  --cors                   Enable Access-Control-Allow-* headers\n"
         << "  --allow-local-paths      Allow JSON requests to read server-side audio paths\n"
         << "  --self-test              Run built-in HTTP parser/schema smoke check\n"
@@ -583,13 +627,35 @@ inline bool parse_args(int argc, char** argv, ServerOptions& opt, std::string& e
             opt.port = static_cast<std::uint16_t>(p);
         } else if (arg == "--model") { if (const char* v = next("--model")) opt.model_path = v; else return false; }
         else if (arg == "--tokens") { if (const char* v = next("--tokens")) opt.tokens_path = v; else return false; }
-        else if (arg == "--mode") { if (const char* v = next("--mode")) opt.mode = v; else return false; }
-        else if (arg == "--backend") { if (const char* v = next("--backend")) opt.backend = v; else return false; }
-        else if (arg == "--language") { if (const char* v = next("--language")) opt.default_language = v; else return false; }
+        else if (arg == "--mode") {
+            const char* v = next("--mode");
+            if (!v || !parse_mode(v, opt.mode)) {
+                error = "invalid --mode (expected stream|batch|two-pass)";
+                return false;
+            }
+        } else if (arg == "--backend") {
+            const char* v = next("--backend");
+            if (!v || !parse_backend(v, opt.backend)) {
+                error = "invalid --backend (expected auto|cpu|hip|cuda)";
+                return false;
+            }
+        } else if (arg == "--language") { if (const char* v = next("--language")) opt.default_language = v; else return false; }
         else if (arg == "--beam") {
             const char* v = next("--beam");
             if (!v) return false;
-            opt.beam = std::clamp(std::atoi(v), 1, 64);
+            opt.beam = std::atoi(v);
+            if (opt.beam < 1 || opt.beam > 64) {
+                error = "--beam must be in [1, 64]";
+                return false;
+            }
+        } else if (arg == "--chunk-ms") {
+            const char* v = next("--chunk-ms");
+            if (!v) return false;
+            opt.chunk_ms = std::atoi(v);
+            if (opt.chunk_ms < 20 || opt.chunk_ms > 10000) {
+                error = "--chunk-ms must be in [20, 10000]";
+                return false;
+            }
         } else if (arg == "--vad") { opt.vad = true; }
         else if (arg == "--no-vad") { opt.vad = false; }
         else if (arg == "--cors") { opt.cors = true; }

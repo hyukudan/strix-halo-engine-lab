@@ -438,6 +438,24 @@ void serve_pair(const Options& options) {
     q::hip_layer_pair.bind(api, *tokenizer);
     api.default_max_tokens = options.max_tokens;
     api.request_timings = true;
+    if (std::error_code missing; !options.model.empty() && std::filesystem::exists(options.model, missing)) {
+        auto values = sv::Json::object();
+        values.set("layer_cut", sv::Json(std::uint64_t{options.pair_cut}));
+        values.set("mixed_prefill", sv::Json(options.mixed));
+        values.set("kv_layout", sv::Json("paged"));
+        values.set("drafter", sv::Json(config.context_draft ? "context" : "off"));
+        values.set("lane_speculation", sv::Json(config.price_mixed_rows));
+        const auto text = values.dump();
+        const auto tier = strix::profile::name(options.engine.profile);
+        std::string levers = "cfg=" + strix::model_content_identity_hex(strix::sha256_bytes_fast(std::as_bytes(std::span(text))));
+        if (const auto sigma = engine->screen_head_rot_sigma()) {
+            std::ostringstream rs;
+            rs << std::fixed << std::setprecision(2) << *sigma;
+            levers += ",rot=" + rs.str();
+        }
+        sv::bind_worker_execution_identity(api.deployment, "qwen35",
+            strix::model_content_identity_hex(strix::pack_content_identity(options.model)), tier, levers);
+    }
     api.capabilities_extra = [cut = options.pair_cut, group_rows, draft = config.context_draft,
                               lane_spec = config.price_mixed_rows](sv::Json& out) {
         out.set("layer_cut", sv::Json(std::uint64_t{cut}));
@@ -587,6 +605,24 @@ void serve_serial(const Options& options, const sv::LoopCliSetup& loop, const q:
     policy.bind(api, *tokenizer);
     api.default_max_tokens = options.max_tokens;
     api.request_timings = true;
+    if (std::error_code missing; !options.model.empty() && std::filesystem::exists(options.model, missing)) {
+        auto values = sv::Json::object();
+        values.set("placement", sv::Json(options.tensor_pair ? "tensor" : "single"));
+        if (!options.engine.wide_exact) values.set("fast_slot_rows", sv::Json(std::uint64_t{prompt_rows}));
+        values.set("kv_layout", sv::Json("linear"));
+        values.set("drafter", sv::Json(drafts ? "mtp+context" : "off"));
+        if (loop.looped()) values.set("loop", plan);
+        const auto text = values.dump();
+        const auto tier = strix::profile::name(options.engine.profile);
+        std::string levers = "cfg=" + strix::model_content_identity_hex(strix::sha256_bytes_fast(std::as_bytes(std::span(text))));
+        if (const auto sigma = engine->screen_head_rot_sigma()) {
+            std::ostringstream rs;
+            rs << std::fixed << std::setprecision(2) << *sigma;
+            levers += ",rot=" + rs.str();
+        }
+        sv::bind_worker_execution_identity(api.deployment, "qwen35",
+            strix::model_content_identity_hex(strix::pack_content_identity(options.model)), tier, levers);
+    }
     api.capabilities_extra = [plan, looped = loop.looped(), pair_on = options.tensor_pair, drafts](sv::Json& out) {
         out.set("placement", pair_on ? "tensor" : "single");
         out.set("kv_layout", "linear");

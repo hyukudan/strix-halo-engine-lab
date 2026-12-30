@@ -190,7 +190,7 @@ Options parse_options(std::span<const std::string> arguments) {
     o.mixed_rounds = sv::resolve_served_mixed_rounds("STRIX_HY4_LANE_SPEC", "STRIX_HY4_ROUND_PROPOSER");
     o.lane_speculation = o.mixed_rounds.enabled;
     std::vector<std::string> args(arguments.begin(), arguments.end());
-    apply_model_preset(args);  // no --profile: the model preset (FAST), as the native rank and `strix run`
+    apply_model_preset(args);  // no --profile: the model preset (TURBO), as the native rank and `strix run`
     const auto overrides = take_profile_options(args, o.profile);
     o.prompt_rows = overrides.prompt_rows;
     o.head_q8 = overrides.head_q8;
