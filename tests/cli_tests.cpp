@@ -1235,8 +1235,36 @@ void pair_router_options(const fs::path& data) {
         refuses([&] { (void)dry(cluster); }, "2..64");
     }
     const auto plain = dry(pair);
-    require(plain.find("strix-router") != std::string::npos && plain.find("--preset") == std::string::npos,
-            "a pair launch without router options keeps the incumbent router command");
+    require(plain.find("strix-router") != std::string::npos && plain.find("--preset optimal") != std::string::npos,
+            "a pair launch without --preset explicitly passes --preset optimal");
+    // 1-node direct serve has zero proxy overhead (no strix-router).
+    {
+        Probes direct_probes;
+        direct_probes.host = Platform::linux_host;
+        direct_probes.nodes_open = true;
+        std::ostringstream out;
+        const int status = strix::cli::launch(
+            parse({"serve", "qwen4-35b-a3b", "--asset", "m.gguf", "--dry-run"}),
+            registry, &description, "bin", data, direct_probes, [](const auto&) { return true; }, out);
+        require(status == 0 && out.str().find("strix-router") == std::string::npos,
+                "single-node serve stays direct without strix-router");
+    }
+    // 2+ --replica without --pair auto-launches strix-router with --preset optimal.
+    const auto auto_router = dry({"serve", "qwen4-35b-a3b", "--replica", "http://a:8080",
+                                  "--replica", "http://b:8080", "--port", "9000", "--dry-run"});
+    require(auto_router.find("strix-router") != std::string::npos &&
+            auto_router.find("--preset optimal") != std::string::npos &&
+            auto_router.find("http://a:8080") < auto_router.find("http://b:8080"),
+            "2+ --replica without --pair auto-launches strix-router --preset optimal");
+    // A single --replica without --pair is refused with a clear message.
+    refuses([&] { (void)dry({"serve", "qwen4-35b-a3b", "--replica", "http://a:8080", "--dry-run"}); },
+            "single --replica is not supported");
+    // Explicit --preset incumbent is preserved without injecting --preset optimal.
+    const auto incumbent = dry({"serve", "qwen4-35b-a3b", "--replica", "http://a:8080",
+                                "--replica", "http://b:8080", "--preset", "incumbent", "--dry-run"});
+    require(incumbent.find("--preset incumbent") != std::string::npos &&
+            incumbent.find("--preset optimal") == std::string::npos,
+            "explicit --preset incumbent is preserved");
     const auto before = dry(with({"--preset", "optimal", "--no-slot-cap", "--max-queued=8"}));
     require(before.find("--preset optimal --no-slot-cap --max-queued=8") != std::string::npos,
             "router options before -- reach strix-router in order");
@@ -1248,7 +1276,7 @@ void pair_router_options(const fs::path& data) {
     refuses([&] { (void)dry(with({"--", "--listen", "0.0.0.0:1"})); }, "set by the launcher itself");
     refuses([&] { (void)dry(with({"--placement", "layers"})); }, "--pair routes to running workers");
     refuses([&] { (void)dry({"serve", "qwen4-35b-a3b", "--preset", "optimal", "--asset", "m.gguf", "--dry-run"}); },
-            "requires serve --pair");
+            "strix-router option");
     refuses([] { (void)parse({"run", "qwen4-35b-a3b", "--preset", "optimal"}); }, "unexpected");
 }
 
