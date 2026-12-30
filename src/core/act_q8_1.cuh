@@ -8,6 +8,8 @@
 #include <hip/hip_runtime.h>
 #endif
 
+#include "strix/core/warp_reduce_inline.cuh"
+
 namespace strix::core::act_q8_1 {
 
 constexpr unsigned kGroupSize = 64U;
@@ -18,44 +20,14 @@ using stream_t = cudaStream_t;
 using stream_t = hipStream_t;
 #endif
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-__device__ __forceinline__ float shfl_xor_dpp_rdna3(float v, int offset) {
-    const int bits = __float_as_int(v);
-    int res = bits;
-    if (offset == 1) {
-        res = __builtin_amdgcn_update_dpp(0, bits, 0xB1, 0xF, 0xF, false);
-    } else if (offset == 2) {
-        res = __builtin_amdgcn_update_dpp(0, bits, 0x4E, 0xF, 0xF, false);
-    } else if (offset == 4) {
-        res = __builtin_amdgcn_permlane16(bits, bits, 0x32107654, 0xBA98FEDC, false, false);
-    } else if (offset == 8) {
-        res = __builtin_amdgcn_permlane16(bits, bits, 0xFEDCBA98, 0x76543210, false, false);
-    } else if (offset == 16) {
-        res = __builtin_amdgcn_permlanex16(bits, bits, 0x76543210, 0xFEDCBA98, false, false);
-    }
-    return __int_as_float(res);
-}
+using strix::core::shfl_xor_dpp_rdna3;
 #endif
-
-__device__ __forceinline__ float warp_xor32(float v, int offset) {
-#if defined(__CUDACC__)
-    return __shfl_xor_sync(0xffffffffu, v, offset, 32);
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-    return shfl_xor_dpp_rdna3(v, offset);
-#else
-    return __shfl_xor(v, offset, 32);
+using strix::core::warp_sum32;
+using strix::core::warp_xor32;
 #endif
-}
-
-__device__ __forceinline__ float warp_sum32(float v) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += warp_xor32(v, offset);
-    }
-    return v;
-}
 
 template <int Offset>
 __device__ __forceinline__ float packed_token_pair(float lo, float hi, unsigned lane) {

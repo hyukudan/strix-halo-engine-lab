@@ -43,9 +43,11 @@ RAW = re.compile(r'\bgetenv\s*\(\s*((?:' + STRING + r'\s*)+)\)')
 GOVERNED = re.compile(
     r'\b(envcfg\s*::\s*[a-z_]+|env_[a-z_0-9]+|levers\s*::\s*(?:raw|process_raw)|qpf2k\s*::\s*(?:raw|flag|integer))\s*(?:<[^;{}()]*>\s*)?'
     r'\(\s*"(STRIX_[A-Z0-9_]+)"')
-TABLE = re.compile(r'\.(?:env|allow_env)\s*=\s*"(STRIX_[A-Z0-9_]+)"')
+TABLE = re.compile(
+    r'\.(?:env|allow_env)\s*=\s*"(STRIX_[A-Z0-9_]+)"'
+    r'|\{\s*"(STRIX_[A-Z0-9_]+)"\s*,\s*PrefillLeverClass\s*::')
 FLAG_DEFAULT = re.compile(
-    r'\b(?:envcfg|qpf2k)\s*::\s*flag\s*\(\s*"(STRIX_[A-Z0-9_]+)"\s*,\s*(true|false)\b'
+    r'\b(?:envcfg|qpf2k)\s*::\s*(?:strict_)?flag\s*\(\s*"(STRIX_[A-Z0-9_]+)"\s*,\s*(true|false)\b'
     r'|\benv_flag_default_(on|off)\s*\(\s*"(STRIX_[A-Z0-9_]+)"')
 NAME = re.compile(r'STRIX_[A-Z0-9_]+')
 
@@ -90,7 +92,7 @@ def scan_text(text: str):
         if NAME.fullmatch(name):
             raw[name] += 1
     governed = {name for helper, name in GOVERNED.findall(code) if helper != "env_reject"}
-    governed.update(TABLE.findall(code))
+    governed.update(a or b for a, b in TABLE.findall(code))
     defaults = []
     for a_name, a_default, b_default, b_name in FLAG_DEFAULT.findall(code):
         defaults.append((a_name or b_name, "on" if (a_default == "true" or b_default == "on") else "off"))
@@ -142,6 +144,8 @@ FIXTURES = [
     ('auto v = getenv(name); auto w = getenv("OTHER_A"); auto x = getenv("strix_a");', set(), set(), []),
     ('const char* s = "getenv(\\"STRIX_A\\")";', set(), set(), []),
     ('bool on = envcfg::flag("STRIX_A", true);', set(), {"STRIX_A"}, [("STRIX_A", "on")]),
+    ('bool on = envcfg::strict_flag("STRIX_A", false);', set(), {"STRIX_A"}, [("STRIX_A", "off")]),
+    ('bool on = strix::envcfg::strict_flag("STRIX_A", true);', set(), {"STRIX_A"}, [("STRIX_A", "on")]),
     ('bool on = strix::envcfg :: flag (\n "STRIX_A" ,\n false );', set(), {"STRIX_A"}, [("STRIX_A", "off")]),
     ('bool on = envcfg::flag /* x */ ("STRIX_A", /* y */ true);', set(), {"STRIX_A"}, [("STRIX_A", "on")]),
     ('bool on = env_flag_default_off ("STRIX_A");', set(), {"STRIX_A"}, [("STRIX_A", "off")]),
@@ -153,6 +157,7 @@ FIXTURES = [
     ('// envcfg::flag("STRIX_A", true)\nint n = envcfg::integer("STRIX_B", 4);', set(), {"STRIX_B"}, []),
     ('{.name = "x", .env\n = "STRIX_A", .default_on = true}', set(), {"STRIX_A"}, []),
     ('{.tag = "x", .allow_env = "STRIX_A"}', set(), {"STRIX_A"}, []),
+    ('{"STRIX_A", PrefillLeverClass::runtime},', set(), {"STRIX_A"}, []),
     ('const char* v = ::strix::levers::raw("STRIX_A");', set(), {"STRIX_A"}, []),
     ('detail::env_reject("STRIX_A", value, "why");', set(), set(), []),
     ('auto a = getenv("STRIX_A"); bool b = envcfg::flag("STRIX_A", true);', {"STRIX_A"}, {"STRIX_A"},

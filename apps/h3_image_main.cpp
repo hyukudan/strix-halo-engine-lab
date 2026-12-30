@@ -414,7 +414,17 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     std::unique_ptr<d::DeviceModel> early_model;
     std::unique_ptr<b::DeviceForward> forward_owner;  // single node: driver and resident linear weights
     std::unique_ptr<b::GemmDeviceLinear> linear_owner;
-    const bool fuse_residual = !(a.work.sequence || a.dist) && strix::envcfg::h3_fuse_residual();
+    const bool fuse_residual_requested = strix::envcfg::h3_fuse_residual();
+    const bool fuse_residual = !(a.work.sequence || a.dist) && fuse_residual_requested;
+    const char* fuse_residual_reason =
+        !fuse_residual_requested ? nullptr
+        : a.dist                 ? "--dist"
+        : a.work.sequence        ? "sequence"
+                                 : nullptr;
+    std::cout << "{\"fuse_residual\":" << (fuse_residual ? "true" : "false");
+    if (fuse_residual_reason)
+        std::cout << ",\"fuse_residual_reason\":\"" << fuse_residual_reason << "\"";
+    std::cout << "}\n";
     auto make_linear = [fuse_residual](std::uint32_t rows) {
         return std::make_unique<b::GemmDeviceLinear>(rows, true, fuse_residual);
     };
