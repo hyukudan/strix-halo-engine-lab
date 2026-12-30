@@ -9,7 +9,38 @@
 namespace pf = strix::hip::core::selected_pf;
 using Row = std::array<float, pf::width>;
 
+// Model the producer lanes and the aligned PV reads, including the XOR
+// permutation of the two eight-half pieces of each fragment.
+static bool check_value_layout() {
+    std::array<unsigned, pf::width * pf::tile> lds{};
+    for (unsigned t = 0; t < 128; ++t) {
+        const unsigned slot = t / 32 * 16 + t % 16;
+        for (unsigned i = 0; i < 8; ++i)
+            for (unsigned r = 0; r < 16; ++r) {
+                const unsigned d = i * 32 + (t / 16 % 2) * 16 + r;
+                const unsigned index = pf::value_index(d, slot);
+                if (index >= lds.size() || lds[index]) return false;
+                lds[index] = 1 + slot * pf::width + d;
+            }
+    }
+    for (unsigned key = 0; key < pf::tile; key += 8) {
+        unsigned banks = 0;
+        for (unsigned d = 0; d < pf::width; ++d) {
+            const unsigned index = pf::value_index(d, key);
+            if (index % 8) return false;
+            const unsigned group = 1U << (index / 8 % 8);
+            if (banks & group) return false;
+            banks |= group;
+            if (d % 8 == 7) banks = 0;
+            for (unsigned r = 0; r < 8; ++r)
+                if (lds[index + r] != 1 + (key + r) * pf::width + d) return false;
+        }
+    }
+    return true;
+}
+
 int main() {
+    if (!check_value_layout()) return 1;
     constexpr unsigned n = 2050;
     std::mt19937 rng(103);
     std::uniform_real_distribution<float> random(-1, 1);
