@@ -121,6 +121,39 @@ struct StagedRawStore : f16_dense_tall::RawStore {
     static constexpr bool kStagedEpilogue = true;
 };
 
+// Pair HalfOutCols with StagedHalfStore. Stride counts half elements.
+struct HalfOutCols {
+    _Float16* y;
+    unsigned stride, tiles;
+    struct Tile {
+        _Float16* y;
+        unsigned stride;
+        bool live;
+    };
+    __device__ __forceinline__ Tile tile(unsigned i) const { return {y + 16U * i, stride, i < tiles}; }
+};
+
+struct StagedHalfStore {
+    static constexpr bool kStagedEpilogue = true;
+    template <class F> __device__ __forceinline__ void run(F&& f) { f(*this); }
+    __device__ __forceinline__ void close() const {}
+
+    // LDS rows are only 16-byte aligned. Narrow two adjacent float4s once, after acc * base.
+    __device__ __forceinline__ void put8(HalfOutCols::Tile ct, unsigned r, unsigned c, const float* src) const {
+        using H8 = _Float16 __attribute__((ext_vector_type(8)));
+        H8 v;
+#pragma unroll
+        for (unsigned i = 0; i < 8U; ++i) v[i] = static_cast<_Float16>(src[i]);
+        auto* dst = ct.y + std::size_t(r) * ct.stride + c;
+        if ((reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0U) {
+            __builtin_memcpy(__builtin_assume_aligned(dst, 16), &v, sizeof(v));
+        } else {
+#pragma unroll
+            for (unsigned i = 0; i < 8U; ++i) dst[i] = v[i];
+        }
+    }
+};
+
 // Grouped trait (expert tiles; same contract per output): one CTA = 1..kCtaTilesM * 16 rows of one group tile that
 // share one weight image; grid x = tiles, grid y = blocks of kCtaTilesN W tiles, grid z = row slices of taller tiles. Src::active(t) refuses tiles past a
 // device count (uniform, before any barrier); Src::bind(t) gives the CTA's operands. Activation row r of the tile is
@@ -499,7 +532,7 @@ template <class S> concept ChunkStore = requires(const S& s, const f16_dense_tal
 template <class S> concept StagedOptIn = requires { requires S::kStagedEpilogue; };
 template <class S> inline constexpr bool kStagedStore = StagedOptIn<S>;
 template <class S>
-inline constexpr bool kStagedStoreValid = !StagedOptIn<S> || ChunkStore<S> || std::is_base_of_v<f16_dense_tall::RawStore, S>;
+inline constexpr bool kStagedStoreValid = !StagedOptIn<S> || std::is_same_v<S, StagedHalfStore> || ChunkStore<S> || std::is_base_of_v<f16_dense_tall::RawStore, S>;
 __device__ __forceinline__ void store_chunk(const f16_dense_tall::ColumnTile& ct, unsigned r, unsigned c, F4 v) {
     float* const y = ct.y + std::size_t(r) * ct.stride + c;
     if ((reinterpret_cast<std::uintptr_t>(y) & 15U) == 0U) {
@@ -516,7 +549,7 @@ __device__ __forceinline__ void put_chunk(const S& s, const f16_dense_tall::Colu
 }
 template <class Cols, class Store>
 __global__ __launch_bounds__(256) void gemm_kernel(Weights w, Act a, Cols cols, Store store) {
-    static_assert(kStagedStoreValid<Store>, "a staged store has put_chunk or RawStore's put");
+    static_assert(kStagedStoreValid<Store>, "unsupported staged store");
     __shared__ __attribute__((aligned(16))) std::uint8_t lds[kStagedStore<Store> ? kStagedLds : 2U * kBlockBytes];
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U, l16 = lane & 15U, hi = lane >> 4U;
     const unsigned ntiles = f16_dense_tall::detail::uni(w.n) / 16U, mp = padded_rows(f16_dense_tall::detail::uni(a.rows)), mtiles = mp / 16U;
@@ -675,13 +708,18 @@ __global__ __launch_bounds__(256) void gemm_kernel(Weights w, Act a, Cols cols, 
                         }
                     }
 #endif
+                    constexpr unsigned width = std::is_same_v<Store, StagedHalfStore> ? 8U : 4U;
+                    constexpr unsigned chunks = 32U / width;
 #pragma unroll
-                    for (unsigned it = 0; it < kTm * 16U / 4U; ++it) {
-                        const unsigned row = it * 4U + lane / 8U, ch = lane % 8U, m = mt0 * 16U + row, tile = nt0 + 2U * p + ch / 4U;
+                    for (unsigned it = 0; it < kTm * 16U / width; ++it) {
+                        const unsigned row = it * width + lane / chunks, col = (lane % chunks) * width;
+                        const unsigned m = mt0 * 16U + row, tile = nt0 + 2U * p + col / 16U;
                         if (m >= a.rows || tile >= ntiles) continue;
-                        const f16_dense_tall::ColumnTile ct = cols.tile(tile);
+                        const auto ct = cols.tile(tile);
                         if (!ct.live) continue;
-                        put_chunk(s, ct, m, (ch % 4U) * 4U, *reinterpret_cast<const F4*>(st + row * kStageStride + ch * 4U));
+                        const float* src = st + row * kStageStride + col;
+                        if constexpr (width == 8U) s.put8(ct, m, col % 16U, src);
+                        else put_chunk(s, ct, m, col % 16U, *reinterpret_cast<const F4*>(src));
                     }
                 };
                 drain();
@@ -693,9 +731,7 @@ __global__ __launch_bounds__(256) void gemm_kernel(Weights w, Act a, Cols cols, 
             }
             s.close();
         });
-        return;
-    }
-    store.run([&](auto& s) __attribute__((always_inline)) {
+    } else store.run([&](auto& s) __attribute__((always_inline)) {
 #pragma unroll
         for (unsigned j = 0; j < kTm; ++j) {
             const unsigned m = (mt0 + j) * 16U + l16;
@@ -883,7 +919,7 @@ __global__ __launch_bounds__(256) void grouped_gemm_kernel(Src src, Act a, unsig
 // Every output is bit-identical to gemm_kernel and iu4a4_rot::dot.
 template <class Cols, class Store, bool NtW = true>
 __global__ __launch_bounds__(32U * kR16DenseWaves) void gemm_kernel_r16(Weights w, Act a, Cols cols, Store store) {
-    static_assert(kStagedStoreValid<Store>, "a staged store has put_chunk or RawStore's put");
+    static_assert(kStagedStoreValid<Store>, "unsupported staged store");
     constexpr unsigned kDenseStageStride = 20U;  // 16 cols + 4 pad floats (bank-conflict-free 16 B aligned rows)
     __shared__ __attribute__((aligned(16))) float epilogue_lds[kStagedStore<Store> ? kR16DenseWaves * 16U * kDenseStageStride : 1U];
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U, l16 = lane & 15U, hi = lane >> 4U;
@@ -933,7 +969,7 @@ __global__ __launch_bounds__(32U * kR16DenseWaves) void gemm_kernel_r16(Weights 
             acc[e] = __builtin_fmaf(static_cast<float>(t[e]), e < 4U ? s0[e] : s1[e - 4U], acc[e]);
     }
     const float bm = a.base[l16];
-    const f16_dense_tall::ColumnTile ct = cols.tile(nt);
+    const auto ct = cols.tile(nt);
     if (!f16_dense_tall::detail::uni(ct.live ? 1U : 0U)) return;
     if constexpr (kStagedStore<Store>) {
         float* const st = epilogue_lds + wave * (16U * kDenseStageStride);
@@ -947,17 +983,20 @@ __global__ __launch_bounds__(32U * kR16DenseWaves) void gemm_kernel_r16(Weights 
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
             __builtin_amdgcn_wave_barrier();
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+            if constexpr (std::is_same_v<Store, StagedHalfStore>) {
+                const unsigned row = lane / 2U, col = (lane % 2U) * 8U;
+                if (row < a.rows) s.put8(ct, row, col, st + row * kDenseStageStride + col);
+            } else {
 #pragma unroll
-            for (unsigned it = 0; it < 2U; ++it) {
-                const unsigned row = it * 8U + lane / 4U, ch = lane % 4U;
-                if (row >= a.rows) continue;
-                put_chunk(s, ct, row, ch * 4U, *reinterpret_cast<const F4*>(st + row * kDenseStageStride + ch * 4U));
+                for (unsigned it = 0; it < 2U; ++it) {
+                    const unsigned row = it * 8U + lane / 4U, ch = lane % 4U;
+                    if (row >= a.rows) continue;
+                    put_chunk(s, ct, row, ch * 4U, *reinterpret_cast<const F4*>(st + row * kDenseStageStride + ch * 4U));
+                }
             }
             s.close();
         });
-        return;
-    }
-    store.run([&](auto& s) __attribute__((always_inline)) {
+    } else store.run([&](auto& s) __attribute__((always_inline)) {
 #pragma unroll
         for (unsigned e = 0; e < 8U; ++e) {
             const auto st = s.open(nt, ct, 2U * e + hi);

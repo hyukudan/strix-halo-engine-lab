@@ -93,14 +93,14 @@ bool check_half(const Buffer &x, const Buffer &taps, const Buffer &initial) {
 }
 #endif
 
-bool projections(unsigned heads) {
+template <class T = float> bool projections(unsigned heads) {
     namespace g1 = strix::hip::core::gdp6;
     constexpr unsigned count = 33;
     const unsigned stride = heads * 704;
-    Buffer x(count * stride);
+    std::vector<T> x(count * stride);
     for (unsigned i = 0; i < x.size(); ++i)
-        x[i] = float(i);
-    const g1::Projections inputs{x.data(), x.data() + count * heads * 128, x.data() + count * heads * 512};
+        x[i] = static_cast<T>(std::is_same_v<T, float> ? float(i) : float(i % 2039U) / 37.f);
+    const g1::ProjectionsOf<T> inputs{x.data(), x.data() + count * heads * 128, x.data() + count * heads * 512};
     for (unsigned h = 0; h < heads; ++h) {
         for (unsigned r = 0; r < count; ++r)
             for (unsigned j = 0; j < 3; ++j)
@@ -167,6 +167,7 @@ int main() {
     std::generate(history.begin(), history.end(), sample);
     std::generate(x.begin(), x.end(), sample);
 #ifdef __FLT16_MANT_DIG__
+    if (!projections<_Float16>(12) || !projections<_Float16>(24)) return 1;
     if (!check_half(x, taps, history)) return 1;
 #endif
     if (!check<4>(x, taps, history) || !check<16>(x, taps, history) || !check<32>(x, taps, history))
