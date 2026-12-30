@@ -62,6 +62,9 @@ struct Runner final : DeviceState::Binding {
     using Clock = std::chrono::steady_clock;
     static constexpr Bytes heads = moe_layers * router_heads, bytes = experts_per_head * slot_bytes;
     static constexpr Bytes gib = 1ULL << 30;
+    static constexpr Bytes fixed_cache_cap = 12 * gib;
+    static constexpr std::size_t upload_ring_slots = 8U;
+    static constexpr std::size_t upload_ring_slot_bytes = std::size_t{16} << 20U; // 128 MiB total pinned ring
     struct Release {
         void operator()(unsigned char *p) const {
             ::operator delete(p, std::align_val_t{File::kAlign});
@@ -291,7 +294,8 @@ struct Runner final : DeviceState::Binding {
     }
 
     Runner(const Job &j, const safetensors::Checkpoint &checkpoint, const SweepScheduler &plan)
-        : job(j), cp(checkpoint), sweep(plan), seq(j.sequence()), s(ring.stream()), mem(s), n(seq.size()),
+        : job(j), cp(checkpoint), sweep(plan), seq(j.sequence()),
+          ring(upload_ring_slots, upload_ring_slot_bytes), s(ring.stream()), mem(s), n(seq.size()),
           mods(mem.alloc<unsigned>(n)), ids(mem.alloc<unsigned>(128 * n)), cursor(mem.alloc<unsigned>(256)),
           offset(mem.alloc<unsigned>(257)), order(mem.alloc<unsigned>(8 * n)), angles(mem.alloc(n * dim)),
           normed(mem.alloc(n * width)), branch(mem.alloc(n * width)), split_rows(mem.alloc(n * 8192)),
@@ -319,7 +323,11 @@ struct Runner final : DeviceState::Binding {
         const Bytes reserve = 2 * gib + n * wide * sizeof(float) * 4;
         const Bytes budget = available > reserve ? available - reserve : 0;
         const Bytes ram_budget = j.cache_ram_gib < 0 ? exec::free_physical_bytes() / 2 : j.cache_ram_gib * gib;
-        cache = Cache(heads, bytes, j.cache_vram_gib < 0 ? budget : j.cache_vram_gib * gib, ram_budget);
+        // Dense/fixed weights (~11 GB) are read on every step; reserve their RAM budget first
+        // (capped so smaller budgets still leave room for MoE banks) before sizing host MoE banks.
+        const Bytes fixed_reserve = ram_budget > 0 ? (std::min)(fixed_cache_cap, ram_budget / 2) : 0;
+        const Bytes moe_ram_budget = ram_budget - fixed_reserve;
+        cache = Cache(heads, bytes, j.cache_vram_gib < 0 ? budget : j.cache_vram_gib * gib, moe_ram_budget);
         for (size_t i = 0; i < cache.device_count; ++i)
             device.push_back(mem.alloc<unsigned char>(bytes));
         host.resize(cache.host_count);
