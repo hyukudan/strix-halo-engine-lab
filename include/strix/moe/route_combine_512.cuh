@@ -98,6 +98,7 @@ struct WaveValue {
 };
 
 // One wave per group. No group can contribute more than ten global winners.
+template<bool ScoreBias>
 static __global__ void top10_kernel(const float *logits, const float *bias, unsigned *ids, float *weights) {
     const unsigned row = blockIdx.x;
     logits += row * 512U;
@@ -105,7 +106,7 @@ static __global__ void top10_kernel(const float *logits, const float *bias, unsi
     weights += row * 10U;
     __shared__ Pick lists[10][16];
     const unsigned i = threadIdx.x, lane = i & 31U, group = i >> 5;
-    Pick p = candidate(logits[i] + bias[i], i);
+    Pick p = candidate(ranking_key<ScoreBias>(logits[i], bias[i]), i);
 #pragma unroll
     for (unsigned span = 2; span <= 32; span <<= 1) {
 #pragma unroll

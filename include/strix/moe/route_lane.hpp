@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 
 namespace strix::moe {
 
@@ -7,6 +8,15 @@ namespace strix::moe {
 #else
 #define STRIX_ROUTE_INLINE inline
 #endif
+
+namespace route512 {
+// Bias affects selection only. Mixing always uses the original logits.
+template<bool ScoreBias>
+STRIX_ROUTE_INLINE float ranking_key(float logit, float bias) {
+    if constexpr (ScoreBias) return 1.0f / (1.0f + expf(-logit)) + bias;
+    else return logit + bias;
+}
+} // namespace route512
 
 // One lane of a 32-lane striped router. Constant subscripts keep the list
 // scalarizable even when the winning expert changes on every round.

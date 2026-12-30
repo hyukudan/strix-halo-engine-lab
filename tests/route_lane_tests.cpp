@@ -1,5 +1,8 @@
 #include "strix/moe/route_combine_512.cuh"
 
+#include "strix/model_data/nemochonk_flash_422b.hpp"
+#include "strix/model_data/nemochonk_nano_95b.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -9,6 +12,9 @@
 #include <random>
 
 namespace {
+static_assert(strix::model_data::nemochonk_flash_422b::params::moe::router_bias_space == "logit");
+static_assert(strix::model_data::nemochonk_nano_95b::params::moe::router_bias_space == "score");
+
 using Lane = strix::moe::RouteLane16;
 constexpr float empty = -std::numeric_limits<float>::infinity();
 using Row = std::array<float, 512>;
@@ -34,9 +40,10 @@ auto weights(const Row &logits, const Picks &ids, unsigned k) {
 namespace rc = strix::moe::route512;
 
 // Simulate the simultaneous shuffle stages using snapshots of all lanes.
+template<bool ScoreBias>
 bool multiwave(const Row &x, const Row &bias, const Picks &expected) {
     std::array<rc::Pick, 512> lists{};
-    for (unsigned i = 0; i < 512; ++i) lists[i] = rc::candidate(x[i] + bias[i], i);
+    for (unsigned i = 0; i < 512; ++i) lists[i] = rc::candidate(rc::ranking_key<ScoreBias>(x[i], bias[i]), i);
     for (unsigned span = 2; span <= 32; span *= 2) {
         for (unsigned d = span / 2; d; d >>= 1) {
             const auto prior = lists;
@@ -109,13 +116,15 @@ bool combine_parity(std::mt19937 &rng, const unsigned *map, unsigned row) {
     return true;
 }
 
+template<bool ScoreBias>
 bool check(const Row &logits, const Row &bias, unsigned n, unsigned k) {
     Lane lanes[32];
     Lane::Head heads[32];
     Row ref;
     for (unsigned i = 0; i < 512; ++i) {
-        ref[i] = i < n ? logits[i] + bias[i] : empty;
-        lanes[i % 32].scores[i / 32] = ref[i];
+        const float base = ScoreBias ? 1.f / (1.f + std::exp(-logits[i])) : logits[i];
+        ref[i] = i < n ? base + bias[i] : empty;
+        lanes[i % 32].scores[i / 32] = i < n ? rc::ranking_key<ScoreBias>(logits[i], bias[i]) : empty;
     }
     for (unsigned l = 0; l < 32; ++l) heads[l] = lanes[l].maximum(l, empty);
 
@@ -152,11 +161,15 @@ bool check(const Row &logits, const Row &bias, unsigned n, unsigned k) {
     const auto b = weights(logits, expected, k);
     for (unsigned j = 0; j < k; ++j)
         if (std::bit_cast<unsigned>(a[j]) != std::bit_cast<unsigned>(b[j])) return false;
-    return actual == expected && (n != 512 || k != 10 || multiwave(logits, bias, expected));
+    return actual == expected && (n != 512 || k != 10 || multiwave<ScoreBias>(logits, bias, expected));
 }
 } // namespace
 
 int main() {
+    // Logit picks expert 0, while Score picks expert 1.
+    if (!(rc::ranking_key<false>(2.f, 0.f) > rc::ranking_key<false>(1.f, .2f)) ||
+        !(rc::ranking_key<true>(2.f, 0.f) < rc::ranking_key<true>(1.f, .2f)))
+        return 1;
     std::mt19937 rng(1151);
     std::uniform_real_distribution<float> sample(-40.f, 40.f);
     for (unsigned v = 0; v < 4096; ++v) {
@@ -177,7 +190,8 @@ int main() {
             default: break;
             }
         }
-        if (!check(x, b, n, std::min(n, 10U))) {
+        const unsigned k = std::min(n, 10U);
+        if (!check<false>(x, b, n, k) || !check<true>(x, b, n, k)) {
             std::fprintf(stderr, "route mismatch vector %u n=%u\n", v, n);
             return 1;
         }
@@ -193,5 +207,5 @@ int main() {
             return 1;
         }
     }
-    std::puts("4096 route vectors and 256 combine vectors passed");
+    std::puts("4096 route vectors each for Logit and Score and 256 combine vectors passed");
 }
