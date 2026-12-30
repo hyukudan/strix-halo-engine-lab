@@ -597,7 +597,8 @@ int run(int argc, char** argv) {
     runner.dsa_selected_64 = runner.dsa_topk &&
         strix::envcfg::nano_dsa_selected_64(turbo_gfx1151);
     runner.moe_regw = strix::envcfg::flag("STRIX_NANO_MOE_REGW",
-        turbo_gfx1151 && runner.ep_world == 1U && !runner.window_ring_mode, strix::EnvFlagMatch::exact);
+        turbo_gfx1151 && runner.ep_world == 1U && runner.prefill_mode != gn::NanoRunner::PrefillMode::ring,
+        strix::EnvFlagMatch::exact);
     runner.moe_regw_fast_up16 = opts.profile != "exact" &&
         strix::envcfg::flag("STRIX_NANO_MOE_REGW_FAST_UP16", opts.profile == "turbo", strix::EnvFlagMatch::exact);
     if (runner.moe_regw && opts.profile == "exact")
