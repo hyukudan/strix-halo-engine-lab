@@ -148,7 +148,7 @@ template <WeightFormat Format> inline constexpr unsigned run_words = 32U * chunk
 template <WeightFormat Format> inline constexpr unsigned run_loads = (run_words<Format> + split_threads - 1U) / split_threads;
 template <WeightFormat Format> struct TileRegs2 { unsigned w[2][run_loads<Format>]; };
 template <WeightFormat Format, unsigned L>
-__device__ __forceinline__ TileRegs2<Format> load_tile2(const TileRows& t, unsigned chunk, unsigned groups) {
+__device__ __forceinline__ TileRegs2<Format> load_tile2(const TileRows& t, unsigned chunk, unsigned groups, unsigned tid = threadIdx.x) {
     constexpr unsigned row_words = chunk_row_bytes<Format> / 4U;
     constexpr unsigned block = Format == WeightFormat::q2_k ? q2_k_block_bytes : iq2_xxs_block_bytes;
     TileRegs2<Format> r{};
@@ -161,7 +161,7 @@ __device__ __forceinline__ TileRegs2<Format> load_tile2(const TileRows& t, unsig
     if ((L & v2_part) == 0U || left >= split_chunk_groups) {
 #pragma unroll
         for (unsigned i = 0; i < run_loads<Format>; ++i) {
-            const unsigned word = threadIdx.x + split_threads * i;
+            const unsigned word = tid + split_threads * i;
             if (word < run_words<Format>) {
                 const unsigned o = word / row_words * rb + 4U * (word % row_words);
                 r.w[0][i] = *reinterpret_cast<const unsigned*>(b0 + o);
@@ -172,7 +172,7 @@ __device__ __forceinline__ TileRegs2<Format> load_tile2(const TileRows& t, unsig
         const unsigned used = Format == WeightFormat::mxfp4 ? left * mxfp4_block_bytes / 4U : ((left + 7U) / 8U * block + 3U) / 4U; // words of the chunk's blocks in each row (uniform)
 #pragma unroll
         for (unsigned i = 0; i < run_loads<Format>; ++i) {
-            const unsigned word = threadIdx.x + split_threads * i;
+            const unsigned word = tid + split_threads * i;
             if (word < run_words<Format> && word % row_words < used) {
                 const unsigned o = word / row_words * rb + 4U * (word % row_words);
                 r.w[0][i] = *reinterpret_cast<const unsigned*>(b0 + o);
@@ -271,7 +271,13 @@ __device__ __forceinline__ void class_wave_v2(unsigned char* lds, unsigned q, un
         const StagedItems items = load_chunk_items(chunk, width, row_of, count, codes, deltas);
         if constexpr (!direct) {
             store_tile2<Format>(tile, tile_next);
-            if (chunk + 1U < chunks) tile_next = load_tile2<Format, L>(tile_rows_src, chunk + 1U, groups);
+            if (chunk + 1U < chunks) {
+                // Keep the per-load row offsets local to this prefetch. Otherwise
+                // LLVM hoists them across the K loop alongside the staged words.
+                unsigned tid = threadIdx.x;
+                asm volatile("" : "+v"(tid));
+                tile_next = load_tile2<Format, L>(tile_rows_src, chunk + 1U, groups, tid);
+            }
         }
         v2_store_items<q2, L>(lds, items, chunk, width);
         split_sync<7>();
@@ -287,7 +293,10 @@ __device__ __forceinline__ void class_wave_v2(unsigned char* lds, unsigned q, un
         }
 #pragma unroll
         for (unsigned k = 0; k < split_classes; ++k) {
-            const unsigned gg = q + 8U * k;
+            // Likewise form the LDS addresses per class. The empty tied asm
+            // preserves the index and emits no instruction.
+            unsigned gg = q + 8U * k;
+            if constexpr (!direct) asm volatile("" : "+v"(gg));
             // uniform per wave (a wave without groups still joins the barriers); also keeps the groups in separate blocks
             // (one straight-line body of the four groups spills)
             if (split_chunk_groups * chunk + gg >= groups) break;
