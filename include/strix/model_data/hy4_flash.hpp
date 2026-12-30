@@ -125,7 +125,7 @@ inline constexpr std::int64_t version = 1;
 } // namespace multi_device
 inline constexpr std::string_view name = "hy4-flash";
 namespace presets {
-inline constexpr std::string_view default_ = "fast";
+inline constexpr std::string_view default_ = "turbo";
 namespace exact {
 inline constexpr std::string_view levers = "exact";
 } // namespace exact

@@ -32,7 +32,7 @@ repetition_penalty = 1.05
 #         +0.58% @ 2K (650.8->654.5 tok/s) over MHA+BF16, cos=0.9976..0.9984, KL<=1.1e-5, top-1 match; bit-changing.
 #       * prompt_q8_f16=1: measured slower (-3.8% clean, 551.3->530.9 tok/s @ R=1024) vs q8a8_rows + pf_a8_producer.
 [presets]
-default = "fast"
+default = "turbo"
 native_kv = "bf16 latent"
 reference = "base"
 

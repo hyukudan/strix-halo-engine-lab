@@ -86,7 +86,7 @@ lookup_tokens = 65536
 
 # Launchers project these columns into the engine's native, gated registry.
 [presets]
-default = "fast"
+default = "turbo"
 native_kv = "bf16"
 
 [presets.exact]

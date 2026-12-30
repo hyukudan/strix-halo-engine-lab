@@ -266,8 +266,8 @@ void option_tests() {
     check(tp_exact.tensor_pair && tp_exact.profile.profile == strix::profile::Name::standard && !tp_exact.prompt_rows &&
               !tp_exact.head_q8,
           "the EXACT tensor pair keeps the EXACT inputs");
-    check(h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0"}).profile.profile == strix::profile::Name::fast,
-          "the tensor pair without a tier word resolves the FAST preset");
+    check(h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0"}).profile.profile == strix::profile::Name::turbo,
+          "the tensor pair without a tier word resolves the TURBO preset");
     const auto tp_fast = h::parse_options(std::vector<std::string>{
         "--tp2", "--rank", "1", "--profile", "fast", "--prompt-rows", "4096", "--head-q8", "1", "--dfly", "off"});
     check(tp_fast.tensor_pair && tp_fast.profile.profile == strix::profile::Name::fast && tp_fast.prompt_rows == 4096U &&

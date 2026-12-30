@@ -155,7 +155,7 @@ inline constexpr std::string_view source[] = {"src/minimax/engine/engine.hip:319
 inline constexpr std::int64_t world = 2;
 } // namespace pair
 namespace presets {
-inline constexpr std::string_view default_ = "fast";
+inline constexpr std::string_view default_ = "turbo";
 namespace exact {
 inline constexpr std::string_view levers = "exact";
 } // namespace exact
