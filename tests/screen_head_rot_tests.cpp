@@ -144,7 +144,9 @@ static bool check_batch_scan() {
 template<unsigned Bits>
 static bool check_scans() {
     return check_batch_scan<Bits, 1>() && check_batch_scan<Bits, 2>() &&
-           check_batch_scan<Bits, 3>() && check_batch_scan<Bits, 4>();
+           check_batch_scan<Bits, 3>() && check_batch_scan<Bits, 4>() &&
+           check_batch_scan<Bits, 5>() && check_batch_scan<Bits, 6>() &&
+           check_batch_scan<Bits, 7>() && check_batch_scan<Bits, 8>();
 }
 
 template<unsigned prefix>

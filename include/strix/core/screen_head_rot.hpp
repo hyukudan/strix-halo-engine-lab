@@ -169,7 +169,7 @@ struct QueryFor {
 
 using Query = QueryFor<Config<>>;
 
-inline constexpr unsigned max_batch = 4;
+inline constexpr unsigned max_batch = 8;
 
 // All accumulators consume the same tiled sign word before advancing.
 template<unsigned Bits, unsigned N, class C>
@@ -177,22 +177,53 @@ STRIX_ROT_HD inline void prefix_upper(const unsigned *bits, unsigned r, float sc
                                        const QueryFor<C> *queries, float (&upper)[N]) {
     static_assert(N >= 1 && N <= max_batch);
     int sum[N]{};
+    if constexpr (N <= 4) {
 #if defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll 4
 #endif
-    for (unsigned j = 0; j < Split<Bits, C::columns, C::size>::first; ++j) {
-        const unsigned sign = bits[Split<Bits, C::columns, C::size>::scan_offset(r,j)];
-        for (unsigned m = 0; m < N; ++m) {
-            for (unsigned p = 0; p < 5; ++p) {
-                const unsigned mask = sign & queries[m].planes[j][p];
+        for (unsigned j = 0; j < Split<Bits, C::columns, C::size>::first; ++j) {
+            const unsigned sign = bits[Split<Bits, C::columns, C::size>::scan_offset(r,j)];
+            for (unsigned m = 0; m < N; ++m) {
+                for (unsigned p = 0; p < 5; ++p) {
+                    const unsigned mask = sign & queries[m].planes[j][p];
 #if defined(__HIP_DEVICE_COMPILE__)
-                const int count = __builtin_popcount(mask);
+                    const int count = __builtin_popcount(mask);
 #elif defined(__CUDA_ARCH__)
-                const int count = __popc(mask);
+                    const int count = __popc(mask);
 #else
-                const int count = std::popcount(mask);
+                    const int count = std::popcount(mask);
 #endif
-                sum[m] += plane_weight(p) * count;
+                    sum[m] += plane_weight(p) * count;
+                }
+            }
+        }
+    } else {
+        // Keep N=1..4 codegen unchanged above. For N=5..8, scan each sign word once
+        // from HBM (64 MiB single pass) with unroll=1 on j and chunked m=4 groups to
+        // bound VGPR/SGPR pressure and preserve 0 B/thread scratch.
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll 1
+#endif
+        for (unsigned j = 0; j < Split<Bits, C::columns, C::size>::first; ++j) {
+            const unsigned sign = bits[Split<Bits, C::columns, C::size>::scan_offset(r,j)];
+            for (unsigned base = 0; base < N; base += 4) {
+                const unsigned end = base + 4 < N ? base + 4 : N;
+                for (unsigned m = base; m < end; ++m) {
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+#endif
+                    for (unsigned p = 0; p < 5; ++p) {
+                        const unsigned mask = sign & queries[m].planes[j][p];
+#if defined(__HIP_DEVICE_COMPILE__)
+                        const int count = __builtin_popcount(mask);
+#elif defined(__CUDA_ARCH__)
+                        const int count = __popc(mask);
+#else
+                        const int count = std::popcount(mask);
+#endif
+                        sum[m] += plane_weight(p) * count;
+                    }
+                }
             }
         }
     }
