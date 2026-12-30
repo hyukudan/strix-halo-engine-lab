@@ -189,7 +189,7 @@ struct Runner final : DeviceState::Binding {
     bool expert_cache_enabled = false;
     ExpertCacheIndex expert_cache_index;
     Buffer expert_cache_slab;
-    // Per-expert VRAM pool (opt-in via STRIX_MAGI2_VRAM_EXPERT_CACHE=1; requires sparse_io).
+    // Per-expert VRAM pool (default ON when sparse_io; opt out via STRIX_MAGI2_VRAM_EXPERT_CACHE=0).
     bool vram_expert_cache_enabled = false;
     ExpertCacheIndex vram_cache_index;
     unsigned char *vram_pool = nullptr;
@@ -666,7 +666,7 @@ struct Runner final : DeviceState::Binding {
         if (expert_cache_requested && !sparse_io) {
             std::fprintf(stderr, "magi2: STRIX_MAGI2_EXPERT_CACHE=1 ignored because STRIX_MAGI2_SPARSE_IO=0\n");
         }
-        const bool vram_expert_cache_requested = envcfg::flag("STRIX_MAGI2_VRAM_EXPERT_CACHE", false);
+        const bool vram_expert_cache_requested = envcfg::flag("STRIX_MAGI2_VRAM_EXPERT_CACHE", true);
         vram_expert_cache_enabled = sparse_io && vram_expert_cache_requested;
         if (vram_expert_cache_requested && !sparse_io) {
             std::fprintf(stderr,
