@@ -11126,7 +11126,6 @@ struct SpecTiming {
 
 namespace iu4_device = strix::core::screen_head_iu4::device;
 
-#ifdef __HIPCC__
 namespace rot = strix::core::screen_head_rot;
 struct NanoRotHead {
     const std::uint8_t *w;
@@ -11134,18 +11133,26 @@ struct NanoRotHead {
         const auto *sc = reinterpret_cast<const std::uint16_t *>(w + rot::rows * (rot::width / 2));
         unsigned pos = r * rot::width + i;
         unsigned nibble = (w[pos / 2] >> (4 * (i % 2))) & 15U;
-        return float(int(nibble ^ 8U) - 8) * strix::core::onfly::f16_bits_to_f32(sc[pos / 64]);
+#ifdef __HIPCC__
+        const float scale = strix::core::onfly::f16_bits_to_f32(sc[pos / 64]);
+#else
+        const float scale = cuda_f16_bits_to_f32(sc[pos / 64]);
+#endif
+        return float(int(nibble ^ 8U) - 8) * scale;
     }
     __device__ float score(const float *x, unsigned r, unsigned *bad) const {
         const unsigned lane = threadIdx.x % 32;
         float sum[1]{};
+#ifdef __HIPCC__
         iu4_g64_soa_row_dot_hip<1>(w, x, r, rot::rows, rot::width, lane, sum);
+#else
+        iu4_g64_soa_row_dot<1>(w, x, r, rot::rows, rot::width, lane, sum);
+#endif
         const float v = warp_sum32(sum[0]);
         if (!lane && !isfinite(v)) atomicExch(bad, 1U);
         return v;
     }
 };
-#endif
 
 struct NanoRunner {
 #ifdef __HIPCC__
@@ -11187,7 +11194,6 @@ struct NanoRunner {
         gpu::Buffer<iu4_device::Workspace<3072>> scratch{1};
     };
     std::unique_ptr<Iu4GreedyHead> iu4_greedy;
-#ifdef __HIPCC__
     struct RotatedHead {
         float sigma = rot::configured_sigma();
         gpu::Buffer<rot::Index> index{1};
@@ -11197,16 +11203,24 @@ struct NanoRunner {
     std::unique_ptr<RotatedHead> rotated;
     void init_rotated() {
         const auto &head = store.req("output.weight");
-        if (!is_gfx1151_wave32() || cfg.hidden != rot::width || cfg.vocab != rot::rows ||
+#ifdef __HIPCC__
+        const bool supported = is_gfx1151_wave32();
+#else
+        int device = 0;
+        cudaDeviceProp prop{};
+        gpu::check(cudaGetDevice(&device));
+        gpu::check(cudaGetDeviceProperties(&prop, device));
+        const bool supported = prop.major == 12 && prop.minor == 0 && prop.warpSize == 32;
+#endif
+        if (!supported || cfg.hidden != rot::width || cfg.vocab != rot::rows ||
             head.dtype != GgmlType::IU4_G64_SOA || head.dev->n != rot::rows * (rot::width / 2 + rot::width / 32))
-            throw std::invalid_argument("Rotated head requires gfx1151 wave32 and 262144x3072 IU4 G64 SoA");
+            throw std::invalid_argument("Rotated head requires gfx1151 wave32 or SM120 and 262144x3072 IU4 G64 SoA");
         rotated = std::make_unique<RotatedHead>();
         rotated->head.w = head.dev->p;
         gpu::check(rot::build(rotated->index.p, rotated->head, stream));
         std::cerr << "Nano head: rotated-sign-v1 TURBO statistical " << rotated->sigma
                   << " sigma, fallback above " << rot::limit << " rows\n";
     }
-#endif
 
     void init_iu4_greedy(std::string_view profile, unsigned concurrency) {
 #ifdef __HIPCC__
@@ -17669,7 +17683,6 @@ struct NanoRunner {
     std::unique_ptr<gpu::Buffer<unsigned>> iu4_mask;
 
     void argmax_single_device(const float *h, unsigned *out_id) {
-#ifdef __HIPCC__
         if (rotated) {
             gpu::check(rot::launch(rotated->index.p, rotated->scratch.p, rotated->head, h, bad_flag.p,
                                    d_batch_part_val.p, d_batch_part_id.p, rotated->sigma, stream));
@@ -17678,7 +17691,6 @@ struct NanoRunner {
             prof_dec_mark(&dec_prof.output_head_ms);
             return;
         }
-#endif
         if (iu4_mask) {
             const auto &head = store.req("output.weight");
             const auto *w = head.dev->p;
@@ -18025,7 +18037,6 @@ struct NanoRunner {
         if (eagle) forward_eagle(K + 1, d_mtp_pos[5].p, true);
         else
             forward_batch_device(K + 1, d_mtp_pos[5].p, true);
-#ifdef __HIPCC__
         // Only native K=1 greedy verification uses the packed pair.
         if (rotated && K == 1U) {
             gpu::check(rot::launch_pair(rotated->index.p, rotated->scratch.p, rotated->head, pf.h_all->p,
@@ -18033,7 +18044,6 @@ struct NanoRunner {
             argmax_batch_final_kernel<<<2, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p,
                                                              rot::partials, d_batch_best_id.p, d_batch_best_val.p);
         } else
-#endif
             argmax_batch_device(pf.h_all->p, K + 1);
 #ifndef __HIPCC__
         if (spec_timing) spec_timing->mark(2, stream);
@@ -19128,9 +19138,6 @@ inline int run_main(int argc, char **argv) {
     }
     const bool rotate_head = strix::envcfg::flag("STRIX_NANO_SCREEN_HEAD_ROT", false, strix::EnvFlagMatch::exact);
     if (rotate_head) {
-#ifndef __HIPCC__
-        throw std::invalid_argument("Rotated head requires HIP");
-#endif
         if (!NanoScreenHead::admits_rotation(profile, concurrency, head_fmt == HeadFmt::IU4, use_external, mtp_draft))
             throw std::invalid_argument("Rotated head requires TURBO single-request IU4 AR or native MTP K=1");
     }
@@ -19739,13 +19746,11 @@ inline int run_main(int argc, char **argv) {
     }
 #endif
     const bool use_mtp = (mtp_draft > 0 && runner.mtp_drafter != nullptr);
-#ifdef __HIPCC__
     if (rotate_head) {
         if (eff_ep_world != 1U)
             throw std::invalid_argument("Rotated head requires a single device");
         runner.init_rotated();
     }
-#endif
     if (!rotate_head) runner.init_iu4_greedy(profile, concurrency);
     if (!rotate_head && !runner.iu4_greedy && concurrency == 1U && !use_mtp && !use_external && eff_ep_world == 1U &&
         set.cfg.hidden && set.cfg.hidden % 64U == 0U &&
