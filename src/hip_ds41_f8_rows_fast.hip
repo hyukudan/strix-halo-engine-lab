@@ -139,8 +139,9 @@ __global__ __launch_bounds__(kWaves * kWave) void f8_rows_fast_kernel(F16RowsVie
 
 template <unsigned R, unsigned RPW, unsigned Deq>
 void launch_rows(const F16RowsView& v, hipStream_t s) {
-    // R x Span floats of LDS for the activations: 8 KB at 1 row, 16 KB at 2-4 rows, 32 KB at 5-8 rows
-    constexpr unsigned Span = R <= 2 ? 2048U : 1024U;
+    // Keep the eight-output variant's prefetch to one pair per output so the
+    // unrolled row loop can scalarize buf, ex and acc together.
+    constexpr unsigned Span = RPW == 8 ? 512U : (R <= 2 ? 2048U : 1024U);
     const dim3 g((v.count + kWaves * RPW - 1U) / (kWaves * RPW)), b(kWaves * kWave);
     STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(f8_rows_fast_kernel<R, RPW, Span, Deq>), g, b, 0, s, v);
 }
@@ -331,20 +332,37 @@ __global__ __launch_bounds__(W * kWave) void f8_rows_rn_kernel(F16RowsView v) {
             xs[r][q] = reinterpret_cast<const float4*>(v.x + static_cast<std::size_t>(r) * v.x_stride + 32U * c0)[q];
         }
         __syncthreads();
-        for (unsigned k0 = 0; k0 < cs; k0 += A) {
+        // For CL=16, unrolling A steps lets all their LDS reads overlap.
+        // Consume one step per iteration, keeping A packed loads in flight.
+        constexpr unsigned batch = CL == 16 ? 1U : A;
+        for (unsigned k0 = 0; k0 < cs; k0 += batch) {
 #pragma unroll
-            for (unsigned a = 0; a < A; ++a) {
+            for (unsigned a = 0; a < batch; ++a) {
                 const unsigned n = c0 + k0 + a;  // steps % A == 0, so every n < steps
                 float wf[K][CL];
 #pragma unroll
                 for (unsigned k = 0; k < K; ++k) {
                     const CT cur = cw[k][a];
-                    const float scale = e8m0_scale(ew[k][a / 4U] >> (8U * (a % 4U)));
+                    const unsigned byte = batch == 1 ? n % 4U : a % 4U;
+                    const float scale = e8m0_scale(ew[k][a / 4U] >> (8U * byte));
                     // branch-free refill (past the end: the same step again, an L2 hit): a guarded load lets the compiler
                     // gather every step's refill ahead of the compute, with old and new codes live at once (spills)
                     const unsigned nn = n + A < steps ? n + A : n;
-                    cw[k][a] = *reinterpret_cast<const CT*>(rp[k] + 32U * nn + CL * cg);
-                    if (a % 4U == 3U) ew[k][a / 4U] = *reinterpret_cast<const unsigned*>(rp[k] + width + (nn - 3U));
+                    if constexpr (batch == 1) {
+                        // Shift codes every step and exponent words every fourth step.
+                        // Both queues carry across kCh boundaries.
+#pragma unroll
+                        for (unsigned i = 1; i < A; ++i) cw[k][i - 1] = cw[k][i];
+                        cw[k][A - 1] = *reinterpret_cast<const CT*>(rp[k] + 32U * nn + CL * cg);
+                        if (n % 4U == 3U) {
+#pragma unroll
+                            for (unsigned i = 1; i < A / 4U; ++i) ew[k][i - 1] = ew[k][i];
+                            ew[k][A / 4U - 1] = *reinterpret_cast<const unsigned*>(rp[k] + width + (nn - 3U));
+                        }
+                    } else {
+                        cw[k][a] = *reinterpret_cast<const CT*>(rp[k] + 32U * nn + CL * cg);
+                        if (a % 4U == 3U) ew[k][a / 4U] = *reinterpret_cast<const unsigned*>(rp[k] + width + (nn - 3U));
+                    }
                     unsigned words[CL / 4U];
                     if constexpr (CL == 8) {
                         words[0] = cur.x; words[1] = cur.y;
