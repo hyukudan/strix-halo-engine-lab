@@ -111,6 +111,7 @@ public:
     [[nodiscard]] bool prefill_emits_first() const override { return true; }
     [[nodiscard]] bool device_drafts() const override { return mtp_; }
     [[nodiscard]] bool proposes_in_round() const override { return mtp_; }
+    [[nodiscard]] bool propose_round_requires_all_active() const override { return mtp_; }
 
     [[nodiscard]] std::uint32_t decode_round_rows(std::span<const std::uint32_t> active,
                                                   std::uint32_t offered) const override {

@@ -563,6 +563,10 @@ public:
     // True when propose_round does work (a backend keeping the default no-op returns false): a replica sends the
     // round to its peer only when the peer has a round to run.
     [[nodiscard]] virtual bool proposes_in_round() const { return false; }
+    // True when propose_round requires all active lanes contiguous (e.g. a dense multi-slot drafter)
+    // even when some lanes already have a lookup copy-first draft. Non-copy lanes still receive their
+    // device draft while copy_first lanes keep their copy draft without calling propose().
+    [[nodiscard]] virtual bool propose_round_requires_all_active() const { return false; }
     // A managed drafter binds each slot before the request can prefill. The
     // target remains usable when a draft KV slot or its committed taps are absent.
     virtual void admit_round_draft_lane(std::uint32_t) {}
