@@ -251,6 +251,10 @@ void require_source_revision(const std::filesystem::path& root, const std::files
                                     "' is missing source_revision.txt / SOURCE_REVISION (cannot verify compatibility with base file " +
                                     gguf.filename().string() + ")");
     const std::string pack_rev = deepseek41::read_trellis_dir_source_revision(root);
+    if (pack_rev.find_first_not_of(" \t\r\n") == std::string::npos)
+        throw std::invalid_argument("ds41 k2 experts: pack '" + root.string() +
+                                    "' has an empty source_revision.txt / SOURCE_REVISION (cannot verify compatibility with base file " +
+                                    gguf.filename().string() + ")");
     const std::string base_rev = deepseek41::read_gguf_source_revision(gguf);
     auto name = root;
     if (!name.has_filename()) name = name.parent_path();  // "dir/" -> "dir"

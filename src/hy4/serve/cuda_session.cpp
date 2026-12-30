@@ -387,7 +387,9 @@ public:
                                                 std::uint64_t position) override {
         if (lane != 0U || lanes_ != 1U || !speculative_ || !forward_.has_dfly()) return {};
         ensure_pricing(anchor);
-        const auto policy = spec::block_chain::override_block_policy(forward_.dfly_policy(), 0U, max_verify_rows_);
+        const auto base = forward_.dfly_policy();
+        const auto policy = spec::block_chain::override_block_policy(
+            base, std::min(base.block, max_verify_rows_), max_verify_rows_);
         dfly_chain_.emplace(policy, dfly_forward_);
         dfly_chain_->enable_logit_offset();
         dfly_chain_->start(anchor, position);
@@ -565,7 +567,9 @@ SessionAssets load_cuda_service(const Options& options, const PackFacts& pack) {
                      "multi-row verify/rollback (use --slots 1 for DFly2/lookup speculation, or pass "
                      "--no-mtp / STRIX_MTP=0 for plain multi-slot decode without this warning)\n";
     }
-    const bool speculative = decode.speculation.enabled && options.slots == 1U;
+    const bool spec_disabled_for_prompt_rows =
+        decode.speculation.enabled && options.slots == 1U && options.prompt_rows && *options.prompt_rows == 1U;
+    const bool speculative = decode.speculation.enabled && options.slots == 1U && !spec_disabled_for_prompt_rows;
 
     cb::ForwardOptions fwd_opts{};
     fwd_opts.loader.checkpoint_path = options.gguf;
@@ -574,10 +578,13 @@ SessionAssets load_cuda_service(const Options& options, const PackFacts& pack) {
     fwd_opts.slots = options.slots;
     if (options.prompt_rows && *options.prompt_rows > 0U)
         fwd_opts.max_chunk_rows = std::min<std::uint32_t>(*options.prompt_rows, cb::kMaxChunkRows);
-    if (speculative && options.prompt_rows && *options.prompt_rows > 0U && *options.prompt_rows < kMaxCudaVerifyRows) {
+    if (spec_disabled_for_prompt_rows) {
+        std::cerr << "hy4 cuda serve warning: speculative decode disabled"
+                  << (explicit_dfly ? " (ignoring --dfly " + options.dfly + ")" : "")
+                  << " because --prompt-rows 1 clamps max_verify_rows to 1\n";
+    } else if (speculative && options.prompt_rows && *options.prompt_rows > 0U && *options.prompt_rows < kMaxCudaVerifyRows) {
         std::cerr << "hy4 cuda serve warning: clamping max_verify_rows to " << *options.prompt_rows
-                  << " to match --prompt-rows " << *options.prompt_rows
-                  << (*options.prompt_rows == 1U ? " (speculative decode disabled)" : "") << '\n';
+                  << " to match --prompt-rows " << *options.prompt_rows << '\n';
     }
     fwd_opts.prefill_tier = exact ? exec::PrefillTier::exact
                                   : (tier == ::strix::profile::Name::turbo ? exec::PrefillTier::turbo
@@ -669,7 +676,8 @@ SessionAssets load_cuda_service(const Options& options, const PackFacts& pack) {
               << ") slots=" << state->forward.slots() << " ctx=" << state->forward.context()
               << " speculation="
               << (speculative ? (state->forward.has_dfly() ? "dfly+lookup" : "lookup")
-                              : (spec_disabled_for_slots ? "off (disabled: slots>1)" : "off"))
+                              : (spec_disabled_for_slots ? "off (disabled: slots>1)"
+                                 : (spec_disabled_for_prompt_rows ? "off (disabled: prompt-rows=1)" : "off")))
               << '\n';
 
     SessionAssets assets;

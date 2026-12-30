@@ -347,6 +347,8 @@ void test_mixed_pack() {
             return false;
         };
         CHECK(refuses(ok_1214, "missing source_revision.txt") && refuses(base_1017, "missing source_revision.txt"));
+        { std::ofstream(root / "source_revision.txt") << "  \r\n"; }
+        CHECK(refuses(ok_1214, "empty source_revision.txt"));
         { std::ofstream(root / "source_revision.txt") << strix::deepseek41::pinned_source_revision_1214 << "\n"; }
         CHECK(!refuses(ok_1214, "revision mismatch"));
         CHECK(refuses(base_1017, "revision mismatch"));
