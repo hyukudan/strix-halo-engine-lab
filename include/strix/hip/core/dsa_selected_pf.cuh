@@ -91,27 +91,48 @@ __device__ __forceinline__ Fragment load(const _Float16 *p) {
 }
 
 #if STRIX_DSA_SELECTED_PF_SWIZZLE_8W
+// Two int4-sized reads per wave. memcpy also handles rows with odd strides.
+struct TileIds {
+    using Quad = unsigned __attribute__((ext_vector_type(4)));
+    unsigned k;
+    Quad v[2];
+
+    __device__ __forceinline__ void fetch(attn::SelectedKeys keys, std::size_t start,
+                                          unsigned slot, unsigned wave, unsigned limit) {
+        k = lookup(keys, start + slot, limit);
+        const auto first = start + wave * 8;
+        if (first + 8 <= keys.size) {
+            __builtin_memcpy(v, keys.ids + first, sizeof(v));
+        } else {
+            // Only a partial wave needs bounded scalar reads. Never read past count.
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i)
+                v[i / 4][i % 4] = first + i < keys.size ? keys.ids[first + i] : 0;
+        }
+    }
+};
+
 struct Prefetch {
     using Pack = _Float16 __attribute__((ext_vector_type(8)));
     Fragment k[4];
     Pack v[8];
 
-    __device__ __forceinline__ void fetch(const _Float16 *buffer, unsigned id, unsigned limit,
-                                          unsigned parity, attn::SelectedKeys keys, std::size_t start,
-                                          unsigned wave, unsigned lane) {
-        // Wave pairs share 16 keys for K. Each wave independently gathers
-        // eight V rows, with contiguous 16-byte reads across all 32 lanes.
+    __device__ __forceinline__ void fetch_k(const _Float16 *buffer, unsigned id, unsigned limit,
+                                            unsigned parity, unsigned wave) {
+        // Invalid slots read finite row zero. Their score stays masked to -inf.
+        const auto src = buffer + std::size_t(id < limit ? id : 0) * 512;
 #pragma unroll
-        for (unsigned i = 0; i < 4; ++i) {
-            const unsigned d = (wave & 1) * 128 + i * 32 + parity * 16;
-            k[i] = id < limit ? load(buffer + std::size_t(id) * 512 + d) : Fragment{};
-        }
+        for (unsigned i = 0; i < 4; ++i)
+            k[i] = load(src + (wave & 1) * 128 + i * 32 + parity * 16);
+    }
+
+    __device__ __forceinline__ void fetch_v(const _Float16 *buffer, const TileIds &ids,
+                                            unsigned limit, unsigned lane) {
 #pragma unroll
         for (unsigned i = 0; i < 8; ++i) {
-            const unsigned key = lookup(keys, start + wave * 8 + i, limit);
-            v[i] = {};
-            if (key < limit)
-                __builtin_memcpy(&v[i], buffer + std::size_t(key) * 512 + width + lane * 8, 16);
+            const unsigned id = ids.v[i / 4][i % 4];
+            const auto src = buffer + std::size_t(id < limit ? id : 0) * 512;
+            __builtin_memcpy(&v[i], src + width + lane * 8, 16);
         }
     }
 
@@ -145,6 +166,9 @@ struct Prefetch {
 };
 #endif
 
+#if STRIX_DSA_SELECTED_PF_SWIZZLE_8W
+__attribute__((amdgpu_num_vgpr(240)))
+#endif
 static __global__ __launch_bounds__(threads) void attention(
     const _Float16 *buffer, const unsigned *ids, const unsigned *counts,
     const float *q, float *out, unsigned stride, unsigned base) {
@@ -173,11 +197,18 @@ static __global__ __launch_bounds__(threads) void attention(
         query[i / width][i % width] = static_cast<_Float16>(q[offset + i]);
     Acc result[columns] = {};
     Online state[columns];
+#if !STRIX_DSA_SELECTED_PF_SWIZZLE_8W
     unsigned id = lookup(keys, slot, limit);
+#endif
 #if STRIX_DSA_SELECTED_PF_SWIZZLE || STRIX_DSA_SELECTED_PF_SWIZZLE_8W
     Prefetch stage;
 #if STRIX_DSA_SELECTED_PF_SWIZZLE_8W
-    stage.fetch(buffer, id, limit, parity, keys, 0, wave, lane);
+    TileIds current, next;
+    current.fetch(keys, 0, slot, wave, limit);
+    next.fetch(keys, tile, slot, wave, limit);
+    unsigned id = current.k;
+    stage.fetch_k(buffer, id, limit, parity, wave);
+    stage.fetch_v(buffer, current, limit, lane);
 #else
     unsigned next = lookup(keys, tile + slot, limit);
     stage.fetch(buffer, id, limit, parity);
@@ -223,7 +254,11 @@ static __global__ __launch_bounds__(threads) void attention(
             score[2 * e + parity][slot] = id < limit ? dots[e] * 0.0625f : -INFINITY;
 
 #if STRIX_DSA_SELECTED_PF_SWIZZLE_8W
-        id = lookup(keys, start + tile + slot, limit);
+        id = next.k;
+        const bool more = start + tile < keys.size;
+        if (more) stage.fetch_k(buffer, id, limit, parity, wave);
+        current = next;
+        next.fetch(keys, start + 2 * tile, slot, wave, limit);
 #elif STRIX_DSA_SELECTED_PF_SWIZZLE
         id = next;
         next = lookup(keys, start + 2 * tile + slot, limit);
@@ -265,7 +300,7 @@ static __global__ __launch_bounds__(threads) void attention(
 #if STRIX_DSA_SELECTED_PF_SWIZZLE_8W
         stage.publish(storage.values, wave, lane);
         __syncthreads();
-        stage.fetch(buffer, id, limit, parity, keys, start + tile, wave, lane);
+        if (more) stage.fetch_v(buffer, current, limit, lane);
 #elif STRIX_DSA_SELECTED_PF_SWIZZLE
         // All score readers have finished. Publish V before any wave starts PV.
 #pragma unroll
