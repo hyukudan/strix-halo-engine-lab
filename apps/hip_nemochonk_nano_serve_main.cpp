@@ -517,7 +517,8 @@ public:
         try {
             const auto t_start = Clock::now();
             runner_.enter_prefill_phase();
-            runner_.reset_recurrent_state();
+            // prefill_window_ring resets recurrent state internally after validating preconditions.
+            if (!pair_ring_prefill) runner_.reset_recurrent_state();
 
             const bool copy = runner_.mtp_drafter && strix::envcfg::nano_copy_ngram(1U);
             strix::lookup::HistoryCopyRing history;
@@ -541,22 +542,18 @@ public:
                 throw std::runtime_error("ring prefill requires a HIP build with STRIX_ROW_EP2");
 #endif
             } else {
-                for (std::size_t off = 0; off < job.prompt.size(); off += chunk) {
-                    if (!pair_tp2_decode && job.client_gone && job.client_gone()) {
-                        stats.finish = "cancelled";
-                        stats.prefill_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
-                        return stats;
-                    }
-                    const auto t = static_cast<unsigned>(std::min<std::size_t>(chunk, job.prompt.size() - off));
-                    gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner_.pf.d_tok_ids->p, job.prompt.data() + off,
-                                                         t * sizeof(unsigned), STRIX_NANO_SERVE_API(MemcpyHostToDevice),
-                                                         runner_.stream));
-                    gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner_.d_pos.p, &pos, sizeof(unsigned),
-                                                         STRIX_NANO_SERVE_API(MemcpyHostToDevice), runner_.stream));
-                    runner_.forward_batch_device(t, runner_.d_pos.p, false, &pos);
-                    if (runner_.mtp_drafter) runner_.warm_mtp_chunk(pos, t);
-                    pos += t;
+                gn::NanoRunner::PrefillPromptOptions pf_opts;
+                pf_opts.warm_mtp = (runner_.mtp_drafter != nullptr);
+                if (!pair_tp2_decode && job.client_gone) {
+                    pf_opts.cancel = [&]() { return job.client_gone(); };
                 }
+                const auto pr = runner_.prefill_prompt(job.prompt.data(), job.prompt.size(), chunk, pf_opts);
+                if (pr.cancelled) {
+                    stats.finish = "cancelled";
+                    stats.prefill_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+                    return stats;
+                }
+                pos = pr.pos;
             }
 
             if (pair_tp2_decode) {
@@ -1370,7 +1367,8 @@ int run(int argc, char** argv) {
                 return;
             }
             runner.enter_prefill_phase();
-            runner.reset_recurrent_state();
+            // prefill_window_ring resets recurrent state internally after validating preconditions.
+            if (route.prefill != handoff::Prefill::ring) runner.reset_recurrent_state();
             std::vector<unsigned> prompt_u(prompt_i32.size());
             for (std::size_t i = 0; i < prompt_i32.size(); ++i) prompt_u[i] = static_cast<unsigned>(prompt_i32[i]);
 
@@ -1382,17 +1380,9 @@ int run(int argc, char** argv) {
                 if (rs.cancelled) return;
                 pos = static_cast<unsigned>(prompt_u.size());
             } else {
-                for (std::size_t off = 0; off < prompt_u.size(); off += chunk) {
-                    const auto t = static_cast<unsigned>(std::min<std::size_t>(chunk, prompt_u.size() - off));
-                    gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner.pf.d_tok_ids->p, prompt_u.data() + off,
-                                                         t * sizeof(unsigned), STRIX_NANO_SERVE_API(MemcpyHostToDevice),
-                                                         runner.stream));
-                    gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner.d_pos.p, &pos, sizeof(unsigned),
-                                                         STRIX_NANO_SERVE_API(MemcpyHostToDevice), runner.stream));
-                    runner.forward_batch_device(t, runner.d_pos.p, false, &pos);
-                    if (runner.mtp_drafter) runner.warm_mtp_chunk(pos, t);
-                    pos += t;
-                }
+                gn::NanoRunner::PrefillPromptOptions pf_opts;
+                pf_opts.warm_mtp = (runner.mtp_drafter != nullptr);
+                pos = runner.prefill_prompt(prompt_u.data(), prompt_u.size(), chunk, pf_opts).pos;
             }
             if (route.decode != handoff::Decode::tensor) return;
             runner.enter_decode_phase();
