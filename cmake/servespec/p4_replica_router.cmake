@@ -7,8 +7,9 @@ strix_servespec_serve_sources(
     src/serve/router_cli.cpp)
 
 if(TARGET strix_serve)
-    add_executable(strix-router "${CMAKE_SOURCE_DIR}/apps/strix_router_main.cpp")
     include("${CMAKE_SOURCE_DIR}/cmake/StrixModelPreset.cmake")
+    target_link_libraries(strix_serve PRIVATE strix_model_preset)
+    add_executable(strix-router "${CMAKE_SOURCE_DIR}/apps/strix_router_main.cpp")
     target_link_libraries(strix-router PRIVATE strix_serve strix_model_preset)
     if(WIN32)
         target_link_libraries(strix-router PRIVATE ws2_32)
