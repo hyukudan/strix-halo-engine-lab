@@ -10,7 +10,7 @@ def run(binary):
         p = subprocess.run([binary, "--model", "missing-test-assets", "--print-config", *args],
                            capture_output=True, text=True, env=env)
         assert (p.returncode == 0) == valid, (args, p.stdout, p.stderr)
-        return json.loads(p.stdout) if valid else None
+        return json.loads(p.stdout) if valid else p.stderr
 
     single = invoke()
     assert single["parallel"] == "request" and single["pair_kv_fmt"] == "bf16"
@@ -25,9 +25,17 @@ def run(binary):
         invoke(second, first, valid=False)
     pair = invoke("--world", "2", "--rank", "1", "--attn-score-2p15")
     assert pair["attention"] == single["attention"] and pair["pair_kv_fmt"] == "i8"
-    for flag in ("--exact", "--no-fast-sparse"):
-        dense = invoke("--world", "2", flag)
-        assert dense["attention"] == "h3-flash-dense" and dense["pair_kv_fmt"] == "bf16"
+    help_text = subprocess.check_output([binary, "--help"], text=True)
+    assert "--exact" not in help_text and "--no-fast-sparse" in help_text
+    assert "unknown image option" in invoke("--exact", valid=False)
+    dense = invoke("--world", "2", "--no-fast-sparse")
+    assert dense["attention"] == "h3-flash-dense" and dense["pair_kv_fmt"] == "bf16"
+    for tail in ("1", "20", "99", "auto"):
+        error = invoke("--world", "2", "--pair-split-tail", tail, valid=False)
+        assert "--pair-split-tail" in error and "--no-fast-sparse" in error
+    invoke("--world", "2", "--fast-sparse", "--pair-kv-fmt", "bf16", "--pair-split-tail", "20", valid=False)
+    assert invoke("--world", "2", "--pair-split-tail", "0")["pair_staging"] == "coherent"
+    assert invoke("--world", "2", "--pair-split-tail", "20", "--no-fast-sparse")["pair_staging"] == "copy"
     for fmt in ("bf16", "i8", "i4"):
         assert invoke("--pair-kv-fmt", fmt, "--world", "2")["pair_kv_fmt"] == fmt
     assert pair["parallel"] == "sequence" and pair["attn_score_limit"] == "2^15-extended"
@@ -38,7 +46,7 @@ def run(binary):
     # eligible split is 64 rows. start_pipeline needs bytes > chunk.
     clean = os.environ.copy()
     clean.pop("STRIX_DIST_HOST_CHUNK_BYTES", None)
-    split = invoke("--world", "2", "--pair-staging", "copy", "--pair-split-tail", "auto", env=clean)
+    split = invoke("--world", "2", "--no-fast-sparse", "--pair-staging", "copy", "--pair-split-tail", "auto", env=clean)
     assert split["pair_staging"] == "copy"
     threshold = split["host_chunk_bytes"]
     assert threshold < 64 * 2 * 7168 * 2 < 128 * 2 * 7168 * 2 <= 4194304
@@ -51,7 +59,7 @@ def run(binary):
     stage = invoke("--world", "2", "--pair-staging", "coherent", "--pair-crc", "inline")
     assert stage["pair_staging"] == "coherent" and stage["pair_crc_requested"] == "inline"
     assert stage["host_chunk_bytes"] == int(chunk or 4194304)
-    invoke("--world", "2", "--pair-staging", "coherent", "--pair-split-tail", "20", valid=False)
+    invoke("--world", "2", "--no-fast-sparse", "--pair-staging", "coherent", "--pair-split-tail", "20", valid=False)
     invoke("--pair-staging", "coherent", valid=False)
     invoke("--world", "2", "--pair-staging", "unknown", valid=False)
     invoke("--world", "2", "--pair-crc", "off", valid=False)

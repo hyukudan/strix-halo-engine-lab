@@ -17,6 +17,11 @@
 
 namespace strix::h3::dist {
 
+// Match the forward pass's dense fallback for short sequences unless sparse was forced.
+inline Split image_split(std::uint32_t rows, bool fast_sparse, bool sparse_explicit) {
+    return fast_sparse && (sparse_explicit || rows >= 256U) ? Split::sparse(rows) : Split::of(rows);
+}
+
 using ImageDigest = std::array<std::uint64_t, 4>;
 
 // Mirror SafeTensors shard selection. Paths are local, payloads must agree.

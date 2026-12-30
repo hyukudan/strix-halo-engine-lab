@@ -52,7 +52,7 @@ struct Args {
 #else
     v::ImageDecoder decoder = v::ImageDecoder::fp32_host;
 #endif
-    bool inspect=false,fast_sparse=true,dist=false,attn_2p15=true,latent_only=false;
+    bool inspect=false,fast_sparse=true,sparse_explicit=false,dist=false,attn_2p15=true,latent_only=false;
     bool eager_prepare=true,vae_parallel=true,dump_receipts=false,no_te_cache=false,daemon=false;
     // sequence pair: tail row share of the split K/V schedule (0: one message per block), per-block exposure
     // receipts; TE before (not alongside) DiT residency; VAE loaded after (not during) sampling
@@ -105,16 +105,18 @@ Args parse(int argc,char** argv) {
             if (decoder_selected && decoder != a.decoder) throw std::invalid_argument("select one image VAE path");
             a.decoder = decoder;
             decoder_selected = true;
-        } else if(k=="--fast-sparse") a.fast_sparse=true;
-        else if(k=="--exact" || k=="--no-fast-sparse") a.fast_sparse=false;
+        } else if(k=="--fast-sparse") { a.fast_sparse=true; a.sparse_explicit=true; }
+        else if(k=="--no-fast-sparse") { a.fast_sparse=false; a.sparse_explicit=false; }
         else if(k=="--dump-receipts") a.dump_receipts=true;
         else if(k=="--no-te-cache") a.no_te_cache=true;
         else if(k=="--daemon") a.daemon=true;
         else if(k=="--dist") a.dist=true; else if(k=="--attn-score-2p15") a.attn_2p15=true; else if(k=="--attn-score-2p14") a.attn_2p15=false;
-        else if(k=="--help") { std::cout<<"strix-h3-image --model MODEL_DIR_OR_FILE [--dit FILE] --prompt TEXT --te-pack TE_PACK [--tokenizer DIR] [--pdd-bank raw|fused | --pdd-fused-heads FILE] --width W --height H --seed N [--ref PNG] [--vae FILE] [--output PNG] [--world 2 --rank R --transport usb4gpu|usb4auto|usb4-host] [--parallel auto|sequence|request] [--requests N (same prompt; seed+index)] [--daemon (resident stdin loop: SEED\\tOUTPUT\\tPROMPT)] [--vae-parallel auto|off] [--pair-kv-fmt bf16|i8|i4 (default i8 for world 2 sparse sequence, bf16 otherwise)] [--pair-split-tail auto|PCT (0..99; auto: 20 up to 2048 packed rows, else 30; 0 = one K/V message per block)] [--pair-fc1 plain|fused (default fused)] [--pair-staging copy|coherent (one K/V message)] [--pair-crc inline|deferred] [--pair-timing] [--serial-te] [--serial-vae] [--lazy-prepare] [--dump-receipts] [--no-te-cache] [--dist] [--vae-fp32-host|--vae-fp32-gpu|--fast-vae-fp16] [--fast-sparse (default, set STRIX_H3_SPARSE_HEAD_SPLIT=0 to disable head splitting)] [--exact|--no-fast-sparse (dense attention, bf16 pair K/V by default)] [--attn-score-2p15] [--print-config] [--latent-only] [--decode-latent LATENT.f32]\n"; std::exit(0); }
+        else if(k=="--help") { std::cout<<"strix-h3-image --model MODEL_DIR_OR_FILE [--dit FILE] --prompt TEXT --te-pack TE_PACK [--tokenizer DIR] [--pdd-bank raw|fused | --pdd-fused-heads FILE] --width W --height H --seed N [--ref PNG] [--vae FILE] [--output PNG] [--world 2 --rank R --transport usb4gpu|usb4auto|usb4-host] [--parallel auto|sequence|request] [--requests N (same prompt; seed+index)] [--daemon (resident stdin loop: SEED\\tOUTPUT\\tPROMPT)] [--vae-parallel auto|off] [--pair-kv-fmt bf16|i8|i4 (default i8 for world 2 sparse sequence, bf16 otherwise)] [--pair-split-tail auto|PCT (0..99; auto and nonzero require --no-fast-sparse; auto: 20 up to 2048 packed rows, else 30; 0 = one K/V message per block)] [--pair-fc1 plain|fused (default fused)] [--pair-staging copy|coherent (one K/V message)] [--pair-crc inline|deferred] [--pair-timing] [--serial-te] [--serial-vae] [--lazy-prepare] [--dump-receipts] [--no-te-cache] [--dist] [--vae-fp32-host|--vae-fp32-gpu|--fast-vae-fp16] [--fast-sparse (default, set STRIX_H3_SPARSE_HEAD_SPLIT=0 to disable head splitting)] [--no-fast-sparse (dense attention, bf16 pair K/V by default)] [--attn-score-2p15] [--print-config] [--latent-only] [--decode-latent LATENT.f32]\n"; std::exit(0); }
         else throw std::invalid_argument("unknown image option");
     }
     a.work=d::image_work(a.parallel,a.requests,a.seed,a.world,a.rank);
+    if(a.fast_sparse && a.split_tail!=0)
+        throw std::invalid_argument("--pair-split-tail auto or nonzero requires --no-fast-sparse");
     if(a.work.sequence && a.fast_sparse && !kv_fmt_explicit) a.pair.kv_fmt=d::KvFmt::i8;
     if(!staging_explicit && (!a.work.sequence || (a.split_tail!=kSplitAuto && a.split_tail))) a.pair.coherent=false;
     if(a.pair.coherent && (!a.work.sequence || (a.split_tail!=kSplitAuto && a.split_tail)))
@@ -500,7 +502,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         paired=std::move(link.get().value);
         stage("pair_link_wait",link_start);
         // Match the old pair preamble size so older peers fail before a daemon reads stdin.
-        d::image_agree(std::array<std::uint64_t,10>{d::ImageExecution::version,a.daemon},control);
+        d::image_agree(std::array<std::uint64_t,10>{d::ImageExecution::version,a.daemon,a.sparse_explicit},control);
         d::image_agree(execution.words({a.width,a.height,a.requests}),control);
     }
     auto fused_mask=[](const d::DeviceModel& model) {
@@ -628,7 +630,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             if(a.work.sequence || a.dist) {
                 if(!rank) {
                     resident_seq_len=L.seq_len;
-                    const auto split=a.fast_sparse ? d::Split::sparse(L.seq_len) : d::Split::of(L.seq_len);
+                    const auto split=d::image_split(L.seq_len,a.fast_sparse,a.sparse_explicit);
                     if(a.work.sequence) open_sequence(L,split,run_options.pair_split_tail_pct,req_seed,fused_mask(*model));
                     rank=std::make_unique<d::DeviceDistRank>(*model,split,d::Role{a.work.sequence?a.rank:0U,a.work.sequence?2U:1U,false},comm.get());
                 }
@@ -704,7 +706,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         std::unique_ptr<d::DistAccel> dist_accel;
         const auto prepare_start=std::chrono::steady_clock::now();
         if(a.work.sequence || a.dist) {
-            const auto split=a.fast_sparse ? d::Split::sparse(L.seq_len) : d::Split::of(L.seq_len);
+            const auto split=d::image_split(L.seq_len,a.fast_sparse,a.sparse_explicit);
             if(a.fast_sparse) {
                 dist_accel=std::make_unique<d::DistAccel>(nullptr,false);
                 dist_accel->set_sparse(sp_params);
