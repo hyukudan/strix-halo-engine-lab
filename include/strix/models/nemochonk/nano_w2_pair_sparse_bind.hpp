@@ -55,11 +55,12 @@ constexpr bool routed_slots(unsigned rows, unsigned slots, bool replaced) {
     if (rows == 2 && slots == 2 * top_k) return true;
 #endif
     return single_row(rows, slots) ||
-           (replaced && rows >= 2 && rows <= 6 && slots == rows * top_k);
+           (replaced && rows >= 2 && rows <= nano_launch::dedup128_rows && slots == rows * top_k);
 }
 
 constexpr bool verify_shape(unsigned rows, unsigned routes, unsigned experts, unsigned latent, bool mtp) {
-    return rows >= 1 && rows <= (mtp ? 6U : 1U) && compact_decode(1, routes, experts, latent);
+    return rows >= 1 && rows <= (mtp ? nano_launch::dedup128_rows : 1U) &&
+           compact_decode(1, routes, experts, latent);
 }
 
 template<class Tensor>

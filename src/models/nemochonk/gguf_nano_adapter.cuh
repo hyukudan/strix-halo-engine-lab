@@ -15971,26 +15971,30 @@ struct NanoRunner {
                                 q_buf, sz_buf, act_p, cfg.latent, INTER, cfg.top_k,
                                 cfg.expert_clamp, dedup_grid_y, stream, cfg.experts);
                         }
-                        q8::launch_quantize_moe_act_q8_1_g64(
-                            act_p, q_buf, sact_buf, slot_count, INTER, stream);
-                        if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
-                            const auto project = narrow
-                                ? q8::launch_moe_mxfp4_soa_down_dedup128_q8_1<16, nano_launch::dedup128_rows>
-                                : q8::launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal<8, tile, MW>;
-                            project(
-                                dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
-                                q_buf, sact_buf, slots_p, cfg.experts, INTER, cfg.latent,
-                                dedup_grid_y, stream);
+                        if (narrow && full_batch && !dn_exps.dev && dn_exps.dtype == GgmlType::MXFP4) {
+                            pair_down(0U, total_slots);
                         } else {
-                            const auto project = narrow
-                                ? (dn_exps.dev ? q8::launch_moe_b17_down_dedup128_q8_1<16, nano_launch::dedup128_rows>
-                                               : q8::launch_moe_b17_down_dedup128_q8_1<16, nano_launch::dedup128_rows, true>)
-                                : full16 ? q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, 16, 4, true>
-                                : q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, tile, MW>;
-                            project(
-                                nano_w2_pair_sparse::down_source(dn_exps, narrow), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
-                                q_buf, sact_buf, slots_p, INTER, cfg.latent,
-                                dedup_grid_y, stream, cfg.experts);
+                            q8::launch_quantize_moe_act_q8_1_g64(
+                                act_p, q_buf, sact_buf, slot_count, INTER, stream);
+                            if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
+                                const auto project = narrow
+                                    ? q8::launch_moe_mxfp4_soa_down_dedup128_q8_1<16, nano_launch::dedup128_rows>
+                                    : q8::launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal<8, tile, MW>;
+                                project(
+                                    dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                                    q_buf, sact_buf, slots_p, cfg.experts, INTER, cfg.latent,
+                                    dedup_grid_y, stream);
+                            } else {
+                                const auto project = narrow
+                                    ? (dn_exps.dev ? q8::launch_moe_b17_down_dedup128_q8_1<16, nano_launch::dedup128_rows>
+                                                   : q8::launch_moe_b17_down_dedup128_q8_1<16, nano_launch::dedup128_rows, true>)
+                                    : full16 ? q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, 16, 4, true>
+                                    : q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, tile, MW>;
+                                project(
+                                    nano_w2_pair_sparse::down_source(dn_exps, narrow), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                                    q_buf, sact_buf, slots_p, INTER, cfg.latent,
+                                    dedup_grid_y, stream, cfg.experts);
+                            }
                         }
                     };
                     if (full_batch) {
