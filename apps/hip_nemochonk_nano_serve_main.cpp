@@ -1718,7 +1718,7 @@ int run(int argc, char** argv) {
         cohort_cfg.draft.max_rows = 1U;
         cohort_cfg.max_draft = http_k1 ? 1U : 0U;
         if (http_k1) {
-            cohort_cfg.max_draft_by_live = {0U, 1U, 0U, 1U, 0U, 0U, 0U, 0U};
+            cohort_cfg.max_draft_by_live = {0U, 1U, 1U, 1U, 0U, 0U, 0U, 0U};
         }
         cohort_cfg.prompt_slice = opts.ctx;
         cohort_cfg.prompt_group = sv::PrefillGroupPolicy::from_process_env(sv::PrefillGroupPolicy::Mode::off);

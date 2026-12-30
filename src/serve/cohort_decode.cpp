@@ -6094,7 +6094,11 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             any_copy_first = true;
             for (std::size_t k = 0; k < n; ++k)
                 if (round.decode[k].copy_first) run[k]->empty_lookups = 0U;
-            if (!proposals.empty()) {
+            // Dense multi-slot round proposers keep copy_first lanes in proposals when any non-copy lane
+            // still needs a device draft; copy_first lanes still keep their copy draft without calling
+            // propose(). When every active lane hits copy_first, erase all so propose_round is skipped.
+            const bool keep_for_round = backend_.propose_round_requires_all_active() && copy_hits < active_copy_lanes;
+            if (!proposals.empty() && !keep_for_round) {
                 std::erase_if(proposals, [&](const CohortProposal& proposal) {
                     for (std::size_t k = 0; k < n; ++k)
                         if (decode_ids[k] == proposal.lane) return round.decode[k].copy_first;
