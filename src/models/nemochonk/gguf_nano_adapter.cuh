@@ -17140,6 +17140,11 @@ struct NanoRunner {
                                             bool multislot, bool multislot_verify2,
                                             bool local_full_width, const PackedPass *pack,
                                             bool untapped) const noexcept {
+#ifndef __HIPCC__
+        (void)l; (void)T; (void)save_gdp_snaps; (void)multislot; (void)multislot_verify2;
+        (void)local_full_width; (void)pack; (void)untapped;
+        return false;
+#else
         if (l + 1U != cfg.n_layers || T == 0U || save_gdp_snaps || multislot || multislot_verify2 ||
             pack || !untapped || mtp_drafter != nullptr || eagle != nullptr)
             return false;
@@ -17148,12 +17153,13 @@ struct NanoRunner {
         const bool has_moe = store.map.count(p + "ffn_up_exps.weight") != 0;
         const bool has_attn_or_gdp = (gdp_state.count(l) != 0) || (attn_cache.count(l) != 0);
         if (!has_dense_ffn || has_moe || !has_attn_or_gdp) return false;
-#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+#ifdef STRIX_ROW_EP2
         if (!local_full_width && (tp2_dense || tp2_attn || tp2_gdp)) return false;
 #else
         (void)local_full_width;
 #endif
         return true;
+#endif
     }
 
     // Graph-safe batched forward using device pointer d_pos0 and token IDs already in pf.d_tok_ids->p.
@@ -17534,9 +17540,39 @@ struct NanoRunner {
             }
         } else
 #endif
-        run_mixer();
+        if (tail_slice && fuse_wr_rd) {
+            // Defer HC write+read to the tail slice so RMSNorm keeps the fused kernel's summation order.
+            defer_hc = true;
+            run_mixer();
+#ifdef __HIPCC__
+            _Float16 *fp16_dst = nullptr;
+            const auto up_it = store.map.find(p + "ffn_up.weight");
+            const auto dn_it = store.map.find(p + "ffn_down.weight");
+            if (hc_f16_out_enabled() && ffn_T >= 16U && next_dst == pf.x->p && (cfg.hidden & 63U) == 0U &&
+                up_it != store.map.end() && up_it->second.dtype == GgmlType::IU4_G64_SOA &&
+                dn_it != store.map.end() && dn_it->second.dtype == GgmlType::IU4_G64_SOA &&
+                pf.hip_x16_tmp && pf.hip_x16_tmp->n >= size_t(ffn_T) * cfg.hidden) {
+                fp16_dst = pf.hip_x16_tmp->p;
+            }
+            hc_write_add_read_rmsnorm_batch_kernel<<<ffn_T, 256, 0, stream>>>(
+                pf.lanes->p + ffn_row_off * cfg.hc_count * cfg.hidden,
+                store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
+                pf.y->p + ffn_row_off * cfg.hidden, next_wr, next_gn, next_dst,
+                cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst, hc_one_barrier);
+#else
+            hc_write_add_read_rmsnorm_batch_kernel<<<ffn_T, 256, 0, stream>>>(
+                pf.lanes->p + ffn_row_off * cfg.hc_count * cfg.hidden,
+                store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
+                pf.y->p + ffn_row_off * cfg.hidden, next_wr, next_gn, next_dst,
+                cfg.hidden, cfg.hc_count, cfg.rms_eps);
+#endif
+            if (gdp_state.count(l)) pf_prof.gdp_out_ms += prof_mark();
+            else pf_prof.attn_out_ms += prof_mark();
+        } else {
+            run_mixer();
+        }
 
-        if (has_dense_ffn) dense_ffn_batch(l, ffn_T, tail_slice ? false : skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width, ffn_row_off);
+        if (has_dense_ffn) dense_ffn_batch(l, ffn_T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width, ffn_row_off);
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         else if (has_moe && mixer_split) {
             moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, &mixer_split, &finish_mixer_cb, local_full_width, multislot, multislot_verify2);
@@ -17890,6 +17926,7 @@ struct NanoRunner {
         const bool use_ep_graph = (ep_decode_active && use_graph && T >= 1U && T <= (ep_graph_t8 ? kEpMaxGraphT : 4U) &&
                                    !multislot && !(profile_decode && dec_prof_active) && !capture_expert_stats);
         if (use_ep_graph) {
+            last_layer_mode = LastLayerMode::full;
             auto &seq = ep_fwd_graphs[T][save_gdp_snaps ? 1 : 0];
             // EP admits one active sequence and a fixed floating-point router.
             const strix::core::Ep2GraphCacheKey key{
