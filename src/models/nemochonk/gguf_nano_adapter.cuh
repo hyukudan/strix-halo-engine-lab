@@ -11482,6 +11482,7 @@ struct NanoRunner {
     bool active_phase_is_decode = false;
     bool store_full_width = true;
     bool decode_skip_indexer = false;
+    bool drafter_skip_indexer = false;
     bool overlay_built = false;
 
     [[nodiscard]] bool hybrid_ring_tp2() const noexcept {
@@ -11648,9 +11649,11 @@ struct NanoRunner {
             (unsigned(ep_route_filter) << 7U) | (unsigned(negotiate_ep_chunk()) << 8U);
         const unsigned overlap = unsigned(pf_mixer_overlap_enabled()) | (unsigned(pf_ffn_overlap_enabled()) << 1U);
         const unsigned phase_modes = unsigned(prefill_mode) | (unsigned(decode_mode) << 8U);
-        // Slot 13: bit 0 = shared_view (hybrid ring->TP2), bit 1 reserved for drafter_ring (PR-4),
+        // Slot 13: bit 0 = shared_view (hybrid ring->TP2), bit 1 = drafter_ring (PR-4),
         // bit 2 = decode_skip_indexer.
+        const bool drafter_ring = hybrid_ring_tp2() && (mtp_drafter != nullptr);
         const unsigned hybrid_flags = unsigned(hybrid_ring_tp2()) |
+                                      (unsigned(drafter_ring) << 1U) |
                                       (unsigned(decode_skip_indexer) << 2U);
         ep_hooks.agree({0x45503202U, ep_rank, layout, wire::encode_decode_compact_wire(decode_wire),
                         unsigned(ep_hooks.has_direct), overlap, prefill_chunk, draft, batch,
@@ -12573,7 +12576,7 @@ struct NanoRunner {
             handoff::Prefill::ring,
             handoff::Decode::tensor,
             /*shared_weights=*/true,
-            /*drafter=*/false,
+            /*drafter=*/mtp_drafter != nullptr,
         };
         std::vector<handoff::Piece> pieces;
         pieces.reserve(gdp_state.size() * 2U + attn_cache.size());
@@ -12917,10 +12920,11 @@ struct NanoRunner {
 
     void load_mtp(const std::string &path) {
         ModelConfig draft_cfg = cfg;
-        if (skip_indexer) draft_cfg.idx_dim = 0U;
+        const bool skip_draft_idx = skip_indexer || drafter_skip_indexer;
+        if (skip_draft_idx) draft_cfg.idx_dim = 0U;
         mtp_drafter = std::make_unique<MtpDrafter>(draft_cfg, capacity, 40);
         mtp_drafter->cfg.idx_dim = cfg.idx_dim;
-        mtp_drafter->load(path, ep_rank, ep_world, tp2_moe);
+        mtp_drafter->load(path, ep_rank, ep_world, decode_geom.tp2_moe);
     }
 
     void ensure_gdp_snaps(unsigned max_snaps) {
@@ -16870,7 +16874,8 @@ struct NanoRunner {
 #endif
         launch_matmat_from(mtp_drafter->store, p + "attn_k.weight", pf.x->p, pf.attn_k->p, t_warm, H, cfg.head_dim, -1.f, false, a4_mtp_reuse);
         launch_matmat_from(mtp_drafter->store, p + "attn_v.weight", pf.x->p, pf.attn_v->p, t_warm, H, cfg.head_dim, -1.f, x_cast, a4_mtp_reuse, true);
-        if (!skip_indexer) {
+        const bool skip_draft_idx = skip_indexer || drafter_skip_indexer;
+        if (!skip_draft_idx) {
             launch_matmat_from(mtp_drafter->store, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, t_warm, H, cfg.idx_dim, -1.f, x_cast, a4_mtp_reuse, true);
             layernorm_batch_kernel<<<t_warm, 256, 0, stream>>>(
                 pf.idx_k->p, pf.idx_k->p,
@@ -16879,10 +16884,10 @@ struct NanoRunner {
                 cfg.idx_dim, cfg.ln_eps);
         }
         auto &ac = *mtp_drafter->attn_cache;
-        attn_cache_append_batch_dev_kernel<<<t_warm, strix::attn::append_threads(skip_indexer ? 0U : ac.m), 0, stream>>>(
+        attn_cache_append_batch_dev_kernel<<<t_warm, strix::attn::append_threads(skip_draft_idx ? 0U : ac.m), 0, stream>>>(
             ac.kv.p, ac.kv_scales.p, ac.index.p, ac.index_scales.p,
             pf.attn_k->p, pf.attn_v->p, pf.idx_k->p, d_pos0, ac.d,
-            skip_indexer ? 0U : ac.m);
+            skip_draft_idx ? 0U : ac.m);
     }
 
     struct PackedScratch {
@@ -17347,6 +17352,79 @@ struct NanoRunner {
         }
     }
 
+    // Shared attention-cache window handoff helpers (reused by target layers and virtual MTP layer).
+    static std::size_t attn_cache_state_bytes(const DeviceAttnCache &ac, unsigned win_start, unsigned win_rows) {
+        if (std::size_t(win_start) + std::size_t(win_rows) > std::size_t(ac.capacity))
+            throw std::out_of_range("layer_state_bytes: attention window exceeds cache capacity");
+        const std::size_t d_groups = (ac.d + 127U) >> 7U;
+        const std::size_t m_groups = (ac.m + 127U) >> 7U;
+        std::size_t total = std::size_t(win_rows) * 2U * ac.d;
+        total += std::size_t(win_rows) * 2U * d_groups * sizeof(float);
+        if (ac.m > 0U) {
+            total += std::size_t(win_rows) * ac.m;
+            total += std::size_t(win_rows) * m_groups * sizeof(float);
+        }
+        return total;
+    }
+
+    void export_attn_cache_state(const DeviceAttnCache &ac, unsigned win_start, unsigned win_rows,
+                                 std::span<std::byte> out) {
+        const std::size_t want = attn_cache_state_bytes(ac, win_start, win_rows);
+        if (out.size() != want)
+            throw std::invalid_argument("export_layer_state: buffer size mismatch");
+        if (want == 0U) return;
+        std::byte *dst = out.data();
+        const std::size_t d_groups = (ac.d + 127U) >> 7U;
+        const std::size_t m_groups = (ac.m + 127U) >> 7U;
+        const std::size_t kv_off = std::size_t(win_start) * 2U * ac.d;
+        const std::size_t kv_b = std::size_t(win_rows) * 2U * ac.d;
+        const std::size_t kv_sc_off = std::size_t(win_start) * 2U * d_groups;
+        const std::size_t kv_sc_b = std::size_t(win_rows) * 2U * d_groups * sizeof(float);
+        gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.kv.p + kv_off, kv_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
+        dst += kv_b;
+        gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.kv_scales.p + kv_sc_off, kv_sc_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
+        dst += kv_sc_b;
+        if (ac.m > 0U) {
+            const std::size_t idx_off = std::size_t(win_start) * ac.m;
+            const std::size_t idx_b = std::size_t(win_rows) * ac.m;
+            const std::size_t idx_sc_off = std::size_t(win_start) * m_groups;
+            const std::size_t idx_sc_b = std::size_t(win_rows) * m_groups * sizeof(float);
+            gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.index.p + idx_off, idx_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
+            dst += idx_b;
+            gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.index_scales.p + idx_sc_off, idx_sc_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
+        }
+        gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+    }
+
+    void import_attn_cache_state(DeviceAttnCache &ac, unsigned win_start, unsigned win_rows,
+                                 std::span<const std::byte> in) {
+        const std::size_t want = attn_cache_state_bytes(ac, win_start, win_rows);
+        if (in.size() != want)
+            throw std::invalid_argument("import_layer_state: buffer size mismatch");
+        if (want == 0U) return;
+        const std::byte *src = in.data();
+        const std::size_t d_groups = (ac.d + 127U) >> 7U;
+        const std::size_t m_groups = (ac.m + 127U) >> 7U;
+        const std::size_t kv_off = std::size_t(win_start) * 2U * ac.d;
+        const std::size_t kv_b = std::size_t(win_rows) * 2U * ac.d;
+        const std::size_t kv_sc_off = std::size_t(win_start) * 2U * d_groups;
+        const std::size_t kv_sc_b = std::size_t(win_rows) * 2U * d_groups * sizeof(float);
+        gpu::check(STRIX_GN_API(MemcpyAsync)(ac.kv.p + kv_off, src, kv_b, STRIX_GN_API(MemcpyHostToDevice), stream));
+        src += kv_b;
+        gpu::check(STRIX_GN_API(MemcpyAsync)(ac.kv_scales.p + kv_sc_off, src, kv_sc_b, STRIX_GN_API(MemcpyHostToDevice), stream));
+        src += kv_sc_b;
+        if (ac.m > 0U) {
+            const std::size_t idx_off = std::size_t(win_start) * ac.m;
+            const std::size_t idx_b = std::size_t(win_rows) * ac.m;
+            const std::size_t idx_sc_off = std::size_t(win_start) * m_groups;
+            const std::size_t idx_sc_b = std::size_t(win_rows) * m_groups * sizeof(float);
+            gpu::check(STRIX_GN_API(MemcpyAsync)(ac.index.p + idx_off, src, idx_b, STRIX_GN_API(MemcpyHostToDevice), stream));
+            src += idx_b;
+            gpu::check(STRIX_GN_API(MemcpyAsync)(ac.index_scales.p + idx_sc_off, src, idx_sc_b, STRIX_GN_API(MemcpyHostToDevice), stream));
+        }
+        gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+    }
+
     // Byte size of layer `l`'s wavefront handoff for window [win_start, win_start + win_rows).
     // GDP layers: full fixed-size FP32 S + conv history (independent of win_rows).
     // Attention layers: E4M3 KV rows + scales + (if enabled) index rows + scales for the window.
@@ -17356,18 +17434,7 @@ struct NanoRunner {
             return (st.memory.n + st.history.n) * sizeof(float);
         }
         if (auto it = attn_cache.find(l); it != attn_cache.end()) {
-            const auto &ac = *it->second;
-            if (std::size_t(win_start) + std::size_t(win_rows) > std::size_t(ac.capacity))
-                throw std::out_of_range("layer_state_bytes: attention window exceeds cache capacity");
-            const std::size_t d_groups = (ac.d + 127U) >> 7U;
-            const std::size_t m_groups = (ac.m + 127U) >> 7U;
-            std::size_t total = std::size_t(win_rows) * 2U * ac.d;
-            total += std::size_t(win_rows) * 2U * d_groups * sizeof(float);
-            if (ac.m > 0U) {
-                total += std::size_t(win_rows) * ac.m;
-                total += std::size_t(win_rows) * m_groups * sizeof(float);
-            }
-            return total;
+            return attn_cache_state_bytes(*it->second, win_start, win_rows);
         }
         return 0U;
     }
@@ -17390,27 +17457,7 @@ struct NanoRunner {
             return;
         }
         if (auto it = attn_cache.find(l); it != attn_cache.end()) {
-            const auto &ac = *it->second;
-            const std::size_t d_groups = (ac.d + 127U) >> 7U;
-            const std::size_t m_groups = (ac.m + 127U) >> 7U;
-            const std::size_t kv_off = std::size_t(win_start) * 2U * ac.d;
-            const std::size_t kv_b = std::size_t(win_rows) * 2U * ac.d;
-            const std::size_t kv_sc_off = std::size_t(win_start) * 2U * d_groups;
-            const std::size_t kv_sc_b = std::size_t(win_rows) * 2U * d_groups * sizeof(float);
-            gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.kv.p + kv_off, kv_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
-            dst += kv_b;
-            gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.kv_scales.p + kv_sc_off, kv_sc_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
-            dst += kv_sc_b;
-            if (ac.m > 0U) {
-                const std::size_t idx_off = std::size_t(win_start) * ac.m;
-                const std::size_t idx_b = std::size_t(win_rows) * ac.m;
-                const std::size_t idx_sc_off = std::size_t(win_start) * m_groups;
-                const std::size_t idx_sc_b = std::size_t(win_rows) * m_groups * sizeof(float);
-                gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.index.p + idx_off, idx_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
-                dst += idx_b;
-                gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.index_scales.p + idx_sc_off, idx_sc_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
-            }
-            gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+            export_attn_cache_state(*it->second, win_start, win_rows, out);
         }
     }
 
@@ -17433,27 +17480,7 @@ struct NanoRunner {
             return;
         }
         if (auto it = attn_cache.find(l); it != attn_cache.end()) {
-            auto &ac = *it->second;
-            const std::size_t d_groups = (ac.d + 127U) >> 7U;
-            const std::size_t m_groups = (ac.m + 127U) >> 7U;
-            const std::size_t kv_off = std::size_t(win_start) * 2U * ac.d;
-            const std::size_t kv_b = std::size_t(win_rows) * 2U * ac.d;
-            const std::size_t kv_sc_off = std::size_t(win_start) * 2U * d_groups;
-            const std::size_t kv_sc_b = std::size_t(win_rows) * 2U * d_groups * sizeof(float);
-            gpu::check(STRIX_GN_API(MemcpyAsync)(ac.kv.p + kv_off, src, kv_b, STRIX_GN_API(MemcpyHostToDevice), stream));
-            src += kv_b;
-            gpu::check(STRIX_GN_API(MemcpyAsync)(ac.kv_scales.p + kv_sc_off, src, kv_sc_b, STRIX_GN_API(MemcpyHostToDevice), stream));
-            src += kv_sc_b;
-            if (ac.m > 0U) {
-                const std::size_t idx_off = std::size_t(win_start) * ac.m;
-                const std::size_t idx_b = std::size_t(win_rows) * ac.m;
-                const std::size_t idx_sc_off = std::size_t(win_start) * m_groups;
-                const std::size_t idx_sc_b = std::size_t(win_rows) * m_groups * sizeof(float);
-                gpu::check(STRIX_GN_API(MemcpyAsync)(ac.index.p + idx_off, src, idx_b, STRIX_GN_API(MemcpyHostToDevice), stream));
-                src += idx_b;
-                gpu::check(STRIX_GN_API(MemcpyAsync)(ac.index_scales.p + idx_sc_off, src, idx_sc_b, STRIX_GN_API(MemcpyHostToDevice), stream));
-            }
-            gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+            import_attn_cache_state(*it->second, win_start, win_rows, in);
         }
     }
 
@@ -17474,7 +17501,8 @@ struct NanoRunner {
     // Opt-in wavefront prefill binding over strix::pair::ring::prefill + LinkMux.
     // Requires full-width weights resident on both ranks (enabled automatically by prefill_mode == ring).
     strix::pair::ring::Stats prefill_window_ring(const std::vector<unsigned> &prompt, unsigned window_width,
-                                                 std::uint64_t identity) {
+                                                 std::uint64_t identity, bool mtp_pre_norm = false,
+                                                 bool mtp_h_first = false) {
         namespace layers = strix::pair::layers;
         namespace ring = strix::pair::ring;
         if (ep_world != 2U)
@@ -17499,12 +17527,25 @@ struct NanoRunner {
         // Precondition from window_ring.hpp: window 0 never calls load, so reset rank 0 recurrent state.
         reset_recurrent_state();
 
+        const bool ring_mtp = (mtp_drafter != nullptr);
+        const std::uint32_t ring_layers = cfg.n_layers + (ring_mtp ? 1U : 0U);
         const auto ws = layers::windows(prompt.size(), window_width);
         bool skip_next_layer_hc = false;
         unsigned ring_pos0 = 0U;  // Outlives async H2D copy inside ops.run.
+        auto ring_warm_rows = [&](const layers::Window &w) -> unsigned {
+            const auto r = static_cast<unsigned>(w.rows);
+            return (w.start + w.rows < prompt.size()) ? r : (r > 0U ? r - 1U : 0U);
+        };
         ring::Ops ops;
         ops.run = [&](std::size_t k, const layers::Window &w, std::uint32_t l) {
             (void)k;
+            if (l == cfg.n_layers) {
+                const bool has_next = (w.start + w.rows < prompt.size());
+                warm_mtp_window(static_cast<unsigned>(w.start), static_cast<unsigned>(w.rows),
+                                prompt.data() + w.start + 1U, has_next, mtp_pre_norm, mtp_h_first);
+                gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+                return;
+            }
             const auto t = static_cast<unsigned>(w.rows);
             if (l == 0U) {
                 ring_pos0 = static_cast<unsigned>(w.start);
@@ -17521,13 +17562,29 @@ struct NanoRunner {
             // Attribute GPU layer compute to ring::Stats::run_ms rather than save_ms.
             gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
         };
-        ops.bytes = [this](const layers::Window &w, std::uint32_t l) {
+        ops.bytes = [&](const layers::Window &w, std::uint32_t l) -> std::size_t {
+            if (l == cfg.n_layers) {
+                return ring_mtp ? attn_cache_state_bytes(*mtp_drafter->attn_cache,
+                                                         static_cast<unsigned>(w.start), ring_warm_rows(w)) : 0U;
+            }
             return layer_state_bytes(l, static_cast<unsigned>(w.start), static_cast<unsigned>(w.rows));
         };
-        ops.save = [this](const layers::Window &w, std::uint32_t l, std::span<std::byte> out) {
+        ops.save = [&](const layers::Window &w, std::uint32_t l, std::span<std::byte> out) {
+            if (l == cfg.n_layers) {
+                if (ring_mtp)
+                    export_attn_cache_state(*mtp_drafter->attn_cache,
+                                            static_cast<unsigned>(w.start), ring_warm_rows(w), out);
+                return;
+            }
             export_layer_state(l, static_cast<unsigned>(w.start), static_cast<unsigned>(w.rows), out);
         };
-        ops.load = [this](const layers::Window &w, std::uint32_t l, std::span<const std::byte> in) {
+        ops.load = [&](const layers::Window &w, std::uint32_t l, std::span<const std::byte> in) {
+            if (l == cfg.n_layers) {
+                if (ring_mtp)
+                    import_attn_cache_state(*mtp_drafter->attn_cache,
+                                            static_cast<unsigned>(w.start), ring_warm_rows(w), in);
+                return;
+            }
             import_layer_state(l, static_cast<unsigned>(w.start), static_cast<unsigned>(w.rows), in);
         };
 
@@ -17535,7 +17592,7 @@ struct NanoRunner {
         const ring::Link lk{[&mux](std::span<const std::byte> d) { mux.send(0U, d); },
                             [&mux](std::span<std::byte> d) { mux.receive(0U, d); },
                             [&mux](const std::string &why) { mux.abort(why); }};
-        const auto st = ring::prefill(ws, cfg.n_layers, ep_rank, identity, lk, ops);
+        const auto st = ring::prefill(ws, ring_layers, ep_rank, identity, lk, ops);
         mux.close();
         // Sync final anchor hidden row (x_buf) from the last window's owner to peer so
         // argmax_single_device scores the exact same position on both ranks.
@@ -17553,6 +17610,36 @@ struct NanoRunner {
                                                  anchor_h.size() * sizeof(float),
                                                  STRIX_GN_API(MemcpyHostToDevice), stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+        }
+        // Set mtp_prev_h on both ranks: reuse x_buf for default post-norm, or exchange one
+        // extra 12,288 B row from h_raw_all when --mtp-pre-norm is set.
+        if (ring_mtp) {
+            if (mtp_pre_norm) {
+                std::vector<float> pre_h(cfg.hidden);
+                if (ep_rank == ring::owner(last_w)) {
+                    const auto &lw = ws[last_w];
+                    const float *src = pf.h_raw_all->p + size_t(lw.rows - 1U) * cfg.hidden;
+                    gpu::check(STRIX_GN_API(MemcpyAsync)(mtp_prev_h.p, src,
+                                                         pre_h.size() * sizeof(float),
+                                                         STRIX_GN_API(MemcpyDeviceToDevice), stream));
+                    gpu::check(STRIX_GN_API(MemcpyAsync)(pre_h.data(), src,
+                                                         pre_h.size() * sizeof(float),
+                                                         STRIX_GN_API(MemcpyDeviceToHost), stream));
+                    gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+                    ep_hooks.host_send(std::as_bytes(std::span(pre_h)));
+                } else {
+                    ep_hooks.host_receive(std::as_writable_bytes(std::span(pre_h)));
+                    gpu::check(STRIX_GN_API(MemcpyAsync)(mtp_prev_h.p, pre_h.data(),
+                                                         pre_h.size() * sizeof(float),
+                                                         STRIX_GN_API(MemcpyHostToDevice), stream));
+                    gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+                }
+            } else {
+                gpu::check(STRIX_GN_API(MemcpyAsync)(mtp_prev_h.p, x_buf.p,
+                                                     cfg.hidden * sizeof(float),
+                                                     STRIX_GN_API(MemcpyDeviceToDevice), stream));
+                gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+            }
         }
         return st;
     }
@@ -18331,6 +18418,20 @@ struct NanoRunner {
                                              cfg.hidden * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice), stream));
     }
 
+    // Ring window variant: both ranks know the full prompt, so the owner warms all rows
+    // whose next token exists (the final prompt window warms rows - 1).
+    void warm_mtp_window(unsigned start, unsigned rows, const unsigned *next_tokens_host,
+                         bool has_next, bool pre_norm = false, bool h_first = false) {
+        const unsigned t_warm = has_next ? rows : (rows > 0U ? rows - 1U : 0U);
+        if (t_warm == 0U || !mtp_drafter) return;
+        (void)start;
+        const float *h = pre_norm ? pf.h_raw_all->p : pf.h_all->p;
+        gpu::check(STRIX_GN_API(MemcpyAsync)(pf.d_tok_ids->p, next_tokens_host,
+                                             t_warm * sizeof(unsigned),
+                                             STRIX_GN_API(MemcpyHostToDevice), stream));
+        warm_mtp_kv_batch(t_warm, pf.d_tok_ids->p, h, d_pos.p, h_first);
+    }
+
     // Entire MTP draft+verify round for fixed K in [1..5] (100% CUDA Graph capturable!)
     void mtp_round_body(unsigned K, bool h_first, unsigned copied = 0U) {
         const auto *emb_p = reinterpret_cast<const std::uint16_t *>(store.req("token_embd.weight").dev->p);
@@ -18384,7 +18485,7 @@ struct NanoRunner {
                     embed_replicate_device_kernel<<<(cfg.hidden + 255) / 256, 256, 0, stream>>>(
                         emb_p, tok_ptr, mtp_emb_buf.p, nullptr, cfg.hidden, 0);
                     mtp_drafter->draft_step_ep2_pre(mtp_emb_buf.p, prev_h_ptr, d_mtp_pos[k].p, stream,
-                                                    h_first, skip_indexer, draft_scratch());
+                                                    h_first, skip_indexer || drafter_skip_indexer, draft_scratch());
                 };
                 if (use_mg) mg.pre_graph.launch(stream, emit_pre);
                 else emit_pre();
@@ -18438,7 +18539,7 @@ struct NanoRunner {
                                     dec_prof_active ? [&]() { prof_dec_mark(&dec_prof.draft_dense_ms); } : std::function<void()>{},
                                     dec_prof_active ? [&]() { prof_dec_mark(&dec_prof.draft_moe_ms); } : std::function<void()>{},
                                     dec_prof_active ? [&]() { prof_dec_mark(&dec_prof.draft_other_ms); } : std::function<void()>{},
-                                    skip_indexer, draft_scratch());
+                                    skip_indexer || drafter_skip_indexer, draft_scratch());
             // Advance KV and hidden state through copied inputs so a learned tail
             // conditions on the actual prefix. Only skip the copied output heads.
             if (k >= copied) argmax_draft_device(mtp_h_out.p, d_draft_ids.p + k);
@@ -19579,7 +19680,7 @@ inline int run_main(int argc, char **argv) {
     const bool decode_tp2_req = nano_launch::strict_flag("STRIX_NANO_DECODE_TP2",
         strix::envcfg::lookup_unrecorded("STRIX_NANO_DECODE_TP2"), false);
     const auto mtp = nano_launch::mtp_defaults(profile, concurrency, no_mtp, mtp_draft_set, mtp_draft);
-    if (mtp.discover && !pf_window_ring && mtp_path.empty())
+    if (mtp.discover && (!pf_window_ring || decode_tp2_req) && mtp_path.empty())
         mtp_path = discover_mtp_for_model(model_dir, shard_paths);
     if (!mtp_path.empty()) mtp_draft = mtp.depth_if_loaded;
     if (!use_external)
@@ -19694,8 +19795,8 @@ inline int run_main(int argc, char **argv) {
     if (pf_window_ring) {
         if (eff_ep_world != 2U)
             throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires a HIP EP2 build (--ep2-world 2)");
-        if (!mtp_path.empty())
-            throw std::invalid_argument("--mtp is not yet supported with STRIX_NANO_PF_WINDOW_RING=1");
+        if (!mtp_path.empty() && !decode_tp2_req)
+            throw std::invalid_argument("--mtp is not yet supported with STRIX_NANO_PF_WINDOW_RING=1 (ring + solo)");
         if (decode_tp2_req) {
             if (concurrency > 1U)
                 throw std::invalid_argument("multi-slot (--concurrency > 1) is not supported with STRIX_NANO_DECODE_TP2=1");
@@ -19752,6 +19853,7 @@ inline int run_main(int argc, char **argv) {
             runner.ep_graph_t8 = strix::envcfg::nano_ep2_graph_t8();
             runner.ep_route_filter = false;
             runner.decode_skip_indexer = true;
+            runner.drafter_skip_indexer = true;
             if (tp2_geom.tp2_gdp) tp2_geom.gdp_heads = set.cfg.gdp_heads / 2U;
             if (tp2_geom.tp2_attn) tp2_geom.attn_heads = set.cfg.attn_heads / 2U;
             if (tp2_geom.tp2_dense) tp2_geom.dense_inter = 12288U / 2U;
@@ -20942,8 +21044,8 @@ inline int run_main(int argc, char **argv) {
         pos = distinct_init_pos.front();
     } else {
         if (runner.prefill_mode == NanoRunner::PrefillMode::ring && prompt.size() > chunk) {
-            if (use_mtp)
-                throw std::invalid_argument("--mtp is not yet supported with STRIX_NANO_PF_WINDOW_RING=1");
+            if (use_mtp && runner.decode_mode != NanoRunner::DecodeMode::tp2)
+                throw std::invalid_argument("--mtp is not yet supported with STRIX_NANO_PF_WINDOW_RING=1 (ring + solo)");
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
             const std::string ring_spec = "nano-ring|L=" + std::to_string(set.cfg.n_layers) +
                                           "|H=" + std::to_string(set.cfg.hidden) +
@@ -20953,12 +21055,13 @@ inline int run_main(int argc, char **argv) {
                                           "|hfmt=" + head_fmt_name(head_fmt) +
                                           "|split_kv=" + std::to_string(verify_split_kv ? 1 : 0) +
                                           "|skip_idx=" + std::to_string(runner.skip_indexer ? 1 : 0) +
+                                          "|mtp=" + std::to_string(use_mtp ? 1 : 0) +
                                           "|W=" + std::to_string(chunk) +
                                           "|P=" + std::to_string(prompt.size());
             const std::uint64_t ring_id = strix::pair::layers::fnv(
                 strix::pair::layers::fnv(14695981039346656037ULL, ring_spec),
                 std::span<const std::uint32_t>(prompt.data(), prompt.size()));
-            const auto rs = runner.prefill_window_ring(prompt, chunk, ring_id);
+            const auto rs = runner.prefill_window_ring(prompt, chunk, ring_id, mtp_pre_norm, mtp_h_first);
             pos = static_cast<unsigned>(prompt.size());
             std::cout << "RING rank " << runner.ep_rank
                       << " windows_here=" << rs.windows_here
