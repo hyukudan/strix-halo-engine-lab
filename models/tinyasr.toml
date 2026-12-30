@@ -1,17 +1,20 @@
-# Host model specification for Telegram's TinyASR (`Zipformer2Transducer`).
+# Host model specification for Telegram's TinyASR (`Zipformer2Transducer`, `zipformer_v9a`).
+# Reference checkpoint: `en-es-it-pt` (4 languages; 75 languages total across 38 packs).
 # Descriptive contract and frontend/architecture metadata.
 # Companion pipeline components (referenced by metadata only; not bundled in this pack):
 #   - Silero VAD: voice activity gating for streaming endpointing / segmentation
-#   - tinylid:    75-language spoken language identification
-#   - tinypar:    punctuation, capitalization, and inverse text normalization / formatting
+#   - tinylid:    78-language spoken language identification (4-bit Whisper-tiny encoder)
+#   - tinypar:    paragraph splitting for long text (>300 chars; punctuation/capitalization come from ASR)
 
 schema = "strix-model/v1"
 name = "tinyasr"
 architecture = "Zipformer2Transducer"
 model_type = "tinyasr"
 family = "tinyasr"
-params_approx_m = 63
-num_languages = 75
+params_approx_m = 62
+num_languages = 4
+languages_total = 75
+packs_total = 38
 
 [frontend]
 sample_rate = 16000
@@ -23,15 +26,17 @@ window = "povey"
 low_freq_hz = 20.0
 high_freq_hz = 7600.0
 remove_dc_offset = true
-snip_edges = true
+snip_edges = false
 dither = 0.0
 
 [encoder]
 kind = "zipformer2"
 subsampling = "conv2d"
-subsampling_factor = 4
+subsampling_factor = 2
+output_downsampling_factor = 2
+pos_dim = 48
 num_stacks = 6
-num_encoder_layers = [2, 2, 3, 4, 3, 2]
+num_encoder_layers = [2, 2, 3, 3, 3, 2]
 downsampling_factor = [1, 2, 4, 8, 4, 2]
 encoder_dim = [192, 256, 384, 512, 384, 256]
 feedforward_dim = [512, 768, 1024, 1536, 1024, 768]
@@ -51,15 +56,18 @@ decoder_dim = 512
 joiner_dim = 512
 
 [vocab]
-vocab_size = 5000
+vocab_size = 4128
+shared_size = 32
+lang_size = 1024
 blank_id = 0
 sos_id = 1
 eos_id = 1
 unk_id = 2
 
 [streaming]
-chunk_frames = 32
-left_context_frames = 64
+# In 50 Hz encoder frames (320 ms chunk, 2.56 s left context).
+chunk_frames = 16
+left_context_frames = 128
 right_context_frames = 0
 second_pass_full_context = true
 
@@ -70,15 +78,17 @@ packs = ["fp32", "int4"]
 [packs.fp32]
 dtype = "fp32"
 format = "safetensors"
-notes = "Full-precision reference pack for CPU/GPU parity checks"
+notes = "Full-precision reference checkpoint (model.safetensors) for CPU/GPU parity checks"
 
 [packs.int4]
 dtype = "int4"
-format = "safetensors"
-notes = "Quantized INT4 pack for low-latency streaming and edge deployment"
+format = "tzf.gz"
+notes = "Quantized INT4 runtime pack (*.tzf.gz, symmetric group-64 FP16 scales) for low-latency deployment"
 
 [companion]
 vad = "silero-vad"
 language_id = "tinylid"
-formatting = "tinypar"
-languages_count = 75
+paragraph_splitter = "tinypar"
+languages_count = 4
+languages_total = 75
+packs_total = 38

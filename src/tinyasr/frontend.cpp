@@ -32,11 +32,57 @@ std::int16_t read_le_i16(const std::uint8_t* p) noexcept {
     return static_cast<std::int16_t>(read_le_u16(p));
 }
 
+std::int32_t read_le_i24(const std::uint8_t* p) noexcept {
+    std::uint32_t v = static_cast<std::uint32_t>(p[0]) |
+                      (static_cast<std::uint32_t>(p[1]) << 8) |
+                      (static_cast<std::uint32_t>(p[2]) << 16);
+    if (v & 0x00800000u) {
+        v |= 0xFF000000u;  // Sign-extend from bit 23.
+    }
+    return static_cast<std::int32_t>(v);
+}
+
+std::int32_t read_le_i32(const std::uint8_t* p) noexcept {
+    return static_cast<std::int32_t>(read_le_u32(p));
+}
+
 float read_le_f32(const std::uint8_t* p) noexcept {
     const std::uint32_t bits = read_le_u32(p);
     float v = 0.0f;
     std::memcpy(&v, &bits, sizeof(v));
     return v;
+}
+
+// Symmetric half-sample reflection index (Kaldi/Lhotse reflect padding: -1 -> 0, len -> len-1).
+// Exact O(1) for any len >= 1.
+std::size_t reflect_index(std::ptrdiff_t idx, std::size_t len) noexcept {
+    if (len <= 1) {
+        return 0;
+    }
+    const std::ptrdiff_t period = static_cast<std::ptrdiff_t>(2 * len);
+    std::ptrdiff_t r = idx % period;
+    if (r < 0) {
+        r += period;
+    }
+    if (r >= static_cast<std::ptrdiff_t>(len)) {
+        r = period - 1 - r;
+    }
+    return static_cast<std::size_t>(r);
+}
+
+// Modified Bessel function of the first kind, order 0 (for Kaiser window).
+double bessel_i0(double x) noexcept {
+    double sum = 1.0;
+    double term = 1.0;
+    const double half_x_sq = 0.25 * x * x;
+    for (int k = 1; k <= 30; ++k) {
+        term *= half_x_sq / (static_cast<double>(k) * static_cast<double>(k));
+        sum += term;
+        if (term <= sum * 1e-15) {
+            break;
+        }
+    }
+    return sum;
 }
 
 void append_le_u16(std::vector<std::uint8_t>& out, std::uint16_t v) {
@@ -132,15 +178,23 @@ bool load_wav_from_memory(const std::uint8_t* data, std::size_t size, AudioBuffe
     }
 
     const bool is_pcm16 = (audio_format == 1u && bits_per_sample == 16u);
+    const bool is_pcm24 = (audio_format == 1u && bits_per_sample == 24u);
+    const bool is_pcm32 = (audio_format == 1u && bits_per_sample == 32u);
     const bool is_f32 = (audio_format == 3u && bits_per_sample == 32u);
-    if (!is_pcm16 && !is_f32) {
-        set_error(error, "Unsupported WAV format (expected PCM 16-bit or IEEE float 32-bit)");
+    if (!is_pcm16 && !is_pcm24 && !is_pcm32 && !is_f32) {
+        set_error(error,
+                  "Unsupported WAV format (expected PCM 16/24/32-bit or IEEE float 32-bit; got format=" +
+                      std::to_string(audio_format) + ", bits=" + std::to_string(bits_per_sample) + ")");
         return false;
     }
 
-    const std::size_t bytes_per_sample = bits_per_sample / 8u;
+    const std::size_t bytes_per_sample = static_cast<std::size_t>(bits_per_sample) / 8u;
+    if (bytes_per_sample == 0) {
+        set_error(error, "Invalid WAV bits_per_sample");
+        return false;
+    }
     const std::size_t stride = (block_align > 0) ? block_align : (bytes_per_sample * num_channels);
-    if (stride < bytes_per_sample * num_channels) {
+    if (stride == 0 || stride < bytes_per_sample * num_channels) {
         set_error(error, "Invalid WAV block_align");
         return false;
     }
@@ -151,6 +205,8 @@ bool load_wav_from_memory(const std::uint8_t* data, std::size_t size, AudioBuffe
 
     const float inv_channels = 1.0f / static_cast<float>(num_channels);
     constexpr float kInvI16 = 1.0f / 32768.0f;
+    constexpr float kInvI24 = 1.0f / 8388608.0f;
+    constexpr double kInvI32 = 1.0 / 2147483648.0;
 
     for (std::size_t i = 0; i < num_frames; ++i) {
         const std::uint8_t* frame = pcm_ptr + i * stride;
@@ -159,6 +215,10 @@ bool load_wav_from_memory(const std::uint8_t* data, std::size_t size, AudioBuffe
             const std::uint8_t* sp = frame + ch * bytes_per_sample;
             if (is_pcm16) {
                 acc += static_cast<float>(read_le_i16(sp)) * kInvI16;
+            } else if (is_pcm24) {
+                acc += static_cast<float>(read_le_i24(sp)) * kInvI24;
+            } else if (is_pcm32) {
+                acc += static_cast<float>(static_cast<double>(read_le_i32(sp)) * kInvI32);
             } else {
                 acc += read_le_f32(sp);
             }
@@ -246,7 +306,7 @@ bool write_wav_pcm16_file(const std::string& path, const AudioBuffer& audio, std
     return true;
 }
 
-std::vector<float> resample_linear(const std::vector<float>& input, int src_rate, int dst_rate) {
+std::vector<float> resample_sinc(const std::vector<float>& input, int src_rate, int dst_rate) {
     if (input.empty() || src_rate <= 0 || dst_rate <= 0) {
         return {};
     }
@@ -254,28 +314,61 @@ std::vector<float> resample_linear(const std::vector<float>& input, int src_rate
         return input;
     }
 
-    const double ratio = static_cast<double>(src_rate) / static_cast<double>(dst_rate);
+    const double rate_ratio = static_cast<double>(dst_rate) / static_cast<double>(src_rate);
+    const double step = static_cast<double>(src_rate) / static_cast<double>(dst_rate);
     const std::size_t out_len = std::max<std::size_t>(
-        1, static_cast<std::size_t>(std::llround(static_cast<double>(input.size()) *
-                                                 static_cast<double>(dst_rate) /
-                                                 static_cast<double>(src_rate))));
+        1, static_cast<std::size_t>(std::llround(static_cast<double>(input.size()) * rate_ratio)));
 
+    // Kaiser-windowed sinc low-pass filter:
+    //   - Downsampling: cutoff at 0.90 * (dst_rate / src_rate) of src Nyquist (~7.2 kHz for 16 kHz dst)
+    //   - Upsampling:   cutoff at 0.90 of src Nyquist
+    //   - beta = 6.5 gives ~68 dB stopband attenuation to suppress aliasing into speech bands.
+    constexpr int kBaseHalfWidth = 24;
+    constexpr double kBeta = 6.5;
+    constexpr double kCutoffMargin = 0.90;
+
+    const double low_ratio = std::min(1.0, rate_ratio);
+    const double cutoff = kCutoffMargin * low_ratio;
+    const double radius = static_cast<double>(kBaseHalfWidth) / low_ratio;
+    const double inv_i0_beta = 1.0 / bessel_i0(kBeta);
+
+    const std::size_t n_in = input.size();
     std::vector<float> out(out_len);
-    const std::size_t max_idx = input.size() - 1;
+
     for (std::size_t i = 0; i < out_len; ++i) {
-        const double src_pos = static_cast<double>(i) * ratio;
-        const std::size_t i0 = std::min(static_cast<std::size_t>(src_pos), max_idx);
-        const std::size_t i1 = std::min(i0 + 1, max_idx);
-        const float frac = static_cast<float>(src_pos - static_cast<double>(i0));
-        out[i] = input[i0] + frac * (input[i1] - input[i0]);
+        const double src_pos = static_cast<double>(i) * step;
+        const std::ptrdiff_t k_min = static_cast<std::ptrdiff_t>(std::floor(src_pos - radius));
+        const std::ptrdiff_t k_max = static_cast<std::ptrdiff_t>(std::ceil(src_pos + radius));
+
+        double acc = 0.0;
+        double wsum = 0.0;
+        for (std::ptrdiff_t k = k_min; k <= k_max; ++k) {
+            const double x = src_pos - static_cast<double>(k);
+            const double u = x / radius;
+            if (std::fabs(u) >= 1.0) {
+                continue;
+            }
+            const double t = x * cutoff;
+            const double sinc_val = (std::fabs(t) < 1e-12) ? 1.0 : (std::sin(kPi * t) / (kPi * t));
+            const double win = bessel_i0(kBeta * std::sqrt(std::max(0.0, 1.0 - u * u))) * inv_i0_beta;
+            const double w = sinc_val * win;
+            const std::size_t idx = reflect_index(k, n_in);
+            acc += static_cast<double>(input[idx]) * w;
+            wsum += w;
+        }
+        out[i] = (wsum > 0.0) ? static_cast<float>(acc / wsum) : 0.0f;
     }
     return out;
+}
+
+std::vector<float> resample_linear(const std::vector<float>& input, int src_rate, int dst_rate) {
+    return resample_sinc(input, src_rate, dst_rate);
 }
 
 AudioBuffer resample_to_16k(const AudioBuffer& input) {
     AudioBuffer out;
     out.sample_rate = 16000;
-    out.samples = resample_linear(input.samples, input.sample_rate, 16000);
+    out.samples = resample_sinc(input.samples, input.sample_rate, 16000);
     return out;
 }
 
@@ -308,6 +401,10 @@ FbankExtractor::FbankExtractor(const FrontendConfig& config)
     init_window();
     init_fft();
     init_mel_banks();
+    scratch_windowed_.resize(static_cast<std::size_t>(frame_length_), 0.0f);
+    scratch_real_.resize(static_cast<std::size_t>(fft_size_), 0.0f);
+    scratch_imag_.resize(static_cast<std::size_t>(fft_size_), 0.0f);
+    scratch_power_.resize(static_cast<std::size_t>(fft_size_ / 2 + 1), 0.0f);
 }
 
 void FbankExtractor::init_window() {
@@ -430,6 +527,13 @@ void FbankExtractor::fft_radix2(std::vector<float>& real, std::vector<float>& im
 }
 
 std::size_t FbankExtractor::num_frames(std::size_t num_samples) const noexcept {
+    if (num_samples == 0) {
+        return 0;
+    }
+    if (!config_.snip_edges) {
+        return (num_samples + static_cast<std::size_t>(frame_shift_) / 2u) /
+               static_cast<std::size_t>(frame_shift_);
+    }
     if (num_samples < static_cast<std::size_t>(frame_length_)) {
         return 0;
     }
@@ -437,7 +541,6 @@ std::size_t FbankExtractor::num_frames(std::size_t num_samples) const noexcept {
 }
 
 void FbankExtractor::compute_frame(const float* frame_samples, float* out_mel) const {
-    std::vector<float> windowed(static_cast<std::size_t>(frame_length_));
     float mean = 0.0f;
     if (config_.remove_dc_offset) {
         double sum = 0.0;
@@ -447,42 +550,42 @@ void FbankExtractor::compute_frame(const float* frame_samples, float* out_mel) c
         mean = static_cast<float>(sum / static_cast<double>(frame_length_));
     }
 
-    // Copy + DC removal.
+    // Copy + DC removal into preallocated scratch buffer (zero heap allocations).
     for (int i = 0; i < frame_length_; ++i) {
-        windowed[static_cast<std::size_t>(i)] = frame_samples[i] - mean;
+        scratch_windowed_[static_cast<std::size_t>(i)] = frame_samples[i] - mean;
     }
 
     // Pre-emphasis (in-place from back to front).
     if (config_.preemph > 0.0f) {
         for (int i = frame_length_ - 1; i > 0; --i) {
-            windowed[static_cast<std::size_t>(i)] -=
-                config_.preemph * windowed[static_cast<std::size_t>(i - 1)];
+            scratch_windowed_[static_cast<std::size_t>(i)] -=
+                config_.preemph * scratch_windowed_[static_cast<std::size_t>(i - 1)];
         }
-        windowed[0] -= config_.preemph * windowed[0];
+        scratch_windowed_[0] -= config_.preemph * scratch_windowed_[0];
     }
 
     // Windowing + zero-pad to fft_size_.
-    std::vector<float> real(static_cast<std::size_t>(fft_size_), 0.0f);
-    std::vector<float> imag(static_cast<std::size_t>(fft_size_), 0.0f);
     for (int i = 0; i < frame_length_; ++i) {
-        real[static_cast<std::size_t>(i)] = windowed[static_cast<std::size_t>(i)] * window_[static_cast<std::size_t>(i)];
+        scratch_real_[static_cast<std::size_t>(i)] =
+            scratch_windowed_[static_cast<std::size_t>(i)] * window_[static_cast<std::size_t>(i)];
     }
+    std::fill(scratch_real_.begin() + frame_length_, scratch_real_.end(), 0.0f);
+    std::fill(scratch_imag_.begin(), scratch_imag_.end(), 0.0f);
 
-    fft_radix2(real, imag);
+    fft_radix2(scratch_real_, scratch_imag_);
 
     const int num_fft_bins = fft_size_ / 2 + 1;
-    std::vector<float> power(static_cast<std::size_t>(num_fft_bins));
     for (int k = 0; k < num_fft_bins; ++k) {
-        const float re = real[static_cast<std::size_t>(k)];
-        const float im = imag[static_cast<std::size_t>(k)];
-        power[static_cast<std::size_t>(k)] = re * re + im * im;
+        const float re = scratch_real_[static_cast<std::size_t>(k)];
+        const float im = scratch_imag_[static_cast<std::size_t>(k)];
+        scratch_power_[static_cast<std::size_t>(k)] = re * re + im * im;
     }
 
     for (int bin = 0; bin < config_.n_mels; ++bin) {
         const SparseMelFilter& f = mel_filters_[static_cast<std::size_t>(bin)];
         float energy = 0.0f;
         for (std::size_t j = 0; j < f.weights.size(); ++j) {
-            energy += f.weights[j] * power[static_cast<std::size_t>(f.offset) + j];
+            energy += f.weights[j] * scratch_power_[static_cast<std::size_t>(f.offset) + j];
         }
         out_mel[bin] = std::log(std::max(energy, config_.eps));
     }
@@ -494,33 +597,100 @@ std::vector<float> FbankExtractor::compute_features(const float* samples, std::s
         return {};
     }
     std::vector<float> out(frames * static_cast<std::size_t>(config_.n_mels));
-    for (std::size_t f = 0; f < frames; ++f) {
-        const float* frame_ptr = samples + f * static_cast<std::size_t>(frame_shift_);
-        float* dst = out.data() + f * static_cast<std::size_t>(config_.n_mels);
-        compute_frame(frame_ptr, dst);
+    if (config_.snip_edges) {
+        for (std::size_t f = 0; f < frames; ++f) {
+            const float* frame_ptr = samples + f * static_cast<std::size_t>(frame_shift_);
+            float* dst = out.data() + f * static_cast<std::size_t>(config_.n_mels);
+            compute_frame(frame_ptr, dst);
+        }
+    } else {
+        const std::ptrdiff_t pad_left =
+            static_cast<std::ptrdiff_t>((frame_length_ - frame_shift_) / 2);
+        std::vector<float> frame_buf(static_cast<std::size_t>(frame_length_));
+        for (std::size_t f = 0; f < frames; ++f) {
+            const std::ptrdiff_t start = static_cast<std::ptrdiff_t>(f * static_cast<std::size_t>(frame_shift_)) - pad_left;
+            if (start >= 0 && static_cast<std::size_t>(start + frame_length_) <= num_samples) {
+                compute_frame(samples + start, out.data() + f * static_cast<std::size_t>(config_.n_mels));
+            } else {
+                for (int i = 0; i < frame_length_; ++i) {
+                    frame_buf[static_cast<std::size_t>(i)] = samples[reflect_index(start + i, num_samples)];
+                }
+                compute_frame(frame_buf.data(), out.data() + f * static_cast<std::size_t>(config_.n_mels));
+            }
+        }
     }
     return out;
 }
 
 StreamingFbank::StreamingFbank(const FrontendConfig& config)
-    : extractor_(config) {}
+    : extractor_(config),
+      frame_scratch_(static_cast<std::size_t>(extractor_.frame_length_samples()), 0.0f) {}
+
+std::size_t StreamingFbank::pad_left() const noexcept {
+    if (extractor_.config().snip_edges) {
+        return 0;
+    }
+    const int diff = extractor_.frame_length_samples() - extractor_.frame_shift_samples();
+    return diff > 0 ? static_cast<std::size_t>(diff / 2) : 0;
+}
+
+void StreamingFbank::compact_buffer() {
+    if (buffer_.empty()) {
+        return;
+    }
+    const std::size_t shift = static_cast<std::size_t>(extractor_.frame_shift_samples());
+    const std::size_t frame_len = static_cast<std::size_t>(extractor_.frame_length_samples());
+    const std::size_t pl = pad_left();
+    const std::size_t total = base_sample_idx_ + buffer_.size();
+
+    const std::size_t next_raw_start = next_frame_ * shift;
+    std::size_t keep_from = (next_raw_start > pl) ? (next_raw_start - pl) : 0;
+    // When snip_edges=false, retain the trailing frame_len samples so end-of-stream
+    // reflection in flush_frames() always has its mirrored indices in buffer_.
+    if (!extractor_.config().snip_edges && total > frame_len) {
+        keep_from = std::min(keep_from, total - frame_len);
+    } else if (!extractor_.config().snip_edges) {
+        keep_from = 0;
+    }
+    if (keep_from > base_sample_idx_ + 4096) {
+        const std::size_t drop = keep_from - base_sample_idx_;
+        buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(drop));
+        base_sample_idx_ = keep_from;
+    }
+}
 
 void StreamingFbank::accept_waveform(const float* samples, std::size_t num_samples) {
     if (!samples || num_samples == 0) {
         return;
     }
-    if (read_pos_ > 0 && read_pos_ >= 4096) {
-        buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(read_pos_));
-        read_pos_ = 0;
-    }
+    compact_buffer();
     buffer_.insert(buffer_.end(), samples, samples + num_samples);
 }
 
 std::size_t StreamingFbank::num_frames_ready() const noexcept {
-    if (read_pos_ >= buffer_.size()) {
+    const std::size_t total = base_sample_idx_ + buffer_.size();
+    if (total == 0) {
         return 0;
     }
-    return extractor_.num_frames(buffer_.size() - read_pos_);
+    const std::size_t shift = static_cast<std::size_t>(extractor_.frame_shift_samples());
+    const std::size_t frame_len = static_cast<std::size_t>(extractor_.frame_length_samples());
+    if (finished_) {
+        const std::size_t max_frames = extractor_.num_frames(total);
+        return max_frames > next_frame_ ? (max_frames - next_frame_) : 0;
+    }
+    if (extractor_.config().snip_edges) {
+        const std::size_t max_frames = extractor_.num_frames(total);
+        return max_frames > next_frame_ ? (max_frames - next_frame_) : 0;
+    }
+    // snip_edges=false: a frame is ready before flush once its right edge does not
+    // require right-edge reflection (and left-edge reflection indices are available).
+    const std::size_t pl = pad_left();
+    const std::size_t right_extent = frame_len - pl;
+    if (total < right_extent || total < pl) {
+        return 0;
+    }
+    const std::size_t max_frames = 1 + (total - right_extent) / shift;
+    return max_frames > next_frame_ ? (max_frames - next_frame_) : 0;
 }
 
 std::size_t StreamingFbank::drain_frames(std::vector<float>& out, std::size_t max_frames) {
@@ -531,24 +701,42 @@ std::size_t StreamingFbank::drain_frames(std::vector<float>& out, std::size_t ma
     const std::size_t n_frames = (max_frames == 0) ? ready : std::min(ready, max_frames);
     const std::size_t n_mels = static_cast<std::size_t>(extractor_.n_mels());
     const std::size_t shift = static_cast<std::size_t>(extractor_.frame_shift_samples());
+    const std::size_t frame_len = static_cast<std::size_t>(extractor_.frame_length_samples());
+    const std::ptrdiff_t pl = static_cast<std::ptrdiff_t>(pad_left());
+    const std::size_t total = base_sample_idx_ + buffer_.size();
     const std::size_t base = out.size();
     out.resize(base + n_frames * n_mels);
 
     for (std::size_t i = 0; i < n_frames; ++i) {
-        const float* frame_ptr = buffer_.data() + read_pos_ + i * shift;
+        const std::size_t f = next_frame_ + i;
+        const std::ptrdiff_t start = static_cast<std::ptrdiff_t>(f * shift) - pl;
         float* dst = out.data() + base + i * n_mels;
-        extractor_.compute_frame(frame_ptr, dst);
+        if (start >= static_cast<std::ptrdiff_t>(base_sample_idx_) &&
+            static_cast<std::size_t>(start) + frame_len <= total) {
+            const float* frame_ptr = buffer_.data() + (static_cast<std::size_t>(start) - base_sample_idx_);
+            extractor_.compute_frame(frame_ptr, dst);
+        } else {
+            for (std::size_t j = 0; j < frame_len; ++j) {
+                const std::size_t g_idx = reflect_index(start + static_cast<std::ptrdiff_t>(j), total);
+                frame_scratch_[j] = buffer_[g_idx - base_sample_idx_];
+            }
+            extractor_.compute_frame(frame_scratch_.data(), dst);
+        }
     }
-    read_pos_ += n_frames * shift;
-    if (read_pos_ > buffer_.size()) {
-        read_pos_ = buffer_.size();
-    }
+    next_frame_ += n_frames;
     return n_frames;
+}
+
+std::size_t StreamingFbank::flush_frames(std::vector<float>& out) {
+    finished_ = true;
+    return drain_frames(out, 0);
 }
 
 void StreamingFbank::reset() noexcept {
     buffer_.clear();
-    read_pos_ = 0;
+    base_sample_idx_ = 0;
+    next_frame_ = 0;
+    finished_ = false;
 }
 
 std::vector<VadSegment> detect_speech_segments(
