@@ -66,7 +66,7 @@ std::string legacy_serve_route_notice(const Backend& backend, std::size_t slots)
     const auto* kind = id.find("backend");
     const std::string_view name =
         kind && kind->is_string() ? std::string_view(kind->as_string()) : std::string_view{};
-    if (name != "gfx1151-device" && !name.ends_with("-device")) return {};
+    if (!name.ends_with("-device")) return {};
     return "strix-gemma4-serve: HIP " + std::string(name) + " uses legacy SessionEngine/Coordinator (" +
            std::to_string(slots) +
            " slots; packed serve path is CUDA-only because CohortSlots bypasses DevicePrefill many-row prefill, "

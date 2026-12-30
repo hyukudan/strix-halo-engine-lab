@@ -1823,8 +1823,13 @@ struct GgufSet {
                 cfg.hidden = unsigned(gguf_io::read_uint_val(f, vt));
             else if (key == "nemochonk.vocab_size")
                 cfg.vocab = unsigned(gguf_io::read_uint_val(f, vt));
-            else if (key == "nemochonk.hyper_connection.count")
+            else if (key == "nemochonk.hyper_connection.count") {
                 cfg.hc_count = unsigned(gguf_io::read_uint_val(f, vt));
+                if (!strix::core::hc_write_lanes_supported(cfg.hc_count))
+                    throw std::runtime_error(
+                        "invalid nemochonk.hyper_connection.count=" + std::to_string(cfg.hc_count) +
+                        " (supported range 1.." + std::to_string(strix::core::kHcWriteMaxLanes) + ") in " + path);
+            }
             else if (key == "nemochonk.attention.head_count")
                 cfg.attn_heads = unsigned(gguf_io::read_uint_val(f, vt));
             else if (key == "nemochonk.attention.key_length")
@@ -6903,6 +6908,7 @@ __global__ void hc_read_batch_kernel(const float *__restrict__ lanes_b, const fl
 }
 
 using strix::core::hc_write_blocks;
+using strix::core::hc_write_checked_blocks;
 using strix::core::hc_write_add_batch_kernel;
 
 __global__ void embed_replicate_device_kernel(const std::uint16_t *__restrict__ emb,
@@ -13788,7 +13794,7 @@ struct NanoRunner {
                     pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
                     pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps);
             } else
-            hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), 1), 256, 0, stream>>>(
+            hc_write_add_batch_kernel<<<dim3(hc_write_checked_blocks(cfg.hidden, cfg.hc_count), 1), 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"), pf.y->p,
                 nullptr, cfg.hidden, cfg.hc_count);
             prof_dec_mark(&dec_prof.hc_write_ms);
@@ -14438,7 +14444,7 @@ struct NanoRunner {
                 pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps);
 #endif
         } else
-        hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
+        hc_write_add_batch_kernel<<<dim3(hc_write_checked_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
             pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"), pf.y->p,
             nullptr, cfg.hidden, cfg.hc_count);
         pf_prof.gdp_out_ms += prof_mark();
@@ -14846,7 +14852,7 @@ struct NanoRunner {
                 pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps);
 #endif
         } else
-        hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
+        hc_write_add_batch_kernel<<<dim3(hc_write_checked_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
             pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"), pf.y->p,
             nullptr, cfg.hidden, cfg.hc_count);
         pf_prof.attn_out_ms += prof_mark();
@@ -14955,7 +14961,7 @@ struct NanoRunner {
                 pf.y->p, nullptr, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
                 cfg.hidden, cfg.hc_count, cfg.rms_eps, hc_one_barrier);
         } else {
-            hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
+            hc_write_add_batch_kernel<<<dim3(hc_write_checked_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"), pf.y->p,
                 nullptr, cfg.hidden, cfg.hc_count);
         }
@@ -15010,7 +15016,7 @@ struct NanoRunner {
                 up, pf.shexp_out->p, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
                 cfg.hidden, cfg.hc_count, cfg.rms_eps, hc_one_barrier);
         } else {
-            hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
+            hc_write_add_batch_kernel<<<dim3(hc_write_checked_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
                 up, pf.shexp_out->p, cfg.hidden, cfg.hc_count);
         }

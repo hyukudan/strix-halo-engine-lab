@@ -164,18 +164,28 @@ int main(int argc, char** argv) try {
     const std::uint32_t resolved_rm = (parsed_rm > 0L) ? static_cast<std::uint32_t>(parsed_rm) : 8U;
     const long parsed_tile = (env_tile && env_tile[0] != '\0') ? std::strtol(env_tile, nullptr, 10) : 0L;
     const int resolved_tile = (parsed_tile == 1L || parsed_tile == 2L) ? static_cast<int>(parsed_tile) : 0;
+    const bool prof = (env_prof && env_prof[0] == '1' && env_prof[1] == '\0');
     std::cout << "{\"width\":" << a.width << ",\"height\":" << a.height
               << ",\"text_len\":" << a.text_len << ",\"packed_tokens\":" << L.seq_len
               << ",\"steps\":6,\"cfg\":false"
-              << ",\"prof\":" << ((env_prof && env_prof[0] == '1' && env_prof[1] == '\0') ? "true" : "false")
+              << ",\"prof\":" << (prof ? "true" : "false")
               << ",\"raster_m\":" << resolved_rm
               << ",\"gemm_tile\":" << resolved_tile
               << "}\n";
-    const bool fuse_residual = strix::envcfg::h3_fuse_residual();
+    const bool fuse_residual_requested = strix::envcfg::h3_fuse_residual();
+    const bool fuse_residual = fuse_residual_requested && !prof && resolved_tile == 0;
+    const char* fuse_residual_reason =
+        !fuse_residual_requested ? nullptr
+        : resolved_tile != 0     ? "gemm_tile_mode"
+        : prof                   ? "prof"
+                                 : nullptr;
     std::cout << "{\"conditioning\":\"" << (a.synthetic ? "synthetic-benchmark" : "h3te-v1-bf16")
               << "\",\"device_euler\":" << (route.device_euler ? "true" : "false")
               << ",\"vae_residual_rms\":" << (route.residual_rms ? "true" : "false")
-              << ",\"fuse_residual\":" << (fuse_residual ? "true" : "false") << "}\n";
+              << ",\"fuse_residual\":" << (fuse_residual ? "true" : "false");
+    if (fuse_residual_reason)
+        std::cout << ",\"fuse_residual_reason\":\"" << fuse_residual_reason << "\"";
+    std::cout << "}\n";
 
     // 1. Load DiT weights onto GPU 0
     const auto t_load0 = std::chrono::steady_clock::now();

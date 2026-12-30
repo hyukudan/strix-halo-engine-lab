@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <stdexcept>
+#include <string>
 
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
@@ -20,6 +22,15 @@ inline constexpr unsigned hc_write_blocks(unsigned H, unsigned n_lanes) noexcept
     if (!hc_write_lanes_supported(n_lanes)) return 0U;
     if (n_lanes == 3U && (H & 3U) == 0U) return ((H >> 2U) + 255U) / 256U;
     return (H + 255U) / 256U;
+}
+
+inline unsigned hc_write_checked_blocks(unsigned H, unsigned n_lanes) {
+    if (!hc_write_lanes_supported(n_lanes)) {
+        throw std::invalid_argument(
+            "hc_write: n_lanes=" + std::to_string(n_lanes) + " out of supported range [1, " +
+            std::to_string(kHcWriteMaxLanes) + "]");
+    }
+    return hc_write_blocks(H, n_lanes);
 }
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
