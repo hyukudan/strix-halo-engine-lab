@@ -115,8 +115,8 @@ private:
 
 class NanoHttpEngine final : public sv::GenerationEngine {
 public:
-    NanoHttpEngine(gn::NanoRunner& runner, std::uint64_t context_tokens, std::uint32_t eos_id)
-        : runner_(runner), context_(context_tokens), eos_id_(eos_id) {}
+    NanoHttpEngine(gn::NanoRunner& runner, std::uint64_t context_tokens, std::uint32_t eos_id, unsigned copy_max = 0U)
+        : runner_(runner), context_(context_tokens), eos_id_(eos_id), copy_max_(copy_max) {}
 
     sv::GenerationStats generate(sv::GenerationJob& job) override {
         if (failed_.load(std::memory_order_acquire)) {
@@ -139,7 +139,7 @@ public:
             const auto t_start = Clock::now();
             runner_.reset_recurrent_state();
 
-            const bool copy = runner_.mtp_drafter && strix::envcfg::nano_copy_ngram();
+            const bool copy = runner_.mtp_drafter && strix::envcfg::nano_copy_ngram(1U);
             strix::lookup::HistoryCopyRing history;
             if (copy) history.append(job.prompt);
             unsigned pos = 0U;
@@ -193,14 +193,26 @@ public:
             while (stats.finish == "length" && stats.generated_tokens < job.max_tokens && pos < context_) {
                 ++stats.cycles;
                 if (runner_.mtp_drafter && context_ - pos >= 2U && job.max_tokens - stats.generated_tokens >= 2U) {
-                    unsigned target[2];
-                    const bool accepted = verify_one(pos, next_id, target, copy ? &history : nullptr);
-                    if (copy && accepted) history.append(target[0]);
-                    ++pos;
-                    emit(target[0]);
-                    if (accepted && stats.finish == "length") {
+                    const unsigned remaining = static_cast<unsigned>(
+                        std::min<std::uint64_t>(job.max_tokens - stats.generated_tokens, context_ - pos));
+                    const unsigned max_copy_k = (copy && copy_max_) ? std::min(copy_max_, remaining - 1U) : 0U;
+                    const auto proposal = (copy && max_copy_k)
+                        ? strix::lookup::propose_history_copy(history, next_id, max_copy_k)
+                        : strix::lookup::HistoryCopyProposal{};
+                    const unsigned K = proposal.count ? proposal.count : 1U;
+                    unsigned draft[strix::lookup::max_draft];
+                    unsigned target[strix::lookup::max_draft + 1U];
+                    const unsigned accepted = verify_round(
+                        pos, next_id, K, draft, target, copy ? &history : nullptr,
+                        proposal.count ? &proposal : nullptr);
+                    for (unsigned i = 0U; i < accepted && stats.finish == "length"; ++i) {
+                        if (copy) history.append(draft[i]);
                         ++pos;
-                        emit(target[1]);
+                        emit(draft[i]);
+                    }
+                    if (stats.finish == "length" && stats.generated_tokens < job.max_tokens && pos < context_) {
+                        ++pos;
+                        emit(target[accepted]);
                     }
                     continue;
                 }
@@ -240,11 +252,14 @@ public:
     [[nodiscard]] bool failed() const noexcept { return failed_.load(std::memory_order_acquire); }
 
 private:
-    bool verify_one(unsigned pos, unsigned token, unsigned (&target)[2],
-                    strix::lookup::HistoryCopyRing* history) {
+    unsigned verify_round(unsigned pos, unsigned token, unsigned K,
+                          unsigned (&draft)[strix::lookup::max_draft],
+                          unsigned (&target)[strix::lookup::max_draft + 1U],
+                          strix::lookup::HistoryCopyRing* history,
+                          const strix::lookup::HistoryCopyProposal* candidate) {
         auto& r = runner_;
         const unsigned prev = pos - 1U;
-        unsigned draft, bad;
+        unsigned bad = 0U;
         auto upload = [&](unsigned* dst, const unsigned& value) {
             gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(dst, &value, sizeof(unsigned),
                        STRIX_NANO_SERVE_API(MemcpyHostToDevice), r.stream));
@@ -255,25 +270,31 @@ private:
         };
         upload(r.d_token_id.p, token);
         upload(r.d_pos.p, prev);
-        if (!history || !r.try_history_copy(*history, token, 1U, false)) {
-            auto round = [&]() { r.mtp_round_body(1U, false); };
-            if (r.use_graph) r.mtp_graphs[1].launch(r.stream, round);
+        const bool copied = history && r.try_history_copy(*history, token, K, false, candidate);
+        if (!copied) {
+            auto round = [&]() { r.mtp_round_body(K, false); };
+            if (r.use_graph) r.mtp_graphs[K].launch(r.stream, round);
             else round();
         }
-        download(&draft, r.d_draft_ids.p, sizeof(draft));
-        download(target, r.d_batch_best_id.p, sizeof(target));
+        download(draft, r.d_draft_ids.p, K * sizeof(unsigned));
+        download(target, r.d_batch_best_id.p, (K + 1U) * sizeof(unsigned));
         download(&bad, r.bad_flag.p, sizeof(bad));
         gpu::check(STRIX_NANO_SERVE_API(StreamSynchronize)(r.stream));
         if (bad) throw std::runtime_error("non-finite logits during MTP verify");
 
-        const bool accepted = draft == target[0];
-        if (!accepted) r.restore_gdp_snap(0U);
-        else {
+        unsigned accepted = 0U;
+        while (accepted < K && draft[accepted] == target[accepted]) ++accepted;
+        if (accepted < K) r.restore_gdp_snap(accepted);
+        if (candidate) {
+            r.warm_verified_copy(accepted, r.pf.h_all->p, false);
+        } else if (accepted == K) {
             // The accepted draft also needs a KV entry before the next round.
-            upload(r.d_pos.p, pos);
-            r.warm_mtp_kv_batch(1U, r.pf.d_tok_ids->p + 1U, r.pf.h_all->p, r.d_pos.p, false);
+            upload(r.d_pos.p, pos + K - 1U);
+            r.warm_mtp_kv_batch(1U, r.pf.d_tok_ids->p + K,
+                                r.pf.h_all->p + std::size_t(K - 1U) * r.cfg.hidden,
+                                r.d_pos.p, false);
         }
-        const float* h = r.pf.h_all->p + (accepted ? r.cfg.hidden : 0U);
+        const float* h = r.pf.h_all->p + std::size_t(accepted) * r.cfg.hidden;
         gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(r.mtp_prev_h.p, h, r.cfg.hidden * sizeof(float),
                    STRIX_NANO_SERVE_API(MemcpyDeviceToDevice), r.stream));
         return accepted;
@@ -282,6 +303,7 @@ private:
     gn::NanoRunner& runner_;
     std::uint64_t context_;
     std::uint32_t eos_id_;
+    unsigned copy_max_;
     std::atomic<bool> failed_{false};
 };
 
@@ -478,37 +500,117 @@ int run(int argc, char** argv) {
     if (!set.all_intact()) throw std::runtime_error("GGUF shard bounds check failed");
 
     gn::NanoRunner runner(set.cfg, opts.ctx, opts.use_graph, /*max_batch=*/std::max(16U, opts.slots));
+    runner.local_gdp_heads = set.cfg.gdp_heads;
+    runner.local_attn_heads = set.cfg.attn_heads;
     runner.prefill_chunk = std::max(1U, opts.prefill_chunk);
+    const unsigned copy_max = (opts.slots == 1U && !opts.mtp_path.empty() && strix::envcfg::nano_copy_ngram(1U))
+        ? strix::envcfg::number<unsigned>("STRIX_NANO_COPY_MAX", 7U, 0U, strix::lookup::max_draft)
+        : 0U;
+    const unsigned mtp_draft_cap = opts.mtp_path.empty() ? 0U : std::max(1U, copy_max);
+    const char* rot_raw = strix::envcfg::lookup_unrecorded("STRIX_NANO_SCREEN_HEAD_ROT");
+    const bool rot_explicit = (rot_raw != nullptr && rot_raw[0] != '\0');
+    bool rotate_head = false;
+    if (rot_explicit) {
+        rotate_head = strix::envcfg::flag("STRIX_NANO_SCREEN_HEAD_ROT", false, strix::EnvFlagMatch::exact);
+        if (rotate_head &&
+            !gn::NanoScreenHead::admits_rotation(opts.profile, opts.slots, opts.head_fmt == gn::HeadFmt::IU4,
+                                                 /*use_external=*/false, mtp_draft_cap)) {
+            throw std::invalid_argument("Rotated head requires TURBO single-request IU4 AR or native MTP K=1..7");
+        }
+    }
 #ifdef __HIPCC__
+    runner.route_combine_fast = opts.profile == "turbo" && set.cfg.experts == 512U && set.cfg.top_k == 10U &&
+                                set.cfg.latent == 768U && strix::envcfg::flag("STRIX_NANO_ROUTE_COMBINE_FAST", true) &&
+                                gn::gfx1151_wave32();
     // Match HIP CLI dispatch before scratch sizing and graph capture.
     // The enabled() helpers still honor explicit environment overrides.
+    if (opts.profile == "turbo" && gn::is_gfx1151_wave32()) {
+        // W13-208 L1P_SIG verified TURBO prefill defaults (all opt-out via =0).
+        gn::dense_iu4a4_turbo_default() = (opts.dense_fmt == gn::DenseFmt::IU4);
+        gn::gdp_direct_pf_turbo_default() = true;
+        gn::gdp6_epilogue_turbo_default() = true;
+        gn::gdp_xconv_fp16_turbo_default() = true;
+        gn::gdp_qkv_fp16_turbo_default() = gn::dense_iu4a4_enabled() &&
+            gn::gdp6_epilogue_enabled() && gn::gdp_direct_pf_enabled();
+    }
     gn::t8_q8_1_turbo_default() = opts.profile == "turbo";
     gn::moe_q8_1_turbo_default() = opts.profile == "turbo";
     hipDeviceProp_t prop{};
     gpu::check(STRIX_NANO_SERVE_API(GetDeviceProperties)(&prop, opts.device));
     runner.init_q8_fast(opts.profile, opts.dense_fmt, prop);
+    if (opts.profile == "turbo") {
+        // Resolve once before capture. 1 selects the two-wave trial, 8 the wider CTA (default on gfx1151 TURBO).
+        const int mode = strix::envcfg::choice("STRIX_NANO_SHARED_DOWN_FAST", {"0", "1", "2", "8"},
+                                               gn::is_gfx1151_wave32() ? 3 : 0);
+        const bool sparse = strix::envcfg::flag("STRIX_NANO_SHARED_DOWN_SPARSE", false);
+        if (strix::envcfg::flag("STRIX_NANO_SHARED_DOWN_COL", false)) {
+            if (!gn::is_gfx1151_wave32() || opts.dense_fmt != gn::DenseFmt::IU4 || runner.local_shexp_inter != 4096U)
+                throw std::invalid_argument("shared down column mode requires gfx1151 Wave32, IU4 and local K=4096");
+            runner.shared_down_mode = gn::NanoRunner::DownMode::column;
+        } else if ((sparse || mode) && gn::is_gfx1151_wave32()) {
+            using Down = strix::core::iu4_retile::K4096Mode;
+            runner.shared_down_mode = sparse ? Down::sparse : (mode == 3 ? Down::eight : Down::two);
+        }
+    }
 #endif
 
     runner.split_kv_enabled = nano_launch::split_kv(
         opts.profile, strix::envcfg::lookup_unrecorded("STRIX_NANO_SPLIT_KV"),
         opts.profile == "exact" && gn::wmma_decode_enabled());
-    if (gn::dense_iu4a4_enabled()) {
-        throw std::invalid_argument(
-            "STRIX_NANO_DENSE_IU4A4 is not supported by hip_nemochonk_nano_serve "
-            "(HTTP worker does not call build_all_a4w4_dense); unset it or set STRIX_NANO_DENSE_IU4A4=0");
+    const bool beta_alpha_a4_default = (opts.profile == "turbo") && gn::dense_iu4a4_enabled();
+    const bool beta_alpha_a4 = strix::envcfg::nano_gdp_beta_alpha_a4(beta_alpha_a4_default);
+    if (beta_alpha_a4 && (opts.profile == "exact" || !gn::dense_iu4a4_enabled())) {
+        throw std::invalid_argument("STRIX_NANO_GDP_BETA_ALPHA_A4=1 requires fast/turbo and STRIX_NANO_DENSE_IU4A4=1");
     }
+    if (gn::dense_iu4a4_enabled() && opts.dense_fmt != gn::DenseFmt::IU4) {
+        throw std::runtime_error("STRIX_NANO_DENSE_IU4A4=1 requires --dense-fmt iu4");
+    }
+#ifdef __HIPCC__
+    if (gn::gdp_qkv_fp16_enabled() && (opts.profile == "exact" || !gn::dense_iu4a4_enabled() ||
+                                       !gn::gdp6_epilogue_enabled() || !gn::gdp_direct_pf_enabled())) {
+        throw std::invalid_argument("STRIX_NANO_GDP_QKV_FP16=1 requires fast/turbo, STRIX_NANO_DENSE_IU4A4=1, "
+                                    "STRIX_NANO_GDP6_EPILOGUE=1 and STRIX_NANO_GDP_DIRECT_PF=1");
+    }
+#endif
     if (gn::bf16_band128_enabled()) {
         throw std::invalid_argument(
             "STRIX_NANO_BF16_BAND128 is not supported by hip_nemochonk_nano_serve "
             "(HTTP worker does not call pack_all_dense_bf16_band128); unset it or set STRIX_NANO_BF16_BAND128=0");
     }
 
-    const bool force_indexer = (strix::envcfg::lookup_unrecorded("STRIX_NANO_INDEXER_FORCE") != nullptr);
-    runner.skip_indexer = !force_indexer && (opts.ctx <= set.cfg.idx_top_k);
+    const bool keep_dead_indexer = (strix::envcfg::lookup_unrecorded("STRIX_NANO_KEEP_DEAD_INDEXER") != nullptr) ||
+                                   (strix::envcfg::lookup_unrecorded("STRIX_NANO_INDEXER_FORCE") != nullptr);
+    runner.skip_indexer = !keep_dead_indexer;
+#ifdef __HIPCC__
+    const bool turbo_gfx1151 = (opts.profile == "turbo") && gn::gfx1151_wave32();
+    const bool dsa_topk_default = turbo_gfx1151 && runner.ep_world == 1U && opts.slots == 1U &&
+        runner.local_attn_heads == 16U && runner.cfg.head_dim == 256U &&
+        !strix::envcfg::lookup_unrecorded("STRIX_NANO_ATTN_SCALAR");
+    if (strix::envcfg::flag("STRIX_NANO_DSA_TOPK", dsa_topk_default, strix::EnvFlagMatch::exact)) {
+        runner.skip_indexer = gn::nano_dsa::skip_indexer(runner.cfg, opts.ctx, keep_dead_indexer);
+        runner.dsa_topk = opts.ctx > runner.cfg.idx_top_k;
+        if (runner.dsa_topk && (opts.profile == "exact" || runner.ep_world != 1U || opts.slots != 1U ||
+            runner.local_attn_heads != 16U || runner.cfg.head_dim != 256U || !gn::gfx1151_wave32() ||
+            strix::envcfg::lookup_unrecorded("STRIX_NANO_ATTN_SCALAR")))
+            throw std::invalid_argument("STRIX_NANO_DSA_TOPK requires non-exact single-stream, single-rank gfx1151 wave32 WMMA 16x256 prefill");
+    }
+    runner.dsa_selected_64 = runner.dsa_topk &&
+        strix::envcfg::nano_dsa_selected_64(turbo_gfx1151);
+    runner.moe_regw = strix::envcfg::flag("STRIX_NANO_MOE_REGW",
+        turbo_gfx1151 && runner.ep_world == 1U && !runner.window_ring_mode, strix::EnvFlagMatch::exact);
+    runner.moe_regw_fast_up16 = opts.profile != "exact" &&
+        strix::envcfg::flag("STRIX_NANO_MOE_REGW_FAST_UP16", opts.profile == "turbo", strix::EnvFlagMatch::exact);
+    if (runner.moe_regw && opts.profile == "exact")
+        throw std::invalid_argument("STRIX_NANO_MOE_REGW is unqualified for --profile exact");
+    runner.store.regw_admitted = runner.moe_regw;
+#endif
 
     for (std::size_t i = 0; i < set.shards.size(); ++i) {
         runner.store.load_shard_fast(set, i, /*ep_rank=*/0U, /*ep_world=*/1U, /*tp2_moe=*/false);
     }
+#ifdef __HIPCC__
+    runner.moe_regw = runner.store.regw_admitted;
+#endif
     runner.init_layers(set);
 #ifdef __HIPCC__
     const bool adaptive_splits = nano_launch::hip_adaptive_splits(
@@ -523,13 +625,26 @@ int run(int argc, char** argv) {
     if (!opts.mtp_path.empty()) {
         runner.load_mtp(opts.mtp_path);
         if (!runner.mtp_drafter) throw std::runtime_error("MTP sidecar did not load");
-        runner.ensure_gdp_snaps(2U);
 #ifndef __HIPCC__
         runner.fuse_verify = opts.profile == "turbo" && strix::envcfg::nano_gdp_fuse_verify();
 #endif
     }
     const bool http_k1 = opts.slots > 1U && runner.mtp_drafter != nullptr;
-    const unsigned verify_rows = runner.mtp_drafter ? 2U * opts.slots : 1U;
+    const unsigned snapshot_rows = runner.mtp_drafter ? (std::max(1U, copy_max) + 1U) : 1U;
+    const unsigned verify_rows = runner.mtp_drafter ? std::max(snapshot_rows, 2U * opts.slots) : 1U;
+    if (runner.mtp_drafter) {
+        runner.ensure_gdp_snaps(snapshot_rows);
+    }
+
+    // Non-destructive pair-down packing: HTTP serving runs repeated prefill+decode cycles,
+    // so keep original B17 tensors alive (never call nano_w2_pair_sparse::rotate()).
+    bool pair_down_prepared = false;
+    if (opts.slots == 1U && runner.ep_world == 1U && !runner.tp2_moe) {
+        gn::prepare_pair_down(runner.store, set.cfg.experts, runner.stream);
+        if (runner.mtp_drafter)
+            gn::prepare_pair_down(runner.mtp_drafter->store, runner.mtp_drafter->cfg.experts, runner.stream);
+        pair_down_prepared = gn::nano_w2_pair_sparse::enabled() && gn::pair_device_admitted();
+    }
 
     const bool compact = runner.mtp_drafter && gn::compact_mtp_drafter(opts.profile);
     const auto draft_fmt = compact ? gn::DenseFmt::IU4 : gn::DenseFmt::BF16;
@@ -539,8 +654,20 @@ int run(int argc, char** argv) {
         runner.store.split_all_mxfp4_to_soa(runner.stream, "Main");
         if (runner.mtp_drafter) runner.mtp_drafter->store.split_all_mxfp4_to_soa(runner.stream, "MTP");
     }
+    bool a4_from_bf16 = false;
     if (opts.dense_fmt != gn::DenseFmt::BF16) {
+        const bool is_turbo = (opts.profile == "turbo");
+        const bool build_a4 = gn::dense_iu4a4_enabled() && opts.dense_fmt == gn::DenseFmt::IU4;
+        a4_from_bf16 = build_a4 && strix::envcfg::flag("STRIX_NANO_A4_FROM_BF16", is_turbo);
+        // Dense quantization replaces the BF16 buffers used by the direct image builder.
+        if (a4_from_bf16)
+            runner.store.build_all_a4w4_dense<true>(runner.stream, "Main", runner.local_gdp_heads, runner.cfg.hidden,
+                                                    is_turbo, is_turbo);
         runner.store.quantize_all_dense(opts.dense_fmt, runner.stream, "Main");
+        if (runner.shared_down_mode == gn::NanoRunner::DownMode::column) runner.prepare_down_columns();
+        if (build_a4 && !a4_from_bf16)
+            runner.store.build_all_a4w4_dense<false>(runner.stream, "Main", runner.local_gdp_heads, runner.cfg.hidden,
+                                                     is_turbo, is_turbo);
     }
     const gn::HeadFmt eff_head_fmt =
         (opts.head_fmt == gn::HeadFmt::Auto)
@@ -566,6 +693,7 @@ int run(int argc, char** argv) {
         throw std::runtime_error("HTTP K=1 exceeds screened head capacity");
     const bool hc_f16_out = gn::NanoRunner::hc_f16_out_enabled();
 #else
+    const bool a4_from_bf16 = false;
     const gn::HeadFmt eff_head_fmt = opts.head_fmt;
     const unsigned eff_screen_bits = opts.screen_bits;
     gn::setup_mtp_drafter(runner, set, draft_fmt, shortlist_k, {});
@@ -576,6 +704,31 @@ int run(int argc, char** argv) {
     }
     const bool hc_f16_out = false;
 #endif
+    if (!rot_explicit) {
+#ifdef __HIPCC__
+        constexpr unsigned rot_max_drafts = 7U; // T=1..8
+#else
+        constexpr unsigned rot_max_drafts = 3U; // T=1..4
+#endif
+        const auto& out_w = runner.store.req("output.weight");
+        const bool rot_shape = runner.cfg.hidden == strix::core::screen_head_rot::width &&
+                               runner.cfg.vocab == strix::core::screen_head_rot::rows &&
+                               out_w.dtype == gn::GgmlType::IU4_G64_SOA &&
+                               out_w.dev &&
+                               out_w.dev->n == strix::core::screen_head_rot::rows *
+                                                   (strix::core::screen_head_rot::width / 2 +
+                                                    strix::core::screen_head_rot::width / 32);
+        const bool auto_rot = gn::NanoRunner::rot_device_supported() && rot_shape && runner.ep_world == 1U &&
+                              opts.profile == "turbo" && opts.slots == 1U && eff_head_fmt == gn::HeadFmt::IU4 &&
+                              mtp_draft_cap <= rot_max_drafts;
+        rotate_head = auto_rot;
+        strix::envcfg::record("STRIX_NANO_SCREEN_HEAD_ROT", rot_raw, auto_rot ? "1" : "0");
+    }
+    if (rotate_head) {
+        runner.init_rotated();
+    } else {
+        runner.init_iu4_greedy(opts.profile, opts.slots);
+    }
     gpu::check(STRIX_NANO_SERVE_API(DeviceSynchronize)());
 
 #ifdef STRIX_NANO_USE_HIPBLAS
@@ -634,15 +787,55 @@ int run(int argc, char** argv) {
     if (runner.mtp_drafter) weights.push_back(opts.mtp_path);
     const std::string weights_hex = compute_weights_identity(weights);
     std::ostringstream levers;
+#ifdef __HIPCC__
+    const bool route_combine_fast_on = runner.route_combine_fast;
+    const int shared_down_mode_val = static_cast<int>(runner.shared_down_mode);
+    const bool gdp_direct_pf_on = gn::gdp_direct_pf_enabled();
+    const bool gdp6_epilogue_on = gn::gdp6_epilogue_enabled();
+    const bool gdp_xconv_fp16_on = gn::gdp_xconv_fp16_enabled();
+    const bool gdp_qkv_fp16_on = gn::gdp_qkv_fp16_enabled();
+    const bool moe_regw_on = runner.moe_regw;
+    const bool moe_regw_fast_up16_on = runner.moe_regw_fast_up16;
+    const bool dsa_topk_on = runner.dsa_topk;
+    const bool dsa_selected_64_on = runner.dsa_selected_64;
+#else
+    const bool route_combine_fast_on = false;
+    const int shared_down_mode_val = 0;
+    const bool gdp_direct_pf_on = false;
+    const bool gdp6_epilogue_on = false;
+    const bool gdp_xconv_fp16_on = false;
+    const bool gdp_qkv_fp16_on = false;
+    const bool moe_regw_on = false;
+    const bool moe_regw_fast_up16_on = false;
+    const bool dsa_topk_on = false;
+    const bool dsa_selected_64_on = false;
+#endif
     levers << "dfmt=" << gn::dense_fmt_name(opts.dense_fmt)
            << ",hfmt=" << gn::head_fmt_name(eff_head_fmt)
            << ",screen_bits=" << eff_screen_bits
+           << ",rot=" << (runner.rotated ? 1 : 0)
+           << ",iu4_greedy=" << (runner.iu4_greedy ? 1 : 0)
+           << ",w2_pair_sparse=" << (pair_down_prepared ? 1 : 0)
            << ",mtp=" << (runner.mtp_drafter ? 1 : 0)
+           << ",copy_max=" << copy_max
            << ",draft_fmt=" << (runner.mtp_drafter ? gn::dense_fmt_name(draft_fmt) : "off")
            << ",draft_shortlist_k=" << runner.draft_shortlist_k
            << ",split_kv=" << (runner.split_kv_enabled ? 1 : 0)
            << ",adaptive_splits=" << (adaptive_splits ? 1 : 0)
            << ",skip_idx=" << (runner.skip_indexer ? 1 : 0)
+           << ",dsa_topk=" << (dsa_topk_on ? 1 : 0)
+           << ",dsa_selected_64=" << (dsa_selected_64_on ? 1 : 0)
+           << ",sd_mode=" << shared_down_mode_val
+           << ",rc=" << (route_combine_fast_on ? 1 : 0)
+           << ",dense_iu4a4=" << (gn::dense_iu4a4_enabled() ? 1 : 0)
+           << ",a4_from_bf16=" << (a4_from_bf16 ? 1 : 0)
+           << ",gdp_direct_pf=" << (gdp_direct_pf_on ? 1 : 0)
+           << ",gdp6_epilogue=" << (gdp6_epilogue_on ? 1 : 0)
+           << ",gdp_xconv_fp16=" << (gdp_xconv_fp16_on ? 1 : 0)
+           << ",gdp_qkv_fp16=" << (gdp_qkv_fp16_on ? 1 : 0)
+           << ",beta_alpha_a4=" << (beta_alpha_a4 ? 1 : 0)
+           << ",moe_regw=" << (moe_regw_on ? 1 : 0)
+           << ",moe_regw_fast_up16=" << (moe_regw_fast_up16_on ? 1 : 0)
            << ",hc_f16_out=" << (hc_f16_out ? 1 : 0)
            << ",t8_q8_1=" << gn::t8_q8_1_enabled()
            << ",moe_q8_1=" << gn::moe_q8_1_enabled()
@@ -679,13 +872,33 @@ int run(int argc, char** argv) {
         return std::optional<sv::DeviceMemoryStatus>(mem);
     };
     config.status_extra = [&runner, &opts, draft_fmt, eff_head_fmt, eff_screen_bits, hc_f16_out, use_hipblas,
-                           adaptive_splits](sv::Json& status) {
+                           adaptive_splits, pair_down_prepared, copy_max, route_combine_fast_on, shared_down_mode_val,
+                           a4_from_bf16, gdp_direct_pf_on, gdp6_epilogue_on, gdp_xconv_fp16_on, gdp_qkv_fp16_on,
+                           beta_alpha_a4, moe_regw_on, moe_regw_fast_up16_on, dsa_topk_on,
+                           dsa_selected_64_on](sv::Json& status) {
         status.set("model_family", sv::Json("nemochonk"));
         status.set("ctx", sv::Json(static_cast<std::uint64_t>(opts.ctx)));
         status.set("prefill_chunk", sv::Json(static_cast<std::uint64_t>(runner.prefill_chunk)));
         status.set("split_kv", sv::Json(runner.split_kv_enabled));
         status.set("adaptive_splits", sv::Json(adaptive_splits));
         status.set("skip_indexer", sv::Json(runner.skip_indexer));
+        status.set("dsa_topk", sv::Json(dsa_topk_on));
+        status.set("dsa_selected_64", sv::Json(dsa_selected_64_on));
+        status.set("rot_head", sv::Json(runner.rotated != nullptr));
+        status.set("iu4_greedy", sv::Json(runner.iu4_greedy != nullptr));
+        status.set("w2_pair_sparse", sv::Json(pair_down_prepared));
+        status.set("copy_max", sv::Json(static_cast<std::uint64_t>(copy_max)));
+        status.set("shared_down_mode", sv::Json(static_cast<std::uint64_t>(shared_down_mode_val)));
+        status.set("route_combine_fast", sv::Json(route_combine_fast_on));
+        status.set("dense_iu4a4", sv::Json(gn::dense_iu4a4_enabled()));
+        status.set("a4_from_bf16", sv::Json(a4_from_bf16));
+        status.set("gdp_direct_pf", sv::Json(gdp_direct_pf_on));
+        status.set("gdp6_epilogue", sv::Json(gdp6_epilogue_on));
+        status.set("gdp_xconv_fp16", sv::Json(gdp_xconv_fp16_on));
+        status.set("gdp_qkv_fp16", sv::Json(gdp_qkv_fp16_on));
+        status.set("beta_alpha_a4", sv::Json(beta_alpha_a4));
+        status.set("moe_regw", sv::Json(moe_regw_on));
+        status.set("moe_regw_fast_up16", sv::Json(moe_regw_fast_up16_on));
         status.set("hc_f16_out", sv::Json(hc_f16_out));
         status.set("t8_q8_1", sv::Json(gn::t8_q8_1_enabled()));
         status.set("moe_q8_1", sv::Json(gn::moe_q8_1_enabled()));
@@ -727,7 +940,7 @@ int run(int argc, char** argv) {
         cohort_session->configure_api(config);
         runtime_ptr = &cohort_session->runtime();
     } else {
-        serial_engine = std::make_unique<NanoHttpEngine>(runner, opts.ctx, set.cfg.eos_id);
+        serial_engine = std::make_unique<NanoHttpEngine>(runner, opts.ctx, set.cfg.eos_id, copy_max);
         serial_owner = std::make_unique<sv::SerialSessionOwner>(queue, *serial_engine);
         runtime_ptr = &serial_owner->runtime();
     }
