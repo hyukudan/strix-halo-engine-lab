@@ -150,7 +150,9 @@ struct Streams {
     }
 };
 
-// In-place on [Q | K | V]. RoPE is [sin | cos] per sequence row.
+// In-place on [Q | K | V]. SandAI magi2.py:110-115,159-160 rotates only the first
+// 96 channels as pairs (j, j+48) and preserves normalized channels 96..127.
+// RoPE table keeps 128-wide row stride: sin at j, cos at j + dim/2.
 struct Rotate {
     float *qkv;
     Bank q_norm, k_norm;
@@ -160,12 +162,16 @@ struct Rotate {
         float *x = qkv + t * packed + h * dim;
         const float *w = (h < queries ? q_norm : k_norm).row(t, dim);
         float scale = inv_rms(x, dim);
-        for (size_t j = 0; j < dim / 2; ++j) {
-            size_t k = j + dim / 2;
+        constexpr size_t rotary_half = 48;
+        for (size_t j = 0; j < rotary_half; ++j) {
+            size_t k = j + rotary_half;
             float a = x[j] * scale * w[j], b = x[k] * scale * w[k];
-            float s = rope[t * dim + j], c = rope[t * dim + k];
+            float s = rope[t * dim + j], c = rope[t * dim + j + dim / 2];
             x[j] = bf(a * c - b * s);
             x[k] = bf(b * c + a * s);
+        }
+        for (size_t j = 2 * rotary_half; j < dim; ++j) {
+            x[j] = bf(x[j] * scale * w[j]);
         }
     }
 };

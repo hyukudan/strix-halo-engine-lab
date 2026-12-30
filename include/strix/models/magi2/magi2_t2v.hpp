@@ -80,9 +80,11 @@ inline std::array<float, 128> rope(sequence::Row row) {
     auto &c = row.coords;
     c[2] -= (c[5] - 1) * .5f;
     c[3] -= (c[6] - 1) * .5f;
+    // SandAI magi2.py:406,377,392-393: 96 rotary channels (12 bands per axis, 48 pairs).
+    // Stored in 128-wide stride: sin[0..47] at j, cos[0..47] at j + 64.
     std::array<float, 128> result{};
-    for (size_t j = 0; j < 64; ++j) {
-        float a = c[j / 16] * std::pow(10000.f, -float(j % 16) / 16);
+    for (size_t j = 0; j < 48; ++j) {
+        float a = c[j / 12] * std::pow(10000.f, -float(j % 12) / 12);
         result[j] = std::sin(a);
         result[j + 64] = std::cos(a);
     }
