@@ -316,7 +316,8 @@ def _tool_run_loop(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
             endpoint,
         ]
         if out_path is not None:
-            cmd.extend(["--artifact-dir", str(Path(out_path).resolve().parent)])
+            out_p = Path(out_path).resolve()
+            cmd.extend(["--artifact-dir", str(out_p.parent), "--artifact-stem", out_p.stem])
         if model is not None:
             cmd.extend(["--model", model])
         if transport is not None:

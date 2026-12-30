@@ -406,6 +406,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional directory for certified GLB and certification report artifacts (defaults to --out parent)",
     )
     parser.add_argument(
+        "--artifact-stem",
+        default=None,
+        help="Optional filename stem for certification artifacts (defaults to --out stem)",
+    )
+    parser.add_argument(
         "--timeout-s",
         type=float,
         default=DEFAULT_TIMEOUT_S,
@@ -517,9 +522,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         env=cpu_only_env(),
     )
     artifact_base = Path(args.artifact_dir) if args.artifact_dir else out_path.parent
-    artifact_stem = out_path.stem
+    artifact_stem = args.artifact_stem if args.artifact_stem else out_path.stem
     cert_report_path = artifact_base / f"{artifact_stem}.cert.report.json"
     exported_glb_path = artifact_base / f"{artifact_stem}.candidate.glb"
+    for art_path, art_name in (
+        (cert_report_path, "cert_report_path"),
+        (exported_glb_path, "exported_glb_path"),
+    ):
+        if paths_collide(art_path, glb_path) or paths_collide(art_path, job_path):
+            print(f"error: derived {art_name} '{art_path}' must not match --glb or --job", file=sys.stderr)
+            return EXIT_ERROR
 
     try:
         wc.start()

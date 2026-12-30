@@ -206,6 +206,21 @@ class TestRunLoopCLI(unittest.TestCase):
             ok, _ = run_loop.is_allowed_endpoint("https://example.com/v1/chat/completions")
             self.assertTrue(ok)
 
+    def test_artifact_stem_collision_rejected(self) -> None:
+        # fixture.glb has stem "fixture"; collision if artifact_stem produces "fixture.candidate.glb"
+        colliding_glb = self.tmp / "myrun.candidate.glb"
+        _make_minimal_glb(colliding_glb)
+        rc = run_loop.main(
+            [
+                "--glb", str(colliding_glb),
+                "--job", str(self.job),
+                "--out", str(self.out),
+                "--artifact-dir", str(self.tmp),
+                "--artifact-stem", "myrun",
+            ]
+        )
+        self.assertEqual(rc, 2)
+
     def test_worker_without_eval_handler_exits_2(self) -> None:
         """run_loop must fail closed (exit 2) when worker returns unknown_op for eval."""
         fake_wc = mock.MagicMock()
@@ -593,6 +608,10 @@ class TestMCPServer(unittest.TestCase):
                 }
             )
             self.assertEqual(m_run2.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
+            called_cmd = m_run2.call_args.args[0]
+            self.assertIn("--artifact-stem", called_cmd)
+            stem_idx = called_cmd.index("--artifact-stem")
+            self.assertEqual(called_cmd[stem_idx + 1], stale_rep.stem)
         assert r_loop is not None
         self.assertTrue(r_loop["result"]["isError"])
         p_loop = json.loads(r_loop["result"]["content"][0]["text"])
