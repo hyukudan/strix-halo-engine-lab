@@ -20,6 +20,7 @@
 #include "cuda/core/common.cuh"
 #include "cuda/core/attn_mqa_h4.cuh"
 #include "cuda/core/dense/bf16_gemv.cuh"
+#include "cuda/core/moe_verify_dedup.cuh"
 #include "cuda/core/rot_lut325_cuda.cuh"
 #include "core/rot_lut225_device.hpp"
 #include "core/rot_lut275_device.hpp"
@@ -1949,6 +1950,25 @@ __global__ void mxfp4_w2_routed_ts_kernel(ts_dg_device_view view,
         y_slots[std::size_t(slot_k) * kLatent + r] = acc;
 }
 
+using VerifyExpertGroup = ::strix::cuda_core::moe_verify_dedup::VerifyExpertGroup;
+
+struct FlashVerifyDedupTraits {
+    static constexpr std::size_t kW1WOff = ::strix::nemochonk::flash_fast_cuda::kW1WOff;
+    static constexpr std::size_t kW1SOff = ::strix::nemochonk::flash_fast_cuda::kW1SOff;
+    static constexpr std::size_t kW2WOff = ::strix::nemochonk::flash_fast_cuda::kW2WOff;
+    static constexpr std::size_t kW2SOff = ::strix::nemochonk::flash_fast_cuda::kW2SOff;
+    static constexpr float kUnit = ::strix::core::rot_lut_pair::kUnit;
+    static __device__ __forceinline__ int64_t slot(const ts_dg_device_view &view, int gated_layer, int32_t unit) {
+        return ts_dg_slot(&view, gated_layer, unit);
+    }
+    static __device__ __forceinline__ float e2m1_2x(std::uint32_t nib) { return dev_e2m1_2x(nib); }
+    static __device__ __forceinline__ float e8m0(std::uint8_t e) { return dev_e8m0(e); }
+    static __device__ __forceinline__ float apply_act(float v, float clamp) { return apply_sq_clamp(v, clamp); }
+    static __device__ __forceinline__ std::uint16_t half_bits(std::uint32_t f) {
+        return ::strix::core::rot_lut_pair::half_bits(f);
+    }
+};
+
 __global__ void reduce_routed_slots_kernel(const float *__restrict__ y_slots,
                                            const float *__restrict__ wts,
                                            float *__restrict__ mixed,
@@ -2267,6 +2287,40 @@ inline void launch_routed_pair(ts_dg_device_view view,
         d_act_slots, d_h_codes, d_h_steps, kW2Groups);
     w2_routed_ts_kernel<Ops><<<dim3((kW2Panels + 3U) / 4U, n_slots), 128, 0, stream>>>(
         view, gated_layer, w2_offset, d_route_ids, d_h_codes, d_h_steps, d_y_slots);
+}
+
+template <class Ops>
+inline void launch_routed_pair_dedup(ts_dg_device_view view,
+                                     int gated_layer,
+                                     std::size_t w2_offset,
+                                     unsigned T,
+                                     const VerifyExpertGroup *d_groups,
+                                     const float *d_z,
+                                     std::int8_t *d_z_codes,
+                                     float *d_z_steps,
+                                     float *d_act_slots,
+                                     std::int8_t *d_h_codes,
+                                     float *d_h_steps,
+                                     float *d_y_slots,
+                                     float clamp,
+                                     cudaStream_t stream) {
+    const unsigned n_slots = T * kTopK;
+    stage_a8_kernel<Ops><<<dim3((kW1Groups + 3U) / 4U, T), 128, 0, stream>>>(
+        d_z, d_z_codes, d_z_steps, kW1Groups);
+    ::strix::cuda_core::moe_verify_dedup::rot_lut_w1_routed_ts_dedup_kernel<
+        Ops, FlashVerifyDedupTraits, ts_dg_device_view,
+        kLatent, kHidden, kTopK,
+        kW1Groups, kW1Lanes, kW1PanelRows, kW1Panels, kW1KSteps>
+        <<<dim3((kW1Panels + 3U) / 4U, n_slots), 128, 0, stream>>>(
+            view, gated_layer, d_groups, d_z_codes, d_z_steps, d_act_slots, clamp);
+    stage_a8_kernel<Ops><<<dim3((kW2Groups + 3U) / 4U, n_slots), 128, 0, stream>>>(
+        d_act_slots, d_h_codes, d_h_steps, kW2Groups);
+    ::strix::cuda_core::moe_verify_dedup::rot_lut_w2_routed_ts_dedup_kernel<
+        Ops, FlashVerifyDedupTraits, ts_dg_device_view,
+        kLatent, kHidden,
+        kW2Groups, kW2Lanes, kW2PanelRows, kW2Panels, kW2KSteps>
+        <<<dim3((kW2Panels + 3U) / 4U, n_slots), 128, 0, stream>>>(
+            view, gated_layer, w2_offset, d_groups, d_h_codes, d_h_steps, d_y_slots);
 }
 
 template <class Ops>
@@ -2907,6 +2961,7 @@ class FlashFastCudaRunner {
     std::unique_ptr<gpu::Buffer<unsigned>> ts_route_view_buf_;
     std::vector<std::vector<int32_t>> ts_last_hot_;
     DevBuf<uint32_t> d_res_mask_;
+    DevBuf<VerifyExpertGroup> d_verify_groups_;
     std::array<uint32_t, kExperts / 32U> h_res_mask_{};
     std::vector<unsigned> h_hits_, h_misses_;
     std::vector<int32_t> h_pf_ids_;
@@ -3097,8 +3152,9 @@ class FlashFastCudaRunner {
         d_route_ids_.ensure(std::size_t(T) * kTopK);
         d_row_idx_.ensure(std::size_t(T) * kTopK);
         d_slot_idx_.ensure(std::size_t(T) * kTopK);
-        // For T==1 decode, act_slots holds kTopK*kHidden. For prefill, max per-expert rows can be up to T.
-        d_act_slots_.ensure(std::size_t(std::max(T, kTopK)) * kHidden);
+        // Reserve full verify-batch capacity (kMaxVerifyGraphBm * kTopK) up front so
+        // late growth on the MXFP4 path can never free a buffer referenced by a captured graph.
+        d_act_slots_.ensure(std::size_t(std::max(T, kMaxVerifyGraphBm * kTopK)) * kHidden);
         d_y_slots_.ensure(std::size_t(T) * kTopK * kLatent);
         d_h_final_.ensure(std::size_t(T) * kD);
         d_x_bf16_.ensure(std::size_t(T) * 22528U);
@@ -3109,6 +3165,7 @@ class FlashFastCudaRunner {
         h_hot_.reserve(kExperts);
 #ifdef STRIX_ROW_TIERSTREAM
         d_res_mask_.ensure(kExperts / 32U);
+        d_verify_groups_.ensure(kMaxVerifyGraphBm * kTopK);
         h_hits_.reserve(kExperts);
         h_misses_.reserve(kExperts);
         h_pf_ids_.reserve(kExperts);
@@ -3869,9 +3926,61 @@ class FlashFastCudaRunner {
             d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale);
     }
 
+    void launch_rot_lut_ts_routed_dedup(int g, unsigned T) {
+        const auto &layout = ts_layout_for(g);
+        switch (layout.rot_lut_bits) {
+        case 225U:
+            rot_lut_ts::launch_routed_pair_dedup<rot_lut_ts::Warp225>(
+                ts_view_, g, layout.w2_offset, T, d_verify_groups_.ptr, d_z_.ptr,
+                d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
+                d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
+            return;
+        case 275U:
+            rot_lut_ts::launch_routed_pair_dedup<rot_lut_ts::Warp275>(
+                ts_view_, g, layout.w2_offset, T, d_verify_groups_.ptr, d_z_.ptr,
+                d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
+                d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
+            return;
+        case 325U:
+            rot_lut_ts::launch_routed_pair_dedup<rot_lut_ts::Warp325>(
+                ts_view_, g, layout.w2_offset, T, d_verify_groups_.ptr, d_z_.ptr,
+                d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
+                d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
+            return;
+        default:
+            throw std::runtime_error("flash_fast_cuda: unsupported rot-lut bit width");
+        }
+    }
+
     void launch_routed_ts_batch(int g, unsigned T) {
         const unsigned n_slots = T * kTopK;
         d_act_slots_.ensure(std::size_t(n_slots) * kHidden);
+        static_assert(kMaxVerifyGraphBm * kTopK <= 64U, "build_verify_expert_groups_kernel expects n_slots <= 64");
+        static const bool verify_dedup = strix::envcfg::flag("STRIX_FLASH_VERIFY_DEDUP", false);
+        if (verify_dedup && T >= 2U && T <= kMaxVerifyGraphBm) {
+            // Device-side expert deduplication across verify rows (zero host sync, CUDA Graph safe).
+            d_verify_groups_.ensure(n_slots);
+            ::strix::cuda_core::moe_verify_dedup::build_verify_expert_groups_kernel<kTopK>
+                <<<1, 64, 0, stream_>>>(d_route_ids_.ptr, n_slots, d_verify_groups_.ptr);
+            if (rot_lut_ts_bits_ != 0U) {
+                launch_rot_lut_ts_routed_dedup(g, T);
+            } else {
+                const dim3 g1((kHidden + 7U) / 8U, n_slots);
+                ::strix::cuda_core::moe_verify_dedup::mxfp4_w1_routed_ts_dedup_kernel<
+                    FlashVerifyDedupTraits, ts_dg_device_view, kLatent, kHidden, kTopK>
+                    <<<g1, 256, 0, stream_>>>(
+                        ts_view_, g, d_verify_groups_.ptr, d_z_.ptr, d_act_slots_.ptr, kClamp);
+                const dim3 g2((kLatent + 7U) / 8U, n_slots);
+                ::strix::cuda_core::moe_verify_dedup::mxfp4_w2_routed_ts_dedup_kernel<
+                    FlashVerifyDedupTraits, ts_dg_device_view, kLatent, kHidden>
+                    <<<g2, 256, 0, stream_>>>(
+                        ts_view_, g, d_verify_groups_.ptr, d_act_slots_.ptr, d_y_slots_.ptr);
+            }
+            const std::size_t n_mix = std::size_t(T) * kLatent;
+            reduce_routed_slots_batch_kernel<<<(n_mix + 255U) / 256U, 256, 0, stream_>>>(
+                d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale, T);
+            return;
+        }
         if (rot_lut_ts_bits_ != 0U) {
             launch_rot_lut_ts_routed<true>(g, T);
             const std::size_t n_mix = std::size_t(T) * kLatent;
