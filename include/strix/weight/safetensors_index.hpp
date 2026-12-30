@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -9,6 +10,15 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace strix::weight::st_index
 {
@@ -251,20 +261,109 @@ struct Header
     std::map<std::string, Tensor> tensors;
     std::map<std::string, std::string> metadata;
 };
-inline Header header(const fs::path &p)
+#ifdef _WIN32
+// Read safetensors header via FILE_FLAG_NO_BUFFERING on Windows so loading metadata
+// does not populate the NTFS file cache and collapse subsequent direct expert reads.
+inline bool read_header_direct_win32(const fs::path &p, U file_size, U &out_n, std::string &out_json)
 {
-    std::ifstream f(p, std::ios::binary);
-    require(bool(f), "missing or busy");
-    Header h;
-    h.size = fs::file_size(p);
-    require(h.size >= 8, "incomplete prefix");
-    auto prefix = read_bytes(f, 8);
+    constexpr U kSector = 4096U;
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
+    struct HandleGuard
+    {
+        HANDLE h;
+        ~HandleGuard() { CloseHandle(h); }
+    } hguard{h};
+    struct PageGuard
+    {
+        void *ptr = nullptr;
+        ~PageGuard()
+        {
+            if (ptr)
+                VirtualFree(ptr, 0, MEM_RELEASE);
+        }
+    };
+    auto read_aligned = [&](U offset, U bytes, void *buf) -> bool
+    {
+        U done = 0;
+        while (done < bytes)
+        {
+            LARGE_INTEGER li{};
+            li.QuadPart = static_cast<LONGLONG>(offset + done);
+            if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN))
+                return false;
+            const U rem = bytes - done;
+            const DWORD want = static_cast<DWORD>(std::min<U>(rem, 16U * 1024U * 1024U));
+            DWORD got = 0;
+            if (!ReadFile(h, static_cast<unsigned char *>(buf) + done, want, &got, nullptr))
+                return false;
+            if (got == 0)
+                return done >= file_size;
+            done += got;
+        }
+        return true;
+    };
+    PageGuard prefix_pg{VirtualAlloc(nullptr, static_cast<SIZE_T>(kSector), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)};
+    if (!prefix_pg.ptr)
+        return false;
+    const U first_read = std::min<U>(kSector, ((file_size + kSector - 1U) / kSector) * kSector);
+    if (!read_aligned(0, first_read, prefix_pg.ptr))
+        return false;
+    const unsigned char *pb = static_cast<const unsigned char *>(prefix_pg.ptr);
     U n = 0;
     for (int i = 7; i >= 0; --i)
-        n = n * 256 + static_cast<unsigned char>(prefix[size_t(i)]);
-    require(n <= h.size - 8, "incomplete header");
+        n = n * 256 + static_cast<unsigned char>(pb[size_t(i)]);
+    if (n > file_size - 8U)
+        throw std::runtime_error("incomplete header");
+    out_n = n;
+    out_json.resize(static_cast<size_t>(n));
+    const U total = 8U + n;
+    if (total <= kSector)
+    {
+        std::memcpy(out_json.data(), pb + 8U, static_cast<size_t>(n));
+        return true;
+    }
+    const U padded = ((total + kSector - 1U) / kSector) * kSector;
+    if (padded <= 128U * 1024U * 1024U)
+    {
+        PageGuard body_pg{VirtualAlloc(nullptr, static_cast<SIZE_T>(padded), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)};
+        if (!body_pg.ptr)
+            return false;
+        if (!read_aligned(0, padded, body_pg.ptr))
+            return false;
+        std::memcpy(out_json.data(), static_cast<const unsigned char *>(body_pg.ptr) + 8U, static_cast<size_t>(n));
+        return true;
+    }
+    return false;
+}
+#endif
+inline Header header(const fs::path &p)
+{
+    Header h;
+    require(fs::exists(p), "missing or busy");
+    h.size = fs::file_size(p);
+    require(h.size >= 8, "incomplete prefix");
+    U n = 0;
+    std::string header_bytes;
+    bool got_direct = false;
+#ifdef _WIN32
+    got_direct = read_header_direct_win32(p, h.size, n, header_bytes);
+#endif
+    if (!got_direct)
+    {
+        std::ifstream f(p, std::ios::binary);
+        require(bool(f), "missing or busy");
+        auto prefix = read_bytes(f, 8);
+        n = 0;
+        for (int i = 7; i >= 0; --i)
+            n = n * 256 + static_cast<unsigned char>(prefix[size_t(i)]);
+        require(n <= h.size - 8, "incomplete header");
+        header_bytes = read_bytes(f, n);
+    }
     h.base = 8 + n;
-    auto j = Parser(read_bytes(f, n)).read();
+    auto j = Parser(header_bytes).read();
     require(j.kind == '{');
     std::vector<std::pair<U, U>> spans;
     for (auto &[key, v] : j.fields)
