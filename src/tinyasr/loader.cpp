@@ -1368,11 +1368,53 @@ bool load_tensor_maybe_int4_exact(
             error = "INT4 tensor must have >= 2 dims: " + key;
             return false;
         }
-        const int64_t cols = tv->shape.back() * 2;
+        if (expected_shape.size() < 2 || tv->shape.size() != expected_shape.size()) {
+            error = "INT4 tensor rank mismatch for " + key;
+            return false;
+        }
+        const int64_t expected_cols = expected_shape.back();
+        if (expected_cols <= 0) {
+            error = "INT4 tensor expected non-positive cols for " + key;
+            return false;
+        }
+        const int64_t expected_packed_cols = (expected_cols + 1) / 2;
         int64_t rows = 1;
-        for (size_t i = 0; i + 1 < tv->shape.size(); ++i) rows *= tv->shape[i];
+        for (size_t i = 0; i + 1 < expected_shape.size(); ++i) {
+            if (expected_shape[i] <= 0 || tv->shape[i] != expected_shape[i]) {
+                error = "INT4 tensor shape mismatch for " + key;
+                return false;
+            }
+            rows *= tv->shape[i];
+        }
+        if (tv->shape.back() != expected_packed_cols) {
+            error = "INT4 tensor packed column mismatch for " + key +
+                    ": got " + std::to_string(tv->shape.back()) +
+                    ", expected " + std::to_string(expected_packed_cols);
+            return false;
+        }
+        const int64_t cols = expected_cols;
+        const uint64_t expected_bytes =
+            static_cast<uint64_t>(rows) * static_cast<uint64_t>(expected_packed_cols);
+        if (tv->data_size != expected_bytes) {
+            error = "INT4 tensor byte-size mismatch for " + key +
+                    ": got " + std::to_string(tv->data_size) +
+                    ", expected " + std::to_string(expected_bytes);
+            return false;
+        }
+        if (rows <= 0 || scales.empty() || (static_cast<int64_t>(scales.size()) % rows) != 0) {
+            error = "INT4 scales shape mismatch for " + key;
+            return false;
+        }
         const int64_t gpr = static_cast<int64_t>(scales.size()) / rows;
+        if (gpr <= 0 || gpr > cols) {
+            error = "INT4 invalid groups-per-row for " + key;
+            return false;
+        }
         const int32_t group_size = static_cast<int32_t>((cols + gpr - 1) / gpr);
+        if (group_size <= 0) {
+            error = "INT4 invalid group_size for " + key;
+            return false;
+        }
         if (!dequant_int4_bytes(tv->data, scales.data(), rows, cols, group_size, out, error)) {
             return false;
         }

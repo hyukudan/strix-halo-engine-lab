@@ -138,7 +138,9 @@ std::vector<int32_t> get_allowed_ids(const TinyAsrWeights& weights, int32_t lang
 // ---------------------------------------------------------------------------
 
 void PredictorCache::reset(int32_t context_size, int32_t blank_id) {
-    context.assign(static_cast<size_t>(std::max(1, context_size)), blank_id);
+    const size_t k = static_cast<size_t>(std::max(1, context_size));
+    context.assign(k, -1);
+    context[k - 1] = blank_id;
     last_pred_out.clear();
     last_dec_proj.clear();
     valid = false;
@@ -416,7 +418,8 @@ TranscriptSegment greedy_decode_projected(
     const std::vector<int32_t> allowed = get_allowed_ids(weights, lang_idx);
     if (allowed.empty()) return seg;
 
-    std::vector<int32_t> context(static_cast<size_t>(ctx_size), blank);
+    std::vector<int32_t> context(static_cast<size_t>(ctx_size), -1);
+    context[static_cast<size_t>(ctx_size) - 1] = blank;
     DecProjContextCache pcache;
     const std::vector<float>* dec_proj = &pcache.get(weights, context.data(), ctx_size);
 
@@ -524,7 +527,8 @@ TranscriptSegment modified_beam_search_projected(
     DecProjContextCache pcache;
     Hypothesis init;
     init.node_id = -1;
-    init.context.assign(static_cast<size_t>(ctx_size), blank);
+    init.context.assign(static_cast<size_t>(ctx_size), -1);
+    init.context[static_cast<size_t>(ctx_size) - 1] = blank;
     init.dec_proj = &pcache.get(weights, init.context.data(), ctx_size);
     init.log_prob = 0.0f;
 
