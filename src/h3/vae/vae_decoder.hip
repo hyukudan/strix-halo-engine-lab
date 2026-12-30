@@ -25,6 +25,7 @@
 namespace strix::h3::vae {
 
 namespace {
+constexpr unsigned kMaxPipelineSlots = 16U;
 void ck(hipError_t e, const char* what) {
     if (e != hipSuccess) throw std::runtime_error(std::string("h3 vae decoder: ") + what + ": " + hipGetErrorString(e));
 }
@@ -94,7 +95,7 @@ struct GpuDecoder::Dev {
     _Float16 *registers = nullptr, *ln_w = nullptr, *ln_b = nullptr;
     // activations, sized for the largest call (7 x 16 x 16 latents)
     static constexpr unsigned kMaxP = 7U * 16U * 16U, kMaxL = kMaxP + kSuffix, kMaxLp = (kMaxL + 63U) / 64U * 64U;
-    static constexpr unsigned kImageMaxP = 16U * 16U, kMaxPipelineSlots = 16U;
+    static constexpr unsigned kImageMaxP = 16U * 16U;
     static constexpr std::size_t kImageInputCap = std::size_t(kLatentC) * kImageMaxP;
     static constexpr std::size_t kImageRowsCap = std::size_t(kImageMaxP) * 768U;
     static_assert(kMaxPipelineSlots * kImageRowsCap <= std::size_t(kMaxP) * kProj,
@@ -234,13 +235,17 @@ static bool pipeline_enabled() {
 }
 
 // Opt-in async ring depth for H3 Image VAE tile decoding (STRIX_H3_VAE_BATCH_TILES=<B>, 1..16).
-// Default (unset or 1) preserves existing behavior: off unless STRIX_H3_VAE_PIPELINED=1 (depth 2).
+// Unset defers to STRIX_H3_VAE_PIPELINED=1 (depth 2); explicit 1 disables the async ring.
 // Note: keeps the same per-tile kernels and launch order (strictly bitwise identical, zero extra device GTT
 // because all 16 image projection slices fit inside proj_out). True N=B fused kernels are a separate follow-up.
 static unsigned image_pipeline_depth() {
     static const unsigned depth = [] {
-        const int batch = strix::envcfg::integer("STRIX_H3_VAE_BATCH_TILES", 1);
-        if (batch > 1) return unsigned(std::min(batch, 16));
+        const char* raw_batch = strix::envcfg::lookup_unrecorded("STRIX_H3_VAE_BATCH_TILES");
+        if (raw_batch && raw_batch[0] != '\0') {
+            const unsigned batch = strix::envcfg::number<unsigned>(
+                "STRIX_H3_VAE_BATCH_TILES", 1U, 1U, kMaxPipelineSlots);
+            return batch > 1U ? batch : 0U;
+        }
         return pipeline_enabled() ? 2U : 0U;
     }();
     return depth;
