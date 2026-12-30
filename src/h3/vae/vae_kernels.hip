@@ -84,13 +84,17 @@ __global__ __launch_bounds__(Width / 8U) void rms_norm_kernel(const _Float16* __
 template <unsigned Width>
 __global__ __launch_bounds__(Width / 8U) void layer_norm_kernel(const _Float16* __restrict__ x, const _Float16* __restrict__ w,
                                                          const _Float16* __restrict__ b, _Float16* __restrict__ y,
-                                                         unsigned width, float eps) {
+                                                         unsigned width, float eps,
+                                                         unsigned x_stride_rows = 0U, unsigned y_stride_rows = 0U) {
     __shared__ float red[Width / 256U];
+    const std::size_t tile = blockIdx.y;
     const std::size_t row = blockIdx.x;
+    const std::size_t xrow = tile * x_stride_rows + row;
+    const std::size_t yrow = tile * y_stride_rows + row;
     const unsigned c0 = threadIdx.x * 8U;
     float v[8];
     float s = 0.0F;
-    const h8 xv = *reinterpret_cast<const h8*>(x + row * width + c0);
+    const h8 xv = *reinterpret_cast<const h8*>(x + xrow * width + c0);
 #pragma unroll
     for (unsigned k = 0; k < 8U; ++k) { v[k] = h(xv[k]); s += v[k]; }
     const float mu = block_sum<Width / 8U>(s, red) / float(width);
@@ -103,7 +107,7 @@ __global__ __launch_bounds__(Width / 8U) void layer_norm_kernel(const _Float16* 
     h8 out;
 #pragma unroll
     for (unsigned k = 0; k < 8U; ++k) out[k] = r16(((v[k] - mu) * inv) * h(wv[k]) + h(bv[k]));
-    *reinterpret_cast<h8*>(y + row * width + c0) = out;
+    *reinterpret_cast<h8*>(y + yrow * width + c0) = out;
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -168,16 +172,17 @@ template <unsigned Heads, unsigned Pairs>
 __global__ __launch_bounds__(256) void rms_rope_kernel(const _Float16* __restrict__ qkv, const _Float16* __restrict__ rc,
                                                        const _Float16* __restrict__ rs, _Float16* __restrict__ Q,
                                                        _Float16* __restrict__ Kh, _Float16* __restrict__ V, unsigned L, unsigned Lp) {
+    const std::size_t tile = blockIdx.y;
     const unsigned item = blockIdx.x * 256U + threadIdx.x;
     if (item >= Lp * Heads * 3U) return;
     const unsigned which = item % 3U, hd = (item / 3U) % Heads, tok = item / (Heads * 3U);
-    _Float16* dst = (which == 0U ? Q : which == 1U ? Kh : V) + (std::size_t(hd) * Lp + tok) * 64U;
+    _Float16* dst = (which == 0U ? Q : which == 1U ? Kh : V) + ((tile * Heads + std::size_t(hd)) * Lp + tok) * 64U;
     if (tok >= L) {  // padding rows [L, Lp): zeroed on every call (no stale values from an earlier, larger call)
 #pragma unroll
         for (unsigned d = 0; d < 64U; d += 8U) *reinterpret_cast<h8*>(dst + d) = h8{};
         return;
     }
-    const _Float16* src = qkv + std::size_t(tok) * (Heads * 192U) + hd * 192U + which * 64U;
+    const _Float16* src = qkv + (tile * L + std::size_t(tok)) * (Heads * 192U) + hd * 192U + which * 64U;
     if (which == 2U) {
 #pragma unroll
         for (unsigned d = 0; d < 64U; d += 8U) *reinterpret_cast<h8*>(dst + d) = *reinterpret_cast<const h8*>(src + d);
@@ -214,11 +219,14 @@ __global__ __launch_bounds__(256) void attention_kernel(const _Float16* __restri
                                                         unsigned L, unsigned Lp) {
     __shared__ __align__(16) _Float16 ks[kAK * kAPitch];   // [key][d]
     __shared__ __align__(16) _Float16 vt[64U * kAPitch];   // [d][key]
-    const unsigned t = threadIdx.x, lane = t % 32U, wave = t / 32U, hd = blockIdx.y;
+    constexpr unsigned heads = Width / 64U;
+    const unsigned t = threadIdx.x, lane = t % 32U, wave = t / 32U;
+    const unsigned tile = blockIdx.y / heads, hd = blockIdx.y % heads;
     const unsigned q0 = blockIdx.x * kAQ + wave * 16U;
-    const _Float16* qh = Q + std::size_t(hd) * Lp * 64U;
-    const _Float16* kh = Kh + std::size_t(hd) * Lp * 64U;
-    const _Float16* vh = V + std::size_t(hd) * Lp * 64U;
+    const std::size_t kv_base = (std::size_t(tile) * heads + hd) * Lp * 64U;
+    const _Float16* qh = Q + kv_base;
+    const _Float16* kh = Kh + kv_base;
+    const _Float16* vh = V + kv_base;
     const unsigned myq = min(q0 + lane % 16U, Lp - 1U);
     h16 qf[4];
 #pragma unroll
@@ -305,7 +313,7 @@ __global__ __launch_bounds__(256) void attention_kernel(const _Float16* __restri
 #pragma unroll
         for (unsigned e = 0; e < 8U; ++e) {
             const unsigned d = 16U * dt + 2U * e + (upper ? 1U : 0U);
-            O[std::size_t(q) * Width + hd * 64U + d] = nan_to_num16(r16(o[dt][e] * inv));
+            O[(std::size_t(tile) * L + q) * Width + hd * 64U + d] = nan_to_num16(r16(o[dt][e] * inv));
         }
 }
 
@@ -316,18 +324,21 @@ template <unsigned Width>
 __global__ __launch_bounds__(256) void embed_kernel(const _Float16* __restrict__ zin, const _Float16* __restrict__ w,
                                                     const _Float16* __restrict__ b, const _Float16* __restrict__ reg,
                                                     _Float16* __restrict__ x, unsigned P) {
+    const std::size_t tile = blockIdx.y;
     const std::size_t i = std::size_t(blockIdx.x) * 256U + threadIdx.x;
     if (i >= std::size_t(P + 5U) * Width) return;
     const unsigned r = unsigned(i / Width), n = unsigned(i % Width);
+    _Float16* x_tile = x + tile * std::size_t(P + 5U) * Width;
+    const _Float16* zin_tile = zin + tile * std::size_t(24U) * P;
     if (r >= P) {
-        x[i] = r < P + 4U ? reg[(r - P) * Width + n] : r16(0.0F);
+        x_tile[i] = r < P + 4U ? reg[(r - P) * Width + n] : r16(0.0F);
         return;
     }
     float acc[8] = {};
 #pragma unroll
-    for (unsigned c = 0; c < 24U; ++c) acc[c % 8U] += h(zin[std::size_t(c) * P + r]) * h(w[n * 24U + c]);
+    for (unsigned c = 0; c < 24U; ++c) acc[c % 8U] += h(zin_tile[std::size_t(c) * P + r]) * h(w[n * 24U + c]);
     const float s = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
-    x[i] = r16(h(r16(s)) + h(b[n]));
+    x_tile[i] = r16(h(r16(s)) + h(b[n]));
 }
 }  // namespace
 
@@ -413,6 +424,49 @@ void embed(const _Float16* zin, const _Float16* w, const _Float16* b, const _Flo
     else if (width == 1024U) STRIX_HIP_LAUNCH(Rdna3Layout, embed_kernel<1024U><<<blocks, 256, 0, st>>>(zin, w, b, reg, x, P));
     else throw std::invalid_argument("h3 vae embed: unsupported width");
     launched("embed");
+}
+void layer_norm_batch(const _Float16* x, const _Float16* w, const _Float16* b, _Float16* y,
+                      unsigned rows, unsigned x_stride_rows, unsigned y_stride_rows,
+                      unsigned batch, hipStream_t st, unsigned width) {
+    if (rows == 0U || batch == 0U || batch > 65535U)
+        throw std::invalid_argument("h3 vae norm batch: invalid grid");
+    const dim3 grid(rows, batch);
+    if (width == 2048U) STRIX_HIP_LAUNCH(Rdna3Layout, layer_norm_kernel<2048U><<<grid, 256, 0, st>>>(x, w, b, y, width, 1e-5F, x_stride_rows, y_stride_rows));
+    else if (width == 1024U) STRIX_HIP_LAUNCH(Rdna3Layout, layer_norm_kernel<1024U><<<grid, 128, 0, st>>>(x, w, b, y, width, 1e-5F, x_stride_rows, y_stride_rows));
+    else throw std::invalid_argument("h3 vae norm batch: unsupported width");
+    launched("layer_norm_batch");
+}
+void rms_rope_batch(const _Float16* qkv, const _Float16* rc, const _Float16* rs, _Float16* Q, _Float16* K, _Float16* V,
+                    unsigned L, unsigned Lp, unsigned batch, hipStream_t st, unsigned heads, unsigned pairs) {
+    if (batch == 0U || batch > 65535U)
+        throw std::invalid_argument("h3 vae rope batch: invalid batch");
+    const dim3 grid((Lp * heads * 3U + 255U) / 256U, batch);
+    if (heads == 32U && pairs == 24U) STRIX_HIP_LAUNCH(Rdna3Layout, rms_rope_kernel<32U, 24U><<<grid, 256, 0, st>>>(qkv, rc, rs, Q, K, V, L, Lp));
+    else if (heads == 16U && pairs == 16U) STRIX_HIP_LAUNCH(Rdna3Layout, rms_rope_kernel<16U, 16U><<<grid, 256, 0, st>>>(qkv, rc, rs, Q, K, V, L, Lp));
+    else throw std::invalid_argument("h3 vae rope batch: unsupported head/pair geometry");
+    launched("rms_rope_batch");
+}
+void attention_batch(const _Float16* Q, const _Float16* K, const _Float16* V, _Float16* O,
+                     unsigned L, unsigned Lp, unsigned batch, hipStream_t st, unsigned width) {
+    if (Lp % kAK) throw std::invalid_argument("h3 vae attention batch: Lp % 64");
+    const unsigned heads = width == 2048U ? 32U : width == 1024U ? 16U : 0U;
+    if (!heads) throw std::invalid_argument("h3 vae attention batch: unsupported width");
+    if (batch == 0U || batch > 65535U / heads)
+        throw std::invalid_argument("h3 vae attention batch: invalid batch");
+    const dim3 grid((L + kAQ - 1U) / kAQ, batch * heads);
+    if (width == 2048U) STRIX_HIP_LAUNCH(Rdna3Layout, attention_kernel<2048U><<<grid, 256, 0, st>>>(Q, K, V, O, L, Lp));
+    else STRIX_HIP_LAUNCH(Rdna3Layout, attention_kernel<1024U><<<grid, 256, 0, st>>>(Q, K, V, O, L, Lp));
+    launched("attention_batch");
+}
+void embed_batch(const _Float16* zin, const _Float16* w, const _Float16* b, const _Float16* reg, _Float16* x,
+                 unsigned P, unsigned batch, hipStream_t st, unsigned width) {
+    if (batch == 0U || batch > 65535U)
+        throw std::invalid_argument("h3 vae embed batch: invalid batch");
+    const dim3 grid(unsigned((std::size_t(P + 5U) * width + 255U) / 256U), batch);
+    if (width == 2048U) STRIX_HIP_LAUNCH(Rdna3Layout, embed_kernel<2048U><<<grid, 256, 0, st>>>(zin, w, b, reg, x, P));
+    else if (width == 1024U) STRIX_HIP_LAUNCH(Rdna3Layout, embed_kernel<1024U><<<grid, 256, 0, st>>>(zin, w, b, reg, x, P));
+    else throw std::invalid_argument("h3 vae embed batch: unsupported width");
+    launched("embed_batch");
 }
 
 }  // namespace strix::h3::vae::gpu
