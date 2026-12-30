@@ -1549,6 +1549,10 @@ struct Forward::Impl {
                 const bool wide = parsed->matrix != 2U;
                 const std::uint32_t want_r = wide ? c.expert_ff : c.latent;
                 const std::uint32_t want_c = wide ? c.latent : c.expert_ff;
+                if (m.bits != strix::weight::rot_lut::kPairBits && m.bits != strix::weight::rot_lut::kPair275Bits) {
+                    throw std::runtime_error("hy4 rot-lut: unsupported routed pair width " + std::to_string(m.bits) +
+                                             " (only 325 and 275 are implemented)");
+                }
                 const bool shape_ok = m.bits == strix::weight::rot_lut::kPairBits
                     ? (m.tiles325.shape.rows == want_r && m.tiles325.shape.columns == want_c)
                     : (m.tiles275.shape.rows == want_r && m.tiles275.shape.columns == want_c);
