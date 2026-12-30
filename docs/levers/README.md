@@ -2029,6 +2029,7 @@ Removal candidates, not proven dead.
 | `STRIX_NANO_MOE_MASK6_TILE16` | flag | off | exact | `docs/toggles.md` |
 | `STRIX_NANO_MOE_Q8_1` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_MOE_REGW` | flag | off | unclassified | `docs/toggles.md` |
+| `STRIX_NANO_MOE_REGW_FAST_UP16` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_MOE_SOA` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_MOE_TILE_M` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_MOE_VAR16` | flag | off | unclassified | `docs/toggles.md` |

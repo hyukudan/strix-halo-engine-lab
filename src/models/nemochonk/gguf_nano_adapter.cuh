@@ -89,6 +89,7 @@
 #include "strix/hip/core/dsa_index_select.cuh"
 #include "strix/hip/core/dsa_selected_pf.cuh"
 #include "strix/core/bitwise_compare.hpp"
+#include "strix/hip/core/b17_up16.hpp"
 #include "strix/hip/core/moe_regw_pf.cuh"
 #include "strix/models/nemochonk/nano_dsa_bind.hpp"
 #include "models/nemochonk/nano_hip_pf.cuh"
@@ -11650,7 +11651,7 @@ struct NanoRunner {
     bool draft_shortlist_replicated = false;
     bool skip_indexer = false;
 #ifdef __HIPCC__
-    bool dsa_topk = false, moe_regw = false;
+    bool dsa_topk = false, moe_regw = false, moe_regw_fast_up16 = false;
     int moe_dump_layer = -1;
     std::unordered_map<unsigned, nano_dsa::Binding> dsa_layers;
 #endif
@@ -15576,7 +15577,10 @@ struct NanoRunner {
                     nano_hip_pf::gather_f32_to_f16_kernel<<<total_slots, 128, 0, stream>>>(
                         pf.moe_z->p, pf.sorted_tok->p, reinterpret_cast<_Float16 *>(z16), total_slots, cfg.latent);
                     gpu::check(hipGetLastError());
-                    gpu::check(rw::launch<true, Ops>(pf.regw, pf.offsets->p, up_exps.dev->p, z16, act16,
+                    const auto launch_up = moe_regw_fast_up16 && cfg.expert_clamp == 16.0f
+                        ? &rw::launch<true, strix::hip::core::b17::FastUp16Ops<Ops>>
+                        : &rw::launch<true, Ops>;
+                    gpu::check(launch_up(pf.regw, pf.offsets->p, up_exps.dev->p, z16, act16,
                         cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream, gfx1151_wave32()));
                     gpu::check(rw::launch<false, Ops>(pf.regw, nullptr, dn_exps.original_down(), act16,
                         pf.moe_slots->p, cfg.experts, total_slots, INTER, cfg.latent, -1.f, stream, gfx1151_wave32()));
@@ -19330,6 +19334,8 @@ inline int run_main(int argc, char **argv) {
             throw std::invalid_argument("STRIX_NANO_DSA_TOPK requires non-exact single-stream, single-rank gfx1151 wave32 WMMA 16x256 prefill");
     }
     runner.moe_regw = strix::envcfg::flag("STRIX_NANO_MOE_REGW", false, strix::EnvFlagMatch::exact);
+    runner.moe_regw_fast_up16 = profile != "exact" &&
+        strix::envcfg::flag("STRIX_NANO_MOE_REGW_FAST_UP16", false, strix::EnvFlagMatch::exact);
     runner.moe_dump_layer = strix::envcfg::number("STRIX_NANO_MOE_DUMP_LAYER", -1, -1,
                                                  static_cast<int>(runner.cfg.n_layers) - 1);
     if (runner.moe_regw && profile == "exact")
