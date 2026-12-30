@@ -313,6 +313,12 @@ FP32 storage. The existing scratch allocation is reused.
 head when HIP direct GDP prefill is active. It shares Q/K across all 64
 values. Experimental and off by default pending native parity and timing.
 
+With `STRIX_NANO_DENSE_IU4A4=1`, two independent HIP load options default off.
+`STRIX_NANO_A4_FROM_BF16=1` builds rotated images directly from BF16 with
+`mse_s16` before IU4 conversion, including paired gates and GDP6. This
+increases load time and peak memory. The default uses IU4 G64 with `amax`.
+`STRIX_NANO_A4_SKIP_ROUTER=1` leaves MoE routers on W4A16 during prefill.
+
 `STRIX_NANO_GDP_BETA_ALPHA_A4=1` enables an experimental 96-row HIP A4
 projection for 24-head GDP prefill. It defaults off and requires fast or
 turbo with `STRIX_NANO_DENSE_IU4A4=1` and `--dense-fmt iu4`. On a dense A4
@@ -321,7 +327,7 @@ Fused GDP6 paths take precedence. Projection timing charges both to beta.
 
 `STRIX_NANO_GDP6_SINGLE_A4=1` opts into experimental HIP GDP prefill with
 `STRIX_NANO_DENSE_IU4A4=1`. Restart to build one additional 18,528-row image
-per eligible layer. This requires 24 local heads, six IU4 G64 projections
+per eligible layer. This requires 24 local heads, six projections of the selected type
 and an input width divisible by 128. Prefill with at least 16 tokens can use
 one activation pack and one GEMM followed by six strided copies. The image
 and contiguous output scratch cost extra memory. Ineligible calls retain

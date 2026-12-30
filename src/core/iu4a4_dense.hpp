@@ -70,6 +70,15 @@ struct RowMajorG64Source {
     }
 };
 
+struct RowMajorBf16Source {
+    const std::uint16_t* weights;
+    unsigned in;
+    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, auto dst) const {
+        const auto* block = weights + std::size_t(col) * in + b * rot::kBlock;
+        return rot::requantise_bf16(block, b, col, n, dst, rot::WeightRule::mse_s16);
+    }
+};
+
 struct Weights {
     const std::uint8_t* codes;  // rotated pack, tile layout [in/16][n/16][16][8]
     const float* step;          // step_index order
