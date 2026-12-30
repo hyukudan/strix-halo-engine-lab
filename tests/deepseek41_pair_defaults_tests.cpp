@@ -1145,17 +1145,17 @@ void test_profile() {
         check(threw, "duplicate --profile is an argument error");
     }
     {
-        // The serve entry's implicit preset (Effective): no word resolves as '--profile fast'; an explicit word and
+        // The serve entry's implicit preset (Effective): no word resolves as '--profile turbo'; an explicit word and
         // the baseline switch keep their tier.
         const World w;
         const std::vector<std::string> plain{MODEL, "--rank", "0", "--transport", "usb4auto"};
-        auto fast_args = plain;
-        fast_args.insert(fast_args.end(), {"--profile", "fast"});
+        auto turbo_args = plain;
+        turbo_args.insert(turbo_args.end(), {"--profile", "turbo"});
         const auto implicit = w.run(pd::App::serve, plain, {}, pd::kImplicitServeProfile);
-        const auto fast = w.run(pd::App::serve, fast_args);
-        check(implicit.profile->profile == pr::Name::fast && implicit.profile->fingerprint() == fast.profile->fingerprint() &&
-                  implicit.args == fast.args && implicit.set_env == fast.set_env,
-              "serve: no --profile resolves the FAST preset");
+        const auto turbo = w.run(pd::App::serve, turbo_args);
+        check(implicit.profile->profile == pr::Name::turbo && implicit.profile->fingerprint() == turbo.profile->fingerprint() &&
+                  implicit.args == turbo.args && implicit.set_env == turbo.set_env,
+              "serve: no --profile resolves the TURBO preset");
         check(w.run(pd::App::serve, plain).profile->profile == pr::Name::standard, "resolve: no implicit preset, no tier change");
         for (const char* word : {"exact", "default"}) {
             auto args = plain;

@@ -159,7 +159,7 @@ shortlist_control = [248044, 248320]
 
 # Launchers project these columns into the engine's native, gated registry.
 [presets]
-default = "fast"
+default = "turbo"
 native_kv = "bf16"
 
 [presets.native_resolution]
