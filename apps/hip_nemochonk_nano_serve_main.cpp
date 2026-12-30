@@ -461,16 +461,17 @@ public:
             job.prompt.size(), chunk,
             make_pair_traits(runner_, pair_mode_, /*has_images=*/false),
             make_pair_policy(decode_route_, use_mtp));
+        const bool pair_tp2_decode = pair_mode_ && (route.decode == handoff::Decode::tensor);
+        const bool pair_ring_prefill = pair_mode_ && (route.prefill == handoff::Prefill::ring);
+        const bool route_uses_mtp = use_mtp && (!pair_mode_ || pair_tp2_decode);
         const std::uint64_t windows = count_windows(job.prompt.size(), chunk);
-        stats.engine_extra.emplace_back("pair_route", make_route_extra_json(route, windows, use_mtp));
-        if (telemetry_) telemetry_->record_route(route, windows, use_mtp);
+        stats.engine_extra.emplace_back("pair_route", make_route_extra_json(route, windows, route_uses_mtp));
+        if (telemetry_) telemetry_->record_route(route, windows, route_uses_mtp);
 
         if (job.on_admitted) job.on_admitted();
 
         bool exchanged_in_turn = false;
         std::uint64_t req_seq = 0;
-        const bool pair_tp2_decode = pair_mode_ && (route.decode == handoff::Decode::tensor);
-        const bool pair_ring_prefill = pair_mode_ && (route.prefill == handoff::Prefill::ring);
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         struct ActiveGuard {
             std::shared_ptr<NanoEp2State> state;
@@ -549,7 +550,7 @@ public:
                                                          runner_.stream));
                     gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner_.d_pos.p, &pos, sizeof(unsigned),
                                                          STRIX_NANO_SERVE_API(MemcpyHostToDevice), runner_.stream));
-                    runner_.forward_batch_device(t, runner_.d_pos.p, false);
+                    runner_.forward_batch_device(t, runner_.d_pos.p, false, &pos);
                     if (runner_.mtp_drafter) runner_.warm_mtp_chunk(pos, t);
                     pos += t;
                 }
@@ -607,7 +608,7 @@ public:
                 (void)decode_round;
 #endif
                 ++stats.cycles;
-                if (runner_.mtp_drafter && context_ - pos >= 2U && job.max_tokens - stats.generated_tokens >= 2U) {
+                if (runner_.mtp_drafter && (!pair_mode_ || pair_tp2_decode) && context_ - pos >= 2U && job.max_tokens - stats.generated_tokens >= 2U) {
                     const unsigned remaining = static_cast<unsigned>(
                         std::min<std::uint64_t>(job.max_tokens - stats.generated_tokens, context_ - pos));
                     const unsigned max_copy_k = (copy && copy_max_) ? std::min(copy_max_, remaining - 1U) : 0U;
@@ -620,6 +621,12 @@ public:
                     const unsigned accepted = verify_round(
                         pos, next_id, K, draft, target, copy ? &history : nullptr,
                         proposal.count ? &proposal : nullptr, solo_decode_phase);
+                    stats.proposed += K;
+                    stats.accepted += accepted;
+                    if (proposal.count) {
+                        stats.ngram_rows += K;
+                        stats.ngram_accepted += accepted;
+                    }
                     for (unsigned i = 0U; i < accepted && stats.finish == "length"; ++i) {
                         if (copy) history.append(draft[i]);
                         ++pos;
@@ -1350,7 +1357,8 @@ int run(int argc, char** argv) {
         };
         cb.run_request = [&](const pc::RequestFrame& frame, std::span<const std::int32_t> prompt_i32) {
             const auto route = frame.route();
-            telemetry->record_route(route, count_windows(prompt_i32.size(), chunk), use_mtp);
+            const bool route_uses_mtp = use_mtp && (route.decode == handoff::Decode::tensor);
+            telemetry->record_route(route, count_windows(prompt_i32.size(), chunk), route_uses_mtp);
             if (route.prefill == handoff::Prefill::solo && route.decode == handoff::Decode::solo) {
                 return;
             }
@@ -1374,7 +1382,7 @@ int run(int argc, char** argv) {
                                                          runner.stream));
                     gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner.d_pos.p, &pos, sizeof(unsigned),
                                                          STRIX_NANO_SERVE_API(MemcpyHostToDevice), runner.stream));
-                    runner.forward_batch_device(t, runner.d_pos.p, false);
+                    runner.forward_batch_device(t, runner.d_pos.p, false, &pos);
                     if (runner.mtp_drafter) runner.warm_mtp_chunk(pos, t);
                     pos += t;
                 }
