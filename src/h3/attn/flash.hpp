@@ -91,7 +91,7 @@ __device__ __forceinline__ unsigned slot(unsigned r) { return (r & ~15U) + 2U * 
 // (keeps the LGKM queue for the K / V^T fragment reads); bit 1 interleaves each WMMA with the next fragment's two
 // ds_read_b128 (sched_group_barrier), so fragment reads run one WMMA ahead.
 template <unsigned D, bool Fused, unsigned Ablate, unsigned W, bool Early, bool Persistent, bool PP, unsigned Tune,
-          class Walk, class Args>
+          class Walk, class Args, bool TailPool = false>
 __device__ __forceinline__ void run(const Args& a) {
     static_assert(D % 32U == 0U && D <= 128U && (W == 8U || W == 16U));
     constexpr float kC = scale_log2<D>();
@@ -123,7 +123,9 @@ __device__ __forceinline__ void run(const Args& a) {
     for (unsigned item = Persistent ? blockIdx.x : 0U; item < (Persistent ? items : 1U); item += Persistent ? gridDim.x : 1U) {
     if (Persistent && item != blockIdx.x) lds_barrier();  // the previous item's LDS reads are done
     const unsigned head = Persistent ? item % per_z / tiles : blockIdx.y, z = Persistent ? item / per_z : blockIdx.z;
-    const unsigned tile = Persistent ? item % tiles : blockIdx.x;
+    unsigned tile_base = 0U;
+    if constexpr (TailPool) tile_base = a.tile0;
+    const unsigned tile = Persistent ? item % tiles : (tile_base + blockIdx.x);
     const auto& kb = a.blocks[z];
     const std::uint16_t* kp = kb.k;
     const std::uint16_t* vp = kb.vt;
