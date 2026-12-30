@@ -92,6 +92,23 @@ int main() {
     CHECK(src.value.bind(gdp::alpha, rows, bytes));
     CHECK(src.value(gdp::alpha, 1, 0) == 7.f && src.value(gdp::alpha, 1, 1) == -8.f);
     CHECK(src.value(gdp::alpha, 1, 67) == 6.f);
+    using Pair = gdp::BetaAlpha;
+    static_assert(Pair::split == 72 && Pair::rows == 96);
+    std::vector<std::uint16_t> beta_plane(72 * 34, 0x3c00U);
+    for (unsigned i = 0; i < 72 * 32; ++i) beta_plane[i] = i * 19U;
+    Pair pair{src.value};
+    CHECK(pair.value.bind(gdp::beta, 72, {reinterpret_cast<const std::uint8_t*>(beta_plane.data()),
+                                         beta_plane.size() * sizeof(std::uint16_t)}));
+    std::vector<std::uint8_t> actual(96 * 64), expected(96 * 64);
+    for (unsigned col = 0; col < 96; ++col) {
+        const unsigned p = col < 72 ? gdp::beta : gdp::alpha;
+        const unsigned r = col < 72 ? col : col - 72;
+        CHECK(Pair::plane(col) == p && Pair::local(col) == r);
+        const auto read = [&](unsigned i) { return pair.value(p, r, i); };
+        const float ref = strix::core::iu4a4_rot::requantise_values(read, 0, col, 96, expected.data());
+        CHECK(pair.requantise(col, 0, 96, actual.data()) == ref);
+    }
+    CHECK(actual == expected);
     static_assert(gdp::T2::rows == 18528 && gdp::T2::tiles == 1158);
     static_assert(!Layout<0>::physical(256).admitted());
     CHECK(!Layout<0>::fits_output({}, 1));

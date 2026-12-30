@@ -2396,14 +2396,18 @@ struct ResidentStore {
     };
     std::map<std::string, GdpA4Weight> gdp_a4_map;
 
+    std::map<std::string, A4W4Weight> beta_alpha_a4_map;
+
+    template<bool GatesOnly = false>
     size_t build_gdp_a4(const std::string &prefix, unsigned in, hipStream_t stream) {
         namespace gdp = strix::core::iu4a4_gdp6;
         using Shape = gdp::T2;
         constexpr const char *names[] = {"attn_q.weight", "attn_k.weight", "attn_v.weight",
                                          "ssm_beta.weight", "ssm_alpha.weight", "attn_gate.weight"};
-        Shape::Source<gdp::G64Values> src{};
+        std::conditional_t<GatesOnly, gdp::BetaAlpha, Shape::Source<gdp::G64Values>> src{};
         src.value.in = in;
         for (unsigned i = 0; i < gdp::count; ++i) {
+            if (GatesOnly && i != gdp::beta && i != gdp::alpha) continue;
             const auto it = map.find(prefix + names[i]);
             if (it == map.end()) return 0;
             const auto &rt = it->second;
@@ -2412,19 +2416,35 @@ struct ResidentStore {
                 rt.info->dims[0] != in || rt.info->dims[1] != Shape::slice(i).size ||
                 !src.value.bind(i, Shape::slice(i).size, {rt.dev->p, rt.dev->n})) return 0;
         }
-        const auto layout = Shape::physical(in);
-        GdpA4Weight w;
-        w.in = in;
-        w.n = Shape::rows;
-        w.codes = std::make_unique<gpu::Buffer<Byte>>(layout.weight_code_bytes());
-        w.steps = std::make_unique<gpu::Buffer<float>>(layout.weight_step_bytes() / sizeof(float));
-        std::span<Byte> codes{w.codes->p, w.codes->n};
-        std::span<float> steps{w.steps->p, w.steps->n};
-        if (!Shape::fits(in, codes, steps)) return 0;
-        gpu::check(w.image.enqueue_build(src, in, codes, steps,
-                                         strix::core::iu4a4_projections::RoundPolicy::none, stream));
-        gdp_a4_map.emplace(prefix, std::move(w));
-        return codes.size_bytes() + steps.size_bytes();
+        if constexpr (GatesOnly) {
+            namespace dense = strix::core::iu4a4_dense;
+            constexpr unsigned rows = gdp::BetaAlpha::rows;
+            A4W4Weight w;
+            w.in = in;
+            w.n = rows;
+            const auto cb = dense::weight_code_bytes(in, rows);
+            const auto sb = dense::weight_step_bytes(in, rows);
+            w.codes = std::make_unique<gpu::Buffer<Byte>>(cb);
+            w.steps = std::make_unique<gpu::Buffer<float>>(sb / sizeof(float));
+            dense::enqueue_requantise_source(src, in, rows, w.codes->p, w.steps->p, stream);
+            gpu::check(hipGetLastError());
+            beta_alpha_a4_map.emplace(prefix, std::move(w));
+            return cb + sb;
+        } else {
+            const auto layout = Shape::physical(in);
+            GdpA4Weight w;
+            w.in = in;
+            w.n = Shape::rows;
+            w.codes = std::make_unique<gpu::Buffer<Byte>>(layout.weight_code_bytes());
+            w.steps = std::make_unique<gpu::Buffer<float>>(layout.weight_step_bytes() / sizeof(float));
+            std::span<Byte> codes{w.codes->p, w.codes->n};
+            std::span<float> steps{w.steps->p, w.steps->n};
+            if (!Shape::fits(in, codes, steps)) return 0;
+            gpu::check(w.image.enqueue_build(src, in, codes, steps,
+                                             strix::core::iu4a4_projections::RoundPolicy::none, stream));
+            gdp_a4_map.emplace(prefix, std::move(w));
+            return codes.size_bytes() + steps.size_bytes();
+        }
     }
 
     void build_all_a4w4_dense(STRIX_GN_API(Stream_t) stream, const char *label, unsigned heads, unsigned in) {
@@ -2454,12 +2474,17 @@ struct ResidentStore {
             ++count;
         }
         // Keep individual images for other callers and scratch/admission misses.
-        if (strix::envcfg::nano_gdp6_single_a4() && heads == strix::core::iu4a4_gdp6::T2::heads &&
+        const bool single = strix::envcfg::nano_gdp6_single_a4();
+        const bool pair = strix::envcfg::nano_gdp_beta_alpha_a4();
+        if ((single || pair) && heads == strix::core::iu4a4_gdp6::T2::heads &&
             in % 128U == 0 && strix::core::iu4a4_gdp6::T2::physical(in).admitted()) {
             constexpr std::string_view suffix = "ssm_beta.weight";
             for (const auto &entry : map)
-                if (entry.first.ends_with(suffix))
-                    total_b += build_gdp_a4(entry.first.substr(0, entry.first.size() - suffix.size()), in, stream);
+                if (entry.first.ends_with(suffix)) {
+                    const auto prefix = entry.first.substr(0, entry.first.size() - suffix.size());
+                    if (single) total_b += build_gdp_a4(prefix, in, stream);
+                    if (pair) total_b += build_gdp_a4<true>(prefix, in, stream);
+                }
         }
         gpu::check(hipStreamSynchronize(stream));
         if (count == 0)
@@ -14058,22 +14083,37 @@ struct NanoRunner {
             double mk = prof_mark(); pf_prof.gdp_k_ms += mk;
             launch_matmat(p + "attn_v.weight", pf.x->p, pf.gdp_v->p, T, cfg.hidden, GH * 192, -1.f, x_cast, a4_gdp_reuse, true);
             double mv = prof_mark(); pf_prof.gdp_v_ms += mv;
-            // Same stream and contiguous [T, hidden] input. Only reuse FP16 if beta wrote it.
-            AttentionCasts ssm_casts;
 #ifdef __HIPCC__
-            constexpr bool track_ssm = true;
-            const bool beta_cast = x_cast;
-#else
-            constexpr bool track_ssm = false;
-            const bool beta_cast = false;
+            const auto pair = store.beta_alpha_a4_map.find(p);
+            if (a4_gdp_reuse && GH == 24U && pair != store.beta_alpha_a4_map.end() &&
+                pair->second.in == cfg.hidden && pf.hip_a4_cache.matches(pf.x->p, T, cfg.hidden)) {
+                namespace dense = strix::core::iu4a4_dense;
+                const auto &w = pair->second;
+                const dense::Act act{pf.hip_a4_codes->p, pf.hip_a4_u->p, pf.hip_a4_base->p, T, w.in};
+                dense::matmul_prequantized({w.codes->p, w.steps->p, w.in, w.n}, act,
+                    dense::OutCols{pf.gdp_beta->p, w.n, w.n / 16U}, stream,
+                    strix::core::iu4a4_gdp6::BetaAlphaStore{{}, pf.gdp_beta->p, pf.gdp_decay->p});
+                pf_prof.gdp_beta_ms += prof_mark(); // Includes alpha.
+            } else
 #endif
-            launch_matmat_from(store, p + "ssm_beta.weight", pf.x->p, pf.gdp_beta->p, T, cfg.hidden, GH * 3,
-                               -1.f, beta_cast, a4_gdp_reuse, true, track_ssm ? &ssm_casts : nullptr);
-            double mb = prof_mark(); pf_prof.gdp_beta_ms += mb;
-            ssm_casts.bf16 = false;
-            launch_matmat_from(store, p + "ssm_alpha.weight", pf.x->p, pf.gdp_decay->p, T, cfg.hidden, GH,
-                               -1.f, x_cast, a4_gdp_reuse, true, track_ssm ? &ssm_casts : nullptr);
-            double ma = prof_mark(); pf_prof.gdp_alpha_ms += ma;
+            {
+                // Same stream and contiguous [T, hidden] input. Only reuse FP16 if beta wrote it.
+                AttentionCasts ssm_casts;
+#ifdef __HIPCC__
+                constexpr bool track_ssm = true;
+                const bool beta_cast = x_cast;
+#else
+                constexpr bool track_ssm = false;
+                const bool beta_cast = false;
+#endif
+                launch_matmat_from(store, p + "ssm_beta.weight", pf.x->p, pf.gdp_beta->p, T, cfg.hidden, GH * 3,
+                                   -1.f, beta_cast, a4_gdp_reuse, true, track_ssm ? &ssm_casts : nullptr);
+                double mb = prof_mark(); pf_prof.gdp_beta_ms += mb;
+                ssm_casts.bf16 = false;
+                launch_matmat_from(store, p + "ssm_alpha.weight", pf.x->p, pf.gdp_decay->p, T, cfg.hidden, GH,
+                                   -1.f, x_cast, a4_gdp_reuse, true, track_ssm ? &ssm_casts : nullptr);
+                double ma = prof_mark(); pf_prof.gdp_alpha_ms += ma;
+            }
             launch_matmat(p + "attn_gate.weight", pf.x->p, pf.gdp_gate->p, T, cfg.hidden, GH * 64, -1.f, x_cast, a4_gdp_reuse, true);
             double mg = prof_mark(); pf_prof.gdp_gate_ms += mg;
             pf_prof.gdp_proj_ms = pf_prof.gdp_q_ms + pf_prof.gdp_k_ms + pf_prof.gdp_v_ms +
@@ -19203,6 +19243,8 @@ inline int run_main(int argc, char **argv) {
         if (profile == "exact" && band128_req) {
             throw std::invalid_argument("STRIX_NANO_BF16_BAND128=1 is disallowed under --profile exact (enqueue_tight_rows changes FP32 reduction order vs raw BF16)");
         }
+        if (strix::envcfg::nano_gdp_beta_alpha_a4() && (profile == "exact" || !dense_iu4a4_enabled()))
+            throw std::invalid_argument("STRIX_NANO_GDP_BETA_ALPHA_A4=1 requires fast/turbo and STRIX_NANO_DENSE_IU4A4=1");
         if (dense_iu4a4_enabled() && dense_fmt != DenseFmt::IU4) {
             throw std::runtime_error("STRIX_NANO_DENSE_IU4A4=1 requires --dense-fmt iu4");
         }

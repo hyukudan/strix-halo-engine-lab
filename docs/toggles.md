@@ -306,6 +306,12 @@ FP32 storage. The existing scratch allocation is reused.
 head when HIP direct GDP prefill is active. It shares Q/K across all 64
 values. Experimental and off by default pending native parity and timing.
 
+`STRIX_NANO_GDP_BETA_ALPHA_A4=1` enables an experimental 96-row HIP A4
+projection for 24-head GDP prefill. It defaults off and requires fast or
+turbo with `STRIX_NANO_DENSE_IU4A4=1` and `--dense-fmt iu4`. On a dense A4
+activation cache hit, the GEMM writes compact beta and alpha outputs.
+Fused GDP6 paths take precedence. Projection timing charges both to beta.
+
 `STRIX_NANO_GDP6_SINGLE_A4=1` opts into experimental HIP GDP prefill with
 `STRIX_NANO_DENSE_IU4A4=1`. Restart to build one additional 18,528-row image
 per eligible layer. This requires 24 local heads, six IU4 G64 projections

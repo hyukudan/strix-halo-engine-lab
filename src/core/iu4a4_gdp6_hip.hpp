@@ -5,6 +5,19 @@
 
 namespace strix::core::iu4a4_gdp6 {
 
+// Split at the store so both beta packers and the in-place decay
+// precompute keep their compact token strides, without a scatter launch.
+struct BetaAlphaStore : f16_dense_tall::RawStore {
+    float *beta_out, *alpha_out;
+
+    __device__ Tile open(unsigned tile, const f16_dense_tall::ColumnTile&, unsigned c) const {
+        const unsigned col = tile * 16U + c;
+        const unsigned p = BetaAlpha::plane(col);
+        return {p == beta ? beta_out : alpha_out, T2::slice(p).size, BetaAlpha::local(col)};
+    }
+    template<class F> __device__ void run(F&& f) { f(*this); }
+};
+
 // Opt in at load time. The caller validates the device reader and keeps its
 // weights alive through the pack. The two disjoint planes outlive all calls.
 template<class Shape = T2>
