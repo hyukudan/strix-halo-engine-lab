@@ -23,6 +23,30 @@ static_assert(!Head::admits_device(true, 2, Head::vocab, half_rows, Head::width,
 static_assert(!Head::admits_device(true, 2, 0, half_rows, Head::width, packed));
 static_assert(!Head::admits_device(true, 3, 0, half_rows, Head::width, packed / 2));
 
+// Rotated-sign statistical screening geometry and admission (full vocab and world=2 shards).
+static_assert(Head::rot_prefix == 2048U &&
+              Head::RotConfig::columns == 5632U && Head::RotConfig::size == 262144U &&
+              Head::RotConfig::words == 176U && Head::RotConfig::blocks == 1024U &&
+              Head::RotConfig::probes == 256U &&
+              Head::RotShard2Config::columns == 5632U && Head::RotShard2Config::size == 131072U &&
+              Head::RotShard2Config::words == 176U && Head::RotShard2Config::blocks == 512U &&
+              Head::RotShard2Config::probes == 128U &&
+              Head::rot_prefix_bytes == 67108864ULL &&
+              Head::rot_shard2_prefix_bytes == 33554432ULL &&
+              Head::rot_sign_bytes == 184549376ULL);
+static_assert(Head::admits_rotation("turbo", 1, 1, 0, Head::vocab, Head::width, packed, true, false));
+static_assert(Head::admits_rotation("turbo", 1, 1, 0, Head::vocab, Head::width, packed, true, false, 1));
+static_assert(Head::admits_rotation("turbo", 1, 2, 0, half_rows, Head::width, packed / 2, true, false, 1));
+static_assert(Head::admits_rotation("turbo", 1, 2, half_rows, half_rows, Head::width, packed / 2, true, false, 0));
+static_assert(!Head::admits_rotation("turbo", 1, 1, 0, Head::vocab, Head::width, packed, true, false, 2));
+static_assert(!Head::admits_rotation("exact", 1, 1, 0, Head::vocab, Head::width, packed, true, false));
+static_assert(!Head::admits_rotation("fast", 1, 1, 0, Head::vocab, Head::width, packed, true, false));
+static_assert(!Head::admits_rotation("turbo", 2, 1, 0, Head::vocab, Head::width, packed, true, false));
+static_assert(!Head::admits_rotation("turbo", 1, 1, 0, Head::vocab, Head::width, packed, false, false));
+static_assert(!Head::admits_rotation("turbo", 1, 1, 0, Head::vocab, Head::width, packed, true, true));
+static_assert(!Head::admits_rotation("turbo", 1, 2, 0, half_rows, 3072, packed / 2, true, false));
+static_assert(!Head::admits_rotation("turbo", 1, 2, 0, half_rows, Head::width, packed, true, false));
+
 static void check_shards() {
     using strix::core::screen_head_iu4::ShardWinner;
     constexpr unsigned cols = Head::width;

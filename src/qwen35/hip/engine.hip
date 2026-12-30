@@ -771,7 +771,39 @@ void HipEngine::Impl::load(const std::string& path) {
     }
     const bool screen_requested = own_end == cfg.layers &&
         strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD", true) && core::screened_head_plan::enabled();
-    if (screen_requested && head.fmt != 8U)
+    const bool rot_requested = own_end == cfg.layers && qwen35::Qwen35RotHead::enabled();
+    if (rot_requested) {
+        if (!screen_requested) {
+            std::fprintf(stderr, "STRIX_QWEN_SCREEN_HEAD_ROT=1 ignored: screened head disabled\n");
+        } else if (!qwen35::Qwen35RotHead::admits_device(
+                       true, own_end == cfg.layers, tp.slots != nullptr,
+                       head.fmt, H, V, head.bytes, graph_arch, graph_props.warpSize)) {
+            std::fprintf(stderr,
+                         "STRIX_QWEN_SCREEN_HEAD_ROT declined: requires gfx1151 wave32, single-rank IU4 %ux%u "
+                         "(got arch=%s warp=%d fmt=%u %ux%u bytes=%zu)\n",
+                         qwen35::Qwen35RotHead::vocab, qwen35::Qwen35RotHead::width,
+                         graph_arch.c_str(), graph_props.warpSize, unsigned(head.fmt), V, H, head.bytes);
+        } else {
+            namespace rot = core::screen_head_rot;
+            auto rs = std::make_unique<RotScreen>();
+            rs->sigma = qwen35::Qwen35RotHead::configured_sigma();
+            rs->head.w = head.data;
+            alloc0(&rs->index, sizeof(*rs->index));
+            alloc0(&rs->workspace, sizeof(*rs->workspace));
+            alloc0(&rs->part_val, 2U * rot::partials * sizeof(float));
+            alloc0(&rs->part_id, 2U * rot::partials * sizeof(unsigned));
+            alloc0(&rs->bad, sizeof(unsigned));
+            HK(rot::build(rs->index, rs->head, stream));
+            rot_screen = std::move(rs);
+            if (!opt.quiet)
+                std::printf("screened-head: rotated-sign-v1 IU4 opt-in statistical %.2f sigma, "
+                            "%u rows x %u, %u-bit prefix (%.1f MiB scan), fallback > %u rows\n",
+                            double(rot_screen->sigma), V, H, qwen35::Qwen35RotHead::prefix,
+                            double(qwen35::Qwen35RotHead::prefix_scan_bytes) / double(1U << 20),
+                            rot::limit);
+        }
+    }
+    if (screen_requested && head.fmt != 8U && !rot_screen)
         std::fprintf(stderr, "STRIX_QWEN_SCREENED_LM_HEAD declined: %s (fmt=%u) requires full head, only Q8_0 supported\n",
                      head.fmt == kIu4Fmt ? "IU4" : "non-Q8_0", unsigned(head.fmt));
     if (screen_requested && head.fmt == 8U && !tp.slots) {

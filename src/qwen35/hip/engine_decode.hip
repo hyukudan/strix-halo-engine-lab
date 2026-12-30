@@ -342,6 +342,20 @@ const float* HipEngine::Impl::head_input(const HipRowsOut& out, unsigned first, 
 }
 
 bool HipEngine::Impl::try_screen_head(const float* normalized, unsigned rows, int* out, unsigned* status) const {
+    if (rot_screen && !tp.on && slots.empty() && !core::dense_iu4::reference_flag() &&
+        (rows == 1U || rows == 2U)) {
+        namespace rot = core::screen_head_rot;
+        const hipError_t rc = rows == 1U
+            ? rot::launch(rot_screen->index, rot_screen->workspace, rot_screen->head,
+                          normalized, rot_screen->bad, rot_screen->part_val, rot_screen->part_id,
+                          rot_screen->sigma, stream)
+            : rot::launch_pair(rot_screen->index, rot_screen->workspace, rot_screen->head,
+                               normalized, rot_screen->bad, rot_screen->part_val, rot_screen->part_id,
+                               rot_screen->sigma, stream);
+        if (rc != hipSuccess) return false;
+        return rot::finalize_mapped(rows, rot_screen->part_val, rot_screen->part_id,
+                                    rot_screen->bad, out, status, stream) == hipSuccess;
+    }
     if (!screen || !screen->usable() || !screen_reply.dev || rows == 0U ||
         rows > screen->max_lanes() || rows > screen_reply.capacity)
         return false;
