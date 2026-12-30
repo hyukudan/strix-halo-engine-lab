@@ -51,9 +51,10 @@ inline constexpr const char* identity_mixed = "ds41-expert-k21-v1";
 // binding (hip_ds41_k2_experts.hpp Experts) and the CUDA decode site read this switch with the pack below. Default off: a
 // model default needs the full gate v2 verdict and timing.
 inline constexpr lever::Decl decode_k2_experts_lever{
-    "decode_k2_experts", "STRIX_DS41_K2_EXPERTS", lever::Exactness::bit_changing, false, {}, {},
-    "routed experts EXL3 K2 / K1 / K2+K1 pack (2.01 / 1.01 bpw per matrix, STRIX_DS41_K2_PACK): pilot dKL -0.0016 on 4 "
-    "K2 layers; gate v2 on the 40-layer pack (FAST for K2, TURBO for K2+K1) and timing pending"};
+    .name = "decode_k2_experts", .env = "STRIX_DS41_K2_EXPERTS", .exactness = lever::Exactness::bit_changing,
+    .default_on = false, .regime = {}, .conflicts = {},
+    .source = "routed experts EXL3 K2 / K1 / K2+K1 pack (2.01 / 1.01 bpw per matrix, STRIX_DS41_K2_PACK): pilot dKL -0.0016 on 4 "
+              "K2 layers; gate v2 on the 40-layer pack (FAST for K2, TURBO for K2+K1) and timing pending"};
 inline constexpr const char* pack_env = "STRIX_DS41_K2_PACK";
 
 // The K values a routed-expert matrix may carry (the device instantiations).

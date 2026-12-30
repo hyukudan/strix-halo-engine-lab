@@ -228,8 +228,9 @@ const char* app_name(App app) {
 }
 
 const strix::profile::Engine& profile_engine() {
-    static const strix::profile::Engine engine{"deepseek41-pair", "STRIX_DS41_PROFILE_ALLOW_PENDING", profile_table, false,
-                                              "ds41-turbo-v1", {}, {}, ladder_rows};
+    static const strix::profile::Engine engine{.tag = "deepseek41-pair", .allow_env = "STRIX_DS41_PROFILE_ALLOW_PENDING",
+                                              .table = profile_table, .quality_rows = false, .turbo_version = "ds41-turbo-v1",
+                                              .weight_caps = {}, .variants = {}, .ladder = ladder_rows};
     return engine;
 }
 

@@ -65,12 +65,14 @@ inline constexpr std::array<strix::profile::Lever, 12> product_profile_table{{
     // Server: sampled requests decode through MTP only by explicit opt-in. Coupled keeps the tokens of plain
     // sampling. Rejection changes per-seed tokens and is admitted by fast / turbo only. CLI and serve share
     // rank_defaults::resolve_sampled_mtp. The builtin keeps the legacy fingerprint.
-    {"serve_sampled_mtp", "STRIX_GLM_SERVE_SAMPLED_MTP", "", {}, "0", strix::profile::Kind::exact,
-     {false, false, false, false}, {true, true, true, true}, "coupled", "0",
-     "pending: pair gates of sampled MTP (coupled: seeded tokens and committed rows == plain sampling, forced rejection, "
-     "batch handover, prefix restore, stops; rejection: acceptance/state oracle + distribution gate)",
-     false, {}, true, {}, {{{"0", "glm-plain-sampling-v1"},
-                           {"coupled", kSampledMtpCoupledIdentity}, {"rejection", kSampledMtpRejectionIdentity}}}},
+    {.name = "serve_sampled_mtp", .env = "STRIX_GLM_SERVE_SAMPLED_MTP", .option = "", .value = {}, .builtin = "0",
+     .kind = strix::profile::Kind::exact, .ready = {false, false, false, false}, .runnable = {true, true, true, true},
+     .target = "coupled", .off = "0",
+     .source = "pending: pair gates of sampled MTP (coupled: seeded tokens and committed rows == plain sampling, forced rejection, "
+               "batch handover, prefix restore, stops; rejection: acceptance/state oracle + distribution gate)",
+     .native_option = false, .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
+     .identity = {{{"0", "glm-plain-sampling-v1"},
+                   {"coupled", kSampledMtpCoupledIdentity}, {"rejection", kSampledMtpRejectionIdentity}}}},
 }};
 inline constexpr std::string_view kTurboPrefillDevice = "gfx1151/Radeon-8060S";
 // Pair link layouts (strix::dist::LinkLayout::key()) the FAST band receipt was timed on. The first entry is the layout
