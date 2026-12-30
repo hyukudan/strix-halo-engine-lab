@@ -113,6 +113,7 @@ public:
         }
         direct_align_ = kAlign;
         direct_fallbacks_.store(0U, std::memory_order_relaxed);
+        buffered_bytes_.store(0U, std::memory_order_relaxed);
 #else
         if (direct_fd_ >= 0) {
             ::close(direct_fd_);
@@ -124,6 +125,7 @@ public:
         }
         direct_align_ = kAlign;
         direct_fallbacks_.store(0U, std::memory_order_relaxed);
+        buffered_bytes_.store(0U, std::memory_order_relaxed);
 #endif
     }
 
@@ -148,6 +150,11 @@ public:
     // Count of direct (NO_BUFFERING / O_DIRECT) read attempts that failed and fell back to buffered I/O.
     [[nodiscard]] std::uint64_t direct_fallbacks() const noexcept {
         return direct_fallbacks_.load(std::memory_order_relaxed);
+    }
+
+    // Total bytes satisfied through the buffered file handle (either direct unavailable or fallback).
+    [[nodiscard]] std::uint64_t buffered_bytes() const noexcept {
+        return buffered_bytes_.load(std::memory_order_relaxed);
     }
 
     // Lock-free positioned read of exactly `bytes` at `offset` into `dst`.
@@ -182,6 +189,7 @@ public:
             throw std::runtime_error("staged upload: positioned pread failed");
         }
 #endif
+        buffered_bytes_.fetch_add(bytes, std::memory_order_relaxed);
     }
 
 private:
@@ -197,6 +205,8 @@ private:
 #endif
         direct_fallbacks_.store(other.direct_fallbacks_.exchange(0U, std::memory_order_relaxed),
                                 std::memory_order_relaxed);
+        buffered_bytes_.store(other.buffered_bytes_.exchange(0U, std::memory_order_relaxed),
+                              std::memory_order_relaxed);
     }
 
 #ifdef _WIN32
@@ -259,6 +269,7 @@ private:
     std::uint64_t direct_align_ = kAlign;
 #endif
     mutable std::atomic<std::uint64_t> direct_fallbacks_{0U};
+    mutable std::atomic<std::uint64_t> buffered_bytes_{0U};
 };
 
 // Splits a byte range into chunks bounded by `max_chunk`, aligning interior split points to `align`
