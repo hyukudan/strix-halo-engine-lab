@@ -49,14 +49,24 @@ struct Online {
 STRIX_SELECTED_HD constexpr unsigned value_index(unsigned d, unsigned key) {
     return d * tile + (key ^ (((d & 7U) ^ ((d & 16U) >> 2)) * 8));
 }
+// Spread consecutive eight-dimension producer lanes as well as PV columns.
+STRIX_SELECTED_HD constexpr unsigned packed_index(unsigned d, unsigned key) {
+    return d * tile + (key ^ (((d ^ (d >> 3)) & 7U) * 8));
+}
 #undef STRIX_SELECTED_HD
 
 #ifndef STRIX_DSA_SELECTED_PF_SWIZZLE
 #define STRIX_DSA_SELECTED_PF_SWIZZLE 0
 #endif
 
+#ifndef STRIX_DSA_SELECTED_PF_SWIZZLE_8W
+#define STRIX_DSA_SELECTED_PF_SWIZZLE_8W 0
+#endif
+
 #if defined(__HIPCC__)
 namespace detail {
+constexpr unsigned splits = STRIX_DSA_SELECTED_PF_SWIZZLE_8W ? 2 : 1;
+constexpr unsigned threads = 128 * splits, columns = 4 / splits;
 using Fragment = _Float16 __attribute__((ext_vector_type(16)));
 using Acc = float __attribute__((ext_vector_type(8)));
 
@@ -80,7 +90,42 @@ __device__ __forceinline__ Fragment load(const _Float16 *p) {
     return x;
 }
 
-#if STRIX_DSA_SELECTED_PF_SWIZZLE
+#if STRIX_DSA_SELECTED_PF_SWIZZLE_8W
+struct Prefetch {
+    using Pack = _Float16 __attribute__((ext_vector_type(8)));
+    Fragment k[4];
+    Pack v[8];
+
+    __device__ __forceinline__ void fetch(const _Float16 *buffer, unsigned id, unsigned limit,
+                                          unsigned parity, attn::SelectedKeys keys, std::size_t start,
+                                          unsigned wave, unsigned lane) {
+        // Wave pairs share 16 keys for K. Each wave independently gathers
+        // eight V rows, with contiguous 16-byte reads across all 32 lanes.
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned d = (wave & 1) * 128 + i * 32 + parity * 16;
+            k[i] = id < limit ? load(buffer + std::size_t(id) * 512 + d) : Fragment{};
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            const unsigned key = lookup(keys, start + wave * 8 + i, limit);
+            v[i] = {};
+            if (key < limit)
+                __builtin_memcpy(&v[i], buffer + std::size_t(key) * 512 + width + lane * 8, 16);
+        }
+    }
+
+    __device__ __forceinline__ void publish(_Float16 *values, unsigned wave, unsigned lane) const {
+#pragma unroll
+        for (unsigned r = 0; r < 8; ++r) {
+            Pack row;
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i) row[i] = v[i][r];
+            __builtin_memcpy(values + packed_index(lane * 8 + r, wave * 8), &row, 16);
+        }
+    }
+};
+#elif STRIX_DSA_SELECTED_PF_SWIZZLE
 struct Prefetch {
     Fragment k[8], v[8];
 
@@ -100,50 +145,54 @@ struct Prefetch {
 };
 #endif
 
-static __global__ __launch_bounds__(128) void attention(
+static __global__ __launch_bounds__(threads) void attention(
     const _Float16 *buffer, const unsigned *ids, const unsigned *counts,
     const float *q, float *out, unsigned stride, unsigned base) {
 #if defined(__HIP_DEVICE_COMPILE__) && (!defined(__gfx1151__) || !STRIX_HAS_WMMA_F16_W32)
     __builtin_trap();
 #else
-#if STRIX_DSA_SELECTED_PF_SWIZZLE
+#if STRIX_DSA_SELECTED_PF_SWIZZLE || STRIX_DSA_SELECTED_PF_SWIZZLE_8W
     __shared__ _Float16 query[heads][width], p[heads][tile];
     __shared__ float alpha[heads], denom[heads];
     union alignas(16) Storage {
-        float scores[heads][tile];
+        float scores[splits][heads][tile];
         _Float16 values[width * tile];
     };
     __shared__ Storage storage;
-    auto &score = storage.scores;
+    auto &score = storage.scores[(threadIdx.x / 32) % splits];
 #else
     __shared__ _Float16 query[heads][width], value[tile][width + 8], p[heads][tile];
     __shared__ float score[heads][tile], alpha[heads], denom[heads];
 #endif
     const unsigned row = blockIdx.x, t = threadIdx.x, wave = t / 32, lane = t % 32;
-    const unsigned col = lane % 16, parity = lane / 16, slot = wave * 16 + col;
+    const unsigned col = lane % 16, parity = lane / 16, slot = wave / splits * 16 + col;
     const unsigned limit = base + row + 1;
     const auto keys = attn::selected_keys(ids, counts, row, stride);
     const auto offset = std::size_t(row) * heads * width;
-    for (unsigned i = t; i < heads * width; i += 128)
+    for (unsigned i = t; i < heads * width; i += threads)
         query[i / width][i % width] = static_cast<_Float16>(q[offset + i]);
-    Acc result[4] = {};
-    Online state[4];
+    Acc result[columns] = {};
+    Online state[columns];
     unsigned id = lookup(keys, slot, limit);
-#if STRIX_DSA_SELECTED_PF_SWIZZLE
-    unsigned next = lookup(keys, tile + slot, limit);
+#if STRIX_DSA_SELECTED_PF_SWIZZLE || STRIX_DSA_SELECTED_PF_SWIZZLE_8W
     Prefetch stage;
+#if STRIX_DSA_SELECTED_PF_SWIZZLE_8W
+    stage.fetch(buffer, id, limit, parity, keys, 0, wave, lane);
+#else
+    unsigned next = lookup(keys, tile + slot, limit);
     stage.fetch(buffer, id, limit, parity);
+#endif
 #else
     Fragment first = id < limit ? load(buffer + std::size_t(id) * 512) : Fragment{};
 #endif
     __syncthreads();
 
     for (std::size_t start = 0; start < keys.size; start += tile) {
-        // Each wave computes 16 keys against all heads. Mask before addressing KV.
+        // One or two waves cover 16 keys against all heads. Mask before addressing KV.
         Acc dots = {};
-#if STRIX_DSA_SELECTED_PF_SWIZZLE
+#if STRIX_DSA_SELECTED_PF_SWIZZLE || STRIX_DSA_SELECTED_PF_SWIZZLE_8W
 #pragma unroll
-        for (unsigned i = 0; i < 8; ++i) {
+        for (unsigned i = 0; i < 8 / splits; ++i) {
             // Limit hoisting of query fragments while K and V are live.
             asm volatile("" ::: "memory");
 
@@ -157,8 +206,9 @@ static __global__ __launch_bounds__(128) void attention(
             const Fragment peer = __builtin_bit_cast(Fragment, remote);
             const Fragment lo = parity ? peer : stage.k[i];
             const Fragment hi = parity ? stage.k[i] : peer;
-            dots = STRIX_HIP_WMMA_F16(load(query[col] + i * 32), lo, dots);
-            dots = STRIX_HIP_WMMA_F16(load(query[col] + i * 32 + 16), hi, dots);
+            const unsigned d = (wave % splits) * 128 + i * 32;
+            dots = STRIX_HIP_WMMA_F16(load(query[col] + d), lo, dots);
+            dots = STRIX_HIP_WMMA_F16(load(query[col] + d + 16), hi, dots);
         }
 #else
         const auto k = buffer + std::size_t(id < limit ? id : 0) * 512;
@@ -172,7 +222,9 @@ static __global__ __launch_bounds__(128) void attention(
         for (unsigned e = 0; e < 8; ++e)
             score[2 * e + parity][slot] = id < limit ? dots[e] * 0.0625f : -INFINITY;
 
-#if STRIX_DSA_SELECTED_PF_SWIZZLE
+#if STRIX_DSA_SELECTED_PF_SWIZZLE_8W
+        id = lookup(keys, start + tile + slot, limit);
+#elif STRIX_DSA_SELECTED_PF_SWIZZLE
         id = next;
         next = lookup(keys, start + 2 * tile + slot, limit);
 #else
@@ -189,9 +241,16 @@ static __global__ __launch_bounds__(128) void attention(
         __syncthreads();
 
 #pragma unroll
-        for (unsigned i = 0; i < 4; ++i) {
-            const unsigned h = wave * 4 + i;
+        for (unsigned i = 0; i < columns; ++i) {
+            const unsigned h = wave * columns + i;
+#if STRIX_DSA_SELECTED_PF_SWIZZLE_8W
+            // Both partials are scaled by 1/16. Masked pairs sum to -inf.
+            const auto &parts = storage.scores;
+            const float a = parts[0][h][lane] + parts[1][h][lane];
+            const float b = parts[0][h][lane + 32] + parts[1][h][lane + 32];
+#else
             const float a = score[h][lane], b = score[h][lane + 32];
+#endif
             const float factor = state[i].advance(reduce<true>(fmaxf(a, b)));
             const float x = state[i].probability(a), y = state[i].probability(b);
             state[i].sum = state[i].sum * factor + reduce<false>(x + y);
@@ -203,7 +262,11 @@ static __global__ __launch_bounds__(128) void attention(
             }
         }
         __syncthreads();
-#if STRIX_DSA_SELECTED_PF_SWIZZLE
+#if STRIX_DSA_SELECTED_PF_SWIZZLE_8W
+        stage.publish(storage.values, wave, lane);
+        __syncthreads();
+        stage.fetch(buffer, id, limit, parity, keys, start + tile, wave, lane);
+#elif STRIX_DSA_SELECTED_PF_SWIZZLE
         // All score readers have finished. Publish V before any wave starts PV.
 #pragma unroll
         for (unsigned i = 0; i < 8; ++i) {
@@ -216,25 +279,26 @@ static __global__ __launch_bounds__(128) void attention(
         stage.fetch(buffer, id, limit, parity);
 #endif
 #pragma unroll
-        for (unsigned j = 0; j < 4; ++j) {
+        for (unsigned j = 0; j < columns; ++j) {
 #pragma unroll
             for (unsigned e = 0; e < 8; ++e)
                 result[j][e] *= alpha[2 * e + parity];
         }
-        // Reuse each probability fragment across the four independent PV
+        // Reuse each probability fragment across the independent PV
         // accumulators. Keep the key order within each accumulator unchanged.
 #pragma unroll 1
         for (unsigned s = 0; s < tile; s += 16) {
             const Fragment prob = load(p[col] + s);
 #pragma unroll
-            for (unsigned j = 0; j < 4; ++j) {
-                const unsigned d = wave * 64 + j * 16 + col;
-#if STRIX_DSA_SELECTED_PF_SWIZZLE
+            for (unsigned j = 0; j < columns; ++j) {
+                const unsigned d = wave * columns * 16 + j * 16 + col;
+#if STRIX_DSA_SELECTED_PF_SWIZZLE || STRIX_DSA_SELECTED_PF_SWIZZLE_8W
                 Fragment v;
 #pragma unroll
                 for (unsigned i = 0; i < 16; i += 8)
                     __builtin_memcpy(reinterpret_cast<_Float16 *>(&v) + i,
-                                     storage.values + value_index(d, s + i), 16);
+                                     storage.values + (splits == 2 ? packed_index(d, s + i)
+                                                                   : value_index(d, s + i)), 16);
 #else
                 Fragment v;
 #pragma unroll
@@ -250,8 +314,8 @@ static __global__ __launch_bounds__(128) void attention(
         const unsigned h = 2 * e + parity;
         const float sum = keys.size ? denom[h] : 0.0f;
 #pragma unroll
-        for (unsigned j = 0; j < 4; ++j)
-            out[offset + h * width + wave * 64 + j * 16 + col] =
+        for (unsigned j = 0; j < columns; ++j)
+            out[offset + h * width + wave * columns * 16 + j * 16 + col] =
                 sum != 0.0f ? result[j][e] / sum : 0.0f;
     }
 #endif
@@ -271,7 +335,7 @@ inline hipError_t enqueue(arch::Target target, const std::uint8_t *kv, const flo
     detail::unpack<<<base + rows, 256, 0, stream>>>(kv, scales, buffer);
     const auto status = hipGetLastError();
     if (status != hipSuccess) return status;
-    detail::attention<<<rows, 128, 0, stream>>>(buffer, ids, counts, q, out, stride, base);
+    detail::attention<<<rows, detail::threads, 0, stream>>>(buffer, ids, counts, q, out, stride, base);
     return hipGetLastError();
 }
 #endif
