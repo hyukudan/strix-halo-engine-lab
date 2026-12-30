@@ -52,7 +52,7 @@ struct Args {
 #else
     v::ImageDecoder decoder = v::ImageDecoder::fp32_host;
 #endif
-    bool inspect=false,fast_sparse=false,dist=false,attn_2p15=false,latent_only=false;
+    bool inspect=false,fast_sparse=false,dist=false,attn_2p15=true,latent_only=false;
     bool eager_prepare=true,vae_parallel=true,dump_receipts=false,no_te_cache=false,daemon=false;
     // sequence pair: tail row share of the split K/V schedule (0: one message per block), per-block exposure
     // receipts; TE before (not alongside) DiT residency; VAE loaded after (not during) sampling
@@ -109,7 +109,7 @@ Args parse(int argc,char** argv) {
         else if(k=="--dump-receipts") a.dump_receipts=true;
         else if(k=="--no-te-cache") a.no_te_cache=true;
         else if(k=="--daemon") a.daemon=true;
-        else if(k=="--dist") a.dist=true; else if(k=="--attn-score-2p15") a.attn_2p15=true;
+        else if(k=="--dist") a.dist=true; else if(k=="--attn-score-2p15") a.attn_2p15=true; else if(k=="--attn-score-2p14") a.attn_2p15=false;
         else if(k=="--help") { std::cout<<"strix-h3-image --model MODEL_DIR_OR_FILE [--dit FILE] --prompt TEXT --te-pack TE_PACK [--tokenizer DIR] [--pdd-bank raw|fused | --pdd-fused-heads FILE] --width W --height H --seed N [--ref PNG] [--vae FILE] [--output PNG] [--world 2 --rank R --transport usb4gpu|usb4auto|usb4-host] [--parallel auto|sequence|request] [--requests N (same prompt; seed+index)] [--daemon (resident stdin loop: SEED\\tOUTPUT\\tPROMPT)] [--vae-parallel auto|off] [--pair-kv-fmt bf16|i8|i4 (default bf16)] [--pair-split-tail auto|PCT (0..99; auto: 20 up to 2048 packed rows, else 30; 0 = one K/V message per block)] [--pair-fc1 plain|fused (default fused)] [--pair-staging copy|coherent (one K/V message)] [--pair-crc inline|deferred] [--pair-timing] [--serial-te] [--serial-vae] [--lazy-prepare] [--dump-receipts] [--no-te-cache] [--dist] [--vae-fp32-host|--vae-fp32-gpu|--fast-vae-fp16] [--fast-sparse] [--attn-score-2p15] [--print-config] [--latent-only] [--decode-latent LATENT.f32]\n"; std::exit(0); }
         else throw std::invalid_argument("unknown image option");
     }
