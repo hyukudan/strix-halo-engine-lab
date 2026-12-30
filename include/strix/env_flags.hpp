@@ -270,8 +270,8 @@ inline bool nano_w2_nz_list() {
     return flag("STRIX_NANO_W2_NZ_LIST", false, EnvFlagMatch::exact);
 }
 
-inline bool nano_http_k1() {
-    return flag("STRIX_NANO_HTTP_K1", false, EnvFlagMatch::exact);
+inline bool nano_http_k1(bool default_on = false) {
+    return flag("STRIX_NANO_HTTP_K1", default_on, EnvFlagMatch::exact);
 }
 
 inline bool nano_copy15() {

@@ -392,11 +392,12 @@ For batched CLI generation, use `--mtp <path>` or `--mtp-draft 1` to opt in.
 The latter requests discovery. `--mtp-draft 0` disables drafting. EXACT limits
 batched CLI drafting to four slots (eight verify rows).
 
-Nano HTTP supports MTP with `--slots 1`. Use `--target-only` for multiple slots.
-The cohort backend has no device draft proposer and verifies and commits only
-one row per lane. `/status` reports `multislot_k1_supported=false`.
-`STRIX_NANO_HTTP_K1=1` enables multislot sidecar discovery only. Selecting a
-sidecar explicitly or through discovery fails before model loading on that route.
+Nano HTTP supports MTP with `--slots 1`, and single-device HIP `turbo` with
+`--slots >= 2` defaults `STRIX_NANO_HTTP_K1` on via `NanoCohortBackend`
+(drafting at `C=2..4`; `C=5..8` use plain decode). Set `STRIX_NANO_HTTP_K1=0`
+to opt out. `exact`, `fast`, non-HIP builds, and pair mode default off; set
+`STRIX_NANO_HTTP_K1=1` to opt in. `/status` reports
+`multislot_k1_supported=true`.
 
 Single-device, single-request MTP tries an eight-token history match by default
 at K=1. Set `STRIX_NANO_COPY_NGRAM=1` to opt in at K=2–5 or `0` to skip lookup.
