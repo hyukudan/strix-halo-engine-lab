@@ -57,8 +57,9 @@ namespace g128 = ::strix::weight::int4_g128;
 
 inline constexpr const char* kContractIdentity = "moe-int4-g128-w4a4-iu4-s64-v1";
 inline constexpr unsigned kBlock = rot::kBlock;                    // 128
-inline constexpr unsigned kGroupA = rot::kGroupA;                  // 32
-inline constexpr unsigned kGroupsPerBlock = rot::kGroupsPerBlock;  // 4
+// This separate G128 image always stores 16 bytes per activation group.
+inline constexpr unsigned kGroupA = 32U;
+inline constexpr unsigned kGroupsPerBlock = kBlock / kGroupA;
 inline constexpr unsigned kTileCols = 16U;                         // WMMA N-tile width
 inline constexpr unsigned kBatchCap = 64U;                         // 4 x 16-row WMMA sub-batches
 inline constexpr unsigned kPhaseBlocks = 8U;                       // 8 x 128 = 1024/phase (36.25-36.50 KiB LDS -> 3 WGs/WGP = 12 w/SIMD, <=120 VGPRs, 0 spills)

@@ -10,7 +10,7 @@
 //
 // Three kernels:
 //   quantise: FP32 rows -> rotated (fwht128 per 128 inputs) 4-bit codes in the iu4 fragment tile layout, the integer
-//     group scales u (one dword per row per 128 block = 4 groups of 32) and the row base. One wave per row.
+//     group scales u (one dword per row per 128 block = 4 groups of 32 or 2 of 64) and the row base. One wave per row.
 //   requantise (load time): a weight source (the IU4 g64 pack; microscaled expert matrices) -> rotated per-128 codes
 //     (same tile layout) + FP32 steps in a tile order.
 //   gemm: y[m][n] = base_m * sum_b fmaf(float(t_b), wstep[n][b], .) with t_b = sum_{g in b} u_g P_g (int32, exact).
@@ -45,7 +45,10 @@ inline constexpr const char* kIdentity = rot::kIdentity;
 inline constexpr unsigned kTw = 4U, kTm = 2U;          // wave tile: W tiles x x tiles
 inline constexpr unsigned kWavesN = 2U, kWavesM = 4U;  // CTA = 8 waves
 inline constexpr unsigned kCtaTilesN = kTw * kWavesN, kCtaTilesM = kTm * kWavesM;
-static_assert(rot::kBlock == 128U && rot::kGroupA == 32U, "the kernels walk 8 k units per block, 2 per A group");
+static_assert(rot::kBlock == 128U && (rot::kGroupA == 32U || rot::kGroupA == 64U));
+// Retain the two-K16 load pipeline. Scale only the last pair of each group.
+inline constexpr unsigned kPairsPerGroup = rot::kGroupA / 32U;
+inline constexpr unsigned kPairsPerBlock = rot::kBlock / 32U;
 
 inline bool supported(unsigned in, unsigned n) { return rot::dense_shape(in, n); }
 __host__ __device__ inline unsigned padded_rows(unsigned rows) { return (rows + 15U) & ~15U; }
@@ -269,6 +272,7 @@ __global__ __launch_bounds__(256) void quantise_kernel(const float* __restrict__
         for (unsigned j = 0; j < 8U; ++j) amax = fmax_(amax, a4_tiles::fabs_(v[j]));
         amax = fmax_(amax, __shfl_xor(amax, 1, 32));
         amax = fmax_(amax, __shfl_xor(amax, 2, 32));
+        if constexpr (rot::kGroupA == 64U) amax = fmax_(amax, __shfl_xor(amax, 4, 32));
         int ug = 1;
         if (coded && amax > 0.0f) {
             const float q = amax / (7.0f * base);
@@ -281,12 +285,16 @@ __global__ __launch_bounds__(256) void quantise_kernel(const float* __restrict__
             const int code = coded ? integer_math::a4_code_f(v[j], step) : 0;
             packed |= (static_cast<std::uint32_t>(code) & 15U) << (4U * j);
         }
-        // Group g = sub / 4 of the block; lanes 4 g of each half hold u_g.
         const unsigned hb = lane & 16U;
+#if STRIX_HIP_IU4A4_GROUP64
+        const std::uint32_t uw = static_cast<std::uint32_t>(__shfl(ug, int(hb), 32)) |
+                                 static_cast<std::uint32_t>(__shfl(ug, int(hb + 8U), 32)) << 8U;
+#else
         const std::uint32_t uw = static_cast<std::uint32_t>(__shfl(ug, int(hb), 32)) |
                                  static_cast<std::uint32_t>(__shfl(ug, int(hb + 4U), 32)) << 8U |
                                  static_cast<std::uint32_t>(__shfl(ug, int(hb + 8U), 32)) << 16U |
                                  static_cast<std::uint32_t>(__shfl(ug, int(hb + 12U), 32)) << 24U;
+#endif
         if (blk < blocks) {
             const unsigned k0 = blk * rot::kBlock + sub * 8U;
             *reinterpret_cast<std::uint32_t*>(a.codes + code_offset<Rows>(k0, row, mp, in)) = packed;
@@ -386,6 +394,7 @@ __device__ __forceinline__ void quantise_cta_row(const float* __restrict__ x0, c
         for (unsigned j = 0; j < 8U; ++j) amax = fmax_(amax, a4_tiles::fabs_(v[q][j]));
         amax = fmax_(amax, __shfl_xor(amax, 1, 32));
         amax = fmax_(amax, __shfl_xor(amax, 2, 32));
+        if constexpr (rot::kGroupA == 64U) amax = fmax_(amax, __shfl_xor(amax, 4, 32));
         int ug = 1;
         if (coded && amax > 0.0f) {
             const float qq = amax / (7.0f * base);
@@ -400,10 +409,15 @@ __device__ __forceinline__ void quantise_cta_row(const float* __restrict__ x0, c
             packed |= (static_cast<std::uint32_t>(code) & 15U) << (4U * j);
         }
         const unsigned hb = lane & 16U;
+#if STRIX_HIP_IU4A4_GROUP64
+        const std::uint32_t uw = static_cast<std::uint32_t>(__shfl(ug, int(hb), 32)) |
+                                 static_cast<std::uint32_t>(__shfl(ug, int(hb + 8U), 32)) << 8U;
+#else
         const std::uint32_t uw = static_cast<std::uint32_t>(__shfl(ug, int(hb), 32)) |
                                  static_cast<std::uint32_t>(__shfl(ug, int(hb + 4U), 32)) << 8U |
                                  static_cast<std::uint32_t>(__shfl(ug, int(hb + 8U), 32)) << 16U |
                                  static_cast<std::uint32_t>(__shfl(ug, int(hb + 12U), 32)) << 24U;
+#endif
         if (blk < blocks) {
             *reinterpret_cast<std::uint32_t*>(a.codes + code_offset<Rows>(blk * rot::kBlock + sub * 8U, row, mp, a.in)) = packed;
             if (sub == 0U) a.u[u_offset<Rows>(blk, row, mp, a.in)] = uw;
@@ -481,6 +495,40 @@ __device__ __forceinline__ void block_dot(const std::uint8_t* buf, unsigned wn, 
     std::uint32_t ub[kTm];
 #pragma unroll
     for (unsigned j = 0; j < kTm; ++j) ub[j] = reinterpret_cast<const std::uint32_t*>(sd + 512U + (wm * kTm + j) * 64U)[l16];
+#if STRIX_HIP_IU4A4_GROUP64
+    // Finish one weight tile at a time to bound live registers over four K16 units.
+#pragma unroll
+    for (unsigned i = 0; i < kTw; ++i) {
+        I8 t[kTm];
+#pragma unroll
+        for (unsigned g = 0; g < rot::kGroupsPerBlock; ++g) {
+            I8 c[kTm] = {};
+#pragma unroll
+            for (unsigned u = 0; u < 4U; ++u) {
+                const unsigned offset = (4U * g + u) * kUnitBytes;
+                const I2 w = wl[(offset + i * 128U) / 8U];
+#pragma unroll
+                for (unsigned j = 0; j < kTm; ++j) {
+                    const I2 x = xl[(offset + j * 128U) / 8U];
+                    c[j] = STRIX_HIP_WMMA_IU4(true, w, true, x, c[j], false);
+                }
+            }
+#pragma unroll
+            for (unsigned j = 0; j < kTm; ++j) {
+                const int ug = static_cast<int>((ub[j] >> (8U * g)) & 255U);
+#pragma unroll
+                for (unsigned e = 0; e < 8U; ++e) t[j][e] = __mul24(ug, c[j][e]) + (g ? t[j][e] : 0);
+            }
+        }
+        const F4* sb = reinterpret_cast<const F4*>(sd + (wn * kTw + i) * 64U + hi * 32U);
+#pragma unroll
+        for (unsigned j = 0; j < kTm; ++j)
+#pragma unroll
+            for (unsigned e = 0; e < 8U; ++e)
+                acc[i][j][e] = __builtin_fmaf(static_cast<float>(t[j][e]), sb[e / 4U][e % 4U], acc[i][j][e]);
+        __builtin_amdgcn_sched_barrier(0);
+    }
+#else
     I8 t[kTw][kTm];
     const I8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
@@ -516,6 +564,7 @@ __device__ __forceinline__ void block_dot(const std::uint8_t* buf, unsigned wn, 
             for (unsigned e = 0; e < 8U; ++e)
                 acc[i][j][e] = __builtin_fmaf(static_cast<float>(t[i][j][e]), e < 4U ? s0[e] : s1[e - 4U], acc[i][j][e]);
     }
+#endif
 }
 // Epilogue staging: a wave's 32 rows x 32 columns at a row stride of 36 floats (16 B aligned rows; 36 l16 mod 64 + hi
 // hits 32 distinct banks per store). kStagedLds = the operand buffers or the 8 waves' regions, whichever is larger.
@@ -602,6 +651,7 @@ __global__ __launch_bounds__(256) void gemm_kernel(Weights w, Act a, Cols cols, 
         for (unsigned j = 0; j < kTm; ++j)
 #pragma unroll
             for (unsigned e = 0; e < 8U; ++e) acc[i][j][e] = 0.0F;
+#if !STRIX_HIP_IU4A4_GROUP64
     const I8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
     I2 wa[kTw], xa[kTm], wb[kTw], xb[kTm];  // fragment sets in ping-pong (named: no ring copies)
     const auto mma = [&](const I2 (&wd)[kTw], const I2 (&xd)[kTm], I8 (&c)[kTw][kTm], bool first) __attribute__((always_inline)) {
@@ -611,6 +661,7 @@ __global__ __launch_bounds__(256) void gemm_kernel(Weights w, Act a, Cols cols, 
             for (unsigned j = 0; j < kTm; ++j)
                 c[i][j] = STRIX_HIP_WMMA_IU4(true, wd[i], true, xd[j], first ? zero : c[i][j], false);
     };
+#endif
     fetch(0U);
     put(0U);
     __syncthreads();
@@ -618,6 +669,9 @@ __global__ __launch_bounds__(256) void gemm_kernel(Weights w, Act a, Cols cols, 
         const bool more = b + 1U < blocks;
         if (more) fetch(b + 1U);
         if (live) {
+#if STRIX_HIP_IU4A4_GROUP64
+            block_dot(lds + (b & 1U) * kBlockBytes, wn, wm, l16, hi, acc);
+#else
             const I2* wl = reinterpret_cast<const I2*>(lds + (b & 1U) * kBlockBytes + wn * (kTw * 128U) + l16 * 8U);
             const I2* xl = reinterpret_cast<const I2*>(lds + (b & 1U) * kBlockBytes + 1024U + wm * (kTm * 128U) + l16 * 8U);
             const auto load = [&](unsigned k, I2 (&wd)[kTw], I2 (&xd)[kTm]) __attribute__((always_inline)) {
@@ -658,6 +712,7 @@ __global__ __launch_bounds__(256) void gemm_kernel(Weights w, Act a, Cols cols, 
                     for (unsigned e = 0; e < 8U; ++e)
                         acc[i][j][e] = __builtin_fmaf(static_cast<float>(t[i][j][e]), e < 4U ? s0[e] : s1[e - 4U], acc[i][j][e]);
             }
+#endif
         }
         if (more) put((b + 1U) & 1U);
         __syncthreads();
@@ -943,23 +998,27 @@ __global__ __launch_bounds__(32U * kR16DenseWaves) void gemm_kernel_r16(Weights 
         const std::uint32_t ub = ubase[std::size_t(b) * 16U];
         F4 s0, s1;
         I8 t;
+        I8 c;
 #pragma unroll
-        for (unsigned g = 0; g < rot::kGroupsPerBlock; ++g) {
-            const unsigned u1 = b * 8U + 2U * g + 1U;
+        for (unsigned pair = 0; pair < kPairsPerBlock; ++pair) {
+            const bool first = pair % kPairsPerGroup == 0U;
+            const unsigned u1 = b * 8U + 2U * pair + 1U;
             const I2 wb = load_weight_vec<NtW>(wbase + std::size_t(u1) * wunit);
             const I2 xb = xbase[std::size_t(u1) * 16U];
-            if (g == rot::kGroupsPerBlock - 1U) {
+            if (pair == kPairsPerBlock - 1U) {
                 const GF4* const sb = sbase + std::size_t(b) * sblk;
                 s0 = load_weight_vec<NtW>(sb);
                 s1 = load_weight_vec<NtW>(sb + 1U);
             }
-            I8 c = STRIX_HIP_WMMA_IU4(true, wa, true, xa, zero, false);
+            c = STRIX_HIP_WMMA_IU4(true, wa, true, xa, first ? zero : c, false);
             const unsigned u_next = u1 + 1U;
-            if (g + 1U < rot::kGroupsPerBlock || b + 1U < blocks) {
+            if (pair + 1U < kPairsPerBlock || b + 1U < blocks) {
                 wa = load_weight_vec<NtW>(wbase + std::size_t(u_next) * wunit);
                 xa = xbase[std::size_t(u_next) * 16U];
             }
             c = STRIX_HIP_WMMA_IU4(true, wb, true, xb, c, false);
+            if ((pair + 1U) % kPairsPerGroup != 0U) continue;
+            const unsigned g = pair / kPairsPerGroup;
             const int ug = static_cast<int>((ub >> (8U * g)) & 255U);
 #pragma unroll
             for (unsigned e = 0; e < 8U; ++e) t[e] = g == 0U ? __mul24(ug, c[e]) : __mul24(ug, c[e]) + t[e];
@@ -1009,7 +1068,7 @@ __global__ __launch_bounds__(32U * kR16DenseWaves) void gemm_kernel_r16(Weights 
 }
 
 // Specialized M <= 16 (one 16x16x16 IU4 WMMA row tile) grouped MoE GEMM: zero LDS and zero barriers in the K loop,
-// direct lane-row 16 B activation reads (one I4 load provides both K16 units of a 32-input A group), non-temporal
+// direct lane-row 16 B activation reads (one I4 load provides both K16 units of a 32-input pair), non-temporal
 // weight streaming, and wave-private staged epilogue for both plain and paired SwiGLU outputs. Bit-identical to
 // grouped_gemm_kernel and iu4a4_rot::dot.
 template <class Src, class Epi, bool NtW = true>
@@ -1059,11 +1118,13 @@ __global__ __launch_bounds__(32U * kR16Waves) void grouped_gemm_kernel_r16(Src s
         const std::uint32_t ub = usrc[b];
         F4 s0[kR16Tw], s1[kR16Tw];
         I8 t[kR16Tw];
+        I8 c0, c1;
 #pragma unroll
-        for (unsigned gr = 0; gr < rot::kGroupsPerBlock; ++gr) {
-            const unsigned u1 = b * 8U + 2U * gr + 1U;
+        for (unsigned pair = 0; pair < kPairsPerBlock; ++pair) {
+            const bool first = pair % kPairsPerGroup == 0U;
+            const unsigned u1 = b * 8U + 2U * pair + 1U;
             load_w(u1, wb);
-            if (gr == rot::kGroupsPerBlock - 1U) {
+            if (pair == kPairsPerBlock - 1U) {
 #pragma unroll
                 for (unsigned i = 0; i < kR16Tw; ++i) {
                     const GF4* const sb = sbase + (std::size_t(b) * ntiles + nt[i]) * 4U;
@@ -1072,15 +1133,17 @@ __global__ __launch_bounds__(32U * kR16Waves) void grouped_gemm_kernel_r16(Src s
                 }
             }
             const I2 xa = {xg[0], xg[1]}, xb = {xg[2], xg[3]};
-            I8 c0 = STRIX_HIP_WMMA_IU4(true, wa[0], true, xa, zero, false);
-            I8 c1 = STRIX_HIP_WMMA_IU4(true, wa[1], true, xa, zero, false);
+            c0 = STRIX_HIP_WMMA_IU4(true, wa[0], true, xa, first ? zero : c0, false);
+            c1 = STRIX_HIP_WMMA_IU4(true, wa[1], true, xa, first ? zero : c1, false);
             const unsigned u_next = u1 + 1U;
-            if (gr + 1U < rot::kGroupsPerBlock || b + 1U < blocks) {
+            if (pair + 1U < kPairsPerBlock || b + 1U < blocks) {
                 load_w(u_next, wa);
-                xg = xsrc[std::size_t(b) * 4U + gr + 1U];
+                xg = xsrc[std::size_t(b) * 4U + pair + 1U];
             }
             c0 = STRIX_HIP_WMMA_IU4(true, wb[0], true, xb, c0, false);
             c1 = STRIX_HIP_WMMA_IU4(true, wb[1], true, xb, c1, false);
+            if ((pair + 1U) % kPairsPerGroup != 0U) continue;
+            const unsigned gr = pair / kPairsPerGroup;
             const int ug = static_cast<int>((ub >> (8U * gr)) & 255U);
 #pragma unroll
             for (unsigned e = 0; e < 8U; ++e) {

@@ -26,6 +26,7 @@ constexpr unsigned quantise_steps(unsigned inputs, unsigned waves) {
 
 struct Act {  // codes [in/16][mp/16][16][8] bytes (pack_byte(k, m, mp)); u [in/128][mp]; base [mp]
     std::uint8_t* codes;
+    // One word per row/block. Group g occupies byte g, unused high bytes are zero.
     std::uint32_t* u;
     float* base;
     unsigned rows, in;

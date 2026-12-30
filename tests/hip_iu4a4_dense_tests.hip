@@ -118,7 +118,7 @@ int run_case(unsigned rows, unsigned in, unsigned n, unsigned seed, bool map2 = 
         for (unsigned k = 0; k < in; ++k) bad_a += rot::pack_code(gcodes.data(), k, r, mp) != hc[std::size_t(r) * in + k];
         for (unsigned b = 0; b < blocks; ++b)
             for (unsigned q = 0; q < rot::kGroupsPerBlock; ++q)
-                bad_u += ((gu[std::size_t(b) * mp + r] >> (8U * q)) & 255U) != hu[std::size_t(r) * (in / rot::kGroupA) + b * 4U + q];
+                bad_u += ((gu[std::size_t(b) * mp + r] >> (8U * q)) & 255U) != hu[std::size_t(r) * (in / rot::kGroupA) + b * rot::kGroupsPerBlock + q];
     }
     // Reference outputs.
     for (unsigned r = 0; r < rows; ++r)
