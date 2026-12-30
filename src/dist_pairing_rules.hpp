@@ -84,6 +84,49 @@ inline void apply_cable_ceiling(std::span<std::uint32_t> weights, std::span<cons
     }
 }
 
+// Equalize per-cable total weight when every cable reports the same positive link rate and the measured per-cable
+// totals are within 2x of each other (so a noisy startup probe cannot skew symmetric links for a whole run, while a
+// genuinely degraded cable or asymmetric link speeds like 20 vs 40 Gb/s keep their measured weights). Returns true
+// when weights were updated.
+inline bool equalize_symmetric_link_weights(std::span<std::uint32_t> weights, std::span<const std::string> cable,
+                                            std::span<const double> link_gbps) {
+    if (weights.size() != cable.size() || cable.size() != link_gbps.size())
+        throw std::invalid_argument("symmetric link weights: one cable and rate per weight");
+    struct CableStats {
+        std::uint64_t sum = 0;
+        std::size_t count = 0;
+        double gbps = 0.0;
+    };
+    std::map<std::string, CableStats> cables;
+    for (std::size_t k = 0; k < weights.size(); ++k) {
+        auto& st = cables[cable[k]];
+        st.sum += weights[k];
+        ++st.count;
+        st.gbps = std::max(st.gbps, link_gbps[k]);
+    }
+    if (cables.size() < 2U) return false;
+    const double ref_gbps = cables.begin()->second.gbps;
+    if (!std::isfinite(ref_gbps) || ref_gbps <= 0.0) return false;
+    std::uint64_t min_sum = cables.begin()->second.sum;
+    std::uint64_t max_sum = min_sum;
+    std::uint64_t total_sum = 0;
+    for (const auto& [name, st] : cables) {
+        (void)name;
+        if (!std::isfinite(st.gbps) || st.gbps <= 0.0 || std::fabs(st.gbps - ref_gbps) > 1e-6 * ref_gbps) return false;
+        min_sum = std::min(min_sum, st.sum);
+        max_sum = std::max(max_sum, st.sum);
+        total_sum += st.sum;
+    }
+    if (min_sum == 0U || max_sum > 2U * min_sum) return false;
+    const std::uint64_t n = static_cast<std::uint64_t>(cables.size());
+    const std::uint64_t target_per_cable = (total_sum + n / 2U) / n;
+    for (std::size_t k = 0; k < weights.size(); ++k) {
+        const std::uint64_t count = static_cast<std::uint64_t>(cables.at(cable[k]).count);
+        weights[k] = std::max<std::uint32_t>(1U, static_cast<std::uint32_t>((target_per_cable + count / 2U) / count));
+    }
+    return true;
+}
+
 // The device load of STRIX_DIST_ROUTE=auto_loaded, declared by the operator for the pair's devices
 // (STRIX_DIST_ROUTE_LOAD); nothing of it is compiled in. Both ranks must declare the same regime.
 //   ring=BYTES     the buffer a load pass reads (choose it larger than the device's caches; K/M/G suffixes)
