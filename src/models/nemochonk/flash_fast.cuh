@@ -13,6 +13,7 @@
 //     over dist::Transport (usb4auto) with Lockstep + route FNV-1a verification.
 #ifdef __HIPCC__
 
+#include "strix/model_data/nemochonk_flash_422b.hpp"
 #include "gguf_nano_adapter.cuh"
 #include "flash_w4a16.cuh"
 #include "flash_projection_tiles.hpp"
@@ -72,6 +73,11 @@
 #include <vector>
 
 namespace strix::nemochonk::flash_fast {
+
+inline constexpr auto kRouterBiasSpace = strix::model_data::nemochonk_flash_422b::params::moe::router_bias_space;
+static_assert(kRouterBiasSpace == "score" || kRouterBiasSpace == "logit", "unknown router_bias_space");
+inline constexpr bool kScoreBias = kRouterBiasSpace == "score";
+
 
 namespace gpu = exec::gpu_rows;
 namespace screen = core::screen_head_iu4::device;
@@ -4715,7 +4721,7 @@ private:
                                 d_pf_c_bf16_, d_pf_moe_logits_, ny, -1.0f);
                         }
                     }
-                    gguf_nano::route_fast_batch_kernel<<<T, 32, 0, stream_>>>(
+                    gguf_nano::route_fast_batch_kernel<kScoreBias><<<T, 32, 0, stream_>>>(
                         d_pf_moe_logits_, m.router_biases->p, kExperts, kTopK, d_pf_moe_ids_, d_pf_moe_wts_);
                     const bool use_gpu_grouped =
                         gpu_grouped_moe_en_ && w4a16_en_ &&
@@ -5573,7 +5579,7 @@ private:
                         gemv(m.down_proj, d_shortcut_, d_z_);
                         gemv(m.gate, d_shortcut_, d_moe_logits_);
                     }
-                    gguf_nano::route_fast_batch_kernel<<<1, 32, 0, stream_>>>(
+                    gguf_nano::route_fast_batch_kernel<kScoreBias><<<1, 32, 0, stream_>>>(
                         d_moe_logits_, m.router_biases->p, kExperts, kTopK, d_moe_ids_, d_moe_wts_);
                     if (slot < rot_lut_slots_.size() && rot_lut_slots_[slot]) {
                         rot_lut_slots_[slot]->run_routed_slots(
@@ -5964,7 +5970,7 @@ private:
         rms_norm_out_kernel<<<1, 256, 0, stream_>>>(mtp.d_fused, mtp.ffn_norm->p, nullptr, d_x_norm_, kD, 1e-5f);
         gemv(m.down_proj, d_x_norm_, d_z_);
         gemv(m.gate, d_x_norm_, d_moe_logits_);
-        gguf_nano::route_fast_batch_kernel<<<1, 32, 0, stream_>>>(
+        gguf_nano::route_fast_batch_kernel<kScoreBias><<<1, 32, 0, stream_>>>(
             d_moe_logits_, m.router_biases->p, kExperts, kTopK, d_moe_ids_, d_moe_wts_);
         k_planar_w1_routed_kernel<4><<<dim3((kHidden + 3U) / 4U, kTopK), 128, 0, stream_>>>(
             pl.bytes->p, pl.stride, d_moe_ids_, first_expert_, expert_count_,
@@ -6098,7 +6104,7 @@ private:
                     bm_gemv(m.down_proj, d_ver_shortcut_, d_ver_z_, BM);
                     bm_gemv(m.gate, d_ver_shortcut_, d_ver_logits_, BM);
                 }
-                gguf_nano::route_fast_batch_kernel<<<BM, 32, 0, stream_>>>(
+                gguf_nano::route_fast_batch_kernel<kScoreBias><<<BM, 32, 0, stream_>>>(
                     d_ver_logits_, m.router_biases->p, kExperts, kTopK, d_ver_ids_, d_ver_wts_);
                 gpu_group_experts_kernel<<<1, 256, 0, stream_>>>(
                     d_ver_ids_, BM, kTopK, first_expert_, expert_count_, d_ver_groups_, d_ver_grp_n_);
@@ -6183,7 +6189,7 @@ private:
                                     d_ver_lanes_, fl.ffn_read, fl.ffn_norm->p, d_ver_x_norm_, kD, 1e-5f);
                                 bm_gemv(m.down_proj, d_ver_shortcut_, d_ver_z_, BM);
                                 bm_gemv(m.gate, d_ver_shortcut_, d_ver_logits_, BM);
-                                gguf_nano::route_fast_batch_kernel<<<BM, 32, 0, stream_>>>(
+                                gguf_nano::route_fast_batch_kernel<kScoreBias><<<BM, 32, 0, stream_>>>(
                                     d_ver_logits_, m.router_biases->p, kExperts, kTopK, d_ver_ids_, d_ver_wts_);
                             }
                         }
@@ -6229,7 +6235,7 @@ private:
                                         bm_gemv(m.down_proj, d_ver_shortcut_, d_ver_z_, BM);
                                         bm_gemv(m.gate, d_ver_shortcut_, d_ver_logits_, BM);
                                     }
-                                    gguf_nano::route_fast_batch_kernel<<<BM, 32, 0, stream_>>>(
+                                    gguf_nano::route_fast_batch_kernel<kScoreBias><<<BM, 32, 0, stream_>>>(
                                         d_ver_logits_, m.router_biases->p, kExperts, kTopK, d_ver_ids_, d_ver_wts_);
                                 }
                             };
@@ -6378,7 +6384,7 @@ private:
                             if (fl.kind != 'M') {
                                 bm_gemv(m.down_proj, d_ver_shortcut_, d_ver_z_, BM);
                                 bm_gemv(m.gate, d_ver_shortcut_, d_ver_logits_, BM);
-                                gguf_nano::route_fast_batch_kernel<<<BM, 32, 0, stream_>>>(
+                                gguf_nano::route_fast_batch_kernel<kScoreBias><<<BM, 32, 0, stream_>>>(
                                     d_ver_logits_, m.router_biases->p, kExperts, kTopK, d_ver_ids_, d_ver_wts_);
                             }
                             gpu_group_experts_kernel<<<1, 256, 0, stream_>>>(
@@ -6910,7 +6916,7 @@ private:
             d_slot_mtp_fused_, mtp.ffn_norm->p, nullptr, d_ver_x_norm_, kD, 1e-5f);
         bm_gemv(m.down_proj, d_ver_x_norm_, d_ver_z_, C);
         bm_gemv(m.gate, d_ver_x_norm_, d_ver_logits_, C);
-        gguf_nano::route_fast_batch_kernel<<<C, 32, 0, stream_>>>(
+        gguf_nano::route_fast_batch_kernel<kScoreBias><<<C, 32, 0, stream_>>>(
             d_ver_logits_, m.router_biases->p, kExperts, kTopK, d_ver_ids_, d_ver_wts_);
         gpu_group_experts_kernel<<<1, 256, 0, stream_>>>(
             d_ver_ids_, C, kTopK, first_expert_, expert_count_, d_ver_groups_, d_ver_grp_n_);
@@ -7198,7 +7204,7 @@ private:
                             bm_gemv(m.down_proj, d_ver_shortcut_, d_ver_z_, BM);
                             bm_gemv(m.gate, d_ver_shortcut_, d_ver_logits_, BM);
                         }
-                        gguf_nano::route_fast_batch_kernel<<<BM, 32, 0, stream_>>>(
+                        gguf_nano::route_fast_batch_kernel<kScoreBias><<<BM, 32, 0, stream_>>>(
                             d_ver_logits_, m.router_biases->p, kExperts, kTopK, d_ver_ids_, d_ver_wts_);
                         gpu_group_experts_kernel<<<1, 256, 0, stream_>>>(
                             d_ver_ids_, BM, kTopK, first_expert_, expert_count_, d_ver_groups_, d_ver_grp_n_);

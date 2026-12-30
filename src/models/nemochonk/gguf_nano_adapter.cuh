@@ -12,6 +12,7 @@
 //  - Device-pointer d_pos0 attention so entire MTP K=1/K=2 draft+verify rounds capture into CUDA Graphs
 //  - Exact greedy parity between target-only, chunk=1, chunk=2048, and MTP K=1/K=2.
 
+#include "strix/model_data/nemochonk_nano_95b.hpp"
 #include "strix/exec/gpu_rows.cuh"
 #include "strix/exec/advance_decode_slots.cuh"
 #include "strix/exec/route_counters.hpp"
@@ -161,6 +162,11 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #include "strix/spec/eagle3_gru_factorized.cuh"
 
 namespace strix::nemochonk::gguf_nano {
+
+inline constexpr auto kRouterBiasSpace = strix::model_data::nemochonk_nano_95b::params::moe::router_bias_space;
+static_assert(kRouterBiasSpace == "score" || kRouterBiasSpace == "logit", "unknown router_bias_space");
+inline constexpr bool kScoreBias = kRouterBiasSpace == "score";
+
 
 #ifdef __HIPCC__
 namespace nano_dsa = strix::models::nemochonk::nano_dsa;
@@ -1808,7 +1814,10 @@ struct GgufSet {
             auto vt = gguf_io::read_pod<std::uint32_t>(f);
             if (key == "general.alignment")
                 meta.alignment = unsigned(gguf_io::read_uint_val(f, vt));
-            else if (key == "nemochonk.block_count")
+            else if (key == "nemochonk.router_bias_space" || key == "router_bias_space") {
+                if (vt != 8 || gguf_io::read_str(f) != kRouterBiasSpace)
+                    throw std::runtime_error("invalid or conflicting router_bias_space in " + path);
+            } else if (key == "nemochonk.block_count")
                 cfg.n_layers = unsigned(gguf_io::read_uint_val(f, vt));
             else if (key == "nemochonk.embedding_length")
                 cfg.hidden = unsigned(gguf_io::read_uint_val(f, vt));
@@ -7005,6 +7014,7 @@ __global__ void mtp_build_verify_ids_kernel(const unsigned *__restrict__ cur_tok
 }
 
 // Register-cached top-K routing: loads all n <= 512 logits + biases into registers ONCE (zero global reloads!)
+template<bool ScoreBias>
 __global__ void route_fast_batch_kernel(float *__restrict__ logits_b, const float *__restrict__ bias,
                                         unsigned n, unsigned k, unsigned *__restrict__ ids_b,
                                         float *__restrict__ weights_b) {
@@ -7023,7 +7033,7 @@ __global__ void route_fast_batch_kernel(float *__restrict__ logits_b, const floa
             const unsigned i = lane + unsigned(t) * 32U;
             if (i < n) {
                 lv[t] = logits[i];
-                list.scores[t] = lv[t] + bias[i];
+                list.scores[t] = strix::moe::route512::ranking_key<ScoreBias>(lv[t], bias[i]);
             } else {
                 lv[t] = neg_inf;
                 list.scores[t] = neg_inf;
@@ -7081,7 +7091,7 @@ __global__ void route_fast_batch_kernel(float *__restrict__ logits_b, const floa
         float best_val = -sf::u2f(0x7f800000U);
         unsigned best_idx = 0;
         for (unsigned i = lane; i < n; i += 32U) {
-            const float s = logits[i] + bias[i];
+            const float s = strix::moe::route512::ranking_key<ScoreBias>(logits[i], bias[i]);
             if (s > best_val || (s == best_val && i < best_idx)) { best_val = s; best_idx = i; }
         }
 #ifdef __HIPCC__
@@ -7123,6 +7133,7 @@ __global__ void route_fast_batch_kernel(float *__restrict__ logits_b, const floa
 // Note: Keeping 1 CTA intentionally avoids unsafe cross-CTA spin barriers or adding a second
 // dedup launch; multi-CTA top-k (2-4 blocks) would require either a PDL-chained dedup kernel
 // or an atomic last-CTA barrier validated on GPU for CUDA-Graph safety and bit-exactness.
+template<bool ScoreBias>
 __global__ void route_dedup_fast_batch_kernel(float *__restrict__ logits_b, const float *__restrict__ bias,
                                               unsigned n, unsigned k, unsigned T,
                                               unsigned *__restrict__ ids_b, float *__restrict__ weights_b,
@@ -7145,7 +7156,7 @@ __global__ void route_dedup_fast_batch_kernel(float *__restrict__ logits_b, cons
             const unsigned i = lane + unsigned(t) * 32U;
             if (i < n) {
                 lv[t] = logits[i];
-                sv[t] = lv[t] + bias[i];
+                sv[t] = strix::moe::route512::ranking_key<ScoreBias>(lv[t], bias[i]);
             } else {
                 lv[t] = -sf::u2f(0x7f800000U);
                 sv[t] = -sf::u2f(0x7f800000U);
@@ -7293,6 +7304,7 @@ __device__ __forceinline__ void moe_emit_uniq_lpt(const unsigned *ids, unsigned 
     }
 }
 
+template<bool ScoreBias>
 __global__ void route_dedup_fast_batch128_kernel(float *__restrict__ logits_b, const float *__restrict__ bias,
                                                  unsigned n, unsigned k, unsigned T,
                                                  unsigned *__restrict__ ids_b, float *__restrict__ weights_b,
@@ -7313,7 +7325,7 @@ __global__ void route_dedup_fast_batch128_kernel(float *__restrict__ logits_b, c
             const unsigned i = lane + unsigned(t) * 32U;
             if (i < n) {
                 lv[t] = logits[i];
-                sv[t] = lv[t] + bias[i];
+                sv[t] = strix::moe::route512::ranking_key<ScoreBias>(lv[t], bias[i]);
             } else {
                 lv[t] = -sf::u2f(0x7f800000U);
                 sv[t] = -sf::u2f(0x7f800000U);
@@ -10506,7 +10518,7 @@ struct MtpDrafter {
                                                    store.f32(p + "ffn_pre_exp_norm.weight"), H, cfg.rms_eps,
                                                    x_buf.p, store.f32(p + "ffn_norm.weight"));
         matvec(p + "ffn_gate_inp.weight", shortcut_buf.p, moe_logits.p, H, cfg.experts, -1.f, stream);
-        route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
+        route_fast_batch_kernel<kScoreBias><<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
                                                       cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
         matvec(p + "ffn_latent_down.weight", shortcut_buf.p, moe_z.p, H, cfg.latent, -1.f, stream);
 
@@ -10659,7 +10671,7 @@ struct MtpDrafter {
                         shortcut_buf.p, H);
                 }
                 if (mark_dense) mark_dense();
-                route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
+                route_fast_batch_kernel<kScoreBias><<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
                                                               cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
                 if (mark_other) mark_other();
             } else if (!no_mtp_fuse && tg.dtype == GgmlType::Q8_0_SOA) {
@@ -10668,7 +10680,7 @@ struct MtpDrafter {
                     store.req(p + "ffn_latent_down.weight").dev->p, moe_z.p, cfg.latent,
                     shortcut_buf.p, H);
                 if (mark_dense) mark_dense();
-                route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
+                route_fast_batch_kernel<kScoreBias><<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
                                                               cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
                 if (mark_other) mark_other();
             } else if (!no_mtp_fuse && tg.dtype == GgmlType::BF16) {
@@ -10677,13 +10689,13 @@ struct MtpDrafter {
                     reinterpret_cast<const std::uint16_t *>(store.req(p + "ffn_latent_down.weight").dev->p),
                     moe_z.p, cfg.latent, shortcut_buf.p, H);
                 if (mark_dense) mark_dense();
-                route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
+                route_fast_batch_kernel<kScoreBias><<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
                                                               cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
                 if (mark_other) mark_other();
             } else {
                 matvec(p + "ffn_gate_inp.weight", shortcut_buf.p, moe_logits.p, H, cfg.experts, -1.f, stream);
                 if (mark_dense) mark_dense();
-                route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
+                route_fast_batch_kernel<kScoreBias><<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
                                                               cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
                 if (mark_other) mark_other();
                 matvec(p + "ffn_latent_down.weight", shortcut_buf.p, moe_z.p, H, cfg.latent, -1.f, stream);
@@ -10693,7 +10705,7 @@ struct MtpDrafter {
 #else
         matvec(p + "ffn_gate_inp.weight", shortcut_buf.p, moe_logits.p, H, cfg.experts, -1.f, stream);
         if (mark_dense) mark_dense();
-        route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
+        route_fast_batch_kernel<kScoreBias><<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
                                                       cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
         if (mark_other) mark_other();
         matvec(p + "ffn_latent_down.weight", shortcut_buf.p, moe_z.p, H, cfg.latent, -1.f, stream);
@@ -11054,11 +11066,11 @@ struct NanoRunner {
                       unsigned *ids, float *weights) const {
 #ifdef __HIPCC__
         if (route_combine_fast && rows >= 1 && rows <= 4) {
-            strix::moe::route512::top10_kernel<<<rows, 512, 0, queue>>>(logits, bias, ids, weights);
+            strix::moe::route512::top10_kernel<kScoreBias><<<rows, 512, 0, queue>>>(logits, bias, ids, weights);
             return;
         }
 #endif
-        route_fast_batch_kernel<<<rows, 32, 0, queue>>>(logits, bias, cfg.experts, cfg.top_k, ids, weights);
+        route_fast_batch_kernel<kScoreBias><<<rows, 32, 0, queue>>>(logits, bias, cfg.experts, cfg.top_k, ids, weights);
     }
 
     void launch_combine(unsigned rows, STRIX_GN_API(Stream_t) queue, const float *slots, const unsigned *map,
@@ -15192,12 +15204,12 @@ struct NanoRunner {
             prof_dec_mark(&dec_prof.moe_gate_ms);
 #ifndef __HIPCC__
             if (cfg.experts <= 512U && T * cfg.top_k <= 64U) {
-                route_dedup_fast_batch_kernel<<<1, 32U * T, 0, stream>>>(
+                route_dedup_fast_batch_kernel<kScoreBias><<<1, 32U * T, 0, stream>>>(
                     pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, T,
                     pf.moe_ids->p, pf.moe_weights->p,
                     pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
             } else if (cfg.experts <= 512U && T == 8U && T * cfg.top_k <= 128U) {
-                route_dedup_fast_batch128_kernel<<<1, 32U * 8U, 0, stream>>>(
+                route_dedup_fast_batch128_kernel<kScoreBias><<<1, 32U * 8U, 0, stream>>>(
                     pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, T,
                     pf.moe_ids->p, pf.moe_weights->p,
                     pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
@@ -15285,7 +15297,7 @@ struct NanoRunner {
 #ifndef __HIPCC__
             if (dedup_t5_to_7) {
                 // The two-word mask builder needs 256 threads even with fewer than eight active warps.
-                route_dedup_fast_batch128_kernel<<<1, 256, 0, stream>>>(
+                route_dedup_fast_batch128_kernel<kScoreBias><<<1, 256, 0, stream>>>(
                     pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, T,
                     pf.moe_ids->p, pf.moe_weights->p,
                     pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
@@ -18019,7 +18031,7 @@ struct NanoRunner {
         const unsigned total_slots = C * mc.top_k;
         const auto &up_exps = ms.req(p + "ffn_up_exps.weight");
         const auto &dn_exps = ms.req(p + "ffn_down_exps.weight");
-        route_fast_batch_kernel<<<C, 32, 0, stream>>>(
+        route_fast_batch_kernel<kScoreBias><<<C, 32, 0, stream>>>(
             pf.moe_logits->p, ms.f32(p + "exp_probs_b.bias"), mc.experts, mc.top_k,
             pf.moe_ids->p, pf.moe_weights->p);
         const bool narrow = C >= 2U && C <= 8U && total_slots <= 128U;
@@ -18259,7 +18271,7 @@ struct NanoRunner {
                                  up_exps.dtype == GgmlType::MXFP4_SOA && dn_exps.dtype == GgmlType::MXFP4_SOA &&
                                  mc.latent == 768U);
         if (can_dedup4) {
-            route_dedup_fast_batch_kernel<<<1, 32U * C, 0, stream>>>(
+            route_dedup_fast_batch_kernel<kScoreBias><<<1, 32U * C, 0, stream>>>(
                 pf.moe_logits->p, ms.f32(p + "exp_probs_b.bias"), mc.experts, mc.top_k, C,
                 pf.moe_ids->p, pf.moe_weights->p,
                 pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
@@ -18270,7 +18282,7 @@ struct NanoRunner {
                 dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                 pf.moe_act->p, pf.moe_slots->p, mc.experts, 4096, mc.latent);
         } else if (can_dedup8) {
-            route_dedup_fast_batch128_kernel<<<1, 32U * 8U, 0, stream>>>(
+            route_dedup_fast_batch128_kernel<kScoreBias><<<1, 32U * 8U, 0, stream>>>(
                 pf.moe_logits->p, ms.f32(p + "exp_probs_b.bias"), mc.experts, mc.top_k, C,
                 pf.moe_ids->p, pf.moe_weights->p,
                 pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
@@ -18283,7 +18295,7 @@ struct NanoRunner {
                 dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                 pf.moe_act->p, pf.moe_slots->p, mc.experts, 4096, mc.latent);
         } else {
-            route_fast_batch_kernel<<<C, 32, 0, stream>>>(
+            route_fast_batch_kernel<kScoreBias><<<C, 32, 0, stream>>>(
                 pf.moe_logits->p, ms.f32(p + "exp_probs_b.bias"), mc.experts, mc.top_k,
                 pf.moe_ids->p, pf.moe_weights->p);
             moe_mxfp4_soa_up_sub4_ih2_kernel<64><<<dim3((4096 + 63) / 64, total_slots), 256, 0, stream>>>(
