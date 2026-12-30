@@ -157,7 +157,7 @@ model-kernel src/models/nemochonk/flash_fast.cuh 52
 model-kernel src/models/nemochonk/flash_fast_cuda.cuh 54
 model-kernel src/models/nemochonk/flash_w4a16.cuh 10
 model-kernel src/models/nemochonk/flash_wy_fa.cuh 8
-model-kernel src/models/nemochonk/gguf_nano_adapter.cuh 148
+model-kernel src/models/nemochonk/gguf_nano_adapter.cuh 143
 model-kernel src/models/nemochonk/nano_hip_pf.cuh 8
 model-kernel src/models/nemochonk/ragged_bank.cuh 8
 model-kernel src/models/nemochonk/rot_lut_layer.cuh 3
