@@ -2501,6 +2501,185 @@ void test_ragged_verify() {
     }
 }
 
+void test_rectangular_verify_draft_gate() {
+    auto make_cfg = [](bool source_aware, bool rect, double margin = 0.02) {
+        sv::SlotDraftGateConfig g;
+        g.enabled = true;
+        g.source_aware = source_aware;
+        g.rectangular_verify = rect;
+        g.min_lanes = 2U;
+        g.warmup_samples = 2U;
+        g.ewma_alpha = 0.25;
+        g.reprobe_interval = 0U;
+        g.margin = margin;
+        return g;
+    };
+    auto make_price = [](double r, double draft_fixed = 0.0) {
+        sv::SlotDraftGatePrice p;
+        p.plain_cost = 1.0;
+        p.extra_row_cost = 0.0;
+        p.draft_fixed_cost = draft_fixed;
+        p.draft_slot_cost = 0.0;
+        p.verify_fixed_cost = r - 1.0;
+        return p;
+    };
+    auto make_settled = [](std::size_t n, double ewma, bool multi_row = false) {
+        std::vector<sv::SlotDraftGateState> states(n);
+        for (auto& st : states) {
+            st.ewma = ewma;
+            st.observations = 10U;
+            st.lookup.ewma = ewma;
+            st.lookup.observations = 10U;
+            st.device_draft.ewma = ewma;
+            st.device_draft.observations = 10U;
+            if (multi_row) {
+                st.expected_prefix_tokens = ewma;
+                st.prefix_observations = 10U;
+                st.lookup.expected_prefix_tokens = ewma;
+                st.lookup.prefix_observations = 10U;
+                st.device_draft.expected_prefix_tokens = ewma;
+                st.device_draft.prefix_observations = 10U;
+            }
+        }
+        return states;
+    };
+    auto ptrs = [](std::vector<sv::SlotDraftGateState>& states) {
+        std::vector<sv::SlotDraftGateState*> out(states.size());
+        for (std::size_t i = 0U; i < states.size(); ++i) out[i] = &states[i];
+        return out;
+    };
+
+    sv::SlotDraftGate gate;
+
+    // 1. Flag off (rectangular_verify = false) gives identical decisions regardless of verify_fixed_cost.
+    for (bool sa : {false, true}) {
+        for (bool multi_row : {false, true}) {
+            const auto cfg = make_cfg(sa, false, 0.02);
+            const auto p_zero = make_price(1.0);
+            const auto p_huge = make_price(2.04);
+            auto st_a = make_settled(4U, multi_row ? 1.5 : 0.80, multi_row);
+            auto st_b = st_a;
+            std::vector<std::uint32_t> rooms_a(4U, multi_row ? 2U : 1U);
+            std::vector<std::uint32_t> rooms_b = rooms_a;
+            std::vector<std::uint8_t> rep_a(4U, 0U), rep_b(4U, 0U);
+            std::vector<sv::SlotDraftSource> src(4U, sv::SlotDraftSource::lookup);
+            const auto res_a = gate.apply(cfg, 4U, rooms_a, ptrs(st_a), p_zero, rep_a, src);
+            const auto res_b = gate.apply(cfg, 4U, rooms_b, ptrs(st_b), p_huge, rep_b, src);
+            check(res_a.admitted == res_b.admitted && res_a.gated == res_b.gated && rooms_a == rooms_b,
+                  "rectangular_verify=false ignores verify_fixed_cost identically");
+        }
+    }
+
+    // 2. One copy hit at C=4 (n=4): rejected when R exceeds 1.25 (pays for all 4 lanes).
+    for (bool sa : {false, true}) {
+        const auto cfg = make_cfg(sa, true, 0.0);
+        const std::vector<sv::SlotDraftSource> src(4U, sv::SlotDraftSource::lookup);
+
+        // R = 1.30: 5 / 1.30 = 3.846 < 4.0 -> rejected.
+        {
+            auto st = make_settled(4U, 0.0);
+            st[0].ewma = 1.0;
+            st[0].lookup.ewma = 1.0;
+            std::vector<std::uint32_t> rooms(4U, 1U);
+            std::vector<std::uint8_t> rep(4U, 0U);
+            const auto res = gate.apply(cfg, 4U, rooms, ptrs(st), make_price(1.30), rep, src);
+            check(res.admitted == 0U && res.gated == 4U && rooms[0] == 0U,
+                  "rectangular_verify rejects one copy hit at C=4 when R=1.30 (>1.25)");
+        }
+        // R = 1.20: 5 / 1.20 = 4.167 > 4.0 -> admitted (only the hitting lane).
+        {
+            auto st = make_settled(4U, 0.0);
+            st[0].ewma = 1.0;
+            st[0].lookup.ewma = 1.0;
+            std::vector<std::uint32_t> rooms(4U, 1U);
+            std::vector<std::uint8_t> rep(4U, 0U);
+            const auto res = gate.apply(cfg, 4U, rooms, ptrs(st), make_price(1.20), rep, src);
+            check(res.admitted == 1U && rooms[0] == 1U,
+                  "rectangular_verify admits one copy hit at C=4 when R=1.20 (<1.25)");
+        }
+    }
+
+    // 3. Four hits at C=4 are admitted when R < 2.0 (margin = 0.0).
+    for (bool sa : {false, true}) {
+        const auto cfg = make_cfg(sa, true, 0.0);
+        const std::vector<sv::SlotDraftSource> src(4U, sv::SlotDraftSource::device_draft);
+        auto st = make_settled(4U, 1.0);
+        std::vector<std::uint32_t> rooms(4U, 1U);
+        std::vector<std::uint8_t> rep(4U, 0U);
+        const auto res = gate.apply(cfg, 4U, rooms, ptrs(st), make_price(1.99), rep, src);
+        check(res.admitted == 4U && res.gated == 0U,
+              "rectangular_verify admits four certain hits at C=4 when R=1.99 (<2.0)");
+    }
+
+    // 4. R = 2.04 never admits at C=4 even with four certain hits (sorted & Dinkelbach).
+    for (bool sa : {false, true}) {
+        for (auto src_kind : {sv::SlotDraftSource::lookup, sv::SlotDraftSource::device_draft}) {
+            const auto cfg = make_cfg(sa, true, 0.0);
+            const std::vector<sv::SlotDraftSource> src(4U, src_kind);
+            // Sorted (1-row)
+            {
+                auto st = make_settled(4U, 1.0, false);
+                std::vector<std::uint32_t> rooms(4U, 1U);
+                std::vector<std::uint8_t> rep(4U, 0U);
+                const auto res = gate.apply(cfg, 4U, rooms, ptrs(st), make_price(2.04), rep, src);
+                check(res.admitted == 0U && res.gated == 4U,
+                      "rectangular_verify never admits at R=2.04 (sorted)");
+            }
+            // Dinkelbach (multi-row prefix credit = 1.0 per lane, room = 2 so planned_rows stays 1?
+            // Force planned_rows = 2 with raw_credit = 1.05 so Dinkelbach runs.)
+            {
+                auto st = make_settled(4U, 1.05, true);
+                for (auto& s : st) {
+                    s.expected_prefix_tokens = 1.0;
+                    s.lookup.expected_prefix_tokens = 1.0;
+                    s.device_draft.expected_prefix_tokens = 1.0;
+                }
+                // One lane has raw_credit=1.01 so planned_rows=2 triggers Dinkelbach.
+                st[0].expected_prefix_tokens = 1.01;
+                st[0].lookup.expected_prefix_tokens = 1.01;
+                st[0].device_draft.expected_prefix_tokens = 1.01;
+                std::vector<std::uint32_t> rooms(4U, 2U);
+                std::vector<std::uint8_t> rep(4U, 0U);
+                const auto res = gate.apply(cfg, 4U, rooms, ptrs(st), make_price(2.04), rep, src);
+                check(res.admitted == 0U && res.gated == 4U,
+                      "rectangular_verify never admits at R=2.04 (Dinkelbach)");
+            }
+        }
+    }
+
+    // 5. Warm-up lane already drafting: treat fixed round cost as already paid.
+    for (bool sa : {false, true}) {
+        const auto cfg = make_cfg(sa, true, 0.02);
+        const std::vector<sv::SlotDraftSource> src(4U, sv::SlotDraftSource::device_draft);
+        auto st = make_settled(4U, 0.50);
+        st[0].observations = 0U;
+        st[0].device_draft.observations = 0U;
+        std::vector<std::uint32_t> rooms(4U, 1U);
+        std::vector<std::uint8_t> rep(4U, 0U);
+        const auto res = gate.apply(cfg, 4U, rooms, ptrs(st), make_price(2.04, 0.50), rep, src);
+        check(res.warmup == 1U && res.admitted == 3U && res.gated == 0U,
+              "rectangular_verify treats fixed round cost as paid when a warm-up lane is drafting");
+    }
+
+    // 6. Source-aware mixed lookup + device_draft pays verify_fixed_cost once, not twice.
+    {
+        const auto cfg = make_cfg(true, true, 0.0);
+        const std::vector<sv::SlotDraftSource> src = {
+            sv::SlotDraftSource::lookup,
+            sv::SlotDraftSource::lookup,
+            sv::SlotDraftSource::device_draft,
+            sv::SlotDraftSource::device_draft,
+        };
+        auto st = make_settled(4U, 1.0);
+        std::vector<std::uint32_t> rooms(4U, 1U);
+        std::vector<std::uint8_t> rep(4U, 0U);
+        // R = 1.90 (verify_fixed = 0.90), draft_fixed = 0.05 -> total cost 1.95; 8 / 1.95 = 4.102 > 4.0 -> admit all 4.
+        const auto res = gate.apply(cfg, 4U, rooms, ptrs(st), make_price(1.90, 0.05), rep, src);
+        check(res.admitted == 4U && res.gated == 0U,
+              "rectangular_verify charges verify_fixed_cost once across mixed lookup and device_draft lanes");
+    }
+}
+
 void test_dynamic_slot_draft_gate() {
     // 1. Unit tests of shared SlotDraftGate math and subset selection.
     {
@@ -3347,6 +3526,7 @@ void test_ds41_lane_draft_live_price_verify() {
 }  // namespace
 
 int main() {
+    test_rectangular_verify_draft_gate();
     test_ds41_lane_draft_live_price_verify();
     test_ragged_binding();
     test_ragged_verify();

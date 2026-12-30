@@ -114,6 +114,10 @@ struct SlotDraftGateConfig {
     std::uint32_t reprobe_hit_interval = 4U;
     // Relative throughput margin above plain required to admit a drafting subset.
     double margin = 0.02;
+    // Charge price.verify_fixed_cost once per round when any lane drafts (rectangular verify).
+    // When a warm-up lane is already drafting, treat the fixed round cost as already paid.
+    // Default false preserves per-row pricing for existing callers.
+    bool rectangular_verify = false;
     // Optional model-geometry prior (used when live measured row costs are unavailable or under exact_schedule).
     // Bandwidth cancels out: every cost is expressed in units of one routed expert across the target's layers.
     std::uint32_t routed_experts = 0U;
@@ -291,12 +295,14 @@ struct SlotDraftGatePrice {
     double extra_row_cost = 0.0;
     double draft_fixed_cost = 0.0;
     double draft_slot_cost = 0.0;
+    double verify_fixed_cost = 0.0;
 
     [[nodiscard]] bool valid() const noexcept {
         return std::isfinite(plain_cost) && plain_cost > 0.0 &&
                std::isfinite(extra_row_cost) && extra_row_cost >= 0.0 &&
                std::isfinite(draft_fixed_cost) && draft_fixed_cost >= 0.0 &&
-               std::isfinite(draft_slot_cost) && draft_slot_cost >= 0.0;
+               std::isfinite(draft_slot_cost) && draft_slot_cost >= 0.0 &&
+               std::isfinite(verify_fixed_cost) && verify_fixed_cost >= 0.0;
     }
 
     // Marginal row cost for one extra verify row from `src`. Lookup/copy drafts charge zero draft cost.
@@ -433,6 +439,10 @@ public:
             if (settled_.empty()) return result;
 
             const double marginal_row = price.extra_row_cost + price.draft_slot_cost;
+            const bool round_paid = cfg.rectangular_verify && result.warmup > 0U;
+            const double round_verify_fixed =
+                (cfg.rectangular_verify && !round_paid) ? price.verify_fixed_cost : 0.0;
+            const double round_draft_fixed = round_paid ? 0.0 : price.draft_fixed_cost;
             if (!has_multi_row) {
                 std::sort(settled_.begin(), settled_.end(), [](const Entry& a, const Entry& b) {
                     return a.credit != b.credit ? a.credit > b.credit : a.index < b.index;
@@ -444,7 +454,7 @@ public:
                 for (std::size_t m = 1U; m <= settled_.size(); ++m) {
                     acc_sum += settled_[m - 1U].credit;
                     const double tokens = static_cast<double>(lanes) + acc_sum;
-                    const double cost = price.plain_cost + price.draft_fixed_cost +
+                    const double cost = price.plain_cost + round_verify_fixed + round_draft_fixed +
                                         static_cast<double>(m) * marginal_row;
                     if (!(cost > 0.0) || !std::isfinite(cost) || !std::isfinite(tokens)) continue;
                     const double rate = tokens / cost;
@@ -459,7 +469,7 @@ public:
                 selected_mask_.assign(n, std::uint8_t{0U});
                 double best_rate = required_rate;
                 if (!gate_all) {
-                    solve_dinkelbach(lanes, price.plain_cost, price.draft_fixed_cost, marginal_row,
+                    solve_dinkelbach(lanes, price.plain_cost, round_verify_fixed + round_draft_fixed, marginal_row,
                                      settled_, best_rate, selected_mask_);
                 }
             }
@@ -511,6 +521,7 @@ public:
         lookup_settled_.clear();
         device_settled_.clear();
         bool has_multi_row = false;
+        bool device_warmup = false;
         for (std::size_t k = 0U; k < n; ++k) {
             if (rooms[k] == 0U || states[k] == nullptr) continue;
             auto& st = *states[k];
@@ -518,6 +529,7 @@ public:
             if (st.warming_up(cfg, src)) {
                 st.last_was_reprobe = false;
                 ++result.warmup;
+                if (src == SlotDraftSource::device_draft) device_warmup = true;
                 continue;
             }
             const bool use_prefix = st.has_prefix_estimate(src, cfg);
@@ -535,7 +547,12 @@ public:
 
         const double lookup_row = price.marginal_row_cost(SlotDraftSource::lookup);
         const double device_row = price.marginal_row_cost(SlotDraftSource::device_draft);
-        const double device_fixed = price.fixed_draft_cost(SlotDraftSource::device_draft);
+        const bool verify_paid = cfg.rectangular_verify && result.warmup > 0U;
+        const double round_verify_fixed =
+            (cfg.rectangular_verify && !verify_paid) ? price.verify_fixed_cost : 0.0;
+        const bool device_fixed_paid = cfg.rectangular_verify && device_warmup;
+        const double device_fixed =
+            device_fixed_paid ? 0.0 : price.fixed_draft_cost(SlotDraftSource::device_draft);
 
         selected_mask_.assign(n, std::uint8_t{0U});
         if (!has_multi_row) {
@@ -553,19 +570,23 @@ public:
                 if (ml > 0U) acc_l += lookup_settled_[ml - 1U].credit;
                 const double base_tokens = static_cast<double>(lanes) + acc_l;
                 const double base_cost = price.plain_cost + static_cast<double>(ml) * lookup_row;
-                if (ml > 0U && base_cost > 0.0 && std::isfinite(base_cost) && std::isfinite(base_tokens)) {
-                    const double rate = base_tokens / base_cost;
-                    if (rate > best_rate) {
-                        best_rate = rate;
-                        best_ml = ml;
-                        best_md = 0U;
+                if (ml > 0U) {
+                    const double lookup_cost = base_cost + round_verify_fixed;
+                    if (lookup_cost > 0.0 && std::isfinite(lookup_cost) && std::isfinite(base_tokens)) {
+                        const double rate = base_tokens / lookup_cost;
+                        if (rate > best_rate) {
+                            best_rate = rate;
+                            best_ml = ml;
+                            best_md = 0U;
+                        }
                     }
                 }
                 double acc_d = 0.0;
                 for (std::size_t md = 1U; md <= device_settled_.size(); ++md) {
                     acc_d += device_settled_[md - 1U].credit;
                     const double tokens = base_tokens + acc_d;
-                    const double cost = base_cost + device_fixed + static_cast<double>(md) * device_row;
+                    const double cost = base_cost + round_verify_fixed + device_fixed +
+                                        static_cast<double>(md) * device_row;
                     if (!(cost > 0.0) || !std::isfinite(cost) || !std::isfinite(tokens)) continue;
                     const double rate = tokens / cost;
                     if (rate > best_rate) {
@@ -579,12 +600,13 @@ public:
             for (std::size_t i = 0U; i < best_md; ++i) selected_mask_[device_settled_[i].index] = 1U;
         } else if (!gate_all) {
             double best_rate = required_rate;
-            // 1. Lookup-only regime (zero fixed draft cost).
-            solve_dinkelbach_source(lanes, price.plain_cost, 0.0, lookup_row, device_row,
+            // 1. Lookup-only regime (zero fixed draft cost; pays round_verify_fixed when rectangular_verify is set).
+            solve_dinkelbach_source(lanes, price.plain_cost, round_verify_fixed, lookup_row, device_row,
                                     lookup_settled_, {}, false, best_rate, selected_mask_);
-            // 2. Lookup + device_draft regime (pays device_fixed if any device lane is admitted).
+            // 2. Lookup + device_draft regime (pays round_verify_fixed + device_fixed if any device lane is admitted).
             if (!device_settled_.empty()) {
-                solve_dinkelbach_source(lanes, price.plain_cost, device_fixed, lookup_row, device_row,
+                solve_dinkelbach_source(lanes, price.plain_cost, round_verify_fixed + device_fixed,
+                                        lookup_row, device_row,
                                         lookup_settled_, device_settled_, true, best_rate, selected_mask_);
             }
         }
@@ -689,7 +711,7 @@ private:
         }
     }
 
-    static void solve_dinkelbach_source(std::uint32_t lanes, double plain_cost, double device_fixed,
+    static void solve_dinkelbach_source(std::uint32_t lanes, double plain_cost, double fixed_cost,
                                         double lookup_row, double device_row,
                                         const std::vector<Entry>& lookups, const std::vector<Entry>& devices,
                                         bool require_device, double& best_rate,
@@ -697,7 +719,7 @@ private:
         double lambda = best_rate;
         for (int iter = 0; iter < 64; ++iter) {
             double tokens = static_cast<double>(lanes);
-            double cost = plain_cost + (require_device ? device_fixed : 0.0);
+            double cost = plain_cost + fixed_cost;
             std::size_t picked_l = 0U;
             std::size_t picked_d = 0U;
             for (const Entry& e : lookups) {
