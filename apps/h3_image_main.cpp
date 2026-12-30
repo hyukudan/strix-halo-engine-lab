@@ -243,9 +243,16 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     // input/policy agreement and direct setup still happen after both, before any collective.
     const auto link_opt=d::pair_link_options(a.rank);
     d::PairLinkJob link;
+    const bool digest_vae=!refs.empty() || !a.latent_only;
+    std::future<strix::h3::Timed<d::ImageDigest>> dit_digest_job,pdd_digest_job,vae_digest_job;
     if(a.work.sequence) {
         if(a.split_tail) d::prepare_split_chunks();
         link=d::start_pair_link(link_opt);
+        // Overlap SHA-256 of checkpoint assets with each other, reference VAE, TE, DiT residency and pair link.
+        dit_digest_job=strix::h3::start_alongside([path=a.dit] { return d::image_asset_digest(path); });
+        pdd_digest_job=strix::h3::start_alongside([path=a.pdd.sidecar] { return d::image_asset_digest(path); });
+        if(digest_vae)
+            vae_digest_job=strix::h3::start_alongside([path=a.vae] { return d::image_asset_digest(path); });
     }
     std::vector<Pixels> refs; std::vector<b::RefBlock> shapes;
     for(const auto& file:a.refs) { refs.push_back(read_png(file)); const auto& p=refs.back();shapes.push_back({b::RefBlock::image,1,unsigned(p.h/16),unsigned(p.w/16),0}); }
@@ -480,9 +487,13 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         else paired.transport->exchange(out,in);
     };
     if(a.work.sequence) {
+        const auto digest_start=std::chrono::steady_clock::now();
+        const auto dit_digest=dit_digest_job.get();
+        const auto pdd_digest=pdd_digest_job.get();
+        const auto vae_digest=vae_digest_job.valid()?vae_digest_job.get():strix::h3::Timed<d::ImageDigest>{};
         execution={{},a.daemon,a.fast_sparse,prune_sparse_kv,a.dump_receipts,a.split_tail,kv_setup_word,
-            hash(cfg.sigmas),0,d::image_asset_digest(a.dit),d::image_asset_digest(a.pdd.sidecar),
-            image ? d::image_asset_digest(a.vae) : d::ImageDigest{}};
+            hash(cfg.sigmas),0,dit_digest.value,pdd_digest.value,vae_digest.value};
+        stage("asset_digest_wait",digest_start);
         const auto link_start=std::chrono::steady_clock::now();
         paired=std::move(link.get().value);
         stage("pair_link_wait",link_start);
