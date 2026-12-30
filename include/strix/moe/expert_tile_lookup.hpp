@@ -41,7 +41,7 @@ enum class TileProjection { w1_gate_up, w2_down };
 // the smallest covering tile. No kernel availability or speed is implied.
 STRIX_EXPERT_TILE_HD constexpr ExpertTile select_expert_tile(
     TileTarget target, TileProjection projection, std::uint64_t rows_per_expert) noexcept {
-    unsigned budget;
+    unsigned budget = 0;
     switch (target) {
         case TileTarget::sm_120a: budget = 128; break;
         case TileTarget::gfx1151: budget = 64; break;

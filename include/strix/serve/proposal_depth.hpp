@@ -83,7 +83,7 @@ struct ProposalDepthLane {
     std::size_t available = 0;
     for (std::size_t i = 0; i < n; ++i) {
         if (!rooms[i]) continue;
-        if (lanes[i].tried.empty() || !lanes[i].tried.front()) return false;
+        if (lanes[i].tried.empty() || lanes[i].tried.front() == 0.0) return false;
         const double p = proposal_depth_acceptance(lanes[i], 0U, prior, std::max(1.0, weight));
         inputs[i] = {p, 1.0, true, rooms[i]};
         available += rooms[i];

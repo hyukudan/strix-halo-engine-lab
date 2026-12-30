@@ -548,7 +548,7 @@ int main() try {
         constexpr FlagCase cases[] = {
             {nullptr, "1", Status::builtin}, {"", "1", Status::explicit_env},
             {"0", "0", Status::off}, {"1", "1", Status::explicit_env},
-            {"off", "1", Status::explicit_env}, {"0legacy", "0", Status::off},
+            {"off", "0", Status::off}, {"0legacy", "0", Status::off},
             {"1legacy", "1", Status::explicit_env},
         };
         bool receipts_match = true;
