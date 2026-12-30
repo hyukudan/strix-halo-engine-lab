@@ -26,3 +26,6 @@ strix_glm5_kernels glm5 blocking
 strix_minimax_msa_hip minimax blocking
 strix_minimax_moe_opt_hip minimax blocking
 strix-serve serve blocking
+strix-hip-nemochonk-nano-serve nano advisory
+strix-nemochonk-run flash advisory
+strix-h3-image h3 advisory
