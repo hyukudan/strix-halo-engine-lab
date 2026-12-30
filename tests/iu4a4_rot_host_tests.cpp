@@ -88,10 +88,11 @@ void check_cta_bounds() {
     std::mt19937 rng(133);
     for (unsigned waves : {1U, 8U}) {
         const unsigned edge = waves * 16U;
-        for (unsigned blocks : {1U, 3U, edge - 1U, edge, edge + 1U, waves * 24U}) {
+        for (unsigned blocks : {1U, 3U, 6U, 12U, 3U * waves, 4U * waves - 1U, 4U * waves, 4U * waves + 1U,
+                                edge - 1U, edge, edge + 1U, waves * 24U}) {
             const unsigned n = blocks * rot::kBlock;
             const unsigned steps = plan::quantise_steps(n, waves);
-            check(steps == (blocks <= edge ? 8U : 12U), "CTA step selection");
+            check(steps == (waves == 8U && blocks <= 32U ? 2U : blocks <= edge ? 8U : 12U), "CTA step selection");
             for (unsigned mode = 0; mode < 4U; ++mode) {
                 auto x = gaussian_row(rng, n, true);
                 if (mode == 1U) x.assign(n, 0.0f);
