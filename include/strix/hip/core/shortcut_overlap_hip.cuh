@@ -24,6 +24,8 @@ inline std::vector<std::uint32_t> shortcut_cu_mask(const WgpStreamMask& mask) {
 #if defined(__HIPCC__)
 #include "strix/hip/core/hw_queue_probe.hpp"
 #include <hip/hip_ext.h>
+#include "strix/profile/decline.hpp"
+#include <iostream>
 #include <cstdio>
 
 namespace strix::hip::core {
@@ -68,9 +70,12 @@ struct ShortcutBackend {
 
     static Report hw_queue_probe(Stream main, Stream side, exec::ShortcutScratch) {
         auto report = probe_streams_concurrent(main, side);
-        if (!report.ok() || !report.concurrent)
+        if (!report.ok() || !report.concurrent) {
+            strix::profile::record_decline({"shortcut-overlap", "concurrent", "serial",
+                strix::profile::DeclineOrigin::backend, "wall_clock64", report.summary()}, std::cerr);
             std::fprintf(stderr, "shortcut overlap declined, using serial decode (wall_clock64): %s\n",
                          report.summary().c_str());
+        }
         return report;
     }
 };

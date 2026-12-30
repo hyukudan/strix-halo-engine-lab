@@ -2523,6 +2523,9 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             const auto& refusal = m.segment_graphs->capture_refusal();
             if (refusal.count == 1U && !m.segment_refusal_reported) {
                 m.segment_refusal_reported = true;
+                strix::profile::record_decline({"STRIX_DS41_BATCH_GRAPHS", "graph", "eager",
+                    strix::profile::DeclineOrigin::backend, "stage=" + std::to_string(stage),
+                    std::string(refusal.cause) + " " + refusal.detail}, std::cerr);
                 std::fprintf(stderr, "deepseek41 batch graphs: stage %zu declined (%s %s), running eagerly\n",
                              stage, refusal.cause, refusal.detail.c_str());
             }

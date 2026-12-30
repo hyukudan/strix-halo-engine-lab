@@ -2825,12 +2825,15 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         m.release_w4a4(!ds41::w4a4_cache::memory_short(w4a4_memory));
     }
     if (!admitted) {
+        const std::string reason = local ? "peer not admitted" : std::string(why) + missing;
+        strix::profile::record_decline({"ds41-d1", "D1", "previous", strix::profile::DeclineOrigin::backend,
+            m.distributed() ? "paired" : "single-rank", reason}, std::cerr);
         if (!m.distributed())
             std::fprintf(stderr, "deepseek41 D1: single rank declined: %s%s\n", why, missing.c_str());
         else std::fprintf(stderr, "deepseek41 D1: %zu prompt tokens, no paired D1 admission (this rank: %s%s; peer: %s); previous prefill route\n",
                      tokens.size(), local ? "admitted" : why, missing.c_str(), peer[1] != 0U ? "admitted" : "declined");
         auto previous = run(first);
-        previous.profile_route = std::string("previous: ") + (local ? "peer not admitted" : std::string(why) + missing);
+        previous.profile_route = "previous: " + reason;
         return previous;
     }
     std::fprintf(stderr, "%s\n", d1->ladder.c_str());
