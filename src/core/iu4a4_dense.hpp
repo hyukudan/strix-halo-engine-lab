@@ -597,9 +597,13 @@ inline constexpr unsigned kStagedLds = 2U * kBlockBytes > kWavesN * kWavesM * kT
 // order: the same kernel as before the staged epilogue existed.
 template <class S> concept ChunkStore = requires(const S& s, const f16_dense_tall::ColumnTile& ct, F4 v) { s.put_chunk(ct, 0U, 0U, v); };
 template <class S> concept StagedOptIn = requires { requires S::kStagedEpilogue; };
+template <class S> concept GdpPanelStoreOptIn = requires { requires S::kGdpPanelEpilogue; };
+template <class S> concept CtaSyncStoreOptIn = requires { requires S::kNeedsCtaSync; };
 template <class S> inline constexpr bool kStagedStore = StagedOptIn<S>;
+template <class S> inline constexpr bool kGdpPanelStore = GdpPanelStoreOptIn<S>;
+template <class S> inline constexpr bool kNeedsCtaSync = CtaSyncStoreOptIn<S>;
 template <class S>
-inline constexpr bool kStagedStoreValid = !StagedOptIn<S> || std::is_same_v<S, StagedHalfStore> || ChunkStore<S> || std::is_base_of_v<f16_dense_tall::RawStore, S>;
+inline constexpr bool kStagedStoreValid = !StagedOptIn<S> || std::is_same_v<S, StagedHalfStore> || GdpPanelStoreOptIn<S> || ChunkStore<S> || std::is_base_of_v<f16_dense_tall::RawStore, S>;
 __device__ __forceinline__ void store_chunk(const f16_dense_tall::ColumnTile& ct, unsigned r, unsigned c, F4 v) {
     float* const y = ct.y + std::size_t(r) * ct.stride + c;
     if ((reinterpret_cast<std::uintptr_t>(y) & 15U) == 0U) {
@@ -619,6 +623,7 @@ __global__ __launch_bounds__(256) void gemm_kernel(Weights w, Act a, Cols cols, 
     static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
     static_assert(kStagedStoreValid<Store>, "unsupported staged store");
     __shared__ __attribute__((aligned(16))) std::uint8_t lds[kStagedStore<Store> ? kStagedLds : 2U * kBlockBytes];
+    __shared__ __attribute__((aligned(16))) float ss_lds[kNeedsCtaSync<Store> ? (kWavesM * kWavesN * 32U) : 1U];
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U, l16 = lane & 15U, hi = lane >> 4U;
     const unsigned ntiles = f16_dense_tall::detail::uni(w.n) / 16U, mp = padded_rows(f16_dense_tall::detail::uni(a.rows)), mtiles = mp / 16U;
     const unsigned in = f16_dense_tall::detail::uni(w.in), blocks = in / rot::kBlock;
@@ -735,8 +740,25 @@ __global__ __launch_bounds__(256) void gemm_kernel(Weights w, Act a, Cols cols, 
         if (more) put((b + 1U) & 1U);
         __syncthreads();
     }
-    if (!live) return;  // after the last barrier
-    if constexpr (kStagedStore<Store>) {
+    if (!live) {
+        if constexpr (kNeedsCtaSync<Store>) __syncthreads();
+        return;  // after the last barrier
+    }
+    if constexpr (kGdpPanelStore<Store>) {
+        // Fused GDP6 conv1d + SiLU (+ L2 norm for Q/K) epilogue. Uses the same wave-private
+        // 32x32 LDS staging buffer as StagedRawStore and, for Q/K, a 1 KiB partial sum buffer
+        // across the two wn waves of each wm row-pair. Caller launches fix_prefix<32, false, X>.
+        float* const st = reinterpret_cast<float*>(lds) + wave * (kTm * 16U * kStageStride);
+        float bm[kTm];
+#pragma unroll
+        for (unsigned j = 0; j < kTm; ++j) bm[j] = a.base[mt[j] * 16U + l16];
+        const unsigned first_row = mt0 * 16U;
+        const unsigned row_count = first_row < a.rows
+            ? (a.rows - first_row < kTm * 16U ? a.rows - first_row : kTm * 16U) : 0U;
+        const bool is_last = first_row < a.rows && (a.rows - first_row <= kTm * 16U);
+        store.run_staged(st, kStageStride, ss_lds, acc, bm, wm, wn, lane, l16, hi,
+                         mt0, nt0, a.rows, row_count, is_last, ntiles);
+    } else if constexpr (kStagedStore<Store>) {
         // Epilogue through LDS (the operand buffers are dead after the last barrier). Direct stores put 16 rows x 8 B per
         // instruction; at a row pitch of a multiple of 4 KiB those 16 lines fall on one channel (8 % slower at a pitch
         // of 3,072 floats, 8K rows, with column blocks first). Staged: each wave writes its 32 rows x 32

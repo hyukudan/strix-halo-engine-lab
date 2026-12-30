@@ -8004,6 +8004,15 @@ inline bool gdp6_epilogue_enabled() {
     }();
     return env_override >= 0 ? (env_override != 0) : gdp6_epilogue_turbo_default();
 }
+
+// Opt-in P1-5: fuse GDP6 conv1d + SiLU (+ L2 norm for Q/K) into the Q/K/V IU4A4
+// GEMM epilogue, eliminating intermediate Q/K/V writes/reads and the standalone
+// packed_panel pass. V is bitwise identical; Q/K L2 reduction sums (p0+p1) per
+// wave then (w0+w1) across waves (~1 ULP vs packed_panel). Default off pending GPU gate.
+inline bool gdp_panel_epi_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_GDP_PANEL_EPI", false);
+    return enabled;
+}
 #endif
 
 inline void validate_exact_gdp() {
@@ -8012,6 +8021,8 @@ inline void validate_exact_gdp() {
         throw std::invalid_argument("STRIX_NANO_GDP_XCONV_FP16=1 is incompatible with --profile exact");
     if (gdp6_epilogue_enabled())
         throw std::invalid_argument("STRIX_NANO_GDP6_EPILOGUE=1 is incompatible with --profile exact");
+    if (gdp_panel_epi_enabled())
+        throw std::invalid_argument("STRIX_NANO_GDP_PANEL_EPI=1 is incompatible with --profile exact");
     if (gdp_direct_pf_enabled())
         throw std::invalid_argument("STRIX_NANO_GDP_DIRECT_PF=1 is incompatible with --profile exact");
 #endif
@@ -14556,6 +14567,7 @@ struct NanoRunner {
             g1::eligible(epilogue, pf.gdp_qkv->p, pf.gdp_k->n, T, cfg.gdp_k, cfg.gdp_v,
                          cfg.gdp_r, cfg.gdp_t, is_gfx1151_wave32());
         bool qkv_half = false;
+        bool qkv_panel_fused = false;
 #endif
         bool hip_did_fused_gdp6 = false;
         if ((gdp_bf16
@@ -14759,8 +14771,66 @@ struct NanoRunner {
 #endif
 #if defined(__HIPCC__) && defined(STRIX_NANO_HAS_BLAS)
             // Admit all three before writing any compact rows into the float scratch.
+            auto project_panel_fused = [&]() {
+                if (!use_g1 || !direct_pf || !a4_gdp_reuse || !gdp_panel_epi_enabled() || T <= 16U)
+                    return false;
+                namespace iu4d = strix::core::iu4a4_dense;
+                namespace gdp_epi = strix::core::iu4a4_gdp6;
+                // Check edge buffer capacity for TileRows = 32 (half the edges of TileRows = 16).
+                if (pf.gdp_k->n / 4U / epilogue.stride < (T - 1U) / 32U) return false;
+                const auto q = store.a4_map.find(p + "attn_q.weight");
+                const auto k = store.a4_map.find(p + "attn_k.weight");
+                const auto v = store.a4_map.find(p + "attn_v.weight");
+                auto matches = [&](auto it, unsigned rows) {
+                    return it != store.a4_map.end() && it->second.in == cfg.hidden && it->second.n == rows;
+                };
+                if (!matches(q, GH * 128U) || !matches(k, GH * 384U) || !matches(v, GH * 192U))
+                    return false;
+                const unsigned in = q->second.in;
+                if (!pf.hip_a4_codes || !pf.hip_a4_u || !pf.hip_a4_base ||
+                    pf.hip_a4_codes->n < iu4d::act_code_bytes(T, in) ||
+                    pf.hip_a4_u->n * sizeof(std::uint32_t) < iu4d::act_u_bytes(T, in) ||
+                    pf.hip_a4_base->n * sizeof(float) < iu4d::act_base_bytes(T))
+                    return false;
+                const iu4d::Act act{pf.hip_a4_codes->p, pf.hip_a4_u->p, pf.hip_a4_base->p, T, in};
+                const auto q_cfg = resolve_iu4a4_group_and_clip(p + "attn_q.weight");
+                if (q_cfg.group_a == 64U)
+                    iu4d::quantise_x<64U>(pf.x->p, in, act, stream, iu4d::QuantiseSchedule::by_width, q_cfg.clip);
+                else
+                    iu4d::quantise_x<32U>(pf.x->p, in, act, stream, iu4d::QuantiseSchedule::by_width, q_cfg.clip);
+                pf.hip_a4_cache.set(pf.x->p, T, in, q_cfg.group_a, q_cfg.clip);
+                // Taps must be prepared before Q/K/V GEMM epilogues read them.
+                nano_hip_pf::pack_gdp_taps_only_kernel<<<GH, 256, 0, stream>>>(
+                    store.f32(p + "ssm_conv1d.weight"), pf.gdp_taps->p, GH);
+                auto launch_one = [&]<class X, gdp_epi::GdpPanelKind Kind>(const auto &w, g1::PanelView<X> pv) {
+                    const gdp_epi::GdpPanelStore<X, Kind> st_epi{pv, GH};
+                    if (q_cfg.group_a == 64U)
+                        iu4d::matmul_prequantized<iu4d::OutCols, gdp_epi::GdpPanelStore<X, Kind>, 64U>(
+                            {w.codes->p, w.steps->p, in, w.n}, act,
+                            iu4d::OutCols{nullptr, w.n, w.n / 16U}, stream, st_epi);
+                    else
+                        iu4d::matmul_prequantized<iu4d::OutCols, gdp_epi::GdpPanelStore<X, Kind>, 32U>(
+                            {w.codes->p, w.steps->p, in, w.n}, act,
+                            iu4d::OutCols{nullptr, w.n, w.n / 16U}, stream, st_epi);
+                    return prof_mark();
+                };
+                if (gdp_xconv_fp16_enabled()) {
+                    const g1::PanelView<_Float16> pv{epilogue.taps, epilogue.previous, epilogue.next,
+                                                     epilogue.edges, reinterpret_cast<_Float16 *>(pf.gdp_xconv->p),
+                                                     epilogue.stride, epilogue.epsilon};
+                    pf_prof.gdp_q_ms += launch_one.template operator()<_Float16, gdp_epi::GdpPanelKind::q>(q->second, pv);
+                    pf_prof.gdp_k_ms += launch_one.template operator()<_Float16, gdp_epi::GdpPanelKind::k>(k->second, pv);
+                    pf_prof.gdp_v_ms += launch_one.template operator()<_Float16, gdp_epi::GdpPanelKind::v>(v->second, pv);
+                } else {
+                    pf_prof.gdp_q_ms += launch_one.template operator()<float, gdp_epi::GdpPanelKind::q>(q->second, epilogue);
+                    pf_prof.gdp_k_ms += launch_one.template operator()<float, gdp_epi::GdpPanelKind::k>(k->second, epilogue);
+                    pf_prof.gdp_v_ms += launch_one.template operator()<float, gdp_epi::GdpPanelKind::v>(v->second, epilogue);
+                }
+                return true;
+            };
+            qkv_panel_fused = project_panel_fused();
             auto project_half = [&]() {
-                if (!use_g1 || !direct_pf || !a4_gdp_reuse || !gdp_qkv_fp16_enabled()) return false;
+                if (qkv_panel_fused || !use_g1 || !direct_pf || !a4_gdp_reuse || !gdp_qkv_fp16_enabled()) return false;
                 namespace iu4d = strix::core::iu4a4_dense;
                 const auto q = store.a4_map.find(p + "attn_q.weight");
                 const auto k = store.a4_map.find(p + "attn_k.weight");
@@ -14802,7 +14872,7 @@ struct NanoRunner {
                 return true;
             };
             qkv_half = project_half();
-            if (!qkv_half)
+            if (!qkv_panel_fused && !qkv_half)
 #endif
             {
                 launch_matmat(p + "attn_q.weight", pf.x->p, pf.gdp_q->p, T, cfg.hidden, GH * 128, -1.f, false, a4_gdp_reuse);
@@ -14905,8 +14975,9 @@ struct NanoRunner {
         if (!hip_did_fused_gdp6 && !cuda_prepared_gdp) {
 #ifdef __HIPCC__
             if (use_g1) {
-                nano_hip_pf::pack_gdp_taps_only_kernel<<<GH, 256, 0, stream>>>(
-                    store.f32(p + "ssm_conv1d.weight"), pf.gdp_taps->p, GH);
+                if (!qkv_panel_fused)
+                    nano_hip_pf::pack_gdp_taps_only_kernel<<<GH, 256, 0, stream>>>(
+                        store.f32(p + "ssm_conv1d.weight"), pf.gdp_taps->p, GH);
                 const unsigned count = T * GH * 3;
                 g1::pack_beta<<<(count + 255) / 256, 256, 0, stream>>>(
                     pf.gdp_beta->p, pf.gdp_beta_hr->p, GH, count);
@@ -14984,27 +15055,38 @@ struct NanoRunner {
         if (!cuda_prepared_gdp) {
 #ifdef __HIPCC__
             if (use_g1) {
-                constexpr unsigned tile = g1::packed_tile_rows;
-                const dim3 grid(7U * GH, 1U + (T - 1U) / tile);
-                auto launch_panel = [&](auto view) {
-                    if (hip_did_fused_gdp6) {
-                        g1::packed_panel<tile><<<grid, 32, 0, stream>>>(view, pf.gdp_qkv->p, T);
-                    } else if (qkv_half) {
-                        const g1::ProjectionsOf<_Float16> inputs{
-                            reinterpret_cast<_Float16 *>(pf.gdp_q->p),
-                            reinterpret_cast<_Float16 *>(pf.gdp_k->p),
-                            reinterpret_cast<_Float16 *>(pf.gdp_v->p)};
-                        g1::packed_panel<tile><<<grid, 32, 0, stream>>>(view, inputs, T);
+                if (qkv_panel_fused) {
+                    const dim3 grid(7U * GH, 1U + (T - 1U) / 32U);
+                    if (xconv_half) {
+                        const g1::PanelView<_Float16> pv{epilogue.taps, epilogue.previous, epilogue.next,
+                                                         epilogue.edges, xconv_half, epilogue.stride, epilogue.epsilon};
+                        g1::fix_prefix<32U, false, _Float16><<<grid, 32, 0, stream>>>(pv, T);
                     } else {
-                        const g1::Projections inputs{pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p};
-                        g1::packed_panel<tile><<<grid, 32, 0, stream>>>(view, inputs, T);
+                        g1::fix_prefix<32U, false, float><<<grid, 32, 0, stream>>>(epilogue, T);
                     }
-                };
-                if (xconv_half)
-                    launch_panel(g1::PanelView<_Float16>{epilogue.taps, epilogue.previous, epilogue.next,
-                                                        epilogue.edges, xconv_half, epilogue.stride, epilogue.epsilon});
-                else
-                    launch_panel(epilogue);
+                } else {
+                    constexpr unsigned tile = g1::packed_tile_rows;
+                    const dim3 grid(7U * GH, 1U + (T - 1U) / tile);
+                    auto launch_panel = [&](auto view) {
+                        if (hip_did_fused_gdp6) {
+                            g1::packed_panel<tile><<<grid, 32, 0, stream>>>(view, pf.gdp_qkv->p, T);
+                        } else if (qkv_half) {
+                            const g1::ProjectionsOf<_Float16> inputs{
+                                reinterpret_cast<_Float16 *>(pf.gdp_q->p),
+                                reinterpret_cast<_Float16 *>(pf.gdp_k->p),
+                                reinterpret_cast<_Float16 *>(pf.gdp_v->p)};
+                            g1::packed_panel<tile><<<grid, 32, 0, stream>>>(view, inputs, T);
+                        } else {
+                            const g1::Projections inputs{pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p};
+                            g1::packed_panel<tile><<<grid, 32, 0, stream>>>(view, inputs, T);
+                        }
+                    };
+                    if (xconv_half)
+                        launch_panel(g1::PanelView<_Float16>{epilogue.taps, epilogue.previous, epilogue.next,
+                                                            epilogue.edges, xconv_half, epilogue.stride, epilogue.epsilon});
+                    else
+                        launch_panel(epilogue);
+                }
                 gpu::check(hipMemcpyAsync(st.history.p, epilogue.next, 4 * epilogue.stride * sizeof(float),
                                           hipMemcpyDeviceToDevice, stream));
             } else

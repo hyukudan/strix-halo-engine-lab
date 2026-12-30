@@ -158,7 +158,7 @@ STRIX_GDP6_HD float push(Four &s, float raw, Four taps, bool ready) {
 // with the same tiles. Fix reads the raw prefix in out, ignoring raw.
 template <bool Fix, bool QK, bool Packed = false, unsigned TileRows, class Raw, class X, class T = float>
 __device__ __forceinline__ void panel(Tile<TileRows, X> tile, std::size_t base, Raw raw, PanelSourceOf<T> input = {}) {
-    static_assert(Packed || std::is_same_v<X, float>);
+    static_assert(Packed || std::is_same_v<X, float> || (Fix && sizeof(X) == 2));
     static_assert(!(Fix && Packed));
     constexpr unsigned n = QK ? 4 : 2;
     const unsigned lane = threadIdx.x & 31U;
@@ -236,14 +236,15 @@ __global__ void packed_panel(PanelView<X> v, Input input, std::size_t rows) {
 // Launch after the producer on the same stream. Grid (7 * heads,
 // ceil(rows / TileRows)), block (32). One wave owns each prefix.
 // Only register producers need repair. Packed panels finish inline.
-template <unsigned TileRows, bool Packed = true> __global__ void fix_prefix(View v, std::size_t rows) {
+template <unsigned TileRows, bool Packed = true, class X = float>
+__global__ void fix_prefix(PanelView<X> v, std::size_t rows) {
     if constexpr (Packed)
         return;
     const std::size_t first = std::size_t(blockIdx.y) * TileRows;
     if (first >= rows)
         return;
     const bool last = rows - first <= TileRows;
-    const Tile<TileRows> tile{v, first, last ? unsigned(rows - first) : TileRows, last};
+    const Tile<TileRows, X> tile{v, first, last ? unsigned(rows - first) : TileRows, last};
     const unsigned p = blockIdx.x % 7;
     const std::size_t base = std::size_t(blockIdx.x / 7) * 704;
     const auto unused = [] __device__(unsigned, unsigned) { return 0.f; };
