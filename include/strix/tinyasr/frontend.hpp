@@ -48,8 +48,7 @@ public:
     std::size_t num_frames(std::size_t num_samples) const noexcept;
 
     // Computes a single frame of size `config_.n_mels` from `frame_length_` samples.
-    // Reuses internal scratch buffers (zero heap allocations per call).
-    // Note: concurrent calls on the same FbankExtractor instance require external locking.
+    // Thread-safe: uses per-thread scratch buffers (zero heap allocations after first call per thread).
     void compute_frame(const float* frame_samples, float* out_mel) const;
 
     // Batch extraction returning flattened [num_frames, n_mels] row-major features.
@@ -71,10 +70,28 @@ private:
         std::vector<float> weights;
     };
 
+    struct FrameScratch {
+        std::vector<float> windowed;
+        std::vector<float> real;
+        std::vector<float> imag;
+        std::vector<float> power;
+
+        void ensure_size(int frame_length, int fft_size) {
+            const auto fl = static_cast<std::size_t>(frame_length);
+            const auto nf = static_cast<std::size_t>(fft_size);
+            const auto np = static_cast<std::size_t>(fft_size / 2 + 1);
+            if (windowed.size() < fl) windowed.resize(fl);
+            if (real.size() < nf) real.resize(nf);
+            if (imag.size() < nf) imag.resize(nf);
+            if (power.size() < np) power.resize(np);
+        }
+    };
+
     void init_window();
     void init_fft();
     void init_mel_banks();
     void fft_radix2(std::vector<float>& real, std::vector<float>& imag) const;
+    void compute_frame_with_scratch(const float* frame_samples, float* out_mel, FrameScratch& scratch) const;
 
     FrontendConfig config_{};
     int frame_length_ = 0;
@@ -86,11 +103,6 @@ private:
     std::vector<float> twiddle_sin_;
     std::vector<SparseMelFilter> mel_filters_;
     std::vector<float> mel_centers_hz_;
-    // Reusable per-frame scratch buffers (sized once in constructor).
-    mutable std::vector<float> scratch_windowed_;
-    mutable std::vector<float> scratch_real_;
-    mutable std::vector<float> scratch_imag_;
-    mutable std::vector<float> scratch_power_;
 };
 
 // Streaming chunkable fbank extractor that shares the exact frame math of FbankExtractor.

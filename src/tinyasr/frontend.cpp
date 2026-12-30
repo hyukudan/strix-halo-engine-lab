@@ -401,10 +401,6 @@ FbankExtractor::FbankExtractor(const FrontendConfig& config)
     init_window();
     init_fft();
     init_mel_banks();
-    scratch_windowed_.resize(static_cast<std::size_t>(frame_length_), 0.0f);
-    scratch_real_.resize(static_cast<std::size_t>(fft_size_), 0.0f);
-    scratch_imag_.resize(static_cast<std::size_t>(fft_size_), 0.0f);
-    scratch_power_.resize(static_cast<std::size_t>(fft_size_ / 2 + 1), 0.0f);
 }
 
 void FbankExtractor::init_window() {
@@ -540,7 +536,12 @@ std::size_t FbankExtractor::num_frames(std::size_t num_samples) const noexcept {
     return 1 + (num_samples - static_cast<std::size_t>(frame_length_)) / static_cast<std::size_t>(frame_shift_);
 }
 
-void FbankExtractor::compute_frame(const float* frame_samples, float* out_mel) const {
+void FbankExtractor::compute_frame_with_scratch(
+    const float* frame_samples,
+    float* out_mel,
+    FrameScratch& scratch) const {
+    scratch.ensure_size(frame_length_, fft_size_);
+
     float mean = 0.0f;
     if (config_.remove_dc_offset) {
         double sum = 0.0;
@@ -550,45 +551,54 @@ void FbankExtractor::compute_frame(const float* frame_samples, float* out_mel) c
         mean = static_cast<float>(sum / static_cast<double>(frame_length_));
     }
 
-    // Copy + DC removal into preallocated scratch buffer (zero heap allocations).
+    // Copy + DC removal into caller/thread-local scratch buffer.
     for (int i = 0; i < frame_length_; ++i) {
-        scratch_windowed_[static_cast<std::size_t>(i)] = frame_samples[i] - mean;
+        scratch.windowed[static_cast<std::size_t>(i)] = frame_samples[i] - mean;
     }
 
     // Pre-emphasis (in-place from back to front).
     if (config_.preemph > 0.0f) {
         for (int i = frame_length_ - 1; i > 0; --i) {
-            scratch_windowed_[static_cast<std::size_t>(i)] -=
-                config_.preemph * scratch_windowed_[static_cast<std::size_t>(i - 1)];
+            scratch.windowed[static_cast<std::size_t>(i)] -=
+                config_.preemph * scratch.windowed[static_cast<std::size_t>(i - 1)];
         }
-        scratch_windowed_[0] -= config_.preemph * scratch_windowed_[0];
+        scratch.windowed[0] -= config_.preemph * scratch.windowed[0];
     }
 
     // Windowing + zero-pad to fft_size_.
     for (int i = 0; i < frame_length_; ++i) {
-        scratch_real_[static_cast<std::size_t>(i)] =
-            scratch_windowed_[static_cast<std::size_t>(i)] * window_[static_cast<std::size_t>(i)];
+        scratch.real[static_cast<std::size_t>(i)] =
+            scratch.windowed[static_cast<std::size_t>(i)] * window_[static_cast<std::size_t>(i)];
     }
-    std::fill(scratch_real_.begin() + frame_length_, scratch_real_.end(), 0.0f);
-    std::fill(scratch_imag_.begin(), scratch_imag_.end(), 0.0f);
+    std::fill(scratch.real.begin() + frame_length_,
+              scratch.real.begin() + fft_size_,
+              0.0f);
+    std::fill(scratch.imag.begin(),
+              scratch.imag.begin() + fft_size_,
+              0.0f);
 
-    fft_radix2(scratch_real_, scratch_imag_);
+    fft_radix2(scratch.real, scratch.imag);
 
     const int num_fft_bins = fft_size_ / 2 + 1;
     for (int k = 0; k < num_fft_bins; ++k) {
-        const float re = scratch_real_[static_cast<std::size_t>(k)];
-        const float im = scratch_imag_[static_cast<std::size_t>(k)];
-        scratch_power_[static_cast<std::size_t>(k)] = re * re + im * im;
+        const float re = scratch.real[static_cast<std::size_t>(k)];
+        const float im = scratch.imag[static_cast<std::size_t>(k)];
+        scratch.power[static_cast<std::size_t>(k)] = re * re + im * im;
     }
 
     for (int bin = 0; bin < config_.n_mels; ++bin) {
         const SparseMelFilter& f = mel_filters_[static_cast<std::size_t>(bin)];
         float energy = 0.0f;
         for (std::size_t j = 0; j < f.weights.size(); ++j) {
-            energy += f.weights[j] * scratch_power_[static_cast<std::size_t>(f.offset) + j];
+            energy += f.weights[j] * scratch.power[static_cast<std::size_t>(f.offset) + j];
         }
         out_mel[bin] = std::log(std::max(energy, config_.eps));
     }
+}
+
+void FbankExtractor::compute_frame(const float* frame_samples, float* out_mel) const {
+    thread_local FrameScratch scratch;
+    compute_frame_with_scratch(frame_samples, out_mel, scratch);
 }
 
 std::vector<float> FbankExtractor::compute_features(const float* samples, std::size_t num_samples) const {
@@ -597,11 +607,13 @@ std::vector<float> FbankExtractor::compute_features(const float* samples, std::s
         return {};
     }
     std::vector<float> out(frames * static_cast<std::size_t>(config_.n_mels));
+    FrameScratch scratch;
+    scratch.ensure_size(frame_length_, fft_size_);
     if (config_.snip_edges) {
         for (std::size_t f = 0; f < frames; ++f) {
             const float* frame_ptr = samples + f * static_cast<std::size_t>(frame_shift_);
             float* dst = out.data() + f * static_cast<std::size_t>(config_.n_mels);
-            compute_frame(frame_ptr, dst);
+            compute_frame_with_scratch(frame_ptr, dst, scratch);
         }
     } else {
         const std::ptrdiff_t pad_left =
@@ -610,12 +622,12 @@ std::vector<float> FbankExtractor::compute_features(const float* samples, std::s
         for (std::size_t f = 0; f < frames; ++f) {
             const std::ptrdiff_t start = static_cast<std::ptrdiff_t>(f * static_cast<std::size_t>(frame_shift_)) - pad_left;
             if (start >= 0 && static_cast<std::size_t>(start + frame_length_) <= num_samples) {
-                compute_frame(samples + start, out.data() + f * static_cast<std::size_t>(config_.n_mels));
+                compute_frame_with_scratch(samples + start, out.data() + f * static_cast<std::size_t>(config_.n_mels), scratch);
             } else {
                 for (int i = 0; i < frame_length_; ++i) {
                     frame_buf[static_cast<std::size_t>(i)] = samples[reflect_index(start + i, num_samples)];
                 }
-                compute_frame(frame_buf.data(), out.data() + f * static_cast<std::size_t>(config_.n_mels));
+                compute_frame_with_scratch(frame_buf.data(), out.data() + f * static_cast<std::size_t>(config_.n_mels), scratch);
             }
         }
     }

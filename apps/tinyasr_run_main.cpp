@@ -464,17 +464,14 @@ inline Result run_transcription(const Options& opt, const WavData& wav) {
     res.backend_used = std::string(resolved_backend_name(opt.backend));
     res.language = opt.language.empty() ? "auto" : opt.language;
 
-    const auto pcm16k = resample_linear(wav.mono_samples, wav.sample_rate, 16000);
-    const auto ranges = opt.vad ? detect_speech_ranges(pcm16k, 16000)
-                                : std::vector<TimeRange>{{0.0, static_cast<double>(pcm16k.size()) / 16000.0}};
-
 #if defined(STRIX_TINYASR_HAS_CORE) && STRIX_TINYASR_HAS_CORE
     strix::tinyasr::TranscribeRequest req;
     req.model_path = opt.model_path;
     req.tokens_path = opt.tokens_path;
-    req.samples = pcm16k.data();
-    req.num_samples = pcm16k.size();
-    req.sample_rate = 16000;
+    // Pass original PCM/sample_rate so core runs Kaiser-sinc resample_to_16k & shared VAD.
+    req.samples = wav.mono_samples.data();
+    req.num_samples = wav.mono_samples.size();
+    req.sample_rate = wav.sample_rate;
     req.beam_size = opt.beam;
     req.mode = res.mode_used;
     req.backend = res.backend_used;
@@ -491,6 +488,9 @@ inline Result run_transcription(const Options& opt, const WavData& wav) {
     }
     return res;
 #else
+    const auto pcm16k = resample_linear(wav.mono_samples, wav.sample_rate, 16000);
+    const auto ranges = opt.vad ? detect_speech_ranges(pcm16k, 16000)
+                                : std::vector<TimeRange>{{0.0, static_cast<double>(pcm16k.size()) / 16000.0}};
     (void)ranges;
     res.ok = false;
     res.error = "strix-tinyasr-run built without TinyASR core runtime (STRIX_TINYASR_HAS_CORE=0). "

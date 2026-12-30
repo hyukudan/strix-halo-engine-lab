@@ -22,6 +22,8 @@ if(STRIX_BUILD_TINYASR)
     option(STRIX_TINYASR_ENABLE_HIP "Enable TinyASR HIP backend" ${_tinyasr_hip_auto})
     option(STRIX_TINYASR_ENABLE_CUDA "Enable TinyASR CUDA backend" ${_tinyasr_cuda_auto})
 
+    find_package(Threads REQUIRED)
+
     # Core library (picks up sibling track sources automatically when merged).
     file(GLOB _tinyasr_core_sources CONFIGURE_DEPENDS
         "${_strix_tinyasr_root}/src/tinyasr/*.cpp")
@@ -30,6 +32,7 @@ if(STRIX_BUILD_TINYASR)
         add_library(strix_tinyasr_core STATIC ${_tinyasr_core_sources})
         target_include_directories(strix_tinyasr_core PUBLIC "${_strix_tinyasr_root}/include")
         target_compile_features(strix_tinyasr_core PUBLIC cxx_std_20)
+        target_link_libraries(strix_tinyasr_core PUBLIC Threads::Threads)
         if(EXISTS "${_strix_tinyasr_root}/src/tinyasr/engine.cpp")
             set(_tinyasr_has_core 1)
         endif()
@@ -37,6 +40,7 @@ if(STRIX_BUILD_TINYASR)
         add_library(strix_tinyasr_core INTERFACE)
         target_include_directories(strix_tinyasr_core INTERFACE "${_strix_tinyasr_root}/include")
         target_compile_features(strix_tinyasr_core INTERFACE cxx_std_20)
+        target_link_libraries(strix_tinyasr_core INTERFACE Threads::Threads)
     endif()
 
     # Optional HIP backend.
@@ -73,6 +77,19 @@ if(STRIX_BUILD_TINYASR)
         endif()
     endif()
 
+    # Propagate backend availability macros consistently across core library and apps.
+    if(_tinyasr_core_sources)
+        target_compile_definitions(strix_tinyasr_core PUBLIC
+            STRIX_TINYASR_HAS_CPU=1
+            STRIX_TINYASR_HAS_HIP=${_tinyasr_has_hip}
+            STRIX_TINYASR_HAS_CUDA=${_tinyasr_has_cuda})
+    else()
+        target_compile_definitions(strix_tinyasr_core INTERFACE
+            STRIX_TINYASR_HAS_CPU=1
+            STRIX_TINYASR_HAS_HIP=${_tinyasr_has_hip}
+            STRIX_TINYASR_HAS_CUDA=${_tinyasr_has_cuda})
+    endif()
+
     # Reuse existing serving HTTP/JSON targets if already defined, else build locally.
     if(NOT TARGET strix_serve_json)
         add_library(strix_serve_json STATIC "${_strix_tinyasr_root}/src/serve/json.cpp")
@@ -86,6 +103,7 @@ if(STRIX_BUILD_TINYASR)
         find_package(Threads REQUIRED)
         target_link_libraries(strix_serve_http_minimal PUBLIC strix_serve_json Threads::Threads)
         if(WIN32)
+            target_compile_definitions(strix_serve_http_minimal PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
             target_link_libraries(strix_serve_http_minimal PUBLIC ws2_32)
         endif()
     endif()
