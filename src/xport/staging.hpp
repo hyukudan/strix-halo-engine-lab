@@ -16,11 +16,10 @@ void rank_pair(unsigned rank, const T* local, const T* remote, const T** p0, con
 }
 // Shared ticket/lease core. Ops owns storage and implements event operations on
 // its producer/copy streams; it must never synchronize the host in reuse().
-inline bool staging_trace_enabled() { return staging_env("STRIX_XPORT_TRACE") == "1"; }
+inline bool staging_trace_enabled() { return ::strix::env_flag_default_off("STRIX_XPORT_TRACE"); }
 inline unsigned staging_slots(unsigned fallback = 2) {
-    const auto setting = staging_env("STRIX_XPORT_STAGING_SLOTS");
-    const char* value = setting.c_str();
-    if (setting.empty()) return fallback;
+    const char* value = ::strix::envcfg::lookup_unrecorded("STRIX_XPORT_STAGING_SLOTS");
+    if (!value || !*value) return fallback;
     char* end = nullptr;
     const auto n = std::strtoul(value, &end, 10);
     if (!*value || *end || n < 2 || n > 256)

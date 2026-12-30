@@ -116,9 +116,12 @@ inline constexpr std::array<strix::profile::Lever, 14> profile_table{{
     strix::xport::exchange_format_lever(),
     // Prefill only: router product of the listed MoE layers on the FP16 WMMA core; sigmoid, bias and selection unchanged.
     // fast: member of mm-fast-pf-v2 (see msa_flash); TURBO nests FAST (empty cell).
-    {"router_wmma", "STRIX_MM_PF_ROUTER_WMMA", "", {"", "1", "", ""}, "0", strix::profile::Kind::bit_changing,
-     {true, true, true, false}, {true, true, true, false}, "", "0",
-     "mm-pf-router-wmma-v1, bundle mm-fast-pf-v2 (gate PASS 8K KL 0.0020 and 32K with the bundle)", false, {}, true, {}, {{{"0", "v1"}, {"1", "v1"}}}},
+    {.name = "router_wmma", .env = "STRIX_MM_PF_ROUTER_WMMA", .option = "",
+     .value = {"", "1", "", ""}, .builtin = "0", .kind = strix::profile::Kind::bit_changing,
+     .ready = {true, true, true, false}, .runnable = {true, true, true, false}, .target = "", .off = "0",
+     .source = "mm-pf-router-wmma-v1, bundle mm-fast-pf-v2 (gate PASS 8K KL 0.0020 and 32K with the bundle)",
+     .native_option = false, .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
+     .identity = {{{"0", "v1"}, {"1", "v1"}}}},
     {"router_wmma_layers", "STRIX_MM_PF_ROUTER_WMMA_LAYERS", "", {"", "", "", ""}, kRouterWmmaLayers, strix::profile::Kind::bit_changing,
      {true, false, true, false}, {true, true, true, false}, "", "", "FAST router layer set (read only while router_wmma is on)", false, {}, true, {}, {{{kRouterWmmaLayers, "v1"}}}},
     // Decode half-sums through the shared pair adapter (mm_defaults.hpp kDecodeWire, resolve_pair_wire): the adapter

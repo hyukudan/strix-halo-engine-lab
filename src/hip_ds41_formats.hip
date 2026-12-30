@@ -2008,7 +2008,8 @@ MoeKernelTuning& moe_kernel_tuning() {
         read("STRIX_DS41_EXPERT_SLOTS_Y", t.slots_y);
         read("STRIX_DS41_EXPERT_ROWS", t.rows);
         read("STRIX_DS41_EXPERT_ROWS_FORM", t.rows_form);
-        read("STRIX_DS41_TP_DOWN", t.tp_down);
+        if (const char* v = ::strix::envcfg::lookup_unrecorded("STRIX_DS41_TP_DOWN"); v && *v)
+            t.tp_down = std::atoi(v);
         read("STRIX_DS41_TP_DOWN_FORM", t.tp_down_form);
         t.tp_down_max_rows = ::strix::envcfg::number<std::uint32_t>("STRIX_DS41_TP_DOWN_MAX_ROWS", 0U, 0U,
                                                                     route_entry_max_rows);

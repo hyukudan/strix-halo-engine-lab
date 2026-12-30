@@ -26,7 +26,7 @@ inline std::string staging_env(const char* name) {
     const char* value = ::strix::envcfg::lookup_unrecorded(name);
     return value ? value : "";
 }
-inline bool host_wait_enabled() { return staging_env("STRIX_XPORT_TIMED_WAIT") == "1"; }
+inline bool host_wait_enabled() { return ::strix::env_flag_default_off("STRIX_XPORT_TIMED_WAIT"); }
 
 // One writer per instance; use separate instances for caller and progress thread.
 // OFF: no clock reads, sample allocation, output or added synchronization.
