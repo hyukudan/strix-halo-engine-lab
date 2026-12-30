@@ -15721,7 +15721,7 @@ struct NanoRunner {
             _Float16 *fp16_dst1 = (next_dst1 == pf.shortcut->p) ? ensure_hip_shortcut_x16(T) : nullptr;
             pf.hip_shortcut_x16_t = fp16_dst1 ? T : 0U;
             hc_write_add_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
-                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
+                lanes_p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
                 pf.y->p, nullptr, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
                 cfg.hidden, cfg.hc_count, cfg.rms_eps, hc_one_barrier, fp16_dst1);
 #else
