@@ -7709,6 +7709,11 @@ inline bool gdp_fp16_enabled() {
 }
 
 #ifdef __HIPCC__
+inline bool gdp_xconv_fp16_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_GDP_XCONV_FP16", false);
+    return enabled;
+}
+
 inline bool gdp_direct_pf_enabled() {
     static const bool enabled = strix::envcfg::flag("STRIX_NANO_GDP_DIRECT_PF", false);
     return enabled;
@@ -7717,6 +7722,8 @@ inline bool gdp_direct_pf_enabled() {
 
 inline void validate_exact_gdp() {
 #ifdef __HIPCC__
+    if (gdp_xconv_fp16_enabled())
+        throw std::invalid_argument("STRIX_NANO_GDP_XCONV_FP16=1 is incompatible with --profile exact");
     if (strix::envcfg::nano_gdp6_epilogue())
         throw std::invalid_argument("STRIX_NANO_GDP6_EPILOGUE=1 is incompatible with --profile exact");
     if (gdp_direct_pf_enabled())
@@ -14126,6 +14133,9 @@ struct NanoRunner {
         const bool use_g1 = request_g1 && !pack && !multislot && !save_snaps &&
             g1::eligible(epilogue, pf.gdp_qkv->p, pf.gdp_k->n, T, cfg.gdp_k, cfg.gdp_v,
                          cfg.gdp_r, cfg.gdp_t, is_gfx1151_wave32());
+        // Both launches must agree on storage. All fallback paths keep the float layout.
+        auto *xconv_half = use_g1 && direct_pf && gdp_xconv_fp16_enabled()
+            ? reinterpret_cast<_Float16 *>(pf.gdp_xconv->p) : nullptr;
 #endif
         if (!hip_did_fused_gdp6 && !cuda_prepared_gdp) {
 #ifdef __HIPCC__
@@ -14211,12 +14221,19 @@ struct NanoRunner {
             if (use_g1) {
                 constexpr unsigned tile = g1::packed_tile_rows;
                 const dim3 grid(7U * GH, 1U + (T - 1U) / tile);
-                if (hip_did_fused_gdp6) {
-                    g1::packed_panel<tile><<<grid, 32, 0, stream>>>(epilogue, pf.gdp_qkv->p, T);
-                } else {
-                    const g1::Projections inputs{pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p};
-                    g1::packed_panel<tile><<<grid, 32, 0, stream>>>(epilogue, inputs, T);
-                }
+                auto launch_panel = [&](auto view) {
+                    if (hip_did_fused_gdp6) {
+                        g1::packed_panel<tile><<<grid, 32, 0, stream>>>(view, pf.gdp_qkv->p, T);
+                    } else {
+                        const g1::Projections inputs{pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p};
+                        g1::packed_panel<tile><<<grid, 32, 0, stream>>>(view, inputs, T);
+                    }
+                };
+                if (xconv_half)
+                    launch_panel(g1::PanelView<_Float16>{epilogue.taps, epilogue.previous, epilogue.next,
+                                                        epilogue.edges, xconv_half, epilogue.stride, epilogue.epsilon});
+                else
+                    launch_panel(epilogue);
                 gpu::check(hipMemcpyAsync(st.history.p, epilogue.next, 4 * epilogue.stride * sizeof(float),
                                           hipMemcpyDeviceToDevice, stream));
             } else
@@ -14312,15 +14329,21 @@ struct NanoRunner {
 #ifdef __HIPCC__
         if (direct_pf) {
             static const bool full_head = strix::envcfg::flag("STRIX_NANO_GDP_DIRECT_PF_FULL_HEAD", false);
-            if (full_head) {
-                strix::hip::core::gdp_direct::prefill<64><<<dim3(GH, 1), 256, 0, stream>>>(
-                    st.memory.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-                    pf.gdp_gate->p, pf.gdp_yraw->p, T);
-            } else {
-                strix::hip::core::gdp_direct::prefill<32><<<dim3(GH, 2), 128, 0, stream>>>(
-                    st.memory.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-                    pf.gdp_gate->p, pf.gdp_yraw->p, T);
-            }
+            auto launch_direct = [&](auto *xconv) {
+                if (full_head) {
+                    strix::hip::core::gdp_direct::prefill<64><<<dim3(GH, 1), 256, 0, stream>>>(
+                        st.memory.p, xconv, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                        pf.gdp_gate->p, pf.gdp_yraw->p, T);
+                } else {
+                    strix::hip::core::gdp_direct::prefill<32><<<dim3(GH, 2), 128, 0, stream>>>(
+                        st.memory.p, xconv, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                        pf.gdp_gate->p, pf.gdp_yraw->p, T);
+                }
+            };
+            if (xconv_half)
+                launch_direct(xconv_half);
+            else
+                launch_direct(epilogue.out);
         } else
 #endif
         dispatch_gdp_state([&](auto *tag) {

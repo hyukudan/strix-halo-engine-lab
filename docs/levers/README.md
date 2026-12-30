@@ -2006,12 +2006,13 @@ Removal candidates, not proven dead.
 | `STRIX_NANO_EXPERT_STATS` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_NANO_FILTERED_SAMPLING` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_FP8_FAST_ACCUM` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_NANO_GDP6_EPILOGUE` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_NANO_GDP6_EPILOGUE` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_GDP6_SINGLE_A4` | flag | off | unclassified | `docs/toggles.md` |
-| `STRIX_NANO_GDP_DIRECT_PF` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_NANO_GDP_DIRECT_PF` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_GDP_DIRECT_PF_FULL_HEAD` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_GDP_FP16` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_GDP_SERIAL` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_NANO_GDP_XCONV_FP16` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_GRAPH_DEVICE_POS` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_HC_F16_OUT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_HC_ONE_BARRIER` | flag | off | unclassified | `docs/toggles.md` |

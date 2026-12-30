@@ -296,6 +296,12 @@ defaults are unchanged for both switches.
 
 Restart after changing either switch. Set both to `0` to disable both paths.
 
+`STRIX_NANO_GDP_XCONV_FP16=1` stores the HIP GDP6 convolution output in
+FP16 for direct prefill. This experimental switch defaults to off and
+is rejected by the exact profile. It requires `STRIX_NANO_GDP6_EPILOGUE=1`
+and `STRIX_NANO_GDP_DIRECT_PF=1`. Calls ineligible for either path keep
+FP32 storage. The existing scratch allocation is reused.
+
 `STRIX_NANO_GDP_DIRECT_PF_FULL_HEAD=1` selects one 256-thread block per
 head when HIP direct GDP prefill is active. It shares Q/K across all 64
 values. Experimental and off by default pending native parity and timing.
