@@ -31,11 +31,11 @@ int main(int argc, char** argv) try {
         else if (key == "--device") {
             const auto end = value.data() + value.size();
             const auto parsed = std::from_chars(value.data(), end, device);
-            if (parsed.ec != std::errc{} || parsed.ptr != end || device <= 0)
-                throw std::invalid_argument("expected a positive CUDA device ordinal");
+            if (parsed.ec != std::errc{} || parsed.ptr != end || device < 0)
+                throw std::invalid_argument("expected a non-negative CUDA device ordinal");
         } else throw std::invalid_argument("unknown option " + std::string(key));
     }
-    if (model.empty() || !supplied || (!dry && (out.empty() || device <= 0)))
+    if (model.empty() || !supplied || (!dry && (out.empty() || device < 0)))
         throw std::invalid_argument("usage: --model MODEL.gguf --prompt TEXT (--dry-run | --device N --out prompt_features.bin)");
 
     const auto tokenizer = strix::serve::BpeTokenizer::load_gguf(model);

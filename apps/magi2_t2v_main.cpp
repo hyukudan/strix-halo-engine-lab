@@ -8,6 +8,7 @@ using namespace strix::magi2::t2v;
 
 int main(int argc, char **argv) try {
     Job job;
+    fs::path config_path;
     bool dry = false;
     int steps = 0;
     for (int i = 1; i < argc; ++i) {
@@ -18,7 +19,8 @@ int main(int argc, char **argv) try {
                          "  [--cache-vram-gib auto|N] [--cache-ram-gib auto|N] [--rank-pack-dir DIR]\n"
                          "  [--io-threads 8] [--io-unbuffered on|off] [--stats]\n"
                          "  Prompt is raw finite float32 [rows,5120]. Video is 25 fps, seed 0.\n"
-                         "  [--turbo-vaed FILE] defaults to DIR/turbovaed.safetensors. MP4 requires --ffmpeg "
+                         "  [--config FILE] defaults to DIR/magi2.json (or built-in defaults if absent).\n"
+                         "  [--turbo-vaed|--vae FILE] defaults to DIR/turbovaed.safetensors. MP4 requires --ffmpeg "
                          "ABSOLUTE_PATH.\n";
             return 0;
         }
@@ -58,7 +60,9 @@ int main(int argc, char **argv) try {
             job.prompt = v;
         else if (flag == "--out")
             job.out = v;
-        else if (flag == "--turbo-vaed")
+        else if (flag == "--config")
+            config_path = v;
+        else if (flag == "--turbo-vaed" || flag == "--vae")
             job.vae = v;
         else if (flag == "--ffmpeg")
             job.ffmpeg = v;
@@ -77,8 +81,14 @@ int main(int argc, char **argv) try {
     }
     if (job.model.empty() || job.prompt.empty() || job.out.empty())
         throw std::invalid_argument("required --model-dir, --prompt-features and --out");
-    if (job.vae.empty())
+    if (job.vae.empty()) {
         job.vae = job.model / "turbovaed.safetensors";
+        if (!fs::exists(job.vae))
+            throw std::invalid_argument("missing default TurboVAED at " + job.vae.string() +
+                                        "; pass --vae FILE (or --turbo-vaed FILE)");
+    } else if (!fs::exists(job.vae)) {
+        throw std::invalid_argument("missing TurboVAED file: " + job.vae.string());
+    }
     if (fs::exists(job.out))
         throw std::invalid_argument("output already exists");
     if (job.out.has_parent_path() && !fs::is_directory(job.out.parent_path()))
@@ -92,7 +102,7 @@ int main(int argc, char **argv) try {
             throw std::invalid_argument("MP4 requires absolute --ffmpeg executable");
     } else if (!ext.empty() && ext != ".ppm" && ext != ".rgb" && ext != ".raw")
         throw std::invalid_argument("use a PPM directory, .rgb, .raw or .mp4");
-    job.config = load_magi2_config(job.model / "magi2.json");
+    job.config = config_path.empty() ? model_config(job.model) : load_magi2_config(config_path);
     if (steps)
         job.config.steps = steps;
     if (job.config.route_scale != default_route_scale)

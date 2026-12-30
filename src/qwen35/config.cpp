@@ -53,10 +53,14 @@ Config config_from_gguf(const gguf::FileInfo& info) {
     c.gdn_value_heads = number(info, p + "ssm.time_step_rank");
     const auto inner = number(info, p + "ssm.inner_size");
     c.full_attention_interval = number(info, p + "full_attention_interval");
-    // nextn_predict_layers may legitimately be 0 (no MTP), so it is read without the positivity rule.
-    const auto nextn = weight::gguf_u32(info.find_metadata(p + "nextn_predict_layers"), 0U, 1U);
-    if (!nextn) bad(p + "nextn_predict_layers", "missing or not 0/1");
-    c.mtp_layers = *nextn;
+    // nextn_predict_layers may be absent or 0 (no MTP), so default absent metadata to 0.
+    if (const auto* nextn_meta = info.find_metadata(p + "nextn_predict_layers")) {
+        const auto nextn = weight::gguf_u32(nextn_meta, 0U, 1U);
+        if (!nextn) bad(p + "nextn_predict_layers", "not 0/1");
+        c.mtp_layers = *nextn;
+    } else {
+        c.mtp_layers = 0;
+    }
 
     if (c.kv_heads > c.heads || c.heads % c.kv_heads != 0) bad(p + "attention.head_count_kv", "must divide head_count");
     if (c.rotary_dim > c.head_dim || c.rotary_dim % 2 != 0) bad(p + "rope.dimension_count", "even and <= key_length");
