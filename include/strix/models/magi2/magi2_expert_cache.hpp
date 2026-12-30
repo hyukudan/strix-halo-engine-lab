@@ -77,6 +77,8 @@ public:
     // Reserve a slot to store `(head_index, expert_id)` after a miss.
     // Returns the slot index to write into, or `kInvalid` if capacity is 0 or
     // the cache is full of recently-used entries (bypass to prevent thrashing).
+    // Never evicts any entry with `last_step >= step - 1`, so `lookup_hit()` at
+    // `step` pins the slot against eviction for the entire step.
     // Does not increment `hits` or `misses` (caller already called `lookup_hit`).
     std::uint32_t acquire_for_insert(std::uint32_t head_index, std::uint32_t expert_id, std::uint32_t step) {
         if (capacity_ == 0) {

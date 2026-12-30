@@ -293,5 +293,26 @@ int main() {
                 assert(warm.step_stats().misses == 1);
             }
         }
+
+        // Same-step hit protection: fill index at step 1, hit A at step 2,
+        // insert new keys until full at step 2, verify A survives un-evicted.
+        {
+            ExpertCacheIndex pin(4);
+            const auto slot_a = pin.acquire_for_insert(3, 42, 1);
+            assert(slot_a != ExpertCacheIndex::kInvalid);
+            for (std::uint32_t e = 0; e < 3; ++e) {
+                assert(pin.acquire_for_insert(3, e, 1) != ExpertCacheIndex::kInvalid);
+            }
+            // Step 2: hit A (pins A to step 2), then insert new misses.
+            pin.reset_step_stats();
+            assert(pin.lookup_hit(3, 42, 2) == slot_a);
+            for (std::uint32_t e = 10; e < 18; ++e) {
+                assert(pin.lookup_hit(3, e, 2) == ExpertCacheIndex::kInvalid);
+                assert(pin.acquire_for_insert(3, e, 2) == ExpertCacheIndex::kInvalid);
+            }
+            assert(pin.step_stats().evictions == 0);
+            assert(pin.step_stats().bypasses == 8);
+            assert(pin.lookup_hit(3, 42, 2) == slot_a);
+        }
     }
 }

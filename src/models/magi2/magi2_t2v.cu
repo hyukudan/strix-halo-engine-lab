@@ -686,7 +686,7 @@ struct Runner final : DeviceState::Binding {
                 static_cast<std::size_t>((std::min)(cache_slots_avail, max_total_exp_slots));
             const char *vram_fallback = nullptr;
             if (target_vram_slots == 0U) {
-                vram_fallback = "VRAM budget smaller than 256 scratch slots";
+                vram_fallback = "no room for cache slots beyond the 256 scratch slots";
             } else {
                 const std::size_t total_pool_slots = target_vram_slots + static_cast<std::size_t>(experts_per_head);
                 void *raw_pool = nullptr;
@@ -1127,7 +1127,7 @@ struct Runner final : DeviceState::Binding {
         ++hits[static_cast<unsigned>(source)];
         unsigned char *bank =
             vram_expert_cache_enabled
-                ? vram_pool
+                ? vram_slot_ptr(vram_scratch_base)
                 : (cache.tier(index) == Cache::Tier::device ? device.at(index) : slots);
         std::int32_t *slot_map_dev_ptr = nullptr;
         if (sparse_io && cache.tier(index) == Cache::Tier::disk && active_layer == layer) {
@@ -1171,14 +1171,12 @@ struct Runner final : DeviceState::Binding {
                 }
                 wait_slot_reads(*ps);
                 if (vram_expert_cache_enabled) {
+                    if (ps->vram_slot_map.size() != experts_per_head) {
+                        throw std::logic_error("magi2: missing vram_slot_map for mapped expert head");
+                    }
                     const std::uint32_t cstep = cache_step();
                     auto &host_map = head_slot_maps_host[index];
-                    if (ps->vram_slot_map.size() == experts_per_head) {
-                        std::copy(ps->vram_slot_map.begin(), ps->vram_slot_map.end(), host_map.begin());
-                    } else {
-                        for (std::size_t e = 0; e < experts_per_head; ++e)
-                            host_map[e] = static_cast<std::int32_t>(vram_scratch_base + e);
-                    }
+                    std::copy(ps->vram_slot_map.begin(), ps->vram_slot_map.end(), host_map.begin());
                     bool submitted = false;
                     try {
                         for (unsigned e : ps->vram_misses) {
@@ -1206,6 +1204,7 @@ struct Runner final : DeviceState::Binding {
                         }
                     } catch (...) {
                         if (submitted) (void)cudaStreamSynchronize(s);
+                        vram_cache_index.reset(vram_cache_index.capacity());
                         throw;
                     }
                     // Populate RAM expert cache after launching async H2D DMA (overlaps with PCIe).
@@ -1325,7 +1324,7 @@ struct Runner final : DeviceState::Binding {
         } else {
             queue_ahead_from(index + 1);
         }
-        return {{bank, head_scale_ptr, slot_map_dev_ptr},
+        return {{slot_map_dev_ptr ? vram_pool : bank, head_scale_ptr, slot_map_dev_ptr},
                 {unsigned(n), 8, 256, ids + h * n * 8, probs + h * n * 8, cursor, offset, order},
                 scratch,
                 head_input,
