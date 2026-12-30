@@ -43,7 +43,17 @@ struct Online {
         return score == -INFINITY ? 0.0f : expf(score - maximum);
     }
 };
+
+// Rotate aligned eight-half groups across the 32 LDS banks. Fold in
+// dimension bit 4 so the two staging lanes per key use different banks.
+STRIX_SELECTED_HD constexpr unsigned value_index(unsigned d, unsigned key) {
+    return d * tile + (key ^ (((d & 7U) ^ ((d & 16U) >> 2)) * 8));
+}
 #undef STRIX_SELECTED_HD
+
+#ifndef STRIX_DSA_SELECTED_PF_SWIZZLE
+#define STRIX_DSA_SELECTED_PF_SWIZZLE 0
+#endif
 
 #if defined(__HIPCC__)
 namespace detail {
@@ -70,14 +80,45 @@ __device__ __forceinline__ Fragment load(const _Float16 *p) {
     return x;
 }
 
+#if STRIX_DSA_SELECTED_PF_SWIZZLE
+struct Prefetch {
+    Fragment k[8], v[8];
+
+    __device__ __forceinline__ void fetch(const _Float16 *buffer, unsigned id, unsigned limit,
+                                          unsigned parity) {
+        if (id >= limit) {
+            *this = {};
+            return;
+        }
+        const auto src = buffer + std::size_t(id) * 512 + parity * 16;
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            k[i] = load(src + i * 32);
+            v[i] = load(src + width + i * 32);
+        }
+    }
+};
+#endif
+
 static __global__ __launch_bounds__(128) void attention(
     const _Float16 *buffer, const unsigned *ids, const unsigned *counts,
     const float *q, float *out, unsigned stride, unsigned base) {
 #if defined(__HIP_DEVICE_COMPILE__) && (!defined(__gfx1151__) || !STRIX_HAS_WMMA_F16_W32)
     __builtin_trap();
 #else
+#if STRIX_DSA_SELECTED_PF_SWIZZLE
+    __shared__ _Float16 query[heads][width], p[heads][tile];
+    __shared__ float alpha[heads], denom[heads];
+    union alignas(16) Storage {
+        float scores[heads][tile];
+        _Float16 values[width * tile];
+    };
+    __shared__ Storage storage;
+    auto &score = storage.scores;
+#else
     __shared__ _Float16 query[heads][width], value[tile][width + 8], p[heads][tile];
     __shared__ float score[heads][tile], alpha[heads], denom[heads];
+#endif
     const unsigned row = blockIdx.x, t = threadIdx.x, wave = t / 32, lane = t % 32;
     const unsigned col = lane % 16, parity = lane / 16, slot = wave * 16 + col;
     const unsigned limit = base + row + 1;
@@ -88,22 +129,53 @@ static __global__ __launch_bounds__(128) void attention(
     Acc result[4] = {};
     Online state[4];
     unsigned id = lookup(keys, slot, limit);
+#if STRIX_DSA_SELECTED_PF_SWIZZLE
+    unsigned next = lookup(keys, tile + slot, limit);
+    Prefetch stage;
+    stage.fetch(buffer, id, limit, parity);
+#else
     Fragment first = id < limit ? load(buffer + std::size_t(id) * 512) : Fragment{};
+#endif
     __syncthreads();
 
     for (std::size_t start = 0; start < keys.size; start += tile) {
         // Each wave computes 16 keys against all heads. Mask before addressing KV.
-        const auto k = buffer + std::size_t(id < limit ? id : 0) * 512;
         Acc dots = {};
+#if STRIX_DSA_SELECTED_PF_SWIZZLE
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            // Limit hoisting of query fragments while K and V are live.
+            asm volatile("" ::: "memory");
+
+            // Paired lanes hold alternating K fragments. Restore WMMA order.
+            using Words = unsigned __attribute__((ext_vector_type(8)));
+            const Words local = __builtin_bit_cast(Words, stage.k[i]);
+            Words remote;
+#pragma unroll
+            for (unsigned j = 0; j < 8; ++j)
+                remote[j] = hip_wave32_dpp::xor32<16, hip_wave32_dpp::DppExchange>(local[j]);
+            const Fragment peer = __builtin_bit_cast(Fragment, remote);
+            const Fragment lo = parity ? peer : stage.k[i];
+            const Fragment hi = parity ? stage.k[i] : peer;
+            dots = STRIX_HIP_WMMA_F16(load(query[col] + i * 32), lo, dots);
+            dots = STRIX_HIP_WMMA_F16(load(query[col] + i * 32 + 16), hi, dots);
+        }
+#else
+        const auto k = buffer + std::size_t(id < limit ? id : 0) * 512;
 #pragma unroll 4
         for (unsigned d = 0; d < width; d += 16) {
             const Fragment b = d == 0 ? first : load(k + d);
             dots = STRIX_HIP_WMMA_F16(load(query[col] + d), b, dots);
         }
+#endif
 #pragma unroll
         for (unsigned e = 0; e < 8; ++e)
             score[2 * e + parity][slot] = id < limit ? dots[e] * 0.0625f : -INFINITY;
 
+#if STRIX_DSA_SELECTED_PF_SWIZZLE
+        id = next;
+        next = lookup(keys, start + 2 * tile + slot, limit);
+#else
         // Two lanes per key stage V. Prefetch the next K fragment across softmax/PV.
 #pragma unroll
         for (unsigned d = 0; d < width; d += 32) {
@@ -113,6 +185,7 @@ static __global__ __launch_bounds__(128) void attention(
         }
         id = lookup(keys, start + tile + slot, limit);
         first = id < limit ? load(buffer + std::size_t(id) * 512) : Fragment{};
+#endif
         __syncthreads();
 
 #pragma unroll
@@ -130,6 +203,18 @@ static __global__ __launch_bounds__(128) void attention(
             }
         }
         __syncthreads();
+#if STRIX_DSA_SELECTED_PF_SWIZZLE
+        // All score readers have finished. Publish V before any wave starts PV.
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+#pragma unroll
+            for (unsigned r = 0; r < 16; ++r)
+                storage.values[value_index(i * 32 + parity * 16 + r, slot)] = stage.v[i][r];
+        }
+        __syncthreads();
+        // Issue after the barrier so VMEM can overlap this tile's PV.
+        stage.fetch(buffer, id, limit, parity);
+#endif
 #pragma unroll
         for (unsigned j = 0; j < 4; ++j) {
 #pragma unroll
@@ -144,9 +229,17 @@ static __global__ __launch_bounds__(128) void attention(
 #pragma unroll
             for (unsigned j = 0; j < 4; ++j) {
                 const unsigned d = wave * 64 + j * 16 + col;
+#if STRIX_DSA_SELECTED_PF_SWIZZLE
+                Fragment v;
+#pragma unroll
+                for (unsigned i = 0; i < 16; i += 8)
+                    __builtin_memcpy(reinterpret_cast<_Float16 *>(&v) + i,
+                                     storage.values + value_index(d, s + i), 16);
+#else
                 Fragment v;
 #pragma unroll
                 for (unsigned i = 0; i < 16; ++i) v[i] = value[s + i][d];
+#endif
                 result[j] = STRIX_HIP_WMMA_F16(prob, v, result[j]);
             }
         }
