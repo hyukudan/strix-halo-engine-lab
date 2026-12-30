@@ -52,6 +52,7 @@ constexpr std::array<unsigned, 3> kAllowedWidths{225U, 275U, 325U};
 struct Args {
     std::string sensitivity_file;
     std::vector<unsigned> widths;
+    double bpw_per_score = 0.0;
     std::string moments, heldout;
     std::optional<std::uint32_t> fit_start, test_start;
     std::optional<double> damp, tau;
@@ -72,7 +73,7 @@ struct Args {
     throw std::invalid_argument(
         why +
         "\nusage: strix-nemochonk-rot-lut-pack (--in moe-XX.bin --out moe-XX.rotlut | --in-dir DIR --out-dir DIR) "
-        "[[--bits 225|275|325] [--sensitivity FILE] | --layer-bits CSV] "
+        "[[--bits 225|275|325] [--sensitivity FILE [--bpw-per-score N]] | --layer-bits CSV] "
         "[--moments FIT --heldout-moments TEST --fit-start N --test-start N [--damp D] [--cone-tau T]] "
         "[--layer N] [--first-expert E] [--expert-count N] [--hidden H] [--latent L] "
         "[--cuda|--cuda-device N|--hip|--hip-device N]");
@@ -108,6 +109,7 @@ Args parse(int argc, char** argv) {
         else if (key == "--test-start") a.test_start = parse_u32("--test-start", val());
         else if (key == "--damp") a.damp = number();
         else if (key == "--cone-tau") a.tau = number();
+        else if (key == "--bpw-per-score") a.bpw_per_score = number();
         else if (key == "--sensitivity") {
             if (!a.sensitivity_file.empty()) usage("duplicate --sensitivity");
             a.sensitivity_file = val();
@@ -155,6 +157,7 @@ Args parse(int argc, char** argv) {
     if (single == dir) usage("specify either (--in and --out) or (--in-dir and --out-dir)");
     if (single && (a.in_file.empty() || a.out_file.empty())) usage("--in and --out must both be set");
     if (dir && (a.in_dir.empty() || a.out_dir.empty())) usage("--in-dir and --out-dir must both be set");
+    if (a.bpw_per_score != 0 && a.sensitivity_file.empty()) usage("--bpw-per-score requires --sensitivity");
     if (!a.sensitivity_file.empty()) {
         if (!a.widths.empty()) usage("--sensitivity conflicts with --layer-bits");
         if (single && !a.layer) usage("single-file sensitivity requires --layer");
@@ -178,20 +181,17 @@ Args parse(int argc, char** argv) {
     return a;
 }
 
-unsigned resolve_layer_bits(const SensitivityTable& table, std::uint32_t layer, unsigned fallback) {
-    const std::string layer_key = "layer." + std::to_string(layer);
-    std::optional<unsigned> chosen = table.bits_for(layer_key, "", kAllowedWidths, layer, "moe");
-    if (!chosen) {
-        const auto w1 = table.bits_for("", "", kAllowedWidths, layer, "w1");
-        const auto w2 = table.bits_for("", "", kAllowedWidths, layer, "w2");
-        if (w1 && w2 && w1 != w2) usage(layer_key + ": NCRTLT01 requires one width for W1 and W2");
-        chosen = w1 ? w1 : w2;
-    }
-    if (!chosen) return fallback;
-    if (!nc::valid_bits(*chosen))
-        throw std::invalid_argument("sensitivity table selected unsupported width " + std::to_string(*chosen) +
-                                    " for NCRTLT01 (allowed: 225, 275, 325)");
-    return *chosen;
+std::pair<unsigned, unsigned> resolve_layer_bits(const SensitivityTable& table, std::uint32_t layer,
+                                                 unsigned fallback, double scale) {
+    const auto common = table.bits_for("layer." + std::to_string(layer), "", kAllowedWidths, layer, "moe", scale);
+    const auto projection = [&](std::string_view kind) {
+        const auto bits = table.bits_for("", "", kAllowedWidths, layer, kind, scale)
+                              .value_or(common.value_or(fallback));
+        if (!nc::valid_bits(bits))
+            throw std::invalid_argument("unsupported width " + std::to_string(bits));
+        return bits;
+    };
+    return {projection("w1"), projection("w2")};
 }
 
 struct Calibration {
@@ -205,9 +205,9 @@ struct Calibration {
         return {0, start, start + windows.front().tokens};
     }
 
-    explicit Calibration(const Args& a)
+    Calibration(const Args& a, const std::string& prefix)
         : damping(rl::calib::damping(a.damp.value_or(rl::calib::kDefaultDamp), a.tau.has_value())),
-          fit(stats::MomentSet::read(a.moments)), test(stats::MomentSet::read(a.heldout)),
+          fit(stats::MomentSet::read_packed_prefix(a.moments, prefix)), test(stats::MomentSet::read_packed_prefix(a.heldout, prefix)),
           training(window(fit, *a.fit_start)), evaluation(window(test, *a.test_start)) {
         stats::require_separation(fit.provenance(), nullptr, test.provenance());
     }
@@ -262,12 +262,12 @@ bool pack_matrix_cpu(const Args& a, const Calibration* calibration, const std::s
     return false;
 }
 
-bool pack_matrix(const Args& a, const Calibration* calibration, const std::string& name,
+bool pack_matrix(const Args& a, nc::Bits bits, const Calibration* calibration, const std::string& name,
                  std::span<const float> w,
                  std::uint32_t rows,
                  std::uint32_t cols,
                  std::vector<std::uint8_t>& out_tiles) {
-    const auto bits_u = static_cast<unsigned>(a.bits);
+    const auto bits_u = static_cast<unsigned>(bits);
     if (a.cuda) {
         rl_cuda::PairCoderOptions opt;
         opt.device = a.cuda_device;
@@ -284,7 +284,7 @@ bool pack_matrix(const Args& a, const Calibration* calibration, const std::strin
         out_tiles.insert(out_tiles.end(), res.payload.begin(), res.payload.end());
         return false;
     }
-    switch (a.bits) {
+    switch (bits) {
     case nc::Bits::b225:
         return pack_matrix_cpu<nc::Codec225, rl::build::PairFormat225>(a, calibration, name, w, rows, cols, out_tiles);
     case nc::Bits::b275:
@@ -296,15 +296,14 @@ bool pack_matrix(const Args& a, const Calibration* calibration, const std::strin
 }
 
 void pack_one_layer(const Args& a, const Calibration* calibration, std::uint32_t layer,
-                    const rl::mixed::Arena& arena, const std::string& in_path, const std::string& out_path) {
+                    nc::Bits w2_bits, const std::string& in_path, const std::string& out_path) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t w1_planar = static_cast<std::size_t>(nc::planar_mxfp4_matrix_bytes(a.hidden, a.latent));
     const std::size_t w2_planar = static_cast<std::size_t>(nc::planar_mxfp4_matrix_bytes(a.latent, a.hidden));
     const std::size_t stride = w1_planar + w2_planar;
     const auto expected = nc::byte_summary(a.bits, a.expert_count, a.hidden, a.latent, 1U);
+    const auto w2_bytes = nc::byte_summary(w2_bits, a.expert_count, a.hidden, a.latent, 1U).w2_bytes;
 
-    if (expected.layer_bytes != arena.slot_bytes * a.expert_count)
-        throw std::runtime_error("layer payload differs from planned arena stride");
     std::ifstream in(in_path, std::ios::binary);
     if (!in) throw std::runtime_error("cannot open " + in_path);
     if (a.first_expert > 0U)
@@ -315,7 +314,7 @@ void pack_one_layer(const Args& a, const Calibration* calibration, std::uint32_t
     std::vector<std::uint8_t> w1_tiles;
     std::vector<std::uint8_t> w2_tiles;
     w1_tiles.reserve(static_cast<std::size_t>(expected.w1_bytes));
-    w2_tiles.reserve(static_cast<std::size_t>(expected.w2_bytes));
+    w2_tiles.reserve(static_cast<std::size_t>(w2_bytes));
 
     std::size_t calibrated = 0;
     for (std::uint32_t e = 0U; e < a.expert_count; ++e) {
@@ -325,21 +324,21 @@ void pack_one_layer(const Args& a, const Calibration* calibration, std::uint32_t
 
         nc::decode_planar_mxfp4_matrix(std::span<const std::uint8_t>(raw.data(), w1_planar), a.hidden, a.latent, w_fp32);
         const auto prefix = std::to_string(layer) + "." + std::to_string(a.first_expert + e);
-        calibrated += pack_matrix(a, calibration, prefix + ".w1", w_fp32, a.hidden, a.latent, w1_tiles);
+        calibrated += pack_matrix(a, a.bits, calibration, prefix + ".w1", w_fp32, a.hidden, a.latent, w1_tiles);
 
         nc::decode_planar_mxfp4_matrix(std::span<const std::uint8_t>(raw.data() + w1_planar, w2_planar), a.latent, a.hidden, w_fp32);
-        calibrated += pack_matrix(a, calibration, prefix + ".w2", w_fp32, a.latent, a.hidden, w2_tiles);
+        calibrated += pack_matrix(a, w2_bits, calibration, prefix + ".w2", w_fp32, a.latent, a.hidden, w2_tiles);
     }
 
-    if (w1_tiles.size() != expected.w1_bytes || w2_tiles.size() != expected.w2_bytes)
+    if (w1_tiles.size() != expected.w1_bytes || w2_tiles.size() != w2_bytes)
         throw std::runtime_error("coded payload differs from planned layer size");
-    nc::write_layer_file(out_path, a.bits, a.first_expert, a.expert_count, a.hidden, a.latent, w1_tiles, w2_tiles);
+    nc::write_layer_file(out_path, a.bits, a.first_expert, a.expert_count, a.hidden, a.latent, w1_tiles, w2_tiles, w2_bits);
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const double mib = static_cast<double>(nc::kHeaderBytes + w1_tiles.size() + w2_tiles.size()) / (1024.0 * 1024.0);
-    std::printf("{\"in\":%s,\"out\":%s,\"bits\":%u,\"backend\":\"%s\",\"calibrated\":%s,\"calibrated_matrices\":%zu,\"experts\":[%u,%u],"
+    std::printf("{\"in\":%s,\"out\":%s,\"bits\":%u,\"w2_bits\":%u,\"backend\":\"%s\",\"calibrated\":%s,\"calibrated_matrices\":%zu,\"experts\":[%u,%u],"
                 "\"bytes\":%llu,\"mib\":%.2f,\"seconds\":%.3f}\n",
                 strix::serve::Json(in_path).dump().c_str(), strix::serve::Json(out_path).dump().c_str(), static_cast<unsigned>(a.bits),
-                a.cuda ? "cuda" : (a.hip ? "hip" : "cpu"),
+                static_cast<unsigned>(w2_bits), a.cuda ? "cuda" : (a.hip ? "hip" : "cpu"),
                 calibrated == 2ULL * a.expert_count ? "true" : "false", calibrated,
                 a.first_expert, a.first_expert + a.expert_count,
                 static_cast<unsigned long long>(nc::kHeaderBytes + w1_tiles.size() + w2_tiles.size()),
@@ -354,35 +353,41 @@ int main(int argc, char** argv) {
         Args a = parse(argc, argv);
         const auto begin = a.layer.value_or(0U);
         const auto count = a.layer || !a.in_file.empty() ? 1U : nc::kMoeLayers;
-        if (a.widths.empty()) {
-            const auto fallback = static_cast<unsigned>(a.bits);
-            a.widths.assign(count, fallback);
-            if (!a.sensitivity_file.empty()) {
-                SensitivityTable table;
-                std::string err;
-                if (!SensitivityTable::load_file(a.sensitivity_file, table, &err))
-                    throw std::runtime_error(err);
-                for (std::uint32_t i = 0; i < count; ++i)
-                    a.widths[i] = resolve_layer_bits(table, begin + i, fallback);
+        const auto fallback = static_cast<unsigned>(a.bits);
+        if (a.widths.empty()) a.widths.assign(count, fallback);
+        if (a.widths.size() != count) usage("expected one width per selected layer");
+        auto w2_widths = a.widths;
+        if (!a.sensitivity_file.empty()) {
+            SensitivityTable table;
+            std::string err;
+            if (!SensitivityTable::load_file(a.sensitivity_file, table, &err)) throw std::runtime_error(err);
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const auto [w1, w2] = resolve_layer_bits(table, begin + i, fallback, a.bpw_per_score);
+                a.widths[i] = w1;
+                w2_widths[i] = w2;
             }
         }
-        if (a.widths.size() != count) usage("expected one width per selected layer");
-        const auto plan = rl::mixed::plan(a.widths, a.hidden, a.latent, a.expert_count);
-        std::optional<Calibration> calibration;
-        if (!a.moments.empty()) calibration.emplace(a);
-        const auto* selection = calibration ? &*calibration : nullptr;
+        // Each uniform arena has two equal-size banks. Validate both plans (including
+        // shape and overflow checks) before writing any layer.
+        const auto first = rl::mixed::plan(a.widths, a.hidden, a.latent, a.expert_count);
+        const auto second = rl::mixed::plan(w2_widths, a.hidden, a.latent, a.expert_count);
         if (a.in_file.empty()) std::filesystem::create_directories(a.out_dir);
         for (std::uint32_t l = begin; l < begin + count; ++l) {
-            const auto& arena = plan.arenas.at(plan.layers.at(l - begin).arena);
-            a.bits = static_cast<nc::Bits>(arena.width);
+            const auto& w1 = first.arenas.at(first.layers.at(l - begin).arena);
+            const auto& w2 = second.arenas.at(second.layers.at(l - begin).arena);
+            a.bits = static_cast<nc::Bits>(w1.width);
+            const auto w2_bits = static_cast<nc::Bits>(w2.width);
+            std::optional<Calibration> calibration;
+            if (!a.moments.empty()) calibration.emplace(a, std::to_string(l) + ".");
+            const auto* selection = calibration ? &*calibration : nullptr;
             if (!a.in_file.empty()) {
-                pack_one_layer(a, selection, l, arena, a.in_file, a.out_file);
+                pack_one_layer(a, selection, l, w2_bits, a.in_file, a.out_file);
                 return 0;
             }
             char in_name[32], out_name[32];
             std::snprintf(in_name, sizeof(in_name), "moe-%02u.bin", l);
             std::snprintf(out_name, sizeof(out_name), "moe-%02u.rotlut", l);
-            pack_one_layer(a, selection, l, arena, (std::filesystem::path(a.in_dir) / in_name).string(),
+            pack_one_layer(a, selection, l, w2_bits, (std::filesystem::path(a.in_dir) / in_name).string(),
                            (std::filesystem::path(a.out_dir) / out_name).string());
         }
         return 0;

@@ -11,6 +11,7 @@
 #include "strix/core/rot_lut325.hpp"
 #include "strix/core/rot_lut325_launch.hpp"
 #include "strix/nemochonk/rot_lut_experts.hpp"
+#include "strix/weight/calib_moments.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -95,6 +96,28 @@ void test_apply_sq_clamp() {
     check(std::abs(sat - nc::kClamp * nc::kClamp) < 1e-4F, "sq_clamp saturates at clamp^2");
 }
 
+void test_layer_filter() {
+    using strix::weight::calib::MomentSet;
+    MomentSet source;
+    const std::vector<std::uint32_t> ids(40, 7);
+    source.add_window(ids);
+    for (const auto* key : {"10.0.w1", "1.0.w1", "0.0.w2"}) {
+        const std::vector<std::string> consumers{key};
+        auto& e = source.declare(key, 64, consumers);
+        e.rows = 40;
+        e.window_rows = {40};
+        e.h[64] = 0.125;
+    }
+    const auto path = std::filesystem::temp_directory_path() / "nemo_rotlut_layer_filter.bin";
+    source.write(path.string());
+    const auto layer = MomentSet::read_packed_prefix(path.string(), "1.");
+    std::filesystem::remove(path);
+    check(!layer.find("10.0.w1") && !layer.find("0.0.w2"), "skip unrelated layers");
+    const auto* entry = layer.find("1.0.w1");
+    check(entry && entry->h.empty() && entry->expand_full() == source.find("1.0.w1")->h,
+          "packed layer preserves lower triangle");
+}
+
 void test_header_validation() {
     nc::LayerFileHeader h{};
     h.bits = static_cast<std::uint16_t>(nc::Bits::b325);
@@ -107,6 +130,29 @@ void test_header_validation() {
     h.w2_bytes = sum.w2_bytes;
     std::string err;
     check(nc::validate_header(h, &err), "valid EP2 header accepted: " + err);
+
+    auto split = h;
+    split.version = nc::kSplitVersion;
+    split.flags = 225;
+    check(!nc::validate_header(split), "reject W2 size for wrong codec");
+    split.w2_bytes = nc::byte_summary(nc::Bits::b225, 256U).w2_bytes;
+    const auto path = std::filesystem::temp_directory_path() / "nemo_rotlut_split_header.bin";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&split), sizeof(split));
+    }
+    std::ifstream in(path, std::ios::binary);
+    bool rejected = false;
+    try {
+        (void)nc::read_layer_header(in);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    check(rejected, "single-codec reader refuses split layer");
+    in.seekg(0);
+    check(nc::read_layer_header(in, true).flags == 225, "split reader recovers W2 width");
+    in.close();
+    std::filesystem::remove(path);
 
     auto bad_magic = h;
     bad_magic.magic[0] = 'X';
@@ -208,6 +254,7 @@ int main() {
     test_shapes_for_codec<nc::Codec275>(nc::Bits::b275);
     test_shapes_for_codec<nc::Codec325>(nc::Bits::b325);
     test_apply_sq_clamp();
+    test_layer_filter();
     test_header_validation();
 
     constexpr std::uint32_t kTestExperts = 4U;

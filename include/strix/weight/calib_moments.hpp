@@ -44,6 +44,7 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#include <unordered_set>
 
 namespace strix::weight::calib {
 
@@ -537,6 +538,13 @@ public:
         return read_impl(in, path, max_moment_bytes, true);
     }
 
+    // Scan headers in arbitrary file order, seeking past unrelated payloads before allocation.
+    static MomentSet read_packed_prefix(const std::string& path, std::string_view prefix) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) throw std::runtime_error("cannot read calibration moments " + path);
+        return read_impl(in, path, std::numeric_limits<std::size_t>::max(), true, prefix);
+    }
+
     static MomentSet read_packed(std::istream& in, const std::string& path, std::size_t max_moment_bytes) {
         return read_impl(in, path, max_moment_bytes, true);
     }
@@ -561,7 +569,8 @@ private:
         return std::bit_cast<double>(bits);
     }
 
-    static MomentSet read_impl(std::istream& in, const std::string& path, std::size_t max_moment_bytes, bool prefer_packed) {
+    static MomentSet read_impl(std::istream& in, const std::string& path, std::size_t max_moment_bytes, bool prefer_packed,
+                               std::string_view prefix = {}) {
         std::string line;
         std::getline(in, line);
         std::istringstream head(line);
@@ -628,6 +637,7 @@ private:
             throw std::runtime_error("calibration run hashes do not match the window token ids in " + path);
         set.provenance_ = std::move(recomputed);
         std::vector<float> row;
+        std::unordered_set<std::string> skipped;
         for (std::size_t n = 0; n < count; ++n) {
             std::getline(in, line);
             std::istringstream fields(line);
@@ -658,8 +668,11 @@ private:
                 if (comma > at) list.push_back(consumers.substr(at, comma - at));
                 at = comma + 1U;
             }
-            if (set.find(name)) throw std::runtime_error("duplicate calibration input " + name + " in " + path);
-            auto& e = set.declare(name, width, list);
+            const bool selected = name.starts_with(prefix);
+            if (selected ? set.find(name) != nullptr : !skipped.insert(name).second)
+                throw std::runtime_error("duplicate calibration input " + name + " in " + path);
+            InputMoments metadata;
+            auto& e = selected ? set.declare(name, width, list) : metadata;
             e.rows = rows;
             e.sum_w = sum_w;
             e.sum_w2 = sum_w2;
@@ -675,6 +688,17 @@ private:
             }
             if (e.window_rows.size() != (counts == "-" ? std::size_t{0} : windows))
                 throw std::runtime_error("calibration input " + name + " counts rows for the wrong number of windows in " + path);
+            if (!selected) {
+                std::uint64_t attributed = 0;
+                for (const auto r : e.window_rows) attributed += r;
+                if (attributed != rows) throw std::runtime_error("invalid row attribution for " + name + " in " + path);
+                // Touch the last byte so truncation of even the final skipped record fails.
+                const auto floats = set.layout_ == MomentLayout::diagonal ? width : InputMoments::packed_count(width);
+                const auto disk_bytes = floats * sizeof(float);
+                in.seekg(static_cast<std::streamoff>(disk_bytes - 1), std::ios::cur);
+                if (in.get() == std::char_traits<char>::eof()) throw std::runtime_error("truncated calibration moments in " + path);
+                continue;
+            }
             if (set.layout_ == MomentLayout::diagonal) {
                 row.resize(width);
                 in.read(reinterpret_cast<char*>(row.data()), static_cast<std::streamsize>(row.size() * sizeof(float)));
