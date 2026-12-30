@@ -11,9 +11,26 @@ using Row = std::array<float, pf::width>;
 
 // Model the producer lanes and the aligned PV reads, including the XOR
 // permutation of the two eight-half pieces of each fragment.
+template<bool Packed>
 static bool check_value_layout() {
     std::array<unsigned, pf::width * pf::tile> lds{};
-    for (unsigned t = 0; t < 128; ++t) {
+    if constexpr (Packed) {
+        for (unsigned wave = 0; wave < 8; ++wave)
+            for (unsigned r = 0; r < 8; ++r) {
+                unsigned banks = 0;
+                for (unsigned lane = 0; lane < 32; ++lane) {
+                    const unsigned d = lane * 8 + r;
+                    const unsigned index = pf::packed_index(d, wave * 8);
+                    if (index % 8 || index + 7 >= lds.size()) return false;
+                    const unsigned group = 1U << (index / 8 % 8);
+                    if (banks & group) return false;
+                    banks |= group;
+                    if (lane % 8 == 7) banks = 0;
+                    for (unsigned i = 0; i < 8; ++i)
+                        lds[index + i] = 1 + (wave * 8 + i) * pf::width + d;
+                }
+            }
+    } else for (unsigned t = 0; t < 128; ++t) {
         const unsigned slot = t / 32 * 16 + t % 16;
         for (unsigned i = 0; i < 8; ++i)
             for (unsigned r = 0; r < 16; ++r) {
@@ -26,7 +43,7 @@ static bool check_value_layout() {
     for (unsigned key = 0; key < pf::tile; key += 8) {
         unsigned banks = 0;
         for (unsigned d = 0; d < pf::width; ++d) {
-            const unsigned index = pf::value_index(d, key);
+            const unsigned index = Packed ? pf::packed_index(d, key) : pf::value_index(d, key);
             if (index % 8) return false;
             const unsigned group = 1U << (index / 8 % 8);
             if (banks & group) return false;
@@ -40,7 +57,7 @@ static bool check_value_layout() {
 }
 
 int main() {
-    if (!check_value_layout()) return 1;
+    if (!check_value_layout<false>() || !check_value_layout<true>()) return 1;
     constexpr unsigned n = 2050;
     std::mt19937 rng(103);
     std::uniform_real_distribution<float> random(-1, 1);
@@ -97,10 +114,17 @@ int main() {
                     const unsigned id = pf::lookup(keys, start + j, limit);
                     scores[j] = -INFINITY;
                     if (id == limit) continue;
+#if STRIX_DSA_SELECTED_PF_SWIZZLE_8W
+                    float partial[2] = {};
+                    for (unsigned d = 0; d < pf::width; ++d)
+                        partial[d / 128] += float(_Float16(q[d])) * float(_Float16(k[id][d]));
+                    scores[j] = partial[0] / 16 + partial[1] / 16;
+#else
                     float dot = 0;
                     for (unsigned d = 0; d < pf::width; ++d)
                         dot += float(_Float16(q[d])) * float(_Float16(k[id][d]));
                     scores[j] = dot / 16;
+#endif
                     high = std::max(high, scores[j]);
                 }
                 const float factor = state.advance(high);
@@ -126,5 +150,5 @@ int main() {
         }
     }
     std::printf("selected prefill max absolute error %.9g\n", double(worst));
-    return worst > 0.001f;
+    return worst > 0.0005f;
 }
