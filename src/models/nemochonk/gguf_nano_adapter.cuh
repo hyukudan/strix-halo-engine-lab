@@ -7697,9 +7697,36 @@ inline bool gdp_qkv_fp16_enabled() {
     return env_override >= 0 ? (env_override != 0) : gdp_qkv_fp16_turbo_default();
 }
 
-inline bool gdp_direct_pf_enabled() {
-    static const bool enabled = strix::envcfg::flag("STRIX_NANO_GDP_DIRECT_PF", false);
+inline bool &gdp_direct_pf_turbo_default() {
+    static bool enabled = false;
     return enabled;
+}
+
+inline bool &gdp6_epilogue_turbo_default() {
+    static bool enabled = false;
+    return enabled;
+}
+
+inline bool gdp_direct_pf_enabled() {
+    static const int env_override = []() {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_GDP_DIRECT_PF");
+        if (!v || !*v) return -1;
+        const bool on = strix::envcfg::parse_flag(v, false);
+        strix::envcfg::record("STRIX_NANO_GDP_DIRECT_PF", v, on ? "1" : "0");
+        return int(on);
+    }();
+    return env_override >= 0 ? (env_override != 0) : gdp_direct_pf_turbo_default();
+}
+
+inline bool gdp6_epilogue_enabled() {
+    static const int env_override = []() {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_GDP6_EPILOGUE");
+        if (!v || !*v) return -1;
+        const bool on = strix::envcfg::parse_flag(v, false);
+        strix::envcfg::record("STRIX_NANO_GDP6_EPILOGUE", v, on ? "1" : "0");
+        return int(on);
+    }();
+    return env_override >= 0 ? (env_override != 0) : gdp6_epilogue_turbo_default();
 }
 #endif
 
@@ -7707,7 +7734,7 @@ inline void validate_exact_gdp() {
 #ifdef __HIPCC__
     if (gdp_xconv_fp16_enabled())
         throw std::invalid_argument("STRIX_NANO_GDP_XCONV_FP16=1 is incompatible with --profile exact");
-    if (strix::envcfg::nano_gdp6_epilogue())
+    if (gdp6_epilogue_enabled())
         throw std::invalid_argument("STRIX_NANO_GDP6_EPILOGUE=1 is incompatible with --profile exact");
     if (gdp_direct_pf_enabled())
         throw std::invalid_argument("STRIX_NANO_GDP_DIRECT_PF=1 is incompatible with --profile exact");
@@ -10882,9 +10909,22 @@ inline bool moe_q8_1_enabled() {
 #endif
 }
 
-inline bool dense_iu4a4_enabled() {
-    static const bool enabled = strix::envcfg::strict_flag("STRIX_NANO_DENSE_IU4A4", false);
+inline bool &dense_iu4a4_turbo_default() {
+    static bool enabled = false;
     return enabled;
+}
+
+inline bool dense_iu4a4_enabled() {
+    static const int env_override = []() {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_IU4A4");
+        return !v || !*v ? -1 : int(nano_launch::strict_flag("STRIX_NANO_DENSE_IU4A4", v, false));
+    }();
+    if (env_override >= 0) return env_override != 0;
+#ifdef __HIPCC__
+    return dense_iu4a4_turbo_default();
+#else
+    return false;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -11647,7 +11687,7 @@ struct NanoRunner {
     bool draft_shortlist_replicated = false;
     bool skip_indexer = false;
 #ifdef __HIPCC__
-    bool dsa_topk = false, moe_regw = false, moe_regw_fast_up16 = false;
+    bool dsa_topk = false, dsa_selected_64 = false, moe_regw = false, moe_regw_fast_up16 = false;
     int moe_dump_layer = -1;
     std::unordered_map<unsigned, nano_dsa::Binding> dsa_layers;
 #endif
@@ -12330,7 +12370,7 @@ struct NanoRunner {
             pf.dsa_ids = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.idx_top_k);
             pf.dsa_counts = std::make_unique<gpu::Buffer<unsigned>>(T);
             // Reserve once for the largest visible prefix, shared across layers on stream.
-            if (strix::envcfg::nano_dsa_selected_64() && gfx1151_wave32() &&
+            if (dsa_selected_64 && gfx1151_wave32() &&
                 local_attn_heads == selected_pf::heads && cfg.head_dim == selected_pf::width &&
                 capacity <= 0x7fffffffU) {
                 const size_t elements = selected_pf::workspace_elements(capacity);
@@ -13835,7 +13875,7 @@ struct NanoRunner {
                                cfg.gdp_r == 3U && cfg.gdp_t == 4U;
         // G1 retains the legacy edge capacity check. Single-pass panels never write K.
         namespace g1 = strix::hip::core::gdp6;
-        static const bool request_g1 = strix::envcfg::nano_gdp6_epilogue();
+        static const bool request_g1 = gdp6_epilogue_enabled();
         const g1::View epilogue{pf.gdp_taps->p, st.history.p, pf.gdp_hist_tmp->p,
                                 pf.gdp_k->p, pf.gdp_xconv->p, size_t(GH) * 704};
         const bool use_g1 = request_g1 && !pack && !multislot && !save_snaps &&
@@ -19086,10 +19126,6 @@ inline int run_main(int argc, char **argv) {
 #ifdef __HIPCC__
         t8_q8_1_turbo_default() = true;
         moe_q8_1_turbo_default() = true;
-        // W13-208 L1P_SIG verified TURBO prefill defaults (all opt-out via =0).
-        gdp_xconv_fp16_turbo_default() = true;
-        gdp_qkv_fp16_turbo_default() = dense_iu4a4_enabled() &&
-            strix::envcfg::nano_gdp6_epilogue() && gdp_direct_pf_enabled();
 #else
         t16_fp8_turbo_default() = true;
 #endif
@@ -19241,6 +19277,15 @@ inline int run_main(int argc, char **argv) {
     }
 #endif
 #ifdef __HIPCC__
+    if (profile == "turbo" && is_gfx1151_wave32()) {
+        // W13-208 L1P_SIG verified TURBO prefill defaults (all opt-out via =0).
+        dense_iu4a4_turbo_default() = (dense_fmt == DenseFmt::IU4);
+        gdp_direct_pf_turbo_default() = true;
+        gdp6_epilogue_turbo_default() = true;
+        gdp_xconv_fp16_turbo_default() = true;
+        gdp_qkv_fp16_turbo_default() = dense_iu4a4_enabled() &&
+            gdp6_epilogue_enabled() && gdp_direct_pf_enabled();
+    }
     runner.init_q8_fast(profile, dense_fmt, prop);
     runner.gdp_fused = prop.warpSize == 32 && strix::envcfg::nano_gdp_fused();
     runner.hc_one_barrier = profile == "turbo" && set.cfg.hidden == 3072U && set.cfg.hc_count == 3U &&
@@ -19280,7 +19325,7 @@ inline int run_main(int argc, char **argv) {
         }
 #ifdef __HIPCC__
         if (gdp_qkv_fp16_enabled() && (profile == "exact" || !dense_iu4a4_enabled() ||
-                                      !strix::envcfg::nano_gdp6_epilogue() || !gdp_direct_pf_enabled()))
+                                      !gdp6_epilogue_enabled() || !gdp_direct_pf_enabled()))
             throw std::invalid_argument("STRIX_NANO_GDP_QKV_FP16=1 requires fast/turbo, STRIX_NANO_DENSE_IU4A4=1, "
                                         "STRIX_NANO_GDP6_EPILOGUE=1 and STRIX_NANO_GDP_DIRECT_PF=1");
         const bool band128_active = band128_req && (dense_fmt == DenseFmt::BF16);
@@ -19495,7 +19540,11 @@ inline int run_main(int argc, char **argv) {
                                    (strix::envcfg::lookup_unrecorded("STRIX_NANO_INDEXER_FORCE") != nullptr);
     runner.skip_indexer = !keep_dead_indexer;
 #ifdef __HIPCC__
-    if (strix::envcfg::flag("STRIX_NANO_DSA_TOPK", false, strix::EnvFlagMatch::exact)) {
+    const bool turbo_gfx1151 = (profile == "turbo") && gfx1151_wave32();
+    const bool dsa_topk_default = turbo_gfx1151 && eff_ep_world == 1U && concurrency == 1U &&
+        runner.local_attn_heads == 16U && runner.cfg.head_dim == 256U &&
+        !strix::envcfg::lookup_unrecorded("STRIX_NANO_ATTN_SCALAR");
+    if (strix::envcfg::flag("STRIX_NANO_DSA_TOPK", dsa_topk_default, strix::EnvFlagMatch::exact)) {
         runner.skip_indexer = nano_dsa::skip_indexer(runner.cfg, ctx, keep_dead_indexer);
         runner.dsa_topk = ctx > runner.cfg.idx_top_k;
         if (runner.dsa_topk && (profile == "exact" || eff_ep_world != 1U || concurrency != 1U ||
@@ -19503,7 +19552,10 @@ inline int run_main(int argc, char **argv) {
             strix::envcfg::lookup_unrecorded("STRIX_NANO_ATTN_SCALAR")))
             throw std::invalid_argument("STRIX_NANO_DSA_TOPK requires non-exact single-stream, single-rank gfx1151 wave32 WMMA 16x256 prefill");
     }
-    runner.moe_regw = strix::envcfg::flag("STRIX_NANO_MOE_REGW", false, strix::EnvFlagMatch::exact);
+    runner.dsa_selected_64 = runner.dsa_topk &&
+        strix::envcfg::nano_dsa_selected_64(turbo_gfx1151);
+    runner.moe_regw = strix::envcfg::flag("STRIX_NANO_MOE_REGW",
+        turbo_gfx1151 && eff_ep_world == 1U && !runner.window_ring_mode, strix::EnvFlagMatch::exact);
     runner.moe_regw_fast_up16 = profile != "exact" &&
         strix::envcfg::flag("STRIX_NANO_MOE_REGW_FAST_UP16", profile == "turbo", strix::EnvFlagMatch::exact);
     runner.moe_dump_layer = strix::envcfg::number("STRIX_NANO_MOE_DUMP_LAYER", -1, -1,
