@@ -9,10 +9,10 @@
 
 namespace strix::hip::core {
 
-static __global__ void rms_norm_out_kernel(const float *__restrict__ x,
+static __global__ void rms_norm_out_kernel(const float *x,
                                            const float *__restrict__ gain,
                                            const float *__restrict__ bias,
-                                           float *__restrict__ out,
+                                           float *out,
                                            unsigned n, float eps) {
     __shared__ float work[256];
     const unsigned t = threadIdx.x;
@@ -46,10 +46,10 @@ static __global__ void rms_norm_out_kernel(const float *__restrict__ x,
     }
 }
 
-static __global__ void rms_norm_out_batch_kernel(const float *__restrict__ x,
+static __global__ void rms_norm_out_batch_kernel(const float *x,
                                                  const float *__restrict__ gain,
                                                  const float *__restrict__ bias,
-                                                 float *__restrict__ out,
+                                                 float *out,
                                                  unsigned n, float eps) {
     __shared__ float work[256];
     const unsigned row = blockIdx.x;
