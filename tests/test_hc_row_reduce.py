@@ -64,5 +64,28 @@ def test_hc_row_reduce():
         print(f"T={rows} single and paired CPU parity passed")
 
 
+def test_mixer_pair_gain_first():
+    # A mixer-only layer used to store its three updated lanes before
+    # the next layer applied the two independent read vectors.
+    rng = np.random.default_rng(151)
+    lanes = rng.standard_normal((3, 17, 3072), dtype=np.float32)
+    weights = rng.standard_normal((2, 3), dtype=np.float32)
+    gain = rng.standard_normal((2, 1, 3072), dtype=np.float32)
+
+    def read(v):
+        return np.stack([a * v[0] + b * v[1] + c * v[2] for a, b, c in weights])
+
+    ref = read(lanes.copy())
+    got = read(lanes.reshape(3, 17, 3, 256, 4)).reshape(ref.shape)
+    partials = one_barrier_sum(got)
+    inv = 1 / np.sqrt(incumbent_sum(ref)[..., None] / 3072 + np.float32(1e-5))
+    # Two barriers broadcast wave zero's result to the whole block.
+    fused_inv = 1 / np.sqrt(partials[..., :1] / 3072 + np.float32(1e-5))
+    expected = (ref * gain * inv).tobytes()
+    assert (got * gain * fused_inv).tobytes() == expected
+    assert (got * fused_inv * gain).tobytes() != expected
+
+
 if __name__ == "__main__":
+    test_mixer_pair_gain_first()
     test_hc_row_reduce()

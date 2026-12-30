@@ -6569,6 +6569,9 @@ __global__ void hc_read_rmsnorm_pair_batch_kernel(const float *__restrict__ lane
 // Fused FFN hc_write_add(a + optional b) -> optional hc_read_rmsnorm(dst0) + hc_read_rmsnorm(dst1).
 // Eliminates 39 tiny launches and 39 lanes[] HBM round-trips per decode token across l=0..n_layers-2.
 // Exact fast path for Nano-95B (H=3072 = 768 float4s = 3 float4s/thread, n_lanes=3, zero global readback).
+// Standalone paired reads apply gain before inverse RMS. Preserve that
+// rounding boundary when folding a mixer-only layer into the next read.
+template<bool GainFirst = false>
 __global__ void hc_write_add_read_rmsnorm_pair_batch_kernel(
     float *__restrict__ lanes_b, const float *__restrict__ mix, const float *__restrict__ w_write,
     const float *__restrict__ a_b, const float *__restrict__ b_b,
@@ -6640,6 +6643,8 @@ __global__ void hc_write_add_read_rmsnorm_pair_batch_kernel(
                 strix::hip::core::hc::reduce_row256<true>(ss0, ss1, smem0, smem1);
             else
                 strix::hip::core::hc::reduce_row256<false>(ss0, ss1, smem0, nullptr);
+        } else if (w_read1) {
+            strix::hip::core::hc::reduce_row256<true, false>(ss0, ss1, smem0, smem1);
         } else
 #endif
         {
@@ -6656,12 +6661,20 @@ __global__ void hc_write_add_read_rmsnorm_pair_batch_kernel(
         for (int i = 0; i < 3; ++i) {
             const unsigned idx = threadIdx.x + unsigned(i) * 256U;
             const float4 gv0 = __ldg(g0 + idx);
-            d0[idx] = make_float4(v0[i].x * inv0 * gv0.x, v0[i].y * inv0 * gv0.y,
-                                  v0[i].z * inv0 * gv0.z, v0[i].w * inv0 * gv0.w);
+            if constexpr (GainFirst)
+                d0[idx] = make_float4(v0[i].x * gv0.x * inv0, v0[i].y * gv0.y * inv0,
+                                      v0[i].z * gv0.z * inv0, v0[i].w * gv0.w * inv0);
+            else
+                d0[idx] = make_float4(v0[i].x * inv0 * gv0.x, v0[i].y * inv0 * gv0.y,
+                                      v0[i].z * inv0 * gv0.z, v0[i].w * inv0 * gv0.w);
             if (w_read1) {
                 const float4 gv1 = __ldg(g1 + idx);
-                d1[idx] = make_float4(v1[i].x * inv1 * gv1.x, v1[i].y * inv1 * gv1.y,
-                                      v1[i].z * inv1 * gv1.z, v1[i].w * inv1 * gv1.w);
+                if constexpr (GainFirst)
+                    d1[idx] = make_float4(v1[i].x * gv1.x * inv1, v1[i].y * gv1.y * inv1,
+                                          v1[i].z * gv1.z * inv1, v1[i].w * gv1.w * inv1);
+                else
+                    d1[idx] = make_float4(v1[i].x * inv1 * gv1.x, v1[i].y * inv1 * gv1.y,
+                                          v1[i].z * inv1 * gv1.z, v1[i].w * inv1 * gv1.w);
             }
         }
         return;
@@ -16509,7 +16522,8 @@ struct NanoRunner {
     void forward_layer_batch_device(unsigned l, unsigned T, const unsigned *d_pos0, bool save_gdp_snaps,
                                     bool multislot, bool multislot_verify2, bool &skip_next_layer_hc,
                                     bool local_full_width = false, const PackedPass *pack = nullptr,
-                                    [[maybe_unused]] const unsigned *prefill_pos = nullptr) {
+                                    [[maybe_unused]] const unsigned *prefill_pos = nullptr,
+                                    [[maybe_unused]] bool untapped = false) {
         const std::string p = "blk." + std::to_string(l) + ".";
         const bool has_moe = store.map.count(p + "ffn_up_exps.weight") != 0;
         const bool has_dense_ffn = store.map.count(p + "ffn_up.weight") != 0;
@@ -16566,6 +16580,31 @@ struct NanoRunner {
             }
         }
 #ifdef __HIPCC__
+        // A mixer without an FFN otherwise stores all three lanes only for
+        // the next MoE layer to reload them immediately. No EP exchange or
+        // caller tap may intervene. Keep the standalone reader's stream order.
+        if (!has_ffn && has_attn_or_gdp && !no_hc_fuse && untapped && T >= 16U &&
+            cfg.hc_count == 3U && cfg.hidden == 3072U && l + 1U < cfg.n_layers &&
+            !save_gdp_snaps && !multislot && !multislot_verify2 && !pack && !local_full_width &&
+            ep_world == 1U && !tp2_attn && !tp2_gdp && is_gfx1151_wave32()) {
+            const std::string np = "blk." + std::to_string(l + 1U) + ".";
+            if ((gdp_state.count(l + 1U) || attn_cache.count(l + 1U)) &&
+                store.map.count(np + "ffn_up_exps.weight") && store.map.count(np + "hc_moe_read.weight")) {
+                defer_hc = true;
+                run_mixer();
+                hc_write_add_read_rmsnorm_pair_batch_kernel<true><<<T, 256, 0, stream>>>(
+                    pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
+                    pf.y->p, nullptr,
+                    store.f32(np + "hc_moe_read.weight"), store.f32(np + "ffn_pre_exp_norm.weight"), pf.shortcut->p,
+                    store.f32(np + "hc_attn_read.weight"), store.f32(np + "attn_norm.weight"), pf.x->p,
+                    cfg.hidden, cfg.hc_count, cfg.rms_eps, hc_one_barrier);
+                if (gdp_state.count(l)) pf_prof.gdp_out_ms += prof_mark();
+                else pf_prof.attn_out_ms += prof_mark();
+                prof_dec_mark(&dec_prof.hc_write_ms);
+                skip_next_layer_hc = true;
+                return;
+            }
+        }
         // Static three-stream mixes only. No pending state crosses a layer,
         // snapshot, exchange, speculative branch or caller-visible read.
         if (has_dense_ffn && !has_moe && fuse_wr_rd && T >= 16U &&
@@ -16956,7 +16995,8 @@ struct NanoRunner {
         bool skip_next_layer_hc = false;
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
             forward_layer_batch_device<OverlapDecode>(l, T, d_pos0, save_gdp_snaps, multislot, multislot_verify2,
-                                       skip_next_layer_hc, /*local_full_width=*/window_ring_mode, pack, prefill_pos);
+                                       skip_next_layer_hc, /*local_full_width=*/window_ring_mode, pack, prefill_pos,
+                                       std::is_same_v<Tap, std::nullptr_t>);
             if constexpr (!std::is_same_v<Tap, std::nullptr_t>) tap(l);
         }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
