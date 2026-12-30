@@ -15618,12 +15618,13 @@ struct NanoRunner {
     void dense_ffn_batch(unsigned l, unsigned T, bool skip_hc_read = false,
                          const float *next_wr0 = nullptr, const float *next_gn0 = nullptr, float *next_dst0 = nullptr,
                          const float *next_wr1 = nullptr, const float *next_gn1 = nullptr, float *next_dst1 = nullptr,
-                         bool local_full_width = false) {
+                         bool local_full_width = false, size_t lane_row_off = 0U) {
         const std::string p = "blk." + std::to_string(l) + ".";
+        float *lanes_p = pf.lanes->p + lane_row_off * cfg.hc_count * cfg.hidden;
         prof_start();
         if (!skip_hc_read) {
             hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
-                pf.lanes->p, store.f32(p + "hc_ffn_read.weight"), store.f32(p + "ffn_norm.weight"), pf.x->p,
+                lanes_p, store.f32(p + "hc_ffn_read.weight"), store.f32(p + "ffn_norm.weight"), pf.x->p,
                 cfg.hidden, cfg.hc_count, cfg.rms_eps);
             prof_dec_mark(&dec_prof.hc_read_ms);
         }
@@ -15666,12 +15667,12 @@ struct NanoRunner {
             dec_prof.dense_ffn_bytes += mat_bytes_of(p + "ffn_up.weight") + mat_bytes_of(p + "ffn_down.weight");
         if (next_wr0 && next_gn0 && next_dst0) {
             hc_write_add_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
-                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
+                lanes_p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
                 pf.y->p, nullptr, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
                 cfg.hidden, cfg.hc_count, cfg.rms_eps, hc_one_barrier);
         } else {
             hc_write_add_batch_kernel<<<dim3(hc_write_checked_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
-                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"), pf.y->p,
+                lanes_p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"), pf.y->p,
                 nullptr, cfg.hidden, cfg.hc_count);
         }
         pf_prof.dense_ffn_ms += prof_mark();
@@ -17132,10 +17133,40 @@ struct NanoRunner {
         for (const auto &seg : pack.segments) positions[seg.lane] = seg.start_pos + seg.rows;
     }
 
+    enum class LastLayerMode : unsigned char { full, tail_only, skip_tail };
+    static constexpr unsigned kLastLayerTailRows = 128U;
+
+    [[nodiscard]] bool can_slice_last_layer(unsigned l, unsigned T, bool save_gdp_snaps,
+                                            bool multislot, bool multislot_verify2,
+                                            bool local_full_width, const PackedPass *pack,
+                                            bool untapped) const noexcept {
+#ifndef __HIPCC__
+        (void)l; (void)T; (void)save_gdp_snaps; (void)multislot; (void)multislot_verify2;
+        (void)local_full_width; (void)pack; (void)untapped;
+        return false;
+#else
+        if (l + 1U != cfg.n_layers || T == 0U || save_gdp_snaps || multislot || multislot_verify2 ||
+            pack || !untapped || mtp_drafter != nullptr || eagle != nullptr)
+            return false;
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const bool has_dense_ffn = store.map.count(p + "ffn_up.weight") != 0;
+        const bool has_moe = store.map.count(p + "ffn_up_exps.weight") != 0;
+        const bool has_attn_or_gdp = (gdp_state.count(l) != 0) || (attn_cache.count(l) != 0);
+        if (!has_dense_ffn || has_moe || !has_attn_or_gdp) return false;
+#ifdef STRIX_ROW_EP2
+        if (!local_full_width && (tp2_dense || tp2_attn || tp2_gdp)) return false;
+#else
+        (void)local_full_width;
+#endif
+        return true;
+#endif
+    }
+
     // Graph-safe batched forward using device pointer d_pos0 and token IDs already in pf.d_tok_ids->p.
     void forward_batch_device(unsigned T, const unsigned *d_pos0, bool save_gdp_snaps,
-                              const unsigned *prefill_pos = nullptr) {
-        forward_batch_device_impl(T, d_pos0, save_gdp_snaps, false, false, nullptr, nullptr, prefill_pos);
+                              const unsigned *prefill_pos = nullptr,
+                              LastLayerMode last_layer_mode = LastLayerMode::full) {
+        forward_batch_device_impl(T, d_pos0, save_gdp_snaps, false, false, nullptr, nullptr, prefill_pos, last_layer_mode);
     }
 
     void forward_multislot_impl(unsigned C, const unsigned *d_pos_per_slot, bool verify2) {
@@ -17183,14 +17214,15 @@ struct NanoRunner {
         prof_dec_mark(&dec_prof.embed_ms);
     }
 
-    void head_norm_batch_device(unsigned T) {
+    void head_norm_batch_device(unsigned T, size_t lane_row_off = 0U) {
         prof_start();
+        const float *lanes_p = pf.lanes->p + lane_row_off * cfg.hc_count * cfg.hidden;
         if (mtp_drafter) {
             hc_read_batch_kernel<<<dim3((cfg.hidden + 255) / 256, T), 256, 0, stream>>>(
-                pf.lanes->p, store.f32("hc_head_read.weight"), pf.h_raw_all->p, cfg.hidden, cfg.hc_count);
+                lanes_p, store.f32("hc_head_read.weight"), pf.h_raw_all->p, cfg.hidden, cfg.hc_count);
         }
         hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
-            pf.lanes->p, store.f32("hc_head_read.weight"), store.f32("output_norm.weight"), pf.h_all->p,
+            lanes_p, store.f32("hc_head_read.weight"), store.f32("output_norm.weight"), pf.h_all->p,
             cfg.hidden, cfg.hc_count, cfg.rms_eps);
         gpu::check(STRIX_GN_API(MemcpyAsync)(x_buf.p, pf.h_all->p + size_t(T - 1) * cfg.hidden,
                                              cfg.hidden * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice),
@@ -17305,7 +17337,8 @@ struct NanoRunner {
                                     bool multislot, bool multislot_verify2, bool &skip_next_layer_hc,
                                     bool local_full_width = false, const PackedPass *pack = nullptr,
                                     [[maybe_unused]] const unsigned *prefill_pos = nullptr,
-                                    [[maybe_unused]] bool untapped = false) {
+                                    [[maybe_unused]] bool untapped = false,
+                                    LastLayerMode last_layer_mode = LastLayerMode::full) {
         const std::string p = "blk." + std::to_string(l) + ".";
         const bool has_moe = store.map.count(p + "ffn_up_exps.weight") != 0;
         const bool has_dense_ffn = store.map.count(p + "ffn_up.weight") != 0;
@@ -17341,6 +17374,20 @@ struct NanoRunner {
             if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, defer_hc, local_full_width, pack);
             else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, defer_hc, local_full_width, pack, prefill_pos);
         };
+        const bool slice_last_ok = (last_layer_mode != LastLayerMode::full) &&
+                                   can_slice_last_layer(l, T, save_gdp_snaps, multislot, multislot_verify2,
+                                                        local_full_width, pack, untapped);
+        if (slice_last_ok && last_layer_mode == LastLayerMode::skip_tail) {
+            // Target-only non-final window: update GDP/KV state for all rows, skip dead FFN/HC/head tail.
+            defer_hc = true;
+            run_mixer();
+            if (gdp_state.count(l)) pf_prof.gdp_out_ms += prof_mark();
+            else pf_prof.attn_out_ms += prof_mark();
+            return;
+        }
+        const bool tail_slice = slice_last_ok && last_layer_mode == LastLayerMode::tail_only && T > kLastLayerTailRows;
+        const unsigned ffn_T = tail_slice ? kLastLayerTailRows : T;
+        const size_t ffn_row_off = tail_slice ? size_t(T - ffn_T) : 0U;
 
         // Fuse end-of-layer hc_write_add with next layer's hc_read_rmsnorm (pair if next is MoE!)
         const float *nwr0 = nullptr, *ngn0 = nullptr, *nwr1 = nullptr, *ngn1 = nullptr;
@@ -17412,17 +17459,19 @@ struct NanoRunner {
             run_mixer();
             if (gdp_state.count(l)) pf_prof.gdp_out_ms += prof_mark();
             else pf_prof.attn_out_ms += prof_mark();
-            hc::deferred_rms_kernel<3072, 3, false><<<T, 256, 0, stream>>>(
-                pf.lanes->p, mix, write, pf.y->p, hc::DeferredRead{next_wr, next_gn, nullptr},
+            hc::deferred_rms_kernel<3072, 3, false><<<ffn_T, 256, 0, stream>>>(
+                pf.lanes->p + ffn_row_off * cfg.hc_count * cfg.hidden, mix, write,
+                pf.y->p + ffn_row_off * cfg.hidden, hc::DeferredRead{next_wr, next_gn, nullptr},
                 cfg.rms_eps, pf.hip_x16_tmp->p);
             // Preview writes x16 only. Reuse x for the down projection,
             // keeping y intact until both updates commit on this stream.
-            dense_x16_pair(p, T, pf.x->p);
+            dense_x16_pair(p, ffn_T, pf.x->p);
             prof_dec_mark(&dec_prof.dense_ffn_ms);
             if (dec_prof_active)
                 dec_prof.dense_ffn_bytes += mat_bytes_of(p + "ffn_up.weight") + mat_bytes_of(p + "ffn_down.weight");
-            hc::deferred_rms_kernel<3072, 3, true><<<T, 256, 0, stream>>>(
-                pf.lanes->p, mix, write, pf.y->p, hc::DeferredRead{nwr0, ngn0, ndst0},
+            hc::deferred_rms_kernel<3072, 3, true><<<ffn_T, 256, 0, stream>>>(
+                pf.lanes->p + ffn_row_off * cfg.hc_count * cfg.hidden, mix, write,
+                pf.y->p + ffn_row_off * cfg.hidden, hc::DeferredRead{nwr0, ngn0, ndst0},
                 cfg.rms_eps, nullptr, ffn_mix, ffn_write, pf.x->p, hc::DeferredRead{nwr1, ngn1, ndst1});
             pf_prof.dense_ffn_ms += prof_mark();
             prof_dec_mark(&dec_prof.hc_write_ms);
@@ -17491,9 +17540,39 @@ struct NanoRunner {
             }
         } else
 #endif
-        run_mixer();
+        if (tail_slice && fuse_wr_rd) {
+            // Defer HC write+read to the tail slice so RMSNorm keeps the fused kernel's summation order.
+            defer_hc = true;
+            run_mixer();
+#ifdef __HIPCC__
+            _Float16 *fp16_dst = nullptr;
+            const auto up_it = store.map.find(p + "ffn_up.weight");
+            const auto dn_it = store.map.find(p + "ffn_down.weight");
+            if (hc_f16_out_enabled() && ffn_T >= 16U && next_dst == pf.x->p && (cfg.hidden & 63U) == 0U &&
+                up_it != store.map.end() && up_it->second.dtype == GgmlType::IU4_G64_SOA &&
+                dn_it != store.map.end() && dn_it->second.dtype == GgmlType::IU4_G64_SOA &&
+                pf.hip_x16_tmp && pf.hip_x16_tmp->n >= size_t(ffn_T) * cfg.hidden) {
+                fp16_dst = pf.hip_x16_tmp->p;
+            }
+            hc_write_add_read_rmsnorm_batch_kernel<<<ffn_T, 256, 0, stream>>>(
+                pf.lanes->p + ffn_row_off * cfg.hc_count * cfg.hidden,
+                store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
+                pf.y->p + ffn_row_off * cfg.hidden, next_wr, next_gn, next_dst,
+                cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst, hc_one_barrier);
+#else
+            hc_write_add_read_rmsnorm_batch_kernel<<<ffn_T, 256, 0, stream>>>(
+                pf.lanes->p + ffn_row_off * cfg.hc_count * cfg.hidden,
+                store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
+                pf.y->p + ffn_row_off * cfg.hidden, next_wr, next_gn, next_dst,
+                cfg.hidden, cfg.hc_count, cfg.rms_eps);
+#endif
+            if (gdp_state.count(l)) pf_prof.gdp_out_ms += prof_mark();
+            else pf_prof.attn_out_ms += prof_mark();
+        } else {
+            run_mixer();
+        }
 
-        if (has_dense_ffn) dense_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width);
+        if (has_dense_ffn) dense_ffn_batch(l, ffn_T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width, ffn_row_off);
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         else if (has_moe && mixer_split) {
             moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, &mixer_split, &finish_mixer_cb, local_full_width, multislot, multislot_verify2);
@@ -17730,9 +17809,24 @@ struct NanoRunner {
                 embed_batch_device(t);
                 skip_next_layer_hc = false;
             }
+            const bool is_last_win = (k + 1U == ws.size());
+            const LastLayerMode ll_mode = (!ring_mtp && l + 1U == cfg.n_layers)
+                ? (is_last_win ? LastLayerMode::tail_only : LastLayerMode::skip_tail)
+                : LastLayerMode::full;
             forward_layer_batch_device(l, t, d_pos.p, false, false, false, skip_next_layer_hc,
-                                       /*local_full_width=*/true, /*pack=*/nullptr, &ring_pos0);
-            if (l + 1U == cfg.n_layers) head_norm_batch_device(t);
+                                       /*local_full_width=*/true, /*pack=*/nullptr, &ring_pos0,
+                                       /*untapped=*/true, ll_mode);
+            if (l + 1U == cfg.n_layers) {
+                const bool slice_ok = (ll_mode != LastLayerMode::full) &&
+                    can_slice_last_layer(l, t, false, false, false, true, nullptr, true);
+                if (slice_ok && ll_mode == LastLayerMode::skip_tail) {
+                    // Non-final window in target-only ring prefill: head_norm output is never read.
+                } else if (slice_ok && ll_mode == LastLayerMode::tail_only && t > kLastLayerTailRows) {
+                    head_norm_batch_device(kLastLayerTailRows, size_t(t - kLastLayerTailRows));
+                } else {
+                    head_norm_batch_device(t);
+                }
+            }
             // Attribute GPU layer compute to ring::Stats::run_ms rather than save_ms.
             gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
         };
@@ -17825,12 +17919,14 @@ struct NanoRunner {
     void forward_batch_device_impl(unsigned T, const unsigned *d_pos0, bool save_gdp_snaps,
                                    bool multislot, bool multislot_verify2 = false, Tap tap = nullptr,
                                    const PackedPass *pack = nullptr,
-                                   [[maybe_unused]] const unsigned *prefill_pos = nullptr) {
+                                   [[maybe_unused]] const unsigned *prefill_pos = nullptr,
+                                   LastLayerMode last_layer_mode = LastLayerMode::full) {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         const bool ep_decode_active = (decode_mode == DecodeMode::tp2) && (!hybrid_ring_tp2() || active_phase_is_decode);
         const bool use_ep_graph = (ep_decode_active && use_graph && T >= 1U && T <= (ep_graph_t8 ? kEpMaxGraphT : 4U) &&
                                    !multislot && !(profile_decode && dec_prof_active) && !capture_expert_stats);
         if (use_ep_graph) {
+            last_layer_mode = LastLayerMode::full;
             auto &seq = ep_fwd_graphs[T][save_gdp_snaps ? 1 : 0];
             // EP admits one active sequence and a fixed floating-point router.
             const strix::core::Ep2GraphCacheKey key{
@@ -17863,7 +17959,8 @@ struct NanoRunner {
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
             forward_layer_batch_device<OverlapDecode>(l, T, d_pos0, save_gdp_snaps, multislot, multislot_verify2,
                                        skip_next_layer_hc, /*local_full_width=*/(ep_world > 1U && active_full_width()), pack, prefill_pos,
-                                       std::is_same_v<Tap, std::nullptr_t>);
+                                       std::is_same_v<Tap, std::nullptr_t>,
+                                       (l + 1U == cfg.n_layers) ? last_layer_mode : LastLayerMode::full);
             if constexpr (!std::is_same_v<Tap, std::nullptr_t>) tap(l);
         }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
@@ -17873,7 +17970,17 @@ struct NanoRunner {
 #ifndef __HIPCC__
         verifying_iu4 = false;
 #endif
-        head_norm_batch_device(T);
+        const bool slice_last_ok = (last_layer_mode != LastLayerMode::full) && cfg.n_layers > 0U &&
+            can_slice_last_layer(cfg.n_layers - 1U, T, save_gdp_snaps, multislot, multislot_verify2,
+                                 (ep_world > 1U && active_full_width()), pack,
+                                 std::is_same_v<Tap, std::nullptr_t>);
+        if (slice_last_ok && last_layer_mode == LastLayerMode::skip_tail) {
+            // Target-only non-final chunk: skip dead head norm.
+        } else if (slice_last_ok && last_layer_mode == LastLayerMode::tail_only && T > kLastLayerTailRows) {
+            head_norm_batch_device(kLastLayerTailRows, size_t(T - kLastLayerTailRows));
+        } else {
+            head_norm_batch_device(T);
+        }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         if (ep_active_seq && ep_active_seq->capturing) {
             DecodeGraph *g = ep_active_seq->cur_graph;
@@ -20682,6 +20789,7 @@ inline int run_main(int argc, char **argv) {
         if (!full_width_solo_compute)
             throw std::invalid_argument("Rotated head requires full-width weights");
         runner.init_rotated();
+        gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
     }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     const bool tp2_rot_half_target = runner.active_vocab_half() ||
@@ -20692,6 +20800,7 @@ inline int run_main(int argc, char **argv) {
         if (profile != "turbo" || concurrency != 1U || eff_head_fmt != HeadFmt::IU4 || use_external)
             throw std::invalid_argument("STRIX_NANO_TP2_ROT_HEAD=1 requires TURBO single-request IU4 TP2");
         runner.init_rotated_half();
+        gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
     }
 #endif
     if (!rotate_head) runner.init_iu4_greedy(profile, concurrency);
@@ -21382,7 +21491,11 @@ inline int run_main(int argc, char **argv) {
             runner.active_override_pos0 = pos;
             if (use_external && !runner.eagle->needs_anchor() && off + t == prompt.size()) runner.forward_eagle(t, runner.d_pos.p, false, &pos);
             else
-                runner.forward_batch_device(t, runner.d_pos.p, false, &pos);
+                runner.forward_batch_device(t, runner.d_pos.p, false, &pos,
+                    (!use_mtp && !use_external)
+                        ? ((off + t == prompt.size()) ? NanoRunner::LastLayerMode::tail_only
+                                                      : NanoRunner::LastLayerMode::skip_tail)
+                        : NanoRunner::LastLayerMode::full);
             runner.override_active = false;
             if (profile_prefill) {
                 gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
@@ -21461,7 +21574,11 @@ inline int run_main(int argc, char **argv) {
                                                      runner.stream));
                 gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &dpos, sizeof(unsigned),
                                                      STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-                runner.forward_batch_device(t, runner.d_pos.p, false, &dpos);
+                runner.forward_batch_device(t, runner.d_pos.p, false, &dpos,
+                    (!use_mtp && !use_external)
+                        ? ((off + t == dp.size()) ? NanoRunner::LastLayerMode::tail_only
+                                                  : NanoRunner::LastLayerMode::skip_tail)
+                        : NanoRunner::LastLayerMode::full);
                 if (use_mtp) runner.warm_mtp_chunk(dpos, t, mtp_pre_norm, mtp_h_first);
                 dpos += t;
             }
