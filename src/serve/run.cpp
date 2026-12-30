@@ -97,8 +97,8 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                     "  (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode, ring)\n"
                     "  --pair-mode auto|replica|split|disaggregate (native HIP route of every family: the engine's own\n"
                     "              ledger where it reads the option, the model's [multi_device] declaration otherwise)\n"
-                    "  (--pair|--cluster|--replicas) --replica URL ... (2..64) [--placement replica] [-- ROUTER_OPTIONS]\n"
-                    "              (route to two running workers through strix-router, e.g. -- --preset optimal)\n"
+                    "  [--pair|--cluster|--replicas] --replica URL ... (2..64) [--placement replica] [-- ROUTER_OPTIONS]\n"
+                    "              (auto-launches strix-router --preset optimal for 2+ replicas)\n"
                     "  Family options: --pair-form --pair-cut --pair-placement --pair-split-tail\n"
                     "                  --pair-receipt --pair-timing --pair-port --pair-mbps --pair-decode-batch\n"
                     "  --moe-topk off|N --moe-norm-scale none|eq4 (server-wide, default native, none)\n"
@@ -282,7 +282,8 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         }
         if (request.pair || !request.pair_replicas.empty()) {
             if (!rot_lut_request.empty()) throw std::invalid_argument("--rot-lut is a worker option");
-            if (!request.pair) throw std::invalid_argument("--replica requires --pair");
+            if (!request.pair && request.pair_replicas.size() < 2U)
+                throw std::invalid_argument("a single --replica is not supported; pass 2..64 --replica endpoints to launch strix-router, or omit --replica for direct single-node serving");
             if (request.moe_expansion.given()) throw std::invalid_argument("set MoE width when launching each worker");
             if (!request.vision.empty())
                 throw std::invalid_argument("--vision is a worker option: start each replica with it, not the pair router");
