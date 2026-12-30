@@ -21,7 +21,8 @@ struct Qwen35RotHead {
     static constexpr unsigned width = model::narrow<unsigned>(model_data::qwen3_8_27b::dims::hidden);
     static constexpr unsigned vocab = model::narrow<unsigned>(model_data::qwen3_8_27b::dims::vocab);
     static constexpr unsigned prefix = core::screen_head_rot::default_prefix_bits(width);
-    static constexpr unsigned max_rows = core::screen_head_rot::max_batch;
+    static constexpr unsigned max_rows = 4U;
+    static_assert(max_rows <= core::screen_head_rot::max_batch);
     static constexpr unsigned iu4_fmt = gguf::type_strix_iu4_g64;
 
     static_assert(width == 5120U && vocab == 248320U && prefix == 2048U);
