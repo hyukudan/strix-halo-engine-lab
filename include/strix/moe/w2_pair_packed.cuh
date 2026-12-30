@@ -77,27 +77,37 @@ STRIX_PAIR_DEVICE std::uint32_t load_four(const std::uint8_t* p) {
 #endif
 }
 
+// CUDA trades registers for more independent loads per warp.
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+inline constexpr bool batch_loads = true;
+#else
+inline constexpr bool batch_loads = false;
+#endif
+
 // Visit four lows before their highs, as in B17. Either scalar in a
 // live pair may still be zero.
-template<class Dot>
+template<bool Batched = batch_loads, class Dot>
 STRIX_PAIR_DEVICE void visit_four(const std::uint8_t* pair, unsigned width, unsigned nz, Dot& dot) {
+    constexpr unsigned batch = Batched ? 16 : 4;
     const unsigned pm = (nz | (nz >> 16)) & 0xffffU;
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #pragma unroll
 #endif
-    for (unsigned g = 0; g < 16; g += 4) {
-        std::uint32_t words[4];
+    for (unsigned g = 0; g < 16; g += batch) {
+        std::uint32_t words[batch];
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #pragma unroll
 #endif
-        for (unsigned i = 0; i < 4; ++i)
+        for (unsigned i = 0; i < batch; ++i)
             words[i] = (pm & (1U << (g+i))) ? load_four(pair + (g+i)*width) : 0U;
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #pragma unroll
 #endif
-        for (unsigned i = 0; i < 8; ++i) {
-            const unsigned t = g + i%4 + (i/4)*16;
-            if (nz & (1U << t)) dot.add(t, words[i%4] >> (4*(i/4)));
+        for (unsigned i = 0; i < 2*batch; ++i) {
+            const unsigned word = (i/8)*4 + i%4;
+            const unsigned high = (i/4)%2;
+            const unsigned t = g + word + high*16;
+            if (nz & (1U << t)) dot.add(t, words[word] >> (4*high));
         }
     }
 }
@@ -170,8 +180,30 @@ __device__ __forceinline__ void routed_four(const std::uint8_t* codes, const std
 #pragma unroll 1
     for (unsigned group = 0; group < Groups; ++group) {
         float sum[4]{};
-        for (unsigned b = threadIdx.x/32 + group*waves; b < blocks; b += Groups*waves) {
-            const float xl = x[32*b + lane];
+        constexpr unsigned stride = Groups*waves;
+        constexpr unsigned depth = 8;
+        const unsigned first = threadIdx.x/32 + group*waves;
+        float pending[depth];
+        if constexpr (batch_loads) {
+#pragma unroll
+            for (unsigned i = 0; i < depth; ++i) {
+                const unsigned b = first + i*stride;
+                pending[i] = b < blocks ? x[32*b + lane] : 0.f;
+            }
+        }
+        for (unsigned b = first; b < blocks; b += stride) {
+            float xl;
+            if constexpr (batch_loads) {
+                // Shift before the zero-mask skip. Only K > 4096 needs a refill.
+                xl = pending[0];
+#pragma unroll
+                for (unsigned i = 1; i < depth; ++i)
+                    pending[i-1] = pending[i];
+                const unsigned next = b + depth*stride;
+                pending[depth-1] = next < blocks ? x[32*next + lane] : 0.f;
+            } else {
+                xl = x[32*b + lane];
+            }
             const unsigned nz = Dot::vote(xl);
             if (!nz) continue;
             const auto scales = load_four(exps + (base+b)*width + row);

@@ -51,6 +51,9 @@ static_assert(moe::W2PairReader::count * 17ULL == memory_budget_bytes(1));
 static_assert(moe::W2PairReader::width == D && moe::W2PairReader::blocks == H / 32);
 
 constexpr bool routed_slots(unsigned rows, unsigned slots, bool replaced) {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    if (rows == 2 && slots == 2 * top_k) return true;
+#endif
     return single_row(rows, slots) ||
            (replaced && rows >= 2 && rows <= 6 && slots == rows * top_k);
 }
