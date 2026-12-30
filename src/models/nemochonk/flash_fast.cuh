@@ -2816,8 +2816,20 @@ private:
     std::vector<std::unique_ptr<rot_lut::device::RotLutResidentLayer>> rot_lut_slots_;
     unsigned n_compact_ = 0;
 
+    // Latch on the first release, even if a later layer fails to load.
+    bool originals_released_ = false;
+
+    void require_original_experts() const {
+        if (originals_released_)
+            throw std::logic_error("flash_fast: chunked prefill and batched verify/decode require original "
+                                   "experts. Restart with STRIX_F422_ROTLUT_REPLACE=0 or use forward_token.");
+    }
+
 public:
-    void load_rot_lut_experts(const std::vector<std::string> &layer_paths, unsigned max_top_k = kTopK) {
+    void load_rot_lut_experts(const std::vector<std::string> &layer_paths, unsigned max_top_k = kTopK,
+                              bool replace = false) {
+        if (graphs_captured_ || originals_released_)
+            throw std::logic_error("flash_fast: load RotLUT once before graph capture");
         if (layer_paths.size() < 36U)
             throw std::invalid_argument("flash_fast: load_rot_lut_experts requires 36 layer files");
         rot_lut_slots_.resize(36U);
@@ -2825,9 +2837,19 @@ public:
         for (unsigned s = 0; s < 36U; ++s) {
             auto rl = std::make_unique<rot_lut::device::RotLutResidentLayer>();
             rl->load_from_file(layer_paths[s], first_expert_, expert_count_, max_top_k);
+            if (rl->hidden() != kHidden || rl->latent() != kLatent)
+                throw std::invalid_argument("flash_fast: incompatible RotLUT dimensions in " + layer_paths[s]);
             total_bytes += rl->total_bytes();
             rot_lut_slots_[s] = std::move(rl);
+            if (replace) {
+                originals_released_ = true;
+                if (s < n_compact_)
+                    compact_slots_[s].reset();
+                else
+                    planar_slots_[s].reset();
+            }
         }
+        if (replace) expert_res_bytes_ = total_bytes;
         std::fprintf(stderr, "flash-fast rank %u/%u: loaded 36 opt-in rot-lut expert layers (%.3f GiB)\n",
                      rank_, world_, double(total_bytes) / (1024.0 * 1024.0 * 1024.0));
     }
@@ -4389,6 +4411,7 @@ private:
 
     template <class ExchangeBatchFn>
     void forward_prefill_chunk(std::span<const unsigned> tokens, ExchangeBatchFn &&exchange_batch) {
+        require_original_experts();
         if (tokens.empty()) return;
         if (tokens.size() > max_prefill_chunk)
             throw std::out_of_range("flash_fast: prefill chunk exceeds 8192 rows");
@@ -6049,6 +6072,7 @@ private:
 
     template <class ExchangeBatchFn>
     std::array<unsigned, 4> verify_batch(std::span<const unsigned> tokens, ExchangeBatchFn &&exchange_batch) {
+        require_original_experts();
         const auto vt0 = mtp_prof_en_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::array<unsigned, 4> truth{};
         if (tokens.empty() || tokens.size() > single_verify_bm_ || tokens.size() > truth.size())
@@ -6984,6 +7008,7 @@ private:
     std::array<unsigned, 16> forward_slots_batch(unsigned C, unsigned per_slot_bm,
                                                 std::span<const unsigned> tokens,
                                                 ExchangeBatchFn &&exchange_batch) {
+        require_original_experts();
         if (!C || C != slot_count_ || per_slot_bm != slot_rows_)
             throw std::invalid_argument("forward_slots_batch: invalid slot geometry");
         const unsigned BM = C * per_slot_bm;
