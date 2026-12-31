@@ -45,8 +45,23 @@ BLENDER_LAUNCH_FLAGS: Tuple[str, ...] = (
 
 DEFAULT_MAX_LOADS = 200
 DEFAULT_MAX_MEMORY_MB = 2048
+MAX_FRAME_BYTES = 8 * 1024 * 1024  # Includes the newline.
 DEFAULT_TIMEOUT_S = 30.0
 EVAL_AVAILABLE = False  # No native import/eval/export handler is bundled.
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("Non-finite JSON number")
+    return value
+
+
+def _parse_frame(line: str) -> Any:
+    if len(line.encode("utf-8")) > MAX_FRAME_BYTES:
+        raise ValueError("Frame too large")
+    # parse_float also catches overflow in otherwise valid numbers such as 1e999.
+    return json.loads(line, parse_constant=_finite_float, parse_float=_finite_float)
 
 
 def child_env(source=None):
@@ -374,24 +389,39 @@ class WorkerServer:
 
         Exits cleanly on stdin EOF or ``shutdown`` op.
         """
-        for raw_line in in_stream:
-            line = raw_line.strip()
-            if not line:
-                continue
+        while line := in_stream.readline(MAX_FRAME_BYTES + 1):
+            prior_state = self.state
             try:
-                req = json.loads(line)
-            except json.JSONDecodeError as exc:
+                if len(line) > MAX_FRAME_BYTES:
+                    # Discard the entire frame so its suffix cannot become a request.
+                    while line and not line.endswith("\n"):
+                        line = in_stream.readline(MAX_FRAME_BYTES)
+                    raise ValueError("Frame too large")
+                if not line.strip(" \t\r\n"):
+                    continue
+                req = _parse_frame(line)
+            except (ValueError, TypeError, RecursionError) as exc:
                 reply = _error_reply(
-                    None, self.state, 0.0, "bad_json", f"Invalid JSON request: {exc}", ""
+                    None, prior_state, 0.0, "bad_json", f"Invalid JSON request: {exc}", ""
                 )
             else:
                 if not isinstance(req, dict):
                     reply = _error_reply(
-                        None, self.state, 0.0, "bad_request", "Request must be a JSON object", ""
+                        None, prior_state, 0.0, "bad_request", "Request must be a JSON object", ""
                     )
                 else:
                     reply = self.handle_request(req)
-            out_stream.write(json.dumps(reply, separators=(",", ":")) + "\n")
+            try:
+                encoded = json.dumps(reply, separators=(",", ":"), allow_nan=False)
+            except (ValueError, TypeError, RecursionError):
+                # The handler may have mutated native state without a usable acknowledgement.
+                self._should_exit = True
+                failure = _error_reply(
+                    reply["id"] if type(reply["id"]) is int else None,
+                    prior_state, 0.0, "invalid_reply", "Cannot encode worker reply"
+                )
+                encoded = json.dumps(failure, separators=(",", ":"), allow_nan=False)
+            out_stream.write(encoded + "\n")
             out_stream.flush()
             if self._should_exit:
                 break
@@ -775,7 +805,7 @@ class WorkerClient:
             try:
                 proc.stdin.write(line)
                 proc.stdin.flush()
-                replies.put(proc.stdout.readline(8 * 1024 * 1024))
+                replies.put(proc.stdout.readline(MAX_FRAME_BYTES))
             except (OSError, ValueError):
                 replies.put(None)
 
@@ -792,8 +822,8 @@ class WorkerClient:
             raise WorkerCrashedError(f"Worker closed stdout while handling '{op}'")
 
         try:
-            reply = json.loads(raw_reply)
-        except (ValueError, RecursionError) as exc:
+            reply = _parse_frame(raw_reply)
+        except (ValueError, TypeError, RecursionError) as exc:
             raise WorkerCrashedError(
                 f"Worker emitted non-JSON line: {raw_reply[:256]!r} ({exc})"
             ) from exc
