@@ -227,7 +227,9 @@ class TestRunLoopCLI(unittest.TestCase):
         """run_loop must fail closed (exit 2) when worker returns unknown_op for eval."""
         fake_wc = mock.MagicMock()
 
-        def _fake_call(op: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        def _fake_call(op: str, args: Dict[str, Any] | None = None) -> Dict[str, Any]:
+            if op == "ping":
+                return {"ok": True, "result": {"eval_available": True}}
             if op in ("load", "set_controls"):
                 return {"id": 1, "ok": True, "state": {"digest": "abc"}, "ms": 1.0, "result": {}}
             if op == "eval":
@@ -244,6 +246,7 @@ class TestRunLoopCLI(unittest.TestCase):
 
         with (
             mock.patch.object(run_loop, "find_blender", return_value="blender"),
+            mock.patch.object(run_loop.worker, "EVAL_AVAILABLE", True),
             mock.patch.object(run_loop.worker, "WorkerClient", return_value=fake_wc),
         ):
             rc = run_loop.main(

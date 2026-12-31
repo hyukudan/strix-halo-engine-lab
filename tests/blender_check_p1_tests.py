@@ -13,7 +13,7 @@ Requires NO Blender and NO GPU. Tests:
      vertex/face indices, keeps top-3 worst failures, formats terms as
      [best, candidate], and includes sensitivity hints.
   5. Inner search repairs a synthetic perturbed quadratic objective with
-     memoization, runs T2 ONLY on the winner, enforces <= 8 controls, and
+     memoization, compares incumbent and finalist at T2, enforces <= 8 controls, and
      computes exact finite-difference sensitivity signs.
   6. Outer loop stops after 2 non-accepts, rejects bad LLM calls safely,
      restores best state on reject, handles finish -> fresh-process certification,
@@ -284,12 +284,14 @@ class TestInnerSearch(unittest.TestCase):
         def eval_fn(ctrl: Dict[str, float], tier: str) -> Dict[str, Any]:
             tier_calls[tier] += 1
             score = sum((ctrl[k] - target[k]) ** 2 for k in target)
-            return {"ok": True, "score": score, "terms": {"quad": score}, "violations": []}
+            return {"ok": True, "complete": True, "score": score, "terms": {"quad": score}, "violations": []}
 
         cache = search.EvalCache(names=("a", "b", "c"))
+        start = {"a": -5.0, "b": 6.0, "c": -4.0}
+        cache.evaluate(start, "T0", eval_fn)
         res = search.pattern_search(
             specs,
-            {"a": -5.0, "b": 6.0, "c": -4.0},
+            start,
             eval_fn,
             max_evals=60,
             step_schedule=(4, 2, 1),
@@ -300,7 +302,7 @@ class TestInnerSearch(unittest.TestCase):
         self.assertTrue(res.improved)
         self.assertEqual(res.best_score, 0.0)
         self.assertEqual(res.best_controls, target)
-        self.assertEqual(tier_calls["T2"], 1, "T2 must run ONLY once on the winner")
+        self.assertEqual(tier_calls["T2"], 2, "T2 must compare the incumbent and best finalist")
         self.assertLessEqual(tier_calls["T1"], 3)
         self.assertGreater(res.cache_stats["hits"], 0)
 
@@ -336,7 +338,7 @@ class TestOuterLoop(unittest.TestCase):
         def eval_fn(ctrl: Dict[str, float], tier: str) -> Dict[str, Any]:
             # Already optimal at x=0; any move worsens score
             score = ctrl["x"] ** 2
-            return {"ok": True, "score": score, "terms": {"x2": score}, "violations": []}
+            return {"ok": True, "complete": True, "score": score, "terms": {"x2": score}, "violations": []}
 
         replies = [
             json.dumps({"op": "step_controls", "edits": [{"control": "x", "step": 2}]}),  # worse -> reject #1
@@ -384,7 +386,7 @@ class TestOuterLoop(unittest.TestCase):
 
         def eval_fn(ctrl: Dict[str, float], tier: str) -> Dict[str, Any]:
             score = sum((ctrl[k] - target[k]) ** 2 for k in target)
-            return {"ok": True, "score": score, "terms": {"fit": score}, "violations": []}
+            return {"ok": True, "complete": True, "score": score, "terms": {"fit": score}, "violations": []}
 
         ops = [
             {"op": "optimize", "controls": ["a", "b"], "goal": "eyes", "effort": "high"},
@@ -420,7 +422,7 @@ class TestWorkerProtocol(unittest.TestCase):
         return [sys.executable, script, "--serve", *(extra_args or [])]
 
     def test_worker_ping_load_stale_state_and_recycle(self) -> None:
-        with worker.WorkerClient(cmd=self._worker_cmd(["--max-loads", "2"]), max_loads=2, timeout_s=5.0) as w:
+        with worker.WorkerClient(cmd=self._worker_cmd(["--test-stub", "--max-loads", "2"]), max_loads=2, timeout_s=5.0) as w:
             r_ping = w.call("ping")
             self.assertTrue(r_ping["ok"])
             first_pid = r_ping["result"]["pid"]

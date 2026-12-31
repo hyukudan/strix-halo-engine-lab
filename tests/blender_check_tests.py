@@ -189,9 +189,9 @@ class TestChecksAndFixtures(unittest.TestCase):
             f"clean fixture had unexpected violations: {report['violations']}",
         )
 
-    def _assert_defect(self, key: str, *expected: tuple[str, str, str | None]) -> dict:
+    def _assert_defect(self, key: str, *expected: tuple[str, str, str | None], complete: bool = True) -> dict:
         report = self._eval(key)
-        self.assertTrue(report["complete"])
+        self.assertEqual(report["complete"], complete)
         self.assertCountEqual(
             [(v["code"], v["region"], v["morph"]) for v in report["violations"]],
             expected,
@@ -199,7 +199,7 @@ class TestChecksAndFixtures(unittest.TestCase):
         return report
 
     def test_defect_hole(self) -> None:
-        self._assert_defect("defect_hole", ("boundary_edges", "head", None))
+        self._assert_defect("defect_hole", ("boundary_edges", "head", None), ("open_shell", "head", None))
 
     def test_defect_local_flip(self) -> None:
         self._assert_defect(
@@ -215,13 +215,16 @@ class TestChecksAndFixtures(unittest.TestCase):
             ("inverted_shell", "eyeball_L", None),
             ("normal_mismatch", "eyeball_L", None),
             ("uv_flipped", "eyeball_L", None),
-            *[("contact_penetration", "eyelid_L/eyeball_L", "blink")] * 5,
+            ("contact_prerequisite", "eyelid_L/eyeball_L", "blink"),
+            complete=False,
         )
 
     def test_defect_degenerate(self) -> None:
         self._assert_defect(
             "defect_degenerate",
             ("degenerate_tri", "head", None),
+            ("collapsed_face", "head", None),
+            ("open_shell", "head", None),
             ("boundary_edges", "head", None),
             ("non_manifold_edges", "head", None),
         )
@@ -237,7 +240,9 @@ class TestChecksAndFixtures(unittest.TestCase):
 
     def test_defect_blink_contact(self) -> None:
         r = self._assert_defect(
-            "defect_blink_contact", *[("contact_penetration", "eyelid_L/eyeball_L", "blink")] * 3,
+            "defect_blink_contact",
+            *[("contact_intersection", "eyelid_L/eyeball_L", "blink")] * 3,
+            *[("contact_penetration", "eyelid_L/eyeball_L", "blink")] * 3,
         )
         contact = r["metrics"]["contacts"]["eyelid_L/eyeball_L"]
         self.assertIsNotNone(contact["first_fail"])
@@ -335,7 +340,7 @@ class TestGate(unittest.TestCase):
         cand = self._rep(terms={"a": {"value": 1.995, "basis": "observed"}})
         res = gate.decide(base, base, cand, {"min_gain": 0.01})
         self.assertEqual(res["decision"], "reject")
-        self.assertCountEqual(res["reasons"], ["insufficient_gain:0.005000<0.010000"])
+        self.assertCountEqual(res["reasons"], ["insufficient_gain:0.005000"])
         self.assertFalse(res["lines"]["material"])
 
     def test_reject_trade_beyond_tolerance(self) -> None:
@@ -365,7 +370,7 @@ class TestGate(unittest.TestCase):
         )
         res = gate.decide(base, base, cand, {"min_gain": 0.1, "required_checks": ["geometry", "contact_pairs"]})
         self.assertEqual(res["decision"], "reject")
-        self.assertCountEqual(res["reasons"], ["incomplete_evaluation", "check_not_ok:contact_pairs=not_run", "check_not_run:contact_pairs"])
+        self.assertCountEqual(res["reasons"], ["incomplete_evaluation:candidate", "check_not_ok:candidate:contact_pairs"])
         self.assertFalse(res["lines"]["complete"])
 
     def test_estimated_alone_cannot_accept(self) -> None:
@@ -391,7 +396,7 @@ class TestGate(unittest.TestCase):
         )
         res = gate.decide(base, base, cand, {"min_gain": 0.01, "trade_tol": 0.05})
         self.assertEqual(res["decision"], "reject")
-        self.assertCountEqual(res["reasons"], ["insufficient_gain:-0.200000<0.010000", "trade_exceeded:1"])
+        self.assertCountEqual(res["reasons"], ["insufficient_gain:-0.200000", "trade_exceeded:1"])
         self.assertFalse(res["lines"]["material"])
         self.assertFalse(res["lines"]["no_trade"])
 

@@ -170,7 +170,7 @@ class LoopTests(unittest.TestCase):
             OPT,
             max_turns=1,
             job_budgets={"max_evals_per_turn": 10},
-            evaluate=lambda vec, _: {"ok": True, "score": abs(4 - vec["x"])},
+            evaluate=lambda vec, _: {"ok": True, "complete": True, "score": abs(4 - vec["x"])},
         )
         self.assertLessEqual(len(self.evals), 10)
         self.assertEqual(len(self.evals), sum(result.work[k] for k in ("T0", "T1", "T2")))
@@ -181,7 +181,7 @@ class LoopTests(unittest.TestCase):
 
     def test_failed_t2_cannot_win(self):
         def evaluate(vec, tier):
-            return {"ok": tier != "T2" or vec["x"] == 0, "score": abs(4 - vec["x"])}
+            return {"ok": tier != "T2" or vec["x"] == 0, "complete": True, "score": abs(4 - vec["x"])}
 
         result = self.run_ops(OPT, evaluate=evaluate, max_turns=1)
         self.assertGreater(result.work["T2"], 1)

@@ -1637,6 +1637,8 @@ def evaluate_asset(
             if cam.get("held_out") and not include_held_out:
                 continue
             for key in ("position", "target", "up"):
+                if key not in cam:
+                    raise ValueError(f"missing camera {key}")
                 cam[key] = rotation @ np.asarray(cam[key])
             _camera_basis(cam)
             uncertainty = float(ref.get("uncertainty_px", 1.0))

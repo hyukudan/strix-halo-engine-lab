@@ -141,7 +141,7 @@ class ShellTests(unittest.TestCase):
         a, b = self.extract(), self.extract()
         b.name = b.region = "other"
         job = {
-            "contact_pairs": [{"name": "hit", "region_a": "jaw", "region_b": "other", "morph_name": "open"}]
+            "contact_pairs": [{"name": "hit", "region_a": "jaw", "region_b": "other", "mode": "intersection", "morph_name": "open"}]
         }
         self.assertFalse(cli._evaluate([a, b], job)["complete"])
         a.morphs["open"] = np.zeros_like(a.vertices)
