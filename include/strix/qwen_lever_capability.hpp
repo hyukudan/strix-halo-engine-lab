@@ -524,15 +524,14 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
             a8_miss, "a8-gate-up");
         if (!layers.q4k_with_q5k_down_layers.empty() || !layers.q4k_with_q6k_down_layers.empty() ||
             !layers.q5k_with_q6k_down_layers.empty()) {
-            c.a8_k_down_inventory = " layers 12/12/13=" + std::to_string(layers.q4k_with_q5k_down_layers.size()) +
+            c.a8_k_down_inventory = " a8-k-down-inventory[12/12/13=" + std::to_string(layers.q4k_with_q5k_down_layers.size()) +
                 " 12/12/14=" + std::to_string(layers.q4k_with_q6k_down_layers.size()) +
-                " 13/13/14=" + std::to_string(layers.q5k_with_q6k_down_layers.size());
+                " 13/13/14=" + std::to_string(layers.q5k_with_q6k_down_layers.size()) + "]";
         }
         // Q6_K down is inventory-only. Preserve the pre-classification capability refusal.
-        if (!layers.q4k_with_q6k_down_layers.empty() || !layers.q5k_with_q6k_down_layers.empty()) {
-            c.a8_gate_up = false;
-            a8_miss = "a8-gate-up: Q6_K down has no grouped A8 route";
-        }
+        if (c.a8_gate_up)
+            c.a8_gate_up = detail::admits([&] { moe_q4k_a8::validate_gate_up_manifest(layers); },
+                a8_miss, "a8-gate-up");
         c.a8_q51_down = c.a8_gate_up && detail::admits([&] {
             if (layers.q4k_with_q51_down_layers.empty()) throw std::invalid_argument("no Q4_K layer with Q5_1 down");
             moe_q4k_a8::validate_slot_parallel_manifest(model, layers, true);
