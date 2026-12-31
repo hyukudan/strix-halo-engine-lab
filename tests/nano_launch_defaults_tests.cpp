@@ -8,6 +8,21 @@
 using namespace strix::nemochonk::nano_launch;
 
 static_assert([] {
+    for (unsigned t = 8; t <= 17; ++t) {
+        const unsigned slots = t * 16U;
+        if (hip_single_dedup256(t, 16, 256, true, t, slots, slots, 4 * slots) !=
+            (t >= 9 && t <= 16)) return false;
+    }
+    return hip_single_dedup256(9, 10, 512, true, 9, 90, 90, 360) &&
+           !hip_single_dedup256(9, 17, 512, true, 9, 640, 640, 6400) &&
+           !hip_single_dedup256(16, 16, 256, false, 16, 256, 256, 1024) &&
+           !hip_single_dedup256(16, 16, 256, true, 15, 256, 256, 1024) &&
+           !hip_single_dedup256(16, 16, 256, true, 16, 255, 256, 1024) &&
+           !hip_single_dedup256(16, 16, 256, true, 16, 256, 255, 1024) &&
+           !hip_single_dedup256(16, 16, 256, true, 16, 256, 256, 1023);
+}());
+
+static_assert([] {
     for (unsigned t = 4; t <= 8; ++t) {
         const unsigned slots = t * 16U;
         if (hip_dense_bm8(t) != (t == 5 || t == 7 || t == 8)) return false;

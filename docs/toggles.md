@@ -366,6 +366,10 @@ and restart to restore the incumbent. Neither path is qualified for EXACT.
   execution and extra scratch. Stderr reports FNV-1a hashes and the first
   differing byte (-1 for equality) in sorted Up and Down outputs. A Down
   difference isolates Down only when Up matches. Exclude these runs from timing.
+- `STRIX_NANO_MOE_DEDUP256_T16=1` opts single-slot HIP B17 batches of 9–16
+  rows into Q8_1 dedup256 when MoE Q8_1 is enabled. This experimental
+  arithmetic differs from grouped regw. Unset or set to `0` before startup
+  to restore grouped dispatch. Device qualification is pending.
 - `STRIX_NANO_MOE_REGW=1` selects register-weight B17 up and down ahead
   of VAR16 on single-rank gfx1151 wave32 prefill with both widths divisible
   by 256 and at most 65535 routed slots. Other layouts keep their dispatch.

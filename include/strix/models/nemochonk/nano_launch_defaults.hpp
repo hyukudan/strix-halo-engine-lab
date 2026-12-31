@@ -64,6 +64,16 @@ constexpr bool hip_single_dedup128(unsigned rows, unsigned top_k, unsigned exper
     return slots <= router_slots && slots <= unique_ids && 2U * slots <= mask_words;
 }
 
+constexpr unsigned dedup256_rows = 16U;
+constexpr bool hip_single_dedup256(unsigned rows, unsigned top_k, unsigned experts, bool wave32,
+                                   std::size_t row_capacity, std::size_t router_slots,
+                                   std::size_t unique_ids, std::size_t mask_words) {
+    if (!wave32 || rows <= dedup128_rows || rows > dedup256_rows || rows > row_capacity ||
+        !top_k || top_k > experts || top_k > 16U) return false;
+    const unsigned slots = rows * top_k;
+    return slots <= router_slots && slots <= unique_ids && 4U * slots <= mask_words;
+}
+
 // Six has its own tile. Five and seven use compact X/Y with masked BM8.
 constexpr bool hip_dense_bm8(unsigned remaining) {
     return remaining >= 8U || remaining == 5U || remaining == 7U;
