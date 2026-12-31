@@ -1198,6 +1198,11 @@ void q8_0_split_a8_gemm_kernel(
         static_assert(BM * BN * sizeof(std::uint16_t) <= split_smem_bytes<BM, BN, Stages>());
         __syncthreads();
         auto* tile = reinterpret_cast<std::uint16_t*>(smem_buf);
+        // Spread eight MMA rows across disjoint four-bank groups, keeping BF16 halves paired.
+        const auto tile_index = [](unsigned row, unsigned col) {
+            const unsigned pair = (col >> 1U) ^ ((row & 7U) << 2U);
+            return row * BN + pair * 2U + (col & 1U);
+        };
 #pragma unroll
         for (unsigned mt = 0; mt < kMTiles; ++mt) {
 #pragma unroll
@@ -1207,7 +1212,7 @@ void q8_0_split_a8_gemm_kernel(
 #pragma unroll
                 for (unsigned j = 0; j < 4; ++j) {
                     const float v = numeric::round_to_bf16(acc[mt][nt][j]);
-                    tile[(row + (j >> 1U) * 8U) * BN + col + (j & 1U)] =
+                    tile[tile_index(row + (j >> 1U) * 8U, col + (j & 1U))] =
                         static_cast<std::uint16_t>(__float_as_uint(v) >> 16U);
                 }
             }
@@ -1218,7 +1223,7 @@ void q8_0_split_a8_gemm_kernel(
             const unsigned col = o0 + i % BN;
             if (row >= rows || col >= count) continue;
             const std::size_t idx = static_cast<std::size_t>(row) * count + col;
-            const float v = __uint_as_float(static_cast<unsigned>(tile[i]) << 16U);
+            const float v = __uint_as_float(static_cast<unsigned>(tile[tile_index(i / BN, i % BN)]) << 16U);
             const float val = ::strix::ops::glu::sigmoid_gate<::strix::ops::glu::DeclaredExp,
                 ::strix::ops::glu::Round::bf16>(v, gated.gate[idx]);
             detail::store_a8_group(val, gated.codes, gated.deltas, nullptr, idx / 32U, lane);

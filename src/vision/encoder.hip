@@ -811,10 +811,10 @@ struct StoragePolicy : BidirPolicy<D, DP, Terms> {
     __host__ __device__ static mask::Range key_range(const Args& a) { return mask::all_keys(a.n); }
 };
 
-// One-term D=80 only. Double the number of independent 16-query waves sharing K/V.
+// One-term DP=80. Keep the logical D while doubling the 16-query waves sharing K/V.
 // Both key layouts retain their per-wave mask and ascending 16-key reduction order.
-template <template <unsigned, unsigned, unsigned> class Policy>
-struct WideAttention80 : Policy<80, 80, 1> {
+template <template <unsigned, unsigned, unsigned> class Policy, unsigned D>
+struct WideAttention80 : Policy<D, 80, 1> {
     using Shape = attn_core::dense::Shape<80, 1, 1, 128>;
     static_assert(Shape::threads == 256 && Shape::per_thread == 1 && Shape::lds_bytes == 15616);
     static constexpr unsigned kWavesPerEu =
@@ -1224,6 +1224,16 @@ struct Encoder::Impl {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, norm_kernel<Out>, dim3(rows), dim3(256), 0, stream, x, pitch, y, pitch, cfg.width, w.as<const float>(),
                            b.as<const float>(), cfg.eps, layer);
     }
+    template <template <unsigned, unsigned, unsigned> class Policy, unsigned D, unsigned Terms>
+    void attention_dp80(const AttnArgs& slice) const {
+        if constexpr (Terms == 1) {
+            if (wide_attention_80) {
+                attn_core::dense::launch<WideAttention80<Policy, D>>(slice, slice.heads, stream);
+                return;
+            }
+        }
+        attn_core::dense::launch<Policy<D, 80, Terms>>(slice, slice.heads, stream);
+    }
     template <template <unsigned, unsigned, unsigned> class Policy, unsigned Terms> void attention_terms(const AttnArgs& a, unsigned d) const {
         static_assert(Policy<64, 64, Terms>::Shape::positions <= 128U && 128U % Policy<64, 64, Terms>::Shape::positions == 0U);
         static_assert(Policy<72, 80, Terms>::Shape::positions <= 128U && 128U % Policy<72, 80, Terms>::Shape::positions == 0U);
@@ -1233,16 +1243,8 @@ struct Encoder::Impl {
         const auto dispatch = [&](const AttnArgs& slice) {
             switch (d) {
             case 64: attn_core::dense::launch<Policy<64, 64, Terms>>(slice, slice.heads, stream); break;
-            case 72: attn_core::dense::launch<Policy<72, 80, Terms>>(slice, slice.heads, stream); break;
-            case 80:
-                if constexpr (Terms == 1) {
-                    if (wide_attention_80) {
-                        attn_core::dense::launch<WideAttention80<Policy>>(slice, slice.heads, stream);
-                        break;
-                    }
-                }
-                attn_core::dense::launch<Policy<80, 80, Terms>>(slice, slice.heads, stream);
-                break;
+            case 72: attention_dp80<Policy, 72, Terms>(slice); break;
+            case 80: attention_dp80<Policy, 80, Terms>(slice); break;
             case 96: attn_core::dense::launch<Policy<96, 96, Terms>>(slice, slice.heads, stream); break;
             case 128: attn_core::dense::launch<Policy<128, 128, Terms>>(slice, slice.heads, stream); break;
             default: throw std::invalid_argument("vision encoder: head dimension");
