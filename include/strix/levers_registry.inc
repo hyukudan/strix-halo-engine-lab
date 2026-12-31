@@ -691,6 +691,7 @@
 {"STRIX_F422_REPLICATE_SHARED", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_F422_ROTLUT_IMMA", "text", "site", "unclassified", ""},
 {"STRIX_F422_ROTLUT_REPLACE", "flag", "off", "unclassified", ""},
+{"STRIX_F422_ROUTER_BF16", "text", "off", "fast", ""},
 {"STRIX_F422_SH_OVERLAP", "integer", "site", "unclassified", ""},
 {"STRIX_F422_SMALLM_TILES", "flag", "on", "unclassified", "docs/toggles.md"},
 {"STRIX_F422_TS_1PASS", "text", "on", "unclassified", ""},

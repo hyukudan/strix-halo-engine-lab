@@ -42,6 +42,8 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 
 # Site policies with explicit evidence in prose. A class describes the controlled route; it grants no admission.
 SITE_TIERS = {
+    # NemoChonk CUDA dense_iu4: keep MoE router gate weights in BF16 to avoid route flips (~0.14 GiB). Default off.
+    "STRIX_F422_ROUTER_BF16": "fast",
     "STRIX_DIST_GPU_SLIDING_WINDOW": "exact",
     "STRIX_SINGLE_DRAIN_GREEDY": "exact",
     # Qwen HIP dense16 rescoring changes reduction order. CLI and window gates are pending.

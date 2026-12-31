@@ -3113,6 +3113,7 @@ class FlashFastCudaRunner {
     DevBuf<__nv_bfloat16> d_dense_w_bf16_;
     bool dense_iu4_ = false;
     bool head_iu4_ = false;
+    bool router_bf16_ = false;
     unsigned dsa_layers_ = 0;
 
     // Host read helpers
@@ -3144,7 +3145,8 @@ class FlashFastCudaRunner {
         dst.upload(vec.data(), vec.size(), stream_);
     }
 
-    Bf16Mat load_bf16(const std::string &key, unsigned rows, unsigned cols, bool is_head = false) {
+    Bf16Mat load_bf16(const std::string &key, unsigned rows, unsigned cols, bool is_head = false,
+                      bool force_bf16 = false) {
         auto &t = w_.require(key, {rows, cols}, "BF16");
         const std::size_t n = std::size_t(rows) * cols;
         const std::size_t nbytes = n * sizeof(std::uint16_t);
@@ -3155,7 +3157,7 @@ class FlashFastCudaRunner {
         Bf16Mat mat;
         mat.rows = rows;
         mat.cols = cols;
-        const bool use_iu4 = (is_head ? head_iu4_ : dense_iu4_) && (cols % kIu4Group == 0U);
+        const bool use_iu4 = !force_bf16 && (is_head ? head_iu4_ : dense_iu4_) && (cols % kIu4Group == 0U);
         if (use_iu4) {
             const std::size_t n_grp = n / kIu4Group;
             d_stage_bf16_.ensure(n);
@@ -3377,7 +3379,7 @@ class FlashFastCudaRunner {
 
     void load_moe(const std::string &p, unsigned slot, bool is_mtp, CudaMoE &m) {
         m.slot = slot;
-        m.gate = load_bf16(p + "gate.weight", kExperts, kD);
+        m.gate = load_bf16(p + "gate.weight", kExperts, kD, false, router_bf16_);
         m.down_proj = load_bf16(p + "routed_expert_down_proj.weight", kLatent, kD);
         m.up_proj = load_bf16(p + "routed_expert_up_proj.weight", kD, kLatent);
         m.shared_w1 = load_bf16(p + "shared_experts.w1.weight", kHidden, kD);
@@ -4582,6 +4584,9 @@ class FlashFastCudaRunner {
         cublas_check(cublasSetStream(cublas_, stream_), "cublasSetStream");
         cublas_check(cublasSetMathMode(cublas_, CUBLAS_DEFAULT_MATH), "cublasSetMathMode");
         dense_iu4_ = resolve_iu4("STRIX_F422_DENSE_FMT", dense_fmt, false);
+        router_bf16_ = strix::envcfg::strict_flag("STRIX_F422_ROUTER_BF16", false);
+        if (router_bf16_ && dense_iu4_)
+            std::cerr << "[flash-cuda] STRIX_F422_ROUTER_BF16=1: keeping MoE router gate weights in BF16\n";
         const bool head_inherited = (head_fmt.empty() || head_fmt == "auto") &&
                                     !(strix::envcfg::lookup_unrecorded("STRIX_F422_HEAD_FMT") && *strix::envcfg::lookup_unrecorded("STRIX_F422_HEAD_FMT"));
         head_iu4_ = resolve_iu4("STRIX_F422_HEAD_FMT",
