@@ -4724,7 +4724,10 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
         (first.value_heads * 2U) % (GatesO * GatesS) == 0U && input_stride % 8U == 0U &&
         reinterpret_cast<std::uintptr_t>(first.input.address) % 16U == 0U;
     constexpr unsigned QGatesO = 1U, QGatesW = 8U, QGatesRC = 4U, QGatesRB = 64U;
-    const bool qpf2k_gates = !q8_gates && (qpf2k & 2U) && first.hidden == 2560U && count % QGatesRB == 0U &&
+    // Keep 2048 opt-in pending device parity. Eight steps per chain, same 256-leaf reduction.
+    static const bool gates_2048 = strix::envcfg::flag("STRIX_QPF2K_GDN_GATES_2048", false);
+    const bool qpf2k_gates = !q8_gates && (qpf2k & 2U) &&
+        (first.hidden == 2560U || (first.hidden == 2048U && gates_2048)) && count % QGatesRB == 0U &&
         (first.value_heads * 2U) % (QGatesO * QGatesW) == 0U && input_stride % 8U == 0U &&
         reinterpret_cast<std::uintptr_t>(first.input.address) % 16U == 0U;
     // STRIX_QPF2K_GDN_GATES_BATCH=1: the same kernel with Sched bit 4 (dt/a preloaded, transforms across lanes).
@@ -4744,24 +4747,26 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
              reinterpret_cast<const void*>(first.tensors.a.runtime->address), small_weight_kind(first.tensors.a.manifest->ggml_type),
              first.value_heads, 0U},
             count, stream);
-    else if (qpf2k_gates && gates_batch)
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_gdn::gdn_qpf2k_gates_kernel<QGatesO, QGatesW, QGatesRC, QGatesRB, 2560U, 4U>),
-            dim3(first.value_heads * 2U / (QGatesO * QGatesW), count / QGatesRB), dim3(QGatesW * 32U), 0, stream,
-            reinterpret_cast<const std::uint16_t*>(first.input.address), input_stride,
-            reinterpret_cast<const float*>(first.tensors.beta.runtime->address),
-            reinterpret_cast<const float*>(first.tensors.alpha.runtime->address), strided,
-            reinterpret_cast<const void*>(first.tensors.dt.runtime->address), small_weight_kind(first.tensors.dt.manifest->ggml_type),
-            reinterpret_cast<const void*>(first.tensors.a.runtime->address), small_weight_kind(first.tensors.a.manifest->ggml_type),
-            first.value_heads);
-    else if (qpf2k_gates)
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_gdn::gdn_qpf2k_gates_kernel<QGatesO, QGatesW, QGatesRC, QGatesRB>),
-            dim3(first.value_heads * 2U / (QGatesO * QGatesW), count / QGatesRB), dim3(QGatesW * 32U), 0, stream,
-            reinterpret_cast<const std::uint16_t*>(first.input.address), input_stride,
-            reinterpret_cast<const float*>(first.tensors.beta.runtime->address),
-            reinterpret_cast<const float*>(first.tensors.alpha.runtime->address), strided,
-            reinterpret_cast<const void*>(first.tensors.dt.runtime->address), small_weight_kind(first.tensors.dt.manifest->ggml_type),
-            reinterpret_cast<const void*>(first.tensors.a.runtime->address), small_weight_kind(first.tensors.a.manifest->ggml_type),
-            first.value_heads);
+    else if (qpf2k_gates) {
+        const auto launch = [&]<unsigned Width, unsigned Sched>() {
+            static_assert(QGatesW * 32U == kProjectionThreads);
+            static_assert(QGatesRC * Width * sizeof(float) <= 40U * 1024U);  // incumbent LDS footprint
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_gdn::gdn_qpf2k_gates_kernel<QGatesO, QGatesW, QGatesRC, QGatesRB, Width, Sched>),
+                dim3(first.value_heads * 2U / (QGatesO * QGatesW), count / QGatesRB), dim3(QGatesW * 32U), 0, stream,
+                reinterpret_cast<const std::uint16_t*>(first.input.address), input_stride,
+                reinterpret_cast<const float*>(first.tensors.beta.runtime->address),
+                reinterpret_cast<const float*>(first.tensors.alpha.runtime->address), strided,
+                reinterpret_cast<const void*>(first.tensors.dt.runtime->address), small_weight_kind(first.tensors.dt.manifest->ggml_type),
+                reinterpret_cast<const void*>(first.tensors.a.runtime->address), small_weight_kind(first.tensors.a.manifest->ggml_type),
+                first.value_heads);
+        };
+        const auto dispatch = [&]<unsigned Width>() {
+            if (gates_batch) launch.template operator()<Width, 4U>();
+            else launch.template operator()<Width, 0U>();
+        };
+        if (first.hidden == 2048U) dispatch.template operator()<2048U>();
+        else dispatch.template operator()<2560U>();
+    }
     if (gates_f16) qpf2k_gdn_witness("gates f16_dense_tall (FAST gdn_gates_f16)", count);
     else if (qpf2k_gates) qpf2k_gdn_witness(gates_batch ? "gates gdn_qpf2k_gates_kernel<1,8,4,64,batch>" : "gates gdn_qpf2k_gates_kernel<1,8,4,64>", count);
     else if (q8_gates) enqueue_gdn_prefill_q8_gates(tiles, strided, config, stream, true);

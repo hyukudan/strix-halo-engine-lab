@@ -2404,6 +2404,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_GDN_CORE16_RASTER` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_GDN_CORE_PAIRWISE` | flag | off | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
 | `STRIX_QPF2K_GDN_FP16_CHUNK` | text | site | fast | `docs/engine/kernels/gdn-fp16-chunk.md` |
+| `STRIX_QPF2K_GDN_GATES_2048` | flag | off | unclassified | `docs/engine/prefill/known-input-windows.md` |
 | `STRIX_QPF2K_GDN_GATES_BATCH` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_GDN_KR_G` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_GDN_KR_OPT` | text | site | unclassified | **UNDOCUMENTED** |
