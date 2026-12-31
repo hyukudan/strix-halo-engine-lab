@@ -140,4 +140,23 @@ constexpr unsigned long long readahead_lead_blocks(const ReadaheadGrid& g, unsig
     return n;
 }
 
+// Uniform routed GEMV blocks: x walks output rows, y selects the slot.
+// Every block consumes the same bytes, so the longest prefix is a division.
+constexpr unsigned routed_lead_blocks(unsigned blocks_per_slot, unsigned slots, unsigned block_bytes,
+                                      unsigned cache_bytes) {
+    if (!block_bytes) return 0;
+    const auto blocks = static_cast<unsigned long long>(blocks_per_slot) * slots;
+    const auto limit = readahead_budget(~0ULL, cache_bytes) / block_bytes;
+    return static_cast<unsigned>(blocks < limit ? blocks : limit);
+}
+
+// Word interval covered by complete lines inside a dword-aligned contiguous tile.
+struct WholeLines { unsigned begin, end; };
+STRIX_DECODE_HD constexpr WholeLines whole_lines(unsigned base_word, unsigned words, unsigned line_words) {
+    if (!line_words) return {};
+    const unsigned skip = (line_words - base_word % line_words) % line_words;
+    if (skip >= words) return {};
+    return {skip, skip + (words - skip) / line_words * line_words};
+}
+
 }  // namespace strix::decode

@@ -38,6 +38,8 @@
 #include "strix/q6p_registry.hpp"
 #include "strix/hip_rot_lut_binding.hpp"
 #include "strix/hip/legacy_launch.hpp"
+#include "hip/core/step_reader.hpp"
+#include "core/streaming_weight_load.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 #include "core/gemv_tree.hpp"
@@ -1979,6 +1981,16 @@ __global__ void q51_grouped_virtual256_down_probe_kernel(const float* intermedia
     if(lane==0U) accumulation[out]=current;
 }
 
+constexpr unsigned kSlotRows = kThreads / 32U;
+constexpr unsigned kSlotWidth = 512U;
+constexpr unsigned kSlotBytes = kSlotRows * (kSlotWidth / 32U) * sizeof(Q51Block);
+
+bool slot_line_shape(const void* weights, unsigned width, unsigned rows) {
+    return width == kSlotWidth && rows % kSlotRows == 0U &&
+        reinterpret_cast<std::uintptr_t>(weights) % 4U == 0U &&
+        hip::arch::target_from_name(hip::arch::detail::current_device_caps().arch) == hip::arch::Target::Gfx1151;
+}
+
 // Each complete wave owns exactly the incumbent's eight virtual leaves for
 // one (slot, output). Store the unweighted dot without arithmetic conversion.
 // Ahead > 0 (STRIX_MOE_WAVE_AHEAD, launch admits intermediate_size % 256 == 0): the shared loads-ahead trait of the
@@ -1986,7 +1998,7 @@ __global__ void q51_grouped_virtual256_down_probe_kernel(const float* intermedia
 // activations of Ahead whole chunks, then applies them chunk by chunk: the same leaf -> feature map, the same
 // `a * (d * code + m)` per leaf in ascending chunk order and the same tree, so the same bits. Ahead = 0 keeps the
 // per-feature load_weight<q5_1> loop (one load group and one wait per leaf).
-template <unsigned Ahead>
+template <unsigned Ahead, bool StreamLines = false>
 __global__ void q51_slot_parallel_dot_kernel(const float* intermediates,
     const std::uint32_t* routes,const void* weights,
     std::uint32_t intermediate_size,std::uint32_t hidden_size,std::uint32_t experts,
@@ -1999,7 +2011,16 @@ __global__ void q51_slot_parallel_dot_kernel(const float* intermediates,
     const auto slot=static_cast<std::uint32_t>(blockIdx.y);
     const auto expert=routes[slot];
     if(expert>=experts) return;
-    const auto row=static_cast<std::uint64_t>(expert)*hidden_size+out;
+    auto row=static_cast<std::uint64_t>(expert)*hidden_size+out;
+    // Admission requires full blocks, so every early exit above is block-uniform.
+    if constexpr (StreamLines) {
+        __shared__ std::uint32_t tile[kSlotBytes / 4U];
+        const auto* src = static_cast<const std::uint32_t*>(weights) + (row - wave) * (kSlotBytes / kSlotRows / 4U);
+        ::strix::core::stage_wave32_weight_tile<kSlotBytes / 4U>(src, tile);
+        __syncthreads();
+        weights = tile;
+        row = wave;
+    }
     const auto input_base=static_cast<std::uint64_t>(slot)*2U*intermediate_size;
     float partial[8]={};
     if constexpr (Ahead > 0U) {
@@ -2039,6 +2060,17 @@ void launch_q51_slot_parallel_dot(const float* intermediates,const std::uint32_t
     std::uint32_t intermediate_size,std::uint32_t hidden_size,std::uint32_t experts,std::uint32_t top_k,
     float* rawdots,const std::uint32_t* status,hipStream_t stream) {
     const dim3 grid((hidden_size+7U)/8U,top_k);
+    static const bool nt = envcfg::flag("STRIX_HIP_MOE_NT", false, EnvFlagMatch::exact);
+    if (nt && !qpf2k::baseline && ::strix::core::mall_stream_weights_enabled() &&
+        slot_line_shape(weights, intermediate_size, hidden_size)) {
+        if (wave_rows_ahead_enabled())
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(q51_slot_parallel_dot_kernel<kQ51SlotAhead, true>),
+                grid,dim3(kThreads),0,stream,intermediates,routes,weights,intermediate_size,hidden_size,experts,rawdots,status);
+        else
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(q51_slot_parallel_dot_kernel<0U, true>),
+                grid,dim3(kThreads),0,stream,intermediates,routes,weights,intermediate_size,hidden_size,experts,rawdots,status);
+        return;
+    }
     if(wave_rows_ahead_enabled() && intermediate_size%256U==0U)
         STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(q51_slot_parallel_dot_kernel<kQ51SlotAhead>),grid,dim3(kThreads),0,stream,
             intermediates,routes,weights,intermediate_size,hidden_size,experts,rawdots,status);
@@ -2335,6 +2367,16 @@ void launch_q4k_a8_typed(const HipMoeExpertsLauncherConfig& config,
             check_hip(hipGetLastError(),"Q4K A8 route/weight validation");
         }
         moe_q4k_a8::enqueue_probe(request,bindings,hip_execution_stream());
+    }
+    static const bool read_ahead = envcfg::flag("STRIX_HIP_MOE_STEP_READER", false, EnvFlagMatch::exact);
+    if (read_ahead && !qpf2k::baseline && slot_parallel_q51 && !prepared.a8_down_request) {
+        const auto* down = reinterpret_cast<const void*>(tensors.down.runtime->address);
+        if (slot_line_shape(down, config.intermediate_size, config.hidden_size)) {
+            const int cache = hip::arch::detail::current_device_caps().l2_bytes;
+            if (cache > 0)
+                hip::core::enqueue_step_reader<kSlotBytes, 128U>(routes, down, config.hidden_size / kSlotRows,
+                    config.top_k, config.expert_count, status, static_cast<unsigned>(cache), hip_execution_stream());
+        }
     }
     const auto scan = [&](const float* values,std::uint32_t count,bool bf16_commit=false) {
         STRIX_HIP_LAUNCH_GGL(Wave32, q4k_a8_validate_finite_kernel,

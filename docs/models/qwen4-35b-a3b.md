@@ -394,3 +394,18 @@ The CUDA Qwen weight path (`src/cuda/weight/ggml_sources.cuh`, `src/cuda/weight/
 `src/cuda/core/moe_a8.cuh`, `src/cuda/models/qwen/qwen_moe.cu`) supports `Q2_K`, `Q3_K`, and
 `IQ2_XXS` decoders as well as `Q4_K`, `Q5_K`, and `Q6_K` A8/`moe_mma` routed MoE down
 projections.
+
+## Experimental HIP expert weight reads
+
+Both switches default to `0`. Restart the process after changing either one.
+They target gfx1151 serial decode with slot-parallel float Q5_1 down, 512 input
+features, whole eight-row blocks and dword-aligned weights.
+
+- `STRIX_HIP_MOE_STEP_READER=1` touches the first routed down blocks in dispatch
+  order on the execution stream before activation. The budget is one quarter
+  of reported L2 capacity. Missing capacity skips the touch.
+- `STRIX_HIP_MOE_NT=1` stages down weights in shared memory. Each wave streams
+  a complete aligned 128-byte line. Leading and trailing fragments use cached
+  reads. The shared MALL streaming off switch also disables this path.
+
+Neither experiment has device identity or performance qualification.

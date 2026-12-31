@@ -2,6 +2,7 @@
 
 #if defined(__HIPCC__) || defined(__HIP__)
 #include "strix/env_flags.hpp"
+#include "strix/decode_weight_sweep.hpp"
 #include <cstdint>
 #include <hip/hip_runtime.h>
 #endif
@@ -58,6 +59,19 @@ __device__ __forceinline__ std::uint32_t load_weight_u32(const void* p) {
     std::uint32_t v;
     __builtin_memcpy(&v, p, sizeof(v));
     return v;
+}
+
+// gfx1151: one wave32 per aligned 128-byte line. All threads participate.
+// The caller supplies dword-aligned storage and synchronizes before consumption.
+template <unsigned Words>
+__device__ __forceinline__ void stage_wave32_weight_tile(const std::uint32_t* src, std::uint32_t* dst) {
+    const auto lines = decode::whole_lines(static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(src) / 4U),
+                                           Words, 32U);
+    for (unsigned i = lines.begin + threadIdx.x; i < lines.end; i += blockDim.x)
+        dst[i] = load_weight_u32<true>(src + i);
+    if (threadIdx.x < lines.begin) dst[threadIdx.x] = load_weight_u32<false>(src + threadIdx.x);
+    const unsigned tail = lines.end + threadIdx.x;
+    if (tail < Words) dst[tail] = load_weight_u32<false>(src + tail);
 }
 
 template <bool Streaming, unsigned Align = 4U>
