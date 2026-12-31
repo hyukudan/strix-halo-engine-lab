@@ -614,8 +614,9 @@ public:
         MtpOut mtp;
         const float* hp = nullptr;
     };
+    // Intermediate chunks may omit the seed. Only y0 is returned, with layer-45 KV still populated.
     MtpPrefillOut prefill_mtp(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0,
-                             Exchange::MergeCtl& ctl);
+                             Exchange::MergeCtl& ctl, bool seed_needed = true);
     // Grouped whole prompts (the shared cohort's prefill_group): several slots' prompts, each at most max_rows rows and
     // started at position 0, as ONE pass per solo route (xfer::group_pieces: the members' sequence-parallel pieces in
     // one forward, their legacy pieces in a second one). Attention runs per member; row-local work (dense, MoE, linears)

@@ -410,7 +410,7 @@ void Engine::Impl::prefill_mtp_begin(std::uint32_t slot, std::span<const std::ui
 // At most `n` layer units (~0U: the rest). true: the prompt is complete, `out` as prefill_mtp's (`ctl` is used
 // only by that call); false: paused at a layer boundary (decode rows then run in the reserved window) or between
 // pieces. Returns with no collective in flight.
-bool Engine::Impl::prefill_mtp_advance(std::uint32_t n, Exchange::MergeCtl& ctl, Engine::MtpPrefillOut& out) {
+bool Engine::Impl::prefill_mtp_advance(std::uint32_t n, Exchange::MergeCtl& ctl, Engine::MtpPrefillOut& out, bool seed_needed) {
     if (!units.active) throw std::logic_error("prefill_mtp_advance: no prefill in progress");
     if (n == 0) throw std::invalid_argument("prefill_mtp_advance: zero units");
     if (n < units.total - units.done && !opt.prefill_units)
@@ -533,13 +533,22 @@ bool Engine::Impl::prefill_mtp_advance(std::uint32_t n, Exchange::MergeCtl& ctl,
         hip_ok(hipMemcpyAsync(&out.y0, ami, 4, hipMemcpyDeviceToHost, stream), "MTP prefill y0");
         hip_ok(hipStreamSynchronize(stream), "MTP prefill head sync");
         check_peer_finite({&out.y0, 1U}, "MTP prefill head");
-        hip_ok(hipMemcpyAsync(trunk_logits, logits, std::size_t{vocab_n} * sizeof(float),
-                              hipMemcpyDeviceToDevice, stream), "save trunk logits");
-        out.mtp = mtp(slot, hidden, {&out.y0, 1}, pos0 + tokens.size() - 1, ctl, true, interior_flag);
-        hip_ok(hipMemcpyAsync(logits, trunk_logits, std::size_t{vocab_n} * sizeof(float),
-                              hipMemcpyDeviceToDevice, stream), "restore trunk logits");
-        hip_ok(hipStreamSynchronize(stream), "trunk logits sync");
-        out.hp = m_h;
+        if (seed_needed) {
+            hip_ok(hipMemcpyAsync(trunk_logits, logits, std::size_t{vocab_n} * sizeof(float),
+                                  hipMemcpyDeviceToDevice, stream), "save trunk logits");
+            out.mtp = mtp(slot, hidden, {&out.y0, 1}, pos0 + tokens.size() - 1, ctl, true, interior_flag);
+            hip_ok(hipMemcpyAsync(logits, trunk_logits, std::size_t{vocab_n} * sizeof(float),
+                                  hipMemcpyDeviceToDevice, stream), "restore trunk logits");
+            hip_ok(hipStreamSynchronize(stream), "trunk logits sync");
+            out.hp = m_h;
+        } else {
+            // The next chunk starts one position later. Preserve the seed's decode-form KV
+            // and predicted successor at this boundary, skipping only the unread output.
+            mtp_cache(slot, hidden, {&out.y0, 1}, pos0 + tokens.size() - 1, false);
+            hip_ok(hipGetLastError(), "MTP boundary kernels");
+            hip_ok(hipStreamSynchronize(stream), "MTP boundary sync");
+            xch->complete(stream);
+        }
         if (!units.scores.path.empty()) write_prefill_scores(units.scores, tokens.size(), "MTP trunk");
         no_mtp.at(slot) = 0;
         ++prof.calls;
@@ -552,10 +561,10 @@ bool Engine::Impl::prefill_mtp_advance(std::uint32_t n, Exchange::MergeCtl& ctl,
 }
 
 Engine::MtpPrefillOut Engine::Impl::prefill_mtp(std::uint32_t slot, std::span<const std::uint32_t> tokens,
-                                 std::uint64_t pos0, Exchange::MergeCtl& ctl) {
+                                 std::uint64_t pos0, Exchange::MergeCtl& ctl, bool seed_needed) {
     prefill_mtp_begin(slot, tokens, pos0);
     Engine::MtpPrefillOut out;
-    if (!prefill_mtp_advance(~0U, ctl, out)) throw std::logic_error("prefill_mtp: the whole call stopped early");
+    if (!prefill_mtp_advance(~0U, ctl, out, seed_needed)) throw std::logic_error("prefill_mtp: the whole call stopped early");
     return out;
 }
 
@@ -734,8 +743,8 @@ decltype(auto) with_r1_prompt(Impl& impl, F&& f) {
 }
 }  // namespace
 Engine::MtpPrefillOut Engine::prefill_mtp(std::uint32_t slot, std::span<const std::uint32_t> tokens,
-                                        std::uint64_t pos0, Exchange::MergeCtl& ctl) {
-    return with_r1_prompt(*impl_, [&] { return impl_->prefill_mtp(slot, tokens, pos0, ctl); });
+                                        std::uint64_t pos0, Exchange::MergeCtl& ctl, bool seed_needed) {
+    return with_r1_prompt(*impl_, [&] { return impl_->prefill_mtp(slot, tokens, pos0, ctl, seed_needed); });
 }
 std::vector<Engine::MtpPrefillOut> Engine::prefill_mtp_group(std::span<const GroupPrompt> members, Exchange::MergeCtl& ctl) {
     return with_r1_prompt(*impl_, [&] { return impl_->prefill_mtp_group(members, ctl); });

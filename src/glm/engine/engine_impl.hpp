@@ -833,9 +833,9 @@ struct Engine::Impl {
     void unit_resume();
     void prefill_mtp_cancel();
     void prefill_mtp_begin(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0);
-    bool prefill_mtp_advance(std::uint32_t n, Exchange::MergeCtl& ctl, Engine::MtpPrefillOut& out);
+    bool prefill_mtp_advance(std::uint32_t n, Exchange::MergeCtl& ctl, Engine::MtpPrefillOut& out, bool seed_needed = true);
     Engine::MtpPrefillOut prefill_mtp(std::uint32_t slot, std::span<const std::uint32_t> tokens,
-                                     std::uint64_t pos0, Exchange::MergeCtl& ctl);
+                                     std::uint64_t pos0, Exchange::MergeCtl& ctl, bool seed_needed);
 
     bool prefill_mtp_group_supported() const {
         return opt.mtp && !layers.empty() && layers.back().mtp && opt.layers == kLayers && final_norm != nullptr &&

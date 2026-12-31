@@ -1038,6 +1038,7 @@
 {"STRIX_GLM_SERVE_REPLY_KEEP", "flag", "off", "unclassified", "docs/engine/serving/conversation-keep.md"},
 {"STRIX_GLM_SERVE_SAMPLED_MTP", "text", "site", "exact", "docs/models/glm-5.3/README.es.md"},
 {"STRIX_GLM_SERVE_SHORT_FIRST", "text", "site", "unclassified", ""},
+{"STRIX_GLM_SKIP_UNUSED_DRAFT", "flag", "off", "operational", ""},
 {"STRIX_GLM_SMOKE_HEAD", "text", "site", "unclassified", ""},
 {"STRIX_GLM_SP4_PACK", "text", "site", "unclassified", ""},
 {"STRIX_GLM_SP4_PACK_ID", "text", "site", "unclassified", ""},

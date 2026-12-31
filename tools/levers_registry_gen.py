@@ -268,6 +268,7 @@ SITE_TIERS = {
     "STRIX_GLM_MTP_PINNED_REPLY": "operational",
     "STRIX_GLM_PREFIX_MODE_KEY": "operational",
     "STRIX_GLM_SERVE_G2_PRICE_SEED": "operational",
+    "STRIX_GLM_SKIP_UNUSED_DRAFT": "operational",
     # docs/models/hy4-flash/README.md: the served tensor pair's speculation switch in every tier; drafts change which
     # rows are verified, never an emitted id (0 = the plain tensor lane).
     "STRIX_HY4_TP_SERVE_SPEC": "operational",

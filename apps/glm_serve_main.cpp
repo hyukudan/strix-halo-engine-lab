@@ -613,6 +613,7 @@ struct EngineOps {
         const auto result = packed_mtp(std::span(windows).first(count), 2);
         for (std::size_t i = 0; i < count; ++i) catchup_seed(windows[i], result[i]);
     }
+    bool skip_unused_draft = false;
     bool turbo_prefill_pair = false;
     strix::dist::Communicator* idle_communicator = nullptr;
     void quiesce_idle() {
@@ -670,9 +671,10 @@ struct EngineOps {
         eng.set_identity_mode(ge::IdentityMode::kR1);
         ge::Engine::MtpPrefillOut b;
         try {
+            const bool seed_needed = last || !skip_unused_draft;
             auto c = control.next(2);
-            b = eng.prefill_mtp(slot, tokens, pos0, c);
-            control.consume(c);
+            b = eng.prefill_mtp(slot, tokens, pos0, c, seed_needed);
+            if (seed_needed) control.consume(c);
         } catch (...) {
             eng.set_identity_mode(saved);
             throw;
@@ -1893,7 +1895,13 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         // Score dumps reuse the final-logits buffer before the serving call returns.
         const char* score_last = ::strix::levers::raw("STRIX_GLM_PF_SCORE_LAST");
         const bool sampling_vote = (!score_last || !*score_last) && sv::pair_sampling_replays_seeds();
-        const auto defer_regime = sv::defer_wide_draft_context_enabled() ? sv::lane_spec_regime_max_live() : 0U;
+        ops.skip_unused_draft = strix::envcfg::flag("STRIX_GLM_SKIP_UNUSED_DRAFT", false, strix::EnvFlagMatch::exact);
+        // Both ranks must agree before omitting the intermediate seed merge.
+        if (ops.skip_unused_draft && comm)
+            hello.identity_hash = gs::fnv1a64(std::string{"skip-unused-draft-v1"}, hello.identity_hash);
+        // Retain target rows for replay if the cohort shrinks back into the speculation regime.
+        const auto defer_regime = (sv::defer_wide_draft_context_enabled() || ops.skip_unused_draft)
+                                      ? sv::lane_spec_regime_max_live() : 0U;
         if (!cohort_route && defer_regime != 0U) sv::report_draft_context({0U, 0U, "shared-cohort-required"});
         if (cohort_route) {
             // The shared multi-request decoder (CohortDecoder) over the GLM decoder adapter; on a pair rank 0 replicates
