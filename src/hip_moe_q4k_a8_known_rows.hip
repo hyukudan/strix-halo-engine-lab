@@ -2474,6 +2474,7 @@ unsigned prefill_effective_tune(const Request& request,unsigned count,unsigned d
 // adapts its rows: the FP16 prologue (clear, route checks, row status), the shared CSR with batches of the plan's tile rows
 // (a CSR batch is a tile), and the view below. The caller merges the raw slot dots as for every other form.
 struct W4a4View {
+    static constexpr bool kTileAtATime = true;  // leave registers for the gather/scatter row maps
     PrefillRows rows;
     unsigned hidden,inter;
     float limit;      // SwiGLU clamp, +inf = none

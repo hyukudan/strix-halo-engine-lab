@@ -830,7 +830,7 @@ constexpr unsigned kWideDepth = 4;
 constexpr unsigned kWideRowbufU = 64;  // max 32 * ceil(8 * Bits / 32) across Bits = 3, 5
 using WideV4 = std::uint32_t __attribute__((ext_vector_type(4)));
 using WideGV4 = const WideV4 __attribute__((address_space(1)));
-template <int Bits, int R, bool Accum = false>
+template <int Bits, int R, bool Accum = false, bool ShortVerify = false>
 __device__ __forceinline__ void split16_core(const Exl3& w, unsigned output, unsigned kt, unsigned splits, unsigned col0,
                                              unsigned split, const _Float16* xs, unsigned nrows, unsigned wave, unsigned lane,
                                              WideV4* rowbuf_all, float* part0, std::size_t part_stride,
@@ -843,7 +843,9 @@ __device__ __forceinline__ void split16_core(const Exl3& w, unsigned output, uns
     // also count on lgkmcnt, so any LDS wait would drain the weight ring.
     const auto* gw = (WideGV4*)(reinterpret_cast<const WideV4*>(d::uniform(w.trellis)));
     const std::size_t kstride = static_cast<std::size_t>(cols) * 2U * Bits, cbase = static_cast<std::size_t>(col0) * 2U * Bits;
-    constexpr unsigned depth = (R >= 4) ? 2U : kWideDepth;
+    // Keep the original four-slot R=4 arm inside the eight-row dispatcher.
+    // Only the dedicated four-row verify launch needs the shorter ring.
+    constexpr unsigned depth = (R >= 8 || ShortVerify) ? 2U : kWideDepth;
     WideV4 ring[depth][UPL];
     // Branch-free: lanes past the run re-load its last 16 bytes (same cache line, never read from rowbuf).
     auto load = [&](unsigned k, auto slot) __attribute__((always_inline)) {
@@ -890,7 +892,7 @@ __device__ __forceinline__ void split16_core(const Exl3& w, unsigned output, uns
             }
             d::compute_slot<Bits, R>(cur, geo, static_cast<unsigned>(R), sums[c]);
         }
-        // Keep step boundaries only for the 4-slot ring (R < 4).
+        // Keep step boundaries only for the 4-slot ring.
         if constexpr (depth == kWideDepth) __builtin_amdgcn_sched_barrier(0);
     };
     using S0 = std::integral_constant<unsigned, 0>;
@@ -924,7 +926,7 @@ __device__ __forceinline__ void split16_core(const Exl3& w, unsigned output, uns
         step(k + 3, S3{}, NoLd{});
     } else {
         static_assert(depth == 2U, "split16_core supports depth 2 or 4");
-        // At R >= 4, use two slots and omit the scheduling barrier to reduce register pressure.
+        // For the short ring, use two slots and omit the scheduling barrier to reduce register pressure.
         load(k0 + 0, S0{});
         load(k0 + 1, S1{});
         // k-tiles [k0, k1) in groups of 2 (MiniMax splits are 24 k-tiles = 12 * 2); last group peeled at compile time.
@@ -962,7 +964,7 @@ __device__ void split16_rows(const Exl3& w, unsigned output, unsigned kt, unsign
         if (nrows == 1 || MaxR == 1) split16_core<Bits, 1, Accum>(w, output, kt, splits, col0, split, xs, nrows, wave, lane, rowbuf, part0, part_stride, col_offset);
         else if (nrows == 2 || MaxR == 2) split16_core<Bits, 2, Accum>(w, output, kt, splits, col0, split, xs, nrows, wave, lane, rowbuf, part0, part_stride, col_offset);
         else if constexpr (MaxR >= 4) {
-            if (nrows <= 4 || MaxR == 4) split16_core<Bits, 4, Accum>(w, output, kt, splits, col0, split, xs, nrows, wave, lane, rowbuf, part0, part_stride, col_offset);
+            if (nrows <= 4 || MaxR == 4) split16_core<Bits, 4, Accum, MaxR == 4>(w, output, kt, splits, col0, split, xs, nrows, wave, lane, rowbuf, part0, part_stride, col_offset);
             else split16_core<Bits, MaxR, Accum>(w, output, kt, splits, col0, split, xs, nrows, wave, lane, rowbuf, part0, part_stride, col_offset);
         }
     };

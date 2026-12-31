@@ -61,6 +61,13 @@ template<class V> struct GroupWmma {
         const unsigned p = kt * 128 + k;
         return p < c.end ? reinterpret_cast<const uint4*>(V::keys(a.d, c.first))[p * 16 + piece] : uint4{};
     }
+    // Keys are already packed. Stage half a tile at a time so only one
+    // accumulator fragment overlaps the resident query fragments.
+    using RawKeyPiece = uint4;
+    __device__ static uint4 fetch_key_piece(const Args& a, const Ctx& c, unsigned kt, unsigned k, unsigned piece) {
+        return key_piece(a, c, kt, k, piece);
+    }
+    __device__ static uint4 pack_key_piece(const Args&, uint4 piece) { return piece; }
     __device__ static void tile_begin(const Args&, const Ctx&, State&, unsigned) {}
     __device__ static void tile_end(const Args&, const Ctx&, State&, unsigned) {}
     __device__ static void fragment(const Args& a, const Ctx&, State& st, unsigned kt, unsigned kf,
@@ -181,7 +188,7 @@ bool try_group_wmma(typename GroupWmma<V>::Args a, unsigned picks, hipStream_t s
         if (a.rows < GroupWmma<V>::kRows || a.pools <= picks || a.pools > a.stride) return false;
         // The caller clears the bound word in the unused selection output.
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(group_key_bound<V>), dim3((a.pools + 255) / 256), dim3(256), 0, stream, a);
-        idx::launch<GroupWmma<V>>(a, idx::wmma_split((a.pools + 127) / 128), (a.rows + 7) / 8, stream);
+        idx::launch<GroupWmma<V>, true>(a, idx::wmma_split((a.pools + 127) / 128), (a.rows + 7) / 8, stream);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(refine_group_scores<V>), dim3(a.rows), dim3(256), 0, stream, a, picks);
         return true;
     }
