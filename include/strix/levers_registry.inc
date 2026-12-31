@@ -1774,6 +1774,7 @@
 {"STRIX_NANO_MOE_BF16", "text", "site", "unclassified", ""},
 {"STRIX_NANO_MOE_BK64", "flag", "off", "unclassified", ""},
 {"STRIX_NANO_MOE_BM32", "flag", "off", "unclassified", ""},
+{"STRIX_NANO_MOE_DEDUP256_T16", "flag", "off", "turbo", "docs/toggles.md"},
 {"STRIX_NANO_MOE_DUMP_LAYER", "number", "site", "diagnostic", "docs/toggles.md"},
 {"STRIX_NANO_MOE_MASK6_TILE16", "flag", "off", "exact", "docs/toggles.md"},
 {"STRIX_NANO_MOE_Q8_1", "text", "site", "unclassified", ""},

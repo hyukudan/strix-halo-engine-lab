@@ -11185,6 +11185,13 @@ inline unsigned masked_width(unsigned rows) {
 }
 #endif
 
+#ifdef __HIPCC__
+inline bool moe_single_dedup256_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_MOE_DEDUP256_T16", false);
+    return enabled;
+}
+#endif
+
 inline bool moe_q8_1_enabled() {
     static const int env_override = []() {
         const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_Q8_1");
@@ -12927,7 +12934,10 @@ struct NanoRunner {
         // Reserve both stream-ordered Q8_1 packs before single-slot graph capture.
         if (max_t >= 5U && q8_fast_capable && moe_q8_1_enabled() && cfg.top_k &&
             cfg.top_k <= 128U / 5U && cfg.latent % 64U == 0U) {
-            const size_t rows = std::min({max_t, nano_launch::dedup128_rows, 128U / cfg.top_k});
+            const size_t rows = max_t > nano_launch::dedup128_rows && cfg.top_k <= 16U &&
+                                moe_single_dedup256_enabled()
+                ? std::min(max_t, nano_launch::dedup256_rows)
+                : std::min({max_t, nano_launch::dedup128_rows, 128U / cfg.top_k});
             const size_t codes = rows * std::max<size_t>(cfg.latent, size_t(cfg.top_k) * 4096U);
             const size_t need = (codes + codes / 64U * sizeof(float)) / sizeof(_Float16);
             if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < need)
@@ -16284,12 +16294,20 @@ struct NanoRunner {
 #endif
 
 #ifdef __HIPCC__
-        const bool hip_ms_moe_q8_1 = multislot && T > 8U && cfg.top_k <= 16U &&
-                                        (cfg.latent & 63U) == 0U && moe_q8_1_enabled();
+        const bool single_wide = !multislot &&
+#if defined(STRIX_ROW_EP2)
+            (local_full_width || ep_world <= 1U) &&
+#endif
+            nano_launch::hip_single_dedup256(T, cfg.top_k, cfg.experts, q8_fast_capable, pf.cap,
+                pf.moe_ids->n, pf.d_uniq_eid->n, pf.d_uniq_mask->n) &&
+            up_exps.dtype == GgmlType::MXFP4 && dn_exps.dtype == GgmlType::MXFP4 &&
+            dn_exps.dev && moe_single_dedup256_enabled() && !strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BF16");
+        const bool hip_wide_moe_q8_1 = (multislot || single_wide) && T > 8U && cfg.top_k <= 16U &&
+            (cfg.latent & 63U) == 0U && (INTER & 63U) == 0U && moe_q8_1_enabled();
 #endif
 #ifdef STRIX_NANO_HAS_BLAS
 #ifndef __HIPCC__
-        const bool hip_ms_moe_q8_1 = false;
+        const bool hip_wide_moe_q8_1 = false;
 #endif
         const bool cuda_ms_dedup256 =
 #ifndef __HIPCC__
@@ -16300,7 +16318,7 @@ struct NanoRunner {
 #else
             false;
 #endif
-        if (T > 8 && !hip_ms_moe_q8_1 && !cuda_ms_dedup256) {
+        if (T > 8 && !hip_wide_moe_q8_1 && !cuda_ms_dedup256) {
             const unsigned total_slots = T * cfg.top_k;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
             if (!local_full_width && ep_world > 1U) {
@@ -16550,13 +16568,15 @@ struct NanoRunner {
                             pf.moe_z->p, pf.sorted_tok->p, out, total_slots, cfg.latent);
                     }
                     gpu::check(hipGetLastError());
+                    // Finite scores let top-k remove each winner, bounding each expert to <= T rows.
+                    // (Non-finite logits falling back to expert 0 are outside this proof.)
                     const auto launch_up = moe_regw_fast_up16 && cfg.expert_clamp == 16.0f
                         ? &rw::launch<true, strix::hip::core::b17::FastUp16Ops<Ops>>
                         : &rw::launch<true, Ops>;
                     gpu::check(launch_up(pf.regw, pf.offsets->p, up_exps.dev->p, z16, act16,
-                        cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream, gfx1151_wave32()));
+                        cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream, gfx1151_wave32(), T));
                     gpu::check(rw::launch<false, Ops>(pf.regw, nullptr, dn_exps.original_down(), act16,
-                        pf.moe_slots->p, cfg.experts, total_slots, INTER, cfg.latent, -1.f, stream, gfx1151_wave32()));
+                        pf.moe_slots->p, cfg.experts, total_slots, INTER, cfg.latent, -1.f, stream, gfx1151_wave32(), T));
                     if (moe_dump_layer >= 0 && l == unsigned(moe_dump_layer)) {
                         hipStreamCaptureStatus capture{};
                         gpu::check(hipStreamIsCapturing(stream, &capture));
@@ -16820,7 +16840,7 @@ struct NanoRunner {
                        (!multislot && nano_launch::hip_single_dedup128(
                            T, cfg.top_k, cfg.experts, q8_fast_capable, pf.cap, pf.moe_ids->n,
                            pf.d_uniq_eid->n, pf.d_uniq_mask->n)) ||
-                       hip_ms_moe_q8_1) {
+                       hip_wide_moe_q8_1) {
                 const bool use_moe_q8_1 = moe_q8_1_enabled();
                 if (use_moe_q8_1 &&
                     (cfg.latent & 63U) == 0U && (INTER & 63U) == 0U) {
@@ -21241,6 +21261,7 @@ inline int run_main(int argc, char **argv) {
             runner.dsa_selected_64,
             runner.moe_regw,
             runner.moe_regw_fast_up16,
+            moe_single_dedup256_enabled() && moe_q8_1_enabled(),
             use_mtp,
             w,
             seq,
