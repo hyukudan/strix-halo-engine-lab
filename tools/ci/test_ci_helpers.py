@@ -359,6 +359,16 @@ class CtestPartition(unittest.TestCase):
         return {'inputs': {'expected_names': {'sha256': sha}}, 'expected_tests': n,
                 'complete_coverage': ok, 'all_requested_tests_passed': ok}
 
+    def test_split_rejects_disabled_kept_tests_before_build(self):
+        with tempfile.TemporaryDirectory() as d:
+            for kept_disabled in (False, True):
+                tests = [{'name': name, 'properties': [{'name': 'DISABLED', 'value': value}]}
+                         for name, value in [('a-tests', kept_disabled), ('opt-e2e-0', True)]]
+                reg = self.write(d, 'reg.json', {'tests': tests})
+                result = self.run_cli('split', '--registered', reg, '--moved-regex', self.RE,
+                                      '--kept-out', d + '/k.json', '--moved-out', d + '/m.json')
+                self.assertEqual(result, int(kept_disabled))
+
     def test_split_then_union_with_receipts(self):
         with tempfile.TemporaryDirectory() as d:
             reg = self.write(d, 'reg.json', {'tests': [{'name': n} for n in self.NAMES]})
