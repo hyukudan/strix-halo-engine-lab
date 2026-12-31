@@ -6,6 +6,7 @@ Requires NO Blender, NO numpy, and NO GPU.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import math
@@ -525,7 +526,9 @@ class TestMCPServer(unittest.TestCase):
     @mock.patch.object(mcp_server, "_installation", return_value="pinned")
     def test_publication_requires_consistent_evidence(self, installation):
         out = self.tmp / "out.json"
-        good = {"valid": True, "complete": True, "violations": [], "summary": {"violation_count": 0}}
+        pf = {"ok": True, "sha256": hashlib.sha256(self.glb.read_bytes()).hexdigest()}
+        good = {"valid": True, "complete": True, "violations": [], "summary": {"violation_count": 0},
+                "checks_run": {"uv": "ok"}, "preflight": pf}
         bad = dict(good, violations=[{"code": "uv_invalid_shape", "msg": "secret"}] * 10,
                    summary={"violation_count": 10})
 
@@ -537,6 +540,22 @@ class TestMCPServer(unittest.TestCase):
 
         with mock.patch.object(mcp_server, "_launch", fake):
             out.write_text("prior")
+            invalid = [(0, {k: v for k, v in good.items() if k != key})
+                       for key in ("checks_run", "preflight")]
+            invalid.extend((0, dict(good, checks_run=value))
+                           for value in (None, [], {}, {"": "ok"}, {"uv": "secret"}))
+            invalid.extend((0, dict(good, preflight=value))
+                           for value in (None, [], {}, {"ok": True}, dict(pf, ok=False),
+                                         dict(pf, errors=["secret"]), dict(pf, sha256="0" * 64)))
+            invalid.extend([(0, dict(good, status="fail")), (0, dict(good, status="incomplete")),
+                            (1, dict(bad, status="pass")), (1, dict(bad, exit_code=0)),
+                            (0, dict(good, exit_code=False)), (1, dict(bad, preflight={"ok": True}))])
+            for rc, report in invalid:
+                with self.subTest(rc=rc, report=report):
+                    reply = self.call()
+                    self.assertTrue(reply["result"]["isError"])
+                    self.assertEqual(self.payload(reply), {"ok": False, "exit_code": 2, "reason": "invalid_report"})
+                    self.assertEqual(out.read_text(), "prior")
             for rc, report in [(0, None), (0, {}), (0, dict(good, valid=1)), (0, dict(good, complete=False)),
                                (0, dict(good, violations={})), (0, dict(good, summary={})),
                                (0, dict(good, summary={"violation_count": False})),
@@ -547,11 +566,12 @@ class TestMCPServer(unittest.TestCase):
                     self.assertTrue(reply["result"]["isError"])
                     self.assertEqual(self.payload(reply)["exit_code"], 2)
                     self.assertEqual(out.read_text(), "prior")
-            for rc, report in [(0, good), (1, bad)]:
+            for rc, report in [(0, good), (0, dict(good, status="pass", exit_code=0)),
+                               (1, dict(bad, status="fail", exit_code=1)), (1, bad)]:
                 reply = self.call()
                 self.assertFalse(reply["result"]["isError"])
                 self.assertEqual(self.payload(reply)["ok"], rc == 0)
-                self.assertEqual(json.loads(out.read_text()), report)
+                self.assertEqual(json.loads(out.read_text()), dict(report, preflight=dict(pf, path=str(self.glb))))
             self.assertNotIn("secret", str(reply))
             self.assertEqual(len(self.payload(reply)["violations"]), 8)
             self.assertEqual(self.payload(reply)["violations"][0]["code"], "uv_invalid_shape")

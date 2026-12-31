@@ -192,7 +192,7 @@ def _failure(reason, **details):
     return {"ok": False, "exit_code": 2, "reason": reason, **details}, True
 
 
-def _summary(report, rc):
+def _summary(report, rc, snapshot_sha):
     if not isinstance(report, dict):
         return None
     rows = report.get("violations")
@@ -202,12 +202,19 @@ def _summary(report, rc):
     count = summary.get("violation_count")
     pf = report.get("preflight")
     checks = report.get("checks_run")
-    if "checks_run" in report:
-        if not isinstance(checks, dict) or not checks or any(v != "ok" for v in checks.values()):
-            return None
+    if (not isinstance(checks, dict) or not checks
+            or any(not name.strip() or outcome != "ok" for name, outcome in checks.items())):
+        return None
+    if (not isinstance(pf, dict) or pf.get("ok") is not True
+            or pf.get("sha256") != snapshot_sha or pf.get("errors", []) != []):
+        return None
+    # Native reports encode the verdict via completeness and violation count.
+    status = "pass" if rc == 0 else "fail"
+    recorded_rc = report.get("exit_code", rc)
+    if type(recorded_rc) is not int or recorded_rc != rc or report.get("status", status) != status:
+        return None
     if (report.get("valid") is not True or report.get("complete") is not True
             or ("ok" in report and report["ok"] is not (rc == 0))
-            or ("preflight" in report and (not isinstance(pf, dict) or pf.get("ok") is not True))
             or summary.get("preflight_ok", True) is not True
             or type(count) is not int or count != len(rows) or rc != int(count > 0)
             or any(not isinstance(row, dict) or not isinstance(row.get("code"), str)
@@ -290,13 +297,12 @@ def _tool(name, args, call):
             if not info or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 return _failure("invalid_report")
             report = _read(report_path, MAX_REPORT)
-            summary = _summary(report, rc)
-            if summary is not None and "preflight" in report:
-                report["preflight"]["path"] = args["glb_path"]
+            summary = _summary(report, rc, sha)
         except (OSError, ValueError, RecursionError, OverflowError):
             return _failure("invalid_report")
         if summary is None:
             return _failure("invalid_report")
+        report["preflight"]["path"] = args["glb_path"]
         call.publish(args, paths["out_path"], report)
         return dict(summary, out_path=args["out_path"]), False
 
