@@ -264,12 +264,13 @@ int main() try {
     check(!qpf2k::index_batch_enabled(getter,true,false) && !qpf2k::index_batch_enabled(getter,false,true), "batch baseline and GSQ suppression");
     const auto idx = prefill_option_bit(PrefillOption::index_proj_wmma);
     check(parse_prefill_option_list("index_proj_wmma") == idx && !(kPrefillOptionsReady & idx), "index option recognized but not READY");
+    const auto fast_profile = parse({"decoder", "model.gguf", "1", "--profile", "fast"});
     // FAST index projections and scores are candidates: refused without the shared pending admission.
     for (const char* name : {"STRIX_PREFILL_INDEX_PROJ_WMMA", "STRIX_PREFILL_INDEX_SCORE_WMMA"})
-        check([&] { try { (void)resolve(plain, {{name,"1"}}); } catch (const std::invalid_argument&) { return true; }
+        check([&] { try { (void)resolve(fast_profile, {{name,"1"}}); } catch (const std::invalid_argument&) { return true; }
             return false; }(), "FAST index candidates need pending admission");
     const Environment optin{{"STRIX_PREFILL_INDEX_PROJ_WMMA","1"},{"STRIX_QWEN_PROFILE_ALLOW_PENDING","1"}};
-    const auto index_on = resolve(plain,optin);
+    const auto index_on = resolve(fast_profile,optin);
     check(index_on.prefill_option_mask == (1U | idx), "index WMMA explicit opt-in");
     check(prefill_identity_name(index_on.prefill_option_mask) == "fp16-v1+hcout16+idxproj16", "index identity tag");
     for (const auto* flag : {"--prefill-disable=index_proj_wmma", "--prefill-exact-fp16"}) {
@@ -279,7 +280,7 @@ int main() try {
     check(resolve(plain, {{"STRIX_PREFILL_INDEX_PROJ_WMMA","0"}}).prefill_option_mask == 1U, "index env off preserves base");
     const auto score = prefill_option_bit(PrefillOption::index_score_wmma);
     const Environment score_optin{{"STRIX_PREFILL_INDEX_SCORE_WMMA","1"},{"STRIX_QWEN_PROFILE_ALLOW_PENDING","1"}};
-    check(resolve(plain, score_optin).prefill_option_mask == (1U | score) && !(kPrefillOptionsReady & score),
+    check(resolve(fast_profile, score_optin).prefill_option_mask == (1U | score) && !(kPrefillOptionsReady & score),
         "score WMMA explicit candidate opt-in");
     check(prefill_identity_fields(1U | score).find("index_score_wmma") != std::string::npos,
         "effective identity reports score candidate");
@@ -301,10 +302,10 @@ int main() try {
     for (const auto* flag : {"--prefill-disable=gdn_fp16_chunk", "--prefill-exact-fp16"})
         check(!(resolve(parse({"decoder", "model.gguf", "1",flag}),gdn_optin).prefill_option_mask & gdn), "GDN chunk off and master dominate opt-in");
     // Rev 3 is a candidate outside the FAST cell (=1): it runs only under the shared pending admission.
-    check([&] { try { (void)resolve(plain, {{"STRIX_QPF2K_GDN_FP16_CHUNK","3"}}); } catch (const std::invalid_argument&) {
+    check([&] { try { (void)resolve(fast_profile, {{"STRIX_QPF2K_GDN_FP16_CHUNK","3"}}); } catch (const std::invalid_argument&) {
         return true; } return false; }(), "GDN rev 3 is refused without pending admission");
     const Environment gdn_v3{{"STRIX_QPF2K_GDN_FP16_CHUNK","3"},{"STRIX_QWEN_PROFILE_ALLOW_PENDING","1"}};
-    const auto v3 = resolve(plain,gdn_v3);
+    const auto v3 = resolve(fast_profile,gdn_v3);
     check(v3.prefill_option_mask == (1U | gdn | kPrefillGdnChunkRev3) &&
         prefill_identity_name(v3.prefill_option_mask) == "fp16-v1+hcout16+gdnchunk16r3" &&
         prefill_identity_hash(v3.prefill_option_mask) == UINT64_C(0x7df952f79f083ab6) &&
@@ -342,7 +343,7 @@ int main() try {
         off.prefill_exact_fp16 = true;
         check(resolve(off, wide_env).prefill_option_mask == 0U, "the exact master removes C64 identity");
         bool rejected = false;
-        try { (void)resolve(plain, {{"STRIX_QPF2K_GDN_FP16_CHUNK", "4"}}); }
+        try { (void)resolve(fast_profile, {{"STRIX_QPF2K_GDN_FP16_CHUNK", "4"}}); }
         catch (const std::invalid_argument&) { rejected = true; }
         check(rejected, "C64 requires TURBO");
     }

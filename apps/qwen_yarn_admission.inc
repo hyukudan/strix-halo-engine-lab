@@ -34,6 +34,8 @@ struct YarnEnvironmentRule {
     std::string_view why = {};
 };
 inline constexpr std::array yarn_environment_rules{
+    // The TURBO namespace separates cache keys without changing rotary work.
+    YarnEnvironmentRule{::strix::profile::turbo::kCacheNamespaceEnv, YarnEnvironmentClass::nonrotary, ""},
     // Bundle scheduling and projection controls add no rotary work.
     // Route validation separately excludes unqualified MTP arithmetic.
     YarnEnvironmentRule{"STRIX_QPF2K_T16K", YarnEnvironmentClass::nonrotary, ""},

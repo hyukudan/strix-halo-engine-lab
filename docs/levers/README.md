@@ -1399,7 +1399,7 @@ Removal candidates, not proven dead.
 | `STRIX_H3_TE_VISION_GROUP` | flag | on | exact | `docs/models/minimax-h3/decoder-schedules.md` |
 | `STRIX_H3_TE_VSPLIT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_H3_VAE_ALIAS` | flag | off | exact | `docs/models/minimax-h3/decoder-schedules.md` |
-| `STRIX_H3_VAE_BATCH_TILES` | number | 1 | exact | `docs/models/minimax-h3/decoder-schedules.md` |
+| `STRIX_H3_VAE_BATCH_TILES` | number | site | unclassified | `docs/models/minimax-h3/decoder-schedules.md` |
 | `STRIX_H3_VAE_DEVICE_FINALIZE` | flag | off | exact | `docs/models/minimax-h3/decoder-schedules.md` |
 | `STRIX_H3_VAE_ENC_IMPLICIT` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_H3_VAE_GEMM` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -2062,6 +2062,7 @@ Removal candidates, not proven dead.
 | `STRIX_NANO_COHORT_TIMING` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_NANO_COPY15` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_COPY_MAX` | number | site | unclassified | `docs/toggles.md` |
+| `STRIX_NANO_DECODE_TP2` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_DENSE_BF16` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_DENSE_IU4A4` | text | site | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_DENSE_REGW` | flag | off | unclassified | `docs/toggles.md` |

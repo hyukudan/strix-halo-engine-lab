@@ -500,7 +500,7 @@ void qsa_prefill_candidates() {
 void implicit_preset_is_the_model_preset() {
     const Env env;
     for (const auto& model : strix::qwen::kGeometries) {
-        const auto expected = model.name == strix::qwen::kQwen4_35b.name ? pr::Name::standard : pr::Name::fast;
+        const auto expected = model.name == strix::qwen::kQwen4_35b.name ? pr::Name::standard : pr::Name::turbo;
         for (const auto blocks : {model.layers, model.layers + 1U}) {
             const auto tier = pr::implicit_tier(model.architecture, model.hidden, blocks);
             check(tier == expected, "native HIP implicit tier follows the target with or without a draft block");
@@ -510,7 +510,7 @@ void implicit_preset_is_the_model_preset() {
             const auto native = pr::resolve_requested(tier, target);
             check(native.fingerprint() == pr::resolve(expected, target).fingerprint() &&
                   native.json().find(expected == pr::Name::standard ? "\"arithmetic_base\":\"exact\""
-                                                                   : "\"arithmetic_base\":\"fast\"") != std::string::npos,
+                                                                   : "\"arithmetic_base\":\"turbo\"") != std::string::npos,
                   "native fingerprint and receipt agree with the launcher base");
         }
     }
