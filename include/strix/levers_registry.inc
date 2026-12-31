@@ -2314,6 +2314,7 @@
 {"STRIX_QWEN_CLI_SCREENED_LM_HEAD", "flag", "off", "fast", "docs/toggles.md"},
 {"STRIX_QWEN_CLI_SCREENED_LM_HEAD_BITS", "text", "site", "diagnostic", "docs/toggles.md"},
 {"STRIX_QWEN_CLI_SCREENED_LM_HEAD_STATS", "flag", "off", "diagnostic", "docs/toggles.md"},
+{"STRIX_QWEN_CLI_SCREENED_Q6K_HEAD", "flag", "off", "fast", "docs/toggles.md"},
 {"STRIX_QWEN_DECODE_F32_RESIDUAL", "text", "site", "unclassified", "docs/optimizations.json"},
 {"STRIX_QWEN_DECODE_IU4", "text", "site", "unclassified", "docs/engine/lowbit-calibration.md"},
 {"STRIX_QWEN_DECODE_Q4", "text", "site", "unclassified", "docs/engine/lowbit-calibration.md"},

@@ -9,6 +9,7 @@
 #include "core/screened_head.hpp"
 #include "core/screened_head_candidates.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/weight/formats/ggml_exact.hpp"
 #include "strix/token_sampling.hpp"
 
 #include <algorithm>
@@ -56,6 +57,7 @@ struct HeadSpec {
     // Q8_0 incumbent binding: when non-null, pass-2 uses mapped_rows<q8_0> with this data.
     const std::uint8_t* q8_data = nullptr;
     std::size_t q8_row_bytes = 0;
+    const std::uint8_t* q6k_data = nullptr; // tight GGUF rows, HIP single-row greedy only
 };
 
 struct Grids {
@@ -133,6 +135,10 @@ inline LaunchFault launch_args_fault(const PlaneView& plane, const screened_head
     const bool packed = head.candidates.format != screened_head_candidates::Format::none;
     const void* weights = head.q8_data ? static_cast<const void*>(head.q8_data)
                                        : static_cast<const void*>(head.weights);
+    if (head.q6k_data) {
+        if (packed || weights || head.width % 256U || head.softcap != 0.0F) return LaunchFault::candidates;
+        weights = head.q6k_data;
+    }
     if (packed) {
         if (!screened_head_candidates::valid(head.candidates, head.width)) return LaunchFault::candidates;
         weights = head.candidates.data;
@@ -223,6 +229,26 @@ inline ResidentPlan plan_resident_q8(const std::uint8_t* host_q8, std::size_t q8
                 for (unsigned k = 0; k < 32U; ++k)
                     output[g * 32U + k] = scale * static_cast<float>(codes[k]);
             }
+        });
+    if (!plan.plane.usable) return plan;
+    plan.layout = scratch_layout(rows, kCapacity);
+    plan.bound = screened_head::make_bound(width);
+    plan.usable = true;
+    return plan;
+}
+
+inline ResidentPlan plan_resident_q6k(const std::uint8_t* host, std::size_t stride,
+                                      unsigned rows, unsigned width, unsigned bits) {
+    ResidentPlan plan;
+    if (!head_shape_supported(host, rows, width, bits) || !width || width % 256U ||
+        stride < width / 256U * 210U || stride > std::numeric_limits<std::size_t>::max() / rows) return plan;
+    const unsigned threads = std::min(16U, std::max(1U, std::thread::hardware_concurrency()));
+    plan.plane = screened_head::build_plane_rows(width, rows, bits, threads,
+        [host, stride, width](unsigned row, std::span<float> output) {
+            const auto* base = host + std::size_t{row} * stride;
+            for (unsigned g = 0; g < width / 256U; ++g)
+                for (unsigned i = 0; i < 256U; ++i)
+                    output[g * 256U + i] = weight::ggml_exact::q6_k_value(base + g * 210U, i);
         });
     if (!plan.plane.usable) return plan;
     plan.layout = scratch_layout(rows, kCapacity);
@@ -453,6 +479,8 @@ constexpr bool pass1_lanes_valid(unsigned per_group, unsigned lanes) noexcept {
 }
 
 inline LaunchFault launch_fault(const Launch& a) noexcept {
+    // Q6_K is bound only by the direct HIP greedy enqueue, never the portable lanes API.
+    if (a.head.q6k_data) return LaunchFault::candidates;
     if (a.lanes == 0U || a.lanes > kMaxLanes) return LaunchFault::lanes;
     if (!pass1_lanes_valid(a.pass1_lanes, a.lanes)) return LaunchFault::pass1_lanes;
     if (a.lanes > 1U && (a.x_stride < a.head.width || a.x_stride % 4U != 0U)) return LaunchFault::x_stride;

@@ -24,6 +24,7 @@
 #include "core/tiered_head_resident.hpp"
 #include "strix/core/mtp_launchers.hpp"
 #include "strix/hip_argmax_core.hpp"
+#include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/core/hip_greedy_output.hpp"
 
@@ -441,12 +442,31 @@ inline void launch_packed_pass2(HeadSpec head, const float* x, unsigned stride, 
 // device. device_reply: device-visible HipGreedyRowsReply (e.g. the mapped pinned reply of ResidentGreedy).
 // unimodal: the post-transform is these proven hinges instead of head.softcap (pass 1 / compact / pick of that trait).
 // softcap == 0 (identity): monotone screen with no post-transform (argmax of raw FP32 logits).
+// Keep the generic LM head's 256 FP32 leaves and reduction tree for both
+// compact candidates and overflow. The BF16 activation has been widened exactly.
+__global__ void pass2_q6k_kernel(const std::uint8_t* weights, unsigned width, unsigned rows,
+                                 const float* x, float* y, dense_linear::MappedRows mapped) {
+    const unsigned count = *mapped.count;
+    const bool all = count > mapped.capacity;
+    __shared__ float scratch[256];
+    for (unsigned o = blockIdx.x; o < (all ? rows : count); o += gridDim.x) {
+        const unsigned row = all ? o : mapped.ids[o];
+#define GEMV_TREE_THREADS 256U
+#define GEMV_TREE_SCRATCH scratch
+#define GEMV_TREE_WIDTH width
+#define GEMV_TREE_ACTIVATION(f) x[f]
+#define GEMV_TREE_WEIGHT(f) hip_ggml::element<hip_ggml::type_q6_k>(weights, width, row, f)
+#include "core/gemv_tree.inc"
+        if (threadIdx.x == 0U) y[o] = scratch[0];
+    }
+}
+
 // Q8_0 binding: head.q8_data non-null selects mapped_rows<q8_0> for pass-2; head.weights may be null.
 inline hipError_t enqueue_screened_greedy(const PlaneView& plane, const screened_head::Bound& bound,
                                           const HeadSpec& head, const float* x, std::uint8_t* scratch,
                                           unsigned capacity, HipGreedyRowsReply* device_reply, hipStream_t stream,
                                           const Grids& grids = {}, const UnimodalHinges* unimodal = nullptr) {
-    if (!device_reply || !screened_head_plan::launch_args_valid(plane, bound, head, x, scratch, capacity, grids))
+    if (!device_reply || (head.q6k_data && unimodal) || !screened_head_plan::launch_args_valid(plane, bound, head, x, scratch, capacity, grids))
         return hipErrorInvalidValue;
     const auto layout = scratch_layout(head.rows, capacity);
     auto* state = reinterpret_cast<State*>(scratch);
@@ -456,7 +476,7 @@ inline hipError_t enqueue_screened_greedy(const PlaneView& plane, const screened
     static_assert(scratch_layout(1U, 1U).ids >= sizeof(State) + sizeof(unsigned));
     const bool identity = !(head.softcap > 0.0F) && !unimodal;
     const bool q8 = head.q8_data != nullptr && head.candidates.format == candidates::Format::none;
-    const bool fold_pick = head.candidates.format == candidates::Format::none && pick_fold_enabled();
+    const bool fold_pick = !head.q6k_data && head.candidates.format == candidates::Format::none && pick_fold_enabled();
     auto* fold = fold_pick ? reinterpret_cast<unsigned*>(scratch + sizeof(State)) : nullptr;
     const bool stream_weights = strix::core::mall_stream_weights_enabled();
     prep_kernel<<<1, 256, 0, stream>>>(x, head.width, bound, plane.max_amplitude, state, fold);
@@ -506,7 +526,10 @@ inline hipError_t enqueue_screened_greedy(const PlaneView& plane, const screened
         else run_fold.template operator()<false>();
         return hipGetLastError();
     }
-    if (head.candidates.format != candidates::Format::none) {
+    if (head.q6k_data) {
+        pass2_q6k_kernel<<<grids.pass2, 256, 0, stream>>>(head.q6k_data, head.width, head.rows, x, y,
+            dense_linear::MappedRows{ids, &state->count, capacity});
+    } else if (head.candidates.format != candidates::Format::none) {
         launch_packed_pass2(head, x, 0U, y, state, ids, capacity, 0U, 0U, dim3(grids.pass2), stream);
     } else if (q8) {
         if (stream_pass2)
@@ -1315,6 +1338,7 @@ enum class ScreenedPlaneDtype : std::uint8_t {
     packed_int8 = 2,
     packed_q6p32 = 3,
     packed_q6p32_tiled = 4,
+    q6_k = 5,
 };
 
 struct ScreenedPlaneKey {
@@ -1460,33 +1484,36 @@ public:
         build(device_weights, rows, width, 0.0F, stream, bits, max_lanes);
     }
 
-    // Q8_0 binding: device_q8_data points to Q8_0 rows on the device, q8_row_bytes is the stride.
+    // Resident GGUF rows. Q6_K supports only the single-row identity transform.
     // softcap == 0 selects identity transform (no post-transform monotone proof needed).
-    ResidentScreen(const std::uint8_t* device_q8_data, std::size_t q8_row_bytes, unsigned rows, unsigned width,
+    ResidentScreen(const std::uint8_t* data, std::size_t stride, unsigned rows, unsigned width,
                    float softcap, hipStream_t stream, unsigned bits = screened_head_plan::kQ8PlaneBits,
-                   unsigned max_lanes = 1U, tiered_head::Order order = tiered_head::Order::dense16) {
-        if (!screened_head_plan::head_shape_supported(device_q8_data, rows, width, bits)) return;
+                   unsigned max_lanes = 1U, tiered_head::Order order = tiered_head::Order::dense16,
+                   bool q6k = false) {
+        if (!screened_head_plan::head_shape_supported(data, rows, width, bits)) return;
         if (softcap != 0.0F && !(softcap > 0.0F && std::isfinite(softcap))) return;
         if (max_lanes == 0U || max_lanes > screened_head_plan::kMaxLanes) return;
-        if (width % 32U || q8_row_bytes < width / 32U * 34U ||
-            q8_row_bytes > std::numeric_limits<std::size_t>::max() / rows) return;
-        const std::size_t total = std::size_t{rows} * q8_row_bytes;
+        if (q6k && (width % 256U || stride != width / 256U * 210U || max_lanes != 1U || softcap != 0.0F)) return;
+        if ((!q6k && (width % 32U || stride < width / 32U * 34U)) ||
+            stride > std::numeric_limits<std::size_t>::max() / rows) return;
+        const std::size_t total = std::size_t{rows} * stride;
         int device = 0;
         check(hipGetDevice(&device));
         if (const auto opt = tiered_head::resolve(); opt.enabled) {
-            const auto* direct = static_cast<const std::uint8_t*>(direct_host_view_if_uma(device_q8_data, device));
+            if (q6k) return;
+            const auto* direct = static_cast<const std::uint8_t*>(direct_host_view_if_uma(data, device));
             std::vector<std::uint8_t> host;
             if (direct) {
                 check(hipStreamSynchronize(stream));
             } else {
                 host.resize(total);
-                check(hipMemcpyAsync(host.data(), device_q8_data, total, hipMemcpyDefault, stream));
+                check(hipMemcpyAsync(host.data(), data, total, hipMemcpyDefault, stream));
                 check(hipStreamSynchronize(stream));
             }
             const std::span<const std::uint8_t> view{direct ? direct : host.data(), total};
             tiered_ = tiered_head::Resident::build(
-                {rows, width, tiered_head::Format::q8_0, q8_row_bytes, order, softcap},
-                device_q8_data, view, max_lanes, stream, opt);
+                {rows, width, tiered_head::Format::q8_0, stride, order, softcap},
+                data, view, max_lanes, stream, opt);
             if (tiered_) max_lanes_ = max_lanes;
             return;  // A declined plane leaves the caller on its exact native order.
         }
@@ -1495,25 +1522,29 @@ public:
         head.rows = rows;
         head.width = width;
         head.softcap = softcap;
-        head.q8_data = device_q8_data;
-        head.q8_row_bytes = q8_row_bytes;
-        const ScreenedPlaneKey key{device, reinterpret_cast<std::uintptr_t>(device_q8_data), 0U, q8_row_bytes,
-                                   rows, width, bits, ScreenedPlaneDtype::q8_0};
+        if (q6k) head.q6k_data = data;
+        else {
+            head.q8_data = data;
+            head.q8_row_bytes = stride;
+        }
+        const ScreenedPlaneKey key{device, reinterpret_cast<std::uintptr_t>(data), 0U, stride,
+                                   rows, width, bits, q6k ? ScreenedPlaneDtype::q6_k : ScreenedPlaneDtype::q8_0};
         if (auto cached = screened_plane_cache().lookup(key)) {
             bind_plane(std::move(cached), head, max_lanes, device);
             return;
         }
-        const auto* direct = static_cast<const std::uint8_t*>(direct_host_view_if_uma(device_q8_data, device));
+        const auto* direct = static_cast<const std::uint8_t*>(direct_host_view_if_uma(data, device));
         std::vector<std::uint8_t> host;
         if (direct) {
             check(hipStreamSynchronize(stream));
         } else {
             host.resize(total);
-            check(hipMemcpyAsync(host.data(), device_q8_data, total, hipMemcpyDefault, stream));
+            check(hipMemcpyAsync(host.data(), data, total, hipMemcpyDefault, stream));
             check(hipStreamSynchronize(stream));
         }
-        const auto plan = screened_head_plan::plan_resident_q8(
-            direct ? direct : host.data(), q8_row_bytes, rows, width, bits);
+        const auto build = q6k ? screened_head_plan::plan_resident_q6k : screened_head_plan::plan_resident_q8;
+        const auto plan = build(
+            direct ? direct : host.data(), stride, rows, width, bits);
         host = {};
         if (!plan.usable) return;
         auto buffers = screened_plane_cache().insert_or_get(key, upload_plane(plan, rows, width));
