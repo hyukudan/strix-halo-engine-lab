@@ -94,6 +94,7 @@
 {"STRIX_CUDA_ATTN_FUSED_GATE", "flag", "off", "unclassified", ""},
 {"STRIX_CUDA_COHORT_HEAD_ROWS", "flag", "off", "unclassified", ""},
 {"STRIX_CUDA_COHORT_ROWS", "number", "site", "unclassified", "docs/models/inkling2-mini/README.md"},
+{"STRIX_CUDA_CSR_SKIP_DUP_SCAN", "flag", "off", "exact", "docs/engine/prefill/routed-moe-organizations.md"},
 {"STRIX_CUDA_DECODE_KEY_BLOCK", "choice", "site", "unclassified", ""},
 {"STRIX_CUDA_DECODE_PLAN_RECEIPT", "flag", "off", "unclassified", ""},
 {"STRIX_CUDA_DECODE_ROWS_MAX", "text", "site", "unclassified", "docs/engine/cuda-backend.md"},

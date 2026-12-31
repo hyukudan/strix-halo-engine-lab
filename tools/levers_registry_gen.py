@@ -128,6 +128,7 @@ SITE_TIERS = {
     # ascending K chain (tests/hc_projection_tile_tests.cpp). Default 128 on rank 256, =64 is the rollback.
     "STRIX_QPF2K_HC_PROJ_TILE": "exact",
     # All slot FMAs, BF16 round trips and the global validation boundary are preserved.
+    "STRIX_CUDA_CSR_SKIP_DUP_SCAN": "exact",
     "STRIX_CUDA_MOE_COMMIT_INJECT": "exact",
     # docs/optimizations.md#mm-markov-device-gate: where the MiniMax candidate Markov chain's admission is decided (host
     # waits or a device test of the same counts); the same drafts bit for bit (tests/minimax_dspark_tp2_tests.cpp).
