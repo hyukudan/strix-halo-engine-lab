@@ -50,6 +50,19 @@ STRIX_PAIR_HD void pack_block(const std::uint8_t* src, std::uint8_t* planes,
 inline constexpr unsigned tile_rows = 128;
 inline constexpr unsigned waves = 16;
 inline constexpr unsigned max_slots = 65535U;
+// Bound the per-CTA route scan. Pair consecutive occurrences in slot order.
+// A follower returns itself, a singleton returns slots, a leader returns its mate.
+constexpr bool admits_pairs(unsigned slots) { return slots >= 2 && slots <= 160; }
+
+STRIX_PAIR_HD unsigned pair_mate(const unsigned* ids, unsigned slots, unsigned slot) {
+    unsigned prior = 0;
+    for (unsigned j = 0; j < slot; ++j) prior += ids[j] == ids[slot];
+    if (prior & 1U) return slot;
+    for (unsigned j = slot + 1; j < slots; ++j)
+        if (ids[j] == ids[slot]) return j;
+    return slots;
+}
+
 inline constexpr unsigned k_block = 32U;
 inline constexpr unsigned max_mid_standard = 4096U;
 inline constexpr unsigned max_mid_wide = 7168U;
@@ -119,6 +132,19 @@ STRIX_PAIR_DEVICE void visit_four(const std::uint8_t* pair, unsigned width, unsi
         }
     }
 }
+// One load per live packed word in the union. Never feed an inactive
+// nibble to either dot, even when its partner uses the same byte.
+template<class Dot>
+struct PairDots {
+    Dot& a;
+    Dot& b;
+    unsigned ma, mb;
+
+    STRIX_PAIR_DEVICE void add(unsigned t, unsigned word) {
+        if (ma & (1U << t)) a.add(t, word);
+        if (mb & (1U << t)) b.add(t, word);
+    }
+};
 #undef STRIX_PAIR_DEVICE
 #undef STRIX_PAIR_HD
 
@@ -163,10 +189,12 @@ __device__ __forceinline__ void store_four(float (&acc)[4], float* out, Route...
 
 // HIP's two logical waves per physical wave retain independent b += 32
 // sums. Their first XOR (offset 16) is local, leaving CUDA's 16-way tree.
-template<class Dot, unsigned Groups, class... Route>
-__device__ __forceinline__ void routed_four(const std::uint8_t* codes, const std::uint8_t* exps,
+template<class Dot, unsigned Groups, bool Paired, class... Route>
+__device__ __forceinline__ void routed_four_impl(const std::uint8_t* codes, const std::uint8_t* exps,
                                             const float* x, float* y, unsigned mid,
-                                            unsigned width, const unsigned* ids, Route... route) {
+                                            unsigned width, const unsigned* ids,
+                                            unsigned mate, Route... route) {
+    static_assert(!Paired || (!batch_loads && sizeof...(Route) == 0));
     const unsigned slot = blockIdx.y;
     const unsigned tile = blockIdx.x * tile_rows;
     const unsigned lane = threadIdx.x % 32;
@@ -183,11 +211,13 @@ __device__ __forceinline__ void routed_four(const std::uint8_t* codes, const std
         }
     }
     const auto base = std::size_t(expert) * blocks;
+    const float* other = x + std::size_t(mate) * mid;
     x += std::size_t(slot) * mid;
+    float acc2[4]{};
     float acc[4]{};
 #pragma unroll 1
     for (unsigned group = 0; group < Groups; ++group) {
-        float sum[4]{};
+        float sum[4]{}, sum2[4]{};
         constexpr unsigned stride = Groups*waves;
         constexpr unsigned depth = 8;
         const unsigned first = threadIdx.x/32 + group*waves;
@@ -213,19 +243,50 @@ __device__ __forceinline__ void routed_four(const std::uint8_t* codes, const std
                 xl = x[32*b + lane];
             }
             const unsigned nz = Dot::vote(xl);
-            if (!nz) continue;
+            float xl2 = 0.f;
+            unsigned nz2 = 0;
+            if constexpr (Paired) {
+                xl2 = other[32*b + lane];
+                nz2 = Dot::vote(xl2);
+            }
+            if (!(nz | nz2)) continue;
             const auto scales = load_four(exps + (base+b)*width + row);
             Dot dot{xl};
-            visit_four(codes + (base+b)*16*width + row, width, nz, dot);
+            const auto* p = codes + (base+b)*16*width + row;
+            if constexpr (Paired) {
+                Dot dot2{xl2};
+                PairDots<Dot> dots{dot, dot2, nz, nz2};
+                visit_four(p, width, nz | nz2, dots);
+#pragma unroll
+                for (unsigned i = 0; i < 4; ++i)
+                    if (nz2) sum2[i] += dot2.result(i) * weight::scalar_float::e8m0(std::uint8_t(scales >> (8*i)));
+            } else {
+                visit_four(p, width, nz, dot);
+            }
 #pragma unroll
             for (unsigned i = 0; i < 4; ++i)
-                sum[i] += dot.result(i) * weight::scalar_float::e8m0(std::uint8_t(scales >> (8*i)));
+                if (nz) sum[i] += dot.result(i) * weight::scalar_float::e8m0(std::uint8_t(scales >> (8*i)));
         }
 #pragma unroll
-        for (unsigned i = 0; i < 4; ++i)
+        for (unsigned i = 0; i < 4; ++i) {
             acc[i] = group == 0 ? sum[i] : acc[i] + sum[i];
+            if constexpr (Paired) acc2[i] = group == 0 ? sum2[i] : acc2[i] + sum2[i];
+        }
     }
-    store_four(acc, y + std::size_t(slot)*width + tile, route...);
+    if constexpr (Paired) {
+        store_four(acc, y + std::size_t(slot)*width + tile);
+        __syncthreads(); // All readers must finish before reusing partials.
+        store_four(acc2, y + std::size_t(mate)*width + tile);
+    } else {
+        store_four(acc, y + std::size_t(slot)*width + tile, route...);
+    }
+}
+
+template<class Dot, unsigned Groups, class... Route>
+__device__ __forceinline__ void routed_four(const std::uint8_t* codes, const std::uint8_t* exps,
+                                            const float* x, float* y, unsigned mid,
+                                            unsigned width, const unsigned* ids, Route... route) {
+    routed_four_impl<Dot, Groups, false>(codes, exps, x, y, mid, width, ids, blockIdx.y, route...);
 }
 #endif
 } // namespace w2_pair_detail
