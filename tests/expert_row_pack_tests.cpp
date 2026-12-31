@@ -1,4 +1,4 @@
-#include <strix/moe/expert_row_pack.hpp>
+#include <strix/moe/expert_row_dot.hpp>
 #include <array>
 #include <bit>
 #include <cstdio>
@@ -64,6 +64,69 @@ static void exercise(std::size_t rows, std::size_t blocks) {
     }
 }
 
+// Independent lane-zero reference for the two B17 dedup128 branches.
+static float dedup128(const std::uint8_t* src, const float* x, bool shared) {
+    std::array<float, 32> lanes{};
+    for (unsigned b = 0; b < 24; ++b, src += 17, x += 32) {
+        const float scale = e8m0_to_fp32(src[0]);
+        float dot = 0.f;
+        for (unsigned g = 0; g < 16; g += 4) {
+            float w[8], v[8];
+            for (unsigned j = 0; j < 8; ++j) {
+                w[j] = e2m1_nibble_to_fp32(static_cast<std::uint8_t>(src[1 + g + j % 4] >> (j >= 4 ? 4 : 0)));
+                v[j] = x[g + j % 4 + (j >= 4 ? 16 : 0)];
+            }
+            if (shared) {
+                float group = std::fma(w[0], v[0], std::fma(w[1], v[1], std::fma(w[2], v[2], w[3] * v[3])));
+                group = std::fma(w[4], v[4], std::fma(w[5], v[5], std::fma(w[6], v[6], std::fma(w[7], v[7], group))));
+                lanes[b] = std::fma(group, scale, lanes[b]);
+            } else {
+                for (unsigned j = 0; j < 8; ++j) dot = std::fma(w[j], v[j], dot);
+            }
+        }
+        if (!shared) lanes[b] += dot * scale;
+    }
+    for (unsigned d = 16; d; d >>= 1)
+        for (unsigned i = 0; i < d; ++i) lanes[i] += lanes[i + d];
+    return lanes[0];
+}
+
+static void launcher_parity() {
+    constexpr unsigned rows = 65;
+    const auto layout = ExpertRowPack::make(rows, 768);
+    Bytes raw(layout.bytes()), image(raw.size()), expected(raw.size());
+    std::mt19937 rng(173);
+    for (auto& v : raw) v = static_cast<std::uint8_t>(rng());
+    for (unsigned i = 0; i < rows * 24; ++i) {
+        auto* p = raw.data() + 17 * i;
+        *p = static_cast<std::uint8_t>(117 + rng() % 13);
+        layout.store_block(image.data(), i / 24, i % 24, {p + 1, *p});
+    }
+    layout.pack<ExpertRowSource::b17>(raw, expected);
+    check(image == expected);
+    std::array<float, 768> z{};
+    for (unsigned t = 0; t < 8; ++t) {
+        if (t) for (auto& v : z) v = (static_cast<float>(rng() % 2001) - 1000.f) * 0.00013f;
+        for (unsigned r = 0; r < rows; ++r) {
+            const auto row = layout.row(image.data(), r);
+            for (bool shared : {false, true}) {
+                const float sum = shared ? layout.sum(ExpertRowDot<true>{row, z.data()})
+                                         : layout.sum(ExpertRowDot<false>{row, z.data()});
+                const float ref = dedup128(raw.data() + 17 * 24 * r, z.data(), shared);
+                for (float clamp : {-1.f, 0.f, 16.f}) {
+                    float v = ref;
+                    if (clamp >= 0.f) {
+                        v = std::fmax(v, 0.f);
+                        if (clamp > 0.f) v = clamp * std::tanh(v / clamp);
+                        v *= v;
+                    }
+                    check(std::bit_cast<unsigned>(v) == std::bit_cast<unsigned>(expert_row_activation(sum, clamp)));
+                }
+            }
+        }
+    }
+}
+
 template<class F>
 static void rejects(F run) {
     try { run(); } catch (const std::invalid_argument&) { return; }
@@ -71,6 +134,7 @@ static void rejects(F run) {
 }
 
 int main() {
+    launcher_parity();
     exercise(4096, 24);
     exercise(7168, 48);
     exercise(33, 24);

@@ -8,6 +8,7 @@
 // differences.
 
 #include "strix/weight/formats/scalar_float.hpp"
+#include "strix/moe/expert_row_dot.hpp"
 
 #include <hip/hip_runtime.h>
 #include "attn_core/split_decode.hpp"
@@ -862,6 +863,58 @@ __global__ __launch_bounds__(RPB * 32) void moe_mxfp4_soa_down_compact_dedup128_
         }
     }
 }
+
+// The compact W1 binding admits 4096 rows of 24 B17 blocks per expert.
+namespace row_w1 {
+using moe::ExpertRowPack;
+inline constexpr unsigned rows = 4096, latent = 768, blocks = latent / 32;
+inline constexpr size_t stride = size_t(rows) * blocks * 17;
+
+__global__ void pack(ExpertRowPack layout, const std::uint8_t* src, std::uint8_t* dst) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t base = size_t(blockIdx.y) * stride;
+    const auto* p = src + base + i * 17;
+    layout.store_block(dst + base, i / blocks, i % blocks, {p + 1, *p});
+}
+
+inline hipError_t prepare(const std::uint8_t* src, std::uint8_t* dst, unsigned experts, hipStream_t stream) {
+    static_assert(rows * blocks % 256 == 0);
+    pack<<<dim3(rows * blocks / 256, experts), 256, 0, stream>>>(
+        ExpertRowPack::make(rows, latent), src, dst);
+    return hipGetLastError();
+}
+
+// One lane owns the entire XOR tree for a row. Both mask words participate
+// in selecting the singleton arithmetic, including slots above 63.
+__global__ void up(ExpertRowPack layout, const std::uint8_t* images, const unsigned* ids,
+                   const std::uint64_t* masks, const unsigned* count, const float* z,
+                   float* out, unsigned top_k, float clamp) {
+    const unsigned r = blockIdx.x * blockDim.x + threadIdx.x;
+    for (unsigned u = blockIdx.y; u < *count; u += gridDim.y) {
+        const auto row = layout.row(images + size_t(ids[u]) * stride, r);
+        const auto* mask = masks + 2 * u;
+        const bool shared = __popcll(mask[0]) + __popcll(mask[1]) > 1;
+        for (unsigned word = 0; word < 2; ++word) {
+            for (auto bits = mask[word]; bits; bits &= bits - 1) {
+                const unsigned slot = 64 * word + unsigned(__ffsll(static_cast<long long>(bits)) - 1);
+                const auto* x = z + size_t(slot / top_k) * latent;
+                const float sum = shared ? layout.sum(moe::ExpertRowDot<true>{row, x})
+                                         : layout.sum(moe::ExpertRowDot<false>{row, x});
+                out[size_t(slot) * rows + r] = moe::expert_row_activation(sum, clamp);
+            }
+        }
+    }
+}
+
+inline hipError_t launch(const std::uint8_t* images, const unsigned* ids, const std::uint64_t* masks,
+                         const unsigned* count, const float* z, float* out, unsigned top_k,
+                         float clamp, unsigned grid_y, hipStream_t stream) {
+    static_assert(rows % 128 == 0);
+    up<<<dim3(rows / 128, grid_y), 128, 0, stream>>>(
+        ExpertRowPack::make(rows, latent), images, ids, masks, count, z, out, top_k, clamp);
+    return hipGetLastError();
+}
+} // namespace row_w1
 
 template <int RPB = 4, int MAX_T = 8>
 __global__ __launch_bounds__(RPB * 32) void moe_b17_up_compact_dedup128_kernel(const std::uint8_t *__restrict__ up_exps,

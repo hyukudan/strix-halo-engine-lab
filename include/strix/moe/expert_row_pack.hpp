@@ -46,6 +46,14 @@ struct ExpertRowPack {
         return {image + r * kMxfp4CodeBytesPerBlock, image + codes_bytes_ + r, rows_};
     }
 
+    // One disjoint write per source block for parallel B17 conversion.
+    STRIX_ROW_PACK_INLINE void store_block(Byte* image, std::size_t r, std::size_t b, Block w) const {
+        const auto j = b * rows_ + r;
+        image[codes_bytes_ + j] = w.scale;
+        for (std::size_t i = 0; i < kMxfp4CodeBytesPerBlock; ++i)
+            image[j * kMxfp4CodeBytesPerBlock + i] = w.codes[i];
+    }
+
     // The callback performs the incumbent block update (including FMA)
     // for block b and prior partial acc. Apply the epilogue after reduction.
     template<class Update>
