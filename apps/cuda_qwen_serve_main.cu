@@ -144,6 +144,13 @@ const char* unsupported_sampled_field(const serve::GenerationJob& job, bool coho
     return nullptr;
 }
 
+// The pending token occupies one verify row outside the request's draft limit.
+std::uint64_t dflash_rows(const serve::GenerationJob& job, std::uint32_t max_block) {
+    return job.draft_depth_max
+        ? std::min<std::uint64_t>(max_block, std::uint64_t{job.draft_depth_max} + 1U)
+        : max_block;
+}
+
 // The bound device's memory budget (strix/device/budget.hpp: --device-profile NAME or the entry's profile /
 // memory_gib; 0 = no cap). Free memory is what the budget leaves after everything already on the card, so a smaller
 // profile sees the slot count and the refusals a card of that size would.
@@ -971,7 +978,7 @@ public:
             const bool defer_step = mtp && e_.mtp_deferred(0);
             const auto dflash_budget = use_dflash
                 ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                      {cap - pos, job.max_tokens - st.generated_tokens, dflash_->max_block()}))
+                      {cap - pos, job.max_tokens - st.generated_tokens, dflash_rows(job, dflash_->max_block())}))
                 : 1U;
             if (dflash_ctx) {
                 dflash_ctx->copy_first = false;
@@ -1942,7 +1949,7 @@ private:
         const auto cap = std::min<std::uint64_t>(o_.engine.max_positions, e_.capacity(stream.session));
         const auto remaining = job.max_tokens > s.st.generated_tokens ? job.max_tokens - s.st.generated_tokens : 1U;
         const auto room = static_cast<std::uint32_t>(
-            std::min<std::uint64_t>({cap - stream.position, remaining, dflash_->max_block()}));
+            std::min<std::uint64_t>({cap - stream.position, remaining, dflash_rows(job, dflash_->max_block())}));
         std::vector<std::uint32_t> rows{stream.pending};
         bool proposed = false;
         bool copy_first = false;

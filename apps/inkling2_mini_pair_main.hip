@@ -413,6 +413,13 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
         if (a.ordered_draft) draft->bind_ordered_draft_head();
     }
 
+    // Parallel ranks enter draft collectives before verification. Only the leader-only
+    // path (--no-parallel-draft) can let a local arbiter choose the round shape.
+    const auto forced_depth = speculative ? strix::spec::draft::forced_fixed_depth() : 0U;
+    const auto max_block = draft
+        ? std::min({d.max_verify_rows(), draft->max_drafts() + 1U, rounds::kMaxRows}) : 0U;
+    const auto fixed_model_depth = a.parallel_draft && !forced_depth ? max_block - 1U : forced_depth;
+
     std::unique_ptr<ls::LockstepLink> link;
     std::unique_ptr<SplitSlots> slots;
     std::unique_ptr<ls::LockstepHead> head;
@@ -454,6 +461,15 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
                           a.repeat, fnv_bytes(prompt.data(), prompt.size() * sizeof(unsigned)),
                           static_cast<unsigned>(a.mode), unsigned(speculative)};
         (void)strix::pair::exchange_hello(hello, [&](auto out, auto in) { link->exchange_host(out, in); });
+        if (speculative) {
+            // The leader-only follower has no resident drafter, so compare policy on both ranks.
+            const bool shortlist = a.parallel_draft ? draft->shortlist_head_bound()
+                : strix::profile::drafter::shortlist_head(draft_tier, true,
+                    strix::profile::drafter::with_shortlist_default({}, draft_tier, mini_shortlist_policy().default_on));
+            const std::array<unsigned, 4> policy{fixed_model_depth, strix::spec::draft::fixed_depth(),
+                                                 strix::spec::draft::fixed_depth_priced(), shortlist};
+            link->agree(std::as_bytes(std::span(policy)), "draft depth and shortlist");
+        }
         link->configure_pulse(a.pulse_us);
         if (a.attention_tp) columns = std::make_unique<ls::HybridJoin>(*link, column_bytes, a.attention);
         if (a.pair_graph) graph = std::make_unique<ls::LockstepGraph>(*link, true);
@@ -569,10 +585,9 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
                 draft->start(first, static_cast<unsigned>(prompt.size()));
                 strix::spec::BlockConfig config;
                 config.copy = config.hybrid = false;
-                config.max_block = std::min({d.max_verify_rows(), draft->max_drafts() + 1U, rounds::kMaxRows});
+                config.max_block = max_block;
                 config.chain_max_k = config.max_block - 1U;
-                const auto depth = strix::spec::draft::forced_fixed_depth();
-                config.fixed_model_depth = depth ? depth : config.chain_max_k;
+                config.fixed_model_depth = fixed_model_depth;
                 strix::spec::BlockDrafter block(std::move(config), draft.get());
                 const strix::SerialTokenContinuationRequest request{
                     first, prompt.size(), kOutputVocabulary, a.positions, a.gen, kMiniEosToken, false};

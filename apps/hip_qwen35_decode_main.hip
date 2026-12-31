@@ -66,6 +66,7 @@
 #include "../src/xport/hip_pipe_staging.hpp"
 #include "../src/xport/tp_gather_hip.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/spec/draft/fixed_depth.hpp"
 #include "strix/gguf_reader.hpp"
 #include "device/hip_cost_identity.hpp"
 
@@ -402,6 +403,13 @@ int main(int argc, char** argv) try {
             bind_hip_loop_request(hello, {uprompt, stop_tokens, sampling_policy, penalties, pf, gen, repeat,
                                           tp_force, tp_trip_us, tp_gap_us, loop_spec.costs});
         } else {
+            constexpr std::uint64_t basis = 14695981039346656037ULL;
+            hello.contract = {
+                strix::pair::layers::fnv(basis, std::span<const std::uint32_t>(uprompt)),
+                strix::pair::layers::fnv(basis, std::span<const std::uint32_t>(stop_tokens)),
+                strix::envcfg::flag("STRIX_TP_SPLIT_DRAFT", true),
+                strix::spec::draft::forced_fixed_depth(), strix::spec::draft::fixed_depth_priced(),
+                strix::spec::draft::fixed_depth()};
             hello.profile = profile.fingerprint();
             if (duplex_state || !split_costs.empty())
                 hello.profile = strix::pair::layers::fnv(hello.profile, "split-v1|" + std::to_string(split_width) +
