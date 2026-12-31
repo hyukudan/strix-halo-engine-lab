@@ -67,6 +67,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_ATTN_WINDOW_FOLD", PrefillLeverClass::reload},  // startup pair resolver (deepseek41_pair_defaults) reads/exports it once
     {"STRIX_DS41_BASELINE", PrefillLeverClass::reload},
     {"STRIX_DS41_BATCH_ENGRAM_ASYNC", PrefillLeverClass::reload},
+    {"STRIX_DS41_BATCH_GRAPHS", PrefillLeverClass::reload},
     {"STRIX_DS41_BATCH_PACKED", PrefillLeverClass::reload},
     {"STRIX_DS41_BATCH_PREFETCH", PrefillLeverClass::reload},
     {"STRIX_DS41_BATCH_QA_KV", PrefillLeverClass::reload},
@@ -156,6 +157,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_FP16_TUNE", PrefillLeverClass::reload},
     {"STRIX_DS41_FP8_W", PrefillLeverClass::cached},  // launch shape only (outputs per wave), not a layout
     {"STRIX_DS41_HALF_SUM_ADD", PrefillLeverClass::reload},
+    {"STRIX_DS41_HALF_SUM_DUAL", PrefillLeverClass::runtime},
     {"STRIX_DS41_HC_COLLAPSE_ONCE", PrefillLeverClass::cached},  // scheduling only (hc collapse site), same bits
     {"STRIX_DS41_HC_SITE", PrefillLeverClass::reload},
     {"STRIX_DS41_HC_SITE_FAST", PrefillLeverClass::cached},
@@ -165,6 +167,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_IDX_CAND_FILTER", PrefillLeverClass::cached},
     {"STRIX_DS41_IDX_DIRECT", PrefillLeverClass::cached},
     {"STRIX_DS41_IDX_SCAN_TILE", PrefillLeverClass::cached},
+    {"STRIX_DS41_INDEX_WMMA_WAVES10", PrefillLeverClass::runtime},
     {"STRIX_DS41_K2_PREFILL_ROWS", PrefillLeverClass::reload},
     {"STRIX_DS41_K2_PREFILL_WMMA", PrefillLeverClass::reload},
     {"STRIX_DS41_LATE_HC_LAYERS", PrefillLeverClass::reload},

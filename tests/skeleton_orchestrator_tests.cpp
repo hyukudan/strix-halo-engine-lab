@@ -3188,9 +3188,10 @@ void test_cluster_fanout_dp2() {
         dispatch_opts.local_queue = &planner_queue;
         dispatch_opts.worker_dispatch = [&](std::size_t replica, std::size_t, GenerationJob job)
             -> std::shared_ptr<GenerationTicket> {
-            auto t = worker_queues[replica].submit(std::move(job));
+            // Publish the count before take() can observe the queued job.
             const std::lock_guard lock(mu);
             ++worker_counts[replica];
+            auto t = worker_queues[replica].submit(std::move(job));
             dispatched_tickets.push_back(t);
             return t;
         };
