@@ -124,20 +124,21 @@ struct PrimeEnd {
 };
 inline PrimeEnd prime_end(Forward& f, const std::vector<std::uint32_t>& prompt, rows::PromptFeed* mtp, std::uint32_t Pw,
                    std::uint32_t W, const std::vector<strix::pair::layers::Window>& chunks, const std::vector<float>& hidden,
-                   std::vector<float>& logits) {
+                   std::vector<float>& logits, std::uint32_t skipped = 0U) {
     const double t0 = detail::now_ms();
     const std::size_t h = f.config().hidden;
     const auto stream = static_cast<hipStream_t>(f.stream_handle());
     if (mtp) {
         mtp->install(prompt);  // position 0: the teacher rows' first position
+        if (skipped) mtp->skip_prefix(skipped);
         if (spec::mtp_defer::decode_phase_priming()) mtp->defer_prompt(prompt.size());
     }
     f.seat(Pw);
-    if (mtp) {  // the block's teacher pass: the windows' rows in prompt order, as prefill() feeds them
+    if (mtp && skipped < Pw) {  // the block's teacher pass: the windows' rows in prompt order, as prefill() feeds them
         float* dev = f.alloc_f32(std::size_t{W} * h);
         try {
             for (const auto& w : chunks) {
-                if (hipMemcpyAsync(dev, hidden.data() + std::size_t{w.start} * h, std::size_t{w.rows} * h * sizeof(float), hipMemcpyHostToDevice,
+                if (hipMemcpyAsync(dev, hidden.data() + std::size_t{w.start - skipped} * h, std::size_t{w.rows} * h * sizeof(float), hipMemcpyHostToDevice,
                                    stream) != hipSuccess)
                     throw std::runtime_error("pair prime: teacher rows upload");
                 f.feed_prompt_hidden(dev, w.start, w.rows);
@@ -287,21 +288,36 @@ inline Prime prime_ring(Forward& f, const std::vector<std::uint32_t>& prompt, ro
         layers::fnv(14695981039346656037ULL, "hy4-ring|" + sp.pack + "|" + std::to_string(L) + "|" + std::to_string(W) +
                                                  (seam_format == layers::SeamFormat::bf16_exact ? "|bf16" : "|fp32")),
         std::span<const std::uint32_t>(prompt));
-    std::array<std::uint64_t, 2> mine{identity, mtp ? 1ULL : 0ULL}, peer{};
+    // Bit 0 requests teacher rows. Bit 1 permits compact replay only if both ranks agree.
+    const bool compact_ok = strix::envcfg::flag("STRIX_HY4_TP2_LAST_ROW_ONLY", false) && (!mtp || mtp->last_row_only());
+    std::array<std::uint64_t, 2> mine{identity, (mtp ? 1ULL : 0ULL) | (compact_ok ? 2ULL : 0ULL)}, peer{};
     swap_words(t, rank, std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(peer)));
     if (peer[0] != identity) throw std::runtime_error("--prefill-route ring: the ranks prime different requests");
     const bool no_tail = Pw == P;
     const std::size_t last = chunks.size() - 1U;
+    const bool peer_feed = (peer[1] & 1U) != 0U;
+    const bool compact = compact_ok && (peer[1] & 2U) != 0U && (mtp || peer_feed);
+    // A serial tail supplies the final row itself. Keep the ring sink installed for prompt selection capture.
+    const std::uint32_t skipped = compact ? Pw - (no_tail ? 1U : 0U) : 0U;
+    const auto teacher_rows = [&](std::size_t k) {
+        return compact ? layers::Window{skipped, Pw - skipped} : chunks[k];
+    };
     std::vector<float> hidden;
     const auto stream = static_cast<hipStream_t>(f.stream_handle());
     std::vector<float> logits;
     ring::Stats rs;
     {
         detail::ClearPromptHidden clear_hidden{f};
-        if (mtp || peer[1] != 0U) {
-            hidden.resize(std::size_t{Pw} * h);
-            f.set_prompt_hidden([&hidden, h, stream](const float* rows, std::uint32_t p0, std::uint32_t n) {
-                if (hipMemcpyAsync(hidden.data() + std::size_t{p0} * h, rows, std::size_t{n} * h * sizeof(float), hipMemcpyDeviceToHost, stream) !=
+        if (mtp || peer_feed) {
+            hidden.resize(std::size_t{Pw - skipped} * h);
+            f.set_prompt_hidden([&hidden, h, stream, skipped](const float* rows, std::uint32_t p0, std::uint32_t n) {
+                if (p0 + n <= skipped) return;
+                if (p0 < skipped) {
+                    rows += std::size_t{skipped - p0} * h;
+                    n -= skipped - p0;
+                    p0 = skipped;
+                }
+                if (hipMemcpyAsync(hidden.data() + std::size_t{p0 - skipped} * h, rows, std::size_t{n} * h * sizeof(float), hipMemcpyDeviceToHost, stream) !=
                         hipSuccess ||
                     hipStreamSynchronize(stream) != hipSuccess)
                     throw std::runtime_error("--prefill-route ring: teacher rows read");
@@ -365,7 +381,9 @@ inline Prime prime_ring(Forward& f, const std::vector<std::uint32_t>& prompt, ro
     std::vector<std::byte> teacher_wire;
     const auto send_own = [&] {
         for (std::size_t k = rank; k < chunks.size(); k += 2U) {
-            const auto src = std::span<const float>(hidden.data() + std::size_t{chunks[k].start} * h, std::size_t{chunks[k].rows} * h);
+            if (compact && (!no_tail || k != last)) continue;
+            const auto w = teacher_rows(k);
+            const auto src = std::span<const float>(hidden.data() + std::size_t{w.start - skipped} * h, std::size_t{w.rows} * h);
             if (seam_format == layers::SeamFormat::bf16_exact) {
                 teacher_wire.resize(strix::pair::bf16_wire::wire_bytes(src.size()));
                 layers::pack_seam_bf16_exact(src, teacher_wire);
@@ -377,7 +395,9 @@ inline Prime prime_ring(Forward& f, const std::vector<std::uint32_t>& prompt, ro
     };
     const auto receive_peer = [&] {
         for (std::size_t k = 1U - rank; k < chunks.size(); k += 2U) {
-            const auto dst = std::span<float>(hidden.data() + std::size_t{chunks[k].start} * h, std::size_t{chunks[k].rows} * h);
+            if (compact && (!no_tail || k != last)) continue;
+            const auto w = teacher_rows(k);
+            const auto dst = std::span<float>(hidden.data() + std::size_t{w.start - skipped} * h, std::size_t{w.rows} * h);
             if (seam_format == layers::SeamFormat::bf16_exact) {
                 teacher_wire.resize(strix::pair::bf16_wire::wire_bytes(dst.size()));
                 t.receive(teacher_wire);
@@ -388,11 +408,11 @@ inline Prime prime_ring(Forward& f, const std::vector<std::uint32_t>& prompt, ro
         }
     };
     if (rank == 0U) {
-        if (peer[1] != 0U) send_own();
+        if (peer_feed) send_own();
         if (mtp) receive_peer();
     } else {
         if (mtp) receive_peer();
-        if (peer[1] != 0U) send_own();
+        if (peer_feed) send_own();
     }
     if (no_tail) {
         if (rank == ring::owner(last)) t.send(std::as_bytes(std::span(logits)));
@@ -402,7 +422,8 @@ inline Prime prime_ring(Forward& f, const std::vector<std::uint32_t>& prompt, ro
         }
     }
     const double t_hidden = detail::now_ms();
-    const auto end = prime_end(f, prompt, mtp, Pw, W, chunks, hidden, logits);
+    const auto end = compact ? prime_end(f, prompt, mtp, Pw, 1U, {teacher_rows(last)}, hidden, logits, skipped)
+                             : prime_end(f, prompt, mtp, Pw, W, chunks, hidden, logits);
     const double t_end = detail::now_ms();
     std::printf("RING rank %u windows %zu (here %zu) rows %u tail %u: ring %.1f (run %.1f wait %.1f load %.1f save %.1f send-wait %.1f; "
                 "sent %.1f MB, received %.1f MB) teacher+logits %.1f block %.1f tail %.1f total %.1f ms\n",

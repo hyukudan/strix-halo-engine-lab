@@ -1310,6 +1310,7 @@
 {"STRIX_HY4_SERVE_PROMPT_BAND", "flag", "on", "unclassified", "docs/models/hy4-flash/README.es.md"},
 {"STRIX_HY4_SKEYS_TILE", "choice", "site", "unclassified", "docs/models/hy4-flash/README.md"},
 {"STRIX_HY4_SPEC_SUFFIX_TAIL", "flag", "on", "unclassified", ""},
+{"STRIX_HY4_TP2_LAST_ROW_ONLY", "flag", "off", "operational", "docs/models/hy4-flash/README.md"},
 {"STRIX_HY4_TP_ALLREDUCE85", "flag", "site", "unclassified", ""},
 {"STRIX_HY4_TP_DEVICE_EXCHANGE", "flag", "off", "unclassified", "docs/models/hy4-flash/README.md"},
 {"STRIX_HY4_TP_DFLY_SHARD", "text", "on", "unclassified", ""},

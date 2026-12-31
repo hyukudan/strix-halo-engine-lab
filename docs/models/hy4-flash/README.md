@@ -170,6 +170,10 @@ replaces the measured trip).
 
 For a windowed TP prompt, `--prefill-route auto` selects the shared layer-stage ring
 when its cost rule admits it. `--prefill-route one` prefills independently on each rank.
+Set `STRIX_HY4_TP2_LAST_ROW_ONLY=1` on both HIP ranks to try transferring only
+the final prompt hidden row for DFly2. A serial tail supplies that row locally.
+The default is off. MTP and combined feeds retain all rows on both ranks.
+
 The pair ring uses `--prompt-rows` by default. Set `STRIX_HY4_RING_AUTO_WIDTH=1` on
 both ranks to try equal windows of 256 to `--prompt-rows` rows, aligned to 8 rows.
 The ring tries the minimum window count per rank and then one more per rank.

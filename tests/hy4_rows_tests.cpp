@@ -1174,8 +1174,13 @@ void check_tp_dfly_shard_switch_and_lockstep() {
     hb::rows::DflySource<SimShardedDflyForward> d1(f1, 0U);
     d1.install(prompt);
     f1.hist = prompt;
-    f1.sink(ph.data(), 0U, static_cast<std::uint32_t>(prompt.size()));
+    hb::rows::PromptFeed& feed = d1;
+    CHECK(feed.last_row_only());
+    const auto last_pos = static_cast<std::uint32_t>(prompt.size() - 1U);
+    feed.skip_prefix(last_pos);
+    f1.sink(ph.data() + last_pos * f1.cfg.hidden, last_pos, 1U);
     d1.finish_prompt(plain[0]);
+    CHECK(f0.pred == f1.pred && f0.pred_h == f1.pred_h && f1.pred == last_pos);
 
     SimPipe pipe;
     strix::spec::pair_round::Exchange ex0 = [&](const std::uint8_t* m, std::uint8_t* p) {
