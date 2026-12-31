@@ -2502,11 +2502,13 @@ void launch_resident_q8_rows(const Site& site, const std::array<std::uintptr_t, 
                 if (quantized) launch_dense_a8_quantized(packed, *quantized, stream);
                 else if (a8) launch_dense_a8(packed, stream, false);
                 else if constexpr (requires { Site::stage_single_row; }) {
-                    constexpr auto kernel = project_rows_kernel<RowsPlanes4Site<Site>, outs_of<Site, true>(), true>;
                     const auto bytes = staged_bytes(packed);
-                    const auto groups = (site.outputs + kWaves - 1U) / kWaves;
-                    const auto blocks = std::min(groups, resident_blocks<kernel, kThreads>(bytes));
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(blocks), dim3(kThreads), bytes, stream, packed);
+                    if (bytes) {
+                        constexpr auto kernel = project_rows_kernel<RowsPlanes4Site<Site>, outs_of<Site, true>(), true>;
+                        const auto groups = (site.outputs + kWaves - 1U) / kWaves;
+                        const auto blocks = std::min(groups, resident_blocks<kernel, kThreads>(bytes));
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(blocks), dim3(kThreads), bytes, stream, packed);
+                    } else launch_planes4_rows(packed, stream);
                 } else launch_planes4_rows(packed, stream);
                 return;
             }
