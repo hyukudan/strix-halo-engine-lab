@@ -328,6 +328,7 @@ Removal candidates, not proven dead.
 
 | name | type | default | tier | doc |
 |---|---|---|---|---|
+| `STRIX_ACT_Q8_1_T8_PAIR_SCALES` | flag | off | exact | `docs/toggles.md` |
 | `STRIX_ALLOW_REMOTE_PLANNER` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_ANYORDER` | flag | on | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_ARM_COST_FILE` | text | site | unclassified | **UNDOCUMENTED** |
