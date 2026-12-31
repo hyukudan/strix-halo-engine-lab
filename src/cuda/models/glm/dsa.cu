@@ -456,8 +456,20 @@ cudaError_t enqueue_dsa(const DsaCall& v,void* workspace,std::size_t bytes,cudaS
         // the decoded matrices (including the split Q-A index branch).
         const bool index_matrix=j==0||j==4;
         const bool used=(!v.index_only||index_matrix)&&!(skip_index&&j==4);
-        if(used&&(!rowk||(index_matrix&&index_fp32)))
-            layer_decode<<<dsa_projections[j].input/16*(dsa_projections[j].output/16),256,0,s>>>(matrices[j],a.weights[j]);
+        if(used&&(!rowk||(index_matrix&&index_fp32))){
+            bool* ready=nullptr;
+            if(index_matrix&&v.resident&&!ref){
+                auto& cache=*v.resident;
+                if(auto* dst=j==0?cache.qa:cache.iq){
+                    a.weights[j]=dst;
+                    ready=j==0?&cache.qa_ready:&cache.iq_ready;
+                }
+            }
+            if(!ready||!*ready){
+                layer_decode<<<dsa_projections[j].input/16*(dsa_projections[j].output/16),256,0,s>>>(matrices[j],a.weights[j]);
+                if(ready){DSA_TRY(cudaGetLastError());*ready=true;}
+            }
+        }
         if(j==4)DSA_TRY(iqmark(0,true));
     }DSA_TRY(cudaGetLastError());if(accurate){
         const U16* src[5]={a.weights[0],a.weights[4],w.key,w.gate,w.head_weight};
@@ -602,7 +614,7 @@ cudaError_t enqueue_mtp(const MtpCall& v,void* workspace,std::size_t bytes,cudaS
     const bool rowk=v.row_proj&&!ref&&row_project_fits(w.eh,rows);
     if(!rowk)layer_decode<<<mtp_cat_width/16*(mtp_hidden/16),256,0,s>>>(w.eh,a.decoded);MTP_TRY(project(w.eh,a.cat,a.z,rows,a,s,ref,false,rowk,v.row_r2));
     mla_ops::launch_rms_bf16_gain(a.z,w.input_norm,a.xn,rows,mtp_hidden,1.e-5F,s);
-    DsaCall d{};d.rows=rows;d.first=v.first;d.w=w.attention;d.state=v.state;d.x=a.xn;d.y=a.part;d.nonfinite=v.nonfinite;d.index=v.index;d.legacy_fp32_index=v.legacy_fp32_index;d.row_kernels=v.row_proj;d.row_r2=v.row_r2;d.short_skip=v.dsa_short_skip;d.index_query_profile=v.index_query_profile;
+    DsaCall d{};d.rows=rows;d.first=v.first;d.w=w.attention;d.state=v.state;d.x=a.xn;d.y=a.part;d.nonfinite=v.nonfinite;d.index=v.index;d.legacy_fp32_index=v.legacy_fp32_index;d.row_kernels=v.row_proj;d.row_r2=v.row_r2;d.short_skip=v.dsa_short_skip;d.index_query_profile=v.index_query_profile;d.resident=v.resident;
     MTP_TRY(enqueue_dsa(d,a.dsa,a.dsa_bytes,s,ref));
     mtp_add<<<blocks,256,0,s>>>(a.z,a.part,a.residual,rows,v.nonfinite);mla_ops::launch_rms_bf16_gain(a.residual,w.post_norm,a.xn,rows,mtp_hidden,1.e-5F,s);
     MTP_TRY((strix::cuda::route::enqueue_route_serial<strix::moe::RouteAccFma,strix::cuda::route::WeightF16,mtp_hidden>(a.xn,w.router,rows,mtp_moe_experts,MtpRouteLogit{a.logits,v.nonfinite},s)));router_select<<<rows,mtp_router_threads,0,s>>>(a.logits,w.router_bias,a.ids,a.rates);

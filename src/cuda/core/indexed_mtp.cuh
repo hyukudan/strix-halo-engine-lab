@@ -29,6 +29,7 @@ struct MtpCall {
     bool row_proj=false,row_moe=false;unsigned row_r2=0; // row_r2: RowR2 bits (opt-in)
     bool dsa_short_skip=false;
     DsaIndexQueryProfile* index_query_profile=nullptr;
+    DsaResident* resident=nullptr;
 };
 std::size_t mtp_workspace_bytes(unsigned rows,unsigned capacity);
 // Reuses DSA and grouped trellis MoE. prepare_dsa / prepare_cutlass first.

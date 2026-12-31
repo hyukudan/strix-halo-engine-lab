@@ -430,7 +430,7 @@ struct Runtime::Impl {
         // Tierstream opens last: its VRAM arena is what remains after prefill
         // residency, base weights, workspaces, head and session; RAM from the
         // free host memory above the floor; the unit file is the disk tier.
-        if(decode_on&&dopt.expert_tier=="tierstream")open_tier_cache(floor_gib);
+        if(decode_on&&dopt.expert_tier=="tierstream"){if(!dsa_resident_checked)try_dsa_resident();open_tier_cache(floor_gib);}
         profile=Json::object();profile.set("max_device_layers",int(max_device));profile.set("max_pinned_layers",int(max_pinned));profile.set("require_file_tier",require_file_tier);profile.set("require_both_file_rings",both_file_rings);profile.set("file_ring_mask",int(file_ring_mask));profile.set("weight_source",shards?"shards":"cache");profile.set("source_inventory_hash_ms",source_inventory_ms);profile.set("source_load_ms",source_load_ms);profile.set("source_load_bytes",source_load_bytes);profile.set("graph_templates",graphs);profile.set("graph_template_limit",92);profile.set("workspace_rows",int(tile));
         profile.set("verified_hash_hits",int(hash_hits.load()));profile.set("hash_workers",int(std::max(1u,std::thread::hardware_concurrency())));profile.set("host_floor_gib",int(floor_gib));profile.set("file_io_chunk_bytes",std::uint64_t(io_chunk));profile.set("file_io_inflight",2);
         if(ts_mode){profile.set("prefill_experts",prefill_via_cache?"through the tierstream cache: per layer make_resident(288) + one-layer step + slot-bound descriptors (one copy of every expert)":
@@ -918,6 +918,41 @@ struct Runtime::Impl {
     // the whole speculative session on checkpoint replay, including plain steps.
     const bool incremental_requested=strix::envcfg::flag("STRIX_GLM_CUDA_KDA_INCREMENTAL",false,strix::EnvFlagMatch::exact);
     bool incremental_kda() const {return incremental_requested&&!dopt.mtp_spec;}
+    // Admit the entire cache once, before open_tier_cache, so automatic arena
+    // sizing leaves room for it. Never evict an expert or spend the reserve.
+    // All users run on compute.s.
+    Buffer dsa_storage;
+    DsaResident dsa_cache[dsa_layer_count]{};
+    bool dsa_resident_checked=false;
+    void try_dsa_resident(){
+        dsa_resident_checked=true;
+        if(!::strix::envcfg::flag("STRIX_GLM_CUDA_DSA_RESIDENT",false,::strix::EnvFlagMatch::exact))return;
+        constexpr std::size_t qa=std::size_t(dsa_projections[0].input)*dsa_projections[0].output;
+        constexpr std::size_t iq=std::size_t(dsa_projections[4].input)*dsa_projections[4].output;
+        constexpr std::size_t bytes=(qa+iq)*dsa_layer_count*sizeof(U16);
+        std::size_t free=0,total=0;
+        ck(cudaMemGetInfo(&free,&total));
+        const std::uint64_t used=total-free, reserve=whole_device?(1ULL<<30):(4ULL<<30);
+        if(free<bytes+reserve||used>g_device_cap||g_device_cap-used<bytes+reserve){
+            profile.set("dsa_resident","off: insufficient device headroom");
+            return;
+        }
+        Charge charge("resident DSA index projections");
+        if(!dsa_storage.allocate(bytes,false,true)){
+            profile.set("dsa_resident","off: optional allocation refused");
+            return;
+        }
+        auto* dst=dsa_storage.as<U16>();
+        for(auto& cache:dsa_cache){
+            cache.qa=dst;
+            cache.iq=dst+qa;
+            dst+=qa+iq;
+        }
+        profile.set("dsa_resident_bytes",std::uint64_t(bytes));
+    }
+    DsaResident* resident_for(unsigned l){
+        return dsa_storage.p?&dsa_cache[dsa_slot(l)]:nullptr;
+    }
     DecodeOptions dopt;Json tier_plan;std::string unit_file_sha,unit_auth_how="not authenticated";bool unit_hash_recalled=false,unit_authenticated=false;double unit_hash_ms=0;std::unique_ptr<ExpertTier> reference_tier;ExpertTier* product_tier=nullptr;
     // Active backend for the next session (qualification compares identical continuations).
     void select_tier(const std::string& name){
@@ -1349,6 +1384,7 @@ struct Runtime::Impl {
     // (KDA promotes its checkpoint inline); rows > 1 is a verify: KDA replays the open block plus every row,
     // and the promotion is the caller's, after acceptance. Begins the tier token.
     void trunk(unsigned P,unsigned rows){
+        if(!dsa_resident_checked)try_dsa_resident();
         embed<<<64*rows,256,0,compute.s>>>(u16("model.language_model.embed_tokens.weight"),tokens.as<U32>()+P,rx.as<float>(),rows,4);timeline.mark(-1,DecodePhase::embed,compute.s);
         if(ts_tier&&tier.get()==ts_tier){ts_tier->census_begin(compute.s);ts_tier->predict_rows(rows);}
         tier->begin_token(P);
@@ -1373,7 +1409,7 @@ struct Runtime::Impl {
                 yrow=part.as<float>()+std::size_t(n-rows)*4096;
                 if(rows==1&&kda_promotes(P))promote_kda(l);
                 timeline.mark(int(l),DecodePhase::kda,compute.s);
-            }else{DsaCall v{};v.rows=rows;v.first=P;v.w=w.d;v.state=sdstate(l);v.x=normalized.as<float>();v.y=part.as<float>();v.nonfinite=flag.as<unsigned>();v.index=DsaIndex::fp32;v.row_kernels=dopt.row_dsa;v.row_r2=dopt.row_r2;v.short_skip=dopt.dsa_short_skip;if(timeline.on)v.index_query_profile=index_query_pool.next(false,dsa_short_skip_eligible(v.short_skip,v.rows,v.first));ck(enqueue_dsa(v,workspace.p,ws_bytes,compute.s));timeline.mark(int(l),DecodePhase::dsa,compute.s);}
+            }else{DsaCall v{};v.rows=rows;v.first=P;v.w=w.d;v.state=sdstate(l);v.x=normalized.as<float>();v.y=part.as<float>();v.nonfinite=flag.as<unsigned>();v.index=DsaIndex::fp32;v.row_kernels=dopt.row_dsa;v.row_r2=dopt.row_r2;v.short_skip=dopt.dsa_short_skip;v.resident=resident_for(l);if(timeline.on)v.index_query_profile=index_query_pool.next(false,dsa_short_skip_eligible(v.short_skip,v.rows,v.first));ck(enqueue_dsa(v,workspace.p,ws_bytes,compute.s));timeline.mark(int(l),DecodePhase::dsa,compute.s);}
             post(rx.as<float>(),yrow,rx2.as<float>(),rows);timeline.mark(int(l),DecodePhase::hc_post_attn,compute.s);
             pre(w.ffn,w.post,rx2.as<float>(),normalized.as<float>(),rows);timeline.mark(int(l),DecodePhase::hc_pre_ffn,compute.s);
             if(l<3){Call v{rows,1,4096,12288,1,normalized.as<float>(),nullptr,nullptr,w.shared_descriptor.as<Expert>(),part.as<float>()};predecoded(v,w);v.row_gemv=dopt.row_moe;v.row_r2=dopt.row_r2;ck(enqueue_cutlass(v,workspace.p,ws_bytes,compute.s,exec));timeline.mark(int(l),DecodePhase::dense_ffn,compute.s);}
@@ -1412,7 +1448,7 @@ struct Runtime::Impl {
             hs[8]=y;ck(cudaMemcpyAsync(tokens.as<U32>()+P+1,hs+8,4,cudaMemcpyHostToDevice,compute.s));
             embed<<<16,256,0,compute.s>>>(u16("model.language_model.embed_tokens.weight"),tokens.as<U32>()+P+1,emb.as<float>(),1,1);
             auto& w=*layers[45];
-            MtpCall m1{1,P,w.m,sdstate(45),emb.as<float>(),hrow.as<float>(),mtp_out.as<float>(),flag.as<unsigned>(),DsaIndex::fp32};m1.phase=1;m1.route_ids=route.as<U32>();m1.row_proj=dopt.row_dsa;m1.row_moe=dopt.row_moe;m1.row_r2=dopt.row_r2;m1.dsa_short_skip=dopt.dsa_short_skip;if(timeline.on)m1.index_query_profile=index_query_pool.next(true,dsa_short_skip_eligible(m1.dsa_short_skip,m1.rows,m1.first));ck(enqueue_mtp(m1,workspace.p,ws_bytes,compute.s,exec));
+            MtpCall m1{1,P,w.m,sdstate(45),emb.as<float>(),hrow.as<float>(),mtp_out.as<float>(),flag.as<unsigned>(),DsaIndex::fp32};m1.phase=1;m1.route_ids=route.as<U32>();m1.row_proj=dopt.row_dsa;m1.row_moe=dopt.row_moe;m1.row_r2=dopt.row_r2;m1.dsa_short_skip=dopt.dsa_short_skip;m1.resident=resident_for(mtp_layer);if(timeline.on)m1.index_query_profile=index_query_pool.next(true,dsa_short_skip_eligible(m1.dsa_short_skip,m1.rows,m1.first));ck(enqueue_mtp(m1,workspace.p,ws_bytes,compute.s,exec));
             tier->acquire(45,route.as<U32>(),8,compute.s);auto m2=m1;m2.phase=2;m2.route_ids=nullptr;m2.w.experts=static_cast<const Expert*>(tier->bind_selected_descriptors(45,compute.s));ck(enqueue_mtp(m2,workspace.p,ws_bytes,compute.s,exec));
             tier->release(45,compute.s);if(draft)enqueue_draft(0,hs+12);ck(cudaMemcpyAsync(hs+4,flag.p,4,cudaMemcpyDeviceToHost,compute.s));timeline.mark(-1,DecodePhase::mtp,compute.s);ck(cudaStreamSynchronize(compute.s));ck(cudaGetLastError());need(!hs[4],"nonfinite MTP activation; session invalidated");
             if(draft)take_draft(hs+12,0);else{have_draft=false;mtp_seed_row=0;}
@@ -1453,7 +1489,7 @@ struct Runtime::Impl {
                 ck(cudaMemcpyAsync(tokens.as<U32>()+pos+j,hs+52,4,cudaMemcpyHostToDevice,compute.s));
                 embed<<<16,256,0,compute.s>>>(u16("model.language_model.embed_tokens.weight"),tokens.as<U32>()+pos+j,emb.as<float>(),1,1);
                 MtpCall m1{1,mtp_pos,w.m,sdstate(45),emb.as<float>(),mtp_out.as<float>()+std::size_t(src_row)*4096,mtp_out.as<float>()+std::size_t(dst_row)*4096,flag.as<unsigned>(),DsaIndex::fp32};
-                m1.phase=1;m1.route_ids=route.as<U32>();m1.row_proj=dopt.row_dsa;m1.row_moe=dopt.row_moe;m1.row_r2=dopt.row_r2;m1.dsa_short_skip=dopt.dsa_short_skip;
+                m1.phase=1;m1.route_ids=route.as<U32>();m1.row_proj=dopt.row_dsa;m1.row_moe=dopt.row_moe;m1.row_r2=dopt.row_r2;m1.dsa_short_skip=dopt.dsa_short_skip;m1.resident=resident_for(mtp_layer);
                 tier->begin_layer_token(45,mtp_pos);token_open=true;
                 ck(enqueue_mtp(m1,workspace.p,ws_bytes,compute.s,exec));
                 tier->acquire_single_layer(45,route.as<U32>(),8,compute.s);
@@ -1568,7 +1604,7 @@ struct Runtime::Impl {
             for(unsigned j=0;j<c;++j)hs[40+j]=out[j];ck(cudaMemcpyAsync(tokens.as<U32>()+P+1,hs+40,4*c,cudaMemcpyHostToDevice,compute.s));
             embed<<<16*c,256,0,compute.s>>>(u16("model.language_model.embed_tokens.weight"),tokens.as<U32>()+P+1,emb.as<float>(),c,1);
             auto& w=*layers[45];
-            MtpCall m1{c,P,w.m,sdstate(45),emb.as<float>(),hrow.as<float>(),mtp_out.as<float>(),flag.as<unsigned>(),DsaIndex::fp32};m1.phase=1;m1.route_ids=route.as<U32>();m1.row_proj=dopt.row_dsa;m1.row_moe=dopt.row_moe;m1.row_r2=dopt.row_r2;m1.dsa_short_skip=dopt.dsa_short_skip;if(timeline.on)m1.index_query_profile=index_query_pool.next(true,dsa_short_skip_eligible(m1.dsa_short_skip,m1.rows,m1.first));ck(enqueue_mtp(m1,workspace.p,ws_bytes,compute.s,exec));
+            MtpCall m1{c,P,w.m,sdstate(45),emb.as<float>(),hrow.as<float>(),mtp_out.as<float>(),flag.as<unsigned>(),DsaIndex::fp32};m1.phase=1;m1.route_ids=route.as<U32>();m1.row_proj=dopt.row_dsa;m1.row_moe=dopt.row_moe;m1.row_r2=dopt.row_r2;m1.dsa_short_skip=dopt.dsa_short_skip;m1.resident=resident_for(mtp_layer);if(timeline.on)m1.index_query_profile=index_query_pool.next(true,dsa_short_skip_eligible(m1.dsa_short_skip,m1.rows,m1.first));ck(enqueue_mtp(m1,workspace.p,ws_bytes,compute.s,exec));
             tier->acquire(45,route.as<U32>(),8*c,compute.s);auto m2=m1;m2.phase=2;m2.route_ids=nullptr;m2.w.experts=static_cast<const Expert*>(tier->bind_selected_descriptors(45,compute.s));ck(enqueue_mtp(m2,workspace.p,ws_bytes,compute.s,exec));
             tier->release(45,compute.s);enqueue_draft(c-1,hs+48);ck(cudaMemcpyAsync(hs+24,flag.p,4,cudaMemcpyDeviceToHost,compute.s));timeline.mark(-1,DecodePhase::mtp,compute.s);ck(cudaStreamSynchronize(compute.s));ck(cudaGetLastError());need(!hs[24],"nonfinite MTP activation; session invalidated");
             take_draft(hs+48,c-1);tier->end_token();for(auto y:out)sess.commit(y);

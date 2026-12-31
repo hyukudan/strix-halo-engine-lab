@@ -199,6 +199,7 @@ SITE_TIERS = {
     "STRIX_QRTX_GDN_CHUNK": "turbo",
     # docs/engine/prefill/glm-index-row-split.md: row ownership and byte-copy gathering only, OFF/ON bitwise on the pair.
     "STRIX_GLM_PF_IDX_SPLIT": "exact",
+    "STRIX_GLM_CUDA_DSA_RESIDENT": "exact",
     # docs/engine/serving/serving.md: native EXACT R1 scratch is reused after completion.
     "STRIX_MTP_SERIAL_SCRATCH_POOL": "exact",
     # docs/measured-gains.md (Nemotron: paired multiply-add issue in the exact rows tiles): issue schedule only, the
