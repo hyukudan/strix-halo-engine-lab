@@ -248,7 +248,7 @@ void plan_resident_q8_tests() {
     for (unsigned i = 0; i < rows; ++i)
         generate_q8_row(q8.data() + std::size_t{i} * rb, width, 0.02F, rng);
 
-    for (const unsigned bits : {2U, 4U, 8U}) {
+    for (const unsigned bits : {2U, 4U, 6U, 8U}) {
         const auto plan_result = plan::plan_resident_q8(q8.data(), rb, rows, width, bits);
         expect(plan_result.usable, "plan_resident_q8 usable", bits);
         if (!plan_result.usable) continue;
@@ -302,7 +302,7 @@ int main() {
     };
 
     for (const auto& sc : scenarios) {
-        for (const unsigned bits : {2U, 4U, 8U}) {
+        for (const unsigned bits : {2U, 4U, 6U, 8U}) {
             Q8Stats stats;
             const unsigned trials = sc.rows > 10000U ? 1U : (sc.width > 1000U ? 3U : 6U);
             for (unsigned t = 0; t < trials; ++t)
