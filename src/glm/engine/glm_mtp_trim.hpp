@@ -48,9 +48,9 @@ inline bool requested_from(const char* raw) { return !::strix::detail::env_flag_
 // Process-wide request (read once).
 inline bool requested() {
     static const bool on = [] {
-        const char* raw = ::strix::envcfg::lookup_unrecorded(kEnv);
+        const char* raw = ::strix::envcfg::lookup_unrecorded("STRIX_GLM_PF_MTP_TRIM");
         const bool enabled = requested_from(raw);
-        ::strix::envcfg::record(kEnv, raw, enabled ? "1" : "0");
+        ::strix::envcfg::record("STRIX_GLM_PF_MTP_TRIM", raw, enabled ? "1" : "0");
         return enabled;
     }();
     return on;
