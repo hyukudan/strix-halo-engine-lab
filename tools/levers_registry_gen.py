@@ -46,6 +46,8 @@ SITE_TIERS = {
     "STRIX_F422_ROUTER_BF16": "fast",
     "STRIX_DIST_GPU_SLIDING_WINDOW": "exact",
     "STRIX_SINGLE_DRAIN_GREEDY": "exact",
+    # Opt-in NVML physical VRAM sizing for NemoChonk CUDA --fast on Windows WDDM (placement/capacity only).
+    "STRIX_F422_VRAM_NVML": "exact",
     # Qwen HIP dense16 rescoring changes reduction order. CLI and window gates are pending.
     "STRIX_QWEN_CLI_SCREENED_LM_HEAD": "fast",
     "STRIX_QWEN_CLI_SCREENED_Q6K_HEAD": "fast",
