@@ -531,6 +531,7 @@ struct Hy4CudaForward::Impl {
     bool whole_graphs_enabled = true;
     bool engram_wait_stats = false;
     std::uint32_t engram_spec_batch = 2U;
+    std::uint32_t engram_host_wait_us = 0U;
     std::uint64_t engram_whole_steps = 0U;
     std::uint64_t engram_whole_all_staged = 0U;
     std::uint64_t engram_whole_split_launches = 0U;
@@ -790,6 +791,8 @@ struct Hy4CudaForward::Impl {
         whole_graphs_enabled = graphs_enabled && ::strix::envcfg::flag("STRIX_HY4_CUDA_WHOLE_GRAPHS", true);
         engram_wait_stats = ::strix::envcfg::flag("STRIX_HY4_CUDA_ENGRAM_WAIT_STATS", false);
         engram_spec_batch = ::strix::envcfg::number<std::uint32_t>("STRIX_HY4_CUDA_ENGRAM_SPEC_BATCH", 2U, 0U, 2U);
+        engram_host_wait_us =
+            ::strix::envcfg::number<std::uint32_t>("STRIX_HY4_CUDA_ENGRAM_HOST_WAIT_US", 0U, 0U, 5000U);
         short_mla_buckets = ::strix::envcfg::flag("STRIX_HY4_CUDA_SHORT_MLA_BUCKETS", false);
         const bool env_mma1_r2 = ::strix::envcfg::flag("STRIX_HY4_CUDA_MMA1_R2", true);
         mma1_r2_enabled = opts.q8_prefill_mma1 && env_mma1_r2;
@@ -4440,12 +4443,28 @@ struct Hy4CudaForward::Impl {
             const bool capture_dfly_hidden = want_head && !head_all && df.on;
             const std::uint8_t head_mode = !want_head ? 0U : ((head_all || R == 1U) ? 2U : 1U);
 
-            // Only join an already completed job (R=1..8). A cold read must overlap the earlier spans.
+            // Only join an already completed job (R=1..8), unless opted into a bounded host grace wait.
+            // A cold read that exceeds the wait overlaps the earlier spans via the 5-graph split path.
             bool all_staged = false;
             if (engram_on && R >= 1U && R <= i4::kMaxUnionRows && active_engram_ordinals > 0U) {
                 std::unique_lock<std::mutex> lk(async_engram.mu);
                 if (warmup == VerifyWarmup::staged) {
                     async_engram.cv_done.wait(lk, [&] { return !async_engram.busy; });
+                } else if (engram_host_wait_us > 0U && warmup != VerifyWarmup::split && async_engram.busy &&
+                           async_engram.job.R == R &&
+                           (async_engram.job.stage_bank % kEngramStageBanks) == (cur_engram_bank % kEngramStageBanks)) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const auto deadline = t0 + std::chrono::microseconds(engram_host_wait_us);
+                    // Spin under a tight deadline instead of MSVC wait_for, whose ms timer granularity can overshoot to 15 ms.
+                    while (async_engram.busy && std::chrono::steady_clock::now() < deadline) {
+                        lk.unlock();
+                        std::this_thread::yield();
+                        lk.lock();
+                    }
+                    if (engram_wait_stats) {
+                        engram_total_wait_ms +=
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    }
                 }
                 all_staged = warmup != VerifyWarmup::split && !async_engram.busy && !async_engram.error &&
                              async_engram.job.R == R &&
