@@ -1918,8 +1918,11 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             // rank CLI's geometry; STRIX_SERVE_SOLO_WHOLE_PROMPT=0 restores one chunk per call for every prompt. The
             // follower cuts its calls by the same rule, so the pair hello carries the switch (a mismatch is refused).
             cc.solo_whole_prompt = strix::envcfg::flag("STRIX_SERVE_SOLO_WHOLE_PROMPT", true, strix::EnvFlagMatch::exact);
+            cc.prefix_mode_key = strix::envcfg::flag("STRIX_GLM_PREFIX_MODE_KEY", false, strix::EnvFlagMatch::exact);
             cc.media = !vision_file.empty();
             if (comm) {
+                if (cc.prefix_mode_key)
+                    hello.identity_hash = gs::fnv1a64(gs::kWmmaPrefixVariant.data(), gs::kWmmaPrefixVariant.size(), hello.identity_hash);
                 const auto solo_whole = static_cast<std::uint8_t>(cc.solo_whole_prompt ? 1U : 0U);
                 hello.identity_hash = gs::fnv1a64(&solo_whole, sizeof solo_whole, hello.identity_hash);
             }
@@ -2020,15 +2023,19 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             // solo-prefill policy binds, which is the geometry that can admit the WMMA identity.
             const unsigned prepare_rows = sv::SoloPrefill{cc.prefill_chunk, cc.capacity, cc.solo_whole_prompt}.binds()
                 ? 0U : cc.prefill_chunk;
-            hooks.prepare = [&ops, enabled = cc.sampled_windows, sampler_options, prepare_rows]
+            hooks.prepare = [&ops, enabled = cc.sampled_windows, sampler_options, prepare_rows, mode_key = cc.prefix_mode_key]
                 (const sv::GenerationJob& job, sv::CohortRequest& req) {
-                // A profile-owned WMMA prompt and an exact prompt are different state identities. Until a cache
-                // identity binds that per-prompt selection, use cold execution for either side of such a reuse.
-                // The lane count is the decoder's own (one prompt prefilled alone), not the cohort's slot capacity.
-                if (strix::glm::pf::wmma_x::enabled() ||
-                    ops.select_turbo_prefill(job.prompt.size(), job.max_tokens, true, gs::kPromptPrefillLanes,
-                                             prepare_rows))
+                // Explicit arithmetic overrides stay cold. Profile selection predicts the lookup
+                // mode only. The decoder reports the actual mode at capture after scheduling.
+                if (strix::glm::pf::wmma_x::enabled()) {
                     req.reuse = req.retain = false;
+                } else if (ops.select_turbo_prefill(job.prompt.size(), job.max_tokens, true,
+                                                    gs::kPromptPrefillLanes, prepare_rows)) {
+                    if (mode_key) req.prefill_variant = gs::kWmmaPrefixVariant;
+                    else req.reuse = req.retain = false;
+                }
+                // Direct lane forks bypass the snapshot identity check.
+                if (mode_key) req.fork_frontier.reset();
                 if (job.embeds) {
                     req.reuse = req.retain = false;  // virtual handles belong to this media request only
                     ops.cohort_embeds[req.id] = job.embeds;

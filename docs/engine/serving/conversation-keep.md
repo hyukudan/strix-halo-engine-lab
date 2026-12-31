@@ -33,6 +33,15 @@ prompt slices only.
 
 ## GLM
 
+On the GLM-5.3 HIP cohort route, set `STRIX_GLM_PREFIX_MODE_KEY=1` on both ranks to
+allow prompt snapshots for profile-selected WMMA prefill under FAST or TURBO.
+The default (`0`) keeps those prompts cold. The request policy selects the lookup
+profile. The decoder records the arithmetic it actually ran, so a scheduling change
+can cause a miss. Exact and WMMA snapshots have separate keys and a restored suffix
+continues in the stored mode. Explicit WMMA overrides and media requests stay cold.
+Direct lane forks are disabled while the switch is on. Native parity and timing
+remain unqualified.
+
 The prompt snapshot cache (`--prefix-cache-gib`, default 4 GiB per rank) is an adapter over the shared policy.
 In a deployment plan it is the owner `prefix_keep`: elastic by default, mandatory when the operator names a size;
 the pair uses the smaller rank grant. Retained entries plus a pending snapshot must fit that grant:

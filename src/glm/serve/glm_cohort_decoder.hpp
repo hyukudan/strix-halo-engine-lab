@@ -83,6 +83,8 @@ struct SpecStageOut {
 
 using ::strix::serve::SpecKeep;
 
+inline constexpr std::string_view kWmmaPrefixVariant = "pf-wmma-v1";
+
 struct CohortDecoderConfig {
     std::uint32_t slots = 0;          // engine slots (the cohort's lanes)
     std::uint64_t capacity = 0;       // positions of one slot
@@ -113,6 +115,7 @@ struct CohortDecoderConfig {
     ::strix::serve::DraftContextPolicy draft_context{};
     bool draft_lookahead = ::strix::serve::speculative_graph_lookahead_enabled();
     bool wide_scores = ::strix::serve::wide_cohort_rows_enabled();
+    bool prefix_mode_key = false;
     bool media = false;  // image chunks use the pair embed-frame seam, one prompt at a time
 };
 
@@ -253,19 +256,20 @@ public:
         };
     }
     [[nodiscard]] bool decode_rows_reusable() const { return false; }
+    [[nodiscard]] std::string_view prefill_variant(std::uint32_t slot) const {
+        return cfg_.prefix_mode_key && prefill_wmma_[slot] ? kWmmaPrefixVariant : std::string_view{};
+    }
     [[nodiscard]] std::uint64_t restore_alignment() const { return std::max(1U, cfg_.prefill_chunk); }
     [[nodiscard]] session::RankState capture_slot_state(std::uint32_t slot, std::uint64_t rows,
         ::strix::serve::CohortBackend::LaneStatePurpose purpose) {
         check_slot(slot);
         if constexpr (requires { ops_.state_bytes_upto(slot, rows); ops_.prefix_store_allowed(rows); ops_.prefix_state_bound(rows); }) {
             settle_keeps();
-            // A trunk prefilled under the WMMA identity never enters the exact-identity prompt home: the decoder's own
-            // selection decides, independent of the caller's admission hook.
             if (purpose != ::strix::serve::CohortBackend::LaneStatePurpose::prompt || rows != pos_[slot] ||
-                prefill_wmma_[slot] || rows % restore_alignment() != 0U ||
+                (prefill_wmma_[slot] && !cfg_.prefix_mode_key) || rows % restore_alignment() != 0U ||
                 !ops_.prefix_store_allowed(ops_.prefix_state_bound(rows)))
                 return {};
-            auto image = std::make_shared<const PromptState>(PromptState{rows, ops_.state_bytes_upto(slot, rows)});
+            auto image = std::make_shared<const PromptState>(PromptState{rows, prefill_wmma_[slot], ops_.state_bytes_upto(slot, rows)});
             return {image, image->bytes.size()};
         }
         return {};
@@ -275,13 +279,13 @@ public:
         if constexpr (requires(const std::vector<std::uint8_t>& bytes) { ops_.restore_state(slot, bytes, rows); }) {
             if (!state.owner || rows == 0U || rows >= cfg_.capacity || rows % restore_alignment() != 0U) return false;
             const auto image = std::static_pointer_cast<const PromptState>(state.owner);
-            if (image->rows != rows || image->bytes.size() != state.bytes) return false;
+            if ((image->wmma && !cfg_.prefix_mode_key) || image->rows != rows || image->bytes.size() != state.bytes) return false;
             settle_keeps();
             if (draft_context_) draft_context_->drop(slot);
             ops_.reset(slot);
             ops_.restore_state(slot, image->bytes, rows);
             pos_[slot] = rows;
-            prefill_wmma_[slot] = false;  // restored prompt suffixes keep their incumbent arithmetic
+            prefill_wmma_[slot] = image->wmma;  // continue the captured arithmetic on both ranks
             regime_open_[slot] = true;    // the suffix's first call decides its geometry
             return true;
         }
@@ -815,6 +819,7 @@ public:
 private:
     struct PromptState {
         std::uint64_t rows;
+        bool wmma;
         std::vector<std::uint8_t> bytes;
     };
     auto draft_context_replay() requires(kOpsDraftContext) {

@@ -1013,6 +1013,7 @@
 {"STRIX_GLM_PF_WMMA_TAIL128", "text", "site", "unclassified", ""},
 {"STRIX_GLM_PF_X16", "flag", "on", "unclassified", "docs/engine/shared-cores.es.md"},
 {"STRIX_GLM_POST", "text", "site", "unclassified", "docs/engine/optimization-table.md"},
+{"STRIX_GLM_PREFIX_MODE_KEY", "flag", "off", "operational", "docs/engine/serving/conversation-keep.md"},
 {"STRIX_GLM_PROBE_HW_QUEUES", "text", "site", "diagnostic", ""},
 {"STRIX_GLM_R1B_DENSE", "text", "site", "unclassified", "docs/engine/optimization-table.md"},
 {"STRIX_GLM_R1B_HC", "text", "site", "unclassified", "docs/engine/optimization-table.md"},

@@ -250,6 +250,9 @@ public:
     [[nodiscard]] bool decode_rows_reusable() const override;
     [[nodiscard]] std::uint64_t lane_prefill_rows(const session::RankState& state) const override;
     [[nodiscard]] std::uint64_t lane_reuse_limit(std::uint32_t lane) const override { return local_.lane_reuse_limit(lane); }
+    [[nodiscard]] std::string_view lane_prefill_variant(std::uint32_t lane) const override {
+        return local_.lane_prefill_variant(lane);
+    }
     [[nodiscard]] std::uint64_t lane_restore_alignment() const override { return local_.lane_restore_alignment(); }
     // Lane state files: rank 0 writes / reads its share at file + ".r0" now; the same record makes rank 1 write / read
     // its share of the same handle at file + ".r1" (on its own disk). Both save_lane_state and load_lane_state wait

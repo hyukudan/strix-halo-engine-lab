@@ -1575,6 +1575,34 @@ void prompt_retention_and_media_binding() {
         backend->prefill(3U, first.prompt, true);
         check(backend->capture_lane(3U, 8U, sv::CohortBackend::LaneStatePurpose::prompt).owner != nullptr,
               "the same aligned frontier captures under the exact arithmetic");
+
+        cfg.prefix_mode_key = true;
+        auto keyed = gs::make_glm_cohort(engine, cfg);
+        sv::CohortLaneStore modes(*keyed, retention);
+        for (const bool wmma : {true, false}) {
+            engine.wmma = wmma;
+            // Deliberately predict the other mode. Scheduling determines the stored identity.
+            first.prefill_variant = wmma ? std::string_view{} : gs::kWmmaPrefixVariant;
+            check(modes.admit(4U, first) == 0U, "same length leaves a suffix to prefill");
+            keyed->prefill(4U, first.prompt, true);
+            modes.prompt_read(4U, first, first.prompt);
+            modes.retire(4U, first, first.prompt, true);
+            keyed->release(4U);
+            if (wmma) {
+                check(modes.admit(5U, next) == 0U, "exact lookup misses a WMMA snapshot");
+                modes.retire(5U, next, {}, false);
+                keyed->release(5U);
+            }
+        }
+        for (const bool wmma : {false, true}) {
+            next.prefill_variant = wmma ? gs::kWmmaPrefixVariant : std::string_view{};
+            engine.wmma = !wmma;
+            check(modes.admit(6U, next) == 8U, "same tokens coexist under both arithmetic profiles");
+            keyed->prefill(6U, std::span(next.prompt).subspan(8U), false);
+            check(engine.arithmetic.back() == wmma, "restored suffix keeps the snapshot arithmetic");
+            modes.retire(6U, next, next.prompt, false);
+            keyed->release(6U);
+        }
     }
 }
 
