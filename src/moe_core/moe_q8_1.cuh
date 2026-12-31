@@ -394,9 +394,9 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
     const unsigned nblocks = latent >> 5;
     const unsigned n_groups_64 = latent >> 6;
 
-    // Short rows have at most one block per lane. Carry it across the
-    // reduction and store, invalidating it if an empty mask breaks the chain.
-    B17LaneReader::Block pending{};
+    // Short rows have at most one block per lane. Carry raw words across the
+    // reduction and store so alignment never stalls before warp_sum32.
+    B17LaneReader::RawBlock pending{};
     bool ready = false;
     for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
         const unsigned eid = d_uniq_eid[u];
@@ -423,7 +423,9 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
         auto reader = B17LaneReader::expert_row(up_exps, eid, r, inter, nblocks, experts);
         for (unsigned b = lane; b < nblocks; b += 32U) {
             const unsigned grp64 = b >> 1U;
-            const auto [e8m0, w0, w1, w2, w3] = ReadAhead && ready ? pending : reader.take(b);
+            const auto [e8m0, w0, w1, w2, w3] = ReadAhead && ready
+                ? B17LaneReader::decode_raw(pending)
+                : reader.take(b);
             const float d_w = e8m0_to_f32(e8m0) * 0.5f;
             std::int32_t wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3;
             unpack_e2m1x8_to_i8x4_pair(w0, wl0, wh0);
@@ -454,7 +456,7 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
             if (next < uniq_count && lane < nblocks) {
                 const auto ahead = B17LaneReader::expert_row(
                     up_exps, d_uniq_eid[next], r, inter, nblocks, experts);
-                pending = ahead.read(lane);
+                pending = ahead.read_raw(lane);
                 ready = true;
             }
         }
