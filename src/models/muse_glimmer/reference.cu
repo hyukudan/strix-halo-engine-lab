@@ -1915,6 +1915,8 @@ public:
             if (want_mlp_down_iu4a4) want |= 64U;
             if (causal_reuse_) want |= 128U;
             if (causal_adaptive_) want |= 1U << 16U;
+            ar_chunks_ = static_cast<unsigned>(envcfg::number<int>("STRIX_TP2_AR_CHUNKS", int8_wire_ ? 3 : 4, 1, 5));
+            want |= ar_chunks_ << 17U;
 #endif
             peer_->exchange(std::as_bytes(std::span(&want,1)),std::as_writable_bytes(std::span(&peer_want,1)));
             sharded_draft_ = (want & 1U) && (peer_want & 1U);
@@ -1929,7 +1931,10 @@ public:
             causal_adaptive_ = causal_adaptive_ && (peer_want & (1U << 16U));
             local_peaks_ = (want & 32U) && (peer_want & 32U);
             want_mlp_down_iu4a4 = (want & 64U) && (peer_want & 64U);
-            ar_chunks_ = static_cast<unsigned>(envcfg::number<int>("STRIX_TP2_AR_CHUNKS", int8_wire_ ? 3 : 4, 1, 5));
+            const unsigned peer_chunks = (peer_want >> 17U) & 7U;
+            if (peer_chunks < 1U || peer_chunks > 5U)
+                throw std::runtime_error("invalid peer all-reduce chunk count");
+            ar_chunks_ = std::min(ar_chunks_, peer_chunks);
 #endif
         }
 #if defined(__HIPCC__)
