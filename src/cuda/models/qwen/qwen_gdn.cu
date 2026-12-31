@@ -32,7 +32,9 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 
 namespace strix::cuda::qwen_gdn {
@@ -402,6 +404,40 @@ __device__ __forceinline__ void cp16z(float* dst, const float* src, bool valid) 
 
 #include "../../core/recur_chunk_tf32_body.inc"
 
+// The device uses gc::chunks(), whose round-up addition must also fit in uint32_t.
+template <typename T, std::size_t ElementsPerChunk>
+T* chunk_workspace(std::uint32_t count, const char* label) {
+    constexpr auto max_bytes = (std::numeric_limits<std::size_t>::max)();
+    static_assert(ElementsPerChunk > 0 && ElementsPerChunk <= max_bytes / sizeof(T));
+    constexpr auto stride = ElementsPerChunk * sizeof(T);
+    if (count > (std::numeric_limits<std::uint32_t>::max)() - (gc::kChunk - 1U) ||
+        gc::chunks(count) > max_bytes / stride)
+        throw std::overflow_error(std::string("qwen_gdn ") + label + " size overflow");
+    const auto bytes = gc::chunks(count) * stride;
+    thread_local T* ws = nullptr;
+    thread_local std::size_t capacity = 0;
+    if (bytes <= capacity) return ws;
+
+    // Release before measuring so growth can reuse the old allocation's budget.
+    if (ws) {
+        check(cudaFree(ws), "release chunk workspace");
+        ws = nullptr;
+        capacity = 0;
+    }
+    T* next = nullptr;
+    const cudaError_t err = cudaMalloc(&next, bytes);
+    if (err != cudaSuccess) {
+        std::size_t available = 0, total = 0;
+        const bool have_info = cudaMemGetInfo(&available, &total) == cudaSuccess;
+        throw std::runtime_error(std::string("qwen_gdn ") + label + " (" + std::to_string(bytes) +
+                                 " bytes" + (have_info ? ", cudaMemGetInfo free " + std::to_string(available) + " bytes" : "") +
+                                 "): " + cudaGetErrorString(err));
+    }
+    ws = next;
+    capacity = bytes;
+    return ws;
+}
+
 // BF16 Tensor Core chunkwise GDN (mode 3): 2x smaller ws (BF16), 2x faster MMA (m16n8k16), 256 CTAs (>= 188 SMs!).
 namespace bf16c {
 constexpr int kWS = D + 8;   // 136 bf16 (272 B, conflict-free)
@@ -431,28 +467,11 @@ __device__ __forceinline__ void cp16z_u16(void* dst, const void* src, bool valid
 
 #include "../../core/recur_chunk_bf16_body.inc"
 
-std::uint16_t* ensure_ws_bf16(std::uint32_t count) {
-    const std::size_t need = static_cast<std::size_t>(gc::chunks(count)) * kValueHeads * kBlkHalfs;
-    thread_local std::uint16_t* ws = nullptr;
-    thread_local std::size_t cap = 0;
-    if (need > cap) {
-        if (ws) cudaFree(ws);
-        check(cudaMalloc(&ws, need * sizeof(std::uint16_t)), "gdn bf16 chunk ws");
-        cap = need;
-    }
-    return ws;
-}
-std::uint16_t* ensure_qk_bf16(std::uint32_t count) {
-    const std::size_t need = static_cast<std::size_t>(gc::chunks(count)) * kKeyHeads * kQkHalfs;
-    thread_local std::uint16_t* ws = nullptr;
-    thread_local std::size_t cap = 0;
-    if (need > cap) {
-        if (ws) cudaFree(ws);
-        check(cudaMalloc(&ws, need * sizeof(std::uint16_t)), "gdn bf16 qk ws");
-        cap = need;
-    }
-    return ws;
-}
+// Allocate both planes together so the budget covers the entire BF16 launch.
+constexpr std::size_t kPrepElements = kValueHeads * kBlkHalfs;
+constexpr std::size_t kTotalElements = kPrepElements + kKeyHeads * kQkHalfs;
+static_assert(kPrepElements * sizeof(std::uint16_t) % 16 == 0);
+
 template <RecurrentStateType ST>
 void launch_scan_c32(const Rows& rows, const std::uint16_t* ws16, const std::uint16_t* qk16,
     const float* state_in, float* state_out, std::uint32_t count, cudaStream_t stream) {
@@ -486,15 +505,7 @@ bool fast_conv_enabled() {
 }
 
 float* ensure_ws(std::uint32_t count) {
-    const std::size_t need = gc::workspace_floats(kValueHeads, count);
-    thread_local float* ws = nullptr;
-    thread_local std::size_t cap = 0;
-    if (need > cap) {
-        if (ws) cudaFree(ws);
-        check(cudaMalloc(&ws, need * sizeof(float)), "gdn chunk ws");
-        cap = need;
-    }
-    return ws;
+    return chunk_workspace<float, gc::workspace_floats(kValueHeads, gc::kChunk)>(count, "TF32 chunk workspace");
 }
 
 void launch_chunk(const Rows& rows, std::uint32_t count, const float* state_in, float* state_out, cudaStream_t stream) {
@@ -577,8 +588,9 @@ void launch_core_split(const std::uint16_t* input, std::uint64_t input_stride, c
     if (count >= 64U && gdn_tc::chunk_enabled() &&
         (tuning.state_type == RecurrentStateType::f32 || tc_bf16_chunk_admitted)) {
         if (gdn_tc::chunk_mode() == 3) {
-            std::uint16_t* ws16 = gdn_tc::bf16c::ensure_ws_bf16(count);
-            std::uint16_t* qk16 = gdn_tc::bf16c::ensure_qk_bf16(count);
+            auto* ws16 = gdn_tc::chunk_workspace<std::uint16_t, gdn_tc::bf16c::kTotalElements>(
+                count, "BF16 chunk and Q/K workspace");
+            auto* qk16 = ws16 + gdn_tc::bf16c::kPrepElements * gdn_tc::gc::chunks(count);
             gdn_tc::bf16c::chunk_prep_bf16_kernel<<<dim3(gdn_tc::gc::chunks(count), kValueHeads), 128, 0, stream>>>(rows, ws16, qk16, count);
             check(cudaGetLastError(), "gdn bf16 chunk prep");
             if (dop) cudaEventRecord(ev[3], stream);

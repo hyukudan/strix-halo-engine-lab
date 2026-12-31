@@ -193,6 +193,8 @@ SITE_TIERS = {
     # docs/engine/prefill/router-bf16-wmma.md: the capability prompt route's router logits on BF16 WMMA (own identity
     # router-bf16-wmma-v1, FAST/TURBO explicit opt-in, EXACT declines). Default off.
     "STRIX_QPF2K_ROUTER_WMMA": "fast",
+    # CUDA prefill selects BF16 mode 3 in TURBO at the read site, independently of HIP FP16 WMMA.
+    "STRIX_QRTX_GDN_CHUNK": "turbo",
     # docs/engine/prefill/glm-index-row-split.md: row ownership and byte-copy gathering only, OFF/ON bitwise on the pair.
     "STRIX_GLM_PF_IDX_SPLIT": "exact",
     # docs/engine/serving/serving.md: native EXACT R1 scratch is reused after completion.

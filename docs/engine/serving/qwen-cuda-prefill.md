@@ -170,3 +170,16 @@ Multi-turn sessions for any OpenAI-compatible server: `scripts/bench/common/sess
 `--client-cmd` client): one conversation over T turns, N sibling conversations with the same system prompt and tools,
 and the history with user turn 2 edited; per request it prints wall time (max_tokens small), prompt tokens,
 `cached_tokens` and a hash of the answer (equal hashes across arms = same greedy answer).
+
+## GDN numerical modes
+
+CUDA reads `STRIX_QRTX_GDN_CHUNK` once per process. Unset, it selects BF16
+tensor-core mode 3 under TURBO and serial mode 0 under FAST and EXACT.
+Set `0` to force serial recurrence. Modes 1 and 2 select TF32 scans with
+FP32 state. Mode 3 also admits 16-bit state with window rounding. Blocks
+below 64 rows and unsupported state combinations use serial recurrence.
+Chunk arithmetic can change logits. The HIP FP16 switch is separate.
+
+On workspace growth the allocator checks the requested bytes against free
+device memory, including both BF16 preparation and Q/K storage in mode 3.
+Overflow or insufficient memory stops the request without changing modes.

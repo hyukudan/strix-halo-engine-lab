@@ -2517,7 +2517,7 @@ Removal candidates, not proven dead.
 | `STRIX_QRTX_EXPERT_TURBO_ROWS` | text | site | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_QRTX_EXPERT_WIDE_TILE` | text | site | unclassified | `docs/optimizations.json` |
 | `STRIX_QRTX_FLAT_BLOCKS` | text | site | unclassified | `docs/engine/serving/qwen-cuda-prefill.md` |
-| `STRIX_QRTX_GDN_CHUNK` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_QRTX_GDN_CHUNK` | text | site | turbo | `docs/engine/serving/qwen-cuda-prefill.md` |
 | `STRIX_QRTX_GDN_DECODE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QRTX_GDN_OVERLAP` | flag | on | unclassified | `docs/engine/kernels/gdn-prefill-overlap.md` |
 | `STRIX_QRTX_GDN_PROF` | flag | off | unclassified | **UNDOCUMENTED** |
