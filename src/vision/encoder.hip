@@ -13,6 +13,7 @@
 // Buffers: encoder_layout.hpp (the same numbers plan() reports). Input pads of the GEMM (in % 128) are zero columns.
 // EncoderForms (strix/vision/encoder.hpp) selects other forms of the same steps, each off by default: their kernels
 // stand next to the incumbent ones, which they leave unchanged.
+#include "strix/env_flags.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/vision/encoder.hpp"
@@ -810,6 +811,16 @@ struct StoragePolicy : BidirPolicy<D, DP, Terms> {
     __host__ __device__ static mask::Range key_range(const Args& a) { return mask::all_keys(a.n); }
 };
 
+// One-term D=80 only. Double the number of independent 16-query waves sharing K/V.
+// Both key layouts retain their per-wave mask and ascending 16-key reduction order.
+template <template <unsigned, unsigned, unsigned> class Policy>
+struct WideAttention80 : Policy<80, 80, 1> {
+    using Shape = attn_core::dense::Shape<80, 1, 1, 128>;
+    static_assert(Shape::threads == 256 && Shape::per_thread == 1 && Shape::lds_bytes == 15616);
+    static constexpr unsigned kWavesPerEu =
+        attn_core::dense::occupancy_target(Shape::frags, Shape::per_thread, 1, Shape::waves);
+};
+
 unsigned blocks_of(std::size_t count) { return static_cast<unsigned>((count + 255U) / 256U); }
 
 // ---- host side ---------------------------------------------------------------------------------------------------
@@ -978,6 +989,7 @@ struct Block {
 struct Encoder::Impl {
     EncoderConfig cfg;
     EncoderOptions opt;
+    const bool wide_attention_80 = envcfg::strict_flag("STRIX_VISION_ATTN_128", false);
     hipStream_t stream = nullptr;
     bool loaded = false;
     EncoderLoadStats load_stats;
@@ -1222,7 +1234,15 @@ struct Encoder::Impl {
             switch (d) {
             case 64: attn_core::dense::launch<Policy<64, 64, Terms>>(slice, slice.heads, stream); break;
             case 72: attn_core::dense::launch<Policy<72, 80, Terms>>(slice, slice.heads, stream); break;
-            case 80: attn_core::dense::launch<Policy<80, 80, Terms>>(slice, slice.heads, stream); break;
+            case 80:
+                if constexpr (Terms == 1) {
+                    if (wide_attention_80) {
+                        attn_core::dense::launch<WideAttention80<Policy>>(slice, slice.heads, stream);
+                        break;
+                    }
+                }
+                attn_core::dense::launch<Policy<80, 80, Terms>>(slice, slice.heads, stream);
+                break;
             case 96: attn_core::dense::launch<Policy<96, 96, Terms>>(slice, slice.heads, stream); break;
             case 128: attn_core::dense::launch<Policy<128, 128, Terms>>(slice, slice.heads, stream); break;
             default: throw std::invalid_argument("vision encoder: head dimension");
