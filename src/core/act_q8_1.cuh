@@ -9,6 +9,7 @@
 #endif
 
 #include "strix/core/warp_reduce_inline.cuh"
+#include "strix/env_flags.hpp"
 
 namespace strix::core::act_q8_1 {
 
@@ -188,8 +189,25 @@ __global__ __launch_bounds__(128) void quantize_f32_to_q8_1_g64_masked_kernel(
     quantize_f32_to_q8_1_g64_group(X, Q, S, warp_id, lane);
 }
 
+// k is a multiple of 64, so even a partial final iteration has complete
+// pairs. Only name the two participating lanes in the CUDA sync mask.
+template <bool Share, typename Scale>
+__device__ __forceinline__ float load_g64_scale(const Scale *ptr, unsigned lane) {
+    float value = 0.0f;
+    if (!Share || (lane & 1U) == 0U) {
+        if constexpr (sizeof(Scale) == 2) value = f16_bits_to_f32(__ldg(ptr));
+        else value = __ldg(ptr);
+    }
+    if constexpr (!Share) return value;
+#if defined(__CUDACC__)
+    return __shfl_sync(3U << (lane & 30U), value, 0, 2);
+#else
+    return __shfl(value, 0, 2);
+#endif
+}
+
 // Load and unpack each weight vector once for all T activation rows.
-template <int T>
+template <int T, bool Share = false>
 __device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_tile_row_impl(
     const std::uint8_t *__restrict__ W,
     const std::int8_t *__restrict__ QX,
@@ -206,7 +224,7 @@ __device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_tile_row_impl(
     for (unsigned jj = lane; jj < n32; jj += 32U) {
         const uint4 wv = load_nt_u4(w4 + jj);
         const unsigned grp = jj >> 1U;
-        const float d_w = f16_bits_to_f32(__ldg(sc + grp));
+        const float d_w = load_g64_scale<Share>(sc + grp, lane);
 
         std::int32_t wq0, wq1, wq2, wq3, wq4, wq5, wq6, wq7;
         unpack_i4x8_to_i8x4_pair(wv.x, wq0, wq1);
@@ -228,7 +246,7 @@ __device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_tile_row_impl(
             a1 = dot4_i8(wq5, static_cast<std::int32_t>(x1.y), a1);
             a0 = dot4_i8(wq6, static_cast<std::int32_t>(x1.z), a0);
             a1 = dot4_i8(wq7, static_cast<std::int32_t>(x1.w), a1);
-            const float d_x = __ldg(SX + size_t(m) * n_groups + grp);
+            const float d_x = load_g64_scale<Share>(SX + size_t(m) * n_groups + grp, lane);
             sum[m] = fmaf(d_w * d_x, static_cast<float>(a0 + a1), sum[m]);
         }
     }
@@ -242,13 +260,14 @@ __device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_tile_row_impl(
     }
 }
 
+template <bool Share = false>
 __device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_t8_row_impl(
     const std::uint8_t *__restrict__ W,
     const std::int8_t *__restrict__ QX,
     const float *__restrict__ SX,
     float *__restrict__ Y,
     unsigned k, unsigned rows, float clamp, unsigned r, unsigned lane, unsigned valid_rows) {
-    matmat_iu4_g64_soa_q8_1_tile_row_impl<8>(W, QX, SX, Y, k, rows, clamp, r, lane, valid_rows);
+    matmat_iu4_g64_soa_q8_1_tile_row_impl<8, Share>(W, QX, SX, Y, k, rows, clamp, r, lane, valid_rows);
 }
 
 // Compact verify tiles use [T,k] codes and [T,k/64] scales, with no padding.
@@ -304,17 +323,18 @@ inline void dispatch_matmat_iu4_g64_soa_q8_1_t4(
         W, q_buf, s_buf, Y, k, rows, clamp);
 }
 
+template <bool Share = false>
 __device__ __forceinline__ void matmat_iu4_g64_soa_q8_1_t8_row(
     const std::uint8_t *__restrict__ W,
     const std::int8_t *__restrict__ QX,
     const float *__restrict__ SX,
     float *__restrict__ Y,
     unsigned k, unsigned rows, float clamp, unsigned r, unsigned lane) {
-    matmat_iu4_g64_soa_q8_1_t8_row_impl(W, QX, SX, Y, k, rows, clamp, r, lane, 8U);
+    matmat_iu4_g64_soa_q8_1_t8_row_impl<Share>(W, QX, SX, Y, k, rows, clamp, r, lane, 8U);
 }
 
 // On sm_120, target four 256-thread blocks to keep the unrolled tile in registers.
-template <int RPB = 8>
+template <int RPB = 8, bool Share = false>
 __global__
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
 __launch_bounds__(RPB * 32, RPB == 8 ? 4 : 1)
@@ -331,7 +351,7 @@ void matmat_iu4_g64_soa_q8_1_t8_kernel(
     const unsigned lane = threadIdx.x & 31U;
     const unsigned r = blockIdx.x * RPB + wid;
     if (r >= rows) return;
-    matmat_iu4_g64_soa_q8_1_t8_row(W, QX, SX, Y, k, rows, clamp, r, lane);
+    matmat_iu4_g64_soa_q8_1_t8_row<Share>(W, QX, SX, Y, k, rows, clamp, r, lane);
 }
 
 inline void dispatch_matmat_iu4_g64_soa_q8_1_t8(
@@ -344,6 +364,11 @@ inline void dispatch_matmat_iu4_g64_soa_q8_1_t8(
         const unsigned total_groups = 8U * n_groups;
         quantize_f32_to_q8_1_g64_kernel<<<(total_groups + 3U) / 4U, 128, 0, stream>>>(
             X, q_buf, s_buf, 8U, k);
+    }
+    if (envcfg::act_q8_1_t8_pair_scales()) {
+        matmat_iu4_g64_soa_q8_1_t8_kernel<8, true><<<(rows + 7U) / 8U, 256, 0, stream>>>(
+            W, q_buf, s_buf, Y, k, rows, clamp);
+        return;
     }
     matmat_iu4_g64_soa_q8_1_t8_kernel<8><<<(rows + 7U) / 8U, 256, 0, stream>>>(
         W, q_buf, s_buf, Y, k, rows, clamp);
@@ -503,7 +528,7 @@ struct MultiOutput {
 
 // Flatten active rows so uneven projections need no padding. Every lane
 // in a warp selects the same matrix, even across a block boundary.
-template <int RPB, int BM, int N_MATS>
+template <int RPB, int BM, int N_MATS, bool Share = false>
 __global__ __launch_bounds__(RPB * 32) void matmat_iu4_g64_soa_q8_1_multi_kernel(
     const MultiOutput<N_MATS> outputs, const std::int8_t *QX, const float *SX, unsigned k) {
     static_assert(BM == 8 || BM == 16);
@@ -511,7 +536,7 @@ __global__ __launch_bounds__(RPB * 32) void matmat_iu4_g64_soa_q8_1_multi_kernel
     const auto selected = outputs.select(r);
     if (!selected.rows) return;
     if constexpr (BM == 8) {
-        matmat_iu4_g64_soa_q8_1_t8_row(
+        matmat_iu4_g64_soa_q8_1_t8_row<Share>(
             selected.W, QX, SX, selected.Y, k, selected.rows, selected.clamp, r, threadIdx.x & 31U);
     } else {
         matmat_iu4_g64_soa_q8_1_t16_row(
@@ -534,6 +559,13 @@ inline void dispatch_matmat_iu4_g64_soa_q8_1_multi(
         const unsigned total_groups = BM * (k >> 6);
         quantize_f32_to_q8_1_g64_kernel<<<(total_groups + 3U) / 4U, 128, 0, stream>>>(
             X, q_buf, s_buf, BM, k);
+    }
+    if constexpr (BM == 8) {
+        if (envcfg::act_q8_1_t8_pair_scales()) {
+            matmat_iu4_g64_soa_q8_1_multi_kernel<RPB, BM, N_MATS, true>
+                <<<1U + (rows - 1U) / RPB, RPB * 32, 0, stream>>>(outputs, q_buf, s_buf, k);
+            return;
+        }
     }
     matmat_iu4_g64_soa_q8_1_multi_kernel<RPB, BM, N_MATS>
         <<<1U + (rows - 1U) / RPB, RPB * 32, 0, stream>>>(outputs, q_buf, s_buf, k);
