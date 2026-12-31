@@ -4490,7 +4490,7 @@ struct Hy4CudaForward::Impl {
                         lk.lock();
                     }
                     if (engram_wait_stats) {
-                        engram_total_wait_ms +=
+                        engram_wait_ms_total +=
                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                     }
                 }
