@@ -1749,6 +1749,7 @@
 {"STRIX_NANO_COPY15_GRAPH", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_COPY15_POOL", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_COPY_MAX", "number", "site", "unclassified", "docs/toggles.md"},
+{"STRIX_NANO_COPY_VIEWS", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_DECODE_TP2", "text", "site", "unclassified", ""},
 {"STRIX_NANO_DENSE_BF16", "text", "site", "unclassified", ""},
 {"STRIX_NANO_DENSE_IU4A4", "text", "site", "unclassified", "docs/toggles.md"},

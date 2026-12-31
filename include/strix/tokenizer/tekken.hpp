@@ -18,6 +18,7 @@ class Tekken {
     explicit Tekken(const std::string &path);
     static Tekken from_json(std::string_view json);
     std::size_t size() const;
+    bool is_special(Id id) const;
     Id special(std::string_view name) const;
     // Ordinary text never injects control IDs.
     Tokens encode(std::string_view text) const;

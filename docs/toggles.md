@@ -460,6 +460,11 @@ into a separate policy (default off). It supersedes the n-gram and adaptive
 depth settings outside profiling and speculative timing. Matches of 16 tokens
 allow up to 15 candidates, matches of 3–15 allow up to three. Hits run target
 verification only. The next miss repairs skipped drafter KV and drafts one token.
+Within COPY15, `STRIX_NANO_COPY_VIEWS=1` requires the matching `tekken.json`
+in the model directory (first shard directory for explicit shards). It probes
+four-token chains in the original, de-numbered and JSON-escaped prompt blocks
+for up to seven candidates before short matches. Long matches retain priority.
+Control IDs separate blocks. Set `STRIX_NANO_COPY_VIEWS=0` (default) to disable.
 Within COPY15, `STRIX_NANO_COPY15_GRAPH=1` captures target verification and
 argmax per row count unless `--no-graph` is set. `STRIX_NANO_COPY15_POOL=1`
 retains hidden buffers per sequence up to the peak number of outstanding gaps.

@@ -39,6 +39,11 @@ void lines() {
         expect(v.plain, encode("beta\n"), encode("gamma"));
         expect(v.escaped, encode("beta\\n"), encode("gamma"));
     }
+    const auto mixed = views("before!\n1→ alpha\n2→ beta\n3→ gamma\nafter!");
+    expect(mixed.plain, encode("befo"), encode("re!\n"));
+    expect(mixed.plain, encode("alpha\n"), encode("beta\nga"));
+    expect(mixed.plain, encode("mma\n"), {});
+    expect(mixed.escaped, encode("afte"), encode("r!"));
     const auto crlf = views("8 | alpha\r\n9 | beta\r\n10 | gamma");
     expect(crlf.plain, encode("alpha"), encode("\r\nbeta\r"));
     for (auto text : {"1: aaaa\n2: bbbb", "1: aaaa\n3: bbbb\n4: cccc",

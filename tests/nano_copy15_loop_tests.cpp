@@ -68,15 +68,44 @@ void trace(bool code, Id prompt, Id acceptance) {
 }
 } // namespace
 
+struct ByteTokenizer {
+    bool is_special(Id id) const { return id == 0; }
+    std::vector<Id> encode(std::string_view text) const { return {text.begin(), text.end()}; }
+    std::string decode(std::span<const Id> ids) const { return {ids.begin(), ids.end()}; }
+};
+
+void view_round(std::string_view source, std::string_view anchor, std::string_view expected) {
+    ByteTokenizer tok;
+    auto seed = tok.encode(source);
+    seed.push_back(0);
+    seed.insert(seed.end(), anchor.begin(), anchor.end() - 1);
+    NanoCopy15Loop loop(seed, tok);
+    Id pos = static_cast<Id>(seed.size()), restored = 99;
+    const auto result = loop.try_copy(static_cast<Id>(anchor.back()), pos, pos + 8, 7, {},
+        [&](std::span<const Id> rows, std::uint64_t mask, std::span<Id> target) {
+            check(tok.decode(rows.subspan(1)) == expected);
+            check(mask == (1ULL << expected.size()) - 1);
+            target[0] = rows[1];
+            target[1] = 999;
+        }, [&](Id row) { restored = row; }, [](Id) { check(false); });
+    check(result.matched == 4 && result.accepted == 1 && restored == 1 && result.pending == 999);
+    check(pos == seed.size() + 2 && loop.history().tokens() == pos);
+}
+
 int main() {
+    view_round("1: alpha\n2: beta\n3: gamma", "pha\n", "beta\nga");
+    view_round("1: alpha\n2: beta\n3: gamma", "a\nbe", "ta\ngamm");
+    view_round("1: alpha\n2: beta\n3: gamma", "ha\\n", "beta\\ng");
+    view_round(R"({"name":"file"})", R"({\"n)", R"(ame\":\)");
     for (const char* value : {"", "0", "1"}) {
-        for (const char* name : {"STRIX_NANO_COPY15", "STRIX_NANO_COPY15_GRAPH", "STRIX_NANO_COPY15_POOL"}) {
+        for (const char* name : {"STRIX_NANO_COPY15", "STRIX_NANO_COPY15_GRAPH", "STRIX_NANO_COPY15_POOL", "STRIX_NANO_COPY_VIEWS"}) {
 #ifdef _WIN32
             check(_putenv_s(name, value) == 0);
 #else
             check((*value ? setenv(name, value, 1) : unsetenv(name)) == 0);
 #endif
         }
+        check(strix::envcfg::nano_copy_views() == (*value == '1'));
         check(strix::envcfg::nano_copy15_graph() == (*value == '1'));
         check(strix::envcfg::nano_copy15_pool() == (*value == '1'));
         check(strix::envcfg::nano_copy15() == (*value == '1'));
