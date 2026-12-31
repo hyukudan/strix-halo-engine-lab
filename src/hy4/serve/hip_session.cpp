@@ -281,7 +281,7 @@ private:
         const auto route = hb::prime::route_for(forward_, prompt_len, sp);
         if (route == hb::prime::Route::one) return std::nullopt;
         const std::uint32_t pw = forward_.window_rows(static_cast<std::uint32_t>(prompt_len));
-        if (route == hb::prime::Route::ring && !pair::ring::admits(pw, sp.rows)) return std::nullopt;
+        if (route == hb::prime::Route::ring && !pair::ring::admits(pw, hb::prime::ring_width(pw, sp.rows))) return std::nullopt;
         if (route == hb::prime::Route::stages && pw == 0U) return std::nullopt;
         return std::make_pair(route, std::move(sp));
     }
@@ -821,7 +821,8 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
                               (engram::cache_i8_bf16_enabled() ? 64ULL : 0ULL) |
                               (::strix::q6p::kernels_enabled() ? 128ULL : 0ULL) |
                               (hb::rows::tp_allreduce85_enabled(tp_fast) ? 256ULL : 0ULL) |
-                              (hb::rows::tp_ep2_enabled() ? 512ULL : 0ULL) | dual_bits | pf_bits,
+                              (hb::rows::tp_ep2_enabled() ? 512ULL : 0ULL) | dual_bits | pf_bits |
+                              (hb::prime::ring_auto_width() ? 1ULL << 17U : 0ULL),
                           local->options.prompt_window_band};
         if (dual_role) {
             const auto [id_hi, id_lo] = pack_instance_id(sv::worker_instance_id());

@@ -165,6 +165,12 @@ replaces the measured trip).
 
 For a windowed TP prompt, `--prefill-route auto` selects the shared layer-stage ring
 when its cost rule admits it. `--prefill-route one` prefills independently on each rank.
+The pair ring uses `--prompt-rows` by default. Set `STRIX_HY4_RING_AUTO_WIDTH=1` on
+both ranks to try equal windows of 256 to `--prompt-rows` rows, aligned to 8 rows.
+The ring tries the minimum window count per rank and then one more per rank.
+If neither divides the prefix evenly at an admissible width, it keeps the configured
+width. The step tail is unchanged. Two-rank HIP parity and speedup at 2K, 4K, 6K
+and 12K remain unverified.
 Both routes enter the same TP decode with each rank's cache and the drafter input in
 place. Expanded sliding attention reads the retained BF16 rows on the current owner and packs the
 latent once for both K and V. [Pair prefill and measured regime](../../engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode).

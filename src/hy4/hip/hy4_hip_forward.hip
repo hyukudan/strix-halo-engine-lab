@@ -5699,7 +5699,7 @@ struct Forward::Impl {
         if (a >= b || b > c.layers || (head && b != c.layers)) throw std::invalid_argument("hy4 hip forward: range window layers");
         if (pos != 0U) throw std::logic_error("hy4 hip forward: range windows start a prompt (reset first)");
         const auto R = static_cast<std::uint32_t>(win.size());
-        const auto plan = stage_window_plan(start, R, rmax);
+        const auto plan = prompt_plan(start, R, rmax);
         if (plan.windows.size() != 1U || plan.tail != 0U || plan.windows.front().p0 != start || plan.windows.front().rows != R)
             throw std::logic_error("hy4 hip forward: a range window is one whole prompt window (no tail rows)");
         if (std::size_t{start} + R > context) throw std::runtime_error("hy4 hip forward: context full");
