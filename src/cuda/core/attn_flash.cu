@@ -1574,15 +1574,15 @@ cudaError_t attention_prefill_flash(const AttentionDims& d, const float* q, cons
     return cudaGetLastError();
 }
 
-bool can_launch_prepared_flash_geometry(const AttentionDims& d, const PreparedBf16Flash& prepared,
+static bool valid_flash_geometry(const AttentionDims& d, const PreparedBf16Flash& prepared,
                                          const float* q, std::uint32_t pos0, std::uint32_t rows,
-                                         float* out, FlashPipe pipe) {
+                                         float* out, FlashPipe pipe, unsigned expected_dim) {
     constexpr std::uint32_t limit = UINT32_MAX - QB - KT;
     constexpr auto grid_limit = static_cast<std::uint32_t>(std::numeric_limits<int>::max());
     constexpr auto max_floats = std::numeric_limits<std::size_t>::max() / sizeof(float);
     constexpr auto max_bf16 = std::numeric_limits<std::size_t>::max() / sizeof(__nv_bfloat16);
     const auto aligned = [](const void* ptr) { return ptr && reinterpret_cast<std::uintptr_t>(ptr) % 16U == 0; };
-    if (d.head_dim != kPreparedDim || rows == 0 || d.heads == 0 || d.kv_heads == 0 || d.heads % d.kv_heads != 0 ||
+    if (d.head_dim != expected_dim || rows == 0 || d.heads == 0 || d.kv_heads == 0 || d.heads % d.kv_heads != 0 ||
         d.heads / d.kv_heads > head_shapes::kPreparedGroupCapacity || !std::isfinite(d.scale) || d.heads > limit / d.head_dim ||
         pos0 > limit || rows > limit - pos0 || d.heads > grid_limit / ((rows + QB - 1U) / QB) ||
         !aligned(q) || !aligned(out) || q == out ||
@@ -1598,6 +1598,51 @@ bool can_launch_prepared_flash_geometry(const AttentionDims& d, const PreparedBf
         ? attn_core::mask::block_tile_range(pos0, rows, prepared.window, prepared.row_window).begin
         : attn_core::mask::window_lo(pos0, prepared.window);
     return prepared.wrapped ? prepared.window != 0 && d.max_positions >= end - begin : d.max_positions >= end;
+}
+
+bool can_launch_prepared_flash_geometry(const AttentionDims& d, const PreparedBf16Flash& prepared,
+                                         const float* q, std::uint32_t pos0, std::uint32_t rows,
+                                         float* out, FlashPipe pipe) {
+    return valid_flash_geometry(d, prepared, q, pos0, rows, out, pipe, kPreparedDim);
+}
+
+namespace {
+__global__ void unpack_flash_qkv(const float* x, float* q, __nv_bfloat16* k, __nv_bfloat16* v,
+                                 unsigned width, std::size_t count) {
+    const auto i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const auto src = i + 2 * (i / width) * width;
+    q[i] = x[src];
+    k[i] = __float2bfloat16_rn(x[src + width]);
+    v[i] = __float2bfloat16_rn(x[src + 2 * width]);
+}
+}  // namespace
+
+cudaError_t try_bidirectional_qkv_flash(const AttentionDims& d, const float* qkv, float* out,
+                                        void* scratch, cudaStream_t stream, bool& launched) {
+    launched = false;
+    const unsigned rows = d.max_positions;
+    PreparedBf16Flash prepared{};
+    prepared.bidirectional = true;
+    auto* q = static_cast<float*>(scratch);
+    if ((d.head_dim != 64U && d.head_dim != kPreparedDim) || d.heads != d.kv_heads ||
+        !qkv || reinterpret_cast<std::uintptr_t>(qkv) % 16U || qkv == q || qkv == out ||
+        !valid_flash_geometry(d, prepared, q, 0, rows, out, FlashPipe::pad2, d.head_dim))
+        return cudaSuccess;
+
+    const unsigned width = d.heads * d.head_dim;
+    const auto count = std::size_t{rows} * width;
+    const auto blocks = (count + 255U) / 256U;
+    if (blocks > static_cast<unsigned>(std::numeric_limits<int>::max())) return cudaSuccess;
+    // Both supported widths keep each contiguous plane 16-byte aligned.
+    auto* k = reinterpret_cast<__nv_bfloat16*>(q + count);
+    auto* v = k + count;
+    launched = true;
+    unpack_flash_qkv<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(qkv, q, k, v, width, count);
+    if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
+    if (d.head_dim == 64U)
+        return launch_flash_prepared<PadLayoutShape<64>, true>(d, prepared, q, k, v, 0, rows, out, stream, nullptr);
+    return launch_flash_prepared<PadLayoutShape<kPreparedDim>, true>(d, prepared, q, k, v, 0, rows, out, stream, nullptr);
 }
 
 bool can_launch_prepared_bf16_flash(const AttentionDims& d, const PreparedBf16Flash& prepared,

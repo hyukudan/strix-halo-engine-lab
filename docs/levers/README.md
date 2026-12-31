@@ -484,6 +484,7 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_SCREENED_HEAD_PDL` | flag | on | exact | **UNDOCUMENTED** |
 | `STRIX_CUDA_SCREENED_HEAD_STREAM_WEIGHTS` | flag | on | exact | **UNDOCUMENTED** |
 | `STRIX_CUDA_SPARSE_FLASH_MLA` | text | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_CUDA_VISION_FLASH` | flag | off | fast | `docs/engine/vision-adapters.md` |
 | `STRIX_CUDA_W6_POST_SCALE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_WEIGHT_READAHEAD` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_CYCLE_LOG` | text | site | diagnostic | `docs/engine/speculative/mtp-cost-tables.md` |

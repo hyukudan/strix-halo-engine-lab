@@ -156,6 +156,7 @@
 {"STRIX_CUDA_SCREENED_HEAD_PDL", "flag", "on", "exact", ""},
 {"STRIX_CUDA_SCREENED_HEAD_STREAM_WEIGHTS", "flag", "on", "exact", ""},
 {"STRIX_CUDA_SPARSE_FLASH_MLA", "text", "on", "unclassified", ""},
+{"STRIX_CUDA_VISION_FLASH", "flag", "off", "fast", "docs/engine/vision-adapters.md"},
 {"STRIX_CUDA_W6_POST_SCALE", "text", "site", "unclassified", ""},
 {"STRIX_CUDA_WEIGHT_READAHEAD", "text", "site", "unclassified", ""},
 {"STRIX_CYCLE_LOG", "text", "site", "diagnostic", "docs/engine/speculative/mtp-cost-tables.md"},

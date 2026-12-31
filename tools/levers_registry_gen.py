@@ -73,6 +73,7 @@ SITE_TIERS = {
     "STRIX_DS41_TIER_BANK_KEEP": "exact",
     "STRIX_DS41_TIER_CLEAN_EVICT": "exact",
     "STRIX_DS41_TIER_REVERT_UNUSED": "exact",
+    "STRIX_CUDA_VISION_FLASH": "fast",
     # docs/engine/vision-adapters.md: explicit schedules within the selected HIP arithmetic.
     "STRIX_VISION_HILO": "exact",
     "STRIX_VISION_MLP_PAIR": "exact",
