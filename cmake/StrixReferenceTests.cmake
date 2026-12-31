@@ -82,6 +82,11 @@ set_tests_properties(w2_pair_sparse_tests PROPERTIES LABELS "cpu;moe")
 strix_reference_test(nano_w2_pair_sparse_bind_tests)
 set_tests_properties(nano_w2_pair_sparse_bind_tests PROPERTIES LABELS "cpu;moe"
     ENVIRONMENT "STRIX_NANO_W2_PAIR_SPARSE=1")
+foreach(mode IN ITEMS mtp wide)
+    add_test(NAME nano_w2_pair_sparse_${mode} COMMAND nano_w2_pair_sparse_bind_tests ${mode})
+    set_tests_properties(nano_w2_pair_sparse_${mode} PROPERTIES LABELS "cpu;moe"
+        ENVIRONMENT "STRIX_NANO_W2_PAIR_SPARSE=1-${mode}")
+endforeach()
 add_test(NAME nano_w2_pair_sparse_disabled COMMAND nano_w2_pair_sparse_bind_tests off)
 set_tests_properties(nano_w2_pair_sparse_disabled PROPERTIES LABELS "cpu;moe"
     ENVIRONMENT "STRIX_NANO_W2_PAIR_SPARSE=0")

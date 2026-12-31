@@ -68,6 +68,39 @@ struct Runner {
     } pf;
 };
 
+void test_wide() {
+    constexpr Route ar{8, 1, true, false, false, false, false};
+    constexpr Route verify{8, 1, true, false, false, true, false};
+    constexpr Route copy{1, 1, true, false, false, true, false};
+    static_assert(nano::wide_target_rows(ar, false, false, 0, false, false, false) == 8);
+    static_assert(nano::wide_target_rows(verify, false, false, 1, true, false, true) == 16);
+    static_assert(nano::wide_target_rows(copy, false, false, 1, true, true, true) == 16);
+    static_assert(!nano::wide_target_rows(copy, false, false, 1, true, true, false));
+    static_assert(!nano::wide_target_rows(verify, true, false, 1, true, false, true));
+    static_assert(!nano::wide_target_rows(verify, false, true, 1, true, false, true));
+    static_assert(!nano::wide_target_rows(verify, false, false, 1, false, false, true));
+    static_assert(!nano::wide_target_rows(verify, false, false, 2, true, false, true));
+    auto invalid = ar;
+    invalid.concurrency = 9;
+    check(!nano::wide_target_rows(invalid, false, false, 0, false, false, true));
+    for (unsigned rows = 1; rows <= 17; ++rows) {
+        check(nano::verify_shape(rows, 10, 512, 768, true, 16) == (rows <= 16));
+        check(nano::routed_slots(rows, rows * 10, true, true) == (rows <= 16));
+        check(!nano::routed_slots(rows, rows * 10 - 1, true, true));
+    }
+    Buffer ids{160}, masks{640}, count{1}, act{160*4096}, slots{160*768};
+    struct {
+        unsigned cap;
+        Buffer *moe_ids, *d_uniq_eid, *d_uniq_mask, *d_uniq_count, *moe_act, *moe_slots;
+    } pf{16, &ids, &ids, &masks, &count, &act, &slots};
+    check(nano::wide_capacity(pf, 16));
+    for (auto* buf : {&ids, &masks, &count, &act, &slots}) {
+        --buf->n;
+        check(!nano::wide_capacity(pf, 16));
+        ++buf->n;
+    }
+}
+
 void test_mtp(bool requested) {
     using Mtp = nano::MtpReplacementRoute;
     constexpr Route base{1, 1, true, false, false, true, false};
@@ -317,8 +350,11 @@ static void check_routed(const std::vector<std::uint8_t>& raw) {
 
 int main(int argc, char** argv) {
     const bool mtp = argc > 1 && std::string_view(argv[1]) == "mtp";
-    fixture::test_mtp(mtp);
-    if (argc > 1 && !mtp) {
+    const bool wide = argc > 1 && std::string_view(argv[1]) == "wide";
+    fixture::test_wide();
+    check(nano::wide_requested() == wide);
+    fixture::test_mtp(argc == 1 || mtp);
+    if (argc > 1 && !mtp && !wide) {
         check(!nano::enabled());
         const auto empty = nano::pack_layer_w2_pair_sparse({});
         check(empty.codes.empty() && empty.exponents.empty());
