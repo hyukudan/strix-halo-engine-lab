@@ -1584,6 +1584,7 @@
 {"STRIX_MODEL_PREFAULT", "text", "site", "profile", "docs/optimizations.json"},
 {"STRIX_MODEL_REGISTER_CHUNK_BYTES", "text", "site", "unclassified", "docs/optimizations.md"},
 {"STRIX_MODEL_REGISTER_MLOCK", "text", "site", "unclassified", "docs/models/qwen3.8/README.es.md"},
+{"STRIX_MOE_B17_W1_TRANSPOSE", "flag", "off", "exact", "docs/toggles.md"},
 {"STRIX_MOE_BATCH_DECODE", "flag", "on", "unclassified", "docs/models/deepseek-v4.1/batch-rows16.md"},
 {"STRIX_MOE_COHORT_GROUPED", "flag", "on", "unclassified", ""},
 {"STRIX_MOE_COHORT_UNION_CSR", "flag", "off", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},
