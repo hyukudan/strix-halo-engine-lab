@@ -147,8 +147,24 @@ struct SampleBounds : Monotone {
     float cap;
 };
 
+inline bool pass1_ilp2_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_SCREENED_HEAD_PASS1_ILP2", false);
+    return enabled;
+}
+
+template <class Launch>
+inline void dispatch_pass1(bool streaming, Launch launch) {
+    if (pass1_ilp2_enabled()) {
+        if (streaming) launch.template operator()<true, true>();
+        else launch.template operator()<false, true>();
+    } else {
+        if (streaming) launch.template operator()<true, false>();
+        else launch.template operator()<false, false>();
+    }
+}
+
 // Pass 1 of one row (pass1_kernel: Monotone, pass1_unimodal_kernel: UnimodalHinges); only the per-row store differs.
-template <unsigned Bits, class T, bool Streaming = false>
+template <unsigned Bits, class T, bool Streaming = false, bool Ilp2 = false>
 __device__ __forceinline__ void pass1_body(PlaneView plane, const float* x, screened_head::Bound bound, State* state,
                                            float* upper, [[maybe_unused]] const T& t) {
     extern __shared__ float xs[];
@@ -170,39 +186,45 @@ __device__ __forceinline__ void pass1_body(PlaneView plane, const float* x, scre
         const std::uint8_t* base = plane.data + std::size_t{row} * plane.row_bytes;
         const std::uint16_t* scales = reinterpret_cast<const std::uint16_t*>(base + plane.scales_offset);
         float acc = 0.0F;
-        for (unsigned u = lane; u < units; u += 32U) {
+        struct SixBytes { std::uint8_t data[6]; };
+        const auto load_unit = [&](unsigned u) {
+            if constexpr (Bits == 6U) {
+                SixBytes packed;
+                if constexpr (Streaming) {
+                    using U16 = std::uint16_t __attribute__((aligned(2), may_alias));
+                    const auto* p6 = reinterpret_cast<const U16*>(base + 6U * u);
+#pragma unroll
+                    for (unsigned i = 0; i < 3U; ++i) {
+                        const auto h = strix::core::load_weight<true>(p6 + i);
+                        packed.data[2U * i] = static_cast<std::uint8_t>(h & 0xffU);
+                        packed.data[2U * i + 1U] = static_cast<std::uint8_t>(h >> 8U);
+                    }
+                } else {
+#pragma unroll
+                    for (unsigned i = 0; i < 6U; ++i) packed.data[i] = base[6U * u + i];
+                }
+                return packed;
+            } else if constexpr (Bits < 8U) {
+                using Word = std::conditional_t<Bits == 2U, std::uint16_t, unsigned>;
+                return strix::core::load_weight<Streaming>(reinterpret_cast<const Word*>(base + sizeof(Word) * u));
+            } else {
+                return strix::core::load_weight_u32x2<Streaming, 8U>(base + 8U * u);
+            }
+        };
+        const auto accumulate = [&](unsigned u, auto word) {
             float inner = 0.0F;
             const float4 x0 = *reinterpret_cast<const float4*>(xs + 8U * u);
             const float4 x1 = *reinterpret_cast<const float4*>(xs + 8U * u + 4U);
             const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
             if constexpr (Bits == 6U) {
-                if constexpr (Streaming) {
-                    using U16 = std::uint16_t __attribute__((aligned(2), may_alias));
-                    const auto* p6 = reinterpret_cast<const U16*>(base + 6U * u);
-                    const std::uint16_t h0 = strix::core::load_weight<true>(p6);
-                    const std::uint16_t h1 = strix::core::load_weight<true>(p6 + 1U);
-                    const std::uint16_t h2 = strix::core::load_weight<true>(p6 + 2U);
-                    const std::uint8_t grp[6] = {
-                        static_cast<std::uint8_t>(h0 & 0xffU), static_cast<std::uint8_t>(h0 >> 8U),
-                        static_cast<std::uint8_t>(h1 & 0xffU), static_cast<std::uint8_t>(h1 >> 8U),
-                        static_cast<std::uint8_t>(h2 & 0xffU), static_cast<std::uint8_t>(h2 >> 8U)};
 #pragma unroll
-                    for (unsigned j = 0; j < 8U; ++j)
-                        inner = __fmaf_rn(static_cast<float>(screened_head::six_bit_code(grp, j)), xv[j], inner);
-                } else {
-#pragma unroll
-                    for (unsigned j = 0; j < 8U; ++j)
-                        inner = __fmaf_rn(static_cast<float>(screened_head::six_bit_code(base, 8U * u + j)), xv[j], inner);
-                }
+                for (unsigned j = 0; j < 8U; ++j)
+                    inner = __fmaf_rn(static_cast<float>(screened_head::six_bit_code(word.data, j)), xv[j], inner);
             } else if constexpr (Bits < 8U) {
-                using Word = std::conditional_t<Bits == 2U, std::uint16_t, unsigned>;
-                const unsigned word = strix::core::load_weight<Streaming>(
-                    reinterpret_cast<const Word*>(base + sizeof(Word) * u));
 #pragma unroll
                 for (unsigned j = 0; j < 8U; ++j)
                     inner = __fmaf_rn(static_cast<float>(screened_head::offset_binary_code(word, Bits, j)), xv[j], inner);
             } else {
-                const uint2 word = strix::core::load_weight_u32x2<Streaming, 8U>(base + 8U * u);
 #pragma unroll
                 for (unsigned j = 0; j < 8U; ++j) {
                     const unsigned w32 = j < 4U ? word.x : word.y;
@@ -212,7 +234,19 @@ __device__ __forceinline__ void pass1_body(PlaneView plane, const float* x, scre
             }
             const float s = __uint_as_float(static_cast<unsigned>(strix::core::load_weight<Streaming>(scales + u / 4U)) << 16U);
             acc = __fmaf_rn(s, inner, acc);
+        };
+        // Expose two independent plane loads before decoding either. Keep one ordered
+        // FMA chain, including the last unpaired unit of each lane.
+        unsigned u = lane;
+        if constexpr (Ilp2) {
+            for (; u + 32U < units; u += 64U) {
+                const auto first = load_unit(u);
+                const auto second = load_unit(u + 32U);
+                accumulate(u, first);
+                accumulate(u + 32U, second);
+            }
         }
+        for (; u < units; u += 32U) accumulate(u, load_unit(u));
         const float yhat = dense_linear::wave_sum32(acc);
         const float residual = strix::core::load_weight<Streaming>(plane.residual + row);
         const float amplitude = strix::core::load_weight<Streaming>(plane.amplitude + row);
@@ -247,17 +281,17 @@ __device__ __forceinline__ void pass1_body(PlaneView plane, const float* x, scre
         if (lmax > -__builtin_inff()) atomicMax(&state->lkey, order_key(lmax));
     }
 }
-template <unsigned Bits, bool Streaming = false>
+template <unsigned Bits, bool Streaming = false, bool Ilp2 = false>
 __global__ void __launch_bounds__(kPass1Waves * 32U) pass1_kernel(PlaneView plane, const float* x,
                                                                   screened_head::Bound bound, State* state,
                                                                   float* upper) {
-    pass1_body<Bits, Monotone, Streaming>(plane, x, bound, state, upper, Monotone{});
+    pass1_body<Bits, Monotone, Streaming, Ilp2>(plane, x, bound, state, upper, Monotone{});
 }
-template <unsigned Bits, bool Streaming = false>
+template <unsigned Bits, bool Streaming = false, bool Ilp2 = false>
 __global__ void __launch_bounds__(kPass1Waves * 32U) pass1_unimodal_kernel(PlaneView plane, const float* x,
                                                                            screened_head::Bound bound, State* state,
                                                                            float* upper, UnimodalHinges t) {
-    pass1_body<Bits, UnimodalHinges, Streaming>(plane, x, bound, state, upper, t);
+    pass1_body<Bits, UnimodalHinges, Streaming, Ilp2>(plane, x, bound, state, upper, t);
 }
 
 // Compact: candidates i with g(upper[i]) >= g(L*). compact_kernel: g = the softcap (bounds on y); compact_g_kernel:
@@ -428,21 +462,19 @@ inline hipError_t enqueue_screened_greedy(const PlaneView& plane, const screened
     prep_kernel<<<1, 256, 0, stream>>>(x, head.width, bound, plane.max_amplitude, state, fold);
     const std::size_t lds = std::size_t{head.width} * sizeof(float);
     screened_head::dispatch_plane_bits(plane.bits, [&]<unsigned Bits> {
-        const auto run_pass1 = [&]<bool Streaming>() {
+        dispatch_pass1(stream_weights, [&]<bool Streaming, bool Ilp2> {
             if (unimodal) {
-                pass1_unimodal_kernel<Bits, Streaming><<<grids.pass1, kPass1Waves * 32U, lds, stream>>>(
+                pass1_unimodal_kernel<Bits, Streaming, Ilp2><<<grids.pass1, kPass1Waves * 32U, lds, stream>>>(
                     plane, x, bound, state, upper, *unimodal);
                 compact_g_kernel<<<grids.compact, kCompactThreads, 0, stream>>>(upper, head.rows, capacity, state, ids);
             } else if (identity) {
-                pass1_kernel<Bits, Streaming><<<grids.pass1, kPass1Waves * 32U, lds, stream>>>(plane, x, bound, state, upper);
+                pass1_kernel<Bits, Streaming, Ilp2><<<grids.pass1, kPass1Waves * 32U, lds, stream>>>(plane, x, bound, state, upper);
                 compact_g_kernel<<<grids.compact, kCompactThreads, 0, stream>>>(upper, head.rows, capacity, state, ids);
             } else {
-                pass1_kernel<Bits, Streaming><<<grids.pass1, kPass1Waves * 32U, lds, stream>>>(plane, x, bound, state, upper);
+                pass1_kernel<Bits, Streaming, Ilp2><<<grids.pass1, kPass1Waves * 32U, lds, stream>>>(plane, x, bound, state, upper);
                 compact_kernel<<<grids.compact, kCompactThreads, 0, stream>>>(upper, head.rows, head.softcap, capacity, state, ids);
             }
-        };
-        if (stream_weights) run_pass1.template operator()<true>();
-        else run_pass1.template operator()<false>();
+        });
     });
     // Build the view for the incumbent's pass-2 body.
     const dense_linear::View view = q8
@@ -733,21 +765,14 @@ inline hipError_t enqueue_screened_greedy_lanes(const screened_head_plan::Launch
         for (unsigned l = 0; l < a.lanes; ++l) {
             float* lane_upper = upper + std::size_t{l} * layout.upper_stride;
             screened_head::dispatch_plane_bits(a.plane.bits, [&]<unsigned Bits> {
-                if (unimodal) {
-                    if (stream_weights)
-                        pass1_unimodal_kernel<Bits, true><<<a.grids.pass1, kPass1Waves * 32U, lds, stream>>>(
+                dispatch_pass1(stream_weights, [&]<bool Streaming, bool Ilp2> {
+                    if (unimodal)
+                        pass1_unimodal_kernel<Bits, Streaming, Ilp2><<<a.grids.pass1, kPass1Waves * 32U, lds, stream>>>(
                             a.plane, lane_x(l), a.bound, state + l, lane_upper, *unimodal);
                     else
-                        pass1_unimodal_kernel<Bits, false><<<a.grids.pass1, kPass1Waves * 32U, lds, stream>>>(
-                            a.plane, lane_x(l), a.bound, state + l, lane_upper, *unimodal);
-                } else {
-                    if (stream_weights)
-                        pass1_kernel<Bits, true><<<a.grids.pass1, kPass1Waves * 32U, lds, stream>>>(
+                        pass1_kernel<Bits, Streaming, Ilp2><<<a.grids.pass1, kPass1Waves * 32U, lds, stream>>>(
                             a.plane, lane_x(l), a.bound, state + l, lane_upper);
-                    else
-                        pass1_kernel<Bits, false><<<a.grids.pass1, kPass1Waves * 32U, lds, stream>>>(
-                            a.plane, lane_x(l), a.bound, state + l, lane_upper);
-                }
+                });
             });
         }
     } else {
