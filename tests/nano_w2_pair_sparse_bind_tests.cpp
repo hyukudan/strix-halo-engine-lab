@@ -291,6 +291,56 @@ struct FourRows {
     }
 };
 
+static void check_grouped(const std::uint8_t* planes, std::size_t count) {
+    namespace detail = moe::w2_pair_detail;
+    static_assert(!detail::admits_pairs(1) && detail::admits_pairs(2));
+    static_assert(detail::admits_pairs(160) && !detail::admits_pairs(161));
+    for (unsigned distinct : {1U, 54U, 65U, 80U}) {
+        unsigned ids[80]{}, writes[80]{}, groups = 0;
+        for (unsigned j = 0; j < 80; ++j) ids[j] = j % distinct;
+        for (unsigned j = 0; j < 80; ++j) {
+            const unsigned mate = detail::pair_mate(ids, 80, j);
+            if (mate == j) continue;
+            ++groups;
+            ++writes[j];
+            if (mate == 80) continue;
+            check(mate > j && mate < 80 && ids[mate] == ids[j]);
+            ++writes[mate];
+        }
+        check(groups == (distinct == 1 ? 40 : distinct));
+        for (auto n : writes) check(n == 1);
+    }
+
+    // Compare every partial bit before the unchanged XOR tree. Include
+    // disjoint halves of the same byte, overlapping masks and empty blocks.
+    float ref[2][4][32]{}, got[2][4][32]{};
+    for (unsigned b = 0; b < nano::H/32; ++b) {
+        const unsigned masks[] = {b%3 ? 0x8000000fU : 0U, b%5 ? 0x400f0001U : 0U};
+        float x[2][32]{};
+        for (unsigned j = 0; j < 2; ++j)
+            for (unsigned t = 0; t < 32; ++t)
+                if (masks[j] & (1U << t)) x[j][t] = float(b+t+1)/(j ? -73.f : 19.f);
+        const auto idx = (nano::H/32+b)*nano::D;
+        const auto* row = planes + idx*16;
+        FourRows<false> dots[] = {{x[0]}, {x[1]}};
+        detail::PairDots<FourRows<false>> pair{dots[0], dots[1], masks[0], masks[1]};
+        detail::visit_four<false>(row, nano::D, masks[0] | masks[1], pair);
+        for (unsigned j = 0; j < 2; ++j) {
+            check(dots[j].visited == masks[j]);
+            if (!masks[j]) continue;
+            FourRows<false> single{x[j]};
+            detail::visit_four<false>(row, nano::D, masks[j], single);
+            for (unsigned i = 0; i < 4; ++i) {
+                const float scale = moe::e8m0_to_fp32(planes[count*16+idx+i]);
+                ref[j][i][b%32] += single.result(i)*scale;
+                got[j][i][b%32] += dots[j].result(i)*scale;
+                check(std::bit_cast<unsigned>(ref[j][i][b%32]) ==
+                      std::bit_cast<unsigned>(got[j][i][b%32]));
+            }
+        }
+    }
+}
+
 // Exercise the GGUF down orientation, including the final block of expert 1.
 static void check_routed(const std::vector<std::uint8_t>& raw) {
     constexpr auto blocks = nano::H / 32;
@@ -302,6 +352,7 @@ static void check_routed(const std::vector<std::uint8_t>& raw) {
         moe::w2_pair_detail::pack_block(raw.data(), planes.data(), count, blocks, nano::D, i);
 
     namespace detail = moe::w2_pair_detail;
+    check_grouped(planes.data(), count);
     check(detail::aligned_tile(planes.data(), planes.data()+count*16, nano::D));
     check(!detail::aligned_tile(planes.data()+1, planes.data(), nano::D));
     check(!detail::aligned_tile(planes.data(), planes.data()+1, nano::D));

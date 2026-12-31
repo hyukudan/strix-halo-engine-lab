@@ -212,7 +212,11 @@ inline bool try_launch_routed(const std::uint8_t* weights, unsigned experts,
     if (!weights || !experts || experts > E) return false;
     const auto* scales = weights + experts * code_bytes;
 #if defined(__HIPCC__)
-    return moe::try_launch_w2_pair_sparse<1, true>(policy(), weights, scales, x, y, H, D, 0,
+    const auto selected = policy();
+    if (moe::w2_pair_detail::admits_pairs(slots) && envcfg::flag("STRIX_HIP_W2_PAIR_DEDUP", false) &&
+        moe::try_launch_w2_pair_grouped(selected, weights, scales, x, y, H, D, ids, slots,
+                                        experts, stream, status)) return true;
+    return moe::try_launch_w2_pair_sparse<1, true>(selected, weights, scales, x, y, H, D, 0,
                                                    stream, status, 12, ids, slots);
 #else
     return moe::cuda::try_launch_w2_pair_sparse<1, true>(policy(), weights, scales, x, y, H, D,

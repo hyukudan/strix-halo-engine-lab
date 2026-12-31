@@ -1545,6 +1545,7 @@ Removal candidates, not proven dead.
 | `STRIX_HIP_STEP_EPILOGUE` | flag | on | unclassified | `docs/optimizations.md` |
 | `STRIX_HIP_STEP_PROLOGUE` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_HIP_TAIL_READOUT` | flag | on | unclassified | `docs/optimizations.md` |
+| `STRIX_HIP_W2_PAIR_DEDUP` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_HIP_WEIGHT_DUAL_COPY_QUEUE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HOST_DRIVER_PAGES` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HOST_FREE_PREPARE` | flag | off | unclassified | `docs/engine/scheduling/host-free-memory.md` |

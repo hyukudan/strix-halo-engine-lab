@@ -36,6 +36,40 @@ __global__ void w2_pair_sparse_kernel(const std::uint8_t* codes, const std::uint
     for (unsigned m = 0; m < M; ++m) y[m*width+r] = sum[m];
 }
 
+// Keep the capture-stable slot grid. Only leaders perform weight reads,
+// with no host count download, extra allocation or cross-CTA communication.
+static __global__ void w2_pair_grouped_kernel(const std::uint8_t* codes, const std::uint8_t* exps,
+                                              const float* x, float* y, unsigned mid, unsigned width,
+                                              const unsigned* ids, unsigned slots, unsigned experts) {
+    const unsigned slot = blockIdx.y;
+    if (ids[slot] >= experts) {
+        if (threadIdx.x < w2_pair_detail::tile_rows)
+            y[std::size_t(slot)*width + blockIdx.x*w2_pair_detail::tile_rows + threadIdx.x] = 0.f;
+        return;
+    }
+    const unsigned mate = w2_pair_detail::pair_mate(ids, slots, slot);
+    if (mate == slot) return;
+    if (mate == slots)
+        packed_down(codes, exps, x, y, mid, width, ids);
+    else
+        w2_pair_detail::routed_four_impl<PairDot32, 2, true>(codes, exps, x, y, mid, width, ids, mate);
+}
+
+// Local IDs and unweighted outputs only. Sharded projections retain their launch.
+inline bool try_launch_w2_pair_grouped(W2PairPolicy policy, const std::uint8_t* codes,
+                                       const std::uint8_t* exps, const float* x, float* y,
+                                       unsigned mid, unsigned width, const unsigned* ids,
+                                       unsigned slots, unsigned experts, hipStream_t stream,
+                                       hipError_t& status) {
+    if (!policy.enabled || !experts || !x || !y || !w2_pair_detail::admits_pairs(slots) ||
+        !w2_pair_detail::admit_routed(codes, exps, mid, width, ids, slots)) return false;
+    const dim3 grid(width / w2_pair_detail::tile_rows, slots);
+    w2_pair_grouped_kernel<<<grid, 32 * w2_pair_detail::waves, 0, stream>>>(
+        codes, exps, x, y, mid, width, ids, slots, experts);
+    status = hipGetLastError();
+    return true;
+}
+
 // False means the caller should retain the incumbent route. A submitted
 // launch reports its HIP status separately and must never be replayed on error.
 template<unsigned M, bool Routed = false, class... Route>
