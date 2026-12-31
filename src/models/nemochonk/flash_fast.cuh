@@ -3606,13 +3606,17 @@ private:
     }
 
     void verify_planar_w2(const PlanarResidentLayer &pl, unsigned rows, unsigned max_groups) {
-        if (rows == 2U) {
+        if (rows == 2U || ((rows == 3U || rows == 4U) &&
+                           strix::envcfg::flag("STRIX_FLASH_W2_PAIR_VERIFY34", false, strix::EnvFlagMatch::exact))) {
             const auto view = pl.pairs.view(rows, first_expert_);
             hipError_t status = hipSuccess;
+            auto launch = [&]<unsigned R>() {
+                return w2_pair::try_launch_routed<R>(view, first_expert_, d_ver_ids_, kTopK,
+                    d_ver_moe_act_slots_, d_ver_moe_y_slots_, d_ver_wts_, kRoutedScale, stream_, status);
+            };
             if (view.experts == expert_count_ &&
-                w2_pair::try_launch_routed<2>(view, first_expert_, d_ver_ids_, kTopK,
-                                              d_ver_moe_act_slots_, d_ver_moe_y_slots_, d_ver_wts_,
-                                              kRoutedScale, stream_, status)) {
+                (rows == 2U ? launch.operator()<2>() :
+                 rows == 3U ? launch.operator()<3>() : launch.operator()<4>())) {
                 gpu::check(status);
                 return;
             }

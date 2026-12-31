@@ -1027,6 +1027,8 @@ void ffn_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
                                       up_op == a8::WeightOperand::int4_g128 && down_op == a8::WeightOperand::int4_g128;
             if (rot_moe_active(l))
                 experts_rot_lut(l, R, vr.z, vr.ids, vr.rawdots);
+            // The union reader below cannot decode these operands. Batching needs a dense
+            // reader with row-strided inputs, IDs and outputs, preserving each row's reduction.
             else if (wg.type == kTypeBf16 || wg.type == 8U)  // next-token block (BF16 or compact Q8_0)
                 for (std::uint32_t r = 0; r < R; ++r)
                     experts_dense(wg, wu, wd, vr.z + r * L, vr.ids + r * K, vr.rawdots + r * K * L);

@@ -5,6 +5,7 @@
 #include "moe_core/decode.hpp"
 // GLM-5.3-Flash decode MoE (identity and launch structure: glm_moe.hpp).
 #include "glm/moe/glm_moe.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 
 #include "glm/common/glm_math.hpp"
@@ -853,6 +854,15 @@ template <int MaxR, bool Pipe> void launch_rows(const Args& a, bool router, hipS
     const bool auto_splitk1 = forced == 0U && strix::moe_core::decode_splitk1_enabled() &&
                               strix::moe_core::decode_splitk1_fills_device(kGuGroups * gu_slots * 2U);
     const unsigned sg = auto_splitk1 ? kGateSplits : split_group(static_cast<unsigned>(MaxR));
+    // Keep the chosen split and workspace contract. Only specialize the ordinary SG2 trellis path.
+    if constexpr (MaxR == 8 && !Pipe) {
+        if (sg == 2 && a.rows >= 5 && a.rows < 8 &&
+            strix::envcfg::flag("STRIX_GLM_MOE_TRIM_ROWS", false, strix::EnvFlagMatch::exact)) {
+            if (a.rows == 5) return launch_rows_sg<5, 2, false>(a, router, stream, marks, sp);
+            if (a.rows == 6) return launch_rows_sg<6, 2, false>(a, router, stream, marks, sp);
+            return launch_rows_sg<7, 2, false>(a, router, stream, marks, sp);
+        }
+    }
     switch (sg) {
     case 1: launch_rows_sg<MaxR, 1, Pipe>(a, router, stream, marks, sp); break;
     case 2: launch_rows_sg<MaxR, 2, Pipe>(a, router, stream, marks, sp); break;
