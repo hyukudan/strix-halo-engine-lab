@@ -529,6 +529,7 @@ struct Hy4CudaForward::Impl {
     bool graphs_enabled = true;
     bool whole_graphs_enabled = true;
     bool engram_wait_stats = false;
+    std::uint32_t engram_spec_batch = 2U;
     std::uint64_t engram_whole_steps = 0U;
     std::uint64_t engram_whole_all_staged = 0U;
     std::uint64_t engram_whole_split_launches = 0U;
@@ -778,6 +779,7 @@ struct Hy4CudaForward::Impl {
         graphs_enabled = opts.enable_cuda_graphs && ::strix::envcfg::flag("STRIX_HY4_CUDA_GRAPHS", true);
         whole_graphs_enabled = graphs_enabled && ::strix::envcfg::flag("STRIX_HY4_CUDA_WHOLE_GRAPHS", true);
         engram_wait_stats = ::strix::envcfg::flag("STRIX_HY4_CUDA_ENGRAM_WAIT_STATS", false);
+        engram_spec_batch = ::strix::envcfg::number<std::uint32_t>("STRIX_HY4_CUDA_ENGRAM_SPEC_BATCH", 2U, 0U, 2U);
         short_mla_buckets = ::strix::envcfg::flag("STRIX_HY4_CUDA_SHORT_MLA_BUCKETS", false);
         const bool env_mma1_r2 = ::strix::envcfg::flag("STRIX_HY4_CUDA_MMA1_R2", true);
         mma1_r2_enabled = opts.q8_prefill_mma1 && env_mma1_r2;
@@ -994,8 +996,12 @@ struct Hy4CudaForward::Impl {
                         continue;
                     }
 
-                    // Publish L1 and L11 independently. Batch only later small reads in token order.
-                    const auto first_batch = (!speculative && R >= 64U) ? n_ord : std::min(n_ord, 2U);
+                    // Publish L1 and L11 independently by default. For speculative decode,
+                    // STRIX_HY4_CUDA_ENGRAM_SPEC_BATCH controls how many leading ordinals publish
+                    // individually (2: ord0, ord1, [ord2,ord3]; 1: ord0, [ord1..]; 0: all in one call).
+                    const auto first_batch = (!speculative && R >= 64U)
+                        ? n_ord
+                        : std::min(n_ord, speculative ? engram_spec_batch : 2U);
                     for (std::uint32_t slot = 0U; slot < first_batch; ++slot) {
                         const std::uint32_t table_ord = active_engram_table_ords[slot];
                         async_engram.reqs_ord0.clear();
