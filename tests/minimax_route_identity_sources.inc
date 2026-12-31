@@ -411,7 +411,7 @@
 {"src/moe_core/hip_moe_gsq_f16_prefill.inc", 0xe07080ff9d6a85d0ULL},
 {"src/moe_core/hip_moe_gsq_weights.inc", 0xd960fad228155111ULL},
 {"src/moe_core/hip_moe_gsq_wmma_prefill.inc", 0xb3cb4d7dffe36241ULL},
-{"src/moe_core/hip_moe_int4_g128_w4a4.hpp", 0xf2a19a863a6dd748ULL},
+{"src/moe_core/hip_moe_int4_g128_w4a4.hpp", 0x502dd342c6357884ULL},
 {"src/moe_core/hip_moe_lockstep.inc", 0xb5c13f638aaca12fULL},
 {"src/moe_core/hip_moe_lockstep_a8.inc", 0xd839c035d5d0d001ULL},
 {"src/moe_core/hip_moe_prefill_core2.inc", 0xf712a113feeaac96ULL},
