@@ -1,8 +1,12 @@
 # `tools/blender_check/`
 
-Deterministic, CPU-only GLB geometry checker, baseline-relative gate, warm worker,
-3-transport iterative LLM loop, CLI entry point, and stdio MCP server (P0a + P0b + P1a + P1b).
-No GPU dependency and no external face-asset dependencies.
+Run GLB preflight, validate jobs and check geometry on CPU using the CLI or
+stdio MCP server. The fixtures need no external face assets.
+
+**Autonomous repair is unavailable.** The bundled worker sets
+`EVAL_AVAILABLE = False` and lacks native import, evaluation and export handlers.
+The loop fails closed pending implementation and native end-to-end proof.
+A clean diagnostic or passing controller tests cannot certify a repaired asset.
 
 ## Files
 
@@ -11,14 +15,16 @@ No GPU dependency and no external face-asset dependencies.
 | `job.schema.json` | JSON Schema describing asset, frame/axes, fixed cameras, references (`basis`), exposed controls, regions, contact pairs, limits, and budgets |
 | `preflight.py` | Stdlib-only GLB integrity & safety check run **before** Blender sees the file |
 | `checks.py` | Pure `numpy` geometry, topology, normal, morph, contact-pair, UV, silhouette, and landmark checks (no `bpy` import) |
-| `gate.py` | Pure 5-line accept/reject gate comparing candidate against baseline and current best |
+| `job_validation.py` | Shared schema validation, unique identifiers and cross-reference checks |
+| `defects.py` | Defect identity, measured excess and regression matching |
+| `gate.py` | Pure five-rule accept/reject gate comparing candidate against baseline and current best |
 | `check_glb.py` | Thin `bpy` CLI shell writing `report.json` |
 | `make_fixtures.py` | Pure Python/numpy generator for the synthetic face + eyelid + eyeball test fixture and 8 seeded defect GLBs |
 | `worker.py` | Warm JSON-lines Blender subprocess worker & parent supervisor (fd 1 redirect to stderr, stale-state rejection, recycle policy, timeout + Windows Job Object tree kill/restart) |
 | `search.py` | Stdlib-only bounded coordinate/pattern inner numeric search (`<= 8` controls), memoized tiered eval cache (`T0`/`T1`/`T2`), and 2-eval finite-difference sensitivity hints |
 | `llm.py` | Model-agnostic 3-transport LLM client (`schema`, `tools`, `json_text`), runtime schema generator (server-allowed keywords only), strict validator, 1 repair attempt, and compact `< 1.5 KB` feedback formatter |
 | `loop.py` | Outer iterative controller (`max_turns` 3..6, stops after 2 non-accepts, stateless prompt rebuild, JSONL attempts log, fresh-process certification hook) |
-| `run_loop.py` | Single stdlib-only CLI entry point tying `worker.py` + `llm.py` + `loop.py` together against any OpenAI-compatible `strix serve` URL |
+| `run_loop.py` | Repair CLI with job, asset and worker availability checks |
 | `mcp_server.py` | Stdlib-only newline-delimited JSON-RPC 2.0 stdio MCP server exposing `blender_validate_job`, `blender_preflight`, and `blender_check_glb` |
 
 ## Frames and units
@@ -28,48 +34,75 @@ No GPU dependency and no external face-asset dependencies.
 - **Blender frame (`blender_z_up`):** right-handed, **`+Z` up**, **`-Y` forward** (applied automatically by Blender's glTF importer).
 - Every `report.json` explicitly records `"frame"` and `"units"`.
 
-## Exit codes
+## Checker exit codes (`check_glb.py`)
 
 | Code | Meaning |
 |---:|---|
 | `0` | Pass: preflight passed, evaluation completed, zero violations |
 | `1` | Fail: preflight rejected the file, or one or more violations were reported |
-| `2` | Error: invalid CLI arguments, I/O error, import error, or incomplete evaluation |
+| `2` | Error: invalid CLI arguments, handled I/O error, import error, or incomplete evaluation |
+
+Check report freshness and completeness as well as the exit code. With
+`--python-exit-code 1`, an uncaught exception can also produce exit 1.
 
 ## Basis rules (`measured` | `observed` | `estimated`)
 
-Every numeric metric carries a `basis`:
+Metric sources have three meanings.
 
 - **`measured`**: computed directly from the mesh geometry for the given file and tolerance.
 - **`observed`**: compared against a real reference (user-supplied image or human-confirmed landmark).
 - **`estimated`**: derived from a template prior, generated profile, model-placed landmark, or hidden depth.
 
-The gate enforces:
+The schema can describe cameras and references. The checker has no reference
+mask loader or 3D landmark binding. MCP refuses nonempty references for native
+checks. A geometry report alone does not supply the observations for acceptance.
 
-1. `estimated` terms **cannot justify an accept alone**.
-2. `estimated` improvements **cannot offset a worse `observed` term**.
-3. Objective `J` is computed strictly over `observed` terms.
+## Candidate acceptance (`gate.decide`)
 
-## Gate rules (`gate.py`)
+`decide(baseline, best, candidate, policy=None)` returns `decision: "accept"`
+only when all five entries in `lines` are true. Otherwise it returns
+`decision: "reject"` with `reasons`. The result also reports defect regressions,
+objective values, gain, minimum gain and trades.
 
-A candidate is accepted only if all five lines hold:
+1. **`valid`** requires all three reports to declare `valid: true`, with
+   `ok` true and `incomplete` false if present. They must share a nonblank
+   `topology_id`, each supply a list of violation objects and have the same
+   nonempty set of named `observed` terms with finite numeric values. All
+   observation metadata except values must match, as must report-level
+   `unit`, `units`, `sample`, `samples` and `sample_ids` when supplied.
+   Unit names must be nonblank. Omitted units imply dimensionless values.
+   The gate ignores `estimated` terms and rejects other bases in `terms`,
+   including `measured`. Callers establish control bounds and topology IDs.
+2. **`no_new`** compares the candidate independently with baseline and best.
+   Group by `(code, object, region, morph, sample or value)` and match largest
+   measured excess first. Any unmatched or worse occurrence fails.
+3. **`material`** requires finite weighted sums J of observed values and a
+   finite gain `J(best) - J(candidate)` both strictly positive and at least
+   `min_gain` (default 0.01). Policy `weights` may only name observed terms
+   and must be finite and positive. Unspecified weights default to 1.
+4. **`no_trade`** requires each observed candidate value minus its best value
+   to be finite and at most `trade_tol` (default 0). Both policy thresholds
+   must be finite and nonnegative.
+5. **`complete`** requires `complete: true` and a nonempty `checks_run` map
+   in every report. Every check must have a nonblank name and status `ok`.
+   Every report must include all baseline checks and policy `required_checks`
+   (a list or tuple of nonblank names, empty by default).
 
-1. **`valid`**: finite values, controls in range, same vertex/face identity as baseline.
-2. **`no_new`**: Reject new, more frequent or more severe defects against both baseline and best. Match by `(code, object, region, morph, sample or value)`.
-3. **`material`**: `J(best) - J(candidate) >= min_gain` (observed terms only).
-4. **`no_trade`**: no single observed view, region, or landmark group worsens beyond `trade_tol`.
-5. **`complete`**: every required check ran (`not_run` or `error` is never a pass).
+The controller uses a separate `loop.evaluate_gate`. It checks candidate
+status and finite score, defect regressions against both references, gain
+when the best score is finite and configured tolerances for shared terms.
+It does not enforce the full three-report evidence contract above.
 
 ## Usage
 
 ### Generate synthetic fixtures
 ```bash
-python tools/blender_check/make_fixtures.py --out D:\tmp\blender_fixtures
+python tools/blender_check/make_fixtures.py --out ./blender_fixtures
 ```
 
 ### Run stdlib preflight (no Blender)
 ```bash
-python tools/blender_check/preflight.py D:\tmp\blender_fixtures\clean.glb
+python tools/blender_check/preflight.py ./blender_fixtures/clean.glb
 ```
 
 ### Run headless Blender CLI (CPU-only)
@@ -77,23 +110,43 @@ python tools/blender_check/preflight.py D:\tmp\blender_fixtures\clean.glb
 blender --background --factory-startup --disable-autoexec --offline-mode \
   --python-exit-code 1 \
   --python tools/blender_check/check_glb.py -- \
-  --glb D:\tmp\blender_fixtures\clean.glb \
-  --job D:\tmp\blender_fixtures\job.json \
-  --out D:\tmp\blender_fixtures\report.json
+  --glb ./blender_fixtures/clean.glb \
+  --job ./blender_fixtures/job.json \
+  --out ./blender_fixtures/report.json
 ```
 
-### Run test suite (works with or without Blender)
+### Run tests
+
+From the repository root with NumPy installed, run
+
 ```bash
-python tests/blender_check_tests.py
-python tests/blender_check_p1_tests.py
-python tests/blender_check_mcp_tests.py
+python -B -m unittest discover -s tests -p "blender_check*tests.py"
 ```
 
-## P1a + P1b: Warm Worker, 3 Transports & Iterative Loop
+Discovery covers nine modules under `tests/`.
 
-The outer loop (`loop.py`) drives a warm CPU-only Blender subprocess (`worker.py`)
-and a bounded inner numeric search (`search.py`) using one of three model-agnostic
-LLM transports (`llm.py`):
+- `blender_check_gate_search_tests.py`
+- `blender_check_geom_tests.py`
+- `blender_check_glb_tests.py`
+- `blender_check_loop_llm_tests.py`
+- `blender_check_mcp_tests.py`
+- `blender_check_p1_tests.py`
+- `blender_check_preflight_tests.py`
+- `blender_check_tests.py`
+- `blender_check_worker_tests.py`
+
+Set `STRIX_BLENDER_NATIVE_TESTS=1` before discovery to enable both CPU Blender
+tests. Otherwise both skip. With opt-in, missing Blender fails setup. The tests
+look on PATH and in the default Windows Blender 5.1 and 5.0 installations.
+They require the expected exit code, a complete `blender_z_up` report and the
+exact multiset of violation codes. Clean, ordinary cube and reflected cube
+fixtures expect none. The hole expects `boundary_edges` and `open_shell` once
+each. These tests cover import and cube export, leaving repair unverified.
+
+## Repair components (experimental)
+
+The controller, bounded search and LLM client can be tested independently.
+The client implements three request formats.
 
 | Transport | Request shape | Notes |
 |---|---|---|
@@ -106,7 +159,10 @@ repair attempt (truncated `finish_reason == "length"` replies are never repaired
 Feedback sent back to the LLM is kept strictly under `1.5 KB` with no vertex/face
 indices.
 
-### Run `run_loop.py`
+### Repair CLI availability check
+
+With otherwise valid inputs, this example exits 2 at the worker availability
+check before any model request.
 ```bash
 python tools/blender_check/run_loop.py \
   --glb "path/to/clean.glb" \
@@ -121,14 +177,14 @@ python tools/blender_check/run_loop.py \
 
 Environment variables:
 - `STRIX_BLENDER_API_KEY`: optional bearer token for an approved endpoint.
+- `STRIX_BLENDER_API_ENDPOINT`: pin the full URL including the request path
+  exactly as passed to `--endpoint`. The default is the URL shown above.
+  The CLI omits the key on any mismatch, even for an allowed host.
 - `STRIX_BLENDER_API_KEY_ORIGIN`: required to send the key. Set it to the exact
   endpoint origin (scheme, host and port), without a request path.
 - `STRIX_BLENDER_ALLOWED_HOSTS`: optional comma-separated non-loopback endpoint host allowlist.
 - `STRIX_BLENDER_BIN`: operator-controlled absolute path to the Blender executable.
   The CLI refuses caller-supplied executable paths.
-
-The bundled worker lacks real evaluation and export. The loop exits with code 2
-when evaluation is unavailable.
 
 ## MCP Server (`mcp_server.py`)
 
@@ -155,7 +211,13 @@ names, network paths and alternate streams are refused.
 | `blender_preflight` | `glb_path`, optional `job_path` | Checks the GLB with the supplied limits and optional SHA-256 |
 | `blender_check_glb` | `glb_path`, `job_path`, `out_path` | Runs preflight and a CPU diagnostic. Requires a JSON output filename. Refuses nonempty visual references |
 
-The explicit `glb_path` selects the asset. `asset.path` is descriptive.
+The explicit `glb_path` selects the asset. MCP also requires
+`asset.path` to resolve safely inside the job root under the same path rules.
+Optional `asset.sha256` contains 64 hexadecimal digits. The schema accepts
+uppercase and lowercase. Preflight and MCP normalize to lowercase for comparison.
+Supply lowercase for compatibility with `run_loop.py`, which currently compares
+the supplied string directly with the lowercase digest.
+
 [Job schema](job.schema.json) limits include eight controls with distinct names,
 positive steps and in-range `init` (defaults to zero), and 3–6 turns when specified.
 Invalid specifications return `invalid_job` with a field. Repair is hidden.
