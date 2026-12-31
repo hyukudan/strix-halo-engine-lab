@@ -80,7 +80,7 @@ static void exhaustive() {
 }
 
 static void adaptive() {
-    static_assert(MtpAdaptiveKPolicy::max_k == 4);
+    static_assert(MtpAdaptiveKPolicy::max_k == 5);
     MtpAdaptiveKPolicy policy;
     CHECK(policy.select(1, 100, 0) == 0);
     for (int i = 0; i < 4; ++i) CHECK(policy.observe(1, i, 0.5F));
