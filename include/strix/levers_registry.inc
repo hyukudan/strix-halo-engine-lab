@@ -1116,6 +1116,7 @@
 {"STRIX_HCW_OUTPUT", "text", "site", "unclassified", "docs/engine/prefill/prefill-numerical-profile.md"},
 {"STRIX_HC_C1_INJECT_NORM", "flag", "on", "exact", "docs/optimizations.md"},
 {"STRIX_HC_COHORT_WMMA", "flag", "off", "fast", "docs/engine/scheduling/multi-request-cohort.md"},
+{"STRIX_HC_INJECT_NORM_AHEAD", "flag", "off", "exact", "docs/optimizations.md"},
 {"STRIX_HC_LANE_CHAIN_REGS", "flag", "on", "unclassified", ""},
 {"STRIX_HC_LANE_RING", "flag", "on", "unclassified", ""},
 {"STRIX_HC_LANE_SPLIT", "integer", "site", "unclassified", "docs/decisions/decision-register.md"},

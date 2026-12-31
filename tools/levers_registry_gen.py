@@ -272,6 +272,7 @@ SITE_TIERS = {
     # Experimental split attention pending device identity and quality gates.
     "STRIX_MUSE_CAUSAL_REUSE": "unclassified",
     "STRIX_MUSE_CAUSAL_ADAPTIVE": "unclassified",
+    "STRIX_HC_INJECT_NORM_AHEAD": "exact",
     "STRIX_HC_LOADS_AHEAD": "exact",
     "STRIX_HC_C1_INJECT_NORM": "exact",
     "STRIX_MOE_WAVE_AHEAD": "exact",

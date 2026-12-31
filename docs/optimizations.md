@@ -1913,8 +1913,12 @@ Three EXACT levers, each bitwise its incumbent path:
   gate/up {Q4_K, Q5_K, Q8_0} and down {Q5_1, Q8_0, Q5_K} keep the incumbent launches. With the A8 set the MoE
   workspace is the max of both layouts.
 
-`STRIX_HC_LOADS_AHEAD=1` selects the HIP norm and lane-chain output loads-ahead schedule for admitted widths; it
-defaults to 0.
+`STRIX_HC_LOADS_AHEAD=1` selects loads ahead for standalone HIP normalization and lane-chain output at
+admitted widths. It defaults to 0. Keep it at 0 and set `STRIX_HC_INJECT_NORM_AHEAD=1` to isolate the
+experimental folded inject + normalization schedule for one-row and window launches. The latter switch
+defaults to 0 and requires a process restart. Widths beyond eight features per thread retain the original
+schedule. Device identity and performance remain unverified for this variant.
+
 `STRIX_HC_C1_INJECT_NORM` (default 1, exact schedule, same tokens on the device identity receipt; `=0` restores the
 separate steps) lets the one-row eager
 loops hand an HC inject step and the HC mix that reads its streams to the backend as one pair
