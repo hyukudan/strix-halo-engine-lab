@@ -997,16 +997,16 @@ int main() {
         // Pooled BufferAllocator + save_async hook across world = 2, 3, 4: verifies slab reuse (bounded alloc count,
         // zero leaks) and bit-exactness when save_async completes asynchronously on a background thread.
         for (unsigned world : {2U, 3U, 4U}) {
-            const std::uint32_t P = 96U, width = 16U, nl = 6U, win = 12U;
-            const auto ws = layers::windows(P, width);
-            Toy ref(P, width, nl, win);
+            const std::uint32_t P = 96U, ring_w = 16U, nl = 6U, win = 12U;
+            const auto ws = layers::windows(P, ring_w);
+            Toy ref(P, ring_w, nl, win);
             for (const auto& w : ws)
                 for (std::uint32_t l = 0; l < nl; ++l) ref.run(w, l);
             const std::uint64_t ref_logit = ref.decode_next_logit(321U);
 
             std::vector<Result> res;
             res.reserve(world);
-            for (unsigned r = 0; r < world; ++r) res.push_back({Toy(P, width, nl, win), {}, {}});
+            for (unsigned r = 0; r < world; ++r) res.push_back({Toy(P, ring_w, nl, win), {}, {}});
             std::vector<std::atomic<std::size_t>> allocs(world), frees(world), async_waits(world);
             for (unsigned r = 0; r < world; ++r) {
                 allocs[r].store(0U);
