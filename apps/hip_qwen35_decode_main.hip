@@ -399,14 +399,13 @@ int main(int argc, char** argv) try {
             hello.model_sha256 = hip_loop_assets(model, loaded, loop_spec).bytes;
             bind_hip_loop_pair(hello, loop_setup, arithmetic,
                                {tp_rates, E->prefill_rows(), opt.wide_exact, channel, full_logits, !loop_spec.speculation_off});
-            const auto sampling_policy = sampling.policy();
-            bind_hip_loop_request(hello, {uprompt, stop_tokens, sampling_policy, penalties, pf, gen, repeat,
-                                          tp_force, tp_trip_us, tp_gap_us, loop_spec.costs});
         } else {
-            constexpr std::uint64_t basis = 14695981039346656037ULL;
             hello.contract = {
-                strix::pair::layers::fnv(basis, std::span<const std::uint32_t>(uprompt)),
-                strix::pair::layers::fnv(basis, std::span<const std::uint32_t>(stop_tokens)),
+                std::bit_cast<std::uint64_t>(tp_rates[0]), std::bit_cast<std::uint64_t>(tp_rates[1]),
+                strix::envcfg::flag("STRIX_TP_F16_GATHER", true),
+                strix::envcfg::flag("STRIX_TP_PREFILL_SPLIT", true),
+                strix::envcfg::flag("STRIX_QWEN27_PF_WINDOW_RING", false),
+                E->prefill_rows(),
                 strix::envcfg::flag("STRIX_TP_SPLIT_DRAFT", true),
                 strix::spec::draft::forced_fixed_depth(), strix::spec::draft::fixed_depth_priced(),
                 strix::spec::draft::fixed_depth()};
@@ -416,7 +415,15 @@ int main(int argc, char** argv) try {
                                                          (duplex_state ? "|duplex" : "|serial"));
             hello.model_sha256 = strix::sha256_file_content(model).bytes;
         }
-        (void)strix::pair::exchange_hello(hello, [&](auto out, auto in) { link.exchange(out, in); });
+        // Both protocols bind the prompt, stop set and generation policy before prefill.
+        const auto sampling_policy = sampling.policy();
+        bind_hip_loop_request(hello, {uprompt, stop_tokens, sampling_policy, penalties, pf, gen, repeat,
+                                      tp_force, tp_trip_us, tp_gap_us, looped ? loop_spec.costs : spec_args.costs});
+        constexpr std::string_view native_fields[] = {
+            "rank 0 rate", "rank 1 rate", "FP16 gather", "split prefill", "window ring", "prefill rows",
+            "split draft", "forced depth", "priced depth", "fixed depth"};
+        (void)strix::pair::exchange_hello(hello, [&](auto out, auto in) { link.exchange(out, in); },
+                                         looped ? std::span<const std::string_view>{} : std::span(native_fields));
     }
     const auto make_tpg = [&] {
         const std::size_t cap = gather_capacity(V);

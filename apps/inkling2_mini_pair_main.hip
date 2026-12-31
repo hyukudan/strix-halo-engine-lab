@@ -418,7 +418,6 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
     const auto forced_depth = speculative ? strix::spec::draft::forced_fixed_depth() : 0U;
     const auto max_block = draft
         ? std::min({d.max_verify_rows(), draft->max_drafts() + 1U, rounds::kMaxRows}) : 0U;
-    const auto fixed_model_depth = a.parallel_draft && !forced_depth ? max_block - 1U : forced_depth;
 
     std::unique_ptr<ls::LockstepLink> link;
     std::unique_ptr<SplitSlots> slots;
@@ -466,7 +465,7 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
             const bool shortlist = a.parallel_draft ? draft->shortlist_head_bound()
                 : strix::profile::drafter::shortlist_head(draft_tier, true,
                     strix::profile::drafter::with_shortlist_default({}, draft_tier, mini_shortlist_policy().default_on));
-            const std::array<unsigned, 4> policy{fixed_model_depth, strix::spec::draft::fixed_depth(),
+            const std::array<unsigned, 4> policy{forced_depth, strix::spec::draft::fixed_depth(),
                                                  strix::spec::draft::fixed_depth_priced(), shortlist};
             link->agree(std::as_bytes(std::span(policy)), "draft depth and shortlist");
         }
@@ -587,7 +586,7 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
                 config.copy = config.hybrid = false;
                 config.max_block = max_block;
                 config.chain_max_k = config.max_block - 1U;
-                config.fixed_model_depth = fixed_model_depth;
+                config.fixed_model_depth = forced_depth ? forced_depth : max_block - 1U;
                 strix::spec::BlockDrafter block(std::move(config), draft.get());
                 const strix::SerialTokenContinuationRequest request{
                     first, prompt.size(), kOutputVocabulary, a.positions, a.gen, kMiniEosToken, false};
