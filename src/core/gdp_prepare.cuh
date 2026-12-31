@@ -13,6 +13,65 @@ __device__ __forceinline__ T lane_zero(T x) {
 #endif
 }
 
+template<int R>
+__device__ __forceinline__ void prepare_gates(float *decay_b, float *beta_b, const float *log_a,
+                                              const float *bias, unsigned heads, unsigned h,
+                                              unsigned tok, float floor_val) {
+    const float la_exp = expf(log_a[h]);
+    const float dt = decay_b[size_t(tok) * heads + h] + bias[h];
+    decay_b[size_t(tok) * heads + h] =
+        expf(fmaxf(floor_val, -la_exp * (fmaxf(dt, 0.f) + log1pf(expf(-fabsf(dt))))));
+    float *bp = beta_b + (size_t(tok) * heads + h) * R;
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+        bp[r] = 1.f / (1.f + expf(-bp[r]));
+}
+
+template <int R>
+__global__ void gdp_precompute_gates_kernel(float *__restrict__ decay_b, float *__restrict__ beta_b,
+                                            const float *__restrict__ log_a, const float *__restrict__ bias,
+                                            unsigned heads, unsigned n_tok, float floor_val) {
+    const unsigned h = blockIdx.x;
+    const unsigned tok = blockIdx.y * blockDim.x + threadIdx.x;
+    if (tok >= n_tok) return;
+    strix::core::gdp::prepare_gates<R>(decay_b, beta_b, log_a, bias, heads, h, tok, floor_val);
+}
+
+template<int K, int V, int R>
+__device__ __forceinline__ void normalize_qk(float *x_conv_b, unsigned heads, float qk_eps) {
+    constexpr int W = K + (K + V) * R;
+    const unsigned h = blockIdx.x, tok = blockIdx.y;
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    if (wid > R) return;
+    float *base = x_conv_b + size_t(tok) * heads * W + h * W + wid * K;
+    float ss = 0.f;
+    for (int i = int(lane); i < K; i += 32) {
+        const float v = base[i];
+        ss = fmaf(v, v, ss);
+    }
+    ss = lane_zero(act_q8_1::warp_sum32(ss)) + qk_eps;
+    const float inv = 1.f / sqrtf(ss);
+    for (int i = int(lane); i < K; i += 32) base[i] *= inv;
+}
+
+template<int K, int V, int R>
+__global__ void gdp_qk_l2norm_batch_kernel(float *__restrict__ x_conv_b, unsigned heads, float qk_eps) {
+    normalize_qk<K, V, R>(x_conv_b, heads, qk_eps);
+}
+
+#ifdef __HIPCC__
+// Launch after all convolution tiles complete. Each block owns one
+// (head, token), with one wave per Q/K vector and disjoint gate storage.
+template<int K, int V, int R>
+__global__ void qk_gates_kernel(float *x_conv_b, unsigned heads, float qk_eps,
+                                float *decay, float *beta, const float *log_a,
+                                const float *bias, float floor_val) {
+    normalize_qk<K, V, R>(x_conv_b, heads, qk_eps);
+    if (threadIdx.x == 0)
+        prepare_gates<R>(decay, beta, log_a, bias, heads, blockIdx.x, blockIdx.y, floor_val);
+}
+#endif
+
 // One device cursor per segment so graph replay needs neither a host step
 // nor a block fence. Only lane zero accesses the cursor, even on reset.
 template<bool Reset>
