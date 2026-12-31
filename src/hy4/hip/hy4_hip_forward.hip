@@ -18,6 +18,7 @@
 #include "attn_core/dense_flash_prefill.hpp"
 #include "attn_core/group_pool.hpp"
 #include "attn_core/group_score_scan.hpp"
+#include "attn_core/group_score_wmma.hpp"
 #include "attn_core/group_select_kernel.hpp"
 #include "attn_core/sparse_flash_mla.hpp"
 #include "core/f16_dense_q8a8.hpp"
@@ -278,6 +279,8 @@ struct Forward::Impl {
     bool int4_g128_fp32_ref = strix::envcfg::strict_flag("STRIX_HY4_INT4_G128_FP32_REF", false);
     // Opt-in W4A4 iu4 (fwht128, v_wmma_i32_16x16x16_iu4 @ 118.8 TOPS) MoE prefill for native int4_g128 checkpoints.
     bool pf_w4a4_int4 = strix::envcfg::strict_flag("STRIX_HY4_PF_W4A4_INT4", false);
+    bool pf_index_wmma = strix::envcfg::strict_flag("STRIX_HY4_PF_INDEX_WMMA", false) &&
+                         strix::attn_core::group_scan::wmma_device();
     // STRIX_HY4_PF_CONCAT: 0-ULP zero-copy sibling Q8A8 projection concatenation (0=off, 1=all attn siblings, 2=small siblings only).
     // Any value outside {0, 1, 2} is normalized to 0 (off).
     int pf_concat = []() {
@@ -4289,11 +4292,21 @@ struct Forward::Impl {
         rp::launch<rp::Round::bf16>({pr.iq, n, kIdxHeads, kIdxHeads * kIdxDim, kIdxDim, kIdxDim / 2U, kIdxDim / 4U, cs_idx, sn_idx, iota + p, false},
                                     s);
         linear_rows(blk(l, "indexer.proj.weight"), pr.xn + std::size_t{a} * c.hidden, c.hidden, kIdxHeads, n, pr.hwraw, false);
-        check(hipMemsetAsync(pr.hist0, 0, std::size_t{n} * 256U * sizeof(std::uint32_t), s), "score histogram rows clear");
         const unsigned P = gi::visible_groups(preset::indexer, p + n - 1U);
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gs::score_kernel<ScanView>), dim3((P + gs::kThreads - 1U) / gs::kThreads, n), dim3(gs::kThreads), 0, s,
-                           ScanRows{gkeys[l], iota + p}, static_cast<const float*>(pr.iq), static_cast<const float*>(pr.hwraw), pr.skeys, group_cap,
-                           pr.hist0);
+        bool scored = false;
+        if (pf_index_wmma) {
+            // list_n is dead until enqueue_select overwrites every row.
+            check(hipMemsetAsync(pr.list_n, 0, sizeof(std::uint32_t), s), "group key bound clear");
+            scored = gs::try_group_wmma<ScanView>({ScanRows{gkeys[l], iota + p}, pr.iq, pr.hwraw, pr.skeys,
+                                                   pr.hist0, pr.list_n, n, group_cap, P},
+                                                  gi::pick_count(preset::indexer), s);
+        }
+        if (!scored) {
+            check(hipMemsetAsync(pr.hist0, 0, std::size_t{n} * 256U * sizeof(std::uint32_t), s), "score histogram rows clear");
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gs::score_kernel<ScanView>), dim3((P + gs::kThreads - 1U) / gs::kThreads, n), dim3(gs::kThreads), 0, s,
+                               ScanRows{gkeys[l], iota + p}, static_cast<const float*>(pr.iq), static_cast<const float*>(pr.hwraw), pr.skeys, group_cap,
+                               pr.hist0);
+        }
         check(hipGetLastError(), "group score rows launch");
         strix::attn_core::group_select::enqueue_select<SelectView>(strix::attn_core::group_select::PositionRows{iota + p}, n, pr.skeys, group_cap,
                                                                   pr.hist0, pr.ilist, pr.list_n, s);
