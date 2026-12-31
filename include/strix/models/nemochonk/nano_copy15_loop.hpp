@@ -22,9 +22,15 @@ public:
             const auto end = std::find_if(committed.begin(), committed.end(),
                 [&](auto id) { return tokenizer.is_special(id); });
             const auto block = committed.first(static_cast<std::size_t>(end - committed.begin()));
-            if (!block.empty())
-                views_->add_block(block, tokenizer.decode(block),
-                    [&](std::string_view text) { return tokenizer.encode(text); }, lookup::CopyViews::Input::literal);
+            if (!block.empty()) {
+                std::string decoded;
+                bool decoded_ok = true;
+                try { decoded = tokenizer.decode(block); } catch (...) { decoded_ok = false; }
+                views_->add_block(block, decoded_ok ? std::string_view(decoded) : std::string_view{},
+                    [&](std::string_view text) -> std::vector<std::uint32_t> {
+                        try { return tokenizer.encode(text); } catch (...) { return {}; }
+                    }, lookup::CopyViews::Input::literal);
+            }
             if (end == committed.end()) break;
             committed = committed.subspan(block.size() + 1);
         }
