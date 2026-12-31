@@ -26,6 +26,8 @@ struct KnownWindowGeometry {
     std::uint64_t index_heads = 4U, index_kv_heads = 1U, index_dim = 128U, index_budget = 2048U;
     std::uint64_t shared_intermediate = 640U, moe_intermediate = 640U, experts = 512U, top_k = 10U;
     moe::Expansion expansion{};
+    RecurrentStateType recurrent_state = RecurrentStateType::f32;
+    RecurrentStateCadence recurrent_state_cadence = RecurrentStateCadence::row;
 
     // A window clones the serial target. Its slot count can differ from the
     // trained width, which stays in the model contract used by the drafter.
@@ -41,6 +43,8 @@ struct KnownWindowGeometry {
         g.experts = m.num_experts;
         g.top_k = moe::execution_top_k(plan, m.num_experts_per_token, m.num_experts);
         g.expansion = plan;
+        g.recurrent_state = m.recurrent_state;
+        g.recurrent_state_cadence = m.recurrent_state_cadence;
         return g;
     }
     [[nodiscard]] bool operator==(const KnownWindowGeometry&) const = default;
@@ -96,7 +100,8 @@ struct KnownWindowGeometry {
     [[nodiscard]] std::string gdn_wave8_head() const {
         return "hip.gdn.bf16.h" + std::to_string(hidden) + ".kh" + std::to_string(gdn_key_heads) + ".vh" +
             std::to_string(gdn_value_heads) + ".d" + std::to_string(gdn_key_dim) +
-            ".r1.c1.scalar.wave8-input-v1.wave8-q8-output-v1";
+            ".r1.c1.scalar" + recurrent_state_kernel_marker(recurrent_state, recurrent_state_cadence) +
+            ".wave8-input-v1.wave8-q8-output-v1";
     }
     [[nodiscard]] std::string qsa_base() const {
         return "hip.indexed_attention.bf16.h" + std::to_string(hidden) + ".q" + std::to_string(heads) + "x" +
