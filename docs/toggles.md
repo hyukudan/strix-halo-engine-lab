@@ -350,6 +350,12 @@ the existing dispatch. The switch defaults off and has no device qualification.
 retain the mask path. Default off pending device identity and timing checks.
 Set to `0` and restart to restore the incumbent.
 
+`STRIX_MOE_B17_UP_READAHEAD=1` lets the shared B17 Q8_1 dedup128 W1 kernel
+load the next expert's block before the current FP32 reduction and store.
+Applies to rows of at most 32 blocks. An eligible W1 transpose takes precedence.
+The reduction order is unchanged. Default off pending device identity and timing
+checks. Set to `0` and restart to restore the incumbent schedule.
+
 `STRIX_MOE_B17_W1_TRANSPOSE=1` opts into the transposed B17 W1 epilogue in
 `src/moe_core/moe_q8_1.cuh` (bit-exact FP32 reduction order, one lane per
 row-slot). Disabled silently on 16-token batches when `STRIX_NANO_B17_FULLHIT16=1`.
