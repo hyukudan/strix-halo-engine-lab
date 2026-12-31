@@ -39,6 +39,7 @@ class MeshPart:
     # Optional per-material bindings supplied by extraction. Map records hold
     # channel, image identifier, decoded status and color/data role.
     materials: dict[str, dict[str, Any]] = field(default_factory=dict)
+    corner_normals: np.ndarray | None = None  # (M, 3, 3) in triangle corner order
 
 
 def _violation(
@@ -512,9 +513,12 @@ def check_normals_and_winding(
     # 3. Stored-vs-face normal angle check
     max_angle_deg = 0.0
     bad_normal_faces = 0
-    if part.normals is not None and len(part.normals) == len(part.vertices) and len(part.faces) > 0:
+    stored = part.corner_normals
+    if stored is None and part.normals is not None and len(part.normals) == len(part.vertices):
+        stored = part.normals[part.faces]
+    if stored is not None and len(part.faces) > 0:
         fn = _face_normals(part.vertices, part.faces)
-        sn = part.normals[part.faces].mean(axis=1)
+        sn = stored.mean(axis=1)
         sn_norm = np.linalg.norm(sn, axis=1, keepdims=True)
         valid = (sn_norm[:, 0] > 1e-12) & (np.linalg.norm(fn, axis=1) > 1e-12)
         if np.any(valid):
@@ -866,7 +870,7 @@ def _solid_ready(part, weld_tol_m):
     if not part.closed or not len(part.faces):
         return False
     topo, _ = check_topology_edges(part, weld_tol_m)
-    _, issues = check_normals_and_winding(replace(part, normals=None), weld_tol_m)
+    _, issues = check_normals_and_winding(replace(part, normals=None, corner_normals=None), weld_tol_m)
     if issues or any(
         topo[k]
         for k in ("welded_boundary", "welded_non_manifold", "duplicate_faces", "collapsed_faces", "disconnected_fans")
@@ -1450,16 +1454,12 @@ def evaluate_asset(
     for p in parts:
         rm = region_meta.get(p.region, {})
         enriched_parts.append(
-            MeshPart(
-                name=p.name,
-                region=p.region,
+            replace(
+                p,
                 vertices=np.asarray(p.vertices, dtype=np.float64),
                 faces=np.asarray(p.faces, dtype=np.int64),
                 normals=np.asarray(p.normals, dtype=np.float64) if p.normals is not None else None,
-                anchors=p.anchors,
-                uv_channels=p.uv_channels,
-                materials=p.materials,
-                uvs=p.uvs,
+                corner_normals=np.asarray(p.corner_normals, dtype=np.float64) if p.corner_normals is not None else None,
                 morphs={k: np.asarray(v, dtype=np.float64) for k, v in p.morphs.items()},
                 closed=bool(rm.get("closed", p.closed)),
                 allowed_open_edges=int(rm.get("allowed_open_edges", p.allowed_open_edges)),
