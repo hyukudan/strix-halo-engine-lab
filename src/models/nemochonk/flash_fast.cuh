@@ -236,7 +236,7 @@ __global__ void matvec_bf16_nt_kernel(const std::uint16_t *__restrict__ W,
 // ---------------------------------------------------------------------------
 // Single-pass LM head argmax (stage 1: per-block best, stage 2: final best)
 // ---------------------------------------------------------------------------
-template <int RPB = 4>
+template <int RPB = 4, int BM = 1>
 __global__ void lm_head_argmax_q8_0_soa_kernel(const std::uint8_t *__restrict__ W,
                                                const float *__restrict__ X,
                                                float *__restrict__ block_val,
@@ -245,50 +245,64 @@ __global__ void lm_head_argmax_q8_0_soa_kernel(const std::uint8_t *__restrict__ 
     const unsigned wid = threadIdx.x >> 5;
     const unsigned lane = threadIdx.x & 31U;
     const unsigned r = blockIdx.x * RPB + wid;
-    float best_v = -INFINITY;
-    unsigned best_i = 0;
+    float best_v[BM];
+#pragma unroll
+    for (int m = 0; m < BM; ++m) best_v[m] = -INFINITY;
     if (r < vocab) {
         const unsigned n_blocks = k >> 5;
         const unsigned n16 = k >> 4;
         const uint4 *w4 = reinterpret_cast<const uint4 *>(W + size_t(r) * k);
         const std::uint16_t *sc =
             reinterpret_cast<const std::uint16_t *>(W + size_t(vocab) * k) + size_t(r) * n_blocks;
-        float sum = 0.0f;
+        float sum[BM]{};
         for (unsigned j = lane; j < n16; j += 32U) {
             const uint4 wv = load_nt_u4(w4 + j);
             const float d = strix::core::onfly::f16_bits_to_f32(__ldg(sc + (j >> 1U)));
             const unsigned xb = j << 2U;
-            float g = gguf_nano::dot_f4_f4(gguf_nano::decode_i8x4(wv.x), __ldg(reinterpret_cast<const float4 *>(X) + xb));
-            g += gguf_nano::dot_f4_f4(gguf_nano::decode_i8x4(wv.y), __ldg(reinterpret_cast<const float4 *>(X) + xb + 1U));
-            g += gguf_nano::dot_f4_f4(gguf_nano::decode_i8x4(wv.z), __ldg(reinterpret_cast<const float4 *>(X) + xb + 2U));
-            g += gguf_nano::dot_f4_f4(gguf_nano::decode_i8x4(wv.w), __ldg(reinterpret_cast<const float4 *>(X) + xb + 3U));
-            sum = fmaf(d, g, sum);
+            const float4 wx = gguf_nano::decode_i8x4(wv.x);
+            const float4 wy = gguf_nano::decode_i8x4(wv.y);
+            const float4 wz = gguf_nano::decode_i8x4(wv.z);
+            const float4 ww = gguf_nano::decode_i8x4(wv.w);
+            // Share weights and scale, keeping the scalar Q8 dot and FMA order per row.
+#pragma unroll
+            for (int m = 0; m < BM; ++m) {
+                const float4 *x4 = reinterpret_cast<const float4 *>(X + size_t(m) * k);
+                float g = gguf_nano::dot_f4_f4(wx, __ldg(x4 + xb));
+                g += gguf_nano::dot_f4_f4(wy, __ldg(x4 + xb + 1U));
+                g += gguf_nano::dot_f4_f4(wz, __ldg(x4 + xb + 2U));
+                g += gguf_nano::dot_f4_f4(ww, __ldg(x4 + xb + 3U));
+                sum[m] = fmaf(d, g, sum[m]);
+            }
         }
-        const float v = gguf_nano::warp_sum32(sum);
-        if (lane == 0) {
-            best_v = v;
-            best_i = r;
+#pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            const float v = gguf_nano::warp_sum32(sum[m]);
+            if (lane == 0) best_v[m] = v;
         }
     }
-    __shared__ float sv[RPB];
+    __shared__ float sv[BM][RPB];
     __shared__ unsigned si[RPB];
     if (lane == 0) {
-        sv[wid] = best_v;
-        si[wid] = best_i;
+        si[wid] = r < vocab ? r : 0U;
+#pragma unroll
+        for (int m = 0; m < BM; ++m) sv[m][wid] = best_v[m];
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        float bv = sv[0];
-        unsigned bi = si[0];
 #pragma unroll
-        for (int i = 1; i < RPB; ++i) {
-            if (sv[i] > bv || (sv[i] == bv && si[i] < bi)) {
-                bv = sv[i];
-                bi = si[i];
+        for (int m = 0; m < BM; ++m) {
+            float bv = sv[m][0];
+            unsigned bi = si[0];
+#pragma unroll
+            for (int i = 1; i < RPB; ++i) {
+                if (sv[m][i] > bv || (sv[m][i] == bv && si[i] < bi)) {
+                    bv = sv[m][i];
+                    bi = si[i];
+                }
             }
+            block_val[size_t(m) * gridDim.x + blockIdx.x] = bv;
+            block_idx[size_t(m) * gridDim.x + blockIdx.x] = bi;
         }
-        block_val[blockIdx.x] = bv;
-        block_idx[blockIdx.x] = bi;
     }
 }
 
@@ -2595,6 +2609,7 @@ class FlashFastRunner {
     bool dsa_wmma_en_ = true;
     bool dsa_sel_wmma_en_ = false;
     bool batch_idx_en_ = true;
+    bool q8_head_batch_en_ = strix::envcfg::strict_flag("STRIX_F422_Q8_HEAD_BATCH", false);
     bool plan_iu4a4_en_ = false;
     bool compact_w4a16_en_ = true;
     bool gpu_grouped_moe_en_ = false;
@@ -6801,34 +6816,33 @@ private:
         if (mtp_ && mtp_->dsa && c < mtp_->dsa->slots.size()) mtp_->dsa->slots[c].used = u;
     }
 
+    template <int Rows>
+    void launch_lm_head_tile(const float *hidden_ptr, unsigned lm_blocks, unsigned first = 0U) {
+        const float *x = hidden_ptr + std::size_t(first) * kD;
+        float *vals = d_ver_lm_val_ + std::size_t(first) * lm_blocks;
+        unsigned *ids = d_ver_lm_idx_ + std::size_t(first) * lm_blocks;
+        if (output_head_.fmt == DenseFormat::Q8_0)
+            lm_head_argmax_q8_0_soa_kernel<4, Rows><<<lm_blocks, 128, 0, stream_>>>(
+                output_head_.ptr, x, vals, ids, kD, head_rows_);
+        else
+            lm_head_argmax_iu4_g64_soa_batch_kernel<4, Rows><<<lm_blocks, 128, 0, stream_>>>(
+                output_head_.ptr, x, vals, ids, kD, head_rows_);
+    }
+
     void launch_lm_head_batch(const float *hidden_ptr, unsigned BM, unsigned *out_ids) {
         const unsigned lm_blocks = (head_rows_ + 3U) / 4U;
         if (BM <= ver_max_bm_ && try_screen(hidden_ptr, BM, out_ids)) return;
-        if (output_head_.fmt == DenseFormat::IU4 && BM <= ver_max_bm_ &&
+        const bool batch_head = output_head_.fmt == DenseFormat::IU4 ||
+                                (output_head_.fmt == DenseFormat::Q8_0 && q8_head_batch_en_);
+        if (batch_head && BM <= ver_max_bm_ &&
             (BM == 2U || BM == 3U || BM == 4U || BM == 6U || BM == 8U || BM == 16U)) {
-            if (BM == 2U)
-                lm_head_argmax_iu4_g64_soa_batch_kernel<4, 2><<<lm_blocks, 128, 0, stream_>>>(
-                    output_head_.ptr, hidden_ptr, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
-            else if (BM == 3U)
-                lm_head_argmax_iu4_g64_soa_batch_kernel<4, 3><<<lm_blocks, 128, 0, stream_>>>(
-                    output_head_.ptr, hidden_ptr, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
-            else if (BM == 4U)
-                lm_head_argmax_iu4_g64_soa_batch_kernel<4, 4><<<lm_blocks, 128, 0, stream_>>>(
-                    output_head_.ptr, hidden_ptr, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
-            else if (BM == 6U)
-                lm_head_argmax_iu4_g64_soa_batch_kernel<4, 6><<<lm_blocks, 128, 0, stream_>>>(
-                    output_head_.ptr, hidden_ptr, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
-            else if (BM == 8U)
-                lm_head_argmax_iu4_g64_soa_batch_kernel<4, 8><<<lm_blocks, 128, 0, stream_>>>(
-                    output_head_.ptr, hidden_ptr, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
-            else { // BM == 16U: 2x BM=8 launches into [0..7] and [8..15], 1 reduce + 1 sync
-                lm_head_argmax_iu4_g64_soa_batch_kernel<4, 8><<<lm_blocks, 128, 0, stream_>>>(
-                    output_head_.ptr, hidden_ptr, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
-                lm_head_argmax_iu4_g64_soa_batch_kernel<4, 8><<<lm_blocks, 128, 0, stream_>>>(
-                    output_head_.ptr, hidden_ptr + std::size_t(8U) * kD,
-                    d_ver_lm_val_ + std::size_t(8U) * lm_blocks,
-                    d_ver_lm_idx_ + std::size_t(8U) * lm_blocks,
-                    kD, head_rows_);
+            if (BM == 2U) launch_lm_head_tile<2>(hidden_ptr, lm_blocks);
+            else if (BM == 3U) launch_lm_head_tile<3>(hidden_ptr, lm_blocks);
+            else if (BM == 4U) launch_lm_head_tile<4>(hidden_ptr, lm_blocks);
+            else if (BM == 6U) launch_lm_head_tile<6>(hidden_ptr, lm_blocks);
+            else {
+                launch_lm_head_tile<8>(hidden_ptr, lm_blocks);
+                if (BM == 16U) launch_lm_head_tile<8>(hidden_ptr, lm_blocks, 8U);
             }
             argmax_reduce_final_batch_kernel<<<BM, 256, 0, stream_>>>(
                 d_ver_lm_val_, d_ver_lm_idx_, lm_blocks, d_ver_best_ids_, d_ver_best_vals_, head_row_off_);
