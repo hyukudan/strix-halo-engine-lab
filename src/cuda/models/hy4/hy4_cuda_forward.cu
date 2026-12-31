@@ -513,6 +513,7 @@ struct Hy4CudaForward::Impl {
         std::array<bool, kMaxEngramOrdinals> ready{};
         std::array<std::size_t, kMaxEngramOrdinals> bytes{};
         std::exception_ptr error;
+        std::chrono::steady_clock::time_point submit_ts{};
         std::vector<std::uint64_t> row_ids;
         std::vector<engram::RowRequest> reqs_ord0;
         std::vector<engram::RowRequest> reqs_rest;
@@ -535,6 +536,15 @@ struct Hy4CudaForward::Impl {
     std::uint64_t engram_whole_split_launches = 0U;
     std::uint64_t engram_wait_blocked = 0U;
     double engram_wait_ms_total = 0.0;
+    std::uint64_t engram_reason_busy = 0U;
+    std::uint64_t engram_reason_err = 0U;
+    std::uint64_t engram_reason_wrong_R = 0U;
+    std::uint64_t engram_reason_wrong_bank = 0U;
+    std::array<std::uint64_t, 4> engram_reason_ord_not_ready{};
+    std::array<std::uint64_t, 4> engram_ord_waits{};
+    std::array<double, 4> engram_ord_wait_ms{};
+    std::uint64_t engram_job_count = 0U;
+    double engram_job_total_us = 0.0;
     bool short_mla_buckets = false;
     bool mma1_r2_enabled = true;
     bool dfly_lm_head_mma1_enabled = true;
@@ -848,13 +858,39 @@ struct Hy4CudaForward::Impl {
         (void)cudaSetDevice(opts.loader.device_index);
         stop_engram_worker();
         if (engram_wait_stats && engram_whole_steps > 0U) {
+            const double avg_job_us = (engram_job_count > 0U)
+                ? (engram_job_total_us / static_cast<double>(engram_job_count))
+                : 0.0;
             std::fprintf(stderr,
-                         "[hy4_engram_wait] steps=%llu all_staged=%llu split=%llu blocked_waits=%llu wait_ms=%.3f\n",
+                         "[hy4_engram_wait] steps=%llu all_staged=%llu split=%llu blocked_waits=%llu wait_ms=%.3f "
+                         "reason_busy=%llu reason_err=%llu reason_wrong_R=%llu reason_wrong_bank=%llu "
+                         "reason_ord_not_ready=[%llu,%llu,%llu,%llu] "
+                         "ord_waits=[%llu,%llu,%llu,%llu] ord_wait_ms=[%.3f,%.3f,%.3f,%.3f] "
+                         "job_count=%llu job_total_us=%.1f avg_job_us=%.1f\n",
                          static_cast<unsigned long long>(engram_whole_steps),
                          static_cast<unsigned long long>(engram_whole_all_staged),
                          static_cast<unsigned long long>(engram_whole_split_launches),
                          static_cast<unsigned long long>(engram_wait_blocked),
-                         engram_wait_ms_total);
+                         engram_wait_ms_total,
+                         static_cast<unsigned long long>(engram_reason_busy),
+                         static_cast<unsigned long long>(engram_reason_err),
+                         static_cast<unsigned long long>(engram_reason_wrong_R),
+                         static_cast<unsigned long long>(engram_reason_wrong_bank),
+                         static_cast<unsigned long long>(engram_reason_ord_not_ready[0]),
+                         static_cast<unsigned long long>(engram_reason_ord_not_ready[1]),
+                         static_cast<unsigned long long>(engram_reason_ord_not_ready[2]),
+                         static_cast<unsigned long long>(engram_reason_ord_not_ready[3]),
+                         static_cast<unsigned long long>(engram_ord_waits[0]),
+                         static_cast<unsigned long long>(engram_ord_waits[1]),
+                         static_cast<unsigned long long>(engram_ord_waits[2]),
+                         static_cast<unsigned long long>(engram_ord_waits[3]),
+                         engram_ord_wait_ms[0],
+                         engram_ord_wait_ms[1],
+                         engram_ord_wait_ms[2],
+                         engram_ord_wait_ms[3],
+                         static_cast<unsigned long long>(engram_job_count),
+                         engram_job_total_us,
+                         avg_job_us);
         }
         if (engram_copy_stream) {
             (void)cudaStreamSynchronize(engram_copy_stream);
@@ -932,6 +968,7 @@ struct Hy4CudaForward::Impl {
             std::uint64_t seen_gen = 0ULL;
             AsyncEngram::Job local_job;
             for (;;) {
+                std::chrono::steady_clock::time_point local_submit_ts{};
                 {
                     std::unique_lock<std::mutex> lk(async_engram.mu);
                     async_engram.cv_work.wait(lk, [&] { return async_engram.stop || async_engram.gen > seen_gen; });
@@ -943,7 +980,18 @@ struct Hy4CudaForward::Impl {
                     local_job.speculative = async_engram.job.speculative;
                     local_job.row_tails.assign(async_engram.job.row_tails.begin(),
                                                async_engram.job.row_tails.end());
+                    if (engram_wait_stats) {
+                        local_submit_ts = async_engram.submit_ts;
+                    }
                 }
+                auto record_job_done = [&] {
+                    if (engram_wait_stats) {
+                        ++engram_job_count;
+                        engram_job_total_us +=
+                            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - local_submit_ts)
+                                .count();
+                    }
+                };
                 const std::uint32_t R = local_job.R;
                 const std::uint32_t n_ord = local_job.num_ordinals;
                 const std::uint32_t bank = local_job.stage_bank % static_cast<std::uint32_t>(kEngramStageBanks);
@@ -991,6 +1039,7 @@ struct Hy4CudaForward::Impl {
                         {
                             std::lock_guard<std::mutex> lk(async_engram.mu);
                             async_engram.busy = false;
+                            record_job_done();
                         }
                         async_engram.cv_done.notify_all();
                         continue;
@@ -1017,7 +1066,10 @@ struct Hy4CudaForward::Impl {
                             std::lock_guard<std::mutex> lk(async_engram.mu);
                             async_engram.bytes[slot] = per_ord_bytes;
                             async_engram.ready[slot] = true;
-                            if (slot + 1U == n_ord) async_engram.busy = false;
+                            if (slot + 1U == n_ord) {
+                                async_engram.busy = false;
+                                record_job_done();
+                            }
                         }
                         async_engram.cv_done.notify_all();
                     }
@@ -1060,6 +1112,7 @@ struct Hy4CudaForward::Impl {
                                 async_engram.ready[slot] = true;
                             }
                             async_engram.busy = false;
+                            record_job_done();
                         }
                         async_engram.cv_done.notify_all();
                     }
@@ -1069,6 +1122,7 @@ struct Hy4CudaForward::Impl {
                         async_engram.error = std::current_exception();
                         for (std::uint32_t slot = 0U; slot < n_ord; ++slot) async_engram.ready[slot] = true;
                         async_engram.busy = false;
+                        record_job_done();
                     }
                     async_engram.cv_done.notify_all();
                 }
@@ -1514,6 +1568,7 @@ struct Hy4CudaForward::Impl {
                 async_engram.bytes[ord] = 0U;
             }
             async_engram.busy = true;
+            if (engram_wait_stats) async_engram.submit_ts = std::chrono::steady_clock::now();
             async_engram.active = true;
             async_engram.copy_submitted = true;
             async_engram.bank_copy_pending[0] = true;
@@ -1571,6 +1626,7 @@ struct Hy4CudaForward::Impl {
                 async_engram.bytes[ord] = 0U;
             }
             async_engram.busy = true;
+            if (engram_wait_stats) async_engram.submit_ts = std::chrono::steady_clock::now();
             async_engram.active = true;
             async_engram.copy_submitted = true;
             async_engram.bank_copy_pending[bank] = true;
@@ -1618,6 +1674,7 @@ struct Hy4CudaForward::Impl {
                 async_engram.bytes[ord] = 0U;
             }
             async_engram.busy = true;
+            if (engram_wait_stats) async_engram.submit_ts = std::chrono::steady_clock::now();
             async_engram.active = true;
             async_engram.copy_submitted = true;
             async_engram.bank_copy_pending[0] = true;
@@ -3355,6 +3412,10 @@ struct Hy4CudaForward::Impl {
             if (engram_wait_stats && !already_ready) {
                 ++engram_wait_blocked;
                 engram_wait_ms_total += elapsed_ms;
+                if (slot < 4U) {
+                    ++engram_ord_waits[slot];
+                    engram_ord_wait_ms[slot] += elapsed_ms;
+                }
             }
         }
         return total_bytes;
@@ -4392,6 +4453,25 @@ struct Hy4CudaForward::Impl {
                              async_engram.ready[active_engram_ordinals - 1U];
                 for (std::uint32_t ord = 0U; all_staged && ord < active_engram_ordinals; ++ord) {
                     all_staged = async_engram.ready[ord];
+                }
+                if (engram_wait_stats && !all_staged && warmup != VerifyWarmup::split) {
+                    if (async_engram.busy) {
+                        ++engram_reason_busy;
+                        for (std::uint32_t ord = 0U; ord < active_engram_ordinals && ord < 4U; ++ord) {
+                            if (!async_engram.ready[ord]) ++engram_reason_ord_not_ready[ord];
+                        }
+                    } else if (async_engram.error) {
+                        ++engram_reason_err;
+                    } else if (async_engram.job.R != R) {
+                        ++engram_reason_wrong_R;
+                    } else if ((async_engram.job.stage_bank % kEngramStageBanks) !=
+                               (cur_engram_bank % kEngramStageBanks)) {
+                        ++engram_reason_wrong_bank;
+                    } else {
+                        for (std::uint32_t ord = 0U; ord < active_engram_ordinals && ord < 4U; ++ord) {
+                            if (!async_engram.ready[ord]) ++engram_reason_ord_not_ready[ord];
+                        }
+                    }
                 }
             }
             if (all_staged) wait_engram_h2d_on_stream(cur_engram_bank, active_engram_ordinals - 1U);
