@@ -702,6 +702,7 @@
 {"STRIX_F422_VRAM_NVML", "text", "off", "exact", ""},
 {"STRIX_F422_W4A16", "integer", "site", "unclassified", ""},
 {"STRIX_F422_W4A16_WAVES", "integer", "site", "unclassified", ""},
+{"STRIX_F422_WEIGHTED_HOLD", "text", "off", "exact", ""},
 {"STRIX_F422_WY", "integer", "site", "unclassified", ""},
 {"STRIX_FINAL_STATE_DIGEST", "flag", "off", "unclassified", "docs/engine/decode/sampled-decoding.md"},
 {"STRIX_FLASH_SCREEN_HEAD_IU4", "choice", "site", "unclassified", ""},

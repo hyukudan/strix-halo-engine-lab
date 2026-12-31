@@ -413,6 +413,8 @@ SITE_TIERS = {
     "STRIX_XPORT_TIMED_WAIT": "diagnostic",
     # The tier word a family resolver exports for the engine's load; it selects nothing by itself.
     "STRIX_HYBRID_ROT_LUT_TIER": "exact",
+    # NemoChonk Flash 422B: pass exp_cnt_ hit weights to ts_dg_make_resident_weighted (exact placement only, default off).
+    "STRIX_F422_WEIGHTED_HOLD": "exact",
 }
 
 

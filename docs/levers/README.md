@@ -1030,6 +1030,7 @@ Removal candidates, not proven dead.
 | `STRIX_F422_VRAM_NVML` | text | off | exact | **UNDOCUMENTED** |
 | `STRIX_F422_W4A16` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F422_W4A16_WAVES` | integer | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_F422_WEIGHTED_HOLD` | text | off | exact | **UNDOCUMENTED** |
 | `STRIX_F422_WY` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_FINAL_STATE_DIGEST` | flag | off | unclassified | `docs/engine/decode/sampled-decoding.md` |
 | `STRIX_FLASH_SCREEN_HEAD_IU4` | choice | site | unclassified | **UNDOCUMENTED** |

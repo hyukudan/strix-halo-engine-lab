@@ -3031,6 +3031,7 @@ class FlashFastCudaRunner {
     bool ts_t1_overlap_enabled_ = true; // default on; override with STRIX_F422_TS_T1_OVERLAP=0
     bool ts_prefetch_misses_enabled_ = false; // opt-in: STRIX_F422_PREFETCH_MISSES=1
     bool pf_miss_log_enabled_ = false; // diagnostic only; opt-in via STRIX_F422_PF_MISS_LOG=1
+    bool ts_weighted_hold_enabled_ = false; // opt-in via STRIX_F422_WEIGHTED_HOLD=1
     bool ts_1pass_open_ = false;
     std::unique_ptr<gpu::Buffer<unsigned>> ts_route_view_buf_;
     std::vector<std::vector<int32_t>> ts_last_hot_;
@@ -3038,6 +3039,7 @@ class FlashFastCudaRunner {
     DevBuf<VerifyExpertGroup> d_verify_groups_;
     std::array<uint32_t, kExperts / 32U> h_res_mask_{};
     std::vector<unsigned> h_hits_, h_misses_;
+    std::vector<uint32_t> h_hit_weights_, h_miss_weights_;
     std::vector<int32_t> h_pf_ids_;
 #endif
     ragged_bank::RaggedExpertBank *ragged_ = nullptr;
@@ -3885,7 +3887,14 @@ class FlashFastCudaRunner {
         bool hits_held = false;
         if (!h_hits_.empty()) {
             const auto tw0 = std::chrono::steady_clock::now();
-            hits_held = (ts_bank_->hold(ts_slot, h_hits_, h_hits_.size()) == h_hits_.size());
+            if (ts_weighted_hold_enabled_) {
+                h_hit_weights_.resize(h_hits_.size());
+                for (std::size_t i = 0; i < h_hits_.size(); ++i)
+                    h_hit_weights_[i] = uint32_t(exp_cnt_[h_hits_[i]]);
+                hits_held = (ts_bank_->hold_weighted(ts_slot, h_hits_, h_hit_weights_, h_hits_.size()) == h_hits_.size());
+            } else {
+                hits_held = (ts_bank_->hold(ts_slot, h_hits_, h_hits_.size()) == h_hits_.size());
+            }
             prof_ts_wait_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
             const auto tg0 = std::chrono::steady_clock::now();
             for (unsigned eid : h_hits_)
@@ -3899,6 +3908,11 @@ class FlashFastCudaRunner {
             // finish before hold() can evict unheld slots of this layer.
             if (!h_hits_.empty() && !hits_held)
                 gpu::check(cudaStreamSynchronize(stream_));
+            if (ts_weighted_hold_enabled_) {
+                h_miss_weights_.resize(h_misses_.size());
+                for (std::size_t i = 0; i < h_misses_.size(); ++i)
+                    h_miss_weights_[i] = uint32_t(exp_cnt_[h_misses_[i]]);
+            }
             const unsigned first_u = ts_bank_->first_unit();
             std::size_t pos = 0;
             std::size_t max_grp = 64;
@@ -3908,7 +3922,12 @@ class FlashFastCudaRunner {
                 std::size_t taken = 0;
                 const auto tw0 = std::chrono::steady_clock::now();
                 for (;;) {
-                    taken = ts_bank_->hold(ts_slot, slice, std::min(max_grp, rem));
+                    if (ts_weighted_hold_enabled_) {
+                        std::span<const uint32_t> wslice(h_miss_weights_.data() + pos, rem);
+                        taken = ts_bank_->hold_weighted(ts_slot, slice, wslice, std::min(max_grp, rem));
+                    } else {
+                        taken = ts_bank_->hold(ts_slot, slice, std::min(max_grp, rem));
+                    }
                     if (taken) break;
                     max_grp /= 2;
                     if (!max_grp)
@@ -4638,6 +4657,7 @@ class FlashFastCudaRunner {
         ts_t1_overlap_enabled_ = strix::envcfg::strict_flag("STRIX_F422_TS_T1_OVERLAP", true);
         ts_prefetch_misses_enabled_ = strix::envcfg::strict_flag("STRIX_F422_PREFETCH_MISSES", false);
         pf_miss_log_enabled_ = strix::envcfg::strict_flag("STRIX_F422_PF_MISS_LOG", false);
+        ts_weighted_hold_enabled_ = strix::envcfg::strict_flag("STRIX_F422_WEIGHTED_HOLD", false);
 #endif
         cuda_graphs_enabled_ = strix::envcfg::strict_flag("STRIX_F422_CUDA_GRAPHS", true);
         emb_tensor_ = &w_.require("tok_embeddings.weight", {kVocab, kD}, "BF16");
