@@ -2310,6 +2310,7 @@
 {"STRIX_QWEN_ADAPTIVE_MTP", "text", "site", "unclassified", ""},
 {"STRIX_QWEN_CAPABILITY_PROMPT_F16", "text", "site", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_QWEN_CLI_SCREENED_LM_HEAD", "flag", "off", "fast", "docs/toggles.md"},
+{"STRIX_QWEN_CLI_SCREENED_LM_HEAD_BITS", "text", "site", "diagnostic", "docs/toggles.md"},
 {"STRIX_QWEN_CLI_SCREENED_LM_HEAD_STATS", "flag", "off", "diagnostic", "docs/toggles.md"},
 {"STRIX_QWEN_DECODE_F32_RESIDUAL", "text", "site", "unclassified", "docs/optimizations.json"},
 {"STRIX_QWEN_DECODE_IU4", "text", "site", "unclassified", "docs/engine/lowbit-calibration.md"},

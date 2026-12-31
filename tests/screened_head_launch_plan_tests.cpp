@@ -143,6 +143,26 @@ void env_switches_not_frozen() {
         return (value ? ::setenv(key, value, 1) : ::unsetenv(key)) == 0;
 #endif
     };
+    const char* key_bits = "STRIX_QWEN_CLI_SCREENED_LM_HEAD_BITS";
+    const char* prior = strix::envcfg::lookup_unrecorded(key_bits);
+    const std::string saved_bits = prior ? prior : "";
+    const bool was_set = prior != nullptr;
+    expect(set_env(key_bits, nullptr) && plan::qwen_cli_q8_plane_bits() == 4U, "CLI default width");
+    for (unsigned bits : {4U, 6U}) {
+        expect(set_env(key_bits, std::to_string(bits).c_str()) && plan::qwen_cli_q8_plane_bits() == bits,
+               "CLI plane width", bits);
+        expect(sh::dispatch_plane_bits(bits, []<unsigned Bits> { return Bits; }) == bits, "dispatch", bits);
+    }
+    for (const char* bad : {"2", "5", "8", "06", "6x", " 4"}) {
+        expect(set_env(key_bits, bad), "set invalid width");
+        try {
+            (void)plan::qwen_cli_q8_plane_bits();
+            expect(false, "invalid CLI width accepted");
+        } catch (const std::invalid_argument& e) {
+            expect(std::string_view(e.what()).find(key_bits) != std::string_view::npos, "names invalid switch");
+        }
+    }
+    expect(set_env(key_bits, was_set ? saved_bits.c_str() : nullptr), "restore CLI width");
     const auto check_toggle = [&](const char* key, bool (*reader)(), const char* label) {
         const char* prev = strix::envcfg::lookup_unrecorded(key);
         const bool had_prev = prev != nullptr;

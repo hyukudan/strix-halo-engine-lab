@@ -26,6 +26,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "../src/core/chunk_contract.hpp"
+#include "../src/core/screened_head_plan.hpp"
 #include "../src/hip_hc_geometries.hpp"
 #include "qwen_pair_transport.hpp"
 #include "strix/qwen_prefill_pair.hpp"
@@ -6828,7 +6829,8 @@ static int run_decode_entry(
             (!options.known_prefix_window || device_greedy_requested || options.gpu_greedy_token)) {
             original_work_device->require_original();
             screen = strix::HipScreenedGreedyOutput::create(compiled, model, catalog_config, resources,
-                nullptr, false, strix::envcfg::flag("STRIX_QWEN_CLI_SCREENED_LM_HEAD_STATS", false));
+                nullptr, false, strix::core::screened_head_plan::qwen_cli_q8_plane_bits(),
+                strix::envcfg::flag("STRIX_QWEN_CLI_SCREENED_LM_HEAD_STATS", false));
         }
         if (!screen && (options.gpu_greedy_token || known_prefix_device_greedy)) {
             if (model.vocab_size > std::numeric_limits<std::uint32_t>::max())

@@ -188,6 +188,15 @@ inline ResidentPlan plan_resident(std::span<const std::uint16_t> host_weights, u
 // Default 4-bit plane (8-bit is the same bandwidth as Q8_0 itself, so pass-1 would save nothing).
 inline constexpr unsigned kQ8PlaneBits = 4U;
 
+inline unsigned qwen_cli_q8_plane_bits() {
+    const char* raw = envcfg::text("STRIX_QWEN_CLI_SCREENED_LM_HEAD_BITS");
+    if (!raw || !*raw) return kQ8PlaneBits;
+    const std::string_view value{raw};
+    if (value == "4") return 4U;
+    if (value == "6") return 6U;
+    throw std::invalid_argument("STRIX_QWEN_CLI_SCREENED_LM_HEAD_BITS must be 4 or 6");
+}
+
 inline ResidentPlan plan_resident_q8(const std::uint8_t* host_q8, std::size_t q8_row_bytes,
                                      unsigned rows, unsigned width, unsigned bits) {
     ResidentPlan plan;

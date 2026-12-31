@@ -239,7 +239,7 @@ struct TracedScreenedOutput final : ScreenedOutput {
 
 std::unique_ptr<HipScreenedGreedyOutput> HipScreenedGreedyOutput::create(
     const CompiledSerialExecution& serial, const ModelContract& model, const HipLauncherCatalogConfig& config,
-    const ExecutionRuntimeResources& resources, hipStream_t stream, bool tiered, bool candidate_stats) {
+    const ExecutionRuntimeResources& resources, hipStream_t stream, bool tiered, unsigned plane_bits, bool candidate_stats) {
     // ResidentScreen also resolves the tiered policy internally. Never label
     // a tiered run as a dense16 CLI experiment.
     if (!tiered && core::tiered_head::resolve().enabled) return {};
@@ -280,7 +280,7 @@ std::unique_ptr<HipScreenedGreedyOutput> HipScreenedGreedyOutput::create(
                 reinterpret_cast<const std::uint8_t*>(rt.address),q8_stride,
                 static_cast<unsigned>(model.vocab_size),
                 static_cast<unsigned>(model.hidden_size),
-                0.0F,stream,core::screened_head_plan::kQ8PlaneBits,1U,
+                0.0F,stream,plane_bits,1U,
                 order);
             if(scr && scr->usable()) {
                 serving_check(hipMalloc(reinterpret_cast<void**>(&out->screened_fp32),
@@ -390,7 +390,8 @@ struct HipServingGreedyBackend::Impl {
             *resources.scratch, owner, guard);
         const bool tiered = core::tiered_head::resolve().enabled;
         if (tiered || strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD", true))
-            screened_head = HipScreenedGreedyOutput::create(serial, model, config, resources, scope.stream, tiered);
+            screened_head = HipScreenedGreedyOutput::create(serial, model, config, resources, scope.stream, tiered,
+                core::screened_head_plan::kQ8PlaneBits);
         complete(); // Check a pre-zeroed record; never silently clear it.
         if(prefill_plan) prefill=std::make_unique<ServingPrefillRuntime>(std::move(prefill_plan),serial,model,config,
             resources,scope,owner,guard);

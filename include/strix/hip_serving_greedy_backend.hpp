@@ -18,7 +18,7 @@ public:
     virtual std::uint32_t select() = 0;
     static std::unique_ptr<HipScreenedGreedyOutput> create(
         const CompiledSerialExecution&, const ModelContract&, const HipLauncherCatalogConfig&,
-        const ExecutionRuntimeResources&, hipStream_t, bool tiered, bool candidate_stats = false);
+        const ExecutionRuntimeResources&, hipStream_t, bool tiered, unsigned plane_bits, bool candidate_stats = false);
 };
 
 class HipServingPrefixCache;
