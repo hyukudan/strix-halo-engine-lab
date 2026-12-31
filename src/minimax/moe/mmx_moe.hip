@@ -843,7 +843,7 @@ __device__ __forceinline__ void split16_core(const Exl3& w, unsigned output, uns
     // also count on lgkmcnt, so any LDS wait would drain the weight ring.
     const auto* gw = (WideGV4*)(reinterpret_cast<const WideV4*>(d::uniform(w.trellis)));
     const std::size_t kstride = static_cast<std::size_t>(cols) * 2U * Bits, cbase = static_cast<std::size_t>(col0) * 2U * Bits;
-    constexpr unsigned depth = (R >= 8) ? 2U : kWideDepth;
+    constexpr unsigned depth = (R >= 4) ? 2U : kWideDepth;
     WideV4 ring[depth][UPL];
     // Branch-free: lanes past the run re-load its last 16 bytes (same cache line, never read from rowbuf).
     auto load = [&](unsigned k, auto slot) __attribute__((always_inline)) {
@@ -890,7 +890,7 @@ __device__ __forceinline__ void split16_core(const Exl3& w, unsigned output, uns
             }
             d::compute_slot<Bits, R>(cur, geo, static_cast<unsigned>(R), sums[c]);
         }
-        // Keep step boundaries when the 4-slot ring fits in registers (R < 8); for R >= 8 avoid pinning live ranges.
+        // Keep step boundaries only for the 4-slot ring (R < 4).
         if constexpr (depth == kWideDepth) __builtin_amdgcn_sched_barrier(0);
     };
     using S0 = std::integral_constant<unsigned, 0>;
@@ -924,7 +924,7 @@ __device__ __forceinline__ void split16_core(const Exl3& w, unsigned output, uns
         step(k + 3, S3{}, NoLd{});
     } else {
         static_assert(depth == 2U, "split16_core supports depth 2 or 4");
-        // High-row bucket (R >= 8): shallower 2-slot ring without sched_barrier pinning to avoid scratch blowup.
+        // At R >= 4, use two slots and omit the scheduling barrier to reduce register pressure.
         load(k0 + 0, S0{});
         load(k0 + 1, S1{});
         // k-tiles [k0, k1) in groups of 2 (MiniMax splits are 24 k-tiles = 12 * 2); last group peeled at compile time.
