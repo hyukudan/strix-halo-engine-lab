@@ -3,7 +3,7 @@
 
 Implements Section 1.2, 1.4, and 1.5 of the Opus blender_check review:
   - ``max_turns=1..6`` outer LLM loop.
-  - Stops after 2 turns without an accept.
+  - Stops after 2 non-accepts, excluding inspections.
   - Rebuilds stateless prompt every turn from job + feedback + last 3 attempts.
   - Dispatches validated ops:
       * ``step_controls`` : applies discrete integer steps clamped to bounds
@@ -25,7 +25,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .defects import defect_regressions
+from . import gate
 from .llm import (
     LLMClient,
     build_stateless_prompt,
@@ -35,6 +35,7 @@ from .llm import (
 from .search import (
     ControlSpec,
     EvalCache,
+    _is_valid_eval,
     compute_sensitivity,
     pattern_search,
 )
@@ -78,6 +79,11 @@ class LoopConfig:
             raise ValueError("max_non_accepts must be >= 1")
 
 
+def _complete(result, tier):
+    return (_is_valid_eval(result, tier) and result.get("tier") == tier
+            and result.get("complete") is True)
+
+
 def evaluate_gate(
     baseline_eval: Dict[str, Any],
     best_eval: Dict[str, Any],
@@ -85,50 +91,34 @@ def evaluate_gate(
     *,
     min_gain: float = 0.01,
     term_tolerances: Optional[Dict[str, float]] = None,
+    policy: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, List[str]]:
-    """Pure gate check aligned with Section 1.4.
-
-    Accept only if:
-      1. valid: finite score, ``ok`` is True, all required checks ran.
-      2. no new violations relative to ``baseline_eval``.
-      3. material: ``J(best) - J(candidate) >= min_gain``.
-      4. no trade: no single term worsens beyond its declared tolerance.
-    """
-    reasons: List[str] = []
-    if not isinstance(candidate_eval, dict) or not candidate_eval.get("ok", False):
+    """Require explicit T2 evidence and preserve the loop's tuple interface."""
+    rules = dict(policy or {}, min_gain=min_gain)
+    tolerances = term_tolerances or {}
+    if any(type(t) not in (int, float) or not math.isfinite(t) or t < 0
+           for t in tolerances.values()):
+        return False, ["invalid_trade_tol"]
+    # A job-wide ceiling always applies. Without one, let the gate admit
+    # the largest configured tolerance, then tighten each observed term.
+    if tolerances:
+        rules.setdefault("trade_tol", max(tolerances.values()))
+    verdict = gate.decide(baseline_eval, best_eval, candidate_eval, rules)
+    if not all(_complete(arm, "T2") for arm in (baseline_eval, best_eval, candidate_eval)):
+        # Preserve the specific defect diagnostic for legacy partial reports.
+        if verdict["new_violations"]:
+            return False, [f"new_violations:{len(verdict['new_violations'])}"]
         return False, ["invalid_or_incomplete"]
-    cand_score = candidate_eval.get("score")
-    best_score = best_eval.get("score")
-    if not isinstance(cand_score, (int, float)) or not math.isfinite(float(cand_score)):
-        return False, ["non_finite_score"]
-    if candidate_eval.get("incomplete", False):
-        return False, ["incomplete_checks"]
-
-    try:
-        new_viols = defect_regressions(
-            candidate_eval.get("violations", []), baseline_eval.get("violations", []),
-            best_eval.get("violations", []))
-    except (AttributeError, TypeError, ValueError, OverflowError):
-        return False, ["invalid_violations"]
-    if new_viols:
-        reasons.append(f"new_violations:{len(new_viols)}")
-
-    if isinstance(best_score, (int, float)) and math.isfinite(float(best_score)):
-        gain = float(best_score) - float(cand_score)
-        if gain < float(min_gain):
-            reasons.append(f"insufficient_gain:{gain:.4f}<{min_gain:.4f}")
-
-    if term_tolerances:
-        best_terms = best_eval.get("terms") or {}
-        cand_terms = candidate_eval.get("terms") or {}
-        for term, tol in term_tolerances.items():
-            if term in best_terms and term in cand_terms:
-                b_val = float(best_terms[term])
-                c_val = float(cand_terms[term])
-                if c_val - b_val > float(tol):
-                    reasons.append(f"term_regression:{term}:{c_val - b_val:.4f}>{tol:.4f}")
-
-    return (len(reasons) == 0), reasons
+    if verdict["decision"] != "accept":
+        return False, verdict["reasons"]
+    if tolerances:
+        default = (policy or {}).get("trade_tol", 0.0)
+        for name, term in best_eval["terms"].items():
+            if term["basis"] == "observed":
+                delta = candidate_eval["terms"][name]["value"] - term["value"]
+                if delta > tolerances.get(name, default):
+                    return False, [f"term_regression:{name}"]
+    return True, []
 
 
 def _controls_summary(
@@ -152,10 +142,14 @@ def _terms_pair(
 ) -> Dict[str, List[float]]:
     bt = best_eval.get("terms") or {}
     ct = cand_eval.get("terms") or {}
+    if not isinstance(bt, dict) or not isinstance(ct, dict):
+        return {}
     out: Dict[str, List[float]] = {}
     for k in sorted(set(bt.keys()) | set(ct.keys())):
         bv = bt.get(k)
         cv = ct.get(k)
+        if isinstance(bv, dict) and isinstance(cv, dict):
+            bv, cv = bv.get("value"), cv.get("value")
         if isinstance(bv, (int, float)) and isinstance(cv, (int, float)):
             out[k] = [float(bv), float(cv)]
     return out
@@ -192,6 +186,10 @@ class LoopResult:
 
 class _Exhausted(RuntimeError):
     pass
+
+
+class _TurnLimit(RuntimeError):
+    """Only this proposal ran out of evaluations."""
 
 
 class _Ledger:
@@ -238,7 +236,7 @@ class _Ledger:
             raise _Exhausted("work_limit")
         if kind in ("T0", "T1", "T2"):
             if self.evals_left <= 0:
-                raise _Exhausted("evaluation_limit")
+                raise _TurnLimit
             self.evals_left -= 1
         self.remaining -= 1
         self.counts[kind] += 1
@@ -259,6 +257,7 @@ def run_loop(
     """Run the outer iterative LLM + inner numeric search controller."""
     cfg = config or LoopConfig()
     min_gain = max(cfg.min_gain, cfg.job_budgets.get("min_gain", cfg.min_gain))
+    policy = dict(cfg.job_budgets, min_gain=min_gain)
     spec_map = {s.name: s for s in specs}
     all_names = tuple(sorted(set(initial_controls.keys()) | set(spec_map.keys())))
     cache = EvalCache(names=all_names)
@@ -272,11 +271,15 @@ def run_loop(
     goals = tuple(llm_client.goals) if len(llm_client.goals) == 1 else ("overall",)
     client = replace(llm_client, goals=goals, before_request=lambda: ledger.charge("llm"))
 
+    eval_floor = 0
+
     def evaluate(vector, tier):
+        if eval_floor and ledger.evals_left <= eval_floor:
+            raise _TurnLimit
         ledger.charge(tier)
         result = eval_fn(vector, tier)
         ledger.check()
-        return result
+        return result if _complete(result, tier) else {"ok": False}
 
     def restore():
         if restore_fn is not None:
@@ -307,6 +310,10 @@ def run_loop(
     try:
         restore()
         baseline_eval, _ = cache.evaluate(best_controls, "T2", evaluate)
+        # A self-comparison must yield a defined objective (zero gain).
+        if (not _complete(baseline_eval, "T2") or
+                gate.decide(baseline_eval, baseline_eval, baseline_eval, policy)["j_gain"] != 0):
+            raise _Exhausted("invalid_baseline")
         best_eval = dict(baseline_eval)
         baseline_score = best_score = float(best_eval.get("score", math.inf))
         observed = best_eval.get("violations", [])
@@ -396,49 +403,56 @@ def run_loop(
                 reasons = [(reply.error or {}).get("code", "invalid_llm")]
                 trial = {}
             else:
-                if name == "step_controls":
-                    for edit in op["edits"]:
-                        spec = spec_map[edit["control"]]
-                        trial_controls[spec.name] = spec.clamp_and_snap(
-                            best_controls[spec.name] + edit["step"] * spec.step
+                try:
+                    if name == "step_controls":
+                        for edit in op["edits"]:
+                            spec = spec_map[edit["control"]]
+                            trial_controls[spec.name] = spec.clamp_and_snap(
+                                best_controls[spec.name] + edit["step"] * spec.step
+                            )
+                        for tier in ("T0", "T1", "T2"):
+                            trial, _ = cache.evaluate(trial_controls, tier, evaluate)
+                            if trial.get("ok") is not True:
+                                break
+                    else:
+                        effort = cfg.effort_evals.get(op.get("effort", "medium"), 32)
+                        used = ledger.per_turn - ledger.evals_left
+                        available = min(effort - used, ledger.evals_left, ledger.remaining - ledger.reserve)
+                        if available < 3:
+                            raise _TurnLimit
+                        # Reserve one T1 and one T2 per finalist. Invalid T1
+                        # retries and an evicted reference also obey the effort cap.
+                        top_k = min(max(1, cfg.t1_top_k), 4, available // 3)
+                        eval_floor = ledger.evals_left - available
+                        before = ledger.evals_left
+                        search = pattern_search(
+                            [spec_map[c] for c in op["controls"]],
+                            best_controls,
+                            evaluate,
+                            max_evals=available - 2 * top_k,
+                            t1_top_k=top_k,
+                            run_t2=True,
+                            cache=cache,
                         )
-                    for tier in ("T0", "T1", "T2"):
-                        trial, _ = cache.evaluate(trial_controls, tier, evaluate)
-                        if trial.get("ok") is not True:
-                            trial = dict(trial, ok=False)
-                            break
-                else:
-                    effort = cfg.effort_evals.get(op.get("effort", "medium"), 32)
-                    used = ledger.per_turn - ledger.evals_left
-                    available = min(effort - used, ledger.evals_left, ledger.remaining - ledger.reserve)
-                    if available < 3:
-                        raise _Exhausted("evaluation_limit")
-                    top_k = min(max(1, cfg.t1_top_k), (available - 1) // 2)
-                    before = ledger.evals_left
-                    search = pattern_search(
-                        [spec_map[c] for c in op["controls"]],
-                        best_controls,
-                        evaluate,
-                        max_evals=available - top_k - 1,
-                        t1_top_k=top_k,
-                        run_t2=True,
-                        cache=cache,
-                    )
-                    trial_controls = search.best_controls
-                    trial = search.t2_eval or {"ok": False}
-                    if trial.get("ok") is not True:
-                        trial = dict(trial, ok=False)
-                    record.update(
-                        search_cache=search.cache_stats, search_evals_used=before - ledger.evals_left
-                    )
+                        trial_controls = search.best_controls
+                        trial = search.t2_eval or {"ok": False}
+                        record.update(
+                            search_cache=search.cache_stats, search_evals_used=before - ledger.evals_left
+                        )
 
-                accepted, reasons = evaluate_gate(
-                    baseline_eval,
-                    best_eval,
-                    trial,
-                    min_gain=min_gain,
-                    term_tolerances=cfg.term_tolerances,
-                )
+                    accepted, reasons = evaluate_gate(
+                        baseline_eval,
+                        best_eval,
+                        trial,
+                        min_gain=min_gain,
+                        policy=policy,
+                        term_tolerances=cfg.term_tolerances,
+                    )
+                except _TurnLimit:
+                    trial = {}
+                    accepted, reasons = False, ["evaluation_limit"]
+                finally:
+                    eval_floor = 0
                 failures = trial.get("violations")
                 requested = {e["control"]: e["step"] for e in op.get("edits", [])}
                 for key in op.get("controls", requested):
@@ -464,7 +478,7 @@ def run_loop(
 
             if decision == "accepted":
                 non_accept_streak = 0
-            elif name != "finish":
+            elif name not in ("finish", "inspect"):
                 non_accept_streak += 1
             score = trial.get("score")
             if not isinstance(score, (int, float)) or not math.isfinite(score):
