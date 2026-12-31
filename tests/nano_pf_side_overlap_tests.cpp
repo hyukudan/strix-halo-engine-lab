@@ -84,6 +84,26 @@ struct Ops {
 }
 
 int main() {
+    // Each letter denotes a launch and each digit its chunk index.
+    auto schedule = [](unsigned rows, bool delay) {
+        std::string order;
+        auto mark = [&](char op, unsigned first, unsigned count) {
+            check(first < rows && first % 512U == 0 && count == std::min(512U, rows - first));
+            order += op;
+            order += std::to_string(first / 512U);
+        };
+        strix::nemochonk::nano_pf_wy_schedule(rows, 512U, delay,
+            [&](unsigned t, unsigned n) { mark('P', t, n); },
+            [&](unsigned t, unsigned n) { mark('W', t, n); },
+            [&](unsigned t, unsigned n) { mark('S', t, n); });
+        return order;
+    };
+    check(schedule(0, true).empty());
+    check(schedule(512, true) == "P0W0S0");
+    check(schedule(513, true) == "P0W0P1S0W1S1");
+    check(schedule(1536, true) == "P0W0P1S0W1P2S1W2S2");
+    check(schedule(1025, false) == "W0S0W1S1W2S2");
+
     strix::nemochonk::BasicNanoPfSideOverlap<Backend> side;
     Ops ops;
     for (auto value : {"", "0", "10"}) {
