@@ -2407,7 +2407,12 @@ static int run_decode_entry(
         throw std::invalid_argument("--grouped-exact-q51-down requires a Q4_K gate/up layer with Q5_1 down");
     if (options.q51_slot_parallel_down)
         strix::moe_q4k_a8::validate_slot_parallel_manifest(model, q4k_a8_layers, options.lever_capability_applied);
-    if (a8_down_q51 || a8_down_q80) {
+    strix::moe_q4k_a8::UniformQ51Binding uniform_q51;
+    if (a8_down_q51 && !a8_down_q80 && model.name == strix::model_data::qwen4_35b_a3b::name) {
+        strix::moe_q4k_a8::validate_uniform_q51(model, q4k_a8_layers);
+        uniform_q51 = {mapped.content_identity(), static_cast<std::uint32_t>(model.hidden_layers)};
+        uniform_q51.validate_layer(mapped.content_identity(), 0U);
+    } else if (a8_down_q51 || a8_down_q80) {
         strix::moe_q4k_a8::validate_a8_down_content(mapped.content_identity());
         strix::moe_q4k_a8::validate_a8_down_manifest(model, q4k_a8_layers, a8_down_q51, a8_down_q80);
     }
@@ -2737,6 +2742,7 @@ static int run_decode_entry(
     binding_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     binding_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
     binding_request.q51_slot_parallel_down = options.q51_slot_parallel_down;
+    catalog_config.uniform_q51 = uniform_q51;
     catalog_config.a8_down_q51 = binding_request.a8_down_q51 = a8_down_q51;
     catalog_config.a8_down_q80 = binding_request.a8_down_q80 = a8_down_q80;
     catalog_config.q5k_a8g32_gate_up = binding_request.q5k_a8g32_gate_up = q5k_a8_gateup;
