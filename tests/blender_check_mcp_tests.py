@@ -14,6 +14,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict
@@ -287,6 +289,9 @@ class TestRunLoopCLI(unittest.TestCase):
 class TestMCPServer(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="blender_mcp_srv_test_")
+        root = mock.patch.object(mcp_server, "_ROOT", self._tmp.name)
+        root.start()
+        self.addCleanup(root.stop)
         self.tmp = Path(self._tmp.name)
         self.glb = self.tmp / "fixture.glb"
         self.job = self.tmp / "job.json"
@@ -319,7 +324,7 @@ class TestMCPServer(unittest.TestCase):
         reply = mcp_server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         assert reply is not None
         names = {t["name"] for t in reply["result"]["tools"]}
-        self.assertEqual(names, {"blender_preflight", "blender_check_glb", "blender_run_loop"})
+        self.assertEqual(names, {"blender_preflight", "blender_check_glb", "blender_validate_job"})
 
     def test_tools_call_preflight_valid_fixture(self) -> None:
         reply = mcp_server.handle_message(
@@ -420,16 +425,22 @@ class TestMCPServer(unittest.TestCase):
                 ),
             ]
         ) + "\n"
-        proc = subprocess.run(
-            [sys.executable, script],
-            input=msgs,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        lines = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+        with subprocess.Popen(
+            [sys.executable, "-B", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            text=True, encoding="utf-8", env=dict(os.environ, STRIX_BLENDER_JOB_ROOT=str(self.tmp)),
+        ) as proc:
+            watchdog = threading.Timer(10, proc.kill)
+            watchdog.start()
+            try:
+                proc.stdin.write(msgs)
+                proc.stdin.flush()
+                lines = [json.loads(proc.stdout.readline()) for _ in range(3)]
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 0)
+            finally:
+                watchdog.cancel()
+                if proc.poll() is None:
+                    proc.kill()
         self.assertEqual(len(lines), 3)
         self.assertEqual(lines[0]["id"], 1)
         self.assertEqual(lines[1]["id"], 2)
@@ -437,187 +448,207 @@ class TestMCPServer(unittest.TestCase):
         pf = json.loads(lines[2]["result"]["content"][0]["text"])
         self.assertTrue(pf["ok"])
 
-    def test_non_loopback_endpoint_rejected_unless_allowlisted(self) -> None:
-        req = {
-            "jsonrpc": "2.0",
-            "id": 20,
-            "method": "tools/call",
-            "params": {
-                "name": "blender_run_loop",
-                "arguments": {
-                    "glb_path": str(self.glb),
-                    "job_path": str(self.job),
-                    "endpoint": "https://evil.example.org/v1/chat/completions",
-                },
-            },
-        }
-        with mock.patch.dict(os.environ, {"STRIX_BLENDER_ALLOWED_HOSTS": ""}, clear=False):
-            reply = mcp_server.handle_message(req)
-            assert reply is not None
-            self.assertEqual(reply["error"]["code"], -32602)
-            self.assertIn("not loopback", reply["error"]["message"])
+    def call(self, name="blender_check_glb", **changes):
+        args = {"glb_path": str(self.glb), "job_path": str(self.job), "out_path": "out.json"}
+        args.update(changes)
+        return mcp_server.handle_message({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                                          "params": {"name": name, "arguments": args}})
 
-        with (
-            mock.patch.dict(os.environ, {"STRIX_BLENDER_ALLOWED_HOSTS": "evil.example.org"}, clear=False),
-            mock.patch.object(
-                mcp_server.subprocess,
-                "run",
-                return_value=subprocess.CompletedProcess(args=[], returncode=2, stdout="", stderr="boom"),
-            ),
-        ):
-            reply = mcp_server.handle_message(req)
-            assert reply is not None
-            self.assertIn("result", reply)
-            self.assertTrue(reply["result"]["isError"])
+    def payload(self, reply):
+        return json.loads(reply["result"]["content"][0]["text"])
 
-    def test_out_path_collision_and_bad_blender_bin_rejected(self) -> None:
-        r_glb = mcp_server.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 21,
-                "method": "tools/call",
-                "params": {
-                    "name": "blender_check_glb",
-                    "arguments": {
-                        "glb_path": str(self.glb),
-                        "job_path": str(self.job),
-                        "out_path": str(self.glb),
-                    },
-                },
-            }
-        )
-        assert r_glb is not None
-        self.assertEqual(r_glb["error"]["code"], -32602)
+    @mock.patch.object(mcp_server, "_launch")
+    def test_refuse_repair_without_history_or_launch(self, launch):
+        path = self.tmp / "out.json"
+        path.write_text('{"history":["secret"]}')
+        reply = self.call("blender_run_loop", attempts_log=str(path))
+        self.assertTrue(reply["result"]["isError"])
+        self.assertEqual(self.payload(reply)["reason"], "worker_eval_unavailable")
+        self.assertNotIn("secret", str(reply))
+        launch.assert_not_called()
 
-        r_bin = mcp_server.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 22,
-                "method": "tools/call",
-                "params": {
-                    "name": "blender_check_glb",
-                    "arguments": {
-                        "glb_path": str(self.glb),
-                        "job_path": str(self.job),
-                        "out_path": str(self.tmp / "rep.json"),
-                        "blender_bin": "cmd.exe",
-                    },
-                },
-            }
-        )
-        assert r_bin is not None
-        self.assertEqual(r_bin["error"]["code"], -32602)
-        self.assertIn("basename", r_bin["error"]["message"])
+    @mock.patch.object(mcp_server, "_launch")
+    def test_authority_and_aliases(self, launch):
+        for args in ({"blender_bin": str(self.tmp / "blender.exe")}, {"job_path": str(self.glb)},
+                     {"out_path": str(self.job)}, {"out_path": str(self.glb)}, {"out_path": None},
+                     {"out_path": "../escape.json"}, {"glb_path": "//host/share/x.glb"},
+                     {"job_path": r"\\?\C:\job.json"}, {"job_path": "NUL.json"},
+                     {"out_path": "out:ads.json"}, {"out_path": str(self.tmp.parent / "other.json")}):
+            with self.subTest(args=args):
+                self.assertEqual(self.call(**args)["error"]["code"], -32602)
+        with mock.patch.object(mcp_server, "_BIN", "blender"):
+            self.assertEqual(self.payload(self.call())["reason"], "blender_unavailable")
+        with mock.patch.object(mcp_server, "_ROOT", ""):
+            self.assertEqual(self.call()["error"]["code"], -32602)
+        os.link(self.job, self.tmp / "alias.json")
+        self.assertEqual(self.call(out_path="alias.json")["error"]["code"], -32602)
+        launch.assert_not_called()
 
-    def test_stale_out_path_never_returned_as_ok_on_failure(self) -> None:
-        stale_rep = self.tmp / "stale_report.json"
-        stale_rep.write_text(json.dumps({"ok": True, "complete": True, "violations": []}), encoding="utf-8")
+    def test_link_escape(self):
+        with tempfile.TemporaryDirectory() as outside:
+            link = self.tmp / "link"
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), outside],
+                               check=True, capture_output=True)
+            else:
+                link.symlink_to(outside, target_is_directory=True)
+            try:
+                self.assertEqual(self.call(out_path="link/out.json")["error"]["code"], -32602)
+            finally:
+                if os.name == "nt":
+                    link.rmdir()
+                else:
+                    link.unlink()
 
-        fake_fail = subprocess.CompletedProcess(args=[], returncode=2, stdout="", stderr="crash")
-        with (
-            mock.patch.object(mcp_server.run_loop, "find_blender", return_value="blender"),
-            mock.patch.object(mcp_server.subprocess, "run", return_value=fake_fail) as m_run,
-        ):
-            r_chk = mcp_server.handle_message(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 30,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "blender_check_glb",
-                        "arguments": {
-                            "glb_path": str(self.glb),
-                            "job_path": str(self.job),
-                            "out_path": str(stale_rep),
-                        },
-                    },
-                }
-            )
-            self.assertEqual(m_run.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
-        assert r_chk is not None
-        self.assertTrue(r_chk["result"]["isError"])
-        p_chk = json.loads(r_chk["result"]["content"][0]["text"])
-        self.assertFalse(p_chk["ok"])
-        self.assertEqual(p_chk["exit_code"], 2)
-        self.assertNotIn("out_path", p_chk)
+    @mock.patch.object(mcp_server, "_launch")
+    def test_invalid_jobs(self, launch):
+        job = _minimal_job()
+        control = job["controls"][0]
+        for update in ({"schema_version": "2"}, {"extra": True}, {"limits": []},
+                       {"limits": {"max_vertices": True}}, {"limits": {"max_file_bytes": 10**12}},
+                       {"budgets": {"timeout_s": -1}}, {"budgets": {"max_turns": 7}},
+                       {"controls": [dict(control, init=2)]}, {"controls": [dict(control, step=0)]},
+                       {"controls": [dict(control, name=str(i)) for i in range(9)]},
+                       {"cameras": job["cameras"] * 2}, {"regions": []},
+                       {"frame": dict(job["frame"], expected_height_m=[2, 1])},
+                       {"asset": dict(job["asset"], path="../x.glb")}, {"weights": {"x": math.inf}}):
+            with self.subTest(update=update):
+                self.job.write_text(json.dumps({**job, **update}))
+                payload = self.payload(self.call())
+                self.assertEqual(payload["reason"], "invalid_job")
+                self.assertTrue(payload["field"])
+        launch.assert_not_called()
 
-        # Exit code 1 with NO report file must escalate to exit_code 2 / isError True
-        fake_crash_rc1 = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="segfault")
-        with (
-            mock.patch.object(mcp_server.run_loop, "find_blender", return_value="blender"),
-            mock.patch.object(mcp_server.subprocess, "run", return_value=fake_crash_rc1),
-        ):
-            r_rc1 = mcp_server.handle_message(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 32,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "blender_check_glb",
-                        "arguments": {
-                            "glb_path": str(self.glb),
-                            "job_path": str(self.job),
-                            "out_path": str(stale_rep),
-                        },
-                    },
-                }
-            )
-        assert r_rc1 is not None
-        self.assertTrue(r_rc1["result"]["isError"])
-        p_rc1 = json.loads(r_rc1["result"]["content"][0]["text"])
-        self.assertFalse(p_rc1["ok"])
-        self.assertEqual(p_rc1["exit_code"], 2)
-        self.assertNotIn("out_path", p_rc1)
-        self.assertIn("segfault", p_rc1["stderr"])
+    @mock.patch.object(mcp_server, "_installation", return_value="pinned")
+    def test_publication_requires_consistent_evidence(self, installation):
+        out = self.tmp / "out.json"
+        good = {"valid": True, "complete": True, "violations": [], "summary": {"violation_count": 0}}
+        bad = dict(good, violations=[{"code": "uv_invalid_shape", "msg": "secret"}] * 10,
+                   summary={"violation_count": 10})
 
-        # attempts_log colliding with glb_path rejected
-        r_log = mcp_server.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 33,
-                "method": "tools/call",
-                "params": {
-                    "name": "blender_run_loop",
-                    "arguments": {
-                        "glb_path": str(self.glb),
-                        "job_path": str(self.job),
-                        "endpoint": "http://127.0.0.1:8080/v1/chat/completions",
-                        "attempts_log": str(self.glb),
-                    },
-                },
-            }
-        )
-        assert r_log is not None
-        self.assertEqual(r_log["error"]["code"], -32602)
+        def fake(cmd, call):
+            self.assertEqual(cmd[0], "pinned")
+            if report is not None:
+                Path(cmd[-1]).write_text(json.dumps(report))
+            return rc
 
-        with mock.patch.object(mcp_server.subprocess, "run", return_value=fake_fail) as m_run2:
-            r_loop = mcp_server.handle_message(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 31,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "blender_run_loop",
-                        "arguments": {
-                            "glb_path": str(self.glb),
-                            "job_path": str(self.job),
-                            "out_path": str(stale_rep),
-                            "endpoint": "http://127.0.0.1:8080/v1/chat/completions",
-                        },
-                    },
-                }
-            )
-            self.assertEqual(m_run2.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
-            called_cmd = m_run2.call_args.args[0]
-            self.assertIn("--artifact-stem", called_cmd)
-            stem_idx = called_cmd.index("--artifact-stem")
-            self.assertEqual(called_cmd[stem_idx + 1], stale_rep.stem)
-        assert r_loop is not None
-        self.assertTrue(r_loop["result"]["isError"])
-        p_loop = json.loads(r_loop["result"]["content"][0]["text"])
-        self.assertFalse(p_loop["ok"])
-        self.assertEqual(p_loop["exit_code"], 2)
-        self.assertNotIn("out_path", p_loop)
+        with mock.patch.object(mcp_server, "_launch", fake):
+            out.write_text("prior")
+            for rc, report in [(0, None), (0, {}), (0, dict(good, valid=1)), (0, dict(good, complete=False)),
+                               (0, dict(good, violations={})), (0, dict(good, summary={})),
+                               (0, dict(good, summary={"violation_count": False})),
+                               (0, dict(good, violations=[{}])), (0, bad), (1, good), (1, None),
+                               (2, good), (-9, good), (0, dict(good, score=math.nan))]:
+                with self.subTest(rc=rc, report=report):
+                    reply = self.call()
+                    self.assertTrue(reply["result"]["isError"])
+                    self.assertEqual(self.payload(reply)["exit_code"], 2)
+                    self.assertEqual(out.read_text(), "prior")
+            for rc, report in [(0, good), (1, bad)]:
+                reply = self.call()
+                self.assertFalse(reply["result"]["isError"])
+                self.assertEqual(self.payload(reply)["ok"], rc == 0)
+                self.assertEqual(json.loads(out.read_text()), report)
+            self.assertNotIn("secret", str(reply))
+            self.assertEqual(len(self.payload(reply)["violations"]), 8)
+            self.assertEqual(self.payload(reply)["violations"][0]["code"], "uv_invalid_shape")
+
+    def test_validation_tool_and_digest(self):
+        job = _minimal_job()
+        job["controls"][0]["init"] = 0.25
+        job["asset"]["sha256"] = "0" * 64
+        self.job.write_text(json.dumps(job))
+        reply = mcp_server.handle_message({"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                                            "params": {"name": "blender_validate_job",
+                                                       "arguments": {"job_path": "job.json"}}})
+        self.assertTrue(self.payload(reply)["ok"])
+        self.assertEqual(self.payload(self.call())["field"], "asset.sha256")
+
+    def test_recover_binary_frames(self):
+        ping = b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'
+        for frame in (b"\xff", b"NaN", b"Infinity", b"1e999", b"9" * 10000, b'"\\ud800"',
+                      b"[" * 65 + b"]" * 65, b'{"a":1,"a":2}', b"x" * (3 * mcp_server.MAX_FRAME)):
+            output = io.StringIO()
+            mcp_server.serve_stdio(io.BytesIO(frame + b"\n" + ping), output)
+            err, ok = map(json.loads, output.getvalue().splitlines())
+            self.assertEqual(err["error"]["code"], -32700)
+            self.assertEqual(ok["result"], {})
+
+    def test_rpc_envelope_and_readiness(self):
+        session = mcp_server.Session()
+        req = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        for rid in (None, True, 1.5, {}, []):
+            reply = session.handle(dict(req, id=rid))
+            self.assertEqual(reply["error"]["code"], -32600)
+            self.assertIsNone(reply["id"])
+        for method in ("ping", "initialize", "tools/list", "tools/call"):
+            self.assertEqual(session.handle(dict(req, method=method, params=None))["error"]["code"], -32602)
+        self.assertEqual(session.handle(req)["error"]["code"], -32002)
+        session.handle(dict(req, method="initialize"))
+        self.assertEqual(session.handle(dict(req, method="notifications/initialized"))["error"]["code"], -32601)
+        self.assertEqual(session.handle(req)["error"]["code"], -32002)
+        session.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.assertIn("result", session.handle(req))
+
+    @mock.patch.object(mcp_server, "_installation", return_value="pinned")
+    def test_ping_cancel_disconnect_and_deadline(self, installation):
+        out = self.tmp / "out.json"
+        out.write_text("prior")
+        req = {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+            "name": "blender_check_glb", "arguments": {
+                "glb_path": "fixture.glb", "job_path": "job.json", "out_path": "out.json"}}}
+
+        def late(cmd, call):
+            Path(cmd[-1]).write_text(json.dumps({"valid": True, "complete": True, "violations": [],
+                                                "summary": {"violation_count": 0}}))
+            started.set()
+            if mode == "deadline":
+                call.deadline = 0
+            else:
+                for _ in range(300):
+                    if call.cancelled:
+                        break
+                    time.sleep(.01)
+            return 0
+
+        for mode in ("cancel", "disconnect", "deadline"):
+            started = threading.Event()
+            output = io.StringIO()
+            frames = iter([dict(req, id=1, method="initialize", params={}),
+                           {"jsonrpc": "2.0", "method": "notifications/initialized"}, req])
+
+            def read(size):
+                frame = next(frames, None)
+                if frame:
+                    return json.dumps(frame) + "\n"
+                self.assertTrue(started.wait(3))
+                if mode == "cancel" and not pinged.is_set():
+                    pinged.set()
+                    return '{"jsonrpc":"2.0","id":6,"method":"ping"}\n'
+                if mode == "cancel" and not cancelled.is_set():
+                    self.assertIn('"id":6', output.getvalue())
+                    cancelled.set()
+                    return '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}}\n'
+                if mode != "disconnect":
+                    for _ in range(200):
+                        if '"id":5' in output.getvalue():
+                            break
+                        time.sleep(.01)
+                    self.assertIn('"id":5', output.getvalue())
+                return ""
+
+            pinged, cancelled = threading.Event(), threading.Event()
+            with mock.patch.object(mcp_server, "_launch", late):
+                mcp_server.serve_stdio(mock.Mock(readline=read), output)
+            payload = self.payload(json.loads(output.getvalue().splitlines()[-1]))
+            self.assertEqual(payload["reason"], "deadline_exceeded" if mode == "deadline" else "cancelled")
+            self.assertEqual(out.read_text(), "prior")
+
+    def test_child_deadline(self):
+        call = mcp_server.Call()
+        call.deadline = time.monotonic() + 0.3
+        with self.assertRaises(TimeoutError):
+            mcp_server._launch([sys.executable, "-B", "-c", "import time; time.sleep(10)"], call)
 
 
 if __name__ == "__main__":
