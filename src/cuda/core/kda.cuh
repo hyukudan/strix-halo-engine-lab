@@ -21,6 +21,8 @@ struct KdaCall {
     // packed tiles (no FP16 layer decode); the same bits as the CUTLASS projection.
     bool row_kernels=false;
     unsigned row_r2=0; // RowR2 bits (opt-in): r2_pre A loads before the decode, r2_dense dense FP16 strips for the ordinary projections
+    // Select the FP32 sequential recurrence independently of projection arithmetic.
+    bool sequential_recurrence=false;
 };
 // No allocation, device discovery or synchronization. Single caller-owned
 // stream, nonaliasing buffers; initial state/conv may be nonzero.

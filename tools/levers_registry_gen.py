@@ -176,6 +176,8 @@ SITE_TIERS = {
     "STRIX_GLM_PF_WIRE_BF16": "fast",
     # Opt-in FP32 trellis head schedules preserve K order. Device parity pending.
     "STRIX_GLM_CUDA_FAST_HEAD": "exact",
+    # Opt-in FP32 sequential decode, unqualified against rounded B32 replay.
+    "STRIX_GLM_CUDA_KDA_INCREMENTAL": "fast",
     # Draft HIP prefill arms. Tier eligibility only, all default off.
     "STRIX_DS41_FAST_ROUTER_WMMA": "fast",
     "STRIX_DS41_FAST_PROJECTION_WMMA": "fast",

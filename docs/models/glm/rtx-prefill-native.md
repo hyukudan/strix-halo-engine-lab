@@ -184,6 +184,19 @@ Errors and ULP histograms are diagnostic evidence, without an invented passing
 tolerance. Repeated-output byte equality is a separate deterministic-merge
 check, not equivalence to the FP32 reference. No GPU accuracy gate has passed.
 
+## Incremental CUDA KDA decode (draft)
+
+Set `STRIX_GLM_CUDA_KDA_INCREMENTAL=1` before opening a plain decode runtime
+to advance the prefill state and three-row convolution history one token at
+a time. The default (`0`) and all MTP speculative sessions use B32 replay.
+The decode receipt identifies the effective policy in `kda_block_policy`.
+
+The sequential FP32 recurrence (`glm-kda-sequential-fp32-v1`) keeps the
+existing projection schedule and state layout. B32 rounds block operands
+to FP16, so token, logit and state parity require device checks. Compare
+aligned and partial prefills through block boundaries and snapshot restore
+before assessing quality or speed.
+
 ## KDA32 attention sublayer candidate (draft)
 
 `glm-pf-rtx-native-v1-kda32` freezes a standalone full-head KDA sublayer.

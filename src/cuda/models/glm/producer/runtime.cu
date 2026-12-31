@@ -437,7 +437,8 @@ struct Runtime::Impl {
             "INTERIM file tier only: tierstream mode keeps no prefill resident/pinned expert copies and streams every layer through two rings (the linked tierstream has no make_resident)");
             profile.set("requested_max_device_layers",int(requested_device_layers));profile.set("requested_max_pinned_layers",int(requested_pinned_layers));}
         std::uint64_t request_bytes=0;for(auto& [name,b]:blobs)if(name!="base.bin"&&name!="head.bin"&&!b->device.p&&!b->host.p)request_bytes+=b->bytes;
-        if(decode_on){auto d=Json::object();d.set("identity",decode_identity);d.set("qualification","DRAFT");d.set("expert_tier",tier->backend());d.set("head_arithmetic",head_arithmetic);d.set("head_identity",head_identity);d.set("kda_block_policy",kda_block_policy);d.set("kda_chunk_identity",kda_chunk_identity());
+        if(decode_on){auto d=Json::object();d.set("identity",incremental_kda()?"glm-dec-rtx-native-v1-kda-seq-fp32":decode_identity);d.set("qualification","DRAFT");d.set("expert_tier",tier->backend());d.set("head_arithmetic",head_arithmetic);d.set("head_identity",head_identity);d.set("kda_block_policy",incremental_kda()?"incremental-fp32":kda_block_policy);
+            d.set("kda_chunk_identity",incremental_kda()?"glm-kda-sequential-fp32-v1":kda_chunk_identity());
             auto sb=session_state_bytes(cap);d.set("session_state_bytes",sb.total);d.set("replay_state_bytes",sb.replay);d.set("head_decoded_bytes",std::uint64_t(head_decoded_bytes(head_shape)));d.set("expert_unit_stride",catalog->unit_stride());d.set("fetched_expert_cache",tier->backend()==std::string("reference")?"none (uncached reference reads; test backend)":"tierstream");if(!tier_plan.is_null())d.set("tier_plan",tier_plan);profile.set("decode",d);}profile.set("file_tier_bytes_per_request",request_bytes);profile.set("estimated_file_tier_host_ms",source_load_bytes?double(request_bytes)*source_load_ms/double(source_load_bytes):0.0);profile.set("cost_estimate_basis","resident load throughput; excludes overlapped GPU compute; cold storage may differ");profile.set("device_layers",int(device_count));profile.set("pinned_layers",int(host_count));profile.set("file_layers",int(file_count));profile.set("compressed_rings",init.rings?2:0);profile.set("decoded_buffers",init.rings?2:0);profile.set("prefill_mode",prefill_via_cache?"cache":"rings");profile.set("workspace_bytes",std::uint64_t(ws_bytes));profile.set("read_ahead_layers",init.rings?1:0);profile.set("h2d_streams",1);
         ck(cudaMemGetInfo(&free,&total));profile.set("device_free_bytes",std::uint64_t(free));profile.set("device_used_bytes",std::uint64_t(total-free));
         if(ts_mode)profile.set("memory",memory_json("startup"));
@@ -913,6 +914,10 @@ struct Runtime::Impl {
             if(plan.reference_compare)reference_tier=std::make_unique<ReferenceTier>(*this,floor_gib); // same-window comparison backend
         }
     }
+    // A rejected verify can leave speculative rows in the working state. Keep
+    // the whole speculative session on checkpoint replay, including plain steps.
+    const bool incremental_requested=strix::envcfg::flag("STRIX_GLM_CUDA_KDA_INCREMENTAL",false,strix::EnvFlagMatch::exact);
+    bool incremental_kda() const {return incremental_requested&&!dopt.mtp_spec;}
     DecodeOptions dopt;Json tier_plan;std::string unit_file_sha,unit_auth_how="not authenticated";bool unit_hash_recalled=false,unit_authenticated=false;double unit_hash_ms=0;std::unique_ptr<ExpertTier> reference_tier;ExpertTier* product_tier=nullptr;
     // Active backend for the next session (qualification compares identical continuations).
     void select_tier(const std::string& name){
@@ -1318,7 +1323,7 @@ struct Runtime::Impl {
         // Same drain/ring reset as a failed prefill before any reuse.
         try{run(input,"glm-pf-rtx-native-v1",StateSink{});}catch(...){in_session=false;session_failed();
             for(auto& r:ring){r.layer=-1;if(r.read.valid())try{r.read.get();}catch(...){}cudaEventRecord(r.retired.e,compute.s);}cudaStreamSynchronize(compute.s);throw;}
-        in_session=false;sess.begin(input);reset_speculation();if(dopt.mtp_spec)take_draft(host_small.as<U32>()+12,0);routes_header("session-"+std::to_string(++route_sessions),input.size());auto j=Json::object();j.set("frontier",int(sess.frontier()));j.set("prefill_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());j.set("prefill_timings",last_timings);j.set("row_tile",int(tile));j.set("row_tile_choice",tile_choice);
+        in_session=false;sess.begin(input);reset_speculation();if(dopt.mtp_spec)take_draft(host_small.as<U32>()+12,0);routes_header("session-"+std::to_string(++route_sessions),input.size());auto j=Json::object();j.set("frontier",int(sess.frontier()));j.set("prefill_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());j.set("prefill_timings",last_timings);j.set("kda_incremental",incremental_kda());j.set("row_tile",int(tile));j.set("row_tile_choice",tile_choice);
         // The prefill's own expert cache traffic (counter delta since the last read: reset_open or the last token), so
         // file units read during prefill are visible per request and the first decode token counts only its own traffic.
         if(prefill_via_cache&&ts_tier&&tier.get()==ts_tier){try{j.set("prefill_expert_cache",ts_tier->collect_stats());}catch(const std::exception& e){j.set("prefill_expert_cache_error",std::string(e.what()));}}
@@ -1346,13 +1351,26 @@ struct Runtime::Impl {
     void trunk(unsigned P,unsigned rows){
         embed<<<64*rows,256,0,compute.s>>>(u16("model.language_model.embed_tokens.weight"),tokens.as<U32>()+P,rx.as<float>(),rows,4);timeline.mark(-1,DecodePhase::embed,compute.s);
         if(ts_tier&&tier.get()==ts_tier){ts_tier->census_begin(compute.s);ts_tier->predict_rows(rows);}
-        tier->begin_token(P);const unsigned n=kda_replay_rows(P)+rows-1;
+        tier->begin_token(P);
+        const bool incremental=rows==1&&incremental_kda();
+        const unsigned open=kda_open_rows(P);
+        const unsigned n=incremental?1:open+rows;
         for(unsigned l=0;l<45;++l){auto& w=*layers[l];const float* yrow=part.as<float>();
             pre(w.attn,w.input,rx.as<float>(),normalized.as<float>(),rows);timeline.mark(int(l),DecodePhase::hc_pre_attn,compute.s);
             if(is_kda_layer(l)){
-                ck(cudaMemcpyAsync(tl(l)+std::size_t(n-rows)*4096,normalized.p,rows*kda_row_bytes,cudaMemcpyDeviceToDevice,compute.s));
-                ck(cudaMemcpyAsync(kst2(l),cks(l),kda_state_bytes,cudaMemcpyDeviceToDevice,compute.s));ck(cudaMemcpyAsync(kcv2(l),ckc(l),kda_conv_bytes,cudaMemcpyDeviceToDevice,compute.s));
-                KdaCall v{n,w.k,tl(l),part.as<float>(),kst2(l),kcv2(l)};v.row_kernels=dopt.row_kda;v.row_r2=dopt.row_r2;ck(enqueue_kda(v,workspace.p,ws_bytes,compute.s));yrow=part.as<float>()+std::size_t(n-rows)*4096;
+                // Keep the checkpoint digest's normalized tail in block order.
+                auto* next=tl(l)+std::size_t(open)*4096;
+                ck(cudaMemcpyAsync(next,normalized.p,rows*kda_row_bytes,cudaMemcpyDeviceToDevice,compute.s));
+                // Prefill and each committed plain step leave state and convolution
+                // at P. Sequential FP32 differs from B32's rounded block products.
+                if(!incremental){
+                    ck(cudaMemcpyAsync(kst2(l),cks(l),kda_state_bytes,cudaMemcpyDeviceToDevice,compute.s));
+                    ck(cudaMemcpyAsync(kcv2(l),ckc(l),kda_conv_bytes,cudaMemcpyDeviceToDevice,compute.s));
+                }
+                KdaCall v{n,w.k,incremental?next:tl(l),part.as<float>(),kst2(l),kcv2(l)};
+                v.row_kernels=dopt.row_kda;v.row_r2=dopt.row_r2;v.sequential_recurrence=incremental;
+                ck(enqueue_kda(v,workspace.p,ws_bytes,compute.s));
+                yrow=part.as<float>()+std::size_t(n-rows)*4096;
                 if(rows==1&&kda_promotes(P))promote_kda(l);
                 timeline.mark(int(l),DecodePhase::kda,compute.s);
             }else{DsaCall v{};v.rows=rows;v.first=P;v.w=w.d;v.state=sdstate(l);v.x=normalized.as<float>();v.y=part.as<float>();v.nonfinite=flag.as<unsigned>();v.index=DsaIndex::fp32;v.row_kernels=dopt.row_dsa;v.row_r2=dopt.row_r2;v.short_skip=dopt.dsa_short_skip;if(timeline.on)v.index_query_profile=index_query_pool.next(false,dsa_short_skip_eligible(v.short_skip,v.rows,v.first));ck(enqueue_dsa(v,workspace.p,ws_bytes,compute.s));timeline.mark(int(l),DecodePhase::dsa,compute.s);}
@@ -1368,7 +1386,7 @@ struct Runtime::Impl {
     }
     void promote_kda(unsigned l){ck(cudaMemcpyAsync(cks(l),kst2(l),kda_state_bytes,cudaMemcpyDeviceToDevice,compute.s));ck(cudaMemcpyAsync(ckc(l),kcv2(l),kda_conv_bytes,cudaMemcpyDeviceToDevice,compute.s));}
     // One generation step. Same layer helpers, kernels and order as prefill:
-    // KDA replays the open B32 block from its checkpoint; DSA appends rows=1 at
+    // KDA advances one row or replays from the B32 checkpoint; DSA appends rows=1 at
     // the absolute position; MTP pairs (hidden[P],y) on its own state.
     Json decode_one(bool qualification,bool draft=false){
         Json restored;if(restore_pending&&decode_mode&&sess.open())restored=run_pending_restore();

@@ -165,7 +165,7 @@ cudaError_t enqueue_kda(const KdaCall& v,void* workspace,std::size_t bytes,cudaS
     if(cp)snapshot_conv<<<(3*c+255)/256,256,0,s>>>(a.qkv,v.conv,cp->conv,cp->row,3*c);
     commit_conv<<<(3*c+255)/256,256,0,s>>>(a.qkv,v.conv,r,3*c);
     auto checkpoint=[&](unsigned first){return cp&&first==cp->row?cudaMemcpyAsync(cp->state,v.state,std::size_t(w.heads)*D*D*4,cudaMemcpyDeviceToDevice,s):cudaSuccess;};
-    if(ref)for(unsigned first=0;first<r;first+=B){if((e=checkpoint(first))!=cudaSuccess)return e;sequential<<<w.heads,D,0,s>>>(a.prep,a.beta,v.state,a.o,std::min(B,r-first),w.heads,first);}
+    if(ref||v.sequential_recurrence)for(unsigned first=0;first<r;first+=B){if((e=checkpoint(first))!=cudaSuccess)return e;sequential<<<w.heads,D,0,s>>>(a.prep,a.beta,v.state,a.o,std::min(B,r-first),w.heads,first);}
     else for(unsigned first=0;first<r;first+=B){unsigned n=std::min(B,r-first);if((e=checkpoint(first))!=cudaSuccess)return e;
         prefixes<<<w.heads,D,0,s>>>(a.prep,a.prefix,w.heads,first,n);
         triangular<<<dim3(w.heads,n,2),32,0,s>>>(a.prep,a.prefix,a.ck,a.cq,w.heads,first,n);
