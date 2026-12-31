@@ -132,7 +132,8 @@ inline YarnMtpOwners yarn_mtp_owners(const Options& o,const ModelContract& m,con
         b.erase("mtp_window_capture_r"+std::to_string(r));
         captures=add(captures,mul(4U,capture));
         // Separate native greedy rows partials and mapped replies, coexisting with selectors.
-        if(o.yarn_mtp_greedy_rows) windows=add(windows,add(mul(r,mtp_payload::selector(m.vocab_size)-64U),mul(r,8U)));
+        const auto selector_tail = 64U + (single_drain_greedy() ? sizeof(DeferredMoeFirstError) : 0U);
+        if(o.yarn_mtp_greedy_rows) windows=add(windows,add(mul(r,mtp_payload::selector(m.vocab_size)-selector_tail),mul(r,8U)));
     }
     const auto checkpoint=!dump && mtp.window_rows && !mtp.window_prefix?
         plan_hip_mtp_target_window_rollback(m,state,0,mtp.window_rows,true).reservation.retained_bytes:0U;

@@ -237,16 +237,16 @@ __device__ __forceinline__ void pass1_body(PlaneView plane, const float* x, scre
         };
         // Expose two independent plane loads before decoding either. Keep one ordered
         // FMA chain, including the last unpaired unit of each lane.
-        unsigned u = lane;
+        unsigned unit = lane;
         if constexpr (Ilp2) {
-            for (; u + 32U < units; u += 64U) {
-                const auto first = load_unit(u);
-                const auto second = load_unit(u + 32U);
-                accumulate(u, first);
-                accumulate(u + 32U, second);
+            for (; unit + 32U < units; unit += 64U) {
+                const auto first = load_unit(unit);
+                const auto second = load_unit(unit + 32U);
+                accumulate(unit, first);
+                accumulate(unit + 32U, second);
             }
         }
-        for (; u < units; u += 32U) accumulate(u, load_unit(u));
+        for (; unit < units; unit += 32U) accumulate(unit, load_unit(unit));
         const float yhat = dense_linear::wave_sum32(acc);
         const float residual = strix::core::load_weight<Streaming>(plane.residual + row);
         const float amplitude = strix::core::load_weight<Streaming>(plane.amplitude + row);
