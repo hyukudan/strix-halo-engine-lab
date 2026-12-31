@@ -240,6 +240,7 @@
 {"STRIX_DIST_HOST_CRC_OVERLAP", "text", "site", "unclassified", "docs/engine/optimization-table.md"},
 {"STRIX_DIST_HOST_D2H_KERNEL_BYTES", "text", "site", "unclassified", ""},
 {"STRIX_DIST_HOST_PIPELINED", "flag", "on", "unclassified", "docs/engine/transport/communicator.md"},
+{"STRIX_DIST_HOST_RX_TRYLOCK", "flag", "off", "exact", "docs/engine/transport/communicator.md"},
 {"STRIX_DIST_IRQ_AVOID", "flag", "off", "unclassified", "docs/engine/transport/staged-readiness.md"},
 {"STRIX_DIST_LATENCY_TRACE", "text", "site", "diagnostic", ""},
 {"STRIX_DIST_LOCKSTEP_CHANNEL_BYTES", "number", "site", "exact", "docs/engine/lockstep-replay.md"},

@@ -31,6 +31,7 @@
 // the payload), so a layer above can compare whole-message checksums without reading the bytes again.
 
 #include "strix/dist/communicator.hpp"
+#include "strix/env_flags.hpp"
 #include "xport/crc32c_fold.hpp"
 
 #if defined(__x86_64__)
@@ -331,7 +332,7 @@ public:
             // not wake it): this thread waits for its news (bump) instead.
             if (lock.owns_lock() && !polling_.load()) moved |= pump_rx(false);
         }
-        moved |= step_tx();
+        moved |= step_tx(rx_trylock_ && need_rx && moved);
         return moved;
     }
     // The eager caller holds the link out of the service thread. When progress
@@ -812,8 +813,17 @@ private:
         }
     }
 
-    bool step_tx() {
-        std::lock_guard lock(tx_mutex_);
+    bool step_tx(bool may_defer = false) {
+        std::unique_lock lock(tx_mutex_, std::defer_lock);
+        if (may_defer && !urgent_control()) {
+            const auto seen = news();
+            if (lock.try_lock()) return step_tx_locked();
+            // Only a productive RX pass can defer, so the caller cannot sleep
+            // on this miss. Recheck for control or a concurrent completion.
+            // An idle pass always takes TX before the poll/news handshake.
+            if (!urgent_control() && news() == seen) return false;
+        }
+        lock.lock();
         return step_tx_locked();
     }
     bool step_tx_locked(bool exclusive = false) {
@@ -1331,10 +1341,13 @@ private:
     }
     // Everything written, retained pieces unacknowledged for a while: resend from the first one (the tail, or its
     // ACK, was lost). Backs off; not counted as damage (a peer that is only slow to read must not fail).
-    void check_ack_timeout() {
+    void check_ack_timeout(bool may_defer = false) {
         std::uint64_t first = 0;
         {
-            std::lock_guard lock(tx_mutex_);
+            std::unique_lock lock(tx_mutex_, std::defer_lock);
+            if (may_defer) {
+                if (!lock.try_lock()) return;
+            } else lock.lock();
             if (queue_.empty() || send_seq_ < next_seq_.load() || cur_.busy) return;
             first = queue_.front().first;  // pieces before it left the queue: written without a copy, or acknowledged
         }
@@ -1362,7 +1375,7 @@ private:
     void wait_round(bool need_rx, clock::time_point& deadline, const char* what) {
         const auto seen = gen_.load();
         const bool moved = progress(need_rx);
-        check_ack_timeout();
+        check_ack_timeout(rx_trylock_ && need_rx && moved);
         const auto now = clock::now();
         if (moved) {
             deadline = now + opt_.timeout;
@@ -1411,6 +1424,7 @@ private:
     int fd_;
     std::string name_;
     Options opt_;
+    const bool rx_trylock_ = envcfg::flag("STRIX_DIST_HOST_RX_TRYLOCK", false);
     const std::atomic<bool>* abort_ = nullptr;
     std::uint32_t piece_shift_ = 0;  // crc_shift(opt_.piece)
     Counters counters_;              // its own two lines (send side, receive side)
