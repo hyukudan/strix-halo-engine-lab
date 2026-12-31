@@ -1814,6 +1814,7 @@
 {"STRIX_NANO_T16_FP8", "text", "site", "unclassified", ""},
 {"STRIX_NANO_T8_Q8_1", "text", "site", "unclassified", ""},
 {"STRIX_NANO_TP2_ROT_HEAD", "flag", "off", "turbo", ""},
+{"STRIX_NANO_VERIFY_SPLIT_KV", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_NANO_W2_PAIR_SPARSE", "text", "site", "unclassified", ""},
 {"STRIX_NANO_W2_SKIP_ZERO", "flag", "off", "unclassified", ""},
 {"STRIX_NANO_W2_SPARSITY_STATS", "flag", "off", "diagnostic", ""},

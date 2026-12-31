@@ -11554,6 +11554,7 @@ struct NanoRunner {
     bool profile_prefill = false;
     bool profile_decode = false;
     bool split_kv_enabled = false;
+    const bool verify_split_kv_opt_in = strix::envcfg::nano_verify_split_kv();
     unsigned ep_rank = 0U;
     unsigned ep_world = 1U;
     unsigned ep_exp_start = 0U;
@@ -11782,7 +11783,8 @@ struct NanoRunner {
                                       ((unsigned(iu4a4_group_mode()) & 3U) << 3U) |
                                       (unsigned(mtp_adaptive) << 5U) |
                                       (unsigned(mtp_h_first) << 6U) |
-                                      (unsigned(mtp_pre_norm) << 7U);
+                                      (unsigned(mtp_pre_norm) << 7U) |
+                                      (unsigned(split_kv_enabled && verify_split_kv_opt_in) << 8U);
         ep_hooks.agree({0x45503202U, ep_rank, layout, wire::encode_decode_compact_wire(decode_wire),
                         unsigned(ep_hooks.has_direct), overlap, prefill_chunk, draft, batch,
                         tier == "exact" ? 0U : (tier == "fast" ? 1U : 2U),
@@ -15310,7 +15312,7 @@ struct NanoRunner {
                           const float *next_hc_read_w = nullptr, const float *next_norm_w = nullptr,
                           float *next_x_dst = nullptr, bool multislot = false, bool multislot_verify2 = false,
                           bool defer_ep_and_hc = false, bool local_full_width = false, const PackedPass *pack = nullptr,
-                          [[maybe_unused]] const unsigned *prefill_pos = nullptr) {
+                          [[maybe_unused]] const unsigned *prefill_pos = nullptr, bool verify = false) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -15619,7 +15621,12 @@ struct NanoRunner {
                 }
             }
 #endif
-            if (!multislot && dim == 256U && (AH == 16U || AH == 8U) && rows >= 16U) {
+            // T=9..15 already use split-KV below. Give verify priority over the
+            // tiled path at T=16, without changing prefill or packed segments.
+            const bool prefer_split = !pack && !multislot && !prefill_pos &&
+                nano_launch::prefer_verify_split_kv(verify_split_kv_opt_in, verify, rows, capacity) &&
+                split_kv_ready(dim, rows);
+            if (!prefer_split && !multislot && dim == 256U && (AH == 16U || AH == 8U) && rows >= 16U) {
 #ifndef __HIPCC__
                 static const bool cuda_attn_scalar = (strix::envcfg::lookup_unrecorded("STRIX_NANO_ATTN_SCALAR") != nullptr);
                 if (!cuda_attn_scalar) {
@@ -17624,7 +17631,7 @@ struct NanoRunner {
         bool defer_hc = false;
         auto run_mixer = [&] {
             if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, defer_hc, local_full_width, pack);
-            else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, defer_hc, local_full_width, pack, prefill_pos);
+            else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, defer_hc, local_full_width, pack, prefill_pos, save_gdp_snaps);
         };
         const bool slice_last_ok = (last_layer_mode != LastLayerMode::full) &&
                                    can_slice_last_layer(l, T, save_gdp_snaps, multislot, multislot_verify2,
@@ -21002,6 +21009,7 @@ inline int run_main(int argc, char **argv) {
               << (double(runner.store.total_bytes) / double(1ULL << 30)) << " GiB in " << load_s
               << " s | chunk=" << runner.prefill_chunk
               << " split_kv=" << (verify_split_kv ? "on" : "off")
+              << " verify_split_kv_opt_in=" << (runner.verify_split_kv_opt_in ? 1 : 0)
               << " graph=" << (!use_graph ? "off" :
                   (concurrency > 1U && !multislot_graph_ok ? "off(paired-multislot)" : "on"))
               << " concurrency=" << concurrency
@@ -21142,6 +21150,8 @@ inline int run_main(int argc, char **argv) {
             gpu::check(STRIX_GN_API(MemcpyAsync)(dst, src, bytes, kind, runner.stream));
         };
         auto verify = [&](std::span<const unsigned> rows, std::uint64_t, std::span<unsigned> target) {
+            if (start > runner.capacity || rows.size() > runner.capacity - start)
+                throw std::invalid_argument("Nano copy verify exceeds KV capacity");
             transfer(runner.pf.d_tok_ids->p, rows.data(), rows.size_bytes(), STRIX_GN_API(MemcpyHostToDevice));
             transfer(runner.d_pos.p, &start, sizeof(start), STRIX_GN_API(MemcpyHostToDevice));
             const unsigned n = unsigned(rows.size());

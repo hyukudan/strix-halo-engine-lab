@@ -150,6 +150,10 @@ inline void validate_exact(std::string_view profile, std::string_view dense = "b
     }
 }
 
+constexpr bool prefer_verify_split_kv(bool enabled, bool verify, unsigned rows, unsigned capacity) {
+    return enabled && verify && rows >= 9U && rows <= 16U && rows <= capacity;
+}
+
 inline bool split_kv(std::string_view profile, const char* raw, bool wmma_decode) {
     const bool split = strict_flag("STRIX_NANO_SPLIT_KV", raw, profile == "fast" || profile == "turbo");
     if (profile == "exact" && split)

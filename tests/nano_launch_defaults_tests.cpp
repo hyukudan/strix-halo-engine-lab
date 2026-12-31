@@ -292,6 +292,17 @@ int main() {
     rejects([] { validate_drafts("fast", 2, 2); });
     rejects([] { validate_drafts("turbo", 1, 6); });
 
+    for (auto value : {"", "0", "1"}) {
+        set_switch("STRIX_NANO_VERIFY_SPLIT_KV", value);
+        assert(strix::envcfg::nano_verify_split_kv() == (*value == '1'));
+    }
+    set_switch("STRIX_NANO_VERIFY_SPLIT_KV", "");
+    for (unsigned rows = 1; rows <= 64; ++rows) {
+        assert(prefer_verify_split_kv(true, true, rows, 16) == (rows >= 9 && rows <= 16));
+        assert(!prefer_verify_split_kv(false, true, rows, 64));
+        assert(!prefer_verify_split_kv(true, false, rows, 64));
+        assert(!prefer_verify_split_kv(true, true, rows, rows - 1));
+    }
     assert(split_kv("fast", nullptr, false));
     assert(split_kv("turbo", "", true));
     constexpr auto automatic = AdaptiveSplits::automatic;

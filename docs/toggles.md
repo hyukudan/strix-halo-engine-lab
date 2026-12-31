@@ -436,6 +436,11 @@ allow up to 15 candidates, matches of 3–15 allow up to three. Hits run target
 verification only. The next miss repairs skipped drafter KV and drafts one token.
 Decode graphs default on (`--no-graph`), including eligible EP2 batches through
 eight rows (`STRIX_NANO_EP2_GRAPH_T8=0` restores the four-row limit).
+Nano single-sequence verification can prioritize split KV for 9–16 rows with
+`STRIX_NANO_VERIFY_SPLIT_KV=1` (experimental, default 0). Rows 9–15 already
+use split KV when available. At 16 rows this changes the reduction order.
+The master split KV switch and scratch requirements still apply.
+
 Split KV defaults on in fast and turbo (`STRIX_NANO_SPLIT_KV=0`). Exact mode
 forbids it because it changes reduction order. Single-request CUDA turbo enables
 fused GDP verification (`STRIX_NANO_GDP_FUSE_VERIFY=0`). The token-changing
