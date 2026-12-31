@@ -2401,6 +2401,8 @@ static int run_decode_entry(
     const auto q4k_a8_layers = options.q4k_a8g32_gate_up ?
         strix::moe_q4k_a8::classify_runtime_manifest(model,manifest) :
         strix::moe_q4k_a8::RuntimeLayerClassification{};
+    if (options.q4k_a8g32_gate_up)
+        strix::moe_q4k_a8::validate_gate_up_manifest(q4k_a8_layers);
     // A GSQ-RCO manifest (STRIX_GSQ_Q20_A8=1) has no Q5_1 down layer: every routed layer runs the GSQ A8 down.
     if(options.grouped_exact_q51_down && q4k_a8_layers.q4k_with_q51_down_layers.empty() &&
         !strix::moe_q4k_a8::q20_manifest(q4k_a8_layers))

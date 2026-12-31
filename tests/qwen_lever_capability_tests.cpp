@@ -191,6 +191,9 @@ int main() try {
         expect(c.hyper_lane_chain && c.router_wave, "qwen4 UD: hyper + router admitted");
         expect(!c.lm_head_q8 && !c.lm_head_wave8, "qwen4 UD: Q6_K head refused");
         expect(!c.a8_gate_up && !c.a8_q51_down, "qwen4 UD: Q6_K down refused by the A8 runtime");
+        expect(qwen_lever::receipt(qwen_lever::Mode::fast, c).find(
+            "12/12/13=0 12/12/14=40 13/13/14=0") != std::string::npos,
+            "uniform Q6_K down inventory survives the earlier head miss");
     }
     {
         PackTypes bad; bad.hc_down = 14U;

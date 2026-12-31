@@ -341,6 +341,8 @@ struct Capability {
     bool moe_wave_rows = false;          // moe-wave-rows: routed kinds in the wave set
     std::string first_missing;         // first lever the file cannot take, with the admission's reason
 
+    std::string a8_k_down_inventory;  // Diagnostic only, outside the admission digest.
+
     [[nodiscard]] bool exact_complete() const noexcept {
         return hyper_parallel && hyper_typed && hyper_q8_output && hyper_lane_chain && router_parallel && router_wave &&
             lm_head_q8 && lm_head_wave8 && gdn_input_q8 && gdn_input_wave8 && gdn_output_q8 && gdn_output_wave8 &&
@@ -520,6 +522,16 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
         moe_q4k_a8::RuntimeLayerClassification layers;
         c.a8_gate_up = detail::admits([&] { layers = moe_q4k_a8::classify_runtime_manifest(model, manifest); },
             a8_miss, "a8-gate-up");
+        if (!layers.q4k_with_q5k_down_layers.empty() || !layers.q4k_with_q6k_down_layers.empty() ||
+            !layers.q5k_with_q6k_down_layers.empty()) {
+            c.a8_k_down_inventory = " a8-k-down-inventory[12/12/13=" + std::to_string(layers.q4k_with_q5k_down_layers.size()) +
+                " 12/12/14=" + std::to_string(layers.q4k_with_q6k_down_layers.size()) +
+                " 13/13/14=" + std::to_string(layers.q5k_with_q6k_down_layers.size()) + "]";
+        }
+        // Q6_K down is inventory-only. Preserve the pre-classification capability refusal.
+        if (c.a8_gate_up)
+            c.a8_gate_up = detail::admits([&] { moe_q4k_a8::validate_gate_up_manifest(layers); },
+                a8_miss, "a8-gate-up");
         c.a8_q51_down = c.a8_gate_up && detail::admits([&] {
             if (layers.q4k_with_q51_down_layers.empty()) throw std::invalid_argument("no Q4_K layer with Q5_1 down");
             moe_q4k_a8::validate_slot_parallel_manifest(model, layers, true);
@@ -538,7 +550,7 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
     for (int i = 0; i < 8; ++i) digest[i] = hex[(d >> (28 - 4 * i)) & 0xFU];
     digest[8] = '\0';
     return "qwen lever capability: " + std::string(mode_name(mode)) + " digest " + digest + " admitted " +
-        c.admitted_list() + " missing " + (c.first_missing.empty() ? std::string("none") : c.first_missing);
+        c.admitted_list() + c.a8_k_down_inventory + " missing " + (c.first_missing.empty() ? std::string("none") : c.first_missing);
 }
 
 

@@ -92,6 +92,10 @@ struct RuntimeLayerClassification {
     std::vector<std::uint32_t> q5k_with_q80_down_layers;
     // GSQ-RCO Q2_0 gate/up layers (STRIX_GSQ_Q20_A8=1 only); their down is Q2_0, Q5_1 or Q8_0.
     std::vector<std::uint32_t> q20_layers;
+    // Paired gate/up and K-quant down inventory only. No grouped down admission.
+    std::vector<std::uint32_t> q4k_with_q5k_down_layers;
+    std::vector<std::uint32_t> q4k_with_q6k_down_layers;
+    std::vector<std::uint32_t> q5k_with_q6k_down_layers;
 };
 // True when every routed layer is a Q2_0 gate/up layer (GSQ-RCO file or hybrid, opt-in).
 [[nodiscard]] bool q20_manifest(const RuntimeLayerClassification&);
@@ -99,6 +103,12 @@ struct RuntimeLayerClassification {
 // This runs before GPU ownership or full weight loading.
 [[nodiscard]] RuntimeLayerClassification classify_runtime_manifest(
     const ModelContract& model, const ModelManifest& manifest);
+// Q6_K down is inventory-only until grouped K-down kernels exist. Keep both
+// capability() and the explicit --q4k-a8g32-gate-up CLI refusing Q6_K down.
+inline void validate_gate_up_manifest(const RuntimeLayerClassification& classification) {
+    if (!classification.q4k_with_q6k_down_layers.empty() || !classification.q5k_with_q6k_down_layers.empty())
+        throw std::invalid_argument("Q4K A8 runtime unsupported down type (Q6_K down has no grouped A8 route)");
+}
 // Explicit current-model slot-parallel admission before residency. The five
 // noneligible layers retain their existing per-slot fallback.
 // `capability_contracts`: the capability lever set applied (strix/qwen_lever_capability.hpp): another described
