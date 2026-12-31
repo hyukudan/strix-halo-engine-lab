@@ -295,6 +295,7 @@ SITE_TIERS = {
     "STRIX_NANO_MOE_MASK6_TILE16": "exact",
     "STRIX_NANO_ROUTE_COMBINE_FAST": "turbo",
     "STRIX_NANO_B17_WAVE32": "exact",
+    "STRIX_SCREENED_HEAD_PASS1_ILP2": "exact",
     # CUDA screened head stage PDL and single-group streaming weight loads: bit-exact schedule/cache-policy flags.
     "STRIX_CUDA_SCREENED_HEAD_PDL": "exact",
     "STRIX_CUDA_SCREENED_HEAD_STREAM_WEIGHTS": "exact",

@@ -2440,6 +2440,7 @@
 {"STRIX_SCL", "text", "site", "unclassified", "docs/optimizations/scl.md"},
 {"STRIX_SCREENED_HEAD", "flag", "on", "unclassified", "docs/engine/tiered-head.md"},
 {"STRIX_SCREENED_HEAD_BITS", "choice", "site", "unclassified", ""},
+{"STRIX_SCREENED_HEAD_PASS1_ILP2", "flag", "off", "exact", "docs/optimizations.md"},
 {"STRIX_SCREENED_HEAD_PICK_FOLD", "flag", "on", "unclassified", "docs/optimizations.md"},
 {"STRIX_SELECT_SHORT_SKIP", "text", "site", "unclassified", ""},
 {"STRIX_SERIAL_GRAPH_HOST_PREFIX", "flag", "off", "unclassified", "docs/getting-started/engine-reference.md"},
