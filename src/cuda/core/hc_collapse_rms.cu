@@ -6,6 +6,7 @@
 
 #include "dense/a8_helpers.cuh"
 #include "ops/norm/row_reduction.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/numeric/declared.hpp"
 
 #include <cuda_runtime.h>
@@ -316,14 +317,22 @@ cudaError_t dispatch_collapse_rms(const FusedHcRmsView& v, cudaStream_t s) {
     return dispatch_mix_eps<HasPost, HasComb, ::strix::hc::Store::f32>(v, s);
 }
 
+unsigned expand_mix_row_tile(unsigned rows) {
+    if (rows < 4U) return 1U;
+    if (rows <= 8U) {
+        // Opt in to reusing next_fn across two rows. The kernel clamps odd tails.
+        static const bool tile2 = ::strix::envcfg::flag("STRIX_HY4_CUDA_HC_TILE2", false);
+        return tile2 ? 2U : 1U;
+    }
+    return rows <= 32U ? 2U : kMixTile;
+}
+
 template <bool HasPrevComb, ::strix::hc::Store ExpandStore, unsigned NextMixRows, unsigned Slices = 1U>
 cudaError_t launch_expand_mix_partial_typed(const HcExpandMixPartialView& v, cudaStream_t s) {
     constexpr unsigned kStreams = 4U;
     const unsigned flat = kStreams * v.next_spec.hidden;
     const unsigned chunks = (flat + kChunk - 1U) / kChunk;
-    // Spread rows across grid.y for decode/verify (R<=8 -> 1 row/CTA -> up to 160 CTAs for hidden=3072, 1 barrier)
-    // and medium batches (R<=32 -> 2 rows/CTA -> up to 320 CTAs), keeping next_fn L2-hot across CTAs.
-    const unsigned row_tile = (v.rows <= 8U) ? 1U : ((v.rows <= 32U) ? 2U : kMixTile);
+    const unsigned row_tile = expand_mix_row_tile(v.rows);
     static_assert((NextMixRows + 1U) % Slices == 0U);
     constexpr unsigned waves = (NextMixRows + 1U) / Slices;
     const dim3 part_grid(chunks, (v.rows + row_tile - 1U) / row_tile, Slices);
