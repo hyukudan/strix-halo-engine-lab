@@ -89,13 +89,14 @@ static void adaptive() {
     constexpr float costs[]{50, 30, 12, 5, 2};
     for (int k = 0; k <= 4; ++k) CHECK(policy.select(1, 100, costs[k], 0) == k);
     CHECK(policy.select(1, 100, 0) == 4);
+    CHECK(policy.observe(1, 4, 1) && policy.select(1, 100, 0) == 5);
     CHECK(policy.select(1, 100, 51) == 0);
     CHECK(policy.select(1, 100, 49) == 0);
     CHECK(policy.select(1, 100, 49, 0) == 1);
     CHECK(policy.select(3, 100, 0) == 0);
     CHECK(policy.observe(3, 0, 1) && policy.observe(4, 0, 0, 0.25F));
     CHECK(policy.alpha(3, 0) == 0.75 && policy.select(4, 100, 0) == 1);
-    CHECK(!policy.observe(1, 4, 1) && !policy.observe(0, 0, 1));
+    CHECK(!policy.observe(1, MtpAdaptiveKPolicy::max_k, 1) && !policy.observe(0, 0, 1));
     CHECK(!policy.observe(1, 0, std::numeric_limits<float>::quiet_NaN()));
     CHECK(policy.select(1, 0, 1) == 0 && policy.select(1, 1, -1) == 0);
     CHECK(policy.observe(1, 1, 0, 1) && policy.select(1, 100, 0) == 1);

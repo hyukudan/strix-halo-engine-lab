@@ -102,6 +102,10 @@ if(BUILD_TESTING)
 
     strix_add_cpu_contract_test(nano_draft_v2_forward_tests)
     target_include_directories(nano_draft_v2_forward_tests PRIVATE src)
+    # Keep the reference and implementation on the same rounding schedule.
+    if(NOT MSVC)
+        target_compile_options(nano_draft_v2_forward_tests PRIVATE -ffp-contract=off)
+    endif()
     strix_add_cpu_contract_test(multislot_ngram_spec_tests)
     strix_add_cpu_contract_test(paired_transport_session_tests)
     strix_add_cpu_contract_test(paired_decode_wire_tests)

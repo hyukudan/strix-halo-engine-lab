@@ -12,8 +12,8 @@ namespace strix::exec::cuda_decode_fusion {
 //   conv_add   the lane post convolution + residual add as one launch
 //              (attn_core::launch_prepared_gqa_post_convolution_lanes_add).
 // Both store the separate leaves' bits (EXACT and FAST unchanged); they only remove graph nodes. Default OFF until
-// the TICKET's identity and timing cells; STRIX_CUDA_DECODE_RESIDUAL_FUSION=1 enables (exact match), anything else
-// keeps it off. Decode only: a prefill chunk keeps its split chain.
+// the TICKET's identity and timing cells; STRIX_CUDA_DECODE_RESIDUAL_FUSION=1 enables it. Unrecognized values
+// keep it off. Decode only: a prefill chunk keeps its split chain.
 inline constexpr const char* kSwitch = "STRIX_CUDA_DECODE_RESIDUAL_FUSION";
 inline constexpr bool kDefault = false;
 
@@ -23,9 +23,8 @@ struct Resolved {
 };
 
 [[nodiscard]] inline Resolved resolve(const char* raw) {
-    const bool set = ::strix::detail::env_flag_matches(raw, "1", EnvFlagMatch::exact) ||
-                     ::strix::detail::env_flag_matches(raw, "0", EnvFlagMatch::exact);
-    return {envcfg::parse_flag(raw, kDefault, EnvFlagMatch::exact), set};
+    const int value = envcfg::boolean_value(raw);
+    return {value < 0 ? kDefault : value != 0, value >= 0};
 }
 
 // Admission of one fused site: the switch, decode (not a prefill chunk) and rows the engine bound to the fused shape.

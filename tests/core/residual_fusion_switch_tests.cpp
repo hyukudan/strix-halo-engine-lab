@@ -1,6 +1,6 @@
 // CUDA cohort decode residual fusions, host only (nothing runs on a GPU):
-//   switch     STRIX_CUDA_DECODE_RESIDUAL_FUSION resolves default OFF; only the exact "1" enables, "0" is an explicit off,
-//              any other value keeps the default; admission needs the switch, decode (not prefill) and bound rows.
+//   switch     STRIX_CUDA_DECODE_RESIDUAL_FUSION resolves default OFF; boolean spellings are explicit,
+//              invalid values keep the default; admission needs the switch, decode (not prefill) and bound rows.
 //   read_norm  bind_residual_read_norm + read_norm_rows_admits: the cohort shapes the engine binds (local site 1 query,
 //              full site 3 queries, MoE / output site 1 query; 1..65535 rows; 1..7 previous banks) bind and admit, every
 //              row count binds the same per-row geometry (ids do not depend on the live width); what the CUDA body does
@@ -35,7 +35,11 @@ void switch_resolution() {
     check(!fusion::resolve("").on && !fusion::resolve("").from_env, "empty keeps the default");
     check(fusion::resolve("1").on && fusion::resolve("1").from_env, "1 enables");
     check(!fusion::resolve("0").on && fusion::resolve("0").from_env, "0 is an explicit off");
-    for (const char* other : {"2", "10", "true", "on", "yes", " 1"})
+    for (const char* value : {"true", "on", "yes", "ON"})
+        check(fusion::resolve(value).on && fusion::resolve(value).from_env, "boolean enables explicitly");
+    for (const char* value : {"false", "off", "no", "OFF"})
+        check(!fusion::resolve(value).on && fusion::resolve(value).from_env, "boolean disables explicitly");
+    for (const char* other : {"2", "10", " 1", "true "})
         check(!fusion::resolve(other).on && !fusion::resolve(other).from_env, "other values keep the default");
     check(fusion::admitted(true, false, true), "decode, bound rows, switch on: admitted");
     check(!fusion::admitted(false, false, true), "switch off: split chain");

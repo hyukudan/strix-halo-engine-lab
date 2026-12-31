@@ -15,7 +15,7 @@ namespace strix::exec::visit_cut {
 //                             launch per cut group that has a fused body, on the resident forward the sites below.
 //                             Every fused body runs the separate leaves' inline functions in their launch order, so
 //                             the stored bits are those of the split chain (class exact). Default 0: the incumbent
-//                             launches. Only the exact "1" enables.
+//                             launches. Accept complete boolean spellings.
 //   STRIX_PERSISTENT_VISIT=1  a visit's cut groups as phases of one kernel with a grid barrier between phases.
 //                             CUDA only, default 0, and chosen only when the measured launch cost is above the
 //                             measured barrier cost (STRIX_PERSISTENT_VISIT_LAUNCH_US / _BARRIER_US, microseconds
@@ -32,9 +32,8 @@ struct Resolved {
 };
 
 [[nodiscard]] inline Resolved resolve(const char* raw) {
-    const bool set = ::strix::detail::env_flag_matches(raw, "1", EnvFlagMatch::exact) ||
-                     ::strix::detail::env_flag_matches(raw, "0", EnvFlagMatch::exact);
-    return {envcfg::parse_flag(raw, kDefault, EnvFlagMatch::exact), set};
+    const int value = envcfg::boolean_value(raw);
+    return {value < 0 ? kDefault : value != 0, value >= 0};
 }
 
 // Sites of the resident forward the cut binds (a site keeps its split chain when its own admission fails).

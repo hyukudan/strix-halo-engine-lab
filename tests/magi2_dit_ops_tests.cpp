@@ -59,7 +59,7 @@ static void attention() {
     rotate(0);
     rotate(queries);
     float scale = 1.f / sqrtf(1.f / 128 + 1e-6f);
-    assert(x[0] == 0 && x[64] == bf(2 * scale) && x[q_width + 64] == bf(3 * scale));
+    assert(x[0] == 0 && x[48] == bf(2 * scale) && x[q_width + 48] == bf(3 * scale));
     assert(x[q_width + kv_width] == 9);
     for (size_t t = 0; t < 2; ++t)
         for (size_t g = 0; g < groups; ++g)
