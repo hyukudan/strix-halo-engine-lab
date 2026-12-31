@@ -947,6 +947,13 @@ if(BUILD_TESTING)
     add_test(NAME union_cap_policy_sweep COMMAND union_cap_policy_sweep)
     set_tests_properties(union_cap_policy_sweep PROPERTIES LABELS "cpu;moe")
 
+    add_executable(moe_scatter_tree_tests tests/moe_scatter_tree_tests.cpp)
+    target_include_directories(moe_scatter_tree_tests PRIVATE src)
+    target_compile_features(moe_scatter_tree_tests PRIVATE cxx_std_20)
+    strix_target_warnings(moe_scatter_tree_tests)
+    add_test(NAME moe-scatter-tree COMMAND moe_scatter_tree_tests)
+    set_tests_properties(moe-scatter-tree PROPERTIES LABELS "cpu;moe")
+
     add_executable(moe_schedule_plan_tests tests/moe_schedule_plan_tests.cpp)
     target_include_directories(moe_schedule_plan_tests PRIVATE include)
     strix_target_warnings(moe_schedule_plan_tests)

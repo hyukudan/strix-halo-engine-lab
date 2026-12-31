@@ -48,6 +48,7 @@
 #include "strix/lever.hpp"
 #include "core/row_layout.hpp"
 #include "strix/hip_wave32_dpp.hpp"
+#include "core/scatter256_tree.hpp"
 #include "strix/moe_route_bf16.hpp"
 #include "strix/prefill_moe_policy.hpp"
 #include "strix/profile/all_on_engaged.hpp"
@@ -835,11 +836,28 @@ __global__ void selected_down_accumulate_kernel(
     }
 }
 
+struct MoeScatterWave {
+    unsigned lane;
+    __device__ __forceinline__ float select(unsigned bit, float lower, float upper) const {
+        return (lane & bit) ? upper : lower;
+    }
+    template <unsigned D>
+    __device__ __forceinline__ float exchange(float x) const {
+        return hip_wave32_dpp::xor32<D, hip_wave32_dpp::DppExchange>(x);
+    }
+    __device__ __forceinline__ float add(float left, float right) const { return left + right; }
+};
+
 // Virtual 256-leaf tree of core/gemv_tree.inc on one wave: leaf t = 8 * lane + j lives in partial[j] of `lane`.
 // The block tree adds scratch[t] += scratch[t + stride] for stride 128 .. 1; strides 128 .. 8 pair lanes at distance
 // 16 .. 1 with the same j (DPP shift-down), strides 4 .. 1 pair registers j and j + stride inside lane 0. Lane 0's
 // partial[0] then holds the incumbent block's scratch[0] bit for bit (same operands, same order).
+template <bool Scatter = false>
 __device__ __forceinline__ void virtual256_tree(float (&partial)[8], std::uint32_t lane) {
+    if constexpr (Scatter) {
+        core::scatter256_tree(partial, MoeScatterWave{lane});
+        return;
+    }
 #pragma unroll
     for(unsigned distance=16;distance>0;distance>>=1U) {
 #pragma unroll
@@ -1192,14 +1210,19 @@ void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint3
     moe_experts_tu::launch_wave_rows_down(kind, slots, routes, route_weights, top_k, weights, intermediate_size, hidden_size, experts, output, status, pair, dot2, stage_h32);
 }
 #else
-template <bool StageH32 = false, typename Input>
-void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t top_k,
+bool wave_scatter_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_SCATTER_REDUCE", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
+template <bool Scatter, bool StageH32, typename Input>
+void launch_wave_rows_gate_up_impl(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t top_k,
     const RuntimeTensorBinding& gate, const RuntimeTensorBinding& up, std::uint32_t input_width,
     std::uint32_t output_width, std::uint32_t experts, float* slots, const std::uint32_t* status, bool pair,
-    bool dot2 = false, bool fused_activation = false) {
+    bool dot2, bool fused_activation) {
     const std::uint32_t rows_per_block = pair && !dot2 ? 16U : 8U;  // eight waves per block, one or two rows per wave
     if (fused_activation) {  // wave_rows_fused_activation admitted it; the slots then hold the activation already
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_gate_up_kernel<1U, Input, WeightKind::q4_k, false, kWaveLeafFusedActivation>),
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_gate_up_kernel<1U, Input, WeightKind::q4_k, false, kWaveLeafFusedActivation, Scatter>),
             dim3((output_width + 7U) / 8U, top_k), dim3(kThreads), 0, hip_execution_stream(), input, routes,
             reinterpret_cast<const void*>(gate.address), reinterpret_cast<const void*>(up.address),
             input_width, output_width, experts, slots, status);
@@ -1209,14 +1232,15 @@ void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::ui
     const dim3 grid((output_width + rows_per_block - 1U) / rows_per_block, 2U * top_k);
     // Loads-ahead trait (hip_moe_wave_rows.inc, same bits): one-row Q4_K rows of whole 256-feature chunks.
     if (!StageH32 && wave_rows_ahead_enabled() && !pair && !dot2 && kind == WeightKind::q4_k && input_width % 256U == 0U) {
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_gate_up_kernel<1U, Input, WeightKind::q4_k, false, WaveLeaf{false, kWaveRowsAhead}>),
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_gate_up_kernel<1U, Input, WeightKind::q4_k, false, WaveLeaf{false, kWaveRowsAhead}, Scatter>),
             grid, dim3(kThreads), 0, hip_execution_stream(), input, routes, reinterpret_cast<const void*>(gate.address),
             reinterpret_cast<const void*>(up.address), input_width, output_width, experts, slots, status);
         check_hip(hipGetLastError(), "HIP wave-row routed-expert gate/up launch");
         return;
     }
 #define STRIX_WAVE_GATE_UP_LAUNCH(rows, kind_name, dot2_value) STRIX_HIP_LAUNCH_GGL(Wave32, \
-        HIP_KERNEL_NAME(wave_rows_gate_up_kernel<rows, Input, WeightKind::kind_name, dot2_value, WaveLeaf{StageH32, 0U}>), grid, dim3(kThreads), 0, \
+        HIP_KERNEL_NAME(wave_rows_gate_up_kernel<rows, Input, WeightKind::kind_name, dot2_value, WaveLeaf{StageH32, 0U}, \
+            Scatter && !dot2_value && WeightKind::kind_name != WeightKind::h32_iq4_nl>), grid, dim3(kThreads), 0, \
         hip_execution_stream(), input, routes, reinterpret_cast<const void*>(gate.address), \
         reinterpret_cast<const void*>(up.address), input_width, output_width, experts, slots, status)
 #define STRIX_WAVE_GATE_UP_CASE(kind_name) \
@@ -1247,28 +1271,43 @@ void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::ui
     check_hip(hipGetLastError(), "HIP wave-row routed-expert gate/up launch");
 }
 
-void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint32_t* routes,
+template <bool StageH32 = false, typename Input>
+void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t top_k,
+    const RuntimeTensorBinding& gate, const RuntimeTensorBinding& up, std::uint32_t input_width,
+    std::uint32_t output_width, std::uint32_t experts, float* slots, const std::uint32_t* status, bool pair,
+    bool dot2 = false, bool fused_activation = false) {
+    if (!StageH32 && wave_scatter_enabled())
+        launch_wave_rows_gate_up_impl<true, StageH32>(kind, input, routes, top_k, gate, up, input_width,
+            output_width, experts, slots, status, pair, dot2, fused_activation);
+    else
+        launch_wave_rows_gate_up_impl<false, StageH32>(kind, input, routes, top_k, gate, up, input_width,
+            output_width, experts, slots, status, pair, dot2, fused_activation);
+}
+
+template <bool Scatter>
+void launch_wave_rows_down_impl(WeightKind kind, const float* slots, const std::uint32_t* routes,
     const float* route_weights, std::uint32_t top_k, const RuntimeTensorBinding& weights,
     std::uint32_t intermediate_size, std::uint32_t hidden_size, std::uint32_t experts, float* output,
-    const std::uint32_t* status, bool pair, bool dot2 = false, bool stage_h32 = false) {
+    const std::uint32_t* status, bool pair, bool dot2, bool stage_h32) {
     const std::uint32_t rows_per_block = pair && !dot2 ? 16U : 8U;
     const dim3 grid((hidden_size + rows_per_block - 1U) / rows_per_block);
     // Loads-ahead trait (hip_moe_wave_rows.inc, same bits): one-row Q5_1 / Q4_K rows of whole 256-feature chunks.
     if (!stage_h32 && wave_rows_ahead_enabled() && !pair && !dot2 && intermediate_size % 256U == 0U &&
         (kind == WeightKind::q5_1 || kind == WeightKind::q4_k)) {
         if (kind == WeightKind::q5_1)
-            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<1U, WeightKind::q5_1, false, WaveLeaf{false, kWaveRowsAhead}>),
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<1U, WeightKind::q5_1, false, WaveLeaf{false, kWaveRowsAhead}, Scatter>),
                 grid, dim3(kThreads), 0, hip_execution_stream(), slots, routes, route_weights, top_k,
                 reinterpret_cast<const void*>(weights.address), intermediate_size, hidden_size, experts, output, status);
         else
-            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<1U, WeightKind::q4_k, false, WaveLeaf{false, kWaveRowsAhead}>),
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<1U, WeightKind::q4_k, false, WaveLeaf{false, kWaveRowsAhead}, Scatter>),
                 grid, dim3(kThreads), 0, hip_execution_stream(), slots, routes, route_weights, top_k,
                 reinterpret_cast<const void*>(weights.address), intermediate_size, hidden_size, experts, output, status);
         check_hip(hipGetLastError(), "HIP wave-row routed-expert down launch");
         return;
     }
 #define STRIX_WAVE_DOWN_LAUNCH(rows, kind_name, dot2_value, stage_value) STRIX_HIP_LAUNCH_GGL(Wave32, \
-        HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<rows, WeightKind::kind_name, dot2_value, WaveLeaf{stage_value, 0U}>), grid, dim3(kThreads), 0, \
+        HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<rows, WeightKind::kind_name, dot2_value, WaveLeaf{stage_value, 0U}, \
+            Scatter && !dot2_value && WeightKind::kind_name != WeightKind::h32_iq4_nl>), grid, dim3(kThreads), 0, \
         hip_execution_stream(), slots, routes, route_weights, top_k, reinterpret_cast<const void*>(weights.address), \
         intermediate_size, hidden_size, experts, output, status)
 #define STRIX_WAVE_DOWN_CASE(kind_name) \
@@ -1297,6 +1336,18 @@ void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint3
 #undef STRIX_WAVE_DOWN_CASE
 #undef STRIX_WAVE_DOWN_LAUNCH
     check_hip(hipGetLastError(), "HIP wave-row routed-expert down launch");
+}
+
+void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint32_t* routes,
+    const float* route_weights, std::uint32_t top_k, const RuntimeTensorBinding& weights,
+    std::uint32_t intermediate_size, std::uint32_t hidden_size, std::uint32_t experts, float* output,
+    const std::uint32_t* status, bool pair, bool dot2 = false, bool stage_h32 = false) {
+    if (wave_scatter_enabled())
+        launch_wave_rows_down_impl<true>(kind, slots, routes, route_weights, top_k, weights,
+            intermediate_size, hidden_size, experts, output, status, pair, dot2, stage_h32);
+    else
+        launch_wave_rows_down_impl<false>(kind, slots, routes, route_weights, top_k, weights,
+            intermediate_size, hidden_size, experts, output, status, pair, dot2, stage_h32);
 }
 #endif
 

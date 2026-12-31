@@ -490,7 +490,7 @@ __device__ __forceinline__ unsigned wave_feature(unsigned chunk, unsigned lane, 
     else return chunk + 8U * lane + leaf;
 }
 
-template <WeightKind Kind>
+template <WeightKind Kind, bool Scatter = false>
 __device__ __forceinline__ void wave_reduce_expert(float (&partial)[8], unsigned lane) {
     if constexpr (Kind == WeightKind::h32_iq4_nl) {
         partial[0] += partial[4]; partial[1] += partial[5];
@@ -500,7 +500,7 @@ __device__ __forceinline__ void wave_reduce_expert(float (&partial)[8], unsigned
 #pragma unroll
         for (unsigned stride = 16U; stride != 0U; stride /= 2U)
             partial[0] += __shfl_down(partial[0], stride, 32);
-    } else virtual256_tree(partial, lane);
+    } else virtual256_tree<Scatter>(partial, lane);
 }
 
 template <WeightKind Kind, bool StageH32, unsigned Rows, typename Input>
@@ -521,7 +521,7 @@ __device__ __forceinline__ void wave_projection_leaves(const Input* input, const
     }
 }
 
-template <unsigned Rows, typename Input, WeightKind Kind, bool Dot2 = false, WaveLeaf Leaf = kWaveLeafIncumbent>
+template <unsigned Rows, typename Input, WeightKind Kind, bool Dot2 = false, WaveLeaf Leaf = kWaveLeafIncumbent, bool Scatter = false>
 __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     const Input* input, const std::uint32_t* route_indices,
     const void* gate, const void* up, std::uint32_t input_width, std::uint32_t output_width,
@@ -549,8 +549,8 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
             float partial[2][8] = {};
             for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U)
                 kquant_wave_chunk<2U, Q4KBlock, kWaveLeafPairedWeights>(input, gate, input_width, pair, chunk, lane, partial, up);
-            wave_reduce_expert<Kind>(partial[0], lane);
-            wave_reduce_expert<Kind>(partial[1], lane);
+            wave_reduce_expert<Kind, Scatter>(partial[0], lane);
+            wave_reduce_expert<Kind, Scatter>(partial[1], lane);
             if (lane == 0U)
                 slots[2ULL * slot * output_width + out] = routed_activation_value(partial[0][0], partial[1][0]);
         }
@@ -582,7 +582,7 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
             for (unsigned i = 0; i < Leaf.ahead; ++i)
                 if (base + i < chunks) wave_raw_apply<Kind>(raw[i], lane, partial);
         }
-        wave_reduce_expert<Kind>(partial, lane);
+        wave_reduce_expert<Kind, Scatter>(partial, lane);
         if (lane == 0U) slots[static_cast<std::uint64_t>(blockIdx.y) * output_width + out] = partial[0];
         return;
     }
@@ -590,7 +590,7 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     wave_projection_leaves<Kind, Leaf.stage_h32>(input, weights, input_width, rows, lane, partial);
 #pragma unroll
     for (unsigned r = 0; r < Rows; ++r) {
-        wave_reduce_expert<Kind>(partial[r], lane);
+        wave_reduce_expert<Kind, Scatter>(partial[r], lane);
         if (lane == 0U && out + r < output_width)
             slots[static_cast<std::uint64_t>(blockIdx.y) * output_width + out + r] = partial[r][0];
     }
@@ -600,7 +600,7 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
 // launch order. The incumbent chain o = o + dot_s * w_s from the cleared (+0) FP32 accumulation is kept in a register
 // (current starts at +0.0F) with the same leaves, tree and epilogue expression; one store at the end.
 // Rows = 2 (STRIX_QWEN_MOE_WAVE_PAIR): two output rows per wave, one chain each, slots in the same order.
-template <unsigned Rows, WeightKind Kind, bool Dot2 = false, WaveLeaf Leaf = kWaveLeafIncumbent>
+template <unsigned Rows, WeightKind Kind, bool Dot2 = false, WaveLeaf Leaf = kWaveLeafIncumbent, bool Scatter = false>
 __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
     const float* slots, const std::uint32_t* route_indices, const float* route_weights,
     std::uint32_t top_k, const void* weights, std::uint32_t intermediate_size, std::uint32_t hidden_size,
@@ -657,7 +657,7 @@ __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
                 }
                 wave_raw_apply<Kind>(raw[i], lane, partial);
                 if (chunk + 1U == chunks) {
-                    wave_reduce_expert<Kind>(partial, lane);
+                    wave_reduce_expert<Kind, Scatter>(partial, lane);
                     if (lane == 0U) current = current + partial[0] * weight[i];
                 }
             }
@@ -698,7 +698,7 @@ __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
         }
 #pragma unroll
         for (unsigned r = 0; r < Rows; ++r) {
-            wave_reduce_expert<Kind>(partial[r], lane);
+            wave_reduce_expert<Kind, Scatter>(partial[r], lane);
             if (lane == 0U) current[r] = current[r] + partial[r][0] * route_weights[slot];
         }
     }
