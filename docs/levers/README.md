@@ -148,6 +148,7 @@ Removal candidates, not proven dead.
 - `STRIX_HIP_PAGED_INT8_READ`
 - `STRIX_HIP_SP4_BATCH_M32`
 - `STRIX_HIP_SP4_SINGLE_WAVE`
+- `STRIX_HY4_CUDA_FUSE_VB_A8`
 - `STRIX_HY4_CUDA_MMA1_MIN_ROWS`
 - `STRIX_HY4_DFLY_CONFIDENCE`
 - `STRIX_HY4_DFLY_DEVICE_CHAIN`
@@ -1545,6 +1546,7 @@ Removal candidates, not proven dead.
 | `STRIX_HTTP_EAGER_SLOTS` | text | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_HTTP_SLOT_TIMING` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_HTTP_SPARE_SLOTS` | flag | on | unclassified | `docs/engine/serving/serving.md` |
+| `STRIX_HY4_CUDA_FUSE_VB_A8` | text | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_CUDA_GRAPHS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_CUDA_MMA1_MIN_ROWS` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_CUDA_MMA1_R2` | flag | on | unclassified | **UNDOCUMENTED** |

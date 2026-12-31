@@ -1222,6 +1222,7 @@
 {"STRIX_HTTP_EAGER_SLOTS", "text", "site", "unclassified", "docs/engine/serving/serving.md"},
 {"STRIX_HTTP_SLOT_TIMING", "flag", "off", "diagnostic", ""},
 {"STRIX_HTTP_SPARE_SLOTS", "flag", "on", "unclassified", "docs/engine/serving/serving.md"},
+{"STRIX_HY4_CUDA_FUSE_VB_A8", "text", "off", "unclassified", ""},
 {"STRIX_HY4_CUDA_GRAPHS", "flag", "on", "unclassified", ""},
 {"STRIX_HY4_CUDA_MMA1_MIN_ROWS", "number", "site", "unclassified", ""},
 {"STRIX_HY4_CUDA_MMA1_R2", "flag", "on", "unclassified", ""},

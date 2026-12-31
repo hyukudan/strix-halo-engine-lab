@@ -534,6 +534,7 @@ struct Hy4CudaForward::Impl {
     bool q8_split_pack_enabled = true;
     bool q8_split_multi_enabled = true;
     bool a8_producer_fusion_enabled = true;
+    bool fuse_vb_a8 = false;
     bool int4_raw_bf16_enabled = false;
     ::strix::exec::PrefillOperandPolicy configured_prefill_policy{};
     ::strix::exec::PrefillOperandPolicy prefill_policy{};
@@ -773,6 +774,7 @@ struct Hy4CudaForward::Impl {
         fused_hc_expand_enabled = ::strix::envcfg::flag("STRIX_HY4_FUSED_HC_EXPAND", true);
         q8_split_pack_enabled = ::strix::envcfg::strict_flag("STRIX_CUDA_Q8_SPLIT_PACK", true);
         q8_split_multi_enabled = ::strix::envcfg::strict_flag("STRIX_CUDA_Q8_SPLIT_MULTI", true);
+        fuse_vb_a8 = ::strix::envcfg::strict_flag("STRIX_HY4_CUDA_FUSE_VB_A8", false);
         a8_producer_fusion_enabled = ::strix::envcfg::strict_flag("STRIX_CUDA_A8_PRODUCER_FUSE", true);
         // Promote BF16 MoE rawdots under FAST/TURBO tall-prefill IMMA (cos ~ 0.999993 vs F32 rawdots;
         // rollback via STRIX_CUDA_INT4_RAW_BF16=0; EXACT keeps default false).
@@ -2802,10 +2804,11 @@ struct Hy4CudaForward::Impl {
         }
     }
 
-    void q8_imma_project(const std::uint8_t* q8_w, const float* bias, std::uint32_t total_out, std::uint32_t width,
+    // Returns true only when the gated A8 epilogue replaced the float store.
+    bool q8_imma_project(const std::uint8_t* q8_w, const float* bias, std::uint32_t total_out, std::uint32_t width,
                          std::uint32_t per_group, std::int8_t* codes, float* deltas,
                          std::uint32_t R, std::uint32_t x_stride, float* y, std::uint32_t out_stride,
-                         bool round_bf16) {
+                         bool round_bf16, q8a8::SigmoidGateA8 gated = {}) {
         if (!q8_split_cache.empty() && (width % 64U) == 0U &&
             ((reinterpret_cast<std::uintptr_t>(codes) & 15U) == 0U) &&
             (per_group == total_out || ((per_group % 64U) == 0U && (total_out % per_group) == 0U))) {
@@ -2822,11 +2825,12 @@ struct Hy4CudaForward::Impl {
                 sd.deltas = deltas;
                 sd.rows = R;
                 sd.x_stride = x_stride;
-                sd.out = y;
+                sd.gate_a8 = gated;
+                sd.out = gated.gate ? nullptr : y;
                 sd.out_stride = out_stride;
                 sd.round_bf16 = round_bf16;
                 check_cuda(q8a8::launch_q8_0_split_a8_gemm_prefill(sd, stream), "prefill q8_0_split_a8_gemm");
-                return;
+                return gated.gate != nullptr;
             }
         }
         const auto dispatch = ::strix::exec::select_q8_a8_imma_dispatch(
@@ -2851,7 +2855,7 @@ struct Hy4CudaForward::Impl {
             gd.out_stride = out_stride;
             gd.round_bf16 = round_bf16;
             check_cuda(q8a8::launch_q8_0_a8_gemm_prefill(gd, stream), "prefill q8_0_a8_gemm64");
-            return;
+            return false;
         }
         q8a8::enqueue_q8_tiled_repack(q8_w, d_q8_tiled_codes, d_q8_tiled_scales, total_out, width, stream);
         q8a8::Q8A8View v{};
@@ -2886,6 +2890,7 @@ struct Hy4CudaForward::Impl {
         if (round_bf16 || bias != nullptr) {
             check_cuda(mla::enqueue_bf16_round_bias(y, bias, R, total_out, stream), "prefill imma bf16_round_bias");
         }
+        return false;
     }
 
     [[nodiscard]] bool can_prefill_linear_a8(std::uint32_t R, std::uint32_t in_cols) const noexcept {
@@ -2984,7 +2989,8 @@ struct Hy4CudaForward::Impl {
     bool linear_q8_single(const DeviceTensor* tw, const float* x, float* y,
                           std::uint32_t in_cols, std::uint32_t out_rows, std::uint32_t R,
                           bool round_bf16, const float* bias = nullptr,
-                          bool x_a8_ready = false, std::size_t a8_row_offset = 0U) {
+                          bool x_a8_ready = false, std::size_t a8_row_offset = 0U,
+                          q8a8::SigmoidGateA8 gated = {}) {
         if (nvfp4_decode && tw->nvfp4_data) {
             check_cuda(cc::nvfp4_dense_rows(compact_weight(tw, in_cols, out_rows), x, y, R, nullptr, stream),
                        "Hy4 NVFP4 dense");
@@ -2996,8 +3002,8 @@ struct Hy4CudaForward::Impl {
             if (d_pf_a8_codes != nullptr && d_q8_tiled_codes != nullptr &&
                 ::strix::exec::admit_q8_a8_imma_linear(
                     active_prefill_decision, R, in_cols, out_rows, pf_a8_max_elems, q8_tiled_max_elems)) {
-                std::int8_t* c_ptr = d_pf_a8_codes;
-                float* d_ptr = d_pf_a8_deltas;
+                std::int8_t* c_ptr = gated.codes ? gated.codes : d_pf_a8_codes;
+                float* d_ptr = gated.deltas ? gated.deltas : d_pf_a8_deltas;
                 if (x_a8_ready) {
                     c_ptr += a8_row_offset * static_cast<std::size_t>(in_cols);
                     d_ptr += a8_row_offset * static_cast<std::size_t>(in_cols / 32U);
@@ -3217,12 +3223,13 @@ struct Hy4CudaForward::Impl {
         return false;
     }
 
-    void head_q8_linear(const DeviceTensor* tw, const float* x, float* y,
+    // Returns true only when the gated A8 epilogue replaced the float store.
+    bool head_q8_linear(const DeviceTensor* tw, const float* x, float* y,
                         std::uint32_t R, std::uint32_t heads,
                         std::uint32_t head_in, std::uint32_t head_out,
                         std::uint32_t x_row_stride, std::uint32_t x_head_stride,
                         std::uint32_t y_row_stride, std::uint32_t y_head_stride,
-                        bool round_bf16, const char* what, bool x_a8_ready = false) {
+                        bool round_bf16, const char* what, bool x_a8_ready = false, q8a8::SigmoidGateA8 gated = {}) {
         if (d_pf_a8_codes != nullptr && d_q8_tiled_codes != nullptr &&
             x_row_stride == heads * x_head_stride && y_head_stride == head_out &&
             y_row_stride == heads * head_out &&
@@ -3233,9 +3240,8 @@ struct Hy4CudaForward::Impl {
                                                     d_pf_a8_codes, d_pf_a8_deltas, nullptr, head_in, stream),
                            "prefill head quantize_a8");
             }
-            q8_imma_project(static_cast<const std::uint8_t*>(tw->data), nullptr, heads * head_out, head_in, head_out,
-                            d_pf_a8_codes, d_pf_a8_deltas, R, heads * head_in, y, heads * head_out, round_bf16);
-            return;
+            return q8_imma_project(static_cast<const std::uint8_t*>(tw->data), nullptr, heads * head_out, head_in, head_out,
+                            d_pf_a8_codes, d_pf_a8_deltas, R, heads * head_in, y, heads * head_out, round_bf16, gated);
         }
         if (R == 1U && r1_dp4a_enabled && (head_in % 32U == 0U) &&
             std::size_t{heads} * head_in <= a8_max_elems && y_head_stride == head_out) {
@@ -3261,13 +3267,14 @@ struct Hy4CudaForward::Impl {
             if (round_bf16) {
                 check_cuda(mla::enqueue_bf16_round_bias(y, nullptr, 1U, heads * head_out, stream), "r1 head bf16_round");
             }
-            return;
+            return false;
         }
         check_cuda(mla::enqueue_head_q8_linear_f32(
                        static_cast<const std::uint8_t*>(tw->data), x, y,
                        R, heads, head_in, head_out, x_row_stride, x_head_stride,
                        y_row_stride, y_head_stride, round_bf16, stream),
                    what);
+        return false;
     }
 
     // ---- Stage runners ---------------------------------------------------------------------------------------------
@@ -3496,20 +3503,29 @@ struct Hy4CudaForward::Impl {
         const std::uint32_t kl = cfg.kv_lora;
         const std::uint32_t vd = cfg.v_head;
         const auto t_vb0 = (active_tm != nullptr) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        head_q8_linear(lw.attn_v_b, o_lat, o, R, H, kl, vd, H * kl, kl, H * vd, vd, true, "attn_v_b expand",
-                       o_lat_a8_ready);
+        const bool o_a8 = a8_producer_fusion_enabled && can_prefill_linear_q8_single(lw.attn_output, R, H * vd, cfg.hidden);
+        q8a8::SigmoidGateA8 gated{};
+        if (fuse_vb_a8 && o_a8 && R > 16U && vd % 32U == 0U) {
+            // V_b still reads d_pf_a8. Reuse its dead float output for disjoint packed codes and scales.
+            auto* codes = reinterpret_cast<std::int8_t*>(o);
+            gated = {gate, codes, reinterpret_cast<float*>(codes + std::size_t{R} * H * vd)};
+        }
+        const bool fused = head_q8_linear(lw.attn_v_b, o_lat, o, R, H, kl, vd, H * kl, kl, H * vd, vd,
+                                          true, "attn_v_b expand", o_lat_a8_ready, gated);
         if (active_tm != nullptr) {
             check_cuda(cudaStreamSynchronize(stream), "attn_v_b timing sync");
             active_tm->attn_head_q8 +=
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vb0).count();
         }
         const auto t_op0 = (active_tm != nullptr) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const bool o_a8 = a8_producer_fusion_enabled && can_prefill_linear_q8_single(lw.attn_output, R, H * vd, cfg.hidden);
-        check_cuda(mla::enqueue_sigmoid_gate_bf16(
-                       o, gate, o_a8 ? nullptr : o, std::size_t{R} * H * vd, stream,
-                       o_a8 ? d_pf_a8_codes : nullptr, o_a8 ? d_pf_a8_deltas : nullptr),
-                   "attn sigmoid gate");
-        linear_q8_single(lw.attn_output, o, f, H * vd, cfg.hidden, R, true, nullptr, o_a8);
+        if (!fused) {
+            check_cuda(mla::enqueue_sigmoid_gate_bf16(
+                           o, gate, o_a8 ? nullptr : o, std::size_t{R} * H * vd, stream,
+                           o_a8 ? d_pf_a8_codes : nullptr, o_a8 ? d_pf_a8_deltas : nullptr),
+                       "attn sigmoid gate");
+        }
+        linear_q8_single(lw.attn_output, o, f, H * vd, cfg.hidden, R, true, nullptr, o_a8, 0U,
+                         fused ? gated : q8a8::SigmoidGateA8{});
         check_cuda(mla::enqueue_rmsnorm_bf16_double(
                        f, cfg.hidden, static_cast<const float*>(lw.post_attention_norm->data),
                        f, cfg.hidden, R, cfg.hidden, cfg.rms_eps, stream),
