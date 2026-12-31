@@ -1,5 +1,4 @@
-// The CPU scatter test and optional HIP wave-row reduction affect no MiniMax
-// rank or serve selector. The shared reduction defaults to the incumbent.
+// The CPU scatter test and optional HIP wave-row reduction/scheduling affect no MiniMax rank or serve selector.
 // Copy views adds a CPU test only. Fused narrow rows use the shared HIP experts launcher,
 // and cached routing serves Nano. Neither adds a MiniMax rank or serve selector.
 // TURBO selects the existing MiniMax profile rows. The queue probe is diagnostic,
@@ -427,7 +426,7 @@
 {"src/moe_core/hip_moe_rot_lut_rows.inc", 0xf040250e6652d365ULL},
 {"src/moe_core/hip_moe_narrow.inc", 0x01ab165ad9998d79ULL},
 {"src/moe_core/route_cached.cuh", 0xb078b194168a007bULL},
-{"src/moe_core/hip_moe_wave_rows.inc", 0x91d27f9deb83192bULL},
+{"src/moe_core/hip_moe_wave_rows.inc", 0x7c5d49dd07249644ULL},
 {"src/moe_core/hip_prefill_wide_tile.hpp", 0xe73a5c4cfe08b98eULL},
 {"src/moe_core/hip_router_bf16_hilo_wmma.hpp", 0xcb7921c3448df0d0ULL},
 {"src/moe_core/hip_router_f16_wmma.hpp", 0x4e0b9d352f0cf8e7ULL},
