@@ -126,6 +126,17 @@ namespace strix {
 namespace moe_experts_tu {
 using WeightKind = ::strix::weight::DecoderFormat;
 
+struct NarrowRows {
+    const std::uint16_t* input;
+    const std::uint32_t* routes;
+    const float* weights;
+    float* accumulation;
+    std::uint64_t input_stride, route_stride, weight_stride, output_stride;
+    const void *gate, *up, *down;
+    const std::uint32_t* status;
+};
+bool try_narrow(const NarrowRows&, WeightKind, WeightKind, unsigned, unsigned, unsigned, unsigned, unsigned);
+
 // Host types of the launcher. Their own namespace keeps the entry points below out of argument-dependent lookup.
 namespace host {
 struct TensorPair {
@@ -846,6 +857,10 @@ __device__ __forceinline__ void virtual256_tree(float (&partial)[8], std::uint32
 
 #include "moe_core/hip_moe_wave_rows.inc"
 
+#if STRIX_MOE_EXPERTS_IN(0)
+#include "moe_core/hip_moe_narrow.inc"
+#endif
+
 bool contains(
     std::string_view text,
     std::string_view needle) {
@@ -1512,7 +1527,18 @@ void launch_typed(
         const auto H = config.hidden_size, I = config.intermediate_size, K = config.top_k, E = config.expert_count;
         const bool stage_h32 = wave_rows_stage_h32(config, gate, up, down);
         const dim3 activation_grid((I + kThreads - 1U) / kThreads, K);
-        if (stage_h32) {
+        const bool narrow = [&] {
+            if constexpr (std::is_same_v<Storage, std::uint16_t>) {
+                return !dot2 && gate == up && moe_experts_tu::try_narrow(
+                    {input, routes, weights, accumulation, H, K, K, H,
+                     reinterpret_cast<const void*>(tensors.gate.runtime->address),
+                     reinterpret_cast<const void*>(tensors.up.runtime->address),
+                     reinterpret_cast<const void*>(tensors.down.runtime->address), status},
+                    gate, down, 1U, H, I, K, E);
+            }
+            return false;
+        }();
+        if (!narrow && stage_h32) {
             // Gate/up owns the accumulation area until down overwrites it.
             launch_wave_rows_stage_h32_input(ExactAddr<const Storage>{input}, ExactAddr<float>{accumulation}, H, 1U, status);
             launch_wave_rows_gate_up<true>(gate, accumulation, routes, K, *tensors.gate.runtime, *tensors.up.runtime,
@@ -1525,7 +1551,7 @@ void launch_typed(
             moe_experts_tu::launch_exact_grouped_activation_h32(activation_grid, hip_execution_stream(), slot_view.base,
                 slot_view.row, slot_view.slot, K, I, status);
 #endif
-        } else {
+        } else if (!narrow) {
             const bool fused = wave_rows_fused_activation(gate, H, config.wave_pair, dot2);
             launch_wave_rows_gate_up(gate, input, routes, K, *tensors.gate.runtime, *tensors.up.runtime,
                 H, I, E, slots, status, config.wave_pair, dot2, fused);
@@ -1534,7 +1560,7 @@ void launch_typed(
                     hip_execution_stream(), slots, I, status);
         }
         check_hip(hipGetLastError(), "HIP wave-row routed-expert activation launch");
-        launch_wave_rows_down(down, slots, routes, weights, K, *tensors.down.runtime, I, H, E,
+        if (!narrow) launch_wave_rows_down(down, slots, routes, weights, K, *tensors.down.runtime, I, H, E,
             accumulation, status, config.wave_pair, dot2, stage_h32);
     }
     for (std::uint32_t slot = 0; !wave_rows &&
@@ -2866,6 +2892,13 @@ void validate_q51_slot_kernel_id(std::string_view id, const HipMoeExpertsLaunche
 }
 
 }  // namespace
+
+#if STRIX_MOE_EXPERTS_IN(0)
+bool moe_experts_tu::try_narrow(const NarrowRows& x, WeightKind gate, WeightKind down, unsigned rows,
+    unsigned hidden, unsigned intermediate, unsigned top_k, unsigned experts) {
+    return launch_narrow_rows(x, gate, down, rows, hidden, intermediate, top_k, experts);
+}
+#endif
 
 // Cross-part entry points (head of the file): each is defined by the part that owns the launches behind it.
 #if STRIX_MOE_EXPERTS_OWNS(0)
@@ -5173,6 +5206,18 @@ bool exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
             visit.emplace(pair->routed, x, active, H, K, E, status, stream);
             counts = visit->list;
             summary = &visit->plan->local;
+        }
+    }
+    if constexpr (!wide) {
+        if (!prefill && !visit && x.gate_kind == x.up_kind && moe_experts_tu::try_narrow(
+                {x.hidden.base, x.routes.base, x.weights.base, x.accumulation.base,
+                 x.hidden.row, x.routes.row, x.weights.row, x.accumulation.row, x.gate, x.up, x.down, status},
+                x.gate_kind, x.down_kind, active, H, I, K, E)) {
+            STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_commit_kernel<Addr>, dim3((H + kThreads - 1U) / kThreads, count),
+                dim3(kThreads), 0, stream, exact_read_view(x.accumulation), x.output, H, active, status);
+            check_hip(hipGetLastError(), "narrow routed rows commit");
+            enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
+            return true;
         }
     }
     const bool stage_h32 = wave_rows_stage_h32(config, x.gate_kind, x.up_kind, x.down_kind);

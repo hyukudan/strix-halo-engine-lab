@@ -503,6 +503,24 @@ __device__ __forceinline__ void wave_reduce_expert(float (&partial)[8], unsigned
     } else virtual256_tree(partial, lane);
 }
 
+template <WeightKind Kind, bool StageH32, unsigned Rows, typename Input>
+__device__ __forceinline__ void wave_projection_leaves(const Input* input, const void* weights, unsigned input_width,
+    const std::uint64_t (&rows)[Rows], unsigned lane, float (&partial)[Rows][8]) {
+    for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U) {
+        if (wave_block_chunk<Kind, StageH32>(input, weights, input_width, rows, chunk, lane, partial)) continue;
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) {
+            const auto feature = wave_feature<Kind>(chunk, lane, j);
+            if (feature < input_width) {
+                const float a = load_expert_activation<Kind>(input, feature);
+#pragma unroll
+                for (unsigned r = 0; r < Rows; ++r)
+                    wave_leaf_fma(partial[r][j], a, load_weight<Kind>(weights, input_width, rows[r], feature));
+            }
+        }
+    }
+}
+
 template <unsigned Rows, typename Input, WeightKind Kind, bool Dot2 = false, WaveLeaf Leaf = kWaveLeafIncumbent>
 __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     const Input* input, const std::uint32_t* route_indices,
@@ -569,19 +587,7 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
         return;
     }
     float partial[Rows][8] = {};
-    for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U) {
-        if (wave_block_chunk<Kind, Leaf.stage_h32>(input, weights, input_width, rows, chunk, lane, partial)) continue;
-#pragma unroll
-        for (unsigned j = 0; j < 8U; ++j) {
-            const auto feature = wave_feature<Kind>(chunk, lane, j);
-            if (feature < input_width) {
-                const float a = load_expert_activation<Kind>(input, feature);
-#pragma unroll
-                for (unsigned r = 0; r < Rows; ++r)
-                    wave_leaf_fma(partial[r][j], a, load_weight<Kind>(weights, input_width, rows[r], feature));
-            }
-        }
-    }
+    wave_projection_leaves<Kind, Leaf.stage_h32>(input, weights, input_width, rows, lane, partial);
 #pragma unroll
     for (unsigned r = 0; r < Rows; ++r) {
         wave_reduce_expert<Kind>(partial[r], lane);
