@@ -8,6 +8,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/blender_check"))
 import checks as c  # noqa: E402
+from job_validation import Invalid, validate_job  # noqa: E402
+from make_fixtures import build_job_spec  # noqa: E402
 
 
 def mesh(vertices, faces=((0, 1, 2),), **kw):
@@ -34,6 +36,39 @@ class Geometry(unittest.TestCase):
         for parts in ([strict, other], [other, strict]):
             rows = c.evaluate_asset(parts, job)["violations"]
             self.assertEqual([r["region"] for r in rows if r["code"] == "detached_component"], [strict.region])
+
+    def test_job_uv_convention(self):
+        job = build_job_spec()
+        validate_job(job)
+        for convention in ("gltf", "blender"):
+            job["uv"]["convention"] = convention
+            validate_job(job)
+        job["uv"]["convention"] = "unknown"
+        with self.assertRaises(Invalid):
+            validate_job(job)
+
+    def test_job_positive_uncertainty_and_weights(self):
+        job = build_job_spec()
+        ref = dict(id="r", camera_id="front", basis="measured", source="mask", uncertainty_px=0.25)
+        job["references"] = [ref]
+        job["weights"] = {"shape": 0.25}
+        validate_job(job)
+        for record, key in ((ref, "uncertainty_px"), (job["weights"], "shape")):
+            for value in (0, -1):
+                with self.subTest(key=key, value=value), self.assertRaises(Invalid):
+                    record[key] = value
+                    validate_job(job)
+            record[key] = 0.25
+
+    def test_enrichment_prefers_split_normals(self):
+        p = mesh([[0, 0, 0], [1, 0, 0], [0, 1, 0]], normals=np.tile([0, 0, 1], (3, 1)))
+        job = {"regions": [{"name": p.region, "allowed_open_edges": 3}]}
+        p.corner_normals = -p.normals[p.faces]
+        self.assertIn("normal_mismatch", codes(c.evaluate_asset([p], job)["violations"]))
+        p.corner_normals = None
+        self.assertNotIn("normal_mismatch", codes(c.evaluate_asset([p], job)["violations"]))
+        p.normals *= -1
+        self.assertIn("normal_mismatch", codes(c.evaluate_asset([p], job)["violations"]))
 
     def test_uv_policy_and_conversion(self):
         p = mesh(np.eye(3), uvs=np.array([[0, 0], [0, 1], [1, 0]]))

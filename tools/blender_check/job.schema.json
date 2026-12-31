@@ -85,7 +85,7 @@
           "camera_id": { "type": "string", "pattern": "\\S" },
           "basis": { "enum": ["measured", "observed", "estimated"] },
           "source": { "type": "string", "pattern": "\\S" },
-          "uncertainty_px": { "type": "number", "minimum": 0 },
+          "uncertainty_px": { "type": "number", "exclusiveMinimum": 0 },
           "silhouette_path": { "type": "string", "pattern": "\\S" },
           "landmarks": {
             "type": "object",
@@ -182,6 +182,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "convention": { "enum": ["gltf", "blender"], "default": "gltf" },
         "require_uv": { "type": "boolean" },
         "allow_out_of_unit": { "type": "boolean" },
         "allow_overlap": { "type": "boolean" },
@@ -215,7 +216,7 @@
         "trade_tol": { "type": "number", "minimum": 0 }
       }
     },
-    "weights": { "type": "object", "additionalProperties": { "type": "number", "minimum": 0 } }
+    "weights": { "type": "object", "additionalProperties": { "type": "number", "exclusiveMinimum": 0 } }
   },
   "$defs": {
     "vec2": {
