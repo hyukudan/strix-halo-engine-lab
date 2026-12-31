@@ -69,11 +69,21 @@ bool run(const Fixture& fixture, bool direct, bool ring, unsigned depth, unsigne
     }
     const auto stats = cached.stats(), off = plain.stats();
     expect(stats.requests == stats.payload_hits + stats.payload_misses + stats.batch_duplicates, "cache accounting");
-    expect(stats.page_reads == stats.payload_misses, "unique misses must match read count");
+    if (ring) {
+        expect(stats.page_reads > 0U && stats.page_reads <= stats.payload_misses,
+               "ring coalesced reads must be bounded by unique misses");
+    } else {
+        expect(stats.page_reads == stats.payload_misses, "unique misses must match read count");
+    }
     expect(stats.cache_storage_bytes <= budget && stats.cache_capacity > 0, "cache budget");
     expect(stats.cache_entries <= stats.cache_capacity && stats.payload_hits > 0 && stats.batch_duplicates > 0, "cache exercised");
     if (budget < 1000) expect(stats.cache_evictions > 0, "CLOCK eviction exercised");
-    expect(off.cache_capacity == 0 && off.page_reads == off.requests && off.batch_duplicates == 0, "OFF behavior");
+    if (ring) {
+        expect(off.cache_capacity == 0 && off.page_reads > 0U && off.page_reads <= off.requests &&
+               off.batch_duplicates == 0, "OFF behavior (ring)");
+    } else {
+        expect(off.cache_capacity == 0 && off.page_reads == off.requests && off.batch_duplicates == 0, "OFF behavior");
+    }
     expect(stats.output_bytes == off.output_bytes && stats.payload_hit_bytes == stats.payload_hits * 264U, "byte accounting");
     std::vector<std::uint8_t> one(engram_row_bytes);
     for (const auto bad : {EngramRowRequest{3, 0}, EngramRowRequest{0, 120}}) {

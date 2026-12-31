@@ -36,6 +36,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <mutex>
@@ -527,6 +528,12 @@ struct Hy4CudaForward::Impl {
     bool timing = false;
     bool graphs_enabled = true;
     bool whole_graphs_enabled = true;
+    bool engram_wait_stats = false;
+    std::uint64_t engram_whole_steps = 0U;
+    std::uint64_t engram_whole_all_staged = 0U;
+    std::uint64_t engram_whole_split_launches = 0U;
+    std::uint64_t engram_wait_blocked = 0U;
+    double engram_wait_ms_total = 0.0;
     bool short_mla_buckets = false;
     bool mma1_r2_enabled = true;
     bool dfly_lm_head_mma1_enabled = true;
@@ -770,6 +777,7 @@ struct Hy4CudaForward::Impl {
         // 2. Allocate KV + indexer caches and workspace buffers FIRST so Engram PR-3 RAM sizing sees final RSS.
         graphs_enabled = opts.enable_cuda_graphs && ::strix::envcfg::flag("STRIX_HY4_CUDA_GRAPHS", true);
         whole_graphs_enabled = graphs_enabled && ::strix::envcfg::flag("STRIX_HY4_CUDA_WHOLE_GRAPHS", true);
+        engram_wait_stats = ::strix::envcfg::flag("STRIX_HY4_CUDA_ENGRAM_WAIT_STATS", false);
         short_mla_buckets = ::strix::envcfg::flag("STRIX_HY4_CUDA_SHORT_MLA_BUCKETS", false);
         const bool env_mma1_r2 = ::strix::envcfg::flag("STRIX_HY4_CUDA_MMA1_R2", true);
         mma1_r2_enabled = opts.q8_prefill_mma1 && env_mma1_r2;
@@ -837,6 +845,15 @@ struct Hy4CudaForward::Impl {
     ~Impl() {
         (void)cudaSetDevice(opts.loader.device_index);
         stop_engram_worker();
+        if (engram_wait_stats && engram_whole_steps > 0U) {
+            std::fprintf(stderr,
+                         "[hy4_engram_wait] steps=%llu all_staged=%llu split=%llu blocked_waits=%llu wait_ms=%.3f\n",
+                         static_cast<unsigned long long>(engram_whole_steps),
+                         static_cast<unsigned long long>(engram_whole_all_staged),
+                         static_cast<unsigned long long>(engram_whole_split_launches),
+                         static_cast<unsigned long long>(engram_wait_blocked),
+                         engram_wait_ms_total);
+        }
         if (engram_copy_stream) {
             (void)cudaStreamSynchronize(engram_copy_stream);
         }
@@ -3303,7 +3320,8 @@ struct Hy4CudaForward::Impl {
     }
 
     std::size_t wait_engram_ordinal(std::uint32_t slot, double& io_ms) {
-        const auto t_io0 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const bool measure = timing || engram_wait_stats;
+        const auto t_io0 = measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         bool already_ready = false;
         std::size_t total_bytes = 0U;
         std::exception_ptr err;
@@ -3324,8 +3342,14 @@ struct Hy4CudaForward::Impl {
             err = async_engram.error;
         }
         if (err) std::rethrow_exception(err);
-        if (timing) {
-            io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_io0).count();
+        if (measure) {
+            const double elapsed_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_io0).count();
+            if (timing) io_ms += elapsed_ms;
+            if (engram_wait_stats && !already_ready) {
+                ++engram_wait_blocked;
+                engram_wait_ms_total += elapsed_ms;
+            }
         }
         return total_bytes;
     }
@@ -4365,6 +4389,11 @@ struct Hy4CudaForward::Impl {
                 }
             }
             if (all_staged) wait_engram_h2d_on_stream(cur_engram_bank, active_engram_ordinals - 1U);
+            if (engram_wait_stats && engram_on) {
+                ++engram_whole_steps;
+                if (all_staged) ++engram_whole_all_staged;
+                else ++engram_whole_split_launches;
+            }
             auto* wg = whole_trunk_graphs.find_or_create(WholeSpanGraphKey{
                 R, kv_bucket, head_mode, static_cast<std::uint8_t>(engram_on ? cur_engram_bank : 0U),
                 chunk_mma, lm_arith == cc::DenseArith::mma1, use_screened, engram_on, capture_dfly_hidden, all_staged});

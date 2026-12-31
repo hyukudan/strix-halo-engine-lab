@@ -929,7 +929,7 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
             }
             ring_usable_.store(direct_ && ring_ && ring_->fetcher && ring_->fetcher->usable(),
                                std::memory_order_release);
-            page_reads_.fetch_add(fs.rows, std::memory_order_relaxed);
+            page_reads_.fetch_add(fs.reads, std::memory_order_relaxed);
             page_bytes_.fetch_add(fs.read_bytes, std::memory_order_relaxed);
             fetched = true;
         }
