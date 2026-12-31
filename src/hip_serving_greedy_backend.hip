@@ -225,10 +225,12 @@ struct TracedScreenedOutput final : ScreenedOutput {
         if (screened_head) {
             std::fprintf(stderr, "cli_screened_lm_head_stats bits=%u cap=%u steps=%" PRIu64
                          " overflows=%" PRIu64 " fallbacks=%" PRIu64 " samples=%" PRIu64
-                         " count_min=%u count_avg=%.2f count_max=%u\n",
+                         " count_min=%u count_avg=%.2f in_cap_samples=%" PRIu64
+                         " in_cap_avg=%.2f count_max=%u\n",
                          screened_head->plane_bits(), screened_head->kCapacity, stats.steps,
                          stats.overflows, stats.fallbacks, stats.samples,
-                         stats.minimum, stats.average(), stats.maximum);
+                         stats.minimum, stats.average(), stats.in_cap_samples,
+                         stats.in_cap_average(), stats.maximum);
         }
         (void)hipHostFree(state);
     }
@@ -247,8 +249,15 @@ std::unique_ptr<HipScreenedGreedyOutput> HipScreenedGreedyOutput::create(
         serial.io.steps.empty() || serial.io.steps.back().reads.empty() ||
         !resources.model_manifest || !resources.model_weights || !resources.scratch) return {};
     std::unique_ptr<ScreenedOutput> out;
-    if (candidate_stats && !tiered) out = std::make_unique<TracedScreenedOutput>();
-    else out = std::make_unique<ScreenedOutput>();
+    if (candidate_stats && !tiered) {
+        try {
+            out = std::make_unique<TracedScreenedOutput>();
+        } catch (const std::exception&) {
+            return {};
+        }
+    } else {
+        out = std::make_unique<ScreenedOutput>();
+    }
     out->stream = stream;
     out->hw = static_cast<unsigned>(model.hidden_size);
     out->screened_hidden=resolve_execution_buffer(serial.execution_identity,serial.arena,

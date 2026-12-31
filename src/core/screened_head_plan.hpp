@@ -466,6 +466,7 @@ inline LaneOutcome outcome(const State& s, unsigned rows, unsigned capacity) noe
 // without producing a candidate count, so it contributes only to steps and fallbacks.
 struct CandidateStats {
     std::uint64_t steps = 0, fallbacks = 0, overflows = 0, samples = 0, sum = 0;
+    std::uint64_t in_cap_samples = 0, in_cap_sum = 0;
     unsigned minimum = 0, maximum = 0;
 
     void add(const State& state, unsigned capacity) noexcept {
@@ -477,6 +478,9 @@ struct CandidateStats {
         if (state.count > capacity) {
             ++overflows;
             ++fallbacks;
+        } else {
+            ++in_cap_samples;
+            in_cap_sum += state.count;
         }
         if (!samples || state.count < minimum) minimum = state.count;
         maximum = std::max(maximum, state.count);
@@ -486,6 +490,10 @@ struct CandidateStats {
 
     [[nodiscard]] double average() const noexcept {
         return samples ? static_cast<double>(sum) / static_cast<double>(samples) : 0.0;
+    }
+
+    [[nodiscard]] double in_cap_average() const noexcept {
+        return in_cap_samples ? static_cast<double>(in_cap_sum) / static_cast<double>(in_cap_samples) : 0.0;
     }
 };
 
