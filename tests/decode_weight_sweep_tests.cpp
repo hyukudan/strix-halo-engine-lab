@@ -132,6 +132,22 @@ void readahead_case(const strix::decode::ReadaheadGrid& g, const char* name) {
 }
 
 void readahead_checks() {
+    using namespace strix::decode;
+    static_assert(routed_lead_blocks(8, 2, 3072, 12287) == 0);
+    static_assert(routed_lead_blocks(8, 2, 3072, 12288) == 1);
+    static_assert(routed_lead_blocks(8, 2, 3072, 1U << 20) == 16);
+    static_assert(routed_lead_blocks(8, 2, 0, 4096) == 0);
+    for (unsigned offset = 0; offset < 32; ++offset) {
+        for (unsigned words : {0U, 1U, 31U, 32U, 33U, 768U}) {
+            const auto lines = whole_lines(offset, words, 32);
+            check(lines.begin <= lines.end && lines.end <= words, "line interval inside tile");
+            for (unsigned i = 0; i < words; ++i) {
+                const unsigned line = (offset + i) / 32U * 32U;
+                check((i >= lines.begin && i < lines.end) == (line >= offset && line + 32U <= offset + words),
+                      "only complete lines stream");
+            }
+        }
+    }
     using strix::decode::ReadaheadGrid;
     auto grid = [](std::initializer_list<unsigned> tiles, std::initializer_list<unsigned> ks, std::initializer_list<unsigned> planes,
                    unsigned chunks, unsigned tpb) {
