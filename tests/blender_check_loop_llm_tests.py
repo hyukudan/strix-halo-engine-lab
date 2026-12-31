@@ -1,5 +1,6 @@
 """Host-only tests for inference transport and repair scheduling."""
 
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -9,7 +10,7 @@ from unittest.mock import Mock, patch
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools.blender_check import llm, loop, search  # noqa: E402
+from tools.blender_check import llm, loop, run_loop as cli, search  # noqa: E402
 
 FINISH = {"op": "finish", "reason": "target_met"}
 STEP = {"op": "step_controls", "edits": [{"control": "x", "step": 1}]}
@@ -22,6 +23,125 @@ def reply(op=FINISH):
 
 def client(backend=None, mode="json_text", **kwargs):
     return llm.LLMClient(mode, "mock", ["x"], ["contact", "overall"], transport_fn=backend, **kwargs)
+
+
+class LoopCliTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.path = root / "job.json"
+        self.out = root / "result.json"
+        self.glb = root / "input.glb"
+        self.glb.write_bytes(b"input")
+        self.digest = hashlib.sha256(b"input").hexdigest()
+        self.job = {
+            "schema_version": "1.0",
+            "asset": {"path": "input.glb", "format": "glb", "sha256": self.digest.upper()},
+            "frame": {"source_up": "Y", "units": "m", "expected_height_m": [1, 2]},
+            "cameras": [{"id": "front", "position": [0, 0, 2], "target": [0, 0, 0],
+                         "up": [0, 1, 0], "width": 64, "height": 64}],
+            "regions": [{"name": "body", "object_names": ["Mesh"]}],
+            "controls": [{"name": "x", "min": -1, "max": 1, "step": 1}],
+            "limits": {}, "weights": {"fit": 2},
+            "budgets": {"max_turns": 3, "max_evals_per_turn": 4, "timeout_s": 5, "trade_tol": 0.1},
+        }
+
+    def load(self):
+        self.path.write_text(json.dumps(self.job))
+        return cli._load_job(self.path)
+
+    def test_validate_before_building_controls(self):
+        for digest in (self.digest.upper(), self.digest):
+            self.job["asset"]["sha256"] = digest
+            self.assertEqual(self.load()["asset"]["sha256"], self.digest)
+        control = self.job["controls"][0]
+        self.job["controls"] = [dict(control, name=str(i)) for i in range(9)]
+        with self.assertRaisesRegex(ValueError, "at most 8"):
+            self.load()
+        self.job["controls"].pop()
+        self.assertEqual(len(cli._build_specs(self.load())), 8)
+        del self.job["controls"][0]["step"]
+        with self.assertRaisesRegex(ValueError, "step"):
+            self.load()
+
+    def test_valid_job_early_refusal_preserves_previous_history(self):
+        self.load()
+        log = self.out.with_suffix(".jsonl")
+        log.write_text('{"previous":true}\n')
+
+        def check(path, limits):
+            self.glb.write_bytes(b"replaced")
+            self.assertEqual(path.read_bytes(), b"input")
+            return {"ok": True, "sha256": self.digest}
+
+        with (
+            patch.object(cli.worker, "EVAL_AVAILABLE", False),
+            patch.object(cli.worker, "WorkerClient") as worker,
+            patch.object(cli.preflight, "check_glb", side_effect=check) as preflight,
+        ):
+            rc = cli.main(["--job", str(self.path), "--glb", str(self.glb),
+                           "--out", str(self.out), "--attempts-log", str(log)])
+            self.assertEqual(rc, cli.EXIT_ERROR)
+            preflight.assert_called_once()
+            worker.assert_not_called()
+        result = json.loads(self.out.read_text())
+        self.assertEqual(result["reason"], "worker_eval_unavailable")
+        self.assertEqual(result["history"], [])
+        self.assertEqual(log.read_text(), '{"previous":true}\n')
+
+    def test_invalid_job_stops_before_preflight(self):
+        self.job["controls"][0]["step"] = 0
+        self.path.write_text(json.dumps(self.job))
+        with patch.object(cli.preflight, "check_glb") as check:
+            rc = cli.main(["--job", str(self.path), "--glb", str(self.glb), "--out", str(self.out)])
+            self.assertEqual(rc, cli.EXIT_ERROR)
+            check.assert_not_called()
+        self.assertEqual(json.loads(self.out.read_text())["reason"], "invalid_job")
+
+    def invoke(self, op, late=False):
+        self.load()
+        pf = {"ok": True, "sha256": self.digest}
+        now = [0]
+
+        def check(*args, **kwargs):
+            if late:
+                now[0] = 6
+            return 0, {"valid": True, "complete": True, "preflight": pf.copy(), "violations": [],
+                       "summary": {"violation_count": 0, "preflight_ok": True}}, ""
+
+        with (
+            patch.object(cli.worker, "EVAL_AVAILABLE", True),
+            patch.object(cli.worker, "WorkerClient") as worker,
+            patch.object(cli, "find_blender", return_value="blender"),
+            patch.object(cli.preflight, "check_glb", return_value=pf),
+            patch.object(cli, "_GuardedLLMClient", return_value=client(lambda *a, **kw: reply(op))),
+            patch.object(cli, "_run_fresh_check_glb", side_effect=check) as cert,
+            patch.object(cli.time, "monotonic", side_effect=lambda: now[0]),
+            patch.object(loop, "run_loop", wraps=loop.run_loop) as run,
+        ):
+            worker.return_value.call.return_value = {"ok": True, "result": {
+                "eval_available": True, "ok": True, "score": 3, "violations": [],
+                "terms": {"fit": {"value": 3, "basis": "observed"}}}}
+            rc = cli.main(["--job", str(self.path), "--glb", str(self.glb), "--out", str(self.out)])
+            self.assertEqual(rc, cli.EXIT_FAIL)
+            cfg = run.call_args.kwargs["config"]
+            self.assertEqual(cfg.job_budgets, {**self.job["budgets"], "weights": self.job["weights"]})
+            self.assertEqual(cfg.term_tolerances, {"fit": 0.1})
+            self.assertEqual(cert.call_count, int(late))
+        return json.loads(self.out.read_text())
+
+    def test_handoff_and_weighted_score(self):
+        result = self.invoke(dict(FINISH, reason="needs_human"))
+        self.assertEqual(result["status"], "needs_human")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["baseline_score"], 6)
+
+    def test_late_certification_does_not_publish(self):
+        result = self.invoke(FINISH, late=True)
+        self.assertEqual(result["stop_reason"], "deadline")
+        self.assertFalse(result["certified"])
+        self.assertFalse(self.out.with_suffix(".cert.report.json").exists())
 
 
 class TransportTests(unittest.TestCase):

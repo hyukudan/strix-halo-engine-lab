@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 from pathlib import Path, PureWindowsPath
@@ -39,7 +40,7 @@ _REPO_ROOT = _HERE.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from tools.blender_check import llm, loop, preflight, search, worker  # noqa: E402
+from tools.blender_check import job_validation, llm, loop, preflight, search, worker  # noqa: E402
 
 DEFAULT_ENDPOINT = "http://127.0.0.1:8080/v1/chat/completions"
 DEFAULT_MODEL = "default"
@@ -202,21 +203,23 @@ def _validate_paths(paths, root):
 
 
 @contextmanager
-def _atomic_output(path):
+def _atomic_output(path, deadline=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     tmp = Path(stream.name)
     try:
         with stream:
             yield stream
+        if deadline is not None and time.monotonic() >= deadline:
+            raise loop._Exhausted("deadline")
         tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)
 
 
-def write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
+def write_json_atomic(path: Path, payload: Dict[str, Any], *, deadline=None) -> None:
     data = json.dumps(sanitize_json_value(payload), indent=2, sort_keys=True, allow_nan=False)
-    with _atomic_output(path) as stream:
+    with _atomic_output(path, deadline) as stream:
         stream.write((data + "\n").encode("utf-8"))
 
 
@@ -238,34 +241,53 @@ def _snapshot(source, dest, limit):
 
 
 def _load_job(job_path: Path) -> Dict[str, Any]:
-    data = json.loads(job_path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError("job JSON root must be an object")
-    return data
+    job = job_validation._read(job_path, 4 * 1024 * 1024)
+    controls = job.get("controls") if isinstance(job, dict) else None
+    if isinstance(controls, list) and len(controls) > search.MAX_CONTROLS:
+        raise ValueError(f"job.controls allows at most {search.MAX_CONTROLS} controls")
+    job_validation.validate_job(job)
+    asset = job["asset"]
+    if "sha256" in asset:
+        if len(asset["sha256"]) != 64:
+            raise ValueError("job.asset.sha256")
+        asset["sha256"] = asset["sha256"].lower()
+    if any(weight <= 0 for weight in job.get("weights", {}).values()):
+        raise ValueError("job.weights must be positive")
+    return job
 
 
 def _build_specs(job: Dict[str, Any]) -> List[search.ControlSpec]:
-    raw_controls = job.get("controls") or []
-    specs: List[search.ControlSpec] = []
-    for item in raw_controls[: search.MAX_CONTROLS]:
-        if not isinstance(item, dict):
-            continue
-        name = item.get("name")
-        if not isinstance(name, str) or not name:
-            continue
-        min_v = float(item.get("min", -1.0))
-        max_v = float(item.get("max", 1.0))
-        step_v = float(item.get("step", 0.01))
-        init_v = float(item.get("init", 0.0))
-        spec = search.ControlSpec(
-            name=name,
-            min_val=min_v,
-            max_val=max_v,
-            step=step_v if step_v > 0 else 0.01,
-            init_val=init_v,
-        )
-        specs.append(spec)
-    return specs
+    return [
+        search.ControlSpec(name=item["name"], min_val=float(item["min"]),
+                           max_val=float(item["max"]), step=float(item["step"]),
+                           init_val=float(item.get("init", 0.0)))
+        for item in job.get("controls", [])
+    ]
+
+
+def _apply_policy(evaluation, cfg):
+    budgets = cfg.job_budgets
+    weights = budgets.get("weights", {})
+    if not weights and "trade_tol" not in budgets:
+        return evaluation
+    # The loop compares scalar observations. Estimated terms are advisory only.
+    terms = {}
+    for name, term in evaluation.get("terms", {}).items():
+        if isinstance(term, dict):
+            if term.get("basis") == "estimated":
+                continue
+            term = term.get("value")
+        if type(term) not in (int, float) or not math.isfinite(term):
+            raise ValueError("Invalid observed term")
+        terms[name] = term
+    if weights.keys() - terms.keys():
+        raise ValueError("Missing weighted observation")
+    if "trade_tol" in budgets:
+        cfg.term_tolerances.update(dict.fromkeys(terms, budgets["trade_tol"]))
+    result = {**evaluation, "terms": terms}
+    if weights:
+        result["score"] = sum(weights.get(k, 1.0) * terms[k] for k in sorted(terms))
+    return result
 
 
 def _extract_goals(job: Dict[str, Any]) -> List[str]:
@@ -548,7 +570,13 @@ def _run(args, work, cert_report_path, exported_glb_path):
     # 1. Load job specification
     try:
         _snapshot(Path(args.job), job_path, 4 * 1024 * 1024)
-        job = _load_job(job_path)
+        try:
+            job = _load_job(job_path)
+        except ValueError as exc:
+            write_json_atomic(out_path, {"ok": False, "status": "error", "exit_code": EXIT_ERROR,
+                                         "reason": "invalid_job", "error": str(exc), "history": []})
+            print(f"invalid_job: {exc}", file=sys.stderr)
+            return EXIT_ERROR
         digest = None
         if Path(args.glb).is_file():
             digest = _snapshot(Path(args.glb), glb_path, preflight.DEFAULT_LIMITS["max_file_bytes"])
@@ -601,11 +629,12 @@ def _run(args, work, cert_report_path, exported_glb_path):
     goals = _extract_goals(job)
     regions = _extract_regions(job)
 
-    budgets = job.get("budgets") if isinstance(job.get("budgets"), dict) else {}
+    budgets = {**job["budgets"], "weights": job.get("weights", {})}
     min_gain = float(budgets.get("min_gain", 0.01))
     loop_cfg = loop.LoopConfig(
         max_turns=int(args.max_turns),
         min_gain=min_gain,
+        job_budgets=budgets,
         attempts_log_path=history_path,
         job_summary=str(job.get("name", glb_path.name)),
     )
@@ -674,7 +703,7 @@ def _run(args, work, cert_report_path, exported_glb_path):
                     code,
                     f"Worker does not support real eval ({code}: {msg}); refusing silent baseline fallback",
                 )
-            return reply["result"]
+            return _apply_policy(reply["result"], loop_cfg)
 
         def _certify(best_controls: Dict[str, float]) -> Dict[str, Any]:
             controls_unchanged = best_controls == initial_controls
@@ -689,19 +718,30 @@ def _run(args, work, cert_report_path, exported_glb_path):
                 check_job = work / "candidate.json"
                 write_json_atomic(check_job, {**job, "asset": {**job.get("asset", {}),
                                   "path": str(cert_glb), "sha256": digest}})
-            rc, cert_report, cert_err = _run_fresh_check_glb(
-                blender_bin, cert_glb, check_job, timeout_s=max(args.timeout_s * 2, 60.0),
-            )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise loop._Exhausted("deadline")
+            checker_timeout = max(args.timeout_s * 2, 60.0)
+            try:
+                rc, cert_report, cert_err = _run_fresh_check_glb(
+                    blender_bin, cert_glb, check_job, timeout_s=min(remaining, checker_timeout),
+                )
+            except subprocess.TimeoutExpired as exc:
+                if remaining <= checker_timeout:
+                    raise loop._Exhausted("deadline") from exc
+                raise
             viol_count = _validate_report(rc, cert_report, digest)
             certified = rc == 0
             if certified:
+                if time.monotonic() >= deadline:
+                    raise loop._Exhausted("deadline")
                 if not controls_unchanged:
-                    with _atomic_output(exported_glb_path) as dest:
+                    with _atomic_output(exported_glb_path, deadline) as dest:
                         if _copy_bounded(cert_glb, dest, preflight.DEFAULT_LIMITS["max_file_bytes"]) != digest:
                             raise ValueError("Candidate changed after reimport")
                 cert_report["preflight"]["path"] = args.glb if controls_unchanged else str(exported_glb_path)
                 cert_report["controls"] = best_controls
-                write_json_atomic(cert_report_path, cert_report)
+                write_json_atomic(cert_report_path, cert_report, deadline=deadline)
             return {
                 "certified": certified,
                 "exit_code": rc,
@@ -714,6 +754,8 @@ def _run(args, work, cert_report_path, exported_glb_path):
                 "stderr": cert_err if rc != 0 else "",
             }
 
+        # Mirror the ledger cap just before it starts, conservatively including setup.
+        deadline = time.monotonic() + min(loop_cfg.timeout_s, budgets.get("timeout_s", loop_cfg.timeout_s))
         result = loop.run_loop(
             specs=specs,
             initial_controls=initial_controls,
@@ -747,7 +789,7 @@ def _run(args, work, cert_report_path, exported_glb_path):
     exit_code = EXIT_PASS if passed else EXIT_FAIL
     final_payload: Dict[str, Any] = {
         "ok": passed,
-        "status": "pass" if passed else "fail",
+        "status": "needs_human" if result.status == "needs_human" else ("pass" if passed else "fail"),
         "exit_code": exit_code,
         "glb": args.glb,
         "job": args.job,
