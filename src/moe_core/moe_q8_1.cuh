@@ -404,36 +404,57 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
     const unsigned nblocks = latent >> 5;
     const unsigned n_groups_64 = latent >> 6;
 
-    // Short rows have at most one block per lane. Carry raw words across the
-    // reduction and store so alignment never stalls before warp_sum32.
+    // ReadAhead is admitted only for one block per lane. Prime once, then
+    // reuse the same mask words and raw block after their last use.
     B17LaneReader::RawBlock pending{};
-    bool ready = false;
+    std::uint64_t masks[2]{};
+    auto fetch = [&](unsigned id) {
+        if (lane < nblocks)
+            pending = B17LaneReader::expert_row(up_exps, id, r, inter, nblocks, experts).read_raw(lane);
+    };
+    if constexpr (ReadAhead) {
+        masks[0] = d_uniq_mask[2U * blockIdx.y];
+        masks[1] = d_uniq_mask[2U * blockIdx.y + 1U];
+        if (masks[0] || masks[1]) fetch(d_uniq_eid[blockIdx.y]);
+    }
     for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
-        const unsigned eid = d_uniq_eid[u];
+        unsigned eid = 0;
+        if constexpr (!ReadAhead) eid = d_uniq_eid[u];
         unsigned slots[MAX_T];
         unsigned toks[MAX_T];
         float sums[MAX_T]{};
         int ns = 0;
 #pragma unroll
         for (int word = 0; word < 2; ++word) {
-            std::uint64_t mask = d_uniq_mask[u * 2U + unsigned(word)];
+            std::uint64_t mask = ReadAhead ? masks[word] : d_uniq_mask[u * 2U + unsigned(word)];
             while (mask && ns < MAX_T) {
                 const int s = (word << 6) + (__ffsll(static_cast<long long>(mask)) - 1);
                 slots[ns] = unsigned(s);
-                toks[ns] = unsigned(s) / top_k;
+                if constexpr (!ReadAhead) toks[ns] = unsigned(s) / top_k;
                 ++ns;
                 mask &= (mask - 1ULL);
             }
         }
-        if (ns == 0) {
-            if constexpr (ReadAhead) ready = false;
+        // Issue uniform metadata before the dot. No mask load may queue
+        // behind the weight read at the end of this iteration.
+        unsigned next = 0;
+        if constexpr (ReadAhead) {
+            next = u + gridDim.y;
+            if (next < uniq_count) {
+                eid = d_uniq_eid[next];
+                masks[0] = d_uniq_mask[2U * next];
+                masks[1] = d_uniq_mask[2U * next + 1U];
+            }
+        } else if (ns == 0) {
             continue;
         }
 
-        auto reader = B17LaneReader::expert_row(up_exps, eid, r, inter, nblocks, experts);
-        for (unsigned b = lane; b < nblocks; b += 32U) {
+        B17LaneReader reader{};
+        if constexpr (!ReadAhead)
+            reader = B17LaneReader::expert_row(up_exps, eid, r, inter, nblocks, experts);
+        for (unsigned b = ns ? lane : nblocks; b < nblocks; b += 32U) {
             const unsigned grp64 = b >> 1U;
-            const auto [e8m0, w0, w1, w2, w3] = ReadAhead && ready
+            const auto [e8m0, w0, w1, w2, w3] = ReadAhead
                 ? B17LaneReader::decode_raw(pending)
                 : reader.take(b);
             const float d_w = e8m0_to_f32(e8m0) * 0.5f;
@@ -453,7 +474,9 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
 #endif
             for (int t = 0; t < MAX_T; ++t) {
                 if (t >= ns) break;
-                const uint4 *x4 = reinterpret_cast<const uint4 *>(qz_b + size_t(toks[t]) * latent);
+                // Short rows use each token once. Avoid a second live array.
+                const unsigned tok = ReadAhead ? slots[t] / top_k : toks[t];
+                const uint4 *x4 = reinterpret_cast<const uint4 *>(qz_b + size_t(tok) * latent);
                 const uint4 x0 = __ldg(x4 + x4_off);
                 const uint4 x1 = __ldg(x4 + x4_off + 1U);
                 std::int32_t a0 = dot4_i8(wl0, static_cast<std::int32_t>(x0.x), 0);
@@ -464,21 +487,16 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
                 a1 = dot4_i8(wh2, static_cast<std::int32_t>(x1.z), a1);
                 a0 = dot4_i8(wl3, static_cast<std::int32_t>(x0.w), a0);
                 a1 = dot4_i8(wh3, static_cast<std::int32_t>(x1.w), a1);
-                const float d_x = __ldg(sz_b + size_t(toks[t]) * n_groups_64 + grp64);
+                const float d_x = __ldg(sz_b + size_t(tok) * n_groups_64 + grp64);
                 sums[t] = fmaf(d_w * d_x, static_cast<float>(a0 + a1), sums[t]);
             }
-            // The transpose launcher admits at most one block per lane.
+            // The transpose and read-ahead launchers admit at most one block per lane.
             // Drop the loop backedge so sums need no loop-carried registers.
-            if constexpr (Transpose) break;
+            if constexpr (Transpose || ReadAhead) break;
         }
         if constexpr (ReadAhead) {
-            const unsigned next = u + gridDim.y;
-            if (next < uniq_count && lane < nblocks) {
-                const auto ahead = B17LaneReader::expert_row(
-                    up_exps, d_uniq_eid[next], r, inter, nblocks, experts);
-                pending = ahead.read_raw(lane);
-                ready = true;
-            }
+            if (next < uniq_count && (masks[0] || masks[1])) fetch(eid);
+            if (ns == 0) continue;
         }
         if constexpr (Transpose) {
             store_b17_w1_transposed<RPB>(sums, slots, ns, d_act_orig, inter, clamp);
