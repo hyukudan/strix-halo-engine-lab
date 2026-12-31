@@ -976,7 +976,7 @@ __global__ void q8_0_split_pack_kernel(const std::uint8_t* __restrict__ raw_weig
 }
 
 template <unsigned BM, unsigned BN, unsigned Stages>
-constexpr std::size_t split_smem_bytes() noexcept {
+__host__ __device__ constexpr std::size_t split_smem_bytes() noexcept {
     // s_x: Stages * BM * 64B + s_w: Stages * BN * 64B + s_xd: Stages * BM * 8B + s_ws: Stages * BN * 4B
     return static_cast<std::size_t>(Stages) *
            (static_cast<std::size_t>(BM) * 64ULL + static_cast<std::size_t>(BN) * 64ULL +
