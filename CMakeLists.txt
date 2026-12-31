@@ -1216,6 +1216,12 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-qsa-index-rb8-host-tests)
     add_test(NAME strix-qsa-index-rb8-host-tests COMMAND strix-qsa-index-rb8-host-tests)
 
+    add_executable(strix-usb4-link-speed-tests tests/usb4_link_speed_tests.cpp)
+    target_include_directories(strix-usb4-link-speed-tests PRIVATE include)
+    target_compile_features(strix-usb4-link-speed-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-usb4-link-speed-tests)
+    add_test(NAME strix-usb4-link-speed-tests COMMAND strix-usb4-link-speed-tests)
+
     add_executable(strix-dist-transport-spec-tests tests/dist_transport_spec_tests.cpp)
     target_include_directories(strix-dist-transport-spec-tests PRIVATE include)
     target_compile_features(strix-dist-transport-spec-tests PRIVATE cxx_std_20)

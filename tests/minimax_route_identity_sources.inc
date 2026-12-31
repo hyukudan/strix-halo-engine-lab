@@ -45,7 +45,7 @@
 // Refreshed CMakeLists.txt (added standalone strix-f16-dense-tall-smallm-plan-tests) and src/moe_core/decode_schedule.hpp (unconditional #include <cstdint>), and added src/moe_core/grouped_mxfp4_dispatch.hpp (nemochonk HIP MXFP4 dispatch, not selected by MiniMax); no MiniMax selector changed.
 // Refreshed 6 receipts after shared-expert-partition test target (CMakeLists.txt), packed decode join split-row overlap (engine_decode.hip, pair_exchange_adapter{,_hip}.hpp), and opt-in lockstep int8_g256/16-row support (hip_moe_lockstep{,_a8}.inc); no MiniMax route selection identity changed.
 // Refreshed CMakeLists.txt receipt after adding include directory to strix-host-lane-tests (byte_budget.hpp includes strix/env_flags.hpp); no MiniMax selector changed.
-{"CMakeLists.txt", 0x74bcf41d104c6653ULL},
+{"CMakeLists.txt", 0xfcd49d0336f65eadULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x4584ce6cc0db9ee4ULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},

@@ -5,6 +5,7 @@
 #include "strix/dist/communicator.hpp"
 #include "strix/dist/deadline.hpp"
 #include "dist/usb4_sysfs.hpp"
+#include "strix/dist/usb4_link_speed.hpp"
 #include "strix/serve/json.hpp"
 
 #if defined(_WIN32)
@@ -2468,6 +2469,7 @@ bool usb4_integrity_fault_pending(Transport& transport) {
 std::unique_ptr<Transport> usb4_host(const std::vector<std::string>& devices, const std::vector<std::uint32_t>& weights) {
     if (devices.empty() || devices.size() > max_streams) fail("usb4 host transport takes one to eight stream devices");
     if (!weights.empty() && weights.size() != devices.size()) fail("usb4 host transport: one weight per device");
+    usb4::warn_link_speeds(Usb4AutoOptions{}.sysfs);
     Usb4Streams streams{std::vector<int>(devices.size(), -1)};
     for (std::size_t k = 0; k < devices.size(); ++k) {
         // Non-blocking open: a stream whose link is down fails at once (ENXIO) instead of waiting for it.
@@ -2485,6 +2487,7 @@ std::unique_ptr<Transport> usb4_host_descriptors(std::vector<int> fds, std::vect
 }
 
 std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4Topology* topology) {
+    usb4::warn_link_speeds(options.sysfs);
     if (options.peer == unspecified_peer && options.rank > 1U) fail("usb4 pairing: rank must be 0 or 1");
     if (options.rank == unspecified_peer || options.peer_rank() == options.rank) fail("usb4 pairing: invalid link ranks");
     Usb4Topology topo;
