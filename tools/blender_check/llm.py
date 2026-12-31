@@ -414,7 +414,10 @@ def _failure_severity(item: Dict[str, Any]) -> float:
             return abs(measured - bound) / (abs(bound) or 1)
         if number(limit):
             delta = measured - limit
-            if item.get("code") == "inverted_shell" or item.get("direction") == "min":
+            # Frame and silhouette checks emit minimums without a direction tag.
+            if item.get("direction") == "min" or item.get("code") in (
+                "inverted_shell", "silhouette_iou", "axis_up_mismatch", "axis_forward_mismatch", "axis_dot",
+            ):
                 delta = -delta
             return max(0, delta) / (abs(limit) or 1)
     for key in ("normalized_excess", "excess", "severity", "depth_mm", "error_px", "count"):
