@@ -1194,11 +1194,17 @@ bool moe_experts_tu::wave_rows_ahead_enabled() {
 namespace {
 using moe_experts_tu::wave_rows_ahead_enabled;
 
+bool wave_rows_fused_ahead_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_MOE_WAVE_FUSED_AHEAD", false, EnvFlagMatch::exact);
+    return enabled && wave_rows_ahead_enabled();
+}
+
 // Fused gate/up + activation (WaveLeaf::fused_activation, hip_moe_wave_rows.inc): Q4_K gate, one row per wave, whole
-// 256-feature chunks, no Dot2 / H32 staging; the opt-in loads-ahead trait keeps its own gate/up launch in front of it.
+// 256-feature chunks, no Dot2 / H32 staging; pairing with loads-ahead requires explicit opt-in.
 // Same bits as gate/up followed by batched_routed_activation_kernel; the down kernel reads the same slot layout.
 bool wave_rows_fused_activation(WeightKind gate_kind, std::uint32_t input_width, bool pair, bool dot2) {
-    return gate_kind == WeightKind::q4_k && input_width % 256U == 0U && !pair && !dot2 && !wave_rows_ahead_enabled();
+    return gate_kind == WeightKind::q4_k && input_width % 256U == 0U && !pair && !dot2 &&
+        (!wave_rows_ahead_enabled() || wave_rows_fused_ahead_enabled());
 }
 
 // One wave per selected slot, one block per output. Only whole K blocks use the raw decoder.
@@ -1256,10 +1262,14 @@ void launch_wave_rows_gate_up_impl(WeightKind kind, const Input* input, const st
     bool dot2, bool fused_activation) {
     const std::uint32_t rows_per_block = pair && !dot2 ? 16U : 8U;  // eight waves per block, one or two rows per wave
     if (fused_activation) {  // wave_rows_fused_activation admitted it; the slots then hold the activation already
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_gate_up_kernel<1U, Input, WeightKind::q4_k, false, kWaveLeafFusedActivation, Scatter>),
-            dim3((output_width + 7U) / 8U, top_k), dim3(kThreads), 0, hip_execution_stream(), input, routes,
-            reinterpret_cast<const void*>(gate.address), reinterpret_cast<const void*>(up.address),
-            input_width, output_width, experts, slots, status);
+        auto launch = [&]<WaveLeaf Leaf>() {
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_gate_up_kernel<1U, Input, WeightKind::q4_k, false, Leaf, Scatter>),
+                dim3((output_width + 7U) / 8U, top_k), dim3(kThreads), 0, hip_execution_stream(), input, routes,
+                reinterpret_cast<const void*>(gate.address), reinterpret_cast<const void*>(up.address),
+                input_width, output_width, experts, slots, status);
+        };
+        if (wave_rows_fused_ahead_enabled()) launch.template operator()<kWaveLeafFusedAhead>();
+        else launch.template operator()<kWaveLeafFusedActivation>();
         check_hip(hipGetLastError(), "HIP fused wave-row routed-expert gate/up activation launch");
         return;
     }
