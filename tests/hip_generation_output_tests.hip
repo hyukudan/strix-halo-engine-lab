@@ -79,6 +79,26 @@ struct Fixture {
         require(result == image, "logits changed or source guards damaged");
     }
 };
+void joined_producer() {
+    Fixture fixture(2);
+    fixture.upload({1.0F, 2.0F});
+    strix::HipGreedyOutput output(2, fixture.scratch, fixture.allocation, fixture.guard);
+    Allocation status(fixture.guard, 8U);
+    const auto address = reinterpret_cast<std::uintptr_t>(status.pointer);
+    hipStream_t producer = nullptr;
+    check(hipStreamCreateWithFlags(&producer, hipStreamNonBlocking), "create producer");
+    check(hipMemsetAsync(status.pointer, 0, status.bytes, producer), "clear status");
+    require(output.select_after(fixture.view, 2, 0, 1, producer, address) == 1, "joined selection mismatch");
+    check(hipMemsetAsync(reinterpret_cast<void*>(fixture.view.address), 0, 8U, producer), "queue tied logits");
+    require(output.select_after(fixture.view, 2, 1, 2, producer, 0) == 0, "joined producer logits stale");
+    // Legacy domain and error bit one. A valid reply cannot hide a producer failure.
+    check(hipMemsetAsync(status.pointer, 1, 1U, producer), "set domain");
+    check(hipMemsetAsync(reinterpret_cast<void*>(address + 4U), 1, 1U, producer), "set error");
+    rejected([&] { (void)output.select_after(fixture.view, 2, 2, 3, producer, address); });
+    require(output.failed() && output.stats().completed == 2 && output.stats().stream_completions == 3,
+            "joined status failure accepted or completion count differs");
+    check(hipStreamDestroy(producer), "destroy producer");
+}
 void finite_family(std::uint32_t n) {
     Fixture fixture(n);
     strix::HipGreedyOutput output(n, fixture.scratch, fixture.allocation, fixture.guard);
@@ -107,7 +127,8 @@ void finite_family(std::uint32_t n) {
         fixture.readonly_and_guards();
     }
     const auto before = output.stats();
-    require(output.scratch_bytes() == 16ULL * ((static_cast<std::uint64_t>(n) + 255ULL) / 256ULL) + 64ULL,
+    require(output.scratch_bytes() == 16ULL * ((static_cast<std::uint64_t>(n) + 255ULL) / 256ULL) + 64ULL +
+            (strix::single_drain_greedy() ? 8ULL : 0ULL),
             "retained pool payload must include device and pinned host replies");
     require(before.completed == 8 && before.pool_allocations == 3 && before.reduction_kernel_submissions == 16 &&
             before.result_d2h_bytes == 256 && before.poison_h2d_bytes == 32 && before.stream_completions == 8,
@@ -352,6 +373,7 @@ int main() try {
         rejected([&] { strix::HipGreedyOutput invalid(1, fixture.scratch, {}, fixture.guard); });
         rejected([&] { strix::HipGreedyOutput invalid(1, fixture.scratch, fixture.allocation, {}); });
     }
+    if (strix::single_drain_greedy()) joined_producer();
     repeats(); nonfinite(); host_fault_boundaries(); first_call_stale_reply(); all_nan_and_retained_owner(); queued_rows(); indexed_candidates();
     top2_planted_rows();
     std::cout << "GPU greedy exact first-max/finite/owners/repeats fixtures passed\n";

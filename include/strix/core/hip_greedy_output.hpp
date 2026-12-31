@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/execution_memory.hpp"
+#include "strix/env_flags.hpp"
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -8,6 +9,12 @@
 
 namespace strix {
 class HipSetupQuiescenceGuard;
+
+// Fixed for the process so payload planning and owner allocation agree.
+inline bool single_drain_greedy() {
+    static const bool enabled = envcfg::flag("STRIX_SINGLE_DRAIN_GREEDY", false);
+    return enabled;
+}
 
 inline constexpr std::string_view gpu_greedy_output_identity =
     "gpu-greedy-firstmax-finite-v1";
@@ -53,6 +60,11 @@ public:
     // Position is the consumed INPUT position, not the predicted token position.
     [[nodiscard]] std::uint32_t select(const ExecutionBufferAddress& logits,
         std::uint32_t vocabulary_size, std::uint64_t position, std::uint64_t epoch);
+    // Instead of host-completing the producer, join its stream by event.
+    // Optional device status must remain live through this synchronous call.
+    [[nodiscard]] std::uint32_t select_after(const ExecutionBufferAddress& logits,
+        std::uint32_t vocabulary_size, std::uint64_t position, std::uint64_t epoch,
+        void* producer, std::uintptr_t device_status);
     // Split form for independently retained rows: submit all owners first, then
     // complete all before publishing any token. The caller keeps every logits
     // allocation immutable until its completion. Each owner allows one pending

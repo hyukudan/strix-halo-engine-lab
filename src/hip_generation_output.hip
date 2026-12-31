@@ -156,6 +156,8 @@ struct HipGreedyOutput::Impl {
     Partial* partials = nullptr;
     Reply* device_reply = nullptr;
     Reply* host_reply = nullptr;
+    hipEvent_t producer_ready = nullptr;
+    DeferredMoeFirstError* host_status = nullptr;
     ExecutionBufferAddress binding{};
     HipGreedyOutputStats counters{};
     std::uint64_t last_epoch = 0;
@@ -166,7 +168,8 @@ struct HipGreedyOutput::Impl {
          std::shared_ptr<const HipSetupQuiescenceGuard> setup)
         : vocabulary(vocab), scratch(arena), execution_identity(arena.execution_identity),
           partial_count(vocab ? (vocab - 1U) / threads + 1U : 0),
-          partial_bytes(HipGreedyOutput::required_scratch_bytes(vocab) - 2U * sizeof(Reply)),
+          partial_bytes(HipGreedyOutput::required_scratch_bytes(vocab) - 2U * sizeof(Reply)
+                        - (single_drain_greedy() ? sizeof(DeferredMoeFirstError) : 0U)),
           source_owner(std::move(owner)), guard(std::move(setup)) {
         require(vocabulary && execution_identity && source_owner && guard,
                 "GPU greedy output requires fixed vocabulary, identity and actual retained owners");
@@ -190,7 +193,12 @@ struct HipGreedyOutput::Impl {
 #if defined(STRIX_BUILD_GREEDY_OUTPUT_DIAGNOSTIC)
             diagnostic_boundary(HipGreedyOutputDiagnosticFault::pinned_allocation);
 #endif
-            hip_check(hipHostMalloc(reinterpret_cast<void**>(&host_reply), sizeof(Reply)), "allocate greedy pinned result");
+            const auto pinned_bytes = sizeof(Reply) + (single_drain_greedy() ? sizeof(DeferredMoeFirstError) : 0U);
+            hip_check(hipHostMalloc(reinterpret_cast<void**>(&host_reply), pinned_bytes), "allocate greedy pinned result");
+            if (single_drain_greedy()) {
+                host_status = reinterpret_cast<DeferredMoeFirstError*>(host_reply + 1);
+                hip_check(hipEventCreateWithFlags(&producer_ready, hipEventDisableTiming), "create greedy producer event");
+            }
             ++counters.pool_allocations;
             // Poison the retained device reply ONCE with the never-admitted epoch
             // (greedy_reply_contract.hpp). Later calls need no per-call device poison.
@@ -205,6 +213,7 @@ struct HipGreedyOutput::Impl {
         // unwinding pinned host staging/source owners. Also handles partial setup.
         guard->recover_or_fail_stop(); pending = false;
         const auto release = [](hipError_t e) { if (e != hipSuccess) std::_Exit(3); };
+        if (producer_ready) { release(hipEventDestroy(producer_ready)); producer_ready = nullptr; }
         if (host_reply) { release(hipHostFree(host_reply)); host_reply = nullptr; }
         if (device_reply) { release(hipFree(device_reply)); device_reply = nullptr; }
         if (partials) { release(hipFree(partials)); partials = nullptr; }
@@ -231,7 +240,8 @@ struct HipGreedyOutput::Impl {
         last_epoch = epoch;
     }
     void submit(const ExecutionBufferAddress& input, std::uint32_t vocab,
-                std::uint64_t position, std::uint64_t epoch) {
+                std::uint64_t position, std::uint64_t epoch,
+                hipStream_t producer = nullptr, std::uintptr_t device_status = 0) {
         admit(input, vocab, epoch);
         require(counters.calls < std::numeric_limits<std::uint64_t>::max() / 64U,
                 "GPU greedy counters exhausted");
@@ -240,6 +250,15 @@ struct HipGreedyOutput::Impl {
         pending = true;
         try {
             hip_check(hipPeekAtLastError(), "GPU greedy preexisting HIP error");
+            if (producer) {
+                if (device_status) {
+                    *host_status = {UINT32_MAX, UINT32_MAX};
+                    hip_check(hipMemcpyAsync(host_status, reinterpret_cast<const void*>(device_status),
+                        sizeof(*host_status), hipMemcpyDeviceToHost, producer), "read greedy producer status");
+                }
+                hip_check(hipEventRecord(producer_ready, producer), "record greedy producer completion");
+                hip_check(hipStreamWaitEvent(stream, producer_ready, 0), "join greedy producer");
+            }
             // No per-call device poison: the device slot holds either the allocation
             // poison or an earlier call's reply, and both carry a smaller epoch, so an
             // omitted stage cannot pass current-call checks (greedy_reply_contract.hpp).
@@ -281,7 +300,7 @@ struct HipGreedyOutput::Impl {
             throw;
         }
     }
-    HipGreedyRowsReply complete_checked(bool require_finite) {
+    HipGreedyRowsReply complete_checked(bool require_finite, bool check_status = false) {
         require(!broken && pending, "GPU greedy owner has no completable pending request");
         const auto epoch = last_epoch;
         const auto position = pending_position;
@@ -299,6 +318,7 @@ struct HipGreedyOutput::Impl {
 #endif
             guard->require_original();
             pending = false;
+            if (check_status) check_deferred_moe_status(*host_status);
             require(greedy_reply::current(*host_reply, epoch, position, execution_identity), "stale GPU greedy result");
             if (require_finite)
                 require(host_reply->status == 0 && host_reply->token < vocabulary,
@@ -327,6 +347,13 @@ std::uint32_t HipGreedyOutput::select(const ExecutionBufferAddress& input,
     std::uint32_t vocab, std::uint64_t position, std::uint64_t epoch) {
     impl_->submit(input, vocab, position, epoch);
     return impl_->complete();
+}
+std::uint32_t HipGreedyOutput::select_after(const ExecutionBufferAddress& input,
+    std::uint32_t vocab, std::uint64_t position, std::uint64_t epoch,
+    void* producer, std::uintptr_t device_status) {
+    require(producer && impl_->producer_ready, "single-drain greedy requires an enabled owner and producer stream");
+    impl_->submit(input, vocab, position, epoch, static_cast<hipStream_t>(producer), device_status);
+    return impl_->complete_checked(true, device_status != 0).token;
 }
 void HipGreedyOutput::submit(const ExecutionBufferAddress& input,
     std::uint32_t vocab, std::uint64_t position, std::uint64_t epoch) {

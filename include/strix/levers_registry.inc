@@ -2614,6 +2614,7 @@
 {"STRIX_SHARED_DETACH", "flag", "on", "unclassified", ""},
 {"STRIX_SHARED_FUSED_GATEUP", "flag", "on", "unclassified", ""},
 {"STRIX_SHARED_Q8_HOIST", "flag", "on", "unclassified", ""},
+{"STRIX_SINGLE_DRAIN_GREEDY", "flag", "off", "exact", "docs/engine/decode/gpu-greedy-output.md"},
 {"STRIX_SOT_CONTRACT_HEADROOM_PCT", "number", "site", "unclassified", ""},
 {"STRIX_SOT_MAX_SECTIONS", "number", "site", "unclassified", ""},
 {"STRIX_SOT_MAX_SHELL_BYTES", "number", "site", "unclassified", ""},
