@@ -1218,15 +1218,32 @@ void q8_0_split_a8_gemm_kernel(
             }
         }
         __syncthreads();
-        for (unsigned i = t; i < BM * BN; i += kThreads) {
-            const unsigned row = r0 + i / BN;
-            const unsigned col = o0 + i % BN;
-            if (row >= rows || col >= count) continue;
-            const std::size_t idx = static_cast<std::size_t>(row) * count + col;
-            const float v = __uint_as_float(static_cast<unsigned>(tile[tile_index(i / BN, i % BN)]) << 16U);
-            const float val = ::strix::ops::glu::sigmoid_gate<::strix::ops::glu::DeclaredExp,
-                ::strix::ops::glu::Round::bf16>(v, gated.gate[idx]);
-            detail::store_a8_group(val, gated.codes, gated.deltas, nullptr, idx / 32U, lane);
+        // Stage four independent groups before the first sigmoid and warp reduction.
+        constexpr unsigned kGroups = 4U;
+        for (unsigned base = t; base < BM * BN; base += kGroups * kThreads) {
+            bool valid[kGroups];
+            std::size_t idx[kGroups];
+            float gate[kGroups];
+            std::uint16_t bits[kGroups];
+#pragma unroll
+            for (unsigned j = 0; j < kGroups; ++j) {
+                const unsigned i = base + j * kThreads;
+                const unsigned row = r0 + i / BN;
+                const unsigned col = o0 + i % BN;
+                valid[j] = i < BM * BN && row < rows && col < count;
+                if (!valid[j]) continue;
+                idx[j] = static_cast<std::size_t>(row) * count + col;
+                gate[j] = gated.gate[idx[j]];
+                bits[j] = tile[tile_index(i / BN, i % BN)];
+            }
+#pragma unroll
+            for (unsigned j = 0; j < kGroups; ++j) {
+                if (!valid[j]) continue;
+                const float v = __uint_as_float(static_cast<unsigned>(bits[j]) << 16U);
+                const float val = ::strix::ops::glu::sigmoid_gate<::strix::ops::glu::DeclaredExp,
+                    ::strix::ops::glu::Round::bf16>(v, gate[j]);
+                detail::store_a8_group(val, gated.codes, gated.deltas, nullptr, idx[j] / 32U, lane);
+            }
         }
     } else if constexpr (MultiOut) {
         store_q8_epilogue_multi<kMTiles, kNTiles, kWarpM, kWarpN, RoundBf16>(
