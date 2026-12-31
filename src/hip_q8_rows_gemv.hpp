@@ -325,6 +325,10 @@ inline unsigned compute_units() {
 // block's copy of the rows; otherwise direct loads win.
 template <class Site> std::uint32_t staged_bytes(const Site& site) {
     const auto bytes = static_cast<std::uint64_t>(Site::rows) * site.width * sizeof(typename Site::Input);
+    if constexpr (requires { Site::stage_single_row; }) {
+        static_assert(Site::stage_single_row && Site::rows == 1U && sizeof(typename Site::Input) == 2U);
+        return bytes <= kStageBytes ? static_cast<std::uint32_t>(bytes) : 0U;
+    }
     const auto weights = static_cast<std::uint64_t>(site.outputs) * (site.width / 32U) * 34U;
     return Site::rows >= 4U && bytes <= kStageBytes && weights >= 8U * bytes * compute_units() ? static_cast<std::uint32_t>(bytes) : 0U;
 }
@@ -2497,7 +2501,13 @@ void launch_resident_q8_rows(const Site& site, const std::array<std::uintptr_t, 
             if (packed.packed_segments) {
                 if (quantized) launch_dense_a8_quantized(packed, *quantized, stream);
                 else if (a8) launch_dense_a8(packed, stream, false);
-                else launch_planes4_rows(packed, stream);
+                else if constexpr (requires { Site::stage_single_row; }) {
+                    constexpr auto kernel = project_rows_kernel<RowsPlanes4Site<Site>, outs_of<Site, true>(), true>;
+                    const auto bytes = staged_bytes(packed);
+                    const auto groups = (site.outputs + kWaves - 1U) / kWaves;
+                    const auto blocks = std::min(groups, resident_blocks<kernel, kThreads>(bytes));
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(blocks), dim3(kThreads), bytes, stream, packed);
+                } else launch_planes4_rows(packed, stream);
                 return;
             }
         }

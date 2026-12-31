@@ -34,4 +34,11 @@ inline constexpr std::uint32_t kR1InputRowsWidthQuantum = 256U;
         (query.allow_qkv_z || (query.q8_0[2] && query.q8_0[3]));
 }
 
+// The staged kernel copies whole 16-byte vectors into one block-local BF16 row.
+[[nodiscard]] constexpr bool r1_stage_input(std::uint32_t hidden, std::uintptr_t input,
+    std::uint32_t capacity_bytes, bool graph_capture) noexcept {
+    return !graph_capture && input && input % 16U == 0U && hidden && hidden % kR1InputRowsWidthQuantum == 0U &&
+        hidden <= capacity_bytes / sizeof(std::uint16_t);
+}
+
 }  // namespace strix::gdn
