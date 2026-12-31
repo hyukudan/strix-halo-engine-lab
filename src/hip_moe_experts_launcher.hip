@@ -2615,11 +2615,12 @@ PreparedMoeExperts prepare_moe_experts(
         check_hip(hipStreamIsCapturing(scope->stream,&capture),"query A8 down capture status");
         if (capture != hipStreamCaptureStatusNone)
             throw std::invalid_argument("A8 down rejects stream capture");
-        if (!context.layer || *context.layer >= kA8DownContentLayers || !context.resources ||
+        if (!context.layer || (!config.uniform_q51.layers && *context.layer >= kA8DownContentLayers) || !context.resources ||
             !context.resources->model_weights || context.resources->distributed_stage)
             throw std::invalid_argument("A8 down requires canonical unpartitioned model resources");
-        // This applies to every layer, including the literal Q5_K fallback.
-        moe_q4k_a8::validate_a8_down_content(context.resources->model_weights->model_content_identity);
+        const auto& content = context.resources->model_weights->model_content_identity;
+        if (config.uniform_q51.layers) config.uniform_q51.validate_layer(content, *context.layer);
+        else moe_q4k_a8::validate_a8_down_content(content);
     }
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
     // A row of a retained union reuses the ordinary tensor/range preflight.
@@ -2729,7 +2730,13 @@ PreparedMoeExperts prepare_moe_experts(
         "routed down");
 
     if (config.a8_down_q51 || config.a8_down_q80) {
-        weight::hip::gsq_prepare_a8_down(tensors, *context.layer, moe_q4k_a8::q20_a8_enabled());
+        if (config.uniform_q51.layers) {
+            if (tensors.fused_gate_up || tensors.gate.manifest->ggml_type != 12U ||
+                tensors.up.manifest->ggml_type != 12U || tensors.down.manifest->ggml_type != 7U)
+                throw std::invalid_argument("uniform A8 down layer differs from Q4_K/Q5_1 admission");
+        } else {
+            weight::hip::gsq_prepare_a8_down(tensors, *context.layer, moe_q4k_a8::q20_a8_enabled());
+        }
     }
 
     if (config.deferred_moe_status) {

@@ -41,6 +41,7 @@ struct HipMoeExpertsLauncherConfig {
     std::shared_ptr<const HipSetupQuiescenceGuard> q4k_a8_quiescence;
     std::shared_ptr<moe_q4k_a8::RuntimeDispatchStats> q4k_a8_stats;
     // Explicit experimental arithmetic; defaults retain every original path.
+    moe_q4k_a8::UniformQ51Binding uniform_q51{};
     bool a8_down_q51 = false;
     bool a8_down_q80 = false;
     bool q5k_a8g32_gate_up = false;

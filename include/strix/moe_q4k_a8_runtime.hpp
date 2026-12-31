@@ -4,6 +4,7 @@
 #include "strix/model_runtime_binding.hpp"
 #include <cstdint>
 #include <atomic>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
@@ -110,6 +111,21 @@ void validate_slot_parallel_manifest(
 void validate_a8_down_manifest(const ModelContract&, const RuntimeLayerClassification&,
     bool a8_down_q51, bool a8_down_q80);
 void validate_a8_down_content(const ModelContentIdentity&);
+
+// An explicitly admitted uniform pack is pinned to the file checked at load.
+struct UniformQ51Binding {
+    ModelContentIdentity content{};
+    std::uint32_t layers = 0;
+    void validate_layer(const ModelContentIdentity& actual, std::uint32_t layer) const {
+        if (!content.valid() || content != actual || layer >= layers)
+            throw std::invalid_argument("uniform Q5_1 A8 down content or layer mismatch");
+    }
+};
+inline void validate_uniform_q51(const ModelContract& model, const RuntimeLayerClassification& pack) {
+    validate_slot_parallel_manifest(model, pack, true);
+    if (model.is_qwen38_flash_next() || pack.q4k_with_q51_down_layers.size() != model.hidden_layers)
+        throw std::invalid_argument("uniform A8 down requires Q4_K gate/up and Q5_1 down on every layer");
+}
 // The explicit Q5_K candidate promotes only canonical layer 2. Classification
 // remains by stored weight type; it does not relabel Q5_K as Q4_K.
 void validate_q5k_a8_manifest(const ModelContract&, const RuntimeLayerClassification&);

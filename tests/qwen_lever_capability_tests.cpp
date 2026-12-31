@@ -3,6 +3,7 @@
 // file; the qualified Flash Next path is unchanged by the switch; CLI and HTTP resolve the same lever set; the A8
 // routed identity is only taken by the explicit fast mode; slot-parallel Q5_1 admission follows the contract envelope.
 #include "../apps/hip_decode_options.hpp"
+#include "strix/moe_slot_merge.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -305,6 +306,67 @@ int main() try {
     // 2b. FAST takes the gate v2 column on a file that admits it whole (allin58 decision, k-gatev2 receipt);
     // a file whose A8 admission fails keeps the EXACT set under FAST.
     set_mode(nullptr);
+    for (const auto* tier : {"fast", "turbo"}) {
+        const auto resolve = [&](Options o, const ModelManifest& pack, bool runtime) {
+            o.tokens.assign(8, 1);
+            o.generate_tokens = 16;
+            auto r = resolve_optimization_profile(o, q4, info, pack, "qwen4-content", runtime);
+            apply_numerical_profile(o, q4, pack, "qwen4-content", runtime, r);
+            return o;
+        };
+        const auto base = resolve(parse({"decoder", "m", "1", "--profile", tier}), q4k, true);
+        const auto request = parse({"decoder", "m", "1", "--profile", tier, "--allow-pending",
+            "--numerical-profile", "hc-splitk-f32+q51-a8-down-v1"});
+        const auto arm = resolve(request, q4k, true);
+        expect(base.numerical_profile == DecodeNumericalProfile::exact_v5 && base.hc_splitk_capability &&
+            arm.hc_splitk_capability && numerical_profile_q51_a8_down(arm.numerical_profile) &&
+            !numerical_profile_q80_a8_down(arm.numerical_profile), "only Q5_1 down changes");
+        const auto refuses = [&](Options o, const ModelManifest& pack, bool runtime) {
+            try { (void)resolve(o, pack, runtime); } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        auto denied = request;
+        denied.product_profile_inputs.allow_pending = false;
+        expect(refuses(denied, q4k, true) && refuses(request, ud, true) && refuses(request, q4k, false),
+            "A8 down needs pending permission, Q5_1 and runtime");
+        const auto layers = moe_q4k_a8::classify_runtime_manifest(q4, q4k).q4k_with_q51_down_layers.size();
+        const auto tails = [&](const Options& o, bool fold) {
+            moe_slot_merge::SerialGlueInputs in;
+            in.integer_down = numerical_profile_q51_a8_down(o.numerical_profile);
+            in.float_slot_rawdots = !in.integer_down && o.q51_slot_parallel_down;
+            in.deferred_status = o.deferred_moe_status;
+            const auto layout = moe_q4k_a8::build_runtime_workspace(q4.hidden_size, q4.moe_intermediate_size,
+                q4.num_experts, q4.num_experts_per_token, o.q51_slot_parallel_down, in.integer_down);
+            in.status_follows_accumulation = layout.status_offset == layout.accumulation_offset + layout.accumulation_bytes;
+            in.accumulation_words = layout.accumulation_bytes % 4U == 0U;
+            in.tickets_follow_status = layout.ticket_offset == layout.status_offset + 4U;
+            in.ticket_bytes_match = layout.ticket_bytes ==
+                4ULL * moe_slot_merge::ticket_words(static_cast<std::uint32_t>(q4.hidden_size));
+            in.top_k = static_cast<std::uint32_t>(q4.num_experts_per_token);
+            in.fold_enabled = fold;
+            const auto plan = moe_slot_merge::serial_glue_plan(in);
+            expect(plan.glue_fuse, "serial glue admitted");
+            return plan.tail_fold ? 0U : layers;
+        };
+        expect(layers == q4.hidden_layers && tails(base, true) == layers && tails(arm, false) == layers &&
+            tails(arm, true) == 0U, "fold removes one standalone tail per eligible layer");
+    }
+    {
+        ModelContentIdentity file{};
+        file.bytes[0] = 1U;
+        const moe_q4k_a8::UniformQ51Binding binding{file, static_cast<std::uint32_t>(q4.hidden_layers)};
+        binding.validate_layer(file, binding.layers - 1U);
+        const auto rejected = [&](ModelContentIdentity content, std::uint32_t layer) {
+            try { binding.validate_layer(content, layer); } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        expect(rejected(file, binding.layers) && rejected({}, 0U), "uniform down pins content and layer range");
+    }
+    try {
+        (void)parse({"decoder", "m", "1", "--profile", "exact", "--allow-pending",
+            "--numerical-profile", "hc-splitk-f32+q51-a8-down-v1"});
+        expect(false, "EXACT refuses Qwen4 A8 down even with pending permission");
+    } catch (const std::invalid_argument&) {}
     {
         auto o = parse({"decoder", "m", "1", "--profile", "fast"});
         expect(!o.lever_capability, "unset switch: tier decides");

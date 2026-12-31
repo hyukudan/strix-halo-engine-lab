@@ -87,6 +87,7 @@ struct HipLauncherCatalogConfig {
     std::shared_ptr<QsaHierarchicalSelectionStats> qsa_gqa_stats;
     GdnRecurrentStorage gdn_recurrent_storage = GdnRecurrentStorage::key_value;
     DecodeNumericalProfile numerical_profile = DecodeNumericalProfile::exact_v5;
+    moe_q4k_a8::UniformQ51Binding uniform_q51{};
     bool a8_down_q51 = false;
     bool a8_down_q80 = false;
     std::shared_ptr<HipHyperMixArithmeticStats> arithmetic_stats;
