@@ -17,6 +17,8 @@
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
+#include <cstdio>
+#include <cinttypes>
 #include <cstdlib>
 #include <algorithm>
 #include <cstring>
@@ -159,7 +161,7 @@ __global__ __launch_bounds__(256) void screened_bf16_to_fp32_kernel(
 }
 
 namespace {
-struct ScreenedOutput final : HipScreenedGreedyOutput {
+struct ScreenedOutput : HipScreenedGreedyOutput {
     hipStream_t stream;
     unsigned hw;
     std::unique_ptr<core::hip_screened_head::ResidentScreen> screened_head;
@@ -174,6 +176,11 @@ struct ScreenedOutput final : HipScreenedGreedyOutput {
     }
 
     std::uint32_t select() override {
+        enqueue();
+        return finish();
+    }
+
+    void enqueue() {
         const unsigned grid = (hw + 255U) / 256U;
         hipLaunchKernelGGL(screened_bf16_to_fp32_kernel, dim3(grid), dim3(256), 0, stream,
             reinterpret_cast<const std::uint16_t*>(screened_hidden.address),
@@ -184,6 +191,9 @@ struct ScreenedOutput final : HipScreenedGreedyOutput {
             (void)hipStreamSynchronize(stream);
             throw std::runtime_error(std::string("screened head enqueue: ") + hipGetErrorString(rc));
         }
+    }
+
+    std::uint32_t finish() {
         serving_check(hipStreamSynchronize(stream), "complete screened head");
         serving_require(!screened_reply_host->status,
             screened_head->tiered() ? "tiered head found non-finite logits"
@@ -191,11 +201,45 @@ struct ScreenedOutput final : HipScreenedGreedyOutput {
         return screened_reply_host->token;
     }
 };
+
+// Choose once at creation. The ordinary selector has no per-step diagnostic branch.
+struct TracedScreenedOutput final : ScreenedOutput {
+    core::screened_head_plan::State* state = nullptr;
+    core::screened_head_plan::CandidateStats stats;
+
+    TracedScreenedOutput() {
+        serving_check(hipHostMalloc(reinterpret_cast<void**>(&state), sizeof(*state), hipHostMallocDefault),
+                      "allocate screened head diagnostic state");
+    }
+
+    std::uint32_t select() override {
+        enqueue();
+        const auto rc = screened_head->copy_state_async(state, stream);
+        const auto token = finish();  // existing stream wait also completes the state copy
+        serving_check(rc, "copy screened head diagnostic state");
+        stats.add(*state, screened_head->kCapacity);
+        return token;
+    }
+
+    ~TracedScreenedOutput() override {
+        if (screened_head) {
+            std::fprintf(stderr, "cli_screened_lm_head_stats bits=%u cap=%u steps=%" PRIu64
+                         " overflows=%" PRIu64 " fallbacks=%" PRIu64 " samples=%" PRIu64
+                         " count_min=%u count_avg=%.2f in_cap_samples=%" PRIu64
+                         " in_cap_avg=%.2f count_max=%u\n",
+                         screened_head->plane_bits(), screened_head->kCapacity, stats.steps,
+                         stats.overflows, stats.fallbacks, stats.samples,
+                         stats.minimum, stats.average(), stats.in_cap_samples,
+                         stats.in_cap_average(), stats.maximum);
+        }
+        (void)hipHostFree(state);
+    }
+};
 } // namespace
 
 std::unique_ptr<HipScreenedGreedyOutput> HipScreenedGreedyOutput::create(
     const CompiledSerialExecution& serial, const ModelContract& model, const HipLauncherCatalogConfig& config,
-    const ExecutionRuntimeResources& resources, hipStream_t stream, bool tiered) {
+    const ExecutionRuntimeResources& resources, hipStream_t stream, bool tiered, bool candidate_stats) {
     // ResidentScreen also resolves the tiered policy internally. Never label
     // a tiered run as a dense16 CLI experiment.
     if (!tiered && core::tiered_head::resolve().enabled) return {};
@@ -204,7 +248,16 @@ std::unique_ptr<HipScreenedGreedyOutput> HipScreenedGreedyOutput::create(
         !config.prefetch_q8_lm_head || config.activation != HipActivationStorage::bf16 ||
         serial.io.steps.empty() || serial.io.steps.back().reads.empty() ||
         !resources.model_manifest || !resources.model_weights || !resources.scratch) return {};
-    auto out = std::make_unique<ScreenedOutput>();
+    std::unique_ptr<ScreenedOutput> out;
+    if (candidate_stats && !tiered) {
+        try {
+            out = std::make_unique<TracedScreenedOutput>();
+        } catch (const std::exception&) {
+            return {};
+        }
+    } else {
+        out = std::make_unique<ScreenedOutput>();
+    }
     out->stream = stream;
     out->hw = static_cast<unsigned>(model.hidden_size);
     out->screened_hidden=resolve_execution_buffer(serial.execution_identity,serial.arena,

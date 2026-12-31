@@ -6826,7 +6826,7 @@ static int run_decode_entry(
             (!options.known_prefix_window || device_greedy_requested || options.gpu_greedy_token)) {
             original_work_device->require_original();
             screen = strix::HipScreenedGreedyOutput::create(compiled, model, catalog_config, resources,
-                nullptr, false);
+                nullptr, false, strix::envcfg::flag("STRIX_QWEN_CLI_SCREENED_LM_HEAD_STATS", false));
         }
         if (!screen && (options.gpu_greedy_token || known_prefix_device_greedy)) {
             if (model.vocab_size > std::numeric_limits<std::uint32_t>::max())

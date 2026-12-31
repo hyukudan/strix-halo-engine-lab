@@ -1536,6 +1536,12 @@ public:
         return tiered_ ? tiered_->device_bytes() : (plane_ ? plane_->plane_bytes : 0U) + scratch_bytes_;
     }
     [[nodiscard]] bool unimodal() const noexcept { return unimodal_.has_value(); }
+    // After a non-tiered single-row enqueue, before scratch is reused.
+    hipError_t copy_state_async(State* pinned, hipStream_t stream) const {
+        if (!usable() || tiered_) return hipErrorInvalidValue;
+        return hipMemcpyAsync(pinned, scratch_.get(), sizeof(State), hipMemcpyDeviceToHost, stream);
+    }
+
     [[nodiscard]] unsigned plane_bits() const noexcept { return plane_ ? plane_->view.bits : 0U; }
 
 private:
