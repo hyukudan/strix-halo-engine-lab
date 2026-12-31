@@ -222,6 +222,11 @@ inline bool flag(const char* name, bool default_on, EnvFlagMatch match = EnvFlag
     return on;
 }
 
+inline bool act_q8_1_t8_pair_scales() {
+    static const bool enabled = flag("STRIX_ACT_Q8_1_T8_PAIR_SCALES", false);
+    return enabled;
+}
+
 inline bool attn_alpha_skip() {
     static const bool enabled = flag("STRIX_ATTN_ALPHA_SKIP", false);
     return enabled;
