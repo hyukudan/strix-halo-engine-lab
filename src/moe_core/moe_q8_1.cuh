@@ -370,7 +370,7 @@ __device__ __forceinline__ void store_b17_w1_transposed(
     __syncthreads();
 }
 
-template <int RPB = 16, int MAX_T = 8, bool Transpose = false>
+template <int RPB = 16, int MAX_T = 8, bool Transpose = false, bool ReadAhead = false>
 __global__ void moe_b17_up_dedup128_q8_1_kernel(
     const std::uint8_t *__restrict__ up_exps,
     const unsigned *__restrict__ d_uniq_eid,
@@ -394,6 +394,10 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
     const unsigned nblocks = latent >> 5;
     const unsigned n_groups_64 = latent >> 6;
 
+    // Short rows have at most one block per lane. Carry it across the
+    // reduction and store, invalidating it if an empty mask breaks the chain.
+    B17LaneReader::Block pending{};
+    bool ready = false;
     for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
         const unsigned eid = d_uniq_eid[u];
         unsigned slots[MAX_T];
@@ -411,18 +415,15 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
                 mask &= (mask - 1ULL);
             }
         }
-        if (ns == 0) continue;
+        if (ns == 0) {
+            if constexpr (ReadAhead) ready = false;
+            continue;
+        }
 
-        const size_t row_idx = size_t(eid) * inter + r;
-        const bool row_safe = (experts > 0U)
-            ? ((row_idx + 1U) < size_t(experts) * inter)
-            : ((r + 1U) < inter);
-        const std::uint8_t *wrow = up_exps + row_idx * nblocks * 17U;
-
-        B17LaneReader reader{wrow, nblocks, row_safe, (reinterpret_cast<std::uintptr_t>(up_exps) & 3U) == 0U};
+        auto reader = B17LaneReader::expert_row(up_exps, eid, r, inter, nblocks, experts);
         for (unsigned b = lane; b < nblocks; b += 32U) {
             const unsigned grp64 = b >> 1U;
-            const auto [e8m0, w0, w1, w2, w3] = reader.take(b);
+            const auto [e8m0, w0, w1, w2, w3] = ReadAhead && ready ? pending : reader.take(b);
             const float d_w = e8m0_to_f32(e8m0) * 0.5f;
             std::int32_t wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3;
             unpack_e2m1x8_to_i8x4_pair(w0, wl0, wh0);
@@ -446,6 +447,15 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
                 a1 = dot4_i8(wh3, static_cast<std::int32_t>(x1.w), a1);
                 const float d_x = __ldg(sz_b + size_t(toks[t]) * n_groups_64 + grp64);
                 sums[t] = fmaf(d_w * d_x, static_cast<float>(a0 + a1), sums[t]);
+            }
+        }
+        if constexpr (ReadAhead) {
+            const unsigned next = u + gridDim.y;
+            if (next < uniq_count && lane < nblocks) {
+                const auto ahead = B17LaneReader::expert_row(
+                    up_exps, d_uniq_eid[next], r, inter, nblocks, experts);
+                pending = ahead.read(lane);
+                ready = true;
             }
         }
         if constexpr (Transpose) {
@@ -577,6 +587,12 @@ inline void launch_moe_b17_up_dedup128_q8_1(
                 latent, inter, top_k, clamp, experts);
             return;
         }
+    }
+    if (latent <= 32U * 32U && strix::envcfg::moe_b17_up_readahead()) {
+        moe_b17_up_dedup128_q8_1_kernel<RPB, MAX_T, false, true><<<dim3((inter + RPB - 1U) / RPB, dedup_grid_y), RPB * 32U, 0, stream>>>(
+            up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
+            latent, inter, top_k, clamp, experts);
+        return;
     }
     moe_b17_up_dedup128_q8_1_kernel<RPB, MAX_T><<<dim3((inter + RPB - 1U) / RPB, dedup_grid_y), RPB * 32U, 0, stream>>>(
         up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,

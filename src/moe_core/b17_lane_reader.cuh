@@ -95,6 +95,15 @@ struct B17LaneReader {
     Block pending{};
 #endif
 
+    static STRIX_B17_INLINE B17LaneReader expert_row(
+        const std::uint8_t *base, unsigned eid, unsigned r, unsigned rows,
+        unsigned blocks, unsigned experts) {
+        const std::size_t idx = std::size_t(eid) * rows + r;
+        const bool following = experts ? idx + 1U < std::size_t(experts) * rows : r + 1U < rows;
+        return {base + idx * blocks * 17U, blocks, following,
+                (reinterpret_cast<std::uintptr_t>(base) & 3U) == 0U};
+    }
+
     STRIX_B17_INLINE Block read(unsigned b) const {
         Block v;
         // An unaligned allocation cannot supply bytes before its first block.
