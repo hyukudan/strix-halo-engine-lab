@@ -10,6 +10,15 @@ The HIP route admits this model without a switch, and its HTTP server reports th
 See [two-node inference](../engine/serve/two-node.md#qwen4-replicas-and-paired-prefill)
 for replica admission and paired prefill.
 
+## Experimental calibrated GDN inputs
+
+Set `STRIX_QWEN_GDN_IN_I4=1` for both HIP decode Q4 calibration capture and
+loading the resulting pack to admit Q8_0 `attn_qkv.weight` and `attn_gate.weight`
+as tiled Q4G64. An incumbent overlay owning the same tensor conflicts with the
+pack. Unset or `0` excludes these entries and keeps GDN output and shared expert
+eligibility unchanged. The switch alone supplies no weights. Device performance
+and fidelity remain unqualified.
+
 ## Prepare a Q4_K target
 
 Use the official BF16 `Qwen/Qwen4-35B-A3B` text checkpoint. Revision `849378c8` is the

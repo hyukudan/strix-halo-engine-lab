@@ -135,7 +135,45 @@ void segment_split_fixture() {
 }
 }  // namespace
 
+void calibrated_gdn_fixture() {
+    ScopedEnvironment opt("STRIX_QWEN_GDN_IN_I4", nullptr);
+    const auto matrix = [](const char* name, std::uint64_t k, std::uint64_t n) {
+        ManifestTensor t;
+        t.name = name;
+        t.dimensions = {k, n};
+        t.ggml_type = 8U;
+        t.byte_size = n * core::onfly::q8_row_bytes(k);
+        return t;
+    };
+    const auto tiled = [](const ManifestTensor& t) {
+        return qwen_decode_q4_layout(t) == q6p::iu4::Layout::tiled;
+    };
+    // Qwen4-35B-A3B: Q and K each have 16 x 128 channels, V and gate each have 32 x 128.
+    const auto qkv = matrix("blk.0.attn_qkv.weight", 2048, 8192);
+    const auto gate = matrix("blk.0.attn_gate.weight", 2048, 4096);
+    const auto out = matrix("blk.0.ssm_out.weight", 4096, 2048);
+    const auto shared = matrix("blk.0.ffn_up_shexp.weight", 2048, 512);
+    for (const char* value : {"", "0", "1"}) {
+        opt.set(*value ? value : nullptr);
+        const bool enabled = *value == '1';
+        expect(tiled(qkv) == enabled && tiled(gate) == enabled, "calibrated GDN inputs require opt-in");
+        expect(tiled(out) && tiled(shared), "GDN output and shared expert remain eligible");
+        expect(!qwen_decode_q4_layout(matrix("blk.3.attn_q.weight", 2048, 4096)), "QSA excluded");
+    }
+    auto bad = gate;
+    --bad.byte_size;
+    expect(!qwen_decode_q4_layout(bad), "truncated GDN input excluded");
+    expect(!qwen_decode_q4_layout(matrix("blk.0.attn_gate.weight", 3072, 4096)), "unsupported K excluded");
+    // Predicted weight reads saved across 30 GDN blocks, including tiled scales and padding.
+    const auto saved = [&](const ManifestTensor& t) {
+        return tiled(t) ? t.byte_size - core::onfly::copy_bytes(t.dimensions[1], t.dimensions[0]) : 0U;
+    };
+    const auto inputs = 30U * (saved(qkv) + saved(gate));
+    expect(inputs == 401080320U && inputs + 30U * saved(out) == 534773760U, "GDN weight byte savings");
+}
+
 int main() {
+    calibrated_gdn_fixture();
     segment_split_fixture();
     decode_iu4_fixture(2048U);
     decode_iu4_fixture(4096U);
