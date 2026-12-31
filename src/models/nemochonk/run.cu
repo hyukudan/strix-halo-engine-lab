@@ -41,62 +41,11 @@
 #include <iostream>
 #include <memory>
 #include <sstream>
-#if !defined(_WIN32) && defined(STRIX_ROW_TIERSTREAM) && defined(STRIX_NANO_USE_CUBLAS)
-#include <dlfcn.h>
+#if defined(STRIX_ROW_TIERSTREAM) && defined(STRIX_NANO_USE_CUBLAS)
+#include "strix/cuda_core/nvml_mem.hpp"
 #endif
 
 namespace strix::nemochonk {
-#if defined(STRIX_ROW_TIERSTREAM) && defined(STRIX_NANO_USE_CUBLAS)
-namespace {
-struct NvmlMemInfo {
-    std::uint64_t total = 0;
-    std::uint64_t free = 0;
-    std::uint64_t used = 0;
-};
-
-// Best-effort runtime NVML physical VRAM query (by PCI bus ID), zero link dependency.
-// Mirrors src/cuda/models/hy4/hy4_cuda_loader.cu for Windows WDDM where cudaMemGetInfo
-// clamps its soft budget near ~80% of physical GDDR.
-bool query_nvml_mem_info(int device_index, NvmlMemInfo &out) noexcept {
-    char bus_id[64] = {};
-    if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), device_index) != cudaSuccess || bus_id[0] == '\0')
-        return false;
-#if defined(_WIN32)
-    HMODULE lib = ::LoadLibraryA("nvml.dll");
-    if (!lib) return false;
-    auto sym = [&](const char *name) -> void * { return reinterpret_cast<void *>(::GetProcAddress(lib, name)); };
-    auto close_lib = [&]() noexcept { ::FreeLibrary(lib); };
-#else
-    void *lib = ::dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (!lib) return false;
-    auto sym = [&](const char *name) -> void * { return ::dlsym(lib, name); };
-    auto close_lib = [&]() noexcept { ::dlclose(lib); };
-#endif
-    using InitFn = int (*)();
-    using ShutdownFn = int (*)();
-    using HandleByPciFn = int (*)(const char *, void **);
-    using MemInfoFn = int (*)(void *, NvmlMemInfo *);
-
-    const auto init_fn = reinterpret_cast<InitFn>(sym("nvmlInit_v2"));
-    const auto shutdown_fn = reinterpret_cast<ShutdownFn>(sym("nvmlShutdown"));
-    const auto by_pci_fn = reinterpret_cast<HandleByPciFn>(sym("nvmlDeviceGetHandleByPciBusId_v2"));
-    const auto mem_info_fn = reinterpret_cast<MemInfoFn>(sym("nvmlDeviceGetMemoryInfo"));
-    if (!init_fn || !shutdown_fn || !by_pci_fn || !mem_info_fn) {
-        close_lib();
-        return false;
-    }
-    if (init_fn() != 0) {
-        close_lib();
-        return false;
-    }
-    void *device = nullptr;
-    const bool ok = (by_pci_fn(bus_id, &device) == 0 && device != nullptr && mem_info_fn(device, &out) == 0);
-    (void)shutdown_fn();
-    close_lib();
-    return ok;
-}
-} // namespace
-#endif
 namespace gpu = exec::gpu_rows;
 using Bytes = std::vector<std::uint8_t>;
 using serve::Json;
@@ -1980,22 +1929,31 @@ int main(int argc, char **argv) try {
                 ts_desc_path = temp_desc_path;
             }
             const bool use_nvml_vram = strix::envcfg::strict_flag("STRIX_F422_VRAM_NVML", false);
+            const bool vram_diag_on = strix::envcfg::strict_flag("STRIX_F422_VRAM_DIAG", false);
             const size_t cuda_free_bytes = gpu::available_device();
-            NvmlMemInfo nvml_mem{};
-            int dev_idx = 0;
-            bool is_tcc = false;
-            if (cudaGetDevice(&dev_idx) == cudaSuccess) {
-                cudaDeviceProp prop{};
-                if (cudaGetDeviceProperties(&prop, dev_idx) == cudaSuccess)
-                    is_tcc = (prop.tccDriver != 0);
-            }
-            const bool nvml_ok = query_nvml_mem_info(dev_idx, nvml_mem) &&
-                                 nvml_mem.total > 0 && nvml_mem.free <= nvml_mem.total;
+            strix::cuda_core::NvmlMemInfo nvml_mem{};
+            bool nvml_ok = false;
+            bool nvml_eligible = false;
+            if (use_nvml_vram || vram_diag_on) {
+                int dev_idx = 0;
+                char bus_id[64] = {};
+                if (cudaGetDevice(&dev_idx) == cudaSuccess) {
 #if defined(_WIN32)
-            const bool nvml_eligible = !is_tcc && nvml_ok;
-#else
-            const bool nvml_eligible = false;
+                    cudaDeviceProp prop{};
+                    const bool is_tcc = (cudaGetDeviceProperties(&prop, dev_idx) == cudaSuccess && prop.tccDriver != 0);
 #endif
+                    if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), dev_idx) == cudaSuccess && bus_id[0] != '\0') {
+                        strix::cuda_core::RuntimeNvml nvml(bus_id);
+                        nvml_ok = nvml.query(nvml_mem) &&
+                                  nvml_mem.total > 0 && nvml_mem.free <= nvml_mem.total;
+                    }
+#if defined(_WIN32)
+                    nvml_eligible = !is_tcc && nvml_ok;
+#else
+                    nvml_eligible = false;
+#endif
+                }
+            }
             const size_t auto_vram_budget = (use_nvml_vram && nvml_eligible)
                 ? size_t(nvml_mem.free)
                 : cuda_free_bytes;
@@ -2016,7 +1974,7 @@ int main(int argc, char **argv) try {
                 : 0ULL;
             const size_t fixed_vram = already_loaded_vram + state + pf_scratch_extra;
             const size_t ts_vram = total_vram_budget > fixed_vram ? (total_vram_budget - fixed_vram) : 0;
-            {
+            if (use_nvml_vram || vram_diag_on) {
                 char vram_diag[256];
                 if (nvml_ok) {
                     std::snprintf(vram_diag, sizeof(vram_diag),

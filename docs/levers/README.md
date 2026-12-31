@@ -1027,6 +1027,7 @@ Removal candidates, not proven dead.
 | `STRIX_F422_SMALLM_TILES` | flag | on | unclassified | `docs/toggles.md` |
 | `STRIX_F422_TS_1PASS` | text | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_F422_TS_T1_OVERLAP` | text | on | unclassified | `docs/toggles.md` |
+| `STRIX_F422_VRAM_DIAG` | text | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_F422_VRAM_NVML` | text | off | exact | **UNDOCUMENTED** |
 | `STRIX_F422_W4A16` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F422_W4A16_WAVES` | integer | site | unclassified | **UNDOCUMENTED** |
