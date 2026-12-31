@@ -36,7 +36,7 @@
 namespace strix::hy4::hipbind::prime {
 
 [[nodiscard]] inline bool ring_auto_width() {
-    static const bool enabled = strix::envcfg::flag("STRIX_HY4_RING_AUTO_WIDTH", false);
+    static const bool enabled = strix::envcfg::flag("STRIX_HY4_RING_AUTO_WIDTH", true);
     return enabled;
 }
 

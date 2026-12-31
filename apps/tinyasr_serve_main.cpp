@@ -573,7 +573,7 @@ inline int run_self_test() {
     bad_wav[16] = 16;  // fmt chunk size
     bad_wav[20] = 1;   // PCM
     bad_wav[22] = 1;   // channels = 1
-    bad_wav[24] = 0x80; bad_wav[25] = 0x3E;  // sr = 16000
+    bad_wav[24] = static_cast<char>(0x80); bad_wav[25] = 0x3E;  // sr = 16000
     bad_wav[34] = 4;   // bits = 4 (unsupported; previously caused bps=0 SIGFPE)
     std::memcpy(bad_wav.data() + 36, "data", 4);
     bad_wav[40] = 4;
