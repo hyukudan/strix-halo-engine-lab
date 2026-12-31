@@ -141,6 +141,12 @@ __device__ __forceinline__ void prep_body(const float* x, unsigned width, screen
     prep_body(x, width, bound, max_amplitude, state, fold);
 }
 
+struct SampleBounds : Monotone {
+    float* lower;
+    unsigned* max_upper;
+    float cap;
+};
+
 // Pass 1 of one row (pass1_kernel: Monotone, pass1_unimodal_kernel: UnimodalHinges); only the per-row store differs.
 template <unsigned Bits, class T, bool Streaming = false>
 __device__ __forceinline__ void pass1_body(PlaneView plane, const float* x, screened_head::Bound bound, State* state,
@@ -154,6 +160,7 @@ __device__ __forceinline__ void pass1_body(PlaneView plane, const float* x, scre
     const float nx = state->nx;
     const unsigned units = plane.width / screened_head::kUnit;
     float lmax = -__builtin_inff();
+    [[maybe_unused]] float umax = -__builtin_inff();
     bool bad = false;
     // The shared pass-1 schedule (screened_head_plan): one lane is one group of one-row tiles.
     const auto map = screened_head_plan::pass1_map(blockIdx.x, gridDim.x, 1U);
@@ -214,7 +221,17 @@ __device__ __forceinline__ void pass1_body(PlaneView plane, const float* x, scre
                       bound.margin),
             bound.abs_slack);
         const float hi = bump_up(__fadd_rn(yhat, e)), lo = bump_down(__fsub_rn(yhat, e));
-        if constexpr (T::kMonotone) {
+        if constexpr (std::is_same_v<T, SampleBounds>) {
+            if (lane == 0U) {
+                const float a = weight::scalar_float::bf16_round(lo);
+                const float l = head_transform(a, t.cap), u = head_transform(hi, t.cap);
+                t.lower[row] = a;
+                upper[row] = u;
+                if (!(isfinite(l) && isfinite(u) && l <= u)) bad = true;
+                lmax = fmaxf(lmax, l);
+                umax = fmaxf(umax, u);
+            }
+        } else if constexpr (T::kMonotone) {
             if (lane == 0U) upper[row] = hi;
             if (!(isfinite(hi) && isfinite(lo))) bad = true; else lmax = fmaxf(lmax, lo);
         } else {
@@ -225,6 +242,7 @@ __device__ __forceinline__ void pass1_body(PlaneView plane, const float* x, scre
         }
     }
     if (lane == 0U) {
+        if constexpr (std::is_same_v<T, SampleBounds>) atomicMax(t.max_upper, order_key(umax));
         if (bad) atomicOr(&state->flag, 1U);
         if (lmax > -__builtin_inff()) atomicMax(&state->lkey, order_key(lmax));
     }
@@ -975,6 +993,106 @@ __global__ void __launch_bounds__(kRescoreThreads) rescore_hist_select_kernel(co
     if (last == 0U) return;
     __threadfence();
     rescore_select_body<Digit>(states, hist, hist_stride, k, blockIdx.y);
+}
+
+// One deterministic BF16 plane per activation. The histogram ranks the
+// rounded inputs of the monotone softcap, so G(kth) is kth(G). No FAST
+// approximate scores participate in the draw.
+template <unsigned Bits>
+__global__ void __launch_bounds__(kPass1Waves * 32U) sample_bounds_kernel(
+    PlaneView plane, const float* x, screened_head::Bound bound, State* state, float* upper, SampleBounds bounds) {
+    pass1_body<Bits, SampleBounds>(plane, x, bound, state, upper, bounds);
+}
+
+static __global__ void __launch_bounds__(kCompactThreads) sample_compact_kernel(
+    const float* upper, unsigned rows, unsigned capacity, State* state, unsigned* ids,
+    const unsigned* max_upper, const RescoreState* radix, float cap, double temperature, double cutoff, bool ranked) {
+    const float kth = head_transform(__uint_as_float(screened_head_plan::sampled_lower_bits(radix->key)), cap);
+    const auto floor = screened_head_plan::sample_floor(key_value(state->lkey), key_value(*max_upper),
+                                                       kth, temperature, cutoff, ranked);
+    // compact_body compares g(U) >= g(max_lower). The maximum is always
+    // retained, so this binary transform sets its threshold to exactly one.
+    compact_body(upper, rows, [=](float u) { return floor.keeps(u) ? 1.0F : 0.0F; }, capacity, state, ids);
+}
+
+// Preserve id/logit pairs in compact order. The sampler orders by token id
+// before summation. On overflow mapped_rows already wrote the full row.
+static __global__ void sample_finish_kernel(float* y, unsigned* ids, const State* state, unsigned rows,
+                                            unsigned capacity, float cap, unsigned* count) {
+    const bool all = state->count > capacity;
+    const unsigned n = all ? rows : state->count;
+    if (blockIdx.x == 0U && threadIdx.x == 0U) *count = n;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        if (all) ids[i] = i;
+        y[i] = head_transform(y[i], cap);
+    }
+}
+
+// Use only with a full-radius plan_resident plane and exclusive sample_layout
+// scratch. The returned device views live until scratch reuse. Pure top-p
+// retains all cutoff-eligible rows, falling back to dense on capacity overflow.
+inline hipError_t enqueue_screened_sample(const screened_head_plan::Launch& a, std::size_t scratch_bytes,
+                                          const TokenSamplingPolicy& policy,
+                                          screened_head_plan::SampleCandidates& out, hipStream_t stream) {
+    namespace plan = screened_head_plan;
+    out = {};
+    const auto& h = a.head;
+    const auto layout = plan::sample_layout(h.rows);
+    const auto mode = plan::mode(policy);
+    if (!plan::sampled_enabled() || mode == plan::Mode::Argmax ||
+        (mode == plan::Mode::TopK && !policy.top_k) ||
+        !(policy.temperature > 0 && policy.temperature <= kMaxSamplingTemperature &&
+          policy.top_p > 0 && policy.top_p <= 1 && policy.min_p >= 0 && policy.min_p < 1) ||
+        !plan::launch_valid(a) || a.lanes != 1U || a.runner_up || !a.plane.data || !a.plane.residual ||
+        !a.plane.amplitude || h.q8_data || h.candidates.format != screened_head_candidates::Format::none ||
+        !plan::shape_supported(h.weights, h.rows, h.width, h.softcap, a.plane.bits) ||
+        layout.bytes > scratch_bytes || a.capacity > plan::kCapacity)
+        return hipErrorInvalidValue;
+
+    const auto& r = layout.radix;
+    auto* radix = reinterpret_cast<RescoreState*>(a.scratch);
+    auto* hist = reinterpret_cast<unsigned*>(a.scratch + r.hist);
+    auto* done = reinterpret_cast<unsigned*>(a.scratch + r.done);
+    auto* ids = reinterpret_cast<unsigned*>(a.scratch + r.ids);
+    auto* lower = reinterpret_cast<float*>(a.scratch + r.y);
+    auto* upper = reinterpret_cast<float*>(a.scratch + layout.upper);
+    auto* state = reinterpret_cast<State*>(a.scratch + layout.state);
+    auto* max_upper = reinterpret_cast<unsigned*>(a.scratch + layout.state + sizeof(State));
+    const bool ranked = policy.top_k && policy.top_k < h.rows;
+    const unsigned blocks = plan::rescore_blocks(h.rows);
+    if (auto e = hipMemsetAsync(a.scratch, 0, r.cleared, stream); e != hipSuccess) return e;
+    // A failed prep may skip the plane entirely. Digit launches still run.
+    if (ranked) {
+        if (auto e = hipMemsetAsync(lower, 0, h.rows * sizeof(float), stream); e != hipSuccess) return e;
+    }
+    prep_kernel<<<1, 256, 0, stream>>>(a.x, h.width, a.bound, a.plane.max_amplitude, state, max_upper);
+    if (auto e = hipGetLastError(); e != hipSuccess) return e;
+    screened_head::dispatch_plane_bits(a.plane.bits, [&]<unsigned Bits> {
+        sample_bounds_kernel<Bits><<<a.grids.pass1, kPass1Waves * 32U, h.width * sizeof(float), stream>>>(
+            a.plane, a.x, a.bound, state, upper, SampleBounds{{}, lower, max_upper, h.softcap});
+    });
+    if (auto e = hipGetLastError(); e != hipSuccess) return e;
+    if (ranked) {
+        rescore_hist_select_kernel<1U><<<blocks, kRescoreThreads, 0, stream>>>(
+            lower, h.rows, h.rows, radix, hist, r.hist_stride, done, policy.top_k);
+        if (auto e = hipGetLastError(); e != hipSuccess) return e;
+        rescore_hist_select_kernel<2U><<<blocks, kRescoreThreads, 0, stream>>>(
+            lower, h.rows, h.rows, radix, hist, r.hist_stride, done, policy.top_k);
+        if (auto e = hipGetLastError(); e != hipSuccess) return e;
+    }
+    sample_compact_kernel<<<blocks, kCompactThreads, 0, stream>>>(
+        upper, h.rows, a.capacity, state, ids, max_upper, radix, h.softcap,
+        policy.temperature, token_sampling_logit_cutoff(policy), ranked);
+    if (auto e = hipGetLastError(); e != hipSuccess) return e;
+    const dense_linear::View view{reinterpret_cast<const std::uint8_t*>(h.weights), h.width, h.rows,
+                                  std::size_t{h.width} * sizeof(std::uint16_t)};
+    dense_linear::mapped_rows_kernel<weight_decode::Format::bf16><<<a.grids.pass2, 128, 0, stream>>>(
+        view, a.x, lower, dense_linear::MappedRows{ids, &state->count, a.capacity});
+    if (auto e = hipGetLastError(); e != hipSuccess) return e;
+    sample_finish_kernel<<<blocks, 256, 0, stream>>>(lower, ids, state, h.rows, a.capacity, h.softcap, &radix->count);
+    if (auto e = hipGetLastError(); e != hipSuccess) return e;
+    out = {ids, lower, &radix->count};
+    return hipSuccess;
 }
 
 // Default on (EXACT: integer histograms and selects, the same state). STRIX_HEAD_RESCORE_SELECT_FOLD=0 keeps the
