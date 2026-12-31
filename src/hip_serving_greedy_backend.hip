@@ -243,9 +243,13 @@ std::unique_ptr<HipScreenedGreedyOutput> HipScreenedGreedyOutput::create(
     // ResidentScreen also resolves the tiered policy internally. Never label
     // a tiered run as a dense16 CLI experiment.
     if (!tiered && core::tiered_head::resolve().enabled) return {};
-    // dense16 changes reduction order. Only the tiered q8_prefetch8 path admits EXACT.
+    // Q8_0 dense16 changes reduction order. Q6_K uses the generic block tree.
+    const bool allow_q6k = !tiered && (plane_bits == 4U || plane_bits == 6U) &&
+        envcfg::flag("STRIX_QWEN_CLI_SCREENED_Q6K_HEAD", false) &&
+        envcfg::flag("STRIX_QWEN_CLI_SCREENED_LM_HEAD", false);
+    if (!config.prefetch_q8_lm_head && !allow_q6k) return {};
     if ((!tiered && (!config.product_tier_fast || !core::screened_head_plan::enabled())) ||
-        !config.prefetch_q8_lm_head || config.activation != HipActivationStorage::bf16 ||
+        !model.vocab_size || config.activation != HipActivationStorage::bf16 ||
         serial.io.steps.empty() || serial.io.steps.back().reads.empty() ||
         !resources.model_manifest || !resources.model_weights || !resources.scratch) return {};
     std::unique_ptr<ScreenedOutput> out;
@@ -264,11 +268,15 @@ std::unique_ptr<HipScreenedGreedyOutput> HipScreenedGreedyOutput::create(
         *resources.scratch,serial.io.steps.back().reads.front());
     for(std::size_t ti=0;ti<resources.model_manifest->tensors.size();++ti) {
         const auto& mt=resources.model_manifest->tensors[ti];
-        if(mt.role!=TensorRole::output_head || mt.ggml_type!=8) continue;
+        if (mt.role != TensorRole::output_head) continue;
+        const bool q6k = mt.ggml_type == 14;
+        if (q6k) {
+            if (!allow_q6k || mt.byte_size % model.vocab_size != 0U) return {};
+        } else if (mt.ggml_type != 8 || !config.prefetch_q8_lm_head) continue;
         if(ti>=resources.model_weights->tensors.size()) break;
         const auto& rt=resources.model_weights->tensors[ti];
         if(!runtime_tensor_gpu_visible(rt.storage) || rt.address==0) continue;
-        const auto q8_stride=mt.byte_size/model.vocab_size;
+        const auto row_stride=mt.byte_size/model.vocab_size;
         if (tiered && !core::hip_screened_head::tiered_prefetch_supported(
                 reinterpret_cast<const void*>(rt.address), mt.byte_size,
                 static_cast<unsigned>(model.hidden_size), static_cast<unsigned>(model.vocab_size))) break;
@@ -277,11 +285,11 @@ std::unique_ptr<HipScreenedGreedyOutput> HipScreenedGreedyOutput::create(
                 ? core::tiered_head::Order::q8_prefetch8
                 : core::tiered_head::Order::dense16;
             auto scr=std::make_unique<core::hip_screened_head::ResidentScreen>(
-                reinterpret_cast<const std::uint8_t*>(rt.address),q8_stride,
+                reinterpret_cast<const std::uint8_t*>(rt.address),row_stride,
                 static_cast<unsigned>(model.vocab_size),
                 static_cast<unsigned>(model.hidden_size),
                 0.0F,stream,plane_bits,1U,
-                order);
+                order, q6k);
             if(scr && scr->usable()) {
                 serving_check(hipMalloc(reinterpret_cast<void**>(&out->screened_fp32),
                     model.hidden_size*sizeof(float)),"allocate screened head FP32 scratch");
