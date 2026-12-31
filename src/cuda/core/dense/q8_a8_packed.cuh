@@ -78,7 +78,14 @@ cudaError_t launch_q8_0_split_pack(const std::uint8_t* raw_weight, std::size_t r
                                    std::int8_t* out_codes, std::uint16_t* out_scales,
                                    cudaStream_t stream);
 
+struct SigmoidGateA8 {
+    const float* gate = nullptr;
+    std::int8_t* codes = nullptr;
+    float* deltas = nullptr;
+};
+
 struct SplitQ8A8GemmDesc {
+    SigmoidGateA8 gate_a8{};  // Optional packed output replacing out. Must be disjoint from input A8.
     const std::int8_t* w_codes = nullptr;     // [count, width], 16B-aligned
     const std::uint16_t* w_scales = nullptr;  // [count, width/32], 4B-aligned FP16 scale bits
     const float* bias = nullptr;              // optional [count] broadcast bias
