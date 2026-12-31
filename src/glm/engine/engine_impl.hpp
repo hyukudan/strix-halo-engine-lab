@@ -240,6 +240,12 @@ struct Engine::Impl {
     float *logits = nullptr, *rlog = nullptr, *wts = nullptr, *hfin = nullptr, *hidden = nullptr, *amv = nullptr;
     std::uint32_t* rflags = nullptr;  // guard flags of the FAST prefill router (glm-pf-router-wmma-v1), RW rows, zero
     float *dg = nullptr, *du = nullptr, *da = nullptr;
+    bool chain_winner = strix::envcfg::strict_flag("STRIX_GLM_CHAIN_WINNER", false);
+    // One-use cache for a single consecutive greedy row. Never a source of
+    // authority for token choice, which still belongs to the caller.
+    std::uint32_t chained_token = kVocab, chained_slot = 0;
+    std::uint64_t chained_pos = 0;
+    std::uint32_t *chained_buffer = nullptr;
     std::uint32_t *ids = nullptr, *tok_d = nullptr, *ami = nullptr, *slot_d = nullptr;
     std::uint64_t* pos_d = nullptr;
     // ---- Prefill units (serving: a long prompt under load paused at layer boundaries, Options::prefill_units)
