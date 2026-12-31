@@ -345,6 +345,15 @@ one activation pack and one GEMM followed by six strided copies. The image
 and contiguous output scratch cost extra memory. Ineligible calls retain
 the existing dispatch. The switch defaults off and has no device qualification.
 
+`STRIX_NANO_ROUTE_DEDUP128=1` combines HIP wave32 routing and two-word
+slot masks for single-rank Nano target batches of 5–8 rows with at most
+512 experts and 128 slots. Expert order follows first occurrence.
+
+`STRIX_NANO_GDP_QK_GATES=1` combines HIP wave32 Q/K normalization and
+gate preparation for 2–8 rows when the separate Q/K pass is active.
+Convolution completes first. Both experiments target bitwise identity
+and await device qualification. Each defaults to `0` (separate launches).
+
 `STRIX_NANO_B17_FULLHIT16=1` opts into packed HIP Q8_1 B17 projections for
 16-token decode when an expert occurs exactly once per token. Other experts
 retain the mask path. Default off pending device identity and timing checks.

@@ -11,6 +11,7 @@
 
 #include <hip/hip_runtime.h>
 #include "attn_core/split_decode.hpp"
+#include "moe_core/route_cached.cuh"
 
 #include <cstddef>
 #include <cstdint>
@@ -501,22 +502,14 @@ __device__ __forceinline__ float mxfp4_soa_dot32_hip(const uint4 *__restrict__ c
 // Launch: <<<1, 128, 0, stream>>>. Wave32 ballot prefix-sum assigns unique indices in exact
 // first-seen slot order; mask words are built without atomics for bit-identical parity.
 // Static launch grid + grid-stride loop over u < *d_uniq_count => 100% HIP Graph capturable!
-template <int = 0>
-__global__ void moe_dedup_slots128_kernel(const unsigned *__restrict__ d_ids, unsigned total_slots,
-                                          unsigned *__restrict__ d_uniq_eid,
-                                          std::uint64_t *__restrict__ d_uniq_mask,
-                                          unsigned *__restrict__ d_uniq_count) {
-    const unsigned n = (total_slots < 128U) ? total_slots : 128U;
+// The fused producer has eight waves. All participate in both barriers,
+// but only the first four can lead slots or contribute prefix counts.
+__device__ __forceinline__ void emit_slots128(const unsigned *s_ids, unsigned n, unsigned *d_uniq_eid,
+                                               std::uint64_t *d_uniq_mask, unsigned *d_uniq_count) {
     const unsigned s = threadIdx.x;
-    if (blockIdx.x != 0 || s >= 128U) return;
-
-    __shared__ unsigned s_ids[128];
     __shared__ unsigned s_uniq_eid[128];
     __shared__ unsigned s_leader_slot[128];
     __shared__ unsigned s_wave_cnt[4];
-
-    if (s < n) s_ids[s] = d_ids[s];
-    __syncthreads();
 
     unsigned active_leader = 0U;
     unsigned e_self = 0U;
@@ -536,13 +529,13 @@ __global__ void moe_dedup_slots128_kernel(const unsigned *__restrict__ d_ids, un
     const unsigned lane = s & 31U;
     const std::uint64_t wmask = static_cast<std::uint64_t>(__ballot(active_leader != 0U));
     const unsigned before_in_wave = static_cast<unsigned>(__popcll(wmask & ((1ULL << lane) - 1ULL)));
-    if (lane == 0U) {
+    if (lane == 0U && wid < 4U) {
         s_wave_cnt[wid] = static_cast<unsigned>(__popcll(wmask));
     }
     __syncthreads();
 
     unsigned wave_off = 0U;
-    for (unsigned w = 0; w < wid; ++w) wave_off += s_wave_cnt[w];
+    for (unsigned w = 0; w < wid && w < 4U; ++w) wave_off += s_wave_cnt[w];
     const unsigned u_leader = wave_off + before_in_wave;
     if (active_leader != 0U) {
         d_uniq_eid[u_leader] = e_self;
@@ -569,6 +562,39 @@ __global__ void moe_dedup_slots128_kernel(const unsigned *__restrict__ d_ids, un
         d_uniq_mask[s * 2U + 0U] = m0;
         d_uniq_mask[s * 2U + 1U] = m1;
     }
+}
+
+template <int = 0>
+__global__ void moe_dedup_slots128_kernel(const unsigned *__restrict__ d_ids, unsigned total_slots,
+                                          unsigned *__restrict__ d_uniq_eid,
+                                          std::uint64_t *__restrict__ d_uniq_mask,
+                                          unsigned *__restrict__ d_uniq_count) {
+    const unsigned n = (total_slots < 128U) ? total_slots : 128U;
+    const unsigned s = threadIdx.x;
+    if (blockIdx.x != 0 || s >= 128U) return;
+
+    __shared__ unsigned s_ids[128];
+    if (s < n) s_ids[s] = d_ids[s];
+    __syncthreads();
+
+    emit_slots128(s_ids, n, d_uniq_eid, d_uniq_mask, d_uniq_count);
+}
+
+// One block, eight wave32 groups. Inactive rows still join the block.
+template<bool ScoreBias>
+__global__ void route_dedup128_kernel(const float *logits, const float *bias, unsigned n, unsigned k,
+                                      unsigned rows, unsigned *ids, float *weights, unsigned *eid,
+                                      std::uint64_t *mask, unsigned *count) {
+    __shared__ unsigned staged[128];
+    const unsigned row = threadIdx.x >> 5U;
+    if (row < rows) {
+        const unsigned off = row * k;
+        strix::moe::route512::cached_row<ScoreBias, true>(
+            logits + row * n, bias, n, k, ids + off, weights + off, threadIdx.x & 31U,
+            -strix::weight::scalar_float::u2f(0x7f800000U), staged + off);
+    }
+    __syncthreads();
+    emit_slots128(staged, rows * k, eid, mask, count);
 }
 
 template <int NS, int MAX_T>

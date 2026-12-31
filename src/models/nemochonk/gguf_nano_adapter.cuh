@@ -23,7 +23,7 @@
 #include "strix/serve/packed_segments.hpp"
 #include "strix/core/prefill_chunk_policy.hpp"
 #include "strix/moe/ep2_route_filter.hpp"
-#include "strix/moe/route_lane.hpp"
+#include "moe_core/route_cached.cuh"
 #ifdef __HIPCC__
 #include "core/iu4a4_gdp6_hip.hpp"
 #include "strix/hip/core/gdp_decode_fused.cuh"
@@ -7310,65 +7310,7 @@ __global__ void route_fast_batch_kernel(float *__restrict__ logits_b, const floa
     float peak = -sf::u2f(0x7f800000U);
 
     if (n <= 512U) {
-        float lv[16];
-        strix::moe::RouteLane16 list;
-        const float neg_inf = peak;
-#pragma unroll
-        for (int t = 0; t < 16; ++t) {
-            const unsigned i = lane + unsigned(t) * 32U;
-            if (i < n) {
-                lv[t] = logits[i];
-                list.scores[t] = strix::moe::route512::ranking_key<ScoreBias>(lv[t], bias[i]);
-            } else {
-                lv[t] = neg_inf;
-                list.scores[t] = neg_inf;
-            }
-        }
-        auto head = list.maximum(lane, neg_inf);
-        for (unsigned j = 0; j < k; ++j) {
-            // Shuffle copies only. Other lanes retain their local maxima.
-            float best_val = head.score;
-            unsigned best_idx = head.id;
-#ifdef __HIPCC__
-            for (int d = 16; d > 0; d >>= 1) {
-                const float ov = __shfl_down(best_val, d, 32);
-                const unsigned oi = __shfl_down(best_idx, d, 32);
-                if (ov > best_val || (ov == best_val && oi < best_idx)) { best_val = ov; best_idx = oi; }
-            }
-            best_idx = __shfl(best_idx, 0, 32);
-#else
-            for (int d = 16; d > 0; d >>= 1) {
-                const float ov = __shfl_down_sync(0xffffffffU, best_val, d);
-                const unsigned oi = __shfl_down_sync(0xffffffffU, best_idx, d);
-                if (ov > best_val || (ov == best_val && oi < best_idx)) { best_val = ov; best_idx = oi; }
-            }
-            best_idx = __shfl_sync(0xffffffffU, best_idx, 0);
-#endif
-            float a_lane = 0.f;
-#pragma unroll
-            for (int t = 0; t < 16; ++t) {
-                if (lane + unsigned(t) * 32U == best_idx) {
-                    a_lane = lv[t];
-                }
-            }
-#ifdef __HIPCC__
-            float a = __shfl(a_lane, int(best_idx & 31U), 32);
-#else
-            float a = __shfl_sync(0xffffffffU, a_lane, int(best_idx & 31U));
-#endif
-            if (lane == 0) {
-                ids[j] = best_idx;
-                a = fminf(a, 0.f) - log1pf(expf(-fabsf(a)));
-                weights[j] = a;
-                peak = fmaxf(peak, a);
-            }
-            if (j + 1U < k) list.refresh(head, lane, best_idx, neg_inf);
-        }
-        if (lane == 0) {
-            float sum = 0.f;
-            for (unsigned j = 0; j < k; ++j) { const float e = expf(weights[j] - peak); weights[j] = e; sum += e; }
-            for (unsigned j = 0; j < k; ++j) weights[j] /= sum;
-        }
+        strix::moe::route512::cached_row<ScoreBias>(logits, bias, n, k, ids, weights, lane, peak);
         return;
     }
 
@@ -7894,43 +7836,6 @@ __global__ void gdp_conv_silu_batch_kernel(float *__restrict__ history, const fl
     }
 #pragma unroll
     for (int t = 0; t < TCONV; ++t) history[c * TCONV + t] = p[t];
-}
-
-// Stage 1b: L2 normalize Q and K_0..K_{R-1} in parallel across all (head, tok)
-template <int K, int V, int R>
-__global__ void gdp_qk_l2norm_batch_kernel(float *__restrict__ x_conv_b, unsigned heads, float qk_eps) {
-    constexpr int W = K + (K + V) * R;
-    const unsigned h = blockIdx.x, tok = blockIdx.y;
-    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
-    if (wid > R) return;
-    float *base = x_conv_b + size_t(tok) * heads * W + h * W + wid * K;
-    float ss = 0.f;
-    for (int i = int(lane); i < K; i += 32) {
-        const float v = base[i];
-        ss = fmaf(v, v, ss);
-    }
-    ss = warp_bcast32(warp_sum32(ss), 0) + qk_eps;
-    const float inv = 1.f / sqrtf(ss);
-    for (int i = int(lane); i < K; i += 32) base[i] *= inv;
-}
-
-// Stage 1c: Precompute retain[tok, h] and inv_beta[tok, h, r] once per (h, tok)
-// instead of recomputing expf/log1pf/div 64x redundantly inside gdp_state_recur_reg_kernel!
-template <int R>
-__global__ void gdp_precompute_gates_kernel(float *__restrict__ decay_b, float *__restrict__ beta_b,
-                                            const float *__restrict__ log_a, const float *__restrict__ bias,
-                                            unsigned heads, unsigned n_tok, float floor_val) {
-    const unsigned h = blockIdx.x;
-    const unsigned tok = blockIdx.y * blockDim.x + threadIdx.x;
-    if (tok >= n_tok) return;
-    const float la_exp = expf(log_a[h]);
-    const float dt = decay_b[size_t(tok) * heads + h] + bias[h];
-    decay_b[size_t(tok) * heads + h] =
-        expf(fmaxf(floor_val, -la_exp * (fmaxf(dt, 0.f) + log1pf(expf(-fabsf(dt))))));
-    float *bp = beta_b + (size_t(tok) * heads + h) * R;
-#pragma unroll
-    for (int r = 0; r < R; ++r)
-        bp[r] = 1.f / (1.f + expf(-bp[r]));
 }
 
 // Stage 2: Warp-per-v register-resident state recurrence!
@@ -15249,14 +15154,26 @@ struct NanoRunner {
                 gdp_conv_silu_batch_kernel<128, 64, 3, 4><<<dim3(GH, (704 + 127) / 128), 128, 0, stream>>>(
                     st.history.p, pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_xconv->p, GH, T, sh, ssh);
             }
+            using strix::core::gdp::gdp_qk_l2norm_batch_kernel;
+            using strix::core::gdp::gdp_precompute_gates_kernel;
 #ifdef __HIPCC__
-            if (!use_g1)
+            static const bool fuse_qk_gates = strix::envcfg::flag("STRIX_NANO_GDP_QK_GATES", false);
+            if (fuse_qk_gates && q8_fast_capable && !use_g1 && T >= 2U && T <= 8U) {
+                strix::core::gdp::qk_gates_kernel<128, 64, 3><<<dim3(GH, T), 128, 0, stream>>>(
+                    pf.gdp_xconv->p, GH, 1e-6f, pf.gdp_decay->p, pf.gdp_beta_hr->p,
+                    gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"), -20.f);
+            } else
 #endif
-                gdp_qk_l2norm_batch_kernel<128, 64, 3><<<dim3(GH, T), 128, 0, stream>>>(
-                    pf.gdp_xconv->p, GH, 1e-6f);
-            gdp_precompute_gates_kernel<3><<<dim3(GH, (T + 255) / 256), 256, 0, stream>>>(
-                pf.gdp_decay->p, pf.gdp_beta_hr->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
-                GH, T, -20.f);
+            {
+#ifdef __HIPCC__
+                if (!use_g1)
+#endif
+                    gdp_qk_l2norm_batch_kernel<128, 64, 3><<<dim3(GH, T), 128, 0, stream>>>(
+                        pf.gdp_xconv->p, GH, 1e-6f);
+                gdp_precompute_gates_kernel<3><<<dim3(GH, (T + 255) / 256), 256, 0, stream>>>(
+                    pf.gdp_decay->p, pf.gdp_beta_hr->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
+                    GH, T, -20.f);
+            }
             double mc = prof_mark(); pf_prof.gdp_conv_ms += mc;
         }
 
@@ -16073,6 +15990,24 @@ struct NanoRunner {
             }
         }
 #endif
+#ifdef __HIPCC__
+        static const bool fuse_route = strix::envcfg::flag("STRIX_NANO_ROUTE_DEDUP128", false);
+        const bool fused_mask = fuse_route && ep_world == 1U && cfg.experts <= 512U &&
+            nano_launch::hip_single_dedup128(T, cfg.top_k, cfg.experts, q8_fast_capable, pf.cap,
+                pf.moe_ids->n, pf.d_uniq_eid->n, pf.d_uniq_mask->n);
+#endif
+        const auto route_rows = [&]() {
+            const float *bias = store.f32(p + "exp_probs_b.bias");
+#ifdef __HIPCC__
+            if (fused_mask) {
+                strix::hip::core::nano_slot::route_dedup128_kernel<kScoreBias><<<1, 256, 0, stream>>>(
+                    pf.moe_logits->p, bias, cfg.experts, cfg.top_k, T, pf.moe_ids->p, pf.moe_weights->p,
+                    pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                return;
+            }
+#endif
+            launch_route(T, stream, pf.moe_logits->p, bias, pf.moe_ids->p, pf.moe_weights->p);
+        };
         const auto moe_pair_dt = store.req(p + "ffn_gate_inp.weight").dtype;
         const bool moe_pair_same =
             store.req(p + "ffn_latent_down.weight").dtype == moe_pair_dt;
@@ -16104,8 +16039,7 @@ struct NanoRunner {
                 {store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent},
             }});
             prof_dec_mark(&dec_prof.moe_gate_ms);
-            launch_route(T, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
-                         pf.moe_ids->p, pf.moe_weights->p);
+            route_rows();
             prof_dec_mark(&dec_prof.moe_topk_ms);
 #endif
         } else if (((T >= 2 && T <= 4) || T == 8) && (moe_pair_bf16 ||
@@ -16203,8 +16137,7 @@ struct NanoRunner {
                     pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
             } else
 #endif
-            launch_route(T, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
-                         pf.moe_ids->p, pf.moe_weights->p);
+            route_rows();
             prof_dec_mark(&dec_prof.moe_topk_ms);
         } else {
             bool sc_cast = false;
@@ -16266,8 +16199,7 @@ struct NanoRunner {
                 cublas.gemm_bf16_f32(pf.w_bf16_tmp->p, pf.x_bf16->p, pf_y_cat->p, T, cfg.hidden, tot_r, stream);
                 split_pair_rows_kernel<<<T, 256, 0, stream>>>(pf_y_cat->p, pf.moe_logits->p, r0, pf.moe_z->p, r1);
                 pf_prof.moe_gate_gemm_ms += prof_mark();
-                launch_route(T, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
-                             pf.moe_ids->p, pf.moe_weights->p);
+                route_rows();
                 pf_prof.moe_topk_ms += prof_mark();
                 pf_prof.moe_route_ms = pf_prof.moe_gate_gemm_ms + pf_prof.moe_topk_ms + pf_prof.moe_lat_down_ms;
             } else
@@ -16296,8 +16228,7 @@ struct NanoRunner {
                     pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
             } else
 #endif
-            launch_route(T, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
-                         pf.moe_ids->p, pf.moe_weights->p);
+            route_rows();
             pf_prof.moe_topk_ms += prof_mark();
 #ifdef __HIPCC__
             launch_matmat(p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, T, cfg.hidden, cfg.latent, -1.f, sc_reuse, a4_moe_reuse, true, sc_x16);
@@ -16969,8 +16900,10 @@ struct NanoRunner {
                             q8::launch_moe_dedup_slots256_q8_1<4, true>(
                                 ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p, stream);
                         } else if (narrow) {
-                            strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
-                                ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                            if (!fused_mask) {
+                                strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
+                                    ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                            }
                         } else {
                             q8::launch_moe_dedup_slots256_q8_1<MW>(
                                 ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p, stream);
@@ -17035,8 +16968,10 @@ struct NanoRunner {
                     }
                 } else {
                     const unsigned dedup_grid_y = (total_slots < 16U) ? total_slots : 16U;
-                    strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
-                        pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                    if (!fused_mask) {
+                        strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
+                            pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                    }
                     if (up_exps.dtype == GgmlType::MXFP4_SOA) {
                         strix::hip::core::nano_slot::moe_mxfp4_soa_up_compact_dedup128_kernel<16, nano_launch::dedup128_rows><<<dim3((INTER + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
                             up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
