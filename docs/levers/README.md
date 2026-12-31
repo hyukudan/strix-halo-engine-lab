@@ -169,6 +169,7 @@ Removal candidates, not proven dead.
 - `STRIX_INKLING_SERVE_DRAFT_TAPS`
 - `STRIX_INKLING_SERVE_TAPES`
 - `STRIX_INT4_FP8_PREFILL`
+- `STRIX_INT4_G128_TILE128`
 - `STRIX_IU4A4_R16_WMMA`
 - `STRIX_MM_AB_STATE`
 - `STRIX_MM_DRAFT_AB`
@@ -1671,6 +1672,7 @@ Removal candidates, not proven dead.
 | `STRIX_INK_VERIFY_ROWS` | text | site | profile | `docs/models/inkling2-mini/README.md` |
 | `STRIX_INK_WIDE_GROUPED_MOE` | text | site | profile | `docs/models/inkling2-mini/README.md` |
 | `STRIX_INT4_FP8_PREFILL` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_INT4_G128_TILE128` | text | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_INTEL_GATHER_IMAGE_BYTES` | number | site | exact | `docs/architecture/backend-intel.md` |
 | `STRIX_INTEL_REFERENCE_BATCH` | flag | off | exact | `docs/architecture/backend-intel.md` |
 | `STRIX_INTEL_REFERENCE_REUSE` | flag | off | exact | `docs/architecture/backend-intel.md` |
