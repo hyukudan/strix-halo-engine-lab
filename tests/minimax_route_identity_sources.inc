@@ -442,7 +442,7 @@
 {"src/moe_core/microscaled_r1_pipe_plan.hpp", 0x7aace9c723b76a12ULL},
 {"src/moe_core/microscaled_r1_sp.hpp", 0x1f71ff5b0ba0f3a8ULL},
 {"src/moe_core/microscaled_r1_sp_launch.hpp", 0x0f4aebd6de50bd75ULL},
-{"src/moe_core/moe_q8_1.cuh", 0x6ee8a01c2a1fc9beULL},
+{"src/moe_core/moe_q8_1.cuh", 0xba686f6dc9bca4eaULL},
 {"src/moe_core/nvfp4_act_rule.hpp", 0xc8f1ef40f62175cbULL},
 {"src/moe_core/one_split_prefill.hpp", 0xa7250c727ebb16cdULL},
 {"src/moe_core/packed_expert_rows.hpp", 0x33a865e3ec028e28ULL},

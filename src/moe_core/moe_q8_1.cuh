@@ -9,6 +9,7 @@
 #endif
 #include "../core/act_q8_1.cuh"
 #include "b17_lane_reader.cuh"
+#include <strix/env_flags.hpp>
 #include <strix/moe/w2_pair_reader.hpp>
 
 namespace strix::moe_core::q8_1 {
@@ -335,7 +336,41 @@ __device__ __forceinline__ void load_b17_u32x4(
     load_b17_e8m0_u32x4(blk, safe_tail, unused_e8m0, w0, w1, w2, w3);
 }
 
-template <int RPB = 16, int MAX_T = 8>
+// All waves visit the same hits. Only dispatch on complete row blocks:
+// both barriers must include every wave, including across grid-stride reuse.
+template <int RPB, int Width>
+__device__ __forceinline__ void store_b17_w1_transposed(
+    const float (&sums)[Width], const unsigned (&slots)[Width], int ns,
+    float *out, unsigned inter, float clamp) {
+    static_assert(Width <= 32);
+    // Pad the planes so lanes 0..3 write different banks.
+    __shared__ float partial[4][Width * RPB + 1];
+    __shared__ unsigned slot[Width];
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned wave = threadIdx.x >> 5U;
+#pragma unroll
+    for (int t = 0; t < Width; ++t) {
+        if (t >= ns) break;
+        float v = sums[t];
+#pragma unroll
+        for (int offset = 16; offset >= 4; offset >>= 1)
+            v += strix::core::warp_xor32(v, offset);
+        if (lane < 4U) partial[lane][unsigned(t) * RPB + wave] = v;
+        if (threadIdx.x == 0U) slot[t] = slots[t];
+    }
+    __syncthreads();
+    const unsigned i = threadIdx.x;
+    if (i < unsigned(ns) * RPB) {
+        // Lane zero's XOR 2 then XOR 1, including operand order.
+        const float even = partial[0][i] + partial[2][i];
+        const float odd = partial[1][i] + partial[3][i];
+        const unsigned row = blockIdx.x * RPB + i % RPB;
+        out[size_t(slot[i / RPB]) * inter + row] = apply_sq_clamp_q8_1(even + odd, clamp);
+    }
+    __syncthreads();
+}
+
+template <int RPB = 16, int MAX_T = 8, bool Transpose = false>
 __global__ void moe_b17_up_dedup128_q8_1_kernel(
     const std::uint8_t *__restrict__ up_exps,
     const unsigned *__restrict__ d_uniq_eid,
@@ -412,6 +447,10 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
                 const float d_x = __ldg(sz_b + size_t(toks[t]) * n_groups_64 + grp64);
                 sums[t] = fmaf(d_w * d_x, static_cast<float>(a0 + a1), sums[t]);
             }
+        }
+        if constexpr (Transpose) {
+            store_b17_w1_transposed<RPB>(sums, slots, ns, d_act_orig, inter, clamp);
+            continue;
         }
 #pragma unroll
         for (int t = 0; t < MAX_T; ++t) {
@@ -531,6 +570,14 @@ inline void launch_moe_b17_up_dedup128_q8_1(
     unsigned dedup_grid_y,
     stream_t stream,
     unsigned experts = 0U) {
+    if constexpr (RPB == 16 && MAX_T <= 8) {
+        if (inter % RPB == 0U && strix::envcfg::moe_b17_w1_transpose()) {
+            moe_b17_up_dedup128_q8_1_kernel<RPB, MAX_T, true><<<dim3((inter + RPB - 1U) / RPB, dedup_grid_y), RPB * 32U, 0, stream>>>(
+                up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
+                latent, inter, top_k, clamp, experts);
+            return;
+        }
+    }
     moe_b17_up_dedup128_q8_1_kernel<RPB, MAX_T><<<dim3((inter + RPB - 1U) / RPB, dedup_grid_y), RPB * 32U, 0, stream>>>(
         up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
         latent, inter, top_k, clamp, experts);
@@ -1184,7 +1231,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
     }
 }
 
-template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4, bool Full16 = false>
+template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4, bool Full16 = false, bool Transpose = false>
 __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TILE_T)) void moe_b17_up_dedup256_q8_1_kernel(
     const std::uint8_t *__restrict__ up_exps,
     const unsigned *__restrict__ d_uniq_eid,
@@ -1242,6 +1289,10 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
 
                 if constexpr (Packed) {
                     store_b17_full16<true>(sums, full16_slots(d_uniq_mask, u), d_act_orig, inter, clamp);
+                    return;
+                }
+                if constexpr (Transpose) {
+                    store_b17_w1_transposed<RPB>(sums, slots, ns, d_act_orig, inter, clamp);
                     return;
                 }
 #pragma unroll
@@ -1535,6 +1586,14 @@ inline void launch_moe_b17_up_dedup256_q8_1(
     stream_t stream,
     unsigned experts = 0U) {
     if (dedup_grid_y == 0U) return;
+    if constexpr (RPB == 8 && TILE_T <= 16 && !USE_LDS && !Full16) {
+        if (inter % RPB == 0U && strix::envcfg::moe_b17_w1_transpose()) {
+            moe_b17_up_dedup256_q8_1_kernel<RPB, TILE_T, USE_LDS, MASK_WORDS, Full16, true><<<dim3((inter + unsigned(RPB) - 1U) / unsigned(RPB), dedup_grid_y), unsigned(RPB) * 32U, 0, stream>>>(
+                up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
+                latent, inter, top_k, clamp, experts);
+            return;
+        }
+    }
     moe_b17_up_dedup256_q8_1_kernel<RPB, TILE_T, USE_LDS, MASK_WORDS, Full16><<<dim3((inter + unsigned(RPB) - 1U) / unsigned(RPB), dedup_grid_y), unsigned(RPB) * 32U, 0, stream>>>(
         up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
         latent, inter, top_k, clamp, experts);

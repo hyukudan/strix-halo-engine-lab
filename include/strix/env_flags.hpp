@@ -245,6 +245,11 @@ inline bool nano_hc_x16_deferred() {
     return enabled;
 }
 
+inline bool moe_b17_w1_transpose() {
+    static const bool enabled = flag("STRIX_MOE_B17_W1_TRANSPOSE", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
 inline bool nano_t16_q8_1(bool default_on = false) {
     return flag("STRIX_NANO_T16_Q8_1", default_on, EnvFlagMatch::exact);
 }
