@@ -352,7 +352,7 @@ Set to `0` and restart to restore the incumbent.
 
 `STRIX_MOE_B17_UP_READAHEAD=1` lets the shared B17 Q8_1 dedup128 W1 kernel
 load the next expert's block before the current FP32 reduction and store.
-Applies to rows of at most 32 blocks. An eligible W1 transpose takes precedence.
+Applies to rows of at most 32 blocks. Combines with eligible W1 transpose.
 The reduction order is unchanged. Default off pending device identity and timing
 checks. Set to `0` and restart to restore the incumbent schedule.
 
