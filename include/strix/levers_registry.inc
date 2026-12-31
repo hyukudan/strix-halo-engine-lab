@@ -1267,6 +1267,8 @@
 {"STRIX_HTTP_EAGER_SLOTS", "text", "site", "unclassified", "docs/engine/serving/serving.md"},
 {"STRIX_HTTP_SLOT_TIMING", "flag", "off", "diagnostic", ""},
 {"STRIX_HTTP_SPARE_SLOTS", "flag", "on", "unclassified", "docs/engine/serving/serving.md"},
+{"STRIX_HY4_CUDA_ENGRAM_HOST_WAIT_US", "number", "site", "exact", ""},
+{"STRIX_HY4_CUDA_ENGRAM_RT_PRIORITY", "flag", "off", "exact", ""},
 {"STRIX_HY4_CUDA_ENGRAM_SPEC_BATCH", "number", "site", "exact", ""},
 {"STRIX_HY4_CUDA_ENGRAM_WAIT_STATS", "flag", "off", "operational", ""},
 {"STRIX_HY4_CUDA_FUSE_VB_A8", "text", "off", "unclassified", ""},
