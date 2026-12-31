@@ -1607,7 +1607,9 @@ void validate_prompt_pieces(const CohortConfig& config, PromptPieceRule rule, st
             throw std::invalid_argument("cohort decoder: bounded prompt slices need the backend's piece rule");
         if (busy >= config.prompt_slice)
             throw std::invalid_argument("cohort decoder: the decoding slice must be smaller than the prompt slice");
-        if (std::uint64_t{busy} / rule.align * rule.align <= 2ULL * rule.short_rows + rule.align)
+        // With no short form every nonempty tail is legal, even after a single aligned unit.
+        if (rule.short_rows == 0U ? busy < rule.align
+                                  : std::uint64_t{busy} / rule.align * rule.align <= 2ULL * rule.short_rows + rule.align)
             throw std::invalid_argument("cohort decoder: the decoding slice is too short for the backend's piece rule");
         if (slice_first_chunk != config.prompt_slice)
             throw std::invalid_argument("cohort decoder: bounded prompt slices need the prompt slice to be one backend chunk");

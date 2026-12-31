@@ -238,6 +238,23 @@ public:
     std::uint32_t rows_per_forward() const override { return lanes_ == 1U ? (speculative_ ? max_verify_rows_ : 1U) : lanes_; }
     std::uint32_t max_positions() const override { return forward_.context(); }
     bool prefill_emits_first() const override { return true; }
+    sv::PromptPieceRule prompt_piece_rule() const override { return {slice_alignment_, 0U}; }
+
+    void configure_prefill(sv::CohortConfig& config) {
+        config.prompt_slice = forward_.context();
+        if (lanes_ <= 1U) return;
+        const auto cap = envcfg::number<std::uint32_t>("STRIX_HY4_CUDA_PREFILL_SLICE", 0U);
+        if (cap == 0U) return;
+        // prefill_slot(..., 0) commits position, KV and Engram token history per max_chunk_rows()
+        // block. Yield only between those blocks, leaving the original final tail intact.
+        const auto chunk = forward_.max_chunk_rows();
+        if (cap % chunk != 0U)
+            throw std::invalid_argument("STRIX_HY4_CUDA_PREFILL_SLICE must be a multiple of the resolved CUDA chunk (" +
+                                        std::to_string(chunk) + " rows)");
+        if (cap >= config.prompt_slice) return;
+        slice_alignment_ = chunk;
+        config.prompt_slice_decoding = cap;
+    }
     bool supports_final_logits() const override { return true; }
     bool reads_window_rows() const override { return lanes_ == 1U; }
     bool reads_host_window_rows() const override { return lanes_ == 1U; }
@@ -482,6 +499,7 @@ private:
 
     cb::Hy4CudaForward& forward_;
     std::uint32_t lanes_ = 1U;
+    std::uint32_t slice_alignment_ = 0U;
     std::uint32_t vocab_ = 0U;
     std::uint32_t max_verify_rows_ = kMaxCudaVerifyRows;
     bool speculative_ = false;
@@ -684,7 +702,7 @@ SessionAssets load_cuda_service(const Options& options, const PackFacts& pack) {
     assets.tokenizer = std::move(tokenizer);
     assets.execution_identity = std::move(execution_identity);
     assets.cohort = &state->backend;
-    assets.cohort_config.prompt_slice = state->options.context;
+    state->backend.configure_prefill(assets.cohort_config);
     assets.cohort_config.context_draft = false;  // LaneSpeculator owns lookup.
     assets.cohort_config.lane_speculation.enabled = speculative;
     assets.cohort_config.sampled_drafts = speculative;

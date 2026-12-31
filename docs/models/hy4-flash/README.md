@@ -137,6 +137,12 @@ and HIP greedy decode when VRAM headroom allows (`STRIX_HY4_SCREENED_LM_HEAD=0` 
 `STRIX_SCREENED_HEAD=0` disables; reset under TP2). The proposed IU4 attention pack remains pending. Two whole-model workers can use the
 [replica router](../../engine/serving/serving.md#replica-routing).
 
+On single-node CUDA with `--slots` above one, `STRIX_HY4_CUDA_PREFILL_SLICE` caps prompt rows
+per pass while another slot decodes. Unset or `0` keeps full-context calls. For example,
+use `--prompt-rows 512` with `STRIX_HY4_CUDA_PREFILL_SLICE=1024` to yield after two
+512-row chunks. Positive caps must be multiples of the resolved CUDA chunk size.
+Caps at or above context leave scheduling unchanged. Device parity and latency are pending.
+
 For CUDA whole-graph trunk decode and verification, `STRIX_HY4_CUDA_SHORT_MLA_BUCKETS=1`
 rounds dense prefixes up to 128, 256, 384 or 512 keys. Each bound uses a separate
 graph and retains the 64-key split order and sliding-window limit. The default
