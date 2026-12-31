@@ -133,6 +133,8 @@ private:
 
     dist::Transport* transport_ = nullptr;
     Options options_;
+    dist::link::PipelinedExchange* pipeline_ = nullptr;
+    std::mutex pipeline_mutex_;  // failure publication waits for retained TX slices
     std::size_t stride_ = 0, max_chunks_ = 0;
     std::byte* tx_host_ = nullptr;
     std::byte* rx_host_ = nullptr;

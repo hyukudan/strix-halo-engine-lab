@@ -1,5 +1,7 @@
 #include "xport/borrowed_transport.hpp"
 #include "xport/wire.hpp"
+#include "xport/bulk_pipeline.hpp"
+#include "xport/framed_exchange.hpp"
 
 #include <array>
 #include <stdexcept>
@@ -175,12 +177,13 @@ void fallback() {
     require(serial.phase == 2);
     require(borrowed.state().empty());
     borrowed.abort("default no-op");
+    require(!borrowed.pipelined_exchange());
     require(!borrowed.verifies_delivery());  // the base default: nothing proven
 }
 
 // The borrower reports exactly what the backend proves about delivered bytes, and the channel's deferred payload CRC
 // follows it: deferred only over a verifying transport, checked before publication otherwise.
-struct Verified final : strix::dist::Transport {
+struct Verified : strix::dist::Transport {
     bool verified = true;
     void send(std::span<const std::byte>) override {}
     void receive(std::span<std::byte>) override {}
@@ -188,6 +191,56 @@ struct Verified final : strix::dist::Transport {
     std::string name() const override { return "verified"; }
     bool verifies_delivery() const noexcept override { return verified; }
 };
+struct PipelineBackend final : Verified, strix::dist::link::PipelinedExchange {
+    std::string events;
+    bool fail_settle = false;
+    PipelinedExchange* pipelined_exchange() noexcept override { return this; }
+    void exchange(std::span<const std::byte> out, std::span<std::byte> in) override {
+        events += 'H';
+        std::memcpy(in.data(), out.data(), out.size());
+    }
+    void exchange_pipelined(std::span<const std::byte> out, std::span<std::byte> in, bool last,
+                            strix::dist::link::ExchangeDigests*) override {
+        events += last ? 'L' : 'P';
+        std::memcpy(in.data(), out.data(), out.size());
+    }
+    void settle_pipelined() override {
+        events += 'S';
+        if (fail_settle) throw std::runtime_error("settle");
+    }
+    void abort(const std::string&) override { events += 'A'; }
+    void release_pipelined() noexcept override { events += 'R'; }
+};
+
+void pipeline() {
+    using namespace strix::xport;
+    PipelineBackend backend;
+    BorrowedTransport<BorrowedAbort::forward, BorrowedState::base_default> borrowed(backend);
+    BorrowedTransport<BorrowedAbort::base_default> no_abort(backend);
+    require(!no_abort.pipelined_exchange());
+    require(borrowed.pipelined_exchange() == &backend);
+    struct Header { std::uint64_t magic, sequence, pad[6]; };
+    BulkChannel<Header> frame(3);
+    std::array<std::byte, 256> tx{}, rx{};
+    for (auto form : {frame_rendezvous, frame_joined}) {
+        backend.events.clear();
+        BulkPipeline run(borrowed, borrowed.pipelined_exchange(), {tx.data(), 130});
+        auto wire = [&](auto out, auto in) { run.exchange(out, in); };
+        auto crcs = []() -> std::uint32_t* { return nullptr; };
+        (void)frame.exchange(wire, form, Header{1, 2, {}}, 3, tx, rx, 130, 64, false,
+                             [](auto a, auto b) { return a.sequence == b.sequence; }, [] {},
+                             [&](std::size_t k) { if (k == 3) require(backend.events.back() == 'S'); }, crcs, crcs);
+        require(backend.events == (form == frame_joined ? "PPLS" : "HPPLS"));
+    }
+    backend.events.clear();
+    backend.fail_settle = true;
+    try {
+        BulkPipeline run(borrowed, borrowed.pipelined_exchange(), tx);
+        run.exchange(tx, rx);
+    } catch (const std::runtime_error&) {}
+    require(backend.events == "LSAR");
+}
+
 void delivery() {
     Verified backend;
     strix::xport::BorrowedTransport<> borrowed(backend);
@@ -215,4 +268,5 @@ int main() {
     forwarding<BorrowedAbort::forward, BorrowedState::forward>(); // GLM.
     fallback();
     delivery();
+    pipeline();
 }

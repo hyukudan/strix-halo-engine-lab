@@ -382,6 +382,7 @@ SITE_TIERS = {
     # default 1 (=0 off).
     "STRIX_DS41_TP_DOWN": "exact",
     # src/xport/staging.hpp: staging ring depth [2, 256] (default 2), bit-exact transport scheduling.
+    "STRIX_XPORT_BULK_PIPELINE": "operational",
     "STRIX_XPORT_STAGING_SLOTS": "operational",
     # include/strix/dist/host_wait.hpp, docs/models/minimax-m3.1/README.md: stderr host-wait timing instrumentation.
     "STRIX_XPORT_TIMED_WAIT": "diagnostic",

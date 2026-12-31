@@ -2736,6 +2736,7 @@
 {"STRIX_WINDOW_TIMING", "text", "site", "diagnostic", "docs/getting-started/engine-reference.md"},
 {"STRIX_WMMA_PREFILL_PANEL", "choice", "site", "unclassified", ""},
 {"STRIX_WMMA_PREFILL_PANEL_TRACE", "flag", "off", "diagnostic", ""},
+{"STRIX_XPORT_BULK_PIPELINE", "flag", "off", "operational", ""},
 {"STRIX_XPORT_DECODE_EAGER", "text", "site", "unclassified", "docs/models/deepseek-v4.1/production-defaults.md"},
 {"STRIX_XPORT_SMALL_SPIN", "text", "site", "unclassified", "docs/engine/transport/communicator.md"},
 {"STRIX_XPORT_SPLIT_ROWS", "text", "site", "unclassified", ""},

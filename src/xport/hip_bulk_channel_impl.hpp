@@ -1,6 +1,8 @@
 #pragma once
 // Instantiate the shared chunked channel in the binding translation unit.
 #include "hip_bulk_channel.hpp"
+#include "bulk_pipeline.hpp"
+#include "strix/env_flags.hpp"
 #include "channel_publish_hip.hpp"
 #include "exchange_format_hip.hpp"
 #include "stream_retirement.hpp"
@@ -89,6 +91,8 @@ HipBulkChannel<Traits, OptionsType>::HipBulkChannel(dist::Transport& borrowed, O
     // memory pair), skip redundant per-chunk CPU CRC32C passes and worker threads. Both ranks agree on
     // transport_->verifies_delivery() from pairing, and joined/rendezvous headers check Header::chunk bit 31.
     if (options_.crc && transport_->verifies_delivery()) options_.crc = false;
+    if (envcfg::flag("STRIX_XPORT_BULK_PIPELINE", false) && transport_->verifies_delivery())
+        pipeline_ = transport_->pipelined_exchange();
     max_chunks_ = (options_.capacity + options_.chunk - 1) / options_.chunk;
     // The joined form writes its record (identity, CRC list) behind the payload of the slot.
     const std::size_t tail = options_.joined ? BulkChannel<Header>::tail_bytes(max_chunks_) : 0;
@@ -406,8 +410,14 @@ void HipBulkChannel<Traits, OptionsType>::fail(const std::string& why, pair::Fai
     }
     if (first) {
         failed_.store(true, std::memory_order_release);
-        release_flags();
+        if (!pipeline_) release_flags();
         try { transport_->abort_pair({options_.rank, reason}, why); } catch (...) {}
+        if (pipeline_) {
+            // Interrupt blocked I/O first. A concurrent drain/close must not let
+            // queued stream writes reuse a slot while replay still reads it.
+            std::lock_guard<std::mutex> guard(pipeline_mutex_);
+            release_flags();
+        }
     }
     throw std::runtime_error(why);
 }
@@ -499,8 +509,14 @@ void HipBulkChannel<Traits, OptionsType>::process(const Job& job) {
     if (options_.crc) post_lane(tx_lane_, tx, job.bytes, count, deadline);  // the TX slot is complete: every chunk is ready
     const Header mine = Traits::header(options_, job.sequence, job.bytes, job.tag);
     const auto kind = static_cast<std::uint32_t>(job.tag.kind);
+    std::unique_lock<std::mutex> guard(pipeline_mutex_, std::defer_lock);
+    if (pipeline_) {
+        guard.lock();
+        if (failed_.load(std::memory_order_acquire)) throw std::runtime_error(error_message("bulk exchange cancelled"));
+    }
+    BulkPipeline run(*transport_, count > 1 ? pipeline_ : nullptr, {tx, job.bytes});
     const auto wire = [&](std::span<const std::byte> out, std::span<std::byte> in) {
-        peer_wait_.measure(kind, [&] { transport_->exchange(out, in); });
+        peer_wait_.measure(kind, [&] { run.exchange(out, in); });
     };
     unsigned published = 0;
     const auto landed = [&](std::size_t chunks) {
@@ -523,9 +539,12 @@ void HipBulkChannel<Traits, OptionsType>::process(const Job& job) {
                                job.bytes, options_.chunk, options_.crc,
                                Traits::same_identity, start_rx, landed, tx_crcs, rx_crcs);
     } catch (const std::exception& e) {
+        run.cancel();
+        if (guard.owns_lock()) guard.unlock();
         if (failed_.load()) throw;
         fail(error_message(e.what()));
     }
+    if (guard.owns_lock()) guard.unlock();
     const auto t2 = peer.landed;
     auto previous = __atomic_load_n(&flags_host_[kRxFlag], __ATOMIC_RELAXED);
     if (previous == ~std::uint64_t{0} ||

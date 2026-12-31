@@ -28,6 +28,11 @@ public:
     // Inherit exchange-then-callback, even when the backend supports overlap.
     [[nodiscard]] std::string name() const override { return t_.name(); }
     [[nodiscard]] bool verifies_delivery() const noexcept override { return t_.verifies_delivery(); }
+    [[nodiscard]] dist::link::PipelinedExchange* pipelined_exchange() noexcept override {
+        // Failure cleanup needs to abort the underlying service before releasing retained buffers.
+        if constexpr (Abort == BorrowedAbort::forward) return t_.pipelined_exchange();
+        return nullptr;
+    }
     [[nodiscard]] bool in_process() const noexcept override { return t_.in_process(); }
     void abort(const std::string& why) override {
         if constexpr (Abort == BorrowedAbort::forward) t_.abort(why);

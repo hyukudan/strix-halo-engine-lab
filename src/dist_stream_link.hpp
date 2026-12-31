@@ -172,22 +172,13 @@ struct ExchangeDigests {
 };
 // The part of a transport that moves messages over integrity links (the USB4 host path). A layer above finds it with
 // dynamic_cast on its Transport; a transport without it keeps the checks of that layer unchanged.
-class VerifiedExchange {
+class VerifiedExchange : public PipelinedExchange {
 public:
     // exchange() / exchange_eager() (eager_bytes as there, 0: none) that also reports the digests of `out` and `in`.
     // `resendable`: `out` is kept until acknowledged whatever the transport's small-message policy (a record that
     // closes a run of chunks must be as repairable as the chunks).
     virtual void exchange_verified(std::span<const std::byte> out, std::span<std::byte> in, std::size_t eager_bytes,
                                    ExchangeDigests* digests, bool resendable) = 0;
-    // The same exchange for a run of bulk chunks: it returns when `out` is handed to the driver and `in` has arrived,
-    // without waiting for the peer's acknowledgement of `out`. `out` is not copied: it must stay unchanged until
-    // settle_pipelined() returns. `last`: no further chunk follows before the settle (its acknowledgement is not delayed).
-    virtual void exchange_pipelined(std::span<const std::byte> out, std::span<std::byte> in, bool last, ExchangeDigests* digests) = 0;
-    // Every pipelined chunk is acknowledged by the peer (or the transport failed by name): the buffers are the caller's again.
-    virtual void settle_pipelined() = 0;
-    // The owner of the pipelined buffers is about to free them: after a failure (no settle) no thread of the transport
-    // reads them once this returns.
-    virtual void release_pipelined() noexcept = 0;
 
 protected:
     ~VerifiedExchange() = default;

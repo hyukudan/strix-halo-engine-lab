@@ -573,6 +573,7 @@ public:
     // With the integrity links every path (eager, striped, threaded) hands over only units whose sequence and CRC32C
     // matched; a unit that cannot be repaired ends the call with an error instead of reaching the caller.
     [[nodiscard]] bool verifies_delivery() const noexcept override { return integrity_; }
+    [[nodiscard]] link::PipelinedExchange* pipelined_exchange() noexcept override { return integrity_ ? this : nullptr; }
     link::Link& integrity_diagnostic_link() {
         if (links_.empty()) throw std::invalid_argument("USB4 fault injection needs host-stream integrity");
         return *links_.front();
