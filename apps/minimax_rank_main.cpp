@@ -2612,7 +2612,14 @@ int main(int argc, char** argv) {
             const auto c1 = sp.find(':'), c2 = sp.find(':', c1 + 1), c3 = sp.find(':', c2 + 1);
             const std::string name = sp.substr(0, c1);
             const int steps = std::stoi(sp.substr(c2 + 1, c3 - c2 - 1));
-            const auto g = spec_session(eng, *drafter, name, read_u32(sp.substr(c1 + 1, c2 - c1 - 1)), steps, sp.substr(c3 + 1), out_dir);
+            const auto policy = sp.substr(c3 + 1);
+            std::uint32_t policy_hash = 2166136261U;
+            for (const char ch : policy)
+                policy_hash = (policy_hash ^ static_cast<unsigned char>(ch)) * 16777619U;
+            const auto peer_spec = eng.peer2(policy_hash, static_cast<std::uint32_t>(steps));
+            if (peer_spec[0] != policy_hash || peer_spec[1] != static_cast<std::uint32_t>(steps))
+                throw std::runtime_error("MiniMax ranks disagree on --spec policy or steps");
+            const auto g = spec_session(eng, *drafter, name, read_u32(sp.substr(c1 + 1, c2 - c1 - 1)), steps, policy, out_dir);
             const auto it = plain.find(name);
             if (it != plain.end()) {
                 const auto& ref = it->second;

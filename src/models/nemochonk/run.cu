@@ -1275,6 +1275,17 @@ int main(int argc, char **argv) try {
                 opened.host->abort_pair({rank, pair::FailureReason::protocol}, msg);
                 throw pair::ProtocolError(msg);
             }
+            std::uint64_t prompt_hash = 14695981039346656037ULL;
+            for (const auto id : ids) prompt_hash = (prompt_hash ^ id) * 1099511628211ULL;
+            const std::array<std::uint64_t, 8> config{
+                eff_mtp_k, fast_model.has_mtp(), concurrency, prompt_hash, ids.size(), count,
+                prefill_chunk, use_multislot && distinct_prompts};
+            std::array<std::uint64_t, 8> peer_config{};
+            opened.host->exchange(std::as_bytes(std::span(config)),
+                                  std::as_writable_bytes(std::span(peer_config)));
+            if (config != peer_config)
+                throw pair::ProtocolError("flash_fast pair mismatch in MTP, concurrency, prompt, max tokens or prefill chunk");
+
             const auto peer_decode_wire = pair::int8_g256_wire::decode_decode_compact_wire(peer_caps[2] & 3U);
             const auto agreed_decode_wire =
                 pair::int8_g256_wire::negotiate_decode_compact_wire(req_decode_wire, peer_decode_wire);

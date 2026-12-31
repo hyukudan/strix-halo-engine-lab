@@ -40,6 +40,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <span>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -247,6 +249,29 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     if (a.mode == "bench")
         for (const auto R : parse_list(a.bench_rows)) widest = std::max(widest, R);
     const std::uint32_t window_rows = ds::verify_window_rows(spec && ds::chain_policy_from_env().on(), widest, a.window_rows);
+    const auto forced = spec ? forced_windows_from_env() : std::vector<std::uint32_t>{};
+    const auto initial_policy = ds::window_policy_from_env();
+    {
+        const auto& policy = initial_policy;
+        std::uint64_t forced_hash = 14695981039346656037ULL;
+        for (const auto rows : forced) forced_hash = (forced_hash ^ rows) * 1099511628211ULL;
+        // Compare resolved controller settings, never pointer values or learned state.
+        const double bandwidth = policy.controller ? policy.controller->expert_bytes_per_second() : 0.0;
+        constexpr std::size_t fields = 9U;
+        std::array<std::uint64_t, fields + ds::block_size + 1U> local{
+            window_rows, spec, forced.size(), forced_hash, policy.drafts, policy.automatic,
+            bool(policy.survival), bool(policy.controller), std::bit_cast<std::uint64_t>(bandwidth)};
+        for (std::size_t i = 0; i < policy.cost.size(); ++i)
+            local[fields + i] = std::bit_cast<std::uint32_t>(policy.cost[i]);
+        decltype(local) peer{};
+        comm.exchange_host(std::as_bytes(std::span(local)), std::as_writable_bytes(std::span(peer)),
+                           {static_cast<std::uint32_t>(strix::dist::TagKind::control), 1004U, 0U});
+        if (local != peer) {
+            const std::string msg = "DSpark ranks disagree on window rows, forced windows or window policy";
+            comm.transport().abort_pair({rank, strix::pair::FailureReason::protocol}, msg);
+            throw std::runtime_error(msg);
+        }
+    }
     const std::uint32_t max_rows = window_rows == 0U ? strix::deepseek41::DeviceForward::max_window_rows : window_rows;
     for (const auto R : oracle_rows)
         if (R < 1U || R > max_rows) throw std::invalid_argument("--oracle-rows 1.." + std::to_string(max_rows));
@@ -302,7 +327,6 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     // STRIX_DS41_DSPARK_TRACE=FILE (spec, rank 0): one JSON line per window (input position, the 5 proposals and
     // confidences, verified rows, the target's tokens for them, accepted, draft / verify / append ms), and one line per
     // prompt with the prompt and the generated tokens. Output tokens are unchanged.
-    const auto forced = spec ? forced_windows_from_env() : std::vector<std::uint32_t>{};
     std::FILE* trace = nullptr;
     if (const char* tv = ::strix::levers::raw("STRIX_DS41_DSPARK_TRACE"); spec && rank == 0U && tv != nullptr && *tv != 0) {
         trace = std::fopen(tv, "a");
@@ -318,7 +342,8 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
             }
         }
         if (print && set.size() > 1U) std::printf("==== prompt %zu of %zu (%zu tokens)\n", si, set.size(), prompt.size());
-        const auto policy = ds::window_policy_from_env();
+        // Each prompt starts with fresh adaptive state.
+        const auto policy = si == 0U ? initial_policy : ds::window_policy_from_env();
         // chained windows: off by default (the incumbent windows, no second block, no capture)
         auto chain = ds::chain_policy_from_env();
         chain.max_drafts = strix::spec::chain::window_cap(ds::chain_blocks, ds::block_size, fwd.window_rows(), 0U);

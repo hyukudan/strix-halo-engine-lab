@@ -11760,7 +11760,8 @@ struct NanoRunner {
         prefill_chunk = rows;
     }
 
-    void agree_ep_policy(unsigned draft, unsigned copy_max, std::string_view tier, unsigned batch) {
+    void agree_ep_policy(unsigned draft, unsigned copy_max, std::string_view tier, unsigned batch,
+                         bool mtp_adaptive, bool mtp_h_first, bool mtp_pre_norm) {
         const auto requested = wire::decode_compact_wire_mode(wire::WireFormat::bf16);
         const bool mapped = join::mapped_decode_join_enabled() && decode_mode == DecodeMode::tp2;
         if (hybrid_ring_tp2() && mapped && requested == wire::WireFormat::int8_g256)
@@ -11778,7 +11779,10 @@ struct NanoRunner {
         const unsigned hybrid_flags = unsigned(hybrid_ring_tp2()) |
                                       (unsigned(drafter_ring) << 1U) |
                                       (unsigned(decode_skip_indexer) << 2U) |
-                                      ((unsigned(iu4a4_group_mode()) & 3U) << 3U);
+                                      ((unsigned(iu4a4_group_mode()) & 3U) << 3U) |
+                                      (unsigned(mtp_adaptive) << 5U) |
+                                      (unsigned(mtp_h_first) << 6U) |
+                                      (unsigned(mtp_pre_norm) << 7U);
         ep_hooks.agree({0x45503202U, ep_rank, layout, wire::encode_decode_compact_wire(decode_wire),
                         unsigned(ep_hooks.has_direct), overlap, prefill_chunk, draft, batch,
                         tier == "exact" ? 0U : (tier == "fast" ? 1U : 2U),
@@ -20964,7 +20968,8 @@ inline int run_main(int argc, char **argv) {
         ? strix::envcfg::number<unsigned>("STRIX_NANO_COPY_MAX", 7U, 0U, strix::lookup::max_draft) : 0U;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     if (eff_ep_world > 1U) {
-        runner.agree_ep_policy(runner.mtp_drafter ? mtp_draft : 0U, copy_max, profile, concurrency);
+        runner.agree_ep_policy(runner.mtp_drafter ? mtp_draft : 0U, copy_max, profile, concurrency,
+                               mtp_adaptive, mtp_h_first, mtp_pre_norm);
         runner.plan_ep_prefill();
     }
 #endif
