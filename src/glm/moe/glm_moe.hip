@@ -854,7 +854,8 @@ template <int MaxR, bool Pipe> void launch_rows(const Args& a, bool router, hipS
     const bool auto_splitk1 = forced == 0U && strix::moe_core::decode_splitk1_enabled() &&
                               strix::moe_core::decode_splitk1_fills_device(kGuGroups * gu_slots * 2U);
     const unsigned sg = auto_splitk1 ? kGateSplits : split_group(static_cast<unsigned>(MaxR));
-    // Keep the chosen split and workspace contract. Only specialize the ordinary SG2 trellis path.
+    // Keep the chosen split and workspace contract. Only specialize the ordinary SG2 trellis path
+    // (effective when STRIX_GLM_MOE_SG=2 or STRIX_MOE_EXL3_SPLITK1=0; default auto_splitk1 picks SG32).
     if constexpr (MaxR == 8 && !Pipe) {
         if (sg == 2 && a.rows >= 5 && a.rows < 8 &&
             strix::envcfg::flag("STRIX_GLM_MOE_TRIM_ROWS", false, strix::EnvFlagMatch::exact)) {
