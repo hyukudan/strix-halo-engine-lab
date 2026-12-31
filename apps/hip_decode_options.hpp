@@ -1259,14 +1259,18 @@ template<class Get>
 // (HipGreedyOutput: first-max, all-finite status) replaces the per-step
 // full-vocabulary D2H + host first-max. Same ids by construction; runtime
 // full-logit consumers (digest/bitcalc env) are excluded at the call site.
-[[nodiscard]] inline bool known_prefix_device_greedy(const Options& o) noexcept {
-    return o.known_prefix_window && o.generate_tokens && !o.mtp.enabled && !o.mtp.supplied &&
+[[nodiscard]] inline bool plain_device_greedy(const Options& o) noexcept {
+    return o.generate_tokens && !o.mtp.enabled && !o.mtp.supplied &&
         !mtp_sampling(o.mtp) && !o.http_serve && !o.prompt_lookup && o.serving_prefix_files.empty() &&
         !o.teacher_forced_score && o.logprob_token_ids.empty() && o.raw_recording_path.empty() &&
         o.reference_path.empty() && o.validation_final_state_path.empty() && !o.prefix_cache_roundtrip &&
         o.session_save.empty() && o.session_load.empty() && !o.session_live_control && !o.session_management_requested &&
         o.execution.mode == strix::DecodeExecutionMode::eager &&
         o.execution.integer_head == strix::DecodeIntegerHead::none;
+}
+
+[[nodiscard]] inline bool known_prefix_device_greedy(const Options& o) noexcept {
+    return o.known_prefix_window && plain_device_greedy(o);
 }
 
 // The wrapper can omit a terminal stateless head without allocating a GPU
