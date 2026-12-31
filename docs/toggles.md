@@ -367,7 +367,9 @@ checks. Set to `0` and restart to restore the incumbent schedule.
 
 `STRIX_MOE_B17_W1_TRANSPOSE=1` opts into the transposed B17 W1 epilogue in
 `src/moe_core/moe_q8_1.cuh` (bit-exact FP32 reduction order, one lane per
-row-slot). Disabled silently on 16-token batches when `STRIX_NANO_B17_FULLHIT16=1`.
+row-slot). Single-hit tiles write directly without workgroup barriers.
+Dedup128 uses the direct path for latent widths above 1024. The transpose
+is disabled on 16-token batches when `STRIX_NANO_B17_FULLHIT16=1`.
 Default off pending gfx1151 spill/timing checks on ROCm core-10.2. Set to `0`
 and restart to restore the incumbent.
 
