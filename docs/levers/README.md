@@ -1627,6 +1627,7 @@ Removal candidates, not proven dead.
 | `STRIX_HY4_FUSED_HC_EXPAND` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_HIP_SKIP_DEAD_HEADS` | flag | off | operational | **UNDOCUMENTED** |
 | `STRIX_HY4_HIP_TAIL_VERIFY` | flag | off | unclassified | `docs/models/hy4-flash/README.md` |
+| `STRIX_HY4_HIP_VERIFY_SCREENED_HEAD` | text | off | fast | **UNDOCUMENTED** |
 | `STRIX_HY4_INT4_G128_FP32_REF` | text | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_MOE_ROUTE_BF16` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_HY4_MOE_SPLIT_SCALES` | flag | site | unclassified | **UNDOCUMENTED** |

@@ -823,6 +823,10 @@ struct Forward::Impl {
     // Active on single-node greedy decode when output.weight is Q8_0 or BF16 and free VRAM headroom allows;
     // reset on enable_tp().
     bool screened_head_on = false;
+    // Opt-in screened output head for verify passes of <= 4 rows (fast tier pending on-device exactness gate
+    // verifying argmax matches full FP32 dense head). Default OFF: STRIX_HY4_HIP_VERIFY_SCREENED_HEAD=1.
+    static constexpr std::uint32_t kVerifyScreenedMaxRows = 4U;
+    bool verify_screened_head_on = false;
     std::unique_ptr<strix::core::hip_screened_head::ResidentScreen> screened_head;
     // TURBO decode_iu4 (strix/profiles/hy4.hpp): calibrated IU4 g64 copies of the admitted Q8_0 projection classes, from the
     // pack beside each GGUF part (shared binding strix/hip_lowbit_iu4_copies.hpp), registered in the shared q6p::iu4
@@ -1799,9 +1803,16 @@ struct Forward::Impl {
         const std::uint64_t est_plane_bytes = (tw.type == 30U)
             ? (std::uint64_t{c.vocab} * c.hidden * 2ULL)
             : ((std::uint64_t{c.vocab} * c.hidden) / 2ULL);
-        const std::uint64_t est_scratch_bytes =
-            static_cast<std::uint64_t>(strix::core::screened_head_plan::scratch_layout(
-                c.vocab, strix::core::hip_screened_head::ResidentScreen::kCapacity).bytes);
+        const unsigned max_lanes =
+            (verify_screened_head_on && vr.max > 1U)
+                ? std::min<unsigned>(vr.max, kVerifyScreenedMaxRows)
+                : 1U;
+        const std::uint64_t est_scratch_bytes = static_cast<std::uint64_t>(
+            max_lanes == 1U
+                ? strix::core::screened_head_plan::scratch_layout(
+                      c.vocab, strix::core::hip_screened_head::ResidentScreen::kCapacity).bytes
+                : strix::core::screened_head_plan::lanes_layout(
+                      c.vocab, strix::core::hip_screened_head::ResidentScreen::kCapacity, max_lanes).bytes);
         constexpr std::uint64_t kMinVramHeadroomBytes = 1ULL << 30U;
         if (dev_ok && static_cast<std::uint64_t>(dev_free) < est_plane_bytes + est_scratch_bytes + kMinVramHeadroomBytes) {
             report.queue_line += "decode head screened_lm_head=off reason=insufficient_vram\n";
@@ -1815,17 +1826,18 @@ struct Forward::Impl {
                 const std::size_t q8_stride = row_bytes(8U, c.hidden);
                 screen = std::make_unique<strix::core::hip_screened_head::ResidentScreen>(
                     tw.p, q8_stride, c.vocab, c.hidden, 0.0F, s,
-                    strix::core::screened_head_plan::kQ8PlaneBits, 1U,
+                    strix::core::screened_head_plan::kQ8PlaneBits, max_lanes,
                     strix::core::tiered_head::Order::dense16);
             } else {
                 fmt_tag = "bf16";
                 screen = std::make_unique<strix::core::hip_screened_head::ResidentScreen>(
                     reinterpret_cast<const std::uint16_t*>(tw.p), c.vocab, c.hidden, 0.0F, s,
-                    strix::core::screened_head_plan::plane_bits(), 1U);
+                    strix::core::screened_head_plan::plane_bits(), max_lanes);
             }
             if (screen && screen->usable()) {
                 report.queue_line += std::string("decode head screened_lm_head=") + fmt_tag + " bits=" +
                                      std::to_string(screen->plane_bits()) +
+                                     " lanes=" + std::to_string(screen->max_lanes()) +
                                      " device_MiB=" +
                                      std::to_string(static_cast<double>(screen->device_bytes()) / 1048576.0) + "\n";
                 screened_head = std::move(screen);
@@ -6291,6 +6303,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->vr.max = o.verify_rows;
     impl_->head_q8_on = o.head_q8;
     impl_->screened_head_on = strix::envcfg::strict_flag("STRIX_HY4_SCREENED_LM_HEAD", true);
+    impl_->verify_screened_head_on = strix::envcfg::strict_flag("STRIX_HY4_HIP_VERIFY_SCREENED_HEAD", false);
     impl_->rot_binding = o.rot_lut;
     impl_->iu4_set = o.decode_iu4;
     impl_->pf_expert_a8 = o.prefill_expert_a8;
