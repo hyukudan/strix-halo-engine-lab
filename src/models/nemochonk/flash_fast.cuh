@@ -3294,7 +3294,7 @@ private:
           wy_en_(strix::envcfg::integer("STRIX_F422_WY", 1) != 0),
           wmma_decode_en_(parse_strict_bool_env("STRIX_F422_WMMA_DECODE", false)),
           dsa_wmma_en_(strix::envcfg::integer("STRIX_F422_DSA_WMMA", 1) != 0),
-          dsa_sel_wmma_en_(parse_strict_bool_env("STRIX_F422_DSA_SEL_WMMA", true)),
+          dsa_sel_wmma_en_(parse_strict_bool_env("STRIX_F422_DSA_SEL_WMMA", false)),
           batch_idx_en_(strix::envcfg::integer("STRIX_F422_BATCH_IDX", 1) != 0),
           plan_iu4a4_en_(strix::envcfg::integer("STRIX_F422_PLAN_IU4A4", 0) != 0),
           compact_w4a16_en_(strix::envcfg::integer("STRIX_F422_COMPACT_W4A16", 1) != 0),
@@ -3359,7 +3359,7 @@ private:
         gdp_h_off_ = rank_ * gdp_heads_;
         gdp_g_dim_ = gdp_heads_ * 64U;
         dsa_q_heads_ = 32U / world_;
-        // Selected WMMA supports one or two ranks. STRIX_F422_DSA_SEL_WMMA=0 restores selected_fast.
+        // Keep the published WMMA override explicit pending default qualification.
         if (dsa_sel_wmma_en_ && dsa_q_heads_ != 16U && dsa_q_heads_ != 32U) {
             std::cerr << "STRIX_F422_DSA_SEL_WMMA=1 effective=0 fallback=selected_fast"
                          " requires 16 or 32 local heads, got " << dsa_q_heads_ << "\n";
