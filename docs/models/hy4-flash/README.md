@@ -132,6 +132,11 @@ and HIP greedy decode when VRAM headroom allows (`STRIX_HY4_SCREENED_LM_HEAD=0` 
 `STRIX_SCREENED_HEAD=0` disables; reset under TP2). The proposed IU4 attention pack remains pending. Two whole-model workers can use the
 [replica router](../../engine/serving/serving.md#replica-routing).
 
+For CUDA whole-graph trunk decode and verification, `STRIX_HY4_CUDA_SHORT_MLA_BUCKETS=1`
+rounds dense prefixes up to 128, 256, 384 or 512 keys. Each bound uses a separate
+graph and retains the 64-key split order and sliding-window limit. The default
+(`0`) keeps one 512-key bucket pending bitwise and performance checks on RTX PRO 6000.
+
 ### Pair launch
 
 Two nodes (rank 0 holds the embedding and layers [0, K); rank 1 holds layers [K, 42) and the head; K defaults to 21):

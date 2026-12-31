@@ -527,6 +527,7 @@ struct Hy4CudaForward::Impl {
     bool timing = false;
     bool graphs_enabled = true;
     bool whole_graphs_enabled = true;
+    bool short_mla_buckets = false;
     bool mma1_r2_enabled = true;
     bool dfly_lm_head_mma1_enabled = true;
     bool r1_dp4a_enabled = false;
@@ -570,7 +571,7 @@ struct Hy4CudaForward::Impl {
     // or 1 single graph when Engram is inactive; rollback: STRIX_HY4_CUDA_WHOLE_GRAPHS=0).
     struct WholeSpanGraphKey {
         std::uint32_t R = 0U;
-        std::uint32_t kv_bucket = 0U;   // 0: sparse, 1: dense <=512, 2: dense <=2048
+        std::uint32_t kv_bucket = 0U;   // 0: sparse, otherwise captured dense KV bound
         std::uint8_t head_mode = 0U;    // 0: none, 1: head_last, 2: head_all
         std::uint8_t engram_bank = 0U;  // double-buffered h_engram_stage bank (0 or 1)
         bool use_mma = false;
@@ -767,6 +768,7 @@ struct Hy4CudaForward::Impl {
         // 2. Allocate KV + indexer caches and workspace buffers FIRST so Engram PR-3 RAM sizing sees final RSS.
         graphs_enabled = opts.enable_cuda_graphs && ::strix::envcfg::flag("STRIX_HY4_CUDA_GRAPHS", true);
         whole_graphs_enabled = graphs_enabled && ::strix::envcfg::flag("STRIX_HY4_CUDA_WHOLE_GRAPHS", true);
+        short_mla_buckets = ::strix::envcfg::flag("STRIX_HY4_CUDA_SHORT_MLA_BUCKETS", false);
         const bool env_mma1_r2 = ::strix::envcfg::flag("STRIX_HY4_CUDA_MMA1_R2", true);
         mma1_r2_enabled = opts.q8_prefill_mma1 && env_mma1_r2;
         dfly_lm_head_mma1_enabled = opts.dfly_lm_head_mma1 && env_mma1_r2;
@@ -4318,9 +4320,13 @@ struct Hy4CudaForward::Impl {
             const bool engram_on =
                 async_engram.worker.joinable() && async_engram.active && !engram_span_starts.empty();
             const bool sparse_mode = all_sparse;
-            const bool short_dense = !sparse_mode && pos0 + R <= 512U;
-            const std::uint32_t kv_bucket = sparse_mode ? 0U : (short_dense ? 1U : 2U);
-            const std::uint32_t dense_split_max_kv = short_dense ? 512U : 2048U;
+            const std::uint32_t end_kv = pos0 + R;
+            std::uint32_t dense_split_max_kv = 2048U;
+            if (!sparse_mode && end_kv <= 512U) {
+                // Round the last row's prefix up to a pair of 64-key splits.
+                dense_split_max_kv = short_mla_buckets ? ((end_kv + 127U) / 128U) * 128U : 512U;
+            }
+            const std::uint32_t kv_bucket = sparse_mode ? 0U : dense_split_max_kv;
 
             const bool use_screened_q8 = want_head && !copy_logits_to_host && screened_q8 && screened_q8->usable() &&
                                          head_rows <= screened_q8->max_lanes();
