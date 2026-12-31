@@ -74,6 +74,10 @@ namespace rows = hb::rows;
 class Lane final : public sv::CohortBackend {
 public:
     enum class Role { solo, tensor_lead, tensor_follow };
+    static bool skip_dead_heads() {
+        static const bool enabled = envcfg::flag("STRIX_HY4_HIP_SKIP_DEAD_HEADS", false);
+        return enabled;
+    }
     struct TpPrime {
         sv::HipTpGather* gather = nullptr;
         unsigned rank = 0;
@@ -314,7 +318,8 @@ private:
             }
         } else {
             if (feed) feed->install(tokens);
-            exact = rows::prefill_verify_rows(forward_, tokens, rows::kMaxVerifyRows, feed != nullptr);
+            exact = rows::prefill_verify_rows(forward_, tokens, rows::kMaxVerifyRows, feed != nullptr,
+                                              tokens.size() > 32568U && skip_dead_heads());
         }
         request_.remember(selection, *logits);
         anchor_ = prompt_anchor(*logits, selection.sampler.get(), tokens.size());
@@ -822,7 +827,8 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
                               (::strix::q6p::kernels_enabled() ? 128ULL : 0ULL) |
                               (hb::rows::tp_allreduce85_enabled(tp_fast) ? 256ULL : 0ULL) |
                               (hb::rows::tp_ep2_enabled() ? 512ULL : 0ULL) | dual_bits | pf_bits |
-                              (hb::prime::ring_auto_width() ? 1ULL << 17U : 0ULL),
+                              (hb::prime::ring_auto_width() ? 1ULL << 17U : 0ULL) |
+                              (Lane::skip_dead_heads() ? 1ULL << 18U : 0ULL),
                           local->options.prompt_window_band};
         if (dual_role) {
             const auto [id_hi, id_lo] = pack_instance_id(sv::worker_instance_id());

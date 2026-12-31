@@ -267,6 +267,7 @@ SITE_TIERS = {
     # docs/models/hy4-flash/README.md: the served tensor pair's speculation switch in every tier; drafts change which
     # rows are verified, never an emitted id (0 = the plain tensor lane).
     "STRIX_HY4_TP_SERVE_SPEC": "operational",
+    "STRIX_HY4_HIP_SKIP_DEAD_HEADS": "operational",
     # docs/optimizations.md: default-on schedule on native HIP TURBO H32 packs (=0 off).
     "STRIX_MOE_H32_DECODE_STAGE": "turbo",
     # docs/optimizations.md: the CUDA GQA batch requires the TURBO W8A8 row-band image.

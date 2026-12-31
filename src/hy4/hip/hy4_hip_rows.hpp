@@ -834,7 +834,8 @@ struct SpecOptions {
 };
 // Exact prompt rows are a Hy4 adapter over the same target used by both launchers.
 template <class Fwd>
-std::vector<float> prefill_verify_rows(Fwd& f, std::span<const std::uint32_t> prompt, std::uint32_t width, bool feed) {
+std::vector<float> prefill_verify_rows(Fwd& f, std::span<const std::uint32_t> prompt, std::uint32_t width, bool feed,
+                                       bool skip_dead_heads = false) {
     const auto& c = f.config();
     struct Staging {
         Fwd& f;
@@ -846,7 +847,7 @@ std::vector<float> prefill_verify_rows(Fwd& f, std::span<const std::uint32_t> pr
     for (std::uint32_t pos = 0; pos < size;) {
         const auto n = std::min(width, size - pos);
         const bool tail = pos + n == size;
-        f.forward_rows(prompt.subspan(pos, n), tail);
+        f.forward_rows(prompt.subspan(pos, n), tail, false, skip_dead_heads && !tail);
         if (feed) f.copy_f32_async(staged.rows, f.rows_hidden(), std::size_t{n} * c.hidden);
         if (tail) {
             const auto& logits = f.rows_logits();

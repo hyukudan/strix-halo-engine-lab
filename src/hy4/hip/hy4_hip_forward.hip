@@ -6303,9 +6303,9 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     if (impl_->nx.on) impl_->allocate_nextn(o.wide_cohort);
     if (!o.dfly.empty()) impl_->allocate_dfly(o.dfly, o.dfly_format);
 }
-void Forward::forward_rows(std::span<const std::uint32_t> tokens, bool logits, bool device_logits) {
+void Forward::forward_rows(std::span<const std::uint32_t> tokens, bool logits, bool device_logits, bool skip_head) {
     impl_->ensure_engram_reader();
-    impl_->forward_rows(tokens, logits, device_logits);
+    impl_->forward_rows(tokens, logits, device_logits, skip_head);
 }
 const float* Forward::rows_logits_device() const noexcept { return impl_->vr.logits; }
 bool Forward::sample_verify_rows(std::uint32_t row, TokenSampler& sampler, std::uint64_t first,

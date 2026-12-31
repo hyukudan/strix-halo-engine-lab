@@ -1571,7 +1571,10 @@ void run_vrows_ffn_tp(std::uint32_t l, std::uint32_t R, VrowsGraphs::Programs* p
 
 // One verify pass: rows r = 0 .. R-1 = tokens[r] at positions pos + r; greedy id per row (vr.greedy), logits rows on the
 // host when asked (vr.logits_host [R][vocab]). Synchronises. commit_rows(k) must follow before the next pass / step.
-void forward_rows(std::span<const std::uint32_t> toks, bool want_logits, bool need_device_logits = false) {
+void forward_rows(std::span<const std::uint32_t> toks, bool want_logits, bool need_device_logits = false,
+                  bool skip_head = false) {
+    if (skip_head && (want_logits || need_device_logits))
+        throw std::logic_error("hy4 hip forward: skipped prompt head cannot supply logits");
     if (vr.max == 0U) throw std::logic_error("hy4 hip forward: forward_rows needs ForwardOptions::verify_rows");
     if (vr.rows != 0U) throw std::logic_error("hy4 hip forward: forward_rows before commit_rows of the previous pass");
     if (toks.empty() || toks.size() > std::min(vr.max, rows::kMaxVerifyRows))
@@ -1592,7 +1595,7 @@ void forward_rows(std::span<const std::uint32_t> toks, bool want_logits, bool ne
         std::copy(words.begin(), words.end(), vr.pos_host + 4U * r);
     }
     check(hipMemcpyAsync(vr.dpos, vr.pos_host, 16U * R, hipMemcpyHostToDevice, s), "verify position words upload");
-    vrows_run(toks.data(), R, want_logits, need_device_logits, start);
+    vrows_run(toks.data(), R, want_logits, need_device_logits, start, skip_head);
 }
 
 void enqueue_vrows_greedy(std::uint32_t count_rows, strix::HipGreedyRowsReply* out) {
@@ -1614,7 +1617,7 @@ void enqueue_vrows_greedy(std::uint32_t count_rows, strix::HipGreedyRowsReply* o
 // forward_groups). The row positions come from vr.p0 (one group) or vr.rpos / vr.grp (several); after the layers every
 // row's sequence position moves past its rows.
 void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, bool need_device_logits,
-               std::chrono::steady_clock::time_point start) {
+               std::chrono::steady_clock::time_point start, bool skip_head = false) {
     if (tp.ep2_sharded && (tp.world != 2U || !tp.ep2.active)) {
         throw std::logic_error(
             "hy4 hip forward: EP2-sharded trunk experts require active TP2 (all 512 experts not resident)");
@@ -1703,7 +1706,12 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
         }
     else
         pos = vr.p0 + R;
-    if (last == c.layers) {
+    // The final FFN already produced vr.xn for prompt feeds. Keep the common status checks and sync.
+    if (skip_head) {
+        vr.logits_full = false;
+        vr.logits_host.clear();
+        vr.greedy.clear();
+    } else if (last == c.layers) {
         vr.logits_full = !split_head;
         if (tp.world == 2U && split_head) {
             // Exact 8 B/row split argmax across TP2 ranks (each rank projects vocab/2 rows):
@@ -1756,7 +1764,7 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
                                      std::to_string(stage->status[8U * l]) + " down " + std::to_string(stage->status[8U * l + 4U]));
     if (bad & bf16_wire::kInexactFlag) throw std::runtime_error("hy4 hip forward: a TP join value is not a bfloat16 (verify rows, exact wire refused)");
     if (bad) throw std::runtime_error("hy4 hip forward: non-finite value in a cache / operand row (verify rows)");
-    if (last != c.layers) return;
+    if (skip_head || last != c.layers) return;
     vr.greedy.resize(R);
     for (std::uint32_t r = 0; r < R; ++r) {
         if (vr.replies[r].status != 0U) throw std::runtime_error("hy4 hip forward: non-finite logit (verify rows greedy status)");
