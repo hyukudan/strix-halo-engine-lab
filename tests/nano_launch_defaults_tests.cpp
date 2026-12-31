@@ -150,7 +150,8 @@ int main() {
         }
     }
     constexpr const char* quantized[] = {
-        "STRIX_NANO_MOE_Q8_1", "STRIX_NANO_T8_Q8_1", "STRIX_NANO_T16_Q8_1",
+        "STRIX_NANO_MOE_Q8_1", "STRIX_NANO_MOE_DEDUP256_T16",
+        "STRIX_NANO_T8_Q8_1", "STRIX_NANO_T16_Q8_1",
         "STRIX_NANO_MULTI_Q8_1", "STRIX_NANO_Q8_FAST", "STRIX_NANO_T16_FP8",
         "STRIX_NANO_DENSE_IU4A4", "STRIX_NANO_FP8_FAST_ACCUM"};
     rejects([] { validate_mtp_path("turbo", 1, 1, false); }, "sidecar");

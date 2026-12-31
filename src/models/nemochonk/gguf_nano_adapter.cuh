@@ -16561,7 +16561,8 @@ struct NanoRunner {
                             pf.moe_z->p, pf.sorted_tok->p, out, total_slots, cfg.latent);
                     }
                     gpu::check(hipGetLastError());
-                    // Top-k removes each winner, so each expert gets at most T rows.
+                    // Finite scores let top-k remove each winner, bounding each expert to <= T rows.
+                    // (Non-finite logits falling back to expert 0 are outside this proof.)
                     const auto launch_up = moe_regw_fast_up16 && cfg.expert_clamp == 16.0f
                         ? &rw::launch<true, strix::hip::core::b17::FastUp16Ops<Ops>>
                         : &rw::launch<true, Ops>;
@@ -21250,6 +21251,7 @@ inline int run_main(int argc, char **argv) {
             runner.dsa_selected_64,
             runner.moe_regw,
             runner.moe_regw_fast_up16,
+            moe_single_dedup256_enabled() && moe_q8_1_enabled(),
             use_mtp,
             w,
             seq,
