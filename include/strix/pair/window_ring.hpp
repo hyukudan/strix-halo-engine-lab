@@ -54,6 +54,19 @@ namespace strix::pair::ring {
     return world == 0U ? 0U : static_cast<unsigned>(window % world);
 }
 
+// Largest aligned width giving both ranks the same number of full windows.
+// Keep the original plan (including any short last window) if no exact split fits.
+[[nodiscard]] constexpr std::uint32_t pair_width(std::uint32_t rows, std::uint32_t cap,
+                                                  std::uint32_t align, std::uint32_t minimum) noexcept {
+    if (!rows || !align || !minimum || cap < minimum || rows % align || (rows / align) % 2U) return cap;
+    const auto half = rows / 2U;
+    for (auto per_rank = 1U + (half - 1U) / cap; per_rank <= half / minimum; ++per_rank) {
+        const auto width = half / per_rank;
+        if (width % align == 0U && half % per_rank == 0U) return width;
+    }
+    return cap;
+}
+
 // The ring needs at least two ranks and two windows (one window = one node's work on one rank).
 [[nodiscard]] inline bool admits(std::size_t prompt, std::uint32_t width, unsigned world = 2U) {
     return world >= 2U && width != 0U && layers::windows(prompt, width).size() >= 2U;

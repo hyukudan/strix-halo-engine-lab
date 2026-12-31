@@ -1588,6 +1588,7 @@ Removal candidates, not proven dead.
 | `STRIX_HY4_PROMPT_Q8_F16` | text | site | profile | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_Q8_ATTN_GROUP` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_Q8_STORE_EPILOGUE` | flag | on | profile | **UNDOCUMENTED** |
+| `STRIX_HY4_RING_AUTO_WIDTH` | flag | on | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_ROUTER_BF16` | flag | on | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_ROWS_EXPERT_UNION` | flag | on | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_SCREENED_LM_HEAD` | flag | on | unclassified | `docs/models/hy4-flash/README.md` |

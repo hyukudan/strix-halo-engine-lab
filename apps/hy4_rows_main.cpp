@@ -456,7 +456,8 @@ int main(int argc, char** argv) {
                 (local_dfly_tp ? 2U : 0U) |
                 (f.tp_allreduce85_active() ? 4U : 0U) |
                 (f.tp_int8_wire_active() ? 8U : 0U) |
-                (f.tp_ep2_active() ? 16U : 0U);
+                (f.tp_ep2_active() ? 16U : 0U) |
+                (hp::ring_auto_width() ? 32U : 0U);
             std::uint32_t peer_tp_cfg = 0U;
             tpg->exchange_control(&local_tp_cfg, &peer_tp_cfg, sizeof(local_tp_cfg), 0U);
             if (local_tp_cfg != peer_tp_cfg) {
@@ -464,7 +465,7 @@ int main(int argc, char** argv) {
                 oss << "hy4_rows tp2: asymmetric rank configuration (local=0x" << std::hex << local_tp_cfg
                     << " vs peer=0x" << peer_tp_cfg
                     << "); both ranks must agree on STRIX_HY4_TP_DFLY_SHARD/--dfly, "
-                       "STRIX_HY4_TP_ALLREDUCE85/--head-q8, and STRIX_TP2_WIRE_INT8/--decode-q6";
+                       "STRIX_HY4_TP_ALLREDUCE85/--head-q8, STRIX_TP2_WIRE_INT8/--decode-q6, and STRIX_HY4_RING_AUTO_WIDTH";
                 throw std::runtime_error(oss.str());
             }
             std::printf("%s\n", f.tp_receipt().c_str());

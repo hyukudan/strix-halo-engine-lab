@@ -165,6 +165,10 @@ replaces the measured trip).
 
 For a windowed TP prompt, `--prefill-route auto` selects the shared layer-stage ring
 when its cost rule admits it. `--prefill-route one` prefills independently on each rank.
+By default the pair ring chooses the largest 8-aligned width from 256 through
+`--prompt-rows` that splits the windowable prefix into an even number of equal windows.
+If none fits, it keeps the configured width. The step tail is unchanged.
+Set `STRIX_HY4_RING_AUTO_WIDTH=0` on both ranks to restore fixed-width routing and execution.
 Both routes enter the same TP decode with each rank's cache and the drafter input in
 place. Expanded sliding attention reads the retained BF16 rows on the current owner and packs the
 latent once for both K and V. [Pair prefill and measured regime](../../engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode).
