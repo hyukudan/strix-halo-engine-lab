@@ -223,3 +223,12 @@ apps = ["tests/nemotron_cascade3_config_tests.cpp", "tests/nemotron_cascade3_mam
 adapter = ["include/strix/nemotron_cascade3/config.hpp", "include/strix/nemotron_cascade3/state_plan.hpp",
            "src/nemotron_cascade3/config.cpp", "src/nemotron_cascade3/family.cpp",
            "src/nemotron_cascade3/reference_cpu.cpp", "src/weight/adapters/nemotron_h.cpp"]
+
+[models.tinyasr]
+name = "tinyasr"
+description = "models/tinyasr.toml"
+family = "tinyasr"
+select = "exact"
+defaults = ["models/tinyasr.toml"]
+apps = ["apps/tinyasr_serve_main.cpp"]
+adapter = ["include/strix/tinyasr/engine.hpp"]
