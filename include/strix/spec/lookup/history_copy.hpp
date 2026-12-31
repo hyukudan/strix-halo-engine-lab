@@ -18,6 +18,7 @@ namespace strix::lookup {
 
 inline constexpr std::string_view history_copy_identity = "mtp-history-copy-gpu-v1";
 inline constexpr std::uint32_t history_copy_capacity = 2048U;
+// The separate host CopyChain in copy_views.hpp uses four-token anchors.
 inline constexpr std::uint32_t history_copy_anchor = 8U;
 
 // `gpu` names the history-copy drafter (the switch value predates its host evaluation, see propose_history_copy).
