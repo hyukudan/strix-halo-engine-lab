@@ -367,6 +367,54 @@ int main() {
         expect(scope_rejected && inner_resolved && inner_rejected && outer_rejected,
                "validated binding scope covers only its validated pair");
 
+        using Scope = strix::ValidatedModelBindingScope;
+        auto rebound = weights;
+        const auto base = weights.tensors[0].address;
+        const auto end = base + weights.tensors[0].bytes;
+        {
+            const Scope scope(manifest, weights);
+            expect(!Scope::overlaps_weights(manifest, weights, base - 8, 8) &&
+                   Scope::overlaps_weights(manifest, weights, base - 8, 9) &&
+                   Scope::overlaps_weights(manifest, weights, end - 1, 1) &&
+                   !Scope::overlaps_weights(manifest, weights, end, 1),
+                   "weight index checks both half-open boundaries");
+            bool mismatch = false, overflow = false;
+            try { (void)Scope::overlaps_weights(manifest, rebound, base, 1); }
+            catch (const std::invalid_argument&) { mismatch = true; }
+            try { (void)Scope::overlaps_weights(manifest, weights, UINTPTR_MAX, 1); }
+            catch (const std::invalid_argument&) { overflow = true; }
+            expect(mismatch && overflow, "weight index rejects foreign bindings and overflow");
+            {
+                const Scope nested(manifest, rebound);
+                expect(Scope::overlaps_weights(manifest, rebound, base, 1), "nested scope owns its index");
+            }
+            rebound.tensors[0].address = end;
+            {
+                const Scope nested(manifest, rebound);
+                expect(!Scope::overlaps_weights(manifest, rebound, base, 1) &&
+                       Scope::overlaps_weights(manifest, rebound, end, 1), "rebound storage rebuilds the index");
+            }
+            expect(Scope::overlaps_weights(manifest, weights, base, 1), "outer weight index restored");
+        }
+
+        {
+            auto multiple = manifest;
+            auto bindings = weights;
+            multiple.tensors.push_back(mt);
+            multiple.total_tensor_bytes += mt.byte_size;
+            bindings.tensors.push_back(weights.tensors[0]);
+            bindings.tensors[0].address = end;
+            bindings.tensors[1].tensor_index = 1;
+            bindings.tensors[1].bytes = 3 * mt.byte_size;
+            const Scope scope(multiple, bindings);
+            expect(Scope::overlaps_weights(multiple, bindings, end + mt.byte_size, 1),
+                   "unsorted enclosing weight remains visible past a shorter view");
+            bool wrong_manifest = false;
+            try { (void)Scope::overlaps_weights(manifest, bindings, base, 1); }
+            catch (const std::invalid_argument&) { wrong_manifest = true; }
+            expect(wrong_manifest, "weight index rejects a different manifest");
+        }
+
         // Name lookups and direct admission checks honour the same scope, and only for its pair.
         context.resources = &resources;
         bool name_resolved = false, name_absent = false, name_rejected = false;

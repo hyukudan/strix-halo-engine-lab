@@ -9,10 +9,6 @@
 namespace strix {
 namespace {
 
-// Pair validated by the innermost ValidatedModelBindingScope of this thread.
-thread_local const ModelManifest* validated_manifest = nullptr;
-thread_local const ModelRuntimeBinding* validated_binding = nullptr;
-
 const ExecutionMemoryBinding& scratch_memory(
     const ExecutionDispatchContext& context) {
     if (context.resources != nullptr &&
@@ -276,22 +272,53 @@ const RuntimeTensorBinding& resolve_dispatch_tensor(
     return *tensor;
 }
 
+thread_local ValidatedModelBindingScope* ValidatedModelBindingScope::current_ = nullptr;
+
 ValidatedModelBindingScope::ValidatedModelBindingScope(
     const ModelManifest& manifest, const ModelRuntimeBinding& binding)
-    : previous_manifest_(validated_manifest), previous_binding_(validated_binding) {
+    : previous_(current_), manifest_(manifest), binding_(binding) {
     validate_model_runtime_binding(manifest, binding);
-    validated_manifest = &manifest;
-    validated_binding = &binding;
+    current_ = this;
 }
 
 ValidatedModelBindingScope::~ValidatedModelBindingScope() {
-    validated_manifest = previous_manifest_;
-    validated_binding = previous_binding_;
+    current_ = previous_;
+}
+
+bool ValidatedModelBindingScope::covers(const ModelManifest& manifest, const ModelRuntimeBinding& binding) noexcept {
+    return current_ && &current_->manifest_ == &manifest && &current_->binding_ == &binding;
+}
+
+bool ValidatedModelBindingScope::overlaps_weights(const ModelManifest& manifest, const ModelRuntimeBinding& binding,
+                                                  std::uintptr_t address, std::uint64_t bytes) {
+    if (!address || !bytes || bytes > UINTPTR_MAX - address)
+        throw std::invalid_argument("invalid weight alias query range");
+    if (!covers(manifest, binding))
+        throw std::invalid_argument("weight alias query requires the validated model pair");
+    auto& ranges = current_->ranges_;
+    if (!current_->indexed_) {
+        ranges.clear();
+        ranges.reserve(binding.tensors.size());
+        for (const auto& weight : binding.tensors) {
+            if (!weight.address || !weight.bytes) continue;
+            if (weight.bytes > UINTPTR_MAX - weight.address)
+                throw std::invalid_argument("model weight address range overflows");
+            ranges.push_back({weight.address, weight.address + weight.bytes});
+        }
+        std::sort(ranges.begin(), ranges.end(), [](Range a, Range b) { return a.begin < b.begin; });
+        // Prefix maxima include long enclosing tensors even when later views are shorter.
+        for (std::size_t i = 1; i < ranges.size(); ++i)
+            ranges[i].end = std::max(ranges[i].end, ranges[i - 1].end);
+        current_->indexed_ = true;
+    }
+    const auto it = std::lower_bound(ranges.begin(), ranges.end(), address + bytes,
+        [](Range range, std::uintptr_t end) { return range.begin < end; });
+    return it != ranges.begin() && (it - 1)->end > address;
 }
 
 void validate_model_runtime_binding_unless_scoped(
     const ModelManifest& manifest, const ModelRuntimeBinding& binding) {
-    if (&manifest != validated_manifest || &binding != validated_binding)
+    if (!ValidatedModelBindingScope::covers(manifest, binding))
         validate_model_runtime_binding(manifest, binding);
 }
 

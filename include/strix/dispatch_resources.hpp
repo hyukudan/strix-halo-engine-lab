@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <string_view>
+#include <vector>
 
 namespace strix {
 
@@ -62,9 +63,20 @@ public:
     ValidatedModelBindingScope(const ValidatedModelBindingScope&) = delete;
     ValidatedModelBindingScope& operator=(const ValidatedModelBindingScope&) = delete;
 
+    // Lazily index all live weights once per immutable scope. Queries require
+    // the exact pair validated by the innermost scope.
+    [[nodiscard]] static bool overlaps_weights(const ModelManifest&, const ModelRuntimeBinding&,
+                                               std::uintptr_t address, std::uint64_t bytes);
+    [[nodiscard]] static bool covers(const ModelManifest&, const ModelRuntimeBinding&) noexcept;
+
 private:
-    const ModelManifest* previous_manifest_;
-    const ModelRuntimeBinding* previous_binding_;
+    struct Range { std::uintptr_t begin, end; };
+    static thread_local ValidatedModelBindingScope* current_;
+    ValidatedModelBindingScope* previous_;
+    const ModelManifest& manifest_;
+    const ModelRuntimeBinding& binding_;
+    std::vector<Range> ranges_;
+    bool indexed_ = false;
 };
 
 // validate_model_runtime_binding, except for the pair of this thread's innermost
