@@ -2609,7 +2609,7 @@ class FlashFastRunner {
     bool dsa_wmma_en_ = true;
     bool dsa_sel_wmma_en_ = false;
     bool batch_idx_en_ = true;
-    bool q8_head_batch_en_ = strix::envcfg::strict_flag("STRIX_F422_Q8_HEAD_BATCH", false);
+    bool q8_head_batch_en_ = strix::envcfg::strict_flag("STRIX_F422_Q8_HEAD_BATCH", true);
     bool plan_iu4a4_en_ = false;
     bool compact_w4a16_en_ = true;
     bool gpu_grouped_moe_en_ = false;
@@ -3294,7 +3294,7 @@ private:
           wy_en_(strix::envcfg::integer("STRIX_F422_WY", 1) != 0),
           wmma_decode_en_(parse_strict_bool_env("STRIX_F422_WMMA_DECODE", false)),
           dsa_wmma_en_(strix::envcfg::integer("STRIX_F422_DSA_WMMA", 1) != 0),
-          dsa_sel_wmma_en_(parse_strict_bool_env("STRIX_F422_DSA_SEL_WMMA", false)),
+          dsa_sel_wmma_en_(parse_strict_bool_env("STRIX_F422_DSA_SEL_WMMA", true)),
           batch_idx_en_(strix::envcfg::integer("STRIX_F422_BATCH_IDX", 1) != 0),
           plan_iu4a4_en_(strix::envcfg::integer("STRIX_F422_PLAN_IU4A4", 0) != 0),
           compact_w4a16_en_(strix::envcfg::integer("STRIX_F422_COMPACT_W4A16", 1) != 0),
@@ -3302,7 +3302,7 @@ private:
           replicate_shared_en_(strix::envcfg::flag("STRIX_F422_REPLICATE_SHARED", false, strix::EnvFlagMatch::exact)),
           sh_overlap_en_(strix::envcfg::integer("STRIX_F422_SH_OVERLAP", 0) != 0),
           pf_ar_overlap_en_(strix::envcfg::integer("STRIX_F422_PF_AR_OVERLAP", 1) != 0),
-          decode_ar_overlap_en_(parse_strict_bool_env("STRIX_F422_DECODE_AR_OVERLAP", false)),
+          decode_ar_overlap_en_(parse_strict_bool_env("STRIX_F422_DECODE_AR_OVERLAP", true)),
           pf_2s_ar_en_(strix::envcfg::integer("STRIX_F422_2STREAM_AR", 0) != 0),
           w4a16_waves_([&]() {
               const int v = strix::envcfg::integer("STRIX_F422_W4A16_WAVES", 0);
@@ -3359,7 +3359,7 @@ private:
         gdp_h_off_ = rank_ * gdp_heads_;
         gdp_g_dim_ = gdp_heads_ * 64U;
         dsa_q_heads_ = 32U / world_;
-        // Keep the published WMMA override explicit pending default qualification.
+        // Selected WMMA supports one or two ranks. STRIX_F422_DSA_SEL_WMMA=0 restores selected_fast.
         if (dsa_sel_wmma_en_ && dsa_q_heads_ != 16U && dsa_q_heads_ != 32U) {
             std::cerr << "STRIX_F422_DSA_SEL_WMMA=1 effective=0 fallback=selected_fast"
                          " requires 16 or 32 local heads, got " << dsa_q_heads_ << "\n";
