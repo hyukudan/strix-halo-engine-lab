@@ -624,12 +624,15 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
                     WaveRawChunk<Kind, Input> g[Leaf.ahead], u[Leaf.ahead];
 #pragma unroll
                     for (unsigned i = 0; i < Leaf.ahead; ++i) {
-                        if (base + i >= chunks) break;
-                        const auto chunk = 256U * (base + i);
+                        const auto idx = base + i < chunks ? base + i : chunks - 1U;
+                        const auto chunk = 256U * idx;
                         wave_raw_load<Kind>(input, gate, input_width, row, chunk, lane, g[i]);
                         // Reuse the lane's eight activation values for the up projection.
                         wave_raw_load<Kind, true>(g[i].act, up, input_width, row, chunk, lane, u[i]);
                     }
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
 #pragma unroll
                     for (unsigned i = 0; i < Leaf.ahead; ++i) {
                         if (base + i >= chunks) break;
