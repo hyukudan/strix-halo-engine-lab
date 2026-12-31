@@ -433,7 +433,14 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
             unpack_e2m1x8_to_i8x4_pair(w2, wl2, wh2);
             unpack_e2m1x8_to_i8x4_pair(w3, wl3, wh3);
             const unsigned x4_off = b << 1U;
+#if defined(__gfx1151__)
+            // Full T8 unrolling keeps per-hit activation addresses live across
+            // blocks. Limit the unroll so tokens and sums stay register-indexed.
+            // Check the 96 VGPR budget with tools/ci/check_dedup128_vgpr.py.
+#pragma clang loop unroll_count(MAX_T == 8 ? 4 : MAX_T)
+#else
 #pragma unroll
+#endif
             for (int t = 0; t < MAX_T; ++t) {
                 if (t >= ns) break;
                 const uint4 *x4 = reinterpret_cast<const uint4 *>(qz_b + size_t(toks[t]) * latent);
