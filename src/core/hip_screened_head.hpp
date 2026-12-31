@@ -444,7 +444,8 @@ inline void launch_packed_pass2(HeadSpec head, const float* x, unsigned stride, 
 // softcap == 0 (identity): monotone screen with no post-transform (argmax of raw FP32 logits).
 // Keep the generic LM head's 256 FP32 leaves and reduction tree for both
 // compact candidates and overflow. The BF16 activation has been widened exactly.
-__global__ void pass2_q6k_kernel(const std::uint8_t* weights, unsigned width, unsigned rows,
+[[maybe_unused]] static __global__ __launch_bounds__(256) void pass2_q6k_kernel(
+                                 const std::uint8_t* weights, unsigned width, unsigned rows,
                                  const float* x, float* y, dense_linear::MappedRows mapped) {
     const unsigned count = *mapped.count;
     const bool all = count > mapped.capacity;

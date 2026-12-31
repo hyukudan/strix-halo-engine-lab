@@ -244,7 +244,7 @@ std::unique_ptr<HipScreenedGreedyOutput> HipScreenedGreedyOutput::create(
     // a tiered run as a dense16 CLI experiment.
     if (!tiered && core::tiered_head::resolve().enabled) return {};
     // Q8_0 dense16 changes reduction order. Q6_K uses the generic block tree.
-    const bool allow_q6k = !tiered && plane_bits == 6U &&
+    const bool allow_q6k = !tiered && (plane_bits == 4U || plane_bits == 6U) &&
         envcfg::flag("STRIX_QWEN_CLI_SCREENED_Q6K_HEAD", false) &&
         envcfg::flag("STRIX_QWEN_CLI_SCREENED_LM_HEAD", false);
     if (!config.prefetch_q8_lm_head && !allow_q6k) return {};
