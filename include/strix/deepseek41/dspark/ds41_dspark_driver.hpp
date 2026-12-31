@@ -139,6 +139,7 @@ public:
         context_ = 0;
     }
     void set_expert_window(spec::ExpertWindow price) { expert_ = price; }
+    [[nodiscard]] double expert_bytes_per_second() const { return expert_.bytes_per_second; }
     void set_costs(const Costs& costs) {
         costs_ = costs;
         context_bins_ = {};

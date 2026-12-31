@@ -423,6 +423,7 @@ int main(int argc, char** argv) {
         if (!taps_dir.empty() && !mtp) throw std::invalid_argument("--mtp-taps needs --mtp");
         if (!chain_ms.empty() && chain_ms.size() != 2U) throw std::invalid_argument("--chain-ms STEP,FLUSH");
         const bool has_dfly_arg = !o.dfly.empty();
+        const bool draft_tp = tp_rank >= 0 && mtp && strix::envcfg::flag("STRIX_HY4_TP_DRAFT", true);
         const bool want_dfly_tp_shard = tp_rank >= 0 && has_dfly_arg && hb::rows::tp_dfly_shard_enabled();
         if (tp_rank == 1 && !want_dfly_tp_shard) o.dfly.clear();
         o.nextn = mtp;
@@ -457,7 +458,8 @@ int main(int argc, char** argv) {
                 (f.tp_allreduce85_active() ? 4U : 0U) |
                 (f.tp_int8_wire_active() ? 8U : 0U) |
                 (f.tp_ep2_active() ? 16U : 0U) |
-                (hp::ring_auto_width() ? 32U : 0U);
+                (hp::ring_auto_width() ? 32U : 0U) |
+                (draft_tp ? 64U : 0U);
             std::uint32_t peer_tp_cfg = 0U;
             tpg->exchange_control(&local_tp_cfg, &peer_tp_cfg, sizeof(local_tp_cfg), 0U);
             if (local_tp_cfg != peer_tp_cfg) {
@@ -465,7 +467,7 @@ int main(int argc, char** argv) {
                 oss << "hy4_rows tp2: asymmetric rank configuration (local=0x" << std::hex << local_tp_cfg
                     << " vs peer=0x" << peer_tp_cfg
                     << "); both ranks must agree on STRIX_HY4_TP_DFLY_SHARD/--dfly, "
-                       "STRIX_HY4_TP_ALLREDUCE85/--head-q8, STRIX_TP2_WIRE_INT8/--decode-q6, and STRIX_HY4_RING_AUTO_WIDTH";
+                       "STRIX_HY4_TP_ALLREDUCE85/--head-q8, STRIX_TP2_WIRE_INT8/--decode-q6, STRIX_HY4_RING_AUTO_WIDTH and STRIX_HY4_TP_DRAFT";
                 throw std::runtime_error(oss.str());
             }
             std::printf("%s\n", f.tp_receipt().c_str());
@@ -604,6 +606,15 @@ int main(int argc, char** argv) {
             arm_list.clear();
             for (std::uint32_t r = 0; r < dfly_reps; ++r) arm_list.insert(arm_list.end(), round.begin(), round.end());
         }
+        if (tpg) {
+            std::uint64_t digest = (14695981039346656037ULL ^ dfly_reps) * 1099511628211ULL;
+            for (const int arm : arm_list)
+                digest = (digest ^ static_cast<std::uint32_t>(arm)) * 1099511628211ULL;
+            std::uint64_t peer_digest = 0;
+            tpg->exchange_control(&digest, &peer_digest, sizeof(digest), 1U);
+            if (digest != peer_digest)
+                throw std::runtime_error("hy4_rows tp2: ranks disagree on --arms or --dfly-reps");
+        }
         const auto arm_label = [has_dfly_arg](const std::string& l, int arm) {
             return !has_dfly_arg ? l : l + (arm == kDfly ? ":dfly" : arm == kSel ? ":sel" : ":mtp");
         };
@@ -628,7 +639,7 @@ int main(int argc, char** argv) {
             std::uint64_t plain_fnv = 1469598103934665603ULL;  // the plain ids (compared across one node / pair runs)
             for (const auto id : plain) plain_fnv = (plain_fnv ^ id) * 1099511628211ULL;
             // tensor-parallel drafter (both ranks; STRIX_HY4_TP_DRAFT=0: rank 0 alone, one-node block): both ranks must agree
-            so.draft_tp = tp_rank >= 0 && mtp && strix::envcfg::flag("STRIX_HY4_TP_DRAFT", true);
+            so.draft_tp = draft_tp;
             so.dfly_tp = want_dfly_tp_shard && f.dfly_supports_tp_shard();
             if (follower) {  // rank 1: the same prompt pass (with the block / dfly when sharded), then rank 0's rounds
                 for (const int arm : arm_list) {
