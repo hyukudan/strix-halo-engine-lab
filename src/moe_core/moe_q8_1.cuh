@@ -348,6 +348,16 @@ __device__ __forceinline__ void store_b17_w1_transposed(
     __shared__ unsigned slot[Width];
     const unsigned lane = threadIdx.x & 31U;
     const unsigned wave = threadIdx.x >> 5U;
+    // Both launchers require complete row blocks. Every wave walks the same
+    // read-only mask for blockIdx.y + k * gridDim.y, so ns is block-uniform.
+    if (ns == 1) {
+        const float v = warp_sum32(sums[0]);
+        if (lane == 0U) {
+            const unsigned row = blockIdx.x * RPB + wave;
+            out[size_t(slots[0]) * inter + row] = apply_sq_clamp_q8_1(v, clamp);
+        }
+        return;
+    }
 #pragma unroll
     for (int t = 0; t < Width; ++t) {
         if (t >= ns) break;
@@ -457,6 +467,9 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
                 const float d_x = __ldg(sz_b + size_t(toks[t]) * n_groups_64 + grp64);
                 sums[t] = fmaf(d_w * d_x, static_cast<float>(a0 + a1), sums[t]);
             }
+            // The transpose launcher admits at most one block per lane.
+            // Drop the loop backedge so sums need no loop-carried registers.
+            if constexpr (Transpose) break;
         }
         if constexpr (ReadAhead) {
             const unsigned next = u + gridDim.y;
@@ -589,7 +602,8 @@ inline void launch_moe_b17_up_dedup128_q8_1(
     unsigned dedup_grid_y,
     stream_t stream,
     unsigned experts = 0U) {
-    const bool ahead = latent <= 32U * 32U && strix::envcfg::moe_b17_up_readahead();
+    const bool short_row = latent <= 32U * 32U;
+    const bool ahead = short_row && strix::envcfg::moe_b17_up_readahead();
     const dim3 grid((inter + RPB - 1U) / RPB, dedup_grid_y);
     auto launch = [&]<bool Transpose, bool ReadAhead>() {
         moe_b17_up_dedup128_q8_1_kernel<RPB, MAX_T, Transpose, ReadAhead><<<grid, RPB * 32U, 0, stream>>>(
@@ -597,7 +611,7 @@ inline void launch_moe_b17_up_dedup128_q8_1(
             latent, inter, top_k, clamp, experts);
     };
     if constexpr (RPB == 16 && MAX_T <= 8) {
-        if (inter % RPB == 0U && strix::envcfg::moe_b17_w1_transpose()) {
+        if (short_row && inter % RPB == 0U && strix::envcfg::moe_b17_w1_transpose()) {
             if (ahead) return launch.template operator()<true, true>();
             return launch.template operator()<true, false>();
         }
