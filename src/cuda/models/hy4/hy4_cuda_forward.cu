@@ -3578,7 +3578,7 @@ struct Hy4CudaForward::Impl {
                            "router dense_big_split");
                 check_cuda(cc::dense_big_gemm(router_w, b_act, rlog, nullptr, cc::BigEpi::none, stream, big_ctx),
                            "router dense_big_gemm");
-            } else if (!(router_w.format == cc::WeightFormat::bf16 && R >= 2U && R <= i4::kMaxUnionRows &&
+            } else if (!(router_w.format == cc::WeightFormat::bf16 && R <= i4::kMaxUnionRows &&
                          ::strix::serve::router_rows_split_enabled()) &&
                        R >= active_mma_min_rows && opts.q8_prefill_mma1) {
                 dense_rows_batched(router_w, xn, rlog, R, cc::DenseArith::mma1, "router dense_rows mma1");
@@ -4243,11 +4243,31 @@ struct Hy4CudaForward::Impl {
         }
     }
 
+    enum class VerifyWarmup { none, split, staged };
+
+    // Constructor only. Exercise the normal capture, first launch and sync on the
+    // initial dense bucket. Other buckets stay lazy until their KV prefix exists.
+    void prewarm_verify_graphs() {
+        const auto limit = std::min({max_rows, max_head_rows, opts.context, i4::kMaxUnionRows});
+        const std::uint32_t token = cfg.pad_token == 0U ? 1U : 0U;
+        if (token >= cfg.vocab) return;
+        auto& tokens = slot_tokens[0];
+        for (std::uint32_t rows = 1U; rows <= limit; ++rows) {
+            tokens.assign(rows, token);
+            run_chunk(0U, tokens, 0U, true, false, false, true, {}, VerifyWarmup::split);
+            if (async_engram.worker.joinable() && !engram_span_starts.empty()) {
+                run_chunk(0U, tokens, 0U, true, false, false, true, {}, VerifyWarmup::staged);
+            }
+        }
+        last_time = {};
+    }
+
     // Executes R tokens starting at pos0 on `slot` through all active trunk layers, optionally running the LM head
     // on either all R rows (head_all = true) or just the last row R-1 (head_last = true).
     void run_chunk(std::uint32_t slot, std::span<const std::uint32_t> chunk, std::uint32_t pos0,
                    bool head_all, bool head_last, bool copy_logits_to_host, bool speculative,
-                   std::span<const std::uint32_t> next_chunk_lookahead = {}) {
+                   std::span<const std::uint32_t> next_chunk_lookahead = {},
+                   VerifyWarmup warmup = VerifyWarmup::none) {
         validate_chunk(chunk, pos0);
         const auto R = static_cast<std::uint32_t>(chunk.size());
         if (head_all && R > max_head_rows) {
@@ -4315,8 +4335,11 @@ struct Hy4CudaForward::Impl {
             // Only join an already completed job (R=1..8). A cold read must overlap the earlier spans.
             bool all_staged = false;
             if (engram_on && R >= 1U && R <= i4::kMaxUnionRows && active_engram_ordinals > 0U) {
-                std::lock_guard<std::mutex> lk(async_engram.mu);
-                all_staged = !async_engram.busy && !async_engram.error &&
+                std::unique_lock<std::mutex> lk(async_engram.mu);
+                if (warmup == VerifyWarmup::staged) {
+                    async_engram.cv_done.wait(lk, [&] { return !async_engram.busy; });
+                }
+                all_staged = warmup != VerifyWarmup::split && !async_engram.busy && !async_engram.error &&
                              async_engram.job.R == R &&
                              (async_engram.job.stage_bank % kEngramStageBanks) == (cur_engram_bank % kEngramStageBanks) &&
                              async_engram.ready[active_engram_ordinals - 1U];
@@ -4903,7 +4926,12 @@ struct Hy4CudaForward::Impl {
 
 // ---- Public API ----------------------------------------------------------------------------------------------------
 
-Hy4CudaForward::Hy4CudaForward(const ForwardOptions& options) : impl_(std::make_unique<Impl>(options)) {}
+Hy4CudaForward::Hy4CudaForward(const ForwardOptions& options) : impl_(std::make_unique<Impl>(options)) {
+    if (impl_->whole_graphs_enabled && ::strix::envcfg::flag("STRIX_HY4_CUDA_PREWARM_VERIFY_GRAPHS", false)) {
+        impl_->prewarm_verify_graphs();
+        reset();
+    }
+}
 Hy4CudaForward::~Hy4CudaForward() = default;
 
 void Hy4CudaForward::reset() noexcept {

@@ -150,6 +150,7 @@ Removal candidates, not proven dead.
 - `STRIX_HIP_SP4_SINGLE_WAVE`
 - `STRIX_HY4_CUDA_FUSE_VB_A8`
 - `STRIX_HY4_CUDA_MMA1_MIN_ROWS`
+- `STRIX_HY4_CUDA_PREWARM_VERIFY_GRAPHS`
 - `STRIX_HY4_DFLY_CONFIDENCE`
 - `STRIX_HY4_DFLY_DEVICE_CHAIN`
 - `STRIX_HY4_DFLY_Q6`
@@ -1552,6 +1553,7 @@ Removal candidates, not proven dead.
 | `STRIX_HY4_CUDA_MMA1_MIN_ROWS` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_CUDA_MMA1_R2` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_CUDA_NVFP4_DENSE` | text | site | unclassified | `docs/optimizations.md` |
+| `STRIX_HY4_CUDA_PREWARM_VERIFY_GRAPHS` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_CUDA_R1_DP4A` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_CUDA_WHOLE_GRAPHS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_DECODE_IU4` | text | site | profile | `models/hy4.1-flash-int4.toml` |
