@@ -647,6 +647,38 @@ class TestMCPServer(unittest.TestCase):
             self.assertEqual(payload["reason"], "deadline_exceeded" if mode == "deadline" else "cancelled")
             self.assertEqual(out.read_text(), "prior")
 
+    @mock.patch.object(mcp_server, "_installation", return_value="pinned")
+    def test_launch_uses_preflight_snapshot(self, installation):
+        original = self.glb.read_bytes()
+        check = mcp_server.preflight.check_glb
+        inspected = []
+
+        def swap(path, **kwargs):
+            result = check(path, **kwargs)
+            inspected.append(Path(path))
+            self.glb.write_bytes(b"changed")
+            return result
+
+        def launch(cmd, call):
+            path = Path(cmd[cmd.index("--glb") + 1])
+            self.assertEqual(inspected, [path])
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(json.loads(Path(cmd[cmd.index("--job") + 1]).read_text())["asset"]["path"], str(path))
+            return 2
+
+        with mock.patch.object(mcp_server.preflight, "check_glb", swap), mock.patch.object(
+                mcp_server, "_launch", side_effect=launch) as child:
+            self.call()
+            child.assert_called_once()
+        self.assertFalse(inspected[0].exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Objects")
+    def test_windows_job_memory_limit(self):
+        with mock.patch.object(mcp_server.worker, "_WindowsJobObject",
+                               wraps=mcp_server.worker._WindowsJobObject) as job:
+            self.assertEqual(mcp_server._launch([sys.executable, "-B", "-c", "pass"], mcp_server.Call()), 0)
+            job.assert_called_once_with(2048)
+
     def test_child_deadline(self):
         call = mcp_server.Call()
         call.deadline = time.monotonic() + 0.3

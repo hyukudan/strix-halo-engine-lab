@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import signal
@@ -23,12 +22,13 @@ if str(_HERE.parent.parent) not in sys.path:
 
 from tools.blender_check import preflight, run_loop, worker  # noqa: E402
 
+from tools.blender_check.job_validation import (  # noqa: E402
+    MAX_FRAME, Invalid, _decode, _read, _require, _validate, validate_job,
+)
+
 PROTOCOL_VERSION = "2024-11-05"
-MAX_FRAME = 1 << 20
-MAX_DEPTH = 64
 MAX_REPORT = 16 << 20
 TIMEOUT = 180
-_SCHEMA = json.loads((_HERE / "job.schema.json").read_text(encoding="utf-8"))
 _ROOT = os.environ.get("STRIX_BLENDER_JOB_ROOT", "")
 _BIN = os.environ.get("STRIX_BLENDER_BIN", "")
 
@@ -49,128 +49,6 @@ TOOL_DEFINITIONS = [
                 ["glb_path", "job_path", "out_path"]),
 ]
 _SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOL_DEFINITIONS}
-
-
-def _unique(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate key")
-        result[key] = value
-    return result
-
-
-def _decode(raw, limit):
-    if len(raw) > limit:
-        raise ValueError("too large")
-    text = raw.decode("utf-8")
-    # Bound nesting before invoking the recursive decoder.
-    quoted = escaped = False
-    depth = 0
-    for ch in text:
-        if escaped:
-            escaped = False
-        elif quoted and ch == "\\":
-            escaped = True
-        elif ch == '"':
-            quoted = not quoted
-        elif not quoted:
-            if ch in "[{":
-                depth += 1
-            elif ch in "]}":
-                depth -= 1
-            if depth > MAX_DEPTH:
-                raise ValueError("too deep")
-    value = json.loads(text, object_pairs_hook=_unique)
-    # Reject overflow, nonstandard constants and unpaired escaped surrogates.
-    json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    return value
-
-
-def _read(path, limit):
-    with path.open("rb") as stream:
-        return _decode(stream.read(limit + 1), limit)
-
-
-class Invalid(ValueError):
-    """Only field names or fixed diagnostics may be exposed to clients."""
-
-
-def _require(condition, field):
-    if not condition:
-        raise Invalid(field)
-
-
-_TYPES = {"object": (dict,), "array": (list,), "number": (int, float),
-          "integer": (int,), "string": (str,), "boolean": (bool,)}
-
-
-def _validate(value, rule, field):
-    """Interpret the subset used by the bundled job and tool schemas."""
-    if "$ref" in rule:
-        rule = _SCHEMA["$defs"][rule["$ref"].split("/")[-1]]
-    if "type" in rule:
-        _require(type(value) in _TYPES[rule["type"]], field)
-    if "const" in rule:
-        _require(value == rule["const"], field)
-    if "enum" in rule:
-        _require(value in rule["enum"], field)
-    if isinstance(value, dict):
-        for key in rule.get("required", []):
-            _require(key in value, f"{field}.{key}")
-        for key, item in value.items():
-            sub = rule["properties"].get(key) if "properties" in rule else None
-            if sub is None:
-                sub = rule["additionalProperties"]
-                _require(sub and key.strip(), field + ".unknown")
-                _validate(item, sub, field + ".*")
-            else:
-                _validate(item, sub, f"{field}.{key}")
-    elif isinstance(value, list):
-        _require(rule.get("minItems", 0) <= len(value) <= rule.get("maxItems", math.inf), field)
-        for i, item in enumerate(value):
-            sub = rule["items"] if "items" in rule else rule["prefixItems"][i]
-            _validate(item, sub, f"{field}[{i}]")
-    elif isinstance(value, str):
-        _require(value.strip() and "\0" not in value and len(value) <= rule.get("maxLength", math.inf)
-                 and re.search(rule.get("pattern", "."), value), field)
-    elif type(value) in (int, float):
-        _require(-sys.float_info.max <= value <= sys.float_info.max
-                 and rule.get("minimum", -math.inf) <= value <= rule.get("maximum", math.inf)
-                 and rule.get("exclusiveMinimum", -math.inf) < value < rule.get("exclusiveMaximum", math.inf), field)
-
-
-def validate_job(job):
-    _validate(job, _SCHEMA, "job")
-    ids = {}
-    for group in ("cameras", "references", "regions", "controls", "contact_pairs"):
-        key = "id" if group in ("cameras", "references") else "name"
-        ids[group] = set()
-        for i, item in enumerate(job.get(group, [])):
-            name = item[key]
-            _require(name == name.strip() and name not in ids[group], f"{group}[{i}].{key}")
-            ids[group].add(name)
-    frame = job["frame"]
-    lo, hi = frame["expected_height_m"]
-    _require(lo <= hi and hi > 0, "frame.expected_height_m")
-    bounds = frame.get("expected_bounds_m")
-    if bounds:
-        _require(all(a <= b for a, b in zip(bounds["min"], bounds["max"])), "frame.expected_bounds_m")
-    for key in ("up_regions", "front_regions"):
-        if key in frame:
-            _require(len(set(frame[key])) == 2 and set(frame[key]) <= ids["regions"], "frame." + key)
-    for i, control in enumerate(job.get("controls", [])):
-        _require(control["min"] < control["max"] and
-                 control["min"] <= control.get("init", 0) <= control["max"], f"controls[{i}].init")
-        if "region" in control:
-            _require(control["region"] in ids["regions"], f"controls[{i}].region")
-    for i, pair in enumerate(job.get("contact_pairs", [])):
-        regions = {pair["region_a"], pair["region_b"]}
-        _require(len(regions) == 2 and regions <= ids["regions"], f"contact_pairs[{i}]")
-    for names in job.get("morphs", {}).get("allowed_regions", {}).values():
-        _require(set(names) <= ids["regions"], "morphs.allowed_regions")
-    for i, ref in enumerate(job.get("references", [])):
-        _require(ref["camera_id"] in ids["cameras"], f"references[{i}].camera_id")
 
 
 def _local(raw):
@@ -287,7 +165,7 @@ def _launch(cmd, call):
     try:
         if windows:
             import ctypes
-            tree = worker._WindowsJobObject()
+            tree = worker._WindowsJobObject(worker.DEFAULT_MAX_MEMORY_MB)
             if not tree.assign(proc) or ctypes.windll.ntdll.NtResumeProcess(ctypes.c_void_p(int(proc._handle))):
                 raise OSError("job assignment or resume failed")
         while True:
@@ -372,29 +250,37 @@ def _tool(name, args, call):
         if name == "blender_validate_job":
             return {"ok": True, "schema_version": job["schema_version"]}, False
     call.check()
-    pf = preflight.check_glb(str(paths["glb_path"]), limits=job.get("limits"))
-    call.check()
-    digest = job.get("asset", {}).get("sha256")
-    if pf["ok"] and digest and digest.lower() != pf["sha256"]:
-        return _failure("invalid_job", field="asset.sha256")
-    pf.pop("path", None)
-    pf["errors"] = [{"code": e["code"]} for e in pf.get("errors", [])[:8]]
-    if name == "blender_preflight":
-        return pf, False
-    if not pf["ok"]:
-        return {"ok": False, "exit_code": 1, "reason": "preflight_rejected", "preflight": pf}, False
-    if job.get("references"):
-        return _failure("unsupported_references")
-    try:
-        binary = _installation()
-    except (OSError, Invalid):
-        return _failure("blender_unavailable")
     with tempfile.TemporaryDirectory(prefix="blender_check_") as tmp:
+        try:
+            snapshot, sha = preflight.snapshot_file(
+                paths["glb_path"], tmp, max_bytes=job.get("limits", {}).get("max_file_bytes"))
+        except preflight.Rejection as exc:
+            code = "not_glb" if exc.code == "unsupported_file" else exc.code
+            pf = {"ok": False, "errors": [{"code": code}]}
+        else:
+            pf = preflight.check_glb(snapshot, expected_sha256=sha, limits=job.get("limits"))
+        call.check()
+        digest = job.get("asset", {}).get("sha256")
+        if pf["ok"] and digest and digest.lower() != pf["sha256"]:
+            return _failure("invalid_job", field="asset.sha256")
+        pf.pop("path", None)
+        pf["errors"] = [{"code": e["code"]} for e in pf.get("errors", [])[:8]]
+        if name == "blender_preflight":
+            return pf, False
+        if not pf["ok"]:
+            return {"ok": False, "exit_code": 1, "reason": "preflight_rejected", "preflight": pf}, False
+        if job.get("references"):
+            return _failure("unsupported_references")
+        try:
+            binary = _installation()
+        except (OSError, Invalid):
+            return _failure("blender_unavailable")
         report_path = Path(tmp) / "report.json"
         job_path = Path(tmp) / "job.json"
+        job["asset"].update(path=str(snapshot), sha256=sha)
         job_path.write_text(json.dumps(job, allow_nan=False), encoding="utf-8")
         cmd = [binary, *worker.BLENDER_LAUNCH_FLAGS, "--python", str(_HERE / "check_glb.py"),
-               "--", "--glb", str(paths["glb_path"]), "--job", str(job_path), "--out", str(report_path)]
+               "--", "--glb", str(snapshot), "--job", str(job_path), "--out", str(report_path)]
         rc = _launch(cmd, call)
         call.check()
         if rc not in (0, 1):
@@ -405,6 +291,8 @@ def _tool(name, args, call):
                 return _failure("invalid_report")
             report = _read(report_path, MAX_REPORT)
             summary = _summary(report, rc)
+            if summary is not None and "preflight" in report:
+                report["preflight"]["path"] = args["glb_path"]
         except (OSError, ValueError, RecursionError, OverflowError):
             return _failure("invalid_report")
         if summary is None:

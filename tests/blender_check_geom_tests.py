@@ -26,6 +26,15 @@ CAM = dict(id="c", position=[0, 0, 0], target=[0, 0, 1], up=[0, 1, 0], width=301
 
 
 class Geometry(unittest.TestCase):
+    def test_component_limit_is_per_region_in_either_order(self):
+        strict = mesh(np.vstack([np.eye(3), np.eye(3) + 3]), [[0, 1, 2], [3, 4, 5]])
+        other = tetra()
+        other.name = other.region = "other"
+        job = {"regions": [{"name": strict.region, "max_components": 1}, {"name": other.region}]}
+        for parts in ([strict, other], [other, strict]):
+            rows = c.evaluate_asset(parts, job)["violations"]
+            self.assertEqual([r["region"] for r in rows if r["code"] == "detached_component"], [strict.region])
+
     def test_uv_policy_and_conversion(self):
         p = mesh(np.eye(3), uvs=np.array([[0, 0], [0, 1], [1, 0]]))
         strict = {"allow_flipped_islands": False}

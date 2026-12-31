@@ -2,8 +2,8 @@
 
 Rules (Opus review Section 1.4 & 2.3):
   1 valid      finite values, controls in range, same vertex/face identity as base
-  2 no_new     new_violations(candidate) - violations(baseline) is empty,
-               keyed by (code, region, morph, value)
+  2 no_new     no new or worse defects against baseline and best,
+               keyed by (code, object, region, morph, sample)
   3 material   J(best) - J(candidate) >= min_gain   (observed terms ONLY)
   4 no_trade   no single observed view, region, or landmark group worsens
                beyond trade_tol relative to best
@@ -22,11 +22,10 @@ from dataclasses import dataclass
 from typing import Any
 
 
-def violation_key(v: dict[str, Any]) -> tuple[Any, ...]:
-    """Canonical baseline-diff key: (check/code, region, morph, value)."""
-    if "key" in v and isinstance(v["key"], (list, tuple)) and len(v["key"]) == 4:
-        return tuple(v["key"])
-    return (v.get("code"), v.get("region"), v.get("morph"), v.get("value"))
+if __package__:
+    from .defects import defect_regressions, violation_key
+else:
+    from defects import defect_regressions, violation_key
 
 
 def _number(value: Any) -> bool:
@@ -153,9 +152,8 @@ def decide(
 
     new_violations = []
     try:
-        keys = {violation_key(v) for v in base.violations}
-        new_violations = [v for v in trial.violations if violation_key(v) not in keys]
-    except TypeError:
+        new_violations = defect_regressions(trial.violations, base.violations, incumbent.violations)
+    except (TypeError, ValueError, OverflowError):
         reasons.append("invalid_violation_key")
 
     trades = []

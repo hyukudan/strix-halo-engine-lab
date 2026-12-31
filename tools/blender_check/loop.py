@@ -25,6 +25,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .defects import defect_regressions
 from .llm import (
     LLMClient,
     build_stateless_prompt,
@@ -77,15 +78,6 @@ class LoopConfig:
             raise ValueError("max_non_accepts must be >= 1")
 
 
-def _violation_key(v: Dict[str, Any]) -> Tuple[Any, Any, Any, Any]:
-    return (
-        v.get("check"),
-        v.get("region"),
-        v.get("morph"),
-        v.get("value"),
-    )
-
-
 def evaluate_gate(
     baseline_eval: Dict[str, Any],
     best_eval: Dict[str, Any],
@@ -112,12 +104,12 @@ def evaluate_gate(
     if candidate_eval.get("incomplete", False):
         return False, ["incomplete_checks"]
 
-    base_keys = {_violation_key(v) for v in baseline_eval.get("violations", []) if isinstance(v, dict)}
-    new_viols = [
-        v
-        for v in candidate_eval.get("violations", [])
-        if isinstance(v, dict) and _violation_key(v) not in base_keys
-    ]
+    try:
+        new_viols = defect_regressions(
+            candidate_eval.get("violations", []), baseline_eval.get("violations", []),
+            best_eval.get("violations", []))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False, ["invalid_violations"]
     if new_viols:
         reasons.append(f"new_violations:{len(new_viols)}")
 

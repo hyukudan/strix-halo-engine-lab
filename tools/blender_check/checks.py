@@ -15,6 +15,11 @@ from typing import Any
 
 import numpy as np
 
+if __package__:
+    from .defects import defect_identity, defect_regressions, measured_excess
+else:
+    from defects import defect_identity, defect_regressions, measured_excess
+
 
 @dataclass
 class MeshPart:
@@ -34,40 +39,6 @@ class MeshPart:
     # Optional per-material bindings supplied by extraction. Map records hold
     # channel, image identifier, decoded status and color/data role.
     materials: dict[str, dict[str, Any]] = field(default_factory=dict)
-
-
-def defect_identity(v):
-    return (v["code"], v.get("object"), v["region"], v.get("morph"), v.get("sample", v.get("value")))
-
-
-def measured_excess(v):
-    x, limit = v.get("measured"), v.get("limit")
-    if isinstance(x, (float, int)):
-        if isinstance(limit, (float, int)):
-            return abs(x - limit)
-        if isinstance(limit, (list, tuple)) and len(limit) == 2:
-            return max(limit[0] - x, x - limit[1], 0)
-    return 1
-
-
-def defect_regressions(candidate, baseline, best):
-    """Match worst to worst within each identity against both reference lists."""
-
-    def grouped(rows):
-        groups = defaultdict(list)
-        for row in rows:
-            groups[defect_identity(row)].append(row)
-        for group in groups.values():
-            group.sort(key=measured_excess, reverse=True)
-        return groups
-
-    refs = grouped(baseline), grouped(best)
-    return [
-        row
-        for key, rows in grouped(candidate).items()
-        for i, row in enumerate(rows)
-        if any(i >= len(ref[key]) or measured_excess(row) > measured_excess(ref[key][i]) for ref in refs)
-    ]
 
 
 def _violation(
@@ -1514,6 +1485,7 @@ def evaluate_asset(
     per_part: dict[str, Any] = {}
     parts_by_region: dict[str, list[MeshPart]] = {}
     for p in enriched_parts:
+        rm = region_meta.get(p.region, {})
         parts_by_region.setdefault(p.region, []).append(p)
         degen_m, v_degen = check_degenerate_tris(p, p.vertices, diag_m, degen_area_frac)
         topo_m, v_topo = check_topology_edges(p, weld_tol_m)

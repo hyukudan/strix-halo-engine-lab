@@ -323,6 +323,22 @@ class TestGate(unittest.TestCase):
         self.assertCountEqual(res["reasons"], ["topology_identity_changed"])
         self.assertFalse(res["lines"]["valid"])
 
+    def test_defect_identity_and_severity(self):
+        row = dict(key=["normal_mismatch", "L", "face", None, None], measured=2, limit=0)
+        base = self._rep(violations=[row], terms={"a": {"value": 2, "basis": "observed"}})
+        for change in (dict(key=["normal_mismatch", "R", "face", None, None]), dict(measured=3)):
+            cand = self._rep(violations=[dict(row, **change)], terms={"a": {"value": 1, "basis": "observed"}})
+            self.assertFalse(gate.decide(base, base, cand)["lines"]["no_new"])
+
+    def test_loop_rejects_replaced_code(self):
+        from tools.blender_check.loop import evaluate_gate
+        row = dict(check="normals", code="normal_mismatch", region="face")
+        base = dict(ok=True, score=2, violations=[row])
+        cand = dict(base, score=1, violations=[dict(row, code="inverted_shell")])
+        self.assertEqual(evaluate_gate(base, base, cand), (False, ["new_violations:1"]))
+        cand["violations"][0]["key"] = [row["code"], None, "face", None, None]
+        self.assertFalse(evaluate_gate(base, base, cand)[0])
+
     def test_reject_new_violation_vs_baseline(self) -> None:
         base = self._rep(terms={"a": {"value": 2.0, "basis": "observed"}})
         cand = self._rep(

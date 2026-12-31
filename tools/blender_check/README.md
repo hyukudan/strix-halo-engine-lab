@@ -55,7 +55,7 @@ The gate enforces:
 A candidate is accepted only if all five lines hold:
 
 1. **`valid`**: finite values, controls in range, same vertex/face identity as baseline.
-2. **`no_new`**: `violations(candidate) - violations(baseline)` is empty, keyed by `(check, region, morph, value)`.
+2. **`no_new`**: Reject new, more frequent or more severe defects against both baseline and best. Match by `(code, object, region, morph, sample or value)`.
 3. **`material`**: `J(best) - J(candidate) >= min_gain` (observed terms only).
 4. **`no_trade`**: no single observed view, region, or landmark group worsens beyond `trade_tol`.
 5. **`complete`**: every required check ran (`not_run` or `error` is never a pass).
@@ -120,12 +120,13 @@ python tools/blender_check/run_loop.py \
 ```
 
 Environment variables:
-- `STRIX_BLENDER_API_KEY`: optional bearer token sent only to loopback or allowlisted hosts.
+- `STRIX_BLENDER_API_KEY`: optional bearer token for an approved endpoint.
+- `STRIX_BLENDER_API_KEY_ORIGIN`: required to send the key. Set it to the exact
+  endpoint origin (scheme, host and port), without a request path.
 - `STRIX_BLENDER_ALLOWED_HOSTS`: optional comma-separated non-loopback endpoint host allowlist.
-- `STRIX_BLENDER_BIN`: optional default Blender executable path (also used when `--blender` is omitted).
+- `STRIX_BLENDER_BIN`: operator-controlled absolute path to the Blender executable.
+  The CLI refuses caller-supplied executable paths.
 
-For the standalone CLI, use an operator-controlled absolute installation path
-with `--blender "/path/to/blender"`. Never forward caller-supplied executable paths.
 The bundled worker lacks real evaluation and export. The loop exits with code 2
 when evaluation is unavailable.
 
@@ -199,5 +200,5 @@ produce tool errors. These diagnostics do not certify assets or isolate native c
 `preflight.py` runs before Blender imports any file:
 
 - Accepts `.glb` only (never `.blend` or external `.gltf`).
-- Rejects any `uri` that is not a `data:` URI (prevents local file reads).
+- Requires embedded BIN data only. All URIs, including `data:` URIs, are rejected.
 - Validates magic, length, JSON chunk size, bufferView/accessor bounds, NaN/Inf, index range, and vertex/triangle/texture/morph limits.

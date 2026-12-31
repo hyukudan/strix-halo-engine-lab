@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import checks  # noqa: E402
+import job_validation  # noqa: E402
 import preflight  # noqa: E402
 
 
@@ -326,13 +328,26 @@ def main(argv: list[str] | None = None) -> int:
     out_path = Path(args.out)
 
     try:
-        job = json.loads(job_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        print(f"error reading job.json: {exc}", file=sys.stderr)
+        job = job_validation._read(job_path, job_validation.MAX_FRAME)
+        job_validation.validate_job(job)
+    except (OSError, ValueError, RecursionError, OverflowError) as exc:
+        print(f"invalid job.json: {exc}", file=sys.stderr)
         return 2
 
-    # 1. Preflight BEFORE Blender touches the file
-    pf = preflight.check_glb(glb_path, limits=job.get("limits"))
+    with tempfile.TemporaryDirectory(prefix="blender_check_") as tmp:
+        try:
+            snapshot, sha = preflight.snapshot_file(
+                glb_path, tmp, max_bytes=job.get("limits", {}).get("max_file_bytes"),
+                expected_sha256=job["asset"].get("sha256"))
+        except (OSError, ValueError) as exc:
+            print(f"cannot snapshot GLB: {exc}", file=sys.stderr)
+            return 2
+        pf = preflight.check_glb(snapshot, limits=job.get("limits"), expected_sha256=sha)
+        pf["path"] = str(glb_path)
+        return _check_snapshot(snapshot, job, out_path, pf)
+
+
+def _check_snapshot(snapshot, job, out_path, pf):
     if not pf["ok"]:
         report = {
             "schema_version": "1.0",
@@ -347,7 +362,7 @@ def main(argv: list[str] | None = None) -> int:
                     "region": "file",
                     "morph": None,
                     "value": None,
-                    "key": [f"preflight_{e['code']}", "file", None, None],
+                    "key": [f"preflight_{e['code']}", None, "file", None, None],
                     "measured": e["path"],
                     "limit": "valid_glb",
                     "basis": "measured",
@@ -365,7 +380,7 @@ def main(argv: list[str] | None = None) -> int:
         import bpy  # type: ignore[import-not-found]
 
         bpy.ops.wm.read_factory_settings(use_empty=True)
-        if bpy.ops.import_scene.gltf(filepath=str(glb_path)) != {"FINISHED"}:
+        if bpy.ops.import_scene.gltf(filepath=str(snapshot)) != {"FINISHED"}:
             raise ValueError("GLB import did not finish")
         parts = _extract_parts_from_blender(job)
         report = _evaluate(parts, job)

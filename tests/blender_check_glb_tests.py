@@ -1,6 +1,9 @@
 """CPU-only GLB shell regressions. No Blender installation needed."""
 
+import json
 import sys
+import tempfile
+from unittest import mock
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -165,6 +168,52 @@ class ShellTests(unittest.TestCase):
         ):
             self.assertEqual(cli.main(["cli", "--glb", "a", "--job", "b", "--out", "c"]), 2)
             extract.assert_not_called()
+
+
+class DirectAdmission(unittest.TestCase):
+    def setUp(self):
+        from blender_check_mcp_tests import _make_minimal_glb, _minimal_job
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.asset = Path(tmp.name) / "fixture.glb"
+        self.job = self.asset.with_suffix(".json")
+        self.spec = _minimal_job()
+        _make_minimal_glb(self.asset)
+        self.argv = ["cli", "--glb", str(self.asset), "--job", str(self.job),
+                     "--out", str(self.job.parent / "report.json")]
+
+    def test_invalid_schema_or_digest_never_imports(self):
+        bpy = mock.Mock()
+        with mock.patch.dict(sys.modules, {"bpy": bpy}):
+            for spec in (dict(self.spec, schema_version="unknown"),
+                         dict(self.spec, asset=dict(self.spec["asset"], sha256="0" * 64))):
+                self.job.write_text(json.dumps(spec))
+                self.assertEqual(cli.main(self.argv), 2)
+                bpy.ops.import_scene.gltf.assert_not_called()
+
+    def test_import_reads_only_checked_bytes(self):
+        self.job.write_text(json.dumps(self.spec))
+        original = self.asset.read_bytes()
+        check = cli.preflight.check_glb
+        inspected, imported = [], []
+
+        def swap(path, **kwargs):
+            result = check(path, **kwargs)
+            inspected.append(path)
+            self.asset.write_bytes(b"changed")
+            return result
+
+        def capture(filepath):
+            imported.append((Path(filepath), Path(filepath).read_bytes()))
+            return {"CANCELLED"}
+
+        bpy = mock.Mock()
+        bpy.ops.import_scene.gltf.side_effect = capture
+        with mock.patch.dict(sys.modules, {"bpy": bpy}), mock.patch.object(cli.preflight, "check_glb", swap):
+            self.assertEqual(cli.main(self.argv), 2)
+        self.assertEqual(len(inspected), 1)
+        self.assertEqual(imported, [(inspected[0], original)])
+        self.assertFalse(inspected[0].exists())
 
 
 if __name__ == "__main__":
