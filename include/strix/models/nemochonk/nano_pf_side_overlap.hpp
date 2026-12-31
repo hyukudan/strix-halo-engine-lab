@@ -1,9 +1,36 @@
 #pragma once
 
+#include <algorithm>
+
 #include "strix/env_flags.hpp"
 #include "strix/models/nemochonk/nano_shortcut_overlap_runtime.hpp"
 
 namespace strix::nemochonk {
+
+// Only the fused IU4 projection + chunked WY route can defer projections.
+// One stream orders history and memory. Prep and scan share one workspace,
+// so only the independent next projection may move between them.
+inline bool nano_pf_recurrence_delay() {
+    static const bool enabled = envcfg::flag("STRIX_NANO_PF_RECURRENCE_DELAY", false,
+                                               EnvFlagMatch::exact);
+    return enabled;
+}
+
+template<class Project, class Prepare, class Scan>
+void nano_pf_wy_schedule(unsigned rows, unsigned chunk, bool delay,
+                         Project project, Prepare prepare, Scan scan) {
+    // The caller supplies the positive WY chunk size. Without delay the
+    // complete projection has already run at its original launch site.
+    if (delay && rows) project(0U, std::min(rows, chunk));
+    for (unsigned first = 0; first < rows;) {
+        const unsigned count = std::min(chunk, rows - first);
+        const unsigned next = first + count;
+        prepare(first, count);
+        if (delay && next < rows) project(next, std::min(chunk, rows - next));
+        scan(first, count);
+        first = next;
+    }
+}
 
 // One per resident prefill runner, outside capture. Keep main and its two
 // x16 buffers alive and at fixed capacity until this object is destroyed.

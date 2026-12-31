@@ -17,7 +17,7 @@
 #include "strix/exec/advance_decode_slots.cuh"
 #include "strix/exec/route_counters.hpp"
 #include "strix/env_flags.hpp"
-#include "strix/models/nemochonk/nano_shortcut_overlap_runtime.hpp"
+#include "strix/models/nemochonk/nano_pf_side_overlap.hpp"
 #include "strix/models/nemochonk/nano_launch_defaults.hpp"
 #include "strix/core/ep2_graph_cache_key.hpp"
 #include "strix/serve/packed_segments.hpp"
@@ -14595,6 +14595,12 @@ struct NanoRunner {
                          cfg.gdp_r, cfg.gdp_t, is_gfx1151_wave32());
         bool qkv_half = false;
         bool qkv_panel_fused = false;
+        constexpr unsigned kWyMallSubTok = 512U;
+        const bool standalone_wy = hip_use_wy && !direct_pf && !request_g1;
+        static const bool hip_wy_mall_chunk = strix::envcfg::flag("STRIX_NANO_WY_MALL_CHUNK", false);
+        const bool chunk_wy = standalone_wy && hip_wy_mall_chunk;
+        bool delay_projection = false;
+        flash_w4a16::Gdp6View delayed_view{};
 #endif
         bool hip_did_fused_gdp6 = false;
         if ((gdp_bf16
@@ -14727,11 +14733,21 @@ struct NanoRunner {
                 const size_t n = size_t(T) * cfg.hidden;
                 if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
                     pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(n);
-                flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
+                delay_projection = chunk_wy && T > kWyMallSubTok && nano_pf_recurrence_delay();
+                if (!delay_projection)
+                    flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
                 const char *names[6] = {"attn_q.weight", "attn_k.weight", "attn_v.weight",
                                         "ssm_beta.weight", "ssm_alpha.weight", "attn_gate.weight"};
                 const unsigned outs[6] = {GH * 128U, GH * 384U, GH * 192U,
                                           GH * 3U, GH, GH * 64U};
+                // IU4 G64: each output row holds K/64 FP16 scales after the code plane.
+                // At K=3072 a fixed K64 stage across 16 aligned-start output rows
+                // touches 12 distinct 128B lines for 32 useful scale bytes (96B
+                // stride). Later stages can reuse them. This is address coverage,
+                // not measured traffic. A possible bit-preserving scale permutation
+                // for complete tiles is [output/16][group/4][group%4][output%16]:
+                // four stages consume one aligned line if staged together. Keep
+                // tails separate and change packer and reader together before use.
                 flash_w4a16::Gdp6View gv{};
                 gv.in = cfg.hidden; gv.rows = T; gv.tile0 = 0U;
                 gv.qkv = pf.gdp_qkv->p; gv.beta = pf.gdp_beta_hr->p;
@@ -14741,7 +14757,10 @@ struct NanoRunner {
                     gv.w[i] = bytes;
                     gv.s[i] = reinterpret_cast<const std::uint16_t *>(bytes + (size_t(outs[i]) * cfg.hidden) / 2U);
                 }
-                nano_hip_pf::enqueue_nano_gdp6_iu4_x16(gv, pf.hip_x16_tmp->p, stream, GH);
+                if (delay_projection)
+                    delayed_view = gv;
+                else
+                    nano_hip_pf::enqueue_nano_gdp6_iu4_x16(gv, pf.hip_x16_tmp->p, stream, GH);
                 pf_prof.gdp_proj_ms += prof_mark();
                 nano_hip_pf::pack_gdp_taps_only_kernel<<<GH, 256, 0, stream>>>(
                     store.f32(p + "ssm_conv1d.weight"), pf.gdp_taps->p, GH);
@@ -15020,17 +15039,14 @@ struct NanoRunner {
 #ifdef __HIPCC__
         // WY prep owns its own convolution. Explicit G1 uses the standalone path
         // (including its separate conv + L2 fallback) and keeps gate preparation.
-        if (hip_use_wy && !direct_pf && !request_g1) {
-            static const bool hip_wy_mall_chunk =
-                strix::envcfg::flag("STRIX_NANO_WY_MALL_CHUNK", false);
+        if (standalone_wy) {
             static const bool hip_wy_split2 = strix::envcfg::flag("STRIX_NANO_WY_SPLIT2", false);
             const bool split2 = hip_wy_split2 && GH == 24U && cfg.gdp_k == 128U &&
                                 cfg.gdp_v == 64U && cfg.gdp_r == 3U && cfg.gdp_t == 4U;
             // Sub-chunk WY prep->scan to keep workspace inside the 32 MiB MALL on gfx1151
             // (~27.9 MB for H=24 at 512 tokens vs ~223 MB at T=4096). 512 % 16 == 0 preserves
             // exact 16-token inner chunk boundaries; memory & history thread bit-exact across calls.
-            constexpr unsigned kWyMallSubTok = 512U;
-            const unsigned wy_sub_tok = hip_wy_mall_chunk ? kWyMallSubTok : T;
+            const unsigned wy_sub_tok = chunk_wy ? kWyMallSubTok : T;
             const unsigned ws_chunks = (std::min(T, wy_sub_tok) + 15U) / 16U;
             if (pf.hip_wy_chunks < ws_chunks) {
                 pf.hip_wy_chunks = ws_chunks;
@@ -15045,18 +15061,36 @@ struct NanoRunner {
                 pf.hip_wy_q_dec->p, pf.hip_wy_k_end->p, pf.hip_wy_w_mat->p,
                 pf.hip_wy_a_mat->p, pf.hip_wy_p_mat->p, pf.hip_wy_gamma_end->p, pf.hip_wy_chunks};
             double wy_p_ms = 0.0, wy_s_ms = 0.0;
-            for (unsigned t0 = 0; t0 < T; t0 += wy_sub_tok) {
-                const unsigned sub_t = std::min(wy_sub_tok, T - t0);
+            auto project = [&](unsigned t0, unsigned rows) {
+                // X16 is [K/64][rows][64]. Repack each slice with its own
+                // pitch. All four outputs are token-major and disjoint.
+                auto v = delayed_view;
+                v.rows = rows;
+                const size_t base = size_t(t0) * GH;
+                v.qkv += base * 704U;
+                v.beta += base * 3U;
+                v.decay += base;
+                v.gate += base * 64U;
+                flash_w4a16::enqueue_f32_to_x16(pf.x->p + size_t(t0) * v.in, pf.hip_x16_tmp->p,
+                                                rows, v.in, stream);
+                nano_hip_pf::enqueue_nano_gdp6_iu4_x16(v, pf.hip_x16_tmp->p, stream, GH);
+                pf_prof.gdp_proj_ms += prof_mark();
+            };
+            auto prepare = [&](unsigned t0, unsigned sub_t) {
                 const unsigned sub_chunks = (sub_t + 15U) / 16U;
                 const std::size_t qkv_off = std::size_t(t0) * GH * 704U;
                 const std::size_t beta_off = std::size_t(t0) * GH * 3U;
                 const std::size_t decay_off = std::size_t(t0) * GH;
-                const std::size_t gv_off = std::size_t(t0) * GH * 64U;
                 flash_wy_fa::gdp_wy_prep_kernel<<<dim3(GH, sub_chunks), 256, 0, stream>>>(
                     st.history.p, pf.gdp_qkv->p + qkv_off, pf.gdp_taps->p,
                     pf.gdp_beta_hr->p + beta_off, pf.gdp_decay->p + decay_off,
                     gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"), sub_t, -20.f, 1e-6f, ws);
                 wy_p_ms += prof_mark();
+            };
+            auto scan = [&](unsigned t0, unsigned sub_t) {
+                const unsigned sub_chunks = (sub_t + 15U) / 16U;
+                const std::size_t qkv_off = std::size_t(t0) * GH * 704U;
+                const std::size_t gv_off = std::size_t(t0) * GH * 64U;
                 dispatch_gdp_state([&](auto *tag) {
                     using StateT = std::remove_pointer_t<decltype(tag)>;
                     if constexpr (std::is_same_v<StateT, float>) {
@@ -15073,7 +15107,8 @@ struct NanoRunner {
                         store.f32(p + "ssm_norm.weight"), pf.gdp_out->p + gv_off, sub_t, sub_chunks, cfg.rms_eps, ws);
                 });
                 wy_s_ms += prof_mark();
-            }
+            };
+            nano_pf_wy_schedule(T, wy_sub_tok, delay_projection, project, prepare, scan);
             pf_prof.gdp_wy_prep_ms += wy_p_ms;
             pf_prof.gdp_wy_scan_ms += wy_s_ms;
             pf_prof.gdp_recur_ms += (wy_p_ms + wy_s_ms);
