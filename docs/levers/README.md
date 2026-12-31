@@ -1576,6 +1576,7 @@ Removal candidates, not proven dead.
 | `STRIX_HY4_PF_CONCAT` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_PF_GATE_BF16` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_PF_GLU_A8` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_HY4_PF_INDEX_WMMA` | text | off | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_PF_MHA` | flag | off | profile | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_PF_ROUTER_BF16_HILO` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_HY4_PF_ROUTER_WMMA` | text | site | profile | `docs/models/hy4-flash/README.md` |

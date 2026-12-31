@@ -248,6 +248,12 @@ one-node cells, as `--tp-rank` does: each rank runs the whole prompt in windows 
 tensor-parallel step. Startup prints `hy4 serve tp2 ... speculation=... [priced step_ms=... trip_ms=... gathers=...
 link=...] prompt=... head=...`. Tensor-parallel ranks
 refuse `STRIX_HY4_PROMPT_Q8_F16` and a rot-lut pack that covers the head.
+
+`STRIX_HY4_PF_INDEX_WMMA=1` opts into experimental BF16 WMMA group scoring for indexed prefill
+on gfx1151 wave32. Windows need at least eight sparse rows and more visible groups than the
+selection budget. The scorer recomputes candidates around the cutoff in scalar order and uses
+the existing lower-index tie break. The default remains off pending selection and timing checks.
+
 Under `--profile fast|turbo`, `STRIX_HY4_PF_ROUTER_WMMA=1` (lever `pf_router_wmma`, identity `router-f16-wmma-v1`)
 computes the prompt windows' MoE router logits on the shared dense FP16 WMMA core
 ([`src/moe_core/router_f16_wmma.hpp`](../../../src/moe_core/router_f16_wmma.hpp)): an FP16 copy of each FP32
