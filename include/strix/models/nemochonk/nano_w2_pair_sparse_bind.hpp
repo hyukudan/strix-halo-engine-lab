@@ -38,11 +38,17 @@ constexpr bool compact_decode(unsigned rows, unsigned routes, unsigned experts, 
     return single_row(rows, routes) && experts == E && latent == D;
 }
 
+// Only the explicit wide mode can rotate a complete distinct CLI batch.
+constexpr bool distinct_batch(bool wide, bool turbo, unsigned concurrency, std::size_t prompts) {
+    return wide && turbo && concurrency >= 2 && concurrency <= nano_launch::dedup128_rows &&
+           prompts == concurrency;
+}
+
 struct ReplacementRoute {
     unsigned concurrency, ep_world;
-    bool single_prompt, serving, tensor_parallel, speculative, soa;
+    bool one_shot, serving, tensor_parallel, speculative, soa;
     constexpr bool eligible() const {
-        return concurrency == 1 && ep_world == 1 && single_prompt && !serving &&
+        return concurrency == 1 && ep_world == 1 && one_shot && !serving &&
                !tensor_parallel && !speculative && !soa;
     }
 };
